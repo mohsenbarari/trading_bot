@@ -719,6 +719,68 @@ def send_latest_snapshot(
     return SnapshotSendResult("ACKNOWLEDGED", snapshot.snapshot_id, snapshot.snapshot_version)
 
 
+def _apply_co_located_snapshot_sink(
+    *,
+    snapshot_path: Path,
+    state_directory: Path,
+    feed_mode: str,
+    run_compaction: bool = False,
+) -> SnapshotSendResult:
+    """Apply latest snapshot directly in-process without loopback mTLS containers."""
+
+    from .estimator_snapshot_receiver import (
+        apply_estimator_snapshot,
+        compact_snapshot_receiver,
+        connect_snapshot_receiver,
+    )
+
+    sink_db = state_directory / "co-located-snapshot-sink.sqlite3"
+    web_snapshot_root = Path(
+        os.environ.get(
+            "MARKET_PIPELINE_WEB_SNAPSHOT_ROOT",
+            "/var/lib/market-data/web-snapshots",
+        )
+    )
+    calibration_root = Path(
+        os.environ.get(
+            "MARKET_PIPELINE_CALIBRATION_ROOT",
+            "/var/lib/market-data/calibration/coin-groups",
+        )
+    )
+    acknowledged_view = snapshot_path.parent / (
+        "latest-private-primary.json"
+        if feed_mode == "PRIVATE_PRIMARY"
+        else "latest-private-shadow.json"
+    )
+    web_snapshot_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    calibration_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    def _local_send(document: Mapping[str, object]) -> tuple[int, Mapping[str, object]]:
+        conn = connect_snapshot_receiver(sink_db)
+        try:
+            status, response = apply_estimator_snapshot(
+                conn,
+                document,
+                snapshot_root=web_snapshot_root,
+                publication_events_path=state_directory / "publication-events.jsonl",
+                prediction_ledger_path=calibration_root / "prediction-ledger.sqlite3",
+                allow_private_primary=(feed_mode == "PRIVATE_PRIMARY"),
+            )
+            if run_compaction:
+                compact_snapshot_receiver(conn)
+            return status, response
+        finally:
+            conn.close()
+
+    return send_latest_snapshot(
+        snapshot_path=snapshot_path,
+        state_path=state_directory / "sender-state.sqlite3",
+        expected_feed_mode=feed_mode,
+        send=_local_send,
+        acknowledged_view_path=acknowledged_view,
+    )
+
+
 def run_coin_estimator_service(
     *, role: str, mode: str, release_sha: str, state_directory: Path, stop: threading.Event
 ) -> int:
@@ -727,13 +789,24 @@ def run_coin_estimator_service(
     feed_mode = os.environ.get("MARKET_PIPELINE_FEED_MODE", "LEGACY").strip().upper()
     if feed_mode not in {"LEGACY", "PRIVATE_SHADOW", "PRIVATE_PRIMARY"}:
         raise EstimatorSnapshotRuntimeError("coin_estimator_feed_mode_invalid")
+    co_located_sink = (
+        os.environ.get("MARKET_PIPELINE_CO_LOCATED_SNAPSHOT_SINK", "0").strip() == "1"
+    )
     inference_interval_seconds = _inference_interval_seconds()
     from .private_pipeline_foundation import atomic_json_write
 
     started = _stamp()
     latest: SnapshotPublishResult | None = None
+    sink_result: SnapshotSendResult | None = None
+    last_sink_compact = time.perf_counter() if co_located_sink else 0.0
     while not stop.is_set():
         cycle_started = time.monotonic()
+        output_path = Path(
+            os.environ.get(
+                "MARKET_PIPELINE_ESTIMATOR_SNAPSHOT_PATH",
+                "/var/lib/market-data/snapshots/latest-estimator-snapshot.json",
+            )
+        )
         if feed_mode != "LEGACY":
             latest = publish_estimator_snapshot(
                 market_store_path=os.environ.get(
@@ -741,12 +814,20 @@ def run_coin_estimator_service(
                     "/var/lib/market-data/market-store/market-store.sqlite",
                 ),
                 state_path=state_directory / "estimator-state.sqlite3",
-                output_path=os.environ.get(
-                    "MARKET_PIPELINE_ESTIMATOR_SNAPSHOT_PATH",
-                    "/var/lib/market-data/snapshots/latest-estimator-snapshot.json",
-                ),
+                output_path=output_path,
                 feed_mode=feed_mode,
             )
+            if co_located_sink and output_path.is_file():
+                now_pc = time.perf_counter()
+                do_compact = (now_pc - last_sink_compact) >= 300.0
+                if do_compact:
+                    last_sink_compact = now_pc
+                sink_result = _apply_co_located_snapshot_sink(
+                    snapshot_path=output_path,
+                    state_directory=state_directory,
+                    feed_mode=feed_mode,
+                    run_compaction=do_compact,
+                )
         atomic_json_write(
             state_directory / "health.json",
             {
@@ -759,9 +840,11 @@ def run_coin_estimator_service(
                 "updated_at_utc": _stamp(),
                 "status": "live-ready",
                 "feed_mode": feed_mode,
+                "co_located_snapshot_sink": co_located_sink,
                 "inference_interval_seconds": inference_interval_seconds,
                 "publishing_private_snapshot": feed_mode != "LEGACY",
                 "latest": asdict(latest) if latest else None,
+                "sink": asdict(sink_result) if sink_result else None,
             },
         )
         interval = inference_interval_seconds if feed_mode != "LEGACY" else 1.0

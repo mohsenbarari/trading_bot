@@ -1,51 +1,42 @@
 # =====================================================================
-# Co-located Finland Primary Market Overlay
-# Usage (with MARKET_PRIVATE_BIND_IP=127.0.0.1, MARKET_BOT_PRIVATE_IP=172.29.240.12,
-# MARKET_WEB_PRIVATE_IP=172.29.240.22, MARKET_WEB_SNAPSHOT_RECEIVER_PORT=9444):
-#   docker compose -f deploy/market-data/compose.yml \
-#     -f deploy/market-data/compose.web.yml \
-#     -f deploy/market-data/compose.bot.yml \
-#     -f deploy/market-data/compose.finland.yml \
-#     --profile web --profile bot up -d
+# Co-located Finland Primary Market Overlay (Single-Server Direct Mode)
+# Eliminates redundant loopback mTLS transport containers by connecting
+# market-store-adapter directly to market-database (PostgreSQL) and
+# enabling in-process snapshot + prediction-ledger sink on coin-estimator.
 # =====================================================================
 
 services:
-  market-fact-sync-worker:
+  market-store-adapter:
     environment:
-      MARKET_FACT_RECEIVER_HOST: "${MARKET_FINLAND_BOT_RECEIVER_IP:-172.29.240.12}"
-      MARKET_FACT_RECEIVER_PORT: "9443"
+      MARKET_PIPELINE_ADAPTER_SOURCE: "postgres"
+      MARKET_POSTGRES_HOST: "market-database"
+      MARKET_POSTGRES_PORT: "5432"
+      MARKET_POSTGRES_DB: "${MARKET_POSTGRES_DB:-market_archive}"
+      MARKET_POSTGRES_USER: "${MARKET_POSTGRES_USER:-market_data}"
+      MARKET_POSTGRES_PASSWORD_FILE: "/run/secrets/market_postgres_password"
+    volumes:
+      - /srv/trading-bot/secure/market-data/postgres-password:/run/secrets/market_postgres_password:ro
     networks:
       market-backend: {}
-      market-transport:
-        ipv4_address: "${MARKET_FINLAND_FACT_SYNC_IP:-172.29.240.11}"
+      market-bot-internal: {}
+
+  coin-estimator:
+    environment:
+      MARKET_PIPELINE_CO_LOCATED_SNAPSHOT_SINK: "1"
+      MARKET_PIPELINE_WEB_SNAPSHOT_ROOT: "/var/lib/market-data/web-snapshots"
+      MARKET_PIPELINE_CALIBRATION_ROOT: "/var/lib/market-data/calibration/coin-groups"
+    volumes:
+      - /srv/trading-bot/market-data/web-snapshots:/var/lib/market-data/web-snapshots:rw
+      - /srv/trading-bot/market-data/calibration/coin-groups:/var/lib/market-data/calibration/coin-groups:rw
+
+  market-fact-sync-worker:
+    profiles: ["legacy-two-server-transport"]
 
   market-fact-receiver:
-    environment:
-      MARKET_PIPELINE_ALLOWED_PEER_IP: "${MARKET_FINLAND_FACT_SYNC_IP:-172.29.240.11}"
-    networks:
-      market-transport:
-        ipv4_address: "${MARKET_FINLAND_BOT_RECEIVER_IP:-172.29.240.12}"
+    profiles: ["legacy-two-server-transport"]
 
   estimator-snapshot-sender:
-    environment:
-      MARKET_SNAPSHOT_RECEIVER_HOST: "${MARKET_FINLAND_WEB_RECEIVER_IP:-172.29.240.22}"
-      MARKET_SNAPSHOT_RECEIVER_PORT: "9443"
-    networks:
-      market-bot-internal: {}
-      market-transport:
-        ipv4_address: "${MARKET_FINLAND_SNAPSHOT_SENDER_IP:-172.29.240.21}"
+    profiles: ["legacy-two-server-transport"]
 
   estimator-snapshot-receiver:
-    environment:
-      MARKET_PIPELINE_ALLOWED_PEER_IP: "${MARKET_FINLAND_SNAPSHOT_SENDER_IP:-172.29.240.21}"
-    networks:
-      market-backend: {}
-      market-transport:
-        ipv4_address: "${MARKET_FINLAND_WEB_RECEIVER_IP:-172.29.240.22}"
-
-networks:
-  market-transport:
-    driver: bridge
-    ipam:
-      config:
-        - subnet: "${MARKET_FINLAND_TRANSPORT_SUBNET:-172.29.240.0/24}"
+    profiles: ["legacy-two-server-transport"]

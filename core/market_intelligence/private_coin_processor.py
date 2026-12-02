@@ -65,7 +65,7 @@ from .market_contracts import normalize_utc
 from .market_store import connect_market_store, initialize_market_store, upsert_observation
 from .private_gold import PRIVATE_GOLD_PARSER_VERSION
 from .private_gold_trade_revisions import PRIVATE_GOLD_TRADE_REVISION_VERSION
-from .private_pipeline_foundation import atomic_json_write, utc_text
+from .private_pipeline_foundation import atomic_json_write, throttled_health_write, utc_text
 from .public_telegram.parser import PARSER_VERSION as PUBLIC_MARKET_PARSER_VERSION
 from .research_archive import ResearchArchiveError, ResearchArchiveKey
 
@@ -667,6 +667,26 @@ def _purge_temporary_public_melted(
             (*parameters, MAX_TEMPORARY_PUBLIC_PURGE_PER_TABLE_PER_CYCLE),
         )
         purged += max(0, int(result.rowcount or 0))
+    export_cutoff = (
+        datetime.fromisoformat(as_of_utc.replace("Z", "+00:00"))
+        - timedelta(days=7)
+    ).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    exported_ticks = market.execute(
+        """
+        DELETE FROM market_observations
+        WHERE id IN (
+            SELECT o.id FROM market_observations o
+            JOIN market_fact_export_ledger l ON l.event_key = o.event_key
+            WHERE o.source_code NOT IN ('GROUP_1', 'GROUP_2')
+              AND o.event_time_utc <= ?
+              AND l.status = 'SUCCESS'
+            ORDER BY o.id
+            LIMIT 5000
+        )
+        """,
+        (export_cutoff,),
+    )
+    purged += max(0, int(exported_ticks.rowcount or 0))
     return purged
 
 
@@ -1137,7 +1157,8 @@ def run_coin_processor_service(
             active_sources.update(MARKET_PROCESSOR_SOURCES)
         if paths.external_spool_directory is not None:
             active_sources.update(EXTERNAL_PROCESSOR_SOURCES)
-        atomic_json_write(
+        write_fn = atomic_json_write if stopped else throttled_health_write
+        write_fn(
             health_path,
             {
                 "schema": PROCESSOR_HEARTBEAT_SCHEMA,

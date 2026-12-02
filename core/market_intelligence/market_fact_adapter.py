@@ -9,7 +9,7 @@ therefore be isolated without poisoning the remaining healthy stream.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 import hashlib
 import heapq
@@ -19,6 +19,7 @@ from pathlib import Path
 import re
 import sqlite3
 import threading
+import time
 from typing import Any, Mapping
 
 from pydantic import ValidationError
@@ -1489,6 +1490,197 @@ def adapter_metrics(connection: sqlite3.Connection) -> dict[str, object]:
     }
 
 
+def _postgres_adapter_connection():
+    import psycopg2
+
+    password_path = os.environ.get(
+        "MARKET_POSTGRES_PASSWORD_FILE", "/run/secrets/market_postgres_password"
+    )
+    password = Path(password_path).read_text(encoding="utf-8").strip()
+    if not password:
+        raise MarketFactAdapterError("market_fact_adapter_postgres_secret_invalid")
+    try:
+        return psycopg2.connect(
+            host=os.environ.get("MARKET_POSTGRES_HOST", "market-database"),
+            port=int(os.environ.get("MARKET_POSTGRES_PORT", "5432")),
+            user=os.environ.get("MARKET_POSTGRES_USER", "market_data"),
+            password=password,
+            dbname=os.environ.get("MARKET_POSTGRES_DB", "market_archive"),
+            connect_timeout=5,
+            application_name="market-store-adapter-direct",
+        )
+    except psycopg2.Error as exc:
+        raise MarketFactAdapterError("market_fact_adapter_postgres_unavailable") from exc
+
+
+def run_postgres_adapter_cycle(
+    pg_connection,
+    destination: sqlite3.Connection,
+    *,
+    max_deliveries: int = MAX_DELIVERIES_PER_CYCLE,
+) -> AdapterReport:
+    """Consume Market Facts directly from co-located PostgreSQL outbox."""
+
+    checkpoints = {
+        str(row["stream_id"]): int(row["highest_delivery_sequence"])
+        for row in destination.execute(
+            "SELECT stream_id,highest_delivery_sequence FROM private_fact_adapter_checkpoints"
+        ).fetchall()
+    }
+    with pg_connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT stream_id FROM market_data.stream_sequences ORDER BY stream_id"
+        )
+        stream_ids = [str(r[0]) for r in cursor.fetchall()]
+    pg_connection.rollback()
+
+    if len(stream_ids) > MAX_ADAPTER_STREAMS:
+        raise MarketFactAdapterError("market_fact_adapter_stream_limit_exceeded")
+
+    ordered_streams = sorted(
+        stream_ids,
+        key=lambda sid: (FAST_INPUT_PRIORITY.get(sid, 2), sid),
+    )
+    per_stream_limit = max(16, max_deliveries // max(1, len(ordered_streams)))
+    fast_limit = max(per_stream_limit, max_deliveries // 2)
+
+    selected_rows: list[dict[str, object]] = []
+    with pg_connection.cursor() as cursor:
+        for sid in ordered_streams:
+            rem = max_deliveries - len(selected_rows)
+            if rem <= 0:
+                break
+            prev_seq = int(checkpoints.get(sid, 0))
+            lim = min(rem, fast_limit if sid in FAST_INPUT_PRIORITY else per_stream_limit)
+            cursor.execute(
+                """
+                SELECT stream_id, delivery_sequence, encode(fact_id, 'hex'),
+                       fact_revision, envelope, created_at_utc, envelope_compacted_at_utc
+                FROM market_data.market_fact_outbox
+                WHERE stream_id = %s
+                  AND delivery_sequence > %s
+                  AND dead_lettered_at_utc IS NULL
+                ORDER BY delivery_sequence ASC
+                LIMIT %s
+                """,
+                (sid, prev_seq, lim),
+            )
+            expected = prev_seq + 1
+            for row in cursor.fetchall():
+                seq = int(row[1])
+                if seq != expected:
+                    raise MarketFactAdapterError("market_fact_adapter_sequence_gap")
+                if row[6] is not None:
+                    raise MarketFactAdapterError(
+                        "market_fact_adapter_payload_compacted_before_checkpoint"
+                    )
+                env_raw = row[4]
+                env_dict = env_raw if isinstance(env_raw, dict) else json.loads(str(env_raw))
+                fact = MarketFactV1.model_validate(env_dict)
+                created_val = row[5]
+                received_text = (
+                    created_val.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+                    if hasattr(created_val, "astimezone")
+                    else str(created_val)
+                )
+                selected_rows.append(
+                    {
+                        "stream_id": str(row[0]),
+                        "delivery_sequence": seq,
+                        "fact_id": str(row[2]),
+                        "fact_revision": int(row[3]),
+                        "payload_hash": fact.payload_hash,
+                        "payload_json": fact.model_dump_json(),
+                        "received_at_utc": received_text,
+                        "payload_compacted_at_utc": None,
+                    }
+                )
+                expected += 1
+    pg_connection.rollback()
+
+    counts = {"APPLIED": 0, "AUDIT_ONLY": 0, "REJECTED": 0, "DUPLICATE": 0}
+    acked_by_stream: dict[str, int] = {}
+    for item in selected_rows:
+        outcome = apply_received_delivery(destination, item)  # type: ignore[arg-type]
+        counts[outcome] += 1
+        sid = str(item["stream_id"])
+        seq = int(item["delivery_sequence"])  # type: ignore[arg-type]
+        if seq > acked_by_stream.get(sid, 0):
+            acked_by_stream[sid] = seq
+
+    if acked_by_stream:
+        with pg_connection:
+            with pg_connection.cursor() as cursor:
+                for sid, high_seq in acked_by_stream.items():
+                    cursor.execute(
+                        """
+                        INSERT INTO market_data.market_fact_delivery_checkpoints(
+                            stream_id, highest_contiguous_sequence, updated_at_utc
+                        ) VALUES (%s, %s, clock_timestamp())
+                        ON CONFLICT (stream_id) DO UPDATE SET
+                            highest_contiguous_sequence = GREATEST(
+                                market_data.market_fact_delivery_checkpoints.highest_contiguous_sequence,
+                                EXCLUDED.highest_contiguous_sequence
+                            ),
+                            updated_at_utc = clock_timestamp()
+                        """,
+                        (sid, high_seq),
+                    )
+                    cursor.execute(
+                        """
+                        UPDATE market_data.market_fact_outbox
+                        SET acknowledged_at_utc = COALESCE(acknowledged_at_utc, clock_timestamp()),
+                            envelope = '{}'::jsonb,
+                            envelope_compacted_at_utc = COALESCE(envelope_compacted_at_utc, clock_timestamp())
+                        WHERE stream_id = %s
+                          AND delivery_sequence <= %s
+                          AND (acknowledged_at_utc IS NULL OR envelope_compacted_at_utc IS NULL)
+                          AND dead_lettered_at_utc IS NULL
+                        """,
+                        (sid, high_seq),
+                    )
+
+    return AdapterReport(
+        selected=len(selected_rows),
+        applied=counts["APPLIED"],
+        audit_only=counts["AUDIT_ONLY"],
+        rejected=counts["REJECTED"],
+        duplicate=counts["DUPLICATE"],
+    )
+
+
+def prune_hot_market_store_observations(
+    destination: sqlite3.Connection,
+    *,
+    retention_days: int = 10,
+    batch_size: int = 5_000,
+) -> int:
+    """Keep non-group tick tables bounded while preserving all coin-group history."""
+
+    cutoff = (
+        datetime.now(timezone.utc) - timedelta(days=max(7, int(retention_days)))
+    ).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    destination.execute("BEGIN IMMEDIATE")
+    try:
+        deleted = destination.execute(
+            """
+            DELETE FROM market_observations
+            WHERE id IN (
+                SELECT id FROM market_observations
+                WHERE source_code NOT IN ('GROUP_1', 'GROUP_2')
+                  AND event_time_utc < ?
+                LIMIT ?
+            )
+            """,
+            (cutoff, batch_size),
+        ).rowcount
+        destination.commit()
+        return max(0, int(deleted or 0))
+    except BaseException:
+        destination.rollback()
+        raise
+
+
 def run_market_fact_adapter_service(
     *,
     role: str,
@@ -1500,6 +1692,9 @@ def run_market_fact_adapter_service(
     if role != "market-store-adapter" or mode != "live":
         raise MarketFactAdapterError("market_fact_adapter_role_or_mode_invalid")
     feed_mode = normalize_feed_mode(os.environ.get("MARKET_PIPELINE_FEED_MODE"))
+    adapter_source = os.environ.get("MARKET_PIPELINE_ADAPTER_SOURCE", "receiver").strip().lower()
+    if adapter_source not in {"receiver", "postgres"}:
+        raise MarketFactAdapterError("market_fact_adapter_source_invalid")
     market_path = Path(
         os.environ.get(
             "MARKET_PIPELINE_MARKET_STORE_PATH",
@@ -1517,26 +1712,36 @@ def run_market_fact_adapter_service(
     )
     market = connect_market_store(market_path)
     initialize_adapter_store(market)
-    from .private_pipeline_foundation import atomic_json_write
+    from .private_pipeline_foundation import throttled_health_write
 
-    # Validate the persisted watermark before reading any inbox payload.  A
-    # Market Store restored behind a previously compacted watermark must stop
-    # for explicit recovery instead of treating redacted rows as malformed.
     initial_metrics = adapter_metrics(market)
-    publish_adapter_watermark(receiver_watermark_path, initial_metrics["streams"])
+    if adapter_source == "receiver":
+        publish_adapter_watermark(receiver_watermark_path, initial_metrics["streams"])
+    pg_conn = _postgres_adapter_connection() if (feed_mode != "LEGACY" and adapter_source == "postgres") else None
     started = utc_text()
+    last_prune = time.monotonic()
     try:
         while not stop.is_set():
             report = AdapterReport(0, 0, 0, 0, 0)
             if feed_mode != "LEGACY":
-                receiver = connect_receiver_read_only(receiver_path)
-                try:
-                    report = run_adapter_cycle(receiver, market)
-                finally:
-                    receiver.close()
+                if adapter_source == "postgres":
+                    if pg_conn is None or getattr(pg_conn, "closed", 1):
+                        pg_conn = _postgres_adapter_connection()
+                    report = run_postgres_adapter_cycle(pg_conn, market)
+                else:
+                    receiver = connect_receiver_read_only(receiver_path)
+                    try:
+                        report = run_adapter_cycle(receiver, market)
+                    finally:
+                        receiver.close()
+            now_mono = time.monotonic()
+            if now_mono - last_prune >= 3600.0:
+                last_prune = now_mono
+                prune_hot_market_store_observations(market)
             metrics = adapter_metrics(market)
-            publish_adapter_watermark(receiver_watermark_path, metrics["streams"])
-            atomic_json_write(
+            if adapter_source == "receiver":
+                publish_adapter_watermark(receiver_watermark_path, metrics["streams"])
+            throttled_health_write(
                 state_directory / "health.json",
                 {
                     "schema": ADAPTER_SCHEMA,
@@ -1549,6 +1754,7 @@ def run_market_fact_adapter_service(
                     "status": "live-ready",
                     "durable_write": True,
                     "feed_mode": feed_mode,
+                    "adapter_source": adapter_source,
                     "consuming_private_facts": feed_mode != "LEGACY",
                     "last_cycle": asdict(report),
                     **metrics,
@@ -1556,6 +1762,11 @@ def run_market_fact_adapter_service(
             )
             stop.wait(0.25 if report.selected else 1.0)
     finally:
+        if pg_conn is not None:
+            try:
+                pg_conn.close()
+            except Exception:
+                pass
         market.close()
     return 0
 
@@ -1570,7 +1781,9 @@ __all__ = [
     "connect_receiver_read_only",
     "initialize_adapter_store",
     "normalize_feed_mode",
+    "prune_hot_market_store_observations",
     "run_adapter_cycle",
     "run_market_fact_adapter_service",
+    "run_postgres_adapter_cycle",
     "select_estimator_feeds",
 ]

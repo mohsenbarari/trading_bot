@@ -107,6 +107,32 @@ def _fsync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
+_LAST_HEALTH_WRITES: dict[str, tuple[float, str]] = {}
+
+
+def throttled_health_write(
+    path: Path,
+    value: Mapping[str, Any],
+    *,
+    min_interval_seconds: float = 5.0,
+) -> None:
+    """Avoid 4x/sec fsync storms when health status is unchanged."""
+
+    key = str(path)
+    status = str(value.get("status") or "")
+    now_mono = time.perf_counter()
+    previous = _LAST_HEALTH_WRITES.get(key)
+    if (
+        previous is not None
+        and previous[1] == status
+        and (now_mono - previous[0]) < min_interval_seconds
+        and path.is_file()
+    ):
+        return
+    atomic_json_write(path, value)
+    _LAST_HEALTH_WRITES[key] = (now_mono, status)
+
+
 def atomic_json_write(path: Path, value: Mapping[str, Any]) -> None:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     payload = (safe_json(value) + "\n").encode("utf-8")
