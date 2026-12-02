@@ -2,6 +2,8 @@
 
 Entries are newest first.
 
+- 2026-12-02 | Migrated the entire split Market Extraction, Parser v10/Linker v7, Permanent PostgreSQL Archive (`market_archive`), Market Store, Coin Estimator (`market-private-pipeline-primary`, all 11 containers on an internal Docker mTLS bridge), both Telegram MTProto capture sessions (`account1`/`account2`), and native `shieldtrade-parser-api.service` (loopback `:18773`, retiring `shieldtrade-parser-tunnel.service`) from `65.109.220.59` + `65.109.216.187` onto Finland Primary (`65.109.214.203`), excluding retired shadow/debug backups.
+
 - 2026-12-02 | Finland Primary (`65.109.214.203`) provisioned with 4GiB swap, Docker 29.10.1, Nginx 1.28.3, SSH key-only hardening, and UFW preserving existing VPN tunnels (`1194/udp`, `51820/udp`, `8443-8444/udp`). Because the project currently has zero active end-users (`active_offers=0`, last trade `2026-09-02`), owner dropped the passive Shadow wait in favor of direct migration + active smoke testing on `65.109.214.203`.
 
 - 2026-12-02 | Owner stopped the 57-stage two-site autopilot and approved the lean 6-phase consolidation onto single Finland Primary (`65.109.214.203`: shared PostgreSQL/Redis for `app` + `bot` + unchanged Market profiles) plus Iran Standby (periodic encrypted snapshot sync, `WEB_WRITE_FENCED=true`). V1 emergency Iran cutover uses single-writer (`TRADING_WRITE_FENCED=true` on Finland); independent Bot + Iran-WebApp outage trading with conflict-free delta sync is deferred to post-cutover V2 while preserving `offer_public_id` and `change_log` hooks. Nightly market-close cutover keeps old Finland hosts off for 3–5d rollback before deletion.
