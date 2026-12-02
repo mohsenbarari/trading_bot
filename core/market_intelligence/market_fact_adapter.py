@@ -1626,6 +1626,7 @@ def run_postgres_adapter_cycle(
                         """,
                         (sid, high_seq),
                     )
+                    prev_seq = int(checkpoints.get(sid, 0))
                     cursor.execute(
                         """
                         UPDATE market_data.market_fact_outbox
@@ -1633,11 +1634,11 @@ def run_postgres_adapter_cycle(
                             envelope = '{}'::jsonb,
                             envelope_compacted_at_utc = COALESCE(envelope_compacted_at_utc, clock_timestamp())
                         WHERE stream_id = %s
+                          AND delivery_sequence > %s
                           AND delivery_sequence <= %s
-                          AND (acknowledged_at_utc IS NULL OR envelope_compacted_at_utc IS NULL)
                           AND dead_lettered_at_utc IS NULL
                         """,
-                        (sid, high_seq),
+                        (sid, prev_seq, high_seq),
                     )
 
     return AdapterReport(

@@ -77,9 +77,12 @@ class _FakePgCursor:
             )
             self._rows = []
         elif q.startswith("UPDATE market_data.market_fact_outbox"):
-            sid, high_seq = params
+            sid, prev_seq, high_seq = params
             for r in self._state["outbox"]:
-                if r["stream_id"] == sid and r["delivery_sequence"] <= int(high_seq):
+                if (
+                    r["stream_id"] == sid
+                    and int(prev_seq) < r["delivery_sequence"] <= int(high_seq)
+                ):
                     r["envelope"] = {}
                     r["compacted_at"] = "2026-12-02T12:00:00Z"
             self._rows = []
