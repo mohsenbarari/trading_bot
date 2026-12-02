@@ -119,12 +119,21 @@ fi
 if ss -uln | grep -q ':8444 '; then
   ufw allow 8444/udp comment 'sing-box existing'
 fi
-for vpn_if in wg-gale galeovpn; do
+for vpn_if in wg-gale galeovpn docker0; do
   if ip link show "${vpn_if}" >/dev/null 2>&1; then
     ufw route allow in on "${vpn_if}" out on eth0
     ufw route allow in on eth0 out on "${vpn_if}"
   fi
 done
+for br_if in $(ip -o link show | awk -F': ' '/br-/{print $2}'); do
+  ufw route allow in on "${br_if}" out on eth0
+done
+if nft list table inet gale_fi >/dev/null 2>&1; then
+  if ! nft list chain inet gale_fi forward | grep -q 'br-\*'; then
+    nft add rule inet gale_fi forward iifname '{ "docker0", "br-*" }' accept
+    nft add rule inet gale_fi forward oifname '{ "docker0", "br-*" }' accept
+  fi
+fi
 ufw --force enable
 
 log "6/6 Creating secure directory layout under ${DATA_ROOT}..."
