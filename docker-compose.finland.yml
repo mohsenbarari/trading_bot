@@ -1,0 +1,326 @@
+# =====================================================================
+# Docker Compose - Unified Finland Primary (WebApp + Telegram Bot + DB)
+# Co-located single-DB / single-Redis topology (65.109.214.203)
+# =====================================================================
+
+x-default-logging: &default_logging
+  driver: json-file
+  options:
+    max-size: "${DOCKER_LOG_MAX_SIZE:-20m}"
+    max-file: "${DOCKER_LOG_MAX_FILE:-5}"
+
+# API/WebApp container never receives Telegram Bot credentials.
+x-telegram-producer-role: &telegram_producer_role
+  TELEGRAM_DELIVERY_PRODUCER_MODE: ${TELEGRAM_DELIVERY_PRODUCER_MODE:-legacy}
+  TELEGRAM_DELIVERY_EXPECTED_EXECUTION_OWNER: ${TELEGRAM_DELIVERY_EXPECTED_EXECUTION_OWNER:-legacy}
+  TELEGRAM_DELIVERY_EXECUTION_OWNER: ${TELEGRAM_NON_BOT_DELIVERY_EXECUTION_OWNER:-legacy}
+  TELEGRAM_DELIVERY_QUEUE_WORKER_ENABLED: "false"
+  TELEGRAM_DELIVERY_QUEUE_CUTOVER_READY: "false"
+  TELEGRAM_MULTI_PUBLISHER_ENABLED: ${TELEGRAM_MULTI_PUBLISHER_ENABLED:-false}
+  TELEGRAM_B2B_DISPATCH_ENABLED: ${TELEGRAM_B2B_DISPATCH_ENABLED:-false}
+  TELEGRAM_DELIVERY_QUEUE_CHANNEL_EDITOR_ENABLED: "false"
+  TELEGRAM_PUBLISHER_1_ENABLED: "false"
+  TELEGRAM_PUBLISHER_2_ENABLED: "false"
+  TELEGRAM_PUBLISHER_3_ENABLED: "false"
+  TELEGRAM_PUBLISHER_4_ENABLED: "false"
+  TELEGRAM_PUBLISHER_5_ENABLED: "false"
+  BOT_TOKEN: ""
+  TELEGRAM_PUBLISHER_1_BOT_TOKEN: ""
+  TELEGRAM_PUBLISHER_2_BOT_TOKEN: ""
+  TELEGRAM_PUBLISHER_3_BOT_TOKEN: ""
+  TELEGRAM_PUBLISHER_4_BOT_TOKEN: ""
+  TELEGRAM_PUBLISHER_5_BOT_TOKEN: ""
+  TELEGRAM_DELIVERY_QUEUE_CHANNEL_EDITOR_BOT_TOKEN: ""
+  TELEGRAM_MONITORING_BOT_TOKEN: ""
+
+# Bot container owns Telegram execution and never receives SMS.ir credentials.
+x-telegram-bot-role: &telegram_bot_role
+  TELEGRAM_DELIVERY_PRODUCER_MODE: ${TELEGRAM_DELIVERY_PRODUCER_MODE:-legacy}
+  TELEGRAM_DELIVERY_EXPECTED_EXECUTION_OWNER: ${TELEGRAM_DELIVERY_EXPECTED_EXECUTION_OWNER:-legacy}
+  TELEGRAM_DELIVERY_EXECUTION_OWNER: ${TELEGRAM_DELIVERY_EXECUTION_OWNER:-legacy}
+  TELEGRAM_DELIVERY_QUEUE_WORKER_ENABLED: ${TELEGRAM_DELIVERY_QUEUE_WORKER_ENABLED:-false}
+  TELEGRAM_DELIVERY_QUEUE_CUTOVER_READY: ${TELEGRAM_DELIVERY_QUEUE_CUTOVER_READY:-false}
+  TELEGRAM_MULTI_PUBLISHER_ENABLED: ${TELEGRAM_MULTI_PUBLISHER_ENABLED:-false}
+  TELEGRAM_B2B_DISPATCH_ENABLED: ${TELEGRAM_B2B_DISPATCH_ENABLED:-false}
+  TELEGRAM_BOT_RUNTIME_ROLE: ${TELEGRAM_BOT_RUNTIME_ROLE:-all}
+  TELEGRAM_BOT_SPLIT_ENABLED: ${TELEGRAM_BOT_SPLIT_ENABLED:-false}
+  SMSIR_API_KEY: ""
+  OTP_SMS_AUTO_FALLBACK_ENABLED: "false"
+
+services:
+  app:
+    image: ${TRADING_BOT_IMAGE:-trading_bot_base}
+    logging: *default_logging
+    container_name: trading_bot_app
+    restart: always
+    command: sh -c "exec uvicorn main:app --host 0.0.0.0 --port 8000 --workers ${API_WORKERS:-4}"
+    environment:
+      <<: *telegram_producer_role
+      TZ: UTC
+      SERVER_MODE: iran
+      CO_LOCATED_FINLAND_MODE: "true"
+      WEB_WRITE_FENCED: ${WEB_WRITE_FENCED:-false}
+      TRADING_WRITE_FENCED: ${TRADING_WRITE_FENCED:-false}
+      CHANGE_LOG_RETENTION_HOURS: ${CHANGE_LOG_RETENTION_HOURS:-168}
+      TRADING_BOT_SERVICE: api
+      TRADING_BOT_METRICS_BACKEND: ${TRADING_BOT_METRICS_BACKEND:-memory}
+      AUDIT_TRAIL_PATH: ${AUDIT_TRAIL_PATH:-/app/audit_trail/audit.jsonl}
+      API_WORKERS: ${API_WORKERS:-4}
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-12}
+      DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-8}
+      DB_POOL_RECYCLE_SECONDS: ${DB_POOL_RECYCLE_SECONDS:-3600}
+      BACKGROUND_JOBS_ENABLED: ${BACKGROUND_JOBS_ENABLED:-true}
+      COIN_INTELLIGENCE_INFERENCE_PREVIEW_ENABLED: ${PRODUCTION_COIN_INFERENCE_PREVIEW_ENABLED:-false}
+      COIN_INTELLIGENCE_INFERENCE_SELECTION_ENABLED: ${PRODUCTION_COIN_INFERENCE_SELECTION_ENABLED:-false}
+      COIN_INTELLIGENCE_INFERENCE_AUTO_SELECTION_ENABLED: ${PRODUCTION_COIN_INFERENCE_AUTO_SELECTION_ENABLED:-false}
+      COIN_INTELLIGENCE_INFERENCE_SNAPSHOT_PATH: /app/runtime/coin-inference/coin-rates.json
+      PRODUCT_ESTIMATOR_SNAPSHOT_MODE: ${PRODUCTION_PRODUCT_ESTIMATOR_SNAPSHOT_MODE:-LEGACY}
+      PRODUCT_ESTIMATOR_PRIVATE_SHADOW_SNAPSHOT_PATH: ${PRODUCTION_PRODUCT_ESTIMATOR_APP_PRIVATE_SHADOW_SNAPSHOT_PATH:-}
+      PRODUCT_ESTIMATOR_PRIVATE_PRIMARY_SNAPSHOT_PATH: ${PRODUCTION_PRODUCT_ESTIMATOR_APP_PRIVATE_PRIMARY_SNAPSHOT_PATH:-}
+      PRODUCT_ESTIMATOR_SNAPSHOT_MAX_AGE_SECONDS: ${PRODUCTION_PRODUCT_ESTIMATOR_SNAPSHOT_MAX_AGE_SECONDS:-120}
+      OFFER_MODEL_PRICE_GUARD_ENABLED: ${PRODUCTION_OFFER_MODEL_PRICE_GUARD_ENABLED:-false}
+      OFFER_MODEL_PRICE_GUARD_MAX_SNAPSHOT_AGE_SECONDS: ${PRODUCTION_COIN_INFERENCE_MAXIMUM_AGE_SECONDS:-120}
+    volumes:
+      - uploads_data:/app/uploads
+      - audit_data:/app/audit_trail
+      - type: bind
+        source: ${PRODUCTION_COIN_INFERENCE_SNAPSHOT_HOST_DIR:-/srv/trading-bot/production-data/coin-intelligence/production-runtime}
+        target: /app/runtime/coin-inference
+        read_only: true
+      - type: bind
+        source: ${PRODUCTION_PRODUCT_ESTIMATOR_APP_SNAPSHOT_HOST_DIR:-/srv/trading-bot/production-data/coin-intelligence/production-runtime}
+        target: /app/runtime/product-estimator
+        read_only: true
+        bind:
+          create_host_path: false
+    ports:
+      - "127.0.0.1:8000:8000"
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    env_file:
+      - .env
+    depends_on:
+      migration:
+        condition: service_completed_successfully
+      redis:
+        condition: service_started
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "python -c \"import sys, urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/config', timeout=5).read(); sys.exit(0)\"",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+    networks:
+      - trading_net
+
+  bot:
+    image: ${TRADING_BOT_IMAGE:-trading_bot_base}
+    logging: *default_logging
+    container_name: trading_bot_bot
+    restart: always
+    command: python run_bot.py
+    environment:
+      <<: *telegram_bot_role
+      TZ: UTC
+      SERVER_MODE: foreign
+      CO_LOCATED_FINLAND_MODE: "true"
+      CO_LOCATED_INTERNAL_API_URL: "http://app:8000"
+      TRADING_WRITE_FENCED: ${TRADING_WRITE_FENCED:-false}
+      TRADING_BOT_SERVICE: bot
+      TRADING_BOT_METRICS_BACKEND: ${TRADING_BOT_METRICS_BACKEND:-memory}
+      DB_POOL_SIZE: ${DB_BOT_POOL_SIZE:-15}
+      DB_MAX_OVERFLOW: ${DB_BOT_MAX_OVERFLOW:-10}
+      DB_POOL_RECYCLE_SECONDS: ${DB_POOL_RECYCLE_SECONDS:-3600}
+      COIN_INTELLIGENCE_INFERENCE_PREVIEW_ENABLED: ${PRODUCTION_COIN_INFERENCE_PREVIEW_ENABLED:-false}
+      COIN_INTELLIGENCE_INFERENCE_SELECTION_ENABLED: ${PRODUCTION_COIN_INFERENCE_SELECTION_ENABLED:-false}
+      COIN_INTELLIGENCE_INFERENCE_AUTO_SELECTION_ENABLED: ${PRODUCTION_COIN_INFERENCE_AUTO_SELECTION_ENABLED:-false}
+      COIN_INTELLIGENCE_INFERENCE_SNAPSHOT_PATH: /app/runtime/coin-inference/coin-rates.json
+      PRODUCT_ESTIMATOR_SNAPSHOT_MODE: ${PRODUCTION_PRODUCT_ESTIMATOR_SNAPSHOT_MODE:-LEGACY}
+      PRODUCT_ESTIMATOR_PRIVATE_SHADOW_SNAPSHOT_PATH: ${PRODUCTION_PRODUCT_ESTIMATOR_BOT_PRIVATE_SHADOW_SNAPSHOT_PATH:-}
+      PRODUCT_ESTIMATOR_PRIVATE_PRIMARY_SNAPSHOT_PATH: ${PRODUCTION_PRODUCT_ESTIMATOR_BOT_PRIVATE_PRIMARY_SNAPSHOT_PATH:-}
+      PRODUCT_ESTIMATOR_SNAPSHOT_MAX_AGE_SECONDS: ${PRODUCTION_PRODUCT_ESTIMATOR_SNAPSHOT_MAX_AGE_SECONDS:-120}
+      OFFER_MODEL_PRICE_GUARD_ENABLED: ${PRODUCTION_OFFER_MODEL_PRICE_GUARD_ENABLED:-false}
+      OFFER_MODEL_PRICE_GUARD_MAX_SNAPSHOT_AGE_SECONDS: ${PRODUCTION_COIN_INFERENCE_MAXIMUM_AGE_SECONDS:-120}
+    volumes:
+      - uploads_data:/app/uploads
+      - audit_data:/app/audit_trail
+      - type: bind
+        source: ${PRODUCTION_COIN_INFERENCE_SNAPSHOT_HOST_DIR:-/srv/trading-bot/production-data/coin-intelligence/production-runtime}
+        target: /app/runtime/coin-inference
+        read_only: true
+      - type: bind
+        source: ${PRODUCTION_PRODUCT_ESTIMATOR_BOT_SNAPSHOT_HOST_DIR:-/srv/trading-bot/production-data/coin-intelligence/production-runtime}
+        target: /app/runtime/product-estimator
+        read_only: true
+        bind:
+          create_host_path: false
+    env_file:
+      - .env
+    depends_on:
+      migration:
+        condition: service_completed_successfully
+      redis:
+        condition: service_started
+    networks:
+      - trading_net
+
+  bot_executor:
+    image: ${TRADING_BOT_IMAGE:-trading_bot_base}
+    logging: *default_logging
+    container_name: trading_bot_bot_executor
+    restart: always
+    profiles:
+      - bot-executor
+    command: python run_bot.py
+    environment:
+      <<: *telegram_bot_role
+      TZ: UTC
+      SERVER_MODE: foreign
+      CO_LOCATED_FINLAND_MODE: "true"
+      CO_LOCATED_INTERNAL_API_URL: "http://app:8000"
+      TRADING_WRITE_FENCED: ${TRADING_WRITE_FENCED:-false}
+      TRADING_BOT_SERVICE: bot
+      TELEGRAM_BOT_RUNTIME_ROLE: executor
+      TELEGRAM_BOT_SPLIT_ENABLED: "true"
+      TRADING_BOT_METRICS_BACKEND: ${TRADING_BOT_METRICS_BACKEND:-memory}
+      DB_POOL_SIZE: ${DB_EXECUTOR_POOL_SIZE:-15}
+      DB_MAX_OVERFLOW: ${DB_EXECUTOR_MAX_OVERFLOW:-10}
+      DB_POOL_RECYCLE_SECONDS: ${DB_POOL_RECYCLE_SECONDS:-3600}
+    volumes:
+      - uploads_data:/app/uploads
+      - audit_data:/app/audit_trail
+    env_file:
+      - .env
+    depends_on:
+      migration:
+        condition: service_completed_successfully
+      redis:
+        condition: service_started
+    networks:
+      - trading_net
+
+  migration:
+    image: ${TRADING_BOT_IMAGE:-trading_bot_base}
+    logging: *default_logging
+    container_name: trading_bot_migration
+    command:
+      - sh
+      - -c
+      - python manage.py && python scripts/align_trade_number_sequence.py
+    environment:
+      <<: *telegram_producer_role
+      TZ: UTC
+      SERVER_MODE: foreign
+      CO_LOCATED_FINLAND_MODE: "true"
+      TRADING_BOT_SERVICE: migration
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-8}
+      DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-4}
+      DB_POOL_RECYCLE_SECONDS: ${DB_POOL_RECYCLE_SECONDS:-3600}
+    env_file:
+      - .env
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - trading_net
+
+  db:
+    image: postgres:15-alpine
+    logging: *default_logging
+    container_name: trading_bot_db
+    restart: always
+    command:
+      - postgres
+      - -c
+      - max_connections=${POSTGRES_MAX_CONNECTIONS:-300}
+      - -c
+      - timezone=UTC
+      - -c
+      - log_timezone=UTC
+      - -c
+      - shared_buffers=${POSTGRES_SHARED_BUFFERS:-4GB}
+      - -c
+      - effective_cache_size=${POSTGRES_EFFECTIVE_CACHE_SIZE:-12GB}
+      - -c
+      - work_mem=${POSTGRES_WORK_MEM:-8MB}
+      - -c
+      - maintenance_work_mem=${POSTGRES_MAINTENANCE_WORK_MEM:-512MB}
+      - -c
+      - random_page_cost=${POSTGRES_RANDOM_PAGE_COST:-1.1}
+      - -c
+      - effective_io_concurrency=${POSTGRES_EFFECTIVE_IO_CONCURRENCY:-200}
+      - -c
+      - checkpoint_timeout=${POSTGRES_CHECKPOINT_TIMEOUT:-15min}
+      - -c
+      - max_wal_size=${POSTGRES_MAX_WAL_SIZE:-2GB}
+      - -c
+      - min_wal_size=${POSTGRES_MIN_WAL_SIZE:-512MB}
+      - -c
+      - wal_buffers=${POSTGRES_WAL_BUFFERS:-16MB}
+    environment:
+      TZ: UTC
+      PGTZ: UTC
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data/
+    networks:
+      - trading_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    logging: *default_logging
+    container_name: trading_bot_redis
+    command:
+      - redis-server
+      - --appendonly
+      - ${REDIS_APPENDONLY:-yes}
+      - --appendfsync
+      - ${REDIS_APPENDFSYNC:-everysec}
+      - --maxmemory
+      - ${REDIS_MAXMEMORY:-0}
+      - --maxmemory-policy
+      - ${REDIS_MAXMEMORY_POLICY:-noeviction}
+    environment:
+      TZ: UTC
+    volumes:
+      - redis_data:/data
+    restart: always
+    networks:
+      - trading_net
+
+  tileserver:
+    image: maptiler/tileserver-gl:latest
+    logging: *default_logging
+    container_name: trading_bot_tileserver
+    restart: always
+    environment:
+      TZ: UTC
+    volumes:
+      - ./map_data:/data
+    ports:
+      - "127.0.0.1:8088:8080"
+    networks:
+      - trading_net
+
+networks:
+  trading_net:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  redis_data:
+  uploads_data:
+  audit_data:

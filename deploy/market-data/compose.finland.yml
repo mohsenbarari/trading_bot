@@ -1,0 +1,51 @@
+# =====================================================================
+# Co-located Finland Primary Market Overlay
+# Usage (with MARKET_PRIVATE_BIND_IP=127.0.0.1, MARKET_BOT_PRIVATE_IP=172.29.240.12,
+# MARKET_WEB_PRIVATE_IP=172.29.240.22, MARKET_WEB_SNAPSHOT_RECEIVER_PORT=9444):
+#   docker compose -f deploy/market-data/compose.yml \
+#     -f deploy/market-data/compose.web.yml \
+#     -f deploy/market-data/compose.bot.yml \
+#     -f deploy/market-data/compose.finland.yml \
+#     --profile web --profile bot up -d
+# =====================================================================
+
+services:
+  market-fact-sync-worker:
+    environment:
+      MARKET_FACT_RECEIVER_HOST: "${MARKET_FINLAND_BOT_RECEIVER_IP:-172.29.240.12}"
+      MARKET_FACT_RECEIVER_PORT: "9443"
+    networks:
+      market-backend: {}
+      market-transport:
+        ipv4_address: "${MARKET_FINLAND_FACT_SYNC_IP:-172.29.240.11}"
+
+  market-fact-receiver:
+    environment:
+      MARKET_PIPELINE_ALLOWED_PEER_IP: "${MARKET_FINLAND_FACT_SYNC_IP:-172.29.240.11}"
+    networks:
+      market-transport:
+        ipv4_address: "${MARKET_FINLAND_BOT_RECEIVER_IP:-172.29.240.12}"
+
+  estimator-snapshot-sender:
+    environment:
+      MARKET_SNAPSHOT_RECEIVER_HOST: "${MARKET_FINLAND_WEB_RECEIVER_IP:-172.29.240.22}"
+      MARKET_SNAPSHOT_RECEIVER_PORT: "9443"
+    networks:
+      market-bot-internal: {}
+      market-transport:
+        ipv4_address: "${MARKET_FINLAND_SNAPSHOT_SENDER_IP:-172.29.240.21}"
+
+  estimator-snapshot-receiver:
+    environment:
+      MARKET_PIPELINE_ALLOWED_PEER_IP: "${MARKET_FINLAND_SNAPSHOT_SENDER_IP:-172.29.240.21}"
+    networks:
+      market-backend: {}
+      market-transport:
+        ipv4_address: "${MARKET_FINLAND_WEB_RECEIVER_IP:-172.29.240.22}"
+
+networks:
+  market-transport:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: "${MARKET_FINLAND_TRANSPORT_SUBNET:-172.29.240.0/24}"

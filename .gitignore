@@ -102,6 +102,7 @@ docs/archive/*
 !docs/architecture/
 docs/architecture/*
 !docs/architecture/FINLAND_PRIMARY_TARGET.md
+!docs/architecture/LEAN_FINLAND_CONSOLIDATION_RUNBOOK.md
 .env
 .env.test
 .env.staging

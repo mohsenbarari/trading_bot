@@ -73,6 +73,14 @@ def align_trade_number_sequence(database_url: str, server_mode: str) -> tuple[st
                 (TRADE_NUMBER_INCREMENT, parity),
             )
             max_partition_trade_number = cursor.fetchone()[0]
+            if str(os.environ.get("CO_LOCATED_FINLAND_MODE") or "").strip().lower() in {"1", "true", "yes"}:
+                cursor.execute("SELECT MAX(trade_number) FROM trades")
+                overall_max = cursor.fetchone()[0]
+                if overall_max is not None:
+                    max_partition_trade_number = max(
+                        int(max_partition_trade_number or 0),
+                        int(overall_max),
+                    )
             target, effective_next = plan_trade_number_alignment(
                 server_mode=normalized_mode,
                 last_value=int(last_value),
