@@ -354,13 +354,20 @@ def verify_shared_tables_and_build_maps(
             for r in bot_rows
         }
         if set(web_indexed.keys()) != set(bot_indexed.keys()):
-            only_w = len(set(web_indexed) - set(bot_indexed))
-            only_b = len(set(bot_indexed) - set(web_indexed))
-            raise MergeParityError(
-                f"SYNC table '{tname}' row-set mismatch (web={len(web_rows)}, bot={len(bot_rows)}, "
-                f"only_web={only_w}, only_bot={only_b})"
-            )
-        for key, w_row in web_indexed.items():
+            only_w_keys = set(web_indexed) - set(bot_indexed)
+            only_b_keys = set(bot_indexed) - set(web_indexed)
+            # Bot-originated direct Queue-v1 outbox rows (e.g. queue_action:*) are
+            # legitimately written only on Bot-Finland without change_log sync; we
+            # import them during merge while still rejecting any missing Web row.
+            if tname == "telegram_notification_outbox" and not only_w_keys:
+                pass
+            else:
+                raise MergeParityError(
+                    f"SYNC table '{tname}' row-set mismatch (web={len(web_rows)}, bot={len(bot_rows)}, "
+                    f"only_web={len(only_w_keys)}, only_bot={len(only_b_keys)})"
+                )
+        for key in set(web_indexed) & set(bot_indexed):
+            w_row = web_indexed[key]
             b_row = bot_indexed[key]
             w_hash = _business_digest_for_row(tname, w_row, user_key_by_id=web_user_key_by_id)
             b_hash = _business_digest_for_row(tname, b_row, user_key_by_id=bot_user_key_by_id)
@@ -371,7 +378,7 @@ def verify_shared_tables_and_build_maps(
         if tname in map_needed_tables:
             id_maps[tname] = {
                 int(bot_indexed[k]["id"]): int(web_indexed[k]["id"])
-                for k in bot_indexed
+                for k in (set(web_indexed) & set(bot_indexed))
                 if bot_indexed[k].get("id") is not None and web_indexed[k].get("id") is not None
             }
 
@@ -476,7 +483,7 @@ def _merge_bot_tables_and_hydrate(
     report: MergeReport,
 ) -> None:
     user_map = id_maps["users"]
-    outbox_map = id_maps.get("telegram_notification_outbox", {})
+    outbox_map = dict(id_maps.get("telegram_notification_outbox", {}))
 
     def map_user(uid: Any) -> int | None:
         if uid is None:
@@ -511,6 +518,22 @@ def _merge_bot_tables_and_hydrate(
         if mapped is None:
             raise MergeError(f"Unmapped Bot telegram_delivery_jobs.id={jid}")
         return mapped
+
+    # 1b. Import any Bot-only telegram_notification_outbox rows (e.g. queue_action:*)
+    # before dependent sagas/anchors reference outbox_map.
+    outbox_ins, extra_outbox_map = _upsert_rows_by_natural_key(
+        target_conn,
+        "telegram_notification_outbox",
+        _fetch_dicts(bot_conn, "telegram_notification_outbox"),
+        key_fn=lambda r: (str(r["dedupe_key"]),),
+        transform_fn=lambda r: {
+            **r,
+            "recipient_user_id": map_user(r.get("recipient_user_id")),
+            "queue_job_id": map_job(r.get("queue_job_id")),
+        },
+    )
+    outbox_map.update(extra_outbox_map)
+    report.bot_rows_imported["telegram_notification_outbox"] = outbox_ins
 
     # 2. Dependent Queue-v1 tables
     table_specs = (
