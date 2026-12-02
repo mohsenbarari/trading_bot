@@ -52,28 +52,37 @@ fi
 printf 'vm.swappiness=10\n' > /etc/sysctl.d/99-trading-bot-swap.conf
 sysctl --system >/dev/null
 
-log "2/6 Installing baseline packages (ufw, nginx, certbot, jq, zstd, openssl, ca-certificates, curl)..."
+log "2/6 Installing baseline packages (ufw, nginx, certbot, postgresql-client, rsync, jq, zstd, openssl, ca-certificates, curl)..."
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq ufw nginx certbot python3-certbot-nginx jq zstd openssl ca-certificates curl gnupg
+apt-get install -y -qq ufw nginx certbot python3-certbot-nginx postgresql-client rsync jq zstd openssl ca-certificates curl gnupg
 
-log "3/6 Installing Docker Engine and Compose plugin if absent..."
+log "3/6 Installing Docker Engine and Compose v2 plugin if absent..."
 if ! command -v docker >/dev/null 2>&1; then
-  install -m 0755 -d /etc/apt/keyrings
-  if [[ ! -f /etc/apt/keyrings/docker.asc ]]; then
-    curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
-    chmod a+r /etc/apt/keyrings/docker.asc
-  fi
   . /etc/os-release
-  echo \
-    "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu ${VERSION_CODENAME} stable" \
-    > /etc/apt/sources.list.d/docker.list
-  apt-get update -qq
-  apt-get install -y -qq docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+  if curl -fsSI "https://download.docker.com/linux/ubuntu/dists/${VERSION_CODENAME}/Release" >/dev/null 2>&1; then
+    install -m 0755 -d /etc/apt/keyrings
+    if [[ ! -f /etc/apt/keyrings/docker.asc ]]; then
+      curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+      chmod a+r /etc/apt/keyrings/docker.asc
+    fi
+    echo \
+      "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu ${VERSION_CODENAME} stable" \
+      > /etc/apt/sources.list.d/docker.list
+    apt-get update -qq
+    apt-get install -y -qq docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+  else
+    log "Docker upstream repo has no '${VERSION_CODENAME}' dist yet; installing Ubuntu native docker.io + docker-compose-v2..."
+    apt-get install -y -qq docker.io docker-compose-v2
+  fi
 fi
 systemctl enable --now docker
 
 log "4/6 Hardening SSH configuration and boot persistence..."
+if [[ ! -s /root/.ssh/authorized_keys ]]; then
+  echo "Error: /root/.ssh/authorized_keys is missing or empty; refusing to disable password authentication." >&2
+  exit 1
+fi
 mkdir -p /etc/ssh/sshd_config.d
 cat > "${SSH_DROPIN}" <<'EOF'
 PasswordAuthentication no
@@ -87,17 +96,35 @@ ClientAliveCountMax 3
 EOF
 sshd -t
 if systemctl list-unit-files | grep -q '^ssh\.socket'; then
-  systemctl enable ssh.socket || true
+  systemctl enable --now ssh.socket || true
 fi
 systemctl enable ssh || true
-systemctl reload ssh
+systemctl reload-or-restart ssh || true
 
-log "5/6 Configuring UFW host firewall (22, 80, 443 only)..."
+log "5/6 Configuring UFW host firewall (22, 80, 443 + existing VPN tunnels if present)..."
 ufw default deny incoming
 ufw default allow outgoing
 ufw allow 22/tcp comment 'SSH'
 ufw allow 80/tcp comment 'HTTP ACME/Redirect'
 ufw allow 443/tcp comment 'HTTPS WebApp'
+if ss -uln | grep -q ':1194 '; then
+  ufw allow 1194/udp comment 'OpenVPN existing'
+fi
+if ss -uln | grep -q ':51820 '; then
+  ufw allow 51820/udp comment 'WireGuard existing'
+fi
+if ss -uln | grep -q ':8443 '; then
+  ufw allow 8443/udp comment 'sing-box existing'
+fi
+if ss -uln | grep -q ':8444 '; then
+  ufw allow 8444/udp comment 'sing-box existing'
+fi
+for vpn_if in wg-gale galeovpn; do
+  if ip link show "${vpn_if}" >/dev/null 2>&1; then
+    ufw route allow in on "${vpn_if}" out on eth0
+    ufw route allow in on eth0 out on "${vpn_if}"
+  fi
+done
 ufw --force enable
 
 log "6/6 Creating secure directory layout under ${DATA_ROOT}..."
