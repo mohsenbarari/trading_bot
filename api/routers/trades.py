@@ -113,7 +113,7 @@ from models.offer_request import (
 from models.trade import Trade, TradeType, TradeStatus
 from models.commodity import Commodity, CommodityAlias
 from api.deps import EffectiveOwnerActor, get_current_user, get_effective_owner_actor_context
-from core.server_routing import KNOWN_SERVERS, current_server, is_remote_home, normalize_server
+from core.server_routing import KNOWN_SERVERS, current_server, is_local_home, is_remote_home, normalize_server
 from core.offer_overtime_request_forwarding import forward_overtime_requester_cancel
 from core.telegram_trade_callbacks import build_channel_trade_callback_data
 from core.trade_forwarding import forward_trade_to_home_server, verify_internal_signature
@@ -2727,7 +2727,7 @@ def _validate_completed_idempotent_replay_trade(
     ledger_idempotency_key = (getattr(ledger, "idempotency_key", None) or "").strip()
     ledger_home_server = normalize_server(getattr(ledger, "request_home_server", None), default="")
 
-    if ledger_home_server != current_server():
+    if not ledger_home_server or not is_local_home(ledger_home_server, active_server=current_server()):
         mismatches.append("request_home_server")
     if ledger_offer_id != trade_data.offer_id:
         mismatches.append("ledger_offer_id")
@@ -3641,7 +3641,7 @@ async def _execute_trade_authoritatively(
     actor_user = context.actor_user
     request_source_surface = _normalize_trade_request_surface(request_source_surface)
     request_source_server = normalize_server(request_source_server, current_server())
-    defer_cross_server_side_effects = request_source_server != current_server()
+    defer_cross_server_side_effects = not is_local_home(request_source_server, active_server=current_server())
     defer_noncritical_side_effects = defer_cross_server_side_effects or request_pre_gated
     timing_started_at = time_module.perf_counter()
     timing_last_mark = timing_started_at
@@ -4988,7 +4988,7 @@ async def get_overtime_request(
         now=datetime.utcnow(),
     )
     payload["request_home_server"] = home
-    payload["is_local_home"] = home == current_server()
+    payload["is_local_home"] = is_local_home(home, active_server=current_server())
     return payload
 
 
@@ -5014,7 +5014,7 @@ async def approve_overtime_request(
     if ledger is None or not _is_overtime_offer_request(ledger):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="درخواست وقت اضافه یافت نشد.")
     home = normalize_server(getattr(ledger, "request_home_server", None), current_server())
-    if home != current_server():
+    if not is_local_home(home, active_server=current_server()):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="این درخواست فقط روی سرور مرجع لفظ قابل تأیید است.",
@@ -5104,7 +5104,7 @@ async def reject_overtime_request(
     if ledger is None or not _is_overtime_offer_request(ledger):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="درخواست وقت اضافه یافت نشد.")
     home = normalize_server(getattr(ledger, "request_home_server", None), current_server())
-    if home != current_server():
+    if not is_local_home(home, active_server=current_server()):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="این درخواست فقط روی سرور مرجع لفظ قابل رد است.",
@@ -5150,7 +5150,7 @@ async def cancel_overtime_request(
             )
         )
     home = normalize_server(getattr(ledger, "request_home_server", None), current_server())
-    if home != current_server():
+    if not is_local_home(home, active_server=current_server()):
         source = normalize_server(
             getattr(ledger, "request_source_server", None),
             current_server(),

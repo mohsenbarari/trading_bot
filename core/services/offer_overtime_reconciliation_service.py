@@ -17,7 +17,12 @@ from sqlalchemy.orm import selectinload
 
 from core.offer_lifecycle import compute_lifecycle_deadlines, read_overtime_minutes_snapshot
 from core.overtime_observability import emit_overtime_signal, log_overtime_event
-from core.server_routing import current_server, normalize_server
+from core.server_routing import (
+    current_server,
+    home_server_local_clause,
+    is_local_home,
+    normalize_server,
+)
 from core.services.offer_overtime_request_service import (
     OvertimeRequestError,
     expire_decision,
@@ -95,7 +100,7 @@ def _is_current_home_request(row: OfferRequest | object) -> bool:
         getattr(row, "request_home_server", None),
         default="",
     )
-    return bool(home and home == current_server())
+    return bool(home and is_local_home(home, active_server=current_server()))
 
 
 def _finding(
@@ -123,7 +128,7 @@ async def _nonterminal_status_counts(db: AsyncSession) -> dict[str, int]:
             select(OfferRequest.result_status, func.count(OfferRequest.id))
             .where(
                 OfferRequest.workflow_kind == OfferRequestWorkflow.OVERTIME,
-                OfferRequest.request_home_server == current_server(),
+                home_server_local_clause(OfferRequest.request_home_server, active_server=current_server()),
                 OfferRequest.result_status.in_(OVERTIME_NONTERMINAL_STATUSES),
             )
             .group_by(OfferRequest.result_status)
@@ -142,7 +147,7 @@ async def _count_silent_owners(db: AsyncSession, *, now: datetime) -> int:
             )
             .where(
                 OfferRequest.workflow_kind == OfferRequestWorkflow.OVERTIME,
-                OfferRequest.request_home_server == current_server(),
+                home_server_local_clause(OfferRequest.request_home_server, active_server=current_server()),
                 OfferRequest.result_status
                 == OfferRequestStatus.OVERTIME_DECISION_EXPIRED,
                 OfferRequest.terminal_reason == "decision_timeout",
@@ -179,7 +184,7 @@ async def collect_overtime_reconciliation_findings(
                 .options(selectinload(OfferRequest.offer))
                 .where(
                     OfferRequest.workflow_kind == OfferRequestWorkflow.OVERTIME,
-                    OfferRequest.request_home_server == current_server(),
+                    home_server_local_clause(OfferRequest.request_home_server, active_server=current_server()),
                     OfferRequest.result_status.in_(OVERTIME_NONTERMINAL_STATUSES),
                 )
                 .order_by(OfferRequest.id.asc())
@@ -323,7 +328,7 @@ async def collect_overtime_reconciliation_findings(
                 select(OfferRequest)
                 .where(
                     OfferRequest.workflow_kind == OfferRequestWorkflow.OVERTIME,
-                    OfferRequest.request_home_server == current_server(),
+                    home_server_local_clause(OfferRequest.request_home_server, active_server=current_server()),
                     OfferRequest.result_status == OfferRequestStatus.COMPLETED_TRADE,
                     or_(
                         OfferRequest.resulting_trade_id.is_(None),
@@ -397,7 +402,7 @@ async def reconcile_overtime_requests(
                         select(OfferRequest)
                         .where(
                             OfferRequest.request_public_id.in_(tuple(by_request.keys())),
-                            OfferRequest.request_home_server == current_server(),
+                            home_server_local_clause(OfferRequest.request_home_server, active_server=current_server()),
                         )
                         .with_for_update()
                     )
@@ -552,7 +557,7 @@ async def expire_overdue_presented_decisions(
                 select(OfferRequest)
                 .where(
                     OfferRequest.workflow_kind == OfferRequestWorkflow.OVERTIME,
-                    OfferRequest.request_home_server == current_server(),
+                    home_server_local_clause(OfferRequest.request_home_server, active_server=current_server()),
                     OfferRequest.result_status == OfferRequestStatus.OVERTIME_PRESENTED,
                     OfferRequest.decision_deadline_at.is_not(None),
                 )
@@ -620,7 +625,7 @@ async def expire_overdue_delivering_requests(
                 select(OfferRequest)
                 .where(
                     OfferRequest.workflow_kind == OfferRequestWorkflow.OVERTIME,
-                    OfferRequest.request_home_server == current_server(),
+                    home_server_local_clause(OfferRequest.request_home_server, active_server=current_server()),
                     OfferRequest.result_status == OfferRequestStatus.OVERTIME_DELIVERING,
                     OfferRequest.telegram_message_id.is_(None),
                 )

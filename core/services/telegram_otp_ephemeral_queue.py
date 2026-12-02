@@ -26,7 +26,7 @@ from core.registration_contracts import (
     TelegramOTPDeliveryOutcome,
     TelegramOTPDeliveryResponse,
 )
-from core.server_routing import SERVER_FOREIGN, current_server
+from core.server_routing import SERVER_FOREIGN, current_server, is_co_located_finland_mode
 from core.telegram_delivery_queue_limiter import configured_redis_telegram_delivery_limiter
 from core.telegram_delivery_runtime_policy import assert_telegram_provider_execution_authority
 from core.utils import utc_now
@@ -253,7 +253,7 @@ async def enqueue_telegram_otp_and_wait(
     command: TelegramOTPDeliveryCommand,
     timeout_seconds: float = OTP_EQ_WAIT_SECONDS,
 ) -> TelegramOTPDeliveryResponse:
-    if current_server() != SERVER_FOREIGN:
+    if current_server() != SERVER_FOREIGN and not is_co_located_finland_mode(settings):
         raise RuntimeError("telegram_otp_delivery_requires_foreign")
     now = utc_now()
     expires_at = command.expires_at.astimezone(timezone.utc)

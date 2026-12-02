@@ -149,7 +149,7 @@ from models.offer_request import OfferRequest
 from models.trade import Trade, TradeStatus
 from models.commodity import Commodity
 from api.deps import EffectiveOwnerActor, get_current_user, get_current_user_optional, get_effective_owner_actor_context
-from core.server_routing import SERVER_IRAN, current_server, is_remote_home, normalize_server
+from core.server_routing import SERVER_IRAN, current_server, is_local_home, is_remote_home, normalize_server
 
 
 logger = logging.getLogger(__name__)
@@ -2839,7 +2839,7 @@ async def _expire_offer_internal_with_receipt(
 
         if not offer:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="لفظ یافت نشد.")
-        if normalize_server(getattr(offer, "home_server", None), target_server) != target_server:
+        if not is_local_home(getattr(offer, "home_server", None), active_server=target_server):
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="این سرور مرجع لفظ نیست.")
         if offer.user_id != canonical_payload["owner_user_id"]:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="شما مالک این لفظ نیستید.")
@@ -2992,7 +2992,7 @@ async def expire_offer_internal(
     if getattr(offer, "id", None) is None:
         offer.id = internal_data.offer_id
 
-    if normalize_server(getattr(offer, "home_server", None), target_server) != target_server:
+    if not is_local_home(getattr(offer, "home_server", None), active_server=target_server):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="این سرور مرجع لفظ نیست.")
 
     if internal_data.offer_public_id and getattr(offer, "offer_public_id", None) != internal_data.offer_public_id:

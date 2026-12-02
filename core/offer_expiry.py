@@ -23,7 +23,11 @@ from core.db import AsyncSessionLocal
 from core.config import settings
 from core.background_job_authority import JOB_OFFER_EXPIRY, assert_background_job_authority
 from core.job_logging import RepeatedErrorLogger, duration_ms_since, job_context
-from core.server_routing import current_server
+from core.server_routing import (
+    current_server,
+    home_server_local_clause,
+    home_server_remote_clause,
+)
 from core import telegram_gateway
 from core.services.offer_expiry_service import (
     OfferExpiryCommand,
@@ -298,7 +302,7 @@ async def _load_local_stale_active_offers(session, *, now, normal_lifetime_minut
         .options(selectinload(Offer.commodity))
         .where(
             Offer.status == OfferStatus.ACTIVE,
-            Offer.home_server == current_server(),
+            home_server_local_clause(Offer.home_server, active_server=current_server()),
             Offer.created_at <= earliest_possible_cutoff,
         )
     )
@@ -349,7 +353,7 @@ async def apply_remote_stale_channel_state(
         .where(
             Offer.status == OfferStatus.ACTIVE,
             Offer.home_server.isnot(None),
-            Offer.home_server != current_server(),
+            home_server_remote_clause(Offer.home_server, active_server=current_server()),
             Offer.channel_message_id.isnot(None),
             Offer.created_at <= earliest_possible_cutoff,
         )
@@ -411,7 +415,7 @@ async def get_next_expiry_delay_seconds() -> float:
         result = await session.execute(
             select(Offer.created_at, Offer.overtime_minutes_snapshot).where(
                 Offer.status == OfferStatus.ACTIVE,
-                Offer.home_server == current_server(),
+                home_server_local_clause(Offer.home_server, active_server=current_server()),
             )
         )
         rows = result.all()

@@ -18,7 +18,7 @@ from core.offer_expiry_contracts import (
     build_offer_expiry_forward_payload,
 )
 from core.offer_expiry_forwarding import forward_offer_expiry_to_home_server
-from core.server_routing import current_server, normalize_server
+from core.server_routing import current_server, is_local_home, normalize_server
 from core.services.offer_expiry_gate import try_acquire_offer_expiry_gate
 from core.services.offer_expiry_service import (
     OfferAlreadyInactiveError,
@@ -258,7 +258,7 @@ async def _cancel_local_candidate(
                     error_code="owner_mismatch",
                     detail="مالک لفظ با درخواست همخوانی ندارد.",
                 )
-            if normalize_server(getattr(offer, "home_server", None), current_server()) != current_server():
+            if not is_local_home(getattr(offer, "home_server", None), active_server=current_server()):
                 await db.rollback()
                 return _item(
                     candidate,
@@ -408,7 +408,7 @@ async def cancel_all_active_offers_authoritatively(
             continue
         try:
             try:
-                if candidate.home_server == current_server():
+                if is_local_home(candidate.home_server, active_server=current_server()):
                     item = await _cancel_local_candidate(
                         session_factory,
                         candidate=candidate,

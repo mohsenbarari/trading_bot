@@ -35,7 +35,7 @@ from core.offer_overtime_bot_copy import (
     M34_OWNER_NOT_OWNER_MESSAGE,
     M37_OWNER_REVALIDATION_FAILED_MESSAGE,
 )
-from core.server_routing import current_server, normalize_server
+from core.server_routing import current_server, is_local_home, normalize_server
 from core.services.offer_overtime_request_service import (
     OvertimeRequestError,
     OvertimeRequestErrorCode,
@@ -96,7 +96,7 @@ async def handle_overtime_requester_cancel(
             await _answer(callback, M33_OWNER_ALREADY_TERMINAL_MESSAGE, alert=True)
             return
         home = normalize_server(getattr(ledger, "request_home_server", None), current_server())
-        if home != current_server():
+        if not is_local_home(home, active_server=current_server()):
             source = normalize_server(
                 getattr(ledger, "request_source_server", None),
                 current_server(),
@@ -211,7 +211,7 @@ async def handle_overtime_owner_decision(
             await _answer(callback, M33_OWNER_ALREADY_TERMINAL_MESSAGE, alert=True)
             return
         home = normalize_server(getattr(ledger, "request_home_server", None), current_server())
-        if home != current_server():
+        if not is_local_home(home, active_server=current_server()):
             await _answer(
                 callback,
                 "این درخواست فقط روی سرور مرجع لفظ قابل تصمیم است.",

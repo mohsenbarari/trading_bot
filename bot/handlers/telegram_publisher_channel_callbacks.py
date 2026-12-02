@@ -13,6 +13,7 @@ from bot.middlewares import (
     AuthMiddleware,
     CallbackReceiptMiddleware,
     TradeContentionGateMiddleware,
+    TradingWriteFenceMiddleware,
 )
 from core.config import settings
 from core.db import AsyncSessionLocal
@@ -23,6 +24,7 @@ def build_publisher_channel_callback_router() -> Router:
     """Create a fresh router; aiogram routers cannot have multiple parents."""
     router = Router(name="publisher-channel-offer-callbacks")
     router.callback_query.outer_middleware(CallbackReceiptMiddleware())
+    router.callback_query.outer_middleware(TradingWriteFenceMiddleware())
     router.callback_query.outer_middleware(TradeContentionGateMiddleware())
     router.callback_query.outer_middleware(AuthMiddleware(AsyncSessionLocal))
 

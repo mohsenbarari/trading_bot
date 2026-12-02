@@ -17,7 +17,7 @@ from sqlalchemy.orm import selectinload
 from core import telegram_gateway
 from core.config import settings
 from core.events import publish_event_sync
-from core.server_routing import SERVER_FOREIGN, current_server
+from core.server_routing import SERVER_FOREIGN, current_server, home_server_local_clause
 from core.services.offer_expiry_service import (
     OfferExpiryCommand,
     OfferExpiryReason,
@@ -988,7 +988,7 @@ async def _load_active_local_offers(db: AsyncSession) -> list[Offer]:
         .options(selectinload(Offer.commodity))
         .where(
             Offer.status == OfferStatus.ACTIVE,
-            Offer.home_server == current_server(),
+            home_server_local_clause(Offer.home_server, active_server=current_server()),
         )
         .order_by(Offer.id.asc())
     )

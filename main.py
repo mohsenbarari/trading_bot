@@ -21,11 +21,12 @@ from core.deployment_surface import allowed_cors_origins
 from core.redis import init_redis, close_redis, get_redis_client
 from core.db import AsyncSessionLocal, init_db
 from core.events import setup_event_listeners
-from core.server_routing import SERVER_FOREIGN, normalize_server
+from core.server_routing import SERVER_FOREIGN, is_co_located_finland_mode, normalize_server
 from core.background_job_authority import (
     BackgroundJobAuthorityDecision,
     filter_allowed_background_job_factories,
 )
+from core.change_log_retention import change_log_retention_loop
 from core.connectivity import connectivity_monitor_loop
 from core.market_schedule_loop import market_schedule_loop
 from core.offer_expiry import offer_expiry_loop
@@ -60,6 +61,7 @@ from core.security import constant_time_secret_equals
 from core.request_logging import install_request_logging_middleware
 from core.public_webapp_url import public_webapp_url_for_links
 from core.frontend_static import frontend_static_response
+from core.write_fence import evaluate_http_write_fence
 
 # -------------------------------------------------------
 # 📋 تنظیمات اولیه
@@ -249,6 +251,8 @@ def _background_job_factories():
         )
     if settings.telegram_login_otp_enabled and settings.otp_sms_auto_fallback_enabled:
         jobs.append(("otp_sms_fallback", otp_sms_fallback_loop))
+    if is_co_located_finland_mode(settings) and int(getattr(settings, "change_log_retention_hours", 0) or 0) > 0:
+        jobs.append(("change_log_retention", change_log_retention_loop))
     return filter_allowed_background_job_factories(
         jobs,
         on_rejected=_log_background_job_authority_rejection,
@@ -446,6 +450,33 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def enforce_write_fence(request: Request, call_next):
+    fence_decision = evaluate_http_write_fence(
+        method=request.method,
+        path=request.url.path,
+        settings_obj=settings,
+    )
+    if fence_decision is not None:
+        code, detail = fence_decision
+        logger.warning(
+            "Blocked HTTP mutation due to active write fence",
+            extra={
+                "event": "write_fence.http_blocked",
+                "code": code,
+                "method": request.method,
+                "path": request.url.path,
+                "client_host": request.client.host if request.client else None,
+            },
+        )
+        return JSONResponse(
+            {"detail": detail, "code": code},
+            status_code=503,
+            headers={"Cache-Control": "no-store"},
+        )
+    return await call_next(request)
 
 
 @app.middleware("http")

@@ -8,9 +8,22 @@ from typing import Any
 
 import httpx
 
+from core.audit_logger import audit_log
 from core.config import settings
-from core.registration_contracts import TelegramOTPDeliveryCommand
-from core.server_routing import SERVER_FOREIGN, SERVER_IRAN, current_server, peer_server_url_for
+from core.registration_contracts import (
+    TelegramOTPDeliveryCommand,
+    TelegramOTPDeliveryOutcome,
+    TelegramOTPDeliveryResponse,
+)
+from core.metrics import record_otp_event
+from core.server_routing import (
+    SERVER_FOREIGN,
+    SERVER_IRAN,
+    current_server,
+    is_co_located_finland_mode,
+    peer_server_url_for,
+)
+from core.services.telegram_otp_delivery_service import deliver_telegram_otp_once
 from core.trade_forwarding import _json_body, _tls_verify_setting, sign_internal_payload
 from core.trading_observability import summarize_response_body
 
@@ -32,6 +45,36 @@ async def forward_telegram_otp_delivery(
     if current_server() != SERVER_IRAN:
         logger.warning("Telegram OTP forwarding rejected outside Iran", extra=context)
         return 403, {"detail": "OTP delivery is Iran-authoritative"}
+    if is_co_located_finland_mode(settings):
+        if not settings.telegram_login_otp_enabled:
+            disabled_resp = TelegramOTPDeliveryResponse(
+                otp_request_id=command.otp_request_id,
+                outcome=TelegramOTPDeliveryOutcome.FEATURE_DISABLED,
+                terminal=False,
+            )
+            return 503, disabled_resp.model_dump(mode="json")
+        from bot.utils.redis_helpers import get_redis
+
+        redis_client = await get_redis()
+        result = await deliver_telegram_otp_once(redis_client, command=command)
+        outcome_val = str(getattr(result.outcome, "value", result.outcome) or "").strip().lower()
+        audit_result = (
+            "success"
+            if outcome_val in {"sent", "duplicate_sent", "accepted"}
+            else "denied"
+            if outcome_val in {"feature_disabled", "not_linked", "blocked"}
+            else "failure"
+        )
+        audit_log(
+            "otp.telegram_delivery_result",
+            target_type="otp_request",
+            target_id=str(command.otp_request_id),
+            result=audit_result,
+            extra={"outcome": result.outcome.value, "mode": "co_located_shared_redis"},
+        )
+        record_otp_event(event="telegram_delivery_result", outcome=result.outcome.value)
+        return 200, result.model_dump(mode="json")
+
     target_url = peer_server_url_for(SERVER_FOREIGN)
     if not target_url:
         logger.warning("Telegram OTP foreign peer unavailable", extra=context)

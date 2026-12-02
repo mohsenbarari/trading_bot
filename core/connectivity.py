@@ -10,6 +10,7 @@ import logging
 import httpx
 from core.background_job_authority import JOB_CONNECTIVITY_MONITOR, check_background_job_authority
 from core.config import settings
+from core.server_routing import is_co_located_finland_mode
 from bot.utils.redis_helpers import get_redis
 
 logger = logging.getLogger(__name__)
@@ -38,7 +39,7 @@ async def check_connectivity():
     """
     try:
         # Determine target based on server mode
-        if settings.server_mode == "iran":
+        if settings.server_mode == "iran" and not is_co_located_finland_mode(settings):
             target_url = _iran_connectivity_target_url()
             if not target_url:
                 logger.warning(
@@ -97,7 +98,9 @@ async def is_internet_connected() -> bool:
     """Read cached connectivity status from Redis."""
     if settings.server_mode != "iran":
         return True
-        
+
     redis = await get_redis()
     val = await redis.get(REDIS_KEY_CONNECTIVITY)
+    if is_co_located_finland_mode(settings):
+        return val != "false"
     return val == "true"

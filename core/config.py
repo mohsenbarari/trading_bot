@@ -20,6 +20,11 @@ class Settings(BaseSettings):
     
     # Server Mode (iran vs foreign)
     server_mode: str = "foreign"
+    co_located_finland_mode: bool = False
+    co_located_internal_api_url: str = "http://app:8000"
+    web_write_fenced: bool = False
+    trading_write_fenced: bool = False
+    change_log_retention_hours: int = 168
     peer_server_url: str | None = None
     iran_server_url: str | None = None
     germany_server_url: str | None = None

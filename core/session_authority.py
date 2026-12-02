@@ -19,7 +19,7 @@ from fastapi import HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.config import settings
-from core.server_routing import current_server, normalize_server, peer_server_url_for
+from core.server_routing import current_server, is_local_home, normalize_server, peer_server_url_for
 from core.services.session_service import deactivate_session, get_active_sessions, promote_next_primary
 from core.sync_transport import assert_runtime_sync_transport_allowed, runtime_sync_tls_verify_setting
 from core.trade_forwarding import sign_internal_payload
@@ -205,7 +205,10 @@ async def assert_login_allowed_for_server(
     _ = db  # reserved for future local policy checks; keeps call sites explicit
     user_home = normalize_server(getattr(user, "home_server", None), requested_server)
     requested_home = normalize_server(requested_server)
-    if user_home == requested_home:
+    if user_home == requested_home or (
+        is_local_home(user_home, active_server=requested_home)
+        and is_local_home(requested_home, active_server=requested_home)
+    ):
         return None
 
     status_code, body = await fetch_remote_session_authority(user_home, int(getattr(user, "id")))
@@ -231,7 +234,10 @@ async def prepare_verified_login_for_server(
     _ = db
     user_home = normalize_server(getattr(user, "home_server", None), requested_server)
     requested_home = normalize_server(requested_server)
-    if user_home == requested_home:
+    if user_home == requested_home or (
+        is_local_home(user_home, active_server=requested_home)
+        and is_local_home(requested_home, active_server=requested_home)
+    ):
         return 0
 
     status_code, authority = await fetch_remote_session_authority(user_home, int(getattr(user, "id")))

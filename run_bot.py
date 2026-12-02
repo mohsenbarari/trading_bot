@@ -39,6 +39,7 @@ from bot.middlewares import (
     CallbackReceiptMiddleware,
     StaleNavigationHandoffMiddleware,
     TradeContentionGateMiddleware,
+    install_trading_write_fence_middleware,
 )
 from bot.middlewares.logging_context import BotLoggingContextMiddleware
 from bot.middlewares.telegram_bot_identity import TelegramBotIdentityMiddleware
@@ -525,6 +526,14 @@ async def main():
             dp.update.outer_middleware(StaleNavigationHandoffMiddleware())
 
             # Include routers
+            for trading_router in (
+                trade_create.router,
+                trade_execute.router,
+                trade_manage.router,
+                offer_overtime_callbacks.router,
+            ):
+                install_trading_write_fence_middleware(trading_router)
+
             dp.include_router(start.router)
             dp.include_router(link_account.router) # 👈 Added (high priority)
             dp.include_router(panel.router)

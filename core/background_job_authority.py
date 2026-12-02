@@ -26,6 +26,7 @@ JOB_OFFER_TELEGRAM_PUBLICATION = "offer_telegram_publication"
 JOB_TELEGRAM_DELIVERY_QUEUE = "telegram_delivery_queue"
 JOB_TELEGRAM_REGISTRATION_RECONCILIATION = "telegram_registration_reconciliation"
 JOB_OTP_SMS_FALLBACK = "otp_sms_fallback"
+JOB_CHANGE_LOG_RETENTION = "change_log_retention"
 
 REQUIRED_BACKGROUND_JOBS: frozenset[str] = frozenset(
     {
@@ -364,6 +365,18 @@ BACKGROUND_JOB_AUTHORITY: dict[str, BackgroundJobAuthorityEntry] = {
         sync_outbox_behavior="no-sync Iran-local Redis state; OTP values never enter sync or a durable outbox",
         local_runtime=True,
         external_state=("redis:otp_delivery:*", "SMS.ir"),
+    ),
+    JOB_CHANGE_LOG_RETENTION: BackgroundJobAuthorityEntry(
+        job_name=JOB_CHANGE_LOG_RETENTION,
+        mutated_tables=("change_log",),
+        allowed_servers=(SERVER_IRAN,),
+        authority_rule=(
+            "co-located Finland API leader only; prunes change_log rows older than "
+            "change_log_retention_hours in bounded batches while preserving recent audit/outbox rows"
+        ),
+        outage_behavior="local database housekeeping only; never mutates business tables",
+        sync_outbox_behavior="internal bookkeeping table only; no sync outbox rows emitted",
+        local_runtime=True,
     ),
 }
 

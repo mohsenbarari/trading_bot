@@ -7,7 +7,7 @@ from typing import Iterable
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.server_routing import current_server, normalize_server
+from core.server_routing import current_server, is_local_home, normalize_server
 from core.utils import utc_now_naive
 from models.offer import Offer, OfferStatus
 
@@ -92,8 +92,9 @@ def is_offer_expiry_lock_busy(exc: BaseException) -> bool:
 
 
 def ensure_offer_expiry_authority(offer: Offer) -> None:
-    home_server = normalize_server(getattr(offer, "home_server", None), current_server())
-    if home_server != current_server():
+    active = current_server()
+    home_server = normalize_server(getattr(offer, "home_server", None), active)
+    if not is_local_home(home_server, active_server=active):
         raise OfferNotAuthoritativeError(home_server)
 
 

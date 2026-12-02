@@ -23,7 +23,13 @@ import httpx
 from sqlalchemy import or_, select
 
 from core.config import settings
-from core.server_routing import SERVER_FOREIGN, SERVER_IRAN, current_server, peer_server_url_for
+from core.server_routing import (
+    SERVER_FOREIGN,
+    SERVER_IRAN,
+    current_server,
+    is_co_located_finland_mode,
+    peer_server_url_for,
+)
 from core.sync_metadata import deserialize_sync_data
 from core.sync_transport import runtime_sync_tls_verify_setting
 from core.utils import utc_now
@@ -147,6 +153,8 @@ async def dispatch_offer_priority_sync_once(
 
     if not _enabled():
         return OfferPrioritySyncResult(False, False, "disabled")
+    if is_co_located_finland_mode(settings):
+        return OfferPrioritySyncResult(False, False, "co_located_shared_db")
     if current_server() != SERVER_IRAN:
         return OfferPrioritySyncResult(False, False, "not_iran_source")
 
