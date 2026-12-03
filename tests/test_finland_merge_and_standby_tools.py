@@ -16,11 +16,21 @@ from sqlalchemy import Column, JSON, MetaData, Table, create_engine, select
 
 import models  # noqa: F401
 from models.database import Base
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+import threading
+import urllib.parse
+
 from scripts.iran_standby_snapshot import (
     BUNDLE_MAGIC,
     StandbySnapshotError,
     generate_key_file,
+    load_s3_config,
     pack_standby_snapshot,
+    pull_release_archive_from_s3,
+    pull_snapshot_from_s3,
+    push_release_archive_to_s3,
+    push_snapshot_to_s3,
     unpack_standby_snapshot,
 )
 from scripts.merge_finland_databases import (
@@ -592,8 +602,22 @@ class IranStandbySnapshotAndSwitchTests(unittest.TestCase):
             (REPO_ROOT / "deploy" / "market-data" / "compose.finland.yml").read_text(encoding="utf-8")
         )
         m_services = market_finland["services"]
-        self.assertIn("172.29.240.11", m_services["market-fact-receiver"]["environment"]["MARKET_PIPELINE_ALLOWED_PEER_IP"])
-        self.assertIn("172.29.240.21", m_services["estimator-snapshot-receiver"]["environment"]["MARKET_PIPELINE_ALLOWED_PEER_IP"])
+        self.assertEqual(
+            m_services["market-store-adapter"]["environment"]["MARKET_PIPELINE_ADAPTER_SOURCE"],
+            "postgres",
+        )
+        self.assertEqual(
+            m_services["coin-estimator"]["environment"]["MARKET_PIPELINE_CO_LOCATED_SNAPSHOT_SINK"],
+            "1",
+        )
+        self.assertEqual(
+            m_services["market-fact-receiver"]["profiles"],
+            ["legacy-two-server-transport"],
+        )
+        self.assertEqual(
+            m_services["estimator-snapshot-receiver"]["profiles"],
+            ["legacy-two-server-transport"],
+        )
 
         proc = subprocess.run(
             ["bash", "-n", str(REPO_ROOT / "scripts" / "provision_finland_primary.sh")],
@@ -602,3 +626,209 @@ class IranStandbySnapshotAndSwitchTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        proc_sync = subprocess.run(
+            ["bash", "-n", str(REPO_ROOT / "scripts" / "sync_iran_standby_from_s3.sh")],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_sync.returncode, 0, proc_sync.stderr)
+
+    def test_s3_object_storage_roundtrip_retention_and_fence_guard(self):
+        store: dict[str, bytes] = {}
+
+        class _LoopbackS3Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):  # noqa: A002
+                return
+
+            def do_PUT(self):  # noqa: N802
+                parsed = urllib.parse.urlparse(self.path)
+                length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(length)
+                # Verify SigV4 header presence
+                if "AWS4-HMAC-SHA256" not in (self.headers.get("Authorization") or ""):
+                    self.send_response(403)
+                    self.end_headers()
+                    return
+                key = parsed.path.lstrip("/").split("/", 1)[1]
+                store[key] = body
+                self.send_response(200)
+                self.end_headers()
+
+            def do_GET(self):  # noqa: N802
+                parsed = urllib.parse.urlparse(self.path)
+                qs = urllib.parse.parse_qs(parsed.query)
+                parts = parsed.path.lstrip("/").split("/", 1)
+                if "list-type" in qs:
+                    prefix = qs.get("prefix", [""])[0]
+                    matched = sorted(k for k in store if k.startswith(prefix))
+                    items_xml = "".join(
+                        f"<Contents><Key>{k}</Key><Size>{len(store[k])}</Size></Contents>"
+                        for k in matched
+                    )
+                    xml_body = (
+                        '<?xml version="1.0" encoding="UTF-8"?>'
+                        f"<ListBucketResult>{items_xml}</ListBucketResult>"
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/xml")
+                    self.send_header("Content-Length", str(len(xml_body)))
+                    self.end_headers()
+                    self.wfile.write(xml_body)
+                    return
+                key = parts[1] if len(parts) > 1 else ""
+                if key not in store:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                data = store[key]
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_DELETE(self):  # noqa: N802
+                parsed = urllib.parse.urlparse(self.path)
+                key = parsed.path.lstrip("/").split("/", 1)[1]
+                store.pop(key, None)
+                self.send_response(204)
+                self.end_headers()
+
+        # Bind strictly to 127.0.0.1 per testing security rules
+        server = HTTPServer(("127.0.0.1", 0), _LoopbackS3Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                key_file = root / "iran_standby.key"
+                generate_key_file(key_file)
+
+                s3_env = root / "arvan_s3.env"
+                s3_env.write_text(
+                    f"ARVAN_S3_ENDPOINT=http://127.0.0.1:{port}\n"
+                    "ARVAN_S3_REGION=ir-thr-at1\n"
+                    "ARVAN_S3_BUCKET=production-sync-coin\n"
+                    "ARVAN_S3_ACCESS_KEY=test-ak\n"
+                    "ARVAN_S3_SECRET_KEY=test-sk\n",
+                    encoding="utf-8",
+                )
+                os.chmod(s3_env, 0o600)
+
+                # Reject loopback HTTP unless explicit test flag is enabled
+                with self.assertRaisesRegex(StandbySnapshotError, "Loopback"):
+                    load_s3_config(s3_env, allow_loopback_http=False)
+
+                # Reject untrusted external S3 hosts even over HTTPS
+                bad_env = root / "bad_s3.env"
+                bad_env.write_text(
+                    "ARVAN_S3_ENDPOINT=https://evil.example.com\n"
+                    "ARVAN_S3_REGION=ir-thr-at1\n"
+                    "ARVAN_S3_BUCKET=production-sync-coin\n"
+                    "ARVAN_S3_ACCESS_KEY=test-ak\n"
+                    "ARVAN_S3_SECRET_KEY=test-sk\n",
+                    encoding="utf-8",
+                )
+                os.chmod(bad_env, 0o600)
+                with self.assertRaisesRegex(StandbySnapshotError, "allowlist"):
+                    load_s3_config(bad_env)
+
+                s3_cfg = load_s3_config(s3_env, allow_loopback_http=True)
+
+                dump_file = root / "db.dump"
+                uploads_dir = root / "uploads"
+                uploads_dir.mkdir()
+                (uploads_dir / "doc.png").write_bytes(b"PNG-PAYLOAD")
+                outbox = root / "outbox"
+
+                for idx in (1, 2, 3):
+                    dump_file.write_bytes(f"PGDMP-REV-{idx}".encode("utf-8"))
+                    pack_standby_snapshot(
+                        db_dump_file=dump_file,
+                        uploads_dir=uploads_dir,
+                        key_file=key_file,
+                        output_dir=outbox,
+                        keep_last=3,
+                        snapshot_id=f"standby-00{idx}",
+                    )
+                    push_res = push_snapshot_to_s3(
+                        s3_cfg=s3_cfg,
+                        manifest_file=outbox / "latest.manifest.json",
+                        prefix="lean-standby-v1",
+                        keep_last=2,
+                    )
+                self.assertEqual(push_res["status"], "uploaded")
+                # S3 retention kept only standby-002 and standby-003
+                self.assertNotIn("lean-standby-v1/snapshots/standby-001.bundle.enc", store)
+                self.assertIn("lean-standby-v1/snapshots/standby-003.bundle.enc", store)
+
+                # Fail-closed guard: active Iran writer (WEB_WRITE_FENCED=false) blocks restore
+                active_env = root / "active.env"
+                active_env.write_text("WEB_WRITE_FENCED=false\n", encoding="utf-8")
+                with self.assertRaisesRegex(StandbySnapshotError, "WEB_WRITE_FENCED"):
+                    pull_snapshot_from_s3(
+                        s3_cfg=s3_cfg,
+                        key_file=key_file,
+                        output_dir=root / "blocked",
+                        prefix="lean-standby-v1",
+                        fenced_env_file=active_env,
+                    )
+
+                fenced_env = root / "fenced.env"
+                fenced_env.write_text("WEB_WRITE_FENCED=true\n", encoding="utf-8")
+                state_file = root / "applied.json"
+                pulled = pull_snapshot_from_s3(
+                    s3_cfg=s3_cfg,
+                    key_file=key_file,
+                    output_dir=root / "restored",
+                    prefix="lean-standby-v1",
+                    state_file=state_file,
+                    fenced_env_file=fenced_env,
+                )
+                self.assertEqual(pulled["status"], "downloaded")
+                self.assertEqual(pulled["snapshot_id"], "standby-003")
+                self.assertEqual(
+                    (root / "restored" / "db" / "database.dump").read_bytes(),
+                    b"PGDMP-REV-3",
+                )
+
+                # Idempotent skip when state_file already matches latest snapshot_id
+                state_file.write_text(
+                    json.dumps({"last_applied_snapshot_id": "standby-003"}),
+                    encoding="utf-8",
+                )
+                skipped = pull_snapshot_from_s3(
+                    s3_cfg=s3_cfg,
+                    key_file=key_file,
+                    output_dir=root / "restored",
+                    prefix="lean-standby-v1",
+                    state_file=state_file,
+                    fenced_env_file=fenced_env,
+                )
+                self.assertEqual(skipped["status"], "up_to_date")
+
+                # Release archive roundtrip via S3
+                rel_src = root / "release.tar.gz"
+                rel_src.write_bytes(b"FAKE-TAR-GZ-RELEASE-ARCHIVE")
+                up_rel = push_release_archive_to_s3(
+                    s3_cfg=s3_cfg,
+                    archive_file=rel_src,
+                    release_id="main-123456",
+                    key_file=key_file,
+                    prefix="lean-standby-v1",
+                )
+                self.assertEqual(up_rel["status"], "release_uploaded")
+                rel_dst = root / "downloaded-release.tar.gz"
+                dl_rel = pull_release_archive_from_s3(
+                    s3_cfg=s3_cfg,
+                    key_file=key_file,
+                    output_archive_file=rel_dst,
+                    prefix="lean-standby-v1",
+                )
+                self.assertEqual(dl_rel["release_id"], "main-123456")
+                self.assertEqual(rel_dst.read_bytes(), b"FAKE-TAR-GZ-RELEASE-ARCHIVE")
+        finally:
+            server.shutdown()
+            server.server_close()

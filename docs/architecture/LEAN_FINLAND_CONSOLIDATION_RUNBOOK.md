@@ -81,49 +81,74 @@ docker compose \
 
 ---
 
-## 4. Phase 5 — Iran Standby Encrypted Snapshot Staging & V1 Emergency Switch
+## 4. Phase 5 — Iran Standby via Arvan Object Storage (Zero Direct Finland↔Iran Traffic)
 
-### One-Time Key Setup (`0600` root-only)
-```bash
-python3 scripts/iran_standby_snapshot.py keygen --key-file /srv/trading-bot/secrets/standby.key
-```
+> **Hard Network Isolation Rule:** Finland Primary (`65.109.214.203`) and Iran Standby (`95.38.164.29`) **MUST NEVER** establish direct SSH, HTTP, rsync, or database connections with each other. Every snapshot, database dump, upload bundle, and code release archive moves exclusively through the intermediate ArvanCloud S3-compatible Object Storage bucket (`https://s3.ir-thr-at1.arvanstorage.ir`, bucket `production-sync-coin`) wrapped in authenticated `AES-256-GCM` encryption.
 
-### Periodic Finland -> Iran Snapshot Staging (Every 5–10 Minutes)
+### One-Time Key & S3 Credentials Setup (`0600` root-only on each host)
+- `/srv/trading-bot/secrets/iran_standby.key` (`0600` 256-bit `AES-256-GCM` key)
+- `/srv/trading-bot/secrets/arvan_s3.env` (`0600` `ARVAN_S3_ENDPOINT`, `ARVAN_S3_REGION`, `ARVAN_S3_BUCKET`, `ARVAN_S3_ACCESS_KEY`, `ARVAN_S3_SECRET_KEY`)
+
+### Periodic Finland -> Arvan S3 Snapshot Staging (Every 10 Minutes on `65.109.214.203`)
+`trading-bot-iran-standby-pack.timer` executes `/usr/local/sbin/pack_iran_standby_snapshot.sh`:
 ```bash
-# On Finland Primary:
-docker exec trading_bot_db pg_dump -Fc -U "$POSTGRES_USER" -d "$POSTGRES_DB" > /srv/trading-bot/backups/latest.dump
-python3 scripts/iran_standby_snapshot.py pack \
-  --db-dump /srv/trading-bot/backups/latest.dump \
-  --uploads-dir /srv/trading-bot/uploads \
-  --key-file /srv/trading-bot/secrets/standby.key \
-  --output-dir /srv/trading-bot/standby-outbox \
+docker exec trading_bot_db sh -c 'pg_dump -Fc -U "$POSTGRES_USER" -d "$POSTGRES_DB"' > "$TMP_DIR/database.dump"
+python3 /srv/trading-bot/app/scripts/iran_standby_snapshot.py pack \
+  --db-dump "$TMP_DIR/database.dump" \
+  --uploads-dir "$TMP_DIR/uploads" \
+  --key-file /srv/trading-bot/secrets/iran_standby.key \
+  --output-dir /srv/trading-bot/backups/iran-standby-outbox \
+  --keep-last 3
+python3 /srv/trading-bot/app/scripts/iran_standby_snapshot.py push-s3 \
+  --s3-env-file /srv/trading-bot/secrets/arvan_s3.env \
+  --manifest /srv/trading-bot/backups/iran-standby-outbox/latest.manifest.json \
+  --prefix lean-standby-v1 \
   --keep-last 3
 ```
-Transfer `/srv/trading-bot/standby-outbox/latest.manifest.json` and the referenced `.bundle.enc` to Iran Standby (or Object Storage) and restore into the fenced Iran standby DB (`WEB_WRITE_FENCED=true`).
+
+### Release / Code Archive Staging via Arvan S3
+```bash
+# On Finland Primary:
+git -C /srv/trading-bot/app archive --format=tar.gz -o /tmp/release.tar.gz HEAD
+python3 /srv/trading-bot/app/scripts/iran_standby_snapshot.py push-release-s3 \
+  --s3-env-file /srv/trading-bot/secrets/arvan_s3.env \
+  --archive-file /tmp/release.tar.gz \
+  --release-id "$(git -C /srv/trading-bot/app rev-parse --short=12 HEAD)" \
+  --key-file /srv/trading-bot/secrets/iran_standby.key \
+  --prefix lean-standby-v1
+rm -f /tmp/release.tar.gz
+
+# On Iran Standby (from operator console — zero Finland traffic):
+python3 /srv/trading-bot/app/scripts/iran_standby_snapshot.py pull-release-s3 \
+  --s3-env-file /srv/trading-bot/secrets/arvan_s3.env \
+  --key-file /srv/trading-bot/secrets/iran_standby.key \
+  --output-archive-file /tmp/release.tar.gz \
+  --prefix lean-standby-v1
+```
+
+### Periodic Arvan S3 -> Iran Standby Pull & Restore (`95.38.164.29`)
+`trading-bot-iran-standby-pull.timer` executes `scripts/sync_iran_standby_from_s3.sh` every 5–10 minutes:
+- Verifies `WEB_WRITE_FENCED=true` in `/srv/trading-bot/app/.env` (**fail-closed**: immediately aborts if Iran is currently active as the emergency writer!).
+- Downloads & verifies `lean-standby-v1/snapshots/latest.manifest.json` + `<snapshot_id>.bundle.enc` from Arvan S3 (`SHA-256` + `AES-256-GCM` AAD tag), restores into local `trading_bot_db`, aligns `trade_number_seq` to odd parity, and updates `/srv/trading-bot/uploads`.
 
 ### Emergency Outage Cutover (V1 Single-Writer)
 1. **Fence Finland Primary** (if reachable):
    ```bash
-   python3 scripts/switch_emergency_writer.py --env-file /srv/trading-bot/app/.env fence-finland
-   docker compose -f docker-compose.finland.yml up -d app bot
+   python3 /srv/trading-bot/app/scripts/switch_emergency_writer.py --env-file /srv/trading-bot/app/.env fence-finland
+   docker compose -f /srv/trading-bot/app/docker-compose.finland.yml up -d app bot
    ```
-2. **Unpack latest verified snapshot & activate Iran WebApp**:
+2. **Ensure latest S3 snapshot is applied & activate Iran WebApp** (on Iran Standby):
    ```bash
-   python3 scripts/iran_standby_snapshot.py unpack \
-     --bundle /srv/trading-bot/standby-inbox/<snapshot_id>.bundle.enc \
-     --manifest /srv/trading-bot/standby-inbox/latest.manifest.json \
-     --key-file /srv/trading-bot/secrets/standby.key \
-     --output-dir /srv/trading-bot/standby-restore
-   # Restore database.dump into Iran PostgreSQL, then unfence Iran WebApp:
-   python3 scripts/switch_emergency_writer.py --env-file /srv/trading-bot/app/.env activate-iran
-   docker compose -f docker-compose.iran.yml up -d app
+   /srv/trading-bot/app/scripts/sync_iran_standby_from_s3.sh
+   python3 /srv/trading-bot/app/scripts/switch_emergency_writer.py --env-file /srv/trading-bot/app/.env activate-iran
+   docker compose -f /srv/trading-bot/app/docker-compose.iran.yml up -d app
    ```
-3. Switch WebApp DNS A-record to Iran Standby.
+3. Switch WebApp DNS A-record (`coin.gold-trade.ir`) in Arvan panel to Iran Standby (`95.38.164.29`).
 
-### Post-Outage Failback to Finland Primary
-1. Fence Iran (`switch_emergency_writer.py fence-iran` + `docker compose -f docker-compose.iran.yml up -d app`).
-2. Pack encrypted snapshot on Iran, unpack & `pg_restore` onto Finland Primary (`migration` automatically realigns `trade_number_seq` above global `MAX(trade_number)`).
-3. Unfence Finland (`switch_emergency_writer.py unfence-finland` + `docker compose -f docker-compose.finland.yml up -d app bot`) and switch DNS back to `65.109.214.203`.
+### Post-Outage Failback to Finland Primary (Strictly via Arvan S3 `lean-failback-v1`)
+1. Fence Iran (`switch_emergency_writer.py --env-file /srv/trading-bot/app/.env fence-iran` + `docker compose -f docker-compose.iran.yml up -d app`).
+2. On Iran Standby, `pack` + `push-s3 --prefix lean-failback-v1` to Arvan S3.
+3. On Finland Primary, `pull-s3 --prefix lean-failback-v1 --force` from Arvan S3, `pg_restore` into `trading_bot_db`, run `migration` (`trade_number_seq` automatically realigns to even parity above global `MAX(trade_number)`), unfence Finland (`unfence-finland`), and switch DNS back to `65.109.214.203`.
 
 ---
 

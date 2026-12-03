@@ -2,7 +2,9 @@
 
 Entries are newest first.
 
-- 2026-12-02 | Migrated the entire split Market Extraction, Parser v10/Linker v7, Permanent PostgreSQL Archive (`market_archive`), Market Store, Coin Estimator (`market-private-pipeline-primary`, all 11 containers on an internal Docker mTLS bridge), both Telegram MTProto capture sessions (`account1`/`account2`), and native `shieldtrade-parser-api.service` (loopback `:18773`, retiring `shieldtrade-parser-tunnel.service`) from `65.109.220.59` + `65.109.216.187` onto Finland Primary (`65.109.214.203`), excluding retired shadow/debug backups.
+- 2026-12-03 | Enforced zero direct network traffic between Finland Primary (`65.109.214.203`) and Iran Standby (`95.38.164.29`): all `AES-256-GCM` database/upload snapshots and release archives transfer exclusively via Arvan S3 (`production-sync-coin`, prefix `lean-standby-v1/`) with fail-closed `WEB_WRITE_FENCED=true` restore guards.
+
+- 2026-12-02 | Consolidated Market pipeline on `65.109.214.203` to 7 containers (direct Postgres outbox adapter + in-process snapshot/prediction-ledger sink, retiring 4 loopback mTLS relays), upgraded `coin_rate_engine` with consensus outlier filtering and Stoikov order-book microprice (`-22%` MAE), and compacted storage (`53 GiB` total).
 
 - 2026-12-02 | Finland Primary (`65.109.214.203`) provisioned with 4GiB swap, Docker 29.10.1, Nginx 1.28.3, SSH key-only hardening, and UFW preserving existing VPN tunnels (`1194/udp`, `51820/udp`, `8443-8444/udp`). Because the project currently has zero active end-users (`active_offers=0`, last trade `2026-09-02`), owner dropped the passive Shadow wait in favor of direct migration + active smoke testing on `65.109.214.203`.
 
