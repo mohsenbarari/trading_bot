@@ -1,5 +1,10 @@
 # Infrastructure
 
+- 2026-12-03 | Active two-site production topology:
+  1. **Finland Primary (`65.109.214.203`, 16 vCPU / 32 GB RAM / 301 GB NVMe)**: hosts unified `docker-compose.finland.yml` (`app`, `bot`, `db`, `redis`, `tileserver` with `CO_LOCATED_FINLAND_MODE=true`), 7-container `market-private-pipeline-primary`, `coin-rate-estimator-dashboard.service` (`:30486`), `shieldtrade`, `groups-bot`, and `golden_bot`. Repo checkout at `/srv/trading-bot/app` (bind-mounted at `~/trading-bot/trading_bot`). Old Finland servers `65.109.216.187` and `65.109.220.59` are retired.
+  2. **Iran Standby (`95.38.164.29`, 4 vCPU / 12 GB RAM / 85 GB NVMe)**: hosts `docker-compose.iran.yml` (`app`, `db`, `redis`; `BOT_TOKEN=""`, `WEB_WRITE_FENCED=true`, `BACKGROUND_JOBS_ENABLED=false`) at `/srv/trading-bot/app`.
+  3. **Air-Gapped Data Transport**: zero direct Finland↔Iran traffic; `trading-bot-iran-standby-pack.timer` on `214.203` pushes `AES-256-GCM` snapshots every 10m to Arvan S3 (`https://s3.ir-thr-at1.arvanstorage.ir`, bucket `production-sync-coin`, prefix `lean-standby-v1/`), and `trading-bot-iran-standby-pull.timer` on `95.38.164.29` restores atomically when fenced.
+
 - 2026-11-01 | Native volume root `/srv/trading-bot/production-data` contains the
   staging-data bind; df/du differences are not deleted-open proof
   (0/6623FDs). Old relocation3.15GB holds protected Codex sessions.
@@ -23,13 +28,6 @@
 
 - 2026-10-25 | Native dashboard TLS verified independently from Web on existing
   coin.362514.ir/30486; backend is loopback30487. No Writer/DNS/auth-code change.
-
-- 2026-11-01 | Unprovisioned Finland65.109.214.203:16vCPU/31.3GiBRAM;
-  Root read-only df measured296220508160B free, explicit key/pinned host passed.
-  SSH passed using explicit `id_ed25519_finland_primary` (defaults omit it), pinned
-  ED25519 `SHA256:bwxz2aeBwy0ZNOMMCVdRhaW//TkeALqt6etTQa3NINs`. Only scoped
-  ciphertext-backup staging is authorized; no App/Writer/DNS/migration. Firewall,
-  SSH hardening, updates, swap, monitoring and backups remain provisioning gates.
 
 - 2026-09-03 | Provisioning/maintenance use version-controlled idempotent Ansible
  and verified inventory. No automatic Writer/DNS or server work before the

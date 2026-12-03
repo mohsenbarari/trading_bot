@@ -11,5 +11,6 @@ Current direction:
 
 System shape:
 - FastAPI backend (`main.py`), aiogram bot (`run_bot.py`), Vue 3 + TypeScript PWA (`frontend/`), PostgreSQL, Redis, Docker Compose, and Telegram/SMS integrations.
+- Deployed on a consolidated two-site topology: **Finland Primary (`65.109.214.203`)** running co-located `app` + `bot` on shared PostgreSQL/Redis (`CO_LOCATED_FINLAND_MODE=true`), the 7-container Market Intelligence pipeline, and the estimator dashboard (`coin.362514.ir:30486`), plus **Iran Standby (`95.38.164.29`)** running fenced read-ready `app` (`WEB_WRITE_FENCED=true`) synced every 10 minutes via `AES-256-GCM` bundles through Arvan Object Storage (`production-sync-coin` / `lean-standby-v1/`) with zero direct Finland↔Iran traffic.
 - Legacy runtime code remains in `api/`, `bot/`, and `models/`; `src/` is a gradual Clean Architecture migration, not a replacement already completed.
-- Start orientation with `LOCAL_ASSISTANT_CONTEXT.md`; use `docs/PROJECT_DOCUMENTATION.md` and task-specific roadmap/runbook documents for deeper scope.
+- Start orientation with `LOCAL_ASSISTANT_CONTEXT.md` and `docs/architecture/LEAN_FINLAND_CONSOLIDATION_RUNBOOK.md`; use `docs/PROJECT_DOCUMENTATION.md` for deeper scope.
