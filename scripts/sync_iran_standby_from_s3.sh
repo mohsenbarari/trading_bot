@@ -37,16 +37,18 @@ if [[ "${PULL_STATUS}" == "up_to_date" ]]; then
   exit 0
 fi
 
-# Restore verified custom-format PostgreSQL dump into fenced local Iran PostgreSQL
-docker exec -i trading_bot_db sh -c 'pg_restore --clean --if-exists --no-owner --no-privileges -U "$POSTGRES_USER" -d "$POSTGRES_DB"' \
+# Restore verified custom-format PostgreSQL dump atomically into fenced local Iran PostgreSQL
+docker exec -i trading_bot_db sh -c 'pg_restore --single-transaction --clean --if-exists --no-owner --no-privileges -U "$POSTGRES_USER" -d "$POSTGRES_DB"' \
   < "${TMP_RESTORE}/db/database.dump"
 
 # Ensure Iran standby trade_number_seq keeps odd parity above global MAX(trade_number)
 docker exec trading_bot_app python3 /app/scripts/align_trade_number_sequence.py >/dev/null
 
-# Sync extracted uploads into local standby uploads volume
+# Sync extracted uploads into both host target dir and container /app/uploads volume
 if [[ -d "${TMP_RESTORE}/uploads" ]]; then
   rsync -a --delete "${TMP_RESTORE}/uploads/" "${UPLOADS_TARGET}/"
+  docker exec trading_bot_app sh -c 'mkdir -p /app/uploads && find /app/uploads -mindepth 1 -delete'
+  tar -C "${TMP_RESTORE}/uploads" -cf - . | docker exec -i trading_bot_app tar -C /app/uploads -xf -
 fi
 
 /usr/bin/python3 - "${STATE_FILE}" "${SNAP_ID}" <<'PY'
