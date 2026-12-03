@@ -2,6 +2,8 @@
 
 Entries are newest first.
 
+- 2026-12-03 | Adopted 3-phase CLI workflow (`Gemini Plan -> Cline CLI cline-pass/deepseek-v4.1-flash-1017 via scripts/run_cline_task.py -> Gemini Review & Fix`). Scrubbed all `2,254,286` `PRIVATE_GOLD_OFFER` records + `1,447,529` encrypted descriptions into `market_data.private_gold_scrubbed_offers` (`core/market_intelligence/private_gold_scrubber.py`, `scripts/scrub_private_gold_history.py`, no `market_facts` rewrite): `14,848` auto-corrected (`93.6%` exact `±1M` Toman), `78,175` `TAGGED_DEFERRED_SETTLEMENT`, `74,494` `TAGGED_CONDITIONAL_OFFER`, `4,633` `QUARANTINED_OUTLIER`, yielding `2,096,984` clean ML spot rows; live causal ingress guard (`quality_state='REJECTED'` for unrecoverable outliers, `DEFERRED_SETTLEMENT_NOTE` for weekday/`پس‌فردا`) active before minute aggregation.
+
 - 2026-12-03 | Enforced zero direct network traffic between Finland Primary (`65.109.214.203`) and Iran Standby (`95.38.164.29`): all `AES-256-GCM` database/upload snapshots and release archives transfer exclusively via Arvan S3 (`production-sync-coin`, prefix `lean-standby-v1/`) with fail-closed `WEB_WRITE_FENCED=true` restore guards.
 
 - 2026-12-02 | Consolidated Market pipeline on `65.109.214.203` to 7 containers (direct Postgres outbox adapter + in-process snapshot/prediction-ledger sink, retiring 4 loopback mTLS relays), upgraded `coin_rate_engine` with consensus outlier filtering and Stoikov order-book microprice (`-22%` MAE), and compacted storage (`53 GiB` total).

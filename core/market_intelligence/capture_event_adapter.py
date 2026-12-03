@@ -31,6 +31,7 @@ from .coin_group_staging import (
     stage_coin_group_message,
 )
 from .market_contracts import (
+    MarketObservation,
     MarketStoreContractError,
     derive_event_key,
     normalize_utc,
@@ -39,6 +40,7 @@ from .market_store import initialize_market_store, upsert_observation
 from .private_gold import (
     PRIVATE_GOLD_MINUTE_SOURCE_CODE,
     PrivateGoldOfferInput,
+    apply_causal_private_gold_sanity,
     private_gold_observations,
     ensure_private_minute_index,
     refresh_private_gold_paper_minutes,
@@ -2154,6 +2156,39 @@ def _record_primary_outcome(
     )
 
 
+_PRICE_SANITY_PROPAGATED_KEYS: tuple[str, ...] = (
+    "price_sanity_action",
+    "quoted_headline_price_toman",
+    "price_offset_toman",
+    "resolution_reason",
+)
+
+
+def _propagate_root_offer_price(
+    trade: MarketObservation,
+    offer: MarketObservation | None,
+) -> MarketObservation:
+    """A confirmed trade must inherit its offer's scrubbed economics.
+
+    The offer row is the authoritative quote for this message; copying its
+    price, quality state, and price-sanity attributes keeps the OFFER and TRADE
+    rows from disagreeing about the same trade.
+    """
+
+    if offer is None:
+        return trade
+    attributes = {**trade.attributes}
+    for key in _PRICE_SANITY_PROPAGATED_KEYS:
+        if key in offer.attributes:
+            attributes[key] = offer.attributes[key]
+    return replace(
+        trade,
+        price=offer.price,
+        quality_state=offer.quality_state,
+        attributes=attributes,
+    )
+
+
 def _project_primary_row(
     staging: sqlite3.Connection,
     market: sqlite3.Connection,
@@ -2185,7 +2220,15 @@ def _project_primary_row(
             text=str(baseline["message_text"]),
         )
     )
-    offer_rows = tuple(item for item in observations if item.event_type == "OFFER")
+    offer_rows = tuple(
+        item
+        for item in apply_causal_private_gold_sanity(
+            market,
+            observations,
+            source_text=str(baseline["message_text"]),
+        )
+        if item.event_type == "OFFER"
+    )
     for item in offer_rows:
         upsert_observation(market, item)
     decision = extract_private_gold_trade(
@@ -2246,18 +2289,22 @@ def _project_primary_row(
                     text=str(evidence["message_text"]),
                 )
             )
+            root_offer = offer_rows[0] if offer_rows else None
             trade_rows = tuple(
-                replace(
-                    item,
-                    parser_version=PRIVATE_GOLD_TRADE_REVISION_VERSION,
-                    quality_policy_version="private-gold-trade-revision-v1",
-                    attributes={
-                        **item.attributes,
-                        "trade_evidence": decision.reason,
-                        "trade_extractor_version": PRIVATE_GOLD_TRADE_REVISION_VERSION,
-                        "remaining_quantity": decision.remaining_quantity,
-                        "offer_quantity": decision.offer_quantity,
-                    },
+                _propagate_root_offer_price(
+                    replace(
+                        item,
+                        parser_version=PRIVATE_GOLD_TRADE_REVISION_VERSION,
+                        quality_policy_version="private-gold-trade-revision-v1",
+                        attributes={
+                            **item.attributes,
+                            "trade_evidence": decision.reason,
+                            "trade_extractor_version": PRIVATE_GOLD_TRADE_REVISION_VERSION,
+                            "remaining_quantity": decision.remaining_quantity,
+                            "offer_quantity": decision.offer_quantity,
+                        },
+                    ),
+                    root_offer,
                 )
                 for item in candidates
                 if item.event_type == "TRADE"

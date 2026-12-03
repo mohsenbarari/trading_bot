@@ -9,7 +9,7 @@ It never starts a Telegram client or persists the input text itself.
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import math
@@ -18,6 +18,7 @@ import sqlite3
 from statistics import median
 from typing import Iterable, Mapping, Sequence
 
+from . import private_gold_scrubber
 from .market_contracts import MarketObservation, derive_event_key, normalize_utc
 from .market_store import upsert_observation
 
@@ -35,7 +36,7 @@ PRIVATE_GOLD_CONDITIONAL_MAX_TOLERANCE_RELATIVE = 0.0125
 _DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 _PRICE = re.compile(r"(?<!\d)(\d{2,3}(?:[,.]\d{3})+|\d{7,9})(?!\d)")
 _QUANTITY = re.compile(r"(?<!\d)(\d{1,4})\s*(?:تا\b|عدد\b|تا\s*عدد)")
-_DESCRIPTION = re.compile(r"(?:توضیحات?|شرایط?)\s*[:：]\s*(.+)", re.S)
+_DESCRIPTION = re.compile(r"(?:توضیحات?|شرایط?)[^:：\n]{0,32}[:：]\s*(.+)", re.S)
 _CONDITIONAL_MARKERS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("ONE_PAYMENT_SLIP", re.compile(r"یک\s*فقره|تک\s*فقره")),
     (
@@ -56,6 +57,28 @@ _CONDITIONAL_MARKERS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("EXPLICIT_CONDITION", re.compile(r"شرط")),
 )
 _AMBIGUOUS_PAYMENT_NOTE = re.compile(r"فیش|واریز|تسویه|چک")
+# A weekday / ``پس‌فردا`` note inside the description is a deferred settlement
+# term, not a spot quote: it must never move a standard TODAY/TOMORROW book.
+_DESCRIPTION_CONDITIONAL_MARKERS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "DEFERRED_SETTLEMENT_NOTE",
+        re.compile(
+            r"پس\s*فردا|یک\s*شنبه|دو\s*شنبه|سه\s*شنبه|چهار\s*شنبه|پنج\s*شنبه"
+            r"|شنبه|جمعه|هفته\s*(?:بعد|آینده)"
+        ),
+    ),
+)
+_PRICE_SANITY_ATTRIBUTE_KEYS: tuple[str, ...] = (
+    "price_sanity_action",
+    "quoted_headline_price_toman",
+    "price_offset_toman",
+    "resolution_reason",
+)
+_PRIVATE_GOLD_CAUSAL_WINDOW_SECONDS = private_gold_scrubber.INGRESS_LOOKBACK_SECONDS
+_PRIVATE_GOLD_SIBLING_WINDOW_SECONDS = private_gold_scrubber.INGRESS_SIBLING_LOOKBACK_SECONDS
+_PRIVATE_GOLD_SIBLING_RECENT_SECONDS = private_gold_scrubber.INGRESS_SIBLING_RECENT_SECONDS
+_PRIVATE_GOLD_SIBLING_MIN_JUMP_TOMAN = private_gold_scrubber.INGRESS_SIBLING_MIN_JUMP_TOMAN
+_CONSECUTIVE_REFERENCE_LIMIT = 400
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,6 +227,12 @@ def _condition_classification(text: str) -> tuple[str, str | None, bool]:
     for reason, marker in _CONDITIONAL_MARKERS:
         if marker.search(text):
             return "CONFIRMED", reason, has_description
+    if has_description and description is not None:
+        # Deferred weekday / پس‌فردا settlement notes are only meaningful inside
+        # the description tail; the headline day word stays authoritative.
+        for reason, marker in _DESCRIPTION_CONDITIONAL_MARKERS:
+            if marker.search(description.group(1)):
+                return "CONFIRMED", reason, True
     if has_description and _AMBIGUOUS_PAYMENT_NOTE.search(description.group(1)):
         return "AMBIGUOUS", "AMBIGUOUS_PAYMENT_NOTE", True
     return ("NON_CONDITIONAL_NOTE" if has_description else "NONE"), None, has_description
@@ -466,13 +495,312 @@ def ingest_private_gold_offer(
     connection: sqlite3.Connection,
     source: PrivateGoldOfferInput,
 ) -> list[int]:
-    """Upsert one parsed offer and optional confirmed trade into Market Store."""
+    """Upsert one sanity-checked offer and optional confirmed trade."""
 
-    return [upsert_observation(connection, item) for item in private_gold_observations(source)]
+    observations = apply_causal_private_gold_sanity(
+        connection,
+        private_gold_observations(source),
+        source_text=source.text,
+    )
+    return [upsert_observation(connection, item) for item in observations]
 
 
 def _minute_end(value: datetime) -> datetime:
     return value.replace(second=59, microsecond=0)
+
+
+def _finite_price(value: object) -> float | None:
+    try:
+        price = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return price if math.isfinite(price) and price > 0 else None
+
+
+def _shift_utc(value: str, seconds: int) -> str:
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return normalize_utc(
+        parsed + timedelta(seconds=seconds),
+        field_name="private_gold_sanity_window",
+    )
+
+
+def _causal_same_book_prices(
+    connection: sqlite3.Connection,
+    item: MarketObservation,
+    *,
+    event_time_utc: str,
+    available_at_utc: str,
+) -> list[float]:
+    """Strictly causal same-book quotes: nothing from the future, ever."""
+
+    rows = connection.execute(
+        """
+        SELECT price_num FROM market_observations
+        WHERE source_code = ?
+          AND instrument = 'MELTED_GOLD_PRIVATE'
+          AND event_type = 'OFFER'
+          AND quality_state = 'ELIGIBLE'
+          AND is_conditional = 0
+          AND trade_form = ?
+          AND settlement_term = ?
+          AND side = ?
+          AND event_time_utc <= ?
+          AND event_time_utc >= ?
+          AND available_at_utc <= ?
+        ORDER BY event_time_utc DESC
+        LIMIT ?
+        """,
+        (
+            PRIVATE_GOLD_SOURCE_CODE,
+            str(item.trade_form),
+            str(item.settlement_term),
+            str(item.side),
+            event_time_utc,
+            _shift_utc(event_time_utc, -_PRIVATE_GOLD_CAUSAL_WINDOW_SECONDS),
+            available_at_utc,
+            _CONSECUTIVE_REFERENCE_LIMIT,
+        ),
+    ).fetchall()
+    prices = [price for row in rows if (price := _finite_price(row["price_num"])) is not None]
+    return prices
+
+
+def _sibling_market_moved(
+    connection: sqlite3.Connection,
+    item: MarketObservation,
+    *,
+    event_time_utc: str,
+    available_at_utc: str,
+    reference_price: float,
+    direction: int,
+) -> bool:
+    """True when a sibling book independently moved the same way and distance.
+
+    A market-wide repricing is never a typo.  The check is causal: only sibling
+    quotes already stored with ``available_at_utc`` no later than this item can
+    vote.
+    """
+
+    if direction == 0:
+        return False
+    recent_floor = _shift_utc(event_time_utc, -_PRIVATE_GOLD_SIBLING_RECENT_SECONDS)
+    window_floor = _shift_utc(event_time_utc, -_PRIVATE_GOLD_SIBLING_WINDOW_SECONDS)
+    threshold = _PRIVATE_GOLD_SIBLING_MIN_JUMP_TOMAN
+    own_book = (str(item.trade_form), str(item.settlement_term), str(item.side))
+    for sibling_form in private_gold_scrubber.SIBLING_TRADE_FORMS:
+        rows = connection.execute(
+            """
+            SELECT trade_form,settlement_term,side,event_time_utc,price_num
+            FROM market_observations
+            WHERE source_code = ?
+              AND instrument = 'MELTED_GOLD_PRIVATE'
+              AND event_type = 'OFFER'
+              AND quality_state = 'ELIGIBLE'
+              AND is_conditional = 0
+              AND trade_form = ?
+              AND event_time_utc <= ?
+              AND event_time_utc >= ?
+              AND available_at_utc <= ?
+            ORDER BY event_time_utc DESC
+            LIMIT ?
+            """,
+            (
+                PRIVATE_GOLD_SOURCE_CODE,
+                sibling_form,
+                event_time_utc,
+                window_floor,
+                available_at_utc,
+                _CONSECUTIVE_REFERENCE_LIMIT,
+            ),
+        ).fetchall()
+        by_book: dict[tuple[str, str, str], tuple[list[float], list[float]]] = {}
+        for row in rows:
+            book = (str(row["trade_form"]), str(row["settlement_term"]), str(row["side"]))
+            if book == own_book:
+                continue
+            price = _finite_price(row["price_num"])
+            if price is None:
+                continue
+            older, recent = by_book.setdefault(book, ([], []))
+            if str(row["event_time_utc"]) >= recent_floor:
+                recent.append(price)
+            else:
+                older.append(price)
+        for (_, sib_settlement, _), (older, recent) in by_book.items():
+            if len(recent) < 2:
+                continue
+            recent_level = float(median(recent))
+            if older:
+                # Compare recent vs older within the SAME sibling book so static
+                # TODAY/TOMORROW carry spreads never masquerade as a market jump.
+                sib_jump = recent_level - float(median(older))
+                if direction > 0 and sib_jump >= threshold:
+                    return True
+                if direction < 0 and sib_jump <= -threshold:
+                    return True
+            elif sib_settlement == str(item.settlement_term):
+                # Cold-start fallback allowed only across equal settlement terms
+                # (e.g. PHYSICAL TODAY vs PAPER_NORMAL TODAY), never across carry.
+                level_gap = recent_level - float(reference_price)
+                if direction > 0 and level_gap >= threshold:
+                    return True
+                if direction < 0 and level_gap <= -threshold:
+                    return True
+    return False
+
+
+def _sanitize_private_gold_offer(
+    connection: sqlite3.Connection,
+    item: MarketObservation,
+    *,
+    signals: private_gold_scrubber.DescriptionSignals | None,
+) -> MarketObservation:
+    """Correct or reject one live offer against strictly causal quotes."""
+
+    quoted = _finite_price(item.price)
+    if quoted is None:
+        return item
+    event_time_utc = normalize_utc(
+        item.event_time_utc, field_name="private_gold_sanity_event_time"
+    )
+    available_at_utc = normalize_utc(
+        item.available_at_utc, field_name="private_gold_sanity_available_at"
+    )
+    prices = _causal_same_book_prices(
+        connection,
+        item,
+        event_time_utc=event_time_utc,
+        available_at_utc=available_at_utc,
+    )
+    if len(prices) < 2:
+        return item
+    reference = float(median(prices))
+    mad = float(median([abs(price - reference) for price in prices]))
+    deviation = quoted - reference
+    anomaly_threshold = max(
+        private_gold_scrubber.INGRESS_ANOMALY_THRESHOLD_FLOOR_TOMAN,
+        private_gold_scrubber.ANOMALY_MAD_MULTIPLE
+        * max(mad, private_gold_scrubber.ANOMALY_MAD_FLOOR_TOMAN),
+    )
+    if abs(deviation) < anomaly_threshold:
+        return item
+    direction = 1 if deviation > 0 else -1
+    if _sibling_market_moved(
+        connection,
+        item,
+        event_time_utc=event_time_utc,
+        available_at_utc=available_at_utc,
+        reference_price=reference,
+        direction=direction,
+    ):
+        # A sibling book repriced the same way: this is a market move, not a typo.
+        return item
+    decision = private_gold_scrubber.classify_against_reference(
+        raw_price_toman=int(round(quoted)),
+        reference_price_toman=reference,
+        mad_toman=mad,
+        explicit_price_toman=(
+            signals.explicit_price_toman if signals is not None else None
+        ),
+        anomaly_floor_toman=(
+            private_gold_scrubber.INGRESS_ANOMALY_THRESHOLD_FLOOR_TOMAN
+        ),
+        quarantine_floor_toman=(
+            private_gold_scrubber.INGRESS_QUARANTINE_THRESHOLD_FLOOR_TOMAN
+        ),
+    )
+    quoted_toman = int(round(quoted))
+    if decision.scrub_status == private_gold_scrubber.QUARANTINED_OUTLIER:
+        return replace(
+            item,
+            quality_state="REJECTED",
+            attributes={
+                **item.attributes,
+                "price_sanity_action": private_gold_scrubber.QUARANTINED_OUTLIER,
+                "quoted_headline_price_toman": quoted_toman,
+                "resolution_reason": "PRICE_OUTLIER_QUARANTINED",
+            },
+        )
+    clean_price = decision.clean_price_toman
+    if clean_price is None or decision.scrub_status == private_gold_scrubber.CLEAN:
+        return item
+    return replace(
+        item,
+        price=Decimal(int(clean_price)),
+        attributes={
+            **item.attributes,
+            "price_sanity_action": decision.scrub_status,
+            "quoted_headline_price_toman": quoted_toman,
+            "price_offset_toman": int(decision.offset_toman),
+        },
+    )
+
+
+def _propagate_sanity_to_trade(
+    item: MarketObservation,
+    offers: Mapping[str, MarketObservation],
+) -> MarketObservation:
+    """Keep a confirmed TRADE row economically identical to its offer row."""
+
+    if item.event_type != "TRADE":
+        return item
+    offer = offers.get(str(item.attributes.get("root_offer_event_key", "")))
+    if offer is None:
+        return item
+    attributes = {**item.attributes}
+    for key in _PRICE_SANITY_ATTRIBUTE_KEYS:
+        if key in offer.attributes:
+            attributes[key] = offer.attributes[key]
+    return replace(
+        item,
+        price=offer.price,
+        quality_state=offer.quality_state,
+        attributes=attributes,
+    )
+
+
+def apply_causal_private_gold_sanity(
+    connection: sqlite3.Connection,
+    observations: Sequence[MarketObservation],
+    *,
+    source_text: str | None = None,
+) -> list[MarketObservation]:
+    """Reject or repair poisoned private-gold quotes before they are stored.
+
+    The reference is built only from observations that were already stored and
+    were available no later than this quote, so replaying a batch produces the
+    same decision and no future quote can ever move a past price.
+    """
+
+    items = list(observations)
+    if not items:
+        return []
+    signals = (
+        private_gold_scrubber.extract_description_signals(source_text)
+        if source_text is not None
+        else None
+    )
+    sanitized: list[MarketObservation] = []
+    adjusted_by_root: dict[str, MarketObservation] = {}
+    for item in items:
+        if (
+            item.event_type != "OFFER"
+            or item.source_code != PRIVATE_GOLD_SOURCE_CODE
+            or item.quality_state != "ELIGIBLE"
+            or item.is_conditional
+        ):
+            sanitized.append(item)
+            continue
+        adjusted = _sanitize_private_gold_offer(connection, item, signals=signals)
+        if adjusted is not item:
+            adjusted_by_root[
+                str(item.attributes.get("root_offer_event_key", ""))
+            ] = adjusted
+        sanitized.append(adjusted)
+    if not adjusted_by_root:
+        return sanitized
+    return [_propagate_sanity_to_trade(item, adjusted_by_root) for item in sanitized]
 
 
 def refresh_private_gold_paper_minute(
