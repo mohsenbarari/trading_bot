@@ -434,22 +434,6 @@ def refresh_from_postgres(
         cursor.close()
     _accumulate(totals, sources[WATERMARK_SCRUBBED_GOLD])
 
-    scrub_watermark = read_watermark(writer.connection, WATERMARK_SCRUBBED_GOLD)
-    live_since = float(scrub_watermark[0]) if scrub_watermark is not None else 0.0
-    cursor = open_stream_cursor(connection, "herat_chart_live_gold")
-    try:
-        cursor.execute(LIVE_GOLD_QUERY, (live_since,))
-        sources[WATERMARK_LIVE_GOLD] = ingest_cursor(
-            writer,
-            cursor,
-            live_gold_ticks,
-            source_name=WATERMARK_LIVE_GOLD,
-            batch_size=batch_size,
-        )
-    finally:
-        cursor.close()
-    _accumulate(totals, sources[WATERMARK_LIVE_GOLD])
-
     companion_watermark = read_watermark(writer.connection, WATERMARK_HERAT_COMPANIONS)
     companion_since = (
         0.0
@@ -469,6 +453,22 @@ def refresh_from_postgres(
     finally:
         cursor.close()
     _accumulate(totals, sources[WATERMARK_HERAT_COMPANIONS])
+
+    scrub_watermark = read_watermark(writer.connection, WATERMARK_SCRUBBED_GOLD)
+    live_since = float(scrub_watermark[0]) if scrub_watermark is not None else 0.0
+    cursor = open_stream_cursor(connection, "herat_chart_live_gold")
+    try:
+        cursor.execute(LIVE_GOLD_QUERY, (live_since,))
+        sources[WATERMARK_LIVE_GOLD] = ingest_cursor(
+            writer,
+            cursor,
+            live_gold_ticks,
+            source_name=WATERMARK_LIVE_GOLD,
+            batch_size=batch_size,
+        )
+    finally:
+        cursor.close()
+    _accumulate(totals, sources[WATERMARK_LIVE_GOLD])
 
     totals["mode"] = "postgres"
     totals["sources"] = sources

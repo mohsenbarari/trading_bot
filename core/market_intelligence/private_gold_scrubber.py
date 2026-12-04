@@ -83,6 +83,19 @@ MILLION_OFFSET_TOMAN = 1_000_000
 INGRESS_ANOMALY_THRESHOLD_FLOOR_TOMAN = 650_000
 INGRESS_QUARANTINE_THRESHOLD_FLOOR_TOMAN = 850_000
 INGRESS_LOOKBACK_SECONDS = 900
+INGRESS_SHORT_LOOKBACK_SECONDS = 900
+# A 28-minute live lull emptied the 900s window on 2026-12-04 and two noisy
+# opening quotes became the reference.  The ingress guard therefore also keeps a
+# four-hour causal window (and pools the two sides of one submarket) before it
+# ever falls back to "no reference at all".
+INGRESS_EXTENDED_LOOKBACK_SECONDS = 14_400
+# Bound the adaptive band: an unbounded MAD let ``5 * 300_000`` blind the
+# million-offset detector to a real ``+1_000_000`` typo wave.
+INGRESS_ANOMALY_MAD_CAP_TOMAN = 80_000
+INGRESS_ANOMALY_THRESHOLD_CEILING_TOMAN = 650_000
+# An intraday bid/ask offset of 230_000 around a +1M typo stayed inside 175_000
+# and was accepted as CLEAN; the live ingress floor is therefore wider.
+INGRESS_MILLION_TOLERANCE_FLOOR_TOMAN = 260_000
 INGRESS_SIBLING_LOOKBACK_SECONDS = 3_600
 INGRESS_SIBLING_RECENT_SECONDS = 180
 INGRESS_SIBLING_MIN_JUMP_TOMAN = 550_000
@@ -394,12 +407,18 @@ def classify_against_reference(
     quarantine_floor_toman: float = QUARANTINE_THRESHOLD_FLOOR_TOMAN,
     scale_floor_toman: int = SCALE_CANDIDATE_FLOOR_TOMAN,
     scale_ceiling_toman: int = SCALE_CANDIDATE_CEILING_TOMAN,
+    million_tolerance_floor_toman: float = MILLION_TOLERANCE_FLOOR_TOMAN,
 ) -> PriceDecision:
     """Apply the typo rules against one reference price.
 
     A cross-submarket disagreement wider than ``CROSS_BOOK_MAX_JUMP_TOMAN``
     blocks every *correction* (the books disagree, so the safe answer is to
     keep the quote) but never blocks quarantine of an impossible magnitude.
+
+    ``million_tolerance_floor_toman`` defaults to the historical offline floor,
+    so an archived replay is byte-identical; the live ingress guard passes the
+    wider :data:`INGRESS_MILLION_TOLERANCE_FLOOR_TOMAN` because a causal window
+    carries fewer samples and a real intraday bid/ask offset sits inside it.
     """
 
     raw = int(raw_price_toman)
@@ -434,7 +453,7 @@ def classify_against_reference(
                 0.97,
             )
         million_tolerance = max(
-            float(MILLION_TOLERANCE_FLOOR_TOMAN),
+            float(million_tolerance_floor_toman),
             MILLION_TOLERANCE_MAD_MULTIPLE * max(mad, MILLION_TOLERANCE_MAD_FLOOR_TOMAN),
         )
         candidates = [

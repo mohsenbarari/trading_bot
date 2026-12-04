@@ -92,6 +92,24 @@ DESPIKE_WINDOW_MAXLEN = 25
 DESPIKE_WINDOW_SECONDS = 14_400
 DESPIKE_MIN_WINDOW = 5
 
+# Million-offset tick normalization.  The private melted-gold channel publishes
+# whole-Toman typos that are ~1M away from a live book which itself moves in
+# 100k steps, so a relative tolerance alone can never separate them.
+ABSHODEH_SERIES_PREFIX = "ABSHODEH_"
+MILLION_OFFSET_TOMAN = 1_000_000.0
+MILLION_OFFSET_SPIKE_TOMAN = 620_000
+MILLION_OFFSET_TOLERANCE_TOMAN = 260_000
+MILLION_OFFSET_STEPS: tuple[int, ...] = (-2, -1, 1, 2)
+# Only an active intraday tape (<= 1h since the newest accepted tick) may be
+# repaired; a longer gap is an overnight open and keeps the old behaviour.
+MILLION_OFFSET_ACTIVE_GAP_SECONDS = 3_600
+MILLION_OFFSET_REJECT_GAP_SECONDS = 1_800
+# Inside an active `ABSHODEH_*` tape a 1.4% move is already far beyond intraday
+# noise, so an unrepairable spike is rejected instead of drawn.
+ABSHODEH_MILLION_REJECT_REL_TOL = 0.014
+PHYSICAL_SIBLING_JUMP_TOMAN = 550_000
+
+
 # Canonical Melted Gold (Abshodeh) series codes.
 ABSHODEH_PAPER_TOMORROW = "ABSHODEH_PAPER_TOMORROW"
 ABSHODEH_PHYSICAL_TOMORROW = "ABSHODEH_PHYSICAL_TOMORROW"
@@ -423,6 +441,17 @@ def map_observation_series(
 # ---------------------------------------------------------------------------
 
 
+def _million_offset_candidate(value: float, median_price: float) -> float | None:
+    """The unique whole-Toman ``+-1M`` repair of ``value`` nearest ``median``."""
+
+    candidates: list[float] = []
+    for step in MILLION_OFFSET_STEPS:
+        candidate = float(value) - step * MILLION_OFFSET_TOMAN
+        if abs(candidate - median_price) <= MILLION_OFFSET_TOLERANCE_TOMAN:
+            candidates.append(candidate)
+    return candidates[0] if len(candidates) == 1 else None
+
+
 class CausalTickDespiker:
     """Reject implausible ticks using only strictly prior accepted prices.
 
@@ -469,32 +498,120 @@ class CausalTickDespiker:
         window.append((moment, float(value)))
         return True
 
-    def accept(self, series_code: str, epoch: Any, price: Any) -> bool:
-        """Return ``True`` when the tick is plausible *and* record it."""
+    def _macro_parity_status(self, offset: float) -> bool | None:
+        """Return ``True`` if macro parity jumped >=500k, ``False`` if flat, ``None`` if unavailable."""
+
+        xau_win = self._windows.get(XAUUSD)
+        fx_win = self._windows.get(HERAT_PAPER_TOMORROW) or self._windows.get(USDT_IRT)
+        if not xau_win or not fx_win or len(xau_win) < 4 or len(fx_win) < 4:
+            return None
+        xau_prices = [price for _, price in xau_win]
+        fx_prices = [price for _, price in fx_win]
+        recent_parity = (
+            statistics.median(xau_prices[-2:])
+            * statistics.median(fx_prices[-2:])
+            * MESGHAL_750_TROY_OUNCE_FACTOR
+        )
+        older_parity = (
+            statistics.median(xau_prices[:-2])
+            * statistics.median(fx_prices[:-2])
+            * MESGHAL_750_TROY_OUNCE_FACTOR
+        )
+        jump = recent_parity - older_parity
+        if offset > 0.0 and jump >= 500_000.0:
+            return True
+        if offset < 0.0 and jump <= -500_000.0:
+            return True
+        return False
+
+    def _sibling_or_macro_jumped(self, code: str, offset: float) -> bool:
+        """True only when an unpoisoned companion market confirms the jump."""
+
+        parity_moved = self._macro_parity_status(offset)
+        if parity_moved is not None:
+            return parity_moved
+        return self._physical_sibling_jumped(code, offset)
+
+    def _physical_sibling_jumped(self, code: str, offset: float) -> bool:
+        """True when ``ABSHODEH_PHYSICAL_TOMORROW`` moved the same way recently."""
+
+        if code == ABSHODEH_PHYSICAL_TOMORROW:
+            return False
+        sibling = self._windows.get(ABSHODEH_PHYSICAL_TOMORROW)
+        if not sibling or len(sibling) < 2:
+            return False
+        prices = [price for _, price in sibling]
+        if len(prices) >= 6:
+            recent_level = statistics.median(prices[-3:])
+            reference = statistics.median(prices[:-3])
+        else:
+            recent_level = prices[-1]
+            reference = statistics.median(prices[:-1])
+        jump = recent_level - reference
+        if offset > 0.0 and jump >= PHYSICAL_SIBLING_JUMP_TOMAN:
+            return True
+        if offset < 0.0 and jump <= -PHYSICAL_SIBLING_JUMP_TOMAN:
+            return True
+        return False
+
+    def normalize(self, series_code: str, epoch: Any, price: Any) -> float | None:
+        """Return the accepted price, a repaired one, or ``None`` if rejected.
+
+        Behaviour is unchanged for every non-``ABSHODEH_*`` series, for a young
+        window, and across a gap longer than the rolling horizon, so an
+        overnight open is never mistaken for a typo.  Inside an active
+        ``ABSHODEH_*`` tape a whole-Toman ``+-1M`` offset is repaired onto the
+        rolling median (and recorded), because the relative tolerance alone is
+        blind to it.
+        """
 
         code = _code(series_code)
         spec = self._specs.get(code)
         if spec is None:
-            return False
+            return None
         moment = epoch_seconds(epoch)
         value = _number(price)
         if moment is None or value is None:
-            return False
+            return None
         if value < float(spec["min_valid_price"]) or value > float(
             spec["max_valid_price"]
         ):
-            return False
+            return None
         window = self._windows.setdefault(code, deque(maxlen=self.window_maxlen))
         horizon = moment - self.window_seconds
         while window and window[0][0] < horizon:
             window.popleft()
         if len(window) >= self.min_window:
-            median = statistics.median(entry[1] for entry in window)
-            if median > 0.0:
-                if abs(value - median) / median > float(spec["despike_rel_tol"]):
-                    return False
+            median_price = statistics.median(entry[1] for entry in window)
+            if median_price > 0.0:
+                newest_epoch = window[-1][0]
+                active_gap = int(moment) - int(newest_epoch)
+                offset = value - median_price
+                if (
+                    code.startswith(ABSHODEH_SERIES_PREFIX)
+                    and active_gap <= MILLION_OFFSET_ACTIVE_GAP_SECONDS
+                    and abs(offset) >= MILLION_OFFSET_SPIKE_TOMAN
+                    and not self._sibling_or_macro_jumped(code, offset)
+                ):
+                    repaired = _million_offset_candidate(value, median_price)
+                    if repaired is not None:
+                        window.append((moment, repaired))
+                        return repaired
+                    if (
+                        active_gap <= MILLION_OFFSET_REJECT_GAP_SECONDS
+                        and abs(offset) / median_price
+                        > ABSHODEH_MILLION_REJECT_REL_TOL
+                    ):
+                        return None
+                if abs(offset) / median_price > float(spec["despike_rel_tol"]):
+                    return None
         window.append((moment, float(value)))
-        return True
+        return float(value)
+
+    def accept(self, series_code: str, epoch: Any, price: Any) -> bool:
+        """Return ``True`` when the tick is plausible *and* record it."""
+
+        return self.normalize(series_code, epoch, price) is not None
 
     def would_accept(self, series_code: str, epoch: Any, price: Any) -> bool:
         """Evaluate one tick without mutating this despiker."""
@@ -507,7 +624,7 @@ class CausalTickDespiker:
         )
         for code, window in self._windows.items():
             clone._windows[code] = deque(window, maxlen=self.window_maxlen)
-        return clone.accept(series_code, epoch, price)
+        return clone.normalize(series_code, epoch, price) is not None
 
 
 # ---------------------------------------------------------------------------
@@ -741,6 +858,7 @@ class ChartStoreWriter:
         buckets: dict[tuple[str, int], list[float]] = {}
         accepted = 0
         rejected = 0
+        repaired_million_offsets = 0
         skipped = 0
         max_epoch: int | None = watermark_epoch
         for tick in ticks:
@@ -755,9 +873,14 @@ class ChartStoreWriter:
             if watermark_epoch is not None and int(moment) <= watermark_epoch:
                 skipped += 1
                 continue
-            if despike and not self.despiker.accept(series_code, moment, price):
-                rejected += 1
-                continue
+            if despike:
+                repaired = self.despiker.normalize(series_code, moment, price)
+                if repaired is None:
+                    rejected += 1
+                    continue
+                if repaired != price:
+                    repaired_million_offsets += 1
+                price = repaired
             accepted += 1
             bar_epoch = minute_epoch(moment)
             bucket = buckets.get((series_code, bar_epoch))
@@ -816,6 +939,7 @@ class ChartStoreWriter:
             "ticks_accepted": accepted,
             "ticks_rejected": rejected,
             "ticks_skipped": skipped,
+            "repaired_million_offsets": repaired_million_offsets,
             "series_counts": series_counts,
             "min_bar_epoch": min((row[1] for row in rows), default=None),
             "max_bar_epoch": max((row[1] for row in rows), default=None),
@@ -888,6 +1012,7 @@ def read_market_store_ticks(
         "rows": 0,
         "ticks": 0,
         "rejected_spikes": 0,
+        "repaired_million_offsets": 0,
         "skipped": 0,
         "xau_gap_fill_ticks": 0,
         "since_utc": None,
@@ -967,10 +1092,13 @@ def read_market_store_ticks(
             for code in mapped:
                 if wanted is not None and code not in wanted:
                     continue
-                if not local_despiker.accept(code, moment, price):
+                repaired = local_despiker.normalize(code, moment, price)
+                if repaired is None:
                     diagnostics["rejected_spikes"] += 1
                     continue
-                ticks.append((code, int(moment), float(price), is_trade, side_code))
+                if repaired != price:
+                    diagnostics["repaired_million_offsets"] += 1
+                ticks.append((code, int(moment), float(repaired), is_trade, side_code))
                 diagnostics["ticks"] += 1
         cursor.close()
     finally:
