@@ -191,6 +191,43 @@ def _model_b_nowcast_mae_toman(report: Mapping[str, Any]) -> float | None:
     return None
 
 
+def _model_b_test_mae_bps(report: Mapping[str, Any]) -> float | None:
+    """Model B out-of-sample MAE in bps, for the weekly champion comparison."""
+
+    evaluation = report.get("evaluation")
+    evaluation = evaluation if isinstance(evaluation, Mapping) else {}
+    models = evaluation.get("models")
+    models = models if isinstance(models, Mapping) else {}
+    block = models.get("model_b_nowcast_lgbm")
+    block = block if isinstance(block, Mapping) else {}
+    test = block.get("test")
+    test = test if isinstance(test, Mapping) else {}
+    mae_bps = _number(test.get("mae_bps"), default=0.0)
+    return mae_bps if mae_bps > 0.0 else None
+
+
+def _model_c_ic_spearman(report: Mapping[str, Any]) -> float | None:
+    """Model C 15m ranking IC, published for champion/challenger auditing."""
+
+    block = report.get("model_c_forecast_15m")
+    block = block if isinstance(block, Mapping) else {}
+    value = block.get("ic_spearman")
+    if value is None:
+        evaluation = report.get("evaluation")
+        evaluation = evaluation if isinstance(evaluation, Mapping) else {}
+        models = evaluation.get("models")
+        models = models if isinstance(models, Mapping) else {}
+        block = models.get("model_c_forecast_15m_lgbm")
+        block = block if isinstance(block, Mapping) else {}
+        test = block.get("test")
+        test = test if isinstance(test, Mapping) else {}
+        value = test.get("ic_spearman")
+    if value is None:
+        return None
+    parsed = _number(value, default=0.0)
+    return parsed if parsed == parsed else None
+
+
 def derive_submarket_policy(
     report: Mapping[str, Any],
     *,
@@ -299,6 +336,9 @@ def build_bundle_manifest(
             "bars": dataset.get("bars"),
             "first_bar_epoch": dataset.get("first_bar_epoch"),
             "last_bar_epoch": dataset.get("last_bar_epoch"),
+            # Champion comparison inputs for the weekly challenger gate.
+            "model_b_test_mae_bps": _model_b_test_mae_bps(report),
+            "model_c_ic_spearman": _model_c_ic_spearman(report),
         },
         "validation": {
             "boosters": {name: dict(payload) for name, payload in verified.items()},
