@@ -116,6 +116,13 @@ from core.market_intelligence.private_gold_live_intelligence import (  # noqa: E
     SIDECAR_FILENAME as PRIVATE_GOLD_INTELLIGENCE_SIDECAR_FILENAME,
     SUBMARKET_LABELS_FA as PRIVATE_GOLD_SUBMARKET_LABELS_FA,
 )
+from core.market_intelligence.macro_event_intelligence import (  # noqa: E402
+    GOLD_SIGNAL_LABELS_FA as MACRO_GOLD_SIGNAL_LABELS_FA,
+    IMPORTANCE_LABELS_FA as MACRO_IMPORTANCE_LABELS_FA,
+    MACRO_SIDECAR_FILENAME as MACRO_EVENT_INTELLIGENCE_SIDECAR_FILENAME,
+    NET_GOLD_BIAS_LABELS_FA as MACRO_NET_BIAS_LABELS_FA,
+    NEWS_IMPACT_LABELS_FA as MACRO_NEWS_IMPACT_LABELS_FA,
+)
 from telegram_price_collector.external_collectors import (  # noqa: E402
     ExternalSourceError,
     fetch_binance_paxg_live,
@@ -154,6 +161,9 @@ _PRIMARY_SNAPSHOT_MAX_AGE_SECONDS = 180
 _PRIVATE_GOLD_INTELLIGENCE_SCHEMA = "private_gold_live_intelligence/v1"
 _PRIVATE_GOLD_INTELLIGENCE_MAX_AGE_SECONDS = 600.0
 _PRIVATE_GOLD_INTELLIGENCE_FUTURE_TOLERANCE_SECONDS = 5.0
+_MACRO_INTELLIGENCE_SCHEMA = "private_gold_macro_event_intelligence/v1"
+_MACRO_INTELLIGENCE_MAX_AGE_SECONDS = 7200.0
+_MACRO_INTELLIGENCE_FUTURE_TOLERANCE_SECONDS = 10.0
 _PRIMARY_LOW_DATE_ANCHOR_MAX_AGE_SECONDS = 2 * 60 * 60
 _PRIMARY_LOW_DATE_INSTRUMENTS = {
     "COIN_BAHAR",
@@ -1226,6 +1236,41 @@ def _load_private_gold_intelligence_sidecar(
         return None
 
 
+def _load_macro_event_intelligence_sidecar(
+    path: Path,
+    *,
+    now_utc: datetime | None = None,
+) -> dict[str, Any] | None:
+    """Read the macro/geopolitical sidecar, failing open on anything.
+
+    Calendar and news are advisory context layered on top of the gold model, so
+    a missing, corrupt, foreign-schema, or stale document must never disturb the
+    primary snapshot overlay.
+    """
+
+    try:
+        document = json.loads(Path(path).read_text(encoding="utf-8"))
+        if not isinstance(document, dict):
+            return None
+        if document.get("schema_version") != _MACRO_INTELLIGENCE_SCHEMA:
+            return None
+        generated = datetime.fromisoformat(
+            str(document.get("generated_at_utc") or "").replace("Z", "+00:00")
+        )
+        if generated.tzinfo is None:
+            return None
+        observed_at = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        age_seconds = (observed_at - generated.astimezone(timezone.utc)).total_seconds()
+        if (
+            age_seconds < -_MACRO_INTELLIGENCE_FUTURE_TOLERANCE_SECONDS
+            or age_seconds > _MACRO_INTELLIGENCE_MAX_AGE_SECONDS
+        ):
+            return None
+        return document
+    except Exception:  # noqa: BLE001 - the sidecar is strictly additive
+        return None
+
+
 def overlay_primary_snapshot_rates(
     state: dict[str, Any],
     *,
@@ -1337,6 +1382,12 @@ def overlay_primary_snapshot_rates(
     )
     if gold_intelligence is not None:
         projected["private_gold_intelligence"] = gold_intelligence
+    macro_intelligence = _load_macro_event_intelligence_sidecar(
+        snapshot_path.parent / MACRO_EVENT_INTELLIGENCE_SIDECAR_FILENAME,
+        now_utc=observed_at,
+    )
+    if macro_intelligence is not None:
+        projected["macro_event_intelligence"] = macro_intelligence
     return projected
 
 
@@ -4048,6 +4099,101 @@ def _gold_intel_bps(value: object, *, decimals: int = 2) -> str:
 
 GOLD_INTEL_STATUS_FA = {"OK": "زنده", "STALE": "تأخیر کندل"}
 GOLD_INTEL_DIRECTION_FA = {"UP": "صعودی", "DOWN": "نزولی", "NEUTRAL": "خنثی"}
+GOLD_DRIVER_HEADING_FA = "عوامل مؤثر شناسایی‌شده برای این پیش‌بینی"
+
+
+def _gold_intel_signed(value: object, *, decimals: int = 1) -> str:
+    """Signed Persian number for driver chips (``+۳.۴`` / ``-۲.۱``)."""
+
+    try:
+        numeric = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return NO_DATA_TOKEN
+    if not math.isfinite(numeric):
+        return NO_DATA_TOKEN
+    body = fa_number(abs(numeric), decimals=decimals)
+    if numeric > 0:
+        return "+" + body
+    if numeric < 0:
+        return "-" + body
+    return body
+
+
+def _render_gold_driver_chips(
+    drivers: object, *, heading: str = GOLD_DRIVER_HEADING_FA
+) -> str:
+    """Compact RTL chips: label + signed bps + Toman impact per driver."""
+
+    if not isinstance(drivers, list):
+        return ""
+    chips: list[str] = []
+    for driver in drivers[:4]:
+        if not isinstance(driver, dict):
+            continue
+        label = html.escape(str(driver.get("label_fa") or ""))
+        if not label:
+            continue
+        direction = str(driver.get("direction") or "").upper()
+        tone = "up" if direction == "UP" else "down" if direction == "DOWN" else "flat"
+        bps = _gold_intel_signed(driver.get("impact_bps"))
+        toman = _gold_intel_signed(driver.get("impact_toman"), decimals=0)
+        chips.append(
+            f"<span class='gold-driver-chip gold-driver-{tone}'>"
+            f"<b>{label}</b>"
+            f"<em>{bps}<small> bps</small></em>"
+            f"<i>{toman}<small> تومان</small></i>"
+            "</span>"
+        )
+    if not chips:
+        return ""
+    return (
+        "<div class='gold-driver-list'>"
+        f"<span class='gold-driver-head'>{html.escape(heading)}</span>"
+        f"<div class='gold-driver-grid'>{''.join(chips)}</div>"
+        "</div>"
+    )
+
+
+def _render_gold_calibration_bar(calibration: object) -> str:
+    """Online self-calibration summary: label, matured samples, MAE, bias."""
+
+    block = _gold_intel_mapping(calibration)
+    label = str(block.get("label_fa") or "").strip()
+    horizons = _gold_intel_mapping(block.get("horizons"))
+    if not label and not horizons:
+        return ""
+    status = str(block.get("status") or "WARMING_UP").upper()
+    tone = "ok" if status == "CALIBRATED" else "warn"
+    chips: list[str] = []
+    for horizon in ("15m", "2h", "1d"):
+        summary = _gold_intel_mapping(horizons.get(horizon))
+        if not summary:
+            continue
+        matured = summary.get("matured_samples")
+        mae = summary.get("live_mae_bps")
+        bias = summary.get("applied_bias_bps")
+        matured_text = NO_DATA_TOKEN if matured is None else fa_number(matured)
+        mae_text = _gold_intel_bps(mae)
+        bias_text = _gold_intel_signed(bias, decimals=1)
+        chips.append(
+            "<span class='gold-calibration-chip'>"
+            f"<b>{html.escape(str(summary.get('label_fa') or horizon))}</b>"
+            f"<small>نمونه بالغ: {matured_text}</small>"
+            f"<small>خطای واقعی: {mae_text} bps</small>"
+            f"<small>اصلاح فعال: {bias_text} bps</small>"
+            "</span>"
+        )
+    if not chips and not label:
+        return ""
+    return (
+        f"<div class='gold-calibration-bar gold-calibration-{tone}'>"
+        "<div class='gold-calibration-title'>"
+        "<span class='section-kicker'>کالیبراسیون آنلاین خودکار</span>"
+        f"<strong>{html.escape(label or 'در حال انباشت نمونه')}</strong>"
+        "</div>"
+        f"<div class='gold-calibration-grid'>{''.join(chips)}</div>"
+        "</div>"
+    )
 
 
 def render_private_gold_intelligence_panel(intel: object) -> str:
@@ -4068,6 +4214,7 @@ def render_private_gold_intelligence_panel(intel: object) -> str:
     )
     pulse_label = html.escape(str(pulse.get("label_fa") or "جریان عادی بازار"))
     pulse_alert = html.escape(str(pulse.get("alert_level") or "CALM").lower())
+    calibration_html = _render_gold_calibration_bar(intel.get("calibration"))
     cards = [
         (
             "ارزش منصفانه آب‌شده (مدل V2)",
@@ -4075,6 +4222,7 @@ def render_private_gold_intelligence_panel(intel: object) -> str:
             "اختلاف با کانال: "
             f"{_gold_intel_toman(fair.get('mispricing_vs_nowcast_toman'))} تومان / "
             f"{_gold_intel_bps(fair.get('mispricing_vs_nowcast_bps'))} bps",
+            _render_gold_driver_chips(fair.get("top_drivers")),
         ),
         (
             "نرخ برابری جهانی-هرات",
@@ -4082,6 +4230,7 @@ def render_private_gold_intelligence_panel(intel: object) -> str:
             "حباب پایه: "
             f"{_gold_intel_toman(fair.get('observed_basis_toman'))} تومان / "
             f"{_gold_intel_bps(fair.get('observed_basis_bps'))} bps",
+            "",
         ),
         (
             "شاخص پالس تطبیقی (۲ روزه / ۷ روزه)",
@@ -4089,12 +4238,14 @@ def render_private_gold_intelligence_panel(intel: object) -> str:
             f"{_gold_intel_bps(pulse.get('adaptive_pulse_7d_15m_bps'))} bps",
             "پالس ۲ ساعته هفتگی: "
             f"{_gold_intel_bps(pulse.get('adaptive_pulse_7d_2h_bps'))} bps",
+            "",
         ),
         (
             "شاخص چرخش کد و جهش خاموش",
             f"چرخش {_gold_intel_bps(pulse.get('adaptive_regime_churn_2d_vs_21d'))}",
             "جهش ۱۵دقیقه "
             f"{_gold_intel_bps(pulse.get('unexplained_channel_ignition_15m_bps'))} bps",
+            "",
         ),
     ]
     kpi_html = "".join(
@@ -4102,8 +4253,9 @@ def render_private_gold_intelligence_panel(intel: object) -> str:
         f"<span>{html.escape(title)}</span>"
         f"<strong>{value}</strong>"
         f"<small>{html.escape(detail)}</small>"
+        f"{drivers}"
         "</article>"
-        for title, value, detail in cards
+        for title, value, detail, drivers in cards
     )
     horizon_cards: list[str] = []
     for horizon in ("15m", "2h", "1d", "7d"):
@@ -4116,6 +4268,7 @@ def render_private_gold_intelligence_panel(intel: object) -> str:
             if str(block.get("confidence_tier") or "") == "EXPERIMENTAL_7D"
             else ""
         )
+        drivers_html = _render_gold_driver_chips(block.get("top_drivers"))
         horizon_cards.append(
             "<article class='gold-horizon-card'>"
             f"<span>{html.escape(str(block.get('label_fa') or horizon))}"
@@ -4123,6 +4276,7 @@ def render_private_gold_intelligence_panel(intel: object) -> str:
             f"<strong>{html.escape(GOLD_INTEL_DIRECTION_FA.get(direction, 'خنثی'))}</strong>"
             f"<em>{_gold_intel_toman(block.get('pred_target_price_toman'))} تومان</em>"
             f"<small>{_gold_intel_bps(block.get('pred_price_return_bps'))} bps</small>"
+            f"{drivers_html}"
             "</article>"
         )
     submarket_rows: list[str] = []
@@ -4182,9 +4336,337 @@ def render_private_gold_intelligence_panel(intel: object) -> str:
             <span class="gold-pulse-badge gold-pulse-{pulse_alert}">{pulse_label}</span>
           </div>
         </div>
+        {calibration_html}
         <div class="gold-intel-grid">{kpi_html}</div>
         {horizon_section}
         {submarket_section}
+      </section>
+    """
+
+
+MACRO_BIAS_CLASS = {
+    "BULLISH_XAU": "up",
+    "BEARISH_XAU": "down",
+    "TWO_WAY_VOLATILE": "volatile",
+    "DOMESTIC_DAMPENER": "domestic",
+}
+MACRO_SIGNAL_CLASS = {
+    "BULLISH_GOLD": "up",
+    "BEARISH_GOLD": "down",
+    "NEUTRAL": "flat",
+}
+MACRO_IMPACT_CLASS = {
+    "SUPPORTIVE": "up",
+    "DAMPENING": "down",
+    "VOLATILE": "volatile",
+}
+
+
+def _macro_mapping(value: object) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _macro_text(value: object, default: str = "—") -> str:
+    text = str(value if value is not None else "").strip()
+    return html.escape(text or default)
+
+
+def _macro_signed_bps(value: object, *, decimals: int = 1) -> str:
+    return _gold_intel_signed(value, decimals=decimals)
+
+
+def _render_macro_scenario_cells(step1: dict[str, Any]) -> str:
+    cells: list[str] = []
+    for column in step1.get("scenario_columns") or []:
+        column = _macro_mapping(column)
+        scenario = _macro_mapping(column.get("scenario"))
+        if not column or not scenario:
+            continue
+        domestic_note = ""
+        if scenario.get("domestic_only"):
+            domestic_note = (
+                "<small class='macro-domestic-effect'>حباب سکه: "
+                f"{_macro_signed_bps(scenario.get('expected_coin_bubble_bps'))} bps</small>"
+            )
+        cells.append(
+            "<div class='macro-scenario-cell'>"
+            f"<span>{_macro_text(column.get('label_fa'))}</span>"
+            f"<strong>{_macro_signed_bps(scenario.get('expected_xau_bps'))}"
+            "<small> bps</small></strong>"
+            f"<em>{_macro_signed_bps(scenario.get('expected_xau_usd_delta'), decimals=2)}"
+            "<small> دلار اونس</small></em>"
+            f"<i>{_macro_signed_bps(scenario.get('expected_melted_toman_delta'), decimals=0)}"
+            "<small> تومان آبشده</small></i>"
+            f"{domestic_note}"
+            "</div>"
+        )
+    return "".join(cells)
+
+
+def _render_macro_evidence_rows(step2: dict[str, Any]) -> str:
+    rows: list[str] = []
+    for item in step2.get("evidence_items") or []:
+        item = _macro_mapping(item)
+        if not item:
+            continue
+        signal = str(item.get("gold_signal") or "NEUTRAL")
+        signal_label = str(
+            item.get("signal_label_fa") or MACRO_GOLD_SIGNAL_LABELS_FA.get(signal, "")
+        )
+        rows.append(
+            "<tr>"
+            f"<td>{_macro_text(item.get('indicator_fa'))}</td>"
+            f"<td class='macro-ltr'>{_macro_text(item.get('actual_text'))}</td>"
+            f"<td>{_macro_text(item.get('reference_text'))}</td>"
+            "<td><span class='macro-signal-chip macro-signal-"
+            f"{MACRO_SIGNAL_CLASS.get(signal, 'flat')}'>{html.escape(signal_label)}"
+            "</span></td>"
+            f"<td class='macro-note-cell'>{_macro_text(item.get('note_fa'))}</td>"
+            "</tr>"
+        )
+    return "".join(rows)
+
+
+def _render_macro_spotlight_cards(events: object) -> str:
+    if not isinstance(events, list):
+        return ""
+    cards: list[str] = []
+    for event in events[:3]:
+        event = _macro_mapping(event)
+        if not event:
+            continue
+        bias = str(event.get("net_gold_bias") or "TWO_WAY_VOLATILE")
+        bias_tone = MACRO_BIAS_CLASS.get(bias, "volatile")
+        bias_label = str(
+            event.get("bias_label_fa") or MACRO_NET_BIAS_LABELS_FA.get(bias, "")
+        )
+        step1 = _macro_mapping(event.get("step1_historical"))
+        step2 = _macro_mapping(event.get("step2_evidence"))
+        importance = str(event.get("importance") or "HIGH").upper()
+        votes = (
+            "<div class='macro-vote-row'>"
+            f"<span class='macro-vote-up'>شواهد حامی اونس: "
+            f"{fa_number(step2.get('bullish_votes'))}</span>"
+            f"<span class='macro-vote-down'>شواهد نزولی: "
+            f"{fa_number(step2.get('bearish_votes'))}</span>"
+            "</div>"
+        )
+        companions_html = "".join(
+            f"<span>{_macro_text(comp.get('title_fa'))}: "
+            f"پیش‌بینی <b>{_macro_text(comp.get('forecast_text'))}</b> · "
+            f"قبلی <b>{_macro_text(comp.get('previous_text'))}</b>"
+            + (
+                f" · واقعی <b>{_macro_text(comp.get('actual_text'))}</b>"
+                if str(comp.get("actual_text") or "—") != "—"
+                else ""
+            )
+            + "</span>"
+            for comp in (event.get("companion_indicators") or [])[:2]
+            if isinstance(comp, dict) and comp.get("title_fa")
+        )
+        cards.append(
+            "<article class='macro-spotlight-card'>"
+            "<header class='macro-spotlight-head'>"
+            f"<span class='macro-region-badge'>{_macro_text(event.get('region_label_fa'))}"
+            f" · {_macro_text(event.get('currency'))}</span>"
+            f"<h3>{_macro_text(event.get('title_fa'), 'رویداد حساس پیشِ‌رو')}</h3>"
+            "<small>زمان تهران: "
+            f"{_macro_text(event.get('fa_datetime'))}"
+            f" · {_macro_text(event.get('fa_weekday'), '')}"
+            " · اهمیت "
+            f"{_macro_text(MACRO_IMPORTANCE_LABELS_FA.get(importance, importance))}"
+            "</small>"
+            "</header>"
+            "<div class='macro-consensus-row'>"
+            f"<span>پیش‌بینی: <b>{_macro_text(event.get('forecast_text'))}</b></span>"
+            f"<span>قبلی: <b>{_macro_text(event.get('previous_text'))}</b></span>"
+            f"<span>واقعی: <b>{_macro_text(event.get('actual_text'))}</b></span>"
+            f"{companions_html}"
+            f"<span class='macro-bias-badge macro-bias-{bias_tone}'>"
+            f"{html.escape(bias_label)}</span>"
+            "</div>"
+            "<div class='macro-step'>"
+            "<h4>گام ۱ — اثر تاریخی بر اونس و آبشده (سنوات گذشته)</h4>"
+            f"<p class='macro-summary'>{_macro_text(step1.get('summary_fa'), '')}</p>"
+            f"<div class='macro-scenario-grid'>{_render_macro_scenario_cells(step1)}</div>"
+            "<small class='macro-polarity-note'>"
+            f"{_macro_text(event.get('polarity_note_fa'), '')}</small>"
+            "</div>"
+            "<div class='macro-step'>"
+            "<h4>گام ۲ — پیش‌بینی آمار طبق شواهد منتشرشده و برآیند اثر</h4>"
+            f"{votes}"
+            "<div class='table-wrap'><table class='macro-evidence-table'>"
+            "<thead><tr><th>شاهد</th><th>ثبت‌شده</th><th>مرجع</th>"
+            "<th>سیگنال اونس</th><th>توضیح</th></tr></thead>"
+            f"<tbody>{_render_macro_evidence_rows(step2)}</tbody></table></div>"
+            f"<p class='macro-conclusion'>{_macro_text(step2.get('conclusion_fa'), '')}</p>"
+            "</div>"
+            "</article>"
+        )
+    return "".join(cards)
+
+
+MACRO_EFFECT_TONE = "macro-effect"
+
+
+def _macro_effect_tone(effect: str) -> str:
+    if "نزولی" in effect or "کاهنده" in effect or "فشار" in effect:
+        return "down"
+    if "حمایت" in effect or "صعودی" in effect:
+        return "up"
+    return "volatile"
+
+
+def _render_macro_calendar(calendar: object) -> str:
+    block = _macro_mapping(calendar)
+    rows = block.get("rows")
+    if not isinstance(rows, list) or not rows:
+        rows = block.get("events")
+    if not isinstance(rows, list) or not rows:
+        return ""
+    coverage_labels = block.get("region_labels_fa")
+    coverage = (
+        " · ".join(str(label) for label in coverage_labels)
+        if isinstance(coverage_labels, list) and coverage_labels
+        else ""
+    )
+    body: list[str] = []
+    for event in rows[:25]:
+        event = _macro_mapping(event)
+        if not event:
+            continue
+        importance = str(event.get("importance") or "LOW").upper()
+        effect = str(event.get("effect_fa") or "—")
+        body.append(
+            "<tr>"
+            f"<td class='macro-ltr'>{_macro_text(event.get('fa_datetime'))}</td>"
+            f"<td>{_macro_text(event.get('region_label_fa'))}</td>"
+            f"<td>{_macro_text(event.get('title_fa'))}</td>"
+            "<td>"
+            f"<span class='macro-importance macro-importance-"
+            f"{importance.lower()}'>{_macro_text(MACRO_IMPORTANCE_LABELS_FA.get(importance, importance))}"
+            "</span></td>"
+            f"<td class='macro-ltr'>{_macro_text(event.get('previous_text'))}</td>"
+            f"<td class='macro-ltr'>{_macro_text(event.get('forecast_text'))}</td>"
+            f"<td class='macro-ltr'>{_macro_text(event.get('actual_text'))}</td>"
+            f"<td class='{MACRO_EFFECT_TONE} macro-effect-"
+            f"{_macro_effect_tone(effect)}'>{_macro_text(effect)}</td>"
+            "</tr>"
+        )
+    if not body:
+        return ""
+    coverage_html = (
+        f"<small class='macro-coverage'>پوشش مناطق: {_macro_text(coverage, '')}</small>"
+        if coverage
+        else ""
+    )
+    return (
+        "<div class='macro-section'>"
+        "<div class='macro-section-head'>"
+        "<h3>تقویم رویدادهای مهم اقتصادی جهان و ایران "
+        "(آمریکا · اروپا · چین · ژاپن · بریتانیا · سنگاپور · ایران)</h3>"
+        f"{coverage_html}"
+        "</div>"
+        "<div class='table-wrap'><table class='macro-calendar-table'>"
+        "<thead><tr><th>زمان (تهران)</th><th>منطقه</th><th>رویداد</th><th>اهمیت</th>"
+        "<th>قبلی</th><th>پیش‌بینی</th><th>اعلام‌شده</th><th>اثر بر طلا / آبشده</th>"
+        "</tr></thead>"
+        f"<tbody>{''.join(body)}</tbody></table></div>"
+        "</div>"
+    )
+
+
+def _render_macro_news(news: object) -> str:
+    block = _macro_mapping(news)
+    items = block.get("digest")
+    if not isinstance(items, list) or not items:
+        items = block.get("items")
+    if not isinstance(items, list) or not items:
+        return ""
+    cards: list[str] = []
+    for item in items[:8]:
+        item = _macro_mapping(item)
+        if not item:
+            continue
+        impact = str(item.get("impact_code") or "VOLATILE").upper()
+        impact_label = str(
+            item.get("impact_fa") or MACRO_NEWS_IMPACT_LABELS_FA.get(impact, "")
+        )
+        cards.append(
+            "<article class='macro-news-card'>"
+            "<div class='macro-news-meta'>"
+            f"<span class='macro-topic-chip'>{_macro_text(item.get('topic_fa'))}</span>"
+            f"<span class='macro-impact-badge macro-impact-"
+            f"{MACRO_IMPACT_CLASS.get(impact, 'volatile')}'>{html.escape(impact_label)}"
+            "</span>"
+            "</div>"
+            f"<p>{_macro_text(item.get('title'))}</p>"
+            "<small>"
+            f"{_macro_text(item.get('source'))} · {_macro_text(item.get('published_fa'))}"
+            "</small>"
+            "</article>"
+        )
+    if not cards:
+        return ""
+    return (
+        "<div class='macro-section'>"
+        "<div class='macro-section-head'>"
+        "<h3>رصد زنده اخبار سیاسی و اقتصادی مؤثر بر طلا و ارز (جهان و ایران)</h3>"
+        "<small>۸ خبر برتر از منابع فارسی و بین‌المللی</small>"
+        "</div>"
+        f"<div class='macro-news-grid'>{''.join(cards)}</div>"
+        "</div>"
+    )
+
+
+def render_macro_event_intelligence_panel(macro_intel: object) -> str:
+    """Render the two-step macro/geopolitical panel, or nothing when absent."""
+
+    if not isinstance(macro_intel, dict):
+        return ""
+    if str(macro_intel.get("status") or "").upper() != "OK":
+        return ""
+    spotlight_html = _render_macro_spotlight_cards(macro_intel.get("spotlight_events"))
+    calendar_html = _render_macro_calendar(macro_intel.get("calendar"))
+    news_html = _render_macro_news(macro_intel.get("news"))
+    if not (spotlight_html or calendar_html or news_html):
+        return ""
+    study = _macro_mapping(macro_intel.get("study"))
+    generated = _macro_text(macro_intel.get("generated_fa"))
+    window = _macro_text(study.get("window_fa"), "")
+    candles = study.get("candles_analyzed")
+    warning = str(macro_intel.get("fetch_warning") or "").strip()
+    warning_html = (
+        f"<span class='macro-warning'>{html.escape(warning)}</span>" if warning else ""
+    )
+    spotlight_section = (
+        "<div class='macro-section'>"
+        "<div class='macro-section-head'>"
+        "<h3>تحلیل ویژه رویدادهای حساس پیشِ‌رو "
+        "(دوگانه سنوات گذشته + شواهد پیش‌نگر)</h3>"
+        f"<small>{fa_number(len(macro_intel.get('spotlight_events') or []))} رویداد ویژه</small>"
+        "</div>"
+        f"<div class='macro-spotlight-grid'>{spotlight_html}</div>"
+        "</div>"
+        if spotlight_html
+        else ""
+    )
+    return f"""
+      <section class="surface-panel macro-intel-panel" aria-label="هوش رویدادهای کلان">
+        <div class="section-head">
+          <div>
+            <span class="section-kicker">رادار رویدادهای کلان</span>
+            <h2>هوش رویدادهای کلان، سیاسی و اقتصادی جهان و ایران</h2>
+            <small>ساعت تهران: {generated} · پنجره مطالعه: {window} · {fa_number(candles)} کندل ساعتی</small>
+          </div>
+          <div class="macro-intel-badges">
+            <span class="badge badge-live">{_macro_text(macro_intel.get("status_label_fa"), "زنده")}</span>
+            {warning_html}
+          </div>
+        </div>
+        {spotlight_section}
+        {calendar_html}
+        {news_html}
       </section>
     """
 
@@ -5944,6 +6426,9 @@ def render_page(
     gold_intel_section = render_private_gold_intelligence_panel(
         state.get("private_gold_intelligence")
     )
+    macro_intel_section = render_macro_event_intelligence_panel(
+        state.get("macro_event_intelligence")
+    )
     freshness_section = f"""
       <div class="meta-time">
         <span>آخرین بروزرسانی</span>
@@ -5962,6 +6447,7 @@ def render_page(
         <div id="table-fragment">
           {table_section}
           {gold_intel_section}
+          {macro_intel_section}
         </div>
         """.encode("utf-8")
 
@@ -6053,7 +6539,7 @@ def render_page(
         {group_control_html}
         <div class="dashboard-grid">
           <div class="main-column">
-            <div id="estimate-content">{table_section}{gold_intel_section}</div>
+            <div id="estimate-content">{table_section}{gold_intel_section}{macro_intel_section}</div>
           </div>
           <div class="side-column">
             <div id="activity-content">{render_group_activity_fragment(conversation_db, input_health=state.get('input_health')) if conversation_db else ''}</div>
@@ -6707,7 +7193,7 @@ footer code {{
 }}
 .gold-horizon-grid {{
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
   gap: 10px;
 }}
 .gold-horizon-card {{
@@ -6747,6 +7233,433 @@ footer code {{
 .gold-submarket-table th {{
   font-size: 12px;
   white-space: nowrap;
+}}
+.gold-driver-list {{
+  margin-top: 8px;
+  display: grid;
+  gap: 6px;
+  border-top: 1px dashed var(--border-line);
+  padding-top: 8px;
+  text-align: right;
+}}
+.gold-driver-head {{
+  font-size: 10px;
+  color: var(--text-sub);
+  opacity: 0.9;
+}}
+.gold-driver-grid {{
+  display: grid;
+  gap: 4px;
+}}
+.gold-driver-chip {{
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 2px 8px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  background: rgba(148, 163, 184, 0.08);
+  border: 1px solid var(--border-line);
+  font-size: 10px;
+  line-height: 1.5;
+}}
+.gold-driver-chip b {{
+  font-weight: 600;
+  color: var(--text-main);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}}
+.gold-driver-chip em,
+.gold-driver-chip i {{
+  font-style: normal;
+  direction: ltr;
+  font-size: 10px;
+}}
+.gold-driver-chip small {{
+  font-size: 9px;
+  opacity: 0.8;
+}}
+.gold-driver-chip i {{
+  grid-column: 1 / -1;
+  color: var(--text-sub);
+}}
+.gold-driver-up em {{
+  color: #6ee7b7;
+}}
+.gold-driver-down em {{
+  color: #fca5a5;
+}}
+.gold-driver-flat em {{
+  color: var(--text-sub);
+}}
+.gold-calibration-bar {{
+  margin: 14px 0 4px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border-line);
+  background: rgba(15, 23, 42, 0.5);
+  display: grid;
+  gap: 8px;
+}}
+.gold-calibration-ok {{
+  border-color: rgba(16, 185, 129, 0.35);
+}}
+.gold-calibration-warn {{
+  border-color: rgba(245, 158, 11, 0.35);
+}}
+.gold-calibration-title {{
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}}
+.gold-calibration-title strong {{
+  font-size: 12px;
+  color: var(--accent-gold);
+}}
+.gold-calibration-grid {{
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 6px;
+}}
+.gold-calibration-chip {{
+  display: grid;
+  gap: 2px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: rgba(148, 163, 184, 0.08);
+  border: 1px solid var(--border-line);
+}}
+.gold-calibration-chip b {{
+  font-size: 11px;
+  color: var(--text-main);
+}}
+.gold-calibration-chip small {{
+  font-size: 10px;
+  color: var(--text-sub);
+}}
+.gold-horizon-card .gold-driver-list {{
+  text-align: right;
+}}
+.macro-intel-panel {{
+  margin-top: 18px;
+  border: 1px solid var(--border-gold);
+  box-shadow: var(--border-gold-glow);
+}}
+.macro-intel-badges {{
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  justify-content: flex-end;
+}}
+.macro-warning {{
+  font-size: 10px;
+  color: #fcd34d;
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  background: rgba(245, 158, 11, 0.12);
+  padding: 3px 8px;
+  border-radius: 999px;
+}}
+.macro-section {{
+  margin-top: 16px;
+}}
+.macro-section-head {{
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 8px;
+}}
+.macro-section-head h3 {{
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-sub);
+  font-weight: 600;
+}}
+.macro-section-head small {{
+  font-size: 11px;
+  color: var(--text-sub);
+  opacity: 0.85;
+}}
+.macro-spotlight-grid {{
+  display: grid;
+  gap: 12px;
+}}
+.macro-spotlight-card {{
+  border: 1px solid var(--border-line);
+  border-radius: 14px;
+  background: var(--bg-card);
+  padding: 12px;
+  display: grid;
+  gap: 10px;
+}}
+.macro-spotlight-head {{
+  display: grid;
+  gap: 4px;
+}}
+.macro-spotlight-head h3 {{
+  margin: 0;
+  font-size: 15px;
+  color: var(--text-main);
+}}
+.macro-spotlight-head small {{
+  font-size: 11px;
+  color: var(--text-sub);
+}}
+.macro-region-badge {{
+  display: inline-flex;
+  width: fit-content;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10px;
+  color: var(--accent-gold);
+  border: 1px solid var(--border-gold);
+  background: rgba(245, 158, 11, 0.08);
+}}
+.macro-consensus-row {{
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-sub);
+  align-items: center;
+}}
+.macro-consensus-row b {{
+  color: var(--text-main);
+  direction: ltr;
+}}
+.macro-bias-badge {{
+  margin-inline-start: auto;
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-size: 10px;
+  border: 1px solid var(--border-line);
+}}
+.macro-bias-up {{
+  color: #6ee7b7;
+  border-color: rgba(16, 185, 129, 0.35);
+  background: rgba(16, 185, 129, 0.12);
+}}
+.macro-bias-down {{
+  color: #fca5a5;
+  border-color: rgba(244, 63, 94, 0.35);
+  background: rgba(244, 63, 94, 0.12);
+}}
+.macro-bias-volatile {{
+  color: #fcd34d;
+  border-color: rgba(245, 158, 11, 0.35);
+  background: rgba(245, 158, 11, 0.12);
+}}
+.macro-bias-domestic {{
+  color: #93c5fd;
+  border-color: rgba(59, 130, 246, 0.35);
+  background: rgba(59, 130, 246, 0.12);
+}}
+.macro-step {{
+  display: grid;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 12px;
+  background: rgba(15, 23, 42, 0.5);
+  border: 1px solid var(--border-line);
+}}
+.macro-step h4 {{
+  margin: 0;
+  font-size: 12px;
+  color: var(--accent-cyan);
+}}
+.macro-summary {{
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.8;
+  color: var(--text-main);
+}}
+.macro-scenario-grid {{
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}}
+.macro-scenario-cell {{
+  display: grid;
+  gap: 2px;
+  padding: 8px;
+  border-radius: 10px;
+  background: rgba(148, 163, 184, 0.08);
+  border: 1px solid var(--border-line);
+}}
+.macro-scenario-cell span {{
+  font-size: 10px;
+  color: var(--text-sub);
+}}
+.macro-scenario-cell strong {{
+  font-size: 12px;
+  color: var(--accent-gold);
+  direction: ltr;
+}}
+.macro-scenario-cell em,
+.macro-scenario-cell i {{
+  font-style: normal;
+  font-size: 11px;
+  direction: ltr;
+  color: var(--text-main);
+}}
+.macro-scenario-cell i {{
+  color: var(--accent-cyan);
+}}
+.macro-scenario-cell small {{
+  font-size: 9px;
+  color: var(--text-sub);
+  margin-inline-start: 3px;
+}}
+.macro-domestic-effect {{
+  font-size: 10px;
+  color: #93c5fd;
+  direction: rtl;
+}}
+.macro-polarity-note {{
+  font-size: 10px;
+  color: var(--text-sub);
+  line-height: 1.7;
+}}
+.macro-vote-row {{
+  display: flex;
+  gap: 10px;
+  font-size: 11px;
+}}
+.macro-vote-up {{
+  color: #6ee7b7;
+}}
+.macro-vote-down {{
+  color: #fca5a5;
+}}
+.macro-conclusion {{
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.8;
+  color: var(--text-main);
+}}
+.macro-evidence-table th,
+.macro-evidence-table td {{
+  font-size: 11px;
+}}
+.macro-note-cell {{
+  min-width: 200px;
+  white-space: normal;
+}}
+.macro-ltr {{
+  direction: ltr;
+  text-align: right;
+  white-space: nowrap;
+}}
+.macro-signal-chip {{
+  display: inline-flex;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 10px;
+  border: 1px solid var(--border-line);
+}}
+.macro-signal-up {{
+  color: #6ee7b7;
+  border-color: rgba(16, 185, 129, 0.35);
+}}
+.macro-signal-down {{
+  color: #fca5a5;
+  border-color: rgba(244, 63, 94, 0.35);
+}}
+.macro-signal-flat {{
+  color: var(--text-sub);
+}}
+.macro-calendar-table td,
+.macro-calendar-table th {{
+  font-size: 11px;
+  white-space: nowrap;
+}}
+.macro-importance {{
+  display: inline-flex;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 10px;
+  border: 1px solid var(--border-line);
+}}
+.macro-importance-high {{
+  color: #fca5a5;
+  border-color: rgba(244, 63, 94, 0.35);
+}}
+.macro-importance-medium {{
+  color: #fcd34d;
+  border-color: rgba(245, 158, 11, 0.35);
+}}
+.macro-importance-low {{
+  color: var(--text-sub);
+}}
+.macro-effect-up {{
+  color: #6ee7b7;
+}}
+.macro-effect-down {{
+  color: #fca5a5;
+}}
+.macro-effect-volatile {{
+  color: #fcd34d;
+}}
+.macro-news-grid {{
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 10px;
+}}
+.macro-news-card {{
+  display: grid;
+  gap: 6px;
+  padding: 10px;
+  border-radius: 12px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-line);
+}}
+.macro-news-card p {{
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.8;
+  color: var(--text-main);
+}}
+.macro-news-card small {{
+  font-size: 10px;
+  color: var(--text-sub);
+}}
+.macro-news-meta {{
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}}
+.macro-topic-chip {{
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 10px;
+  color: var(--accent-cyan);
+  border: 1px solid rgba(34, 211, 238, 0.3);
+  background: rgba(34, 211, 238, 0.08);
+}}
+.macro-impact-badge {{
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 10px;
+  border: 1px solid var(--border-line);
+}}
+.macro-impact-up {{
+  color: #6ee7b7;
+  border-color: rgba(16, 185, 129, 0.35);
+}}
+.macro-impact-down {{
+  color: #fca5a5;
+  border-color: rgba(244, 63, 94, 0.35);
+}}
+.macro-impact-volatile {{
+  color: #fcd34d;
+  border-color: rgba(245, 158, 11, 0.35);
+}}
+@media (max-width: 720px) {{
+  .macro-scenario-grid {{
+    grid-template-columns: 1fr;
+  }}
 }}
 {ESTIMATOR_DASHBOARD_POLISH_CSS}
 </style>
