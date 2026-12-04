@@ -77,11 +77,55 @@ _PRICE_SANITY_ATTRIBUTE_KEYS: tuple[str, ...] = (
     "price_offset_toman",
     "resolution_reason",
 )
-_PRIVATE_GOLD_CAUSAL_WINDOW_SECONDS = private_gold_scrubber.INGRESS_LOOKBACK_SECONDS
+_PRIVATE_GOLD_CAUSAL_WINDOW_SECONDS = private_gold_scrubber.INGRESS_SHORT_LOOKBACK_SECONDS
+_PRIVATE_GOLD_EXTENDED_WINDOW_SECONDS = (
+    private_gold_scrubber.INGRESS_EXTENDED_LOOKBACK_SECONDS
+)
 _PRIVATE_GOLD_SIBLING_WINDOW_SECONDS = private_gold_scrubber.INGRESS_SIBLING_LOOKBACK_SECONDS
 _PRIVATE_GOLD_SIBLING_RECENT_SECONDS = private_gold_scrubber.INGRESS_SIBLING_RECENT_SECONDS
 _PRIVATE_GOLD_SIBLING_MIN_JUMP_TOMAN = private_gold_scrubber.INGRESS_SIBLING_MIN_JUMP_TOMAN
 _CONSECUTIVE_REFERENCE_LIMIT = 400
+
+# Multi-anchor self-healing guard (V2).  Every constant here is causal: it only
+# ever looks backwards from the quote being classified.
+_PRIVATE_GOLD_SAME_SIDE_MIN_SAMPLES = 4
+_PRIVATE_GOLD_POOLED_MIN_SAMPLES = 3
+_PRIVATE_GOLD_RECENT_REFERENCE_LIMIT = 35
+_PRIVATE_GOLD_EXTENDED_REFERENCE_LIMIT = 25
+# Both sides of one submarket quote the same level.  When they structurally
+# diverge (a reverse book bid/ask) each side stays its own reference: opposite
+# sides are never cross-compared.
+_PRIVATE_GOLD_SIDE_POOL_MAX_DIVERGENCE_TOMAN = 550_000
+# Public melted-gold / parity feeds used as an independent Toman anchor.
+_PRIVATE_GOLD_CROSS_WINDOW_SECONDS = 7_200
+_PRIVATE_GOLD_CROSS_RECENT_SECONDS = 1_800
+_PRIVATE_GOLD_CROSS_MIN_RECENT = 2
+_PRIVATE_GOLD_CROSS_MIN_SPREAD_SAMPLES = 3
+_PRIVATE_GOLD_CROSS_AGREEMENT_TOMAN = 550_000
+_PRIVATE_GOLD_CROSS_QUOTE_AGREEMENT_TOMAN = 450_000
+_PRIVATE_GOLD_PUBLIC_AGGREGATE_SOURCE_CODE = "MELTED_AGGREGATE"
+_PRIVATE_GOLD_PUBLIC_AGGREGATE_INSTRUMENTS: tuple[str, ...] = (
+    "MELTED_GOLD_AGGREGATE",
+    "MELTED_GOLD_UNION",
+)
+_PRIVATE_GOLD_OUNCE_INSTRUMENTS: tuple[str, ...] = ("XAUUSD", "PAXG_USD_PROXY")
+_PRIVATE_GOLD_FX_INSTRUMENTS: tuple[str, ...] = ("USD_HERAT", "USDT_IRT")
+_MESGHAL_750_TROY_OUNCE_FACTOR = (4.6083 * 0.705) / 31.1034768
+# A single-submarket copycat wave is only blocked when no independent market
+# moved; the public feeds are checked against these windows.
+_PRIVATE_GOLD_PUBLIC_RECENT_SECONDS = 300
+_PRIVATE_GOLD_PUBLIC_OLDER_SECONDS = 3_600
+# Offline raw-unanimity escape hatch: an isolated store without any external
+# feed can still follow a sustained (>3 minute) market regime shift.
+_PRIVATE_GOLD_RAW_CONSENSUS_SAMPLES = 8
+_PRIVATE_GOLD_RAW_CONSENSUS_SECONDS = 900
+_PRIVATE_GOLD_RAW_CONSENSUS_MIN_SPAN_SECONDS = 180
+_PRIVATE_GOLD_RAW_CONSENSUS_MAX_MAD_TOMAN = 120_000
+_PRIVATE_GOLD_RAW_CONSENSUS_MAX_QUOTE_GAP_TOMAN = 250_000
+_PRIVATE_GOLD_RAW_CONSENSUS_MIN_SHIFT_TOMAN = 600_000
+# An uncorrectable sub-million typo must be quarantined, not accepted as CLEAN.
+_PRIVATE_GOLD_STATIC_QUARANTINE_CEILING_TOMAN = 720_000.0
+
 
 # Model-calibrated ingress policy published by the explicit promotion CLI.  The
 # processor host mounts it read-only; a missing or malformed file keeps the
@@ -636,17 +680,60 @@ def _ingress_policy_entry(
     return entry if isinstance(entry, Mapping) else None
 
 
-def _causal_anchor_prices(
+def _row_attributes(attributes_json: object) -> dict[str, Any]:
+    """Parse one row's ``attributes_json`` (JSON string or mapping)."""
+
+    if isinstance(attributes_json, Mapping):
+        return dict(attributes_json)
+    try:
+        parsed = json.loads(str(attributes_json or "{}"))
+    except (TypeError, ValueError):
+        return {}
+    return dict(parsed) if isinstance(parsed, Mapping) else {}
+
+
+def _is_untouched_clean_observation(attributes_json: object) -> bool:
+    """True only for a row the ingress guard never rewrote.
+
+    A rewritten row (``CORRECTED_MILLION_OFFSET`` / ``CORRECTED_DESCRIPTION_PRICE``
+    / ``CORRECTED_SCALE_ZERO``) records a past typo: it must never feed back as a
+    clean reference price.  Doing so is what locked the 2026-12-04 incident at
+    ``115.3M`` for fifteen minutes and then rejected the genuine ``114.05M``.
+    """
+
+    return not _row_attributes(attributes_json).get("price_sanity_action")
+
+
+def _raw_headline_price_from_row(
+    price_num: object, attributes_json: object
+) -> float | None:
+    """The price the channel actually published, before any rewrite."""
+
+    headline = _finite_price(
+        _row_attributes(attributes_json).get("quoted_headline_price_toman")
+    )
+    if headline is not None:
+        return headline
+    return _finite_price(price_num)
+
+
+def _untouched_offer_rows(
     connection: sqlite3.Connection,
     *,
+    trade_form: str,
+    settlement_term: str,
     event_time_utc: str,
     available_at_utc: str,
-) -> list[float]:
-    """Causal ``PAPER_NORMAL TOMORROW`` quotes used as a cold-book anchor."""
+    lookback_seconds: int,
+    limit: int = _CONSECUTIVE_REFERENCE_LIMIT,
+) -> list[Any]:
+    """Strictly causal, never-rewritten private offers of one submarket."""
 
     rows = connection.execute(
         """
-        SELECT price_num FROM market_observations
+        SELECT price_num, attributes_json, event_time_utc, side, trade_form,
+               settlement_term
+        FROM market_observations
         WHERE source_code = ?
           AND instrument = 'MELTED_GOLD_PRIVATE'
           AND event_type = 'OFFER'
@@ -662,15 +749,88 @@ def _causal_anchor_prices(
         """,
         (
             PRIVATE_GOLD_SOURCE_CODE,
-            "PAPER_NORMAL",
-            "TOMORROW",
+            trade_form,
+            settlement_term,
             event_time_utc,
-            _shift_utc(event_time_utc, -_PRIVATE_GOLD_CAUSAL_WINDOW_SECONDS),
+            _shift_utc(event_time_utc, -lookback_seconds),
             available_at_utc,
-            _CONSECUTIVE_REFERENCE_LIMIT,
+            limit,
         ),
     ).fetchall()
-    return [price for row in rows if (price := _finite_price(row["price_num"])) is not None]
+    return [
+        row
+        for row in rows
+        if _is_untouched_clean_observation(row["attributes_json"])
+    ]
+
+
+def _causal_anchor_prices(
+    connection: sqlite3.Connection,
+    *,
+    event_time_utc: str,
+    available_at_utc: str,
+) -> list[float]:
+    """Causal untouched ``PAPER_NORMAL TOMORROW`` quotes for a cold book.
+
+    The short window stays authoritative whenever it is populated.  A 28-minute
+    live lull otherwise left a cold book with no anchor at all, so the four-hour
+    window is the fallback instead of returning nothing.
+    """
+
+    rows = _untouched_offer_rows(
+        connection,
+        trade_form="PAPER_NORMAL",
+        settlement_term="TOMORROW",
+        event_time_utc=event_time_utc,
+        available_at_utc=available_at_utc,
+        lookback_seconds=_PRIVATE_GOLD_EXTENDED_WINDOW_SECONDS,
+    )
+    recent_floor = _shift_utc(event_time_utc, -_PRIVATE_GOLD_CAUSAL_WINDOW_SECONDS)
+    recent: list[float] = []
+    for row in rows:
+        price = _finite_price(row["price_num"])
+        if price is None:
+            continue
+        if str(row["event_time_utc"]) >= recent_floor:
+            recent.append(price)
+    if len(recent) >= 3:
+        return recent[:_PRIVATE_GOLD_RECENT_REFERENCE_LIMIT]
+    extended: list[float] = []
+    for row in rows:
+        price = _finite_price(row["price_num"])
+        if price is None:
+            continue
+        extended.append(price)
+        if len(extended) >= _PRIVATE_GOLD_EXTENDED_REFERENCE_LIMIT:
+            break
+    if len(extended) >= 2:
+        return extended
+    return recent
+
+
+def _pooled_sides_compatible(
+    own_side: str, side_prices: Mapping[str, list[float]]
+) -> bool:
+    """Both sides of one submarket are poolable only while they agree.
+
+    A reverse book quotes a structural bid/ask a few hundred thousand Toman
+    apart; pooling those sides would turn a genuine quote into a "typo", so an
+    opposite-side sample is only ever used as supporting evidence.
+    """
+
+    own = side_prices.get(own_side) or []
+    if not own:
+        return False
+    other: list[float] = []
+    for side, prices in side_prices.items():
+        if side != own_side:
+            other.extend(prices)
+    if not other:
+        return True
+    return (
+        abs(float(median(own)) - float(median(other)))
+        <= _PRIVATE_GOLD_SIDE_POOL_MAX_DIVERGENCE_TOMAN
+    )
 
 
 def _causal_same_book_prices(
@@ -680,19 +840,75 @@ def _causal_same_book_prices(
     event_time_utc: str,
     available_at_utc: str,
 ) -> list[float]:
-    """Strictly causal same-book quotes: nothing from the future, ever."""
+    """Strictly causal same-submarket quotes: nothing from the future, ever.
 
+    The 2026-12-04 cold reopen had two noisy ``BUY`` quotes in an otherwise
+    empty 900s window.  The reference therefore prefers a dense same-side
+    window, then the pooled two sides of the same submarket, and finally the
+    most recent pooled quotes of the four-hour window.
+    """
+
+    rows = _untouched_offer_rows(
+        connection,
+        trade_form=str(item.trade_form),
+        settlement_term=str(item.settlement_term),
+        event_time_utc=event_time_utc,
+        available_at_utc=available_at_utc,
+        lookback_seconds=_PRIVATE_GOLD_EXTENDED_WINDOW_SECONDS,
+    )
+    own_side = str(item.side)
+    recent_floor = _shift_utc(event_time_utc, -_PRIVATE_GOLD_CAUSAL_WINDOW_SECONDS)
+    recent_same_side: list[float] = []
+    recent_pooled: list[float] = []
+    recent_by_side: dict[str, list[float]] = {}
+    extended_pooled: list[float] = []
+    extended_by_side: dict[str, list[float]] = {}
+    for row in rows:
+        price = _finite_price(row["price_num"])
+        if price is None:
+            continue
+        side = str(row["side"])
+        extended_pooled.append(price)
+        extended_by_side.setdefault(side, []).append(price)
+        if str(row["event_time_utc"]) < recent_floor:
+            continue
+        recent_pooled.append(price)
+        recent_by_side.setdefault(side, []).append(price)
+        if side == own_side:
+            recent_same_side.append(price)
+    if len(recent_same_side) >= _PRIVATE_GOLD_SAME_SIDE_MIN_SAMPLES:
+        return recent_same_side[:_PRIVATE_GOLD_RECENT_REFERENCE_LIMIT]
+    if (
+        len(recent_pooled) >= _PRIVATE_GOLD_POOLED_MIN_SAMPLES
+        and _pooled_sides_compatible(own_side, recent_by_side)
+    ):
+        return recent_pooled[:_PRIVATE_GOLD_RECENT_REFERENCE_LIMIT]
+    if _pooled_sides_compatible(own_side, extended_by_side):
+        extended = extended_pooled[:_PRIVATE_GOLD_EXTENDED_REFERENCE_LIMIT]
+        if len(extended) >= 2:
+            return extended
+    return []
+
+
+def _public_anchor_levels(
+    connection: sqlite3.Connection,
+    *,
+    instruments: Sequence[str],
+    event_time_utc: str,
+    available_at_utc: str,
+    lookback_seconds: int,
+) -> list[tuple[str, str, float]]:
+    """Causal ``(instrument, event_time, price)`` public reference quotes."""
+
+    if not instruments:
+        return []
+    placeholders = ", ".join("?" for _ in instruments)
     rows = connection.execute(
-        """
-        SELECT price_num FROM market_observations
-        WHERE source_code = ?
-          AND instrument = 'MELTED_GOLD_PRIVATE'
-          AND event_type = 'OFFER'
-          AND quality_state = 'ELIGIBLE'
-          AND is_conditional = 0
-          AND trade_form = ?
-          AND settlement_term = ?
-          AND side = ?
+        f"""
+        SELECT instrument, event_time_utc, price_num
+        FROM market_observations
+        WHERE quality_state = 'ELIGIBLE'
+          AND instrument IN ({placeholders})
           AND event_time_utc <= ?
           AND event_time_utc >= ?
           AND available_at_utc <= ?
@@ -700,18 +916,146 @@ def _causal_same_book_prices(
         LIMIT ?
         """,
         (
-            PRIVATE_GOLD_SOURCE_CODE,
-            str(item.trade_form),
-            str(item.settlement_term),
-            str(item.side),
+            *instruments,
             event_time_utc,
-            _shift_utc(event_time_utc, -_PRIVATE_GOLD_CAUSAL_WINDOW_SECONDS),
+            _shift_utc(event_time_utc, -lookback_seconds),
             available_at_utc,
             _CONSECUTIVE_REFERENCE_LIMIT,
         ),
     ).fetchall()
-    prices = [price for row in rows if (price := _finite_price(row["price_num"])) is not None]
-    return prices
+    levels: list[tuple[str, str, float]] = []
+    for row in rows:
+        price = _finite_price(row["price_num"])
+        if price is None:
+            continue
+        levels.append((str(row["instrument"]), str(row["event_time_utc"]), price))
+    return levels
+
+
+def _public_aggregate_levels(
+    connection: sqlite3.Connection,
+    *,
+    instrument: str,
+    event_time_utc: str,
+    available_at_utc: str,
+    lookback_seconds: int,
+) -> list[tuple[str, float]]:
+    """Causal public melted-gold aggregate quotes of one instrument."""
+
+    rows = connection.execute(
+        """
+        SELECT event_time_utc, price_num
+        FROM market_observations
+        WHERE source_code = ?
+          AND instrument = ?
+          AND quality_state = 'ELIGIBLE'
+          AND event_time_utc <= ?
+          AND event_time_utc >= ?
+          AND available_at_utc <= ?
+        ORDER BY event_time_utc DESC
+        LIMIT ?
+        """,
+        (
+            _PRIVATE_GOLD_PUBLIC_AGGREGATE_SOURCE_CODE,
+            instrument,
+            event_time_utc,
+            _shift_utc(event_time_utc, -lookback_seconds),
+            available_at_utc,
+            _CONSECUTIVE_REFERENCE_LIMIT,
+        ),
+    ).fetchall()
+    return [
+        (str(row["event_time_utc"]), price)
+        for row in rows
+        if (price := _finite_price(row["price_num"])) is not None
+    ]
+
+
+def _parity_levels(
+    connection: sqlite3.Connection,
+    *,
+    event_time_utc: str,
+    available_at_utc: str,
+    lookback_seconds: int,
+) -> list[tuple[str, float]]:
+    """Causal implied Toman-per-Mesghal-750 parity, one value per minute."""
+
+    levels = _public_anchor_levels(
+        connection,
+        instruments=(*_PRIVATE_GOLD_OUNCE_INSTRUMENTS, *_PRIVATE_GOLD_FX_INSTRUMENTS),
+        event_time_utc=event_time_utc,
+        available_at_utc=available_at_utc,
+        lookback_seconds=lookback_seconds,
+    )
+    ounces: dict[str, list[float]] = {}
+    fx: dict[str, list[float]] = {}
+    for instrument, moment, price in levels:
+        minute = moment[:16]
+        if instrument in _PRIVATE_GOLD_OUNCE_INSTRUMENTS:
+            ounces.setdefault(minute, []).append(price)
+        elif instrument in _PRIVATE_GOLD_FX_INSTRUMENTS:
+            fx.setdefault(minute, []).append(price)
+    parity: list[tuple[str, float]] = []
+    for minute in sorted(set(ounces) & set(fx), reverse=True):
+        parity.append(
+            (
+                minute,
+                float(median(ounces[minute]))
+                * float(median(fx[minute]))
+                * _MESGHAL_750_TROY_OUNCE_FACTOR,
+            )
+        )
+    return parity
+
+
+def _public_market_moved(
+    connection: sqlite3.Connection,
+    *,
+    event_time_utc: str,
+    available_at_utc: str,
+    direction: int,
+) -> bool:
+    """True when a public gold/parity feed repriced the same way and distance."""
+
+    if direction == 0:
+        return False
+    threshold = _PRIVATE_GOLD_SIBLING_MIN_JUMP_TOMAN
+    recent_floor = _shift_utc(event_time_utc, -_PRIVATE_GOLD_PUBLIC_RECENT_SECONDS)
+    older_floor = _shift_utc(event_time_utc, -_PRIVATE_GOLD_PUBLIC_OLDER_SECONDS)
+    series: list[list[tuple[str, float]]] = []
+    for instrument in _PRIVATE_GOLD_PUBLIC_AGGREGATE_INSTRUMENTS:
+        series.append(
+            _public_aggregate_levels(
+                connection,
+                instrument=instrument,
+                event_time_utc=event_time_utc,
+                available_at_utc=available_at_utc,
+                lookback_seconds=_PRIVATE_GOLD_SIBLING_WINDOW_SECONDS,
+            )
+        )
+    series.append(
+        _parity_levels(
+            connection,
+            event_time_utc=event_time_utc,
+            available_at_utc=available_at_utc,
+            lookback_seconds=_PRIVATE_GOLD_SIBLING_WINDOW_SECONDS,
+        )
+    )
+    for levels in series:
+        recent = [price for moment, price in levels if moment >= recent_floor[:16]]
+        older = [
+            price
+            for moment, price in levels
+            if older_floor[:16] <= moment < recent_floor[:16]
+        ]
+        if len(recent) < 2 or len(older) < 2:
+            continue
+        jump = float(median(recent)) - float(median(older))
+        if direction > 0 and jump >= threshold:
+            return True
+        if direction < 0 and jump <= -threshold:
+            return True
+    return False
 
 
 def _sibling_market_moved(
@@ -723,11 +1067,14 @@ def _sibling_market_moved(
     reference_price: float,
     direction: int,
 ) -> bool:
-    """True when a sibling book independently moved the same way and distance.
+    """True when a *different* market independently moved the same way.
 
-    A market-wide repricing is never a typo.  The check is causal: only sibling
-    quotes already stored with ``available_at_utc`` no later than this item can
-    vote.
+    A market-wide repricing is never a typo.  The check is causal: only quotes
+    already stored with ``available_at_utc`` no later than this item can vote.
+
+    The sibling key is ``(trade_form, settlement_term)`` and never includes the
+    side: ``PAPER_NORMAL TOMORROW BUY`` and ``... SELL`` are one submarket, so a
+    noisy side can never launder its neighbour's copycat wave.
     """
 
     if direction == 0:
@@ -735,11 +1082,12 @@ def _sibling_market_moved(
     recent_floor = _shift_utc(event_time_utc, -_PRIVATE_GOLD_SIBLING_RECENT_SECONDS)
     window_floor = _shift_utc(event_time_utc, -_PRIVATE_GOLD_SIBLING_WINDOW_SECONDS)
     threshold = _PRIVATE_GOLD_SIBLING_MIN_JUMP_TOMAN
-    own_book = (str(item.trade_form), str(item.settlement_term), str(item.side))
+    own_submarket = (str(item.trade_form), str(item.settlement_term))
     for sibling_form in private_gold_scrubber.SIBLING_TRADE_FORMS:
         rows = connection.execute(
             """
-            SELECT trade_form,settlement_term,side,event_time_utc,price_num
+            SELECT trade_form,settlement_term,side,event_time_utc,price_num,
+                   attributes_json
             FROM market_observations
             WHERE source_code = ?
               AND instrument = 'MELTED_GOLD_PRIVATE'
@@ -762,26 +1110,31 @@ def _sibling_market_moved(
                 _CONSECUTIVE_REFERENCE_LIMIT,
             ),
         ).fetchall()
-        by_book: dict[tuple[str, str, str], tuple[list[float], list[float]]] = {}
+        by_submarket: dict[tuple[str, str], tuple[list[float], list[float]]] = {}
         for row in rows:
-            book = (str(row["trade_form"]), str(row["settlement_term"]), str(row["side"]))
-            if book == own_book:
+            if not _is_untouched_clean_observation(row["attributes_json"]):
+                continue
+            submarket = (str(row["trade_form"]), str(row["settlement_term"]))
+            if submarket == own_submarket:
+                # Same submarket, opposite side: never a sibling market.
                 continue
             price = _finite_price(row["price_num"])
             if price is None:
                 continue
-            older, recent = by_book.setdefault(book, ([], []))
+            older, recent = by_submarket.setdefault(submarket, ([], []))
             if str(row["event_time_utc"]) >= recent_floor:
                 recent.append(price)
             else:
                 older.append(price)
-        for (_, sib_settlement, _), (older, recent) in by_book.items():
+        for (_, sib_settlement), (older, recent) in by_submarket.items():
             if len(recent) < 2:
                 continue
             recent_level = float(median(recent))
             if older:
-                # Compare recent vs older within the SAME sibling book so static
-                # TODAY/TOMORROW carry spreads never masquerade as a market jump.
+                if len(older) < 2:
+                    continue
+                # Compare recent vs older within the SAME sibling submarket so
+                # static TODAY/TOMORROW carry spreads never look like a jump.
                 sib_jump = recent_level - float(median(older))
                 if direction > 0 and sib_jump >= threshold:
                     return True
@@ -795,7 +1148,268 @@ def _sibling_market_moved(
                     return True
                 if direction < 0 and level_gap <= -threshold:
                     return True
-    return False
+    return _public_market_moved(
+        connection,
+        event_time_utc=event_time_utc,
+        available_at_utc=available_at_utc,
+        direction=direction,
+    )
+
+
+def _policy_spread_bps(
+    ingress_policy: Mapping[str, Any] | None, submarket_key: str | None
+) -> float | None:
+    """Modeled expected spread of one submarket over ``PAPER_NORMAL TOMORROW``."""
+
+    entry = _ingress_policy_entry(ingress_policy, submarket_key)
+    if entry is not None:
+        val = _finite_toman(entry.get("expected_spread_bps"))
+        if val is not None:
+            return val
+    if submarket_key == PAPER_NORMAL_TOMORROW_KEY:
+        return 0.0
+    return None
+
+
+def _causal_cross_market_reference(
+    connection: sqlite3.Connection,
+    item: MarketObservation,
+    *,
+    event_time_utc: str,
+    available_at_utc: str,
+    ingress_policy: Mapping[str, Any] | None,
+) -> float | None:
+    """Independent Toman anchors for this submarket, strictly causal.
+
+    Three independent families vote and the median of whatever exists wins:
+
+    * the public melted-gold aggregate / union quote, shifted by its causal
+      spread over the private book (or by the modeled spread);
+    * an untouched sibling private submarket, shifted by its causal spread;
+    * the implied ounce x FX parity, shifted by the causal basis.
+
+    A single submarket can therefore never ratify its own copycat wave.
+    """
+
+    recent_floor = _shift_utc(event_time_utc, -_PRIVATE_GOLD_CROSS_RECENT_SECONDS)
+    own_form = str(item.trade_form)
+    own_settlement = str(item.settlement_term)
+    own_prices: list[float] = []
+    for row in _untouched_offer_rows(
+        connection,
+        trade_form=own_form,
+        settlement_term=own_settlement,
+        event_time_utc=event_time_utc,
+        available_at_utc=available_at_utc,
+        lookback_seconds=_PRIVATE_GOLD_CROSS_WINDOW_SECONDS,
+    ):
+        price = _finite_price(row["price_num"])
+        if price is not None:
+            own_prices.append(price)
+    own_level = (
+        float(median(own_prices))
+        if len(own_prices) >= _PRIVATE_GOLD_CROSS_MIN_SPREAD_SAMPLES
+        else None
+    )
+    own_bps = _policy_spread_bps(ingress_policy, _ingress_submarket_key(item))
+    estimates: list[float] = []
+    for instrument in _PRIVATE_GOLD_PUBLIC_AGGREGATE_INSTRUMENTS:
+        levels = _public_aggregate_levels(
+            connection,
+            instrument=instrument,
+            event_time_utc=event_time_utc,
+            available_at_utc=available_at_utc,
+            lookback_seconds=_PRIVATE_GOLD_CROSS_WINDOW_SECONDS,
+        )
+        recent = [price for moment, price in levels if moment >= recent_floor]
+        if len(recent) < _PRIVATE_GOLD_CROSS_MIN_RECENT:
+            continue
+        recent_level = float(median(recent))
+        source_level = (
+            float(median([price for _, price in levels]))
+            if len(levels) >= _PRIVATE_GOLD_CROSS_MIN_SPREAD_SAMPLES
+            else None
+        )
+        if own_level is not None and source_level is not None:
+            estimates.append(recent_level + (own_level - source_level))
+        elif instrument == "MELTED_GOLD_AGGREGATE" and own_bps is not None:
+            # The public aggregate tracks PAPER_NORMAL TOMORROW closely, so the
+            # modeled spread is the only shift an isolated store can apply.
+            estimates.append(recent_level * math.exp(own_bps / 10_000.0))
+    return _cross_market_estimates_tail(
+        connection,
+        item,
+        estimates=estimates,
+        own_level=own_level,
+        own_bps=own_bps,
+        ingress_policy=ingress_policy,
+        recent_floor=recent_floor,
+        event_time_utc=event_time_utc,
+        available_at_utc=available_at_utc,
+    )
+
+
+def _cross_market_estimates_tail(
+    connection: sqlite3.Connection,
+    item: MarketObservation,
+    *,
+    estimates: list[float],
+    own_level: float | None,
+    own_bps: float | None,
+    ingress_policy: Mapping[str, Any] | None,
+    recent_floor: str,
+    event_time_utc: str,
+    available_at_utc: str,
+) -> float | None:
+    """Add the sibling-submarket and parity anchors, then vote."""
+
+    own_submarket = (str(item.trade_form), str(item.settlement_term))
+    for sibling_form in ("PHYSICAL", "PAPER_NORMAL"):
+        grouped: dict[tuple[str, str], tuple[list[float], list[float]]] = {}
+        for settlement_term in (str(item.settlement_term), "TOMORROW", "TODAY"):
+            for row in _untouched_offer_rows(
+                connection,
+                trade_form=sibling_form,
+                settlement_term=settlement_term,
+                event_time_utc=event_time_utc,
+                available_at_utc=available_at_utc,
+                lookback_seconds=_PRIVATE_GOLD_CROSS_WINDOW_SECONDS,
+            ):
+                submarket = (str(row["trade_form"]), str(row["settlement_term"]))
+                if submarket == own_submarket:
+                    continue
+                price = _finite_price(row["price_num"])
+                if price is None:
+                    continue
+                recent_sib, all_sib = grouped.setdefault(submarket, ([], []))
+                all_sib.append(price)
+                if str(row["event_time_utc"]) >= recent_floor:
+                    recent_sib.append(price)
+        for submarket, (recent_sib, all_sib) in grouped.items():
+            if len(recent_sib) < _PRIVATE_GOLD_CROSS_MIN_RECENT:
+                continue
+            recent_level = float(median(recent_sib))
+            if (
+                own_level is not None
+                and len(all_sib) >= _PRIVATE_GOLD_CROSS_MIN_SPREAD_SAMPLES
+            ):
+                estimates.append(recent_level + (own_level - float(median(all_sib))))
+                continue
+            sib_bps = _policy_spread_bps(
+                ingress_policy, f"{submarket[0]}_{submarket[1]}"
+            )
+            if own_bps is not None and sib_bps is not None:
+                estimates.append(
+                    recent_level * math.exp((own_bps - sib_bps) / 10_000.0)
+                )
+    parity = _parity_levels(
+        connection,
+        event_time_utc=event_time_utc,
+        available_at_utc=available_at_utc,
+        lookback_seconds=_PRIVATE_GOLD_CROSS_WINDOW_SECONDS,
+    )
+    if (
+        parity
+        and own_level is not None
+        and len(parity) >= _PRIVATE_GOLD_CROSS_MIN_SPREAD_SAMPLES
+    ):
+        recent_parity = [
+            level for minute, level in parity if minute >= recent_floor[:16]
+        ]
+        parity_level = float(median([level for _, level in parity]))
+        if recent_parity and parity_level > 0.0:
+            estimates.append(float(median(recent_parity)) * (own_level / parity_level))
+    return float(median(estimates)) if estimates else None
+
+
+def _raw_consensus_reference(
+    connection: sqlite3.Connection,
+    item: MarketObservation,
+    *,
+    event_time_utc: str,
+    available_at_utc: str,
+    same_book_reference: float,
+    quoted: float,
+) -> float | None:
+    """Unanimous raw-headline regime shift for a store with no external feed.
+
+    Eight raw quotes spanning at least three minutes that agree within 120k, sit
+    near the incoming quote and at least 600k away from the (now stale) clean
+    reference mean that the *market* moved.  Adopting their median lets an
+    isolated database follow a sustained re-pricing instead of locking forever.
+    """
+
+    rows = connection.execute(
+        """
+        SELECT price_num, attributes_json, event_time_utc, quality_state
+        FROM market_observations
+        WHERE source_code = ?
+          AND instrument = 'MELTED_GOLD_PRIVATE'
+          AND event_type = 'OFFER'
+          AND quality_state IN ('ELIGIBLE', 'REJECTED')
+          AND is_conditional = 0
+          AND trade_form = ?
+          AND settlement_term = ?
+          AND event_time_utc <= ?
+          AND event_time_utc >= ?
+          AND available_at_utc <= ?
+        ORDER BY event_time_utc DESC
+        LIMIT ?
+        """,
+        (
+            PRIVATE_GOLD_SOURCE_CODE,
+            str(item.trade_form),
+            str(item.settlement_term),
+            event_time_utc,
+            _shift_utc(event_time_utc, -_PRIVATE_GOLD_RAW_CONSENSUS_SECONDS),
+            available_at_utc,
+            _PRIVATE_GOLD_RAW_CONSENSUS_SAMPLES * 2,
+        ),
+    ).fetchall()
+    if len(rows) < _PRIVATE_GOLD_RAW_CONSENSUS_SAMPLES:
+        return None
+    prices: list[float] = []
+    moments: list[datetime] = []
+    for row in rows:
+        qstate = str(row["quality_state"] or "").upper()
+        attrs = _row_attributes(row["attributes_json"])
+        if qstate != "ELIGIBLE" and attrs.get("price_sanity_action") != private_gold_scrubber.QUARANTINED_OUTLIER:
+            continue
+        price = _raw_headline_price_from_row(
+            row["price_num"], attrs
+        )
+        if (
+            price is None
+            or price < private_gold_scrubber.EXTREME_PRICE_FLOOR_TOMAN
+            or price > private_gold_scrubber.EXTREME_PRICE_CEILING_TOMAN
+        ):
+            continue
+        prices.append(price)
+        moment = _row_datetime(row, "event_time_utc")
+        if moment is not None:
+            moments.append(moment)
+        if len(prices) >= _PRIVATE_GOLD_RAW_CONSENSUS_SAMPLES:
+            break
+    if len(prices) < _PRIVATE_GOLD_RAW_CONSENSUS_SAMPLES:
+        return None
+    if len(moments) >= 2:
+        span = (max(moments) - min(moments)).total_seconds()
+    else:
+        span = float(_PRIVATE_GOLD_RAW_CONSENSUS_SECONDS)
+    if span < _PRIVATE_GOLD_RAW_CONSENSUS_MIN_SPAN_SECONDS:
+        return None
+    center = float(median(prices))
+    mad = float(median([abs(price - center) for price in prices]))
+    if mad > _PRIVATE_GOLD_RAW_CONSENSUS_MAX_MAD_TOMAN:
+        return None
+    if abs(quoted - center) > _PRIVATE_GOLD_RAW_CONSENSUS_MAX_QUOTE_GAP_TOMAN:
+        return None
+    if (
+        abs(center - same_book_reference)
+        < _PRIVATE_GOLD_RAW_CONSENSUS_MIN_SHIFT_TOMAN
+    ):
+        return None
+    return center
 
 
 def _sanitize_private_gold_offer(
@@ -847,9 +1461,11 @@ def _sanitize_private_gold_offer(
         event_time_utc=event_time_utc,
         available_at_utc=available_at_utc,
     )
+    same_book_reference: float | None = None
+    mad = 0.0
     if len(prices) >= 2:
-        reference = float(median(prices))
-        mad = float(median([abs(price - reference) for price in prices]))
+        same_book_reference = float(median(prices))
+        mad = float(median([abs(price - same_book_reference) for price in prices]))
     elif policy_entry is not None and submarket_key != PAPER_NORMAL_TOMORROW_KEY:
         # Cold/sparse book: the modeled spread over the causal anchor is the
         # only trustworthy reference, so a typo cannot slip through a thin book.
@@ -858,23 +1474,78 @@ def _sanitize_private_gold_offer(
             event_time_utc=event_time_utc,
             available_at_utc=available_at_utc,
         )
-        if len(anchor_prices) < 2:
+        if len(anchor_prices) >= 2:
+            anchor_reference = float(median(anchor_prices))
+            anchor_mad = float(
+                median([abs(price - anchor_reference) for price in anchor_prices])
+            )
+            expected_spread_bps = (
+                _finite_toman(policy_entry.get("expected_spread_bps")) or 0.0
+            )
+            same_book_reference = anchor_reference * math.exp(
+                expected_spread_bps / 10_000.0
+            )
+            mad = max(anchor_mad, float(mad_floor))
+    cross_reference = _causal_cross_market_reference(
+        connection,
+        item,
+        event_time_utc=event_time_utc,
+        available_at_utc=available_at_utc,
+        ingress_policy=ingress_policy,
+    )
+    reference = same_book_reference
+    if same_book_reference is None:
+        if cross_reference is None:
             return item
-        anchor_reference = float(median(anchor_prices))
-        anchor_mad = float(
-            median([abs(price - anchor_reference) for price in anchor_prices])
+        reference = cross_reference
+        mad = float(mad_floor)
+    elif cross_reference is None:
+        consensus = _raw_consensus_reference(
+            connection,
+            item,
+            event_time_utc=event_time_utc,
+            available_at_utc=available_at_utc,
+            same_book_reference=same_book_reference,
+            quoted=quoted,
         )
-        expected_spread_bps = (
-            _finite_toman(policy_entry.get("expected_spread_bps")) or 0.0
+        if consensus is not None:
+            reference = consensus
+            mad = float(mad_floor)
+    elif (
+        abs(same_book_reference - cross_reference)
+        >= _PRIVATE_GOLD_CROSS_AGREEMENT_TOMAN
+    ):
+        quote_gap = abs(quoted - cross_reference)
+        copycat_wave = (
+            quote_gap >= _PRIVATE_GOLD_CROSS_AGREEMENT_TOMAN
+            and not _sibling_market_moved(
+                connection,
+                item,
+                event_time_utc=event_time_utc,
+                available_at_utc=available_at_utc,
+                reference_price=same_book_reference,
+                direction=1 if quoted > same_book_reference else -1,
+            )
         )
-        reference = anchor_reference * math.exp(expected_spread_bps / 10_000.0)
-        mad = max(anchor_mad, float(mad_floor))
-    else:
+        if quote_gap <= _PRIVATE_GOLD_CROSS_QUOTE_AGREEMENT_TOMAN or copycat_wave:
+            # Either the quote already agrees with the rest of the market (the
+            # own book is stale or poisoned, so self-heal) or the own book
+            # drifted with a copycat wave that no other market joined.
+            reference = cross_reference
+            mad = float(mad_floor)
+    if reference is None:
         return item
     deviation = quoted - reference
-    anomaly_threshold = max(
-        anomaly_floor,
-        private_gold_scrubber.ANOMALY_MAD_MULTIPLE * max(mad, float(mad_floor)),
+    bounded_mad = min(
+        max(mad, float(mad_floor)),
+        float(private_gold_scrubber.INGRESS_ANOMALY_MAD_CAP_TOMAN),
+    )
+    anomaly_threshold = min(
+        float(private_gold_scrubber.INGRESS_ANOMALY_THRESHOLD_CEILING_TOMAN),
+        max(
+            float(anomaly_floor),
+            private_gold_scrubber.ANOMALY_MAD_MULTIPLE * bounded_mad,
+        ),
     )
     if abs(deviation) < anomaly_threshold:
         return item
@@ -889,15 +1560,25 @@ def _sanitize_private_gold_offer(
     ):
         # A sibling book repriced the same way: this is a market move, not a typo.
         return item
+    if policy_entry is None:
+        # No model band: still quarantine a sub-million typo that cannot be
+        # corrected instead of publishing it as CLEAN.
+        quarantine_floor = min(
+            float(quarantine_floor),
+            _PRIVATE_GOLD_STATIC_QUARANTINE_CEILING_TOMAN,
+        )
     decision = private_gold_scrubber.classify_against_reference(
         raw_price_toman=int(round(quoted)),
         reference_price_toman=reference,
-        mad_toman=mad,
+        mad_toman=bounded_mad,
         explicit_price_toman=(
             signals.explicit_price_toman if signals is not None else None
         ),
         anomaly_floor_toman=anomaly_floor,
         quarantine_floor_toman=quarantine_floor,
+        million_tolerance_floor_toman=(
+            private_gold_scrubber.INGRESS_MILLION_TOLERANCE_FLOOR_TOMAN
+        ),
     )
     quoted_toman = int(round(quoted))
     if decision.scrub_status == private_gold_scrubber.QUARANTINED_OUTLIER:

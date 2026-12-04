@@ -15,7 +15,8 @@ are never touched.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import json
 import math
@@ -61,6 +62,26 @@ SUBMARKET_OBSERVED_WINDOW_SECONDS = 3_600
 SPREAD_CLAMP_BPS = 500.0
 DEFAULT_QUARANTINE_BAND_TOMAN = 850_000
 PUBLISH_MIN_INTERVAL_SECONDS = 60.0
+
+# Pre-bar million-offset guard.  A whole-Toman ``+1M`` copycat wave inside one
+# submarket must never reach the causal 5m bars, while a genuine market-wide
+# re-pricing (confirmed by the physical book) must never be repaired.
+DESPIKE_WINDOW_MAXLEN = 25
+DESPIKE_WINDOW_SECONDS = 14_400
+DESPIKE_MIN_SAMPLES = 5
+MILLION_OFFSET_TOMAN = 1_000_000
+MILLION_OFFSET_SPIKE_TOMAN = 620_000
+MILLION_OFFSET_TOLERANCE_TOMAN = 260_000
+MILLION_OFFSET_STEPS: tuple[int, ...] = (-2, -1, 1, 2)
+MILLION_OFFSET_ACTIVE_GAP_SECONDS = 3_600
+MILLION_OFFSET_REJECT_GAP_SECONDS = 1_800
+MILLION_OFFSET_REJECT_TOMAN = 850_000
+PHYSICAL_TOMORROW_SUBMARKET: tuple[str, str] = ("PHYSICAL", "TOMORROW")
+PHYSICAL_MOVE_WINDOW_SECONDS = 300
+PHYSICAL_MOVE_TOMAN = 550_000
+CORRECTED_MILLION_OFFSET = "CORRECTED_MILLION_OFFSET"
+QUARANTINED_OUTLIER = "QUARANTINED_OUTLIER"
+
 
 PRIVATE_GOLD_SOURCE_CODE = "PRIVATE_GOLD_CHANNEL"
 EXTERNAL_QUOTE_INSTRUMENTS: tuple[str, ...] = (
@@ -1158,6 +1179,142 @@ def _offer_tick(row: Sequence[Any]) -> ScrubbedOfferTick | None:
     )
 
 
+def _million_offset_candidate(price: float, center: float) -> float | None:
+    """The unique whole-Toman ``+-1M`` repair of ``price`` nearest ``center``."""
+
+    candidates: list[float] = []
+    for step in MILLION_OFFSET_STEPS:
+        candidate = float(price) - step * MILLION_OFFSET_TOMAN
+        if abs(candidate - center) <= MILLION_OFFSET_TOLERANCE_TOMAN:
+            candidates.append(candidate)
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def _physical_tomorrow_moved(
+    window: Sequence[tuple[float, float]], moment: float, direction: int
+) -> bool:
+    """True when ``PHYSICAL TOMORROW`` moved the same way within five minutes."""
+
+    if direction == 0 or not window:
+        return False
+    recent = [price for epoch, price in window if epoch >= moment - PHYSICAL_MOVE_WINDOW_SECONDS]
+    older = [price for epoch, price in window if epoch < moment - PHYSICAL_MOVE_WINDOW_SECONDS]
+    if not recent or not older:
+        return False
+    jump = float(statistics.median(recent)) - float(statistics.median(older))
+    if direction > 0 and jump >= PHYSICAL_MOVE_TOMAN:
+        return True
+    if direction < 0 and jump <= -PHYSICAL_MOVE_TOMAN:
+        return True
+    return False
+
+
+def despike_million_offset_offers(
+    offers: Sequence[ScrubbedOfferTick],
+    quotes: Sequence[ExternalQuoteTick] | None = None,
+) -> list[ScrubbedOfferTick]:
+    """Repair or quarantine single-submarket ``+-1M`` bursts before the bars.
+
+    The walk is strictly chronological and O(N): a small per-submarket rolling
+    window of accepted clean prices is the only state, so replaying the same
+    slice always yields the same bars.
+    """
+
+    ordered = sorted(offers, key=lambda tick: (tick.occurred_epoch, tick.available_epoch))
+    ordered_quotes = (
+        sorted(quotes, key=lambda q: (q.occurred_epoch, q.available_epoch))
+        if quotes
+        else []
+    )
+    q_idx = 0
+    xau_win: deque[tuple[float, float]] = deque(maxlen=DESPIKE_WINDOW_MAXLEN)
+    fx_win: deque[tuple[float, float]] = deque(maxlen=DESPIKE_WINDOW_MAXLEN)
+    mesghal_factor = (4.6083 * 0.705) / 31.1034768
+    windows: dict[tuple[str, str], deque[tuple[float, float]]] = {}
+    physical: deque[tuple[float, float]] = deque(maxlen=DESPIKE_WINDOW_MAXLEN)
+    output: list[ScrubbedOfferTick] = []
+    for tick in ordered:
+        moment = float(tick.occurred_epoch)
+        while q_idx < len(ordered_quotes) and ordered_quotes[q_idx].occurred_epoch <= moment:
+            qt = ordered_quotes[q_idx]
+            q_idx += 1
+            if qt.series in {"XAUUSD", "PAXG"}:
+                xau_win.append((qt.occurred_epoch, qt.price))
+            elif qt.series in {"HERAT_TOMORROW", "USDT_TOMAN"}:
+                fx_win.append((qt.occurred_epoch, qt.price))
+        key = (str(tick.trade_form), str(tick.settlement))
+        window = windows.setdefault(key, deque(maxlen=DESPIKE_WINDOW_MAXLEN))
+        price = tick.clean_price_toman
+        if not tick.is_ml_spot_eligible or price is None or price <= 0:
+            output.append(tick)
+            continue
+        cutoff = moment - DESPIKE_WINDOW_SECONDS
+        while window and window[0][0] < cutoff:
+            window.popleft()
+        while physical and physical[0][0] < cutoff:
+            physical.popleft()
+        while xau_win and xau_win[0][0] < cutoff:
+            xau_win.popleft()
+        while fx_win and fx_win[0][0] < cutoff:
+            fx_win.popleft()
+        if len(window) >= DESPIKE_MIN_SAMPLES:
+            last_epoch = window[-1][0]
+            center = float(statistics.median(entry[1] for entry in window))
+            offset = float(price) - center
+            active_gap = moment - last_epoch
+            if len(xau_win) >= 4 and len(fx_win) >= 4:
+                xp = [p for _, p in xau_win]
+                fp = [p for _, p in fx_win]
+                p_jump = (
+                    statistics.median(xp[-2:]) * statistics.median(fp[-2:])
+                    - statistics.median(xp[:-2]) * statistics.median(fp[:-2])
+                ) * mesghal_factor
+                companion_moved = (offset > 0 and p_jump >= 500_000.0) or (
+                    offset < 0 and p_jump <= -500_000.0
+                )
+            else:
+                companion_moved = _physical_tomorrow_moved(
+                    physical, moment, 1 if offset > 0 else -1
+                )
+            if (
+                center > 0.0
+                and active_gap <= MILLION_OFFSET_ACTIVE_GAP_SECONDS
+                and abs(offset) >= MILLION_OFFSET_SPIKE_TOMAN
+                and not companion_moved
+            ):
+                repaired = _million_offset_candidate(float(price), center)
+                if repaired is not None:
+                    window.append((moment, repaired))
+                    if key == PHYSICAL_TOMORROW_SUBMARKET:
+                        physical.append((moment, repaired))
+                    output.append(
+                        replace(
+                            tick,
+                            clean_price_toman=int(round(repaired)),
+                            scrub_status=CORRECTED_MILLION_OFFSET,
+                        )
+                    )
+                    continue
+                if (
+                    active_gap <= MILLION_OFFSET_REJECT_GAP_SECONDS
+                    and abs(offset) >= MILLION_OFFSET_REJECT_TOMAN
+                ):
+                    output.append(
+                        replace(
+                            tick,
+                            clean_price_toman=None,
+                            scrub_status=QUARANTINED_OUTLIER,
+                            is_ml_spot_eligible=False,
+                        )
+                    )
+                    continue
+        window.append((moment, float(price)))
+        if key == PHYSICAL_TOMORROW_SUBMARKET:
+            physical.append((moment, float(price)))
+        output.append(tick)
+    return output
+
+
 def _quote_series(
     instrument: str,
     settlement_term: str,
@@ -1249,6 +1406,15 @@ class LivePrivateGoldIntelligenceEngine:
     @property
     def last_rowid(self) -> int:
         return self._last_rowid
+
+    @staticmethod
+    def _despike_million_offset_offers(
+        offers: Sequence[ScrubbedOfferTick],
+        quotes: Sequence[ExternalQuoteTick] | None = None,
+    ) -> list[ScrubbedOfferTick]:
+        """Repair or quarantine ``+-1M`` bursts before the causal bars."""
+
+        return despike_million_offset_offers(offers, quotes)
 
     @property
     def cached_offer_count(self) -> int:
@@ -1392,7 +1558,13 @@ class LivePrivateGoldIntelligenceEngine:
         return output
 
     # -- evaluation -------------------------------------------------------
-    def _latest_submarket_price(self, key: str, as_of_epoch: float) -> int | None:
+    def _latest_submarket_price(
+        self,
+        key: str,
+        as_of_epoch: float,
+        *,
+        offers: Iterable[ScrubbedOfferTick] | None = None,
+    ) -> int | None:
         selector = SUBMARKET_SELECTORS.get(str(key))
         if selector is None:
             return None
@@ -1400,7 +1572,8 @@ class LivePrivateGoldIntelligenceEngine:
         floor_epoch = as_of_epoch - SUBMARKET_OBSERVED_WINDOW_SECONDS
         best_epoch = float("-inf")
         best_price: int | None = None
-        for tick in self._offers.values():
+        pool = self._offers.values() if offers is None else offers
+        for tick in pool:
             if not tick.is_ml_spot_eligible or tick.clean_price_toman is None:
                 continue
             if tick.occurred_epoch < floor_epoch or tick.occurred_epoch > as_of_epoch:
@@ -1605,6 +1778,7 @@ class LivePrivateGoldIntelligenceEngine:
         *,
         nowcast_fair_price_toman: int,
         as_of_epoch: float,
+        offers: Sequence[ScrubbedOfferTick] | None = None,
     ) -> dict[str, Any]:
         output: dict[str, Any] = {}
         for key in SUBMARKET_KEYS:
@@ -1615,7 +1789,7 @@ class LivePrivateGoldIntelligenceEngine:
             fair_price_toman = int(
                 round(nowcast_fair_price_toman * math.exp(spread / 10_000.0))
             )
-            observed = self._latest_submarket_price(key, as_of_epoch)
+            observed = self._latest_submarket_price(key, as_of_epoch, offers=offers)
             output[key] = {
                 "label_fa": SUBMARKET_LABELS_FA[key],
                 "predicted_spread_bps": spread,
@@ -1639,8 +1813,11 @@ class LivePrivateGoldIntelligenceEngine:
         as_of_epoch = observed_at.timestamp()
         generated = _iso_utc(observed_at)
         self._refresh(as_of_epoch)
-        offers = [self._offers[key] for key in sorted(self._offers)]
         quotes = self._downsampled_quotes()
+        offers = self._despike_million_offset_offers(
+            [self._offers[key] for key in sorted(self._offers)],
+            quotes,
+        )
         dataset = build_causal_bar_dataset(offers, quotes)
         document: dict[str, Any] = {
             "schema_version": LIVE_INTELLIGENCE_SCHEMA,
@@ -1690,6 +1867,7 @@ class LivePrivateGoldIntelligenceEngine:
                     row,
                     nowcast_fair_price_toman=fair_value["nowcast_fair_price_toman"],
                     as_of_epoch=as_of_epoch,
+                    offers=offers,
                 ),
             }
         )
