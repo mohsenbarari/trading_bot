@@ -19,13 +19,14 @@ so the dashboard container can read it.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import sys
 import urllib.parse
 import urllib.request
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -35,6 +36,8 @@ if str(REPO_ROOT) not in sys.path:
 from core.market_intelligence.macro_event_intelligence import (  # noqa: E402
     CALENDAR_FUTURE_DAYS,
     CALENDAR_PAST_DAYS,
+    GLOBAL_MARKET_SCANNER_COLUMNS,
+    GLOBAL_MARKET_SYMBOLS,
     MACRO_INTELLIGENCE_SCHEMA,
     build_macro_event_intelligence,
     load_custom_iran_events,
@@ -60,6 +63,7 @@ DEFAULT_CUSTOM_IRAN_EVENTS = (
 DEFAULT_TIMEOUT = 10.0
 
 TRADINGVIEW_URL = "https://economic-calendar.tradingview.com/events"
+TRADINGVIEW_SCANNER_URL = "https://scanner.tradingview.com/global/scan"
 FAIRECONOMY_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
 GOOGLE_NEWS_URL = "https://news.google.com/rss/search"
 
@@ -86,6 +90,17 @@ GLOBAL_NEWS_QUERIES: tuple[str, ...] = (
     "gold XAUUSD Nonfarm Payrolls Unemployment Fed",
     "central bank gold rate decision ECB BoJ BoE China",
 )
+EQUITY_NEWS_QUERIES_EN: tuple[str, ...] = (
+    "Wall Street S&P 500 Nasdaq VIX stock market",
+    "China stock market Shanghai Hang Seng PBOC stimulus",
+    "European stocks DAX FTSE Nikkei KOSPI Asian markets",
+)
+EQUITY_NEWS_QUERIES_FA: tuple[str, ...] = (
+    "بورس آمریکا وال استریت نزدک فدرال رزرو",
+    "بورس چین شانگهای هنگ کنگ بورس آسیا اروپا",
+)
+
+NEWS_FETCH_WORKERS = 6
 
 USER_AGENT = "Mozilla/5.0 (compatible; gold-macro-intelligence/1.0)"
 
@@ -108,6 +123,64 @@ def fetch_http(url: str, timeout: float) -> str:
     with urllib.request.urlopen(request, timeout=float(timeout)) as response:
         charset = response.headers.get_content_charset() or "utf-8"
         return response.read().decode(charset, errors="replace")
+
+
+def post_http_json(
+    url: str, payload: Mapping[str, Any], timeout: float
+) -> str:
+    """Minimal stdlib JSON POST (TradingView scanner needs a body)."""
+
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Content-Type": "application/json",
+        "Accept": "application/json, */*",
+        "Origin": "https://www.tradingview.com",
+        "Referer": "https://www.tradingview.com/",
+    }
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(dict(payload), ensure_ascii=False).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=float(timeout)) as response:
+        charset = response.headers.get_content_charset() or "utf-8"
+        return response.read().decode(charset, errors="replace")
+
+
+def parse_tradingview_scanner_payload(body: object) -> list[dict[str, Any]]:
+    """Extract ``{"s": ..., "d": [...]}`` rows from a scan response."""
+
+    try:
+        payload = json.loads(str(body or ""))
+    except (TypeError, ValueError) as exc:
+        raise MacroFetchError("TradingView scanner returned non-JSON") from exc
+    rows = payload.get("data") if isinstance(payload, Mapping) else payload
+    if not isinstance(rows, list):
+        raise MacroFetchError("TradingView scanner payload has no rows")
+    return [
+        dict(row)
+        for row in rows
+        if isinstance(row, Mapping) and str(row.get("s") or "").strip()
+    ]
+
+
+def fetch_tradingview_global_markets(
+    *,
+    timeout: float = DEFAULT_TIMEOUT,
+    post_json: Callable[[str, Mapping[str, Any], float], str] = post_http_json,
+) -> list[dict[str, Any]]:
+    """One batched scanner call for every canonical global-market ticker."""
+
+    payload = {
+        "symbols": {
+            "tickers": list(GLOBAL_MARKET_SYMBOLS),
+            "query": {"types": []},
+        },
+        "columns": list(GLOBAL_MARKET_SCANNER_COLUMNS),
+    }
+    body = post_json(TRADINGVIEW_SCANNER_URL, payload, timeout)
+    return parse_tradingview_scanner_payload(body)
 
 
 def load_gold_context(path: str | Path | None) -> dict[str, Any]:
@@ -272,23 +345,46 @@ def fetch_news_items(
     timeout: float = DEFAULT_TIMEOUT,
     fetch_text: Callable[[str, float], str] = fetch_http,
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    """Both Persian Iran & English global Google News feeds; advisory on failure."""
+    """Iran, macro & global-equity Google News feeds; advisory on failure.
 
-    feeds = tuple(
-        (_google_news_url(q, hl="fa", gl="IR", ceid="IR:fa"), "Google News فارسی")
-        for q in IRAN_NEWS_QUERIES
-    ) + tuple(
-        (_google_news_url(q, hl="en-US", gl="US", ceid="US:en"), "Google News")
-        for q in GLOBAL_NEWS_QUERIES
+    The eleven feeds are fetched by a small thread pool so the whole refresh
+    stays under the dashboard's latency budget, while results are still
+    consumed in submission order (fully deterministic).
+    """
+
+    feeds = (
+        tuple(
+            (_google_news_url(q, hl="fa", gl="IR", ceid="IR:fa"), "Google News فارسی")
+            for q in IRAN_NEWS_QUERIES
+        )
+        + tuple(
+            (_google_news_url(q, hl="fa", gl="IR", ceid="IR:fa"), "Google News فارسی")
+            for q in EQUITY_NEWS_QUERIES_FA
+        )
+        + tuple(
+            (_google_news_url(q, hl="en-US", gl="US", ceid="US:en"), "Google News")
+            for q in GLOBAL_NEWS_QUERIES + EQUITY_NEWS_QUERIES_EN
+        )
     )
+    bodies: list[tuple[str | None, str]] = []
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=NEWS_FETCH_WORKERS
+    ) as executor:
+        futures = [executor.submit(fetch_text, url, timeout) for url, _ in feeds]
+        for future in futures:
+            try:
+                bodies.append((future.result(), ""))
+            except Exception as exc:  # noqa: BLE001 - provider failures stay advisory
+                bodies.append((None, type(exc).__name__))
+
     items: list[dict[str, Any]] = []
     warnings: list[str] = []
     seen_titles: set[str] = set()
-    for url, source in feeds:
-        try:
-            body = fetch_text(url, timeout)
-        except Exception as exc:  # noqa: BLE001 - provider failures stay advisory
-            warnings.append(f"خبر {source} در دسترس نبود ({type(exc).__name__})")
+    for (_url, source), (body, error_name) in zip(feeds, bodies):
+        if body is None:
+            warnings.append(
+                f"خبر {source} در دسترس نبود ({error_name or 'MacroFetchError'})"
+            )
             continue
         for parsed in parse_news_feed(body, source=source, now=now):
             title_key = str(parsed.get("title") or "").strip().lower()
@@ -327,6 +423,13 @@ def _cached_news_items(document: Mapping[str, Any]) -> list[dict[str, Any]]:
     return [dict(item) for item in items if isinstance(item, Mapping)]
 
 
+def _cached_global_markets(document: Mapping[str, Any]) -> list[dict[str, Any]]:
+    board = document.get("global_markets")
+    board = board if isinstance(board, Mapping) else {}
+    quotes = board.get("quotes") or []
+    return [dict(quote) for quote in quotes if isinstance(quote, Mapping)]
+
+
 def refresh(
     *,
     output_path: str | Path = DEFAULT_OUTPUT_PATH,
@@ -335,19 +438,31 @@ def refresh(
     timeout: float = DEFAULT_TIMEOUT,
     now: datetime | None = None,
     fetch_text: Callable[[str, float], str] = fetch_http,
+    post_json: Callable[[str, Mapping[str, Any], float], str] | None = None,
 ) -> dict[str, Any]:
-    """Fetch both feeds, build the document, publish it, and return it."""
+    """Fetch every feed, build the document, publish it, and return it."""
 
     observed_at = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     target = Path(output_path)
     cached = _read_cached_document(target)
     warnings: list[str] = []
 
+    # An injected ``fetch_text`` means we are under test (or fully offline):
+    # never reach the real scanner, route the POST through the stub instead.
+    injected = fetch_text is not fetch_http
+    if post_json is not None:
+        global_post: Callable[[str, Mapping[str, Any], float], str] | None = post_json
+    elif injected:
+        global_post = None
+    else:
+        global_post = post_http_json
+
     calendar_events: list[dict[str, Any]] = []
     sources: dict[str, Any] = {
         "tradingview": "unknown",
         "faireconomy": "unknown",
         "google_news": "unknown",
+        "global_markets": "unknown",
         "cache_used": False,
     }
     try:
@@ -371,6 +486,24 @@ def refresh(
     if tradingview_rows or faireconomy_rows:
         calendar_events = merge_calendar_events(tradingview_rows, faireconomy_rows)
 
+    global_rows: list[dict[str, Any]] = []
+    try:
+        if global_post is not None:
+            global_rows = fetch_tradingview_global_markets(
+                timeout=timeout, post_json=global_post
+            )
+        else:
+            global_rows = parse_tradingview_scanner_payload(
+                fetch_text(TRADINGVIEW_SCANNER_URL, timeout)
+            )
+        sources["global_markets"] = "ok" if global_rows else "empty"
+    except Exception as exc:  # noqa: BLE001 - the board is advisory, never fatal
+        global_rows = []
+        sources["global_markets"] = "error"
+        warnings.append(
+            f"بازارهای جهانی TradingView در دسترس نبود ({type(exc).__name__})"
+        )
+
     news_items, news_warnings = fetch_news_items(
         observed_at, timeout=timeout, fetch_text=fetch_text
     )
@@ -387,6 +520,12 @@ def refresh(
         if cached_news:
             news_items = cached_news
             sources["cache_used"] = True
+    if not global_rows:
+        cached_quotes = _cached_global_markets(cached)
+        if cached_quotes:
+            global_rows = cached_quotes
+            sources["global_markets"] = "cached"
+            sources["cache_used"] = True
 
     fetch_warning = "؛ ".join(warnings) if warnings else None
     if sources["cache_used"]:
@@ -399,6 +538,7 @@ def refresh(
     document = build_macro_event_intelligence(
         events=calendar_events,
         news_items=news_items,
+        global_markets=global_rows,
         now=observed_at,
         gold_context=load_gold_context(gold_sidecar_path),
         custom_iran_events=load_custom_iran_events(custom_iran_events),
@@ -430,6 +570,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     calendar = document.get("calendar") or {}
     news = document.get("news") or {}
+    global_markets = document.get("global_markets") or {}
     print(
         json.dumps(
             {
@@ -441,6 +582,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "count", 0
                 ),
                 "news_items": len(news.get("digest") or []),
+                "global_markets": global_markets.get("status"),
+                "global_market_quotes": len(global_markets.get("quotes") or []),
                 "fetch_warning": document.get("fetch_warning"),
             },
             ensure_ascii=False,

@@ -9,13 +9,18 @@ removes) a directory inside the repository.
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import hmac
+from http import HTTPStatus
 import json
 from pathlib import Path
 import re
 import shutil
 import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
+from urllib.parse import parse_qs, urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 APP_DIR = REPO_ROOT / "apps" / "coin_rate_estimator"
@@ -563,6 +568,35 @@ RSS_SAMPLE = """<?xml version="1.0" encoding="UTF-8"?>
 </channel></rss>"""
 
 
+EQUITY_RSS_SAMPLE = """<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Google News</title>
+<item>
+  <title>Wall Street plunges as VIX spikes above 22 - Reuters</title>
+  <link>https://example.test/us-stocks</link>
+  <pubDate>Fri, 04 Dec 2026 09:00:00 GMT</pubDate>
+  <source url="https://www.reuters.com">Reuters</source>
+</item>
+<item>
+  <title>China stocks slide as Shanghai and Hang Seng fall - SCMP</title>
+  <link>https://example.test/cn-stocks</link>
+  <pubDate>Fri, 04 Dec 2026 09:10:00 GMT</pubDate>
+  <source url="https://www.scmp.com">SCMP</source>
+</item>
+<item>
+  <title>DAX and FTSE slip as European stocks drop - FT</title>
+  <link>https://example.test/eu-stocks</link>
+  <pubDate>Fri, 04 Dec 2026 09:20:00 GMT</pubDate>
+  <source url="https://www.ft.com">FT</source>
+</item>
+<item>
+  <title>Gold hits record high as Fed rate cut bets rise - Reuters</title>
+  <link>https://example.test/gold</link>
+  <pubDate>Fri, 04 Dec 2026 09:30:00 GMT</pubDate>
+  <source url="https://www.reuters.com">Reuters</source>
+</item>
+</channel></rss>"""
+
+
 def _tradingview_payload() -> str:
     return json.dumps(
         {
@@ -605,7 +639,84 @@ def _faireconomy_payload() -> str:
     )
 
 
+def _scanner_row(
+    symbol: str,
+    price: float,
+    change_pct: float,
+    *,
+    change_abs: float | None = None,
+    perf_week: float | None = None,
+    perf_month: float | None = None,
+    high: float | None = None,
+    low: float | None = None,
+) -> dict:
+    """One TradingView scanner row in the exact ``{"s": ..., "d": [...]}`` shape."""
+
+    return {
+        "s": symbol,
+        "d": [
+            symbol.split(":")[-1],
+            f"{symbol} feed description",
+            price,
+            change_pct,
+            change_abs,
+            perf_week,
+            perf_month,
+            high,
+            low,
+        ],
+    }
+
+
+GLOBAL_SCANNER_ROWS: tuple[dict, ...] = (
+    _scanner_row("SP:SPX", 6849.25, 1.10, change_abs=74.5, perf_week=0.9,
+                 perf_month=2.4, high=6900.0, low=6800.0),
+    _scanner_row("NASDAQ:NDX", 25480.5, 1.35, change_abs=339.2, perf_week=1.4,
+                 perf_month=3.1, high=25520.0, low=25210.0),
+    _scanner_row("DJ:DJI", 47250.0, 0.62, change_abs=291.0, perf_week=0.4,
+                 perf_month=1.2, high=47310.0, low=47020.0),
+    _scanner_row("CBOE:VIX", 21.4, 6.35, change_abs=1.28, perf_week=-3.2,
+                 perf_month=4.1, high=21.9, low=19.4),
+    _scanner_row("SSE:000001", 3830.4, -1.20, change_abs=-46.5, perf_week=-2.1,
+                 perf_month=-3.4, high=3890.0, low=3820.0),
+    _scanner_row("HSI:HSI", 25640.0, -0.95, change_abs=-246.0, perf_week=-1.8,
+                 perf_month=-2.6, high=25940.0, low=25580.0),
+    _scanner_row("AMEX:FXI", 45.2, -1.05, change_abs=-0.48, perf_week=-1.9,
+                 perf_month=-2.2, high=45.9, low=45.0),
+    _scanner_row("TVC:NI225", 50210.0, -2.70, change_abs=-1393.0, perf_week=-3.4,
+                 perf_month=-4.8, high=51400.0, low=50100.0),
+    _scanner_row("KRX:KOSPI", 3980.0, -1.80, change_abs=-73.0, perf_week=-2.7,
+                 perf_month=-3.1, high=4040.0, low=3970.0),
+    _scanner_row("TVC:SX5E", 5580.0, -0.85, change_abs=-47.9, perf_week=-1.1,
+                 perf_month=-0.6, high=5620.0, low=5570.0),
+    _scanner_row("XETR:DAX", 24150.0, -0.60, change_abs=-145.8, perf_week=-0.9,
+                 perf_month=0.4, high=24320.0, low=24110.0),
+    _scanner_row("FTSE:UKX", 9720.0, -0.42, change_abs=-41.0, perf_week=-0.7,
+                 perf_month=0.2, high=9770.0, low=9700.0),
+    _scanner_row("TVC:STI", 4210.5, -0.30, change_abs=-12.7, perf_week=-0.4,
+                 perf_month=0.3, high=4225.0, low=4202.0),
+    _scanner_row("OANDA:XAUUSD", 4057.0, 0.35, change_abs=14.2, perf_week=2.4,
+                 perf_month=5.1, high=4072.0, low=4030.0),
+    _scanner_row("TVC:DXY", 99.45, 0.50, change_abs=0.49, perf_week=0.8,
+                 perf_month=1.1, high=99.6, low=98.9),
+    _scanner_row("TVC:US10Y", 4.250, 0.60, change_abs=0.025, perf_week=1.4,
+                 perf_month=2.0, high=4.27, low=4.21),
+    _scanner_row("TVC:US02Y", 3.780, 0.30, change_abs=0.011, perf_week=0.9,
+                 perf_month=1.5, high=3.80, low=3.76),
+    _scanner_row("NYMEX:CL1!", 62.4, 1.80, change_abs=1.10, perf_week=2.9,
+                 perf_month=-1.4, high=62.9, low=61.2),
+)
+
+
+def _scanner_payload() -> str:
+    return json.dumps(
+        {"totalCount": len(GLOBAL_SCANNER_ROWS), "data": list(GLOBAL_SCANNER_ROWS)}
+    )
+
+
 def _ok_fetch(url: str, timeout: float) -> str:
+    if "scanner.tradingview.com" in url:
+        return _scanner_payload()
     if "tradingview" in url:
         return _tradingview_payload()
     if "faireconomy" in url:
@@ -901,7 +1012,7 @@ def _gold_intelligence_document(*, generated_at: datetime) -> dict:
 
 
 
-def _macro_document() -> dict:
+def _macro_document(*, global_markets: object = ()) -> dict:
     events = [
         _event("US", "Non Farm Payrolls", 6, forecast="90K", previous="165K"),
         _event("US", "Inflation Rate", 30, forecast="3.1%", previous="3.2%"),
@@ -922,6 +1033,30 @@ def _macro_document() -> dict:
     return macro.build_macro_event_intelligence(
         events=events,
         news_items=news,
+        global_markets=global_markets,
+        now=NOW,
+        gold_context={
+            "xau_eff_usd": XAU_USD,
+            "channel_price_toman": MELTED_TOMAN,
+            "usdt_herat_spread_bps": 310.0,
+            "coin_imam_bubble_bps": 3_400.0,
+        },
+    )
+
+
+def _equity_macro_document() -> dict:
+    """Macro document whose digest covers every equity news category."""
+
+    return macro.build_macro_event_intelligence(
+        events=[
+            _event("US", "Non Farm Payrolls", 6, forecast="90K", previous="165K"),
+            _event("CN", "PMI", 2, forecast="50.2", previous="49.8"),
+            _event("DE", "Inflation Rate", 18, importance="MEDIUM",
+                   forecast="2.1%", previous="2.2%"),
+            _event("IR", "Tehran Gold Auction", 5, forecast="—", previous="—"),
+        ],
+        news_items=macro.parse_news_feed(EQUITY_RSS_SAMPLE, now=NOW),
+        global_markets=GLOBAL_SCANNER_ROWS,
         now=NOW,
         gold_context={
             "xau_eff_usd": XAU_USD,
@@ -1114,4 +1249,903 @@ class DashboardMacroRenderingTests(_WorkspaceTempDir):
             estimate_fragment=False,
         )
         self.assertNotIn(b'class="surface-panel macro-intel-panel"', page)
+
+    # ------------------------------------------------------------------
+    # Stage 4B: unified workspace tab, global markets, interactive filters
+    # ------------------------------------------------------------------
+
+    def _render_home(self, projected: dict) -> str:
+        return self.live_server.render_page(
+            projected,
+            page="home",
+            home_path="/estimate",
+            gold_intel_path="/estimate/gold-intelligence",
+        ).decode("utf-8")
+
+    def test_home_renders_two_workspace_tabs_without_gold_clutter_in_tab_one(self) -> None:
+        self._write_sidecars(macro_document=_equity_macro_document())
+        projected = self._overlay()
+        page = self._render_home(projected)
+
+        self.assertIn("تخمین لحظه‌ای سکه", page)
+        self.assertIn("اتاق فرمان پیش‌بینی آب‌شده، اونس جهانی و بورس‌های دنیا", page)
+        self.assertIn('class="workspace-tabs"', page)
+        self.assertIn('data-workspace-tab="coins"', page)
+        self.assertIn('data-workspace-tab="gold-intel"', page)
+        self.assertIn('href="/estimate"', page)
+        self.assertIn('href="/estimate/gold-intelligence"', page)
+
+        coins_open = page.split('id="workspace-panel-coins"')[1].split(">")[0]
+        self.assertNotIn("hidden", coins_open)
+        gold_open = page.split('id="workspace-panel-gold-intel"')[1].split(">")[0]
+        self.assertIn("hidden", gold_open)
+
+        tab_one = page.split('<div id="estimate-content">')[1].split(
+            '<div class="side-column">'
+        )[0]
+        self.assertIn("table-section", tab_one)
+        for marker in ("gold-intel-panel", "macro-intel-panel", "global-markets-panel"):
+            self.assertNotIn(marker, tab_one)
+
+        self.assertIn(
+            '<div id="gold-intel-content"><div class="gold-command-center"', page
+        )
+        command_center = page.split('<div id="gold-intel-content">')[1]
+        self.assertIn("gold-intel-panel", command_center)
+        self.assertIn("macro-intel-panel", command_center)
+        self.assertIn("global-markets-panel", command_center)
+
+        # Tab 2 carries the live nowcast and ounce summary pills.
+        self.assertIn("workspace-tab-pills", page)
+        self.assertIn("۵۰,۲۳۴,۷۱۰", page)
+        self.assertIn("۴,۰۵۷.۰۰", page)
+
+        fragment = self.live_server.render_page(
+            projected, estimate_fragment=True
+        ).decode("utf-8")
+        self.assertIn('<div id="table-fragment">', fragment)
+        fragment_table = fragment.split('<div id="table-fragment">')[1].split(
+            '<div id="gold-intel-fragment">'
+        )[0]
+        for marker in ("gold-intel-panel", "macro-intel-panel", "global-markets-panel"):
+            self.assertNotIn(marker, fragment_table)
+        gold_fragment = fragment.split('<div id="gold-intel-fragment">')[1]
+        self.assertIn("gold-command-center", gold_fragment)
+        self.assertIn("gold-intel-panel", gold_fragment)
+        self.assertIn("macro-intel-panel", gold_fragment)
+        self.assertIn("global-markets-panel", gold_fragment)
+
+    def test_direct_gold_intelligence_route_activates_the_second_tab(self) -> None:
+        self._write_sidecars(macro_document=_equity_macro_document())
+        projected = self._overlay()
+        page = self.live_server.render_page(
+            projected,
+            page="gold_intelligence",
+            home_path="/estimate",
+            gold_intel_path="/estimate/gold-intelligence",
+        ).decode("utf-8")
+
+        coins_open = page.split('id="workspace-panel-coins"')[1].split(">")[0]
+        self.assertIn("hidden", coins_open)
+        gold_open = page.split('id="workspace-panel-gold-intel"')[1].split(">")[0]
+        self.assertNotIn("hidden", gold_open)
+        self.assertIn('data-workspace-tab="gold-intel"', page)
+        self.assertIn('href="/estimate/gold-intelligence"', page)
+
+    def test_gold_intelligence_route_is_wired_into_the_dashboard_handler(self) -> None:
+        scope = _dashboard_handler_scope()
+        handler = scope["handler_factory"](
+            "/estimate",
+            scope["StateStore"](),
+            market_db=Path("/synthetic-market"),
+            conversation_db=Path("/synthetic-conversation"),
+            calibration_db=Path("/synthetic-calibration"),
+            feedback_db=Path("/synthetic-feedback"),
+            calibration_corpus_db=Path("/synthetic-corpus"),
+            coin_group_staging_db=None,
+            write_token=None,
+            refresh_estimate=mock.Mock(),
+            group_live_control=mock.Mock(),
+        )
+
+        instance = handler.__new__(handler)
+        instance.path = "/estimate/gold-intelligence"
+        instance.headers = scope["Message"]()
+        instance.rfile = scope["BytesIO"]()
+        instance.wfile = scope["BytesIO"]()
+        instance.connection = mock.Mock()
+        instance.close_connection = False
+        instance._headers = mock.Mock()
+        instance._get_session_token = lambda: "synthetic-token"
+
+        instance.do_GET()
+
+        render_page = scope["render_page"]
+        self.assertEqual(instance._headers.call_args.args[0], HTTPStatus.OK)
+        self.assertEqual(instance.wfile.getvalue(), b"synthetic gold intelligence")
+        self.assertEqual(render_page.call_args.kwargs["page"], "gold_intelligence")
+        self.assertEqual(
+            render_page.call_args.kwargs["gold_intel_path"],
+            "/estimate/gold-intelligence",
+        )
+        self.assertEqual(render_page.call_args.kwargs["home_path"], "/estimate")
+
+        instance.path = "/estimate"
+        instance.wfile = scope["BytesIO"]()
+        instance.do_GET()
+        self.assertEqual(render_page.call_args.kwargs.get("page", "home"), "home")
+
+    def test_global_market_terminal_lists_every_index_and_the_regime(self) -> None:
+        self._write_sidecars(macro_document=_equity_macro_document())
+        projected = self._overlay()
+        panel = self.live_server.render_global_markets_panel(
+            projected["macro_event_intelligence"]
+        )
+        self.assertIn('class="surface-panel global-markets-panel"', panel)
+        for label in (
+            "S&amp;P 500",
+            "Nasdaq 100",
+            "VIX",
+            "Shanghai SSE",
+            "Hang Seng",
+            "Nikkei 225",
+            "DAX",
+            "FTSE 100",
+            "DXY",
+            "US 10Y",
+        ):
+            self.assertIn(label, panel)
+        for group_label in (
+            "بورس آمریکا و وال‌استریت",
+            "بورس چین و هنگ‌کنگ",
+            "بورس‌های آسیا، اروپا و بریتانیا",
+            "اونس و محرک‌های بین‌بازاری",
+        ):
+            self.assertIn(group_label, panel)
+        self.assertIn("global-markets-grid", panel)
+        self.assertIn("global-regime-banner", panel)
+        self.assertIn(macro.GLOBAL_REGIME_LABELS_FA["SAFE_HAVEN_RISK_OFF"], panel)
+        self.assertIn("محرک‌های حامی اونس: ۸", panel)
+        self.assertIn("محرک‌های فشاری بر اونس: ۴", panel)
+        regime_summary = projected["macro_event_intelligence"]["global_markets"][
+            "regime"
+        ]["executive_summary_fa"]
+        self.assertIn(regime_summary, panel)
+        self.assertIn("حامی اونس", panel)
+        self.assertIn("فشار بر اونس", panel)
+        self.assertIn("اثر علّی بر طلا", panel)
+
+        page = self._render_home(projected)
+        self.assertIn("global-markets-panel", page)
+        self.assertIn("دماسنج بورس‌های جهان", page)
+        self.assertIn("اونس جهانی و فشار دلار/اوراق", page)
+        self.assertIn("چشم‌انداز ۴ افق آب‌شده", page)
+        self.assertIn("ارزش منصفانه آب‌شده", page)
+        self.assertIn("پالس کانال و رویداد کلیدی", page)
+
+    def test_news_and_calendar_filters_render_pills_and_causal_analysis(self) -> None:
+        self._write_sidecars(macro_document=_equity_macro_document())
+        projected = self._overlay()
+        panel = self.live_server.render_macro_event_intelligence_panel(
+            projected["macro_event_intelligence"]
+        )
+        for pill in (
+            "همه اخبار",
+            "بورس آمریکا",
+            "بورس چین و آسیا",
+            "بورس اروپا و جهان",
+            "اونس و اقتصاد کلان",
+            "طلا و ارز ایران",
+            "سیاسی و ژئوپلیتیک",
+        ):
+            self.assertIn(pill, panel)
+        for code in (
+            "US_STOCKS",
+            "CN_ASIA_STOCKS",
+            "EU_GLOBAL_STOCKS",
+            "OUNCE_MACRO",
+        ):
+            self.assertIn(f'data-news-filter="{code}"', panel)
+        self.assertIn('data-news-category="US_STOCKS"', panel)
+        self.assertIn('data-news-category="CN_ASIA_STOCKS"', panel)
+        self.assertIn('data-news-category="EU_GLOBAL_STOCKS"', panel)
+        self.assertIn("تحلیل اثر:", panel)
+        self.assertIn("macro-news-analysis", panel)
+
+        for region_pill in (
+            "همه مناطق",
+            "آمریکا",
+            "چین",
+            "اروپا و بریتانیا",
+            "ژاپن و سنگاپور",
+            "ایران",
+        ):
+            self.assertIn(region_pill, panel)
+        for code in ("ALL", "US", "CN", "EU_GB", "ASIA", "IR"):
+            self.assertIn(f'data-cal-filter="{code}"', panel)
+        self.assertIn('data-cal-country="US"', panel)
+        self.assertIn('data-cal-country="DE"', panel)
+        self.assertIn('data-cal-country="CN"', panel)
+        self.assertIn('data-intel-zone="spotlight"', panel)
+        self.assertIn('data-intel-zone="news-calendar"', panel)
+        self.assertIn("macro-intel-hub", panel)
+        self.assertIn("data-intel-zone-scope", panel)
+
+    def test_gold_command_center_escapes_global_markets_and_news_analysis(self) -> None:
+        payload = "<script>alert('xss')</script>"
+        document = _equity_macro_document()
+        markets = document["global_markets"]
+        markets["groups"][0]["label_fa"] = payload
+        markets["groups"][0]["regional_summary_fa"] = payload
+        markets["regime"]["executive_summary_fa"] = payload
+        markets["regime"]["regime_label_fa"] = payload
+        markets["quotes"][0]["name_fa"] = payload
+        markets["quotes"][0]["gold_transmission_fa"] = payload
+        markets["quotes"][0]["price_text"] = payload
+        document["news"]["digest"][0]["analysis_fa"] = payload
+        document["news"]["digest"][0]["category_code"] = payload
+        self._write_sidecars(macro_document=document)
+        projected = self._overlay()
+        command_center = self.live_server.render_unified_gold_command_center(projected)
+        panel = self.live_server.render_global_markets_panel(
+            projected["macro_event_intelligence"]
+        )
+        for chunk in (command_center, panel):
+            self.assertNotIn("<script>", chunk)
+            self.assertIn("&lt;script&gt;", chunk)
+        page = self._render_home(projected)
+        self.assertNotIn("<script>alert", page)
+        self.assertIn("&lt;script&gt;", page)
+
+
+def _dashboard_handler_scope() -> dict:
+    """Execute the real handler factory with synthetic dependencies only."""
+
+    import ast
+    from email.message import Message
+    from http.server import BaseHTTPRequestHandler
+    import inspect
+    import io
+
+    source_path = REPO_ROOT / "apps" / "coin_rate_estimator" / "live_server.py"
+    source = source_path.read_text(encoding="utf-8")
+    lines = source.splitlines(keepends=True)
+    starts = [
+        index
+        for index, line in enumerate(lines)
+        if line.startswith("def handler_factory(")
+    ]
+    if len(starts) != 1:
+        raise AssertionError("exactly one dashboard handler factory is required")
+    block = "".join(inspect.getblock(lines[starts[0]:]))
+    tree = ast.parse(block, str(source_path), feature_version=(3, 11))
+    if len(tree.body) != 1 or not isinstance(tree.body[0], ast.FunctionDef):
+        raise AssertionError("handler factory must stay a single function")
+    factory = tree.body[0]
+    ast.increment_lineno(factory, starts[0])
+    module = ast.fix_missing_locations(
+        ast.Module(
+            body=[
+                ast.ImportFrom(
+                    module="__future__",
+                    names=[ast.alias(name="annotations")],
+                    level=0,
+                ),
+                factory,
+            ],
+            type_ignores=[],
+        )
+    )
+    namespace = {
+        "BaseHTTPRequestHandler": BaseHTTPRequestHandler,
+        "HTTPStatus": HTTPStatus,
+        "Path": Path,
+        "RUNTIME_ROOT": Path("/synthetic-dashboard-only"),
+        "SessionStore": mock.Mock(),
+        "StateStore": mock.Mock(),
+        "ConditionReviewService": mock.Mock(),
+        "DEFAULT_CONDITION_OWNER_PACK": Path("/synthetic-owner"),
+        "DEFAULT_CONDITION_MODEL": Path("/synthetic-model"),
+        "_env_bounded_int": lambda _name, default, **_kwargs: default,
+        "urlsplit": urlsplit,
+        "parse_qs": parse_qs,
+        "re": re,
+        "time": time,
+        "hmac": hmac,
+        "json": json,
+        "sqlite3": mock.Mock(),
+        "ConditionReviewError": RuntimeError,
+        "render_page": mock.Mock(return_value=b"synthetic gold intelligence"),
+        "render_login_page": mock.Mock(return_value=b"synthetic login"),
+        "health_response": mock.Mock(return_value=(HTTPStatus.OK, {})),
+        "Message": Message,
+        "BytesIO": io.BytesIO,
+    }
+    exec(compile(module, str(source_path), "exec"), namespace)
+    return namespace
+
+
+# ---------------------------------------------------------------------------
+# Stage 4A: global stock markets, cross-asset ounce regime, analytical news
+# ---------------------------------------------------------------------------
+
+
+class GlobalMarketCatalogTests(unittest.TestCase):
+    """The four groups and all eighteen canonical tickers are published."""
+
+    def test_catalog_matches_the_stage4a_specification(self) -> None:
+        self.assertEqual(
+            [group["code"] for group in macro.GLOBAL_MARKET_GROUPS],
+            ["US_EQUITIES", "CHINA_EQUITIES", "GLOBAL_EQUITIES", "OUNCE_CROSS_ASSETS"],
+        )
+        self.assertEqual(
+            [group["label_fa"] for group in macro.GLOBAL_MARKET_GROUPS],
+            [
+                "بورس آمریکا و وال‌استریت",
+                "بورس چین و هنگ‌کنگ",
+                "بورس‌های آسیا، اروپا و بریتانیا",
+                "اونس و محرک‌های بین‌بازاری",
+            ],
+        )
+        self.assertEqual(len(macro.GLOBAL_MARKET_SYMBOLS), 18)
+        self.assertEqual(
+            macro.GLOBAL_MARKET_SYMBOLS,
+            (
+                "SP:SPX",
+                "NASDAQ:NDX",
+                "DJ:DJI",
+                "CBOE:VIX",
+                "SSE:000001",
+                "HSI:HSI",
+                "AMEX:FXI",
+                "TVC:NI225",
+                "KRX:KOSPI",
+                "TVC:SX5E",
+                "XETR:DAX",
+                "FTSE:UKX",
+                "TVC:STI",
+                "OANDA:XAUUSD",
+                "TVC:DXY",
+                "TVC:US10Y",
+                "TVC:US02Y",
+                "NYMEX:CL1!",
+            ),
+        )
+        self.assertEqual(
+            macro.GLOBAL_MARKET_ALIASES,
+            {
+                "TVC:VIX": "CBOE:VIX",
+                "TVC:UKX": "FTSE:UKX",
+                "SGX:STI": "TVC:STI",
+                "TVC:GOLD": "OANDA:XAUUSD",
+                "TVC:USOIL": "NYMEX:CL1!",
+            },
+        )
+        self.assertEqual(macro.GLOBAL_MARKET_SPECS["TVC:STI"]["region_fa"], "سنگاپور")
+        self.assertEqual(
+            macro.GLOBAL_MARKET_SPECS["OANDA:XAUUSD"]["group"], "OUNCE_CROSS_ASSETS"
+        )
+        self.assertEqual(macro.GLOBAL_MARKET_SPECS["CBOE:VIX"]["kind"], "VOLATILITY")
+
+    def test_all_eighteen_symbols_normalize_from_scanner_rows(self) -> None:
+        quotes = macro.normalize_global_market_quotes(GLOBAL_SCANNER_ROWS)
+        self.assertEqual(len(quotes), 18)
+        self.assertEqual(
+            [quote["symbol"] for quote in quotes], list(macro.GLOBAL_MARKET_SYMBOLS)
+        )
+        for quote in quotes:
+            spec = macro.GLOBAL_MARKET_SPECS[quote["symbol"]]
+            with self.subTest(symbol=quote["symbol"]):
+                self.assertEqual(quote["group"], spec["group"])
+                self.assertEqual(quote["kind"], spec["kind"])
+                self.assertEqual(quote["name_fa"], spec["name_fa"])
+                self.assertEqual(quote["short_fa"], spec["short_fa"])
+                self.assertEqual(quote["region_fa"], spec["region_fa"])
+                self.assertIsInstance(quote["price"], float)
+                self.assertIsInstance(quote["change_pct_1d"], float)
+                self.assertIn(
+                    quote["gold_signal"],
+                    {"BULLISH_GOLD", "BEARISH_GOLD", "NEUTRAL"},
+                )
+                self.assertEqual(
+                    quote["signal_label_fa"],
+                    macro.GOLD_SIGNAL_LABELS_FA[quote["gold_signal"]],
+                )
+                self.assertTrue(quote["gold_transmission_fa"])
+                self.assertIn(quote["direction"], {"UP", "DOWN", "FLAT"})
+
+
+    def test_persian_price_and_change_text_use_smart_decimals(self) -> None:
+        by_symbol = {
+            quote["symbol"]: quote
+            for quote in macro.normalize_global_market_quotes(GLOBAL_SCANNER_ROWS)
+        }
+        self.assertEqual(by_symbol["SP:SPX"]["price_text"], "۶,۸۴۹")
+        self.assertEqual(by_symbol["SP:SPX"]["change_pct_text"], "+۱.۱۰%")
+        self.assertEqual(by_symbol["OANDA:XAUUSD"]["price_text"], "۴,۰۵۷.۰۰")
+        self.assertEqual(by_symbol["TVC:DXY"]["price_text"], "۹۹.۴۵")
+        self.assertEqual(by_symbol["TVC:US10Y"]["price_text"], "۴.۲۵۰%")
+        self.assertEqual(by_symbol["TVC:US02Y"]["price_text"], "۳.۷۸۰%")
+        self.assertEqual(by_symbol["CBOE:VIX"]["price_text"], "۲۱.۴۰")
+        self.assertEqual(by_symbol["SSE:000001"]["change_pct_text"], "-۱.۲۰%")
+        self.assertEqual(by_symbol["TVC:NI225"]["perf_week_text"], "-۳.۴۰%")
+        self.assertEqual(by_symbol["SP:SPX"]["perf_month_text"], "+۲.۴۰%")
+
+    def test_alias_rows_map_onto_the_canonical_ticker(self) -> None:
+        alias_rows = [
+            _scanner_row("TVC:VIX", 18.2, -1.5),
+            _scanner_row("TVC:UKX", 9720.0, -0.42),
+            _scanner_row("SGX:STI", 4210.5, -0.30),
+            _scanner_row("TVC:GOLD", 4057.0, 0.35),
+            _scanner_row("TVC:USOIL", 62.4, 1.80),
+        ]
+        quotes = macro.normalize_global_market_quotes(alias_rows)
+        self.assertEqual(
+            [quote["symbol"] for quote in quotes],
+            ["CBOE:VIX", "FTSE:UKX", "TVC:STI", "OANDA:XAUUSD", "NYMEX:CL1!"],
+        )
+        self.assertEqual(macro.resolve_global_market_symbol("tvc:gold"), "OANDA:XAUUSD")
+        self.assertIsNone(macro.resolve_global_market_symbol("BINANCE:BTCUSDT"))
+        self.assertIsNone(macro.resolve_global_market_symbol(None))
+
+    def test_cached_normalized_quotes_round_trip_unchanged(self) -> None:
+        first = macro.normalize_global_market_quotes(GLOBAL_SCANNER_ROWS)
+        second = macro.normalize_global_market_quotes(first)
+        self.assertEqual(first, second)
+
+    def test_empty_feed_keeps_the_board_shape_and_reports_no_data(self) -> None:
+        board = macro.build_global_markets_intelligence([])
+        self.assertEqual(board["status"], "NO_DATA")
+        self.assertEqual(board["quote_count"], 0)
+        self.assertEqual(
+            [group["code"] for group in board["groups"]],
+            [group["code"] for group in macro.GLOBAL_MARKET_GROUPS],
+        )
+        self.assertTrue(all(group["regional_summary_fa"] for group in board["groups"]))
+        self.assertEqual(board["regime"]["regime_code"], "BALANCED_CONSOLIDATION")
+        self.assertIn("دسترس نیست", board["regime"]["executive_summary_fa"])
+
+
+class GlobalMarketRegimeTests(unittest.TestCase):
+    """Cross-asset transmissions must carry the correct economic sign."""
+
+    def test_transmission_polarity_for_every_asset_class(self) -> None:
+        cases = (
+            ("VOLATILITY", 22.4, 1.0, "BULLISH_GOLD"),
+            ("VOLATILITY", 12.0, -5.0, "BEARISH_GOLD"),
+            ("DOLLAR", 99.5, 0.5, "BEARISH_GOLD"),
+            ("DOLLAR", 98.2, -0.4, "BULLISH_GOLD"),
+            ("YIELD", 4.25, 0.6, "BEARISH_GOLD"),
+            ("YIELD", 4.10, -0.7, "BULLISH_GOLD"),
+            ("US_EQUITY", 6849.0, 1.1, "BEARISH_GOLD"),
+            ("US_EQUITY", 6700.0, -1.2, "BULLISH_GOLD"),
+            ("CHINA_EQUITY", 3830.0, -1.2, "BULLISH_GOLD"),
+            ("CHINA_EQUITY", 3900.0, 1.5, "BULLISH_GOLD"),
+            ("GLOBAL_EQUITY", 50210.0, -2.7, "BULLISH_GOLD"),
+            ("GLOBAL_EQUITY", 51000.0, 1.4, "BEARISH_GOLD"),
+            ("OIL", 62.4, 1.8, "BULLISH_GOLD"),
+            ("OIL", 61.0, -1.9, "BEARISH_GOLD"),
+            ("GOLD", 4057.0, 0.3, "BULLISH_GOLD"),
+            ("GOLD", 4057.0, -0.4, "BEARISH_GOLD"),
+            ("GOLD", 4057.0, 0.0, "NEUTRAL"),
+        )
+        for kind, price, change, expected in cases:
+            with self.subTest(kind=kind, change=change):
+                result = macro.global_market_gold_transmission(kind, price, change)
+                self.assertEqual(result["gold_signal"], expected)
+                self.assertEqual(
+                    result["signal_label_fa"],
+                    macro.GOLD_SIGNAL_LABELS_FA[expected],
+                )
+                self.assertTrue(result["gold_transmission_fa"])
+
+    def test_board_signals_and_regime_match_the_fixture(self) -> None:
+        board = macro.build_global_markets_intelligence(
+            GLOBAL_SCANNER_ROWS, xau_usd=XAU_USD, melted_toman=MELTED_TOMAN
+        )
+        self.assertEqual(board["status"], "OK")
+        self.assertEqual(board["quote_count"], 18)
+        self.assertEqual(
+            [(group["code"], group["item_count"]) for group in board["groups"]],
+            [
+                ("US_EQUITIES", 4),
+                ("CHINA_EQUITIES", 3),
+                ("GLOBAL_EQUITIES", 6),
+                ("OUNCE_CROSS_ASSETS", 5),
+            ],
+        )
+        signals = {
+            quote["symbol"]: quote["gold_signal"] for quote in board["quotes"]
+        }
+        self.assertEqual(signals["CBOE:VIX"], "BULLISH_GOLD")
+        self.assertEqual(signals["TVC:DXY"], "BEARISH_GOLD")
+        self.assertEqual(signals["SSE:000001"], "BULLISH_GOLD")
+        self.assertEqual(signals["TVC:NI225"], "BULLISH_GOLD")
+        self.assertEqual(signals["SP:SPX"], "BEARISH_GOLD")
+        self.assertEqual(signals["TVC:US10Y"], "BEARISH_GOLD")
+        self.assertEqual(signals["NYMEX:CL1!"], "BULLISH_GOLD")
+
+        regime = board["regime"]
+        self.assertEqual(regime["regime_code"], "SAFE_HAVEN_RISK_OFF")
+        self.assertEqual(
+            regime["regime_label_fa"],
+            macro.GLOBAL_REGIME_LABELS_FA["SAFE_HAVEN_RISK_OFF"],
+        )
+        self.assertEqual(regime["bullish_gold_count"], 8)
+        self.assertEqual(regime["bearish_gold_count"], 4)
+        self.assertEqual(regime["vix_price"], 21.4)
+        self.assertEqual(regime["dxy_price"], 99.45)
+        self.assertEqual(regime["dxy_change_pct"], 0.5)
+        self.assertEqual(regime["us10y_price"], 4.25)
+        self.assertEqual(regime["xau_price"], 4057.0)
+        self.assertEqual(regime["xau_change_pct"], 0.35)
+        self.assertEqual(regime["us_avg_change_pct"], 1.02)
+        self.assertEqual(regime["china_avg_change_pct"], -1.07)
+        self.assertEqual(regime["global_avg_change_pct"], -1.11)
+
+    def test_executive_summary_synthesizes_the_ounce_and_melted_gold(self) -> None:
+        board = macro.build_global_markets_intelligence(
+            GLOBAL_SCANNER_ROWS, xau_usd=XAU_USD, melted_toman=MELTED_TOMAN
+        )
+        summary = board["regime"]["executive_summary_fa"]
+        for fragment in (
+            "سهام آمریکا",
+            "۲۱.۴۰",
+            "بورس‌های آسیا و اروپا",
+            "بازده ۱۰ساله آمریکا",
+            "۴,۰۵۷.۰۰",
+            "۵۰,۱۰۵,۰۰۰",
+            "آبشده",
+            "اونس",
+            macro.GLOBAL_REGIME_LABELS_FA["SAFE_HAVEN_RISK_OFF"],
+        ):
+            self.assertIn(fragment, summary)
+        self.assertEqual(summary.count(". "), 1)
+        self.assertTrue(summary.endswith("."))
+
+    def test_regime_switches_with_dollar_yield_pressure(self) -> None:
+        calm_rows = [
+            _scanner_row("SP:SPX", 6849.25, 0.20),
+            _scanner_row("TVC:DXY", 99.45, 0.65),
+            _scanner_row("TVC:US10Y", 4.250, 0.10),
+        ]
+        regime = macro.build_global_markets_intelligence(calm_rows)["regime"]
+        self.assertEqual(regime["regime_code"], "DOLLAR_YIELD_PRESSURE")
+
+        risk_on_rows = [
+            _scanner_row("SP:SPX", 6849.25, 1.10),
+            _scanner_row("TVC:DXY", 99.45, -0.05),
+        ]
+        regime = macro.build_global_markets_intelligence(risk_on_rows)["regime"]
+        self.assertEqual(regime["regime_code"], "US_EQUITY_RISK_ON")
+
+        china_rows = [
+            _scanner_row("SSE:000001", 3830.4, -1.20),
+            _scanner_row("SP:SPX", 6849.25, 0.10),
+        ]
+        regime = macro.build_global_markets_intelligence(china_rows)["regime"]
+        self.assertEqual(regime["regime_code"], "CHINA_ASIA_DEFENSIVE_BID")
+
+
+class EquityNewsClassificationTests(unittest.TestCase):
+    """Stock headlines get their own Persian category and causal analysis."""
+
+    def test_us_stock_headlines_classify_with_causal_analysis(self) -> None:
+        cases = (
+            ("Wall Street plunges as VIX spikes above 22", "SUPPORTIVE"),
+            ("Nasdaq jumps to record high on AI optimism", "DAMPENING"),
+            ("S&P 500 falls 1.4% as growth fears build", "SUPPORTIVE"),
+            ("ریزش بورس آمریکا؛ وال‌استریت منفی شد", "SUPPORTIVE"),
+        )
+        for headline, expected_impact in cases:
+            with self.subTest(headline=headline):
+                fields = macro.classify_news_item(headline)
+                self.assertEqual(fields["topic_fa"], "بورس آمریکا و وال‌استریت")
+                self.assertEqual(fields["category_code"], "US_STOCKS")
+                self.assertEqual(fields["category_label_fa"], "بورس آمریکا")
+                self.assertEqual(fields["impact_code"], expected_impact)
+                self.assertEqual(
+                    fields["impact_fa"],
+                    macro.NEWS_IMPACT_LABELS_FA[expected_impact],
+                )
+                self.assertTrue(fields["analysis_fa"].endswith("."))
+                self.assertIn("اونس", fields["analysis_fa"])
+
+    def test_china_headlines_classify_and_treat_stimulus_as_supportive(self) -> None:
+        cases = (
+            ("China stocks slide as Shanghai and Hang Seng fall", "SUPPORTIVE"),
+            ("PBOC stimulus lifts Chinese shares", "SUPPORTIVE"),
+            ("Nikkei slides as Asian stocks slump", "SUPPORTIVE"),
+            ("بورس چین و شانگهای در انتظار محرک اقتصادی چین", "SUPPORTIVE"),
+        )
+        for headline, expected_impact in cases:
+            with self.subTest(headline=headline):
+                fields = macro.classify_news_item(headline)
+                self.assertEqual(fields["topic_fa"], "بورس چین و شرق آسیا")
+                self.assertEqual(fields["category_code"], "CN_ASIA_STOCKS")
+                self.assertEqual(fields["category_label_fa"], "بورس چین و آسیا")
+                self.assertEqual(fields["impact_code"], expected_impact)
+                self.assertTrue(fields["analysis_fa"].endswith("."))
+
+    def test_europe_headlines_classify_into_their_own_category(self) -> None:
+        cases = (
+            ("DAX and FTSE slip as European stocks drop", "SUPPORTIVE"),
+            ("Euro Stoxx 50 rallies on earnings beat", "DAMPENING"),
+            ("Global stocks climb to a record close", "DAMPENING"),
+            ("بورس اروپا و بورس لندن سبز ماند", "VOLATILE"),
+        )
+        for headline, expected_impact in cases:
+            with self.subTest(headline=headline):
+                fields = macro.classify_news_item(headline)
+                self.assertEqual(fields["topic_fa"], "بورس‌های اروپا و جهان")
+                self.assertEqual(fields["category_code"], "EU_GLOBAL_STOCKS")
+                self.assertEqual(fields["category_label_fa"], "بورس اروپا و جهان")
+                self.assertEqual(fields["impact_code"], expected_impact)
+                self.assertTrue(fields["analysis_fa"].endswith("."))
+
+
+    def test_existing_topics_keep_their_category_and_reference_assertions(self) -> None:
+        items = macro.parse_news_feed(RSS_SAMPLE, source="Google News", now=NOW)
+        auction, gold = items
+        self.assertEqual(auction["topic_fa"], "حراج طلا و سکه ایران")
+        self.assertEqual(auction["impact_code"], "DAMPENING")
+        self.assertEqual(auction["category_code"], "IRAN_MARKET")
+        self.assertEqual(auction["category_label_fa"], "طلا و ارز ایران")
+        self.assertEqual(gold["topic_fa"], "اونس جهانی و بانک‌های مرکزی")
+        self.assertEqual(gold["impact_code"], "SUPPORTIVE")
+        self.assertEqual(gold["category_code"], "OUNCE_MACRO")
+        self.assertEqual(gold["category_label_fa"], "اونس و اقتصاد کلان")
+        for item in items:
+            self.assertTrue(item["analysis_fa"])
+
+        digest = macro.build_news_digest(items, limit=8)
+        self.assertEqual(len(digest), 2)
+        self.assertEqual(digest[0]["title"], gold["title"])
+
+    def test_digest_keeps_every_category_before_recency_fill(self) -> None:
+        items = [
+            {
+                "title": "حراج سکه بانک مرکزی فردا برگزار می‌شود",
+                "published_epoch": 900,
+            },
+            {"title": "حراج شمش طلا با تقاضای بالا", "published_epoch": 890},
+            {"title": "عرضه ارز بانک مرکزی در بازار آزاد", "published_epoch": 880},
+            {"title": "دلار هرات و نرخ ارز امروز", "published_epoch": 870},
+            {"title": "Wall Street rallies as Nasdaq jumps", "published_epoch": 600},
+            {"title": "Shanghai and Hang Seng slide", "published_epoch": 500},
+            {"title": "DAX and FTSE edge lower", "published_epoch": 400},
+            {"title": "Gold hits record high as Fed cuts rates", "published_epoch": 300},
+            {"title": "US sanctions widen geopolitical tension", "published_epoch": 200},
+        ]
+        digest = macro.build_news_digest(items, limit=12)
+        self.assertEqual(len(digest), 9)
+        self.assertEqual(
+            {item["category_code"] for item in digest},
+            {
+                "IRAN_MARKET",
+                "US_STOCKS",
+                "CN_ASIA_STOCKS",
+                "EU_GLOBAL_STOCKS",
+                "OUNCE_MACRO",
+                "GEOPOLITICS",
+            },
+        )
+        self.assertEqual(
+            [
+                item["category_code"]
+                for item in macro.build_news_digest(items, limit=3)
+            ],
+            ["IRAN_MARKET", "US_STOCKS", "CN_ASIA_STOCKS"],
+        )
+        self.assertEqual(len(macro.build_news_digest(items, limit=3)), 3)
+
+    def test_macro_document_exposes_news_categories_and_topics(self) -> None:
+        document = _macro_document()
+        categories = document["news"]["categories"]
+        self.assertEqual(
+            [category["code"] for category in categories],
+            list(macro.NEWS_CATEGORY_ORDER),
+        )
+        self.assertEqual(categories[0]["label_fa"], "طلا و ارز ایران")
+        self.assertIn("بورس آمریکا و وال‌استریت", document["news"]["topics_fa"])
+        self.assertIn("حراج طلا و سکه ایران", document["news"]["topics_fa"])
+        self.assertEqual(len(document["news"]["topics_fa"]), 8)
+
+
+class GlobalMarketRefreshTests(_WorkspaceTempDir):
+    """Scanner wiring, offline safety, and cached board preservation."""
+
+    def _refresh(self, output: Path, fetch_text) -> dict:
+        return refresh_script.refresh(
+            output_path=output,
+            gold_sidecar_path=None,
+            custom_iran_events=None,
+            now=NOW,
+            fetch_text=fetch_text,
+        )
+
+    def test_scanner_post_uses_every_canonical_ticker_and_column(self) -> None:
+        captured: dict[str, object] = {}
+
+        def fake_post(url, payload, timeout):
+            captured["url"] = url
+            captured["payload"] = payload
+            captured["timeout"] = timeout
+            return _scanner_payload()
+
+        rows = refresh_script.fetch_tradingview_global_markets(
+            timeout=4.5, post_json=fake_post
+        )
+        self.assertEqual(
+            captured["url"], "https://scanner.tradingview.com/global/scan"
+        )
+        payload = captured["payload"]
+        self.assertEqual(
+            payload["symbols"]["tickers"], list(macro.GLOBAL_MARKET_SYMBOLS)
+        )
+        self.assertEqual(
+            payload["columns"],
+            [
+                "name",
+                "description",
+                "close",
+                "change",
+                "change_abs",
+                "Perf.W",
+                "Perf.1M",
+                "high",
+                "low",
+            ],
+        )
+        self.assertEqual(captured["timeout"], 4.5)
+        self.assertEqual(len(rows), 18)
+        self.assertEqual(rows[0]["s"], "SP:SPX")
+
+    def test_post_http_json_builds_a_tradingview_json_post(self) -> None:
+        response = mock.MagicMock()
+        response.read.return_value = b'{"data": []}'
+        response.headers.get_content_charset.return_value = "utf-8"
+        context = mock.MagicMock()
+        context.__enter__.return_value = response
+        with mock.patch.object(
+            refresh_script.urllib.request, "urlopen", return_value=context
+        ) as urlopen:
+            body = refresh_script.post_http_json(
+                "https://scanner.tradingview.com/global/scan",
+                {"columns": ["close"]},
+                3.0,
+            )
+        self.assertEqual(json.loads(body), {"data": []})
+        request = urlopen.call_args[0][0]
+        self.assertEqual(request.get_method(), "POST")
+        self.assertEqual(
+            json.loads(request.data.decode("utf-8")), {"columns": ["close"]}
+        )
+        self.assertEqual(request.get_header("Content-type"), "application/json")
+        self.assertEqual(request.get_header("Origin"), "https://www.tradingview.com")
+        self.assertEqual(request.get_header("Referer"), "https://www.tradingview.com/")
+        self.assertEqual(urlopen.call_args.kwargs["timeout"], 3.0)
+
+
+    def test_news_queries_cover_the_equity_feeds_and_run_in_parallel(self) -> None:
+        self.assertEqual(
+            refresh_script.EQUITY_NEWS_QUERIES_EN,
+            (
+                "Wall Street S&P 500 Nasdaq VIX stock market",
+                "China stock market Shanghai Hang Seng PBOC stimulus",
+                "European stocks DAX FTSE Nikkei KOSPI Asian markets",
+            ),
+        )
+        self.assertEqual(
+            refresh_script.EQUITY_NEWS_QUERIES_FA,
+            (
+                "بورس آمریکا وال استریت نزدک فدرال رزرو",
+                "بورس چین شانگهای هنگ کنگ بورس آسیا اروپا",
+            ),
+        )
+        requested: list[str] = []
+
+        def slow_fetch(url: str, timeout: float) -> str:
+            requested.append(url)
+            time.sleep(0.25)
+            return RSS_SAMPLE
+
+        started = time.monotonic()
+        items, warnings = refresh_script.fetch_news_items(
+            NOW, timeout=1.0, fetch_text=slow_fetch
+        )
+        elapsed = time.monotonic() - started
+        self.assertEqual(len(requested), 11)
+        self.assertEqual(warnings, [])
+        self.assertTrue(items)
+        self.assertLess(elapsed, 2.5)
+
+    def test_refresh_populates_global_markets_without_touching_the_network(self) -> None:
+        output = self._root / "snap" / macro.MACRO_SIDECAR_FILENAME
+        with mock.patch.object(
+            refresh_script.urllib.request,
+            "urlopen",
+            side_effect=AssertionError("real network call"),
+        ) as urlopen, mock.patch.object(
+            refresh_script,
+            "post_http_json",
+            side_effect=AssertionError("real network call"),
+        ) as post_json:
+            document = self._refresh(output, _ok_fetch)
+        self.assertEqual(urlopen.call_count, 0)
+        self.assertEqual(post_json.call_count, 0)
+
+        board = document["global_markets"]
+        self.assertEqual(board["status"], "OK")
+        self.assertEqual(board["quote_count"], 18)
+        self.assertEqual(document["sources"]["global_markets"], "ok")
+        self.assertEqual(
+            [quote["symbol"] for quote in board["quotes"]],
+            list(macro.GLOBAL_MARKET_SYMBOLS),
+        )
+        self.assertEqual(board["regime"]["regime_code"], "SAFE_HAVEN_RISK_OFF")
+        self.assertIn("آبشده", board["regime"]["executive_summary_fa"])
+        self.assertEqual(document["status"], "OK")
+
+        payload = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(payload["global_markets"]["quote_count"], 18)
+
+    def test_offline_outage_preserves_cached_global_market_quotes(self) -> None:
+        output = self._root / "snap" / macro.MACRO_SIDECAR_FILENAME
+        first = self._refresh(output, _ok_fetch)
+        online_symbols = [
+            quote["symbol"] for quote in first["global_markets"]["quotes"]
+        ]
+
+        with mock.patch.object(
+            refresh_script.urllib.request,
+            "urlopen",
+            side_effect=AssertionError("real network call"),
+        ):
+            cached = self._refresh(output, _offline_fetch)
+
+        self.assertEqual(cached["sources"]["global_markets"], "cached")
+        self.assertTrue(cached["sources"]["cache_used"])
+        self.assertEqual(
+            [quote["symbol"] for quote in cached["global_markets"]["quotes"]],
+            online_symbols,
+        )
+        self.assertEqual(cached["global_markets"]["status"], "OK")
+        self.assertEqual(
+            cached["global_markets"]["regime"]["regime_code"],
+            first["global_markets"]["regime"]["regime_code"],
+        )
+        self.assertEqual(
+            cached["global_markets"]["quotes"][0]["price_text"],
+            first["global_markets"]["quotes"][0]["price_text"],
+        )
+        self.assertIn("بازارهای جهانی", str(cached["fetch_warning"]))
+        self.assertEqual(output.stat().st_mode & 0o777, 0o644)
+
+    def test_scanner_outage_without_cache_reports_no_data(self) -> None:
+        output = self._root / "snap" / macro.MACRO_SIDECAR_FILENAME
+        document = self._refresh(output, _offline_fetch)
+        self.assertEqual(document["sources"]["global_markets"], "error")
+        self.assertEqual(document["global_markets"]["status"], "NO_DATA")
+        self.assertEqual(document["global_markets"]["quotes"], [])
+
+    def test_injected_post_json_is_used_instead_of_the_stub_fetch(self) -> None:
+        output = self._root / "snap" / macro.MACRO_SIDECAR_FILENAME
+        calls: list[str] = []
+
+        def fake_post(url, payload, timeout):
+            calls.append(url)
+            return _scanner_payload()
+
+        document = refresh_script.refresh(
+            output_path=output,
+            gold_sidecar_path=None,
+            custom_iran_events=None,
+            now=NOW,
+            fetch_text=_ok_fetch,
+            post_json=fake_post,
+        )
+        self.assertEqual(calls, ["https://scanner.tradingview.com/global/scan"])
+        self.assertEqual(document["global_markets"]["quote_count"], 18)
+        self.assertEqual(document["sources"]["global_markets"], "ok")
 

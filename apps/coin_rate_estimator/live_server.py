@@ -4538,7 +4538,7 @@ def _render_macro_calendar(calendar: object) -> str:
         importance = str(event.get("importance") or "LOW").upper()
         effect = str(event.get("effect_fa") or "—")
         body.append(
-            "<tr>"
+            f"<tr data-cal-country=\"{_macro_text(event.get('country'), '')}\">"
             f"<td class='macro-ltr'>{_macro_text(event.get('fa_datetime'))}</td>"
             f"<td>{_macro_text(event.get('region_label_fa'))}</td>"
             f"<td>{_macro_text(event.get('title_fa'))}</td>"
@@ -4560,18 +4560,27 @@ def _render_macro_calendar(calendar: object) -> str:
         if coverage
         else ""
     )
+    region_pills = _render_intel_pills(
+        MACRO_CALENDAR_FILTERS_FA,
+        attribute="data-cal-filter",
+        active="ALL",
+        label="فیلتر منطقه‌ای تقویم اقتصادی",
+    )
     return (
-        "<div class='macro-section'>"
+        "<div class='macro-section' data-intel-zone=\"news-calendar\">"
         "<div class='macro-section-head'>"
         "<h3>تقویم رویدادهای مهم اقتصادی جهان و ایران "
         "(آمریکا · اروپا · چین · ژاپن · بریتانیا · سنگاپور · ایران)</h3>"
         f"{coverage_html}"
         "</div>"
+        f"{region_pills}"
         "<div class='table-wrap'><table class='macro-calendar-table'>"
         "<thead><tr><th>زمان (تهران)</th><th>منطقه</th><th>رویداد</th><th>اهمیت</th>"
         "<th>قبلی</th><th>پیش‌بینی</th><th>اعلام‌شده</th><th>اثر بر طلا / آبشده</th>"
         "</tr></thead>"
         f"<tbody>{''.join(body)}</tbody></table></div>"
+        "<p class='missing macro-filter-empty' data-cal-empty hidden>"
+        "رویدادی برای این منطقه در بازه فعلی ثبت نشده است.</p>"
         "</div>"
     )
 
@@ -4584,7 +4593,7 @@ def _render_macro_news(news: object) -> str:
     if not isinstance(items, list) or not items:
         return ""
     cards: list[str] = []
-    for item in items[:8]:
+    for item in items[:16]:
         item = _macro_mapping(item)
         if not item:
             continue
@@ -4592,8 +4601,16 @@ def _render_macro_news(news: object) -> str:
         impact_label = str(
             item.get("impact_fa") or MACRO_NEWS_IMPACT_LABELS_FA.get(impact, "")
         )
+        category = str(item.get("category_code") or "GEOPOLITICS").upper()
+        analysis = str(item.get("analysis_fa") or "").strip()
+        analysis_html = (
+            "<div class='macro-news-analysis'>"
+            f"تحلیل اثر: {_macro_text(analysis, '')}</div>"
+            if analysis
+            else ""
+        )
         cards.append(
-            "<article class='macro-news-card'>"
+            f"<article class='macro-news-card' data-news-category=\"{html.escape(category)}\">"
             "<div class='macro-news-meta'>"
             f"<span class='macro-topic-chip'>{_macro_text(item.get('topic_fa'))}</span>"
             f"<span class='macro-impact-badge macro-impact-"
@@ -4601,6 +4618,7 @@ def _render_macro_news(news: object) -> str:
             "</span>"
             "</div>"
             f"<p>{_macro_text(item.get('title'))}</p>"
+            f"{analysis_html}"
             "<small>"
             f"{_macro_text(item.get('source'))} · {_macro_text(item.get('published_fa'))}"
             "</small>"
@@ -4608,13 +4626,22 @@ def _render_macro_news(news: object) -> str:
         )
     if not cards:
         return ""
+    category_pills = _render_intel_pills(
+        MACRO_NEWS_FILTERS_FA,
+        attribute="data-news-filter",
+        active="ALL",
+        label="فیلتر دسته‌بندی اخبار تحلیلی",
+    )
     return (
-        "<div class='macro-section'>"
+        "<div class='macro-section' data-intel-zone=\"news-calendar\">"
         "<div class='macro-section-head'>"
         "<h3>رصد زنده اخبار سیاسی و اقتصادی مؤثر بر طلا و ارز (جهان و ایران)</h3>"
-        "<small>۸ خبر برتر از منابع فارسی و بین‌المللی</small>"
+        "<small>منتخب متوازن اخبار بورس‌های آمریکا، چین، جهان، اونس و ایران</small>"
         "</div>"
+        f"{category_pills}"
         f"<div class='macro-news-grid'>{''.join(cards)}</div>"
+        "<p class='missing macro-filter-empty' data-news-empty hidden>"
+        "خبری در این دسته‌بندی در چرخه فعلی ثبت نشده است.</p>"
         "</div>"
     )
 
@@ -4640,7 +4667,7 @@ def render_macro_event_intelligence_panel(macro_intel: object) -> str:
         f"<span class='macro-warning'>{html.escape(warning)}</span>" if warning else ""
     )
     spotlight_section = (
-        "<div class='macro-section'>"
+        "<div class='macro-section' data-intel-zone=\"spotlight\">"
         "<div class='macro-section-head'>"
         "<h3>تحلیل ویژه رویدادهای حساس پیشِ‌رو "
         "(دوگانه سنوات گذشته + شواهد پیش‌نگر)</h3>"
@@ -4651,8 +4678,16 @@ def render_macro_event_intelligence_panel(macro_intel: object) -> str:
         if spotlight_html
         else ""
     )
+    hub_html = (
+        "<div class='macro-intel-hub'>"
+        f"{calendar_html}"
+        f"{news_html}"
+        "</div>"
+        if (calendar_html or news_html)
+        else ""
+    )
     return f"""
-      <section class="surface-panel macro-intel-panel" aria-label="هوش رویدادهای کلان">
+      <section class="surface-panel macro-intel-panel" aria-label="هوش رویدادهای کلان" data-intel-zone-scope>
         <div class="section-head">
           <div>
             <span class="section-kicker">رادار رویدادهای کلان</span>
@@ -4665,10 +4700,424 @@ def render_macro_event_intelligence_panel(macro_intel: object) -> str:
           </div>
         </div>
         {spotlight_section}
-        {calendar_html}
-        {news_html}
+        {hub_html}
       </section>
     """
+
+
+# ---------------------------------------------------------------------------
+# Stage 4B: unified workspace tab (melted gold, ounce, global equities, macro)
+# ---------------------------------------------------------------------------
+
+COINS_WORKSPACE_TITLE_FA = "تخمین لحظه‌ای سکه و بازار همکار"
+COINS_WORKSPACE_META_FA = "نرخ نقدی و فردایی مسکوکات + جریان زنده گروه‌ها"
+GOLD_WORKSPACE_TITLE_FA = "اتاق فرمان پیش‌بینی آب‌شده، اونس جهانی و بورس‌های دنیا"
+GOLD_WORKSPACE_META_FA = (
+    "پیش‌بینی چندافقی آب‌شده، اونس، بورس‌های جهان و رادار رویدادهای کلان"
+)
+
+INTEL_ZONE_FILTERS_FA: tuple[tuple[str, str], ...] = (
+    ("all", "همه بخش‌ها (نمای یکپارچه)"),
+    ("forecast", "پیش‌بینی آب‌شده و زیربازارها"),
+    ("markets", "اونس و بورس‌های جهان (آمریکا · چین · اروپا · آسیا)"),
+    ("spotlight", "تحلیل دوگانه رویدادهای حساس"),
+    ("news-calendar", "اخبار تحلیلی بورس/طلا و تقویم اقتصادی"),
+)
+
+MACRO_NEWS_FILTERS_FA: tuple[tuple[str, str], ...] = (
+    ("ALL", "همه اخبار"),
+    ("US_STOCKS", "بورس آمریکا"),
+    ("CN_ASIA_STOCKS", "بورس چین و آسیا"),
+    ("EU_GLOBAL_STOCKS", "بورس اروپا و جهان"),
+    ("OUNCE_MACRO", "اونس و اقتصاد کلان"),
+    ("IRAN_MARKET", "طلا و ارز ایران"),
+    ("GEOPOLITICS", "سیاسی و ژئوپلیتیک"),
+)
+
+MACRO_CALENDAR_FILTERS_FA: tuple[tuple[str, str], ...] = (
+    ("ALL", "همه مناطق"),
+    ("US", "آمریکا"),
+    ("CN", "چین"),
+    ("EU_GB", "اروپا و بریتانیا"),
+    ("ASIA", "ژاپن و سنگاپور"),
+    ("IR", "ایران"),
+)
+
+#: ``gold_signal`` -> ``(tone class, Persian short label)`` for the causal cell.
+GLOBAL_TRANSMISSION_LABELS_FA: dict[str, tuple[str, str]] = {
+    "BULLISH_GOLD": ("up", "حامی اونس"),
+    "BEARISH_GOLD": ("down", "فشار بر اونس"),
+    "NEUTRAL": ("flat", "خنثی"),
+}
+
+
+def _macro_pct_text(value: object) -> str:
+    """Signed Persian percent (``+۱.۲۰%``) or the canonical no-data token."""
+
+    try:
+        numeric = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return NO_DATA_TOKEN
+    if not math.isfinite(numeric):
+        return NO_DATA_TOKEN
+    return _gold_intel_signed(numeric, decimals=2) + "%"
+
+
+def _intel_quote_map(macro_intel: object) -> dict[str, dict[str, Any]]:
+    """Flatten ``global_markets['quotes']`` into ``{symbol: quote}``."""
+
+    board = _macro_mapping(_macro_mapping(macro_intel).get("global_markets"))
+    quotes = board.get("quotes")
+    if not isinstance(quotes, list):
+        return {}
+    by_symbol: dict[str, dict[str, Any]] = {}
+    for quote in quotes:
+        if isinstance(quote, dict) and quote.get("symbol"):
+            by_symbol[str(quote["symbol"])] = quote
+    return by_symbol
+
+
+def _render_intel_pills(
+    filters: tuple[tuple[str, str], ...], *, attribute: str, active: str, label: str
+) -> str:
+    """One row of interactive filter pills (news categories, calendar regions)."""
+
+    buttons: list[str] = []
+    for code, text in filters:
+        is_active = code == active
+        buttons.append(
+            f"<button type='button' class='macro-filter-btn"
+            f"{' is-active' if is_active else ''}' role='tab'"
+            f" aria-selected=\"{'true' if is_active else 'false'}\""
+            f" {attribute}=\"{html.escape(code)}\">{html.escape(text)}</button>"
+        )
+    return (
+        f"<div class='macro-filter-bar' role='tablist' aria-label='{html.escape(label)}'>"
+        f"{''.join(buttons)}</div>"
+    )
+
+
+def _render_intel_zone_filter_bar() -> str:
+    """Sticky sub-view filter bar for the unified command center."""
+
+    buttons: list[str] = []
+    for code, text in INTEL_ZONE_FILTERS_FA:
+        is_active = code == "all"
+        buttons.append(
+            f"<button type='button' class='intel-zone-btn"
+            f"{' is-active' if is_active else ''}' role='tab'"
+            f" aria-selected=\"{'true' if is_active else 'false'}\""
+            f" data-intel-zone-btn=\"{html.escape(code)}\">"
+            f"{html.escape(text)}</button>"
+        )
+    return (
+        "<div class='intel-zone-bar' role='tablist'"
+        " aria-label='فیلتر بخش‌های اتاق فرمان'>"
+        f"{''.join(buttons)}</div>"
+    )
+
+
+def _render_intel_exec_strip(gold_intel: object, macro_intel: object) -> str:
+    """Five-card executive strip: fair value, horizons, ounce, equities, pulse."""
+
+    intel = _gold_intel_mapping(gold_intel)
+    fair = _gold_intel_mapping(intel.get("fair_value"))
+    pulse = _gold_intel_mapping(intel.get("syndicate_pulse"))
+    horizons = _gold_intel_mapping(intel.get("horizons"))
+    calibration = _gold_intel_mapping(intel.get("calibration"))
+    quotes = _intel_quote_map(macro_intel)
+    board = _macro_mapping(_macro_mapping(macro_intel).get("global_markets"))
+    regime = _macro_mapping(board.get("regime"))
+    spotlight = _macro_mapping(macro_intel).get("spotlight_events")
+    first_event = (
+        _macro_mapping(spotlight[0]) if isinstance(spotlight, list) and spotlight else {}
+    )
+
+    calibration_label = str(calibration.get("label_fa") or "").strip()
+    calibration_tone = (
+        "ok" if str(calibration.get("status") or "").upper() == "CALIBRATED" else "warn"
+    )
+    fair_card = (
+        "<article class='intel-exec-card intel-exec-gold'>"
+        "<span class='intel-exec-kicker'>ارزش منصفانه آب‌شده</span>"
+        f"<strong>{_gold_intel_toman(fair.get('nowcast_fair_price_toman'))}"
+        " <small>تومان</small></strong>"
+        "<small>اختلاف با مظنه کانال: "
+        f"{_gold_intel_toman(fair.get('mispricing_vs_nowcast_toman'))} تومان / "
+        f"{_gold_intel_bps(fair.get('mispricing_vs_nowcast_bps'))} bps</small>"
+        f"<em class='intel-exec-calibration intel-exec-{calibration_tone}'>"
+        f"کالیبراسیون آنلاین: {html.escape(calibration_label or 'در حال انباشت نمونه')}"
+        "</em>"
+        "</article>"
+    )
+
+    horizon_rows: list[str] = []
+    for key, label in (
+        ("15m", "۱۵دقیقه"),
+        ("2h", "۲ساعت"),
+        ("1d", "روزانه"),
+        ("7d", "هفتگی"),
+    ):
+        block = _gold_intel_mapping(horizons.get(key))
+        direction = str(block.get("direction") or "").upper()
+        tone = "up" if direction == "UP" else "down" if direction == "DOWN" else "flat"
+        horizon_rows.append(
+            "<span class='intel-exec-horizon'>"
+            f"<b>{html.escape(label)}</b>"
+            f"<i class='intel-exec-dir intel-exec-dir-{tone}'>"
+            f"{html.escape(GOLD_INTEL_DIRECTION_FA.get(direction, '—'))}</i>"
+            f"<em>{_gold_intel_toman(block.get('pred_target_price_toman'))}</em>"
+            "</span>"
+        )
+    horizons_card = (
+        "<article class='intel-exec-card'>"
+        "<span class='intel-exec-kicker'>چشم‌انداز ۴ افق آب‌شده</span>"
+        f"<div class='intel-exec-horizons'>{''.join(horizon_rows)}</div>"
+        "</article>"
+    )
+
+    xau = quotes.get("OANDA:XAUUSD") or {}
+    dxy = quotes.get("TVC:DXY") or {}
+    us10y = quotes.get("TVC:US10Y") or {}
+    xau_tone = {"UP": "chg-up", "DOWN": "chg-down"}.get(
+        str(xau.get("direction") or "").upper(), "chg-flat"
+    )
+    ounce_card = (
+        "<article class='intel-exec-card'>"
+        "<span class='intel-exec-kicker'>اونس جهانی و فشار دلار/اوراق</span>"
+        f"<strong class='intel-exec-ltr'>{_macro_text(xau.get('price_text'))}"
+        " <small>XAU/USD</small></strong>"
+        f"<small class='{xau_tone}'>تغییر روزانه: "
+        f"{_macro_text(xau.get('change_pct_text'))}</small>"
+        f"<em class='intel-exec-note'>DXY {_macro_text(dxy.get('price_text'))}"
+        f" · US10Y {_macro_text(us10y.get('price_text'))}</em>"
+        "</article>"
+    )
+
+    equity_rows = ""
+    for symbol, label in (
+        ("SP:SPX", "S&amp;P 500"),
+        ("SSE:000001", "Shanghai SSE"),
+        ("TVC:NI225", "Nikkei 225"),
+        ("CBOE:VIX", "VIX"),
+    ):
+        quote = quotes.get(symbol) or {}
+        equity_rows += (
+            f"<span class='intel-exec-horizon'><b>{label}</b>"
+            f"<i>{_macro_text(quote.get('change_pct_text'))}</i>"
+            f"<em>{_macro_text(quote.get('price_text'))}</em></span>"
+        )
+    equities_card = (
+        "<article class='intel-exec-card'>"
+        "<span class='intel-exec-kicker'>دماسنج بورس‌های جهان</span>"
+        f"<div class='intel-exec-horizons'>{equity_rows}</div>"
+        f"<em class='intel-exec-note'>"
+        f"{_macro_text(regime.get('regime_label_fa'))}</em>"
+        "</article>"
+    )
+
+    pulse_alert = html.escape(str(pulse.get("alert_level") or "CALM").lower())
+    pulse_label = html.escape(str(pulse.get("label_fa") or "جریان عادی بازار"))
+    pulse_card = (
+        "<article class='intel-exec-card'>"
+        "<span class='intel-exec-kicker'>پالس کانال و رویداد کلیدی</span>"
+        f"<em class='gold-pulse-badge gold-pulse-{pulse_alert}'>{pulse_label}</em>"
+        f"<strong class='intel-exec-event'>"
+        f"{_macro_text(first_event.get('title_fa'), 'رویداد حساسی در صف نیست')}"
+        "</strong>"
+        f"<small>زمان تهران: "
+        f"{_macro_text(first_event.get('fa_datetime'))}</small>"
+        "</article>"
+    )
+
+    return (
+        "<div class='intel-exec-strip' aria-label='نوار خلاصه یکپارچه فرماندهی'>"
+        f"{fair_card}{horizons_card}{ounce_card}{equities_card}{pulse_card}"
+        "</div>"
+    )
+
+
+def _render_global_market_rows(items: object) -> str:
+    """Compact per-group rows: index, price, daily/weekly change, gold effect."""
+
+    if not isinstance(items, list):
+        return ""
+    rows: list[str] = []
+    for raw in items:
+        quote = _macro_mapping(raw)
+        if not quote:
+            continue
+        gold_signal = str(quote.get("gold_signal") or "NEUTRAL").upper()
+        tone, label = GLOBAL_TRANSMISSION_LABELS_FA.get(gold_signal, ("flat", "خنثی"))
+        direction = str(quote.get("direction") or "FLAT").upper()
+        change_tone = {"UP": "chg-up", "DOWN": "chg-down"}.get(direction, "chg-flat")
+        rows.append(
+            "<tr>"
+            "<td>"
+            f"<b>{_macro_text(quote.get('name_fa'))}</b>"
+            f"<em class='global-short'>"
+            f"{_macro_text(quote.get('short_fa'), '')}</em>"
+            f"<small class='global-region'>"
+            f"{_macro_text(quote.get('region_fa'), '')}</small>"
+            "</td>"
+            f"<td class='macro-ltr'>{_macro_text(quote.get('price_text'))}</td>"
+            f"<td class='macro-ltr {change_tone}'>"
+            f"{_macro_text(quote.get('change_pct_text'))}</td>"
+            f"<td class='macro-ltr'>{_macro_text(quote.get('perf_week_text'))}</td>"
+            f"<td class='global-transmission global-transmission-{tone}'>"
+            f"<span>{html.escape(label)}</span>"
+            f"<small>{_macro_text(quote.get('gold_transmission_fa'), '')}</small>"
+            "</td>"
+            "</tr>"
+        )
+    return "".join(rows)
+
+
+def render_global_markets_panel(macro_intel: object) -> str:
+    """Zone B: the world-equity + ounce terminal, or nothing when absent."""
+
+    if not isinstance(macro_intel, dict):
+        return ""
+    if str(macro_intel.get("status") or "").upper() != "OK":
+        return ""
+    board = _macro_mapping(macro_intel.get("global_markets"))
+    groups = board.get("groups")
+    if not isinstance(groups, list) or not groups:
+        return ""
+    regime = _macro_mapping(board.get("regime"))
+    cards: list[str] = []
+    for raw_group in groups:
+        group = _macro_mapping(raw_group)
+        if not group:
+            continue
+        rows_html = _render_global_market_rows(group.get("items"))
+        body_html = (
+            "<div class='table-wrap'><table class='global-movers-table'>"
+            "<thead><tr><th>شاخص</th><th>قیمت</th><th>تغییر روزانه</th>"
+            "<th>هفتگی</th><th>اثر علّی بر طلا</th></tr></thead>"
+            f"<tbody>{rows_html}</tbody></table></div>"
+            if rows_html
+            else (
+                "<p class='missing'>داده‌ای برای این گروه از بازارهای جهانی "
+                "دریافت نشده است.</p>"
+            )
+        )
+        try:
+            average_value = float(group.get("avg_change_pct_1d"))
+        except (TypeError, ValueError):
+            average_value = 0.0
+        average_tone = "chg-flat"
+        if average_value > 0.05:
+            average_tone = "chg-up"
+        elif average_value < -0.05:
+            average_tone = "chg-down"
+        cards.append(
+            "<article class='global-group-card'>"
+            "<div class='global-group-head'>"
+            f"<h3>{_macro_text(group.get('label_fa'))}</h3>"
+            f"<small>{_macro_text(group.get('regional_summary_fa'), '')}</small>"
+            f"<span class='global-group-badge {average_tone}'>میانگین ۱ روزه: "
+            f"{_macro_pct_text(group.get('avg_change_pct_1d'))}</span>"
+            "</div>"
+            f"{body_html}"
+            "</article>"
+        )
+    if not cards:
+        return ""
+    bullish = regime.get("bullish_gold_count")
+    bearish = regime.get("bearish_gold_count")
+    quote_count = board.get("quote_count")
+    banner = (
+        "<div class='global-regime-banner'>"
+        "<div class='global-regime-head'>"
+        "<span class='section-kicker'>برآیند یکپارچه اونس و بورس‌های جهان</span>"
+        "<span class='global-regime-badge'>"
+        f"{_macro_text(regime.get('regime_label_fa'), 'بدون داده')}</span>"
+        "<span class='global-regime-counts'>"
+        "<span class='global-count-up'>محرک‌های حامی اونس: "
+        f"{fa_number(bullish or 0)}</span>"
+        "<span class='global-count-down'>محرک‌های فشاری بر اونس: "
+        f"{fa_number(bearish or 0)}</span>"
+        f"<span>نمادهای زنده: {fa_number(quote_count or 0)}</span>"
+        "</span>"
+        "</div>"
+        "<p class='global-regime-summary'>"
+        f"{_macro_text(regime.get('executive_summary_fa'), '')}</p>"
+        "</div>"
+    )
+    return f"""
+      <section class="surface-panel global-markets-panel" aria-label="ترمینال بورس‌های جهان و اونس">
+        <div class="section-head">
+          <div>
+            <span class="section-kicker">ترمینال بین‌بازاری اونس</span>
+            <h2>بورس‌های بزرگ جهان، اونس جهانی و محرک‌های دلار و اوراق</h2>
+            <small>آمریکا · چین و هنگ‌کنگ · آسیا · اروپا و بریتانیا · دلار، بازده اوراق و نفت</small>
+          </div>
+          <span class="badge badge-live">{_macro_text(board.get("status_label_fa"), "زنده")}</span>
+        </div>
+        {banner}
+        <div class="global-markets-grid">{''.join(cards)}</div>
+      </section>
+    """
+
+
+def _render_workspace_gold_pills(state: dict[str, Any]) -> str:
+    """Live summary pills rendered inside Tab 2's button."""
+
+    intel = _gold_intel_mapping(state.get("private_gold_intelligence"))
+    fair = _gold_intel_mapping(intel.get("fair_value"))
+    pills: list[str] = []
+    nowcast = fair.get("nowcast_fair_price_toman")
+    if nowcast is not None:
+        pills.append(
+            "<span class='workspace-pill'>آبشده: "
+            f"{_gold_intel_toman(nowcast)} تومان</span>"
+        )
+    xau = _intel_quote_map(state.get("macro_event_intelligence")).get(
+        "OANDA:XAUUSD"
+    ) or {}
+    if xau.get("price_text"):
+        pills.append(
+            "<span class='workspace-pill'>"
+            f"اونس: {_macro_text(xau.get('price_text'))} XAU/USD</span>"
+        )
+    if not pills:
+        return ""
+    return f"<span class='workspace-tab-pills'>{''.join(pills)}</span>"
+
+
+def render_unified_gold_command_center(state: dict[str, Any]) -> str:
+    """Tab 2 body: gold forecast, ounce/global equities, and the macro radar."""
+
+    gold_intel = state.get("private_gold_intelligence")
+    macro_intel = state.get("macro_event_intelligence")
+    gold_html = render_private_gold_intelligence_panel(gold_intel)
+    markets_html = render_global_markets_panel(macro_intel)
+    macro_html = render_macro_event_intelligence_panel(macro_intel)
+    if not (gold_html or markets_html or macro_html):
+        return ""
+    forecast_zone = (
+        '<div class="intel-zone" data-intel-zone="forecast">' + gold_html + "</div>"
+        if gold_html
+        else ""
+    )
+    markets_zone = (
+        '<div class="intel-zone" data-intel-zone="markets">'
+        + markets_html
+        + "</div>"
+        if markets_html
+        else ""
+    )
+    return (
+        '<div class="gold-command-center"'
+        ' aria-label="اتاق فرمان یکپارچه طلا و بازارهای جهان">'
+        f"{_render_intel_zone_filter_bar()}"
+        f"{_render_intel_exec_strip(gold_intel, macro_intel)}"
+        f"{forecast_zone}"
+        f"{markets_zone}"
+        f"{macro_html}"
+        "</div>"
+    )
 
 
 def render_manual_effect(state: dict[str, Any]) -> str:
@@ -6373,6 +6822,388 @@ window.setInterval(refreshShadowView, 15000);
     return document.encode("utf-8")
 
 
+WORKSPACE_TABS_CSS = """
+/* Stage 4B - unified workspace tabs, executive strip, and filter pills */
+[hidden] { display: none !important; }
+.workspace-tabs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin: 0 0 16px;
+}
+.workspace-tab {
+  display: grid;
+  gap: 4px;
+  padding: 14px 16px;
+  border-radius: 16px;
+  text-decoration: none;
+  color: var(--text-main);
+  background: linear-gradient(135deg, rgba(15, 23, 42, 0.92), rgba(30, 41, 59, 0.7));
+  border: 1px solid var(--border-line);
+  transition: transform 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease;
+}
+.workspace-tab:hover { transform: translateY(-2px); border-color: var(--accent-gold); }
+.workspace-tab.is-active {
+  border-color: var(--accent-gold);
+  background: linear-gradient(135deg, rgba(245, 158, 11, 0.18), rgba(6, 182, 212, 0.12));
+  box-shadow: 0 10px 26px rgba(245, 158, 11, 0.18);
+}
+.workspace-tab-kicker { font-size: 10px; color: var(--text-sub); }
+.workspace-tab strong { font-size: 15px; font-weight: 800; line-height: 1.7; }
+.workspace-tab small { font-size: 11px; color: var(--text-sub); line-height: 1.7; }
+.workspace-tab-pills { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+.workspace-pill {
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 10px;
+  color: var(--accent-gold);
+  border: 1px solid var(--border-gold);
+  background: rgba(245, 158, 11, 0.1);
+}
+.workspace-panel { width: 100%; }
+.workspace-panel-wide { margin-top: 4px; }
+.gold-command-center { display: grid; gap: 14px; }
+.intel-zone { display: grid; gap: 12px; }
+.intel-zone-bar {
+  position: sticky;
+  top: 8px;
+  z-index: 20;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 14px;
+  background: rgba(11, 19, 41, 0.94);
+  backdrop-filter: blur(14px);
+  border: 1px solid var(--border-gold);
+  box-shadow: var(--border-gold-glow);
+}
+.intel-zone-btn {
+  cursor: pointer;
+  padding: 6px 12px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-family: inherit;
+  color: var(--text-sub);
+  background: rgba(148, 163, 184, 0.08);
+  border: 1px solid var(--border-line);
+  transition: all 0.15s ease;
+}
+.intel-zone-btn:hover { color: var(--text-main); border-color: var(--accent-cyan); }
+.intel-zone-btn.is-active {
+  color: #0b1329;
+  font-weight: 700;
+  background: linear-gradient(135deg, var(--accent-gold), #fbbf24);
+  border-color: transparent;
+}
+.intel-exec-strip {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 10px;
+}
+.intel-exec-card {
+  display: grid;
+  gap: 4px;
+  align-content: start;
+  padding: 12px;
+  border-radius: 14px;
+  background: linear-gradient(160deg, rgba(15, 23, 42, 0.95), rgba(6, 182, 212, 0.07));
+  border: 1px solid var(--border-line);
+  min-width: 0;
+}
+.intel-exec-gold { border-color: var(--border-gold); }
+.intel-exec-kicker { font-size: 10px; color: var(--text-sub); }
+.intel-exec-card strong { font-size: 16px; font-weight: 800; color: var(--accent-gold); }
+.intel-exec-card strong small { font-size: 10px; color: var(--text-sub); font-weight: 500; }
+.intel-exec-card > small { font-size: 10px; color: var(--text-sub); line-height: 1.7; }
+.intel-exec-ltr { direction: ltr; text-align: right; }
+.intel-exec-note { font-style: normal; font-size: 10px; color: var(--text-sub); }
+.intel-exec-calibration {
+  font-style: normal;
+  font-size: 10px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  justify-self: start;
+  border: 1px solid var(--border-line);
+}
+.intel-exec-ok { color: #6ee7b7; border-color: rgba(16, 185, 129, 0.35); }
+.intel-exec-warn { color: #fcd34d; border-color: rgba(245, 158, 11, 0.35); }
+.intel-exec-horizons { display: grid; gap: 3px; }
+.intel-exec-horizon {
+  display: grid;
+  grid-template-columns: 1fr auto auto;
+  gap: 6px;
+  align-items: center;
+  font-size: 10px;
+  color: var(--text-sub);
+}
+.intel-exec-horizon b { font-weight: 600; color: var(--text-main); }
+.intel-exec-horizon i { font-style: normal; font-size: 10px; }
+.intel-exec-horizon em { font-style: normal; direction: ltr; color: var(--accent-cyan); }
+.intel-exec-dir-up { color: #6ee7b7; }
+.intel-exec-dir-down { color: #fca5a5; }
+.intel-exec-dir-flat { color: var(--text-sub); }
+.intel-exec-event { font-size: 12px !important; line-height: 1.7; }
+"""
+
+
+INTEL_TERMINAL_CSS = """
+/* Stage 4B - global market terminal, macro hub, and responsive stacks */
+.global-markets-panel { border: 1px solid var(--border-gold); box-shadow: var(--border-gold-glow); }
+.global-regime-banner {
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px;
+  margin-top: 12px;
+  border-radius: 14px;
+  border: 1px solid rgba(6, 182, 212, 0.32);
+  background: linear-gradient(135deg, rgba(6, 182, 212, 0.12), rgba(245, 158, 11, 0.08));
+}
+.global-regime-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.global-regime-badge {
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 11px;
+  color: var(--accent-cyan);
+  border: 1px solid rgba(6, 182, 212, 0.4);
+  background: rgba(6, 182, 212, 0.12);
+}
+.global-regime-counts { display: flex; flex-wrap: wrap; gap: 10px; font-size: 11px; }
+.global-count-up { color: #6ee7b7; }
+.global-count-down { color: #fca5a5; }
+.global-regime-summary { margin: 0; font-size: 12px; line-height: 1.9; color: var(--text-main); }
+.global-markets-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: 12px;
+}
+.global-group-card {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 14px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-line);
+  min-width: 0;
+}
+.global-group-head { display: grid; gap: 4px; }
+.global-group-head h3 { margin: 0; font-size: 13px; color: var(--accent-gold); }
+.global-group-head small { font-size: 10px; color: var(--text-sub); line-height: 1.8; }
+.global-group-badge {
+  justify-self: start;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 10px;
+  border: 1px solid var(--border-line);
+}
+.global-movers-table th,
+.global-movers-table td { font-size: 11px; }
+.global-movers-table td b { display: block; font-weight: 600; }
+.global-region { display: block; font-size: 9px; color: var(--text-sub); }
+.global-short {
+  display: block;
+  font-style: normal;
+  direction: ltr;
+  text-align: right;
+  font-size: 9px;
+  color: var(--accent-cyan);
+  opacity: 0.9;
+}
+.chg-up { color: #6ee7b7; }
+.chg-down { color: #fca5a5; }
+.chg-flat { color: var(--text-sub); }
+.global-transmission { min-width: 170px; white-space: normal; }
+.global-transmission span {
+  display: inline-block;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 9px;
+  border: 1px solid var(--border-line);
+  margin-bottom: 3px;
+}
+.global-transmission small { display: block; font-size: 10px; color: var(--text-sub); line-height: 1.7; }
+.global-transmission-up span { color: #6ee7b7; border-color: rgba(16, 185, 129, 0.35); background: rgba(16, 185, 129, 0.12); }
+.global-transmission-down span { color: #fca5a5; border-color: rgba(244, 63, 94, 0.35); background: rgba(244, 63, 94, 0.12); }
+.global-transmission-flat span { color: var(--text-sub); }
+.macro-intel-hub { display: grid; gap: 14px; margin-top: 16px; }
+.macro-intel-hub .macro-section { margin-top: 0; }
+.macro-filter-bar { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.macro-filter-btn {
+  cursor: pointer;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-family: inherit;
+  color: var(--text-sub);
+  background: rgba(148, 163, 184, 0.08);
+  border: 1px solid var(--border-line);
+  transition: all 0.15s ease;
+}
+.macro-filter-btn:hover { color: var(--text-main); border-color: var(--accent-cyan); }
+.macro-filter-btn.is-active {
+  color: #0b1329;
+  font-weight: 700;
+  background: linear-gradient(135deg, var(--accent-cyan), #22d3ee);
+  border-color: transparent;
+}
+.macro-news-analysis {
+  font-size: 11px;
+  line-height: 1.8;
+  color: var(--accent-cyan);
+  border-inline-start: 2px solid rgba(6, 182, 212, 0.4);
+  padding-inline-start: 8px;
+}
+.macro-spotlight-grid { grid-template-columns: repeat(auto-fit, minmax(440px, 1fr)); }
+@media (min-width: 1200px) {
+  .macro-intel-hub { grid-template-columns: 1.05fr 1.15fr; align-items: start; }
+}
+@media (max-width: 1200px) {
+  .intel-exec-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 1000px) {
+  .global-markets-grid { grid-template-columns: 1fr; }
+  .workspace-tabs { grid-template-columns: 1fr; }
+  .macro-spotlight-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 720px) {
+  .intel-exec-strip { grid-template-columns: 1fr; }
+  .intel-zone-bar { position: static; }
+}
+"""
+
+
+GOLD_COMMAND_CENTER_JS = """
+/* Stage 4B - workspace tabs, sub-zone filters, and zero-latency routing. */
+window.__goldIntelUiState = window.__goldIntelUiState || { zone: "all", news: "ALL", cal: "ALL" };
+
+function goldIntelUiState() {
+  if (!window.__goldIntelUiState) {
+    window.__goldIntelUiState = { zone: "all", news: "ALL", cal: "ALL" };
+  }
+  return window.__goldIntelUiState;
+}
+
+function goldIntelMarkPills(selector, attribute, value) {
+  document.querySelectorAll(selector).forEach(function (item) {
+    const active = item.getAttribute(attribute) === value;
+    item.classList.toggle("is-active", active);
+    item.setAttribute("aria-selected", active ? "true" : "false");
+  });
+}
+
+function applyIntelZone(zone) {
+  const blocks = Array.from(document.querySelectorAll("[data-intel-zone]"));
+  let next = zone || "all";
+  const hasZone = blocks.some(function (block) {
+    return block.getAttribute("data-intel-zone") === next;
+  });
+  if (next !== "all" && !hasZone) next = "all";
+  goldIntelUiState().zone = next;
+  blocks.forEach(function (block) {
+    block.hidden = next !== "all" && block.getAttribute("data-intel-zone") !== next;
+  });
+  document.querySelectorAll("[data-intel-zone-scope]").forEach(function (panel) {
+    const zones = panel.querySelectorAll("[data-intel-zone]");
+    if (!zones.length) return;
+    let visible = false;
+    zones.forEach(function (block) { if (!block.hidden) visible = true; });
+    panel.hidden = !visible;
+  });
+  goldIntelMarkPills("[data-intel-zone-btn]", "data-intel-zone-btn", next);
+}
+
+function applyNewsFilter(code) {
+  const next = code || "ALL";
+  goldIntelUiState().news = next;
+  let visibleCount = 0;
+  document.querySelectorAll("[data-news-category]").forEach(function (card) {
+    const hide = next !== "ALL" && card.getAttribute("data-news-category") !== next;
+    card.hidden = hide;
+    if (!hide) visibleCount += 1;
+  });
+  document.querySelectorAll("[data-news-empty]").forEach(function (empty) {
+    empty.hidden = visibleCount > 0;
+  });
+  goldIntelMarkPills("[data-news-filter]", "data-news-filter", next);
+}
+
+const GOLD_CAL_COUNTRY_GROUPS = {
+  US: ["US", "CA"],
+  CN: ["CN"],
+  EU_GB: ["EU", "DE", "GB", "CH"],
+  ASIA: ["JP", "SG", "AU"],
+  IR: ["IR"]
+};
+
+function applyCalFilter(code) {
+  const next = code || "ALL";
+  goldIntelUiState().cal = next;
+  const allowed = GOLD_CAL_COUNTRY_GROUPS[next];
+  let visibleCount = 0;
+  document.querySelectorAll("tr[data-cal-country]").forEach(function (row) {
+    const country = row.getAttribute("data-cal-country") || "";
+    const hide = next !== "ALL" && !(allowed && allowed.indexOf(country) !== -1);
+    row.hidden = hide;
+    if (!hide) visibleCount += 1;
+  });
+  document.querySelectorAll("[data-cal-empty]").forEach(function (empty) {
+    empty.hidden = visibleCount > 0;
+  });
+  goldIntelMarkPills("[data-cal-filter]", "data-cal-filter", next);
+}
+
+function applyIntelUiState() {
+  const state = goldIntelUiState();
+  applyIntelZone(state.zone);
+  applyNewsFilter(state.news);
+  applyCalFilter(state.cal);
+}
+
+function activateWorkspaceTab(name, href) {
+  const target = name || "coins";
+  document.querySelectorAll("[data-workspace-tab]").forEach(function (tab) {
+    const active = tab.getAttribute("data-workspace-tab") === target;
+    tab.classList.toggle("is-active", active);
+    tab.setAttribute("aria-selected", active ? "true" : "false");
+  });
+  document.querySelectorAll("[data-workspace-panel]").forEach(function (panel) {
+    panel.hidden = panel.getAttribute("data-workspace-panel") !== target;
+  });
+  if (href && window.history && typeof window.history.replaceState === "function") {
+    window.history.replaceState(null, "", href);
+  }
+}
+
+document.addEventListener("click", function (event) {
+  if (!(event.target instanceof Element)) return;
+  const node = event.target.closest(
+    "[data-workspace-tab], [data-intel-zone-btn], [data-news-filter], [data-cal-filter]"
+  );
+  if (!node) return;
+  event.preventDefault();
+  if (node.hasAttribute("data-workspace-tab")) {
+    activateWorkspaceTab(node.getAttribute("data-workspace-tab"), node.getAttribute("href"));
+    return;
+  }
+  if (node.hasAttribute("data-intel-zone-btn")) {
+    applyIntelZone(node.getAttribute("data-intel-zone-btn"));
+    return;
+  }
+  if (node.hasAttribute("data-news-filter")) {
+    applyNewsFilter(node.getAttribute("data-news-filter"));
+    return;
+  }
+  applyCalFilter(node.getAttribute("data-cal-filter"));
+});
+
+if (window.location.hash === "#gold-intel") {
+  activateWorkspaceTab("gold-intel", "");
+}
+applyIntelUiState();
+"""
+
+
 def render_page(
     state: dict[str, Any], *, manual_path: str = "/manual-entry", analytics_path: str = "/analytics",
     logout_path: str = "/logout", user_session: str | None = None,
@@ -6384,6 +7215,8 @@ def render_page(
     group_live_control: dict[str, Any] | None = None,
     shadow_path: str = "/shadow",
     condition_review_path: str = "/condition-review",
+    home_path: str = "/",
+    gold_intel_path: str = "/gold-intelligence",
 ) -> bytes:
     generated = fa_datetime(state.get("generated_at_utc"))
     window_start = fa_datetime(state.get("window_start_utc"))
@@ -6423,12 +7256,7 @@ def render_page(
         </div>
       </section>
     """
-    gold_intel_section = render_private_gold_intelligence_panel(
-        state.get("private_gold_intelligence")
-    )
-    macro_intel_section = render_macro_event_intelligence_panel(
-        state.get("macro_event_intelligence")
-    )
+    unified_gold_intel_html = render_unified_gold_command_center(state)
     freshness_section = f"""
       <div class="meta-time">
         <span>آخرین بروزرسانی</span>
@@ -6446,9 +7274,9 @@ def render_page(
         </div>
         <div id="table-fragment">
           {table_section}
-          {gold_intel_section}
-          {macro_intel_section}
         </div>
+        <div id="gold-tab-pills-fragment">{_render_workspace_gold_pills(state)}</div>
+        <div id="gold-intel-fragment">{unified_gold_intel_html}</div>
         """.encode("utf-8")
 
     manual_panel_html = render_manual_entry_panel(
@@ -6523,28 +7351,67 @@ def render_page(
             f"<a class='nav-btn' href='{html.escape(manual_path)}'>ثبت دستی آفر</a> "
             f"{logout_btn}</nav>"
         )
+        workspace_page = "gold-intelligence" if page == "gold_intelligence" else "home"
+        coins_active = workspace_page == "home"
+        coins_hidden = "" if coins_active else " hidden"
+        gold_hidden = "" if workspace_page == "gold-intelligence" else " hidden"
+        coins_tab_html = (
+            f"<a class='workspace-tab{' is-active' if coins_active else ''}' role='tab'"
+            f" aria-selected=\"{'true' if coins_active else 'false'}\""
+            f" data-workspace-tab=\"coins\" href=\"{html.escape(home_path)}\">"
+            "<span class='workspace-tab-kicker'>تب ۱ · تخمین بازار سکه</span>"
+            f"<strong>{html.escape(COINS_WORKSPACE_TITLE_FA)}</strong>"
+            f"<small>{html.escape(COINS_WORKSPACE_META_FA)}</small>"
+            "</a>"
+        )
+        gold_tab_html = (
+            f"<a class='workspace-tab{' is-active' if not coins_active else ''}' role='tab'"
+            f" aria-selected=\"{'false' if coins_active else 'true'}\""
+            f" data-workspace-tab=\"gold-intel\" href=\"{html.escape(gold_intel_path)}\">"
+            "<span class='workspace-tab-kicker'>تب ۲ · هوش طلا و بازارهای جهان</span>"
+            f"<strong>{html.escape(GOLD_WORKSPACE_TITLE_FA)}</strong>"
+            f"<small>{html.escape(GOLD_WORKSPACE_META_FA)}</small>"
+            f"<span id='workspace-gold-pills'>{_render_workspace_gold_pills(state)}</span>"
+            "</a>"
+        )
+        activity_html = (
+            render_group_activity_fragment(
+                conversation_db, input_health=state.get("input_health")
+            )
+            if conversation_db
+            else ""
+        )
         page_content = f"""
-        <section class="market-pulse surface-panel" aria-labelledby="market-pulse-title">
-          <div class="section-head">
-            <div>
-              <span class="section-kicker">ورودی‌های زنده</span>
-              <h2 id="market-pulse-title">نبض بازار</h2>
+        <nav class="workspace-tabs" role="tablist" aria-label="تب‌های اصلی داشبورد">
+          {coins_tab_html}
+          {gold_tab_html}
+        </nav>
+        <section id="workspace-panel-coins" class="workspace-panel" data-workspace-panel="coins"{coins_hidden}>
+          <section class="market-pulse surface-panel" aria-labelledby="market-pulse-title">
+            <div class="section-head">
+              <div>
+                <span class="section-kicker">ورودی‌های زنده</span>
+                <h2 id="market-pulse-title">نبض بازار</h2>
+              </div>
+              <span class="badge badge-live"><span aria-hidden="true">●</span> جریان داده</span>
             </div>
-            <span class="badge badge-live"><span aria-hidden="true">●</span> جریان داده</span>
-          </div>
-          <div id="ticker-content">
-            <div class="top-ticker">{ticker_cards}</div>
+            <div id="ticker-content">
+              <div class="top-ticker">{ticker_cards}</div>
+            </div>
+          </section>
+          {group_control_html}
+          <div class="dashboard-grid">
+            <div class="main-column">
+              <div id="estimate-content">{table_section}</div>
+            </div>
+            <div class="side-column">
+              <div id="activity-content">{activity_html}</div>
+            </div>
           </div>
         </section>
-        {group_control_html}
-        <div class="dashboard-grid">
-          <div class="main-column">
-            <div id="estimate-content">{table_section}{gold_intel_section}{macro_intel_section}</div>
-          </div>
-          <div class="side-column">
-            <div id="activity-content">{render_group_activity_fragment(conversation_db, input_health=state.get('input_health')) if conversation_db else ''}</div>
-          </div>
-        </div>"""
+        <section id="workspace-panel-gold-intel" class="workspace-panel workspace-panel-wide" data-workspace-panel="gold-intel"{gold_hidden}>
+          <div id="gold-intel-content">{unified_gold_intel_html}</div>
+        </section>"""
         refresh_script = "window.setInterval(refreshEstimateView, 15000); window.setInterval(refreshActivityView, 15000);"
 
     document = f"""<!doctype html>
@@ -6553,7 +7420,6 @@ def render_page(
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>سامانه تخمین و تحلیل نرخ سکه</title>
 <style>
-@import url('https://cdn.jsdelivr.net/gh/rastikerdar/vazirmatn@v33.003/Vazirmatn-font-face.css');
 :root {{
   --bg-deep: #0b1329;
   --bg-surface: rgba(15, 23, 42, 0.85);
@@ -7661,6 +8527,8 @@ footer code {{
     grid-template-columns: 1fr;
   }}
 }}
+{WORKSPACE_TABS_CSS}
+{INTEL_TERMINAL_CSS}
 {ESTIMATOR_DASHBOARD_POLISH_CSS}
 </style>
 </head>
@@ -7699,6 +8567,8 @@ async function refreshEstimateView() {{
     const doc = parser.parseFromString(html, "text/html");
     const newTicker = doc.getElementById("ticker-fragment");
     const newTable = doc.getElementById("table-fragment");
+    const newGoldPills = doc.getElementById("gold-tab-pills-fragment");
+    const newGoldIntel = doc.getElementById("gold-intel-fragment");
     const newFreshness = doc.getElementById("freshness-fragment");
     if (newFreshness && document.getElementById("freshness-content")) {{
       document.getElementById("freshness-content").innerHTML = newFreshness.innerHTML;
@@ -7709,6 +8579,13 @@ async function refreshEstimateView() {{
     if (newTable && document.getElementById("estimate-content")) {{
       document.getElementById("estimate-content").innerHTML = newTable.innerHTML;
     }}
+    if (newGoldPills && document.getElementById("workspace-gold-pills")) {{
+      document.getElementById("workspace-gold-pills").innerHTML = newGoldPills.innerHTML;
+    }}
+    if (newGoldIntel && document.getElementById("gold-intel-content")) {{
+      document.getElementById("gold-intel-content").innerHTML = newGoldIntel.innerHTML;
+      applyIntelUiState();
+    }}
   }} catch (_) {{}}
 }}
 async function refreshActivityView() {{
@@ -7717,6 +8594,7 @@ async function refreshActivityView() {{
     if (response.ok) document.getElementById("activity-content").innerHTML = await response.text();
   }} catch (_) {{}}
 }}
+{GOLD_COMMAND_CENTER_JS}
 {refresh_script}
 document.getElementById("parse-offer-text")?.addEventListener("click", async () => {{
   const raw = document.getElementById("raw-offer-text");
@@ -8814,6 +9692,7 @@ def handler_factory(
     research_shadow_data_path = shadow_path + "/morning-reopen/data.json"
     ml_shadow_data_path = shadow_path + "/ml-residual/data.json"
     group_live_control_path = normalized + "/group-live-control"
+    gold_intel_path = ("" if normalized == "/" else normalized) + "/gold-intelligence"
     parse_offer_path = manual_path + "/parse-text"
     session_store = SessionStore(RUNTIME_ROOT / "web_sessions.sqlite3")
     condition_review_service = ConditionReviewService(
@@ -8983,6 +9862,31 @@ def handler_factory(
                     group_live_control=group_live_control.get(),
                     shadow_path=shadow_path,
                     condition_review_path=condition_review_path,
+                    home_path=normalized,
+                    gold_intel_path=gold_intel_path,
+                )
+                self._headers(HTTPStatus.OK, "text/html; charset=utf-8", len(body))
+                self.wfile.write(body)
+                return
+            if path == gold_intel_path:
+                body = render_page(
+                    state,
+                    manual_path=manual_path,
+                    analytics_path=analytics_path,
+                    logout_path=logout_path,
+                    user_session=user_session,
+                    estimate_path=estimate_path,
+                    activity_path=activity_path,
+                    write_enabled=write_token is not None,
+                    page="gold_intelligence",
+                    market_db=market_db,
+                    conversation_db=conversation_db,
+                    group_live_control_path=group_live_control_path,
+                    group_live_control=group_live_control.get(),
+                    shadow_path=shadow_path,
+                    condition_review_path=condition_review_path,
+                    home_path=normalized,
+                    gold_intel_path=gold_intel_path,
                 )
                 self._headers(HTTPStatus.OK, "text/html; charset=utf-8", len(body))
                 self.wfile.write(body)

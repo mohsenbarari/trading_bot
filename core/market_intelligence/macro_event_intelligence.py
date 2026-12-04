@@ -2659,6 +2659,575 @@ def build_iran_domestic_events(
 
 
 # ---------------------------------------------------------------------------
+# Global stock markets & cross-asset ounce transmission (Stage 4A)
+# ---------------------------------------------------------------------------
+
+GLOBAL_MARKET_GROUPS: tuple[dict[str, str], ...] = (
+    {"code": "US_EQUITIES", "label_fa": "بورس آمریکا و وال‌استریت"},
+    {"code": "CHINA_EQUITIES", "label_fa": "بورس چین و هنگ‌کنگ"},
+    {"code": "GLOBAL_EQUITIES", "label_fa": "بورس‌های آسیا، اروپا و بریتانیا"},
+    {"code": "OUNCE_CROSS_ASSETS", "label_fa": "اونس و محرک‌های بین‌بازاری"},
+)
+
+#: Canonical ticker -> display metadata.  Insertion order is the published
+#: order of ``global_markets["quotes"]`` and of the scanner request.
+GLOBAL_MARKET_SPECS: dict[str, dict[str, Any]] = {
+    "SP:SPX": {
+        "symbol": "SP:SPX",
+        "group": "US_EQUITIES",
+        "kind": "US_EQUITY",
+        "name_fa": "شاخص S&P 500 آمریکا",
+        "short_fa": "S&P 500",
+        "region_fa": "آمریکا",
+        "aliases": (),
+    },
+    "NASDAQ:NDX": {
+        "symbol": "NASDAQ:NDX",
+        "group": "US_EQUITIES",
+        "kind": "US_EQUITY",
+        "name_fa": "شاخص فناوری نزدک ۱۰۰",
+        "short_fa": "Nasdaq 100",
+        "region_fa": "آمریکا",
+        "aliases": (),
+    },
+    "DJ:DJI": {
+        "symbol": "DJ:DJI",
+        "group": "US_EQUITIES",
+        "kind": "US_EQUITY",
+        "name_fa": "شاخص صنعتی داوجونز",
+        "short_fa": "Dow Jones",
+        "region_fa": "آمریکا",
+        "aliases": (),
+    },
+    "CBOE:VIX": {
+        "symbol": "CBOE:VIX",
+        "group": "US_EQUITIES",
+        "kind": "VOLATILITY",
+        "name_fa": "شاخص ترس وال‌استریت (VIX)",
+        "short_fa": "VIX",
+        "region_fa": "آمریکا",
+        "aliases": ("TVC:VIX",),
+    },
+    "SSE:000001": {
+        "symbol": "SSE:000001",
+        "group": "CHINA_EQUITIES",
+        "kind": "CHINA_EQUITY",
+        "name_fa": "بورس شانگهای چین (SSE)",
+        "short_fa": "Shanghai SSE",
+        "region_fa": "چین",
+        "aliases": (),
+    },
+    "HSI:HSI": {
+        "symbol": "HSI:HSI",
+        "group": "CHINA_EQUITIES",
+        "kind": "CHINA_EQUITY",
+        "name_fa": "بورس هنگ‌کنگ (Hang Seng)",
+        "short_fa": "Hang Seng",
+        "region_fa": "هنگ‌کنگ / چین",
+        "aliases": (),
+    },
+    "AMEX:FXI": {
+        "symbol": "AMEX:FXI",
+        "group": "CHINA_EQUITIES",
+        "kind": "CHINA_EQUITY",
+        "name_fa": "سهام شرکت‌های بزرگ چین (FXI)",
+        "short_fa": "China FXI",
+        "region_fa": "چین",
+        "aliases": (),
+    },
+    "TVC:NI225": {
+        "symbol": "TVC:NI225",
+        "group": "GLOBAL_EQUITIES",
+        "kind": "GLOBAL_EQUITY",
+        "name_fa": "بورس توکیو ژاپن (Nikkei 225)",
+        "short_fa": "Nikkei 225",
+        "region_fa": "ژاپن",
+        "aliases": (),
+    },
+    "KRX:KOSPI": {
+        "symbol": "KRX:KOSPI",
+        "group": "GLOBAL_EQUITIES",
+        "kind": "GLOBAL_EQUITY",
+        "name_fa": "بورس سئول کره‌جنوبی (KOSPI)",
+        "short_fa": "KOSPI",
+        "region_fa": "کره‌جنوبی",
+        "aliases": (),
+    },
+    "TVC:SX5E": {
+        "symbol": "TVC:SX5E",
+        "group": "GLOBAL_EQUITIES",
+        "kind": "GLOBAL_EQUITY",
+        "name_fa": "بورس منطقه یورو (Euro Stoxx 50)",
+        "short_fa": "Euro Stoxx 50",
+        "region_fa": "اروپا",
+        "aliases": (),
+    },
+    "XETR:DAX": {
+        "symbol": "XETR:DAX",
+        "group": "GLOBAL_EQUITIES",
+        "kind": "GLOBAL_EQUITY",
+        "name_fa": "بورس فرانکفورت آلمان (DAX)",
+        "short_fa": "DAX",
+        "region_fa": "آلمان",
+        "aliases": (),
+    },
+    "FTSE:UKX": {
+        "symbol": "FTSE:UKX",
+        "group": "GLOBAL_EQUITIES",
+        "kind": "GLOBAL_EQUITY",
+        "name_fa": "بورس لندن بریتانیا (FTSE 100)",
+        "short_fa": "FTSE 100",
+        "region_fa": "بریتانیا",
+        "aliases": ("TVC:UKX",),
+    },
+    "TVC:STI": {
+        "symbol": "TVC:STI",
+        "group": "GLOBAL_EQUITIES",
+        "kind": "GLOBAL_EQUITY",
+        "name_fa": "بورس سنگاپور (STI)",
+        "short_fa": "Singapore STI",
+        "region_fa": "سنگاپور",
+        "aliases": ("SGX:STI",),
+    },
+    "OANDA:XAUUSD": {
+        "symbol": "OANDA:XAUUSD",
+        "group": "OUNCE_CROSS_ASSETS",
+        "kind": "GOLD",
+        "name_fa": "اونس جهانی طلا (XAU/USD)",
+        "short_fa": "XAU/USD",
+        "region_fa": "جهانی",
+        "aliases": ("TVC:GOLD",),
+    },
+    "TVC:DXY": {
+        "symbol": "TVC:DXY",
+        "group": "OUNCE_CROSS_ASSETS",
+        "kind": "DOLLAR",
+        "name_fa": "شاخص دلار جهانی (DXY)",
+        "short_fa": "DXY",
+        "region_fa": "آمریکا",
+        "aliases": (),
+    },
+    "TVC:US10Y": {
+        "symbol": "TVC:US10Y",
+        "group": "OUNCE_CROSS_ASSETS",
+        "kind": "YIELD",
+        "name_fa": "بازده اوراق ۱۰ساله آمریکا",
+        "short_fa": "US 10Y",
+        "region_fa": "آمریکا",
+        "aliases": (),
+    },
+    "TVC:US02Y": {
+        "symbol": "TVC:US02Y",
+        "group": "OUNCE_CROSS_ASSETS",
+        "kind": "YIELD",
+        "name_fa": "بازده اوراق ۲ساله آمریکا",
+        "short_fa": "US 2Y",
+        "region_fa": "آمریکا",
+        "aliases": (),
+    },
+    "NYMEX:CL1!": {
+        "symbol": "NYMEX:CL1!",
+        "group": "OUNCE_CROSS_ASSETS",
+        "kind": "OIL",
+        "name_fa": "نفت خام آمریکا (WTI)",
+        "short_fa": "WTI Oil",
+        "region_fa": "جهانی",
+        "aliases": ("TVC:USOIL",),
+    },
+}
+
+GLOBAL_MARKET_SYMBOLS: tuple[str, ...] = tuple(GLOBAL_MARKET_SPECS)
+
+GLOBAL_MARKET_ALIASES: dict[str, str] = {
+    alias: symbol
+    for symbol, spec in GLOBAL_MARKET_SPECS.items()
+    for alias in spec["aliases"]
+}
+
+GLOBAL_REGIME_LABELS_FA: dict[str, str] = {
+    "SAFE_HAVEN_RISK_OFF": "ریسک‌گریزی بورس و تقاضای پناهگاه امن",
+    "DOLLAR_YIELD_PRESSURE": "فشار دلار و بازده اوراق بر اونس",
+    "US_EQUITY_RISK_ON": "ریسک‌پذیری وال‌استریت و رقابت با طلا",
+    "CHINA_ASIA_DEFENSIVE_BID": "فشار بورس چین و آسیا",
+    "BALANCED_CONSOLIDATION": "تثبیت متعادل میان‌بازاری",
+}
+
+#: TradingView scanner column order used for every canonical ticker.
+GLOBAL_MARKET_SCANNER_COLUMNS: tuple[str, ...] = (
+    "name",
+    "description",
+    "close",
+    "change",
+    "change_abs",
+    "Perf.W",
+    "Perf.1M",
+    "high",
+    "low",
+)
+
+
+def resolve_global_market_symbol(symbol: object) -> str | None:
+    """Map an exchange alias (``TVC:GOLD``) onto its canonical ticker."""
+
+    text = str(symbol or "").strip().upper()
+    if not text:
+        return None
+    if text in GLOBAL_MARKET_SPECS:
+        return text
+    return GLOBAL_MARKET_ALIASES.get(text)
+
+
+def _optional_number(value: object) -> float | None:
+    """Parse a scanner cell into a float, keeping ``None`` as missing."""
+
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, str) and not value.strip():
+        return None
+    numeric = _number(value, default=math.nan)
+    return numeric if math.isfinite(numeric) else None
+
+
+def _quote_metrics(
+    raw: Mapping[str, Any],
+) -> tuple[
+    float | None,
+    float,
+    float | None,
+    float | None,
+    float | None,
+    float | None,
+    float | None,
+]:
+    """Extract ``(price, change_pct, change_abs, perf_w, perf_1m, high, low)``."""
+
+    values = raw.get("d")
+    if isinstance(values, (list, tuple)) and len(values) >= 3:
+        def cell(index: int) -> object:
+            return values[index] if len(values) > index else None
+
+        return (
+            _optional_number(cell(2)),
+            _optional_number(cell(3)) or 0.0,
+            _optional_number(cell(4)),
+            _optional_number(cell(5)),
+            _optional_number(cell(6)),
+            _optional_number(cell(7)),
+            _optional_number(cell(8)),
+        )
+    return (
+        _optional_number(raw.get("price", raw.get("close"))),
+        _optional_number(
+            raw.get("change_pct_1d", raw.get("change", raw.get("change_pct")))
+        )
+        or 0.0,
+        _optional_number(raw.get("change_abs_1d", raw.get("change_abs"))),
+        _optional_number(raw.get("perf_week_pct")),
+        _optional_number(raw.get("perf_month_pct")),
+        _optional_number(raw.get("high_1d", raw.get("high"))),
+        _optional_number(raw.get("low_1d", raw.get("low"))),
+    )
+
+
+def _global_price_text(symbol: str, price: float) -> str:
+    """Smart-decimal Persian price: yields carry 3 decimals plus a ``%`` badge."""
+
+    kind = str(GLOBAL_MARKET_SPECS[symbol]["kind"])
+    if kind == "YIELD":
+        return to_persian_digits(f"{price:.3f}") + "%"
+    if kind == "GOLD" or abs(price) < 1000.0:
+        return fa_number(price, decimals=2)
+    return fa_number(price, decimals=0)
+
+
+def _global_pct_text(value: float | None) -> str:
+    return "—" if value is None else f"{fa_signed(value, decimals=2)}%"
+
+
+def _global_direction(change_pct: float) -> str:
+    if change_pct > 0.05:
+        return "UP"
+    if change_pct < -0.05:
+        return "DOWN"
+    return "FLAT"
+
+
+def global_market_gold_transmission(
+    kind: object, price: float, change_pct: float
+) -> dict[str, str]:
+    """Causal stock/cross-asset -> ounce transmission for one quote."""
+
+    def signal(code: str, explanation_fa: str) -> dict[str, str]:
+        return {
+            "gold_signal": code,
+            "signal_label_fa": GOLD_SIGNAL_LABELS_FA[code],
+            "gold_transmission_fa": explanation_fa,
+        }
+
+    channel = str(kind or "")
+    if channel == "DOLLAR":
+        if change_pct >= 0.15:
+            return signal("BEARISH_GOLD", "تقویت شاخص دلار ← فشار مستقیم بر اونس")
+        if change_pct <= -0.15:
+            return signal("BULLISH_GOLD", "تضعیف دلار جهانی ← حمایت مستقیم از اونس")
+        return signal("NEUTRAL", "نوسان محدود شاخص دلار")
+    if channel == "YIELD":
+        if change_pct >= 0.45:
+            return signal(
+                "BEARISH_GOLD", "رشد بازده اوراق خزانه ← افزایش هزینه فرصت طلا"
+            )
+        if change_pct <= -0.45:
+            return signal(
+                "BULLISH_GOLD", "افت بازده اوراق خزانه ← حمایت از اونس بدون بهره"
+            )
+        return signal("NEUTRAL", "ثبات نسبی بازده اوراق آمریکا")
+    if channel == "VOLATILITY":
+        if price >= 20.0 or change_pct >= 5.0:
+            return signal(
+                "BULLISH_GOLD", "جهش شاخص ترس وال‌استریت ← تقاضای پناهگاه امن اونس"
+            )
+        if price < 15.0 and change_pct <= -4.0:
+            return signal(
+                "BEARISH_GOLD", "فرونشستن ترس بازار سهام ← کاهش تقاضای پوششی طلا"
+            )
+        return signal("NEUTRAL", "نوسان متعادل شاخص VIX")
+    if channel == "US_EQUITY":
+        if change_pct <= -0.75:
+            return signal(
+                "BULLISH_GOLD", "افت وال‌استریت ← چرخش تدافعی سرمایه به طلا"
+            )
+        if change_pct >= 0.75:
+            return signal(
+                "BEARISH_GOLD", "رالی ریسک‌پذیری وال‌استریت ← جذب سرمایه رقیب طلا"
+            )
+        return signal("NEUTRAL", "معاملات متعادل سهام آمریکا")
+    if channel == "CHINA_EQUITY":
+        if change_pct <= -0.70:
+            return signal(
+                "BULLISH_GOLD",
+                "افت بورس چین/هنگ‌کنگ ← تقویت تقاضای طلای فیزیکی در چین",
+            )
+        if change_pct >= 1.20:
+            return signal(
+                "BULLISH_GOLD",
+                "رالی محرک اقتصادی چین ← تقویت یوآن و حمایت کالایی از طلا",
+            )
+        return signal("NEUTRAL", "نوسان متعادل بورس چین")
+    if channel == "GLOBAL_EQUITY":
+        if change_pct <= -1.0:
+            return signal(
+                "BULLISH_GOLD",
+                "ریزش سهام آسیا/اروپا ← گریز از ریسک و تقاضای امن اونس",
+            )
+        if change_pct >= 1.0:
+            return signal(
+                "BEARISH_GOLD", "رشد بورس‌های جهانی ← کاهش تقاضای پناهگاه امن"
+            )
+        return signal("NEUTRAL", "تعادل نسبی بورس منطقه")
+    if channel == "OIL":
+        if change_pct >= 1.5:
+            return signal(
+                "BULLISH_GOLD", "جهش نفت خام ← تحریک انتظارات تورمی به نفع طلا"
+            )
+        if change_pct <= -1.5:
+            return signal("BEARISH_GOLD", "افت نفت خام ← تعدیل انتظارات تورمی")
+        return signal("NEUTRAL", "ثبات نسبی قیمت نفت")
+    if change_pct >= 0.25:
+        return signal("BULLISH_GOLD", "مومنتوم روزانه صعودی اونس جهانی")
+    if change_pct <= -0.25:
+        return signal("BEARISH_GOLD", "فشار فروش روزانه روی اونس جهانی")
+    return signal("NEUTRAL", "تثبیت اونس در محدوده فعلی")
+
+
+def normalize_global_market_quotes(
+    raw_quotes: Iterable[Mapping[str, Any]] = (),
+) -> list[dict[str, Any]]:
+    """Normalise scanner rows *and* already-normalised cached quotes."""
+
+    by_symbol: dict[str, dict[str, Any]] = {}
+    for raw in raw_quotes or ():
+        if not isinstance(raw, Mapping):
+            continue
+        symbol = resolve_global_market_symbol(
+            raw.get("s") or raw.get("symbol") or raw.get("ticker")
+        )
+        if symbol is None or symbol in by_symbol:
+            continue
+        price, change_pct, change_abs, perf_week, perf_month, high, low = (
+            _quote_metrics(raw)
+        )
+        if price is None:
+            continue
+        spec = GLOBAL_MARKET_SPECS[symbol]
+        by_symbol[symbol] = {
+            "symbol": symbol,
+            "group": str(spec["group"]),
+            "kind": str(spec["kind"]),
+            "name_fa": str(spec["name_fa"]),
+            "short_fa": str(spec["short_fa"]),
+            "region_fa": str(spec["region_fa"]),
+            "price": round(price, 4),
+            "change_pct_1d": round(change_pct, 2),
+            "change_abs_1d": None if change_abs is None else round(change_abs, 4),
+            "perf_week_pct": None if perf_week is None else round(perf_week, 2),
+            "perf_month_pct": None if perf_month is None else round(perf_month, 2),
+            "high_1d": None if high is None else round(high, 4),
+            "low_1d": None if low is None else round(low, 4),
+            "price_text": _global_price_text(symbol, price),
+            "change_pct_text": _global_pct_text(change_pct),
+            "perf_week_text": _global_pct_text(perf_week),
+            "perf_month_text": _global_pct_text(perf_month),
+            "direction": _global_direction(change_pct),
+            **global_market_gold_transmission(spec["kind"], price, change_pct),
+        }
+    return [
+        by_symbol[symbol] for symbol in GLOBAL_MARKET_SYMBOLS if symbol in by_symbol
+    ]
+
+
+def _market_average(quotes: Sequence[Mapping[str, Any]]) -> float | None:
+    """Mean 1-day change of a quote subset (``None`` when no data)."""
+
+    changes = [
+        float(quote["change_pct_1d"])
+        for quote in quotes
+        if _optional_number(quote.get("change_pct_1d")) is not None
+    ]
+    if not changes:
+        return None
+    return round(sum(changes) / len(changes), 2)
+
+
+def _price_or_text(value: object) -> str:
+    return "—" if value is None else str(value)
+
+
+def build_global_markets_intelligence(
+    raw_quotes: Iterable[Mapping[str, Any]] = (),
+    *,
+    xau_usd: float = DEFAULT_XAU_USD,
+    melted_toman: int = DEFAULT_MELTED_TOMAN,
+) -> dict[str, Any]:
+    """Grouped global-market board plus the composite ounce regime."""
+
+    quotes = normalize_global_market_quotes(raw_quotes)
+    by_symbol = {str(quote["symbol"]): quote for quote in quotes}
+    groups: list[dict[str, Any]] = []
+    for group in GLOBAL_MARKET_GROUPS:
+        code = str(group["code"])
+        label_fa = str(group["label_fa"])
+        items = [quote for quote in quotes if quote["group"] == code]
+        average = _market_average(items)
+        bullish = sum(1 for item in items if item["gold_signal"] == "BULLISH_GOLD")
+        bearish = sum(1 for item in items if item["gold_signal"] == "BEARISH_GOLD")
+        summary_fa = (
+            f"میانگین تغییر {fa_number(len(items))} نماد: {_global_pct_text(average)} · "
+            f"{fa_number(bullish)} حامی اونس / {fa_number(bearish)} فشار نزولی"
+            if items
+            else "داده‌ای برای این گروه دریافت نشده است"
+        )
+        groups.append(
+            {
+                "code": code,
+                "label_fa": label_fa,
+                "avg_change_pct_1d": average,
+                "regional_summary_fa": summary_fa,
+                "items": items,
+                "item_count": len(items),
+            }
+        )
+
+    us_quotes = [
+        quote
+        for quote in quotes
+        if quote["group"] == "US_EQUITIES" and quote["kind"] == "US_EQUITY"
+    ]
+    china_quotes = [quote for quote in quotes if quote["group"] == "CHINA_EQUITIES"]
+    global_quotes = [quote for quote in quotes if quote["group"] == "GLOBAL_EQUITIES"]
+    us_avg = _market_average(us_quotes)
+    china_avg = _market_average(china_quotes)
+    global_avg = _market_average(global_quotes)
+
+    def field(symbol: str, key: str) -> Any:
+        quote = by_symbol.get(symbol)
+        return None if quote is None else quote.get(key)
+
+    vix_price = field("CBOE:VIX", "price")
+    dxy_price = field("TVC:DXY", "price")
+    dxy_change = field("TVC:DXY", "change_pct_1d")
+    us10y_price = field("TVC:US10Y", "price")
+    us10y_change = field("TVC:US10Y", "change_pct_1d")
+    xau_quote = by_symbol.get("OANDA:XAUUSD")
+    xau_price = float(xau_quote["price"]) if xau_quote else round(float(xau_usd), 2)
+    xau_change = float(xau_quote["change_pct_1d"]) if xau_quote else None
+    bullish_count = sum(1 for quote in quotes if quote["gold_signal"] == "BULLISH_GOLD")
+    bearish_count = sum(1 for quote in quotes if quote["gold_signal"] == "BEARISH_GOLD")
+
+    risk_off = (
+        (vix_price is not None and float(vix_price) >= 20.0)
+        or (us_avg is not None and us_avg <= -0.75)
+        or (global_avg is not None and global_avg <= -1.0)
+    )
+    dollar_yield_pressure = (
+        dxy_change is not None and float(dxy_change) >= 0.15
+    ) or (us10y_change is not None and float(us10y_change) >= 0.45)
+    if not quotes:
+        regime_code = "BALANCED_CONSOLIDATION"
+    elif risk_off:
+        regime_code = "SAFE_HAVEN_RISK_OFF"
+    elif dollar_yield_pressure:
+        regime_code = "DOLLAR_YIELD_PRESSURE"
+    elif us_avg is not None and us_avg >= 0.75:
+        regime_code = "US_EQUITY_RISK_ON"
+    elif china_avg is not None and china_avg <= -0.70:
+        regime_code = "CHINA_ASIA_DEFENSIVE_BID"
+    else:
+        regime_code = "BALANCED_CONSOLIDATION"
+    regime_label_fa = GLOBAL_REGIME_LABELS_FA[regime_code]
+
+    if not quotes:
+        executive_summary_fa = (
+            "داده‌ای از بورس‌های جهانی و محرک‌های بین‌بازاری اونس در دسترس نیست. "
+            "تا برقراری اتصال، تحلیل اونس و آبشده تنها بر تقویم و اخبار استوار است."
+        )
+    else:
+        executive_summary_fa = (
+            "سهام آمریکا با میانگین "
+            f"{_global_pct_text(us_avg)} و VIX در {_price_or_text(field('CBOE:VIX', 'price_text'))}، "
+            f"سهام چین و هنگ‌کنگ با {_global_pct_text(china_avg)} و بورس‌های آسیا و اروپا با "
+            f"{_global_pct_text(global_avg)} معامله می‌شوند. "
+            f"دلار در {_price_or_text(field('TVC:DXY', 'price_text'))} "
+            f"({_global_pct_text(dxy_change)}) و بازده ۱۰ساله آمریکا در "
+            f"{_price_or_text(field('TVC:US10Y', 'price_text'))}، اونس را در "
+            f"{fa_number(xau_price, decimals=2)} دلار ({_global_pct_text(xau_change)}) و "
+            f"آبشده را در {fa_number(melted_toman)} تومان با برآیند «{regime_label_fa}» قرار می‌دهد."
+        )
+
+    return {
+        "status": "OK" if quotes else "NO_DATA",
+        "status_label_fa": "زنده" if quotes else "بدون داده",
+        "quote_count": len(quotes),
+        "groups": groups,
+        "quotes": quotes,
+        "regime": {
+            "regime_code": regime_code,
+            "regime_label_fa": regime_label_fa,
+            "bullish_gold_count": bullish_count,
+            "bearish_gold_count": bearish_count,
+            "us_avg_change_pct": us_avg,
+            "china_avg_change_pct": china_avg,
+            "global_avg_change_pct": global_avg,
+            "vix_price": vix_price,
+            "dxy_price": dxy_price,
+            "dxy_change_pct": dxy_change,
+            "us10y_price": us10y_price,
+            "xau_price": round(xau_price, 2),
+            "xau_change_pct": xau_change,
+            "executive_summary_fa": executive_summary_fa,
+        },
+    }
+
+# ---------------------------------------------------------------------------
 # News digest (Google News RSS -> classified Persian topic cards)
 # ---------------------------------------------------------------------------
 
@@ -2667,9 +3236,108 @@ DOMESTIC_NEWS_TOPICS: tuple[str, ...] = (
     "سیاست ارزی و دلار ایران",
 )
 
+#: Stock-market topics are matched before the generic gold/Fed rules so an
+#: explicit index headline is never swallowed by a macro keyword.
+EQUITY_NEWS_TOPICS: tuple[str, ...] = (
+    "بورس آمریکا و وال‌استریت",
+    "بورس چین و شرق آسیا",
+    "بورس‌های اروپا و جهان",
+)
+
+NEWS_CATEGORY_LABELS_FA: dict[str, str] = {
+    "IRAN_MARKET": "طلا و ارز ایران",
+    "OUNCE_MACRO": "اونس و اقتصاد کلان",
+    "GEOPOLITICS": "سیاسی و ژئوپلیتیک",
+    "US_STOCKS": "بورس آمریکا",
+    "CN_ASIA_STOCKS": "بورس چین و آسیا",
+    "EU_GLOBAL_STOCKS": "بورس اروپا و جهان",
+}
+
+NEWS_CATEGORY_ORDER: tuple[str, ...] = (
+    "IRAN_MARKET",
+    "US_STOCKS",
+    "CN_ASIA_STOCKS",
+    "EU_GLOBAL_STOCKS",
+    "OUNCE_MACRO",
+    "GEOPOLITICS",
+)
+
+DEFAULT_NEWS_DIGEST_LIMIT = 16
+
 NEWS_TOPIC_RULES: tuple[dict[str, Any], ...] = (
     {
+        "topic_fa": "بورس آمریکا و وال‌استریت",
+        "category_code": "US_STOCKS",
+        "keywords": (
+            "wall street",
+            "s&p 500",
+            "s&p500",
+            "nasdaq",
+            "dow jones",
+            "dow ",
+            "vix",
+            "u.s. stocks",
+            "us stocks",
+            "american stocks",
+            "بورس آمریکا",
+            "وال استریت",
+            "وال‌استریت",
+            "شاخص نزدک",
+            "داوجونز",
+        ),
+    },
+    {
+        "topic_fa": "بورس چین و شرق آسیا",
+        "category_code": "CN_ASIA_STOCKS",
+        "keywords": (
+            "shanghai",
+            "hang seng",
+            "csi 300",
+            "china stock",
+            "chinese stock",
+            "chinese shares",
+            "china shares",
+            "hong kong stock",
+            "pboc",
+            "beijing stimulus",
+            "nikkei",
+            "kospi",
+            "tokyo stock",
+            "asian stocks",
+            "asian shares",
+            "بورس چین",
+            "بورس شانگهای",
+            "هنگ کنگ",
+            "هنگ‌کنگ",
+            "بورس توکیو",
+            "شاخص نیکی",
+            "محرک اقتصادی چین",
+        ),
+    },
+    {
+        "topic_fa": "بورس‌های اروپا و جهان",
+        "category_code": "EU_GLOBAL_STOCKS",
+        "keywords": (
+            "european stock",
+            "european shares",
+            "euro stoxx",
+            "stoxx 600",
+            "stoxx 50",
+            "dax",
+            "ftse",
+            "cac 40",
+            "global stocks",
+            "world stocks",
+            "global equities",
+            "بورس اروپا",
+            "بورس لندن",
+            "بورس آلمان",
+            "سهام جهانی",
+        ),
+    },
+    {
         "topic_fa": "حراج طلا و سکه ایران",
+        "category_code": "IRAN_MARKET",
         "keywords": (
             "حراج",
             "شمش",
@@ -2682,6 +3350,7 @@ NEWS_TOPIC_RULES: tuple[dict[str, Any], ...] = (
     },
     {
         "topic_fa": "سیاست ارزی و دلار ایران",
+        "category_code": "IRAN_MARKET",
         "keywords": (
             "دلار",
             "تتر",
@@ -2695,6 +3364,7 @@ NEWS_TOPIC_RULES: tuple[dict[str, Any], ...] = (
     },
     {
         "topic_fa": "اونس جهانی و بانک‌های مرکزی",
+        "category_code": "OUNCE_MACRO",
         "keywords": (
             "gold",
             "xau",
@@ -2710,6 +3380,7 @@ NEWS_TOPIC_RULES: tuple[dict[str, Any], ...] = (
     },
     {
         "topic_fa": "اشتغال و نرخ بهره آمریکا",
+        "category_code": "OUNCE_MACRO",
         "keywords": (
             "payroll",
             "unemployment",
@@ -2727,6 +3398,7 @@ NEWS_TOPIC_RULES: tuple[dict[str, Any], ...] = (
     },
     {
         "topic_fa": "اخبار سیاسی و ژئوپلیتیک",
+        "category_code": "GEOPOLITICS",
         "keywords": (
             "sanction",
             "war",
@@ -2781,6 +3453,142 @@ _DAMPENING_HINTS = (
     "افزایش نرخ بهره",
 )
 
+#: Stock-market headlines invert the usual polarity: a selloff *helps* gold.
+_EQUITY_SELLOFF_HINTS = (
+    "vix",
+    "rout",
+    "plunge",
+    "slump",
+    "selloff",
+    "sell-off",
+    "sells off",
+    "tumble",
+    "drop",
+    "fall",
+    "fell",
+    "fear",
+    "risk-off",
+    "ریزش بورس",
+    "سقوط سهام",
+    "افت بورس",
+    "ترس بازار",
+)
+_EQUITY_RISK_ON_HINTS = (
+    "stocks hit record",
+    "record high",
+    "record close",
+    "all-time high",
+    "wall street rallies",
+    "nasdaq jumps",
+    "rallies",
+    "rally",
+    "jumps",
+    "surges",
+    "soars",
+    "climb",
+    "risk-on",
+    "رکورد",
+    "جهش بورس",
+    "صعود بورس",
+)
+_EQUITY_STIMULUS_HINTS = (
+    "stimulus",
+    "pboc cut",
+    "beijing stimulus",
+    "محرک اقتصادی چین",
+)
+
+NEWS_TOPICS_FA: tuple[str, ...] = tuple(
+    str(rule["topic_fa"]) for rule in NEWS_TOPIC_RULES
+)
+
+#: ``(category_code, impact_code)`` -> one practical Persian causal sentence
+#: describing how the headline transmits into the ounce and melted gold.
+NEWS_ANALYSIS_MATRIX_FA: dict[tuple[str, str], str] = {
+    ("IRAN_MARKET", "DAMPENING"): (
+        "عرضه و حراج داخلی حباب سکه و آبشده را تخلیه می‌کند و اثر مستقیمی بر اونس جهانی ندارد."
+    ),
+    ("IRAN_MARKET", "SUPPORTIVE"): (
+        "فشار ارزی و تقاضای داخلی، آبشده و سکه را بالاتر می‌برد بدون آنکه اونس جهانی را جابه‌جا کند."
+    ),
+    ("IRAN_MARKET", "VOLATILE"): (
+        "بازار داخلی طلا و ارز در حالت انتظار است و تا روشن‌شدن سیاست ارزی، نوسان آبشده ادامه دارد."
+    ),
+    ("OUNCE_MACRO", "SUPPORTIVE"): (
+        "سیگنال کاهش نرخ بهره و تقاضای بانک‌های مرکزی اونس را بالا می‌برد و آبشده را با دلار همراه می‌کند."
+    ),
+    ("OUNCE_MACRO", "DAMPENING"): (
+        "دلار قوی‌تر و نرخ بهره بالاتر هزینه نگهداری طلا را بالا می‌برد و فشار نزولی بر اونس می‌آورد."
+    ),
+    ("OUNCE_MACRO", "VOLATILE"): (
+        "ابهام در داده‌های کلان اونس را دوطرفه نگه می‌دارد و جهت آبشده را به دلار می‌سپارد."
+    ),
+    ("GEOPOLITICS", "SUPPORTIVE"): (
+        "تنش ژئوپلیتیک تقاضای پناهگاه امن را فعال می‌کند و اول بر اونس و سپس بر آبشده اثر می‌گذارد."
+    ),
+    ("GEOPOLITICS", "DAMPENING"): (
+        "کاهش تنش سیاسی پرمیوم ریسک طلا را تخلیه می‌کند و فشار فروش موقت روی اونس می‌آورد."
+    ),
+    ("GEOPOLITICS", "VOLATILE"): (
+        "خبر سیاسی بدون نتیجه قطعی است و اثر آن بیشتر نوسان کوتاه‌مدت روی اونس و آبشده است."
+    ),
+    ("US_STOCKS", "SUPPORTIVE"): (
+        "ریزش وال‌استریت و جهش VIX سرمایه را به پناهگاه امن می‌برد و از اونس حمایت می‌کند."
+    ),
+    ("US_STOCKS", "DAMPENING"): (
+        "رالی ریسک‌پذیری سهام آمریکا سرمایه رقیب طلا را جذب می‌کند و اونس را در فشار نگه می‌دارد."
+    ),
+    ("US_STOCKS", "VOLATILE"): (
+        "معاملات متعادل وال‌استریت سیگنال واضحی برای طلا نمی‌سازد و اونس را در محدوده فعلی نگه می‌دارد."
+    ),
+    ("CN_ASIA_STOCKS", "SUPPORTIVE"): (
+        "افت بورس چین و آسیا تقاضای طلای فیزیکی و یوآن را تقویت می‌کند و به اونس کمک می‌رساند."
+    ),
+    ("CN_ASIA_STOCKS", "DAMPENING"): (
+        "بهبود بورس چین و آسیا اشتهای ریسک را بالا می‌برد و تقاضای پوششی طلا را کم می‌کند."
+    ),
+    ("CN_ASIA_STOCKS", "VOLATILE"): (
+        "بورس چین و آسیا در انتظار محرک اقتصادی است و اثر آن روی طلا محدود و دوطرفه می‌ماند."
+    ),
+    ("EU_GLOBAL_STOCKS", "SUPPORTIVE"): (
+        "ریزش بورس‌های اروپا و جهان گریز از ریسک را فعال می‌کند و تقاضای امن اونس را بالا می‌برد."
+    ),
+    ("EU_GLOBAL_STOCKS", "DAMPENING"): (
+        "رشد بورس‌های جهانی ریسک‌پذیری را بالا می‌برد و جذابیت نسبی طلا را کاهش می‌دهد."
+    ),
+    ("EU_GLOBAL_STOCKS", "VOLATILE"): (
+        "بورس‌های اروپا و جهان تعادل نسبی دارند و اثر انتقالی آن بر اونس خنثی است."
+    ),
+}
+
+_NEWS_ANALYSIS_FALLBACK_FA: dict[str, str] = {
+    "SUPPORTIVE": "این خبر تقاضای پناهگاه امن را تقویت می‌کند و به اونس و آبشده کمک می‌رساند.",
+    "DAMPENING": "این خبر فشار کاهنده بر حباب طلا می‌آورد و اشتهای ریسک را بالا می‌برد.",
+    "VOLATILE": "اثر این خبر دوطرفه است و تا روشن‌شدن جزئیات، نوسان طلا ادامه دارد.",
+}
+
+
+def news_causal_analysis_fa(category_code: object, impact_code: object) -> str:
+    """One practical Persian sentence on the ounce/melted-gold channel."""
+
+    impact = str(impact_code or "VOLATILE")
+    key = (str(category_code or ""), impact)
+    return NEWS_ANALYSIS_MATRIX_FA.get(key) or _NEWS_ANALYSIS_FALLBACK_FA.get(
+        impact, _NEWS_ANALYSIS_FALLBACK_FA["VOLATILE"]
+    )
+
+
+def news_equity_impact(text: str) -> str:
+    """Stock-to-gold polarity: selloff/fear helps gold, risk-on dampens it."""
+
+    if any(hint in text for hint in _EQUITY_STIMULUS_HINTS):
+        return "SUPPORTIVE"
+    if any(hint in text for hint in _EQUITY_SELLOFF_HINTS):
+        return "SUPPORTIVE"
+    if any(hint in text for hint in _EQUITY_RISK_ON_HINTS):
+        return "DAMPENING"
+    return "VOLATILE"
+
 
 def clean_news_title(title: object) -> str:
     """Strip HTML entities and the trailing ``- Source`` suffix."""
@@ -2791,17 +3599,21 @@ def clean_news_title(title: object) -> str:
 
 
 def classify_news_item(title: object) -> dict[str, str]:
-    """Map one headline onto a Persian topic tag and gold-impact badge."""
+    """Map one headline onto a Persian topic tag, category, and gold impact."""
 
     text = str(title or "").lower()
     topic = "اخبار سیاسی و ژئوپلیتیک"
+    category = "GEOPOLITICS"
     for rule in NEWS_TOPIC_RULES:
         if any(keyword in text for keyword in rule["keywords"]):
             topic = str(rule["topic_fa"])
+            category = str(rule["category_code"])
             break
     supportive = any(hint in text for hint in _SUPPORTIVE_HINTS)
     dampening = any(hint in text for hint in _DAMPENING_HINTS)
-    if topic == DOMESTIC_NEWS_TOPICS[0]:
+    if topic in EQUITY_NEWS_TOPICS:
+        impact = news_equity_impact(text)
+    elif topic == DOMESTIC_NEWS_TOPICS[0]:
         impact = "DAMPENING"
     elif topic == DOMESTIC_NEWS_TOPICS[1]:
         impact = "DAMPENING" if dampening else ("SUPPORTIVE" if supportive else "VOLATILE")
@@ -2813,8 +3625,11 @@ def classify_news_item(title: object) -> dict[str, str]:
         impact = "VOLATILE"
     return {
         "topic_fa": topic,
+        "category_code": category,
+        "category_label_fa": NEWS_CATEGORY_LABELS_FA[category],
         "impact_code": impact,
         "impact_fa": NEWS_IMPACT_LABELS_FA[impact],
+        "analysis_fa": news_causal_analysis_fa(category, impact),
     }
 
 
@@ -2877,15 +3692,34 @@ def enrich_news_item(item: object) -> dict[str, Any] | None:
         "published_epoch": int(_number(item.get("published_epoch"), default=0.0)),
         "published_fa": str(item.get("published_fa") or "—"),
         "topic_fa": classification["topic_fa"],
+        "category_code": classification["category_code"],
+        "category_label_fa": classification["category_label_fa"],
         "impact_code": classification["impact_code"],
         "impact_fa": classification["impact_fa"],
+        "analysis_fa": classification["analysis_fa"],
     }
 
 
+def build_news_categories() -> list[dict[str, str]]:
+    """Stable category tabs for the unified macro/equity news board."""
+
+    return [
+        {"code": code, "label_fa": NEWS_CATEGORY_LABELS_FA[code]}
+        for code in NEWS_CATEGORY_ORDER
+    ]
+
+
 def build_news_digest(
-    items: Sequence[Mapping[str, Any]] = (), *, limit: int = 8
+    items: Sequence[Mapping[str, Any]] = (),
+    *,
+    limit: int = DEFAULT_NEWS_DIGEST_LIMIT,
 ) -> list[dict[str, Any]]:
-    """Top global + domestic headlines, de-duplicated and recency ordered."""
+    """Category-complete headlines, de-duplicated and recency ordered.
+
+    Every macro/equity category present in the feed is seeded before the
+    remaining slots are filled by recency, so a burst of Iranian auction
+    headlines can never crowd out Wall Street or China coverage.
+    """
 
     enriched: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -2900,22 +3734,27 @@ def build_news_digest(
         enriched.append(item)
     enriched.sort(key=lambda item: item["published_epoch"], reverse=True)
     max_items = max(int(limit), 1)
-    domestic = [item for item in enriched if item["topic_fa"] in DOMESTIC_NEWS_TOPICS]
-    global_items = [
-        item for item in enriched if item["topic_fa"] not in DOMESTIC_NEWS_TOPICS
-    ]
-    half = max_items // 2
-    picked: list[dict[str, Any]] = list(domestic[:half])
-    for item in global_items:
-        if len(picked) >= max_items:
-            break
-        picked.append(item)
-    if len(picked) < max_items:
-        for item in enriched:
+    picked: list[dict[str, Any]] = []
+    passes = 2 if max_items >= 12 else 1
+    for _pass in range(passes):
+        for category in NEWS_CATEGORY_ORDER:
             if len(picked) >= max_items:
                 break
-            if item not in picked:
-                picked.append(item)
+            candidate = next(
+                (
+                    item
+                    for item in enriched
+                    if item["category_code"] == category and item not in picked
+                ),
+                None,
+            )
+            if candidate is not None:
+                picked.append(candidate)
+    for item in enriched:
+        if len(picked) >= max_items:
+            break
+        if item not in picked:
+            picked.append(item)
     picked.sort(key=lambda item: item["published_epoch"], reverse=True)
     return picked[:max_items]
 
@@ -3052,6 +3891,7 @@ def build_macro_event_intelligence(
     *,
     events: Iterable[Mapping[str, Any]] = (),
     news_items: Sequence[Mapping[str, Any]] = (),
+    global_markets: Iterable[Mapping[str, Any]] = (),
     now: datetime | None = None,
     gold_context: Mapping[str, Any] | None = None,
     custom_iran_events: Sequence[Mapping[str, Any]] = (),
@@ -3080,7 +3920,7 @@ def build_macro_event_intelligence(
         news_items=news_items,
         market_context=context,
     )
-    digest = build_news_digest(news_items, limit=8)
+    digest = build_news_digest(news_items, limit=DEFAULT_NEWS_DIGEST_LIMIT)
     stored_news = [
         item
         for item in (enrich_news_item(raw) for raw in list(news_items)[:40])
@@ -3114,14 +3954,14 @@ def build_macro_event_intelligence(
         "news": {
             "digest": digest,
             "items": stored_news,
-            "topics_fa": [
-                "اشتغال و نرخ بهره آمریکا",
-                "اونس جهانی و بانک‌های مرکزی",
-                "حراج طلا و سکه ایران",
-                "سیاست ارزی و دلار ایران",
-                "اخبار سیاسی و ژئوپلیتیک",
-            ],
+            "categories": build_news_categories(),
+            "topics_fa": list(NEWS_TOPICS_FA),
         },
+        "global_markets": build_global_markets_intelligence(
+            global_markets,
+            xau_usd=context["xau_eff_usd"],
+            melted_toman=context["melted_toman"],
+        ),
         "fetch_warning": fetch_warning,
         "sources": dict(sources or {}),
     }
