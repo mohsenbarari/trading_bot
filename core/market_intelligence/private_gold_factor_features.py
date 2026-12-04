@@ -15,6 +15,9 @@ interval ``(t - bar_seconds, t]``.  For that bar:
   contributes only when ``max(occurred_epoch, available_epoch) <= t -
   bar_seconds``, i.e. strictly before the target bar opens, so no
   contemporaneous information from inside ``(t - bar_seconds, t]`` can leak;
+* the adaptive motif ledger (Family 10) additionally requires a bucket's own
+  forward outcome window to close first: a bucket ending at ``u`` enters the
+  ledger only when ``u + horizon <= t - bar_seconds``;
 * the bar target price only uses offers *known* by ``t``, so a delayed
   backfill arrival can never rewrite a historical bar.
 
@@ -26,8 +29,9 @@ count.
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from itertools import islice
 from operator import itemgetter
@@ -35,7 +39,7 @@ import math
 from statistics import median
 from typing import Any, Mapping, Sequence
 
-FEATURE_VERSION = "private-gold-factor-v1"
+FEATURE_VERSION = "private-gold-factor-v2"
 
 # ``gold-parity-v1`` physical constants.  One Mesghal of 17-carat (705) gold
 # contains ``4.6083 * 0.705`` grams of fine gold; one troy ounce holds
@@ -88,6 +92,9 @@ FAMILY_GLOBAL_GOLD_DYNAMICS = "GLOBAL_GOLD_DYNAMICS"
 FAMILY_ORDER_FLOW_MICROSTRUCTURE = "ORDER_FLOW_MICROSTRUCTURE"
 FAMILY_REGIME_AND_CARRY_PRESSURE = "REGIME_AND_CARRY_PRESSURE"
 FAMILY_CAUSAL_AUTOREGRESSIVE_STATE = "CAUSAL_AUTOREGRESSIVE_STATE"
+FAMILY_MICRO_PULSE_AND_IGNITION = "MICRO_PULSE_AND_IGNITION"
+FAMILY_ADAPTIVE_ROTATING_MOTIF_SCORES = "ADAPTIVE_ROTATING_MOTIF_SCORES"
+FAMILY_MULTI_SCALE_HORIZON_STATE = "MULTI_SCALE_HORIZON_STATE"
 
 FEATURE_FAMILIES: tuple[str, ...] = (
     FAMILY_CALENDAR_JALALI,
@@ -98,9 +105,24 @@ FEATURE_FAMILIES: tuple[str, ...] = (
     FAMILY_ORDER_FLOW_MICROSTRUCTURE,
     FAMILY_REGIME_AND_CARRY_PRESSURE,
     FAMILY_CAUSAL_AUTOREGRESSIVE_STATE,
+    FAMILY_MICRO_PULSE_AND_IGNITION,
+    FAMILY_ADAPTIVE_ROTATING_MOTIF_SCORES,
+    FAMILY_MULTI_SCALE_HORIZON_STATE,
 )
 
-STRUCTURAL_FAMILIES: tuple[str, ...] = FEATURE_FAMILIES[:-1]
+# Families 8-11 are lagged *channel state*: legal only because every input is
+# known at or before ``t - bar_seconds``.  Families 1-7 stay the pure structural
+# set used by Model A, so ``STRUCTURAL_FEATURE_NAMES`` is byte-identical to v1.
+AUTOREGRESSIVE_FAMILIES: tuple[str, ...] = (
+    FAMILY_CAUSAL_AUTOREGRESSIVE_STATE,
+    FAMILY_MICRO_PULSE_AND_IGNITION,
+    FAMILY_ADAPTIVE_ROTATING_MOTIF_SCORES,
+    FAMILY_MULTI_SCALE_HORIZON_STATE,
+)
+
+STRUCTURAL_FAMILIES: tuple[str, ...] = tuple(
+    family for family in FEATURE_FAMILIES if family not in AUTOREGRESSIVE_FAMILIES
+)
 
 CALENDAR_JALALI_FEATURES: tuple[str, ...] = (
     "jalali_day_of_month",
@@ -203,6 +225,67 @@ CAUSAL_AUTOREGRESSIVE_STATE_FEATURES: tuple[str, ...] = (
     "lagged_today_tmr_carry_bps",
 )
 
+# Family 9: covert micro-pulse / silent-ignition microstructure.  Every input
+# offer satisfies ``effective_known_epoch <= t - bar_seconds``.
+MICRO_PULSE_AND_IGNITION_FEATURES: tuple[str, ...] = (
+    "lot2_share_15m",
+    "lot3_share_15m",
+    "lot3_buy_minus_sell_15m",
+    "odd_10k_ending_share_15m",
+    "rare_5k_ending_count_15m",
+    "high_digit_80_90k_sell_count_15m",
+    "mid_digit_30_60k_buy_count_15m",
+    "whale_physical_today_buy_lot3_60m",
+    "reverse_buy_lot23_count_15m",
+    "swim_sell_lot23_count_15m",
+    "contrarian_normal_sell_lot3_15m",
+    "rapid_burst_lt2s_share_15m",
+    "identical_motif_streak_max_15m",
+    "crossed_book_count_15m",
+    "unexplained_channel_ignition_15m_bps",
+    "swim_minus_normal_spread_60m_bps",
+    "physical_tmr_minus_normal_60m_bps",
+    "normal_tmr_minus_today_60m_bps",
+    "odd_gram_code_count_60m",
+)
+
+# Family 10: strictly causal rolling Empirical-Bayes motif ledger.  A bucket
+# outcome only enters the ledger once ``u + horizon <= t - bar_seconds``.
+ADAPTIVE_ROTATING_MOTIF_SCORES_FEATURES: tuple[str, ...] = (
+    "adaptive_pulse_2d_15m_bps",
+    "adaptive_pulse_7d_15m_bps",
+    "adaptive_pulse_21d_15m_bps",
+    "adaptive_pulse_7d_2h_bps",
+    "adaptive_pairgram_pulse_7d_bps",
+    "adaptive_top_bull_intensity_15m",
+    "adaptive_top_bear_intensity_15m",
+    "adaptive_regime_churn_2d_vs_21d",
+    "adaptive_pulse_periodic_7d_bps",
+    "adaptive_matured_motif_count",
+)
+
+# Family 11: multi-scale (2h / 1d / 7d) causal horizon state.
+MULTI_SCALE_HORIZON_STATE_FEATURES: tuple[str, ...] = (
+    "basis_zscore_7d",
+    "herat_ret_3d_bps",
+    "herat_ret_7d_bps",
+    "xau_ret_3d_bps",
+    "xau_ret_7d_bps",
+    "usdt_ret_3d_bps",
+    "usdt_ret_7d_bps",
+    "usdt_herat_spread_zscore_7d",
+    "cum_ofi_qty_24h",
+    "cum_lot3_imbalance_24h",
+    "cum_adaptive_pulse_24h",
+)
+
+AUTOREGRESSIVE_FEATURE_NAMES: tuple[str, ...] = (
+    CAUSAL_AUTOREGRESSIVE_STATE_FEATURES
+    + MICRO_PULSE_AND_IGNITION_FEATURES
+    + ADAPTIVE_ROTATING_MOTIF_SCORES_FEATURES
+    + MULTI_SCALE_HORIZON_STATE_FEATURES
+)
+
 # Pure exogenous structural features for Model A (excludes ``union_to_parity_bps``
 # because Gold Union quotes melted gold itself, and excludes monotonic
 # ``jalali_day_of_year`` / ``jalali_doy_*`` when history < 1 full solar year so
@@ -242,7 +325,7 @@ STRUCTURAL_FEATURE_NAMES: tuple[str, ...] = (
 )
 
 FULL_FEATURE_NAMES: tuple[str, ...] = (
-    STRUCTURAL_FEATURE_NAMES + CAUSAL_AUTOREGRESSIVE_STATE_FEATURES
+    STRUCTURAL_FEATURE_NAMES + AUTOREGRESSIVE_FEATURE_NAMES
 )
 
 FEATURE_FAMILY_MAP: dict[str, str] = {
@@ -263,6 +346,18 @@ FEATURE_FAMILY_MAP: dict[str, str] = {
         name: FAMILY_CAUSAL_AUTOREGRESSIVE_STATE
         for name in CAUSAL_AUTOREGRESSIVE_STATE_FEATURES
     },
+    **{
+        name: FAMILY_MICRO_PULSE_AND_IGNITION
+        for name in MICRO_PULSE_AND_IGNITION_FEATURES
+    },
+    **{
+        name: FAMILY_ADAPTIVE_ROTATING_MOTIF_SCORES
+        for name in ADAPTIVE_ROTATING_MOTIF_SCORES_FEATURES
+    },
+    **{
+        name: FAMILY_MULTI_SCALE_HORIZON_STATE
+        for name in MULTI_SCALE_HORIZON_STATE_FEATURES
+    },
 }
 
 FAMILY_FEATURE_NAMES: dict[str, tuple[str, ...]] = {
@@ -274,6 +369,9 @@ FAMILY_FEATURE_NAMES: dict[str, tuple[str, ...]] = {
     FAMILY_ORDER_FLOW_MICROSTRUCTURE: ORDER_FLOW_MICROSTRUCTURE_FEATURES,
     FAMILY_REGIME_AND_CARRY_PRESSURE: REGIME_AND_CARRY_PRESSURE_FEATURES,
     FAMILY_CAUSAL_AUTOREGRESSIVE_STATE: CAUSAL_AUTOREGRESSIVE_STATE_FEATURES,
+    FAMILY_MICRO_PULSE_AND_IGNITION: MICRO_PULSE_AND_IGNITION_FEATURES,
+    FAMILY_ADAPTIVE_ROTATING_MOTIF_SCORES: ADAPTIVE_ROTATING_MOTIF_SCORES_FEATURES,
+    FAMILY_MULTI_SCALE_HORIZON_STATE: MULTI_SCALE_HORIZON_STATE_FEATURES,
 }
 
 IRANIAN_WEEKDAY_LABELS: tuple[str, ...] = (
@@ -322,6 +420,58 @@ EXTERNAL_SERIES: tuple[str, ...] = (
 
 TARGET_TRADE_FORM = "PAPER_NORMAL"
 TARGET_SETTLEMENT = "TOMORROW"
+
+# ---------------------------------------------------------------------------
+# V2 multi-horizon / submarket contracts
+# ---------------------------------------------------------------------------
+
+# ``(name, horizon_seconds, tolerance_seconds)``.  The forward bar is the
+# nearest *active* bar to ``t + horizon`` inside the tolerance band; it is only
+# ever read after the fact and never feeds a feature.
+FORWARD_HORIZONS: tuple[tuple[str, int, int], ...] = (
+    ("15m", 900, 300),
+    ("2h", 7_200, 900),
+    ("1d", 86_400, 14_400),
+    ("7d", 604_800, 43_200),
+)
+
+SUBMARKET_KEYS: tuple[str, ...] = (
+    "PAPER_NORMAL_TODAY",
+    "PHYSICAL_TODAY",
+    "PHYSICAL_TOMORROW",
+    "PAPER_SWIM_TOMORROW",
+    "PAPER_REVERSE_TOMORROW_BUY",
+    "PAPER_REVERSE_TOMORROW_SELL",
+)
+
+# ``(trade_form, settlement, side or None)`` selector per submarket.
+SUBMARKET_SELECTORS: dict[str, tuple[str, str, str | None]] = {
+    "PAPER_NORMAL_TODAY": ("PAPER_NORMAL", "TODAY", None),
+    "PHYSICAL_TODAY": ("PHYSICAL", "TODAY", None),
+    "PHYSICAL_TOMORROW": ("PHYSICAL", "TOMORROW", None),
+    "PAPER_SWIM_TOMORROW": ("PAPER_SWIM", "TOMORROW", None),
+    "PAPER_REVERSE_TOMORROW_BUY": ("PAPER_REVERSE", "TOMORROW", "BUY"),
+    "PAPER_REVERSE_TOMORROW_SELL": ("PAPER_REVERSE", "TOMORROW", "SELL"),
+}
+
+SUBMARKET_LOOKUP: dict[tuple[str, str, str | None], str] = {
+    selector: key for key, selector in SUBMARKET_SELECTORS.items()
+}
+
+# Family 10 motif-ledger constants.
+# ``0..9`` for ``(price % 100_000) // 10_000`` (00k..90k Toman), ``10`` for rare
+# 5,000-Toman / odd endings (``price % 10_000 != 0``), ``11`` when price <= 0.
+MOTIF_ENDING_BUCKETS = 12
+MOTIF_PAIRGRAM_MAX_GAP_SECONDS = 15.0
+MOTIF_SHRINKAGE = 25.0
+MOTIF_HALF_LIVES_SECONDS: tuple[float, ...] = (
+    2 * 86_400.0,
+    7 * 86_400.0,
+    21 * 86_400.0,
+)
+MOTIF_LEDGER_15M_SECONDS = 900
+MOTIF_LEDGER_2H_SECONDS = 7_200
+MOTIF_PERIODIC_DAYS: tuple[int, ...] = (6, 7, 8)
 
 # Deferred settlement tags emitted by ``private_gold_scrubber`` for
 # "یکشنبه" / "پس‌فردا" / "شنبه" style deferred offers.
@@ -622,6 +772,10 @@ class ScrubbedOfferTick:
     scrub_status: str = "CLEAN"
     is_ml_spot_eligible: bool = False
     deferred_day_tag: str | None = None
+    # Optional gram weight parsed from the (already scrubbed) description tail.
+    # ``odd_gram`` means ``gram_weight_note % 100 != 0``; the default keeps every
+    # v1 construction site byte-identical.
+    gram_weight_note: int | None = None
 
     @property
     def effective_known_epoch(self) -> float:
@@ -670,6 +824,17 @@ class CausalBarDataset:
     target_fwd_basis_change_15m_bps: tuple[float, ...]
     eligible_offer_count: tuple[int, ...]
     features: Mapping[str, tuple[float, ...]]
+    # V2 forward targets keyed by ``("15m", "2h", "1d", "7d")``.  Defaulted so
+    # every v1 caller keeps working untouched.
+    forward_basis_change_bps: Mapping[str, tuple[float, ...]] = field(
+        default_factory=dict
+    )
+    forward_price_return_bps: Mapping[str, tuple[float, ...]] = field(
+        default_factory=dict
+    )
+    submarket_spread_bps: Mapping[str, tuple[float, ...]] = field(
+        default_factory=dict
+    )
 
     def __len__(self) -> int:
         return len(self.bar_end_epoch)
@@ -695,6 +860,21 @@ class CausalBarDataset:
             raise KeyError(f"unknown target column: {name}")
         return tuple(getattr(self, name))
 
+    def forward_basis_change(self, horizon: str) -> tuple[float, ...]:
+        """Forward basis-change labels for one V2 horizon (or empty)."""
+
+        return tuple(self.forward_basis_change_bps.get(horizon, ()))
+
+    def forward_price_return(self, horizon: str) -> tuple[float, ...]:
+        """Forward log price-return labels (bps) for one V2 horizon."""
+
+        return tuple(self.forward_price_return_bps.get(horizon, ()))
+
+    def submarket_spread(self, key: str) -> tuple[float, ...]:
+        """Concurrent submarket spread labels (bps) for one submarket key."""
+
+        return tuple(self.submarket_spread_bps.get(key, ()))
+
     def finite_forward_labels(self) -> tuple[float, ...]:
         return tuple(
             value if math.isfinite(value) else float("nan")
@@ -717,6 +897,9 @@ def empty_bar_dataset(bar_seconds: int = DEFAULT_BAR_SECONDS) -> CausalBarDatase
         target_fwd_basis_change_15m_bps=(),
         eligible_offer_count=(),
         features={name: () for name in FULL_FEATURE_NAMES},
+        forward_basis_change_bps={name: () for name, _, _ in FORWARD_HORIZONS},
+        forward_price_return_bps={name: () for name, _, _ in FORWARD_HORIZONS},
+        submarket_spread_bps={key: () for key in SUBMARKET_KEYS},
     )
 
 
@@ -835,6 +1018,357 @@ class _RegimeAgg(_FlowAgg):
         self.reverse_sell_n -= other.reverse_sell_n
 
 
+
+
+# ---------------------------------------------------------------------------
+# Family 9/10/11 support: micro counters, rolling stats, motif ledger
+# ---------------------------------------------------------------------------
+
+_MICRO_FIELD_NAMES: tuple[str, ...] = (
+    "lot2",
+    "lot3",
+    "lot3_buy",
+    "lot3_sell",
+    "odd_50k",
+    "rare_5k",
+    "high_digit_sell",
+    "mid_digit_buy",
+    "physical_today_buy_lot3",
+    "reverse_buy_lot23",
+    "swim_sell_lot23",
+    "normal_sell_lot3",
+    "odd_gram",
+    "normal_tmr_sum",
+    "normal_tmr_n",
+    "normal_today_sum",
+    "normal_today_n",
+    "physical_tmr_sum",
+    "physical_tmr_n",
+    "physical_today_sum",
+    "physical_today_n",
+    "swim_tmr_sum",
+    "swim_tmr_n",
+    "reverse_tmr_buy_sum",
+    "reverse_tmr_buy_n",
+    "reverse_tmr_sell_sum",
+    "reverse_tmr_sell_n",
+)
+
+
+@dataclass(slots=True)
+class _MicroAgg:
+    """Lot / price-ending / submarket counters for one bucket or window."""
+
+    lot2: float = 0.0
+    lot3: float = 0.0
+    lot3_buy: float = 0.0
+    lot3_sell: float = 0.0
+    odd_50k: float = 0.0
+    rare_5k: float = 0.0
+    high_digit_sell: float = 0.0
+    mid_digit_buy: float = 0.0
+    physical_today_buy_lot3: float = 0.0
+    reverse_buy_lot23: float = 0.0
+    swim_sell_lot23: float = 0.0
+    normal_sell_lot3: float = 0.0
+    odd_gram: float = 0.0
+    normal_tmr_sum: float = 0.0
+    normal_tmr_n: float = 0.0
+    normal_today_sum: float = 0.0
+    normal_today_n: float = 0.0
+    physical_tmr_sum: float = 0.0
+    physical_tmr_n: float = 0.0
+    physical_today_sum: float = 0.0
+    physical_today_n: float = 0.0
+    swim_tmr_sum: float = 0.0
+    swim_tmr_n: float = 0.0
+    reverse_tmr_buy_sum: float = 0.0
+    reverse_tmr_buy_n: float = 0.0
+    reverse_tmr_sell_sum: float = 0.0
+    reverse_tmr_sell_n: float = 0.0
+
+    def add_offer(
+        self,
+        *,
+        price: float,
+        quantity: float,
+        side: str,
+        trade_form: str,
+        settlement: str,
+        gram_weight_note: int | None,
+        is_spot_clean: bool = True,
+    ) -> None:
+        if price > 0.0:
+            price_int = int(round(price))
+            rem100k = price_int % 100_000
+            rem10k = price_int % 10_000
+            ending10k = rem100k // 10_000
+            if rem100k not in (0, 50_000):
+                self.odd_50k += 1.0
+            if rem10k == 5_000:
+                self.rare_5k += 1.0
+            if side == "SELL" and rem10k == 0 and ending10k in (8, 9):
+                self.high_digit_sell += 1.0
+            if side == "BUY" and rem10k == 0 and ending10k in (3, 6):
+                self.mid_digit_buy += 1.0
+            if is_spot_clean:
+                if trade_form == "PAPER_NORMAL" and settlement == "TOMORROW":
+                    self.normal_tmr_sum += price
+                    self.normal_tmr_n += 1.0
+                elif trade_form == "PAPER_NORMAL" and settlement == "TODAY":
+                    self.normal_today_sum += price
+                    self.normal_today_n += 1.0
+                elif trade_form == "PHYSICAL" and settlement == "TOMORROW":
+                    self.physical_tmr_sum += price
+                    self.physical_tmr_n += 1.0
+                elif trade_form == "PHYSICAL" and settlement == "TODAY":
+                    self.physical_today_sum += price
+                    self.physical_today_n += 1.0
+                elif trade_form == "PAPER_SWIM" and settlement == "TOMORROW":
+                    self.swim_tmr_sum += price
+                    self.swim_tmr_n += 1.0
+                elif trade_form == "PAPER_REVERSE" and settlement == "TOMORROW":
+                    if side == "BUY":
+                        self.reverse_tmr_buy_sum += price
+                        self.reverse_tmr_buy_n += 1.0
+                    elif side == "SELL":
+                        self.reverse_tmr_sell_sum += price
+                        self.reverse_tmr_sell_n += 1.0
+        if quantity > 0.0:
+            lot = int(quantity + 0.5)
+            if lot == 2:
+                self.lot2 += 1.0
+            elif lot == 3:
+                self.lot3 += 1.0
+                if side == "BUY":
+                    self.lot3_buy += 1.0
+                elif side == "SELL":
+                    self.lot3_sell += 1.0
+            if lot in (2, 3):
+                if trade_form == "PAPER_REVERSE" and side == "BUY":
+                    self.reverse_buy_lot23 += 1.0
+                elif trade_form == "PAPER_SWIM" and side == "SELL":
+                    self.swim_sell_lot23 += 1.0
+            if lot == 3:
+                if trade_form == "PHYSICAL" and settlement == "TODAY" and side == "BUY":
+                    self.physical_today_buy_lot3 += 1.0
+                elif trade_form == "PAPER_NORMAL" and side == "SELL":
+                    self.normal_sell_lot3 += 1.0
+        if gram_weight_note is not None and int(gram_weight_note) % 100 != 0:
+            self.odd_gram += 1.0
+
+    def add_other(self, other: "_MicroAgg") -> None:
+        for name in _MICRO_FIELD_NAMES:
+            setattr(self, name, getattr(self, name) + getattr(other, name))
+
+    def subtract_other(self, other: "_MicroAgg") -> None:
+        for name in _MICRO_FIELD_NAMES:
+            setattr(self, name, getattr(self, name) - getattr(other, name))
+
+
+def _mean_price(total: float, count: float) -> float:
+    return total / count if count > 0.0 else 0.0
+
+
+def _clamped_lot(quantity: float) -> int:
+    """Discrete lot in ``0..3``: the private channel only ever posts 1/2/3."""
+
+    if quantity <= 0.0:
+        return 0
+    lot = int(quantity + 0.5)
+    if lot < 1:
+        return 1
+    return lot if lot <= 3 else 3
+
+
+def price_ending_bucket(price: float) -> int:
+    """Toman 10k ending bucket ``0..9`` (00k..90k), ``10`` for odd 5k, ``11`` unknown."""
+
+    if price <= 0.0:
+        return MOTIF_ENDING_BUCKETS - 1
+    price_int = int(round(price))
+    if (price_int % 10_000) != 0:
+        return 10
+    return (price_int % 100_000) // 10_000
+
+
+_ending_bucket = price_ending_bucket
+
+
+def _motif_key(
+    trade_form: str, settlement: str, side: str, quantity: float, price: float
+) -> tuple:
+    """Discrete, privacy-minimized motif identity ``(form, settlement, side, lot, ending)``."""
+
+    return (
+        trade_form,
+        settlement,
+        side,
+        _clamped_lot(quantity),
+        _ending_bucket(price),
+    )
+
+
+@dataclass(slots=True)
+class _RollingWindow:
+    """Fixed-length causal rolling mean/stdev with O(1) updates."""
+
+    limit: int
+    values: deque = field(default_factory=deque)
+    total: float = 0.0
+    squared: float = 0.0
+
+    def append(self, value: float) -> None:
+        self.values.append(value)
+        self.total += value
+        self.squared += value * value
+        while len(self.values) > self.limit:
+            old = self.values.popleft()
+            self.total -= old
+            self.squared -= old * old
+
+    def mean(self) -> float:
+        count = len(self.values)
+        return self.total / count if count else 0.0
+
+    def stdev(self) -> float:
+        count = len(self.values)
+        if count < 2:
+            return 0.0
+        mean = self.total / count
+        variance = self.squared / count - mean * mean
+        return math.sqrt(variance) if variance > 0.0 else 0.0
+
+    def zscore(self) -> float:
+        if not self.values:
+            return 0.0
+        stdev = self.stdev()
+        if stdev <= 1e-9:
+            return 0.0
+        return (self.values[-1] - self.mean()) / stdev
+
+
+@dataclass(slots=True)
+class _DecayedSum:
+    """Lazily decayed exponential sum for one (motif, half-life) cell."""
+
+    last_epoch: float = 0.0
+    weight: float = 0.0
+    weighted_return: float = 0.0
+
+
+class _MotifLedger:
+    """Strictly causal rolling Empirical-Bayes motif ledger.
+
+    A bucket ``b`` ending at ``u`` contributes its ``15m`` (``2h``) outcome only
+    when ``u + horizon <= t - bar_seconds``, i.e. strictly before the current
+    bar ``(t - bar_seconds, t]`` opens.  Nothing here is written after that
+    point, so the emitted scores are bit-for-bit independent of any offer,
+    price, or quote at or after ``t - bar_seconds``.
+    """
+
+    __slots__ = ("_fifteen", "_two_hour", "_daily")
+
+    def __init__(self) -> None:
+        self._fifteen: dict[tuple[Any, int], _DecayedSum] = {}
+        self._two_hour: dict[tuple[Any, int], _DecayedSum] = {}
+        self._daily: dict[Any, dict[int, list[float]]] = {}
+
+    @staticmethod
+    def _accumulate(
+        table: dict[tuple[Any, int], _DecayedSum],
+        motif_counts: Mapping[Any, int],
+        outcome_bps: float,
+        epoch: float,
+    ) -> None:
+        if not motif_counts:
+            return
+        ln2 = math.log(2.0)
+        factors: dict[tuple[float, int], float] = {}
+        for motif, count in motif_counts.items():
+            weight = float(count)
+            contribution = weight * outcome_bps
+            for index, half_life in enumerate(MOTIF_HALF_LIVES_SECONDS):
+                key = (motif, index)
+                cell = table.get(key)
+                if cell is None:
+                    table[key] = _DecayedSum(epoch, weight, contribution)
+                    continue
+                delta = epoch - cell.last_epoch
+                if delta <= 0.0:
+                    factor = 1.0
+                else:
+                    cache_key = (delta, index)
+                    factor = factors.get(cache_key)
+                    if factor is None:
+                        factor = math.exp(-ln2 * delta / half_life)
+                        factors[cache_key] = factor
+                cell.weight = cell.weight * factor + weight
+                cell.weighted_return = cell.weighted_return * factor + contribution
+                if epoch > cell.last_epoch:
+                    cell.last_epoch = epoch
+
+    def update_15m(
+        self, motif_counts: Mapping[Any, int], outcome_bps: float, epoch: float
+    ) -> None:
+        self._accumulate(self._fifteen, motif_counts, outcome_bps, epoch)
+
+    def update_2h(
+        self, motif_counts: Mapping[Any, int], outcome_bps: float, epoch: float
+    ) -> None:
+        self._accumulate(self._two_hour, motif_counts, outcome_bps, epoch)
+
+    def update_daily(
+        self, motif_counts: Mapping[Any, int], raw_return_bps: float, epoch: float
+    ) -> None:
+        day = int(epoch) // 86_400
+        for motif, count in motif_counts.items():
+            days = self._daily.get(motif)
+            if days is None:
+                days = {}
+                self._daily[motif] = days
+            cell = days.get(day)
+            if cell is None:
+                days[day] = [float(count), float(count) * raw_return_bps]
+            else:
+                cell[0] += float(count)
+                cell[1] += float(count) * raw_return_bps
+        if len(self._daily) > 4_096:  # pragma: no cover - defensive bound
+            self._prune_daily(day)
+
+    def _prune_daily(self, day: int) -> None:
+        horizon = day - max(MOTIF_PERIODIC_DAYS) - 1
+        for motif in list(self._daily):
+            days = self._daily[motif]
+            for stale in [key for key in days if key < horizon]:
+                del days[stale]
+            if not days:
+                del self._daily[motif]
+
+    def alpha(self, motif: Any, horizon: str, half_life_index: int) -> float:
+        table = self._fifteen if horizon == "15m" else self._two_hour
+        cell = table.get((motif, half_life_index))
+        if cell is None or cell.weight <= 0.0:
+            return 0.0
+        return cell.weighted_return / (cell.weight + MOTIF_SHRINKAGE)
+
+    def periodic_alpha(self, motif: Any, day: int) -> float:
+        days = self._daily.get(motif)
+        if not days:
+            return 0.0
+        weight = 0.0
+        weighted_return = 0.0
+        for offset in MOTIF_PERIODIC_DAYS:
+            cell = days.get(day - offset)
+            if cell is not None:
+                weight += cell[0]
+                weighted_return += cell[1]
+        if weight <= 0.0:
+            return 0.0
+        return weighted_return / (weight + MOTIF_SHRINKAGE)
+
+    def matured_motifs(self) -> int:
+        return len({motif for motif, _ in self._fifteen})
 
 
 # ---------------------------------------------------------------------------
@@ -1026,8 +1560,13 @@ class _CausalBarBuilder:
         self._lag_60 = max(1, 3_600 // step)
         self._lag_240 = max(1, 14_400 // step)
         self._lag_1440 = max(1, 86_400 // step)
+        self._lag_4320 = max(1, 3 * 86_400 // step)
+        self._lag_10080 = max(1, 7 * 86_400 // step)
         self._snapshots: deque[_Snapshot] = deque(
-            maxlen=self._lag_1440 + self._window_60 + 4
+            maxlen=max(
+                self._lag_10080 + 4,
+                self._lag_1440 + self._window_60 + 4,
+            )
         )
 
         self._rows = [
@@ -1044,6 +1583,9 @@ class _CausalBarBuilder:
                 str(offer.scrub_status),
                 bool(offer.is_ml_spot_eligible),
                 offer.deferred_day_tag,
+                None
+                if offer.gram_weight_note is None
+                else int(offer.gram_weight_note),
             )
             for offer in offers
         ]
@@ -1087,10 +1629,56 @@ class _CausalBarBuilder:
         self._recent_key: tuple[int, int] | None = None
         self._recent_cache: list[_Snapshot] = []
 
+        # -- V2 family state (Families 9-11) --------------------------------
+        self._micro15 = _MicroAgg()
+        self._micro60 = _MicroAgg()
+        self._micro_buckets: dict[int, _MicroAgg] = {}
+        # Per-bucket, per-offer ``(occurred, price, motif)`` tuples: the raw
+        # material for burst/streak/crossed-book and window motif scores.
+        self._offer_log: dict[int, list[tuple[float, float, tuple]]] = {}
+        self._pending_motifs: dict[int, tuple[dict[tuple, int], dict[tuple, int]]] = {}
+        # Causal reference price timeline: bucket index -> mean
+        # ``PAPER_NORMAL TOMORROW`` price, appended only when that bucket is
+        # complete for every offer known by its own right edge.
+        self._price_buckets: list[int] = []
+        self._price_values: list[float] = []
+        self._ledger = _MotifLedger()
+        self._ret15_history: deque[tuple[int, float]] = deque(
+            maxlen=max(2, 86_400 // step + 2)
+        )
+        self._ret120_history: deque[tuple[int, float]] = deque(
+            maxlen=max(2, 86_400 // step + 2)
+        )
+        self._ret15_sum = 0.0
+        self._ret120_sum = 0.0
+        self._matured_bucket_15 = -1
+        self._matured_bucket_120 = -1
+        self._finalized_bucket = -1
+        self._micro_lo15 = 0
+        self._micro_lo60 = 0
+        self._micro_lo240 = 0
+        self._last_motif_offer: tuple[float, tuple] | None = None
+        self._window_offer_key: int | None = None
+        self._window_offer_cache: list[tuple[float, float, tuple]] = []
+        self._scan_key: int | None = None
+        self._scan_cache: tuple = (0.0, 0.0, 0.0, {}, {}, 0)
+        self._basis_window = _RollingWindow(self._lag_10080)
+        self._spread_window = _RollingWindow(self._lag_10080)
+        self._bucket_flow_24h: deque[tuple[int, float, float, float]] = deque(
+            maxlen=max(1, 86_400 // step + 2)
+        )
+        self._flow_24h_sums: list[float] = [0.0, 0.0, 0.0]
+
         if self._rows:
             first_bucket = int(self._rows[0][0]) // step + 1
             self._last_index = int(self._rows[-1][0]) // step + 1
             self._start_index = max(0, first_bucket - (self._lag_1440 + self._window_60))
+            self._micro_lo15 = self._start_index
+            self._micro_lo60 = self._start_index
+            self._micro_lo240 = self._start_index
+            self._matured_bucket_15 = self._start_index - 1
+            self._matured_bucket_120 = self._start_index - 1
+            self._finalized_bucket = self._start_index - 1
         else:
             self._last_index = -1
             self._start_index = 0
@@ -1207,6 +1795,39 @@ class _CausalBarBuilder:
                 )
             if bucket > index - self._window_240 - 1:
                 self._count240 += 1.0
+            if bucket > self._finalized_bucket:
+                # Family 9/10 bookkeeping is only accumulated for buckets that
+                # are not yet finalised, so a late backfill can never rewrite a
+                # bucket whose motif ledger entry already matured.
+                micro = self._micro_buckets.get(bucket)
+                if micro is None:
+                    micro = _MicroAgg()
+                    self._micro_buckets[bucket] = micro
+                is_spot_clean = (
+                    not is_deferred
+                    and not is_conditional
+                    and row[7] != "QUARANTINED_OUTLIER"
+                )
+                micro.add_offer(
+                    price=price,
+                    quantity=quantity,
+                    side=side,
+                    trade_form=trade_form,
+                    settlement=row[3],
+                    gram_weight_note=row[10],
+                    is_spot_clean=is_spot_clean,
+                )
+                offer_log = self._offer_log.get(bucket)
+                if offer_log is None:
+                    offer_log = []
+                    self._offer_log[bucket] = offer_log
+                offer_log.append(
+                    (
+                        occurred,
+                        price,
+                        _motif_key(trade_form, row[3], side, quantity, price),
+                    )
+                )
         self._activation_pointer = pointer
 
 
@@ -1248,8 +1869,18 @@ class _CausalBarBuilder:
         self._snapshots.append(snapshot)
         return snapshot
 
-    def _collect_target_prices(self, index: int, t: int) -> list[float]:
-        """Eligible ``PAPER_NORMAL TOMORROW`` prices already known by ``t``."""
+    def _collect_target_prices(
+        self,
+        index: int,
+        t: int,
+        submarket_prices: dict[str, list[float]] | None = None,
+    ) -> list[float]:
+        """Eligible ``PAPER_NORMAL TOMORROW`` prices already known by ``t``.
+
+        When ``submarket_prices`` is supplied it is filled with the same bucket's
+        per-submarket prices so the concurrent spread targets come from one
+        single scan.
+        """
 
         rows = self._rows
         pointer = self._target_pointer
@@ -1262,15 +1893,280 @@ class _CausalBarBuilder:
             if bucket > index:
                 break
             pointer += 1
-            if bucket < index or row[5] is None or not row[8]:
+            if bucket < index:
                 continue
-            if row[2] != TARGET_TRADE_FORM or row[3] != TARGET_SETTLEMENT:
+            price = row[5]
+            if price is None or row[1] > t:
                 continue
-            if row[1] > t:
+            trade_form = row[2]
+            settlement = row[3]
+            is_spot_clean = (
+                row[9] is None
+                and row[7]
+                not in (
+                    "QUARANTINED_OUTLIER",
+                    "TAGGED_DEFERRED_SETTLEMENT",
+                    "TAGGED_CONDITIONAL_OFFER",
+                )
+            )
+            if submarket_prices is not None and is_spot_clean:
+                key = SUBMARKET_LOOKUP.get((trade_form, settlement, row[4]))
+                if key is None:
+                    key = SUBMARKET_LOOKUP.get((trade_form, settlement, None))
+                if key is not None:
+                    submarket_prices[key].append(price)
+            if not row[8]:
                 continue
-            prices.append(row[5])
+            if trade_form != TARGET_TRADE_FORM or settlement != TARGET_SETTLEMENT:
+                continue
+            prices.append(price)
         self._target_pointer = pointer
         return prices
+
+    # -- V2 bucket finalisation, maturation, and causal price timeline ------
+
+    def _finalize_bucket(self, bucket: int) -> None:
+        """Freeze bucket ``bucket`` once every offer known by ``bucket * step``
+        has been activated, then publish it to the Family 9/10 state."""
+
+        if bucket <= self._finalized_bucket:
+            return
+        self._finalized_bucket = bucket
+        micro = self._micro_buckets.get(bucket)
+        offer_log = self._offer_log.get(bucket)
+        motif_counts: dict[tuple, int] = {}
+        pairgram_counts: dict[tuple, int] = {}
+        if offer_log:
+            offer_log.sort(key=itemgetter(0))
+            previous = self._last_motif_offer
+            for occurred, _price, motif in offer_log:
+                motif_counts[motif] = motif_counts.get(motif, 0) + 1
+                if (
+                    previous is not None
+                    and 0.0 <= occurred - previous[0] <= MOTIF_PAIRGRAM_MAX_GAP_SECONDS
+                ):
+                    pair = (previous[1], motif)
+                    pairgram_counts[pair] = pairgram_counts.get(pair, 0) + 1
+                previous = (occurred, motif)
+            self._last_motif_offer = previous
+        self._pending_motifs[bucket] = (motif_counts, pairgram_counts)
+        # Every bucket enters the 15m / 60m micro windows exactly once, at the
+        # bar where it becomes complete; it leaves only by the monotone pointer.
+        if micro is not None:
+            self._micro15.add_other(micro)
+            self._micro60.add_other(micro)
+        price = 0.0
+        if micro is not None and micro.normal_tmr_n > 0.0:
+            price = micro.normal_tmr_sum / micro.normal_tmr_n
+        if price > 0.0:
+            self._price_buckets.append(bucket)
+            self._price_values.append(price)
+        # 24h cumulative state: only values known at ``bucket * step``.
+        ofi_qty = 0.0
+        lot3_imbalance = 0.0
+        pulse = 0.0
+        flow = self._buckets.get(bucket)
+        if flow is not None:
+            ofi_qty = flow.buy_qty - flow.sell_qty
+        if micro is not None:
+            lot3_imbalance = micro.lot3_buy - micro.lot3_sell
+        if micro is not None and motif_counts:
+            total = float(sum(motif_counts.values()))
+            if total > 0.0:
+                pulse = sum(
+                    count * self._ledger.alpha(motif, "15m", 1)
+                    for motif, count in motif_counts.items()
+                ) / total
+        self._bucket_flow_24h.append((bucket, ofi_qty, lot3_imbalance, pulse))
+        sums = self._flow_24h_sums
+        sums[0] += ofi_qty
+        sums[1] += lot3_imbalance
+        sums[2] += pulse
+
+    def _retire_micro(self, index: int) -> None:
+        """Drop buckets that left the 15m / 60m / 240m windows."""
+
+        micro_buckets = self._micro_buckets
+        while self._micro_lo15 <= index - self._window_15 - 1:
+            agg = micro_buckets.get(self._micro_lo15)
+            if agg is not None:
+                self._micro15.subtract_other(agg)
+            self._micro_lo15 += 1
+        while self._micro_lo60 <= index - self._window_60 - 1:
+            agg = micro_buckets.get(self._micro_lo60)
+            if agg is not None:
+                self._micro60.subtract_other(agg)
+            self._micro_lo60 += 1
+        while self._micro_lo240 <= index - self._window_240 - 1:
+            micro_buckets.pop(self._micro_lo240, None)
+            self._offer_log.pop(self._micro_lo240, None)
+            self._micro_lo240 += 1
+        cutoff = index - self._lag_1440 - 1
+        while self._bucket_flow_24h and self._bucket_flow_24h[0][0] <= cutoff:
+            _, ofi_qty, lot3_imbalance, pulse = self._bucket_flow_24h.popleft()
+            self._flow_24h_sums[0] -= ofi_qty
+            self._flow_24h_sums[1] -= lot3_imbalance
+            self._flow_24h_sums[2] -= pulse
+
+    def _price_at(self, epoch: float) -> float:
+        """Latest reference channel price whose bucket right edge is ``<= epoch``."""
+
+        if not self._price_buckets:
+            return 0.0
+        limit = int(epoch) // self.step
+        position = bisect_right(self._price_buckets, limit) - 1
+        if position < 0:
+            return 0.0
+        return self._price_values[position]
+
+    @staticmethod
+    def _trailing_mean(history: deque, total: float, epoch: int) -> tuple[float, float]:
+        """Trailing 24h mean of already-matured bucket returns with O(1) amortised cost."""
+
+        count = len(history)
+        if count == 0:
+            return 0.0, 0.0
+        while history and history[0][0] < epoch - 86_400:
+            total -= history.popleft()[1]
+            count -= 1
+        return (total / count if count else 0.0), total
+
+    def _mature_motifs(self, index: int) -> None:
+        """Admit only buckets whose outcome window closed before ``t - step``.
+
+        For bucket ``b`` with right edge ``u = b * step`` the 15m outcome needs
+        ``u + 900 <= t - step`` and the 2h outcome ``u + 7200 <= t - step``.
+        Both conditions are evaluated against the *finalised* buckets only, so
+        an unmatured window can never be read.
+        """
+
+        step = self.step
+        ledger = self._ledger
+        lag_15 = max(1, MOTIF_LEDGER_15M_SECONDS // step)
+        lag_2h = max(1, MOTIF_LEDGER_2H_SECONDS // step)
+        limit_15 = index - 1 - lag_15
+        limit_2h = index - 1 - lag_2h
+        while self._matured_bucket_15 < limit_15:
+            self._matured_bucket_15 += 1
+            bucket = self._matured_bucket_15
+            entry = self._pending_motifs.get(bucket)
+            if not entry or not entry[0]:
+                continue
+            start = bucket * step
+            price_start = self._price_at(start)
+            price_end = self._price_at(start + MOTIF_LEDGER_15M_SECONDS)
+            if price_start <= 0.0 or price_end <= 0.0:
+                continue
+            raw = BPS * math.log(price_end / price_start)
+            baseline, self._ret15_sum = self._trailing_mean(
+                self._ret15_history, self._ret15_sum, start
+            )
+            ledger.update_15m(entry[0], raw - baseline, float(start))
+            ledger.update_daily(entry[0], raw, float(start))
+            self._ret15_history.append((start, raw))
+            self._ret15_sum += raw
+        while self._matured_bucket_120 < limit_2h:
+            self._matured_bucket_120 += 1
+            bucket = self._matured_bucket_120
+            entry = self._pending_motifs.get(bucket)
+            if not entry or not entry[0]:
+                continue
+            start = bucket * step
+            price_start = self._price_at(start)
+            price_end = self._price_at(start + MOTIF_LEDGER_2H_SECONDS)
+            if price_start <= 0.0 or price_end <= 0.0:
+                continue
+            raw = BPS * math.log(price_end / price_start)
+            baseline, self._ret120_sum = self._trailing_mean(
+                self._ret120_history, self._ret120_sum, start
+            )
+            ledger.update_2h(entry[0], raw - baseline, float(start))
+            self._ret120_history.append((start, raw))
+            self._ret120_sum += raw
+        stale_before = self._matured_bucket_120 - self._window_240
+        if stale_before > self._micro_lo240:
+            for stale in [
+                key for key in self._pending_motifs if key < stale_before
+            ]:
+                del self._pending_motifs[stale]
+
+    def _window_offers(self, index: int) -> list[tuple[float, float, tuple]]:
+        """Offers of ``[t - 1200, t - 300]`` in occurrence order (cached)."""
+
+        if self._window_offer_key == index:
+            return self._window_offer_cache
+        collected: list[tuple[float, float, tuple]] = []
+        offer_log = self._offer_log
+        for bucket in range(index - self._window_15, index):
+            entries = offer_log.get(bucket)
+            if entries:
+                collected.extend(entries)
+        collected.sort(key=itemgetter(0))
+        self._window_offer_key = index
+        self._window_offer_cache = collected
+        return collected
+
+    def _window_scan(self, index: int) -> tuple:
+        """One fused pass over the lookback window for Families 9 and 10.
+
+        Returns ``(burst_share, max_run, crossed, motif_counts, pair_counts,
+        total)``.  The window is ``[t - 1200, t - 300]``: every offer in it was
+        legally knowable at ``t - bar_seconds``.
+        """
+
+        if self._scan_key == index:
+            return self._scan_cache
+        offers = self._window_offers(index)
+        motif_counts: dict[tuple, int] = {}
+        pair_counts: dict[tuple, int] = {}
+        total = 0
+        bursts = 0
+        max_run = 0
+        run = 0
+        previous_occurred: float | None = None
+        previous_key: tuple | None = None
+        previous_motif: tuple | None = None
+        last_sell_by_book: dict[tuple[str, str], float] = {}
+        crossed = 0
+        for occurred, price, motif in offers:
+            total += 1
+            if previous_occurred is not None:
+                gap = occurred - previous_occurred
+                if gap < 2.0:
+                    bursts += 1
+                if 0.0 <= gap <= MOTIF_PAIRGRAM_MAX_GAP_SECONDS:
+                    pair = (previous_motif, motif)
+                    pair_counts[pair] = pair_counts.get(pair, 0) + 1
+            motif_counts[motif] = motif_counts.get(motif, 0) + 1
+            key = (motif[0], motif[2], motif[3])
+            if key == previous_key:
+                run += 1
+            else:
+                run = 1
+                previous_key = key
+            if run > max_run:
+                max_run = run
+            if price > 0.0:
+                book = (motif[0], motif[1])
+                if motif[2] == "SELL":
+                    last_sell_by_book[book] = price
+                elif motif[2] == "BUY":
+                    last_sell_price = last_sell_by_book.get(book, 0.0)
+                    if last_sell_price > 0.0 and price >= last_sell_price:
+                        crossed += 1
+            previous_occurred = occurred
+            previous_motif = motif
+        result = (
+            (bursts / total) if total else 0.0,
+            float(max_run),
+            float(crossed),
+            motif_counts,
+            pair_counts,
+            total,
+        )
+        self._scan_key = index
+        self._scan_cache = result
+        return result
 
     # -- window readers -----------------------------------------------------
 
@@ -1416,6 +2312,9 @@ class _CausalBarBuilder:
         values.update(self._flow_features())
         values.update(self._regime_features(snapshot))
         values.update(self._autoregressive_features(snapshot))
+        values.update(self._micro_pulse_features(t, snapshot))
+        values.update(self._adaptive_motif_features(t // self.step))
+        values.update(self._multi_scale_features(snapshot))
         return values
 
     def _fx_and_gold_features(self, t: int, snapshot: _Snapshot) -> dict[str, float]:
@@ -1599,6 +2498,197 @@ class _CausalBarBuilder:
         }
 
 
+    def _micro_pulse_features(self, t: int, snapshot: _Snapshot) -> dict[str, float]:
+        """Family 9: covert micro-pulse and silent-ignition microstructure."""
+
+        micro15 = self._micro15
+        micro60 = self._micro60
+        count15 = max(1.0, self._flow15.count)
+        burst_share, max_run, crossed = self._window_scan(t // self.step)[:3]
+
+        channel_return = 0.0
+        parity_return = 0.0
+        price_now = self._price_at(t - self.step)
+        price_past = self._price_at(t - self._window_15 * self.step)
+        if price_now > 0.0 and price_past > 0.0:
+            channel_return = returns_bps(price_now, price_past)
+        lagged_1 = self._lagged(1)
+        lagged_window = self._lagged(self._window_15)
+        if lagged_1 is not None and lagged_window is not None:
+            parity_return = returns_bps(lagged_1.parity, lagged_window.parity)
+        ignition = 0.0
+        if abs(parity_return) <= 10.0:
+            ignition = channel_return - parity_return
+
+        normal_60m = _mean_price(micro60.normal_tmr_sum, micro60.normal_tmr_n)
+        normal_today_60m = _mean_price(
+            micro60.normal_today_sum, micro60.normal_today_n
+        )
+        physical_tmr_60m = _mean_price(
+            micro60.physical_tmr_sum, micro60.physical_tmr_n
+        )
+        swim_60m = _mean_price(micro60.swim_tmr_sum, micro60.swim_tmr_n)
+
+        return {
+            "lot2_share_15m": micro15.lot2 / count15,
+            "lot3_share_15m": micro15.lot3 / count15,
+            "lot3_buy_minus_sell_15m": (micro15.lot3_buy - micro15.lot3_sell) / count15,
+            "odd_10k_ending_share_15m": micro15.odd_50k / count15,
+            "rare_5k_ending_count_15m": micro15.rare_5k,
+            "high_digit_80_90k_sell_count_15m": micro15.high_digit_sell,
+            "mid_digit_30_60k_buy_count_15m": micro15.mid_digit_buy,
+            "whale_physical_today_buy_lot3_60m": micro60.physical_today_buy_lot3,
+            "reverse_buy_lot23_count_15m": micro15.reverse_buy_lot23,
+            "swim_sell_lot23_count_15m": micro15.swim_sell_lot23,
+            "contrarian_normal_sell_lot3_15m": micro15.normal_sell_lot3,
+            "rapid_burst_lt2s_share_15m": burst_share,
+            "identical_motif_streak_max_15m": max_run,
+            "crossed_book_count_15m": crossed,
+            "unexplained_channel_ignition_15m_bps": ignition,
+            "swim_minus_normal_spread_60m_bps": (
+                returns_bps(swim_60m, normal_60m)
+                if swim_60m > 0.0 and normal_60m > 0.0
+                else 0.0
+            ),
+            "physical_tmr_minus_normal_60m_bps": (
+                returns_bps(physical_tmr_60m, normal_60m)
+                if physical_tmr_60m > 0.0 and normal_60m > 0.0
+                else 0.0
+            ),
+            "normal_tmr_minus_today_60m_bps": (
+                returns_bps(normal_60m, normal_today_60m)
+                if normal_60m > 0.0 and normal_today_60m > 0.0
+                else 0.0
+            ),
+            "odd_gram_code_count_60m": micro60.odd_gram,
+        }
+
+    def _adaptive_motif_features(self, index: int) -> dict[str, float]:
+        """Family 10: strictly causal adaptive rotating-motif pulse scores."""
+
+        _burst, _run, _crossed, motif_counts, pair_counts, total = self._window_scan(
+            index
+        )
+        ledger = self._ledger
+        fifteen = ledger._fifteen
+        two_hour = ledger._two_hour
+        shrinkage = MOTIF_SHRINKAGE
+        score_2d = score_7d_15m = score_21d = score_7d_2h = 0.0
+        bull = bear = 0.0
+        norm_2d = norm_21d = dot = 0.0
+        periodic = 0.0
+        day = (index * self.step) // 86_400
+        if total:
+            inverse = 1.0 / total
+            for motif, count in motif_counts.items():
+                cell_2d = fifteen.get((motif, 0))
+                cell_7d = fifteen.get((motif, 1))
+                cell_21d = fifteen.get((motif, 2))
+                cell_7d_2h = two_hour.get((motif, 1))
+                alpha_2d = (
+                    cell_2d.weighted_return / (cell_2d.weight + shrinkage)
+                    if cell_2d is not None and cell_2d.weight > 0.0
+                    else 0.0
+                )
+                alpha_7d = (
+                    cell_7d.weighted_return / (cell_7d.weight + shrinkage)
+                    if cell_7d is not None and cell_7d.weight > 0.0
+                    else 0.0
+                )
+                alpha_21d = (
+                    cell_21d.weighted_return / (cell_21d.weight + shrinkage)
+                    if cell_21d is not None and cell_21d.weight > 0.0
+                    else 0.0
+                )
+                score_2d += count * alpha_2d
+                score_7d_15m += count * alpha_7d
+                score_21d += count * alpha_21d
+                if cell_7d_2h is not None and cell_7d_2h.weight > 0.0:
+                    score_7d_2h += count * (
+                        cell_7d_2h.weighted_return / (cell_7d_2h.weight + shrinkage)
+                    )
+                if alpha_2d > bull:
+                    bull = alpha_2d
+                if alpha_2d < bear:
+                    bear = alpha_2d
+                dot += alpha_2d * alpha_21d
+                norm_2d += alpha_2d * alpha_2d
+                norm_21d += alpha_21d * alpha_21d
+                periodic += count * ledger.periodic_alpha(motif, day)
+            score_2d *= inverse
+            score_7d_15m *= inverse
+            score_21d *= inverse
+            score_7d_2h *= inverse
+            periodic *= inverse
+
+        pair_total = 0.0
+        pair_score = 0.0
+        if pair_counts:
+            accumulated = 0.0
+            for pair, count in pair_counts.items():
+                pair_total += count
+                cell = fifteen.get((pair, 1))
+                if cell is not None and cell.weight > 0.0:
+                    accumulated += count * (
+                        cell.weighted_return / (cell.weight + shrinkage)
+                    )
+            if pair_total > 0.0:
+                pair_score = accumulated / pair_total
+
+        churn = 0.0
+        if norm_2d > 1e-12 and norm_21d > 1e-12:
+            cosine = dot / (math.sqrt(norm_2d) * math.sqrt(norm_21d))
+            churn = 1.0 - max(-1.0, min(1.0, cosine))
+
+        return {
+            "adaptive_pulse_2d_15m_bps": score_2d,
+            "adaptive_pulse_7d_15m_bps": score_7d_15m,
+            "adaptive_pulse_21d_15m_bps": score_21d,
+            "adaptive_pulse_7d_2h_bps": score_7d_2h,
+            "adaptive_pairgram_pulse_7d_bps": pair_score,
+            "adaptive_top_bull_intensity_15m": bull,
+            "adaptive_top_bear_intensity_15m": bear,
+            "adaptive_regime_churn_2d_vs_21d": churn,
+            "adaptive_pulse_periodic_7d_bps": periodic,
+            "adaptive_matured_motif_count": float(ledger.matured_motifs()),
+        }
+
+    def _multi_scale_features(self, snapshot: _Snapshot) -> dict[str, float]:
+        """Family 11: strictly causal 2h / 1d / 7d horizon state."""
+
+        previous_3d = self._lagged(self._lag_4320)
+        previous_7d = self._lagged(self._lag_10080)
+        sums = self._flow_24h_sums
+        return {
+            "basis_zscore_7d": self._basis_window.zscore(),
+            "herat_ret_3d_bps": (
+                returns_bps(snapshot.herat, previous_3d.herat) if previous_3d else 0.0
+            ),
+            "herat_ret_7d_bps": (
+                returns_bps(snapshot.herat, previous_7d.herat) if previous_7d else 0.0
+            ),
+            "xau_ret_3d_bps": (
+                returns_bps(snapshot.xau_eff, previous_3d.xau_eff)
+                if previous_3d
+                else 0.0
+            ),
+            "xau_ret_7d_bps": (
+                returns_bps(snapshot.xau_eff, previous_7d.xau_eff)
+                if previous_7d
+                else 0.0
+            ),
+            "usdt_ret_3d_bps": (
+                returns_bps(snapshot.usdt, previous_3d.usdt) if previous_3d else 0.0
+            ),
+            "usdt_ret_7d_bps": (
+                returns_bps(snapshot.usdt, previous_7d.usdt) if previous_7d else 0.0
+            ),
+            "usdt_herat_spread_zscore_7d": self._spread_window.zscore(),
+            "cum_ofi_qty_24h": sums[0],
+            "cum_lot3_imbalance_24h": sums[1],
+            "cum_adaptive_pulse_24h": sums[2],
+        }
+
     # -- main pass ----------------------------------------------------------
 
     def run(self) -> CausalBarDataset:
@@ -1615,6 +2705,7 @@ class _CausalBarBuilder:
         basis_values: list[float] = []
         basis_toman_values: list[float] = []
         counts: list[int] = []
+        submarket_columns: dict[str, list[float]] = {key: [] for key in SUBMARKET_KEYS}
 
         step = self.step
         index = self._start_index
@@ -1628,7 +2719,13 @@ class _CausalBarBuilder:
             snapshot = self._snapshot(index, t)
             self._slide(index)
             self._activate(t - step, index)
-            prices = self._collect_target_prices(index, t)
+            self._finalize_bucket(index - 1)
+            self._retire_micro(index)
+            self._mature_motifs(index)
+            submarket_prices: dict[str, list[float]] = {
+                key: [] for key in SUBMARKET_KEYS
+            }
+            prices = self._collect_target_prices(index, t, submarket_prices)
             if len(prices) >= self.require_min_offers and snapshot.parity > 0.0:
                 price = median(prices)
                 basis = BPS * math.log(price / snapshot.parity)
@@ -1645,6 +2742,20 @@ class _CausalBarBuilder:
                     basis_values.append(basis)
                     basis_toman_values.append(price - snapshot.parity)
                     counts.append(len(prices))
+                    basis_reference = price
+                    for key in SUBMARKET_KEYS:
+                        bucket_prices = submarket_prices[key]
+                        if bucket_prices:
+                            submarket_columns[key].append(
+                                returns_bps(median(bucket_prices), basis_reference)
+                            )
+                        else:
+                            submarket_columns[key].append(float("nan"))
+            # Strictly lagged multi-scale state: appended only after the row above
+            # consumed the previous bars, so ``zscore`` never sees bar ``t``.
+            if snapshot.basis_bps is not None:
+                self._basis_window.append(snapshot.basis_bps)
+            self._spread_window.append(snapshot.spread_bps)
             index += 1
 
         basis_by_epoch = dict(zip(bar_epochs, basis_values))
@@ -1652,6 +2763,44 @@ class _CausalBarBuilder:
         for epoch, value in zip(bar_epochs, basis_values):
             target = basis_by_epoch.get(epoch + FORWARD_LABEL_SECONDS)
             forward.append(math.nan if target is None else target - value)
+
+        price_by_epoch = dict(zip(bar_epochs, bar_prices))
+        forward_basis: dict[str, tuple[float, ...]] = {}
+        forward_price: dict[str, tuple[float, ...]] = {}
+        total_bars = len(bar_epochs)
+        for horizon_name, horizon_seconds, tolerance in FORWARD_HORIZONS:
+            basis_changes: list[float] = []
+            price_returns: list[float] = []
+            pointer = 0
+            for position in range(total_bars):
+                epoch = bar_epochs[position]
+                price = bar_prices[position]
+                target = epoch + horizon_seconds
+                low = target - tolerance
+                while pointer < total_bars and bar_epochs[pointer] < low:
+                    pointer += 1
+                best = -1
+                best_delta = 0
+                scan = pointer
+                high = target + tolerance
+                while scan < total_bars and bar_epochs[scan] <= high:
+                    delta = bar_epochs[scan] - target
+                    if delta < 0:
+                        delta = -delta
+                    if best < 0 or delta < best_delta:
+                        best = scan
+                        best_delta = delta
+                    scan += 1
+                if best < 0 or price <= 0.0:
+                    basis_changes.append(float("nan"))
+                    price_returns.append(float("nan"))
+                    continue
+                basis_changes.append(basis_values[best] - basis_values[position])
+                price_returns.append(
+                    returns_bps(price_by_epoch[bar_epochs[best]], price)
+                )
+            forward_basis[horizon_name] = tuple(basis_changes)
+            forward_price[horizon_name] = tuple(price_returns)
 
         return CausalBarDataset(
             bar_seconds=step,
@@ -1665,6 +2814,11 @@ class _CausalBarBuilder:
             target_fwd_basis_change_15m_bps=tuple(forward),
             eligible_offer_count=tuple(counts),
             features={name: tuple(column) for name, column in feature_columns.items()},
+            forward_basis_change_bps=forward_basis,
+            forward_price_return_bps=forward_price,
+            submarket_spread_bps={
+                key: tuple(column) for key, column in submarket_columns.items()
+            },
         )
 
 
@@ -1678,6 +2832,25 @@ def _xau_weekend_closed(utc_weekday: int, utc_hour: float) -> bool:
     if utc_weekday == 6:
         return utc_hour < 22.0
     return False
+
+
+def nearest_forward_index(
+    bar_epochs: Sequence[int], target: float, tolerance_seconds: int
+) -> int | None:
+    """Nearest active bar to ``target`` inside ``+-tolerance_seconds`` (or None)."""
+
+    if not bar_epochs:
+        return None
+    low = bisect_left(bar_epochs, int(target - tolerance_seconds))
+    high = bisect_right(bar_epochs, int(target + tolerance_seconds))
+    best: int | None = None
+    best_delta = 0.0
+    for position in range(low, high):
+        delta = abs(float(bar_epochs[position]) - float(target))
+        if best is None or delta < best_delta:
+            best = position
+            best_delta = delta
+    return best
 
 
 def population_stdev(values: Sequence[float]) -> float:
@@ -1728,6 +2901,11 @@ def build_causal_bar_dataset(
     the target price stream and once by ``max(occurred, available)`` for the
     feature-activation stream.  ``external_quotes`` are sorted by the same
     effective-knowledge key.
+
+    Alongside the feature matrix the dataset carries the multi-horizon forward
+    targets (``15m``/``2h``/``1d``/``7d`` basis change and price return) and the
+    six concurrent submarket spreads.  Those labels are computed strictly after
+    the pass and never feed a feature.
     """
 
     builder = _CausalBarBuilder(

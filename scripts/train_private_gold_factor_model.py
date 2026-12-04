@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import time
 from typing import Any, Callable, Iterable, Iterator, Sequence
@@ -47,9 +48,12 @@ from core.market_intelligence.private_gold_factor_model import (  # noqa: E402
     train_and_explain_factor_models,
     write_research_artifacts,
 )
+from core.market_intelligence.private_gold_scrubber import (  # noqa: E402
+    normalize_scrubber_text,
+)
 
 
-DEFAULT_OUTPUT_DIR = "/srv/trading-bot/market-data/research-models/private-gold-factor-v1"
+DEFAULT_OUTPUT_DIR = "/srv/trading-bot/market-data/research-models/private-gold-factor-v2"
 LIVE_MODEL_ROOTS: tuple[Path, ...] = (Path("/srv/trading-bot/market-data/models"),)
 LIVE_PATH_MARKER = "live"
 DEFAULT_POSTGRES_HOST = "127.0.0.1"
@@ -135,7 +139,7 @@ def load_market_password() -> str:
 
 
 def connect_market_archive() -> Any:
-    """Open a read-only, autocommit session against the market archive."""
+    """Open a read-only session against the market archive."""
 
     connection = psycopg2.connect(
         host=os.environ.get("MARKET_POSTGRES_HOST", DEFAULT_POSTGRES_HOST),
@@ -146,8 +150,16 @@ def connect_market_archive() -> Any:
         connect_timeout=30,
         application_name="private-gold-factor-research",
     )
-    connection.set_session(readonly=True, autocommit=True)
+    connection.set_session(readonly=True, autocommit=False)
     return connection
+
+
+def _open_stream_cursor(connection: Any, name: str) -> Any:
+    """Use a bounded server-side cursor when in a transaction; fallback for mocks."""
+
+    if getattr(connection, "autocommit", True) is False:
+        return connection.cursor(name=name)
+    return connection.cursor()
 
 
 OFFER_QUERY = """
@@ -167,6 +179,57 @@ WHERE (%(min_epoch)s::double precision IS NULL
   AND (%(max_epoch)s::double precision IS NULL
        OR o.occurred_at_utc <= to_timestamp(%(max_epoch)s::double precision))
 """
+
+# Only used by ``--with-raw-gram-codes``: it joins the encrypted research raw
+# message so the gram weight inside ``توضیحات`` can be parsed.  The plaintext is
+# decrypted in memory and dropped immediately; nothing is logged or persisted.
+GRAM_OFFER_QUERY = """
+SELECT o.occurred_at_utc,
+       o.available_at_utc,
+       o.trade_form,
+       o.settlement,
+       o.side,
+       o.clean_price_toman,
+       o.quantity_value,
+       o.scrub_status,
+       o.is_ml_spot_eligible,
+       o.deferred_day_tag,
+       m.ciphertext,
+       m.encryption_key_id
+FROM market_data.private_gold_scrubbed_offers AS o
+JOIN market_data.market_facts AS f
+  ON f.fact_id = o.fact_id
+LEFT JOIN market_data.research_fact_raw_messages AS r
+  ON r.fact_id = f.fact_id
+ AND r.fact_revision = f.fact_revision
+ AND r.raw_role = 'OFFER_TEXT'
+LEFT JOIN market_data.research_raw_messages AS m
+  ON m.raw_message_key = r.raw_message_key
+ AND m.plaintext_hash = r.plaintext_hash
+WHERE (%(min_epoch)s::double precision IS NULL
+       OR o.occurred_at_utc >= to_timestamp(%(min_epoch)s::double precision))
+  AND (%(max_epoch)s::double precision IS NULL
+       OR o.occurred_at_utc <= to_timestamp(%(max_epoch)s::double precision))
+"""
+
+# ``130 گرم`` / ``650گرم`` / ``250 گرم`` inside the description tail.
+GRAM_WEIGHT_PATTERN = re.compile(r"(?<!\d)(\d{2,4})(?!\d)\s*گرم")
+
+
+def extract_gram_weight_note(raw_text: str | None) -> int | None:
+    """Gram weight encoded in an offer description, or ``None`` when absent."""
+
+    if not raw_text:
+        return None
+    text = normalize_scrubber_text(raw_text)
+    match = GRAM_WEIGHT_PATTERN.search(text)
+    if match is None:
+        return None
+    try:
+        weight = int(match.group(1))
+    except ValueError:  # pragma: no cover - regex only captures digits
+        return None
+    return weight if 1 <= weight <= 10_000 else None
 
 QUOTE_QUERY = """
 WITH raw_ext AS (
@@ -246,15 +309,41 @@ def stream_scrubbed_offers(
     connection: Any,
     min_epoch: float | None = None,
     max_epoch: float | None = None,
+    *,
+    with_raw_gram_codes: bool = False,
+    decryptor: Any = None,
+    warn: Callable[[str], None] | None = None,
 ) -> Iterator[ScrubbedOfferTick]:
-    """Yield every scrubbed offer in the slice as a compact causal tick."""
+    """Yield every scrubbed offer in the slice as a compact causal tick.
+
+    ``with_raw_gram_codes`` additionally parses the gram weight from the
+    encrypted description tail.  Without a research decryptor the gram note is
+    simply absent, so the run degrades to the fast default path instead of
+    failing.
+    """
 
     parameters = {"min_epoch": min_epoch, "max_epoch": max_epoch}
-    with connection.cursor() as cursor:
+    statement = GRAM_OFFER_QUERY if with_raw_gram_codes else OFFER_QUERY
+    if with_raw_gram_codes and decryptor is None and warn is not None:
+        warn(
+            "research decryptor unavailable; gram-weight codes are skipped for "
+            "this run"
+        )
+    with _open_stream_cursor(connection, "private_gold_factor_offers") as cursor:
         cursor.itersize = CURSOR_ITERSIZE
-        cursor.execute(OFFER_QUERY, parameters)
+        cursor.execute(statement, parameters)
         for row in cursor:
             quantity = row[6]
+            gram_weight_note: int | None = None
+            if with_raw_gram_codes and decryptor is not None:
+                envelope = row[10]
+                if envelope is not None:
+                    text = decryptor.decrypt(
+                        envelope, stored_key_id=row[11]
+                    )
+                    if text is not None:
+                        gram_weight_note = extract_gram_weight_note(text)
+                        del text
             yield ScrubbedOfferTick(
                 occurred_epoch=_row_epoch(row[0]),
                 available_epoch=_row_epoch(row[1]),
@@ -268,6 +357,7 @@ def stream_scrubbed_offers(
                 scrub_status=str(row[7] or ""),
                 is_ml_spot_eligible=bool(row[8]),
                 deferred_day_tag=str(row[9]) if row[9] else None,
+                gram_weight_note=gram_weight_note,
             )
 
 
@@ -292,7 +382,10 @@ def stream_external_quotes(
     )
     for statement, optional in statements:
         try:
-            with connection.cursor() as cursor:
+            cursor_name = (
+                "private_gold_factor_coin" if optional else "private_gold_factor_quotes"
+            )
+            with _open_stream_cursor(connection, cursor_name) as cursor:
                 cursor.itersize = CURSOR_ITERSIZE
                 cursor.execute(statement, parameters)
                 for row in cursor:
@@ -355,18 +448,88 @@ def run_training(
         early_stopping_rounds=int(early_stopping_rounds),
         n_jobs=int(n_jobs),
         shap_max_samples=int(shap_max_samples),
+        offers=offer_list,
     )
     paths = write_research_artifacts(output_dir, result)
     emit(f"wrote {len(paths)} research artefacts into {output_dir}")
+    report = result["report"]
     summary = {
-        "dataset": result["report"]["dataset"],
-        "purged_split": result["report"]["purged_split"],
+        "dataset": report["dataset"],
+        "purged_split": report["purged_split"],
         "model_metrics": {
             name: payload.get("test", payload)
-            for name, payload in result["report"]["evaluation"]["models"].items()
+            for name, payload in report["evaluation"]["models"].items()
         },
-        "summary": result["report"]["summary"],
-        "model_c_forecast_15m": result["report"]["model_c_forecast_15m"],
+        "summary": report["summary"],
+        "model_c_forecast_15m": report["model_c_forecast_15m"],
+        "multi_horizon_models": {
+            horizon: {
+                key: value
+                for key, value in block.items()
+                if key
+                in {
+                    "horizon_seconds",
+                    "embargo_seconds",
+                    "enabled",
+                    "skipped_reason",
+                    "train_rows",
+                    "val_rows",
+                    "test_rows",
+                    "embargo_at_least_horizon",
+                    "train_label_clears_val_start",
+                    "val_label_clears_test_start",
+                }
+                or (
+                    isinstance(value, dict)
+                    and key in {"basis_change", "price_return"}
+                )
+            }
+            for horizon, block in report["multi_horizon_models"][
+                "horizons"
+            ].items()
+        },
+        "submarket_spread_models": {
+            key: {
+                field: value
+                for field, value in block.items()
+                if field
+                in {
+                    "model",
+                    "enabled",
+                    "skipped_reason",
+                    "mae_bps",
+                    "mae_toman",
+                    "median_spread_bps",
+                    "observed_rows",
+                    "test_rows",
+                }
+            }
+            for key, block in report["submarket_spread_models"][
+                "submarkets"
+            ].items()
+        },
+        "forensic_syndicate_pulse": {
+            "persistent_abnormal_motifs": len(
+                report["forensic_syndicate_pulse_report"].get(
+                    "persistent_abnormal_motifs", []
+                )
+            ),
+            "rotating_regime_motifs": len(
+                report["forensic_syndicate_pulse_report"].get(
+                    "rotating_regime_motifs", []
+                )
+            ),
+            "silent_ignition_audit": {
+                key: report["forensic_syndicate_pulse_report"]
+                .get("silent_ignition_audit", {})
+                .get(key)
+                for key in (
+                    "candidate_bars",
+                    "persisted_share_pct",
+                    "reverted_share_pct",
+                )
+            },
+        },
         "artifacts": paths,
         "elapsed_seconds": time.time() - started,
     }
@@ -403,9 +566,39 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--train-frac", type=float, default=DEFAULT_TRAIN_FRACTION)
     parser.add_argument("--val-frac", type=float, default=DEFAULT_VAL_FRACTION)
     parser.add_argument(
+        "--with-raw-gram-codes",
+        action="store_true",
+        help=(
+            "also parse the gram weight (e.g. 130g / 250g / 650g) from the "
+            "encrypted offer description; requires the research archive key"
+        ),
+    )
+    parser.add_argument(
         "--quiet", action="store_true", help="only print the final JSON summary"
     )
     return parser
+
+
+def _research_decryptor(warn: Callable[[str], None]) -> Any:
+    """Best-effort research decryptor for ``--with-raw-gram-codes``.
+
+    The key never leaves its root-only file; a missing key degrades to the fast
+    path with a warning instead of aborting the run.
+    """
+
+    try:
+        from scripts.scrub_private_gold_history import ResearchEnvelopeDecryptor
+    except Exception as exc:  # noqa: BLE001 - optional research dependency
+        warn(f"research decryptor unavailable: {type(exc).__name__}")
+        return None
+    try:
+        decryptor = ResearchEnvelopeDecryptor.from_environment()
+    except Exception as exc:  # noqa: BLE001 - missing or invalid key file
+        warn(f"research key unavailable: {type(exc).__name__}")
+        return None
+    if decryptor is None:
+        warn("research key file not present; gram-weight codes are skipped")
+    return decryptor
 
 
 def _compact_summary(summary: dict[str, Any], output_dir: Path) -> dict[str, Any]:
@@ -425,6 +618,9 @@ def _compact_summary(summary: dict[str, Any], output_dir: Path) -> dict[str, Any
             key: summary.get("model_c_forecast_15m", {}).get(key)
             for key in ("mae_bps", "ic_spearman", "directional_accuracy")
         },
+        "multi_horizon_models": summary.get("multi_horizon_models", {}),
+        "submarket_spread_models": summary.get("submarket_spread_models", {}),
+        "forensic_syndicate_pulse": summary.get("forensic_syndicate_pulse", {}),
         "summary": summary.get("summary", {}),
         "elapsed_seconds": summary.get("elapsed_seconds"),
     }
@@ -453,7 +649,17 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     connection = connect_market_archive()
     try:
-        offers = stream_scrubbed_offers(connection, min_epoch, max_epoch)
+        decryptor = None
+        if bool(args.with_raw_gram_codes):
+            decryptor = _research_decryptor(note)
+        offers = stream_scrubbed_offers(
+            connection,
+            min_epoch,
+            max_epoch,
+            with_raw_gram_codes=bool(args.with_raw_gram_codes),
+            decryptor=decryptor,
+            warn=note,
+        )
         quotes = stream_external_quotes(
             connection, min_epoch, max_epoch, warn=note
         )

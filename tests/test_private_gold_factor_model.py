@@ -30,15 +30,22 @@ import unittest
 from unittest import mock
 
 from core.market_intelligence.private_gold_factor_features import (
+    ADAPTIVE_ROTATING_MOTIF_SCORES_FEATURES,
     CAUSAL_AUTOREGRESSIVE_STATE_FEATURES,
     EMAMI_COIN_OUNCES,
+    EXOGENOUS_STRUCTURAL_FEATURE_NAMES,
     FAMILY_FEATURE_NAMES,
     FEATURE_FAMILIES,
     FEATURE_FAMILY_MAP,
+    FORWARD_HORIZONS,
     FULL_FEATURE_NAMES,
     MESGHAL_705_FINE_GRAMS,
+    MICRO_PULSE_AND_IGNITION_FEATURES,
+    MULTI_SCALE_HORIZON_STATE_FEATURES,
     OUNCE_TO_MESGHAL_705,
+    STRUCTURAL_FAMILIES,
     STRUCTURAL_FEATURE_NAMES,
+    SUBMARKET_KEYS,
     TROY_OUNCE_GRAMS,
     ExternalQuoteTick,
     ScrubbedOfferTick,
@@ -51,16 +58,22 @@ from core.market_intelligence.private_gold_factor_features import (
     jalali_month_length,
     jalali_to_gregorian,
     parity_price_toman,
+    price_ending_bucket,
     tehran_datetime,
 )
 from core.market_intelligence.private_gold_factor_model import (
     DEFAULT_EMBARGO_SECONDS,
+    HORIZON_SPECS,
     PurgedSplit,
+    analyze_forensic_pulses,
+    artifact_filename,
     design_matrix,
     explain_structural_factors,
     purged_chronological_split,
     regression_metrics,
     train_and_explain_factor_models,
+    train_multi_horizon_models,
+    train_submarket_spread_models,
     tree_shap_matrix,
     walk_forward_cv_stability,
     write_research_artifacts,
@@ -263,6 +276,150 @@ def market_streams(
     return offers, ticks
 
 
+def syndicate_stream(
+    *,
+    days: int,
+    start_epoch: int,
+    flip_day: int = 10,
+    jump_bps: float = 35.0,
+    submarkets: bool = True,
+) -> tuple[list[ScrubbedOfferTick], list[ExternalQuoteTick]]:
+    """Deterministic syndicate fixture with a code flip on ``flip_day``.
+
+    Motif ``X`` (``PAPER_SWIM TOMORROW BUY lot=3 end=80k``) is followed by a
+    jump of ``+jump_bps * m`` for the first ``flip_day`` days and ``-jump_bps *
+    m`` afterwards; motif ``Y`` (``PAPER_NORMAL TOMORROW SELL lot=2 end=90k``)
+    mirrors it with the opposite sign.  ``m`` varies by hour inside every day, so
+    a *demeaned* return series still carries a sign that can be learned.
+
+    The six submarkets are quoted at deterministic offsets of the reference
+    price whenever ``submarkets`` is enabled, which is what the submarket spread
+    models and the forensic analyzer consume.
+    """
+
+    offers: list[ScrubbedOfferTick] = []
+    ticks: list[ExternalQuoteTick] = []
+    xau = 3_400.0
+    herat = 118_000.0
+    base_parity = parity_price_toman(xau, herat)
+    path_bps = 0.0
+    buckets = int(days) * 288
+    for index in range(buckets):
+        t = start_epoch + index * 300
+        day = index // 288
+        hour = index // 12
+        magnitude = 1.0 + 0.5 * math.sin(hour * 0.7)
+        premium = 0.0015 + 0.0040 * math.sin(index / 50.0)
+        usdt = herat * (1.0 + premium)
+        ticks.append(ExternalQuoteTick(float(t), float(t), "XAUUSD", xau))
+        ticks.append(ExternalQuoteTick(float(t), float(t), "HERAT_TOMORROW", herat))
+        ticks.append(ExternalQuoteTick(float(t), float(t), "HERAT_TODAY", herat * 0.9985))
+        ticks.append(ExternalQuoteTick(float(t), float(t), "USDT_TOMAN", usdt))
+        ticks.append(ExternalQuoteTick(float(t), float(t), "PAXG", xau * 0.9995))
+        ticks.append(ExternalQuoteTick(float(t), float(t), "GOLD_UNION", 117_400_000.0))
+        ticks.append(
+            ExternalQuoteTick(float(t), float(t), "COIN_IMAM_TOMAN", 127_000_000.0)
+        )
+        price = base_parity * math.exp(path_bps / 10_000.0)
+        rounded = int(round(price / 100_000.0)) * 100_000
+        occurred = t - 240
+        offers.append(_offer(occurred, side="BUY", price=rounded, quantity=1.0))
+        offers.append(
+            _offer(occurred + 120, side="SELL", price=rounded, quantity=1.0)
+        )
+        if submarkets:
+            offsets = {
+                "PAPER_NORMAL_TODAY": 6.0 * premium * 10_000.0,
+                "PHYSICAL_TODAY": 4.0 * premium * 10_000.0 + 2.0,
+                "PHYSICAL_TOMORROW": -3.0 * premium * 10_000.0,
+                "PAPER_SWIM_TOMORROW": 8.0 * premium * 10_000.0 - 1.0,
+                "PAPER_REVERSE_TOMORROW_BUY": 2.0 * premium * 10_000.0,
+                "PAPER_REVERSE_TOMORROW_SELL": -2.0 * premium * 10_000.0,
+            }
+            selectors = {
+                "PAPER_NORMAL_TODAY": ("PAPER_NORMAL", "TODAY", "BUY"),
+                "PHYSICAL_TODAY": ("PHYSICAL", "TODAY", "BUY"),
+                "PHYSICAL_TOMORROW": ("PHYSICAL", "TOMORROW", "SELL"),
+                "PAPER_SWIM_TOMORROW": ("PAPER_SWIM", "TOMORROW", "SELL"),
+                "PAPER_REVERSE_TOMORROW_BUY": ("PAPER_REVERSE", "TOMORROW", "BUY"),
+                "PAPER_REVERSE_TOMORROW_SELL": ("PAPER_REVERSE", "TOMORROW", "SELL"),
+            }
+            for offset_index, (key, (form, settlement, side)) in enumerate(
+                selectors.items()
+            ):
+                shifted = price * math.exp(offsets[key] / 10_000.0)
+                offers.append(
+                    _offer(
+                        occurred + 30 + offset_index * 20,
+                        trade_form=form,
+                        settlement=settlement,
+                        side=side,
+                        price=int(round(shifted)),
+                        quantity=float(2 + (offset_index % 2)),
+                        eligible=False,
+                        available_offset=10,
+                    )
+                )
+        # The jump is applied *after* the motif's own bucket price, so the motif
+        # bucket itself carries the forward move.
+        if index % 24 == 9:
+            # Persistent (never rotating) whale code: it lifts the price for
+            # 20 minutes and is neutralised 4 buckets later, so the 15m excess is
+            # durably positive without producing a daily drift.
+            whale_price = int(round(price / 100_000.0)) * 100_000
+            for _ in range(4):
+                offers.append(
+                    _offer(
+                        occurred + 220,
+                        trade_form="PHYSICAL",
+                        settlement="TOMORROW",
+                        side="BUY",
+                        price=whale_price,
+                        quantity=3.0,
+                        eligible=False,
+                        available_offset=10,
+                    )
+                )
+            path_bps += 12.0 * magnitude
+        elif index % 24 == 13:
+            path_bps -= 12.0 * magnitude
+        if index % 12 == 0:
+            direction = 1.0 if day < flip_day else -1.0
+            path_bps += direction * jump_bps * magnitude
+            swim_price = int(price // 100_000) * 100_000 + 80_000
+            for _ in range(5):
+                offers.append(
+                    _offer(
+                        occurred + 200,
+                        trade_form="PAPER_SWIM",
+                        settlement="TOMORROW",
+                        side="BUY",
+                        price=swim_price,
+                        quantity=3.0,
+                        eligible=False,
+                        available_offset=10,
+                    )
+                )
+        elif index % 12 == 6:
+            direction = -1.0 if day < flip_day else 1.0
+            path_bps += direction * jump_bps * magnitude
+            normal_price = int(price // 100_000) * 100_000 + 90_000
+            for _ in range(3):
+                offers.append(
+                    _offer(
+                        occurred + 210,
+                        trade_form="PAPER_NORMAL",
+                        settlement="TOMORROW",
+                        side="SELL",
+                        price=normal_price,
+                        quantity=2.0,
+                        eligible=True,
+                        available_offset=10,
+                    )
+                )
+    return offers, ticks
+
+
 class JalaliCalendarTests(unittest.TestCase):
     """Exact Gregorian <-> Jalali arithmetic and the Iranian week."""
 
@@ -362,7 +519,15 @@ class FeatureContractTests(unittest.TestCase):
         self.assertEqual(len(set(FULL_FEATURE_NAMES)), len(FULL_FEATURE_NAMES))
         self.assertEqual(len(STRUCTURAL_FEATURE_NAMES), 69)
         self.assertEqual(len(CAUSAL_AUTOREGRESSIVE_STATE_FEATURES), 8)
-        self.assertEqual(len(FULL_FEATURE_NAMES), 77)
+        self.assertEqual(len(FULL_FEATURE_NAMES), 117)
+        self.assertEqual(
+            len(FULL_FEATURE_NAMES),
+            len(STRUCTURAL_FEATURE_NAMES)
+            + len(MICRO_PULSE_AND_IGNITION_FEATURES)
+            + len(ADAPTIVE_ROTATING_MOTIF_SCORES_FEATURES)
+            + len(MULTI_SCALE_HORIZON_STATE_FEATURES)
+            + len(CAUSAL_AUTOREGRESSIVE_STATE_FEATURES),
+        )
         for family in FEATURE_FAMILIES:
             members = FAMILY_FEATURE_NAMES[family]
             self.assertTrue(members, msg=f"empty family {family}")
@@ -370,6 +535,17 @@ class FeatureContractTests(unittest.TestCase):
                 self.assertEqual(FEATURE_FAMILY_MAP[name], family)
         for name in CAUSAL_AUTOREGRESSIVE_STATE_FEATURES:
             self.assertNotIn(name, STRUCTURAL_FEATURE_NAMES)
+        # Families 9-11 are lagged channel state, never part of Model A.
+        self.assertEqual(
+            set(FEATURE_FAMILIES[:-4]), set(STRUCTURAL_FAMILIES)
+        )
+        for name in (
+            MICRO_PULSE_AND_IGNITION_FEATURES
+            + ADAPTIVE_ROTATING_MOTIF_SCORES_FEATURES
+            + MULTI_SCALE_HORIZON_STATE_FEATURES
+        ):
+            self.assertNotIn(name, STRUCTURAL_FEATURE_NAMES)
+            self.assertNotIn(name, EXOGENOUS_STRUCTURAL_FEATURE_NAMES)
 
     def test_bar_envelope_is_half_open(self) -> None:
         base = 1_780_000_200
@@ -378,6 +554,50 @@ class FeatureContractTests(unittest.TestCase):
         self.assertEqual(bar_end_epoch(base + 300), base + 600)
         self.assertEqual(effective_known_epoch(10.0, 4.0), 10.0)
         self.assertEqual(effective_known_epoch(4.0, 10.0), 10.0)
+
+    def test_gram_weight_note_defaults_and_odd_gram_counting(self) -> None:
+        start = aligned_epoch(1_780_000_000)
+        offers, ticks = market_streams(bars=90, start_epoch=start, seed=808)
+        self.assertIsNone(offers[0].gram_weight_note)
+        odd_codes = []
+        for index in range(45):
+            occurred = start + 30 * BAR_STEP + index
+            odd_codes.append(
+                ScrubbedOfferTick(
+                    occurred_epoch=float(occurred),
+                    available_epoch=float(occurred + 5),
+                    trade_form="PHYSICAL",
+                    settlement="TODAY",
+                    side="BUY",
+                    clean_price_toman=118_000_000,
+                    quantity=2.0,
+                    scrub_status="CLEAN",
+                    is_ml_spot_eligible=False,
+                    gram_weight_note=130,
+                )
+            )
+        even_codes = [
+            ScrubbedOfferTick(
+                occurred_epoch=float(start + 60 * BAR_STEP + index),
+                available_epoch=float(start + 60 * BAR_STEP + index + 5),
+                trade_form="PHYSICAL",
+                settlement="TODAY",
+                side="BUY",
+                clean_price_toman=118_000_000,
+                quantity=2.0,
+                scrub_status="CLEAN",
+                is_ml_spot_eligible=False,
+                gram_weight_note=200,
+            )
+            for index in range(45)
+        ]
+        dataset = build_causal_bar_dataset(
+            list(offers) + odd_codes + even_codes, ticks
+        )
+        counts = dataset.feature("odd_gram_code_count_60m")
+        self.assertTrue(counts)
+        self.assertEqual(max(counts), 45.0)
+        self.assertTrue(all(value >= 0.0 for value in counts))
 
 class ZeroLookaheadTests(unittest.TestCase):
     """Bit-for-bit proof that no future or late arrival moves a past bar."""
@@ -810,7 +1030,7 @@ class PlantedFactorRecoveryTests(unittest.TestCase):
             self.discovery["family_importance"][0]["family"],
         )
         families = {row["family"] for row in self.discovery["family_importance"]}
-        self.assertEqual(families, set(FEATURE_FAMILIES[:-1]))
+        self.assertEqual(families, set(STRUCTURAL_FAMILIES))
         self.assertGreater(self.discovery["samples"], 100)
 
     def test_walk_forward_stability_is_reported(self) -> None:
@@ -820,7 +1040,7 @@ class PlantedFactorRecoveryTests(unittest.TestCase):
         for fold in stability["folds"]:
             self.assertIn("family_share_pct", fold)
             self.assertEqual(
-                set(fold["family_share_pct"]), set(FEATURE_FAMILIES[:-1])
+                set(fold["family_share_pct"]), set(STRUCTURAL_FAMILIES)
             )
 
     def test_shap_matrix_and_metrics_helpers(self) -> None:
@@ -987,10 +1207,33 @@ class CliSafetyGuardTests(unittest.TestCase):
             schema = json.loads(
                 (output / "feature_schema.json").read_text(encoding="utf-8")
             )
-            self.assertEqual(schema["feature_count"]["full"], 77)
+            self.assertEqual(schema["feature_count"]["full"], 117)
             self.assertEqual(schema["feature_count"]["structural"], 69)
             self.assertEqual(
                 set(schema["full_feature_names"]), set(FULL_FEATURE_NAMES)
+            )
+            for name in (
+                MICRO_PULSE_AND_IGNITION_FEATURES
+                + ADAPTIVE_ROTATING_MOTIF_SCORES_FEATURES
+                + MULTI_SCALE_HORIZON_STATE_FEATURES
+            ):
+                self.assertIn(name, schema["full_feature_names"])
+            self.assertEqual(
+                set(schema["targets"]["submarket_spread_bps"]), set(SUBMARKET_KEYS)
+            )
+            self.assertEqual(
+                set(schema["targets"]["forward_basis_change_bps"]),
+                {name for name, _, _ in FORWARD_HORIZONS},
+            )
+            self.assertTrue((output / "model_forecast_15m.txt").is_file())
+            self.assertTrue((output / "model_price_ret_15m.txt").is_file())
+            self.assertIn(
+                "horizons", report["multi_horizon_models"]
+            )
+            self.assertIn("submarkets", report["submarket_spread_models"])
+            self.assertIn(
+                "persistent_abnormal_motifs",
+                report["forensic_syndicate_pulse_report"],
             )
             booster = lgb.Booster(model_file=str(output / "model_a_structural.txt"))
             prediction = booster.predict(
@@ -1015,6 +1258,79 @@ class CliSafetyGuardTests(unittest.TestCase):
         self.assertIn("BINANCE_PAXG_PUBLIC_API", sql)
         self.assertNotIn("('BINANCE_PAXG_PUBLIC_API', 'WALLEX_PUBLIC_API')", sql)
 
+    def test_gram_codes_are_parsed_only_when_requested(self) -> None:
+        self.assertEqual(self.cli.extract_gram_weight_note("توضیحات: ۱۳۰ گرم"), 130)
+        self.assertEqual(self.cli.extract_gram_weight_note("650گرم"), 650)
+        self.assertEqual(self.cli.extract_gram_weight_note("250 گرم"), 250)
+        self.assertIsNone(self.cli.extract_gram_weight_note("بدون توضیح"))
+        self.assertIsNone(self.cli.extract_gram_weight_note(None))
+        self.assertIsNone(self.cli.extract_gram_weight_note("۹۹۹۹۹۹ گرم"))
+        # The optional statement joins the encrypted research raw message; the
+        # default fast statement never touches it.
+        self.assertIn("research_raw_messages", self.cli.GRAM_OFFER_QUERY)
+        self.assertNotIn("research_raw_messages", self.cli.OFFER_QUERY)
+        parser = self.cli.build_parser()
+        args = parser.parse_args(["--output-dir", "/tmp/research", "--with-raw-gram-codes"])
+        self.assertTrue(args.with_raw_gram_codes)
+        default_args = parser.parse_args(["--output-dir", "/tmp/research"])
+        self.assertFalse(default_args.with_raw_gram_codes)
+
+    def test_raw_gram_stream_attaches_the_parsed_weight(self) -> None:
+        base_epoch = self.start
+
+        class _Decryptor:
+            def decrypt(self, envelope, *, stored_key_id=None):
+                self.keys = (envelope, stored_key_id)
+                return "توضیحات: ۱۳۰ گرم"
+
+        class _Cursor:
+            itersize = 0
+
+            def execute(self, statement, parameters):
+                self.statement = statement
+
+            def __iter__(self):
+                return iter(
+                    [
+                        (
+                            base_epoch,
+                            base_epoch + 5,
+                            "PAPER_NORMAL",
+                            "TOMORROW",
+                            "BUY",
+                            118_000_000,
+                            2,
+                            "CLEAN",
+                            True,
+                            None,
+                            b"envelope",
+                            "market-research:v1",
+                        )
+                    ]
+                )
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        class _Connection:
+            def cursor(self):
+                return _Cursor()
+
+        ticks = list(
+            self.cli.stream_scrubbed_offers(
+                _Connection(),
+                with_raw_gram_codes=True,
+                decryptor=_Decryptor(),
+            )
+        )
+        self.assertEqual(len(ticks), 1)
+        self.assertEqual(ticks[0].gram_weight_note, 130)
+        plain = list(self.cli.stream_scrubbed_offers(_Connection()))
+        self.assertIsNone(plain[0].gram_weight_note)
+
     def test_write_research_artifacts_is_idempotent(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             offers, ticks = self.offers, self.ticks
@@ -1032,6 +1348,470 @@ class CliSafetyGuardTests(unittest.TestCase):
             self.assertEqual(sorted(first), sorted(second))
             for path in first.values():
                 self.assertTrue(Path(path).is_file(), msg=path)
+
+
+class Family10ZeroLookaheadTests(unittest.TestCase):
+    """Bit-for-bit proof that the adaptive motif ledger never peeks forward."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.start = aligned_epoch(1_780_000_000)
+        cls.offers, cls.ticks = syndicate_stream(
+            days=6, start_epoch=cls.start, submarkets=False
+        )
+        cls.cutoff = cls.start + 4 * DAY
+        cls.baseline = build_causal_bar_dataset(cls.offers, cls.ticks)
+        cls.known = [offer for offer in cls.offers if offer.available_epoch <= cls.cutoff]
+        cls.known_ticks = [
+            tick for tick in cls.ticks if tick.available_epoch <= cls.cutoff
+        ]
+
+    def _features_until(self, dataset, cutoff: int, names) -> dict[str, dict[int, float]]:
+        keep = [
+            index
+            for index, epoch in enumerate(dataset.bar_end_epoch)
+            if epoch <= cutoff
+        ]
+        return {
+            name: {
+                dataset.bar_end_epoch[index]: dataset.feature(name)[index]
+                for index in keep
+            }
+            for name in names
+        }
+
+    def _assert_same_by_epoch(
+        self, base: dict, other: dict, label: str
+    ) -> None:
+        for name, series in base.items():
+            observed = other[name]
+            self.assertEqual(
+                set(series) - set(observed),
+                set(),
+                msg=f"{label} dropped bars for {name}",
+            )
+            mismatches = [
+                epoch
+                for epoch, value in series.items()
+                if observed[epoch] != value
+            ]
+            self.assertEqual(
+                mismatches,
+                [],
+                msg=f"{label} moved {name} at {mismatches[:3]}",
+            )
+
+    def test_future_offers_and_shocks_cannot_move_family10_or_family11(self) -> None:
+        names = (
+            ADAPTIVE_ROTATING_MOTIF_SCORES_FEATURES
+            + MULTI_SCALE_HORIZON_STATE_FEATURES
+        )
+        truncated = build_causal_bar_dataset(self.known, self.known_ticks)
+        future_offers: list[ScrubbedOfferTick] = []
+        future_ticks: list[ExternalQuoteTick] = []
+        for step in range(1, 49):
+            t = self.cutoff + step * BAR_STEP
+            future_ticks.append(ExternalQuoteTick(t - 150, t - 150, "XAUUSD", 9_000.0))
+            future_ticks.append(
+                ExternalQuoteTick(t - 120, t - 120, "HERAT_TOMORROW", 9_000_000.0)
+            )
+            future_offers.append(
+                _offer(
+                    t - 120,
+                    trade_form="PAPER_SWIM",
+                    side="BUY",
+                    price=1_500_000_000,
+                    quantity=3.0,
+                    available_offset=5,
+                )
+            )
+            future_offers.append(
+                _offer(
+                    t - 60,
+                    trade_form="PAPER_NORMAL",
+                    side="SELL",
+                    price=1_700_000_000,
+                    quantity=2.0,
+                    available_offset=5,
+                )
+            )
+        corrupted = build_causal_bar_dataset(
+            list(self.offers) + future_offers, list(self.ticks) + future_ticks
+        )
+
+        base = self._features_until(self.baseline, self.cutoff, names)
+        self.assertTrue(base["adaptive_pulse_2d_15m_bps"])
+        self.assertTrue(
+            any(value != 0.0 for value in base["adaptive_pulse_2d_15m_bps"].values()),
+            msg="the adaptive pulse must be live before the cutoff",
+        )
+        for label, other in (("truncated", truncated), ("corrupted", corrupted)):
+            observed = self._features_until(other, self.cutoff, names)
+            self._assert_same_by_epoch(base, observed, label)
+
+    def test_unmatured_outcome_window_cannot_move_the_motif_ledger(self) -> None:
+        """Offers inside ``(T - 300, T]`` have ``u + 900 > T - 300`` unmatured."""
+
+        unmatured_offers = []
+        for offset in range(1, 6):
+            occurred = self.cutoff - 300 + offset * 50
+            unmatured_offers.append(
+                _offer(
+                    occurred,
+                    trade_form="PAPER_REVERSE",
+                    settlement="TOMORROW",
+                    side="BUY",
+                    price=1_234_567_000,
+                    quantity=3.0,
+                    available_offset=5,
+                )
+            )
+            unmatured_offers.append(
+                _offer(
+                    occurred + 20,
+                    trade_form="PAPER_NORMAL",
+                    side="SELL",
+                    price=987_654_000,
+                    quantity=2.0,
+                    available_offset=5,
+                )
+            )
+        # Each offer is *not* knowable by ``T_mid - 300`` and its own bucket's
+        # ``u + 900`` outcome can only mature after the compared bars.
+        for offer in unmatured_offers:
+            self.assertGreater(offer.available_epoch, self.cutoff - 300)
+            self.assertGreater(
+                bar_end_epoch(offer.occurred_epoch) + 900, self.cutoff - 300
+            )
+        perturbed = build_causal_bar_dataset(
+            list(self.offers) + unmatured_offers, list(self.ticks)
+        )
+        names = ADAPTIVE_ROTATING_MOTIF_SCORES_FEATURES
+        boundary = self.cutoff - BAR_STEP
+        base = self._features_until(self.baseline, boundary, names)
+        observed = self._features_until(perturbed, boundary, names)
+        # Every compared bar is fully determined by data known at ``T - 300``.
+        self._assert_same_by_epoch(base, observed, "unmatured-outcome")
+
+
+class RotatingSyndicateCodeTests(unittest.TestCase):
+    """The adaptive ledger must follow a syndicate code flip without peeking."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.start = aligned_epoch(1_780_000_000)
+        offers, ticks = syndicate_stream(days=20, start_epoch=cls.start)
+        cls.offers = offers
+        cls.dataset = build_causal_bar_dataset(offers, ticks)
+        cls.epochs = cls.dataset.bar_end_epoch
+
+    def _mean(self, name: str, low_day: float, high_day: float) -> float:
+        values = [
+            value
+            for epoch, value in zip(self.epochs, self.dataset.feature(name))
+            if low_day <= (epoch - self.start) / DAY < high_day and value != 0.0
+        ]
+        self.assertTrue(values, msg=f"no live {name} in days {low_day}-{high_day}")
+        return sum(values) / len(values)
+
+    def test_adaptive_weight_flips_after_the_day_eleven_code_swap(self) -> None:
+        pre = self._mean("adaptive_pulse_2d_15m_bps", 1.0, 9.0)
+        post = self._mean("adaptive_pulse_2d_15m_bps", 16.0, 20.0)
+        self.assertGreater(pre, 0.2, msg=f"pre-flip pulse was {pre}")
+        self.assertLess(post, -0.2, msg=f"post-flip pulse was {post}")
+        self.assertGreater(pre - post, 0.6)
+
+        pre_7d = self._mean("adaptive_pulse_7d_15m_bps", 1.0, 9.0)
+        post_7d = self._mean("adaptive_pulse_7d_15m_bps", 16.0, 20.0)
+        self.assertGreater(pre_7d, post_7d + 0.2)
+        pre_21d = self._mean("adaptive_pulse_21d_15m_bps", 1.0, 9.0)
+        post_21d = self._mean("adaptive_pulse_21d_15m_bps", 16.0, 20.0)
+        self.assertGreater(pre_21d, post_21d)
+
+    def test_regime_churn_spikes_right_after_the_flip(self) -> None:
+        quiet = self._mean("adaptive_regime_churn_2d_vs_21d", 2.0, 6.0)
+        spike = self._mean("adaptive_regime_churn_2d_vs_21d", 11.0, 14.0)
+        self.assertLess(quiet, 0.1)
+        self.assertGreater(spike, 0.2)
+        self.assertGreater(spike, 3.0 * quiet)
+        for value in self.dataset.feature("adaptive_regime_churn_2d_vs_21d"):
+            self.assertGreaterEqual(value, 0.0)
+            self.assertLessEqual(value, 2.0)
+
+    def test_ledger_only_tracks_matured_motifs(self) -> None:
+        counts = [
+            value
+            for value in self.dataset.feature("adaptive_matured_motif_count")
+            if value > 0
+        ]
+        self.assertTrue(counts)
+        # The first bars cannot know any motif outcome: 15m needs u + 900 <= t - 300.
+        first = self.dataset.feature("adaptive_matured_motif_count")[:4]
+        self.assertEqual(set(first), {0.0})
+
+
+class HorizonEmbargoTests(unittest.TestCase):
+    """Every horizon re-splits with its own embargo and never leaks a label."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.start = aligned_epoch(1_780_000_000)
+        offers, ticks = market_streams(
+            bars=70 * 288, start_epoch=cls.start, seed=5_151
+        )
+        cls.dataset = build_causal_bar_dataset(offers, ticks)
+        cls.result = train_multi_horizon_models(
+            cls.dataset, n_estimators=20, early_stopping_rounds=0, n_jobs=2
+        )
+        cls.report = cls.result["report"]
+
+    def test_every_horizon_trains_with_a_horizon_specific_embargo(self) -> None:
+        import numpy as np
+
+        epochs = np.asarray(self.dataset.bar_end_epoch, dtype=np.int64)
+        for horizon, spec in HORIZON_SPECS.items():
+            horizon_seconds, embargo_seconds = spec[0], spec[1]
+            block = self.report["horizons"][horizon]
+            self.assertTrue(block["enabled"], msg=f"{horizon} was skipped")
+            self.assertEqual(block["horizon_seconds"], horizon_seconds)
+            self.assertEqual(block["embargo_seconds"], embargo_seconds)
+            self.assertGreaterEqual(block["embargo_seconds"], horizon_seconds)
+            self.assertGreater(block["test_rows"], 0)
+            train, val, test = purged_chronological_split(
+                epochs, embargo_seconds=embargo_seconds
+            )
+            self.assertGreaterEqual(
+                int(epochs[val[0]]) - int(epochs[train[-1]]), embargo_seconds
+            )
+            self.assertGreaterEqual(
+                int(epochs[test[0]]) - int(epochs[val[-1]]), embargo_seconds
+            )
+            self.assertLessEqual(
+                int(epochs[train[-1]]) + horizon_seconds, int(epochs[val[0]])
+            )
+            self.assertLessEqual(
+                int(epochs[val[-1]]) + horizon_seconds, int(epochs[test[0]])
+            )
+            self.assertTrue(block["embargo_at_least_horizon"])
+            self.assertTrue(block["train_label_clears_val_start"])
+            self.assertTrue(block["val_label_clears_test_start"])
+            self.assertIn(f"model_forecast_{horizon}", self.result["models"])
+            self.assertIn(f"model_price_ret_{horizon}", self.result["models"])
+            for target in ("basis_change", "price_return"):
+                payload = block[target]
+                self.assertGreater(payload["rows"], 0)
+                self.assertGreaterEqual(payload["mae_bps"], 0.0)
+                self.assertTrue(payload["top_leading_predictors"])
+                self.assertLessEqual(len(payload["top_leading_predictors"]), 12)
+        self.assertEqual(set(self.report["trained_horizons"]), set(HORIZON_SPECS))
+
+    def test_short_history_skips_the_seven_day_horizon_gracefully(self) -> None:
+        offers, ticks = market_streams(
+            bars=5 * 288, start_epoch=self.start + 90 * DAY, seed=4_321
+        )
+        dataset = build_causal_bar_dataset(offers, ticks)
+        result = train_multi_horizon_models(
+            dataset, n_estimators=10, early_stopping_rounds=0, n_jobs=1
+        )
+        block = result["report"]["horizons"]["7d"]
+        self.assertFalse(block["enabled"])
+        self.assertEqual(
+            block["skipped_reason"], "history_span_shorter_than_7d_embargo"
+        )
+        self.assertNotIn("model_forecast_7d", result["models"])
+
+
+class SubmarketAndForensicPulseTests(unittest.TestCase):
+    """Submarket spread models and the forensic syndicate-pulse analyzer."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.start = aligned_epoch(1_780_000_000)
+        cls.offers, cls.ticks = syndicate_stream(days=20, start_epoch=cls.start)
+        cls.dataset = build_causal_bar_dataset(cls.offers, cls.ticks)
+        cls.submarket = train_submarket_spread_models(
+            cls.dataset, n_estimators=20, early_stopping_rounds=0, n_jobs=2
+        )
+        cls.forensic = analyze_forensic_pulses(
+            cls.offers, cls.dataset, min_occurrences=250, block_days=5
+        )
+
+    def test_submarket_targets_cover_all_six_books(self) -> None:
+        import numpy as np
+
+        self.assertEqual(set(self.dataset.submarket_spread_bps), set(SUBMARKET_KEYS))
+        for key in SUBMARKET_KEYS:
+            values = self.dataset.submarket_spread(key)
+            self.assertEqual(len(values), len(self.dataset))
+            finite = [value for value in values if math.isfinite(value)]
+            self.assertTrue(finite, msg=f"no {key} spread was emitted")
+            self.assertTrue(all(abs(value) < 5_000.0 for value in finite))
+        spread = self.dataset.submarket_spread("PAPER_NORMAL_TODAY")
+        finite = np.asarray([value for value in spread if math.isfinite(value)])
+        self.assertGreater(float(np.mean(finite)), 0.0)
+
+    def test_submarket_models_report_out_of_sample_error(self) -> None:
+        report = self.submarket["report"]
+        self.assertEqual(set(report["submarkets"]), set(SUBMARKET_KEYS))
+        trained = 0
+        for key, block in report["submarkets"].items():
+            self.assertTrue(block["enabled"], msg=f"{key} was skipped")
+            self.assertGreater(block["observed_rows"], 100)
+            self.assertGreaterEqual(block["mae_bps"], 0.0)
+            self.assertGreater(block["mae_toman"], 0.0)
+            self.assertIsNotNone(block["median_spread_bps"])
+            if key in report["trained_submarkets"]:
+                trained += 1
+                self.assertIn(f"submarket_{key}", self.submarket["models"])
+                self.assertEqual(
+                    artifact_filename(f"submarket_{key}"), f"submarket_{key}.txt"
+                )
+        self.assertGreaterEqual(trained, 4)
+
+
+    def test_persistent_and_rotating_forensic_motifs(self) -> None:
+        self.assertTrue(self.forensic["enabled"])
+        persistent = self.forensic["persistent_abnormal_motifs"]
+        self.assertTrue(persistent)
+        allowed = {
+            "WHALE_BUY_IGNITION",
+            "CONTRARIAN_SELL_TRAP_OR_SPOOF",
+            "ODD_DIGIT_CODE",
+            "CASH_LIQUIDATION",
+            "OTHER",
+        }
+        for row in persistent:
+            self.assertIn(row["classification"], allowed)
+            self.assertGreaterEqual(row["occurrences"], 250)
+            self.assertAlmostEqual(
+                row["abs_t_stat"],
+                max(abs(row["t_stat_15m"]), abs(row["t_stat_2h"])),
+                places=9,
+            )
+        whale = [
+            row for row in persistent if row["classification"] == "WHALE_BUY_IGNITION"
+        ]
+        self.assertTrue(whale, msg="the planted whale code was not recovered")
+        self.assertGreater(max(row["t_stat_15m"] for row in whale), 3.0)
+
+        rotating = self.forensic["rotating_regime_motifs"]
+        self.assertTrue(rotating)
+        for row in rotating:
+            self.assertGreaterEqual(row["max_5d_tstat"], 3.0)
+            self.assertLessEqual(row["min_5d_tstat"], -3.0)
+            self.assertTrue(row["active_windows"])
+            for window in row["active_windows"]:
+                self.assertRegex(window["jalali_start_date"], r"^\d{4}-\d{2}-\d{2}$")
+                self.assertRegex(window["jalali_end_date"], r"^\d{4}-\d{2}-\d{2}$")
+                self.assertGreater(window["count"], 0)
+        labels = [row["motif"] for row in rotating]
+        self.assertIn("PAPER_SWIM|TOMORROW|BUY|lot=3|end=80k", labels)
+        self.assertIn("PAPER_NORMAL|TOMORROW|SELL|lot=2|end=90k", labels)
+
+    def test_silent_ignition_audit_splits_persisted_and_reverted(self) -> None:
+        audit = self.forensic["silent_ignition_audit"]
+        self.assertTrue(audit["enabled"])
+        self.assertEqual(audit["threshold_bps"], 20.0)
+        self.assertGreater(audit["candidate_bars"], 0)
+        self.assertGreater(audit["reverted_within_2h_bars"], 0)
+        self.assertGreaterEqual(audit["persisted_bars"], 0)
+        for key in ("persisted_share_pct", "reverted_share_pct"):
+            self.assertGreaterEqual(audit[key], 0.0)
+            self.assertLessEqual(audit[key], 100.0)
+        self.assertGreater(audit["mean_abs_ignition_bps"], 20.0)
+        self.assertTrue(audit["examples"])
+        first = audit["examples"][0]
+        self.assertRegex(first["jalali_date"], r"^\d{4}-\d{2}-\d{2}$")
+        self.assertGreaterEqual(abs(first["ignition_bps"]), 20.0)
+
+    def test_report_writes_every_v2_booster(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            result = train_and_explain_factor_models(
+                self.dataset,
+                n_estimators=20,
+                early_stopping_rounds=0,
+                shap_max_samples=100,
+                run_walk_forward=False,
+                n_jobs=2,
+                offers=self.offers,
+            )
+            written = write_research_artifacts(directory, result)
+            self.assertIn("model_forecast_15m", written)
+            self.assertIn("model_price_ret_1d", written)
+            self.assertNotIn("model_forecast_7d", written)
+            self.assertEqual(
+                result["report"]["multi_horizon_models"]["horizons"]["7d"][
+                    "skipped_reason"
+                ],
+                "history_span_shorter_than_7d_embargo",
+            )
+            self.assertTrue(
+                any(key.startswith("submarket_") for key in written),
+                msg=f"no submarket booster written: {sorted(written)}",
+            )
+            report = json.loads(Path(written["report"]).read_text(encoding="utf-8"))
+            self.assertTrue(report["multi_horizon_models"]["horizons"])
+            self.assertTrue(report["forensic_syndicate_pulse_report"]["enabled"])
+            self.assertEqual(
+                report["feature_schema"]["feature_count"]["full"],
+                len(FULL_FEATURE_NAMES),
+            )
+
+
+class DomainScaleAndWindowRegressionTests(unittest.TestCase):
+    """Regression guards for Toman 10k endings, same-book crosses, and 24h windows."""
+
+    def test_toman_price_ending_buckets_use_hundred_thousand_scale(self) -> None:
+        self.assertEqual(price_ending_bucket(113_500_000), 0)
+        self.assertEqual(price_ending_bucket(113_530_000), 3)
+        self.assertEqual(price_ending_bucket(113_550_000), 5)
+        self.assertEqual(price_ending_bucket(113_580_000), 8)
+        self.assertEqual(price_ending_bucket(113_590_000), 9)
+        self.assertEqual(price_ending_bucket(113_505_000), 10)
+        self.assertEqual(price_ending_bucket(0), 11)
+
+    def test_crossed_book_is_scoped_within_submarket_and_cum_ofi_spans_24h(self) -> None:
+        start = aligned_epoch(1_780_000_000)
+        offers: list[ScrubbedOfferTick] = []
+        ticks: list[ExternalQuoteTick] = []
+        base_price = int(round(parity_price_toman(3_500.0, 270_000.0) / 100_000.0)) * 100_000
+        for idx in range(320):
+            t = start + idx * BAR_STEP
+            ticks.append(ExternalQuoteTick(float(t), float(t), "XAUUSD", 3_500.0))
+            ticks.append(ExternalQuoteTick(float(t), float(t), "HERAT_TOMORROW", 270_000.0))
+            occurred = t - 200
+            if idx == 10:
+                # Net +3.0 buy pulse at bar 10: must remain in cum_ofi_qty_24h at bar 100 (8h later),
+                # and expire after bar 299 (>24h later).
+                offers.append(_offer(occurred, side="BUY", price=base_price, quantity=3.0))
+                offers.append(_offer(occurred + 20, side="BUY", price=base_price, quantity=1.0))
+                offers.append(_offer(occurred + 40, side="SELL", price=base_price + 100_000, quantity=1.0))
+            elif idx == 20:
+                # Discounted PHYSICAL TODAY SELL below PAPER_NORMAL TOMORROW BUY is NOT a crossed book.
+                offers.append(
+                    _offer(
+                        occurred,
+                        trade_form="PHYSICAL",
+                        settlement="TODAY",
+                        side="SELL",
+                        price=base_price - 300_000,
+                        quantity=1.0,
+                        eligible=False,
+                    )
+                )
+                offers.append(_offer(occurred + 20, side="BUY", price=base_price, quantity=1.0))
+                offers.append(_offer(occurred + 40, side="SELL", price=base_price + 100_000, quantity=1.0))
+            else:
+                offers.append(_offer(occurred, side="BUY", price=base_price, quantity=1.0))
+                offers.append(_offer(occurred + 30, side="SELL", price=base_price + 100_000, quantity=1.0))
+        ds = build_causal_bar_dataset(offers, ticks)
+        self.assertEqual(len(ds), 320)
+        # Bar 21 follows bar 20; cross-submarket quote must not trigger crossed_book_count_15m.
+        self.assertEqual(ds.feature("crossed_book_count_15m")[21], 0.0)
+        # 8h after bar 10 (bar 106), cum_ofi_qty_24h retains both bar 10 (+3.0) and bar 20 (-1.0) = +2.0!
+        self.assertAlmostEqual(ds.feature("cum_ofi_qty_24h")[106], 2.0, places=6)
+        # >24h after both bar 10 and bar 20 (bar 315), both pulses have cleanly retired!
+        self.assertAlmostEqual(ds.feature("cum_ofi_qty_24h")[315], 0.0, places=6)
 
 
 if __name__ == "__main__":
