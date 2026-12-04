@@ -18,6 +18,7 @@ from typing import Callable, Mapping
 from .coin_rate_engine import COIN_RATE_ENGINE_VERSION
 from .market_snapshot import build_market_snapshot
 from .market_store import connect_market_store_read_only, verify_market_store_read_only
+from .private_gold_live_intelligence import LivePrivateGoldIntelligencePublisher
 from .private_market_transport import (
     SNAPSHOT_PATH,
     MarketTransportError,
@@ -799,14 +800,34 @@ def run_coin_estimator_service(
     latest: SnapshotPublishResult | None = None
     sink_result: SnapshotSendResult | None = None
     last_sink_compact = time.perf_counter() if co_located_sink else 0.0
-    while not stop.is_set():
-        cycle_started = time.monotonic()
-        output_path = Path(
-            os.environ.get(
-                "MARKET_PIPELINE_ESTIMATOR_SNAPSHOT_PATH",
-                "/var/lib/market-data/snapshots/latest-estimator-snapshot.json",
+    snapshot_output_path = Path(
+        os.environ.get(
+            "MARKET_PIPELINE_ESTIMATOR_SNAPSHOT_PATH",
+            "/var/lib/market-data/snapshots/latest-estimator-snapshot.json",
+        )
+    )
+    private_gold_publisher: LivePrivateGoldIntelligencePublisher | None = None
+    private_gold_status: dict[str, object] = {
+        "enabled": False,
+        "status": "NOT_STARTED",
+        "reason": None,
+    }
+    try:
+        private_gold_publisher = (
+            LivePrivateGoldIntelligencePublisher.from_environment(
+                state_directory=state_directory,
+                snapshot_output_path=snapshot_output_path,
             )
         )
+    except Exception as exc:  # noqa: BLE001 - the sidecar is strictly optional
+        private_gold_status = {
+            "enabled": False,
+            "status": "INIT_FAILED",
+            "reason": type(exc).__name__,
+        }
+    while not stop.is_set():
+        cycle_started = time.monotonic()
+        output_path = snapshot_output_path
         if feed_mode != "LEGACY":
             latest = publish_estimator_snapshot(
                 market_store_path=os.environ.get(
@@ -828,6 +849,17 @@ def run_coin_estimator_service(
                     feed_mode=feed_mode,
                     run_compaction=do_compact,
                 )
+        if private_gold_publisher is not None:
+            # Bounded to one refresh every 60s and completely fail-open: a
+            # sidecar problem must never raise or delay snapshot publication.
+            try:
+                private_gold_status = private_gold_publisher.refresh()
+            except Exception as exc:  # noqa: BLE001 - never propagate
+                private_gold_status = {
+                    "enabled": True,
+                    "status": "ERROR",
+                    "reason": type(exc).__name__,
+                }
         atomic_json_write(
             state_directory / "health.json",
             {
@@ -845,6 +877,15 @@ def run_coin_estimator_service(
                 "publishing_private_snapshot": feed_mode != "LEGACY",
                 "latest": asdict(latest) if latest else None,
                 "sink": asdict(sink_result) if sink_result else None,
+                "private_gold_intelligence": {
+                    "enabled": bool(private_gold_status.get("enabled")),
+                    "status": str(private_gold_status.get("status") or "UNKNOWN"),
+                    "reason": private_gold_status.get("reason"),
+                    "generated_at_utc": private_gold_status.get(
+                        "generated_at_utc"
+                    ),
+                    "bar_age_seconds": private_gold_status.get("bar_age_seconds"),
+                },
             },
         )
         interval = inference_interval_seconds if feed_mode != "LEGACY" else 1.0

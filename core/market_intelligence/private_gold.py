@@ -12,11 +12,14 @@ from collections import defaultdict
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+import json
 import math
+import os
+from pathlib import Path
 import re
 import sqlite3
 from statistics import median
-from typing import Iterable, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 from . import private_gold_scrubber
 from .market_contracts import MarketObservation, derive_event_key, normalize_utc
@@ -79,6 +82,17 @@ _PRIVATE_GOLD_SIBLING_WINDOW_SECONDS = private_gold_scrubber.INGRESS_SIBLING_LOO
 _PRIVATE_GOLD_SIBLING_RECENT_SECONDS = private_gold_scrubber.INGRESS_SIBLING_RECENT_SECONDS
 _PRIVATE_GOLD_SIBLING_MIN_JUMP_TOMAN = private_gold_scrubber.INGRESS_SIBLING_MIN_JUMP_TOMAN
 _CONSECUTIVE_REFERENCE_LIMIT = 400
+
+# Model-calibrated ingress policy published by the explicit promotion CLI.  The
+# processor host mounts it read-only; a missing or malformed file keeps the
+# historical static thresholds, so behaviour is 100% backward compatible.
+INGRESS_POLICY_ENV = "PRIVATE_GOLD_INGRESS_MODEL_PATH"
+DEFAULT_INGRESS_POLICY_PATH = (
+    "/var/lib/market-data/state/market-processor/private-gold-intelligence/"
+    "ingress-submarket-policy.json"
+)
+PAPER_NORMAL_TOMORROW_KEY = "PAPER_NORMAL_TOMORROW"
+_INGRESS_POLICY_CACHE: dict[str, tuple[int | None, dict[str, Any] | None]] = {}
 
 
 @dataclass(frozen=True, slots=True)
@@ -494,13 +508,21 @@ def private_gold_observations(source: PrivateGoldOfferInput) -> list[MarketObser
 def ingest_private_gold_offer(
     connection: sqlite3.Connection,
     source: PrivateGoldOfferInput,
+    *,
+    ingress_policy: Mapping[str, Any] | None = None,
 ) -> list[int]:
-    """Upsert one sanity-checked offer and optional confirmed trade."""
+    """Upsert one sanity-checked offer and optional confirmed trade.
+
+    ``ingress_policy`` is the model-calibrated submarket policy; when omitted the
+    live guard loads it from ``PRIVATE_GOLD_INGRESS_MODEL_PATH`` (or its
+    production default) and silently keeps the static thresholds when absent.
+    """
 
     observations = apply_causal_private_gold_sanity(
         connection,
         private_gold_observations(source),
         source_text=source.text,
+        ingress_policy=ingress_policy,
     )
     return [upsert_observation(connection, item) for item in observations]
 
@@ -523,6 +545,132 @@ def _shift_utc(value: str, seconds: int) -> str:
         parsed + timedelta(seconds=seconds),
         field_name="private_gold_sanity_window",
     )
+
+
+def _finite_toman(value: object) -> float | None:
+    try:
+        parsed = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def resolve_ingress_policy_path(
+    explicit_path: str | Path | None = None,
+) -> Path:
+    """Resolve the ingress policy path from argument, environment, or default."""
+
+    if explicit_path:
+        return Path(str(explicit_path)).expanduser()
+    configured = os.environ.get(INGRESS_POLICY_ENV, "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    return Path(DEFAULT_INGRESS_POLICY_PATH)
+
+
+def _load_ingress_submarket_policy(
+    explicit_path: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Load the model-calibrated ingress policy, cached by path and mtime.
+
+    A missing, unreadable, or malformed file returns ``None`` so every caller
+    keeps the historical static thresholds.
+    """
+
+    path = resolve_ingress_policy_path(explicit_path)
+    key = str(path)
+    try:
+        mtime_ns: int | None = path.stat().st_mtime_ns
+    except OSError:
+        _INGRESS_POLICY_CACHE[key] = (None, None)
+        return None
+    cached = _INGRESS_POLICY_CACHE.get(key)
+    if cached is not None and cached[0] == mtime_ns:
+        return cached[1]
+    payload: dict[str, Any] | None
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        payload = None
+    else:
+        submarkets = parsed.get("submarkets") if isinstance(parsed, Mapping) else None
+        payload = dict(parsed) if isinstance(submarkets, Mapping) else None
+    _INGRESS_POLICY_CACHE[key] = (mtime_ns, payload)
+    return payload
+
+
+def _ingress_submarket_key(item: MarketObservation) -> str | None:
+    """Map one private offer's dimensions to its modeled submarket key."""
+
+    trade_form = str(item.trade_form or "").strip().upper()
+    settlement = str(item.settlement_term or "").strip().upper()
+    side = str(item.side or "").strip().upper()
+    if trade_form == "PAPER_NORMAL":
+        return (
+            PAPER_NORMAL_TOMORROW_KEY
+            if settlement == "TOMORROW"
+            else f"PAPER_NORMAL_{settlement}"
+        )
+    if trade_form == "PHYSICAL":
+        return f"PHYSICAL_{settlement}"
+    if trade_form == "PAPER_SWIM" and settlement == "TOMORROW":
+        return "PAPER_SWIM_TOMORROW"
+    if trade_form == "PAPER_REVERSE" and settlement == "TOMORROW":
+        if side == "BUY":
+            return "PAPER_REVERSE_TOMORROW_BUY"
+        if side == "SELL":
+            return "PAPER_REVERSE_TOMORROW_SELL"
+    return None
+
+
+def _ingress_policy_entry(
+    ingress_policy: Mapping[str, Any] | None,
+    submarket_key: str | None,
+) -> Mapping[str, Any] | None:
+    if not isinstance(ingress_policy, Mapping) or not submarket_key:
+        return None
+    submarkets = ingress_policy.get("submarkets")
+    if not isinstance(submarkets, Mapping):
+        return None
+    entry = submarkets.get(submarket_key)
+    return entry if isinstance(entry, Mapping) else None
+
+
+def _causal_anchor_prices(
+    connection: sqlite3.Connection,
+    *,
+    event_time_utc: str,
+    available_at_utc: str,
+) -> list[float]:
+    """Causal ``PAPER_NORMAL TOMORROW`` quotes used as a cold-book anchor."""
+
+    rows = connection.execute(
+        """
+        SELECT price_num FROM market_observations
+        WHERE source_code = ?
+          AND instrument = 'MELTED_GOLD_PRIVATE'
+          AND event_type = 'OFFER'
+          AND quality_state = 'ELIGIBLE'
+          AND is_conditional = 0
+          AND trade_form = ?
+          AND settlement_term = ?
+          AND event_time_utc <= ?
+          AND event_time_utc >= ?
+          AND available_at_utc <= ?
+        ORDER BY event_time_utc DESC
+        LIMIT ?
+        """,
+        (
+            PRIVATE_GOLD_SOURCE_CODE,
+            "PAPER_NORMAL",
+            "TOMORROW",
+            event_time_utc,
+            _shift_utc(event_time_utc, -_PRIVATE_GOLD_CAUSAL_WINDOW_SECONDS),
+            available_at_utc,
+            _CONSECUTIVE_REFERENCE_LIMIT,
+        ),
+    ).fetchall()
+    return [price for row in rows if (price := _finite_price(row["price_num"])) is not None]
 
 
 def _causal_same_book_prices(
@@ -655,8 +803,18 @@ def _sanitize_private_gold_offer(
     item: MarketObservation,
     *,
     signals: private_gold_scrubber.DescriptionSignals | None,
+    ingress_policy: Mapping[str, Any] | None = None,
 ) -> MarketObservation:
-    """Correct or reject one live offer against strictly causal quotes."""
+    """Correct or reject one live offer against strictly causal quotes.
+
+    Two model-backed behaviours extend the static guard, and both are inert
+    until a promoted ``ingress-submarket-policy.json`` is present:
+
+    * a cold/sparse own book borrows the causal ``PAPER_NORMAL TOMORROW``
+      anchor and shifts it by the submarket's modeled expected spread;
+    * the anomaly/quarantine floors come from that submarket's OOS MAE instead
+      of one global constant.
+    """
 
     quoted = _finite_price(item.price)
     if quoted is None:
@@ -667,21 +825,56 @@ def _sanitize_private_gold_offer(
     available_at_utc = normalize_utc(
         item.available_at_utc, field_name="private_gold_sanity_available_at"
     )
+    submarket_key = _ingress_submarket_key(item)
+    policy_entry = _ingress_policy_entry(ingress_policy, submarket_key)
+    anomaly_floor = private_gold_scrubber.INGRESS_ANOMALY_THRESHOLD_FLOOR_TOMAN
+    quarantine_floor = private_gold_scrubber.INGRESS_QUARANTINE_THRESHOLD_FLOOR_TOMAN
+    mad_floor = private_gold_scrubber.ANOMALY_MAD_FLOOR_TOMAN
+    if policy_entry is not None:
+        anomaly_floor = (
+            _finite_toman(policy_entry.get("anomaly_floor_toman")) or anomaly_floor
+        )
+        quarantine_floor = (
+            _finite_toman(policy_entry.get("quarantine_floor_toman"))
+            or quarantine_floor
+        )
+        modelled_mad_floor = _finite_toman(policy_entry.get("model_mad_floor_toman"))
+        if modelled_mad_floor is not None and modelled_mad_floor > 0.0:
+            mad_floor = max(mad_floor, modelled_mad_floor)
     prices = _causal_same_book_prices(
         connection,
         item,
         event_time_utc=event_time_utc,
         available_at_utc=available_at_utc,
     )
-    if len(prices) < 2:
+    if len(prices) >= 2:
+        reference = float(median(prices))
+        mad = float(median([abs(price - reference) for price in prices]))
+    elif policy_entry is not None and submarket_key != PAPER_NORMAL_TOMORROW_KEY:
+        # Cold/sparse book: the modeled spread over the causal anchor is the
+        # only trustworthy reference, so a typo cannot slip through a thin book.
+        anchor_prices = _causal_anchor_prices(
+            connection,
+            event_time_utc=event_time_utc,
+            available_at_utc=available_at_utc,
+        )
+        if len(anchor_prices) < 2:
+            return item
+        anchor_reference = float(median(anchor_prices))
+        anchor_mad = float(
+            median([abs(price - anchor_reference) for price in anchor_prices])
+        )
+        expected_spread_bps = (
+            _finite_toman(policy_entry.get("expected_spread_bps")) or 0.0
+        )
+        reference = anchor_reference * math.exp(expected_spread_bps / 10_000.0)
+        mad = max(anchor_mad, float(mad_floor))
+    else:
         return item
-    reference = float(median(prices))
-    mad = float(median([abs(price - reference) for price in prices]))
     deviation = quoted - reference
     anomaly_threshold = max(
-        private_gold_scrubber.INGRESS_ANOMALY_THRESHOLD_FLOOR_TOMAN,
-        private_gold_scrubber.ANOMALY_MAD_MULTIPLE
-        * max(mad, private_gold_scrubber.ANOMALY_MAD_FLOOR_TOMAN),
+        anomaly_floor,
+        private_gold_scrubber.ANOMALY_MAD_MULTIPLE * max(mad, float(mad_floor)),
     )
     if abs(deviation) < anomaly_threshold:
         return item
@@ -703,12 +896,8 @@ def _sanitize_private_gold_offer(
         explicit_price_toman=(
             signals.explicit_price_toman if signals is not None else None
         ),
-        anomaly_floor_toman=(
-            private_gold_scrubber.INGRESS_ANOMALY_THRESHOLD_FLOOR_TOMAN
-        ),
-        quarantine_floor_toman=(
-            private_gold_scrubber.INGRESS_QUARANTINE_THRESHOLD_FLOOR_TOMAN
-        ),
+        anomaly_floor_toman=anomaly_floor,
+        quarantine_floor_toman=quarantine_floor,
     )
     quoted_toman = int(round(quoted))
     if decision.scrub_status == private_gold_scrubber.QUARANTINED_OUTLIER:
@@ -765,17 +954,26 @@ def apply_causal_private_gold_sanity(
     observations: Sequence[MarketObservation],
     *,
     source_text: str | None = None,
+    ingress_policy: Mapping[str, Any] | None = None,
 ) -> list[MarketObservation]:
     """Reject or repair poisoned private-gold quotes before they are stored.
 
     The reference is built only from observations that were already stored and
     were available no later than this quote, so replaying a batch produces the
     same decision and no future quote can ever move a past price.
+
+    ``ingress_policy`` defaults to the promoted model-calibrated policy file;
+    when that file is absent the historical static thresholds apply unchanged.
     """
 
     items = list(observations)
     if not items:
         return []
+    policy = (
+        ingress_policy
+        if ingress_policy is not None
+        else _load_ingress_submarket_policy()
+    )
     signals = (
         private_gold_scrubber.extract_description_signals(source_text)
         if source_text is not None
@@ -792,7 +990,12 @@ def apply_causal_private_gold_sanity(
         ):
             sanitized.append(item)
             continue
-        adjusted = _sanitize_private_gold_offer(connection, item, signals=signals)
+        adjusted = _sanitize_private_gold_offer(
+            connection,
+            item,
+            signals=signals,
+            ingress_policy=policy,
+        )
         if adjusted is not item:
             adjusted_by_root[
                 str(item.attributes.get("root_offer_event_key", ""))
