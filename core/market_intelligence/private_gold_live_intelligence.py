@@ -1482,6 +1482,27 @@ class LivePrivateGoldIntelligenceEngine:
                 direction = "DOWN"
             else:
                 direction = "NEUTRAL"
+            drivers = top_feature_drivers(
+                self._bundle.full_feature_names,
+                contribs,
+                channel_price_toman,
+            )
+            if not drivers:
+                basis_model = self._bundle._forecast_models.get(str(horizon))
+                if basis_model is not None:
+                    _b_pred, _b_base, b_contribs = (
+                        basis_model.predict_with_contributions(
+                            self._bundle._vector(
+                                self._bundle.full_feature_names, row
+                            ),
+                            len(self._bundle.full_feature_names),
+                        )
+                    )
+                    drivers = top_feature_drivers(
+                        self._bundle.full_feature_names,
+                        b_contribs,
+                        channel_price_toman,
+                    )
             output[horizon] = {
                 "label_fa": HORIZON_LABELS_FA[horizon],
                 "pred_basis_change_bps": change,
@@ -1492,11 +1513,7 @@ class LivePrivateGoldIntelligenceEngine:
                 "direction": direction,
                 "confidence_tier": HORIZON_CONFIDENCE_TIERS[horizon],
                 "attribution_model": source,
-                "top_drivers": top_feature_drivers(
-                    self._bundle.full_feature_names,
-                    contribs,
-                    channel_price_toman,
-                ),
+                "top_drivers": drivers,
             }
         return output
 

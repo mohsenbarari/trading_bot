@@ -1005,9 +1005,19 @@ def match_event_archetype(country: object, title: object) -> str | None:
         reverse=True,
     )
     for profile in ranked:
+        p_code = str(profile["code"])
+        if p_code == "US_UNRATE" and (
+            title_key.startswith("u6 ") or " u6 " in f" {title_key} "
+        ):
+            continue
+        if p_code == "US_NFP" and any(
+            sub in f" {title_key} "
+            for sub in (" private ", " manufacturing ", " government ")
+        ):
+            continue
         patterns = sorted(profile["patterns"], key=len, reverse=True)
         if any(pattern in title_key for pattern in patterns):
-            return str(profile["code"])
+            return p_code
     return None
 
 
@@ -1734,7 +1744,9 @@ def _us_jobs_evidence(
         if item:
             items.append(item)
 
-    jolts = _latest(_select_events(released, keywords=("jolts",)))
+    jolts = _latest(
+        _select_events(released, keywords=("jolts job openings", "job openings"))
+    )
     if jolts is not None:
         item = _compare_evidence(
             "فرصت‌های شغلی JOLTs",
@@ -2213,11 +2225,24 @@ def _spotlight_from_group(
     importance = "HIGH"
     if all(str(event.get("importance")) != "HIGH" for event in candidates):
         importance = str(primary.get("importance") or "HIGH")
-    companions = [
-        event
-        for event in candidates
-        if str(event.get("event_id")) != str(primary.get("event_id"))
-    ]
+    companions: list[dict[str, Any]] = []
+    for code in profile_codes:
+        if code == primary.get("archetype"):
+            continue
+        sub_matches = [
+            event for event in candidates if event.get("archetype") == code
+        ]
+        if not sub_matches:
+            continue
+        sub_matches.sort(
+            key=lambda item: (
+                item.get("actual") is not None,
+                item.get("forecast") is not None,
+                item.get("previous") is not None,
+            ),
+            reverse=True,
+        )
+        companions.append(sub_matches[0])
     return _spotlight_document(
         primary,
         group=str(spec["group"]),
