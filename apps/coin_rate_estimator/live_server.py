@@ -112,6 +112,10 @@ from core.market_intelligence.market_contracts import derive_event_key  # noqa: 
 from core.market_intelligence.private_pipeline_contracts import (  # noqa: E402
     EstimatorSnapshotV2,
 )
+from core.market_intelligence.private_gold_live_intelligence import (  # noqa: E402
+    SIDECAR_FILENAME as PRIVATE_GOLD_INTELLIGENCE_SIDECAR_FILENAME,
+    SUBMARKET_LABELS_FA as PRIVATE_GOLD_SUBMARKET_LABELS_FA,
+)
 from telegram_price_collector.external_collectors import (  # noqa: E402
     ExternalSourceError,
     fetch_binance_paxg_live,
@@ -147,6 +151,9 @@ TEHRAN = ZoneInfo("Asia/Tehran")
 DEFAULT_STATE = RUNTIME_ROOT / "state.json"
 _PRIMARY_SNAPSHOT_ENV = "COIN_RATE_ESTIMATOR_PRIMARY_SNAPSHOT"
 _PRIMARY_SNAPSHOT_MAX_AGE_SECONDS = 180
+_PRIVATE_GOLD_INTELLIGENCE_SCHEMA = "private_gold_live_intelligence/v1"
+_PRIVATE_GOLD_INTELLIGENCE_MAX_AGE_SECONDS = 600.0
+_PRIVATE_GOLD_INTELLIGENCE_FUTURE_TOLERANCE_SECONDS = 5.0
 _PRIMARY_LOW_DATE_ANCHOR_MAX_AGE_SECONDS = 2 * 60 * 60
 _PRIMARY_LOW_DATE_INSTRUMENTS = {
     "COIN_BAHAR",
@@ -1183,6 +1190,42 @@ def _project_primary_inputs(
     return collectors, model_inputs
 
 
+def _load_private_gold_intelligence_sidecar(
+    path: Path,
+    *,
+    now_utc: datetime | None = None,
+) -> dict[str, Any] | None:
+    """Read the companion V2 intelligence sidecar, failing open on anything.
+
+    The panel is pure operator insight: a missing, corrupt, foreign-schema, or
+    stale sidecar must never disturb the primary snapshot overlay.
+    """
+
+    try:
+        document = json.loads(Path(path).read_text(encoding="utf-8"))
+        if not isinstance(document, dict):
+            return None
+        if document.get("schema_version") != _PRIVATE_GOLD_INTELLIGENCE_SCHEMA:
+            return None
+        if str(document.get("status") or "").upper() not in {"OK", "STALE"}:
+            return None
+        generated = datetime.fromisoformat(
+            str(document.get("generated_at_utc") or "").replace("Z", "+00:00")
+        )
+        if generated.tzinfo is None:
+            return None
+        observed_at = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        age_seconds = (observed_at - generated.astimezone(timezone.utc)).total_seconds()
+        if (
+            age_seconds < -_PRIVATE_GOLD_INTELLIGENCE_FUTURE_TOLERANCE_SECONDS
+            or age_seconds > _PRIVATE_GOLD_INTELLIGENCE_MAX_AGE_SECONDS
+        ):
+            return None
+        return document
+    except Exception:  # noqa: BLE001 - the sidecar is strictly additive
+        return None
+
+
 def overlay_primary_snapshot_rates(
     state: dict[str, Any],
     *,
@@ -1288,6 +1331,12 @@ def overlay_primary_snapshot_rates(
             "age_seconds": round(age_seconds, 3),
         },
     }
+    gold_intelligence = _load_private_gold_intelligence_sidecar(
+        snapshot_path.parent / PRIVATE_GOLD_INTELLIGENCE_SIDECAR_FILENAME,
+        now_utc=observed_at,
+    )
+    if gold_intelligence is not None:
+        projected["private_gold_intelligence"] = gold_intelligence
     return projected
 
 
@@ -3975,6 +4024,171 @@ def render_input_health_panel(input_health: object) -> str:
     """
 
 
+def _gold_intel_mapping(value: object) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _gold_intel_toman(value: object) -> str:
+    if value is None:
+        return NO_DATA_TOKEN
+    try:
+        return fa_number(int(round(float(value))))
+    except (TypeError, ValueError):
+        return NO_DATA_TOKEN
+
+
+def _gold_intel_bps(value: object, *, decimals: int = 2) -> str:
+    if value is None:
+        return NO_DATA_TOKEN
+    try:
+        return fa_number(float(value), decimals=decimals)
+    except (TypeError, ValueError):
+        return NO_DATA_TOKEN
+
+
+GOLD_INTEL_STATUS_FA = {"OK": "زنده", "STALE": "تأخیر کندل"}
+GOLD_INTEL_DIRECTION_FA = {"UP": "صعودی", "DOWN": "نزولی", "NEUTRAL": "خنثی"}
+
+
+def render_private_gold_intelligence_panel(intel: object) -> str:
+    """Render the melted-gold V2 intelligence panel, or nothing when unpromoted."""
+
+    if not isinstance(intel, dict):
+        return ""
+    status = str(intel.get("status") or "").upper()
+    if status not in GOLD_INTEL_STATUS_FA:
+        return ""
+    fair = _gold_intel_mapping(intel.get("fair_value"))
+    pulse = _gold_intel_mapping(intel.get("syndicate_pulse"))
+    horizons = _gold_intel_mapping(intel.get("horizons"))
+    submarkets = _gold_intel_mapping(intel.get("submarket_fair_values"))
+    bar_age = intel.get("bar_age_seconds")
+    bar_label = (
+        NO_DATA_TOKEN if bar_age is None else f"{fa_number(bar_age)} ثانیه پیش"
+    )
+    pulse_label = html.escape(str(pulse.get("label_fa") or "جریان عادی بازار"))
+    pulse_alert = html.escape(str(pulse.get("alert_level") or "CALM").lower())
+    cards = [
+        (
+            "ارزش منصفانه آب‌شده (مدل V2)",
+            f"{_gold_intel_toman(fair.get('nowcast_fair_price_toman'))} تومان",
+            "اختلاف با کانال: "
+            f"{_gold_intel_toman(fair.get('mispricing_vs_nowcast_toman'))} تومان / "
+            f"{_gold_intel_bps(fair.get('mispricing_vs_nowcast_bps'))} bps",
+        ),
+        (
+            "نرخ برابری جهانی-هرات",
+            f"{_gold_intel_toman(fair.get('parity_price_toman'))} تومان",
+            "حباب پایه: "
+            f"{_gold_intel_toman(fair.get('observed_basis_toman'))} تومان / "
+            f"{_gold_intel_bps(fair.get('observed_basis_bps'))} bps",
+        ),
+        (
+            "شاخص پالس تطبیقی (۲ روزه / ۷ روزه)",
+            f"{_gold_intel_bps(pulse.get('adaptive_pulse_2d_15m_bps'))} / "
+            f"{_gold_intel_bps(pulse.get('adaptive_pulse_7d_15m_bps'))} bps",
+            "پالس ۲ ساعته هفتگی: "
+            f"{_gold_intel_bps(pulse.get('adaptive_pulse_7d_2h_bps'))} bps",
+        ),
+        (
+            "شاخص چرخش کد و جهش خاموش",
+            f"چرخش {_gold_intel_bps(pulse.get('adaptive_regime_churn_2d_vs_21d'))}",
+            "جهش ۱۵دقیقه "
+            f"{_gold_intel_bps(pulse.get('unexplained_channel_ignition_15m_bps'))} bps",
+        ),
+    ]
+    kpi_html = "".join(
+        "<article class='gold-intel-card'>"
+        f"<span>{html.escape(title)}</span>"
+        f"<strong>{value}</strong>"
+        f"<small>{html.escape(detail)}</small>"
+        "</article>"
+        for title, value, detail in cards
+    )
+    horizon_cards: list[str] = []
+    for horizon in ("15m", "2h", "1d", "7d"):
+        block = _gold_intel_mapping(horizons.get(horizon))
+        if not block:
+            continue
+        direction = str(block.get("direction") or "NEUTRAL").upper()
+        experimental = (
+            "<span class='gold-experimental'>آزمایشی</span>"
+            if str(block.get("confidence_tier") or "") == "EXPERIMENTAL_7D"
+            else ""
+        )
+        horizon_cards.append(
+            "<article class='gold-horizon-card'>"
+            f"<span>{html.escape(str(block.get('label_fa') or horizon))}"
+            f"{experimental}</span>"
+            f"<strong>{html.escape(GOLD_INTEL_DIRECTION_FA.get(direction, 'خنثی'))}</strong>"
+            f"<em>{_gold_intel_toman(block.get('pred_target_price_toman'))} تومان</em>"
+            f"<small>{_gold_intel_bps(block.get('pred_price_return_bps'))} bps</small>"
+            "</article>"
+        )
+    submarket_rows: list[str] = []
+    for key, label in PRIVATE_GOLD_SUBMARKET_LABELS_FA.items():
+        block = _gold_intel_mapping(submarkets.get(key))
+        if not block:
+            continue
+        observed = block.get("latest_observed_price_toman")
+        observed_text = (
+            NO_DATA_TOKEN if observed is None else _gold_intel_toman(observed)
+        )
+        submarket_rows.append(
+            "<tr>"
+            f"<td>{html.escape(str(block.get('label_fa') or label))}</td>"
+            f"<td>{_gold_intel_toman(block.get('fair_price_toman'))}</td>"
+            f"<td>{_gold_intel_bps(block.get('predicted_spread_bps'))}</td>"
+            f"<td>{observed_text}</td>"
+            f"<td>± {_gold_intel_toman(block.get('ingress_quarantine_band_toman'))}</td>"
+            "</tr>"
+        )
+    if not (kpi_html or horizon_cards or submarket_rows):
+        return ""
+    horizon_section = (
+        (
+            "<h3>پیش‌بینی چندافقی آب‌شده</h3>"
+            f"<div class='gold-horizon-grid'>{''.join(horizon_cards)}</div>"
+        )
+        if horizon_cards
+        else ""
+    )
+    submarket_section = (
+        (
+            "<h3>نرخ منصفانه و باند محافظ زیربازارها</h3>"
+            "<div class='table-wrap'><table class='gold-submarket-table'>"
+            "<thead><tr>"
+            "<th>زیربازار</th>"
+            "<th>نرخ منصفانه مدل (تومان)</th>"
+            "<th>اسپرد منصفانه (bps)</th>"
+            "<th>آخرین مظنه کانال</th>"
+            "<th>باند قرنطینه ورودی (± تومان)</th>"
+            "</tr></thead>"
+            f"<tbody>{''.join(submarket_rows)}</tbody></table></div>"
+        )
+        if submarket_rows
+        else ""
+    )
+    return f"""
+      <section class="surface-panel gold-intel-panel" aria-label="هوش بازار آب‌شده">
+        <div class="section-head">
+          <div>
+            <span class="section-kicker">مدل زندهٔ آب‌شده</span>
+            <h2>هوش بازار آب‌شده و رادار پالس کانال خصوصی</h2>
+            <small>آخرین کندل: {bar_label}</small>
+          </div>
+          <div class="gold-intel-badges">
+            <span class="badge badge-live">{html.escape(GOLD_INTEL_STATUS_FA[status])}</span>
+            <span class="gold-pulse-badge gold-pulse-{pulse_alert}">{pulse_label}</span>
+          </div>
+        </div>
+        <div class="gold-intel-grid">{kpi_html}</div>
+        {horizon_section}
+        {submarket_section}
+      </section>
+    """
+
+
 def render_manual_effect(state: dict[str, Any]) -> str:
     cards = []
     for settlement, payload in state.get("settlements", {}).items():
@@ -5727,6 +5941,9 @@ def render_page(
         </div>
       </section>
     """
+    gold_intel_section = render_private_gold_intelligence_panel(
+        state.get("private_gold_intelligence")
+    )
     freshness_section = f"""
       <div class="meta-time">
         <span>آخرین بروزرسانی</span>
@@ -5744,6 +5961,7 @@ def render_page(
         </div>
         <div id="table-fragment">
           {table_section}
+          {gold_intel_section}
         </div>
         """.encode("utf-8")
 
@@ -5835,7 +6053,7 @@ def render_page(
         {group_control_html}
         <div class="dashboard-grid">
           <div class="main-column">
-            <div id="estimate-content">{table_section}</div>
+            <div id="estimate-content">{table_section}{gold_intel_section}</div>
           </div>
           <div class="side-column">
             <div id="activity-content">{render_group_activity_fragment(conversation_db, input_health=state.get('input_health')) if conversation_db else ''}</div>
@@ -6416,6 +6634,119 @@ footer code {{
     width: 100%;
     justify-content: space-between;
   }}
+}}
+.gold-intel-panel {{
+  margin-top: 18px;
+  border: 1px solid var(--border-gold);
+  box-shadow: var(--border-gold-glow);
+}}
+.gold-intel-panel h3 {{
+  margin: 16px 0 8px;
+  font-size: 14px;
+  color: var(--text-sub);
+  font-weight: 600;
+}}
+.gold-intel-badges {{
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  justify-content: flex-end;
+}}
+.gold-pulse-badge {{
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-line);
+  font-size: 11px;
+  color: var(--text-sub);
+  background: rgba(148, 163, 184, 0.08);
+}}
+.gold-pulse-badge.gold-pulse-spoof_risk,
+.gold-pulse-badge.gold-pulse-rotation_alert {{
+  color: #fca5a5;
+  border-color: rgba(244, 63, 94, 0.35);
+  background: rgba(244, 63, 94, 0.12);
+}}
+.gold-pulse-badge.gold-pulse-bullish_pulse {{
+  color: #6ee7b7;
+  border-color: rgba(16, 185, 129, 0.32);
+  background: rgba(16, 185, 129, 0.12);
+}}
+.gold-pulse-badge.gold-pulse-bearish_pulse {{
+  color: #fcd34d;
+  border-color: rgba(245, 158, 11, 0.32);
+  background: rgba(245, 158, 11, 0.12);
+}}
+.gold-intel-grid {{
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+}}
+.gold-intel-card {{
+  display: grid;
+  gap: 4px;
+  padding: 12px;
+  border-radius: 12px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-line);
+}}
+.gold-intel-card span {{
+  font-size: 11px;
+  color: var(--text-sub);
+}}
+.gold-intel-card strong {{
+  font-size: 17px;
+  color: var(--accent-gold);
+}}
+.gold-intel-card small {{
+  font-size: 11px;
+  color: var(--text-sub);
+  line-height: 1.6;
+}}
+.gold-horizon-grid {{
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+}}
+.gold-horizon-card {{
+  display: grid;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(15, 23, 42, 0.55);
+  border: 1px solid var(--border-line);
+  text-align: center;
+}}
+.gold-horizon-card span {{
+  font-size: 11px;
+  color: var(--text-sub);
+}}
+.gold-horizon-card strong {{
+  font-size: 13px;
+}}
+.gold-horizon-card em {{
+  font-style: normal;
+  font-size: 15px;
+  color: var(--accent-cyan);
+}}
+.gold-horizon-card small {{
+  font-size: 11px;
+  color: var(--text-sub);
+}}
+.gold-experimental {{
+  margin-inline-start: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid rgba(245, 158, 11, 0.3);
+  color: var(--accent-gold);
+  font-size: 9px;
+}}
+.gold-submarket-table td,
+.gold-submarket-table th {{
+  font-size: 12px;
+  white-space: nowrap;
 }}
 {ESTIMATOR_DASHBOARD_POLISH_CSS}
 </style>
