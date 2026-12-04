@@ -116,6 +116,20 @@ from core.market_intelligence.private_gold_live_intelligence import (  # noqa: E
     SIDECAR_FILENAME as PRIVATE_GOLD_INTELLIGENCE_SIDECAR_FILENAME,
     SUBMARKET_LABELS_FA as PRIVATE_GOLD_SUBMARKET_LABELS_FA,
 )
+from core.market_intelligence.herat_gold_chart_engine import (  # noqa: E402
+    ABSHODEH_PAPER_TOMORROW as CHART_ABSHODEH_DEFAULT_SERIES,
+    CHART_SERIES_SPECS as CHART_SERIES_SPECS,
+    HERAT_PAPER_TOMORROW as CHART_HERAT_DEFAULT_SERIES,
+    OVERLAY_CODES as CHART_OVERLAY_CODES,
+    OVERLAY_NONE as CHART_OVERLAY_NONE,
+    PARITY_ABSHODEH as CHART_ABSHODEH_DEFAULT_OVERLAY,
+    RANGE_SECONDS as CHART_RANGE_SECONDS,
+    TIMEFRAME_SECONDS as CHART_TIMEFRAME_SECONDS,
+    USDT_IRT as CHART_HERAT_DEFAULT_OVERLAY,
+    XAUUSD as CHART_COMPARE_OUNCE_SERIES,
+    iso_utc as chart_iso_utc,
+    query_chart_data as query_herat_gold_chart_data,
+)
 from core.market_intelligence.macro_event_intelligence import (  # noqa: E402
     GOLD_SIGNAL_LABELS_FA as MACRO_GOLD_SIGNAL_LABELS_FA,
     IMPORTANCE_LABELS_FA as MACRO_IMPORTANCE_LABELS_FA,
@@ -4797,7 +4811,7 @@ def _render_intel_pills(
     )
 
 
-def _render_intel_zone_filter_bar() -> str:
+def _render_intel_zone_filter_bar(charts_path: str = "/charts") -> str:
     """Sticky sub-view filter bar for the unified command center."""
 
     buttons: list[str] = []
@@ -4810,6 +4824,12 @@ def _render_intel_zone_filter_bar() -> str:
             f" data-intel-zone-btn=\"{html.escape(code)}\">"
             f"{html.escape(text)}</button>"
         )
+    buttons.append(
+        "<a class='intel-zone-btn intel-zone-chart-link'"
+        " data-workspace-tab=\"charts\""
+        f" href=\"{html.escape(charts_path)}\">"
+        "نمودار تعاملی آب‌شده و هرات ↗</a>"
+    )
     return (
         "<div class='intel-zone-bar' role='tablist'"
         " aria-label='فیلتر بخش‌های اتاق فرمان'>"
@@ -5086,7 +5106,429 @@ def _render_workspace_gold_pills(state: dict[str, Any]) -> str:
     return f"<span class='workspace-tab-pills'>{''.join(pills)}</span>"
 
 
-def render_unified_gold_command_center(state: dict[str, Any]) -> str:
+# ---------------------------------------------------------------------------
+# Stage 5B: HTML5 canvas chart studio (melted gold + Herat dollar)
+# ---------------------------------------------------------------------------
+
+CHARTS_WORKSPACE_TITLE_FA = "چارت زنده طلای آب‌شده و دلار هرات"
+CHARTS_WORKSPACE_META_FA = (
+    "کندل‌استیک ۱ دقیقه تا روزانه شمسی · همگام‌سازی آب‌شده، هرات، تتر و اونس"
+)
+CHARTS_STUDIO_LABEL_FA = "استودیو چارت آب‌شده و دلار هرات"
+
+DEFAULT_HERAT_GOLD_CHART_DB = Path(
+    os.environ.get(
+        "HERAT_GOLD_CHART_DB_PATH",
+        "/srv/trading-bot/production-data/market-pipeline/snapshots/"
+        "herat-abshodeh-ohlcv.sqlite3",
+    )
+)
+DEFAULT_PRIVATE_MARKET_STORE_DB = Path(
+    os.environ.get(
+        "MARKET_PIPELINE_PRIVATE_MARKET_STORE_PATH",
+        "/srv/trading-bot/market-data/market-store/market-store.sqlite",
+    )
+)
+
+CHART_LAYOUT_MODES: tuple[tuple[str, str], ...] = (
+    ("dual", "نمای دوتایی هم‌زمان (آب‌شده + هرات)"),
+    ("abshodeh", "تک‌چارت تمام‌صفحه آب‌شده"),
+    ("herat", "تک‌چارت تمام‌صفحه دلار هرات"),
+    ("compare", "مقایسه درصدی هم‌مقیاس (آب‌شده · هرات · اونس)"),
+)
+CHART_TIMEFRAME_PILLS_FA: tuple[tuple[str, str], ...] = (
+    ("1m", "۱ دقیقه"),
+    ("5m", "۵ دقیقه"),
+    ("15m", "۱۵ دقیقه"),
+    ("1h", "۱ ساعته"),
+    ("4h", "۴ ساعته"),
+    ("1d", "روزانه شمسی"),
+)
+CHART_RANGE_PILLS_FA: tuple[tuple[str, str], ...] = (
+    ("1d", "۲۴ ساعت"),
+    ("3d", "۳ روز"),
+    ("7d", "۱ هفته"),
+    ("30d", "۱ ماه"),
+    ("all", "کل آرشیو ۱۰۶ روزه"),
+)
+CHART_STYLE_PILLS_FA: tuple[tuple[str, str], ...] = (
+    ("candle", "کندل‌استیک"),
+    ("area", "خطی / ناحیه‌ای"),
+    ("ohlc", "میله‌ای OHLC"),
+)
+CHART_INDICATOR_PILLS_FA: tuple[tuple[str, str, bool], ...] = (
+    ("ema", "EMA 20 / 50", True),
+    ("bb", "باند بولینگر ۲۰", False),
+    ("overlay", "نرخ برابری اونس×هرات / تتر + پیش‌بینی مدل", True),
+)
+
+CHART_DEFAULT_TIMEFRAME = "5m"
+CHART_DEFAULT_RANGE = "3d"
+CHART_DEFAULT_STYLE = "candle"
+CHART_LAYOUT_CODES: tuple[str, ...] = tuple(code for code, _ in CHART_LAYOUT_MODES)
+CHART_TIMEFRAME_CODES: tuple[str, ...] = tuple(
+    code for code in CHART_TIMEFRAME_PILLS_FA if code[0] in CHART_TIMEFRAME_SECONDS
+)
+CHART_RANGE_CODES: tuple[str, ...] = tuple(
+    code for code in CHART_RANGE_PILLS_FA if code[0] in CHART_RANGE_SECONDS
+)
+CHART_STYLE_CODES: tuple[str, ...] = tuple(code for code, _ in CHART_STYLE_PILLS_FA)
+CHART_ABSHODEH_SERIES_CODES: tuple[str, ...] = tuple(
+    code
+    for code, spec in CHART_SERIES_SPECS.items()
+    if spec["family"] == "ABSHODEH" and not spec["synthetic"]
+)
+CHART_HERAT_SERIES_CODES: tuple[str, ...] = tuple(
+    code
+    for code, spec in CHART_SERIES_SPECS.items()
+    if spec["family"] == "HERAT" and not spec["synthetic"]
+)
+
+assert CHART_ABSHODEH_DEFAULT_SERIES in CHART_ABSHODEH_SERIES_CODES
+assert CHART_HERAT_DEFAULT_SERIES in CHART_HERAT_SERIES_CODES
+
+
+def _render_workspace_chart_pills(state: dict[str, Any]) -> str:
+    """Live summary pills rendered inside Tab 3's button."""
+
+    intel = _gold_intel_mapping(state.get("private_gold_intelligence"))
+    fair = _gold_intel_mapping(intel.get("fair_value"))
+    settlements = _gold_intel_mapping(state.get("settlements"))
+    pills: list[str] = []
+    abshodeh_last = fair.get("nowcast_fair_price_toman")
+    if abshodeh_last is None:
+        for settlement in ("TOMORROW", "CASH"):
+            book = _gold_intel_mapping(settlements.get(settlement))
+            inputs = _gold_intel_mapping(book.get("inputs"))
+            melted = _gold_intel_mapping(inputs.get("melted_gold"))
+            if melted.get("latest_price") is not None:
+                abshodeh_last = melted.get("latest_price")
+                break
+    if abshodeh_last is not None:
+        pills.append(
+            "<span class='workspace-pill'>آب‌شده: "
+            f"{_gold_intel_toman(abshodeh_last)} تومان</span>"
+        )
+    herat_last = None
+    for settlement in ("TOMORROW", "CASH"):
+        book = _gold_intel_mapping(settlements.get(settlement))
+        inputs = _gold_intel_mapping(book.get("inputs"))
+        usd = _gold_intel_mapping(inputs.get("usd"))
+        if usd.get("latest_price") is not None:
+            herat_last = usd.get("latest_price")
+            break
+    if herat_last is not None:
+        pills.append(
+            "<span class='workspace-pill'>هرات: "
+            f"{_gold_intel_toman(herat_last)} تومان</span>"
+        )
+    if not pills:
+        return ""
+    return f"<span class='workspace-tab-pills'>{''.join(pills)}</span>"
+
+
+def _chart_query_value(params: object, name: str, default: str = "") -> str:
+    """Read one query-string value defensively from ``parse_qs`` output."""
+
+    if not isinstance(params, dict):
+        return default
+    values = params.get(name)
+    if isinstance(values, (list, tuple)):
+        value = values[0] if values else default
+    else:
+        value = values if values is not None else default
+    text = str(value or "").strip()
+    return text or default
+
+
+def normalize_chart_query_params(params: object = None) -> dict[str, str]:
+    """Clamp dashboard chart query parameters onto the engine's whitelist."""
+
+    mode = _chart_query_value(params, "mode", "dual").lower()
+    if mode not in CHART_LAYOUT_CODES:
+        mode = "dual"
+    timeframe = _chart_query_value(params, "tf", CHART_DEFAULT_TIMEFRAME).lower()
+    if timeframe not in CHART_TIMEFRAME_SECONDS:
+        timeframe = CHART_DEFAULT_TIMEFRAME
+    range_code = _chart_query_value(params, "range", CHART_DEFAULT_RANGE).lower()
+    if range_code not in CHART_RANGE_SECONDS:
+        range_code = CHART_DEFAULT_RANGE
+    abshodeh_series = _chart_query_value(
+        params, "abshodeh_series", CHART_ABSHODEH_DEFAULT_SERIES
+    ).upper()
+    if abshodeh_series not in CHART_ABSHODEH_SERIES_CODES:
+        abshodeh_series = CHART_ABSHODEH_DEFAULT_SERIES
+    herat_series = _chart_query_value(
+        params, "herat_series", CHART_HERAT_DEFAULT_SERIES
+    ).upper()
+    if herat_series not in CHART_HERAT_SERIES_CODES:
+        herat_series = CHART_HERAT_DEFAULT_SERIES
+    abshodeh_overlay = _chart_query_value(
+        params, "abshodeh_overlay", CHART_ABSHODEH_DEFAULT_OVERLAY
+    ).upper()
+    if abshodeh_overlay not in CHART_OVERLAY_CODES:
+        abshodeh_overlay = CHART_ABSHODEH_DEFAULT_OVERLAY
+    if abshodeh_overlay == abshodeh_series:
+        abshodeh_overlay = CHART_OVERLAY_NONE
+    herat_overlay = _chart_query_value(
+        params, "herat_overlay", CHART_HERAT_DEFAULT_OVERLAY
+    ).upper()
+    if herat_overlay not in CHART_OVERLAY_CODES:
+        herat_overlay = CHART_HERAT_DEFAULT_OVERLAY
+    if herat_overlay == herat_series:
+        herat_overlay = CHART_OVERLAY_NONE
+    return {
+        "mode": mode,
+        "tf": timeframe,
+        "range": range_code,
+        "abshodeh_series": abshodeh_series,
+        "herat_series": herat_series,
+        "abshodeh_overlay": abshodeh_overlay,
+        "herat_overlay": herat_overlay,
+    }
+
+
+def build_charts_data_document(
+    options: object,
+    *,
+    gold_intel: object = None,
+    chart_db_path: Path | str | None = None,
+    market_store_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Query the chart engine for every series the Chart Studio plots."""
+
+    normalized = normalize_chart_query_params(options)
+    common: dict[str, Any] = {
+        "timeframe": normalized["tf"],
+        "range_code": normalized["range"],
+        "chart_db_path": (
+            DEFAULT_HERAT_GOLD_CHART_DB if chart_db_path is None else chart_db_path
+        ),
+        "market_store_path": (
+            DEFAULT_PRIVATE_MARKET_STORE_DB
+            if market_store_path is None
+            else market_store_path
+        ),
+        "gold_intel": gold_intel,
+    }
+    abshodeh = query_herat_gold_chart_data(
+        series_code=normalized["abshodeh_series"],
+        overlay_code=normalized["abshodeh_overlay"],
+        **common,
+    )
+    herat = query_herat_gold_chart_data(
+        series_code=normalized["herat_series"],
+        overlay_code=normalized["herat_overlay"],
+        **common,
+    )
+    document: dict[str, Any] = {
+        "schema_version": "herat-gold-charts-studio/v1",
+        "engine_version": abshodeh.get("schema_version"),
+        "generated_at_utc": chart_iso_utc(datetime.now(timezone.utc)),
+        "options": normalized,
+        "abshodeh": abshodeh,
+        "herat": herat,
+        "forecast_points": abshodeh.get("forecast_points") or [],
+    }
+    if normalized["mode"] == "compare":
+        document["xauusd"] = query_herat_gold_chart_data(
+            series_code=CHART_COMPARE_OUNCE_SERIES,
+            overlay_code=CHART_OVERLAY_NONE,
+            **common,
+        )
+    return document
+
+
+def _chart_pill_group(
+    attribute: str, label_fa: str, options: tuple[tuple[str, str], ...], active: str
+) -> str:
+    pills = "".join(
+        f"<button type='button' class='chart-pill{' is-active' if code == active else ''}'"
+        f" role='button' aria-pressed=\"{'true' if code == active else 'false'}\""
+        f" data-{attribute}=\"{html.escape(code)}\">{html.escape(text_fa)}</button>"
+        for code, text_fa in options
+    )
+    return (
+        "<div class='charts-toolbar-group'>"
+        f"<span class='charts-toolbar-label'>{html.escape(label_fa)}</span>"
+        f"<div class='chart-pills' role='group' aria-label='{html.escape(label_fa)}'>"
+        f"{pills}</div></div>"
+    )
+
+
+def _chart_series_options_fa(codes: tuple[str, ...], default: str) -> str:
+    options: list[str] = []
+    for code in codes:
+        spec = CHART_SERIES_SPECS[code]
+        selected = " selected" if code == default else ""
+        options.append(
+            f"<option value=\"{html.escape(code)}\"{selected}>"
+            f"{html.escape(str(spec['label_fa']))}</option>"
+        )
+    return "".join(options)
+
+
+def _chart_card_html(
+    *,
+    kind: str,
+    kicker_fa: str,
+    title_fa: str,
+    select_label_fa: str,
+    select_options: str,
+    canvas_height: int,
+    hidden: bool = False,
+) -> str:
+    hidden_attr = " hidden" if hidden else ""
+    return f"""
+        <article id="chart-card-{html.escape(kind)}" class="chart-card"{hidden_attr}>
+          <header class="chart-card-head">
+            <div class="chart-card-title">
+              <span class="chart-card-kicker">{html.escape(kicker_fa)}</span>
+              <h3>{html.escape(title_fa)}</h3>
+            </div>
+            <label class="chart-select-wrap" for="chart-select-{html.escape(kind)}">
+              <span>{html.escape(select_label_fa)}</span>
+              <select id="chart-select-{html.escape(kind)}" data-chart-series="{html.escape(kind)}">
+                {select_options}
+              </select>
+            </label>
+          </header>
+          <div class="chart-kpi" id="chart-kpi-{html.escape(kind)}">
+            <span class="chart-kpi-item"><b>آخرین نرخ</b><em>{html.escape(NO_DATA_TOKEN)}</em></span>
+            <span class="chart-kpi-item"><b>تغییر بازه</b><em>{html.escape(NO_DATA_TOKEN)}</em></span>
+            <span class="chart-kpi-item"><b>سقف</b><em>{html.escape(NO_DATA_TOKEN)}</em></span>
+            <span class="chart-kpi-item"><b>کف</b><em>{html.escape(NO_DATA_TOKEN)}</em></span>
+            <span class="chart-kpi-item"><b>حجم آفر</b><em>{html.escape(NO_DATA_TOKEN)}</em></span>
+          </div>
+          <div class="chart-hud" id="chart-hud-{html.escape(kind)}">
+            <span class="chart-hud-empty">برای دیدن OHLCV، نشانگر را روی کندل حرکت دهید</span>
+          </div>
+          <div class="chart-canvas-wrap">
+            <canvas id="chart-canvas-{html.escape(kind)}" height="{int(canvas_height)}"
+              role="img" aria-label="CHART_LABEL">مرورگر شما از canvas پشتیبانی نمی‌کند.</canvas>
+          </div>
+        </article>
+    """.replace("CHART_LABEL", html.escape(f"{title_fa} · {CHARTS_STUDIO_LABEL_FA}"))
+
+
+def render_herat_gold_charts_studio(
+    *, charts_path: str = "/charts", charts_data_path: str = "/charts/data.json",
+    autostart: bool = False,
+) -> str:
+    """Tab 3 body: the dependency-free HTML5 canvas chart studio."""
+
+    data_path = html.escape(charts_data_path)
+    layout_pills = _chart_pill_group(
+        "chart-layout", "نمای چارت", CHART_LAYOUT_MODES, "dual"
+    )
+    tf_pills = _chart_pill_group(
+        "chart-tf", "بازه زمانی", CHART_TIMEFRAME_PILLS_FA, CHART_DEFAULT_TIMEFRAME
+    )
+    range_pills = _chart_pill_group(
+        "chart-range", "پنجره نمایش", CHART_RANGE_PILLS_FA, CHART_DEFAULT_RANGE
+    )
+    style_pills = _chart_pill_group(
+        "chart-style", "سبک رسم", CHART_STYLE_PILLS_FA, CHART_DEFAULT_STYLE
+    )
+    indicator_pills = "".join(
+        f"<button type='button' class='chart-pill chart-pill-toggle"
+        f"{' is-active' if active else ''}'"
+        f" role='button' aria-pressed=\"{'true' if active else 'false'}\""
+        f" data-chart-ind=\"{html.escape(code)}\">{html.escape(text_fa)}</button>"
+        for code, text_fa, active in CHART_INDICATOR_PILLS_FA
+    )
+    reset_button = (
+        "<button type='button' class='chart-pill chart-reset-zoom'"
+        " data-chart-reset-zoom=\"1\">بازنشانی بزرگ‌نمایی</button>"
+    )
+    abshodeh_card = _chart_card_html(
+        kind="abshodeh",
+        kicker_fa="کانال خصوصی طلای آب‌شده",
+        title_fa="طلای آب‌شده کانال خصوصی",
+        select_label_fa="زیربازار",
+        select_options=_chart_series_options_fa(
+            CHART_ABSHODEH_SERIES_CODES, CHART_ABSHODEH_DEFAULT_SERIES
+        ),
+        canvas_height=420,
+    )
+    herat_card = _chart_card_html(
+        kind="herat",
+        kicker_fa="دلار هرات · PRIVATE_PRIMARY",
+        title_fa="دلار هرات",
+        select_label_fa="زیربازار",
+        select_options=_chart_series_options_fa(
+            CHART_HERAT_SERIES_CODES, CHART_HERAT_DEFAULT_SERIES
+        ),
+        canvas_height=420,
+    )
+    compare_card = """
+        <article id="chart-card-compare" class="chart-card chart-card-compare" hidden>
+          <header class="chart-card-head">
+            <div class="chart-card-title">
+              <span class="chart-card-kicker">هم‌مقیاس‌سازی درصدی</span>
+              <h3>مقایسه درصدی هم‌مقیاس (٪)</h3>
+            </div>
+            <div class="chart-legend" id="chart-legend-compare">
+              <span class="chart-legend-item"><i style="background:#f59e0b"></i>آب‌شده</span>
+              <span class="chart-legend-item"><i style="background:#06b6d4"></i>دلار هرات</span>
+              <span class="chart-legend-item"><i style="background:#10b981"></i>اونس جهانی</span>
+            </div>
+          </header>
+          <div class="chart-hud" id="chart-hud-compare">
+            <span class="chart-hud-empty">برای دیدن درصد تغییر هر سه بازار، نشانگر را روی نمودار حرکت دهید</span>
+          </div>
+          <div class="chart-canvas-wrap">
+            <canvas id="chart-canvas-compare" height="440" role="img"
+              aria-label="مقایسه درصدی آب‌شده، دلار هرات و اونس">مرورگر شما از canvas پشتیبانی نمی‌کند.</canvas>
+          </div>
+        </article>
+    """
+    autostart_attr = "1" if autostart else "0"
+    return f"""
+      <section class="surface-panel charts-studio-panel" id="charts-studio"
+        aria-label="{html.escape(CHARTS_STUDIO_LABEL_FA)}"
+        data-chart-data-path="{data_path}" data-charts-autostart="{autostart_attr}">
+        <div class="section-head charts-studio-head">
+          <div>
+            <span class="section-kicker">استودیو تعاملی · کندل‌استیک و تکنیکال</span>
+            <h2>{html.escape(CHARTS_WORKSPACE_TITLE_FA)}</h2>
+            <p class="charts-studio-sub">{html.escape(CHARTS_WORKSPACE_META_FA)}</p>
+          </div>
+          <span class="badge badge-live" id="charts-studio-status">
+            <span aria-hidden="true">●</span> در انتظار فعال‌سازی تب
+          </span>
+        </div>
+        <div class="charts-toolbar" role="toolbar" aria-label="کنترل‌های چارت">
+          {layout_pills}
+          {tf_pills}
+          {range_pills}
+          {style_pills}
+          <div class="charts-toolbar-group">
+            <span class="charts-toolbar-label">اندیکاتور و لایه</span>
+            <div class="chart-pills chart-pills-toggles" role="group"
+              aria-label="اندیکاتور و لایه‌ها">
+              {indicator_pills}
+              {reset_button}
+            </div>
+          </div>
+        </div>
+        <div class="charts-stage">
+          {abshodeh_card}
+          {herat_card}
+          {compare_card}
+        </div>
+        <p class="charts-foot">
+          چرخ ماوس = بزرگ‌نمایی · کشیدن = جابه‌جایی افقی · نشانگر = کراس‌هیر هم‌زمان دو چارت.
+          دادهٔ نمودار مستقیماً از همان مسیر همین داشبورد خوانده می‌شود
+          (<code>{data_path}</code>) و هیچ منبع خارجی بارگذاری نمی‌شود.
+        </p>
+      </section>
+    """
+
+
+def render_unified_gold_command_center(
+    state: dict[str, Any], *, charts_path: str = "/charts"
+) -> str:
     """Tab 2 body: gold forecast, ounce/global equities, and the macro radar."""
 
     gold_intel = state.get("private_gold_intelligence")
@@ -5111,7 +5553,7 @@ def render_unified_gold_command_center(state: dict[str, Any]) -> str:
     return (
         '<div class="gold-command-center"'
         ' aria-label="اتاق فرمان یکپارچه طلا و بازارهای جهان">'
-        f"{_render_intel_zone_filter_bar()}"
+        f"{_render_intel_zone_filter_bar(charts_path)}"
         f"{_render_intel_exec_strip(gold_intel, macro_intel)}"
         f"{forecast_zone}"
         f"{markets_zone}"
@@ -6822,12 +7264,156 @@ window.setInterval(refreshShadowView, 15000);
     return document.encode("utf-8")
 
 
+HERAT_GOLD_CHARTS_CSS = """
+/* Stage 5B - interactive HTML5 canvas chart studio (no external assets) */
+.charts-studio-panel { display: grid; gap: 14px; }
+.charts-studio-head { align-items: flex-start; gap: 12px; }
+.charts-studio-sub {
+  margin: 6px 0 0;
+  font-size: 11px;
+  color: var(--text-sub);
+  line-height: 1.9;
+}
+.charts-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 16px;
+  background: rgba(11, 19, 41, 0.72);
+  border: 1px solid var(--border-line);
+}
+.charts-toolbar-group { display: grid; gap: 6px; }
+.charts-toolbar-label { font-size: 10px; color: var(--text-sub); }
+.chart-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+.chart-pill {
+  cursor: pointer;
+  font: inherit;
+  font-size: 11px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  color: var(--text-main);
+  background: rgba(15, 23, 42, 0.9);
+  border: 1px solid var(--border-line);
+  transition: border-color 0.2s ease, background 0.2s ease, color 0.2s ease;
+}
+.chart-pill:hover { border-color: var(--accent-gold); }
+.chart-pill.is-active {
+  color: #0b1426;
+  background: linear-gradient(135deg, #fbbf24, #f59e0b);
+  border-color: #f59e0b;
+  font-weight: 800;
+}
+.chart-pill-toggle.is-active {
+  color: #e0f2fe;
+  background: rgba(6, 182, 212, 0.22);
+  border-color: var(--accent-cyan);
+  font-weight: 700;
+}
+.chart-reset-zoom { border-style: dashed; }
+.charts-stage { display: grid; gap: 14px; }
+.charts-stage.is-compare { grid-template-columns: 1fr; }
+.chart-card {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 18px;
+  background: linear-gradient(160deg, rgba(15, 23, 42, 0.94), rgba(11, 20, 38, 0.96));
+  border: 1px solid var(--border-line);
+}
+.chart-card-compare { border-color: rgba(16, 185, 129, 0.35); }
+.chart-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  justify-content: space-between;
+}
+.chart-card-title h3 { margin: 2px 0 0; font-size: 15px; font-weight: 800; }
+.chart-card-kicker { font-size: 10px; color: var(--text-sub); }
+.chart-select-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 10px;
+  color: var(--text-sub);
+}
+.chart-select-wrap select {
+  font: inherit;
+  font-size: 11px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  color: var(--text-main);
+  background: #141f36;
+  border: 1px solid var(--border-line);
+}
+.chart-kpi { display: flex; flex-wrap: wrap; gap: 6px; }
+.chart-kpi-item {
+  display: grid;
+  gap: 1px;
+  padding: 4px 10px;
+  border-radius: 10px;
+  background: rgba(20, 31, 54, 0.72);
+  border: 1px solid var(--border-line);
+}
+.chart-kpi-item b { font-size: 9px; font-weight: 600; color: var(--text-sub); }
+.chart-kpi-item em {
+  font-style: normal;
+  font-size: 12px;
+  font-weight: 800;
+  color: var(--accent-gold);
+}
+.chart-kpi-item.is-up em { color: #6ee7b7; }
+.chart-kpi-item.is-down em { color: #fca5a5; }
+.chart-hud {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  min-height: 22px;
+  font-size: 11px;
+  color: var(--text-sub);
+}
+.chart-hud-item b { color: var(--accent-cyan); font-weight: 700; margin-inline-end: 4px; }
+.chart-hud-empty { font-size: 10px; opacity: 0.8; }
+.chart-canvas-wrap {
+  position: relative;
+  width: 100%;
+  border-radius: 14px;
+  overflow: hidden;
+  background: #0b1426;
+  border: 1px solid rgba(148, 163, 184, 0.14);
+}
+.chart-canvas-wrap canvas {
+  display: block;
+  width: 100%;
+  height: 420px;
+  touch-action: none;
+  cursor: crosshair;
+}
+#chart-canvas-compare { height: 440px; }
+.chart-legend { display: flex; flex-wrap: wrap; gap: 10px; font-size: 10px; color: var(--text-sub); }
+.chart-legend-item { display: flex; align-items: center; gap: 4px; }
+.chart-legend-item i { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
+.chart-status-detail { font-size: 10px; color: var(--text-sub); }
+.charts-foot { margin: 4px 0 0; font-size: 10px; color: var(--text-sub); line-height: 1.9; }
+@media (min-width: 1180px) {
+  .charts-stage { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .charts-stage.is-compare { grid-template-columns: 1fr; }
+  .chart-card-compare { grid-column: 1 / -1; }
+}
+@media (max-width: 720px) {
+  .chart-canvas-wrap canvas { height: 320px; }
+  #chart-canvas-compare { height: 340px; }
+}
+"""
+
+
 WORKSPACE_TABS_CSS = """
 /* Stage 4B - unified workspace tabs, executive strip, and filter pills */
 [hidden] { display: none !important; }
 .workspace-tabs {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
   margin: 0 0 16px;
 }
@@ -7200,7 +7786,1448 @@ document.addEventListener("click", function (event) {
 if (window.location.hash === "#gold-intel") {
   activateWorkspaceTab("gold-intel", "");
 }
+if (window.location.hash === "#charts") {
+  activateWorkspaceTab("charts", "");
+}
 applyIntelUiState();
+"""
+
+
+HERAT_GOLD_CHARTS_JS = r"""
+/* Stage 5B - dependency-free HTML5 canvas chart studio. */
+(function () {
+  "use strict";
+
+  if (window.__heratGoldChartsBooted) return;
+  window.__heratGoldChartsBooted = true;
+
+  var POLL_MS = 15000;
+  var MIN_BARS = 15;
+  var DEFAULT_WINDOW = 220;
+  var FA_DIGITS = ["۰", "۱", "۲", "۳", "۴", "۵", "۶", "۷", "۸", "۹"];
+  var COLORS = {
+    bg: "#0b1426",
+    grid: "rgba(148, 163, 184, 0.14)",
+    gridSoft: "rgba(148, 163, 184, 0.08)",
+    axis: "#94a3b8",
+    up: "#10b981",
+    down: "#f43f5e",
+    ema20: "#38bdf8",
+    ema50: "#fbbf24",
+    bb: "rgba(56, 189, 248, 0.85)",
+    overlay: { abshodeh: "#a78bfa", herat: "#22d3ee" },
+    compare: { abshodeh: "#f59e0b", herat: "#06b6d4", xauusd: "#10b981" },
+    forecast: "#f472b6",
+    crosshair: "rgba(226, 232, 240, 0.55)"
+  };
+
+  var state = {
+    started: false,
+    loading: false,
+    timer: null,
+    layout: "dual",
+    tf: "5m",
+    range: "3d",
+    style: "candle",
+    ind: { ema: true, bb: false, overlay: true },
+    series: { abshodeh: "ABSHODEH_PAPER_TOMORROW", herat: "HERAT_PAPER_TOMORROW" },
+    data: { abshodeh: null, herat: null, xauusd: null, forecast_points: [] },
+    views: {},
+    hoverTime: null,
+    hoverKind: null,
+    drag: null
+  };
+  window.__heratGoldChartsState = state;
+
+  function clamp(value, minimum, maximum) {
+    if (!isFinite(value)) return minimum;
+    if (value < minimum) return minimum;
+    if (value > maximum) return maximum;
+    return value;
+  }
+
+  function faDigits(text) {
+    return String(text).replace(/[0-9]/g, function (digit) {
+      return FA_DIGITS[Number(digit)];
+    });
+  }
+
+  function escapeHtml(value) {
+    return String(value === null || value === undefined ? "" : value)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function formatNumber(value, decimals) {
+    if (value === null || value === undefined || !isFinite(Number(value))) return "—";
+    var digits = decimals === undefined ? 2 : decimals;
+    var parts = Number(value).toFixed(digits).split(".");
+    parts[0] = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+    return faDigits(parts.join("."));
+  }
+
+  function unitOf(model) {
+    return (model && model.doc && model.doc.series && model.doc.series.unit) || "";
+  }
+
+  function formatFullPrice(value, unit) {
+    if (value === null || value === undefined || !isFinite(Number(value))) return "—";
+    var number = Number(value);
+    if (unit === "USD_PER_TROY_OUNCE") return formatNumber(number, 2);
+    return formatNumber(number, 0);
+  }
+
+  function formatAxisPrice(value, unit) {
+    if (value === null || value === undefined || !isFinite(Number(value))) return "—";
+    var number = Number(value);
+    if (unit === "USD_PER_TROY_OUNCE") return formatNumber(number, 2);
+    if (Math.abs(number) >= 1000000000) return formatNumber(number / 1000000000, 2) + " میلیارد";
+    if (Math.abs(number) >= 1000000) return formatNumber(number / 1000000, 2) + " م";
+    return formatNumber(number, 0);
+  }
+
+  var formatPrice = formatAxisPrice;
+
+  function niceTicks(minimum, maximum, targetCount) {
+    if (!isFinite(minimum) || !isFinite(maximum)) return [];
+    if (minimum === maximum) return [minimum];
+    var span = maximum - minimum;
+    var rawStep = span / Math.max(2, targetCount);
+    var magnitude = Math.pow(10, Math.floor(Math.log(rawStep) / Math.LN10));
+    var error = rawStep / magnitude;
+    var step = magnitude;
+    if (error >= 7.5) step = magnitude * 10;
+    else if (error >= 3.5) step = magnitude * 5;
+    else if (error >= 1.5) step = magnitude * 2;
+    var ticks = [];
+    var start = Math.ceil(minimum / step) * step;
+    for (var value = start; value <= maximum + step * 0.5; value += step) {
+      ticks.push(Math.round(value * 1000000) / 1000000);
+    }
+    return ticks;
+  }
+
+  function prepareCanvas(canvas) {
+    var rect = canvas.getBoundingClientRect();
+    var cssWidth = Math.max(240, Math.round(rect.width || canvas.clientWidth || 640));
+    var cssHeight = Math.max(
+      160,
+      Math.round(
+        rect.height ||
+          canvas.clientHeight ||
+          Number(canvas.getAttribute("height")) ||
+          420
+      )
+    );
+    var ratio = window.devicePixelRatio || 1;
+    var pixelWidth = Math.round(cssWidth * ratio);
+    var pixelHeight = Math.round(cssHeight * ratio);
+    if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+      canvas.width = pixelWidth;
+      canvas.height = pixelHeight;
+    }
+    var ctx = canvas.getContext("2d");
+    ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+    ctx.clearRect(0, 0, cssWidth, cssHeight);
+    return { ctx: ctx, width: cssWidth, height: cssHeight };
+  }
+
+  function geometry(width, height) {
+    var padLeft = 10;
+    var padRight = 88;
+    var padTop = 14;
+    var padBottom = 26;
+    var x0 = padLeft;
+    var x1 = Math.max(padLeft + 60, width - padRight);
+    var y0 = padTop;
+    var y1 = Math.max(padTop + 80, height - padBottom);
+    return {
+      x0: x0,
+      x1: x1,
+      y0: y0,
+      y1: y1,
+      plotW: x1 - x0,
+      plotH: y1 - y0,
+      volTop: y1 - (y1 - y0) * 0.18
+    };
+  }
+
+  function drawMessage(ctx, width, height, text) {
+    ctx.fillStyle = "#64748b";
+    ctx.font = "12px system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(text, width / 2, height / 2);
+  }
+
+  function roundRect(ctx, x, y, width, height, radius) {
+    var r = Math.min(radius, height / 2, width / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.lineTo(x + width - r, y);
+    ctx.quadraticCurveTo(x + width, y, x + width, y + r);
+    ctx.lineTo(x + width, y + height - r);
+    ctx.quadraticCurveTo(x + width, y + height, x + width - r, y + height);
+    ctx.lineTo(x + r, y + height);
+    ctx.quadraticCurveTo(x, y + height, x, y + height - r);
+    ctx.lineTo(x, y + r);
+    ctx.quadraticCurveTo(x, y, x + r, y);
+    ctx.closePath();
+  }
+
+  function chartDoc(kind) {
+    return state.data[kind] || null;
+  }
+
+  function modelFor(kind) {
+    if (kind === "compare") return compareModel();
+    var doc = chartDoc(kind);
+    if (!doc || !Array.isArray(doc.bars) || !doc.bars.length) return null;
+    return {
+      kind: kind,
+      doc: doc,
+      bars: doc.bars,
+      ema20: doc.ema20 || [],
+      ema50: doc.ema50 || [],
+      bbUpper: doc.bb_upper || [],
+      bbLower: doc.bb_lower || [],
+      overlay: doc.overlay || [],
+      overlayLabel: doc.overlay_label_fa || "",
+      forecast:
+        kind === "abshodeh"
+          ? doc.forecast_points || state.data.forecast_points || []
+          : []
+    };
+  }
+
+  function compareModel() {
+    var keys = ["abshodeh", "herat", "xauusd"];
+    var docs = {};
+    var seen = {};
+    var any = false;
+    keys.forEach(function (key) {
+      var doc = chartDoc(key);
+      docs[key] = doc;
+      if (doc && Array.isArray(doc.bars)) {
+        doc.bars.forEach(function (bar) {
+          seen[bar.t] = true;
+          any = true;
+        });
+      }
+    });
+    if (!any) return null;
+    var times = Object.keys(seen)
+      .map(Number)
+      .sort(function (a, b) {
+        return a - b;
+      });
+    var lines = {};
+    keys.forEach(function (key) {
+      var doc = docs[key];
+      var byTime = {};
+      if (doc && Array.isArray(doc.bars)) {
+        doc.bars.forEach(function (bar) {
+          byTime[bar.t] = bar;
+        });
+      }
+      lines[key] = times.map(function (moment) {
+        return byTime[moment] || null;
+      });
+    });
+    return { kind: "compare", times: times, lines: lines, docs: docs };
+  }
+
+  function barCount(model) {
+    return model.kind === "compare" ? model.times.length : model.bars.length;
+  }
+
+  function timesOf(model) {
+    if (model.kind === "compare") return model.times;
+    return model.bars.map(function (bar) {
+      return bar.t;
+    });
+  }
+
+  function ensureView(kind, count) {
+    var view = state.views[kind];
+    if (!view || typeof view.start !== "number" || typeof view.end !== "number") {
+      var size = Math.min(count, DEFAULT_WINDOW);
+      view = state.views[kind] = {
+        start: Math.max(0, count - size),
+        end: count - 1,
+        count: count,
+        window: size,
+        pinned: true
+      };
+      return view;
+    }
+    if (view.pinned) {
+      var span = Math.max(MIN_BARS, Math.min(count, view.window || DEFAULT_WINDOW));
+      view.end = count - 1;
+      view.start = Math.max(0, view.end - span + 1);
+      view.count = count;
+      return view;
+    }
+    view.count = count;
+    view.start = clamp(view.start, 0, Math.max(0, count - 1));
+    view.end = clamp(view.end, view.start, Math.max(0, count - 1));
+    return view;
+  }
+
+  function barSpacingSeconds(model) {
+    if (!model || !model.bars || !model.bars.length) return 300;
+    var lastBar = model.bars[model.bars.length - 1];
+    var previousBar = model.bars[model.bars.length - 2] || lastBar;
+    var spacing = Number(lastBar.t) - Number(previousBar.t);
+    return isFinite(spacing) && spacing > 0 ? spacing : 300;
+  }
+
+  function visibleForecastFor(model, view) {
+    if (
+      !state.ind.overlay ||
+      !model ||
+      model.kind === "compare" ||
+      !model.forecast ||
+      !model.forecast.length ||
+      !model.bars ||
+      !model.bars.length ||
+      view.end < model.bars.length - 1
+    ) {
+      return [];
+    }
+    var lastBar = model.bars[model.bars.length - 1];
+    var maxHorizonSec = barSpacingSeconds(model) * 30;
+    return model.forecast.filter(function (item) {
+      if (!item || !isFinite(item.price) || !isFinite(item.t)) return false;
+      var delta = Number(item.t) - Number(lastBar.t);
+      return delta >= -60 && delta <= maxHorizonSec;
+    });
+  }
+
+  function rightReserveFor(geo, model, view) {
+    if (!model || model.kind === "compare" || !view || !view.pinned) return 0;
+    var points = visibleForecastFor(model, view);
+    if (!points.length) return 0;
+    return Math.min(64, Math.round(geo.plotW * 0.12));
+  }
+
+  function xScale(geo, view, rightReserve) {
+    var span = Math.max(1, view.end - view.start + 1);
+    var effectiveW = Math.max(40, geo.plotW - (rightReserve || 0));
+    var step = effectiveW / span;
+    return {
+      step: step,
+      effectiveW: effectiveW,
+      x: function (index) {
+        return geo.x0 + (index - view.start + 0.5) * step;
+      }
+    };
+  }
+
+  function nearestIndex(times, moment) {
+    if (!times.length || moment === null || moment === undefined) return null;
+    var low = 0;
+    var high = times.length - 1;
+    while (low < high) {
+      var mid = (low + high) >> 1;
+      if (times[mid] < moment) low = mid + 1;
+      else high = mid;
+    }
+    if (low > 0 && Math.abs(times[low - 1] - moment) <= Math.abs(times[low] - moment)) {
+      return low - 1;
+    }
+    return low;
+  }
+
+  function renderAll() {
+    ["abshodeh", "herat", "compare"].forEach(renderChart);
+  }
+
+  function renderChart(kind) {
+    var card = document.getElementById("chart-card-" + kind);
+    if (card && card.hidden) return;
+    var canvas = document.getElementById("chart-canvas-" + kind);
+    if (!canvas) return;
+    var prepared = prepareCanvas(canvas);
+    var ctx = prepared.ctx;
+    ctx.save();
+    ctx.fillStyle = COLORS.bg;
+    ctx.fillRect(0, 0, prepared.width, prepared.height);
+    var model = modelFor(kind);
+    if (!model) {
+      drawMessage(ctx, prepared.width, prepared.height, "داده‌ای برای این بازه زمانی موجود نیست");
+      ctx.restore();
+      return;
+    }
+    if (kind === "compare") drawCompareChart(ctx, prepared.width, prepared.height, model);
+    else drawOhlcChart(ctx, prepared.width, prepared.height, model);
+    ctx.restore();
+  }
+
+  function drawHorizontalGrid(ctx, geo, yMin, yMax, y, formatter) {
+    var ticks = niceTicks(yMin, yMax, 7);
+    ctx.font = "11px system-ui, sans-serif";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ticks.forEach(function (value) {
+      var position = y(value);
+      if (position < geo.y0 - 1 || position > geo.volTop) return;
+      ctx.strokeStyle = COLORS.grid;
+      ctx.beginPath();
+      ctx.moveTo(geo.x0, position);
+      ctx.lineTo(geo.x1, position);
+      ctx.stroke();
+      ctx.fillStyle = COLORS.axis;
+      ctx.fillText(formatter(value), geo.x1 + 6, position);
+    });
+  }
+
+  function drawTimeGrid(ctx, geo, scale, view, labelsAt) {
+    var span = view.end - view.start + 1;
+    var stride = Math.max(1, Math.round(span / 6));
+    ctx.font = "10px system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "top";
+    for (var index = view.start; index <= view.end; index += stride) {
+      var label = labelsAt(index);
+      var position = scale.x(index);
+      ctx.strokeStyle = COLORS.gridSoft;
+      ctx.beginPath();
+      ctx.moveTo(position, geo.y0);
+      ctx.lineTo(position, geo.y1);
+      ctx.stroke();
+      if (!label) continue;
+      ctx.fillStyle = COLORS.axis;
+      ctx.fillText(label, position, geo.y1 + 8);
+    }
+  }
+
+  function drawCandles(ctx, scale, view, model, y) {
+    var bodyWidth = Math.max(1.2, scale.step * 0.62);
+    ctx.lineWidth = 1;
+    for (var index = view.start; index <= view.end; index += 1) {
+      var bar = model.bars[index];
+      if (!bar) continue;
+      var open = Number(bar.o);
+      var close = Number(bar.c);
+      if (!isFinite(open) || !isFinite(close)) continue;
+      var rising = close >= open;
+      var color = rising ? COLORS.up : COLORS.down;
+      var position = scale.x(index);
+      ctx.strokeStyle = color;
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.moveTo(position, y(bar.h));
+      ctx.lineTo(position, y(bar.l));
+      ctx.stroke();
+      var bodyTop = y(Math.max(open, close));
+      var bodyBottom = y(Math.min(open, close));
+      ctx.fillRect(
+        position - bodyWidth / 2,
+        bodyTop,
+        bodyWidth,
+        Math.max(1, bodyBottom - bodyTop)
+      );
+    }
+  }
+
+  function drawOhlcBars(ctx, scale, view, model, y) {
+    var tickWidth = Math.max(1.5, scale.step * 0.32);
+    ctx.lineWidth = 1.2;
+    for (var index = view.start; index <= view.end; index += 1) {
+      var bar = model.bars[index];
+      if (!bar) continue;
+      var open = Number(bar.o);
+      var close = Number(bar.c);
+      if (!isFinite(open) || !isFinite(close)) continue;
+      var color = close >= open ? COLORS.up : COLORS.down;
+      var position = scale.x(index);
+      ctx.strokeStyle = color;
+      ctx.beginPath();
+      ctx.moveTo(position, y(bar.h));
+      ctx.lineTo(position, y(bar.l));
+      ctx.moveTo(position - tickWidth, y(open));
+      ctx.lineTo(position, y(open));
+      ctx.moveTo(position, y(close));
+      ctx.lineTo(position + tickWidth, y(close));
+      ctx.stroke();
+    }
+  }
+
+  function drawAreaCurve(ctx, geo, scale, view, model, y) {
+    var gradient = ctx.createLinearGradient(0, geo.y0, 0, geo.volTop);
+    gradient.addColorStop(0, "rgba(16, 185, 129, 0.42)");
+    gradient.addColorStop(1, "rgba(16, 185, 129, 0.02)");
+    ctx.beginPath();
+    var started = false;
+    for (var index = view.start; index <= view.end; index += 1) {
+      var bar = model.bars[index];
+      if (!bar) continue;
+      var position = scale.x(index);
+      var value = y(bar.c);
+      if (!started) {
+        ctx.moveTo(position, value);
+        started = true;
+      } else {
+        ctx.lineTo(position, value);
+      }
+    }
+    if (!started) return;
+    ctx.lineTo(scale.x(view.end), geo.volTop);
+    ctx.lineTo(scale.x(view.start), geo.volTop);
+    ctx.closePath();
+    ctx.fillStyle = gradient;
+    ctx.fill();
+    ctx.beginPath();
+    var lineStarted = false;
+    for (var index2 = view.start; index2 <= view.end; index2 += 1) {
+      var bar2 = model.bars[index2];
+      if (!bar2) continue;
+      var position2 = scale.x(index2);
+      if (!lineStarted) {
+        ctx.moveTo(position2, y(bar2.c));
+        lineStarted = true;
+      } else {
+        ctx.lineTo(position2, y(bar2.c));
+      }
+    }
+    ctx.strokeStyle = "#34d399";
+    ctx.lineWidth = 1.6;
+    ctx.stroke();
+  }
+
+  function drawVolume(ctx, geo, scale, view, model) {
+    var maxVolume = 0;
+    for (var index = view.start; index <= view.end; index += 1) {
+      var bar = model.bars[index];
+      if (!bar) continue;
+      maxVolume = Math.max(maxVolume, Number(bar.v) || 0);
+    }
+    if (maxVolume <= 0) return;
+    var height = geo.y1 - geo.volTop;
+    var width = Math.max(1, scale.step * 0.62);
+    for (var index2 = view.start; index2 <= view.end; index2 += 1) {
+      var bar2 = model.bars[index2];
+      if (!bar2) continue;
+      var position = scale.x(index2);
+      var magnitude = (Number(bar2.v) || 0) / maxVolume;
+      var top = geo.y1 - Math.max(1, magnitude * (height - 4));
+      ctx.fillStyle =
+        Number(bar2.c) >= Number(bar2.o)
+          ? "rgba(16, 185, 129, 0.34)"
+          : "rgba(244, 63, 94, 0.34)";
+      ctx.fillRect(position - width / 2, top, width, geo.y1 - top);
+    }
+  }
+
+  function drawLineSeries(ctx, scale, view, values, y, color, lineWidth, dash) {
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = lineWidth || 1.4;
+    ctx.setLineDash(dash || []);
+    ctx.beginPath();
+    var started = false;
+    for (var index = view.start; index <= view.end; index += 1) {
+      var value = values[index];
+      if (value === null || value === undefined || !isFinite(value)) {
+        started = false;
+        continue;
+      }
+      var position = scale.x(index);
+      if (!started) {
+        ctx.moveTo(position, y(value));
+        started = true;
+      } else {
+        ctx.lineTo(position, y(value));
+      }
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawOverlaySeries(ctx, scale, view, points, y, color) {
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.3;
+    ctx.setLineDash([6, 4]);
+    ctx.beginPath();
+    var started = false;
+    for (var index = view.start; index <= view.end; index += 1) {
+      var point = points[index];
+      if (!point || point.value === null || point.value === undefined || !isFinite(point.value)) {
+        started = false;
+        continue;
+      }
+      var position = scale.x(index);
+      if (!started) {
+        ctx.moveTo(position, y(point.value));
+        started = true;
+      } else {
+        ctx.lineTo(position, y(point.value));
+      }
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawCrosshair(ctx, geo, scale, view, times, model, kind, barAt) {
+    if (state.hoverTime === null || state.hoverTime === undefined) return;
+    var index = nearestIndex(times, state.hoverTime);
+    if (index === null || index < view.start || index > view.end) return;
+    var position = scale.x(index);
+    ctx.save();
+    ctx.strokeStyle = COLORS.crosshair;
+    ctx.setLineDash([3, 3]);
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(position, geo.y0);
+    ctx.lineTo(position, geo.y1);
+    ctx.stroke();
+    ctx.restore();
+    return barAt ? barAt(index) : null;
+  }
+
+  function drawOhlcChart(ctx, width, height, model) {
+    var geo = geometry(width, height);
+    var count = model.bars.length;
+    var view = ensureView(model.kind, count);
+    var reserve = rightReserveFor(geo, model, view);
+    var scale = xScale(geo, view, reserve);
+    var visibleForecast = visibleForecastFor(model, view);
+    var lowest = Infinity;
+    var highest = -Infinity;
+    var ovLow = Infinity;
+    var ovHigh = -Infinity;
+    var lastOverlayVal = null;
+    for (var index = view.start; index <= view.end; index += 1) {
+      var bar = model.bars[index];
+      if (!bar) continue;
+      lowest = Math.min(lowest, Number(bar.l));
+      highest = Math.max(highest, Number(bar.h));
+      if (state.ind.bb) {
+        [model.bbUpper[index], model.bbLower[index]].forEach(function (value) {
+          if (value === null || value === undefined || !isFinite(value)) return;
+          lowest = Math.min(lowest, Number(value));
+          highest = Math.max(highest, Number(value));
+        });
+      }
+      if (state.ind.ema) {
+        [model.ema20[index], model.ema50[index]].forEach(function (value) {
+          if (value === null || value === undefined || !isFinite(value)) return;
+          lowest = Math.min(lowest, Number(value));
+          highest = Math.max(highest, Number(value));
+        });
+      }
+      if (state.ind.overlay) {
+        var point = model.overlay[index];
+        if (point && point.value !== null && point.value !== undefined && isFinite(point.value)) {
+          var ovVal = Number(point.value);
+          ovLow = Math.min(ovLow, ovVal);
+          ovHigh = Math.max(ovHigh, ovVal);
+          lastOverlayVal = ovVal;
+        }
+      }
+    }
+    if (visibleForecast.length) {
+      visibleForecast.forEach(function (item) {
+        lowest = Math.min(lowest, Number(item.price));
+        highest = Math.max(highest, Number(item.price));
+      });
+    }
+    if (!isFinite(lowest) || !isFinite(highest)) {
+      drawMessage(ctx, width, height, "داده‌ای برای این بازه زمانی موجود نیست");
+      return;
+    }
+    var candleSpan = Math.max(1, highest - lowest);
+    var hasOverlay = state.ind.overlay && isFinite(ovLow) && isFinite(ovHigh);
+    var overlayDetached = false;
+    if (hasOverlay) {
+      if (ovLow >= lowest - candleSpan * 0.6 && ovHigh <= highest + candleSpan * 0.6) {
+        lowest = Math.min(lowest, ovLow);
+        highest = Math.max(highest, ovHigh);
+      } else {
+        overlayDetached = true;
+      }
+    }
+    if (lowest === highest) {
+      lowest -= 1;
+      highest += 1;
+    }
+    var padding = (highest - lowest) * 0.06;
+    var yMin = lowest - padding;
+    var yMax = highest + padding;
+    var priceTop = geo.y0;
+    var priceBottom = geo.volTop - 8;
+    function y(value) {
+      return priceBottom - ((Number(value) - yMin) / (yMax - yMin)) * (priceBottom - priceTop);
+    }
+    var yOverlay = y;
+    if (overlayDetached) {
+      var ovSpan = ovHigh === ovLow ? 2 : ovHigh - ovLow;
+      var ovMin = (ovHigh === ovLow ? ovLow - 1 : ovLow) - ovSpan * 0.12;
+      var ovMax = (ovHigh === ovLow ? ovHigh + 1 : ovHigh) + ovSpan * 0.12;
+      var ovTop = priceTop + 20;
+      var ovBottom = Math.max(ovTop + 24, priceBottom - 10);
+      yOverlay = function (value) {
+        return ovBottom - ((Number(value) - ovMin) / (ovMax - ovMin)) * (ovBottom - ovTop);
+      };
+    }
+    drawHorizontalGrid(ctx, geo, yMin, yMax, y, function (value) {
+      return formatAxisPrice(value, unitOf(model));
+    });
+    drawTimeGrid(ctx, geo, scale, view, function (index2) {
+      var bar2 = model.bars[index2];
+      if (!bar2) return "";
+      return bar2.fa_time || bar2.fa_dt || "";
+    });
+    if (state.ind.bb) {
+      ctx.save();
+      ctx.beginPath();
+      var started = false;
+      for (var upper = view.start; upper <= view.end; upper += 1) {
+        var upperValue = model.bbUpper[upper];
+        if (upperValue === null || upperValue === undefined || !isFinite(upperValue)) {
+          started = false;
+          continue;
+        }
+        if (!started) {
+          ctx.moveTo(scale.x(upper), y(upperValue));
+          started = true;
+        } else {
+          ctx.lineTo(scale.x(upper), y(upperValue));
+        }
+      }
+      for (var lower = view.end; lower >= view.start; lower -= 1) {
+        var lowerValue = model.bbLower[lower];
+        if (lowerValue === null || lowerValue === undefined || !isFinite(lowerValue)) continue;
+        ctx.lineTo(scale.x(lower), y(lowerValue));
+      }
+      ctx.closePath();
+      ctx.fillStyle = "rgba(56, 189, 248, 0.10)";
+      ctx.fill();
+      ctx.restore();
+      drawLineSeries(ctx, scale, view, model.bbUpper, y, COLORS.bb, 1, [4, 4]);
+      drawLineSeries(ctx, scale, view, model.bbLower, y, COLORS.bb, 1, [4, 4]);
+    }
+    if (state.ind.ema) {
+      drawLineSeries(ctx, scale, view, model.ema20, y, COLORS.ema20, 1.5, []);
+      drawLineSeries(ctx, scale, view, model.ema50, y, COLORS.ema50, 1.5, []);
+    }
+    drawVolume(ctx, geo, scale, view, model);
+    if (state.style === "area") drawAreaCurve(ctx, geo, scale, view, model, y);
+    else if (state.style === "ohlc") drawOhlcBars(ctx, scale, view, model, y);
+    else drawCandles(ctx, scale, view, model, y);
+    var overlayColor = COLORS.overlay[model.kind] || COLORS.overlay.abshodeh;
+    if (hasOverlay) {
+      drawOverlaySeries(ctx, scale, view, model.overlay, yOverlay, overlayColor);
+    }
+    if (visibleForecast.length) {
+      var lastBar = model.bars[model.bars.length - 1];
+      var spacing = barSpacingSeconds(model);
+      var lastX = scale.x(model.bars.length - 1);
+      var maxRawOffsetPx = 0;
+      visibleForecast.forEach(function (item) {
+        var rawPx = Math.max(0, ((Number(item.t) - Number(lastBar.t)) / spacing) * scale.step);
+        if (rawPx > maxRawOffsetPx) maxRawOffsetPx = rawPx;
+      });
+      var availRight = Math.max(10, geo.x1 - 6 - lastX);
+      var projScale = maxRawOffsetPx > availRight ? availRight / maxRawOffsetPx : 1;
+      var drawn = visibleForecast.map(function (item) {
+        var rawPx = Math.max(0, ((Number(item.t) - Number(lastBar.t)) / spacing) * scale.step);
+        return {
+          x: Math.min(geo.x1 - 4, lastX + rawPx * projScale),
+          y: y(item.price),
+          item: item
+        };
+      });
+      if (drawn.length) {
+        ctx.save();
+        ctx.strokeStyle = COLORS.forecast;
+        ctx.lineWidth = 1.3;
+        ctx.setLineDash([5, 4]);
+        ctx.beginPath();
+        ctx.moveTo(lastX, y(lastBar.c));
+        drawn.forEach(function (entry) {
+          ctx.lineTo(entry.x, entry.y);
+        });
+        ctx.stroke();
+        ctx.restore();
+        drawn.forEach(function (entry) {
+          ctx.save();
+          ctx.translate(entry.x, entry.y);
+          ctx.rotate(Math.PI / 4);
+          ctx.fillStyle = COLORS.forecast;
+          ctx.fillRect(-3, -3, 6, 6);
+          ctx.restore();
+        });
+        var tip = drawn[drawn.length - 1];
+        ctx.fillStyle = COLORS.forecast;
+        ctx.font = "10px system-ui, sans-serif";
+        ctx.textAlign = "right";
+        ctx.textBaseline = "bottom";
+        var label = String((tip.item && tip.item.label_fa) || "پیش‌بینی مدل");
+        ctx.fillText(label, geo.x1 - 4, Math.max(geo.y0 + 14, tip.y - 6));
+      }
+    }
+    var liveBar = model.bars[view.end] || model.bars[model.bars.length - 1];
+    if (hasOverlay && lastOverlayVal !== null && liveBar) {
+      var spread = Number(liveBar.c) - lastOverlayVal;
+      var spreadSign = spread >= 0 ? "+" : "";
+      var badgeLabel =
+        (model.overlayLabel || "هم‌پوشانی") +
+        ": " +
+        formatFullPrice(lastOverlayVal, unitOf(model)) +
+        " · اختلاف: " +
+        spreadSign +
+        formatFullPrice(spread, unitOf(model)) +
+        (overlayDetached ? " · محور مستقل" : "");
+      ctx.save();
+      ctx.font = "10px system-ui, sans-serif";
+      var badgeW = Math.min(geo.plotW - 12, ctx.measureText(badgeLabel).width + 14);
+      ctx.fillStyle = "rgba(15, 23, 42, 0.82)";
+      ctx.strokeStyle = "rgba(148, 163, 184, 0.25)";
+      ctx.lineWidth = 1;
+      roundRect(ctx, geo.x0 + 4, geo.y0 + 2, badgeW, 18, 5);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = overlayColor;
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText(badgeLabel, geo.x0 + 11, geo.y0 + 11);
+      ctx.restore();
+    }
+    if (liveBar) {
+      var lastY = y(liveBar.c);
+      ctx.save();
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = "rgba(251, 191, 36, 0.8)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(geo.x0, lastY);
+      ctx.lineTo(geo.x1, lastY);
+      ctx.stroke();
+      ctx.restore();
+      var priceText = formatAxisPrice(liveBar.c, unitOf(model));
+      ctx.font = "bold 11px system-ui, sans-serif";
+      var pillWidth = Math.min(82, ctx.measureText(priceText).width + 14);
+      ctx.fillStyle = Number(liveBar.c) >= Number(liveBar.o) ? COLORS.up : COLORS.down;
+      roundRect(ctx, geo.x1 + 2, lastY - 9, pillWidth, 18, 5);
+      ctx.fill();
+      ctx.fillStyle = "#04121f";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(priceText, geo.x1 + 2 + pillWidth / 2, lastY);
+    }
+    var hoverIndex = state.hoverTime === null
+      ? null
+      : nearestIndex(timesOf(model), state.hoverTime);
+    if (hoverIndex !== null) drawCrosshair(ctx, geo, scale, view, timesOf(model), model, model.kind);
+    if (hoverIndex !== null && state.hoverKind === model.kind) {
+      var hoverBar = model.bars[hoverIndex];
+      if (hoverBar) {
+        ctx.save();
+        ctx.strokeStyle = "rgba(226, 232, 240, 0.22)";
+        ctx.setLineDash([2, 3]);
+        ctx.beginPath();
+        ctx.moveTo(geo.x0, y(hoverBar.c));
+        ctx.lineTo(geo.x1, y(hoverBar.c));
+        ctx.stroke();
+        ctx.restore();
+        ctx.fillStyle = "#e2e8f0";
+        ctx.font = "bold 10px system-ui, sans-serif";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "bottom";
+        ctx.fillText(formatFullPrice(hoverBar.c, unitOf(model)), geo.x0 + 4, y(hoverBar.c) - 3);
+      }
+    }
+  }
+
+  function drawCompareChart(ctx, width, height, model) {
+    var geo = geometry(width, height);
+    var count = model.times.length;
+    var view = ensureView("compare", count);
+    var scale = xScale(geo, view);
+    var keys = ["abshodeh", "herat", "xauusd"];
+    var percent = {};
+    var lowest = Infinity;
+    var highest = -Infinity;
+    keys.forEach(function (key) {
+      var line = model.lines[key];
+      var baseline = null;
+      for (var index = view.start; index <= view.end; index += 1) {
+        var candidate = line[index];
+        if (candidate && isFinite(candidate.c) && Number(candidate.c) !== 0) {
+          baseline = Number(candidate.c);
+          break;
+        }
+      }
+      percent[key] = line.map(function (item) {
+        if (!item || !isFinite(item.c) || !baseline) return null;
+        return ((Number(item.c) - baseline) / baseline) * 100;
+      });
+      for (var index2 = view.start; index2 <= view.end; index2 += 1) {
+        var value = percent[key][index2];
+        if (value === null || value === undefined || !isFinite(value)) continue;
+        lowest = Math.min(lowest, value);
+        highest = Math.max(highest, value);
+      }
+    });
+    if (!isFinite(lowest) || !isFinite(highest)) {
+      drawMessage(ctx, width, height, "داده‌ای برای مقایسه موجود نیست");
+      return;
+    }
+    lowest = Math.min(lowest, 0);
+    highest = Math.max(highest, 0);
+    if (lowest === highest) {
+      lowest -= 1;
+      highest += 1;
+    }
+    var padding = Math.max(0.15, (highest - lowest) * 0.12);
+    var yMin = lowest - padding;
+    var yMax = highest + padding;
+    function y(value) {
+      return geo.y1 - ((Number(value) - yMin) / (yMax - yMin)) * (geo.y1 - geo.y0);
+    }
+    drawHorizontalGrid(ctx, geo, yMin, yMax, y, function (value) {
+      var sign = Number(value) > 0 ? "+" : "";
+      return sign + formatNumber(value, 2) + "٪";
+    });
+    drawTimeGrid(ctx, geo, scale, view, function (index) {
+      var item = model.lines.abshodeh[index] || model.lines.herat[index] || model.lines.xauusd[index];
+      if (!item) return "";
+      return item.fa_time || item.fa_dt || "";
+    });
+    ctx.save();
+    ctx.strokeStyle = "rgba(226, 232, 240, 0.35)";
+    ctx.lineWidth = 1;
+    ctx.setLineDash([2, 4]);
+    ctx.beginPath();
+    ctx.moveTo(geo.x0, y(0));
+    ctx.lineTo(geo.x1, y(0));
+    ctx.stroke();
+    ctx.restore();
+    keys.forEach(function (key) {
+      drawLineSeries(ctx, scale, view, percent[key], y, COLORS.compare[key], 1.8, []);
+    });
+    keys.forEach(function (key) {
+      var line = percent[key];
+      var lastIndex = null;
+      for (var index = view.end; index >= view.start; index -= 1) {
+        if (line[index] !== null && line[index] !== undefined && isFinite(line[index])) {
+          lastIndex = index;
+          break;
+        }
+      }
+      if (lastIndex === null) return;
+      ctx.save();
+      ctx.fillStyle = COLORS.compare[key];
+      ctx.beginPath();
+      ctx.arc(scale.x(lastIndex), y(line[lastIndex]), 3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    });
+    if (state.hoverTime !== null && state.hoverTime !== undefined) {
+      var hoverIndex = nearestIndex(model.times, state.hoverTime);
+      if (hoverIndex !== null && hoverIndex >= view.start && hoverIndex <= view.end) {
+        var position = scale.x(hoverIndex);
+        ctx.save();
+        ctx.strokeStyle = COLORS.crosshair;
+        ctx.setLineDash([3, 3]);
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(position, geo.y0);
+        ctx.lineTo(position, geo.y1);
+        ctx.stroke();
+        ctx.restore();
+        keys.forEach(function (key) {
+          var value = percent[key][hoverIndex];
+          if (value === null || value === undefined || !isFinite(value)) return;
+          ctx.save();
+          ctx.fillStyle = COLORS.compare[key];
+          ctx.beginPath();
+          ctx.arc(position, y(value), 4, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        });
+      }
+    }
+  }
+
+  function hudItem(label, value) {
+    return (
+      "<span class='chart-hud-item'><b>" +
+      escapeHtml(label) +
+      "</b>" +
+      escapeHtml(value) +
+      "</span>"
+    );
+  }
+
+  function hudEmpty(kind) {
+    if (kind === "compare") {
+      return "<span class='chart-hud-empty'>برای دیدن درصد تغییر هر سه بازار، نشانگر را روی نمودار حرکت دهید</span>";
+    }
+    return "<span class='chart-hud-empty'>برای دیدن OHLCV، نشانگر را روی کندل حرکت دهید</span>";
+  }
+
+  function updateHud(kind, model, index) {
+    var hud = document.getElementById("chart-hud-" + kind);
+    if (!hud) return;
+    var bar = index === null || index === undefined ? null : model.bars[index];
+    if (!bar) {
+      hud.innerHTML = hudEmpty(kind);
+      return;
+    }
+    var unit = unitOf(model);
+    hud.innerHTML = [
+      hudItem("تاریخ شمسی", bar.fa_dt || ""),
+      hudItem("باز", formatFullPrice(bar.o, unit)),
+      hudItem("سقف", formatFullPrice(bar.h, unit)),
+      hudItem("کف", formatFullPrice(bar.l, unit)),
+      hudItem("بسته", formatFullPrice(bar.c, unit)),
+      hudItem("حجم", formatNumber(bar.v, 0))
+    ].join("");
+  }
+
+  function updateCompareHud(model) {
+    var hud = document.getElementById("chart-hud-compare");
+    if (!hud) return;
+    if (state.hoverTime === null || state.hoverTime === undefined) {
+      hud.innerHTML = hudEmpty("compare");
+      return;
+    }
+    var index = nearestIndex(model.times, state.hoverTime);
+    if (index === null) {
+      hud.innerHTML = hudEmpty("compare");
+      return;
+    }
+    var view = ensureView("compare", model.times.length);
+    var labels = { abshodeh: "آب‌شده", herat: "دلار هرات", xauusd: "اونس جهانی" };
+    var units = {
+      abshodeh: "TOMAN_PER_MESGHAL_750",
+      herat: "TOMAN_PER_USD",
+      xauusd: "USD_PER_TROY_OUNCE"
+    };
+    var items = [];
+    var stamp = null;
+    ["abshodeh", "herat", "xauusd"].forEach(function (key) {
+      var line = model.lines[key];
+      var baseline = null;
+      for (var cursor = view.start; cursor <= view.end; cursor += 1) {
+        var candidate = line[cursor];
+        if (candidate && isFinite(candidate.c) && Number(candidate.c) !== 0) {
+          baseline = Number(candidate.c);
+          break;
+        }
+      }
+      var point = line[index];
+      if (!point) return;
+      if (!stamp && point.fa_dt) stamp = point.fa_dt;
+      if (!baseline) return;
+      var change = ((Number(point.c) - baseline) / baseline) * 100;
+      var sign = change >= 0 ? "+" : "";
+      items.push(
+        hudItem(
+          labels[key],
+          sign + formatNumber(change, 2) + "٪ · " + formatFullPrice(point.c, units[key])
+        )
+      );
+    });
+    if (stamp) items.unshift(hudItem("تاریخ شمسی", stamp));
+    hud.innerHTML = items.length ? items.join("") : hudEmpty("compare");
+  }
+
+  function updateHoverState() {
+    ["abshodeh", "herat"].forEach(function (kind) {
+      var model = modelFor(kind);
+      if (!model) {
+        var hud = document.getElementById("chart-hud-" + kind);
+        if (hud && state.hoverTime === null) hud.innerHTML = hudEmpty(kind);
+        return;
+      }
+      var index =
+        state.hoverTime === null || state.hoverTime === undefined
+          ? null
+          : nearestIndex(timesOf(model), state.hoverTime);
+      updateHud(kind, model, index);
+    });
+    var compare = modelFor("compare");
+    if (compare) updateCompareHud(compare);
+  }
+
+  function kpiItem(label, value, tone) {
+    return (
+      "<span class='chart-kpi-item" +
+      (tone || "") +
+      "'><b>" +
+      escapeHtml(label) +
+      "</b><em>" +
+      escapeHtml(value) +
+      "</em></span>"
+    );
+  }
+
+  function updateKpis() {
+    ["abshodeh", "herat"].forEach(function (kind) {
+      var target = document.getElementById("chart-kpi-" + kind);
+      if (!target) return;
+      var doc = chartDoc(kind);
+      var summary = (doc && doc.summary) || {};
+      var unit = (doc && doc.series && doc.series.unit) || "";
+      var change = summary.change_pct;
+      var tone =
+        change === null || change === undefined
+          ? ""
+          : Number(change) >= 0
+          ? " is-up"
+          : " is-down";
+      var changeText =
+        change === null || change === undefined
+          ? "—"
+          : (Number(change) >= 0 ? "+" : "") + formatNumber(change, 2) + "٪";
+      target.innerHTML = [
+        kpiItem("آخرین نرخ", formatFullPrice(summary.last_price, unit)),
+        kpiItem("تغییر بازه", changeText, tone),
+        kpiItem("سقف", formatFullPrice(summary.high_price, unit)),
+        kpiItem("کف", formatFullPrice(summary.low_price, unit)),
+        kpiItem("حجم آفر", formatNumber(summary.total_ticks, 0))
+      ].join("");
+    });
+  }
+
+  function setStatus(mode, detail) {
+    var node = document.getElementById("charts-studio-status");
+    if (!node) return;
+    var labels = {
+      idle: "در انتظار فعال‌سازی تب",
+      loading: "در حال بارگذاری نمودار…",
+      live: "جریان زنده نمودار",
+      error: "خطای بارگذاری نمودار"
+    };
+    var text = labels[mode] || labels.live;
+    var suffix = detail
+      ? " · <span class='chart-status-detail'>" + escapeHtml(detail) + "</span>"
+      : "";
+    node.innerHTML = "<span aria-hidden=\"true\">●</span> " + escapeHtml(text) + suffix;
+  }
+
+  function dataUrl() {
+    var studio = document.getElementById("charts-studio");
+    var base = (studio && studio.getAttribute("data-chart-data-path")) || "charts/data.json";
+    var params = [
+      "mode=" + encodeURIComponent(state.layout),
+      "tf=" + encodeURIComponent(state.tf),
+      "range=" + encodeURIComponent(state.range),
+      "abshodeh_series=" + encodeURIComponent(state.series.abshodeh),
+      "herat_series=" + encodeURIComponent(state.series.herat),
+      "abshodeh_overlay=" + encodeURIComponent(state.ind.overlay ? "PARITY_ABSHODEH" : "NONE"),
+      "herat_overlay=" + encodeURIComponent(state.ind.overlay ? "USDT_IRT" : "NONE")
+    ];
+    return base + (base.indexOf("?") === -1 ? "?" : "&") + params.join("&");
+  }
+
+  function loadCharts() {
+    if (state.loading) return;
+    state.loading = true;
+    setStatus("loading");
+    fetch(dataUrl(), { cache: "no-store", credentials: "same-origin" })
+      .then(function (response) {
+        if (!response.ok) throw new Error("HTTP " + response.status);
+        return response.json();
+      })
+      .then(function (payload) {
+        state.data.abshodeh = payload.abshodeh || null;
+        state.data.herat = payload.herat || null;
+        state.data.xauusd = payload.xauusd || null;
+        state.data.forecast_points = payload.forecast_points || [];
+        setStatus("live", payload.generated_at_utc || "");
+        updateKpis();
+        updateHoverState();
+        renderAll();
+      })
+      .catch(function (error) {
+        setStatus("error", error && error.message ? error.message : "");
+      })
+      .then(function () {
+        state.loading = false;
+      });
+  }
+
+  function panelVisible() {
+    var panel = document.getElementById("workspace-panel-charts");
+    return !panel || !panel.hidden;
+  }
+
+  function startPolling() {
+    if (state.timer) return;
+    state.timer = window.setInterval(function () {
+      if (!panelVisible()) return;
+      loadCharts();
+    }, POLL_MS);
+  }
+
+  function markPills(selector, attribute, value) {
+    document.querySelectorAll(selector).forEach(function (node) {
+      var active = node.getAttribute(attribute) === value;
+      node.classList.toggle("is-active", active);
+      node.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+  }
+
+  function applyLayout() {
+    var cards = {
+      abshodeh: document.getElementById("chart-card-abshodeh"),
+      herat: document.getElementById("chart-card-herat"),
+      compare: document.getElementById("chart-card-compare")
+    };
+    var visible = {
+      dual: ["abshodeh", "herat"],
+      abshodeh: ["abshodeh"],
+      herat: ["herat"],
+      compare: ["compare"]
+    };
+    var shown = visible[state.layout] || visible.dual;
+    Object.keys(cards).forEach(function (kind) {
+      if (!cards[kind]) return;
+      cards[kind].hidden = shown.indexOf(kind) === -1;
+    });
+    var stage = document.querySelector("#charts-studio .charts-stage");
+    if (stage) stage.classList.toggle("is-compare", state.layout === "compare");
+    markPills("[data-chart-layout]", "data-chart-layout", state.layout);
+  }
+
+  function pointerFraction(canvas, event, kind) {
+    var geo = geometry(canvas.clientWidth || 0, canvas.clientHeight || 0);
+    var rect = canvas.getBoundingClientRect();
+    var model = kind ? modelFor(kind) : null;
+    var view = model ? ensureView(kind, barCount(model)) : null;
+    var reserve = rightReserveFor(geo, model, view);
+    var effectiveW = Math.max(40, geo.plotW - reserve);
+    return clamp(
+      (event.clientX - rect.left - geo.x0) / effectiveW,
+      0,
+      1
+    );
+  }
+
+  function bindCanvas(kind) {
+    var canvas = document.getElementById("chart-canvas-" + kind);
+    if (!canvas || canvas.getAttribute("data-chart-bound") === "1") return;
+    canvas.setAttribute("data-chart-bound", "1");
+    canvas.addEventListener("pointerdown", function (event) {
+      var model = modelFor(kind);
+      if (!model) return;
+      var view = ensureView(kind, barCount(model));
+      state.drag = {
+        kind: kind,
+        x: event.clientX,
+        start: view.start,
+        end: view.end
+      };
+      if (canvas.setPointerCapture) {
+        try {
+          canvas.setPointerCapture(event.pointerId);
+        } catch (_error) {
+          /* pointer capture is best effort */
+        }
+      }
+    });
+    canvas.addEventListener("pointermove", function (event) {
+      var model = modelFor(kind);
+      if (!model) return;
+      var count = barCount(model);
+      var view = ensureView(kind, count);
+      if (state.drag && state.drag.kind === kind) {
+        var geo = geometry(canvas.clientWidth || 0, canvas.clientHeight || 0);
+        var span = Math.max(1, state.drag.end - state.drag.start + 1);
+        var step = geo.plotW / span;
+        var shift = Math.round((state.drag.x - event.clientX) / Math.max(1, step));
+        var start = clamp(state.drag.start + shift, 0, Math.max(0, count - span));
+        view.start = start;
+        view.end = start + span - 1;
+        view.pinned = false;
+        renderAll();
+        return;
+      }
+      var fraction = pointerFraction(canvas, event, kind);
+      var offset = Math.round(fraction * Math.max(0, view.end - view.start));
+      var index = clamp(view.start + offset, view.start, view.end);
+      var times = timesOf(model);
+      state.hoverTime = times[index];
+      state.hoverKind = kind;
+      updateHoverState();
+      renderAll();
+    });
+    function finishDrag() {
+      state.drag = null;
+    }
+    canvas.addEventListener("pointerup", finishDrag);
+    canvas.addEventListener("pointercancel", finishDrag);
+    canvas.addEventListener("pointerleave", function () {
+      state.drag = null;
+      state.hoverTime = null;
+      state.hoverKind = null;
+      updateHoverState();
+      renderAll();
+    });
+    canvas.addEventListener(
+      "wheel",
+      function (event) {
+        event.preventDefault();
+        var model = modelFor(kind);
+        if (!model) return;
+        var count = barCount(model);
+        if (count <= MIN_BARS) return;
+        var view = ensureView(kind, count);
+        var fraction = pointerFraction(canvas, event, kind);
+        var span = Math.max(1, view.end - view.start + 1);
+        var nextSpan = Math.round(
+          clamp(span * (event.deltaY > 0 ? 1.2 : 0.8333), MIN_BARS, count)
+        );
+        var anchor = view.start + fraction * (span - 1);
+        var nextStart = Math.round(
+          clamp(anchor - fraction * (nextSpan - 1), 0, Math.max(0, count - nextSpan))
+        );
+        view.start = nextStart;
+        view.end = nextStart + nextSpan - 1;
+        view.window = nextSpan;
+        view.pinned = view.end >= count - 1;
+        renderAll();
+      },
+      { passive: false }
+    );
+  }
+
+  var bound = false;
+
+  function bindControls() {
+    var studio = document.getElementById("charts-studio");
+    if (!studio) return;
+    studio.querySelectorAll("[data-chart-layout]").forEach(function (node) {
+      node.addEventListener("click", function () {
+        var value = node.getAttribute("data-chart-layout");
+        if (!value || value === state.layout) return;
+        state.layout = value;
+        state.views = {};
+        applyLayout();
+        if (value === "compare" && !state.data.xauusd) loadCharts();
+        else {
+          updateHoverState();
+          renderAll();
+        }
+      });
+    });
+    studio.querySelectorAll("[data-chart-tf]").forEach(function (node) {
+      node.addEventListener("click", function () {
+        var value = node.getAttribute("data-chart-tf");
+        if (!value || value === state.tf) return;
+        state.tf = value;
+        state.views = {};
+        markPills("[data-chart-tf]", "data-chart-tf", value);
+        loadCharts();
+      });
+    });
+    studio.querySelectorAll("[data-chart-range]").forEach(function (node) {
+      node.addEventListener("click", function () {
+        var value = node.getAttribute("data-chart-range");
+        if (!value || value === state.range) return;
+        state.range = value;
+        state.views = {};
+        markPills("[data-chart-range]", "data-chart-range", value);
+        loadCharts();
+      });
+    });
+    studio.querySelectorAll("[data-chart-style]").forEach(function (node) {
+      node.addEventListener("click", function () {
+        var value = node.getAttribute("data-chart-style");
+        if (!value || value === state.style) return;
+        state.style = value;
+        markPills("[data-chart-style]", "data-chart-style", value);
+        renderAll();
+      });
+    });
+    studio.querySelectorAll("[data-chart-ind]").forEach(function (node) {
+      node.addEventListener("click", function () {
+        var key = node.getAttribute("data-chart-ind");
+        if (!key || !(key in state.ind)) return;
+        state.ind[key] = !state.ind[key];
+        node.classList.toggle("is-active", state.ind[key]);
+        node.setAttribute("aria-pressed", state.ind[key] ? "true" : "false");
+        if (key === "overlay") loadCharts();
+        else renderAll();
+      });
+    });
+    studio.querySelectorAll("[data-chart-reset-zoom]").forEach(function (node) {
+      node.addEventListener("click", function () {
+        state.views = {};
+        updateHoverState();
+        renderAll();
+      });
+    });
+    studio.querySelectorAll("[data-chart-series]").forEach(function (node) {
+      node.addEventListener("change", function () {
+        var key = node.getAttribute("data-chart-series");
+        if (key !== "abshodeh" && key !== "herat") return;
+        var value = node.value;
+        if (!value || value === state.series[key]) return;
+        state.series[key] = value;
+        state.views = {};
+        loadCharts();
+      });
+    });
+  }
+
+  function boot() {
+    if (!bound) {
+      bound = true;
+      bindControls();
+      ["abshodeh", "herat", "compare"].forEach(bindCanvas);
+      if (window.ResizeObserver) {
+        var observer = new ResizeObserver(function () {
+          renderAll();
+        });
+        var stage = document.querySelector("#charts-studio .charts-stage");
+        if (stage) observer.observe(stage);
+      }
+      window.addEventListener("resize", function () {
+        renderAll();
+      });
+    }
+    if (!state.started) {
+      state.started = true;
+      startPolling();
+    }
+    applyLayout();
+    loadCharts();
+  }
+
+  function maybeBoot() {
+    var studio = document.getElementById("charts-studio");
+    if (!studio) return;
+    var autostart = studio.getAttribute("data-charts-autostart") === "1";
+    if (autostart || window.location.hash === "#charts" || panelVisible()) boot();
+  }
+
+  document.addEventListener("click", function (event) {
+    if (!(event.target instanceof Element)) return;
+    var tab = event.target.closest("[data-workspace-tab=\"charts\"]");
+    if (!tab) return;
+    var panel = document.getElementById("workspace-panel-charts");
+    if (panel) panel.hidden = false;
+    boot();
+  });
+
+  window.addEventListener("hashchange", maybeBoot);
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", maybeBoot);
+  } else {
+    maybeBoot();
+  }
+})();
 """
 
 
@@ -7217,6 +9244,8 @@ def render_page(
     condition_review_path: str = "/condition-review",
     home_path: str = "/",
     gold_intel_path: str = "/gold-intelligence",
+    charts_path: str = "/charts",
+    charts_data_path: str = "/charts/data.json",
 ) -> bytes:
     generated = fa_datetime(state.get("generated_at_utc"))
     window_start = fa_datetime(state.get("window_start_utc"))
@@ -7256,7 +9285,9 @@ def render_page(
         </div>
       </section>
     """
-    unified_gold_intel_html = render_unified_gold_command_center(state)
+    unified_gold_intel_html = render_unified_gold_command_center(
+        state, charts_path=charts_path
+    )
     freshness_section = f"""
       <div class="meta-time">
         <span>آخرین بروزرسانی</span>
@@ -7276,6 +9307,7 @@ def render_page(
           {table_section}
         </div>
         <div id="gold-tab-pills-fragment">{_render_workspace_gold_pills(state)}</div>
+        <div id="chart-tab-pills-fragment">{_render_workspace_chart_pills(state)}</div>
         <div id="gold-intel-fragment">{unified_gold_intel_html}</div>
         """.encode("utf-8")
 
@@ -7351,10 +9383,19 @@ def render_page(
             f"<a class='nav-btn' href='{html.escape(manual_path)}'>ثبت دستی آفر</a> "
             f"{logout_btn}</nav>"
         )
-        workspace_page = "gold-intelligence" if page == "gold_intelligence" else "home"
+        workspace_page = (
+            "charts"
+            if page == "charts"
+            else "gold-intelligence"
+            if page == "gold_intelligence"
+            else "home"
+        )
         coins_active = workspace_page == "home"
+        gold_active = workspace_page == "gold-intelligence"
+        charts_active = workspace_page == "charts"
         coins_hidden = "" if coins_active else " hidden"
-        gold_hidden = "" if workspace_page == "gold-intelligence" else " hidden"
+        gold_hidden = "" if gold_active else " hidden"
+        charts_hidden = "" if charts_active else " hidden"
         coins_tab_html = (
             f"<a class='workspace-tab{' is-active' if coins_active else ''}' role='tab'"
             f" aria-selected=\"{'true' if coins_active else 'false'}\""
@@ -7365,14 +9406,29 @@ def render_page(
             "</a>"
         )
         gold_tab_html = (
-            f"<a class='workspace-tab{' is-active' if not coins_active else ''}' role='tab'"
-            f" aria-selected=\"{'false' if coins_active else 'true'}\""
+            f"<a class='workspace-tab{' is-active' if gold_active else ''}' role='tab'"
+            f" aria-selected=\"{'true' if gold_active else 'false'}\""
             f" data-workspace-tab=\"gold-intel\" href=\"{html.escape(gold_intel_path)}\">"
             "<span class='workspace-tab-kicker'>تب ۲ · هوش طلا و بازارهای جهان</span>"
             f"<strong>{html.escape(GOLD_WORKSPACE_TITLE_FA)}</strong>"
             f"<small>{html.escape(GOLD_WORKSPACE_META_FA)}</small>"
             f"<span id='workspace-gold-pills'>{_render_workspace_gold_pills(state)}</span>"
             "</a>"
+        )
+        charts_tab_html = (
+            f"<a class='workspace-tab{' is-active' if charts_active else ''}' role='tab'"
+            f" aria-selected=\"{'true' if charts_active else 'false'}\""
+            f" data-workspace-tab=\"charts\" href=\"{html.escape(charts_path)}\">"
+            "<span class='workspace-tab-kicker'>تب ۳ · نمودار کندل‌استیک و تکنیکال</span>"
+            f"<strong>{html.escape(CHARTS_WORKSPACE_TITLE_FA)}</strong>"
+            f"<small>{html.escape(CHARTS_WORKSPACE_META_FA)}</small>"
+            f"<span id='workspace-chart-pills'>{_render_workspace_chart_pills(state)}</span>"
+            "</a>"
+        )
+        charts_studio_html = render_herat_gold_charts_studio(
+            charts_path=charts_path,
+            charts_data_path=charts_data_path,
+            autostart=charts_active,
         )
         activity_html = (
             render_group_activity_fragment(
@@ -7385,6 +9441,7 @@ def render_page(
         <nav class="workspace-tabs" role="tablist" aria-label="تب‌های اصلی داشبورد">
           {coins_tab_html}
           {gold_tab_html}
+          {charts_tab_html}
         </nav>
         <section id="workspace-panel-coins" class="workspace-panel" data-workspace-panel="coins"{coins_hidden}>
           <section class="market-pulse surface-panel" aria-labelledby="market-pulse-title">
@@ -7411,6 +9468,9 @@ def render_page(
         </section>
         <section id="workspace-panel-gold-intel" class="workspace-panel workspace-panel-wide" data-workspace-panel="gold-intel"{gold_hidden}>
           <div id="gold-intel-content">{unified_gold_intel_html}</div>
+        </section>
+        <section id="workspace-panel-charts" class="workspace-panel workspace-panel-wide" data-workspace-panel="charts"{charts_hidden}>
+          <div id="charts-content">{charts_studio_html}</div>
         </section>"""
         refresh_script = "window.setInterval(refreshEstimateView, 15000); window.setInterval(refreshActivityView, 15000);"
 
@@ -8528,6 +10588,7 @@ footer code {{
   }}
 }}
 {WORKSPACE_TABS_CSS}
+{HERAT_GOLD_CHARTS_CSS}
 {INTEL_TERMINAL_CSS}
 {ESTIMATOR_DASHBOARD_POLISH_CSS}
 </style>
@@ -8582,6 +10643,10 @@ async function refreshEstimateView() {{
     if (newGoldPills && document.getElementById("workspace-gold-pills")) {{
       document.getElementById("workspace-gold-pills").innerHTML = newGoldPills.innerHTML;
     }}
+    const newChartPills = doc.getElementById("chart-tab-pills-fragment");
+    if (newChartPills && document.getElementById("workspace-chart-pills")) {{
+      document.getElementById("workspace-chart-pills").innerHTML = newChartPills.innerHTML;
+    }}
     if (newGoldIntel && document.getElementById("gold-intel-content")) {{
       document.getElementById("gold-intel-content").innerHTML = newGoldIntel.innerHTML;
       applyIntelUiState();
@@ -8595,6 +10660,7 @@ async function refreshActivityView() {{
   }} catch (_) {{}}
 }}
 {GOLD_COMMAND_CENTER_JS}
+{HERAT_GOLD_CHARTS_JS}
 {refresh_script}
 document.getElementById("parse-offer-text")?.addEventListener("click", async () => {{
   const raw = document.getElementById("raw-offer-text");
@@ -9693,6 +11759,8 @@ def handler_factory(
     ml_shadow_data_path = shadow_path + "/ml-residual/data.json"
     group_live_control_path = normalized + "/group-live-control"
     gold_intel_path = ("" if normalized == "/" else normalized) + "/gold-intelligence"
+    charts_path = ("" if normalized == "/" else normalized) + "/charts"
+    charts_data_path = charts_path + "/data.json"
     parse_offer_path = manual_path + "/parse-text"
     session_store = SessionStore(RUNTIME_ROOT / "web_sessions.sqlite3")
     condition_review_service = ConditionReviewService(
@@ -9864,6 +11932,8 @@ def handler_factory(
                     condition_review_path=condition_review_path,
                     home_path=normalized,
                     gold_intel_path=gold_intel_path,
+                    charts_path=charts_path,
+                    charts_data_path=charts_data_path,
                 )
                 self._headers(HTTPStatus.OK, "text/html; charset=utf-8", len(body))
                 self.wfile.write(body)
@@ -9887,8 +11957,53 @@ def handler_factory(
                     condition_review_path=condition_review_path,
                     home_path=normalized,
                     gold_intel_path=gold_intel_path,
+                    charts_path=charts_path,
+                    charts_data_path=charts_data_path,
                 )
                 self._headers(HTTPStatus.OK, "text/html; charset=utf-8", len(body))
+                self.wfile.write(body)
+                return
+            if path == charts_path:
+                body = render_page(
+                    state,
+                    manual_path=manual_path,
+                    analytics_path=analytics_path,
+                    logout_path=logout_path,
+                    user_session=user_session,
+                    estimate_path=estimate_path,
+                    activity_path=activity_path,
+                    write_enabled=write_token is not None,
+                    page="charts",
+                    market_db=market_db,
+                    conversation_db=conversation_db,
+                    group_live_control_path=group_live_control_path,
+                    group_live_control=group_live_control.get(),
+                    shadow_path=shadow_path,
+                    condition_review_path=condition_review_path,
+                    home_path=normalized,
+                    gold_intel_path=gold_intel_path,
+                    charts_path=charts_path,
+                    charts_data_path=charts_data_path,
+                )
+                self._headers(HTTPStatus.OK, "text/html; charset=utf-8", len(body))
+                self.wfile.write(body)
+                return
+            if path == charts_data_path:
+                query = parse_qs(urlsplit(self.path).query)
+                try:
+                    payload = build_charts_data_document(
+                        query,
+                        gold_intel=state.get("private_gold_intelligence"),
+                    )
+                    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                    status = HTTPStatus.OK
+                except (OSError, sqlite3.Error, ValueError):
+                    body = json.dumps(
+                        {"error": "دادهٔ نمودار در دسترس نیست."},
+                        ensure_ascii=False,
+                    ).encode("utf-8")
+                    status = HTTPStatus.SERVICE_UNAVAILABLE
+                self._headers(status, "application/json; charset=utf-8", len(body))
                 self.wfile.write(body)
                 return
             if path == condition_review_path:
