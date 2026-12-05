@@ -1673,6 +1673,22 @@ class DashboardChartsTabRenderingTests(_ChartsDashboardCase):
         self.assertNotIn('id="private-gold-research"', page)
         self.assertIn("پیش‌بینی قیمت آب‌شده · کاغذ فردا", page)
 
+    def test_unprefixed_tab_links_redirect_to_the_private_prefix(self) -> None:
+        for short, full in (
+            ("/gold-intelligence", "/estimate/gold-intelligence"),
+            ("/charts", "/estimate/charts"),
+        ):
+            handler = self.handler()
+            handler._redirect = mock.Mock()
+            handler.path = short
+            handler.do_GET()
+            handler._redirect.assert_called_once_with(full)
+        anonymous = self.handler(token=None)
+        anonymous._redirect = mock.Mock()
+        anonymous.path = "/gold-intelligence"
+        anonymous.do_GET()
+        anonymous._redirect.assert_called_once_with("/estimate/login")
+
     def test_three_workspace_tabs_exist_and_home_keeps_the_chart_panel_hidden(self) -> None:
         page = self.live_server.render_page(
             self.state,

@@ -12003,6 +12003,11 @@ def handler_factory(
                 self._headers(HTTPStatus.OK, "application/json; charset=utf-8", len(body))
                 self.wfile.write(body)
                 return
+            if normalized != "/" and path in ("/gold-intelligence", "/charts"):
+                # Short tab links without the private dashboard prefix (already
+                # authenticated above) land on the real prefixed tab.
+                self._redirect(normalized + path)
+                return
             body = b"Not found"
             self._headers(HTTPStatus.NOT_FOUND, "text/plain; charset=utf-8", len(body))
             self.wfile.write(body)
