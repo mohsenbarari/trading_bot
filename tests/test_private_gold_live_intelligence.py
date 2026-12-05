@@ -1131,7 +1131,7 @@ def _primary_snapshot_document(now: datetime, *, version: int = 7) -> dict:
     return EstimatorSnapshotV2.model_validate(payload).model_dump(mode="json")
 
 
-PANEL_MARKER = b'<section class="surface-panel gold-intel-panel"'
+PANEL_MARKER = b'<section id="melted-gold-center"'
 
 
 SUBMARKET_LABELS: tuple[tuple[str, str], ...] = (
@@ -1276,29 +1276,29 @@ class DashboardIntelligencePanelTests(unittest.TestCase):
         self.assertEqual(intelligence["schema_version"], LIVE_INTELLIGENCE_SCHEMA)
 
         panel = self.live_server.render_private_gold_intelligence_panel(intelligence)
-        self.assertIn("هوش بازار آب‌شده و رادار پالس کانال خصوصی", panel)
+        self.assertIn("پیش‌بینی قیمت آب‌شده · کاغذ فردا", panel)
         self.assertIn("زنده", panel)
         self.assertIn("پالس خرید فعال در کانال", panel)
-        self.assertIn("ارزش منصفانه آب‌شده (مدل V2)", panel)
-        self.assertIn("نرخ برابری جهانی-هرات", panel)
-        self.assertIn("شاخص پالس تطبیقی (۲ روزه / ۷ روزه)", panel)
-        self.assertIn("شاخص چرخش کد و جهش خاموش", panel)
-        for label in ("۱۵ دقیقه", "۲ ساعت", "روزانه (۲۴ ساعت)", "هفتگی (۷ روز)"):
+        self.assertIn("قیمت الان", panel)
+        self.assertIn("قیمت برابری جهانی (اونس × دلار هرات)", panel)
+        self.assertIn("قدرت پالس کوتاه‌مدت / میان‌مدت", panel)
+        self.assertIn("تغییر الگوی علامت‌دهی", panel)
+        for label in ("۱۵ دقیقهٔ آینده", "۲ ساعت آینده", "۲۴ ساعت آینده", "۷ روز آینده"):
             self.assertIn(label, panel)
         self.assertIn("صعودی", panel)
         self.assertIn("نزولی", panel)
         self.assertIn("آزمایشی", panel)
-        self.assertIn("نرخ منصفانه و باند محافظ زیربازارها", panel)
+        self.assertIn("زیربازارها", panel)
         for _, label in SUBMARKET_LABELS:
             self.assertIn(label, panel)
-        self.assertIn("۵۰,۲۳۴,۷۱۰", panel)
+        self.assertIn("۵۰,۲۳۵,۰۰۰", panel)
         self.assertIn("±", panel)
 
         page = self.live_server.render_page(projected, estimate_fragment=False)
         self.assertIn(PANEL_MARKER, page)
         fragment = self.live_server.render_page(projected, estimate_fragment=True)
         self.assertIn(PANEL_MARKER, fragment)
-        self.assertIn("هوش بازار آب‌شده".encode("utf-8"), fragment)
+        self.assertIn("قیمت الان".encode("utf-8"), fragment)
 
     def test_stale_sidecar_is_shown_with_a_delay_badge(self) -> None:
         self._write_sidecar(
@@ -1308,7 +1308,7 @@ class DashboardIntelligencePanelTests(unittest.TestCase):
         panel = self.live_server.render_private_gold_intelligence_panel(
             projected["private_gold_intelligence"]
         )
-        self.assertIn("تأخیر کندل", panel)
+        self.assertIn("تأخیر در دادهٔ کانال", panel)
 
     def test_malicious_strings_are_escaped(self) -> None:
         payload = "<script>alert('xss')</script>"
