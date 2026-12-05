@@ -4,6 +4,7 @@ app_logs.txt
 check-dns
 /repomix-output.xml
 docs/*
+!docs/private-gold-research-plan.txt
 !docs/refactor/
 docs/refactor/*
 !docs/refactor/two-server/

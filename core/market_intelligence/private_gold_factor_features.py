@@ -137,6 +137,16 @@ CALENDAR_JALALI_FEATURES: tuple[str, ...] = (
     "gregorian_day_of_month",
 )
 
+# Monotonic calendar-timestamp features.  They are only meaningful once the
+# archive spans at least one full solar year; on shorter coverage a tree can
+# memorise the timestamp instead of learning a repeatable factor.  Research
+# drivers drop these names when coverage is short, in fit *and* serve alike.
+DAY_OF_YEAR_FEATURES: tuple[str, ...] = (
+    "jalali_day_of_year",
+    "jalali_doy_sin",
+    "jalali_doy_cos",
+)
+
 INTRADAY_TIME_FEATURES: tuple[str, ...] = (
     "tehran_hour_float",
     "tehran_tod_sin1",
@@ -2767,30 +2777,14 @@ class _CausalBarBuilder:
         price_by_epoch = dict(zip(bar_epochs, bar_prices))
         forward_basis: dict[str, tuple[float, ...]] = {}
         forward_price: dict[str, tuple[float, ...]] = {}
-        total_bars = len(bar_epochs)
         for horizon_name, horizon_seconds, tolerance in FORWARD_HORIZONS:
+            positions = forward_target_positions(
+                bar_epochs, horizon_seconds, tolerance
+            )
             basis_changes: list[float] = []
             price_returns: list[float] = []
-            pointer = 0
-            for position in range(total_bars):
-                epoch = bar_epochs[position]
+            for position, best in enumerate(positions):
                 price = bar_prices[position]
-                target = epoch + horizon_seconds
-                low = target - tolerance
-                while pointer < total_bars and bar_epochs[pointer] < low:
-                    pointer += 1
-                best = -1
-                best_delta = 0
-                scan = pointer
-                high = target + tolerance
-                while scan < total_bars and bar_epochs[scan] <= high:
-                    delta = bar_epochs[scan] - target
-                    if delta < 0:
-                        delta = -delta
-                    if best < 0 or delta < best_delta:
-                        best = scan
-                        best_delta = delta
-                    scan += 1
                 if best < 0 or price <= 0.0:
                     basis_changes.append(float("nan"))
                     price_returns.append(float("nan"))
@@ -2832,6 +2826,42 @@ def _xau_weekend_closed(utc_weekday: int, utc_hour: float) -> bool:
     if utc_weekday == 6:
         return utc_hour < 22.0
     return False
+
+
+def forward_target_positions(
+    bar_epochs: Sequence[int],
+    horizon_seconds: int,
+    tolerance_seconds: int,
+) -> tuple[int, ...]:
+    """Position of the nearest *active* bar to ``origin + horizon``, per origin.
+
+    ``-1`` means no bar fell inside the ``+-tolerance_seconds`` window.  The
+    returned position is the bar that actually supplies the label. The
+    caller can certify that selection once ``origin + horizon + tolerance``
+    is closed. On a tie the earlier bar wins.
+    """
+
+    epochs = [int(value) for value in bar_epochs]
+    total = len(epochs)
+    horizon = int(horizon_seconds)
+    tolerance = int(tolerance_seconds)
+    positions: list[int] = []
+    right = 0
+    left = -1
+    for origin in epochs:
+        target = origin + horizon
+        while right < total and epochs[right] < target:
+            if right == 0 or epochs[right] != epochs[right - 1]:
+                left = right
+            right += 1
+        best = -1
+        if right < total and epochs[right] - target <= tolerance:
+            best = right
+        if left >= 0 and target - epochs[left] <= tolerance:
+            if best < 0 or target - epochs[left] <= epochs[right] - target:
+                best = left
+        positions.append(best)
+    return tuple(positions)
 
 
 def nearest_forward_index(

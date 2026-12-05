@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""Replay, train and infer the private-gold research lanes.
+
+This offline command consumes local JSONL exports or a deterministic fixture
+and writes a versioned report, a forecast audit log and a frozen artifact.
+
+Examples
+--------
+Fit both parents and the blend from local exports::
+
+    APP_ENV_FILE=config/unit-test.env.example PYTHONDONTWRITEBYTECODE=1 \\
+    python scripts/private_gold_research.py fit \\
+        --offers market_offers.jsonl --quotes external_quotes.jsonl \\
+        --news news_releases.jsonl --output-dir research-out
+
+Score the last closed origin from the frozen artifact::
+
+    python scripts/private_gold_research.py infer \\
+        --artifact research-out/private-gold-research-artifact-v1.json \\
+        --offers market_offers.jsonl --quotes external_quotes.jsonl \\
+        --news news_releases.jsonl --output research-out/infer.json
+
+Run the whole path on controlled data with no input files::
+
+    python scripts/private_gold_research.py fit --synthetic --output-dir research-out
+"""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import sys
+import time
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from core.market_intelligence.private_gold_research_core import (  # noqa: E402
+    RESEARCH_HORIZONS,
+)
+from core.market_intelligence.private_gold_research_fixtures import (  # noqa: E402
+    synthetic_replay,
+)
+from core.market_intelligence.private_gold_research_inputs import (  # noqa: E402
+    MarketReplay,
+    ResearchInputError,
+    load_market_replay,
+    load_news_releases,
+)
+from core.market_intelligence.private_gold_research_pipeline import (  # noqa: E402
+    ResearchConfig,
+    build_artifact,
+    infer_last_closed_origin,
+    load_artifact,
+    run_research,
+    write_artifact,
+    write_json,
+    write_oof,
+    write_report,
+)
+
+LIVE_MODEL_ROOTS: tuple[Path, ...] = (Path("/srv/trading-bot/market-data/models"),)
+LIVE_PATH_MARKER = "live"
+DEFAULT_HORIZONS = tuple(spec.name for spec in RESEARCH_HORIZONS)
+
+
+class OutputPathRejected(RuntimeError):
+    """Raised when a requested research path is not isolated."""
+
+
+def guard_output_path(path: Path) -> Path:
+    """Refuse any destination that could collide with live estimator state."""
+
+    resolved = Path(path).expanduser().resolve()
+    if any(LIVE_PATH_MARKER in part.lower() for part in resolved.parts):
+        raise OutputPathRejected("refusing an output path containing 'live'")
+    for root in LIVE_MODEL_ROOTS:
+        if resolved == root or root in resolved.parents:
+            raise OutputPathRejected("refusing the live estimator model tree")
+    if resolved.exists() and not resolved.is_dir():
+        raise OutputPathRejected("output directory path is a file")
+    return resolved
+
+
+def _parse_cutoff(value: str | None) -> int | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise SystemExit(f"not an ISO-8601 cutoff: {value!r}") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise SystemExit("cutoff requires an explicit timezone")
+    return int(parsed.astimezone(timezone.utc).timestamp())
+
+
+def _load_inputs(args: argparse.Namespace) -> tuple[MarketReplay, list, dict]:
+    if args.synthetic:
+        replay, releases = synthetic_replay(
+            bars=int(args.synthetic_bars), seed=int(args.synthetic_seed)
+        )
+        provenance = {"file": "synthetic_news_feed", "records": len(releases)}
+        return replay, releases, provenance
+    if args.offers is None or args.quotes is None:
+        raise SystemExit("--offers and --quotes are required without --synthetic")
+    replay = load_market_replay(
+        Path(args.offers),
+        Path(args.quotes),
+        cutoff_epoch=_parse_cutoff(args.cutoff),
+        gram_note_policy=args.gram_note_policy,
+    )
+    news_path = Path(args.news) if args.news is not None else None
+    try:
+        releases, provenance = load_news_releases(news_path)
+    except (ResearchInputError, OSError) as exc:
+        releases = []
+        provenance = {
+            "file": news_path.name if news_path is not None else None,
+            "records": 0,
+            "status": "NEWS_INPUT_REJECTED",
+            "reason": str(exc) if isinstance(exc, ResearchInputError) else type(exc).__name__,
+        }
+    return replay, releases, provenance
+
+
+def _config_from_args(args: argparse.Namespace) -> ResearchConfig:
+    return ResearchConfig(
+        horizons=tuple(args.horizons or DEFAULT_HORIZONS),
+        n_estimators=int(args.n_estimators),
+        folds=int(args.folds),
+        min_fit_rows=int(args.min_fit_rows),
+        min_eval_rows=int(args.min_eval_rows),
+        interval_level=float(args.interval_level),
+        evidence_permutations=int(args.evidence_permutations),
+        run_evidence=not bool(args.no_evidence),
+        news_min_fit_rows=int(args.news_min_fit_rows),
+    )
+
+
+def _summary(report: dict) -> dict:
+    lanes = report.get("lanes", {})
+    return {
+        "schema_version": report.get("schema_version"),
+        "real_world_acceptance": report.get("real_world_acceptance"),
+        "safety": report.get("safety", {}).get("note"),
+        "lanes": {
+            lane: {
+                "status": lanes.get(lane, {}).get("status"),
+                "horizons": {
+                    name: block.get("latest", {}).get("status")
+                    if lane == "combined"
+                    else block.get("status")
+                    for name, block in lanes.get(lane, {})
+                    .get("horizons", {})
+                    .items()
+                },
+            }
+            for lane in ("market", "news", "combined")
+        },
+    }
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="private_gold_research.py",
+        description=(
+            "Research-only replay/train/infer for private melted-gold Toman-per-"
+            "mesghal forecasts. No live write, no promotion, no network."
+        ),
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    for name, help_text in (
+        ("fit", "replay, train both parents and the blend, write report+artifact"),
+        ("infer", "score the last closed origin from a frozen artifact"),
+    ):
+        sub = subparsers.add_parser(name, help=help_text)
+        sub.add_argument("--offers", help="normalized market offer JSONL export")
+        sub.add_argument("--quotes", help="external quote JSONL export")
+        sub.add_argument("--news", help="point-in-time news release JSONL export")
+        sub.add_argument(
+            "--cutoff",
+            help="ISO-8601 instant; only facts available by then are replayed",
+        )
+        sub.add_argument(
+            "--gram-note-policy",
+            default="DISABLED",
+            choices=("DISABLED", "PROVEN"),
+            help="gram-note field policy applied identically in fit and serve",
+        )
+        sub.add_argument(
+            "--horizons",
+            nargs="+",
+            default=list(DEFAULT_HORIZONS),
+            help="subset of 15m 2h 24h 7d",
+        )
+        sub.add_argument("--n-estimators", type=int, default=90)
+        sub.add_argument("--folds", type=int, default=3)
+        sub.add_argument("--min-fit-rows", type=int, default=60)
+        sub.add_argument("--min-eval-rows", type=int, default=8)
+        sub.add_argument("--news-min-fit-rows", type=int, default=60)
+        sub.add_argument("--interval-level", type=float, default=0.8)
+        sub.add_argument("--evidence-permutations", type=int, default=3)
+        sub.add_argument("--no-evidence", action="store_true")
+        sub.add_argument(
+            "--synthetic",
+            action="store_true",
+            help="use the deterministic controlled fixture instead of files",
+        )
+        sub.add_argument("--synthetic-bars", type=int, default=1_800)
+        sub.add_argument("--synthetic-seed", type=int, default=20_260_805)
+        if name == "fit":
+            sub.add_argument("--output-dir", required=True)
+            sub.add_argument(
+                "--controlled-inputs", action="store_true",
+                help="mark supplied JSONL files as controlled or simulated evaluation data",
+            )
+        else:
+            sub.add_argument("--artifact", required=True)
+            sub.add_argument("--output", help="optional JSON output path")
+        sub.add_argument("--quiet", action="store_true")
+    return parser
+
+
+def _run_fit(args: argparse.Namespace) -> int:
+    output_dir = guard_output_path(Path(args.output_dir))
+    config = _config_from_args(args)
+    replay, releases, news_provenance = _load_inputs(args)
+    started = time.time()
+    run = run_research(
+        replay,
+        releases,
+        config=config,
+        news_provenance=news_provenance,
+        synthetic=bool(args.synthetic or args.controlled_inputs),
+    )
+    artifact = build_artifact(run, config=config)
+    report_path = write_report(run.report, output_dir)
+    artifact_path = write_artifact(artifact, output_dir)
+    oof_path = write_oof(run, output_dir)
+    summary = _summary(run.report)
+    summary["outputs"] = {
+        "report": report_path.name,
+        "artifact": artifact_path.name,
+        "held_out_forecasts": oof_path.name,
+    }
+    summary["timing"] = {
+        "seconds": float(time.time() - started),
+        "report_seconds": run.report.get("timing", {}).get("seconds"),
+    }
+    if not args.quiet:
+        print(json.dumps(summary, indent=2, sort_keys=True))
+    return 0
+
+
+def _run_infer(args: argparse.Namespace) -> int:
+    artifact_path = Path(args.artifact)
+    artifact = load_artifact(artifact_path)
+    replay, releases, news_provenance = _load_inputs(args)
+    report = infer_last_closed_origin(
+        artifact, replay, releases, news_provenance=news_provenance
+    )
+    if args.output:
+        output_path = Path(args.output).expanduser().resolve()
+        guard_output_path(output_path.parent)
+        if LIVE_PATH_MARKER in output_path.name.lower():
+            raise OutputPathRejected("refusing an output filename containing 'live'")
+        write_json(report, output_path)
+        report["output"] = output_path.name
+    if not args.quiet:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "fit":
+            return _run_fit(args)
+        return _run_infer(args)
+    except (OSError, OutputPathRejected, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

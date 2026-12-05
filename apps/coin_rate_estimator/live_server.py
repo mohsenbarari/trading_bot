@@ -116,6 +116,12 @@ from core.market_intelligence.private_gold_live_intelligence import (  # noqa: E
     SIDECAR_FILENAME as PRIVATE_GOLD_INTELLIGENCE_SIDECAR_FILENAME,
     SUBMARKET_LABELS_FA as PRIVATE_GOLD_SUBMARKET_LABELS_FA,
 )
+from core.market_intelligence.private_gold_research_display import (  # noqa: E402
+    HORIZONS as RESEARCH_HORIZON_LABELS,
+    LANES as RESEARCH_LANES,
+    REPORT_FILENAME as PRIVATE_GOLD_RESEARCH_REPORT_FILENAME,
+    load_research_display,
+)
 from core.market_intelligence.herat_gold_chart_engine import (  # noqa: E402
     ABSHODEH_PAPER_TOMORROW as CHART_ABSHODEH_DEFAULT_SERIES,
     CHART_SERIES_SPECS as CHART_SERIES_SPECS,
@@ -1425,12 +1431,15 @@ class StateStore:
     def get(self) -> dict[str, Any]:
         with self._lock:
             current = json.loads(json.dumps(self._state, ensure_ascii=False))
-        if self._primary_snapshot_path is None:
-            return current
-        return overlay_primary_snapshot_rates(
-            current,
-            snapshot_path=self._primary_snapshot_path,
-        )
+        if self._primary_snapshot_path is not None:
+            current = overlay_primary_snapshot_rates(
+                current,
+                snapshot_path=self._primary_snapshot_path,
+            )
+        research = load_research_display(RUNTIME_ROOT / PRIVATE_GOLD_RESEARCH_REPORT_FILENAME)
+        if research is not None:
+            current["private_gold_research"] = research
+        return current
 
 
 class GroupLiveInputControl:
@@ -5526,6 +5535,93 @@ def render_herat_gold_charts_studio(
     """
 
 
+_RESEARCH_STATUS_FA = {
+    "NO_NEWS_SUPPLIED": "آرشیو خبری در دسترس نیست",
+    "NEWS_MODEL_NOT_VALIDATED": "شواهد آزمون ناکافی",
+    "NEWS_EVIDENCE_UNAVAILABLE": "شواهد خبری اخیر ناکافی",
+    "NEWS_INSUFFICIENT_HISTORY": "سابقهٔ خبری ناکافی",
+    "NEWS_INPUT_REJECTED": "ورودی خبری نامعتبر",
+    "INSUFFICIENT_COVERAGE": "پوشش آزمون ناکافی",
+    "ABSTAIN_INSUFFICIENT_PAIRED_SUPPORT": "شواهد مشترک بازار و خبر ناکافی",
+}
+
+
+def _render_research_price_cell(prediction: dict[str, Any]) -> str:
+    status = prediction.get("status")
+    price = prediction.get("price_toman")
+    if price is None:
+        message = _RESEARCH_STATUS_FA.get(status, "دادهٔ کافی در دسترس نیست")
+        return f"<td><span class='missing'>{message}</span></td>"
+    note = (
+        "جایگزین بازار" if status == "MARKET_FALLBACK"
+        else "مبنای قیمت ثابت" if prediction.get("persistence")
+        else "خروجی مدل"
+    )
+    return f"<td><strong>{fa_number(price)}</strong><small>{note}</small></td>"
+
+
+def render_private_gold_research_panel(value: object) -> str:
+    """Render the dated retrospective results from the checked local report."""
+
+    report = _gold_intel_mapping(value)
+    if not report:
+        return ""
+    horizons = _gold_intel_mapping(report.get("horizons"))
+    predictions: list[str] = []
+    evaluation: list[str] = []
+    for horizon, label in RESEARCH_HORIZON_LABELS.items():
+        block = _gold_intel_mapping(horizons.get(horizon))
+        lanes = _gold_intel_mapping(block.get("lanes"))
+        cells = "".join(
+            _render_research_price_cell(_gold_intel_mapping(lanes.get(lane)))
+            for lane in RESEARCH_LANES
+        )
+        predictions.append(f"<tr><th scope='row'>{label}</th>{cells}</tr>")
+        factors = block.get("factors") or []
+        if factors:
+            factor_items = "".join(
+                "<li>"
+                f"{html.escape(factor['label'])} "
+                f"<b dir='ltr'>{_gold_intel_signed(factor['gain_bps'], decimals=3)}</b> "
+                f"<small>{'مثبت در آزمون' if factor['positive_on_holdout'] else 'شواهد ناکافی'}</small>"
+                "</li>"
+                for factor in factors[:3]
+            )
+            factor_html = f"<ul>{factor_items}</ul>"
+        else:
+            factor_html = "<p class='missing'>پوشش آزمون برای رتبه‌بندی عوامل کافی نیست.</p>"
+        evaluation.append(
+            "<article class='gold-intel-card research-factor-card'>"
+            f"<h4>{label}</h4>"
+            f"<small>خطای مدل {fa_number(block.get('model_mae_toman'))} تومان</small>"
+            f"<small>خطای قیمت ثابت {fa_number(block.get('baseline_mae_toman'))} تومان</small>"
+            f"<small>{fa_number(block.get('nonoverlapping_windows'))} پنجرهٔ بدون هم‌پوشانی</small>"
+            f"{factor_html}</article>"
+        )
+    return f"""
+      <section id="private-gold-research" class="surface-panel gold-intel-panel"
+               aria-labelledby="private-gold-research-title">
+        <div class="section-head">
+          <div>
+            <h2 id="private-gold-research-title">پیش‌بینی سه‌مسیرهٔ آب‌شده</h2>
+            <small>مبدأ آخرین بازپخش {fa_datetime(report.get('as_of_utc'))}</small>
+          </div>
+          <span class="badge">بازپخش پژوهشی</span>
+        </div>
+        <div class="table-wrap">
+          <table class="research-forecast-table" aria-label="قیمت پیش‌بینی‌شده به تومان بر مثقال ۷۵۰">
+            <thead><tr><th scope="col">افق</th><th scope="col">بازار</th>
+              <th scope="col">خبر و تحلیل</th><th scope="col">ترکیب</th></tr></thead>
+            <tbody>{''.join(predictions)}</tbody>
+          </table>
+        </div>
+        <h3>عوامل بازار در آزمون زمانی</h3>
+        <p class="research-help">خطا به تومان بر مثقال و سهم هر عامل در کاهش خطا به واحد پایه</p>
+        <div class="gold-intel-grid">{''.join(evaluation)}</div>
+      </section>
+    """
+
+
 def render_unified_gold_command_center(
     state: dict[str, Any], *, charts_path: str = "/charts"
 ) -> str:
@@ -5534,13 +5630,14 @@ def render_unified_gold_command_center(
     gold_intel = state.get("private_gold_intelligence")
     macro_intel = state.get("macro_event_intelligence")
     gold_html = render_private_gold_intelligence_panel(gold_intel)
+    research_html = render_private_gold_research_panel(state.get("private_gold_research"))
     markets_html = render_global_markets_panel(macro_intel)
     macro_html = render_macro_event_intelligence_panel(macro_intel)
-    if not (gold_html or markets_html or macro_html):
+    if not (gold_html or research_html or markets_html or macro_html):
         return ""
     forecast_zone = (
-        '<div class="intel-zone" data-intel-zone="forecast">' + gold_html + "</div>"
-        if gold_html
+        '<div class="intel-zone" data-intel-zone="forecast">' + research_html + gold_html + "</div>"
+        if research_html or gold_html
         else ""
     )
     markets_zone = (
@@ -10116,6 +10213,29 @@ footer code {{
   font-size: 11px;
   color: var(--text-sub);
   line-height: 1.6;
+}}
+.research-forecast-table td small {{
+  display: block;
+  margin-top: 3px;
+  color: var(--text-sub);
+}}
+.research-factor-card h4, .research-factor-card p {{
+  margin: 0;
+}}
+.research-factor-card ul {{
+  display: grid;
+  gap: 5px;
+  padding-inline-start: 18px;
+  margin: 4px 0 0;
+  font-size: 12px;
+}}
+.research-factor-card b {{
+  white-space: nowrap;
+}}
+.research-help {{
+  color: var(--text-sub);
+  font-size: 12px;
+  margin: 0 0 10px;
 }}
 .gold-horizon-grid {{
   display: grid;
