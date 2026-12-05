@@ -23,6 +23,12 @@ Score the last closed origin from the frozen artifact::
 Run the whole path on controlled data with no input files::
 
     python scripts/private_gold_research.py fit --synthetic --output-dir research-out
+
+Measure factors of the change in the melted-gold premium::
+
+    python scripts/private_gold_research.py bubble \
+        --offers market_offers.jsonl --quotes external_quotes.jsonl \
+        --output-dir research-out
 """
 
 from __future__ import annotations
@@ -224,7 +230,50 @@ def _build_parser() -> argparse.ArgumentParser:
             sub.add_argument("--artifact", required=True)
             sub.add_argument("--output", help="optional JSON output path")
         sub.add_argument("--quiet", action="store_true")
+    bubble = subparsers.add_parser("bubble", help="evaluate factors of changes in the market premium")
+    bubble.add_argument("--offers", required=True, help="normalized market offer JSONL export")
+    bubble.add_argument("--quotes", required=True, help="external quote JSONL export")
+    bubble.add_argument("--cutoff", help="timezone-aware ISO-8601 replay cutoff")
+    bubble.add_argument("--horizons", nargs="+", default=list(DEFAULT_HORIZONS))
+    bubble.add_argument("--output-dir", required=True)
+    bubble.add_argument("--controlled-inputs", action="store_true")
+    bubble.add_argument("--quiet", action="store_true")
     return parser
+
+
+def _run_bubble(args: argparse.Namespace) -> int:
+    from core.market_intelligence.private_gold_bubble_research import (
+        BUBBLE_REPORT_FILENAME,
+        run_bubble_study,
+    )
+
+    directory = guard_output_path(Path(args.output_dir))
+    replay = load_market_replay(
+        Path(args.offers), Path(args.quotes), cutoff_epoch=_parse_cutoff(args.cutoff)
+    )
+    report = run_bubble_study(replay, horizons=args.horizons, controlled=args.controlled_inputs)
+    path = write_json(report, directory / BUBBLE_REPORT_FILENAME)
+    if not args.quiet:
+        print(json.dumps({
+            "report": path.name,
+            "coverage": report["coverage"],
+            "horizons": {
+                name: {
+                    "status": block["status"],
+                    "holdout_rows": block["holdout_rows"],
+                    "primary_supported_factors": [
+                        factor for factor in block["ranking"]
+                        if block["families"][factor]["grade"] == "SUPPORTED"
+                    ],
+                    "robust_factors": [
+                        factor for factor in block["ranking"]
+                        if block["families"][factor]["robust_to_stricter_freshness"]
+                    ],
+                }
+                for name, block in report["horizons"].items()
+            },
+        }, ensure_ascii=False))
+    return 0
 
 
 def _run_fit(args: argparse.Namespace) -> int:
@@ -283,6 +332,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "fit":
             return _run_fit(args)
+        if args.command == "bubble":
+            return _run_bubble(args)
         return _run_infer(args)
     except (OSError, OutputPathRejected, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)

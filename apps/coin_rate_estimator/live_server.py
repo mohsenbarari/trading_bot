@@ -121,7 +121,9 @@ from core.market_intelligence.melted_gold_dashboard_view import (  # noqa: E402
     render_melted_gold_forecast_center,
 )
 from core.market_intelligence.private_gold_research_display import (  # noqa: E402
+    BUBBLE_REPORT_FILENAME as PRIVATE_GOLD_BUBBLE_REPORT_FILENAME,
     REPORT_FILENAME as PRIVATE_GOLD_RESEARCH_REPORT_FILENAME,
+    load_bubble_display,
     load_research_display,
 )
 from core.market_intelligence.herat_gold_chart_engine import (  # noqa: E402
@@ -1441,6 +1443,9 @@ class StateStore:
         research = load_research_display(RUNTIME_ROOT / PRIVATE_GOLD_RESEARCH_REPORT_FILENAME)
         if research is not None:
             current["private_gold_research"] = research
+        bubble = load_bubble_display(RUNTIME_ROOT / PRIVATE_GOLD_BUBBLE_REPORT_FILENAME)
+        if bubble is not None:
+            current["private_gold_bubble_research"] = bubble
         return current
 
 
@@ -5266,6 +5271,7 @@ def render_unified_gold_command_center(
         gold_intel,
         state.get("private_gold_research"),
         charts_path=charts_path,
+        bubble_research=state.get("private_gold_bubble_research"),
     )
     markets_html = render_global_markets_panel(macro_intel)
     macro_html = render_macro_event_intelligence_panel(macro_intel)

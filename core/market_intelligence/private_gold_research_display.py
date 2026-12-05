@@ -11,6 +11,8 @@ from typing import Any
 
 REPORT_FILENAME = "private-gold-research-report-v1.json"
 REPORT_SCHEMA = "private-gold-research-report-v1"
+BUBBLE_REPORT_FILENAME = "private-gold-bubble-research-v1.json"
+BUBBLE_REPORT_SCHEMA = "private-gold-bubble-research-v1"
 MAX_REPORT_BYTES = 1_048_576
 HORIZONS = {"15m": "۱۵ دقیقه", "2h": "۲ ساعت", "24h": "۲۴ ساعت", "7d": "۷ روز"}
 LANES = ("market", "news", "combined")
@@ -37,6 +39,17 @@ FAMILY_LABELS = {
     "ADAPTIVE_ROTATING_MOTIF_SCORES": "الگوهای معاملاتی کانال",
     "MULTI_SCALE_HORIZON_STATE": "رفتار قیمت در چند افق",
 }
+BUBBLE_FAMILY_LABELS = {
+    "BUBBLE_REVERSION": "سطح حباب و بازگشت آن",
+    "HERAT_DYNAMICS": "حرکت دلار هرات",
+    "XAU_DYNAMICS": "حرکت اونس جهانی",
+    "TETHER_PAXG": "تتر و فاصلهٔ پکس‌گلد",
+    "ORDER_FLOW": "جریان سفارش‌ها",
+    "SETTLEMENT": "نوع و تسویهٔ پیشنهادها",
+    "LOCAL_CROSS_MARKET": "مظنهٔ اتحادیه و حباب سکه",
+    "CHANNEL_PATTERNS": "الگوهای معاملاتی کانال",
+    "CALENDAR_SESSION": "تقویم و ساعت معامله",
+}
 
 
 def _object(value: object) -> dict[str, Any]:
@@ -51,18 +64,21 @@ def _number(value: object, *, lower: float, upper: float) -> float | None:
     return float(value)
 
 
-def load_research_display(path: Path) -> dict[str, Any] | None:
-    """Read the real-data report without exposing its provenance or raw rows."""
-
+def _read_report(path: Path) -> dict[str, Any]:
     try:
         with Path(path).open("rb") as handle:
             data = handle.read(MAX_REPORT_BYTES + 1)
         if len(data) > MAX_REPORT_BYTES:
-            return None
-        report = _object(json.loads(data))
+            return {}
+        return _object(json.loads(data))
     except (OSError, ValueError, RecursionError):
-        return None
+        return {}
 
+
+def load_research_display(path: Path) -> dict[str, Any] | None:
+    """Read the real-data report without exposing its provenance or raw rows."""
+
+    report = _read_report(path)
     provenance = _object(report.get("provenance"))
     target = _object(report.get("target"))
     if (
@@ -142,3 +158,69 @@ def load_research_display(path: Path) -> dict[str, Any] | None:
             "factors": factors,
         }
     return {"as_of_utc": as_of, "horizons": horizons}
+
+
+def load_bubble_display(path: Path) -> dict[str, Any] | None:
+    """Expose evidence about changes in the market premium from a real replay."""
+
+    report = _read_report(path)
+    target = _object(report.get("target"))
+    if (
+        report.get("schema_version") != BUBBLE_REPORT_SCHEMA
+        or report.get("controlled_inputs") is not False
+        or target.get("outcome") != "future_minus_origin_log_bubble_bps"
+        or target.get("reference_market") != "PAPER_NORMAL_TOMORROW"
+    ):
+        return None
+    coverage = _object(report.get("coverage"))
+    latest = _number(
+        coverage.get("last_direct_reference_epoch"), lower=946_684_800, upper=4_102_444_800
+    )
+    raw_horizons = _object(report.get("horizons"))
+    horizons: dict[str, Any] = {}
+    for horizon in HORIZONS:
+        block = _object(raw_horizons.get(horizon))
+        if not block:
+            continue
+        factors = []
+        families = _object(block.get("families"))
+        ranking = block.get("ranking")
+        for key in ranking if isinstance(ranking, list) else ():
+            if not isinstance(key, str) or key not in BUBBLE_FAMILY_LABELS:
+                continue
+            row = _object(families.get(key))
+            drop_gain = _number(row.get("heldout_mae_gain_bps"), lower=-10_000, upper=10_000)
+            incremental = _number(row.get("gain_over_bubble_controls_bps"), lower=-10_000, upper=10_000)
+            if drop_gain is None or incremental is None:
+                continue
+            variable = row.get("example_feature")
+            factors.append({
+                "label": BUBBLE_FAMILY_LABELS[key],
+                "gain_without_family_bps": drop_gain,
+                "gain_added_to_controls_bps": incremental,
+                "supported": row.get("robust_to_stricter_freshness") is True
+                and row.get("grade") == "SUPPORTED",
+                "primary_evidence": row.get("grade") == "SUPPORTED",
+                "feature": variable if isinstance(variable, str) and len(variable) < 80 else None,
+                "direction": row.get("example_feature_direction")
+                if row.get("example_direction_repeated") is True
+                and row.get("example_feature_direction") in ("INCREASE", "DECREASE") else None,
+            })
+        metrics = _object(block.get("metrics"))
+        horizons[horizon] = {
+            "factors": factors,
+            "holdout_rows": _number(block.get("holdout_rows"), lower=0, upper=10**8),
+            "windows": _number(block.get("nonoverlapping_label_windows"), lower=0, upper=10**8),
+            "blocks": _number(block.get("resampling_blocks"), lower=0, upper=10**8),
+            "persistence_mae_bps": _number(metrics.get("persistence_mae_bps"), lower=0, upper=10_000),
+            "bubble_control_mae_bps": _number(metrics.get("bubble_control_mae_bps"), lower=0, upper=10_000),
+            "full_mae_bps": _number(metrics.get("full_mae_bps"), lower=0, upper=10_000),
+        }
+    if not horizons:
+        return None
+    return {
+        "as_of_utc": datetime.fromtimestamp(latest, tz=timezone.utc).isoformat() if latest else None,
+        "direct_bars": _number(coverage.get("fresh_direct_reference_bars"), lower=0, upper=10**8),
+        "price_bars": _number(coverage.get("closed_price_bars"), lower=0, upper=10**8),
+        "horizons": horizons,
+    }

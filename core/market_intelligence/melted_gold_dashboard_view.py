@@ -384,13 +384,18 @@ def _nav_items(has_live: bool, has_research: bool) -> tuple[tuple[str, str, str]
     return tuple(items)
 
 
-def _render_nav(has_live: bool, has_research: bool, charts_path: str) -> str:
+def _render_nav(has_live: bool, has_research: bool, charts_path: str, *, has_bubble: bool = False) -> str:
     links = "".join(
         f'<a href="#{anchor}" data-mg-jump="{anchor}"><b>{number}</b>{_escape(text)}</a>'
         for anchor, number, text in _nav_items(has_live, has_research)
     )
+    bubble_link = (
+        '<a href="#mg-bubble" data-mg-jump="mg-bubble">عوامل تغییر حباب</a>'
+        if has_bubble else ""
+    )
     return (
         '<nav class="mg-nav" aria-label="بخش‌های مرکز پیش‌بینی آب‌شده">'
+        f"{bubble_link}"
         f"{links}"
         '<a class="mg-nav-chart" data-workspace-tab="charts"'
         f' href="{_escape(charts_path)}">نمودار زندهٔ آب‌شده ↗</a>'
@@ -424,7 +429,9 @@ def _render_header_status(intel: dict[str, Any] | None) -> str:
     )
 
 
-def _render_header(intel: dict[str, Any] | None, has_research: bool, charts_path: str) -> str:
+def _render_header(
+    intel: dict[str, Any] | None, has_research: bool, charts_path: str, *, has_bubble: bool = False
+) -> str:
     return (
         '<header class="mg-header">'
         '<span class="mg-kicker">مرکز پیش‌بینی طلای آب‌شده</span>'
@@ -432,7 +439,7 @@ def _render_header(intel: dict[str, Any] | None, has_research: bool, charts_path
         '<p class="mg-subtitle">همهٔ قیمت‌ها به تومان برای هر مثقال ۷۵۰ و مربوط به بازار '
         "مرجع «کاغذ فردا» در کانال خصوصی آب‌شده است.</p>"
         f'<div class="mg-status">{_render_header_status(intel)}</div>'
-        f"{_render_nav(intel is not None, has_research, charts_path)}"
+        f"{_render_nav(intel is not None, has_research, charts_path, has_bubble=has_bubble)}"
         "</header>"
     )
 
@@ -1182,19 +1189,100 @@ def _render_research_section(research: dict[str, Any]) -> str:
     )
 
 
+def _bubble_pp(value: object) -> str:
+    number = _num(value)
+    return _fa_number(number / 100, decimals=3) if number is not None else NO_DATA
+
+
+def _render_bubble_study(study: dict[str, Any]) -> str:
+    from core.market_intelligence.private_gold_live_intelligence import FEATURE_LABELS_FA
+
+    horizons = _mapping(study.get("horizons"))
+    rows = []
+    for key, label in RESEARCH_HORIZONS:
+        block = _mapping(horizons.get(key))
+        if not block:
+            continue
+        available = block.get("factors")
+        factors = []
+        for value in available if isinstance(available, list) else ():
+            factor = _mapping(value)
+            label_text = factor.get("label")
+            if not isinstance(label_text, str):
+                continue
+            supported = factor.get("supported") is True
+            primary_evidence = factor.get("primary_evidence") is True
+            tag = (
+                "شواهد پایدار در آزمون" if supported else
+                "شواهد در آزمون اصلی" if primary_evidence else
+                "نامزد با شواهد ناکافی"
+            )
+            style = "cheap" if supported else "none"
+            feature = factor.get("feature")
+            feature_name = FEATURE_LABELS_FA.get(feature) if primary_evidence and isinstance(feature, str) else None
+            sign = factor.get("direction")
+            direction = {"INCREASE": "افزایش", "DECREASE": "کاهش"}.get(sign) if isinstance(sign, str) else None
+            detail = (
+                f"<small>{_escape(feature_name)} · جهت برآوردی {direction} حباب</small>"
+                if feature_name and direction else ""
+            )
+            gain = _num(factor.get("gain_added_to_controls_bps"))
+            error_note = (
+                f"<small>{'کاهش' if gain >= 0 else 'افزایش'} خطا با افزودن عامل "
+                f"{_bubble_pp(abs(gain))} واحد درصد</small>"
+                if gain is not None else ""
+            )
+            factors.append(
+                f"<div><strong>{_escape(label_text)}</strong> "
+                f'<span class="mg-pill mg-pill-{style}">{tag}</span>'
+                f"{detail}{error_note}</div>"
+            )
+        factor_text = "".join(factors[:3]) or "نمونهٔ قابل مقایسه کافی نیست."
+        if len(factors) > 3:
+            factor_text += (
+                f'<details data-mg-details="bubble-{key}"><summary>سایر عوامل</summary>'
+                f"{''.join(factors[3:])}</details>"
+            )
+        rows.append(
+            f"<tr><td>{label}</td><td>{factor_text}</td>"
+            f"<td>{_fa_integer(block.get('holdout_rows'))} مشاهده"
+            f"<small>{_fa_integer(block.get('windows'))} پنجرهٔ بدون هم‌پوشانی</small></td>"
+            f"<td>{_bubble_pp(block.get('bubble_control_mae_bps'))}"
+            f"<small>حباب ثابت {_bubble_pp(block.get('persistence_mae_bps'))}</small></td></tr>"
+        )
+    date = _parse_utc(study.get("as_of_utc"))
+    as_of = _jalali_datetime_text(date) if date is not None else NO_DATA
+    coverage = (
+        f"{_fa_integer(study.get('direct_bars'))} کندل با مظنهٔ مستقیم از "
+        f"{_fa_integer(study.get('price_bars'))} کندل بازار"
+    )
+    return (
+        '<section id="mg-bubble" class="mg-section" aria-labelledby="mg-bubble-title">'
+        '<h3 id="mg-bubble-title">عوامل تغییر حباب آب‌شده</h3>'
+        '<p class="mg-note">تغییر فاصلهٔ قیمت «کاغذ فردا» با برابری اونس و هرات در آزمون تاریخی.</p>'
+        f'<p class="mg-note">{coverage} · پایان پوشش مستقیم {as_of}</p>'
+        '<div class="mg-table-wrap"><table class="mg-table">'
+        '<thead><tr><th scope="col">افق</th><th scope="col">شواهد عوامل</th>'
+        '<th scope="col">پوشش آزمون</th><th scope="col">خطای حباب · واحد درصد</th></tr></thead>'
+        f"<tbody>{''.join(rows)}</tbody></table></div></section>"
+    )
+
+
 # ---------------------------------------------------------------------------
 # Public renderer
 # ---------------------------------------------------------------------------
 
 
 def render_melted_gold_forecast_center(
-    intel: object, research: object, *, charts_path: str = "/charts"
+    intel: object, research: object, *, charts_path: str = "/charts", bubble_research: object = None
 ) -> str:
     """Render the melted-gold forecast center, or ``""`` when nothing is usable."""
 
     intel_ok = _intel_valid(intel)
     research_ok = _research_valid(research)
-    if not intel_ok and not research_ok:
+    bubble = _mapping(bubble_research)
+    has_bubble = bool(_mapping(bubble.get("horizons")))
+    if not intel_ok and not research_ok and not has_bubble:
         return ""
     charts = (
         charts_path
@@ -1205,13 +1293,16 @@ def render_melted_gold_forecast_center(
     parts: list[str] = [
         '<section id="melted-gold-center" class="mg-root" aria-labelledby="mg-title">'
     ]
+    intel_map = _mapping(intel) if intel_ok else None
+    parts.append(_render_header(intel_map, research_ok, charts, has_bubble=has_bubble))
+    if has_bubble:
+        parts.append(_render_bubble_study(bubble))
     if intel_ok:
-        intel_map: dict[str, Any] = intel  # type: ignore[assignment]
+        intel_map = _mapping(intel)
         fair = _mapping(intel_map.get("fair_value"))
         reference = _reference_price(fair)
         channel = _num(fair.get("channel_price_toman"))
         base = _base_moment(intel_map)
-        parts.append(_render_header(intel_map, research_ok, charts))
         parts.append(_render_now_section(fair))
         parts.append(
             _render_forecast_section(
@@ -1231,7 +1322,6 @@ def render_melted_gold_forecast_center(
         )
         parts.append(_render_trust_section(intel_map, reference=reference))
     else:
-        parts.append(_render_header(None, research_ok, charts))
         parts.append(
             '<p class="mg-notice">پیش‌بینی زندهٔ آب‌شده در این لحظه در دسترس نیست.</p>'
         )
