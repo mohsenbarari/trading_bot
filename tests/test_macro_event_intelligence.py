@@ -1136,28 +1136,42 @@ class DashboardMacroRenderingTests(_WorkspaceTempDir):
         self.assertNotIn("macro_event_intelligence", self._overlay())
 
 
-    def test_gold_panel_renders_calibration_bar_and_horizon_drivers(self) -> None:
+    def test_gold_center_renders_calibration_and_driver_impacts(self) -> None:
         self._write_sidecars()
         projected = self._overlay()
         panel = self.live_server.render_private_gold_intelligence_panel(
             projected["private_gold_intelligence"]
         )
-        self.assertIn("کالیبراسیون آنلاین خودکار", panel)
-        self.assertIn("کالیبره و پایدار", panel)
-        self.assertIn("نمونه بالغ: ۲۴", panel)
-        self.assertIn("خطای واقعی: ۱۲.۵۰ bps", panel)
-        self.assertIn("اصلاح فعال: +۱.۲ bps", panel)
-        for label in ("۱۵ دقیقه", "۲ ساعت", "روزانه (۲۴ ساعت)", "هفتگی (۷ روز)"):
+        self.assertIn('id="melted-gold-center"', panel)
+        self.assertIn("پیش‌بینی قیمت آب‌شده · کاغذ فردا", panel)
+        self.assertIn("خودتنظیمی مدل: کالیبره و پایدار", panel)
+        self.assertIn("mg-chip-ok", panel)
+        self.assertIn("آخرین قیمت کانال · کاغذ فردا", panel)
+        self.assertIn("۵۰,۱۰۵,۰۰۰", panel)
+        self.assertIn("۵۰,۲۳۵,۰۰۰", panel)
+        self.assertIn("پایین‌تر از ارزش منصفانه است", panel)
+        for label in (
+            "۱۵ دقیقهٔ آینده",
+            "۲ ساعت آینده",
+            "۲۴ ساعت آینده",
+            "۷ روز آینده",
+        ):
             self.assertIn(label, panel)
-        self.assertEqual(
-            panel.count("عوامل مؤثر شناسایی‌شده برای این پیش‌بینی"), 5
-        )
+        # Section 6 replaces the retired calibration chips, in Toman.
+        self.assertIn("اعتبار مدل", panel)
+        self.assertIn("<td>۲۴</td>", panel)
+        self.assertIn("<td>۱۸</td>", panel)
+        self.assertIn("<td>۶</td>", panel)
+        self.assertIn("≈ ۶۳,۰۰۰ تومان", panel)
+        self.assertIn("+۶,۰۰۰", panel)
+        self.assertNotIn("کالیبراسیون آنلاین خودکار", panel)
+        self.assertNotIn(" bps", panel)
+        # Driver impacts carry the Toman value and the tone classes.
         self.assertIn("شکاف تتر به دلار هرات", panel)
-        self.assertIn("+۳.۴", panel)
-        self.assertIn("-۲.۱", panel)
         self.assertIn("+۳۹,۰۰۰", panel)
-        self.assertIn("gold-driver-up", panel)
-        self.assertIn("gold-driver-down", panel)
+        self.assertIn("-۲۴,۰۰۰", panel)
+        self.assertIn("mg-drv-up", panel)
+        self.assertIn("mg-drv-down", panel)
         self.assertIn("minmax(230px, 1fr)", self.live_server.render_page(
             projected, estimate_fragment=False
         ).decode("utf-8"))
@@ -1284,20 +1298,20 @@ class DashboardMacroRenderingTests(_WorkspaceTempDir):
             '<div class="side-column">'
         )[0]
         self.assertIn("table-section", tab_one)
-        for marker in ("gold-intel-panel", "macro-intel-panel", "global-markets-panel"):
+        for marker in ("mg-root", "macro-intel-panel", "global-markets-panel"):
             self.assertNotIn(marker, tab_one)
 
         self.assertIn(
             '<div id="gold-intel-content"><div class="gold-command-center"', page
         )
         command_center = page.split('<div id="gold-intel-content">')[1]
-        self.assertIn("gold-intel-panel", command_center)
+        self.assertIn("mg-root", command_center)
         self.assertIn("macro-intel-panel", command_center)
         self.assertIn("global-markets-panel", command_center)
 
-        # Tab 2 carries the live nowcast and ounce summary pills.
+        # Tab 2 carries the live channel price and ounce summary pills.
         self.assertIn("workspace-tab-pills", page)
-        self.assertIn("۵۰,۲۳۴,۷۱۰", page)
+        self.assertIn("۵۰,۱۰۵,۰۰۰", page)
         self.assertIn("۴,۰۵۷.۰۰", page)
 
         fragment = self.live_server.render_page(
@@ -1307,11 +1321,11 @@ class DashboardMacroRenderingTests(_WorkspaceTempDir):
         fragment_table = fragment.split('<div id="table-fragment">')[1].split(
             '<div id="gold-intel-fragment">'
         )[0]
-        for marker in ("gold-intel-panel", "macro-intel-panel", "global-markets-panel"):
+        for marker in ("mg-root", "macro-intel-panel", "global-markets-panel"):
             self.assertNotIn(marker, fragment_table)
         gold_fragment = fragment.split('<div id="gold-intel-fragment">')[1]
         self.assertIn("gold-command-center", gold_fragment)
-        self.assertIn("gold-intel-panel", gold_fragment)
+        self.assertIn("mg-root", gold_fragment)
         self.assertIn("macro-intel-panel", gold_fragment)
         self.assertIn("global-markets-panel", gold_fragment)
 
@@ -1419,9 +1433,10 @@ class DashboardMacroRenderingTests(_WorkspaceTempDir):
         self.assertIn("global-markets-panel", page)
         self.assertIn("دماسنج بورس‌های جهان", page)
         self.assertIn("اونس جهانی و فشار دلار/اوراق", page)
-        self.assertIn("چشم‌انداز ۴ افق آب‌شده", page)
-        self.assertIn("ارزش منصفانه آب‌شده", page)
-        self.assertIn("پالس کانال و رویداد کلیدی", page)
+        self.assertIn("رویداد کلیدی پیش‌رو", page)
+        self.assertNotIn("چشم‌انداز ۴ افق آب‌شده", page)
+        self.assertNotIn("ارزش منصفانه آب‌شده", page)
+        self.assertNotIn("پالس کانال و رویداد کلیدی", page)
 
     def test_news_and_calendar_filters_render_pills_and_causal_analysis(self) -> None:
         self._write_sidecars(macro_document=_equity_macro_document())

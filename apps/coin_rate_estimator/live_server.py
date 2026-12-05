@@ -114,11 +114,13 @@ from core.market_intelligence.private_pipeline_contracts import (  # noqa: E402
 )
 from core.market_intelligence.private_gold_live_intelligence import (  # noqa: E402
     SIDECAR_FILENAME as PRIVATE_GOLD_INTELLIGENCE_SIDECAR_FILENAME,
-    SUBMARKET_LABELS_FA as PRIVATE_GOLD_SUBMARKET_LABELS_FA,
+)
+from core.market_intelligence.melted_gold_dashboard_view import (  # noqa: E402
+    MELTED_GOLD_VIEW_CSS,
+    MELTED_GOLD_VIEW_JS,
+    render_melted_gold_forecast_center,
 )
 from core.market_intelligence.private_gold_research_display import (  # noqa: E402
-    HORIZONS as RESEARCH_HORIZON_LABELS,
-    LANES as RESEARCH_LANES,
     REPORT_FILENAME as PRIVATE_GOLD_RESEARCH_REPORT_FILENAME,
     load_research_display,
 )
@@ -4111,20 +4113,6 @@ def _gold_intel_toman(value: object) -> str:
         return NO_DATA_TOKEN
 
 
-def _gold_intel_bps(value: object, *, decimals: int = 2) -> str:
-    if value is None:
-        return NO_DATA_TOKEN
-    try:
-        return fa_number(float(value), decimals=decimals)
-    except (TypeError, ValueError):
-        return NO_DATA_TOKEN
-
-
-GOLD_INTEL_STATUS_FA = {"OK": "زنده", "STALE": "تأخیر کندل"}
-GOLD_INTEL_DIRECTION_FA = {"UP": "صعودی", "DOWN": "نزولی", "NEUTRAL": "خنثی"}
-GOLD_DRIVER_HEADING_FA = "عوامل مؤثر شناسایی‌شده برای این پیش‌بینی"
-
-
 def _gold_intel_signed(value: object, *, decimals: int = 1) -> str:
     """Signed Persian number for driver chips (``+۳.۴`` / ``-۲.۱``)."""
 
@@ -4142,229 +4130,10 @@ def _gold_intel_signed(value: object, *, decimals: int = 1) -> str:
     return body
 
 
-def _render_gold_driver_chips(
-    drivers: object, *, heading: str = GOLD_DRIVER_HEADING_FA
-) -> str:
-    """Compact RTL chips: label + signed bps + Toman impact per driver."""
-
-    if not isinstance(drivers, list):
-        return ""
-    chips: list[str] = []
-    for driver in drivers[:4]:
-        if not isinstance(driver, dict):
-            continue
-        label = html.escape(str(driver.get("label_fa") or ""))
-        if not label:
-            continue
-        direction = str(driver.get("direction") or "").upper()
-        tone = "up" if direction == "UP" else "down" if direction == "DOWN" else "flat"
-        bps = _gold_intel_signed(driver.get("impact_bps"))
-        toman = _gold_intel_signed(driver.get("impact_toman"), decimals=0)
-        chips.append(
-            f"<span class='gold-driver-chip gold-driver-{tone}'>"
-            f"<b>{label}</b>"
-            f"<em>{bps}<small> bps</small></em>"
-            f"<i>{toman}<small> تومان</small></i>"
-            "</span>"
-        )
-    if not chips:
-        return ""
-    return (
-        "<div class='gold-driver-list'>"
-        f"<span class='gold-driver-head'>{html.escape(heading)}</span>"
-        f"<div class='gold-driver-grid'>{''.join(chips)}</div>"
-        "</div>"
-    )
-
-
-def _render_gold_calibration_bar(calibration: object) -> str:
-    """Online self-calibration summary: label, matured samples, MAE, bias."""
-
-    block = _gold_intel_mapping(calibration)
-    label = str(block.get("label_fa") or "").strip()
-    horizons = _gold_intel_mapping(block.get("horizons"))
-    if not label and not horizons:
-        return ""
-    status = str(block.get("status") or "WARMING_UP").upper()
-    tone = "ok" if status == "CALIBRATED" else "warn"
-    chips: list[str] = []
-    for horizon in ("15m", "2h", "1d"):
-        summary = _gold_intel_mapping(horizons.get(horizon))
-        if not summary:
-            continue
-        matured = summary.get("matured_samples")
-        mae = summary.get("live_mae_bps")
-        bias = summary.get("applied_bias_bps")
-        matured_text = NO_DATA_TOKEN if matured is None else fa_number(matured)
-        mae_text = _gold_intel_bps(mae)
-        bias_text = _gold_intel_signed(bias, decimals=1)
-        chips.append(
-            "<span class='gold-calibration-chip'>"
-            f"<b>{html.escape(str(summary.get('label_fa') or horizon))}</b>"
-            f"<small>نمونه بالغ: {matured_text}</small>"
-            f"<small>خطای واقعی: {mae_text} bps</small>"
-            f"<small>اصلاح فعال: {bias_text} bps</small>"
-            "</span>"
-        )
-    if not chips and not label:
-        return ""
-    return (
-        f"<div class='gold-calibration-bar gold-calibration-{tone}'>"
-        "<div class='gold-calibration-title'>"
-        "<span class='section-kicker'>کالیبراسیون آنلاین خودکار</span>"
-        f"<strong>{html.escape(label or 'در حال انباشت نمونه')}</strong>"
-        "</div>"
-        f"<div class='gold-calibration-grid'>{''.join(chips)}</div>"
-        "</div>"
-    )
-
-
 def render_private_gold_intelligence_panel(intel: object) -> str:
-    """Render the melted-gold V2 intelligence panel, or nothing when unpromoted."""
+    """Compatibility wrapper: the Stage 6 melted-gold forecast center."""
 
-    if not isinstance(intel, dict):
-        return ""
-    status = str(intel.get("status") or "").upper()
-    if status not in GOLD_INTEL_STATUS_FA:
-        return ""
-    fair = _gold_intel_mapping(intel.get("fair_value"))
-    pulse = _gold_intel_mapping(intel.get("syndicate_pulse"))
-    horizons = _gold_intel_mapping(intel.get("horizons"))
-    submarkets = _gold_intel_mapping(intel.get("submarket_fair_values"))
-    bar_age = intel.get("bar_age_seconds")
-    bar_label = (
-        NO_DATA_TOKEN if bar_age is None else f"{fa_number(bar_age)} ثانیه پیش"
-    )
-    pulse_label = html.escape(str(pulse.get("label_fa") or "جریان عادی بازار"))
-    pulse_alert = html.escape(str(pulse.get("alert_level") or "CALM").lower())
-    calibration_html = _render_gold_calibration_bar(intel.get("calibration"))
-    cards = [
-        (
-            "ارزش منصفانه آب‌شده (مدل V2)",
-            f"{_gold_intel_toman(fair.get('nowcast_fair_price_toman'))} تومان",
-            "اختلاف با کانال: "
-            f"{_gold_intel_toman(fair.get('mispricing_vs_nowcast_toman'))} تومان / "
-            f"{_gold_intel_bps(fair.get('mispricing_vs_nowcast_bps'))} bps",
-            _render_gold_driver_chips(fair.get("top_drivers")),
-        ),
-        (
-            "نرخ برابری جهانی-هرات",
-            f"{_gold_intel_toman(fair.get('parity_price_toman'))} تومان",
-            "حباب پایه: "
-            f"{_gold_intel_toman(fair.get('observed_basis_toman'))} تومان / "
-            f"{_gold_intel_bps(fair.get('observed_basis_bps'))} bps",
-            "",
-        ),
-        (
-            "شاخص پالس تطبیقی (۲ روزه / ۷ روزه)",
-            f"{_gold_intel_bps(pulse.get('adaptive_pulse_2d_15m_bps'))} / "
-            f"{_gold_intel_bps(pulse.get('adaptive_pulse_7d_15m_bps'))} bps",
-            "پالس ۲ ساعته هفتگی: "
-            f"{_gold_intel_bps(pulse.get('adaptive_pulse_7d_2h_bps'))} bps",
-            "",
-        ),
-        (
-            "شاخص چرخش کد و جهش خاموش",
-            f"چرخش {_gold_intel_bps(pulse.get('adaptive_regime_churn_2d_vs_21d'))}",
-            "جهش ۱۵دقیقه "
-            f"{_gold_intel_bps(pulse.get('unexplained_channel_ignition_15m_bps'))} bps",
-            "",
-        ),
-    ]
-    kpi_html = "".join(
-        "<article class='gold-intel-card'>"
-        f"<span>{html.escape(title)}</span>"
-        f"<strong>{value}</strong>"
-        f"<small>{html.escape(detail)}</small>"
-        f"{drivers}"
-        "</article>"
-        for title, value, detail, drivers in cards
-    )
-    horizon_cards: list[str] = []
-    for horizon in ("15m", "2h", "1d", "7d"):
-        block = _gold_intel_mapping(horizons.get(horizon))
-        if not block:
-            continue
-        direction = str(block.get("direction") or "NEUTRAL").upper()
-        experimental = (
-            "<span class='gold-experimental'>آزمایشی</span>"
-            if str(block.get("confidence_tier") or "") == "EXPERIMENTAL_7D"
-            else ""
-        )
-        drivers_html = _render_gold_driver_chips(block.get("top_drivers"))
-        horizon_cards.append(
-            "<article class='gold-horizon-card'>"
-            f"<span>{html.escape(str(block.get('label_fa') or horizon))}"
-            f"{experimental}</span>"
-            f"<strong>{html.escape(GOLD_INTEL_DIRECTION_FA.get(direction, 'خنثی'))}</strong>"
-            f"<em>{_gold_intel_toman(block.get('pred_target_price_toman'))} تومان</em>"
-            f"<small>{_gold_intel_bps(block.get('pred_price_return_bps'))} bps</small>"
-            f"{drivers_html}"
-            "</article>"
-        )
-    submarket_rows: list[str] = []
-    for key, label in PRIVATE_GOLD_SUBMARKET_LABELS_FA.items():
-        block = _gold_intel_mapping(submarkets.get(key))
-        if not block:
-            continue
-        observed = block.get("latest_observed_price_toman")
-        observed_text = (
-            NO_DATA_TOKEN if observed is None else _gold_intel_toman(observed)
-        )
-        submarket_rows.append(
-            "<tr>"
-            f"<td>{html.escape(str(block.get('label_fa') or label))}</td>"
-            f"<td>{_gold_intel_toman(block.get('fair_price_toman'))}</td>"
-            f"<td>{_gold_intel_bps(block.get('predicted_spread_bps'))}</td>"
-            f"<td>{observed_text}</td>"
-            f"<td>± {_gold_intel_toman(block.get('ingress_quarantine_band_toman'))}</td>"
-            "</tr>"
-        )
-    if not (kpi_html or horizon_cards or submarket_rows):
-        return ""
-    horizon_section = (
-        (
-            "<h3>پیش‌بینی چندافقی آب‌شده</h3>"
-            f"<div class='gold-horizon-grid'>{''.join(horizon_cards)}</div>"
-        )
-        if horizon_cards
-        else ""
-    )
-    submarket_section = (
-        (
-            "<h3>نرخ منصفانه و باند محافظ زیربازارها</h3>"
-            "<div class='table-wrap'><table class='gold-submarket-table'>"
-            "<thead><tr>"
-            "<th>زیربازار</th>"
-            "<th>نرخ منصفانه مدل (تومان)</th>"
-            "<th>اسپرد منصفانه (bps)</th>"
-            "<th>آخرین مظنه کانال</th>"
-            "<th>باند قرنطینه ورودی (± تومان)</th>"
-            "</tr></thead>"
-            f"<tbody>{''.join(submarket_rows)}</tbody></table></div>"
-        )
-        if submarket_rows
-        else ""
-    )
-    return f"""
-      <section class="surface-panel gold-intel-panel" aria-label="هوش بازار آب‌شده">
-        <div class="section-head">
-          <div>
-            <span class="section-kicker">مدل زندهٔ آب‌شده</span>
-            <h2>هوش بازار آب‌شده و رادار پالس کانال خصوصی</h2>
-            <small>آخرین کندل: {bar_label}</small>
-          </div>
-          <div class="gold-intel-badges">
-            <span class="badge badge-live">{html.escape(GOLD_INTEL_STATUS_FA[status])}</span>
-            <span class="gold-pulse-badge gold-pulse-{pulse_alert}">{pulse_label}</span>
-          </div>
-        </div>
-        {calibration_html}
-        <div class="gold-intel-grid">{kpi_html}</div>
-        {horizon_section}
-        {submarket_section}
-      </section>
-    """
+    return render_melted_gold_forecast_center(intel, None)
 
 
 MACRO_BIAS_CLASS = {
@@ -4741,7 +4510,7 @@ GOLD_WORKSPACE_META_FA = (
 
 INTEL_ZONE_FILTERS_FA: tuple[tuple[str, str], ...] = (
     ("all", "همه بخش‌ها (نمای یکپارچه)"),
-    ("forecast", "پیش‌بینی آب‌شده و زیربازارها"),
+    ("forecast", "پیش‌بینی آب‌شده"),
     ("markets", "اونس و بورس‌های جهان (آمریکا · چین · اروپا · آسیا)"),
     ("spotlight", "تحلیل دوگانه رویدادهای حساس"),
     ("news-calendar", "اخبار تحلیلی بورس/طلا و تقویم اقتصادی"),
@@ -4847,62 +4616,14 @@ def _render_intel_zone_filter_bar(charts_path: str = "/charts") -> str:
 
 
 def _render_intel_exec_strip(gold_intel: object, macro_intel: object) -> str:
-    """Five-card executive strip: fair value, horizons, ounce, equities, pulse."""
+    """Three-card executive strip: ounce, equities, and the next key event."""
 
-    intel = _gold_intel_mapping(gold_intel)
-    fair = _gold_intel_mapping(intel.get("fair_value"))
-    pulse = _gold_intel_mapping(intel.get("syndicate_pulse"))
-    horizons = _gold_intel_mapping(intel.get("horizons"))
-    calibration = _gold_intel_mapping(intel.get("calibration"))
     quotes = _intel_quote_map(macro_intel)
     board = _macro_mapping(_macro_mapping(macro_intel).get("global_markets"))
     regime = _macro_mapping(board.get("regime"))
     spotlight = _macro_mapping(macro_intel).get("spotlight_events")
     first_event = (
         _macro_mapping(spotlight[0]) if isinstance(spotlight, list) and spotlight else {}
-    )
-
-    calibration_label = str(calibration.get("label_fa") or "").strip()
-    calibration_tone = (
-        "ok" if str(calibration.get("status") or "").upper() == "CALIBRATED" else "warn"
-    )
-    fair_card = (
-        "<article class='intel-exec-card intel-exec-gold'>"
-        "<span class='intel-exec-kicker'>ارزش منصفانه آب‌شده</span>"
-        f"<strong>{_gold_intel_toman(fair.get('nowcast_fair_price_toman'))}"
-        " <small>تومان</small></strong>"
-        "<small>اختلاف با مظنه کانال: "
-        f"{_gold_intel_toman(fair.get('mispricing_vs_nowcast_toman'))} تومان / "
-        f"{_gold_intel_bps(fair.get('mispricing_vs_nowcast_bps'))} bps</small>"
-        f"<em class='intel-exec-calibration intel-exec-{calibration_tone}'>"
-        f"کالیبراسیون آنلاین: {html.escape(calibration_label or 'در حال انباشت نمونه')}"
-        "</em>"
-        "</article>"
-    )
-
-    horizon_rows: list[str] = []
-    for key, label in (
-        ("15m", "۱۵دقیقه"),
-        ("2h", "۲ساعت"),
-        ("1d", "روزانه"),
-        ("7d", "هفتگی"),
-    ):
-        block = _gold_intel_mapping(horizons.get(key))
-        direction = str(block.get("direction") or "").upper()
-        tone = "up" if direction == "UP" else "down" if direction == "DOWN" else "flat"
-        horizon_rows.append(
-            "<span class='intel-exec-horizon'>"
-            f"<b>{html.escape(label)}</b>"
-            f"<i class='intel-exec-dir intel-exec-dir-{tone}'>"
-            f"{html.escape(GOLD_INTEL_DIRECTION_FA.get(direction, '—'))}</i>"
-            f"<em>{_gold_intel_toman(block.get('pred_target_price_toman'))}</em>"
-            "</span>"
-        )
-    horizons_card = (
-        "<article class='intel-exec-card'>"
-        "<span class='intel-exec-kicker'>چشم‌انداز ۴ افق آب‌شده</span>"
-        f"<div class='intel-exec-horizons'>{''.join(horizon_rows)}</div>"
-        "</article>"
     )
 
     xau = quotes.get("OANDA:XAUUSD") or {}
@@ -4945,12 +4666,9 @@ def _render_intel_exec_strip(gold_intel: object, macro_intel: object) -> str:
         "</article>"
     )
 
-    pulse_alert = html.escape(str(pulse.get("alert_level") or "CALM").lower())
-    pulse_label = html.escape(str(pulse.get("label_fa") or "جریان عادی بازار"))
-    pulse_card = (
+    event_card = (
         "<article class='intel-exec-card'>"
-        "<span class='intel-exec-kicker'>پالس کانال و رویداد کلیدی</span>"
-        f"<em class='gold-pulse-badge gold-pulse-{pulse_alert}'>{pulse_label}</em>"
+        "<span class='intel-exec-kicker'>رویداد کلیدی پیش‌رو</span>"
         f"<strong class='intel-exec-event'>"
         f"{_macro_text(first_event.get('title_fa'), 'رویداد حساسی در صف نیست')}"
         "</strong>"
@@ -4961,7 +4679,7 @@ def _render_intel_exec_strip(gold_intel: object, macro_intel: object) -> str:
 
     return (
         "<div class='intel-exec-strip' aria-label='نوار خلاصه یکپارچه فرماندهی'>"
-        f"{fair_card}{horizons_card}{ounce_card}{equities_card}{pulse_card}"
+        f"{ounce_card}{equities_card}{event_card}"
         "</div>"
     )
 
@@ -5096,11 +4814,13 @@ def _render_workspace_gold_pills(state: dict[str, Any]) -> str:
     intel = _gold_intel_mapping(state.get("private_gold_intelligence"))
     fair = _gold_intel_mapping(intel.get("fair_value"))
     pills: list[str] = []
-    nowcast = fair.get("nowcast_fair_price_toman")
-    if nowcast is not None:
+    channel_price = fair.get("channel_price_toman")
+    if channel_price is None:
+        channel_price = fair.get("nowcast_fair_price_toman")
+    if channel_price is not None:
         pills.append(
-            "<span class='workspace-pill'>آبشده: "
-            f"{_gold_intel_toman(nowcast)} تومان</span>"
+            "<span class='workspace-pill'>آب‌شده · کاغذ فردا: "
+            f"{_gold_intel_toman(channel_price)} تومان</span>"
         )
     xau = _intel_quote_map(state.get("macro_event_intelligence")).get(
         "OANDA:XAUUSD"
@@ -5535,123 +5255,39 @@ def render_herat_gold_charts_studio(
     """
 
 
-_RESEARCH_STATUS_FA = {
-    "NO_NEWS_SUPPLIED": "آرشیو خبری در دسترس نیست",
-    "NEWS_MODEL_NOT_VALIDATED": "شواهد آزمون ناکافی",
-    "NEWS_EVIDENCE_UNAVAILABLE": "شواهد خبری اخیر ناکافی",
-    "NEWS_INSUFFICIENT_HISTORY": "سابقهٔ خبری ناکافی",
-    "NEWS_INPUT_REJECTED": "ورودی خبری نامعتبر",
-    "INSUFFICIENT_COVERAGE": "پوشش آزمون ناکافی",
-    "ABSTAIN_INSUFFICIENT_PAIRED_SUPPORT": "شواهد مشترک بازار و خبر ناکافی",
-}
-
-
-def _render_research_price_cell(prediction: dict[str, Any]) -> str:
-    status = prediction.get("status")
-    price = prediction.get("price_toman")
-    if price is None:
-        message = _RESEARCH_STATUS_FA.get(status, "دادهٔ کافی در دسترس نیست")
-        return f"<td><span class='missing'>{message}</span></td>"
-    note = (
-        "جایگزین بازار" if status == "MARKET_FALLBACK"
-        else "مبنای قیمت ثابت" if prediction.get("persistence")
-        else "خروجی مدل"
-    )
-    return f"<td><strong>{fa_number(price)}</strong><small>{note}</small></td>"
-
-
-def render_private_gold_research_panel(value: object) -> str:
-    """Render the dated retrospective results from the checked local report."""
-
-    report = _gold_intel_mapping(value)
-    if not report:
-        return ""
-    horizons = _gold_intel_mapping(report.get("horizons"))
-    predictions: list[str] = []
-    evaluation: list[str] = []
-    for horizon, label in RESEARCH_HORIZON_LABELS.items():
-        block = _gold_intel_mapping(horizons.get(horizon))
-        lanes = _gold_intel_mapping(block.get("lanes"))
-        cells = "".join(
-            _render_research_price_cell(_gold_intel_mapping(lanes.get(lane)))
-            for lane in RESEARCH_LANES
-        )
-        predictions.append(f"<tr><th scope='row'>{label}</th>{cells}</tr>")
-        factors = block.get("factors") or []
-        if factors:
-            factor_items = "".join(
-                "<li>"
-                f"{html.escape(factor['label'])} "
-                f"<b dir='ltr'>{_gold_intel_signed(factor['gain_bps'], decimals=3)}</b> "
-                f"<small>{'مثبت در آزمون' if factor['positive_on_holdout'] else 'شواهد ناکافی'}</small>"
-                "</li>"
-                for factor in factors[:3]
-            )
-            factor_html = f"<ul>{factor_items}</ul>"
-        else:
-            factor_html = "<p class='missing'>پوشش آزمون برای رتبه‌بندی عوامل کافی نیست.</p>"
-        evaluation.append(
-            "<article class='gold-intel-card research-factor-card'>"
-            f"<h4>{label}</h4>"
-            f"<small>خطای مدل {fa_number(block.get('model_mae_toman'))} تومان</small>"
-            f"<small>خطای قیمت ثابت {fa_number(block.get('baseline_mae_toman'))} تومان</small>"
-            f"<small>{fa_number(block.get('nonoverlapping_windows'))} پنجرهٔ بدون هم‌پوشانی</small>"
-            f"{factor_html}</article>"
-        )
-    return f"""
-      <section id="private-gold-research" class="surface-panel gold-intel-panel"
-               aria-labelledby="private-gold-research-title">
-        <div class="section-head">
-          <div>
-            <h2 id="private-gold-research-title">پیش‌بینی سه‌مسیرهٔ آب‌شده</h2>
-            <small>مبدأ آخرین بازپخش {fa_datetime(report.get('as_of_utc'))}</small>
-          </div>
-          <span class="badge">بازپخش پژوهشی</span>
-        </div>
-        <div class="table-wrap">
-          <table class="research-forecast-table" aria-label="قیمت پیش‌بینی‌شده به تومان بر مثقال ۷۵۰">
-            <thead><tr><th scope="col">افق</th><th scope="col">بازار</th>
-              <th scope="col">خبر و تحلیل</th><th scope="col">ترکیب</th></tr></thead>
-            <tbody>{''.join(predictions)}</tbody>
-          </table>
-        </div>
-        <h3>عوامل بازار در آزمون زمانی</h3>
-        <p class="research-help">خطا به تومان بر مثقال و سهم هر عامل در کاهش خطا به واحد پایه</p>
-        <div class="gold-intel-grid">{''.join(evaluation)}</div>
-      </section>
-    """
-
-
 def render_unified_gold_command_center(
     state: dict[str, Any], *, charts_path: str = "/charts"
 ) -> str:
-    """Tab 2 body: gold forecast, ounce/global equities, and the macro radar."""
+    """Tab 2 body: gold forecast center, ounce/global equities, and the macro radar."""
 
     gold_intel = state.get("private_gold_intelligence")
     macro_intel = state.get("macro_event_intelligence")
-    gold_html = render_private_gold_intelligence_panel(gold_intel)
-    research_html = render_private_gold_research_panel(state.get("private_gold_research"))
+    center_html = render_melted_gold_forecast_center(
+        gold_intel,
+        state.get("private_gold_research"),
+        charts_path=charts_path,
+    )
     markets_html = render_global_markets_panel(macro_intel)
     macro_html = render_macro_event_intelligence_panel(macro_intel)
-    if not (gold_html or research_html or markets_html or macro_html):
+    if not (center_html or markets_html or macro_html):
         return ""
     forecast_zone = (
-        '<div class="intel-zone" data-intel-zone="forecast">' + research_html + gold_html + "</div>"
-        if research_html or gold_html
+        '<div class="intel-zone" data-intel-zone="forecast">' + center_html + "</div>"
+        if center_html
         else ""
     )
+    markets_body = _render_intel_exec_strip(gold_intel, macro_intel) + markets_html
     markets_zone = (
         '<div class="intel-zone" data-intel-zone="markets">'
-        + markets_html
+        + markets_body
         + "</div>"
-        if markets_html
+        if markets_body
         else ""
     )
     return (
         '<div class="gold-command-center"'
         ' aria-label="اتاق فرمان یکپارچه طلا و بازارهای جهان">'
         f"{_render_intel_zone_filter_bar(charts_path)}"
-        f"{_render_intel_exec_strip(gold_intel, macro_intel)}"
         f"{forecast_zone}"
         f"{markets_zone}"
         f"{macro_html}"
@@ -7545,8 +7181,8 @@ WORKSPACE_TABS_CSS = """
 }
 .workspace-panel { width: 100%; }
 .workspace-panel-wide { margin-top: 4px; }
-.gold-command-center { display: grid; gap: 14px; }
-.intel-zone { display: grid; gap: 12px; }
+.gold-command-center { display: grid; gap: 14px; grid-template-columns: minmax(0, 1fr); }
+.intel-zone { display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr); }
 .intel-zone-bar {
   position: sticky;
   top: 8px;
@@ -7581,7 +7217,7 @@ WORKSPACE_TABS_CSS = """
 }
 .intel-exec-strip {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
 }
 .intel-exec-card {
@@ -7709,7 +7345,7 @@ INTEL_TERMINAL_CSS = """
 .global-transmission-up span { color: #6ee7b7; border-color: rgba(16, 185, 129, 0.35); background: rgba(16, 185, 129, 0.12); }
 .global-transmission-down span { color: #fca5a5; border-color: rgba(244, 63, 94, 0.35); background: rgba(244, 63, 94, 0.12); }
 .global-transmission-flat span { color: var(--text-sub); }
-.macro-intel-hub { display: grid; gap: 14px; margin-top: 16px; }
+.macro-intel-hub { display: grid; gap: 14px; margin-top: 16px; grid-template-columns: minmax(0, 1fr); }
 .macro-intel-hub .macro-section { margin-top: 0; }
 .macro-filter-bar { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
 .macro-filter-btn {
@@ -7841,6 +7477,7 @@ function applyIntelUiState() {
   applyIntelZone(state.zone);
   applyNewsFilter(state.news);
   applyCalFilter(state.cal);
+  if (typeof window.mgRestoreUi === "function") window.mgRestoreUi();
 }
 
 function activateWorkspaceTab(name, href) {
@@ -10710,6 +10347,7 @@ footer code {{
 {WORKSPACE_TABS_CSS}
 {HERAT_GOLD_CHARTS_CSS}
 {INTEL_TERMINAL_CSS}
+{MELTED_GOLD_VIEW_CSS}
 {ESTIMATOR_DASHBOARD_POLISH_CSS}
 </style>
 </head>
@@ -10780,6 +10418,7 @@ async function refreshActivityView() {{
   }} catch (_) {{}}
 }}
 {GOLD_COMMAND_CENTER_JS}
+{MELTED_GOLD_VIEW_JS}
 {HERAT_GOLD_CHARTS_JS}
 {refresh_script}
 document.getElementById("parse-offer-text")?.addEventListener("click", async () => {{

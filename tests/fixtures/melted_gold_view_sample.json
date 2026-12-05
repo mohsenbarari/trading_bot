@@ -1,0 +1,698 @@
+{
+ "private_gold_intelligence": {
+  "schema_version": "private_gold_live_intelligence/v1",
+  "status": "OK",
+  "generated_at_utc": "2026-12-05T09:30:57.651959Z",
+  "bar_end_utc": "2026-12-05T09:35:00Z",
+  "bar_age_seconds": 0,
+  "fair_value": {
+   "channel_price_toman": 114850000,
+   "parity_price_toman": 115255924,
+   "observed_basis_bps": -35.28,
+   "observed_basis_toman": -405924,
+   "nowcast_basis_bps": -28.07,
+   "nowcast_fair_price_toman": 114932854,
+   "mispricing_vs_nowcast_bps": -7.21,
+   "mispricing_vs_nowcast_toman": -82854,
+   "top_drivers": [
+    {
+     "label_fa": "تغییر ۱۵دقیقه‌ای پایه اونس×هرات",
+     "features": [
+      "parity_ret_15m_bps"
+     ],
+     "family": "GLOBAL_GOLD_DYNAMICS",
+     "family_label_fa": "اونس جهانی و طلای دیجیتال",
+     "impact_bps": 6.49,
+     "impact_toman": 74529,
+     "direction": "UP"
+    },
+    {
+     "label_fa": "انحراف ۷روزه شکاف تتر-هرات",
+     "features": [
+      "usdt_herat_spread_zscore_7d"
+     ],
+     "family": "MULTI_SCALE_HORIZON_STATE",
+     "family_label_fa": "وضعیت چندافقی",
+     "impact_bps": -4.14,
+     "impact_toman": -47601,
+     "direction": "DOWN"
+    },
+    {
+     "label_fa": "فاصله حباب از میانگین ۷روزه",
+     "features": [
+      "basis_zscore_7d"
+     ],
+     "family": "MULTI_SCALE_HORIZON_STATE",
+     "family_label_fa": "وضعیت چندافقی",
+     "impact_bps": 1.72,
+     "impact_toman": 19795,
+     "direction": "UP"
+    },
+    {
+     "label_fa": "بازده ۱۵دقیقه‌ای دلار هرات",
+     "features": [
+      "herat_ret_15m_bps"
+     ],
+     "family": "FX_TETHER_DYNAMICS",
+     "family_label_fa": "دلار هرات و تتر",
+     "impact_bps": 1.29,
+     "impact_toman": 14806,
+     "direction": "UP"
+    }
+   ],
+   "xau_eff_usd": 3780.79,
+   "fx_eff_toman": 291850.0,
+   "usdt_herat_spread_bps": 394.33,
+   "coin_imam_bubble_bps": 163.37,
+   "raw_nowcast_basis_bps": -29.28,
+   "calibration_bias_bps": 1.21
+  },
+  "syndicate_pulse": {
+   "adaptive_pulse_2d_15m_bps": 0.5528,
+   "adaptive_pulse_7d_15m_bps": 0.7225,
+   "adaptive_pulse_7d_2h_bps": 2.7999,
+   "adaptive_regime_churn_2d_vs_21d": 0.1557,
+   "unexplained_channel_ignition_15m_bps": 0.0,
+   "lot3_buy_minus_sell_15m": -0.0107,
+   "odd_10k_ending_share_15m": 0.1595,
+   "contrarian_normal_sell_lot3_15m": 62.0,
+   "swim_sell_lot23_count_15m": 1.0,
+   "whale_physical_today_buy_lot3_60m": 21.0,
+   "alert_level": "BULLISH_PULSE",
+   "label_fa": "پالس خرید فعال در کانال"
+  },
+  "horizons": {
+   "15m": {
+    "label_fa": "۱۵ دقیقه",
+    "pred_basis_change_bps": -2.34,
+    "pred_price_return_bps": 1.91,
+    "pred_target_price_toman": 114871938,
+    "direction": "NEUTRAL",
+    "confidence_tier": "HIGH",
+    "attribution_model": "model_price_ret_15m",
+    "top_drivers": [
+     {
+      "label_fa": "عدم‌توازن خرید/فروش لات ۳",
+      "features": [
+       "lot3_buy_minus_sell_15m"
+      ],
+      "family": "MICRO_PULSE_AND_IGNITION",
+      "family_label_fa": "پالس ریزساختاری و جهش کانال",
+      "impact_bps": 0.24,
+      "impact_toman": 2808,
+      "direction": "UP"
+     },
+     {
+      "label_fa": "فروش ۳ لاتی کاغذ (تله/اسپوف)",
+      "features": [
+       "contrarian_normal_sell_lot3_15m"
+      ],
+      "family": "MICRO_PULSE_AND_IGNITION",
+      "family_label_fa": "پالس ریزساختاری و جهش کانال",
+      "impact_bps": 0.23,
+      "impact_toman": 2595,
+      "direction": "UP"
+     },
+     {
+      "label_fa": "نوسان پایه ۱ساعته",
+      "features": [
+       "basis_vol_60m_bps"
+      ],
+      "family": "CAUSAL_AUTOREGRESSIVE_STATE",
+      "family_label_fa": "وضعیت خودرگرسیو پایه",
+      "impact_bps": -0.16,
+      "impact_toman": -1818,
+      "direction": "DOWN"
+     },
+     {
+      "label_fa": "چرخه ساعتی شبانه‌روز تهران",
+      "features": [
+       "tehran_tod_sin1",
+       "tehran_tod_cos1",
+       "tehran_tod_sin2",
+       "tehran_tod_cos2"
+      ],
+      "family": "INTRADAY_TIME",
+      "family_label_fa": "ساعت معاملاتی",
+      "impact_bps": 0.14,
+      "impact_toman": 1599,
+      "direction": "UP"
+     }
+    ],
+    "raw_pred_price_return_bps": 0.17,
+    "calibration_bias_bps": 1.74
+   },
+   "2h": {
+    "label_fa": "۲ ساعت",
+    "pred_basis_change_bps": 0.72,
+    "pred_price_return_bps": 2.77,
+    "pred_target_price_toman": 114881818,
+    "direction": "NEUTRAL",
+    "confidence_tier": "HIGH",
+    "attribution_model": "model_price_ret_2h",
+    "top_drivers": [
+     {
+      "label_fa": "فاصله حباب از میانگین ۷روزه",
+      "features": [
+       "basis_zscore_7d"
+      ],
+      "family": "MULTI_SCALE_HORIZON_STATE",
+      "family_label_fa": "وضعیت چندافقی",
+      "impact_bps": 2.09,
+      "impact_toman": 23985,
+      "direction": "UP"
+     },
+     {
+      "label_fa": "شکاف تتر به دلار هرات",
+      "features": [
+       "usdt_herat_spread_bps"
+      ],
+      "family": "FX_TETHER_DYNAMICS",
+      "family_label_fa": "دلار هرات و تتر",
+      "impact_bps": -1.82,
+      "impact_toman": -20851,
+      "direction": "DOWN"
+     },
+     {
+      "label_fa": "بازده ۱۵دقیقه‌ای دلار هرات",
+      "features": [
+       "herat_ret_15m_bps"
+      ],
+      "family": "FX_TETHER_DYNAMICS",
+      "family_label_fa": "دلار هرات و تتر",
+      "impact_bps": -1.64,
+      "impact_toman": -18872,
+      "direction": "DOWN"
+     },
+     {
+      "label_fa": "چرخه ساعتی شبانه‌روز تهران",
+      "features": [
+       "tehran_tod_sin1",
+       "tehran_tod_cos1",
+       "tehran_tod_sin2",
+       "tehran_tod_cos2"
+      ],
+      "family": "INTRADAY_TIME",
+      "family_label_fa": "ساعت معاملاتی",
+      "impact_bps": 0.49,
+      "impact_toman": 5630,
+      "direction": "UP"
+     }
+    ],
+    "raw_pred_price_return_bps": -1.44,
+    "calibration_bias_bps": 4.21
+   },
+   "1d": {
+    "label_fa": "روزانه (۲۴ ساعت)",
+    "pred_basis_change_bps": 4.9,
+    "pred_price_return_bps": 27.94,
+    "pred_target_price_toman": 115171340,
+    "direction": "UP",
+    "confidence_tier": "MEDIUM",
+    "attribution_model": "model_price_ret_1d",
+    "top_drivers": [
+     {
+      "label_fa": "چرخه تکرارشونده ۷روزه کدها",
+      "features": [
+       "adaptive_pulse_periodic_7d_bps"
+      ],
+      "family": "ADAPTIVE_ROTATING_MOTIF_SCORES",
+      "family_label_fa": "الگوهای چرخشی تطبیقی",
+      "impact_bps": 1.85,
+      "impact_toman": 21207,
+      "direction": "UP"
+     },
+     {
+      "label_fa": "موقعیت روز در سال شمسی",
+      "features": [
+       "jalali_day_of_year"
+      ],
+      "family": "CALENDAR_JALALI",
+      "family_label_fa": "تقویم شمسی",
+      "impact_bps": -1.23,
+      "impact_toman": -14162,
+      "direction": "DOWN"
+     },
+     {
+      "label_fa": "تجمع ۲۴ساعته پالس‌های کانال",
+      "features": [
+       "cum_adaptive_pulse_24h"
+      ],
+      "family": "MULTI_SCALE_HORIZON_STATE",
+      "family_label_fa": "وضعیت چندافقی",
+      "impact_bps": -0.94,
+      "impact_toman": -10846,
+      "direction": "DOWN"
+     },
+     {
+      "label_fa": "چرخه فصلی سال شمسی",
+      "features": [
+       "jalali_doy_sin",
+       "jalali_doy_cos"
+      ],
+      "family": "CALENDAR_JALALI",
+      "family_label_fa": "تقویم شمسی",
+      "impact_bps": -0.58,
+      "impact_toman": -6714,
+      "direction": "DOWN"
+     }
+    ],
+    "raw_pred_price_return_bps": 27.94,
+    "calibration_bias_bps": 0.0
+   },
+   "7d": {
+    "label_fa": "هفتگی (۷ روز)",
+    "pred_basis_change_bps": 21.42,
+    "pred_price_return_bps": 208.51,
+    "pred_target_price_toman": 117269878,
+    "direction": "UP",
+    "confidence_tier": "EXPERIMENTAL_7D",
+    "attribution_model": "model_price_ret_7d",
+    "top_drivers": [
+     {
+      "label_fa": "تعداد الگوهای بالغ‌شده کانال",
+      "features": [
+       "adaptive_matured_motif_count"
+      ],
+      "family": "ADAPTIVE_ROTATING_MOTIF_SCORES",
+      "family_label_fa": "الگوهای چرخشی تطبیقی",
+      "impact_bps": 5.02,
+      "impact_toman": 57692,
+      "direction": "UP"
+     },
+     {
+      "label_fa": "نزدیکی به پایان ماه شمسی",
+      "features": [
+       "jalali_days_to_month_end"
+      ],
+      "family": "CALENDAR_JALALI",
+      "family_label_fa": "تقویم شمسی",
+      "impact_bps": -1.69,
+      "impact_toman": -19393,
+      "direction": "DOWN"
+     },
+     {
+      "label_fa": "چرخه هارمونیک روز ماه شمسی",
+      "features": [
+       "jalali_dom_sin",
+       "jalali_dom_cos"
+      ],
+      "family": "CALENDAR_JALALI",
+      "family_label_fa": "تقویم شمسی",
+      "impact_bps": -0.68,
+      "impact_toman": -7819,
+      "direction": "DOWN"
+     },
+     {
+      "label_fa": "موقعیت روز در ماه شمسی",
+      "features": [
+       "jalali_day_of_month"
+      ],
+      "family": "CALENDAR_JALALI",
+      "family_label_fa": "تقویم شمسی",
+      "impact_bps": -0.52,
+      "impact_toman": -5988,
+      "direction": "DOWN"
+     }
+    ],
+    "raw_pred_price_return_bps": 208.51,
+    "calibration_bias_bps": 0.0
+   }
+  },
+  "calibration": {
+   "schema_version": "private_gold_online_calibration/v1",
+   "status": "CALIBRATED",
+   "label_fa": "کالیبره و پایدار",
+   "reconciled_rows": 3,
+   "recorded_rows": 5,
+   "generated_at_epoch": 1796463057.652,
+   "horizons": {
+    "nowcast": {
+     "label_fa": "ارزش منصفانه لحظه‌ای",
+     "matured_samples": 150,
+     "pending_samples": 1,
+     "live_mae_bps": 13.95,
+     "live_raw_mae_bps": 14.0,
+     "live_directional_accuracy": 0.9533,
+     "live_raw_directional_accuracy": 0.96,
+     "applied_bias_bps": 1.21
+    },
+    "15m": {
+     "label_fa": "۱۵ دقیقه",
+     "matured_samples": 144,
+     "pending_samples": 7,
+     "live_mae_bps": 13.92,
+     "live_raw_mae_bps": 13.41,
+     "live_directional_accuracy": 0.4571,
+     "live_raw_directional_accuracy": 0.45,
+     "applied_bias_bps": 1.74
+    },
+    "2h": {
+     "label_fa": "۲ ساعت",
+     "matured_samples": 107,
+     "pending_samples": 44,
+     "live_mae_bps": 56.73,
+     "live_raw_mae_bps": 50.33,
+     "live_directional_accuracy": 0.4245,
+     "live_raw_directional_accuracy": 0.5377,
+     "applied_bias_bps": 4.21
+    },
+    "1d": {
+     "label_fa": "روزانه (۲۴ ساعت)",
+     "matured_samples": 0,
+     "pending_samples": 151,
+     "live_mae_bps": null,
+     "live_raw_mae_bps": null,
+     "live_directional_accuracy": null,
+     "live_raw_directional_accuracy": null,
+     "applied_bias_bps": 0.0
+    },
+    "7d": {
+     "label_fa": "هفتگی (۷ روز)",
+     "matured_samples": 0,
+     "pending_samples": 151,
+     "live_mae_bps": null,
+     "live_raw_mae_bps": null,
+     "live_directional_accuracy": null,
+     "live_raw_directional_accuracy": null,
+     "applied_bias_bps": 0.0
+    }
+   }
+  },
+  "submarket_fair_values": {
+   "PAPER_NORMAL_TODAY": {
+    "label_fa": "کاغذ روز",
+    "predicted_spread_bps": -33.82,
+    "fair_price_toman": 114544808,
+    "latest_observed_price_toman": 114250000,
+    "deviation_toman": -294808,
+    "ingress_quarantine_band_toman": 772844
+   },
+   "PHYSICAL_TODAY": {
+    "label_fa": "نقد حاضر",
+    "predicted_spread_bps": -77.43,
+    "fair_price_toman": 114046365,
+    "latest_observed_price_toman": 113300000,
+    "deviation_toman": -746365,
+    "ingress_quarantine_band_toman": 850000
+   },
+   "PHYSICAL_TOMORROW": {
+    "label_fa": "فیزیکی فردا",
+    "predicted_spread_bps": -27.95,
+    "fair_price_toman": 114612065,
+    "latest_observed_price_toman": 114350000,
+    "deviation_toman": -262065,
+    "ingress_quarantine_band_toman": 785340
+   },
+   "PAPER_SWIM_TOMORROW": {
+    "label_fa": "کاغذ شنا فردا",
+    "predicted_spread_bps": 37.2,
+    "fair_price_toman": 115361200,
+    "latest_observed_price_toman": 115500000,
+    "deviation_toman": 138800,
+    "ingress_quarantine_band_toman": 520000
+   },
+   "PAPER_REVERSE_TOMORROW_BUY": {
+    "label_fa": "معکوس فردا · خرید",
+    "predicted_spread_bps": -47.35,
+    "fair_price_toman": 114389933,
+    "latest_observed_price_toman": 114400000,
+    "deviation_toman": 10067,
+    "ingress_quarantine_band_toman": 565679
+   },
+   "PAPER_REVERSE_TOMORROW_SELL": {
+    "label_fa": "معکوس فردا · فروش",
+    "predicted_spread_bps": -30.7,
+    "fair_price_toman": 114580551,
+    "latest_observed_price_toman": 114550000,
+    "deviation_toman": -30551,
+    "ingress_quarantine_band_toman": 520000
+   }
+  }
+ },
+ "private_gold_research": {
+  "as_of_utc": "2026-12-05T08:05:00+00:00",
+  "horizons": {
+   "15m": {
+    "lanes": {
+     "market": {
+      "status": "OK",
+      "price_toman": 114800000.0,
+      "persistence": true
+     },
+     "news": {
+      "status": "NO_NEWS_SUPPLIED",
+      "price_toman": null,
+      "persistence": false
+     },
+     "combined": {
+      "status": "MARKET_FALLBACK",
+      "price_toman": 114800000.0,
+      "persistence": true
+     }
+    },
+    "model_mae_toman": 156995.24925175088,
+    "baseline_mae_toman": 156945.32279314895,
+    "nonoverlapping_windows": 1032.0,
+    "factors": [
+     {
+      "label": "هرات و تتر",
+      "gain_bps": 0.004266144917006535,
+      "positive_on_holdout": false
+     },
+     {
+      "label": "ساعت معامله",
+      "gain_bps": 0.0029910965917619376,
+      "positive_on_holdout": false
+     },
+     {
+      "label": "جریان سفارش‌ها",
+      "gain_bps": 0.00288691917336402,
+      "positive_on_holdout": false
+     },
+     {
+      "label": "تسویه و فشار بازار",
+      "gain_bps": 0.00033160867157072,
+      "positive_on_holdout": false
+     },
+     {
+      "label": "جهش و جریان کانال",
+      "gain_bps": 0.0002257121245709364,
+      "positive_on_holdout": false
+     },
+     {
+      "label": "تقویم شمسی",
+      "gain_bps": 0.00014300241164882496,
+      "positive_on_holdout": false
+     },
+     {
+      "label": "الگوهای معاملاتی کانال",
+      "gain_bps": -4.12030747960274e-05,
+      "positive_on_holdout": false
+     },
+     {
+      "label": "روز هفته و تعطیلی",
+      "gain_bps": -0.00010836843946148435,
+      "positive_on_holdout": false
+     },
+     {
+      "label": "رفتار اخیر قیمت",
+      "gain_bps": -0.00028639999710479154,
+      "positive_on_holdout": false
+     },
+     {
+      "label": "اونس و برابری جهانی",
+      "gain_bps": -0.000687330895456415,
+      "positive_on_holdout": false
+     },
+     {
+      "label": "رفتار قیمت در چند افق",
+      "gain_bps": -0.001552030409077548,
+      "positive_on_holdout": false
+     }
+    ]
+   },
+   "2h": {
+    "lanes": {
+     "market": {
+      "status": "OK",
+      "price_toman": 114800000.0,
+      "persistence": true
+     },
+     "news": {
+      "status": "NO_NEWS_SUPPLIED",
+      "price_toman": null,
+      "persistence": false
+     },
+     "combined": {
+      "status": "MARKET_FALLBACK",
+      "price_toman": 114800000.0,
+      "persistence": true
+     }
+    },
+    "model_mae_toman": 404278.26764560776,
+    "baseline_mae_toman": 405921.9219219219,
+    "nonoverlapping_windows": 153.0,
+    "factors": [
+     {
+      "label": "تسویه و فشار بازار",
+      "gain_bps": 0.019544429474237367,
+      "positive_on_holdout": false
+     },
+     {
+      "label": "ساعت معامله",
+      "gain_bps": 0.005870535025229798,
+      "positive_on_holdout": false
+     },
+     {
+      "label": "جریان سفارش‌ها",
+      "gain_bps": -0.0010796446969506051,
+      "positive_on_holdout": false
+     },
+     {
+      "label": "تقویم شمسی",
+      "gain_bps": -0.0020610904988292065,
+      "positive_on_holdout": false
+     },
+     {
+      "label": "جهش و جریان کانال",
+      "gain_bps": -0.003880301646845326,
+      "positive_on_holdout": false
+     },
+     {
+      "label": "الگوهای معاملاتی کانال",
+      "gain_bps": -0.00826024471065606,
+      "positive_on_holdout": false
+     },
+     {
+      "label": "رفتار اخیر قیمت",
+      "gain_bps": -0.013190818757908642,
+      "positive_on_holdout": false
+     },
+     {
+      "label": "هرات و تتر",
+      "gain_bps": -0.013282246883418466,
+      "positive_on_holdout": false
+     },
+     {
+      "label": "اونس و برابری جهانی",
+      "gain_bps": -0.02609424296964776,
+      "positive_on_holdout": false
+     },
+     {
+      "label": "روز هفته و تعطیلی",
+      "gain_bps": -0.030361059143800096,
+      "positive_on_holdout": false
+     },
+     {
+      "label": "رفتار قیمت در چند افق",
+      "gain_bps": -0.12621904859972807,
+      "positive_on_holdout": false
+     }
+    ]
+   },
+   "24h": {
+    "lanes": {
+     "market": {
+      "status": "OK",
+      "price_toman": 114800000.0,
+      "persistence": true
+     },
+     "news": {
+      "status": "NO_NEWS_SUPPLIED",
+      "price_toman": null,
+      "persistence": false
+     },
+     "combined": {
+      "status": "MARKET_FALLBACK",
+      "price_toman": 114800000.0,
+      "persistence": true
+     }
+    },
+    "model_mae_toman": 1298008.9745331998,
+    "baseline_mae_toman": 1283074.419845292,
+    "nonoverlapping_windows": 24.0,
+    "factors": [
+     {
+      "label": "روز هفته و تعطیلی",
+      "gain_bps": 0.21849558626409138,
+      "positive_on_holdout": false
+     },
+     {
+      "label": "رفتار قیمت در چند افق",
+      "gain_bps": 0.1278069173326319,
+      "positive_on_holdout": false
+     },
+     {
+      "label": "اونس و برابری جهانی",
+      "gain_bps": 0.010043640640364622,
+      "positive_on_holdout": false
+     },
+     {
+      "label": "رفتار اخیر قیمت",
+      "gain_bps": 0.006303477834958192,
+      "positive_on_holdout": false
+     },
+     {
+      "label": "تسویه و فشار بازار",
+      "gain_bps": 0.005078919654675042,
+      "positive_on_holdout": false
+     },
+     {
+      "label": "جریان سفارش‌ها",
+      "gain_bps": -0.0003840071679612085,
+      "positive_on_holdout": false
+     },
+     {
+      "label": "ساعت معامله",
+      "gain_bps": -0.0005339313020417499,
+      "positive_on_holdout": false
+     },
+     {
+      "label": "جهش و جریان کانال",
+      "gain_bps": -0.0006188304631744716,
+      "positive_on_holdout": false
+     },
+     {
+      "label": "هرات و تتر",
+      "gain_bps": -0.05745351666515417,
+      "positive_on_holdout": false
+     },
+     {
+      "label": "تقویم شمسی",
+      "gain_bps": -0.06135143754078833,
+      "positive_on_holdout": false
+     },
+     {
+      "label": "الگوهای معاملاتی کانال",
+      "gain_bps": -0.23638248910482157,
+      "positive_on_holdout": false
+     }
+    ]
+   },
+   "7d": {
+    "lanes": {
+     "market": {
+      "status": "OK",
+      "price_toman": 114800000.0,
+      "persistence": true
+     },
+     "news": {
+      "status": "NO_NEWS_SUPPLIED",
+      "price_toman": null,
+      "persistence": false
+     },
+     "combined": {
+      "status": "MARKET_FALLBACK",
+      "price_toman": 114800000.0,
+      "persistence": true
+     }
+    },
+    "model_mae_toman": 4087997.7798856,
+    "baseline_mae_toman": 2781201.1530071674,
+    "nonoverlapping_windows": 5.0,
+    "factors": []
+   }
+  }
+ }
+}

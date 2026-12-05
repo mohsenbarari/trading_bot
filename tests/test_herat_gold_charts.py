@@ -1656,7 +1656,8 @@ class DashboardChartsTabRenderingTests(_ChartsDashboardCase):
         handler.do_GET()
         page = handler.wfile.getvalue().decode("utf-8")
         research = page.split('id="private-gold-research"')[1].split("</section>")[0]
-        self.assertIn("پیش‌بینی سه‌مسیرهٔ آب‌شده", research)
+        self.assertIn("آزمون پژوهشی سه‌مسیره", research)
+        self.assertIn("این بخش پیش‌بینی زنده نیست", research)
         self.assertIn("آرشیو خبری در دسترس نیست", research)
         self.assertIn("جایگزین بازار", research)
         self.assertIn("مبنای قیمت ثابت", research)
@@ -1670,7 +1671,7 @@ class DashboardChartsTabRenderingTests(_ChartsDashboardCase):
         handler.do_GET()
         page = handler.wfile.getvalue().decode("utf-8")
         self.assertNotIn('id="private-gold-research"', page)
-        self.assertIn("هوش بازار آب‌شده و رادار پالس کانال خصوصی", page)
+        self.assertIn("پیش‌بینی قیمت آب‌شده · کاغذ فردا", page)
 
     def test_three_workspace_tabs_exist_and_home_keeps_the_chart_panel_hidden(self) -> None:
         page = self.live_server.render_page(
