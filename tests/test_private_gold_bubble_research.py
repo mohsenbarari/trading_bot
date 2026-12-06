@@ -1,5 +1,10 @@
 import json
+from pathlib import Path
+import shutil
+import tempfile
+import unittest
 
+import lightgbm as lgb
 import numpy as np
 
 from core.market_intelligence.melted_gold_dashboard_view import render_melted_gold_forecast_center
@@ -11,7 +16,12 @@ from core.market_intelligence.private_gold_bubble_direct import (
     joint_outcomes,
 )
 from core.market_intelligence.private_gold_bubble_discovery import discover_patterns
-from core.market_intelligence.private_gold_bubble_features import MarketCandidates, add_quote_event_candidates, build_market_candidates
+from core.market_intelligence.private_gold_bubble_features import (  # noqa: F401
+    MarketCandidates,
+    add_quote_event_candidates,
+    build_market_candidates,
+    extract_book_seeds,
+)
 from core.market_intelligence.private_gold_bubble_reference import bubble_reference_at, latest_observed_bubble
 from core.market_intelligence.private_gold_bubble_research import (
     BUBBLE_REPORT_SCHEMA,
@@ -34,7 +44,10 @@ from core.market_intelligence.private_gold_factor_features import (
     parity_price_toman,
 )
 from core.market_intelligence.private_gold_research_core import HORIZON_BY_NAME
-from core.market_intelligence.private_gold_research_display import load_bubble_display
+from core.market_intelligence.private_gold_research_display import (
+    inspect_display_report_status,
+    load_bubble_display,
+)
 from core.market_intelligence.private_gold_research_inputs import MarketReplay, load_quote_records
 
 
@@ -446,3 +459,247 @@ def test_dashboard_projects_market_evidence_and_ignores_legacy_execution_fields(
     del report["target"]["market_inputs"]
     p.write_text(json.dumps(report), encoding="utf-8")
     assert load_bubble_display(p) is None
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DAY_SECONDS = 86_400
+STEP_SECONDS = 300
+TAIL_DAY = 9
+
+
+def _cold_start_offers() -> list[ScrubbedOfferTick]:
+    """Twelve days of flow plus two thin books a tail cache would lose."""
+
+    offers = [
+        ScrubbedOfferTick(
+            START + day * DAY_SECONDS + minute * 60,
+            START + day * DAY_SECONDS + minute * 60,
+            "PAPER_NORMAL", "TOMORROW", "BUY",
+            34_000_000 + (minute // 60) * 1_000, quantity=3, is_ml_spot_eligible=True,
+        )
+        for day in range(12)
+        for minute in range(0, 1_440, 10)
+    ]
+    offers.append(ScrubbedOfferTick(
+        START + DAY_SECONDS + 7_200, START + DAY_SECONDS + 7_200,
+        "PAPER_SWIM", "TODAY", "SELL", 35_000_000, quantity=2, is_ml_spot_eligible=True,
+    ))
+    # Late arrival inside the tail window whose occurrence is older than the newest mark.
+    offers.append(ScrubbedOfferTick(
+        START + DAY_SECONDS + 3_600, START + TAIL_DAY * DAY_SECONDS + 2_400,
+        "PAPER_SWIM", "TODAY", "SELL", 20_000_000, quantity=2, is_ml_spot_eligible=True,
+    ))
+    # A book that never posts inside the tail window at all.
+    offers.append(ScrubbedOfferTick(
+        START + 2 * DAY_SECONDS, START + 2 * DAY_SECONDS,
+        "PAPER_REVERSE", "TOMORROW", "SELL", 36_500_000, quantity=1,
+        is_ml_spot_eligible=True,
+    ))
+    return offers
+
+
+def _window_end(offer: ScrubbedOfferTick) -> int:
+    import math
+
+    return max(
+        (int(offer.occurred_epoch) // STEP_SECONDS + 1) * STEP_SECONDS,
+        math.ceil(offer.effective_known_epoch / STEP_SECONDS) * STEP_SECONDS,
+    )
+
+
+class MeltedGoldColdStartTests(unittest.TestCase):
+    """Workstream B: a thin-book seed restores full-history tail marks."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.folder = Path(tempfile.mkdtemp(prefix="v7-", dir=str(REPO_ROOT)))
+        cls.addClassCleanup(shutil.rmtree, cls.folder, True)
+        cls.offers = _cold_start_offers()
+        cls.all_origins = np.arange(
+            START + DAY_SECONDS, START + 12 * DAY_SECONDS, STEP_SECONDS, dtype=np.int64
+        )
+        cls.tail_origins = cls.all_origins[cls.all_origins >= START + TAIL_DAY * DAY_SECONDS]
+        cls.full = build_market_candidates(cls.all_origins, cls.offers, STEP_SECONDS)
+        cls.tail_start = int(cls.tail_origins[0]) - DAY_SECONDS
+        cls.tail_offers = [
+            offer for offer in cls.offers
+            if cls.tail_start <= _window_end(offer) <= int(cls.all_origins[-1])
+        ]
+        cls.seeds = extract_book_seeds(cls.offers, before_epoch=cls.tail_start)
+        cls.seeded = build_market_candidates(
+            cls.tail_origins, cls.tail_offers, STEP_SECONDS, book_seeds=cls.seeds,
+        )
+        cls.offset = int(np.searchsorted(cls.all_origins, cls.tail_origins[0]))
+
+    def test_extract_book_seeds_keeps_the_newest_known_mark_per_book(self) -> None:
+        seeds = {
+            (seed.trade_form, seed.settlement, seed.side): seed for seed in self.seeds
+        }
+        self.assertIn(("PAPER_NORMAL", "TOMORROW", "BUY"), seeds)
+        self.assertIn(("PAPER_SWIM", "TODAY", "SELL"), seeds)
+        self.assertIn(("PAPER_REVERSE", "TOMORROW", "SELL"), seeds)
+        swim = seeds[("PAPER_SWIM", "TODAY", "SELL")]
+        self.assertEqual(swim.clean_price_toman, 35_000_000)
+        self.assertEqual(swim.occurred_epoch, START + DAY_SECONDS + 7_200)
+        self.assertNotIn(("PAPER_NORMAL", "TOMORROW", "ALL"), seeds)
+        for seed in self.seeds:
+            self.assertLessEqual(seed.effective_known_epoch, self.tail_start)
+        self.assertEqual(extract_book_seeds(self.offers, before_epoch=START - 1), ())
+        ineligible = [
+            ScrubbedOfferTick(
+                START, START, "PAPER_SWIM", "TODAY", "SELL", None, quantity=1,
+                is_ml_spot_eligible=True,
+            ),
+            ScrubbedOfferTick(
+                START, START, "PAPER_SWIM", "TODAY", "SELL", 1_000, quantity=1,
+                is_ml_spot_eligible=False,
+            ),
+        ]
+        self.assertEqual(extract_book_seeds(ineligible, before_epoch=self.tail_start), ())
+
+    def test_thin_book_marks_carry_into_the_tail_with_the_seed(self) -> None:
+        thin = "paper_swim__today__sell__age_s"
+        reverse = "paper_reverse__tomorrow__sell__age_s"
+        unseeded = build_market_candidates(self.tail_origins, self.tail_offers, STEP_SECONDS)
+        self.assertIn(thin, self.seeded.columns)
+        self.assertIn(reverse, self.seeded.columns)
+        self.assertNotIn(reverse, unseeded.columns)
+        self.assertEqual(self.seeded.columns[thin][-1], self.full.columns[thin][-1])
+        self.assertEqual(self.seeded.columns[reverse][-1], self.full.columns[reverse][-1])
+        self.assertGreater(self.seeded.columns[reverse][-1], 9 * DAY_SECONDS)
+        # The out-of-order older arrival must never replace the carried newer mark.
+        self.assertGreater(unseeded.columns[thin][-1], self.seeded.columns[thin][-1])
+
+    def test_every_shared_column_matches_the_full_history_slice(self) -> None:
+        shared = sorted(set(self.full.columns) & set(self.seeded.columns))
+        self.assertGreater(len(shared), 200)
+        for key in shared:
+            np.testing.assert_allclose(
+                self.full.columns[key][self.offset:], self.seeded.columns[key],
+                atol=1e-5, rtol=1e-6, equal_nan=True, err_msg=key,
+            )
+
+    def test_thin_book_flow_and_digits_stay_quiet_in_the_tail(self) -> None:
+        prefix = "paper_reverse__tomorrow__sell__"
+        for minutes in (5, 15, 60, 240):
+            np.testing.assert_array_equal(
+                self.seeded.columns[f"{prefix}arrivals_{minutes}m"], 0.0
+            )
+        self.assertTrue(
+            np.isnan(self.seeded.columns[f"{prefix}digit_10000_3_15m"]).all()
+        )
+
+    def test_seeded_tail_matches_the_full_history_classifier(self) -> None:
+        shared = sorted(set(self.full.columns) & set(self.seeded.columns))
+        full_matrix = np.column_stack(
+            [self.full.columns[name][self.offset:] for name in shared]
+        )
+        seeded_matrix = np.column_stack([self.seeded.columns[name] for name in shared])
+        target = (np.arange(full_matrix.shape[0]) // 7) % 3
+        model = lgb.LGBMClassifier(
+            objective="multiclass", num_class=3, n_estimators=12, n_jobs=1,
+            random_state=5, deterministic=True, force_col_wise=True, verbosity=-1,
+        ).fit(full_matrix, target)
+        difference = np.abs(
+            model.predict_proba(full_matrix) - model.predict_proba(seeded_matrix)
+        )
+        self.assertLess(float(np.max(difference)), 1e-12)
+
+
+def _bubble_report_document() -> dict:
+    return {
+        "schema_version": BUBBLE_REPORT_SCHEMA,
+        "controlled_inputs": False,
+        "target": {
+            "outcome": "future_minus_origin_log_bubble_bps",
+            "reference_market": "PAPER_NORMAL_TOMORROW",
+            "market_inputs": ["offers", "quotes"],
+        },
+        "coverage": {
+            "fresh_direct_reference_bars": 100,
+            "closed_price_bars": 160,
+            "last_direct_reference_epoch": START,
+        },
+        "method": {"transition_neutral_band_bps": 10},
+        "horizons": {
+            "15m": {
+                "holdout_rows": 20,
+                "nonoverlapping_label_windows": 5,
+                "families": {},
+                "ranking": [],
+            }
+        },
+    }
+
+
+class MeltedGoldDashboardOrderTests(unittest.TestCase):
+    """Workstream A wiring: live first, one numbered research study at the end."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.folder = Path(tempfile.mkdtemp(prefix="v7-", dir=str(REPO_ROOT)))
+        cls.addClassCleanup(shutil.rmtree, cls.folder, True)
+
+    def _display(self) -> dict:
+        path = self.folder / "bubble.json"
+        path.write_text(json.dumps(_bubble_report_document()), encoding="utf-8")
+        display = load_bubble_display(path)
+        self.assertIsNotNone(display)
+        return display
+
+    def test_research_section_follows_every_live_section(self) -> None:
+        rendered = render_melted_gold_forecast_center(
+            {"status": "NO_DATA"}, None, bubble_research=self._display()
+        )
+        self.assertLess(rendered.index("پیش‌بینی زندهٔ آب‌شده در این لحظه"),
+                        rendered.index('id="mg-bubble"'))
+        self.assertNotIn('id="mg-now"', rendered)
+        nav = rendered[rendered.index('<nav class="mg-nav"') : rendered.index("</nav>")]
+        self.assertEqual(nav.count("data-mg-jump="), 1)
+        self.assertIn('<b>۱</b>پژوهش حباب', nav)
+
+    def test_display_status_reports_ok_missing_and_rejected(self) -> None:
+        path = self.folder / "status.json"
+        path.write_text(json.dumps(_bubble_report_document()), encoding="utf-8")
+        healthy = inspect_display_report_status(path, kind="bubble")
+        self.assertEqual(healthy["status"], "OK")
+        self.assertEqual(healthy["schema_version"], BUBBLE_REPORT_SCHEMA)
+        self.assertEqual(healthy["market_inputs"], ["offers", "quotes"])
+        self.assertIsNone(healthy["reason"])
+        self.assertNotIn(str(self.folder), json.dumps(healthy))
+
+        missing = inspect_display_report_status(self.folder / "absent.json", kind="bubble")
+        self.assertEqual(missing["status"], "MISSING")
+
+        path.write_text("{not json", encoding="utf-8")
+        self.assertEqual(
+            inspect_display_report_status(path, kind="bubble")["status"], "INVALID_JSON"
+        )
+
+        document = _bubble_report_document()
+        document["controlled_inputs"] = True
+        path.write_text(json.dumps(document), encoding="utf-8")
+        rejected = inspect_display_report_status(path, kind="bubble")
+        self.assertEqual(rejected["status"], "REJECTED")
+        self.assertEqual(rejected["reason"], "synthetic_controlled_data")
+
+        document = _bubble_report_document()
+        del document["target"]["market_inputs"]
+        path.write_text(json.dumps(document), encoding="utf-8")
+        rejected = inspect_display_report_status(path, kind="bubble")
+        self.assertEqual(rejected["reason"], "missing_or_mismatched_market_inputs")
+
+        document = _bubble_report_document()
+        document["schema_version"] = "private-gold-research-report-v1"
+        path.write_text(json.dumps(document), encoding="utf-8")
+        self.assertEqual(
+            inspect_display_report_status(path, kind="bubble")["reason"], "schema_mismatch"
+        )
+        self.assertEqual(
+            inspect_display_report_status(path, kind="research")["reason"],
+            "synthetic_controlled_data",
+        )
+
+        path.write_text(json.dumps(_bubble_report_document()), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            inspect_display_report_status(path, kind="other")

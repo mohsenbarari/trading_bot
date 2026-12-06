@@ -29,6 +29,12 @@ Measure factors of the change in the melted-gold premium::
     python scripts/private_gold_research.py bubble \
         --offers market_offers.jsonl --quotes external_quotes.jsonl \
         --output-dir research-out
+
+Score each feature family and the collinearity-pruned full set::
+
+    python scripts/private_gold_research.py bubble-ablation \
+        --offers market_offers.jsonl --quotes external_quotes.jsonl \
+        --output-dir research-out
 """
 
 from __future__ import annotations
@@ -244,6 +250,20 @@ def _build_parser() -> argparse.ArgumentParser:
         bubble.add_argument("--forward-test-from", help="report held-out origins after this timezone-aware instant")
         bubble.add_argument("--controlled-inputs", action="store_true")
         bubble.add_argument("--quiet", action="store_true")
+    ablation = subparsers.add_parser(
+        "bubble-ablation", help="score each feature family and the pruned full set",
+    )
+    ablation.add_argument("--npz-cache", help="cached origins/basis/matrix/feature_names arrays")
+    ablation.add_argument("--offers", help="normalized market offer JSONL export")
+    ablation.add_argument("--quotes", help="external quote JSONL export")
+    ablation.add_argument("--cutoff", help="timezone-aware ISO-8601 replay cutoff")
+    ablation.add_argument("--horizons", nargs="+", default=list(DEFAULT_HORIZONS))
+    ablation.add_argument("--output-dir", required=True)
+    ablation.add_argument("--threads", type=int, default=4, help="LightGBM worker threads")
+    ablation.add_argument("--max-corr", type=float, default=0.95, help="train-only collinearity limit")
+    ablation.add_argument("--forward-test-from", help="report held-out origins after this timezone-aware instant")
+    ablation.add_argument("--controlled-inputs", action="store_true")
+    ablation.add_argument("--quiet", action="store_true")
     return parser
 
 
@@ -327,6 +347,61 @@ def _run_bubble(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_bubble_ablation(args: argparse.Namespace) -> int:
+    from core.market_intelligence.private_gold_bubble_ablation import (
+        ABLATION_REPORT_FILENAME,
+        run_bubble_ablation,
+        run_bubble_ablation_from_npz,
+    )
+
+    if args.threads < 1:
+        raise ResearchInputError("--threads must be positive")
+    if not 0.0 < float(args.max_corr) <= 1.0:
+        raise ResearchInputError("--max-corr must be within (0, 1]")
+    cached = args.npz_cache
+    if cached is not None and (args.offers or args.quotes):
+        raise ResearchInputError("--npz-cache cannot be combined with --offers/--quotes")
+    if cached is None and not (args.offers and args.quotes):
+        raise ResearchInputError("either --npz-cache or both --offers and --quotes are required")
+    directory = guard_output_path(Path(args.output_dir))
+    forward_start = _parse_cutoff(args.forward_test_from)
+    if cached is not None:
+        report = run_bubble_ablation_from_npz(
+            Path(cached), horizons=args.horizons, threads=int(args.threads),
+            max_corr=float(args.max_corr), forward_start=forward_start,
+            controlled=bool(args.controlled_inputs),
+        )
+    else:
+        replay = load_market_replay(
+            Path(args.offers), Path(args.quotes), cutoff_epoch=_parse_cutoff(args.cutoff)
+        )
+        report = run_bubble_ablation(
+            replay, horizons=args.horizons, threads=int(args.threads),
+            max_corr=float(args.max_corr), forward_start=forward_start,
+            controlled=bool(args.controlled_inputs),
+        )
+    path = write_json(report, directory / ABLATION_REPORT_FILENAME, compact=True)
+    if not args.quiet:
+        print(json.dumps({
+            "report": path.name,
+            "feature_columns": report["feature_columns"],
+            "max_corr": report["max_corr"],
+            "horizons": {
+                name: {
+                    "status": block.get("status"),
+                    "holdout_rows": block.get("holdout_rows"),
+                    "ranking": block.get("summary", {}).get("ranking", []),
+                    "best_family": block.get("summary", {}).get("best_direct_transition_family"),
+                    "supported_families": block.get("summary", {}).get("supported_families", []),
+                    "pruned_all_columns": block.get("summary", {}).get("pruned_all_columns"),
+                    "full_all_columns": block.get("summary", {}).get("full_all_columns"),
+                }
+                for name, block in report["horizons"].items()
+            },
+        }, ensure_ascii=False))
+    return 0
+
+
 def _run_fit(args: argparse.Namespace) -> int:
     output_dir = guard_output_path(Path(args.output_dir))
     config = _config_from_args(args)
@@ -387,6 +462,8 @@ def main(argv: list[str] | None = None) -> int:
             return _run_bubble(args)
         if args.command == "bubble-direction":
             return _run_bubble_direction(args)
+        if args.command == "bubble-ablation":
+            return _run_bubble_ablation(args)
         return _run_infer(args)
     except (OSError, OutputPathRejected, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
