@@ -15,6 +15,7 @@ import json
 import math
 from pathlib import Path
 import sys
+import tempfile
 import time
 from typing import Any
 
@@ -41,6 +42,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--data-dir",
         default="/srv/trading-bot/market-data/research-models/bubble-pattern-lab/data",
     )
+    parser.add_argument(
+        "--prod-ledger", default=str(shadow.DEFAULT_PROD_LEDGER_PATH)
+    )
+    parser.add_argument("--merge-tail-cache", action="store_true")
     parser.add_argument("--horizons", default=",".join(shadow.SHADOW_PASS_HORIZONS))
     parser.add_argument("--lookback-days", type=int, default=10)
     parser.add_argument("--embargo-seconds", type=int, default=86_400)
@@ -61,7 +66,9 @@ def _log(msg: str, *, quiet: bool = False) -> None:
         print(f"[bubble-shadow] {msg}", flush=True)
 
 
-def _write_scoreboard(shadow_dir: Path) -> dict[str, Any]:
+def _write_scoreboard(
+    shadow_dir: Path, prod_ledger_path: Path | None = shadow.DEFAULT_PROD_LEDGER_PATH
+) -> dict[str, Any]:
     ledger_path = shadow_dir / "shadow_ledger.sqlite3"
     scoreboard = shadow.build_shadow_scoreboard(ledger_path, pre_maturity_only=True)
     shadow._atomic_write_text(
@@ -71,6 +78,17 @@ def _write_scoreboard(shadow_dir: Path) -> dict[str, Any]:
     shadow._atomic_write_text(
         shadow_dir / "shadow_scoreboard.md",
         shadow.render_shadow_scoreboard_md(scoreboard),
+    )
+    live_vs_prod = shadow.build_live_vs_prod_report(
+        ledger_path, prod_ledger_path, pre_maturity_only=True
+    )
+    shadow._atomic_write_text(
+        shadow_dir / "live_vs_prod_report.json",
+        json.dumps(live_vs_prod, indent=2, ensure_ascii=False) + "\n",
+    )
+    shadow._atomic_write_text(
+        shadow_dir / "live_vs_prod_report.md",
+        shadow.render_live_vs_prod_md(live_vs_prod),
     )
     return scoreboard
 
@@ -84,9 +102,24 @@ def _cmd_train_bundle(args: argparse.Namespace) -> int:
         raise SystemExit(f"missing parquet exports in {data_dir}")
     horizons = tuple(h.strip() for h in args.horizons.split(",") if h.strip())
     quiet = bool(args.quiet)
-    _log(f"loading training tape from {data_dir}", quiet=quiet)
-    tape = build_unified_event_tape(offers_p, quotes_p)
-    dataset = build_lab_bar_dataset(tape)
+    if args.merge_tail_cache:
+        tail_dir = shadow_dir / "tail_cache"
+        shadow.sync_live_postgres_tail(tail_dir, lookback_days=int(args.lookback_days))
+        with tempfile.TemporaryDirectory(dir=shadow_dir, prefix=".train_merge_") as tmp_dir:
+            m_offers, m_quotes, m_stats = shadow.merge_archive_and_tail(
+                data_dir, tail_dir, tmp_dir
+            )
+            _log(
+                f"merged archive+tail: offers={m_stats['archive_offers']}->{m_stats['merged_offers']} "
+                f"quotes={m_stats['archive_quotes']}->{m_stats['merged_quotes']}",
+                quiet=quiet,
+            )
+            tape = build_unified_event_tape(m_offers, m_quotes)
+            dataset = build_lab_bar_dataset(tape)
+    else:
+        _log(f"loading training tape from {data_dir}", quiet=quiet)
+        tape = build_unified_event_tape(offers_p, quotes_p)
+        dataset = build_lab_bar_dataset(tape)
     _log(f"training frozen bundle for horizons={list(horizons)} bars={dataset.n_bars}", quiet=quiet)
     bundle, ttm_state, meta = shadow.train_shadow_bundle(
         dataset,
@@ -277,7 +310,7 @@ def _cmd_tick(args: argparse.Namespace) -> int:
                 settled_rows=settled,
                 message=f"offers_new={sync_stats['offers_new']} quotes_new={sync_stats['quotes_new']}",
             )
-        _write_scoreboard(shadow_dir)
+        _write_scoreboard(shadow_dir, Path(args.prod_ledger) if args.prod_ledger else None)
         _log(
             f"tick OK bar={latest_bar_ep} inserted={inserted} settled={settled} "
             f"offers_total={sync_stats['offers_total']}",
@@ -316,7 +349,10 @@ def main(argv: list[str] | None = None) -> int:
         if rc != 0:
             return rc
     if args.report or not (args.train_bundle or args.forward_smoke or args.tick):
-        _write_scoreboard(Path(args.shadow_dir))
+        _write_scoreboard(
+            Path(args.shadow_dir),
+            Path(args.prod_ledger) if args.prod_ledger else None,
+        )
     return 0
 
 

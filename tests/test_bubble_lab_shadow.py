@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 
@@ -87,7 +88,7 @@ class ShadowModeTests(unittest.TestCase):
         np.testing.assert_allclose(replayed, expected, rtol=1e-5, atol=1e-5)
 
     def test_shadow_bundle_train_save_load_predict_and_ledger_settlement(self) -> None:
-        horizons = ("30m", "60m")
+        horizons = ("30m", "60m", "240m")
         bundle, ttm_state, meta = shadow.train_shadow_bundle(
             self.dataset,
             self.tape,
@@ -103,7 +104,13 @@ class ShadowModeTests(unittest.TestCase):
         self.assertEqual(bundle["horizons"], list(horizons))
         self.assertIn("validation_summary", meta)
         for h in horizons:
-            self.assertEqual(float(bundle["horizon_models"][h]["intraday_weights"][2]), 0.0)
+            intra_w = bundle["horizon_models"][h]["intraday_weights"]
+            over_w = bundle["horizon_models"][h]["overnight_weights"]
+            self.assertEqual(len(intra_w), 4)
+            self.assertEqual(float(intra_w[2]), 0.0)
+            self.assertEqual(float(intra_w[3]), 0.0)
+            self.assertLessEqual(float(over_w[3]), 0.25 + 1e-6)
+        self.assertEqual(float(bundle["horizon_models"]["240m"]["overnight_weights"][2]), 0.0)
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -170,6 +177,108 @@ class ShadowModeTests(unittest.TestCase):
                 self.assertEqual(r["pending"], 1)
                 self.assertIsNotNone(r["mae_bps"])
                 self.assertIsNotNone(r["transition_brier"])
+
+    def test_live_vs_prod_report_joins_2h_and_120m(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shadow_db = root / "shadow.sqlite3"
+            prod_db = root / "prod.sqlite3"
+            bar_ep = 1796500000
+            with shadow.ShadowLedger(shadow_db) as ledger:
+                conn = ledger.connect()
+                rows = []
+                for model_name, pred_chg in (
+                    ("past_state", 5.0),
+                    ("lgbm_quote_spreads", 10.0),
+                    ("lgbm_spreads_plus_patterns", 12.0),
+                    ("granite_ttm_finetuned", 8.0),
+                    ("regime_ensemble_v2", 14.0),
+                ):
+                    rows.append(
+                        (
+                            bar_ep,
+                            "120m",
+                            model_name,
+                            "shadow-test",
+                            120,
+                            20.0,
+                            "2026-12-06T10:00:00+00:00",
+                            bar_ep,
+                            1,
+                            bar_ep + 7200,
+                            0,
+                            -100.0,
+                            "NEGATIVE",
+                            110_000_000.0,
+                            108_900_000.0,
+                            pred_chg,
+                            -100.0 + pred_chg,
+                            25.0,
+                            0.1,
+                            0.1,
+                            0.2,
+                            0.6,
+                            0.0,
+                            0.0,
+                            "TOWARD_PARITY",
+                            "[]",
+                            "2026-12-06T12:00:00+00:00",
+                            bar_ep + 7200,
+                            -75.0,
+                            25.0,
+                            "TOWARD_PARITY",
+                            abs(25.0 - pred_chg),
+                            25.0,
+                            1,
+                            0.3,
+                        )
+                    )
+                conn.executemany(
+                    """
+                    INSERT INTO shadow_predictions (
+                        bar_end_epoch, horizon, model, bundle_id, minutes, threshold_bps,
+                        emitted_at_utc, emitted_epoch, is_pre_maturity, target_epoch, crosses_overnight,
+                        start_bubble_bps, start_zone, parity_price_toman, abshodeh_price_toman,
+                        pred_change_bps, pred_final_bps, sigma_bps,
+                        prob_stable, prob_more_negative, prob_more_positive,
+                        prob_toward_parity, prob_enter_positive, prob_enter_negative,
+                        predicted_state, top_active_patterns_json,
+                        matured_at_utc, matched_bar_epoch, actual_final_bps, actual_change_bps,
+                        actual_state, abs_error_bps, zero_abs_error_bps, dir_hit, brier_score
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    rows,
+                )
+                conn.commit()
+            pconn = sqlite3.connect(prod_db)
+            pconn.execute(
+                """
+                CREATE TABLE private_gold_prediction_ledger (
+                    bar_end_epoch INTEGER,
+                    horizon TEXT,
+                    raw_pred_basis_change_bps REAL,
+                    realized_bps REAL
+                )
+                """
+            )
+            pconn.execute(
+                "INSERT INTO private_gold_prediction_ledger VALUES (?, '2h', ?, ?)",
+                (bar_ep, -5.0, 25.0),
+            )
+            pconn.commit()
+            pconn.close()
+
+            report = shadow.build_live_vs_prod_report(shadow_db, prod_db, pre_maturity_only=True)
+            self.assertEqual(report["distinct_tehran_days"], 1)
+            self.assertEqual(report["matured_ensemble_rows"], 1)
+            self.assertEqual(report["promotion_readiness"]["status"], "COLLECTING")
+            overlap = {(r["horizon"], r["model"]): r for r in report["prod_overlap"]}
+            self.assertEqual(overlap[("120m", "live_old_prod")]["mae_bps"], 30.0)
+            self.assertEqual(overlap[("120m", "regime_ensemble_v2")]["mae_bps"], 11.0)
+            self.assertEqual(overlap[("120m", "regime_ensemble_v2")]["mae_toman"], 121_000)
+            md = shadow.render_live_vs_prod_md(report)
+            self.assertIn("Head-to-Head Overlapping Bars", md)
+            self.assertIn("live_old_prod", md)
 
 
 if __name__ == "__main__":

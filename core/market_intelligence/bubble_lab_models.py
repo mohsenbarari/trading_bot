@@ -53,6 +53,8 @@ STEP1_MODELS: tuple[str, ...] = (
 )
 STEP2_MODELS: tuple[str, ...] = ("granite_ttm_finetuned", "tabicl_zero_shot")
 ENSEMBLE_MODELS: tuple[str, ...] = ("regime_ensemble_v2",)
+TTM_MAX_OVERNIGHT_MINUTES: int = 120
+PAST_STATE_MAX_OVERNIGHT_WEIGHT: float = 0.25
 ALL_MODELS: tuple[str, ...] = STEP1_MODELS + STEP2_MODELS + ENSEMBLE_MODELS
 
 NAN_BPS = float("nan")
@@ -2093,6 +2095,7 @@ def _solve_shrunk_mae_weights(
     target: np.ndarray,
     *,
     min_weight_sum: float = 0.25,
+    max_weights: Sequence[float] | None = None,
 ) -> np.ndarray:
     """Solve non-negative shrunk weights (min_weight_sum <= sum <= 1) minimizing MAE."""
 
@@ -2101,23 +2104,43 @@ def _solve_shrunk_mae_weights(
     n, k = preds_matrix.shape
     if k == 0:
         return np.zeros(0, dtype=np.float64)
+    upper = (
+        np.ones(k, dtype=np.float64)
+        if max_weights is None
+        else np.clip(np.asarray(max_weights, dtype=np.float64), 0.0, 1.0)
+    )
+    if upper.shape != (k,):
+        raise ValueError(f"max_weights shape {upper.shape} != ({k},)")
+    max_possible = float(np.sum(upper))
+    if max_possible <= 1e-9:
+        return np.zeros(k, dtype=np.float64)
+    min_sum = min(float(np.clip(min_weight_sum, 0.0, 1.0)), max_possible)
+    init_sum = min(1.0, max_possible)
+    prop_init = upper * (init_sum / max_possible)
     if n < 15:
-        return np.full(k, 1.0 / k, dtype=np.float64)
-    min_sum = float(np.clip(min_weight_sum, 0.0, 1.0))
+        return prop_init
+
     candidates: list[np.ndarray] = [
-        np.full(k, min_sum / k, dtype=np.float64),
-        np.full(k, 1.0 / k, dtype=np.float64),
+        upper * (min_sum / max_possible),
+        prop_init,
     ]
-    for idx in range(k):
-        scaled = np.zeros(k, dtype=np.float64)
-        scaled[idx] = max(min_sum, 0.25)
-        candidates.append(scaled)
-        half = np.zeros(k, dtype=np.float64)
-        half[idx] = 0.5
-        candidates.append(half)
-        unit = np.zeros(k, dtype=np.float64)
-        unit[idx] = 1.0
-        candidates.append(unit)
+    active_idx = [idx for idx in range(k) if float(upper[idx]) > 1e-9]
+    for idx in active_idx:
+        cap = float(upper[idx])
+        for level in (max(min_sum, 0.25), 0.5, cap):
+            w = np.zeros(k, dtype=np.float64)
+            w[idx] = min(cap, level)
+            rem = min_sum - float(w[idx])
+            if rem > 1e-9:
+                other_cap = sum(float(upper[j]) for j in active_idx if j != idx)
+                if other_cap >= rem - 1e-9:
+                    for j in active_idx:
+                        if j != idx:
+                            w[j] = float(upper[j]) * (rem / other_cap)
+                else:
+                    continue
+            if float(np.sum(w)) <= 1.0 + 1e-9 and np.all(w <= upper + 1e-9):
+                candidates.append(w)
 
     def _objective(weights: np.ndarray) -> float:
         err = target - preds_matrix @ weights
@@ -2126,9 +2149,9 @@ def _solve_shrunk_mae_weights(
     try:
         res = minimize(
             _objective,
-            np.full(k, 1.0 / k, dtype=np.float64),
+            prop_init,
             method="SLSQP",
-            bounds=[(0.0, 1.0)] * k,
+            bounds=[(0.0, float(u)) for u in upper.tolist()],
             constraints=[
                 {"type": "ineq", "fun": lambda w: 1.0 - float(np.sum(w))},
                 {"type": "ineq", "fun": lambda w: float(np.sum(w)) - min_sum},
@@ -2136,17 +2159,25 @@ def _solve_shrunk_mae_weights(
             options={"maxiter": 100, "ftol": 1e-6},
         )
         if res.success and np.all(np.isfinite(res.x)):
-            w_opt = np.clip(res.x, 0.0, 1.0)
+            w_opt = np.clip(res.x, 0.0, upper)
             total = float(np.sum(w_opt))
             if total > 1.0:
                 w_opt = w_opt / total
-            elif total < min_sum:
-                w_opt = (
-                    w_opt * (min_sum / total)
-                    if total > 1e-6
-                    else np.full(k, min_sum / k, dtype=np.float64)
-                )
-            candidates.append(w_opt)
+            elif total < min_sum - 1e-6:
+                if total > 1e-6:
+                    scale = min_sum / total
+                    if np.all(w_opt * scale <= upper + 1e-9):
+                        w_opt = np.clip(w_opt * scale, 0.0, upper)
+                    else:
+                        w_opt = upper * (min_sum / max_possible)
+                else:
+                    w_opt = upper * (min_sum / max_possible)
+            if (
+                float(np.sum(w_opt)) >= min_sum - 1e-6
+                and float(np.sum(w_opt)) <= 1.0 + 1e-6
+                and np.all(w_opt <= upper + 1e-6)
+            ):
+                candidates.append(np.clip(w_opt, 0.0, upper))
     except Exception:
         pass
 
@@ -2231,6 +2262,7 @@ def build_regime_ensemble_predictions(
         "lgbm_quote_spreads",
         "lgbm_spreads_plus_patterns",
         "granite_ttm_finetuned",
+        "past_state",
     ),
 ) -> dict[str, list[ModelPrediction]]:
     """Build leak-free regime-aware intraday/overnight point + transition ensemble."""
@@ -2304,36 +2336,37 @@ def build_regime_ensemble_predictions(
             val_target = target[val_rows]
             val_over_mask = overnight[val_rows]
             eval_over_mask = overnight[eval_idx]
-            non_ttm_cols = [
-                i
-                for i, (name, _) in enumerate(available_reg)
-                if name != "granite_ttm_finetuned"
+            intra_upper = [
+                0.0 if name in ("granite_ttm_finetuned", "past_state") else 1.0
+                for name, _ in available_reg
             ]
-            if non_ttm_cols:
-                intra_mask = (
-                    ~val_over_mask
-                    if np.count_nonzero(~val_over_mask) >= 20
-                    else np.ones(val_rows.size, dtype=bool)
+            intra_mask = (
+                ~val_over_mask
+                if np.count_nonzero(~val_over_mask) >= 20
+                else np.ones(val_rows.size, dtype=bool)
+            )
+            if sum(intra_upper) > 0.0:
+                intra_w = _solve_shrunk_mae_weights(
+                    val_reg_matrix[intra_mask],
+                    val_target[intra_mask],
+                    max_weights=intra_upper,
                 )
-                sub_w = _solve_shrunk_mae_weights(
-                    val_reg_matrix[intra_mask][:, non_ttm_cols],
+            else:
+                intra_w = _solve_shrunk_mae_weights(
+                    val_reg_matrix[intra_mask],
                     val_target[intra_mask],
                 )
-                intra_w = np.zeros(len(available_reg), dtype=np.float64)
-                for sub_pos, full_pos in enumerate(non_ttm_cols):
-                    intra_w[full_pos] = float(sub_w[sub_pos])
-            else:
-                pooled_w = _solve_shrunk_mae_weights(val_reg_matrix, val_target)
-                intra_w = (
-                    _solve_shrunk_mae_weights(
-                        val_reg_matrix[~val_over_mask], val_target[~val_over_mask]
-                    )
-                    if np.count_nonzero(~val_over_mask) >= 20
-                    else pooled_w
-                )
+            over_upper = [
+                0.0
+                if (name == "granite_ttm_finetuned" and int(labels.minutes) > TTM_MAX_OVERNIGHT_MINUTES)
+                else (PAST_STATE_MAX_OVERNIGHT_WEIGHT if name == "past_state" else 1.0)
+                for name, _ in available_reg
+            ]
             over_w = (
                 _solve_shrunk_mae_weights(
-                    val_reg_matrix[val_over_mask], val_target[val_over_mask]
+                    val_reg_matrix[val_over_mask],
+                    val_target[val_over_mask],
+                    max_weights=over_upper if sum(over_upper) > 0.0 else None,
                 )
                 if np.count_nonzero(val_over_mask) >= 15
                 else intra_w.copy()
@@ -2373,7 +2406,7 @@ def build_regime_ensemble_predictions(
             prob_evals: list[np.ndarray] = []
             past_pred = by_key.get((horizon, int(fold.fold_index), "past_state"))
             prob_pool: list[tuple[str, ModelPrediction]] = list(available_reg)
-            if past_pred is not None:
+            if past_pred is not None and all(n != "past_state" for n, _ in prob_pool):
                 prob_pool.insert(0, ("past_state", past_pred))
             for pname, ppred in prob_pool:
                 if (

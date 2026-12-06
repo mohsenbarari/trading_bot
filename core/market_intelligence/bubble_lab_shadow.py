@@ -41,6 +41,8 @@ from core.market_intelligence.bubble_lab_calendar import (
     zone_names,
 )
 from core.market_intelligence.bubble_lab_models import (
+    PAST_STATE_MAX_OVERNIGHT_WEIGHT,
+    TTM_MAX_OVERNIGHT_MINUTES,
     GraniteTTMHarness,
     _empirical_probs_by_regime,
     _past_state_priors_for_rows,
@@ -88,6 +90,9 @@ SHADOW_MODELS: tuple[str, ...] = (
 )
 DEFAULT_SHADOW_DIR = Path(
     "/srv/trading-bot/market-data/research-models/bubble-pattern-lab-shadow"
+)
+DEFAULT_PROD_LEDGER_PATH = Path(
+    "/srv/trading-bot/market-data/state/coin-estimator/coin-estimator/private-gold-calibration.sqlite3"
 )
 POSTGRES_CONTAINER = "market-private-pipeline-primary-market-database-1"
 OFFER_FORMS = {"PHYSICAL", "PAPER_NORMAL", "PAPER_REVERSE", "PAPER_SWIM"}
@@ -605,7 +610,12 @@ def train_shadow_bundle(
         )
 
         val_reg_matrix = np.column_stack(
-            [art["val_quote_pred"], art["val_pat_pred"], val_ttm_pred]
+            [
+                art["val_quote_pred"],
+                art["val_pat_pred"],
+                val_ttm_pred,
+                art["val_past_pred"],
+            ]
         )
         val_target = target[h_val_idx]
         intra_mask = (
@@ -618,12 +628,19 @@ def train_shadow_bundle(
             val_target[intra_mask],
             min_weight_sum=0.25,
         )
-        intra_w = np.array([float(intra_sub[0]), float(intra_sub[1]), 0.0], dtype=np.float64)
+        intra_w = np.array(
+            [float(intra_sub[0]), float(intra_sub[1]), 0.0, 0.0], dtype=np.float64
+        )
+        ttm_over_cap = (
+            1.0 if int(labels.minutes) <= TTM_MAX_OVERNIGHT_MINUTES else 0.0
+        )
+        over_upper = [1.0, 1.0, ttm_over_cap, PAST_STATE_MAX_OVERNIGHT_WEIGHT]
         over_w = (
             _solve_shrunk_mae_weights(
                 val_reg_matrix[val_over_mask],
                 val_target[val_over_mask],
                 min_weight_sum=0.25,
+                max_weights=over_upper,
             )
             if np.count_nonzero(val_over_mask) >= 15
             else intra_w.copy()
@@ -654,6 +671,8 @@ def train_shadow_bundle(
             if zero_mae > 0
             else 0.0,
             "patterns_selected": int(art["selected_pattern_count"]),
+            "overnight_ttm_weight": round(float(over_w[2]), 4),
+            "overnight_past_weight": round(float(over_w[3]), 4),
         }
 
         final_horizons[horizon] = {
@@ -672,6 +691,12 @@ def train_shadow_bundle(
             "val_res_ttm": val_ttm_res.astype(np.float32),
             "val_over_mask": val_over_mask.astype(bool),
             "sigma_ensemble": float(sigma_ens),
+            "reg_weight_names": [
+                "lgbm_quote_spreads",
+                "lgbm_spreads_plus_patterns",
+                "granite_ttm_finetuned",
+                "past_state",
+            ],
             "intraday_weights": intra_w.astype(np.float64),
             "overnight_weights": over_w.astype(np.float64),
             "prob_names": prob_names,
@@ -902,9 +927,12 @@ def predict_shadow_bars(
             float(threshold_bps),
         )
 
-        reg_mat = np.column_stack([quote_pred, pat_pred, ttm_pred])
         intra_w = np.asarray(art["intraday_weights"], dtype=np.float64)
         over_w = np.asarray(art["overnight_weights"], dtype=np.float64)
+        if intra_w.size == 4:
+            reg_mat = np.column_stack([quote_pred, pat_pred, ttm_pred, past_pred])
+        else:
+            reg_mat = np.column_stack([quote_pred, pat_pred, ttm_pred])
         ens_pred = np.where(crosses_ov, reg_mat @ over_w, reg_mat @ intra_w)
 
         prob_w = np.asarray(art["prob_weights"], dtype=np.float64)
@@ -1207,6 +1235,86 @@ def sync_live_postgres_tail(
         "offers_total": int(merged_offers_pl.height),
         "quotes_new": int(new_quotes_pl.height),
         "quotes_total": int(merged_quotes_pl.height),
+    }
+
+
+def merge_archive_and_tail(
+    data_dir: str | Path,
+    tail_dir: str | Path,
+    out_dir: str | Path,
+) -> tuple[Path, Path, dict[str, int]]:
+    """Merge frozen research Parquets with recent tail-cache Parquets without duplicates."""
+
+    import polars as pl
+
+    arch = Path(data_dir)
+    tail = Path(tail_dir)
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+
+    offers_arch = pl.read_parquet(arch / "offers.parquet")
+    quotes_arch = pl.read_parquet(arch / "quotes.parquet")
+    arch_offers_rows = int(offers_arch.height)
+    arch_quotes_rows = int(quotes_arch.height)
+
+    offers_tail_path = tail / "offers.parquet"
+    if offers_tail_path.exists():
+        offers_tail = pl.read_parquet(offers_tail_path).select(
+            [pl.col(c).cast(offers_arch.schema[c]) for c in offers_arch.columns if c in pl.read_parquet_schema(offers_tail_path)]
+        )
+        merged_offers = pl.concat([offers_arch, offers_tail], how="diagonal_relaxed")
+    else:
+        merged_offers = offers_arch
+    offer_dedup = [
+        c
+        for c in (
+            "occurred_epoch",
+            "available_epoch",
+            "source_sequence",
+            "trade_form",
+            "settlement",
+            "side",
+            "raw_price_toman",
+            "quantity",
+        )
+        if c in merged_offers.columns
+    ]
+    if offer_dedup:
+        merged_offers = merged_offers.unique(subset=offer_dedup, keep="last")
+    offer_sort = [
+        c for c in ("occurred_epoch", "available_epoch", "source_sequence") if c in merged_offers.columns
+    ]
+    if offer_sort:
+        merged_offers = merged_offers.sort(offer_sort)
+
+    quotes_tail_path = tail / "quotes.parquet"
+    if quotes_tail_path.exists():
+        quotes_tail = pl.read_parquet(quotes_tail_path).select(
+            [pl.col(c).cast(quotes_arch.schema[c]) for c in quotes_arch.columns if c in pl.read_parquet_schema(quotes_tail_path)]
+        )
+        merged_quotes = pl.concat([quotes_arch, quotes_tail], how="diagonal_relaxed")
+    else:
+        merged_quotes = quotes_arch
+    quote_dedup = [
+        c for c in ("occurred_epoch", "available_epoch", "series", "price") if c in merged_quotes.columns
+    ]
+    if quote_dedup:
+        merged_quotes = merged_quotes.unique(subset=quote_dedup, keep="last")
+    quote_sort = [
+        c for c in ("occurred_epoch", "available_epoch", "series") if c in merged_quotes.columns
+    ]
+    if quote_sort:
+        merged_quotes = merged_quotes.sort(quote_sort)
+
+    out_offers = out / "offers.parquet"
+    out_quotes = out / "quotes.parquet"
+    merged_offers.write_parquet(out_offers, compression="zstd")
+    merged_quotes.write_parquet(out_quotes, compression="zstd")
+    return out_offers, out_quotes, {
+        "archive_offers": arch_offers_rows,
+        "archive_quotes": arch_quotes_rows,
+        "merged_offers": int(merged_offers.height),
+        "merged_quotes": int(merged_quotes.height),
     }
 
 
@@ -1664,6 +1772,334 @@ def render_shadow_scoreboard_md(scoreboard: dict[str, Any]) -> str:
             lines.append(
                 f"| {r['horizon']} | {r['model']} | {r['emitted']} | {r['pending']} | "
                 f"{r['matured']} | {mae_s} | {z_s} | {sk_s} | {da_s} | {tb_s} |"
+            )
+        lines.append("")
+    return "\n".join(lines) + "\n"
+
+
+def _summarize_settled_slice(
+    rows: list[tuple[float, float, float, int | None, float | None, float]],
+) -> dict[str, Any]:
+    """Compute bps + Toman/mesghal + Brier metrics over settled prediction tuples."""
+
+    if not rows:
+        return {
+            "n": 0,
+            "mae_bps": None,
+            "zero_mae_bps": None,
+            "skill_pct": None,
+            "mae_toman": None,
+            "zero_mae_toman": None,
+            "toman_saved": None,
+            "dir_acc": None,
+            "dir_n": 0,
+            "transition_brier": None,
+        }
+    abs_err = np.asarray([r[0] for r in rows], dtype=np.float64)
+    zero_err = np.asarray([r[1] for r in rows], dtype=np.float64)
+    parity = np.asarray([r[2] for r in rows], dtype=np.float64)
+    toman_per_bp = np.where(np.isfinite(parity) & (parity > 0.0), parity / 10_000.0, 11_000.0)
+    mae_bps = float(np.mean(abs_err))
+    zero_bps = float(np.mean(zero_err))
+    mae_t = float(np.mean(abs_err * toman_per_bp))
+    zero_t = float(np.mean(zero_err * toman_per_bp))
+    dirs = [int(r[3]) for r in rows if r[3] is not None]
+    briers = [float(r[4]) for r in rows if r[4] is not None and math.isfinite(float(r[4]))]
+    return {
+        "n": int(abs_err.size),
+        "mae_bps": round(mae_bps, 2),
+        "zero_mae_bps": round(zero_bps, 2),
+        "skill_pct": round(100.0 * (1.0 - mae_bps / zero_bps), 2) if zero_bps > 0.0 else None,
+        "mae_toman": int(round(mae_t)),
+        "zero_mae_toman": int(round(zero_t)),
+        "toman_saved": int(round(zero_t - mae_t)),
+        "dir_acc": round(float(np.mean(dirs)), 3) if dirs else None,
+        "dir_n": len(dirs),
+        "transition_brier": round(float(np.mean(briers)), 4) if briers else None,
+    }
+
+
+def build_live_vs_prod_report(
+    shadow_ledger_path: str | Path,
+    prod_ledger_path: str | Path | None = DEFAULT_PROD_LEDGER_PATH,
+    *,
+    pre_maturity_only: bool = True,
+) -> dict[str, Any]:
+    """Build live Shadow settlement scorecard and head-to-head overlap vs production ledger."""
+
+    s_path = Path(shadow_ledger_path)
+    now_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    if not s_path.exists():
+        return {
+            "generated_at_utc": now_utc,
+            "pre_maturity_only": pre_maturity_only,
+            "distinct_tehran_days": 0,
+            "matured_ensemble_rows": 0,
+            "bundle_ids": [],
+            "shadow_slices": [],
+            "prod_overlap": [],
+            "promotion_readiness": {
+                "status": "COLLECTING",
+                "reason": "Shadow ledger does not exist yet.",
+            },
+        }
+
+    s_conn = sqlite3.connect(f"file:{s_path}?mode=ro", uri=True)
+    try:
+        filter_sql = "is_pre_maturity = 1 AND " if pre_maturity_only else ""
+        settled = s_conn.execute(
+            f"""
+            SELECT bar_end_epoch, horizon, minutes, model, bundle_id, crosses_overnight,
+                   parity_price_toman, threshold_bps, pred_change_bps, actual_change_bps,
+                   abs_error_bps, zero_abs_error_bps, dir_hit, brier_score
+            FROM shadow_predictions
+            WHERE {filter_sql} matured_at_utc IS NOT NULL
+              AND abs_error_bps IS NOT NULL
+              AND zero_abs_error_bps IS NOT NULL
+            ORDER BY minutes ASC, bar_end_epoch ASC, model ASC
+            """
+        ).fetchall()
+    finally:
+        s_conn.close()
+
+    from datetime import timedelta
+
+    tehran_tz = timezone(timedelta(hours=3, minutes=30))
+    tehran_days: set[str] = set()
+    bundle_ids: set[str] = set()
+    matured_ens = 0
+    buckets: dict[tuple[str, int, str, str], list[tuple[float, float, float, int | None, float | None, float]]] = {}
+    shadow_index: dict[tuple[int, str, str], tuple[float, float, float, float, float, int]] = {}
+
+    for (
+        bar_ep,
+        horizon,
+        minutes,
+        model_name,
+        bundle_id,
+        crosses_ov,
+        parity,
+        thr_bps,
+        pred_chg,
+        act_chg,
+        abs_err,
+        zero_err,
+        dir_hit,
+        brier,
+    ) in settled:
+        ep_i = int(bar_ep)
+        h_s = str(horizon)
+        m_s = str(model_name)
+        m_i = int(minutes)
+        bundle_ids.add(str(bundle_id))
+        if m_s == "regime_ensemble_v2":
+            matured_ens += 1
+            tehran_days.add(datetime.fromtimestamp(ep_i, tehran_tz).strftime("%Y-%m-%d"))
+        tup = (
+            float(abs_err),
+            float(zero_err),
+            float(parity),
+            int(dir_hit) if dir_hit is not None else None,
+            float(brier) if brier is not None else None,
+            float(thr_bps),
+        )
+        for slice_name in ("all", "overnight" if int(crosses_ov) else "intraday"):
+            buckets.setdefault((h_s, m_i, slice_name, m_s), []).append(tup)
+        shadow_index[(ep_i, h_s, m_s)] = (
+            float(pred_chg),
+            float(act_chg),
+            float(parity),
+            float(thr_bps),
+            float(brier) if brier is not None else float("nan"),
+            int(crosses_ov),
+        )
+
+    shadow_slices: list[dict[str, Any]] = []
+    slice_order = {"all": 0, "intraday": 1, "overnight": 2}
+    for (h_s, m_i, slice_name, m_s), rows in sorted(
+        buckets.items(), key=lambda kv: (kv[0][1], slice_order[kv[0][2]], kv[0][3])
+    ):
+        stats = _summarize_settled_slice(rows)
+        shadow_slices.append(
+            {
+                "horizon": h_s,
+                "minutes": m_i,
+                "regime_slice": slice_name,
+                "model": m_s,
+                **stats,
+            }
+        )
+
+    prod_overlap: list[dict[str, Any]] = []
+    p_path = Path(prod_ledger_path) if prod_ledger_path is not None else None
+    if p_path is not None and p_path.exists():
+        p_conn = sqlite3.connect(f"file:{p_path}?mode=ro", uri=True)
+        try:
+            p_rows = p_conn.execute(
+                """
+                SELECT bar_end_epoch, horizon, raw_pred_basis_change_bps
+                FROM private_gold_prediction_ledger
+                WHERE horizon IN ('15m', '2h')
+                  AND raw_pred_basis_change_bps IS NOT NULL
+                """
+            ).fetchall()
+        finally:
+            p_conn.close()
+        prod_map: dict[tuple[int, str], float] = {
+            (int(ep), "15m" if ph == "15m" else "120m"): float(raw_chg)
+            for ep, ph, raw_chg in p_rows
+        }
+        for horizon in ("15m", "120m"):
+            # Anchor overlapping epochs on the champion rows so all candidates match cleanly.
+            overlap_eps = sorted(
+                {
+                    ep
+                    for (ep, h_k, m_k) in shadow_index
+                    if h_k == horizon
+                    and m_k == "regime_ensemble_v2"
+                    and (ep, horizon) in prod_map
+                }
+            )
+            if not overlap_eps:
+                continue
+            zero_tuples: list[tuple[float, float, float, int | None, float | None, float]] = []
+            prod_tuples: list[tuple[float, float, float, int | None, float | None, float]] = []
+            for ep in overlap_eps:
+                _, act, par, thr, _br, _ov = shadow_index[(ep, horizon, "regime_ensemble_v2")]
+                p_chg = prod_map[(ep, horizon)]
+                d_hit = int(np.sign(p_chg) == np.sign(act)) if abs(act) >= thr else None
+                prod_tuples.append((abs(act - p_chg), abs(act), par, d_hit, None, thr))
+                zero_tuples.append((abs(act), abs(act), par, None, None, thr))
+            prod_overlap.append(
+                {"horizon": horizon, "model": "live_old_prod", **_summarize_settled_slice(prod_tuples)}
+            )
+            prod_overlap.append(
+                {"horizon": horizon, "model": "zero_change", **_summarize_settled_slice(zero_tuples)}
+            )
+            for m_name in SHADOW_MODELS:
+                m_tuples = []
+                for ep in overlap_eps:
+                    row = shadow_index.get((ep, horizon, m_name))
+                    if row is None:
+                        continue
+                    pred_chg, act, par, thr, br, _ov = row
+                    d_hit = int(np.sign(pred_chg) == np.sign(act)) if abs(act) >= thr else None
+                    m_tuples.append(
+                        (
+                            abs(act - pred_chg),
+                            abs(act),
+                            par,
+                            d_hit,
+                            br if math.isfinite(br) else None,
+                            thr,
+                        )
+                    )
+                if m_tuples:
+                    prod_overlap.append(
+                        {"horizon": horizon, "model": m_name, **_summarize_settled_slice(m_tuples)}
+                    )
+
+    ens_all = [r for r in shadow_slices if r["regime_slice"] == "all" and r["model"] == "regime_ensemble_v2"]
+    pos_horizons = [r["horizon"] for r in ens_all if (r["skill_pct"] or 0.0) > 0.0]
+    if len(tehran_days) < 7 or matured_ens < 50:
+        promo_status = "COLLECTING"
+        promo_reason = (
+            f"Collected {len(tehran_days)}/7 distinct Tehran days "
+            f"and {matured_ens}/50 matured regime_ensemble_v2 rows."
+        )
+    else:
+        beats_zero_majority = len(ens_all) > 0 and len(pos_horizons) > len(ens_all) / 2.0
+        overlap_ens = {r["horizon"]: r for r in prod_overlap if r["model"] == "regime_ensemble_v2"}
+        overlap_prod = {r["horizon"]: r for r in prod_overlap if r["model"] == "live_old_prod"}
+        beats_prod = all(
+            (overlap_ens[h]["mae_bps"] or 1e9) < (overlap_prod[h]["mae_bps"] or -1.0)
+            for h in overlap_ens
+            if h in overlap_prod
+        )
+        if beats_zero_majority and (not overlap_ens or beats_prod):
+            promo_status = "PASS"
+            promo_reason = (
+                f"Beating zero_change on {len(pos_horizons)}/{len(ens_all)} horizons "
+                f"over {len(tehran_days)} Tehran days and outperforming live_old_prod."
+            )
+        elif pos_horizons:
+            promo_status = "WATCH"
+            promo_reason = (
+                f"Positive on {len(pos_horizons)}/{len(ens_all)} horizons "
+                f"over {len(tehran_days)} Tehran days; continue observation."
+            )
+        else:
+            promo_status = "HOLD"
+            promo_reason = "No matured horizon is currently outperforming zero_change."
+
+    return {
+        "generated_at_utc": now_utc,
+        "pre_maturity_only": pre_maturity_only,
+        "distinct_tehran_days": len(tehran_days),
+        "matured_ensemble_rows": matured_ens,
+        "bundle_ids": sorted(bundle_ids),
+        "shadow_slices": shadow_slices,
+        "prod_overlap": prod_overlap,
+        "promotion_readiness": {
+            "status": promo_status,
+            "reason": promo_reason,
+            "positive_horizons": pos_horizons,
+        },
+    }
+
+
+def render_live_vs_prod_md(report: dict[str, Any]) -> str:
+    """Render readable Markdown live Shadow vs production ledger report."""
+
+    pr = report.get("promotion_readiness", {})
+    lines = [
+        "# Bubble Pattern Lab - Live Shadow vs Production Ledger Report",
+        "",
+        f"- generated_at_utc: `{report.get('generated_at_utc', '')}`",
+        f"- distinct_tehran_days: `{report.get('distinct_tehran_days', 0)}`",
+        f"- matured_ensemble_rows: `{report.get('matured_ensemble_rows', 0)}`",
+        f"- bundle_ids: `{', '.join(report.get('bundle_ids', []))}`",
+        f"- promotion_readiness: **`{pr.get('status', 'COLLECTING')}`** — {pr.get('reason', '')}",
+        "",
+    ]
+    overlap = report.get("prod_overlap", [])
+    if overlap:
+        lines.append("## Head-to-Head Overlapping Bars vs Live Production Ledger")
+        lines.append("")
+        lines.append(
+            "| horizon | model | n | mae_bps | zero_bps | skill% | mae_toman | toman_saved | dir_acc |"
+        )
+        lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|")
+        for r in overlap:
+            mae_s = f"{r['mae_bps']:.2f}" if r["mae_bps"] is not None else "—"
+            z_s = f"{r['zero_mae_bps']:.2f}" if r["zero_mae_bps"] is not None else "—"
+            sk_s = f"{r['skill_pct']:+.2f}%" if r["skill_pct"] is not None else "—"
+            mt_s = f"{r['mae_toman']:,}" if r["mae_toman"] is not None else "—"
+            ts_s = f"{r['toman_saved']:+,}" if r["toman_saved"] is not None else "—"
+            da_s = f"{r['dir_acc']:.3f}" if r["dir_acc"] is not None else "—"
+            lines.append(
+                f"| {r['horizon']} | {r['model']} | {r['n']} | {mae_s} | {z_s} | {sk_s} | {mt_s} | {ts_s} | {da_s} |"
+            )
+        lines.append("")
+    slices = report.get("shadow_slices", [])
+    if slices:
+        lines.append("## Matured Shadow Performance (`all` / `intraday` / `overnight`)")
+        lines.append("")
+        lines.append(
+            "| horizon | slice | model | n | mae_bps | zero_bps | skill% | mae_toman | toman_saved | dir_acc | t_brier |"
+        )
+        lines.append("|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+        for r in slices:
+            mae_s = f"{r['mae_bps']:.2f}" if r["mae_bps"] is not None else "—"
+            z_s = f"{r['zero_mae_bps']:.2f}" if r["zero_mae_bps"] is not None else "—"
+            sk_s = f"{r['skill_pct']:+.2f}%" if r["skill_pct"] is not None else "—"
+            mt_s = f"{r['mae_toman']:,}" if r["mae_toman"] is not None else "—"
+            ts_s = f"{r['toman_saved']:+,}" if r["toman_saved"] is not None else "—"
+            da_s = f"{r['dir_acc']:.3f}" if r["dir_acc"] is not None else "—"
+            tb_s = f"{r['transition_brier']:.4f}" if r["transition_brier"] is not None else "—"
+            lines.append(
+                f"| {r['horizon']} | {r['regime_slice']} | {r['model']} | {r['n']} | "
+                f"{mae_s} | {z_s} | {sk_s} | {mt_s} | {ts_s} | {da_s} | {tb_s} |"
             )
         lines.append("")
     return "\n".join(lines) + "\n"

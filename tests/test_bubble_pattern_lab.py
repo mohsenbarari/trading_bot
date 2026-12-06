@@ -1045,6 +1045,14 @@ class ModelHarnessTests(unittest.TestCase):
                 float(fold_pred.notes["intraday_weights"].get("granite_ttm_finetuned", 0.0)),
                 0.0,
             )
+            self.assertEqual(
+                float(fold_pred.notes["intraday_weights"].get("past_state", 0.0)),
+                0.0,
+            )
+            self.assertLessEqual(
+                float(fold_pred.notes["overnight_weights"].get("past_state", 0.0)),
+                lab_models.PAST_STATE_MAX_OVERNIGHT_WEIGHT + 1e-6,
+            )
             self.assertNotIn("empirical_ensemble", fold_pred.notes["prob_weights"])
             np.testing.assert_allclose(prob_w, 1.0, atol=1e-4)
 
@@ -1060,6 +1068,87 @@ class ModelHarnessTests(unittest.TestCase):
         self.assertEqual(len(gate), 1)
         self.assertEqual(gate[0]["horizon"], horizon)
         self.assertIn(gate[0]["status"], ("PASS", "WATCH", "HOLD"))
+
+    def test_phase2c_solver_caps_and_overnight_ttm_gating(self) -> None:
+        rng = np.random.default_rng(7)
+        target = rng.normal(0.0, 10.0, size=60)
+        preds = np.column_stack(
+            [
+                rng.normal(0.0, 8.0, size=60),
+                rng.normal(0.0, 8.0, size=60),
+                target * 0.99,  # artificially perfect column 2 capped to 0.0
+                target * 0.99,  # artificially perfect column 3 capped to 0.25
+            ]
+        )
+        w = lab_models._solve_shrunk_mae_weights(
+            preds, target, min_weight_sum=0.25, max_weights=[1.0, 1.0, 0.0, 0.25]
+        )
+        self.assertEqual(w.shape, (4,))
+        self.assertEqual(float(w[2]), 0.0)
+        self.assertLessEqual(float(w[3]), 0.25 + 1e-6)
+        self.assertGreaterEqual(float(np.sum(w)), 0.25 - 1e-6)
+        self.assertLessEqual(float(np.sum(w)), 1.0 + 1e-6)
+
+        horizon = "240m"
+        labels_240 = cal.label_trading_time_horizons(
+            self.dataset.bar_end_epoch,
+            self.dataset.bubble_bps,
+            (cal.horizon_spec(horizon),),
+        )
+        lbl = labels_240[horizon]
+        val_idx = np.arange(0, 120, dtype=np.int64)
+        eval_idx = np.arange(120, self.dataset.n_bars, dtype=np.int64)
+        train_idx = np.arange(0, 80, dtype=np.int64)
+        fold = cal.WalkForwardFold(
+            fold_index=0,
+            train_idx=train_idx,
+            val_idx=val_idx,
+            eval_idx=eval_idx,
+            train_end_epoch=int(self.dataset.bar_end_epoch[79]),
+            val_start_epoch=int(self.dataset.bar_end_epoch[0]),
+            eval_start_epoch=int(self.dataset.bar_end_epoch[120]),
+            eval_end_epoch=int(self.dataset.bar_end_epoch[-1]),
+        )
+        fake_val = np.nan_to_num(lbl.target_change_bps[val_idx], nan=0.0)
+        fake_eval = np.nan_to_num(lbl.target_change_bps[eval_idx], nan=0.0)
+        p_state = lab_models.past_state_predictions(self.dataset, lbl, fold)
+        p_quote = lab_models.lgbm_predictions(
+            self.dataset, lbl, fold, model_name="lgbm_quote_spreads", n_estimators=20, n_jobs=2
+        )
+        p_ttm_bad = lab_models.pack_prediction(
+            model="granite_ttm_finetuned",
+            horizon=horizon,
+            fold=fold,
+            labels=lbl,
+            eval_idx=eval_idx,
+            pred_change_bps=fake_eval,
+            sigma_bps=15.0,
+            train_seconds=0.01,
+            inference_seconds=0.01,
+            val_idx=val_idx,
+            val_pred_change_bps=fake_val,
+            val_prob_transitions=p_quote.val_prob_transitions,
+            val_residuals_bps=np.zeros_like(fake_val),
+        )
+        ens_out = lab_models.build_regime_ensemble_predictions(
+            self.dataset,
+            labels_240,
+            folds_by_horizon={horizon: [fold]},
+            candidate_predictions={
+                "past_state": [p_state],
+                "lgbm_quote_spreads": [p_quote],
+                "granite_ttm_finetuned": [p_ttm_bad],
+            },
+            horizons=(horizon,),
+        )
+        pred = ens_out["regime_ensemble_v2"][0]
+        self.assertEqual(float(pred.notes["intraday_weights"]["granite_ttm_finetuned"]), 0.0)
+        self.assertEqual(float(pred.notes["intraday_weights"]["past_state"]), 0.0)
+        self.assertEqual(float(pred.notes["overnight_weights"]["granite_ttm_finetuned"]), 0.0)
+        self.assertLessEqual(
+            float(pred.notes["overnight_weights"]["past_state"]),
+            lab_models.PAST_STATE_MAX_OVERNIGHT_WEIGHT + 1e-6,
+        )
 
 
 if __name__ == "__main__":
