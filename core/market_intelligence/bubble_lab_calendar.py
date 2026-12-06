@@ -347,6 +347,60 @@ def transition_probabilities_gaussian(
     return probs / totals
 
 
+def transition_probabilities_empirical(
+    start_bps: np.ndarray,
+    predicted_change_bps: np.ndarray,
+    residuals_bps: np.ndarray,
+    stable_threshold_bps: float | np.ndarray,
+) -> np.ndarray:
+    """Empirical residual-quantile 6-state transition probabilities.
+
+    Preserves fat tails and skewness of validation residuals rather than assuming
+    a fixed Gaussian variance. Falls back to Gaussian when fewer than 10 finite
+    validation residuals exist.
+    """
+
+    start = np.atleast_1d(np.asarray(start_bps, dtype=np.float64))
+    mean = np.broadcast_to(
+        np.atleast_1d(np.asarray(predicted_change_bps, dtype=np.float64)), start.shape
+    )
+    res = np.asarray(residuals_bps, dtype=np.float64)
+    clean = res[np.isfinite(res)]
+    if clean.size < 10:
+        fallback_sd = max(float(clean.std(ddof=1)) if clean.size >= 2 else 10.0, 1.0)
+        return transition_probabilities_gaussian(
+            start, mean, fallback_sd, stable_threshold_bps
+        )
+    quantiles = np.quantile(clean, np.linspace(0.005, 0.995, 201))
+    n_classes = len(TRANSITION_STATES)
+    probs = np.full((start.size, n_classes), 1.0 / n_classes, dtype=np.float64)
+    valid = np.isfinite(start) & np.isfinite(mean)
+    if not np.any(valid):
+        return probs
+    valid_idx = np.flatnonzero(valid)
+    stable_arr = np.broadcast_to(
+        np.maximum(
+            np.atleast_1d(np.asarray(stable_threshold_bps, dtype=np.float64)), 1e-6
+        ),
+        start.shape,
+    )
+    chunk_size = 2_048
+    for pos in range(0, valid_idx.size, chunk_size):
+        rows = valid_idx[pos : pos + chunk_size]
+        sim_change = mean[rows, None] + quantiles[None, :]
+        sim_start = np.broadcast_to(start[rows, None], sim_change.shape)
+        sim_stable = np.broadcast_to(stable_arr[rows, None], sim_change.shape)
+        codes = transition_class_codes(
+            sim_start.ravel(), sim_change.ravel(), sim_stable.ravel()
+        ).reshape(rows.size, quantiles.size)
+        counts = np.empty((rows.size, n_classes), dtype=np.float64)
+        for cls_idx in range(n_classes):
+            counts[:, cls_idx] = np.sum(codes == cls_idx, axis=1) + 1e-4
+        totals = counts.sum(axis=1, keepdims=True)
+        probs[rows] = counts / np.where(totals > 0.0, totals, 1.0)
+    return probs
+
+
 @dataclass(frozen=True)
 class HorizonLabels:
     """Causal trading-time labels for one horizon (arrays aligned to the bars)."""

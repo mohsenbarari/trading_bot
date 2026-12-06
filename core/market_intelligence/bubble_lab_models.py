@@ -30,6 +30,7 @@ from core.market_intelligence.bubble_lab_calendar import (
     horizon_step_index,
     nonoverlapping_indices,
     transition_codes,
+    transition_probabilities_empirical,
     transition_probabilities_gaussian,
 )
 from core.market_intelligence.bubble_lab_tape import (
@@ -51,7 +52,8 @@ STEP1_MODELS: tuple[str, ...] = (
     "hybrid_lgbm_multirocket",
 )
 STEP2_MODELS: tuple[str, ...] = ("granite_ttm_finetuned", "tabicl_zero_shot")
-ALL_MODELS: tuple[str, ...] = STEP1_MODELS + STEP2_MODELS
+ENSEMBLE_MODELS: tuple[str, ...] = ("regime_ensemble_v2",)
+ALL_MODELS: tuple[str, ...] = STEP1_MODELS + STEP2_MODELS + ENSEMBLE_MODELS
 
 NAN_BPS = float("nan")
 
@@ -100,6 +102,10 @@ class ModelPrediction:
     train_seconds: float
     inference_seconds: float
     notes: dict[str, Any] = field(default_factory=dict)
+    val_idx: np.ndarray | None = None
+    val_pred_change_bps: np.ndarray | None = None
+    val_prob_transitions: np.ndarray | None = None
+    val_residuals_bps: np.ndarray | None = None
 
 
 def _sigma_from_residuals(values: np.ndarray) -> float:
@@ -109,6 +115,49 @@ def _sigma_from_residuals(values: np.ndarray) -> float:
         return 10.0
     scale = float(data.std(ddof=1))
     return max(scale, 1e-3)
+
+
+def _empirical_probs_by_regime(
+    start_bps: np.ndarray,
+    pred_change_bps: np.ndarray,
+    row_overnight: np.ndarray | None,
+    val_residuals_bps: np.ndarray,
+    val_overnight: np.ndarray | None,
+    threshold_bps: float,
+) -> np.ndarray:
+    res = np.asarray(val_residuals_bps, dtype=np.float64)
+    if (
+        val_overnight is not None
+        and row_overnight is not None
+        and val_overnight.shape == res.shape
+    ):
+        v_over = np.asarray(val_overnight, dtype=bool)
+        r_over = np.asarray(row_overnight, dtype=bool)
+        intra_res = res[~v_over]
+        over_res = res[v_over]
+        if (
+            np.count_nonzero(np.isfinite(intra_res)) >= 20
+            and np.count_nonzero(np.isfinite(over_res)) >= 20
+        ):
+            probs = np.zeros((start_bps.size, 6), dtype=np.float64)
+            if np.any(~r_over):
+                probs[~r_over] = transition_probabilities_empirical(
+                    start_bps[~r_over],
+                    pred_change_bps[~r_over],
+                    intra_res,
+                    threshold_bps,
+                )
+            if np.any(r_over):
+                probs[r_over] = transition_probabilities_empirical(
+                    start_bps[r_over],
+                    pred_change_bps[r_over],
+                    over_res,
+                    threshold_bps,
+                )
+            return probs
+    return transition_probabilities_empirical(
+        start_bps, pred_change_bps, res, threshold_bps
+    )
 
 
 def pack_prediction(
@@ -123,9 +172,14 @@ def pack_prediction(
     train_seconds: float,
     inference_seconds: float,
     empirical_probabilities: np.ndarray | None = None,
+    val_residuals_bps: np.ndarray | None = None,
+    val_overnight: np.ndarray | None = None,
+    val_idx: np.ndarray | None = None,
+    val_pred_change_bps: np.ndarray | None = None,
+    val_prob_transitions: np.ndarray | None = None,
     notes: dict[str, Any] | None = None,
 ) -> ModelPrediction:
-    """Attach either empirical or residual-Gaussian transition probabilities."""
+    """Attach direct/empirical/Gaussian transition probabilities safely."""
 
     eval_idx = np.asarray(eval_idx, dtype=np.int64)
     pred = np.asarray(pred_change_bps, dtype=np.float64)
@@ -138,6 +192,19 @@ def pack_prediction(
     )
     if empirical_probabilities is not None:
         prob = np.asarray(empirical_probabilities, dtype=np.float64)
+    elif (
+        val_residuals_bps is not None
+        and np.count_nonzero(np.isfinite(np.asarray(val_residuals_bps))) >= 10
+    ):
+        eval_overnight = np.asarray(labels.crosses_overnight, dtype=bool)[eval_idx]
+        prob = _empirical_probs_by_regime(
+            start,
+            pred,
+            eval_overnight,
+            np.asarray(val_residuals_bps, dtype=np.float64),
+            val_overnight,
+            float(labels.threshold_bps),
+        )
     else:
         prob = transition_probabilities_gaussian(
             start, pred, float(sigma_bps), float(labels.threshold_bps)
@@ -153,6 +220,22 @@ def pack_prediction(
         train_seconds=float(train_seconds),
         inference_seconds=float(inference_seconds),
         notes=dict(notes or {}),
+        val_idx=None if val_idx is None else np.asarray(val_idx, dtype=np.int64),
+        val_pred_change_bps=(
+            None
+            if val_pred_change_bps is None
+            else np.asarray(val_pred_change_bps, dtype=np.float64)
+        ),
+        val_prob_transitions=(
+            None
+            if val_prob_transitions is None
+            else np.asarray(val_prob_transitions, dtype=np.float64)
+        ),
+        val_residuals_bps=(
+            None
+            if val_residuals_bps is None
+            else np.asarray(val_residuals_bps, dtype=np.float64)
+        ),
     )
 
 
@@ -401,6 +484,62 @@ def _clean_rows(*arrays: np.ndarray) -> np.ndarray:
     return mask
 
 
+def _past_state_priors_for_rows(
+    labels: HorizonLabels,
+    fit_rows: np.ndarray,
+    query_rows: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Smoothed ``(start_zone, crosses_overnight)`` means & 6-class priors from ``fit_rows``."""
+
+    target = np.asarray(labels.target_change_bps, dtype=np.float64)
+    zone = np.asarray(labels.start_zone, dtype=object)
+    overnight = np.asarray(labels.crosses_overnight, dtype=bool)
+    transitions = transition_codes(
+        np.asarray(labels.target_final_bps, dtype=np.float64) - target,
+        target,
+        float(labels.threshold_bps),
+    )
+    rows_clean = np.asarray(fit_rows, dtype=np.int64)
+    rows_clean = rows_clean[np.isfinite(target[rows_clean])]
+    global_mean = float(np.mean(target[rows_clean])) if rows_clean.size else 0.0
+    global_counts = np.ones(6, dtype=np.float64)
+    if rows_clean.size:
+        valid = transitions[rows_clean] >= 0
+        if np.any(valid):
+            global_counts = (
+                np.bincount(transitions[rows_clean][valid], minlength=6).astype(
+                    np.float64
+                )
+                + 1.0
+            )
+    global_prob = global_counts / global_counts.sum()
+    group_mean: dict[tuple[str, bool], float] = {}
+    group_prob: dict[tuple[str, bool], np.ndarray] = {}
+    if rows_clean.size:
+        keys = {(str(z), bool(o)) for z, o in zip(zone[rows_clean], overnight[rows_clean])}
+        for key in keys:
+            grp = rows_clean[
+                (zone[rows_clean] == key[0]) & (overnight[rows_clean] == key[1])
+            ]
+            if grp.size == 0:
+                continue
+            group_mean[key] = float(np.mean(target[grp]))
+            valid = transitions[grp] >= 0
+            counts = np.ones(6, dtype=np.float64)
+            if np.any(valid):
+                counts += np.bincount(transitions[grp][valid], minlength=6)
+            group_prob[key] = counts / counts.sum()
+    q_idx = np.asarray(query_rows, dtype=np.int64)
+    pred = np.full(q_idx.size, global_mean, dtype=np.float64)
+    prob = np.tile(global_prob, (q_idx.size, 1))
+    for position, row in enumerate(q_idx.tolist()):
+        key = (str(zone[row]), bool(overnight[row]))
+        if key in group_mean:
+            pred[position] = group_mean[key]
+            prob[position] = group_prob[key]
+    return pred, prob
+
+
 def past_state_predictions(
     dataset: LabBarDataset,
     labels: HorizonLabels,
@@ -410,55 +549,27 @@ def past_state_predictions(
 
     started = time.perf_counter()
     target = np.asarray(labels.target_change_bps, dtype=np.float64)
-    zone = np.asarray(labels.start_zone, dtype=object)
-    overnight = np.asarray(labels.crosses_overnight, dtype=bool)
-    transitions = transition_codes(
-        np.asarray(labels.target_final_bps, dtype=np.float64) - target,
-        target,
-        float(labels.threshold_bps),
-    )
     fit_rows = np.union1d(fold.train_idx, fold.val_idx)
-    fit_rows = fit_rows[np.isfinite(target[fit_rows])]
-    global_mean = float(np.mean(target[fit_rows])) if fit_rows.size else 0.0
-    global_counts = np.ones(6, dtype=np.float64)
-    if fit_rows.size:
-        valid = transitions[fit_rows] >= 0
-        if np.any(valid):
-            global_counts = np.bincount(
-                transitions[fit_rows][valid], minlength=6
-            ).astype(np.float64) + 1.0
-    global_prob = global_counts / global_counts.sum()
-    group_mean: dict[tuple[str, bool], float] = {}
-    group_prob: dict[tuple[str, bool], np.ndarray] = {}
-    for key in {(str(z), bool(o)) for z, o in zip(zone[fit_rows], overnight[fit_rows])}:
-        rows = fit_rows[(zone[fit_rows] == key[0]) & (overnight[fit_rows] == key[1])]
-        rows = rows[np.isfinite(target[rows])]
-        if rows.size == 0:
-            continue
-        group_mean[key] = float(np.mean(target[rows]))
-        valid = transitions[rows] >= 0
-        counts = np.ones(6, dtype=np.float64)
-        if np.any(valid):
-            counts += np.bincount(transitions[rows][valid], minlength=6)
-        group_prob[key] = counts / counts.sum()
-    eval_idx = fold.eval_idx
-    pred = np.full(eval_idx.size, global_mean, dtype=np.float64)
-    prob = np.tile(global_prob, (eval_idx.size, 1))
-    for position, row in enumerate(eval_idx.tolist()):
-        key = (str(zone[row]), bool(overnight[row]))
-        if key in group_mean:
-            pred[position] = group_mean[key]
-            prob[position] = group_prob[key]
-    sigma_rows = fold.val_idx if fold.val_idx.size else fold.train_idx
-    sigma_rows = sigma_rows[np.isfinite(target[sigma_rows])]
-    if sigma_rows.size:
-        sigma_predictions = np.asarray(
-            [group_mean.get((str(zone[row]), bool(overnight[row])), global_mean)
-             for row in sigma_rows.tolist()],
-            dtype=np.float64,
+    pred, prob = _past_state_priors_for_rows(labels, fit_rows, fold.eval_idx)
+    # Train-only predictions on val_idx so ensemble validation stays leak-free.
+    val_rows = np.asarray(fold.val_idx, dtype=np.int64)
+    val_pred, val_prob = (
+        _past_state_priors_for_rows(labels, fold.train_idx, val_rows)
+        if val_rows.size
+        else (np.empty(0, dtype=np.float64), np.zeros((0, 6), dtype=np.float64))
+    )
+    sigma_rows = val_rows if val_rows.size else np.asarray(fold.train_idx, dtype=np.int64)
+    sigma_valid = np.isfinite(target[sigma_rows])
+    if np.any(sigma_valid):
+        sigma_preds = (
+            val_pred[sigma_valid]
+            if val_rows.size
+            else _past_state_priors_for_rows(labels, fold.train_idx, sigma_rows[sigma_valid])[0]
         )
-        sigma = _sigma_from_residuals(target[sigma_rows] - sigma_predictions)
+        val_res = target[sigma_rows][sigma_valid] - sigma_preds
+        sigma = _sigma_from_residuals(val_res)
     else:
+        val_res = np.empty(0, dtype=np.float64)
         sigma = 10.0
     elapsed = time.perf_counter() - started
     return pack_prediction(
@@ -466,13 +577,17 @@ def past_state_predictions(
         horizon=labels.horizon,
         fold=fold,
         labels=labels,
-        eval_idx=eval_idx,
+        eval_idx=fold.eval_idx,
         pred_change_bps=pred,
         sigma_bps=sigma,
         train_seconds=elapsed,
         inference_seconds=elapsed * 0.05,
         empirical_probabilities=prob,
-        notes={"groups": len(group_mean)},
+        val_idx=val_rows,
+        val_pred_change_bps=val_pred,
+        val_prob_transitions=val_prob,
+        val_residuals_bps=val_res,
+        notes={"groups": int(len(labels.start_zone))},
     )
 
 
@@ -483,68 +598,251 @@ def fit_lightgbm(
     seed: int = 0,
     n_jobs: int = 12,
     n_estimators: int = 300,
+    X_val: np.ndarray | None = None,
+    y_val: np.ndarray | None = None,
 ) -> Any:
-    """Regularized Huber LightGBM regressor (CPU)."""
+    """Data-scaled Huber LightGBM regressor with optional val early stopping."""
 
     import lightgbm as lgb
 
+    y_arr = np.asarray(y_train, dtype=np.float64)
+    finite_y = y_arr[np.isfinite(y_arr)]
+    huber_alpha = (
+        float(np.clip(np.median(np.abs(finite_y)), 10.0, 150.0))
+        if finite_y.size
+        else 25.0
+    )
+    min_child = min(40, max(5, int(np.asarray(X_train).shape[0] // 8)))
     model = lgb.LGBMRegressor(
         objective="huber",
+        alpha=huber_alpha,
         n_estimators=int(n_estimators),
-        learning_rate=0.05,
+        learning_rate=0.03,
         num_leaves=15,
         max_depth=5,
-        min_child_samples=20,
+        min_child_samples=min_child,
         subsample=0.8,
         subsample_freq=1,
         colsample_bytree=0.8,
-        reg_lambda=1.0,
+        reg_lambda=5.0,
         random_state=int(seed),
         n_jobs=int(n_jobs),
         verbose=-1,
     )
-    model.fit(X_train, y_train)
+    fit_kwargs: dict[str, Any] = {}
+    if (
+        X_val is not None
+        and y_val is not None
+        and np.asarray(y_val).size >= 20
+        and np.asarray(X_train).shape[0] >= 40
+    ):
+        fit_kwargs["eval_set"] = [(X_val, y_val)]
+        fit_kwargs["callbacks"] = [
+            lgb.early_stopping(stopping_rounds=30, verbose=False)
+        ]
+    model.fit(X_train, y_train, **fit_kwargs)
     return model
 
+
+def _temperature_scale_probs(probs: np.ndarray, temperature: float) -> np.ndarray:
+    temp = max(float(temperature), 1e-3)
+    log_p = np.log(np.clip(probs, 1e-6, 1.0)) / temp
+    log_p -= np.max(log_p, axis=1, keepdims=True)
+    scaled = np.exp(log_p)
+    totals = np.sum(scaled, axis=1, keepdims=True)
+    return scaled / np.where(totals > 0.0, totals, 1.0)
+
+
+def fit_calibrated_transition_probs(
+    X_train: np.ndarray,
+    y_train_codes: np.ndarray,
+    X_val: np.ndarray,
+    y_val_codes: np.ndarray,
+    X_eval: np.ndarray,
+    prior_val: np.ndarray,
+    prior_eval: np.ndarray,
+    *,
+    seed: int = 0,
+    n_jobs: int = 12,
+) -> tuple[np.ndarray, np.ndarray, dict[str, float]]:
+    """Train a LightGBM 6-class head and calibrate temperature + prior blend on ``val``."""
+
+    import lightgbm as lgb
+
+    train_codes = np.asarray(y_train_codes, dtype=np.int64)
+    valid_train = (train_codes >= 0) & (train_codes < 6)
+    if np.count_nonzero(valid_train) < 40:
+        return (
+            np.asarray(prior_val, dtype=np.float64),
+            np.asarray(prior_eval, dtype=np.float64),
+            {"clf_weight": 0.0, "temperature": 1.0},
+        )
+    y_tr = train_codes[valid_train]
+    present = np.sort(np.unique(y_tr))
+    if present.size < 2:
+        return (
+            np.asarray(prior_val, dtype=np.float64),
+            np.asarray(prior_eval, dtype=np.float64),
+            {"clf_weight": 0.0, "temperature": 1.0},
+        )
+    y_mapped = np.searchsorted(present, y_tr)
+    min_child = min(40, max(5, int(y_mapped.size // 8)))
+    if present.size == 2:
+        clf = lgb.LGBMClassifier(
+            objective="binary",
+            n_estimators=250,
+            learning_rate=0.03,
+            num_leaves=15,
+            max_depth=5,
+            min_child_samples=min_child,
+            subsample=0.8,
+            subsample_freq=1,
+            colsample_bytree=0.8,
+            reg_lambda=5.0,
+            random_state=int(seed),
+            n_jobs=int(n_jobs),
+            verbose=-1,
+        )
+    else:
+        clf = lgb.LGBMClassifier(
+            objective="multiclass",
+            num_class=int(present.size),
+            n_estimators=250,
+            learning_rate=0.03,
+            num_leaves=15,
+            max_depth=5,
+            min_child_samples=min_child,
+            subsample=0.8,
+            subsample_freq=1,
+            colsample_bytree=0.8,
+            reg_lambda=5.0,
+            random_state=int(seed),
+            n_jobs=int(n_jobs),
+            verbose=-1,
+        )
+    X_tr_clean = X_train[valid_train]
+    val_codes = np.asarray(y_val_codes, dtype=np.int64)
+    val_usable = np.isin(val_codes, present)
+    fit_kwargs: dict[str, Any] = {}
+    if np.count_nonzero(val_usable) >= 20:
+        fit_kwargs["eval_set"] = [
+            (X_val[val_usable], np.searchsorted(present, val_codes[val_usable]))
+        ]
+        fit_kwargs["callbacks"] = [
+            lgb.early_stopping(stopping_rounds=30, verbose=False)
+        ]
+    clf.fit(X_tr_clean, y_mapped, **fit_kwargs)
+
+    def _scatter(X_block: np.ndarray) -> np.ndarray:
+        if X_block.shape[0] == 0:
+            return np.zeros((0, 6), dtype=np.float64)
+        raw = np.asarray(clf.predict_proba(X_block), dtype=np.float64)
+        if raw.ndim == 1:
+            raw = np.column_stack([1.0 - raw, raw])
+        full = np.full((X_block.shape[0], 6), 1e-5, dtype=np.float64)
+        full[:, present] = np.clip(raw, 1e-5, 1.0)
+        return full / full.sum(axis=1, keepdims=True)
+
+    raw_val = _scatter(X_val)
+    raw_eval = _scatter(X_eval)
+    p_val = np.asarray(prior_val, dtype=np.float64)
+    p_eval = np.asarray(prior_eval, dtype=np.float64)
+    val_valid = (val_codes >= 0) & (val_codes < 6)
+    best_w, best_t = 0.0, 1.4
+    if np.count_nonzero(val_valid) >= 10:
+        y_onehot = np.zeros((int(np.count_nonzero(val_valid)), 6), dtype=np.float64)
+        y_onehot[np.arange(y_onehot.shape[0]), val_codes[val_valid]] = 1.0
+        best_brier = float("inf")
+        for w in (0.0, 0.15, 0.30, 0.50, 0.70, 0.85, 1.0):
+            for temp in (0.7, 1.0, 1.4, 2.0, 3.0):
+                scaled = _temperature_scale_probs(raw_val[val_valid], temp)
+                blend = w * scaled + (1.0 - w) * p_val[val_valid]
+                brier = float(np.mean(np.sum((blend - y_onehot) ** 2, axis=1)))
+                if brier < best_brier:
+                    best_brier = brier
+                    best_w = float(w)
+                    best_t = float(temp)
+    cal_val = best_w * _temperature_scale_probs(raw_val, best_t) + (1.0 - best_w) * p_val
+    cal_eval = best_w * _temperature_scale_probs(raw_eval, best_t) + (1.0 - best_w) * p_eval
+    return cal_val, cal_eval, {"clf_weight": best_w, "temperature": best_t}
 
 
 def _fit_and_predict_lgbm(
     design: np.ndarray,
     target: np.ndarray,
+    labels: HorizonLabels,
     fold: WalkForwardFold,
     *,
     seed: int,
     n_jobs: int,
     n_estimators: int = 300,
-) -> tuple[np.ndarray, np.ndarray, float, dict[str, float]]:
-    """Fit on ``train_idx``, measure ``sigma`` on ``val_idx``, predict ``eval_idx``."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, dict[str, Any]]:
+    """Fit on ``train_idx``, calibrate probabilities + ``sigma`` on ``val_idx``, predict ``eval_idx``."""
 
     started = time.perf_counter()
     train_rows = fold.train_idx[_clean_rows(target[fold.train_idx])]
+    val_idx = np.asarray(fold.val_idx, dtype=np.int64)
+    val_mask = _clean_rows(target[val_idx]) if val_idx.size else np.zeros(0, dtype=bool)
+    sigma_rows = val_idx[val_mask]
     model = fit_lightgbm(
         design[train_rows],
         target[train_rows],
         seed=seed,
         n_jobs=n_jobs,
         n_estimators=n_estimators,
+        X_val=design[sigma_rows] if sigma_rows.size >= 20 else None,
+        y_val=target[sigma_rows] if sigma_rows.size >= 20 else None,
     )
-    train_seconds = time.perf_counter() - started
-    sigma_rows = fold.val_idx[_clean_rows(target[fold.val_idx])]
+    val_pred = (
+        np.asarray(model.predict(design[val_idx]), dtype=np.float64)
+        if val_idx.size
+        else np.empty(0, dtype=np.float64)
+    )
     if sigma_rows.size >= 5:
-        residuals = target[sigma_rows] - model.predict(design[sigma_rows])
+        residuals = target[sigma_rows] - val_pred[val_mask]
     elif train_rows.size >= 5:
         residuals = target[train_rows] - model.predict(design[train_rows])
     else:
-        residuals = np.empty(0)
+        residuals = np.empty(0, dtype=np.float64)
     sigma = _sigma_from_residuals(residuals)
+    all_codes = transition_codes(
+        np.asarray(labels.target_final_bps, dtype=np.float64) - target,
+        target,
+        float(labels.threshold_bps),
+    )
+    _, prior_val = (
+        _past_state_priors_for_rows(labels, train_rows, val_idx)
+        if val_idx.size
+        else (np.empty(0), np.zeros((0, 6), dtype=np.float64))
+    )
+    _, prior_eval = _past_state_priors_for_rows(labels, train_rows, fold.eval_idx)
+    cal_val, cal_eval, cal_meta = fit_calibrated_transition_probs(
+        design[train_rows],
+        all_codes[train_rows],
+        design[val_idx],
+        all_codes[val_idx],
+        design[fold.eval_idx],
+        prior_val,
+        prior_eval,
+        seed=seed,
+        n_jobs=n_jobs,
+    )
+    train_seconds = time.perf_counter() - started
     inference_started = time.perf_counter()
-    prediction = model.predict(design[fold.eval_idx])
+    prediction = np.asarray(model.predict(design[fold.eval_idx]), dtype=np.float64)
     inference_seconds = time.perf_counter() - inference_started
     return (
-        np.asarray(prediction, dtype=np.float64),
-        np.empty(0),
+        prediction,
+        val_pred,
+        cal_val,
+        cal_eval,
+        residuals,
         sigma,
-        {"train_seconds": train_seconds, "inference_seconds": inference_seconds},
+        {
+            "train_seconds": train_seconds,
+            "inference_seconds": inference_seconds,
+            **cal_meta,
+        },
     )
 
 
@@ -564,7 +862,6 @@ def lgbm_predictions(
     quote_design = design_matrix(dataset, dataset.quote_feature_names, labels)
     if pattern_features is None:
         design = quote_design
-        extra = np.empty((0, 0))
     else:
         intrabar = dataset.matrix(dataset.intrabar_feature_names)
         extra = np.hstack([intrabar, np.asarray(pattern_features, dtype=np.float32)])
@@ -575,9 +872,16 @@ def lgbm_predictions(
             ]
         ).astype(np.float32)
     target = np.asarray(labels.target_change_bps, dtype=np.float64)
-    started = time.perf_counter()
-    prediction, _, sigma, timings = _fit_and_predict_lgbm(
-        design, target, fold, seed=seed, n_jobs=n_jobs, n_estimators=n_estimators
+    prediction, val_pred, cal_val, cal_eval, residuals, sigma, meta = (
+        _fit_and_predict_lgbm(
+            design,
+            target,
+            labels,
+            fold,
+            seed=seed,
+            n_jobs=n_jobs,
+            n_estimators=n_estimators,
+        )
     )
     return pack_prediction(
         model=model_name,
@@ -587,9 +891,18 @@ def lgbm_predictions(
         eval_idx=fold.eval_idx,
         pred_change_bps=prediction,
         sigma_bps=sigma,
-        train_seconds=timings["train_seconds"],
-        inference_seconds=timings["inference_seconds"],
-        notes={"features": int(design.shape[1])},
+        train_seconds=meta["train_seconds"],
+        inference_seconds=meta["inference_seconds"],
+        empirical_probabilities=cal_eval,
+        val_residuals_bps=residuals,
+        val_idx=fold.val_idx,
+        val_pred_change_bps=val_pred,
+        val_prob_transitions=cal_val,
+        notes={
+            "features": int(design.shape[1]),
+            "clf_weight": float(meta["clf_weight"]),
+            "temperature": float(meta["temperature"]),
+        },
     )
 
 
@@ -842,21 +1155,60 @@ def hybrid_predictions(
     eval_matrix = np.hstack(
         [design[fold.eval_idx], rocket_eval[:, None]]
     )
-    model = fit_lightgbm(train_matrix, target[train_rows], seed=seed, n_jobs=n_jobs)
-    train_seconds = time.perf_counter() - started
-    sigma_rows = np.asarray(fold.val_idx, dtype=np.int64)
-    sigma_valid = np.isfinite(target[sigma_rows])
-    if np.any(sigma_valid):
-        val_matrix = np.hstack(
+    val_idx = np.asarray(fold.val_idx, dtype=np.int64)
+    if val_idx.size:
+        val_matrix_all = np.hstack(
             [
-                design[sigma_rows][sigma_valid],
-                ridge.predict(rocket_features["val"][sigma_valid])[:, None],
+                design[val_idx],
+                ridge.predict(rocket_features["val"])[:, None],
             ]
         )
-        residuals = target[sigma_rows][sigma_valid] - model.predict(val_matrix)
+        val_mask = np.isfinite(target[val_idx])
+    else:
+        val_matrix_all = np.zeros((0, train_matrix.shape[1]), dtype=np.float32)
+        val_mask = np.zeros(0, dtype=bool)
+    sigma_rows = val_idx[val_mask]
+    model = fit_lightgbm(
+        train_matrix,
+        target[train_rows],
+        seed=seed,
+        n_jobs=n_jobs,
+        X_val=val_matrix_all[val_mask] if sigma_rows.size >= 20 else None,
+        y_val=target[sigma_rows] if sigma_rows.size >= 20 else None,
+    )
+    val_pred = (
+        np.asarray(model.predict(val_matrix_all), dtype=np.float64)
+        if val_idx.size
+        else np.empty(0, dtype=np.float64)
+    )
+    if sigma_rows.size >= 5:
+        residuals = target[sigma_rows] - val_pred[val_mask]
     else:
         residuals = target[train_rows] - model.predict(train_matrix)
     sigma = _sigma_from_residuals(residuals)
+    all_codes = transition_codes(
+        np.asarray(labels.target_final_bps, dtype=np.float64) - target,
+        target,
+        float(labels.threshold_bps),
+    )
+    _, prior_val = (
+        _past_state_priors_for_rows(labels, train_rows, val_idx)
+        if val_idx.size
+        else (np.empty(0), np.zeros((0, 6), dtype=np.float64))
+    )
+    _, prior_eval = _past_state_priors_for_rows(labels, train_rows, fold.eval_idx)
+    cal_val, cal_eval, cal_meta = fit_calibrated_transition_probs(
+        train_matrix,
+        all_codes[train_rows],
+        val_matrix_all,
+        all_codes[val_idx],
+        eval_matrix,
+        prior_val,
+        prior_eval,
+        seed=seed,
+        n_jobs=n_jobs,
+    )
+    train_seconds = time.perf_counter() - started
     inference_started = time.perf_counter()
     prediction = model.predict(eval_matrix)
     inference_seconds = time.perf_counter() - inference_started
@@ -870,7 +1222,17 @@ def hybrid_predictions(
         sigma_bps=sigma,
         train_seconds=train_seconds,
         inference_seconds=inference_seconds,
-        notes={"features": int(eval_matrix.shape[1]), "rocket_alpha": float(ridge.alpha_)},
+        empirical_probabilities=cal_eval,
+        val_residuals_bps=residuals,
+        val_idx=val_idx,
+        val_pred_change_bps=val_pred,
+        val_prob_transitions=cal_val,
+        notes={
+            "features": int(eval_matrix.shape[1]),
+            "rocket_alpha": float(ridge.alpha_),
+            "clf_weight": float(cal_meta["clf_weight"]),
+            "temperature": float(cal_meta["temperature"]),
+        },
     )
 
 
@@ -931,7 +1293,9 @@ class GraniteTTMHarness:
         num_channels: int = 9,
         max_epochs: int = 6,
         batch_size: int = 64,
-        learning_rate: float = 1e-3,
+        learning_rate: float = 3e-4,
+        weight_decay: float = 1e-2,
+        huber_beta: float = 0.5,
         patience: int = 2,
         max_train_windows: int = 6_000,
         threads: int = 12,
@@ -944,6 +1308,8 @@ class GraniteTTMHarness:
         self.max_epochs = int(max_epochs)
         self.batch_size = int(batch_size)
         self.learning_rate = float(learning_rate)
+        self.weight_decay = float(weight_decay)
+        self.huber_beta = float(huber_beta)
         self.patience = int(patience)
         self.max_train_windows = int(max_train_windows)
         self.threads = int(threads)
@@ -1010,8 +1376,11 @@ class GraniteTTMHarness:
         m = torch.from_numpy(np.ascontiguousarray(observed[rows])[..., None])
         observed_mask = torch.ones_like(x, dtype=torch.bool)
         parameters = [p for p in model.parameters() if p.requires_grad]
-        optimizer = torch.optim.AdamW(parameters, lr=self.learning_rate)
+        optimizer = torch.optim.AdamW(
+            parameters, lr=self.learning_rate, weight_decay=self.weight_decay
+        )
         best_loss = float("inf")
+        best_state: dict[str, Any] = {}
         stale = 0
         started = time.perf_counter()
         for epoch in range(self.max_epochs):
@@ -1026,11 +1395,14 @@ class GraniteTTMHarness:
                 output = model(
                     past_values=x[index],
                     past_observed_mask=observed_mask[index],
-                    future_values=y[index],
-                    future_observed_mask=m[index],
                     freq_token=self._freq(int(index.shape[0]), torch),
                 )
-                loss = output.loss
+                pred = output.prediction_outputs[..., :1]
+                raw_loss = torch.nn.functional.smooth_l1_loss(
+                    pred, y[index], beta=self.huber_beta, reduction="none"
+                )
+                weight = m[index].to(raw_loss.dtype)
+                loss = (raw_loss * weight).sum() / weight.sum().clamp_min(1.0)
                 optimizer.zero_grad()
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(parameters, 1.0)
@@ -1053,11 +1425,16 @@ class GraniteTTMHarness:
             monitor = val_loss if val_loss is not None else epoch_loss
             if monitor < best_loss - 1e-4:
                 best_loss = monitor
+                best_state = {
+                    k: v.detach().cpu().clone() for k, v in model.state_dict().items()
+                }
                 stale = 0
             else:
                 stale += 1
                 if stale >= self.patience:
                     break
+        if best_state:
+            model.load_state_dict(best_state, strict=True)
         return {
             "train_seconds": time.perf_counter() - started,
             "best_loss": float(best_loss),
@@ -1080,8 +1457,8 @@ class GraniteTTMHarness:
             np.ascontiguousarray(targets)[..., None].astype(np.float32)
         )
         m = torch.from_numpy(np.ascontiguousarray(observed)[..., None])
-        total = 0.0
-        batches = 0
+        total_err = 0.0
+        total_w = 0.0
         with torch.no_grad():
             for start in range(0, x.shape[0], self.batch_size):
                 stop = min(start + self.batch_size, x.shape[0])
@@ -1090,13 +1467,16 @@ class GraniteTTMHarness:
                     past_observed_mask=torch.ones_like(
                         x[start:stop], dtype=torch.bool
                     ),
-                    future_values=y[start:stop],
-                    future_observed_mask=m[start:stop],
                     freq_token=self._freq(stop - start, torch),
                 )
-                total += float(output.loss)
-                batches += 1
-        return total / max(batches, 1)
+                pred = output.prediction_outputs[..., :1]
+                raw_loss = torch.nn.functional.smooth_l1_loss(
+                    pred, y[start:stop], beta=self.huber_beta, reduction="none"
+                )
+                weight = m[start:stop].to(raw_loss.dtype)
+                total_err += float((raw_loss * weight).sum())
+                total_w += float(weight.sum())
+        return total_err / max(total_w, 1.0)
 
     def predict(self, context: np.ndarray) -> np.ndarray:
         """``(N, prediction_length)`` future change forecast (standardized units)."""
@@ -1231,13 +1611,11 @@ def granite_ttm_predictions(
             val_targets=targets_level_std[val_rows] if has_val else None,
             val_observed=val_observed if has_val else None,
         )
-        last_val_loss = (
-            float(harness.history[-1]["val_loss"]) if harness.history else float("nan")
-        )
+        best_val_loss = float(fit_info["best_loss"])
         if progress is not None:
             progress(
                 f"ttm fold {fold_index}: {fit_info['epochs']:.0f} epochs in "
-                f"{fit_info['train_seconds']:.1f}s (val_loss={last_val_loss:.4f})"
+                f"{fit_info['train_seconds']:.1f}s (best_val_loss={best_val_loss:.4f})"
             )
         val_forecast = harness.predict(val_context) if val_rows.size else None
         eval_forecasts_by_idx: dict[tuple[int, int], np.ndarray] = {}
@@ -1268,13 +1646,32 @@ def granite_ttm_predictions(
             )
             pred_change = pred_level_bps - dataset.bubble_bps[fold.eval_idx]
             horizon_labels = labels_by_horizon[horizon]
+            val_residuals = np.empty(0, dtype=np.float64)
+            val_overnight_arr: np.ndarray | None = None
+            val_pred_change: np.ndarray | None = None
+            val_prob_emp: np.ndarray | None = None
             if val_forecast is not None and val_rows.size:
-                val_actual = np.asarray(horizon_labels.target_change_bps, dtype=np.float64)[val_rows]
+                val_actual = np.asarray(
+                    horizon_labels.target_change_bps, dtype=np.float64
+                )[val_rows]
                 val_pred_level = (
-                    val_forecast[:, step].astype(np.float64) * bubble_scale + bubble_mean
+                    val_forecast[:, step].astype(np.float64) * bubble_scale
+                    + bubble_mean
                 )
                 val_pred_change = val_pred_level - dataset.bubble_bps[val_rows]
-                sigma_bps = _sigma_from_residuals(val_actual - val_pred_change)
+                val_residuals = val_actual - val_pred_change
+                val_overnight_arr = np.asarray(
+                    horizon_labels.crosses_overnight, dtype=bool
+                )[val_rows]
+                sigma_bps = _sigma_from_residuals(val_residuals)
+                val_prob_emp = _empirical_probs_by_regime(
+                    dataset.bubble_bps[val_rows],
+                    val_pred_change,
+                    val_overnight_arr,
+                    val_residuals,
+                    val_overnight_arr,
+                    float(horizon_labels.threshold_bps),
+                )
             else:
                 sigma_bps = 15.0
             results[horizon].append(
@@ -1288,6 +1685,11 @@ def granite_ttm_predictions(
                     sigma_bps=sigma_bps,
                     train_seconds=fit_info["train_seconds"] / max(len(horizons), 1),
                     inference_seconds=harness.inference_seconds / max(len(horizons), 1),
+                    val_residuals_bps=val_residuals,
+                    val_overnight=val_overnight_arr,
+                    val_idx=val_rows if val_pred_change is not None else None,
+                    val_pred_change_bps=val_pred_change,
+                    val_prob_transitions=val_prob_emp,
                     notes={
                         "context_length": context_length,
                         "prediction_length": prediction_length,
@@ -1295,7 +1697,8 @@ def granite_ttm_predictions(
                         "decoder_mode": "mix_channel",
                         "frozen_backbone": True,
                         "epochs": fit_info["epochs"],
-                        "val_loss": last_val_loss,
+                        "val_loss": best_val_loss,
+                        "loss": "huber",
                         "num_channels": int(standardized.shape[0]),
                         "pattern_channel": bool(extra_channels),
                         "shared_fold_training": True,
@@ -1330,7 +1733,7 @@ def tabicl_predictions(
         tuple(dataset.quote_feature_names) + tuple(dataset.intrabar_feature_names),
         labels,
     )
-    context_rows = np.union1d(fold.train_idx, fold.val_idx)
+    context_rows = np.asarray(fold.train_idx, dtype=np.int64)
     context_rows = context_rows[np.isfinite(target[context_rows])]
     if context_rows.size > max_context:
         positives = context_rows[target[context_rows] > 0]
@@ -1353,18 +1756,22 @@ def tabicl_predictions(
     model.fit(design[context_rows], target[context_rows])
     train_seconds = time.perf_counter() - started
     val_rows = np.asarray(fold.val_idx, dtype=np.int64)
-    val_rows = val_rows[np.isfinite(target[val_rows])]
+    val_valid_rows = val_rows[np.isfinite(target[val_rows])]
     eval_n = int(fold.eval_idx.size)
     inference_started = time.perf_counter()
-    if val_rows.size >= 5:
-        combined = np.vstack([design[fold.eval_idx], design[val_rows]])
+    val_overnight_arr: np.ndarray | None = None
+    if val_valid_rows.size >= 5:
+        combined = np.vstack([design[fold.eval_idx], design[val_valid_rows]])
         combined_pred = np.asarray(model.predict(combined), dtype=np.float64)
         prediction = combined_pred[:eval_n]
         val_pred = combined_pred[eval_n:]
         inference_seconds = (time.perf_counter() - inference_started) * (
-            eval_n / max(eval_n + int(val_rows.size), 1)
+            eval_n / max(eval_n + int(val_valid_rows.size), 1)
         )
-        residuals = target[val_rows] - val_pred
+        residuals = target[val_valid_rows] - val_pred
+        val_overnight_arr = np.asarray(labels.crosses_overnight, dtype=bool)[
+            val_valid_rows
+        ]
     else:
         prediction = np.asarray(model.predict(design[fold.eval_idx]), dtype=np.float64)
         inference_seconds = time.perf_counter() - inference_started
@@ -1382,10 +1789,13 @@ def tabicl_predictions(
         sigma_bps=sigma,
         train_seconds=train_seconds,
         inference_seconds=inference_seconds,
+        val_residuals_bps=residuals,
+        val_overnight=val_overnight_arr,
         notes={
             "n_estimators": int(n_estimators),
             "context_rows": int(context_rows.size),
             "features": int(design.shape[1]),
+            "val_in_context": False,
         },
     )
 
@@ -1675,5 +2085,424 @@ def evaluate_all(
                     model=model,
                 )
             )
+    return rows
+
+
+def _solve_shrunk_mae_weights(
+    preds_matrix: np.ndarray,
+    target: np.ndarray,
+    *,
+    min_weight_sum: float = 0.25,
+) -> np.ndarray:
+    """Solve non-negative shrunk weights (min_weight_sum <= sum <= 1) minimizing MAE."""
+
+    from scipy.optimize import minimize
+
+    n, k = preds_matrix.shape
+    if k == 0:
+        return np.zeros(0, dtype=np.float64)
+    if n < 15:
+        return np.full(k, 1.0 / k, dtype=np.float64)
+    min_sum = float(np.clip(min_weight_sum, 0.0, 1.0))
+    candidates: list[np.ndarray] = [
+        np.full(k, min_sum / k, dtype=np.float64),
+        np.full(k, 1.0 / k, dtype=np.float64),
+    ]
+    for idx in range(k):
+        scaled = np.zeros(k, dtype=np.float64)
+        scaled[idx] = max(min_sum, 0.25)
+        candidates.append(scaled)
+        half = np.zeros(k, dtype=np.float64)
+        half[idx] = 0.5
+        candidates.append(half)
+        unit = np.zeros(k, dtype=np.float64)
+        unit[idx] = 1.0
+        candidates.append(unit)
+
+    def _objective(weights: np.ndarray) -> float:
+        err = target - preds_matrix @ weights
+        return float(np.mean(np.sqrt(err * err + 1e-4)) + 1e-3 * np.sum(weights * weights))
+
+    try:
+        res = minimize(
+            _objective,
+            np.full(k, 1.0 / k, dtype=np.float64),
+            method="SLSQP",
+            bounds=[(0.0, 1.0)] * k,
+            constraints=[
+                {"type": "ineq", "fun": lambda w: 1.0 - float(np.sum(w))},
+                {"type": "ineq", "fun": lambda w: float(np.sum(w)) - min_sum},
+            ],
+            options={"maxiter": 100, "ftol": 1e-6},
+        )
+        if res.success and np.all(np.isfinite(res.x)):
+            w_opt = np.clip(res.x, 0.0, 1.0)
+            total = float(np.sum(w_opt))
+            if total > 1.0:
+                w_opt = w_opt / total
+            elif total < min_sum:
+                w_opt = (
+                    w_opt * (min_sum / total)
+                    if total > 1e-6
+                    else np.full(k, min_sum / k, dtype=np.float64)
+                )
+            candidates.append(w_opt)
+    except Exception:
+        pass
+
+    best_w = candidates[0]
+    best_mae = float("inf")
+    for w in candidates:
+        mae = float(np.mean(np.abs(target - preds_matrix @ w)))
+        if mae < best_mae - 1e-9:
+            best_mae = mae
+            best_w = w
+    return np.asarray(best_w, dtype=np.float64)
+
+
+def _solve_simplex_brier_weights(
+    prob_list: list[np.ndarray], target_codes: np.ndarray
+) -> np.ndarray:
+    """Solve simplex weights (sum == 1) minimizing multiclass transition Brier."""
+
+    from scipy.optimize import minimize
+
+    m = len(prob_list)
+    if m == 0:
+        return np.zeros(0, dtype=np.float64)
+    if m == 1:
+        return np.ones(1, dtype=np.float64)
+    valid = (target_codes >= 0) & (target_codes < 6)
+    if np.count_nonzero(valid) < 10:
+        return np.full(m, 1.0 / m, dtype=np.float64)
+    codes = target_codes[valid]
+    onehot = np.zeros((codes.size, 6), dtype=np.float64)
+    onehot[np.arange(codes.size), codes] = 1.0
+    stack = np.stack([p[valid] for p in prob_list], axis=0)  # (M, N_valid, 6)
+
+    candidates: list[np.ndarray] = [np.full(m, 1.0 / m, dtype=np.float64)]
+    for idx in range(m):
+        unit = np.zeros(m, dtype=np.float64)
+        unit[idx] = 1.0
+        candidates.append(unit)
+
+    def _brier(weights: np.ndarray) -> float:
+        blend = np.tensordot(weights, stack, axes=(0, 0))
+        return float(np.mean(np.sum((blend - onehot) ** 2, axis=1)))
+
+    def _brier_reg(weights: np.ndarray) -> float:
+        return _brier(weights) + 1e-4 * float(np.sum((weights - 1.0 / m) ** 2))
+
+    try:
+        res = minimize(
+            _brier_reg,
+            np.full(m, 1.0 / m, dtype=np.float64),
+            method="SLSQP",
+            bounds=[(0.0, 1.0)] * m,
+            constraints=[{"type": "eq", "fun": lambda w: float(np.sum(w)) - 1.0}],
+            options={"maxiter": 100, "ftol": 1e-7},
+        )
+        if res.success and np.all(np.isfinite(res.x)):
+            w_opt = np.clip(res.x, 0.0, 1.0)
+            total = float(np.sum(w_opt))
+            if total > 0.0:
+                candidates.append(w_opt / total)
+    except Exception:
+        pass
+
+    best_w = candidates[0]
+    best_score = float("inf")
+    for w in candidates:
+        score = _brier(w)
+        if score < best_score - 1e-9:
+            best_score = score
+            best_w = w
+    return np.asarray(best_w, dtype=np.float64)
+
+
+def build_regime_ensemble_predictions(
+    dataset: LabBarDataset,
+    labels_by_horizon: dict[str, HorizonLabels],
+    folds_by_horizon: dict[str, Sequence[WalkForwardFold]],
+    candidate_predictions: dict[str, Sequence[ModelPrediction]],
+    *,
+    horizons: Sequence[str] | None = None,
+    reg_models: Sequence[str] = (
+        "lgbm_quote_spreads",
+        "lgbm_spreads_plus_patterns",
+        "granite_ttm_finetuned",
+    ),
+) -> dict[str, list[ModelPrediction]]:
+    """Build leak-free regime-aware intraday/overnight point + transition ensemble."""
+
+    horizon_names = list(horizons or labels_by_horizon.keys())
+    by_key: dict[tuple[str, int, str], ModelPrediction] = {}
+    for model_name, preds in candidate_predictions.items():
+        for pred in preds:
+            by_key[(pred.horizon, int(pred.fold_index), model_name)] = pred
+    outputs: list[ModelPrediction] = []
+    for horizon in horizon_names:
+        labels = labels_by_horizon[horizon]
+        target = np.asarray(labels.target_change_bps, dtype=np.float64)
+        overnight = np.asarray(labels.crosses_overnight, dtype=bool)
+        codes = transition_codes(
+            np.asarray(labels.target_final_bps, dtype=np.float64) - target,
+            target,
+            float(labels.threshold_bps),
+        )
+        for fold in folds_by_horizon.get(horizon, []):
+            available_reg: list[tuple[str, ModelPrediction]] = []
+            for name in reg_models:
+                pred = by_key.get((horizon, int(fold.fold_index), name))
+                if (
+                    pred is not None
+                    and pred.val_idx is not None
+                    and pred.val_pred_change_bps is not None
+                    and pred.val_idx.size >= 10
+                ):
+                    available_reg.append((name, pred))
+            if not available_reg:
+                continue
+            started = time.perf_counter()
+            eval_idx = np.asarray(fold.eval_idx, dtype=np.int64)
+            val_sets = [set(p.val_idx.tolist()) for _, p in available_reg if p.val_idx is not None]
+            common_val_list = sorted(set.intersection(*val_sets)) if val_sets else []
+            val_rows = np.asarray(
+                [
+                    row
+                    for row in np.asarray(fold.val_idx, dtype=np.int64).tolist()
+                    if row in set(common_val_list) and np.isfinite(target[row])
+                ],
+                dtype=np.int64,
+            )
+            if val_rows.size < 10:
+                continue
+            val_pos_maps = [
+                {int(r): pos for pos, r in enumerate(p.val_idx.tolist())}
+                for _, p in available_reg
+                if p.val_idx is not None
+            ]
+            val_reg_matrix = np.column_stack(
+                [
+                    np.asarray(
+                        [
+                            p.val_pred_change_bps[pos_map[int(r)]]
+                            for r in val_rows.tolist()
+                        ],
+                        dtype=np.float64,
+                    )
+                    for (_, p), pos_map in zip(available_reg, val_pos_maps)
+                    if p.val_pred_change_bps is not None
+                ]
+            )
+            eval_reg_matrix = np.column_stack(
+                [
+                    np.asarray(p.pred_change_bps, dtype=np.float64)
+                    for _, p in available_reg
+                ]
+            )
+            val_target = target[val_rows]
+            val_over_mask = overnight[val_rows]
+            eval_over_mask = overnight[eval_idx]
+            pooled_w = _solve_shrunk_mae_weights(val_reg_matrix, val_target)
+            intra_w = (
+                _solve_shrunk_mae_weights(
+                    val_reg_matrix[~val_over_mask], val_target[~val_over_mask]
+                )
+                if np.count_nonzero(~val_over_mask) >= 25
+                else pooled_w
+            )
+            over_w = (
+                _solve_shrunk_mae_weights(
+                    val_reg_matrix[val_over_mask], val_target[val_over_mask]
+                )
+                if np.count_nonzero(val_over_mask) >= 25
+                else pooled_w
+            )
+            val_ens_pred = np.empty(val_rows.size, dtype=np.float64)
+            if np.any(~val_over_mask):
+                val_ens_pred[~val_over_mask] = val_reg_matrix[~val_over_mask] @ intra_w
+            if np.any(val_over_mask):
+                val_ens_pred[val_over_mask] = val_reg_matrix[val_over_mask] @ over_w
+            eval_ens_pred = np.empty(eval_idx.size, dtype=np.float64)
+            if np.any(~eval_over_mask):
+                eval_ens_pred[~eval_over_mask] = eval_reg_matrix[~eval_over_mask] @ intra_w
+            if np.any(eval_over_mask):
+                eval_ens_pred[eval_over_mask] = eval_reg_matrix[eval_over_mask] @ over_w
+
+            val_ens_res = val_target - val_ens_pred
+            sigma_bps = _sigma_from_residuals(val_ens_res)
+            emp_val_prob = _empirical_probs_by_regime(
+                dataset.bubble_bps[val_rows],
+                val_ens_pred,
+                val_over_mask,
+                val_ens_res,
+                val_over_mask,
+                float(labels.threshold_bps),
+            )
+            emp_eval_prob = _empirical_probs_by_regime(
+                dataset.bubble_bps[eval_idx],
+                eval_ens_pred,
+                eval_over_mask,
+                val_ens_res,
+                val_over_mask,
+                float(labels.threshold_bps),
+            )
+
+            prob_names: list[str] = []
+            prob_vals: list[np.ndarray] = []
+            prob_evals: list[np.ndarray] = []
+            past_pred = by_key.get((horizon, int(fold.fold_index), "past_state"))
+            prob_pool: list[tuple[str, ModelPrediction]] = list(available_reg)
+            if past_pred is not None:
+                prob_pool.insert(0, ("past_state", past_pred))
+            for pname, ppred in prob_pool:
+                if (
+                    ppred.val_idx is not None
+                    and ppred.val_prob_transitions is not None
+                    and all(int(r) in set(ppred.val_idx.tolist()) for r in val_rows.tolist())
+                ):
+                    pos_map = {int(r): pos for pos, r in enumerate(ppred.val_idx.tolist())}
+                    v_probs = np.vstack(
+                        [ppred.val_prob_transitions[pos_map[int(r)]] for r in val_rows.tolist()]
+                    )
+                    if v_probs.shape[1] == 6 and ppred.prob_transitions.shape == (eval_idx.size, 6):
+                        prob_names.append(pname)
+                        prob_vals.append(v_probs)
+                        prob_evals.append(np.asarray(ppred.prob_transitions, dtype=np.float64))
+            if not prob_vals:
+                prob_names.append("empirical_ensemble")
+                prob_vals.append(emp_val_prob)
+                prob_evals.append(emp_eval_prob)
+
+            prob_w = _solve_simplex_brier_weights(prob_vals, codes[val_rows])
+            ens_eval_prob = np.tensordot(
+                prob_w, np.stack(prob_evals, axis=0), axes=(0, 0)
+            )
+            ens_val_prob = np.tensordot(
+                prob_w, np.stack(prob_vals, axis=0), axes=(0, 0)
+            )
+            ens_eval_prob = np.clip(ens_eval_prob, 1e-6, 1.0)
+            ens_eval_prob /= ens_eval_prob.sum(axis=1, keepdims=True)
+            elapsed = time.perf_counter() - started
+            outputs.append(
+                pack_prediction(
+                    model="regime_ensemble_v2",
+                    horizon=horizon,
+                    fold=fold,
+                    labels=labels,
+                    eval_idx=eval_idx,
+                    pred_change_bps=eval_ens_pred,
+                    sigma_bps=sigma_bps,
+                    train_seconds=elapsed,
+                    inference_seconds=elapsed * 0.1,
+                    empirical_probabilities=ens_eval_prob,
+                    val_residuals_bps=val_ens_res,
+                    val_overnight=val_over_mask,
+                    val_idx=val_rows,
+                    val_pred_change_bps=val_ens_pred,
+                    val_prob_transitions=ens_val_prob,
+                    notes={
+                        "reg_models": [name for name, _ in available_reg],
+                        "intraday_weights": {
+                            name: round(float(w), 4)
+                            for (name, _), w in zip(available_reg, intra_w)
+                        },
+                        "overnight_weights": {
+                            name: round(float(w), 4)
+                            for (name, _), w in zip(available_reg, over_w)
+                        },
+                        "prob_weights": {
+                            name: round(float(w), 4)
+                            for name, w in zip(prob_names, prob_w)
+                        },
+                    },
+                )
+            )
+    return {"regime_ensemble_v2": outputs}
+
+
+def promotion_gate_summary(
+    all_metrics: Sequence[dict[str, Any]],
+    *,
+    champion: str = "regime_ensemble_v2",
+) -> list[dict[str, Any]]:
+    """Automated PASS/WATCH/HOLD decision per horizon against baselines."""
+
+    by_model_horizon: dict[tuple[str, str], dict[str, Any]] = {}
+    horizons_seen: list[str] = []
+    for entry in all_metrics:
+        m = str(entry.get("model", ""))
+        h = str(entry.get("horizon", ""))
+        by_model_horizon[(m, h)] = entry
+        if h and h not in horizons_seen:
+            horizons_seen.append(h)
+
+    rows: list[dict[str, Any]] = []
+    for horizon in horizons_seen:
+        champ = by_model_horizon.get((champion, horizon))
+        past = by_model_horizon.get(("past_state", horizon))
+        if champ is None or past is None:
+            continue
+        ca = champ.get("all") or {}
+        cn = champ.get("nonoverlapping") or {}
+        pa = past.get("all") or {}
+        pn = past.get("nonoverlapping") or {}
+        all_skill = float(ca.get("skill_pct", NAN_BPS))
+        nonov_skill = float(cn.get("skill_pct", NAN_BPS))
+        dir_acc = float(ca.get("directional_accuracy", NAN_BPS))
+        champ_mae = float(ca.get("mae_bps", NAN_BPS))
+        past_mae = float(pa.get("mae_bps", NAN_BPS))
+        champ_tb = float(ca.get("transition_brier", NAN_BPS))
+        past_tb = float(pa.get("transition_brier", NAN_BPS))
+        champ_nonov_tb = float(cn.get("transition_brier", NAN_BPS))
+        past_nonov_tb = float(pn.get("transition_brier", NAN_BPS))
+
+        beats_zero = math.isfinite(all_skill) and all_skill > 0.0
+        beats_zero_nonov = math.isfinite(nonov_skill) and nonov_skill > 0.0
+        beats_past_mae = (
+            math.isfinite(champ_mae) and math.isfinite(past_mae) and champ_mae < past_mae
+        )
+        beats_past_brier = (
+            math.isfinite(champ_tb) and math.isfinite(past_tb) and champ_tb < past_tb
+        )
+        nonov_brier_ok = (
+            math.isfinite(champ_nonov_tb)
+            and math.isfinite(past_nonov_tb)
+            and champ_nonov_tb <= past_nonov_tb + 0.005
+        )
+        dir_ok = math.isfinite(dir_acc) and dir_acc >= 0.54
+
+        if (
+            beats_zero
+            and beats_zero_nonov
+            and beats_past_mae
+            and beats_past_brier
+            and nonov_brier_ok
+            and dir_ok
+        ):
+            status = "PASS"
+        elif beats_zero and beats_past_brier:
+            status = "WATCH"
+        else:
+            status = "HOLD"
+
+        rows.append(
+            {
+                "horizon": horizon,
+                "champion": champion,
+                "status": status,
+                "all_skill_pct": all_skill,
+                "nonov_skill_pct": nonov_skill,
+                "dir_acc": dir_acc,
+                "champion_brier": champ_tb,
+                "past_state_brier": past_tb,
+                "brier_gain": (past_tb - champ_tb)
+                if math.isfinite(past_tb) and math.isfinite(champ_tb)
+                else NAN_BPS,
+                "nonov_brier": champ_nonov_tb,
+                "past_nonov_brier": past_nonov_tb,
+            }
+        )
     return rows
 

@@ -949,7 +949,8 @@ class ModelHarnessTests(unittest.TestCase):
         self.assertEqual(prediction.model, "tabicl_zero_shot")
         self.assertEqual(prediction.pred_change_bps.shape, (rows,))
         self.assertTrue(np.all(np.isfinite(prediction.pred_change_bps)))
-        self.assertLessEqual(prediction.notes["context_rows"], 120)
+        self.assertLessEqual(prediction.notes["context_rows"], min(120, int(fold.train_idx.size)))
+        self.assertFalse(prediction.notes["val_in_context"])
         self.assertGreater(prediction.sigma_bps, 0.0)
         metrics = lab_models.evaluate_model(
             self.dataset,
@@ -960,6 +961,101 @@ class ModelHarnessTests(unittest.TestCase):
         )
         self.assertEqual(metrics["all"]["n"], rows)
         self.assertTrue(math.isfinite(metrics["all"]["mae_bps"]))
+
+    def test_empirical_transition_scorer_and_phase2a_ensemble_gate(self) -> None:
+        start = np.array([-30.0, 0.0, 40.0], dtype=np.float64)
+        pred = np.array([5.0, 0.0, -5.0], dtype=np.float64)
+        residuals = np.concatenate([np.full(40, -25.0), np.full(40, 25.0)])
+        emp_probs = cal.transition_probabilities_empirical(start, pred, residuals, 10.0)
+        self.assertEqual(emp_probs.shape, (3, 6))
+        np.testing.assert_allclose(emp_probs.sum(axis=1), 1.0, atol=1e-6)
+        self.assertTrue(np.all(emp_probs >= 0.0))
+
+        horizon = "15m"
+        labels = self.labels[horizon]
+        folds = self.folds_by_horizon[horizon]
+        candidates: dict[str, list[lab_models.ModelPrediction]] = {
+            "past_state": [],
+            "lgbm_quote_spreads": [],
+            "lgbm_spreads_plus_patterns": [],
+            "granite_ttm_finetuned": [],
+        }
+        for fold in folds:
+            p_state = lab_models.past_state_predictions(self.dataset, labels, fold)
+            p_quote = lab_models.lgbm_predictions(
+                self.dataset,
+                labels,
+                fold,
+                model_name="lgbm_quote_spreads",
+                n_estimators=30,
+                n_jobs=4,
+            )
+            p_pat = lab_models.lgbm_predictions(
+                self.dataset,
+                labels,
+                fold,
+                model_name="lgbm_spreads_plus_patterns",
+                pattern_features=self.pattern_result.features(
+                    horizon, fold.fold_index, self.dataset.n_bars
+                ),
+                n_estimators=30,
+                n_jobs=4,
+            )
+            self.assertIn("clf_weight", p_quote.notes)
+            self.assertIsNotNone(p_quote.val_idx)
+            self.assertIsNotNone(p_quote.val_prob_transitions)
+            candidates["past_state"].append(p_state)
+            candidates["lgbm_quote_spreads"].append(p_quote)
+            candidates["lgbm_spreads_plus_patterns"].append(p_pat)
+
+        ttm_out = lab_models.granite_ttm_predictions(
+            self.dataset,
+            self.labels,
+            {horizon: folds[:1]},
+            horizons=(horizon,),
+            max_epochs=1,
+            batch_size=8,
+            max_train_windows=8,
+            embargo_seconds=1_800,
+            threads=4,
+        )
+        candidates["granite_ttm_finetuned"] = list(ttm_out.get(horizon, []))
+        if candidates["granite_ttm_finetuned"]:
+            self.assertEqual(candidates["granite_ttm_finetuned"][0].notes["loss"], "huber")
+
+        ens_out = lab_models.build_regime_ensemble_predictions(
+            self.dataset,
+            self.labels,
+            folds_by_horizon={horizon: folds},
+            candidate_predictions=candidates,
+            horizons=(horizon,),
+        )
+        ens_preds = ens_out["regime_ensemble_v2"]
+        self.assertTrue(ens_preds)
+        for fold_pred in ens_preds:
+            self._assert_prediction(fold_pred, int(fold_pred.eval_idx.size))
+            intra_w = sum(fold_pred.notes["intraday_weights"].values())
+            over_w = sum(fold_pred.notes["overnight_weights"].values())
+            prob_w = sum(fold_pred.notes["prob_weights"].values())
+            self.assertGreaterEqual(intra_w, 0.25 - 1e-4)
+            self.assertGreaterEqual(over_w, 0.25 - 1e-4)
+            self.assertLessEqual(intra_w, 1.0 + 1e-6)
+            self.assertLessEqual(over_w, 1.0 + 1e-6)
+            self.assertNotIn("empirical_ensemble", fold_pred.notes["prob_weights"])
+            np.testing.assert_allclose(prob_w, 1.0, atol=1e-4)
+
+        all_metrics = lab_models.evaluate_all(
+            self.dataset,
+            self.labels,
+            {horizon: folds},
+            {**candidates, **ens_out},
+            horizons=(horizon,),
+            models=("past_state", "lgbm_quote_spreads", "regime_ensemble_v2"),
+        )
+        gate = lab_models.promotion_gate_summary(all_metrics)
+        self.assertEqual(len(gate), 1)
+        self.assertEqual(gate[0]["horizon"], horizon)
+        self.assertIn(gate[0]["status"], ("PASS", "WATCH", "HOLD"))
 
 
 if __name__ == "__main__":

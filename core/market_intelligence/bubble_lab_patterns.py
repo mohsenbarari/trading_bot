@@ -1599,6 +1599,7 @@ def run_pattern_discovery_pipeline(
         fold_records: list[dict[str, Any]] = []
         origin_patterns: dict[str, MinedPattern] = {}
         lineage: dict[str, list[dict[str, Any]]] = {}
+        carried_motifs: dict[str, MinedPattern] = {}
         for fold in folds:
             control = fit_control_baseline(dataset, labels, fold.train_idx)
             excess = target - control
@@ -1623,6 +1624,24 @@ def run_pattern_discovery_pipeline(
                 max_motifs=max_motifs,
                 backend=stumpy_backend,
             )
+            existing_motif_ids = {pattern.pattern_id for pattern in motifs}
+            for prior_id, prior in carried_motifs.items():
+                if prior_id not in existing_motif_ids:
+                    motifs.append(
+                        MinedPattern(
+                            pattern_id=prior.pattern_id,
+                            level=prior.level,
+                            family=prior.family,
+                            name=prior.name,
+                            horizon=prior.horizon,
+                            mask=prior.mask,
+                            rule=dict(prior.rule),
+                            regime_filter=prior.regime_filter,
+                            description_fa=prior.description_fa,
+                        )
+                    )
+            for pattern in motifs:
+                carried_motifs.setdefault(pattern.pattern_id, pattern)
             candidates += motifs
             score_candidates(candidates, excess, fold.train_idx, weeks)
             level1 = [

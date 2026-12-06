@@ -17,6 +17,7 @@ import argparse
 from datetime import datetime, timezone
 import json
 import math
+import pickle
 import time
 from pathlib import Path
 import sys
@@ -62,13 +63,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--rocket-kernels", type=int, default=504)
     parser.add_argument("--ttm-epochs", type=int, default=6)
-    parser.add_argument("--ttm-max-windows", type=int, default=6_000)
+    parser.add_argument("--ttm-max-windows", type=int, default=4_000)
     parser.add_argument("--tabicl-estimators", type=int, default=1)
     parser.add_argument(
         "--tabicl-horizons",
         default="15m,60m,180m",
         help="comma separated representative horizons for zero-shot TabICL (use 'all' for every horizon)",
     )
+    parser.add_argument("--skip-rocket", action="store_true")
     parser.add_argument("--skip-tabicl", action="store_true")
     parser.add_argument("--skip-ttm", action="store_true")
     parser.add_argument("--n-jobs", type=int, default=12)
@@ -189,7 +191,11 @@ def render_markdown(report: dict) -> str:
             )
         )
         lines.append("")
-    for step_key, title in (("step1", "Step 1 models"), ("step2", "Step 2 models")):
+    for step_key, title in (
+        ("step1", "Step 1 models"),
+        ("step2", "Step 2 models"),
+        ("ensemble", "Regime Ensemble (Phase 2A)"),
+    ):
         metrics = report.get(step_key, {}).get("metrics", [])
         if not metrics:
             continue
@@ -227,6 +233,43 @@ def render_markdown(report: dict) -> str:
                 )
             lines.append(_format_table(header, rows))
             lines.append("")
+    gate_rows = report.get("promotion_gate", [])
+    if gate_rows:
+        lines.append("## Automated Promotion Gate (`regime_ensemble_v2`)")
+        lines.append("")
+        rows = [
+            [
+                item["horizon"],
+                item["status"],
+                _metric_cell(item, "all_skill_pct"),
+                _metric_cell(item, "nonov_skill_pct"),
+                _metric_cell(item, "dir_acc", 3),
+                _metric_cell(item, "champion_brier", 4),
+                _metric_cell(item, "past_state_brier", 4),
+                _metric_cell(item, "brier_gain", 4),
+                _metric_cell(item, "nonov_brier", 4),
+                _metric_cell(item, "past_nonov_brier", 4),
+            ]
+            for item in gate_rows
+        ]
+        lines.append(
+            _format_table(
+                [
+                    "horizon",
+                    "status",
+                    "all_skill%",
+                    "nonov_skill%",
+                    "dir_acc",
+                    "champ_brier",
+                    "past_brier",
+                    "brier_gain",
+                    "nonov_brier",
+                    "past_nonov_brier",
+                ],
+                rows,
+            )
+        )
+        lines.append("")
     timing = report.get("timing", [])
     if timing:
         lines.append("## Timing")
@@ -432,14 +475,27 @@ def main(argv: list[str] | None = None) -> int:
     )
 
 
+    step1_predictions: dict[str, list] = {}
+    step2_predictions: dict[str, list] = {}
     step1_metrics: list[dict] = []
     step2_metrics: list[dict] = []
+    ensemble_metrics: list[dict] = []
     step1_details: dict = {}
     step2_details: dict = {}
+    ensemble_details: dict = {}
+    promotion_gate: list[dict] = []
     stepper = (lambda message: log(message, quiet=quiet)) if not quiet else None
     if args.step in ("all", "step1"):
         log("running Step 1 models", quiet=quiet)
         step1_started = time.perf_counter()
+        step1_models = [
+            name
+            for name in models.STEP1_MODELS
+            if not (
+                args.skip_rocket
+                and name in ("aeon_multirocket_offers", "hybrid_lgbm_multirocket")
+            )
+        ]
         step1_predictions = models.run_step1_models(
             dataset,
             labels,
@@ -450,6 +506,7 @@ def main(argv: list[str] | None = None) -> int:
             rocket_kernels=args.rocket_kernels,
             n_jobs=args.n_jobs,
             seed=args.seed,
+            models=step1_models,
             progress=stepper,
         )
         step1_metrics = models.evaluate_all(
@@ -458,9 +515,12 @@ def main(argv: list[str] | None = None) -> int:
             folds_by_horizon,
             step1_predictions,
             horizons=usable,
-            models=models.STEP1_MODELS,
+            models=step1_models,
         )
-        step1_details = {"elapsed_seconds": time.perf_counter() - step1_started}
+        step1_details = {
+            "elapsed_seconds": time.perf_counter() - step1_started,
+            "models": step1_models,
+        }
         log(f"Step 1 finished in {step1_details['elapsed_seconds']:.1f}s", quiet=quiet)
     if args.step in ("all", "step2"):
         log("running Step 2 models", quiet=quiet)
@@ -505,6 +565,51 @@ def main(argv: list[str] | None = None) -> int:
         step2_details["elapsed_seconds"] = time.perf_counter() - step2_started
         log(f"Step 2 finished in {step2_details['elapsed_seconds']:.1f}s", quiet=quiet)
 
+    combined_predictions = {**step1_predictions, **step2_predictions}
+    if combined_predictions:
+        try:
+            with (work_dir / "predictions_cache.pkl").open("wb") as handle:
+                pickle.dump(combined_predictions, handle, protocol=pickle.HIGHEST_PROTOCOL)
+        except Exception as exc:  # pragma: no cover - defensive cache save
+            log(f"warning: could not save predictions_cache.pkl: {exc}", quiet=quiet)
+    if combined_predictions:
+        ens_started = time.perf_counter()
+        ensemble_predictions = models.build_regime_ensemble_predictions(
+            dataset,
+            labels,
+            folds_by_horizon,
+            combined_predictions,
+            horizons=usable,
+        )
+        ensemble_metrics = models.evaluate_all(
+            dataset,
+            labels,
+            folds_by_horizon,
+            ensemble_predictions,
+            horizons=usable,
+            models=models.ENSEMBLE_MODELS,
+        )
+        promotion_gate = models.promotion_gate_summary(
+            step1_metrics + step2_metrics + ensemble_metrics
+        )
+        ensemble_details = {
+            "elapsed_seconds": time.perf_counter() - ens_started,
+            "fold_weights": [
+                {
+                    "horizon": pred.horizon,
+                    "fold_index": pred.fold_index,
+                    **pred.notes,
+                }
+                for pred in ensemble_predictions.get("regime_ensemble_v2", [])
+            ],
+        }
+        pass_count = sum(1 for item in promotion_gate if item["status"] == "PASS")
+        watch_count = sum(1 for item in promotion_gate if item["status"] == "WATCH")
+        log(
+            f"Regime Ensemble finished in {ensemble_details['elapsed_seconds']:.1f}s "
+            f"(gate PASS={pass_count}, WATCH={watch_count}, total={len(promotion_gate)})",
+            quiet=quiet,
+        )
 
     report = {
         "generated_at_utc": started_at.isoformat(timespec="seconds"),
@@ -524,6 +629,7 @@ def main(argv: list[str] | None = None) -> int:
             "rocket_kind": args.rocket_kind,
             "rocket_kernels": args.rocket_kernels,
             "ttm_epochs": args.ttm_epochs,
+            "ttm_max_windows": args.ttm_max_windows,
             "tabicl_estimators": args.tabicl_estimators,
             "seed": args.seed,
         },
@@ -542,7 +648,9 @@ def main(argv: list[str] | None = None) -> int:
         "top_patterns": _top_patterns(pattern_result),
         "step1": {"metrics": step1_metrics, **step1_details},
         "step2": {"metrics": step2_metrics, **step2_details},
-        "timing": _timing_rows(step1_metrics + step2_metrics),
+        "ensemble": {"metrics": ensemble_metrics, **ensemble_details},
+        "promotion_gate": promotion_gate,
+        "timing": _timing_rows(step1_metrics + step2_metrics + ensemble_metrics),
     }
     report = _json_safe(report)
 
