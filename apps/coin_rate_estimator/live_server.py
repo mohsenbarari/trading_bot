@@ -7296,14 +7296,14 @@ window.setInterval(refreshShadowView, 15000);
 
 
 HERAT_GOLD_CHARTS_CSS = """/* Stage 9 - Pro HTML5 canvas chart studio, no external assets */
-.charts-studio-panel { display: grid; gap: 8px; padding: 10px 12px; min-width: 0; }
+.charts-studio-panel { display: grid; gap: 4px; padding: 6px 10px; min-width: 0; }
 .charts-dock {
   position: sticky;
   top: 4px;
   z-index: 30;
   display: grid;
-  gap: 6px;
-  padding: 6px 10px;
+  gap: 3px;
+  padding: 4px 8px;
   border-radius: 14px;
   background: rgba(9, 16, 33, 0.95);
   border: 1px solid var(--border-line);
@@ -7314,11 +7314,14 @@ HERAT_GOLD_CHARTS_CSS = """/* Stage 9 - Pro HTML5 canvas chart studio, no extern
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 4px 6px;
   min-width: 0;
 }
-.charts-dock-top { gap: 6px 8px; }
-.charts-dock-tools { gap: 5px; }
+.charts-dock-top { gap: 4px 6px; }
+.charts-dock-tools { gap: 4px; }
+.charts-dock .chart-pills { gap: 4px; }
+.charts-dock .chart-pill { padding: 2px 7px; font-size: 10.5px; line-height: 1.4; }
+.charts-dock #charts-studio-status { padding: 2px 8px; font-size: 10px; white-space: nowrap; }
 .charts-dock-title {
   margin: 0;
   font-size: 13px;
@@ -7461,8 +7464,8 @@ HERAT_GOLD_CHARTS_CSS = """/* Stage 9 - Pro HTML5 canvas chart studio, no extern
 .charts-stage.is-compare { grid-template-columns: minmax(0, 1fr); }
 .chart-card {
   display: grid;
-  gap: 6px;
-  padding: 8px 10px;
+  gap: 4px;
+  padding: 6px 9px;
   border-radius: 18px;
   background: linear-gradient(160deg, rgba(15, 23, 42, 0.94), rgba(11, 20, 38, 0.96));
   border: 1px solid var(--border-line);
@@ -7475,10 +7478,19 @@ HERAT_GOLD_CHARTS_CSS = """/* Stage 9 - Pro HTML5 canvas chart studio, no extern
   align-content: start;
 }
 .chart-card-compare { border-color: rgba(16, 185, 129, 0.35); }
+.chart-card > header.chart-card-head {
+  margin: 0;
+  padding: 0;
+  background: none;
+  border: none;
+  box-shadow: none;
+  backdrop-filter: none;
+  border-radius: 0;
+}
 .chart-card-head {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 5px 6px;
   align-items: center;
   justify-content: flex-start;
   padding: 0;
@@ -7490,13 +7502,13 @@ HERAT_GOLD_CHARTS_CSS = """/* Stage 9 - Pro HTML5 canvas chart studio, no extern
   font-weight: 800;
   white-space: nowrap;
 }
-.chart-card-actions { display: flex; flex-wrap: wrap; gap: 5px; margin-inline-start: auto; }
+.chart-card-actions { display: flex; flex-wrap: wrap; gap: 4px; margin-inline-start: auto; }
 .chart-action {
   cursor: pointer;
   font: inherit;
   font-size: 10px;
-  padding: 4px 10px;
-  border-radius: 9px;
+  padding: 2px 7px;
+  border-radius: 8px;
   color: var(--text-sub);
   background: rgba(11, 19, 41, 0.9);
   border: 1px solid var(--border-line);
@@ -7504,7 +7516,7 @@ HERAT_GOLD_CHARTS_CSS = """/* Stage 9 - Pro HTML5 canvas chart studio, no extern
 .chart-action:hover { color: var(--text-main); border-color: var(--accent-cyan); }
 .chart-span-badge {
   font-size: 10px;
-  padding: 2px 9px;
+  padding: 2px 8px;
   border-radius: 999px;
   color: var(--accent-cyan);
   border: 1px solid rgba(6, 182, 212, 0.35);
@@ -7515,20 +7527,20 @@ HERAT_GOLD_CHARTS_CSS = """/* Stage 9 - Pro HTML5 canvas chart studio, no extern
 .chart-select-wrap {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   font-size: 10px;
   color: var(--text-sub);
   min-width: 0;
 }
 .chart-select-wrap select {
   font: inherit;
-  font-size: 11px;
-  padding: 6px 10px;
-  border-radius: 10px;
+  font-size: 10.5px;
+  padding: 3px 6px;
+  border-radius: 8px;
   color: var(--text-main);
   background: #141f36;
   border: 1px solid var(--border-line);
-  max-width: 100%;
+  max-width: 140px;
 }
 .chart-kpi { display: flex; flex-wrap: wrap; gap: 4px; }
 .chart-kpi-item {
@@ -7615,18 +7627,18 @@ HERAT_GOLD_CHARTS_CSS = """/* Stage 9 - Pro HTML5 canvas chart studio, no extern
   .charts-dock { position: static; }
   .chart-card { padding: 8px; border-radius: 14px; }
   .chart-card-head { align-items: flex-start; }
-  .chart-select-wrap select { width: 100%; }
+  .chart-select-wrap select { width: 100%; max-width: 100%; }
   .chart-canvas-wrap canvas { height: 320px; }
   #chart-canvas-compare { height: 340px; }
 }
 @media (min-width: 1000px) {
-  body.workspace-charts-active .wrap { width: min(1560px, 98%); margin: 8px auto 14px; }
+  body.workspace-charts-active .wrap { width: min(1560px, 98%); margin: 4px auto 10px; }
   body.workspace-charts-active .dashboard-hero {
     min-height: 0;
-    padding: 7px 14px;
-    margin-bottom: 8px;
-    border-radius: 14px;
-    gap: 10px;
+    padding: 5px 14px;
+    margin-bottom: 5px;
+    border-radius: 12px;
+    gap: 8px;
   }
   body.workspace-charts-active .dashboard-hero .brand-kicker,
   body.workspace-charts-active .dashboard-hero .meta-time small { display: none; }
@@ -7668,14 +7680,14 @@ HERAT_GOLD_CHARTS_CSS = """/* Stage 9 - Pro HTML5 canvas chart studio, no extern
     font-size: 11px;
     border-radius: 9px;
   }
-  body.workspace-charts-active .workspace-tabs { margin: 0 0 8px; gap: 8px; }
+  body.workspace-charts-active .workspace-tabs { margin: 0 0 5px; gap: 8px; }
   body.workspace-charts-active .workspace-tab {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 6px 12px;
-    border-radius: 11px;
+    padding: 4px 12px;
+    border-radius: 10px;
     min-height: 0;
   }
   body.workspace-charts-active .workspace-tab-kicker,
@@ -7686,6 +7698,9 @@ HERAT_GOLD_CHARTS_CSS = """/* Stage 9 - Pro HTML5 canvas chart studio, no extern
     overflow: hidden;
     text-overflow: ellipsis;
   }
+  body.workspace-charts-active .workspace-tab > span { flex-shrink: 0; white-space: nowrap; }
+  body.workspace-charts-active .workspace-tab > span * { white-space: nowrap; font-size: 10px; padding: 2px 7px; }
+  body.workspace-charts-active .charts-dock-title { display: none; }
 }
 """
 
