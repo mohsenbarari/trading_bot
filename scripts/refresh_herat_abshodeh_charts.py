@@ -635,6 +635,23 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def checkpoint_chart_store(writer: ChartStoreWriter) -> None:
+    """Fold the WAL back into the main ``.sqlite3`` file before closing.
+
+    The dashboard mounts the snapshots directory read-only
+    (``ReadOnlyPaths=...``), so a reader can never create the ``-shm`` sibling a
+    ``journal_mode=WAL`` database needs.  Truncating the checkpoint here leaves
+    the main file with 100% of the committed rows and a zero-byte ``-wal``, so
+    the read-only ``immutable=1`` fallback sees the whole history.
+    """
+
+    try:
+        writer.connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        writer.connection.commit()
+    except sqlite3.Error:  # pragma: no cover - nothing left to checkpoint
+        pass
+
+
 def run(
     *,
     output_db: Path | str,
@@ -689,6 +706,7 @@ def run(
         result["status"] = "OK"
         return result
     finally:
+        checkpoint_chart_store(writer)
         writer.close()
 
 

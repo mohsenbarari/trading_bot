@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast
 from datetime import datetime, timedelta, timezone
 from email.message import Message
+import gzip
 from http import HTTPStatus
 import io
 import json
@@ -2660,9 +2661,7 @@ class Stage9ScriptSyntaxTests(unittest.TestCase):
         self.assertEqual(extracted.count("{"), extracted.count("}"))
 
 
-if __name__ == "__main__":  # pragma: no cover - unittest entry point
-    unittest.main()
-
+class ChartsBundlePayloadTests(_ChartsDashboardCase):
     """The bundled query must return exactly the single-query documents."""
 
     def test_bundle_matches_single_query_documents(self) -> None:
@@ -2792,4 +2791,693 @@ class ChartsDataCacheTests(_ChartsDashboardCase):
             self.assertEqual(bundled.call_count, 2)
         module.clear_charts_data_cache()
 
+
+
+
+# ---------------------------------------------------------------------------
+# 8. Stage 9B: read-only WAL fallback, weekend parity, WAL checkpoint, gzip,
+#    degraded-cache guard, and the zero-scroll Chart Studio chrome
+# ---------------------------------------------------------------------------
+
+
+def _wal_blocking_connect(attempts):
+    """``sqlite3.connect`` stand-in that fails ``mode=ro`` on the first query.
+
+    This reproduces the production ``ReadOnlyPaths=...`` failure exactly: the
+    open itself succeeds, and ``sqlite3.OperationalError`` only surfaces when
+    the first statement runs (SQLite tries to create the ``-shm`` sibling).
+    """
+
+    real_connect = sqlite3.connect
+
+    class _ReadOnlyWalHandle:
+        def __init__(self, connection):
+            self._connection = connection
+
+        def execute(self, *_args, **_kwargs):
+            raise sqlite3.OperationalError("unable to open database file")
+
+        def close(self):
+            self._connection.close()
+
+    def fake_connect(database, *args, **kwargs):
+        attempts.append(str(database))
+        connection = real_connect(database, *args, **kwargs)
+        if "immutable=1" in str(database):
+            return connection
+        return _ReadOnlyWalHandle(connection)
+
+    return fake_connect
+
+
+class Stage9bReadOnlyStoreFallbackTests(ChartEngineTestCase):
+    """A read-only WAL mount must fall back to ``immutable=1``, never ``None``."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+        self.chart_db = self.write_chart_store(
+            "readonly-ohlcv.sqlite3",
+            _minute_ticks(self.now - timedelta(minutes=20), 12),
+        )
+        self.market_store = self.path("readonly-market-store.sqlite")
+        _write_market_store(
+            self.market_store,
+            [
+                _observation(
+                    f"readonly-{index}",
+                    self.now - timedelta(minutes=10) + timedelta(minutes=index),
+                    price=114_000_000.0 + index,
+                )
+                for index in range(3)
+            ],
+        )
+
+    def test_chart_store_falls_back_to_immutable_readonly(self) -> None:
+        attempts = []
+        with mock.patch.object(
+            engine.sqlite3, "connect", side_effect=_wal_blocking_connect(attempts)
+        ):
+            connection = engine.open_chart_store_readonly(self.chart_db)
+        self.assertIsNotNone(connection)
+        try:
+            count = connection.execute("SELECT COUNT(*) FROM minute_bars").fetchone()[0]
+        finally:
+            connection.close()
+        self.assertEqual(count, 12)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[0], f"file:{self.chart_db}?mode=ro")
+        self.assertEqual(attempts[1], f"file:{self.chart_db}?mode=ro&immutable=1")
+
+    def test_market_store_falls_back_to_immutable_readonly(self) -> None:
+        attempts = []
+        with mock.patch.object(
+            engine.sqlite3, "connect", side_effect=_wal_blocking_connect(attempts)
+        ):
+            connection = engine.open_market_store_readonly(self.market_store)
+        self.assertIsNotNone(connection)
+        try:
+            count = connection.execute(
+                "SELECT COUNT(*) FROM market_observations"
+            ).fetchone()[0]
+        finally:
+            connection.close()
+        self.assertEqual(count, 3)
+        self.assertEqual(len(attempts), 2)
+        self.assertIn("immutable=1", attempts[1])
+
+    def test_direct_mode_ro_open_is_used_when_it_works(self) -> None:
+        connection = engine.open_chart_store_readonly(self.chart_db)
+        self.assertIsNotNone(connection)
+        try:
+            self.assertEqual(
+                connection.execute("SELECT COUNT(*) FROM minute_bars").fetchone()[0],
+                12,
+            )
+        finally:
+            connection.close()
+
+    def test_missing_paths_and_foreign_stores_return_none(self) -> None:
+        self.assertIsNone(engine.open_chart_store_readonly(None))
+        self.assertIsNone(engine.open_chart_store_readonly(self.path("absent.sqlite3")))
+        empty = self.path("empty.sqlite3")
+        sqlite3.connect(str(empty)).close()
+        self.assertIsNone(engine.open_chart_store_readonly(empty))
+        self.assertIsNone(engine.open_market_store_readonly(self.chart_db))
+
+    def test_immutable_fallback_warns_once_about_a_non_empty_wal(self) -> None:
+        Path(f"{self.chart_db}-wal").write_bytes(b"uncheckpointed-pages")
+        attempts = []
+        with mock.patch.object(
+            engine.sqlite3, "connect", side_effect=_wal_blocking_connect(attempts)
+        ):
+            with self.assertLogs(engine.logger, level="WARNING") as captured:
+                connection = engine.open_chart_store_readonly(self.chart_db)
+            self.assertIsNotNone(connection)
+            connection.close()
+        self.assertEqual(len(captured.records), 1)
+        self.assertIn("immutable read-only fallback", captured.output[0])
+
+
+
+
+class Stage9bWeekendParityContinuityTests(ChartEngineTestCase):
+    """``PARITY_ABSHODEH`` must stay continuous across a 48h XAU weekend."""
+
+    # Friday 20:00 UTC: ``XAUUSD`` closes, Iranian melted gold keeps trading.
+    START = datetime(2026, 12, 4, 20, 0, tzinfo=timezone.utc)
+
+    def test_carry_tolerance_widens_only_for_xau_and_parity(self) -> None:
+        self.assertEqual(engine.OVERLAY_CARRY_FORWARD_SECONDS, 14_400)
+        self.assertEqual(engine.XAU_PARITY_CARRY_FORWARD_SECONDS, 72 * 3_600)
+        self.assertEqual(
+            engine._overlay_carry_tolerance(engine.XAUUSD, "5m"), 259_200.0
+        )
+        self.assertEqual(
+            engine._overlay_carry_tolerance(engine.PARITY_ABSHODEH, "4h"), 259_200.0
+        )
+        self.assertEqual(
+            engine._overlay_carry_tolerance(engine.USDT_IRT, "5m"), 14_400.0
+        )
+        self.assertEqual(
+            engine._overlay_carry_tolerance(engine.USDT_IRT, "1d"), 172_800.0
+        )
+        self.assertEqual(
+            engine._overlay_carry_tolerance(engine.HERAT_PAPER_TOMORROW, "4h"),
+            28_800.0,
+        )
+
+    def test_weekend_gap_keeps_parity_non_null_on_aggregated_bars(self) -> None:
+        start = int(self.START.timestamp())
+        # ``XAUUSD`` prints once before the weekend; melted gold/Herat keep
+        # printing every 4h right through Saturday and Sunday.
+        xau = [{"t": start, "c": 4_000.0}]
+        herat = [
+            {"t": start + hours * 3_600, "c": 190_000.0}
+            for hours in range(0, 49, 4)
+        ]
+        targets = [{"t": start + hours * 3_600} for hours in range(0, 49, 4)]
+        points = engine.overlay_points_from_bars(
+            engine.PARITY_ABSHODEH,
+            targets,
+            {engine.XAUUSD: xau, engine.HERAT_PAPER_TOMORROW: herat},
+            timeframe="4h",
+        )
+        self.assertEqual(len(points), len(targets))
+        self.assertTrue(all(point["value"] is not None for point in points))
+        self.assertEqual(
+            points[0]["value"],
+            round(4_000.0 * 190_000.0 * engine.MESGHAL_750_TROY_OUNCE_FACTOR, 2),
+        )
+        # The previous 4h window is exactly what blanked 134/411 weekend points.
+        legacy = engine.carried_values(
+            [start + 48 * 3_600],
+            xau,
+            tolerance=engine.OVERLAY_CARRY_FORWARD_SECONDS,
+        )
+        self.assertEqual(legacy, [None])
+
+    def test_weekend_tolerance_still_expires_after_three_days(self) -> None:
+        start = int(self.START.timestamp())
+        xau = [{"t": start, "c": 4_000.0}]
+        herat = [
+            {"t": start, "c": 190_000.0},
+            {"t": start + 80 * 3_600, "c": 190_000.0},
+        ]
+        points = engine.overlay_points_from_bars(
+            engine.PARITY_ABSHODEH,
+            [{"t": start + 80 * 3_600}],
+            {engine.XAUUSD: xau, engine.HERAT_PAPER_TOMORROW: herat},
+            timeframe="4h",
+        )
+        self.assertEqual(points[0]["value"], None)
+
+    def test_direct_carried_values_keeps_the_default_window(self) -> None:
+        moment = int(self.START.timestamp())
+        source = [{"t": moment - engine.OVERLAY_CARRY_FORWARD_SECONDS, "c": 42.0}]
+        outside = [
+            {"t": moment - engine.OVERLAY_CARRY_FORWARD_SECONDS - 1, "c": 42.0}
+        ]
+        self.assertEqual(engine.carried_values([moment], source), [42.0])
+        self.assertEqual(engine.carried_values([moment], outside), [None])
+        self.assertEqual(engine.carried_values([moment], []), [None])
+
+    def test_minute_bar_overlay_path_uses_the_weekend_tolerance(self) -> None:
+        start = int(self.START.timestamp())
+        minute_row = [190_000.0, 190_000.0, 190_000.0, 190_000.0, 1, 0, 0, 0]
+        minute_rows = {
+            engine.XAUUSD: [(start, [4_000.0, 4_000.0, 4_000.0, 4_000.0, 1, 0, 0, 0])],
+            engine.HERAT_PAPER_TOMORROW: [
+                (start + hours * 3_600, list(minute_row))
+                for hours in range(0, 49, 4)
+            ],
+        }
+        targets = [{"t": start + hours * 3_600} for hours in range(0, 49, 4)]
+        points = engine.overlay_points(
+            engine.PARITY_ABSHODEH, targets, minute_rows, "4h"
+        )
+        self.assertEqual(len(points), len(targets))
+        self.assertTrue(all(point["value"] is not None for point in points))
+
+    def test_query_chart_data_serves_non_null_weekend_parity(self) -> None:
+        start = self.START
+        ticks: list[tuple] = []
+        for step in range(0, 73, 4):
+            moment = start + timedelta(hours=step)
+            ticks.extend(
+                _minute_ticks(
+                    moment,
+                    1,
+                    base=114_000_000.0 + step * 1_000.0,
+                    series_code=engine.ABSHODEH_PAPER_TOMORROW,
+                )
+            )
+            ticks.extend(
+                _minute_ticks(
+                    moment,
+                    1,
+                    base=190_000.0 + step * 10.0,
+                    series_code=engine.HERAT_PAPER_TOMORROW,
+                )
+            )
+        ticks.extend(_minute_ticks(start, 1, base=4_000.0, series_code=engine.XAUUSD))
+        ticks.sort(key=lambda tick: (tick[1], tick[0]))
+        chart_db = self.write_chart_store("weekend-ohlcv.sqlite3", ticks)
+        document = engine.query_chart_data(
+            engine.ABSHODEH_PAPER_TOMORROW,
+            "4h",
+            "7d",
+            engine.PARITY_ABSHODEH,
+            chart_db_path=chart_db,
+            market_store_path=self.path("absent-market-store.sqlite"),
+            now_utc=start + timedelta(hours=73),
+        )
+        self.assertEqual(document["overlay_code"], engine.PARITY_ABSHODEH)
+        self.assertGreaterEqual(len(document["overlay"]), 12)
+        self.assertEqual(len(document["overlay"]), len(document["bars"]))
+        self.assertTrue(
+            all(point["value"] is not None for point in document["overlay"])
+        )
+
+
+class Stage9bWalCheckpointTests(ChartEngineTestCase):
+    """Every writer close must truncate ``-wal`` so ``immutable=1`` sees rows."""
+
+    START = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
+
+    def _wal_size(self, db_path: Path) -> int:
+        wal = Path(f"{db_path}-wal")
+        return 0 if not wal.exists() else wal.stat().st_size
+
+    def _immutable_count(self, db_path: Path, sql: str) -> int:
+        connection = sqlite3.connect(f"file:{db_path}?mode=ro&immutable=1", uri=True)
+        try:
+            return int(connection.execute(sql).fetchone()[0])
+        finally:
+            connection.close()
+
+    def test_writer_close_checkpoints_the_wal(self) -> None:
+        db_path = self.path("writer-checkpoint.sqlite3")
+        writer = engine.ChartStoreWriter(db_path)
+        try:
+            result = writer.write_ticks(_minute_ticks(self.START, 5))
+            self.assertEqual(result["bars_written"], 5)
+        finally:
+            writer.close()
+        self.assertEqual(self._wal_size(db_path), 0)
+        self.assertEqual(
+            self._immutable_count(db_path, "SELECT COUNT(*) FROM minute_bars"), 5
+        )
+
+    def test_refresh_run_checkpoints_the_wal(self) -> None:
+        store = self.path("wal-store/market-store.sqlite")
+        observations = []
+        for index in range(10):
+            minute = self.START + timedelta(minutes=index)
+            for second, offset in ((5, 0.0), (35, 200.0)):
+                observations.append(
+                    _observation(
+                        f"wal-{index}-{second}",
+                        minute + timedelta(seconds=second),
+                        price=114_000_000.0 + index * 100.0 + offset,
+                    )
+                )
+        _write_market_store(store, observations)
+        db_path = self.path("refresh-checkpoint.sqlite3")
+        result = refresh.run(
+            output_db=db_path,
+            market_store_db=store,
+            market_store_only=True,
+            now=self.START + timedelta(minutes=11),
+        )
+        self.assertEqual(result["bars_written"], 10)
+        self.assertEqual(self._wal_size(db_path), 0)
+        self.assertEqual(
+            self._immutable_count(db_path, "SELECT COUNT(*) FROM minute_bars"), 10
+        )
+        self.assertEqual(
+            self._immutable_count(
+                db_path, "SELECT SUM(tick_count) FROM minute_bars"
+            ),
+            20,
+        )
+
+    def test_postgres_and_fallback_paths_both_truncate_the_wal(self) -> None:
+        store = self.path("wal-fallback-store/market-store.sqlite")
+        _write_market_store(
+            store, [_observation("wal-fallback", self.START, price=114_000_000.0)]
+        )
+        db_path = self.path("fallback-checkpoint.sqlite3")
+        with mock.patch.object(
+            refresh, "connect_market_archive", side_effect=RuntimeError("down")
+        ):
+            result = refresh.run(
+                output_db=db_path,
+                market_store_db=store,
+                now=self.START + timedelta(minutes=1),
+            )
+        self.assertEqual(result["status"], "FALLBACK")
+        self.assertEqual(self._wal_size(db_path), 0)
+        self.assertEqual(
+            self._immutable_count(db_path, "SELECT COUNT(*) FROM minute_bars"), 1
+        )
+
+    def test_checkpoint_helper_swallows_sqlite_errors(self) -> None:
+        writer = engine.ChartStoreWriter(self.path("helper-checkpoint.sqlite3"))
+        try:
+            writer.connection.close()
+            # A closed handle must never raise out of the checkpoint helper.
+            refresh.checkpoint_chart_store(writer)
+        finally:
+            writer.connection = mock.Mock()
+            writer._owns_connection = False
+            writer.close()
+
+
+
+class Stage9bChartsDataGzipTests(_ChartsDashboardCase):
+    """``/charts/data.json`` compresses itself (nginx has no gzip_proxied)."""
+
+    DATA_PATH = "/estimate/charts/data.json?mode=dual&tf=5m&range=1d"
+
+    def _get(self, *, accept_encoding: str | None = None) -> dict:
+        instance = self.handler()
+        instance.path = self.DATA_PATH
+        if accept_encoding is not None:
+            instance.headers["Accept-Encoding"] = accept_encoding
+        instance.do_GET()
+        args, kwargs = instance._headers.call_args
+        return {
+            "status": args[0],
+            "content_type": args[1],
+            "length": args[2],
+            "extra_headers": dict(kwargs.get("extra_headers") or {}),
+            "body": instance.wfile.getvalue(),
+        }
+
+    def test_gzip_body_is_served_when_accepted(self) -> None:
+        response = self._get(accept_encoding="gzip, deflate, br")
+        self.assertEqual(response["status"], HTTPStatus.OK)
+        self.assertEqual(response["content_type"], "application/json; charset=utf-8")
+        self.assertEqual(
+            response["extra_headers"].get("Content-Encoding"), "gzip"
+        )
+        self.assertEqual(
+            response["extra_headers"].get("Vary"), "Accept-Encoding"
+        )
+        self.assertEqual(response["length"], len(response["body"]))
+        payload = json.loads(gzip.decompress(response["body"]).decode("utf-8"))
+        self.assertIn("abshodeh", payload)
+        self.assertIn("herat", payload)
+        self.assertTrue(payload["abshodeh"]["bars"])
+
+    def test_plain_json_without_accept_encoding(self) -> None:
+        response = self._get()
+        self.assertEqual(response["status"], HTTPStatus.OK)
+        self.assertNotIn("Content-Encoding", response["extra_headers"])
+        self.assertEqual(response["extra_headers"].get("Vary"), "Accept-Encoding")
+        self.assertEqual(response["length"], len(response["body"]))
+        payload = json.loads(response["body"].decode("utf-8"))
+        self.assertIn("abshodeh", payload)
+
+    def test_identity_encoding_is_not_compressed(self) -> None:
+        response = self._get(accept_encoding="identity")
+        self.assertNotIn("Content-Encoding", response["extra_headers"])
+        json.loads(response["body"].decode("utf-8"))
+
+
+class Stage9bDegradedCacheGuardTests(_ChartsDashboardCase):
+    """A degraded (``chart_db_available=False``) payload must never be cached."""
+
+    OPTIONS = {"mode": "dual", "tf": "5m", "range": "1d"}
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.live_server.clear_charts_data_cache()
+        self.addCleanup(self.live_server.clear_charts_data_cache)
+
+    def _degraded_documents(self) -> dict:
+        return engine.query_chart_bundle(
+            [
+                ("abshodeh", engine.ABSHODEH_PAPER_TOMORROW, engine.PARITY_ABSHODEH),
+                ("herat", engine.HERAT_PAPER_TOMORROW, engine.USDT_IRT),
+            ],
+            timeframe="5m",
+            range_code="1d",
+            chart_db_path=self.path("unopened.sqlite3"),
+            market_store_path=self.path("unopened-market.sqlite3"),
+        )
+
+    def test_degraded_payload_is_rebuilt_while_the_store_file_exists(self) -> None:
+        documents = self._degraded_documents()
+        self.assertFalse(documents["abshodeh"]["diagnostics"]["chart_db_available"])
+        with mock.patch.object(
+            self.live_server, "query_herat_gold_chart_bundle", return_value=documents
+        ) as bundled:
+            first = self.live_server.build_charts_data_document(self.OPTIONS)
+            second = self.live_server.build_charts_data_document(self.OPTIONS)
+        self.assertEqual(bundled.call_count, 2)
+        self.assertEqual(first["options"], second["options"])
+        self.assertEqual(self.live_server._CHARTS_DATA_CACHE, {})
+
+    def test_degraded_payload_is_cached_when_the_store_file_is_absent(self) -> None:
+        missing = self.path("absent-chart-store.sqlite3")
+        documents = self._degraded_documents()
+        with mock.patch.object(
+            self.live_server, "DEFAULT_HERAT_GOLD_CHART_DB", missing
+        ), mock.patch.object(
+            self.live_server, "query_herat_gold_chart_bundle", return_value=documents
+        ) as bundled:
+            self.live_server.build_charts_data_document(self.OPTIONS)
+            self.live_server.build_charts_data_document(self.OPTIONS)
+        self.assertEqual(bundled.call_count, 1)
+
+    def test_healthy_payload_is_still_cached(self) -> None:
+        with mock.patch.object(
+            self.live_server,
+            "query_herat_gold_chart_bundle",
+            wraps=self.live_server.query_herat_gold_chart_bundle,
+        ) as bundled:
+            first = self.live_server.build_charts_data_document(self.OPTIONS)
+            second = self.live_server.build_charts_data_document(self.OPTIONS)
+        self.assertTrue(first["abshodeh"]["diagnostics"]["chart_db_available"])
+        self.assertEqual(bundled.call_count, 1)
+        self.assertEqual(len(first["abshodeh"]["bars"]), len(second["abshodeh"]["bars"]))
+
+
+
+class Stage9bZeroScrollStudioMarkupTests(_ChartsDashboardCase):
+    """Sticky dock, floating popovers, and floating HUD markup/CSS/JS."""
+
+    def _page(self, page: str = "charts") -> str:
+        return self.live_server.render_page(
+            self.state,
+            page=page,
+            charts_path="/charts",
+            charts_data_path="/charts/data.json",
+        ).decode("utf-8")
+
+    def test_sticky_dock_and_floating_popovers_exist(self) -> None:
+        page = self._page()
+        self.assertIn('id="charts-dock"', page)
+        self.assertIn('class="charts-dock"', page)
+        self.assertIn('id="charts-popover-style"', page)
+        self.assertIn('id="charts-popover-indicators"', page)
+        self.assertIn('id="charts-prefs-drawer"', page)
+        self.assertIn('class="charts-prefs-drawer chart-popover-panel"', page)
+        for name in ("style", "indicators", "prefs"):
+            self.assertIn(f'data-chart-popover-toggle="{name}"', page)
+        self.assertIn('data-chart-studio-fullscreen="1"', page)
+        self.assertIn("تمام‌صفحه استودیو", page)
+        self.assertIn('id="chart-style-active-label"', page)
+        self.assertIn("سبک: ", page)
+        self.assertIn('id="chart-ind-active-count"', page)
+        self.assertIn("اندیکاتورها (", page)
+        self.assertIn('id="charts-studio-status"', page)
+        self.assertIn('id="charts-effective-banner"', page)
+
+    def test_style_and_indicator_pills_live_inside_their_popovers(self) -> None:
+        page = self._page()
+        style_panel = page.split('id="charts-popover-style"')[1].split(
+            "chart-popover-wrap"
+        )[0]
+        for style in ("candle", "hollow", "heikin", "area", "ohlc"):
+            self.assertIn(f'data-chart-style="{style}"', style_panel)
+        indicator_panel = page.split('id="charts-popover-indicators"')[1].split(
+            "chart-popover-wrap"
+        )[0]
+        for indicator in (
+            "ema",
+            "ema200",
+            "vwap",
+            "bb",
+            "rsi",
+            "macd",
+            "volume",
+            "overlay",
+            "forecast",
+        ):
+            self.assertIn(f'data-chart-ind="{indicator}"', indicator_panel)
+        self.assertIn('data-chart-reset-zoom="1"', indicator_panel)
+        self.assertIn("بازنشانی بزرگ‌نمایی", indicator_panel)
+
+    def test_tall_chrome_is_gone_but_every_pill_survives(self) -> None:
+        page = self._page()
+        self.assertNotIn("charts-studio-head", page)
+        self.assertNotIn("chart-card-kicker", page)
+        self.assertNotIn("chart-card-controls", page)
+        for code in ("dual", "abshodeh", "herat", "compare"):
+            self.assertIn(f'data-chart-layout="{code}"', page)
+        for code in ("6h", "1d", "3d", "7d", "30d", "90d", "all"):
+            self.assertIn(f'data-chart-range="{code}"', page)
+        for code in ("1m", "5m", "15m", "1h", "4h", "1d"):
+            self.assertIn(f'data-chart-tf="{code}"', page)
+        for label in ("۶ ساعت", "۲۴ ساعت", "۳ روز", "۱ هفته", "۱ ماه", "۳ ماه"):
+            self.assertIn(label, page)
+        self.assertIn("کل تاریخچه", page)
+        self.assertNotIn("۱۰۶ روزه", page)
+        for label in ("۱ دقیقه", "۵ دقیقه", "۱۵ دقیقه", "۱ ساعت", "۴ ساعت"):
+            self.assertIn(label, page)
+        self.assertIn("روزانه شمسی", page)
+        for attribute in (
+            'data-chart-scale="linear"',
+            'data-chart-scale="log"',
+            'data-chart-tool="pan"',
+            'data-chart-tool="ruler"',
+            'data-chart-tool="hline"',
+            'data-chart-zoom="in"',
+            'data-chart-zoom="out"',
+            'data-chart-snap-live="1"',
+            'data-chart-pause-live="1"',
+            'data-chart-refresh-now="1"',
+            'data-chart-prefs-toggle="1"',
+            'data-chart-prefs-reset="1"',
+        ):
+            self.assertIn(attribute, page)
+        for pref in (
+            "theme",
+            "height",
+            "grid",
+            "volSplit",
+            "syncCrosshair",
+            "lastLine",
+        ):
+            self.assertIn(f"data-chart-pref='{pref}'", page)
+        for label in (
+            "کلاسیک تیره",
+            "کنتراست بالا",
+            "طلایی-آبی",
+            "خط‌کش ٪",
+            "خط قیمت",
+        ):
+            self.assertIn(label, page)
+
+
+    def test_hud_floats_inside_the_canvas_wrap(self) -> None:
+        page = self._page()
+        for kind in ("abshodeh", "herat", "compare"):
+            card = page.split(f'id="chart-card-{kind}"')[1]
+            wrap_index = card.find('class="chart-canvas-wrap"')
+            hud_index = card.find(f'id="chart-hud-{kind}"')
+            canvas_index = card.find(f'id="chart-canvas-{kind}"')
+            self.assertGreater(wrap_index, -1, kind)
+            self.assertGreater(hud_index, wrap_index, kind)
+            self.assertGreater(canvas_index, hud_index, kind)
+        self.assertLess(
+            page.find('id="chart-kpi-abshodeh"'),
+            page.find('class="chart-canvas-wrap"'),
+        )
+
+    def test_compact_css_dock_and_fullscreen_rules(self) -> None:
+        css = self.live_server.HERAT_GOLD_CHARTS_CSS
+        for rule in (
+            ".charts-dock {",
+            "position: sticky;",
+            ".chart-popover-panel {",
+            ".chart-pill.is-effective {",
+            "#charts-studio:fullscreen {",
+            "height: calc(100vh - 205px) !important;",
+            "body.workspace-charts-active .wrap",
+            "body.workspace-charts-active .dashboard-hero {",
+            "body.workspace-charts-active .workspace-tab {",
+            "display: inline-flex;",
+            "padding: 2px 7px;",
+        ):
+            self.assertIn(rule, css)
+        self.assertIn("@media (min-width: 1000px)", css)
+        self.assertNotIn("http://", css)
+        self.assertNotIn("https://", css)
+
+    def test_charts_body_class_marks_only_the_charts_tab(self) -> None:
+        charts_page = self._page("charts")
+        self.assertIn('<body class="workspace-charts-active">', charts_page)
+        home_page = self._page("home")
+        self.assertIn("<body>", home_page)
+        self.assertNotIn('<body class="workspace-charts-active">', home_page)
+        coins_open = home_page.split('id="workspace-panel-coins"')[1].split(">")[0]
+        charts_open = home_page.split('id="workspace-panel-charts"')[1].split(">")[0]
+        self.assertNotIn("hidden", coins_open)
+        self.assertIn("hidden", charts_open)
+
+    def test_popover_and_fullscreen_javascript_contract(self) -> None:
+        script = self.live_server.HERAT_GOLD_CHARTS_JS
+        for token in (
+            "togglePopover",
+            "closeAllPopovers",
+            "markEffectiveTimeframe",
+            "is-effective",
+            "toggleStudioFullscreen",
+            "data-chart-studio-fullscreen",
+            "fullscreenchange",
+            "chart-popover-wrap",
+            "chart-style-active-label",
+            "chart-ind-active-count",
+            "Escape",
+        ):
+            self.assertIn(token, script)
+        self.assertNotIn("DEFAULT_WINDOW = 220", script)
+        self.assertNotIn(
+            "if (state.loading) return;", script.split("function loadCharts")[1][:200]
+        )
+        self.assertEqual(script.count("{"), script.count("}"))
+        self.assertEqual(script.count("("), script.count(")"))
+        # Exactly one click handler per popover trigger: the prefs button
+        # carries both ``data-chart-prefs-toggle`` and
+        # ``data-chart-popover-toggle`` and must be bound only through the
+        # coordinator (a second binding would cancel its own toggle).
+        self.assertEqual(
+            script.count('querySelectorAll("[data-chart-popover-toggle]")'), 1
+        )
+        self.assertNotIn('querySelectorAll("[data-chart-prefs-toggle]")', script)
+        self.assertNotIn("drawer.hidden = !drawer.hidden", script)
+        command_center = self.live_server.GOLD_COMMAND_CENTER_JS
+        self.assertIn(
+            "document.body.classList.toggle(\"workspace-charts-active\", "
+            "target === \"charts\");",
+            command_center,
+        )
+
+    def test_node_check_accepts_both_inline_scripts(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not installed")
+        root = Path(tempfile.mkdtemp(prefix="stage9b-js-", dir=str(REPO_ROOT)))
+        self.addCleanup(shutil.rmtree, root, True)
+        for name, source in (
+            ("charts-studio.js", self.live_server.HERAT_GOLD_CHARTS_JS),
+            ("command-center.js", self.live_server.GOLD_COMMAND_CENTER_JS),
+        ):
+            script_path = root / name
+            script_path.write_text(source, encoding="utf-8")
+            result = subprocess.run(
+                [node, "--check", str(script_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, f"{name}: {result.stderr}")
+
+
+if __name__ == "__main__":  # pragma: no cover - unittest entry point
+    unittest.main()
 

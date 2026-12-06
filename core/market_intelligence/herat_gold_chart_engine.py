@@ -23,12 +23,13 @@ from __future__ import annotations
 from bisect import bisect_right
 from collections import deque
 from datetime import datetime, timezone
+import logging
 import math
 import os
 from pathlib import Path
 import sqlite3
 import statistics
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from core.market_intelligence.macro_event_intelligence import tehran_datetime_fields
 
@@ -42,6 +43,8 @@ except ImportError:  # pragma: no cover - defensive, the import above always wor
     _TROY_OUNCE_GRAMS = 31.1034768
     _MESGHAL_FINE_GRAMS = 4.6083 * 0.705
 
+
+logger = logging.getLogger(__name__)
 
 CHART_ENGINE_VERSION = "herat-gold-chart-engine/v1"
 
@@ -99,6 +102,12 @@ ROLLUP_TIMEFRAMES: tuple[str, ...] = ("5m", "15m", "1h", "4h", "1d")
 
 OVERLAY_NONE = "NONE"
 OVERLAY_CARRY_FORWARD_SECONDS = 14_400
+# ``XAUUSD`` (and therefore the ounce×Herat parity overlay) is closed for the
+# whole 48h weekend while Iranian melted gold keeps trading Saturday/Sunday.
+# A 4h carry-forward therefore left ``134/411`` weekend parity points ``null``;
+# the XAU/parity tolerance is widened to three days so a weekend overlay stays
+# continuous while a genuinely dead series still expires.
+XAU_PARITY_CARRY_FORWARD_SECONDS = 72 * 3_600
 XAU_GAP_FILL_SECONDS = 3_600
 
 DESPIKE_WINDOW_MAXLEN = 25
@@ -749,28 +758,93 @@ def initialize_chart_store(
     return connection
 
 
-def open_chart_store_readonly(
+def _chrono_safe_close(connection: sqlite3.Connection | None) -> None:
+    """Close a probe connection without ever masking the caller's error."""
+
+    if connection is None:
+        return
+    try:
+        connection.close()
+    except sqlite3.Error:  # pragma: no cover - an already closed handle is fine
+        pass
+
+
+def _connect_readonly_sqlite(
     path: Path | str | None,
+    probe: Callable[[sqlite3.Connection], bool],
 ) -> sqlite3.Connection | None:
-    """Open an existing chart store read-only, or ``None`` when it is absent."""
+    """Open ``path`` read-only and validate it with ``probe``.
+
+    The dashboard systemd unit mounts the snapshots directory read-only
+    (``ReadOnlyPaths=...``) while the store is ``journal_mode=WAL`` and the
+    five-minute sync closes cleanly (SQLite then removes ``-shm``/``-wal``).
+    A ``mode=ro`` open on such a mount cannot create the ``-shm`` sibling, and
+    SQLite only raises ``OperationalError: unable to open database file`` when
+    the *first SQL statement* runs inside ``probe`` — not inside ``connect``.
+    The ``immutable=1`` fallback then reads the committed ``.sqlite3`` pages
+    (the writer checkpoints ``TRUNCATE`` on close, so no committed row is in a
+    live WAL) instead of returning ``None`` and silently losing the history.
+    """
 
     if path is None:
         return None
     db_path = Path(path)
     if not db_path.is_file():
         return None
+    connection: sqlite3.Connection | None = None
     try:
         connection = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         connection.execute("PRAGMA busy_timeout=5000")
-        row = connection.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='minute_bars'"
-        ).fetchone()
+        if probe(connection):
+            return connection
+        _chrono_safe_close(connection)
+        return None
     except sqlite3.Error:
+        _chrono_safe_close(connection)
+    fallback: sqlite3.Connection | None = None
+    try:
+        fallback = sqlite3.connect(f"file:{db_path}?mode=ro&immutable=1", uri=True)
+        if not probe(fallback):
+            _chrono_safe_close(fallback)
+            return None
+    except sqlite3.Error:
+        _chrono_safe_close(fallback)
         return None
-    if row is None:
-        connection.close()
-        return None
-    return connection
+    wal_path = Path(f"{db_path}-wal")
+    try:
+        wal_size = wal_path.stat().st_size
+    except OSError:
+        wal_size = 0
+    if wal_size > 0:
+        logger.warning(
+            "chart store %s opened with the immutable read-only fallback while "
+            "its WAL holds %d bytes; uncheckpointed rows may be invisible",
+            db_path,
+            wal_size,
+        )
+    return fallback
+
+
+def open_chart_store_readonly(
+    path: Path | str | None,
+) -> sqlite3.Connection | None:
+    """Open an existing chart store read-only, or ``None`` when it is absent."""
+
+    return _connect_readonly_sqlite(path, _has_minute_bars)
+
+
+def _has_minute_bars(connection: sqlite3.Connection) -> bool:
+    """Probe: does this handle expose the canonical ``minute_bars`` table?
+
+    ``sqlite3.Error`` deliberately propagates: the read-only WAL ``-shm``
+    failure only surfaces on the first statement, and
+    :func:`_connect_readonly_sqlite` must catch it (not read it as "empty").
+    """
+
+    row = connection.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='minute_bars'"
+    ).fetchone()
+    return row is not None
 
 
 def read_watermark(
@@ -1170,6 +1244,15 @@ class ChartStoreWriter:
 
     def close(self) -> None:
         if self._owns_connection:
+            # ``PRAGMA wal_checkpoint(TRUNCATE)`` pushes every committed page
+            # back into the main ``.sqlite3`` file and truncates ``-wal`` to
+            # zero bytes, so a read-only ``immutable=1`` reader on a read-only
+            # mount still sees 100% of the rows this writer committed.
+            try:
+                self.connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                self.connection.commit()
+            except sqlite3.Error:  # pragma: no cover - nothing to checkpoint
+                pass
             self.connection.close()
 
     def __enter__(self) -> "ChartStoreWriter":
@@ -1185,13 +1268,16 @@ class ChartStoreWriter:
 
 
 def _has_market_observations(connection: sqlite3.Connection) -> bool:
-    try:
-        row = connection.execute(
-            "SELECT name FROM sqlite_master "
-            "WHERE type='table' AND name='market_observations'"
-        ).fetchone()
-    except sqlite3.Error:
-        return False
+    """Probe: does this hot store expose ``market_observations``?
+
+    Errors propagate so the shared read-only helper can retry with
+    ``immutable=1`` instead of treating a WAL ``-shm`` failure as "no table".
+    """
+
+    row = connection.execute(
+        "SELECT name FROM sqlite_master "
+        "WHERE type='table' AND name='market_observations'"
+    ).fetchone()
     return row is not None
 
 
@@ -1199,17 +1285,7 @@ def open_market_store_readonly(
     path: Path | str | None = None,
 ) -> sqlite3.Connection | None:
     market_store = resolve_market_store_path(path)
-    if not market_store.is_file():
-        return None
-    try:
-        connection = sqlite3.connect(f"file:{market_store}?mode=ro", uri=True)
-        connection.execute("PRAGMA busy_timeout=5000")
-    except sqlite3.Error:  # pragma: no cover - a locked store simply has no tail
-        return None
-    if not _has_market_observations(connection):
-        connection.close()
-        return None
-    return connection
+    return _connect_readonly_sqlite(market_store, _has_market_observations)
 
 
 def _series_instrument(series_code: str) -> str | None:
@@ -2019,6 +2095,21 @@ def parity_price_toman(
     return float(xau_usd) * float(herat_toman) * MESGHAL_750_TROY_OUNCE_FACTOR
 
 
+def _overlay_carry_tolerance(overlay_code: str, timeframe: str) -> float:
+    """Carry-forward window for one overlay at one chart timeframe.
+
+    A coarse timeframe needs at least two buckets of slack, and ``XAUUSD`` (the
+    ounce leg of the parity overlay) is closed for the whole 48h weekend while
+    Iranian melted gold trades — so those two overlays get a three-day window.
+    """
+
+    tf_sec = TIMEFRAME_SECONDS.get(str(timeframe or "5m").strip().lower(), 300)
+    base = float(max(OVERLAY_CARRY_FORWARD_SECONDS, tf_sec * 2))
+    if _code(overlay_code) in {XAUUSD, PARITY_ABSHODEH}:
+        return max(base, float(XAU_PARITY_CARRY_FORWARD_SECONDS))
+    return base
+
+
 def overlay_points(
     overlay_code: str,
     bars: Sequence[Mapping[str, Any]],
@@ -2033,8 +2124,16 @@ def overlay_points(
         herat_bars = aggregate_bars(
             minute_bars_by_series.get(HERAT_PAPER_TOMORROW, ()), timeframe
         )
-        xau_values = carried_values(target_times, xau_bars)
-        herat_values = carried_values(target_times, herat_bars)
+        xau_values = carried_values(
+            target_times,
+            xau_bars,
+            tolerance=_overlay_carry_tolerance(XAUUSD, timeframe),
+        )
+        herat_values = carried_values(
+            target_times,
+            herat_bars,
+            tolerance=_overlay_carry_tolerance(HERAT_PAPER_TOMORROW, timeframe),
+        )
         points: list[dict[str, Any]] = []
         for moment, xau_value, herat_value in zip(
             target_times, xau_values, herat_values
@@ -2045,9 +2144,12 @@ def overlay_points(
             )
         return points
     source_bars = aggregate_bars(minute_bars_by_series.get(overlay_code, ()), timeframe)
+    tolerance = _overlay_carry_tolerance(overlay_code, timeframe)
     return [
         {"t": moment, "value": None if value is None else round(value, 2)}
-        for moment, value in zip(target_times, carried_values(target_times, source_bars))
+        for moment, value in zip(
+            target_times, carried_values(target_times, source_bars, tolerance=tolerance)
+        )
     ]
 
 
@@ -2055,14 +2157,22 @@ def overlay_points_from_bars(
     overlay_code: str,
     bars: Sequence[Mapping[str, Any]],
     bars_by_series: Mapping[str, Sequence[Mapping[str, Any]]],
+    *,
+    timeframe: str = "5m",
 ) -> list[dict[str, Any]]:
     """Align an already-aggregated overlay series (or the parity) onto ``bars``."""
 
     target_times = [int(bar["t"]) for bar in bars]
     if overlay_code == PARITY_ABSHODEH:
-        xau_values = carried_values(target_times, bars_by_series.get(XAUUSD) or ())
+        xau_values = carried_values(
+            target_times,
+            bars_by_series.get(XAUUSD) or (),
+            tolerance=_overlay_carry_tolerance(XAUUSD, timeframe),
+        )
         herat_values = carried_values(
-            target_times, bars_by_series.get(HERAT_PAPER_TOMORROW) or ()
+            target_times,
+            bars_by_series.get(HERAT_PAPER_TOMORROW) or (),
+            tolerance=_overlay_carry_tolerance(HERAT_PAPER_TOMORROW, timeframe),
         )
         points: list[dict[str, Any]] = []
         for moment, xau_value, herat_value in zip(
@@ -2074,9 +2184,12 @@ def overlay_points_from_bars(
             )
         return points
     source_bars = bars_by_series.get(overlay_code) or ()
+    tolerance = _overlay_carry_tolerance(overlay_code, timeframe)
     return [
         {"t": moment, "value": None if value is None else round(value, 2)}
-        for moment, value in zip(target_times, carried_values(target_times, source_bars))
+        for moment, value in zip(
+            target_times, carried_values(target_times, source_bars, tolerance=tolerance)
+        )
     ]
 
 
@@ -2259,7 +2372,9 @@ def _chart_document(
     bb_upper, bb_lower = bollinger_bands(closes)
     overlay_series: list[dict[str, Any]] = []
     if overlay is not None:
-        overlay_series = overlay_points_from_bars(overlay, bars, bars_by_code)
+        overlay_series = overlay_points_from_bars(
+            overlay, bars, bars_by_code, timeframe=effective
+        )
     last_bar_epoch = int(bars[-1]["t"]) if bars else None
     if range_key == "all":
         span_seconds = (

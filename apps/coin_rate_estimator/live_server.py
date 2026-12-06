@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import glob
+import gzip
 import hmac
 import html
 import json
@@ -24,7 +25,7 @@ from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 from urllib.parse import parse_qs, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 import jdatetime
@@ -4878,8 +4879,8 @@ CHART_TIMEFRAME_PILLS_FA: tuple[tuple[str, str], ...] = (
     ("1m", "۱ دقیقه"),
     ("5m", "۵ دقیقه"),
     ("15m", "۱۵ دقیقه"),
-    ("1h", "۱ ساعته"),
-    ("4h", "۴ ساعته"),
+    ("1h", "۱ ساعت"),
+    ("4h", "۴ ساعت"),
     ("1d", "روزانه شمسی"),
 )
 CHART_RANGE_PILLS_FA: tuple[tuple[str, str], ...] = (
@@ -5172,24 +5173,41 @@ def build_charts_data_document(
     }
     if "xauusd" in documents:
         document["xauusd"] = documents["xauusd"]
-    _charts_data_cache_store(cache_key, document)
+    # Never memoize a *degraded* payload: a transient chart-store open failure
+    # (e.g. the read-only WAL ``-shm`` race) would otherwise pin "history
+    # missing" for the whole TTL.  A genuinely absent store file is stable
+    # enough to cache.
+    chart_db_available = bool(
+        (abshodeh.get("diagnostics") or {}).get("chart_db_available")
+    )
+    if chart_db_available or not Path(resolved_chart_db).is_file():
+        _charts_data_cache_store(cache_key, document)
     return document
 
 
-def _chart_pill_group(
-    attribute: str, label_fa: str, options: tuple[tuple[str, str], ...], active: str
+def _chart_dock_pills(
+    attribute: str,
+    options: tuple[tuple[str, str], ...],
+    active: str,
+    aria_label: str,
+    *,
+    toggle: bool = False,
 ) -> str:
-    pills = "".join(
-        f"<button type='button' class='chart-pill{' is-active' if code == active else ''}'"
-        f" role='button' aria-pressed=\"{'true' if code == active else 'false'}\""
-        f" data-{attribute}=\"{html.escape(code)}\">{html.escape(text_fa)}</button>"
-        for code, text_fa in options
-    )
+    """One label-free pill row for the zero-scroll sticky dock."""
+
+    parts: list[str] = []
+    for code, text_fa in options:
+        is_active = code == active
+        parts.append(
+            f"<button type='button' class='chart-pill"
+            f"{' chart-pill-toggle' if toggle else ''}"
+            f"{' is-active' if is_active else ''}' role='button'"
+            f" aria-pressed=\"{'true' if is_active else 'false'}\""
+            f" data-{attribute}=\"{html.escape(code)}\">{html.escape(text_fa)}</button>"
+        )
     return (
-        "<div class='charts-toolbar-group'>"
-        f"<span class='charts-toolbar-label'>{html.escape(label_fa)}</span>"
-        f"<div class='chart-pills' role='group' aria-label='{html.escape(label_fa)}'>"
-        f"{pills}</div></div>"
+        f"<div class='chart-pills' role='group' aria-label='{html.escape(aria_label)}'>"
+        f"{''.join(parts)}</div>"
     )
 
 
@@ -5240,33 +5258,29 @@ def _chart_card_html(
     hidden_attr = " hidden" if hidden else ""
     escaped_kind = html.escape(kind)
     return f"""
-        <article id="chart-card-{escaped_kind}" class="chart-card"{hidden_attr}>
+        <article id="chart-card-{escaped_kind}" class="chart-card"{hidden_attr}
+          data-chart-kicker="{html.escape(kicker_fa)}">
           <header class="chart-card-head">
-            <div class="chart-card-title">
-              <span class="chart-card-kicker">{html.escape(kicker_fa)}</span>
-              <h3>{html.escape(title_fa)}</h3>
-            </div>
+            <h3>{html.escape(title_fa)}</h3>
             <span class="chart-span-badge" id="chart-span-{escaped_kind}"></span>
-            <div class="chart-card-controls">
-              <label class="chart-select-wrap" for="chart-select-{escaped_kind}">
-                <span>{html.escape(select_label_fa)}</span>
-                <select id="chart-select-{escaped_kind}" data-chart-series="{escaped_kind}">
-                  {select_options}
-                </select>
-              </label>
-              <label class="chart-select-wrap" for="chart-overlay-{escaped_kind}">
-                <span>هم‌پوشانی</span>
-                <select id="chart-overlay-{escaped_kind}" data-chart-overlay="{escaped_kind}">
-                  {_chart_overlay_options_fa(overlay_default)}
-                </select>
-              </label>
+            <label class="chart-select-wrap" for="chart-select-{escaped_kind}">
+              <span>{html.escape(select_label_fa)}</span>
+              <select id="chart-select-{escaped_kind}" data-chart-series="{escaped_kind}">
+                {select_options}
+              </select>
+            </label>
+            <label class="chart-select-wrap" for="chart-overlay-{escaped_kind}">
+              <span>هم‌پوشانی</span>
+              <select id="chart-overlay-{escaped_kind}" data-chart-overlay="{escaped_kind}">
+                {_chart_overlay_options_fa(overlay_default)}
+              </select>
+            </label>
+            <div class="chart-card-actions">
+              <button type="button" class="chart-action" data-chart-clear-hlines="{escaped_kind}">پاک‌سازی خطوط</button>
+              <button type="button" class="chart-action" data-chart-png="{escaped_kind}">خروجی PNG</button>
+              <button type="button" class="chart-action" data-chart-fullscreen="{escaped_kind}">تمام‌صفحه</button>
             </div>
           </header>
-          <div class="chart-card-actions">
-            <button type="button" class="chart-action" data-chart-clear-hlines="{escaped_kind}">پاک‌سازی خطوط</button>
-            <button type="button" class="chart-action" data-chart-png="{escaped_kind}">خروجی PNG</button>
-            <button type="button" class="chart-action" data-chart-fullscreen="{escaped_kind}">تمام‌صفحه</button>
-          </div>
           <div class="chart-kpi" id="chart-kpi-{escaped_kind}">
             <span class="chart-kpi-item"><b>آخرین نرخ</b><em>{html.escape(NO_DATA_TOKEN)}</em></span>
             <span class="chart-kpi-item"><b>تغییر بازه</b><em>{html.escape(NO_DATA_TOKEN)}</em></span>
@@ -5274,10 +5288,10 @@ def _chart_card_html(
             <span class="chart-kpi-item"><b>کف</b><em>{html.escape(NO_DATA_TOKEN)}</em></span>
             <span class="chart-kpi-item"><b>حجم آفر</b><em>{html.escape(NO_DATA_TOKEN)}</em></span>
           </div>
-          <div class="chart-hud" id="chart-hud-{escaped_kind}">
-            <span class="chart-hud-empty">برای دیدن OHLCV، نشانگر را روی کندل حرکت دهید</span>
-          </div>
           <div class="chart-canvas-wrap">
+            <div class="chart-hud" id="chart-hud-{escaped_kind}">
+              <span class="chart-hud-empty">برای دیدن OHLCV، نشانگر را روی کندل حرکت دهید</span>
+            </div>
             <canvas id="chart-canvas-{escaped_kind}" height="{int(canvas_height)}"
               role="img" aria-label="CHART_LABEL">مرورگر شما از canvas پشتیبانی نمی‌کند.</canvas>
           </div>
@@ -5334,20 +5348,28 @@ def _chart_pro_tools_html() -> str:
             _chart_action_button("chart-snap-live", None, "پرش به لحظه"),
             _chart_action_button("chart-pause-live", None, "مکث زنده"),
             _chart_action_button("chart-refresh-now", None, "بروزرسانی"),
-            _chart_action_button("chart-prefs-toggle", None, "شخصی‌سازی"),
         ]
     )
     return (
-        "<div class='charts-toolbar charts-toolbar-pro' role='toolbar'"
-        " aria-label='ابزارهای حرفه‌ای چارت'>"
-        + _chart_pill_group("chart-scale", "مقیاس محور", CHART_SCALE_PILLS_FA, "linear")
-        + _chart_pill_group("chart-tool", "ابزار نشانگر", CHART_TOOL_PILLS_FA, "pan")
-        + "<div class='charts-toolbar-group'><span class='charts-toolbar-label'>"
-        + "ناوبری و جریان زنده</span><div class='chart-pills' role='group'"
+        _chart_dock_pills("chart-scale", CHART_SCALE_PILLS_FA, "linear", "مقیاس محور")
+        + _chart_dock_pills("chart-tool", CHART_TOOL_PILLS_FA, "pan", "ابزار نشانگر")
+        + "<div class='chart-pills chart-dock-nav' role='group'"
         + " aria-label='ناوبری و جریان زنده'>"
         + navigation
-        + "</div></div></div>"
+        + "</div>"
     )
+
+
+def _chart_style_active_label() -> str:
+    for code, text_fa in CHART_STYLE_PILLS_FA:
+        if code == CHART_DEFAULT_STYLE:
+            return text_fa
+    return CHART_STYLE_PILLS_FA[0][1]
+
+
+def _chart_active_indicator_count() -> str:
+    count = sum(1 for _code, _label, active in CHART_INDICATOR_PILLS_FA if active)
+    return str(count).translate(str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹"))
 
 
 def _chart_prefs_drawer_html() -> str:
@@ -5370,7 +5392,7 @@ def _chart_prefs_drawer_html() -> str:
         for code, text_fa in CHART_PREF_TOGGLES_FA
     )
     return f"""
-        <div class="charts-prefs-drawer" id="charts-prefs-drawer" hidden>
+        <div class="charts-prefs-drawer chart-popover-panel" id="charts-prefs-drawer" hidden>
           <div class="charts-prefs-group">
             <span class="charts-toolbar-label">پالت رنگ</span>
             <div class="chart-pills" role="group" aria-label="پالت رنگ">{themes}</div>
@@ -5398,17 +5420,17 @@ def render_herat_gold_charts_studio(
     """Tab 3 body: the dependency-free HTML5 canvas chart studio."""
 
     data_path = html.escape(charts_data_path)
-    layout_pills = _chart_pill_group(
-        "chart-layout", "نمای چارت", CHART_LAYOUT_MODES, "dual"
+    layout_pills = _chart_dock_pills(
+        "chart-layout", CHART_LAYOUT_MODES, "dual", "نمای چارت"
     )
-    tf_pills = _chart_pill_group(
-        "chart-tf", "بازه زمانی", CHART_TIMEFRAME_PILLS_FA, CHART_DEFAULT_TIMEFRAME
+    tf_pills = _chart_dock_pills(
+        "chart-tf", CHART_TIMEFRAME_PILLS_FA, CHART_DEFAULT_TIMEFRAME, "بازه زمانی"
     )
-    range_pills = _chart_pill_group(
-        "chart-range", "پنجره نمایش", CHART_RANGE_PILLS_FA, CHART_DEFAULT_RANGE
+    range_pills = _chart_dock_pills(
+        "chart-range", CHART_RANGE_PILLS_FA, CHART_DEFAULT_RANGE, "پنجره نمایش"
     )
-    style_pills = _chart_pill_group(
-        "chart-style", "سبک رسم", CHART_STYLE_PILLS_FA, CHART_DEFAULT_STYLE
+    style_pills = _chart_dock_pills(
+        "chart-style", CHART_STYLE_PILLS_FA, CHART_DEFAULT_STYLE, "سبک رسم"
     )
     indicator_pills = "".join(
         f"<button type='button' class='chart-pill chart-pill-toggle"
@@ -5446,20 +5468,17 @@ def render_herat_gold_charts_studio(
     compare_card = """
         <article id="chart-card-compare" class="chart-card chart-card-compare" hidden>
           <header class="chart-card-head">
-            <div class="chart-card-title">
-              <span class="chart-card-kicker">هم‌مقیاس‌سازی درصدی</span>
-              <h3>مقایسه درصدی هم‌مقیاس (٪)</h3>
-            </div>
+            <h3>مقایسه درصدی هم‌مقیاس (٪)</h3>
             <div class="chart-legend" id="chart-legend-compare">
               <span class="chart-legend-item"><i style="background:#f59e0b"></i>آب‌شده</span>
               <span class="chart-legend-item"><i style="background:#06b6d4"></i>دلار هرات</span>
               <span class="chart-legend-item"><i style="background:#10b981"></i>اونس جهانی</span>
             </div>
           </header>
-          <div class="chart-hud" id="chart-hud-compare">
-            <span class="chart-hud-empty">برای دیدن درصد تغییر هر سه بازار، نشانگر را روی نمودار حرکت دهید</span>
-          </div>
           <div class="chart-canvas-wrap">
+            <div class="chart-hud" id="chart-hud-compare">
+              <span class="chart-hud-empty">برای دیدن درصد تغییر هر سه بازار، نشانگر را روی نمودار حرکت دهید</span>
+            </div>
             <canvas id="chart-canvas-compare" height="440" role="img"
               aria-label="مقایسه درصدی آب‌شده، دلار هرات و اونس">مرورگر شما از canvas پشتیبانی نمی‌کند.</canvas>
           </div>
@@ -5472,33 +5491,52 @@ def render_herat_gold_charts_studio(
       <section class="surface-panel charts-studio-panel" id="charts-studio"
         aria-label="{html.escape(CHARTS_STUDIO_LABEL_FA)}"
         data-chart-data-path="{data_path}" data-charts-autostart="{autostart_attr}">
-        <div class="section-head charts-studio-head">
-          <div>
-            <span class="section-kicker">استودیو تعاملی · کندل‌استیک و تکنیکال</span>
-            <h2>{html.escape(CHARTS_WORKSPACE_TITLE_FA)}</h2>
-            <p class="charts-studio-sub">{html.escape(CHARTS_WORKSPACE_META_FA)}</p>
+        <div class="charts-dock" id="charts-dock" role="toolbar"
+          aria-label="کنترل‌های چارت">
+          <div class="charts-dock-row charts-dock-top">
+            <h2 class="charts-dock-title">{html.escape(CHARTS_WORKSPACE_TITLE_FA)}</h2>
+            {layout_pills}
+            {range_pills}
+            {tf_pills}
+            <span class="badge badge-live" id="charts-studio-status">
+              <span aria-hidden="true">●</span> در انتظار فعال‌سازی تب
+            </span>
+            <button type="button" class="chart-pill chart-action-pill"
+              data-chart-studio-fullscreen="1">تمام‌صفحه استودیو</button>
           </div>
-          <span class="badge badge-live" id="charts-studio-status">
-            <span aria-hidden="true">●</span> در انتظار فعال‌سازی تب
-          </span>
-        </div>
-        <div class="charts-toolbar" role="toolbar" aria-label="کنترل‌های چارت">
-          {layout_pills}
-          {tf_pills}
-          {range_pills}
-          {style_pills}
-          <div class="charts-toolbar-group">
-            <span class="charts-toolbar-label">اندیکاتور و لایه</span>
-            <div class="chart-pills chart-pills-toggles" role="group"
-              aria-label="اندیکاتور و لایه‌ها">
-              {indicator_pills}
-              {reset_button}
+          <div class="charts-dock-row charts-dock-tools">
+            <div class="chart-popover-wrap">
+              <button type="button" class="chart-pill chart-popover-trigger"
+                data-chart-popover-toggle="style" aria-expanded="false">سبک: <span
+                  id="chart-style-active-label">{html.escape(_chart_style_active_label())}</span> ▾</button>
+              <div class="chart-popover-panel" id="charts-popover-style" hidden>
+                {style_pills}
+              </div>
+            </div>
+            <div class="chart-popover-wrap">
+              <button type="button" class="chart-pill chart-popover-trigger"
+                data-chart-popover-toggle="indicators" aria-expanded="false">اندیکاتورها (<span
+                  id="chart-ind-active-count">{_chart_active_indicator_count()}</span>) ▾</button>
+              <div class="chart-popover-panel chart-popover-pills"
+                id="charts-popover-indicators" hidden>
+                <div class="chart-pills chart-pills-toggles" role="group"
+                  aria-label="اندیکاتور و لایه‌ها">
+                  {indicator_pills}
+                  {reset_button}
+                </div>
+              </div>
+            </div>
+            {pro_tools}
+            <div class="chart-popover-wrap">
+              <button type="button"
+                class="chart-pill chart-action-pill chart-popover-trigger"
+                data-chart-prefs-toggle="1" data-chart-popover-toggle="prefs"
+                aria-expanded="false">شخصی‌سازی ▾</button>
+              {prefs_drawer}
             </div>
           </div>
+          <div class="charts-effective-banner" id="charts-effective-banner"></div>
         </div>
-        {pro_tools}
-        {prefs_drawer}
-        <div class="charts-effective-banner" id="charts-effective-banner"></div>
         <div class="charts-stage">
           {abshodeh_card}
           {herat_card}
@@ -7258,25 +7296,64 @@ window.setInterval(refreshShadowView, 15000);
 
 
 HERAT_GOLD_CHARTS_CSS = """/* Stage 9 - Pro HTML5 canvas chart studio, no external assets */
-.charts-studio-panel { display: grid; gap: 14px; min-width: 0; }
-.charts-studio-head { align-items: flex-start; gap: 12px; }
-.charts-studio-sub {
-  margin: 6px 0 0;
-  font-size: 11px;
-  color: var(--text-sub);
-  line-height: 1.9;
-}
-.charts-toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 12px;
-  padding: 10px 12px;
-  border-radius: 16px;
-  background: rgba(11, 19, 41, 0.72);
+.charts-studio-panel { display: grid; gap: 8px; padding: 10px 12px; min-width: 0; }
+.charts-dock {
+  position: sticky;
+  top: 4px;
+  z-index: 30;
+  display: grid;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 14px;
+  background: rgba(9, 16, 33, 0.95);
   border: 1px solid var(--border-line);
+  backdrop-filter: blur(14px);
   min-width: 0;
 }
-.charts-toolbar-pro { background: rgba(6, 182, 212, 0.07); border-color: rgba(6, 182, 212, 0.28); }
+.charts-dock-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.charts-dock-top { gap: 6px 8px; }
+.charts-dock-tools { gap: 5px; }
+.charts-dock-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 800;
+  line-height: 1.4;
+  color: var(--accent-gold);
+  white-space: nowrap;
+}
+.chart-popover-wrap { position: relative; display: inline-flex; min-width: 0; }
+.chart-popover-trigger.is-active {
+  color: #e0f2fe;
+  border-color: var(--accent-cyan);
+  background: rgba(6, 182, 212, 0.16);
+}
+.chart-popover-panel {
+  position: absolute;
+  top: calc(100% + 6px);
+  inset-inline-start: 0;
+  z-index: 45;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  align-content: start;
+  justify-items: start;
+  gap: 8px;
+  width: max-content;
+  max-width: min(560px, calc(100vw - 24px));
+  padding: 10px 12px;
+  border-radius: 14px;
+  background: rgba(8, 15, 30, 0.98);
+  border: 1px solid rgba(6, 182, 212, 0.32);
+  box-shadow: 0 18px 48px rgba(2, 6, 23, 0.75);
+  min-width: 0;
+}
+.chart-popover-pills { width: min(520px, calc(100vw - 24px)); }
 .charts-toolbar-group { display: grid; gap: 6px; min-width: 0; }
 .charts-toolbar-label { font-size: 10px; color: var(--text-sub); }
 .chart-pills { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
@@ -7298,6 +7375,13 @@ HERAT_GOLD_CHARTS_CSS = """/* Stage 9 - Pro HTML5 canvas chart studio, no extern
   border-color: #f59e0b;
   font-weight: 800;
 }
+.chart-pill.is-effective {
+  color: #e0f2fe;
+  background: rgba(6, 182, 212, 0.18);
+  border-color: var(--accent-cyan);
+  border-style: dashed;
+  box-shadow: 0 0 0 1px rgba(6, 182, 212, 0.32);
+}
 .chart-pill-toggle.is-active {
   color: #e0f2fe;
   background: rgba(6, 182, 212, 0.22);
@@ -7307,14 +7391,23 @@ HERAT_GOLD_CHARTS_CSS = """/* Stage 9 - Pro HTML5 canvas chart studio, no extern
 .chart-action-pill { border-style: dashed; }
 .chart-reset-zoom { border-style: dashed; }
 .charts-prefs-drawer {
+  position: absolute;
+  top: calc(100% + 6px);
+  inset-inline-start: auto;
+  inset-inline-end: 0;
+  z-index: 45;
+  width: min(540px, calc(100vw - 24px));
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
   align-items: start;
-  gap: 10px 14px;
-  padding: 12px;
-  border-radius: 16px;
-  background: rgba(15, 23, 42, 0.92);
+  align-content: start;
+  justify-items: start;
+  gap: 8px 12px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  background: rgba(8, 15, 30, 0.98);
   border: 1px solid rgba(251, 191, 36, 0.32);
+  box-shadow: 0 18px 48px rgba(2, 6, 23, 0.75);
   min-width: 0;
 }
 .charts-prefs-group { display: grid; gap: 6px; align-content: start; justify-items: start; min-width: 0; }
@@ -7343,10 +7436,10 @@ HERAT_GOLD_CHARTS_CSS = """/* Stage 9 - Pro HTML5 canvas chart studio, no extern
   color: var(--text-sub);
 }
 .charts-effective-banner {
-  font-size: 11px;
-  line-height: 1.9;
-  padding: 8px 12px;
-  border-radius: 12px;
+  font-size: 10.5px;
+  line-height: 1.5;
+  padding: 2px 10px;
+  border-radius: 8px;
   color: var(--text-sub);
   background: rgba(6, 182, 212, 0.08);
   border: 1px solid rgba(6, 182, 212, 0.24);
@@ -7368,8 +7461,8 @@ HERAT_GOLD_CHARTS_CSS = """/* Stage 9 - Pro HTML5 canvas chart studio, no extern
 .charts-stage.is-compare { grid-template-columns: minmax(0, 1fr); }
 .chart-card {
   display: grid;
-  gap: 10px;
-  padding: 12px;
+  gap: 6px;
+  padding: 8px 10px;
   border-radius: 18px;
   background: linear-gradient(160deg, rgba(15, 23, 42, 0.94), rgba(11, 20, 38, 0.96));
   border: 1px solid var(--border-line);
@@ -7385,20 +7478,19 @@ HERAT_GOLD_CHARTS_CSS = """/* Stage 9 - Pro HTML5 canvas chart studio, no extern
 .chart-card-head {
   display: flex;
   flex-wrap: wrap;
-  gap: 10px;
+  gap: 6px;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-start;
+  padding: 0;
   min-width: 0;
 }
-.chart-card-title h3 { margin: 2px 0 0; font-size: 15px; font-weight: 800; }
-.chart-card-kicker { font-size: 10px; color: var(--text-sub); }
-.chart-card-controls {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  min-width: 0;
+.chart-card-head h3 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 800;
+  white-space: nowrap;
 }
-.chart-card-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.chart-card-actions { display: flex; flex-wrap: wrap; gap: 5px; margin-inline-start: auto; }
 .chart-action {
   cursor: pointer;
   font: inherit;
@@ -7438,30 +7530,40 @@ HERAT_GOLD_CHARTS_CSS = """/* Stage 9 - Pro HTML5 canvas chart studio, no extern
   border: 1px solid var(--border-line);
   max-width: 100%;
 }
-.chart-kpi { display: flex; flex-wrap: wrap; gap: 6px; }
+.chart-kpi { display: flex; flex-wrap: wrap; gap: 4px; }
 .chart-kpi-item {
-  display: grid;
-  gap: 1px;
-  padding: 4px 10px;
-  border-radius: 10px;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 7px;
   background: rgba(20, 31, 54, 0.72);
   border: 1px solid var(--border-line);
 }
 .chart-kpi-item b { font-size: 9px; font-weight: 600; color: var(--text-sub); }
 .chart-kpi-item em {
   font-style: normal;
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 800;
   color: var(--accent-gold);
 }
 .chart-kpi-item.is-up em { color: #6ee7b7; }
 .chart-kpi-item.is-down em { color: #fca5a5; }
 .chart-hud {
+  position: absolute;
+  top: 4px;
+  inset-inline-start: 8px;
+  max-width: calc(100% - 94px);
+  pointer-events: none;
+  z-index: 4;
   display: flex;
   flex-wrap: wrap;
-  gap: 4px 10px;
-  min-height: 22px;
-  font-size: 11px;
+  gap: 2px 8px;
+  min-height: 0;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: rgba(7, 15, 31, 0.72);
+  font-size: 10.5px;
   color: var(--text-sub);
 }
 .chart-hud-item b { color: var(--accent-cyan); font-weight: 700; margin-inline-end: 4px; }
@@ -7488,21 +7590,102 @@ HERAT_GOLD_CHARTS_CSS = """/* Stage 9 - Pro HTML5 canvas chart studio, no extern
 .chart-legend-item { display: flex; align-items: center; gap: 4px; }
 .chart-legend-item i { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
 .chart-status-detail { font-size: 10px; color: var(--text-sub); }
-.charts-foot { margin: 4px 0 0; font-size: 10px; color: var(--text-sub); line-height: 1.9; }
+.charts-foot { margin: 0; font-size: 10px; color: var(--text-sub); line-height: 1.7; }
+#charts-studio:fullscreen {
+  padding: 12px;
+  overflow: auto;
+  background: #07101f;
+  border-radius: 0;
+}
+#charts-studio:fullscreen .chart-canvas-wrap canvas {
+  height: calc(100vh - 205px) !important;
+}
+#charts-studio:fullscreen #chart-canvas-compare {
+  height: calc(100vh - 185px) !important;
+}
+#charts-studio:fullscreen .charts-dock { top: 0; }
 @media (min-width: 1180px) {
   .charts-stage { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .charts-stage.is-compare { grid-template-columns: minmax(0, 1fr); }
   .chart-card-compare { grid-column: 1 / -1; }
 }
 @media (max-width: 720px) {
-  .charts-toolbar,
-  .charts-prefs-drawer { padding: 8px; gap: 8px; }
-  .chart-card { padding: 10px; border-radius: 14px; }
-  .chart-card-head { flex-direction: column; align-items: stretch; }
-  .chart-card-controls { flex-direction: column; align-items: stretch; }
+  .charts-dock,
+  .charts-prefs-drawer { padding: 6px 8px; gap: 6px; }
+  .charts-dock { position: static; }
+  .chart-card { padding: 8px; border-radius: 14px; }
+  .chart-card-head { align-items: flex-start; }
   .chart-select-wrap select { width: 100%; }
   .chart-canvas-wrap canvas { height: 320px; }
   #chart-canvas-compare { height: 340px; }
+}
+@media (min-width: 1000px) {
+  body.workspace-charts-active .wrap { width: min(1560px, 98%); margin: 8px auto 14px; }
+  body.workspace-charts-active .dashboard-hero {
+    min-height: 0;
+    padding: 7px 14px;
+    margin-bottom: 8px;
+    border-radius: 14px;
+    gap: 10px;
+  }
+  body.workspace-charts-active .dashboard-hero .brand-kicker,
+  body.workspace-charts-active .dashboard-hero .meta-time small { display: none; }
+  body.workspace-charts-active .dashboard-hero .header-brand {
+    min-width: 0;
+    gap: 10px;
+  }
+  body.workspace-charts-active .dashboard-hero .logo-badge {
+    width: 32px;
+    height: 32px;
+    border-radius: 9px;
+    font-size: 16px;
+  }
+  body.workspace-charts-active .dashboard-hero h1 { font-size: 15px; margin: 0; line-height: 1.25; }
+  body.workspace-charts-active .dashboard-hero .status-pill {
+    padding: 2px 8px;
+    font-size: 10px;
+    margin-inline-start: 6px;
+  }
+  body.workspace-charts-active .dashboard-hero .brand-copy {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  body.workspace-charts-active .dashboard-hero #freshness-content { min-width: 0; }
+  body.workspace-charts-active .dashboard-hero .meta { gap: 8px; }
+  body.workspace-charts-active .dashboard-hero .meta-time {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 9px;
+  }
+  body.workspace-charts-active .dashboard-hero .nav-btn,
+  body.workspace-charts-active .dashboard-hero .user-label {
+    min-height: 28px;
+    padding: 4px 10px;
+    font-size: 11px;
+    border-radius: 9px;
+  }
+  body.workspace-charts-active .workspace-tabs { margin: 0 0 8px; gap: 8px; }
+  body.workspace-charts-active .workspace-tab {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 12px;
+    border-radius: 11px;
+    min-height: 0;
+  }
+  body.workspace-charts-active .workspace-tab-kicker,
+  body.workspace-charts-active .workspace-tab small { display: none; }
+  body.workspace-charts-active .workspace-tab strong {
+    font-size: 12px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
 }
 """
 
@@ -7856,6 +8039,7 @@ function activateWorkspaceTab(name, href) {
   document.querySelectorAll("[data-workspace-panel]").forEach(function (panel) {
     panel.hidden = panel.getAttribute("data-workspace-panel") !== target;
   });
+  document.body.classList.toggle("workspace-charts-active", target === "charts");
   if (href && window.history && typeof window.history.replaceState === "function") {
     window.history.replaceState(null, "", href);
   }
@@ -9148,13 +9332,15 @@ HERAT_GOLD_CHARTS_JS = r"""/* Stage 9 - dependency-free HTML5 canvas chart studi
         ctx.fillStyle = colors.panel;
         ctx.strokeStyle = "rgba(148, 163, 184, 0.25)";
         ctx.lineWidth = 1;
-        roundRect(ctx, geo.x0 + 4, geo.y0 + 2, badgeW, 18, 5);
+        // ``geo.y0 + 24`` keeps this canvas badge clear of the floating HTML
+        // ``#chart-hud-{kind}`` bar pinned at ``top: 4px`` of the canvas wrap.
+        roundRect(ctx, geo.x0 + 4, geo.y0 + 24, badgeW, 18, 5);
         ctx.fill();
         ctx.stroke();
         ctx.fillStyle = OVERLAY_COLORS[model.kind] || colors.gold;
         ctx.textAlign = "left";
         ctx.textBaseline = "middle";
-        ctx.fillText(badgeLabel, geo.x0 + 11, geo.y0 + 11);
+        ctx.fillText(badgeLabel, geo.x0 + 11, geo.y0 + 33);
         ctx.restore();
       }
     }
@@ -9429,6 +9615,7 @@ HERAT_GOLD_CHARTS_JS = r"""/* Stage 9 - dependency-free HTML5 canvas chart studi
     if (!doc) {
       banner.textContent = "";
       banner.removeAttribute("data-state");
+      markEffectiveTimeframe(null, null);
       return;
     }
     var span = doc.window || {};
@@ -9447,6 +9634,7 @@ HERAT_GOLD_CHARTS_JS = r"""/* Stage 9 - dependency-free HTML5 canvas chart studi
     }
     banner.textContent = parts.join(" · ");
     banner.setAttribute("data-state", span.is_full_archive ? "archive" : "range");
+    markEffectiveTimeframe(doc.effective_timeframe, doc.requested_timeframe);
   }
 
   function setStatus(mode, detail) {
@@ -9566,6 +9754,73 @@ HERAT_GOLD_CHARTS_JS = r"""/* Stage 9 - dependency-free HTML5 canvas chart studi
       var active = node.getAttribute(attribute) === value;
       node.classList.toggle("is-active", active);
       node.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+  }
+
+  var POPOVERS = {
+    style: { panel: "charts-popover-style", trigger: "[data-chart-popover-toggle=\"style\"]" },
+    indicators: {
+      panel: "charts-popover-indicators",
+      trigger: "[data-chart-popover-toggle=\"indicators\"]"
+    },
+    prefs: { panel: "charts-prefs-drawer", trigger: "[data-chart-prefs-toggle]" }
+  };
+
+  function setPopover(name, open) {
+    var config = POPOVERS[name];
+    if (!config) return;
+    var panel = document.getElementById(config.panel);
+    if (!panel) return;
+    panel.hidden = !open;
+    document.querySelectorAll(config.trigger).forEach(function (node) {
+      node.classList.toggle("is-active", !!open);
+      node.setAttribute("aria-expanded", open ? "true" : "false");
+    });
+  }
+
+  function closeAllPopovers(exceptName) {
+    Object.keys(POPOVERS).forEach(function (name) {
+      if (name === exceptName) return;
+      setPopover(name, false);
+    });
+  }
+
+  function togglePopover(name) {
+    var config = POPOVERS[name];
+    if (!config) return;
+    var panel = document.getElementById(config.panel);
+    if (!panel) return;
+    var willOpen = panel.hidden;
+    closeAllPopovers(name);
+    setPopover(name, willOpen);
+  }
+
+  function refreshStyleLabel() {
+    var node = document.getElementById("chart-style-active-label");
+    if (!node) return;
+    var pill = document.querySelector(
+      "#charts-popover-style [data-chart-style='" + state.style + "']"
+    );
+    node.textContent = pill ? String(pill.textContent || "").trim() : "کندل‌استیک";
+  }
+
+  function refreshIndicatorCount() {
+    var node = document.getElementById("chart-ind-active-count");
+    if (!node) return;
+    var active = 0;
+    Object.keys(state.ind).forEach(function (key) {
+      if (state.ind[key]) active += 1;
+    });
+    node.textContent = formatNumber(active, 0);
+  }
+
+  function markEffectiveTimeframe(effectiveTf, requestedTf) {
+    document.querySelectorAll("[data-chart-tf]").forEach(function (node) {
+      var active =
+        !!effectiveTf &&
+        effectiveTf !== requestedTf &&
+        node.getAttribute("data-chart-tf") === effectiveTf;
+      node.classList.toggle("is-effective", active);
     });
   }
 
@@ -9888,6 +10143,16 @@ HERAT_GOLD_CHARTS_JS = r"""/* Stage 9 - dependency-free HTML5 canvas chart studi
     if (card.requestFullscreen) card.requestFullscreen();
   }
 
+  function toggleStudioFullscreen() {
+    var studio = document.getElementById("charts-studio");
+    if (!studio) return;
+    if (document.fullscreenElement) {
+      if (document.exitFullscreen) document.exitFullscreen();
+      return;
+    }
+    if (studio.requestFullscreen) studio.requestFullscreen();
+  }
+
   function selectLayout(value) {
     if (!value || value === state.layout) return;
     state.layout = value;
@@ -9942,6 +10207,8 @@ HERAT_GOLD_CHARTS_JS = r"""/* Stage 9 - dependency-free HTML5 canvas chart studi
         if (!value || value === state.style) return;
         state.style = value;
         markPills("[data-chart-style]", "data-chart-style", value);
+        refreshStyleLabel();
+        setPopover("style", false);
         scheduleRender();
       });
     });
@@ -9952,6 +10219,9 @@ HERAT_GOLD_CHARTS_JS = r"""/* Stage 9 - dependency-free HTML5 canvas chart studi
         state.ind[key] = !state.ind[key];
         node.classList.toggle("is-active", state.ind[key]);
         node.setAttribute("aria-pressed", state.ind[key] ? "true" : "false");
+        refreshIndicatorCount();
+        // ``#charts-popover-indicators`` deliberately stays open so several
+        // indicators can be toggled in one visit; outside click/Escape closes.
         if (key === "overlay") loadCharts(true);
         else scheduleRender();
       });
@@ -10000,14 +10270,10 @@ HERAT_GOLD_CHARTS_JS = r"""/* Stage 9 - dependency-free HTML5 canvas chart studi
         loadCharts(true);
       });
     });
-    studio.querySelectorAll("[data-chart-prefs-toggle]").forEach(function (node) {
-      node.addEventListener("click", function () {
-        var drawer = document.getElementById("charts-prefs-drawer");
-        if (!drawer) return;
-        drawer.hidden = !drawer.hidden;
-        node.classList.toggle("is-active", !drawer.hidden);
-      });
-    });
+    // ``#charts-prefs-drawer`` is opened by the shared popover coordinator
+    // (the trigger carries ``data-chart-popover-toggle="prefs"``), so it must
+    // NOT also register a second click handler here — two handlers on the same
+    // button would toggle the drawer open and immediately closed again.
     studio.querySelectorAll("[data-chart-series]").forEach(function (node) {
       node.addEventListener("change", function () {
         var key = node.getAttribute("data-chart-series");
@@ -10040,6 +10306,17 @@ HERAT_GOLD_CHARTS_JS = r"""/* Stage 9 - dependency-free HTML5 canvas chart studi
     studio.querySelectorAll("[data-chart-fullscreen]").forEach(function (node) {
       node.addEventListener("click", function () {
         toggleFullscreen(node.getAttribute("data-chart-fullscreen"));
+      });
+    });
+    studio.querySelectorAll("[data-chart-studio-fullscreen]").forEach(function (node) {
+      node.addEventListener("click", function () {
+        toggleStudioFullscreen();
+      });
+    });
+    studio.querySelectorAll("[data-chart-popover-toggle]").forEach(function (node) {
+      node.addEventListener("click", function (event) {
+        event.preventDefault();
+        togglePopover(node.getAttribute("data-chart-popover-toggle"));
       });
     });
   }
@@ -10092,6 +10369,20 @@ HERAT_GOLD_CHARTS_JS = r"""/* Stage 9 - dependency-free HTML5 canvas chart studi
       bindPrefs();
       ["abshodeh", "herat", "compare"].forEach(bindCanvas);
       applyPrefs();
+      refreshStyleLabel();
+      refreshIndicatorCount();
+      document.addEventListener("click", function (event) {
+        if (!(event.target instanceof Element)) return;
+        if (event.target.closest(".chart-popover-wrap")) return;
+        closeAllPopovers(null);
+      });
+      document.addEventListener("keydown", function (event) {
+        if (event.key === "Escape") closeAllPopovers(null);
+      });
+      document.addEventListener("fullscreenchange", function () {
+        applyPrefs();
+        scheduleRender();
+      });
       if (window.ResizeObserver) {
         var observer = new ResizeObserver(function () {
           scheduleRender();
@@ -11524,7 +11815,7 @@ footer code {{
 {ESTIMATOR_DASHBOARD_POLISH_CSS}
 </style>
 </head>
-<body>
+<body{' class="workspace-charts-active"' if page == "charts" else ''}>
 <main class="wrap">
   <header class="dashboard-hero">
     <div class="header-brand">
@@ -12712,7 +13003,14 @@ def handler_factory(
     class Handler(BaseHTTPRequestHandler):
         server_version = "CoinEstimator/1"
 
-        def _headers(self, status: HTTPStatus, content_type: str, length: int) -> None:
+        def _headers(
+            self,
+            status: HTTPStatus,
+            content_type: str,
+            length: int,
+            *,
+            extra_headers: Mapping[str, str] | None = None,
+        ) -> None:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(length))
@@ -12724,6 +13022,8 @@ def handler_factory(
                 "Content-Security-Policy",
                 "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
             )
+            for name, value in (extra_headers or {}).items():
+                self.send_header(str(name), str(value))
             self.end_headers()
 
         def _redirect(self, target: str) -> None:
@@ -12937,7 +13237,22 @@ def handler_factory(
                         ensure_ascii=False,
                     ).encode("utf-8")
                     status = HTTPStatus.SERVICE_UNAVAILABLE
-                self._headers(status, "application/json; charset=utf-8", len(body))
+                # The ``all`` document is ~271 KB raw (~70 KB gzipped) and nginx
+                # does not run ``gzip_proxied any`` for this upstream, so the
+                # dashboard compresses the payload itself.
+                extra_headers: dict[str, str] = {"Vary": "Accept-Encoding"}
+                accepts_gzip = "gzip" in str(
+                    self.headers.get("Accept-Encoding") or ""
+                ).lower()
+                if status == HTTPStatus.OK and accepts_gzip and len(body) >= 512:
+                    body = gzip.compress(body, compresslevel=5)
+                    extra_headers["Content-Encoding"] = "gzip"
+                self._headers(
+                    status,
+                    "application/json; charset=utf-8",
+                    len(body),
+                    extra_headers=extra_headers,
+                )
                 self.wfile.write(body)
                 return
             if path == condition_review_path:
