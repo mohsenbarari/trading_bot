@@ -15,6 +15,8 @@ import gzip
 from http import HTTPStatus
 import io
 import json
+import math
+import os
 from pathlib import Path
 import shutil
 import sqlite3
@@ -3476,6 +3478,338 @@ class Stage9bZeroScrollStudioMarkupTests(_ChartsDashboardCase):
                 check=False,
             )
             self.assertEqual(result.returncode, 0, f"{name}: {result.stderr}")
+
+
+# ---------------------------------------------------------------------------
+# 10. Stage 9C: historical 15-minute forecast track beside the closing candle
+# ---------------------------------------------------------------------------
+
+PREDICTION_LEDGER_SCHEMA = """
+CREATE TABLE IF NOT EXISTS private_gold_prediction_ledger (
+    bar_end_epoch INTEGER NOT NULL,
+    horizon TEXT NOT NULL,
+    base_price_toman REAL NOT NULL,
+    calibrated_pred_bps REAL NOT NULL,
+    realized_bps REAL,
+    PRIMARY KEY (bar_end_epoch, horizon)
+)
+"""
+
+# 2026-12-05 07:30 UTC == 11:00 Tehran (the origin in the documented example).
+STAGE9C_ORIGIN_EPOCH = int(datetime(2026, 12, 5, 7, 30, tzinfo=UTC).timestamp())
+STAGE9C_BASE_PRICE = 111_970_000.0
+STAGE9C_PRED_BPS = 12.5
+
+
+def _expected_pred_price(base_price: float, pred_bps: float) -> int:
+    return int(round(base_price * math.exp(pred_bps / 10_000.0)))
+
+
+def _write_prediction_ledger(
+    path: Path, rows: list[tuple[int, str, float, float, float | None]]
+) -> Path:
+    """Create/append rows in a ledger that mirrors the live estimator schema."""
+
+    connection = sqlite3.connect(path)
+    try:
+        connection.execute(PREDICTION_LEDGER_SCHEMA)
+        connection.executemany(
+            "INSERT OR REPLACE INTO private_gold_prediction_ledger"
+            " (bar_end_epoch, horizon, base_price_toman, calibrated_pred_bps,"
+            " realized_bps) VALUES (?, ?, ?, ?, ?)",
+            rows,
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    return path
+
+
+class Stage9cForecast15mHistoryTests(ChartEngineTestCase):
+    """The matured 15-minute prediction must sit beside its closing candle."""
+
+    def bars(self, *, start: int, step: int, count: int) -> list[dict[str, int]]:
+        return [{"t": start + index * step} for index in range(count)]
+
+    def ledger(self, name: str = "private-gold-calibration.sqlite3") -> Path:
+        return _write_prediction_ledger(
+            self.path(name),
+            [
+                (
+                    STAGE9C_ORIGIN_EPOCH,
+                    "15m",
+                    STAGE9C_BASE_PRICE,
+                    STAGE9C_PRED_BPS,
+                    None,
+                )
+            ],
+        )
+
+    def test_five_minute_target_lands_on_the_candle_closing_at_the_target(self) -> None:
+        ledger = self.ledger()
+        bars = self.bars(start=STAGE9C_ORIGIN_EPOCH, step=300, count=12)
+        aligned = engine.load_forecast_15m_history(
+            bars, "5m", calibration_ledger_path=ledger
+        )
+        self.assertEqual(len(aligned), len(bars))
+        mapped = [index for index, item in enumerate(aligned) if item]
+        # 11:00 -> 11:15 (target) is the ``t = 11:10`` bar (``close = 11:15``).
+        self.assertEqual(mapped, [2])
+        entry = aligned[2]
+        self.assertIsNotNone(entry)
+        self.assertEqual(int(bars[2]["t"]) + 300, entry["t"])
+        self.assertEqual(entry["t"], STAGE9C_ORIGIN_EPOCH + 900)
+        self.assertEqual(entry["origin_t"], STAGE9C_ORIGIN_EPOCH)
+        self.assertEqual(entry["origin_fa_time"], "۱۱:۰۰")
+
+    def test_one_minute_target_maps_to_a_single_bar_without_a_plateau(self) -> None:
+        ledger = self.ledger()
+        bars = self.bars(start=STAGE9C_ORIGIN_EPOCH, step=60, count=30)
+        aligned = engine.load_forecast_15m_history(
+            bars, "1m", calibration_ledger_path=ledger
+        )
+        mapped = [index for index, item in enumerate(aligned) if item]
+        self.assertEqual(mapped, [14])
+        self.assertEqual(int(bars[14]["t"]) + 60, STAGE9C_ORIGIN_EPOCH + 900)
+        self.assertIsNone(aligned[13])
+        self.assertIsNone(aligned[15])
+
+    def test_fifteen_minute_target_lands_on_the_bucket_closing_at_the_target(self) -> None:
+        ledger = self.ledger()
+        bars = self.bars(start=STAGE9C_ORIGIN_EPOCH, step=900, count=8)
+        aligned = engine.load_forecast_15m_history(
+            bars, "15m", calibration_ledger_path=ledger
+        )
+        mapped = [index for index, item in enumerate(aligned) if item]
+        self.assertEqual(mapped, [0])
+        self.assertEqual(int(bars[0]["t"]) + 900, STAGE9C_ORIGIN_EPOCH + 900)
+
+    def test_predicted_price_uses_the_calibrated_bps_formula(self) -> None:
+        ledger = self.ledger()
+        bars = self.bars(start=STAGE9C_ORIGIN_EPOCH, step=300, count=12)
+        entry = [
+            item
+            for item in engine.load_forecast_15m_history(
+                bars, "5m", calibration_ledger_path=ledger
+            )
+            if item
+        ][0]
+        self.assertEqual(
+            entry["pred_price"],
+            _expected_pred_price(STAGE9C_BASE_PRICE, STAGE9C_PRED_BPS),
+        )
+        self.assertEqual(entry["base_price"], int(round(STAGE9C_BASE_PRICE)))
+        self.assertEqual(entry["pred_bps"], STAGE9C_PRED_BPS)
+        self.assertEqual(
+            set(entry),
+            {"t", "origin_t", "origin_fa_time", "pred_price", "base_price", "pred_bps"},
+        )
+
+    def test_herat_series_never_reads_the_ledger(self) -> None:
+        ledger = self.ledger()
+        bars = self.bars(start=STAGE9C_ORIGIN_EPOCH, step=300, count=12)
+        self.assertEqual(
+            engine.load_forecast_15m_history(
+                bars,
+                "5m",
+                series_code=engine.HERAT_PAPER_TOMORROW,
+                calibration_ledger_path=ledger,
+            ),
+            [],
+        )
+
+    def test_missing_corrupt_or_wrong_schema_ledger_fails_open(self) -> None:
+        bars = self.bars(start=STAGE9C_ORIGIN_EPOCH, step=300, count=12)
+        self.assertEqual(
+            engine.load_forecast_15m_history(
+                bars, "5m", calibration_ledger_path=self.path("absent.sqlite3")
+            ),
+            [],
+        )
+        corrupt = self.path("corrupt.sqlite3")
+        corrupt.write_bytes(b"not a sqlite database at all")
+        self.assertEqual(
+            engine.load_forecast_15m_history(bars, "5m", calibration_ledger_path=corrupt),
+            [],
+        )
+        other = self.path("other.sqlite3")
+        connection = sqlite3.connect(other)
+        try:
+            connection.execute("CREATE TABLE unrelated (id INTEGER)")
+            connection.commit()
+        finally:
+            connection.close()
+        self.assertEqual(
+            engine.load_forecast_15m_history(bars, "5m", calibration_ledger_path=other),
+            [],
+        )
+        self.assertEqual(engine.load_forecast_15m_history([], "5m"), [])
+
+    def test_unmatured_or_other_horizon_rows_are_ignored(self) -> None:
+        ledger = _write_prediction_ledger(
+            self.path("future.sqlite3"),
+            [
+                (STAGE9C_ORIGIN_EPOCH + 3_600, "15m", STAGE9C_BASE_PRICE, 0.0, None),
+                (STAGE9C_ORIGIN_EPOCH, "2h", STAGE9C_BASE_PRICE, 0.0, None),
+            ],
+        )
+        bars = self.bars(start=STAGE9C_ORIGIN_EPOCH, step=300, count=12)
+        self.assertEqual(
+            engine.load_forecast_15m_history(bars, "5m", calibration_ledger_path=ledger),
+            [],
+        )
+
+    def test_calibration_ledger_path_resolution_order(self) -> None:
+        explicit = self.path("explicit.sqlite3")
+        self.assertEqual(engine.resolve_calibration_ledger_path(explicit), explicit)
+        with mock.patch.dict(
+            os.environ,
+            {engine.CALIBRATION_LEDGER_ENV: str(self.path("env.sqlite3"))},
+        ):
+            self.assertEqual(
+                engine.resolve_calibration_ledger_path(), self.path("env.sqlite3")
+            )
+        with mock.patch.dict(os.environ, {engine.CALIBRATION_LEDGER_ENV: ""}):
+            self.assertEqual(
+                engine.resolve_calibration_ledger_path(),
+                engine.DEFAULT_CALIBRATION_LEDGER_PATH,
+            )
+
+
+class Stage9cChartsDataDocumentTests(_ChartsDashboardCase):
+    """``/charts/data.json`` carries the aligned history and follows ledger writes."""
+
+    OPTIONS = {"mode": "dual", "tf": "5m", "range": "1d"}
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.live_server.clear_charts_data_cache()
+        self.addCleanup(self.live_server.clear_charts_data_cache)
+        self.calibration_ledger = _write_prediction_ledger(
+            self.path("private-gold-calibration.sqlite3"), []
+        )
+
+    def _bump_mtime(self) -> None:
+        info = self.calibration_ledger.stat()
+        os.utime(
+            self.calibration_ledger,
+            ns=(info.st_atime_ns, info.st_mtime_ns + 5_000_000_000),
+        )
+
+    def _ledger_rows(self, bars: list[dict], count: int) -> list[tuple]:
+        rows = []
+        for bar in bars[2 : 2 + count]:
+            origin = int(bar["t"]) + 300 - 900
+            rows.append((origin, "15m", float(bar["c"]), 9.0, None))
+        return rows
+
+    def test_abshodeh_document_carries_the_history_track(self) -> None:
+        payload = self.live_server.build_charts_data_document(
+            self.OPTIONS, calibration_ledger_path=self.calibration_ledger
+        )
+        document = payload["abshodeh"]
+        self.assertIn("forecast_15m_history", document)
+        self.assertEqual(document["forecast_15m_history"], [])
+        self.assertEqual(len(payload["options"]), 7)
+        self.assertIn("forecast_15m_history", payload["herat"])
+
+    def test_ttl_cache_invalidates_when_the_calibration_ledger_changes(self) -> None:
+        module = self.live_server
+        clock = _FrozenClock(1_700_000_000.0)
+        with mock.patch.object(module, "time", clock), mock.patch.object(
+            module,
+            "query_herat_gold_chart_bundle",
+            wraps=module.query_herat_gold_chart_bundle,
+        ) as bundled:
+            first = module.build_charts_data_document(
+                self.OPTIONS, calibration_ledger_path=self.calibration_ledger
+            )
+            second = module.build_charts_data_document(
+                self.OPTIONS, calibration_ledger_path=self.calibration_ledger
+            )
+            self.assertEqual(bundled.call_count, 1)
+            self.assertEqual(first["abshodeh"]["forecast_15m_history"], [])
+            self.assertEqual(second["abshodeh"]["forecast_15m_history"], [])
+
+            bars = first["abshodeh"]["bars"]
+            _write_prediction_ledger(
+                self.calibration_ledger, self._ledger_rows(bars, 5)
+            )
+            self._bump_mtime()
+            third = module.build_charts_data_document(
+                self.OPTIONS, calibration_ledger_path=self.calibration_ledger
+            )
+        self.assertEqual(bundled.call_count, 2)
+        history = third["abshodeh"]["forecast_15m_history"]
+        self.assertEqual(len(history), len(bars))
+        entries = [
+            (index, item) for index, item in enumerate(history) if item is not None
+        ]
+        self.assertEqual(len(entries), 5)
+        for index, item in entries:
+            self.assertEqual(int(bars[index]["t"]) + 300, item["t"])
+            self.assertEqual(item["origin_t"] + 900, item["t"])
+            self.assertGreater(item["pred_price"], 0)
+        self.assertTrue(
+            all(item is None for item in third["herat"]["forecast_15m_history"])
+        )
+
+    def test_rendered_page_carries_the_history_overlay_without_external_urls(self) -> None:
+        page = self.live_server.render_page(
+            self.state,
+            page="charts",
+            charts_path="/charts",
+            charts_data_path="/charts/data.json",
+        ).decode("utf-8")
+        for token in (
+            "forecast15mHistory",
+            "drawForecast15mHistory",
+            "پیش‌بینی ۱۵د قبل",
+            "خطای مدل",
+        ):
+            self.assertIn(token, page)
+        self.assertNotIn("http://", page)
+        self.assertNotIn("https://", page)
+        self.assertEqual(page.count("<script>"), page.count("</script>"))
+
+
+class Stage9cChartsStudioHistoryScriptTests(unittest.TestCase):
+    """The inline studio script stays dependency-free and syntactically valid."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.live_server = _load_live_server()
+
+    def test_script_ships_the_historical_forecast_track(self) -> None:
+        script = self.live_server.HERAT_GOLD_CHARTS_JS
+        for token in (
+            "forecast15mHistory",
+            "drawForecast15mHistory",
+            "پیش‌بینی ۱۵د قبل",
+            "میانگین خطا",
+            "دقت جهت",
+            "خطای مدل",
+        ):
+            self.assertIn(token, script)
+        self.assertNotIn("http://", script)
+        self.assertNotIn("https://", script)
+        self.assertEqual(script.count("{"), script.count("}"))
+
+    def test_node_check_accepts_the_history_overlay(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not installed")
+        root = Path(tempfile.mkdtemp(prefix="stage9c-js-", dir=str(REPO_ROOT)))
+        self.addCleanup(shutil.rmtree, root, True)
+        script_path = root / "charts-studio.js"
+        script_path.write_text(self.live_server.HERAT_GOLD_CHARTS_JS, encoding="utf-8")
+        result = subprocess.run(
+            [node, "--check", str(script_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":  # pragma: no cover - unittest entry point

@@ -20,7 +20,7 @@ carries rare unrejected typos (e.g. ``62,900`` while the market trades above
 
 from __future__ import annotations
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import deque
 from datetime import datetime, timezone
 import logging
@@ -63,6 +63,17 @@ MARKET_STORE_ENV = "MARKET_PIPELINE_MARKET_STORE_PATH"
 DEFAULT_MARKET_STORE_PATH = Path(
     "/srv/trading-bot/market-data/market-store/market-store.sqlite"
 )
+
+# Stage 9C: the private-gold online-calibration ledger keeps every published
+# prediction (``private_gold_prediction_ledger``).  The chart engine only ever
+# reads it, and only to draw the *historical* 15-minute forecast track beside
+# the candle that actually closed when that prediction matured.
+CALIBRATION_LEDGER_ENV = "PRIVATE_GOLD_CALIBRATION_LEDGER"
+DEFAULT_CALIBRATION_LEDGER_PATH = Path(
+    "/srv/trading-bot/market-data/state/coin-estimator/coin-estimator/"
+    "private-gold-calibration.sqlite3"
+)
+FORECAST_15M_HORIZON_SECONDS = 900
 
 BAR_SECONDS = 60
 TEHRAN_OFFSET_SECONDS = 12_600
@@ -349,6 +360,17 @@ def resolve_market_store_path(path: Path | str | None = None) -> Path:
     if env_value:
         return Path(env_value)
     return DEFAULT_MARKET_STORE_PATH
+
+
+def resolve_calibration_ledger_path(path: Path | str | None = None) -> Path:
+    """Resolve the private-gold calibration ledger written by the estimator."""
+
+    if path is not None:
+        return Path(path)
+    env_value = os.environ.get(CALIBRATION_LEDGER_ENV)
+    if env_value:
+        return Path(env_value)
+    return DEFAULT_CALIBRATION_LEDGER_PATH
 
 
 def chart_series_catalog() -> list[dict[str, Any]]:
@@ -845,6 +867,31 @@ def _has_minute_bars(connection: sqlite3.Connection) -> bool:
         "SELECT name FROM sqlite_master WHERE type='table' AND name='minute_bars'"
     ).fetchone()
     return row is not None
+
+
+def _has_prediction_ledger(connection: sqlite3.Connection) -> bool:
+    """Probe: does this handle expose ``private_gold_prediction_ledger``?
+
+    ``sqlite3.Error`` deliberately propagates for the same reason as
+    :func:`_has_minute_bars`: the WAL ``-shm`` failure must reach
+    :func:`_connect_readonly_sqlite` so its ``immutable=1`` fallback can run.
+    """
+
+    row = connection.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' "
+        "AND name='private_gold_prediction_ledger'"
+    ).fetchone()
+    return row is not None
+
+
+def open_calibration_ledger_readonly(
+    path: Path | str | None = None,
+) -> sqlite3.Connection | None:
+    """Open the private-gold calibration ledger read-only, or ``None``."""
+
+    return _connect_readonly_sqlite(
+        resolve_calibration_ledger_path(path), _has_prediction_ledger
+    )
 
 
 def read_watermark(
@@ -2244,6 +2291,154 @@ def forecast_points(
     return points
 
 
+def _forecast_15m_entry(
+    origin_t: int, base_price_toman: Any, calibrated_pred_bps: Any
+) -> dict[str, Any] | None:
+    """One ledger row -> the historical 15-minute forecast point it produced."""
+
+    base_price = _number(base_price_toman)
+    pred_bps = _number(calibrated_pred_bps)
+    if base_price is None or pred_bps is None or base_price <= 0.0:
+        return None
+    origin_epoch = int(origin_t)
+    return {
+        "t": origin_epoch + FORECAST_15M_HORIZON_SECONDS,
+        "origin_t": origin_epoch,
+        "origin_fa_time": tehran_datetime_fields(
+            datetime.fromtimestamp(origin_epoch, tz=timezone.utc)
+        )["fa_time"],
+        "pred_price": int(round(base_price * math.exp(pred_bps / 10_000.0))),
+        "base_price": int(round(base_price)),
+        "pred_bps": round(pred_bps, 2),
+    }
+
+
+def _align_forecast_15m_entry(
+    closes_t: Sequence[int],
+    bars: Sequence[Mapping[str, Any]],
+    entry: Mapping[str, Any],
+    tf_sec: int,
+    best: dict[int, tuple[int, Mapping[str, Any]]],
+) -> None:
+    """Bisect one matured forecast onto AT MOST ONE chart bar."""
+
+    target = int(entry["t"])
+    if tf_sec <= 300:
+        # Intraday charts map a bare ``target_epoch`` to the single bar whose
+        # close sits closest to it (``tol`` absorbs a missing minute).  Mapping
+        # more than one bar would paint a fake flat five-minute plateau.
+        tol = max(tf_sec, 240)
+        position = bisect_left(closes_t, target)
+        chosen: int | None = None
+        chosen_gap = 0
+        for index in (position - 1, position):
+            if index < 0 or index >= len(closes_t):
+                continue
+            gap = abs(closes_t[index] - target)
+            if gap > tol:
+                continue
+            if chosen is None or gap < chosen_gap:
+                chosen = index
+                chosen_gap = gap
+        if chosen is None:
+            return
+        existing = best.get(chosen)
+        if existing is not None:
+            existing_gap, existing_entry = existing
+            if chosen_gap > existing_gap:
+                return
+            if chosen_gap == existing_gap and int(entry["origin_t"]) < int(
+                existing_entry["origin_t"]
+            ):
+                return
+        best[chosen] = (chosen_gap, entry)
+        return
+    # ``15m`` and coarser: the target closes at the *end* of its bucket, so the
+    # containing bar is the first bar whose close is at or after the target.
+    index = bisect_left(closes_t, target)
+    if index >= len(closes_t):
+        return
+    if not int(bars[index]["t"]) < target <= closes_t[index]:
+        return
+    existing = best.get(index)
+    if existing is not None and int(entry["origin_t"]) <= int(existing[1]["origin_t"]):
+        return
+    best[index] = (0, entry)
+
+
+def load_forecast_15m_history(
+    bars: Sequence[Mapping[str, Any]],
+    timeframe: str,
+    *,
+    series_code: str = ABSHODEH_PAPER_TOMORROW,
+    calibration_ledger_path: Path | str | None = None,
+    ledger_connection: sqlite3.Connection | None = None,
+) -> list[dict[str, Any] | None]:
+    """Align every matured 15-minute ledger prediction onto its closing bar.
+
+    The live online-calibration ledger records a prediction at
+    ``bar_end_epoch`` (the origin, e.g. ``11:00``) for ``origin + 900s``
+    (``11:15``).  Once the chart holds the candle that closed at ``11:15``, the
+    prediction must be drawn *beside that candle* so the operator can audit
+    predicted-vs-actual price, direction and error without leaving the chart.
+
+    Every list index mirrors ``bars`` exactly; unmapped bars stay ``None`` so the
+    payload never invents a forecast where the model published none.
+    """
+
+    if not bars or _code(series_code) != ABSHODEH_PAPER_TOMORROW:
+        return []
+    tf_sec = TIMEFRAME_SECONDS.get(str(timeframe or "5m").strip().lower(), 300)
+    connection = ledger_connection
+    owned = connection is None
+    if owned:
+        connection = open_calibration_ledger_readonly(calibration_ledger_path)
+    entries: list[dict[str, Any]] = []
+    try:
+        if connection is None:
+            return []
+        first_t = int(bars[0]["t"])
+        last_t = int(bars[-1]["t"])
+        rows = connection.execute(
+            "SELECT bar_end_epoch, base_price_toman, calibrated_pred_bps "
+            "FROM private_gold_prediction_ledger "
+            "WHERE horizon = '15m' AND bar_end_epoch BETWEEN ? AND ? "
+            "ORDER BY bar_end_epoch ASC",
+            (
+                first_t - FORECAST_15M_HORIZON_SECONDS - tf_sec,
+                last_t + tf_sec,
+            ),
+        ).fetchall()
+        for row in rows:
+            entry = _forecast_15m_entry(int(row[0]), row[1], row[2])
+            if entry is not None:
+                entries.append(entry)
+    except (sqlite3.Error, TypeError, ValueError):
+        return []
+    finally:
+        if owned:
+            _chrono_safe_close(connection)
+    if not entries:
+        return []
+    closes_t = [int(bar["t"]) + tf_sec for bar in bars]
+    # A target that closes *after* the newest chart bar is a forward forecast
+    # (``forecast_points``), never a historical marker beside a real candle.
+    limit = closes_t[-1]
+    best: dict[int, tuple[int, Mapping[str, Any]]] = {}
+    for entry in entries:
+        if int(entry["t"]) > limit:
+            continue
+        _align_forecast_15m_entry(closes_t, bars, entry, tf_sec, best)
+    if not best:
+        return []
+    aligned: list[dict[str, Any] | None] = [None] * len(bars)
+    for index, (_gap, entry) in best.items():
+        aligned[index] = dict(entry)
+    if all(item is None for item in aligned):
+        return []
+    return aligned
+
+
 def effective_timeframe(
     timeframe: str,
     range_code: str,
@@ -2360,6 +2555,9 @@ def _chart_document(
     moment_now: datetime,
     cap: int,
     gold_intel: Mapping[str, Any] | None,
+    calibration_ledger_path: Path | str | None = None,
+    ledger_connection: sqlite3.Connection | None = None,
+    forecast_15m_history: Sequence[Mapping[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
     """Assemble one Chart Studio document from already-aggregated bars."""
 
@@ -2374,6 +2572,14 @@ def _chart_document(
     if overlay is not None:
         overlay_series = overlay_points_from_bars(
             overlay, bars, bars_by_code, timeframe=effective
+        )
+    if forecast_15m_history is None:
+        forecast_15m_history = load_forecast_15m_history(
+            bars,
+            effective,
+            series_code=code,
+            calibration_ledger_path=calibration_ledger_path,
+            ledger_connection=ledger_connection,
         )
     last_bar_epoch = int(bars[-1]["t"]) if bars else None
     if range_key == "all":
@@ -2428,6 +2634,7 @@ def _chart_document(
         "bb_lower": bb_lower,
         "overlay": overlay_series,
         "forecast_points": forecast_points(code, last_bar_epoch, gold_intel),
+        "forecast_15m_history": list(forecast_15m_history or []),
         "summary": _summary(bars, payload),
         "diagnostics": dict(diagnostics),
         "options": {
@@ -2448,6 +2655,7 @@ def query_chart_bundle(
     market_store_path: Path | str | None = None,
     gold_intel: Mapping[str, Any] | None = None,
     now_utc: datetime | None = None,
+    calibration_ledger_path: Path | str | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Build several chart documents from ONE chart-store and ONE hot-store read.
 
@@ -2486,6 +2694,9 @@ def query_chart_bundle(
     )
     chart_store = open_chart_store_readonly(resolved_chart_db)
     market_store = open_market_store_readonly(market_store_path)
+    ledger_connection: sqlite3.Connection | None = None
+    if any(code == ABSHODEH_PAPER_TOMORROW for _key, code, _overlay in normalized):
+        ledger_connection = open_calibration_ledger_readonly(calibration_ledger_path)
     try:
         effective_by_code: dict[str, str] = {}
         for _key, code, _overlay in normalized:
@@ -2530,9 +2741,13 @@ def query_chart_bundle(
                 moment_now=moment_now,
                 cap=cap,
                 gold_intel=gold_intel,
+                calibration_ledger_path=calibration_ledger_path,
+                ledger_connection=ledger_connection,
             )
         return documents
     finally:
+        if ledger_connection is not None:
+            ledger_connection.close()
         if chart_store is not None:
             chart_store.close()
         if market_store is not None:
@@ -2550,6 +2765,7 @@ def query_chart_data(
     market_store_path: Path | str | None = None,
     gold_intel: Mapping[str, Any] | None = None,
     now_utc: datetime | None = None,
+    calibration_ledger_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Return one causal OHLCV chart document for the Chart Studio.
 
@@ -2570,6 +2786,7 @@ def query_chart_data(
         market_store_path=market_store_path,
         gold_intel=gold_intel,
         now_utc=now_utc,
+        calibration_ledger_path=calibration_ledger_path,
     )
     return documents["main"]
 

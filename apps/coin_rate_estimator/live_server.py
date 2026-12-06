@@ -141,6 +141,7 @@ from core.market_intelligence.herat_gold_chart_engine import (  # noqa: E402
     iso_utc as chart_iso_utc,
     query_chart_bundle as query_herat_gold_chart_bundle,
     query_chart_data as query_herat_gold_chart_data,
+    resolve_calibration_ledger_path,
 )
 from core.market_intelligence.macro_event_intelligence import (  # noqa: E402
     GOLD_SIGNAL_LABELS_FA as MACRO_GOLD_SIGNAL_LABELS_FA,
@@ -5068,9 +5069,11 @@ def _charts_data_cache_key(
     chart_db_path: Path | str | None,
     market_store_path: Path | str | None,
     gold_intel: object,
+    calibration_ledger_path: Path | str | None = None,
 ) -> tuple[Any, ...]:
     chart_text = str(chart_db_path or "")
     market_text = str(market_store_path or "")
+    ledger_text = str(calibration_ledger_path or "")
     generated_at = None
     status = None
     if isinstance(gold_intel, dict):
@@ -5084,6 +5087,11 @@ def _charts_data_cache_key(
         market_text,
         _charts_file_signature(market_store_path),
         _charts_file_signature(f"{market_text}-wal" if market_text else None),
+        # Every 5-minute online-calibration write must refresh this cache, so the
+        # historical 15-minute forecast track can never lag one ledger cycle.
+        ledger_text,
+        _charts_file_signature(calibration_ledger_path or None),
+        _charts_file_signature(f"{ledger_text}-wal" if ledger_text else None),
         int(time.time() // 5),
         None if generated_at is None else str(generated_at),
         None if status is None else str(status),
@@ -5123,6 +5131,7 @@ def build_charts_data_document(
     gold_intel: object = None,
     chart_db_path: Path | str | None = None,
     market_store_path: Path | str | None = None,
+    calibration_ledger_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Query the chart engine for every series the Chart Studio plots.
 
@@ -5141,8 +5150,13 @@ def build_charts_data_document(
         if market_store_path is None
         else market_store_path
     )
+    resolved_ledger = resolve_calibration_ledger_path(calibration_ledger_path)
     cache_key = _charts_data_cache_key(
-        normalized, resolved_chart_db, resolved_market_store, gold_intel
+        normalized,
+        resolved_chart_db,
+        resolved_market_store,
+        gold_intel,
+        resolved_ledger,
     )
     cached = _charts_data_cache_lookup(cache_key)
     if cached is not None:
@@ -5160,6 +5174,7 @@ def build_charts_data_document(
         chart_db_path=resolved_chart_db,
         market_store_path=resolved_market_store,
         gold_intel=gold_intel,
+        calibration_ledger_path=resolved_ledger,
     )
     abshodeh = documents["abshodeh"]
     document: dict[str, Any] = {
@@ -8376,6 +8391,9 @@ HERAT_GOLD_CHARTS_JS = r"""/* Stage 9 - dependency-free HTML5 canvas chart studi
       forecast: kind === "abshodeh"
         ? doc.forecast_points || state.data.forecast_points || []
         : [],
+      forecast15mHistory: kind === "abshodeh"
+        ? doc.forecast_15m_history || []
+        : [],
       hlines: state.hlines[code] || []
     };
   }
@@ -8891,6 +8909,83 @@ HERAT_GOLD_CHARTS_JS = r"""/* Stage 9 - dependency-free HTML5 canvas chart studi
     ctx.restore();
   }
 
+  function drawForecast15mHistory(ctx, geo, pane, scale, view, model, y) {
+    if (!state.ind.forecast || !model.forecast15mHistory || !model.forecast15mHistory.length) {
+      return { count: 0 };
+    }
+    var colors = theme();
+    var n = 0;
+    var sumAbsErr = 0;
+    var hits = 0;
+    var points = [];
+    for (var index = view.start; index <= view.end; index += 1) {
+      var entry = model.forecast15mHistory[index];
+      var bar = model.bars[index];
+      if (!entry || !bar || !isFinite(entry.pred_price) || !isFinite(bar.c)) continue;
+      var errAbs = Math.abs(Number(bar.c) - Number(entry.pred_price));
+      var baseP = Number(entry.base_price);
+      var predDelta = isFinite(baseP) && baseP > 0 ? Number(entry.pred_price) - baseP : 0;
+      var actualDelta = isFinite(baseP) && baseP > 0 ? Number(bar.c) - baseP : 0;
+      var hit =
+        (predDelta > 0 && actualDelta > 0) ||
+        (predDelta < 0 && actualDelta < 0) ||
+        (Math.abs(predDelta) < 1000 && Math.abs(actualDelta) < 1000);
+      n += 1;
+      sumAbsErr += errAbs;
+      if (hit) hits += 1;
+      points.push({
+        index: index,
+        pred: Number(entry.pred_price),
+        close: Number(bar.c),
+        hit: hit
+      });
+    }
+    if (n === 0) return { count: 0 };
+    ctx.save();
+    if (scale.step >= 3.5) {
+      points.forEach(function (point) {
+        ctx.strokeStyle = point.hit
+          ? "rgba(16, 185, 129, 0.58)"
+          : "rgba(244, 63, 94, 0.65)";
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(scale.x(point.index), y(point.pred));
+        ctx.lineTo(scale.x(point.index), y(point.close));
+        ctx.stroke();
+      });
+    }
+    ctx.strokeStyle = colors.forecast;
+    ctx.lineWidth = 1.6;
+    ctx.setLineDash([4, 3]);
+    ctx.beginPath();
+    var started = false;
+    points.forEach(function (point, offset) {
+      if (offset > 0 && point.index - points[offset - 1].index > 12) started = false;
+      if (!started) {
+        ctx.moveTo(scale.x(point.index), y(point.pred));
+        started = true;
+      } else {
+        ctx.lineTo(scale.x(point.index), y(point.pred));
+      }
+    });
+    ctx.stroke();
+    ctx.setLineDash([]);
+    if (scale.step >= 3) {
+      var radius = scale.step >= 8 ? 2.8 : 1.9;
+      points.forEach(function (point) {
+        ctx.fillStyle = colors.forecast;
+        ctx.strokeStyle = colors.bg;
+        ctx.lineWidth = 0.8;
+        ctx.beginPath();
+        ctx.arc(scale.x(point.index), y(point.pred), radius, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      });
+    }
+    ctx.restore();
+    return { count: n, mae: sumAbsErr / n, hitPct: (hits / n) * 100 };
+  }
+
   function drawForecast(ctx, geo, scale, view, model, y) {
     var points = visibleForecastFor(model, view);
     if (!points.length) return;
@@ -9185,6 +9280,14 @@ HERAT_GOLD_CHARTS_JS = r"""/* Stage 9 - dependency-free HTML5 canvas chart studi
       lowest = Math.min(lowest, Number(item.price));
       highest = Math.max(highest, Number(item.price));
     });
+    if (state.ind.forecast && Array.isArray(model.forecast15mHistory)) {
+      for (var hist15Index = view.start; hist15Index <= view.end; hist15Index += 1) {
+        var hist15Point = model.forecast15mHistory[hist15Index];
+        if (!hist15Point || !isFinite(hist15Point.pred_price)) continue;
+        lowest = Math.min(lowest, Number(hist15Point.pred_price));
+        highest = Math.max(highest, Number(hist15Point.pred_price));
+      }
+    }
     (model.hlines || []).forEach(function (line) {
       if (!isFinite(line.price)) return;
       lowest = Math.min(lowest, Number(line.price));
@@ -9318,6 +9421,7 @@ HERAT_GOLD_CHARTS_JS = r"""/* Stage 9 - dependency-free HTML5 canvas chart studi
       drawOverlaySeries(ctx, scale, view, model.overlay, yOverlay, OVERLAY_COLORS[model.kind] || colors.gold);
     }
     if (state.ind.volume) drawVolume(ctx, pane, scale, view, bars);
+    var histStats = drawForecast15mHistory(ctx, geo, pane, scale, view, model, y);
     drawForecast(ctx, geo, scale, view, model, y);
     drawHlines(ctx, geo, pane, model, y);
     drawLastPrice(ctx, geo, model, y, model.bars[view.end] || model.bars[count - 1]);
@@ -9358,6 +9462,30 @@ HERAT_GOLD_CHARTS_JS = r"""/* Stage 9 - dependency-free HTML5 canvas chart studi
         ctx.fillText(badgeLabel, geo.x0 + 11, geo.y0 + 33);
         ctx.restore();
       }
+    }
+    if (histStats && histStats.count > 0) {
+      var histLabel =
+        "پیش‌بینی ۱۵د قبل · میانگین خطا: " + formatNumber(histStats.mae, 0) +
+        " ت · دقت جهت: " + formatNumber(histStats.hitPct, 0) + "٪ (" +
+        formatNumber(histStats.count, 0) + ")";
+      var histTop =
+        range.hasOverlay && range.lastOverlayValue !== null
+          ? geo.y0 + 46
+          : geo.y0 + 24;
+      ctx.save();
+      ctx.font = "10px system-ui, sans-serif";
+      var histWidth = Math.min(geo.plotW - 12, ctx.measureText(histLabel).width + 14);
+      ctx.fillStyle = colors.panel;
+      ctx.strokeStyle = "rgba(148, 163, 184, 0.25)";
+      ctx.lineWidth = 1;
+      roundRect(ctx, geo.x0 + 4, histTop, histWidth, 18, 5);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = colors.forecast;
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText(histLabel, geo.x0 + 11, histTop + 9);
+      ctx.restore();
     }
     if (state.hoverTime !== null && state.hoverKind === model.kind) {
       var hoverIndex = nearestIndex(timesOf(model), state.hoverTime);
@@ -9529,6 +9657,27 @@ HERAT_GOLD_CHARTS_JS = r"""/* Stage 9 - dependency-free HTML5 canvas chart studi
       if (macdValue !== null && macdValue !== undefined) {
         items.push(hudItem("MACD", formatNumber(macdValue, 2)));
       }
+    }
+    if (
+      state.ind.forecast && model.forecast15mHistory &&
+      index !== null && index !== undefined && model.forecast15mHistory[index]
+    ) {
+      var f15 = model.forecast15mHistory[index];
+      var diff15 = Number(bar.c) - Number(f15.pred_price);
+      var diff15Pct = Number(f15.pred_price) ? (diff15 / Number(f15.pred_price)) * 100 : 0;
+      items.push(
+        hudItem(
+          "پیش‌بینی ۱۵د (" + (f15.origin_fa_time || "") + ")",
+          formatFullPrice(f15.pred_price, unit)
+        )
+      );
+      items.push(
+        hudItem(
+          "خطای مدل",
+          (diff15 >= 0 ? "+" : "") + formatFullPrice(diff15, unit) +
+            " (" + (diff15Pct >= 0 ? "+" : "") + formatNumber(diff15Pct, 2) + "٪)"
+        )
+      );
     }
     hud.innerHTML = items.join("");
   }
