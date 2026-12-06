@@ -318,6 +318,102 @@ def _bubble_discovery(value: object) -> dict[str, Any]:
     }
 
 
+def _display_status(
+    status: str, *, reason: str | None = None, schema_version: str | None = None,
+    market_inputs: Any = None,
+) -> dict[str, Any]:
+    return {
+        "status": status,
+        "reason": reason,
+        "schema_version": schema_version,
+        "market_inputs": market_inputs,
+    }
+
+
+def _reported_market_inputs(target: dict[str, Any]) -> list[str] | None:
+    """Return the declared input list only when it is a clean string list."""
+
+    value = target.get("market_inputs")
+    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        return list(value)
+    return None
+
+
+def inspect_display_report_status(path: Path, *, kind: str) -> dict[str, Any]:
+    """Diagnose why a saved display report loads or is refused.
+
+    Read-only: returns only a status, a short reason code, the schema label and
+    the declared input list.  Raw rows, provenance filenames and paths never
+    leave this function.
+    """
+
+    if kind not in ("research", "bubble"):
+        raise ValueError("kind must be 'research' or 'bubble'")
+    expected_schema = REPORT_SCHEMA if kind == "research" else BUBBLE_REPORT_SCHEMA
+    source = Path(path)
+    try:
+        with source.open("rb") as handle:
+            data = handle.read(MAX_REPORT_BYTES + 1)
+    except OSError:
+        return _display_status("MISSING")
+    if len(data) > MAX_REPORT_BYTES:
+        return _display_status("OVERSIZED")
+    try:
+        report = json.loads(data)
+    except (ValueError, RecursionError):
+        return _display_status("INVALID_JSON")
+    if not isinstance(report, dict):
+        return _display_status("INVALID_JSON")
+
+    schema = report.get("schema_version")
+    schema_version = schema if isinstance(schema, str) else None
+    target = _object(report.get("target"))
+    market_inputs = _reported_market_inputs(target)
+
+    def rejected(reason: str) -> dict[str, Any]:
+        return _display_status(
+            "REJECTED", reason=reason, schema_version=schema_version,
+            market_inputs=market_inputs,
+        )
+
+    if schema != expected_schema:
+        return rejected("schema_mismatch")
+    if kind == "research":
+        if _object(report.get("provenance")).get("synthetic_controlled_data") is not False:
+            return rejected("synthetic_controlled_data")
+        if (
+            target.get("instrument") != "PRIVATE_MELTED_GOLD"
+            or target.get("price_unit") != "TOMAN_PER_MESGHAL_750"
+        ):
+            return rejected("target_mismatch")
+    else:
+        if report.get("controlled_inputs") is not False:
+            return rejected("synthetic_controlled_data")
+        if (
+            target.get("outcome") != "future_minus_origin_log_bubble_bps"
+            or target.get("reference_market") != "PAPER_NORMAL_TOMORROW"
+        ):
+            return rejected("target_mismatch")
+    if market_inputs != ["offers", "quotes"]:
+        return rejected("missing_or_mismatched_market_inputs")
+    if kind == "research":
+        if not isinstance(report.get("predictions"), list):
+            return rejected("missing_prediction_rows")
+    else:
+        raw_horizons = report.get("horizons")
+        if not isinstance(raw_horizons, dict) or not any(
+            _object(raw_horizons.get(horizon)) for horizon in HORIZONS
+        ):
+            return rejected("empty_horizons")
+
+    loader = load_research_display if kind == "research" else load_bubble_display
+    if loader(source) is None:
+        return rejected("display_rejected")
+    return _display_status(
+        "OK", schema_version=schema_version, market_inputs=market_inputs
+    )
+
+
 def load_bubble_display(path: Path) -> dict[str, Any] | None:
     """Expose evidence about changes in the market premium from a real replay."""
 

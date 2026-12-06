@@ -20,6 +20,69 @@ from core.market_intelligence.private_gold_factor_features import (
 
 
 Book = tuple[str, str, str]
+
+
+@dataclass(frozen=True, slots=True)
+class BookSeed:
+    """The newest known price of one concrete book at a replay boundary."""
+
+    trade_form: str
+    settlement: str
+    side: str
+    clean_price_toman: float
+    occurred_epoch: float
+    available_epoch: float
+
+    @property
+    def effective_known_epoch(self) -> float:
+        return max(self.occurred_epoch, self.available_epoch)
+
+    @property
+    def book(self) -> Book:
+        return (self.trade_form, self.settlement, self.side)
+
+    @property
+    def event(self) -> tuple[float, float]:
+        return (self.occurred_epoch, self.effective_known_epoch)
+
+
+def _seed_valid(row: tuple[float, float, float]) -> bool:
+    return all(math.isfinite(value) for value in row)
+
+
+def extract_book_seeds(
+    offers: Sequence[ScrubbedOfferTick], *, before_epoch: float
+) -> tuple[BookSeed, ...]:
+    """Keep the newest usable mark of every book known at ``before_epoch``.
+
+    A rolling tail cache starts mid-history; these seeds let the rebuilt book
+    marks carry the last valid quote of thin books that posted before the cache.
+    """
+
+    boundary = float(before_epoch)
+    winners: dict[Book, BookSeed] = {}
+    for offer in offers:
+        price = offer.clean_price_toman
+        if (
+            not offer.is_ml_spot_eligible
+            or price is None
+            or not math.isfinite(price)
+            or price <= 0
+            or offer.side == "ALL"
+            or not _seed_valid((float(price), offer.occurred_epoch, offer.effective_known_epoch))
+            or offer.occurred_epoch > boundary
+            or offer.effective_known_epoch > boundary
+        ):
+            continue
+        seed = BookSeed(
+            offer.trade_form, offer.settlement, offer.side,
+            float(price), float(offer.occurred_epoch), float(offer.available_epoch),
+        )
+        current = winners.get(seed.book)
+        if current is None or seed.event > current.event:
+            winners[seed.book] = seed
+    return tuple(winners[key] for key in sorted(winners))
+
 BOOK_FORMS_FA = {
     "PAPER_NORMAL": "کاغذ", "PHYSICAL": "فیزیکال",
     "PAPER_SWIM": "شنا", "PAPER_REVERSE": "معکوس",
@@ -110,7 +173,7 @@ def _ratio(numerator: np.ndarray, denominator: np.ndarray) -> np.ndarray:
 
 def _book_features(
     output: MarketCandidates, book: Book, entries: Sequence[tuple[int, ScrubbedOfferTick]],
-    grid: np.ndarray, indices: np.ndarray, step: int,
+    grid: np.ndarray, indices: np.ndarray, step: int, seed: BookSeed | None = None,
 ) -> np.ndarray:
     prefix = "__".join(book).lower()
     label = _book_label(book)
@@ -137,18 +200,37 @@ def _book_features(
     grams_sum = np.bincount(buckets, weights=grams, minlength=grid.size)
 
     # Carry the newest event time that was already known. A late older event
-    # contributes to flow but cannot replace the current quote.
+    # contributes to flow but cannot replace the current quote.  When a thin-book
+    # seed exists it stands in for the out-of-window history: any in-window offer
+    # older than the seed stays out of the mark race exactly as it would in a full
+    # replay, where it could never outrank the newer seed event.
     order = np.lexsort((known[price_ok], occurred[price_ok]))
+    offered = prices[price_ok][order]
+    when = occurred[price_ok][order]
+    ordered_bucket = good_buckets[order]
+    seed_event = seed.event if seed is not None else None
+    if seed_event is None:
+        ranks = np.arange(order.size)
+    else:
+        ranks = np.flatnonzero(
+            (occurred[price_ok][order] >= seed_event[0])
+            & (known[price_ok][order] >= seed_event[1])
+        )
     latest_rank = np.full(grid.size, -1, dtype=int)
-    np.maximum.at(latest_rank, good_buckets[order], np.arange(order.size))
+    if ranks.size:
+        np.maximum.at(latest_rank, ordered_bucket[ranks], ranks)
     latest_rank = np.maximum.accumulate(latest_rank)
     observed = latest_rank >= 0
     log_mark = np.full(grid.size, np.nan)
     age = np.full(grid.size, np.nan)
-    offered = prices[price_ok][order]
-    when = occurred[price_ok][order]
-    log_mark[observed] = BPS * np.log(offered[latest_rank[observed]])
-    age[observed] = grid[observed] - when[latest_rank[observed]]
+    if observed.any():
+        picked = ranks[latest_rank[observed]]
+        log_mark[observed] = BPS * np.log(offered[picked])
+        age[observed] = grid[observed] - when[picked]
+    if seed is not None:
+        carried = latest_rank < 0
+        log_mark[carried] = BPS * np.log(seed.clean_price_toman)
+        age[carried] = grid[carried] - seed.occurred_epoch
     output.add(f"{prefix}__age_s", f"سن آخرین آفر {label} (ثانیه)", age[indices])
 
     for minutes in (5, 15, 60, 240):
@@ -183,8 +265,41 @@ def _book_features(
     return log_mark
 
 
+def _seed_book_map(book_seeds: Sequence[BookSeed]) -> dict[Book, BookSeed]:
+    """Pick the newest seed per book, plus the newest side per form and term."""
+
+    concrete: dict[Book, BookSeed] = {}
+    for seed in book_seeds:
+        if not (
+            math.isfinite(seed.clean_price_toman)
+            and seed.clean_price_toman > 0
+            and math.isfinite(seed.occurred_epoch)
+            and math.isfinite(seed.effective_known_epoch)
+        ):
+            continue
+        current = concrete.get(seed.book)
+        if current is None or seed.event > current.event:
+            concrete[seed.book] = seed
+    seeded = dict(concrete)
+    aggregate: dict[tuple[str, str], BookSeed] = {}
+    for seed in concrete.values():
+        if seed.side == "ALL":
+            continue
+        key = (seed.trade_form, seed.settlement)
+        current = aggregate.get(key)
+        if current is None or seed.event > current.event:
+            aggregate[key] = seed
+    for (trade_form, settlement), seed in aggregate.items():
+        book = (trade_form, settlement, "ALL")
+        current = seeded.get(book)
+        if current is None or seed.event > current.event:
+            seeded[book] = seed
+    return seeded
+
+
 def build_market_candidates(
     origins: np.ndarray, offers: Sequence[ScrubbedOfferTick], step: int,
+    *, book_seeds: Sequence[BookSeed] = (),
 ) -> MarketCandidates:
     """Build book, sequence and spread candidates with a common clock."""
 
@@ -208,9 +323,25 @@ def build_market_candidates(
             book_rows[(*book[:2], "ALL")].append((bucket, offer))
         if offer.clean_price_toman is not None and offer.is_ml_spot_eligible:
             sequence.append((known, bucket, book))
+    seeded = _seed_book_map(
+        tuple(
+            seed
+            for seed in book_seeds
+            if math.isfinite(seed.occurred_epoch)
+            and math.isfinite(seed.effective_known_epoch)
+            and seed.occurred_epoch <= start
+            and seed.effective_known_epoch <= start
+        )
+    )
+    # A seeded book with no in-window offer must still be emitted: its carried
+    # mark is what a full-history replay would have shown for that book.
+    all_books = sorted(set(book_rows) | set(seeded))
     marks = {
-        book: _book_features(output, book, rows, grid, indices, step)
-        for book, rows in sorted(book_rows.items())
+        book: _book_features(
+            output, book, book_rows.get(book, ()), grid, indices, step,
+            seed=seeded.get(book),
+        )
+        for book in all_books
     }
     for (left, first), (right, second) in combinations(marks.items(), 2):
         prefix = f"{'__'.join(left).lower()}__vs__{'__'.join(right).lower()}"

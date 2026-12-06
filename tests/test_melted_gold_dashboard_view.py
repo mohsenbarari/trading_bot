@@ -27,6 +27,9 @@ for _candidate in (
         sys.path.append(_candidate)
 
 from core.market_intelligence import melted_gold_dashboard_view as view  # noqa: E402
+from core.market_intelligence.private_gold_bubble_reference import (  # noqa: E402
+    BUBBLE_REFERENCE_POLICY,
+)
 
 
 FIXTURE_PATH = REPO_ROOT / "tests" / "fixtures" / "melted_gold_view_sample.json"
@@ -474,6 +477,207 @@ class MeltedGoldViewPageTests(unittest.TestCase):
         pills = self.live_server._render_workspace_gold_pills(self._state())
         self.assertIn("آب‌شده · کاغذ فردا: ۱۱۴,۸۵۰,۰۰۰ تومان", pills)
         self.assertNotIn("۱۱۴,۹۳۳,۰۰۰", pills)
+
+
+class MeltedGoldViewHierarchyTests(unittest.TestCase):
+    """Workstream A: live-first order, embedded strip and one collapsed study."""
+
+    def _center(self, *, intel=None, bubble=None) -> str:
+        live, research = _fixture()
+        payload = copy.deepcopy(intel if intel is not None else live)
+        return view.render_melted_gold_forecast_center(
+            payload, research, bubble_research=bubble if bubble is not None else BUBBLE_DISPLAY
+        )
+
+    def test_live_sections_precede_both_research_sections(self) -> None:
+        center = self._center()
+        order = [
+            'id="mg-now"',
+            'id="mg-forecast"',
+            'id="mg-drivers"',
+            'id="mg-submarkets"',
+            'id="mg-pulse"',
+            'id="mg-trust"',
+            'id="mg-bubble"',
+            'id="private-gold-research"',
+        ]
+        positions = [center.index(marker) for marker in order]
+        self.assertEqual(positions, sorted(positions))
+        self.assertLess(
+            center.index('<header class="mg-header">'), center.index('id="mg-now"')
+        )
+
+    def test_navigation_numbers_every_section_sequentially(self) -> None:
+        center = self._center()
+        nav = center[center.index('<nav class="mg-nav"') : center.index("</nav>")]
+        self.assertNotIn(">عوامل تغییر حباب</a>", nav)
+        links = re.findall(
+            r'<a href="#([\w-]+)" data-mg-jump="[\w-]+"><b>([۰-۹]+)</b>', nav
+        )
+        self.assertEqual(
+            links,
+            [
+                ("mg-now", "۱"),
+                ("mg-forecast", "۲"),
+                ("mg-drivers", "۳"),
+                ("mg-submarkets", "۴"),
+                ("mg-pulse", "۵"),
+                ("mg-trust", "۶"),
+                ("mg-bubble", "۷"),
+                ("private-gold-research", "۸"),
+            ],
+        )
+        numbered = re.findall(r'<span class="mg-step">([۰-۹]+)</span>', center)
+        self.assertEqual(numbered, ["۱", "۲", "۳", "۴", "۵", "۶", "۷", "۸"])
+
+    def test_research_steps_compact_when_live_is_missing(self) -> None:
+        _live, research = _fixture()
+        center = view.render_melted_gold_forecast_center(
+            None, research, bubble_research=BUBBLE_DISPLAY
+        )
+        self.assertEqual(re.findall(r'<span class="mg-step">([۰-۹]+)</span>', center), ["۱", "۲"])
+        research_only = view.render_melted_gold_forecast_center(None, research)
+        self.assertIn('<span class="mg-step">۱</span>', research_only)
+
+    def test_observed_bubble_is_a_strip_inside_the_live_section(self) -> None:
+        live, _research = _fixture()
+        center = self._center(intel={**copy.deepcopy(live), "observed_bubble": OBSERVED_BUBBLE})
+        self.assertIn('class="mg-observed-bubble-strip"', center)
+        self.assertNotIn('<section id="mg-observed-bubble"', center)
+        bind = center.index('id="mg-observed-bubble"')
+        self.assertLess(center.index('id="mg-now"'), bind)
+        self.assertLess(bind, center.index('id="mg-forecast"'))
+        strip = center[bind:]
+        for marker in (
+            "حباب مشاهده‌شدهٔ کاغذ فردا",
+            "پایان کندل ",
+            "حباب نسبت به مرجع",
+            "قیمت کاغذ فردا",
+            "ارزش برابری · با هرات روز",
+            "سن اونس ",
+            "سن هرات ",
+        ):
+            self.assertIn(marker, strip)
+
+    def test_degraded_live_keeps_the_observed_section_before_the_notice(self) -> None:
+        center = view.render_melted_gold_forecast_center(
+            {"status": "NO_DATA", "observed_bubble": OBSERVED_BUBBLE}, None
+        )
+        self.assertIn('<section id="mg-observed-bubble" class="mg-section"', center)
+        self.assertNotIn("mg-observed-bubble-strip", center)
+        self.assertLess(
+            center.index('id="mg-observed-bubble"'),
+            center.index("پیش‌بینی زندهٔ آب‌شده در این لحظه"),
+        )
+        self.assertIn("ارزش برابری · با هرات روز", center)
+
+    def test_bubble_study_is_collapsed_and_still_carries_its_evidence(self) -> None:
+        center = self._center()
+        study = center[
+            center.index('id="mg-bubble"') : center.index('id="private-gold-research"')
+        ]
+        self.assertIn('<details class="mg-details" data-mg-details="bubble-research">', study)
+        self.assertNotIn('data-mg-details="bubble-research" open', study)
+        for marker in (
+            "پژوهش عوامل و گذار حباب آب‌شده",
+            "عوامل تغییر حباب آب‌شده",
+            "آفرهای کاغذ فردا و مظنه‌های مرجع اونس و هرات",
+            "چه‌وقت حباب تغییر سمت می‌دهد؟",
+            "کاهش خطا با افزودن عامل",
+            "پژوهشی",
+        ):
+            self.assertIn(marker, study)
+
+    def test_share_thresholds_are_percentages_and_raw_bp_labels_never_render(self) -> None:
+        center = self._center()
+        self.assertNotIn("(bp)", center)
+        self.assertIn("سهم آفر شنا(٪)", center)
+        self.assertIn("۹۴٫۵٪", center)
+        self.assertIn("تغییر هرات (واحد درصد)", center)
+        self.assertIn("۰٫۲۴۰", center)
+
+    def test_strip_and_section_styles_are_scoped_to_the_root(self) -> None:
+        css = view.MELTED_GOLD_VIEW_CSS
+        self.assertIn(".mg-observed-bubble-strip {", css)
+        self.assertIn("border-top: 1px dashed var(--mg-line)", css)
+        self.assertIn(".mg-observed-head {", css)
+        self.assertIn("justify-content: space-between", css)
+        self.assertIn("minmax(0, 1fr)", css)
+        self.assertNotIn("@import", css)
+
+
+OBSERVED_BUBBLE = {
+    "reference_policy": BUBBLE_REFERENCE_POLICY,
+    "origin_epoch": 1_800_000_000,
+    "channel_price_toman": 114_850_000,
+    "parity_toman": 114_760_000,
+    "bubble_toman": 90_000,
+    "bubble_bps": 7.84,
+    "gold_usd": 4_000.0,
+    "gold_age_seconds": 3_600,
+    "herat_toman": 150_000,
+    "herat_series": "HERAT_TODAY",
+    "herat_age_seconds": 120,
+}
+
+BUBBLE_DISPLAY = {
+    "as_of_utc": "2027-01-05T00:00:00+00:00",
+    "direct_bars": 120,
+    "price_bars": 480,
+    "observed_policy": True,
+    "today_bars": 60,
+    "carried_bars": 6,
+    "candidate_columns": 3_037,
+    "neutral_band_bps": 10,
+    "horizons": {
+        "15m": {
+            "factors": [
+                {
+                    "label": "حرکت دلار هرات",
+                    "gain_added_to_controls_bps": 1.8,
+                    "supported": False,
+                    "primary_evidence": True,
+                    "feature": "herat_ret_15m_bps",
+                    "direction": "INCREASE",
+                }
+            ],
+            "holdout_rows": 99,
+            "windows": 22,
+            "persistence_mae_bps": 6.4,
+            "bubble_control_mae_bps": 5.9,
+            "transitions": {
+                "observed": {
+                    "NEGATIVE": {
+                        "rows": 40,
+                        "windows": 10,
+                        "positive": 0.1,
+                        "negative": 0.9,
+                        "rates": {"MORE_NEGATIVE": 0.6},
+                        "median_change_bps": -12,
+                        "change_p10_bps": -30,
+                        "change_p90_bps": 10,
+                    }
+                }
+            },
+            "discovery": {
+                "tested": 6,
+                "full_brier": 0.21,
+                "past_state_brier": 0.24,
+                "patterns": [
+                    {
+                        "conditions": [
+                            {"label": "سهم آفر شنا", "operator": ">", "threshold": 0.94458},
+                            {"label": "تغییر هرات (bp)", "operator": "<=", "threshold": 24.0},
+                        ],
+                        "windows": 12,
+                        "median_bps": 4,
+                        "amount_supported": True,
+                    }
+                ],
+            },
+        }
+    },
+}
 
 
 if __name__ == "__main__":

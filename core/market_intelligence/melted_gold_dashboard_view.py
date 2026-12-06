@@ -371,7 +371,25 @@ def _reference_price(fair: dict[str, Any]) -> float | None:
     return _num(fair.get("nowcast_fair_price_toman"))
 
 
-def _nav_items(has_live: bool, has_research: bool) -> tuple[tuple[str, str, str], ...]:
+def _bubble_step(has_live: bool) -> str:
+    """The research-study badge follows the six live sections when they exist."""
+
+    return "۷" if has_live else "۱"
+
+
+def _research_step(has_live: bool, has_bubble: bool) -> str:
+    """Number the offline study after every section that is actually rendered."""
+
+    if has_live and has_bubble:
+        return "۸"
+    if has_live:
+        return "۷"
+    return "۲" if has_bubble else "۱"
+
+
+def _nav_items(
+    has_live: bool, has_research: bool, has_bubble: bool = False
+) -> tuple[tuple[str, str, str], ...]:
     items: list[tuple[str, str, str]] = []
     if has_live:
         items.extend(
@@ -384,23 +402,26 @@ def _nav_items(has_live: bool, has_research: bool) -> tuple[tuple[str, str, str]
                 ("mg-trust", "۶", "اعتبار مدل"),
             )
         )
+    if has_bubble:
+        items.append(("mg-bubble", _bubble_step(has_live), "پژوهش حباب"))
     if has_research:
-        items.append(("private-gold-research", "۷", "آزمون پژوهشی"))
+        items.append(
+            (
+                "private-gold-research",
+                _research_step(has_live, has_bubble),
+                "آزمون سه‌مسیره",
+            )
+        )
     return tuple(items)
 
 
 def _render_nav(has_live: bool, has_research: bool, charts_path: str, *, has_bubble: bool = False) -> str:
     links = "".join(
         f'<a href="#{anchor}" data-mg-jump="{anchor}"><b>{number}</b>{_escape(text)}</a>'
-        for anchor, number, text in _nav_items(has_live, has_research)
-    )
-    bubble_link = (
-        '<a href="#mg-bubble" data-mg-jump="mg-bubble">عوامل تغییر حباب</a>'
-        if has_bubble else ""
+        for anchor, number, text in _nav_items(has_live, has_research, has_bubble)
     )
     return (
         '<nav class="mg-nav" aria-label="بخش‌های مرکز پیش‌بینی آب‌شده">'
-        f"{bubble_link}"
         f"{links}"
         '<a class="mg-nav-chart" data-workspace-tab="charts"'
         f' href="{_escape(charts_path)}">نمودار زندهٔ آب‌شده ↗</a>'
@@ -468,7 +489,9 @@ def _abs_pct_text(delta: float, base: float) -> str:
     return _fa_number(abs(pct), decimals=2).replace(".", DECIMAL_SEPARATOR) + PERCENT_SIGN
 
 
-def _render_now_section(fair: dict[str, Any], *, observed_reference: bool = False) -> str:
+def _render_now_section(
+    fair: dict[str, Any], *, observed_reference: bool = False, observed_bubble: object = None
+) -> str:
     channel = _num(fair.get("channel_price_toman"))
     nowcast = _num(fair.get("nowcast_fair_price_toman"))
     parity = _num(fair.get("parity_price_toman"))
@@ -545,6 +568,7 @@ def _render_now_section(fair: dict[str, Any], *, observed_reference: bool = Fals
             f"<strong>{headline}</strong>{basis_line}</div>"
         )
 
+    strip = _render_observed_bubble(observed_bubble, as_section=False) if observed_bubble else ""
     return (
         '<section id="mg-now" class="mg-section">'
         + _render_section_head(
@@ -554,6 +578,7 @@ def _render_now_section(fair: dict[str, Any], *, observed_reference: bool = Fals
         )
         + cards
         + verdict
+        + strip
         + "</section>"
     )
 
@@ -1150,7 +1175,7 @@ def _research_factors(horizons: dict[str, Any]) -> str:
     return f'<div class="mg-research-factors">{"".join(rows)}</div>'
 
 
-def _render_research_section(research: dict[str, Any]) -> str:
+def _render_research_section(research: dict[str, Any], *, step: str = "۷") -> str:
     horizons = _mapping(research.get("horizons"))
     rows: list[str] = []
     for key, label in RESEARCH_HORIZONS:
@@ -1185,7 +1210,7 @@ def _render_research_section(research: dict[str, Any]) -> str:
     return (
         '<section id="private-gold-research" class="mg-section mg-research">'
         '<details class="mg-details" data-mg-details="research">'
-        '<summary><span class="mg-step">۷</span><div>'
+        '<summary><span class="mg-step">' + _escape(step) + "</span><div>"
         "<h3>آزمون پژوهشی سه‌مسیره · بازار، خبر، ترکیبی</h3>"
         "<p>نتیجهٔ بازپخش تاریخی مدل پژوهشی جدید؛ این بخش پیش‌بینی زنده نیست.</p>"
         '</div><span class="mg-badge">پژوهشی</span></summary>'
@@ -1205,7 +1230,13 @@ def _bubble_probability(value: object) -> str:
     return f"{_fa_number(100 * number, decimals=1)}{PERCENT_SIGN}" if number is not None else NO_DATA
 
 
-def _render_observed_bubble(value: object) -> str:
+def _render_observed_bubble(value: object, *, as_section: bool = True) -> str:
+    """Render the observed paper-tomorrow bubble as a strip or a standalone section.
+
+    The compact strip lives inside ``#mg-now`` so the live price keeps the first
+    screen; the section form is the degraded-live fallback.
+    """
+
     from core.market_intelligence.private_gold_bubble_reference import BUBBLE_REFERENCE_POLICY
 
     data = _mapping(value)
@@ -1221,10 +1252,7 @@ def _render_observed_bubble(value: object) -> str:
     fx_age = _num(data.get("herat_age_seconds"))
     xau_minutes = _fa_integer(xau_age / 60) if xau_age is not None else NO_DATA
     fx_minutes = _fa_integer(fx_age / 60) if fx_age is not None else NO_DATA
-    return (
-        '<section id="mg-observed-bubble" class="mg-section" aria-labelledby="mg-observed-bubble-title">'
-        '<h3 id="mg-observed-bubble-title">حباب مشاهده‌شدهٔ کاغذ فردا</h3>'
-        f'<p class="mg-note">پایان کندل {stamp}</p>'
+    cards = (
         '<div class="mg-now-grid"><article class="mg-stat mg-stat-primary">'
         f'<span>حباب نسبت به مرجع</span><strong><bdi dir="ltr">{_bubble_pp(change)}٪</bdi></strong>'
         f'<small>{_toman_exact(data.get("bubble_toman"))} تومان</small></article>'
@@ -1232,7 +1260,23 @@ def _render_observed_bubble(value: object) -> str:
         f'<strong>{_toman_exact(data.get("channel_price_toman"))}<small>تومان</small></strong></article>'
         f'<article class="mg-stat"><span>ارزش برابری · با هرات {today}</span>'
         f'<strong>{_toman_exact(parity)}<small>تومان</small></strong>'
-        f'<small>سن اونس {xau_minutes} دقیقه · سن هرات {fx_minutes} دقیقه</small></article></div></section>'
+        f'<small>سن اونس {xau_minutes} دقیقه · سن هرات {fx_minutes} دقیقه</small></article></div>'
+    )
+    if as_section:
+        return (
+            '<section id="mg-observed-bubble" class="mg-section" aria-labelledby="mg-observed-bubble-title">'
+            '<h3 id="mg-observed-bubble-title">حباب مشاهده‌شدهٔ کاغذ فردا</h3>'
+            f'<p class="mg-note">پایان کندل {stamp}</p>'
+            f"{cards}</section>"
+        )
+    return (
+        '<div id="mg-observed-bubble" class="mg-observed-bubble-strip" '
+        'aria-labelledby="mg-observed-bubble-title">'
+        '<div class="mg-observed-head">'
+        '<h4 id="mg-observed-bubble-title">حباب مشاهده‌شدهٔ کاغذ فردا</h4>'
+        f'<span class="mg-note">پایان کندل {stamp}</span>'
+        "</div>"
+        f"{cards}</div>"
     )
 
 
@@ -1250,9 +1294,19 @@ def _render_bubble_patterns(rows: object) -> str:
                 if "(bp)" in caption:
                     caption = caption.replace("(bp)", "(واحد درصد)")
                     threshold /= 100
+                    shown = _fa_number(threshold, decimals=3).replace(".", DECIMAL_SEPARATOR)
+                elif "سهم" in caption and 0.0 <= threshold <= 1.0:
+                    if not caption.endswith(PERCENT_SIGN) and not caption.endswith("(٪)"):
+                        caption += "(٪)"
+                    shown = (
+                        _fa_number(threshold * 100.0, decimals=1).replace(".", DECIMAL_SEPARATOR)
+                        + PERCENT_SIGN
+                    )
+                else:
+                    shown = _fa_number(threshold, decimals=3).replace(".", DECIMAL_SEPARATOR)
                 conditions.append(
                     f'{_escape(caption)} <bdi dir="ltr">{_escape(operator)} '
-                    f'{_fa_number(threshold, decimals=3)}</bdi>'
+                    f"{_escape(shown)}</bdi>"
                 )
         if not conditions:
             continue
@@ -1443,7 +1497,7 @@ def _render_bubble_condition(factor: dict[str, Any], feature_name: str | None) -
     )
 
 
-def _render_bubble_study(study: dict[str, Any]) -> str:
+def _render_bubble_study(study: dict[str, Any], *, step: str = "۷") -> str:
     from core.market_intelligence.private_gold_live_intelligence import FEATURE_LABELS_FA
 
     horizons = _mapping(study.get("horizons"))
@@ -1526,8 +1580,13 @@ def _render_bubble_study(study: dict[str, Any]) -> str:
             f" · ادامهٔ آخرین نرخ در {_fa_integer(study.get('carried_bars'))} کندل"
         )
     return (
-        '<section id="mg-bubble" class="mg-section" aria-labelledby="mg-bubble-title">'
-        '<h3 id="mg-bubble-title">عوامل تغییر حباب آب‌شده</h3>'
+        '<section id="mg-bubble" class="mg-section mg-research" aria-labelledby="mg-bubble-title">'
+        '<details class="mg-details" data-mg-details="bubble-research">'
+        f'<summary><span class="mg-step">{_escape(step)}</span><div>'
+        '<h3 id="mg-bubble-title">پژوهش عوامل و گذار حباب آب‌شده</h3>'
+        "<p>نتیجهٔ بازپخش تاریخی بر پایهٔ آفر و مظنه؛ این بخش پیش‌بینی زنده نیست.</p>"
+        '</div><span class="mg-badge">پژوهشی</span></summary>'
+        "<h4>عوامل تغییر حباب آب‌شده</h4>"
         f'<p class="mg-note">{description}</p>'
         f'<p class="mg-note">{coverage} · {cutoff_label} {as_of}</p>'
         f"{_render_bubble_transitions(horizons, study.get('neutral_band_bps'))}"
@@ -1535,7 +1594,8 @@ def _render_bubble_study(study: dict[str, Any]) -> str:
         '<div class="mg-table-wrap"><table class="mg-table">'
         '<thead><tr><th scope="col">افق</th><th scope="col">شواهد عوامل</th>'
         '<th scope="col">پوشش آزمون</th><th scope="col">خطای حباب · واحد درصد</th></tr></thead>'
-        f"<tbody>{''.join(rows)}</tbody></table></div></section>"
+        f"<tbody>{''.join(rows)}</tbody></table></div>"
+        "</details></section>"
     )
 
 
@@ -1553,8 +1613,10 @@ def render_melted_gold_forecast_center(
     research_ok = _research_valid(research)
     bubble = _mapping(bubble_research)
     has_bubble = bool(_mapping(bubble.get("horizons")))
-    observed_bubble = _render_observed_bubble(_mapping(intel).get("observed_bubble"))
-    if not intel_ok and not research_ok and not has_bubble and not observed_bubble:
+    observed_value = _mapping(intel).get("observed_bubble")
+    observed_strip = _render_observed_bubble(observed_value, as_section=False)
+    observed_section = _render_observed_bubble(observed_value, as_section=True)
+    if not intel_ok and not research_ok and not has_bubble and not observed_strip:
         return ""
     charts = (
         charts_path
@@ -1567,17 +1629,19 @@ def render_melted_gold_forecast_center(
     ]
     intel_map = _mapping(intel) if intel_ok else None
     parts.append(_render_header(intel_map, research_ok, charts, has_bubble=has_bubble))
-    if observed_bubble:
-        parts.append(observed_bubble)
-    if has_bubble:
-        parts.append(_render_bubble_study(bubble))
     if intel_ok:
         intel_map = _mapping(intel)
         fair = _mapping(intel_map.get("fair_value"))
         reference = _reference_price(fair)
         channel = _num(fair.get("channel_price_toman"))
         base = _base_moment(intel_map)
-        parts.append(_render_now_section(fair, observed_reference=bool(observed_bubble)))
+        parts.append(
+            _render_now_section(
+                fair,
+                observed_reference=bool(observed_strip),
+                observed_bubble=intel_map.get("observed_bubble") if observed_strip else None,
+            )
+        )
         parts.append(
             _render_forecast_section(
                 intel_map,
@@ -1596,12 +1660,20 @@ def render_melted_gold_forecast_center(
         )
         parts.append(_render_trust_section(intel_map, reference=reference))
     else:
+        if observed_section:
+            parts.append(observed_section)
         parts.append(
             '<p class="mg-notice">پیش‌بینی زندهٔ آب‌شده در این لحظه در دسترس نیست.</p>'
         )
+    if has_bubble:
+        parts.append(_render_bubble_study(bubble, step=_bubble_step(intel_ok)))
     if research_ok:
         research_map: dict[str, Any] = research  # type: ignore[assignment]
-        parts.append(_render_research_section(research_map))
+        parts.append(
+            _render_research_section(
+                research_map, step=_research_step(intel_ok, has_bubble)
+            )
+        )
     parts.append("</section>")
     return "".join(parts)
 
@@ -1696,6 +1768,15 @@ MELTED_GOLD_VIEW_CSS = """
 .mg-section-head h3, .mg-details summary h3 { font-size: 17px; font-weight: 900; color: var(--mg-text); line-height: 1.6; }
 .mg-section-head p, .mg-details summary p { font-size: 12px; color: var(--mg-muted); line-height: 1.9; }
 .mg-now-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.mg-observed-bubble-strip { display: grid; gap: 10px; min-width: 0; padding-top: 14px;
+  border-top: 1px dashed var(--mg-line); }
+.mg-observed-head { display: flex; flex-wrap: wrap; justify-content: space-between;
+  align-items: baseline; gap: 8px; }
+.mg-observed-head h4 { font-size: 14px; font-weight: 800; color: var(--mg-gold); }
+@media (max-width: 520px) {
+  .mg-observed-head { justify-content: flex-start; }
+  .mg-observed-bubble-strip .mg-now-grid { grid-template-columns: minmax(0, 1fr); }
+}
 .mg-stat { display: grid; gap: 6px; align-content: start; padding: 16px; border-radius: 16px;
   background: rgba(0, 0, 0, 0.22); border: 1px solid var(--mg-line); min-width: 0; }
 .mg-stat > span { font-size: 12px; color: var(--mg-muted); }
