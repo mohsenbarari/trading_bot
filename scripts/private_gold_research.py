@@ -230,15 +230,44 @@ def _build_parser() -> argparse.ArgumentParser:
             sub.add_argument("--artifact", required=True)
             sub.add_argument("--output", help="optional JSON output path")
         sub.add_argument("--quiet", action="store_true")
-    bubble = subparsers.add_parser("bubble", help="evaluate factors of changes in the market premium")
-    bubble.add_argument("--offers", required=True, help="normalized market offer JSONL export")
-    bubble.add_argument("--quotes", required=True, help="external quote JSONL export")
-    bubble.add_argument("--cutoff", help="timezone-aware ISO-8601 replay cutoff")
-    bubble.add_argument("--horizons", nargs="+", default=list(DEFAULT_HORIZONS))
-    bubble.add_argument("--output-dir", required=True)
-    bubble.add_argument("--controlled-inputs", action="store_true")
-    bubble.add_argument("--quiet", action="store_true")
+    for name, defaults, help_text in (
+        ("bubble", DEFAULT_HORIZONS, "evaluate factors of changes in the market premium"),
+        ("bubble-direction", ("15m", "2h"), "compare direct and distribution-based bubble probabilities"),
+    ):
+        bubble = subparsers.add_parser(name, help=help_text)
+        bubble.add_argument("--offers", required=True, help="normalized market offer JSONL export")
+        bubble.add_argument("--quotes", required=True, help="external quote JSONL export")
+        bubble.add_argument("--cutoff", help="timezone-aware ISO-8601 replay cutoff")
+        bubble.add_argument("--horizons", nargs="+", default=list(defaults))
+        bubble.add_argument("--output-dir", required=True)
+        bubble.add_argument("--threads", type=int, default=4, help="LightGBM worker threads")
+        bubble.add_argument("--forward-test-from", help="report held-out origins after this timezone-aware instant")
+        bubble.add_argument("--controlled-inputs", action="store_true")
+        bubble.add_argument("--quiet", action="store_true")
     return parser
+
+
+def _run_bubble_direction(args: argparse.Namespace) -> int:
+    from core.market_intelligence.private_gold_bubble_direct import DIRECTION_REPORT_FILENAME, run_direction_benchmark
+
+    if args.threads < 1:
+        raise ResearchInputError("--threads must be positive")
+    directory = guard_output_path(Path(args.output_dir))
+    replay = load_market_replay(Path(args.offers), Path(args.quotes), cutoff_epoch=_parse_cutoff(args.cutoff))
+    report = run_direction_benchmark(
+        replay, horizons=args.horizons, controlled=args.controlled_inputs, threads=args.threads,
+        forward_start=_parse_cutoff(args.forward_test_from),
+    )
+    path = write_json(report, directory / DIRECTION_REPORT_FILENAME, compact=True)
+    if not args.quiet:
+        print(json.dumps({
+            "report": path.name,
+            "horizons": {
+                name: {"status": block["status"], "scores": block.get("scores", {})}
+                for name, block in report["horizons"].items()
+            },
+        }))
+    return 0
 
 
 def _run_bubble(args: argparse.Namespace) -> int:
@@ -247,16 +276,22 @@ def _run_bubble(args: argparse.Namespace) -> int:
         run_bubble_study,
     )
 
+    if args.threads < 1:
+        raise ResearchInputError("--threads must be positive")
     directory = guard_output_path(Path(args.output_dir))
     replay = load_market_replay(
         Path(args.offers), Path(args.quotes), cutoff_epoch=_parse_cutoff(args.cutoff)
     )
-    report = run_bubble_study(replay, horizons=args.horizons, controlled=args.controlled_inputs)
-    path = write_json(report, directory / BUBBLE_REPORT_FILENAME)
+    report = run_bubble_study(
+        replay, horizons=args.horizons, controlled=args.controlled_inputs, discovery_threads=args.threads,
+        forward_start=_parse_cutoff(args.forward_test_from),
+    )
+    path = write_json(report, directory / BUBBLE_REPORT_FILENAME, compact=True)
     if not args.quiet:
         print(json.dumps({
             "report": path.name,
             "coverage": report["coverage"],
+            "candidate_columns": report["discovery"]["candidate_columns"],
             "horizons": {
                 name: {
                     "status": block["status"],
@@ -269,6 +304,22 @@ def _run_bubble(args: argparse.Namespace) -> int:
                         factor for factor in block["ranking"]
                         if block["families"][factor]["robust_to_stricter_freshness"]
                     ],
+                    "robust_transition_factors": [
+                        factor for factor in block["transitions"].get("ranking", [])
+                        if block["families"][factor]["transition_evidence"]["robust_to_stricter_freshness"]
+                    ],
+                    "replay_scenario": block["transitions"]["latest_replay_scenario"]["status"],
+                    "patterns_tested": block["discovery"]["tested_rules"],
+                    "distribution_patterns_tested": block["discovery"]["distribution"]["tested_rules"],
+                    "distribution_patterns_supported": sum(
+                        any(rule.get(metric, {}).get("supported", False)
+                            for metric in ("transition", "sign", "interval"))
+                        for rule in block["discovery"]["distribution"]["rules"]
+                    ),
+                    "patterns_supported": sum(
+                        any(rule.get(metric, {}).get("supported", False) for metric in ("amount", "transition"))
+                        for rule in block["discovery"]["rules"]
+                    ),
                 }
                 for name, block in report["horizons"].items()
             },
@@ -334,6 +385,8 @@ def main(argv: list[str] | None = None) -> int:
             return _run_fit(args)
         if args.command == "bubble":
             return _run_bubble(args)
+        if args.command == "bubble-direction":
+            return _run_bubble_direction(args)
         return _run_infer(args)
     except (OSError, OutputPathRejected, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)

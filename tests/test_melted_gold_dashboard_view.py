@@ -134,7 +134,7 @@ class MeltedGoldViewRenderTests(unittest.TestCase):
         # Fixture: channel 114,850,000 vs fair 114,932,854 -> -7.21 bps.
         self.assertIn("قیمت کانال در محدودهٔ ارزش منصفانه است", self.center)
         self.assertIn("۸۳,۰۰۰ تومان", self.center)
-        self.assertIn("پایین‌تر از قیمت برابری جهانی معامله می‌شود", self.center)
+        self.assertIn("پایین‌تر از قیمت برابری جهانی است", self.center)
 
         mutated = copy.deepcopy(self.intel)
         fair = mutated["fair_value"]

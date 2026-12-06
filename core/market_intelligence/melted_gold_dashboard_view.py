@@ -19,6 +19,11 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from core.market_intelligence.private_gold_research_display import (
+    BUBBLE_TRANSITION_LABELS,
+    BUBBLE_ZONE_LABELS,
+)
+
 try:  # pragma: no cover - optional runtime dependency
     import jdatetime  # type: ignore[import-not-found]
 except Exception:  # noqa: BLE001 - the view must import without jdatetime
@@ -463,7 +468,7 @@ def _abs_pct_text(delta: float, base: float) -> str:
     return _fa_number(abs(pct), decimals=2).replace(".", DECIMAL_SEPARATOR) + PERCENT_SIGN
 
 
-def _render_now_section(fair: dict[str, Any]) -> str:
+def _render_now_section(fair: dict[str, Any], *, observed_reference: bool = False) -> str:
     channel = _num(fair.get("channel_price_toman"))
     nowcast = _num(fair.get("nowcast_fair_price_toman"))
     parity = _num(fair.get("parity_price_toman"))
@@ -482,6 +487,7 @@ def _render_now_section(fair: dict[str, Any]) -> str:
             f"<small>اونس {xau_text} دلار · دلار هرات {fx_text} تومان</small>"
         )
 
+    parity_title = "مبنای ارزش‌گذاری مدل قیمت" if observed_reference else "قیمت برابری جهانی (اونس × دلار هرات)"
     cards = (
         '<div class="mg-now-grid">'
         '<article class="mg-stat mg-stat-primary">'
@@ -493,7 +499,7 @@ def _render_now_section(fair: dict[str, Any]) -> str:
         f"<strong>{_toman_text(nowcast)}<small>تومان</small></strong>"
         "</article>"
         '<article class="mg-stat">'
-        "<span>قیمت برابری جهانی (اونس × دلار هرات)</span>"
+        f"<span>{parity_title}</span>"
         f"<strong>{_toman_text(parity)}<small>تومان</small></strong>"
         f"{parity_hint}"
         "</article>"
@@ -526,13 +532,13 @@ def _render_now_section(fair: dict[str, Any]) -> str:
             )
         basis = _num(fair.get("observed_basis_toman"))
         basis_line = ""
-        if basis is not None and parity:
+        if basis is not None and parity and not observed_reference:
             direction = "بالاتر" if basis > 0 else "پایین‌تر"
             basis_line = (
                 "<span>"
-                f"کانال {_fa_number(float(abs(_toman_round(basis))))} تومان "
+                f"مظنهٔ کانال {_fa_number(float(abs(_toman_round(basis))))} تومان "
                 f"({_abs_pct_text(basis, parity)}) {direction} از قیمت برابری جهانی "
-                "معامله می‌شود.</span>"
+                "است.</span>"
             )
         verdict = (
             f'<div class="mg-verdict mg-tone-{tone}">'
@@ -1194,6 +1200,249 @@ def _bubble_pp(value: object) -> str:
     return _fa_number(number / 100, decimals=3) if number is not None else NO_DATA
 
 
+def _bubble_probability(value: object) -> str:
+    number = _num(value)
+    return f"{_fa_number(100 * number, decimals=1)}{PERCENT_SIGN}" if number is not None else NO_DATA
+
+
+def _render_observed_bubble(value: object) -> str:
+    from core.market_intelligence.private_gold_bubble_reference import BUBBLE_REFERENCE_POLICY
+
+    data = _mapping(value)
+    if data.get("reference_policy") != BUBBLE_REFERENCE_POLICY:
+        return ""
+    origin = _num(data.get("origin_epoch"))
+    parity, change = _num(data.get("parity_toman")), _num(data.get("bubble_bps"))
+    if origin is None or not 946_684_800 <= origin <= 4_102_444_800 or parity is None or change is None:
+        return ""
+    stamp = _jalali_datetime_text(datetime.fromtimestamp(origin, tz=timezone.utc))
+    today = "روز" if data.get("herat_series") == "HERAT_TODAY" else "فردا"
+    xau_age = _num(data.get("gold_age_seconds"))
+    fx_age = _num(data.get("herat_age_seconds"))
+    xau_minutes = _fa_integer(xau_age / 60) if xau_age is not None else NO_DATA
+    fx_minutes = _fa_integer(fx_age / 60) if fx_age is not None else NO_DATA
+    return (
+        '<section id="mg-observed-bubble" class="mg-section" aria-labelledby="mg-observed-bubble-title">'
+        '<h3 id="mg-observed-bubble-title">حباب مشاهده‌شدهٔ کاغذ فردا</h3>'
+        f'<p class="mg-note">پایان کندل {stamp}</p>'
+        '<div class="mg-now-grid"><article class="mg-stat mg-stat-primary">'
+        f'<span>حباب نسبت به مرجع</span><strong><bdi dir="ltr">{_bubble_pp(change)}٪</bdi></strong>'
+        f'<small>{_toman_exact(data.get("bubble_toman"))} تومان</small></article>'
+        '<article class="mg-stat"><span>قیمت کاغذ فردا</span>'
+        f'<strong>{_toman_exact(data.get("channel_price_toman"))}<small>تومان</small></strong></article>'
+        f'<article class="mg-stat"><span>ارزش برابری · با هرات {today}</span>'
+        f'<strong>{_toman_exact(parity)}<small>تومان</small></strong>'
+        f'<small>سن اونس {xau_minutes} دقیقه · سن هرات {fx_minutes} دقیقه</small></article></div></section>'
+    )
+
+
+def _render_bubble_patterns(rows: object) -> str:
+    patterns = []
+    for value in rows if isinstance(rows, list) else ():
+        rule = _mapping(value)
+        terms = rule.get("conditions")
+        conditions = []
+        for term in terms if isinstance(terms, list) else ():
+            constraint = _mapping(term)
+            caption, operator = constraint.get("label"), constraint.get("operator")
+            threshold = _num(constraint.get("threshold"))
+            if isinstance(caption, str) and operator in (">", "<=") and threshold is not None:
+                if "(bp)" in caption:
+                    caption = caption.replace("(bp)", "(واحد درصد)")
+                    threshold /= 100
+                conditions.append(
+                    f'{_escape(caption)} <bdi dir="ltr">{_escape(operator)} '
+                    f'{_fa_number(threshold, decimals=3)}</bdi>'
+                )
+        if not conditions:
+            continue
+        evidence = [
+            text for flag, text in (
+                ("amount_supported", "شواهد اندازه"), ("transition_supported", "شواهد احتمال گذار"),
+                ("sign_supported", "شواهد علامت"), ("interval_supported", "شواهد پهنای تغییر"),
+            ) if rule.get(flag)
+        ]
+        grade = " و ".join(evidence) or "شواهد ناکافی"
+        stats = [
+            grade, f'{_fa_integer(rule.get("windows"))} پنجرهٔ بدون هم‌پوشانی',
+            f'تغییر میانه {_bubble_pp(rule.get("median_bps"))} واحد درصد',
+        ]
+        if _num(rule.get("median_absolute_bps")) is not None:
+            stats.append(f'اندازهٔ میانه {_bubble_pp(rule.get("median_absolute_bps"))} واحد درصد')
+        if _num(rule.get("positive_share")) is not None:
+            stats.append(f'حباب مثبت در پایان {_bubble_probability(rule.get("positive_share"))}')
+        patterns.append(f'<li>{" و ".join(conditions)}<small>{" · ".join(stats)}</small></li>')
+    return f"<ul>{''.join(patterns)}</ul>" if patterns else '<p class="mg-empty">الگویی برای نمایش در دسترس نیست.</p>'
+
+
+def _render_bubble_distribution(data: dict[str, Any], title: str) -> str:
+    if not data:
+        return ""
+    rows = []
+    metrics = _mapping(data.get("metrics"))
+    for name, label in (
+        ("transition", "خطای احتمال گذار"), ("sign", "خطای علامت در پایان"),
+        ("interval", "خطای بازهٔ ۸۰٪ · واحد درصد"),
+    ):
+        scores = _mapping(metrics.get(name))
+        shaped, past = _num(scores.get("shaped")), _num(scores.get("past"))
+        if shaped is None or past is None:
+            continue
+        shown = [_bubble_pp(value) if name == "interval" else _fa_number(value, decimals=3)
+                 for value in (shaped, past)]
+        evidence = "کاهش خطا در آزمون" if scores.get("supported") else "شواهد ناکافی"
+        rows.append(f"<tr><td>{label}</td><td>{shown[0]}</td><td>{shown[1]}</td><td>{evidence}</td></tr>")
+    score_table = ""
+    if rows:
+        score_table = (
+            '<div class="mg-table-wrap"><table class="mg-table"><thead><tr>'
+            '<th scope="col">شاخص</th><th scope="col">مدل</th><th scope="col">سابقهٔ حباب</th>'
+            '<th scope="col">نتیجهٔ آزمون</th></tr></thead>'
+            f'<tbody>{"".join(rows)}</tbody></table></div>'
+        )
+    windows = _fa_integer(data.get("windows"))
+    forward = _num(data.get("forward_windows"))
+    extra = f" · {_fa_integer(forward)} پنجره در نمونهٔ تازه‌تر" if forward is not None else ""
+    return (
+        f'<h5>{title}</h5><p class="mg-note">{_fa_integer(data.get("tested"))} الگوی آزموده'
+        f" · {windows} پنجرهٔ بدون هم‌پوشانی{extra}</p>"
+        f"{score_table}{_render_bubble_patterns(data.get('patterns'))}"
+    )
+
+
+def _render_bubble_discovery(horizons: dict[str, Any], candidate_columns: object) -> str:
+    sections = []
+    for key, label in RESEARCH_HORIZONS:
+        block = _mapping(horizons.get(key))
+        discovery = _mapping(block.get("discovery"))
+        if not discovery:
+            continue
+        brier, baseline = _num(discovery.get("full_brier")), _num(discovery.get("past_state_brier"))
+        error = (
+            f'<p class="mg-note">خطای احتمال در جست‌وجوی چندعاملی {_fa_number(brier, decimals=3)} '
+            f'و در سابقهٔ وضعیت حباب {_fa_number(baseline, decimals=3)}.</p>'
+            if brier is not None and baseline is not None else ""
+        )
+        count = _fa_integer(discovery.get("tested"))
+        shape = _render_bubble_distribution(_mapping(discovery.get("distribution")), "علامت و دامنهٔ تغییر")
+        sections.append(
+            f'<details class="mg-details" data-mg-details="bubble-discovery-{key}">'
+            f'<summary>{label} · {count} الگوی آزموده برای تغییر میانه</summary>{error}'
+            f"{_render_bubble_patterns(discovery.get('patterns'))}{shape}</details>"
+        )
+    if not sections:
+        return ""
+    return (
+        '<h4>الگوهای پیدا شده از دادهٔ بازار</h4>'
+        f'<p class="mg-note">{_fa_integer(candidate_columns)} ویژگی نامزد. شرط‌ها پیش از آزمون دوره‌های بعد تعیین شدند.</p>'
+        + "".join(sections)
+    )
+
+
+def _render_bubble_transitions(horizons: dict[str, Any], neutral_band: object) -> str:
+    sections = []
+    for key, label in RESEARCH_HORIZONS:
+        transitions = _mapping(_mapping(horizons.get(key)).get("transitions"))
+        observed = _mapping(transitions.get("observed"))
+        if not observed:
+            continue
+        rows = []
+        for zone, zone_label in BUBBLE_ZONE_LABELS.items():
+            state = _mapping(observed.get(zone))
+            if not state:
+                continue
+            rates = _mapping(state.get("rates"))
+            events = "".join(
+                f"<small>{text} {_bubble_probability(rates[event])}</small>"
+                for event, text in BUBBLE_TRANSITION_LABELS.items()
+                if (_num(rates.get(event)) or 0) > 0
+            )
+            window_count = _num(state.get("windows"))
+            support = " · پوشش محدود" if window_count is not None and window_count < 6 else ""
+            rows.append(
+                f"<tr><td>{zone_label}</td><td>مثبت {_bubble_probability(state.get('positive'))}"
+                f"<small>منفی {_bubble_probability(state.get('negative'))}</small></td>"
+                f"<td>{events or NO_DATA}</td>"
+                f"<td>{_bubble_pp(state.get('median_change_bps'))}"
+                f"<small>{_bubble_pp(state.get('change_p10_bps'))} تا "
+                f"{_bubble_pp(state.get('change_p90_bps'))}</small></td>"
+                f"<td>{_fa_integer(state.get('rows'))} مشاهده"
+                f"<small>{_fa_integer(window_count)} پنجرهٔ بدون هم‌پوشانی{support}</small></td></tr>"
+            )
+        scenario = _mapping(transitions.get("scenario"))
+        recent = ""
+        if scenario.get("state_baseline") is True:
+            stamp = _parse_utc(scenario.get("as_of_utc"))
+            rate_data = _mapping(scenario.get("rates"))
+            outcomes = " · ".join(
+                f"{text} {_bubble_probability(rate_data[event])}"
+                for event, text in BUBBLE_TRANSITION_LABELS.items()
+                if (_num(rate_data.get(event)) or 0) > 0
+            )
+            recent = (
+                '<p class="mg-note">برآورد از سابقهٔ وضعیت مشابه در مبدأ '
+                f"{_jalali_datetime_text(stamp) if stamp is not None else NO_DATA}"
+                f" · حباب شروع {_bubble_pp(scenario.get('start_bps'))}٪"
+                f" · {_fa_integer(scenario.get('windows'))} پنجرهٔ بدون هم‌پوشانی<br>"
+                f"علامت در پایان · مثبت {_bubble_probability(scenario.get('positive'))}"
+                f" · منفی {_bubble_probability(scenario.get('negative'))}<br>"
+                f"{outcomes}<br>تغییر میانه {_bubble_pp(scenario.get('median_change_bps'))}"
+                f" · بازهٔ ۸۰٪ {_bubble_pp(scenario.get('change_p10_bps'))}"
+                f" تا {_bubble_pp(scenario.get('change_p90_bps'))} واحد درصد</p>"
+            )
+        elif scenario:
+            recent = '<p class="mg-note">پوشش مستقل برای برآورد در آخرین مبدأ کافی نیست.</p>'
+        full = _num(transitions.get("factor_brier"))
+        baseline = _num(transitions.get("state_baseline_brier"))
+        score = (
+            '<p class="mg-note">خطای احتمال گذار در مدل عوامل '
+            f"{_fa_number(full, decimals=3)} و در سابقهٔ وضعیت شروع {_fa_number(baseline, decimals=3)}. "
+            "عدد کوچک‌تر بهتر است.</p>"
+            if full is not None and baseline is not None else ""
+        )
+        opened = " open" if not sections else ""
+        sections.append(
+            f'<details class="mg-details" data-mg-details="bubble-transitions-{key}"{opened}>'
+            f"<summary>گذار حباب در {label}</summary>{recent}"
+            '<div class="mg-table-wrap"><table class="mg-table"><thead><tr>'
+            '<th scope="col">حباب در مبدأ</th><th scope="col">علامت در پایان</th>'
+            '<th scope="col">حالت‌های مشاهده‌شده</th><th scope="col">تغییر میانه و بازهٔ ۸۰٪ نمونه‌ها</th>'
+            '<th scope="col">پوشش آزمون</th></tr></thead>'
+            f"<tbody>{''.join(rows)}</tbody></table></div>{score}</details>"
+        )
+    if not sections:
+        return ""
+    return (
+        '<h4>چه‌وقت حباب تغییر سمت می‌دهد؟</h4>'
+        '<p class="mg-note">درصدها فراوانی آزمون تاریخی‌اند. '
+        f"بازهٔ نزدیک برابری و حد تغییر کم، ±{_bubble_pp(neutral_band)} واحد درصد است.</p>"
+        + "".join(sections)
+    )
+
+
+def _render_bubble_condition(factor: dict[str, Any], feature_name: str | None) -> str:
+    data = _mapping(factor.get("condition"))
+    zone = data.get("zone")
+    if not feature_name or not isinstance(zone, str) or zone not in BUBBLE_ZONE_LABELS:
+        return ""
+    low, high = _mapping(data.get("low_rates")), _mapping(data.get("high_rates"))
+    events = {
+        "NEGATIVE": ("ENTER_POSITIVE", "MORE_NEGATIVE"),
+        "NEAR_PARITY": ("ENTER_POSITIVE", "ENTER_NEGATIVE"),
+        "POSITIVE": ("MORE_POSITIVE", "ENTER_NEGATIVE"),
+    }
+    rates = "".join(
+        f"<small>{BUBBLE_TRANSITION_LABELS[event]} در چارک بالا {_bubble_probability(high[event])}"
+        f" و در چارک پایین {_bubble_probability(low[event])}</small>"
+        for event in events[zone] if event in high and event in low
+    )
+    return (
+        f"<small>در نمونه‌های هم‌سطحِ «{BUBBLE_ZONE_LABELS[zone]}»، میانگین تغییر حباب برای "
+        f"چارک بالای {_escape(feature_name)} {_bubble_pp(data.get('high_move'))} و برای چارک پایین "
+        f"{_bubble_pp(data.get('low_move'))} واحد درصد بود.</small>{rates}"
+    )
+
+
 def _render_bubble_study(study: dict[str, Any]) -> str:
     from core.market_intelligence.private_gold_live_intelligence import FEATURE_LABELS_FA
 
@@ -1212,6 +1461,7 @@ def _render_bubble_study(study: dict[str, Any]) -> str:
                 continue
             supported = factor.get("supported") is True
             primary_evidence = factor.get("primary_evidence") is True
+            primary_transition = factor.get("transition_evidence") is True
             tag = (
                 "شواهد پایدار در آزمون" if supported else
                 "شواهد در آزمون اصلی" if primary_evidence else
@@ -1219,7 +1469,10 @@ def _render_bubble_study(study: dict[str, Any]) -> str:
             )
             style = "cheap" if supported else "none"
             feature = factor.get("feature")
-            feature_name = FEATURE_LABELS_FA.get(feature) if primary_evidence and isinstance(feature, str) else None
+            feature_name = (
+                FEATURE_LABELS_FA.get(feature) if isinstance(feature, str)
+                and (primary_evidence or primary_transition) else None
+            )
             sign = factor.get("direction")
             direction = {"INCREASE": "افزایش", "DECREASE": "کاهش"}.get(sign) if isinstance(sign, str) else None
             detail = (
@@ -1232,10 +1485,17 @@ def _render_bubble_study(study: dict[str, Any]) -> str:
                 f"{_bubble_pp(abs(gain))} واحد درصد</small>"
                 if gain is not None else ""
             )
+            transition_note = ""
+            if factor.get("transition_gain") is not None:
+                evidence = (
+                    "شواهد پایدار" if factor.get("robust_transition_evidence") else
+                    "شواهد در آزمون اصلی" if primary_transition else "شواهد ناکافی"
+                )
+                transition_note = f"<small>اثر بر احتمال گذار · {evidence}</small>"
             factors.append(
                 f"<div><strong>{_escape(label_text)}</strong> "
                 f'<span class="mg-pill mg-pill-{style}">{tag}</span>'
-                f"{detail}{error_note}</div>"
+                f"{detail}{error_note}{transition_note}{_render_bubble_condition(factor, feature_name)}</div>"
             )
         factor_text = "".join(factors[:3]) or "نمونهٔ قابل مقایسه کافی نیست."
         if len(factors) > 3:
@@ -1256,11 +1516,22 @@ def _render_bubble_study(study: dict[str, Any]) -> str:
         f"{_fa_integer(study.get('direct_bars'))} کندل با مظنهٔ مستقیم از "
         f"{_fa_integer(study.get('price_bars'))} کندل بازار"
     )
+    description = "آزمون تاریخی بر پایهٔ آفرهای کاغذ فردا و مظنه‌های مرجع اونس و هرات."
+    cutoff_label = "پایان پوشش مستقیم"
+    if study.get("observed_policy") is True:
+        description += " مرجع از آخرین مظنهٔ اونس و بزرگ‌ترِ آخرین نرخ‌های روز و فردای هرات به دست می‌آید."
+        cutoff_label = "آخرین کندل قابل‌سنجش"
+        coverage += (
+            f" · هرات روز در {_fa_integer(study.get('today_bars'))} کندل"
+            f" · ادامهٔ آخرین نرخ در {_fa_integer(study.get('carried_bars'))} کندل"
+        )
     return (
         '<section id="mg-bubble" class="mg-section" aria-labelledby="mg-bubble-title">'
         '<h3 id="mg-bubble-title">عوامل تغییر حباب آب‌شده</h3>'
-        '<p class="mg-note">تغییر فاصلهٔ قیمت «کاغذ فردا» با برابری اونس و هرات در آزمون تاریخی.</p>'
-        f'<p class="mg-note">{coverage} · پایان پوشش مستقیم {as_of}</p>'
+        f'<p class="mg-note">{description}</p>'
+        f'<p class="mg-note">{coverage} · {cutoff_label} {as_of}</p>'
+        f"{_render_bubble_transitions(horizons, study.get('neutral_band_bps'))}"
+        f"{_render_bubble_discovery(horizons, study.get('candidate_columns'))}"
         '<div class="mg-table-wrap"><table class="mg-table">'
         '<thead><tr><th scope="col">افق</th><th scope="col">شواهد عوامل</th>'
         '<th scope="col">پوشش آزمون</th><th scope="col">خطای حباب · واحد درصد</th></tr></thead>'
@@ -1282,7 +1553,8 @@ def render_melted_gold_forecast_center(
     research_ok = _research_valid(research)
     bubble = _mapping(bubble_research)
     has_bubble = bool(_mapping(bubble.get("horizons")))
-    if not intel_ok and not research_ok and not has_bubble:
+    observed_bubble = _render_observed_bubble(_mapping(intel).get("observed_bubble"))
+    if not intel_ok and not research_ok and not has_bubble and not observed_bubble:
         return ""
     charts = (
         charts_path
@@ -1295,6 +1567,8 @@ def render_melted_gold_forecast_center(
     ]
     intel_map = _mapping(intel) if intel_ok else None
     parts.append(_render_header(intel_map, research_ok, charts, has_bubble=has_bubble))
+    if observed_bubble:
+        parts.append(observed_bubble)
     if has_bubble:
         parts.append(_render_bubble_study(bubble))
     if intel_ok:
@@ -1303,7 +1577,7 @@ def render_melted_gold_forecast_center(
         reference = _reference_price(fair)
         channel = _num(fair.get("channel_price_toman"))
         base = _base_moment(intel_map)
-        parts.append(_render_now_section(fair))
+        parts.append(_render_now_section(fair, observed_reference=bool(observed_bubble)))
         parts.append(
             _render_forecast_section(
                 intel_map,

@@ -793,6 +793,23 @@ class InputContractTests(ResearchTestCase):
         with self.assertRaises(ResearchInputError):
             load_quote_records(path)
 
+    def test_market_replay_excludes_records_marked_as_trades(self) -> None:
+        offers = self.tempdir / "offers.jsonl"
+        quotes = self.tempdir / "quotes.jsonl"
+        offer = _market_offer(record_type="OFFER")
+        quote = _external_quote(record_type="OFFER", series="HERAT_TOMORROW", price=120_000)
+        _write_jsonl(offers, [offer])
+        _write_jsonl(quotes, [quote])
+        replay = load_market_replay(offers, quotes)
+        self.assertEqual(len(replay.offers), 1)
+        self.assertEqual(len(replay.external_quotes), 1)
+        for path, record in ((offers, offer), (quotes, quote)):
+            with self.subTest(path=path.name):
+                _write_jsonl(path, [{**record, "record_type": "TRADE"}])
+                with self.assertRaisesRegex(ResearchInputError, "record_type unsupported"):
+                    load_market_replay(offers, quotes)
+                _write_jsonl(path, [record])
+
     def test_news_contract_rejects_time_and_revision_errors(self) -> None:
         path = self.tempdir / "news_time.jsonl"
         _write_jsonl(

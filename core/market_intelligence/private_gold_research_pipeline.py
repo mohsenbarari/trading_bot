@@ -174,6 +174,7 @@ def run_research(
         "target": {
             "instrument": "PRIVATE_MELTED_GOLD",
             "price_unit": "TOMAN_PER_MESGHAL_750",
+            "market_inputs": ["offers", "quotes"],
             "anchor": "causal median of eligible PAPER_NORMAL TOMORROW offers",
             "horizons": [
                 {
@@ -362,11 +363,15 @@ def _atomic_text_output(path: Path) -> Iterator[TextIO]:
         temporary.unlink(missing_ok=True)
 
 
-def write_json(payload: Mapping[str, Any], path: Path) -> Path:
+def write_json(payload: Mapping[str, Any], path: Path, *, compact: bool = False) -> Path:
     """Write strict JSON and publish the completed file atomically."""
 
     with _atomic_text_output(path) as handle:
-        json.dump(jsonable(dict(payload)), handle, indent=2, sort_keys=True, allow_nan=False)
+        json.dump(
+            jsonable(dict(payload)), handle, indent=None if compact else 2,
+            separators=(",", ":") if compact else None, ensure_ascii=not compact,
+            sort_keys=True, allow_nan=False,
+        )
         handle.write("\n")
     return path
 

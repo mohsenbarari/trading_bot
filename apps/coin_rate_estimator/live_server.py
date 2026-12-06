@@ -1241,7 +1241,10 @@ def _load_private_gold_intelligence_sidecar(
             return None
         if document.get("schema_version") != _PRIVATE_GOLD_INTELLIGENCE_SCHEMA:
             return None
-        if str(document.get("status") or "").upper() not in {"OK", "STALE"}:
+        status = str(document.get("status") or "").upper()
+        if status not in {"OK", "STALE"} and not (
+            status == "NO_DATA" and isinstance(document.get("observed_bubble"), dict)
+        ):
             return None
         generated = datetime.fromisoformat(
             str(document.get("generated_at_utc") or "").replace("Z", "+00:00")

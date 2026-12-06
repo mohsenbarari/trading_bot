@@ -1637,6 +1637,7 @@ class DashboardChartsTabRenderingTests(_ChartsDashboardCase):
             "target": {
                 "instrument": "PRIVATE_MELTED_GOLD",
                 "price_unit": "TOMAN_PER_MESGHAL_750",
+                "market_inputs": ["offers", "quotes"],
             },
             "provenance": {
                 "synthetic_controlled_data": False,
@@ -1672,6 +1673,11 @@ class DashboardChartsTabRenderingTests(_ChartsDashboardCase):
         page = handler.wfile.getvalue().decode("utf-8")
         self.assertNotIn('id="private-gold-research"', page)
         self.assertIn("پیش‌بینی قیمت آب‌شده · کاغذ فردا", page)
+
+        document["provenance"]["synthetic_controlled_data"] = False
+        del document["target"]["market_inputs"]
+        report_path.write_text(json.dumps(document), encoding="utf-8")
+        self.assertIsNone(self.live_server.load_research_display(report_path))
 
     def test_unprefixed_tab_links_redirect_to_the_private_prefix(self) -> None:
         for short, full in (

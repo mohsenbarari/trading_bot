@@ -199,6 +199,7 @@ def test_invalid_news_input_leaves_the_market_artifact_and_report_identical(tmp_
     assert main([*common, "--output-dir", str(rejected), "--news", str(malformed)]) == 0
     checked = json.loads((rejected / REPORT_FILENAME).read_text())
     untreated = json.loads((ordinary / REPORT_FILENAME).read_text())
+    assert untreated["target"]["market_inputs"] == ["offers", "quotes"]
     assert checked["lanes"]["market"] == untreated["lanes"]["market"]
     assert checked["provenance"]["news"]["status"] == "NEWS_INPUT_REJECTED"
     artifact_name = "private-gold-research-artifact-v1.json"
