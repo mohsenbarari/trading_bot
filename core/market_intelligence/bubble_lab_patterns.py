@@ -1506,6 +1506,228 @@ def fold_pattern_features(
     return matrix.astype(np.float32)
 
 
+def serialize_pattern_specs(
+    patterns: Sequence[MinedPattern],
+    selected_ids: set[str],
+) -> list[dict[str, Any]]:
+    """Export topologically ordered frozen pattern rules + parents for replay."""
+
+    by_id: dict[str, MinedPattern] = {}
+    for pattern in patterns:
+        by_id.setdefault(pattern.pattern_id, pattern)
+    needed: dict[str, bool] = {pid: True for pid in selected_ids if pid in by_id}
+    queue = list(needed.keys())
+    while queue:
+        pid = queue.pop(0)
+        parent_entries = by_id[pid].rule.get("parents", [])
+        for parent in parent_entries:
+            parent_id = str(parent.get("pattern_id", ""))
+            if parent_id and parent_id in by_id and parent_id not in needed:
+                needed[parent_id] = False
+                queue.append(parent_id)
+
+    def _order_key(pid: str) -> tuple[int, str]:
+        lvl = by_id[pid].level
+        return (1 if lvl == "COMPOSITE" else 0, pid)
+
+    specs: list[dict[str, Any]] = []
+    for pid in sorted(needed, key=_order_key):
+        pattern = by_id[pid]
+        specs.append(
+            {
+                "pattern_id": pattern.pattern_id,
+                "level": pattern.level,
+                "family": pattern.family,
+                "name": pattern.name,
+                "horizon": pattern.horizon,
+                "rule": dict(pattern.rule),
+                "regime_filter": pattern.regime_filter,
+                "description_fa": pattern.description_fa,
+                "shrunk_lift_bps": float(pattern.shrunk_lift_bps),
+                "selected": bool(needed[pid]),
+            }
+        )
+    return specs
+
+
+def evaluate_frozen_patterns(
+    dataset: LabBarDataset,
+    tape: EventTape,
+    frozen_specs: Sequence[dict[str, Any]],
+) -> tuple[np.ndarray, list[str]]:
+    """Replay frozen pattern rules on ``(dataset, tape)`` with exact training parity."""
+
+    n = dataset.n_bars
+    if not frozen_specs or n == 0:
+        return np.zeros((n, 7), dtype=np.float32), []
+
+    needs_aggregates = any(
+        spec.get("rule", {}).get("kind") == "event_surge" for spec in frozen_specs
+    )
+    needs_streams = any(
+        spec.get("rule", {}).get("kind") in ("gapped_pair", "gapped_triple")
+        for spec in frozen_specs
+    )
+    needs_motif = any(
+        spec.get("rule", {}).get("kind") == "matrix_profile_motif"
+        for spec in frozen_specs
+    )
+    aggregates = bar_event_aggregates(tape, dataset) if needs_aggregates else None
+    streams = (
+        build_token_streams(tape, dataset, np.arange(n, dtype=np.int64))
+        if needs_streams
+        else None
+    )
+    token_index = {token: idx for idx, token in enumerate(MICRO_TOKEN_DEFS)}
+    motif_channels: np.ndarray | None = None
+    if needs_motif:
+        bubble_raw = dataset.bubble_bps.astype(np.float64)
+        delta_bubble = np.zeros_like(bubble_raw)
+        if n > 1:
+            delta_bubble[1:] = np.diff(bubble_raw)
+        motif_channels = np.vstack(
+            [
+                delta_bubble,
+                dataset.column("union_to_parity_bps").astype(np.float64),
+                dataset.column("intrabar_ofi_qty_15m").astype(np.float64),
+            ]
+        )
+
+    bar_epochs = dataset.bar_end_epoch
+    bubble = dataset.bubble_bps.astype(np.float64)
+    weekend = dataset.crosses_xau_weekend.astype(bool)
+    regimes: dict[str, np.ndarray] = {
+        "bubble_lt_-25": bubble < -25.0,
+        "bubble_gt_+25": bubble > 25.0,
+        "xau_weekend_closed": weekend,
+    }
+    masks: dict[str, np.ndarray] = {}
+    selected_patterns: list[MinedPattern] = []
+    triggered_last: list[str] = []
+
+    ordered = sorted(
+        frozen_specs,
+        key=lambda item: (1 if item.get("level") == "COMPOSITE" else 0),
+    )
+    for spec in ordered:
+        pid = str(spec["pattern_id"])
+        rule = spec.get("rule", {})
+        kind = str(rule.get("kind", ""))
+        mask = np.zeros(n, dtype=bool)
+        if kind == "feature_threshold":
+            values = dataset.column(str(rule["feature"])).astype(np.float64)
+            threshold = float(rule["threshold"])
+            if rule.get("op") == ">=":
+                mask = values >= threshold
+            else:
+                mask = values <= threshold
+        elif kind == "event_surge" and aggregates is not None:
+            event_name = str(rule["event"])
+            if event_name in aggregates.flags:
+                mask = aggregates.flags[event_name] >= float(rule["threshold"])
+        elif kind == "gapped_pair" and streams is not None:
+            first_code = token_index.get(str(rule["first"]), -1)
+            second_code = token_index.get(str(rule["second"]), -1)
+            if first_code >= 0 and second_code >= 0:
+                matched = _pair_match(
+                    streams.occurred[first_code],
+                    streams.occurred[second_code],
+                    float(rule["min_gap_s"]),
+                    float(rule["max_gap_s"]),
+                )
+                if np.any(matched):
+                    mask = _mask_from_bars(n, streams.inform[second_code][matched])
+        elif kind == "gapped_triple" and streams is not None:
+            c1 = token_index.get(str(rule["first"]), -1)
+            c2 = token_index.get(str(rule["second"]), -1)
+            c3 = token_index.get(str(rule["third"]), -1)
+            if c1 >= 0 and c2 >= 0 and c3 >= 0:
+                m12 = _pair_match(
+                    streams.occurred[c1],
+                    streams.occurred[c2],
+                    float(rule["min_gap_s"]),
+                    float(rule["max_gap_s"]),
+                )
+                if np.any(m12):
+                    gap2 = rule.get("second_gap_s", [301, 1_800])
+                    m23 = _pair_match(
+                        streams.occurred[c2][m12],
+                        streams.occurred[c3],
+                        float(gap2[0]),
+                        float(gap2[1]),
+                    )
+                    if np.any(m23):
+                        mask = _mask_from_bars(n, streams.inform[c3][m23])
+        elif kind == "matrix_profile_motif" and motif_channels is not None:
+            centroid = np.asarray(rule.get("centroid", []), dtype=np.float64)
+            m_win = int(rule.get("window", 12))
+            radius = float(rule.get("radius", 0.0))
+            if centroid.ndim == 2 and centroid.shape[1] == m_win and n >= m_win:
+                distances = _window_distances(motif_channels, centroid)
+                if distances.size:
+                    active = np.flatnonzero(distances <= radius)
+                    if active.size:
+                        mask[np.minimum(active + m_win - 1, n - 1)] = True
+        elif kind == "and":
+            parents = rule.get("parents", [])
+            if len(parents) == 2:
+                p1 = masks.get(str(parents[0].get("pattern_id", "")))
+                p2 = masks.get(str(parents[1].get("pattern_id", "")))
+                if p1 is not None and p2 is not None:
+                    mask = p1 & p2
+        elif kind == "followed_by":
+            parents = rule.get("parents", [])
+            if len(parents) == 2:
+                p1 = masks.get(str(parents[0].get("pattern_id", "")))
+                p2 = masks.get(str(parents[1].get("pattern_id", "")))
+                if p1 is not None and p2 is not None:
+                    lagged = lagged_activation(
+                        p1,
+                        bar_epochs,
+                        int(rule.get("min_gap_s", 300)),
+                        int(rule.get("max_gap_s", 1_800)),
+                    )
+                    mask = lagged & p2
+        elif kind == "without":
+            parents = rule.get("parents", [])
+            if len(parents) == 2:
+                p1 = masks.get(str(parents[0].get("pattern_id", "")))
+                p2 = masks.get(str(parents[1].get("pattern_id", "")))
+                if p1 is not None and p2 is not None:
+                    mask = p1 & ~p2
+        elif kind == "regime_conditioned":
+            parents = rule.get("parents", [])
+            reg_name = str(rule.get("regime", ""))
+            reg_mask = regimes.get(reg_name)
+            if parents and reg_mask is not None:
+                p1 = masks.get(str(parents[0].get("pattern_id", "")))
+                if p1 is not None:
+                    mask = p1 & reg_mask
+        masks[pid] = mask
+        if bool(spec.get("selected", False)):
+            lift = float(spec.get("shrunk_lift_bps", 0.0))
+            if lift != 0.0:
+                selected_patterns.append(
+                    MinedPattern(
+                        pattern_id=pid,
+                        level=str(spec.get("level", "ATOMIC")),
+                        family=str(spec.get("family", "atomic")),
+                        name=str(spec.get("name", pid)),
+                        horizon=str(spec.get("horizon", "")),
+                        mask=mask,
+                        rule=dict(rule),
+                        regime_filter=str(spec.get("regime_filter", "")),
+                        description_fa=str(spec.get("description_fa", "")),
+                        shrunk_lift_bps=lift,
+                    )
+                )
+            if n > 0 and bool(mask[-1]):
+                triggered_last.append(pid)
+
+    matrix = fold_pattern_features(dataset, selected_patterns)
+    return matrix, triggered_last
+
+
 def _pooled_lifecycle(
     p_value: float,
     q_value: float,
