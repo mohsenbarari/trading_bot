@@ -7309,14 +7309,15 @@ HERAT_GOLD_CHARTS_CSS = """/* Stage 9 - Pro HTML5 canvas chart studio, no extern
 .charts-prefs-drawer {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-  gap: 10px;
+  align-items: start;
+  gap: 10px 14px;
   padding: 12px;
   border-radius: 16px;
   background: rgba(15, 23, 42, 0.92);
   border: 1px solid rgba(251, 191, 36, 0.32);
   min-width: 0;
 }
-.charts-prefs-group { display: grid; gap: 6px; min-width: 0; }
+.charts-prefs-group { display: grid; gap: 6px; align-content: start; justify-items: start; min-width: 0; }
 .chart-pref-pill {
   cursor: pointer;
   font: inherit;
@@ -8495,8 +8496,10 @@ HERAT_GOLD_CHARTS_JS = r"""/* Stage 9 - dependency-free HTML5 canvas chart studi
       var label = timeLabel(bar, spanSeconds);
       if (!label) continue;
       ctx.fillStyle = colors.axis;
+      ctx.textAlign = index === view.start ? "left" : "center";
       ctx.fillText(label, position, geo.y1 + 8);
     }
+    ctx.textAlign = "center";
   }
 
   function heikinBars(bars) {
@@ -9026,7 +9029,8 @@ HERAT_GOLD_CHARTS_JS = r"""/* Stage 9 - dependency-free HTML5 canvas chart studi
       hasOverlay: hasOverlay,
       overlayDetached: overlayDetached,
       overlayLow: range.overlayLow,
-      overlayHigh: range.overlayHigh
+      overlayHigh: range.overlayHigh,
+      lastOverlayValue: range.lastOverlayValue
     };
   }
 
