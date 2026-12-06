@@ -7585,12 +7585,13 @@ HERAT_GOLD_CHARTS_CSS = """/* Stage 9 - Pro HTML5 canvas chart studio, no extern
   z-index: 4;
   display: flex;
   flex-wrap: wrap;
-  gap: 2px 8px;
+  gap: 1px 6px;
   min-height: 0;
-  padding: 2px 7px;
+  padding: 1px 6px;
   border-radius: 6px;
   background: rgba(7, 15, 31, 0.72);
-  font-size: 10.5px;
+  font-size: 10px;
+  line-height: 1.35;
   color: var(--text-sub);
 }
 .chart-hud-item b { color: var(--accent-cyan); font-weight: 700; margin-inline-end: 4px; }
@@ -9451,15 +9452,15 @@ HERAT_GOLD_CHARTS_JS = r"""/* Stage 9 - dependency-free HTML5 canvas chart studi
         ctx.fillStyle = colors.panel;
         ctx.strokeStyle = "rgba(148, 163, 184, 0.25)";
         ctx.lineWidth = 1;
-        // ``geo.y0 + 24`` keeps this canvas badge clear of the floating HTML
-        // ``#chart-hud-{kind}`` bar pinned at ``top: 4px`` of the canvas wrap.
-        roundRect(ctx, geo.x0 + 4, geo.y0 + 24, badgeW, 18, 5);
+        // ``geo.y0 + 34`` keeps this canvas badge clear even when the hovered
+        // HTML ``#chart-hud-{kind}`` bar wraps onto a second line.
+        roundRect(ctx, geo.x0 + 4, geo.y0 + 34, badgeW, 18, 5);
         ctx.fill();
         ctx.stroke();
         ctx.fillStyle = OVERLAY_COLORS[model.kind] || colors.gold;
         ctx.textAlign = "left";
         ctx.textBaseline = "middle";
-        ctx.fillText(badgeLabel, geo.x0 + 11, geo.y0 + 33);
+        ctx.fillText(badgeLabel, geo.x0 + 11, geo.y0 + 43);
         ctx.restore();
       }
     }
@@ -9470,8 +9471,8 @@ HERAT_GOLD_CHARTS_JS = r"""/* Stage 9 - dependency-free HTML5 canvas chart studi
         formatNumber(histStats.count, 0) + ")";
       var histTop =
         range.hasOverlay && range.lastOverlayValue !== null
-          ? geo.y0 + 46
-          : geo.y0 + 24;
+          ? geo.y0 + 56
+          : geo.y0 + 34;
       ctx.save();
       ctx.font = "10px system-ui, sans-serif";
       var histWidth = Math.min(geo.plotW - 12, ctx.measureText(histLabel).width + 14);
