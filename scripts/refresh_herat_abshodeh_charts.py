@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import time
@@ -47,6 +48,7 @@ from core.market_intelligence.herat_gold_chart_engine import (  # noqa: E402
     map_melted_gold_series,
     read_market_store_ticks,
     read_watermark,
+    rebuild_rollup_bars,
     seed_despiker_from_store,
     utc_datetime,
 )
@@ -400,6 +402,32 @@ def ingest_cursor(
     return totals
 
 
+def maintain_rollups(
+    writer: ChartStoreWriter, result: dict[str, Any], *, rebuild_rollups: bool = False
+) -> dict[str, Any]:
+    """Ensure ``rollup_bars`` is present and current; record what was rebuilt."""
+
+    connection = writer.connection
+    needs_build = bool(rebuild_rollups)
+    if not needs_build:
+        try:
+            rollup_rows = connection.execute(
+                "SELECT COUNT(*) FROM rollup_bars"
+            ).fetchone()[0]
+        except sqlite3.Error:
+            rollup_rows = None
+        minute_rows = connection.execute(
+            "SELECT COUNT(*) FROM minute_bars"
+        ).fetchone()[0]
+        if not rollup_rows and int(minute_rows or 0) > 0:
+            needs_build = True
+    if needs_build:
+        counts = rebuild_rollup_bars(connection)
+        connection.commit()
+        result["rollup_bars_rebuilt"] = counts
+    return result
+
+
 def refresh_from_postgres(
     connection: Any,
     writer: ChartStoreWriter,
@@ -407,6 +435,7 @@ def refresh_from_postgres(
     overlap_seconds: int = OVERLAP_SECONDS,
     batch_size: int = 100_000,
     now: datetime | None = None,
+    rebuild_rollups: bool = False,
 ) -> dict[str, Any]:
     """Extend the candle store from the three watermarked archive streams."""
 
@@ -473,7 +502,7 @@ def refresh_from_postgres(
     totals["mode"] = "postgres"
     totals["sources"] = sources
     totals["despiker_seeded"] = seeded
-    return totals
+    return maintain_rollups(writer, totals, rebuild_rollups=rebuild_rollups)
 
 
 def refresh_from_market_store(
@@ -485,6 +514,7 @@ def refresh_from_market_store(
     lookback_days: int = DEFAULT_LOOKBACK_DAYS,
     batch_size: int = 100_000,
     now: datetime | None = None,
+    rebuild_rollups: bool = False,
 ) -> dict[str, Any]:
     """Rebuild the same bars from the hot store (offline Postgres fallback)."""
 
@@ -528,7 +558,7 @@ def refresh_from_market_store(
     totals["live_tail"] = diagnostics
     totals["despiker_seeded"] = seeded
     totals["since_epoch"] = since
-    return totals
+    return maintain_rollups(writer, totals, rebuild_rollups=rebuild_rollups)
 
 
 def summarize(
@@ -597,6 +627,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="print nothing on success",
     )
+    parser.add_argument(
+        "--rebuild-rollups",
+        action="store_true",
+        help="rebuild the pre-aggregated rollup_bars table from minute_bars",
+    )
     return parser
 
 
@@ -607,6 +642,7 @@ def run(
     market_store_only: bool = False,
     lookback_days: int = DEFAULT_LOOKBACK_DAYS,
     now: datetime | None = None,
+    rebuild_rollups: bool = False,
 ) -> dict[str, Any]:
     """Run one full refresh and return the aggregated result."""
 
@@ -618,6 +654,7 @@ def run(
                 market_store_path=market_store_db,
                 lookback_days=lookback_days,
                 now=now,
+                rebuild_rollups=rebuild_rollups,
             )
         try:
             connection = connect_market_archive()
@@ -627,6 +664,7 @@ def run(
                 market_store_path=market_store_db,
                 lookback_days=lookback_days,
                 now=now,
+                rebuild_rollups=rebuild_rollups,
             )
             result["status"] = "FALLBACK"
             result["fallback_reason"] = type(exc).__name__
@@ -636,7 +674,9 @@ def run(
         except Exception:  # pragma: no cover - mocks do not implement sessions
             pass
         try:
-            result = refresh_from_postgres(connection, writer, now=now)
+            result = refresh_from_postgres(
+                connection, writer, now=now, rebuild_rollups=rebuild_rollups
+            )
         finally:
             try:
                 connection.rollback()
@@ -660,6 +700,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         market_store_db=args.market_store_db,
         market_store_only=bool(args.market_store_only),
         lookback_days=int(args.lookback_days),
+        rebuild_rollups=bool(getattr(args, "rebuild_rollups", False)),
     )
     summary = summarize(
         result,

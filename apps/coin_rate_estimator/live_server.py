@@ -138,6 +138,7 @@ from core.market_intelligence.herat_gold_chart_engine import (  # noqa: E402
     USDT_IRT as CHART_HERAT_DEFAULT_OVERLAY,
     XAUUSD as CHART_COMPARE_OUNCE_SERIES,
     iso_utc as chart_iso_utc,
+    query_chart_bundle as query_herat_gold_chart_bundle,
     query_chart_data as query_herat_gold_chart_data,
 )
 from core.market_intelligence.macro_event_intelligence import (  # noqa: E402
@@ -4882,21 +4883,31 @@ CHART_TIMEFRAME_PILLS_FA: tuple[tuple[str, str], ...] = (
     ("1d", "روزانه شمسی"),
 )
 CHART_RANGE_PILLS_FA: tuple[tuple[str, str], ...] = (
+    ("6h", "۶ ساعت"),
     ("1d", "۲۴ ساعت"),
     ("3d", "۳ روز"),
     ("7d", "۱ هفته"),
     ("30d", "۱ ماه"),
-    ("all", "کل آرشیو ۱۰۶ روزه"),
+    ("90d", "۳ ماه"),
+    ("all", "کل تاریخچه"),
 )
 CHART_STYLE_PILLS_FA: tuple[tuple[str, str], ...] = (
     ("candle", "کندل‌استیک"),
+    ("hollow", "کندل توخالی"),
+    ("heikin", "هیکین‌آشی"),
     ("area", "خطی / ناحیه‌ای"),
     ("ohlc", "میله‌ای OHLC"),
 )
 CHART_INDICATOR_PILLS_FA: tuple[tuple[str, str, bool], ...] = (
-    ("ema", "EMA 20 / 50", True),
-    ("bb", "باند بولینگر ۲۰", False),
-    ("overlay", "نرخ برابری اونس×هرات / تتر + پیش‌بینی مدل", True),
+    ("ema", "EMA 20/50", True),
+    ("ema200", "EMA 200", False),
+    ("vwap", "VWAP", False),
+    ("bb", "بولینگر ۲۰", False),
+    ("rsi", "RSI 14", False),
+    ("macd", "MACD", False),
+    ("volume", "حجم", True),
+    ("overlay", "هم‌پوشانی", True),
+    ("forecast", "پیش‌بینی مدل", True),
 )
 
 CHART_DEFAULT_TIMEFRAME = "5m"
@@ -5025,6 +5036,86 @@ def normalize_chart_query_params(params: object = None) -> dict[str, str]:
     }
 
 
+CHARTS_DATA_CACHE_MAX_ENTRIES = 64
+CHARTS_DATA_CACHE_TTL_SECONDS = 8.0
+_CHARTS_DATA_CACHE: dict[tuple[Any, ...], tuple[float, dict[str, Any]]] = {}
+_CHARTS_DATA_CACHE_LOCK = threading.Lock()
+
+
+def _charts_file_signature(path: Path | str | None) -> tuple[int, int]:
+    """``(mtime_ns, size)`` — changes whenever the store is rewritten.
+
+    A zero-byte ``-wal`` (SQLite creates one when a WAL store is opened
+    read-only) carries no data and is reported as ``(0, 0)`` so that merely
+    *reading* the store can never invalidate a fresh cache entry.
+    """
+
+    if path is None:
+        return (0, 0)
+    try:
+        info = Path(path).stat()
+    except OSError:
+        return (0, 0)
+    size = int(info.st_size)
+    if size <= 0:
+        return (0, 0)
+    return (int(info.st_mtime_ns), size)
+
+
+def _charts_data_cache_key(
+    normalized: dict[str, str],
+    chart_db_path: Path | str | None,
+    market_store_path: Path | str | None,
+    gold_intel: object,
+) -> tuple[Any, ...]:
+    chart_text = str(chart_db_path or "")
+    market_text = str(market_store_path or "")
+    generated_at = None
+    status = None
+    if isinstance(gold_intel, dict):
+        generated_at = gold_intel.get("generated_at_utc")
+        status = gold_intel.get("status")
+    return (
+        tuple(sorted(normalized.items())),
+        chart_text,
+        _charts_file_signature(chart_db_path),
+        _charts_file_signature(f"{chart_text}-wal" if chart_text else None),
+        market_text,
+        _charts_file_signature(market_store_path),
+        _charts_file_signature(f"{market_text}-wal" if market_text else None),
+        int(time.time() // 5),
+        None if generated_at is None else str(generated_at),
+        None if status is None else str(status),
+    )
+
+
+def _charts_data_cache_lookup(key: tuple[Any, ...]) -> dict[str, Any] | None:
+    moment = time.monotonic()
+    with _CHARTS_DATA_CACHE_LOCK:
+        entry = _CHARTS_DATA_CACHE.get(key)
+        if entry is None:
+            return None
+        stored_at, payload = entry
+        if moment - stored_at > CHARTS_DATA_CACHE_TTL_SECONDS:
+            _CHARTS_DATA_CACHE.pop(key, None)
+            return None
+        return payload
+
+
+def _charts_data_cache_store(key: tuple[Any, ...], payload: dict[str, Any]) -> None:
+    with _CHARTS_DATA_CACHE_LOCK:
+        _CHARTS_DATA_CACHE[key] = (time.monotonic(), payload)
+        while len(_CHARTS_DATA_CACHE) > CHARTS_DATA_CACHE_MAX_ENTRIES:
+            _CHARTS_DATA_CACHE.pop(next(iter(_CHARTS_DATA_CACHE)))
+
+
+def clear_charts_data_cache() -> None:
+    """Drop every cached chart payload (tests and manual refreshes)."""
+
+    with _CHARTS_DATA_CACHE_LOCK:
+        _CHARTS_DATA_CACHE.clear()
+
+
 def build_charts_data_document(
     options: object,
     *,
@@ -5032,47 +5123,56 @@ def build_charts_data_document(
     chart_db_path: Path | str | None = None,
     market_store_path: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Query the chart engine for every series the Chart Studio plots."""
+    """Query the chart engine for every series the Chart Studio plots.
+
+    One bundled engine call shares a single read-only chart-store connection and
+    a single hot-store connection across the melted-gold, Herat and ounce
+    documents, and the payload is memoized for a few seconds so a rapid pill
+    click never pays for the same SQLite scan twice.
+    """
 
     normalized = normalize_chart_query_params(options)
-    common: dict[str, Any] = {
-        "timeframe": normalized["tf"],
-        "range_code": normalized["range"],
-        "chart_db_path": (
-            DEFAULT_HERAT_GOLD_CHART_DB if chart_db_path is None else chart_db_path
-        ),
-        "market_store_path": (
-            DEFAULT_PRIVATE_MARKET_STORE_DB
-            if market_store_path is None
-            else market_store_path
-        ),
-        "gold_intel": gold_intel,
-    }
-    abshodeh = query_herat_gold_chart_data(
-        series_code=normalized["abshodeh_series"],
-        overlay_code=normalized["abshodeh_overlay"],
-        **common,
+    resolved_chart_db = (
+        DEFAULT_HERAT_GOLD_CHART_DB if chart_db_path is None else chart_db_path
     )
-    herat = query_herat_gold_chart_data(
-        series_code=normalized["herat_series"],
-        overlay_code=normalized["herat_overlay"],
-        **common,
+    resolved_market_store = (
+        DEFAULT_PRIVATE_MARKET_STORE_DB
+        if market_store_path is None
+        else market_store_path
     )
+    cache_key = _charts_data_cache_key(
+        normalized, resolved_chart_db, resolved_market_store, gold_intel
+    )
+    cached = _charts_data_cache_lookup(cache_key)
+    if cached is not None:
+        return dict(cached)
+    requested: list[tuple[str, str, str | None]] = [
+        ("abshodeh", normalized["abshodeh_series"], normalized["abshodeh_overlay"]),
+        ("herat", normalized["herat_series"], normalized["herat_overlay"]),
+    ]
+    if normalized["mode"] == "compare":
+        requested.append(("xauusd", CHART_COMPARE_OUNCE_SERIES, CHART_OVERLAY_NONE))
+    documents = query_herat_gold_chart_bundle(
+        requested,
+        timeframe=normalized["tf"],
+        range_code=normalized["range"],
+        chart_db_path=resolved_chart_db,
+        market_store_path=resolved_market_store,
+        gold_intel=gold_intel,
+    )
+    abshodeh = documents["abshodeh"]
     document: dict[str, Any] = {
         "schema_version": "herat-gold-charts-studio/v1",
         "engine_version": abshodeh.get("schema_version"),
         "generated_at_utc": chart_iso_utc(datetime.now(timezone.utc)),
         "options": normalized,
         "abshodeh": abshodeh,
-        "herat": herat,
+        "herat": documents["herat"],
         "forecast_points": abshodeh.get("forecast_points") or [],
     }
-    if normalized["mode"] == "compare":
-        document["xauusd"] = query_herat_gold_chart_data(
-            series_code=CHART_COMPARE_OUNCE_SERIES,
-            overlay_code=CHART_OVERLAY_NONE,
-            **common,
-        )
+    if "xauusd" in documents:
+        document["xauusd"] = documents["xauusd"]
+    _charts_data_cache_store(cache_key, document)
     return document
 
 
@@ -5105,6 +5205,27 @@ def _chart_series_options_fa(codes: tuple[str, ...], default: str) -> str:
     return "".join(options)
 
 
+CHART_CARD_OVERLAY_OPTIONS_FA: tuple[tuple[str, str], ...] = (
+    ("NONE", "بدون هم‌پوشانی"),
+    ("PARITY_ABSHODEH", "برابری اونس×هرات"),
+    ("USDT_IRT", "تتر والکس"),
+    ("XAUUSD", "اونس جهانی"),
+    ("HERAT_PAPER_TOMORROW", "دلار هرات فردایی"),
+    ("ABSHODEH_PAPER_TOMORROW", "آبشده کاغذی فردا"),
+)
+
+
+def _chart_overlay_options_fa(default: str) -> str:
+    options: list[str] = []
+    for code, text_fa in CHART_CARD_OVERLAY_OPTIONS_FA:
+        selected = " selected" if code == default else ""
+        options.append(
+            f"<option value=\"{html.escape(code)}\"{selected}>"
+            f"{html.escape(text_fa)}</option>"
+        )
+    return "".join(options)
+
+
 def _chart_card_html(
     *,
     kind: str,
@@ -5114,38 +5235,160 @@ def _chart_card_html(
     select_options: str,
     canvas_height: int,
     hidden: bool = False,
+    overlay_default: str = "NONE",
 ) -> str:
     hidden_attr = " hidden" if hidden else ""
+    escaped_kind = html.escape(kind)
     return f"""
-        <article id="chart-card-{html.escape(kind)}" class="chart-card"{hidden_attr}>
+        <article id="chart-card-{escaped_kind}" class="chart-card"{hidden_attr}>
           <header class="chart-card-head">
             <div class="chart-card-title">
               <span class="chart-card-kicker">{html.escape(kicker_fa)}</span>
               <h3>{html.escape(title_fa)}</h3>
             </div>
-            <label class="chart-select-wrap" for="chart-select-{html.escape(kind)}">
-              <span>{html.escape(select_label_fa)}</span>
-              <select id="chart-select-{html.escape(kind)}" data-chart-series="{html.escape(kind)}">
-                {select_options}
-              </select>
-            </label>
+            <span class="chart-span-badge" id="chart-span-{escaped_kind}"></span>
+            <div class="chart-card-controls">
+              <label class="chart-select-wrap" for="chart-select-{escaped_kind}">
+                <span>{html.escape(select_label_fa)}</span>
+                <select id="chart-select-{escaped_kind}" data-chart-series="{escaped_kind}">
+                  {select_options}
+                </select>
+              </label>
+              <label class="chart-select-wrap" for="chart-overlay-{escaped_kind}">
+                <span>هم‌پوشانی</span>
+                <select id="chart-overlay-{escaped_kind}" data-chart-overlay="{escaped_kind}">
+                  {_chart_overlay_options_fa(overlay_default)}
+                </select>
+              </label>
+            </div>
           </header>
-          <div class="chart-kpi" id="chart-kpi-{html.escape(kind)}">
+          <div class="chart-card-actions">
+            <button type="button" class="chart-action" data-chart-clear-hlines="{escaped_kind}">پاک‌سازی خطوط</button>
+            <button type="button" class="chart-action" data-chart-png="{escaped_kind}">خروجی PNG</button>
+            <button type="button" class="chart-action" data-chart-fullscreen="{escaped_kind}">تمام‌صفحه</button>
+          </div>
+          <div class="chart-kpi" id="chart-kpi-{escaped_kind}">
             <span class="chart-kpi-item"><b>آخرین نرخ</b><em>{html.escape(NO_DATA_TOKEN)}</em></span>
             <span class="chart-kpi-item"><b>تغییر بازه</b><em>{html.escape(NO_DATA_TOKEN)}</em></span>
             <span class="chart-kpi-item"><b>سقف</b><em>{html.escape(NO_DATA_TOKEN)}</em></span>
             <span class="chart-kpi-item"><b>کف</b><em>{html.escape(NO_DATA_TOKEN)}</em></span>
             <span class="chart-kpi-item"><b>حجم آفر</b><em>{html.escape(NO_DATA_TOKEN)}</em></span>
           </div>
-          <div class="chart-hud" id="chart-hud-{html.escape(kind)}">
+          <div class="chart-hud" id="chart-hud-{escaped_kind}">
             <span class="chart-hud-empty">برای دیدن OHLCV، نشانگر را روی کندل حرکت دهید</span>
           </div>
           <div class="chart-canvas-wrap">
-            <canvas id="chart-canvas-{html.escape(kind)}" height="{int(canvas_height)}"
+            <canvas id="chart-canvas-{escaped_kind}" height="{int(canvas_height)}"
               role="img" aria-label="CHART_LABEL">مرورگر شما از canvas پشتیبانی نمی‌کند.</canvas>
           </div>
         </article>
     """.replace("CHART_LABEL", html.escape(f"{title_fa} · {CHARTS_STUDIO_LABEL_FA}"))
+
+
+CHART_SCALE_PILLS_FA: tuple[tuple[str, str], ...] = (
+    ("linear", "خطی"),
+    ("log", "لگاریتمی"),
+)
+CHART_TOOL_PILLS_FA: tuple[tuple[str, str], ...] = (
+    ("pan", "جابه‌جایی"),
+    ("ruler", "خط‌کش ٪"),
+    ("hline", "خط قیمت"),
+)
+CHART_PREF_THEMES_FA: tuple[tuple[str, str], ...] = (
+    ("classic", "کلاسیک تیره"),
+    ("gold_cyan", "طلایی-آبی"),
+    ("contrast", "کنتراست بالا"),
+)
+CHART_PREF_HEIGHTS_FA: tuple[tuple[str, str], ...] = (
+    ("420", "استاندارد"),
+    ("540", "بلند"),
+    ("680", "تحلیلی"),
+)
+CHART_PREF_TOGGLES_FA: tuple[tuple[str, str], ...] = (
+    ("grid", "خطوط شبکه"),
+    ("volSplit", "حجم جداگانه"),
+    ("syncCrosshair", "کراس‌هیر هم‌زمان"),
+    ("lastLine", "خط آخرین قیمت"),
+)
+
+
+def _chart_action_button(
+    attribute: str, value: str | None, text_fa: str, *, extra_class: str = ""
+) -> str:
+    if value is None:
+        attr = f' data-{attribute}="1"'
+    else:
+        attr = f' data-{attribute}="{html.escape(value)}"'
+    return (
+        f"<button type='button' class='chart-pill chart-action-pill{extra_class}'"
+        f"{attr} role='button'>{html.escape(text_fa)}</button>"
+    )
+
+
+def _chart_pro_tools_html() -> str:
+    navigation = "".join(
+        [
+            _chart_action_button("chart-zoom", "in", "بزرگ‌نمایی +"),
+            _chart_action_button("chart-zoom", "out", "کوچک‌نمایی −"),
+            _chart_action_button("chart-reset-zoom", None, "نمایش کل بازه"),
+            _chart_action_button("chart-snap-live", None, "پرش به لحظه"),
+            _chart_action_button("chart-pause-live", None, "مکث زنده"),
+            _chart_action_button("chart-refresh-now", None, "بروزرسانی"),
+            _chart_action_button("chart-prefs-toggle", None, "شخصی‌سازی"),
+        ]
+    )
+    return (
+        "<div class='charts-toolbar charts-toolbar-pro' role='toolbar'"
+        " aria-label='ابزارهای حرفه‌ای چارت'>"
+        + _chart_pill_group("chart-scale", "مقیاس محور", CHART_SCALE_PILLS_FA, "linear")
+        + _chart_pill_group("chart-tool", "ابزار نشانگر", CHART_TOOL_PILLS_FA, "pan")
+        + "<div class='charts-toolbar-group'><span class='charts-toolbar-label'>"
+        + "ناوبری و جریان زنده</span><div class='chart-pills' role='group'"
+        + " aria-label='ناوبری و جریان زنده'>"
+        + navigation
+        + "</div></div></div>"
+    )
+
+
+def _chart_prefs_drawer_html() -> str:
+    themes = "".join(
+        f"<button type='button' class='chart-pref-pill"
+        f"{' is-active' if code == 'classic' else ''}' data-chart-pref='theme'"
+        f" data-chart-pref-value='{html.escape(code)}'>{html.escape(text_fa)}</button>"
+        for code, text_fa in CHART_PREF_THEMES_FA
+    )
+    heights = "".join(
+        f"<button type='button' class='chart-pref-pill"
+        f"{' is-active' if code == '420' else ''}' data-chart-pref='height'"
+        f" data-chart-pref-value='{html.escape(code)}'>{html.escape(text_fa)}</button>"
+        for code, text_fa in CHART_PREF_HEIGHTS_FA
+    )
+    toggles = "".join(
+        f"<label class='chart-pref-toggle'><input type='checkbox'"
+        f" data-chart-pref='{html.escape(code)}' checked>"
+        f"<span>{html.escape(text_fa)}</span></label>"
+        for code, text_fa in CHART_PREF_TOGGLES_FA
+    )
+    return f"""
+        <div class="charts-prefs-drawer" id="charts-prefs-drawer" hidden>
+          <div class="charts-prefs-group">
+            <span class="charts-toolbar-label">پالت رنگ</span>
+            <div class="chart-pills" role="group" aria-label="پالت رنگ">{themes}</div>
+          </div>
+          <div class="charts-prefs-group">
+            <span class="charts-toolbar-label">ارتفاع چارت</span>
+            <div class="chart-pills" role="group" aria-label="ارتفاع چارت">{heights}</div>
+          </div>
+          <div class="charts-prefs-group">
+            <span class="charts-toolbar-label">نمایش</span>
+            <div class="chart-prefs-toggles">{toggles}</div>
+          </div>
+          <div class="charts-prefs-group">
+            <button type="button" class="chart-pill chart-action-pill"
+              data-chart-prefs-reset="1">بازنشانی تنظیمات</button>
+          </div>
+        </div>
+    """
 
 
 def render_herat_gold_charts_studio(
@@ -5187,6 +5430,7 @@ def render_herat_gold_charts_studio(
             CHART_ABSHODEH_SERIES_CODES, CHART_ABSHODEH_DEFAULT_SERIES
         ),
         canvas_height=420,
+        overlay_default=CHART_ABSHODEH_DEFAULT_OVERLAY,
     )
     herat_card = _chart_card_html(
         kind="herat",
@@ -5197,6 +5441,7 @@ def render_herat_gold_charts_studio(
             CHART_HERAT_SERIES_CODES, CHART_HERAT_DEFAULT_SERIES
         ),
         canvas_height=420,
+        overlay_default=CHART_HERAT_DEFAULT_OVERLAY,
     )
     compare_card = """
         <article id="chart-card-compare" class="chart-card chart-card-compare" hidden>
@@ -5221,6 +5466,8 @@ def render_herat_gold_charts_studio(
         </article>
     """
     autostart_attr = "1" if autostart else "0"
+    pro_tools = _chart_pro_tools_html()
+    prefs_drawer = _chart_prefs_drawer_html()
     return f"""
       <section class="surface-panel charts-studio-panel" id="charts-studio"
         aria-label="{html.escape(CHARTS_STUDIO_LABEL_FA)}"
@@ -5249,13 +5496,17 @@ def render_herat_gold_charts_studio(
             </div>
           </div>
         </div>
+        {pro_tools}
+        {prefs_drawer}
+        <div class="charts-effective-banner" id="charts-effective-banner"></div>
         <div class="charts-stage">
           {abshodeh_card}
           {herat_card}
           {compare_card}
         </div>
         <p class="charts-foot">
-          چرخ ماوس = بزرگ‌نمایی · کشیدن = جابه‌جایی افقی · نشانگر = کراس‌هیر هم‌زمان دو چارت.
+          چرخ ماوس = بزرگ‌نمایی · کشیدن = جابه‌جایی افقی · Shift+کشیدن = خط‌کش درصدی ·
+          نشانگر = کراس‌هیر هم‌زمان دو چارت.
           دادهٔ نمودار مستقیماً از همان مسیر همین داشبورد خوانده می‌شود
           (<code>{data_path}</code>) و هیچ منبع خارجی بارگذاری نمی‌شود.
         </p>
@@ -7006,9 +7257,8 @@ window.setInterval(refreshShadowView, 15000);
     return document.encode("utf-8")
 
 
-HERAT_GOLD_CHARTS_CSS = """
-/* Stage 5B - interactive HTML5 canvas chart studio (no external assets) */
-.charts-studio-panel { display: grid; gap: 14px; }
+HERAT_GOLD_CHARTS_CSS = """/* Stage 9 - Pro HTML5 canvas chart studio, no external assets */
+.charts-studio-panel { display: grid; gap: 14px; min-width: 0; }
 .charts-studio-head { align-items: flex-start; gap: 12px; }
 .charts-studio-sub {
   margin: 6px 0 0;
@@ -7024,10 +7274,12 @@ HERAT_GOLD_CHARTS_CSS = """
   border-radius: 16px;
   background: rgba(11, 19, 41, 0.72);
   border: 1px solid var(--border-line);
+  min-width: 0;
 }
-.charts-toolbar-group { display: grid; gap: 6px; }
+.charts-toolbar-pro { background: rgba(6, 182, 212, 0.07); border-color: rgba(6, 182, 212, 0.28); }
+.charts-toolbar-group { display: grid; gap: 6px; min-width: 0; }
 .charts-toolbar-label { font-size: 10px; color: var(--text-sub); }
-.chart-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+.chart-pills { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
 .chart-pill {
   cursor: pointer;
   font: inherit;
@@ -7052,9 +7304,67 @@ HERAT_GOLD_CHARTS_CSS = """
   border-color: var(--accent-cyan);
   font-weight: 700;
 }
+.chart-action-pill { border-style: dashed; }
 .chart-reset-zoom { border-style: dashed; }
-.charts-stage { display: grid; gap: 14px; }
-.charts-stage.is-compare { grid-template-columns: 1fr; }
+.charts-prefs-drawer {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px;
+  padding: 12px;
+  border-radius: 16px;
+  background: rgba(15, 23, 42, 0.92);
+  border: 1px solid rgba(251, 191, 36, 0.32);
+  min-width: 0;
+}
+.charts-prefs-group { display: grid; gap: 6px; min-width: 0; }
+.chart-pref-pill {
+  cursor: pointer;
+  font: inherit;
+  font-size: 11px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  color: var(--text-main);
+  background: rgba(11, 19, 41, 0.9);
+  border: 1px solid var(--border-line);
+}
+.chart-pref-pill.is-active {
+  color: #0b1426;
+  font-weight: 800;
+  background: linear-gradient(135deg, #22d3ee, #06b6d4);
+  border-color: #22d3ee;
+}
+.chart-prefs-toggles { display: grid; gap: 4px; }
+.chart-pref-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-sub);
+}
+.charts-effective-banner {
+  font-size: 11px;
+  line-height: 1.9;
+  padding: 8px 12px;
+  border-radius: 12px;
+  color: var(--text-sub);
+  background: rgba(6, 182, 212, 0.08);
+  border: 1px solid rgba(6, 182, 212, 0.24);
+  min-height: 0;
+  overflow-wrap: anywhere;
+}
+.charts-effective-banner:empty { display: none; }
+.charts-effective-banner[data-state="archive"] {
+  color: #fcd34d;
+  background: rgba(245, 158, 11, 0.1);
+  border-color: rgba(245, 158, 11, 0.3);
+}
+.charts-stage {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  min-width: 0;
+}
+.charts-stage.is-compare { grid-template-columns: minmax(0, 1fr); }
 .chart-card {
   display: grid;
   gap: 10px;
@@ -7062,6 +7372,13 @@ HERAT_GOLD_CHARTS_CSS = """
   border-radius: 18px;
   background: linear-gradient(160deg, rgba(15, 23, 42, 0.94), rgba(11, 20, 38, 0.96));
   border: 1px solid var(--border-line);
+  min-width: 0;
+}
+.chart-card:fullscreen {
+  padding: 18px;
+  border-radius: 0;
+  background: #07101f;
+  align-content: start;
 }
 .chart-card-compare { border-color: rgba(16, 185, 129, 0.35); }
 .chart-card-head {
@@ -7070,15 +7387,45 @@ HERAT_GOLD_CHARTS_CSS = """
   gap: 10px;
   align-items: center;
   justify-content: space-between;
+  min-width: 0;
 }
 .chart-card-title h3 { margin: 2px 0 0; font-size: 15px; font-weight: 800; }
 .chart-card-kicker { font-size: 10px; color: var(--text-sub); }
+.chart-card-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.chart-card-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.chart-action {
+  cursor: pointer;
+  font: inherit;
+  font-size: 10px;
+  padding: 4px 10px;
+  border-radius: 9px;
+  color: var(--text-sub);
+  background: rgba(11, 19, 41, 0.9);
+  border: 1px solid var(--border-line);
+}
+.chart-action:hover { color: var(--text-main); border-color: var(--accent-cyan); }
+.chart-span-badge {
+  font-size: 10px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  color: var(--accent-cyan);
+  border: 1px solid rgba(6, 182, 212, 0.35);
+  background: rgba(6, 182, 212, 0.1);
+  white-space: nowrap;
+}
+.chart-span-badge:empty { display: none; }
 .chart-select-wrap {
   display: flex;
   align-items: center;
   gap: 6px;
   font-size: 10px;
   color: var(--text-sub);
+  min-width: 0;
 }
 .chart-select-wrap select {
   font: inherit;
@@ -7088,6 +7435,7 @@ HERAT_GOLD_CHARTS_CSS = """
   color: var(--text-main);
   background: #141f36;
   border: 1px solid var(--border-line);
+  max-width: 100%;
 }
 .chart-kpi { display: flex; flex-wrap: wrap; gap: 6px; }
 .chart-kpi-item {
@@ -7120,6 +7468,7 @@ HERAT_GOLD_CHARTS_CSS = """
 .chart-canvas-wrap {
   position: relative;
   width: 100%;
+  max-width: 100%;
   border-radius: 14px;
   overflow: hidden;
   background: #0b1426;
@@ -7128,6 +7477,7 @@ HERAT_GOLD_CHARTS_CSS = """
 .chart-canvas-wrap canvas {
   display: block;
   width: 100%;
+  max-width: 100%;
   height: 420px;
   touch-action: none;
   cursor: crosshair;
@@ -7140,10 +7490,16 @@ HERAT_GOLD_CHARTS_CSS = """
 .charts-foot { margin: 4px 0 0; font-size: 10px; color: var(--text-sub); line-height: 1.9; }
 @media (min-width: 1180px) {
   .charts-stage { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .charts-stage.is-compare { grid-template-columns: 1fr; }
+  .charts-stage.is-compare { grid-template-columns: minmax(0, 1fr); }
   .chart-card-compare { grid-column: 1 / -1; }
 }
 @media (max-width: 720px) {
+  .charts-toolbar,
+  .charts-prefs-drawer { padding: 8px; gap: 8px; }
+  .chart-card { padding: 10px; border-radius: 14px; }
+  .chart-card-head { flex-direction: column; align-items: stretch; }
+  .chart-card-controls { flex-direction: column; align-items: stretch; }
+  .chart-select-wrap select { width: 100%; }
   .chart-canvas-wrap canvas { height: 320px; }
   #chart-canvas-compare { height: 340px; }
 }
@@ -7536,8 +7892,7 @@ applyIntelUiState();
 """
 
 
-HERAT_GOLD_CHARTS_JS = r"""
-/* Stage 5B - dependency-free HTML5 canvas chart studio. */
+HERAT_GOLD_CHARTS_JS = r"""/* Stage 9 - dependency-free HTML5 canvas chart studio, Pro workspace. */
 (function () {
   "use strict";
 
@@ -7546,41 +7901,84 @@ HERAT_GOLD_CHARTS_JS = r"""
 
   var POLL_MS = 15000;
   var MIN_BARS = 15;
-  var DEFAULT_WINDOW = 220;
+  var CLIENT_CACHE_MS = 12000;
+  var PREFS_KEY = "herat_gold_charts_prefs_v2";
+  var HLINES_KEY = "herat_gold_charts_hlines_v1";
   var FA_DIGITS = ["۰", "۱", "۲", "۳", "۴", "۵", "۶", "۷", "۸", "۹"];
-  var COLORS = {
-    bg: "#0b1426",
-    grid: "rgba(148, 163, 184, 0.14)",
-    gridSoft: "rgba(148, 163, 184, 0.08)",
-    axis: "#94a3b8",
-    up: "#10b981",
-    down: "#f43f5e",
-    ema20: "#38bdf8",
-    ema50: "#fbbf24",
-    bb: "rgba(56, 189, 248, 0.85)",
-    overlay: { abshodeh: "#a78bfa", herat: "#22d3ee" },
-    compare: { abshodeh: "#f59e0b", herat: "#06b6d4", xauusd: "#10b981" },
-    forecast: "#f472b6",
-    crosshair: "rgba(226, 232, 240, 0.55)"
+
+  var THEMES = {
+    classic: {
+      bg: "#0b1426", grid: "rgba(148, 163, 184, 0.14)",
+      gridSoft: "rgba(148, 163, 184, 0.08)", axis: "#94a3b8",
+      up: "#10b981", down: "#f43f5e", ema20: "#38bdf8", ema50: "#fbbf24",
+      ema200: "#c084fc", sma20: "#f472b6", vwap: "#22d3ee",
+      bb: "rgba(56, 189, 248, 0.85)", rsi: "#a78bfa", macd: "#38bdf8",
+      signal: "#fbbf24", forecast: "#f472b6", crosshair: "rgba(226, 232, 240, 0.55)",
+      gold: "#fbbf24", panel: "rgba(15, 23, 42, 0.82)"
+    },
+    gold_cyan: {
+      bg: "#0a1220", grid: "rgba(250, 204, 21, 0.12)",
+      gridSoft: "rgba(34, 211, 238, 0.08)", axis: "#cbd5e1",
+      up: "#22d3ee", down: "#fb7185", ema20: "#facc15", ema50: "#22d3ee",
+      ema200: "#a78bfa", sma20: "#fb7185", vwap: "#34d399",
+      bb: "rgba(250, 204, 21, 0.8)", rsi: "#facc15", macd: "#22d3ee",
+      signal: "#fb7185", forecast: "#e879f9", crosshair: "rgba(250, 250, 250, 0.6)",
+      gold: "#facc15", panel: "rgba(10, 18, 32, 0.86)"
+    },
+    contrast: {
+      bg: "#05070d", grid: "rgba(255, 255, 255, 0.2)",
+      gridSoft: "rgba(255, 255, 255, 0.12)", axis: "#f8fafc",
+      up: "#00e676", down: "#ff1744", ema20: "#00b0ff", ema50: "#ffea00",
+      ema200: "#e040fb", sma20: "#ff9100", vwap: "#00e5ff",
+      bb: "rgba(0, 176, 255, 0.9)", rsi: "#ffea00", macd: "#00b0ff",
+      signal: "#ff9100", forecast: "#e040fb", crosshair: "rgba(255, 255, 255, 0.7)",
+      gold: "#ffea00", panel: "rgba(5, 7, 13, 0.9)"
+    }
+  };
+
+  var OVERLAY_COLORS = {
+    abshodeh: "#a78bfa", herat: "#22d3ee",
+    compare: { abshodeh: "#f59e0b", herat: "#06b6d4", xauusd: "#10b981" }
   };
 
   var state = {
     started: false,
     loading: false,
     timer: null,
+    paused: false,
     layout: "dual",
     tf: "5m",
     range: "3d",
     style: "candle",
-    ind: { ema: true, bb: false, overlay: true },
+    scale: "linear",
+    tool: "pan",
+    ind: {
+      ema: true, ema200: false, vwap: false, bb: false,
+      rsi: false, macd: false, volume: true, overlay: true, forecast: true
+    },
     series: { abshodeh: "ABSHODEH_PAPER_TOMORROW", herat: "HERAT_PAPER_TOMORROW" },
+    overlay: { abshodeh: "PARITY_ABSHODEH", herat: "USDT_IRT" },
     data: { abshodeh: null, herat: null, xauusd: null, forecast_points: [] },
     views: {},
+    hlines: {},
+    prefs: {
+      theme: "classic", height: 420,
+      grid: true, volSplit: false, syncCrosshair: true, lastLine: true
+    },
     hoverTime: null,
     hoverKind: null,
-    drag: null
+    drag: null,
+    ruler: null,
+    requestSeq: 0,
+    controller: null,
+    clientCache: {},
+    rafPending: false
   };
   window.__heratGoldChartsState = state;
+
+  function theme() {
+    return THEMES[state.prefs.theme] || THEMES.classic;
+  }
 
   function clamp(value, minimum, maximum) {
     if (!isFinite(value)) return minimum;
@@ -7618,21 +8016,39 @@ HERAT_GOLD_CHARTS_JS = r"""
 
   function formatFullPrice(value, unit) {
     if (value === null || value === undefined || !isFinite(Number(value))) return "—";
-    var number = Number(value);
-    if (unit === "USD_PER_TROY_OUNCE") return formatNumber(number, 2);
-    return formatNumber(number, 0);
+    if (unit === "USD_PER_TROY_OUNCE") return formatNumber(value, 2);
+    return formatNumber(value, 0);
   }
 
   function formatAxisPrice(value, unit) {
     if (value === null || value === undefined || !isFinite(Number(value))) return "—";
     var number = Number(value);
     if (unit === "USD_PER_TROY_OUNCE") return formatNumber(number, 2);
-    if (Math.abs(number) >= 1000000000) return formatNumber(number / 1000000000, 2) + " میلیارد";
+    if (Math.abs(number) >= 1000000000) {
+      return formatNumber(number / 1000000000, 2) + " میلیارد";
+    }
     if (Math.abs(number) >= 1000000) return formatNumber(number / 1000000, 2) + " م";
     return formatNumber(number, 0);
   }
 
-  var formatPrice = formatAxisPrice;
+  function saveJson(key, value) {
+    try {
+      window.localStorage.setItem(key, JSON.stringify(value));
+    } catch (_error) {
+      /* private-mode storage is best effort */
+    }
+  }
+
+  function loadJson(key) {
+    try {
+      var raw = window.localStorage.getItem(key);
+      if (!raw) return null;
+      var parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" ? parsed : null;
+    } catch (_error) {
+      return null;
+    }
+  }
 
   function niceTicks(minimum, maximum, targetCount) {
     if (!isFinite(minimum) || !isFinite(maximum)) return [];
@@ -7655,15 +8071,10 @@ HERAT_GOLD_CHARTS_JS = r"""
 
   function prepareCanvas(canvas) {
     var rect = canvas.getBoundingClientRect();
-    var cssWidth = Math.max(240, Math.round(rect.width || canvas.clientWidth || 640));
+    var cssWidth = Math.max(320, Math.round(rect.width || canvas.clientWidth || 640));
     var cssHeight = Math.max(
-      160,
-      Math.round(
-        rect.height ||
-          canvas.clientHeight ||
-          Number(canvas.getAttribute("height")) ||
-          420
-      )
+      220,
+      Math.round(rect.height || canvas.clientHeight || state.prefs.height || 420)
     );
     var ratio = window.devicePixelRatio || 1;
     var pixelWidth = Math.round(cssWidth * ratio);
@@ -7674,28 +8085,45 @@ HERAT_GOLD_CHARTS_JS = r"""
     }
     var ctx = canvas.getContext("2d");
     ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
-    ctx.clearRect(0, 0, cssWidth, cssHeight);
     return { ctx: ctx, width: cssWidth, height: cssHeight };
   }
 
   function geometry(width, height) {
     var padLeft = 10;
-    var padRight = 88;
-    var padTop = 14;
+    var padRight = 74;
+    var padTop = 12;
     var padBottom = 26;
     var x0 = padLeft;
-    var x1 = Math.max(padLeft + 60, width - padRight);
+    var x1 = Math.max(x0 + 40, width - padRight);
     var y0 = padTop;
-    var y1 = Math.max(padTop + 80, height - padBottom);
-    return {
-      x0: x0,
-      x1: x1,
-      y0: y0,
-      y1: y1,
-      plotW: x1 - x0,
-      plotH: y1 - y0,
-      volTop: y1 - (y1 - y0) * 0.18
-    };
+    var y1 = Math.max(y0 + 60, height - padBottom);
+    return { x0: x0, x1: x1, y0: y0, y1: y1, plotW: x1 - x0, plotH: y1 - y0 };
+  }
+
+  function panesFor(width, height) {
+    var geo = geometry(width, height);
+    var names = ["price"];
+    if (state.ind.rsi) names.push("rsi");
+    if (state.ind.macd) names.push("macd");
+    var gap = 10;
+    var total = geo.y1 - geo.y0;
+    var subHeight = names.length > 1 ? total * 0.17 : 0;
+    var priceHeight = total - subHeight * (names.length - 1) - gap * (names.length - 1);
+    var panes = [];
+    var top = geo.y0;
+    for (var index = 0; index < names.length; index += 1) {
+      var paneHeight = index === 0 ? priceHeight : subHeight;
+      panes.push({ name: names[index], top: top, bottom: top + paneHeight });
+      top += paneHeight + gap;
+    }
+    return { geo: geo, panes: panes };
+  }
+
+  function paneOf(layout, name) {
+    for (var index = 0; index < layout.panes.length; index += 1) {
+      if (layout.panes[index].name === name) return layout.panes[index];
+    }
+    return layout.panes[0];
   }
 
   function drawMessage(ctx, width, height, text) {
@@ -7729,20 +8157,26 @@ HERAT_GOLD_CHARTS_JS = r"""
     if (kind === "compare") return compareModel();
     var doc = chartDoc(kind);
     if (!doc || !Array.isArray(doc.bars) || !doc.bars.length) return null;
+    var code = (doc.series && doc.series.code) || kind;
     return {
       kind: kind,
       doc: doc,
       bars: doc.bars,
       ema20: doc.ema20 || [],
       ema50: doc.ema50 || [],
+      ema200: doc.ema200 || [],
+      sma20: doc.sma20 || [],
+      vwap: doc.vwap || [],
+      rsi: doc.rsi14 || [],
+      macd: doc.macd || { line: [], signal: [], hist: [] },
       bbUpper: doc.bb_upper || [],
       bbLower: doc.bb_lower || [],
       overlay: doc.overlay || [],
       overlayLabel: doc.overlay_label_fa || "",
-      forecast:
-        kind === "abshodeh"
-          ? doc.forecast_points || state.data.forecast_points || []
-          : []
+      forecast: kind === "abshodeh"
+        ? doc.forecast_points || state.data.forecast_points || []
+        : [],
+      hlines: state.hlines[code] || []
     };
   }
 
@@ -7762,11 +8196,9 @@ HERAT_GOLD_CHARTS_JS = r"""
       }
     });
     if (!any) return null;
-    var times = Object.keys(seen)
-      .map(Number)
-      .sort(function (a, b) {
-        return a - b;
-      });
+    var times = Object.keys(seen).map(Number).sort(function (a, b) {
+      return a - b;
+    });
     var lines = {};
     keys.forEach(function (key) {
       var doc = docs[key];
@@ -7794,29 +8226,51 @@ HERAT_GOLD_CHARTS_JS = r"""
     });
   }
 
+  function resetView(kind) {
+    var model = modelFor(kind);
+    var count = model ? barCount(model) : 0;
+    state.views[kind] = {
+      start: 0,
+      end: Math.max(0, count - 1),
+      count: count,
+      window: Math.max(1, count),
+      fullRange: true,
+      pinned: true
+    };
+  }
+
   function ensureView(kind, count) {
     var view = state.views[kind];
     if (!view || typeof view.start !== "number" || typeof view.end !== "number") {
-      var size = Math.min(count, DEFAULT_WINDOW);
-      view = state.views[kind] = {
-        start: Math.max(0, count - size),
-        end: count - 1,
+      var fresh = state.views[kind] = {
+        start: 0,
+        end: Math.max(0, count - 1),
         count: count,
-        window: size,
+        window: Math.max(1, count),
+        fullRange: true,
         pinned: true
       };
+      return fresh;
+    }
+    if (view.fullRange) {
+      view.start = 0;
+      view.end = Math.max(0, count - 1);
+      view.count = count;
+      view.window = Math.max(1, count);
       return view;
     }
     if (view.pinned) {
-      var span = Math.max(MIN_BARS, Math.min(count, view.window || DEFAULT_WINDOW));
-      view.end = count - 1;
+      var span = Math.max(MIN_BARS, Math.min(count, view.window || count));
+      view.end = Math.max(0, count - 1);
       view.start = Math.max(0, view.end - span + 1);
+      view.window = view.end - view.start + 1;
       view.count = count;
       return view;
     }
     view.count = count;
     view.start = clamp(view.start, 0, Math.max(0, count - 1));
     view.end = clamp(view.end, view.start, Math.max(0, count - 1));
+    view.window = view.end - view.start + 1;
     return view;
   }
 
@@ -7828,33 +8282,25 @@ HERAT_GOLD_CHARTS_JS = r"""
     return isFinite(spacing) && spacing > 0 ? spacing : 300;
   }
 
-  function visibleForecastFor(model, view) {
-    if (
-      !state.ind.overlay ||
-      !model ||
-      model.kind === "compare" ||
-      !model.forecast ||
-      !model.forecast.length ||
-      !model.bars ||
-      !model.bars.length ||
-      view.end < model.bars.length - 1
-    ) {
-      return [];
-    }
-    var lastBar = model.bars[model.bars.length - 1];
-    var maxHorizonSec = barSpacingSeconds(model) * 30;
-    return model.forecast.filter(function (item) {
-      if (!item || !isFinite(item.price) || !isFinite(item.t)) return false;
-      var delta = Number(item.t) - Number(lastBar.t);
-      return delta >= -60 && delta <= maxHorizonSec;
-    });
-  }
-
   function rightReserveFor(geo, model, view) {
     if (!model || model.kind === "compare" || !view || !view.pinned) return 0;
     var points = visibleForecastFor(model, view);
     if (!points.length) return 0;
     return Math.min(64, Math.round(geo.plotW * 0.12));
+  }
+
+  function visibleForecastFor(model, view) {
+    if (!state.ind.forecast || !model || model.kind === "compare") return [];
+    if (!model.forecast || !model.forecast.length) return [];
+    if (!model.bars || !model.bars.length) return [];
+    if (view.end < model.bars.length - 1) return [];
+    var lastBar = model.bars[model.bars.length - 1];
+    var maxHorizonSec = barSpacingSeconds(model) * 40;
+    return model.forecast.filter(function (item) {
+      if (!item || !isFinite(item.price) || !isFinite(item.t)) return false;
+      var delta = Number(item.t) - Number(lastBar.t);
+      return delta >= -60 && delta <= maxHorizonSec;
+    });
   }
 
   function xScale(geo, view, rightReserve) {
@@ -7885,6 +8331,103 @@ HERAT_GOLD_CHARTS_JS = r"""
     return low;
   }
 
+  function dateAndTime(bar) {
+    var parts = String((bar && bar.fa_dt) || "").split(" - ");
+    return {
+      date: parts[0] || "",
+      time: (bar && bar.fa_time) || parts[1] || ""
+    };
+  }
+
+  function timeLabel(bar, spanSeconds) {
+    if (!bar) return "";
+    var parts = dateAndTime(bar);
+    if (spanSeconds <= 36 * 3600) return parts.time;
+    if (spanSeconds <= 45 * 86400) {
+      return parts.date.slice(5) + " " + parts.time;
+    }
+    return parts.date;
+  }
+
+  function spanSecondsOf(view, times) {
+    if (!times.length) return 0;
+    var first = times[clamp(view.start, 0, times.length - 1)];
+    var last = times[clamp(view.end, 0, times.length - 1)];
+    return Math.max(0, Number(last) - Number(first));
+  }
+
+  function makeYScale(yMin, yMax, top, bottom, logarithmic) {
+    var useLog = !!(logarithmic && yMin > 0 && yMax > 0 && yMax > yMin);
+    var lo = 0;
+    var hi = 1;
+    if (useLog) {
+      lo = Math.log(yMin) / Math.LN10;
+      hi = Math.log(yMax) / Math.LN10;
+      if (!(hi - lo > 1e-9)) useLog = false;
+    }
+    function y(value) {
+      var number = Number(value);
+      if (!isFinite(number)) return bottom;
+      if (useLog) {
+        var level = Math.log(Math.max(number, 1e-9)) / Math.LN10;
+        return bottom - ((level - lo) / (hi - lo)) * (bottom - top);
+      }
+      return bottom - ((number - yMin) / (yMax - yMin)) * (bottom - top);
+    }
+    y.logarithmic = useLog;
+    y.yMin = yMin;
+    y.yMax = yMax;
+    y.top = top;
+    y.bottom = bottom;
+    return y;
+  }
+
+  function priceFromY(scale, yValue) {
+    if (!scale) return null;
+    var top = scale.top;
+    var bottom = scale.bottom;
+    var ratio = (bottom - Number(yValue)) / Math.max(1, bottom - top);
+    if (scale.logarithmic) {
+      var lo = Math.log(scale.yMin) / Math.LN10;
+      var hi = Math.log(scale.yMax) / Math.LN10;
+      return Math.pow(10, lo + ratio * (hi - lo));
+    }
+    return scale.yMin + ratio * (scale.yMax - scale.yMin);
+  }
+
+  function scaleTicks(yMin, yMax, count, logarithmic) {
+    if (logarithmic && yMin > 0 && yMax > 0) {
+      var ticks = [];
+      var lo = Math.log(yMin) / Math.LN10;
+      var hi = Math.log(yMax) / Math.LN10;
+      for (var power = Math.floor(lo) - 1; power <= Math.ceil(hi) + 1; power += 1) {
+        [1, 2, 5].forEach(function (multiple) {
+          var value = multiple * Math.pow(10, power);
+          if (value >= yMin && value <= yMax) ticks.push(value);
+        });
+      }
+      if (ticks.length >= 2) return ticks;
+    }
+    return niceTicks(yMin, yMax, count);
+  }
+
+  function formatDurationFa(seconds) {
+    var total = Math.abs(Number(seconds) || 0);
+    if (total < 60) return formatNumber(total, 0) + " ثانیه";
+    if (total < 3600) return formatNumber(total / 60, 1) + " دقیقه";
+    if (total < 86400) return formatNumber(total / 3600, 1) + " ساعت";
+    return formatNumber(total / 86400, 1) + " روز";
+  }
+
+  function scheduleRender() {
+    if (state.rafPending) return;
+    state.rafPending = true;
+    window.requestAnimationFrame(function () {
+      state.rafPending = false;
+      renderAll();
+    });
+  }
+
   function renderAll() {
     ["abshodeh", "herat", "compare"].forEach(renderChart);
   }
@@ -7896,8 +8439,9 @@ HERAT_GOLD_CHARTS_JS = r"""
     if (!canvas) return;
     var prepared = prepareCanvas(canvas);
     var ctx = prepared.ctx;
+    var colors = theme();
     ctx.save();
-    ctx.fillStyle = COLORS.bg;
+    ctx.fillStyle = colors.bg;
     ctx.fillRect(0, 0, prepared.width, prepared.height);
     var model = modelFor(kind);
     if (!model) {
@@ -7910,85 +8454,126 @@ HERAT_GOLD_CHARTS_JS = r"""
     ctx.restore();
   }
 
-  function drawHorizontalGrid(ctx, geo, yMin, yMax, y, formatter) {
-    var ticks = niceTicks(yMin, yMax, 7);
+  function drawHorizontalGrid(ctx, geo, pane, ticks, y, formatter) {
+    var colors = theme();
     ctx.font = "11px system-ui, sans-serif";
     ctx.textAlign = "left";
     ctx.textBaseline = "middle";
     ticks.forEach(function (value) {
       var position = y(value);
-      if (position < geo.y0 - 1 || position > geo.volTop) return;
-      ctx.strokeStyle = COLORS.grid;
-      ctx.beginPath();
-      ctx.moveTo(geo.x0, position);
-      ctx.lineTo(geo.x1, position);
-      ctx.stroke();
-      ctx.fillStyle = COLORS.axis;
+      if (position < pane.top - 1 || position > pane.bottom + 1) return;
+      if (state.prefs.grid) {
+        ctx.strokeStyle = colors.grid;
+        ctx.beginPath();
+        ctx.moveTo(geo.x0, position);
+        ctx.lineTo(geo.x1, position);
+        ctx.stroke();
+      }
+      ctx.fillStyle = colors.axis;
       ctx.fillText(formatter(value), geo.x1 + 6, position);
     });
   }
 
-  function drawTimeGrid(ctx, geo, scale, view, labelsAt) {
-    var span = view.end - view.start + 1;
+  function drawTimeGrid(ctx, geo, scale, view, times, bars, gridded) {
+    var colors = theme();
+    var span = Math.max(1, view.end - view.start + 1);
     var stride = Math.max(1, Math.round(span / 6));
+    var spanSeconds = spanSecondsOf(view, times);
     ctx.font = "10px system-ui, sans-serif";
     ctx.textAlign = "center";
     ctx.textBaseline = "top";
     for (var index = view.start; index <= view.end; index += stride) {
-      var label = labelsAt(index);
+      var bar = bars ? bars[index] : null;
       var position = scale.x(index);
-      ctx.strokeStyle = COLORS.gridSoft;
-      ctx.beginPath();
-      ctx.moveTo(position, geo.y0);
-      ctx.lineTo(position, geo.y1);
-      ctx.stroke();
+      if (gridded && state.prefs.grid) {
+        ctx.strokeStyle = colors.gridSoft;
+        ctx.beginPath();
+        ctx.moveTo(position, geo.y0);
+        ctx.lineTo(position, geo.y1);
+        ctx.stroke();
+      }
+      var label = timeLabel(bar, spanSeconds);
       if (!label) continue;
-      ctx.fillStyle = COLORS.axis;
+      ctx.fillStyle = colors.axis;
       ctx.fillText(label, position, geo.y1 + 8);
     }
   }
 
-  function drawCandles(ctx, scale, view, model, y) {
-    var bodyWidth = Math.max(1.2, scale.step * 0.62);
-    ctx.lineWidth = 1;
+  function heikinBars(bars) {
+    var output = [];
+    var previousOpen = null;
+    var previousClose = null;
+    for (var index = 0; index < bars.length; index += 1) {
+      var bar = bars[index];
+      var open = Number(bar.o);
+      var high = Number(bar.h);
+      var low = Number(bar.l);
+      var close = Number(bar.c);
+      if (!isFinite(open) || !isFinite(close)) continue;
+      var haClose = (open + high + low + close) / 4;
+      var haOpen = previousOpen === null ? (open + close) / 2 : (previousOpen + previousClose) / 2;
+      var haHigh = Math.max(high, haOpen, haClose);
+      var haLow = Math.min(low, haOpen, haClose);
+      output.push({
+        t: bar.t, o: haOpen, h: haHigh, l: haLow, c: haClose,
+        v: bar.v, fa_dt: bar.fa_dt, fa_time: bar.fa_time
+      });
+      previousOpen = haOpen;
+      previousClose = haClose;
+    }
+    return output;
+  }
+
+  function displayBars(model) {
+    if (state.style === "heikin") return heikinBars(model.bars);
+    return model.bars;
+  }
+
+  function drawCandles(ctx, scale, view, bars, y) {
+    var colors = theme();
+    var hollow = state.style === "hollow";
+    var bodyWidth = Math.max(1.2, scale.step * 0.66);
     for (var index = view.start; index <= view.end; index += 1) {
-      var bar = model.bars[index];
+      var bar = bars[index];
       if (!bar) continue;
       var open = Number(bar.o);
       var close = Number(bar.c);
       if (!isFinite(open) || !isFinite(close)) continue;
-      var rising = close >= open;
-      var color = rising ? COLORS.up : COLORS.down;
+      var isUp = close >= open;
+      var color = isUp ? colors.up : colors.down;
       var position = scale.x(index);
       ctx.strokeStyle = color;
-      ctx.fillStyle = color;
+      ctx.lineWidth = 1;
       ctx.beginPath();
       ctx.moveTo(position, y(bar.h));
       ctx.lineTo(position, y(bar.l));
       ctx.stroke();
       var bodyTop = y(Math.max(open, close));
       var bodyBottom = y(Math.min(open, close));
-      ctx.fillRect(
-        position - bodyWidth / 2,
-        bodyTop,
-        bodyWidth,
-        Math.max(1, bodyBottom - bodyTop)
-      );
+      var height = Math.max(1, bodyBottom - bodyTop);
+      if (hollow && isUp) {
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1.2;
+        ctx.strokeRect(position - bodyWidth / 2, bodyTop, bodyWidth, height);
+        continue;
+      }
+      ctx.fillStyle = color;
+      ctx.fillRect(position - bodyWidth / 2, bodyTop, bodyWidth, height);
     }
   }
 
-  function drawOhlcBars(ctx, scale, view, model, y) {
+  function drawOhlcBars(ctx, scale, view, bars, y) {
+    var colors = theme();
     var tickWidth = Math.max(1.5, scale.step * 0.32);
     ctx.lineWidth = 1.2;
     for (var index = view.start; index <= view.end; index += 1) {
-      var bar = model.bars[index];
+      var bar = bars[index];
       if (!bar) continue;
       var open = Number(bar.o);
       var close = Number(bar.c);
       if (!isFinite(open) || !isFinite(close)) continue;
-      var color = close >= open ? COLORS.up : COLORS.down;
+      ctx.strokeStyle = close >= open ? colors.up : colors.down;
       var position = scale.x(index);
-      ctx.strokeStyle = color;
       ctx.beginPath();
       ctx.moveTo(position, y(bar.h));
       ctx.lineTo(position, y(bar.l));
@@ -8000,69 +8585,57 @@ HERAT_GOLD_CHARTS_JS = r"""
     }
   }
 
-  function drawAreaCurve(ctx, geo, scale, view, model, y) {
-    var gradient = ctx.createLinearGradient(0, geo.y0, 0, geo.volTop);
+  function drawAreaCurve(ctx, pane, scale, view, bars, y) {
+    var colors = theme();
+    var bottom = pane.bottom - 4;
+    var gradient = ctx.createLinearGradient(0, pane.top, 0, bottom);
     gradient.addColorStop(0, "rgba(16, 185, 129, 0.42)");
     gradient.addColorStop(1, "rgba(16, 185, 129, 0.02)");
     ctx.beginPath();
     var started = false;
     for (var index = view.start; index <= view.end; index += 1) {
-      var bar = model.bars[index];
+      var bar = bars[index];
       if (!bar) continue;
       var position = scale.x(index);
-      var value = y(bar.c);
       if (!started) {
-        ctx.moveTo(position, value);
+        ctx.moveTo(position, y(bar.c));
         started = true;
       } else {
-        ctx.lineTo(position, value);
+        ctx.lineTo(position, y(bar.c));
       }
     }
     if (!started) return;
-    ctx.lineTo(scale.x(view.end), geo.volTop);
-    ctx.lineTo(scale.x(view.start), geo.volTop);
+    ctx.lineTo(scale.x(view.end), bottom);
+    ctx.lineTo(scale.x(view.start), bottom);
     ctx.closePath();
     ctx.fillStyle = gradient;
     ctx.fill();
-    ctx.beginPath();
-    var lineStarted = false;
-    for (var index2 = view.start; index2 <= view.end; index2 += 1) {
-      var bar2 = model.bars[index2];
-      if (!bar2) continue;
-      var position2 = scale.x(index2);
-      if (!lineStarted) {
-        ctx.moveTo(position2, y(bar2.c));
-        lineStarted = true;
-      } else {
-        ctx.lineTo(position2, y(bar2.c));
-      }
-    }
-    ctx.strokeStyle = "#34d399";
-    ctx.lineWidth = 1.6;
-    ctx.stroke();
+    drawLineSeries(ctx, scale, view, bars.map(function (item) {
+      return item ? item.c : null;
+    }), y, colors.up, 1.6, []);
   }
 
-  function drawVolume(ctx, geo, scale, view, model) {
-    var maxVolume = 0;
+  function drawVolume(ctx, pane, scale, view, bars) {
+    var maximum = 0;
     for (var index = view.start; index <= view.end; index += 1) {
-      var bar = model.bars[index];
+      var bar = bars[index];
       if (!bar) continue;
-      maxVolume = Math.max(maxVolume, Number(bar.v) || 0);
+      maximum = Math.max(maximum, Number(bar.v) || 0);
     }
-    if (maxVolume <= 0) return;
-    var height = geo.y1 - geo.volTop;
+    if (maximum <= 0) return;
+    var splitRatio = state.prefs.volSplit ? 0.3 : 0.18;
+    var top = pane.bottom - (pane.bottom - pane.top) * splitRatio;
     var width = Math.max(1, scale.step * 0.62);
     for (var index2 = view.start; index2 <= view.end; index2 += 1) {
-      var bar2 = model.bars[index2];
+      var bar2 = bars[index2];
       if (!bar2) continue;
       var position = scale.x(index2);
-      var magnitude = (Number(bar2.v) || 0) / maxVolume;
-      var top = geo.y1 - Math.max(1, magnitude * (height - 4));
-      ctx.fillStyle =
-        Number(bar2.c) >= Number(bar2.o)
-          ? "rgba(16, 185, 129, 0.34)"
-          : "rgba(244, 63, 94, 0.34)";
-      ctx.fillRect(position - width / 2, top, width, geo.y1 - top);
+      var magnitude = (Number(bar2.v) || 0) / maximum;
+      var barTop = pane.bottom - Math.max(1, magnitude * (pane.bottom - top - 4));
+      ctx.fillStyle = Number(bar2.c) >= Number(bar2.o)
+        ? "rgba(16, 185, 129, 0.34)"
+        : "rgba(244, 63, 94, 0.34)";
+      ctx.fillRect(position - width / 2, barTop, width, pane.bottom - barTop);
     }
   }
 
@@ -8116,234 +8689,239 @@ HERAT_GOLD_CHARTS_JS = r"""
     ctx.restore();
   }
 
-  function drawCrosshair(ctx, geo, scale, view, times, model, kind, barAt) {
-    if (state.hoverTime === null || state.hoverTime === undefined) return;
-    var index = nearestIndex(times, state.hoverTime);
-    if (index === null || index < view.start || index > view.end) return;
-    var position = scale.x(index);
+  function drawForecast(ctx, geo, scale, view, model, y) {
+    var points = visibleForecastFor(model, view);
+    if (!points.length) return;
+    var colors = theme();
+    var lastBar = model.bars[model.bars.length - 1];
+    var anchorIndex = nearestIndex(timesOf(model), Number(lastBar.t));
+    var anchorX = scale.x(anchorIndex === null ? model.bars.length - 1 : anchorIndex);
+    var spacing = Math.max(1, scale.step);
     ctx.save();
-    ctx.strokeStyle = COLORS.crosshair;
-    ctx.setLineDash([3, 3]);
-    ctx.lineWidth = 1;
+    ctx.strokeStyle = colors.forecast;
+    ctx.setLineDash([5, 4]);
+    ctx.lineWidth = 1.4;
     ctx.beginPath();
-    ctx.moveTo(position, geo.y0);
-    ctx.lineTo(position, geo.y1);
+    ctx.moveTo(anchorX, y(lastBar.c));
+    points.forEach(function (point, offset) {
+      ctx.lineTo(anchorX + spacing * (offset + 1), y(point.price));
+    });
     ctx.stroke();
+    ctx.setLineDash([]);
+    points.forEach(function (point, offset) {
+      var position = anchorX + spacing * (offset + 1);
+      ctx.fillStyle = colors.forecast;
+      ctx.beginPath();
+      ctx.arc(position, y(point.price), 2.6, 0, Math.PI * 2);
+      ctx.fill();
+      if (offset === points.length - 1) {
+        ctx.font = "9px system-ui, sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "bottom";
+        ctx.fillText(point.label_fa || "", position, y(point.price) - 4);
+      }
+    });
     ctx.restore();
-    return barAt ? barAt(index) : null;
   }
 
-  function drawOhlcChart(ctx, width, height, model) {
-    var geo = geometry(width, height);
-    var count = model.bars.length;
-    var view = ensureView(model.kind, count);
-    var reserve = rightReserveFor(geo, model, view);
-    var scale = xScale(geo, view, reserve);
-    var visibleForecast = visibleForecastFor(model, view);
-    var lowest = Infinity;
-    var highest = -Infinity;
-    var ovLow = Infinity;
-    var ovHigh = -Infinity;
-    var lastOverlayVal = null;
+  function drawHlines(ctx, geo, pane, model, y) {
+    var lines = model.hlines || [];
+    if (!lines.length) return;
+    var colors = theme();
+    lines.forEach(function (line) {
+      var position = y(line.price);
+      if (!isFinite(position) || position < pane.top || position > pane.bottom) return;
+      ctx.save();
+      ctx.strokeStyle = colors.gold;
+      ctx.setLineDash([7, 4]);
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(geo.x0, position);
+      ctx.lineTo(geo.x1, position);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      var text = formatAxisPrice(line.price, unitOf(model));
+      ctx.font = "bold 10px system-ui, sans-serif";
+      var width = ctx.measureText(text).width + 12;
+      ctx.fillStyle = colors.gold;
+      roundRect(ctx, geo.x1 + 1, position - 8, Math.min(72, width), 16, 4);
+      ctx.fill();
+      ctx.fillStyle = "#0b1426";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(text, geo.x1 + 1 + Math.min(72, width) / 2, position);
+      ctx.restore();
+    });
+  }
+
+  function drawRsiPane(ctx, geo, pane, scale, view, values) {
+    var colors = theme();
+    ctx.save();
+    ctx.lineWidth = 1;
+    [30, 70].forEach(function (level) {
+      var position = pane.bottom - (level / 100) * (pane.bottom - pane.top);
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = level === 70 ? "rgba(244, 63, 94, 0.5)" : "rgba(16, 185, 129, 0.5)";
+      ctx.beginPath();
+      ctx.moveTo(geo.x0, position);
+      ctx.lineTo(geo.x1, position);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = colors.axis;
+      ctx.font = "9px system-ui, sans-serif";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText(faDigits(String(level)), geo.x1 + 6, position);
+    });
+    function y(value) {
+      return pane.bottom - (Number(value) / 100) * (pane.bottom - pane.top);
+    }
+    drawLineSeries(ctx, scale, view, values, y, colors.rsi, 1.4, []);
+    var latest = null;
+    for (var index = view.end; index >= view.start; index -= 1) {
+      if (values[index] !== null && values[index] !== undefined && isFinite(values[index])) {
+        latest = values[index];
+        break;
+      }
+    }
+    ctx.fillStyle = colors.rsi;
+    ctx.font = "bold 9px system-ui, sans-serif";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
+    ctx.fillText(
+      "RSI 14 " + (latest === null ? "" : formatNumber(latest, 1)),
+      geo.x0 + 2,
+      pane.top + 1
+    );
+    ctx.restore();
+  }
+
+  function drawMacdPane(ctx, geo, pane, scale, view, macd) {
+    var colors = theme();
+    var line = macd.line || [];
+    var signal = macd.signal || [];
+    var hist = macd.hist || [];
+    var lowest = 0;
+    var highest = 0;
     for (var index = view.start; index <= view.end; index += 1) {
-      var bar = model.bars[index];
-      if (!bar) continue;
-      lowest = Math.min(lowest, Number(bar.l));
-      highest = Math.max(highest, Number(bar.h));
-      if (state.ind.bb) {
-        [model.bbUpper[index], model.bbLower[index]].forEach(function (value) {
-          if (value === null || value === undefined || !isFinite(value)) return;
-          lowest = Math.min(lowest, Number(value));
-          highest = Math.max(highest, Number(value));
-        });
-      }
-      if (state.ind.ema) {
-        [model.ema20[index], model.ema50[index]].forEach(function (value) {
-          if (value === null || value === undefined || !isFinite(value)) return;
-          lowest = Math.min(lowest, Number(value));
-          highest = Math.max(highest, Number(value));
-        });
-      }
-      if (state.ind.overlay) {
-        var point = model.overlay[index];
-        if (point && point.value !== null && point.value !== undefined && isFinite(point.value)) {
-          var ovVal = Number(point.value);
-          ovLow = Math.min(ovLow, ovVal);
-          ovHigh = Math.max(ovHigh, ovVal);
-          lastOverlayVal = ovVal;
-        }
-      }
-    }
-    if (visibleForecast.length) {
-      visibleForecast.forEach(function (item) {
-        lowest = Math.min(lowest, Number(item.price));
-        highest = Math.max(highest, Number(item.price));
+      [line[index], signal[index], hist[index]].forEach(function (value) {
+        if (value === null || value === undefined || !isFinite(value)) return;
+        lowest = Math.min(lowest, Number(value));
+        highest = Math.max(highest, Number(value));
       });
-    }
-    if (!isFinite(lowest) || !isFinite(highest)) {
-      drawMessage(ctx, width, height, "داده‌ای برای این بازه زمانی موجود نیست");
-      return;
-    }
-    var candleSpan = Math.max(1, highest - lowest);
-    var hasOverlay = state.ind.overlay && isFinite(ovLow) && isFinite(ovHigh);
-    var overlayDetached = false;
-    if (hasOverlay) {
-      if (ovLow >= lowest - candleSpan * 0.6 && ovHigh <= highest + candleSpan * 0.6) {
-        lowest = Math.min(lowest, ovLow);
-        highest = Math.max(highest, ovHigh);
-      } else {
-        overlayDetached = true;
-      }
     }
     if (lowest === highest) {
       lowest -= 1;
       highest += 1;
     }
-    var padding = (highest - lowest) * 0.06;
+    var padding = (highest - lowest) * 0.1;
     var yMin = lowest - padding;
     var yMax = highest + padding;
-    var priceTop = geo.y0;
-    var priceBottom = geo.volTop - 8;
     function y(value) {
-      return priceBottom - ((Number(value) - yMin) / (yMax - yMin)) * (priceBottom - priceTop);
+      return pane.bottom - ((Number(value) - yMin) / (yMax - yMin)) * (pane.bottom - pane.top);
     }
-    var yOverlay = y;
-    if (overlayDetached) {
-      var ovSpan = ovHigh === ovLow ? 2 : ovHigh - ovLow;
-      var ovMin = (ovHigh === ovLow ? ovLow - 1 : ovLow) - ovSpan * 0.12;
-      var ovMax = (ovHigh === ovLow ? ovHigh + 1 : ovHigh) + ovSpan * 0.12;
-      var ovTop = priceTop + 20;
-      var ovBottom = Math.max(ovTop + 24, priceBottom - 10);
-      yOverlay = function (value) {
-        return ovBottom - ((Number(value) - ovMin) / (ovMax - ovMin)) * (ovBottom - ovTop);
-      };
+    var zero = y(0);
+    ctx.save();
+    ctx.strokeStyle = colors.gridSoft;
+    ctx.beginPath();
+    ctx.moveTo(geo.x0, zero);
+    ctx.lineTo(geo.x1, zero);
+    ctx.stroke();
+    var width = Math.max(1, scale.step * 0.55);
+    for (var index2 = view.start; index2 <= view.end; index2 += 1) {
+      var value = hist[index2];
+      if (value === null || value === undefined || !isFinite(value)) continue;
+      var position = scale.x(index2);
+      var top = Math.min(zero, y(value));
+      var height = Math.max(1, Math.abs(zero - y(value)));
+      ctx.fillStyle = Number(value) >= 0 ? "rgba(16, 185, 129, 0.5)" : "rgba(244, 63, 94, 0.5)";
+      ctx.fillRect(position - width / 2, top, width, height);
     }
-    drawHorizontalGrid(ctx, geo, yMin, yMax, y, function (value) {
-      return formatAxisPrice(value, unitOf(model));
-    });
-    drawTimeGrid(ctx, geo, scale, view, function (index2) {
-      var bar2 = model.bars[index2];
-      if (!bar2) return "";
-      return bar2.fa_time || bar2.fa_dt || "";
-    });
-    if (state.ind.bb) {
-      ctx.save();
-      ctx.beginPath();
-      var started = false;
-      for (var upper = view.start; upper <= view.end; upper += 1) {
-        var upperValue = model.bbUpper[upper];
-        if (upperValue === null || upperValue === undefined || !isFinite(upperValue)) {
-          started = false;
-          continue;
-        }
-        if (!started) {
-          ctx.moveTo(scale.x(upper), y(upperValue));
-          started = true;
-        } else {
-          ctx.lineTo(scale.x(upper), y(upperValue));
-        }
-      }
-      for (var lower = view.end; lower >= view.start; lower -= 1) {
-        var lowerValue = model.bbLower[lower];
-        if (lowerValue === null || lowerValue === undefined || !isFinite(lowerValue)) continue;
-        ctx.lineTo(scale.x(lower), y(lowerValue));
-      }
-      ctx.closePath();
-      ctx.fillStyle = "rgba(56, 189, 248, 0.10)";
-      ctx.fill();
-      ctx.restore();
-      drawLineSeries(ctx, scale, view, model.bbUpper, y, COLORS.bb, 1, [4, 4]);
-      drawLineSeries(ctx, scale, view, model.bbLower, y, COLORS.bb, 1, [4, 4]);
-    }
-    if (state.ind.ema) {
-      drawLineSeries(ctx, scale, view, model.ema20, y, COLORS.ema20, 1.5, []);
-      drawLineSeries(ctx, scale, view, model.ema50, y, COLORS.ema50, 1.5, []);
-    }
-    drawVolume(ctx, geo, scale, view, model);
-    if (state.style === "area") drawAreaCurve(ctx, geo, scale, view, model, y);
-    else if (state.style === "ohlc") drawOhlcBars(ctx, scale, view, model, y);
-    else drawCandles(ctx, scale, view, model, y);
-    var overlayColor = COLORS.overlay[model.kind] || COLORS.overlay.abshodeh;
-    if (hasOverlay) {
-      drawOverlaySeries(ctx, scale, view, model.overlay, yOverlay, overlayColor);
-    }
-    if (visibleForecast.length) {
-      var lastBar = model.bars[model.bars.length - 1];
-      var spacing = barSpacingSeconds(model);
-      var lastX = scale.x(model.bars.length - 1);
-      var maxRawOffsetPx = 0;
-      visibleForecast.forEach(function (item) {
-        var rawPx = Math.max(0, ((Number(item.t) - Number(lastBar.t)) / spacing) * scale.step);
-        if (rawPx > maxRawOffsetPx) maxRawOffsetPx = rawPx;
-      });
-      var availRight = Math.max(10, geo.x1 - 6 - lastX);
-      var projScale = maxRawOffsetPx > availRight ? availRight / maxRawOffsetPx : 1;
-      var drawn = visibleForecast.map(function (item) {
-        var rawPx = Math.max(0, ((Number(item.t) - Number(lastBar.t)) / spacing) * scale.step);
-        return {
-          x: Math.min(geo.x1 - 4, lastX + rawPx * projScale),
-          y: y(item.price),
-          item: item
-        };
-      });
-      if (drawn.length) {
-        ctx.save();
-        ctx.strokeStyle = COLORS.forecast;
-        ctx.lineWidth = 1.3;
-        ctx.setLineDash([5, 4]);
-        ctx.beginPath();
-        ctx.moveTo(lastX, y(lastBar.c));
-        drawn.forEach(function (entry) {
-          ctx.lineTo(entry.x, entry.y);
-        });
-        ctx.stroke();
-        ctx.restore();
-        drawn.forEach(function (entry) {
-          ctx.save();
-          ctx.translate(entry.x, entry.y);
-          ctx.rotate(Math.PI / 4);
-          ctx.fillStyle = COLORS.forecast;
-          ctx.fillRect(-3, -3, 6, 6);
-          ctx.restore();
-        });
-        var tip = drawn[drawn.length - 1];
-        ctx.fillStyle = COLORS.forecast;
-        ctx.font = "10px system-ui, sans-serif";
-        ctx.textAlign = "right";
-        ctx.textBaseline = "bottom";
-        var label = String((tip.item && tip.item.label_fa) || "پیش‌بینی مدل");
-        ctx.fillText(label, geo.x1 - 4, Math.max(geo.y0 + 14, tip.y - 6));
+    drawLineSeries(ctx, scale, view, line, y, colors.macd, 1.3, []);
+    drawLineSeries(ctx, scale, view, signal, y, colors.signal, 1.2, [4, 3]);
+    var latest = null;
+    for (var index3 = view.end; index3 >= view.start; index3 -= 1) {
+      if (line[index3] !== null && line[index3] !== undefined && isFinite(line[index3])) {
+        latest = line[index3];
+        break;
       }
     }
-    var liveBar = model.bars[view.end] || model.bars[model.bars.length - 1];
-    if (hasOverlay && lastOverlayVal !== null && liveBar) {
-      var spread = Number(liveBar.c) - lastOverlayVal;
-      var spreadSign = spread >= 0 ? "+" : "";
-      var badgeLabel =
-        (model.overlayLabel || "هم‌پوشانی") +
-        ": " +
-        formatFullPrice(lastOverlayVal, unitOf(model)) +
-        " · اختلاف: " +
-        spreadSign +
-        formatFullPrice(spread, unitOf(model)) +
-        (overlayDetached ? " · محور مستقل" : "");
-      ctx.save();
-      ctx.font = "10px system-ui, sans-serif";
-      var badgeW = Math.min(geo.plotW - 12, ctx.measureText(badgeLabel).width + 14);
-      ctx.fillStyle = "rgba(15, 23, 42, 0.82)";
-      ctx.strokeStyle = "rgba(148, 163, 184, 0.25)";
-      ctx.lineWidth = 1;
-      roundRect(ctx, geo.x0 + 4, geo.y0 + 2, badgeW, 18, 5);
-      ctx.fill();
-      ctx.stroke();
-      ctx.fillStyle = overlayColor;
-      ctx.textAlign = "left";
-      ctx.textBaseline = "middle";
-      ctx.fillText(badgeLabel, geo.x0 + 11, geo.y0 + 11);
-      ctx.restore();
-    }
-    if (liveBar) {
-      var lastY = y(liveBar.c);
+    ctx.fillStyle = colors.macd;
+    ctx.font = "bold 9px system-ui, sans-serif";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
+    ctx.fillText(
+      "MACD " + (latest === null ? "" : formatNumber(latest, 2)),
+      geo.x0 + 2,
+      pane.top + 1
+    );
+    ctx.restore();
+  }
+
+  function drawCrosshair(ctx, geo, layout, scale, view, times) {
+    if (state.hoverTime === null || state.hoverTime === undefined) return null;
+    var index = nearestIndex(times, state.hoverTime);
+    if (index === null || index < view.start || index > view.end) return null;
+    var position = scale.x(index);
+    ctx.save();
+    ctx.strokeStyle = theme().crosshair;
+    ctx.setLineDash([3, 3]);
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(position, layout.panes[0].top);
+    ctx.lineTo(position, layout.panes[layout.panes.length - 1].bottom);
+    ctx.stroke();
+    ctx.restore();
+    return index;
+  }
+
+  function drawRuler(ctx, geo, pane, y) {
+    var ruler = state.ruler;
+    if (!ruler) return;
+    if (!isFinite(ruler.price1) || !isFinite(ruler.price2)) return;
+    var y1 = y(ruler.price1);
+    var y2 = y(ruler.price2);
+    if (!isFinite(y1) || !isFinite(y2)) return;
+    var left = Math.min(ruler.x1, ruler.x2);
+    var right = Math.max(ruler.x1, ruler.x2);
+    ctx.save();
+    ctx.fillStyle = "rgba(251, 191, 36, 0.12)";
+    ctx.fillRect(left, Math.min(y1, y2), Math.max(2, right - left), Math.abs(y2 - y1));
+    ctx.strokeStyle = theme().gold;
+    ctx.setLineDash([4, 3]);
+    ctx.lineWidth = 1.2;
+    ctx.strokeRect(left, Math.min(y1, y2), Math.max(2, right - left), Math.abs(y2 - y1));
+    ctx.setLineDash([]);
+    var delta = Number(ruler.price2) - Number(ruler.price1);
+    var percent = ruler.price1 ? (delta / Number(ruler.price1)) * 100 : 0;
+    var seconds =
+      isFinite(ruler.t1) && isFinite(ruler.t2)
+        ? Math.abs(Number(ruler.t2) - Number(ruler.t1))
+        : 0;
+    var label =
+      (delta >= 0 ? "+" : "") + formatNumber(delta, 2) +
+      " · " + (percent >= 0 ? "+" : "") + formatNumber(percent, 2) + "٪" +
+      " · " + formatDurationFa(seconds);
+    ctx.font = "bold 10px system-ui, sans-serif";
+    var width = Math.min(geo.plotW - 10, ctx.measureText(label).width + 16);
+    var boxX = clamp(left, geo.x0 + 2, geo.x1 - width - 2);
+    var boxY = clamp(Math.min(y1, y2) - 24, pane.top + 2, pane.bottom - 20);
+    ctx.fillStyle = theme().panel;
+    ctx.strokeStyle = "rgba(148, 163, 184, 0.35)";
+    roundRect(ctx, boxX, boxY, width, 18, 5);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = theme().gold;
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillText(label, boxX + 8, boxY + 9);
+    ctx.restore();
+  }
+
+  function drawLastPrice(ctx, geo, model, y, lastBar) {
+    var colors = theme();
+    var lastY = y(lastBar.c);
+    if (state.prefs.lastLine) {
       ctx.save();
       ctx.setLineDash([4, 4]);
       ctx.strokeStyle = "rgba(251, 191, 36, 0.8)";
@@ -8353,23 +8931,232 @@ HERAT_GOLD_CHARTS_JS = r"""
       ctx.lineTo(geo.x1, lastY);
       ctx.stroke();
       ctx.restore();
-      var priceText = formatAxisPrice(liveBar.c, unitOf(model));
-      ctx.font = "bold 11px system-ui, sans-serif";
-      var pillWidth = Math.min(82, ctx.measureText(priceText).width + 14);
-      ctx.fillStyle = Number(liveBar.c) >= Number(liveBar.o) ? COLORS.up : COLORS.down;
-      roundRect(ctx, geo.x1 + 2, lastY - 9, pillWidth, 18, 5);
-      ctx.fill();
-      ctx.fillStyle = "#04121f";
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      ctx.fillText(priceText, geo.x1 + 2 + pillWidth / 2, lastY);
     }
-    var hoverIndex = state.hoverTime === null
-      ? null
-      : nearestIndex(timesOf(model), state.hoverTime);
-    if (hoverIndex !== null) drawCrosshair(ctx, geo, scale, view, timesOf(model), model, model.kind);
-    if (hoverIndex !== null && state.hoverKind === model.kind) {
-      var hoverBar = model.bars[hoverIndex];
+    var priceText = formatAxisPrice(lastBar.c, unitOf(model));
+    ctx.font = "bold 11px system-ui, sans-serif";
+    var pillWidth = Math.min(78, ctx.measureText(priceText).width + 14);
+    ctx.fillStyle = Number(lastBar.c) >= Number(lastBar.o) ? colors.up : colors.down;
+    roundRect(ctx, geo.x1 + 2, lastY - 9, pillWidth, 18, 5);
+    ctx.fill();
+    ctx.fillStyle = "#04121f";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(priceText, geo.x1 + 2 + pillWidth / 2, lastY);
+  }
+
+  function priceRangeFor(model, view, bars) {
+    var lowest = Infinity;
+    var highest = -Infinity;
+    var overlayLow = Infinity;
+    var overlayHigh = -Infinity;
+    var lastOverlayValue = null;
+    var series = [
+      model.ema20, model.ema50, model.bbUpper, model.bbLower,
+      model.ema200, model.vwap
+    ];
+    var active = [
+      state.ind.ema, state.ind.ema, state.ind.bb, state.ind.bb,
+      state.ind.ema200, state.ind.vwap
+    ];
+    for (var index = view.start; index <= view.end; index += 1) {
+      var bar = bars[index];
+      if (!bar) continue;
+      lowest = Math.min(lowest, Number(bar.l));
+      highest = Math.max(highest, Number(bar.h));
+      for (var slot = 0; slot < series.length; slot += 1) {
+        if (!active[slot]) continue;
+        var value = series[slot][index];
+        if (value === null || value === undefined || !isFinite(value)) continue;
+        lowest = Math.min(lowest, Number(value));
+        highest = Math.max(highest, Number(value));
+      }
+      if (state.ind.overlay) {
+        var point = model.overlay[index];
+        if (point && point.value !== null && point.value !== undefined && isFinite(point.value)) {
+          overlayLow = Math.min(overlayLow, Number(point.value));
+          overlayHigh = Math.max(overlayHigh, Number(point.value));
+          lastOverlayValue = Number(point.value);
+        }
+      }
+    }
+    visibleForecastFor(model, view).forEach(function (item) {
+      lowest = Math.min(lowest, Number(item.price));
+      highest = Math.max(highest, Number(item.price));
+    });
+    (model.hlines || []).forEach(function (line) {
+      if (!isFinite(line.price)) return;
+      lowest = Math.min(lowest, Number(line.price));
+      highest = Math.max(highest, Number(line.price));
+    });
+    return {
+      lowest: lowest,
+      highest: highest,
+      overlayLow: overlayLow,
+      overlayHigh: overlayHigh,
+      lastOverlayValue: lastOverlayValue
+    };
+  }
+
+  function settleRange(range) {
+    var lowest = range.lowest;
+    var highest = range.highest;
+    var candleSpan = Math.max(1, highest - lowest);
+    var hasOverlay = state.ind.overlay && isFinite(range.overlayLow) && isFinite(range.overlayHigh);
+    var overlayDetached = false;
+    if (hasOverlay) {
+      if (
+        range.overlayLow >= lowest - candleSpan * 0.6 &&
+        range.overlayHigh <= highest + candleSpan * 0.6
+      ) {
+        lowest = Math.min(lowest, range.overlayLow);
+        highest = Math.max(highest, range.overlayHigh);
+      } else {
+        overlayDetached = true;
+      }
+    }
+    if (!isFinite(lowest) || !isFinite(highest)) return null;
+    if (lowest === highest) {
+      lowest -= 1;
+      highest += 1;
+    }
+    var padding = (highest - lowest) * 0.06;
+    return {
+      yMin: lowest - padding,
+      yMax: highest + padding,
+      hasOverlay: hasOverlay,
+      overlayDetached: overlayDetached,
+      overlayLow: range.overlayLow,
+      overlayHigh: range.overlayHigh
+    };
+  }
+
+  function drawOhlcChart(ctx, width, height, model) {
+    var colors = theme();
+    var layout = panesFor(width, height);
+    var geo = layout.geo;
+    var pane = paneOf(layout, "price");
+    var count = model.bars.length;
+    var view = ensureView(model.kind, count);
+    var bars = displayBars(model);
+    var reserve = rightReserveFor(geo, model, view);
+    var scale = xScale(geo, view, reserve);
+    var range = settleRange(priceRangeFor(model, view, bars));
+    if (!range) {
+      drawMessage(ctx, width, height, "داده‌ای برای این بازه زمانی موجود نیست");
+      return;
+    }
+    var volSpace = state.ind.volume ? (pane.bottom - pane.top) * 0.18 + 8 : 6;
+    var priceBottom = pane.bottom - volSpace;
+    var y = makeYScale(range.yMin, range.yMax, pane.top, priceBottom, state.scale === "log");
+    var yOverlay = y;
+    if (range.overlayDetached && isFinite(range.overlayLow) && isFinite(range.overlayHigh)) {
+      var ovSpan = range.overlayHigh === range.overlayLow ? 2 : range.overlayHigh - range.overlayLow;
+      var ovMin = (range.overlayHigh === range.overlayLow ? range.overlayLow - 1 : range.overlayLow) - ovSpan * 0.12;
+      var ovMax = (range.overlayHigh === range.overlayLow ? range.overlayHigh + 1 : range.overlayHigh) + ovSpan * 0.12;
+      var ovTop = pane.top + 20;
+      var ovBottom = Math.max(ovTop + 24, priceBottom - 10);
+      yOverlay = makeYScale(ovMin, ovMax, ovTop, ovBottom, state.scale === "log");
+    }
+    var unit = unitOf(model);
+    drawHorizontalGrid(
+      ctx, geo, pane, scaleTicks(range.yMin, range.yMax, 7, y.logarithmic), y,
+      function (value) {
+        return formatAxisPrice(value, unit);
+      }
+    );
+    drawTimeGrid(ctx, geo, scale, view, timesOf(model), bars, true);
+    if (state.ind.bb) {
+      ctx.save();
+      ctx.beginPath();
+      var bbStarted = false;
+      for (var bbUpperIdx = view.start; bbUpperIdx <= view.end; bbUpperIdx += 1) {
+        var bbU = model.bbUpper[bbUpperIdx];
+        if (bbU === null || bbU === undefined || !isFinite(bbU)) {
+          bbStarted = false;
+          continue;
+        }
+        if (!bbStarted) {
+          ctx.moveTo(scale.x(bbUpperIdx), y(bbU));
+          bbStarted = true;
+        } else {
+          ctx.lineTo(scale.x(bbUpperIdx), y(bbU));
+        }
+      }
+      for (var bbLowerIdx = view.end; bbLowerIdx >= view.start; bbLowerIdx -= 1) {
+        var bbL = model.bbLower[bbLowerIdx];
+        if (bbL === null || bbL === undefined || !isFinite(bbL)) continue;
+        ctx.lineTo(scale.x(bbLowerIdx), y(bbL));
+      }
+      ctx.closePath();
+      ctx.fillStyle = "rgba(56, 189, 248, 0.10)";
+      ctx.fill();
+      ctx.restore();
+      drawLineSeries(ctx, scale, view, model.bbUpper, y, colors.bb, 1, [3, 3]);
+      drawLineSeries(ctx, scale, view, model.bbLower, y, colors.bb, 1, [3, 3]);
+    }
+    if (state.style === "area") {
+      drawAreaCurve(ctx, pane, scale, view, bars, y);
+    } else if (state.style === "ohlc") {
+      drawOhlcBars(ctx, scale, view, bars, y);
+    } else {
+      drawCandles(ctx, scale, view, bars, y);
+    }
+    if (state.ind.ema) {
+      drawLineSeries(ctx, scale, view, model.ema20, y, colors.ema20, 1.3, []);
+      drawLineSeries(ctx, scale, view, model.ema50, y, colors.ema50, 1.3, []);
+    }
+    if (state.ind.ema200) {
+      drawLineSeries(ctx, scale, view, model.ema200, y, colors.ema200, 1.4, [6, 3]);
+    }
+    if (state.ind.vwap) {
+      drawLineSeries(ctx, scale, view, model.vwap, y, colors.vwap, 1.4, [2, 3]);
+    }
+    if (state.ind.overlay) {
+      drawOverlaySeries(ctx, scale, view, model.overlay, yOverlay, OVERLAY_COLORS[model.kind] || colors.gold);
+    }
+    if (state.ind.volume) drawVolume(ctx, pane, scale, view, bars);
+    drawForecast(ctx, geo, scale, view, model, y);
+    drawHlines(ctx, geo, pane, model, y);
+    drawLastPrice(ctx, geo, model, y, model.bars[view.end] || model.bars[count - 1]);
+    var layoutForCrosshair = layout;
+    if (state.ind.rsi) {
+      drawRsiPane(ctx, geo, paneOf(layout, "rsi"), scale, view, model.rsi);
+    }
+    if (state.ind.macd) {
+      drawMacdPane(ctx, geo, paneOf(layout, "macd"), scale, view, model.macd);
+    }
+    if (state.prefs.syncCrosshair || state.hoverKind === model.kind) {
+      drawCrosshair(ctx, geo, layoutForCrosshair, scale, view, timesOf(model));
+    }
+    drawRuler(ctx, geo, pane, y);
+    if (range.hasOverlay && range.lastOverlayValue !== null) {
+      var liveBar = model.bars[view.end] || model.bars[count - 1];
+      if (liveBar) {
+        var spread = Number(liveBar.c) - range.lastOverlayValue;
+        var badgeLabel =
+          (model.overlayLabel || "هم‌پوشانی") +
+          ": " + formatFullPrice(range.lastOverlayValue, unit) +
+          " · اختلاف: " + (spread >= 0 ? "+" : "") + formatFullPrice(spread, unit) +
+          (range.overlayDetached ? " · محور مستقل" : "");
+        ctx.save();
+        ctx.font = "10px system-ui, sans-serif";
+        var badgeW = Math.min(geo.plotW - 12, ctx.measureText(badgeLabel).width + 14);
+        ctx.fillStyle = colors.panel;
+        ctx.strokeStyle = "rgba(148, 163, 184, 0.25)";
+        ctx.lineWidth = 1;
+        roundRect(ctx, geo.x0 + 4, geo.y0 + 2, badgeW, 18, 5);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = OVERLAY_COLORS[model.kind] || colors.gold;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillText(badgeLabel, geo.x0 + 11, geo.y0 + 11);
+        ctx.restore();
+      }
+    }
+    if (state.hoverTime !== null && state.hoverKind === model.kind) {
+      var hoverIndex = nearestIndex(timesOf(model), state.hoverTime);
+      var hoverBar = hoverIndex === null ? null : model.bars[hoverIndex];
       if (hoverBar) {
         ctx.save();
         ctx.strokeStyle = "rgba(226, 232, 240, 0.22)";
@@ -8383,13 +9170,15 @@ HERAT_GOLD_CHARTS_JS = r"""
         ctx.font = "bold 10px system-ui, sans-serif";
         ctx.textAlign = "left";
         ctx.textBaseline = "bottom";
-        ctx.fillText(formatFullPrice(hoverBar.c, unitOf(model)), geo.x0 + 4, y(hoverBar.c) - 3);
+        ctx.fillText(formatFullPrice(hoverBar.c, unit), geo.x0 + 4, y(hoverBar.c) - 3);
       }
     }
   }
 
   function drawCompareChart(ctx, width, height, model) {
+    var colors = theme();
     var geo = geometry(width, height);
+    var pane = { name: "price", top: geo.y0, bottom: geo.y1 };
     var count = model.times.length;
     var view = ensureView("compare", count);
     var scale = xScale(geo, view);
@@ -8431,18 +9220,12 @@ HERAT_GOLD_CHARTS_JS = r"""
     var padding = Math.max(0.15, (highest - lowest) * 0.12);
     var yMin = lowest - padding;
     var yMax = highest + padding;
-    function y(value) {
-      return geo.y1 - ((Number(value) - yMin) / (yMax - yMin)) * (geo.y1 - geo.y0);
-    }
-    drawHorizontalGrid(ctx, geo, yMin, yMax, y, function (value) {
+    var y = makeYScale(yMin, yMax, pane.top, pane.bottom, false);
+    drawHorizontalGrid(ctx, geo, pane, niceTicks(yMin, yMax, 7), y, function (value) {
       var sign = Number(value) > 0 ? "+" : "";
       return sign + formatNumber(value, 2) + "٪";
     });
-    drawTimeGrid(ctx, geo, scale, view, function (index) {
-      var item = model.lines.abshodeh[index] || model.lines.herat[index] || model.lines.xauusd[index];
-      if (!item) return "";
-      return item.fa_time || item.fa_dt || "";
-    });
+    drawTimeGrid(ctx, geo, scale, view, model.times, null, false);
     ctx.save();
     ctx.strokeStyle = "rgba(226, 232, 240, 0.35)";
     ctx.lineWidth = 1;
@@ -8453,7 +9236,7 @@ HERAT_GOLD_CHARTS_JS = r"""
     ctx.stroke();
     ctx.restore();
     keys.forEach(function (key) {
-      drawLineSeries(ctx, scale, view, percent[key], y, COLORS.compare[key], 1.8, []);
+      drawLineSeries(ctx, scale, view, percent[key], y, OVERLAY_COLORS.compare[key], 1.8, []);
     });
     keys.forEach(function (key) {
       var line = percent[key];
@@ -8466,7 +9249,7 @@ HERAT_GOLD_CHARTS_JS = r"""
       }
       if (lastIndex === null) return;
       ctx.save();
-      ctx.fillStyle = COLORS.compare[key];
+      ctx.fillStyle = OVERLAY_COLORS.compare[key];
       ctx.beginPath();
       ctx.arc(scale.x(lastIndex), y(line[lastIndex]), 3, 0, Math.PI * 2);
       ctx.fill();
@@ -8477,7 +9260,7 @@ HERAT_GOLD_CHARTS_JS = r"""
       if (hoverIndex !== null && hoverIndex >= view.start && hoverIndex <= view.end) {
         var position = scale.x(hoverIndex);
         ctx.save();
-        ctx.strokeStyle = COLORS.crosshair;
+        ctx.strokeStyle = colors.crosshair;
         ctx.setLineDash([3, 3]);
         ctx.lineWidth = 1;
         ctx.beginPath();
@@ -8489,7 +9272,7 @@ HERAT_GOLD_CHARTS_JS = r"""
           var value = percent[key][hoverIndex];
           if (value === null || value === undefined || !isFinite(value)) return;
           ctx.save();
-          ctx.fillStyle = COLORS.compare[key];
+          ctx.fillStyle = OVERLAY_COLORS.compare[key];
           ctx.beginPath();
           ctx.arc(position, y(value), 4, 0, Math.PI * 2);
           ctx.fill();
@@ -8525,14 +9308,24 @@ HERAT_GOLD_CHARTS_JS = r"""
       return;
     }
     var unit = unitOf(model);
-    hud.innerHTML = [
+    var items = [
       hudItem("تاریخ شمسی", bar.fa_dt || ""),
       hudItem("باز", formatFullPrice(bar.o, unit)),
       hudItem("سقف", formatFullPrice(bar.h, unit)),
       hudItem("کف", formatFullPrice(bar.l, unit)),
       hudItem("بسته", formatFullPrice(bar.c, unit)),
       hudItem("حجم", formatNumber(bar.v, 0))
-    ].join("");
+    ];
+    if (state.ind.rsi && model.rsi[index] !== null && model.rsi[index] !== undefined) {
+      items.push(hudItem("RSI 14", formatNumber(model.rsi[index], 1)));
+    }
+    if (state.ind.macd && model.macd && model.macd.line) {
+      var macdValue = model.macd.line[index];
+      if (macdValue !== null && macdValue !== undefined) {
+        items.push(hudItem("MACD", formatNumber(macdValue, 2)));
+      }
+    }
+    hud.innerHTML = items.join("");
   }
 
   function updateCompareHud(model) {
@@ -8547,39 +9340,13 @@ HERAT_GOLD_CHARTS_JS = r"""
       hud.innerHTML = hudEmpty("compare");
       return;
     }
-    var view = ensureView("compare", model.times.length);
-    var labels = { abshodeh: "آب‌شده", herat: "دلار هرات", xauusd: "اونس جهانی" };
-    var units = {
-      abshodeh: "TOMAN_PER_MESGHAL_750",
-      herat: "TOMAN_PER_USD",
-      xauusd: "USD_PER_TROY_OUNCE"
-    };
     var items = [];
-    var stamp = null;
     ["abshodeh", "herat", "xauusd"].forEach(function (key) {
-      var line = model.lines[key];
-      var baseline = null;
-      for (var cursor = view.start; cursor <= view.end; cursor += 1) {
-        var candidate = line[cursor];
-        if (candidate && isFinite(candidate.c) && Number(candidate.c) !== 0) {
-          baseline = Number(candidate.c);
-          break;
-        }
-      }
-      var point = line[index];
-      if (!point) return;
-      if (!stamp && point.fa_dt) stamp = point.fa_dt;
-      if (!baseline) return;
-      var change = ((Number(point.c) - baseline) / baseline) * 100;
-      var sign = change >= 0 ? "+" : "";
-      items.push(
-        hudItem(
-          labels[key],
-          sign + formatNumber(change, 2) + "٪ · " + formatFullPrice(point.c, units[key])
-        )
-      );
+      var bar = model.lines[key][index];
+      if (!bar) return;
+      var label = key === "abshodeh" ? "آب‌شده" : key === "herat" ? "هرات" : "اونس";
+      items.push(hudItem(label, formatFullPrice(bar.c, "")));
     });
-    if (stamp) items.unshift(hudItem("تاریخ شمسی", stamp));
     hud.innerHTML = items.length ? items.join("") : hudEmpty("compare");
   }
 
@@ -8605,11 +9372,7 @@ HERAT_GOLD_CHARTS_JS = r"""
     return (
       "<span class='chart-kpi-item" +
       (tone || "") +
-      "'><b>" +
-      escapeHtml(label) +
-      "</b><em>" +
-      escapeHtml(value) +
-      "</em></span>"
+      "'><b>" + escapeHtml(label) + "</b><em>" + escapeHtml(value) + "</em></span>"
     );
   }
 
@@ -8621,16 +9384,12 @@ HERAT_GOLD_CHARTS_JS = r"""
       var summary = (doc && doc.summary) || {};
       var unit = (doc && doc.series && doc.series.unit) || "";
       var change = summary.change_pct;
-      var tone =
-        change === null || change === undefined
-          ? ""
-          : Number(change) >= 0
-          ? " is-up"
-          : " is-down";
-      var changeText =
-        change === null || change === undefined
-          ? "—"
-          : (Number(change) >= 0 ? "+" : "") + formatNumber(change, 2) + "٪";
+      var tone = change === null || change === undefined
+        ? ""
+        : Number(change) >= 0 ? " is-up" : " is-down";
+      var changeText = change === null || change === undefined
+        ? "—"
+        : (Number(change) >= 0 ? "+" : "") + formatNumber(change, 2) + "٪";
       target.innerHTML = [
         kpiItem("آخرین نرخ", formatFullPrice(summary.last_price, unit)),
         kpiItem("تغییر بازه", changeText, tone),
@@ -8639,6 +9398,51 @@ HERAT_GOLD_CHARTS_JS = r"""
         kpiItem("حجم آفر", formatNumber(summary.total_ticks, 0))
       ].join("");
     });
+    updateSpanBadges();
+    renderEffectiveBanner();
+  }
+
+  function updateSpanBadges() {
+    ["abshodeh", "herat"].forEach(function (kind) {
+      var node = document.getElementById("chart-span-" + kind);
+      if (!node) return;
+      var doc = chartDoc(kind);
+      var span = (doc && doc.window) || {};
+      if (!doc || !span.start_utc) {
+        node.textContent = "";
+        return;
+      }
+      var days = Number(span.archive_days || 0);
+      node.textContent =
+        formatNumber(days, 1) + " روز" + (span.is_full_archive ? " · کل تاریخچه" : "");
+    });
+  }
+
+  function renderEffectiveBanner() {
+    var banner = document.getElementById("charts-effective-banner");
+    if (!banner) return;
+    var doc = chartDoc("abshodeh") || chartDoc("herat");
+    if (!doc) {
+      banner.textContent = "";
+      banner.removeAttribute("data-state");
+      return;
+    }
+    var span = doc.window || {};
+    var summary = doc.summary || {};
+    var parts = [];
+    if (summary.first_fa_dt && summary.last_fa_dt) {
+      parts.push("از " + summary.first_fa_dt + " تا " + summary.last_fa_dt);
+    }
+    var days = Number(span.archive_days || 0);
+    if (days > 0) parts.push(formatNumber(days, 1) + " روز دادهٔ واقعی");
+    if (doc.effective_timeframe && doc.effective_timeframe !== doc.requested_timeframe) {
+      parts.push(
+        "تایم‌فریم مؤثر به " + faDigits(String(doc.effective_timeframe)) +
+        " ارتقا یافت تا حجم داده سبک بماند"
+      );
+    }
+    banner.textContent = parts.join(" · ");
+    banner.setAttribute("data-state", span.is_full_archive ? "archive" : "range");
   }
 
   function setStatus(mode, detail) {
@@ -8648,6 +9452,7 @@ HERAT_GOLD_CHARTS_JS = r"""
       idle: "در انتظار فعال‌سازی تب",
       loading: "در حال بارگذاری نمودار…",
       live: "جریان زنده نمودار",
+      paused: "جریان زنده متوقف شد",
       error: "خطای بارگذاری نمودار"
     };
     var text = labels[mode] || labels.live;
@@ -8660,42 +9465,82 @@ HERAT_GOLD_CHARTS_JS = r"""
   function dataUrl() {
     var studio = document.getElementById("charts-studio");
     var base = (studio && studio.getAttribute("data-chart-data-path")) || "charts/data.json";
+    var overlayVisible = state.ind.overlay;
     var params = [
       "mode=" + encodeURIComponent(state.layout),
       "tf=" + encodeURIComponent(state.tf),
       "range=" + encodeURIComponent(state.range),
       "abshodeh_series=" + encodeURIComponent(state.series.abshodeh),
       "herat_series=" + encodeURIComponent(state.series.herat),
-      "abshodeh_overlay=" + encodeURIComponent(state.ind.overlay ? "PARITY_ABSHODEH" : "NONE"),
-      "herat_overlay=" + encodeURIComponent(state.ind.overlay ? "USDT_IRT" : "NONE")
+      "abshodeh_overlay=" + encodeURIComponent(
+        overlayVisible ? state.overlay.abshodeh : "NONE"
+      ),
+      "herat_overlay=" + encodeURIComponent(
+        overlayVisible ? state.overlay.herat : "NONE"
+      )
     ];
     return base + (base.indexOf("?") === -1 ? "?" : "&") + params.join("&");
   }
 
-  function loadCharts() {
-    if (state.loading) return;
+  function applyPayload(payload) {
+    state.data.abshodeh = payload.abshodeh || null;
+    state.data.herat = payload.herat || null;
+    state.data.xauusd = payload.xauusd || null;
+    state.data.forecast_points = payload.forecast_points || [];
+    setStatus(state.paused ? "paused" : "live", payload.generated_at_utc || "");
+    updateKpis();
+    updateHoverState();
+    scheduleRender();
+  }
+
+  function loadCharts(force) {
+    var immediate = force === true;
+    if (state.loading && !immediate) return;
+    var url = dataUrl();
+    var cached = state.clientCache[url];
+    var now = Date.now();
+    var fresh = !!(cached && now - cached.at < CLIENT_CACHE_MS);
+    if (fresh) {
+      applyPayload(cached.payload);
+      if (!immediate) return;
+      if (now - cached.at < 2000) return;
+    }
+    state.requestSeq += 1;
+    var sequence = state.requestSeq;
+    if (state.controller && state.controller.abort) {
+      try {
+        state.controller.abort();
+      } catch (_error) {
+        /* an already aborted request is harmless */
+      }
+    }
+    var controller =
+      typeof window.AbortController === "function" ? new window.AbortController() : null;
+    state.controller = controller;
     state.loading = true;
     setStatus("loading");
-    fetch(dataUrl(), { cache: "no-store", credentials: "same-origin" })
+    var options = { cache: "no-store", credentials: "same-origin" };
+    if (controller) options.signal = controller.signal;
+    window
+      .fetch(url, options)
       .then(function (response) {
         if (!response.ok) throw new Error("HTTP " + response.status);
         return response.json();
       })
       .then(function (payload) {
-        state.data.abshodeh = payload.abshodeh || null;
-        state.data.herat = payload.herat || null;
-        state.data.xauusd = payload.xauusd || null;
-        state.data.forecast_points = payload.forecast_points || [];
-        setStatus("live", payload.generated_at_utc || "");
-        updateKpis();
-        updateHoverState();
-        renderAll();
+        if (sequence !== state.requestSeq) return;
+        state.clientCache[url] = { at: Date.now(), payload: payload };
+        var keys = Object.keys(state.clientCache);
+        if (keys.length > 24) delete state.clientCache[keys[0]];
+        applyPayload(payload);
       })
       .catch(function (error) {
+        if (sequence !== state.requestSeq) return;
+        if (error && error.name === "AbortError") return;
         setStatus("error", error && error.message ? error.message : "");
       })
       .then(function () {
-        state.loading = false;
+        if (sequence === state.requestSeq) state.loading = false;
       });
   }
 
@@ -8707,8 +9552,8 @@ HERAT_GOLD_CHARTS_JS = r"""
   function startPolling() {
     if (state.timer) return;
     state.timer = window.setInterval(function () {
-      if (!panelVisible()) return;
-      loadCharts();
+      if (!panelVisible() || state.paused) return;
+      loadCharts(false);
     }, POLL_MS);
   }
 
@@ -8742,34 +9587,140 @@ HERAT_GOLD_CHARTS_JS = r"""
     markPills("[data-chart-layout]", "data-chart-layout", state.layout);
   }
 
-  function pointerFraction(canvas, event, kind) {
-    var geo = geometry(canvas.clientWidth || 0, canvas.clientHeight || 0);
+  function chartMetrics(kind, canvas) {
+    var model = modelFor(kind);
+    if (!model || kind === "compare") return null;
+    var width = canvas.clientWidth || 0;
+    var height = canvas.clientHeight || state.prefs.height;
+    var layout = panesFor(width, height);
+    var view = ensureView(kind, barCount(model));
+    var bars = displayBars(model);
+    var reserve = rightReserveFor(layout.geo, model, view);
+    var scale = xScale(layout.geo, view, reserve);
+    var pane = paneOf(layout, "price");
+    var volSpace = state.ind.volume ? (pane.bottom - pane.top) * 0.18 + 8 : 6;
+    var priceBottom = pane.bottom - volSpace;
+    var range = settleRange(priceRangeFor(model, view, bars));
+    if (!range) return null;
+    return {
+      model: model,
+      layout: layout,
+      view: view,
+      bars: bars,
+      scale: scale,
+      pane: pane,
+      y: makeYScale(range.yMin, range.yMax, pane.top, priceBottom, state.scale === "log")
+    };
+  }
+
+  function indexFromX(metrics, x) {
+    var offset = Math.floor((Number(x) - metrics.layout.geo.x0) / Math.max(0.5, metrics.scale.step));
+    return clamp(metrics.view.start + offset, metrics.view.start, metrics.view.end);
+  }
+
+  function localPoint(canvas, event) {
     var rect = canvas.getBoundingClientRect();
-    var model = kind ? modelFor(kind) : null;
-    var view = model ? ensureView(kind, barCount(model)) : null;
-    var reserve = rightReserveFor(geo, model, view);
-    var effectiveW = Math.max(40, geo.plotW - reserve);
-    return clamp(
-      (event.clientX - rect.left - geo.x0) / effectiveW,
-      0,
-      1
-    );
+    return { x: event.clientX - rect.left, y: event.clientY - rect.top };
+  }
+
+  function clampView(view, count) {
+    var span = Math.max(MIN_BARS, Math.min(count, view.end - view.start + 1));
+    view.start = clamp(view.start, 0, Math.max(0, count - span));
+    view.end = view.start + span - 1;
+    view.window = span;
+    view.fullRange = view.start === 0 && view.end >= count - 1;
+    return view;
+  }
+
+  function zoomView(kind, factor) {
+    var model = modelFor(kind);
+    if (!model) return;
+    var count = barCount(model);
+    var view = ensureView(kind, count);
+    var span = Math.max(MIN_BARS, Math.round((view.end - view.start + 1) * factor));
+    span = Math.min(count, span);
+    var center = Math.round((view.start + view.end) / 2);
+    view.start = clamp(center - Math.floor(span / 2), 0, Math.max(0, count - span));
+    view.end = view.start + span - 1;
+    view.pinned = view.end >= count - 1;
+    view.fullRange = view.start === 0 && view.end >= count - 1;
+    view.window = view.end - view.start + 1;
+    scheduleRender();
+  }
+
+  function zoomAll(direction) {
+    var factor = direction === "in" ? 0.72 : 1.45;
+    ["abshodeh", "herat"].forEach(function (kind) {
+      zoomView(kind, factor);
+    });
+  }
+
+  function pinnedToLive() {
+    ["abshodeh", "herat"].forEach(function (kind) {
+      var model = modelFor(kind);
+      if (!model) return;
+      var view = ensureView(kind, barCount(model));
+      view.start = 0;
+      view.end = Math.max(0, barCount(model) - 1);
+      view.window = view.end - view.start + 1;
+      view.fullRange = true;
+      view.pinned = true;
+    });
+    scheduleRender();
+  }
+
+  function addHline(kind, price) {
+    var model = modelFor(kind);
+    if (!model || !isFinite(price)) return;
+    var code = (model.doc && model.doc.series && model.doc.series.code) || kind;
+    var lines = state.hlines[code] || [];
+    lines.push({ price: Number(price), created_at: Date.now() });
+    state.hlines[code] = lines.slice(-12);
+    saveJson(HLINES_KEY, state.hlines);
+    scheduleRender();
+  }
+
+  function clearHlines(kind) {
+    var model = modelFor(kind);
+    var code = (model && model.doc && model.doc.series && model.doc.series.code) || kind;
+    state.hlines[code] = [];
+    saveJson(HLINES_KEY, state.hlines);
+    scheduleRender();
   }
 
   function bindCanvas(kind) {
     var canvas = document.getElementById("chart-canvas-" + kind);
     if (!canvas || canvas.getAttribute("data-chart-bound") === "1") return;
     canvas.setAttribute("data-chart-bound", "1");
+
     canvas.addEventListener("pointerdown", function (event) {
-      var model = modelFor(kind);
-      if (!model) return;
-      var view = ensureView(kind, barCount(model));
-      state.drag = {
-        kind: kind,
-        x: event.clientX,
-        start: view.start,
-        end: view.end
-      };
+      var metrics = chartMetrics(kind, canvas);
+      if (!metrics) return;
+      var point = localPoint(canvas, event);
+      var rulerMode = state.tool === "ruler" || event.shiftKey;
+      if (state.tool === "hline" && !event.shiftKey) {
+        addHline(kind, priceFromY(metrics.y, point.y));
+        return;
+      }
+      if (rulerMode) {
+        var times = timesOf(metrics.model);
+        state.ruler = {
+          kind: kind,
+          x1: point.x,
+          x2: point.x,
+          price1: priceFromY(metrics.y, point.y),
+          price2: priceFromY(metrics.y, point.y),
+          t1: times[indexFromX(metrics, point.x)],
+          t2: times[indexFromX(metrics, point.x)]
+        };
+      } else {
+        state.drag = {
+          kind: kind,
+          x: event.clientX,
+          start: metrics.view.start,
+          end: metrics.view.end
+        };
+      }
       if (canvas.setPointerCapture) {
         try {
           canvas.setPointerCapture(event.pointerId);
@@ -8778,109 +9729,207 @@ HERAT_GOLD_CHARTS_JS = r"""
         }
       }
     });
+
     canvas.addEventListener("pointermove", function (event) {
-      var model = modelFor(kind);
-      if (!model) return;
-      var count = barCount(model);
-      var view = ensureView(kind, count);
+      var metrics = chartMetrics(kind, canvas);
+      if (!metrics) return;
+      var count = barCount(metrics.model);
+      if (state.ruler && state.ruler.kind === kind) {
+        var rulerPoint = localPoint(canvas, event);
+        state.ruler.x2 = rulerPoint.x;
+        state.ruler.price2 = priceFromY(metrics.y, rulerPoint.y);
+        var rulerTimes = timesOf(metrics.model);
+        state.ruler.t2 = rulerTimes[indexFromX(metrics, rulerPoint.x)];
+        scheduleRender();
+        return;
+      }
       if (state.drag && state.drag.kind === kind) {
-        var geo = geometry(canvas.clientWidth || 0, canvas.clientHeight || 0);
+        var geo = metrics.layout.geo;
         var span = Math.max(1, state.drag.end - state.drag.start + 1);
         var step = geo.plotW / span;
         var shift = Math.round((state.drag.x - event.clientX) / Math.max(1, step));
         var start = clamp(state.drag.start + shift, 0, Math.max(0, count - span));
-        view.start = start;
-        view.end = start + span - 1;
-        view.pinned = false;
-        renderAll();
+        metrics.view.start = start;
+        metrics.view.end = start + span - 1;
+        metrics.view.window = span;
+        metrics.view.pinned = metrics.view.end >= count - 1;
+        metrics.view.fullRange = metrics.view.start === 0 && metrics.view.end >= count - 1;
+        scheduleRender();
         return;
       }
-      var fraction = pointerFraction(canvas, event, kind);
-      var offset = Math.round(fraction * Math.max(0, view.end - view.start));
-      var index = clamp(view.start + offset, view.start, view.end);
-      var times = timesOf(model);
+      var point = localPoint(canvas, event);
+      var times = timesOf(metrics.model);
+      var index = indexFromX(metrics, point.x);
       state.hoverTime = times[index];
       state.hoverKind = kind;
       updateHoverState();
-      renderAll();
+      scheduleRender();
     });
+
     function finishDrag() {
       state.drag = null;
+      state.ruler = null;
+      scheduleRender();
     }
+
     canvas.addEventListener("pointerup", finishDrag);
     canvas.addEventListener("pointercancel", finishDrag);
     canvas.addEventListener("pointerleave", function () {
       state.drag = null;
+      state.ruler = null;
       state.hoverTime = null;
       state.hoverKind = null;
       updateHoverState();
-      renderAll();
+      scheduleRender();
+    });
+    canvas.addEventListener("dblclick", function () {
+      resetView(kind);
+      scheduleRender();
     });
     canvas.addEventListener(
       "wheel",
       function (event) {
+        var metrics = chartMetrics(kind, canvas);
+        if (!metrics) return;
         event.preventDefault();
-        var model = modelFor(kind);
-        if (!model) return;
-        var count = barCount(model);
-        if (count <= MIN_BARS) return;
-        var view = ensureView(kind, count);
-        var fraction = pointerFraction(canvas, event, kind);
-        var span = Math.max(1, view.end - view.start + 1);
-        var nextSpan = Math.round(
-          clamp(span * (event.deltaY > 0 ? 1.2 : 0.8333), MIN_BARS, count)
-        );
-        var anchor = view.start + fraction * (span - 1);
-        var nextStart = Math.round(
-          clamp(anchor - fraction * (nextSpan - 1), 0, Math.max(0, count - nextSpan))
-        );
-        view.start = nextStart;
-        view.end = nextStart + nextSpan - 1;
-        view.window = nextSpan;
-        view.pinned = view.end >= count - 1;
-        renderAll();
+        zoomView(kind, event.deltaY < 0 ? 0.85 : 1.18);
       },
       { passive: false }
     );
+    canvas.addEventListener("touchstart", function (event) {
+      if (event.touches.length !== 2) return;
+      state.drag = {
+        kind: kind,
+        pinch: true,
+        distance: Math.abs(event.touches[0].clientX - event.touches[1].clientX)
+      };
+    });
+    canvas.addEventListener("touchmove", function (event) {
+      if (event.touches.length !== 2 || !state.drag || !state.drag.pinch) return;
+      event.preventDefault();
+      var distance = Math.abs(event.touches[0].clientX - event.touches[1].clientX);
+      var previous = state.drag.distance || distance;
+      if (distance > previous * 1.1) zoomView(kind, 0.85);
+      else if (distance < previous * 0.9) zoomView(kind, 1.18);
+      state.drag.distance = distance;
+    });
   }
 
-  var bound = false;
+  function applyPrefs() {
+    document.querySelectorAll("#charts-studio .chart-canvas-wrap canvas").forEach(function (canvas) {
+      canvas.style.height = state.prefs.height + "px";
+    });
+    var drawer = document.getElementById("charts-prefs-drawer");
+    if (drawer) {
+      drawer.querySelectorAll("[data-chart-pref-value]").forEach(function (node) {
+        var key = node.getAttribute("data-chart-pref");
+        var value = node.getAttribute("data-chart-pref-value");
+        node.classList.toggle("is-active", String(state.prefs[key]) === value);
+      });
+      drawer.querySelectorAll("input[data-chart-pref]").forEach(function (node) {
+        node.checked = !!state.prefs[node.getAttribute("data-chart-pref")];
+      });
+    }
+    var studio = document.getElementById("charts-studio");
+    if (studio) studio.setAttribute("data-chart-theme", state.prefs.theme);
+    scheduleRender();
+  }
+
+  function loadPrefs() {
+    var stored = loadJson(PREFS_KEY);
+    if (stored) {
+      Object.keys(state.prefs).forEach(function (key) {
+        if (stored[key] === undefined) return;
+        if (key === "height") {
+          state.prefs.height = clamp(Number(stored.height) || 420, 260, 900);
+        } else if (key === "theme") {
+          state.prefs.theme = THEMES[stored.theme] ? stored.theme : "classic";
+        } else {
+          state.prefs[key] = !!stored[key];
+        }
+      });
+    }
+    var savedHlines = loadJson(HLINES_KEY);
+    if (savedHlines) {
+      Object.keys(savedHlines).forEach(function (code) {
+        if (Array.isArray(savedHlines[code])) state.hlines[code] = savedHlines[code];
+      });
+    }
+  }
+
+  function savePrefs() {
+    saveJson(PREFS_KEY, state.prefs);
+  }
+
+  function downloadPng(kind) {
+    var canvas = document.getElementById("chart-canvas-" + kind);
+    if (!canvas || !canvas.toDataURL) return;
+    try {
+      var link = document.createElement("a");
+      link.download = "herat-gold-" + kind + ".png";
+      link.href = canvas.toDataURL("image/png");
+      link.click();
+    } catch (_error) {
+      /* a tainted canvas simply cannot be exported */
+    }
+  }
+
+  function toggleFullscreen(kind) {
+    var card = document.getElementById("chart-card-" + kind);
+    if (!card) return;
+    if (document.fullscreenElement && document.exitFullscreen) {
+      document.exitFullscreen();
+      return;
+    }
+    if (card.requestFullscreen) card.requestFullscreen();
+  }
+
+  function selectLayout(value) {
+    if (!value || value === state.layout) return;
+    state.layout = value;
+    state.views = {};
+    applyLayout();
+    loadCharts(true);
+  }
+
+  function selectTimeframe(value) {
+    if (!value || value === state.tf) return;
+    state.tf = value;
+    state.views = {};
+    markPills("[data-chart-tf]", "data-chart-tf", value);
+    loadCharts(true);
+  }
+
+  function selectRange(value) {
+    if (!value || value === state.range) return;
+    state.range = value;
+    state.views = {};
+    markPills("[data-chart-range]", "data-chart-range", value);
+    loadCharts(true);
+  }
+
+  function setPaused(paused) {
+    state.paused = paused;
+    setStatus(paused ? "paused" : "live");
+    markPills("[data-chart-pause-live]", "data-chart-pause-live", paused ? "1" : "0");
+  }
 
   function bindControls() {
     var studio = document.getElementById("charts-studio");
     if (!studio) return;
     studio.querySelectorAll("[data-chart-layout]").forEach(function (node) {
       node.addEventListener("click", function () {
-        var value = node.getAttribute("data-chart-layout");
-        if (!value || value === state.layout) return;
-        state.layout = value;
-        state.views = {};
-        applyLayout();
-        if (value === "compare" && !state.data.xauusd) loadCharts();
-        else {
-          updateHoverState();
-          renderAll();
-        }
+        selectLayout(node.getAttribute("data-chart-layout"));
       });
     });
     studio.querySelectorAll("[data-chart-tf]").forEach(function (node) {
       node.addEventListener("click", function () {
-        var value = node.getAttribute("data-chart-tf");
-        if (!value || value === state.tf) return;
-        state.tf = value;
-        state.views = {};
-        markPills("[data-chart-tf]", "data-chart-tf", value);
-        loadCharts();
+        selectTimeframe(node.getAttribute("data-chart-tf"));
       });
     });
     studio.querySelectorAll("[data-chart-range]").forEach(function (node) {
       node.addEventListener("click", function () {
-        var value = node.getAttribute("data-chart-range");
-        if (!value || value === state.range) return;
-        state.range = value;
-        state.views = {};
-        markPills("[data-chart-range]", "data-chart-range", value);
-        loadCharts();
+        selectRange(node.getAttribute("data-chart-range"));
       });
     });
     studio.querySelectorAll("[data-chart-style]").forEach(function (node) {
@@ -8889,7 +9938,7 @@ HERAT_GOLD_CHARTS_JS = r"""
         if (!value || value === state.style) return;
         state.style = value;
         markPills("[data-chart-style]", "data-chart-style", value);
-        renderAll();
+        scheduleRender();
       });
     });
     studio.querySelectorAll("[data-chart-ind]").forEach(function (node) {
@@ -8899,15 +9948,60 @@ HERAT_GOLD_CHARTS_JS = r"""
         state.ind[key] = !state.ind[key];
         node.classList.toggle("is-active", state.ind[key]);
         node.setAttribute("aria-pressed", state.ind[key] ? "true" : "false");
-        if (key === "overlay") loadCharts();
-        else renderAll();
+        if (key === "overlay") loadCharts(true);
+        else scheduleRender();
+      });
+    });
+    studio.querySelectorAll("[data-chart-scale]").forEach(function (node) {
+      node.addEventListener("click", function () {
+        var value = node.getAttribute("data-chart-scale");
+        if (!value || value === state.scale) return;
+        state.scale = value;
+        markPills("[data-chart-scale]", "data-chart-scale", value);
+        scheduleRender();
+      });
+    });
+    studio.querySelectorAll("[data-chart-tool]").forEach(function (node) {
+      node.addEventListener("click", function () {
+        var value = node.getAttribute("data-chart-tool");
+        if (!value || value === state.tool) return;
+        state.tool = value;
+        markPills("[data-chart-tool]", "data-chart-tool", value);
+      });
+    });
+    studio.querySelectorAll("[data-chart-zoom]").forEach(function (node) {
+      node.addEventListener("click", function () {
+        zoomAll(node.getAttribute("data-chart-zoom"));
       });
     });
     studio.querySelectorAll("[data-chart-reset-zoom]").forEach(function (node) {
       node.addEventListener("click", function () {
         state.views = {};
-        updateHoverState();
-        renderAll();
+        pinnedToLive();
+      });
+    });
+    studio.querySelectorAll("[data-chart-snap-live]").forEach(function (node) {
+      node.addEventListener("click", function () {
+        state.views = {};
+        pinnedToLive();
+      });
+    });
+    studio.querySelectorAll("[data-chart-pause-live]").forEach(function (node) {
+      node.addEventListener("click", function () {
+        setPaused(!state.paused);
+      });
+    });
+    studio.querySelectorAll("[data-chart-refresh-now]").forEach(function (node) {
+      node.addEventListener("click", function () {
+        loadCharts(true);
+      });
+    });
+    studio.querySelectorAll("[data-chart-prefs-toggle]").forEach(function (node) {
+      node.addEventListener("click", function () {
+        var drawer = document.getElementById("charts-prefs-drawer");
+        if (!drawer) return;
+        drawer.hidden = !drawer.hidden;
+        node.classList.toggle("is-active", !drawer.hidden);
       });
     });
     studio.querySelectorAll("[data-chart-series]").forEach(function (node) {
@@ -8918,25 +10012,91 @@ HERAT_GOLD_CHARTS_JS = r"""
         if (!value || value === state.series[key]) return;
         state.series[key] = value;
         state.views = {};
-        loadCharts();
+        loadCharts(true);
+      });
+    });
+    studio.querySelectorAll("[data-chart-overlay]").forEach(function (node) {
+      node.addEventListener("change", function () {
+        var key = node.getAttribute("data-chart-overlay");
+        if (key !== "abshodeh" && key !== "herat") return;
+        state.overlay[key] = node.value || "NONE";
+        loadCharts(true);
+      });
+    });
+    studio.querySelectorAll("[data-chart-clear-hlines]").forEach(function (node) {
+      node.addEventListener("click", function () {
+        clearHlines(node.getAttribute("data-chart-clear-hlines"));
+      });
+    });
+    studio.querySelectorAll("[data-chart-png]").forEach(function (node) {
+      node.addEventListener("click", function () {
+        downloadPng(node.getAttribute("data-chart-png"));
+      });
+    });
+    studio.querySelectorAll("[data-chart-fullscreen]").forEach(function (node) {
+      node.addEventListener("click", function () {
+        toggleFullscreen(node.getAttribute("data-chart-fullscreen"));
       });
     });
   }
 
+  function bindPrefs() {
+    var drawer = document.getElementById("charts-prefs-drawer");
+    if (!drawer) return;
+    drawer.querySelectorAll("[data-chart-pref-value]").forEach(function (node) {
+      node.addEventListener("click", function () {
+        var key = node.getAttribute("data-chart-pref");
+        var value = node.getAttribute("data-chart-pref-value");
+        if (!key || value === null) return;
+        if (key === "height") {
+          state.prefs.height = clamp(Number(value) || 420, 260, 900);
+        } else if (key === "theme") {
+          state.prefs.theme = THEMES[value] ? value : "classic";
+        }
+        savePrefs();
+        applyPrefs();
+      });
+    });
+    drawer.querySelectorAll("input[data-chart-pref]").forEach(function (node) {
+      node.addEventListener("change", function () {
+        var key = node.getAttribute("data-chart-pref");
+        if (!key || !(key in state.prefs)) return;
+        state.prefs[key] = !!node.checked;
+        savePrefs();
+        applyPrefs();
+      });
+    });
+    drawer.querySelectorAll("[data-chart-prefs-reset]").forEach(function (node) {
+      node.addEventListener("click", function () {
+        state.prefs = {
+          theme: "classic", height: 420,
+          grid: true, volSplit: false, syncCrosshair: true, lastLine: true
+        };
+        savePrefs();
+        applyPrefs();
+      });
+    });
+  }
+
+  var bound = false;
+
   function boot() {
     if (!bound) {
       bound = true;
+      loadPrefs();
       bindControls();
+      bindPrefs();
       ["abshodeh", "herat", "compare"].forEach(bindCanvas);
+      applyPrefs();
       if (window.ResizeObserver) {
         var observer = new ResizeObserver(function () {
-          renderAll();
+          scheduleRender();
         });
         var stage = document.querySelector("#charts-studio .charts-stage");
         if (stage) observer.observe(stage);
       }
       window.addEventListener("resize", function () {
-        renderAll();
+        scheduleRender();
       });
     }
     if (!state.started) {
@@ -8944,7 +10104,7 @@ HERAT_GOLD_CHARTS_JS = r"""
       startPolling();
     }
     applyLayout();
-    loadCharts();
+    loadCharts(true);
   }
 
   function maybeBoot() {
@@ -11763,7 +12923,9 @@ def handler_factory(
                         query,
                         gold_intel=state.get("private_gold_intelligence"),
                     )
-                    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                    body = json.dumps(
+                        payload, ensure_ascii=False, separators=(",", ":")
+                    ).encode("utf-8")
                     status = HTTPStatus.OK
                 except (OSError, sqlite3.Error, ValueError):
                     body = json.dumps(

@@ -76,13 +76,26 @@ TIMEFRAME_SECONDS: dict[str, int] = {
 }
 TIMEFRAME_ORDER: tuple[str, ...] = ("1m", "5m", "15m", "1h", "4h", "1d")
 
+# The live archive is already longer than four months and keeps growing.  A
+# fixed ``"all"`` window would silently truncate the oldest bars, so ``"all"``
+# is an open-ended request (``RANGE_SECONDS["all"] == 0``) that starts at the
+# first stored bar.  ``ALL_RANGE_FLOOR_SECONDS`` only sets the *timeframe*
+# selection floor, never the visible history.
+ALL_RANGE_FLOOR_SECONDS = 120 * 86_400
+
 RANGE_SECONDS: dict[str, int] = {
+    "6h": 6 * 3_600,
     "1d": 86_400,
     "3d": 3 * 86_400,
     "7d": 7 * 86_400,
     "30d": 30 * 86_400,
-    "all": 120 * 86_400,
+    "90d": 90 * 86_400,
+    "all": 0,
 }
+
+# Pre-aggregated rollups keep ``"all"``/``"90d"`` requests off the hot
+# one-minute rows: the chart store maintains them incrementally on every write.
+ROLLUP_TIMEFRAMES: tuple[str, ...] = ("5m", "15m", "1h", "4h", "1d")
 
 OVERLAY_NONE = "NONE"
 OVERLAY_CARRY_FORWARD_SECONDS = 14_400
@@ -652,6 +665,51 @@ CREATE TABLE IF NOT EXISTS sync_watermarks (
     last_cursor TEXT NOT NULL DEFAULT '',
     updated_at_utc TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS rollup_bars (
+    timeframe TEXT NOT NULL,
+    series_code TEXT NOT NULL,
+    bar_epoch INTEGER NOT NULL,
+    open REAL NOT NULL,
+    high REAL NOT NULL,
+    low REAL NOT NULL,
+    close REAL NOT NULL,
+    tick_count INTEGER NOT NULL,
+    trade_count INTEGER NOT NULL DEFAULT 0,
+    buy_count INTEGER NOT NULL DEFAULT 0,
+    sell_count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (timeframe, series_code, bar_epoch)
+);
+"""
+
+_ROLLUP_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS rollup_bars (
+    timeframe TEXT NOT NULL,
+    series_code TEXT NOT NULL,
+    bar_epoch INTEGER NOT NULL,
+    open REAL NOT NULL,
+    high REAL NOT NULL,
+    low REAL NOT NULL,
+    close REAL NOT NULL,
+    tick_count INTEGER NOT NULL,
+    trade_count INTEGER NOT NULL DEFAULT 0,
+    buy_count INTEGER NOT NULL DEFAULT 0,
+    sell_count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (timeframe, series_code, bar_epoch)
+)
+"""
+
+_ROLLUP_SELECT = (
+    "SELECT bar_epoch, open, high, low, close, "
+    "tick_count, trade_count, buy_count, sell_count "
+    "FROM rollup_bars WHERE timeframe = ? AND series_code = ? AND bar_epoch >= ? "
+    "ORDER BY bar_epoch ASC"
+)
+
+_ROLLUP_INSERT = """
+INSERT OR REPLACE INTO rollup_bars(
+    timeframe, series_code, bar_epoch, open, high, low, close,
+    tick_count, trade_count, buy_count, sell_count
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 """
 
 _UPSERT_MINUTE_BAR = """
@@ -785,6 +843,160 @@ def seed_despiker_from_store(
             despiker.seed(code, int(bar_epoch), close)
         seeded[code] = len(rows)
     return seeded
+
+
+# ---------------------------------------------------------------------------
+# Pre-aggregated rollups (``rollup_bars``)
+# ---------------------------------------------------------------------------
+
+
+def ensure_rollup_table(connection: sqlite3.Connection) -> bool:
+    """Create ``rollup_bars`` when missing; ``False`` on a read-only store."""
+
+    try:
+        connection.execute(_ROLLUP_TABLE_SQL)
+    except sqlite3.Error:
+        return False
+    return True
+
+
+def _rollup_has_series(
+    store: sqlite3.Connection, timeframe: str, series_code: str
+) -> bool:
+    """True when ``rollup_bars`` already holds rows for ``(timeframe, series)``."""
+
+    try:
+        row = store.execute(
+            "SELECT 1 FROM rollup_bars WHERE timeframe = ? AND series_code = ? LIMIT 1",
+            (str(timeframe), _code(series_code)),
+        ).fetchone()
+    except sqlite3.Error:
+        return False
+    return row is not None
+
+
+def _rollup_latest_epoch(
+    store: sqlite3.Connection, timeframe: str, series_code: str
+) -> int | None:
+    try:
+        row = store.execute(
+            "SELECT MAX(bar_epoch) FROM rollup_bars "
+            "WHERE timeframe = ? AND series_code = ?",
+            (str(timeframe), _code(series_code)),
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None or row[0] is None:
+        return None
+    return int(row[0])
+
+
+def _minute_rows_from_store(
+    store: sqlite3.Connection, series_code: str, since_epoch: float | int
+) -> list[tuple[int, list[float]]]:
+    """Read canonical one-minute bars as ``aggregate_bars`` input rows."""
+
+    rows: list[tuple[int, list[float]]] = []
+    try:
+        cursor = store.execute(_MINUTE_SELECT, (_code(series_code), int(since_epoch)))
+    except sqlite3.Error:  # pragma: no cover - a broken store simply has no history
+        return rows
+    try:
+        for stored in cursor:
+            rows.append(
+                (
+                    int(stored[0]),
+                    [
+                        float(stored[1]),
+                        float(stored[2]),
+                        float(stored[3]),
+                        float(stored[4]),
+                        int(stored[5]),
+                        int(stored[6]),
+                        int(stored[7]),
+                        int(stored[8]),
+                    ],
+                )
+            )
+    finally:
+        cursor.close()
+    return rows
+
+
+def rollup_rows_for_bars(
+    bars: Sequence[Mapping[str, Any]], timeframe: str, series_code: str
+) -> list[tuple[Any, ...]]:
+    """Render rolled-up bars as ``rollup_bars`` insert tuples."""
+
+    code = _code(series_code)
+    return [
+        (
+            str(timeframe),
+            code,
+            int(bar["t"]),
+            float(bar["o"]),
+            float(bar["h"]),
+            float(bar["l"]),
+            float(bar["c"]),
+            int(bar["v"]),
+            int(bar["trades"]),
+            int(bar["buys"]),
+            int(bar["sells"]),
+        )
+        for bar in bars
+    ]
+
+
+def rebuild_rollup_bars(
+    connection: sqlite3.Connection,
+    series_codes: Sequence[str] | None = None,
+    *,
+    since_epoch: int | None = None,
+) -> dict[str, int]:
+    """Rebuild (or incrementally refresh) the pre-aggregated rollup table.
+
+    ``since_epoch`` limits the rebuild to the buckets touched by new writes; the
+    partial trailing bucket is always recomputed from its own left edge so the
+    rollup stays byte-identical to ``aggregate_bars(minute_bars)``.
+    """
+
+    if not ensure_rollup_table(connection):
+        return {}
+    if series_codes is None:
+        codes = [
+            _code(row[0])
+            for row in connection.execute(
+                "SELECT DISTINCT series_code FROM minute_bars ORDER BY series_code"
+            ).fetchall()
+            if _code(row[0])
+        ]
+    else:
+        codes = list(dict.fromkeys(_code(code) for code in series_codes if _code(code)))
+    written: dict[str, int] = {timeframe: 0 for timeframe in ROLLUP_TIMEFRAMES}
+    for code in codes:
+        for timeframe in ROLLUP_TIMEFRAMES:
+            if since_epoch is None:
+                connection.execute(
+                    "DELETE FROM rollup_bars WHERE timeframe = ? AND series_code = ?",
+                    (timeframe, code),
+                )
+                minute_rows = _minute_rows_from_store(connection, code, 0)
+            else:
+                aligned = bucket_epoch(int(since_epoch), timeframe)
+                connection.execute(
+                    "DELETE FROM rollup_bars WHERE timeframe = ? AND series_code = ? "
+                    "AND bar_epoch >= ?",
+                    (timeframe, code, aligned),
+                )
+                minute_rows = _minute_rows_from_store(connection, code, aligned)
+            bars = aggregate_bars(minute_rows, timeframe)
+            if not bars:
+                continue
+            connection.executemany(
+                _ROLLUP_INSERT, rollup_rows_for_bars(bars, timeframe, code)
+            )
+            written[timeframe] = written.get(timeframe, 0) + len(bars)
+    return written
 
 
 def _coerce_tick(
@@ -928,12 +1140,21 @@ class ChartStoreWriter:
         ]
         if rows:
             self.connection.executemany(_UPSERT_MINUTE_BAR, rows)
-        if source_name and max_epoch is not None:
-            write_watermark(self.connection, source_name, max_epoch, cursor, now=now)
-        self.connection.commit()
         series_counts: dict[str, int] = {}
         for series_code, _bar_epoch, *_rest in rows:
             series_counts[series_code] = series_counts.get(series_code, 0) + 1
+        rollup_rows: dict[str, int] = {}
+        if rows:
+            # Keep the pre-aggregated rollups in lock-step with the canonical
+            # one-minute rows so ``"all"``/``"90d"`` reads never touch them.
+            rollup_rows = rebuild_rollup_bars(
+                self.connection,
+                sorted(series_counts),
+                since_epoch=min(row[1] for row in rows),
+            )
+        if source_name and max_epoch is not None:
+            write_watermark(self.connection, source_name, max_epoch, cursor, now=now)
+        self.connection.commit()
         return {
             "bars_written": len(rows),
             "ticks_accepted": accepted,
@@ -941,6 +1162,7 @@ class ChartStoreWriter:
             "ticks_skipped": skipped,
             "repaired_million_offsets": repaired_million_offsets,
             "series_counts": series_counts,
+            "rollup_rows": dict(rollup_rows),
             "min_bar_epoch": min((row[1] for row in rows), default=None),
             "max_bar_epoch": max((row[1] for row in rows), default=None),
             "watermark_epoch": max_epoch,
@@ -990,21 +1212,80 @@ def open_market_store_readonly(
     return connection
 
 
+def _series_instrument(series_code: str) -> str | None:
+    """Map one chart series code onto the hot-store instrument it comes from."""
+
+    code = _code(series_code)
+    if code.startswith(ABSHODEH_SERIES_PREFIX):
+        return "MELTED_GOLD_PRIVATE"
+    if code.startswith("HERAT_"):
+        return "USD_HERAT"
+    if code == USDT_IRT:
+        return USDT_IRT
+    if code == XAUUSD:
+        return XAUUSD
+    return None
+
+
+def _live_instruments_for(wanted: set[str] | None) -> tuple[str, ...]:
+    """Only the instruments that can actually feed the requested series codes."""
+
+    if wanted is None:
+        return LIVE_TAIL_INSTRUMENTS
+    instruments: list[str] = []
+    if any(code.startswith(ABSHODEH_SERIES_PREFIX) for code in wanted):
+        instruments.append("MELTED_GOLD_PRIVATE")
+    if any(code.startswith("HERAT_") for code in wanted):
+        instruments.append("USD_HERAT")
+    if USDT_IRT in wanted:
+        instruments.append(USDT_IRT)
+    if XAUUSD in wanted:
+        instruments.append(XAUUSD)
+        instruments.append("PAXG_USD_PROXY")
+    return tuple(instruments)
+
+
+def _instrument_since_epoch(
+    instrument: str,
+    per_series_since: Mapping[str, float] | None,
+    since_epoch: float,
+) -> float:
+    """Per-instrument floor so a silent instrument never drags the others back."""
+
+    moments: list[float] = []
+    for code, value in (per_series_since or {}).items():
+        if value is None:
+            continue
+        mapped = _series_instrument(code)
+        if instrument == "PAXG_USD_PROXY" and mapped == XAUUSD:
+            mapped = "PAXG_USD_PROXY"
+        if mapped == instrument:
+            moments.append(float(value))
+    if moments:
+        return max(0.0, min(moments))
+    return max(0.0, float(since_epoch))
+
+
 def read_market_store_ticks(
     market_store_path: Path | str | None = None,
     *,
     since_epoch: float,
     until_epoch: float | None = None,
     series_codes: Sequence[str] | None = None,
+    per_series_since: Mapping[str, float] | None = None,
     despiker: CausalTickDespiker | None = None,
     connection: sqlite3.Connection | None = None,
 ) -> tuple[list[tuple[str, int, float, bool, str]], dict[str, Any]]:
     """Read eligible ticks from the hot store, mapped and despiked.
 
-    The rows are replayed strictly in event-time order so the despiker only ever
-    sees the past.  Companion quotes are taken from their ``MID`` side only, and
-    the PAXG proxy is folded into the ounce line exclusively while ``XAUUSD``
-    itself has been silent for more than an hour.
+    Every requested instrument is read through its own composite-index range
+    scan (``quality_state``, ``instrument``, ``event_time_utc``), so a weekend
+    that leaves ``XAUUSD`` silent for 34 hours can never force a full-table scan
+    of ``MELTED_GOLD_PRIVATE`` or ``USD_HERAT``.  ``per_series_since`` gives each
+    series its own floor; the rows are then replayed strictly in event-time
+    order so the despiker only ever sees the past.  Companion quotes are taken
+    from their ``MID`` side only, and the PAXG proxy is folded into the ounce
+    line exclusively while ``XAUUSD`` itself has been silent for over an hour.
     """
 
     diagnostics: dict[str, Any] = {
@@ -1016,6 +1297,8 @@ def read_market_store_ticks(
         "skipped": 0,
         "xau_gap_fill_ticks": 0,
         "since_utc": None,
+        "instruments": [],
+        "instrument_rows": {},
     }
     wanted = {_code(code) for code in series_codes} if series_codes else None
     owned = False
@@ -1030,37 +1313,87 @@ def read_market_store_ticks(
     ).strftime("%Y-%m-%dT%H:%M:%SZ")
     diagnostics["available"] = True
     diagnostics["since_utc"] = since_iso
-    placeholders = ", ".join("?" for _ in LIVE_TAIL_INSTRUMENTS)
-    sql = (
-        "SELECT instrument, event_time_utc, price_num, settlement_term, "
-        "trade_form, event_type, side FROM market_observations "
-        f"WHERE quality_state = 'ELIGIBLE' AND instrument IN ({placeholders}) "
-        "AND event_time_utc >= ?"
-    )
-    parameters: list[Any] = list(LIVE_TAIL_INSTRUMENTS)
-    parameters.append(since_iso)
-    if until_epoch is not None:
-        sql += " AND event_time_utc < ?"
-        parameters.append(
-            datetime.fromtimestamp(
-                float(until_epoch), tz=timezone.utc
-            ).strftime("%Y-%m-%dT%H:%M:%SZ")
-        )
-    sql += " ORDER BY event_time_utc ASC, id ASC"
+    instruments = _live_instruments_for(wanted)
+    diagnostics["instruments"] = list(instruments)
     local_despiker = despiker if despiker is not None else CausalTickDespiker()
     ticks: list[tuple[str, int, float, bool, str]] = []
-    last_xau_epoch: float | None = None
+    seeded_xau = local_despiker.last_accepted(XAUUSD)
+    last_xau_epoch: float | None = (
+        float(seeded_xau[0]) if seeded_xau is not None else None
+    )
+    until_iso: str | None = None
+    if until_epoch is not None:
+        until_iso = datetime.fromtimestamp(
+            float(until_epoch), tz=timezone.utc
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    pending: list[tuple[str, float, float, str, tuple[str, str, str]]] = []
     try:
-        cursor = store.execute(sql, parameters)
-        for row in cursor:
-            diagnostics["rows"] += 1
-            instrument = _code(row[0])
-            moment = epoch_seconds(row[1])
-            price = _number(row[2])
-            if moment is None or price is None:
-                diagnostics["skipped"] += 1
+        for instrument in instruments:
+            inst_since = _instrument_since_epoch(
+                instrument, per_series_since, since_epoch
+            )
+            if instrument == "PAXG_USD_PROXY" and last_xau_epoch is not None:
+                # The proxy is only a gap-filler: anything at or before
+                # ``last_xau_epoch + XAU_GAP_FILL_SECONDS`` can never map.
+                inst_since = max(
+                    inst_since, float(last_xau_epoch) + XAU_GAP_FILL_SECONDS
+                )
+            if until_epoch is not None and inst_since >= float(until_epoch):
+                diagnostics["instrument_rows"][instrument] = 0
                 continue
-            settlement, trade_form, event_type, side = row[3], row[4], row[5], row[6]
+            sql = (
+                "SELECT instrument, event_time_utc, price_num, settlement_term, "
+                "trade_form, event_type, side FROM market_observations "
+                "WHERE quality_state = 'ELIGIBLE' AND instrument = ? "
+                "AND event_time_utc >= ?"
+            )
+            parameters: list[Any] = [
+                instrument,
+                datetime.fromtimestamp(
+                    max(0.0, float(inst_since)), tz=timezone.utc
+                ).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            ]
+            if until_iso is not None:
+                sql += " AND event_time_utc < ?"
+                parameters.append(until_iso)
+            sql += " ORDER BY event_time_utc ASC, id ASC"
+            rows_seen = 0
+            xau_seen: float | None = None
+            cursor = store.execute(sql, parameters)
+            try:
+                for row in cursor:
+                    rows_seen += 1
+                    moment = epoch_seconds(row[1])
+                    price = _number(row[2])
+                    if moment is None or price is None:
+                        continue
+                    pending.append(
+                        (
+                            _code(row[0]),
+                            float(moment),
+                            float(price),
+                            "" if row[3] is None else str(row[3]),
+                            tuple(
+                                "" if raw is None else str(raw)
+                                for raw in (row[4], row[5], row[6])
+                            ),
+                        )
+                    )
+                    if instrument == XAUUSD and (
+                        xau_seen is None or float(moment) > xau_seen
+                    ):
+                        xau_seen = float(moment)
+            finally:
+                cursor.close()
+            diagnostics["instrument_rows"][instrument] = rows_seen
+            if xau_seen is not None:
+                last_xau_epoch = xau_seen
+        pending.sort(key=lambda item: (item[1], item[0]))
+        for instrument, moment_f, price_f, settlement, packed in pending:
+            diagnostics["rows"] += 1
+            moment = int(moment_f)
+            price = float(price_f)
+            trade_form, event_type, side = packed
             side_code = _code(side)
             if instrument in {USDT_IRT, XAUUSD, "PAXG_USD_PROXY"} and side_code not in {
                 "MID",
@@ -1100,7 +1433,6 @@ def read_market_store_ticks(
                     diagnostics["repaired_million_offsets"] += 1
                 ticks.append((code, int(moment), float(repaired), is_trade, side_code))
                 diagnostics["ticks"] += 1
-        cursor.close()
     finally:
         if owned:
             store.close()
@@ -1127,18 +1459,22 @@ def load_series_minute_bars(
     window_start_epoch: float,
     now_epoch: float,
     despiker: CausalTickDespiker | None = None,
+    chart_store: sqlite3.Connection | None = None,
+    market_store: sqlite3.Connection | None = None,
 ) -> tuple[dict[str, list[tuple[int, list[float]]]], dict[str, Any]]:
     """Load canonical one-minute bars for ``series_codes``.
 
     Stored history is read first; the live tail then fills every minute after the
     newest stored bar so a missing (or stale) SQLite backfill still yields a
-    complete live chart.
+    complete live chart.  Each series keeps its *own* live-tail cutoff, so an
+    instrument that is closed for a weekend never drags the others back in time.
     """
 
     codes = list(dict.fromkeys(_code(code) for code in series_codes))
     start = int(float(window_start_epoch))
     local_despiker = despiker if despiker is not None else CausalTickDespiker()
     minute_buckets: dict[str, dict[int, list[float]]] = {code: {} for code in codes}
+    per_series_latest: dict[str, int | None] = {code: None for code in codes}
     diagnostics: dict[str, Any] = {
         "chart_db_available": False,
         "stored_bars": 0,
@@ -1146,9 +1482,13 @@ def load_series_minute_bars(
         "live_tail": {"available": False, "ticks": 0, "rejected_spikes": 0},
     }
     latest_stored: int | None = None
-    store = open_chart_store_readonly(
-        chart_db_path if chart_db_path is not None else resolve_chart_db_path()
-    )
+    store = chart_store
+    owned_store = False
+    if store is None:
+        store = open_chart_store_readonly(
+            chart_db_path if chart_db_path is not None else resolve_chart_db_path()
+        )
+        owned_store = True
     try:
         if store is not None:
             diagnostics["chart_db_available"] = True
@@ -1157,32 +1497,28 @@ def load_series_minute_bars(
                 latest_stored = int(row[0])
             diagnostics["latest_stored_epoch"] = latest_stored
             for code in codes:
-                for stored in store.execute(_MINUTE_SELECT, (code, start)):
-                    minute_buckets[code][int(stored[0])] = [
-                        float(stored[1]),
-                        float(stored[2]),
-                        float(stored[3]),
-                        float(stored[4]),
-                        int(stored[5]),
-                        int(stored[6]),
-                        int(stored[7]),
-                        int(stored[8]),
-                    ]
+                for bar_epoch, values in _minute_rows_from_store(store, code, start):
+                    minute_buckets[code][int(bar_epoch)] = values
                     diagnostics["stored_bars"] += 1
+                    latest = per_series_latest.get(code)
+                    if latest is None or int(bar_epoch) > latest:
+                        per_series_latest[code] = int(bar_epoch)
             seed_despiker_from_store(store, local_despiker, codes)
     finally:
-        if store is not None:
+        if owned_store and store is not None:
             store.close()
     live_start = start
     per_series_cutoff: dict[str, int | None] = {}
-    per_series_start: list[int] = []
+    per_series_start: dict[str, int] = {}
     for code in codes:
-        stored_latest = max(minute_buckets.get(code, {}), default=None)
+        stored_latest = per_series_latest.get(code)
+        if stored_latest is None:
+            stored_latest = max(minute_buckets.get(code, {}), default=None)
         cutoff = None if stored_latest is None else int(stored_latest) + BAR_SECONDS
         per_series_cutoff[code] = cutoff
-        per_series_start.append(start if cutoff is None else max(start, cutoff))
+        per_series_start[code] = start if cutoff is None else max(start, cutoff)
     if per_series_start:
-        live_start = min(per_series_start)
+        live_start = min(per_series_start.values())
     elif latest_stored is not None:
         live_start = max(start, latest_stored + BAR_SECONDS)
     diagnostics["live_start_epoch"] = live_start
@@ -1192,7 +1528,9 @@ def load_series_minute_bars(
             since_epoch=live_start,
             until_epoch=float(now_epoch) + 1.0,
             series_codes=codes,
+            per_series_since=per_series_start,
             despiker=local_despiker,
+            connection=market_store,
         )
         diagnostics["live_tail"] = live_diagnostics
         already_stored = 0
@@ -1232,6 +1570,195 @@ def load_series_minute_bars(
         for code, buckets in minute_buckets.items()
     }
     return ordered, diagnostics
+
+
+def _stored_bounds(
+    store: sqlite3.Connection, series_code: str
+) -> tuple[int | None, int | None]:
+    """(earliest, newest) stored one-minute epochs for one series."""
+
+    try:
+        row = store.execute(
+            "SELECT MIN(bar_epoch), MAX(bar_epoch) FROM minute_bars "
+            "WHERE series_code = ?",
+            (_code(series_code),),
+        ).fetchone()
+    except sqlite3.Error:  # pragma: no cover - a broken store has no history
+        return None, None
+    if row is None or row[0] is None:
+        return None, None
+    return int(row[0]), int(row[1])
+
+
+def _merge_tick_into_bars(
+    buckets: dict[int, dict[str, Any]],
+    moment: int,
+    price: float,
+    is_trade: bool,
+    side: str,
+    timeframe: str,
+) -> None:
+    """Fold one live tick into the timeframe bucket it belongs to."""
+
+    bucket = bucket_epoch(moment, timeframe)
+    entry = buckets.get(bucket)
+    if entry is None:
+        buckets[bucket] = {
+            "t": bucket,
+            "o": price,
+            "h": price,
+            "l": price,
+            "c": price,
+            "v": 1,
+            "trades": 1 if is_trade else 0,
+            "buys": 1 if side == "BUY" else 0,
+            "sells": 1 if side == "SELL" else 0,
+        }
+        return
+    entry["h"] = max(float(entry["h"]), price)
+    entry["l"] = min(float(entry["l"]), price)
+    entry["c"] = price
+    entry["v"] = int(entry["v"]) + 1
+    if is_trade:
+        entry["trades"] = int(entry["trades"]) + 1
+    if side == "BUY":
+        entry["buys"] = int(entry["buys"]) + 1
+    elif side == "SELL":
+        entry["sells"] = int(entry["sells"]) + 1
+
+
+def load_series_bars(
+    series_codes: Sequence[str],
+    *,
+    timeframe: str = "5m",
+    chart_db_path: Path | str | None = None,
+    market_store_path: Path | str | None = None,
+    window_start_epoch: float,
+    now_epoch: float,
+    despiker: CausalTickDespiker | None = None,
+    chart_store: sqlite3.Connection | None = None,
+    market_store: sqlite3.Connection | None = None,
+) -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any]]:
+    """Load already-aggregated chart bars for ``series_codes`` at ``timeframe``.
+
+    The pre-aggregated ``rollup_bars`` table is used whenever it exists (and is
+    kept current by rolling up only the trailing minute rows), so an ``"all"``
+    request reads a few hundred rollup rows instead of 200k+ one-minute rows.
+    Legacy stores without rollups transparently fall back to ``aggregate_bars``.
+    """
+
+    if timeframe not in TIMEFRAME_SECONDS:
+        raise ValueError(f"unsupported timeframe: {timeframe!r}")
+    codes = list(dict.fromkeys(_code(code) for code in series_codes))
+    start = int(float(window_start_epoch))
+    local_despiker = despiker if despiker is not None else CausalTickDespiker()
+    per_code: dict[str, dict[int, dict[str, Any]]] = {code: {} for code in codes}
+    per_series_latest: dict[str, int | None] = {code: None for code in codes}
+    diagnostics: dict[str, Any] = {
+        "chart_db_available": False,
+        "stored_bars": 0,
+        "latest_stored_epoch": None,
+        "rollup_timeframes": [],
+        "live_tail": {"available": False, "ticks": 0, "rejected_spikes": 0},
+    }
+    used_rollup = False
+    store = chart_store
+    owned_store = False
+    if store is None:
+        store = open_chart_store_readonly(
+            chart_db_path if chart_db_path is not None else resolve_chart_db_path()
+        )
+        owned_store = True
+    try:
+        if store is not None:
+            diagnostics["chart_db_available"] = True
+            newest: int | None = None
+            for code in codes:
+                _earliest, latest = _stored_bounds(store, code)
+                per_series_latest[code] = latest
+                if latest is not None and (newest is None or latest > newest):
+                    newest = latest
+            diagnostics["latest_stored_epoch"] = newest
+            for code in codes:
+                buckets = per_code[code]
+                if timeframe != "1m" and _rollup_has_series(store, timeframe, code):
+                    used_rollup = True
+                    aligned = bucket_epoch(start, timeframe) if start > 0 else 0
+                    for row in store.execute(_ROLLUP_SELECT, (timeframe, code, aligned)):
+                        buckets[int(row[0])] = {
+                            "t": int(row[0]),
+                            "o": float(row[1]),
+                            "h": float(row[2]),
+                            "l": float(row[3]),
+                            "c": float(row[4]),
+                            "v": int(row[5]),
+                            "trades": int(row[6]),
+                            "buys": int(row[7]),
+                            "sells": int(row[8]),
+                        }
+                    rollup_latest = _rollup_latest_epoch(store, timeframe, code)
+                    latest = per_series_latest.get(code)
+                    if latest is not None and (
+                        rollup_latest is None or latest >= rollup_latest
+                    ):
+                        # Minutes landed in (or after) the newest rollup bucket:
+                        # recompute that bucket only and drop the stale tail.
+                        floor = aligned if rollup_latest is None else rollup_latest
+                        for bar in aggregate_bars(
+                            _minute_rows_from_store(store, code, floor), timeframe
+                        ):
+                            buckets[int(bar["t"])] = bar
+                else:
+                    minute_rows = _minute_rows_from_store(store, code, start)
+                    for bar in aggregate_bars(minute_rows, timeframe):
+                        buckets[int(bar["t"])] = bar
+                diagnostics["stored_bars"] += len(buckets)
+            seed_despiker_from_store(store, local_despiker, codes)
+    finally:
+        if owned_store and store is not None:
+            store.close()
+    if used_rollup:
+        diagnostics["rollup_timeframes"] = [timeframe]
+    per_series_cutoff: dict[str, int | None] = {}
+    per_series_since: dict[str, int] = {}
+    for code in codes:
+        stored_latest = per_series_latest.get(code)
+        if stored_latest is None:
+            stored_latest = max(per_code.get(code, {}), default=None)
+        cutoff = None if stored_latest is None else int(stored_latest) + BAR_SECONDS
+        per_series_cutoff[code] = cutoff
+        per_series_since[code] = start if cutoff is None else max(start, cutoff)
+    live_start = min(per_series_since.values()) if per_series_since else start
+    diagnostics["live_start_epoch"] = live_start
+    if live_start <= int(float(now_epoch)):
+        ticks, live_diagnostics = read_market_store_ticks(
+            market_store_path,
+            since_epoch=live_start,
+            until_epoch=float(now_epoch) + 1.0,
+            series_codes=codes,
+            per_series_since=per_series_since,
+            despiker=local_despiker,
+            connection=market_store,
+        )
+        diagnostics["live_tail"] = live_diagnostics
+        already_stored = 0
+        for code, moment, price, is_trade, side in ticks:
+            cutoff = per_series_cutoff.get(code)
+            if cutoff is not None and int(moment) < cutoff:
+                already_stored += 1
+                continue
+            buckets = per_code.setdefault(code, {})
+            _merge_tick_into_bars(
+                buckets, int(moment), float(price), is_trade, side, timeframe
+            )
+        diagnostics["live_tail"]["already_stored_ticks"] = already_stored
+    return (
+        {
+            code: [buckets[key] for key in sorted(buckets)]
+            for code, buckets in per_code.items()
+        },
+        diagnostics,
+    )
 
 
 def aggregate_bars(
@@ -1310,6 +1837,131 @@ def ema_series(values: Sequence[float], span: int) -> list[float]:
         current = alpha * float(value) + (1.0 - alpha) * current
         output.append(round(current, 2))
     return output
+
+
+def sma_series(
+    values: Sequence[float], period: int = 20
+) -> list[float | None]:
+    """Simple moving average aligned one-to-one with ``values``."""
+
+    span = max(1, int(period))
+    output: list[float | None] = []
+    running = 0.0
+    for index, value in enumerate(values):
+        running += float(value)
+        if index >= span:
+            running -= float(values[index - span])
+        if index < span - 1:
+            output.append(None)
+            continue
+        output.append(round(running / span, 4))
+    return output
+
+
+def vwap_series(
+    bars: Sequence[Mapping[str, Any]], timeframe: str
+) -> list[float | None]:
+    """Volume-weighted average price anchored to each Tehran session.
+
+    Intraday timeframes reset every Tehran midnight; ``1d`` (or wider) bars are
+    cumulative across the visible window.
+    """
+
+    output: list[float | None] = []
+    session: int | None = None
+    cumulative_pv = 0.0
+    cumulative_volume = 0.0
+    for bar in bars:
+        moment = int(bar["t"])
+        if timeframe != "1d":
+            anchor = bucket_epoch(moment, "1d")
+            if anchor != session:
+                session = anchor
+                cumulative_pv = 0.0
+                cumulative_volume = 0.0
+        typical = (
+            float(bar["h"]) + float(bar["l"]) + float(bar["c"])
+        ) / 3.0
+        weight = max(1.0, float(bar.get("v") or 0.0))
+        cumulative_pv += typical * weight
+        cumulative_volume += weight
+        output.append(
+            round(cumulative_pv / cumulative_volume, 2) if cumulative_volume else None
+        )
+    return output
+
+
+def rsi_series(
+    values: Sequence[float], period: int = 14
+) -> list[float | None]:
+    """Wilder RSI in ``0..100``; ``None`` until ``period`` changes exist."""
+
+    span = max(1, int(period))
+    output: list[float | None] = []
+    if not values:
+        return output
+    gains = 0.0
+    losses = 0.0
+    average_gain: float | None = None
+    average_loss: float | None = None
+    for index in range(len(values)):
+        if index == 0:
+            output.append(None)
+            continue
+        change = float(values[index]) - float(values[index - 1])
+        gain = max(change, 0.0)
+        loss = max(-change, 0.0)
+        if average_gain is None:
+            gains += gain
+            losses += loss
+            if index < span:
+                output.append(None)
+                continue
+            average_gain = gains / span
+            average_loss = losses / span
+        else:
+            average_gain = (average_gain * (span - 1) + gain) / span
+            average_loss = (average_loss * (span - 1) + loss) / span
+        if average_loss == 0.0:
+            output.append(100.0 if average_gain > 0.0 else 50.0)
+            continue
+        ratio = average_gain / average_loss
+        output.append(round(100.0 - 100.0 / (1.0 + ratio), 2))
+    return output
+
+
+def _ema_unrounded(values: Sequence[float], span: int) -> list[float]:
+    alpha = 2.0 / (float(span) + 1.0)
+    output: list[float] = []
+    current: float | None = None
+    for value in values:
+        current = (
+            float(value)
+            if current is None
+            else alpha * float(value) + (1.0 - alpha) * current
+        )
+        output.append(current)
+    return output
+
+
+def macd_series(
+    values: Sequence[float],
+    fast: int = 12,
+    slow: int = 26,
+    signal: int = 9,
+) -> dict[str, list[float | None]]:
+    """MACD line, signal line and histogram, aligned with ``values``."""
+
+    if not values:
+        return {"line": [], "signal": [], "hist": []}
+    fast_ema = _ema_unrounded(values, fast)
+    slow_ema = _ema_unrounded(values, slow)
+    line = [round(fast_ema[index] - slow_ema[index], 4) for index in range(len(values))]
+    signal_line = [
+        round(value, 4) for value in _ema_unrounded(line, signal)
+    ]
+    hist = [round(line[index] - signal_line[index], 4) for index in range(len(line))]
+    return {"line": line, "signal": signal_line, "hist": hist}
 
 
 def bollinger_bands(
@@ -1399,6 +2051,35 @@ def overlay_points(
     ]
 
 
+def overlay_points_from_bars(
+    overlay_code: str,
+    bars: Sequence[Mapping[str, Any]],
+    bars_by_series: Mapping[str, Sequence[Mapping[str, Any]]],
+) -> list[dict[str, Any]]:
+    """Align an already-aggregated overlay series (or the parity) onto ``bars``."""
+
+    target_times = [int(bar["t"]) for bar in bars]
+    if overlay_code == PARITY_ABSHODEH:
+        xau_values = carried_values(target_times, bars_by_series.get(XAUUSD) or ())
+        herat_values = carried_values(
+            target_times, bars_by_series.get(HERAT_PAPER_TOMORROW) or ()
+        )
+        points: list[dict[str, Any]] = []
+        for moment, xau_value, herat_value in zip(
+            target_times, xau_values, herat_values
+        ):
+            parity = parity_price_toman(xau_value, herat_value)
+            points.append(
+                {"t": moment, "value": None if parity is None else round(parity, 2)}
+            )
+        return points
+    source_bars = bars_by_series.get(overlay_code) or ()
+    return [
+        {"t": moment, "value": None if value is None else round(value, 2)}
+        for moment, value in zip(target_times, carried_values(target_times, source_bars))
+    ]
+
+
 def forecast_points(
     series_code: str,
     last_bar_epoch: int | None,
@@ -1451,11 +2132,25 @@ def forecast_points(
 
 
 def effective_timeframe(
-    timeframe: str, range_code: str, max_bars: int
+    timeframe: str,
+    range_code: str,
+    max_bars: int,
+    *,
+    actual_span_seconds: float | None = None,
 ) -> str:
-    """Upgrade the timeframe until the payload stays under ``max_bars``."""
+    """Upgrade the timeframe until the payload stays under ``max_bars``.
 
-    range_seconds = RANGE_SECONDS[range_code]
+    ``"all"`` is open-ended: it uses the *real* archive span (floored at
+    ``ALL_RANGE_FLOOR_SECONDS``) to pick a timeframe, so the payload is bounded
+    without ever dropping the oldest stored bars.
+    """
+
+    if range_code == "all":
+        range_seconds = max(
+            int(ALL_RANGE_FLOOR_SECONDS), int(actual_span_seconds or 0)
+        )
+    else:
+        range_seconds = RANGE_SECONDS[range_code]
     position = TIMEFRAME_ORDER.index(timeframe)
     while (
         range_seconds // TIMEFRAME_SECONDS[TIMEFRAME_ORDER[position]] > max_bars
@@ -1515,60 +2210,48 @@ def _summary(
 # ---------------------------------------------------------------------------
 
 
-def query_chart_data(
-    series_code: str = ABSHODEH_PAPER_TOMORROW,
-    timeframe: str = "5m",
-    range_code: str = "3d",
-    overlay_code: str | None = None,
-    *,
-    max_bars: int = MAX_BARS_DEFAULT,
-    chart_db_path: Path | str | None = None,
-    market_store_path: Path | str | None = None,
-    gold_intel: Mapping[str, Any] | None = None,
-    now_utc: datetime | None = None,
-) -> dict[str, Any]:
-    """Return one causal OHLCV chart document for the Chart Studio.
+def _needed_series(code: str, overlay: str | None) -> list[str]:
+    """Every stored series a single document needs to be drawn."""
 
-    The document carries Jalali-stamped bars, EMA20/EMA50, Bollinger bands, an
-    optional cross-market overlay, the model forecast trajectory and a summary.
-    History comes from the canonical one-minute store; the live tail is merged
-    from ``market-store.sqlite`` on every call, so a chart never waits for the
-    next backfill to show the current price.
-    """
-
-    code = _code(series_code)
-    spec = CHART_SERIES_SPECS.get(code)
-    if spec is None or spec["synthetic"]:
-        raise ValueError(f"unknown chart series: {series_code!r}")
-    requested_timeframe = str(timeframe or "5m").strip().lower()
-    if requested_timeframe not in TIMEFRAME_SECONDS:
-        raise ValueError(f"unsupported timeframe: {timeframe!r}")
-    range_key = str(range_code or "3d").strip().lower()
-    if range_key not in RANGE_SECONDS:
-        raise ValueError(f"unsupported range: {range_code!r}")
-    cap = max(10, int(max_bars))
-    effective = effective_timeframe(requested_timeframe, range_key, cap)
-    overlay = _normalize_overlay(overlay_code)
-    if overlay == code:
-        overlay = None
-    moment_now = utc_datetime(now_utc or datetime.now(timezone.utc))
-    now_epoch = moment_now.timestamp()
-    range_seconds = RANGE_SECONDS[range_key]
-    window_start = now_epoch - range_seconds
     needed: list[str] = [code]
-    if overlay is not None:
+    if overlay is not None and overlay != code:
         if overlay == PARITY_ABSHODEH:
             needed.extend([XAUUSD, HERAT_PAPER_TOMORROW])
         else:
             needed.append(overlay)
-    minute_bars_by_series, diagnostics = load_series_minute_bars(
-        needed,
-        chart_db_path=chart_db_path,
-        market_store_path=market_store_path,
-        window_start_epoch=window_start,
-        now_epoch=now_epoch,
-    )
-    bars = aggregate_bars(minute_bars_by_series.get(code, ()), effective)
+    return needed
+
+
+def _series_span_seconds(
+    store: sqlite3.Connection, series_code: str, now_epoch: float
+) -> float | None:
+    """Real stored lookback for one series, used to size an ``"all"`` request."""
+
+    earliest, _latest = _stored_bounds(store, series_code)
+    if earliest is None:
+        return None
+    return max(0.0, float(now_epoch) - float(earliest))
+
+
+def _chart_document(
+    *,
+    code: str,
+    overlay: str | None,
+    requested_timeframe: str,
+    effective: str,
+    range_key: str,
+    range_seconds: int,
+    window_start: float,
+    bars_by_code: Mapping[str, Sequence[Mapping[str, Any]]],
+    diagnostics: Mapping[str, Any],
+    moment_now: datetime,
+    cap: int,
+    gold_intel: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Assemble one Chart Studio document from already-aggregated bars."""
+
+    spec = CHART_SERIES_SPECS[code]
+    bars = list(bars_by_code.get(code) or ())
     if len(bars) > cap:
         bars = bars[-cap:]
     payload = [bar_payload(bar, effective) for bar in bars]
@@ -1576,9 +2259,21 @@ def query_chart_data(
     bb_upper, bb_lower = bollinger_bands(closes)
     overlay_series: list[dict[str, Any]] = []
     if overlay is not None:
-        overlay_series = overlay_points(overlay, bars, minute_bars_by_series, effective)
+        overlay_series = overlay_points_from_bars(overlay, bars, bars_by_code)
     last_bar_epoch = int(bars[-1]["t"]) if bars else None
-    document = {
+    if range_key == "all":
+        span_seconds = (
+            max(0, int(bars[-1]["t"]) - int(bars[0]["t"])) if bars else 0
+        )
+        start_utc = (
+            iso_utc(datetime.fromtimestamp(int(bars[0]["t"]), tz=timezone.utc))
+            if bars
+            else iso_utc(datetime.fromtimestamp(window_start, tz=timezone.utc))
+        )
+    else:
+        span_seconds = int(range_seconds)
+        start_utc = iso_utc(datetime.fromtimestamp(window_start, tz=timezone.utc))
+    return {
         "schema_version": CHART_ENGINE_VERSION,
         "generated_at_utc": iso_utc(moment_now),
         "series": {
@@ -1598,21 +2293,28 @@ def query_chart_data(
             CHART_SERIES_SPECS[overlay]["label_fa"] if overlay is not None else None
         ),
         "window": {
-            "start_utc": iso_utc(
-                datetime.fromtimestamp(window_start, tz=timezone.utc)
-            ),
+            "start_utc": start_utc,
             "end_utc": iso_utc(moment_now),
-            "seconds": int(range_seconds),
+            "seconds": span_seconds,
+            "archive_days": (
+                round(span_seconds / 86_400.0, 1) if span_seconds > 0 else 0.0
+            ),
+            "is_full_archive": bool(range_key == "all"),
         },
         "bars": payload,
         "ema20": ema_series(closes, 20),
         "ema50": ema_series(closes, 50),
+        "ema200": ema_series(closes, 200),
+        "sma20": sma_series(closes, 20),
+        "vwap": vwap_series(bars, effective),
+        "rsi14": rsi_series(closes, 14),
+        "macd": macd_series(closes),
         "bb_upper": bb_upper,
         "bb_lower": bb_lower,
         "overlay": overlay_series,
         "forecast_points": forecast_points(code, last_bar_epoch, gold_intel),
         "summary": _summary(bars, payload),
-        "diagnostics": diagnostics,
+        "diagnostics": dict(diagnostics),
         "options": {
             "timeframes": list(TIMEFRAME_ORDER),
             "ranges": list(RANGE_SECONDS),
@@ -1620,4 +2322,139 @@ def query_chart_data(
             "max_bars": cap,
         },
     }
-    return document
+
+def query_chart_bundle(
+    requests: Sequence[tuple[str, str, str | None]],
+    *,
+    timeframe: str = "5m",
+    range_code: str = "3d",
+    max_bars: int = MAX_BARS_DEFAULT,
+    chart_db_path: Path | str | None = None,
+    market_store_path: Path | str | None = None,
+    gold_intel: Mapping[str, Any] | None = None,
+    now_utc: datetime | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Build several chart documents from ONE chart-store and ONE hot-store read.
+
+    ``requests`` is a sequence of ``(key, series_code, overlay_code)`` tuples.
+    Every unique series is loaded exactly once, so a ``compare`` page (melted
+    gold + Herat + parity + tether + ounce) no longer scans SQLite three times.
+    """
+
+    requested_timeframe = str(timeframe or "5m").strip().lower()
+    if requested_timeframe not in TIMEFRAME_SECONDS:
+        raise ValueError(f"unsupported timeframe: {timeframe!r}")
+    range_key = str(range_code or "3d").strip().lower()
+    if range_key not in RANGE_SECONDS:
+        raise ValueError(f"unsupported range: {range_code!r}")
+    cap = max(10, int(max_bars))
+    moment_now = utc_datetime(now_utc or datetime.now(timezone.utc))
+    now_epoch = moment_now.timestamp()
+    range_seconds = RANGE_SECONDS[range_key]
+    window_start = 0.0 if range_key == "all" else now_epoch - float(range_seconds)
+    normalized: list[tuple[str, str, str | None]] = []
+    for entry in requests:
+        values = list(entry)
+        while len(values) < 3:
+            values.append(None)
+        key, series_code, overlay_code = values[0], values[1], values[2]
+        code = _code(series_code)
+        spec = CHART_SERIES_SPECS.get(code)
+        if spec is None or spec["synthetic"]:
+            raise ValueError(f"unknown chart series: {series_code!r}")
+        overlay = _normalize_overlay(overlay_code)
+        if overlay == code:
+            overlay = None
+        normalized.append((str(key), code, overlay))
+    resolved_chart_db = (
+        chart_db_path if chart_db_path is not None else resolve_chart_db_path()
+    )
+    chart_store = open_chart_store_readonly(resolved_chart_db)
+    market_store = open_market_store_readonly(market_store_path)
+    try:
+        effective_by_code: dict[str, str] = {}
+        for _key, code, _overlay in normalized:
+            if code in effective_by_code:
+                continue
+            span: float | None = None
+            if range_key == "all" and chart_store is not None:
+                span = _series_span_seconds(chart_store, code, now_epoch)
+            effective_by_code[code] = effective_timeframe(
+                requested_timeframe, range_key, cap, actual_span_seconds=span
+            )
+        groups: dict[str, set[str]] = {}
+        for _key, code, overlay in normalized:
+            bucket = groups.setdefault(effective_by_code[code], set())
+            bucket.update(_needed_series(code, overlay))
+        frames: dict[str, tuple[dict[str, list[dict[str, Any]]], dict[str, Any]]] = {}
+        for group_timeframe, codes in groups.items():
+            frames[group_timeframe] = load_series_bars(
+                sorted(codes),
+                timeframe=group_timeframe,
+                chart_db_path=resolved_chart_db,
+                market_store_path=market_store_path,
+                window_start_epoch=window_start,
+                now_epoch=now_epoch,
+                chart_store=chart_store,
+                market_store=market_store,
+            )
+        documents: dict[str, dict[str, Any]] = {}
+        for key, code, overlay in normalized:
+            effective = effective_by_code[code]
+            bars_by_code, diagnostics = frames[effective]
+            documents[key] = _chart_document(
+                code=code,
+                overlay=overlay,
+                requested_timeframe=requested_timeframe,
+                effective=effective,
+                range_key=range_key,
+                range_seconds=range_seconds,
+                window_start=window_start,
+                bars_by_code=bars_by_code,
+                diagnostics=diagnostics,
+                moment_now=moment_now,
+                cap=cap,
+                gold_intel=gold_intel,
+            )
+        return documents
+    finally:
+        if chart_store is not None:
+            chart_store.close()
+        if market_store is not None:
+            market_store.close()
+
+
+def query_chart_data(
+    series_code: str = ABSHODEH_PAPER_TOMORROW,
+    timeframe: str = "5m",
+    range_code: str = "3d",
+    overlay_code: str | None = None,
+    *,
+    max_bars: int = MAX_BARS_DEFAULT,
+    chart_db_path: Path | str | None = None,
+    market_store_path: Path | str | None = None,
+    gold_intel: Mapping[str, Any] | None = None,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Return one causal OHLCV chart document for the Chart Studio.
+
+    The document carries Jalali-stamped bars, EMA20/50/200, SMA20, session VWAP,
+    RSI14, MACD, Bollinger bands, an optional cross-market overlay, the model
+    forecast trajectory and a summary.  History comes from the canonical
+    one-minute store (read through the pre-aggregated ``rollup_bars`` table) and
+    the live tail is merged from ``market-store.sqlite`` on every call, so a
+    chart never waits for the next backfill to show the current price.
+    """
+
+    documents = query_chart_bundle(
+        [("main", series_code, overlay_code)],
+        timeframe=timeframe,
+        range_code=range_code,
+        max_bars=max_bars,
+        chart_db_path=chart_db_path,
+        market_store_path=market_store_path,
+        gold_intel=gold_intel,
+        now_utc=now_utc,
+    )
+    return documents["main"]
+

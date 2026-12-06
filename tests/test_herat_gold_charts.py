@@ -20,6 +20,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -1975,5 +1976,820 @@ class ChartsStudioInlineAssetTests(unittest.TestCase):
         self.assertEqual(extracted.count("{"), extracted.count("}"))
 
 
+# ---------------------------------------------------------------------------
+# 8. Stage 9: rollup_bars, true "all" archive, tail isolation and indicators
+# ---------------------------------------------------------------------------
+
+
+class AllRangeArchiveTests(ChartEngineTestCase):
+    """``"all"`` is open-ended: it must never truncate early history."""
+
+    START = datetime(2026, 6, 1, tzinfo=UTC)
+    BASE = 100_000_000.0
+
+    def _hourly_ticks(self, days: int) -> list[tuple]:
+        ticks: list[tuple] = []
+        for hour in range(days * 24):
+            moment = self.START + timedelta(hours=hour)
+            ticks.append(
+                (
+                    engine.ABSHODEH_PAPER_TOMORROW,
+                    int(moment.timestamp()),
+                    self.BASE + hour * 1_000.0,
+                    False,
+                    "SELL",
+                )
+            )
+        return ticks
+
+    def test_all_range_keeps_more_than_one_hundred_and_twenty_days(self) -> None:
+        db_path = self.write_chart_store("stage9-all.sqlite3", self._hourly_ticks(150))
+        document = engine.query_chart_data(
+            engine.ABSHODEH_PAPER_TOMORROW,
+            "1m",
+            "all",
+            max_bars=750,
+            chart_db_path=db_path,
+            market_store_path=self.path("missing-market-store.sqlite3"),
+            now_utc=self.START + timedelta(days=151),
+        )
+        bars = document["bars"]
+        self.assertEqual(document["timeframe"], "1d")
+        self.assertGreaterEqual(len(bars), 145)
+        self.assertLessEqual(len(bars), 750)
+        span_days = (bars[-1]["t"] - bars[0]["t"]) / 86_400.0
+        self.assertGreater(span_days, 145.0)
+        self.assertEqual(
+            bars[0]["t"],
+            engine.bucket_epoch(int(self.START.timestamp()), "1d"),
+        )
+        self.assertEqual(bars[-1]["c"], self.BASE + (150 * 24 - 1) * 1_000.0)
+        window = document["window"]
+        self.assertTrue(window["is_full_archive"])
+        self.assertGreaterEqual(window["archive_days"], 145.0)
+        self.assertEqual(window["seconds"], bars[-1]["t"] - bars[0]["t"])
+        self.assertTrue(window["start_utc"].startswith("2026-"))
+
+    def test_all_range_metadata_for_fixed_ranges(self) -> None:
+        db_path = self.write_chart_store("stage9-fixed.sqlite3", self._hourly_ticks(3))
+        document = engine.query_chart_data(
+            engine.ABSHODEH_PAPER_TOMORROW,
+            "1h",
+            "3d",
+            max_bars=5_000,
+            chart_db_path=db_path,
+            market_store_path=self.path("missing-market-store.sqlite3"),
+            now_utc=self.START + timedelta(days=3),
+        )
+        window = document["window"]
+        self.assertFalse(window["is_full_archive"])
+        self.assertEqual(window["seconds"], 3 * 86_400)
+        self.assertEqual(window["archive_days"], 3.0)
+        self.assertEqual(document["timeframe"], "1h")
+
+    def test_effective_timeframe_scales_with_the_real_archive(self) -> None:
+        self.assertEqual(
+            engine.effective_timeframe("1m", "all", 750, actual_span_seconds=None),
+            "4h",
+        )
+        self.assertEqual(
+            engine.effective_timeframe(
+                "1m", "all", 750, actual_span_seconds=108 * 86_400
+            ),
+            "4h",
+        )
+        self.assertEqual(
+            engine.effective_timeframe(
+                "1m", "all", 750, actual_span_seconds=150 * 86_400
+            ),
+            "1d",
+        )
+        self.assertEqual(engine.effective_timeframe("1m", "6h", 750), "1m")
+        self.assertEqual(engine.effective_timeframe("1m", "90d", 750), "4h")
+        self.assertEqual(engine.RANGE_SECONDS["all"], 0)
+        self.assertEqual(engine.ALL_RANGE_FLOOR_SECONDS, 120 * 86_400)
+        self.assertEqual(
+            set(engine.RANGE_SECONDS),
+            {"6h", "1d", "3d", "7d", "30d", "90d", "all"},
+        )
+
+
+class LiveTailIsolationTests(ChartEngineTestCase):
+    """A weekend-silent instrument must not drag the other series back in time."""
+
+    START = datetime(2026, 12, 4, 12, 0, tzinfo=UTC)
+
+    def setUp(self) -> None:
+        super().setUp()
+        observations = []
+        for minute in range(0, 34 * 60):
+            moment = self.START + timedelta(minutes=minute)
+            observations.append(
+                _observation(
+                    f"gold-{minute}", moment, price=114_000_000.0 + minute * 10.0
+                )
+            )
+        observations.append(
+            _observation(
+                "ounce-open",
+                self.START,
+                instrument="XAUUSD",
+                price=4_000.0,
+                settlement="SPOT",
+                trade_form="NOT_APPLICABLE",
+                event_type="QUOTE",
+                side="MID",
+            )
+        )
+        self.store = self.path("isolation/market-store.sqlite")
+        _write_market_store(self.store, observations)
+
+    def test_per_series_since_limits_each_instrument_scan(self) -> None:
+        now_epoch = (self.START + timedelta(minutes=34 * 60)).timestamp()
+        window_start = now_epoch - 34 * 3600
+        _legacy_ticks, legacy = engine.read_market_store_ticks(
+            self.store,
+            since_epoch=window_start,
+            series_codes=[engine.ABSHODEH_PAPER_TOMORROW, engine.XAUUSD],
+        )
+        self.assertGreaterEqual(
+            legacy["instrument_rows"]["MELTED_GOLD_PRIVATE"], 34 * 60
+        )
+        recent_start = now_epoch - 3600
+        _ticks, isolated = engine.read_market_store_ticks(
+            self.store,
+            since_epoch=window_start,
+            series_codes=[engine.ABSHODEH_PAPER_TOMORROW, engine.XAUUSD],
+            per_series_since={
+                engine.ABSHODEH_PAPER_TOMORROW: recent_start,
+                engine.XAUUSD: window_start,
+            },
+        )
+        self.assertLessEqual(isolated["instrument_rows"]["MELTED_GOLD_PRIVATE"], 61)
+        self.assertLess(
+            isolated["instrument_rows"]["MELTED_GOLD_PRIVATE"],
+            legacy["instrument_rows"]["MELTED_GOLD_PRIVATE"],
+        )
+        self.assertEqual(isolated["instruments"][0], "MELTED_GOLD_PRIVATE")
+        self.assertIn("XAUUSD", isolated["instruments"])
+        self.assertNotIn("USD_HERAT", isolated["instruments"])
+        self.assertGreater(isolated["ticks"], 0)
+
+    def test_paxg_proxy_only_fills_real_xau_gaps(self) -> None:
+        store = self.path("paxg/market-store.sqlite")
+        observations = [
+            _observation(
+                "xau-open",
+                self.START,
+                instrument="XAUUSD",
+                price=4_000.0,
+                settlement="SPOT",
+                trade_form="NOT_APPLICABLE",
+                event_type="QUOTE",
+                side="MID",
+            ),
+            _observation(
+                "paxg-inside-gap",
+                self.START + timedelta(minutes=30),
+                instrument="PAXG_USD_PROXY",
+                price=4_010.0,
+                settlement="SPOT",
+                trade_form="NOT_APPLICABLE",
+                event_type="QUOTE",
+                side="MID",
+            ),
+            _observation(
+                "paxg-after-gap",
+                self.START + timedelta(hours=3),
+                instrument="PAXG_USD_PROXY",
+                price=4_020.0,
+                settlement="SPOT",
+                trade_form="NOT_APPLICABLE",
+                event_type="QUOTE",
+                side="MID",
+            ),
+        ]
+        _write_market_store(store, observations)
+        ticks, diagnostics = engine.read_market_store_ticks(
+            store,
+            since_epoch=self.START.timestamp(),
+            series_codes=[engine.XAUUSD],
+        )
+        prices = [tick[2] for tick in ticks if tick[0] == engine.XAUUSD]
+        self.assertEqual(prices, [4_000.0, 4_020.0])
+        self.assertEqual(diagnostics["xau_gap_fill_ticks"], 1)
+        self.assertEqual(diagnostics["instrument_rows"]["PAXG_USD_PROXY"], 1)
+
+    def test_query_only_reads_the_instruments_it_needs(self) -> None:
+        chart_db = self.write_chart_store(
+            "isolation-history.sqlite3", _minute_ticks(self.START, 30)
+        )
+        document = engine.query_chart_data(
+            engine.ABSHODEH_PAPER_TOMORROW,
+            "1m",
+            "1d",
+            max_bars=5_000,
+            chart_db_path=chart_db,
+            market_store_path=self.store,
+            now_utc=self.START + timedelta(minutes=31),
+        )
+        live_tail = document["diagnostics"]["live_tail"]
+        self.assertEqual(live_tail["instruments"], ["MELTED_GOLD_PRIVATE"])
+        self.assertLessEqual(live_tail["instrument_rows"]["MELTED_GOLD_PRIVATE"], 5)
+        self.assertGreaterEqual(len(document["bars"]), 30)
+
+
+class Stage9IndicatorTests(unittest.TestCase):
+    """SMA / VWAP / RSI / MACD are pure, aligned and bounded."""
+
+    def test_sma_series_is_aligned_and_lagged(self) -> None:
+        self.assertEqual(engine.sma_series([], 20), [])
+        values = [float(index) for index in range(10)]
+        sma = engine.sma_series(values, 4)
+        self.assertEqual(len(sma), 10)
+        self.assertEqual(sma[:3], [None, None, None])
+        self.assertEqual(sma[3], 1.5)
+        self.assertEqual(sma[9], 7.5)
+
+    def test_vwap_resets_each_tehran_session(self) -> None:
+        start = datetime(2026, 12, 1, 20, 0, tzinfo=UTC)
+        bars = []
+        for minute in range(120):
+            moment = start + timedelta(minutes=minute)
+            bars.append(
+                {
+                    "t": int(moment.timestamp()),
+                    "o": 100.0,
+                    "h": 101.0,
+                    "l": 99.0,
+                    "c": 100.0,
+                    "v": 3,
+                }
+            )
+        intraday = engine.vwap_series(bars, "5m")
+        self.assertEqual(len(intraday), len(bars))
+        self.assertAlmostEqual(intraday[0], 100.0, places=2)
+        self.assertAlmostEqual(intraday[-1], 100.0, places=2)
+        daily = engine.vwap_series(bars, "1d")
+        self.assertTrue(all(value is not None for value in daily))
+
+    def test_rsi_is_bounded_and_delayed(self) -> None:
+        flat = engine.rsi_series([100.0] * 20, 14)
+        self.assertEqual(len(flat), 20)
+        self.assertIsNone(flat[0])
+        self.assertAlmostEqual(flat[-1], 50.0, places=2)
+        rising = engine.rsi_series([float(index) for index in range(40)], 14)
+        self.assertIsNone(rising[13])
+        self.assertIsNotNone(rising[14])
+        self.assertAlmostEqual(rising[-1], 100.0, places=2)
+        for value in rising:
+            if value is None:
+                continue
+            self.assertGreaterEqual(value, 0.0)
+            self.assertLessEqual(value, 100.0)
+
+    def test_macd_returns_three_aligned_series(self) -> None:
+        values = [100.0 + index * 0.5 for index in range(80)]
+        macd = engine.macd_series(values)
+        self.assertEqual(set(macd), {"line", "signal", "hist"})
+        for key in ("line", "signal", "hist"):
+            self.assertEqual(len(macd[key]), len(values))
+            for value in macd[key]:
+                self.assertIsNotNone(value)
+        self.assertGreater(macd["line"][-1], 0.0)
+        self.assertAlmostEqual(
+            macd["hist"][-1], macd["line"][-1] - macd["signal"][-1], places=3
+        )
+        self.assertEqual(
+            engine.macd_series([]), {"line": [], "signal": [], "hist": []}
+        )
+
+    def test_documents_carry_every_indicator(self) -> None:
+        root = Path(tempfile.mkdtemp(prefix="stage9-indicators-", dir=str(REPO_ROOT)))
+        self.addCleanup(shutil.rmtree, root, True)
+        start = datetime(2026, 12, 1, 20, 0, tzinfo=UTC)
+        writer = engine.ChartStoreWriter(root / "indicators.sqlite3")
+        try:
+            writer.write_ticks(_minute_ticks(start, 90))
+        finally:
+            writer.close()
+        document = engine.query_chart_data(
+            engine.ABSHODEH_PAPER_TOMORROW,
+            "5m",
+            "1d",
+            max_bars=5_000,
+            chart_db_path=root / "indicators.sqlite3",
+            market_store_path=root / "absent.sqlite3",
+            now_utc=start + timedelta(minutes=91),
+        )
+        bar_count = len(document["bars"])
+        for key in ("sma20", "ema200", "vwap", "rsi14"):
+            self.assertEqual(len(document[key]), bar_count, key)
+        for key in ("line", "signal", "hist"):
+            self.assertEqual(len(document["macd"][key]), bar_count, key)
+        for value in document["rsi14"]:
+            if value is None:
+                continue
+            self.assertGreaterEqual(value, 0.0)
+            self.assertLessEqual(value, 100.0)
+
+
+class RollupBarTests(ChartEngineTestCase):
+    """``rollup_bars`` must equal ``aggregate_bars`` for every timeframe."""
+
+    START = datetime(2026, 12, 1, 20, 0, tzinfo=UTC)
+
+    def _rollup_rows(self, db_path: Path, timeframe: str) -> list[dict]:
+        connection = sqlite3.connect(db_path)
+        try:
+            rows = connection.execute(
+                "SELECT bar_epoch, open, high, low, close, tick_count, "
+                "trade_count, buy_count, sell_count FROM rollup_bars "
+                "WHERE timeframe = ? ORDER BY bar_epoch",
+                (timeframe,),
+            ).fetchall()
+        finally:
+            connection.close()
+        return [
+            {
+                "t": int(row[0]),
+                "o": float(row[1]),
+                "h": float(row[2]),
+                "l": float(row[3]),
+                "c": float(row[4]),
+                "v": int(row[5]),
+                "trades": int(row[6]),
+                "buys": int(row[7]),
+                "sells": int(row[8]),
+            }
+            for row in rows
+        ]
+
+    def _minute_rows(self, db_path: Path) -> list[tuple[int, list[float]]]:
+        connection = sqlite3.connect(db_path)
+        try:
+            rows = connection.execute(
+                "SELECT bar_epoch, open, high, low, close, tick_count, "
+                "trade_count, buy_count, sell_count FROM minute_bars "
+                "ORDER BY bar_epoch"
+            ).fetchall()
+        finally:
+            connection.close()
+        return [
+            (
+                int(row[0]),
+                [
+                    float(row[1]),
+                    float(row[2]),
+                    float(row[3]),
+                    float(row[4]),
+                    int(row[5]),
+                    int(row[6]),
+                    int(row[7]),
+                    int(row[8]),
+                ],
+            )
+            for row in rows
+        ]
+
+    def _assert_parity(self, db_path: Path) -> None:
+        minute_rows = self._minute_rows(db_path)
+        self.assertTrue(minute_rows)
+        for timeframe in engine.ROLLUP_TIMEFRAMES:
+            self.assertEqual(
+                self._rollup_rows(db_path, timeframe),
+                engine.aggregate_bars(minute_rows, timeframe),
+                timeframe,
+            )
+
+    def test_write_ticks_creates_and_maintains_every_rollup(self) -> None:
+        db_path = self.path("stage9-rollup.sqlite3")
+        writer = engine.ChartStoreWriter(db_path)
+        try:
+            writer.write_ticks(_minute_ticks(self.START, 45))
+            writer.write_ticks(_minute_ticks(self.START + timedelta(minutes=45), 45))
+        finally:
+            writer.close()
+        connection = sqlite3.connect(db_path)
+        try:
+            timeframes = {
+                row[0]
+                for row in connection.execute("SELECT DISTINCT timeframe FROM rollup_bars")
+            }
+        finally:
+            connection.close()
+        self.assertEqual(timeframes, set(engine.ROLLUP_TIMEFRAMES))
+        self._assert_parity(db_path)
+
+    def test_rebuild_rollup_bars_full_and_incremental(self) -> None:
+        db_path = self.write_chart_store(
+            "stage9-rebuild.sqlite3", _minute_ticks(self.START, 150)
+        )
+        connection = sqlite3.connect(db_path)
+        try:
+            connection.execute("DELETE FROM rollup_bars")
+            first = engine.rebuild_rollup_bars(connection)
+            connection.commit()
+            self.assertEqual(set(first), set(engine.ROLLUP_TIMEFRAMES))
+            self.assertGreater(first["1d"], 0)
+            second = engine.rebuild_rollup_bars(
+                connection,
+                [engine.ABSHODEH_PAPER_TOMORROW],
+                since_epoch=int((self.START + timedelta(minutes=120)).timestamp()),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+        self.assertLessEqual(second["5m"], first["5m"])
+        self._assert_parity(db_path)
+
+    def test_store_without_rollups_falls_back_to_aggregate(self) -> None:
+        db_path = self.write_chart_store(
+            "stage9-legacy.sqlite3", _minute_ticks(self.START, 30)
+        )
+        connection = sqlite3.connect(db_path)
+        try:
+            connection.execute("DROP TABLE rollup_bars")
+            connection.commit()
+        finally:
+            connection.close()
+        document = engine.query_chart_data(
+            engine.ABSHODEH_PAPER_TOMORROW,
+            "5m",
+            "1d",
+            max_bars=5_000,
+            chart_db_path=db_path,
+            market_store_path=self.path("missing-market-store.sqlite3"),
+            now_utc=self.START + timedelta(minutes=31),
+        )
+        self.assertEqual(len(document["bars"]), 6)
+        self.assertEqual(document["diagnostics"]["rollup_timeframes"], [])
+
+    def test_rebuild_rollup_bars_uses_every_stored_series(self) -> None:
+        db_path = self.write_chart_store(
+            "stage9-multi.sqlite3",
+            _minute_ticks(self.START, 10)
+            + _flat_ticks(self.START, 10, 304_300.0, series_code=engine.USDT_IRT),
+        )
+        connection = sqlite3.connect(db_path)
+        try:
+            counts = engine.rebuild_rollup_bars(connection)
+            connection.commit()
+            codes = {
+                row[0]
+                for row in connection.execute("SELECT DISTINCT series_code FROM rollup_bars")
+            }
+        finally:
+            connection.close()
+        self.assertEqual(codes, {engine.ABSHODEH_PAPER_TOMORROW, engine.USDT_IRT})
+        self.assertGreater(counts["5m"], 0)
+
+
+class RefreshRollupCliTests(ChartEngineTestCase):
+    """``--rebuild-rollups`` keeps the incremental CLI rollup-aware."""
+
+    START = datetime(2026, 12, 1, 20, 0, tzinfo=UTC)
+
+    def _store(self) -> Path:
+        store = self.path("refresh-rollups/market-store.sqlite")
+        observations = []
+        for index in range(20):
+            moment = self.START + timedelta(minutes=index)
+            observations.append(
+                _observation(f"cli-{index}", moment, price=114_000_000.0 + index * 100.0)
+            )
+        _write_market_store(store, observations)
+        return store
+
+    def test_cli_exposes_rebuild_rollups_flag(self) -> None:
+        parser = refresh.build_parser()
+        self.assertFalse(parser.parse_args([]).rebuild_rollups)
+        self.assertTrue(parser.parse_args(["--rebuild-rollups"]).rebuild_rollups)
+
+    def test_run_rebuilds_rollups_on_request(self) -> None:
+        store = self._store()
+        db_path = self.path("refresh-rollups.sqlite3")
+        result = refresh.run(
+            output_db=db_path,
+            market_store_db=store,
+            market_store_only=True,
+            rebuild_rollups=True,
+            now=self.START + timedelta(minutes=21),
+        )
+        self.assertEqual(result["mode"], "market-store")
+        self.assertEqual(
+            refresh.summarize(result, elapsed_seconds=0.1, output_db=db_path)["status"],
+            "OK",
+        )
+        self.assertGreater(result["bars_written"], 0)
+        self.assertEqual(
+            set(result["rollup_bars_rebuilt"]), set(engine.ROLLUP_TIMEFRAMES)
+        )
+        self.assertGreater(result["rollup_bars_rebuilt"]["5m"], 0)
+
+    def test_run_auto_builds_missing_rollups(self) -> None:
+        store = self._store()
+        db_path = self.path("refresh-auto.sqlite3")
+        refresh.run(
+            output_db=db_path,
+            market_store_db=store,
+            market_store_only=True,
+            now=self.START + timedelta(minutes=21),
+        )
+        connection = sqlite3.connect(db_path)
+        try:
+            connection.execute("DELETE FROM rollup_bars")
+            connection.commit()
+        finally:
+            connection.close()
+        result = refresh.run(
+            output_db=db_path,
+            market_store_db=store,
+            market_store_only=True,
+            now=self.START + timedelta(minutes=22),
+        )
+        self.assertIn("rollup_bars_rebuilt", result)
+        self.assertGreater(result["rollup_bars_rebuilt"]["1d"], 0)
+
+
+class Stage9StudioMarkupTests(_ChartsDashboardCase):
+    """Tab 3 markup must expose every Stage 9 control."""
+
+    def _page(self) -> str:
+        return self.live_server.render_page(
+            self.state,
+            page="charts",
+            charts_path="/charts",
+            charts_data_path="/charts/data.json",
+        ).decode("utf-8")
+
+    def test_range_style_and_indicator_pills(self) -> None:
+        page = self._page()
+        self.assertIn("کل تاریخچه", page)
+        self.assertNotIn("۱۰۶ روزه", page)
+        for code in ("6h", "1d", "3d", "7d", "30d", "90d", "all"):
+            self.assertIn(f'data-chart-range="{code}"', page)
+        for style in ("candle", "hollow", "heikin", "area", "ohlc"):
+            self.assertIn(f'data-chart-style="{style}"', page)
+        self.assertIn("کندل توخالی", page)
+        self.assertIn("هیکین‌آشی", page)
+        for indicator in (
+            "ema",
+            "ema200",
+            "vwap",
+            "bb",
+            "rsi",
+            "macd",
+            "volume",
+            "overlay",
+            "forecast",
+        ):
+            self.assertIn(f'data-chart-ind="{indicator}"', page)
+        self.assertIn("EMA 200", page)
+        self.assertIn("RSI 14", page)
+        self.assertIn("پیش‌بینی مدل", page)
+        self.assertIn("۶ ساعت", page)
+        self.assertIn("۳ ماه", page)
+
+    def test_pro_tools_prefs_drawer_and_banner_exist(self) -> None:
+        page = self._page()
+        for attribute in (
+            'data-chart-scale="linear"',
+            'data-chart-scale="log"',
+            'data-chart-tool="pan"',
+            'data-chart-tool="ruler"',
+            'data-chart-tool="hline"',
+            'data-chart-zoom="in"',
+            'data-chart-zoom="out"',
+            'data-chart-reset-zoom="1"',
+            'data-chart-snap-live="1"',
+            'data-chart-pause-live="1"',
+            'data-chart-refresh-now="1"',
+            'data-chart-prefs-toggle="1"',
+        ):
+            self.assertIn(attribute, page)
+        self.assertIn("خط‌کش ٪", page)
+        self.assertIn("خط قیمت", page)
+        self.assertIn('id="charts-prefs-drawer"', page)
+        self.assertIn("data-chart-pref='theme'", page)
+        self.assertIn("data-chart-pref='height'", page)
+        for toggle in ("grid", "volSplit", "syncCrosshair", "lastLine"):
+            self.assertIn(f"data-chart-pref='{toggle}'", page)
+        self.assertIn('data-chart-prefs-reset="1"', page)
+        self.assertIn('id="charts-effective-banner"', page)
+        self.assertIn("کلاسیک تیره", page)
+        self.assertIn("کنتراست بالا", page)
+
+    def test_card_badges_overlay_selectors_and_actions(self) -> None:
+        page = self._page()
+        for kind in ("abshodeh", "herat"):
+            self.assertIn(f'id="chart-span-{kind}"', page)
+            self.assertIn(f'id="chart-overlay-{kind}"', page)
+            self.assertIn(f'data-chart-overlay="{kind}"', page)
+            self.assertIn(f'data-chart-clear-hlines="{kind}"', page)
+            self.assertIn(f'data-chart-png="{kind}"', page)
+            self.assertIn(f'data-chart-fullscreen="{kind}"', page)
+        for code in (
+            "NONE",
+            "PARITY_ABSHODEH",
+            "USDT_IRT",
+            "XAUUSD",
+            "HERAT_PAPER_TOMORROW",
+            "ABSHODEH_PAPER_TOMORROW",
+        ):
+            self.assertIn(f'value="{code}"', page)
+        self.assertIn("خروجی PNG", page)
+        self.assertIn("تمام‌صفحه", page)
+        self.assertIn("پاک‌سازی خطوط", page)
+
+    def test_inline_script_is_a_zero_drop_pro_engine(self) -> None:
+        script = self.live_server.HERAT_GOLD_CHARTS_JS
+        for token in (
+            "AbortController",
+            "requestSeq",
+            "clientCache",
+            "requestAnimationFrame",
+            "fullRange",
+            "heikinBars",
+            "hollow",
+            "hline",
+            "ruler",
+            "Math.log",
+            "herat_gold_charts_hlines_v1",
+            "herat_gold_charts_prefs_v2",
+            "toDataURL",
+            "requestFullscreen",
+            "devicePixelRatio",
+            "ResizeObserver",
+            "15000",
+        ):
+            self.assertIn(token, script)
+        self.assertNotIn("DEFAULT_WINDOW = 220", script)
+        self.assertNotIn("if (state.loading) return;", script.split("function loadCharts")[1][:200])
+        self.assertEqual(script.count("{"), script.count("}"))
+        self.assertEqual(script.count("("), script.count(")"))
+        self.assertTrue(script.rstrip().endswith("})();"))
+
+
+class Stage9ScriptSyntaxTests(unittest.TestCase):
+    """``node --check`` must accept the inline Stage 9 studio script."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.live_server = _load_live_server()
+
+    def test_node_check_passes_or_script_is_structurally_balanced(self) -> None:
+        script = self.live_server.HERAT_GOLD_CHARTS_JS
+        root = Path(tempfile.mkdtemp(prefix="stage9-js-", dir=str(REPO_ROOT)))
+        self.addCleanup(shutil.rmtree, root, True)
+        script_path = root / "charts-studio.js"
+        script_path.write_text(script, encoding="utf-8")
+        node = shutil.which("node")
+        if node:
+            result = subprocess.run(
+                [node, "--check", str(script_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return
+        extracted = script_path.read_text(encoding="utf-8")
+        self.assertIn("(function () {", extracted)
+        self.assertIn("})();", extracted)
+        self.assertEqual(extracted.count("{"), extracted.count("}"))
+
+
 if __name__ == "__main__":  # pragma: no cover - unittest entry point
     unittest.main()
+
+    """The bundled query must return exactly the single-query documents."""
+
+    def test_bundle_matches_single_query_documents(self) -> None:
+        requests = [
+            ("abshodeh", engine.ABSHODEH_PAPER_TOMORROW, engine.PARITY_ABSHODEH),
+            ("herat", engine.HERAT_PAPER_TOMORROW, engine.USDT_IRT),
+        ]
+        bundle = engine.query_chart_bundle(
+            requests,
+            timeframe="5m",
+            range_code="7d",
+            chart_db_path=self.chart_db,
+            market_store_path=self.market_store,
+        )
+        self.assertEqual(set(bundle), {"abshodeh", "herat"})
+        for key, series, overlay in requests:
+            single = engine.query_chart_data(
+                series,
+                "5m",
+                "7d",
+                overlay,
+                chart_db_path=self.chart_db,
+                market_store_path=self.market_store,
+            )
+            document = bundle[key]
+            self.assertEqual(document["bars"], single["bars"], key)
+            self.assertEqual(document["overlay"], single["overlay"], key)
+            self.assertEqual(document["timeframe"], single["timeframe"], key)
+            self.assertEqual(document["options"], single["options"], key)
+            self.assertEqual(document["window"], single["window"], key)
+
+    def test_payload_keeps_exactly_seven_option_keys(self) -> None:
+        payload = self.live_server.build_charts_data_document(
+            {"mode": "compare", "tf": "1h", "range": "7d"}
+        )
+        self.assertEqual(
+            payload["options"],
+            {
+                "mode": "compare",
+                "tf": "1h",
+                "range": "7d",
+                "abshodeh_series": "ABSHODEH_PAPER_TOMORROW",
+                "herat_series": "HERAT_PAPER_TOMORROW",
+                "abshodeh_overlay": "PARITY_ABSHODEH",
+                "herat_overlay": "USDT_IRT",
+            },
+        )
+        self.assertIn("xauusd", payload)
+        for key in ("abshodeh", "herat", "xauusd"):
+            self.assertTrue(payload[key]["bars"], key)
+
+
+class _FrozenClock:
+    """Freeze ``time.time`` for deterministic cache-bucket assertions."""
+
+    def __init__(self, fixed: float) -> None:
+        self.fixed = fixed
+
+    def time(self) -> float:
+        return self.fixed
+
+    def monotonic(self) -> float:
+        return time.monotonic()
+
+    def __getattr__(self, name: str):
+        return getattr(time, name)
+
+
+class ChartsDataCacheTests(_ChartsDashboardCase):
+    """The TTL cache must hit, must key on options, and must follow the store."""
+
+    def test_cache_hits_and_invalidates_on_store_changes(self) -> None:
+        module = self.live_server
+        module.clear_charts_data_cache()
+        clock = _FrozenClock(1_700_000_000.0)
+        with mock.patch.object(module, "time", clock), mock.patch.object(
+            module,
+            "query_herat_gold_chart_bundle",
+            wraps=module.query_herat_gold_chart_bundle,
+        ) as bundled:
+            first = module.build_charts_data_document(
+                {"mode": "dual", "tf": "5m", "range": "1d"}
+            )
+            second = module.build_charts_data_document(
+                {"mode": "dual", "tf": "5m", "range": "1d"}
+            )
+            self.assertEqual(bundled.call_count, 1)
+            self.assertEqual(first["options"], second["options"])
+            self.assertEqual(len(first["abshodeh"]["bars"]), len(second["abshodeh"]["bars"]))
+
+            module.build_charts_data_document(
+                {"mode": "dual", "tf": "15m", "range": "1d"}
+            )
+            self.assertEqual(bundled.call_count, 2)
+
+            writer = engine.ChartStoreWriter(self.chart_db)
+            try:
+                writer.write_ticks(_minute_ticks(self.now + timedelta(minutes=1), 2))
+            finally:
+                writer.close()
+            module.build_charts_data_document(
+                {"mode": "dual", "tf": "5m", "range": "1d"}
+            )
+            self.assertEqual(bundled.call_count, 3)
+
+    def test_expired_entries_are_rebuilt(self) -> None:
+        module = self.live_server
+        module.clear_charts_data_cache()
+        clock = _FrozenClock(1_700_000_000.0)
+        with mock.patch.object(module, "time", clock), mock.patch.object(
+            module,
+            "query_herat_gold_chart_bundle",
+            wraps=module.query_herat_gold_chart_bundle,
+        ) as bundled:
+            module.build_charts_data_document({"mode": "dual", "tf": "5m", "range": "1d"})
+            self.assertEqual(bundled.call_count, 1)
+            module._CHARTS_DATA_CACHE_LOCK.acquire()
+            try:
+                for key, (stored_at, payload) in list(module._CHARTS_DATA_CACHE.items()):
+                    module._CHARTS_DATA_CACHE[key] = (
+                        stored_at - module.CHARTS_DATA_CACHE_TTL_SECONDS - 1.0,
+                        payload,
+                    )
+            finally:
+                module._CHARTS_DATA_CACHE_LOCK.release()
+            module.build_charts_data_document({"mode": "dual", "tf": "5m", "range": "1d"})
+            self.assertEqual(bundled.call_count, 2)
+        module.clear_charts_data_cache()
+
+
