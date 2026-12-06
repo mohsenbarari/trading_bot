@@ -264,6 +264,50 @@ def _build_parser() -> argparse.ArgumentParser:
     ablation.add_argument("--forward-test-from", help="report held-out origins after this timezone-aware instant")
     ablation.add_argument("--controlled-inputs", action="store_true")
     ablation.add_argument("--quiet", action="store_true")
+    lean = subparsers.add_parser(
+        "bubble-lean", help="compare lean quote/calendar variants with train-only top-K selection",
+    )
+    lean.add_argument("--npz-cache", help="cached origins/basis/matrix/feature_names arrays")
+    lean.add_argument("--offers", help="normalized market offer JSONL export")
+    lean.add_argument("--quotes", help="external quote JSONL export")
+    lean.add_argument("--cutoff", help="timezone-aware ISO-8601 replay cutoff")
+    lean.add_argument("--horizons", nargs="+", default=["15m", "2h"])
+    lean.add_argument("--variants", nargs="+", default=None, help="subset of the lean variants")
+    lean.add_argument("--output-dir", required=True)
+    lean.add_argument("--threads", type=int, default=4, help="LightGBM worker threads")
+    lean.add_argument("--max-corr", type=float, default=0.95, help="train-only collinearity limit")
+    lean.add_argument("--forward-test-from", help="report held-out origins after this timezone-aware instant")
+    lean.add_argument("--controlled-inputs", action="store_true")
+    lean.add_argument("--quiet", action="store_true")
+    freeze = subparsers.add_parser(
+        "bubble-forward-freeze", help="freeze immutable lean bubble boosters and historical priors",
+    )
+    freeze.add_argument("--npz-cache", help="cached origins/basis/matrix/feature_names arrays")
+    freeze.add_argument("--offers", help="normalized market offer JSONL export")
+    freeze.add_argument("--quotes", help="external quote JSONL export")
+    freeze.add_argument("--cutoff", help="timezone-aware ISO-8601 history cutoff")
+    freeze.add_argument("--horizons", nargs="+", default=["15m", "2h"])
+    freeze.add_argument("--variant", default="quote_spreads_only")
+    freeze.add_argument("--max-corr", type=float, default=0.95, help="train-only collinearity limit")
+    freeze.add_argument("--threads", type=int, default=4, help="LightGBM worker threads")
+    freeze.add_argument("--output-dir", required=True)
+    freeze.add_argument("--quiet", action="store_true")
+    score = subparsers.add_parser(
+        "bubble-forward-score", help="score frozen snapshots and reconcile an earlier report",
+    )
+    score.add_argument(
+        "--snapshot-dir", action="append", required=True,
+        help="frozen snapshot directory or label=/path (repeatable)",
+    )
+    score.add_argument("--offers", required=True, help="normalized market offer JSONL export")
+    score.add_argument("--quotes", required=True, help="external quote JSONL export")
+    score.add_argument("--session-start", required=True, help="timezone-aware ISO-8601 scoring start")
+    score.add_argument("--cutoff", help="timezone-aware ISO-8601 replay cutoff")
+    score.add_argument("--overlap-npz", help="optional cached overlap matrix for parity checks")
+    score.add_argument("--existing-report", help="optional earlier forward score to reconcile")
+    score.add_argument("--threads", type=int, default=4, help="LightGBM worker threads")
+    score.add_argument("--output-dir", required=True)
+    score.add_argument("--quiet", action="store_true")
     return parser
 
 
@@ -402,6 +446,169 @@ def _run_bubble_ablation(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_bubble_lean(args: argparse.Namespace) -> int:
+    from core.market_intelligence.private_gold_bubble_lean import (
+        LEAN_REPORT_FILENAME,
+        LEAN_VARIANTS,
+        run_bubble_lean,
+        run_bubble_lean_from_npz,
+    )
+
+    if args.threads < 1:
+        raise ResearchInputError("--threads must be positive")
+    if not 0.0 < float(args.max_corr) <= 1.0:
+        raise ResearchInputError("--max-corr must be within (0, 1]")
+    variants = tuple(args.variants) if args.variants else LEAN_VARIANTS
+    unknown = [name for name in variants if name not in LEAN_VARIANTS]
+    if unknown:
+        raise ResearchInputError(f"unknown lean variants: {unknown}")
+    cached = args.npz_cache
+    if cached is not None and (args.offers or args.quotes):
+        raise ResearchInputError("--npz-cache cannot be combined with --offers/--quotes")
+    if cached is None and not (args.offers and args.quotes):
+        raise ResearchInputError("either --npz-cache or both --offers and --quotes are required")
+    directory = guard_output_path(Path(args.output_dir))
+    forward_start = _parse_cutoff(args.forward_test_from)
+    if cached is not None:
+        report = run_bubble_lean_from_npz(
+            Path(cached), horizons=args.horizons, variants=variants,
+            threads=int(args.threads), max_corr=float(args.max_corr),
+            forward_start=forward_start, controlled=bool(args.controlled_inputs),
+        )
+    else:
+        replay = load_market_replay(
+            Path(args.offers), Path(args.quotes), cutoff_epoch=_parse_cutoff(args.cutoff)
+        )
+        report = run_bubble_lean(
+            replay, horizons=args.horizons, variants=variants,
+            threads=int(args.threads), max_corr=float(args.max_corr),
+            forward_start=forward_start, controlled=bool(args.controlled_inputs),
+        )
+    path = write_json(report, directory / LEAN_REPORT_FILENAME, compact=True)
+    if not args.quiet:
+        print(json.dumps({
+            "report": path.name,
+            "feature_columns": report["feature_columns"],
+            "max_corr": report["max_corr"],
+            "horizons": {
+                name: {
+                    "status": block.get("status"),
+                    "holdout_rows": block.get("holdout_rows"),
+                    "ranking": block.get("summary", {}).get("ranking", []),
+                    "best_lean_variant": block.get("summary", {}).get("best_lean_variant"),
+                    "supported_vs_past_state": block.get("summary", {}).get(
+                        "supported_vs_past_state", []
+                    ),
+                    "supported_vs_full_all": block.get("summary", {}).get(
+                        "supported_vs_full_all", []
+                    ),
+                }
+                for name, block in report["horizons"].items()
+            },
+        }, ensure_ascii=False))
+    return 0
+
+
+def _run_bubble_forward_freeze(args: argparse.Namespace) -> int:
+    from core.market_intelligence.private_gold_bubble_forward import (
+        FORWARD_MANIFEST_FILENAME,
+        freeze_bubble_forward_snapshot,
+        freeze_bubble_forward_snapshot_from_npz,
+    )
+
+    if args.threads < 1:
+        raise ResearchInputError("--threads must be positive")
+    if not 0.0 < float(args.max_corr) <= 1.0:
+        raise ResearchInputError("--max-corr must be within (0, 1]")
+    cached = args.npz_cache
+    if cached is not None and (args.offers or args.quotes):
+        raise ResearchInputError("--npz-cache cannot be combined with --offers/--quotes")
+    if cached is None and not (args.offers and args.quotes):
+        raise ResearchInputError("either --npz-cache or both --offers and --quotes are required")
+    directory = guard_output_path(Path(args.output_dir))
+    cutoff = _parse_cutoff(args.cutoff)
+    if cached is not None:
+        manifest = freeze_bubble_forward_snapshot_from_npz(
+            Path(cached), output_dir=directory, horizons=args.horizons,
+            variant=args.variant, max_corr=float(args.max_corr),
+            threads=int(args.threads), cutoff_epoch=cutoff,
+        )
+    else:
+        replay = load_market_replay(
+            Path(args.offers), Path(args.quotes), cutoff_epoch=cutoff
+        )
+        manifest = freeze_bubble_forward_snapshot(
+            replay, output_dir=directory, horizons=args.horizons,
+            variant=args.variant, max_corr=float(args.max_corr),
+            threads=int(args.threads), cutoff_epoch=cutoff,
+        )
+    if not args.quiet:
+        print(json.dumps({
+            "manifest": FORWARD_MANIFEST_FILENAME,
+            "variant": manifest["variant"],
+            "cutoff_epoch": manifest["closed_bar_history_cutoff_epoch"],
+            "horizons": {
+                name: {
+                    "train_rows": model["train_rows"],
+                    "calibration_rows": model["calibration_rows"],
+                    "feature_count": len(model["feature_names"]),
+                    "model_probability_weight": model["model_probability_weight"],
+                    "latest_training_label_maturity": model["latest_training_label_maturity"],
+                    "latest_calibration_label_maturity": model["latest_calibration_label_maturity"],
+                }
+                for name, model in manifest["models"].items()
+            },
+        }, ensure_ascii=False))
+    return 0
+
+
+def _run_bubble_forward_score(args: argparse.Namespace) -> int:
+    from core.market_intelligence.private_gold_bubble_forward import (
+        FORWARD_SCORE_FILENAME,
+        load_forward_snapshot,
+        parse_snapshot_arg,
+        score_forward_snapshots,
+    )
+
+    if args.threads < 1:
+        raise ResearchInputError("--threads must be positive")
+    session_start = _parse_cutoff(args.session_start)
+    if session_start is None:
+        raise ResearchInputError("--session-start is required")
+    snapshots = []
+    for raw in args.snapshot_dir:
+        label, path = parse_snapshot_arg(raw)
+        snapshots.append(load_forward_snapshot(path, label=label))
+    directory = guard_output_path(Path(args.output_dir))
+    replay = load_market_replay(
+        Path(args.offers), Path(args.quotes), cutoff_epoch=_parse_cutoff(args.cutoff)
+    )
+    report = score_forward_snapshots(
+        replay, snapshots, session_start_epoch=int(session_start),
+        overlap_npz_path=Path(args.overlap_npz) if args.overlap_npz else None,
+        existing_report_path=Path(args.existing_report) if args.existing_report else None,
+        threads=int(args.threads),
+    )
+    path = write_json(report, directory / FORWARD_SCORE_FILENAME, compact=True)
+    if not args.quiet:
+        print(json.dumps({
+            "report": path.name,
+            "session_start_epoch": report["session_start_epoch"],
+            "data_cutoff_epoch": report["data_cutoff_epoch"],
+            "snapshots": [entry["label"] for entry in report["snapshots"]],
+            "overlap_parity": report["overlap_parity"],
+            "horizons": {
+                name: {
+                    "session_rows": block["session_rows"],
+                    "matured_rows": block["matured_rows"],
+                    "nonoverlapping_rows": block["nonoverlapping_rows"],
+                }
+                for name, block in report["horizons"].items()
+            },
+        }, ensure_ascii=False))
+    return 0
+
+
 def _run_fit(args: argparse.Namespace) -> int:
     output_dir = guard_output_path(Path(args.output_dir))
     config = _config_from_args(args)
@@ -464,6 +671,12 @@ def main(argv: list[str] | None = None) -> int:
             return _run_bubble_direction(args)
         if args.command == "bubble-ablation":
             return _run_bubble_ablation(args)
+        if args.command == "bubble-lean":
+            return _run_bubble_lean(args)
+        if args.command == "bubble-forward-freeze":
+            return _run_bubble_forward_freeze(args)
+        if args.command == "bubble-forward-score":
+            return _run_bubble_forward_score(args)
         return _run_infer(args)
     except (OSError, OutputPathRejected, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)

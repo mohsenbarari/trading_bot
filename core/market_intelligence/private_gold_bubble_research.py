@@ -14,6 +14,7 @@ from sklearn.linear_model import Ridge
 from core.market_intelligence.private_gold_bubble_discovery import discover_patterns
 from core.market_intelligence.private_gold_bubble_features import (
     QUOTE_PAIRS,
+    BookSeed,
     MarketCandidates,
     add_quote_event_candidates,
     build_market_candidates,
@@ -706,6 +707,8 @@ def _evaluate_cohort(
 
 def prepare_bubble_market_inputs(
     replay: MarketReplay,
+    *,
+    book_seeds: Sequence[BookSeed] = (),
 ) -> tuple[CausalBarDataset, ReferenceSeries, dict[str, np.ndarray], MarketCandidates, int]:
     """Build the same closed-bar market inputs for every bubble forecast."""
     from core.market_intelligence.private_gold_live_intelligence import FEATURE_LABELS_FA
@@ -713,7 +716,9 @@ def prepare_bubble_market_inputs(
     dataset, materialized = replay.bars(use_observed_bubble_reference=True)
     origins = np.asarray(dataset.bar_end_epoch, dtype=np.int64)
     reference, quote_features = _reference_and_market_features(origins, replay.external_quotes)
-    market_candidates = build_market_candidates(origins, replay.offers, replay.bar_seconds)
+    market_candidates = build_market_candidates(
+        origins, replay.offers, replay.bar_seconds, book_seeds=book_seeds
+    )
     add_quote_event_candidates(market_candidates, origins, replay.external_quotes, replay.bar_seconds)
     for name, values in quote_features.items():
         market_candidates.add(name, quote_feature_label(name), values)
