@@ -70,8 +70,10 @@ EXTERNAL_PRICE_BOUNDS: dict[str, tuple[float, float]] = {
     "PAXG": (1_500.0, 10_000.0),
     "HERAT_TOMORROW": (40_000.0, 1_000_000.0),
     "HERAT_TODAY": (40_000.0, 1_000_000.0),
+    "HERAT_UNSPECIFIED": (40_000.0, 1_000_000.0),
     "USDT_TOMAN": (40_000.0, 1_000_000.0),
     "GOLD_UNION": (30_000_000.0, 250_000_000.0),
+    "GOLD_AGGREGATE": (30_000_000.0, 250_000_000.0),
     "COIN_IMAM_TOMAN": (50_000_000.0, 600_000_000.0),
 }
 
@@ -1556,12 +1558,14 @@ class _CausalBarBuilder:
         external_quotes: Sequence[ExternalQuoteTick],
         bar_seconds: int,
         require_min_offers: int,
+        observed_bubble_marks: Mapping[int, tuple[ExternalQuoteTick | None, ExternalQuoteTick | None]] | None = None,
     ) -> None:
         step = int(bar_seconds)
         if step <= 0:
             raise ValueError("bar_seconds must be positive")
         self.step = step
         self.require_min_offers = max(1, int(require_min_offers))
+        self._observed_bubble_marks = observed_bubble_marks
         # Inclusive bucket-end windows: ``[t - span, t - step]``.
         self._window_15 = max(1, 1_200 // step)
         self._window_60 = max(1, 3_900 // step)
@@ -1852,6 +1856,10 @@ class _CausalBarBuilder:
             external.carry_bps = returns_bps(tomorrow, today)
         xau_eff, xau_ts = external.xau_effective(t)
         fx_eff, fx_ts = external.fx_effective(t)
+        if self._observed_bubble_marks is not None:
+            gold, dollar = self._observed_bubble_marks.get(t, (None, None))
+            xau_eff, xau_ts = (gold.price, gold.occurred_epoch) if gold else (0.0, 0.0)
+            fx_eff, fx_ts = (dollar.price, dollar.occurred_epoch) if dollar else (0.0, 0.0)
         herat, herat_ts = external.herat_primary(t)
         usdt, usdt_ts = external.latest("USDT_TOMAN", t)
         paxg, paxg_ts = external.latest("PAXG", t)
@@ -2739,7 +2747,8 @@ class _CausalBarBuilder:
             if len(prices) >= self.require_min_offers and snapshot.parity > 0.0:
                 price = median(prices)
                 basis = BPS * math.log(price / snapshot.parity)
-                if abs(basis) <= MAX_PLAUSIBLE_BASIS_BPS:
+                # The observed reference intentionally holds its last mark through outages.
+                if self._observed_bubble_marks is not None or abs(basis) <= MAX_PLAUSIBLE_BASIS_BPS:
                     values = self._feature_row(t, snapshot)
                     for name in FULL_FEATURE_NAMES:
                         feature_columns[name].append(values[name])
@@ -2924,6 +2933,7 @@ def build_causal_bar_dataset(
     *,
     bar_seconds: int = DEFAULT_BAR_SECONDS,
     require_min_offers: int = 2,
+    observed_bubble_marks: Mapping[int, tuple[ExternalQuoteTick | None, ExternalQuoteTick | None]] | None = None,
 ) -> CausalBarDataset:
     """Build the complete causal 5-minute bar matrix in a single O(N) pass.
 
@@ -2943,5 +2953,6 @@ def build_causal_bar_dataset(
         external_quotes,
         bar_seconds=int(bar_seconds),
         require_min_offers=int(require_min_offers),
+        observed_bubble_marks=observed_bubble_marks,
     )
     return builder.run()

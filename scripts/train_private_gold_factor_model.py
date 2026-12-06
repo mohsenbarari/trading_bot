@@ -265,6 +265,13 @@ WITH raw_ext AS (
               'MELTED_AGGREGATE'
           )
       AND f.quality_state = 'ELIGIBLE'
+      AND (
+          f.fact_kind = 'EXTERNAL_QUOTE'
+          OR (
+              f.fact_kind = 'OBSERVATION'
+              AND f.payload->>'event_type' IN ('REFERENCE', 'QUOTE', 'OFFER')
+          )
+      )
       AND f.payload ? 'price_value'
       AND (%(min_epoch)s::double precision IS NULL
            OR f.occurred_at_utc >= to_timestamp(%(min_epoch)s::double precision))

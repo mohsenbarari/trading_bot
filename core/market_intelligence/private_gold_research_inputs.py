@@ -35,6 +35,11 @@ import re
 from statistics import median
 from typing import Any, Iterable, Mapping, Sequence
 
+from core.market_intelligence.private_gold_bubble_reference import (
+    BubbleReference,
+    REFERENCE_SERIES,
+    latest_quotes_at,
+)
 from core.market_intelligence.private_gold_factor_features import (
     CausalBarDataset,
     EXTERNAL_PRICE_BOUNDS,
@@ -43,6 +48,7 @@ from core.market_intelligence.private_gold_factor_features import (
     ExternalQuoteTick,
     ScrubbedOfferTick,
     _ExternalCausalState,
+    bar_end_epoch,
     build_causal_bar_dataset,
     parity_price_toman,
 )
@@ -61,6 +67,8 @@ DEFAULT_BAR_SECONDS = 300
 MAX_REFERENCE_NEIGHBORS = 31
 
 TRUSTED_AVAILABILITY_SOURCES = frozenset({"REPLAY_EXPORT", "ARCHIVE", "SOURCE"})
+OFFER_RECORD_TYPES = frozenset({"OFFER", "PRIVATE_GOLD_OFFER"})
+QUOTE_RECORD_TYPES = frozenset({"OFFER", "QUOTE", "REFERENCE", "EXTERNAL_QUOTE"})
 GRAM_NOTE_POLICIES = frozenset({"DISABLED", "PROVEN"})
 SETTLEMENT_TERMS = frozenset({"CASH", "TODAY", "TOMORROW", "SPOT", "UNKNOWN"})
 TRADE_FORMS = frozenset(
@@ -128,6 +136,7 @@ _QUOTE_KEYS = frozenset(
         "availability_trust",
         "series",
         "price",
+        "settlement_term",
     }
 )
 _NEWS_KEYS = frozenset(
@@ -366,6 +375,8 @@ def load_offer_records(path: Path) -> tuple[list[OfferRecord], dict[str, Any]]:
     for line, header, payload in _iter_jsonl(path):
         header_seen = header
         _reject_unknown(payload, _OFFER_KEYS, line)
+        if payload.get("record_type") is not None:
+            _code(payload["record_type"], field_name="record_type", line=line, allowed=OFFER_RECORD_TYPES)
         _trust_check(payload, line=line)
         occurred = _epoch(
             payload.get("occurred_at_utc"), field_name="occurred_at_utc", line=line
@@ -475,6 +486,8 @@ def load_quote_records(path: Path) -> tuple[list[QuoteRecord], dict[str, Any]]:
     for line, header, payload in _iter_jsonl(path):
         header_seen = header
         _reject_unknown(payload, _QUOTE_KEYS, line)
+        if payload.get("record_type") is not None:
+            _code(payload["record_type"], field_name="record_type", line=line, allowed=QUOTE_RECORD_TYPES)
         _trust_check(payload, line=line)
         occurred = _epoch(
             payload.get("occurred_at_utc"), field_name="occurred_at_utc", line=line
@@ -497,6 +510,11 @@ def load_quote_records(path: Path) -> tuple[list[QuoteRecord], dict[str, Any]]:
         series = _code(
             payload.get("series"), field_name="series", line=line, allowed=None
         )
+        if series in {"HERAT_TODAY", "HERAT_TOMORROW", "HERAT_UNSPECIFIED"} and "settlement_term" in payload:
+            term = _code(
+                payload["settlement_term"], field_name="settlement_term", line=line, allowed=SETTLEMENT_TERMS,
+            )
+            series = {"TODAY": "HERAT_TODAY", "TOMORROW": "HERAT_TOMORROW"}.get(term, "HERAT_UNSPECIFIED")
         bounds = EXTERNAL_PRICE_BOUNDS.get(series)
         if bounds is None:
             raise ResearchInputError(f"line {line}: unsupported external series")
@@ -767,7 +785,7 @@ class MarketReplay:
     provenance: dict[str, Any]
 
     def bars(
-        self, *, require_min_offers: int = 2
+        self, *, require_min_offers: int = 2, use_observed_bubble_reference: bool = False,
     ) -> tuple[CausalBarDataset, dict[str, Any]]:
         """Build causal 5-minute bars using only facts known by the cutoff."""
 
@@ -791,11 +809,21 @@ class MarketReplay:
                 and closed <= offer.occurred_epoch and offer.available_epoch <= cutoff
                 for offer in self.offers
             ) >= require_min_offers)
+        marks = None
+        if use_observed_bubble_reference and offers:
+            first = bar_end_epoch(min(offer.occurred_epoch for offer in offers), self.bar_seconds)
+            last = bar_end_epoch(max(offer.occurred_epoch for offer in offers), self.bar_seconds)
+            origins = range(first, last + self.bar_seconds, self.bar_seconds)
+            marks = {}
+            for epoch, latest in latest_quotes_at(origins, quotes, REFERENCE_SERIES):
+                mark = BubbleReference.from_quotes(latest)
+                marks[int(epoch)] = (mark.gold, mark.herat)
         dataset = build_causal_bar_dataset(
             offers,
             quotes,
             bar_seconds=self.bar_seconds,
             require_min_offers=require_min_offers,
+            observed_bubble_marks=marks,
         )
         materialised = {
             "offers_used": len(offers),

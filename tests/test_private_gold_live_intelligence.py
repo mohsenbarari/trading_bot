@@ -8,6 +8,7 @@ compares the stdlib evaluator against a real LightGBM booster.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -614,6 +615,49 @@ class LiveIntelligenceEngineTests(unittest.TestCase):
         self.assertEqual(engine.cached_quote_count, cached_quotes)
         self.assertEqual(second["status"], "OK")
         self.assertGreaterEqual(second["data_window"]["bars"], 1)
+
+    def test_observed_bubble_uses_quotes_and_herat_offers_through_a_reload(self) -> None:
+        self._connection.execute("DELETE FROM market_observations WHERE instrument = 'XAUUSD'")
+        close = _external_quote(
+            key="xau-last-close", moment=BASE_MOMENT - timedelta(days=4),
+            instrument="XAUUSD", price=4_000.0, price_unit="USD_PER_TROY_OUNCE",
+        )
+        upsert_observation(self._connection, close)
+        for key, age in (("xau-old-fill", timedelta(days=3)), ("xau-recent-fill", timedelta(minutes=5))):
+            candidate = _external_quote(
+                key=key, moment=BASE_MOMENT - age, instrument="XAUUSD", price=4_500.0,
+                price_unit="USD_PER_TROY_OUNCE",
+            )
+            upsert_observation(self._connection, replace(candidate, event_type="TRADE"))
+        for term, price in (("TODAY", 119_100.0), ("UNKNOWN", 145_000.0)):
+            candidate = _external_quote(
+                key=f"herat-latest-{term}", moment=BASE_MOMENT - timedelta(seconds=4),
+                instrument="USD_HERAT", price=price, price_unit="TOMAN_PER_USD",
+                settlement=term, source_code="USD_HERAT",
+            )
+            upsert_observation(self._connection, replace(candidate, event_type="OFFER", side="BUY"))
+        herat_fill = _external_quote(
+            key="herat-recent-fill", moment=BASE_MOMENT - timedelta(seconds=2),
+            instrument="USD_HERAT", price=150_000.0, price_unit="TOMAN_PER_USD",
+            settlement="TODAY", source_code="USD_HERAT",
+        )
+        upsert_observation(self._connection, replace(herat_fill, event_type="TRADE"))
+        self._connection.commit()
+        clock = mock.Mock(return_value=0)
+        engine = LivePrivateGoldIntelligenceEngine(
+            self.bundle, self._connection, cache_window_seconds=3_600,
+            reload_interval_seconds=1, clock=clock,
+        )
+        document = engine.evaluate(as_of_utc=BASE_MOMENT)
+        bubble = document["observed_bubble"]
+        self.assertEqual(bubble["gold_usd"], 4_000)
+        self.assertEqual(bubble["gold_age_seconds"], 345_600)
+        self.assertEqual(bubble["herat_toman"], 119_100)
+        self.assertEqual(bubble["herat_series"], "HERAT_TODAY")
+        clock.return_value = 5
+        engine._refresh((BASE_MOMENT + timedelta(hours=2)).timestamp())
+        self.assertFalse(engine._bubble_quote_ids)
+        self.assertEqual(engine._bubble_quote_seeds[0].price, 4_000)
 
     def test_publisher_writes_world_readable_sidecar(self) -> None:
         sidecar_path = (

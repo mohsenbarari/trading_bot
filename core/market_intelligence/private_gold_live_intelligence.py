@@ -18,6 +18,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from itertools import chain
 import json
 import math
 import os
@@ -27,7 +28,9 @@ import statistics
 import time
 from typing import Any, Iterable, Mapping, Sequence
 
+from .private_gold_bubble_reference import REFERENCE_SERIES, latest_observed_bubble, latest_quotes_at
 from .private_gold_factor_features import (
+    EXTERNAL_PRICE_BOUNDS,
     EXOGENOUS_STRUCTURAL_FEATURE_NAMES,
     FEATURE_FAMILY_MAP,
     FULL_FEATURE_NAMES,
@@ -1398,6 +1401,8 @@ class LivePrivateGoldIntelligenceEngine:
         self._calibrator = calibrator
         self._offers: dict[int, ScrubbedOfferTick] = {}
         self._quotes: dict[int, ExternalQuoteTick] = {}
+        self._bubble_quote_ids: set[int] = set()
+        self._bubble_quote_seeds: list[ExternalQuoteTick] = []
         self._last_rowid = 0
         self._last_reload_epoch = 0.0
         self._downsampled_quote_count = 0
@@ -1466,6 +1471,7 @@ class LivePrivateGoldIntelligenceEngine:
                price_num,price_unit
         FROM market_observations
         WHERE quality_state = 'ELIGIBLE'
+          AND event_type IN ('REFERENCE', 'QUOTE', 'OFFER')
           AND instrument IN ({placeholders})
           AND event_time_utc >= ?
           AND available_at_utc <= ?
@@ -1490,12 +1496,47 @@ class LivePrivateGoldIntelligenceEngine:
             series, scaled = _quote_series(str(row[3]), str(row[4]), str(row[6]), price)
             if series is None or not math.isfinite(scaled) or scaled <= 0.0:
                 continue
-            self._quotes[int(row[0])] = ExternalQuoteTick(
+            quote_id = int(row[0])
+            self._quotes[quote_id] = ExternalQuoteTick(
                 occurred_epoch=occurred,
                 available_epoch=max(available, occurred),
                 series=series,
                 price=scaled,
             )
+            if series == "XAUUSD" or (
+                str(row[3]) == "USD_HERAT" and str(row[4]) in {"TODAY", "TOMORROW"}
+            ):
+                self._bubble_quote_ids.add(quote_id)
+            else:
+                self._bubble_quote_ids.discard(quote_id)
+
+    def _load_bubble_quote_seeds(self, floor_stamp: str, as_of_stamp: str) -> None:
+        """Seed the last exact reference marks before the rolling live cache."""
+
+        self._bubble_quote_seeds = []
+        for instrument, term, series in (
+            ("XAUUSD", "", "XAUUSD"), ("USD_HERAT", "TODAY", "HERAT_TODAY"),
+            ("USD_HERAT", "TOMORROW", "HERAT_TOMORROW"),
+        ):
+            filter_term = "AND settlement_term = ?" if term else ""
+            row = self._connection.execute(
+                f"""
+                SELECT event_time_utc, available_at_utc, price_num
+                FROM market_observations
+                WHERE quality_state = 'ELIGIBLE' AND instrument = ?
+                  AND event_type IN ('REFERENCE', 'QUOTE', 'OFFER')
+                  {filter_term} AND event_time_utc < ? AND available_at_utc <= ?
+                  AND price_num BETWEEN ? AND ?
+                ORDER BY event_time_utc DESC, available_at_utc DESC, id DESC
+                LIMIT 1
+                """,
+                (instrument, *((term,) if term else ()), floor_stamp, as_of_stamp,
+                 *EXTERNAL_PRICE_BOUNDS[series]),
+            ).fetchone()
+            if row is not None:
+                occurred, available = _epoch(row[0]), _epoch(row[1])
+                if occurred is not None and available is not None:
+                    self._bubble_quote_seeds.append(ExternalQuoteTick(occurred, available, series, float(row[2])))
 
     def _refresh(self, as_of_epoch: float) -> None:
         max_id = self._max_observation_id()
@@ -1507,6 +1548,7 @@ class LivePrivateGoldIntelligenceEngine:
         if full_reload:
             self._offers.clear()
             self._quotes.clear()
+            self._bubble_quote_ids.clear()
             self._last_rowid = 0
         floor_stamp = _utc_stamp(as_of_epoch - self._cache_window_seconds)
         as_of_stamp = _utc_stamp(as_of_epoch)
@@ -1517,6 +1559,8 @@ class LivePrivateGoldIntelligenceEngine:
         self._load_quotes(
             floor_stamp=floor_stamp, as_of_stamp=as_of_stamp, since_rowid=since_rowid
         )
+        if full_reload:
+            self._load_bubble_quote_seeds(floor_stamp, as_of_stamp)
         self._last_rowid = max(max_id, self._last_rowid)
         self._last_reload_epoch = self._clock()
         floor_epoch = as_of_epoch - self._cache_window_seconds
@@ -1525,11 +1569,21 @@ class LivePrivateGoldIntelligenceEngine:
             for key, tick in self._offers.items()
             if tick.occurred_epoch >= floor_epoch
         }
+        expired = [
+            self._quotes[key] for key in self._bubble_quote_ids
+            if self._quotes[key].occurred_epoch < floor_epoch
+        ]
+        if expired:
+            _, previous_marks = next(latest_quotes_at(
+                (as_of_epoch,), chain(self._bubble_quote_seeds, expired), REFERENCE_SERIES,
+            ))
+            self._bubble_quote_seeds = list(previous_marks.values())
         self._quotes = {
             key: tick
             for key, tick in self._quotes.items()
             if tick.occurred_epoch >= floor_epoch
         }
+        self._bubble_quote_ids.intersection_update(self._quotes)
 
     def _downsampled_quotes(self) -> list[ExternalQuoteTick]:
         """Collapse cached external ticks into 30-second buckets."""
@@ -1835,6 +1889,12 @@ class LivePrivateGoldIntelligenceEngine:
                 "cache_window_seconds": int(self._cache_window_seconds),
             },
         }
+        observed_bubble = latest_observed_bubble(
+            as_of_epoch, offers,
+            chain(self._bubble_quote_seeds, (self._quotes[key] for key in sorted(self._bubble_quote_ids))),
+        )
+        if observed_bubble is not None:
+            document["observed_bubble"] = observed_bubble
         if len(dataset) == 0:
             document["reason"] = "no_causal_bar"
             return document
