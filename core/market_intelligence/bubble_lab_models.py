@@ -2304,20 +2304,39 @@ def build_regime_ensemble_predictions(
             val_target = target[val_rows]
             val_over_mask = overnight[val_rows]
             eval_over_mask = overnight[eval_idx]
-            pooled_w = _solve_shrunk_mae_weights(val_reg_matrix, val_target)
-            intra_w = (
-                _solve_shrunk_mae_weights(
-                    val_reg_matrix[~val_over_mask], val_target[~val_over_mask]
+            non_ttm_cols = [
+                i
+                for i, (name, _) in enumerate(available_reg)
+                if name != "granite_ttm_finetuned"
+            ]
+            if non_ttm_cols:
+                intra_mask = (
+                    ~val_over_mask
+                    if np.count_nonzero(~val_over_mask) >= 20
+                    else np.ones(val_rows.size, dtype=bool)
                 )
-                if np.count_nonzero(~val_over_mask) >= 25
-                else pooled_w
-            )
+                sub_w = _solve_shrunk_mae_weights(
+                    val_reg_matrix[intra_mask][:, non_ttm_cols],
+                    val_target[intra_mask],
+                )
+                intra_w = np.zeros(len(available_reg), dtype=np.float64)
+                for sub_pos, full_pos in enumerate(non_ttm_cols):
+                    intra_w[full_pos] = float(sub_w[sub_pos])
+            else:
+                pooled_w = _solve_shrunk_mae_weights(val_reg_matrix, val_target)
+                intra_w = (
+                    _solve_shrunk_mae_weights(
+                        val_reg_matrix[~val_over_mask], val_target[~val_over_mask]
+                    )
+                    if np.count_nonzero(~val_over_mask) >= 20
+                    else pooled_w
+                )
             over_w = (
                 _solve_shrunk_mae_weights(
                     val_reg_matrix[val_over_mask], val_target[val_over_mask]
                 )
-                if np.count_nonzero(val_over_mask) >= 25
-                else pooled_w
+                if np.count_nonzero(val_over_mask) >= 15
+                else intra_w.copy()
             )
             val_ens_pred = np.empty(val_rows.size, dtype=np.float64)
             if np.any(~val_over_mask):

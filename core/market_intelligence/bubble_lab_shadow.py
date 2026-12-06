@@ -608,24 +608,25 @@ def train_shadow_bundle(
             [art["val_quote_pred"], art["val_pat_pred"], val_ttm_pred]
         )
         val_target = target[h_val_idx]
-        pooled_w = _solve_shrunk_mae_weights(val_reg_matrix, val_target, min_weight_sum=0.25)
-        intra_w = (
-            _solve_shrunk_mae_weights(
-                val_reg_matrix[~val_over_mask],
-                val_target[~val_over_mask],
-                min_weight_sum=0.25,
-            )
-            if np.count_nonzero(~val_over_mask) >= 25
-            else pooled_w
+        intra_mask = (
+            ~val_over_mask
+            if np.count_nonzero(~val_over_mask) >= 20
+            else np.ones(h_val_idx.size, dtype=bool)
         )
+        intra_sub = _solve_shrunk_mae_weights(
+            val_reg_matrix[intra_mask, :2],
+            val_target[intra_mask],
+            min_weight_sum=0.25,
+        )
+        intra_w = np.array([float(intra_sub[0]), float(intra_sub[1]), 0.0], dtype=np.float64)
         over_w = (
             _solve_shrunk_mae_weights(
                 val_reg_matrix[val_over_mask],
                 val_target[val_over_mask],
                 min_weight_sum=0.25,
             )
-            if np.count_nonzero(val_over_mask) >= 25
-            else pooled_w
+            if np.count_nonzero(val_over_mask) >= 15
+            else intra_w.copy()
         )
         val_ens_pred = np.where(
             val_over_mask, val_reg_matrix @ over_w, val_reg_matrix @ intra_w

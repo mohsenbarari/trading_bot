@@ -102,6 +102,8 @@ class ShadowModeTests(unittest.TestCase):
         )
         self.assertEqual(bundle["horizons"], list(horizons))
         self.assertIn("validation_summary", meta)
+        for h in horizons:
+            self.assertEqual(float(bundle["horizon_models"][h]["intraday_weights"][2]), 0.0)
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -1041,6 +1041,10 @@ class ModelHarnessTests(unittest.TestCase):
             self.assertGreaterEqual(over_w, 0.25 - 1e-4)
             self.assertLessEqual(intra_w, 1.0 + 1e-6)
             self.assertLessEqual(over_w, 1.0 + 1e-6)
+            self.assertEqual(
+                float(fold_pred.notes["intraday_weights"].get("granite_ttm_finetuned", 0.0)),
+                0.0,
+            )
             self.assertNotIn("empirical_ensemble", fold_pred.notes["prob_weights"])
             np.testing.assert_allclose(prob_w, 1.0, atol=1e-4)
 
