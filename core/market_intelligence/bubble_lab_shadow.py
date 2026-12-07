@@ -13,6 +13,7 @@ Never imports or mutates ``apps/``, live production ``private_gold*.py`` state,
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timezone
 import json
 import math
@@ -39,6 +40,12 @@ from core.market_intelligence.bubble_lab_calendar import (
     label_trading_time_horizons,
     transition_codes,
     zone_names,
+)
+from core.market_intelligence.bubble_lab_dual_memory import (
+    evaluate_dual_memory_from_frozen_specs,
+    fit_control_model_params,
+    predict_control_from_params,
+    time_decayed_pattern_lift,
 )
 from core.market_intelligence.bubble_lab_models import (
     PAST_STATE_MAX_OVERNIGHT_WEIGHT,
@@ -81,6 +88,7 @@ SHADOW_PASS_HORIZONS: tuple[str, ...] = (
     "240m",
     "300m",
 )
+DUAL_MEMORY_HORIZONS: tuple[str, ...] = ("30m", "45m", "60m")
 SHADOW_MODELS: tuple[str, ...] = (
     "past_state",
     "lgbm_quote_spreads",
@@ -344,6 +352,9 @@ def train_shadow_bundle(
     ttm_max_windows: int = 4_000,
     n_jobs: int = 12,
     seed: int = 0,
+    dual_memory_horizons: Sequence[str] = DUAL_MEMORY_HORIZONS,
+    dual_memory_half_life_days: float = 14.0,
+    dual_memory_fast_half_life_hours: float = 6.0,
     progress: Callable[[str], None] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Train a frozen causal Phase 2A bundle on ``(dataset, tape)``."""
@@ -378,6 +389,7 @@ def train_shadow_bundle(
 
     horizon_artifacts: dict[str, dict[str, Any]] = {}
     driver_extra_channel: np.ndarray | None = None
+    dual_h_set = set(dual_memory_horizons)
 
     for horizon in horizon_names:
         labels = labels_by_horizon[horizon]
@@ -395,7 +407,15 @@ def train_shadow_bundle(
         if h_val_idx.size < 5:
             h_val_idx = h_matched[-min(val_n, h_matched.size) :]
 
-        control = fit_control_baseline(dataset, labels, h_train_idx)
+        use_dual = horizon in dual_h_set
+        control_params: dict[str, Any] | None = None
+        if use_dual:
+            control_params = fit_control_model_params(dataset, labels, h_train_idx)
+            control = predict_control_from_params(
+                dataset, labels.crosses_overnight, control_params
+            )
+        else:
+            control = fit_control_baseline(dataset, labels, h_train_idx)
         excess = target - control
         candidates = mine_atomic_events(
             dataset, h_train_idx, horizon, aggregates=aggregates
@@ -432,8 +452,35 @@ def train_shadow_bundle(
                 min_support=min_support, min_weeks=min_weeks, min_t_stat=min_t_stat
             )
         }
-        frozen_specs = serialize_pattern_specs(candidates, selected_ids)
-        pattern_matrix, _ = evaluate_frozen_patterns(dataset, tape, frozen_specs)
+        if use_dual and control_params is not None:
+            candidates_for_export = [
+                replace(
+                    p,
+                    shrunk_lift_bps=time_decayed_pattern_lift(
+                        p.mask,
+                        h_train_idx,
+                        excess,
+                        dataset.bar_end_epoch,
+                        half_life_days=dual_memory_half_life_days,
+                    )[0],
+                )
+                if p.pattern_id in selected_ids
+                else p
+                for p in candidates
+            ]
+            frozen_specs = serialize_pattern_specs(candidates_for_export, selected_ids)
+            pattern_matrix, _ = evaluate_dual_memory_from_frozen_specs(
+                dataset,
+                tape,
+                frozen_specs,
+                control_params,
+                horizon=horizon,
+                half_life_hours=dual_memory_fast_half_life_hours,
+                sparse_mode=True,
+            )
+        else:
+            frozen_specs = serialize_pattern_specs(candidates, selected_ids)
+            pattern_matrix, _ = evaluate_frozen_patterns(dataset, tape, frozen_specs)
         if horizon == driver and pattern_matrix.shape[1] >= 3:
             driver_extra_channel = pattern_matrix[:, 2].astype(np.float64)
 
@@ -516,6 +563,9 @@ def train_shadow_bundle(
             "val_quote_prob": val_quote_prob,
             "val_pat_pred": val_pat_pred,
             "val_pat_prob": val_pat_prob,
+            "dual_memory_enabled": bool(use_dual and control_params is not None),
+            "control_params": control_params,
+            "dual_memory_fast_half_life_hours": float(dual_memory_fast_half_life_hours),
         }
         if progress is not None:
             progress(
@@ -701,6 +751,11 @@ def train_shadow_bundle(
             "overnight_weights": over_w.astype(np.float64),
             "prob_names": prob_names,
             "prob_weights": prob_w.astype(np.float64),
+            "dual_memory_enabled": bool(art.get("dual_memory_enabled", False)),
+            "control_params": art.get("control_params"),
+            "dual_memory_fast_half_life_hours": float(
+                art.get("dual_memory_fast_half_life_hours", 6.0)
+            ),
         }
 
     bundle = {
@@ -744,6 +799,9 @@ def train_shadow_bundle(
             "num_channels": int(standardized.shape[0]),
         },
         "validation_summary": val_summary,
+        "dual_memory_horizons": [h for h in horizon_names if h in dual_h_set],
+        "dual_memory_half_life_days": float(dual_memory_half_life_days),
+        "dual_memory_fast_half_life_hours": float(dual_memory_fast_half_life_hours),
     }
     return bundle, ttm_state_dict, meta
 
@@ -837,9 +895,19 @@ def predict_shadow_bars(
     pat_matrices: dict[str, np.ndarray] = {}
     triggered_last_map: dict[str, list[str]] = {}
     for horizon in horizons:
-        mat, trig = evaluate_frozen_patterns(
-            dataset, tape, h_models[horizon]["frozen_specs"]
-        )
+        h_art = h_models[horizon]
+        if h_art.get("dual_memory_enabled") and h_art.get("control_params") is not None:
+            mat, trig = evaluate_dual_memory_from_frozen_specs(
+                dataset,
+                tape,
+                h_art["frozen_specs"],
+                h_art["control_params"],
+                horizon=horizon,
+                half_life_hours=float(h_art.get("dual_memory_fast_half_life_hours", 6.0)),
+                sparse_mode=True,
+            )
+        else:
+            mat, trig = evaluate_frozen_patterns(dataset, tape, h_art["frozen_specs"])
         pat_matrices[horizon] = mat
         triggered_last_map[horizon] = trig[:10]
 

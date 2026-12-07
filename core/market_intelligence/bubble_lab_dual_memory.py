@@ -25,6 +25,7 @@ the live Phase 2B/2C Shadow bundle:
 from __future__ import annotations
 
 from collections import deque
+from dataclasses import replace
 from datetime import datetime, timezone
 import json
 import math
@@ -56,9 +57,9 @@ from core.market_intelligence.bubble_lab_patterns import (
     mine_composite_patterns,
     mine_gapped_sequences,
     mine_stumpy_motifs,
+    replay_frozen_pattern_objects,
     score_candidates,
 )
-from core.market_intelligence.bubble_lab_shadow import _design_for_horizon
 from core.market_intelligence.bubble_lab_tape import EventTape, LabBarDataset
 
 DEFAULT_HORIZONS: tuple[str, ...] = ("30m", "60m", "240m")
@@ -96,9 +97,17 @@ FAST_NUMERIC_FEATURES: tuple[str, ...] = (
     "submarket_swim_spread_bps",
 )
 
+SPARSE_FAST_NUMERIC_FEATURES: tuple[str, ...] = (
+    "intrabar_silent_ignition_15m_bps",
+    "intrabar_ofi_qty_15m",
+    "intrabar_crossed_count",
+)
+COMMON_FAST_FLAGS: frozenset[str] = frozenset({"burst_lt2s", "crossed_book", "odd_digit_10k"})
+
 ARM_ORDER: tuple[str, ...] = (
     "zero_change",
     "baseline_static",
+    "slow_decay_train_only",
     "slow_time_decay",
     "fast_intraday_only",
     "dual_memory_lgbm",
@@ -177,43 +186,106 @@ def _online_dampener(settled_n: int, ewma_hit: float, miss_streak: int) -> float
     return 1.0
 
 
-def compute_slow_decayed_features(
+def compute_slow_decay_train_only_features(
     dataset: LabBarDataset,
     selected_patterns: Sequence[MinedPattern],
     train_idx: np.ndarray,
     excess: np.ndarray,
+    *,
+    half_life_days: float = 14.0,
+) -> np.ndarray:
+    """Compute 7 train-only 14d half-life time-decayed columns (no online dampener)."""
+
+    if not selected_patterns or dataset.n_bars == 0:
+        return np.zeros((dataset.n_bars, len(SLOW_DECAY_FEATURE_NAMES)), dtype=np.float32)
+    bar_epochs = np.asarray(dataset.bar_end_epoch, dtype=np.int64)
+    exc_arr = np.asarray(excess, dtype=np.float64)
+    decayed = [
+        replace(
+            pat,
+            shrunk_lift_bps=time_decayed_pattern_lift(
+                pat.mask,
+                train_idx,
+                exc_arr,
+                bar_epochs,
+                half_life_days=half_life_days,
+            )[0],
+        )
+        for pat in selected_patterns
+    ]
+    return fold_pattern_features(dataset, decayed)
+
+
+def fit_control_model_params(
+    dataset: LabBarDataset, labels: HorizonLabels, train_idx: np.ndarray
+) -> dict[str, Any]:
+    """Fit serialized train-only Ridge control baseline parameters."""
+
+    target = np.asarray(labels.target_change_bps, dtype=np.float64)
+    idx = np.asarray(train_idx, dtype=np.int64)
+    rows = idx[np.isfinite(target[idx])]
+    if rows.size < 12:
+        fallback = float(np.mean(target[rows])) if rows.size else 0.0
+        return {"coef": [0.0, 0.0, 0.0], "intercept": fallback}
+    design = np.column_stack(
+        [
+            dataset.column("bubble_level_bps").astype(np.float64),
+            dataset.column("bubble_vs_recent_center_bps").astype(np.float64),
+            np.asarray(labels.crosses_overnight, dtype=np.float64),
+        ]
+    )
+    from sklearn.linear_model import Ridge
+
+    model = Ridge(alpha=1.0)
+    model.fit(design[rows], target[rows])
+    return {
+        "coef": [float(c) for c in model.coef_.tolist()],
+        "intercept": float(model.intercept_),
+    }
+
+
+def predict_control_from_params(
+    dataset: LabBarDataset,
+    crosses_overnight: np.ndarray,
+    params: dict[str, Any],
+) -> np.ndarray:
+    """Evaluate serialized Ridge control baseline parameters causally per bar."""
+
+    design = np.column_stack(
+        [
+            dataset.column("bubble_level_bps").astype(np.float64),
+            dataset.column("bubble_vs_recent_center_bps").astype(np.float64),
+            np.asarray(crosses_overnight, dtype=np.float64),
+        ]
+    )
+    coef = np.asarray(params.get("coef") or [0.0, 0.0, 0.0], dtype=np.float64)
+    intercept = float(params.get("intercept", 0.0))
+    return np.nan_to_num(design @ coef + intercept, nan=intercept, posinf=intercept, neginf=intercept)
+
+
+def compute_slow_online_from_patterns(
+    dataset: LabBarDataset,
+    selected_patterns: Sequence[MinedPattern],
+    excess: np.ndarray,
     maturity_epoch: np.ndarray,
     *,
     horizon_seconds: int,
-    half_life_days: float = 14.0,
     ewma_alpha: float = 0.25,
 ) -> tuple[np.ndarray, dict[str, float]]:
-    """Compute 7 causal time-decayed & online-dampened slow pattern columns."""
+    """Apply causal online miss-streak dampening over pre-scored ``selected_patterns``."""
 
     n = dataset.n_bars
     out = np.zeros((n, len(SLOW_DECAY_FEATURE_NAMES)), dtype=np.float32)
     if not selected_patterns or n == 0:
-        return out, {"selected_count": 0, "mean_final_multiplier": 1.0}
+        return out, {"selected_count": 0.0, "mean_final_multiplier": 1.0}
 
     bar_epochs = np.asarray(dataset.bar_end_epoch, dtype=np.int64)
     exc_arr = np.asarray(excess, dtype=np.float64)
     h_sec = max(int(horizon_seconds), 300)
 
-    base_lifts: list[float] = []
-    masks: list[np.ndarray] = []
-    families: list[str] = []
-    for pat in selected_patterns:
-        lift, _, _ = time_decayed_pattern_lift(
-            pat.mask,
-            train_idx,
-            exc_arr,
-            bar_epochs,
-            half_life_days=half_life_days,
-        )
-        base_lifts.append(lift)
-        masks.append(np.asarray(pat.mask, dtype=bool))
-        families.append(str(pat.family))
-
+    base_lifts = [float(pat.shrunk_lift_bps) for pat in selected_patterns]
+    masks = [np.asarray(pat.mask, dtype=bool) for pat in selected_patterns]
+    families = [str(pat.family) for pat in selected_patterns]
     n_pat = len(base_lifts)
     ewma_hit = np.full(n_pat, 0.55, dtype=np.float64)
     settled_n = np.zeros(n_pat, dtype=np.int64)
@@ -288,6 +360,98 @@ def compute_slow_decayed_features(
     }
 
 
+def compute_slow_decayed_features(
+    dataset: LabBarDataset,
+    selected_patterns: Sequence[MinedPattern],
+    train_idx: np.ndarray,
+    excess: np.ndarray,
+    maturity_epoch: np.ndarray,
+    *,
+    horizon_seconds: int,
+    half_life_days: float = 14.0,
+    ewma_alpha: float = 0.25,
+) -> tuple[np.ndarray, dict[str, float]]:
+    """Compute 7 causal time-decayed & online-dampened slow pattern columns."""
+
+    if not selected_patterns or dataset.n_bars == 0:
+        return np.zeros((dataset.n_bars, len(SLOW_DECAY_FEATURE_NAMES)), dtype=np.float32), {
+            "selected_count": 0.0,
+            "mean_final_multiplier": 1.0,
+        }
+    bar_epochs = np.asarray(dataset.bar_end_epoch, dtype=np.int64)
+    exc_arr = np.asarray(excess, dtype=np.float64)
+    decayed = [
+        replace(
+            pat,
+            shrunk_lift_bps=time_decayed_pattern_lift(
+                pat.mask,
+                train_idx,
+                exc_arr,
+                bar_epochs,
+                half_life_days=half_life_days,
+            )[0],
+        )
+        for pat in selected_patterns
+    ]
+    return compute_slow_online_from_patterns(
+        dataset,
+        decayed,
+        exc_arr,
+        maturity_epoch,
+        horizon_seconds=horizon_seconds,
+        ewma_alpha=ewma_alpha,
+    )
+
+
+def evaluate_dual_memory_from_frozen_specs(
+    dataset: LabBarDataset,
+    tape: EventTape,
+    frozen_specs: Sequence[dict[str, Any]],
+    control_params: dict[str, Any],
+    *,
+    horizon: str,
+    half_life_hours: float = 6.0,
+    sparse_mode: bool = True,
+) -> tuple[np.ndarray, list[str]]:
+    """Evaluate 14 causal dual-memory columns (7 slow + 7 fast) with exact train/serve parity."""
+
+    n = dataset.n_bars
+    total_cols = len(SLOW_DECAY_FEATURE_NAMES) + len(FAST_INTRADAY_FEATURE_NAMES)
+    if n == 0:
+        return np.zeros((0, total_cols), dtype=np.float32), []
+
+    selected_patterns, triggered_last = replay_frozen_pattern_objects(
+        dataset, tape, frozen_specs
+    )
+    spec = horizon_spec(horizon)
+    h_sec = int(spec[1]) * 60
+    labels = label_trading_time_horizons(
+        dataset.bar_end_epoch, dataset.bubble_bps, (spec,)
+    )[horizon]
+    control = predict_control_from_params(dataset, labels.crosses_overnight, control_params)
+    target = np.asarray(labels.target_change_bps, dtype=np.float64)
+    excess = target - control
+    aggregates = bar_event_aggregates(tape, dataset)
+
+    slow_mat, _ = compute_slow_online_from_patterns(
+        dataset,
+        selected_patterns,
+        excess,
+        labels.maturity_epoch,
+        horizon_seconds=h_sec,
+    )
+    fast_mat, _ = compute_fast_intraday_features(
+        dataset,
+        aggregates,
+        excess,
+        labels.maturity_epoch,
+        horizon_seconds=h_sec,
+        fast_half_life_hours=half_life_hours,
+        sparse_mode=sparse_mode,
+    )
+    return np.hstack([slow_mat, fast_mat]).astype(np.float32), triggered_last
+
+
 def _causal_quantile_mask(
     values: np.ndarray, *, quantile: float, high: bool, rolling_bars: int, min_val: float | None = None
 ) -> np.ndarray:
@@ -313,31 +477,37 @@ def _build_fast_candidate_masks(
     aggregates: BarEventAggregates,
     *,
     rolling_bars: int = 288,
+    sparse_mode: bool = True,
 ) -> list[tuple[str, np.ndarray]]:
     """Build trailing causal microstructure & quote-extremum masks (no train split required)."""
 
     candidates: list[tuple[str, np.ndarray]] = []
+    flag_q = 0.95 if sparse_mode else 0.85
     for name, _token in FLAG_SURGE_DEFS:
         counts = np.asarray(aggregates.flags[name], dtype=np.float64)
+        min_v = 2.0 if (sparse_mode and name in COMMON_FAST_FLAGS) else 1.0
         mask = _causal_quantile_mask(
-            counts, quantile=0.85, high=True, rolling_bars=rolling_bars, min_val=1.0
+            counts, quantile=flag_q, high=True, rolling_bars=rolling_bars, min_val=min_v
         )
         candidates.append((f"fast:flag:{name}", mask))
 
-    for feat in FAST_NUMERIC_FEATURES:
+    feat_list = SPARSE_FAST_NUMERIC_FEATURES if sparse_mode else FAST_NUMERIC_FEATURES
+    hi_q = 0.95 if sparse_mode else 0.85
+    lo_q = 0.05 if sparse_mode else 0.15
+    for feat in feat_list:
         if feat not in dataset.feature_names:
             continue
         vals = np.asarray(dataset.column(feat), dtype=np.float64)
         candidates.append(
             (
                 f"fast:num:{feat}:HIGH",
-                _causal_quantile_mask(vals, quantile=0.85, high=True, rolling_bars=rolling_bars),
+                _causal_quantile_mask(vals, quantile=hi_q, high=True, rolling_bars=rolling_bars),
             )
         )
         candidates.append(
             (
                 f"fast:num:{feat}:LOW",
-                _causal_quantile_mask(vals, quantile=0.15, high=False, rolling_bars=rolling_bars),
+                _causal_quantile_mask(vals, quantile=lo_q, high=False, rolling_bars=rolling_bars),
             )
         )
     return candidates
@@ -468,6 +638,7 @@ def compute_fast_intraday_features(
     repeat_window_seconds: int = 3 * 3600,
     ewma_alpha: float = 0.35,
     include_motif: bool = True,
+    sparse_mode: bool = True,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Compute 7 strictly causal fast-memory intraday pattern & motif features."""
 
@@ -480,8 +651,9 @@ def compute_fast_intraday_features(
     exc_arr = np.asarray(excess, dtype=np.float64)
     h_sec = max(int(horizon_seconds), 300)
     hl_sec = max(float(fast_half_life_hours) * 3600.0, 1.0)
+    min_n_eff = 2.5 if sparse_mode else 2.0
 
-    cands = _build_fast_candidate_masks(dataset, aggregates)
+    cands = _build_fast_candidate_masks(dataset, aggregates, sparse_mode=sparse_mode)
     n_pat = len(cands)
     names = [name for name, _ in cands]
     masks = [mask for _, mask in cands]
@@ -550,6 +722,8 @@ def compute_fast_intraday_features(
             if len(q) > repeat_max:
                 repeat_max = float(len(q))
 
+            if sparse_mode and len(q) < 2:
+                continue
             # Fast Kill Switch + Bayesian Ramp-Up
             if miss_streak[p_idx] >= 2:
                 continue
@@ -558,7 +732,7 @@ def compute_fast_intraday_features(
             if sw2[p_idx] <= 1e-18 or sw[p_idx] <= 1e-12:
                 continue
             n_eff = (sw[p_idx] * sw[p_idx]) / sw2[p_idx]
-            if n_eff < 2.0:
+            if n_eff < min_n_eff:
                 continue
             mean_w = swx[p_idx] / sw[p_idx]
             lift = mean_w * (n_eff / (n_eff + float(fast_prior_k)))
@@ -581,7 +755,11 @@ def compute_fast_intraday_features(
 
     if include_motif:
         motif_lift, motif_cnt = compute_fast_motif_features(
-            dataset, exc_arr, maturity_epoch, horizon_seconds=h_sec
+            dataset,
+            exc_arr,
+            maturity_epoch,
+            horizon_seconds=h_sec,
+            dist_threshold=0.95 if sparse_mode else 1.35,
         )
         out[:, 5] = motif_lift.astype(np.float32)
         out[:, 6] = motif_cnt.astype(np.float32)
@@ -721,7 +899,13 @@ def _horizon_verdict(slice_metrics: dict[str, dict[str, dict[str, Any]]]) -> dic
     best_arm = "baseline_static"
     best_mae = base_all.get("mae_bps") or float("inf")
     winners: list[str] = []
-    for arm in ("slow_time_decay", "fast_intraday_only", "dual_memory_lgbm", "dual_memory_residual"):
+    for arm in (
+        "slow_decay_train_only",
+        "slow_time_decay",
+        "fast_intraday_only",
+        "dual_memory_lgbm",
+        "dual_memory_residual",
+    ):
         m_all = all_m.get(arm, {})
         m_nov = nonov_m.get(arm, {})
         mae_a = m_all.get("mae_bps")
@@ -759,11 +943,14 @@ def run_dual_memory_10d_ablation(
     min_t_stat: float = 2.0,
     half_life_days: float = 14.0,
     fast_half_life_hours: float = 6.0,
+    sparse_mode: bool = True,
     n_jobs: int = 8,
     seed: int = 0,
     progress: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """Run strictly causal 10-day frozen-cutoff ablation across 6 pattern-memory arms."""
+    """Run strictly causal 10-day frozen-cutoff ablation across 7 pattern-memory arms."""
+
+    from core.market_intelligence.bubble_lab_shadow import _design_for_horizon
 
     horizon_names = tuple(horizons)
     specs = tuple(horizon_spec(h) for h in horizon_names)
@@ -845,6 +1032,13 @@ def run_dual_memory_10d_ablation(
         ]
 
         static_pat = fold_pattern_features(dataset, selected_patterns)
+        slow_train_pat = compute_slow_decay_train_only_features(
+            dataset,
+            selected_patterns,
+            h_train_idx,
+            excess,
+            half_life_days=half_life_days,
+        )
         slow_pat, slow_diag = compute_slow_decayed_features(
             dataset,
             selected_patterns,
@@ -861,6 +1055,7 @@ def run_dual_memory_10d_ablation(
             labels.maturity_epoch,
             horizon_seconds=h_sec,
             fast_half_life_hours=fast_half_life_hours,
+            sparse_mode=sparse_mode,
         )
 
         n_bars = dataset.n_bars
@@ -874,6 +1069,12 @@ def run_dual_memory_10d_ablation(
                 dataset.quote_feature_names,
                 labels.crosses_overnight,
                 extra=np.hstack([intrabar, static_pat]),
+            ),
+            "slow_decay_train_only": _design_for_horizon(
+                dataset,
+                dataset.quote_feature_names,
+                labels.crosses_overnight,
+                extra=np.hstack([intrabar, slow_train_pat]),
             ),
             "slow_time_decay": _design_for_horizon(
                 dataset,
@@ -961,6 +1162,7 @@ def run_dual_memory_10d_ablation(
         "embargo_seconds": int(embargo_seconds),
         "half_life_days": float(half_life_days),
         "fast_half_life_hours": float(fast_half_life_hours),
+        "sparse_mode": bool(sparse_mode),
         "overall_verdict": {
             "status": overall_status,
             "promote_horizons": promote_horizons,
@@ -978,7 +1180,7 @@ def render_dual_memory_10d_md(report: dict[str, Any]) -> str:
         "",
         f"- Generated (UTC): `{report.get('generated_at_utc', '')}`",
         f"- Frozen Cutoff Epoch: `{report.get('cutoff_epoch')}` -> Last Bar: `{report.get('last_bar_epoch')}` (`test_days={report.get('test_days')}`)",
-        f"- Slow Half-Life: `{report.get('half_life_days')}d` | Fast Half-Life: `{report.get('fast_half_life_hours')}h` | Embargo: `{report.get('embargo_seconds')}s`",
+        f"- Slow Half-Life: `{report.get('half_life_days')}d` | Fast Half-Life: `{report.get('fast_half_life_hours')}h` | Sparse Fast: `{report.get('sparse_mode')}` | Embargo: `{report.get('embargo_seconds')}s`",
         f"- Overall Verdict: **`{ov.get('status', 'KEEP_BASELINE')}`** (promotable horizons: `{ov.get('promote_horizons', [])}`)",
         "",
     ]

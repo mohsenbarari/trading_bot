@@ -8,6 +8,7 @@ Run with the isolated lab interpreter::
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import math
 from pathlib import Path
@@ -279,6 +280,58 @@ class ShadowModeTests(unittest.TestCase):
             md = shadow.render_live_vs_prod_md(report)
             self.assertIn("Head-to-Head Overlapping Bars", md)
             self.assertIn("live_old_prod", md)
+
+    def test_dual_memory_enabled_only_on_short_horizons_and_causal_in_shadow_predict(self) -> None:
+        horizons = ("30m", "60m", "240m")
+        bundle, ttm_state, meta = shadow.train_shadow_bundle(
+            self.dataset,
+            self.tape,
+            horizons=horizons,
+            embargo_seconds=3600,
+            min_support=5,
+            min_weeks=1,
+            min_t_stat=1.0,
+            ttm_epochs=1,
+            ttm_max_windows=80,
+            n_jobs=2,
+            seed=0,
+        )
+        self.assertTrue(bundle["horizon_models"]["30m"]["dual_memory_enabled"])
+        self.assertTrue(bundle["horizon_models"]["60m"]["dual_memory_enabled"])
+        self.assertFalse(bundle["horizon_models"]["240m"]["dual_memory_enabled"])
+        self.assertEqual(meta["dual_memory_horizons"], ["30m", "60m"])
+        self.assertEqual(bundle["horizon_models"]["30m"]["reg_patterns"].n_features_in_,
+                         len(bundle["quote_feature_names"]) + 1 + len(bundle["intrabar_feature_names"]) + 14)
+        self.assertEqual(bundle["horizon_models"]["240m"]["reg_patterns"].n_features_in_,
+                         len(bundle["quote_feature_names"]) + 1 + len(bundle["intrabar_feature_names"]) + 7)
+
+        t_probe = int(self.dataset.n_bars - 25)
+        base_rows = shadow.predict_shadow_bars(
+            bundle,
+            ttm_state,
+            self.dataset,
+            self.tape,
+            bar_indices=[t_probe],
+            emitted_epoch=int(self.dataset.bar_end_epoch[t_probe]),
+        )
+        # Mutate features & bubbles strictly after t_probe — prediction at t_probe must stay identical.
+        mut_X = self.dataset.X.copy()
+        mut_X[t_probe + 1 :, :] += 123.0
+        mut_bub = self.dataset.bubble_bps.copy()
+        mut_bub[t_probe + 1 :] -= 450.0
+        mut_ds = replace(self.dataset, X=mut_X, bubble_bps=mut_bub)
+        mut_rows = shadow.predict_shadow_bars(
+            bundle,
+            ttm_state,
+            mut_ds,
+            self.tape,
+            bar_indices=[t_probe],
+            emitted_epoch=int(self.dataset.bar_end_epoch[t_probe]),
+        )
+        base_map = {(r["horizon"], r["model"]): r["pred_change_bps"] for r in base_rows}
+        mut_map = {(r["horizon"], r["model"]): r["pred_change_bps"] for r in mut_rows}
+        for key, val in base_map.items():
+            self.assertAlmostEqual(mut_map[key], val, places=6, msg=f"leakage on {key}")
 
 
 if __name__ == "__main__":

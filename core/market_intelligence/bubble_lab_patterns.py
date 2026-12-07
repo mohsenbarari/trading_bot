@@ -1550,16 +1550,16 @@ def serialize_pattern_specs(
     return specs
 
 
-def evaluate_frozen_patterns(
+def replay_frozen_pattern_objects(
     dataset: LabBarDataset,
     tape: EventTape,
     frozen_specs: Sequence[dict[str, Any]],
-) -> tuple[np.ndarray, list[str]]:
-    """Replay frozen pattern rules on ``(dataset, tape)`` with exact training parity."""
+) -> tuple[list[MinedPattern], list[str]]:
+    """Replay frozen pattern rules and return active ``MinedPattern`` objects."""
 
     n = dataset.n_bars
     if not frozen_specs or n == 0:
-        return np.zeros((n, 7), dtype=np.float32), []
+        return [], []
 
     needs_aggregates = any(
         spec.get("rule", {}).get("kind") == "event_surge" for spec in frozen_specs
@@ -1724,6 +1724,19 @@ def evaluate_frozen_patterns(
             if n > 0 and bool(mask[-1]):
                 triggered_last.append(pid)
 
+    return selected_patterns, triggered_last
+
+
+def evaluate_frozen_patterns(
+    dataset: LabBarDataset,
+    tape: EventTape,
+    frozen_specs: Sequence[dict[str, Any]],
+) -> tuple[np.ndarray, list[str]]:
+    """Replay frozen pattern rules on ``(dataset, tape)`` with exact training parity."""
+
+    selected_patterns, triggered_last = replay_frozen_pattern_objects(
+        dataset, tape, frozen_specs
+    )
     matrix = fold_pattern_features(dataset, selected_patterns)
     return matrix, triggered_last
 
