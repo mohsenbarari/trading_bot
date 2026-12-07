@@ -687,15 +687,23 @@ class ComplementaryTAServerTests(_ChartsDashboardCase):
         self.assertIn('id="bs-comp-scoreboard"', page)
         self.assertIn('id="bs-joint-tbody"', page)
         self.assertIn('data-bs-chart-mode="joint_price"', page)
+        self.assertIn('data-bs-chart-mode="joint_delta"', page)
         self.assertIn('data-bs-chart-mode="bubble"', page)
+        self.assertIn('id="bs-upcoming-strip"', page)
         self.assertLess(
             page.index('id="bs-complementary-panel"'),
             page.index('id="bs-timeline-canvas"'),
+        )
+        self.assertLess(
+            page.index('id="bs-hud"'),
+            page.index('id="bs-canvas-wrap"'),
         )
         self.assertIn("ترکیب حباب با تحلیل تکنیکال هرات و اونس", page)
         script = self.live_server.BUBBLE_SHADOW_JS
         self.assertIn("function renderComplementary(doc)", script)
         self.assertIn("function drawJointPriceChart(", script)
+        self.assertIn("function drawJointDeltaChart(", script)
+        self.assertIn("function renderUpcomingStrip(", script)
         self.assertIn("data-bs-focus-joint", script)
         self.assertIn("bs-comp-joint-cards", script)
 
