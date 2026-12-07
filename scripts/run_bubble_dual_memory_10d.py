@@ -43,6 +43,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--embargo-seconds", type=int, default=86_400)
     parser.add_argument("--half-life-days", type=float, default=14.0)
     parser.add_argument("--fast-half-life-hours", type=float, default=6.0)
+    parser.add_argument("--dense-fast", action="store_true")
     parser.add_argument("--n-jobs", type=int, default=8)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--quiet", action="store_true")
@@ -98,6 +99,7 @@ def main(argv: list[str] | None = None) -> int:
         embargo_seconds=int(args.embargo_seconds),
         half_life_days=float(args.half_life_days),
         fast_half_life_hours=float(args.fast_half_life_hours),
+        sparse_mode=not bool(args.dense_fast),
         n_jobs=int(args.n_jobs),
         seed=int(args.seed),
         progress=(lambda m: _log(m, quiet=quiet)),

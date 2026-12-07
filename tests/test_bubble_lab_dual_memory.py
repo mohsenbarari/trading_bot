@@ -74,10 +74,13 @@ class DualMemoryLabTests(unittest.TestCase):
         self.assertTrue(selected)
 
         fast_base, _ = dual.compute_fast_intraday_features(
-            self.dataset, agg, excess, mat, horizon_seconds=h_sec
+            self.dataset, agg, excess, mat, horizon_seconds=h_sec, sparse_mode=True
         )
         slow_base, _ = dual.compute_slow_decayed_features(
             self.dataset, selected, train_pre, excess, mat, horizon_seconds=h_sec
+        )
+        slow_train_base = dual.compute_slow_decay_train_only_features(
+            self.dataset, selected, train_pre, excess
         )
 
         # Mutate EVERYTHING strictly after t_split AND mutate outcomes that mature after t_split_ep
@@ -98,7 +101,7 @@ class DualMemoryLabTests(unittest.TestCase):
         mut_exc[immature_or_future] = 9876.5
 
         fast_mut, _ = dual.compute_fast_intraday_features(
-            mut_ds, mut_agg, mut_exc, mat, horizon_seconds=h_sec
+            mut_ds, mut_agg, mut_exc, mat, horizon_seconds=h_sec, sparse_mode=True
         )
         # Recompute slow pattern masks using ONLY pre-split mutated dataset (should be identical <= t_split)
         cands_mut = lab_patterns.mine_atomic_events(
@@ -113,9 +116,15 @@ class DualMemoryLabTests(unittest.TestCase):
         slow_mut, _ = dual.compute_slow_decayed_features(
             mut_ds, selected_mut, train_pre, mut_exc, mat, horizon_seconds=h_sec
         )
+        slow_train_mut = dual.compute_slow_decay_train_only_features(
+            mut_ds, selected_mut, train_pre, mut_exc
+        )
 
         np.testing.assert_array_equal(fast_mut[: t_split + 1], fast_base[: t_split + 1])
         np.testing.assert_array_equal(slow_mut[: t_split + 1], slow_base[: t_split + 1])
+        np.testing.assert_array_equal(
+            slow_train_mut[: t_split + 1], slow_train_base[: t_split + 1]
+        )
 
     def test_slow_time_decay_prefers_recent_over_stale_and_online_dampens(self) -> None:
         n = 120
@@ -201,11 +210,13 @@ class DualMemoryLabTests(unittest.TestCase):
             horizon_seconds=1800,
             fast_half_life_hours=6.0,
             include_motif=False,
+            sparse_mode=True,
         )
-        # First firing starts at 0.0 (Bayesian ramp-up: no settled outcomes yet)
+        # First firing starts at 0.0 (no repeat inside 3h and no settled outcomes yet)
         self.assertEqual(float(fast_mat[95, 2]), 0.0)
-        # After 3 settled positive outcomes (matured at 101, 108, 115), bar 116 ramps up strongly positive
-        self.assertGreater(float(fast_mat[116, 2]), 5.0)
+        self.assertEqual(float(fast_mat[102, 2]), 0.0)
+        # After 3 settled positive outcomes (n_eff >= 2.5 & >=2 firings inside 3h), bar 116 ramps up positively
+        self.assertGreater(float(fast_mat[116, 2]), 4.0)
         self.assertGreaterEqual(float(fast_mat[116, 3]), 1.0)
         self.assertGreaterEqual(float(fast_mat[116, 4]), 2.0)  # repeated inside 3h window
         # After 2 consecutive misses at 130 (matures 136) and 137 (matures 143), fast kill zeros out bar 148!
@@ -227,9 +238,11 @@ class DualMemoryLabTests(unittest.TestCase):
             min_support=5,
             min_weeks=1,
             min_t_stat=1.0,
+            sparse_mode=True,
             n_jobs=2,
             seed=0,
         )
+        self.assertTrue(report["sparse_mode"])
         self.assertIn(report["overall_verdict"]["status"], {"PROMOTE", "SELECTIVE_SHORT_HORIZON_ONLY", "KEEP_BASELINE"})
         for horizon in ("30m", "60m"):
             h_doc = report["horizons"][horizon]
@@ -244,6 +257,7 @@ class DualMemoryLabTests(unittest.TestCase):
             self.assertTrue(m_path.exists())
             md_text = m_path.read_text(encoding="utf-8")
             self.assertIn("Dual-Memory 10-Day Frozen-Cutoff Ablation", md_text)
+            self.assertIn("`slow_decay_train_only`", md_text)
             self.assertIn("`dual_memory_lgbm`", md_text)
             self.assertIn("`dual_memory_residual`", md_text)
 
