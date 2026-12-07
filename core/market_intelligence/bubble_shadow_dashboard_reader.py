@@ -365,6 +365,20 @@ def build_bubble_shadow_timeline_document(
     finally:
         conn.close()
 
+    joint_lookup: dict[tuple[int, str], dict[str, Any]] = {}
+    if isinstance(complementary_ta, Mapping) and complementary_ta.get("available"):
+        by_horizon = complementary_ta.get("joint_series_by_horizon")
+        if isinstance(by_horizon, Mapping):
+            for _h_key, j_rows in by_horizon.items():
+                if not isinstance(j_rows, list):
+                    continue
+                for jp in j_rows:
+                    if isinstance(jp, dict) and jp.get("origin_epoch") is not None:
+                        joint_lookup[(int(jp["origin_epoch"]), str(jp.get("horizon") or _h_key))] = jp
+        for jp in complementary_ta.get("joint_points") or []:
+            if isinstance(jp, dict) and jp.get("origin_epoch") is not None:
+                joint_lookup.setdefault((int(jp["origin_epoch"]), str(jp.get("horizon") or "")), jp)
+
     points: list[dict[str, Any]] = []
     matured_errs_toman: list[float] = []
     matured_zero_toman: list[float] = []
@@ -516,6 +530,7 @@ def build_bubble_shadow_timeline_document(
                 "zero_abs_error_bps": zero_err_bps_out,
                 "dir_hit": dir_hit_out,
                 "brier_score": brier_out,
+                "joint": joint_lookup.get((origin_ep_i, str(h_str))),
             }
         )
 
@@ -727,18 +742,48 @@ def _aggregate_joint_metrics(rows: Sequence[Sequence[Any]]) -> dict[str, Any]:
     }
 
 
+def _safe_int_diff(lhs: Any, rhs: Any) -> int | None:
+    if lhs is None or rhs is None:
+        return None
+    try:
+        a = float(lhs)
+        b = float(rhs)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(a) and math.isfinite(b)):
+        return None
+    return int(round(a - b))
+
+
 def _format_joint_latest(point: Mapping[str, Any]) -> dict[str, Any]:
     out = dict(point)
     origin = point.get("origin_epoch")
     target = point.get("target_epoch")
     if origin is not None:
-        out["origin_jalali"] = _format_tehran_ts(int(origin))["jalali_dt"]
+        origin_ts = _format_tehran_ts(int(origin))
+        out["origin_jalali"] = origin_ts["jalali_dt"]
+        out["origin_time"] = origin_ts["time"]
     else:
         out["origin_jalali"] = ""
+        out["origin_time"] = ""
     if target is not None:
-        out["target_jalali"] = _format_tehran_ts(int(target))["jalali_dt"]
+        target_ts = _format_tehran_ts(int(target))
+        out["target_jalali"] = target_ts["jalali_dt"]
+        out["target_time"] = target_ts["time"]
+        out["target_date_jalali"] = target_ts["date_jalali"]
     else:
         out["target_jalali"] = ""
+        out["target_time"] = ""
+        out["target_date_jalali"] = ""
+    out["joint_change_toman"] = _safe_int_diff(
+        point.get("joint_pred_toman"), point.get("origin_abshodeh_toman")
+    )
+    out["bubble_change_toman"] = _safe_int_diff(
+        point.get("bubble_only_pred_toman"), point.get("origin_abshodeh_toman")
+    )
+    out["ta_adjustment_toman"] = _safe_int_diff(
+        point.get("joint_pred_toman"), point.get("bubble_only_pred_toman")
+    )
     regime = str(point.get("herat_regime") or "")
     out["herat_regime_fa"] = point.get("herat_regime_fa") or REGIME_LABELS_FA.get(
         regime, regime
@@ -787,7 +832,7 @@ def load_complementary_ta_block(
             "intraday": _aggregate_joint_metrics([]),
         },
     }
-    joint_points: list[dict[str, Any]] = []
+    all_joint_points: list[dict[str, Any]] = []
     if ledger_path.exists():
         try:
             conn = _open_readonly_sqlite(
@@ -815,12 +860,12 @@ def load_complementary_ta_block(
                     FROM joint_shadow_predictions
                     WHERE origin_epoch >= ? OR target_epoch >= ?
                     ORDER BY origin_epoch DESC
-                    LIMIT 40
+                    LIMIT 600
                     """,
                     (cutoff, cutoff),
                 ).fetchall()
                 for row in recent:
-                    joint_points.append(_format_joint_point_row(row))
+                    all_joint_points.append(_format_joint_point_row(row))
                 settled = conn.execute(
                     """
                     SELECT horizon, crosses_overnight, bubble_err_toman,
@@ -878,6 +923,15 @@ def load_complementary_ta_block(
                 "resistance_zones": list(entry.get("resistance_zones") or [])[:3],
             }
 
+    joint_series_by_horizon: dict[str, list[dict[str, Any]]] = {
+        horizon: sorted(
+            [pt for pt in all_joint_points if pt.get("horizon") == horizon],
+            key=lambda item: (int(item["target_epoch"]), int(item["origin_epoch"])),
+        )
+        for horizon in ("60m", "240m")
+    }
+    joint_points = all_joint_points[:80]
+
     joint_latest_out = [
         _format_joint_latest(point)
         for point in (snapshot.get("joint_latest") or [])
@@ -899,6 +953,7 @@ def load_complementary_ta_block(
         "joint_latest": joint_latest_out,
         "joint_scoreboard": joint_scoreboard,
         "joint_points": joint_points,
+        "joint_series_by_horizon": joint_series_by_horizon,
     }
 
 
@@ -908,6 +963,9 @@ def _format_joint_point_row(row: Sequence[Any]) -> dict[str, Any]:
     origin_ts = _format_tehran_ts(origin_ep)
     target_ts = _format_tehran_ts(target_ep)
     matured = row[19] is not None
+    origin_absh_f = float(row[5])
+    bubble_pred_f = float(row[9])
+    joint_pred_f = float(row[14])
     return {
         "origin_epoch": origin_ep,
         "target_epoch": target_ep,
@@ -915,19 +973,25 @@ def _format_joint_point_row(row: Sequence[Any]) -> dict[str, Any]:
         "minutes": int(row[2]),
         "crosses_overnight": bool(row[4]),
         "status": "matured" if matured else "pending",
+        "origin_time": origin_ts["time"],
         "origin_jalali": origin_ts["jalali_dt"],
+        "target_time": target_ts["time"],
+        "target_date_jalali": target_ts["date_jalali"],
         "target_jalali": target_ts["jalali_dt"],
-        "origin_abshodeh_toman": int(round(float(row[5]))),
+        "origin_abshodeh_toman": int(round(origin_absh_f)),
         "origin_parity_toman": int(round(float(row[6]))),
         "start_bubble_bps": round(float(row[7]), 2),
         "bubble_pred_change_bps": round(float(row[8]), 2),
-        "bubble_only_pred_toman": int(round(float(row[9]))),
+        "bubble_only_pred_toman": int(round(bubble_pred_f)),
+        "bubble_change_toman": int(round(bubble_pred_f - origin_absh_f)),
         "herat_rule_bps": round(float(row[10]), 2),
         "herat_ens_bps": round(float(row[11]), 2),
         "herat_regime": str(row[12]),
         "herat_regime_fa": REGIME_LABELS_FA.get(str(row[12]), str(row[12])),
         "ta_fx_bps": round(float(row[13]), 2),
-        "joint_pred_toman": int(round(float(row[14]))),
+        "ta_adjustment_toman": int(round(joint_pred_f - bubble_pred_f)),
+        "joint_pred_toman": int(round(joint_pred_f)),
+        "joint_change_toman": int(round(joint_pred_f - origin_absh_f)),
         "joint_pred_ret_bps": round(float(row[15]), 2),
         "confluence_state": str(row[16]),
         "confluence_fa": CONFLUENCE_LABELS_FA.get(str(row[16]), str(row[16])),

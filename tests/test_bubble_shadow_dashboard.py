@@ -372,6 +372,7 @@ def _write_ta_snapshot(path: Path, *, now_epoch: int) -> None:
             "confluence_fa": "هم‌سو (تایید دوگانه)",
             "risk_gate_status": "HIGH_CONFIDENCE",
             "risk_gate_fa": "اطمینان بالا (هم‌سو)",
+            "origin_abshodeh_toman": 108_000_000.0,
             "joint_pred_toman": 108_300_000.0,
             "bubble_only_pred_toman": 108_100_000.0,
             "herat_rule_bps": 8.0,
@@ -511,6 +512,17 @@ class ComplementaryTABlockTests(unittest.TestCase):
             horizons = {item["horizon"] for item in block["joint_latest"]}
             self.assertEqual(horizons, {"60m", "240m"})
             self.assertTrue(block["joint_latest"][0]["origin_jalali"])
+            self.assertTrue(block["joint_latest"][0]["target_time"])
+            self.assertEqual(block["joint_latest"][0]["joint_change_toman"], 300_000)
+            self.assertEqual(block["joint_latest"][0]["bubble_change_toman"], 100_000)
+            self.assertEqual(block["joint_latest"][0]["ta_adjustment_toman"], 200_000)
+            by_h = block["joint_series_by_horizon"]
+            self.assertEqual(len(by_h["60m"]), 1)
+            self.assertEqual(len(by_h["240m"]), 1)
+            self.assertEqual(by_h["60m"][0]["joint_change_toman"], 150_000)
+            self.assertEqual(by_h["60m"][0]["bubble_change_toman"], 132_000)
+            self.assertEqual(by_h["60m"][0]["ta_adjustment_toman"], 18_000)
+            self.assertTrue(by_h["60m"][0]["target_time"])
             scoreboard = block["joint_scoreboard"]
             self.assertEqual(
                 scoreboard["horizons"]["60m"]["all"]["n"], 1
@@ -550,6 +562,58 @@ class ComplementaryTABlockTests(unittest.TestCase):
             self.assertTrue(doc["available"])
             self.assertTrue(doc["complementary_ta"]["available"])
             self.assertEqual(doc["complementary_ta"]["bundle_id"], "ta-shadow-test-1")
+            self.assertTrue(all(pt["joint"] is None for pt in doc["points"]))
+
+            conn = sqlite3.connect(ta_ledger)
+            try:
+                conn.execute(
+                    "INSERT INTO joint_shadow_predictions VALUES ("
+                    + ",".join(["?"] * 27)
+                    + ")",
+                    (
+                        now_ep - 300,
+                        "60m",
+                        60,
+                        now_ep + 3300,
+                        0,
+                        108_130_000.0,
+                        110_000_000.0,
+                        -170.0,
+                        25.0,
+                        108_405_000.0,
+                        10.0,
+                        8.0,
+                        "RANGE_COMPRESSED",
+                        5.0,
+                        108_460_000.0,
+                        30.5,
+                        "ALIGNED",
+                        "HIGH_CONFIDENCE",
+                        "60m_intraday_half_herat_rule_plus_gated_bubble",
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    ),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            doc_60 = build_bubble_shadow_timeline_document(
+                {"horizon": ["60m"], "hours": ["48"]},
+                ledger_path=db_path,
+                now_epoch=now_ep,
+                ta_snapshot_path=snapshot,
+                ta_ledger_path=ta_ledger,
+            )
+            self.assertEqual(len(doc_60["points"]), 1)
+            self.assertIsNotNone(doc_60["points"][0]["joint"])
+            self.assertEqual(doc_60["points"][0]["joint"]["joint_pred_toman"], 108_460_000)
 
             empty = build_bubble_shadow_timeline_document(
                 {"horizon": ["30m"], "hours": ["48"]},
@@ -616,14 +680,23 @@ class ComplementaryTAServerTests(_ChartsDashboardCase):
             bubble_shadow_data_path="/estimate/bubble-shadow/data.json",
         ).decode("utf-8")
         self.assertIn('id="bs-complementary-panel"', page)
+        self.assertIn('id="bs-comp-details-panel"', page)
         self.assertIn('id="bs-comp-updated"', page)
         self.assertIn('id="bs-comp-joint-cards"', page)
         self.assertIn('id="bs-comp-asset-cards"', page)
         self.assertIn('id="bs-comp-scoreboard"', page)
         self.assertIn('id="bs-joint-tbody"', page)
+        self.assertIn('data-bs-chart-mode="joint_price"', page)
+        self.assertIn('data-bs-chart-mode="bubble"', page)
+        self.assertLess(
+            page.index('id="bs-complementary-panel"'),
+            page.index('id="bs-timeline-canvas"'),
+        )
         self.assertIn("ترکیب حباب با تحلیل تکنیکال هرات و اونس", page)
         script = self.live_server.BUBBLE_SHADOW_JS
         self.assertIn("function renderComplementary(doc)", script)
+        self.assertIn("function drawJointPriceChart(", script)
+        self.assertIn("data-bs-focus-joint", script)
         self.assertIn("bs-comp-joint-cards", script)
 
     def test_charts_ta_sr_route_and_toggle(self) -> None:
