@@ -130,6 +130,7 @@ from core.market_intelligence.private_gold_research_display import (  # noqa: E4
 from core.market_intelligence.bubble_shadow_dashboard_reader import (  # noqa: E402
     build_bubble_shadow_timeline_document,
     load_bubble_shadow_tab_pills,
+    load_ta_sr_overlay_for_series,
 )
 from core.market_intelligence.herat_gold_chart_engine import (  # noqa: E402
     ABSHODEH_PAPER_TOMORROW as CHART_ABSHODEH_DEFAULT_SERIES,
@@ -5137,6 +5138,35 @@ def render_bubble_shadow_panel(
         '      </div>'
         '    </div>'
         '  </div>'
+        '  <section class="bs-comp-panel surface-panel" id="bs-complementary-panel" hidden>'
+        '    <div class="bs-comp-head">'
+        '      <div>'
+        '        <span class="section-kicker">موتور مکمل Shadow</span>'
+        '        <h3>موتور مکمل Shadow · ترکیب حباب با تحلیل تکنیکال هرات و اونس</h3>'
+        '      </div>'
+        '      <span class="bs-badge bs-badge-iso" id="bs-comp-updated">در حال بارگذاری...</span>'
+        '    </div>'
+        '    <div class="bs-comp-joint-cards" id="bs-comp-joint-cards"></div>'
+        '    <div class="bs-comp-asset-cards" id="bs-comp-asset-cards"></div>'
+        '    <div class="bs-comp-scoreboard" id="bs-comp-scoreboard"></div>'
+        '    <div class="table-wrap bs-scroll-table">'
+        '      <table>'
+        '        <thead>'
+        '          <tr>'
+        '            <th>ثبت پیش‌بینی</th>'
+        '            <th>افق</th>'
+        '            <th>ساعت هدف</th>'
+        '            <th>حباب‌تنها (تومان)</th>'
+        '            <th>پیش‌بینی ترکیبی (تومان)</th>'
+        '            <th>هم‌سویی</th>'
+        '            <th>گیت ریسک</th>'
+        '            <th>وضعیت / خطا</th>'
+        '          </tr>'
+        '        </thead>'
+        '        <tbody id="bs-joint-tbody"></tbody>'
+        '      </table>'
+        '    </div>'
+        '  </section>'
         '</section>'
     )
 
@@ -5594,11 +5624,16 @@ def _chart_prefs_drawer_html() -> str:
 
 def render_herat_gold_charts_studio(
     *, charts_path: str = "/charts", charts_data_path: str = "/charts/data.json",
+    charts_ta_sr_path: str | None = None,
     autostart: bool = False,
 ) -> str:
     """Tab 3 body: the dependency-free HTML5 canvas chart studio."""
 
     data_path = html.escape(charts_data_path)
+    ta_sr_path = html.escape(
+        charts_ta_sr_path
+        or (((charts_path.rstrip("/")) if charts_path not in {"", "/"} else "") + "/ta-sr.json")
+    )
     layout_pills = _chart_dock_pills(
         "chart-layout", CHART_LAYOUT_MODES, "dual", "نمای چارت"
     )
@@ -5669,7 +5704,8 @@ def render_herat_gold_charts_studio(
     return f"""
       <section class="surface-panel charts-studio-panel" id="charts-studio"
         aria-label="{html.escape(CHARTS_STUDIO_LABEL_FA)}"
-        data-chart-data-path="{data_path}" data-charts-autostart="{autostart_attr}">
+        data-chart-data-path="{data_path}" data-charts-autostart="{autostart_attr}"
+        data-charts-ta-sr-path="{ta_sr_path}">
         <div class="charts-dock" id="charts-dock" role="toolbar"
           aria-label="کنترل‌های چارت">
           <div class="charts-dock-row charts-dock-top">
@@ -5702,6 +5738,8 @@ def render_herat_gold_charts_studio(
                   aria-label="اندیکاتور و لایه‌ها">
                   {indicator_pills}
                   {reset_button}
+                  <button type='button' class='chart-pill chart-pill-toggle' role='button'
+                    aria-pressed='false' data-chart-ta-sr='1'>سطوح S/R (Shadow)</button>
                 </div>
               </div>
             </div>
@@ -8306,6 +8344,23 @@ BUBBLE_SHADOW_CSS = """
   display: inline-block; padding: 2px 8px; border-radius: 99px; font-size: 11px;
   background: rgba(245, 158, 11, 0.14); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.35);
 }
+.bs-comp-panel { padding: 14px 18px; border-radius: 16px; background: var(--bg-surface); border: 1px solid var(--border-line); display: grid; gap: 12px; }
+.bs-comp-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; }
+.bs-comp-head h3 { margin: 2px 0 0; font-size: 15px; font-weight: 700; }
+.bs-comp-joint-cards, .bs-comp-asset-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }
+.bs-comp-card { padding: 12px 14px; border-radius: 14px; background: rgba(15, 23, 42, 0.72); border: 1px solid var(--border-line); display: grid; gap: 6px; }
+.bs-comp-card h4 { margin: 0; font-size: 13px; font-weight: 800; color: #f8fafc; }
+.bs-comp-row { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--text-sub); }
+.bs-comp-row strong { color: var(--text-main); direction: ltr; }
+.bs-comp-badge { display: inline-block; padding: 2px 8px; border-radius: 99px; font-size: 11px; border: 1px solid var(--border-line); }
+.bs-comp-badge-aligned, .bs-comp-badge-high_conf { background: rgba(34, 197, 94, 0.14); color: #22c55e; border-color: rgba(34, 197, 94, 0.4); }
+.bs-comp-badge-conflicted, .bs-comp-badge-high_vol_caution { background: rgba(244, 63, 94, 0.14); color: #f43f5e; border-color: rgba(244, 63, 94, 0.4); }
+.bs-comp-badge-neutral, .bs-comp-badge-normal { background: rgba(56, 189, 248, 0.12); color: #38bdf8; border-color: rgba(56, 189, 248, 0.35); }
+.bs-comp-badge-caution { background: rgba(251, 191, 36, 0.14); color: #fbbf24; border-color: rgba(251, 191, 36, 0.4); }
+.bs-comp-scoreboard { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; }
+.bs-comp-score { padding: 10px 12px; border-radius: 12px; background: rgba(11, 19, 41, 0.6); border: 1px solid rgba(255, 255, 255, 0.06); font-size: 12px; display: grid; gap: 4px; }
+.bs-comp-waiting { color: var(--text-sub); font-size: 12px; padding: 6px 2px; }
+
 @media (max-width: 1120px) {
   .bs-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .bs-grid-two { grid-template-columns: 1fr; }
@@ -8769,9 +8824,160 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     hud.hidden = false;
   }
 
+  function compBadgeClass(kind, value) {
+    var key = String(value || "").toLowerCase();
+    if (kind === "confluence") {
+      if (key === "aligned") return "bs-comp-badge bs-comp-badge-aligned";
+      if (key === "conflicted") return "bs-comp-badge bs-comp-badge-conflicted";
+      return "bs-comp-badge bs-comp-badge-neutral";
+    }
+    if (key === "high_confidence") return "bs-comp-badge bs-comp-badge-high_conf";
+    if (key === "conflict_caution" || key === "high_vol_caution") {
+      return "bs-comp-badge bs-comp-badge-conflicted";
+    }
+    if (key === "overnight_caution") return "bs-comp-badge bs-comp-badge-caution";
+    return "bs-comp-badge bs-comp-badge-normal";
+  }
+
+  function nearestZone(zones, close, wantSupport) {
+    if (!zones || !zones.length) return null;
+    var best = null;
+    for (var i = 0; i < zones.length; i++) {
+      var level = Number(zones[i].level);
+      if (!isFinite(level)) continue;
+      if (wantSupport) {
+        if (close !== null && isFinite(close) && level > close) continue;
+        if (best === null || level > Number(best.level)) best = zones[i];
+      } else {
+        if (close !== null && isFinite(close) && level < close) continue;
+        if (best === null || level < Number(best.level)) best = zones[i];
+      }
+    }
+    return best || zones[0];
+  }
+
+  function assetLabelFa(asset) {
+    if (asset === "XAUUSD") return "اونس جهانی";
+    if (asset === "HERAT_PAPER_TOMORROW") return "دلار هرات";
+    if (asset === "ABSHODEH_PAPER_TOMORROW") return "طلای آب‌شده";
+    return asset || "—";
+  }
+
+  function renderComplementary(doc) {
+    var panel = document.getElementById("bs-complementary-panel");
+    if (!panel) return;
+    var comp = doc && doc.complementary_ta;
+    if (!comp || !comp.available) {
+      panel.hidden = true;
+      return;
+    }
+    panel.hidden = false;
+    var updated = document.getElementById("bs-comp-updated");
+    if (updated) {
+      updated.textContent = comp.generated_at_jalali
+        ? ("به‌روزرسانی: " + toFa(comp.generated_at_jalali))
+        : ("باندل: " + (comp.bundle_id || "—"));
+    }
+
+    var jointHost = document.getElementById("bs-comp-joint-cards");
+    if (jointHost) {
+      var latest = comp.joint_latest || [];
+      if (!latest.length) {
+        jointHost.innerHTML = "<div class='bs-comp-waiting'>هنوز پیش‌بینی ترکیبی حباب و تکنیکال ثبت نشده است.</div>";
+      } else {
+        jointHost.innerHTML = latest.map(function (item) {
+          return "<div class='bs-comp-card'>"
+            + "<h4>" + esc(item.horizon) + " · " + toFa(item.minutes) + " دقیقه"
+            + (item.crosses_overnight ? " <small style='color:#fbbf24'>(شبانه)</small>" : "") + "</h4>"
+            + "<div class='bs-comp-row'><span>هدف ترکیبی آب‌شده</span><strong>" + fmtToman(item.joint_pred_toman) + " ت</strong></div>"
+            + "<div class='bs-comp-row'><span>حباب‌تنها</span><strong>" + fmtToman(item.bubble_only_pred_toman) + " ت</strong></div>"
+            + "<div class='bs-comp-row'><span>سیگنال هرات</span><strong>" + fmtBps(item.herat_rule_bps, true) + " bps (قاعده)</strong></div>"
+            + "<div class='bs-comp-row'><span>رژیم هرات</span><strong>" + esc(item.herat_regime_fa) + "</strong></div>"
+            + "<div class='bs-comp-row'><span>هم‌سویی</span><span class='" + compBadgeClass("confluence", item.confluence_state) + "'>" + esc(item.confluence_fa) + "</span></div>"
+            + "<div class='bs-comp-row'><span>گیت ریسک</span><span class='" + compBadgeClass("risk", item.risk_gate_status) + "'>" + esc(item.risk_gate_fa) + "</span></div>"
+            + "</div>";
+        }).join("");
+      }
+    }
+
+    var assetHost = document.getElementById("bs-comp-asset-cards");
+    if (assetHost) {
+      var assets = comp.assets || {};
+      var keys = Object.keys(assets).filter(function (key) { return key.indexOf("|1h") !== -1; });
+      if (!keys.length) keys = Object.keys(assets);
+      if (!keys.length) {
+        assetHost.innerHTML = "<div class='bs-comp-waiting'>داده تکنیکال سه‌دارایی هنوز آماده نیست.</div>";
+      } else {
+        assetHost.innerHTML = keys.map(function (key) {
+          var entry = assets[key] || {};
+          var close = entry.latest_close;
+          var support = nearestZone(entry.support_zones, close, true);
+          var resistance = nearestZone(entry.resistance_zones, close, false);
+          var isUsd = entry.asset === "XAUUSD";
+          var fmtZone = function (zone) {
+            if (!zone) return "—";
+            return isUsd ? ("$" + toFa(Number(zone.level).toFixed(2))) : (fmtToman(zone.level, false) + " ت");
+          };
+          return "<div class='bs-comp-card'>"
+            + "<h4>" + esc(assetLabelFa(entry.asset)) + " <small style='color:#94a3b8'>(" + esc(entry.timeframe || "") + ")</small></h4>"
+            + "<div class='bs-comp-row'><span>رژیم HMM</span><strong>" + esc(entry.regime_fa || entry.regime || "—") + "</strong></div>"
+            + "<div class='bs-comp-row'><span>نزدیک‌ترین حمایت</span><strong>" + fmtZone(support) + "</strong></div>"
+            + "<div class='bs-comp-row'><span>نزدیک‌ترین مقاومت</span><strong>" + fmtZone(resistance) + "</strong></div>"
+            + "<div class='bs-comp-row'><span>RSI ۱۴</span><strong>" + (entry.rsi_14 === null || entry.rsi_14 === undefined ? "—" : toFa(Number(entry.rsi_14).toFixed(1))) + "</strong></div>"
+            + "</div>";
+        }).join("");
+      }
+    }
+
+    var scoreHost = document.getElementById("bs-comp-scoreboard");
+    if (scoreHost) {
+      var sb = comp.joint_scoreboard || {};
+      var horizons = sb.horizons || {};
+      var cards = [];
+      ["60m", "240m"].forEach(function (horizon) {
+        var payload = horizons[horizon] || {};
+        var overall = payload.all || {};
+        cards.push("<div class='bs-comp-score'>"
+          + "<strong>" + esc(horizon) + " · کارنامه ۴۸ ساعته (" + toFa(overall.n || 0) + " تسویه)</strong>"
+          + "<span>خطای حباب‌تنها: " + (overall.bubble_mae_toman === null || overall.bubble_mae_toman === undefined ? "—" : fmtToman(overall.bubble_mae_toman, false) + " ت") + "</span>"
+          + "<span>خطای ترکیبی: " + (overall.joint_mae_toman === null || overall.joint_mae_toman === undefined ? "—" : fmtToman(overall.joint_mae_toman, false) + " ت") + "</span>"
+          + "<span>مهارت حباب / ترکیبی: " + (overall.bubble_skill_pct === null || overall.bubble_skill_pct === undefined ? "—" : fmtBps(overall.bubble_skill_pct, true) + "٪") + " / " + (overall.joint_skill_pct === null || overall.joint_skill_pct === undefined ? "—" : fmtBps(overall.joint_skill_pct, true) + "٪") + "</span>"
+          + "<span>دقت جهت حباب / ترکیبی: " + (overall.bubble_dir_acc === null || overall.bubble_dir_acc === undefined ? "—" : fmtPct(overall.bubble_dir_acc)) + " / " + (overall.joint_dir_acc === null || overall.joint_dir_acc === undefined ? "—" : fmtPct(overall.joint_dir_acc)) + "</span>"
+          + "</div>");
+      });
+      scoreHost.innerHTML = cards.join("");
+    }
+
+    var jointBody = document.getElementById("bs-joint-tbody");
+    if (jointBody) {
+      var points = comp.joint_points || [];
+      if (!points.length) {
+        jointBody.innerHTML = "<tr><td colspan='8' style='text-align:center;color:#94a3b8;'>ردیفی برای پیش‌بینی ترکیبی ثبت نشده است.</td></tr>";
+      } else {
+        jointBody.innerHTML = points.map(function (point) {
+          var status = point.status === "matured"
+            ? ("<span class='bs-pill-matured'>تسویه‌شده" + (point.joint_dir_hit === 1 ? " · جهت درست" : "") + "</span> <small style='color:#94a3b8'>خطا: " + (point.joint_err_toman === null ? "—" : fmtToman(point.joint_err_toman, true) + " ت") + "</small>")
+            : "<span class='bs-pill-pending'>در انتظار تحقق</span>";
+          return "<tr>"
+            + "<td>" + toFa(point.origin_jalali) + "</td>"
+            + "<td>" + esc(point.horizon) + "</td>"
+            + "<td>" + toFa(point.target_jalali) + (point.crosses_overnight ? " <small style='color:#fbbf24'>(شبانه)</small>" : "") + "</td>"
+            + "<td class='bs-amber'>" + fmtToman(point.bubble_only_pred_toman, false) + " ت</td>"
+            + "<td class='bs-cyan'>" + fmtToman(point.joint_pred_toman, false) + " ت</td>"
+            + "<td><span class='" + compBadgeClass("confluence", point.confluence_state) + "'>" + esc(point.confluence_fa) + "</span></td>"
+            + "<td><span class='" + compBadgeClass("risk", point.risk_gate_status) + "'>" + esc(point.risk_gate_fa) + "</span></td>"
+            + "<td>" + status + "</td>"
+            + "</tr>";
+        }).join("");
+      }
+    }
+  }
+
+
   function renderTablesAndKpis() {
     var doc = state.doc;
     if (!doc) return;
+    renderComplementary(doc);
     var sum = doc.summary || {};
     var bundlePill = document.getElementById("bs-bundle-pill");
     var promoPill = document.getElementById("bs-promo-pill");
@@ -9119,6 +9325,8 @@ HERAT_GOLD_CHARTS_JS = r"""/* Stage 9 - dependency-free HTML5 canvas chart studi
     requestSeq: 0,
     controller: null,
     clientCache: {},
+    taSrEnabled: false,
+    taSrCache: {},
     rafPending: false
   };
   window.__heratGoldChartsState = state;
@@ -9983,6 +10191,83 @@ HERAT_GOLD_CHARTS_JS = r"""/* Stage 9 - dependency-free HTML5 canvas chart studi
     });
   }
 
+  function taSrUrl(seriesCode) {
+    var studio = document.getElementById("charts-studio");
+    var base = (studio && studio.getAttribute("data-charts-ta-sr-path")) || "charts/ta-sr.json";
+    return base + (base.indexOf("?") === -1 ? "?" : "&")
+      + "series=" + encodeURIComponent(seriesCode);
+  }
+
+  function ensureTaSr(seriesCode) {
+    if (!state.taSrEnabled || !seriesCode) return;
+    var cached = state.taSrCache[seriesCode];
+    var now = Date.now();
+    if (cached && now - cached.ts < 30000) return;
+    state.taSrCache[seriesCode] = { ts: now, payload: cached ? cached.payload : null };
+    fetch(taSrUrl(seriesCode), { cache: "no-store" })
+      .then(function (response) {
+        if (!response.ok) throw new Error("ta-sr unavailable");
+        return response.json();
+      })
+      .then(function (payload) {
+        state.taSrCache[seriesCode] = { ts: Date.now(), payload: payload };
+        scheduleRender();
+      })
+      .catch(function () {
+        state.taSrCache[seriesCode] = { ts: Date.now(), payload: null };
+      });
+  }
+
+  function drawTaSrZones(ctx, geo, pane, model, y) {
+    if (!state.taSrEnabled) return;
+    var kind = model.kind;
+    var seriesCode = state.series[kind];
+    if (!seriesCode) return;
+    ensureTaSr(seriesCode);
+    var cached = state.taSrCache[seriesCode];
+    var payload = cached ? cached.payload : null;
+    if (!payload || !payload.available) return;
+    var unit = unitOf(model);
+    function drawZones(zones, color, labelFa) {
+      (zones || []).forEach(function (zone) {
+        var position = y(Number(zone.level));
+        if (!isFinite(position) || position < pane.top || position > pane.bottom) return;
+        ctx.save();
+        ctx.setLineDash([5, 4]);
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.moveTo(geo.x0, position);
+        ctx.lineTo(geo.x1, position);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        var text = labelFa + " " + formatAxisPrice(zone.level, unit);
+        ctx.font = "bold 9px system-ui, sans-serif";
+        var width = Math.min(88, ctx.measureText(text).width + 10);
+        ctx.fillStyle = color;
+        roundRect(ctx, geo.x1 + 1, position - 7, width, 14, 4);
+        ctx.fill();
+        ctx.fillStyle = "#0b1426";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(text, geo.x1 + 1 + width / 2, position);
+        ctx.restore();
+      });
+    }
+    drawZones(payload.support_zones, "#22c55e", "حمایت");
+    drawZones(payload.resistance_zones, "#f43f5e", "مقاومت");
+    if (payload.regime_fa) {
+      ctx.save();
+      ctx.font = "10px system-ui, sans-serif";
+      ctx.textAlign = "right";
+      ctx.textBaseline = "top";
+      ctx.fillStyle = "rgba(148, 163, 184, 0.9)";
+      ctx.fillText("رژیم: " + payload.regime_fa, geo.x1 - 4, pane.top + 2);
+      ctx.restore();
+    }
+  }
+
+
   function drawRsiPane(ctx, geo, pane, scale, view, values) {
     var colors = theme();
     ctx.save();
@@ -10356,6 +10641,7 @@ HERAT_GOLD_CHARTS_JS = r"""/* Stage 9 - dependency-free HTML5 canvas chart studi
     var histStats = drawForecast15mHistory(ctx, geo, pane, scale, view, model, y);
     drawForecast(ctx, geo, scale, view, model, y);
     drawHlines(ctx, geo, pane, model, y);
+    drawTaSrZones(ctx, geo, pane, model, y);
     drawLastPrice(ctx, geo, model, y, model.bars[view.end] || model.bars[count - 1]);
     var layoutForCrosshair = layout;
     if (state.ind.rsi) {
@@ -11320,6 +11606,18 @@ HERAT_GOLD_CHARTS_JS = r"""/* Stage 9 - dependency-free HTML5 canvas chart studi
         // indicators can be toggled in one visit; outside click/Escape closes.
         if (key === "overlay") loadCharts(true);
         else scheduleRender();
+      });
+    });
+    studio.querySelectorAll("[data-chart-ta-sr]").forEach(function (node) {
+      node.addEventListener("click", function () {
+        state.taSrEnabled = !state.taSrEnabled;
+        node.classList.toggle("is-active", state.taSrEnabled);
+        node.setAttribute("aria-pressed", state.taSrEnabled ? "true" : "false");
+        if (state.taSrEnabled) {
+          ensureTaSr(state.series.abshodeh);
+          ensureTaSr(state.series.herat);
+        }
+        scheduleRender();
       });
     });
     studio.querySelectorAll("[data-chart-scale]").forEach(function (node) {
@@ -14112,6 +14410,7 @@ def handler_factory(
     gold_intel_path = ("" if normalized == "/" else normalized) + "/gold-intelligence"
     charts_path = ("" if normalized == "/" else normalized) + "/charts"
     charts_data_path = charts_path + "/data.json"
+    charts_ta_sr_path = charts_path + "/ta-sr.json"
     bubble_shadow_path = ("" if normalized == "/" else normalized) + "/bubble-shadow"
     bubble_shadow_data_path = bubble_shadow_path + "/data.json"
     parse_offer_path = manual_path + "/parse-text"
@@ -14444,6 +14743,31 @@ def handler_factory(
                     "application/json; charset=utf-8",
                     len(body),
                     extra_headers=extra_headers,
+                )
+                self.wfile.write(body)
+                return
+            if path == charts_ta_sr_path:
+                query = parse_qs(urlsplit(self.path).query)
+                series = query.get("series", ["ABSHODEH_PAPER_TOMORROW"])[0]
+                try:
+                    payload = load_ta_sr_overlay_for_series(series)
+                    status = HTTPStatus.OK
+                except (OSError, sqlite3.Error, ValueError):
+                    payload = {
+                        "available": False,
+                        "series_code": series,
+                        "support_zones": [],
+                        "resistance_zones": [],
+                    }
+                    status = HTTPStatus.SERVICE_UNAVAILABLE
+                body = json.dumps(
+                    payload, ensure_ascii=False, separators=(",", ":")
+                ).encode("utf-8")
+                self._headers(
+                    status,
+                    "application/json; charset=utf-8",
+                    len(body),
+                    extra_headers={"Cache-Control": "no-store"},
                 )
                 self.wfile.write(body)
                 return

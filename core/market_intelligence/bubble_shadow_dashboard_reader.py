@@ -21,6 +21,12 @@ DEFAULT_BUBBLE_SHADOW_DIR = Path(
     "/srv/trading-bot/market-data/research-models/bubble-pattern-lab-shadow"
 )
 DEFAULT_BUBBLE_SHADOW_LEDGER_PATH = DEFAULT_BUBBLE_SHADOW_DIR / "shadow_ledger.sqlite3"
+DEFAULT_TA_SHADOW_DIR = Path(
+    "/srv/trading-bot/market-data/research-models/ta-lab-shadow"
+)
+DEFAULT_TA_SHADOW_SNAPSHOT_PATH = DEFAULT_TA_SHADOW_DIR / "ta_shadow_latest_snapshot.json"
+DEFAULT_TA_SHADOW_LEDGER_PATH = DEFAULT_TA_SHADOW_DIR / "ta_shadow_ledger.sqlite3"
+
 ALLOWED_HORIZONS: tuple[str, ...] = (
     "30m",
     "45m",
@@ -48,6 +54,24 @@ STATE_LABELS_FA: dict[str, str] = {
     "ENTER_NEGATIVE": "ورود به منفی",
     "UNKNOWN": "نامشخص",
 }
+REGIME_LABELS_FA: dict[str, str] = {
+    "BULL_CALM": "صعودی آرام",
+    "RANGE_COMPRESSED": "رنج فشرده",
+    "HIGH_VOL_BEAR": "پرنوسان / نزولی",
+}
+CONFLUENCE_LABELS_FA: dict[str, str] = {
+    "ALIGNED": "هم‌سو (تایید دوگانه)",
+    "CONFLICTED": "تعارض (خلاف جهت)",
+    "NEUTRAL": "خنثی",
+}
+RISK_GATE_LABELS_FA: dict[str, str] = {
+    "HIGH_CONFIDENCE": "اطمینان بالا (هم‌سو)",
+    "NORMAL": "عادی",
+    "CONFLICT_CAUTION": "احتیاط: تعارض حباب و دلار",
+    "HIGH_VOL_CAUTION": "هشدار: رژیم پرنوسان",
+    "OVERNIGHT_CAUTION": "احتیاط: افق شبانه ۴ ساعته",
+}
+
 
 
 def _gregorian_to_jalali(gy: int, gm: int, gd: int) -> tuple[int, int, int]:
@@ -108,20 +132,41 @@ def _resolve_ledger_path(ledger_path: Path | None) -> Path:
     return DEFAULT_BUBBLE_SHADOW_LEDGER_PATH
 
 
-def _open_readonly_sqlite(path: Path) -> sqlite3.Connection:
+def _open_readonly_sqlite(
+    path: Path, probe_sql: str = "SELECT 1 FROM shadow_predictions LIMIT 1"
+) -> sqlite3.Connection:
     conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2.0)
     try:
-        conn.execute("SELECT 1 FROM shadow_predictions LIMIT 1").fetchone()
+        conn.execute(probe_sql).fetchone()
         return conn
     except sqlite3.OperationalError:
         conn.close()
         imm = sqlite3.connect(f"file:{path}?mode=ro&immutable=1", uri=True, timeout=2.0)
         try:
-            imm.execute("SELECT 1 FROM shadow_predictions LIMIT 1").fetchone()
+            imm.execute(probe_sql).fetchone()
         except Exception:
             imm.close()
             raise
         return imm
+
+
+def _resolve_ta_snapshot_path(snapshot_path: Path | None) -> Path:
+    if snapshot_path is not None:
+        return Path(snapshot_path)
+    env_val = os.environ.get("TA_LAB_SHADOW_SNAPSHOT_PATH", "").strip()
+    if env_val:
+        return Path(env_val)
+    return DEFAULT_TA_SHADOW_SNAPSHOT_PATH
+
+
+def _resolve_ta_ledger_path(ledger_path: Path | None) -> Path:
+    if ledger_path is not None:
+        return Path(ledger_path)
+    env_val = os.environ.get("TA_LAB_SHADOW_LEDGER_PATH", "").strip()
+    if env_val:
+        return Path(env_val)
+    return DEFAULT_TA_SHADOW_LEDGER_PATH
+
 
 
 def _first_param(query: Mapping[str, Sequence[str]] | None, key: str) -> str:
@@ -219,6 +264,8 @@ def build_bubble_shadow_timeline_document(
     meta_path: Path | None = None,
     live_vs_prod_path: Path | None = None,
     now_epoch: int | None = None,
+    ta_snapshot_path: Path | None = None,
+    ta_ledger_path: Path | None = None,
 ) -> dict[str, Any]:
     """Build the 48-hour (or configurable 6-168h) Bubble Shadow timeline JSON payload."""
 
@@ -232,6 +279,9 @@ def build_bubble_shadow_timeline_document(
     resolved_meta = meta_path or (resolved_ledger.parent / "shadow_bundle_meta.json")
     resolved_lvp = live_vs_prod_path or (resolved_ledger.parent / "live_vs_prod_report.json")
     now_ep = int(now_epoch) if now_epoch is not None else int(time.time())
+    complementary_ta = load_complementary_ta_block(
+        ta_snapshot_path, ta_ledger_path, hours=hours, now_epoch=now_ep
+    )
 
     if not resolved_ledger.exists():
         return {
@@ -245,6 +295,7 @@ def build_bubble_shadow_timeline_document(
             "points": [],
             "latest_horizons": [],
             "summary": {},
+            "complementary_ta": complementary_ta,
         }
 
     cutoff_ep = now_ep - hours * 3600
@@ -605,6 +656,7 @@ def build_bubble_shadow_timeline_document(
         "latest_run": latest_run,
         "bundle_id": str(bundle_meta.get("bundle_id") or latest_run.get("bundle_id") or ""),
         "promotion_readiness": promo,
+        "complementary_ta": complementary_ta,
         "distinct_tehran_days": int(lvp.get("distinct_tehran_days") or 0),
         "summary": {
             "total_points": len(points),
@@ -626,3 +678,338 @@ def build_bubble_shadow_timeline_document(
             "last_target_jalali": points[-1]["target_jalali"] if points else "",
         },
     }
+
+
+def _aggregate_joint_metrics(rows: Sequence[Sequence[Any]]) -> dict[str, Any]:
+    """Pure-stdlib Toman MAE / skill / direction aggregation for joint rows."""
+
+    bubble_errs = [abs(float(row[0])) for row in rows if row[0] is not None]
+    joint_errs = [abs(float(row[1])) for row in rows if row[1] is not None]
+    zero_errs = [abs(float(row[2])) for row in rows if row[2] is not None]
+    bubble_hits = [int(row[3]) for row in rows if row[3] is not None]
+    joint_hits = [int(row[4]) for row in rows if row[4] is not None]
+    n = min(len(bubble_errs), len(joint_errs), len(zero_errs))
+    if n <= 0:
+        return {
+            "n": 0,
+            "bubble_mae_toman": None,
+            "joint_mae_toman": None,
+            "zero_mae_toman": None,
+            "bubble_skill_pct": None,
+            "joint_skill_pct": None,
+            "bubble_dir_acc": None,
+            "joint_dir_acc": None,
+        }
+    bubble_mae = sum(bubble_errs) / n
+    joint_mae = sum(joint_errs) / n
+    zero_mae = sum(zero_errs) / n
+    return {
+        "n": n,
+        "bubble_mae_toman": int(round(bubble_mae)),
+        "joint_mae_toman": int(round(joint_mae)),
+        "zero_mae_toman": int(round(zero_mae)),
+        "bubble_skill_pct": (
+            round(100.0 * (1.0 - bubble_mae / zero_mae), 2)
+            if zero_mae > 0.0
+            else None
+        ),
+        "joint_skill_pct": (
+            round(100.0 * (1.0 - joint_mae / zero_mae), 2)
+            if zero_mae > 0.0
+            else None
+        ),
+        "bubble_dir_acc": (
+            round(sum(bubble_hits) / len(bubble_hits), 3) if bubble_hits else None
+        ),
+        "joint_dir_acc": (
+            round(sum(joint_hits) / len(joint_hits), 3) if joint_hits else None
+        ),
+    }
+
+
+def _format_joint_latest(point: Mapping[str, Any]) -> dict[str, Any]:
+    out = dict(point)
+    origin = point.get("origin_epoch")
+    target = point.get("target_epoch")
+    if origin is not None:
+        out["origin_jalali"] = _format_tehran_ts(int(origin))["jalali_dt"]
+    else:
+        out["origin_jalali"] = ""
+    if target is not None:
+        out["target_jalali"] = _format_tehran_ts(int(target))["jalali_dt"]
+    else:
+        out["target_jalali"] = ""
+    regime = str(point.get("herat_regime") or "")
+    out["herat_regime_fa"] = point.get("herat_regime_fa") or REGIME_LABELS_FA.get(
+        regime, regime
+    )
+    confluence = str(point.get("confluence_state") or "")
+    out["confluence_fa"] = point.get("confluence_fa") or CONFLUENCE_LABELS_FA.get(
+        confluence, confluence
+    )
+    risk = str(point.get("risk_gate_status") or "")
+    out["risk_gate_fa"] = point.get("risk_gate_fa") or RISK_GATE_LABELS_FA.get(
+        risk, risk
+    )
+    return out
+
+
+
+def load_complementary_ta_block(
+    ta_snapshot_path: Path | None = None,
+    ta_ledger_path: Path | None = None,
+    *,
+    hours: int = 48,
+    now_epoch: int | None = None,
+) -> dict[str, Any]:
+    """Read-only complementary TA block for Tab 4 (always pure stdlib, fail-open)."""
+
+    snapshot_path = _resolve_ta_snapshot_path(ta_snapshot_path)
+    ledger_path = _resolve_ta_ledger_path(ta_ledger_path)
+    snapshot = _safe_read_json(snapshot_path)
+    now_ep = int(now_epoch) if now_epoch is not None else int(time.time())
+    window_hours = max(6, min(168, int(hours)))
+
+    joint_scoreboard: dict[str, Any] = {
+        "window_hours": window_hours,
+        "horizons": {
+            "60m": {
+                "all": _aggregate_joint_metrics([]),
+                "intraday": _aggregate_joint_metrics([]),
+            },
+            "240m": {
+                "all": _aggregate_joint_metrics([]),
+                "intraday": _aggregate_joint_metrics([]),
+            },
+        },
+        "all": {
+            "all": _aggregate_joint_metrics([]),
+            "intraday": _aggregate_joint_metrics([]),
+        },
+    }
+    joint_points: list[dict[str, Any]] = []
+    if ledger_path.exists():
+        try:
+            conn = _open_readonly_sqlite(
+                ledger_path, "SELECT 1 FROM joint_shadow_predictions LIMIT 1"
+            )
+        except (OSError, sqlite3.Error):
+            conn = None
+        if conn is not None:
+            settled: list[Any] = []
+            try:
+                cutoff = now_ep - window_hours * 3600
+                recent = conn.execute(
+                    """
+                    SELECT origin_epoch, horizon, minutes, target_epoch,
+                           crosses_overnight, origin_abshodeh_toman,
+                           origin_parity_toman, start_bubble_bps,
+                           bubble_pred_change_bps, bubble_only_pred_toman,
+                           herat_rule_bps, herat_ens_bps, herat_regime,
+                           ta_fx_bps, joint_pred_toman, joint_pred_ret_bps,
+                           confluence_state, risk_gate_status, combination_tag,
+                           matured_at_utc, matched_target_epoch,
+                           actual_abshodeh_toman, bubble_err_toman,
+                           joint_err_toman, zero_err_toman, bubble_dir_hit,
+                           joint_dir_hit
+                    FROM joint_shadow_predictions
+                    WHERE origin_epoch >= ? OR target_epoch >= ?
+                    ORDER BY origin_epoch DESC
+                    LIMIT 40
+                    """,
+                    (cutoff, cutoff),
+                ).fetchall()
+                for row in recent:
+                    joint_points.append(_format_joint_point_row(row))
+                settled = conn.execute(
+                    """
+                    SELECT horizon, crosses_overnight, bubble_err_toman,
+                           joint_err_toman, zero_err_toman, bubble_dir_hit,
+                           joint_dir_hit
+                    FROM joint_shadow_predictions
+                    WHERE matured_at_utc IS NOT NULL AND target_epoch >= ?
+                    """,
+                    (cutoff,),
+                ).fetchall()
+            except sqlite3.Error:
+                settled = []
+            finally:
+                conn.close()
+            joint_scoreboard["horizons"] = _joint_scoreboard_by_horizon(settled)
+            joint_scoreboard["all"] = {
+                "all": _aggregate_joint_metrics([row[2:7] for row in settled]),
+                "intraday": _aggregate_joint_metrics(
+                    [row[2:7] for row in settled if int(row[1]) == 0]
+                ),
+            }
+
+
+    available = bool(snapshot) and bool(
+        snapshot.get("assets") or snapshot.get("joint_latest")
+    )
+    if not available:
+        return {"available": False}
+
+    assets_raw = snapshot.get("assets")
+    assets_out: dict[str, Any] = {}
+    if isinstance(assets_raw, dict):
+        for key, entry in assets_raw.items():
+            if not isinstance(entry, dict):
+                continue
+            timestamp = entry.get("timestamp")
+            updated = (
+                _format_tehran_ts(int(timestamp))["jalali_dt"]
+                if timestamp is not None
+                else ""
+            )
+            regime = str(entry.get("regime") or "")
+            assets_out[str(key)] = {
+                "asset": entry.get("asset") or str(key).split("|")[0],
+                "timeframe": entry.get("timeframe")
+                or (str(key).split("|")[1] if "|" in str(key) else ""),
+                "updated_jalali": updated,
+                "latest_close": entry.get("latest_close"),
+                "regime": regime,
+                "regime_fa": entry.get("regime_fa")
+                or REGIME_LABELS_FA.get(regime, regime),
+                "trend_state": entry.get("trend_state"),
+                "rsi_14": entry.get("rsi_14"),
+                "support_zones": list(entry.get("support_zones") or [])[:3],
+                "resistance_zones": list(entry.get("resistance_zones") or [])[:3],
+            }
+
+    joint_latest_out = [
+        _format_joint_latest(point)
+        for point in (snapshot.get("joint_latest") or [])
+        if isinstance(point, Mapping)
+    ]
+    generated_epoch = snapshot.get("generated_at_epoch")
+    return {
+        "available": True,
+        "bundle_id": str(snapshot.get("bundle_id") or ""),
+        "generated_at_epoch": int(generated_epoch)
+        if generated_epoch is not None
+        else None,
+        "generated_at_jalali": (
+            _format_tehran_ts(int(generated_epoch))["jalali_dt"]
+            if generated_epoch is not None
+            else ""
+        ),
+        "assets": assets_out,
+        "joint_latest": joint_latest_out,
+        "joint_scoreboard": joint_scoreboard,
+        "joint_points": joint_points,
+    }
+
+
+def _format_joint_point_row(row: Sequence[Any]) -> dict[str, Any]:
+    origin_ep = int(row[0])
+    target_ep = int(row[3])
+    origin_ts = _format_tehran_ts(origin_ep)
+    target_ts = _format_tehran_ts(target_ep)
+    matured = row[19] is not None
+    return {
+        "origin_epoch": origin_ep,
+        "target_epoch": target_ep,
+        "horizon": str(row[1]),
+        "minutes": int(row[2]),
+        "crosses_overnight": bool(row[4]),
+        "status": "matured" if matured else "pending",
+        "origin_jalali": origin_ts["jalali_dt"],
+        "target_jalali": target_ts["jalali_dt"],
+        "origin_abshodeh_toman": int(round(float(row[5]))),
+        "origin_parity_toman": int(round(float(row[6]))),
+        "start_bubble_bps": round(float(row[7]), 2),
+        "bubble_pred_change_bps": round(float(row[8]), 2),
+        "bubble_only_pred_toman": int(round(float(row[9]))),
+        "herat_rule_bps": round(float(row[10]), 2),
+        "herat_ens_bps": round(float(row[11]), 2),
+        "herat_regime": str(row[12]),
+        "herat_regime_fa": REGIME_LABELS_FA.get(str(row[12]), str(row[12])),
+        "ta_fx_bps": round(float(row[13]), 2),
+        "joint_pred_toman": int(round(float(row[14]))),
+        "joint_pred_ret_bps": round(float(row[15]), 2),
+        "confluence_state": str(row[16]),
+        "confluence_fa": CONFLUENCE_LABELS_FA.get(str(row[16]), str(row[16])),
+        "risk_gate_status": str(row[17]),
+        "risk_gate_fa": RISK_GATE_LABELS_FA.get(str(row[17]), str(row[17])),
+        "combination_tag": str(row[18]),
+        "matured_at_utc": row[19],
+        "matched_target_epoch": int(row[20]) if row[20] is not None else None,
+        "actual_abshodeh_toman": int(round(float(row[21])))
+        if row[21] is not None
+        else None,
+        "bubble_err_toman": float(row[22]) if row[22] is not None else None,
+        "joint_err_toman": float(row[23]) if row[23] is not None else None,
+        "zero_err_toman": float(row[24]) if row[24] is not None else None,
+        "bubble_dir_hit": int(row[25]) if row[25] is not None else None,
+        "joint_dir_hit": int(row[26]) if row[26] is not None else None,
+    }
+
+
+def _joint_scoreboard_by_horizon(rows: Sequence[Sequence[Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for horizon in ("60m", "240m"):
+        horizon_rows = [row for row in rows if str(row[0]) == horizon]
+        intraday = [row for row in horizon_rows if int(row[1]) == 0]
+        out[horizon] = {
+            "all": _aggregate_joint_metrics([row[2:7] for row in horizon_rows]),
+            "intraday": _aggregate_joint_metrics([row[2:7] for row in intraday]),
+        }
+    return out
+
+
+
+def load_ta_sr_overlay_for_series(
+    series_code: str, *, ta_snapshot_path: Path | None = None
+) -> dict[str, Any]:
+    """Resolve the latest TA S/R overlay for one chart series (fail-open)."""
+
+    code = str(series_code or "").strip()
+    upper = code.upper()
+    if upper == "XAUUSD":
+        asset = "XAUUSD"
+    elif upper.startswith("HERAT"):
+        asset = "HERAT_PAPER_TOMORROW"
+    else:
+        asset = "ABSHODEH_PAPER_TOMORROW"
+
+    empty = {
+        "available": False,
+        "series_code": code,
+        "support_zones": [],
+        "resistance_zones": [],
+    }
+    snapshot = _safe_read_json(_resolve_ta_snapshot_path(ta_snapshot_path))
+    assets = snapshot.get("assets") if isinstance(snapshot.get("assets"), dict) else {}
+    entry: dict[str, Any] | None = None
+    timeframe = ""
+    for candidate_tf in ("1h", "15m"):
+        candidate = assets.get(f"{asset}|{candidate_tf}")
+        if isinstance(candidate, dict):
+            entry = candidate
+            timeframe = candidate_tf
+            break
+    if entry is None:
+        return empty
+
+    timestamp = entry.get("timestamp")
+    regime = str(entry.get("regime") or "")
+    return {
+        "available": True,
+        "asset": str(entry.get("asset") or asset),
+        "timeframe": str(entry.get("timeframe") or timeframe),
+        "updated_jalali": (
+            _format_tehran_ts(int(timestamp))["jalali_dt"]
+            if timestamp is not None
+            else ""
+        ),
+        "regime": regime,
+        "regime_fa": entry.get("regime_fa") or REGIME_LABELS_FA.get(regime, regime),
+        "trend_state": entry.get("trend_state"),
+        "rsi_14": entry.get("rsi_14"),
+        "support_zones": list(entry.get("support_zones") or [])[:3],
+        "resistance_zones": list(entry.get("resistance_zones") or [])[:3],
+        "latest_close": entry.get("latest_close"),
+    }
+
