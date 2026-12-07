@@ -127,6 +127,10 @@ from core.market_intelligence.private_gold_research_display import (  # noqa: E4
     load_bubble_display,
     load_research_display,
 )
+from core.market_intelligence.bubble_shadow_dashboard_reader import (  # noqa: E402
+    build_bubble_shadow_timeline_document,
+    load_bubble_shadow_tab_pills,
+)
 from core.market_intelligence.herat_gold_chart_engine import (  # noqa: E402
     ABSHODEH_PAPER_TOMORROW as CHART_ABSHODEH_DEFAULT_SERIES,
     CHART_SERIES_SPECS as CHART_SERIES_SPECS,
@@ -4977,6 +4981,166 @@ def _render_workspace_chart_pills(state: dict[str, Any]) -> str:
     return f"<span class='workspace-tab-pills'>{''.join(pills)}</span>"
 
 
+BUBBLE_SHADOW_WORKSPACE_TITLE_FA = "تایم‌لاین پیش‌بینی حباب (Shadow)"
+BUBBLE_SHADOW_WORKSPACE_META_FA = (
+    "مقایسه حباب پیش‌بینی‌شده و حباب واقعی در ۴۸ ساعت گذشته · فقط خواندنی"
+)
+
+
+def _render_workspace_bubble_shadow_pills(
+    ledger_path: Path | None = None,
+) -> str:
+    summary = load_bubble_shadow_tab_pills(ledger_path)
+    if not summary or not summary.get("available"):
+        return (
+            "<span class='workspace-tab-pills'>"
+            "<span class='workspace-pill'>آزمایشگاهی · خواندنی</span>"
+            "</span>"
+        )
+    pills = [
+        "<span class='workspace-pill'>حباب ۳۰د بعدی: "
+        f"{_gold_intel_toman(summary.get('pred_bubble_toman'))} تومان</span>",
+        f"<span class='workspace-pill'>۴۸ ساعته: {int(summary.get('matured_48h') or 0)} تسویه</span>",
+    ]
+    return f"<span class='workspace-tab-pills'>{''.join(pills)}</span>"
+
+
+def render_bubble_shadow_panel(
+    *,
+    bubble_shadow_path: str = "/bubble-shadow",
+    bubble_shadow_data_path: str = "/bubble-shadow/data.json",
+    autostart: bool = False,
+) -> str:
+    """Render the HTML shell for the read-only 48h Bubble Shadow timeline tab."""
+
+    return (
+        f'<section id="bubble-shadow-studio" class="bs-shell"'
+        f' data-bubble-shadow-path="{html.escape(bubble_shadow_path)}"'
+        f' data-bubble-shadow-data-path="{html.escape(bubble_shadow_data_path)}"'
+        f' data-bubble-shadow-autostart="{"1" if autostart else "0"}"'
+        ' aria-label="تایم‌لاین ۴۸ ساعته پیش‌بینی حباب Shadow">'
+        '  <div class="bs-banner surface-panel">'
+        '    <div>'
+        '      <span class="section-kicker">آزمایشگاه حباب Phase 2C · ۱۰۰٪ خواندنی (بدون اثر بر ربات تولید)</span>'
+        '      <h2>تایم‌لاین ۲ روزه (۴۸ ساعت): حباب پیش‌بینی‌شده در برابر حباب واقعی همان زمان</h2>'
+        '    </div>'
+        '    <div class="bs-banner-meta">'
+        '      <span class="bs-badge bs-badge-iso" id="bs-bundle-pill">باندل فعال: در حال بارگذاری...</span>'
+        '      <span class="bs-badge" id="bs-promo-pill">وضعیت: پایش زنده</span>'
+        '      <span class="bs-badge" id="bs-sync-pill">آخرین تیک: —</span>'
+        '    </div>'
+        '  </div>'
+        '  <div class="bs-toolbar surface-panel">'
+        '    <div class="bs-tool-group">'
+        '      <span class="bs-tool-label">افق پیش‌بینی:</span>'
+        '      <div class="bs-btn-row" id="bs-horizon-btns">'
+        '        <button type="button" class="bs-btn is-active" data-bs-horizon="30m">۳۰ دقیقه</button>'
+        '        <button type="button" class="bs-btn" data-bs-horizon="45m">۴۵ دقیقه</button>'
+        '        <button type="button" class="bs-btn" data-bs-horizon="60m">۶۰ دقیقه</button>'
+        '        <button type="button" class="bs-btn" data-bs-horizon="90m">۹۰ دقیقه</button>'
+        '        <button type="button" class="bs-btn" data-bs-horizon="120m">۲ ساعت</button>'
+        '        <button type="button" class="bs-btn" data-bs-horizon="240m">۴ ساعت</button>'
+        '        <button type="button" class="bs-btn" data-bs-horizon="300m">۵ ساعت</button>'
+        '      </div>'
+        '    </div>'
+        '    <div class="bs-tool-group">'
+        '      <span class="bs-tool-label">بازه تایم‌لاین:</span>'
+        '      <div class="bs-btn-row" id="bs-hours-btns">'
+        '        <button type="button" class="bs-btn" data-bs-hours="24">۲۴ ساعت</button>'
+        '        <button type="button" class="bs-btn is-active" data-bs-hours="48">۴۸ ساعت (۲ روز)</button>'
+        '        <button type="button" class="bs-btn" data-bs-hours="168">۷ روز</button>'
+        '      </div>'
+        '    </div>'
+        '    <div class="bs-tool-group bs-tool-right">'
+        '      <label class="bs-tool-label" for="bs-model-select">مدل:</label>'
+        '      <select id="bs-model-select" class="bs-select">'
+        '        <option value="regime_ensemble_v2" selected>مدل ترکیبی نهایی (Phase 2C)</option>'
+        '        <option value="lgbm_spreads_plus_patterns">LightGBM + الگوها</option>'
+        '        <option value="lgbm_quote_spreads">LightGBM اسپرد و آفر</option>'
+        '        <option value="granite_ttm_finetuned">Granite TTM شبانه</option>'
+        '        <option value="past_state">تعادل گذشته (past_state)</option>'
+        '      </select>'
+        '      <button type="button" class="bs-btn bs-btn-refresh" id="bs-refresh-btn">به‌روزرسانی</button>'
+        '    </div>'
+        '  </div>'
+        '  <div class="bs-kpis" id="bs-kpis">'
+        '    <div class="bs-kpi"><span class="bs-kpi-lbl">حباب فعلی بازار</span><strong class="bs-kpi-val" id="bs-kpi-now">—</strong><small class="bs-kpi-sub" id="bs-kpi-now-sub">—</small></div>'
+        '    <div class="bs-kpi"><span class="bs-kpi-lbl">حباب پیش‌بینی‌شده (n تومان)</span><strong class="bs-kpi-val" id="bs-kpi-pred">—</strong><small class="bs-kpi-sub" id="bs-kpi-pred-sub">—</small></div>'
+        '    <div class="bs-kpi"><span class="bs-kpi-lbl">میانگین خطای ۴۸ ساعته (MAE)</span><strong class="bs-kpi-val" id="bs-kpi-mae">—</strong><small class="bs-kpi-sub" id="bs-kpi-mae-sub">—</small></div>'
+        '    <div class="bs-kpi"><span class="bs-kpi-lbl">پوشش و تسویه تایم‌لاین</span><strong class="bs-kpi-val" id="bs-kpi-cov">—</strong><small class="bs-kpi-sub" id="bs-kpi-cov-sub">—</small></div>'
+        '  </div>'
+        '  <div class="bs-chart-panel surface-panel">'
+        '    <div class="bs-chart-head">'
+        '      <div class="bs-legend">'
+        '        <span><i class="bs-dot bs-dot-pred"></i>حباب پیش‌بینی‌شده (n تومان)</span>'
+        '        <span><i class="bs-dot bs-dot-act"></i>حباب محاسبه‌شده واقعی همان زمان (x تومان)</span>'
+        '        <span><i class="bs-dot bs-dot-band"></i>بازه اطمینان ±۱σ آینده</span>'
+        '      </div>'
+        '      <span class="bs-chart-note" id="bs-chart-note">روی نمودار حرکت کنید تا مقدار دقیق هر ساعت نمایش داده شود.</span>'
+        '    </div>'
+        '    <div class="bs-canvas-wrap" id="bs-canvas-wrap">'
+        '      <canvas id="bs-timeline-canvas" aria-label="نمودار تایم‌لاین حباب پیش‌بینی‌شده و واقعی"></canvas>'
+        '      <div class="bs-hud" id="bs-hud" hidden></div>'
+        '      <div class="bs-empty" id="bs-empty" hidden>در حال دریافت داده‌های تایم‌لاین...</div>'
+        '    </div>'
+        '  </div>'
+        '  <div class="bs-grid-two">'
+        '    <div class="bs-table-panel surface-panel">'
+        '      <div class="bs-table-head">'
+        '        <div>'
+        '          <span class="section-kicker">جدول ساعتی تایم‌لاین</span>'
+        '          <h3>گزارش نقطه به نقطه ۴۸ ساعته (جدیدترین در بالا)</h3>'
+        '        </div>'
+        '        <div class="bs-btn-row" id="bs-filter-btns">'
+        '          <button type="button" class="bs-btn is-active" data-bs-filter="all">همه</button>'
+        '          <button type="button" class="bs-btn" data-bs-filter="matured">تسویه‌شده</button>'
+        '          <button type="button" class="bs-btn" data-bs-filter="pending">در انتظار</button>'
+        '        </div>'
+        '      </div>'
+        '      <div class="table-wrap bs-scroll-table">'
+        '        <table>'
+        '          <thead>'
+        '            <tr>'
+        '              <th>ساعت هدف (تحقق)</th>'
+        '              <th>ثبت پیش‌بینی</th>'
+        '              <th>قیمت آبشده همان زمان</th>'
+        '              <th>حباب پیش‌بینی‌شده (n تومان)</th>'
+        '              <th>حباب واقعی همان زمان (x تومان)</th>'
+        '              <th>اختلاف (واقعیت − پیش‌بینی)</th>'
+        '              <th>وضعیت / جهت</th>'
+        '            </tr>'
+        '          </thead>'
+        '          <tbody id="bs-timeline-tbody"></tbody>'
+        '        </table>'
+        '      </div>'
+        '    </div>'
+        '    <div class="bs-horizons-panel surface-panel">'
+        '      <div class="bs-table-head">'
+        '        <div>'
+        '          <span class="section-kicker">چشم‌انداز چندافقی لحظه جاری</span>'
+        '          <h3>پیش‌بینی ۷ افق زنده (۳۰ دقیقه تا ۵ ساعت)</h3>'
+        '        </div>'
+        '      </div>'
+        '      <div class="table-wrap">'
+        '        <table>'
+        '          <thead>'
+        '            <tr>'
+        '              <th>افق</th>'
+        '              <th>ساعت هدف</th>'
+        '              <th>حباب پیش‌بینی (n تومان)</th>'
+        '              <th>تغییر مورد انتظار</th>'
+        '              <th>احتمال جهت</th>'
+        '            </tr>'
+        '          </thead>'
+        '          <tbody id="bs-horizons-tbody"></tbody>'
+        '        </table>'
+        '      </div>'
+        '    </div>'
+        '  </div>'
+        '</section>'
+    )
+
+
 def _chart_query_value(params: object, name: str, default: str = "") -> str:
     """Read one query-string value defensively from ``parse_qs`` output."""
 
@@ -7726,7 +7890,7 @@ WORKSPACE_TABS_CSS = """
 [hidden] { display: none !important; }
 .workspace-tabs {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 10px;
   margin: 0 0 16px;
 }
@@ -7960,14 +8124,195 @@ INTEL_TERMINAL_CSS = """
 @media (max-width: 1200px) {
   .intel-exec-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+@media (max-width: 1120px) {
+  .workspace-tabs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 @media (max-width: 1000px) {
   .global-markets-grid { grid-template-columns: 1fr; }
-  .workspace-tabs { grid-template-columns: 1fr; }
   .macro-spotlight-grid { grid-template-columns: 1fr; }
 }
 @media (max-width: 720px) {
+  .workspace-tabs { grid-template-columns: 1fr; }
   .intel-exec-strip { grid-template-columns: 1fr; }
   .intel-zone-bar { position: static; }
+}
+"""
+
+BUBBLE_SHADOW_CSS = """
+.bs-shell { display: grid; gap: 14px; }
+.bs-banner, .bs-toolbar, .bs-chart-panel, .bs-table-panel, .bs-horizons-panel {
+  padding: 14px 18px;
+  border-radius: 16px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-line);
+}
+.bs-banner {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  border-color: var(--border-gold);
+}
+.bs-banner h2 { margin: 4px 0 0; font-size: 17px; font-weight: 800; }
+.bs-banner-meta { display: flex; flex-wrap: wrap; gap: 8px; }
+.bs-badge {
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 11px;
+  border: 1px solid var(--border-line);
+  background: rgba(15, 23, 42, 0.7);
+  color: var(--text-sub);
+}
+.bs-badge-iso {
+  border-color: rgba(6, 182, 212, 0.45);
+  background: rgba(6, 182, 212, 0.12);
+  color: var(--accent-cyan);
+}
+.bs-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.bs-tool-group { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.bs-tool-label { font-size: 12px; color: var(--text-sub); font-weight: 600; }
+.bs-btn-row { display: flex; flex-wrap: wrap; gap: 6px; }
+.bs-btn {
+  padding: 5px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--border-line);
+  background: rgba(15, 23, 42, 0.8);
+  color: var(--text-main);
+  font-family: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.bs-btn:hover { border-color: var(--accent-gold); }
+.bs-btn.is-active {
+  border-color: var(--accent-gold);
+  background: rgba(245, 158, 11, 0.18);
+  color: #fde68a;
+  font-weight: 700;
+}
+.bs-btn-refresh {
+  border-color: rgba(6, 182, 212, 0.45);
+  background: rgba(6, 182, 212, 0.14);
+  color: #a5f3fc;
+}
+.bs-select {
+  padding: 5px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border-line);
+  background: #0f172a;
+  color: var(--text-main);
+  font-family: inherit;
+  font-size: 12px;
+}
+.bs-kpis {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+.bs-kpi {
+  padding: 13px 16px;
+  border-radius: 14px;
+  background: linear-gradient(135deg, rgba(15, 23, 42, 0.92), rgba(20, 31, 54, 0.85));
+  border: 1px solid var(--border-line);
+  display: grid;
+  gap: 4px;
+}
+.bs-kpi-lbl { font-size: 11px; color: var(--text-sub); }
+.bs-kpi-val { font-size: 19px; font-weight: 800; color: var(--text-main); direction: ltr; text-align: right; }
+.bs-kpi-sub { font-size: 11px; color: var(--text-sub); line-height: 1.6; }
+.bs-chart-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+.bs-legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 12px; color: var(--text-main); }
+.bs-legend span { display: inline-flex; align-items: center; gap: 6px; }
+.bs-dot { display: inline-block; width: 11px; height: 11px; border-radius: 99px; }
+.bs-dot-pred { background: #f59e0b; border: 2px dashed #fde68a; }
+.bs-dot-act { background: #06b6d4; }
+.bs-dot-band { background: rgba(245, 158, 11, 0.25); border: 1px solid rgba(245, 158, 11, 0.6); }
+.bs-chart-note { font-size: 11px; color: var(--text-sub); }
+.bs-canvas-wrap {
+  position: relative;
+  width: 100%;
+  height: 350px;
+  border-radius: 12px;
+  background: rgba(11, 19, 41, 0.65);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  overflow: hidden;
+}
+#bs-timeline-canvas { width: 100%; height: 100%; display: block; cursor: crosshair; }
+.bs-hud {
+  position: absolute;
+  top: 10px;
+  right: 12px;
+  max-width: min(390px, calc(100% - 24px));
+  padding: 10px 13px;
+  border-radius: 12px;
+  background: rgba(15, 23, 42, 0.95);
+  border: 1px solid var(--border-gold);
+  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.45);
+  font-size: 12px;
+  line-height: 1.7;
+  pointer-events: none;
+  z-index: 5;
+}
+.bs-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-sub);
+  font-size: 13px;
+  padding: 20px;
+  text-align: center;
+}
+.bs-grid-two {
+  display: grid;
+  grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+.bs-table-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+.bs-table-head h3 { margin: 2px 0 0; font-size: 15px; font-weight: 700; }
+.bs-scroll-table { max-height: 460px; overflow-y: auto; }
+.bs-pos { color: #34d399; font-weight: 700; }
+.bs-neg { color: #fb7185; font-weight: 700; }
+.bs-amber { color: #fbbf24; font-weight: 700; }
+.bs-cyan { color: #22d3ee; font-weight: 700; }
+.bs-pill-matured {
+  display: inline-block; padding: 2px 8px; border-radius: 99px; font-size: 11px;
+  background: rgba(16, 185, 129, 0.14); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.3);
+}
+.bs-pill-pending {
+  display: inline-block; padding: 2px 8px; border-radius: 99px; font-size: 11px;
+  background: rgba(245, 158, 11, 0.14); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.35);
+}
+@media (max-width: 1120px) {
+  .bs-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .bs-grid-two { grid-template-columns: 1fr; }
+}
+@media (max-width: 640px) {
+  .bs-kpis { grid-template-columns: 1fr; }
+  .bs-canvas-wrap { height: 290px; }
 }
 """
 
@@ -8104,7 +8449,593 @@ if (window.location.hash === "#gold-intel") {
 if (window.location.hash === "#charts") {
   activateWorkspaceTab("charts", "");
 }
+if (window.location.hash === "#bubble-shadow") {
+  activateWorkspaceTab("bubble-shadow", "");
+}
 applyIntelUiState();
+"""
+
+BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
+(function () {
+  "use strict";
+
+  if (window.__bubbleShadowBooted) return;
+  window.__bubbleShadowBooted = true;
+
+  var FA_DIGITS = ["۰", "۱", "۲", "۳", "۴", "۵", "۶", "۷", "۸", "۹"];
+  var state = {
+    horizon: "30m",
+    hours: 48,
+    model: "regime_ensemble_v2",
+    filter: "all",
+    doc: null,
+    coords: [],
+    hoverIdx: -1,
+    booted: false,
+    timerId: null
+  };
+
+  function toFa(val) {
+    return String(val).replace(/\d/g, function (d) { return FA_DIGITS[Number(d)]; });
+  }
+
+  function fmtToman(n, withSign) {
+    if (n === null || n === undefined || isNaN(Number(n))) return "—";
+    var num = Math.round(Number(n));
+    var sign = num < 0 ? "−" : (withSign && num > 0 ? "+" : "");
+    var absStr = Math.abs(num).toLocaleString("en-US");
+    return sign + toFa(absStr);
+  }
+
+  function fmtBps(v, withSign) {
+    if (v === null || v === undefined || isNaN(Number(v))) return "—";
+    var num = Number(v);
+    var sign = num < 0 ? "−" : (withSign && num > 0 ? "+" : "");
+    return sign + toFa(Math.abs(num).toFixed(1));
+  }
+
+  function fmtPct(v) {
+    if (v === null || v === undefined || isNaN(Number(v))) return "—";
+    return toFa(Math.round(Number(v) * 100)) + "٪";
+  }
+
+  function esc(str) {
+    return String(str == null ? "" : str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function panelVisible() {
+    var panel = document.getElementById("workspace-panel-bubble-shadow");
+    return Boolean(panel && !panel.hidden);
+  }
+
+  function drawChart() {
+    var canvas = document.getElementById("bs-timeline-canvas");
+    var wrap = document.getElementById("bs-canvas-wrap");
+    var emptyEl = document.getElementById("bs-empty");
+    if (!canvas || !wrap) return;
+
+    var pts = (state.doc && state.doc.points) ? state.doc.points : [];
+    var rect = wrap.getBoundingClientRect();
+    var width = Math.max(320, Math.floor(rect.width || 800));
+    var height = Math.max(260, Math.floor(rect.height || 340));
+    var dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.floor(width * dpr);
+    canvas.height = Math.floor(height * dpr);
+
+    var ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+
+    if (!pts.length) {
+      state.coords = [];
+      if (emptyEl) {
+        emptyEl.textContent = (state.doc && state.doc.error) ? state.doc.error : "هنوز داده‌ای برای این افق در بازه انتخابی ثبت نشده است.";
+        emptyEl.hidden = false;
+      }
+      return;
+    }
+    if (emptyEl) emptyEl.hidden = true;
+
+    var pad = { left: 16, right: 92, top: 24, bottom: 38 };
+    var plotW = Math.max(80, width - pad.left - pad.right);
+    var plotH = Math.max(80, height - pad.top - pad.bottom);
+
+    var yVals = [];
+    for (var i = 0; i < pts.length; i++) {
+      var p = pts[i];
+      yVals.push(Number(p.pred_bubble_toman));
+      if (p.status === "pending" && p.sigma_toman) {
+        yVals.push(Number(p.pred_bubble_toman) + Number(p.sigma_toman));
+        yVals.push(Number(p.pred_bubble_toman) - Number(p.sigma_toman));
+      }
+      if (p.actual_bubble_toman !== null && p.actual_bubble_toman !== undefined) {
+        yVals.push(Number(p.actual_bubble_toman));
+      }
+    }
+    var minY = Math.min.apply(null, yVals);
+    var maxY = Math.max.apply(null, yVals);
+    if (minY > 0 && minY < 400000) minY = 0;
+    if (maxY < 0 && maxY > -400000) maxY = 0;
+    var spanY = Math.max(150000, maxY - minY);
+    minY -= spanY * 0.14;
+    maxY += spanY * 0.14;
+
+    var minT = Number(pts[0].target_epoch);
+    var maxT = Number(pts[pts.length - 1].target_epoch);
+    if (maxT <= minT) maxT = minT + 1800;
+
+    function xOf(t) {
+      if (pts.length === 1) return pad.left + plotW * 0.5;
+      return pad.left + ((t - minT) / (maxT - minT)) * plotW;
+    }
+    function yOf(v) {
+      return pad.top + (1 - (v - minY) / (maxY - minY)) * plotH;
+    }
+
+    ctx.font = "11px Vazirmatn, system-ui, sans-serif";
+    ctx.textBaseline = "middle";
+    ctx.textAlign = "left";
+    var steps = 5;
+    for (var s = 0; s <= steps; s++) {
+      var frac = s / steps;
+      var val = maxY - frac * (maxY - minY);
+      var yy = pad.top + frac * plotH;
+      ctx.strokeStyle = "rgba(148, 163, 184, 0.14)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(pad.left, yy);
+      ctx.lineTo(pad.left + plotW, yy);
+      ctx.stroke();
+      ctx.fillStyle = "#94a3b8";
+      ctx.fillText(fmtToman(val, true) + " ت", pad.left + plotW + 8, yy);
+    }
+
+    if (minY <= 0 && maxY >= 0) {
+      var yZero = yOf(0);
+      ctx.save();
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = "rgba(226, 232, 240, 0.35)";
+      ctx.beginPath();
+      ctx.moveTo(pad.left, yZero);
+      ctx.lineTo(pad.left + plotW, yZero);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    var lastDate = "";
+    var lastLabelX = -999;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "top";
+    for (var j = 0; j < pts.length; j++) {
+      var pt = pts[j];
+      var xx = xOf(Number(pt.target_epoch));
+      if (lastDate && pt.target_date_jalali !== lastDate) {
+        ctx.save();
+        ctx.setLineDash([3, 4]);
+        ctx.strokeStyle = "rgba(245, 158, 11, 0.32)";
+        ctx.beginPath();
+        ctx.moveTo(xx, pad.top);
+        ctx.lineTo(xx, pad.top + plotH);
+        ctx.stroke();
+        ctx.restore();
+      }
+      if (xx - lastLabelX >= 72 || (pt.target_date_jalali !== lastDate && xx - lastLabelX >= 48)) {
+        var lbl = (pt.target_date_jalali !== lastDate)
+          ? (toFa(pt.target_time) + " · " + toFa(pt.target_date_jalali.slice(5)))
+          : toFa(pt.target_time);
+        ctx.fillStyle = (pt.target_date_jalali !== lastDate) ? "#fbbf24" : "#94a3b8";
+        ctx.fillText(lbl, Math.max(pad.left + 26, Math.min(pad.left + plotW - 26, xx)), pad.top + plotH + 8);
+        lastLabelX = xx;
+      }
+      lastDate = pt.target_date_jalali;
+    }
+
+    var coords = [];
+    for (var k = 0; k < pts.length; k++) {
+      var pk = pts[k];
+      var xk = xOf(Number(pk.target_epoch));
+      var yPred = yOf(Number(pk.pred_bubble_toman));
+      var yAct = (pk.actual_bubble_toman !== null && pk.actual_bubble_toman !== undefined)
+        ? yOf(Number(pk.actual_bubble_toman))
+        : null;
+      coords.push({ x: xk, yPred: yPred, yAct: yAct, pt: pk });
+    }
+    state.coords = coords;
+
+    var pendingCoords = coords.filter(function (c) { return c.pt.status === "pending" && c.pt.sigma_toman; });
+    if (pendingCoords.length >= 1) {
+      ctx.save();
+      ctx.fillStyle = "rgba(245, 158, 11, 0.14)";
+      ctx.beginPath();
+      for (var m = 0; m < pendingCoords.length; m++) {
+        var cm = pendingCoords[m];
+        var yHi = yOf(Number(cm.pt.pred_bubble_toman) + Number(cm.pt.sigma_toman));
+        if (m === 0) ctx.moveTo(cm.x - (pendingCoords.length === 1 ? 10 : 0), yHi);
+        else ctx.lineTo(cm.x, yHi);
+      }
+      if (pendingCoords.length === 1) {
+        var c0 = pendingCoords[0];
+        ctx.lineTo(c0.x + 10, yOf(Number(c0.pt.pred_bubble_toman) + Number(c0.pt.sigma_toman)));
+        ctx.lineTo(c0.x + 10, yOf(Number(c0.pt.pred_bubble_toman) - Number(c0.pt.sigma_toman)));
+        ctx.lineTo(c0.x - 10, yOf(Number(c0.pt.pred_bubble_toman) - Number(c0.pt.sigma_toman)));
+      } else {
+        for (var m2 = pendingCoords.length - 1; m2 >= 0; m2--) {
+          var cm2 = pendingCoords[m2];
+          ctx.lineTo(cm2.x, yOf(Number(cm2.pt.pred_bubble_toman) - Number(cm2.pt.sigma_toman)));
+        }
+      }
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+
+    for (var e = 0; e < coords.length; e++) {
+      var ce = coords[e];
+      if (ce.yAct === null) continue;
+      var ok = ce.pt.dir_hit === 1 || (ce.pt.abs_error_toman <= ce.pt.sigma_toman);
+      ctx.strokeStyle = ok ? "rgba(16, 185, 129, 0.45)" : "rgba(244, 63, 94, 0.45)";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(ce.x, ce.yPred);
+      ctx.lineTo(ce.x, ce.yAct);
+      ctx.stroke();
+    }
+
+    ctx.save();
+    ctx.setLineDash([6, 4]);
+    ctx.strokeStyle = "#f59e0b";
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    for (var a = 0; a < coords.length; a++) {
+      if (a === 0) ctx.moveTo(coords[a].x, coords[a].yPred);
+      else ctx.lineTo(coords[a].x, coords[a].yPred);
+    }
+    ctx.stroke();
+    ctx.restore();
+
+    ctx.save();
+    ctx.strokeStyle = "#06b6d4";
+    ctx.lineWidth = 2.5;
+    var started = false;
+    ctx.beginPath();
+    for (var b = 0; b < coords.length; b++) {
+      if (coords[b].yAct === null) {
+        started = false;
+        continue;
+      }
+      if (!started) {
+        ctx.moveTo(coords[b].x, coords[b].yAct);
+        started = true;
+      } else {
+        ctx.lineTo(coords[b].x, coords[b].yAct);
+      }
+    }
+    ctx.stroke();
+    ctx.restore();
+
+    for (var d = 0; d < coords.length; d++) {
+      var cd = coords[d];
+      var isHover = d === state.hoverIdx;
+      ctx.fillStyle = "#f59e0b";
+      ctx.beginPath();
+      ctx.arc(cd.x, cd.yPred, isHover ? 5.5 : 3.2, 0, Math.PI * 2);
+      ctx.fill();
+      if (cd.yAct !== null) {
+        ctx.fillStyle = "#22d3ee";
+        ctx.beginPath();
+        ctx.arc(cd.x, cd.yAct, isHover ? 5.5 : 3.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    if (state.hoverIdx >= 0 && state.hoverIdx < coords.length) {
+      var ch = coords[state.hoverIdx];
+      ctx.save();
+      ctx.strokeStyle = "rgba(248, 250, 252, 0.35)";
+      ctx.setLineDash([3, 3]);
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(ch.x, pad.top);
+      ctx.lineTo(ch.x, pad.top + plotH);
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  function renderHud(idx) {
+    var hud = document.getElementById("bs-hud");
+    if (!hud) return;
+    if (idx < 0 || idx >= state.coords.length) {
+      hud.hidden = true;
+      return;
+    }
+    var pt = state.coords[idx].pt;
+    var actRow = (pt.actual_bubble_toman !== null)
+      ? ("<div>حباب واقعی همان زمان (x): <strong class='bs-cyan'>" + fmtToman(pt.actual_bubble_toman, true) + " تومان</strong> (" + fmtBps(pt.actual_final_bps, true) + " bps)</div>"
+        + "<div>اختلاف: <strong class='" + (Math.abs(pt.error_toman) <= pt.sigma_toman ? "bs-pos" : "bs-neg") + "'>" + fmtToman(pt.error_toman, true) + " تومان</strong></div>"
+        + "<div>قیمت آبشده هدف: <strong>" + fmtToman(pt.target_abshodeh_toman, false) + " ت</strong> · ذاتی: " + fmtToman(pt.target_parity_toman, false) + " ت</div>")
+      : ("<div class='bs-amber'>در انتظار تسویه در ساعت " + toFa(pt.target_time) + " (احتمال " + esc(pt.predicted_state_fa) + ": " + fmtPct(pt.prob_toward_parity) + ")</div>"
+        + "<div>قیمت آبشده زمان ثبت: <strong>" + fmtToman(pt.origin_abshodeh_toman, false) + " ت</strong> · ذاتی: " + fmtToman(pt.origin_parity_toman, false) + " ت</div>");
+
+    hud.innerHTML = ""
+      + "<div style='color:#94a3b8;font-size:11px;'>زمان هدف: <strong style='color:#f8fafc;'>" + toFa(pt.target_jalali) + "</strong> (ثبت در " + toFa(pt.origin_time) + ")</div>"
+      + "<div>حباب پیش‌بینی‌شده (n): <strong class='bs-amber'>" + fmtToman(pt.pred_bubble_toman, true) + " تومان</strong> (" + fmtBps(pt.pred_final_bps, true) + " bps)</div>"
+      + actRow;
+    hud.hidden = false;
+  }
+
+  function renderTablesAndKpis() {
+    var doc = state.doc;
+    if (!doc) return;
+    var sum = doc.summary || {};
+    var bundlePill = document.getElementById("bs-bundle-pill");
+    var promoPill = document.getElementById("bs-promo-pill");
+    var syncPill = document.getElementById("bs-sync-pill");
+    if (bundlePill) bundlePill.textContent = "باندل فعال: " + (doc.bundle_id || "—");
+    var promoStatus = (doc.promotion_readiness && doc.promotion_readiness.status) || "COLLECTING";
+    if (promoPill) {
+      promoPill.textContent = promoStatus === "PASS"
+        ? "ارزیابی زنده: تاییدشده (PASS)"
+        : ("جمع‌آوری کارنامه زنده: " + toFa(doc.distinct_tehran_days || 0) + "/۷ روز");
+    }
+    var lr = doc.latest_run || {};
+    if (syncPill) {
+      syncPill.textContent = lr.finished_tehran_jalali
+        ? ("آخرین تیک: " + toFa(lr.finished_tehran_jalali))
+        : "آخرین تیک: —";
+    }
+
+    var latestPt = sum.latest_point || null;
+    var kNow = document.getElementById("bs-kpi-now");
+    var kNowSub = document.getElementById("bs-kpi-now-sub");
+    if (kNow && kNowSub) {
+      if (latestPt) {
+        kNow.textContent = fmtToman(latestPt.origin_bubble_toman, true) + " ت";
+        kNowSub.textContent = fmtBps(latestPt.origin_bubble_bps, true) + " bps · آبشده: " + fmtToman(latestPt.origin_abshodeh_toman, false) + " ت (" + toFa(latestPt.origin_time) + ")";
+      } else {
+        kNow.textContent = "—";
+        kNowSub.textContent = "داده ثبت نشده است";
+      }
+    }
+
+    var kPred = document.getElementById("bs-kpi-pred");
+    var kPredSub = document.getElementById("bs-kpi-pred-sub");
+    if (kPred && kPredSub) {
+      if (latestPt) {
+        kPred.textContent = fmtToman(latestPt.pred_bubble_toman, true) + " ت";
+        kPredSub.textContent = "برای ساعت " + toFa(latestPt.target_time) + " · تغییر: " + fmtToman(latestPt.pred_change_toman, true) + " ت (±" + fmtToman(latestPt.sigma_toman, false) + " ت)";
+      } else {
+        kPred.textContent = "—";
+        kPredSub.textContent = "—";
+      }
+    }
+
+    var kMae = document.getElementById("bs-kpi-mae");
+    var kMaeSub = document.getElementById("bs-kpi-mae-sub");
+    if (kMae && kMaeSub) {
+      if (sum.mae_toman !== null && sum.mae_toman !== undefined) {
+        kMae.textContent = fmtToman(sum.mae_toman, false) + " ت";
+        var skStr = (sum.skill_pct !== null && sum.skill_pct !== undefined) ? ((sum.skill_pct >= 0 ? "+" : "−") + toFa(Math.abs(sum.skill_pct).toFixed(1)) + "٪") : "—";
+        var dirStr = (sum.dir_acc !== null && sum.dir_acc !== undefined) ? fmtPct(sum.dir_acc) : "—";
+        kMaeSub.textContent = "مهارت: " + skStr + " · دقت جهت: " + dirStr + " (در " + toFa(sum.matured_count) + " نقطه)";
+      } else {
+        kMae.textContent = "در انتظار تسویه";
+        kMaeSub.textContent = "به محض رسیدن زمان هدف اولین خطا محاسبه می‌شود.";
+      }
+    }
+
+    var kCov = document.getElementById("bs-kpi-cov");
+    var kCovSub = document.getElementById("bs-kpi-cov-sub");
+    if (kCov && kCovSub) {
+      kCov.textContent = toFa(sum.matured_count || 0) + " تسویه / " + toFa(sum.pending_count || 0) + " در انتظار";
+      kCovSub.textContent = sum.first_origin_jalali
+        ? ("پوشش فعلی: " + toFa(sum.span_hours || 0) + " ساعت از " + toFa(doc.hours) + " ساعت (پنجره غلتان تا ۲ روز)")
+        : "پنجره تایم‌لاین ۴۸ ساعته آماده ثبت داده‌هاست.";
+    }
+
+    var tbody = document.getElementById("bs-timeline-tbody");
+    if (tbody) {
+      var pts = (doc.points || []).slice().reverse().filter(function (p) {
+        return state.filter === "all" || p.status === state.filter;
+      });
+      if (!pts.length) {
+        tbody.innerHTML = "<tr><td colspan='7' style='text-align:center;color:#94a3b8;'>ردیفی برای نمایش در این فیلتر وجود ندارد.</td></tr>";
+      } else {
+        var rowsHtml = [];
+        for (var i = 0; i < pts.length; i++) {
+          var p = pts[i];
+          var abCell = p.target_abshodeh_toman !== null
+            ? (fmtToman(p.target_abshodeh_toman, false) + " ت")
+            : ("<span style='color:#94a3b8'>ثبت: " + fmtToman(p.origin_abshodeh_toman, false) + " ت</span>");
+          var predCell = "<span class='bs-amber'>" + fmtToman(p.pred_bubble_toman, true) + " ت</span> <small style='color:#94a3b8'>(" + fmtBps(p.pred_final_bps, true) + " bps)</small>";
+          var actCell = p.actual_bubble_toman !== null
+            ? ("<span class='bs-cyan'>" + fmtToman(p.actual_bubble_toman, true) + " ت</span> <small style='color:#94a3b8'>(" + fmtBps(p.actual_final_bps, true) + " bps)</small>")
+            : "<span style='color:#94a3b8'>در انتظار تحقق</span>";
+          var errCell = p.error_toman !== null
+            ? ("<span class='" + (Math.abs(p.error_toman) <= p.sigma_toman ? "bs-pos" : "bs-neg") + "'>" + fmtToman(p.error_toman, true) + " ت</span>")
+            : "—";
+          var stCell = p.status === "matured"
+            ? ("<span class='bs-pill-matured'>" + (p.dir_hit === 1 ? "جهت درست · " : "") + esc(p.actual_state_fa || "تسویه‌شده") + "</span>")
+            : ("<span class='bs-pill-pending'>در انتظار · " + esc(p.predicted_state_fa) + "</span>");
+          rowsHtml.push(
+            "<tr>"
+            + "<td>" + toFa(p.target_jalali) + (p.crosses_overnight ? " <small style='color:#fbbf24'>(شبانه)</small>" : "") + "</td>"
+            + "<td>" + toFa(p.origin_jalali) + "</td>"
+            + "<td>" + abCell + "</td>"
+            + "<td>" + predCell + "</td>"
+            + "<td>" + actCell + "</td>"
+            + "<td>" + errCell + "</td>"
+            + "<td>" + stCell + "</td>"
+            + "</tr>"
+          );
+        }
+        tbody.innerHTML = rowsHtml.join("");
+      }
+    }
+
+    var hbody = document.getElementById("bs-horizons-tbody");
+    if (hbody) {
+      var lhs = doc.latest_horizons || [];
+      if (!lhs.length) {
+        hbody.innerHTML = "<tr><td colspan='5' style='text-align:center;color:#94a3b8;'>—</td></tr>";
+      } else {
+        var hRows = [];
+        for (var q = 0; q < lhs.length; q++) {
+          var lh = lhs[q];
+          var chCls = lh.pred_change_toman >= 0 ? "bs-pos" : "bs-neg";
+          hRows.push(
+            "<tr>"
+            + "<td><strong>" + toFa(lh.minutes) + " دقیقه</strong>" + (lh.crosses_overnight ? " <small style='color:#fbbf24'>(شبانه)</small>" : "") + "</td>"
+            + "<td>" + toFa(lh.target_time) + "</td>"
+            + "<td class='bs-amber'>" + fmtToman(lh.pred_bubble_toman, true) + " ت</td>"
+            + "<td class='" + chCls + "'>" + fmtToman(lh.pred_change_toman, true) + " ت</td>"
+            + "<td>" + esc(lh.predicted_state_fa) + " (" + fmtPct(lh.prob_toward_parity) + ")</td>"
+            + "</tr>"
+          );
+        }
+        hbody.innerHTML = hRows.join("");
+      }
+    }
+  }
+
+  async function loadTimeline() {
+    var studio = document.getElementById("bubble-shadow-studio");
+    if (!studio) return;
+    var base = studio.getAttribute("data-bubble-shadow-data-path") || "/bubble-shadow/data.json";
+    var url = base
+      + "?horizon=" + encodeURIComponent(state.horizon)
+      + "&hours=" + encodeURIComponent(String(state.hours))
+      + "&model=" + encodeURIComponent(state.model);
+    try {
+      var res = await fetch(url, { cache: "no-store" });
+      if (!res.ok) return;
+      state.doc = await res.json();
+      state.hoverIdx = -1;
+      renderTablesAndKpis();
+      drawChart();
+    } catch (_) {}
+  }
+
+  function bindControls() {
+    var hBtns = document.getElementById("bs-horizon-btns");
+    if (hBtns) {
+      hBtns.addEventListener("click", function (ev) {
+        var btn = ev.target.closest("[data-bs-horizon]");
+        if (!btn) return;
+        state.horizon = btn.getAttribute("data-bs-horizon") || "30m";
+        hBtns.querySelectorAll("[data-bs-horizon]").forEach(function (b) {
+          b.classList.toggle("is-active", b === btn);
+        });
+        loadTimeline();
+      });
+    }
+    var hrBtns = document.getElementById("bs-hours-btns");
+    if (hrBtns) {
+      hrBtns.addEventListener("click", function (ev) {
+        var btn = ev.target.closest("[data-bs-hours]");
+        if (!btn) return;
+        state.hours = Number(btn.getAttribute("data-bs-hours") || 48);
+        hrBtns.querySelectorAll("[data-bs-hours]").forEach(function (b) {
+          b.classList.toggle("is-active", b === btn);
+        });
+        loadTimeline();
+      });
+    }
+    var fBtns = document.getElementById("bs-filter-btns");
+    if (fBtns) {
+      fBtns.addEventListener("click", function (ev) {
+        var btn = ev.target.closest("[data-bs-filter]");
+        if (!btn) return;
+        state.filter = btn.getAttribute("data-bs-filter") || "all";
+        fBtns.querySelectorAll("[data-bs-filter]").forEach(function (b) {
+          b.classList.toggle("is-active", b === btn);
+        });
+        renderTablesAndKpis();
+      });
+    }
+    var mSel = document.getElementById("bs-model-select");
+    if (mSel) {
+      mSel.addEventListener("change", function () {
+        state.model = mSel.value || "regime_ensemble_v2";
+        loadTimeline();
+      });
+    }
+    var rBtn = document.getElementById("bs-refresh-btn");
+    if (rBtn) rBtn.addEventListener("click", loadTimeline);
+
+    var canvas = document.getElementById("bs-timeline-canvas");
+    if (canvas) {
+      canvas.addEventListener("mousemove", function (ev) {
+        if (!state.coords.length) return;
+        var rect = canvas.getBoundingClientRect();
+        var mx = ev.clientX - rect.left;
+        var best = -1;
+        var bestDist = Infinity;
+        for (var i = 0; i < state.coords.length; i++) {
+          var dist = Math.abs(state.coords[i].x - mx);
+          if (dist < bestDist) {
+            bestDist = dist;
+            best = i;
+          }
+        }
+        if (best !== state.hoverIdx) {
+          state.hoverIdx = best;
+          drawChart();
+          renderHud(best);
+        }
+      });
+      canvas.addEventListener("mouseleave", function () {
+        state.hoverIdx = -1;
+        drawChart();
+        renderHud(-1);
+      });
+    }
+    window.addEventListener("resize", function () {
+      if (state.booted && panelVisible()) drawChart();
+    });
+  }
+
+  function boot() {
+    if (!state.booted) {
+      state.booted = true;
+      bindControls();
+    }
+    loadTimeline();
+    if (!state.timerId) {
+      state.timerId = window.setInterval(function () {
+        if (panelVisible()) loadTimeline();
+      }, 30000);
+    }
+  }
+
+  function maybeBoot() {
+    var studio = document.getElementById("bubble-shadow-studio");
+    if (!studio) return;
+    var autostart = studio.getAttribute("data-bubble-shadow-autostart") === "1";
+    if (autostart || window.location.hash === "#bubble-shadow" || panelVisible()) boot();
+  }
+
+  document.addEventListener("click", function (event) {
+    if (!(event.target instanceof Element)) return;
+    var tab = event.target.closest("[data-workspace-tab=\"bubble-shadow\"]");
+    if (!tab) return;
+    var panel = document.getElementById("workspace-panel-bubble-shadow");
+    if (panel) panel.hidden = false;
+    boot();
+  });
+
+  window.addEventListener("hashchange", maybeBoot);
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", maybeBoot);
+  } else {
+    maybeBoot();
+  }
+})();
 """
 
 
@@ -10609,6 +11540,8 @@ def render_page(
     gold_intel_path: str = "/gold-intelligence",
     charts_path: str = "/charts",
     charts_data_path: str = "/charts/data.json",
+    bubble_shadow_path: str = "/bubble-shadow",
+    bubble_shadow_data_path: str = "/bubble-shadow/data.json",
 ) -> bytes:
     generated = fa_datetime(state.get("generated_at_utc"))
     window_start = fa_datetime(state.get("window_start_utc"))
@@ -10671,6 +11604,7 @@ def render_page(
         </div>
         <div id="gold-tab-pills-fragment">{_render_workspace_gold_pills(state)}</div>
         <div id="chart-tab-pills-fragment">{_render_workspace_chart_pills(state)}</div>
+        <div id="bubble-shadow-tab-pills-fragment">{_render_workspace_bubble_shadow_pills()}</div>
         <div id="gold-intel-fragment">{unified_gold_intel_html}</div>
         """.encode("utf-8")
 
@@ -10749,6 +11683,8 @@ def render_page(
         workspace_page = (
             "charts"
             if page == "charts"
+            else "bubble-shadow"
+            if page == "bubble_shadow"
             else "gold-intelligence"
             if page == "gold_intelligence"
             else "home"
@@ -10756,9 +11692,11 @@ def render_page(
         coins_active = workspace_page == "home"
         gold_active = workspace_page == "gold-intelligence"
         charts_active = workspace_page == "charts"
+        bubble_shadow_active = workspace_page == "bubble-shadow"
         coins_hidden = "" if coins_active else " hidden"
         gold_hidden = "" if gold_active else " hidden"
         charts_hidden = "" if charts_active else " hidden"
+        bubble_shadow_hidden = "" if bubble_shadow_active else " hidden"
         coins_tab_html = (
             f"<a class='workspace-tab{' is-active' if coins_active else ''}' role='tab'"
             f" aria-selected=\"{'true' if coins_active else 'false'}\""
@@ -10788,10 +11726,25 @@ def render_page(
             f"<span id='workspace-chart-pills'>{_render_workspace_chart_pills(state)}</span>"
             "</a>"
         )
+        bubble_shadow_tab_html = (
+            f"<a class='workspace-tab{' is-active' if bubble_shadow_active else ''}' role='tab'"
+            f" aria-selected=\"{'true' if bubble_shadow_active else 'false'}\""
+            f" data-workspace-tab=\"bubble-shadow\" href=\"{html.escape(bubble_shadow_path)}\">"
+            "<span class='workspace-tab-kicker'>تب ۴ · آزمایشگاه حباب Shadow (خواندنی)</span>"
+            f"<strong>{html.escape(BUBBLE_SHADOW_WORKSPACE_TITLE_FA)}</strong>"
+            f"<small>{html.escape(BUBBLE_SHADOW_WORKSPACE_META_FA)}</small>"
+            f"<span id='workspace-bubble-shadow-pills'>{_render_workspace_bubble_shadow_pills()}</span>"
+            "</a>"
+        )
         charts_studio_html = render_herat_gold_charts_studio(
             charts_path=charts_path,
             charts_data_path=charts_data_path,
             autostart=charts_active,
+        )
+        bubble_shadow_panel_html = render_bubble_shadow_panel(
+            bubble_shadow_path=bubble_shadow_path,
+            bubble_shadow_data_path=bubble_shadow_data_path,
+            autostart=bubble_shadow_active,
         )
         activity_html = (
             render_group_activity_fragment(
@@ -10805,6 +11758,7 @@ def render_page(
           {coins_tab_html}
           {gold_tab_html}
           {charts_tab_html}
+          {bubble_shadow_tab_html}
         </nav>
         <section id="workspace-panel-coins" class="workspace-panel" data-workspace-panel="coins"{coins_hidden}>
           <section class="market-pulse surface-panel" aria-labelledby="market-pulse-title">
@@ -10834,6 +11788,9 @@ def render_page(
         </section>
         <section id="workspace-panel-charts" class="workspace-panel workspace-panel-wide" data-workspace-panel="charts"{charts_hidden}>
           <div id="charts-content">{charts_studio_html}</div>
+        </section>
+        <section id="workspace-panel-bubble-shadow" class="workspace-panel workspace-panel-wide" data-workspace-panel="bubble-shadow"{bubble_shadow_hidden}>
+          <div id="bubble-shadow-content">{bubble_shadow_panel_html}</div>
         </section>"""
         refresh_script = "window.setInterval(refreshEstimateView, 15000); window.setInterval(refreshActivityView, 15000);"
 
@@ -11975,6 +12932,7 @@ footer code {{
 }}
 {WORKSPACE_TABS_CSS}
 {HERAT_GOLD_CHARTS_CSS}
+{BUBBLE_SHADOW_CSS}
 {INTEL_TERMINAL_CSS}
 {MELTED_GOLD_VIEW_CSS}
 {ESTIMATOR_DASHBOARD_POLISH_CSS}
@@ -12034,6 +12992,10 @@ async function refreshEstimateView() {{
     if (newChartPills && document.getElementById("workspace-chart-pills")) {{
       document.getElementById("workspace-chart-pills").innerHTML = newChartPills.innerHTML;
     }}
+    const newBubbleShadowPills = doc.getElementById("bubble-shadow-tab-pills-fragment");
+    if (newBubbleShadowPills && document.getElementById("workspace-bubble-shadow-pills")) {{
+      document.getElementById("workspace-bubble-shadow-pills").innerHTML = newBubbleShadowPills.innerHTML;
+    }}
     if (newGoldIntel && document.getElementById("gold-intel-content")) {{
       document.getElementById("gold-intel-content").innerHTML = newGoldIntel.innerHTML;
       applyIntelUiState();
@@ -12049,6 +13011,7 @@ async function refreshActivityView() {{
 {GOLD_COMMAND_CENTER_JS}
 {MELTED_GOLD_VIEW_JS}
 {HERAT_GOLD_CHARTS_JS}
+{BUBBLE_SHADOW_JS}
 {refresh_script}
 document.getElementById("parse-offer-text")?.addEventListener("click", async () => {{
   const raw = document.getElementById("raw-offer-text");
@@ -13149,6 +14112,8 @@ def handler_factory(
     gold_intel_path = ("" if normalized == "/" else normalized) + "/gold-intelligence"
     charts_path = ("" if normalized == "/" else normalized) + "/charts"
     charts_data_path = charts_path + "/data.json"
+    bubble_shadow_path = ("" if normalized == "/" else normalized) + "/bubble-shadow"
+    bubble_shadow_data_path = bubble_shadow_path + "/data.json"
     parse_offer_path = manual_path + "/parse-text"
     session_store = SessionStore(RUNTIME_ROOT / "web_sessions.sqlite3")
     condition_review_service = ConditionReviewService(
@@ -13331,6 +14296,8 @@ def handler_factory(
                     gold_intel_path=gold_intel_path,
                     charts_path=charts_path,
                     charts_data_path=charts_data_path,
+                    bubble_shadow_path=bubble_shadow_path,
+                    bubble_shadow_data_path=bubble_shadow_data_path,
                 )
                 self._headers(HTTPStatus.OK, "text/html; charset=utf-8", len(body))
                 self.wfile.write(body)
@@ -13356,6 +14323,8 @@ def handler_factory(
                     gold_intel_path=gold_intel_path,
                     charts_path=charts_path,
                     charts_data_path=charts_data_path,
+                    bubble_shadow_path=bubble_shadow_path,
+                    bubble_shadow_data_path=bubble_shadow_data_path,
                 )
                 self._headers(HTTPStatus.OK, "text/html; charset=utf-8", len(body))
                 self.wfile.write(body)
@@ -13381,8 +14350,66 @@ def handler_factory(
                     gold_intel_path=gold_intel_path,
                     charts_path=charts_path,
                     charts_data_path=charts_data_path,
+                    bubble_shadow_path=bubble_shadow_path,
+                    bubble_shadow_data_path=bubble_shadow_data_path,
                 )
                 self._headers(HTTPStatus.OK, "text/html; charset=utf-8", len(body))
+                self.wfile.write(body)
+                return
+            if path == bubble_shadow_path:
+                body = render_page(
+                    state,
+                    manual_path=manual_path,
+                    analytics_path=analytics_path,
+                    logout_path=logout_path,
+                    user_session=user_session,
+                    estimate_path=estimate_path,
+                    activity_path=activity_path,
+                    write_enabled=write_token is not None,
+                    page="bubble_shadow",
+                    market_db=market_db,
+                    conversation_db=conversation_db,
+                    group_live_control_path=group_live_control_path,
+                    group_live_control=group_live_control.get(),
+                    shadow_path=shadow_path,
+                    condition_review_path=condition_review_path,
+                    home_path=normalized,
+                    gold_intel_path=gold_intel_path,
+                    charts_path=charts_path,
+                    charts_data_path=charts_data_path,
+                    bubble_shadow_path=bubble_shadow_path,
+                    bubble_shadow_data_path=bubble_shadow_data_path,
+                )
+                self._headers(HTTPStatus.OK, "text/html; charset=utf-8", len(body))
+                self.wfile.write(body)
+                return
+            if path == bubble_shadow_data_path:
+                query = parse_qs(urlsplit(self.path).query)
+                try:
+                    payload = build_bubble_shadow_timeline_document(query)
+                    body = json.dumps(
+                        payload, ensure_ascii=False, separators=(",", ":")
+                    ).encode("utf-8")
+                    status = HTTPStatus.OK
+                except (OSError, sqlite3.Error, ValueError):
+                    body = json.dumps(
+                        {"available": False, "error": "دادهٔ تایم‌لاین Shadow در دسترس نیست."},
+                        ensure_ascii=False,
+                    ).encode("utf-8")
+                    status = HTTPStatus.SERVICE_UNAVAILABLE
+                extra_headers: dict[str, str] = {"Vary": "Accept-Encoding"}
+                accepts_gzip = "gzip" in str(
+                    self.headers.get("Accept-Encoding") or ""
+                ).lower()
+                if status == HTTPStatus.OK and accepts_gzip and len(body) >= 512:
+                    body = gzip.compress(body, compresslevel=5)
+                    extra_headers["Content-Encoding"] = "gzip"
+                self._headers(
+                    status,
+                    "application/json; charset=utf-8",
+                    len(body),
+                    extra_headers=extra_headers,
+                )
                 self.wfile.write(body)
                 return
             if path == charts_data_path:
@@ -13658,7 +14685,7 @@ def handler_factory(
                 self._headers(HTTPStatus.OK, "application/json; charset=utf-8", len(body))
                 self.wfile.write(body)
                 return
-            if normalized != "/" and path in ("/gold-intelligence", "/charts"):
+            if normalized != "/" and path in ("/gold-intelligence", "/charts", "/bubble-shadow"):
                 # Short tab links without the private dashboard prefix (already
                 # authenticated above) land on the real prefixed tab.
                 self._redirect(normalized + path)
