@@ -537,8 +537,18 @@ def load_quote_grids(
         values = price[mask]
         stamps = occurred[mask]
         order = np.lexsort((stamps, times))
-        grids[name] = (np.ascontiguousarray(times[order]), np.ascontiguousarray(values[order]))
-        occurred_grid[name] = np.ascontiguousarray(stamps[order])
+        t_ord = times[order]
+        v_ord = values[order]
+        s_ord = stamps[order]
+        if s_ord.size > 1:
+            run_max = np.maximum.accumulate(s_ord)
+            keep = np.ones(s_ord.size, dtype=bool)
+            keep[1:] = s_ord[1:] >= run_max[:-1]
+            t_ord = t_ord[keep]
+            v_ord = v_ord[keep]
+            s_ord = s_ord[keep]
+        grids[name] = (np.ascontiguousarray(t_ord), np.ascontiguousarray(v_ord))
+        occurred_grid[name] = np.ascontiguousarray(s_ord)
     return grids, occurred_grid
 
 

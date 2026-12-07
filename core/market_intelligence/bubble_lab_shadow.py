@@ -355,9 +355,15 @@ def train_shadow_bundle(
     dual_memory_horizons: Sequence[str] = DUAL_MEMORY_HORIZONS,
     dual_memory_half_life_days: float = 14.0,
     dual_memory_fast_half_life_hours: float = 6.0,
+    use_stationary_v2: bool = True,
     progress: Callable[[str], None] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
-    """Train a frozen causal Phase 2A bundle on ``(dataset, tape)``."""
+    """Train a frozen causal Phase 2A/V2 bundle on ``(dataset, tape)``."""
+
+    from core.market_intelligence.bubble_ta_finetune_v2 import (
+        compute_stationary_bubble_features,
+        fit_lightgbm_l1,
+    )
 
     horizon_names = tuple(horizons)
     specs = tuple(horizon_spec(h) for h in horizon_names)
@@ -390,6 +396,10 @@ def train_shadow_bundle(
     horizon_artifacts: dict[str, dict[str, Any]] = {}
     driver_extra_channel: np.ndarray | None = None
     dual_h_set = set(dual_memory_horizons)
+    stat_names: tuple[str, ...] = ()
+    stat_mat: np.ndarray | None = None
+    if use_stationary_v2:
+        stat_names, stat_mat = compute_stationary_bubble_features(dataset)
 
     for horizon in horizon_names:
         labels = labels_by_horizon[horizon]
@@ -492,17 +502,39 @@ def train_shadow_bundle(
             labels.crosses_overnight[h_val_idx],
         )
 
-        quote_design = _design_for_horizon(
-            dataset, dataset.quote_feature_names, labels.crosses_overnight
-        )
-        reg_quote = fit_lightgbm(
-            quote_design[h_train_idx],
-            target[h_train_idx],
-            seed=seed,
-            n_jobs=n_jobs,
-            X_val=quote_design[h_val_idx] if h_val_idx.size >= 20 else None,
-            y_val=target[h_val_idx] if h_val_idx.size >= 20 else None,
-        )
+        if use_stationary_v2 and stat_mat is not None:
+            ov_col = np.asarray(labels.crosses_overnight, dtype=np.float32)[:, None]
+            quote_design = np.nan_to_num(
+                np.hstack([stat_mat, ov_col]), nan=0.0, posinf=0.0, neginf=0.0
+            ).astype(np.float32)
+            reg_quote = fit_lightgbm_l1(
+                quote_design[h_train_idx],
+                target[h_train_idx],
+                X_val=quote_design[h_val_idx] if h_val_idx.size >= 20 else None,
+                y_val=target[h_val_idx] if h_val_idx.size >= 20 else None,
+                num_leaves=9,
+                max_depth=4,
+                min_child_samples=60,
+                colsample_bytree=0.75,
+                reg_lambda=15.0,
+                reg_alpha=1.0,
+                learning_rate=0.025,
+                n_estimators=400,
+                seed=seed,
+                n_jobs=n_jobs,
+            )
+        else:
+            quote_design = _design_for_horizon(
+                dataset, dataset.quote_feature_names, labels.crosses_overnight
+            )
+            reg_quote = fit_lightgbm(
+                quote_design[h_train_idx],
+                target[h_train_idx],
+                seed=seed,
+                n_jobs=n_jobs,
+                X_val=quote_design[h_val_idx] if h_val_idx.size >= 20 else None,
+                y_val=target[h_val_idx] if h_val_idx.size >= 20 else None,
+            )
         val_quote_pred = np.asarray(reg_quote.predict(quote_design[h_val_idx]), dtype=np.float64)
         quote_head, val_quote_prob = _fit_transition_head_and_calibrator(
             quote_design[h_train_idx],
@@ -515,21 +547,46 @@ def train_shadow_bundle(
         )
 
         intrabar = dataset.matrix(dataset.intrabar_feature_names)
-        extra_pat = np.hstack([intrabar, pattern_matrix])
-        pat_design = _design_for_horizon(
-            dataset,
-            dataset.quote_feature_names,
-            labels.crosses_overnight,
-            extra=extra_pat,
-        )
-        reg_pat = fit_lightgbm(
-            pat_design[h_train_idx],
-            target[h_train_idx],
-            seed=seed,
-            n_jobs=n_jobs,
-            X_val=pat_design[h_val_idx] if h_val_idx.size >= 20 else None,
-            y_val=target[h_val_idx] if h_val_idx.size >= 20 else None,
-        )
+        if use_stationary_v2 and stat_mat is not None:
+            ov_col = np.asarray(labels.crosses_overnight, dtype=np.float32)[:, None]
+            pat_design = np.nan_to_num(
+                np.hstack([stat_mat, ov_col, intrabar, pattern_matrix]),
+                nan=0.0,
+                posinf=0.0,
+                neginf=0.0,
+            ).astype(np.float32)
+            reg_pat = fit_lightgbm_l1(
+                pat_design[h_train_idx],
+                target[h_train_idx],
+                X_val=pat_design[h_val_idx] if h_val_idx.size >= 20 else None,
+                y_val=target[h_val_idx] if h_val_idx.size >= 20 else None,
+                num_leaves=9,
+                max_depth=4,
+                min_child_samples=60,
+                colsample_bytree=0.75,
+                reg_lambda=15.0,
+                reg_alpha=1.0,
+                learning_rate=0.025,
+                n_estimators=400,
+                seed=seed,
+                n_jobs=n_jobs,
+            )
+        else:
+            extra_pat = np.hstack([intrabar, pattern_matrix])
+            pat_design = _design_for_horizon(
+                dataset,
+                dataset.quote_feature_names,
+                labels.crosses_overnight,
+                extra=extra_pat,
+            )
+            reg_pat = fit_lightgbm(
+                pat_design[h_train_idx],
+                target[h_train_idx],
+                seed=seed,
+                n_jobs=n_jobs,
+                X_val=pat_design[h_val_idx] if h_val_idx.size >= 20 else None,
+                y_val=target[h_val_idx] if h_val_idx.size >= 20 else None,
+            )
         val_pat_pred = np.asarray(reg_pat.predict(pat_design[h_val_idx]), dtype=np.float64)
         pat_head, val_pat_prob = _fit_transition_head_and_calibrator(
             pat_design[h_train_idx],
@@ -673,10 +730,11 @@ def train_shadow_bundle(
             if np.count_nonzero(~val_over_mask) >= 20
             else np.ones(h_val_idx.size, dtype=bool)
         )
+        min_sum = 0.0 if use_stationary_v2 else 0.25
         intra_sub = _solve_shrunk_mae_weights(
             val_reg_matrix[intra_mask, :2],
             val_target[intra_mask],
-            min_weight_sum=0.25,
+            min_weight_sum=min_sum,
         )
         intra_w = np.array(
             [float(intra_sub[0]), float(intra_sub[1]), 0.0, 0.0], dtype=np.float64
@@ -689,7 +747,7 @@ def train_shadow_bundle(
             _solve_shrunk_mae_weights(
                 val_reg_matrix[val_over_mask],
                 val_target[val_over_mask],
-                min_weight_sum=0.25,
+                min_weight_sum=min_sum,
                 max_weights=over_upper,
             )
             if np.count_nonzero(val_over_mask) >= 15
@@ -762,6 +820,8 @@ def train_shadow_bundle(
         "bundle_id": bundle_id,
         "created_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "horizons": list(horizon_names),
+        "use_stationary_v2": bool(use_stationary_v2),
+        "stationary_feature_names": list(stat_names),
         "quote_feature_names": list(dataset.quote_feature_names),
         "intrabar_feature_names": list(dataset.intrabar_feature_names),
         "ttm": {
@@ -802,6 +862,8 @@ def train_shadow_bundle(
         "dual_memory_horizons": [h for h in horizon_names if h in dual_h_set],
         "dual_memory_half_life_days": float(dual_memory_half_life_days),
         "dual_memory_fast_half_life_hours": float(dual_memory_fast_half_life_hours),
+        "use_stationary_v2": bool(use_stationary_v2),
+        "stationary_feature_names": list(stat_names),
     }
     return bundle, ttm_state_dict, meta
 
@@ -948,6 +1010,14 @@ def predict_shadow_bars(
     abshodehs = dataset.channel_price_toman[bars].astype(np.float64)
     bubble_scale = float(ttm_cfg["bubble_scale"])
     bubble_mean = float(ttm_cfg["bubble_mean"])
+    use_stat_v2 = bool(bundle.get("use_stationary_v2", False))
+    stat_mat: np.ndarray | None = None
+    if use_stat_v2:
+        from core.market_intelligence.bubble_ta_finetune_v2 import (
+            compute_stationary_bubble_features,
+        )
+
+        _, stat_mat = compute_stationary_bubble_features(dataset)
 
     records: list[dict[str, Any]] = []
     for horizon in horizons:
@@ -962,18 +1032,31 @@ def predict_shadow_bars(
             dtype=bool,
         )
         # Evaluate quote + pattern design on queried bars cleanly.
-        quote_all = _design_for_horizon(
-            dataset, quote_names, np.zeros(dataset.n_bars, dtype=bool)
-        )
-        quote_q = np.array(quote_all[bars], dtype=np.float32, copy=True)
-        quote_q[:, -1] = crosses_ov.astype(np.float32)
+        if use_stat_v2 and stat_mat is not None:
+            stat_q = stat_mat[bars]
+            ov_f = crosses_ov[:, None].astype(np.float32)
+            quote_q = np.nan_to_num(
+                np.hstack([stat_q, ov_f]), nan=0.0, posinf=0.0, neginf=0.0
+            ).astype(np.float32)
+            pat_q = np.nan_to_num(
+                np.hstack([stat_q, ov_f, intrabar[bars], pat_matrices[horizon][bars]]),
+                nan=0.0,
+                posinf=0.0,
+                neginf=0.0,
+            ).astype(np.float32)
+        else:
+            quote_all = _design_for_horizon(
+                dataset, quote_names, np.zeros(dataset.n_bars, dtype=bool)
+            )
+            quote_q = np.array(quote_all[bars], dtype=np.float32, copy=True)
+            quote_q[:, -1] = crosses_ov.astype(np.float32)
 
-        extra_pat_all = np.hstack([intrabar, pat_matrices[horizon]])
-        pat_all = _design_for_horizon(
-            dataset, quote_names, np.zeros(dataset.n_bars, dtype=bool), extra=extra_pat_all
-        )
-        pat_q = np.array(pat_all[bars], dtype=np.float32, copy=True)
-        pat_q[:, len(quote_names)] = crosses_ov.astype(np.float32)
+            extra_pat_all = np.hstack([intrabar, pat_matrices[horizon]])
+            pat_all = _design_for_horizon(
+                dataset, quote_names, np.zeros(dataset.n_bars, dtype=bool), extra=extra_pat_all
+            )
+            pat_q = np.array(pat_all[bars], dtype=np.float32, copy=True)
+            pat_q[:, len(quote_names)] = crosses_ov.astype(np.float32)
 
         past_pred, past_prob = _apply_past_state_table(
             art["past_state"], start_zones, crosses_ov

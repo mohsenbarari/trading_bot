@@ -300,10 +300,15 @@ class ShadowModeTests(unittest.TestCase):
         self.assertTrue(bundle["horizon_models"]["60m"]["dual_memory_enabled"])
         self.assertFalse(bundle["horizon_models"]["240m"]["dual_memory_enabled"])
         self.assertEqual(meta["dual_memory_horizons"], ["30m", "60m"])
+        base_cols = (
+            len(bundle["stationary_feature_names"])
+            if bundle.get("use_stationary_v2")
+            else len(bundle["quote_feature_names"])
+        )
         self.assertEqual(bundle["horizon_models"]["30m"]["reg_patterns"].n_features_in_,
-                         len(bundle["quote_feature_names"]) + 1 + len(bundle["intrabar_feature_names"]) + 14)
+                         base_cols + 1 + len(bundle["intrabar_feature_names"]) + 14)
         self.assertEqual(bundle["horizon_models"]["240m"]["reg_patterns"].n_features_in_,
-                         len(bundle["quote_feature_names"]) + 1 + len(bundle["intrabar_feature_names"]) + 7)
+                         base_cols + 1 + len(bundle["intrabar_feature_names"]) + 7)
 
         t_probe = int(self.dataset.n_bars - 25)
         base_rows = shadow.predict_shadow_bars(

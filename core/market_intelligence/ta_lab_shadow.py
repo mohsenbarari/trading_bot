@@ -310,12 +310,14 @@ def _fit_quantile_models(
     *,
     seed: int,
     n_jobs: int,
+    sample_weight: np.ndarray | None = None,
 ) -> tuple[list[Any], np.ndarray, np.ndarray, np.ndarray] | None:
-    """Fit the three LightGBM quantile heads and predict on the full validation."""
+    """Fit the three regularized LightGBM quantile heads and predict on validation."""
 
     if ytr.size < 40 or Xtr.shape[1] < 4:
         return None
     try:
+        import warnings
         import lightgbm as lgb
 
         models: list[Any] = []
@@ -332,7 +334,7 @@ def _fit_quantile_models(
                 subsample=0.8,
                 subsample_freq=1,
                 colsample_bytree=0.7,
-                reg_lambda=10.0,
+                reg_lambda=15.0,
                 reg_alpha=1.0,
                 random_state=seed,
                 n_jobs=n_jobs,
@@ -340,15 +342,15 @@ def _fit_quantile_models(
                 deterministic=True,
                 force_col_wise=True,
             )
+            fit_kw: dict[str, Any] = {}
+            if sample_weight is not None:
+                fit_kw["sample_weight"] = np.asarray(sample_weight, dtype=np.float64)
             if yval.size >= 10:
-                model.fit(
-                    Xtr,
-                    ytr,
-                    eval_set=[(Xval, yval)],
-                    callbacks=[lgb.early_stopping(30, verbose=False)],
-                )
-            else:
-                model.fit(Xtr, ytr)
+                fit_kw["eval_set"] = [(Xval, yval)]
+                fit_kw["callbacks"] = [lgb.early_stopping(30, verbose=False)]
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", category=UserWarning)
+                model.fit(Xtr, ytr, **fit_kw)
             models.append(model)
             val_predictions.append(
                 np.asarray(model.predict(Xval_full), dtype=np.float64)
@@ -433,8 +435,11 @@ def _train_entry(
         rule_X = _rule_matrix(matrix, names, train_idx)
         if rule_X is not None:
             try:
-                ridge = RidgeCV(alphas=(0.1, 1.0, 10.0, 100.0))
-                ridge.fit(rule_X[train_idx][train_mask], ytr)
+                y_center = float(np.median(ytr))
+                ridge = RidgeCV(
+                    alphas=(1.0, 10.0, 100.0, 500.0), fit_intercept=False
+                )
+                ridge.fit(rule_X[train_idx][train_mask], ytr - y_center)
                 rule_p50_val = np.asarray(
                     ridge.predict(rule_X[val_idx]), dtype=np.float64
                 )
@@ -450,8 +455,15 @@ def _train_entry(
 
 
     # --------------------------------------------------------------- LightGBM
+    tr_epochs = bars.bar_epoch[train_idx][train_mask]
+    sw_tr: np.ndarray | None = None
+    if tr_epochs.size > 0:
+        age_days = np.maximum(
+            0.0, (float(tr_epochs[-1]) - tr_epochs) / 86400.0
+        )
+        sw_tr = np.power(0.5, age_days / 30.0)
     fitted = _fit_quantile_models(
-        Xtr, ytr, Xval, yval, Xval_full, seed=seed, n_jobs=n_jobs
+        Xtr, ytr, Xval, yval, Xval_full, seed=seed, n_jobs=n_jobs, sample_weight=sw_tr
     )
 
     candidate_names = ["rule"]
@@ -613,6 +625,7 @@ def train_ta_shadow_bundle(
                 continue
             entries[key] = entry
 
+    joint_v2_meta_weights = _fit_joint_v2_meta_weights(entries, bars_by_tf, base_cache)
     bundle: dict[str, Any] = {
         "bundle_id": bundle_id,
         "created_at_utc": _utc_now_iso(),
@@ -624,6 +637,7 @@ def train_ta_shadow_bundle(
         "specs": [list(spec) for spec in SHADOW_SPECS],
         "skipped": skipped,
         "entries": entries,
+        "joint_v2_meta_weights": joint_v2_meta_weights,
     }
     if save:
         out_path.mkdir(parents=True, exist_ok=True)
@@ -639,6 +653,7 @@ def train_ta_shadow_bundle(
             "assets": list(SHADOW_ASSETS),
             "specs": [list(spec) for spec in SHADOW_SPECS],
             "skipped": skipped,
+            "joint_v2_meta_weights": joint_v2_meta_weights,
             "entries": {
                 key: {
                     "asset": entry["asset"],
@@ -657,6 +672,130 @@ def train_ta_shadow_bundle(
         }
         _atomic_write_json(out_path / "ta_shadow_bundle_meta.json", meta, mode=0o644)
     return bundle
+
+
+_DEFAULT_BUBBLE_PASS_WEIGHTS: dict[str, tuple[float, float]] = {
+    "60m": (0.20, 0.0),
+    "240m": (0.35, 0.0),
+}
+
+
+def _fit_joint_v2_meta_weights(
+    entries: dict[str, Any],
+    bars_by_tf: dict[str, dict[str, AssetBars]],
+    base_cache: dict[tuple[str, str], dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Fit L1-shrunk non-negative Joint V2 meta weights strictly on held-out val."""
+
+    from core.market_intelligence.bubble_ta_finetune_v2 import (
+        _solve_l1_meta_weights,
+        compute_causal_clock_prior,
+    )
+
+    out: dict[str, dict[str, Any]] = {}
+    for horizon, (ta_tf, ta_h) in JOINT_HORIZON_PAIRS.items():
+        abs_entry = entries.get(f"ABSHODEH_PAPER_TOMORROW|{ta_tf}|H{ta_h}")
+        her_entry = entries.get(f"HERAT_PAPER_TOMORROW|{ta_tf}|H{ta_h}")
+        xau_entry = entries.get(f"XAUUSD|{ta_tf}|H{ta_h}")
+        abs_bars = bars_by_tf.get(ta_tf, {}).get("ABSHODEH_PAPER_TOMORROW")
+        her_bars = bars_by_tf.get(ta_tf, {}).get("HERAT_PAPER_TOMORROW")
+        xau_bars = bars_by_tf.get(ta_tf, {}).get("XAUUSD")
+        her_base = base_cache.get(("HERAT_PAPER_TOMORROW", ta_tf))
+        xau_base = base_cache.get(("XAUUSD", ta_tf))
+        if (
+            abs_entry is None
+            or her_entry is None
+            or abs_bars is None
+            or her_bars is None
+            or her_base is None
+            or abs_bars.n_bars == 0
+            or her_bars.n_bars == 0
+        ):
+            continue
+
+        tf_sec = int(TIMEFRAME_SECONDS[ta_tf])
+        max_stale = 7200 if ta_tf == "15m" else 14400
+        v_lo, v_hi = abs_entry["val_idx"]
+        v_idx = np.arange(int(v_lo), int(v_hi) + 1, dtype=np.int64)
+        n_abs = int(abs_bars.n_bars)
+        close_ep_abs = np.asarray(abs_bars.bar_epoch, dtype=np.int64) + tf_sec
+        y_abs = forward_return_bps(abs_bars.close, ta_h)
+        idx_ar = np.arange(n_abs, dtype=np.int64)
+        mat_ep_abs = np.where(
+            idx_ar + int(ta_h) < n_abs,
+            abs_bars.bar_epoch[np.minimum(idx_ar + int(ta_h), n_abs - 1)] + tf_sec,
+            -1,
+        )
+        clk45 = compute_causal_clock_prior(
+            close_ep_abs, y_abs, mat_ep_abs, half_life_days=45.0, prior_weight=12.0
+        )
+
+        h_names, h_mat, _ = with_horizon_analogs(her_base, her_bars, ta_h)
+        h_preds, _, _ = predict_from_frozen_entry(
+            her_entry,
+            h_names,
+            h_mat,
+            her_base["regime_matrix"],
+            np.arange(her_bars.n_bars, dtype=np.int64),
+        )
+        close_ep_her = np.asarray(her_bars.bar_epoch, dtype=np.int64) + tf_sec
+        pos_h = np.searchsorted(close_ep_her, close_ep_abs[v_idx], side="right") - 1
+        safe_h = np.where(pos_h >= 0, pos_h, 0)
+        fresh_h = (pos_h >= 0) & ((close_ep_abs[v_idx] - close_ep_her[safe_h]) <= max_stale)
+        her_rule_v = np.where(fresh_h, h_preds[TA_RULE][1][safe_h], 0.0)
+        her_lgb_v = np.where(
+            fresh_h, h_preds.get(LGBM_QUANTILE, h_preds[REGIME_ENSEMBLE])[1][safe_h], 0.0
+        )
+
+        xau_lgb_v = np.zeros(v_idx.size, dtype=np.float64)
+        if xau_entry is not None and xau_bars is not None and xau_base is not None and xau_bars.n_bars > 0:
+            x_names, x_mat, _ = with_horizon_analogs(xau_base, xau_bars, ta_h)
+            x_preds, _, _ = predict_from_frozen_entry(
+                xau_entry,
+                x_names,
+                x_mat,
+                xau_base["regime_matrix"],
+                np.arange(xau_bars.n_bars, dtype=np.int64),
+            )
+            close_ep_xau = np.asarray(xau_bars.bar_epoch, dtype=np.int64) + tf_sec
+            pos_x = np.searchsorted(close_ep_xau, close_ep_abs[v_idx], side="right") - 1
+            safe_x = np.where(pos_x >= 0, pos_x, 0)
+            fresh_x = (pos_x >= 0) & (
+                (close_ep_abs[v_idx] - close_ep_xau[safe_x]) <= max_stale
+            )
+            xau_lgb_v = np.where(
+                fresh_x, x_preds.get(LGBM_QUANTILE, x_preds[REGIME_ENSEMBLE])[1][safe_x], 0.0
+            )
+
+        y_val = y_abs[v_idx]
+        ok_val = np.isfinite(y_val)
+        X_meta = np.column_stack([her_rule_v, her_lgb_v, xau_lgb_v, clk45[v_idx]])
+        ov_val = np.asarray(
+            [
+                advance_trading_time(int(ep), JOINT_HORIZON_MINUTES[horizon])[1]
+                for ep in close_ep_abs[v_idx].tolist()
+            ],
+            dtype=bool,
+        )
+        m_in = ok_val & ~ov_val
+        m_ov = ok_val & ov_val
+        w4_in = (
+            _solve_l1_meta_weights(X_meta[m_in], y_val[m_in], l2=1.0)
+            if np.count_nonzero(m_in) >= 20
+            else np.zeros(4, dtype=np.float64)
+        )
+        w4_ov = (
+            _solve_l1_meta_weights(X_meta[m_ov], y_val[m_ov], l2=1.0)
+            if np.count_nonzero(m_ov) >= 15
+            else w4_in.copy()
+        )
+        w_bub_in, w_bub_ov = _DEFAULT_BUBBLE_PASS_WEIGHTS.get(horizon, (0.25, 0.0))
+        out[horizon] = {
+            "feature_names": ["bubble_v2", "herat_rule_zi", "herat_lgb", "xau_lgb", "clock45"],
+            "intraday": [round(float(w_bub_in), 4)] + [round(float(v), 4) for v in w4_in],
+            "overnight": [round(float(w_bub_ov), 4)] + [round(float(v), 4) for v in w4_ov],
+        }
+    return out
 
 
 def load_ta_shadow_bundle(out_dir: Path | str = DEFAULT_TA_SHADOW_DIR) -> dict[str, Any]:
@@ -795,46 +934,69 @@ def compute_complementary_joint_forecast(
     xau_ens_bps: float = 0.0,
     herat_regime_name: str = "RANGE_COMPRESSED",
     recent_break: bool = False,
+    herat_lgbm_bps: float | None = None,
+    xau_lgbm_bps: float = 0.0,
+    clock_prior_bps: float = 0.0,
+    joint_v2_weights: dict[str, Sequence[float]] | None = None,
 ) -> dict[str, Any]:
-    """Combine the Bubble Shadow forecast with the Herat dollars' TA signal."""
+    """Combine the Bubble Shadow forecast with the Herat/XAU TA & clock signals."""
 
     high_vol = (herat_regime_name == "HIGH_VOL_BEAR") or bool(recent_break)
     b_scale_intraday = 0.5 if high_vol else 1.0
 
-    if horizon == "60m":
-        if not crosses_overnight:
-            ta_fx_bps = 0.5 * float(herat_rule_bps)
-            b_delta_bps = b_scale_intraday * float(bubble_pred_change_bps)
-            tag = "60m_intraday_half_herat_rule_plus_gated_bubble"
-        else:
-            ta_fx_bps = 0.5 * float(herat_ens_bps)
-            b_delta_bps = 0.5 * float(bubble_pred_change_bps)
-            tag = "60m_overnight_half_herat_ens_plus_half_bubble"
-    elif horizon == "240m":
-        if not crosses_overnight:
-            ta_fx_bps = 1.0 * float(herat_rule_bps)
-            b_delta_bps = b_scale_intraday * float(bubble_pred_change_bps)
-            tag = "240m_intraday_herat_rule_plus_gated_bubble"
-        else:
-            ta_fx_bps = 0.25 * float(herat_ens_bps)
-            b_delta_bps = 0.25 * float(bubble_pred_change_bps)
-            tag = "240m_overnight_shrunk_025"
-    else:  # pragma: no cover - defensive generic fallback
-        ta_fx_bps = 0.5 * float(herat_ens_bps)
-        b_delta_bps = b_scale_intraday * float(bubble_pred_change_bps)
-        tag = "generic_half_herat_ens_plus_gated_bubble"
-
     bubble_only_pred = float(origin_parity_toman) * (
         1.0 + (float(start_bubble_bps) + float(bubble_pred_change_bps)) / 10000.0
     )
-    joint_pred = (
-        float(origin_parity_toman)
-        * math.exp(ta_fx_bps / 10000.0)
-        * (1.0 + (float(start_bubble_bps) + b_delta_bps) / 10000.0)
-    )
-    joint_ret_bps = 10000.0 * math.log(
-        max(joint_pred, 1.0) / max(float(origin_abshodeh_toman), 1.0)
-    )
+
+    if joint_v2_weights is not None:
+        w = (
+            joint_v2_weights["overnight"]
+            if crosses_overnight
+            else joint_v2_weights["intraday"]
+        )
+        her_lgb = float(herat_ens_bps if herat_lgbm_bps is None else herat_lgbm_bps)
+        b_delta_bps = float(w[0]) * float(bubble_pred_change_bps)
+        ta_fx_bps = (
+            float(w[1]) * float(herat_rule_bps)
+            + float(w[2]) * her_lgb
+            + float(w[3]) * float(xau_lgbm_bps)
+            + float(w[4]) * float(clock_prior_bps)
+        )
+        joint_ret_bps = b_delta_bps + ta_fx_bps
+        joint_pred = float(origin_abshodeh_toman) * math.exp(joint_ret_bps / 10000.0)
+        tag = f"{horizon}_{'overnight' if crosses_overnight else 'intraday'}_joint_v2_meta"
+    else:
+        if horizon == "60m":
+            if not crosses_overnight:
+                ta_fx_bps = 0.5 * float(herat_rule_bps)
+                b_delta_bps = b_scale_intraday * float(bubble_pred_change_bps)
+                tag = "60m_intraday_half_herat_rule_plus_gated_bubble"
+            else:
+                ta_fx_bps = 0.5 * float(herat_ens_bps)
+                b_delta_bps = 0.5 * float(bubble_pred_change_bps)
+                tag = "60m_overnight_half_herat_ens_plus_half_bubble"
+        elif horizon == "240m":
+            if not crosses_overnight:
+                ta_fx_bps = 1.0 * float(herat_rule_bps)
+                b_delta_bps = b_scale_intraday * float(bubble_pred_change_bps)
+                tag = "240m_intraday_herat_rule_plus_gated_bubble"
+            else:
+                ta_fx_bps = 0.25 * float(herat_ens_bps)
+                b_delta_bps = 0.25 * float(bubble_pred_change_bps)
+                tag = "240m_overnight_shrunk_025"
+        else:  # pragma: no cover - defensive generic fallback
+            ta_fx_bps = 0.5 * float(herat_ens_bps)
+            b_delta_bps = b_scale_intraday * float(bubble_pred_change_bps)
+            tag = "generic_half_herat_ens_plus_gated_bubble"
+
+        joint_pred = (
+            float(origin_parity_toman)
+            * math.exp(ta_fx_bps / 10000.0)
+            * (1.0 + (float(start_bubble_bps) + b_delta_bps) / 10000.0)
+        )
+        joint_ret_bps = 10000.0 * math.log(
+            max(joint_pred, 1.0) / max(float(origin_abshodeh_toman), 1.0)
+        )
 
     herat_sig = float(herat_rule_bps) if not crosses_overnight else float(herat_ens_bps)
     bubble_sig = float(bubble_pred_change_bps)
@@ -1240,6 +1402,42 @@ def _load_bubble_ledger_data(
     }
 
 
+def _abshodeh_clock_candidates(
+    bars: AssetBars | None,
+    ta_tf: str,
+    ta_h: int,
+    *,
+    min_close_epoch: int,
+) -> list[dict[str, Any]]:
+    """Build strictly causal 45d Tehran clock-hour priors aligned to OHLCV closes."""
+
+    if bars is None or bars.n_bars == 0:
+        return []
+    from core.market_intelligence.bubble_ta_finetune_v2 import (
+        compute_causal_clock_prior,
+    )
+
+    tf_sec = int(TIMEFRAME_SECONDS[ta_tf])
+    n_abs = int(bars.n_bars)
+    close_ep = np.asarray(bars.bar_epoch, dtype=np.int64) + tf_sec
+    y_abs = forward_return_bps(bars.close, ta_h)
+    idx_ar = np.arange(n_abs, dtype=np.int64)
+    mat_ep = np.where(
+        idx_ar + int(ta_h) < n_abs,
+        bars.bar_epoch[np.minimum(idx_ar + int(ta_h), n_abs - 1)] + tf_sec,
+        -1,
+    )
+    clk45 = compute_causal_clock_prior(
+        close_ep, y_abs, mat_ep, half_life_days=45.0, prior_weight=12.0
+    )
+    out: list[dict[str, Any]] = []
+    for i in range(n_abs):
+        ep = int(close_ep[i])
+        if ep >= int(min_close_epoch):
+            out.append({"bar_close_epoch": ep, "clock_prior_bps": float(clk45[i])})
+    return out
+
+
 def _find_ta_signal(
     candidates: Sequence[dict[str, Any]],
     origin_epoch: int,
@@ -1512,6 +1710,7 @@ def run_ta_shadow_tick(
     base_cache: dict[tuple[str, str], dict[str, Any]] = {}
     tf_forecasts: dict[str, dict[str, Any]] = {}
     ta_signal_candidates: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    xau_signal_candidates: dict[tuple[str, int], list[dict[str, Any]]] = {}
     inserted_ta_rows = 0
     try:
         for timeframe, horizon in SHADOW_SPECS:
@@ -1582,8 +1781,13 @@ def run_ta_shadow_tick(
                         )
                     )
                 inserted_ta_rows += _insert_ta_rows(conn, rows)
-                if asset == "HERAT_PAPER_TOMORROW":
-                    bucket = ta_signal_candidates.setdefault((timeframe, int(horizon)), [])
+                if asset in ("HERAT_PAPER_TOMORROW", "XAUUSD"):
+                    target_cands = (
+                        ta_signal_candidates
+                        if asset == "HERAT_PAPER_TOMORROW"
+                        else xau_signal_candidates
+                    )
+                    bucket = target_cands.setdefault((timeframe, int(horizon)), [])
                     for position, idx_raw in enumerate(eval_idx):
                         idx = int(idx_raw)
                         bucket.append(
@@ -1591,6 +1795,7 @@ def run_ta_shadow_tick(
                                 "bar_epoch": int(bars.bar_epoch[idx]),
                                 "bar_close_epoch": int(bars.bar_epoch[idx]) + tf_sec,
                                 "rule_p50_bps": float(rule_p50[position]),
+                                "lgbm_p50_bps": float(lgbm_p50[position]),
                                 "ens_p50_bps": float(ens_p50[position]),
                                 "regime_name": REGIME_NAMES[int(regimes[position])],
                                 "recent_break": bool(
@@ -1632,6 +1837,17 @@ def run_ta_shadow_tick(
             bubble = _load_bubble_ledger_data(
                 bubble_path, lookback_hours=lookback_hours
             )
+            clock_candidates: dict[tuple[str, int], list[dict[str, Any]]] = {}
+            for ta_tf, ta_h in JOINT_HORIZON_PAIRS.values():
+                max_stale = 7200 if ta_tf == "15m" else 14400
+                min_ep = latest_by_tf.get(ta_tf, 0) - int(lookback_hours) * 3600 - max_stale
+                clock_candidates[(ta_tf, int(ta_h))] = _abshodeh_clock_candidates(
+                    bars_by_tf.get(ta_tf, {}).get("ABSHODEH_PAPER_TOMORROW"),
+                    ta_tf,
+                    int(ta_h),
+                    min_close_epoch=min_ep,
+                )
+            v2_weights_map = bundle.get("joint_v2_meta_weights") or {}
             joint_rows: list[tuple[Any, ...]] = []
             for row in bubble["rows"]:
                 origin = int(row[0])
@@ -1648,6 +1864,16 @@ def run_ta_shadow_tick(
                 )
                 if signal is None:
                     continue
+                xau_sig = _find_ta_signal(
+                    xau_signal_candidates.get((ta_tf, int(ta_h)), []),
+                    origin,
+                    max_stale=max_stale,
+                )
+                clk_sig = _find_ta_signal(
+                    clock_candidates.get((ta_tf, int(ta_h)), []),
+                    origin,
+                    max_stale=max_stale,
+                )
                 forecast = compute_complementary_joint_forecast(
                     horizon=horizon,
                     origin_abshodeh_toman=float(row[6]),
@@ -1657,8 +1883,14 @@ def run_ta_shadow_tick(
                     crosses_overnight=bool(row[3]),
                     herat_rule_bps=float(signal["rule_p50_bps"]),
                     herat_ens_bps=float(signal["ens_p50_bps"]),
+                    xau_rule_bps=float(xau_sig["rule_p50_bps"]) if xau_sig else 0.0,
+                    xau_ens_bps=float(xau_sig["ens_p50_bps"]) if xau_sig else 0.0,
                     herat_regime_name=str(signal["regime_name"]),
                     recent_break=bool(signal["recent_break"]),
+                    herat_lgbm_bps=float(signal["lgbm_p50_bps"]),
+                    xau_lgbm_bps=float(xau_sig["lgbm_p50_bps"]) if xau_sig else 0.0,
+                    clock_prior_bps=float(clk_sig["clock_prior_bps"]) if clk_sig else 0.0,
+                    joint_v2_weights=v2_weights_map.get(horizon),
                 )
                 minutes = JOINT_HORIZON_MINUTES[horizon]
                 joint_row = (
@@ -2011,12 +2243,22 @@ def run_joint_10d_cutoff_replay(
         }
 
     ta_candidates: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    xau_candidates: dict[tuple[str, int], list[dict[str, Any]]] = {}
     ta_abs_candidates: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    clock_candidates: dict[tuple[str, int], list[dict[str, Any]]] = {}
     base_cache: dict[tuple[str, str], dict[str, Any]] = {}
     for _horizon_key, (ta_tf, ta_h) in JOINT_HORIZON_PAIRS.items():
         tf_sec = int(TIMEFRAME_SECONDS[ta_tf])
+        max_stale = 7200 if ta_tf == "15m" else 14400
+        clock_candidates[(ta_tf, int(ta_h))] = _abshodeh_clock_candidates(
+            bars_by_tf.get(ta_tf, {}).get("ABSHODEH_PAPER_TOMORROW"),
+            ta_tf,
+            int(ta_h),
+            min_close_epoch=int(cutoff_epoch) - max_stale,
+        )
         for asset_name, target_map in (
             ("HERAT_PAPER_TOMORROW", ta_candidates),
+            ("XAUUSD", xau_candidates),
             ("ABSHODEH_PAPER_TOMORROW", ta_abs_candidates),
         ):
             entry = bundle["entries"].get(f"{asset_name}|{ta_tf}|H{ta_h}")
@@ -2041,6 +2283,7 @@ def run_joint_10d_cutoff_replay(
                 entry, names, matrix, base["regime_matrix"], eval_idx
             )
             rule_p50 = predictions[TA_RULE][1]
+            lgbm_p50 = predictions.get(LGBM_QUANTILE, predictions[REGIME_ENSEMBLE])[1]
             ens_p50 = predictions[REGIME_ENSEMBLE][1]
             bucket = target_map.setdefault((ta_tf, int(ta_h)), [])
             for position, idx_raw in enumerate(eval_idx):
@@ -2050,12 +2293,14 @@ def run_joint_10d_cutoff_replay(
                         "bar_epoch": int(bars.bar_epoch[idx]),
                         "bar_close_epoch": int(bars.bar_epoch[idx]) + tf_sec,
                         "rule_p50_bps": float(rule_p50[position]),
+                        "lgbm_p50_bps": float(lgbm_p50[position]),
                         "ens_p50_bps": float(ens_p50[position]),
                         "regime_name": REGIME_NAMES[int(regimes[position])],
                         "recent_break": bool(float(base["break_features"][idx, 1]) > 0.0),
                     }
                 )
 
+    v2_weights_map = bundle.get("joint_v2_meta_weights") or {}
     records: list[dict[str, Any]] = []
     for row in replay_rows:
         horizon = str(row["horizon"])
@@ -2068,6 +2313,16 @@ def run_joint_10d_cutoff_replay(
         )
         if signal is None:
             continue
+        xau_sig = _find_ta_signal(
+            xau_candidates.get((ta_tf, int(ta_h)), []),
+            int(row["origin_epoch"]),
+            max_stale=max_stale,
+        )
+        clk_sig = _find_ta_signal(
+            clock_candidates.get((ta_tf, int(ta_h)), []),
+            int(row["origin_epoch"]),
+            max_stale=max_stale,
+        )
         abs_sig = _find_ta_signal(
             ta_abs_candidates.get((ta_tf, int(ta_h)), []),
             int(row["origin_epoch"]),
@@ -2082,8 +2337,14 @@ def run_joint_10d_cutoff_replay(
             crosses_overnight=bool(row["crosses_overnight"]),
             herat_rule_bps=float(signal["rule_p50_bps"]),
             herat_ens_bps=float(signal["ens_p50_bps"]),
+            xau_rule_bps=float(xau_sig["rule_p50_bps"]) if xau_sig else 0.0,
+            xau_ens_bps=float(xau_sig["ens_p50_bps"]) if xau_sig else 0.0,
             herat_regime_name=str(signal["regime_name"]),
             recent_break=bool(signal["recent_break"]),
+            herat_lgbm_bps=float(signal["lgbm_p50_bps"]),
+            xau_lgbm_bps=float(xau_sig["lgbm_p50_bps"]) if xau_sig else 0.0,
+            clock_prior_bps=float(clk_sig["clock_prior_bps"]) if clk_sig else 0.0,
+            joint_v2_weights=v2_weights_map.get(horizon),
         )
         origin_absh = float(row["abshodeh_price_toman"])
         abs_ta_pred = (

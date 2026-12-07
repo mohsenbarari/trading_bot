@@ -395,6 +395,35 @@ class TALabShadowTests(unittest.TestCase):
             self.assertTrue(np.allclose(probs_a.sum(axis=1), 1.0, atol=1e-9))
             self.assertIn("metrics", meta["entries"][key])
             self.assertIn(shadow.REGIME_ENSEMBLE, meta["entries"][key]["metrics"])
+            self.assertIn("joint_v2_meta_weights", meta)
+            self.assertIn("60m", meta["joint_v2_meta_weights"])
+            self.assertIn("240m", meta["joint_v2_meta_weights"])
+            self.assertEqual(len(meta["joint_v2_meta_weights"]["60m"]["intraday"]), 5)
+
+            v2_fc = shadow.compute_complementary_joint_forecast(
+                horizon="60m",
+                origin_abshodeh_toman=1.0e8,
+                origin_parity_toman=1.02e8,
+                start_bubble_bps=-200.0,
+                bubble_pred_change_bps=10.0,
+                crosses_overnight=False,
+                herat_rule_bps=12.0,
+                herat_ens_bps=8.0,
+                herat_lgbm_bps=6.0,
+                xau_lgbm_bps=4.0,
+                clock_prior_bps=5.0,
+                joint_v2_weights={
+                    "intraday": [0.2, 0.3, 0.1, 0.05, 0.2],
+                    "overnight": [0.0, 0.0, 0.2, 0.0, 0.8],
+                },
+            )
+            self.assertEqual(v2_fc["combination_tag"], "60m_intraday_joint_v2_meta")
+            self.assertAlmostEqual(v2_fc["gated_bubble_delta_bps"], 2.0)
+            self.assertAlmostEqual(v2_fc["ta_fx_bps"], 0.3 * 12.0 + 0.1 * 6.0 + 0.05 * 4.0 + 0.2 * 5.0)
+            self.assertAlmostEqual(
+                v2_fc["joint_pred_toman"],
+                1.0e8 * math.exp((2.0 + v2_fc["ta_fx_bps"]) / 10000.0),
+            )
 
 
     def test_complementary_joint_logic_alignment_conflict_and_high_vol(self) -> None:
