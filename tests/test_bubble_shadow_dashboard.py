@@ -177,6 +177,8 @@ class BubbleShadowDashboardReaderTests(unittest.TestCase):
             )
             self.assertFalse(doc["available"])
             self.assertEqual(doc["points"], [])
+            self.assertEqual(doc["multi_model_series"], {})
+            self.assertEqual(doc["multi_model_summary"], {})
             self.assertEqual(doc["horizon"], "30m")
             self.assertEqual(doc["hours"], 48)
             self.assertEqual(load_bubble_shadow_tab_pills(missing), {})
@@ -264,6 +266,27 @@ class BubbleShadowDashboardReaderTests(unittest.TestCase):
                 now_epoch=now_ep,
             )
             self.assertTrue(all(pt["joint"] is None for pt in doc_off["points"]))
+            self.assertIn("regime_ensemble_v2", doc_cmp["multi_model_series"])
+            self.assertIn("offer_seq_hybrid", doc_cmp["multi_model_series"])
+            self.assertEqual(len(doc_cmp["multi_model_series"]["regime_ensemble_v2"]), 3)
+            self.assertEqual(len(doc_cmp["multi_model_series"]["offer_seq_hybrid"]), 1)
+            expected_off_bub = int(round(110_000_000 * math.expm1(-155.0 / 10_000.0)))
+            self.assertEqual(
+                doc_cmp["multi_model_series"]["offer_seq_hybrid"][0]["pred_bubble_toman"],
+                expected_off_bub,
+            )
+            self.assertEqual(
+                doc_cmp["multi_model_summary"]["regime_ensemble_v2"]["mae_toman"],
+                324_599,
+            )
+            self.assertEqual(
+                doc_cmp["multi_model_summary"]["offer_seq_hybrid"]["total_points"],
+                1,
+            )
+            self.assertEqual(
+                doc_cmp["multi_model_summary"]["offer_seq_hybrid"]["latest_pred_bubble_toman"],
+                expected_off_bub,
+            )
 
             pills = load_bubble_shadow_tab_pills(db_path, now_epoch=now_ep)
             self.assertTrue(pills["available"])
@@ -822,6 +845,12 @@ class ComplementaryTABlockTests(unittest.TestCase):
             self.assertEqual(len(doc_60["points"]), 1)
             self.assertIsNotNone(doc_60["points"][0]["joint"])
             self.assertEqual(doc_60["points"][0]["joint"]["joint_pred_toman"], 108_460_000)
+            self.assertIn("joint_ta", doc_60["multi_model_summary"])
+            self.assertEqual(doc_60["multi_model_summary"]["joint_ta"]["total_points"], 2)
+            self.assertEqual(
+                doc_60["multi_model_summary"]["joint_ta"]["latest_pred_abshodeh_toman"],
+                108_460_000,
+            )
 
             empty = build_bubble_shadow_timeline_document(
                 {"horizon": ["30m"], "hours": ["48"]},
@@ -888,6 +917,14 @@ class ComplementaryTAServerTests(_ChartsDashboardCase):
             bubble_shadow_data_path="/estimate/bubble-shadow/data.json",
         ).decode("utf-8")
         self.assertIn('id="bs-complementary-panel"', page)
+        self.assertIn('id="bs-series-controls"', page)
+        self.assertIn('id="bs-model-pills"', page)
+        self.assertIn('id="bs-fade-mode-btns"', page)
+        self.assertIn('id="bs-series-preset-btns"', page)
+        self.assertIn('data-bs-fade-mode="ghost"', page)
+        self.assertIn('data-bs-series-preset="only_actual"', page)
+        self.assertIn('id="bs-v2-10d-link"', page)
+        self.assertIn('href="/estimate/offer-rent-time-v2-10d"', page)
         self.assertIn('id="bs-comp-details-panel"', page)
         self.assertIn('id="bs-comp-updated"', page)
         self.assertIn('id="bs-comp-joint-cards"', page)
@@ -912,6 +949,8 @@ class ComplementaryTAServerTests(_ChartsDashboardCase):
         self.assertIn("function drawJointPriceChart(", script)
         self.assertIn("function drawJointDeltaChart(", script)
         self.assertIn("function renderUpcomingStrip(", script)
+        self.assertIn("function renderModelPills(", script)
+        self.assertIn("function buildUnifiedTimeline(", script)
         self.assertIn("data-bs-focus-joint", script)
         self.assertIn("bs-comp-joint-cards", script)
 

@@ -5006,14 +5006,28 @@ def _render_workspace_bubble_shadow_pills(
     return f"<span class='workspace-tab-pills'>{''.join(pills)}</span>"
 
 
+def _derive_offer_rent_time_v2_path(bubble_shadow_path: str) -> str:
+    """Derive the prefix-preserving /offer-rent-time-v2-10d link from bubble_shadow_path."""
+
+    cleaned = (bubble_shadow_path or "").rstrip("/")
+    if cleaned.endswith("/bubble-shadow"):
+        prefix = cleaned[: -len("/bubble-shadow")]
+        return (prefix or "") + "/offer-rent-time-v2-10d"
+    return "/offer-rent-time-v2-10d"
+
+
 def render_bubble_shadow_panel(
     *,
     bubble_shadow_path: str = "/bubble-shadow",
     bubble_shadow_data_path: str = "/bubble-shadow/data.json",
+    offer_rent_time_v2_path: str | None = None,
     autostart: bool = False,
 ) -> str:
     """Render the HTML shell for the read-only 48h Bubble Shadow timeline tab."""
 
+    resolved_v2_path = offer_rent_time_v2_path or _derive_offer_rent_time_v2_path(
+        bubble_shadow_path
+    )
     return (
         f'<section id="bubble-shadow-studio" class="bs-shell"'
         f' data-bubble-shadow-path="{html.escape(bubble_shadow_path)}"'
@@ -5023,12 +5037,13 @@ def render_bubble_shadow_panel(
         '  <div class="bs-banner surface-panel">'
         '    <div>'
         '      <span class="section-kicker">آزمایشگاه حباب Phase 2C · ۱۰۰٪ خواندنی (بدون اثر بر ربات تولید)</span>'
-        '      <h2 id="bs-timeline-heading">تایم‌لاین ۲ روزه (۴۸ ساعت): حباب پیش‌بینی‌شده در برابر حباب واقعی همان زمان</h2>'
+        '      <h2 id="bs-timeline-heading">تایم‌لاین ۲ روزه (۴۸ ساعت): مقایسه هم‌زمان تمام مدل‌ها در کنار قیمت واقعی</h2>'
         '    </div>'
         '    <div class="bs-banner-meta">'
         '      <span class="bs-badge bs-badge-iso" id="bs-bundle-pill">باندل فعال: در حال بارگذاری...</span>'
         '      <span class="bs-badge" id="bs-promo-pill">وضعیت: پایش زنده</span>'
         '      <span class="bs-badge" id="bs-sync-pill">آخرین تیک: —</span>'
+        f'      <a class="bs-btn bs-btn-v2-link" id="bs-v2-10d-link" href="{html.escape(resolved_v2_path)}" target="_blank" rel="noopener">مقایسه ۱۰روزه همه ۲۲ مدل (با RentTime V2) ↗</a>'
         '    </div>'
         '  </div>'
         '  <section class="bs-comp-panel surface-panel" id="bs-complementary-panel" hidden>'
@@ -5065,7 +5080,7 @@ def render_bubble_shadow_panel(
         '      </div>'
         '    </div>'
         '    <div class="bs-tool-group bs-tool-right">'
-        '      <label class="bs-tool-label" for="bs-model-select">مدل:</label>'
+        '      <label class="bs-tool-label" for="bs-model-select">مدل اصلی جدول/کارت:</label>'
         '      <select id="bs-model-select" class="bs-select">'
         '        <option value="regime_ensemble_v2" selected>مدل ترکیبی نهایی (Phase 2C)</option>'
         '        <option value="offer_seq_hybrid">شبکه عصبی توالی آفرها (Offer-Seq)</option>'
@@ -5088,17 +5103,32 @@ def render_bubble_shadow_panel(
         '      <div class="bs-chart-mode-row">'
         '        <span class="bs-tool-label">نمای نمودار:</span>'
         '        <div class="bs-btn-row" id="bs-chart-mode-btns">'
-        '          <button type="button" class="bs-btn is-active" data-bs-chart-mode="joint_price">قیمت آبشده (ترکیبی + حباب + واقعی)</button>'
+        '          <button type="button" class="bs-btn is-active" data-bs-chart-mode="joint_price">قیمت آبشده (همه مدل‌ها + واقعی)</button>'
         '          <button type="button" class="bs-btn" data-bs-chart-mode="joint_delta">تغییر مورد انتظار (تومان نسبت به لحظه ثبت)</button>'
         '          <button type="button" class="bs-btn" data-bs-chart-mode="bubble">حباب (پیش‌بینی n در برابر واقعی x)</button>'
         '        </div>'
         '      </div>'
         '      <div class="bs-legend" id="bs-chart-legend">'
-        '        <span><i class="bs-dot bs-dot-joint"></i>پیش‌بینی ترکیبی نهایی (حباب + TA)</span>'
-        '        <span><i class="bs-dot bs-dot-pred"></i>پیش‌بینی حباب‌تنها</span>'
         '        <span><i class="bs-dot bs-dot-act"></i>قیمت واقعی آبشده همان زمان</span>'
         '      </div>'
-        '      <span class="bs-chart-note" id="bs-chart-note">روی نمودار حرکت کنید تا جزئیات هر نقطه نمایش داده شود.</span>'
+        '      <span class="bs-chart-note" id="bs-chart-note">روی نمودار حرکت کنید تا مقدار همه مدل‌ها و قیمت واقعی در هر ساعت مقایسه شود.</span>'
+        '    </div>'
+        '    <div class="bs-series-controls" id="bs-series-controls">'
+        '      <div class="bs-series-toolbar">'
+        '        <span class="bs-tool-label">مدل‌های روی نمودار (کلیک = محو / روشن بدون حذف):</span>'
+        '        <div class="bs-series-toolbar-actions">'
+        '          <div class="bs-btn-row" id="bs-fade-mode-btns">'
+        '            <button type="button" class="bs-btn is-active" data-bs-fade-mode="hide">محو کامل (۰٪)</button>'
+        '            <button type="button" class="bs-btn" data-bs-fade-mode="ghost">شبح کم‌رنگ (۱۵٪)</button>'
+        '          </div>'
+        '          <div class="bs-btn-row" id="bs-series-preset-btns">'
+        '            <button type="button" class="bs-btn is-active" data-bs-series-preset="all">نمایش همه</button>'
+        '            <button type="button" class="bs-btn" data-bs-series-preset="only_primary">فقط مدل اصلی</button>'
+        '            <button type="button" class="bs-btn" data-bs-series-preset="only_actual">محو همه (به‌جز واقعی)</button>'
+        '          </div>'
+        '        </div>'
+        '      </div>'
+        '      <div class="bs-model-pills" id="bs-model-pills" role="group" aria-label="محو یا نمایش هر مدل روی نمودار"></div>'
         '    </div>'
         '    <div class="bs-hud bs-hud-bar" id="bs-hud"></div>'
         '    <div class="bs-canvas-wrap" id="bs-canvas-wrap">'
@@ -8261,6 +8291,107 @@ BUBBLE_SHADOW_CSS = """
   background: rgba(6, 182, 212, 0.14);
   color: #a5f3fc;
 }
+.bs-btn-v2-link {
+  text-decoration: none;
+  border-color: rgba(16, 185, 129, 0.48);
+  background: rgba(16, 185, 129, 0.14);
+  color: #6ee7b7;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.bs-btn-v2-link:hover {
+  border-color: #34d399;
+  background: rgba(16, 185, 129, 0.24);
+  color: #d1fae5;
+}
+.bs-series-controls {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(11, 19, 41, 0.62);
+  border: 1px solid rgba(148, 163, 184, 0.18);
+}
+.bs-series-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px 12px;
+}
+.bs-series-toolbar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.bs-model-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  align-items: center;
+}
+.bs-model-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(148, 163, 184, 0.34);
+  background: rgba(15, 23, 42, 0.86);
+  color: var(--text-main);
+  font-family: inherit;
+  font-size: 11px;
+  cursor: pointer;
+  transition: opacity 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+}
+.bs-model-pill:hover {
+  border-color: var(--accent-gold);
+}
+.bs-model-pill.is-primary {
+  border-color: rgba(245, 158, 11, 0.65);
+  background: rgba(245, 158, 11, 0.13);
+}
+.bs-model-pill.is-faded {
+  opacity: 0.42;
+  border-style: dashed;
+  text-decoration: line-through;
+}
+.bs-model-pill-actual {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(34, 211, 238, 0.55);
+  background: rgba(6, 182, 212, 0.14);
+  color: #a5f3fc;
+  font-size: 11px;
+  font-weight: 700;
+}
+.bs-pill-dot {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+.bs-pill-primary-tag {
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  background: rgba(245, 158, 11, 0.22);
+  color: #fde68a;
+  font-weight: 700;
+}
+.bs-pill-stat {
+  color: var(--text-sub);
+  font-size: 10px;
+  direction: ltr;
+}
 .bs-select {
   padding: 5px 10px;
   border-radius: 10px;
@@ -8307,7 +8438,7 @@ BUBBLE_SHADOW_CSS = """
 .bs-canvas-wrap {
   position: relative;
   width: 100%;
-  height: 350px;
+  height: 410px;
   border-radius: 12px;
   background: rgba(11, 19, 41, 0.65);
   border: 1px solid rgba(255, 255, 255, 0.06);
@@ -8458,7 +8589,7 @@ BUBBLE_SHADOW_CSS = """
 }
 @media (max-width: 640px) {
   .bs-kpis { grid-template-columns: 1fr; }
-  .bs-canvas-wrap { height: 290px; }
+  .bs-canvas-wrap { height: 310px; }
 }
 """
 
@@ -8609,6 +8740,24 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
   window.__bubbleShadowBooted = true;
 
   var FA_DIGITS = ["۰", "۱", "۲", "۳", "۴", "۵", "۶", "۷", "۸", "۹"];
+  var SERIES_ORDER = [
+    "joint_ta",
+    "regime_ensemble_v2",
+    "offer_seq_hybrid",
+    "lgbm_spreads_plus_patterns",
+    "lgbm_quote_spreads",
+    "granite_ttm_finetuned",
+    "past_state"
+  ];
+  var SERIES_META = {
+    joint_ta: { color: "#10b981", dash: [], width: 2.8, label: "ترکیبی نهایی (حباب + TA)" },
+    regime_ensemble_v2: { color: "#f59e0b", dash: [6, 3], width: 2.3, label: "مدل حباب نهایی (Phase 2C)" },
+    offer_seq_hybrid: { color: "#a855f7", dash: [], width: 2.2, label: "توالی آفرها (Offer-Seq)" },
+    lgbm_spreads_plus_patterns: { color: "#3b82f6", dash: [4, 3], width: 1.9, label: "LightGBM + الگوها" },
+    lgbm_quote_spreads: { color: "#f43f5e", dash: [2, 3], width: 1.9, label: "LightGBM اسپرد و آفر" },
+    granite_ttm_finetuned: { color: "#84cc16", dash: [7, 3], width: 1.9, label: "Granite TTM شبانه" },
+    past_state: { color: "#94a3b8", dash: [2, 4], width: 1.7, label: "تعادل گذشته (past_state)" }
+  };
   var state = {
     horizon: "60m",
     hours: 48,
@@ -8617,7 +8766,10 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     filter: "all",
     doc: null,
     coords: [],
+    seriesList: [],
     hoverIdx: -1,
+    fadedModels: {},
+    fadeMode: "hide",
     booted: false,
     timerId: null
   };
@@ -8672,42 +8824,251 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     return "مدل ترکیبی نهایی (Phase 2C)";
   }
 
+  function seriesMetaFor(code) {
+    if (SERIES_META[code]) return SERIES_META[code];
+    return { color: "#e2e8f0", dash: [3, 3], width: 1.7, label: modelLabelFa(code) };
+  }
+
+  function isModelFaded(code) {
+    return Boolean(state.fadedModels && state.fadedModels[code]);
+  }
+
+  function isPrimarySeries(code) {
+    if (code === state.model) return true;
+    return state.chartMode !== "bubble" && isChampionModel() && code === "joint_ta";
+  }
+
+  function getAvailableSeries(doc, mode) {
+    var effMode = mode || state.chartMode;
+    if (!doc) return [];
+    var out = [];
+    var mm = (doc.multi_model_series && typeof doc.multi_model_series === "object") ? doc.multi_model_series : null;
+    var ms = (doc.multi_model_summary && typeof doc.multi_model_summary === "object") ? doc.multi_model_summary : {};
+    var comp = doc.complementary_ta;
+    var byH = (comp && comp.available && comp.joint_series_by_horizon) ? comp.joint_series_by_horizon : null;
+    var jointPts = (effMode !== "bubble" && byH && Array.isArray(byH[state.horizon])) ? byH[state.horizon] : [];
+
+    var map = {};
+    if (jointPts.length) {
+      map.joint_ta = jointPts;
+    }
+    if (mm) {
+      var mmKeys = Object.keys(mm);
+      for (var i = 0; i < mmKeys.length; i++) {
+        var k = mmKeys[i];
+        if (Array.isArray(mm[k]) && mm[k].length) map[k] = mm[k];
+      }
+    }
+    if (!Object.keys(map).length && Array.isArray(doc.points) && doc.points.length) {
+      map[state.model] = doc.points;
+    }
+
+    var ordered = [];
+    for (var s = 0; s < SERIES_ORDER.length; s++) {
+      var sid = SERIES_ORDER[s];
+      if (map[sid]) ordered.push(sid);
+    }
+    var extraKeys = Object.keys(map);
+    for (var e = 0; e < extraKeys.length; e++) {
+      if (ordered.indexOf(extraKeys[e]) === -1) ordered.push(extraKeys[e]);
+    }
+    for (var o = 0; o < ordered.length; o++) {
+      var id = ordered[o];
+      out.push({
+        id: id,
+        meta: seriesMetaFor(id),
+        pts: map[id],
+        summary: ms[id] || null
+      });
+    }
+    return out;
+  }
+
+  function getSeriesVal(seriesId, pt, mode) {
+    if (!pt) return null;
+    var raw = null;
+    if (mode === "joint_price") {
+      raw = (seriesId === "joint_ta") ? pt.joint_pred_toman : pt.pred_abshodeh_toman;
+    } else if (mode === "joint_delta") {
+      if (seriesId === "joint_ta") {
+        raw = (pt.joint_change_toman !== null && pt.joint_change_toman !== undefined)
+          ? pt.joint_change_toman
+          : ((pt.joint_pred_toman !== undefined && pt.origin_abshodeh_toman !== undefined)
+            ? (Number(pt.joint_pred_toman) - Number(pt.origin_abshodeh_toman))
+            : null);
+      } else {
+        raw = pt.pred_change_toman;
+      }
+    } else {
+      if (seriesId === "joint_ta") return null;
+      raw = pt.pred_bubble_toman;
+    }
+    if (raw === null || raw === undefined) return null;
+    var num = Number(raw);
+    return isFinite(num) ? num : null;
+  }
+
+  function buildUnifiedTimeline(seriesList, mode) {
+    if (!seriesList || !seriesList.length) return [];
+    var byEpoch = {};
+    var epochs = [];
+    for (var s = 0; s < seriesList.length; s++) {
+      var ser = seriesList[s];
+      for (var i = 0; i < ser.pts.length; i++) {
+        var pt = ser.pts[i];
+        var ep = Number(pt.target_epoch);
+        if (!isFinite(ep)) continue;
+        var slot = byEpoch[ep];
+        if (!slot) {
+          slot = {
+            target_epoch: ep,
+            target_time: pt.target_time || "",
+            target_date_jalali: pt.target_date_jalali || "",
+            target_jalali: pt.target_jalali || "",
+            origin_time: pt.origin_time || "",
+            origin_jalali: pt.origin_jalali || "",
+            crosses_overnight: Boolean(pt.crosses_overnight),
+            status: pt.status || "pending",
+            actual_abshodeh_toman: null,
+            actual_bubble_toman: null,
+            actual_delta_toman: null,
+            origin_abshodeh_toman: null,
+            origin_bubble_toman: null,
+            byModel: {},
+            primaryPt: null
+          };
+          byEpoch[ep] = slot;
+          epochs.push(ep);
+        }
+        slot.byModel[ser.id] = pt;
+        if (!slot.target_time && pt.target_time) slot.target_time = pt.target_time;
+        if (!slot.target_date_jalali && pt.target_date_jalali) slot.target_date_jalali = pt.target_date_jalali;
+        if (!slot.target_jalali && pt.target_jalali) slot.target_jalali = pt.target_jalali;
+        if (!slot.origin_time && pt.origin_time) slot.origin_time = pt.origin_time;
+        if (!slot.origin_jalali && pt.origin_jalali) slot.origin_jalali = pt.origin_jalali;
+
+        var preferSlot = (ser.id === state.model) || (!slot.primaryPt);
+        if (preferSlot && pt.origin_abshodeh_toman !== null && pt.origin_abshodeh_toman !== undefined) {
+          slot.origin_abshodeh_toman = Number(pt.origin_abshodeh_toman);
+        }
+        if (preferSlot && pt.origin_bubble_toman !== null && pt.origin_bubble_toman !== undefined) {
+          slot.origin_bubble_toman = Number(pt.origin_bubble_toman);
+        }
+        if (pt.status === "matured") slot.status = "matured";
+        var actAbs = (ser.id === "joint_ta") ? pt.actual_abshodeh_toman : pt.target_abshodeh_toman;
+        if (actAbs !== null && actAbs !== undefined && isFinite(Number(actAbs))) {
+          if (slot.actual_abshodeh_toman === null || ser.id === state.model || ser.id === "joint_ta") {
+            slot.actual_abshodeh_toman = Number(actAbs);
+          }
+        }
+        if (pt.actual_bubble_toman !== null && pt.actual_bubble_toman !== undefined && isFinite(Number(pt.actual_bubble_toman))) {
+          if (slot.actual_bubble_toman === null || ser.id === state.model) {
+            slot.actual_bubble_toman = Number(pt.actual_bubble_toman);
+          }
+        }
+      }
+    }
+    epochs.sort(function (a, b) { return a - b; });
+    var slots = [];
+    for (var k = 0; k < epochs.length; k++) {
+      var sl = byEpoch[epochs[k]];
+      sl.primaryPt = sl.byModel[state.model] || sl.byModel.joint_ta || null;
+      if (!sl.primaryPt) {
+        var bKeys = Object.keys(sl.byModel);
+        if (bKeys.length) sl.primaryPt = sl.byModel[bKeys[0]];
+      }
+      if (mode === "joint_delta") {
+        var refPt = sl.byModel.joint_ta || sl.byModel[state.model] || sl.primaryPt;
+        if (sl.actual_abshodeh_toman !== null && refPt && refPt.origin_abshodeh_toman !== undefined && refPt.origin_abshodeh_toman !== null) {
+          sl.actual_delta_toman = sl.actual_abshodeh_toman - Number(refPt.origin_abshodeh_toman);
+        } else if (sl.actual_bubble_toman !== null && refPt && refPt.origin_bubble_toman !== undefined && refPt.origin_bubble_toman !== null) {
+          sl.actual_delta_toman = sl.actual_bubble_toman - Number(refPt.origin_bubble_toman);
+        }
+      }
+      slots.push(sl);
+    }
+    return slots;
+  }
+
+  function renderModelPills() {
+    var host = document.getElementById("bs-model-pills");
+    if (!host) return;
+    var list = getAvailableSeries(state.doc, state.chartMode);
+    var actualTitle = state.chartMode === "bubble"
+      ? "حباب واقعی بازار (مبنا)"
+      : (state.chartMode === "joint_delta" ? "تغییر واقعی بازار (مبنا)" : "قیمت واقعی آبشده (مبنا)");
+    var htmlParts = [
+      "<span class='bs-model-pill-actual'><i class='bs-pill-dot' style='background:#22d3ee'></i>" + esc(actualTitle) + "</span>"
+    ];
+    for (var i = 0; i < list.length; i++) {
+      var ser = list[i];
+      var faded = isModelFaded(ser.id);
+      var primary = isPrimarySeries(ser.id);
+      var sum = ser.summary;
+      var statTxt = "";
+      if (sum) {
+        var maeVal = (state.chartMode === "bubble") ? sum.mae_toman : (sum.price_mae_toman !== null && sum.price_mae_toman !== undefined ? sum.price_mae_toman : sum.mae_toman);
+        if (maeVal !== null && maeVal !== undefined) {
+          statTxt = "MAE " + fmtToman(maeVal, false) + " ت";
+        } else if (sum.total_points) {
+          statTxt = toFa(sum.total_points) + " نقطه";
+        }
+      }
+      var cls = "bs-model-pill" + (primary ? " is-primary" : "") + (faded ? " is-faded" : "");
+      htmlParts.push(
+        "<button type='button' class='" + cls + "' data-bs-toggle-model='" + esc(ser.id) + "' aria-pressed='" + (faded ? "false" : "true") + "' title='کلیک برای محو یا نمایش روی نمودار (بدون حذف)'>"
+        + "<i class='bs-pill-dot' style='background:" + esc(ser.meta.color) + "'></i>"
+        + "<span>" + esc(ser.meta.label) + "</span>"
+        + (primary ? "<span class='bs-pill-primary-tag'>اصلی</span>" : "")
+        + (statTxt ? ("<span class='bs-pill-stat'>" + esc(statTxt) + "</span>") : "")
+        + "</button>"
+      );
+    }
+    host.innerHTML = htmlParts.join("");
+
+    var fadeBtns = document.getElementById("bs-fade-mode-btns");
+    if (fadeBtns) {
+      fadeBtns.querySelectorAll("[data-bs-fade-mode]").forEach(function (b) {
+        b.classList.toggle("is-active", b.getAttribute("data-bs-fade-mode") === state.fadeMode);
+      });
+    }
+    var presetBtns = document.getElementById("bs-series-preset-btns");
+    if (presetBtns) {
+      var visibleIds = [];
+      for (var j = 0; j < list.length; j++) {
+        if (!isModelFaded(list[j].id)) visibleIds.push(list[j].id);
+      }
+      var activePreset = "";
+      if (list.length && visibleIds.length === list.length) activePreset = "all";
+      else if (list.length && visibleIds.length === 0) activePreset = "only_actual";
+      else if (list.length && visibleIds.length === 1 && visibleIds[0] === state.model) activePreset = "only_primary";
+      presetBtns.querySelectorAll("[data-bs-series-preset]").forEach(function (b) {
+        b.classList.toggle("is-active", b.getAttribute("data-bs-series-preset") === activePreset);
+      });
+    }
+  }
+
   function renderChartLegend() {
     var host = document.getElementById("bs-chart-legend");
     if (!host) return;
-    if (!isChampionModel()) {
-      var lbl = esc(modelLabelFa(state.model));
-      if (state.chartMode === "joint_price") {
-        host.innerHTML = ""
-          + "<span><i class='bs-dot bs-dot-pred'></i>قیمت پیش‌بینی‌شده (" + lbl + ")</span>"
-          + "<span><i class='bs-dot bs-dot-act'></i>قیمت واقعی آبشده همان زمان</span>";
-      } else if (state.chartMode === "joint_delta") {
-        host.innerHTML = ""
-          + "<span><i class='bs-dot bs-dot-pred'></i>تغییر مورد انتظار (" + lbl + ")</span>"
-          + "<span><i class='bs-dot bs-dot-actual-bar'></i>جهت تغییر واقعی</span>";
-      } else {
-        host.innerHTML = ""
-          + "<span><i class='bs-dot bs-dot-pred'></i>حباب پیش‌بینی‌شده (" + lbl + ")</span>"
-          + "<span><i class='bs-dot bs-dot-act'></i>حباب محاسبه‌شده واقعی (x تومان)</span>"
-          + "<span><i class='bs-dot bs-dot-band'></i>بازه اطمینان ±۱σ آینده</span>";
-      }
-      return;
+    var list = getAvailableSeries(state.doc, state.chartMode);
+    var visCnt = 0;
+    for (var i = 0; i < list.length; i++) {
+      if (!isModelFaded(list[i].id)) visCnt += 1;
     }
     if (state.chartMode === "joint_price") {
       host.innerHTML = ""
-        + "<span><i class='bs-dot bs-dot-joint'></i>پیش‌بینی ترکیبی نهایی (حباب + TA)</span>"
-        + "<span><i class='bs-dot bs-dot-pred'></i>پیش‌بینی حباب‌تنها</span>"
-        + "<span><i class='bs-dot bs-dot-act'></i>قیمت واقعی آبشده همان زمان</span>";
+        + "<span><i class='bs-dot bs-dot-act'></i>قیمت واقعی آبشده همان زمان</span>"
+        + "<span><i class='bs-dot bs-dot-joint'></i>مدل‌های فعال روی نمودار: " + toFa(visCnt) + " از " + toFa(list.length) + "</span>";
     } else if (state.chartMode === "joint_delta") {
       host.innerHTML = ""
-        + "<span><i class='bs-dot bs-dot-joint'></i>تغییر ترکیبی (حباب + TA)</span>"
-        + "<span><i class='bs-dot bs-dot-pred'></i>تغییر حباب‌تنها</span>"
-        + "<span><i class='bs-dot bs-dot-actual-bar'></i>جهت تغییر واقعی (مقیاس روی پیش‌بینی)</span>";
+        + "<span><i class='bs-dot bs-dot-actual-bar'></i>جهت تغییر واقعی بازار</span>"
+        + "<span><i class='bs-dot bs-dot-joint'></i>مدل‌های فعال روی نمودار: " + toFa(visCnt) + " از " + toFa(list.length) + "</span>";
     } else {
       host.innerHTML = ""
-        + "<span><i class='bs-dot bs-dot-pred'></i>حباب پیش‌بینی‌شده (n تومان)</span>"
-        + "<span><i class='bs-dot bs-dot-act'></i>حباب محاسبه‌شده واقعی همان زمان (x تومان)</span>"
-        + "<span><i class='bs-dot bs-dot-band'></i>بازه اطمینان ±۱σ آینده</span>";
+        + "<span><i class='bs-dot bs-dot-act'></i>حباب محاسبه‌شده واقعی (x تومان)</span>"
+        + "<span><i class='bs-dot bs-dot-band'></i>بازه اطمینان ±۱σ آینده (مدل اصلی)</span>"
+        + "<span><i class='bs-dot bs-dot-pred'></i>مدل‌های فعال: " + toFa(visCnt) + " از " + toFa(list.length) + "</span>";
     }
   }
 
@@ -8892,136 +9253,19 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     }
   }
 
-  function drawJointPriceChart(ctx, width, height, emptyEl) {
+  function drawUnifiedSeriesChart(ctx, width, height, emptyEl, mode) {
     var noteEl = document.getElementById("bs-chart-note");
-    var comp = state.doc && state.doc.complementary_ta;
-    var byH = (comp && comp.available && comp.joint_series_by_horizon) ? comp.joint_series_by_horizon : null;
-    var jointPts = (isChampionModel() && byH && Array.isArray(byH[state.horizon])) ? byH[state.horizon] : [];
-    var pad = { left: 16, right: 102, top: 24, bottom: 38 };
+    var seriesList = getAvailableSeries(state.doc, mode);
+    state.seriesList = seriesList;
+    renderModelPills();
+    renderChartLegend();
+
+    var slots = buildUnifiedTimeline(seriesList, mode);
+    var pad = { left: 16, right: 104, top: 24, bottom: 38 };
     var plotW = Math.max(80, width - pad.left - pad.right);
     var plotH = Math.max(80, height - pad.top - pad.bottom);
 
-    if (jointPts.length) {
-      if (emptyEl) emptyEl.hidden = true;
-      if (noteEl) {
-        noteEl.textContent = "نمودار ترکیبی فعال است: خط سبز پیش‌بینی نهایی (حباب + تحلیل تکنیکال)، خط نارنجی پیش‌بینی حباب‌تنها و خط فیروزه‌ای قیمت واقعی همان زمان است.";
-      }
-      var yVals = [];
-      for (var i = 0; i < jointPts.length; i++) {
-        var jp = jointPts[i];
-        yVals.push(Number(jp.joint_pred_toman));
-        if (jp.bubble_only_pred_toman !== null && jp.bubble_only_pred_toman !== undefined) {
-          yVals.push(Number(jp.bubble_only_pred_toman));
-        }
-        if (jp.actual_abshodeh_toman !== null && jp.actual_abshodeh_toman !== undefined) {
-          yVals.push(Number(jp.actual_abshodeh_toman));
-        }
-      }
-      var minY = Math.min.apply(null, yVals);
-      var maxY = Math.max.apply(null, yVals);
-      var spanY = Math.max(150000, maxY - minY);
-      minY -= spanY * 0.14;
-      maxY += spanY * 0.14;
-      var tsJ = makeCompressedTimeScale(jointPts, pad.left, plotW);
-
-      function xOfJ(t) {
-        return tsJ.xOf(t);
-      }
-      function yOfJ(v) {
-        return pad.top + (1 - (v - minY) / (maxY - minY)) * plotH;
-      }
-
-      drawChartAxes(ctx, pad, plotW, plotH, minY, maxY, xOfJ, jointPts, function (val) {
-        return fmtToman(val, false) + " ت";
-      }, tsJ);
-
-      var coords = [];
-      for (var k = 0; k < jointPts.length; k++) {
-        var pk = jointPts[k];
-        coords.push({
-          kind: "joint_price",
-          x: xOfJ(Number(pk.target_epoch)),
-          yJoint: yOfJ(Number(pk.joint_pred_toman)),
-          yBubble: (pk.bubble_only_pred_toman !== null && pk.bubble_only_pred_toman !== undefined) ? yOfJ(Number(pk.bubble_only_pred_toman)) : null,
-          yAct: (pk.actual_abshodeh_toman !== null && pk.actual_abshodeh_toman !== undefined) ? yOfJ(Number(pk.actual_abshodeh_toman)) : null,
-          pt: pk
-        });
-      }
-      state.coords = coords;
-
-      for (var e = 0; e < coords.length; e++) {
-        var ce = coords[e];
-        if (ce.yAct === null) continue;
-        ctx.strokeStyle = ce.pt.joint_dir_hit === 1 ? "rgba(16, 185, 129, 0.42)" : "rgba(244, 63, 94, 0.42)";
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.moveTo(ce.x, ce.yJoint);
-        ctx.lineTo(ce.x, ce.yAct);
-        ctx.stroke();
-      }
-
-      ctx.save();
-      ctx.setLineDash([5, 4]);
-      ctx.strokeStyle = "#f59e0b";
-      ctx.lineWidth = 1.8;
-      ctx.beginPath();
-      var bStarted = false;
-      for (var b = 0; b < coords.length; b++) {
-        if (coords[b].yBubble === null) { bStarted = false; continue; }
-        if (!bStarted || tsJ.isGapBefore(b)) { ctx.moveTo(coords[b].x, coords[b].yBubble); bStarted = true; }
-        else ctx.lineTo(coords[b].x, coords[b].yBubble);
-      }
-      ctx.stroke();
-      ctx.restore();
-
-      ctx.save();
-      ctx.strokeStyle = "#10b981";
-      ctx.lineWidth = 2.8;
-      ctx.beginPath();
-      for (var a = 0; a < coords.length; a++) {
-        if (a === 0 || tsJ.isGapBefore(a)) ctx.moveTo(coords[a].x, coords[a].yJoint);
-        else ctx.lineTo(coords[a].x, coords[a].yJoint);
-      }
-      ctx.stroke();
-      ctx.restore();
-
-      ctx.save();
-      ctx.strokeStyle = "#06b6d4";
-      ctx.lineWidth = 2.4;
-      var aStarted = false;
-      ctx.beginPath();
-      for (var c = 0; c < coords.length; c++) {
-        if (coords[c].yAct === null) { aStarted = false; continue; }
-        if (!aStarted || tsJ.isGapBefore(c)) { ctx.moveTo(coords[c].x, coords[c].yAct); aStarted = true; }
-        else ctx.lineTo(coords[c].x, coords[c].yAct);
-      }
-      ctx.stroke();
-      ctx.restore();
-
-      for (var d = 0; d < coords.length; d++) {
-        var cd = coords[d];
-        var isHover = d === state.hoverIdx;
-        var conf = String(cd.pt.confluence_state || "");
-        ctx.fillStyle = cd.pt.status === "pending"
-          ? "#fbbf24"
-          : (conf === "CONFLICTED" ? "#fb7185" : "#10b981");
-        ctx.beginPath();
-        ctx.arc(cd.x, cd.yJoint, isHover ? 6 : 3.8, 0, Math.PI * 2);
-        ctx.fill();
-        if (cd.yAct !== null) {
-          ctx.fillStyle = "#22d3ee";
-          ctx.beginPath();
-          ctx.arc(cd.x, cd.yAct, isHover ? 5.5 : 3.4, 0, Math.PI * 2);
-          ctx.fill();
-        }
-      }
-      var lastJ = jointPts[jointPts.length - 1];
-      drawFutureZoneAndTag(ctx, pad, plotW, plotH, coords, "yJoint", fmtToman(lastJ.joint_pred_toman, false) + " ت", "#10b981");
-      return true;
-    }
-
-    var pts = (state.doc && state.doc.points) ? state.doc.points : [];
-    if (!pts.length) {
+    if (!slots.length) {
       state.coords = [];
       if (emptyEl) {
         emptyEl.textContent = (state.doc && state.doc.error) ? state.doc.error : "هنوز داده‌ای برای این افق در بازه انتخابی ثبت نشده است.";
@@ -9030,305 +9274,297 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
       return false;
     }
     if (emptyEl) emptyEl.hidden = true;
+
+    var maturedCnt = 0;
+    for (var mc = 0; mc < slots.length; mc++) {
+      var actCheck = (mode === "bubble") ? slots[mc].actual_bubble_toman : slots[mc].actual_abshodeh_toman;
+      if (actCheck !== null && actCheck !== undefined) maturedCnt += 1;
+    }
+
     if (noteEl) {
-      noteEl.textContent = isChampionModel()
-        ? "در افق انتخابی فقط مدل حباب فعال است؛ برای دیدن خط سبز «پیش‌بینی ترکیبی (حباب + TA)» افق ۶۰ دقیقه یا ۴ ساعت را انتخاب کنید."
-        : ("مدل فعال: " + modelLabelFa(state.model) + " · نمایش پیش‌بینی قیمت آبشده همین مدل.");
-    }
-    var fyVals = [];
-    for (var fi = 0; fi < pts.length; fi++) {
-      fyVals.push(Number(pts[fi].pred_abshodeh_toman));
-      if (pts[fi].target_abshodeh_toman !== null && pts[fi].target_abshodeh_toman !== undefined) {
-        fyVals.push(Number(pts[fi].target_abshodeh_toman));
+      var visCount = 0;
+      for (var vc = 0; vc < seriesList.length; vc++) {
+        if (!isModelFaded(seriesList[vc].id)) visCount += 1;
+      }
+      if (mode === "joint_price") {
+        noteEl.textContent = "مقایسه هم‌زمان " + toFa(visCount) + " مدل فعال با قیمت واقعی آبشده (خط فیروزه‌ای) · روی نام هر مدل کلیک کنید تا فقط محو شود و حذف نشود.";
+      } else if (mode === "joint_delta") {
+        noteEl.textContent = "تغییر مورد انتظار " + toFa(visCount) + " مدل فعال حول صفر در برابر جهت تغییر واقعی بازار (ستون‌ها).";
+      } else if (maturedCnt === 0) {
+        noteEl.textContent = "مقایسه هم‌زمان " + toFa(visCount) + " مدل حباب روی تایم‌لاین؛ اولین تسویه واقعی پس از رسیدن زمان هدف ثبت می‌شود.";
+      } else {
+        noteEl.textContent = "مقایسه هم‌زمان " + toFa(visCount) + " مدل حباب در برابر حباب واقعی بازار (خط فیروزه‌ای).";
       }
     }
-    var fMinY = Math.min.apply(null, fyVals);
-    var fMaxY = Math.max.apply(null, fyVals);
-    var fSpanY = Math.max(150000, fMaxY - fMinY);
-    fMinY -= fSpanY * 0.14;
-    fMaxY += fSpanY * 0.14;
-    var tsF = makeCompressedTimeScale(pts, pad.left, plotW);
 
-    function xOfF(t) {
-      return tsF.xOf(t);
-    }
-    function yOfF(v) {
-      return pad.top + (1 - (v - fMinY) / (fMaxY - fMinY)) * plotH;
-    }
-
-    drawChartAxes(ctx, pad, plotW, plotH, fMinY, fMaxY, xOfF, pts, function (val) {
-      return fmtToman(val, false) + " ت";
-    }, tsF);
-
-    var fCoords = [];
-    for (var fk = 0; fk < pts.length; fk++) {
-      var fpk = pts[fk];
-      fCoords.push({
-        kind: "bubble_price_fallback",
-        x: xOfF(Number(fpk.target_epoch)),
-        yPred: yOfF(Number(fpk.pred_abshodeh_toman)),
-        yAct: (fpk.target_abshodeh_toman !== null && fpk.target_abshodeh_toman !== undefined) ? yOfF(Number(fpk.target_abshodeh_toman)) : null,
-        pt: fpk
-      });
-    }
-    state.coords = fCoords;
-
-    ctx.save();
-    ctx.setLineDash([6, 4]);
-    ctx.strokeStyle = "#f59e0b";
-    ctx.lineWidth = 2.1;
-    ctx.beginPath();
-    for (var fa = 0; fa < fCoords.length; fa++) {
-      if (fa === 0 || tsF.isGapBefore(fa)) ctx.moveTo(fCoords[fa].x, fCoords[fa].yPred);
-      else ctx.lineTo(fCoords[fa].x, fCoords[fa].yPred);
-    }
-    ctx.stroke();
-    ctx.restore();
-
-    ctx.save();
-    ctx.strokeStyle = "#06b6d4";
-    ctx.lineWidth = 2.4;
-    var fStarted = false;
-    ctx.beginPath();
-    for (var fb = 0; fb < fCoords.length; fb++) {
-      if (fCoords[fb].yAct === null) { fStarted = false; continue; }
-      if (!fStarted || tsF.isGapBefore(fb)) { ctx.moveTo(fCoords[fb].x, fCoords[fb].yAct); fStarted = true; }
-      else ctx.lineTo(fCoords[fb].x, fCoords[fb].yAct);
-    }
-    ctx.stroke();
-    ctx.restore();
-
-    for (var fd = 0; fd < fCoords.length; fd++) {
-      var fcd = fCoords[fd];
-      var fHover = fd === state.hoverIdx;
-      ctx.fillStyle = "#f59e0b";
-      ctx.beginPath();
-      ctx.arc(fcd.x, fcd.yPred, fHover ? 5.5 : 3.2, 0, Math.PI * 2);
-      ctx.fill();
-      if (fcd.yAct !== null) {
-        ctx.fillStyle = "#22d3ee";
-        ctx.beginPath();
-        ctx.arc(fcd.x, fcd.yAct, fHover ? 5.5 : 3.4, 0, Math.PI * 2);
-        ctx.fill();
+    var yVals = (mode === "joint_delta") ? [0] : [];
+    for (var yi = 0; yi < slots.length; yi++) {
+      var slY = slots[yi];
+      if (mode === "joint_price" && slY.actual_abshodeh_toman !== null) {
+        yVals.push(slY.actual_abshodeh_toman);
+      } else if (mode === "bubble" && slY.actual_bubble_toman !== null) {
+        yVals.push(slY.actual_bubble_toman);
+      }
+      for (var si = 0; si < seriesList.length; si++) {
+        var sItem = seriesList[si];
+        if (isModelFaded(sItem.id)) continue;
+        var ptS = slY.byModel[sItem.id];
+        if (!ptS) continue;
+        var vS = getSeriesVal(sItem.id, ptS, mode);
+        if (vS !== null) yVals.push(vS);
+        if (mode === "bubble" && sItem.id === state.model && maturedCnt > 0 && ptS.status === "pending" && ptS.sigma_toman) {
+          yVals.push(vS + Number(ptS.sigma_toman));
+          yVals.push(vS - Number(ptS.sigma_toman));
+        }
       }
     }
-    var lastF = pts[pts.length - 1];
-    drawFutureZoneAndTag(ctx, pad, plotW, plotH, fCoords, "yPred", fmtToman(lastF.pred_abshodeh_toman, false) + " ت", "#f59e0b");
-    return true;
-  }
-
-  function drawJointDeltaChart(ctx, width, height, emptyEl) {
-    var noteEl = document.getElementById("bs-chart-note");
-    var comp = state.doc && state.doc.complementary_ta;
-    var byH = (comp && comp.available && comp.joint_series_by_horizon) ? comp.joint_series_by_horizon : null;
-    var jointPts = (isChampionModel() && byH && Array.isArray(byH[state.horizon])) ? byH[state.horizon] : [];
-    var pad = { left: 16, right: 102, top: 24, bottom: 38 };
-    var plotW = Math.max(80, width - pad.left - pad.right);
-    var plotH = Math.max(80, height - pad.top - pad.bottom);
-
-    if (jointPts.length) {
-      if (emptyEl) emptyEl.hidden = true;
-      if (noteEl) {
-        noteEl.textContent = "نمای تغییر مورد انتظار حول صفر: مقایسه واضح جهت و قدرت پیش‌بینی ترکیبی (سبز) در برابر حباب‌تنها (نارنجی) پیش از رصد قیمت آینده.";
+    if (yVals.length === 0 || (mode === "joint_delta" && yVals.length === 1)) {
+      for (var fi = 0; fi < slots.length; fi++) {
+        var slF = slots[fi];
+        for (var sf = 0; sf < seriesList.length; sf++) {
+          var vF = getSeriesVal(seriesList[sf].id, slF.byModel[seriesList[sf].id], mode);
+          if (vF !== null) yVals.push(vF);
+        }
       }
-      var yVals = [0];
-      var prepared = [];
-      for (var i = 0; i < jointPts.length; i++) {
-        var jp = jointPts[i];
-        var jChg = (jp.joint_change_toman !== null && jp.joint_change_toman !== undefined)
-          ? Number(jp.joint_change_toman)
-          : (Number(jp.joint_pred_toman) - Number(jp.origin_abshodeh_toman));
-        var bChg = (jp.bubble_change_toman !== null && jp.bubble_change_toman !== undefined)
-          ? Number(jp.bubble_change_toman)
-          : (Number(jp.bubble_only_pred_toman) - Number(jp.origin_abshodeh_toman));
-        var aChg = (jp.actual_abshodeh_toman !== null && jp.actual_abshodeh_toman !== undefined && jp.origin_abshodeh_toman !== undefined)
-          ? (Number(jp.actual_abshodeh_toman) - Number(jp.origin_abshodeh_toman))
-          : null;
-        if (isFinite(jChg)) yVals.push(jChg);
-        if (isFinite(bChg)) yVals.push(bChg);
-        prepared.push({ pt: jp, jChg: jChg, bChg: bChg, aChg: aChg });
-      }
-      var minY = Math.min.apply(null, yVals);
-      var maxY = Math.max.apply(null, yVals);
-      var spanY = Math.max(80000, maxY - minY);
-      minY -= spanY * 0.18;
-      maxY += spanY * 0.18;
-      var tsJD = makeCompressedTimeScale(jointPts, pad.left, plotW);
+    }
+    if (!yVals.length) yVals.push(0);
 
-      function xOfD(t) {
-        return tsJD.xOf(t);
-      }
-      function yOfD(v) {
-        return pad.top + (1 - (v - minY) / (maxY - minY)) * plotH;
-      }
+    var minY = Math.min.apply(null, yVals);
+    var maxY = Math.max.apply(null, yVals);
+    if (mode === "bubble") {
+      if (minY > 0 && minY < 400000) minY = 0;
+      if (maxY < 0 && maxY > -400000) maxY = 0;
+    }
+    var spanY = Math.max(mode === "joint_delta" ? 80000 : 150000, maxY - minY);
+    var padFrac = mode === "joint_delta" ? 0.18 : 0.14;
+    minY -= spanY * padFrac;
+    maxY += spanY * padFrac;
 
-      drawChartAxes(ctx, pad, plotW, plotH, minY, maxY, xOfD, jointPts, function (val) {
-        return fmtToman(val, true) + " ت";
-      }, tsJD);
+    var ts = makeCompressedTimeScale(slots, pad.left, plotW);
+    function xOf(t) { return ts.xOf(t); }
+    function yOf(v) { return pad.top + (1 - (v - minY) / (maxY - minY)) * plotH; }
 
-      var yZero = yOfD(0);
+    drawChartAxes(ctx, pad, plotW, plotH, minY, maxY, xOf, slots, function (val) {
+      return fmtToman(val, mode !== "joint_price") + " ت";
+    }, ts);
+
+    if (mode !== "joint_price" && minY <= 0 && maxY >= 0) {
+      var yZero = yOf(0);
       ctx.save();
       ctx.setLineDash([4, 4]);
-      ctx.strokeStyle = "rgba(226, 232, 240, 0.45)";
+      ctx.strokeStyle = "rgba(226, 232, 240, 0.42)";
       ctx.lineWidth = 1.2;
       ctx.beginPath();
       ctx.moveTo(pad.left, yZero);
       ctx.lineTo(pad.left + plotW, yZero);
       ctx.stroke();
       ctx.restore();
-
-      var coords = [];
-      for (var k = 0; k < prepared.length; k++) {
-        var row = prepared[k];
-        var xk = xOfD(Number(row.pt.target_epoch));
-        var yActClamp = null;
-        var actClipped = false;
-        if (row.aChg !== null && isFinite(row.aChg)) {
-          var clamped = Math.max(minY, Math.min(maxY, row.aChg));
-          actClipped = clamped !== row.aChg;
-          yActClamp = yOfD(clamped);
-        }
-        coords.push({
-          kind: "joint_delta",
-          x: xk,
-          yJoint: yOfD(row.jChg),
-          yBubble: isFinite(row.bChg) ? yOfD(row.bChg) : null,
-          yAct: yActClamp,
-          actClipped: actClipped,
-          jChg: row.jChg,
-          bChg: row.bChg,
-          aChg: row.aChg,
-          pt: row.pt
-        });
-      }
-      state.coords = coords;
-
-      var barW = Math.max(3, Math.min(9, Math.floor(plotW / Math.max(12, coords.length * 1.8))));
-      for (var r = 0; r < coords.length; r++) {
-        var cr = coords[r];
-        if (cr.yAct === null) continue;
-        ctx.fillStyle = cr.aChg >= 0 ? "rgba(6, 182, 212, 0.2)" : "rgba(244, 63, 94, 0.2)";
-        var topY = Math.min(yZero, cr.yAct);
-        var hBar = Math.max(2, Math.abs(cr.yAct - yZero));
-        ctx.fillRect(cr.x - barW * 0.5, topY, barW, hBar);
-        if (cr.actClipped) {
-          ctx.fillStyle = cr.aChg >= 0 ? "#22d3ee" : "#fb7185";
-          ctx.fillRect(cr.x - barW * 0.5, cr.aChg >= 0 ? pad.top : (pad.top + plotH - 2), barW, 2);
-        }
-      }
-
-      ctx.save();
-      ctx.setLineDash([5, 4]);
-      ctx.strokeStyle = "#f59e0b";
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      var bdStarted = false;
-      for (var b = 0; b < coords.length; b++) {
-        if (coords[b].yBubble === null) { bdStarted = false; continue; }
-        if (!bdStarted || tsJD.isGapBefore(b)) { ctx.moveTo(coords[b].x, coords[b].yBubble); bdStarted = true; }
-        else ctx.lineTo(coords[b].x, coords[b].yBubble);
-      }
-      ctx.stroke();
-      ctx.restore();
-
-      ctx.save();
-      ctx.strokeStyle = "#10b981";
-      ctx.lineWidth = 2.8;
-      ctx.beginPath();
-      for (var a = 0; a < coords.length; a++) {
-        if (a === 0 || tsJD.isGapBefore(a)) ctx.moveTo(coords[a].x, coords[a].yJoint);
-        else ctx.lineTo(coords[a].x, coords[a].yJoint);
-      }
-      ctx.stroke();
-      ctx.restore();
-
-      for (var d = 0; d < coords.length; d++) {
-        var cd = coords[d];
-        var isHover = d === state.hoverIdx;
-        if (cd.yBubble !== null) {
-          ctx.fillStyle = "#f59e0b";
-          ctx.beginPath();
-          ctx.arc(cd.x, cd.yBubble, isHover ? 4.8 : 2.8, 0, Math.PI * 2);
-          ctx.fill();
-        }
-        var conf = String(cd.pt.confluence_state || "");
-        ctx.fillStyle = cd.pt.status === "pending"
-          ? "#fbbf24"
-          : (conf === "CONFLICTED" ? "#fb7185" : "#10b981");
-        ctx.beginPath();
-        ctx.arc(cd.x, cd.yJoint, isHover ? 6 : 3.8, 0, Math.PI * 2);
-        ctx.fill();
-      }
-      var lastRow = prepared[prepared.length - 1];
-      drawFutureZoneAndTag(ctx, pad, plotW, plotH, coords, "yJoint", fmtToman(lastRow.jChg, true) + " ت", "#10b981");
-      return true;
     }
 
-    var pts = (state.doc && state.doc.points) ? state.doc.points : [];
-    if (!pts.length) {
-      state.coords = [];
-      if (emptyEl) {
-        emptyEl.textContent = (state.doc && state.doc.error) ? state.doc.error : "هنوز داده‌ای برای این افق در بازه انتخابی ثبت نشده است.";
-        emptyEl.hidden = false;
-      }
-      return false;
-    }
-    if (emptyEl) emptyEl.hidden = true;
-    if (noteEl) {
-      noteEl.textContent = isChampionModel()
-        ? "در افق انتخابی فقط مدل حباب فعال است (نمای تغییر مورد انتظار حباب). برای مقایسه دو مدل، افق ۶۰ دقیقه یا ۴ ساعت را انتخاب کنید."
-        : ("مدل فعال: " + modelLabelFa(state.model) + " · تغییر مورد انتظار حول صفر برای همین مدل.");
-    }
-    var fyVals = [0];
-    for (var fi = 0; fi < pts.length; fi++) fyVals.push(Number(pts[fi].pred_change_toman));
-    var fMinY = Math.min.apply(null, fyVals);
-    var fMaxY = Math.max.apply(null, fyVals);
-    var fSpanY = Math.max(80000, fMaxY - fMinY);
-    fMinY -= fSpanY * 0.18;
-    fMaxY += fSpanY * 0.18;
-    var tsFD = makeCompressedTimeScale(pts, pad.left, plotW);
-    function xOfFD(t) { return tsFD.xOf(t); }
-    function yOfFD(v) { return pad.top + (1 - (v - fMinY) / (fMaxY - fMinY)) * plotH; }
-    drawChartAxes(ctx, pad, plotW, plotH, fMinY, fMaxY, xOfFD, pts, function (val) { return fmtToman(val, true) + " ت"; }, tsFD);
-    var fyZero = yOfFD(0);
-    ctx.save();
-    ctx.setLineDash([4, 4]);
-    ctx.strokeStyle = "rgba(226, 232, 240, 0.45)";
-    ctx.beginPath(); ctx.moveTo(pad.left, fyZero); ctx.lineTo(pad.left + plotW, fyZero); ctx.stroke();
-    ctx.restore();
-    var fdCoords = [];
-    for (var fk = 0; fk < pts.length; fk++) {
-      var fpk = pts[fk];
-      var aVal = (fpk.actual_bubble_toman !== null && fpk.origin_bubble_toman !== undefined) ? (Number(fpk.actual_bubble_toman) - Number(fpk.origin_bubble_toman)) : null;
-      fdCoords.push({
-        kind: "bubble_delta_fallback",
-        x: xOfFD(Number(fpk.target_epoch)),
-        yPred: yOfFD(Number(fpk.pred_change_toman)),
-        yAct: aVal !== null ? yOfFD(Math.max(fMinY, Math.min(fMaxY, aVal))) : null,
-        aChg: aVal,
-        pt: fpk
+    var coords = [];
+    for (var ci = 0; ci < slots.length; ci++) {
+      var slC = slots[ci];
+      coords.push({
+        kind: "unified_" + mode,
+        mode: mode,
+        x: xOf(slC.target_epoch),
+        slot: slC,
+        pt: slC.primaryPt || { target_epoch: slC.target_epoch, status: slC.status }
       });
     }
-    state.coords = fdCoords;
-    ctx.save();
-    ctx.setLineDash([6, 4]);
-    ctx.strokeStyle = "#f59e0b";
-    ctx.lineWidth = 2.1;
-    ctx.beginPath();
-    for (var fa = 0; fa < fdCoords.length; fa++) {
-      if (fa === 0 || tsFD.isGapBefore(fa)) ctx.moveTo(fdCoords[fa].x, fdCoords[fa].yPred);
-      else ctx.lineTo(fdCoords[fa].x, fdCoords[fa].yPred);
+    state.coords = coords;
+
+    if (mode === "joint_delta") {
+      var yZeroD = yOf(0);
+      var barW = Math.max(3, Math.min(9, Math.floor(plotW / Math.max(12, coords.length * 1.8))));
+      for (var ri = 0; ri < coords.length; ri++) {
+        var cr = coords[ri];
+        var aChg = cr.slot.actual_delta_toman;
+        if (aChg === null || aChg === undefined || !isFinite(aChg)) continue;
+        var clamped = Math.max(minY, Math.min(maxY, aChg));
+        var yActD = yOf(clamped);
+        ctx.fillStyle = aChg >= 0 ? "rgba(6, 182, 212, 0.22)" : "rgba(244, 63, 94, 0.22)";
+        ctx.fillRect(cr.x - barW * 0.5, Math.min(yZeroD, yActD), barW, Math.max(2, Math.abs(yActD - yZeroD)));
+        if (clamped !== aChg) {
+          ctx.fillStyle = aChg >= 0 ? "#22d3ee" : "#fb7185";
+          ctx.fillRect(cr.x - barW * 0.5, aChg >= 0 ? pad.top : (pad.top + plotH - 2), barW, 2);
+        }
+      }
     }
-    ctx.stroke();
-    ctx.restore();
-    for (var fd = 0; fd < fdCoords.length; fd++) {
-      ctx.fillStyle = "#f59e0b";
+
+    if (mode === "bubble" && !isModelFaded(state.model)) {
+      var pendingGroups = [];
+      var grpBuf = [];
+      for (var kp = 0; kp < coords.length; kp++) {
+        var ptB = coords[kp].slot.byModel[state.model];
+        var hasBand = Boolean(ptB && ptB.status === "pending" && ptB.sigma_toman);
+        if (!hasBand) {
+          if (grpBuf.length) { pendingGroups.push(grpBuf); grpBuf = []; }
+          continue;
+        }
+        if (grpBuf.length && ts.isGapBefore(kp)) {
+          pendingGroups.push(grpBuf);
+          grpBuf = [];
+        }
+        grpBuf.push({ x: coords[kp].x, pt: ptB });
+      }
+      if (grpBuf.length) pendingGroups.push(grpBuf);
+      if (pendingGroups.length) {
+        ctx.save();
+        ctx.fillStyle = "rgba(245, 158, 11, 0.14)";
+        var yClamp = function (v) { return Math.max(pad.top, Math.min(pad.top + plotH, yOf(v))); };
+        for (var pgi = 0; pgi < pendingGroups.length; pgi++) {
+          var grp = pendingGroups[pgi];
+          ctx.beginPath();
+          for (var gm = 0; gm < grp.length; gm++) {
+            var yHi = yClamp(Number(grp[gm].pt.pred_bubble_toman) + Number(grp[gm].pt.sigma_toman));
+            if (gm === 0) ctx.moveTo(grp[gm].x - (grp.length === 1 ? 10 : 0), yHi);
+            else ctx.lineTo(grp[gm].x, yHi);
+          }
+          if (grp.length === 1) {
+            var g0 = grp[0];
+            ctx.lineTo(g0.x + 10, yClamp(Number(g0.pt.pred_bubble_toman) + Number(g0.pt.sigma_toman)));
+            ctx.lineTo(g0.x + 10, yClamp(Number(g0.pt.pred_bubble_toman) - Number(g0.pt.sigma_toman)));
+            ctx.lineTo(g0.x - 10, yClamp(Number(g0.pt.pred_bubble_toman) - Number(g0.pt.sigma_toman)));
+          } else {
+            for (var gm2 = grp.length - 1; gm2 >= 0; gm2--) {
+              ctx.lineTo(grp[gm2].x, yClamp(Number(grp[gm2].pt.pred_bubble_toman) - Number(grp[gm2].pt.sigma_toman)));
+            }
+          }
+          ctx.closePath();
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+    }
+
+    var ghostSeries = [];
+    var regularSeries = [];
+    var primarySeries = [];
+    for (var pi = 0; pi < seriesList.length; pi++) {
+      var ps = seriesList[pi];
+      if (isModelFaded(ps.id)) {
+        if (state.fadeMode === "ghost") ghostSeries.push(ps);
+      } else if (isPrimarySeries(ps.id)) {
+        primarySeries.push(ps);
+      } else {
+        regularSeries.push(ps);
+      }
+    }
+    var orderedPasses = ghostSeries.concat(regularSeries, primarySeries);
+
+    function drawOneSeries(ser, isGhost) {
+      ctx.save();
+      ctx.globalAlpha = isGhost ? 0.15 : (isPrimarySeries(ser.id) ? 1.0 : 0.92);
+      ctx.strokeStyle = ser.meta.color;
+      ctx.lineWidth = isGhost ? 1.2 : ser.meta.width;
+      if (ser.meta.dash && ser.meta.dash.length) ctx.setLineDash(ser.meta.dash);
       ctx.beginPath();
-      ctx.arc(fdCoords[fd].x, fdCoords[fd].yPred, fd === state.hoverIdx ? 5.5 : 3.2, 0, Math.PI * 2);
-      ctx.fill();
+      var started = false;
+      for (var i = 0; i < coords.length; i++) {
+        var pt = coords[i].slot.byModel[ser.id];
+        var val = getSeriesVal(ser.id, pt, mode);
+        if (val === null) {
+          started = false;
+          continue;
+        }
+        var yy = yOf(val);
+        if (!started || ts.isGapBefore(i)) {
+          ctx.moveTo(coords[i].x, yy);
+          started = true;
+        } else {
+          ctx.lineTo(coords[i].x, yy);
+        }
+      }
+      ctx.stroke();
+
+      if (!isGhost) {
+        var rBase = isPrimarySeries(ser.id) ? 3.5 : 2.5;
+        ctx.setLineDash([]);
+        for (var d = 0; d < coords.length; d++) {
+          var dPt = coords[d].slot.byModel[ser.id];
+          var dVal = getSeriesVal(ser.id, dPt, mode);
+          if (dVal === null) continue;
+          ctx.fillStyle = ser.meta.color;
+          ctx.beginPath();
+          ctx.arc(coords[d].x, yOf(dVal), d === state.hoverIdx ? (rBase + 2.2) : rBase, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      ctx.restore();
     }
-    drawFutureZoneAndTag(ctx, pad, plotW, plotH, fdCoords, "yPred", fmtToman(pts[pts.length - 1].pred_change_toman, true) + " ت", "#f59e0b");
+
+    for (var op = 0; op < orderedPasses.length; op++) {
+      drawOneSeries(orderedPasses[op], isModelFaded(orderedPasses[op].id));
+    }
+
+    if (mode !== "joint_delta") {
+      ctx.save();
+      ctx.strokeStyle = "#06b6d4";
+      ctx.lineWidth = 2.7;
+      ctx.beginPath();
+      var actStarted = false;
+      for (var ai = 0; ai < coords.length; ai++) {
+        var aRaw = (mode === "bubble") ? coords[ai].slot.actual_bubble_toman : coords[ai].slot.actual_abshodeh_toman;
+        if (aRaw === null || aRaw === undefined || !isFinite(aRaw)) {
+          actStarted = false;
+          continue;
+        }
+        var aY = yOf(aRaw);
+        if (!actStarted || ts.isGapBefore(ai)) {
+          ctx.moveTo(coords[ai].x, aY);
+          actStarted = true;
+        } else {
+          ctx.lineTo(coords[ai].x, aY);
+        }
+      }
+      ctx.stroke();
+      for (var ad = 0; ad < coords.length; ad++) {
+        var adRaw = (mode === "bubble") ? coords[ad].slot.actual_bubble_toman : coords[ad].slot.actual_abshodeh_toman;
+        if (adRaw === null || adRaw === undefined || !isFinite(adRaw)) continue;
+        ctx.fillStyle = "#22d3ee";
+        ctx.beginPath();
+        ctx.arc(coords[ad].x, yOf(adRaw), ad === state.hoverIdx ? 5.8 : 3.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    var tagSeries = null;
+    if (primarySeries.length) tagSeries = primarySeries[primarySeries.length - 1];
+    else if (regularSeries.length) tagSeries = regularSeries[regularSeries.length - 1];
+    var tagY = null;
+    var tagTxt = "";
+    var tagClr = "#10b981";
+    if (tagSeries) {
+      for (var ti = coords.length - 1; ti >= 0; ti--) {
+        var tVal = getSeriesVal(tagSeries.id, coords[ti].slot.byModel[tagSeries.id], mode);
+        if (tVal !== null) {
+          tagY = yOf(tVal);
+          tagTxt = fmtToman(tVal, mode !== "joint_price") + " ت";
+          tagClr = tagSeries.meta.color;
+          break;
+        }
+      }
+    }
+    var taggedCoords = coords.map(function (c) {
+      var vTop = tagSeries ? getSeriesVal(tagSeries.id, c.slot.byModel[tagSeries.id], mode) : null;
+      return {
+        x: c.x,
+        pt: c.pt,
+        yTag: vTop !== null ? yOf(vTop) : tagY
+      };
+    });
+    drawFutureZoneAndTag(ctx, pad, plotW, plotH, taggedCoords, "yTag", tagTxt, tagClr);
     return true;
+  }
+
+  function drawJointPriceChart(ctx, width, height, emptyEl) {
+    return drawUnifiedSeriesChart(ctx, width, height, emptyEl, "joint_price");
+  }
+
+  function drawJointDeltaChart(ctx, width, height, emptyEl) {
+    return drawUnifiedSeriesChart(ctx, width, height, emptyEl, "joint_delta");
   }
 
   function drawChart() {
@@ -9339,7 +9575,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
 
     var rect = wrap.getBoundingClientRect();
     var width = Math.max(320, Math.floor(rect.width || 800));
-    var height = Math.max(260, Math.floor(rect.height || 340));
+    var height = Math.max(260, Math.floor(rect.height || 380));
     var dpr = window.devicePixelRatio || 1;
     canvas.width = Math.floor(width * dpr);
     canvas.height = Math.floor(height * dpr);
@@ -9349,232 +9585,18 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, width, height);
 
-    if (state.chartMode === "joint_price" || state.chartMode === "joint_delta") {
-      var padJ = { left: 16, right: 102, top: 24, bottom: 38 };
-      var plotHJ = Math.max(80, height - padJ.top - padJ.bottom);
-      var okJ = (state.chartMode === "joint_delta")
-        ? drawJointDeltaChart(ctx, width, height, emptyEl)
-        : drawJointPriceChart(ctx, width, height, emptyEl);
-      if (okJ && state.hoverIdx >= 0 && state.hoverIdx < state.coords.length) {
-        var chJ = state.coords[state.hoverIdx];
-        ctx.save();
-        ctx.strokeStyle = "rgba(248, 250, 252, 0.35)";
-        ctx.setLineDash([3, 3]);
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.moveTo(chJ.x, padJ.top);
-        ctx.lineTo(chJ.x, padJ.top + plotHJ);
-        ctx.stroke();
-        ctx.restore();
-      }
-      renderHud(state.hoverIdx);
-      return;
-    }
-
-    var noteEl = document.getElementById("bs-chart-note");
-    if (noteEl) noteEl.textContent = "روی نمودار حرکت کنید تا مقدار دقیق حباب پیش‌بینی‌شده و واقعی هر ساعت نمایش داده شود.";
-
-    var pts = (state.doc && state.doc.points) ? state.doc.points : [];
-    if (!pts.length) {
-      state.coords = [];
-      if (emptyEl) {
-        emptyEl.textContent = (state.doc && state.doc.error) ? state.doc.error : "هنوز داده‌ای برای این افق در بازه انتخابی ثبت نشده است.";
-        emptyEl.hidden = false;
-      }
-      return;
-    }
-    if (emptyEl) emptyEl.hidden = true;
-
-    var pad = { left: 16, right: 92, top: 24, bottom: 38 };
-    var plotW = Math.max(80, width - pad.left - pad.right);
+    var pad = { left: 16, right: 104, top: 24, bottom: 38 };
     var plotH = Math.max(80, height - pad.top - pad.bottom);
-
-    var yVals = [];
-    var maturedCnt = 0;
-    for (var mi = 0; mi < pts.length; mi++) {
-      if (pts[mi].actual_bubble_toman !== null && pts[mi].actual_bubble_toman !== undefined) {
-        maturedCnt += 1;
-      }
+    var ok = false;
+    if (state.chartMode === "joint_delta") {
+      ok = drawJointDeltaChart(ctx, width, height, emptyEl);
+    } else if (state.chartMode === "bubble") {
+      ok = drawUnifiedSeriesChart(ctx, width, height, emptyEl, "bubble");
+    } else {
+      ok = drawJointPriceChart(ctx, width, height, emptyEl);
     }
-    if (noteEl && pts.length) {
-      if (!isChampionModel() && maturedCnt === 0) {
-        noteEl.textContent = "مدل فعال: " + modelLabelFa(state.model) + " — تازه‌فعال‌شده است؛ تاکنون " + toFa(pts.length) + " پیش‌بینی از ساعت " + toFa(pts[0].origin_time || "") + " ثبت شده و اولین تسویه واقعی ساعت " + toFa(pts[0].target_time || "") + " انجام می‌شود.";
-      } else if (!isChampionModel()) {
-        noteEl.textContent = "مدل فعال: " + modelLabelFa(state.model) + " · روی نمودار حرکت کنید تا جزئیات هر نقطه نمایش داده شود.";
-      }
-    }
-    for (var i = 0; i < pts.length; i++) {
-      var p = pts[i];
-      yVals.push(Number(p.pred_bubble_toman));
-      if (maturedCnt > 0 && p.status === "pending" && p.sigma_toman) {
-        yVals.push(Number(p.pred_bubble_toman) + Number(p.sigma_toman));
-        yVals.push(Number(p.pred_bubble_toman) - Number(p.sigma_toman));
-      }
-      if (p.actual_bubble_toman !== null && p.actual_bubble_toman !== undefined) {
-        yVals.push(Number(p.actual_bubble_toman));
-      }
-    }
-    var minY = Math.min.apply(null, yVals);
-    var maxY = Math.max.apply(null, yVals);
-    if (minY > 0 && minY < 400000) minY = 0;
-    if (maxY < 0 && maxY > -400000) maxY = 0;
-    var spanY = Math.max(150000, maxY - minY);
-    minY -= spanY * 0.14;
-    maxY += spanY * 0.14;
-
-    var tsB = makeCompressedTimeScale(pts, pad.left, plotW);
-
-    function xOf(t) {
-      return tsB.xOf(t);
-    }
-    function yOf(v) {
-      return pad.top + (1 - (v - minY) / (maxY - minY)) * plotH;
-    }
-
-    drawChartAxes(ctx, pad, plotW, plotH, minY, maxY, xOf, pts, function (val) {
-      return fmtToman(val, true) + " ت";
-    }, tsB);
-
-    if (minY <= 0 && maxY >= 0) {
-      var yZero = yOf(0);
-      ctx.save();
-      ctx.setLineDash([4, 4]);
-      ctx.strokeStyle = "rgba(226, 232, 240, 0.35)";
-      ctx.beginPath();
-      ctx.moveTo(pad.left, yZero);
-      ctx.lineTo(pad.left + plotW, yZero);
-      ctx.stroke();
-      ctx.restore();
-    }
-
-    var coords = [];
-    for (var k = 0; k < pts.length; k++) {
-      var pk = pts[k];
-      var xk = xOf(Number(pk.target_epoch));
-      var yPred = yOf(Number(pk.pred_bubble_toman));
-      var yAct = (pk.actual_bubble_toman !== null && pk.actual_bubble_toman !== undefined)
-        ? yOf(Number(pk.actual_bubble_toman))
-        : null;
-      coords.push({ kind: "bubble", x: xk, yPred: yPred, yAct: yAct, pt: pk });
-    }
-    state.coords = coords;
-
-    var pendingCoords = [];
-    for (var kp = 0; kp < coords.length; kp++) {
-      if (coords[kp].pt.status === "pending" && coords[kp].pt.sigma_toman) {
-        pendingCoords.push({ c: coords[kp], idx: kp });
-      }
-    }
-    if (pendingCoords.length >= 1) {
-      var pendingGroups = [];
-      var groupBuf = [];
-      for (var pg = 0; pg < pendingCoords.length; pg++) {
-        var separated = (pg > 0) && (
-          tsB.isGapBefore(pendingCoords[pg].idx) ||
-          pendingCoords[pg].idx !== pendingCoords[pg - 1].idx + 1
-        );
-        if (separated && groupBuf.length) {
-          pendingGroups.push(groupBuf);
-          groupBuf = [];
-        }
-        groupBuf.push(pendingCoords[pg].c);
-      }
-      if (groupBuf.length) pendingGroups.push(groupBuf);
-      ctx.save();
-      ctx.fillStyle = "rgba(245, 158, 11, 0.14)";
-      var yBandClamp = function (v) {
-        return Math.max(pad.top, Math.min(pad.top + plotH, yOf(v)));
-      };
-      for (var pgi = 0; pgi < pendingGroups.length; pgi++) {
-        var grp = pendingGroups[pgi];
-        ctx.beginPath();
-        for (var m = 0; m < grp.length; m++) {
-          var cm = grp[m];
-          var yHi = yBandClamp(Number(cm.pt.pred_bubble_toman) + Number(cm.pt.sigma_toman));
-          if (m === 0) ctx.moveTo(cm.x - (grp.length === 1 ? 10 : 0), yHi);
-          else ctx.lineTo(cm.x, yHi);
-        }
-        if (grp.length === 1) {
-          var c0 = grp[0];
-          ctx.lineTo(c0.x + 10, yBandClamp(Number(c0.pt.pred_bubble_toman) + Number(c0.pt.sigma_toman)));
-          ctx.lineTo(c0.x + 10, yBandClamp(Number(c0.pt.pred_bubble_toman) - Number(c0.pt.sigma_toman)));
-          ctx.lineTo(c0.x - 10, yBandClamp(Number(c0.pt.pred_bubble_toman) - Number(c0.pt.sigma_toman)));
-        } else {
-          for (var m2 = grp.length - 1; m2 >= 0; m2--) {
-            var cm2 = grp[m2];
-            ctx.lineTo(cm2.x, yBandClamp(Number(cm2.pt.pred_bubble_toman) - Number(cm2.pt.sigma_toman)));
-          }
-        }
-        ctx.closePath();
-        ctx.fill();
-      }
-      ctx.restore();
-    }
-
-    for (var e = 0; e < coords.length; e++) {
-      var ce = coords[e];
-      if (ce.yAct === null) continue;
-      var ok = ce.pt.dir_hit === 1 || (ce.pt.abs_error_toman <= ce.pt.sigma_toman);
-      ctx.strokeStyle = ok ? "rgba(16, 185, 129, 0.45)" : "rgba(244, 63, 94, 0.45)";
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(ce.x, ce.yPred);
-      ctx.lineTo(ce.x, ce.yAct);
-      ctx.stroke();
-    }
-
-    ctx.save();
-    ctx.setLineDash([6, 4]);
-    ctx.strokeStyle = "#f59e0b";
-    ctx.lineWidth = 2.2;
-    ctx.beginPath();
-    for (var a = 0; a < coords.length; a++) {
-      if (a === 0 || tsB.isGapBefore(a)) ctx.moveTo(coords[a].x, coords[a].yPred);
-      else ctx.lineTo(coords[a].x, coords[a].yPred);
-    }
-    ctx.stroke();
-    ctx.restore();
-
-    ctx.save();
-    ctx.strokeStyle = "#06b6d4";
-    ctx.lineWidth = 2.5;
-    var started = false;
-    ctx.beginPath();
-    for (var b = 0; b < coords.length; b++) {
-      if (coords[b].yAct === null) {
-        started = false;
-        continue;
-      }
-      if (!started || tsB.isGapBefore(b)) {
-        ctx.moveTo(coords[b].x, coords[b].yAct);
-        started = true;
-      } else {
-        ctx.lineTo(coords[b].x, coords[b].yAct);
-      }
-    }
-    ctx.stroke();
-    ctx.restore();
-
-    for (var d = 0; d < coords.length; d++) {
-      var cd = coords[d];
-      var isHover = d === state.hoverIdx;
-      ctx.fillStyle = "#f59e0b";
-      ctx.beginPath();
-      ctx.arc(cd.x, cd.yPred, isHover ? 5.5 : 3.2, 0, Math.PI * 2);
-      ctx.fill();
-      if (cd.yAct !== null) {
-        ctx.fillStyle = "#22d3ee";
-        ctx.beginPath();
-        ctx.arc(cd.x, cd.yAct, isHover ? 5.5 : 3.5, 0, Math.PI * 2);
-        ctx.fill();
-      }
-    }
-
-    var lastB = pts[pts.length - 1];
-    drawFutureZoneAndTag(ctx, pad, plotW, plotH, coords, "yPred", fmtToman(lastB.pred_bubble_toman, true) + " ت", "#f59e0b");
-
-    if (state.hoverIdx >= 0 && state.hoverIdx < coords.length) {
-      var ch = coords[state.hoverIdx];
+    if (ok && state.hoverIdx >= 0 && state.hoverIdx < state.coords.length) {
+      var ch = state.coords[state.hoverIdx];
       ctx.save();
       ctx.strokeStyle = "rgba(248, 250, 252, 0.35)";
       ctx.setLineDash([3, 3]);
@@ -9593,57 +9615,48 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     if (!hud) return;
     hud.hidden = false;
     if (!state.coords.length) {
-      hud.innerHTML = "<span class='bs-hud-chip'>با بارگذاری نقاط تایم‌لاین، مشخصات آخرین نقطه پیشِ رو در این نوار نمایش داده می‌شود (بدون پوشاندن نمودار).</span>";
+      hud.innerHTML = "<span class='bs-hud-chip'>با بارگذاری نقاط تایم‌لاین، مشخصات آخرین نقطه پیشِ رو و مقایسه مدل‌ها در این نوار نمایش داده می‌شود.</span>";
       return;
     }
     var isHover = idx >= 0 && idx < state.coords.length;
     var effIdx = isHover ? idx : (state.coords.length - 1);
     var item = state.coords[effIdx];
-    var pt = item.pt;
-    var prefixTxt = isHover ? "نقطه انتخابی" : (pt.status === "pending" ? "آخرین نقطه پیشِ رو" : "آخرین نقطه");
-    var prefixBadge = "<span class='bs-hud-badge'>" + prefixTxt + " · " + toFa(pt.target_jalali || "") + "</span>";
+    var sl = item.slot;
+    var mode = item.mode || state.chartMode;
+    var list = state.seriesList || getAvailableSeries(state.doc, mode);
+    var prefixTxt = isHover ? "نقطه انتخابی" : (sl.status === "pending" ? "آخرین نقطه پیشِ رو" : "آخرین نقطه");
+    var chips = [
+      "<span class='bs-hud-badge'>" + prefixTxt + " · " + toFa(sl.target_jalali || "") + (sl.crosses_overnight ? " (شبانه)" : "") + "</span>"
+    ];
 
-    if (item.kind === "joint_price" || item.kind === "joint_delta") {
-      var jChg = (item.jChg !== undefined) ? item.jChg : pt.joint_change_toman;
-      var bChg = (item.bChg !== undefined) ? item.bChg : pt.bubble_change_toman;
-      var jErr = (pt.joint_err_toman !== null && pt.joint_err_toman !== undefined) ? (" · خطا: " + fmtToman(pt.joint_err_toman, true) + " ت") : "";
-      var actualHtml = (pt.actual_abshodeh_toman !== null && pt.actual_abshodeh_toman !== undefined)
-        ? ("<span class='bs-hud-chip'>واقعی: <strong class='bs-cyan'>" + fmtToman(pt.actual_abshodeh_toman, false) + " ت</strong>"
-          + (item.aChg !== null && item.aChg !== undefined ? (" (" + fmtToman(item.aChg, true) + " ت)") : "") + "</span>")
-        : ("<span class='bs-hud-chip bs-amber'>در انتظار تحقق تا ساعت " + toFa(pt.target_time || "—") + "</span>");
-      hud.innerHTML = prefixBadge
-        + "<span class='bs-hud-chip'>مبنا: <strong>" + fmtToman(pt.origin_abshodeh_toman, false) + " ت</strong> (ثبت " + toFa(pt.origin_time || "") + ")</span>"
-        + "<span class='bs-hud-chip'>ترکیبی: <strong class='bs-emerald'>" + fmtToman(pt.joint_pred_toman, false) + " ت</strong> (" + fmtToman(jChg, true) + " ت" + jErr + ")</span>"
-        + "<span class='bs-hud-chip'>حباب‌تنها: <strong class='bs-amber'>" + fmtToman(pt.bubble_only_pred_toman, false) + " ت</strong> (" + fmtToman(bChg, true) + " ت)</span>"
-        + actualHtml
-        + "<span class='bs-hud-chip'>" + esc(pt.herat_regime_fa || "—") + " · " + esc(pt.confluence_fa || "—") + " · " + esc(pt.risk_gate_fa || "—") + "</span>";
-      return;
+    var actVal = (mode === "bubble")
+      ? sl.actual_bubble_toman
+      : ((mode === "joint_delta") ? sl.actual_delta_toman : sl.actual_abshodeh_toman);
+    if (actVal !== null && actVal !== undefined && isFinite(actVal)) {
+      chips.push(
+        "<span class='bs-hud-chip'><i class='bs-pill-dot' style='background:#22d3ee'></i> واقعی: <strong class='bs-cyan'>" + fmtToman(actVal, mode !== "joint_price") + " ت</strong></span>"
+      );
+    } else {
+      chips.push("<span class='bs-hud-chip bs-amber'>در انتظار تحقق تا ساعت " + toFa(sl.target_time || "—") + "</span>");
     }
 
-    if (item.kind === "bubble_price_fallback" || item.kind === "bubble_delta_fallback") {
-      var fAct = (pt.target_abshodeh_toman !== null && pt.target_abshodeh_toman !== undefined)
-        ? ("<span class='bs-hud-chip'>واقعی: <strong class='bs-cyan'>" + fmtToman(pt.target_abshodeh_toman, false) + " ت</strong></span>")
-        : ("<span class='bs-hud-chip bs-amber'>در انتظار تسویه ساعت " + toFa(pt.target_time) + "</span>");
-      hud.innerHTML = prefixBadge
-        + "<span class='bs-hud-chip'>ثبت: " + toFa(pt.origin_time) + "</span>"
-        + "<span class='bs-hud-chip'>پیش‌بینی حباب‌تنها: <strong class='bs-amber'>" + fmtToman(pt.pred_abshodeh_toman, false) + " ت</strong> (" + fmtToman(pt.pred_change_toman, true) + " ت)</span>"
-        + fAct;
-      return;
+    var drawnChips = 0;
+    for (var s = 0; s < list.length; s++) {
+      var ser = list[s];
+      if (isModelFaded(ser.id)) continue;
+      var pt = sl.byModel[ser.id];
+      var val = getSeriesVal(ser.id, pt, mode);
+      if (val === null) continue;
+      drawnChips += 1;
+      chips.push(
+        "<span class='bs-hud-chip'><i class='bs-pill-dot' style='background:" + esc(ser.meta.color) + "'></i> "
+        + esc(ser.meta.label) + ": <strong style='color:" + esc(ser.meta.color) + "'>" + fmtToman(val, mode !== "joint_price") + " ت</strong></span>"
+      );
     }
-
-    var actRow = (pt.actual_bubble_toman !== null)
-      ? ("<span class='bs-hud-chip'>حباب واقعی (x): <strong class='bs-cyan'>" + fmtToman(pt.actual_bubble_toman, true) + " ت</strong></span>"
-        + "<span class='bs-hud-chip'>اختلاف: <strong class='" + (Math.abs(pt.error_toman) <= pt.sigma_toman ? "bs-pos" : "bs-neg") + "'>" + fmtToman(pt.error_toman, true) + " ت</strong></span>")
-      : ("<span class='bs-hud-chip bs-amber'>در انتظار تسویه " + toFa(pt.target_time) + " (" + esc(pt.predicted_state_fa) + ": " + fmtPct(pt.prob_toward_parity) + ")</span>");
-    var jointRow = (pt.joint && pt.joint.joint_pred_toman !== undefined)
-      ? ("<span class='bs-hud-chip'>هدف ترکیبی: <strong class='bs-emerald'>" + fmtToman(pt.joint.joint_pred_toman, false) + " ت</strong> (" + esc(pt.joint.confluence_fa || "—") + ")</span>")
-      : "";
-
-    hud.innerHTML = prefixBadge
-      + "<span class='bs-hud-chip'>ثبت: " + toFa(pt.origin_time) + "</span>"
-      + "<span class='bs-hud-chip'>حباب پیش‌بینی (n): <strong class='bs-amber'>" + fmtToman(pt.pred_bubble_toman, true) + " ت</strong></span>"
-      + actRow
-      + jointRow;
+    if (drawnChips === 0) {
+      chips.push("<span class='bs-hud-chip'>همه مدل‌ها محو هستند — روی نام یک مدل یا «نمایش همه» کلیک کنید.</span>");
+    }
+    hud.innerHTML = chips.join("");
   }
 
   function compBadgeClass(kind, value) {
@@ -9892,6 +9905,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
       }
     }
     renderChartLegend();
+    renderModelPills();
     renderComplementary(doc);
     renderUpcomingStrip(doc);
     var sum = doc.summary || {};
@@ -10070,6 +10084,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
         var targetH = btn.getAttribute("data-bs-focus-joint") || "60m";
         state.horizon = targetH;
         state.chartMode = "joint_price";
+        state.fadedModels.joint_ta = false;
         state.hoverIdx = -1;
         renderHud(-1);
         syncHorizonButtons(targetH);
@@ -10119,8 +10134,52 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     if (mSel) {
       mSel.addEventListener("change", function () {
         state.model = mSel.value || "regime_ensemble_v2";
+        state.fadedModels[state.model] = false;
         syncChartModeButtons();
         loadTimeline();
+      });
+    }
+    var pillsHost = document.getElementById("bs-model-pills");
+    if (pillsHost) {
+      pillsHost.addEventListener("click", function (ev) {
+        var btn = ev.target.closest("[data-bs-toggle-model]");
+        if (!btn) return;
+        var mId = btn.getAttribute("data-bs-toggle-model");
+        if (!mId) return;
+        state.fadedModels[mId] = !isModelFaded(mId);
+        renderModelPills();
+        drawChart();
+      });
+    }
+    var fadeBtns = document.getElementById("bs-fade-mode-btns");
+    if (fadeBtns) {
+      fadeBtns.addEventListener("click", function (ev) {
+        var btn = ev.target.closest("[data-bs-fade-mode]");
+        if (!btn) return;
+        state.fadeMode = btn.getAttribute("data-bs-fade-mode") || "hide";
+        renderModelPills();
+        drawChart();
+      });
+    }
+    var presetBtns = document.getElementById("bs-series-preset-btns");
+    if (presetBtns) {
+      presetBtns.addEventListener("click", function (ev) {
+        var btn = ev.target.closest("[data-bs-series-preset]");
+        if (!btn) return;
+        var preset = btn.getAttribute("data-bs-series-preset") || "all";
+        var list = getAvailableSeries(state.doc, state.chartMode);
+        for (var pi = 0; pi < list.length; pi++) {
+          var sid = list[pi].id;
+          if (preset === "all") {
+            state.fadedModels[sid] = false;
+          } else if (preset === "only_primary") {
+            state.fadedModels[sid] = (sid !== state.model);
+          } else if (preset === "only_actual") {
+            state.fadedModels[sid] = true;
+          }
+        }
+        renderModelPills();
+        drawChart();
       });
     }
     var rBtn = document.getElementById("bs-refresh-btn");
@@ -12824,6 +12883,7 @@ def render_page(
     charts_data_path: str = "/charts/data.json",
     bubble_shadow_path: str = "/bubble-shadow",
     bubble_shadow_data_path: str = "/bubble-shadow/data.json",
+    offer_rent_time_v2_path: str | None = None,
 ) -> bytes:
     generated = fa_datetime(state.get("generated_at_utc"))
     window_start = fa_datetime(state.get("window_start_utc"))
@@ -13026,6 +13086,7 @@ def render_page(
         bubble_shadow_panel_html = render_bubble_shadow_panel(
             bubble_shadow_path=bubble_shadow_path,
             bubble_shadow_data_path=bubble_shadow_data_path,
+            offer_rent_time_v2_path=offer_rent_time_v2_path,
             autostart=bubble_shadow_active,
         )
         activity_html = (
@@ -15659,6 +15720,7 @@ def handler_factory(
                     charts_data_path=charts_data_path,
                     bubble_shadow_path=bubble_shadow_path,
                     bubble_shadow_data_path=bubble_shadow_data_path,
+                    offer_rent_time_v2_path=offer_rent_time_v2_path,
                 )
                 self._headers(HTTPStatus.OK, "text/html; charset=utf-8", len(body))
                 self.wfile.write(body)
@@ -15686,6 +15748,7 @@ def handler_factory(
                     charts_data_path=charts_data_path,
                     bubble_shadow_path=bubble_shadow_path,
                     bubble_shadow_data_path=bubble_shadow_data_path,
+                    offer_rent_time_v2_path=offer_rent_time_v2_path,
                 )
                 self._headers(HTTPStatus.OK, "text/html; charset=utf-8", len(body))
                 self.wfile.write(body)
@@ -15713,6 +15776,7 @@ def handler_factory(
                     charts_data_path=charts_data_path,
                     bubble_shadow_path=bubble_shadow_path,
                     bubble_shadow_data_path=bubble_shadow_data_path,
+                    offer_rent_time_v2_path=offer_rent_time_v2_path,
                 )
                 self._headers(HTTPStatus.OK, "text/html; charset=utf-8", len(body))
                 self.wfile.write(body)
@@ -15740,6 +15804,7 @@ def handler_factory(
                     charts_data_path=charts_data_path,
                     bubble_shadow_path=bubble_shadow_path,
                     bubble_shadow_data_path=bubble_shadow_data_path,
+                    offer_rent_time_v2_path=offer_rent_time_v2_path,
                 )
                 self._headers(HTTPStatus.OK, "text/html; charset=utf-8", len(body))
                 self.wfile.write(body)

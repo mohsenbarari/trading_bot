@@ -266,6 +266,203 @@ def load_bubble_shadow_tab_pills(
     }
 
 
+def _build_multi_model_payload(
+    raw_rows: Sequence[Sequence[Any]],
+    bar_prices: Mapping[int, tuple[float, float, float]],
+    complementary_ta: Mapping[str, Any],
+    horizon: str,
+) -> tuple[dict[str, list[dict[str, Any]]], dict[str, dict[str, Any]]]:
+    """Assemble compact multi-model series and per-model summary stats."""
+
+    ts_cache: dict[int, dict[str, str]] = {}
+
+    def _ts(ep: int) -> dict[str, str]:
+        cached = ts_cache.get(ep)
+        if cached is None:
+            cached = _format_tehran_ts(ep)
+            ts_cache[ep] = cached
+        return cached
+
+    by_model: dict[str, list[dict[str, Any]]] = {}
+    stats_acc: dict[str, dict[str, Any]] = {}
+
+    for row in raw_rows:
+        (
+            m_str,
+            bar_ep,
+            target_ep,
+            crosses_ov,
+            _start_bps,
+            parity,
+            abshodeh,
+            pred_chg_bps,
+            pred_fin_bps,
+            sigma_bps,
+            matured_utc,
+            matched_ep,
+            act_fin_bps,
+            abs_err_bps,
+            zero_err_bps,
+            dir_hit,
+        ) = row
+
+        m_key = str(m_str)
+        origin_ep_i = int(bar_ep)
+        target_ep_i = int(target_ep)
+        par_f = float(parity)
+        absh_f = float(abshodeh)
+        pred_fin_f = float(pred_fin_bps)
+        pred_chg_f = float(pred_chg_bps)
+        sig_f = float(sigma_bps)
+
+        orig_ts = _ts(origin_ep_i)
+        tgt_ts = _ts(target_ep_i)
+        orig_bub_toman = int(round(absh_f - par_f))
+        pred_bub_toman = int(round(_bubble_toman_from_bps(par_f, pred_fin_f)))
+        pred_chg_toman = pred_bub_toman - orig_bub_toman
+        pred_absh_toman = int(round(_price_from_bubble_bps(par_f, pred_fin_f)))
+        sigma_toman = int(round(sig_f * par_f / 10_000.0))
+
+        is_matured = matured_utc is not None and act_fin_bps is not None
+        status = "matured" if is_matured else "pending"
+        target_absh_toman: int | None = None
+        act_bub_toman: int | None = None
+        err_toman: int | None = None
+        price_err_toman: int | None = None
+        dir_hit_out: int | None = int(dir_hit) if dir_hit is not None else None
+
+        acc = stats_acc.setdefault(
+            m_key,
+            {
+                "matured_count": 0,
+                "pending_count": 0,
+                "errs_toman": [],
+                "price_errs_toman": [],
+                "errs_bps": [],
+                "zero_bps": [],
+                "dir_hits": [],
+            },
+        )
+
+        if is_matured:
+            acc["matured_count"] += 1
+            t_lookup = bar_prices.get(int(matched_ep)) if matched_ep is not None else None
+            target_par_f = t_lookup[1] if t_lookup is not None else par_f
+            act_bub_toman = int(round(_bubble_toman_from_bps(target_par_f, float(act_fin_bps))))
+            target_absh_toman = (
+                int(round(t_lookup[0]))
+                if t_lookup is not None
+                else int(round(target_par_f + act_bub_toman))
+            )
+            err_toman = act_bub_toman - pred_bub_toman
+            price_err_toman = target_absh_toman - pred_absh_toman
+            acc["errs_toman"].append(abs(float(err_toman)))
+            acc["price_errs_toman"].append(abs(float(price_err_toman)))
+            if abs_err_bps is not None and math.isfinite(float(abs_err_bps)):
+                acc["errs_bps"].append(float(abs_err_bps))
+            if zero_err_bps is not None and math.isfinite(float(zero_err_bps)):
+                acc["zero_bps"].append(float(zero_err_bps))
+            if dir_hit_out is not None:
+                acc["dir_hits"].append(dir_hit_out)
+        else:
+            acc["pending_count"] += 1
+
+        by_model.setdefault(m_key, []).append(
+            {
+                "origin_epoch": origin_ep_i,
+                "target_epoch": target_ep_i,
+                "crosses_overnight": bool(crosses_ov),
+                "status": status,
+                "origin_time": orig_ts["time"],
+                "origin_jalali": orig_ts["jalali_dt"],
+                "target_time": tgt_ts["time"],
+                "target_date_jalali": tgt_ts["date_jalali"],
+                "target_jalali": tgt_ts["jalali_dt"],
+                "origin_abshodeh_toman": int(round(absh_f)),
+                "origin_bubble_toman": orig_bub_toman,
+                "pred_abshodeh_toman": pred_absh_toman,
+                "pred_bubble_toman": pred_bub_toman,
+                "pred_change_toman": pred_chg_toman,
+                "pred_final_bps": round(pred_fin_f, 2),
+                "pred_change_bps": round(pred_chg_f, 2),
+                "sigma_toman": sigma_toman,
+                "target_abshodeh_toman": target_absh_toman,
+                "actual_bubble_toman": act_bub_toman,
+                "error_toman": err_toman,
+                "price_error_toman": price_err_toman,
+                "dir_hit": dir_hit_out,
+            }
+        )
+
+    ordered_series: dict[str, list[dict[str, Any]]] = {}
+    ordered_summary: dict[str, dict[str, Any]] = {}
+    model_order = list(ALLOWED_MODELS) + [k for k in by_model if k not in ALLOWED_MODELS]
+    for m_key in model_order:
+        pts_m = by_model.get(m_key)
+        if not pts_m:
+            continue
+        ordered_series[m_key] = pts_m
+        acc = stats_acc[m_key]
+        errs_t = acc["errs_toman"]
+        price_errs_t = acc["price_errs_toman"]
+        errs_b = acc["errs_bps"]
+        zero_b = acc["zero_bps"]
+        hits = acc["dir_hits"]
+        latest = max(pts_m, key=lambda p: (int(p["origin_epoch"]), int(p["target_epoch"])))
+        sum_zero = sum(zero_b)
+        ordered_summary[m_key] = {
+            "total_points": len(pts_m),
+            "matured_count": int(acc["matured_count"]),
+            "pending_count": int(acc["pending_count"]),
+            "mae_toman": int(round(sum(errs_t) / len(errs_t))) if errs_t else None,
+            "price_mae_toman": int(round(sum(price_errs_t) / len(price_errs_t)))
+            if price_errs_t
+            else None,
+            "mae_bps": round(sum(errs_b) / len(errs_b), 2) if errs_b else None,
+            "skill_pct": round(100.0 * (1.0 - (sum(errs_b) / sum_zero)), 2)
+            if errs_b and sum_zero > 0.0
+            else None,
+            "dir_acc": round(sum(hits) / len(hits), 3) if hits else None,
+            "latest_pred_abshodeh_toman": latest["pred_abshodeh_toman"],
+            "latest_pred_bubble_toman": latest["pred_bubble_toman"],
+            "latest_pred_change_toman": latest["pred_change_toman"],
+            "latest_target_time": latest["target_time"],
+            "latest_target_epoch": latest["target_epoch"],
+        }
+
+    if isinstance(complementary_ta, Mapping) and complementary_ta.get("available"):
+        by_h = complementary_ta.get("joint_series_by_horizon")
+        joint_rows = by_h.get(horizon) if isinstance(by_h, Mapping) else None
+        if isinstance(joint_rows, list) and joint_rows:
+            j_errs = [abs(float(r["joint_err_toman"])) for r in joint_rows if r.get("joint_err_toman") is not None]
+            z_errs = [abs(float(r["zero_err_toman"])) for r in joint_rows if r.get("zero_err_toman") is not None]
+            j_hits = [int(r["joint_dir_hit"]) for r in joint_rows if r.get("joint_dir_hit") is not None]
+            j_matured = sum(1 for r in joint_rows if r.get("status") == "matured")
+            j_pending = len(joint_rows) - j_matured
+            j_latest = max(
+                joint_rows,
+                key=lambda r: (int(r.get("origin_epoch") or 0), int(r.get("target_epoch") or 0)),
+            )
+            n_skill = min(len(j_errs), len(z_errs))
+            sum_z = sum(z_errs[:n_skill]) if n_skill else 0.0
+            ordered_summary["joint_ta"] = {
+                "total_points": len(joint_rows),
+                "matured_count": j_matured,
+                "pending_count": j_pending,
+                "price_mae_toman": int(round(sum(j_errs) / len(j_errs))) if j_errs else None,
+                "skill_pct": round(100.0 * (1.0 - (sum(j_errs[:n_skill]) / sum_z)), 2)
+                if n_skill and sum_z > 0.0
+                else None,
+                "dir_acc": round(sum(j_hits) / len(j_hits), 3) if j_hits else None,
+                "latest_pred_abshodeh_toman": j_latest.get("joint_pred_toman"),
+                "latest_pred_change_toman": j_latest.get("joint_change_toman"),
+                "latest_target_time": j_latest.get("target_time") or "",
+                "latest_target_epoch": j_latest.get("target_epoch"),
+            }
+
+    return ordered_series, ordered_summary
+
+
 def build_bubble_shadow_timeline_document(
     query: Mapping[str, Sequence[str]] | None = None,
     *,
@@ -302,6 +499,8 @@ def build_bubble_shadow_timeline_document(
             "allowed_horizons": list(ALLOWED_HORIZONS),
             "allowed_models": list(ALLOWED_MODELS),
             "points": [],
+            "multi_model_series": {},
+            "multi_model_summary": {},
             "latest_horizons": [],
             "summary": {},
             "complementary_ta": complementary_ta,
@@ -375,6 +574,22 @@ def build_bubble_shadow_timeline_document(
                   WHERE is_pre_maturity = 1 AND model = 'offer_seq_hybrid'
               )
             """
+        ).fetchall()
+
+        multi_rows = conn.execute(
+            """
+            SELECT model, bar_end_epoch, target_epoch, crosses_overnight,
+                   start_bubble_bps, parity_price_toman, abshodeh_price_toman,
+                   pred_change_bps, pred_final_bps, sigma_bps,
+                   matured_at_utc, matched_bar_epoch, actual_final_bps,
+                   abs_error_bps, zero_abs_error_bps, dir_hit
+            FROM shadow_predictions
+            WHERE is_pre_maturity = 1
+              AND horizon = ?
+              AND bar_end_epoch >= ?
+            ORDER BY model ASC, target_epoch ASC, bar_end_epoch ASC
+            """,
+            (horizon, cutoff_ep),
         ).fetchall()
 
         run_row = conn.execute(
@@ -704,6 +919,10 @@ def build_bubble_shadow_timeline_document(
         else 0.0
     )
 
+    multi_model_series, multi_model_summary = _build_multi_model_payload(
+        multi_rows, bar_prices, complementary_ta, horizon
+    )
+
     return {
         "available": True,
         "generated_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -713,6 +932,8 @@ def build_bubble_shadow_timeline_document(
         "allowed_horizons": list(ALLOWED_HORIZONS),
         "allowed_models": list(ALLOWED_MODELS),
         "points": points,
+        "multi_model_series": multi_model_series,
+        "multi_model_summary": multi_model_summary,
         "latest_horizons": latest_horizons,
         "latest_run": latest_run,
         "bundle_id": str(bundle_meta.get("bundle_id") or latest_run.get("bundle_id") or ""),
