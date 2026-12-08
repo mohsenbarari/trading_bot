@@ -179,6 +179,130 @@ class ShadowModeTests(unittest.TestCase):
                 self.assertIsNotNone(r["mae_bps"])
                 self.assertIsNotNone(r["transition_brier"])
 
+    def test_settlement_waits_for_target_epoch_and_closed_bars(self) -> None:
+        """Settlement must never use an unclosed/late bar before the target epoch."""
+
+        target_ep = 1_800_000_000
+        minutes = 30  # tolerance == min(600, max(300, 30 * 20)) == 600
+        tolerance = int(min(600, max(300, minutes * 20)))
+        origin_ep = target_ep - minutes * 60
+
+        def probe(name: str, epochs: list[int], *, max_bar_epoch: int | None = None):
+            root = Path(tmp_root) / name
+            root.mkdir(parents=True, exist_ok=True)
+            ledger_path = root / "shadow_ledger.sqlite3"
+            bar_epochs = np.asarray(epochs, dtype=np.int64)
+            bubbles = np.asarray(
+                [-100.0 - float(i) for i in range(bar_epochs.size)], dtype=np.float64
+            )
+            dataset = replace(self.dataset, bar_end_epoch=bar_epochs, bubble_bps=bubbles)
+            with shadow.ShadowLedger(ledger_path) as ledger:
+                ledger.record_predictions(
+                    [
+                        {
+                            "bar_end_epoch": origin_ep,
+                            "horizon": "30m",
+                            "model": "regime_ensemble_v2",
+                            "bundle_id": "shadow-settlement-probe",
+                            "minutes": minutes,
+                            "threshold_bps": 8.0,
+                            "emitted_at_utc": "2026-12-08T00:00:00+00:00",
+                            "emitted_epoch": origin_ep,
+                            "is_pre_maturity": 1,
+                            "target_epoch": target_ep,
+                            "crosses_overnight": 0,
+                            "start_bubble_bps": -100.0,
+                            "start_zone": "NEGATIVE",
+                            "parity_price_toman": 110_000_000.0,
+                            "abshodeh_price_toman": 108_900_000.0,
+                            "pred_change_bps": 25.0,
+                            "pred_final_bps": -75.0,
+                            "sigma_bps": 25.0,
+                            "prob_stable": 0.1,
+                            "prob_more_negative": 0.1,
+                            "prob_more_positive": 0.2,
+                            "prob_toward_parity": 0.6,
+                            "prob_enter_positive": 0.0,
+                            "prob_enter_negative": 0.0,
+                            "predicted_state": "TOWARD_PARITY",
+                            "top_active_patterns_json": "[]",
+                        }
+                    ]
+                )
+                settled = ledger.settle_matured_predictions(
+                    dataset,
+                    now_utc="2026-12-08T00:00:00+00:00",
+                    max_bar_epoch=max_bar_epoch,
+                )
+                row = ledger.connect().execute(
+                    """
+                    SELECT matured_at_utc, matched_bar_epoch, actual_final_bps
+                    FROM shadow_predictions
+                    WHERE bar_end_epoch = ? AND horizon = '30m'
+                    """,
+                    (origin_ep,),
+                ).fetchone()
+            return settled, row, bubbles
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = tmp
+
+            # (1) Latest closed bar sits inside the old "-tolerance" window (T - 600):
+            # the previous implementation settled 10 minutes early here.
+            settled, row, _ = probe("early_window", [target_ep - 1200, target_ep - 900, target_ep - 600])
+            self.assertEqual(settled, 0)
+            self.assertIsNone(row[0])
+            self.assertIsNone(row[1])
+
+            # (2) Dataset already holds the target bar, but it is not closed yet
+            # (max_bar_epoch still strictly before T).
+            settled, row, _ = probe(
+                "unclosed_target_bar",
+                [target_ep - 600, target_ep, target_ep + 600],
+                max_bar_epoch=target_ep - 1,
+            )
+            self.assertEqual(settled, 0)
+            self.assertIsNone(row[0])
+            self.assertIsNone(row[1])
+
+            # (3) Once the target bar is closed it settles exactly on the target epoch.
+            settled, row, bubbles = probe(
+                "closed_target_bar",
+                [target_ep - 600, target_ep, target_ep + 600],
+                max_bar_epoch=target_ep,
+            )
+            self.assertEqual(settled, 1)
+            self.assertIsNotNone(row[0])
+            self.assertEqual(int(row[1]), target_ep)
+            # actual_final_bps is the bubble observed on the bar closed at target_ep.
+            self.assertAlmostEqual(float(row[2]), float(bubbles[1]), places=6)
+            self.assertAlmostEqual(float(row[2]), -101.0, places=6)
+
+            # (4) The target bar is genuinely missing from the tape: a bar at T - 300
+            # must NOT settle before a bar strictly past T closes.
+            settled, row, _ = probe("missing_target", [target_ep - 900, target_ep - 600, target_ep - 300])
+            self.assertEqual(settled, 0)
+            self.assertIsNone(row[0])
+            self.assertIsNone(row[1])
+
+            settled, row, _ = probe(
+                "missing_target_pre_gap",
+                [target_ep - 900, target_ep - 600, target_ep - 300, target_ep + 300],
+                max_bar_epoch=target_ep + 299,
+            )
+            self.assertEqual(settled, 0)
+            self.assertIsNone(row[0])
+            self.assertIsNone(row[1])
+
+            settled, row, _ = probe(
+                "missing_target_post_gap",
+                [target_ep - 900, target_ep - 600, target_ep - 300, target_ep + 300],
+                max_bar_epoch=target_ep + 300,
+            )
+            self.assertEqual(settled, 1)
+            self.assertIsNotNone(row[0])
+            self.assertLessEqual(abs(int(row[1]) - target_ep), tolerance)
+
     def test_live_vs_prod_report_joins_2h_and_120m(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

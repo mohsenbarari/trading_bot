@@ -6,6 +6,7 @@ from email.message import Message
 import gzip
 import io
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -21,6 +22,20 @@ from core.market_intelligence.bubble_shadow_dashboard_reader import (
     load_complementary_ta_block,
     load_ta_sr_overlay_for_series,
 )
+
+
+def _insert_prediction_row(db_path: Path, row: tuple) -> None:
+    """Insert a single full-width ``shadow_predictions`` row (test helper)."""
+
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            "INSERT INTO shadow_predictions VALUES (" + ",".join(["?"] * 35) + ")",
+            row,
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def _create_shadow_db(db_path: Path, *, now_epoch: int) -> None:
@@ -200,20 +215,84 @@ class BubbleShadowDashboardReaderTests(unittest.TestCase):
             matured = [p for p in doc["points"] if p["status"] == "matured"]
             self.assertEqual(len(matured), 1)
             m0 = matured[0]
-            self.assertEqual(m0["pred_bubble_toman"], -1_980_000)
-            self.assertEqual(m0["actual_bubble_toman"], -1_650_000)
+            # Bubble bps are log-space: exact back-conversion uses expm1, not a linear scale.
+            expected_pred_bub = int(round(110_000_000 * math.expm1(-180.0 / 10_000.0)))
+            expected_act_bub = int(round(110_000_000 * math.expm1(-150.0 / 10_000.0)))
+            self.assertEqual(expected_pred_bub, -1_962_286)
+            self.assertEqual(expected_act_bub, -1_637_687)
+            self.assertEqual(m0["pred_bubble_toman"], expected_pred_bub)
+            self.assertEqual(m0["actual_bubble_toman"], expected_act_bub)
             self.assertEqual(m0["target_abshodeh_toman"], 108_350_000)
             self.assertEqual(m0["target_parity_toman"], 110_000_000)
-            self.assertEqual(m0["error_toman"], 330_000)
-            self.assertEqual(doc["summary"]["mae_toman"], 330_000)
+            self.assertEqual(m0["error_toman"], expected_act_bub - expected_pred_bub)
+            self.assertEqual(m0["error_toman"], 324_599)
+            self.assertEqual(doc["summary"]["mae_toman"], 324_599)
             self.assertEqual(doc["summary"]["skill_pct"], 40.0)
             self.assertEqual(doc["summary"]["dir_acc"], 1.0)
             self.assertEqual(len(doc["latest_horizons"]), 2)
 
             pills = load_bubble_shadow_tab_pills(db_path, now_epoch=now_ep)
             self.assertTrue(pills["available"])
-            self.assertEqual(pills["pred_bubble_toman"], -1_760_000)
+            self.assertEqual(
+                pills["pred_bubble_toman"],
+                int(round(110_000_000 * math.expm1(-160.0 / 10_000.0))),
+            )
+            self.assertEqual(pills["pred_bubble_toman"], -1_745_995)
             self.assertEqual(pills["matured_48h"], 1)
+
+            # --- window guard: origin older than cutoff must be excluded even when its
+            # target_epoch still falls inside the requested window (overnight cross-window leak).
+            leak_origin = now_ep - 25 * 3600
+            leak_target = now_ep - 3600  # inside the 24h window
+            _insert_prediction_row(
+                db_path,
+                (
+                    leak_origin, "30m", "regime_ensemble_v2", "shadow-test-1", 30, 8.0,
+                    "2026-12-06T05:25:00+00:00", leak_origin, 1, leak_target, 1,
+                    -190.0, "NEGATIVE", 110_000_000.0, 107_910_000.0, 10.0, -180.0, 30.0,
+                    0.2, 0.1, 0.2, 0.5, 0.0, 0.0, "TOWARD_PARITY", "[]",
+                    None, None, None, None, None, None, None, None, None,
+                ),
+            )
+
+            # --- sign consistency: a small positive change on a deeply negative bubble must
+            # produce a positive Toman delta (no linear-conversion sign flip).
+            sign_origin = now_ep - 600
+            sign_parity = 110_000_000.0
+            sign_absh = round(sign_parity * math.exp(-180.0 / 10_000.0))
+            sign_target = sign_origin + 1800
+            _insert_prediction_row(
+                db_path,
+                (
+                    sign_origin, "30m", "regime_ensemble_v2", "shadow-test-1", 30, 8.0,
+                    "2026-12-07T06:20:00+00:00", sign_origin, 1, sign_target, 0,
+                    -180.0, "NEGATIVE", sign_parity, float(sign_absh), 0.5, -179.5, 20.0,
+                    0.2, 0.1, 0.2, 0.5, 0.0, 0.0, "TOWARD_PARITY", "[]",
+                    None, None, None, None, None, None, None, None, None,
+                ),
+            )
+
+            doc_24 = build_bubble_shadow_timeline_document(
+                {"horizon": ["30m"], "hours": ["24"], "model": ["regime_ensemble_v2"]},
+                ledger_path=db_path,
+                meta_path=meta_path,
+                live_vs_prod_path=lvp_path,
+                now_epoch=now_ep,
+            )
+            self.assertTrue(doc_24["available"])
+            origins_24 = [p["origin_epoch"] for p in doc_24["points"]]
+            self.assertNotIn(leak_origin, origins_24)
+            self.assertIn(now_ep - 3600, origins_24)
+            self.assertIn(now_ep - 300, origins_24)
+
+            sign_pt = next(p for p in doc_24["points"] if p["origin_epoch"] == sign_origin)
+            self.assertEqual(sign_pt["origin_bubble_toman"], sign_absh - 110_000_000)
+            self.assertEqual(sign_pt["pred_change_bps"], 0.5)
+            self.assertGreater(sign_pt["pred_change_toman"], 0)
+            self.assertEqual(
+                sign_pt["pred_change_toman"],
+                sign_pt["pred_bubble_toman"] - sign_pt["origin_bubble_toman"],
+            )
 
 
 from tests.test_herat_gold_charts import _ChartsDashboardCase
@@ -237,6 +316,10 @@ class BubbleShadowDashboardServerTests(_ChartsDashboardCase):
         self.assertIn('id="bubble-shadow-studio"', page)
         self.assertIn('data-bubble-shadow-autostart="1"', page)
         self.assertIn('data-bubble-shadow-data-path="/estimate/bubble-shadow/data.json"', page)
+        # Tab 4 chart now compresses overnight session gaps and labels the timeline window
+        # dynamically (24h / 48h / 168h) through the heading id below.
+        self.assertIn("makeCompressedTimeScale", page)
+        self.assertIn('id="bs-timeline-heading"', page)
         bs_open = page.split('id="workspace-panel-bubble-shadow"')[1].split(">")[0]
         coins_open = page.split('id="workspace-panel-coins"')[1].split(">")[0]
         self.assertNotIn("hidden", bs_open)

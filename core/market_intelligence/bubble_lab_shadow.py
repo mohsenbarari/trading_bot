@@ -1593,6 +1593,7 @@ class ShadowLedger:
         dataset: LabBarDataset,
         *,
         now_utc: str | None = None,
+        max_bar_epoch: int | None = None,
     ) -> int:
         conn = self.connect()
         pending = conn.execute(
@@ -1610,6 +1611,12 @@ class ShadowLedger:
             return 0
         bar_epochs = np.asarray(dataset.bar_end_epoch, dtype=np.int64)
         bubbles = np.asarray(dataset.bubble_bps, dtype=np.float64)
+        if max_bar_epoch is not None:
+            mask = bar_epochs <= int(max_bar_epoch)
+            if not np.any(mask):
+                return 0
+            bar_epochs = bar_epochs[mask]
+            bubbles = bubbles[mask]
         latest_bar_epoch = int(bar_epochs[-1])
         settled_ts = now_utc or datetime.now(timezone.utc).isoformat(timespec="seconds")
         updates: list[tuple[Any, ...]] = []
@@ -1631,22 +1638,28 @@ class ShadowLedger:
                 p5,
             ) = row
             tolerance = int(min(600, max(300, int(minutes) * 20)))
-            if latest_bar_epoch < int(target_ep) - tolerance:
+            tgt_ep = int(target_ep)
+            if latest_bar_epoch < tgt_ep:
                 continue
-            pos = int(np.searchsorted(bar_epochs, int(target_ep)))
+            pos = int(np.searchsorted(bar_epochs, tgt_ep))
             best_idx = -1
             best_gap = tolerance + 1
-            for cand in (pos - 1, pos):
-                if 0 <= cand < bar_epochs.size:
-                    gap = abs(int(bar_epochs[cand]) - int(target_ep))
-                    if gap < best_gap:
-                        best_gap = gap
-                        best_idx = cand
-            if best_idx < 0 or best_gap > tolerance:
-                if latest_bar_epoch < int(target_ep) + tolerance:
+            if pos < bar_epochs.size and int(bar_epochs[pos]) == tgt_ep:
+                best_idx = pos
+                best_gap = 0
+            else:
+                # No exact bar at tgt_ep yet: only fall back to nearest closed bar within tolerance
+                # once a closed bar strictly past tgt_ep exists or full tolerance window has elapsed.
+                has_post_target_bar = pos < bar_epochs.size and int(bar_epochs[pos]) > tgt_ep
+                if not has_post_target_bar and latest_bar_epoch < tgt_ep + tolerance:
                     continue
-                # No observed bar exists inside tolerance after target passed cleanly;
-                # leave unsettled only while waiting, otherwise cannot settle cleanly.
+                for cand in (pos - 1, pos):
+                    if 0 <= cand < bar_epochs.size:
+                        gap = abs(int(bar_epochs[cand]) - tgt_ep)
+                        if gap < best_gap:
+                            best_gap = gap
+                            best_idx = cand
+            if best_idx < 0 or best_gap > tolerance:
                 continue
             actual_final = float(bubbles[best_idx])
             if not math.isfinite(actual_final):

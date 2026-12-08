@@ -281,10 +281,10 @@ def _cmd_tick(args: argparse.Namespace) -> int:
         dataset = build_lab_bar_dataset(tape)
         now_ep = int(time.time())
         completed = np.flatnonzero(dataset.bar_end_epoch <= now_ep)
-        target_bar = int(completed[-1]) if completed.size else int(dataset.n_bars - 1)
-        latest_bar_ep = int(dataset.bar_end_epoch[target_bar]) if dataset.n_bars else None
-        rows = (
-            shadow.predict_shadow_bars(
+        if completed.size:
+            target_bar = int(completed[-1])
+            latest_bar_ep = int(dataset.bar_end_epoch[target_bar])
+            rows = shadow.predict_shadow_bars(
                 bundle,
                 ttm_state,
                 dataset,
@@ -292,11 +292,11 @@ def _cmd_tick(args: argparse.Namespace) -> int:
                 bar_indices=[target_bar],
                 emitted_epoch=now_ep,
             )
-            if dataset.n_bars
-            else []
-        )
+        else:
+            latest_bar_ep = None
+            rows = []
         with shadow.ShadowLedger(ledger_path) as ledger:
-            settled = ledger.settle_matured_predictions(dataset)
+            settled = ledger.settle_matured_predictions(dataset, max_bar_epoch=now_ep)
             inserted = ledger.record_predictions(rows)
             ledger.log_run(
                 started_at_utc=started_utc,

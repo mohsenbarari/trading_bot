@@ -5023,7 +5023,7 @@ def render_bubble_shadow_panel(
         '  <div class="bs-banner surface-panel">'
         '    <div>'
         '      <span class="section-kicker">آزمایشگاه حباب Phase 2C · ۱۰۰٪ خواندنی (بدون اثر بر ربات تولید)</span>'
-        '      <h2>تایم‌لاین ۲ روزه (۴۸ ساعت): حباب پیش‌بینی‌شده در برابر حباب واقعی همان زمان</h2>'
+        '      <h2 id="bs-timeline-heading">تایم‌لاین ۲ روزه (۴۸ ساعت): حباب پیش‌بینی‌شده در برابر حباب واقعی همان زمان</h2>'
         '    </div>'
         '    <div class="bs-banner-meta">'
         '      <span class="bs-badge bs-badge-iso" id="bs-bundle-pill">باندل فعال: در حال بارگذاری...</span>'
@@ -8696,7 +8696,61 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     });
   }
 
-  function drawChartAxes(ctx, pad, plotW, plotH, minY, maxY, xOf, items, formatY) {
+  var GAP_THRESHOLD_SEC = 1800;
+  var GAP_CAP_SEC = 1800;
+
+  function makeCompressedTimeScale(items, padLeft, plotW) {
+    var epochs = [];
+    var cum = [];
+    var gapBefore = [];
+    var gapIndices = [];
+    var n = items ? items.length : 0;
+    var total = 0;
+    for (var i = 0; i < n; i++) {
+      var ep = Number(items[i].target_epoch);
+      if (!isFinite(ep)) ep = (i > 0) ? epochs[i - 1] : 0;
+      epochs.push(ep);
+      if (i === 0) {
+        cum.push(0);
+        gapBefore.push(false);
+        continue;
+      }
+      var dt = Math.max(0, ep - epochs[i - 1]);
+      var isGap = dt > GAP_THRESHOLD_SEC;
+      var effDt = isGap ? GAP_CAP_SEC : dt;
+      total += effDt;
+      cum.push(total);
+      gapBefore.push(isGap);
+      if (isGap) gapIndices.push(i);
+    }
+    var totalSpan = total;
+
+    function xOf(epoch) {
+      if (n === 0) return padLeft;
+      if (n === 1 || totalSpan <= 0) return padLeft + plotW * 0.5;
+      var t = Number(epoch);
+      if (!isFinite(t)) t = epochs[0];
+      if (t <= epochs[0]) return padLeft;
+      if (t >= epochs[n - 1]) return padLeft + plotW;
+      var j = 0;
+      for (var k = 1; k < n; k++) {
+        if (epochs[k] >= t) { j = k - 1; break; }
+      }
+      var lo = epochs[j];
+      var hi = epochs[j + 1];
+      var frac = (hi > lo) ? ((t - lo) / (hi - lo)) : 0;
+      var cVal = cum[j] + frac * (cum[j + 1] - cum[j]);
+      return padLeft + (cVal / totalSpan) * plotW;
+    }
+
+    return {
+      xOf: xOf,
+      isGapBefore: function (idx) { return Boolean(gapBefore[idx]); },
+      gapIndices: gapIndices
+    };
+  }
+
+  function drawChartAxes(ctx, pad, plotW, plotH, minY, maxY, xOf, items, formatY, timeScale) {
     ctx.font = "11px Vazirmatn, system-ui, sans-serif";
     ctx.textBaseline = "middle";
     ctx.textAlign = "left";
@@ -8724,6 +8778,18 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
       var xx = xOf(Number(pt.target_epoch));
       var dJalali = String(pt.target_date_jalali || "");
       var tStr = String(pt.target_time || "");
+      var gapBefore = Boolean(timeScale && timeScale.isGapBefore(j));
+      if (gapBefore) {
+        ctx.save();
+        ctx.setLineDash([2, 4]);
+        ctx.strokeStyle = "rgba(148, 163, 184, 0.28)";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(xx, pad.top);
+        ctx.lineTo(xx, pad.top + plotH);
+        ctx.stroke();
+        ctx.restore();
+      }
       if (lastDate && dJalali && dJalali !== lastDate) {
         ctx.save();
         ctx.setLineDash([3, 4]);
@@ -8734,11 +8800,11 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
         ctx.stroke();
         ctx.restore();
       }
-      if (xx - lastLabelX >= 72 || (dJalali && dJalali !== lastDate && xx - lastLabelX >= 48)) {
-        var lbl = (dJalali && dJalali !== lastDate)
-          ? (toFa(tStr) + " · " + toFa(dJalali.slice(5)))
-          : toFa(tStr);
-        ctx.fillStyle = (dJalali && dJalali !== lastDate) ? "#fbbf24" : "#94a3b8";
+      var fresh = (dJalali && dJalali !== lastDate) || gapBefore;
+      if (xx - lastLabelX >= 68 || (fresh && xx - lastLabelX >= 48)) {
+        var lbl = toFa(tStr);
+        if (fresh && dJalali) lbl = lbl + " · " + toFa(dJalali.slice(5));
+        ctx.fillStyle = fresh ? "#fbbf24" : "#94a3b8";
         ctx.fillText(lbl, Math.max(pad.left + 26, Math.min(pad.left + plotW - 26, xx)), pad.top + plotH + 8);
         lastLabelX = xx;
       }
@@ -8823,13 +8889,10 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
       var spanY = Math.max(150000, maxY - minY);
       minY -= spanY * 0.14;
       maxY += spanY * 0.14;
-      var minT = Number(jointPts[0].target_epoch);
-      var maxT = Number(jointPts[jointPts.length - 1].target_epoch);
-      if (maxT <= minT) maxT = minT + 1800;
+      var tsJ = makeCompressedTimeScale(jointPts, pad.left, plotW);
 
       function xOfJ(t) {
-        if (jointPts.length === 1) return pad.left + plotW * 0.5;
-        return pad.left + ((t - minT) / (maxT - minT)) * plotW;
+        return tsJ.xOf(t);
       }
       function yOfJ(v) {
         return pad.top + (1 - (v - minY) / (maxY - minY)) * plotH;
@@ -8837,7 +8900,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
 
       drawChartAxes(ctx, pad, plotW, plotH, minY, maxY, xOfJ, jointPts, function (val) {
         return fmtToman(val, false) + " ت";
-      });
+      }, tsJ);
 
       var coords = [];
       for (var k = 0; k < jointPts.length; k++) {
@@ -8872,7 +8935,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
       var bStarted = false;
       for (var b = 0; b < coords.length; b++) {
         if (coords[b].yBubble === null) { bStarted = false; continue; }
-        if (!bStarted) { ctx.moveTo(coords[b].x, coords[b].yBubble); bStarted = true; }
+        if (!bStarted || tsJ.isGapBefore(b)) { ctx.moveTo(coords[b].x, coords[b].yBubble); bStarted = true; }
         else ctx.lineTo(coords[b].x, coords[b].yBubble);
       }
       ctx.stroke();
@@ -8883,7 +8946,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
       ctx.lineWidth = 2.8;
       ctx.beginPath();
       for (var a = 0; a < coords.length; a++) {
-        if (a === 0) ctx.moveTo(coords[a].x, coords[a].yJoint);
+        if (a === 0 || tsJ.isGapBefore(a)) ctx.moveTo(coords[a].x, coords[a].yJoint);
         else ctx.lineTo(coords[a].x, coords[a].yJoint);
       }
       ctx.stroke();
@@ -8896,7 +8959,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
       ctx.beginPath();
       for (var c = 0; c < coords.length; c++) {
         if (coords[c].yAct === null) { aStarted = false; continue; }
-        if (!aStarted) { ctx.moveTo(coords[c].x, coords[c].yAct); aStarted = true; }
+        if (!aStarted || tsJ.isGapBefore(c)) { ctx.moveTo(coords[c].x, coords[c].yAct); aStarted = true; }
         else ctx.lineTo(coords[c].x, coords[c].yAct);
       }
       ctx.stroke();
@@ -8949,13 +9012,10 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     var fSpanY = Math.max(150000, fMaxY - fMinY);
     fMinY -= fSpanY * 0.14;
     fMaxY += fSpanY * 0.14;
-    var fMinT = Number(pts[0].target_epoch);
-    var fMaxT = Number(pts[pts.length - 1].target_epoch);
-    if (fMaxT <= fMinT) fMaxT = fMinT + 1800;
+    var tsF = makeCompressedTimeScale(pts, pad.left, plotW);
 
     function xOfF(t) {
-      if (pts.length === 1) return pad.left + plotW * 0.5;
-      return pad.left + ((t - fMinT) / (fMaxT - fMinT)) * plotW;
+      return tsF.xOf(t);
     }
     function yOfF(v) {
       return pad.top + (1 - (v - fMinY) / (fMaxY - fMinY)) * plotH;
@@ -8963,7 +9023,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
 
     drawChartAxes(ctx, pad, plotW, plotH, fMinY, fMaxY, xOfF, pts, function (val) {
       return fmtToman(val, false) + " ت";
-    });
+    }, tsF);
 
     var fCoords = [];
     for (var fk = 0; fk < pts.length; fk++) {
@@ -8984,7 +9044,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     ctx.lineWidth = 2.1;
     ctx.beginPath();
     for (var fa = 0; fa < fCoords.length; fa++) {
-      if (fa === 0) ctx.moveTo(fCoords[fa].x, fCoords[fa].yPred);
+      if (fa === 0 || tsF.isGapBefore(fa)) ctx.moveTo(fCoords[fa].x, fCoords[fa].yPred);
       else ctx.lineTo(fCoords[fa].x, fCoords[fa].yPred);
     }
     ctx.stroke();
@@ -8997,7 +9057,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     ctx.beginPath();
     for (var fb = 0; fb < fCoords.length; fb++) {
       if (fCoords[fb].yAct === null) { fStarted = false; continue; }
-      if (!fStarted) { ctx.moveTo(fCoords[fb].x, fCoords[fb].yAct); fStarted = true; }
+      if (!fStarted || tsF.isGapBefore(fb)) { ctx.moveTo(fCoords[fb].x, fCoords[fb].yAct); fStarted = true; }
       else ctx.lineTo(fCoords[fb].x, fCoords[fb].yAct);
     }
     ctx.stroke();
@@ -9058,13 +9118,10 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
       var spanY = Math.max(80000, maxY - minY);
       minY -= spanY * 0.18;
       maxY += spanY * 0.18;
-      var minT = Number(jointPts[0].target_epoch);
-      var maxT = Number(jointPts[jointPts.length - 1].target_epoch);
-      if (maxT <= minT) maxT = minT + 1800;
+      var tsJD = makeCompressedTimeScale(jointPts, pad.left, plotW);
 
       function xOfD(t) {
-        if (jointPts.length === 1) return pad.left + plotW * 0.5;
-        return pad.left + ((t - minT) / (maxT - minT)) * plotW;
+        return tsJD.xOf(t);
       }
       function yOfD(v) {
         return pad.top + (1 - (v - minY) / (maxY - minY)) * plotH;
@@ -9072,7 +9129,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
 
       drawChartAxes(ctx, pad, plotW, plotH, minY, maxY, xOfD, jointPts, function (val) {
         return fmtToman(val, true) + " ت";
-      });
+      }, tsJD);
 
       var yZero = yOfD(0);
       ctx.save();
@@ -9133,7 +9190,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
       var bdStarted = false;
       for (var b = 0; b < coords.length; b++) {
         if (coords[b].yBubble === null) { bdStarted = false; continue; }
-        if (!bdStarted) { ctx.moveTo(coords[b].x, coords[b].yBubble); bdStarted = true; }
+        if (!bdStarted || tsJD.isGapBefore(b)) { ctx.moveTo(coords[b].x, coords[b].yBubble); bdStarted = true; }
         else ctx.lineTo(coords[b].x, coords[b].yBubble);
       }
       ctx.stroke();
@@ -9144,7 +9201,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
       ctx.lineWidth = 2.8;
       ctx.beginPath();
       for (var a = 0; a < coords.length; a++) {
-        if (a === 0) ctx.moveTo(coords[a].x, coords[a].yJoint);
+        if (a === 0 || tsJD.isGapBefore(a)) ctx.moveTo(coords[a].x, coords[a].yJoint);
         else ctx.lineTo(coords[a].x, coords[a].yJoint);
       }
       ctx.stroke();
@@ -9192,12 +9249,10 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     var fSpanY = Math.max(80000, fMaxY - fMinY);
     fMinY -= fSpanY * 0.18;
     fMaxY += fSpanY * 0.18;
-    var fMinT = Number(pts[0].target_epoch);
-    var fMaxT = Number(pts[pts.length - 1].target_epoch);
-    if (fMaxT <= fMinT) fMaxT = fMinT + 1800;
-    function xOfFD(t) { return pts.length === 1 ? pad.left + plotW * 0.5 : pad.left + ((t - fMinT) / (fMaxT - fMinT)) * plotW; }
+    var tsFD = makeCompressedTimeScale(pts, pad.left, plotW);
+    function xOfFD(t) { return tsFD.xOf(t); }
     function yOfFD(v) { return pad.top + (1 - (v - fMinY) / (fMaxY - fMinY)) * plotH; }
-    drawChartAxes(ctx, pad, plotW, plotH, fMinY, fMaxY, xOfFD, pts, function (val) { return fmtToman(val, true) + " ت"; });
+    drawChartAxes(ctx, pad, plotW, plotH, fMinY, fMaxY, xOfFD, pts, function (val) { return fmtToman(val, true) + " ت"; }, tsFD);
     var fyZero = yOfFD(0);
     ctx.save();
     ctx.setLineDash([4, 4]);
@@ -9224,7 +9279,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     ctx.lineWidth = 2.1;
     ctx.beginPath();
     for (var fa = 0; fa < fdCoords.length; fa++) {
-      if (fa === 0) ctx.moveTo(fdCoords[fa].x, fdCoords[fa].yPred);
+      if (fa === 0 || tsFD.isGapBefore(fa)) ctx.moveTo(fdCoords[fa].x, fdCoords[fa].yPred);
       else ctx.lineTo(fdCoords[fa].x, fdCoords[fa].yPred);
     }
     ctx.stroke();
@@ -9317,13 +9372,10 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     minY -= spanY * 0.14;
     maxY += spanY * 0.14;
 
-    var minT = Number(pts[0].target_epoch);
-    var maxT = Number(pts[pts.length - 1].target_epoch);
-    if (maxT <= minT) maxT = minT + 1800;
+    var tsB = makeCompressedTimeScale(pts, pad.left, plotW);
 
     function xOf(t) {
-      if (pts.length === 1) return pad.left + plotW * 0.5;
-      return pad.left + ((t - minT) / (maxT - minT)) * plotW;
+      return tsB.xOf(t);
     }
     function yOf(v) {
       return pad.top + (1 - (v - minY) / (maxY - minY)) * plotH;
@@ -9331,7 +9383,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
 
     drawChartAxes(ctx, pad, plotW, plotH, minY, maxY, xOf, pts, function (val) {
       return fmtToman(val, true) + " ت";
-    });
+    }, tsB);
 
     if (minY <= 0 && maxY >= 0) {
       var yZero = yOf(0);
@@ -9357,30 +9409,52 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     }
     state.coords = coords;
 
-    var pendingCoords = coords.filter(function (c) { return c.pt.status === "pending" && c.pt.sigma_toman; });
+    var pendingCoords = [];
+    for (var kp = 0; kp < coords.length; kp++) {
+      if (coords[kp].pt.status === "pending" && coords[kp].pt.sigma_toman) {
+        pendingCoords.push({ c: coords[kp], idx: kp });
+      }
+    }
     if (pendingCoords.length >= 1) {
+      var pendingGroups = [];
+      var groupBuf = [];
+      for (var pg = 0; pg < pendingCoords.length; pg++) {
+        var separated = (pg > 0) && (
+          tsB.isGapBefore(pendingCoords[pg].idx) ||
+          pendingCoords[pg].idx !== pendingCoords[pg - 1].idx + 1
+        );
+        if (separated && groupBuf.length) {
+          pendingGroups.push(groupBuf);
+          groupBuf = [];
+        }
+        groupBuf.push(pendingCoords[pg].c);
+      }
+      if (groupBuf.length) pendingGroups.push(groupBuf);
       ctx.save();
       ctx.fillStyle = "rgba(245, 158, 11, 0.14)";
-      ctx.beginPath();
-      for (var m = 0; m < pendingCoords.length; m++) {
-        var cm = pendingCoords[m];
-        var yHi = yOf(Number(cm.pt.pred_bubble_toman) + Number(cm.pt.sigma_toman));
-        if (m === 0) ctx.moveTo(cm.x - (pendingCoords.length === 1 ? 10 : 0), yHi);
-        else ctx.lineTo(cm.x, yHi);
-      }
-      if (pendingCoords.length === 1) {
-        var c0 = pendingCoords[0];
-        ctx.lineTo(c0.x + 10, yOf(Number(c0.pt.pred_bubble_toman) + Number(c0.pt.sigma_toman)));
-        ctx.lineTo(c0.x + 10, yOf(Number(c0.pt.pred_bubble_toman) - Number(c0.pt.sigma_toman)));
-        ctx.lineTo(c0.x - 10, yOf(Number(c0.pt.pred_bubble_toman) - Number(c0.pt.sigma_toman)));
-      } else {
-        for (var m2 = pendingCoords.length - 1; m2 >= 0; m2--) {
-          var cm2 = pendingCoords[m2];
-          ctx.lineTo(cm2.x, yOf(Number(cm2.pt.pred_bubble_toman) - Number(cm2.pt.sigma_toman)));
+      for (var pgi = 0; pgi < pendingGroups.length; pgi++) {
+        var grp = pendingGroups[pgi];
+        ctx.beginPath();
+        for (var m = 0; m < grp.length; m++) {
+          var cm = grp[m];
+          var yHi = yOf(Number(cm.pt.pred_bubble_toman) + Number(cm.pt.sigma_toman));
+          if (m === 0) ctx.moveTo(cm.x - (grp.length === 1 ? 10 : 0), yHi);
+          else ctx.lineTo(cm.x, yHi);
         }
+        if (grp.length === 1) {
+          var c0 = grp[0];
+          ctx.lineTo(c0.x + 10, yOf(Number(c0.pt.pred_bubble_toman) + Number(c0.pt.sigma_toman)));
+          ctx.lineTo(c0.x + 10, yOf(Number(c0.pt.pred_bubble_toman) - Number(c0.pt.sigma_toman)));
+          ctx.lineTo(c0.x - 10, yOf(Number(c0.pt.pred_bubble_toman) - Number(c0.pt.sigma_toman)));
+        } else {
+          for (var m2 = grp.length - 1; m2 >= 0; m2--) {
+            var cm2 = grp[m2];
+            ctx.lineTo(cm2.x, yOf(Number(cm2.pt.pred_bubble_toman) - Number(cm2.pt.sigma_toman)));
+          }
+        }
+        ctx.closePath();
+        ctx.fill();
       }
-      ctx.closePath();
-      ctx.fill();
       ctx.restore();
     }
 
@@ -9402,7 +9476,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     ctx.lineWidth = 2.2;
     ctx.beginPath();
     for (var a = 0; a < coords.length; a++) {
-      if (a === 0) ctx.moveTo(coords[a].x, coords[a].yPred);
+      if (a === 0 || tsB.isGapBefore(a)) ctx.moveTo(coords[a].x, coords[a].yPred);
       else ctx.lineTo(coords[a].x, coords[a].yPred);
     }
     ctx.stroke();
@@ -9418,7 +9492,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
         started = false;
         continue;
       }
-      if (!started) {
+      if (!started || tsB.isGapBefore(b)) {
         ctx.moveTo(coords[b].x, coords[b].yAct);
         started = true;
       } else {
@@ -9753,6 +9827,17 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
   function renderTablesAndKpis() {
     var doc = state.doc;
     if (!doc) return;
+    var headingEl = document.getElementById("bs-timeline-heading");
+    if (headingEl) {
+      var hoursNow = Number(doc.hours || state.hours || 48);
+      if (hoursNow === 24) {
+        headingEl.textContent = "تایم‌لاین ۲۴ ساعته: حباب پیش‌بینی‌شده در برابر حباب واقعی همان زمان";
+      } else if (hoursNow === 168) {
+        headingEl.textContent = "تایم‌لاین ۷ روزه: حباب پیش‌بینی‌شده در برابر حباب واقعی همان زمان";
+      } else {
+        headingEl.textContent = "تایم‌لاین ۲ روزه (۴۸ ساعت): حباب پیش‌بینی‌شده در برابر حباب واقعی همان زمان";
+      }
+    }
     renderComplementary(doc);
     renderUpcomingStrip(doc);
     var sum = doc.summary || {};

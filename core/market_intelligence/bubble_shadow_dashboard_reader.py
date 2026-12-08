@@ -74,6 +74,14 @@ RISK_GATE_LABELS_FA: dict[str, str] = {
 
 
 
+def _bubble_toman_from_bps(parity_toman: float, bubble_bps: float) -> float:
+    return float(parity_toman) * math.expm1(float(bubble_bps) / 10_000.0)
+
+
+def _price_from_bubble_bps(parity_toman: float, bubble_bps: float) -> float:
+    return float(parity_toman) * math.exp(float(bubble_bps) / 10_000.0)
+
+
 def _gregorian_to_jalali(gy: int, gm: int, gd: int) -> tuple[int, int, int]:
     """Convert Gregorian date to Jalali (Persian) `(jy, jm, jd)` in pure stdlib."""
 
@@ -231,9 +239,9 @@ def load_bubble_shadow_tab_pills(
                    SUM(CASE WHEN matured_at_utc IS NOT NULL THEN 1 ELSE 0 END)
             FROM shadow_predictions
             WHERE is_pre_maturity = 1 AND model = 'regime_ensemble_v2' AND horizon = '30m'
-              AND (bar_end_epoch >= ? OR target_epoch >= ?)
+              AND bar_end_epoch >= ?
             """,
-            (cutoff_ep, cutoff_ep),
+            (cutoff_ep,),
         ).fetchone()
     except sqlite3.Error:
         return {}
@@ -245,7 +253,7 @@ def load_bubble_shadow_tab_pills(
     if not row:
         return {"available": False, "total_48h": total_48h, "matured_48h": matured_48h}
     bar_ep, horizon, parity, pred_final_bps, _sigma_bps = row
-    pred_toman = int(round(float(pred_final_bps) * float(parity) / 10_000.0))
+    pred_toman = int(round(_bubble_toman_from_bps(float(parity), float(pred_final_bps))))
     ts = _format_tehran_ts(int(bar_ep))
     return {
         "available": True,
@@ -315,10 +323,10 @@ def build_bubble_shadow_timeline_document(
             WHERE is_pre_maturity = 1
               AND model = ?
               AND horizon = ?
-              AND (bar_end_epoch >= ? OR target_epoch >= ?)
+              AND bar_end_epoch >= ?
             ORDER BY target_epoch ASC, bar_end_epoch ASC
             """,
-            (model, horizon, cutoff_ep, cutoff_ep),
+            (model, horizon, cutoff_ep),
         ).fetchall()
 
         price_rows = conn.execute(
@@ -429,9 +437,9 @@ def build_bubble_shadow_timeline_document(
         orig_ts = _format_tehran_ts(origin_ep_i)
         tgt_ts = _format_tehran_ts(target_ep_i)
         orig_bub_toman = int(round(absh_f - par_f))
-        pred_bub_toman = int(round(pred_fin_f * par_f / 10_000.0))
-        pred_chg_toman = int(round(pred_chg_f * par_f / 10_000.0))
-        pred_absh_toman = int(round(par_f * (1.0 + pred_fin_f / 10_000.0)))
+        pred_bub_toman = int(round(_bubble_toman_from_bps(par_f, pred_fin_f)))
+        pred_chg_toman = pred_bub_toman - orig_bub_toman
+        pred_absh_toman = int(round(_price_from_bubble_bps(par_f, pred_fin_f)))
         sigma_toman = int(round(sig_f * par_f / 10_000.0))
 
         is_matured = matured_utc is not None and act_fin_bps is not None
@@ -463,7 +471,7 @@ def build_bubble_shadow_timeline_document(
             t_lookup = bar_prices.get(int(matched_ep)) if matched_ep is not None else None
             target_par_f = t_lookup[1] if t_lookup is not None else par_f
             target_par_toman = int(round(target_par_f))
-            act_bub_toman = int(round(float(act_fin_bps) * target_par_f / 10_000.0))
+            act_bub_toman = int(round(_bubble_toman_from_bps(target_par_f, float(act_fin_bps))))
             target_absh_toman = (
                 int(round(t_lookup[0]))
                 if t_lookup is not None
@@ -603,6 +611,9 @@ def build_bubble_shadow_timeline_document(
         l_tgt_ts = _format_tehran_ts(int(l_tgt_ep))
         l_orig_ts = _format_tehran_ts(int(l_bar_ep))
         l_state_s = str(l_state)
+        l_orig_bub = int(round(l_absh_f - l_par_f))
+        l_pred_bub = int(round(_bubble_toman_from_bps(l_par_f, float(l_pred_fin))))
+        l_pred_chg = l_pred_bub - l_orig_bub
         latest_horizons.append(
             {
                 "horizon": str(l_h),
@@ -613,10 +624,10 @@ def build_bubble_shadow_timeline_document(
                 "target_time": l_tgt_ts["time"],
                 "target_jalali": l_tgt_ts["jalali_dt"],
                 "crosses_overnight": bool(l_ov),
-                "origin_bubble_toman": int(round(l_absh_f - l_par_f)),
+                "origin_bubble_toman": l_orig_bub,
                 "origin_bubble_bps": round(float(l_start_bps), 2),
-                "pred_bubble_toman": int(round(float(l_pred_fin) * l_par_f / 10_000.0)),
-                "pred_change_toman": int(round(float(l_pred_chg) * l_par_f / 10_000.0)),
+                "pred_bubble_toman": l_pred_bub,
+                "pred_change_toman": l_pred_bub - l_orig_bub,
                 "pred_final_bps": round(float(l_pred_fin), 2),
                 "pred_change_bps": round(float(l_pred_chg), 2),
                 "sigma_toman": int(round(float(l_sig) * l_par_f / 10_000.0)),
@@ -858,11 +869,11 @@ def load_complementary_ta_block(
                            joint_err_toman, zero_err_toman, bubble_dir_hit,
                            joint_dir_hit
                     FROM joint_shadow_predictions
-                    WHERE origin_epoch >= ? OR target_epoch >= ?
+                    WHERE origin_epoch >= ?
                     ORDER BY origin_epoch DESC
                     LIMIT 600
                     """,
-                    (cutoff, cutoff),
+                    (cutoff,),
                 ).fetchall()
                 for row in recent:
                     all_joint_points.append(_format_joint_point_row(row))
