@@ -230,6 +230,40 @@ class BubbleShadowDashboardReaderTests(unittest.TestCase):
             self.assertEqual(doc["summary"]["skill_pct"], 40.0)
             self.assertEqual(doc["summary"]["dir_acc"], 1.0)
             self.assertEqual(len(doc["latest_horizons"]), 2)
+            self.assertEqual(doc["latest_horizons"][0]["pred_change_bps"], 10.0)
+            self.assertIsNone(doc["latest_horizons"][0]["offer_seq_pred_bubble_toman"])
+
+            # Insert an offer_seq_hybrid row at the latest bar and verify side-by-side comparison + joint isolation.
+            _insert_prediction_row(
+                db_path,
+                (
+                    now_ep - 300, "30m", "offer_seq_hybrid", "shadow-test-1", 30, 8.0,
+                    "2026-12-07T06:25:00+00:00", now_ep - 300, 1, now_ep + 1500, 0,
+                    -170.0, "NEGATIVE", 110_000_000.0, 108_130_000.0, 15.0, -155.0, 30.0,
+                    0.2, 0.1, 0.2, 0.5, 0.0, 0.0, "TOWARD_PARITY", "[]",
+                    None, None, None, None, None, None, None, None, None,
+                ),
+            )
+            doc_cmp = build_bubble_shadow_timeline_document(
+                {"horizon": ["30m"], "hours": ["48"], "model": ["regime_ensemble_v2"]},
+                ledger_path=db_path,
+                meta_path=meta_path,
+                live_vs_prod_path=lvp_path,
+                now_epoch=now_ep,
+            )
+            self.assertEqual(
+                doc_cmp["latest_horizons"][0]["offer_seq_pred_bubble_toman"],
+                int(round(110_000_000 * math.expm1(-155.0 / 10_000.0))),
+            )
+            self.assertEqual(doc_cmp["latest_horizons"][0]["offer_seq_pred_change_bps"], 15.0)
+            doc_off = build_bubble_shadow_timeline_document(
+                {"horizon": ["30m"], "hours": ["48"], "model": ["offer_seq_hybrid"]},
+                ledger_path=db_path,
+                meta_path=meta_path,
+                live_vs_prod_path=lvp_path,
+                now_epoch=now_ep,
+            )
+            self.assertTrue(all(pt["joint"] is None for pt in doc_off["points"]))
 
             pills = load_bubble_shadow_tab_pills(db_path, now_epoch=now_ep)
             self.assertTrue(pills["available"])
@@ -321,6 +355,8 @@ class BubbleShadowDashboardServerTests(_ChartsDashboardCase):
         self.assertIn("makeCompressedTimeScale", page)
         self.assertIn('id="bs-timeline-heading"', page)
         self.assertIn('value="offer_seq_hybrid"', page)
+        self.assertIn("isChampionModel", page)
+        self.assertIn("توالی آفرها (Offer-Seq)", page)
         bs_open = page.split('id="workspace-panel-bubble-shadow"')[1].split(">")[0]
         coins_open = page.split('id="workspace-panel-coins"')[1].split(">")[0]
         self.assertNotIn("hidden", bs_open)

@@ -362,6 +362,21 @@ def build_bubble_shadow_timeline_document(
             (model, model),
         ).fetchall()
 
+        offer_seq_horizon_rows = conn.execute(
+            """
+            SELECT horizon, parity_price_toman, abshodeh_price_toman,
+                   pred_change_bps, pred_final_bps
+            FROM shadow_predictions
+            WHERE is_pre_maturity = 1
+              AND model = 'offer_seq_hybrid'
+              AND bar_end_epoch = (
+                  SELECT MAX(bar_end_epoch)
+                  FROM shadow_predictions
+                  WHERE is_pre_maturity = 1 AND model = 'offer_seq_hybrid'
+              )
+            """
+        ).fetchall()
+
         run_row = conn.execute(
             """
             SELECT run_id, finished_at_utc, status, bundle_id, latest_bar_epoch,
@@ -539,7 +554,9 @@ def build_bubble_shadow_timeline_document(
                 "zero_abs_error_bps": zero_err_bps_out,
                 "dir_hit": dir_hit_out,
                 "brier_score": brier_out,
-                "joint": joint_lookup.get((origin_ep_i, str(h_str))),
+                "joint": joint_lookup.get((origin_ep_i, str(h_str)))
+                if model == "regime_ensemble_v2"
+                else None,
             }
         )
 
@@ -587,6 +604,20 @@ def build_bubble_shadow_timeline_document(
         round(sum(briers) / len(briers), 4) if briers else None
     )
 
+    offer_seq_by_horizon: dict[str, tuple[int, int, float]] = {}
+    for o_h, o_par, o_absh, o_chg_bps, o_fin_bps in offer_seq_horizon_rows:
+        if o_par is None or o_absh is None or o_fin_bps is None or o_chg_bps is None:
+            continue
+        o_par_f = float(o_par)
+        o_absh_f = float(o_absh)
+        o_orig_bub = int(round(o_absh_f - o_par_f))
+        o_pred_bub = int(round(_bubble_toman_from_bps(o_par_f, float(o_fin_bps))))
+        offer_seq_by_horizon[str(o_h)] = (
+            o_pred_bub,
+            o_pred_bub - o_orig_bub,
+            round(float(o_chg_bps), 2),
+        )
+
     latest_horizons: list[dict[str, Any]] = []
     for lr in latest_horizon_rows:
         (
@@ -614,7 +645,7 @@ def build_bubble_shadow_timeline_document(
         l_state_s = str(l_state)
         l_orig_bub = int(round(l_absh_f - l_par_f))
         l_pred_bub = int(round(_bubble_toman_from_bps(l_par_f, float(l_pred_fin))))
-        l_pred_chg = l_pred_bub - l_orig_bub
+        o_cmp = offer_seq_by_horizon.get(str(l_h))
         latest_horizons.append(
             {
                 "horizon": str(l_h),
@@ -638,6 +669,9 @@ def build_bubble_shadow_timeline_document(
                 "prob_more_negative": round(float(l_mn), 3),
                 "prob_more_positive": round(float(l_mp), 3),
                 "prob_stable": round(float(l_st), 3),
+                "offer_seq_pred_bubble_toman": o_cmp[0] if o_cmp is not None else None,
+                "offer_seq_pred_change_toman": o_cmp[1] if o_cmp is not None else None,
+                "offer_seq_pred_change_bps": o_cmp[2] if o_cmp is not None else None,
             }
         )
 

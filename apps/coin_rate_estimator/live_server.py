@@ -5152,6 +5152,7 @@ def render_bubble_shadow_panel(
         '              <th>ساعت هدف</th>'
         '              <th>حباب پیش‌بینی (n تومان)</th>'
         '              <th>تغییر مورد انتظار</th>'
+        '              <th>توالی آفرها (Offer-Seq)</th>'
         '              <th>احتمال جهت</th>'
         '            </tr>'
         '          </thead>'
@@ -8658,9 +8659,40 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     return Boolean(panel && !panel.hidden);
   }
 
+  function isChampionModel() {
+    return (state.model || "regime_ensemble_v2") === "regime_ensemble_v2";
+  }
+
+  function modelLabelFa(code) {
+    if (code === "offer_seq_hybrid") return "شبکه عصبی توالی آفرها (Offer-Seq)";
+    if (code === "lgbm_spreads_plus_patterns") return "LightGBM + الگوها";
+    if (code === "lgbm_quote_spreads") return "LightGBM اسپرد و آفر";
+    if (code === "granite_ttm_finetuned") return "Granite TTM شبانه";
+    if (code === "past_state") return "تعادل گذشته (past_state)";
+    return "مدل ترکیبی نهایی (Phase 2C)";
+  }
+
   function renderChartLegend() {
     var host = document.getElementById("bs-chart-legend");
     if (!host) return;
+    if (!isChampionModel()) {
+      var lbl = esc(modelLabelFa(state.model));
+      if (state.chartMode === "joint_price") {
+        host.innerHTML = ""
+          + "<span><i class='bs-dot bs-dot-pred'></i>قیمت پیش‌بینی‌شده (" + lbl + ")</span>"
+          + "<span><i class='bs-dot bs-dot-act'></i>قیمت واقعی آبشده همان زمان</span>";
+      } else if (state.chartMode === "joint_delta") {
+        host.innerHTML = ""
+          + "<span><i class='bs-dot bs-dot-pred'></i>تغییر مورد انتظار (" + lbl + ")</span>"
+          + "<span><i class='bs-dot bs-dot-actual-bar'></i>جهت تغییر واقعی</span>";
+      } else {
+        host.innerHTML = ""
+          + "<span><i class='bs-dot bs-dot-pred'></i>حباب پیش‌بینی‌شده (" + lbl + ")</span>"
+          + "<span><i class='bs-dot bs-dot-act'></i>حباب محاسبه‌شده واقعی (x تومان)</span>"
+          + "<span><i class='bs-dot bs-dot-band'></i>بازه اطمینان ±۱σ آینده</span>";
+      }
+      return;
+    }
     if (state.chartMode === "joint_price") {
       host.innerHTML = ""
         + "<span><i class='bs-dot bs-dot-joint'></i>پیش‌بینی ترکیبی نهایی (حباب + TA)</span>"
@@ -8864,7 +8896,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     var noteEl = document.getElementById("bs-chart-note");
     var comp = state.doc && state.doc.complementary_ta;
     var byH = (comp && comp.available && comp.joint_series_by_horizon) ? comp.joint_series_by_horizon : null;
-    var jointPts = (byH && Array.isArray(byH[state.horizon])) ? byH[state.horizon] : [];
+    var jointPts = (isChampionModel() && byH && Array.isArray(byH[state.horizon])) ? byH[state.horizon] : [];
     var pad = { left: 16, right: 102, top: 24, bottom: 38 };
     var plotW = Math.max(80, width - pad.left - pad.right);
     var plotH = Math.max(80, height - pad.top - pad.bottom);
@@ -8999,7 +9031,9 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     }
     if (emptyEl) emptyEl.hidden = true;
     if (noteEl) {
-      noteEl.textContent = "در افق انتخابی فقط مدل حباب فعال است؛ برای دیدن خط سبز «پیش‌بینی ترکیبی (حباب + TA)» افق ۶۰ دقیقه یا ۴ ساعت را انتخاب کنید.";
+      noteEl.textContent = isChampionModel()
+        ? "در افق انتخابی فقط مدل حباب فعال است؛ برای دیدن خط سبز «پیش‌بینی ترکیبی (حباب + TA)» افق ۶۰ دقیقه یا ۴ ساعت را انتخاب کنید."
+        : ("مدل فعال: " + modelLabelFa(state.model) + " · نمایش پیش‌بینی قیمت آبشده همین مدل.");
     }
     var fyVals = [];
     for (var fi = 0; fi < pts.length; fi++) {
@@ -9087,7 +9121,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     var noteEl = document.getElementById("bs-chart-note");
     var comp = state.doc && state.doc.complementary_ta;
     var byH = (comp && comp.available && comp.joint_series_by_horizon) ? comp.joint_series_by_horizon : null;
-    var jointPts = (byH && Array.isArray(byH[state.horizon])) ? byH[state.horizon] : [];
+    var jointPts = (isChampionModel() && byH && Array.isArray(byH[state.horizon])) ? byH[state.horizon] : [];
     var pad = { left: 16, right: 102, top: 24, bottom: 38 };
     var plotW = Math.max(80, width - pad.left - pad.right);
     var plotH = Math.max(80, height - pad.top - pad.bottom);
@@ -9241,7 +9275,9 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     }
     if (emptyEl) emptyEl.hidden = true;
     if (noteEl) {
-      noteEl.textContent = "در افق انتخابی فقط مدل حباب فعال است (نمای تغییر مورد انتظار حباب). برای مقایسه دو مدل، افق ۶۰ دقیقه یا ۴ ساعت را انتخاب کنید.";
+      noteEl.textContent = isChampionModel()
+        ? "در افق انتخابی فقط مدل حباب فعال است (نمای تغییر مورد انتظار حباب). برای مقایسه دو مدل، افق ۶۰ دقیقه یا ۴ ساعت را انتخاب کنید."
+        : ("مدل فعال: " + modelLabelFa(state.model) + " · تغییر مورد انتظار حول صفر برای همین مدل.");
     }
     var fyVals = [0];
     for (var fi = 0; fi < pts.length; fi++) fyVals.push(Number(pts[fi].pred_change_toman));
@@ -9354,10 +9390,23 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     var plotH = Math.max(80, height - pad.top - pad.bottom);
 
     var yVals = [];
+    var maturedCnt = 0;
+    for (var mi = 0; mi < pts.length; mi++) {
+      if (pts[mi].actual_bubble_toman !== null && pts[mi].actual_bubble_toman !== undefined) {
+        maturedCnt += 1;
+      }
+    }
+    if (noteEl && pts.length) {
+      if (!isChampionModel() && maturedCnt === 0) {
+        noteEl.textContent = "مدل فعال: " + modelLabelFa(state.model) + " — تازه‌فعال‌شده است؛ تاکنون " + toFa(pts.length) + " پیش‌بینی از ساعت " + toFa(pts[0].origin_time || "") + " ثبت شده و اولین تسویه واقعی ساعت " + toFa(pts[0].target_time || "") + " انجام می‌شود.";
+      } else if (!isChampionModel()) {
+        noteEl.textContent = "مدل فعال: " + modelLabelFa(state.model) + " · روی نمودار حرکت کنید تا جزئیات هر نقطه نمایش داده شود.";
+      }
+    }
     for (var i = 0; i < pts.length; i++) {
       var p = pts[i];
       yVals.push(Number(p.pred_bubble_toman));
-      if (p.status === "pending" && p.sigma_toman) {
+      if (maturedCnt > 0 && p.status === "pending" && p.sigma_toman) {
         yVals.push(Number(p.pred_bubble_toman) + Number(p.sigma_toman));
         yVals.push(Number(p.pred_bubble_toman) - Number(p.sigma_toman));
       }
@@ -9433,24 +9482,27 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
       if (groupBuf.length) pendingGroups.push(groupBuf);
       ctx.save();
       ctx.fillStyle = "rgba(245, 158, 11, 0.14)";
+      var yBandClamp = function (v) {
+        return Math.max(pad.top, Math.min(pad.top + plotH, yOf(v)));
+      };
       for (var pgi = 0; pgi < pendingGroups.length; pgi++) {
         var grp = pendingGroups[pgi];
         ctx.beginPath();
         for (var m = 0; m < grp.length; m++) {
           var cm = grp[m];
-          var yHi = yOf(Number(cm.pt.pred_bubble_toman) + Number(cm.pt.sigma_toman));
+          var yHi = yBandClamp(Number(cm.pt.pred_bubble_toman) + Number(cm.pt.sigma_toman));
           if (m === 0) ctx.moveTo(cm.x - (grp.length === 1 ? 10 : 0), yHi);
           else ctx.lineTo(cm.x, yHi);
         }
         if (grp.length === 1) {
           var c0 = grp[0];
-          ctx.lineTo(c0.x + 10, yOf(Number(c0.pt.pred_bubble_toman) + Number(c0.pt.sigma_toman)));
-          ctx.lineTo(c0.x + 10, yOf(Number(c0.pt.pred_bubble_toman) - Number(c0.pt.sigma_toman)));
-          ctx.lineTo(c0.x - 10, yOf(Number(c0.pt.pred_bubble_toman) - Number(c0.pt.sigma_toman)));
+          ctx.lineTo(c0.x + 10, yBandClamp(Number(c0.pt.pred_bubble_toman) + Number(c0.pt.sigma_toman)));
+          ctx.lineTo(c0.x + 10, yBandClamp(Number(c0.pt.pred_bubble_toman) - Number(c0.pt.sigma_toman)));
+          ctx.lineTo(c0.x - 10, yBandClamp(Number(c0.pt.pred_bubble_toman) - Number(c0.pt.sigma_toman)));
         } else {
           for (var m2 = grp.length - 1; m2 >= 0; m2--) {
             var cm2 = grp[m2];
-            ctx.lineTo(cm2.x, yOf(Number(cm2.pt.pred_bubble_toman) - Number(cm2.pt.sigma_toman)));
+            ctx.lineTo(cm2.x, yBandClamp(Number(cm2.pt.pred_bubble_toman) - Number(cm2.pt.sigma_toman)));
           }
         }
         ctx.closePath();
@@ -9638,7 +9690,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     var detailsPanel = document.getElementById("bs-comp-details-panel");
     if (!panel) return;
     var comp = doc && doc.complementary_ta;
-    if (!comp || !comp.available) {
+    if (!isChampionModel() || !comp || !comp.available) {
       panel.hidden = true;
       if (detailsPanel) detailsPanel.hidden = true;
       return;
@@ -9775,7 +9827,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     if (!host) return;
     var comp = doc && doc.complementary_ta;
     var byH = (comp && comp.available && comp.joint_series_by_horizon) ? comp.joint_series_by_horizon : null;
-    var isJoint = Boolean(byH && Array.isArray(byH[state.horizon]) && byH[state.horizon].length);
+    var isJoint = isChampionModel() && Boolean(byH && Array.isArray(byH[state.horizon]) && byH[state.horizon].length);
     var src = isJoint ? byH[state.horizon] : ((doc && doc.points) ? doc.points : []);
     var pending = src.filter(function (p) { return p && p.status === "pending"; });
     if (!pending.length) {
@@ -9799,7 +9851,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     host.hidden = false;
     host.innerHTML = ""
       + "<div class='bs-upcoming-head'>"
-      + "<span><strong>پیش‌بینی‌های پیشِ رو در بازه‌های مشخص</strong> (" + esc(state.horizon) + (isJoint ? " · ترکیبی + حباب" : " · حباب‌تنها") + ")</span>"
+      + "<span><strong>پیش‌بینی‌های پیشِ رو در بازه‌های مشخص</strong> (" + esc(state.horizon) + (isJoint ? " · ترکیبی + حباب" : (" · " + esc(modelLabelFa(state.model)))) + ")</span>"
       + "<span>روی هر کارت کلیک یا هاور کنید تا روی نمودار علامت بخورد</span>"
       + "</div>"
       + "<div class='bs-upcoming-row'>"
@@ -9839,6 +9891,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
         headingEl.textContent = "تایم‌لاین ۲ روزه (۴۸ ساعت): حباب پیش‌بینی‌شده در برابر حباب واقعی همان زمان";
       }
     }
+    renderChartLegend();
     renderComplementary(doc);
     renderUpcomingStrip(doc);
     var sum = doc.summary || {};
@@ -9951,18 +10004,24 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     if (hbody) {
       var lhs = doc.latest_horizons || [];
       if (!lhs.length) {
-        hbody.innerHTML = "<tr><td colspan='5' style='text-align:center;color:#94a3b8;'>—</td></tr>";
+        hbody.innerHTML = "<tr><td colspan='6' style='text-align:center;color:#94a3b8;'>—</td></tr>";
       } else {
         var hRows = [];
         for (var q = 0; q < lhs.length; q++) {
           var lh = lhs[q];
           var chCls = lh.pred_change_toman >= 0 ? "bs-pos" : "bs-neg";
+          var hasOff = lh.offer_seq_pred_bubble_toman !== null && lh.offer_seq_pred_bubble_toman !== undefined;
+          var offCls = (hasOff && lh.offer_seq_pred_change_toman >= 0) ? "bs-pos" : "bs-neg";
+          var offCell = hasOff
+            ? ("<span class='bs-amber'>" + fmtToman(lh.offer_seq_pred_bubble_toman, true) + " ت</span> <small class='" + offCls + "'>(" + fmtToman(lh.offer_seq_pred_change_toman, true) + " ت)</small>")
+            : "<span style='color:#94a3b8'>—</span>";
           hRows.push(
             "<tr>"
             + "<td><strong>" + toFa(lh.minutes) + " دقیقه</strong>" + (lh.crosses_overnight ? " <small style='color:#fbbf24'>(شبانه)</small>" : "") + "</td>"
             + "<td>" + toFa(lh.target_time) + "</td>"
             + "<td class='bs-amber'>" + fmtToman(lh.pred_bubble_toman, true) + " ت</td>"
             + "<td class='" + chCls + "'>" + fmtToman(lh.pred_change_toman, true) + " ت</td>"
+            + "<td>" + offCell + "</td>"
             + "<td>" + esc(lh.predicted_state_fa) + " (" + fmtPct(lh.prob_toward_parity) + ")</td>"
             + "</tr>"
           );
@@ -10060,10 +10119,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     if (mSel) {
       mSel.addEventListener("change", function () {
         state.model = mSel.value || "regime_ensemble_v2";
-        if (state.model !== "regime_ensemble_v2" && state.chartMode !== "bubble") {
-          state.chartMode = "bubble";
-          syncChartModeButtons();
-        }
+        syncChartModeButtons();
         loadTimeline();
       });
     }
