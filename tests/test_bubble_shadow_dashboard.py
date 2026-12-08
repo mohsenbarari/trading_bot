@@ -320,6 +320,7 @@ class BubbleShadowDashboardServerTests(_ChartsDashboardCase):
         # dynamically (24h / 48h / 168h) through the heading id below.
         self.assertIn("makeCompressedTimeScale", page)
         self.assertIn('id="bs-timeline-heading"', page)
+        self.assertIn('value="offer_seq_hybrid"', page)
         bs_open = page.split('id="workspace-panel-bubble-shadow"')[1].split(">")[0]
         coins_open = page.split('id="workspace-panel-coins"')[1].split(">")[0]
         self.assertNotIn("hidden", bs_open)

@@ -38,6 +38,7 @@ ALLOWED_HORIZONS: tuple[str, ...] = (
 )
 ALLOWED_MODELS: tuple[str, ...] = (
     "regime_ensemble_v2",
+    "offer_seq_hybrid",
     "lgbm_spreads_plus_patterns",
     "lgbm_quote_spreads",
     "granite_ttm_finetuned",

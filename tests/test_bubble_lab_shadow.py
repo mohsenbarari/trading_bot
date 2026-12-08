@@ -100,10 +100,14 @@ class ShadowModeTests(unittest.TestCase):
             min_t_stat=1.0,
             ttm_epochs=1,
             ttm_max_windows=16,
+            offer_seq_len=32,
+            offer_seq_epochs=2,
             n_jobs=4,
         )
         self.assertEqual(bundle["horizons"], list(horizons))
         self.assertIn("validation_summary", meta)
+        self.assertTrue((meta.get("offer_seq_hybrid") or {}).get("enabled"))
+        self.assertIn("offer_seq_hybrid", bundle)
         for h in horizons:
             intra_w = bundle["horizon_models"][h]["intraday_weights"]
             over_w = bundle["horizon_models"][h]["overnight_weights"]
@@ -138,6 +142,8 @@ class ShadowModeTests(unittest.TestCase):
                 emitted_epoch=int(self.dataset.bar_end_epoch[late_idx]),
             )
             self.assertEqual(len(preds_early), len(horizons) * len(shadow.SHADOW_MODELS))
+            self.assertIn("offer_seq_hybrid", {r["model"] for r in preds_early})
+            self.assertIn("offer_seq_hybrid", {r["model"] for r in preds_late})
             for row in preds_early + preds_late:
                 self.assertEqual(row["is_pre_maturity"], 1)
                 self.assertTrue(math.isfinite(row["pred_change_bps"]))
@@ -417,6 +423,8 @@ class ShadowModeTests(unittest.TestCase):
             min_t_stat=1.0,
             ttm_epochs=1,
             ttm_max_windows=80,
+            offer_seq_len=32,
+            offer_seq_epochs=2,
             n_jobs=2,
             seed=0,
         )

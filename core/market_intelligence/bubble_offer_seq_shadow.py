@@ -619,7 +619,12 @@ def _build_model_from_bundle(model_bundle: Mapping[str, Any]) -> Any:
     model = OfferSequenceAttentionNet(**config)
     state = model_bundle.get("state_dict") or {}
     if state:
-        model.load_state_dict({k: v for k, v in state.items()})
+        model.load_state_dict(
+            {
+                k: (v if isinstance(v, torch.Tensor) else torch.as_tensor(v))
+                for k, v in state.items()
+            }
+        )
     model.eval()
     return model
 

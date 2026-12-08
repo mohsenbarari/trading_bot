@@ -5068,6 +5068,7 @@ def render_bubble_shadow_panel(
         '      <label class="bs-tool-label" for="bs-model-select">مدل:</label>'
         '      <select id="bs-model-select" class="bs-select">'
         '        <option value="regime_ensemble_v2" selected>مدل ترکیبی نهایی (Phase 2C)</option>'
+        '        <option value="offer_seq_hybrid">شبکه عصبی توالی آفرها (Offer-Seq)</option>'
         '        <option value="lgbm_spreads_plus_patterns">LightGBM + الگوها</option>'
         '        <option value="lgbm_quote_spreads">LightGBM اسپرد و آفر</option>'
         '        <option value="granite_ttm_finetuned">Granite TTM شبانه</option>'
@@ -10059,6 +10060,10 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     if (mSel) {
       mSel.addEventListener("change", function () {
         state.model = mSel.value || "regime_ensemble_v2";
+        if (state.model !== "regime_ensemble_v2" && state.chartMode !== "bubble") {
+          state.chartMode = "bubble";
+          syncChartModeButtons();
+        }
         loadTimeline();
       });
     }

@@ -94,6 +94,7 @@ SHADOW_MODELS: tuple[str, ...] = (
     "lgbm_quote_spreads",
     "lgbm_spreads_plus_patterns",
     "granite_ttm_finetuned",
+    "offer_seq_hybrid",
     "regime_ensemble_v2",
 )
 DEFAULT_SHADOW_DIR = Path(
@@ -356,6 +357,9 @@ def train_shadow_bundle(
     dual_memory_half_life_days: float = 14.0,
     dual_memory_fast_half_life_hours: float = 6.0,
     use_stationary_v2: bool = True,
+    train_offer_seq: bool = True,
+    offer_seq_len: int = 128,
+    offer_seq_epochs: int = 14,
     progress: Callable[[str], None] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Train a frozen causal Phase 2A/V2 bundle on ``(dataset, tape)``."""
@@ -686,6 +690,89 @@ def train_shadow_bundle(
             f"best_val_loss={fit_info['best_loss']:.4f} in {fit_info['train_seconds']:.1f}s"
         )
 
+    offer_seq_bundle_saved: dict[str, Any] | None = None
+    offer_seq_meta: dict[str, Any] = {"enabled": False}
+    offer_seq_val_by_horizon: dict[str, np.ndarray] = {}
+    if train_offer_seq:
+        from core.market_intelligence.bubble_offer_seq_shadow import (
+            extract_causal_offer_windows,
+            predict_offer_seq_model,
+            train_offer_seq_model,
+        )
+
+        offer_windows = extract_causal_offer_windows(
+            tape,
+            dataset.bar_end_epoch,
+            dataset.bubble_bps,
+            seq_len=int(offer_seq_len),
+        )
+        offer_targets: dict[str, np.ndarray] = {}
+        offer_overnight: dict[str, np.ndarray] = {}
+        train_flag = np.zeros(dataset.n_bars, dtype=bool)
+        train_flag[driver_train_idx] = True
+        for horizon in horizon_names:
+            lbl_h = labels_by_horizon[horizon]
+            vec = np.array(lbl_h.target_change_bps, dtype=np.float64, copy=True)
+            unsafe = ~lbl_h.matched() | (
+                train_flag & (np.asarray(lbl_h.maturity_epoch, dtype=np.int64) > train_cutoff)
+            )
+            vec[unsafe] = np.nan
+            offer_targets[horizon] = vec
+            offer_overnight[horizon] = np.asarray(lbl_h.crosses_overnight, dtype=bool)
+        use_ctx_offer = bool(use_stationary_v2 and stat_mat is not None)
+        offer_bundle = train_offer_seq_model(
+            offer_windows,
+            stat_mat if use_ctx_offer else None,
+            offer_targets,
+            offer_overnight,
+            driver_train_idx,
+            val_idx,
+            horizons=horizon_names,
+            use_context=use_ctx_offer,
+            epochs=int(offer_seq_epochs),
+            n_jobs=int(n_jobs),
+            seed=int(seed),
+        )
+        offer_val_union = np.unique(
+            np.concatenate([art["h_val_idx"] for art in horizon_artifacts.values()])
+        )
+        offer_val_preds = predict_offer_seq_model(
+            offer_bundle,
+            offer_windows,
+            stat_mat if use_ctx_offer else None,
+            offer_overnight,
+            offer_val_union,
+        )
+        union_pos = {int(r): pos for pos, r in enumerate(offer_val_union.tolist())}
+        for horizon in horizon_names:
+            h_v_idx = horizon_artifacts[horizon]["h_val_idx"]
+            pos_v = [union_pos[int(r)] for r in h_v_idx.tolist()]
+            offer_seq_val_by_horizon[horizon] = np.asarray(
+                offer_val_preds[horizon][pos_v], dtype=np.float64
+            )
+        offer_state_np = {
+            k: v.detach().cpu().numpy()
+            for k, v in (offer_bundle.get("state_dict") or {}).items()
+        }
+        offer_seq_bundle_saved = {
+            k: v for k, v in offer_bundle.items() if k not in ("state_dict", "_model")
+        }
+        offer_seq_bundle_saved["state_dict"] = offer_state_np
+        offer_seq_meta = {
+            "enabled": True,
+            "seq_len": int(offer_bundle.get("seq_len", offer_seq_len)),
+            "use_context": bool(offer_bundle.get("use_context", False)),
+            "epochs_run": int(offer_bundle.get("epochs_run", 0)),
+            "best_epoch": int(offer_bundle.get("best_epoch", 0)),
+            "best_val_mae_bps": offer_bundle.get("best_val_mae_bps"),
+            "n_parameters": int(sum(int(v.size) for v in offer_state_np.values())),
+        }
+        if progress is not None:
+            progress(
+                f"shadow-train offer_seq_hybrid: epochs={offer_seq_meta['epochs_run']} "
+                f"best_val_mae={offer_seq_meta['best_val_mae_bps']} params={offer_seq_meta['n_parameters']}"
+            )
+
     final_horizons: dict[str, dict[str, Any]] = {}
     val_summary: dict[str, Any] = {}
     for horizon in horizon_names:
@@ -769,6 +856,16 @@ def train_shadow_bundle(
             [art["val_past_prob"], art["val_quote_prob"], art["val_pat_prob"], val_ttm_prob],
             codes[h_val_idx],
         )
+        val_offer_pred = offer_seq_val_by_horizon.get(horizon)
+        if val_offer_pred is not None and val_offer_pred.size == h_val_idx.size:
+            val_offer_res = (target[h_val_idx] - val_offer_pred).astype(np.float32)
+            sigma_offer = float(_sigma_from_residuals(val_offer_res))
+            offer_mae = float(np.mean(np.abs(val_offer_res)))
+        else:
+            val_offer_res = np.empty(0, dtype=np.float32)
+            sigma_offer = float(sigma_ens)
+            offer_mae = None
+
         ens_mae = float(np.mean(np.abs(val_target - val_ens_pred)))
         zero_mae = float(np.mean(np.abs(val_target)))
         val_summary[horizon] = {
@@ -778,6 +875,9 @@ def train_shadow_bundle(
             "val_skill_pct": round(100.0 * (1.0 - ens_mae / zero_mae), 2)
             if zero_mae > 0
             else 0.0,
+            "offer_seq_val_skill_pct": round(100.0 * (1.0 - offer_mae / zero_mae), 2)
+            if (offer_mae is not None and zero_mae > 0)
+            else None,
             "patterns_selected": int(art["selected_pattern_count"]),
             "overnight_ttm_weight": round(float(over_w[2]), 4),
             "overnight_past_weight": round(float(over_w[3]), 4),
@@ -814,6 +914,8 @@ def train_shadow_bundle(
             "dual_memory_fast_half_life_hours": float(
                 art.get("dual_memory_fast_half_life_hours", 6.0)
             ),
+            "sigma_offer_seq": float(sigma_offer),
+            "val_res_offer_seq": val_offer_res,
         }
 
     bundle = {
@@ -841,6 +943,7 @@ def train_shadow_bundle(
         "train_cutoff_epoch": int(train_cutoff),
         "val_start_epoch": int(val_start_epoch),
         "last_train_bar_epoch": int(dataset.bar_end_epoch[-1]),
+        "offer_seq_hybrid": offer_seq_bundle_saved,
         "horizon_models": final_horizons,
     }
     meta = {
@@ -858,6 +961,7 @@ def train_shadow_bundle(
             "train_seconds": round(float(fit_info["train_seconds"]), 2),
             "num_channels": int(standardized.shape[0]),
         },
+        "offer_seq_hybrid": offer_seq_meta,
         "validation_summary": val_summary,
         "dual_memory_horizons": [h for h in horizon_names if h in dual_h_set],
         "dual_memory_half_life_days": float(dual_memory_half_life_days),
@@ -1019,6 +1123,43 @@ def predict_shadow_bars(
 
         _, stat_mat = compute_stationary_bubble_features(dataset)
 
+    offer_preds_map: dict[str, np.ndarray] | None = None
+    offer_cfg = bundle.get("offer_seq_hybrid")
+    if isinstance(offer_cfg, dict) and offer_cfg.get("state_dict"):
+        from core.market_intelligence.bubble_offer_seq_shadow import (
+            extract_causal_offer_windows,
+            predict_offer_seq_model,
+        )
+
+        offer_windows_q = extract_causal_offer_windows(
+            tape,
+            bar_epochs,
+            start_bubbles,
+            seq_len=int(offer_cfg.get("seq_len", 128)),
+        )
+        offer_ctx_q = (
+            stat_mat[bars]
+            if (offer_cfg.get("use_context") and stat_mat is not None)
+            else None
+        )
+        offer_ov_q = {
+            h: np.asarray(
+                [
+                    advance_trading_time(int(ep), int(h_models[h]["spec"][1]))[1]
+                    for ep in bar_epochs.tolist()
+                ],
+                dtype=bool,
+            )
+            for h in horizons
+        }
+        offer_preds_map = predict_offer_seq_model(
+            offer_cfg,
+            offer_windows_q,
+            offer_ctx_q,
+            offer_ov_q,
+            np.arange(bars.size, dtype=np.int64),
+        )
+
     records: list[dict[str, Any]] = []
     for horizon in horizons:
         art = h_models[horizon]
@@ -1092,13 +1233,40 @@ def predict_shadow_bars(
         ens_prob = np.clip(ens_prob, 1e-6, 1.0)
         ens_prob /= ens_prob.sum(axis=1, keepdims=True)
 
-        model_payloads = (
+        payload_list = [
             ("past_state", past_pred, past_prob, art["sigma_quote"]),
             ("lgbm_quote_spreads", quote_pred, quote_prob, art["sigma_quote"]),
             ("lgbm_spreads_plus_patterns", pat_pred, pat_prob, art["sigma_patterns"]),
             ("granite_ttm_finetuned", ttm_pred, ttm_prob, art["sigma_ttm"]),
-            ("regime_ensemble_v2", ens_pred, ens_prob, art["sigma_ensemble"]),
+        ]
+        if offer_preds_map is not None and horizon in offer_preds_map:
+            offer_pred = np.asarray(offer_preds_map[horizon], dtype=np.float64)
+            val_res_offer = np.asarray(
+                art.get("val_res_offer_seq", np.empty(0)), dtype=np.float64
+            )
+            if val_res_offer.size:
+                offer_prob = _empirical_probs_by_regime(
+                    start_bubbles,
+                    offer_pred,
+                    crosses_ov,
+                    val_res_offer,
+                    np.asarray(art["val_over_mask"], dtype=bool),
+                    float(threshold_bps),
+                )
+            else:
+                offer_prob = pat_prob
+            payload_list.append(
+                (
+                    "offer_seq_hybrid",
+                    offer_pred,
+                    offer_prob,
+                    float(art.get("sigma_offer_seq", art["sigma_patterns"])),
+                )
+            )
+        payload_list.append(
+            ("regime_ensemble_v2", ens_pred, ens_prob, art["sigma_ensemble"])
         )
+        model_payloads = tuple(payload_list)
         for pos, bar_idx in enumerate(bars.tolist()):
             is_last_bar = bar_idx == dataset.n_bars - 1
             trig_list = triggered_last_map[horizon] if is_last_bar else []
