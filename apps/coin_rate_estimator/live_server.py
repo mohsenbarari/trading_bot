@@ -15358,6 +15358,41 @@ def health_response(state: dict[str, Any]) -> tuple[HTTPStatus, dict[str, Any]]:
     return status, payload
 
 
+DEFAULT_OFFER_RENT_TIME_CHART_PATH = Path(
+    "/srv/trading-bot/market-data/research-models/bubble-pattern-lab/"
+    "offer-rent-time-10d/offer_rent_time_10d_chart.html"
+)
+
+
+def load_offer_rent_time_chart(
+    chart_path: Path | None = None,
+) -> tuple[int, bytes]:
+    """Read the generated offline offer-rent-time dashboard (read-only).
+
+    Returns ``(status_code, body)`` so the authenticated GET route can serve the
+    pre-generated self-contained HTML chart, or a clean ``503`` note when the
+    offline research run has not produced it yet.
+    """
+
+    path = Path(chart_path) if chart_path is not None else DEFAULT_OFFER_RENT_TIME_CHART_PATH
+    try:
+        body = path.read_bytes()
+    except OSError:
+        note = (
+            "<!DOCTYPE html><html lang=\"fa\" dir=\"rtl\"><head><meta charset=\"utf-8\">"
+            "<title>نمودار رانت و زمان تهران</title></head>"
+            "<body style=\"background:#070b14;color:#e8eefc;font-family:Tahoma,sans-serif;"
+            "padding:32px;line-height:2\">"
+            "<h2>نمودار ۱۰ روزهٔ رانت و زمان تهران هنوز تولید نشده است</h2>"
+            "<p>این صفحه فقط نمودار آفلاین پژوهش را سرو می‌کند. برای ساخت آن اسکریپت "
+            "<code>scripts/run_offer_rent_time_10d.py</code> را اجرا کنید.</p>"
+            f"<p style=\"color:#8d9ab8\">مسیر مورد انتظار: {html.escape(str(path))}</p>"
+            "</body></html>"
+        )
+        return int(HTTPStatus.SERVICE_UNAVAILABLE), note.encode("utf-8")
+    return int(HTTPStatus.OK), body
+
+
 def handler_factory(
     route: str,
     state_store: StateStore,
@@ -15397,6 +15432,7 @@ def handler_factory(
     charts_ta_sr_path = charts_path + "/ta-sr.json"
     bubble_shadow_path = ("" if normalized == "/" else normalized) + "/bubble-shadow"
     bubble_shadow_data_path = bubble_shadow_path + "/data.json"
+    offer_rent_time_path = ("" if normalized == "/" else normalized) + "/offer-rent-time-10d"
     parse_offer_path = manual_path + "/parse-text"
     session_store = SessionStore(RUNTIME_ROOT / "web_sessions.sqlite3")
     condition_review_service = ConditionReviewService(
@@ -15730,6 +15766,18 @@ def handler_factory(
                 )
                 self.wfile.write(body)
                 return
+            if path == offer_rent_time_path:
+                # Read-only view of the offline 10-day coded-rent + Tehran-time
+                # dashboard produced by scripts/run_offer_rent_time_10d.py.
+                status, body = load_offer_rent_time_chart()
+                self._headers(
+                    status,
+                    "text/html; charset=utf-8",
+                    len(body),
+                    extra_headers={"Cache-Control": "no-store"},
+                )
+                self.wfile.write(body)
+                return
             if path == charts_ta_sr_path:
                 query = parse_qs(urlsplit(self.path).query)
                 series = query.get("series", ["ABSHODEH_PAPER_TOMORROW"])[0]
@@ -15993,7 +16041,12 @@ def handler_factory(
                 self._headers(HTTPStatus.OK, "application/json; charset=utf-8", len(body))
                 self.wfile.write(body)
                 return
-            if normalized != "/" and path in ("/gold-intelligence", "/charts", "/bubble-shadow"):
+            if normalized != "/" and path in (
+                "/gold-intelligence",
+                "/charts",
+                "/bubble-shadow",
+                "/offer-rent-time-10d",
+            ):
                 # Short tab links without the private dashboard prefix (already
                 # authenticated above) land on the real prefixed tab.
                 self._redirect(normalized + path)
