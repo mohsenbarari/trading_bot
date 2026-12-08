@@ -115,7 +115,7 @@ def _chart_payload(result: Mapping[str, Any]) -> dict[str, Any]:
         "chart_series": series,
         "model_labels": result.get("model_labels", MODEL_LABELS_FA),
         "model_kinds": result.get("model_kinds", MODEL_KINDS),
-        "series_colors": SERIES_COLORS,
+        "series_colors": {**SERIES_COLORS, **dict(result.get("series_colors") or {})},
         "coded_rent": result.get("coded_rent", {}),
         "rent_time": {
             "consensus_weights": (result.get("rent_time") or {}).get(
@@ -132,6 +132,7 @@ def _chart_payload(result: Mapping[str, Any]) -> dict[str, Any]:
 
 def _render_gate_banner(result: Mapping[str, Any]) -> str:
     gate = result.get("promotion_gate") or {}
+    labels = result.get("model_labels") or MODEL_LABELS_FA
     verdict = str(gate.get("verdict") or "HOLD")
     css = {
         "PASS_PROMOTE_CANDIDATE": "pass",
@@ -156,7 +157,7 @@ def _render_gate_banner(result: Mapping[str, Any]) -> str:
         f'<div class="gate-head"><b>دروازهٔ ارتقا:</b> <code>{verdict}</code></div>'
         f'<div class="gate-chips">{chips}</div>'
         '<div class="gate-meta muted">بهترین مدل ترکیبی: '
-        f'{MODEL_LABELS_FA.get(str(gate.get("best_combined_model")), "—")} · '
+        f'{labels.get(str(gate.get("best_combined_model")), "—")} · '
         f'MAE {_fmt(gate.get("best_combined_mae_toman"), 0)} تومان · '
         f'حباب V2 + تکنیکال: {_fmt(gate.get("bubble_v2_ta_mae_toman"), 0)} تومان · '
         f'زمان RentTime V2: {_fmt(gate.get("rent_time_seconds"), 1)} ثانیه</div>'
@@ -170,16 +171,22 @@ def _render_leaderboard_table(
     title: str,
     value_key: str,
     value_label: str,
+    colors: Mapping[str, str] | None = None,
+    labels: Mapping[str, str] | None = None,
+    kinds: Mapping[str, str] | None = None,
 ) -> str:
     entries = list(rows or [])
     if not entries:
         return f'<h4>{title}</h4><p class="muted">ردیفی برای این گروه محاسبه نشد.</p>'
+    c_map = colors or SERIES_COLORS
+    l_map = labels or MODEL_LABELS_FA
+    k_map = kinds or MODEL_KINDS
     body: list[str] = []
     for row in entries:
         model = str(row.get("model") or "")
-        color = SERIES_COLORS.get(model, "#8d9ab8")
-        label = MODEL_LABELS_FA.get(model, model)
-        kind = MODEL_KINDS.get(model, "single")
+        color = c_map.get(model, "#8d9ab8")
+        label = l_map.get(model, model)
+        kind = k_map.get(model, "single")
         digits = 0 if value_key.endswith("toman") else 3
         body.append(
             "<tr>"
@@ -205,12 +212,18 @@ def _render_leaderboard_table(
 def _render_leaderboards(result: Mapping[str, Any]) -> str:
     price = result.get("price_leaderboards") or {}
     bubble = result.get("bubble_leaderboards") or {}
+    colors = {**SERIES_COLORS, **dict(result.get("series_colors") or {})}
+    labels = result.get("model_labels") or MODEL_LABELS_FA
+    kinds = result.get("model_kinds") or MODEL_KINDS
     price_blocks = [
         _render_leaderboard_table(
             rows,
             title=f"قیمت نهایی · {group}",
             value_key="mae_toman",
             value_label="MAE (تومان)",
+            colors=colors,
+            labels=labels,
+            kinds=kinds,
         )
         for group, rows in price.items()
     ]
@@ -220,6 +233,9 @@ def _render_leaderboards(result: Mapping[str, Any]) -> str:
             title=f"حباب خالص · {group}",
             value_key="mae_bps",
             value_label="MAE (bps)",
+            colors=colors,
+            labels=labels,
+            kinds=kinds,
         )
         for group, rows in bubble.items()
     ]
@@ -239,15 +255,18 @@ def _render_series_pills(result: Mapping[str, Any]) -> str:
 
     series = result.get("chart_series") or {}
     meta = series.get("model_meta") or {}
-    order = [model for model in SERIES_COLORS if model in meta]
+    colors = {**SERIES_COLORS, **dict(result.get("series_colors") or {})}
+    labels = result.get("model_labels") or MODEL_LABELS_FA
+    kinds = result.get("model_kinds") or MODEL_KINDS
+    order = [model for model in colors if model in meta]
     order += [model for model in meta if model not in order]
     pills: list[str] = []
     for model in order:
         entry = meta.get(model) or {}
-        label = entry.get("label_fa") or MODEL_LABELS_FA.get(model, model)
-        kind = entry.get("kind") or MODEL_KINDS.get(model, "single")
+        label = entry.get("label_fa") or labels.get(model, model)
+        kind = entry.get("kind") or kinds.get(model, "single")
         skill = entry.get("skill_pct")
-        color = SERIES_COLORS.get(model, "#8d9ab8")
+        color = colors.get(model, "#8d9ab8")
         badge = (
             "ترکیبی"
             if kind == "combined"
@@ -519,10 +538,14 @@ _V2_JS = r"""
         else if (name === "combined") { state.faded[id] = kind !== "combined"; }
         else if (name === "single") { state.faded[id] = kind !== "single"; }
         else if (name === "v2") { state.faded[id] = !isV2Model(id); }
+        else if (name === "gpu") { state.faded[id] = !isGpuModel(id); }
       });
     }
     syncPills();
     draw();
+  }
+  function isGpuModel(id) {
+    return id.indexOf("_gpu") >= 0 || id.indexOf("joint_v3_gpu") === 0 || id.indexOf("rent_gpu_") === 0;
   }
   function isV2Model(id) {
     return id.indexOf("rent_time_") === 0 || id.indexOf("rent_consensus") === 0 ||
@@ -987,13 +1010,21 @@ PRESET_LABELS_FA: dict[str, str] = {
 }
 
 
-def _render_preset_buttons() -> str:
+def _render_preset_buttons(result: Mapping[str, Any] | None = None) -> str:
+    series = (result or {}).get("chart_series") or {}
+    meta = series.get("model_meta") or {}
+    has_gpu = any(
+        "_gpu" in str(m) or str(m).startswith(("joint_v3_gpu", "rent_gpu_"))
+        for m in meta
+    )
+    items = list(PRESETS) + (["gpu"] if has_gpu else [])
+    labels = {**PRESET_LABELS_FA, "gpu": "فقط مدل‌های GPU"}
     return "".join(
         f'<button data-preset="{name}" class="active">'
-        f"{PRESET_LABELS_FA[name]}</button>"
+        f"{labels[name]}</button>"
         if name == "top"
-        else f'<button data-preset="{name}">{PRESET_LABELS_FA[name]}</button>'
-        for name in PRESETS
+        else f'<button data-preset="{name}">{labels[name]}</button>'
+        for name in items
     )
 
 
@@ -1026,7 +1057,7 @@ def render_offer_rent_time_v2_chart_html(result: Mapping[str, Any]) -> str:
         .replace("@@HORIZON_BUTTONS@@", _render_horizon_buttons(result))
         .replace("@@MODE_BUTTONS@@", _render_mode_buttons(result))
         .replace("@@FADE_BUTTONS@@", _render_fade_buttons())
-        .replace("@@PRESET_BUTTONS@@", _render_preset_buttons())
+        .replace("@@PRESET_BUTTONS@@", _render_preset_buttons(result))
         .replace("@@PILLS@@", _render_series_pills(result))
         .replace("@@BOARDS@@", _render_leaderboards(result))
     )
@@ -1139,13 +1170,15 @@ def render_offer_rent_time_v2_report_md(result: Mapping[str, Any]) -> str:
         "| گروه | # | مدل | نوع | MAE (تومان) | Skill % | Dir % | n |",
         "| --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
+    labels_map = result.get("model_labels") or MODEL_LABELS_FA
+    kinds_map = result.get("model_kinds") or MODEL_KINDS
     for group, rows in (result.get("price_leaderboards") or {}).items():
         for row in rows or []:
             model = str(row.get("model"))
             lines.append(
                 f"| {group} | {row.get('rank')} | "
-                f"{MODEL_LABELS_FA.get(model, model)} (`{model}`) | "
-                f"{MODEL_KINDS.get(model, 'single')} | "
+                f"{labels_map.get(model, model)} (`{model}`) | "
+                f"{kinds_map.get(model, 'single')} | "
                 f"{_fmt(row.get('mae_toman'), 0)} | {_fmt(row.get('skill_pct'), 2)} | "
                 f"{_fmt((row.get('dir_acc') or 0) * 100, 1)} | "
                 f"{_fmt(row.get('n'), 0)} |"
@@ -1164,7 +1197,7 @@ def render_offer_rent_time_v2_report_md(result: Mapping[str, Any]) -> str:
             model = str(row.get("model"))
             lines.append(
                 f"| {group} | {row.get('rank')} | "
-                f"{MODEL_LABELS_FA.get(model, model)} (`{model}`) | "
+                f"{labels_map.get(model, model)} (`{model}`) | "
                 f"{_fmt(row.get('mae_bps'), 3)} | {_fmt(row.get('skill_pct'), 2)} | "
                 f"{_fmt((row.get('dir_acc') or 0) * 100, 1)} | "
                 f"{_fmt(row.get('n'), 0)} |"
