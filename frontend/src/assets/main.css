@@ -183,7 +183,9 @@
     --ds-workspace-gap: 1rem;
     --ds-focus-ring: 0 0 0 4px color-mix(in srgb, var(--md-sys-color-primary) 20%, transparent);
     --ds-touch-target: 48px;
-    --ds-bottom-nav-height: 72px;
+    --md-sys-nav-bar-height: 80px;
+    --md-sys-nav-rail-width: 88px;
+    --ds-bottom-nav-height: var(--md-sys-nav-bar-height);
     --ds-safe-area-top: env(safe-area-inset-top, 0px);
     --ds-safe-area-bottom: env(safe-area-inset-bottom, 0px);
     --ds-safe-area-left: env(safe-area-inset-left, 0px);

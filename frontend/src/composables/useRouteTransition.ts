@@ -1,4 +1,4 @@
-import { onBeforeUnmount, readonly, ref, type Ref } from 'vue'
+import { onBeforeUnmount, readonly, ref, watch, type Ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 /**
@@ -91,6 +91,7 @@ export function useRouteTransition(options: { reducedMotion?: boolean } = {}): R
 
   const isReducedMotion = () => options.reducedMotion ?? prefersReducedMotion()
   const initialMeta = (route?.meta ?? {}) as RouteTransitionMeta
+  let previousMeta: RouteTransitionMeta = initialMeta
 
   const transitionName = ref<RouteTransitionName>(
     resolveRouteTransitionName(initialMeta, initialMeta, { reducedMotion: isReducedMotion() }),
@@ -98,21 +99,47 @@ export function useRouteTransition(options: { reducedMotion?: boolean } = {}): R
   const historyDelta = ref(0)
   let previousPosition = readHistoryPosition()
 
-  const stopNavigationHook = router?.afterEach((to, from) => {
+  const resolveHistoryDelta = () => {
     const position = readHistoryPosition()
     const delta =
       position !== null && previousPosition !== null ? position - previousPosition : 0
     previousPosition = position
     historyDelta.value = delta
-    transitionName.value = resolveRouteTransitionName(
-      to.meta as RouteTransitionMeta,
-      from.meta as RouteTransitionMeta,
-      { reducedMotion: isReducedMotion(), historyDelta: delta },
-    )
-  })
+    return delta
+  }
+
+  // Routers supplied by unit tests may only expose `isReady`/`currentRoute`, so
+  // the navigation hook is optional and a reactive route watcher takes over.
+  const hasAfterEachHook = typeof router?.afterEach === 'function'
+  const stopNavigationHook = hasAfterEachHook
+    ? router.afterEach((to, from) => {
+        const delta = resolveHistoryDelta()
+        transitionName.value = resolveRouteTransitionName(
+          to.meta as RouteTransitionMeta,
+          from.meta as RouteTransitionMeta,
+          { reducedMotion: isReducedMotion(), historyDelta: delta },
+        )
+      })
+    : undefined
+
+  const stopRouteWatch = hasAfterEachHook
+    ? undefined
+    : watch(
+        () => [route?.path, (route?.meta as RouteTransitionMeta | undefined)?.routeDepth] as const,
+        () => {
+          const delta = resolveHistoryDelta()
+          const nextMeta = (route?.meta ?? {}) as RouteTransitionMeta
+          transitionName.value = resolveRouteTransitionName(nextMeta, previousMeta, {
+            reducedMotion: isReducedMotion(),
+            historyDelta: delta,
+          })
+          previousMeta = nextMeta
+        },
+      )
 
   onBeforeUnmount(() => {
     if (typeof stopNavigationHook === 'function') stopNavigationHook()
+    if (typeof stopRouteWatch === 'function') stopRouteWatch()
   })
 
   return {

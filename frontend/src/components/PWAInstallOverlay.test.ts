@@ -1,4 +1,6 @@
 import { flushPromises, mount } from '@vue/test-utils'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import PWAInstallOverlay from './PWAInstallOverlay.vue'
 import {
@@ -152,6 +154,43 @@ describe('PWAInstallOverlay.vue', () => {
     expect(pwaOverlayMocks.installAppMock).not.toHaveBeenCalled()
     expect(document.body.textContent).toContain('در سافاری دکمه اشتراک را بزنید')
     wrapper.unmount()
+  })
+
+  it('keeps the iOS description distinct from the single step-by-step guide', async () => {
+    setUserAgent(
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Version/17.0 Mobile/15E148 Safari/604.1',
+    )
+
+    const wrapper = mountEligiblePrompt()
+    await vi.advanceTimersByTimeAsync(4000)
+    await flushPromises()
+
+    const sheet = document.body.querySelector<HTMLElement>('.pwa-install-sheet')
+    expect(sheet?.textContent).toContain(
+      'برای افزودن نسخه وب روی آیفون، دکمه راهنما را بزنید.',
+    )
+    expect(document.body.querySelector('.pwa-install-guide')).toBeNull()
+
+    getInstallAction('.pwa-action-install').click()
+    await flushPromises()
+
+    const guideParagraphs = document.body.querySelectorAll('.pwa-install-guide')
+    expect(guideParagraphs).toHaveLength(1)
+    expect(guideParagraphs[0]?.textContent).toContain(
+      'در سافاری دکمه اشتراک را بزنید و «افزودن به صفحه اصلی» را انتخاب کنید.',
+    )
+    expect(sheet?.textContent).toContain('مراحل نصب در سافاری:')
+
+    wrapper.unmount()
+  })
+
+  it('declares the teleported sheet hooks in an unscoped style block', () => {
+    const source = readFileSync(resolve(process.cwd(), 'src/components/PWAInstallOverlay.vue'), 'utf8')
+    expect(source).toContain(
+      '.pwa-install-layer {\n  z-index: var(--md-sys-z-sheet, 100);\n}',
+    )
+    expect(source).toContain('.pwa-install-sheet {\n  background: var(--md-sys-color-surface-container-high);')
+    expect(source).toContain('.pwa-install-actions {\n  display: grid;\n  grid-template-columns: 1fr 1fr;')
   })
 
   it('calls installApp on supported browsers and hides the overlay when installation succeeds', async () => {

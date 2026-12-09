@@ -1,8 +1,15 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
 import SessionApprovalModal from './SessionApprovalModal.vue'
 import { isSecurityLayerActive, resetSecurityLayerStateForTests } from '../utils/securityLayerState'
+
+const sessionApprovalSource = readFileSync(
+  resolve(process.cwd(), 'src/components/SessionApprovalModal.vue'),
+  'utf8',
+)
 
 const sessionModalMocks = vi.hoisted(() => ({
   showModal: null as { value: boolean } | null,
@@ -73,7 +80,7 @@ describe('SessionApprovalModal', () => {
     const dialog = getDialog()
     expect(isSecurityLayerActive.value).toBe(true)
     expect(layer?.getAttribute('data-ui-system')).toBe('v2-portal')
-    expect(layer?.classList.contains('z-[10000]')).toBe(true)
+    expect(layer?.classList.contains('session-approval-layer')).toBe(true)
     expect(dialog?.getAttribute('aria-modal')).toBe('true')
     expect(dialog?.getAttribute('aria-busy')).toBe('false')
     expect(dialog?.getAttribute('tabindex')).toBe('-1')
@@ -87,14 +94,33 @@ describe('SessionApprovalModal', () => {
     expect(document.getElementById(descriptionIds[1]!)?.textContent).toContain(
       'بدون انتخاب بسته نمی‌شود',
     )
-    expect(dialog?.querySelector('h2')?.classList.contains('text-white')).toBe(true)
+    expect(dialog?.querySelector('h2')?.classList.contains('text-white')).toBe(false)
+    expect(dialog?.querySelector('h2')?.classList.contains('session-approval-header')).toBe(false)
+    expect(layer?.classList.contains('session-approval-header')).toBe(false)
+    expect(
+      document.body.querySelector('.session-approval-header h2'),
+    ).not.toBeNull()
     expect(dialog?.querySelector('svg')?.classList.contains('ui-v2-session-icon')).toBe(true)
 
     wrapper.unmount()
     expect(isSecurityLayerActive.value).toBe(false)
   })
 
-  it('uses tokenized opacity motion in V2 without executing the legacy scale animation', async () => {
+  it('declares the teleported sheet hooks in an unscoped style block', () => {
+    const unscopedStyle = sessionApprovalSource.match(/<style>([\s\S]*?)<\/style>/)?.[1] ?? ''
+    expect(unscopedStyle).toContain('.session-approval-layer')
+    expect(unscopedStyle).toContain('var(--md-sys-z-security')
+    expect(unscopedStyle).toContain('.session-approval-sheet')
+    expect(unscopedStyle).toContain('var(--md-sys-color-surface-container-high)')
+    expect(unscopedStyle).toContain('.session-approval-header h2')
+    expect(unscopedStyle).toContain('.session-approval-actions--split')
+    expect(sessionApprovalSource).not.toContain('Teleport v-if="!v2Portal"')
+    expect(sessionApprovalSource).not.toContain('z-[9999]')
+    expect(sessionApprovalSource).not.toContain('animate-scale-in')
+    expect(sessionApprovalSource).not.toContain('title-class="text-white"')
+  })
+
+  it('uses tokenized opacity motion for the unified portal sheet', async () => {
     const wrapper = mount(SessionApprovalModal, {
       attachTo: document.body,
       props: { v2Portal: true },
@@ -113,27 +139,26 @@ describe('SessionApprovalModal', () => {
     wrapper.unmount()
   })
 
-  it('keeps the legacy scale animation only on the unscoped protected branch', async () => {
+  it('renders the same unified M3 dialog without the v2Portal passthrough', async () => {
     const wrapper = mount(SessionApprovalModal, { attachTo: document.body })
     sessionModalMocks.showModal!.value = true
     await flushDialogOpen()
 
-    const layer = document.body.querySelector<HTMLElement>('.backdrop-blur-sm')
-    const card = document.body.querySelector<HTMLElement>('.animate-scale-in')
-    expect(card?.classList.contains('animate-scale-in')).toBe(true)
-    expect(layer?.className).not.toContain('ui-v2-session')
-    expect(card?.className).not.toContain('ui-v2-session')
-    expect(card?.hasAttribute('role')).toBe(false)
-    expect(card?.hasAttribute('aria-modal')).toBe(false)
-    expect(card?.hasAttribute('tabindex')).toBe(false)
-    expect(layer?.classList.contains('z-[9999]')).toBe(true)
-    expect(layer?.hasAttribute('data-ui-v2-motion')).toBe(false)
-    expect(isSecurityLayerActive.value).toBe(false)
-    expect(document.body.textContent).not.toContain('بدون انتخاب بسته نمی‌شود')
-    expect(card?.querySelector('h3')?.classList.contains('text-white')).toBe(true)
-    expect(card?.querySelector('svg')?.classList.contains('ui-v2-session-icon')).toBe(false)
+    const layer = document.body.querySelector<HTMLElement>('.ui-v2-session-layer')
+    const dialog = getDialog()
+    expect(layer?.classList.contains('session-approval-layer')).toBe(true)
+    expect(layer?.getAttribute('data-ui-system')).toBe('v2-portal')
+    expect(layer?.getAttribute('data-ui-v2-motion')).toBe('essential')
+    expect(dialog?.classList.contains('ui-v2-session-card')).toBe(true)
+    expect(dialog?.classList.contains('session-approval-sheet')).toBe(true)
+    expect(dialog?.getAttribute('aria-modal')).toBe('true')
+    expect(document.body.textContent).toContain('بدون انتخاب بسته نمی‌شود')
+    expect(document.body.querySelector('.animate-scale-in')).toBeNull()
+    expect(document.body.querySelector('.bg-gradient-to-r')).toBeNull()
+    expect(isSecurityLayerActive.value).toBe(true)
 
     wrapper.unmount()
+    expect(isSecurityLayerActive.value).toBe(false)
   })
 
   it('traps keyboard and programmatic focus, then restores the opening control', async () => {

@@ -127,7 +127,7 @@ describe('App.vue', () => {
     delete (window as AppBootTestWindow).__appBootTimeoutId
   })
 
-  it('shows the initial spinner until the first route is ready, then renders the route and shell', async () => {
+  it('renders the inert boot placeholder until the first route is ready, then renders the route and shell', async () => {
     const deferred = createDeferred()
     appMocks.isReadyMock.mockReturnValueOnce(deferred.promise)
     document.documentElement.setAttribute('data-app-boot-timeout', '1')
@@ -137,13 +137,15 @@ describe('App.vue', () => {
     const wrapper = mountApp()
 
     expect(appMocks.usePWAInstallMock).toHaveBeenCalledTimes(1)
-    expect(wrapper.find('.animate-spin').exists()).toBe(true)
+    expect(wrapper.find('.app-boot-placeholder').exists()).toBe(true)
+    expect(wrapper.find('.animate-spin').exists()).toBe(false)
     expect(wrapper.find('[data-test="route-component"]').exists()).toBe(false)
     expect(wrapper.find('[data-test="auth-shell"]').exists()).toBe(false)
 
     deferred.resolve()
     await flushPromises()
 
+    expect(wrapper.find('.app-boot-placeholder').exists()).toBe(false)
     expect(wrapper.find('.animate-spin').exists()).toBe(false)
     expect(wrapper.find('[data-test="route-component"]').exists()).toBe(true)
     expect(wrapper.find('[data-test="auth-shell"]').exists()).toBe(true)
@@ -178,7 +180,7 @@ describe('App.vue', () => {
     expect(wrapper.get('.app-route-v2-scope').attributes('data-ui-system')).toBe('v2')
     expect(wrapper.getComponent(AppDesignSystemScope).vm.$.vnode.key).toBe('v2:/login')
     expect(wrapper.get('[data-test="route-transition"]').attributes('data-transition-name')).toBe(
-      'ui-v2-route-fade',
+      'm3-route-tab',
     )
     expect(wrapper.get('.app-route-scroll').classes()).toContain('app-route-scroll--no-daily-nav')
   })
@@ -219,9 +221,9 @@ describe('App.vue', () => {
     expect(wrapper.find('.app-route-v2-scope').exists()).toBe(false)
     expect(wrapper.find('.app-authenticated-shell-v2').exists()).toBe(false)
     expect(wrapper.find('[data-test="auth-shell"]').exists()).toBe(true)
-    expect(wrapper.get('.app-route-scroll').classes()).not.toContain(
-      'app-route-scroll--no-daily-nav',
-    )
+    // `/market` replaces the daily navigation bar with the draggable FAB, so
+    // the scroll container must not reserve unused bottom clearance.
+    expect(wrapper.get('.app-route-scroll').classes()).toContain('app-route-scroll--no-daily-nav')
     expect(wrapper.get('.app-shell').classes()).not.toContain('app-copyable-info')
     expect(wrapper.get('[data-test="route-component"]').classes()).not.toContain(
       'app-route--persian-typography',
@@ -246,6 +248,57 @@ describe('App.vue', () => {
 
     expect(wrapper.find('[data-test="auth-shell"]').exists()).toBe(true)
     expect(wrapper.get('.app-route-scroll').classes()).toContain('app-route-scroll--no-daily-nav')
+  })
+
+  it('resolves directional M3 transition names for non-legacy routes', async () => {
+    appMocks.isReadyMock.mockResolvedValueOnce()
+    appMocks.route.name = 'home'
+    appMocks.route.path = '/'
+    appMocks.route.fullPath = '/'
+    appMocks.route.meta = {
+      routeDepth: 1,
+      uiShellClass: 'standard-authenticated',
+      uiV2Scope: 'section',
+    }
+
+    const wrapper = mountApp()
+    await flushPromises()
+
+    const transitionName = () =>
+      wrapper.get('[data-test="route-transition"]').attributes('data-transition-name')
+
+    expect(transitionName()).toBe('m3-route-tab')
+
+    appMocks.route.name = 'account-security'
+    appMocks.route.path = '/account/security'
+    appMocks.route.fullPath = '/account/security'
+    appMocks.route.meta = {
+      routeDepth: 2,
+      uiShellClass: 'standard-authenticated',
+      uiV2Scope: 'route',
+    }
+    await flushPromises()
+    expect(transitionName()).toBe('m3-route-push')
+
+    appMocks.route.name = 'home'
+    appMocks.route.path = '/'
+    appMocks.route.fullPath = '/'
+    appMocks.route.meta = {
+      routeDepth: 1,
+      uiShellClass: 'standard-authenticated',
+      uiV2Scope: 'section',
+    }
+    await flushPromises()
+    expect(transitionName()).toBe('m3-route-pop')
+
+    appMocks.route.name = 'messenger'
+    appMocks.route.path = '/chat'
+    appMocks.route.fullPath = '/chat'
+    appMocks.route.meta = { routeDepth: 1, uiShellClass: 'protected-legacy', uiV2Scope: 'off' }
+    await flushPromises()
+    expect(transitionName()).toBe('fade')
+
+    wrapper.unmount()
   })
 
   it('applies the Persian typography marker only to NONE route vnodes', async () => {
@@ -655,7 +708,7 @@ describe('App.vue', () => {
     expect(homeWrapper.get('.app-shell').classes()).toContain('app-copyable-info')
     expect(
       homeWrapper.get('[data-test="route-transition"]').attributes('data-transition-name'),
-    ).toBe('fade')
+    ).toBe('m3-route-tab')
     expect(homeWrapper.get('[data-test="route-component"]').classes()).not.toContain(
       'app-reduced-motion-route',
     )
@@ -675,7 +728,7 @@ describe('App.vue', () => {
       publicProfileWrapper
         .get('[data-test="route-transition"]')
         .attributes('data-transition-name'),
-    ).toBe('fade')
+    ).toBe('m3-route-tab')
     expect(publicProfileWrapper.get('[data-test="route-component"]').classes()).toContain(
       'app-reduced-motion-route',
     )
@@ -705,7 +758,7 @@ describe('App.vue', () => {
     expect(messagesWrapper.get('.app-shell').classes()).not.toContain('app-copyable-info')
     expect(
       messagesWrapper.get('[data-test="route-transition"]').attributes('data-transition-name'),
-    ).toBe('fade')
+    ).toBe('m3-route-tab')
     expect(messagesWrapper.get('[data-test="route-component"]').classes()).not.toContain(
       'app-reduced-motion-route',
     )
@@ -723,7 +776,7 @@ describe('App.vue', () => {
     expect(systemWrapper.get('.app-shell').classes()).not.toContain('app-copyable-info')
     expect(
       systemWrapper.get('[data-test="route-transition"]').attributes('data-transition-name'),
-    ).toBe('fade')
+    ).toBe('m3-route-tab')
     expect(systemWrapper.get('[data-test="route-component"]').classes()).not.toContain(
       'app-reduced-motion-route',
     )
@@ -752,7 +805,7 @@ describe('App.vue', () => {
     expect(protectedVNode.props?.class ?? '').not.toContain('app-reduced-motion-route')
     expect(allowedVNode.props?.class ?? '').toContain('app-reduced-motion-route')
     expect(wrapper.get('[data-test="route-transition"]').attributes('data-transition-name')).toBe(
-      'fade',
+      'm3-route-tab',
     )
 
     appMocks.route.name = 'market'

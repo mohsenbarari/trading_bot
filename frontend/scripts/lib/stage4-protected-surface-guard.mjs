@@ -1953,16 +1953,19 @@ export function assertStage4SharedDependencyIsolation(sources) {
     /const allowsReducedMotionRouteTransition = computed\(([\s\S]*?)\n\)/,
   )?.[1]
   if (
+    !appSource.includes("import { useRouteTransition } from './composables/useRouteTransition'") ||
+    !appSource.includes('const { transitionName: m3RouteTransitionName } = useRouteTransition()') ||
+    !appSource.includes("isProtectedLegacyShell.value ? 'fade' : m3RouteTransitionName.value") ||
     !appSource.includes('getUiRouteContractByName,') ||
     !appSource.includes('UI_ROUTE_PROTECTION,') ||
     !reducedMotionEligibilityBlock?.includes('getUiRouteContractByName(route.name)?.protection') ||
     !reducedMotionEligibilityBlock.includes('UI_ROUTE_PROTECTION.NONE') ||
     !reducedMotionEligibilityBlock.includes('v2Scope.value === UI_V2_SCOPE.SECTION') ||
-    !appSource.includes("shouldScopeRoute.value ? 'ui-v2-route-fade' : 'fade'") ||
     !appSource.includes(
       "allowsReducedMotionRouteTransition.value ? 'app-reduced-motion-route' : undefined",
     ) ||
-    !appSource.includes('<transition :name="routeTransitionName">') ||
+    !appSource.includes('<transition :name="routeTransitionName"') ||
+    !appSource.includes(":mode=\"isProtectedLegacyShell ? undefined : 'out-in'\"") ||
     !appSource.includes(':class="[reducedMotionRouteClass, persianTypographyRouteClass]"')
   ) {
     throw new Error(

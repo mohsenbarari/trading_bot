@@ -1,6 +1,12 @@
 import { mount } from '@vue/test-utils'
-import { defineComponent, nextTick } from 'vue'
-import { createMemoryHistory, createRouter, type Router } from 'vue-router'
+import { defineComponent, nextTick, reactive } from 'vue'
+import {
+  createMemoryHistory,
+  createRouter,
+  routeLocationKey,
+  routerKey,
+  type Router,
+} from 'vue-router'
 import { describe, expect, it } from 'vitest'
 import { resolveRouteTransitionName, useRouteTransition } from './useRouteTransition'
 
@@ -119,6 +125,46 @@ describe('useRouteTransition', () => {
     await flushNavigation()
 
     expect(state.transitionName.value).toBe('none')
+    wrapper.unmount()
+  })
+
+  it('falls back to a reactive route watcher when the router has no afterEach hook', async () => {
+    const route = reactive<{ path: string; meta: Record<string, unknown> }>({
+      path: '/',
+      meta: { routeDepth: 1 },
+    })
+    let state!: ReturnType<typeof useRouteTransition>
+
+    const Probe = defineComponent({
+      template: '<div />',
+      setup() {
+        state = useRouteTransition()
+        return () => null
+      },
+    })
+
+    const routerMock = { isReady: async () => true, currentRoute: { value: route } }
+    const wrapper = mount(Probe, {
+      global: {
+        provide: {
+          [routerKey as symbol]: routerMock,
+          [routeLocationKey as symbol]: route,
+        },
+      },
+    })
+
+    expect(state.transitionName.value).toBe('m3-route-tab')
+
+    route.path = '/account/security'
+    route.meta = { routeDepth: 2 }
+    await flushNavigation()
+    expect(state.transitionName.value).toBe('m3-route-push')
+
+    route.path = '/'
+    route.meta = { routeDepth: 1 }
+    await flushNavigation()
+    expect(state.transitionName.value).toBe('m3-route-pop')
+
     wrapper.unmount()
   })
 })

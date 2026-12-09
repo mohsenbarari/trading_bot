@@ -337,6 +337,32 @@ describe('Stage 4 protected surface baseline', () => {
       /unprotected-section opt-in contract/,
     )
 
+    const orphanedRouteTransition = withSharedDependencyMutation(
+      sources,
+      'frontend/src/App.vue',
+      (source) =>
+        source.replace(
+          'const { transitionName: m3RouteTransitionName } = useRouteTransition()',
+          "const m3RouteTransitionName = { value: 'm3-route-tab' as const }",
+        ),
+    )
+    expect(() => assertStage4SharedDependencyIsolation(orphanedRouteTransition)).toThrow(
+      /unprotected-section opt-in contract/,
+    )
+
+    const collapsedLegacyFade = withSharedDependencyMutation(
+      sources,
+      'frontend/src/App.vue',
+      (source) =>
+        source.replace(
+          "isProtectedLegacyShell.value ? 'fade' : m3RouteTransitionName.value",
+          'm3RouteTransitionName.value',
+        ),
+    )
+    expect(() => assertStage4SharedDependencyIsolation(collapsedLegacyFade)).toThrow(
+      /unprotected-section opt-in contract/,
+    )
+
     const jalaliDefaultOn = withSharedDependencyMutation(
       sources,
       'frontend/src/components/JalaliDatePicker.vue',

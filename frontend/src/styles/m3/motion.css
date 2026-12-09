@@ -25,11 +25,21 @@
 }
 
 /* ── M3 fade-through (same-level tab / bottom-nav switches) ─────────── */
-.m3-route-tab-enter-active,
+.m3-route-tab-enter-active {
+  transition:
+    opacity var(--md-sys-motion-duration-medium2) var(--md-sys-motion-easing-emphasized-decelerate),
+    transform var(--md-sys-motion-duration-medium2)
+      var(--md-sys-motion-easing-emphasized-decelerate);
+  will-change: opacity, transform;
+}
+
+/* Leaving surfaces accelerate away so `<Transition mode="out-in">` keeps the
+ * geometry of the entering route anchored (no layout jump, snappy mobile). */
 .m3-route-tab-leave-active {
   transition:
-    opacity var(--md-sys-motion-duration-medium2) var(--md-sys-motion-easing-emphasized),
-    transform var(--md-sys-motion-duration-medium2) var(--md-sys-motion-easing-emphasized);
+    opacity var(--md-sys-motion-duration-short3) var(--md-sys-motion-easing-emphasized-accelerate),
+    transform var(--md-sys-motion-duration-short3)
+      var(--md-sys-motion-easing-emphasized-accelerate);
   will-change: opacity, transform;
 }
 
@@ -45,12 +55,20 @@
 
 /* ── RTL-aware directional push / pop ────────────────────────────────── */
 .m3-route-push-enter-active,
+.m3-route-pop-enter-active {
+  transition:
+    opacity var(--md-sys-motion-duration-medium1) var(--md-sys-motion-easing-emphasized-decelerate),
+    transform var(--md-sys-motion-duration-medium1)
+      var(--md-sys-motion-easing-emphasized-decelerate);
+  will-change: opacity, transform;
+}
+
 .m3-route-push-leave-active,
-.m3-route-pop-enter-active,
 .m3-route-pop-leave-active {
   transition:
-    opacity var(--md-sys-motion-duration-medium3) var(--md-sys-motion-easing-emphasized-decelerate),
-    transform var(--md-sys-motion-duration-medium3) var(--md-sys-motion-easing-emphasized-decelerate);
+    opacity var(--md-sys-motion-duration-short3) var(--md-sys-motion-easing-emphasized-accelerate),
+    transform var(--md-sys-motion-duration-short3)
+      var(--md-sys-motion-easing-emphasized-accelerate);
   will-change: opacity, transform;
 }
 
