@@ -49,6 +49,7 @@ from core.market_intelligence.pod_orchestrator.contracts import (  # noqa: E402
     DEFAULT_CENTRAL_META_BUNDLE,
     DEFAULT_HERAT_BUNDLE,
     DEFAULT_LEADLAG_BUNDLE,
+    DEFAULT_NEWS_DB,
     DEFAULT_OFFER_MICRO_BUNDLE,
     DEFAULT_OHLCV_DB,
     DEFAULT_POD_OUTPUT_DIR,
@@ -103,6 +104,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--ta-snapshot", default=str(DEFAULT_TA_SHADOW_SNAPSHOT))
     parser.add_argument("--ta-ledger", default=str(DEFAULT_TA_SHADOW_LEDGER))
     parser.add_argument("--ohlcv-db", default=str(DEFAULT_OHLCV_DB))
+    parser.add_argument("--news-db", default=str(DEFAULT_NEWS_DB))
     parser.add_argument("--snapshot", default=None, help="gpu_v3_snapshot.npz for --train-bundles")
     parser.add_argument("--bubble-parquet", default=None, help="V3 10-day predictions parquet")
     parser.add_argument("--herat-parquet", default=None, help="Herat TA V2 10-day predictions parquet")
@@ -163,6 +165,7 @@ def _run_tick(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
         offer_micro_bundle_path=output_dir / DEFAULT_OFFER_MICRO_BUNDLE.name,
         regime_time_bundle_path=output_dir / DEFAULT_REGIME_TIME_BUNDLE.name,
         leadlag_bundle_path=output_dir / DEFAULT_LEADLAG_BUNDLE.name,
+        news_db_path=args.news_db,
     )
     meta_path = output_dir / DEFAULT_CENTRAL_META_BUNDLE.name
     use_meta = bool(args.enable_meta_v2) or meta_path.exists()

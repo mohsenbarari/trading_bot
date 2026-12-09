@@ -366,7 +366,9 @@ POD_SCENARIOS_JS = r"""
     herat_pod: "پاد دلار هرات",
     structure_global_pod: "پاد ساختار و بازار جهانی",
     price_anchor_pod: "پاد لنگر قیمت آبشده",
-    xau_cloud_news_pod: "پاد اخبار و اونس کلاد (رزرو)"
+    xau_cloud_news_pod: "پاد اخبار و اونس کلاد (رزرو)",
+    global_macro_news_pod: "پاد اخبار جهانی و اونس (فاز ۴)",
+    iran_news_pod: "پاد اخبار و بازار طلای ایران (فاز ۴)"
   };
   var MODEL_LABELS = {
     pod_v2_meta_router: "روتر متای V2",
@@ -1048,6 +1050,99 @@ POD_SCENARIOS_JS = r"""
     return html;
   }
 
+  function renderNewsOutcomeBadge(imp) {
+    if (!imp) { return '<span class="pod-hit-none">—</span>'; }
+    var out = String(imp.outcome || "PENDING");
+    var bps = isNumber(imp.return_bps) ? (" " + faSigned(imp.return_bps, 1, "bps")) : "";
+    if (out === "INCREASE") { return '<span class="pod-hit-yes">افزایش' + esc(bps) + "</span>"; }
+    if (out === "DECREASE") { return '<span class="pod-hit-no">کاهش' + esc(bps) + "</span>"; }
+    if (out === "NO_EFFECT") { return '<span class="pod-hit-none">بی‌اثر' + esc(bps) + "</span>"; }
+    return '<span class="pod-hit-none">در انتظار</span>';
+  }
+
+  function renderNewsIntelPanel(news) {
+    if (!news || news.available !== true) { return ""; }
+    var counts = news.counts || {};
+    var budget = news.budget || {};
+    var gPod = news.global_macro_news_pod || {};
+    var iPod = news.iran_news_pod || {};
+    var html = '<h2 class="pod-section-title">رادار اخبار زنده و کارنامه اثرگذاری بازار (Gemini 4 Hydrogen)</h2>';
+    html += '<section class="pod-panel" id="pod-news-intel-panel">';
+    html += '<p class="pod-panel-sub">پایش پیوسته کانال‌های تلگرام و منابع خبری معتبر + ثبت تاریخی اثر افزایش/کاهش/بی‌اثری روی طلا و دلار</p>';
+    html += renderMetricGrid([
+      ["کل خبر خام / مرتبط", faNumber(counts.raw_total || 0, 0) + " / " + faNumber(counts.raw_kept || 0, 0)],
+      ["تحلیل‌شده (Gemini 4)", faNumber(counts.analysis_total || 0, 0)],
+      ["مصرف API امروز", faNumber(budget.calls_today || 0, 0) + " / " + faNumber(budget.daily_cap || 250, 0)],
+      ["ضریب شوک فعال", faNumber(news.combined_shock_multiplier || 1.0, 2) + "×"],
+      ["بازار طلای تهران", iPod.bazaar_closure_alert ? "هشدار تعطیلی/محدودیت" : "عادی"],
+      ["آخرین رصد (UTC)", news.last_run_utc || MISSING]
+    ]);
+    html += '<div class="pod-score-grid" style="margin-bottom:12px">';
+    var pairs = [
+      ["پاد اخبار جهانی و اونس (XAUUSD / ماکرو)", gPod],
+      ["پاد اخبار ایران و بازار تهران (دلار / آبشده)", iPod]
+    ];
+    for (var k = 0; k < pairs.length; k += 1) {
+      var pTitle = pairs[k][0];
+      var pData = pairs[k][1] || {};
+      html += '<div class="pod-metric" style="padding:10px 12px">';
+      html += '<div style="font-weight:700;margin-bottom:4px">' + esc(pTitle) + "</div>";
+      html += '<div class="pod-panel-sub" style="margin-bottom:4px">'
+        + "وضعیت: " + esc(pData.status || MISSING)
+        + " · ضریب شوک: " + faNumber(pData.shock_band_multiplier || 1.0, 2) + "×"
+        + " · سوگیری: " + faSigned(pData.directional_bias || 0, 2)
+        + " · اخبار فعال: " + faNumber(pData.active_headline_count || 0, 0)
+        + "</div>";
+      html += '<div style="font-size:12px">' + esc(pData.summary_fa || MISSING) + "</div>";
+      html += "</div>";
+    }
+    html += "</div>";
+
+    var scorecard = news.scorecard || [];
+    if (scorecard.length) {
+      html += '<div class="pod-table-wrap" style="margin-bottom:12px"><table class="pod-table"><thead><tr>';
+      html += "<th>نماد</th><th>افق</th><th>تسویه‌شده</th><th>افزایش</th><th>کاهش</th><th>بی‌اثر</th><th>میانگین |bps|</th><th>دقت جهت AI</th>";
+      html += "</tr></thead><tbody>";
+      for (var s = 0; s < scorecard.length; s += 1) {
+        var sr = scorecard[s];
+        html += "<tr>";
+        html += "<td>" + esc(sr.symbol) + "</td>";
+        html += "<td>" + esc(sr.horizon_label) + "</td>";
+        html += '<td class="is-num">' + faNumber(sr.settled || 0, 0) + " / " + faNumber(sr.total || 0, 0) + "</td>";
+        html += '<td class="is-num pod-hit-yes">' + faNumber(sr.increase || 0, 0) + "</td>";
+        html += '<td class="is-num pod-hit-no">' + faNumber(sr.decrease || 0, 0) + "</td>";
+        html += '<td class="is-num">' + faNumber(sr.no_effect || 0, 0) + "</td>";
+        html += '<td class="is-num">' + (sr.avg_abs_bps !== null && sr.avg_abs_bps !== undefined ? faNumber(sr.avg_abs_bps, 1) : MISSING) + "</td>";
+        html += '<td class="is-num">' + (sr.ai_hit_pct !== null && sr.ai_hit_pct !== undefined ? (faNumber(sr.ai_hit_pct, 1) + "٪ (" + faNumber(sr.ai_hits || 0, 0) + "/" + faNumber(sr.ai_graded || 0, 0) + ")") : MISSING) + "</td>";
+        html += "</tr>";
+      }
+      html += "</tbody></table></div>";
+    }
+
+    var feed = news.recent_feed || [];
+    html += '<div class="pod-table-wrap"><table class="pod-table"><thead><tr>';
+    html += "<th>حوزه</th><th>عنوان و تحلیل Gemini 4</th><th>جهت پیش‌بینی</th><th>شدت / ریسک</th><th>اثر ۳۰دقیقه</th><th>اثر ۶۰دقیقه</th>";
+    html += "</tr></thead><tbody>";
+    if (!feed.length) {
+      html += '<tr><td colspan="6" class="pod-empty">هنوز خبر تحلیل‌شده‌ای ثبت نشده است.</td></tr>';
+    }
+    for (var f = 0; f < feed.length; f += 1) {
+      var item = feed[f];
+      var predDir = item.domain === "GLOBAL" ? item.xau_direction : item.abshodeh_direction;
+      html += "<tr>";
+      html += "<td>" + esc(item.domain === "GLOBAL" ? "جهانی" : "ایران") + "<br><span style=\"font-size:10px;color:var(--pod-muted)\">" + esc(item.category || "") + "</span></td>";
+      html += '<td style="white-space:normal;min-width:260px;max-width:440px"><div style="font-weight:600">' + esc(item.title || "") + '</div><div style="font-size:11px;color:var(--pod-muted)">' + esc(item.summary_fa || "") + "</div></td>";
+      html += "<td>" + esc(predDir || "NEUTRAL") + (item.bazaar_status_note_fa ? ('<br><span style="font-size:10px;color:#fbbf24">' + esc(item.bazaar_status_note_fa) + "</span>") : "") + "</td>";
+      html += '<td class="is-num">' + faPct(item.impact_magnitude || 0, 0) + " / " + faPct(item.volatility_risk || 0, 0) + "</td>";
+      html += "<td>" + renderNewsOutcomeBadge(item.impact_30m) + "</td>";
+      html += "<td>" + renderNewsOutcomeBadge(item.impact_60m) + "</td>";
+      html += "</tr>";
+    }
+    html += "</tbody></table></div>";
+    html += "</section>";
+    return html;
+  }
+
   function renderScorePanels(payload) {
     var html = '<h2 class="pod-section-title">کارنامه و تاریخچه</h2>';
     html += '<section class="pod-score-grid">';
@@ -1082,7 +1177,8 @@ POD_SCENARIOS_JS = r"""
       renderAlert(payload, horizons[horizon] || {}) +
       renderPods(payload, horizon) +
       renderScenarioSection(payload, horizons, horizon) +
-      renderScorePanels(payload);
+      renderScorePanels(payload) +
+      renderNewsIntelPanel(payload.news_intel || {});
   }
 
   function setRefreshState(busy) {

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from datetime import datetime
 import math
+import re
 from typing import Any, Mapping, Sequence
 
 from core.market_intelligence.bubble_lab_calendar import TEHRAN_TZ
@@ -690,6 +691,15 @@ def synthesize_central_layer1(
     ctx["market_regime_fa"] = regime_fa
     ctx["regime_probabilities"] = regime_evidence.get("probabilities") or {}
     ctx["vol_scale"] = _safe_float(regime_evidence.get("vol_scale"), 1.0)
+    shock_mult = 1.0
+    for s in signals:
+        if str(s.pod_name) in ("global_macro_news_pod", "iran_news_pod") and str(s.status) == "OK":
+            cand_mult = _safe_float(
+                (s.evidence or {}).get("shock_band_multiplier"), 1.0
+            )
+            shock_mult = max(shock_mult, cand_mult)
+    shock_mult = _clip(shock_mult, 1.0, 1.35)
+    ctx["news_shock_multiplier"] = round(shock_mult, 4)
     origin = _safe_float(ctx["origin_abshodeh_toman"])
     parity = _safe_float(ctx["origin_parity_toman"])
     start_bubble = _safe_float(ctx["start_bubble_bps"])
@@ -716,7 +726,9 @@ def synthesize_central_layer1(
         bubble_only = base_for_bubble * math.exp(bubble_force / BPS)
         dollar_implied = origin * math.exp(external_force / BPS)
         state, score = detect_conflict(bubble_force, external_force)
-        uncertainty = _horizon_uncertainty(index, horizon)
+        uncertainty = _clip(
+            _horizon_uncertainty(index, horizon) * shock_mult, 12.0, 170.0
+        )
         scenarios = _scenario_set(
             state=state,
             anchor=horizon_anchor,
@@ -789,6 +801,7 @@ def synthesize_central_layer1(
         "market_regime": regime_code,
         "market_regime_fa": regime_fa,
         "vol_scale": round(_safe_float(ctx.get("vol_scale"), 1.0), 4),
+        "news_shock_multiplier": round(shock_mult, 3),
     }
     result: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
@@ -877,7 +890,26 @@ def build_ai_prompt_payload(
                 round(risk.probability if risk else 0.0, 2),
             ],
         }
-    return {
+    news_context: dict[str, Any] = {}
+    for news_pod in ("global_macro_news_pod", "iran_news_pod"):
+        for signal in signals:
+            if str(signal.pod_name) != news_pod or str(signal.status) != "OK":
+                continue
+            ev = signal.evidence or {}
+            raw_summary = str(ev.get("summary_fa") or "")
+            sanitized_summary = re.sub(
+                r"[\d۰-۹٠-٩]+(?:[.,،/][\d۰-۹٠-٩]+)*", "", raw_summary
+            )
+            sanitized_summary = re.sub(r"\s+", " ", sanitized_summary).strip()[:95]
+            news_context[news_pod] = {
+                "shock": round(_safe_float(ev.get("shock_band_multiplier"), 1.0), 2),
+                "bias": round(_safe_float(ev.get("directional_bias"), 0.0), 2),
+                "bazaar_alert": bool(ev.get("bazaar_closure_alert")),
+                "summary": sanitized_summary,
+            }
+            break
+
+    payload_out: dict[str, Any] = {
         "tick": int(result.get("tick_epoch") or 0),
         "market": {
             "abshodeh": market.get("origin_abshodeh_toman"),
@@ -892,6 +924,7 @@ def build_ai_prompt_payload(
             "session": market.get("session_fa"),
             "market_regime": market.get("market_regime"),
             "market_regime_fa": market.get("market_regime_fa"),
+            "news_shock_multiplier": market.get("news_shock_multiplier", 1.0),
         },
         "market_regime": market.get("market_regime"),
         "market_regime_fa": market.get("market_regime_fa"),
@@ -902,6 +935,9 @@ def build_ai_prompt_payload(
         "layer1": layer1,
         "health": {item.pod_name: item.status for item in health},
     }
+    if news_context:
+        payload_out["news_context"] = news_context
+    return payload_out
 
 
 def result_to_json(result: Mapping[str, Any]) -> dict[str, Any]:

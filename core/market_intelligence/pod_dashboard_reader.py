@@ -73,6 +73,8 @@ POD_TITLES_FA: dict[str, str] = {
     "structure_global_pod": "پاد ساختار و بازار جهانی",
     "price_anchor_pod": "پاد لنگر قیمت آبشده",
     "xau_cloud_news_pod": "پاد اخبار و اونس کلاد — رزرو فاز ۴",
+    "global_macro_news_pod": "پاد اخبار جهانی و اونس (فاز ۴)",
+    "iran_news_pod": "پاد اخبار و بازار طلای ایران (فاز ۴)",
 }
 
 GROUP_CONTEXT_FA = "زمینه‌ای"
@@ -80,6 +82,7 @@ GROUP_INTERNAL_FA = "ساختار داخلی"
 GROUP_EXTERNAL_FA = "خارجی و جهانی"
 GROUP_CENTRAL_FA = "مرکزی"
 GROUP_RESERVED_FA = "رزرو فاز ۴"
+GROUP_NEWS_FA = "اخبار و ریسک شوک (فاز ۴)"
 
 POD_GROUP_FA: dict[str, str] = {
     "market_regime_pod": GROUP_CONTEXT_FA,
@@ -92,6 +95,8 @@ POD_GROUP_FA: dict[str, str] = {
     "structure_global_pod": GROUP_EXTERNAL_FA,
     "price_anchor_pod": GROUP_CENTRAL_FA,
     "xau_cloud_news_pod": GROUP_RESERVED_FA,
+    "global_macro_news_pod": GROUP_NEWS_FA,
+    "iran_news_pod": GROUP_NEWS_FA,
 }
 
 MARKET_REGIME_LABELS_FA: dict[str, str] = {
@@ -672,6 +677,25 @@ def _pod_evidence_bullets(
         bullets.append(
             note or "رزرو فاز ۴: اخبار لحظه‌ای جهانی و تحلیل کلاد اونس"
         )
+    elif pod_name in ("global_macro_news_pod", "iran_news_pod"):
+        shock = _opt_float(evidence.get("shock_band_multiplier"))
+        bullets.append(
+            f"ضریب شوک باند: {_fa_number(shock if shock is not None else 1.0, digits=2)}×"
+        )
+        bullets.append(
+            f"سوگیری خبری: {_fa_signed(evidence.get('directional_bias'), digits=2)}"
+        )
+        bullets.append(
+            f"اخبار فعال: {_fa_number(evidence.get('active_headline_count') or 0)}"
+        )
+        if pod_name == "iran_news_pod":
+            bullets.append(
+                "وضعیت بازار طلای تهران: "
+                + ("هشدار تعطیلی/محدودیت" if evidence.get("bazaar_closure_alert") else "عادی")
+            )
+        summary = _clean_text(evidence.get("summary_fa"))
+        if summary:
+            bullets.append(summary[:140])
     return bullets
 
 
@@ -1615,6 +1639,7 @@ def _base_payload(pod_dir: Path, lookback_hours: int) -> dict[str, Any]:
             "گزارش ۱۰ روزهٔ آفلاین (pod_replay_10d_report.json) تولید نشده است."
         ),
         "scoreboard": _empty_scoreboard(),
+        "news_intel": {"available": False},
     }
 
 
@@ -1779,6 +1804,13 @@ def load_pod_scenarios_payload(
     )
     payload["replay"] = _load_replay(resolved / "pod_replay_10d_report.json")
     payload["scoreboard"] = _load_scoreboard(resolved / "scoreboard.json")
+    news_db = resolved / "news_intel.sqlite3"
+    if news_db.exists():
+        from core.market_intelligence.news_intel import build_news_dashboard_summary
+
+        payload["news_intel"] = build_news_dashboard_summary(news_db)
+    else:
+        payload["news_intel"] = {"available": False}
     return payload
 
 

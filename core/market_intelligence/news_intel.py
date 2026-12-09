@@ -1,0 +1,2456 @@
+"""Continuous News Intelligence & Market Impact Tracker (Phase 4).
+
+Pure Python stdlib module (runs identically in system `/usr/bin/python3` and venvs
+without triggering heavy ML/numpy package imports) providing:
+1. Live source registry: public Telegram channels (`t.me/s/<channel>`), verified
+   Iran & global RSS/Atom feeds, and the local macro calendar sidecar.
+2. CPU pre-filtering (noise removal + keyword relevance scoring) & Jaccard cluster
+   deduplication before any AI spend.
+3. Batched Gemini 4 Hydrogen structured JSON analyzer with strict daily call budget
+   and fail-open error handling.
+4. Persistent Point-in-Time SQLite database (`news_intel.sqlite3`) recording all
+   raw news, deduplicated clusters, AI analyses, API usage, and causal settled
+   market outcomes (`INCREASE` / `DECREASE` / `NO_EFFECT` at +30m/+60m/+4h/+24h).
+5. Snapshot builders for the two zero-price-weight shadow/advisory pods:
+   `global_macro_news_pod` and `iran_news_pod`.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+import hashlib
+import html
+import json
+import math
+import os
+from pathlib import Path
+import re
+import sqlite3
+import time
+from typing import Any, Mapping, Sequence
+import urllib.error
+import urllib.request
+import xml.etree.ElementTree as ET
+
+POD_HORIZONS: tuple[str, ...] = ("30m", "60m", "240m")
+DEFAULT_POD_OUTPUT_DIR = Path(
+    "/srv/trading-bot/market-data/research-models/pod-orchestrator"
+)
+DEFAULT_OHLCV_DB = Path(
+    "/srv/trading-bot/production-data/market-pipeline/snapshots/herat-abshodeh-ohlcv.sqlite3"
+)
+
+DEFAULT_NEWS_DB = DEFAULT_POD_OUTPUT_DIR / "news_intel.sqlite3"
+DEFAULT_NEWS_LATEST_JSON = DEFAULT_POD_OUTPUT_DIR / "news_intel_latest.json"
+DEFAULT_NEWS_ENV_PATH = DEFAULT_POD_OUTPUT_DIR / ".news_ai.env"
+DEFAULT_MACRO_SIDECAR = Path(
+    "/srv/trading-bot/production-data/market-pipeline/snapshots/latest-macro-event-intelligence.json"
+)
+
+GEMINI_MODEL_ID = "models/gemini-4-hydrogen"
+GEMINI_ENDPOINT = (
+    f"https://generativelanguage.googleapis.com/v1beta/{GEMINI_MODEL_ID}:generateContent"
+)
+DEFAULT_DAILY_CALL_CAP = 250
+DEFAULT_HOURLY_CALL_CAP = 32
+DEFAULT_BATCH_SIZE = 8
+DEFAULT_MAX_CALLS_PER_CYCLE = 2
+DEFAULT_HTTP_TIMEOUT_SEC = 14
+DEFAULT_GEMINI_TIMEOUT_SEC = 40
+DEFAULT_SCRAPE_MAX_AGE_SEC = 48 * 3600
+DEFAULT_DEDUP_WINDOW_SEC = 6 * 3600
+DEFAULT_FRESH_RUN_SEC = 3600
+DEFAULT_ROLLUP_BAR_SEC = 300
+
+IMPACT_HORIZONS: tuple[tuple[int, str], ...] = (
+    (1800, "30m"),
+    (3600, "60m"),
+    (14400, "4h"),
+    (86400, "24h"),
+)
+
+IMPACT_SYMBOLS: tuple[str, ...] = (
+    "XAUUSD",
+    "USDT_IRT",
+    "ABSHODEH_PAPER_TOMORROW",
+    "HERAT_PAPER_TOMORROW",
+)
+
+IMPACT_NO_EFFECT_BAND_BPS: dict[str, float] = {
+    "XAUUSD": 12.0,
+    "USDT_IRT": 25.0,
+    "ABSHODEH_PAPER_TOMORROW": 25.0,
+    "HERAT_PAPER_TOMORROW": 25.0,
+}
+
+USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+)
+
+
+@dataclass(frozen=True)
+class NewsSourceSpec:
+    """Configuration for a monitored news/desk source."""
+
+    source_id: str
+    domain: str  # "IRAN" or "GLOBAL"
+    source_type: str  # "telegram_desk" | "telegram_news" | "rss" | "calendar"
+    tier: int  # 1 (high authority / desk) or 2
+    reliability: float
+    url: str
+    title_fa: str
+    language: str  # "fa" or "en"
+    min_relevance: float = 0.25
+
+
+NEWS_SOURCES: tuple[NewsSourceSpec, ...] = (
+    # User-specified public Telegram channels
+    NewsSourceSpec(
+        source_id="tg_tahliil_farzad",
+        domain="IRAN",
+        source_type="telegram_desk",
+        tier=1,
+        reliability=0.84,
+        url="https://t.me/s/tahliil_farzad",
+        title_fa="کانال تحلیل فرزاد (بازار تهران و هرات)",
+        language="fa",
+        min_relevance=0.15,
+    ),
+    NewsSourceSpec(
+        source_id="tg_entekhab_ir",
+        domain="IRAN",
+        source_type="telegram_news",
+        tier=1,
+        reliability=0.88,
+        url="https://t.me/s/entekhab_ir",
+        title_fa="کانال تلگرامی انتخاب",
+        language="fa",
+        min_relevance=0.28,
+    ),
+    NewsSourceSpec(
+        source_id="tg_khabar_fouri",
+        domain="IRAN",
+        source_type="telegram_news",
+        tier=1,
+        reliability=0.84,
+        url="https://t.me/s/Khabar_Fouri",
+        title_fa="کانال تلگرامی خبرفوری",
+        language="fa",
+        min_relevance=0.28,
+    ),
+    # Verified Iranian financial / official RSS feeds
+    NewsSourceSpec(
+        source_id="rss_cbi",
+        domain="IRAN",
+        source_type="rss",
+        tier=1,
+        reliability=0.95,
+        url="https://www.cbi.ir/NewsRss.aspx?ln=fa",
+        title_fa="بانک مرکزی ایران",
+        language="fa",
+        min_relevance=0.15,
+    ),
+    NewsSourceSpec(
+        source_id="rss_donya",
+        domain="IRAN",
+        source_type="rss",
+        tier=1,
+        reliability=0.90,
+        url="https://donya-e-eqtesad.com/feeds/",
+        title_fa="دنیای اقتصاد",
+        language="fa",
+        min_relevance=0.24,
+    ),
+    NewsSourceSpec(
+        source_id="rss_ecoiran",
+        domain="IRAN",
+        source_type="rss",
+        tier=1,
+        reliability=0.88,
+        url="https://ecoiran.com/feeds/",
+        title_fa="اکوایران",
+        language="fa",
+        min_relevance=0.24,
+    ),
+    NewsSourceSpec(
+        source_id="rss_irna_eco",
+        domain="IRAN",
+        source_type="rss",
+        tier=1,
+        reliability=0.88,
+        url="https://www.irna.ir/rss/tp/20",
+        title_fa="ایرنا اقتصادی",
+        language="fa",
+        min_relevance=0.26,
+    ),
+    NewsSourceSpec(
+        source_id="rss_irna_pol",
+        domain="IRAN",
+        source_type="rss",
+        tier=2,
+        reliability=0.86,
+        url="https://www.irna.ir/rss/tp/5",
+        title_fa="ایرنا سیاسی",
+        language="fa",
+        min_relevance=0.30,
+    ),
+    NewsSourceSpec(
+        source_id="rss_isna_eco",
+        domain="IRAN",
+        source_type="rss",
+        tier=2,
+        reliability=0.86,
+        url="https://www.isna.ir/rss/tp/34",
+        title_fa="ایسنا اقتصادی",
+        language="fa",
+        min_relevance=0.26,
+    ),
+    NewsSourceSpec(
+        source_id="rss_isna_pol",
+        domain="IRAN",
+        source_type="rss",
+        tier=2,
+        reliability=0.85,
+        url="https://www.isna.ir/rss/tp/14",
+        title_fa="ایسنا سیاسی",
+        language="fa",
+        min_relevance=0.30,
+    ),
+    # Verified Global Macro / Gold / Geopolitics RSS feeds
+    NewsSourceSpec(
+        source_id="rss_fed",
+        domain="GLOBAL",
+        source_type="rss",
+        tier=1,
+        reliability=0.99,
+        url="https://www.federalreserve.gov/feeds/press_all.xml",
+        title_fa="فدرال رزرو آمریکا",
+        language="en",
+        min_relevance=0.10,
+    ),
+    NewsSourceSpec(
+        source_id="rss_ecb",
+        domain="GLOBAL",
+        source_type="rss",
+        tier=1,
+        reliability=0.97,
+        url="https://www.ecb.europa.eu/rss/press.html",
+        title_fa="بانک مرکزی اروپا",
+        language="en",
+        min_relevance=0.15,
+    ),
+    NewsSourceSpec(
+        source_id="rss_forexlive",
+        domain="GLOBAL",
+        source_type="rss",
+        tier=1,
+        reliability=0.88,
+        url="https://www.forexlive.com/feed/news",
+        title_fa="ForexLive",
+        language="en",
+        min_relevance=0.22,
+    ),
+    NewsSourceSpec(
+        source_id="rss_bbc_me",
+        domain="GLOBAL",
+        source_type="rss",
+        tier=1,
+        reliability=0.90,
+        url="https://feeds.bbci.co.uk/news/world/middle_east/rss.xml",
+        title_fa="BBC خاورمیانه",
+        language="en",
+        min_relevance=0.25,
+    ),
+    NewsSourceSpec(
+        source_id="rss_aljazeera",
+        domain="GLOBAL",
+        source_type="rss",
+        tier=2,
+        reliability=0.85,
+        url="https://www.aljazeera.com/xml/rss/all.xml",
+        title_fa="الجزیره",
+        language="en",
+        min_relevance=0.28,
+    ),
+    NewsSourceSpec(
+        source_id="rss_gnews_gold",
+        domain="GLOBAL",
+        source_type="rss",
+        tier=2,
+        reliability=0.83,
+        url="https://news.google.com/rss/search?q=gold+XAUUSD+OR+Fed+OR+CPI+OR+NFP+when:1d&hl=en-US&gl=US&ceid=US:en",
+        title_fa="Google News طلا و فدرال رزرو",
+        language="en",
+        min_relevance=0.22,
+    ),
+    NewsSourceSpec(
+        source_id="rss_gnews_iran",
+        domain="IRAN",
+        source_type="rss",
+        tier=2,
+        reliability=0.82,
+        url="https://news.google.com/rss/search?q=Iran+sanctions+OR+talks+OR+Israel+OR+Middle+East+when:1d&hl=en-US&gl=US&ceid=US:en",
+        title_fa="Google News ایران و تحریم",
+        language="en",
+        min_relevance=0.22,
+    ),
+)
+
+SOURCE_BY_ID: dict[str, NewsSourceSpec] = {s.source_id: s for s in NEWS_SOURCES}
+
+CALENDAR_SOURCE = NewsSourceSpec(
+    source_id="macro_calendar_sidecar",
+    domain="GLOBAL",
+    source_type="calendar",
+    tier=1,
+    reliability=0.96,
+    url="local://latest-macro-event-intelligence.json",
+    title_fa="تقویم اقتصادی و رویدادهای ایران",
+    language="fa",
+    min_relevance=0.0,
+)
+
+# Keyword relevance dictionaries (pure CPU gate before any Gemini calls)
+_NOISE_PATTERNS_FA = (
+    "سفارش تبلیغ",
+    "تبلیغات پذیرفته",
+    "تخفیف ویژه",
+    "پیشنهاد شگفت",
+    "فال روزانه",
+    "استخدام",
+    "فوتبال",
+    "لیگ برتر",
+    "استقلال",
+    "پرسپولیس",
+    "سریال",
+    "سینما",
+    "کنسرت",
+    "تیم ملی",
+    "هواشناسی",
+    "بارش باران",
+    "آلودگی هوا",
+)
+_NOISE_PATTERNS_EN = (
+    "premier league",
+    "champions league",
+    "nba",
+    "nfl",
+    "box office",
+    "celebrity",
+    "weather forecast",
+    "horoscope",
+    "sponsored",
+)
+
+_HIGH_PRIORITY_IRAN_FA: dict[str, float] = {
+    "تعطیلی بازار": 0.65,
+    "تعطیل شد": 0.50,
+    "بازار طلا": 0.45,
+    "اتحادیه طلا": 0.55,
+    "آبشده": 0.48,
+    "هرات": 0.48,
+    "سبزه میدان": 0.55,
+    "توقف معاملات": 0.60,
+    "بانک مرکزی": 0.45,
+    "فرزین": 0.42,
+    "همتی": 0.42,
+    "حراج سکه": 0.48,
+    "مرکز مبادله": 0.45,
+    "نرخ ارز": 0.40,
+    "تتر": 0.35,
+    "دلار": 0.32,
+    "سکه": 0.32,
+    "طلا": 0.30,
+    "مکانیسم ماشه": 0.55,
+    "اسنپ بک": 0.55,
+    "تحریم": 0.42,
+    "مذاکره": 0.38,
+    "مذاکرات": 0.40,
+    "توافق": 0.35,
+    "آتش بس": 0.45,
+    "حمله": 0.40,
+    "اسرائیل": 0.38,
+    "آمریکا": 0.30,
+    "fatf": 0.48,
+    "برجام": 0.45,
+    "تورم": 0.30,
+    "نقدینگی": 0.32,
+    "بورس": 0.22,
+    "نفت": 0.28,
+}
+
+_HIGH_PRIORITY_GLOBAL_EN: dict[str, float] = {
+    "fomc": 0.60,
+    "federal reserve": 0.55,
+    "powell": 0.52,
+    "interest rate": 0.50,
+    "rate cut": 0.55,
+    "rate hike": 0.55,
+    "cpi": 0.52,
+    "pce": 0.52,
+    "inflation": 0.40,
+    "nonfarm": 0.55,
+    "payrolls": 0.52,
+    "nfp": 0.52,
+    "xauusd": 0.55,
+    "gold": 0.42,
+    "bullion": 0.45,
+    "safe haven": 0.42,
+    "treasury": 0.38,
+    "yield": 0.34,
+    "dollar": 0.30,
+    "dxy": 0.42,
+    "ecb": 0.42,
+    "lagarde": 0.40,
+    "tariff": 0.40,
+    "recession": 0.40,
+    "iran": 0.42,
+    "sanctions": 0.42,
+    "israel": 0.38,
+    "middle east": 0.35,
+    "ceasefire": 0.45,
+    "nuclear": 0.42,
+    "missile": 0.42,
+    "strike": 0.35,
+    "opec": 0.35,
+    "crude": 0.30,
+}
+
+_BAZAAR_POLICY_TRIGGERS_FA = (
+    "تعطیل",
+    "بازار طلا",
+    "اتحادیه طلا",
+    "توقف معاملات",
+    "حراج سکه",
+    "مرکز مبادله",
+    "بانک مرکزی",
+    "ممنوع",
+    "مصوبه",
+    "شنبه",
+    "یکشنبه",
+    "تعطیلی",
+)
+
+_STOPWORDS = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "with",
+        "that",
+        "this",
+        "from",
+        "into",
+        "over",
+        "amid",
+        "says",
+        "said",
+        "after",
+        "before",
+        "will",
+        "have",
+        "has",
+        "are",
+        "was",
+        "were",
+        "about",
+        "more",
+        "than",
+        "در",
+        "به",
+        "از",
+        "با",
+        "که",
+        "را",
+        "این",
+        "آن",
+        "های",
+        "برای",
+        "است",
+        "شد",
+        "می",
+        "شود",
+        "کرد",
+        "خواهد",
+        "بود",
+        "هم",
+        "یا",
+        "اما",
+        "تا",
+        "بر",
+    }
+)
+
+
+@dataclass
+class RawNewsCandidate:
+    """Normalized scraped item before persistence."""
+
+    source_id: str
+    external_id: str
+    domain: str
+    source_type: str
+    tier: int
+    reliability: float
+    language: str
+    url: str
+    title: str
+    body: str
+    published_epoch: int
+    raw_meta: dict[str, Any] = field(default_factory=dict)
+
+
+def _utc_iso(epoch: int | float) -> str:
+    return datetime.fromtimestamp(int(epoch), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _clip(value: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, float(value)))
+
+
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    try:
+        v = float(value)
+        return v if math.isfinite(v) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def normalize_text(text: str) -> str:
+    """Normalize Persian/Arabic/English text characters and whitespace."""
+
+    if not text:
+        return ""
+    trans = str.maketrans("يكىة٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹\u200c\u00a0", "یکیه01234567890123456789  ")
+    cleaned = text.translate(trans)
+    cleaned = re.sub(r"[ \t\r\f\v]+", " ", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
+
+def _strip_html(raw_html: str) -> str:
+    if not raw_html:
+        return ""
+    text = re.sub(r"(?is)<br\s*/?>", "\n", raw_html)
+    text = re.sub(r"(?is)</p\s*>", "\n", text)
+    text = re.sub(r"(?is)<[^>]+>", " ", text)
+    text = html.unescape(text)
+    return normalize_text(text)
+
+
+def _tokenize_for_dedup(text: str) -> set[str]:
+    norm = normalize_text(text).lower()
+    tokens = re.findall(r"[a-z0-9]{2,}|[\u0600-\u06ff]{2,}", norm)
+    return {t for t in tokens if t not in _STOPWORDS and len(t) >= 2}
+
+
+def _jaccard_similarity(a: set[str], b: set[str]) -> float:
+    if not a or not b:
+        return 0.0
+    inter = len(a & b)
+    if inter == 0:
+        return 0.0
+    union = len(a | b)
+    return inter / max(1, union)
+
+
+def _parse_timestamp_to_epoch(raw_value: str | None, fallback_epoch: int) -> int:
+    if not raw_value:
+        return int(fallback_epoch)
+    s = str(raw_value).strip()
+    if not s:
+        return int(fallback_epoch)
+    try:
+        iso = s[:-1] + "+00:00" if s.endswith("Z") else s
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return int(dt.timestamp())
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return int(dt.timestamp())
+    except (TypeError, ValueError):
+        return int(fallback_epoch)
+
+
+def load_gemini_api_key(env_path: Path | str | None = None) -> str:
+    """Read GEMINI_API_KEY from environment or secure `.news_ai.env` file."""
+
+    env_val = str(os.environ.get("GEMINI_API_KEY") or "").strip()
+    if env_val:
+        return env_val
+    path = Path(env_path) if env_path is not None else DEFAULT_NEWS_ENV_PATH
+    if not path.exists():
+        return ""
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or "=" not in stripped:
+                continue
+            k, v = stripped.split("=", 1)
+            if k.strip() == "GEMINI_API_KEY":
+                return v.strip().strip('"').strip("'")
+    except OSError:
+        return ""
+    return ""
+
+
+def parse_telegram_public_html(
+    html_text: str,
+    source: NewsSourceSpec,
+    *,
+    now_epoch: int | None = None,
+) -> list[RawNewsCandidate]:
+    """Parse public Telegram channel `https://t.me/s/<channel>` HTML into items."""
+
+    if not html_text:
+        return []
+    now_ts = int(now_epoch if now_epoch is not None else time.time())
+    chunks = re.split(r'(?=<div[^>]*class="[^"]*tgme_widget_message\b)', html_text)
+    out: list[RawNewsCandidate] = []
+    seen_ids: set[str] = set()
+    for chunk in chunks:
+        if "data-post=" not in chunk:
+            continue
+        post_match = re.search(r'data-post="([^"]+)"', chunk)
+        if not post_match:
+            continue
+        external_id = post_match.group(1).strip()
+        if not external_id or external_id in seen_ids:
+            continue
+        body_match = re.search(
+            r'<div[^>]*class="[^"]*tgme_widget_message_text[^"]*"[^>]*>(.*?)</div>',
+            chunk,
+            re.DOTALL | re.IGNORECASE,
+        )
+        if not body_match:
+            continue
+        body_text = _strip_html(body_match.group(1))
+        if len(body_text) < 12:
+            continue
+        time_match = re.search(r'<time[^>]*datetime="([^"]+)"', chunk, re.IGNORECASE)
+        pub_epoch = _parse_timestamp_to_epoch(
+            time_match.group(1) if time_match else None,
+            now_ts,
+        )
+        lines = [ln.strip() for ln in body_text.splitlines() if ln.strip()]
+        headline = lines[0][:180] if lines else body_text[:180]
+        seen_ids.add(external_id)
+        out.append(
+            RawNewsCandidate(
+                source_id=source.source_id,
+                external_id=external_id,
+                domain=source.domain,
+                source_type=source.source_type,
+                tier=source.tier,
+                reliability=source.reliability,
+                language=source.language,
+                url=f"https://t.me/{external_id}",
+                title=headline,
+                body=body_text[:1800],
+                published_epoch=pub_epoch,
+                raw_meta={"channel_post": external_id},
+            )
+        )
+    return out
+
+
+def _xml_child_text(node: ET.Element, names: Sequence[str]) -> str:
+    for child in node:
+        tag = child.tag.split("}", 1)[-1].lower()
+        if tag in names:
+            if child.text and child.text.strip():
+                return child.text.strip()
+            href = child.attrib.get("href")
+            if href and tag == "link":
+                return href.strip()
+            inner = "".join(child.itertext()).strip()
+            if inner:
+                return inner
+    return ""
+
+
+def parse_rss_xml(
+    xml_bytes: bytes | str,
+    source: NewsSourceSpec,
+    *,
+    now_epoch: int | None = None,
+) -> list[RawNewsCandidate]:
+    """Parse RSS 2.0, Atom, or RDF XML feeds into normalized candidates."""
+
+    if not xml_bytes:
+        return []
+    now_ts = int(now_epoch if now_epoch is not None else time.time())
+    if isinstance(xml_bytes, bytes):
+        raw_str = xml_bytes.decode("utf-8", errors="replace")
+    else:
+        raw_str = str(xml_bytes)
+    raw_str = raw_str.lstrip("\ufeff \t\r\n")
+    try:
+        root = ET.fromstring(raw_str)
+    except ET.ParseError:
+        return []
+
+    items: list[ET.Element] = []
+    for elem in root.iter():
+        tag = elem.tag.split("}", 1)[-1].lower()
+        if tag in ("item", "entry"):
+            items.append(elem)
+
+    out: list[RawNewsCandidate] = []
+    seen_ids: set[str] = set()
+    for node in items[:50]:
+        title = _strip_html(_xml_child_text(node, ("title",)))
+        link = _xml_child_text(node, ("link",))
+        guid = _xml_child_text(node, ("guid", "id")) or link or title
+        desc = _strip_html(
+            _xml_child_text(node, ("description", "summary", "content", "encoded"))
+        )
+        pub_raw = _xml_child_text(
+            node, ("pubdate", "published", "updated", "date", "dc:date")
+        )
+        pub_epoch = _parse_timestamp_to_epoch(pub_raw, now_ts)
+        if not title and not desc:
+            continue
+        ext_id = guid[:240]
+        if len(ext_id) > 120:
+            ext_id = hashlib.sha1(ext_id.encode("utf-8")).hexdigest()
+        if ext_id in seen_ids:
+            continue
+        seen_ids.add(ext_id)
+        body = f"{title}\n{desc}".strip() if desc and desc != title else title
+        out.append(
+            RawNewsCandidate(
+                source_id=source.source_id,
+                external_id=ext_id,
+                domain=source.domain,
+                source_type=source.source_type,
+                tier=source.tier,
+                reliability=source.reliability,
+                language=source.language,
+                url=link or source.url,
+                title=title[:220],
+                body=body[:1800],
+                published_epoch=pub_epoch,
+                raw_meta={"pub_raw": pub_raw[:80]},
+            )
+        )
+    return out
+
+
+def extract_calendar_candidates(
+    sidecar_path: Path | str = DEFAULT_MACRO_SIDECAR,
+    *,
+    now_epoch: int | None = None,
+) -> list[RawNewsCandidate]:
+    """Extract active / recently released macro & Iran events from calendar sidecar."""
+
+    path = Path(sidecar_path)
+    if not path.exists():
+        return []
+    now_ts = int(now_epoch if now_epoch is not None else time.time())
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+
+    candidates: list[RawNewsCandidate] = []
+    seen_ids: set[str] = set()
+
+    def _collect(events: Any, domain_override: str | None = None) -> None:
+        if not isinstance(events, list):
+            return
+        for ev in events:
+            if not isinstance(ev, dict):
+                continue
+            ev_id = str(ev.get("event_id") or "").strip()
+            if not ev_id or ev_id in seen_ids:
+                continue
+            ev_epoch = int(_safe_float(ev.get("event_epoch"), 0))
+            if ev_epoch <= 0:
+                continue
+            delta = ev_epoch - now_ts
+            if delta < -7200 or delta > 1800:
+                continue
+            imp = str(ev.get("importance") or "MEDIUM").upper()
+            if imp not in ("HIGH", "MEDIUM"):
+                continue
+            country = str(ev.get("country") or "").upper()
+            domain = domain_override or ("IRAN" if country == "IR" else "GLOBAL")
+            title_fa = str(ev.get("title_fa") or ev.get("title") or "").strip()
+            title_en = str(ev.get("title_en") or ev.get("title") or "").strip()
+            actual = ev.get("actual")
+            forecast = ev.get("forecast")
+            previous = ev.get("previous")
+            details = f"[{country} {imp}] {title_fa or title_en}"
+            if actual not in (None, ""):
+                details += f" | Actual: {actual}"
+            if forecast not in (None, ""):
+                details += f" | Forecast: {forecast}"
+            if previous not in (None, ""):
+                details += f" | Prev: {previous}"
+            seen_ids.add(ev_id)
+            candidates.append(
+                RawNewsCandidate(
+                    source_id=CALENDAR_SOURCE.source_id,
+                    external_id=ev_id,
+                    domain=domain,
+                    source_type="calendar",
+                    tier=1,
+                    reliability=0.96,
+                    language="fa" if domain == "IRAN" else "en",
+                    url="local://latest-macro-event-intelligence.json",
+                    title=(title_fa or title_en)[:200],
+                    body=details[:1000],
+                    published_epoch=min(now_ts, ev_epoch) if delta <= 0 else now_ts,
+                    raw_meta={
+                        "importance": imp,
+                        "country": country,
+                        "actual": actual,
+                        "forecast": forecast,
+                        "event_epoch": ev_epoch,
+                    },
+                )
+            )
+
+    _collect(payload.get("spotlight_events"))
+    cal_block = payload.get("calendar")
+    if isinstance(cal_block, dict):
+        _collect(cal_block.get("events"))
+    iran_block = payload.get("iran_domestic")
+    if isinstance(iran_block, dict):
+        _collect(iran_block.get("events"), domain_override="IRAN")
+    return candidates
+
+
+def score_relevance_and_filter(
+    candidate: RawNewsCandidate,
+    *,
+    min_threshold: float | None = None,
+) -> tuple[float, bool, bool, str]:
+    """Deterministic CPU filter returning `(score, keep, is_bazaar_policy, reason)`."""
+
+    text_norm = normalize_text(f"{candidate.title}\n{candidate.body}").lower()
+    if len(text_norm) < 12:
+        return 0.0, False, False, "too_short"
+
+    for bad in _NOISE_PATTERNS_FA:
+        if bad in text_norm:
+            return 0.05, False, False, f"noise_fa:{bad}"
+    for bad in _NOISE_PATTERNS_EN:
+        if bad in text_norm:
+            return 0.05, False, False, f"noise_en:{bad}"
+
+    score = 0.0
+    hits: list[str] = []
+    if candidate.source_type == "calendar":
+        imp = str(candidate.raw_meta.get("importance") or "MEDIUM").upper()
+        score = 0.90 if imp == "HIGH" else 0.55
+        hits.append(f"calendar:{imp}")
+    elif candidate.source_type == "telegram_desk":
+        score += 0.22
+
+    for kw, w in _HIGH_PRIORITY_IRAN_FA.items():
+        if kw in text_norm:
+            score += w
+            hits.append(kw)
+    for kw, w in _HIGH_PRIORITY_GLOBAL_EN.items():
+        if re.search(r"\b" + re.escape(kw) + r"\b", text_norm):
+            score += w
+            hits.append(kw)
+
+    bazaar_policy = any(trig in text_norm for trig in _BAZAAR_POLICY_TRIGGERS_FA)
+    if bazaar_policy and (
+        "طلا" in text_norm
+        or "سکه" in text_norm
+        or "ارز" in text_norm
+        or "دلار" in text_norm
+        or "بازار" in text_norm
+    ):
+        score = max(score, 0.72)
+
+    score = _clip(score, 0.0, 1.0)
+    spec = SOURCE_BY_ID.get(candidate.source_id)
+    thresh = (
+        float(min_threshold)
+        if min_threshold is not None
+        else (spec.min_relevance if spec is not None else 0.25)
+    )
+    keep = score >= thresh
+    reason = ",".join(hits[:4]) if hits else ("kept_desk" if keep else "low_relevance")
+    return score, keep, bazaar_policy, reason
+
+
+def fetch_source_candidates(
+    source: NewsSourceSpec,
+    *,
+    timeout_sec: int = DEFAULT_HTTP_TIMEOUT_SEC,
+    now_epoch: int | None = None,
+) -> tuple[list[RawNewsCandidate], str | None]:
+    """Fetch and parse one live HTTP source. Never raises."""
+
+    req = urllib.request.Request(
+        source.url,
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        },
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            raw_bytes = resp.read(2_000_000)
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        return [], f"{type(exc).__name__}: {str(exc)[:140]}"
+
+    if source.source_type in ("telegram_desk", "telegram_news"):
+        html_str = raw_bytes.decode("utf-8", errors="replace")
+        return parse_telegram_public_html(html_str, source, now_epoch=now_epoch), None
+    return parse_rss_xml(raw_bytes, source, now_epoch=now_epoch), None
+
+
+class NewsIntelStore:
+    """SQLite persistence layer for continuous news intel and impact studies."""
+
+    def __init__(self, db_path: Path | str = DEFAULT_NEWS_DB) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=10000")
+        return conn
+
+    def _init_schema(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS news_raw_items (
+                    raw_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source_id TEXT NOT NULL,
+                    external_id TEXT NOT NULL,
+                    domain TEXT NOT NULL,
+                    source_type TEXT NOT NULL,
+                    tier INTEGER NOT NULL,
+                    reliability REAL NOT NULL,
+                    language TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    published_epoch INTEGER NOT NULL,
+                    fetched_epoch INTEGER NOT NULL,
+                    relevance_score REAL NOT NULL,
+                    is_bazaar_policy INTEGER NOT NULL DEFAULT 0,
+                    filter_status TEXT NOT NULL,
+                    filter_reason TEXT NOT NULL,
+                    cluster_id INTEGER,
+                    raw_meta_json TEXT NOT NULL,
+                    UNIQUE(source_id, external_id)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_raw_pub_epoch
+                    ON news_raw_items(published_epoch DESC);
+                CREATE INDEX IF NOT EXISTS idx_raw_cluster
+                    ON news_raw_items(cluster_id);
+
+                CREATE TABLE IF NOT EXISTS news_clusters (
+                    cluster_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    domain TEXT NOT NULL,
+                    canonical_title TEXT NOT NULL,
+                    canonical_body TEXT NOT NULL,
+                    tokens_json TEXT NOT NULL,
+                    first_seen_epoch INTEGER NOT NULL,
+                    last_seen_epoch INTEGER NOT NULL,
+                    published_epoch INTEGER NOT NULL,
+                    mention_count INTEGER NOT NULL DEFAULT 1,
+                    source_ids_json TEXT NOT NULL,
+                    max_reliability REAL NOT NULL,
+                    max_relevance REAL NOT NULL,
+                    is_bazaar_policy INTEGER NOT NULL DEFAULT 0,
+                    needs_analysis INTEGER NOT NULL DEFAULT 1,
+                    analyzed_epoch INTEGER
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_clusters_domain_pub
+                    ON news_clusters(domain, published_epoch DESC);
+                CREATE INDEX IF NOT EXISTS idx_clusters_pending
+                    ON news_clusters(needs_analysis, max_relevance DESC);
+
+                CREATE TABLE IF NOT EXISTS news_analyses (
+                    analysis_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    cluster_id INTEGER NOT NULL UNIQUE,
+                    analyzed_epoch INTEGER NOT NULL,
+                    model_id TEXT NOT NULL,
+                    relevance TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    horizon TEXT NOT NULL,
+                    xau_direction TEXT NOT NULL,
+                    iran_fx_direction TEXT NOT NULL,
+                    abshodeh_direction TEXT NOT NULL,
+                    impact_magnitude REAL NOT NULL,
+                    volatility_risk REAL NOT NULL,
+                    confidence REAL NOT NULL,
+                    bazaar_status_note_fa TEXT NOT NULL,
+                    summary_fa TEXT NOT NULL,
+                    raw_response_json TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_analyses_epoch
+                    ON news_analyses(analyzed_epoch DESC);
+
+                CREATE TABLE IF NOT EXISTS news_market_impacts (
+                    impact_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    cluster_id INTEGER NOT NULL,
+                    domain TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    horizon_sec INTEGER NOT NULL,
+                    horizon_label TEXT NOT NULL,
+                    published_epoch INTEGER NOT NULL,
+                    origin_bar_epoch INTEGER,
+                    origin_price REAL,
+                    target_epoch INTEGER NOT NULL,
+                    target_bar_epoch INTEGER,
+                    target_price REAL,
+                    return_bps REAL,
+                    actual_outcome TEXT NOT NULL DEFAULT 'PENDING',
+                    ai_predicted_direction TEXT NOT NULL DEFAULT 'NEUTRAL',
+                    ai_hit INTEGER,
+                    settled_epoch INTEGER,
+                    UNIQUE(cluster_id, symbol, horizon_sec)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_impacts_pending
+                    ON news_market_impacts(actual_outcome, target_epoch);
+
+                CREATE TABLE IF NOT EXISTS news_api_usage (
+                    usage_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts_epoch INTEGER NOT NULL,
+                    utc_date TEXT NOT NULL,
+                    model_id TEXT NOT NULL,
+                    cluster_count INTEGER NOT NULL,
+                    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                    candidates_tokens INTEGER NOT NULL DEFAULT 0,
+                    thoughts_tokens INTEGER NOT NULL DEFAULT 0,
+                    latency_ms INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL,
+                    error_text TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_api_usage_date
+                    ON news_api_usage(utc_date, ts_epoch DESC);
+
+                CREATE TABLE IF NOT EXISTS news_runs (
+                    run_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts_epoch INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    fetched_count INTEGER NOT NULL,
+                    kept_count INTEGER NOT NULL,
+                    new_clusters INTEGER NOT NULL,
+                    analyzed_count INTEGER NOT NULL,
+                    settled_count INTEGER NOT NULL,
+                    source_health_json TEXT NOT NULL,
+                    duration_ms INTEGER NOT NULL
+                );
+                """
+            )
+
+    def ingest_candidates(
+        self,
+        candidates: Sequence[RawNewsCandidate],
+        *,
+        now_epoch: int,
+        dedup_window_sec: int = DEFAULT_DEDUP_WINDOW_SEC,
+        scrape_max_age_sec: int = DEFAULT_SCRAPE_MAX_AGE_SEC,
+    ) -> dict[str, int]:
+        """Filter, insert raw items, and deduplicate kept items into clusters."""
+
+        stats = {
+            "received": len(candidates),
+            "inserted_new": 0,
+            "kept_new": 0,
+            "new_clusters": 0,
+            "merged_clusters": 0,
+        }
+        if not candidates:
+            return stats
+
+        with self._connect() as conn:
+            recent_rows = conn.execute(
+                """
+                SELECT cluster_id, domain, tokens_json, source_ids_json,
+                       mention_count, max_reliability, max_relevance,
+                       is_bazaar_policy, last_seen_epoch, published_epoch,
+                       needs_analysis
+                FROM news_clusters
+                WHERE last_seen_epoch >= ?
+                ORDER BY last_seen_epoch DESC
+                LIMIT 250
+                """,
+                (now_epoch - dedup_window_sec,),
+            ).fetchall()
+
+            recent_cache: list[dict[str, Any]] = []
+            for row in recent_rows:
+                try:
+                    toks = set(json.loads(row["tokens_json"]))
+                except json.JSONDecodeError:
+                    toks = set()
+                try:
+                    src_ids = list(json.loads(row["source_ids_json"]))
+                except json.JSONDecodeError:
+                    src_ids = []
+                recent_cache.append(
+                    {
+                        "cluster_id": int(row["cluster_id"]),
+                        "domain": str(row["domain"]),
+                        "tokens": toks,
+                        "source_ids": src_ids,
+                        "mention_count": int(row["mention_count"]),
+                        "max_reliability": float(row["max_reliability"]),
+                        "max_relevance": float(row["max_relevance"]),
+                        "is_bazaar_policy": int(row["is_bazaar_policy"]),
+                        "needs_analysis": int(row["needs_analysis"]),
+                    }
+                )
+
+            for cand in candidates:
+                pub_epoch = min(int(cand.published_epoch), now_epoch)
+                if now_epoch - pub_epoch > scrape_max_age_sec:
+                    continue
+                exists = conn.execute(
+                    "SELECT 1 FROM news_raw_items WHERE source_id = ? AND external_id = ?",
+                    (cand.source_id, cand.external_id),
+                ).fetchone()
+                if exists is not None:
+                    continue
+
+                rel_score, keep, is_bazaar, reason = score_relevance_and_filter(cand)
+                filter_status = "KEPT" if keep else "FILTERED_NOISE"
+                cluster_id: int | None = None
+
+                if keep:
+                    tokens = _tokenize_for_dedup(f"{cand.title} {cand.body[:400]}")
+                    best_cluster: dict[str, Any] | None = None
+                    best_sim = 0.0
+                    for rc in recent_cache:
+                        if rc["domain"] != cand.domain:
+                            continue
+                        sim = _jaccard_similarity(tokens, rc["tokens"])
+                        if sim >= 0.42 and sim > best_sim:
+                            best_sim = sim
+                            best_cluster = rc
+
+                    if best_cluster is not None:
+                        cluster_id = int(best_cluster["cluster_id"])
+                        if cand.source_id not in best_cluster["source_ids"]:
+                            best_cluster["source_ids"].append(cand.source_id)
+                        best_cluster["mention_count"] += 1
+                        best_cluster["max_reliability"] = max(
+                            best_cluster["max_reliability"], float(cand.reliability)
+                        )
+                        best_cluster["max_relevance"] = max(
+                            best_cluster["max_relevance"], float(rel_score)
+                        )
+                        best_cluster["is_bazaar_policy"] = max(
+                            best_cluster["is_bazaar_policy"], int(is_bazaar)
+                        )
+                        conn.execute(
+                            """
+                            UPDATE news_clusters
+                            SET last_seen_epoch = MAX(last_seen_epoch, ?),
+                                mention_count = ?,
+                                source_ids_json = ?,
+                                max_reliability = ?,
+                                max_relevance = ?,
+                                is_bazaar_policy = ?
+                            WHERE cluster_id = ?
+                            """,
+                            (
+                                now_epoch,
+                                best_cluster["mention_count"],
+                                json.dumps(best_cluster["source_ids"], ensure_ascii=False),
+                                best_cluster["max_reliability"],
+                                best_cluster["max_relevance"],
+                                best_cluster["is_bazaar_policy"],
+                                cluster_id,
+                            ),
+                        )
+                        stats["merged_clusters"] += 1
+                    else:
+                        cur = conn.execute(
+                            """
+                            INSERT INTO news_clusters (
+                                domain, canonical_title, canonical_body, tokens_json,
+                                first_seen_epoch, last_seen_epoch, published_epoch,
+                                mention_count, source_ids_json, max_reliability,
+                                max_relevance, is_bazaar_policy, needs_analysis
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                            """,
+                            (
+                                cand.domain,
+                                cand.title,
+                                cand.body,
+                                json.dumps(sorted(tokens), ensure_ascii=False),
+                                now_epoch,
+                                now_epoch,
+                                pub_epoch,
+                                1,
+                                json.dumps([cand.source_id], ensure_ascii=False),
+                                float(cand.reliability),
+                                float(rel_score),
+                                int(is_bazaar),
+                            ),
+                        )
+                        cluster_id = int(cur.lastrowid)
+                        recent_cache.insert(
+                            0,
+                            {
+                                "cluster_id": cluster_id,
+                                "domain": cand.domain,
+                                "tokens": tokens,
+                                "source_ids": [cand.source_id],
+                                "mention_count": 1,
+                                "max_reliability": float(cand.reliability),
+                                "max_relevance": float(rel_score),
+                                "is_bazaar_policy": int(is_bazaar),
+                                "needs_analysis": 1,
+                            },
+                        )
+                        stats["new_clusters"] += 1
+                    stats["kept_new"] += 1
+
+                conn.execute(
+                    """
+                    INSERT INTO news_raw_items (
+                        source_id, external_id, domain, source_type, tier, reliability,
+                        language, url, title, body, published_epoch, fetched_epoch,
+                        relevance_score, is_bazaar_policy, filter_status, filter_reason,
+                        cluster_id, raw_meta_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        cand.source_id,
+                        cand.external_id,
+                        cand.domain,
+                        cand.source_type,
+                        int(cand.tier),
+                        float(cand.reliability),
+                        cand.language,
+                        cand.url,
+                        cand.title,
+                        cand.body,
+                        pub_epoch,
+                        now_epoch,
+                        float(rel_score),
+                        int(is_bazaar),
+                        filter_status,
+                        reason,
+                        cluster_id,
+                        json.dumps(cand.raw_meta, ensure_ascii=False),
+                    ),
+                )
+                stats["inserted_new"] += 1
+        return stats
+
+    def get_budget_status(self, *, now_epoch: int) -> dict[str, Any]:
+        """Return today's UTC and last-hour Gemini API call counts."""
+
+        utc_date = datetime.fromtimestamp(now_epoch, tz=timezone.utc).strftime("%Y-%m-%d")
+        with self._connect() as conn:
+            daily_calls = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM news_api_usage WHERE utc_date = ?",
+                    (utc_date,),
+                ).fetchone()[0]
+            )
+            hourly_calls = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM news_api_usage WHERE ts_epoch >= ?",
+                    (now_epoch - 3600,),
+                ).fetchone()[0]
+            )
+            tokens_today = conn.execute(
+                """
+                SELECT COALESCE(SUM(prompt_tokens), 0),
+                       COALESCE(SUM(candidates_tokens), 0),
+                       COALESCE(SUM(thoughts_tokens), 0)
+                FROM news_api_usage WHERE utc_date = ?
+                """,
+                (utc_date,),
+            ).fetchone()
+        return {
+            "utc_date": utc_date,
+            "calls_today": daily_calls,
+            "calls_last_hour": hourly_calls,
+            "prompt_tokens_today": int(tokens_today[0] or 0),
+            "candidates_tokens_today": int(tokens_today[1] or 0),
+            "thoughts_tokens_today": int(tokens_today[2] or 0),
+        }
+
+    def fetch_pending_clusters(
+        self,
+        *,
+        limit: int = DEFAULT_BATCH_SIZE,
+        now_epoch: int,
+        max_age_sec: int = 24 * 3600,
+    ) -> list[dict[str, Any]]:
+        """Fetch top priority un-analyzed news clusters."""
+
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT cluster_id, domain, canonical_title, canonical_body,
+                       published_epoch, mention_count, source_ids_json,
+                       max_reliability, max_relevance, is_bazaar_policy
+                FROM news_clusters
+                WHERE needs_analysis = 1 AND published_epoch >= ?
+                ORDER BY is_bazaar_policy DESC, max_relevance DESC,
+                         mention_count DESC, published_epoch DESC
+                LIMIT ?
+                """,
+                (now_epoch - max_age_sec, int(limit)),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def record_api_usage(
+        self,
+        *,
+        now_epoch: int,
+        cluster_count: int,
+        prompt_tokens: int = 0,
+        candidates_tokens: int = 0,
+        thoughts_tokens: int = 0,
+        latency_ms: int = 0,
+        status: str,
+        error_text: str = "",
+    ) -> None:
+        utc_date = datetime.fromtimestamp(now_epoch, tz=timezone.utc).strftime("%Y-%m-%d")
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO news_api_usage (
+                    ts_epoch, utc_date, model_id, cluster_count,
+                    prompt_tokens, candidates_tokens, thoughts_tokens,
+                    latency_ms, status, error_text
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    now_epoch,
+                    utc_date,
+                    GEMINI_MODEL_ID,
+                    int(cluster_count),
+                    int(prompt_tokens),
+                    int(candidates_tokens),
+                    int(thoughts_tokens),
+                    int(latency_ms),
+                    status,
+                    error_text[:400],
+                ),
+            )
+
+    def save_analyses(
+        self,
+        items: Sequence[Mapping[str, Any]],
+        *,
+        now_epoch: int,
+    ) -> int:
+        """Persist structured Gemini analyses and enqueue causal impact tracking."""
+
+        saved = 0
+        with self._connect() as conn:
+            for item in items:
+                cluster_id = int(item.get("cluster_id", 0))
+                if cluster_id <= 0:
+                    continue
+                cluster_row = conn.execute(
+                    "SELECT domain, published_epoch FROM news_clusters WHERE cluster_id = ?",
+                    (cluster_id,),
+                ).fetchone()
+                if cluster_row is None:
+                    continue
+
+                relevance = str(item.get("relevance") or "LOW").upper()
+                if relevance not in ("HIGH", "MEDIUM", "LOW", "NOISE"):
+                    relevance = "LOW"
+                category = str(item.get("category") or "OTHER").upper()
+                horizon = str(item.get("horizon") or "INTRADAY").upper()
+                xau_dir = str(item.get("xau_direction") or "NEUTRAL").upper()
+                fx_dir = str(item.get("iran_fx_direction") or "NEUTRAL").upper()
+                abs_dir = str(item.get("abshodeh_direction") or "NEUTRAL").upper()
+                imp_mag = _clip(_safe_float(item.get("impact_magnitude"), 0.0), 0.0, 1.0)
+                vol_risk = _clip(_safe_float(item.get("volatility_risk"), 0.0), 0.0, 1.0)
+                conf = _clip(_safe_float(item.get("confidence"), 0.5), 0.0, 1.0)
+                bazaar_note = str(item.get("bazaar_status_note_fa") or "")[:160]
+                summary_fa = str(item.get("summary_fa") or "")[:360]
+
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO news_analyses (
+                        cluster_id, analyzed_epoch, model_id, relevance, category,
+                        horizon, xau_direction, iran_fx_direction, abshodeh_direction,
+                        impact_magnitude, volatility_risk, confidence,
+                        bazaar_status_note_fa, summary_fa, raw_response_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        cluster_id,
+                        now_epoch,
+                        GEMINI_MODEL_ID,
+                        relevance,
+                        category,
+                        horizon,
+                        xau_dir,
+                        fx_dir,
+                        abs_dir,
+                        imp_mag,
+                        vol_risk,
+                        conf,
+                        bazaar_note,
+                        summary_fa,
+                        json.dumps(dict(item), ensure_ascii=False),
+                    ),
+                )
+                conn.execute(
+                    """
+                    UPDATE news_clusters
+                    SET needs_analysis = 0, analyzed_epoch = ?
+                    WHERE cluster_id = ?
+                    """,
+                    (now_epoch, cluster_id),
+                )
+
+                if relevance != "NOISE":
+                    domain = str(cluster_row["domain"])
+                    pub_epoch = int(cluster_row["published_epoch"])
+                    pred_by_symbol = {
+                        "XAUUSD": xau_dir,
+                        "USDT_IRT": fx_dir,
+                        "HERAT_PAPER_TOMORROW": fx_dir,
+                        "ABSHODEH_PAPER_TOMORROW": abs_dir,
+                    }
+                    for sym in IMPACT_SYMBOLS:
+                        pred_dir = pred_by_symbol.get(sym, "NEUTRAL")
+                        for h_sec, h_label in IMPACT_HORIZONS:
+                            conn.execute(
+                                """
+                                INSERT OR IGNORE INTO news_market_impacts (
+                                    cluster_id, domain, symbol, horizon_sec, horizon_label,
+                                    published_epoch, target_epoch, actual_outcome,
+                                    ai_predicted_direction
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?)
+                                """,
+                                (
+                                    cluster_id,
+                                    domain,
+                                    sym,
+                                    h_sec,
+                                    h_label,
+                                    pub_epoch,
+                                    pub_epoch + h_sec,
+                                    pred_dir,
+                                ),
+                            )
+                saved += 1
+        return saved
+
+    def record_run(
+        self,
+        *,
+        now_epoch: int,
+        status: str,
+        fetched_count: int,
+        kept_count: int,
+        new_clusters: int,
+        analyzed_count: int,
+        settled_count: int,
+        source_health: Sequence[Mapping[str, Any]],
+        duration_ms: int,
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO news_runs (
+                    ts_epoch, status, fetched_count, kept_count, new_clusters,
+                    analyzed_count, settled_count, source_health_json, duration_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    now_epoch,
+                    status,
+                    int(fetched_count),
+                    int(kept_count),
+                    int(new_clusters),
+                    int(analyzed_count),
+                    int(settled_count),
+                    json.dumps(list(source_health), ensure_ascii=False),
+                    int(duration_ms),
+                ),
+            )
+
+
+def _gemini_response_schema() -> dict[str, Any]:
+    return {
+        "type": "OBJECT",
+        "properties": {
+            "items": {
+                "type": "ARRAY",
+                "items": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "cluster_id": {"type": "INTEGER"},
+                        "relevance": {
+                            "type": "STRING",
+                            "enum": ["HIGH", "MEDIUM", "LOW", "NOISE"],
+                        },
+                        "category": {
+                            "type": "STRING",
+                            "enum": [
+                                "FED_MACRO",
+                                "GEOPOLITICS",
+                                "GOLD_FLOW",
+                                "IRAN_FX_POLICY",
+                                "IRAN_GOLD_BAZAAR",
+                                "OTHER",
+                            ],
+                        },
+                        "horizon": {
+                            "type": "STRING",
+                            "enum": ["IMMEDIATE", "INTRADAY", "MULTIDAY"],
+                        },
+                        "xau_direction": {
+                            "type": "STRING",
+                            "enum": ["BULLISH", "BEARISH", "NEUTRAL", "UNCERTAIN"],
+                        },
+                        "iran_fx_direction": {
+                            "type": "STRING",
+                            "enum": ["BULLISH", "BEARISH", "NEUTRAL", "UNCERTAIN"],
+                        },
+                        "abshodeh_direction": {
+                            "type": "STRING",
+                            "enum": ["BULLISH", "BEARISH", "NEUTRAL", "UNCERTAIN"],
+                        },
+                        "impact_magnitude": {"type": "NUMBER"},
+                        "volatility_risk": {"type": "NUMBER"},
+                        "confidence": {"type": "NUMBER"},
+                        "bazaar_status_note_fa": {"type": "STRING"},
+                        "summary_fa": {"type": "STRING"},
+                    },
+                    "required": [
+                        "cluster_id",
+                        "relevance",
+                        "category",
+                        "horizon",
+                        "xau_direction",
+                        "iran_fx_direction",
+                        "abshodeh_direction",
+                        "impact_magnitude",
+                        "volatility_risk",
+                        "confidence",
+                        "bazaar_status_note_fa",
+                        "summary_fa",
+                    ],
+                },
+            }
+        },
+        "required": ["items"],
+    }
+
+
+def _call_gemini_batch(
+    clusters: Sequence[Mapping[str, Any]],
+    *,
+    api_key: str,
+    timeout_sec: int = DEFAULT_GEMINI_TIMEOUT_SEC,
+) -> tuple[list[dict[str, Any]], dict[str, int], str | None]:
+    """Call Gemini 4 Hydrogen once for up to 8 news clusters."""
+
+    if not api_key:
+        return [], {}, "missing_api_key"
+    if not clusters:
+        return [], {}, None
+
+    compact_items = []
+    for cl in clusters:
+        try:
+            srcs = json.loads(str(cl.get("source_ids_json") or "[]"))
+        except json.JSONDecodeError:
+            srcs = []
+        compact_items.append(
+            {
+                "cluster_id": int(cl["cluster_id"]),
+                "domain": str(cl["domain"]),
+                "published_utc": _utc_iso(int(cl["published_epoch"])),
+                "mentions": int(cl["mention_count"]),
+                "sources": srcs[:4],
+                "is_bazaar_policy": bool(cl.get("is_bazaar_policy")),
+                "title": str(cl["canonical_title"])[:220],
+                "text": str(cl["canonical_body"])[:750],
+            }
+        )
+
+    system_prompt = (
+        "You are a quantitative financial & geopolitical risk analyst covering "
+        "(1) Global XAUUSD Spot Gold / Fed / USD macro and (2) Iran FX (Herat/Tether USD/IRR) "
+        "and Tehran Abshodeh Gold Bazaar (including physical market closures, CBI policy, "
+        "sanctions/talks, and Middle East escalation).\n"
+        "Classify each news item conservatively for short-term market impact.\n"
+        "Rules:\n"
+        "- Tehran gold market closure/holiday or supply restriction raises uncertainty and often "
+        "adds local premium or widens spreads (reflect in abshodeh_direction and volatility_risk).\n"
+        "- Non-market fluff -> relevance=NOISE, magnitude=0.\n"
+        "- Do not fabricate numbers or prices; return strict JSON matching the schema.\n"
+        "- Write summary_fa in natural, concise Persian (max 1 sentence) and bazaar_status_note_fa "
+        "in 2-6 Persian words (e.g. 'عادی' or 'تعطیلی بازار طلای تهران')."
+    )
+    user_payload = json.dumps({"news_items": compact_items}, ensure_ascii=False)
+
+    body = json.dumps(
+        {
+            "systemInstruction": {"parts": [{"text": system_prompt}]},
+            "contents": [{"role": "user", "parts": [{"text": user_payload}]}],
+            "generationConfig": {
+                "responseMimeType": "application/json",
+                "responseSchema": _gemini_response_schema(),
+                "maxOutputTokens": 4096,
+                "thinkingConfig": {"thinkingLevel": "low"},
+            },
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+
+    req = urllib.request.Request(
+        GEMINI_ENDPOINT,
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "x-goog-api-key": api_key,
+        },
+        method="POST",
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            resp_raw = resp.read(2_000_000)
+        parsed_resp = json.loads(resp_raw.decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        err_body = ""
+        try:
+            err_body = exc.read(400).decode("utf-8", errors="replace")
+        except OSError:
+            pass
+        return [], {}, f"HTTP_{exc.code}: {err_body[:200]}"
+    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+        return [], {}, f"{type(exc).__name__}: {str(exc)[:180]}"
+
+    usage_meta = parsed_resp.get("usageMetadata") or {}
+    tokens = {
+        "prompt_tokens": int(usage_meta.get("promptTokenCount") or 0),
+        "candidates_tokens": int(usage_meta.get("candidatesTokenCount") or 0),
+        "thoughts_tokens": int(usage_meta.get("thoughtsTokenCount") or 0),
+    }
+
+    candidates = parsed_resp.get("candidates") or []
+    if not candidates:
+        return [], tokens, "empty_candidates"
+    parts = (candidates[0].get("content") or {}).get("parts") or []
+    text_out = ""
+    for p in parts:
+        if isinstance(p, dict) and p.get("text"):
+            text_out += str(p["text"])
+    if not text_out.strip():
+        return [], tokens, "empty_text"
+    try:
+        decoded = json.loads(text_out)
+    except json.JSONDecodeError as exc:
+        return [], tokens, f"json_decode_error: {str(exc)[:120]}"
+
+    items = decoded.get("items")
+    if not isinstance(items, list):
+        return [], tokens, "missing_items_array"
+    return [x for x in items if isinstance(x, dict)], tokens, None
+
+
+def analyze_pending_clusters_with_gemini(
+    store: NewsIntelStore,
+    *,
+    now_epoch: int,
+    api_key: str,
+    batch_size: int = DEFAULT_BATCH_SIZE,
+    max_calls_per_cycle: int = DEFAULT_MAX_CALLS_PER_CYCLE,
+    daily_call_cap: int = DEFAULT_DAILY_CALL_CAP,
+    hourly_call_cap: int = DEFAULT_HOURLY_CALL_CAP,
+    call_fn=_call_gemini_batch,
+) -> dict[str, Any]:
+    """Analyze pending clusters with Gemini 4 Hydrogen within strict budget limits."""
+
+    summary: dict[str, Any] = {"calls": 0, "analyzed": 0, "status": "SKIPPED_NO_PENDING"}
+    if not api_key:
+        summary["status"] = "NO_API_KEY"
+        return summary
+
+    for _ in range(max_calls_per_cycle):
+        budget = store.get_budget_status(now_epoch=now_epoch)
+        if budget["calls_today"] >= daily_call_cap:
+            summary["status"] = "DAILY_CAP_REACHED"
+            break
+        if budget["calls_last_hour"] >= hourly_call_cap:
+            summary["status"] = "HOURLY_CAP_REACHED"
+            break
+
+        pending = store.fetch_pending_clusters(limit=batch_size, now_epoch=now_epoch)
+        if not pending:
+            if summary["calls"] == 0:
+                summary["status"] = "NO_PENDING"
+            break
+
+        t0 = time.monotonic()
+        items, tokens, err = call_fn(pending, api_key=api_key)
+        latency_ms = int((time.monotonic() - t0) * 1000)
+        summary["calls"] += 1
+
+        if err is not None:
+            store.record_api_usage(
+                now_epoch=now_epoch,
+                cluster_count=len(pending),
+                prompt_tokens=int(tokens.get("prompt_tokens", 0)),
+                candidates_tokens=int(tokens.get("candidates_tokens", 0)),
+                thoughts_tokens=int(tokens.get("thoughts_tokens", 0)),
+                latency_ms=latency_ms,
+                status="ERROR",
+                error_text=err,
+            )
+            summary["status"] = f"ERROR:{err[:80]}"
+            break
+
+        store.record_api_usage(
+            now_epoch=now_epoch,
+            cluster_count=len(pending),
+            prompt_tokens=int(tokens.get("prompt_tokens", 0)),
+            candidates_tokens=int(tokens.get("candidates_tokens", 0)),
+            thoughts_tokens=int(tokens.get("thoughts_tokens", 0)),
+            latency_ms=latency_ms,
+            status="OK",
+        )
+        saved = store.save_analyses(items, now_epoch=now_epoch)
+        summary["analyzed"] += saved
+        summary["status"] = "OK"
+        if len(pending) < batch_size:
+            break
+    return summary
+
+
+def _lookup_closed_rollup_bar(
+    ohlcv_conn: sqlite3.Connection,
+    *,
+    series_code: str,
+    as_of_epoch: int,
+    min_bar_epoch: int,
+    timeframe: str = "5m",
+    bar_sec: int = DEFAULT_ROLLUP_BAR_SEC,
+) -> tuple[int, float] | None:
+    """Strictly causal closed-bar lookup (`bar_epoch + bar_sec <= as_of_epoch`)."""
+
+    max_start_epoch = int(as_of_epoch) - int(bar_sec)
+    if max_start_epoch < min_bar_epoch:
+        return None
+    row = ohlcv_conn.execute(
+        """
+        SELECT bar_epoch, close
+        FROM rollup_bars
+        WHERE series_code = ? AND timeframe = ?
+          AND bar_epoch <= ? AND bar_epoch >= ?
+        ORDER BY bar_epoch DESC
+        LIMIT 1
+        """,
+        (series_code, timeframe, max_start_epoch, int(min_bar_epoch)),
+    ).fetchone()
+    if row is None:
+        return None
+    close_val = _safe_float(row[1], 0.0)
+    if close_val <= 0.0:
+        return None
+    return int(row[0]), close_val
+
+
+def _classify_market_outcome(ret_bps: float, band_bps: float) -> str:
+    if ret_bps >= band_bps:
+        return "INCREASE"
+    if ret_bps <= -band_bps:
+        return "DECREASE"
+    return "NO_EFFECT"
+
+
+def _compute_ai_hit(predicted_dir: str, actual_outcome: str) -> int | None:
+    pred = str(predicted_dir or "NEUTRAL").upper()
+    if pred == "UNCERTAIN":
+        return None
+    if pred == "BULLISH":
+        return 1 if actual_outcome == "INCREASE" else 0
+    if pred == "BEARISH":
+        return 1 if actual_outcome == "DECREASE" else 0
+    if pred == "NEUTRAL":
+        return 1 if actual_outcome == "NO_EFFECT" else 0
+    return None
+
+
+def settle_news_market_impacts(
+    store: NewsIntelStore,
+    *,
+    ohlcv_db_path: Path | str = DEFAULT_OHLCV_DB,
+    now_epoch: int | None = None,
+) -> int:
+    """Causally settle pending +30m/+60m/+4h/+24h impact rows against OHLCV bars."""
+
+    now_ts = int(now_epoch if now_epoch is not None else time.time())
+    ohlcv_path = Path(ohlcv_db_path)
+    if not ohlcv_path.exists():
+        return 0
+
+    try:
+        ohlcv_conn = sqlite3.connect(f"file:{ohlcv_path}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return 0
+
+    settled = 0
+    try:
+        with store._connect() as conn:
+            pending = conn.execute(
+                """
+                SELECT impact_id, symbol, published_epoch, target_epoch,
+                       origin_bar_epoch, origin_price, ai_predicted_direction
+                FROM news_market_impacts
+                WHERE actual_outcome = 'PENDING'
+                  AND target_epoch <= ?
+                ORDER BY target_epoch ASC
+                LIMIT 400
+                """,
+                (now_ts - DEFAULT_ROLLUP_BAR_SEC,),
+            ).fetchall()
+
+            for row in pending:
+                imp_id = int(row["impact_id"])
+                sym = str(row["symbol"])
+                pub_epoch = int(row["published_epoch"])
+                target_epoch = int(row["target_epoch"])
+
+                orig_bar_epoch = row["origin_bar_epoch"]
+                orig_price = row["origin_price"]
+                if orig_bar_epoch is None or orig_price is None:
+                    orig = _lookup_closed_rollup_bar(
+                        ohlcv_conn,
+                        series_code=sym,
+                        as_of_epoch=pub_epoch,
+                        min_bar_epoch=pub_epoch - 36 * 3600,
+                    )
+                    if orig is None:
+                        if now_ts - target_epoch > 3 * 86400:
+                            conn.execute(
+                                """
+                                UPDATE news_market_impacts
+                                SET actual_outcome = 'NO_DATA', settled_epoch = ?
+                                WHERE impact_id = ?
+                                """,
+                                (now_ts, imp_id),
+                            )
+                            settled += 1
+                        continue
+                    orig_bar_epoch, orig_price = orig
+                    conn.execute(
+                        """
+                        UPDATE news_market_impacts
+                        SET origin_bar_epoch = ?, origin_price = ?
+                        WHERE impact_id = ?
+                        """,
+                        (orig_bar_epoch, orig_price, imp_id),
+                    )
+
+                cutoff_epoch = min(now_ts, target_epoch)
+                tgt = _lookup_closed_rollup_bar(
+                    ohlcv_conn,
+                    series_code=sym,
+                    as_of_epoch=cutoff_epoch,
+                    min_bar_epoch=int(orig_bar_epoch) + DEFAULT_ROLLUP_BAR_SEC,
+                )
+                if tgt is None:
+                    if now_ts - target_epoch > 3 * 86400:
+                        conn.execute(
+                            """
+                            UPDATE news_market_impacts
+                            SET actual_outcome = 'NO_DATA', settled_epoch = ?
+                            WHERE impact_id = ?
+                            """,
+                            (now_ts, imp_id),
+                        )
+                        settled += 1
+                    continue
+
+                tgt_bar_epoch, tgt_price = tgt
+                ret_bps = (tgt_price - float(orig_price)) / float(orig_price) * 10000.0
+                band_bps = IMPACT_NO_EFFECT_BAND_BPS.get(sym, 25.0)
+                outcome = _classify_market_outcome(ret_bps, band_bps)
+                ai_hit = _compute_ai_hit(str(row["ai_predicted_direction"]), outcome)
+
+                conn.execute(
+                    """
+                    UPDATE news_market_impacts
+                    SET target_bar_epoch = ?,
+                        target_price = ?,
+                        return_bps = ?,
+                        actual_outcome = ?,
+                        ai_hit = ?,
+                        settled_epoch = ?
+                    WHERE impact_id = ?
+                    """,
+                    (
+                        tgt_bar_epoch,
+                        tgt_price,
+                        round(ret_bps, 2),
+                        outcome,
+                        ai_hit,
+                        now_ts,
+                        imp_id,
+                    ),
+                )
+                settled += 1
+    finally:
+        ohlcv_conn.close()
+    return settled
+
+
+def _direction_sign(direction: str) -> float:
+    d = str(direction or "NEUTRAL").upper()
+    if d == "BULLISH":
+        return 1.0
+    if d == "BEARISH":
+        return -1.0
+    return 0.0
+
+
+def build_news_pod_snapshot(
+    db_path: Path | str = DEFAULT_NEWS_DB,
+    *,
+    as_of_epoch: int,
+    freshness_sec: int = DEFAULT_FRESH_RUN_SEC,
+) -> dict[str, Any]:
+    """Build point-in-time news pod inputs for `global_macro_news_pod` & `iran_news_pod`."""
+
+    path = Path(db_path)
+    as_of_ts = int(as_of_epoch)
+    default_pod = {
+        "status": "NO_DATA",
+        "stale": True,
+        "freshness_sec": None,
+        "shock_band_multiplier": 1.0,
+        "directional_bias": 0.0,
+        "horizon_bps": {str(h): 0.0 for h in POD_HORIZONS},
+        "confidence": 0.0,
+        "active_headline_count": 0,
+        "bazaar_closure_alert": False,
+        "top_headlines_fa": [],
+        "summary_fa": "سرویس اخبار پیوسته هنوز داده ثبت نکرده است.",
+    }
+    if not path.exists():
+        return {
+            "available": False,
+            "as_of_epoch": as_of_ts,
+            "last_run_epoch": None,
+            "global_macro_news_pod": dict(default_pod),
+            "iran_news_pod": dict(default_pod),
+            "combined_shock_multiplier": 1.0,
+        }
+
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+    except sqlite3.Error:
+        return {
+            "available": False,
+            "as_of_epoch": as_of_ts,
+            "last_run_epoch": None,
+            "global_macro_news_pod": dict(default_pod),
+            "iran_news_pod": dict(default_pod),
+            "combined_shock_multiplier": 1.0,
+        }
+
+    try:
+        last_run_row = conn.execute(
+            """
+            SELECT ts_epoch, status
+            FROM news_runs
+            WHERE ts_epoch <= ?
+            ORDER BY ts_epoch DESC
+            LIMIT 1
+            """,
+            (as_of_ts,),
+        ).fetchone()
+        last_run_epoch = int(last_run_row["ts_epoch"]) if last_run_row is not None else None
+        is_stale = (
+            last_run_epoch is None or (as_of_ts - last_run_epoch) > freshness_sec
+        )
+
+        rows = conn.execute(
+            """
+            SELECT c.cluster_id, c.domain, c.canonical_title, c.published_epoch,
+                   c.mention_count, c.max_reliability, c.is_bazaar_policy,
+                   a.analyzed_epoch, a.relevance, a.category, a.horizon,
+                   a.xau_direction, a.iran_fx_direction, a.abshodeh_direction,
+                   a.impact_magnitude, a.volatility_risk, a.confidence,
+                   a.bazaar_status_note_fa, a.summary_fa
+            FROM news_clusters c
+            JOIN news_analyses a ON a.cluster_id = c.cluster_id
+            WHERE c.published_epoch <= ?
+              AND a.analyzed_epoch <= ?
+              AND c.published_epoch >= ?
+              AND a.relevance != 'NOISE'
+            ORDER BY c.published_epoch DESC
+            LIMIT 120
+            """,
+            (as_of_ts, as_of_ts, as_of_ts - 36 * 3600),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    def _aggregate_for_domain(target_domain: str) -> dict[str, Any]:
+        weighted_dir = 0.0
+        total_weight = 0.0
+        max_vol_risk = 0.0
+        max_imp_mag = 0.0
+        bazaar_alert = False
+        active_items: list[dict[str, Any]] = []
+
+        for r in rows:
+            domain = str(r["domain"])
+            if target_domain == "GLOBAL" and domain != "GLOBAL":
+                continue
+            if target_domain == "IRAN" and domain != "IRAN":
+                if str(r["category"]) != "GEOPOLITICS" or float(r["impact_magnitude"]) < 0.55:
+                    continue
+
+            age_sec = max(0, as_of_ts - int(r["published_epoch"]))
+            h_type = str(r["horizon"])
+            half_life = 18 * 3600.0 if h_type == "MULTIDAY" else 4 * 3600.0
+            decay = math.exp(-math.log(2.0) * age_sec / half_life)
+
+            imp = _clip(float(r["impact_magnitude"]), 0.0, 1.0)
+            vol_risk = _clip(float(r["volatility_risk"]), 0.0, 1.0)
+            conf = _clip(float(r["confidence"]), 0.1, 1.0)
+            rel = _clip(float(r["max_reliability"]), 0.3, 1.0)
+            multi_boost = 1.0 + 0.12 * min(4, max(0, int(r["mention_count"]) - 1))
+
+            dir_str = (
+                str(r["xau_direction"])
+                if target_domain == "GLOBAL"
+                else str(r["abshodeh_direction"])
+            )
+            sign = _direction_sign(dir_str)
+            weight = decay * (0.2 + imp) * conf * rel * multi_boost
+            weighted_dir += sign * weight * imp
+            total_weight += weight
+
+            if age_sec <= 3 * 3600:
+                max_vol_risk = max(max_vol_risk, vol_risk * (0.6 + 0.4 * decay))
+                max_imp_mag = max(max_imp_mag, imp * (0.6 + 0.4 * decay))
+
+            note_fa = str(r["bazaar_status_note_fa"] or "")
+            if (
+                target_domain == "IRAN"
+                and age_sec <= 12 * 3600
+                and (int(r["is_bazaar_policy"]) == 1 or "تعطیل" in note_fa)
+                and ("تعطیل" in note_fa or "تعطیل" in str(r["canonical_title"]))
+            ):
+                bazaar_alert = True
+
+            active_items.append(
+                {
+                    "cluster_id": int(r["cluster_id"]),
+                    "title": str(r["canonical_title"]),
+                    "summary_fa": str(r["summary_fa"]),
+                    "category": str(r["category"]),
+                    "direction": dir_str,
+                    "impact_magnitude": round(imp, 3),
+                    "volatility_risk": round(vol_risk, 3),
+                    "age_min": round(age_sec / 60.0, 1),
+                    "bazaar_status_note_fa": note_fa,
+                    "score": weight * (imp + vol_risk),
+                }
+            )
+
+        active_items.sort(key=lambda x: float(x["score"]), reverse=True)
+        bias = _clip(weighted_dir / max(0.35, total_weight), -1.0, 1.0)
+        if is_stale:
+            shock_mult = 1.0
+        elif max_vol_risk >= 0.78 or max_imp_mag >= 0.80 or bazaar_alert:
+            shock_mult = 1.30
+        elif max_vol_risk >= 0.52 or max_imp_mag >= 0.55:
+            shock_mult = 1.15
+        else:
+            shock_mult = 1.0
+
+        h_scale = {"30m": 0.45, "60m": 0.75, "240m": 1.0}
+        horizon_bps = {
+            h: round(_clip(bias * 28.0 * h_scale.get(h, 1.0), -35.0, 35.0), 2)
+            for h in POD_HORIZONS
+        }
+        status = "STALE" if is_stale else "OK"
+        avg_conf = (
+            _clip(0.45 + 0.35 * min(1.0, total_weight), 0.35, 0.85)
+            if active_items
+            else 0.50
+        )
+        top_summary = (
+            active_items[0]["summary_fa"]
+            if active_items
+            else "وضعیت خبری آرام — بدون شوک معنادار"
+        )
+        return {
+            "status": status,
+            "stale": bool(is_stale),
+            "freshness_sec": (as_of_ts - last_run_epoch) if last_run_epoch is not None else None,
+            "shock_band_multiplier": shock_mult,
+            "directional_bias": round(bias, 4),
+            "horizon_bps": horizon_bps,
+            "confidence": round(avg_conf, 3),
+            "active_headline_count": len(active_items),
+            "max_volatility_risk": round(max_vol_risk, 3),
+            "bazaar_closure_alert": bool(bazaar_alert),
+            "top_headlines_fa": [
+                {k: v for k, v in item.items() if k != "score"}
+                for item in active_items[:4]
+            ],
+            "summary_fa": top_summary,
+        }
+
+    global_pack = _aggregate_for_domain("GLOBAL")
+    iran_pack = _aggregate_for_domain("IRAN")
+    combined_mult = max(
+        float(global_pack["shock_band_multiplier"]),
+        float(iran_pack["shock_band_multiplier"]),
+    )
+    return {
+        "available": True,
+        "as_of_epoch": as_of_ts,
+        "last_run_epoch": last_run_epoch,
+        "global_macro_news_pod": global_pack,
+        "iran_news_pod": iran_pack,
+        "combined_shock_multiplier": combined_mult,
+    }
+
+
+def build_news_dashboard_summary(
+    db_path: Path | str = DEFAULT_NEWS_DB,
+    *,
+    as_of_epoch: int | None = None,
+) -> dict[str, Any]:
+    """Build rich dashboard & backtest study summary from `news_intel.sqlite3`."""
+
+    path = Path(db_path)
+    now_ts = int(as_of_epoch if as_of_epoch is not None else time.time())
+    if not path.exists():
+        return {"available": False, "db_path": str(path)}
+
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+    except sqlite3.Error:
+        return {"available": False, "db_path": str(path)}
+
+    try:
+        pod_snap = build_news_pod_snapshot(path, as_of_epoch=now_ts)
+        utc_date = datetime.fromtimestamp(now_ts, tz=timezone.utc).strftime("%Y-%m-%d")
+
+        counts = conn.execute(
+            """
+            SELECT
+                (SELECT COUNT(*) FROM news_raw_items) AS raw_total,
+                (SELECT COUNT(*) FROM news_raw_items WHERE filter_status = 'KEPT') AS raw_kept,
+                (SELECT COUNT(*) FROM news_clusters) AS cluster_total,
+                (SELECT COUNT(*) FROM news_analyses) AS analysis_total
+            """
+        ).fetchone()
+
+        budget_row = conn.execute(
+            """
+            SELECT COUNT(*) AS calls_today,
+                   COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                   COALESCE(SUM(candidates_tokens), 0) AS candidates_tokens,
+                   COALESCE(SUM(thoughts_tokens), 0) AS thoughts_tokens,
+                   SUM(CASE WHEN status = 'ERROR' THEN 1 ELSE 0 END) AS err_today
+            FROM news_api_usage WHERE utc_date = ?
+            """,
+            (utc_date,),
+        ).fetchone()
+
+        last_run = conn.execute(
+            "SELECT * FROM news_runs ORDER BY ts_epoch DESC LIMIT 1"
+        ).fetchone()
+        source_health: list[dict[str, Any]] = []
+        if last_run is not None:
+            try:
+                source_health = list(json.loads(str(last_run["source_health_json"])))
+            except json.JSONDecodeError:
+                source_health = []
+
+        recent_rows = conn.execute(
+            """
+            SELECT c.cluster_id, c.domain, c.canonical_title, c.published_epoch,
+                   c.mention_count, c.source_ids_json, c.is_bazaar_policy,
+                   a.relevance, a.category, a.horizon,
+                   a.xau_direction, a.iran_fx_direction, a.abshodeh_direction,
+                   a.impact_magnitude, a.volatility_risk, a.bazaar_status_note_fa,
+                   a.summary_fa
+            FROM news_clusters c
+            JOIN news_analyses a ON a.cluster_id = c.cluster_id
+            WHERE a.relevance != 'NOISE'
+            ORDER BY c.published_epoch DESC
+            LIMIT 16
+            """
+        ).fetchall()
+
+        recent_feed: list[dict[str, Any]] = []
+        cluster_ids = [int(r["cluster_id"]) for r in recent_rows]
+        impacts_by_cluster: dict[int, dict[str, dict[str, Any]]] = {}
+        if cluster_ids:
+            placeholders = ",".join("?" for _ in cluster_ids)
+            imp_rows = conn.execute(
+                f"""
+                SELECT cluster_id, symbol, horizon_label, actual_outcome, return_bps, ai_hit
+                FROM news_market_impacts
+                WHERE cluster_id IN ({placeholders})
+                  AND symbol IN ('XAUUSD', 'ABSHODEH_PAPER_TOMORROW')
+                """,
+                cluster_ids,
+            ).fetchall()
+            for ir in imp_rows:
+                cid = int(ir["cluster_id"])
+                sym = str(ir["symbol"])
+                hl = str(ir["horizon_label"])
+                impacts_by_cluster.setdefault(cid, {})[f"{sym}:{hl}"] = {
+                    "outcome": str(ir["actual_outcome"]),
+                    "return_bps": ir["return_bps"],
+                    "ai_hit": ir["ai_hit"],
+                }
+
+        for r in recent_rows:
+            cid = int(r["cluster_id"])
+            try:
+                srcs = json.loads(str(r["source_ids_json"]))
+            except json.JSONDecodeError:
+                srcs = []
+            primary_sym = (
+                "XAUUSD" if str(r["domain"]) == "GLOBAL" else "ABSHODEH_PAPER_TOMORROW"
+            )
+            imp_map = impacts_by_cluster.get(cid, {})
+            recent_feed.append(
+                {
+                    "cluster_id": cid,
+                    "domain": str(r["domain"]),
+                    "title": str(r["canonical_title"]),
+                    "summary_fa": str(r["summary_fa"]),
+                    "bazaar_status_note_fa": str(r["bazaar_status_note_fa"]),
+                    "published_utc": _utc_iso(int(r["published_epoch"])),
+                    "published_epoch": int(r["published_epoch"]),
+                    "age_min": round(max(0, now_ts - int(r["published_epoch"])) / 60.0, 1),
+                    "mentions": int(r["mention_count"]),
+                    "sources": srcs,
+                    "relevance": str(r["relevance"]),
+                    "category": str(r["category"]),
+                    "horizon": str(r["horizon"]),
+                    "xau_direction": str(r["xau_direction"]),
+                    "iran_fx_direction": str(r["iran_fx_direction"]),
+                    "abshodeh_direction": str(r["abshodeh_direction"]),
+                    "impact_magnitude": float(r["impact_magnitude"]),
+                    "volatility_risk": float(r["volatility_risk"]),
+                    "is_bazaar_policy": bool(r["is_bazaar_policy"]),
+                    "impact_30m": imp_map.get(f"{primary_sym}:30m"),
+                    "impact_60m": imp_map.get(f"{primary_sym}:60m"),
+                    "impact_4h": imp_map.get(f"{primary_sym}:4h"),
+                }
+            )
+
+        score_rows = conn.execute(
+            """
+            SELECT horizon_label, horizon_sec, symbol,
+                   COUNT(*) AS total_rows,
+                   SUM(CASE WHEN actual_outcome IN ('INCREASE', 'DECREASE', 'NO_EFFECT') THEN 1 ELSE 0 END) AS settled_rows,
+                   SUM(CASE WHEN actual_outcome = 'INCREASE' THEN 1 ELSE 0 END) AS increase_cnt,
+                   SUM(CASE WHEN actual_outcome = 'DECREASE' THEN 1 ELSE 0 END) AS decrease_cnt,
+                   SUM(CASE WHEN actual_outcome = 'NO_EFFECT' THEN 1 ELSE 0 END) AS no_effect_cnt,
+                   AVG(CASE WHEN return_bps IS NOT NULL THEN ABS(return_bps) END) AS avg_abs_bps,
+                   SUM(CASE WHEN ai_hit = 1 THEN 1 ELSE 0 END) AS ai_hits,
+                   SUM(CASE WHEN ai_hit IN (0, 1) THEN 1 ELSE 0 END) AS ai_graded
+            FROM news_market_impacts
+            GROUP BY horizon_label, horizon_sec, symbol
+            ORDER BY symbol ASC, horizon_sec ASC
+            """
+        ).fetchall()
+
+        scorecard: list[dict[str, Any]] = []
+        for sr in score_rows:
+            graded = int(sr["ai_graded"] or 0)
+            hits = int(sr["ai_hits"] or 0)
+            scorecard.append(
+                {
+                    "symbol": str(sr["symbol"]),
+                    "horizon_label": str(sr["horizon_label"]),
+                    "total": int(sr["total_rows"] or 0),
+                    "settled": int(sr["settled_rows"] or 0),
+                    "increase": int(sr["increase_cnt"] or 0),
+                    "decrease": int(sr["decrease_cnt"] or 0),
+                    "no_effect": int(sr["no_effect_cnt"] or 0),
+                    "avg_abs_bps": (
+                        round(float(sr["avg_abs_bps"]), 1)
+                        if sr["avg_abs_bps"] is not None
+                        else None
+                    ),
+                    "ai_hits": hits,
+                    "ai_graded": graded,
+                    "ai_hit_pct": round(100.0 * hits / graded, 1) if graded > 0 else None,
+                }
+            )
+    finally:
+        conn.close()
+
+    return {
+        "available": True,
+        "db_path": str(path),
+        "generated_utc": _utc_iso(now_ts),
+        "last_run_epoch": pod_snap.get("last_run_epoch"),
+        "last_run_utc": (
+            _utc_iso(int(pod_snap["last_run_epoch"]))
+            if pod_snap.get("last_run_epoch")
+            else None
+        ),
+        "counts": dict(counts) if counts is not None else {},
+        "budget": {
+            "utc_date": utc_date,
+            "daily_cap": DEFAULT_DAILY_CALL_CAP,
+            "calls_today": int(budget_row["calls_today"] or 0),
+            "errors_today": int(budget_row["err_today"] or 0),
+            "prompt_tokens": int(budget_row["prompt_tokens"] or 0),
+            "candidates_tokens": int(budget_row["candidates_tokens"] or 0),
+            "thoughts_tokens": int(budget_row["thoughts_tokens"] or 0),
+        },
+        "global_macro_news_pod": pod_snap["global_macro_news_pod"],
+        "iran_news_pod": pod_snap["iran_news_pod"],
+        "combined_shock_multiplier": pod_snap["combined_shock_multiplier"],
+        "source_health": source_health,
+        "recent_feed": recent_feed,
+        "scorecard": scorecard,
+    }
+
+
+def _atomic_write_json(path: Path | str, payload: Mapping[str, Any]) -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, target)
+
+
+def run_news_intel_cycle(
+    *,
+    db_path: Path | str = DEFAULT_NEWS_DB,
+    latest_json_path: Path | str = DEFAULT_NEWS_LATEST_JSON,
+    env_path: Path | str = DEFAULT_NEWS_ENV_PATH,
+    ohlcv_db_path: Path | str = DEFAULT_OHLCV_DB,
+    sidecar_path: Path | str = DEFAULT_MACRO_SIDECAR,
+    sources: Sequence[NewsSourceSpec] = NEWS_SOURCES,
+    scrape: bool = True,
+    analyze: bool = True,
+    settle: bool = True,
+    now_epoch: int | None = None,
+    daily_call_cap: int = DEFAULT_DAILY_CALL_CAP,
+    max_calls_per_cycle: int = DEFAULT_MAX_CALLS_PER_CYCLE,
+) -> dict[str, Any]:
+    """Execute one full continuous news intelligence cycle safely and atomically."""
+
+    t0 = time.monotonic()
+    now_ts = int(now_epoch if now_epoch is not None else time.time())
+    store = NewsIntelStore(db_path)
+
+    all_candidates: list[RawNewsCandidate] = []
+    source_health: list[dict[str, Any]] = []
+
+    if scrape:
+        for src in sources:
+            cands, err = fetch_source_candidates(src, now_epoch=now_ts)
+            source_health.append(
+                {
+                    "source_id": src.source_id,
+                    "title_fa": src.title_fa,
+                    "domain": src.domain,
+                    "status": "ERROR" if err else "OK",
+                    "fetched": len(cands),
+                    "error": err or "",
+                }
+            )
+            all_candidates.extend(cands)
+
+        cal_cands = extract_calendar_candidates(sidecar_path, now_epoch=now_ts)
+        source_health.append(
+            {
+                "source_id": CALENDAR_SOURCE.source_id,
+                "title_fa": CALENDAR_SOURCE.title_fa,
+                "domain": "BOTH",
+                "status": "OK" if Path(sidecar_path).exists() else "MISSING",
+                "fetched": len(cal_cands),
+                "error": "",
+            }
+        )
+        all_candidates.extend(cal_cands)
+
+    ingest_stats = store.ingest_candidates(all_candidates, now_epoch=now_ts)
+
+    ai_stats: dict[str, Any] = {"calls": 0, "analyzed": 0, "status": "SKIPPED"}
+    if analyze:
+        api_key = load_gemini_api_key(env_path)
+        ai_stats = analyze_pending_clusters_with_gemini(
+            store,
+            now_epoch=now_ts,
+            api_key=api_key,
+            daily_call_cap=daily_call_cap,
+            max_calls_per_cycle=max_calls_per_cycle,
+        )
+
+    settled_count = 0
+    if settle:
+        settled_count = settle_news_market_impacts(
+            store, ohlcv_db_path=ohlcv_db_path, now_epoch=now_ts
+        )
+
+    duration_ms = int((time.monotonic() - t0) * 1000)
+    ok_sources = sum(1 for sh in source_health if sh["status"] == "OK")
+    run_status = "OK" if (not scrape or ok_sources > 0) else "ALL_SOURCES_FAILED"
+
+    store.record_run(
+        now_epoch=now_ts,
+        status=run_status,
+        fetched_count=ingest_stats["received"],
+        kept_count=ingest_stats["kept_new"],
+        new_clusters=ingest_stats["new_clusters"],
+        analyzed_count=int(ai_stats.get("analyzed", 0)),
+        settled_count=settled_count,
+        source_health=source_health,
+        duration_ms=duration_ms,
+    )
+
+    summary = build_news_dashboard_summary(db_path, as_of_epoch=now_ts)
+    summary["last_cycle"] = {
+        "status": run_status,
+        "duration_ms": duration_ms,
+        "ingest": ingest_stats,
+        "gemini": ai_stats,
+        "settled_count": settled_count,
+    }
+    _atomic_write_json(latest_json_path, summary)
+    return summary

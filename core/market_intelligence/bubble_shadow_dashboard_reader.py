@@ -41,6 +41,8 @@ POD_PREDICTIVE_NAMES: tuple[str, ...] = (
     "cross_asset_leadlag_pod",
     "herat_pod",
     "structure_global_pod",
+    "global_macro_news_pod",
+    "iran_news_pod",
 )
 POD_SERIES_ORDER: tuple[str, ...] = (
     "pod_v2_meta",
@@ -54,6 +56,8 @@ POD_SERIES_ORDER: tuple[str, ...] = (
     "cross_asset_leadlag_pod",
     "herat_pod",
     "structure_global_pod",
+    "global_macro_news_pod",
+    "iran_news_pod",
 )
 POD_CONFLICT_LABELS_FA: dict[str, str] = {
     "ALIGNED_BULL": "هم‌سویی صعودی",

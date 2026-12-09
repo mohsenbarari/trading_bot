@@ -8901,7 +8901,9 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     "regime_time_pod",
     "cross_asset_leadlag_pod",
     "herat_pod",
-    "structure_global_pod"
+    "structure_global_pod",
+    "global_macro_news_pod",
+    "iran_news_pod"
   ];
   var POD_SERIES_META = {
     pod_v2_meta: { color: "#10b981", dash: [], width: 2.9, label: "متا-روتر نهایی V2" },
@@ -8914,7 +8916,9 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     regime_time_pod: { color: "#ec4899", dash: [3, 3], width: 1.8, label: "پاد رژیم و زمان" },
     cross_asset_leadlag_pod: { color: "#60a5fa", dash: [], width: 2.1, label: "پاد هم‌بستگی دارایی‌ها" },
     herat_pod: { color: "#84cc16", dash: [5, 3], width: 1.9, label: "پاد هرات + تکنیکال" },
-    structure_global_pod: { color: "#94a3b8", dash: [2, 4], width: 1.8, label: "پاد ساختار و اونس" }
+    structure_global_pod: { color: "#94a3b8", dash: [2, 4], width: 1.8, label: "پاد ساختار و اونس" },
+    global_macro_news_pod: { color: "#06b6d4", dash: [4, 2], width: 1.8, label: "پاد اخبار جهانی (فاز ۴)" },
+    iran_news_pod: { color: "#f97316", dash: [4, 2], width: 1.8, label: "پاد اخبار ایران (فاز ۴)" }
   };
   var POD_SPECIALIST_IDS = {
     pod_v2_meta: true,
@@ -8924,7 +8928,9 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     regime_time_pod: true,
     cross_asset_leadlag_pod: true,
     herat_pod: true,
-    structure_global_pod: true
+    structure_global_pod: true,
+    global_macro_news_pod: true,
+    iran_news_pod: true
   };
   var POD_PATH_IDS = {
     pod_v2_meta: true,

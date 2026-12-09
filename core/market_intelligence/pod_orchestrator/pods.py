@@ -21,6 +21,10 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 
 from core.market_intelligence.bubble_lab_calendar import TEHRAN_TZ
+from core.market_intelligence.news_intel import (
+    DEFAULT_NEWS_DB as _DEFAULT_NEWS_DB,
+    build_news_pod_snapshot,
+)
 from core.market_intelligence.bubble_ta_finetune_v2 import fit_lightgbm_l1
 from core.market_intelligence.herat_pattern_ta_v2 import (
     HERAT_SERIES,
@@ -1947,6 +1951,132 @@ def build_reserved_xau_cloud_news_pod(
     )
 
 
+def _run_news_domain_pod(
+    pod_name: str,
+    domain_key: str,
+    tick_epoch: int,
+    *,
+    news_db_path: Path | str = _DEFAULT_NEWS_DB,
+    origin_abshodeh_toman: float = 0.0,
+    regime: str = "CALM_RANGE",
+    snapshot: Mapping[str, Any] | None = None,
+) -> tuple[list[PodSignal], PodHealth]:
+    """Shared Phase-4 news specialist pod builder (zero price weight on Central)."""
+
+    started = time.perf_counter()
+    tick = int(tick_epoch)
+    snap = (
+        dict(snapshot)
+        if snapshot is not None
+        else build_news_pod_snapshot(news_db_path, as_of_epoch=tick)
+    )
+    pack = dict(snap.get(domain_key) or {})
+    avail = bool(snap.get("available"))
+    stale = bool(pack.get("stale", True))
+    status = "OK" if (avail and not stale) else ("STALE" if avail else "OFFLINE")
+    shock_mult = _clip(_safe_float(pack.get("shock_band_multiplier"), 1.0), 1.0, 1.35)
+    bias = _clip(_safe_float(pack.get("directional_bias"), 0.0), -1.0, 1.0)
+    conf = _clip(_safe_float(pack.get("confidence"), 0.45), 0.0, 1.0)
+    horizon_map = dict(pack.get("horizon_bps") or {})
+    freshness = pack.get("freshness_sec")
+    freshness_sec = int(freshness) if freshness is not None else 0
+    src_epoch = int(snap.get("last_run_epoch") or 0)
+    origin = _safe_float(origin_abshodeh_toman, 0.0)
+    base_half_band = {"30m": 22.0, "60m": 32.0, "240m": 48.0}
+    evidence = {
+        "phase": 4,
+        "role": "news_advisory_shadow",
+        "shock_band_multiplier": shock_mult,
+        "directional_bias": bias,
+        "active_headline_count": int(pack.get("active_headline_count") or 0),
+        "max_volatility_risk": _safe_float(pack.get("max_volatility_risk"), 0.0),
+        "bazaar_closure_alert": bool(pack.get("bazaar_closure_alert")),
+        "top_headlines_fa": list(pack.get("top_headlines_fa") or [])[:3],
+        "summary_fa": str(pack.get("summary_fa") or ""),
+    }
+    latency = _elapsed_ms(started)
+    signals = []
+    for horizon in POD_HORIZONS:
+        pred_bps = (
+            _clip(_safe_float(horizon_map.get(horizon), 0.0), -35.0, 35.0)
+            if status == "OK"
+            else 0.0
+        )
+        pred_toman = (
+            round(origin * math.exp(pred_bps / BPS), 2) if origin > 0.0 else 0.0
+        )
+        half_w = base_half_band.get(horizon, 32.0) * shock_mult
+        signals.append(
+            _signal(
+                tick,
+                pod_name,
+                horizon,
+                status=status,
+                pred_bps=pred_bps,
+                pred_toman=pred_toman,
+                p10_bps=pred_bps - half_w,
+                p90_bps=pred_bps + half_w,
+                regime=str(regime),
+                source_bar_epoch=src_epoch,
+                freshness_sec=freshness_sec,
+                latency_ms=latency,
+                evidence=evidence,
+                strength=_clip(abs(bias), 0.0, 1.0),
+                confidence=conf if status == "OK" else 0.0,
+            )
+        )
+    return signals, _health(
+        pod_name,
+        tick,
+        status,
+        freshness_sec=freshness_sec,
+        latency_ms=latency,
+        optional=True,
+    )
+
+
+def run_global_macro_news_pod(
+    tick_epoch: int,
+    *,
+    news_db_path: Path | str = _DEFAULT_NEWS_DB,
+    origin_abshodeh_toman: float = 0.0,
+    regime: str = "CALM_RANGE",
+    snapshot: Mapping[str, Any] | None = None,
+) -> tuple[list[PodSignal], PodHealth]:
+    """Run the Global Macro & XAU News Pod (advisory, zero price weight)."""
+
+    return _run_news_domain_pod(
+        "global_macro_news_pod",
+        "global_macro_news_pod",
+        tick_epoch,
+        news_db_path=news_db_path,
+        origin_abshodeh_toman=origin_abshodeh_toman,
+        regime=regime,
+        snapshot=snapshot,
+    )
+
+
+def run_iran_news_pod(
+    tick_epoch: int,
+    *,
+    news_db_path: Path | str = _DEFAULT_NEWS_DB,
+    origin_abshodeh_toman: float = 0.0,
+    regime: str = "CALM_RANGE",
+    snapshot: Mapping[str, Any] | None = None,
+) -> tuple[list[PodSignal], PodHealth]:
+    """Run the Iran FX Policy & Bazaar News Pod (advisory, zero price weight)."""
+
+    return _run_news_domain_pod(
+        "iran_news_pod",
+        "iran_news_pod",
+        tick_epoch,
+        news_db_path=news_db_path,
+        origin_abshodeh_toman=origin_abshodeh_toman,
+        regime=regime,
+        snapshot=snapshot,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Orchestration entry point
 # ---------------------------------------------------------------------------
@@ -1965,6 +2095,7 @@ def run_all_pods(
     offer_micro_bundle_path: Path | str | None = None,
     regime_time_bundle_path: Path | str | None = None,
     leadlag_bundle_path: Path | str | None = None,
+    news_db_path: Path | str | None = None,
 ) -> tuple[list[PodSignal], list[PodHealth]]:
     """Run the **8 V2 core pods** plus the reserved Phase-4 pod, never raising.
 
@@ -2055,6 +2186,44 @@ def run_all_pods(
         ),
     )
     _run("xau_cloud_news_pod", lambda: build_reserved_xau_cloud_news_pod(tick))
+    if news_db_path is not None:
+        origin_toman = next(
+            (
+                _safe_float(s.evidence.get("origin_abshodeh_toman"), 0.0)
+                for s in signals
+                if _safe_float(s.evidence.get("origin_abshodeh_toman"), 0.0) > 0.0
+            ),
+            0.0,
+        )
+        regime_label = next(
+            (
+                str(s.regime)
+                for s in regime_signals
+                if str(s.status) == "OK" and str(s.regime)
+            ),
+            "CALM_RANGE",
+        )
+        shared_snap = build_news_pod_snapshot(news_db_path, as_of_epoch=tick)
+        _run(
+            "global_macro_news_pod",
+            lambda: run_global_macro_news_pod(
+                tick,
+                news_db_path=news_db_path,
+                origin_abshodeh_toman=origin_toman,
+                regime=regime_label,
+                snapshot=shared_snap,
+            ),
+        )
+        _run(
+            "iran_news_pod",
+            lambda: run_iran_news_pod(
+                tick,
+                news_db_path=news_db_path,
+                origin_abshodeh_toman=origin_toman,
+                regime=regime_label,
+                snapshot=shared_snap,
+            ),
+        )
     return signals, health
 
 

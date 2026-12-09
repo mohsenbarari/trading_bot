@@ -1348,6 +1348,141 @@ class Replay10dV2Tests(unittest.TestCase):
             self.assertIn("وزن‌های آموخته‌شده", md_path.read_text(encoding="utf-8"))
             self.assertGreater(report["herat_lookup"]["OK"], 0)
 
+    def test_dual_news_pods_shock_gate_zero_weight_and_sanitized_summary(self) -> None:
+        from core.market_intelligence.news_intel import NewsIntelStore, RawNewsCandidate
+        from core.market_intelligence.pod_orchestrator.pods import (
+            run_global_macro_news_pod,
+            run_iran_news_pod,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            news_db = Path(tmp) / "news_intel.sqlite3"
+            store = NewsIntelStore(news_db)
+            c1 = RawNewsCandidate(
+                source_id="tg_tahliil_farzad",
+                external_id="tahliil_farzad/777",
+                domain="IRAN",
+                source_type="telegram_desk",
+                tier=1,
+                reliability=0.84,
+                language="fa",
+                url="https://t.me/tahliil_farzad/777",
+                title="تعطیلی بازار طلای تهران اعلام شد",
+                body="اتحادیه طلا بازار تهران را در تاریخ 1405/09/19 تعطیل اعلام کرد.",
+                published_epoch=TICK - 120,
+            )
+            c2 = RawNewsCandidate(
+                source_id="rss_fed",
+                external_id="fed-777",
+                domain="GLOBAL",
+                source_type="rss",
+                tier=1,
+                reliability=0.99,
+                language="en",
+                url="https://fed.gov/777",
+                title="FOMC cuts rates by 50 bps surprising gold markets",
+                body="Fed lowered target range and XAUUSD spiked above 2750 dollars.",
+                published_epoch=TICK - 90,
+            )
+            store.ingest_candidates([c1, c2], now_epoch=TICK - 30)
+            pending = store.fetch_pending_clusters(now_epoch=TICK)
+            analyses = []
+            for cl in pending:
+                if cl["domain"] == "IRAN":
+                    analyses.append(
+                        {
+                            "cluster_id": cl["cluster_id"],
+                            "relevance": "HIGH",
+                            "category": "IRAN_GOLD_BAZAAR",
+                            "horizon": "INTRADAY",
+                            "xau_direction": "NEUTRAL",
+                            "iran_fx_direction": "NEUTRAL",
+                            "abshodeh_direction": "BULLISH",
+                            "impact_magnitude": 0.90,
+                            "volatility_risk": 0.92,
+                            "confidence": 0.85,
+                            "bazaar_status_note_fa": "تعطیلی بازار طلای تهران",
+                            "summary_fa": "تعطیلی بازار در سطح 48,500,000 باعث جهش 250 هزار تومانی ریسک شد.",
+                        }
+                    )
+                else:
+                    analyses.append(
+                        {
+                            "cluster_id": cl["cluster_id"],
+                            "relevance": "HIGH",
+                            "category": "FED_MACRO",
+                            "horizon": "IMMEDIATE",
+                            "xau_direction": "BULLISH",
+                            "iran_fx_direction": "NEUTRAL",
+                            "abshodeh_direction": "BULLISH",
+                            "impact_magnitude": 0.85,
+                            "volatility_risk": 0.80,
+                            "confidence": 0.88,
+                            "bazaar_status_note_fa": "عادی",
+                            "summary_fa": "کاهش 50 واحدی نرخ بهره باعث رشد انس به 2,750 دلار شد.",
+                        }
+                    )
+            store.save_analyses(analyses, now_epoch=TICK - 10)
+            store.record_run(
+                now_epoch=TICK - 10,
+                status="OK",
+                fetched_count=2,
+                kept_count=2,
+                new_clusters=2,
+                analyzed_count=2,
+                settled_count=0,
+                source_health=[],
+                duration_ms=25,
+            )
+
+            g_sigs, g_health = run_global_macro_news_pod(
+                TICK, news_db_path=news_db, origin_abshodeh_toman=50_000_000.0
+            )
+            i_sigs, i_health = run_iran_news_pod(
+                TICK, news_db_path=news_db, origin_abshodeh_toman=50_000_000.0
+            )
+            self.assertEqual(g_health.status, "OK")
+            self.assertEqual(i_health.status, "OK")
+            self.assertTrue(g_health.optional)
+            self.assertTrue(i_health.optional)
+            for s in g_sigs + i_sigs:
+                self.assertGreaterEqual(s.pred_bps, -35.0)
+                self.assertLessEqual(s.pred_bps, 35.0)
+
+            base_signals = _meta_signals()
+            base_health = [_healthy(pod) for pod in pc.CORE_POD_NAMES]
+            baseline = synthesize_central_layer1(
+                TICK, base_signals, base_health, market_ctx=_market_ctx()
+            )
+            with_news = synthesize_central_layer1(
+                TICK,
+                base_signals + g_sigs + i_sigs,
+                base_health + [g_health, i_health],
+                market_ctx=_market_ctx(),
+            )
+            # Zero direct price weight: point estimates stay identical, Shock-Gate widens P10..P90!
+            for b_pack, n_pack in zip(baseline["packs"], with_news["packs"]):
+                self.assertAlmostEqual(
+                    b_pack.anchor_price_toman, n_pack.anchor_price_toman, places=4
+                )
+                self.assertAlmostEqual(
+                    b_pack.bubble_only_price_toman, n_pack.bubble_only_price_toman, places=4
+                )
+                self.assertAlmostEqual(
+                    b_pack.dollar_implied_price_toman, n_pack.dollar_implied_price_toman, places=4
+                )
+                b_main = b_pack.scenario(pc.SCENARIO_IDS[0])
+                n_main = n_pack.scenario(pc.SCENARIO_IDS[0])
+                self.assertGreater(
+                    n_main.p90_price_toman - n_main.p10_price_toman,
+                    b_main.p90_price_toman - b_main.p10_price_toman,
+                )
+
+            news_ctx = with_news["ai_prompt_payload"]["news_context"]
+            for pod in ("global_macro_news_pod", "iran_news_pod"):
+                summary_txt = news_ctx[pod]["summary"]
+                self.assertNotRegex(summary_txt, r"[\d۰-۹٠-٩]")
+
 
 if __name__ == "__main__":
     unittest.main()

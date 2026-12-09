@@ -1070,7 +1070,8 @@ def apply_central_meta_v2(
             _safe_float(
                 (band.get("by_regime") or {}).get(regime_code) or band.get("global_q80"),
                 horizon_floor,
-            ),
+            )
+            * _clip(_safe_float(ctx.get("news_shock_multiplier"), 1.0), 1.0, 1.35),
             horizon_floor,
             META_CONFORMAL_MAX_BPS,
         )

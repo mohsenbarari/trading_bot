@@ -43,6 +43,8 @@ DEFAULT_LEADLAG_BUNDLE = DEFAULT_POD_OUTPUT_DIR / "cross_asset_leadlag_v2_bundle
 DEFAULT_CENTRAL_META_BUNDLE = DEFAULT_POD_OUTPUT_DIR / "central_meta_v2_bundle.pkl"
 DEFAULT_SIGNAL_BUS_DB = DEFAULT_POD_OUTPUT_DIR / "signal_bus.sqlite3"
 DEFAULT_SCENARIO_LEDGER_DB = DEFAULT_POD_OUTPUT_DIR / "scenario_ledger.sqlite3"
+DEFAULT_NEWS_DB = DEFAULT_POD_OUTPUT_DIR / "news_intel.sqlite3"
+DEFAULT_NEWS_LATEST_JSON = DEFAULT_POD_OUTPUT_DIR / "news_intel_latest.json"
 
 POD_HORIZONS: tuple[str, ...] = ("30m", "60m", "240m")
 HORIZON_MINUTES: dict[str, int] = {"30m": 30, "60m": 60, "240m": 240}
@@ -59,6 +61,10 @@ CORE_POD_NAMES: tuple[str, ...] = (
     "price_anchor_pod",
 )
 RESERVED_POD_NAMES: tuple[str, ...] = ("xau_cloud_news_pod",)
+PHASE4_NEWS_POD_NAMES: tuple[str, ...] = (
+    "global_macro_news_pod",
+    "iran_news_pod",
+)
 
 MARKET_REGIMES: tuple[str, ...] = (
     "TREND_UP_HIGH_VOL",
@@ -134,6 +140,16 @@ _POD_LABELS_FA: dict[str, str] = {
 _POD_ROLES_FA: dict[str, str] = {
     name: meta["role_fa"] for name, meta in POD_METADATA_FA.items()
 }
+PHASE4_NEWS_METADATA_FA: dict[str, dict[str, str]] = {
+    "global_macro_news_pod": {
+        "label_fa": "پاد اخبار جهانی و اونس (فاز ۴)",
+        "role_fa": "رصد لحظه‌ای فدرال رزرو، داده‌های ماکرو و تنش‌های جهانی با Gemini 4 Hydrogen (بدون وزن روی قیمت مرکزی)",
+    },
+    "iran_news_pod": {
+        "label_fa": "پاد اخبار و بازار طلای ایران (فاز ۴)",
+        "role_fa": "رصد کانال‌های تهران/هرات، بانک مرکزی، سیاست ارزی و تعطیلی بازار طلا با Gemini 4 Hydrogen (بدون وزن روی قیمت مرکزی)",
+    },
+}
 
 DIVERGENCE_DEADBAND_BPS = 1.8
 ALIGNED_SUM_BPS = 3.0
@@ -144,13 +160,23 @@ MAX_FUTURE_SKEW_SECONDS = 600
 def pod_label_fa(pod_name: str) -> str:
     """Persian label for a pod, with a safe fallback for unknown pods."""
 
-    return _POD_LABELS_FA.get(str(pod_name), str(pod_name))
+    key = str(pod_name)
+    if key in _POD_LABELS_FA:
+        return _POD_LABELS_FA[key]
+    if key in PHASE4_NEWS_METADATA_FA:
+        return PHASE4_NEWS_METADATA_FA[key]["label_fa"]
+    return key
 
 
 def pod_role_fa(pod_name: str) -> str:
     """Persian role description for a pod, with a safe fallback."""
 
-    return _POD_ROLES_FA.get(str(pod_name), "")
+    key = str(pod_name)
+    if key in _POD_ROLES_FA:
+        return _POD_ROLES_FA[key]
+    if key in PHASE4_NEWS_METADATA_FA:
+        return PHASE4_NEWS_METADATA_FA[key]["role_fa"]
+    return ""
 
 
 def utc_now_iso() -> str:
