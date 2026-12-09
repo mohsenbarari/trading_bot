@@ -24,6 +24,16 @@ function responseOf(data: unknown, ok = true, status = ok ? 200 : 400) {
   }
 }
 
+/**
+ * Vue Test Utils replaces `<Transition>` with a `<transition-stub>` wrapper, so
+ * the teleported overlay host is the stub's parent. Production renders the
+ * backdrop directly inside `document.body`.
+ */
+function teleportHost(element: Element | null | undefined): HTMLElement | null {
+  const parent = element?.parentElement ?? null
+  return parent?.tagName === 'TRANSITION-STUB' ? parent.parentElement : parent
+}
+
 async function mountCommodityManager() {
   const CommodityManager = (await import('./CommodityManager.vue')).default
   const wrapper = mount(CommodityManager, {
@@ -329,7 +339,7 @@ describe('CommodityManager.vue', () => {
     await flushPromises()
     await wrapper.find('.commodity-action.danger-soft').trigger('click')
     await flushPromises()
-    expect(bodyConfirmDialog().closest('.ui-dialog-backdrop')?.parentElement).toBe(document.body)
+    expect(teleportHost(bodyConfirmDialog().closest('.ui-dialog-backdrop'))).toBe(document.body)
     await confirmBodyDialog()
 
     expect(wrapper.findAll('.list-item-btn').map((item) => item.text()).join(' ')).not.toContain('بهار')
@@ -584,7 +594,7 @@ describe('CommodityManager.vue', () => {
 
     await wrapper.find('.commodity-action.danger-soft').trigger('click')
     await flushPromises()
-    expect(bodyConfirmDialog().closest('.ui-dialog-backdrop')?.parentElement).toBe(document.body)
+    expect(teleportHost(bodyConfirmDialog().closest('.ui-dialog-backdrop'))).toBe(document.body)
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
     await flushPromises()
     expect(document.body.querySelector('.ui-confirm-dialog')).toBeNull()

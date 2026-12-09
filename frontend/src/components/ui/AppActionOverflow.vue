@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 import { MoreHorizontal } from 'lucide-vue-next'
 import AppIconButton from './AppIconButton.vue'
+import { vRipple } from '../../directives/ripple'
 
 export type AppActionOverflowItem = {
   id: string
@@ -30,6 +31,49 @@ const panelRef = ref<HTMLElement | null>(null)
 const triggerRef = ref<{ $el?: HTMLElement } | null>(null)
 const activeIndex = ref(0)
 const menuId = useId()
+
+/* ── Smart viewport collision placement ─────────────────────────────── */
+const VIEWPORT_GUTTER_PX = 8
+
+const placeAbove = ref(false)
+const shiftX = ref(0)
+
+const panelStyle = computed(() => ({
+  '--ui-overflow-shift-x': `${shiftX.value}px`,
+}))
+
+function resetPlacement() {
+  placeAbove.value = false
+  shiftX.value = 0
+}
+
+function positionPanel() {
+  const panel = panelRef.value
+  const trigger = triggerElement()
+  if (!panel || !trigger || typeof window === 'undefined') return
+
+  const viewportHeight = window.innerHeight || 0
+  const viewportWidth = window.innerWidth || 0
+  if (!viewportHeight || !viewportWidth) return
+
+  const panelRect = panel.getBoundingClientRect()
+  const triggerRect = trigger.getBoundingClientRect()
+
+  // Flip upward when the menu would not fit below the trigger.
+  const spaceBelow = viewportHeight - triggerRect.bottom
+  const spaceAbove = triggerRect.top
+  const required = panelRect.height + VIEWPORT_GUTTER_PX
+  placeAbove.value = panelRect.height > 0 && spaceBelow < required && spaceAbove > spaceBelow
+
+  // Clamp the horizontal alignment inside the viewport (RTL-aware offsets).
+  if (panelRect.width > 0) {
+    const overflowRight = panelRect.right - (viewportWidth - VIEWPORT_GUTTER_PX)
+    const overflowLeft = VIEWPORT_GUTTER_PX - panelRect.left
+    if (overflowRight > 0) shiftX.value = -Math.round(overflowRight)
+    else if (overflowLeft > 0) shiftX.value = Math.round(overflowLeft)
+    else shiftX.value = 0
+  }
+}
 
 function triggerElement() {
   const el = triggerRef.value?.$el
@@ -68,7 +112,10 @@ function openMenu(focus: 'first' | 'last' = 'first') {
   const target = focus === 'last'
     ? (enabled[enabled.length - 1] ?? 0)
     : (enabled[0] ?? 0)
-  void nextTick(() => focusItem(target))
+  void nextTick(() => {
+    positionPanel()
+    focusItem(target)
+  })
 }
 
 function toggle() {
@@ -160,6 +207,16 @@ watch(
   },
 )
 
+watch(open, (isOpen) => {
+  if (typeof window === 'undefined') return
+  if (isOpen) {
+    window.addEventListener('resize', positionPanel)
+    return
+  }
+  window.removeEventListener('resize', positionPanel)
+  resetPlacement()
+})
+
 onMounted(() => {
   document.addEventListener('pointerdown', onDocumentPointerDown)
   document.addEventListener('keydown', onDocumentKeydown)
@@ -168,6 +225,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   document.removeEventListener('pointerdown', onDocumentPointerDown)
   document.removeEventListener('keydown', onDocumentKeydown)
+  if (typeof window !== 'undefined') window.removeEventListener('resize', positionPanel)
 })
 </script>
 
@@ -187,28 +245,33 @@ onBeforeUnmount(() => {
       >
         <MoreHorizontal :size="20" aria-hidden="true" />
       </AppIconButton>
-      <div
-        v-if="open"
-        :id="menuId"
-        ref="panelRef"
-        class="ui-action-overflow__panel"
-        role="menu"
-        :aria-label="moreLabel"
-      >
-        <button
-          v-for="(action, index) in actions"
-          :key="action.id"
-          type="button"
-          class="ui-action-overflow__item"
-          :class="{ 'ui-action-overflow__item--danger': action.tone === 'danger' }"
-          role="menuitem"
-          :tabindex="index === activeIndex ? 0 : -1"
-          :disabled="action.disabled"
-          @click="selectAction(action)"
+      <Transition name="m3-menu">
+        <div
+          v-if="open"
+          :id="menuId"
+          ref="panelRef"
+          class="ui-action-overflow__panel"
+          :class="{ 'ui-action-overflow__panel--above': placeAbove }"
+          :style="panelStyle"
+          role="menu"
+          :aria-label="moreLabel"
         >
-          {{ action.label }}
-        </button>
-      </div>
+          <button
+            v-for="(action, index) in actions"
+            :key="action.id"
+            v-ripple
+            type="button"
+            class="ui-action-overflow__item"
+            :class="{ 'ui-action-overflow__item--danger': action.tone === 'danger' }"
+            role="menuitem"
+            :tabindex="index === activeIndex ? 0 : -1"
+            :disabled="action.disabled"
+            @click="selectAction(action)"
+          >
+            {{ action.label }}
+          </button>
+        </div>
+      </Transition>
     </div>
   </div>
 </template>

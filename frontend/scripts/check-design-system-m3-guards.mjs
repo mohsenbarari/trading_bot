@@ -24,6 +24,7 @@ const sources = {
     typography: readIfPresent(M3_STYLE_PATHS.typography),
     motion: readIfPresent(M3_STYLE_PATHS.motion),
     surfaces: readIfPresent(M3_STYLE_PATHS.surfaces),
+    overlays: readIfPresent(M3_STYLE_PATHS.overlays),
   },
   indexHtml: readIfPresent('index.html'),
   mainCss: readIfPresent('src/assets/main.css'),
@@ -51,7 +52,8 @@ try {
     `PASS Material Design 3 foundation (${summary.colorRoles} colour roles light+dark, `
       + `${summary.extTokens} domain tokens, ${summary.typescaleTokens} typescale tokens, `
       + `${summary.motionTokens} motion tokens, ${summary.transitionClasses} transition classes, `
-      + `${summary.surfaceClasses} surface helpers, ${summary.dsCompatTokens} compatibility tokens, `
+      + `${summary.surfaceClasses} surface helpers, ${summary.overlaySelectors} overlay primitives, `
+      + `${summary.dsCompatTokens} compatibility tokens, `
       + `${summary.routes} routes)`,
   )
 } catch (error) {

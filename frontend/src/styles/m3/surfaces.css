@@ -94,3 +94,48 @@
     transition: none;
   }
 }
+
+/* ── Pointer state ripple (`v-ripple`) ───────────────────────────────── */
+/*
+ * The directive paints `<span class="ripple-effect">` inside any
+ * `.ripple-container`. Colour comes from `currentColor` so the ripple always
+ * matches the foreground of the host control (or an explicit binding colour),
+ * and opacity comes from the M3 pressed state-layer token.
+ */
+.ripple-container {
+  position: relative;
+  overflow: hidden;
+}
+
+.ripple-effect {
+  position: absolute;
+  border-radius: 50%;
+  background-color: currentColor;
+  opacity: 0;
+  transform: scale(0);
+  pointer-events: none;
+  will-change: transform, opacity;
+  transition:
+    transform var(--md-sys-motion-duration-medium2) var(--md-sys-motion-easing-emphasized-decelerate),
+    opacity var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-standard);
+}
+
+.ripple-effect.is-pressed {
+  opacity: var(--md-sys-state-pressed-opacity, 0.12);
+  transform: scale(1);
+}
+
+.ripple-effect.is-releasing {
+  opacity: 0;
+  transform: scale(1);
+  transition: opacity var(--md-sys-motion-duration-short4)
+    var(--md-sys-motion-easing-standard);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ripple-effect,
+  .ripple-effect.is-pressed,
+  .ripple-effect.is-releasing {
+    transition: none;
+  }
+}

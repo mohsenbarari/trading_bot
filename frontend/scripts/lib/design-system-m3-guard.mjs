@@ -15,6 +15,7 @@ export const M3_STYLE_PATHS = Object.freeze({
   typography: 'src/styles/m3/typography.css',
   motion: 'src/styles/m3/motion.css',
   surfaces: 'src/styles/m3/surfaces.css',
+  overlays: 'src/styles/m3/overlays.css',
 })
 
 export const M3_REQUIRED_COLOR_ROLES = Object.freeze([
@@ -245,6 +246,36 @@ export const M3_REQUIRED_MAIN_CSS_IMPORTS = Object.freeze([
   '@import "../styles/m3/typography.css";',
   '@import "../styles/m3/motion.css";',
   '@import "../styles/m3/surfaces.css";',
+  '@import "../styles/m3/overlays.css";',
+])
+
+/**
+ * Overlay primitives that must keep a single M3 contract: translucent scrim,
+ * tonal containers, level-3 elevation, the shared z-index scale and 48px hit
+ * targets with `env(safe-area-inset-bottom)` padding.
+ */
+export const M3_REQUIRED_OVERLAY_SELECTORS = Object.freeze([
+  '.ui-sheet-backdrop',
+  '.ui-bottom-sheet',
+  '.ui-bottom-sheet__handle',
+  '.ui-bottom-sheet__header',
+  '.ui-bottom-sheet__body',
+  '.ui-bottom-sheet__actions',
+  '.ui-dialog-backdrop',
+  '.ui-confirm-dialog',
+  '.ui-responsive-dialog',
+  '.ui-action-overflow__menu',
+])
+
+export const M3_REQUIRED_OVERLAY_TOKENS = Object.freeze([
+  'var(--md-sys-color-scrim)',
+  'var(--md-sys-color-surface-container-high)',
+  'var(--md-sys-shape-corner-extra-large)',
+  'var(--md-sys-elevation-level3)',
+  'var(--md-sys-z-sheet)',
+  'var(--md-sys-z-dialog)',
+  'var(--md-sys-z-menu)',
+  'env(safe-area-inset-bottom',
 ])
 
 export const M3_EXPECTED_LIGHT_PRIMARY = '#8c5a00'
@@ -563,6 +594,66 @@ function checkMotionStylesheet(source) {
   }
 
   return findings
+}
+
+function checkOverlaysStylesheet(source) {
+  const file = M3_STYLE_PATHS.overlays
+  const findings = []
+  const root = parseCss(file, source)
+  const selectors = []
+  root.walkRules((rule) => {
+    for (const selector of rule.selectors ?? []) selectors.push(normalizeSelector(selector))
+  })
+
+  for (const required of M3_REQUIRED_OVERLAY_SELECTORS) {
+    if (selectors.includes(required)) continue
+    findings.push(
+      violation('missing-m3-overlay-selector', file, `${required} is not defined`),
+    )
+  }
+
+  for (const token of M3_REQUIRED_OVERLAY_TOKENS) {
+    if (source.includes(token)) continue
+    findings.push(
+      violation('missing-m3-overlay-token', file, `overlays must use ${token}`),
+    )
+  }
+
+  if (!/min-height:\s*48px/.test(source)) {
+    findings.push(
+      violation(
+        'missing-m3-overlay-hit-target',
+        file,
+        'overlay close/action targets must keep a 48px minimum hit area',
+      ),
+    )
+  }
+
+  // The scrim must stay translucent: an opaque grey/black literal on a
+  // backdrop is exactly the V2 defect this stylesheet replaces.
+  root.walkRules((rule) => {
+    const ruleSelectors = rule.selectors ?? []
+    const isBackdrop = ruleSelectors.some((selector) =>
+      normalizeSelector(selector).endsWith('-backdrop'),
+    )
+    if (!isBackdrop) return
+    rule.walkDecls('background', (declaration) => {
+      if (declaration.value.includes('var(--md-sys-color-scrim)')) return
+      findings.push(
+        violation(
+          'm3-overlay-opaque-scrim',
+          file,
+          `${ruleSelectorLabel(ruleSelectors)} background must be var(--md-sys-color-scrim)`,
+        ),
+      )
+    })
+  })
+
+  return findings
+}
+
+function ruleSelectorLabel(selectors) {
+  return selectors.map((selector) => normalizeSelector(selector)).join(', ') || '(rule)'
 }
 
 function checkSurfacesStylesheet(source) {
@@ -923,6 +1014,9 @@ export function collectM3GuardFindings(sources) {
   if (typeof styles.surfaces === 'string') {
     findings.push(...checkSurfacesStylesheet(styles.surfaces))
   }
+  if (typeof styles.overlays === 'string') {
+    findings.push(...checkOverlaysStylesheet(styles.overlays))
+  }
 
   if (typeof sources?.indexHtml === 'string') {
     findings.push(...checkIndexHtml(sources.indexHtml))
@@ -976,6 +1070,7 @@ export function assertDesignSystemM3Contract(sources) {
     motionTokens: M3_REQUIRED_MOTION_TOKENS.length,
     transitionClasses: M3_REQUIRED_TRANSITION_CLASSES.length,
     surfaceClasses: M3_REQUIRED_SURFACE_CLASSES.length,
+    overlaySelectors: M3_REQUIRED_OVERLAY_SELECTORS.length,
     dsCompatTokens: M3_REQUIRED_DS_COMPAT_TOKENS.length,
     routes: M3_EXPECTED_ROUTE_COUNT,
   })

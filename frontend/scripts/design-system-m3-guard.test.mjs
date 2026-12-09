@@ -29,6 +29,7 @@ function currentSources() {
       typography: read(M3_STYLE_PATHS.typography),
       motion: read(M3_STYLE_PATHS.motion),
       surfaces: read(M3_STYLE_PATHS.surfaces),
+      overlays: read(M3_STYLE_PATHS.overlays),
     },
     indexHtml: read('index.html'),
     mainCss: read('src/assets/main.css'),
@@ -67,6 +68,7 @@ describe('unified Material Design 3 guard', () => {
       motionTokens: 16,
       transitionClasses: 13,
       surfaceClasses: 7,
+      overlaySelectors: 10,
       dsCompatTokens: 33,
       routes: M3_EXPECTED_ROUTE_COUNT,
     })
@@ -148,6 +150,40 @@ describe('unified Material Design 3 guard', () => {
     )
   })
 
+  it('keeps the overlay primitives on the translucent M3 scrim contract', () => {
+    expectMutationToFail(
+      sources,
+      (next) => {
+        next.styles.overlays = next.styles.overlays.replace(
+          'background: var(--md-sys-color-scrim);',
+          'background: rgba(15, 23, 42, 0.42);',
+        )
+      },
+      'm3-overlay-opaque-scrim',
+    )
+    expectMutationToFail(
+      sources,
+      (next) => {
+        next.styles.overlays = next.styles.overlays.replace('.ui-bottom-sheet__handle {', '.ui-bottom-sheet__grip {')
+      },
+      'missing-m3-overlay-selector',
+    )
+    expectMutationToFail(
+      sources,
+      (next) => {
+        next.styles.overlays = next.styles.overlays.replaceAll('min-height: 48px;', 'min-height: 32px;')
+      },
+      'missing-m3-overlay-hit-target',
+    )
+    expectMutationToFail(
+      sources,
+      (next) => {
+        next.styles.overlays = next.styles.overlays.replace('var(--md-sys-z-sheet)', '100')
+      },
+      'missing-m3-overlay-token',
+    )
+  })
+
   it('keeps index.html zoomable, colour-scheme aware and boot-recoverable', () => {
     expectMutationToFail(
       sources,
@@ -190,7 +226,7 @@ describe('unified Material Design 3 guard', () => {
     )
   })
 
-  it('keeps the Tailwind v4 @theme and the four M3 imports in main.css', () => {
+  it('keeps the Tailwind v4 @theme and the five M3 imports in main.css', () => {
     expectMutationToFail(
       sources,
       (next) => {

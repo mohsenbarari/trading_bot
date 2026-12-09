@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, ref, toRef } from 'vue'
+import { computed, onBeforeUnmount, ref, toRef, watch } from 'vue'
 import AppButton from './AppButton.vue'
 import { useOverlayA11y } from './useOverlayA11y'
+import { setThemeScrimCount } from '../../composables/useThemeColor'
 
 const props = withDefaults(defineProps<{
   open: boolean
@@ -40,49 +41,77 @@ const { titleId, descriptionId, ariaDescriptionId } = useOverlayA11y({
     if (!props.busy) emit('cancel')
   },
 })
+
+/* Scrim bookkeeping stays balanced even if the dialog unmounts while open. */
+let scrimCounted = false
+
+function syncScrim(active: boolean) {
+  if (active === scrimCounted) return
+  scrimCounted = active
+  setThemeScrimCount(active ? 1 : -1)
+}
+
+watch(() => props.open, (open) => syncScrim(Boolean(open)), { immediate: true })
+
+onBeforeUnmount(() => syncScrim(false))
+
+function handleBackdropClick() {
+  if (!props.busy) emit('cancel')
+}
 </script>
 
 <template>
   <Teleport to="body" defer>
-    <div v-if="open" class="ui-dialog-backdrop" :class="backdropClass">
-      <section
-        ref="containerRef"
-        class="ui-confirm-dialog"
-        :class="`ui-confirm-dialog--${tone}`"
-        role="dialog"
-        aria-modal="true"
-        :aria-labelledby="titleId"
-        :aria-describedby="ariaDescriptionId"
-        tabindex="-1"
+    <Transition name="m3-sheet-scrim">
+      <div
+        v-if="open"
+        class="ui-dialog-backdrop"
+        :class="backdropClass"
+        data-ui-system="v2-portal"
+        @click.self="handleBackdropClick"
       >
-        <header class="ui-confirm-dialog__header">
-          <p class="ui-confirm-dialog__eyebrow">{{ toneLabel }}</p>
-          <h2 :id="titleId">{{ title }}</h2>
-          <p v-if="message" :id="descriptionId">{{ message }}</p>
-          <p
-            v-if="error"
-            :id="message ? undefined : descriptionId"
-            class="ui-form-field__error"
-            role="alert"
+        <Transition name="m3-dialog">
+          <section
+            v-if="open"
+            ref="containerRef"
+            class="ui-confirm-dialog"
+            :class="`ui-confirm-dialog--${tone}`"
+            role="dialog"
+            aria-modal="true"
+            :aria-labelledby="titleId"
+            :aria-describedby="ariaDescriptionId"
+            tabindex="-1"
           >
-            {{ error }}
-          </p>
-        </header>
-        <footer class="ui-confirm-dialog__actions">
-          <AppButton variant="secondary" :disabled="busy" @click="$emit('cancel')">
-            {{ cancelLabel }}
-          </AppButton>
-          <AppButton
-            :variant="tone === 'danger' ? 'danger' : 'primary'"
-            :loading="busy"
-            :disabled="confirmDisabled"
-            :aria-busy="busy ? 'true' : undefined"
-            @click="$emit('confirm')"
-          >
-            {{ confirmLabel }}
-          </AppButton>
-        </footer>
-      </section>
-    </div>
+            <header class="ui-confirm-dialog__header">
+              <p class="ui-confirm-dialog__eyebrow">{{ toneLabel }}</p>
+              <h2 :id="titleId">{{ title }}</h2>
+              <p v-if="message" :id="descriptionId">{{ message }}</p>
+              <p
+                v-if="error"
+                :id="message ? undefined : descriptionId"
+                class="ui-form-field__error"
+                role="alert"
+              >
+                {{ error }}
+              </p>
+            </header>
+            <footer class="ui-confirm-dialog__actions">
+              <AppButton variant="secondary" :disabled="busy" @click="$emit('cancel')">
+                {{ cancelLabel }}
+              </AppButton>
+              <AppButton
+                :variant="tone === 'danger' ? 'danger' : 'primary'"
+                :loading="busy"
+                :disabled="confirmDisabled"
+                :aria-busy="busy ? 'true' : undefined"
+                @click="$emit('confirm')"
+              >
+                {{ confirmLabel }}
+              </AppButton>
+            </footer>
+          </section>
+        </Transition>
+      </div>
+    </Transition>
   </Teleport>
 </template>
