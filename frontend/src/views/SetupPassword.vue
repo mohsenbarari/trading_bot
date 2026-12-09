@@ -154,6 +154,8 @@ async function submitPassword() {
               :invalid="invalid"
               :aria-describedby="describedby"
               :type="showPassword ? 'text' : 'password'"
+              inputmode="text"
+              enterkeyhint="next"
               dir="ltr"
               placeholder="••••••••"
               autocomplete="new-password"
@@ -198,6 +200,8 @@ async function submitPassword() {
               :invalid="invalid"
               :aria-describedby="describedby"
               :type="showConfirmPassword ? 'text' : 'password'"
+              inputmode="text"
+              enterkeyhint="done"
               dir="ltr"
               placeholder="••••••••"
               autocomplete="new-password"
@@ -228,7 +232,10 @@ async function submitPassword() {
           type="submit"
           block
           :loading="loading"
-          :disabled="loading || (!setupSucceeded && (!isPasswordValid || Boolean(confirmError)))"
+          :disabled="
+            loading ||
+            (!setupSucceeded && (!isPasswordValid || !form.confirmPassword || Boolean(confirmError)))
+          "
         >
           {{ setupSucceeded ? 'تلاش دوباره برای ورود' : 'ثبت و ورود' }}
         </AppButton>

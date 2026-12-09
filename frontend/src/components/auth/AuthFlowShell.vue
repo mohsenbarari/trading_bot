@@ -79,14 +79,17 @@ const progressLabel = computed(() =>
 </template>
 
 <style scoped>
+/* Public auth shells sit directly on the M3 surface role so Light, Dark, and
+ * system themes resolve without a second palette (no static grouped-background
+ * fallback can leak a light-only colour into dark mode). */
 .auth-shell {
   box-sizing: border-box;
   min-width: 0;
   min-height: 100%;
   overflow-x: clip;
   padding-top: var(--ds-safe-area-top, env(safe-area-inset-top, 0px));
-  background: var(--ds-native-grouped-bg, #f2f2f7);
-  color: var(--ds-text-primary);
+  background: var(--md-sys-color-surface);
+  color: var(--md-sys-color-on-surface);
 }
 
 .auth-shell--fill {
@@ -102,7 +105,7 @@ const progressLabel = computed(() =>
 }
 
 .auth-shell__brand strong {
-  color: var(--ds-text-secondary);
+  color: var(--md-sys-color-on-surface-variant);
   font-size: var(--ds-font-xs);
 }
 
@@ -114,7 +117,7 @@ const progressLabel = computed(() =>
 
 .auth-shell__heading h1 {
   margin: 0;
-  color: var(--ds-text-primary);
+  color: var(--md-sys-color-on-surface);
   font-size: var(--ds-native-title-size, 1.7rem);
   font-weight: 800;
   line-height: 1.25;
@@ -122,7 +125,7 @@ const progressLabel = computed(() =>
 
 .auth-shell__heading p {
   margin: 8px 0 0;
-  color: var(--ds-text-secondary);
+  color: var(--md-sys-color-on-surface-variant);
   font-size: var(--ds-font-sm);
   line-height: 1.6;
 }

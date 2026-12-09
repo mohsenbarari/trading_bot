@@ -1,16 +1,20 @@
 <script setup lang="ts">
 import { ref, reactive, onMounted, onUnmounted, computed, nextTick, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { Clock, FileCheck2, Loader2 } from 'lucide-vue-next'
+import { Clock } from 'lucide-vue-next'
 import { setupExpiryTimer } from '../utils/auth'
 import { clearIntendedRoute, readIntendedRoute } from '../utils/authNavigation'
 import { clearCurrentUserSummary, primeCurrentUserSummary } from '../utils/currentUser'
+import { extractAsciiDigits, normalizeAsciiDigits } from '../utils/digits'
 import { isAppHttpError } from '../utils/httpErrorPolicy'
 import { assertSuccessfulNavigation } from '../utils/navigationResult'
 import { consumeLocalLogoutReceipt } from '../utils/localLogoutReceipt'
 import { routeRequestJson } from '../utils/routeRequest'
 import { pushBackState, popBackState, clearBackStack } from '../composables/useBackButton'
-import { AppButton, AppFormField, AppInput, AppTextarea, AuthFlowShell } from '../components/ui'
+import { AppButton, AppFormField, AppInput, AppOtpInput, AuthFlowShell } from '../components/ui'
+import LoginRecoveryStep, {
+  type LoginRecoveryStatusStep,
+} from '../components/auth/LoginRecoveryStep.vue'
 
 const router = useRouter()
 const route = useRoute()
@@ -32,7 +36,10 @@ const loading = ref(false)
 const error = ref('')
 const mobileInput = ref<{ focus: (options?: FocusOptions) => void } | null>(null)
 const otpInput = ref<{ focus: (options?: FocusOptions) => void } | null>(null)
-const statusStepContainer = ref<HTMLElement | null>(null)
+const recoveryStep = ref<{
+  focusStatus: () => void
+  resetPickers: () => void
+} | null>(null)
 
 // OTP Timer State
 const countdown = ref(0)
@@ -49,9 +56,14 @@ const form = reactive({
   mobile: '',
   code: '',
 })
+// Masked (`0912****789`) so a refresh never shows raw PII; never a secret.
+const restoredMaskedMobile = ref('')
 const maskedMobileForDisplay = computed(() => {
-  const digits = form.mobile.replace(/\D/gu, '')
-  return /^09\d{9}$/u.test(digits) ? `${digits.slice(0, 4)}****${digits.slice(-3)}` : ''
+  const digits = extractAsciiDigits(form.mobile)
+  if (/^09\d{9}$/u.test(digits)) {
+    return `${digits.slice(0, 4)}****${digits.slice(-3)}`
+  }
+  return restoredMaskedMobile.value
 })
 
 // Session approval state
@@ -69,9 +81,6 @@ const recoveryCaption = ref('')
 const recoveryApprovedTokens = ref<{ access_token: string; refresh_token?: string | null } | null>(
   null,
 )
-const recoveryFileInput = ref<HTMLInputElement | null>(null)
-const recoveryCameraInput = ref<HTMLInputElement | null>(null)
-const recoveryDocumentInput = ref<HTMLInputElement | null>(null)
 let recoveryTimerInterval: ReturnType<typeof window.setInterval> | null = null
 let recoveryPollInterval: ReturnType<typeof window.setInterval> | null = null
 type LoginActionKey =
@@ -145,13 +154,13 @@ function invalidateLoginContext() {
 }
 
 function captureLoginContext(
-  options: { includeCode?: boolean; includeOtpRequestId?: boolean } = {},
+  options: { code?: string; includeOtpRequestId?: boolean } = {},
 ): LoginContextSnapshot {
   return {
     epoch: loginContextEpoch,
     step: step.value,
     mobile: form.mobile,
-    ...(options.includeCode ? { code: form.code } : {}),
+    ...(options.code !== undefined ? { code: options.code } : {}),
     ...(options.includeOtpRequestId ? { otpRequestId: otpRequestId.value } : {}),
   }
 }
@@ -161,7 +170,7 @@ function isLoginContextCurrent(snapshot: LoginContextSnapshot) {
     snapshot.epoch === loginContextEpoch &&
     snapshot.step === step.value &&
     snapshot.mobile === form.mobile &&
-    (snapshot.code === undefined || snapshot.code === form.code) &&
+    (snapshot.code === undefined || snapshot.code === extractAsciiDigits(form.code, 5)) &&
     (snapshot.otpRequestId === undefined || snapshot.otpRequestId === otpRequestId.value)
   )
 }
@@ -309,6 +318,9 @@ function persistOtpAttempt() {
         method: lastMethod.value,
         expiresAt: otpExpiresAt.value,
         smsFallbackAt: smsFallbackAt.value,
+        // Already masked (`0912****789`); restored so a refresh keeps the
+        // "code sent to …" context instead of dropping to a generic label.
+        maskedMobile: maskedMobileForDisplay.value,
       }),
     )
   } catch {
@@ -322,6 +334,7 @@ function clearOtpAttempt() {
   smsFallbackAt.value = null
   legacySmsResendAt.value = null
   legacyManualSmsResend.value = false
+  restoredMaskedMobile.value = ''
   countdownDeadlineMs = null
   if (timerInterval) clearInterval(timerInterval)
   timerInterval = null
@@ -371,6 +384,7 @@ function restoreOtpAttempt() {
     otpRequestId.value = saved.requestId
     otpExpiresAt.value = saved.expiresAt
     smsFallbackAt.value = typeof saved.smsFallbackAt === 'string' ? saved.smsFallbackAt : null
+    restoredMaskedMobile.value = typeof saved.maskedMobile === 'string' ? saved.maskedMobile : ''
     legacySmsResendAt.value = null
     legacyManualSmsResend.value = false
     lastMethod.value = saved.method === 'telegram' || saved.method === 'sms' ? saved.method : null
@@ -473,8 +487,20 @@ function goToOtpStep() {
   })
 }
 
+/**
+ * Persian/Arabic-Indic digits and in-field formatting are normalized at the
+ * request boundary so `09\d{9}` validation, masking, and the posted payload all
+ * agree no matter which keyboard or paste source produced the number.
+ */
+function normalizeMobileDraft(): string {
+  const normalized = normalizeAsciiDigits(form.mobile).replace(/[\s\u00a0-]+/gu, '')
+  if (normalized !== form.mobile) form.mobile = normalized
+  return normalized
+}
+
 async function requestOtp() {
   if (pendingAuthenticatedLogin.value) return
+  normalizeMobileDraft()
   if (!form.mobile || form.mobile.length < 10) {
     error.value = 'شماره موبایل معتبر نیست'
     mobileInput.value?.focus()
@@ -534,6 +560,7 @@ async function requestOtp() {
 
 async function resendOtpSms() {
   if (!beginAction('resend-otp')) return
+  normalizeMobileDraft()
   const requestContext = captureLoginContext({ includeOtpRequestId: true })
   error.value = ''
 
@@ -658,14 +685,16 @@ async function verifyOtp() {
     await retryAuthenticatedLoginTransition()
     return
   }
-  if (!form.code || form.code.length < 4) {
+  // Pasted/typed Persian and Arabic-Indic digits verify exactly like ASCII.
+  const code = extractAsciiDigits(form.code, 5)
+  if (!code || code.length < 4) {
     error.value = 'کد احراز هویت نامعتبر است'
     otpInput.value?.focus()
     return
   }
 
   if (!beginAction('verify-otp')) return
-  const requestContext = captureLoginContext({ includeCode: true, includeOtpRequestId: true })
+  const requestContext = captureLoginContext({ code, includeOtpRequestId: true })
   error.value = ''
 
   try {
@@ -676,7 +705,7 @@ async function verifyOtp() {
       body: JSON.stringify({
         mobile_number: requestContext.mobile || undefined,
         otp_request_id: requestContext.otpRequestId || undefined,
-        code: requestContext.code,
+        code,
         suspended_refresh_token: localStorage.getItem('suspended_refresh_token') || undefined,
       }),
       errorContext: {
@@ -827,9 +856,7 @@ function clearRecoveryDraft() {
   recoveryFile.value = null
   recoveryCaption.value = ''
   recoveryApprovedTokens.value = null
-  if (recoveryFileInput.value) recoveryFileInput.value.value = ''
-  if (recoveryCameraInput.value) recoveryCameraInput.value.value = ''
-  if (recoveryDocumentInput.value) recoveryDocumentInput.value.value = ''
+  recoveryStep.value?.resetPickers()
 }
 
 function startRecoveryCountdown(expiresAt?: string | null) {
@@ -1036,22 +1063,8 @@ function setRecoveryFile(file: File | null) {
   }
 }
 
-function handleRecoveryFileInput(event: Event) {
-  const input = event.target as HTMLInputElement | null
-  const file = input?.files?.[0] || null
+function handleRecoveryFileSelected(file: File | null) {
   setRecoveryFile(file)
-}
-
-function openRecoveryPicker(kind: 'gallery' | 'camera' | 'file') {
-  if (kind === 'gallery') {
-    recoveryFileInput.value?.click()
-    return
-  }
-  if (kind === 'camera') {
-    recoveryCameraInput.value?.click()
-    return
-  }
-  recoveryDocumentInput.value?.click()
 }
 
 async function submitRecoveryIdentity() {
@@ -1218,6 +1231,13 @@ const authFlowStep = computed(() => {
   return undefined
 })
 
+// The recovery/approval surfaces live in `LoginRecoveryStep.vue`; `undefined`
+// keeps the mobile/OTP branches of the same root chain exclusive.
+const statusStep = computed<LoginRecoveryStatusStep | undefined>(() => {
+  if (step.value === 'mobile' || step.value === 'otp') return undefined
+  return step.value
+})
+
 const stagingDevLoginFlag = String(import.meta.env.VITE_STAGING_DEV_LOGIN ?? '')
   .trim()
   .toLowerCase()
@@ -1296,7 +1316,7 @@ async function initWebOtp() {
       } as unknown as CredentialRequestOptions)
 
       if (hasWebOtpCode(content)) {
-        form.code = content.code
+        form.code = extractAsciiDigits(content.code, 5)
         verifyOtp()
       }
     } catch {
@@ -1318,7 +1338,7 @@ watch(
       }, 100)
     } else {
       if (newStep === 'mobile') mobileInput.value?.focus()
-      else statusStepContainer.value?.focus()
+      else recoveryStep.value?.focusStatus()
       if (ac) {
         ac.abort()
         ac = null
@@ -1360,11 +1380,12 @@ function goBackToMobile() {
     :total-steps="authFlowStep ? 2 : undefined"
   >
     <transition name="ui-v2-auth-state" mode="out-in">
-      <section
+      <form
         v-if="step === 'mobile'"
         key="mobile"
         class="ui-v2-auth-login-step"
         aria-live="polite"
+        @submit.prevent="requestOtp"
       >
         <div class="ui-v2-auth-login-body">
           <div
@@ -1410,6 +1431,7 @@ function goBackToMobile() {
                 class="ui-v2-auth-login-input--ltr"
                 type="tel"
                 inputmode="tel"
+                enterkeyhint="send"
                 dir="ltr"
                 placeholder="0912 345 6789"
                 autocomplete="tel"
@@ -1440,17 +1462,18 @@ function goBackToMobile() {
         </div>
 
         <div class="ui-v2-auth-login-actions">
-          <AppButton block :loading="loading" @click="requestOtp">
+          <AppButton type="submit" block :loading="loading" @click.prevent="requestOtp">
             {{ countdown > 0 ? 'وارد کردن کد' : 'دریافت کد تأیید' }}
           </AppButton>
         </div>
-      </section>
+      </form>
 
-      <section
+      <form
         v-else-if="step === 'otp'"
         key="otp"
         class="ui-v2-auth-login-step"
         aria-live="polite"
+        @submit.prevent="verifyOtp"
       >
         <div class="ui-v2-auth-login-body">
           <div class="ui-v2-auth-login-meta">
@@ -1468,19 +1491,13 @@ function goBackToMobile() {
 
           <AppFormField label="کد تأیید" :error="otpFieldError">
             <template #default="{ id, describedby, invalid }">
-              <AppInput
+              <AppOtpInput
                 :id="id"
                 ref="otpInput"
                 v-model="form.code"
                 class="ui-v2-auth-login-input--code"
-                type="text"
-                inputmode="numeric"
-                pattern="[0-9]*"
-                maxlength="5"
-                dir="ltr"
-                autocomplete="one-time-code"
-                placeholder="_____"
                 :aria-describedby="describedby"
+                enterkeyhint="done"
                 :invalid="invalid"
                 :disabled="Boolean(pendingAuthenticatedLogin)"
                 autofocus
@@ -1509,200 +1526,33 @@ function goBackToMobile() {
         </div>
 
         <div class="ui-v2-auth-login-actions">
-          <AppButton block :loading="loading" @click="verifyOtp">
+          <AppButton type="submit" block :loading="loading" @click.prevent="verifyOtp">
             {{ pendingAuthenticatedLogin ? 'ادامه ورود' : 'تأیید و ادامه' }}
           </AppButton>
         </div>
-      </section>
+      </form>
 
-      <section
-        v-else-if="step === 'waiting_approval'"
-        ref="statusStepContainer"
-        key="waiting"
-        data-auth-status-step
-        class="ui-v2-auth-login-step ui-v2-auth-login-step--status"
-        tabindex="-1"
-        aria-live="polite"
-      >
-        <div class="ui-v2-auth-login-body">
-          <Loader2 class="ui-v2-auth-login-spinner" :size="28" aria-hidden="true" />
-          <div v-if="approvalCountdown > 0" class="ui-v2-auth-login-countdown">
-            <strong>{{ formattedApprovalTimer }}</strong>
-            <span>مهلت باقی‌مانده برای تأیید</span>
-          </div>
-        </div>
-        <div class="ui-v2-auth-login-actions">
-          <AppButton
-            block
-            variant="secondary"
-            :disabled="loading || Boolean(pendingAuthenticatedLogin)"
-            @click="startRecoveryFlow"
-          >
-            به دستگاه قبلی دسترسی ندارم
-          </AppButton>
-          <button
-            type="button"
-            class="ui-v2-auth-login-link"
-            :disabled="Boolean(pendingAuthenticatedLogin)"
-            @click="returnToOtpFromApproval"
-          >
-            بازگشت به مرحله کد تأیید
-          </button>
-        </div>
-      </section>
-
-      <section
-        v-else-if="step === 'recovery_waiting'"
-        ref="statusStepContainer"
-        key="recovery-waiting"
-        data-auth-status-step
-        class="ui-v2-auth-login-step ui-v2-auth-login-step--status"
-        tabindex="-1"
-        aria-live="polite"
-      >
-        <div class="ui-v2-auth-login-body">
-          <Loader2 class="ui-v2-auth-login-spinner" :size="28" aria-hidden="true" />
-          <div v-if="recoveryCountdown > 0" class="ui-v2-auth-login-countdown">
-            <strong>{{ formattedRecoveryTimer }}</strong>
-            <span>مهلت بررسی این درخواست</span>
-          </div>
-        </div>
-        <div class="ui-v2-auth-login-actions">
-          <button
-            type="button"
-            class="ui-v2-auth-login-link ui-v2-auth-login-link--danger"
-            @click="cancelRecoveryFlow"
-          >
-            انصراف از درخواست بازیابی
-          </button>
-        </div>
-      </section>
-
-      <section
-        v-else-if="step === 'recovery_identity'"
-        ref="statusStepContainer"
-        key="recovery-identity"
-        data-auth-status-step
-        class="ui-v2-auth-login-step"
-        tabindex="-1"
-        aria-live="polite"
-      >
-        <div class="ui-v2-auth-login-body">
-          <div v-if="recoveryCountdown > 0" class="ui-v2-auth-login-meta">
-            <span>مهلت ارسال مدرک</span>
-            <strong>{{ formattedRecoveryTimer }}</strong>
-          </div>
-
-          <div class="ui-v2-auth-login-picker-grid" aria-label="انتخاب منبع مدرک">
-            <AppButton variant="secondary" @click="openRecoveryPicker('gallery')">گالری</AppButton>
-            <AppButton variant="secondary" @click="openRecoveryPicker('camera')">دوربین</AppButton>
-            <AppButton variant="secondary" @click="openRecoveryPicker('file')">فایل</AppButton>
-          </div>
-
-          <div class="ui-v2-auth-login-upload" role="status">
-            <FileCheck2 :size="20" aria-hidden="true" />
-            <span v-if="selectedRecoveryFileName">{{ selectedRecoveryFileName }}</span>
-            <span v-else>هنوز فایلی انتخاب نشده است</span>
-          </div>
-
-          <AppFormField label="توضیح اختیاری">
-            <template #default="{ id, describedby }">
-              <AppTextarea
-                :id="id"
-                v-model="recoveryCaption"
-                rows="3"
-                placeholder="توضیح اختیاری"
-                :aria-describedby="describedby"
-              />
-            </template>
-          </AppFormField>
-
-          <p class="ui-v2-auth-login-privacy">
-            مدرک برای بررسی این درخواست در اختیار بررسی‌کنندگان مجاز بازیابی قرار می‌گیرد.
-          </p>
-        </div>
-
-        <div class="ui-v2-auth-login-actions">
-          <AppButton block :loading="loading" @click="submitRecoveryIdentity">
-            ارسال مدرک برای بررسی
-          </AppButton>
-          <button
-            type="button"
-            class="ui-v2-auth-login-link ui-v2-auth-login-link--danger"
-            @click="cancelRecoveryFlow"
-          >
-            انصراف از درخواست بازیابی
-          </button>
-        </div>
-      </section>
-
-      <section
-        v-else-if="step === 'recovery_submitted'"
-        ref="statusStepContainer"
-        key="recovery-submitted"
-        data-auth-status-step
-        class="ui-v2-auth-login-step ui-v2-auth-login-step--status"
-        tabindex="-1"
-        aria-live="polite"
-      >
-        <div class="ui-v2-auth-login-body">
-          <FileCheck2 :size="32" aria-hidden="true" />
-          <div v-if="recoveryCountdown > 0" class="ui-v2-auth-login-countdown">
-            <strong>{{ formattedRecoveryTimer }}</strong>
-            <span>مهلت بررسی این درخواست</span>
-          </div>
-        </div>
-      </section>
-
-      <section
-        v-else-if="step === 'recovery_approved'"
-        ref="statusStepContainer"
-        key="recovery-approved"
-        data-auth-status-step
-        class="ui-v2-auth-login-step ui-v2-auth-login-step--status"
-        tabindex="-1"
-        aria-live="polite"
-      >
-        <div class="ui-v2-auth-login-body">
-          <FileCheck2 :size="32" aria-hidden="true" />
-        </div>
-        <div class="ui-v2-auth-login-actions">
-          <AppButton block :loading="loading" @click="enterWithApprovedRecovery">
-            ورود به سامانه
-          </AppButton>
-        </div>
-      </section>
-
-      <section
-        v-else-if="step === 'recovery_rejected'"
-        ref="statusStepContainer"
-        key="recovery-rejected"
-        data-auth-status-step
-        class="ui-v2-auth-login-step ui-v2-auth-login-step--status"
-        tabindex="-1"
-        aria-live="polite"
-      >
-        <div class="ui-v2-auth-login-actions">
-          <AppButton block @click="restartLoginFlow">شروع دوباره</AppButton>
-        </div>
-      </section>
-
-      <section
-        v-else
-        ref="statusStepContainer"
-        key="recovery-expired"
-        data-auth-status-step
-        class="ui-v2-auth-login-step ui-v2-auth-login-step--status"
-        tabindex="-1"
-        aria-live="polite"
-      >
-        <div class="ui-v2-auth-login-body">
-          <Clock :size="32" aria-hidden="true" />
-        </div>
-        <div class="ui-v2-auth-login-actions">
-          <AppButton block @click="restartLoginFlow">شروع دوباره</AppButton>
-        </div>
-      </section>
+      <LoginRecoveryStep
+        v-else-if="statusStep"
+        ref="recoveryStep"
+        :key="statusStep"
+        :step="statusStep"
+        :approval-timer="formattedApprovalTimer"
+        :recovery-timer="formattedRecoveryTimer"
+        :approval-countdown="approvalCountdown"
+        :recovery-countdown="recoveryCountdown"
+        :loading="loading"
+        :pending-authenticated-login="Boolean(pendingAuthenticatedLogin)"
+        :selected-recovery-file-name="selectedRecoveryFileName"
+        v-model:caption="recoveryCaption"
+        @start-recovery="startRecoveryFlow"
+        @return-to-otp="returnToOtpFromApproval"
+        @cancel-recovery="cancelRecoveryFlow"
+        @submit-identity="submitRecoveryIdentity"
+        @enter-approved="enterWithApprovedRecovery"
+        @restart="restartLoginFlow"
+        @file-selected="handleRecoveryFileSelected"
+      />
     </transition>
 
     <transition name="ui-v2-auth-fade">
@@ -1733,28 +1583,5 @@ function goBackToMobile() {
         </div>
       </div>
     </transition>
-
-    <input
-      ref="recoveryFileInput"
-      type="file"
-      accept="image/*"
-      class="ui-v2-auth-login-hidden-input"
-      @change="handleRecoveryFileInput"
-    />
-    <input
-      ref="recoveryCameraInput"
-      type="file"
-      accept="image/*"
-      capture="environment"
-      class="ui-v2-auth-login-hidden-input"
-      @change="handleRecoveryFileInput"
-    />
-    <input
-      ref="recoveryDocumentInput"
-      type="file"
-      accept="image/*,.pdf,.doc,.docx,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-      class="ui-v2-auth-login-hidden-input"
-      @change="handleRecoveryFileInput"
-    />
   </AuthFlowShell>
 </template>

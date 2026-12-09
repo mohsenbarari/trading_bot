@@ -219,7 +219,8 @@
   background: var(--ui-v2-color-surface-card);
   color: var(--ui-v2-color-text-primary);
   font: inherit;
-  font-size: var(--ui-v2-type-body-small-size);
+  /* >=16px keeps iOS Safari from auto-zooming the focused auth field. */
+  font-size: var(--ui-v2-type-section-size);
   line-height: var(--ui-v2-type-body-small-line);
 }
 
@@ -331,14 +332,21 @@
 }
 
 :where([data-ui-system='v2'], [data-ui-system='v2-portal']) .ui-v2-auth-password-field .ui-input {
-  padding-inline-start: calc(var(--ui-v2-size-target-min) + var(--ui-v2-spacing-8));
+  /* The eye toggle is pinned to the physical right edge of the field, while the
+   * input itself keeps `dir="ltr"` typing. Logical padding resolves against the
+   * *input's* own direction (start = left), which is exactly how the previous
+   * `padding-inline-start` reserved the wrong side and let passwords slide under
+   * the icon. Reserve the trailing (physical right) side instead and keep a
+   * symmetric leading inset so `dir="ltr"` text starts cleanly. */
+  padding-inline-start: var(--ui-v2-spacing-16);
+  padding-inline-end: calc(var(--ui-v2-size-target-min) + var(--ui-v2-spacing-8));
   text-align: start;
 }
 
 :where([data-ui-system='v2'], [data-ui-system='v2-portal']) .ui-v2-auth-password-toggle {
   position: absolute;
   inset-block-start: var(--ui-v2-spacing-2);
-  inset-inline-start: var(--ui-v2-spacing-2);
+  right: var(--ui-v2-spacing-2);
   display: inline-flex;
   width: var(--ui-v2-size-target-min);
   height: var(--ui-v2-size-target-min);
@@ -657,6 +665,81 @@
 
 :where([data-ui-system='v2'], [data-ui-system='v2-portal']) .ui-v2-auth-login-spinner {
   color: var(--ui-v2-color-status-warning);
+  /* Real M3 indeterminate progress. `m3-spin` is declared in
+   * `src/styles/m3/motion.css` because product-scoped V2 CSS may not own
+   * `@keyframes`, and the recipe collapses under reduced motion. */
+  animation-name: m3-spin;
+  animation-duration: var(--md-sys-motion-duration-long2);
+  animation-timing-function: linear;
+  animation-iteration-count: infinite;
+}
+
+/* Step-to-step auth surfaces fade through M3 state motion; the fade helper is
+ * used for inline notices that must not shift the whole step. */
+:where([data-ui-system='v2'], [data-ui-system='v2-portal']) .ui-v2-auth-state-enter-active,
+:where([data-ui-system='v2'], [data-ui-system='v2-portal']) .ui-v2-auth-state-leave-active {
+  transition-property: opacity;
+  transition-duration: var(--ui-v2-motion-state);
+  transition-timing-function: var(--md-sys-motion-easing-emphasized-decelerate);
+  will-change: opacity;
+}
+
+:where([data-ui-system='v2'], [data-ui-system='v2-portal']) .ui-v2-auth-state-enter-from,
+:where([data-ui-system='v2'], [data-ui-system='v2-portal']) .ui-v2-auth-state-leave-to {
+  opacity: 0;
+}
+
+:where([data-ui-system='v2'], [data-ui-system='v2-portal']) .ui-v2-auth-fade-enter-active,
+:where([data-ui-system='v2'], [data-ui-system='v2-portal']) .ui-v2-auth-fade-leave-active {
+  transition-property: opacity;
+  transition-duration: var(--ui-v2-motion-micro);
+  transition-timing-function: var(--md-sys-motion-easing-standard);
+  will-change: opacity;
+}
+
+:where([data-ui-system='v2'], [data-ui-system='v2-portal']) .ui-v2-auth-fade-enter-from,
+:where([data-ui-system='v2'], [data-ui-system='v2-portal']) .ui-v2-auth-fade-leave-to {
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :where([data-ui-system='v2'], [data-ui-system='v2-portal'])
+    :where(
+      .ui-v2-auth-state-enter-active,
+      .ui-v2-auth-state-leave-active,
+      .ui-v2-auth-fade-enter-active,
+      .ui-v2-auth-fade-leave-active
+    ) {
+    transition: none;
+  }
+
+  :where([data-ui-system='v2'], [data-ui-system='v2-portal']) .ui-v2-auth-login-spinner {
+    animation: none;
+  }
+}
+
+/* Registration resend countdown mirrors the login delivery timer surface so the
+ * same `--ui-v2-*` → `--md-sys-*` roles carry Light and Dark themes. */
+:where([data-ui-system='v2'], [data-ui-system='v2-portal']) .ui-v2-auth-register-countdown {
+  box-sizing: border-box;
+  display: grid;
+  min-width: 0;
+  gap: calc(var(--ui-v2-spacing-4) + var(--ui-v2-spacing-2));
+  padding: var(--ui-v2-spacing-12) var(--ui-v2-spacing-16);
+  border: var(--ui-v2-stroke-standard) solid var(--ui-v2-color-status-warning);
+  border-radius: var(--ui-v2-radius-control);
+  background: var(--ui-v2-color-status-warning-bg);
+  color: var(--ui-v2-color-status-warning);
+  font-size: var(--ui-v2-type-body-small-size);
+  line-height: var(--ui-v2-type-body-small-line);
+}
+
+:where([data-ui-system='v2'], [data-ui-system='v2-portal'])
+  .ui-v2-auth-register-countdown
+  strong {
+  color: var(--ui-v2-color-status-warning);
+  font-size: var(--ui-v2-type-card-size);
+  line-height: var(--ui-v2-type-card-line);
 }
 
 :where([data-ui-system='v2'], [data-ui-system='v2-portal']) .ui-v2-auth-login-hidden-input {

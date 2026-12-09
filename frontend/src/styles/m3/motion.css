@@ -164,6 +164,19 @@
   transform: scale(0.9);
 }
 
+/* ── Indeterminate progress (auth spinners) ─────────────────────────── */
+/* Defined here because V2 component CSS may not declare `@keyframes`; every
+ * selector inside `design-system-v2.components.css` must stay product-scoped. */
+@keyframes m3-spin {
+  from {
+    transform: rotate(0deg);
+  }
+
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 /* ── Reduced motion: collapse every duration and disable the recipes ─── */
 @media (prefers-reduced-motion: reduce) {
   :root {
@@ -211,5 +224,10 @@
   .m3-menu-leave-to {
     opacity: 1;
     transform: none;
+  }
+
+  /* Progress spinners become static under reduced-motion requests. */
+  .m3-spin {
+    animation: none;
   }
 }

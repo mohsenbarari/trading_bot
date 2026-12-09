@@ -6,11 +6,12 @@ import {
   AppButton,
   AppErrorState,
   AppFormField,
-  AppInput,
   AppLoadingState,
+  AppOtpInput,
   AppTextarea,
   AuthFlowShell,
 } from '../components/ui'
+import { extractAsciiDigits } from '../utils/digits'
 import { isAppHttpError } from '../utils/httpErrorPolicy'
 import { formatIranDateTime } from '../utils/iranTime'
 import { assertSuccessfulNavigation } from '../utils/navigationResult'
@@ -97,7 +98,23 @@ const inviteExpiry = computed(() => {
   const value = inviteInfo.value?.expires_at
   return value ? formatIranDateTime(value) : ''
 })
-const otpCodeValid = computed(() => /^\d{5}$/.test(otpCode.value))
+const ADDRESS_MIN_LENGTH = 10
+const RESEND_FALLBACK_SECONDS = 30
+// Persian/Arabic-Indic digits always resolve to the same five ASCII digits.
+const normalizedOtpCode = computed(() => extractAsciiDigits(otpCode.value, 5))
+const otpCodeValid = computed(() => /^\d{5}$/.test(normalizedOtpCode.value))
+const addressValid = computed(() => address.value.trim().length >= ADDRESS_MIN_LENGTH)
+// Steps 1–3 are real submit surfaces; step 4 is an optional status section.
+const stepContainerTag = computed(() => (step.value === 4 ? 'section' : 'form'))
+
+const resendCountdown = ref(0)
+let resendDeadlineMs: number | null = null
+let resendTimerInterval: ReturnType<typeof window.setInterval> | null = null
+const formattedResendCountdown = computed(() => {
+  const minutes = Math.floor(resendCountdown.value / 60).toString().padStart(2, '0')
+  const seconds = (resendCountdown.value % 60).toString().padStart(2, '0')
+  return `${minutes}:${seconds}`
+})
 
 const showRequiredProgress = computed(() => contextKind.value === 'invitation' && step.value <= 3)
 const requiredProgressStep = computed(() => (showRequiredProgress.value ? step.value : undefined))
@@ -405,14 +422,109 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   viewActive = false
+  abortWebOtp()
+  stopResendCountdown()
 })
+
+function syncResendCountdown() {
+  if (resendDeadlineMs === null) {
+    resendCountdown.value = 0
+    return
+  }
+  resendCountdown.value = Math.max(0, Math.ceil((resendDeadlineMs - Date.now()) / 1000))
+  if (resendCountdown.value === 0 && resendTimerInterval) {
+    clearInterval(resendTimerInterval)
+    resendTimerInterval = null
+  }
+}
+
+/** Deadline comes from the server receipt when present, otherwise 30s. */
+function startResendCountdown(receipt: unknown) {
+  let deadlineMs = Number.NaN
+  if (isObject(receipt)) {
+    const expiresAt = typeof receipt.expires_at === 'string' ? Date.parse(receipt.expires_at) : Number.NaN
+    if (Number.isFinite(expiresAt)) {
+      deadlineMs = expiresAt
+    } else if (typeof receipt.expires_in === 'number' && Number.isFinite(receipt.expires_in)) {
+      deadlineMs = Date.now() + Math.max(0, receipt.expires_in) * 1000
+    }
+  }
+  if (!Number.isFinite(deadlineMs) || deadlineMs <= Date.now()) {
+    deadlineMs = Date.now() + RESEND_FALLBACK_SECONDS * 1000
+  }
+  if (resendTimerInterval) clearInterval(resendTimerInterval)
+  resendDeadlineMs = deadlineMs
+  syncResendCountdown()
+  if (resendCountdown.value > 0) resendTimerInterval = setInterval(syncResendCountdown, 1000)
+}
+
+function stopResendCountdown() {
+  if (resendTimerInterval) clearInterval(resendTimerInterval)
+  resendTimerInterval = null
+  resendDeadlineMs = null
+  resendCountdown.value = 0
+}
+
+let webOtpAbortController: AbortController | null = null
+type WebOtpCredential = Credential & { code: string }
+
+function hasWebOtpCode(value: Credential | null): value is WebOtpCredential {
+  return Boolean(value) && typeof (value as { code?: unknown }).code === 'string'
+}
+
+function abortWebOtp() {
+  if (!webOtpAbortController) return
+  webOtpAbortController.abort()
+  webOtpAbortController = null
+}
+
+/** Native SMS autofill for the five-cell OTP display; never logs the code. */
+async function listenForWebOtp() {
+  if (!('OTPCredential' in window)) return
+  abortWebOtp()
+  const controller = new AbortController()
+  webOtpAbortController = controller
+  try {
+    const credential = await navigator.credentials.get({
+      otp: { transport: ['sms'] },
+      signal: controller.signal,
+    } as unknown as CredentialRequestOptions)
+    if (controller.signal.aborted || !hasWebOtpCode(credential)) return
+    otpCode.value = extractAsciiDigits(credential.code, 5)
+    void verifyOtp()
+  } catch {
+    // Cancellation and provider failures are expected; they may embed the code,
+    // so they are never logged.
+  } finally {
+    if (webOtpAbortController === controller) webOtpAbortController = null
+  }
+}
 
 watch(step, async (nextStep) => {
   await nextTick()
-  if (nextStep === 2) otpInput.value?.focus()
+  if (nextStep === 2) {
+    otpInput.value?.focus()
+    void listenForWebOtp()
+  } else {
+    abortWebOtp()
+    if (nextStep === 1) stopResendCountdown()
+  }
   if (nextStep === 3) addressInput.value?.focus()
   if (nextStep === 4) completionStatus.value?.focus()
 })
+
+/** Steps 1–3 submit through their own semantic form. */
+function submitCurrentStep() {
+  if (step.value === 1) {
+    void requestOtp()
+    return
+  }
+  if (step.value === 2) {
+    void verifyOtp()
+    return
+  }
+  if (step.value === 3) void submitRegistration()
+}
 
 async function requestOtp() {
   if (!beginAction('request-otp')) return
@@ -431,6 +543,7 @@ async function requestOtp() {
       return
     }
     if (!hasDetailReceipt(data)) throw new Error('پاسخ ارسال کد تایید کامل نیست.')
+    startResendCountdown(data)
     step.value = 2
   } catch (cause: unknown) {
     recordOperationFailure('request-otp', cause, 'ارسال کد تایید اکنون ممکن نشد.')
@@ -456,7 +569,7 @@ async function verifyOtp() {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ code: otpCode.value }),
+      body: JSON.stringify({ code: normalizedOtpCode.value }),
       errorContext: { surface: 'auth', scope: 'field', operation: 'submit' },
     })
     if (isRegistrationCompleteOutcome(data)) {
@@ -475,7 +588,10 @@ async function verifyOtp() {
 }
 
 async function submitRegistration() {
-  if (address.value.length < 10) {
+  // Whitespace never satisfies the postal-address minimum, so a ten-space
+  // draft cannot slip past the raw `length` check.
+  const trimmedAddress = address.value.trim()
+  if (trimmedAddress.length < ADDRESS_MIN_LENGTH) {
     error.value = 'آدرس باید حداقل ۱۰ کاراکتر باشد.'
     failedOperation.value = 'complete-registration'
     retryAvailable.value = false
@@ -491,7 +607,7 @@ async function submitRegistration() {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ address: address.value }),
+      body: JSON.stringify({ address: trimmedAddress }),
       errorContext: { surface: 'auth', scope: 'form', operation: 'submit' },
     })
     if (isRegistrationCompleteOutcome(data)) {
@@ -645,7 +761,13 @@ async function skipTelegramConnect() {
       </template>
     </AppErrorState>
 
-    <section v-else class="ui-v2-auth-register-step" aria-live="polite">
+    <component
+      :is="stepContainerTag"
+      v-else
+      class="ui-v2-auth-register-step"
+      aria-live="polite"
+      @submit.prevent="submitCurrentStep"
+    >
       <div class="ui-v2-auth-register-body">
         <div v-if="inviteInfo" class="ui-v2-auth-register-context">
           <p>
@@ -681,23 +803,27 @@ async function skipTelegramConnect() {
         <template v-if="step === 2">
           <AppFormField label="کد تأیید پنج‌رقمی">
             <template #default="{ id, describedby }">
-              <AppInput
+              <AppOtpInput
                 :id="id"
                 ref="otpInput"
                 v-model="otpCode"
                 class="ui-v2-auth-register-code"
                 :aria-describedby="describedby"
-                type="text"
-                inputmode="numeric"
-                pattern="[0-9]*"
-                maxlength="5"
-                dir="ltr"
-                autocomplete="one-time-code"
-                placeholder="_____"
+                enterkeyhint="done"
                 autofocus
               />
             </template>
           </AppFormField>
+
+          <div
+            v-if="resendCountdown > 0"
+            class="ui-v2-auth-register-countdown"
+            role="status"
+            aria-live="polite"
+          >
+            <strong>{{ formattedResendCountdown }}</strong>
+            <span>تا ارسال مجدد کد</span>
+          </div>
         </template>
 
         <template v-else-if="step === 3">
@@ -737,13 +863,30 @@ async function skipTelegramConnect() {
 
       <div class="ui-v2-auth-register-actions">
         <template v-if="step === 1">
-          <AppButton block :loading="loading" @click="requestOtp">دریافت کد تأیید</AppButton>
+          <AppButton type="submit" block :loading="loading" @click.prevent="requestOtp">
+            دریافت کد تأیید
+          </AppButton>
         </template>
 
         <template v-else-if="step === 2">
-          <AppButton block :disabled="!otpCodeValid" :loading="loading" @click="verifyOtp">
+          <AppButton
+            type="submit"
+            block
+            :disabled="!otpCodeValid"
+            :loading="loading"
+            @click.prevent="verifyOtp"
+          >
             تأیید و ادامه
           </AppButton>
+          <button
+            v-if="resendCountdown === 0"
+            type="button"
+            class="ui-v2-auth-register-link"
+            :disabled="loading"
+            @click="requestOtp"
+          >
+            ارسال مجدد کد
+          </button>
           <button type="button" class="ui-v2-auth-register-link" @click="goBackOneStep">
             بازگشت به بررسی دعوت‌نامه
           </button>
@@ -751,10 +894,11 @@ async function skipTelegramConnect() {
 
         <template v-else-if="step === 3">
           <AppButton
+            type="submit"
             block
-            :disabled="address.length < 10"
+            :disabled="!addressValid"
             :loading="loading"
-            @click="submitRegistration"
+            @click.prevent="submitRegistration"
           >
             تکمیل ثبت‌نام
           </AppButton>
@@ -781,6 +925,6 @@ async function skipTelegramConnect() {
           >
         </template>
       </div>
-    </section>
+    </component>
   </AuthFlowShell>
 </template>

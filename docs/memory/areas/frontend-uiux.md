@@ -4,6 +4,7 @@ Load for Vue/PWA refactoring, Design System V2, Figma/Sites evidence, or shared 
 
 ## Decisions
 
+- 2026-12-09 | Native M3 Stage 8 (Auth & Recovery) on `feat/native-m3-unification`: added `utils/digits.ts` + segmented `AppOtpInput`, extracted `LoginRecoveryStep.vue`, converted login/register steps to `<form>` + `@click.prevent`, persisted masked mobile in `login_otp_attempt_v1`, wired WebOTP + resend countdown in `WebRegister`, and fixed password eye-toggle RTL/LTR padding + M3 spin/transitions.
 - 2026-12-09 | Native M3 Stage 7B (CreateChannel, AdminMessages, TradingSettings) on `feat/native-m3-unification`: fixed `P0-7` (`:currentUserId` in `AdminView`), confirmed destructive channel/unpin/calendar-override actions via `AppConfirmDialog` (0 native `confirm()`), defaulted `AdminMessagesView` to `market` + M3 tokens across all 3 views, and registered exact `native-m3-*` guard dispositions (locking other 84 Messenger files).
 - 2026-12-09 | Native M3 Stage 7A (Admin Shell & Core Admin Surfaces) on `feat/native-m3-unification`: retired dead `AdminPanel`, unified `AdminView` on `<AppTopBar>` + `useSafeBack` (removed route double-pushing), bounded `useBackButton` Telegram polling to 2s with per-instance `onUnmounted` cleanup, cleaned `UserProfile` (0 `console.log`, scoped M3 styles, Escape enabled), and upgraded `UserManager`/`CreateInvitationView`/`CommodityManager` (`ChevronLeft`, 48px targets, client-side commodity search keeping 19 opt-ins).
 - 2026-12-09 | Native M3 Stage 6B (Customer & Accountant Workspaces) on `feat/native-m3-unification`: retired remaining Stage 5 CSS (`stage5-{customer,accountant,overlays}.css`), unified `AppPage wide` + `AppTopBar` + M3 master-detail + extended `AppFab` + `useWorkspaceRouteSync` (150ms debounced passive scroll), and extracted `RelationPendingCard.vue` / `RelationSessionsTab.vue` (19 Stage 7 opt-ins preserved).
@@ -25,4 +26,5 @@ Load for Vue/PWA refactoring, Design System V2, Figma/Sites evidence, or shared 
 - Current-user authority is token-bound; owner-relation DELETE locks `expected_action`.
 - New product CSS uses `--ds-*`. Product inputs use `--ds-control-*` or `App*`.
 - M3 Stage 1+: `--ds-*`/`--ui-v2-*` names stay frozen but must alias `--md-sys-*`/`--md-ext-*`; never reintroduce a second palette. `main.css` keeps all four `src/styles/m3/*` imports directly after `@import "tailwindcss"`, and no bare `.fade-enter-active` may return under reduced motion.
+- Auth/V2 CSS: keep `design-system-v2.components.css` selectors `[data-ui-system]`-scoped (no hex/`@keyframes`/`--ds-*`; use `--ui-v2-type-section-size` for ≥16px iOS floor).
 - Acceptance: WCAG 2.2 AA, keyboard/Escape, reduced motion, 200% zoom, no overflow/unnamed/nested/obscured CTA. Do not declare owner-approved or production-ready.
