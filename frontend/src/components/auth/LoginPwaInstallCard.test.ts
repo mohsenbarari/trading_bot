@@ -71,10 +71,10 @@ describe('LoginPwaInstallCard.vue', () => {
     expect(desktopWrapper.find('[data-test="login-pwa-install-card"]').exists()).toBe(false)
   })
 
-  it('renders the 3-step Safari Add-to-Home-Screen guide on iPhone Safari', () => {
+  it('renders the latest iOS Safari Add-to-Home-Screen guide on iPhone Safari', () => {
     stubNavigatorEnv({
       userAgent:
-        'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1',
+        'Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1',
       maxTouchPoints: 5,
       platform: 'iPhone',
     })
@@ -82,7 +82,12 @@ describe('LoginPwaInstallCard.vue', () => {
     const card = wrapper.get('[data-test="login-pwa-install-card"]')
     expect(card.attributes('data-pwa-platform')).toBe('ios')
     expect(card.text()).toContain('نصب نسخه اپلیکیشن روی آیفون و آیپد')
-    expect(card.text()).toContain('افزودن به صفحه اصلی')
+    expect(card.text()).toContain('منو (•••)')
+    expect(card.text()).toContain('Share')
+    expect(card.text()).toContain('View More')
+    expect(card.text()).toContain('Add to Home Screen')
+    expect(card.text()).toContain('Open as Web App')
+    expect(card.text()).toContain('افزودن')
     expect(card.find('[role="note"]').exists()).toBe(false)
   })
 
@@ -99,7 +104,7 @@ describe('LoginPwaInstallCard.vue', () => {
     expect(card.find('[role="note"]').text()).toContain('Safari')
   })
 
-  it('renders the direct install button on Android Chrome when beforeinstallprompt is ready', async () => {
+  it('renders the one-tap install button on Android Chrome when beforeinstallprompt is ready', async () => {
     stubNavigatorEnv({
       userAgent:
         'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36',
@@ -109,23 +114,61 @@ describe('LoginPwaInstallCard.vue', () => {
     const wrapper = mount(LoginPwaInstallCard)
     const card = wrapper.get('[data-test="login-pwa-install-card"]')
     expect(card.attributes('data-pwa-platform')).toBe('android-prompt')
+    expect(card.find('.login-pwa-card__steps').exists()).toBe(false)
 
     await card.get('[data-test="login-pwa-install-btn"]').trigger('click')
     await flushPromises()
     expect(pwaCardMocks.installAppMock).toHaveBeenCalledTimes(1)
   })
 
-  it('renders Chrome native-install vs shortcut guidance on Android when prompt is unavailable', () => {
+  it('stays hidden on Android Chrome when beforeinstallprompt is not ready yet and never shows manual Android instructions', () => {
     stubNavigatorEnv({
       userAgent:
         'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36',
     })
 
     const wrapper = mount(LoginPwaInstallCard)
+    expect(wrapper.find('[data-test="login-pwa-install-card"]').exists()).toBe(false)
+  })
+
+  it.each([
+    [
+      'Android Firefox',
+      'Mozilla/5.0 (Android 14; Mobile; rv:131.0) Gecko/131.0 Firefox/131.0',
+      false,
+    ],
+    [
+      'Samsung Internet (even if installable)',
+      'Mozilla/5.0 (Linux; Android 14; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/26.0 Chrome/122.0.0.0 Mobile Safari/537.36',
+      true,
+    ],
+    [
+      'Android WebView',
+      'Mozilla/5.0 (Linux; Android 14; Pixel 8; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/131.0.0.0 Mobile Safari/537.36',
+      false,
+    ],
+  ])('prompts to open in Chrome on %s with intent link and clipboard copy', async (_label, ua, installable) => {
+    const writeTextMock = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(window.navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: writeTextMock },
+    })
+    stubNavigatorEnv({ userAgent: ua })
+    pwaCardMocks.isInstallable!.value = installable
+
+    const wrapper = mount(LoginPwaInstallCard)
     const card = wrapper.get('[data-test="login-pwa-install-card"]')
-    expect(card.attributes('data-pwa-platform')).toBe('android-guide')
-    expect(card.text()).toContain('نصب برنامه')
-    expect(card.text()).toContain('Create shortcut')
+    expect(card.attributes('data-pwa-platform')).toBe('android-open-chrome')
+    expect(card.text()).toContain('Google Chrome')
+    expect(card.find('[data-test="login-pwa-install-btn"]').exists()).toBe(false)
+
+    const chromeLink = card.get('[data-test="login-pwa-open-chrome-btn"]')
+    expect(chromeLink.attributes('href')).toMatch(/^intent:\/\/.*package=com\.android\.chrome/)
+
+    await card.get('[data-test="login-pwa-copy-link-btn"]').trigger('click')
+    await flushPromises()
+    expect(writeTextMock).toHaveBeenCalledWith(window.location.href)
+    expect(card.text()).toContain('لینک کپی شد')
   })
 
   it('dismisses cleanly when the close button is pressed', async () => {

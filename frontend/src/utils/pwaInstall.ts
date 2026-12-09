@@ -1,7 +1,21 @@
 import { computed, ref } from 'vue'
-import { detectAndroidPlatform, detectIosPlatform, detectIosSafari } from './pwaPlatform'
+import {
+  buildAndroidChromeIntentUrl,
+  detectAndroidChrome,
+  detectAndroidNonChrome,
+  detectAndroidPlatform,
+  detectIosPlatform,
+  detectIosSafari,
+} from './pwaPlatform'
 
-export { detectAndroidPlatform, detectIosPlatform, detectIosSafari }
+export {
+  buildAndroidChromeIntentUrl,
+  detectAndroidChrome,
+  detectAndroidNonChrome,
+  detectAndroidPlatform,
+  detectIosPlatform,
+  detectIosSafari,
+}
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>
@@ -105,6 +119,8 @@ export function usePWAInstall() {
   const isIOS = computed(() => detectIosPlatform())
   const isIOSSafari = computed(() => detectIosSafari())
   const isAndroid = computed(() => detectAndroidPlatform())
+  const isAndroidChrome = computed(() => detectAndroidChrome())
+  const isAndroidNonChrome = computed(() => detectAndroidNonChrome())
 
   const installApp = async () => {
     const prompt = deferredPrompt.value || (window as PWAWindow).deferredPrompt
@@ -132,6 +148,8 @@ export function usePWAInstall() {
     isIOS,
     isIOSSafari,
     isAndroid,
+    isAndroidChrome,
+    isAndroidNonChrome,
     installApp,
   }
 }

@@ -166,6 +166,8 @@ describe('pwaInstall', () => {
       Object.defineProperty(window.navigator, 'maxTouchPoints', { configurable: true, value: 0 })
       expect(module.detectIosPlatform()).toBe(false)
       expect(module.detectAndroidPlatform()).toBe(true)
+      expect(module.detectAndroidChrome()).toBe(true)
+      expect(module.detectAndroidNonChrome()).toBe(false)
     } finally {
       Object.defineProperty(window, 'matchMedia', { configurable: true, value: originalMatchMedia })
       Object.defineProperty(window.navigator, 'userAgent', { configurable: true, value: originalUa })
@@ -175,5 +177,79 @@ describe('pwaInstall', () => {
       })
       Object.defineProperty(window.navigator, 'platform', { configurable: true, value: originalPlatform })
     }
+  })
+
+  it('distinguishes Android Chrome from Samsung Internet, Firefox, Edge, Opera, Mi Browser, Brave, and WebView', async () => {
+    const originalUa = window.navigator.userAgent
+    const originalBrave = (window.navigator as Navigator & { brave?: unknown }).brave
+    const originalUserAgentData = (window.navigator as Navigator & { userAgentData?: unknown }).userAgentData
+
+    try {
+      const module = await importFreshModule()
+
+      const chromeUas = [
+        'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36',
+        'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124 Safari/537.36',
+      ]
+      for (const ua of chromeUas) {
+        Object.defineProperty(window.navigator, 'userAgent', { configurable: true, value: ua })
+        expect(module.detectAndroidChrome()).toBe(true)
+        expect(module.detectAndroidNonChrome()).toBe(false)
+      }
+
+      const nonChromeUas = [
+        'Mozilla/5.0 (Linux; Android 14; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/26.0 Chrome/122.0.0.0 Mobile Safari/537.36',
+        'Mozilla/5.0 (Android 14; Mobile; rv:131.0) Gecko/131.0 Firefox/131.0',
+        'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 EdgA/131.0.0.0',
+        'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 OPR/84.0.0.0',
+        'Mozilla/5.0 (Linux; U; Android 13; en-us; Xiaomi) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/112.0.0.0 Mobile Safari/537.36 XiaoMi/MiuiBrowser/14.0',
+        'Mozilla/5.0 (Linux; Android 14; Pixel 8 Build/AP1A; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/131.0.0.0 Mobile Safari/537.36',
+        'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 Telegram',
+      ]
+      for (const ua of nonChromeUas) {
+        Object.defineProperty(window.navigator, 'userAgent', { configurable: true, value: ua })
+        expect(module.detectAndroidChrome()).toBe(false)
+        expect(module.detectAndroidNonChrome()).toBe(true)
+      }
+
+      Object.defineProperty(window.navigator, 'userAgent', {
+        configurable: true,
+        value:
+          'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36',
+      })
+      Object.defineProperty(window.navigator, 'brave', { configurable: true, value: { isBrave: async () => true } })
+      expect(module.detectAndroidChrome()).toBe(false)
+      expect(module.detectAndroidNonChrome()).toBe(true)
+      Object.defineProperty(window.navigator, 'brave', { configurable: true, value: undefined })
+
+      Object.defineProperty(window.navigator, 'userAgentData', {
+        configurable: true,
+        value: { brands: [{ brand: 'Samsung Internet' }, { brand: 'Chromium' }] },
+      })
+      expect(module.detectAndroidChrome()).toBe(false)
+      expect(module.detectAndroidNonChrome()).toBe(true)
+      Object.defineProperty(window.navigator, 'userAgentData', { configurable: true, value: undefined })
+
+      Object.defineProperty(window.navigator, 'userAgent', {
+        configurable: true,
+        value: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      })
+      expect(module.detectAndroidChrome()).toBe(false)
+      expect(module.detectAndroidNonChrome()).toBe(false)
+    } finally {
+      Object.defineProperty(window.navigator, 'userAgent', { configurable: true, value: originalUa })
+      Object.defineProperty(window.navigator, 'brave', { configurable: true, value: originalBrave })
+      Object.defineProperty(window.navigator, 'userAgentData', { configurable: true, value: originalUserAgentData })
+    }
+  })
+
+  it('builds safe Chrome Android intent URLs only for http/https URLs', async () => {
+    const module = await importFreshModule()
+    const intentUrl = module.buildAndroidChromeIntentUrl('https://coin.gold-trade.ir/login?a=1#frag')
+    expect(intentUrl).toBe(
+      'intent://coin.gold-trade.ir/login?a=1#frag#Intent;scheme=https;package=com.android.chrome;S.browser_fallback_url=https%3A%2F%2Fcoin.gold-trade.ir%2Flogin%3Fa%3D1%23frag;end',
+    )
+    expect(module.buildAndroidChromeIntentUrl('javascript:alert(1)')).toBeNull()
+    expect(module.buildAndroidChromeIntentUrl('')).toBeNull()
   })
 })

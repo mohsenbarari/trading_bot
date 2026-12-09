@@ -37,7 +37,16 @@ import { toPersianDigits } from '../constants/offerOvertimeCopy'
 import { getStorageCacheSize } from '../composables/useStorageCacheMetrics'
 import { isThemePreference, setThemePreference, themePreference } from '../composables/useTheme'
 import { usePWAInstall } from '../utils/pwaInstall'
-import { detectIosPlatform } from '../utils/pwaPlatform'
+import {
+  ANDROID_OPEN_CHROME_DESCRIPTION,
+  ANDROID_OPEN_CHROME_TITLE,
+  IOS_SAFARI_INSTALL_STEPS,
+  IOS_SAFARI_NON_SAFARI_NOTICE,
+  buildAndroidChromeIntentUrl,
+  detectAndroidNonChrome,
+  detectIosPlatform,
+  detectIosSafari,
+} from '../utils/pwaPlatform'
 import { apiFetch, forceLogout } from '../utils/auth'
 import { storeLocalLogoutReceipt, type LocalLogoutOutcome } from '../utils/localLogoutReceipt'
 import { useNotificationStore } from '../stores/notifications'
@@ -88,8 +97,14 @@ const logoutDialogOpen = ref(false)
 const logoutBusy = ref(false)
 const logoutError = ref('')
 const iosInstallGuideOpen = ref(false)
+const chromeInstallGuideOpen = ref(false)
 
 const isIOS = computed(() => detectIosPlatform())
+const isIOSSafari = computed(() => detectIosSafari())
+const isAndroidNonChrome = computed(() => detectAndroidNonChrome())
+const chromeIntentUrl = computed(() =>
+  typeof window !== 'undefined' ? buildAndroidChromeIntentUrl(window.location.href) : null,
+)
 
 const user = computed(() => currentUserSummary.value)
 const displayName = computed(
@@ -134,7 +149,14 @@ const unreadCount = computed(() => {
   return typeof count === 'number' && Number.isFinite(count) && count > 0 ? count : 0
 })
 const unreadBadgeLabel = computed(() => toPersianDigits(unreadCount.value))
-const canInstallApp = computed(() => !isInstalled.value && (isInstallable.value || isIOS.value))
+const canInstallApp = computed(
+  () => !isInstalled.value && (isIOS.value || isAndroidNonChrome.value || isInstallable.value),
+)
+const installRowDescription = computed(() =>
+  isAndroidNonChrome.value
+    ? 'برای نصب تک‌کلیکی، در Google Chrome باز کنید.'
+    : 'روی صفحه اصلی بگذارید تا مثل یک برنامه باز شود.',
+)
 
 const pushStatusLabel = computed(() => {
   if (pushState.value === 'checking') return 'در حال بررسی'
@@ -246,6 +268,10 @@ function onThemeSelect(value: string) {
 async function onInstallSelect() {
   if (isIOS.value) {
     iosInstallGuideOpen.value = true
+    return
+  }
+  if (isAndroidNonChrome.value) {
+    chromeInstallGuideOpen.value = true
     return
   }
   await installApp()
@@ -445,7 +471,7 @@ onMounted(() => {
             class="hub-action account-install-row"
             interactive
             title="نصب اپلیکیشن"
-            description="روی صفحه اصلی بگذارید تا مثل یک برنامه باز شود."
+            :description="installRowDescription"
             @select="onInstallSelect"
           >
             <template #leading>
@@ -581,9 +607,34 @@ onMounted(() => {
       panel-class="account-install-sheet"
       @close="iosInstallGuideOpen = false"
     >
-      <p class="account-install-guide">
-        در سافاری دکمه اشتراک را بزنید و «افزودن به صفحه اصلی» را انتخاب کنید.
+      <p v-if="!isIOSSafari" class="account-install-notice" role="note">
+        {{ IOS_SAFARI_NON_SAFARI_NOTICE }}
       </p>
+      <ol class="account-install-steps">
+        <li v-for="step in IOS_SAFARI_INSTALL_STEPS" :key="step.id">
+          {{ step.text }}
+        </li>
+      </ol>
+    </AppBottomSheet>
+
+    <AppBottomSheet
+      :open="chromeInstallGuideOpen"
+      :title="ANDROID_OPEN_CHROME_TITLE"
+      close-label="بستن"
+      panel-class="account-install-chrome-sheet"
+      @close="chromeInstallGuideOpen = false"
+    >
+      <p class="account-install-guide">
+        {{ ANDROID_OPEN_CHROME_DESCRIPTION }}
+      </p>
+      <a
+        v-if="chromeIntentUrl"
+        :href="chromeIntentUrl"
+        class="account-install-chrome-btn"
+        data-test="account-pwa-open-chrome-btn"
+      >
+        باز کردن در Chrome
+      </a>
     </AppBottomSheet>
   </div>
 </template>
@@ -761,6 +812,47 @@ onMounted(() => {
   color: var(--md-sys-color-on-surface);
   font-size: var(--md-sys-typescale-body-medium-size);
   line-height: 1.9;
+}
+
+.account-install-notice {
+  margin: 0 0 0.75rem;
+  padding: 0.6rem 0.75rem;
+  border-radius: var(--md-sys-shape-corner-medium);
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
+  font-size: var(--md-sys-typescale-body-small-size);
+  line-height: 1.7;
+}
+
+.account-install-steps {
+  display: grid;
+  gap: 0.6rem;
+  margin: 0;
+  padding-inline-start: 1.2rem;
+  color: var(--md-sys-color-on-surface);
+  font-size: var(--md-sys-typescale-body-medium-size);
+  line-height: 1.85;
+}
+
+.account-install-chrome-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: 48px;
+  margin-top: 0.9rem;
+  padding: 0.65rem 1rem;
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
+  font-size: var(--md-sys-typescale-label-large-size);
+  font-weight: 700;
+  text-decoration: none;
+}
+
+.account-install-chrome-btn:focus-visible {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: 2px;
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -1,7 +1,14 @@
 <script setup lang="ts">
 import { ref, onBeforeUnmount, onMounted, computed, watch } from 'vue'
 import { usePWAInstall } from '../utils/pwaInstall'
-import { detectIosPlatform } from '../utils/pwaPlatform'
+import {
+  ANDROID_OPEN_CHROME_DESCRIPTION,
+  ANDROID_OPEN_CHROME_TITLE,
+  IOS_SAFARI_INSTALL_GUIDE_TEXT,
+  buildAndroidChromeIntentUrl,
+  detectAndroidNonChrome,
+  detectIosPlatform,
+} from '../utils/pwaPlatform'
 import { isSecurityLayerActive } from '../utils/securityLayerState'
 import AppBottomSheet from './ui/AppBottomSheet.vue'
 import AppButton from './ui/AppButton.vue'
@@ -19,19 +26,26 @@ const PROMPT_DISMISS_TTL_MS = 24 * 60 * 60 * 1000
 type IOSNavigator = Navigator & { standalone?: boolean }
 
 const isIOS = computed(() => detectIosPlatform())
+const isAndroidNonChrome = computed(() => detectAndroidNonChrome())
 
-const INSTALL_STEP_GUIDE =
-  'در سافاری دکمه اشتراک را بزنید و «افزودن به صفحه اصلی» را انتخاب کنید.'
+const INSTALL_STEP_GUIDE = IOS_SAFARI_INSTALL_GUIDE_TEXT
+
+const sheetTitle = computed(() =>
+  isAndroidNonChrome.value ? ANDROID_OPEN_CHROME_TITLE : 'نصب روی صفحه اصلی',
+)
 
 const installCopy = computed(() => {
   if (isIOS.value) {
     // The sheet description stays distinct from the step-by-step guide so the
     // instructions are never duplicated verbatim.
     return showIosGuide.value
-      ? 'مراحل نصب در سافاری:'
+      ? 'مراحل نصب در آخرین نسخه Safari:'
       : 'برای افزودن نسخه وب روی آیفون، دکمه راهنما را بزنید.'
   }
-  return 'روی صفحه اصلی بگذارید تا مثل یک برنامه باز شود.'
+  if (isAndroidNonChrome.value) {
+    return ANDROID_OPEN_CHROME_DESCRIPTION
+  }
+  return 'با یک لمس روی صفحه اصلی نصب کنید تا مانند اپلیکیشن مستقل باز شود.'
 })
 
 const wasRecentlyDismissed = () => {
@@ -56,10 +70,13 @@ const maybeShowOverlay = () => {
     return
   }
 
-  const shouldShowForAndroid = isInstallable.value
+  const shouldShowForAndroidNonChrome = isAndroidNonChrome.value
+  const shouldShowForInstallable = !isAndroidNonChrome.value && isInstallable.value
   const shouldShowForIOS = isIOS.value && !(window.navigator as IOSNavigator).standalone
 
-  showOverlay.value = (shouldShowForAndroid || shouldShowForIOS) && !wasRecentlyDismissed()
+  showOverlay.value =
+    (shouldShowForAndroidNonChrome || shouldShowForInstallable || shouldShowForIOS) &&
+    !wasRecentlyDismissed()
 }
 
 const handleInstallReady = () => {
@@ -116,6 +133,15 @@ const handleInstall = async () => {
     showIosGuide.value = true
     return
   }
+  if (isAndroidNonChrome.value) {
+    const chromeUrl =
+      typeof window !== 'undefined' ? buildAndroidChromeIntentUrl(window.location.href) : null
+    if (chromeUrl) {
+      window.location.assign(chromeUrl)
+    }
+    dismiss()
+    return
+  }
   try {
     const success = await installApp()
     if (success) {
@@ -132,7 +158,7 @@ const handleInstall = async () => {
 <template>
   <AppBottomSheet
     :open="showOverlay"
-    title="نصب روی صفحه اصلی"
+    :title="sheetTitle"
     :description="installCopy"
     :show-close="false"
     close-label="بعداً"
@@ -151,7 +177,7 @@ const handleInstall = async () => {
     <template #actions>
       <AppButton class="pwa-action-dismiss" variant="ghost" @click="dismiss">بعداً</AppButton>
       <AppButton class="pwa-action-install" @click="handleInstall">
-        {{ isIOS ? 'راهنما' : 'نصب' }}
+        {{ isIOS ? 'راهنما' : isAndroidNonChrome ? 'باز کردن در Chrome' : 'نصب' }}
       </AppButton>
     </template>
   </AppBottomSheet>

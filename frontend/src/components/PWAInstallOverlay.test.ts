@@ -152,13 +152,15 @@ describe('PWAInstallOverlay.vue', () => {
     await flushPromises()
 
     expect(pwaOverlayMocks.installAppMock).not.toHaveBeenCalled()
-    expect(document.body.textContent).toContain('در سافاری دکمه اشتراک را بزنید')
+    expect(document.body.textContent).toContain('•••')
+    expect(document.body.textContent).toContain('View More')
+    expect(document.body.textContent).toContain('افزودن به صفحه اصلی')
     wrapper.unmount()
   })
 
   it('keeps the iOS description distinct from the single step-by-step guide', async () => {
     setUserAgent(
-      'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Version/17.0 Mobile/15E148 Safari/604.1',
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 Version/26.0 Mobile/15E148 Safari/604.1',
     )
 
     const wrapper = mountEligiblePrompt()
@@ -176,12 +178,53 @@ describe('PWAInstallOverlay.vue', () => {
 
     const guideParagraphs = document.body.querySelectorAll('.pwa-install-guide')
     expect(guideParagraphs).toHaveLength(1)
-    expect(guideParagraphs[0]?.textContent).toContain(
-      'در سافاری دکمه اشتراک را بزنید و «افزودن به صفحه اصلی» را انتخاب کنید.',
-    )
-    expect(sheet?.textContent).toContain('مراحل نصب در سافاری:')
+    expect(guideParagraphs[0]?.textContent).toContain('View More')
+    expect(guideParagraphs[0]?.textContent).toContain('افزودن به صفحه اصلی')
+    expect(guideParagraphs[0]?.textContent).toContain('Open as Web App')
+    expect(sheet?.textContent).toContain('مراحل نصب در آخرین نسخه Safari:')
 
     wrapper.unmount()
+  })
+
+  it('prompts Android non-Chrome browsers to open in Chrome even if beforeinstallprompt fired', async () => {
+    const originalLocation = window.location
+    const assignMock = vi.fn()
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: {
+        ...originalLocation,
+        href: 'https://coin.gold-trade.ir/dashboard',
+        assign: assignMock,
+      },
+    })
+
+    try {
+      setUserAgent(
+        'Mozilla/5.0 (Linux; Android 14; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/26.0 Chrome/122.0.0.0 Mobile Safari/537.36',
+      )
+      pwaOverlayMocks.isInstallable.value = true
+
+      const wrapper = mountEligiblePrompt()
+      await vi.advanceTimersByTimeAsync(4000)
+      await flushPromises()
+
+      const sheet = document.body.querySelector<HTMLElement>('.pwa-install-sheet')
+      expect(sheet?.textContent).toContain('در Google Chrome باز کنید')
+      const action = getInstallAction('.pwa-action-install')
+      expect(action.textContent).toContain('باز کردن در Chrome')
+
+      action.click()
+      await flushPromises()
+
+      expect(pwaOverlayMocks.installAppMock).not.toHaveBeenCalled()
+      expect(assignMock).toHaveBeenCalledWith(
+        expect.stringMatching(/^intent:\/\/coin\.gold-trade\.ir\/dashboard#Intent;.*package=com\.android\.chrome/),
+      )
+      expect(getInstallLayer()).toBeNull()
+      wrapper.unmount()
+    } finally {
+      Object.defineProperty(window, 'location', { configurable: true, value: originalLocation })
+    }
   })
 
   it('declares the teleported sheet hooks in an unscoped style block', () => {

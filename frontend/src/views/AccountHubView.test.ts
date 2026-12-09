@@ -546,22 +546,65 @@ describe('AccountHubView.vue', () => {
     )
   })
 
-  it('offers the install row only while the app is installable', async () => {
-    accountHubMocks.currentUserSummary.value = authoritativeUser()
+  it('offers the install row only while the app is installable and shows latest iOS / Open-in-Chrome sheets', async () => {
+    const originalUa = window.navigator.userAgent
+    const originalMaxTouchPoints = window.navigator.maxTouchPoints
 
-    const hiddenWrapper = await mountView()
-    expect(hiddenWrapper.find('.account-install-row').exists()).toBe(false)
-    hiddenWrapper.unmount()
+    try {
+      accountHubMocks.currentUserSummary.value = authoritativeUser()
+      Object.defineProperty(window.navigator, 'userAgent', {
+        configurable: true,
+        value: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+      })
+      Object.defineProperty(window.navigator, 'maxTouchPoints', { configurable: true, value: 0 })
 
-    accountHubMocks.pwa.isInstallable.value = true
-    const installableWrapper = await mountView()
-    await installableWrapper.get('.account-install-row').trigger('click')
-    expect(accountHubMocks.pwa.installApp).toHaveBeenCalledTimes(1)
-    installableWrapper.unmount()
+      const hiddenWrapper = await mountView()
+      expect(hiddenWrapper.find('.account-install-row').exists()).toBe(false)
+      hiddenWrapper.unmount()
 
-    accountHubMocks.pwa.isInstalled.value = true
-    const installedWrapper = await mountView()
-    expect(installedWrapper.find('.account-install-row').exists()).toBe(false)
+      accountHubMocks.pwa.isInstallable.value = true
+      const installableWrapper = await mountView()
+      await installableWrapper.get('.account-install-row').trigger('click')
+      expect(accountHubMocks.pwa.installApp).toHaveBeenCalledTimes(1)
+      installableWrapper.unmount()
+
+      accountHubMocks.pwa.isInstallable.value = false
+      Object.defineProperty(window.navigator, 'userAgent', {
+        configurable: true,
+        value:
+          'Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 Version/26.0 Mobile/15E148 Safari/604.1',
+      })
+      const iosWrapper = await mountView()
+      await iosWrapper.get('.account-install-row').trigger('click')
+      await flushPromises()
+      expect(document.body.textContent).toContain('View More')
+      expect(document.body.textContent).toContain('Open as Web App')
+      iosWrapper.unmount()
+
+      Object.defineProperty(window.navigator, 'userAgent', {
+        configurable: true,
+        value: 'Mozilla/5.0 (Android 14; Mobile; rv:131.0) Gecko/131.0 Firefox/131.0',
+      })
+      const nonChromeWrapper = await mountView()
+      await nonChromeWrapper.get('.account-install-row').trigger('click')
+      await flushPromises()
+      const chromeLink = document.body.querySelector<HTMLAnchorElement>(
+        '[data-test="account-pwa-open-chrome-btn"]',
+      )
+      expect(chromeLink).not.toBeNull()
+      expect(chromeLink?.getAttribute('href')).toMatch(/^intent:\/\/.*package=com\.android\.chrome/)
+      nonChromeWrapper.unmount()
+
+      accountHubMocks.pwa.isInstalled.value = true
+      const installedWrapper = await mountView()
+      expect(installedWrapper.find('.account-install-row').exists()).toBe(false)
+    } finally {
+      Object.defineProperty(window.navigator, 'userAgent', { configurable: true, value: originalUa })
+      Object.defineProperty(window.navigator, 'maxTouchPoints', {
+        configurable: true,
+        value: originalMaxTouchPoints,
+      })
+    }
   })
 
   it('does not invent identity or active status when the account request fails', async () => {
