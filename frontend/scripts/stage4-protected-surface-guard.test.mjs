@@ -298,7 +298,7 @@ describe('Stage 4 protected surface baseline', () => {
       protectedJalaliConsumers: 1,
       stage7JalaliOptIns: 4,
       protectedEmptyStateConsumers: 4,
-      stage7EmptyStateOptIns: 21,
+      stage7EmptyStateOptIns: 19,
     })
   })
 

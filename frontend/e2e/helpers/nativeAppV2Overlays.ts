@@ -46,6 +46,7 @@ export const OVERLAY_INVENTORY: OverlayRecord[] = [
   { id: 'customer-workspace-confirm', file: 'frontend/src/views/CustomerWorkspaceView.vue', family: 'operations', role: 'dialog', name: 'تأیید مشتری', modal: true, escapeCloses: true, marketProtected: false, notes: 'AppConfirmDialog' },
   { id: 'accountant-workspace-confirm', file: 'frontend/src/views/AccountantWorkspaceView.vue', family: 'operations', role: 'dialog', name: 'تأیید حسابدار', modal: true, escapeCloses: true, marketProtected: false, notes: 'AppConfirmDialog' },
   { id: 'public-profile-sheet', file: 'frontend/src/components/PublicProfile.vue', family: 'profile', role: 'dialog', name: 'پروفایل', modal: true, escapeCloses: true, marketProtected: false, notes: 'profile overlay' },
+  { id: 'profile-history-filter-sheet', file: 'frontend/src/components/profile/ProfileTradeHistoryPanel.vue', family: 'profile', role: 'dialog', name: 'فیلتر تاریخچه معاملات', modal: true, escapeCloses: true, marketProtected: false, notes: 'AppBottomSheet' },
   { id: 'user-profile-sheet', file: 'frontend/src/components/UserProfile.vue', family: 'profile', role: 'dialog', name: 'پروفایل', modal: true, escapeCloses: true, marketProtected: false, notes: 'profile overlay' },
   { id: 'market-view-overlays', file: 'frontend/src/views/MarketView.vue', family: 'market-protected', role: 'dialog', name: 'بازار', modal: true, escapeCloses: true, marketProtected: true, notes: 'Market interiors; no behavior change' },
 ]

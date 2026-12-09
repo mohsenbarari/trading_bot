@@ -60,7 +60,7 @@ const stage7EmptyStateConsumerSources = [
   'src/views/SettingsView.vue',
   'src/views/OperationsView.vue',
   'src/views/AccountantWorkspaceView.vue',
-  'src/components/PublicProfile.vue',
+  'src/components/profile/ProfileTradeHistoryPanel.vue',
   'src/components/CommodityManager.vue',
   'src/components/UserManager.vue',
   'src/components/CreateInvitationView.vue',

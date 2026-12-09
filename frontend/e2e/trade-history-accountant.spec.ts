@@ -1021,6 +1021,9 @@ test.describe('Trade history accountant context', () => {
     expect(presetExportUrl.searchParams.get('from_date')).toBe(presetUrl.searchParams.get('from_date'))
     expect(presetExportUrl.searchParams.get('to_date')).toBe(presetUrl.searchParams.get('to_date'))
 
+    await profileView.getByRole('button', { name: 'فیلترهای پیشرفته' }).click()
+    const filterSheet = page.getByRole('dialog', { name: 'فیلتر تاریخچه معاملات' })
+    await expect(filterSheet).toBeVisible({ timeout: 30000 })
     await setHistoryDatePicker(page, 'history-from-date', fixture.wideFromDate)
     await setHistoryDatePicker(page, 'history-to-date', fixture.wideToDate)
     const customResponsePromise = page.waitForResponse((response) => {
@@ -1028,7 +1031,7 @@ test.describe('Trade history accountant context', () => {
       const url = new URL(response.url())
       return url.pathname === '/api/trades/my/page' && url.searchParams.get('from_date') === fixture.wideFromDate && url.searchParams.get('to_date') === fixture.wideToDate
     })
-    await page.getByRole('button', { name: 'اعمال فیلتر' }).click()
+    await filterSheet.getByRole('button', { name: 'اعمال فیلتر' }).click()
     await customResponsePromise
 
     await expect.poll(async () => page.locator('.mini-trade-card').count(), { timeout: 30000 }).toBe(4)

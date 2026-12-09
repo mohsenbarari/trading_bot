@@ -5,9 +5,19 @@ import PublicProfile from '../components/PublicProfile.vue'
 import { AppButton, AppErrorState, AppLoadingState, AppPage } from '../components/ui'
 import { apiFetch } from '../utils/auth'
 import { routeRequestJson } from '../utils/routeRequest'
+import { useSafeBack } from '../composables/useSafeBack'
 
 const router = useRouter()
 const route = useRoute()
+// A self profile belongs to /account, while a public profile falls back to the
+// Market home. Both fallbacks are history-aware, so the browser back button
+// never bounces between the same two entries.
+const { goBack: goBackSelfProfile } = useSafeBack({ name: 'account' })
+const { goBack: goBackPublicProfile } = useSafeBack({ name: 'home' })
+
+function goBack() {
+  return isSelfRoute.value ? goBackSelfProfile() : goBackPublicProfile()
+}
 
 const jwtToken = computed(() => localStorage.getItem('auth_token'))
 const apiBaseUrl = computed(() => import.meta.env.VITE_API_BASE_URL || '')
@@ -98,9 +108,7 @@ function handleNavigate(
         name: 'admin-user-profile',
         params: { id: String(payload.userId) },
       })
-      return
     }
-    router.push({ name: 'account-storage' })
     return
   }
 
@@ -135,16 +143,7 @@ function handleNavigate(
   }
 
   if (view === 'home') {
-    if (isSelfRoute.value) {
-      router.push({ name: 'account' })
-      return
-    }
-    const canGoBack = typeof window !== 'undefined' && Boolean(window.history.state?.back)
-    if (canGoBack) {
-      router.back()
-      return
-    }
-    router.push('/')
+    goBack()
   }
 }
 
@@ -233,7 +232,7 @@ onMounted(async () => {
         message="اطلاعات کاربر نامعتبر است."
       >
         <template #actions>
-          <AppButton type="button" @click="router.push('/')">بازگشت به خانه</AppButton>
+          <AppButton type="button" @click="goBack()">بازگشت به خانه</AppButton>
         </template>
       </AppErrorState>
       <div v-else-if="isSelfRoute && currentUserLoading" class="loading-container">
@@ -249,7 +248,7 @@ onMounted(async () => {
 .public-profile-view {
   display: flex;
   flex-direction: column;
-  gap: var(--ds-section-gap);
+  gap: 0.75rem;
   min-height: 100%;
   min-width: 0;
 }

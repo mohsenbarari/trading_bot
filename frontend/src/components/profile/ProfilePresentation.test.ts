@@ -2,9 +2,11 @@ import { mount } from '@vue/test-utils'
 import { describe, expect, it } from 'vitest'
 import { MessageCircle } from 'lucide-vue-next'
 import ProfileActions from './ProfileActions.vue'
+import ProfileContactSection from './ProfileContactSection.vue'
 import ProfileIdentityHeader from './ProfileIdentityHeader.vue'
 import ProfilePresence from './ProfilePresence.vue'
 import ProfileSummary from './ProfileSummary.vue'
+import ProfileTradeHistoryPanel from './ProfileTradeHistoryPanel.vue'
 
 describe('profile presentation primitives', () => {
   it('renders self, public, and admin identity headers with the same chrome', async () => {
@@ -100,5 +102,82 @@ describe('profile presentation primitives', () => {
     expect(summary.text()).not.toContain('سطح')
     await actions.get('.profile-action-card').trigger('click')
     expect(actions.emitted('select')?.[0]?.[0]).toMatchObject({ key: 'message' })
+  })
+
+  it('renders the contact section with a raw phone value and a single address error', async () => {
+    const contact = mount(ProfileContactSection, {
+      props: {
+        mobileNumber: '09120000000',
+        address: 'تهران، خیابان نمونه',
+        isOwnProfile: true,
+      },
+    })
+
+    const phoneValue = contact.get('.info-row .value')
+    expect(phoneValue.attributes('dir')).toBe('ltr')
+    expect(phoneValue.text()).toBe('09120000000')
+    expect(contact.get('.address-value').text()).toBe('تهران، خیابان نمونه')
+
+    await contact.get('.address-edit-trigger').trigger('click')
+    expect(contact.emitted('start-address-edit')).toHaveLength(1)
+
+    await contact.setProps({
+      addressEditing: true,
+      addressError: 'آدرس باید حداقل ۵ کاراکتر داشته باشد.',
+    })
+
+    expect(contact.findAll('.ui-form-field__error')).toHaveLength(1)
+    expect(contact.findAll('.address-error-text')).toHaveLength(0)
+    expect(
+      contact.findAll('[role="alert"]').filter((node) => node.text().includes('آدرس باید حداقل ۵ کاراکتر داشته باشد.')),
+    ).toHaveLength(1)
+
+    await contact.get('.address-edit-form').trigger('submit')
+    expect(contact.emitted('save-address')).toHaveLength(1)
+
+    const cancelButton = contact.findAll('button').find((node) => node.text() === 'انصراف')
+    expect(cancelButton).toBeTruthy()
+    await cancelButton!.trigger('click')
+    expect(contact.emitted('cancel-address-edit')).toHaveLength(1)
+  })
+
+  it('renders trade history cards in Toman with Persian digits and ASCII trade numbers', () => {
+    const panel = mount(ProfileTradeHistoryPanel, {
+      props: {
+        title: 'تاریخچه معاملات من',
+        emptyText: 'هنوز هیچ معامله‌ای انجام نداده‌اید.',
+        hasLoadedOnce: true,
+        profileUserId: 50,
+        perspectiveUserId: 50,
+        shouldHideCustomerTradeRelationshipDetails: true,
+        trades: [
+          {
+            id: 1,
+            trade_number: 10001,
+            created_at: '2026-05-20T09:00:00Z',
+            quantity: 1200,
+            commodity_name: 'سکه',
+            price: 111000,
+            trade_type: 'SELL',
+            settlement_type: 'tomorrow',
+            counterparty_name: 'خریدار بیرونی',
+            offer_user_id: 50,
+            offer_user_name: 'owner50',
+            responder_user_id: 90,
+            responder_user_name: 'partner90',
+          },
+        ],
+      },
+    })
+
+    expect(panel.get('.trade-number').text()).toBe('#10001')
+    expect(panel.get('.trade-price').text()).toBe('۱۱۱٬۰۰۰ تومان')
+    expect(panel.get('.trade-price').text()).not.toContain('ریال')
+    expect(panel.get('.trade-amount').text()).toBe('۱٬۲۰۰ عدد')
+    expect(panel.get('.trade-settlement').text()).toBe('فردایی')
+    expect(panel.get('.trade-settlement').classes()).toContain('trade-settlement--tomorrow')
+    expect(panel.get('.trade-badge').text()).toBe('خرید')
+    expect(panel.get('.trade-badge').classes()).toContain('buy')
+    expect(panel.find('.profile-link-btn').exists()).toBe(false)
   })
 })

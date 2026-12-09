@@ -710,14 +710,14 @@ const DESCRIPTORS = {
       }),
       empty: noListInventory(
         'public-profile',
-        'frontend/src/views/PublicProfileView.vue',
-        'PublicProfileView',
+        'frontend/src/views/ProfileWorkspaceView.vue',
+        'ProfileWorkspaceView',
       ),
       normal: yes({ settle: '.public-profile, .app-route-v2-scope' }),
       dense: noListInventory(
         'public-profile',
-        'frontend/src/views/PublicProfileView.vue',
-        'PublicProfileView',
+        'frontend/src/views/ProfileWorkspaceView.vue',
+        'ProfileWorkspaceView',
       ),
       error: yes({ selector: '[role="alert"]' }),
       slow: yes({
@@ -727,8 +727,8 @@ const DESCRIPTORS = {
       offline: yes({ selector: '[role="alert"]' }),
       stale: noListInventory(
         'public-profile',
-        'frontend/src/views/PublicProfileView.vue',
-        'PublicProfileView',
+        'frontend/src/views/ProfileWorkspaceView.vue',
+        'ProfileWorkspaceView',
       ),
     },
     touch: yes({
@@ -744,17 +744,17 @@ const DESCRIPTORS = {
       loading: identityPageData('.loading-container, .ui-loading-state', {
         settle: '.app-route-v2-scope, .loading-container',
       }),
-      empty: noListInventory('profile', 'frontend/src/views/ProfileView.vue', 'ProfileView'),
+      empty: noListInventory('profile', 'frontend/src/views/ProfileWorkspaceView.vue', 'ProfileWorkspaceView'),
       normal: yes({ settle: '.app-route-v2-scope, main' }),
-      dense: noListInventory('profile', 'frontend/src/views/ProfileView.vue', 'ProfileView'),
+      dense: noListInventory('profile', 'frontend/src/views/ProfileWorkspaceView.vue', 'ProfileWorkspaceView'),
       error: identityPageData('.profile-load-error, [role="alert"]'),
       slow: identityPageData('.loading-container, .ui-loading-state'),
       offline: productNa(
         'ProfileView catch path shows a generic load error; there is no distinct offline identity contract.',
-        'frontend/src/views/ProfileView.vue',
+        'frontend/src/views/ProfileWorkspaceView.vue',
         'loadCurrentUser',
       ),
-      stale: noListInventory('profile', 'frontend/src/views/ProfileView.vue', 'ProfileView'),
+      stale: noListInventory('profile', 'frontend/src/views/ProfileWorkspaceView.vue', 'ProfileWorkspaceView'),
     },
     touch: yes({
       selector: 'a[href="/account"], .bottom-nav-wrapper a[href="/account"]',

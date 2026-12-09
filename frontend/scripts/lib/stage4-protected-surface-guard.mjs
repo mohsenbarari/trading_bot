@@ -52,6 +52,7 @@ export const STAGE4_SHARED_DEPENDENCY_ISOLATION_PATHS = Object.freeze([
   TRADING_SETTINGS_PATH,
   'frontend/src/components/UserProfile.vue',
   'frontend/src/components/PublicProfile.vue',
+  'frontend/src/components/profile/ProfileTradeHistoryPanel.vue',
   'frontend/src/views/MarketView.vue',
   'frontend/src/components/CreateChannelView.vue',
   'frontend/src/views/NotificationsView.vue',
@@ -66,7 +67,7 @@ export const STAGE4_SHARED_DEPENDENCY_ISOLATION_PATHS = Object.freeze([
 
 const STAGE7_JALALI_CONSUMER_PATHS = Object.freeze([
   'frontend/src/components/UserProfile.vue',
-  'frontend/src/components/PublicProfile.vue',
+  'frontend/src/components/profile/ProfileTradeHistoryPanel.vue',
 ])
 
 const PROTECTED_EMPTY_STATE_CONSUMER_PATHS = Object.freeze([
@@ -80,7 +81,7 @@ const STAGE7_EMPTY_STATE_CONSUMER_PATHS = Object.freeze([
   'frontend/src/views/SettingsView.vue',
   'frontend/src/views/OperationsView.vue',
   'frontend/src/views/AccountantWorkspaceView.vue',
-  'frontend/src/components/PublicProfile.vue',
+  'frontend/src/components/profile/ProfileTradeHistoryPanel.vue',
   'frontend/src/components/CommodityManager.vue',
   'frontend/src/components/UserManager.vue',
   'frontend/src/components/CreateInvitationView.vue',

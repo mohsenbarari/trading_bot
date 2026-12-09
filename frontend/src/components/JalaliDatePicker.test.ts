@@ -28,7 +28,7 @@ const protectedTradingSettingsSource = readFileSync(
 )
 const stage7ConsumerSources = [
   readFileSync(resolve(process.cwd(), 'src/components/UserProfile.vue'), 'utf8'),
-  readFileSync(resolve(process.cwd(), 'src/components/PublicProfile.vue'), 'utf8'),
+  readFileSync(resolve(process.cwd(), 'src/components/profile/ProfileTradeHistoryPanel.vue'), 'utf8'),
 ]
 
 function jalaliDatePickerTags(source: string) {

@@ -952,10 +952,8 @@ test.describe('customer owner lifecycle', () => {
       timeout: 30000,
     })
 
-    await page
-      .locator('.owner-profile-section .settings-btn')
-      .filter({ hasText: 'مشتریان' })
-      .click()
+    // Owner operations live in their own workspace, not as profile shortcuts.
+    await page.goto('/operations/customers')
     await page.waitForURL(/\/operations\/customers(?:\?.*)?$/)
     const workspace = page.locator('.customer-workspace-view')
     await expect(workspace).toBeVisible({ timeout: 30000 })
