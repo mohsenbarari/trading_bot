@@ -138,7 +138,6 @@
               id="chat-header-menu"
               class="header-dropdown-menu"
               role="menu"
-              v-click-outside="closeMenuAndRestoreFocus"
               @keydown.esc.stop.prevent="closeMenuAndRestoreFocus"
             >
               <div class="header-menu-section-label">اقدام اصلی</div>
@@ -177,7 +176,6 @@
             id="chat-header-menu"
             class="header-dropdown-menu"
             role="menu"
-            v-click-outside="closeMenuAndRestoreFocus"
             @keydown.esc.stop.prevent="closeMenuAndRestoreFocus"
           >
             <div class="header-menu-section-label">ارتباط</div>
@@ -224,7 +222,6 @@
             id="chat-header-menu"
             class="header-dropdown-menu"
             role="menu"
-            v-click-outside="closeMenuAndRestoreFocus"
             @keydown.esc.stop.prevent="closeMenuAndRestoreFocus"
           >
             <div class="header-menu-section-label">اقدام اصلی</div>
@@ -497,16 +494,20 @@ function formatDateForSeparator(dateString: string) {
   top: 0;
   left: 0;
   right: 0;
-  height: var(--messenger-header-height, 56px);
+  box-sizing: border-box;
+  height: auto;
+  min-height: calc(var(--messenger-header-height, 56px) + env(safe-area-inset-top, 0px));
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-inline: 8px;
+  padding-bottom: 0;
   z-index: 1000;
   display: flex;
   align-items: center;
-  padding: 0 8px;
-  background: rgba(242, 242, 247, 0.92);
+  background: color-mix(in srgb, var(--md-sys-color-surface) 92%, transparent);
   backdrop-filter: saturate(180%) blur(16px);
   -webkit-backdrop-filter: saturate(180%) blur(16px);
   box-shadow: none;
-  border-bottom: 1px solid var(--messenger-border-subtle, rgba(60, 60, 67, 0.18));
+  border-bottom: 1px solid var(--messenger-border-subtle, var(--md-sys-color-outline-variant));
   gap: 8px;
   direction: rtl;
 }
@@ -519,21 +520,21 @@ function formatDateForSeparator(dateString: string) {
   display: flex;
   align-items: center;
   justify-content: center;
-  border-radius: var(--messenger-radius-control, 8px);
-  transition: background var(--messenger-motion-standard, 180ms);
-  color: var(--messenger-text-strong, #1f2937);
+  border-radius: var(--messenger-radius-control, var(--md-sys-shape-corner-medium));
+  transition: background var(--messenger-motion-standard, 250ms) var(--md-sys-motion-easing-standard, ease);
+  color: var(--messenger-text-strong, var(--md-sys-color-on-surface));
   width: var(--messenger-touch-target, 48px);
   height: var(--messenger-touch-target, 48px);
   flex-shrink: 0;
 }
 
 .header-btn svg { width: 24px; height: 24px; }
-.header-btn:hover { background: var(--messenger-action-hover-bg, rgba(15, 23, 42, 0.05)); }
-.header-btn:active { background: rgba(15, 23, 42, 0.1); }
+.header-btn:hover { background: var(--messenger-action-hover-bg, color-mix(in srgb, var(--md-sys-color-on-surface) 8%, transparent)); }
+.header-btn:active { background: color-mix(in srgb, var(--md-sys-color-on-surface) 14%, transparent); }
 .header-btn:focus-visible,
 .header-identity:focus-visible,
 .header-menu-item:focus-visible {
-  outline: 3px solid color-mix(in srgb, var(--messenger-accent, #f59e0b) 42%, transparent);
+  outline: 3px solid color-mix(in srgb, var(--messenger-accent, var(--md-sys-color-primary)) 42%, transparent);
   outline-offset: 2px;
 }
 
@@ -561,8 +562,8 @@ function formatDateForSeparator(dateString: string) {
   width: 40px;
   height: 40px;
   border-radius: 50%;
-  background: var(--messenger-accent, #f59e0b);
-  color: var(--ds-on-primary, #111827);
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -577,13 +578,13 @@ function formatDateForSeparator(dateString: string) {
 }
 
 .header-avatar.channel-avatar {
-  background: var(--ds-primary-100, #fef3c7);
-  color: var(--ds-primary-700, #b45309);
+  background: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
 }
 
 .header-avatar.group-avatar {
-  background: var(--ds-primary-100, #fef3c7);
-  color: var(--ds-primary-700, #b45309);
+  background: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
   cursor: pointer;
 }
 
@@ -622,7 +623,7 @@ function formatDateForSeparator(dateString: string) {
 .header-name {
   font-size: 16px;
   font-weight: 600;
-  color: var(--messenger-text-strong, #1f2937);
+  color: var(--messenger-text-strong, var(--md-sys-color-on-surface));
   line-height: 1.2;
   white-space: nowrap;
   overflow: hidden;
@@ -644,7 +645,7 @@ function formatDateForSeparator(dateString: string) {
 
 .header-status {
   font-size: 13px;
-  color: var(--messenger-text-muted, #64748b);
+  color: var(--messenger-text-muted, var(--md-sys-color-on-surface-variant));
   line-height: 1.2;
   white-space: nowrap;
   overflow: hidden;
@@ -653,12 +654,12 @@ function formatDateForSeparator(dateString: string) {
   text-align: right;
 }
 
-.header-status.online { color: var(--messenger-accent, #f59e0b); }
+.header-status.online { color: var(--md-sys-color-primary); }
 .header-spacer { display: none; }
 .header-title {
   font-size: 17px;
   font-weight: 600;
-  color: var(--messenger-text-strong, #1f2937);
+  color: var(--messenger-text-strong, var(--md-sys-color-on-surface));
   display: flex;
   align-items: center;
   gap: 8px;
@@ -667,21 +668,21 @@ function formatDateForSeparator(dateString: string) {
 }
 
 .badge {
-  background: var(--messenger-accent, #f59e0b);
-  color: var(--ds-on-primary, #111827);
-  border-radius: var(--messenger-radius-control, 8px);
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
+  border-radius: var(--messenger-radius-control, var(--md-sys-shape-corner-medium));
   padding: 2px 8px;
   font-size: 12px;
   font-weight: bold;
 }
 
 .deleted-badge-small {
-  background: rgba(220, 38, 38, 0.08);
-  color: var(--messenger-danger, #dc2626);
-  border: 1px solid rgba(220, 38, 38, 0.24);
+  background: var(--md-sys-color-error-container);
+  color: var(--md-sys-color-on-error-container);
+  border: 1px solid color-mix(in srgb, var(--md-sys-color-error) 32%, transparent);
   font-size: 10px;
   padding: 2px 6px;
-  border-radius: var(--messenger-radius-control, 8px);
+  border-radius: var(--messenger-radius-control, var(--md-sys-shape-corner-medium));
   flex: 0 0 auto;
 }
 
@@ -698,38 +699,38 @@ function formatDateForSeparator(dateString: string) {
 }
 
 .room-badge-small.channel {
-  background: rgba(245, 158, 11, 0.14);
-  color: var(--messenger-accent-strong, #b45309);
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
 }
 
 .room-badge-small.group {
-  background: rgba(245, 158, 11, 0.14);
-  color: var(--messenger-accent-strong, #b45309);
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
 }
 
 .room-badge-small.system {
-  background: rgba(124, 58, 237, 0.12);
-  color: #6d28d9;
+  background: var(--md-sys-color-tertiary-container);
+  color: var(--md-sys-color-on-tertiary-container);
 }
 
 .room-badge-small.direct-role {
-  background: rgba(148, 163, 184, 0.14);
-  color: #475569;
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface-variant);
 }
 
 .room-badge-small.direct-role.role-accountant {
-  background: rgba(245, 158, 11, 0.14);
-  color: var(--messenger-accent-strong, #b45309);
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
 }
 
 .room-badge-small.direct-role.role-customer {
-  background: rgba(245, 158, 11, 0.14);
-  color: var(--messenger-accent-strong, #b45309);
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
 }
 
 .room-badge-small.accountant-owner {
-  background: rgba(245, 158, 11, 0.14);
-  color: #b45309;
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
 }
 
 .search-bar-container {
@@ -737,7 +738,7 @@ function formatDateForSeparator(dateString: string) {
   align-items: center;
   flex: 1;
   gap: 8px;
-  background: var(--messenger-surface-panel, #ffffff);
+  background: var(--messenger-surface-panel, var(--md-sys-color-surface-container-low));
   width: 100%;
 }
 
@@ -745,9 +746,10 @@ function formatDateForSeparator(dateString: string) {
   flex: 1;
   min-height: var(--ds-control-min-height, 48px);
   height: var(--ds-control-min-height, 48px);
-  background: var(--ds-control-bg, #f2f2f7);
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface);
   border: none;
-  border-radius: 12px;
+  border-radius: var(--md-sys-shape-corner-medium);
   padding: 0 var(--ds-control-padding-inline, 0.875rem);
   font-size: 16px;
   font-family: inherit;
@@ -763,10 +765,10 @@ function formatDateForSeparator(dateString: string) {
   position: absolute;
   top: 100%;
   inset-inline-end: 0;
-  background: var(--messenger-surface-panel, rgba(255, 255, 255, 0.96));
-  border-radius: var(--messenger-radius-control, 8px);
-  border: 1px solid var(--messenger-border-subtle, rgba(148, 163, 184, 0.32));
-  box-shadow: var(--messenger-shadow-panel, 0 18px 50px rgba(15, 23, 42, 0.12));
+  background: var(--messenger-surface-panel, var(--md-sys-color-surface-container-low));
+  border-radius: var(--messenger-radius-control, var(--md-sys-shape-corner-medium));
+  border: 1px solid var(--messenger-border-subtle, var(--md-sys-color-outline-variant));
+  box-shadow: var(--messenger-shadow-panel, var(--md-sys-elevation-level2));
   min-width: 196px;
   padding: 6px;
   z-index: 1001;
@@ -781,9 +783,9 @@ function formatDateForSeparator(dateString: string) {
   gap: 12px;
   min-height: var(--messenger-touch-target, 48px);
   padding: 10px 14px;
-  border-radius: var(--messenger-radius-control, 8px);
+  border-radius: var(--messenger-radius-control, var(--md-sys-shape-corner-medium));
   cursor: pointer;
-  color: var(--messenger-text-strong, #1f2937);
+  color: var(--messenger-text-strong, var(--md-sys-color-on-surface));
   font-size: 14px;
   font-weight: 700;
   border: 0;
@@ -792,20 +794,20 @@ function formatDateForSeparator(dateString: string) {
   text-align: right;
 }
 .header-menu-item:hover,
-.header-menu-item:focus-visible { background: var(--messenger-action-hover-bg, rgba(15, 23, 42, 0.05)); }
-.header-menu-item svg { color: var(--messenger-text-muted, #64748b); }
+.header-menu-item:focus-visible { background: var(--messenger-action-hover-bg, color-mix(in srgb, var(--md-sys-color-on-surface) 8%, transparent)); }
+.header-menu-item svg { color: var(--messenger-text-muted, var(--md-sys-color-on-surface-variant)); }
 
 .header-menu-divider {
   height: 1px;
   margin: 6px 4px;
-  background: rgba(100, 116, 139, 0.22);
+  background: var(--md-sys-color-outline-variant);
 }
 
 .header-menu-section-label {
   padding: 4px 10px 2px;
   font-size: 11px;
   font-weight: 700;
-  color: var(--messenger-text-muted, #64748b);
+  color: var(--messenger-text-muted, var(--md-sys-color-on-surface-variant));
   letter-spacing: 0.2px;
 }
 

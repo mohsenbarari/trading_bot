@@ -34,6 +34,8 @@ import {
 } from 'lucide-vue-next'
 
 const MESSENGER_LIST_DIAGNOSTIC_DEFER_MS = 2200
+// Bounded fallback for OS-suppressed clicks after a long-press gesture.
+const LONG_PRESS_SUPPRESS_CLICK_MS = 300
 
 type ConversationListAction = 'pin' | 'unpin' | 'move-pin-up' | 'move-pin-down' | 'mute' | 'unmute' | 'mark-unread' | 'delete' | 'leave' | 'unfollow'
 type MenuActionTone = 'accent' | 'danger' | 'warning'
@@ -86,6 +88,7 @@ const pointerOrigin = ref({ x: 0, y: 0 })
 const conversationWindowLimit = ref(MESSENGER_CONVERSATION_INITIAL_WINDOW)
 const conversationMenuBackStateActive = ref(false)
 let closingConversationMenuFromBack = false
+let suppressClickTimer: number | null = null
 let conversationListFirstRenderMarked = false
 
 function formatTime(dateStr: string) {
@@ -244,6 +247,8 @@ function expandConversationWindow() {
 }
 
 function handleConversationListScroll(event: Event) {
+  // Scrolling always abandons an in-flight long-press so a swipe never opens a menu.
+  cancelLongPress()
   if (!conversationWindow.value.hasMore) return
   const target = event.currentTarget as HTMLElement | null
   if (!target) return
@@ -291,9 +296,25 @@ function cancelLongPress() {
   }
 }
 
+function clearSuppressClickTimer() {
+  if (suppressClickTimer !== null) {
+    window.clearTimeout(suppressClickTimer)
+    suppressClickTimer = null
+  }
+}
+
+function scheduleSuppressClickClear() {
+  clearSuppressClickTimer()
+  suppressClickTimer = window.setTimeout(() => {
+    suppressClickTimer = null
+    suppressClickConversationId.value = null
+  }, LONG_PRESS_SUPPRESS_CLICK_MS)
+}
+
 function openConversationMenu(conv: Conversation) {
   cancelLongPress()
   suppressClickConversationId.value = conv.id
+  scheduleSuppressClickClear()
   menuConversation.value = conv
   markMessengerPerformance('conversation-menu-open')
   nextTick(() => {
@@ -311,9 +332,8 @@ function openConversationMenu(conv: Conversation) {
 
 function closeConversationMenu() {
   menuConversation.value = null
-  window.setTimeout(() => {
-    suppressClickConversationId.value = null
-  }, 0)
+  // `suppressClickConversationId` is released by the bounded timer scheduled in
+  // `openConversationMenu`, so an OS-suppressed click can never leak forward.
 }
 
 function closeConversationMenuForAction() {
@@ -349,6 +369,7 @@ watch(() => Boolean(menuConversation.value), (isOpen) => {
 function handleConversationClick(conv: Conversation) {
   if (suppressClickConversationId.value === conv.id) {
     suppressClickConversationId.value = null
+    clearSuppressClickTimer()
     return
   }
   emit('select-conversation', conv)
@@ -534,6 +555,7 @@ function shouldShowActionDivider(index: number) {
 
 onBeforeUnmount(() => {
   cancelLongPress()
+  clearSuppressClickTimer()
 })
 </script>
 
@@ -691,7 +713,6 @@ onBeforeUnmount(() => {
                   type="button"
                   class="menu-action"
                   :class="[`tone-${action.tone}`]"
-                  @pointerup.stop.prevent="emitConversationAction(action.key)"
                   @click.stop.prevent="emitConversationAction(action.key)"
                 >
                   <div class="menu-action-icon">
@@ -717,22 +738,22 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .conversation-list-wrapper {
-  --surface: var(--messenger-surface-panel, #ffffff);
-  --line-soft: var(--messenger-border-subtle, rgba(60, 60, 67, 0.18));
-  --text-strong: var(--messenger-text-strong, #1c1c1e);
-  --text-muted: var(--messenger-text-muted, #8e8e93);
-  --accent: var(--messenger-accent, #f59e0b);
-  --teal: #34c759;
-  --blue: var(--messenger-accent, #f59e0b);
-  --danger: var(--messenger-danger, #ff3b30);
-  --warning: var(--messenger-warning, #ff9f0a);
+  --surface: var(--messenger-surface-panel, var(--md-sys-color-surface-container-low));
+  --line-soft: var(--messenger-border-subtle, var(--md-sys-color-outline-variant));
+  --text-strong: var(--messenger-text-strong, var(--md-sys-color-on-surface));
+  --text-muted: var(--messenger-text-muted, var(--md-sys-color-on-surface-variant));
+  --accent: var(--messenger-accent, var(--md-sys-color-primary));
+  --teal: var(--md-ext-color-success);
+  --blue: var(--md-sys-color-primary);
+  --danger: var(--messenger-danger, var(--md-sys-color-error));
+  --warning: var(--messenger-warning, var(--md-ext-color-warning));
   flex: 1;
   position: relative;
   display: flex;
   flex-direction: column;
   overflow: hidden;
   padding-top: var(--messenger-header-height, 56px);
-  background: var(--messenger-surface-page, #f2f2f7);
+  background: var(--messenger-surface-page, var(--md-sys-color-surface));
 }
 
 .conversation-panel {
@@ -754,7 +775,7 @@ onBeforeUnmount(() => {
   overflow-y: auto;
   padding: 0 0 calc(80px + env(safe-area-inset-bottom, 0px));
   scrollbar-width: thin;
-  scrollbar-color: rgba(60, 60, 67, 0.18) transparent;
+  scrollbar-color: var(--md-sys-color-outline-variant) transparent;
 }
 
 .conversations-list::-webkit-scrollbar {
@@ -762,7 +783,7 @@ onBeforeUnmount(() => {
 }
 
 .conversations-list::-webkit-scrollbar-thumb {
-  background: rgba(60, 60, 67, 0.18);
+  background: var(--md-sys-color-outline-variant);
   border-radius: 999px;
 }
 
@@ -818,7 +839,7 @@ onBeforeUnmount(() => {
 
 .conversation-card:hover {
   transform: none;
-  background: var(--messenger-action-hover-bg, rgba(60, 60, 67, 0.08));
+  background: var(--messenger-action-hover-bg, color-mix(in srgb, var(--md-sys-color-on-surface) 8%, transparent));
   box-shadow: none;
 }
 
@@ -838,11 +859,11 @@ onBeforeUnmount(() => {
 }
 
 .conversation-card--management .conv-name {
-  color: var(--ds-primary-700, #b45309);
+  color: var(--md-sys-color-primary);
 }
 
 .conversation-card--active {
-  background: rgba(245, 158, 11, 0.12);
+  background: color-mix(in srgb, var(--md-sys-color-primary) 12%, transparent);
   border-color: transparent;
   box-shadow: none;
 }
@@ -863,8 +884,8 @@ onBeforeUnmount(() => {
 .conversation-card--active .deleted-badge-list,
 .conversation-card--active .pin-chip,
 .conversation-card--active .conv-role-badge {
-  background: rgba(255, 255, 255, 0.16);
-  border-color: rgba(255, 255, 255, 0.18);
+  background: color-mix(in srgb, var(--md-sys-color-on-surface) 12%, transparent);
+  border-color: color-mix(in srgb, var(--md-sys-color-outline-variant) 60%, transparent);
 }
 
 .conversation-card--active .conv-role-badge {
@@ -878,8 +899,8 @@ onBeforeUnmount(() => {
   height: 52px;
   min-width: 52px;
   border-radius: 50%;
-  background: linear-gradient(135deg, #34c759, #30d158);
-  color: #fff;
+  background: var(--md-ext-color-success-container);
+  color: var(--md-ext-color-on-success-container);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -889,15 +910,18 @@ onBeforeUnmount(() => {
 }
 
 .conv-avatar.channel-avatar {
-  background: var(--ds-primary-500, #f59e0b);
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
 }
 
 .conv-avatar.group-avatar {
-  background: var(--ds-primary-600, #d97706);
+  background: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
 }
 
 .conv-avatar.management-avatar {
-  background: var(--ds-primary-700, #b45309);
+  background: var(--md-sys-color-tertiary-container);
+  color: var(--md-sys-color-on-tertiary-container);
 }
 
 .conv-avatar-image {
@@ -914,12 +938,12 @@ onBeforeUnmount(() => {
   width: 14px;
   height: 14px;
   border-radius: 999px;
-  background: #22c55e;
-  border: 2px solid #fff;
+  background: var(--md-ext-color-success);
+  border: 2px solid var(--md-sys-color-surface);
 }
 
 .conversation-card--active .online-indicator-dot {
-  border-color: #f59e0b;
+  border-color: var(--md-sys-color-primary);
 }
 
 .conv-content {
@@ -971,27 +995,27 @@ onBeforeUnmount(() => {
   font-size: 0.66rem;
   font-weight: 900;
   line-height: 1;
-  border: 1px solid rgba(148, 163, 184, 0.22);
-  background: rgba(248, 250, 252, 0.9);
-  color: #475569;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface-variant);
 }
 
 .conv-role-badge.role-accountant {
-  border-color: rgba(245, 158, 11, 0.24);
-  background: rgba(245, 158, 11, 0.1);
-  color: var(--ds-primary-700, #b45309);
+  border-color: color-mix(in srgb, var(--md-sys-color-outline-variant) 70%, transparent);
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
 }
 
 .conv-role-badge.role-customer {
-  border-color: rgba(245, 158, 11, 0.22);
-  background: rgba(245, 158, 11, 0.1);
-  color: var(--ds-primary-700, #b45309);
+  border-color: color-mix(in srgb, var(--md-sys-color-outline-variant) 70%, transparent);
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
 }
 
 .conv-role-badge.role-owner {
-  border-color: rgba(245, 158, 11, 0.22);
-  background: rgba(245, 158, 11, 0.11);
-  color: #b45309;
+  border-color: color-mix(in srgb, var(--md-sys-color-outline-variant) 70%, transparent);
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
 }
 
 .conv-time {
@@ -1016,9 +1040,9 @@ onBeforeUnmount(() => {
 }
 
 .pin-chip {
-  color: var(--accent);
-  background: rgba(217, 119, 6, 0.08);
-  border-color: rgba(217, 119, 6, 0.12);
+  color: var(--md-sys-color-on-primary-container);
+  background: color-mix(in srgb, var(--md-sys-color-primary-container) 82%, transparent);
+  border-color: color-mix(in srgb, var(--md-sys-color-primary) 20%, transparent);
 }
 
 .conv-meta-row {
@@ -1028,38 +1052,38 @@ onBeforeUnmount(() => {
 }
 
 .room-badge-list.channel {
-  color: var(--teal);
-  background: rgba(15, 118, 110, 0.1);
+  color: var(--md-ext-color-on-success-container);
+  background: var(--md-ext-color-success-container);
 }
 
 .room-badge-list.group {
-  color: var(--blue);
-  background: rgba(37, 99, 235, 0.1);
+  color: var(--md-sys-color-on-secondary-container);
+  background: var(--md-sys-color-secondary-container);
 }
 
 .room-badge-list.mandatory {
-  color: var(--accent);
-  background: rgba(245, 158, 11, 0.14);
+  color: var(--md-sys-color-on-primary-container);
+  background: var(--md-sys-color-primary-container);
 }
 
 .room-badge-list.system {
-  color: #7c3aed;
-  background: rgba(124, 58, 237, 0.1);
+  color: var(--md-sys-color-on-tertiary-container);
+  background: var(--md-sys-color-tertiary-container);
 }
 
 .room-badge-list.muted {
-  color: #475569;
-  background: rgba(148, 163, 184, 0.16);
+  color: var(--md-sys-color-on-surface-variant);
+  background: var(--md-sys-color-surface-container-high);
 }
 
 .member-count-list {
-  color: #475569;
-  background: rgba(148, 163, 184, 0.14);
+  color: var(--md-sys-color-on-surface-variant);
+  background: var(--md-sys-color-surface-container-high);
 }
 
 .deleted-badge-list {
-  color: var(--danger);
-  background: rgba(254, 226, 226, 0.8);
+  color: var(--md-sys-color-on-error-container);
+  background: var(--md-sys-color-error-container);
 }
 
 .conv-preview-row {
@@ -1073,7 +1097,7 @@ onBeforeUnmount(() => {
 }
 
 .typing-text {
-  color: var(--teal);
+  color: var(--md-ext-color-success);
 }
 
 .conversation-side {
@@ -1102,15 +1126,15 @@ onBeforeUnmount(() => {
 }
 
 .unread-badge {
-  background: var(--messenger-accent, #f59e0b);
-  color: #fff;
+  background: var(--messenger-accent, var(--md-sys-color-primary));
+  color: var(--md-sys-color-on-primary);
   box-shadow: none;
 }
 
 .mention-badge {
-  background: #7c3aed !important;
-  color: #fff !important;
-  box-shadow: 0 4px 10px rgba(124, 58, 237, 0.3) !important;
+  background: var(--md-sys-color-tertiary) !important;
+  color: var(--md-sys-color-on-tertiary) !important;
+  box-shadow: var(--md-sys-elevation-level1) !important;
   animation: pulse-mention calc(var(--messenger-motion-standard, 180ms) * 11) infinite;
 }
 
@@ -1127,18 +1151,18 @@ onBeforeUnmount(() => {
 }
 
 .conversation-card--active .unread-badge {
-  background: #fff;
-  color: var(--blue);
+  background: var(--md-sys-color-on-primary);
+  color: var(--md-sys-color-primary);
 }
 
 .side-pin-indicator {
-  background: rgba(245, 158, 11, 0.14);
-  color: #b45309;
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
 }
 
 .side-muted-indicator {
-  background: rgba(148, 163, 184, 0.14);
-  color: #475569;
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface-variant);
 }
 
 .empty-state {
@@ -1165,24 +1189,26 @@ onBeforeUnmount(() => {
   position: absolute;
   right: 16px;
   bottom: calc(16px + env(safe-area-inset-bottom, 0px));
-  z-index: 4;
-  width: 48px;
-  height: 48px;
+  z-index: var(--md-sys-z-fab, 45);
+  width: 56px;
+  height: 56px;
+  min-width: 56px;
+  min-height: 56px;
   border: none;
-  border-radius: 50%;
-  background: var(--messenger-accent, #f59e0b);
-  color: #111827;
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
   display: flex;
   align-items: center;
   justify-content: center;
-  box-shadow: none;
+  box-shadow: var(--md-sys-elevation-level2);
 }
 
 .conversation-menu-overlay {
   position: fixed;
   inset: 0;
   z-index: 2000;
-  background: rgba(15, 23, 42, 0.18);
+  background: var(--messenger-overlay-muted, color-mix(in srgb, var(--md-sys-color-scrim) 18%, transparent));
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
 }
@@ -1195,11 +1221,11 @@ onBeforeUnmount(() => {
 
 .conversation-menu-panel {
   width: 100%;
-  border-radius: var(--messenger-radius-panel, 18px);
+  border-radius: var(--messenger-radius-panel, var(--md-sys-shape-corner-large));
   overflow: hidden;
-  border: 1px solid var(--messenger-border-subtle, rgba(148, 163, 184, 0.32));
-  background: var(--messenger-panel-glass-bg, rgba(255, 255, 255, 0.92));
-  box-shadow: var(--messenger-shadow-panel, 0 18px 50px rgba(15, 23, 42, 0.12));
+  border: 1px solid var(--messenger-border-subtle, var(--md-sys-color-outline-variant));
+  background: var(--messenger-panel-glass-bg, var(--md-sys-color-surface-container-low));
+  box-shadow: var(--messenger-shadow-panel, var(--md-sys-elevation-level2));
   backdrop-filter: blur(16px);
   -webkit-backdrop-filter: blur(16px);
 }
@@ -1213,7 +1239,7 @@ onBeforeUnmount(() => {
 .menu-action-divider {
   height: 1px;
   margin: 0 16px;
-  background: rgba(226, 232, 240, 0.92);
+  background: var(--md-sys-color-outline-variant);
 }
 
 .menu-action {
@@ -1233,11 +1259,11 @@ onBeforeUnmount(() => {
 }
 
 .menu-action:active {
-  background: rgba(15, 23, 42, 0.08);
+  background: color-mix(in srgb, var(--md-sys-color-on-surface) 12%, transparent);
 }
 
 .menu-action:hover {
-  background: var(--messenger-action-hover-bg, rgba(15, 23, 42, 0.05));
+  background: var(--messenger-action-hover-bg, color-mix(in srgb, var(--md-sys-color-on-surface) 8%, transparent));
 }
 
 .menu-action-icon {
@@ -1266,11 +1292,11 @@ onBeforeUnmount(() => {
 }
 
 .menu-action.tone-accent .menu-action-icon {
-  color: #64748b;
+  color: var(--md-sys-color-on-surface-variant);
 }
 
 .menu-action.tone-warning {
-  background: linear-gradient(180deg, rgba(255, 247, 237, 0.88), rgba(255, 247, 237, 0.52));
+  background: color-mix(in srgb, var(--md-ext-color-warning) 12%, transparent);
 }
 
 .menu-action.tone-warning .menu-action-icon {
@@ -1278,7 +1304,7 @@ onBeforeUnmount(() => {
 }
 
 .menu-action.tone-danger {
-  background: linear-gradient(180deg, rgba(254, 242, 242, 0.9), rgba(254, 242, 242, 0.58));
+  background: color-mix(in srgb, var(--md-sys-color-error) 12%, transparent);
 }
 
 .menu-action.tone-danger .menu-action-icon {

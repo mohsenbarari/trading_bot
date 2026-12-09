@@ -150,6 +150,11 @@ import {
   NATIVE_M3_CREATE_CHANNEL_PATH,
   NATIVE_M3_CREATE_CHANNEL_SHA256,
   NATIVE_M3_CREATE_CHANNEL_EVIDENCE,
+  NATIVE_M3_MESSENGER_EVIDENCE,
+  NATIVE_M3_MESSENGER_KIND,
+  NATIVE_M3_MESSENGER_TOKENS_PATH,
+  NATIVE_M3_MESSENGER_XSS_PATH,
+  assertNativeM3MessengerDisposition,
   assertNativeM3AdminMessagesDisposition,
   assertNativeM3TradingSettingsDisposition,
   assertNativeM3CreateChannelDisposition,
@@ -1266,7 +1271,7 @@ describe('Stage 4 protected surface baseline', () => {
     expect(Object.isFrozen(STAGE8_MESSENGER_UNNAMED_CONTROL_EVIDENCE)).toBe(true)
   })
 
-  it('accepts the live messenger frontend under native-m3-create-channel-v1', () => {
+  it('accepts the live messenger frontend under native-m3-messenger-v1', () => {
     const entries = readFileEntries(repoRoot, ownedPaths.messenger)
     const actual = currentEvidence(ownedPaths.messenger, MESSENGER_RUNTIME_CONTRACT)
     const disposition = resolveMessengerRuntimeDisposition(entries)
@@ -1276,37 +1281,41 @@ describe('Stage 4 protected surface baseline', () => {
     expect(actual).not.toMatchObject(STAGE8_CREATECHANNEL_HELPPOPOVER_PLACEMENT_EVIDENCE)
     expect(actual).not.toMatchObject(STAGE8_MESSENGER_UNNAMED_CONTROL_EVIDENCE)
     expect(actual).not.toMatchObject(NATIVE_APP_MESSENGER_CONTEXT_MENU_GEOMETRY_EVIDENCE)
-    expect(disposition.kind).toBe(NATIVE_M3_CREATE_CHANNEL_KIND)
+    expect(actual).not.toMatchObject(NATIVE_M3_CREATE_CHANNEL_EVIDENCE)
+    expect(disposition.kind).toBe(NATIVE_M3_MESSENGER_KIND)
     expect(disposition.evidence).toMatchObject({
       contract: MESSENGER_RUNTIME_CONTRACT,
       count: actual.count,
       pathSetSha256: actual.pathSetSha256,
       sha256: actual.sha256,
     })
-    expect(assertNativeM3CreateChannelDisposition(entries)).toMatchObject({
+    expect(assertNativeM3MessengerDisposition(entries)).toMatchObject({
       sha256: actual.sha256,
     })
-    expect(actual).toMatchObject(NATIVE_M3_CREATE_CHANNEL_EVIDENCE)
+    expect(actual).toMatchObject(NATIVE_M3_MESSENGER_EVIDENCE)
+    expect(Object.isFrozen(NATIVE_M3_MESSENGER_EVIDENCE)).toBe(true)
+    // Historical Stage 7B constants stay readable and immutable.
     expect(Object.isFrozen(NATIVE_M3_CREATE_CHANNEL_EVIDENCE)).toBe(true)
     expect(Object.isFrozen(NATIVE_APP_MESSENGER_VISUAL_EVIDENCE)).toBe(true)
   })
 
-  it('keeps the 84 non-CreateChannel Messenger files byte-locked through the exact 85-file evidence', () => {
+  it('keeps the 85 Messenger runtime files byte-locked under the Stage 9A evidence', () => {
     const entries = readFileEntries(repoRoot, ownedPaths.messenger)
     const createChannel = entries.find(({ path: repoPath }) => repoPath === NATIVE_M3_CREATE_CHANNEL_PATH)
     expect(createChannel).toBeTruthy()
+    // Stage 9A never edits the Stage 7B CreateChannelView.
     expect(fileSha256(createChannel.content)).toBe(NATIVE_M3_CREATE_CHANNEL_SHA256)
-    expect(NATIVE_M3_CREATE_CHANNEL_EVIDENCE.count).toBe(85)
-    expect(NATIVE_M3_CREATE_CHANNEL_EVIDENCE.pathSetSha256).toBe(
+    expect(NATIVE_M3_MESSENGER_EVIDENCE.count).toBe(85)
+    expect(NATIVE_M3_MESSENGER_EVIDENCE.pathSetSha256).toBe(
       MESSENGER_RUNTIME_BASELINE.pathSetSha256,
     )
     expect(currentEvidence(ownedPaths.messenger, MESSENGER_RUNTIME_CONTRACT)).toEqual({
       contract: MESSENGER_RUNTIME_CONTRACT,
-      ...NATIVE_M3_CREATE_CHANNEL_EVIDENCE,
+      ...NATIVE_M3_MESSENGER_EVIDENCE,
     })
 
-    // A single byte anywhere in the other 84 files invalidates the combined
-    // evidence, so they stay locked until Stage 9 owns them.
+    // A single byte anywhere in the runtime path set invalidates the combined
+    // evidence, so behavior contracts stay locked after Stage 9A.
     for (const repoPath of [
       'frontend/src/components/chat/ChatHeader.vue',
       'frontend/src/components/ChatView.vue',
@@ -1319,10 +1328,64 @@ describe('Stage 4 protected surface baseline', () => {
         content[content.length - 1] ^= 1
         return { ...entry, content }
       })
-      expect(() => assertNativeM3CreateChannelDisposition(drifted)).toThrow(
-        /native-m3-create-channel-v1 (?:contentBytes|sha256) drift/,
+      expect(() => assertNativeM3MessengerDisposition(drifted)).toThrow(
+        /native-m3-messenger-v1 (?:contentBytes|sha256) drift/,
       )
     }
+  })
+
+  it('fails closed when Stage 9A loses the P0-1 fix, the :root bridge, or a guard marker', () => {
+    const entries = readFileEntries(repoRoot, ownedPaths.messenger)
+
+    const withVhtml = entries.map((entry) =>
+      entry.path === NATIVE_M3_MESSENGER_XSS_PATH
+        ? {
+            ...entry,
+            content: Buffer.from(
+              `${entry.content.toString('utf8')}\n<div v-html="msg.content"></div>\n`,
+              'utf8',
+            ),
+          }
+        : entry,
+    )
+    expect(() => assertNativeM3MessengerDisposition(withVhtml)).toThrow(
+      /must not reintroduce a v-html sink/,
+    )
+    expect(() => resolveMessengerRuntimeDisposition(withVhtml)).toThrow(
+      /native-m3-messenger-v1 rejected/,
+    )
+
+    const withoutRootBridge = entries.map((entry) =>
+      entry.path === NATIVE_M3_MESSENGER_TOKENS_PATH
+        ? {
+            ...entry,
+            content: Buffer.from(
+              entry.content.toString('utf8').replace(':root {', '.messenger-page {'),
+              'utf8',
+            ),
+          }
+        : entry,
+    )
+    expect(() => assertNativeM3MessengerDisposition(withoutRootBridge)).toThrow(
+      /must bridge --messenger-\* tokens on :root/,
+    )
+
+    const withoutNewChatName = entries.map((entry) =>
+      entry.path === 'frontend/src/components/chat/ChatConversationList.vue'
+        ? {
+            ...entry,
+            content: Buffer.from(
+              entry.content
+                .toString('utf8')
+                .replaceAll('aria-label="شروع گفتگوی جدید"', 'aria-label="new chat"'),
+              'utf8',
+            ),
+          }
+        : entry,
+    )
+    expect(() => assertNativeM3MessengerDisposition(withoutNewChatName)).toThrow(
+      /lost required marker: aria-label="شروع گفتگوی جدید"/,
+    )
   })
 
   it('retains the earlier native visual snapshot beside the exact menu-geometry evidence', () => {

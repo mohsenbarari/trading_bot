@@ -279,14 +279,14 @@
         <button type="button" class="msg-location" aria-label="نمایش موقعیت مکانی" @click="$emit('location-click', msg)">
           <div v-if="mapSnapshotUrl" class="location-snapshot" :style="{ backgroundImage: `url(${mapSnapshotUrl})` }">
             <div class="location-pin">
-              <svg viewBox="0 0 24 24" width="32" height="32" fill="#E53935">
+              <svg viewBox="0 0 24 24" width="32" height="32" fill="var(--md-sys-color-error)">
                 <path d="M12 2C8.13 2 5 5.13 5 9c0 5.25 7 13 7 13s7-7.75 7-13c0-3.87-3.13-7-7-7zm0 9.5c-1.38 0-2.5-1.12-2.5-2.5s1.12-2.5 2.5-2.5 2.5 1.12 2.5 2.5-1.12 2.5-2.5 2.5z"/>
               </svg>
             </div>
             <div class="location-label-overlay">📍 موقعیت مکانی</div>
           </div>
           <div v-else class="location-preview fallback">
-            <svg viewBox="0 0 24 24" width="32" height="32" fill="#E53935">
+            <svg viewBox="0 0 24 24" width="32" height="32" fill="var(--md-sys-color-error)">
               <path d="M12 2C8.13 2 5 5.13 5 9c0 5.25 7 13 7 13s7-7.75 7-13c0-3.87-3.13-7-7-7zm0 9.5c-1.38 0-2.5-1.12-2.5-2.5s1.12-2.5 2.5-2.5 2.5 1.12 2.5 2.5-1.12 2.5-2.5 2.5z"/>
             </svg>
             <span class="location-label">📍 موقعیت مکانی</span>
@@ -304,8 +304,8 @@
         >
           <button v-if="isDocumentBusy" type="button" aria-label="لغو انتقال فایل" class="doc-icon doc-uploading" @click.stop="handleDocumentBusyClick">
             <svg class="progress-ring-small" viewBox="0 0 36 36" style="width:36px;height:36px;">
-              <circle class="ring-bg" cx="18" cy="18" r="16" stroke="rgba(255,255,255,0.3)" stroke-width="3" fill="none"></circle>
-              <circle class="ring-fg" cx="18" cy="18" r="16" stroke="#fff" stroke-width="3" fill="none" :stroke-dasharray="`${docTransferProgress}, 100`" transform="rotate(-90 18 18)"></circle>
+              <circle class="ring-bg" cx="18" cy="18" r="16" stroke="color-mix(in srgb, var(--messenger-overlay-text, rgb(255 255 255)) 30%, transparent)" stroke-width="3" fill="none"></circle>
+              <circle class="ring-fg" cx="18" cy="18" r="16" stroke="var(--messenger-overlay-text, rgb(255 255 255))" stroke-width="3" fill="none" :stroke-dasharray="`${docTransferProgress}, 100`" transform="rotate(-90 18 18)"></circle>
             </svg>
             <div class="doc-cancel-icon">✕</div>
           </button>
@@ -360,7 +360,7 @@
           <!-- Sending -->
           <div v-if="isSending" class="sending-status-wrapper">
              <button v-if="!props.isAlbum" type="button" class="cancel-text-btn" aria-label="لغو ارسال" @click.stop="$emit('cancel-send', msg)">✕</button>
-             <svg viewBox="0 0 24 24" class="icon-clock" width="16" height="16" style="color: #aaa;">
+             <svg viewBox="0 0 24 24" class="icon-clock" width="16" height="16">
                  <path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10 10-4.5 10-10S17.5 2 12 2zm4.2 14.2L11 13V7h1.5v5.2l4.5 2.7-.8 1.3z" fill="currentColor"/>
              </svg>
           </div>
@@ -644,7 +644,8 @@ const mediaStyle = computed(() => {
     backgroundSize: 'contain',
     backgroundPosition: 'center',
     backgroundRepeat: 'no-repeat',
-    backgroundColor: 'rgba(8, 14, 20, 0.92)',
+    // M3 inverse surface keeps media placeholders theme-agnostic.
+    backgroundColor: 'var(--messenger-message-media-bg, var(--md-sys-color-inverse-surface))',
   }
   if (thumbnail.value) {
     style.backgroundImage = `url(${thumbnail.value})`
@@ -865,9 +866,11 @@ function showShareUnavailableToast() {
   toast.textContent = 'اشتراک‌گذاری این فایل در این مرورگر پشتیبانی نمی‌شود'
   toast.style.cssText = [
     'position:fixed', 'left:50%', 'bottom:90px', 'transform:translateX(-50%)',
-    'background:rgba(40,40,40,0.94)', 'color:#fff', 'padding:10px 16px',
+    'background:var(--md-sys-color-inverse-surface)',
+    'color:var(--md-sys-color-inverse-on-surface)',
+    'padding:10px 16px',
     'border-radius:10px', 'font-size:13px', 'z-index:2147483600',
-    'max-width:88vw', 'text-align:center', 'box-shadow:0 4px 18px rgba(0,0,0,0.25)',
+    'max-width:88vw', 'text-align:center', 'box-shadow:var(--md-sys-elevation-level3)',
     'direction:rtl', 'font-family:inherit', 'pointer-events:none',
     'transition:opacity .25s ease', 'opacity:1',
   ].join(';')
@@ -1806,7 +1809,7 @@ function getSwipeStyle() {
     transform: `translate3d(${swipeOffsetX.value}px, 0, 0)`,
     transition: isTouchTracking.value && swipeAxis.value === 'horizontal'
       ? 'none'
-      : 'transform 0.26s cubic-bezier(0.22, 1, 0.36, 1)'
+      : 'transform var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-emphasized-decelerate)'
   }
 }
 
@@ -1823,7 +1826,9 @@ function getIconStyle() {
   return {
       opacity: Math.min(1, 0.2 + progress * 0.8),
       transform: `scale(${0.78 + (0.22 * progress)})`,
-      transition: isTouchTracking.value ? 'none' : 'all 0.2s ease'
+      transition: isTouchTracking.value
+        ? 'none'
+        : 'opacity var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-emphasized-decelerate), transform var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-emphasized-decelerate)'
   }
 }
 
@@ -1873,16 +1878,22 @@ function getImageThumbnail(content: string, parsedContent?: Record<string, any> 
 }
 .swipe-reply-icon {
   position: absolute; top: 50%; transform: translateY(-50%); display: flex; align-items: center; justify-content: center;
-  width: 40px; height: 40px; border-radius: 50%; background: rgba(255, 255, 255, 0.78); color: #7c8793; z-index: 1;
-  opacity: 0; transition: opacity 0.18s ease, transform 0.18s ease;
-  box-shadow: 0 10px 24px rgba(39, 59, 74, 0.12);
+  width: 40px; height: 40px; border-radius: 50%;
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface-variant);
+  z-index: 1;
+  opacity: 0;
+  transition:
+    opacity var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-emphasized-decelerate),
+    transform var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-emphasized-decelerate);
+  box-shadow: var(--md-sys-elevation-level1);
   backdrop-filter: blur(12px);
   pointer-events: none;
 }
 .swipe-reply-icon.visible { opacity: 1; }
 .swipe-reply-icon.armed {
-  color: #f59e0b;
-  box-shadow: 0 12px 28px rgba(245, 158, 11, 0.22);
+  color: var(--md-sys-color-primary);
+  box-shadow: var(--md-sys-elevation-level2);
 }
 .reply-icon-wrapper { display: flex; align-items: center; justify-content: center; width: 100%; height: 100%; }
 .swipe-reply-icon.sent-side { right: 12px; }
@@ -1898,15 +1909,9 @@ function getImageThumbnail(content: string, parsedContent?: Record<string, any> 
   line-height: 1.5;
   white-space: pre-wrap;
   word-wrap: break-word;
-  box-shadow: var(--messenger-message-surface-shadow, 0 1px 2px rgba(15, 23, 42, 0.15));
-  animation: slideIn var(--messenger-motion-overlay, 220ms) cubic-bezier(0.175, 0.885, 0.32, 1.275);
-  will-change: transform;
+  box-shadow: var(--messenger-message-surface-shadow, none);
   -webkit-touch-callout: none; -webkit-user-select: none; user-select: none;
   touch-action: pan-y;
-}
-@keyframes slideIn {
-  from { opacity: 0; transform: translateY(20px) scale(0.95); }
-  to { opacity: 1; transform: translateY(0) scale(1); }
 }
 .message-bubble.album-bubble {
   padding: var(--messenger-message-media-padding, 4px) var(--messenger-message-media-padding, 4px) 6px;
@@ -1925,8 +1930,8 @@ function getImageThumbnail(content: string, parsedContent?: Record<string, any> 
 .message-bubble.type-text {
   min-width: var(--messenger-message-min-width, 58px);
 }
-.message-bubble.sent { align-self: flex-start; background: var(--messenger-bubble-sent, #f59e0b); color: #ffffff; border-radius: var(--messenger-radius-bubble, 18px) var(--messenger-radius-bubble, 18px) var(--messenger-radius-bubble-tail, 5px) var(--messenger-radius-bubble, 18px); box-shadow: none; }
-.message-bubble.received { align-self: flex-end; background: var(--messenger-bubble-received, #e9e9eb); color: var(--messenger-text-strong, #1c1c1e); border-radius: var(--messenger-radius-bubble, 18px) var(--messenger-radius-bubble, 18px) var(--messenger-radius-bubble, 18px) var(--messenger-radius-bubble-tail, 5px); box-shadow: none; }
+.message-bubble.sent { align-self: flex-start; background: var(--messenger-bubble-sent, var(--md-sys-color-primary)); color: var(--messenger-bubble-sent-text, var(--md-sys-color-on-primary)); border-radius: var(--messenger-radius-bubble, 18px) var(--messenger-radius-bubble, 18px) var(--messenger-radius-bubble-tail, 5px) var(--messenger-radius-bubble, 18px); box-shadow: none; }
+.message-bubble.received { align-self: flex-end; background: var(--messenger-bubble-received, var(--md-sys-color-surface-container-high)); color: var(--messenger-bubble-received-text, var(--md-sys-color-on-surface)); border-radius: var(--messenger-radius-bubble, 18px) var(--messenger-radius-bubble, 18px) var(--messenger-radius-bubble, 18px) var(--messenger-radius-bubble-tail, 5px); box-shadow: none; }
 .message-bubble.full-width-bubble { width: 100%; max-width: 100%; }
 .message-bubble.full-width-bubble.sent,
 .message-bubble.full-width-bubble.received { align-self: stretch; }
@@ -1934,17 +1939,17 @@ function getImageThumbnail(content: string, parsedContent?: Record<string, any> 
   width: 100%;
   max-width: 100%;
   align-self: stretch;
-  background: linear-gradient(135deg, rgba(236, 253, 245, 0.98), rgba(255, 251, 235, 0.96));
-  border: 1px solid rgba(15, 118, 110, 0.18);
-  color: var(--messenger-text-strong, #1f2937);
-  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.08);
+  background: var(--md-sys-color-surface-container-low);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  color: var(--messenger-text-strong, var(--md-sys-color-on-surface));
+  box-shadow: var(--md-sys-elevation-level1);
 }
 
 .message-bubble.management-message::before {
   content: 'پیام مدیریت';
   display: block;
   margin-bottom: 6px;
-  color: var(--ds-primary-700, #b45309);
+  color: var(--md-sys-color-primary);
   font-size: 0.76rem;
   font-weight: 950;
 }
@@ -1956,7 +1961,7 @@ function getImageThumbnail(content: string, parsedContent?: Record<string, any> 
   padding: 0;
   border: 0;
   background: transparent;
-  color: #f59e0b;
+  color: var(--md-sys-color-primary);
   font: inherit;
   font-size: 12px;
   font-weight: 800;
@@ -1970,6 +1975,7 @@ function getImageThumbnail(content: string, parsedContent?: Record<string, any> 
 .group-sender-name.is-clickable {
   cursor: pointer;
 }
+.message-bubble.sent .group-sender-name { color: var(--messenger-bubble-sent-text, var(--md-sys-color-on-primary)); }
 .msg-media-link {
   position: relative;
   overflow: hidden;
@@ -1992,7 +1998,7 @@ function getImageThumbnail(content: string, parsedContent?: Record<string, any> 
 
 .media-open-surface:focus-visible,
 .doc-open-surface:focus-visible {
-  outline: 3px solid rgba(251, 191, 36, 0.92);
+  outline: 3px solid color-mix(in srgb, var(--md-sys-color-primary) 84%, transparent);
   outline-offset: -3px;
 }
 .media-caption {
@@ -2023,17 +2029,17 @@ function getImageThumbnail(content: string, parsedContent?: Record<string, any> 
 }
 
 .reaction-chip {
-  border: 1px solid rgba(148, 163, 184, 0.16);
+  border: 1px solid var(--md-sys-color-outline-variant);
   border-radius: 999px;
   padding: 4px 10px;
   min-height: 28px;
-  background: rgba(255, 255, 255, 0.94);
-  color: var(--messenger-text-strong, #1f2937);
+  background: var(--md-sys-color-surface-container-low);
+  color: var(--messenger-text-strong, var(--md-sys-color-on-surface));
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 5px;
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.12);
+  box-shadow: var(--md-sys-elevation-level1);
   font-size: 13px;
   line-height: 1;
   cursor: pointer;
@@ -2045,18 +2051,18 @@ function getImageThumbnail(content: string, parsedContent?: Record<string, any> 
 }
 
 .reaction-chip.is-own {
-  background: linear-gradient(180deg, rgba(245, 158, 11, 0.18), rgba(245, 158, 11, 0.12));
-  color: var(--messenger-accent-strong, #b45309);
-  border-color: rgba(245, 158, 11, 0.26);
-  box-shadow: 0 3px 10px rgba(245, 158, 11, 0.16);
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
+  border-color: color-mix(in srgb, var(--md-sys-color-primary) 26%, transparent);
+  box-shadow: var(--md-sys-elevation-level1);
   transform: translateY(-1px);
 }
 
 .message-reactions.sent .reaction-chip.is-own {
-  background: linear-gradient(180deg, rgba(67, 160, 71, 0.2), rgba(67, 160, 71, 0.12));
-  color: #2f7d32;
-  border-color: rgba(47, 125, 50, 0.22);
-  box-shadow: 0 3px 10px rgba(47, 125, 50, 0.12);
+  background: var(--md-ext-color-success-container);
+  color: var(--md-ext-color-on-success-container);
+  border-color: color-mix(in srgb, var(--md-ext-color-success) 26%, transparent);
+  box-shadow: var(--md-sys-elevation-level1);
 }
 
 .reaction-chip:active {
@@ -2064,7 +2070,7 @@ function getImageThumbnail(content: string, parsedContent?: Record<string, any> 
 }
 
 .reaction-chip:hover {
-  box-shadow: 0 3px 10px rgba(15, 23, 42, 0.16);
+  box-shadow: var(--md-sys-elevation-level2);
 }
 
 .reaction-emoji {
@@ -2076,7 +2082,7 @@ function getImageThumbnail(content: string, parsedContent?: Record<string, any> 
   font-size: 11px;
   min-width: 10px;
   text-align: center;
-  color: rgba(15, 23, 42, 0.72);
+  color: var(--md-sys-color-on-surface-variant);
   font-variant-numeric: tabular-nums;
 }
 
@@ -2092,18 +2098,22 @@ function getImageThumbnail(content: string, parsedContent?: Record<string, any> 
   transform: translateY(4px) scale(0.9);
 }
 
-.msg-time { font-size: 11px; color: rgba(0, 0, 0, 0.4); }
-.message-bubble.sent .msg-time { color: rgba(255, 255, 255, 0.78); }
-.message-bubble.received .msg-time { color: var(--messenger-text-muted, #8e8e93); }
-.message-bubble.sent .icon-unread { fill: rgba(255, 255, 255, 0.7); }
+.msg-time { font-size: 11px; color: var(--md-sys-color-on-surface-variant); }
+.message-bubble.sent .msg-time { color: color-mix(in srgb, var(--messenger-bubble-sent-text, var(--md-sys-color-on-primary)) 82%, transparent); }
+.message-bubble.received .msg-time { color: var(--messenger-text-muted, var(--md-sys-color-on-surface-variant)); }
+.message-bubble.sent .icon-unread { fill: color-mix(in srgb, var(--messenger-bubble-sent-text, var(--md-sys-color-on-primary)) 70%, transparent); }
 .msg-meta { display: flex; align-items: center; justify-content: flex-end; gap: 4px; margin-top: 4px; min-width: 50px; }
 .message-bubble.type-voice .msg-meta,
 .message-bubble.type-image .msg-meta,
 .message-bubble.type-video .msg-meta { margin-top: 5px; padding: 0 2px; }
 .message-bubble.album-bubble .msg-meta { padding: 0 4px 0 2px; margin-top: 5px; }
 .msg-status { display: flex; align-items: center; }
-.icon-read { fill: var(--messenger-chat-success, #43a047); }
-.icon-unread { fill: rgba(0, 0, 0, 0.3); }
+.icon-read { fill: var(--messenger-chat-success, var(--md-ext-color-success)); }
+.icon-unread { fill: var(--md-sys-color-on-surface-variant); }
+.icon-clock { color: var(--md-sys-color-on-surface-variant); }
+.message-bubble.sent .icon-clock { color: color-mix(in srgb, var(--messenger-bubble-sent-text, var(--md-sys-color-on-primary)) 78%, transparent); }
+.message-bubble.sent .icon-read { fill: var(--messenger-bubble-sent-text, var(--md-sys-color-on-primary)); }
+.message-bubble.sent .cancel-text-btn { color: var(--messenger-bubble-sent-text, var(--md-sys-color-on-primary)); }
 
 .msg-sticker { font-size: 48px; }
 .msg-location {
@@ -2125,13 +2135,13 @@ function getImageThumbnail(content: string, parsedContent?: Record<string, any> 
   background-position: center;
   border-radius: var(--messenger-radius-media, 10px);
   overflow: hidden;
-  box-shadow: 0 2px 8px rgba(0,0,0,0.1);
+  box-shadow: var(--md-sys-elevation-level1);
   display: flex;
   align-items: center;
   justify-content: center;
 }
 .location-pin {
-  filter: drop-shadow(0 2px 4px rgba(0,0,0,0.4));
+  filter: drop-shadow(0 2px 4px var(--md-sys-color-scrim));
   transform: translateY(-8px); /* Adjust to make pin point to center */
 }
 .location-label-overlay {
@@ -2139,8 +2149,8 @@ function getImageThumbnail(content: string, parsedContent?: Record<string, any> 
   bottom: 0;
   left: 0;
   right: 0;
-  background: var(--messenger-overlay-strong, rgba(0,0,0,0.6));
-  color: var(--messenger-overlay-text, #ffffff);
+  background: var(--messenger-overlay-strong, var(--md-sys-color-scrim));
+  color: var(--messenger-overlay-text, rgb(255 255 255));
   text-align: center;
   font-size: 12px;
   padding: 4px 0;
@@ -2152,14 +2162,14 @@ function getImageThumbnail(content: string, parsedContent?: Record<string, any> 
   align-items: center;
   gap: 8px;
   padding: 12px 16px;
-  background: rgba(220, 38, 38, 0.08);
-  border-radius: var(--messenger-radius-media, 10px);
-  border: 1px solid rgba(220, 38, 38, 0.24);
+  background: var(--md-sys-color-error-container);
+  border-radius: var(--messenger-radius-media, var(--md-sys-shape-corner-medium));
+  border: 1px solid color-mix(in srgb, var(--md-sys-color-error) 28%, transparent);
   min-height: 72px;
 }
 .location-label {
   font-size: 14px;
-  color: var(--messenger-text-strong, #1f2937);
+  color: var(--messenger-text-strong, var(--md-sys-color-on-surface));
   font-weight: 500;
 }
 
@@ -2175,7 +2185,7 @@ function getImageThumbnail(content: string, parsedContent?: Record<string, any> 
   min-width: min(220px, calc(100vw - 88px));
   max-width: 100%;
   border-radius: var(--messenger-radius-media, 10px);
-  background: var(--messenger-message-control-bg, rgba(255, 255, 255, 0.46));
+  background: var(--messenger-message-control-bg, color-mix(in srgb, var(--md-sys-color-surface) 46%, transparent));
 }
 .msg-document.is-busy {
   cursor: default;
@@ -2192,13 +2202,14 @@ function getImageThumbnail(content: string, parsedContent?: Record<string, any> 
   position: relative;
   overflow: hidden;
 }
-.doc-icon.doc-pdf { background: linear-gradient(135deg, #e53935, #c62828); }
-.doc-icon.doc-archive { background: linear-gradient(135deg, #ff9800, #e65100); }
-.doc-icon.doc-excel { background: linear-gradient(135deg, var(--messenger-chat-success, #43a047), #2e7d32); }
-.doc-icon.doc-word { background: linear-gradient(135deg, #1e88e5, #1565c0); }
-.doc-icon.doc-generic { background: linear-gradient(135deg, #78909c, #546e7a); }
+.doc-icon.doc-pdf { background: var(--md-sys-color-error); color: var(--md-sys-color-on-error); }
+.doc-icon.doc-archive { background: var(--md-ext-color-warning); color: var(--md-ext-color-on-warning); }
+.doc-icon.doc-excel { background: var(--md-ext-color-success); color: var(--md-ext-color-on-success); }
+.doc-icon.doc-word { background: var(--md-ext-color-info); color: var(--md-ext-color-on-info); }
+.doc-icon.doc-generic { background: var(--md-sys-color-outline); color: var(--md-sys-color-surface-container-lowest); }
 .doc-icon.doc-uploading {
-  background: var(--messenger-chat-link, #f59e0b);
+  background: var(--messenger-chat-link, var(--md-sys-color-primary));
+  color: var(--md-sys-color-on-primary);
   position: relative;
 }
 .doc-cancel-icon {
@@ -2224,7 +2235,7 @@ function getImageThumbnail(content: string, parsedContent?: Record<string, any> 
   letter-spacing: 0.4px;
   padding: 2px 4px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.22);
+  background: color-mix(in srgb, currentColor 18%, transparent);
   backdrop-filter: blur(6px);
 }
 .doc-info {
@@ -2234,18 +2245,18 @@ function getImageThumbnail(content: string, parsedContent?: Record<string, any> 
 .doc-name {
   font-size: 14px;
   font-weight: 500;
-  color: var(--messenger-text-strong, #1f2937);
+  color: var(--messenger-text-strong, var(--md-sys-color-on-surface));
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .doc-size {
   font-size: 12px;
-  color: var(--messenger-text-muted, #64748b);
+  color: var(--messenger-text-muted, var(--md-sys-color-on-surface-variant));
   margin-top: 2px;
 }
 .doc-download-icon {
-  color: var(--messenger-chat-link, #f59e0b);
+  color: var(--messenger-chat-link, var(--md-sys-color-primary));
   flex-shrink: 0;
 }
 .doc-share-btn {
@@ -2254,7 +2265,7 @@ function getImageThumbnail(content: string, parsedContent?: Record<string, any> 
   flex-shrink: 0;
   background: transparent;
   border: none;
-  color: var(--messenger-chat-link, #f59e0b);
+  color: var(--messenger-chat-link, var(--md-sys-color-primary));
   width: 32px;
   height: 32px;
   border-radius: var(--messenger-radius-control, 8px);
@@ -2265,8 +2276,19 @@ function getImageThumbnail(content: string, parsedContent?: Record<string, any> 
   transition: background-color 0.15s ease;
   margin-inline-start: 4px;
 }
-.doc-share-btn:hover { background-color: rgba(245, 158, 11, 0.12); }
-.doc-share-btn:active { background-color: rgba(245, 158, 11, 0.22); }
+.doc-share-btn:hover { background-color: color-mix(in srgb, var(--md-sys-color-primary) 12%, transparent); }
+.doc-share-btn:active { background-color: color-mix(in srgb, var(--md-sys-color-primary) 22%, transparent); }
+.message-bubble.sent .msg-document {
+  background: color-mix(in srgb, var(--messenger-bubble-sent-text, var(--md-sys-color-on-primary)) 14%, transparent);
+}
+.message-bubble.sent .doc-name,
+.message-bubble.sent .doc-download-icon,
+.message-bubble.sent .doc-share-btn {
+  color: var(--messenger-bubble-sent-text, var(--md-sys-color-on-primary));
+}
+.message-bubble.sent .doc-size {
+  color: color-mix(in srgb, var(--messenger-bubble-sent-text, var(--md-sys-color-on-primary)) 82%, transparent);
+}
 
 /* Inline share button overlay for image/video bubbles */
 .media-share-btn {
@@ -2277,8 +2299,8 @@ function getImageThumbnail(content: string, parsedContent?: Record<string, any> 
   height: 32px;
   border-radius: var(--messenger-radius-control, 8px);
   border: none;
-  background: color-mix(in srgb, var(--messenger-overlay-strong, rgba(0, 0, 0, 0.6)) 92%, transparent);
-  color: var(--messenger-overlay-text, #ffffff);
+  background: color-mix(in srgb, var(--messenger-overlay-strong, var(--md-sys-color-scrim)) 92%, transparent);
+  color: var(--messenger-overlay-text, rgb(255 255 255));
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2288,7 +2310,7 @@ function getImageThumbnail(content: string, parsedContent?: Record<string, any> 
   -webkit-backdrop-filter: blur(4px);
   transition: background-color 0.15s ease, transform 0.1s ease;
 }
-.media-share-btn:hover { background: rgba(0, 0, 0, 0.7); }
+.media-share-btn:hover { background: var(--md-sys-color-scrim); }
 .media-share-btn:active { transform: scale(0.92); }
 
 /* Inline share button for voice bubbles */
@@ -2308,8 +2330,8 @@ function getImageThumbnail(content: string, parsedContent?: Record<string, any> 
   transition: opacity 0.15s ease, background-color 0.15s ease;
   margin-inline-start: 4px;
 }
-.voice-share-btn:hover { opacity: 1; background-color: rgba(255, 255, 255, 0.08); }
-.voice-share-btn:active { opacity: 1; background-color: rgba(255, 255, 255, 0.16); }
+.voice-share-btn:hover { opacity: 1; background-color: color-mix(in srgb, var(--md-sys-color-on-surface) 8%, transparent); }
+.voice-share-btn:active { opacity: 1; background-color: color-mix(in srgb, var(--md-sys-color-on-surface) 16%, transparent); }
 
 .edited-label { font-size: 10px; font-style: italic; opacity: 0.7; margin-right: 4px; }
 
@@ -2317,14 +2339,14 @@ function getImageThumbnail(content: string, parsedContent?: Record<string, any> 
 .selected-message { position: relative; z-index: 10; }
 .selected-message::before {
   content: ''; position: absolute; top: -4px; right: -16px; bottom: -4px; left: -16px;
-  background-color: rgba(245, 158, 11, 0.15); pointer-events: none; z-index: -1; border-radius: var(--messenger-radius-control, 8px);
+  background-color: color-mix(in srgb, var(--md-sys-color-primary) 15%, transparent); pointer-events: none; z-index: -1; border-radius: var(--messenger-radius-control, var(--md-sys-shape-corner-medium));
 }
 
 /* Base Media Styles */
 .msg-video-wrapper { position: relative; width: 100%; height: 100%; }
-.video-play-indicator { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); background: color-mix(in srgb, var(--messenger-overlay-strong, rgba(0,0,0,0.6)) 84%, transparent); border-radius: var(--messenger-radius-control, 8px); padding: 12px; pointer-events: none; }
+.video-play-indicator { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); background: color-mix(in srgb, var(--messenger-overlay-strong, var(--md-sys-color-scrim)) 84%, transparent); border-radius: var(--messenger-radius-control, var(--md-sys-shape-corner-medium)); padding: 12px; pointer-events: none; }
 .msg-media-overlay {
-  position: absolute; top: 0; left: 0; width: 100%; height: 100%; background: color-mix(in srgb, var(--messenger-overlay-strong, rgba(0,0,0,0.6)) 67%, transparent); backdrop-filter: blur(5px);
+  position: absolute; top: 0; left: 0; width: 100%; height: 100%; background: color-mix(in srgb, var(--messenger-overlay-strong, var(--md-sys-color-scrim)) 67%, transparent); backdrop-filter: blur(5px);
   display: flex; align-items: center; justify-content: center;
 }
 .msg-media-overlay:is(button),
@@ -2346,19 +2368,19 @@ function getImageThumbnail(content: string, parsedContent?: Record<string, any> 
   height: var(--messenger-touch-target, 48px);
   padding: 8px;
   border-radius: 50%;
-  background: color-mix(in srgb, var(--messenger-overlay-strong, rgba(0, 0, 0, 0.6)) 84%, transparent);
+  background: color-mix(in srgb, var(--messenger-overlay-strong, var(--md-sys-color-scrim)) 84%, transparent);
 }
 .progress-ring { position: absolute; width: 100%; height: 100%; transform: rotate(-90deg); }
-.ring-bg { fill: none; stroke: color-mix(in srgb, var(--messenger-overlay-text, #ffffff) 20%, transparent); stroke-width: 3; }
-.ring-fg { fill: none; stroke: var(--messenger-overlay-text, #ffffff); stroke-width: 3; stroke-linecap: round; transition: stroke-dasharray 0.3s ease; }
-.progress-text { color: var(--messenger-overlay-text, #ffffff); font-size: 11px; font-weight: bold; }
+.ring-bg { fill: none; stroke: color-mix(in srgb, var(--messenger-overlay-text, rgb(255 255 255)) 20%, transparent); stroke-width: 3; }
+.ring-fg { fill: none; stroke: var(--messenger-overlay-text, rgb(255 255 255)); stroke-width: 3; stroke-linecap: round; transition: stroke-dasharray 0.3s ease; }
+.progress-text { color: var(--messenger-overlay-text, rgb(255 255 255)); font-size: 11px; font-weight: bold; }
 .download-btn {
-  background: color-mix(in srgb, var(--messenger-overlay-strong, rgba(0,0,0,0.6)) 84%, transparent); border: none; border-radius: var(--messenger-radius-control, 8px); color: var(--messenger-overlay-text, #ffffff); width: 48px; height: 48px; display: flex;
+  background: color-mix(in srgb, var(--messenger-overlay-strong, var(--md-sys-color-scrim)) 84%, transparent); border: none; border-radius: var(--messenger-radius-control, var(--md-sys-shape-corner-medium)); color: var(--messenger-overlay-text, rgb(255 255 255)); width: 48px; height: 48px; display: flex;
   align-items: center; justify-content: center; cursor: pointer; transition: background 0.2s;
 }
-.download-btn:hover { background: rgba(0,0,0,0.7); }
+.download-btn:hover { background: var(--md-sys-color-scrim); }
 .progress-cancel-icon {
-  color: var(--messenger-overlay-text, #ffffff);
+  color: var(--messenger-overlay-text, rgb(255 255 255));
   font-size: 18px;
   line-height: 1;
   z-index: 2;
@@ -2366,7 +2388,7 @@ function getImageThumbnail(content: string, parsedContent?: Record<string, any> 
 .cancelable-overlay.is-clickable {
   cursor: pointer;
 }
-.media-type-badge { position: absolute; bottom: 8px; left: 8px; background: var(--messenger-overlay-strong, rgba(0,0,0,0.6)); color: var(--messenger-overlay-text, #ffffff); font-size: 10px; padding: 2px 6px; border-radius: var(--messenger-radius-control, 8px); display: flex; align-items: center; gap: 4px; }
+.media-type-badge { position: absolute; bottom: 8px; left: 8px; background: var(--messenger-overlay-strong, var(--md-sys-color-scrim)); color: var(--messenger-overlay-text, rgb(255 255 255)); font-size: 10px; padding: 2px 6px; border-radius: var(--messenger-radius-control, var(--md-sys-shape-corner-medium)); display: flex; align-items: center; gap: 4px; }
 
 /* Highlight */
 .highlight-message::after {
@@ -2383,22 +2405,28 @@ function getImageThumbnail(content: string, parsedContent?: Record<string, any> 
 
 @keyframes highlight {
   0% { box-shadow: none; background-color: transparent; }
-  15% { box-shadow: 0 0 0 3px rgba(255, 200, 0, 0.6), 0 0 15px 5px rgba(255, 200, 0, 0.2); background-color: rgba(255, 200, 0, 0.1); }
+  15% { box-shadow: 0 0 0 3px color-mix(in srgb, var(--md-sys-color-primary) 60%, transparent), 0 0 15px 5px color-mix(in srgb, var(--md-sys-color-primary) 20%, transparent); background-color: color-mix(in srgb, var(--md-sys-color-primary) 10%, transparent); }
   100% { box-shadow: none; background-color: transparent; }
 }
 
 :deep(.in-bubble-highlight) {
-  background-color: rgba(255, 200, 0, 0.5);
-  color: inherit;
+  background-color: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
   border-radius: 2px;
   padding: 0 2px;
 }
 
 :deep(.message-mention) {
-  color: var(--messenger-chat-link, #f59e0b);
+  color: var(--messenger-chat-link, var(--md-sys-color-primary));
   font-weight: 700;
   text-decoration: none;
   cursor: pointer;
+}
+
+.message-bubble.sent :deep(.message-mention) {
+  color: var(--messenger-bubble-sent-text, var(--md-sys-color-on-primary));
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 
 :deep(.message-mention.clickable:hover) {
@@ -2406,11 +2434,11 @@ function getImageThumbnail(content: string, parsedContent?: Record<string, any> 
 }
 
 :deep(.message-mention.own-mention) {
-  background-color: rgba(124, 58, 237, 0.15);
-  color: #7c3aed;
+  background-color: var(--md-sys-color-tertiary-container);
+  color: var(--md-sys-color-on-tertiary-container);
   padding: 0 4px;
-  border-radius: 4px;
-  border: 1px solid rgba(124, 58, 237, 0.25);
+  border-radius: var(--md-sys-shape-corner-extra-small);
+  border: 1px solid color-mix(in srgb, var(--md-sys-color-tertiary) 28%, transparent);
 }
 
 .progress-cancel {
@@ -2418,10 +2446,10 @@ function getImageThumbnail(content: string, parsedContent?: Record<string, any> 
   top: 50%;
   left: 50%;
   transform: translate(-50%, -50%);
-  color: white;
+  color: var(--messenger-overlay-text, rgb(255 255 255));
   font-size: 16px;
   cursor: pointer;
-  background: rgba(0,0,0,0.5);
+  background: var(--messenger-overlay-strong, var(--md-sys-color-scrim));
   border-radius: 50%;
   width: 24px;
   height: 24px;
@@ -2434,7 +2462,7 @@ function getImageThumbnail(content: string, parsedContent?: Record<string, any> 
   top: 50%;
   left: 50%;
   transform: translate(-50%, -50%);
-  background: rgba(0,0,0,0.5);
+  background: var(--messenger-overlay-strong, var(--md-sys-color-scrim));
   border-radius: 50%;
   width: 16px;
   height: 16px;
@@ -2442,7 +2470,7 @@ function getImageThumbnail(content: string, parsedContent?: Record<string, any> 
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  color: var(--messenger-overlay-text, #ffffff);
+  color: var(--messenger-overlay-text, rgb(255 255 255));
   font-size: 12px;
   line-height: 1;
 }
@@ -2452,7 +2480,7 @@ function getImageThumbnail(content: string, parsedContent?: Record<string, any> 
   gap: 4px;
 }
 .cancel-text-btn {
-  color: #ff4444;
+  color: var(--md-sys-color-error);
   cursor: pointer;
   font-size: 11px;
   font-weight: bold;
@@ -2463,8 +2491,8 @@ function getImageThumbnail(content: string, parsedContent?: Record<string, any> 
   position: absolute;
   top: 8px;
   left: 8px;
-  background: rgba(0, 0, 0, 0.6);
-  color: white;
+  background: var(--messenger-overlay-strong, var(--md-sys-color-scrim));
+  color: var(--messenger-overlay-text, rgb(255 255 255));
   padding: 4px 8px;
   border-radius: 12px;
   font-size: 11px;
@@ -2475,45 +2503,7 @@ function getImageThumbnail(content: string, parsedContent?: Record<string, any> 
   transition: background 0.2s;
 }
 .cancelable-overlay:hover {
-  background: rgba(0,0,0,0.3);
-}
-
-.telegram-size-badge {
-  position: absolute;
-  top: 8px;
-  left: 8px;
-  background: rgba(0, 0, 0, 0.6);
-  color: white;
-  padding: 4px 8px;
-  border-radius: 12px;
-  font-size: 11px;
-  backdrop-filter: blur(4px);
-  direction: ltr; /* English text formatting */
-}
-.cancelable-overlay {
-  transition: background 0.2s;
-}
-.cancelable-overlay:hover {
-  background: rgba(0,0,0,0.3);
-}
-
-.telegram-size-badge {
-  position: absolute;
-  top: 8px;
-  left: 8px;
-  background: rgba(0, 0, 0, 0.6);
-  color: white;
-  padding: 4px 8px;
-  border-radius: 12px;
-  font-size: 11px;
-  backdrop-filter: blur(4px);
-  direction: ltr; /* English text formatting */
-}
-.cancelable-overlay {
-  transition: background 0.2s;
-}
-.cancelable-overlay:hover {
-  background: rgba(0,0,0,0.3);
+  background: color-mix(in srgb, var(--md-sys-color-scrim) 80%, transparent);
 }
 </style>
 
@@ -2521,28 +2511,28 @@ function getImageThumbnail(content: string, parsedContent?: Record<string, any> 
 
 <style scoped>
 .msg-voice {
-  --voice-accent: #4A90E2;
-  --voice-accent-top: #8fc0ff;
-  --voice-track-bottom: rgba(15, 23, 42, 0.15);
-  --voice-track-top: rgba(255, 255, 255, 0.76);
+  --voice-accent: var(--md-ext-color-info);
+  --voice-on-accent: var(--md-ext-color-on-info);
+  --voice-accent-top: color-mix(in srgb, var(--md-ext-color-info) 60%, var(--md-sys-color-surface));
+  --voice-track-bottom: color-mix(in srgb, var(--md-sys-color-on-surface) 15%, transparent);
+  --voice-track-top: color-mix(in srgb, var(--md-sys-color-surface) 76%, transparent);
   display: flex;
   align-items: center;
   gap: 10px;
-  background:
-    radial-gradient(circle at top left, rgba(255, 255, 255, 0.42), transparent 55%),
-    linear-gradient(180deg, rgba(255,255,255,0.28), rgba(255,255,255,0.04));
-  border: 1px solid rgba(255,255,255,0.28);
-  box-shadow: inset 0 1px 0 rgba(255,255,255,0.18);
-  border-radius: var(--messenger-radius-media, 10px);
+  background: var(--md-sys-color-surface-container-high);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  box-shadow: none;
+  border-radius: var(--messenger-radius-media, var(--md-sys-shape-corner-medium));
   padding: 8px 10px;
   width: min(var(--messenger-message-compact-width, 252px), calc(100vw - 116px));
   direction: ltr; /* Force LTR for audio player */
 }
 .msg-voice.is-sent {
-  --voice-accent: #f59e0b;
-  --voice-accent-top: #fcd34d;
-  --voice-track-bottom: rgba(245, 158, 11, 0.2);
-  --voice-track-top: rgba(255, 255, 255, 0.62);
+  --voice-accent: var(--md-sys-color-primary);
+  --voice-on-accent: var(--md-sys-color-on-primary);
+  --voice-accent-top: color-mix(in srgb, var(--md-sys-color-primary) 70%, var(--md-sys-color-surface));
+  --voice-track-bottom: color-mix(in srgb, var(--md-sys-color-primary) 20%, transparent);
+  --voice-track-top: color-mix(in srgb, var(--md-sys-color-surface) 62%, transparent);
 }
 .voice-play-btn {
   width: 38px;
@@ -2550,26 +2540,30 @@ function getImageThumbnail(content: string, parsedContent?: Record<string, any> 
   border-radius: 50%;
   border: none;
   background: linear-gradient(180deg, var(--voice-accent-top), var(--voice-accent));
-  color: white;
+  color: var(--voice-on-accent);
   display: flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
   flex-shrink: 0;
-  box-shadow: 0 10px 24px rgba(245, 158, 11, 0.2);
-  transition: transform 0.18s ease, box-shadow 0.18s ease, filter 0.18s ease;
+  box-shadow: var(--md-sys-elevation-level1);
+  transition:
+    transform var(--md-sys-motion-duration-short3) var(--md-sys-motion-easing-emphasized-decelerate),
+    box-shadow var(--md-sys-motion-duration-short3) var(--md-sys-motion-easing-emphasized-decelerate),
+    filter var(--md-sys-motion-duration-short3) var(--md-sys-motion-easing-emphasized-decelerate);
 }
 .voice-play-btn:hover {
   transform: translateY(-1px);
 }
 .voice-play-btn.is-active {
-  box-shadow: 0 12px 28px rgba(245, 158, 11, 0.28);
+  box-shadow: var(--md-sys-elevation-level2);
 }
 .msg-voice.is-loading .voice-play-btn {
   filter: saturate(0.92);
 }
 .msg-voice.is-error .voice-play-btn {
-  background: linear-gradient(180deg, #ff9b9b, #ea5455);
+  background: var(--md-sys-color-error);
+  color: var(--md-sys-color-on-error);
 }
 .voice-play-btn svg {
   width: 22px;
@@ -2643,18 +2637,18 @@ function getImageThumbnail(content: string, parsedContent?: Record<string, any> 
 
 .voice-state-dot.is-loading {
   background: var(--voice-accent);
-  box-shadow: 0 0 0 0 rgba(74, 144, 226, 0.35);
+  box-shadow: 0 0 0 0 color-mix(in srgb, var(--md-ext-color-info) 35%, transparent);
   animation: voice-dot-pulse 1.3s ease-in-out infinite;
 }
 
 .voice-state-dot.is-error {
-  background: #ea5455;
-  box-shadow: 0 0 0 4px rgba(234, 84, 85, 0.14);
+  background: var(--md-sys-color-error);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--md-sys-color-error) 16%, transparent);
 }
 
 .voice-time {
   font-size: 0.75rem;
-  color: var(--messenger-text-muted, #64748b);
+  color: var(--messenger-text-muted, var(--md-sys-color-on-surface-variant));
   line-height: 1;
 }
 
@@ -2670,8 +2664,8 @@ function getImageThumbnail(content: string, parsedContent?: Record<string, any> 
   inset-block-end: calc(100% + 6px);
   inset-inline-start: 50%;
   transform: translateX(-50%);
-  background: color-mix(in srgb, var(--messenger-overlay-strong, rgba(0, 0, 0, 0.6)) 92%, transparent);
-  color: var(--messenger-overlay-text, #ffffff);
+  background: color-mix(in srgb, var(--messenger-overlay-strong, var(--md-sys-color-scrim)) 92%, transparent);
+  color: var(--messenger-overlay-text, rgb(255 255 255));
   border-radius: 999px;
   padding: 2px 6px;
   font-size: 10px;
@@ -2692,13 +2686,26 @@ function getImageThumbnail(content: string, parsedContent?: Record<string, any> 
 
 @keyframes voice-dot-pulse {
   0% {
-    box-shadow: 0 0 0 0 rgba(74, 144, 226, 0.35);
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--md-ext-color-info) 35%, transparent);
   }
   70% {
-    box-shadow: 0 0 0 6px rgba(74, 144, 226, 0);
+    box-shadow: 0 0 0 6px color-mix(in srgb, var(--md-ext-color-info) 0%, transparent);
   }
   100% {
-    box-shadow: 0 0 0 0 rgba(74, 144, 226, 0);
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--md-ext-color-info) 0%, transparent);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .msg-voice.is-loading .voice-wave-bar,
+  .voice-state-dot.is-loading {
+    animation: none;
+  }
+
+  .voice-play-btn,
+  .voice-wave-bar,
+  .msg-voice {
+    transition: none;
   }
 }
 </style>

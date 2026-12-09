@@ -52,6 +52,7 @@ import {
   NATIVE_M3_TRADING_SETTINGS_KIND,
   NATIVE_M3_CREATE_CHANNEL_KIND,
   NATIVE_M3_CREATE_CHANNEL_SHA256,
+  NATIVE_M3_MESSENGER_KIND,
   STAGE4_BASE_COMMIT,
   STAGE4_BASE_TREE,
   STAGE4_ROUTE_CONTRACT_PATH,
@@ -223,6 +224,10 @@ try {
   } else if (messenger.kind === NATIVE_M3_CREATE_CHANNEL_KIND) {
     console.log(
       `PASS native-m3-create-channel-v1 (exact CreateChannelView.vue ${NATIVE_M3_CREATE_CHANNEL_SHA256} inside byte-locked ${messenger.evidence.count} files, ${messenger.evidence.contentBytes} bytes, ${messenger.evidence.pathSetSha256}, ${messenger.evidence.sha256})`,
+    )
+  } else if (messenger.kind === NATIVE_M3_MESSENGER_KIND) {
+    console.log(
+      `PASS native-m3-messenger-v1 (:root M3 token bridge, P0-1 v-html-free ChatSearchGlobalList, exact ${messenger.evidence.count} files, ${messenger.evidence.contentBytes} bytes, ${messenger.evidence.pathSetSha256}, ${messenger.evidence.sha256})`,
     )
   } else {
     throw new Error(`unsupported Messenger runtime disposition: ${String(messenger.kind)}`)

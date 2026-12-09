@@ -704,6 +704,31 @@ export const NATIVE_M3_CREATE_CHANNEL_EVIDENCE = Object.freeze({
   sha256: 'c4e576fd4dfa3bee2f953ea18bf43717c631d37c97332c39a4ddcfbd8d4b273f',
 })
 
+// ---------------------------------------------------------------------------
+// Stage 9A reviewed M3 Messenger core disposition.
+//
+// One more admission layered on top of every historical constant above: the
+// `:root` Gold token bridge, the `P0-1` ChatSearchGlobalList XSS fix, the iOS
+// safe-area header, the desktop 2-pane split view and the Album cancel-download
+// control. Behaviour contracts (REST/WS schemas, negative room keys,
+// `album_id`/`album_index`, uploads, caches, permissions, `legacy-default`) stay
+// byte-frozen by the exact 85-file evidence below.
+// ---------------------------------------------------------------------------
+
+export const NATIVE_M3_MESSENGER_KIND = 'native-m3-messenger-v1'
+
+export const NATIVE_M3_MESSENGER_XSS_PATH =
+  'frontend/src/components/chat/ChatSearchGlobalList.vue'
+
+export const NATIVE_M3_MESSENGER_TOKENS_PATH = 'frontend/src/styles/messenger-design-tokens.css'
+
+export const NATIVE_M3_MESSENGER_EVIDENCE = Object.freeze({
+  count: 85,
+  contentBytes: 1322234,
+  pathSetSha256: 'f6af1f961e45d785ba9c752ee670643571086c6a946843807fe6f581d11aea58',
+  sha256: '2ac5ad330dd1c71ff1014512b4c5a3f8a4257c03c379ac3931f583038e63e9fe',
+})
+
 const RUNTIME_SOURCE_EXTENSION = /\.(?:css|[cm]?[jt]sx?|vue)$/
 const TEST_SOURCE = /(?:^|\/)[^/]+\.(?:spec|test)\.[^/]+$/
 
@@ -2563,6 +2588,68 @@ export function assertNativeM3CreateChannelDisposition(entries) {
   )
 }
 
+/**
+ * Accepts only the reviewed Stage 9A Unified Gold M3 Messenger core. Every
+ * historical constant above stays readable and immutable; this is an additional
+ * successor disposition that re-locks the 85-file runtime path set after the
+ * Stage 9A edits.
+ */
+export function assertNativeM3MessengerDisposition(entries) {
+  const entriesByPath = new Map(entries.map((entry) => [entry.path, entry]))
+
+  const joined = entries.map((entry) => entry.content.toString('utf8')).join('\n')
+  for (const marker of NATIVE_APP_MESSENGER_VISUAL_REQUIRED_MARKERS) {
+    if (!joined.includes(marker)) {
+      throw new Error(`native-m3-messenger-v1 lost required marker: ${marker}`)
+    }
+  }
+  if (joined.includes('--ui-v2-') || joined.includes('data-ui-system')) {
+    throw new Error('native-m3-messenger-v1 must not introduce V2 catalog markers')
+  }
+
+  const searchListEntry = entriesByPath.get(NATIVE_M3_MESSENGER_XSS_PATH)
+  if (!searchListEntry) {
+    throw new Error(`native-m3-messenger-v1 is missing ${NATIVE_M3_MESSENGER_XSS_PATH}`)
+  }
+  const searchListSource = searchListEntry.content.toString('utf8')
+  if (searchListSource.includes('v-html')) {
+    throw new Error(
+      `native-m3-messenger-v1 must not reintroduce a v-html sink in ${NATIVE_M3_MESSENGER_XSS_PATH} (P0-1)`,
+    )
+  }
+  if (!searchListSource.includes('getHighlightedParts')) {
+    throw new Error('native-m3-messenger-v1 lost the P0-1 getHighlightedParts text splitter')
+  }
+
+  const tokensEntry = entriesByPath.get(NATIVE_M3_MESSENGER_TOKENS_PATH)
+  if (!tokensEntry) {
+    throw new Error(`native-m3-messenger-v1 is missing ${NATIVE_M3_MESSENGER_TOKENS_PATH}`)
+  }
+  const tokensSource = tokensEntry.content.toString('utf8')
+  if (!tokensSource.includes(':root {')) {
+    throw new Error('native-m3-messenger-v1 must bridge --messenger-* tokens on :root')
+  }
+  if (!tokensSource.includes('--md-sys-')) {
+    throw new Error('native-m3-messenger-v1 must bridge Messenger colours to --md-sys-* roles')
+  }
+  for (const mapping of [
+    '--messenger-bubble-sent: var(--md-sys-color-primary);',
+    '--messenger-bubble-sent-text: var(--md-sys-color-on-primary);',
+    '--messenger-bubble-received: var(--md-sys-color-surface-container-high);',
+    '--messenger-bubble-received-text: var(--md-sys-color-on-surface);',
+  ]) {
+    if (!tokensSource.includes(mapping)) {
+      throw new Error(`native-m3-messenger-v1 lost the AA bubble bridge: ${mapping}`)
+    }
+  }
+
+  return assertProtectedFileSetEvidence(
+    'native-m3-messenger-v1',
+    protectedFileSetEvidence(entries, MESSENGER_RUNTIME_CONTRACT),
+    NATIVE_M3_MESSENGER_EVIDENCE,
+  )
+}
+
 export function resolveMessengerRuntimeDisposition(entries) {
   const actual = protectedFileSetEvidence(entries, MESSENGER_RUNTIME_CONTRACT)
   try {
@@ -2605,24 +2692,35 @@ export function resolveMessengerRuntimeDisposition(entries) {
                 evidence: assertNativeM3CreateChannelDisposition(entries),
               }
             } catch (m3Error) {
-              const baselineMessage =
-                baselineError instanceof Error ? baselineError.message : String(baselineError)
-              const stage6Message =
-                stage6Error instanceof Error ? stage6Error.message : String(stage6Error)
-              const stage8Message =
-                stage8Error instanceof Error ? stage8Error.message : String(stage8Error)
-              const stage8NamesMessage =
-                stage8NamesError instanceof Error
-                  ? stage8NamesError.message
-                  : String(stage8NamesError)
-              const nativeVisualMessage =
-                nativeVisualError instanceof Error
-                  ? nativeVisualError.message
-                  : String(nativeVisualError)
-              const m3Message = m3Error instanceof Error ? m3Error.message : String(m3Error)
-              throw new Error(
-                `Messenger runtime rejected after Stage 4 baseline drift (${baselineMessage}); Stage 6 URL-privacy disposition rejected (${stage6Message}); Stage 8 CreateChannel HelpPopover placement remediation rejected (${stage8Message}); Stage 8 Messenger unnamed-control names rejected (${stage8NamesMessage}); native-app-messenger-visual-v1 rejected (${nativeVisualMessage}); native-m3-create-channel-v1 rejected (${m3Message})`,
-              )
+              try {
+                return {
+                  kind: NATIVE_M3_MESSENGER_KIND,
+                  evidence: assertNativeM3MessengerDisposition(entries),
+                }
+              } catch (m3MessengerError) {
+                const baselineMessage =
+                  baselineError instanceof Error ? baselineError.message : String(baselineError)
+                const stage6Message =
+                  stage6Error instanceof Error ? stage6Error.message : String(stage6Error)
+                const stage8Message =
+                  stage8Error instanceof Error ? stage8Error.message : String(stage8Error)
+                const stage8NamesMessage =
+                  stage8NamesError instanceof Error
+                    ? stage8NamesError.message
+                    : String(stage8NamesError)
+                const nativeVisualMessage =
+                  nativeVisualError instanceof Error
+                    ? nativeVisualError.message
+                    : String(nativeVisualError)
+                const m3Message = m3Error instanceof Error ? m3Error.message : String(m3Error)
+                const m3MessengerMessage =
+                  m3MessengerError instanceof Error
+                    ? m3MessengerError.message
+                    : String(m3MessengerError)
+                throw new Error(
+                  `Messenger runtime rejected after Stage 4 baseline drift (${baselineMessage}); Stage 6 URL-privacy disposition rejected (${stage6Message}); Stage 8 CreateChannel HelpPopover placement remediation rejected (${stage8Message}); Stage 8 Messenger unnamed-control names rejected (${stage8NamesMessage}); native-app-messenger-visual-v1 rejected (${nativeVisualMessage}); native-m3-create-channel-v1 rejected (${m3Message}); native-m3-messenger-v1 rejected (${m3MessengerMessage})`,
+                )
+              }
             }
           }
         }

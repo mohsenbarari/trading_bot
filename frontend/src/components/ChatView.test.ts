@@ -389,6 +389,49 @@ describe('ChatView.vue', () => {
     })
   }
 
+  function stubDesktopSplitMatchMedia(minWidthMatches: boolean) {
+    const createQueryList = (query: string): MediaQueryList => ({
+      matches: query.includes('min-width: 1024px') ? minWidthMatches : false,
+      media: query,
+      onchange: null,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    } as unknown as MediaQueryList)
+    vi.stubGlobal('matchMedia', (query: string) => createQueryList(query))
+  }
+
+  it('mounts the sidebar and the empty state together on a desktop >=1024px split view', async () => {
+    stubDesktopSplitMatchMedia(true)
+
+    const wrapper = await mountChatView()
+    await flushPromises()
+
+    expect(wrapper.find('.chat-workspace').exists()).toBe(true)
+    expect(wrapper.find('.chat-workspace--split').exists()).toBe(true)
+    expect(wrapper.find('.chat-workspace__sidebar').exists()).toBe(true)
+    expect(wrapper.find('.chat-workspace__main').exists()).toBe(true)
+    expect(wrapper.find('.chat-workspace__sidebar .chat-conversation-list-stub').exists()).toBe(true)
+    expect(wrapper.find('.chat-workspace__main .chat-empty-state-stub').exists()).toBe(true)
+
+    wrapper.unmount()
+  })
+
+  it('stays single-pane below 1024px', async () => {
+    stubDesktopSplitMatchMedia(false)
+
+    const wrapper = await mountChatView()
+    await flushPromises()
+
+    expect(wrapper.find('.chat-workspace--split').exists()).toBe(false)
+    expect(wrapper.find('.chat-workspace__sidebar .chat-conversation-list-stub').exists()).toBe(true)
+    expect(wrapper.find('.chat-workspace__main').exists()).toBe(false)
+
+    wrapper.unmount()
+  })
+
   it('syncs selected conversation route while preserving unrelated array query values', async () => {
     chatViewMocks.routeState.query = {
       user_id: ['12'],
