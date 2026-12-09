@@ -313,4 +313,69 @@ describe('DashboardDailySections.vue', () => {
     expect(wrapper.get('.dashboard-trades__table tbody th').text()).toBe('۹۰۰')
     expect(wrapper.text()).not.toContain('۱۲۳')
   })
+
+  it('keeps the trade table lead column sticky with a scroll-edge fade', () => {
+    expect(componentSource).toMatch(
+      /\.dashboard-trades__table thead th:first-child,\s*\n\.dashboard-trades__table tbody th\s*\{[^}]*position:\s*sticky;/s,
+    )
+    expect(componentSource).toContain('inset-inline-start: 0')
+    expect(componentSource).toContain('background: var(--md-sys-color-surface-container-lowest)')
+    expect(componentSource).toMatch(/\.dashboard-trades::after\s*\{[^}]*linear-gradient/s)
+    expect(componentSource).toMatch(/\.dashboard-trades::after\s*\{[^}]*pointer-events:\s*none/s)
+    expect(componentSource).toMatch(
+      /\.dashboard-trades__table th,\s*\n\.dashboard-trades__table td\s*\{[^}]*white-space:\s*nowrap;/s,
+    )
+  })
+
+  it('renders the labelled refresh icon button and refreshes silently through its expose contract', async () => {
+    mocks.apiFetch.mockResolvedValue(responseOf(tradePage([trade()])))
+
+    const wrapper = mount(DashboardDailySections, { props: { user: user() } })
+    await flushPromises()
+
+    const refreshButton = wrapper.get('.dashboard-today-trades__refresh')
+    expect(refreshButton.element.tagName).toBe('BUTTON')
+    expect(refreshButton.classes()).toContain('ui-icon-button')
+    expect(refreshButton.attributes('aria-label')).toBe('به‌روزرسانی معاملات امروز')
+    expect(refreshButton.attributes('disabled')).toBeUndefined()
+    expect(refreshButton.text()).toBe('')
+
+    await (wrapper.vm as unknown as { refresh: () => Promise<void> }).refresh()
+    await flushPromises()
+
+    expect(requestedUrls()).toHaveLength(2)
+    expect(wrapper.findAll('.dashboard-trades__table tbody tr')).toHaveLength(1)
+    expect(wrapper.find('.dashboard-daily-state').exists()).toBe(false)
+  })
+
+  it('debounces the coworker search field by 300ms inside the open disclosure', async () => {
+    mocks.apiFetch
+      .mockResolvedValueOnce(responseOf(tradePage([])))
+      .mockResolvedValueOnce(responseOf([{ id: 9, account_name: 'coworker9' }]))
+      .mockResolvedValueOnce(responseOf([{ id: 11, account_name: 'ali11' }]))
+
+    const wrapper = mount(DashboardDailySections, { props: { user: user() } })
+    await flushPromises()
+
+    await wrapper.get('.dashboard-coworkers .ui-disclosure__toggle').trigger('click')
+    await flushPromises()
+    expect(requestedUrls()).toHaveLength(2)
+
+    const searchField = wrapper.get('.dashboard-directory-search input')
+    expect(searchField.attributes('type')).toBe('search')
+    expect(searchField.attributes('aria-label')).toBe('جستجو در همکاران')
+
+    await searchField.setValue('ali')
+    expect(requestedUrls()).toHaveLength(2)
+
+    await vi.advanceTimersByTimeAsync(299)
+    expect(requestedUrls()).toHaveLength(2)
+
+    await vi.advanceTimersByTimeAsync(1)
+    await flushPromises()
+
+    expect(requestedUrls()).toHaveLength(3)
+    expect(requestedUrls()[2]).toBe('/api/users-public/7/project-users?limit=25&offset=0&q=ali')
+    expect(wrapper.text()).toContain('ali11')
+  })
 })

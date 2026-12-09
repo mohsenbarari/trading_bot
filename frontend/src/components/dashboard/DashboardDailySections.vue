@@ -12,9 +12,10 @@ import {
   AppButton,
   AppDisclosure,
   AppEmptyState,
-  AppInput,
+  AppIconButton,
   AppInsetGroup,
   AppListItem,
+  AppSearchField,
   AppStatusBadge,
 } from '../ui'
 
@@ -526,12 +527,29 @@ function resetForIdentity() {
 
 watch(identityKey, resetForIdentity, { immediate: true })
 
+let coworkersSearchTimer: ReturnType<typeof setTimeout> | null = null
+
+watch(coworkersQuery, () => {
+  if (!coworkersOpen.value || !coworkersAvailable.value) return
+  if (coworkersSearchTimer !== null) clearTimeout(coworkersSearchTimer)
+  coworkersSearchTimer = setTimeout(() => {
+    coworkersSearchTimer = null
+    void loadCoworkers({ reset: true })
+  }, 300)
+})
+
+defineExpose({
+  refresh: () => loadTodayTrades({ silent: true }),
+})
+
 onUnmounted(() => {
   identityGeneration += 1
   tradesController?.abort()
   coworkersController?.abort()
   commoditiesController?.abort()
   if (tradeRefreshTimer !== null) clearTimeout(tradeRefreshTimer)
+  if (coworkersSearchTimer !== null) clearTimeout(coworkersSearchTimer)
+  coworkersSearchTimer = null
   wsOff(WS_NOTIFICATION_EVENTS.tradeCreated, handleTradeCreated)
   wsOff(WS_NOTIFICATION_EVENTS.appMessage, handleAppNotification)
   wsOff(WS_NOTIFICATION_EVENTS.wsReconnect, handleRealtimeReconnect)
@@ -543,20 +561,19 @@ onUnmounted(() => {
     <section class="dashboard-today-trades" aria-label="معاملات امروز کاربر">
       <div class="dashboard-today-trades__heading">
         <h2>معاملات امروز</h2>
-        <AppButton
+        <AppIconButton
           type="button"
-          size="sm"
-          variant="secondary"
           class="dashboard-today-trades__refresh"
-          :loading="tradesLoading"
-          aria-label="به‌روزرسانی معاملات امروز"
+          label="به‌روزرسانی معاملات امروز"
+          :disabled="tradesLoading"
           @click="loadTodayTrades()"
         >
-          <template #icon>
-            <RefreshCw :size="16" aria-hidden="true" />
-          </template>
-          به‌روزرسانی
-        </AppButton>
+          <RefreshCw
+            :size="18"
+            :class="{ 'animate-spin': tradesLoading }"
+            aria-hidden="true"
+          />
+        </AppIconButton>
       </div>
       <AppInsetGroup>
       <div v-if="tradesLoading" class="dashboard-daily-state" role="status">
@@ -658,17 +675,11 @@ onUnmounted(() => {
       />
       <template v-else>
         <form class="dashboard-directory-search" @submit.prevent="searchCoworkers">
-          <label for="dashboard-coworker-query">جستجو در همکاران</label>
-          <div>
-            <AppInput
-              id="dashboard-coworker-query"
-              v-model="coworkersQuery"
-              type="search"
-              autocomplete="off"
-              placeholder="نام کاربری همکار"
-            />
-            <AppButton type="submit" size="sm" :loading="coworkersLoading">جستجو</AppButton>
-          </div>
+          <AppSearchField
+            v-model="coworkersQuery"
+            placeholder="جستجو در همکاران"
+            label="جستجو در همکاران"
+          />
         </form>
         <div v-if="coworkersLoading" class="dashboard-daily-state" role="status">
           در حال بارگذاری…
@@ -775,7 +786,7 @@ onUnmounted(() => {
 .dashboard-commodities {
   border: 0;
   border-radius: var(--ds-inset-group-radius, 12px);
-  background: var(--ds-bg-card);
+  background: var(--md-sys-color-surface-container-low);
   box-shadow: none;
   overflow: hidden;
 }
@@ -794,14 +805,14 @@ onUnmounted(() => {
 
 .dashboard-today-trades__heading h2 {
   margin: 0;
-  color: var(--ds-text-muted);
+  color: var(--md-sys-color-on-surface-variant);
   font-size: var(--ds-font-xs);
   font-weight: 650;
   line-height: 1.4;
 }
 
 .dashboard-today-trades__refresh {
-  min-width: 0;
+  flex: 0 0 auto;
 }
 
 .dashboard-daily-state {
@@ -809,13 +820,37 @@ onUnmounted(() => {
   display: grid;
   place-items: center;
   padding: 0.85rem 1rem;
-  color: var(--ds-text-secondary);
+  color: var(--md-sys-color-on-surface-variant);
   font-size: var(--ds-font-sm);
   line-height: 1.7;
 }
 
 .dashboard-trades {
+  position: relative;
   min-width: 0;
+}
+
+/* Scroll-edge fade: the table never ends in a hard cut mid-cell. */
+.dashboard-trades::after {
+  content: '';
+  position: absolute;
+  inset-block: 0;
+  inset-inline-end: 0;
+  width: 1.5rem;
+  pointer-events: none;
+  background: linear-gradient(
+    to right,
+    var(--md-sys-color-surface-container-lowest),
+    transparent
+  );
+}
+
+:global([dir='ltr']) .dashboard-trades::after {
+  background: linear-gradient(
+    to left,
+    var(--md-sys-color-surface-container-lowest),
+    transparent
+  );
 }
 
 .dashboard-trades__scroller {
@@ -829,34 +864,43 @@ onUnmounted(() => {
 
 .dashboard-trades__scroller:focus-visible {
   outline: none;
-  box-shadow: inset 0 0 0 3px rgba(245, 158, 11, 0.28);
+  box-shadow: inset 0 0 0 3px
+    color-mix(in srgb, var(--md-sys-color-primary) 34%, transparent);
 }
 
 .dashboard-trades__table {
   width: max-content;
   min-width: 100%;
   border-collapse: collapse;
-  color: var(--ds-text-primary);
+  color: var(--md-sys-color-on-surface);
   font-size: var(--ds-font-sm);
 }
 
 .dashboard-trades__table th,
 .dashboard-trades__table td {
   padding: 0.7rem 0.85rem;
-  border-block-end: 1px solid var(--ds-native-hairline);
+  border-block-end: 1px solid var(--md-sys-color-outline-variant);
   text-align: start;
   white-space: nowrap;
   vertical-align: middle;
 }
 
 .dashboard-trades__table thead th {
-  color: var(--ds-text-secondary);
+  color: var(--md-sys-color-on-surface-variant);
   font-size: var(--ds-font-xs);
   font-weight: 650;
 }
 
+.dashboard-trades__table thead th:first-child,
 .dashboard-trades__table tbody th {
-  color: var(--ds-text-primary);
+  position: sticky;
+  inset-inline-start: 0;
+  z-index: 2;
+  background: var(--md-sys-color-surface-container-lowest);
+}
+
+.dashboard-trades__table tbody th {
+  color: var(--md-sys-color-on-surface);
   font-weight: 750;
 }
 
@@ -879,16 +923,8 @@ onUnmounted(() => {
   margin-block-end: 0.75rem;
 }
 
-.dashboard-directory-search label {
-  color: var(--ds-text-primary);
-  font-size: var(--ds-font-sm);
-  font-weight: 700;
-}
-
-.dashboard-directory-search > div {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: 0.5rem;
+.dashboard-directory-search :deep(.ui-search-field) {
+  width: 100%;
 }
 
 .dashboard-coworker-list,
@@ -904,18 +940,12 @@ onUnmounted(() => {
 
 @media (max-width: 540px) {
   .dashboard-today-trades__heading {
-    align-items: stretch;
-    flex-direction: column;
     margin-inline: 0;
   }
 
   .dashboard-trades__table th,
   .dashboard-trades__table td {
     padding: 0.65rem 0.75rem;
-  }
-
-  .dashboard-directory-search > div {
-    grid-template-columns: 1fr;
   }
 }
 

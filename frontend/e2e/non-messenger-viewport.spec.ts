@@ -338,7 +338,7 @@ test.describe('Non-messenger responsive viewport matrix', () => {
     { width: 1440, height: 900, label: 'desktop-1440' },
   ]) {
     test(
-      `${viewport.label} keeps dashboard account actions visible and clickable`,
+      `${viewport.label} opens the profile directly from the Home avatar`,
       async ({ page }) => {
         const diagnostics = await installViewportHarness(page)
         await page.setViewportSize({ width: viewport.width, height: viewport.height })
@@ -346,53 +346,14 @@ test.describe('Non-messenger responsive viewport matrix', () => {
         await expect(page.getByText('ورود به بازار').first()).toBeVisible({ timeout: 10_000 })
         await waitForStableRouteLayout(page)
 
-        const trigger = page.locator('.dashboard-account-menu__trigger')
+        const trigger = page.getByLabel(/مشاهده پروفایل/)
+        await expect(trigger).toBeVisible()
+        await expect(page.locator('.dashboard-account-menu__trigger')).toHaveCount(0)
+
         await trigger.click()
-
-        const sheet = page.getByRole('dialog', { name: 'حساب' })
-        const profileAction = sheet.getByRole('menuitem', { name: 'پروفایل' })
-        const logoutAction = sheet.getByRole('menuitem', { name: 'خروج' })
-        await expect(sheet).toBeVisible()
-        await expect(profileAction).toBeVisible()
-        await expect(logoutAction).toBeVisible()
-
-        const geometry = await page.evaluate(() => {
-          const sheetElement = document.querySelector<HTMLElement>('.dashboard-account-sheet')
-          const backdropElement = sheetElement?.closest<HTMLElement>('.ui-sheet-backdrop')
-          const actions = Array.from(
-            sheetElement?.querySelectorAll<HTMLElement>('[role="menuitem"]') || [],
-          )
-
-          if (!sheetElement || !backdropElement || actions.length !== 2) return null
-
-          const sheetRect = sheetElement.getBoundingClientRect()
-          return {
-            backdropPosition: getComputedStyle(backdropElement).position,
-            insideViewport:
-              sheetRect.left >= 0 &&
-              sheetRect.right <= window.innerWidth &&
-              sheetRect.top >= 0 &&
-              sheetRect.bottom <= window.innerHeight,
-            actionsHitTestThemselves: actions.every((action) => {
-              const rect = action.getBoundingClientRect()
-              const hit = document.elementFromPoint(
-                rect.left + rect.width / 2,
-                rect.top + rect.height / 2,
-              )
-              return hit === action || action.contains(hit)
-            }),
-          }
-        })
-
-        expect(geometry).not.toBeNull()
-        expect(geometry?.backdropPosition).toBe('fixed')
-        expect(geometry?.insideViewport).toBe(true)
-        expect(geometry?.actionsHitTestThemselves).toBe(true)
-
-        await page.keyboard.press('Escape')
-        await expect(sheet).toBeHidden()
-        await expect(trigger).toBeFocused()
-        expectCleanDiagnostics(diagnostics, `${viewport.label}:account-sheet`)
+        await expect(page).toHaveURL(/\/profile$/u, { timeout: 15_000 })
+        await expect(page.getByRole('dialog')).toHaveCount(0)
+        expectCleanDiagnostics(diagnostics, `${viewport.label}:home-profile`)
       },
     )
   }

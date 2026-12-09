@@ -320,11 +320,13 @@ describe('DashboardView.vue Stage 4 Home contract', () => {
     expect(wrapper.get('.dashboard-home-top').element.closest('[data-ui-system="v2"]')).toBeNull()
     expect(wrapper.get('.user-name').text()).toBe('رضا محمدی')
     expect(wrapper.get('.avatar').text()).toBe('ر')
+    expect(wrapper.get('.user-info-center').text()).toContain('رضا محمدی')
+    expect(wrapper.get('.user-info-center').attributes('type')).toBe('button')
     expect(wrapper.get('.user-info-center').attributes('aria-label')).toBe(
-      'باز کردن منوی حساب رضا محمدی',
+      'مشاهده پروفایل رضا محمدی',
     )
-    expect(wrapper.get('.user-info-center').attributes('aria-haspopup')).toBe('dialog')
-    expect(wrapper.get('.user-info-center').attributes('aria-expanded')).toBe('false')
+    expect(wrapper.get('.user-info-center').attributes('aria-haspopup')).toBeUndefined()
+    expect(wrapper.get('.user-info-center').attributes('aria-expanded')).toBeUndefined()
     expect(wrapper.findAll('.notif-dot')).toHaveLength(1)
     expect(wrapper.get('.notif-btn').attributes('aria-label')).toBe('اعلان‌های خوانده‌نشده')
     expect(wrapper.text()).not.toContain('۲ اعلان')
@@ -335,6 +337,7 @@ describe('DashboardView.vue Stage 4 Home contract', () => {
     expect(wrapper.text()).toContain('لیست همکاران')
     expect(wrapper.text()).toContain('کالاهای مجاز برای معامله')
     expect(wrapper.text()).not.toContain('اتصال تلگرام')
+    expect(wrapper.find('.dashboard-pull-indicator').exists()).toBe(false)
     expect(document.body.querySelector('.dashboard-account-sheet')).toBeNull()
     expect(wrapper.getComponent(PWAInstallOverlay).props('eligible')).toBe(true)
 
@@ -344,10 +347,8 @@ describe('DashboardView.vue Stage 4 Home contract', () => {
     await wrapper.get('.notif-btn').trigger('click')
     await wrapper.get('.user-info-center').trigger('click')
     await flushPromises()
-    expect(wrapper.get('.user-info-center').attributes('aria-expanded')).toBe('true')
-    const profileItem = document.body.querySelector<HTMLElement>('[role="menuitem"]')
-    expect(profileItem).not.toBeNull()
-    profileItem!.click()
+    expect(document.body.querySelector('[role="menuitem"]')).toBeNull()
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull()
     await marketHero.trigger('click')
 
     expect(dashboardViewMocks.routerPushMock).toHaveBeenNthCalledWith(1, '/account/notifications')
@@ -376,7 +377,7 @@ describe('DashboardView.vue Stage 4 Home contract', () => {
     expect(wrapper.get('.notif-btn').attributes('aria-label')).toBe('اعلان‌ها')
   })
 
-  it('closes the account menu with Escape and logs out after best-effort session cleanup', async () => {
+  it('navigates the avatar straight to profile with no duplicate sheet or unconfirmed logout', async () => {
     dashboardViewMocks.apiFetchMock.mockImplementation(async (url: string) => {
       if (url === '/api/auth/me') {
         return makeJsonResponse({
@@ -392,40 +393,50 @@ describe('DashboardView.vue Stage 4 Home contract', () => {
           trading_restricted_until: null,
         })
       }
-      if (url === '/api/sessions/active') {
-        return makeJsonResponse([{ id: 901, is_current: true }, { id: 902, is_current: false }])
-      }
-      if (url === '/api/sessions/901') return makeJsonResponse({ ok: true })
       return makeJsonResponse(null, false)
     })
 
     const wrapper = await mountView()
     const trigger = wrapper.get<HTMLButtonElement>('.user-info-center')
-    const focusSpy = vi.spyOn(trigger.element, 'focus')
-    await trigger.trigger('click')
-    await flushPromises()
-    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
-    await flushPromises()
 
+    expect(trigger.element.tagName).toBe('BUTTON')
+    expect(trigger.attributes('type')).toBe('button')
+    expect(trigger.attributes('aria-haspopup')).toBeUndefined()
     expect(document.body.querySelector('.dashboard-account-sheet')).toBeNull()
-    expect(focusSpy).toHaveBeenCalledTimes(1)
 
     await trigger.trigger('click')
     await flushPromises()
-    const logoutButton = Array.from(
-      document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'),
-    ).find((button) => button.textContent?.includes('خروج'))
-    expect(logoutButton).toBeTruthy()
-    logoutButton!.click()
-    await flushPromises()
 
-    expect(requestedUrls()).toEqual([
-      '/api/auth/me',
-      '/api/sessions/active',
-      '/api/sessions/901',
-    ])
-    expect(dashboardViewMocks.apiFetchMock.mock.calls[2]?.[1]).toMatchObject({ method: 'DELETE' })
-    expect(dashboardViewMocks.forceLogoutMock).toHaveBeenCalledTimes(1)
+    expect(dashboardViewMocks.routerPushMock).toHaveBeenCalledTimes(1)
+    expect(dashboardViewMocks.routerPushMock).toHaveBeenCalledWith('/profile')
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull()
+    expect(document.body.querySelector('[role="menuitem"]')).toBeNull()
+    expect(document.body.querySelector('.dashboard-account-menu__logout')).toBeNull()
+
+    // Confirmed logout lives in /account only: Home never issues session
+    // mutations and never clears local auth without an explicit confirmation.
+    expect(requestedUrls()).toEqual(['/api/auth/me'])
+    expect(dashboardViewMocks.forceLogoutMock).not.toHaveBeenCalled()
+  })
+
+  it('keeps Home free of the removed account sheet and logout plumbing in source', () => {
+    const source = readFileSync(resolve(process.cwd(), 'src/views/DashboardView.vue'), 'utf8')
+
+    expect(source).not.toContain('dashboard-account-sheet')
+    expect(source).not.toContain('AppBottomSheet')
+    expect(source).not.toContain('accountMenu')
+    expect(source).not.toContain('forceLogout')
+    expect(source).toContain('v-ripple')
+    expect(source).toContain("router.push('/profile')")
+    expect(source).toMatch(/\.notif-btn\s*\{[^}]*position:\s*relative\s*;/)
+    expect(source).toMatch(/\.notif-dot\s*\{[^}]*var\(--md-sys-color-error\)/)
+    expect(source).toMatch(/\.avatar\s*\{[^}]*width:\s*48px;[^}]*height:\s*48px;/s)
+    expect(source).toMatch(/\.avatar\s*\{[^}]*var\(--md-sys-color-primary-container\)/s)
+    expect(source).toMatch(/\.dashboard-notice\s*\{[^}]*var\(--md-sys-shape-corner-large\)/s)
+    expect(source).not.toMatch(/\.dashboard-notice\s*\{[^}]*background:/s)
+    expect(source).toContain('usePullToRefresh')
+    expect(source).toContain('.app-route-scroll')
+    expect(source).toMatch(/\.dashboard-content\s*\{[^}]*min-width:\s*0/s)
   })
 
   it('shows durable unread attention from the server count before history is opened', async () => {
@@ -608,10 +619,10 @@ describe('DashboardView.vue Stage 4 Home contract', () => {
     await wrapper.get('.notif-btn').trigger('click')
     await wrapper.get('.user-info-center').trigger('click')
     await flushPromises()
-    document.body.querySelector<HTMLElement>('[role="menuitem"]')!.click()
 
     expect(dashboardViewMocks.routerPushMock).toHaveBeenNthCalledWith(1, '/account/notifications')
     expect(dashboardViewMocks.routerPushMock).toHaveBeenNthCalledWith(2, '/profile')
+    expect(document.body.querySelector('[role="menuitem"]')).toBeNull()
     expect(dashboardViewMocks.routerPushMock).not.toHaveBeenCalledWith({
       name: 'operations-customers',
     })

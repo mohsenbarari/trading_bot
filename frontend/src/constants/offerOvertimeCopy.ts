@@ -68,11 +68,11 @@ export function formatOvertimeCountdown(totalSeconds: number): string {
 
 export function formatSaveSuccessDetail(minutes: number): string {
   if (minutes <= 0) return M5_SAVE_SUCCESS_ZERO
-  return M4_SAVE_SUCCESS_NONZERO.replace('{minutes}', String(minutes))
+  return M4_SAVE_SUCCESS_NONZERO.replace('{minutes}', toPersianDigits(minutes))
 }
 
 export function formatCurrentPreferenceLine(minutes: number): string {
-  const currentValue = minutes <= 0 ? M3_ZERO_DISPLAY : String(minutes)
+  const currentValue = minutes <= 0 ? M3_ZERO_DISPLAY : toPersianDigits(minutes)
   return M2_CURRENT_TEMPLATE.replace('{current_value}', currentValue)
 }
 

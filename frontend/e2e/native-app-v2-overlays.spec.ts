@@ -112,19 +112,14 @@ test.describe('Native App V2 overlay keyboard contracts', () => {
     return dialog
   }
 
-  test('account sheet traps focus, Escape restores trigger, and does not mutate', async ({ page }) => {
+  test('home avatar opens the profile destination without any overlay', async ({ page }) => {
     const diagnostics = await boot(page, '/')
-    const trigger = page.getByLabel(/باز کردن منوی حساب/)
+    const trigger = page.getByLabel(/مشاهده پروفایل/)
+    await expect(trigger).toBeVisible({ timeout: 15_000 })
     await trigger.click()
-    const dialog = await expectDialogContract(page, 'حساب')
-    await page.keyboard.press('Tab')
-    expect(await dialog.evaluate((node) => node.contains(document.activeElement))).toBe(true)
-    await page.keyboard.press('Shift+Tab')
-    expect(await dialog.evaluate((node) => node.contains(document.activeElement))).toBe(true)
-    await page.keyboard.press('Escape')
-    await expect(page.getByRole('dialog', { name: 'حساب' })).toHaveCount(0)
-    await expect(trigger).toBeFocused()
-    expectCleanDiagnostics(diagnostics, 'account-sheet')
+    await expect(page).toHaveURL(/\/profile$/u, { timeout: 15_000 })
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+    expectCleanDiagnostics(diagnostics, 'home-profile')
   })
 
   test('messenger conversation menu Escape restores trigger without mutation', async ({ page }) => {
