@@ -1298,13 +1298,22 @@ watch(
 )
 
 let ac: AbortController | null = null
+let webOtpTimer: ReturnType<typeof setTimeout> | null = null
 type WebOtpCredential = Credential & { code: string }
 
 function hasWebOtpCode(value: Credential | null): value is WebOtpCredential {
   return Boolean(value) && typeof (value as { code?: unknown }).code === 'string'
 }
 
+function clearWebOtpTimer() {
+  if (webOtpTimer) {
+    clearTimeout(webOtpTimer)
+    webOtpTimer = null
+  }
+}
+
 async function initWebOtp() {
+  if (typeof window === 'undefined') return
   if ('OTPCredential' in window) {
     if (ac) ac.abort()
     ac = new AbortController()
@@ -1329,11 +1338,13 @@ async function initWebOtp() {
 watch(
   () => step.value,
   async (newStep) => {
+    clearWebOtpTimer()
     await nextTick()
     if (newStep === 'otp') {
       otpInput.value?.focus()
       // Small delay to ensure view transition
-      setTimeout(() => {
+      webOtpTimer = setTimeout(() => {
+        webOtpTimer = null
         initWebOtp()
       }, 100)
     } else {
@@ -1348,6 +1359,7 @@ watch(
 )
 
 onUnmounted(() => {
+  clearWebOtpTimer()
   if (ac) ac.abort()
   if (timerInterval) clearInterval(timerInterval)
   if (otpVisibilityHandler) document.removeEventListener('visibilitychange', otpVisibilityHandler)
