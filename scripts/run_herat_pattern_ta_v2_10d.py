@@ -63,6 +63,7 @@ def main(argv: list[str] | None = None) -> int:
         v2_results_dir=Path(args.v2_results_dir),
         v3_results_dir=Path(args.v3_results_dir),
         output_dir=out_dir,
+        use_full_joint_v4=True,
         n_jobs=int(args.n_jobs),
         seed=int(args.seed),
         progress=_log,

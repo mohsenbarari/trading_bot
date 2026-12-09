@@ -138,6 +138,15 @@ HERAT_MODEL_LABELS_FA: dict[str, str] = {
     "zero_return": "بیس‌لاین بازده صفر (Zero Return)",
     "joint_v4_herat_ta_v2_full": "Joint V4 Pure (هرات V2+TA V2+ساعت، بدون حباب V2)",
     "joint_v4_herat_ta_v2_cpu": "Joint V4 Upgrade (Joint V2 + بهبود هرات V2)",
+    "joint_v2_meta": "قهرمان فعلی (Joint V2 Meta · حباب + تکنیکال قدیمی)",
+    "joint_v4_replace_herat": "Joint V4 (حباب + جایگزینی هرات جدید به‌جای تکنیکال قدیمی)",
+    "joint_v4_plus_herat": "Joint V4 (حباب + تکنیکال قدیمی + هرات جدید با هم)",
+    "joint_v4_with_rent_ml": "Joint V4 Full (حباب + رانت ML + تکنیکال + هرات جدید)",
+    "bubble_v2_ta_v1": "حباب V2 + تکنیکال قدیمی",
+    "bubble_v2_herat_v2": "حباب V2 + هرات جدید (الگوها + TA V2)",
+    "ta_only_v1": "فقط تکنیکال قدیمی",
+    "herat_v2_only": "فقط هرات جدید (بدون حباب)",
+    "bubble_v2_only": "فقط حباب V2",
 }
 
 HERAT_MODEL_KINDS: dict[str, str] = {
@@ -1645,6 +1654,348 @@ def _eval_herat_group(
 # ---------------------------------------------------------------------------
 
 
+def _fit_oof_herat_lgbm_signals(
+    ds: HeratV2Dataset,
+    *,
+    horizons: Sequence[str] = ("60m", "240m"),
+    seed: int = 0,
+    n_jobs: int = 12,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Produce zero-leakage OOF Herat LightGBM predictions on both ``val`` and ``eval``.
+
+    Uses an internal split strictly inside ``ds.fit_rows`` (never touching
+    ``ds.val_rows``) to predict ``ds.val_rows``, then uses ``ds.fit_rows`` with
+    ``ds.val_rows`` early-stopping/shrinkage to predict ``ds.eval_rows``.
+    """
+
+    fit = np.asarray(ds.fit_rows, dtype=np.int64)
+    val = np.asarray(ds.val_rows, dtype=np.int64)
+    ev = np.asarray(ds.eval_rows, dtype=np.int64)
+    ep = np.asarray(ds.bar_epoch, dtype=np.int64)
+    n = ep.size
+    n_h = len(horizons)
+
+    pred_comb = np.zeros((n, n_h), dtype=np.float64)
+    pred_ta2 = np.zeros((n, n_h), dtype=np.float64)
+    if fit.size < 80 or val.size < 20:
+        return pred_comb, pred_ta2
+
+    in_split = max(int(0.80 * fit.size), 30)
+    in_es_start = int(ep[fit[min(in_split, fit.size - 1)]])
+    in_fit = fit[ep[fit] <= in_es_start - min(int(ds.embargo_seconds), 43200)]
+    if in_fit.size < 40:
+        in_fit = fit[:in_split]
+    in_es = fit[in_split:]
+
+    for src_X, dst in ((ds.X_all, pred_comb), (ds.ta_v2_X, pred_ta2)):
+        # 1) Out-of-sample predictions on val_rows fitted strictly inside fit_rows
+        p_val_full = _fit_session_lgbm(
+            src_X, ds.targets, in_fit, in_es, horizons, seed=seed, n_jobs=n_jobs
+        )
+        # 2) Out-of-sample predictions on eval_rows fitted on fit_rows + shrunk on val_rows
+        p_ev_full = _fit_session_lgbm(
+            src_X, ds.targets, fit, val, horizons, seed=seed + 100, n_jobs=n_jobs
+        )
+        for col, h in enumerate(horizons):
+            dst[val, col] = p_val_full[val, col]
+            dst[ev, col] = p_ev_full[ev, col]
+    return pred_comb, pred_ta2
+
+
+def run_abshodeh_joint_v4_integration(
+    herat_ds: HeratV2Dataset,
+    *,
+    data_dir: str | Path = DEFAULT_DATA_DIR,
+    tail_dir: str | Path = DEFAULT_TAIL_DIR,
+    ohlcv_db_path: str | Path = DEFAULT_OHLCV_DB,
+    cutoff_epoch: int = DEFAULT_CUTOFF_EPOCH,
+    last_bar_epoch: int | None = DEFAULT_LAST_BAR_EPOCH,
+    embargo_seconds: int = DEFAULT_EMBARGO_SECONDS,
+    n_jobs: int = 12,
+    seed: int = 0,
+    progress: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Direct apples-to-apples Joint V4 test inside Abshodeh RentTime V2."""
+
+    import tempfile
+    from core.market_intelligence import bubble_lab_shadow as shadow
+    from core.market_intelligence import offer_rent_time_v2 as rent_v2
+    from core.market_intelligence.offer_rent_time_stream import load_offer_stream
+
+    def _log(msg: str) -> None:
+        if progress is not None:
+            progress(msg)
+
+    t0 = time.perf_counter()
+    data_p = Path(data_dir)
+    tail_p = Path(tail_dir)
+    with tempfile.TemporaryDirectory(prefix="joint-v4-absh-") as tmp:
+        has_tail = (tail_p / "offers.parquet").exists() and (tail_p / "quotes.parquet").exists()
+        if has_tail:
+            offers_pq, quotes_pq, _ = shadow.merge_archive_and_tail(data_p, tail_p, Path(tmp))
+        else:
+            offers_pq, quotes_pq = data_p / "offers.parquet", data_p / "quotes.parquet"
+        _log("loading Abshodeh 10-day clean tape + dataset for Joint V4…")
+        tape_clean, clean, _ = rent_v2.build_clean_tape_and_dataset(offers_pq, quotes_pq)
+        offers = load_offer_stream(offers_pq, quotes_pq)
+
+    keys = ("30m", "60m", "240m")
+    price_keys = ("60m", "240m")
+    dataset = rent_v2.build_rent_time_v2_dataset(
+        stream=offers,
+        ds_clean=clean,
+        horizons=keys,
+        seq_len=64,
+        cutoff_epoch=int(cutoff_epoch),
+    )
+    bar_epochs = np.asarray(dataset.bar_end_epoch, dtype=np.int64)
+    fit_rows, val_rows, _ = rent_v2._resolve_split(
+        dataset, cutoff_epoch=int(cutoff_epoch), embargo_seconds=int(embargo_seconds), val_fraction=0.15
+    )
+    post = np.flatnonzero(bar_epochs > int(cutoff_epoch))
+    if last_bar_epoch is not None:
+        post = post[bar_epochs[post] <= int(last_bar_epoch)]
+
+    _log(f"Abshodeh dataset aligned: n_bars={bar_epochs.size}, fit={fit_rows.size}, val={val_rows.size}, post={post.size}")
+
+    bubble_arms, _ = rent_v2._fit_bubble_pattern_arms(
+        dataset,
+        tape_clean=tape_clean,
+        tape_raw=tape_clean,
+        ds_clean=clean,
+        ds_raw=clean,
+        train_idx=fit_rows,
+        val_idx=val_rows,
+        n_jobs=int(n_jobs),
+        seed=int(seed),
+        progress=progress,
+    )
+    bubble_v2_mat = np.asarray(bubble_arms["bubble_v2"], dtype=np.float64)
+
+    ov_by_key = {k: np.asarray(dataset.labels[k].crosses_overnight, dtype=bool) for k in keys}
+    w_full = rent_v2.recency_weights(
+        bar_epochs, reference_epoch=int(bar_epochs[fit_rows[-1]]) if fit_rows.size else int(cutoff_epoch)
+    )
+    ml_arm = rent_v2.RentTimeMLV2(keys=keys, n_jobs=int(n_jobs), seed=int(seed)).fit(
+        dataset.X,
+        dataset.targets,
+        fit_rows,
+        val_rows=val_rows,
+        sample_weight=w_full,
+        crosses_overnight=ov_by_key,
+    )
+    rent_ml_mat = ml_arm.predict(dataset.X, crosses_overnight=ov_by_key)
+
+    ta_signals, _ = rent_v2._frozen_ta_signals(
+        ohlcv_db_path,
+        bar_epochs,
+        price_keys,
+        cutoff_epoch=int(cutoff_epoch),
+        train_idx=fit_rows,
+        val_idx=val_rows,
+        seed=int(seed),
+        n_jobs=int(n_jobs),
+        progress=progress,
+    )
+
+    _log("fitting bias-free OOF Herat Patterns+TA V2 LightGBM signals (60m & 240m)…")
+    herat_oof_comb, herat_oof_ta2 = _fit_oof_herat_lgbm_signals(
+        herat_ds, horizons=price_keys, seed=int(seed), n_jobs=int(n_jobs)
+    )
+    h_idx_on_a, h_fresh_on_a, _ = _asof_join_index(
+        bar_epochs, herat_ds.bar_epoch, max_staleness_seconds=4 * 3600
+    )
+    safe_h = np.clip(h_idx_on_a, 0, max(herat_ds.bar_epoch.size - 1, 0))
+
+    origin_price = np.where(
+        np.isfinite(clean.channel_price_toman) & (clean.channel_price_toman > 0.0),
+        np.asarray(clean.channel_price_toman, dtype=np.float64),
+        np.nan,
+    )
+    parity_key = np.asarray(clean.parity_price_toman, dtype=np.float64)
+    bubble_key = np.asarray(clean.bubble_bps, dtype=np.float64)
+    columns = {k: i for i, k in enumerate(keys)}
+
+    price_frames: dict[str, dict[str, Any]] = {}
+    weights_diag: dict[str, Any] = {}
+
+    def _fit_meta(mat: np.ndarray, ret: np.ndarray, val_ok: np.ndarray, ov: np.ndarray) -> tuple[np.ndarray, list[float], list[float]]:
+        clean_mat = np.nan_to_num(mat, nan=0.0, posinf=0.0, neginf=0.0)
+        k = clean_mat.shape[1]
+        w_in = np.zeros(k, dtype=np.float64)
+        w_in[0] = 1.0
+        w_ov = w_in.copy()
+        if val_ok.size:
+            for sel, dst in ((~ov[val_ok], w_in), (ov[val_ok], w_ov)):
+                ch = val_ok[sel]
+                if ch.size >= 15:
+                    dst[:] = _solve_shrunk_mae_weights(clean_mat[ch], ret[ch], min_weight_sum=0.0)
+        pred_ret = np.where(ov, clean_mat @ w_ov, clean_mat @ w_in)
+        return origin_price * np.exp(pred_ret / BPS), [round(float(v), 4) for v in w_in], [round(float(v), 4) for v in w_ov]
+
+    for col_p, key in enumerate(price_keys):
+        col = columns[key]
+        ov = np.asarray(dataset.labels[key].crosses_overnight, dtype=bool)
+        _tidx, target_price, returns = rent_v2._abshodeh_target_prices(dataset, key)
+        val_ok = val_rows[np.isfinite(returns[val_rows])]
+
+        b_v2 = np.nan_to_num(bubble_v2_mat[:, col], nan=0.0)
+        r_ml = np.nan_to_num(rent_ml_mat[:, col], nan=0.0)
+        h_v2 = np.where(h_fresh_on_a, herat_oof_comb[safe_h, col_p], 0.0)
+        t_v2 = np.where(h_fresh_on_a, herat_oof_ta2[safe_h, col_p], 0.0)
+        ta = ta_signals[key]
+        clock = compute_causal_clock_prior(
+            bar_epochs,
+            _as_float(returns),
+            np.where(
+                np.asarray(dataset.labels[key].maturity_epoch, dtype=np.int64) > 0,
+                np.asarray(dataset.labels[key].maturity_epoch, dtype=np.int64),
+                np.iinfo(np.int64).max,
+            ),
+            half_life_days=float(HALF_LIFE_DAYS),
+            prior_weight=float(PRIOR_WEIGHT),
+        )
+
+        p_jv2, jv2_win, jv2_wov = _fit_meta(
+            np.column_stack([b_v2, ta["herat_rule"], ta["her_lgb"], ta["xau_lgb"], clock]),
+            returns,
+            val_ok,
+            ov,
+        )
+        p_rep, rep_win, rep_wov = _fit_meta(
+            np.column_stack([b_v2, h_v2, t_v2, ta["xau_lgb"], clock]),
+            returns,
+            val_ok,
+            ov,
+        )
+        p_plus, plus_win, plus_wov = _fit_meta(
+            np.column_stack([b_v2, ta["herat_rule"], h_v2, t_v2, ta["xau_lgb"], clock]),
+            returns,
+            val_ok,
+            ov,
+        )
+        p_full, full_win, full_wov = _fit_meta(
+            np.column_stack([b_v2, r_ml, ta["herat_rule"], h_v2, t_v2, ta["xau_lgb"], clock]),
+            returns,
+            val_ok,
+            ov,
+        )
+
+        w_b_ta = rent_v2._fit_session_blend(b_v2, ta["herat_ens"], returns, val_ok, ov)
+        p_b_ta = origin_price * np.exp(
+            rent_v2._apply_session_blend(b_v2, ta["herat_ens"], w_b_ta, ov) / BPS
+        )
+        w_b_hv2 = rent_v2._fit_session_blend(b_v2, h_v2, returns, val_ok, ov)
+        p_b_hv2 = origin_price * np.exp(
+            rent_v2._apply_session_blend(b_v2, h_v2, w_b_hv2, ov) / BPS
+        )
+
+        weights_diag[key] = {
+            "joint_v2_meta [bubble, rule, her_lgb, xau_lgb, clock]": {"intraday": jv2_win, "overnight": jv2_wov},
+            "joint_v4_replace_herat [bubble, herat_v2, ta_v2, xau_lgb, clock]": {"intraday": rep_win, "overnight": rep_wov},
+            "joint_v4_plus_herat [bubble, rule, herat_v2, ta_v2, xau_lgb, clock]": {"intraday": plus_win, "overnight": plus_wov},
+            "joint_v4_with_rent_ml [bubble, rent_ml, rule, herat_v2, ta_v2, xau_lgb, clock]": {"intraday": full_win, "overnight": full_wov},
+        }
+
+        res_p = post[np.isfinite(target_price[post]) & np.isfinite(origin_price[post])]
+        nonov_p = nonoverlapping_indices(bar_epochs, dataset.maturity[key], res_p)
+        price_frames[key] = {
+            "rows": res_p,
+            "nonoverlapping": nonov_p,
+            "actual": target_price,
+            "origin": origin_price,
+            "overnight": ov,
+            "prices": {
+                "joint_v2_meta": p_jv2,
+                "joint_v4_replace_herat": p_rep,
+                "joint_v4_plus_herat": p_plus,
+                "joint_v4_with_rent_ml": p_full,
+                "bubble_v2_ta_v1": p_b_ta,
+                "bubble_v2_herat_v2": p_b_hv2,
+                "ta_only_v1": origin_price * np.exp(np.asarray(ta["herat_ens"], dtype=np.float64) / BPS),
+                "herat_v2_only": origin_price * np.exp(h_v2 / BPS),
+                "bubble_v2_only": parity_key * np.exp((bubble_key + b_v2) / BPS),
+            },
+        }
+
+    eval_models = (
+        "joint_v2_meta",
+        "joint_v4_replace_herat",
+        "joint_v4_plus_herat",
+        "joint_v4_with_rent_ml",
+        "bubble_v2_herat_v2",
+        "bubble_v2_ta_v1",
+        "herat_v2_only",
+        "ta_only_v1",
+        "bubble_v2_only",
+    )
+
+    def _score_group(rows_map: Mapping[str, np.ndarray]) -> list[dict[str, Any]]:
+        out_rows: list[dict[str, Any]] = []
+        for m in eval_models:
+            errs, zeros, hits = [], [], []
+            for k, r in rows_map.items():
+                if r.size == 0:
+                    continue
+                f = price_frames[k]
+                ori = f["origin"][r]
+                act = f["actual"][r]
+                prd = f["prices"][m][r]
+                ok = np.isfinite(ori) & np.isfinite(act) & np.isfinite(prd)
+                if not ok.any():
+                    continue
+                e = np.abs(prd[ok] - act[ok])
+                z = np.abs(act[ok] - ori[ok])
+                errs.append(e)
+                zeros.append(z)
+                nz = z > 1.0
+                if nz.any():
+                    hits.append(((prd[ok][nz] - ori[ok][nz]) * (act[ok][nz] - ori[ok][nz]) > 0.0).astype(np.float64))
+            if not errs:
+                continue
+            all_e = np.concatenate(errs)
+            all_z = np.concatenate(zeros)
+            all_h = np.concatenate(hits) if hits else np.zeros(0, dtype=np.float64)
+            mae = float(np.mean(all_e))
+            z_mae = float(np.mean(all_z))
+            p95 = float(np.percentile(all_e, 95))
+            skill = 100.0 * (1.0 - mae / z_mae) if z_mae > EPS else 0.0
+            out_rows.append(
+                {
+                    "model": m,
+                    "label_fa": HERAT_MODEL_LABELS_FA.get(m, m),
+                    "mae_toman": round(mae, 0),
+                    "zero_mae_toman": round(z_mae, 0),
+                    "p95_err_toman": round(p95, 0),
+                    "skill_pct": round(skill, 2),
+                    "dir_pct": round(100.0 * float(np.mean(all_h)) if all_h.size else 0.0, 1),
+                    "n": int(all_e.size),
+                }
+            )
+        out_rows.sort(key=lambda x: (x["mae_toman"], -x["dir_pct"]))
+        for rk, item in enumerate(out_rows, start=1):
+            item["rank"] = rk
+        return out_rows
+
+    group_maps: dict[str, dict[str, np.ndarray]] = {
+        "all (60m+240m)": {k: price_frames[k]["rows"] for k in price_keys},
+        "60m": {"60m": price_frames["60m"]["rows"]},
+        "240m": {"240m": price_frames["240m"]["rows"]},
+        "intraday": {k: price_frames[k]["rows"][~price_frames[k]["overnight"][price_frames[k]["rows"]]] for k in price_keys},
+        "overnight": {k: price_frames[k]["rows"][price_frames[k]["overnight"][price_frames[k]["rows"]]] for k in price_keys},
+        "nonoverlapping": {k: price_frames[k]["nonoverlapping"] for k in price_keys},
+    }
+    group_leaderboards = {g: _score_group(rm) for g, rm in group_maps.items()}
+    _log(f"Direct Joint V4 Abshodeh integration finished in {time.perf_counter() - t0:.1f}s")
+    return {
+        "available": True,
+        "mode": "direct_full_integration",
+        "leaderboard": group_leaderboards["all (60m+240m)"],
+        "group_leaderboards": group_leaderboards,
+        "weights": weights_diag,
+    }
+
+
 def evaluate_abshodeh_joint_v4(
     herat_ds: HeratV2Dataset,
     herat_preds: Mapping[str, np.ndarray],
@@ -1895,6 +2246,7 @@ def evaluate_herat_pattern_ta_v2_10d(
     n_jobs: int = 12,
     seed: int = 0,
     include_joint_v4: bool = True,
+    use_full_joint_v4: bool = False,
     dataset_override: HeratV2Dataset | None = None,
     progress: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
@@ -2012,11 +2364,23 @@ def evaluate_herat_pattern_ta_v2_10d(
                 f"({top['mae_toman']} T) skill={top['skill_pct']}% dir={top['dir_pct']}%"
             )
 
-    joint_v4 = (
-        evaluate_abshodeh_joint_v4(ds, preds, v2_dir=Path(v2_results_dir), v3_dir=Path(v3_results_dir))
-        if include_joint_v4
-        else {"available": False}
-    )
+    if not include_joint_v4:
+        joint_v4 = {"available": False}
+    elif use_full_joint_v4:
+        joint_v4 = run_abshodeh_joint_v4_integration(
+            ds,
+            ohlcv_db_path=ohlcv_db_path,
+            cutoff_epoch=cutoff_epoch,
+            last_bar_epoch=last_bar_epoch,
+            embargo_seconds=embargo_seconds,
+            n_jobs=int(n_jobs),
+            seed=int(seed),
+            progress=progress,
+        )
+    else:
+        joint_v4 = evaluate_abshodeh_joint_v4(
+            ds, preds, v2_dir=Path(v2_results_dir), v3_dir=Path(v3_results_dir)
+        )
     if joint_v4.get("available") and joint_v4.get("leaderboard"):
         top4 = joint_v4["leaderboard"][0]
         _log(

@@ -92,20 +92,29 @@ def render_herat_ta_v2_report_md(result: Mapping[str, Any]) -> str:
         )
 
     jv4 = result.get("joint_v4_abshodeh") or {}
-    if jv4.get("available") and jv4.get("leaderboard"):
+    grp_lb = jv4.get("group_leaderboards") or (
+        {"all (60m+240m)": jv4["leaderboard"]} if jv4.get("leaderboard") else {}
+    )
+    if jv4.get("available") and grp_lb:
         lines.extend([
             "",
-            "## اثر پایین‌دستی روی قیمت نهایی آب‌شده (`Joint V4` در برابر `Joint V2 Meta`, `60m+240m`)",
+            "## اثر جایگزینی مستقیم مدل جدید هرات داخل موتور اصلی آب‌شده (`Joint V4` در برابر `Joint V2 Meta`)",
             "",
-            "| # | مدل آب‌شده | MAE (تومان) | P95 خطا (تومان) | Skill % | Dir % | n |",
-            "| ---: | --- | ---: | ---: | ---: | ---: | ---: |",
+            "| گروه | # | مدل آب‌شده | MAE (تومان) | P95 خطا (تومان) | Skill % | Dir % | n |",
+            "| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |",
         ])
-        for r in jv4["leaderboard"]:
-            lines.append(
-                f"| {r.get('rank')} | {r.get('label_fa', r.get('model'))} (`{r.get('model')}`) | "
-                f"{_fmt_int(r.get('mae_toman'))} | {_fmt_int(r.get('p95_err_toman'))} | "
-                f"{_fmt_float(r.get('skill_pct'), 2)} | {_fmt_float(r.get('dir_pct'), 1)} | {_fmt_int(r.get('n'))} |"
-            )
+        for grp, rows_g in grp_lb.items():
+            for r in rows_g:
+                lines.append(
+                    f"| {grp} | {r.get('rank')} | {r.get('label_fa', r.get('model'))} (`{r.get('model')}`) | "
+                    f"{_fmt_int(r.get('mae_toman'))} | {_fmt_int(r.get('p95_err_toman'))} | "
+                    f"{_fmt_float(r.get('skill_pct'), 2)} | {_fmt_float(r.get('dir_pct'), 1)} | {_fmt_int(r.get('n'))} |"
+                )
+        if jv4.get("weights"):
+            lines.extend(["", "### وزن‌های یادگرفته‌شدهٔ متای آب‌شده (فقط روی Validation پیش از Cutoff)", ""])
+            for hk, wdict in (jv4.get("weights") or {}).items():
+                for wname, wvals in (wdict or {}).items():
+                    lines.append(f"- `{hk}` · {wname}: `{wvals}`")
 
     lines.extend([
         "",
