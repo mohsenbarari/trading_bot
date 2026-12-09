@@ -5026,12 +5026,23 @@ def _derive_offer_rent_time_v3_gpu_path(bubble_shadow_path: str) -> str:
     return "/offer-rent-time-v3-gpu-10d"
 
 
+def _derive_herat_ta_v2_path(bubble_shadow_path: str) -> str:
+    """Derive the prefix-preserving /herat-ta-v2-10d link from bubble_shadow_path."""
+
+    cleaned = (bubble_shadow_path or "").rstrip("/")
+    if cleaned.endswith("/bubble-shadow"):
+        prefix = cleaned[: -len("/bubble-shadow")]
+        return (prefix or "") + "/herat-ta-v2-10d"
+    return "/herat-ta-v2-10d"
+
+
 def render_bubble_shadow_panel(
     *,
     bubble_shadow_path: str = "/bubble-shadow",
     bubble_shadow_data_path: str = "/bubble-shadow/data.json",
     offer_rent_time_v2_path: str | None = None,
     offer_rent_time_v3_gpu_path: str | None = None,
+    herat_ta_v2_path: str | None = None,
     autostart: bool = False,
 ) -> str:
     """Render the HTML shell for the read-only 48h Bubble Shadow timeline tab."""
@@ -5042,6 +5053,9 @@ def render_bubble_shadow_panel(
     resolved_v3_gpu_path = (
         offer_rent_time_v3_gpu_path
         or _derive_offer_rent_time_v3_gpu_path(bubble_shadow_path)
+    )
+    resolved_herat_ta_v2_path = (
+        herat_ta_v2_path or _derive_herat_ta_v2_path(bubble_shadow_path)
     )
     return (
         f'<section id="bubble-shadow-studio" class="bs-shell"'
@@ -5060,6 +5074,7 @@ def render_bubble_shadow_panel(
         '      <span class="bs-badge" id="bs-sync-pill">آخرین تیک: —</span>'
         f'      <a class="bs-btn bs-btn-v2-link" id="bs-v2-10d-link" href="{html.escape(resolved_v2_path)}" target="_blank" rel="noopener">مقایسه ۱۰روزه همه ۲۲ مدل (با RentTime V2) ↗</a>'
         f'      <a class="bs-btn bs-btn-v2-link" id="bs-v3-gpu-10d-link" href="{html.escape(resolved_v3_gpu_path)}" target="_blank" rel="noopener">مقایسه GPU در برابر CPU (۱۰روزه) ↗</a>'
+        f'      <a class="bs-btn bs-btn-v2-link" id="bs-herat-ta-v2-10d-link" href="{html.escape(resolved_herat_ta_v2_path)}" target="_blank" rel="noopener">الگوهای هرات + تکنیکال V2 (۱۰روزه) ↗</a>'
         '    </div>'
         '  </div>'
         '  <section class="bs-comp-panel surface-panel" id="bs-complementary-panel" hidden>'
@@ -12901,6 +12916,7 @@ def render_page(
     bubble_shadow_data_path: str = "/bubble-shadow/data.json",
     offer_rent_time_v2_path: str | None = None,
     offer_rent_time_v3_gpu_path: str | None = None,
+    herat_ta_v2_path: str | None = None,
 ) -> bytes:
     generated = fa_datetime(state.get("generated_at_utc"))
     window_start = fa_datetime(state.get("window_start_utc"))
@@ -13105,6 +13121,7 @@ def render_page(
             bubble_shadow_data_path=bubble_shadow_data_path,
             offer_rent_time_v2_path=offer_rent_time_v2_path,
             offer_rent_time_v3_gpu_path=offer_rent_time_v3_gpu_path,
+            herat_ta_v2_path=herat_ta_v2_path,
             autostart=bubble_shadow_active,
         )
         activity_html = (
@@ -15550,6 +15567,36 @@ def load_offer_rent_time_v3_gpu_chart(
     return int(HTTPStatus.OK), body
 
 
+DEFAULT_HERAT_TA_V2_CHART_PATH = Path(
+    "/srv/trading-bot/market-data/research-models/herat-pattern-ta-v2-10d/"
+    "herat_ta_v2_10d_chart.html"
+)
+
+
+def load_herat_ta_v2_chart(
+    chart_path: Path | None = None,
+) -> tuple[int, bytes]:
+    """Read the generated offline Herat Pattern + TA V2 dashboard (read-only)."""
+
+    path = Path(chart_path) if chart_path is not None else DEFAULT_HERAT_TA_V2_CHART_PATH
+    try:
+        body = path.read_bytes()
+    except OSError:
+        note = (
+            "<!DOCTYPE html><html lang=\"fa\" dir=\"rtl\"><head><meta charset=\"utf-8\">"
+            "<title>الگوهای صعود/نزول دلار هرات + تکنیکال V2</title></head>"
+            "<body style=\"background:#070b14;color:#e8eefc;font-family:Tahoma,sans-serif;"
+            "padding:32px;line-height:2\">"
+            "<h2>نمودار ۱۰ روزهٔ الگوهای هرات و تکنیکال V2 هنوز تولید نشده است</h2>"
+            "<p>این صفحه فقط نمودار آفلاین پژوهش را سرو می‌کند. برای ساخت آن اسکریپت "
+            "<code>scripts/run_herat_pattern_ta_v2_10d.py</code> را اجرا کنید.</p>"
+            f"<p style=\"color:#8d9ab8\">مسیر مورد انتظار: {html.escape(str(path))}</p>"
+            "</body></html>"
+        )
+        return int(HTTPStatus.SERVICE_UNAVAILABLE), note.encode("utf-8")
+    return int(HTTPStatus.OK), body
+
+
 def handler_factory(
     route: str,
     state_store: StateStore,
@@ -15596,6 +15643,7 @@ def handler_factory(
     offer_rent_time_v3_gpu_path = (
         "" if normalized == "/" else normalized
     ) + "/offer-rent-time-v3-gpu-10d"
+    herat_ta_v2_path = ("" if normalized == "/" else normalized) + "/herat-ta-v2-10d"
     parse_offer_path = manual_path + "/parse-text"
     session_store = SessionStore(RUNTIME_ROOT / "web_sessions.sqlite3")
     condition_review_service = ConditionReviewService(
@@ -15782,6 +15830,7 @@ def handler_factory(
                     bubble_shadow_data_path=bubble_shadow_data_path,
                     offer_rent_time_v2_path=offer_rent_time_v2_path,
                     offer_rent_time_v3_gpu_path=offer_rent_time_v3_gpu_path,
+                    herat_ta_v2_path=herat_ta_v2_path,
                 )
                 self._headers(HTTPStatus.OK, "text/html; charset=utf-8", len(body))
                 self.wfile.write(body)
@@ -15811,6 +15860,7 @@ def handler_factory(
                     bubble_shadow_data_path=bubble_shadow_data_path,
                     offer_rent_time_v2_path=offer_rent_time_v2_path,
                     offer_rent_time_v3_gpu_path=offer_rent_time_v3_gpu_path,
+                    herat_ta_v2_path=herat_ta_v2_path,
                 )
                 self._headers(HTTPStatus.OK, "text/html; charset=utf-8", len(body))
                 self.wfile.write(body)
@@ -15840,6 +15890,7 @@ def handler_factory(
                     bubble_shadow_data_path=bubble_shadow_data_path,
                     offer_rent_time_v2_path=offer_rent_time_v2_path,
                     offer_rent_time_v3_gpu_path=offer_rent_time_v3_gpu_path,
+                    herat_ta_v2_path=herat_ta_v2_path,
                 )
                 self._headers(HTTPStatus.OK, "text/html; charset=utf-8", len(body))
                 self.wfile.write(body)
@@ -15869,6 +15920,7 @@ def handler_factory(
                     bubble_shadow_data_path=bubble_shadow_data_path,
                     offer_rent_time_v2_path=offer_rent_time_v2_path,
                     offer_rent_time_v3_gpu_path=offer_rent_time_v3_gpu_path,
+                    herat_ta_v2_path=herat_ta_v2_path,
                 )
                 self._headers(HTTPStatus.OK, "text/html; charset=utf-8", len(body))
                 self.wfile.write(body)
@@ -15965,6 +16017,18 @@ def handler_factory(
                 # Read-only view of the offline 10-day RentTime V3 GPU-vs-CPU dashboard
                 # produced by scripts/run_offer_rent_time_v3_gpu_10d.py.
                 status, body = load_offer_rent_time_v3_gpu_chart()
+                self._headers(
+                    status,
+                    "text/html; charset=utf-8",
+                    len(body),
+                    extra_headers={"Cache-Control": "no-store"},
+                )
+                self.wfile.write(body)
+                return
+            if path == herat_ta_v2_path:
+                # Read-only view of the offline 10-day Herat Pattern + TA V2 dashboard
+                # produced by scripts/run_herat_pattern_ta_v2_10d.py.
+                status, body = load_herat_ta_v2_chart()
                 self._headers(
                     status,
                     "text/html; charset=utf-8",
@@ -16243,6 +16307,7 @@ def handler_factory(
                 "/offer-rent-time-10d",
                 "/offer-rent-time-v2-10d",
                 "/offer-rent-time-v3-gpu-10d",
+                "/herat-ta-v2-10d",
             ):
                 # Short tab links without the private dashboard prefix (already
                 # authenticated above) land on the real prefixed tab.

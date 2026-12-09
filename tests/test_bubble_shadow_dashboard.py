@@ -547,6 +547,49 @@ class BubbleShadowDashboardServerTests(_ChartsDashboardCase):
             auth.do_GET()
             auth._redirect.assert_called_once_with("/estimate/offer-rent-time-v3-gpu-10d")
 
+    def test_herat_ta_v2_10d_route_serves_chart_or_503(self) -> None:
+        chart_path = self.path("herat_ta_v2_10d_chart.html")
+        with mock.patch.object(
+            self.live_server, "DEFAULT_HERAT_TA_V2_CHART_PATH", chart_path
+        ):
+            missing = self.handler()
+            missing.path = "/estimate/herat-ta-v2-10d"
+            missing.do_GET()
+            status, content_type, _length = missing._headers.call_args.args[:3]
+            self.assertEqual(status, 503)
+            self.assertEqual(content_type, "text/html; charset=utf-8")
+            note = missing.wfile.getvalue().decode("utf-8")
+            self.assertIn("تولید نشده", note)
+            self.assertIn("run_herat_pattern_ta_v2_10d.py", note)
+
+            chart_path.write_text(
+                "<!DOCTYPE html><html><body><h1>herat-ta-v2</h1></body></html>",
+                encoding="utf-8",
+            )
+            served = self.handler()
+            served.path = "/estimate/herat-ta-v2-10d"
+            served.do_GET()
+            status, content_type, _length = served._headers.call_args.args[:3]
+            self.assertEqual(status, 200)
+            self.assertEqual(content_type, "text/html; charset=utf-8")
+            self.assertEqual(
+                served._headers.call_args.kwargs.get("extra_headers"),
+                {"Cache-Control": "no-store"},
+            )
+            self.assertIn("herat-ta-v2", served.wfile.getvalue().decode("utf-8"))
+
+            anonymous = self.handler(token=None)
+            anonymous._redirect = mock.Mock()
+            anonymous.path = "/herat-ta-v2-10d"
+            anonymous.do_GET()
+            anonymous._redirect.assert_called_once_with("/estimate/login")
+
+            auth = self.handler()
+            auth._redirect = mock.Mock()
+            auth.path = "/herat-ta-v2-10d"
+            auth.do_GET()
+            auth._redirect.assert_called_once_with("/estimate/herat-ta-v2-10d")
+
 
 if __name__ == "__main__":
     unittest.main()
@@ -970,6 +1013,8 @@ class ComplementaryTAServerTests(_ChartsDashboardCase):
         self.assertIn('href="/estimate/offer-rent-time-v2-10d"', page)
         self.assertIn('id="bs-v3-gpu-10d-link"', page)
         self.assertIn('href="/estimate/offer-rent-time-v3-gpu-10d"', page)
+        self.assertIn('id="bs-herat-ta-v2-10d-link"', page)
+        self.assertIn('href="/estimate/herat-ta-v2-10d"', page)
         self.assertIn('id="bs-comp-details-panel"', page)
         self.assertIn('id="bs-comp-updated"', page)
         self.assertIn('id="bs-comp-joint-cards"', page)
