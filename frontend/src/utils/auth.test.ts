@@ -1136,5 +1136,33 @@ describe('auth utils', () => {
       next,
     )
     expect(next).toHaveBeenLastCalledWith()
+
+    next.mockClear()
+    cacheCurrentUserSummary(authoritativeSummary())
+    await authGuard(
+      authGuardRoute({
+        path: '/__system/recovery',
+        name: 'system-recovery',
+        meta: {},
+        redirectedFrom,
+      }),
+      authGuardFromRoute,
+      next,
+    )
+    expect(next).toHaveBeenLastCalledWith()
+
+    next.mockClear()
+    localStorage.clear()
+    await authGuard(
+      authGuardRoute({
+        path: '/login',
+        name: 'login',
+        meta: {},
+        redirectedFrom,
+      }),
+      authGuardFromRoute,
+      next,
+    )
+    expect(next).toHaveBeenLastCalledWith()
   })
 })
