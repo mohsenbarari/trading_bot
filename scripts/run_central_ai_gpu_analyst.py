@@ -38,7 +38,7 @@ SYSTEM_PROMPT = """تو «تحلیل‌گر ارشد بازار طلای آبش�
 قوانین سخت و غیرقابل‌عبور:
 1) هیچ قیمت، درصد یا عدد جدیدی نساز. هر عددی که در متن می‌آوری باید عیناً از اعداد دادهٔ کاربر باشد.
 2) هیچ فیلدی را خالی نگذار؛ هیچ جمله‌ای را بین افق‌های مختلف کپی یا تکرار نکن.
-3) فارسی طبیعی، ساده و حرفه‌ای بنویس (حداقل ۶ کاراکتر و هر فیلد یک جملهٔ کوتاه و روشن حدود ۸ تا ۲۲ کلمه).
+3) فارسی طبیعی، ساده و حرفه‌ای بنویس (حداقل ۶ کاراکتر و هر فیلد یک جملهٔ خیلی کوتاه و فشرده، حدود ۸ تا ۱۴ کلمه).
 4) تحلیل هر افق («30m»، «60m» و «240m») باید دقیقاً متناسب با وضعیت همان افق و رأی پادهایش باشد.
 5) خروجی فقط و فقط یک آبجکت JSON معتبر باشد که با {"headline_fa": شروع شود؛ بدون متن اضافی و بدون بلوک کد.
 
@@ -83,6 +83,8 @@ _POD_FA = {
     "structure_global_pod": "پاد ساختار و جهانی",
     "price_anchor_pod": "پاد لنگر قیمت",
     "xau_cloud_news_pod": "پاد اخبار اونس (رزرو)",
+    "global_macro_news_pod": "پاد اخبار جهانی (فاز ۴)",
+    "iran_news_pod": "پاد اخبار ایران (فاز ۴)",
     "orderflow_rent_pod": "پاد آفر و رانت",
 }
 
@@ -301,7 +303,21 @@ def build_user_prompt(payload: dict[str, Any]) -> str:
         lines.append("- وزن‌های یادگرفته‌شده روتر متا:")
         lines.extend(weight_lines)
 
-    compact_raw = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    news_ctx = data.get("news_context")
+    if isinstance(news_ctx, dict) and news_ctx:
+        news_parts = []
+        for pod_key, info in news_ctx.items():
+            if not isinstance(info, dict):
+                continue
+            label = _POD_FA.get(str(pod_key), str(pod_key))
+            alert_txt = " | هشدار تعطیلی بازار طلا" if info.get("bazaar_alert") else ""
+            summ = _text(info.get("summary"))[:65]
+            news_parts.append(f"{label} (ضریب شوک {info.get('shock', 1.0)}{alert_txt}): {summ}")
+        if news_parts:
+            lines.append("- ریسک خبری (فاز ۴): " + " ؛ ".join(news_parts))
+
+    raw_for_prompt = {k: v for k, v in data.items() if k != "pod_votes"}
+    compact_raw = json.dumps(raw_for_prompt, ensure_ascii=False, separators=(",", ":"))
     lines.append(f"دادهٔ خام مرجع: {compact_raw}")
     lines.append(
         'حالا فقط آبجکت JSON خروجی را با {"headline_fa": شروع کن و برگردان؛ هیچ متنی خارج از JSON ننویس.'
