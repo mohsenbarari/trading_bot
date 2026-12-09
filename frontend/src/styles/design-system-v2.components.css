@@ -256,7 +256,7 @@
   border: var(--ui-v2-stroke-standard) solid transparent;
   border-radius: var(--ui-v2-radius-control);
   background: var(--ui-v2-color-action-primary);
-  color: var(--ui-v2-color-text-strong);
+  color: var(--md-sys-color-on-primary);
   font: inherit;
   font-size: var(--ui-v2-type-action-medium-size);
   font-weight: var(--ui-v2-font-weight-semibold);
@@ -1059,7 +1059,7 @@
 
 :where([data-ui-system='v2'], [data-ui-system='v2-portal']) .ui-v2-session-action--primary {
   background: var(--ui-v2-color-action-primary);
-  color: var(--ui-v2-color-text-strong);
+  color: var(--md-sys-color-on-primary);
 }
 
 :where([data-ui-system='v2'], [data-ui-system='v2-portal']) .ui-v2-session-action--secondary {
@@ -1249,7 +1249,7 @@
   border: var(--ui-v2-stroke-standard) solid transparent;
   border-radius: var(--ui-v2-radius-control);
   background: var(--ui-v2-color-action-primary);
-  color: var(--ui-v2-color-text-strong);
+  color: var(--md-sys-color-on-primary);
   font: inherit;
   font-size: var(--ui-v2-type-action-medium-size);
   font-weight: var(--ui-v2-font-weight-semibold);
@@ -1519,7 +1519,7 @@
   border: var(--ui-v2-stroke-standard) solid transparent;
   border-radius: var(--ui-v2-radius-control);
   background: var(--ui-v2-color-action-primary);
-  color: var(--ui-v2-color-text-strong);
+  color: var(--md-sys-color-on-primary);
   font-family: var(--ui-v2-font-family);
   font-size: var(--ui-v2-type-action-medium-size);
   font-weight: var(--ui-v2-font-weight-semibold);
