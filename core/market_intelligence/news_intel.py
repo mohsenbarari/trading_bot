@@ -17,6 +17,7 @@ without triggering heavy ML/numpy package imports) providing:
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -53,7 +54,7 @@ GEMINI_MODEL_ID = "models/gemini-4-hydrogen"
 GEMINI_ENDPOINT = (
     f"https://generativelanguage.googleapis.com/v1beta/{GEMINI_MODEL_ID}:generateContent"
 )
-DEFAULT_DAILY_CALL_CAP = 250
+DEFAULT_DAILY_CALL_CAP = 45
 DEFAULT_HOURLY_CALL_CAP = 32
 DEFAULT_BATCH_SIZE = 8
 DEFAULT_MAX_CALLS_PER_CYCLE = 2
@@ -924,12 +925,17 @@ class NewsIntelStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self):
         conn = sqlite3.connect(str(self.db_path), timeout=30.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA busy_timeout=10000")
-        return conn
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
@@ -1063,6 +1069,33 @@ class NewsIntelStore:
                 );
                 """
             )
+            cluster_cols = {
+                str(r[1])
+                for r in conn.execute("PRAGMA table_info(news_clusters)").fetchall()
+            }
+            if "telegram_sent_epoch" not in cluster_cols:
+                conn.execute(
+                    "ALTER TABLE news_clusters ADD COLUMN telegram_sent_epoch INTEGER"
+                )
+            if "telegram_message_id" not in cluster_cols:
+                conn.execute(
+                    "ALTER TABLE news_clusters ADD COLUMN telegram_message_id TEXT"
+                )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_clusters_tg_unsent
+                    ON news_clusters(telegram_sent_epoch, published_epoch DESC)
+                """
+            )
+            analysis_cols = {
+                str(r[1])
+                for r in conn.execute("PRAGMA table_info(news_analyses)").fetchall()
+            }
+            for col_name in ("prob_up", "prob_down", "prob_range"):
+                if col_name not in analysis_cols:
+                    conn.execute(
+                        f"ALTER TABLE news_analyses ADD COLUMN {col_name} REAL"
+                    )
 
     def ingest_candidates(
         self,
@@ -1262,34 +1295,63 @@ class NewsIntelStore:
                 stats["inserted_new"] += 1
         return stats
 
-    def get_budget_status(self, *, now_epoch: int) -> dict[str, Any]:
-        """Return today's UTC and last-hour Gemini API call counts."""
+    def get_budget_status(
+        self,
+        *,
+        now_epoch: int,
+        model_id: str | None = GEMINI_MODEL_ID,
+    ) -> dict[str, Any]:
+        """Return today's UTC and last-hour Gemini API call counts for a model."""
 
         utc_date = datetime.fromtimestamp(now_epoch, tz=timezone.utc).strftime("%Y-%m-%d")
         with self._connect() as conn:
-            daily_calls = int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM news_api_usage WHERE utc_date = ?",
+            if model_id:
+                daily_calls = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM news_api_usage WHERE utc_date = ? AND model_id = ?",
+                        (utc_date, str(model_id)),
+                    ).fetchone()[0]
+                )
+                hourly_calls = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM news_api_usage WHERE ts_epoch >= ? AND model_id = ?",
+                        (now_epoch - 3600, str(model_id)),
+                    ).fetchone()[0]
+                )
+                tokens_today = conn.execute(
+                    """
+                    SELECT COALESCE(SUM(prompt_tokens), 0),
+                           COALESCE(SUM(candidates_tokens), 0),
+                           COALESCE(SUM(thoughts_tokens), 0)
+                    FROM news_api_usage WHERE utc_date = ? AND model_id = ?
+                    """,
+                    (utc_date, str(model_id)),
+                ).fetchone()
+            else:
+                daily_calls = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM news_api_usage WHERE utc_date = ?",
+                        (utc_date,),
+                    ).fetchone()[0]
+                )
+                hourly_calls = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM news_api_usage WHERE ts_epoch >= ?",
+                        (now_epoch - 3600,),
+                    ).fetchone()[0]
+                )
+                tokens_today = conn.execute(
+                    """
+                    SELECT COALESCE(SUM(prompt_tokens), 0),
+                           COALESCE(SUM(candidates_tokens), 0),
+                           COALESCE(SUM(thoughts_tokens), 0)
+                    FROM news_api_usage WHERE utc_date = ?
+                    """,
                     (utc_date,),
-                ).fetchone()[0]
-            )
-            hourly_calls = int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM news_api_usage WHERE ts_epoch >= ?",
-                    (now_epoch - 3600,),
-                ).fetchone()[0]
-            )
-            tokens_today = conn.execute(
-                """
-                SELECT COALESCE(SUM(prompt_tokens), 0),
-                       COALESCE(SUM(candidates_tokens), 0),
-                       COALESCE(SUM(thoughts_tokens), 0)
-                FROM news_api_usage WHERE utc_date = ?
-                """,
-                (utc_date,),
-            ).fetchone()
+                ).fetchone()
         return {
             "utc_date": utc_date,
+            "model_id": str(model_id or "ALL"),
             "calls_today": daily_calls,
             "calls_last_hour": hourly_calls,
             "prompt_tokens_today": int(tokens_today[0] or 0),
@@ -1333,6 +1395,7 @@ class NewsIntelStore:
         latency_ms: int = 0,
         status: str,
         error_text: str = "",
+        model_id: str = GEMINI_MODEL_ID,
     ) -> None:
         utc_date = datetime.fromtimestamp(now_epoch, tz=timezone.utc).strftime("%Y-%m-%d")
         with self._connect() as conn:
@@ -1347,7 +1410,7 @@ class NewsIntelStore:
                 (
                     now_epoch,
                     utc_date,
-                    GEMINI_MODEL_ID,
+                    str(model_id or GEMINI_MODEL_ID),
                     int(cluster_count),
                     int(prompt_tokens),
                     int(candidates_tokens),
@@ -1390,6 +1453,24 @@ class NewsIntelStore:
                 imp_mag = _clip(_safe_float(item.get("impact_magnitude"), 0.0), 0.0, 1.0)
                 vol_risk = _clip(_safe_float(item.get("volatility_risk"), 0.0), 0.0, 1.0)
                 conf = _clip(_safe_float(item.get("confidence"), 0.5), 0.0, 1.0)
+                p_up = _clip(_safe_float(item.get("prob_up"), -1.0), 0.0, 1.0) if item.get("prob_up") is not None else None
+                p_dn = _clip(_safe_float(item.get("prob_down"), -1.0), 0.0, 1.0) if item.get("prob_down") is not None else None
+                p_rg = _clip(_safe_float(item.get("prob_range"), -1.0), 0.0, 1.0) if item.get("prob_range") is not None else None
+                if p_up is not None and p_dn is not None and p_rg is not None and (p_up + p_dn + p_rg) > 0.05:
+                    tot_p = p_up + p_dn + p_rg
+                    prob_up, prob_down, prob_range = round(p_up / tot_p, 3), round(p_dn / tot_p, 3), round(p_rg / tot_p, 3)
+                else:
+                    primary_dir = xau_dir if str(cluster_row["domain"]) == "GLOBAL" else abs_dir
+                    if primary_dir == "BULLISH":
+                        prob_up = round(_clip(0.45 + 0.35 * conf * imp_mag, 0.45, 0.85), 3)
+                        prob_range = round((1.0 - prob_up) * 0.72, 3)
+                        prob_down = round(max(0.0, 1.0 - prob_up - prob_range), 3)
+                    elif primary_dir == "BEARISH":
+                        prob_down = round(_clip(0.45 + 0.35 * conf * imp_mag, 0.45, 0.85), 3)
+                        prob_range = round((1.0 - prob_down) * 0.72, 3)
+                        prob_up = round(max(0.0, 1.0 - prob_down - prob_range), 3)
+                    else:
+                        prob_up, prob_down, prob_range = 0.25, 0.25, 0.50
                 bazaar_note = str(item.get("bazaar_status_note_fa") or "")[:160]
                 summary_fa = str(item.get("summary_fa") or "")[:360]
 
@@ -1399,8 +1480,9 @@ class NewsIntelStore:
                         cluster_id, analyzed_epoch, model_id, relevance, category,
                         horizon, xau_direction, iran_fx_direction, abshodeh_direction,
                         impact_magnitude, volatility_risk, confidence,
+                        prob_up, prob_down, prob_range,
                         bazaar_status_note_fa, summary_fa, raw_response_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         cluster_id,
@@ -1415,6 +1497,9 @@ class NewsIntelStore:
                         imp_mag,
                         vol_risk,
                         conf,
+                        prob_up,
+                        prob_down,
+                        prob_range,
                         bazaar_note,
                         summary_fa,
                         json.dumps(dict(item), ensure_ascii=False),
@@ -1542,6 +1627,9 @@ def _gemini_response_schema() -> dict[str, Any]:
                         "impact_magnitude": {"type": "NUMBER"},
                         "volatility_risk": {"type": "NUMBER"},
                         "confidence": {"type": "NUMBER"},
+                        "prob_up": {"type": "NUMBER"},
+                        "prob_down": {"type": "NUMBER"},
+                        "prob_range": {"type": "NUMBER"},
                         "bazaar_status_note_fa": {"type": "STRING"},
                         "summary_fa": {"type": "STRING"},
                     },
@@ -1556,6 +1644,9 @@ def _gemini_response_schema() -> dict[str, Any]:
                         "impact_magnitude",
                         "volatility_risk",
                         "confidence",
+                        "prob_up",
+                        "prob_down",
+                        "prob_range",
                         "bazaar_status_note_fa",
                         "summary_fa",
                     ],
@@ -1607,7 +1698,9 @@ def _call_gemini_batch(
         "Rules:\n"
         "- Tehran gold market closure/holiday or supply restriction raises uncertainty and often "
         "adds local premium or widens spreads (reflect in abshodeh_direction and volatility_risk).\n"
-        "- Non-market fluff -> relevance=NOISE, magnitude=0.\n"
+        "- Non-market fluff -> relevance=NOISE, magnitude=0, prob_up=0, prob_down=0, prob_range=1.\n"
+        "- Estimate prob_up, prob_down, prob_range (summing to 1.0) for the primary market "
+        "(XAUUSD for GLOBAL domain; Abshodeh/Iran FX for IRAN domain).\n"
         "- Do not fabricate numbers or prices; return strict JSON matching the schema.\n"
         "- Write summary_fa in natural, concise Persian (max 1 sentence) and bazaar_status_note_fa "
         "in 2-6 Persian words (e.g. 'عادی' or 'تعطیلی بازار طلای تهران')."
@@ -2023,6 +2116,12 @@ def build_news_pod_snapshot(
     def _aggregate_for_domain(target_domain: str) -> dict[str, Any]:
         weighted_dir = 0.0
         total_weight = 0.0
+        high_dir = 0.0
+        high_fx_dir = 0.0
+        high_weight = 0.0
+        high_count = 0
+        high_top_title = ""
+        high_best_score = -1.0
         max_vol_risk = 0.0
         max_imp_mag = 0.0
         bazaar_alert = False
@@ -2056,6 +2155,17 @@ def build_news_pod_snapshot(
             weight = decay * (0.2 + imp) * conf * rel * multi_boost
             weighted_dir += sign * weight * imp
             total_weight += weight
+
+            if str(r["relevance"]).upper() == "HIGH" and age_sec <= 12 * 3600:
+                high_count += 1
+                high_dir += sign * weight * imp
+                fx_sign = _direction_sign(str(r["iran_fx_direction"]))
+                high_fx_dir += fx_sign * weight * imp
+                high_weight += weight
+                item_sc = weight * (imp + vol_risk)
+                if item_sc > high_best_score:
+                    high_best_score = item_sc
+                    high_top_title = str(r["canonical_title"])
 
             if age_sec <= 3 * 3600:
                 max_vol_risk = max(max_vol_risk, vol_risk * (0.6 + 0.4 * decay))
@@ -2133,6 +2243,23 @@ def build_news_pod_snapshot(
                 for item in active_items[:4]
             ],
             "summary_fa": top_summary,
+            "high_impact_count": high_count,
+            "high_top_title_fa": high_top_title,
+            "high_xau_bias": (
+                round(_clip(high_dir / max(0.35, high_weight), -1.0, 1.0), 4)
+                if target_domain == "GLOBAL" and high_count > 0
+                else 0.0
+            ),
+            "high_fx_bias": (
+                round(_clip(high_fx_dir / max(0.35, high_weight), -1.0, 1.0), 4)
+                if target_domain == "IRAN" and high_count > 0
+                else 0.0
+            ),
+            "high_abshodeh_bias": (
+                round(_clip(high_dir / max(0.35, high_weight), -1.0, 1.0), 4)
+                if target_domain == "IRAN" and high_count > 0
+                else 0.0
+            ),
         }
 
     global_pack = _aggregate_for_domain("GLOBAL")
@@ -2190,9 +2317,9 @@ def build_news_dashboard_summary(
                    COALESCE(SUM(candidates_tokens), 0) AS candidates_tokens,
                    COALESCE(SUM(thoughts_tokens), 0) AS thoughts_tokens,
                    SUM(CASE WHEN status = 'ERROR' THEN 1 ELSE 0 END) AS err_today
-            FROM news_api_usage WHERE utc_date = ?
+            FROM news_api_usage WHERE utc_date = ? AND model_id = ?
             """,
-            (utc_date,),
+            (utc_date, GEMINI_MODEL_ID),
         ).fetchone()
 
         last_run = conn.execute(
@@ -2209,10 +2336,7 @@ def build_news_dashboard_summary(
             """
             SELECT c.cluster_id, c.domain, c.canonical_title, c.published_epoch,
                    c.mention_count, c.source_ids_json, c.is_bazaar_policy,
-                   a.relevance, a.category, a.horizon,
-                   a.xau_direction, a.iran_fx_direction, a.abshodeh_direction,
-                   a.impact_magnitude, a.volatility_risk, a.bazaar_status_note_fa,
-                   a.summary_fa
+                   a.*
             FROM news_clusters c
             JOIN news_analyses a ON a.cluster_id = c.cluster_id
             WHERE a.relevance != 'NOISE'
@@ -2275,6 +2399,9 @@ def build_news_dashboard_summary(
                     "abshodeh_direction": str(r["abshodeh_direction"]),
                     "impact_magnitude": float(r["impact_magnitude"]),
                     "volatility_risk": float(r["volatility_risk"]),
+                    "prob_up": r["prob_up"] if "prob_up" in r.keys() else None,
+                    "prob_down": r["prob_down"] if "prob_down" in r.keys() else None,
+                    "prob_range": r["prob_range"] if "prob_range" in r.keys() else None,
                     "is_bazaar_policy": bool(r["is_bazaar_policy"]),
                     "impact_30m": imp_map.get(f"{primary_sym}:30m"),
                     "impact_60m": imp_map.get(f"{primary_sym}:60m"),
@@ -2325,6 +2452,15 @@ def build_news_dashboard_summary(
     finally:
         conn.close()
 
+    try:
+        from core.market_intelligence.xau_cloud_strategist import (
+            build_xau_strategist_dashboard_summary,
+        )
+
+        xau_strat = build_xau_strategist_dashboard_summary(path, as_of_epoch=now_ts)
+    except Exception:
+        xau_strat = {"available": False}
+
     return {
         "available": True,
         "db_path": str(path),
@@ -2348,6 +2484,7 @@ def build_news_dashboard_summary(
         "global_macro_news_pod": pod_snap["global_macro_news_pod"],
         "iran_news_pod": pod_snap["iran_news_pod"],
         "combined_shock_multiplier": pod_snap["combined_shock_multiplier"],
+        "xau_strategist": xau_strat,
         "source_health": source_health,
         "recent_feed": recent_feed,
         "scorecard": scorecard,

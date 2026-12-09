@@ -23,6 +23,7 @@ from core.market_intelligence.pod_orchestrator.bus import (
 )
 from core.market_intelligence.pod_orchestrator.central_layer1 import (
     build_ai_prompt_payload,
+    build_no_news_baseline_signals,
     detect_conflict,
     result_to_json,
     synthesize_central_layer1,
@@ -92,6 +93,7 @@ from core.market_intelligence.pod_orchestrator.pods import (
     run_orderflow_rent_pod,
     run_price_anchor_pod,
     run_structure_global_pod,
+    run_xau_cloud_news_pod,
     train_all_v2_live_bundles,
     train_herat_v2_live_bundle,
 )
@@ -172,6 +174,7 @@ __all__ = [
     "build_cpu_narrative_fields",
     "build_disabled_layer2_result",
     "build_live_offer_stream_for_tick",
+    "build_no_news_baseline_signals",
     "build_pod_dataset_from_snapshot",
     "build_reserved_xau_cloud_news_pod",
     "classify_regime_series",
@@ -203,6 +206,7 @@ __all__ = [
     "run_price_anchor_pod",
     "run_regime_time_pod",
     "run_structure_global_pod",
+    "run_xau_cloud_news_pod",
     "synthesize_central_layer1",
     "train_all_v2_live_bundles",
     "train_central_meta_v2_bundle",

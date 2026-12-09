@@ -386,6 +386,262 @@ class NewsIntelUnitTests(unittest.TestCase):
             self.assertIn("pod-news-intel-panel", html_out)
             self.assertIn("Gemini 4 Hydrogen", html_out)
 
+    def test_xau_neon_strategist_weekend_event_trigger_settlement_and_telegram(self) -> None:
+        from datetime import datetime, timezone
+        from core.market_intelligence.news_telegram_publisher import (
+            format_high_news_telegram_html,
+            format_xau_neon_telegram_html,
+            publish_pending_telegram_alerts,
+        )
+        from core.market_intelligence.xau_cloud_strategist import (
+            XAU_NEON_MODEL_ID,
+            build_xau_cloud_pod_snapshot,
+            is_global_xau_weekend,
+            run_xau_strategist_cycle,
+            should_run_xau_strategist,
+        )
+
+        # Friday 23:00 UTC -> weekend; Monday 00:00 UTC -> weekday
+        fri_late = int(datetime(2026, 12, 11, 23, 0, tzinfo=timezone.utc).timestamp())
+        sat_noon = int(datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc).timestamp())
+        mon_open = int(datetime(2026, 12, 14, 0, 0, tzinfo=timezone.utc).timestamp())
+        self.assertTrue(is_global_xau_weekend(fri_late))
+        self.assertTrue(is_global_xau_weekend(sat_noon))
+        self.assertFalse(is_global_xau_weekend(mon_open))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            news_db = tmp_dir / "news_intel.sqlite3"
+            ohlcv_db = tmp_dir / "ohlcv.sqlite3"
+            xau_json = tmp_dir / "xau_latest.json"
+            env_file = tmp_dir / "empty.env"
+            env_file.write_text("GEMINI_API_KEY=dummy-key\n", encoding="utf-8")
+
+            t0 = sat_noon
+            bars = [
+                ("XAUUSD", t0 - 300, 3780.0),
+                ("XAUUSD", t0 + 3300, 3805.0),  # +66.1 bps -> INCREASE
+                ("ABSHODEH_PAPER_TOMORROW", t0 - 300, 114_000_000.0),
+                ("ABSHODEH_PAPER_TOMORROW", t0 + 3300, 114_800_000.0),  # +70.2 bps -> INCREASE
+            ]
+            _create_mock_ohlcv_db(ohlcv_db, bars)
+
+            # Seed one HIGH global news item for Telegram test + budget isolation test
+            store = NewsIntelStore(news_db)
+            store.ingest_candidates(
+                [
+                    RawNewsCandidate(
+                        source_id="rss_fed",
+                        external_id="fed-999",
+                        domain="GLOBAL",
+                        source_type="rss",
+                        tier=1,
+                        reliability=0.99,
+                        language="en",
+                        url="https://fed.gov/999",
+                        title="FOMC delivers emergency 50 bps rate cut",
+                        body="Federal Reserve cuts policy rate by 50 bps on growth risks.",
+                        published_epoch=t0 - 180,
+                    )
+                ],
+                now_epoch=t0 - 120,
+            )
+            pending = store.fetch_pending_clusters(now_epoch=t0 - 60)
+            store.save_analyses(
+                [
+                    {
+                        "cluster_id": pending[0]["cluster_id"],
+                        "relevance": "HIGH",
+                        "category": "FED_MACRO",
+                        "horizon": "IMMEDIATE",
+                        "xau_direction": "BULLISH",
+                        "iran_fx_direction": "NEUTRAL",
+                        "abshodeh_direction": "BULLISH",
+                        "impact_magnitude": 0.90,
+                        "volatility_risk": 0.85,
+                        "confidence": 0.88,
+                        "prob_up": 0.75,
+                        "prob_down": 0.10,
+                        "prob_range": 0.15,
+                        "bazaar_status_note_fa": "عادی",
+                        "summary_fa": "کاهش ۵۰ واحدی نرخ بهره محرک صعودی قوی برای اونس جهانی است.",
+                    }
+                ],
+                now_epoch=t0 - 60,
+            )
+
+            seen_thinking: list[str] = []
+
+            def fake_neon(ctx, *, api_key, thinking_level="medium", timeout_sec=75):
+                seen_thinking.append(thinking_level)
+                return (
+                    {
+                        "bias_60m": "BULLISH",
+                        "bias_240m": "BULLISH",
+                        "bias_24h": "BULLISH",
+                        "expected_move_bps_60m": 18.0,
+                        "expected_move_bps_240m": 28.0,
+                        "expected_move_bps_24h": 45.0,
+                        "prob_up": 0.70,
+                        "prob_down": 0.10,
+                        "prob_range": 0.20,
+                        "confidence": 0.82,
+                        "volatility_risk": 0.72,
+                        "shock_band_multiplier": 1.15,
+                        "priced_in_verdict": "FRESH_CATALYST",
+                        "key_support_usd": 3760.0,
+                        "key_resistance_usd": 3825.0,
+                        "invalidation_usd": 3745.0,
+                        "headline_fa": "کاهش نرخ بهره و گپ مثبت توکن‌های طلا به نفع اونس",
+                        "reasoning_fa": "توکن‌های طلای ۲۴/۷ بالاتر از نرخ اسپات معامله می‌شوند و جریان کلان صعودی است.",
+                    },
+                    {"prompt_tokens": 1100, "candidates_tokens": 220, "thoughts_tokens": 410},
+                    None,
+                )
+
+            dash = run_xau_strategist_cycle(
+                db_path=news_db,
+                latest_json_path=xau_json,
+                env_path=env_file,
+                ohlcv_db_path=ohlcv_db,
+                ta_snapshot_path=tmp_dir / "missing_ta.json",
+                sidecar_path=tmp_dir / "missing_cal.json",
+                now_epoch=t0,
+                tv_fn=lambda: {
+                    "status": "OK",
+                    "tickers": {
+                        "OANDA:XAUUSD": {"close": 3780.0},
+                        "TVC:DXY": {"close": 104.2},
+                        "TVC:US10Y": {"close": 4.40},
+                        "TVC:VIX": {"close": 20.5},
+                    },
+                    "derived": {
+                        "comex_basis_usd": 18.5,
+                        "gold_silver_ratio": 82.0,
+                        "tokenized_gold_composite": 3792.0,
+                        "tokenized_vs_spot_gap_bps": 31.7,
+                    },
+                },
+                paxg_fn=lambda: {"status": "OK", "mark_price": 3791.0, "funding_rate_8h_bps": 1.2},
+                okx_fn=lambda: {"status": "OK", "last": 3793.0},
+                cot_fn=lambda db, now_epoch: {"status": "FRESH", "mm_net_pct_oi": 26.4, "report_date": "2026-12-08"},
+                call_fn=fake_neon,
+            )
+            self.assertTrue(dash["available"])
+            self.assertEqual(dash["snapshot"]["anchor_mode"], "TOKENIZED_WEEKEND")
+            self.assertEqual(dash["calls_today"], 1)
+            # Budget separation check: hydrogen remains 0 calls
+            self.assertEqual(store.get_budget_status(now_epoch=t0)["calls_today"], 0)
+            self.assertEqual(
+                store.get_budget_status(now_epoch=t0, model_id=XAU_NEON_MODEL_ID)["calls_today"],
+                1,
+            )
+
+            # Strictly causal check before t0 returns RESERVED
+            self.assertFalse(build_xau_cloud_pod_snapshot(news_db, as_of_epoch=t0 - 1)["available"])
+            snap_ok = build_xau_cloud_pod_snapshot(news_db, as_of_epoch=t0 + 60)
+            self.assertEqual(snap_ok["status"], "OK")
+            self.assertGreater(snap_ok["horizon_bps"]["240m"], 27.5)
+            self.assertLessEqual(snap_ok["horizon_bps"]["240m"], 28.0)
+
+            # Event-driven re-trigger on a newer HIGH news after 15m uses thinkingLevel="high"
+            store.ingest_candidates(
+                [
+                    RawNewsCandidate(
+                        source_id="rss_bbc_me",
+                        external_id="bbc-999",
+                        domain="GLOBAL",
+                        source_type="rss",
+                        tier=1,
+                        reliability=0.90,
+                        language="en",
+                        url="https://bbc.co.uk/999",
+                        title="Sudden Middle East strike escalation rattles markets",
+                        body="Explosions reported near strategic corridor.",
+                        published_epoch=t0 + 1000,
+                    )
+                ],
+                now_epoch=t0 + 1020,
+            )
+            p2 = store.fetch_pending_clusters(now_epoch=t0 + 1050)
+            store.save_analyses(
+                [
+                    {
+                        "cluster_id": p2[0]["cluster_id"],
+                        "relevance": "HIGH",
+                        "category": "GEOPOLITICS",
+                        "horizon": "IMMEDIATE",
+                        "xau_direction": "BULLISH",
+                        "iran_fx_direction": "BULLISH",
+                        "abshodeh_direction": "BULLISH",
+                        "impact_magnitude": 0.92,
+                        "volatility_risk": 0.90,
+                        "confidence": 0.88,
+                        "prob_up": 0.78,
+                        "prob_down": 0.10,
+                        "prob_range": 0.12,
+                        "bazaar_status_note_fa": "عادی",
+                        "summary_fa": "تشدید ناگهانی تنش منطقه‌ای محرک تقاضای امن طلاست.",
+                    }
+                ],
+                now_epoch=t0 + 1050,
+            )
+            due, reason, thk = should_run_xau_strategist(news_db, now_epoch=t0 + 1100)
+            self.assertTrue(due)
+            self.assertEqual(reason, "EVENT_DRIVEN_HIGH_NEWS")
+            self.assertEqual(thk, "high")
+
+            # Settle 60m outcomes at t0 + 3900
+            dash2 = run_xau_strategist_cycle(
+                db_path=news_db,
+                latest_json_path=xau_json,
+                env_path=env_file,
+                ohlcv_db_path=ohlcv_db,
+                ta_snapshot_path=tmp_dir / "missing_ta.json",
+                sidecar_path=tmp_dir / "missing_cal.json",
+                now_epoch=t0 + 3900,
+                tv_fn=lambda: {"status": "OK", "tickers": {}, "derived": {}},
+                paxg_fn=lambda: {"status": "ERROR"},
+                okx_fn=lambda: {"status": "ERROR"},
+                cot_fn=lambda db, now_epoch: {"status": "ERROR"},
+                call_fn=fake_neon,
+            )
+            self.assertIn("high", seen_thinking)
+            xau_60m = next(
+                r for r in dash2["scorecard"] if r["symbol"] == "XAUUSD" and r["horizon_label"] == "60m"
+            )
+            self.assertEqual(xau_60m["hits"], 1)
+
+            # Telegram publisher: unconfigured fails open cleanly
+            unconf = publish_pending_telegram_alerts(news_db, env_path=env_file, now_epoch=t0 + 1100)
+            self.assertEqual(unconf["status"], "SKIPPED_UNCONFIGURED")
+
+            # Configured Telegram sends HIGH news (2) + latest Neon brief (1) with idempotent dedup
+            env_file.write_text(
+                "GEMINI_API_KEY=dummy\nNEWS_TG_BOT_TOKEN=123:abc\nNEWS_TG_CHANNEL_ID=@test_ch\n",
+                encoding="utf-8",
+            )
+            sent_msgs: list[str] = []
+
+            def fake_send(tok, ch, text):
+                sent_msgs.append(text)
+                return True, str(len(sent_msgs))
+
+            pub1 = publish_pending_telegram_alerts(
+                news_db, env_path=env_file, now_epoch=t0 + 1100, send_fn=fake_send
+            )
+            self.assertEqual(pub1["status"], "OK")
+            self.assertEqual(pub1["sent_news"], 2)
+            self.assertEqual(pub1["sent_xau"], 1)
+            self.assertTrue(any("احتمالات" in m for m in sent_msgs))
+
+            # Second run sends zero duplicates!
+            pub2 = publish_pending_telegram_alerts(
+                news_db, env_path=env_file, now_epoch=t0 + 1160, send_fn=fake_send
+            )
+            self.assertEqual(pub2["sent_news"], 0)
+            self.assertEqual(pub2["sent_xau"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

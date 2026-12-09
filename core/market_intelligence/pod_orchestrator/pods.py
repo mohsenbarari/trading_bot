@@ -9,6 +9,7 @@ keeps publishing.
 
 from __future__ import annotations
 
+from dataclasses import replace as _dc_replace
 from datetime import datetime
 import json
 import math
@@ -24,6 +25,9 @@ from core.market_intelligence.bubble_lab_calendar import TEHRAN_TZ
 from core.market_intelligence.news_intel import (
     DEFAULT_NEWS_DB as _DEFAULT_NEWS_DB,
     build_news_pod_snapshot,
+)
+from core.market_intelligence.xau_cloud_strategist import (
+    build_xau_cloud_pod_snapshot,
 )
 from core.market_intelligence.bubble_ta_finetune_v2 import fit_lightgbm_l1
 from core.market_intelligence.herat_pattern_ta_v2 import (
@@ -1274,6 +1278,7 @@ def run_herat_pod(
     ohlcv_db_path: Path | str = DEFAULT_OHLCV_DB,
     bundle_path: Path | str | None = None,
     ta_snapshot_path: Path | str = DEFAULT_TA_SHADOW_SNAPSHOT,
+    iran_news_signals: Sequence[PodSignal] | None = None,
 ) -> tuple[list[PodSignal], PodHealth]:
     """Herat dollar pod: patterns + TA V2 LightGBM with snapshot fallback."""
 
@@ -1354,6 +1359,11 @@ def run_herat_pod(
         evidence["bundle_path"] = str(bundle_file)
         evidence["n_features"] = len(bundle["feature_names"])
 
+        news_by_h = {
+            str(s.horizon): s
+            for s in (iran_news_signals or [])
+            if str(s.pod_name) == "iran_news_pod" and str(s.status) == "OK"
+        }
         latency = _elapsed_ms(started)
         signals: list[PodSignal] = []
         missing: list[str] = []
@@ -1369,10 +1379,46 @@ def run_herat_pod(
             alpha = _safe_float(
                 shrink.get("overnight" if overnight else "intraday"), 1.0
             )
-            pred_bps = float(alpha * raw)
+            pure_ta_bps = float(alpha * raw)
+            pure_ta_toman = evidence["herat_price_toman"] * math.expm1(pure_ta_bps / BPS)
+            pred_bps = pure_ta_bps
             band = (bundle.get("residuals") or {}).get(horizon) or {}
-            p10 = pred_bps + _safe_float(band.get("p10_bps"))
-            p90 = pred_bps + _safe_float(band.get("p90_bps"))
+            res_p10 = _safe_float(band.get("p10_bps"))
+            res_p90 = _safe_float(band.get("p90_bps"))
+            conf = _clip(
+                0.45 + abs(pure_ta_bps) / 90.0 + (0.1 if active_patterns else 0.0),
+                0.0,
+                1.0,
+            )
+
+            ns = news_by_h.get(horizon)
+            news_align = "NONE"
+            high_fx_bias = 0.0
+            news_nudge_bps = 0.0
+            if ns is not None:
+                nev = ns.evidence or {}
+                high_fx_bias = _safe_float(nev.get("high_fx_bias"), 0.0)
+                high_cnt = int(nev.get("high_impact_count") or 0)
+                if high_cnt >= 1 and abs(high_fx_bias) >= 0.25:
+                    if abs(pure_ta_bps) >= 1.5:
+                        news_align = (
+                            "ALIGNED" if (pure_ta_bps * high_fx_bias) > 0.0 else "CONFLICTED"
+                        )
+                    if news_align == "ALIGNED":
+                        conf = _clip(conf + 0.10, 0.0, 1.0)
+                    elif news_align == "CONFLICTED":
+                        conf = _clip(conf * 0.75, 0.1, 1.0)
+                        res_p10 *= 1.25
+                        res_p90 *= 1.25
+                    if abs(high_fx_bias) >= 0.45:
+                        max_nudge = 4.0 if horizon == "30m" else 8.0
+                        news_nudge_bps = round(
+                            _clip(high_fx_bias * 8.0, -max_nudge, max_nudge), 3
+                        )
+                        pred_bps = pure_ta_bps + news_nudge_bps
+
+            p10 = pred_bps + res_p10
+            p90 = pred_bps + res_p90
             signals.append(
                 _signal(
                     tick,
@@ -1397,13 +1443,14 @@ def run_herat_pod(
                         "target_epoch": target_epoch,
                         "p10_residual_bps": round(_safe_float(band.get("p10_bps")), 3),
                         "p90_residual_bps": round(_safe_float(band.get("p90_bps")), 3),
+                        "pure_ta_pred_bps": round(pure_ta_bps, 3),
+                        "pure_ta_pred_toman": round(pure_ta_toman, 2),
+                        "news_nudge_bps": news_nudge_bps,
+                        "news_alignment": news_align,
+                        "iran_high_fx_bias": round(high_fx_bias, 3),
                     },
                     strength=_clip(abs(pred_bps) / 30.0, 0.0, 1.0),
-                    confidence=_clip(
-                        0.45 + abs(pred_bps) / 90.0 + (0.1 if active_patterns else 0.0),
-                        0.0,
-                        1.0,
-                    ),
+                    confidence=conf,
                 )
             )
         if not signals:
@@ -1548,6 +1595,8 @@ def run_structure_global_pod(
     *,
     ta_snapshot_path: Path | str = DEFAULT_TA_SHADOW_SNAPSHOT,
     ohlcv_db_path: Path | str = DEFAULT_OHLCV_DB,
+    xau_cloud_signals: Sequence[PodSignal] | None = None,
+    global_news_signals: Sequence[PodSignal] | None = None,
 ) -> tuple[list[PodSignal], PodHealth]:
     """Global structure pod: XAUUSD regime/forecast + parity + S/R levels."""
 
@@ -1616,6 +1665,17 @@ def run_structure_global_pod(
     herat_levels = _session_levels(bars.get("HERAT_PAPER_TOMORROW"), tick)
     latency = _elapsed_ms(started)
 
+    cloud_by_h = {
+        str(s.horizon): s
+        for s in (xau_cloud_signals or [])
+        if str(s.pod_name) == "xau_cloud_news_pod" and str(s.status) == "OK"
+    }
+    gnews_by_h = {
+        str(s.horizon): s
+        for s in (global_news_signals or [])
+        if str(s.pod_name) == "global_macro_news_pod" and str(s.status) == "OK"
+    }
+
     signals: list[PodSignal] = []
     for horizon in POD_HORIZONS:
         minutes = HORIZON_MINUTES[horizon]
@@ -1633,10 +1693,54 @@ def run_structure_global_pod(
             )
         parity_drift = _momentum_bps(bars.get("XAUUSD"), minutes)
         usdt_drift = _momentum_bps(bars.get("USDT_IRT"), minutes)
-        final_bps = xau_fc + 0.45 * zone_pressure
+        pure_ta_bps = xau_fc + 0.45 * zone_pressure
+        pure_ta_toman = (
+            absh_close * math.expm1(pure_ta_bps / BPS) if absh_close > 0 else 0.0
+        )
         sigma = max(0.6 * abs(xau_fc) + 0.45 * abs(zone_pressure), 8.0)
+        conf = _clip(0.35 + abs(pure_ta_bps) / 65.0, 0.15, 0.85)
+
+        csig = cloud_by_h.get(horizon)
+        gsig = gnews_by_h.get(horizon)
+        cloud_nudge_bps = 0.0
+        xau_cloud_bias = 0.0
+        ext_bias = 0.0
+        if csig is not None:
+            xau_cloud_bias = _safe_float(
+                (csig.evidence or {}).get("directional_bias"), 0.0
+            )
+            ext_bias = xau_cloud_bias
+            cap = 10.0 if horizon == "30m" else (16.0 if horizon == "60m" else 24.0)
+            cloud_nudge_bps = round(
+                _clip(0.35 * _safe_float(csig.pred_bps) * _safe_float(csig.confidence), -cap, cap),
+                3,
+            )
+        elif gsig is not None:
+            high_xau = _safe_float((gsig.evidence or {}).get("high_xau_bias"), 0.0)
+            high_cnt = int((gsig.evidence or {}).get("high_impact_count") or 0)
+            if high_cnt >= 1 and abs(high_xau) >= 0.25:
+                ext_bias = high_xau
+                cap = 4.0 if horizon == "30m" else 8.0
+                if abs(high_xau) >= 0.45:
+                    cloud_nudge_bps = round(_clip(high_xau * 8.0, -cap, cap), 3)
+
+        news_align = "NONE"
+        if abs(ext_bias) >= 0.15:
+            if abs(pure_ta_bps) >= 1.5:
+                news_align = (
+                    "ALIGNED" if (pure_ta_bps * ext_bias) > 0.0 else "CONFLICTED"
+                )
+            elif csig is not None:
+                news_align = "ALIGNED"
+            if news_align == "ALIGNED":
+                conf = _clip(conf + 0.12, 0.0, 0.95)
+            elif news_align == "CONFLICTED":
+                conf = _clip(conf * 0.75, 0.10, 0.95)
+                sigma *= 1.25
+
+        final_bps = pure_ta_bps + cloud_nudge_bps
         status = "STALE" if fresh > STALE_AFTER_SECONDS else "OK"
-        if not assets:
+        if not assets and csig is None:
             status = "DEGRADED"
         signals.append(
             _signal(
@@ -1689,15 +1793,21 @@ def run_structure_global_pod(
                         tick, tick + HORIZON_SECONDS[horizon]
                     ),
                     "target_epoch": tick + HORIZON_SECONDS[horizon],
+                    "pure_ta_pred_bps": round(pure_ta_bps, 3),
+                    "pure_ta_pred_toman": round(pure_ta_toman, 2),
+                    "cloud_nudge_bps": cloud_nudge_bps,
+                    "news_alignment": news_align,
+                    "xau_cloud_bias": round(xau_cloud_bias, 3),
                 },
                 strength=_clip(abs(final_bps) / 30.0, 0.0, 1.0),
+                confidence=conf,
             )
         )
 
     status = "OK"
-    if not assets:
+    if not assets and not cloud_by_h:
         status = "DEGRADED"
-    elif fresh > STALE_AFTER_SECONDS:
+    elif fresh > STALE_AFTER_SECONDS and not cloud_by_h:
         status = "STALE"
     return signals, _health(
         "structure_global_pod",
@@ -1993,6 +2103,11 @@ def _run_news_domain_pod(
         "bazaar_closure_alert": bool(pack.get("bazaar_closure_alert")),
         "top_headlines_fa": list(pack.get("top_headlines_fa") or [])[:3],
         "summary_fa": str(pack.get("summary_fa") or ""),
+        "high_impact_count": int(pack.get("high_impact_count") or 0),
+        "high_top_title_fa": str(pack.get("high_top_title_fa") or ""),
+        "high_xau_bias": _safe_float(pack.get("high_xau_bias"), 0.0),
+        "high_fx_bias": _safe_float(pack.get("high_fx_bias"), 0.0),
+        "high_abshodeh_bias": _safe_float(pack.get("high_abshodeh_bias"), 0.0),
     }
     latency = _elapsed_ms(started)
     signals = []
@@ -2074,6 +2189,98 @@ def run_iran_news_pod(
         origin_abshodeh_toman=origin_abshodeh_toman,
         regime=regime,
         snapshot=snapshot,
+    )
+
+
+def run_xau_cloud_news_pod(
+    tick_epoch: int,
+    *,
+    news_db_path: Path | str = _DEFAULT_NEWS_DB,
+    origin_abshodeh_toman: float = 0.0,
+    regime: str = "CALM_RANGE",
+    snapshot: Mapping[str, Any] | None = None,
+) -> tuple[list[PodSignal], PodHealth]:
+    """Run live `xau_cloud_news_pod` backed by `models/gemini-4-neon` strategist."""
+
+    started = time.perf_counter()
+    tick = int(tick_epoch)
+    snap = (
+        dict(snapshot)
+        if snapshot is not None
+        else build_xau_cloud_pod_snapshot(news_db_path, as_of_epoch=tick)
+    )
+    if not snap.get("available"):
+        return build_reserved_xau_cloud_news_pod(tick)
+
+    status = str(snap.get("status") or "STALE")
+    shock_mult = _clip(_safe_float(snap.get("shock_band_multiplier"), 1.0), 1.0, 1.35)
+    bias = _clip(_safe_float(snap.get("directional_bias"), 0.0), -1.0, 1.0)
+    conf = _clip(_safe_float(snap.get("confidence"), 0.5), 0.0, 1.0)
+    horizon_map = dict(snap.get("horizon_bps") or {})
+    freshness = snap.get("freshness_sec")
+    freshness_sec = int(freshness) if freshness is not None else 0
+    src_epoch = int(snap.get("last_run_epoch") or 0)
+    origin = _safe_float(origin_abshodeh_toman, 0.0)
+    base_half_band = {"30m": 22.0, "60m": 32.0, "240m": 48.0}
+    evidence = {
+        "phase": 4,
+        "role": "xau_neon_strategist",
+        "model_id": "models/gemini-4-neon",
+        "shock_band_multiplier": shock_mult,
+        "directional_bias": bias,
+        "anchor_mode": str(snap.get("anchor_mode") or "SPOT_AND_MACRO"),
+        "spot_xau_usd": snap.get("spot_xau_usd"),
+        "tokenized_gold_usd": snap.get("tokenized_gold_usd"),
+        "weekend_gap_bps": snap.get("weekend_gap_bps"),
+        "prob_up": snap.get("prob_up"),
+        "prob_down": snap.get("prob_down"),
+        "prob_range": snap.get("prob_range"),
+        "priced_in_verdict": snap.get("priced_in_verdict"),
+        "key_support_usd": snap.get("key_support_usd"),
+        "key_resistance_usd": snap.get("key_resistance_usd"),
+        "invalidation_usd": snap.get("invalidation_usd"),
+        "headline_fa": snap.get("headline_fa"),
+        "reasoning_fa": snap.get("reasoning_fa"),
+        "summary_fa": snap.get("headline_fa") or snap.get("reasoning_fa") or "",
+    }
+    latency = _elapsed_ms(started)
+    signals = []
+    for horizon in POD_HORIZONS:
+        pred_bps = (
+            _clip(_safe_float(horizon_map.get(horizon), 0.0), -45.0, 45.0)
+            if status == "OK"
+            else 0.0
+        )
+        pred_toman = (
+            round(origin * math.exp(pred_bps / BPS), 2) if origin > 0.0 else 0.0
+        )
+        half_w = base_half_band.get(horizon, 32.0) * shock_mult
+        signals.append(
+            _signal(
+                tick,
+                "xau_cloud_news_pod",
+                horizon,
+                status=status,
+                pred_bps=pred_bps,
+                pred_toman=pred_toman,
+                p10_bps=pred_bps - half_w,
+                p90_bps=pred_bps + half_w,
+                regime=str(regime),
+                source_bar_epoch=src_epoch,
+                freshness_sec=freshness_sec,
+                latency_ms=latency,
+                evidence=evidence,
+                strength=_clip(abs(bias), 0.0, 1.0),
+                confidence=conf if status == "OK" else 0.0,
+            )
+        )
+    return signals, _health(
+        "xau_cloud_news_pod",
+        tick,
+        status,
+        freshness_sec=freshness_sec,
+        latency_ms=latency,
+        optional=True,
     )
 
 
@@ -2160,6 +2367,75 @@ def run_all_pods(
             bundle_path=leadlag_bundle_path,
         ),
     )
+    if news_db_path is None:
+        _run(
+            "herat_pod",
+            lambda: run_herat_pod(
+                tick,
+                ohlcv_db_path=ohlcv_db_path,
+                bundle_path=herat_bundle_path,
+                ta_snapshot_path=ta_snapshot_path,
+            ),
+        )
+        _run(
+            "structure_global_pod",
+            lambda: run_structure_global_pod(
+                tick, ta_snapshot_path=ta_snapshot_path, ohlcv_db_path=ohlcv_db_path
+            ),
+        )
+        _run(
+            "price_anchor_pod",
+            lambda: run_price_anchor_pod(
+                tick,
+                ta_snapshot_path=ta_snapshot_path,
+                ta_ledger_path=ta_ledger_path,
+                bubble_signals=bubble_signals,
+                ohlcv_db_path=ohlcv_db_path,
+            ),
+        )
+        _run("xau_cloud_news_pod", lambda: build_reserved_xau_cloud_news_pod(tick))
+        return signals, health
+
+    regime_label = next(
+        (
+            str(s.regime)
+            for s in regime_signals
+            if str(s.status) == "OK" and str(s.regime)
+        ),
+        "CALM_RANGE",
+    )
+    shared_snap = build_news_pod_snapshot(news_db_path, as_of_epoch=tick)
+    xau_cloud_snap = build_xau_cloud_pod_snapshot(news_db_path, as_of_epoch=tick)
+    global_news_signals = _run(
+        "global_macro_news_pod",
+        lambda: run_global_macro_news_pod(
+            tick,
+            news_db_path=news_db_path,
+            origin_abshodeh_toman=0.0,
+            regime=regime_label,
+            snapshot=shared_snap,
+        ),
+    )
+    iran_news_signals = _run(
+        "iran_news_pod",
+        lambda: run_iran_news_pod(
+            tick,
+            news_db_path=news_db_path,
+            origin_abshodeh_toman=0.0,
+            regime=regime_label,
+            snapshot=shared_snap,
+        ),
+    )
+    xau_cloud_signals = _run(
+        "xau_cloud_news_pod",
+        lambda: run_xau_cloud_news_pod(
+            tick,
+            news_db_path=news_db_path,
+            origin_abshodeh_toman=0.0,
+            regime=regime_label,
+            snapshot=xau_cloud_snap,
+        ),
+    )
     _run(
         "herat_pod",
         lambda: run_herat_pod(
@@ -2167,15 +2443,45 @@ def run_all_pods(
             ohlcv_db_path=ohlcv_db_path,
             bundle_path=herat_bundle_path,
             ta_snapshot_path=ta_snapshot_path,
+            iran_news_signals=iran_news_signals,
         ),
     )
-    _run(
+    struct_signals = _run(
         "structure_global_pod",
         lambda: run_structure_global_pod(
-            tick, ta_snapshot_path=ta_snapshot_path, ohlcv_db_path=ohlcv_db_path
+            tick,
+            ta_snapshot_path=ta_snapshot_path,
+            ohlcv_db_path=ohlcv_db_path,
+            xau_cloud_signals=xau_cloud_signals,
+            global_news_signals=global_news_signals,
         ),
     )
-    _run(
+    pure_ta_signals = [
+        _dc_replace(
+            s,
+            pod_name="structure_global_pure_ta",
+            pred_bps=_safe_float((s.evidence or {}).get("pure_ta_pred_bps"), s.pred_bps),
+            p50_bps=_safe_float((s.evidence or {}).get("pure_ta_pred_bps"), s.pred_bps),
+            pred_toman=_safe_float((s.evidence or {}).get("pure_ta_pred_toman"), s.pred_toman),
+            direction=direction_from_bps(
+                _safe_float((s.evidence or {}).get("pure_ta_pred_bps"), s.pred_bps)
+            ),
+        )
+        for s in struct_signals
+    ]
+    if pure_ta_signals:
+        signals.extend(pure_ta_signals)
+        health.append(
+            _health(
+                "structure_global_pure_ta",
+                tick,
+                str(struct_signals[0].status),
+                freshness_sec=int(struct_signals[0].freshness_sec),
+                latency_ms=0.0,
+                optional=True,
+            )
+        )
+    anchor_signals = _run(
         "price_anchor_pod",
         lambda: run_price_anchor_pod(
             tick,
@@ -2185,45 +2491,25 @@ def run_all_pods(
             ohlcv_db_path=ohlcv_db_path,
         ),
     )
-    _run("xau_cloud_news_pod", lambda: build_reserved_xau_cloud_news_pod(tick))
-    if news_db_path is not None:
-        origin_toman = next(
-            (
-                _safe_float(s.evidence.get("origin_abshodeh_toman"), 0.0)
-                for s in signals
-                if _safe_float(s.evidence.get("origin_abshodeh_toman"), 0.0) > 0.0
-            ),
-            0.0,
-        )
-        regime_label = next(
-            (
-                str(s.regime)
-                for s in regime_signals
-                if str(s.status) == "OK" and str(s.regime)
-            ),
-            "CALM_RANGE",
-        )
-        shared_snap = build_news_pod_snapshot(news_db_path, as_of_epoch=tick)
-        _run(
-            "global_macro_news_pod",
-            lambda: run_global_macro_news_pod(
-                tick,
-                news_db_path=news_db_path,
-                origin_abshodeh_toman=origin_toman,
-                regime=regime_label,
-                snapshot=shared_snap,
-            ),
-        )
-        _run(
-            "iran_news_pod",
-            lambda: run_iran_news_pod(
-                tick,
-                news_db_path=news_db_path,
-                origin_abshodeh_toman=origin_toman,
-                regime=regime_label,
-                snapshot=shared_snap,
-            ),
-        )
+    origin_toman = next(
+        (
+            _safe_float((s.evidence or {}).get("origin_abshodeh_toman") or (s.evidence or {}).get("abshodeh_close_toman"), 0.0)
+            for s in anchor_signals + struct_signals
+            if _safe_float((s.evidence or {}).get("origin_abshodeh_toman") or (s.evidence or {}).get("abshodeh_close_toman"), 0.0) > 0.0
+        ),
+        0.0,
+    )
+    if origin_toman > 0.0:
+        for idx, s in enumerate(signals):
+            if (
+                str(s.pod_name)
+                in ("global_macro_news_pod", "iran_news_pod", "xau_cloud_news_pod")
+                and _safe_float(s.pred_toman, 0.0) <= 0.0
+            ):
+                signals[idx] = _dc_replace(
+                    s,
+                    pred_toman=round(origin_toman * math.exp(_safe_float(s.pred_bps) / BPS), 2),
+                )
     return signals, health
 
 

@@ -27,8 +27,19 @@ from core.market_intelligence.news_intel import (  # noqa: E402
     DEFAULT_NEWS_ENV_PATH,
     DEFAULT_NEWS_LATEST_JSON,
     DEFAULT_OHLCV_DB,
+    _atomic_write_json,
     build_news_dashboard_summary,
     run_news_intel_cycle,
+)
+from core.market_intelligence.news_telegram_publisher import (  # noqa: E402
+    publish_pending_telegram_alerts,
+)
+from core.market_intelligence.xau_cloud_strategist import (  # noqa: E402
+    DEFAULT_TA_SHADOW_SNAPSHOT,
+    DEFAULT_XAU_LATEST_JSON,
+    XAU_NEON_DAILY_CAP,
+    run_xau_strategist_cycle,
+    settle_xau_strategist_outcomes,
 )
 
 
@@ -63,6 +74,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--sidecar-path", default=str(DEFAULT_MACRO_SIDECAR))
     parser.add_argument("--daily-cap", type=int, default=DEFAULT_DAILY_CALL_CAP)
     parser.add_argument("--max-calls", type=int, default=DEFAULT_MAX_CALLS_PER_CYCLE)
+    parser.add_argument("--xau-latest-json", default=str(DEFAULT_XAU_LATEST_JSON))
+    parser.add_argument("--ta-snapshot", default=str(DEFAULT_TA_SHADOW_SNAPSHOT))
+    parser.add_argument("--xau-daily-cap", type=int, default=XAU_NEON_DAILY_CAP)
+    parser.add_argument("--force-xau-neon", action="store_true", help="Force Gemini 4 Neon XAU strategist run now")
+    parser.add_argument("--skip-xau-neon", action="store_true", help="Skip Gemini 4 Neon XAU strategist run")
+    parser.add_argument("--skip-telegram", action="store_true", help="Skip Telegram channel publishing")
     return parser.parse_args(argv)
 
 
@@ -98,9 +115,38 @@ def main(argv: list[str] | None = None) -> int:
         daily_call_cap=int(args.daily_cap),
         max_calls_per_cycle=int(args.max_calls),
     )
+    xau_cycle: dict[str, object] = {"status": "SKIPPED"}
+    tg_cycle: dict[str, object] = {"status": "SKIPPED"}
+    if analyze and not args.skip_xau_neon:
+        xau_dash = run_xau_strategist_cycle(
+            db_path=args.news_db,
+            latest_json_path=args.xau_latest_json,
+            env_path=args.env_path,
+            ohlcv_db_path=args.ohlcv_db,
+            ta_snapshot_path=args.ta_snapshot,
+            sidecar_path=args.sidecar_path,
+            force=bool(args.force_xau_neon),
+            daily_cap=int(args.xau_daily_cap),
+        )
+        xau_cycle = dict(xau_dash.get("last_cycle") or {})
+        summary = build_news_dashboard_summary(args.news_db)
+        _atomic_write_json(args.latest_json, summary)
+    elif settle:
+        settled_xau = settle_xau_strategist_outcomes(
+            args.news_db, ohlcv_db_path=args.ohlcv_db
+        )
+        xau_cycle = {"status": "SETTLE_ONLY", "settled": settled_xau}
+
+    if analyze and not args.skip_telegram:
+        tg_cycle = publish_pending_telegram_alerts(
+            args.news_db, env_path=args.env_path
+        )
+
     compact = {
         "available": summary.get("available"),
         "last_cycle": summary.get("last_cycle"),
+        "xau_strategist_cycle": xau_cycle,
+        "telegram_cycle": tg_cycle,
         "counts": summary.get("counts"),
         "budget": summary.get("budget"),
         "combined_shock_multiplier": summary.get("combined_shock_multiplier"),

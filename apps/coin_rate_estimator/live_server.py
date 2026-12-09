@@ -5226,6 +5226,7 @@ def render_bubble_shadow_panel(
         '          </div>'
         '          <div class="bs-btn-row" id="bs-pod-preset-btns">'
         '            <button type="button" class="bs-btn is-active" data-bs-pod-preset="specialists">متا V2 + ۷ پاد تخصصی</button>'
+        '            <button type="button" class="bs-btn" data-bs-pod-preset="ab_news">مقایسه با/بدون اخبار</button>'
         '            <button type="button" class="bs-btn" data-bs-pod-preset="paths">مسیر حباب و دلار</button>'
         '            <button type="button" class="bs-btn" data-bs-pod-preset="all">نمایش همه</button>'
         '            <button type="button" class="bs-btn" data-bs-pod-preset="only_meta">فقط متا V2</button>'
@@ -8892,6 +8893,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
   };
   var POD_SERIES_ORDER = [
     "pod_v2_meta",
+    "pod_v2_no_news_baseline",
     "pod_main_scenario",
     "pod_bubble_path",
     "pod_dollar_path",
@@ -8902,11 +8904,14 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     "cross_asset_leadlag_pod",
     "herat_pod",
     "structure_global_pod",
+    "structure_global_pure_ta",
+    "xau_cloud_news_pod",
     "global_macro_news_pod",
     "iran_news_pod"
   ];
   var POD_SERIES_META = {
     pod_v2_meta: { color: "#10b981", dash: [], width: 2.9, label: "متا-روتر نهایی V2" },
+    pod_v2_no_news_baseline: { color: "#e2e8f0", dash: [6, 4], width: 2.4, label: "متا V2 (بدون اخبار/کلاد)" },
     pod_main_scenario: { color: "#34d399", dash: [5, 3], width: 2.1, label: "هدف سناریوی اصلی" },
     pod_bubble_path: { color: "#f59e0b", dash: [6, 3], width: 2.2, label: "مسیر حباب داخلی" },
     pod_dollar_path: { color: "#38bdf8", dash: [4, 3], width: 2.2, label: "مسیر دلار/اونس" },
@@ -8917,6 +8922,8 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     cross_asset_leadlag_pod: { color: "#60a5fa", dash: [], width: 2.1, label: "پاد هم‌بستگی دارایی‌ها" },
     herat_pod: { color: "#84cc16", dash: [5, 3], width: 1.9, label: "پاد هرات + تکنیکال" },
     structure_global_pod: { color: "#94a3b8", dash: [2, 4], width: 1.8, label: "پاد ساختار و اونس" },
+    structure_global_pure_ta: { color: "#64748b", dash: [2, 2], width: 1.7, label: "پاد ساختار (تکنیکال خالص)" },
+    xau_cloud_news_pod: { color: "#eab308", dash: [], width: 2.2, label: "استراتژیست اونس (Gemini 4 Neon)" },
     global_macro_news_pod: { color: "#06b6d4", dash: [4, 2], width: 1.8, label: "پاد اخبار جهانی (فاز ۴)" },
     iran_news_pod: { color: "#f97316", dash: [4, 2], width: 1.8, label: "پاد اخبار ایران (فاز ۴)" }
   };
@@ -8929,8 +8936,16 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     cross_asset_leadlag_pod: true,
     herat_pod: true,
     structure_global_pod: true,
+    xau_cloud_news_pod: true,
     global_macro_news_pod: true,
     iran_news_pod: true
+  };
+  var POD_AB_NEWS_IDS = {
+    pod_v2_meta: true,
+    pod_v2_no_news_baseline: true,
+    xau_cloud_news_pod: true,
+    structure_global_pod: true,
+    structure_global_pure_ta: true
   };
   var POD_PATH_IDS = {
     pod_v2_meta: true,
@@ -9999,15 +10014,18 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
         if (!isPodFaded(list[k].id)) { visSet[list[k].id] = true; visCount += 1; }
       }
       var matchSpec = list.length > 0;
+      var matchAbNews = list.length > 0;
       var matchPaths = list.length > 0;
       for (var m = 0; m < list.length; m++) {
         var pid = list[m].id;
         if (Boolean(POD_SPECIALIST_IDS[pid]) !== Boolean(visSet[pid])) matchSpec = false;
+        if (Boolean(POD_AB_NEWS_IDS[pid]) !== Boolean(visSet[pid])) matchAbNews = false;
         if (Boolean(POD_PATH_IDS[pid]) !== Boolean(visSet[pid])) matchPaths = false;
       }
       var activePreset = "";
       if (list.length && visCount === list.length) activePreset = "all";
       else if (visCount === 1 && visSet.pod_v2_meta) activePreset = "only_meta";
+      else if (matchAbNews) activePreset = "ab_news";
       else if (matchSpec) activePreset = "specialists";
       else if (matchPaths) activePreset = "paths";
       pBtns.querySelectorAll("[data-bs-pod-preset]").forEach(function (b) {
@@ -11052,6 +11070,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
           var sid = list[i].id;
           if (preset === "all") podState.faded[sid] = false;
           else if (preset === "only_meta") podState.faded[sid] = (sid !== "pod_v2_meta");
+          else if (preset === "ab_news") podState.faded[sid] = !POD_AB_NEWS_IDS[sid];
           else if (preset === "paths") podState.faded[sid] = !POD_PATH_IDS[sid];
           else podState.faded[sid] = !POD_SPECIALIST_IDS[sid];
         }

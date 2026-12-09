@@ -30,6 +30,7 @@ from core.market_intelligence.pod_orchestrator.bus import (  # noqa: E402
     write_json_atomic,
 )
 from core.market_intelligence.pod_orchestrator.central_layer1 import (  # noqa: E402
+    build_no_news_baseline_signals,
     result_to_json,
     synthesize_central_layer1,
 )
@@ -196,10 +197,26 @@ def _run_tick(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
         HorizonScenarioPack.from_dict(item) for item in (payload.get("packs") or [])
     ]
 
+    bus_signals = list(signals)
+    if any(
+        str(h.pod_name) in ("xau_cloud_news_pod", "global_macro_news_pod", "iran_news_pod")
+        and str(h.status) == "OK"
+        for h in health
+    ):
+        bus_signals.extend(
+            build_no_news_baseline_signals(
+                tick,
+                signals,
+                health,
+                meta_bundle=meta_bundle,
+                use_meta_v2=use_meta,
+            )
+        )
+
     with SignalBusStore(output_dir / "signal_bus.sqlite3") as bus:
         bus.publish_tick(
             tick,
-            signals,
+            bus_signals,
             health,
             bus_json_path=output_dir / "pod_bus_latest.json",
         )

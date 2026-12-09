@@ -1061,6 +1061,12 @@ def apply_central_meta_v2(
                     for name in weights
                     if name in available
                 }
+        overlay_bps = _clip(
+            _safe_float((ctx.get("xau_cloud_overlay_bps") or {}).get(horizon), 0.0),
+            -20.0,
+            20.0,
+        )
+        meta_bps = meta_bps + overlay_bps
         meta_price = _clip(base * math.exp(meta_bps / BPS), base * 0.965, base * 1.035)
         band = conformal.get(horizon) or {}
         horizon_floor = max(

@@ -692,14 +692,33 @@ def synthesize_central_layer1(
     ctx["regime_probabilities"] = regime_evidence.get("probabilities") or {}
     ctx["vol_scale"] = _safe_float(regime_evidence.get("vol_scale"), 1.0)
     shock_mult = 1.0
+    xau_cloud_overlay_bps: dict[str, float] = {}
+    overlay_weight = {"30m": 0.10, "60m": 0.20, "240m": 0.25}
+    overlay_cap = {"30m": 6.0, "60m": 12.0, "240m": 20.0}
     for s in signals:
-        if str(s.pod_name) in ("global_macro_news_pod", "iran_news_pod") and str(s.status) == "OK":
+        pname = str(s.pod_name)
+        if pname in ("global_macro_news_pod", "iran_news_pod", "xau_cloud_news_pod") and str(s.status) == "OK":
             cand_mult = _safe_float(
                 (s.evidence or {}).get("shock_band_multiplier"), 1.0
             )
             shock_mult = max(shock_mult, cand_mult)
+            if pname == "xau_cloud_news_pod" and _safe_float(s.confidence) >= 0.55:
+                h_str = str(s.horizon)
+                w = overlay_weight.get(h_str, 0.0)
+                cap = overlay_cap.get(h_str, 12.0)
+                if w > 0.0:
+                    xau_cloud_overlay_bps[h_str] = round(
+                        _clip(
+                            _safe_float(s.pred_bps) * _safe_float(s.confidence) * w,
+                            -cap,
+                            cap,
+                        ),
+                        3,
+                    )
     shock_mult = _clip(shock_mult, 1.0, 1.35)
     ctx["news_shock_multiplier"] = round(shock_mult, 4)
+    if xau_cloud_overlay_bps:
+        ctx["xau_cloud_overlay_bps"] = xau_cloud_overlay_bps
     origin = _safe_float(ctx["origin_abshodeh_toman"])
     parity = _safe_float(ctx["origin_parity_toman"])
     start_bubble = _safe_float(ctx["start_bubble_bps"])
@@ -893,7 +912,7 @@ def build_ai_prompt_payload(
             ],
         }
     news_context: dict[str, Any] = {}
-    for news_pod in ("global_macro_news_pod", "iran_news_pod"):
+    for news_pod in ("xau_cloud_news_pod", "global_macro_news_pod", "iran_news_pod"):
         for signal in signals:
             if str(signal.pod_name) != news_pod or str(signal.status) != "OK":
                 continue
@@ -903,17 +922,22 @@ def build_ai_prompt_payload(
             bazaar_flag = bool(ev.get("bazaar_closure_alert"))
             if not (shock_val > 1.0 or abs(bias_val) >= 0.05 or bazaar_flag):
                 break
-            raw_summary = str(ev.get("summary_fa") or "")
+            raw_summary = str(
+                ev.get("reasoning_fa") or ev.get("summary_fa") or ev.get("headline_fa") or ""
+            )
             sanitized_summary = re.sub(
                 r"[\d۰-۹٠-٩]+(?:[.,،/][\d۰-۹٠-٩]+)*", "", raw_summary
             )
             sanitized_summary = re.sub(r"\s+", " ", sanitized_summary).strip()[:65]
-            news_context[news_pod] = {
+            entry = {
                 "shock": shock_val,
                 "bias": bias_val,
                 "bazaar_alert": bazaar_flag,
                 "summary": sanitized_summary,
             }
+            if ev.get("priced_in_verdict"):
+                entry["verdict"] = str(ev.get("priced_in_verdict"))
+            news_context[news_pod] = entry
             break
 
     payload_out: dict[str, Any] = {
@@ -956,3 +980,96 @@ def result_to_json(result: Mapping[str, Any]) -> dict[str, Any]:
         for pack in (result.get("packs") or [])
     ]
     return payload
+
+
+def build_no_news_baseline_signals(
+    tick_epoch: int,
+    signals: Sequence[PodSignal],
+    health: Sequence[PodHealth],
+    *,
+    meta_bundle: Mapping[str, Any] | None = None,
+    use_meta_v2: bool = False,
+) -> list[PodSignal]:
+    """Compute counterfactual `pod_v2_no_news_baseline` signals (pure TA only)."""
+
+    from dataclasses import replace as _dc_replace
+
+    news_excluded = {
+        "global_macro_news_pod",
+        "iran_news_pod",
+        "xau_cloud_news_pod",
+        "pod_v2_no_news_baseline",
+        "structure_global_pure_ta",
+    }
+    base_signals: list[PodSignal] = []
+    for s in signals:
+        pname = str(s.pod_name)
+        if pname in news_excluded:
+            continue
+        ev = dict(s.evidence or {})
+        if pname in ("structure_global_pod", "herat_pod") and "pure_ta_pred_bps" in ev:
+            pure_bps = _safe_float(ev.get("pure_ta_pred_bps"), s.pred_bps)
+            pure_tom = _safe_float(ev.get("pure_ta_pred_toman"), s.pred_toman)
+            base_signals.append(
+                _dc_replace(
+                    s,
+                    pred_bps=pure_bps,
+                    p50_bps=pure_bps,
+                    pred_toman=pure_tom,
+                )
+            )
+        else:
+            base_signals.append(s)
+
+    base_health = [h for h in health if str(h.pod_name) not in news_excluded]
+    base_result = synthesize_central_layer1(
+        tick_epoch,
+        base_signals,
+        base_health,
+        meta_bundle=meta_bundle,
+        use_meta_v2=use_meta_v2,
+    )
+    out: list[PodSignal] = []
+    for pack in base_result.get("packs") or []:
+        if not isinstance(pack, HorizonScenarioPack):
+            continue
+        origin = _safe_float(pack.origin_abshodeh_toman, 0.0)
+        anchor = _safe_float(pack.anchor_price_toman, 0.0)
+        pred_bps = (
+            round(BPS * math.log(anchor / origin), 3)
+            if origin > 0.0 and anchor > 0.0
+            else 0.0
+        )
+        main = pack.scenario(SCENARIO_IDS[0])
+        p10 = (
+            round(BPS * math.log(main.p10_price_toman / origin), 3)
+            if main and origin > 0.0 and main.p10_price_toman > 0.0
+            else pred_bps - 35.0
+        )
+        p90 = (
+            round(BPS * math.log(main.p90_price_toman / origin), 3)
+            if main and origin > 0.0 and main.p90_price_toman > 0.0
+            else pred_bps + 35.0
+        )
+        out.append(
+            PodSignal(
+                tick_epoch=int(tick_epoch),
+                pod_name="pod_v2_no_news_baseline",
+                horizon=str(pack.horizon),
+                status="OK",
+                direction=str(pack.consensus_direction),
+                strength=_clip(abs(pred_bps) / 30.0, 0.0, 1.0),
+                confidence=0.65,
+                pred_bps=pred_bps,
+                pred_toman=round(anchor, 2),
+                p10_bps=min(p10, pred_bps),
+                p50_bps=pred_bps,
+                p90_bps=max(p90, pred_bps),
+                regime=str(pack.market_regime),
+                source_bar_epoch=int(tick_epoch),
+                freshness_sec=0,
+                latency_ms=0.0,
+                evidence={"counterfactual": "no_news_no_xau_cloud", "meta": pack.meta_model_version},
+            )
+        )
+    return out

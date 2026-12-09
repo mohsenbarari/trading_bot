@@ -1483,6 +1483,129 @@ class Replay10dV2Tests(unittest.TestCase):
                 summary_txt = news_ctx[pod]["summary"]
                 self.assertNotRegex(summary_txt, r"[\d۰-۹٠-٩]")
 
+    def test_connected_xau_cloud_pod_structure_and_ab_no_news_baseline(self) -> None:
+        from core.market_intelligence.news_intel import NewsIntelStore
+        from core.market_intelligence.pod_orchestrator.central_layer1 import (
+            build_no_news_baseline_signals,
+        )
+        from core.market_intelligence.pod_orchestrator.pods import (
+            run_structure_global_pod,
+            run_xau_cloud_news_pod,
+        )
+        from core.market_intelligence.xau_cloud_strategist import run_xau_strategist_cycle
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            news_db = tmp_dir / "news_intel.sqlite3"
+            ta_snap = tmp_dir / "ta_snap.json"
+            ta_snap.write_text(
+                json.dumps(
+                    {
+                        "generated_at_epoch": TICK - 60,
+                        "assets": {
+                            "XAUUSD|15m": {
+                                "timestamp": TICK - 60,
+                                "latest_close": 3780.0,
+                                "regime": "TRENDING_UP",
+                                "regime_fa": "روند صعودی",
+                                "rsi_14": 54.0,
+                                "forecasts": {
+                                    "H4": {"ret_p50_bps": 6.0},
+                                    "H16": {"ret_p50_bps": 10.0},
+                                },
+                                "support_zones": [],
+                                "resistance_zones": [],
+                            },
+                            "ABSHODEH_PAPER_TOMORROW|1h": {
+                                "support_zones": [],
+                                "resistance_zones": [],
+                            },
+                            "HERAT_PAPER_TOMORROW|1h": {
+                                "support_zones": [],
+                                "resistance_zones": [],
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            env_f = tmp_dir / "empty.env"
+            env_f.write_text("GEMINI_API_KEY=dummy\n", encoding="utf-8")
+            NewsIntelStore(news_db)
+            run_xau_strategist_cycle(
+                db_path=news_db,
+                latest_json_path=tmp_dir / "xau.json",
+                env_path=env_f,
+                ohlcv_db_path=tmp_dir / "missing_ohlcv.sqlite3",
+                ta_snapshot_path=ta_snap,
+                sidecar_path=tmp_dir / "missing_cal.json",
+                now_epoch=TICK - 60,
+                tv_fn=lambda: {"status": "OK", "tickers": {"OANDA:XAUUSD": {"close": 3780.0}}, "derived": {}},
+                paxg_fn=lambda: {"status": "OK", "mark_price": 3781.0},
+                okx_fn=lambda: {"status": "OK", "last": 3782.0},
+                cot_fn=lambda db, now_epoch: {"status": "FRESH", "mm_net_pct_oi": 20.0, "report_date": "2026-12-08"},
+                call_fn=lambda ctx, *, api_key, thinking_level="medium", timeout_sec=75: (
+                    {
+                        "bias_60m": "BULLISH",
+                        "bias_240m": "BULLISH",
+                        "bias_24h": "BULLISH",
+                        "expected_move_bps_60m": 30.0,
+                        "expected_move_bps_240m": 40.0,
+                        "expected_move_bps_24h": 55.0,
+                        "prob_up": 0.72,
+                        "prob_down": 0.12,
+                        "prob_range": 0.16,
+                        "confidence": 0.85,
+                        "volatility_risk": 0.65,
+                        "shock_band_multiplier": 1.15,
+                        "priced_in_verdict": "FRESH_CATALYST",
+                        "key_support_usd": 3760.0,
+                        "key_resistance_usd": 3820.0,
+                        "invalidation_usd": 3745.0,
+                        "headline_fa": "روند صعودی اونس تایید شد",
+                        "reasoning_fa": "فشار بازده اوراق کاهش یافته و ساختار صعودی است.",
+                    },
+                    {"prompt_tokens": 500, "candidates_tokens": 120, "thoughts_tokens": 90},
+                    None,
+                ),
+            )
+
+            xau_sigs, xau_health = run_xau_cloud_news_pod(
+                TICK, news_db_path=news_db, origin_abshodeh_toman=ORIGIN_TOMAN
+            )
+            self.assertEqual(xau_health.status, "OK")
+
+            struct_sigs, struct_health = run_structure_global_pod(
+                TICK,
+                ta_snapshot_path=ta_snap,
+                ohlcv_db_path=tmp_dir / "missing_ohlcv.sqlite3",
+                xau_cloud_signals=xau_sigs,
+            )
+            self.assertEqual(struct_health.status, "OK")
+            s60 = next(s for s in struct_sigs if s.horizon == "60m")
+            self.assertAlmostEqual(s60.evidence["pure_ta_pred_bps"], 6.0, places=2)
+            self.assertGreater(s60.evidence["cloud_nudge_bps"], 5.0)
+            self.assertEqual(s60.evidence["news_alignment"], "ALIGNED")
+
+            bundle = meta.train_central_meta_v2_bundle(
+                **_meta_training_inputs(), horizons=("30m", "60m", "240m")
+            )
+            non_struct = [s for s in _meta_signals() if s.pod_name != "structure_global_pod"]
+            all_sigs = non_struct + struct_sigs + xau_sigs
+            all_health = [_healthy(p) for p in pc.CORE_POD_NAMES] + [xau_health]
+
+            connected = synthesize_central_layer1(
+                TICK, all_sigs, all_health, market_ctx=_market_ctx(), meta_bundle=bundle
+            )
+            baseline_sigs = build_no_news_baseline_signals(
+                TICK, all_sigs, all_health, meta_bundle=bundle, use_meta_v2=True
+            )
+            self.assertEqual(len(baseline_sigs), 3)
+            self.assertEqual(baseline_sigs[0].pod_name, "pod_v2_no_news_baseline")
+            conn_60 = connected["horizons"]["60m"]["anchor_price_toman"]
+            base_60 = next(s for s in baseline_sigs if s.horizon == "60m").pred_toman
+            self.assertGreater(conn_60, base_60)
+
 
 if __name__ == "__main__":
     unittest.main()

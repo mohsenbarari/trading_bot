@@ -34,6 +34,7 @@ DEFAULT_POD_SCENARIO_LEDGER_PATH = DEFAULT_POD_ORCHESTRATOR_DIR / "scenario_ledg
 
 POD_TIMELINE_HORIZONS: tuple[str, ...] = ("30m", "60m", "240m")
 POD_PREDICTIVE_NAMES: tuple[str, ...] = (
+    "pod_v2_no_news_baseline",
     "price_anchor_pod",
     "bubble_pod",
     "offer_microstructure_pod",
@@ -41,11 +42,14 @@ POD_PREDICTIVE_NAMES: tuple[str, ...] = (
     "cross_asset_leadlag_pod",
     "herat_pod",
     "structure_global_pod",
+    "structure_global_pure_ta",
+    "xau_cloud_news_pod",
     "global_macro_news_pod",
     "iran_news_pod",
 )
 POD_SERIES_ORDER: tuple[str, ...] = (
     "pod_v2_meta",
+    "pod_v2_no_news_baseline",
     "pod_main_scenario",
     "pod_bubble_path",
     "pod_dollar_path",
@@ -56,6 +60,8 @@ POD_SERIES_ORDER: tuple[str, ...] = (
     "cross_asset_leadlag_pod",
     "herat_pod",
     "structure_global_pod",
+    "structure_global_pure_ta",
+    "xau_cloud_news_pod",
     "global_macro_news_pod",
     "iran_news_pod",
 )
@@ -1719,7 +1725,7 @@ def load_pod_timeline_block(
             if not math.isfinite(p_bps):
                 continue
             if (
-                pod_name == "price_anchor_pod"
+                pod_name in ("price_anchor_pod", "pod_v2_no_news_baseline")
                 and math.isfinite(p_tom)
                 and 0.9 * origin_f <= p_tom <= 1.1 * origin_f
             ):

@@ -72,7 +72,7 @@ POD_TITLES_FA: dict[str, str] = {
     "herat_pod": "پاد دلار هرات",
     "structure_global_pod": "پاد ساختار و بازار جهانی",
     "price_anchor_pod": "پاد لنگر قیمت آبشده",
-    "xau_cloud_news_pod": "پاد اخبار و اونس کلاد — رزرو فاز ۴",
+    "xau_cloud_news_pod": "استراتژیست اونس کلاد (Gemini 4 Neon)",
     "global_macro_news_pod": "پاد اخبار جهانی و اونس (فاز ۴)",
     "iran_news_pod": "پاد اخبار و بازار طلای ایران (فاز ۴)",
 }
@@ -577,6 +577,12 @@ def _pod_evidence_bullets(
             "هم‌سویی چندتایم‌فریمی: "
             f"{_fa_number(evidence.get('mtf_trend_confluence'), digits=2)}"
         )
+        news_align = _clean_text(evidence.get("news_alignment"))
+        if news_align and news_align != "NONE":
+            align_fa = "هم‌سو" if news_align == "ALIGNED" else "متعارض"
+            bullets.append(
+                f"اتصال خبر ایران: {align_fa} · تعدیل: {_fa_signed(evidence.get('news_nudge_bps'), digits=2, unit='bps')}"
+            )
     elif pod_name == "structure_global_pod":
         regime_fa = _clean_text(evidence.get("xauusd_regime_fa"))
         bullets.append(
@@ -635,6 +641,13 @@ def _pod_evidence_bullets(
                 "فاصله از VWAP سانس: "
                 f"{_fa_signed(level_map.get('dist_session_vwap_bps'), digits=1, unit='bps')}"
             )
+        news_align = _clean_text(evidence.get("news_alignment"))
+        if _opt_float(evidence.get("cloud_nudge_bps")) not in (None, 0.0) or (news_align and news_align != "NONE"):
+            align_fa = "هم‌سو" if news_align == "ALIGNED" else ("متعارض" if news_align == "CONFLICTED" else "خنثی")
+            bullets.append(
+                f"تکنیکال خالص: {_fa_signed(evidence.get('pure_ta_pred_bps'), digits=2, unit='bps')} · "
+                f"تعديل کلاد: {_fa_signed(evidence.get('cloud_nudge_bps'), digits=2, unit='bps')} ({align_fa})"
+            )
     elif pod_name == "price_anchor_pod":
         bullets.append(
             "لنگر قیمت آبشده: "
@@ -673,10 +686,35 @@ def _pod_evidence_bullets(
                 f"{_fa_signed(ta_rule, digits=2, unit='bps')}"
             )
     elif pod_name == "xau_cloud_news_pod":
-        note = _clean_text(evidence.get("note_fa"))
-        bullets.append(
-            note or "رزرو فاز ۴: اخبار لحظه‌ای جهانی و تحلیل کلاد اونس"
-        )
+        if evidence.get("model_id") or evidence.get("reasoning_fa"):
+            mode_fa = (
+                "توکن طلای ۲۴/۷ (تعطیلات)"
+                if evidence.get("anchor_mode") == "TOKENIZED_WEEKEND"
+                else "اسپات اونس + کلان"
+            )
+            bullets.append(f"حالت پایش: {mode_fa}")
+            if _opt_float(evidence.get("spot_xau_usd")) is not None:
+                bullets.append(
+                    f"اونس: ${_fa_number(evidence.get('spot_xau_usd'), digits=2)} | توکن طلا: ${_fa_number(evidence.get('tokenized_gold_usd'), digits=2)}"
+                )
+            bullets.append(
+                f"احتمالات: صعود {_fa_pct(evidence.get('prob_up'), digits=0)} · رنج {_fa_pct(evidence.get('prob_range'), digits=0)} · نزول {_fa_pct(evidence.get('prob_down'), digits=0)}"
+            )
+            if _opt_float(evidence.get("key_support_usd")) is not None:
+                bullets.append(
+                    f"حمایت/مقاومت/ابطال: ${_fa_number(evidence.get('key_support_usd'), digits=1)} / ${_fa_number(evidence.get('key_resistance_usd'), digits=1)} / ${_fa_number(evidence.get('invalidation_usd'), digits=1)}"
+                )
+            verdict = _clean_text(evidence.get("priced_in_verdict"))
+            if verdict:
+                bullets.append(f"وضعیت پیش‌خور شدن: {verdict}")
+            reason = _clean_text(evidence.get("reasoning_fa"))
+            if reason:
+                bullets.append(reason[:145])
+        else:
+            note = _clean_text(evidence.get("note_fa"))
+            bullets.append(
+                note or "رزرو فاز ۴: اخبار لحظه‌ای جهانی و تحلیل کلاد اونس"
+            )
     elif pod_name in ("global_macro_news_pod", "iran_news_pod"):
         shock = _opt_float(evidence.get("shock_band_multiplier"))
         bullets.append(
@@ -769,6 +807,8 @@ def _build_pods(
     for name in sorted(set(health_index) | set(signal_index) | set(status_map)):
         if name in names:
             continue
+        if name in ("pod_v2_no_news_baseline", "structure_global_pure_ta"):
+            continue
         if v2_mode and name in LEGACY_POD_NAMES:
             continue
         names.append(name)
@@ -814,7 +854,12 @@ def _build_pods(
             status = _clean_text(active.get("status")).upper()
         if not status:
             status = "RESERVED" if name == "xau_cloud_news_pod" else "UNKNOWN"
-        reserved = status == "RESERVED" or name == "xau_cloud_news_pod"
+        reserved = status == "RESERVED"
+        group_fa = (
+            GROUP_NEWS_FA
+            if (name == "xau_cloud_news_pod" and not reserved)
+            else POD_GROUP_FA.get(name, "")
+        )
         last_tick_epoch = _safe_int(health.get("last_tick_epoch"), 0) or None
 
         pods.append(
@@ -826,7 +871,7 @@ def _build_pods(
                 "label_fa": _clean_text(health.get("label_fa"))
                 or POD_TITLES_FA.get(name, name),
                 "role_fa": _clean_text(health.get("role_fa")),
-                "group_fa": POD_GROUP_FA.get(name, ""),
+                "group_fa": group_fa,
                 "status": status,
                 "status_fa": STATUS_LABELS_FA.get(status, STATUS_LABELS_FA["UNKNOWN"]),
                 "optional": bool(health.get("optional")),

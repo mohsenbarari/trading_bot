@@ -366,7 +366,7 @@ POD_SCENARIOS_JS = r"""
     herat_pod: "پاد دلار هرات",
     structure_global_pod: "پاد ساختار و بازار جهانی",
     price_anchor_pod: "پاد لنگر قیمت آبشده",
-    xau_cloud_news_pod: "پاد اخبار و اونس کلاد (رزرو)",
+    xau_cloud_news_pod: "استراتژیست اونس (Gemini 4 Neon)",
     global_macro_news_pod: "پاد اخبار جهانی و اونس (فاز ۴)",
     iran_news_pod: "پاد اخبار و بازار طلای ایران (فاز ۴)"
   };
@@ -1097,6 +1097,37 @@ POD_SCENARIOS_JS = r"""
       html += "</div>";
     }
     html += "</div>";
+
+    var xauStrat = news.xau_strategist || {};
+    var xSnap = xauStrat.snapshot || {};
+    var xDrv = xauStrat.macro_drivers || {};
+    if (xauStrat && xauStrat.available === true) {
+      var modeFa = xSnap.anchor_mode === "TOKENIZED_WEEKEND" ? "توکن طلای ۲۴/۷ (PAXG/XAUT)" : "اسپات اونس + داده‌های کلان";
+      html += '<div class="pod-metric" id="pod-xau-neon-panel" style="padding:12px 14px;margin-bottom:12px;border-color:rgba(234,179,8,0.45)">';
+      html += '<div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;margin-bottom:6px">';
+      html += '<span style="font-weight:700;color:#fde047">🥇 استراتژیست کلان و تکنیکال اونس (Gemini 4 Neon) · ' + esc(modeFa) + "</span>";
+      html += '<span class="pod-panel-sub" style="margin:0">'
+        + "مصرف امروز Neon: " + faNumber(xauStrat.calls_today || 0, 0) + "/" + faNumber(xauStrat.daily_cap || 36, 0)
+        + " · آخرین تحلیل: " + esc(xauStrat.last_run_utc || MISSING) + "</span></div>";
+      html += '<div class="pod-panel-sub" style="margin-bottom:6px">'
+        + "اونس: $" + faNumber(xSnap.spot_xau_usd, 2)
+        + " | PAXG/XAUT: $" + faNumber(xSnap.tokenized_gold_usd, 2)
+        + " (گپ " + faSigned(xSnap.weekend_gap_bps, 1, "bps") + ")"
+        + " | DXY: " + faNumber(xDrv.dxy, 2)
+        + " | US10Y: " + faNumber(xDrv.us10y, 2) + "٪"
+        + " | VIX: " + faNumber(xDrv.vix, 1)
+        + " | COT Net: " + faSigned(xDrv.cot_mm_net_pct_oi, 1, "٪OI")
+        + "</div>";
+      html += '<div style="font-weight:600;margin-bottom:4px">' + esc(xSnap.headline_fa || MISSING) + "</div>";
+      html += '<div style="font-size:12px;margin-bottom:6px">' + esc(xSnap.reasoning_fa || MISSING) + "</div>";
+      html += '<div class="pod-panel-sub" style="margin:0">'
+        + "احتمالات اونس: صعود " + faPct(xSnap.prob_up || 0, 0) + " · رنج " + faPct(xSnap.prob_range || 0, 0) + " · نزول " + faPct(xSnap.prob_down || 0, 0)
+        + " | وضعیت: " + esc(xSnap.priced_in_verdict || MISSING)
+        + " | حمایت: $" + faNumber(xSnap.key_support_usd, 1)
+        + " / مقاومت: $" + faNumber(xSnap.key_resistance_usd, 1)
+        + " / ابطال: $" + faNumber(xSnap.invalidation_usd, 1)
+        + "</div></div>";
+    }
 
     var scorecard = news.scorecard || [];
     if (scorecard.length) {
