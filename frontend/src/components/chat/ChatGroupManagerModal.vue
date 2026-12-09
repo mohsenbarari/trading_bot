@@ -1176,7 +1176,7 @@ watch(() => [props.show, props.groupId] as const, ([show]) => {
   position: fixed;
   inset: 0;
   z-index: 2200;
-  background: var(--messenger-overlay-medium, rgba(0, 0, 0, 0.34));
+  background: var(--messenger-overlay-medium);
   backdrop-filter: blur(8px);
   display: flex;
   align-items: stretch;
@@ -1185,13 +1185,13 @@ watch(() => [props.show, props.groupId] as const, ([show]) => {
 
 .group-manager-shell {
   width: min(100vw, 560px);
-  height: 100vh;
+  height: 100dvh;
   min-height: 0;
-  background: var(--messenger-manager-shell-bg, linear-gradient(180deg, #f7fafc 0%, #edf3f8 100%));
+  background: var(--messenger-manager-shell-bg);
   display: flex;
   flex-direction: column;
   direction: rtl;
-  box-shadow: var(--messenger-shadow-panel, 0 18px 50px rgba(15, 23, 42, 0.12));
+  box-shadow: var(--messenger-shadow-panel);
 }
 
 .manager-header,
@@ -1200,13 +1200,18 @@ watch(() => [props.show, props.groupId] as const, ([show]) => {
   align-items: center;
   gap: 12px;
   padding: 14px 16px;
-  background: var(--messenger-panel-glass-bg, rgba(255, 255, 255, 0.92));
+  background: var(--messenger-panel-glass-bg);
   backdrop-filter: blur(16px);
-  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+  border-bottom: 1px solid color-mix(in srgb, var(--md-sys-color-outline) 14%, transparent);
+}
+
+.manager-header {
+  padding-top: calc(14px + env(safe-area-inset-top, 0px));
 }
 
 .manager-footer {
-  border-top: 1px solid rgba(148, 163, 184, 0.14);
+  padding-bottom: calc(14px + env(safe-area-inset-bottom, 0px));
+  border-top: 1px solid color-mix(in srgb, var(--md-sys-color-outline) 14%, transparent);
   border-bottom: 0;
   align-items: stretch;
   justify-content: stretch;
@@ -1223,8 +1228,8 @@ watch(() => [props.show, props.groupId] as const, ([show]) => {
   height: var(--messenger-touch-target, 48px);
   border: 0;
   border-radius: var(--messenger-radius-control, 8px);
-  background: rgba(226, 232, 240, 0.72);
-  color: #334155;
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface-variant);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1245,11 +1250,11 @@ watch(() => [props.show, props.groupId] as const, ([show]) => {
   margin: 0;
   font-size: 1rem;
   font-weight: 900;
-  color: #0f172a;
+  color: var(--md-sys-color-on-surface);
 }
 
 .header-copy span {
-  color: #64748b;
+  color: var(--md-sys-color-on-surface-variant);
   font-size: 0.78rem;
 }
 
@@ -1279,27 +1284,27 @@ watch(() => [props.show, props.groupId] as const, ([show]) => {
 }
 
 .flash-box.error {
-  background: rgba(254, 242, 242, 0.95);
-  color: #b91c1c;
-  border: 1px solid rgba(248, 113, 113, 0.18);
+  background: var(--md-sys-color-error-container);
+  color: var(--md-sys-color-on-error-container);
+  border: 1px solid color-mix(in srgb, var(--md-sys-color-error) 34%, transparent);
 }
 
 .flash-box.success {
-  background: rgba(236, 253, 245, 0.94);
-  color: #047857;
-  border: 1px solid rgba(52, 211, 153, 0.18);
+  background: var(--md-ext-color-success-container);
+  color: var(--md-ext-color-on-success-container);
+  border: 1px solid color-mix(in srgb, var(--md-ext-color-success) 34%, transparent);
 }
 
 .state-box {
   justify-content: center;
   min-height: 58px;
-  background: rgba(255, 255, 255, 0.84);
-  border: 1px solid rgba(148, 163, 184, 0.12);
-  color: #475569;
+  background: var(--md-sys-color-surface-container-low);
+  border: 1px solid color-mix(in srgb, var(--md-sys-color-outline) 12%, transparent);
+  color: var(--md-sys-color-on-surface-variant);
 }
 
 .state-box.muted {
-  color: #64748b;
+  color: var(--md-sys-color-on-surface-variant);
 }
 
 .search-shell {
@@ -1316,13 +1321,13 @@ watch(() => [props.show, props.groupId] as const, ([show]) => {
 .editor-input,
 .editor-textarea {
   width: 100%;
-  border: 1.5px solid var(--ds-control-border, rgba(60, 60, 67, 0.18));
-  border-radius: var(--ds-control-radius, 12px);
-  background: var(--ds-control-bg, #f2f2f7);
+  border: 1.5px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--messenger-radius-control);
+  background: var(--md-sys-color-surface-container-high);
   box-shadow: none;
-  color: var(--messenger-text-strong, #1c1c1e);
+  color: var(--messenger-text-strong);
   font: inherit;
-  font-size: 1rem;
+  font-size: 16px;
   outline: none;
   appearance: none;
   -webkit-appearance: none;
@@ -1331,8 +1336,8 @@ watch(() => [props.show, props.groupId] as const, ([show]) => {
 
 .search-input,
 .editor-input {
-  min-height: var(--ds-control-min-height, 48px);
-  padding: 0 var(--ds-control-padding-inline, 0.875rem);
+  min-height: var(--messenger-touch-target, 48px);
+  padding: 0 14px;
 }
 
 .editor-textarea {
@@ -1345,29 +1350,29 @@ watch(() => [props.show, props.groupId] as const, ([show]) => {
 .search-input:focus,
 .editor-input:focus,
 .editor-textarea:focus {
-  border-color: var(--ds-primary-500, #f59e0b);
-  box-shadow: var(--ds-focus-ring, 0 0 0 4px rgba(245, 158, 11, 0.18));
+  border-color: var(--md-sys-color-primary);
+  box-shadow: 0 0 0 4px var(--messenger-focus-ring);
 }
 
 .selection-banner {
   justify-content: space-between;
-  background: var(--ds-primary-50, #fffbeb);
-  border: 1px solid var(--ds-primary-200, #fde68a);
-  color: #0f172a;
+  background: var(--md-sys-color-primary-container);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  color: var(--md-sys-color-on-primary-container);
   font-weight: 800;
 }
 
 .manager-role-strip {
   justify-content: space-between;
-  background: rgba(255, 255, 255, 0.9);
-  border: 1px solid rgba(148, 163, 184, 0.14);
-  color: #64748b;
+  background: var(--md-sys-color-surface-container-low);
+  border: 1px solid color-mix(in srgb, var(--md-sys-color-outline) 14%, transparent);
+  color: var(--md-sys-color-on-surface-variant);
   font-size: 0.82rem;
   font-weight: 800;
 }
 
 .manager-role-strip strong {
-  color: #0f172a;
+  color: var(--md-sys-color-on-surface);
   font-size: 0.86rem;
 }
 
@@ -1376,7 +1381,7 @@ watch(() => [props.show, props.groupId] as const, ([show]) => {
 .secondary-btn,
 .ghost-action {
   border: 0;
-  border-radius: var(--ds-control-radius, 12px);
+  border-radius: var(--messenger-radius-control);
   font: inherit;
   font-weight: 800;
   cursor: pointer;
@@ -1387,10 +1392,10 @@ watch(() => [props.show, props.groupId] as const, ([show]) => {
 }
 
 .primary-chip {
-  min-height: var(--ds-native-row-min-height, 48px);
+  min-height: var(--messenger-touch-target, 48px);
   padding: 0 16px;
-  background: var(--ds-primary-500, #f59e0b);
-  color: #111827;
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
 }
 
 .primary-btn,
@@ -1400,14 +1405,14 @@ watch(() => [props.show, props.groupId] as const, ([show]) => {
 }
 
 .primary-btn {
-  background: var(--ds-primary-500, #f59e0b);
-  color: #111827;
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
   box-shadow: none;
 }
 
 .secondary-btn {
-  background: rgba(226, 232, 240, 0.86);
-  color: #0f172a;
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface);
 }
 
 .primary-chip:disabled,
@@ -1423,8 +1428,8 @@ watch(() => [props.show, props.groupId] as const, ([show]) => {
 .editor-card,
 .section-shell {
   border-radius: var(--messenger-radius-sheet, 28px);
-  background: rgba(255, 255, 255, 0.88);
-  border: 1px solid rgba(148, 163, 184, 0.14);
+  background: var(--md-sys-color-surface-container-low);
+  border: 1px solid color-mix(in srgb, var(--md-sys-color-outline) 14%, transparent);
   box-shadow: none;
 }
 
@@ -1438,13 +1443,13 @@ watch(() => [props.show, props.groupId] as const, ([show]) => {
 }
 
 .hero-card.preview {
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.92), rgba(236, 245, 255, 0.94));
+  background: color-mix(in srgb, var(--md-sys-color-surface-container-low) 88%, var(--md-sys-color-primary-container) 12%);
 }
 
 .hero-avatar,
 .row-avatar {
-  background: var(--ds-primary-100, #fef3c7);
-  color: var(--ds-primary-700, #b45309);
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1474,8 +1479,8 @@ watch(() => [props.show, props.groupId] as const, ([show]) => {
   min-height: 20px;
   padding: 0 8px;
   border-radius: 999px;
-  background: rgba(15, 23, 42, 0.82);
-  color: #fff;
+  background: var(--messenger-overlay-strong);
+  color: var(--messenger-overlay-text);
   font-size: 0.64rem;
   font-weight: 900;
   display: inline-flex;
@@ -1508,8 +1513,8 @@ watch(() => [props.show, props.groupId] as const, ([show]) => {
   display: flex;
   align-items: center;
   justify-content: center;
-  background: rgba(15, 23, 42, 0.34);
-  color: #fff;
+  background: var(--messenger-overlay-soft);
+  color: var(--messenger-overlay-text);
 }
 
 .avatar-tool-row {
@@ -1545,12 +1550,12 @@ watch(() => [props.show, props.groupId] as const, ([show]) => {
 .hero-title {
   font-size: 1.18rem;
   font-weight: 900;
-  color: #0f172a;
+  color: var(--md-sys-color-on-surface);
 }
 
 .hero-meta,
 .hero-description {
-  color: #64748b;
+  color: var(--md-sys-color-on-surface-variant);
 }
 
 .hero-description {
@@ -1573,8 +1578,8 @@ watch(() => [props.show, props.groupId] as const, ([show]) => {
   width: 100%;
   border: 0;
   border-radius: 0;
-  background: var(--messenger-surface-panel, #ffffff);
-  border-bottom: 1px solid var(--messenger-border-subtle, rgba(60, 60, 67, 0.18));
+  background: var(--messenger-surface-panel);
+  border-bottom: 1px solid var(--messenger-border-subtle);
   padding: 12px 16px;
   display: flex;
   align-items: center;
@@ -1591,7 +1596,7 @@ watch(() => [props.show, props.groupId] as const, ([show]) => {
 
 .telegram-row.selectable.selected {
   border-color: transparent;
-  background: var(--ds-primary-50, #fffbeb);
+  background: var(--md-sys-color-primary-container);
 }
 
 .row-copy {
@@ -1605,7 +1610,7 @@ watch(() => [props.show, props.groupId] as const, ([show]) => {
 .row-title {
   font-size: 0.96rem;
   font-weight: 900;
-  color: #0f172a;
+  color: var(--md-sys-color-on-surface);
 }
 
 .row-title.with-badges {
@@ -1617,7 +1622,7 @@ watch(() => [props.show, props.groupId] as const, ([show]) => {
 
 .row-subtitle {
   font-size: 0.8rem;
-  color: #64748b;
+  color: var(--md-sys-color-on-surface-variant);
   line-height: 1.7;
   white-space: nowrap;
   overflow: hidden;
@@ -1628,8 +1633,8 @@ watch(() => [props.show, props.groupId] as const, ([show]) => {
   width: 24px;
   height: 24px;
   border-radius: 50%;
-  border: 2px solid #cbd5e1;
-  color: #fff;
+  border: 2px solid var(--md-sys-color-outline);
+  color: var(--md-sys-color-on-primary);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1637,8 +1642,8 @@ watch(() => [props.show, props.groupId] as const, ([show]) => {
 }
 
 .row-check.active {
-  border-color: var(--ds-primary-500, #f59e0b);
-  background: var(--ds-primary-500, #f59e0b);
+  border-color: var(--md-sys-color-primary);
+  background: var(--md-sys-color-primary);
 }
 
 .row-icon {
@@ -1652,38 +1657,38 @@ watch(() => [props.show, props.groupId] as const, ([show]) => {
 }
 
 .row-icon.soft {
-  background: rgba(226, 232, 240, 0.82);
-  color: #334155;
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface-variant);
 }
 
 .row-icon.amber {
-  background: rgba(245, 158, 11, 0.14);
-  color: #b45309;
+  background: color-mix(in srgb, var(--md-sys-color-primary) 14%, transparent);
+  color: var(--md-sys-color-primary);
 }
 
 .row-icon.blue {
-  background: rgba(245, 158, 11, 0.14);
-  color: var(--ds-primary-700, #b45309);
+  background: color-mix(in srgb, var(--md-sys-color-primary) 14%, transparent);
+  color: var(--md-sys-color-primary);
 }
 
 .row-icon.muted {
-  background: rgba(148, 163, 184, 0.14);
-  color: #475569;
+  background: color-mix(in srgb, var(--md-sys-color-outline) 14%, transparent);
+  color: var(--md-sys-color-on-surface-variant);
 }
 
 .row-icon.danger {
-  background: rgba(239, 68, 68, 0.12);
-  color: #b91c1c;
+  background: color-mix(in srgb, var(--md-sys-color-error) 12%, transparent);
+  color: var(--md-sys-color-error);
 }
 
 .row-meta {
-  color: #64748b;
+  color: var(--md-sys-color-on-surface-variant);
   font-size: 0.82rem;
   font-weight: 800;
 }
 
 .row-chevron {
-  color: #94a3b8;
+  color: var(--md-sys-color-outline);
   flex-shrink: 0;
 }
 
@@ -1701,19 +1706,19 @@ watch(() => [props.show, props.groupId] as const, ([show]) => {
 }
 
 .manager-action-group.danger-zone {
-  border-color: rgba(239, 68, 68, 0.14);
+  border-color: color-mix(in srgb, var(--md-sys-color-error) 14%, transparent);
 }
 
 .field-label,
 .section-heading {
   font-size: 0.84rem;
   font-weight: 800;
-  color: #475569;
+  color: var(--md-sys-color-on-surface-variant);
 }
 
 .info-strip {
-  background: rgba(241, 245, 249, 0.92);
-  color: #475569;
+  background: var(--md-sys-color-surface-container);
+  color: var(--md-sys-color-on-surface-variant);
   font-size: 0.82rem;
   line-height: 1.8;
 }
@@ -1730,18 +1735,18 @@ watch(() => [props.show, props.groupId] as const, ([show]) => {
 }
 
 .badge.admin {
-  background: rgba(245, 158, 11, 0.14);
-  color: #b45309;
+  background: color-mix(in srgb, var(--md-sys-color-primary) 14%, transparent);
+  color: var(--md-sys-color-primary);
 }
 
 .badge.member {
-  background: rgba(148, 163, 184, 0.16);
-  color: #475569;
+  background: color-mix(in srgb, var(--md-sys-color-outline) 16%, transparent);
+  color: var(--md-sys-color-on-surface-variant);
 }
 
 .badge.creator {
-  background: rgba(34, 197, 94, 0.12);
-  color: #15803d;
+  background: color-mix(in srgb, var(--md-ext-color-success) 12%, transparent);
+  color: var(--md-ext-color-success);
 }
 
 .row-actions {
@@ -1753,25 +1758,25 @@ watch(() => [props.show, props.groupId] as const, ([show]) => {
 }
 
 .ghost-action {
-  min-height: var(--ds-native-row-min-height, 48px);
+  min-height: var(--messenger-touch-target, 48px);
   padding: 0 12px;
-  background: rgba(241, 245, 249, 0.96);
-  color: #334155;
+  background: var(--md-sys-color-surface-container);
+  color: var(--md-sys-color-on-surface-variant);
 }
 
 .ghost-action.primary {
-  background: var(--ds-primary-50, #fffbeb);
-  color: var(--ds-primary-700, #b45309);
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
 }
 
 .ghost-action.danger,
 .telegram-row.nav.danger .row-title,
 .telegram-row.nav.danger .row-subtitle {
-  color: #b91c1c;
+  color: var(--md-sys-color-error);
 }
 
 .guard-text {
-  color: #94a3b8;
+  color: var(--md-sys-color-outline);
   font-size: 0.74rem;
   font-weight: 700;
   line-height: 1.6;
@@ -1805,7 +1810,7 @@ watch(() => [props.show, props.groupId] as const, ([show]) => {
   }
 
   .group-manager-shell {
-    height: min(94vh, 920px);
+    height: min(94dvh, 920px);
     border-radius: var(--messenger-radius-sheet, 28px);
     overflow: hidden;
   }
@@ -1817,6 +1822,27 @@ watch(() => [props.show, props.groupId] as const, ([show]) => {
   .group-manager-fade-leave-active {
     animation: none;
     transition: none;
+  }
+
+  .group-manager-overlay,
+  .group-manager-shell,
+  .header-icon-btn,
+  .primary-chip,
+  .primary-btn,
+  .secondary-btn,
+  .ghost-action,
+  .telegram-row,
+  .row-check {
+    transition-duration: var(--messenger-motion-reduced, 1ms);
+    transition-delay: 0ms;
+  }
+
+  .header-icon-btn:active,
+  .primary-chip:active,
+  .primary-btn:active,
+  .secondary-btn:active,
+  .ghost-action:active {
+    transform: none;
   }
 }
 

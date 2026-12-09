@@ -185,7 +185,7 @@ function handleUserClick(user: SearchUser) {
         </div>
         
         <div v-else-if="users.length === 0" class="empty-state">
-          <svg viewBox="0 0 24 24" width="48" height="48" fill="none" stroke="#ccc" stroke-width="1.5">
+          <svg viewBox="0 0 24 24" width="48" height="48" fill="none" stroke="currentColor" stroke-width="1.5">
             <circle cx="11" cy="11" r="8"></circle>
             <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
           </svg>
@@ -223,11 +223,12 @@ function handleUserClick(user: SearchUser) {
   left: 0;
   right: 0;
   bottom: 0;
-  background: var(--messenger-surface-page, #f2f2f7);
+  background: var(--messenger-surface-page);
   z-index: 1000;
   display: flex;
   flex-direction: column;
   min-height: 0;
+  max-height: 100dvh;
   animation: slideUp 0.3s ease-out;
 }
 
@@ -246,39 +247,39 @@ function handleUserClick(user: SearchUser) {
 .new-chat-header {
   display: flex;
   align-items: center;
-  height: var(--messenger-header-height, 56px);
-  padding: 0 8px;
-  background: rgba(242, 242, 247, 0.92);
+  height: calc(var(--messenger-header-height, 56px) + env(safe-area-inset-top, 0px));
+  padding: env(safe-area-inset-top, 0px) 8px 0;
+  background: var(--messenger-panel-glass-bg);
   box-shadow: none;
-  border-bottom: 1px solid var(--messenger-border-subtle, rgba(60, 60, 67, 0.18));
+  border-bottom: 1px solid var(--messenger-border-subtle);
   flex-shrink: 0;
 }
 
 .icon-btn {
   background: transparent;
   border: none;
-  width: var(--ds-native-row-min-height, 48px);
-  height: var(--ds-native-row-min-height, 48px);
+  width: var(--messenger-touch-target, 48px);
+  height: var(--messenger-touch-target, 48px);
   border-radius: 50%;
   display: flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  color: #707579;
+  color: var(--messenger-text-secondary);
 }
 
-.icon-btn:hover { background: rgba(0,0,0,0.05); }
+.icon-btn:hover { background: var(--messenger-action-hover-bg); }
 
 .header-title {
   margin: 0 0 0 16px;
   font-size: 18px;
   font-weight: 500;
-  color: #000;
+  color: var(--messenger-text-strong);
 }
 
 .search-area {
   padding: 12px 16px;
-  background: var(--messenger-surface-page, #f2f2f7);
+  background: var(--messenger-surface-page);
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
@@ -290,11 +291,11 @@ function handleUserClick(user: SearchUser) {
   align-items: center;
   gap: 12px;
   width: 100%;
-  height: var(--ds-native-row-min-height, 48px);
+  height: var(--messenger-touch-target, 48px);
   border: 0;
   border-radius: 12px;
-  background: var(--ds-primary-50, #fffbeb);
-  color: var(--ds-primary-700, #b45309);
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
   font: inherit;
   font-weight: 700;
   cursor: pointer;
@@ -303,7 +304,7 @@ function handleUserClick(user: SearchUser) {
 }
 
 .new-group-action:hover {
-  background: var(--ds-primary-100, #fef3c7);
+  background: color-mix(in srgb, var(--md-sys-color-primary-container) 80%, var(--md-sys-color-primary) 20%);
 }
 
 .new-chat-user-subtitle {
@@ -313,7 +314,7 @@ function handleUserClick(user: SearchUser) {
 }
 
 .new-chat-user-context {
-  color: var(--ds-primary-700, #b45309);
+  color: var(--md-sys-color-primary);
   font-size: 0.72rem;
   font-weight: 700;
 }
@@ -322,8 +323,8 @@ function handleUserClick(user: SearchUser) {
   width: 30px;
   height: 30px;
   border-radius: 50%;
-  background: var(--ds-primary-500, #f59e0b);
-  color: white;
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -331,12 +332,13 @@ function handleUserClick(user: SearchUser) {
 
 .new-chat-search-input {
   width: 100%;
-  min-height: var(--ds-control-min-height, 48px);
-  height: var(--ds-control-min-height, 48px);
-  background: var(--ds-control-bg, #f2f2f7);
+  min-height: var(--messenger-touch-target, 48px);
+  height: var(--messenger-touch-target, 48px);
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--messenger-text-strong);
   border: none;
   border-radius: 12px;
-  padding: 0 var(--ds-control-padding-inline, 0.875rem);
+  padding: 0 14px;
   font-size: 16px;
   font-family: inherit;
   outline: none;
@@ -346,7 +348,20 @@ function handleUserClick(user: SearchUser) {
 }
 
 .new-chat-search-input:focus {
-  background: #e5e6ea;
+  background: var(--md-sys-color-surface-container-highest);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .new-chat-modal-overlay {
+    animation: none;
+  }
+
+  .new-chat-search-input,
+  .new-group-action,
+  .icon-btn {
+    transition-duration: var(--messenger-motion-reduced, 1ms);
+    transition-delay: 0ms;
+  }
 }
 
 .users-list {
@@ -356,7 +371,8 @@ function handleUserClick(user: SearchUser) {
   touch-action: pan-y;
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
-  background: var(--messenger-surface-panel, #ffffff);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  background: var(--messenger-surface-panel);
 }
 
 .empty-state {
@@ -366,7 +382,7 @@ function handleUserClick(user: SearchUser) {
   justify-content: center;
   height: 100%;
   padding-bottom: 20%;
-  color: #999;
+  color: var(--messenger-text-muted);
 }
 
 .empty-state p {

@@ -725,11 +725,17 @@ export const NATIVE_M3_MESSENGER_TOKENS_PATH = 'frontend/src/styles/messenger-de
 export const NATIVE_M3_MESSENGER_LOCATION_PATH =
   'frontend/src/components/chat/ChatLocationModal.vue'
 
+// Stage 9C extended the same reviewed disposition to the Messenger modals,
+// media pickers and lightbox (`AttachmentMenu`, `ChatLightbox`,
+// `ChatForwardModal`, `ChatGroupManagerModal`, `ChatNewConversationModal`,
+// `GalleryPreviewModal`, `ImageEditorModal`, `AdminBroadcastModal`). Only the
+// combined byte count / hash move; the path set, `count: 85` and every
+// historical constant above stay untouched and immutable.
 export const NATIVE_M3_MESSENGER_EVIDENCE = Object.freeze({
   count: 85,
-  contentBytes: 1339938,
+  contentBytes: 1354801,
   pathSetSha256: 'f6af1f961e45d785ba9c752ee670643571086c6a946843807fe6f581d11aea58',
-  sha256: 'ccafa8693087db6b7726802eaa3fc67610e68e21a0254927983aab8c8aa038eb',
+  sha256: 'b6e5d0f768794e48c9bca80838c4eb8fb01a7e005f7c62397369ea4c83f87fbe',
 })
 
 const RUNTIME_SOURCE_EXTENSION = /\.(?:css|[cm]?[jt]sx?|vue)$/

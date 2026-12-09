@@ -803,11 +803,12 @@ const { titleId } = useOverlayA11y({
 .image-editor-overlay {
   position: fixed;
   inset: 0;
-  background: #000;
+  height: 100dvh;
+  background: var(--messenger-message-media-bg);
   z-index: 9999;
   display: flex;
   flex-direction: column;
-  color: #fff;
+  color: var(--messenger-overlay-text);
   direction: rtl;
 }
 
@@ -825,9 +826,9 @@ const { titleId } = useOverlayA11y({
 .top-btn {
   background: transparent;
   border: none;
-  color: #fff;
-  width: var(--ds-native-row-min-height, 48px);
-  height: var(--ds-native-row-min-height, 48px);
+  color: var(--messenger-overlay-text);
+  width: var(--messenger-touch-target, 48px);
+  height: var(--messenger-touch-target, 48px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -835,7 +836,7 @@ const { titleId } = useOverlayA11y({
   cursor: pointer;
 }
 .top-btn:disabled { opacity: 0.35; cursor: default; }
-.top-btn:active:not(:disabled) { background: rgba(255, 255, 255, 0.08); }
+.top-btn:active:not(:disabled) { background: color-mix(in srgb, var(--messenger-overlay-text) 8%, transparent); }
 
 .stage {
   flex: 1;
@@ -879,7 +880,7 @@ const { titleId } = useOverlayA11y({
 .stage :deep(.cropper-point) {
   width: 8px;
   height: 8px;
-  background-color: #f59e0b;
+  background-color: var(--md-sys-color-primary);
   opacity: 1;
 }
 .stage :deep(.cropper-point::before) {
@@ -891,7 +892,7 @@ const { titleId } = useOverlayA11y({
 }
 .stage :deep(.cropper-line) {
   /* Edge lines also need a generous touch zone. */
-  background-color: #f59e0b;
+  background-color: var(--md-sys-color-primary);
   opacity: 0.5;
 }
 .stage :deep(.cropper-line.line-n),
@@ -915,7 +916,7 @@ const { titleId } = useOverlayA11y({
   display: flex;
   align-items: center;
   justify-content: center;
-  color: rgba(255, 255, 255, 0.85);
+  color: color-mix(in srgb, var(--messenger-overlay-text) 85%, transparent);
   font-size: 14px;
   text-align: center;
   padding: 24px;
@@ -937,8 +938,12 @@ const { titleId } = useOverlayA11y({
 
 .ratio-chip {
   flex-shrink: 0;
-  background: rgba(255, 255, 255, 0.08);
-  color: #fff;
+  min-height: var(--messenger-touch-target, 48px);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: color-mix(in srgb, var(--messenger-overlay-text) 8%, transparent);
+  color: var(--messenger-overlay-text);
   border: 1px solid transparent;
   border-radius: 18px;
   padding: 6px 14px;
@@ -946,21 +951,21 @@ const { titleId } = useOverlayA11y({
   cursor: pointer;
   white-space: nowrap;
 }
-.ratio-chip.active { background: #f59e0b; border-color: #f59e0b; }
+.ratio-chip.active { background: var(--md-sys-color-primary); border-color: var(--md-sys-color-primary); color: var(--md-sys-color-on-primary); }
 
 .color-dot {
   flex-shrink: 0;
   width: 28px;
   height: 28px;
   border-radius: 50%;
-  border: 2px solid rgba(255, 255, 255, 0.25);
+  border: 2px solid color-mix(in srgb, var(--messenger-overlay-text) 25%, transparent);
   cursor: pointer;
   padding: 0;
 }
 .color-dot.active {
-  border-color: #fff;
+  border-color: var(--messenger-overlay-text);
   transform: scale(1.1);
-  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.7);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--md-sys-color-primary) 70%, transparent);
 }
 
 .size-group {
@@ -968,7 +973,7 @@ const { titleId } = useOverlayA11y({
   gap: 6px;
   margin-right: auto;
   padding-right: 8px;
-  border-right: 1px solid rgba(255, 255, 255, 0.12);
+  border-right: 1px solid color-mix(in srgb, var(--messenger-overlay-text) 12%, transparent);
 }
 
 .size-chip {
@@ -976,18 +981,18 @@ const { titleId } = useOverlayA11y({
   width: 32px;
   height: 32px;
   border-radius: 50%;
-  background: rgba(255, 255, 255, 0.08);
+  background: color-mix(in srgb, var(--messenger-overlay-text) 8%, transparent);
   border: 1px solid transparent;
   display: flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  color: #fff;
+  color: var(--messenger-overlay-text);
   font-size: 18px;
   padding: 0;
 }
-.size-chip.active { border-color: #fff; }
-.size-chip.danger { background: rgba(255, 59, 48, 0.18); }
+.size-chip.active { border-color: var(--messenger-overlay-text); }
+.size-chip.danger { background: color-mix(in srgb, var(--md-sys-color-error) 18%, transparent); }
 
 .size-dot {
   display: block;
@@ -1005,7 +1010,9 @@ const { titleId } = useOverlayA11y({
 .tool-btn {
   background: transparent;
   border: none;
-  color: #fff;
+  min-width: var(--messenger-touch-target, 48px);
+  min-height: var(--messenger-touch-target, 48px);
+  color: var(--messenger-overlay-text);
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -1015,7 +1022,7 @@ const { titleId } = useOverlayA11y({
   padding: 6px 10px;
   border-radius: 8px;
 }
-.tool-btn:active { background: rgba(255, 255, 255, 0.08); }
+.tool-btn:active { background: color-mix(in srgb, var(--messenger-overlay-text) 8%, transparent); }
 
 .mode-tabs {
   display: flex;
@@ -1027,7 +1034,8 @@ const { titleId } = useOverlayA11y({
 .mode-tab {
   background: transparent;
   border: none;
-  color: rgba(255, 255, 255, 0.65);
+  min-height: var(--messenger-touch-target, 48px);
+  color: color-mix(in srgb, var(--messenger-overlay-text) 65%, transparent);
   display: flex;
   align-items: center;
   gap: 6px;
@@ -1037,17 +1045,17 @@ const { titleId } = useOverlayA11y({
   font-size: 13px;
 }
 .mode-tab.active {
-  background: rgba(245, 158, 11, 0.18);
-  color: #fff;
+  background: color-mix(in srgb, var(--md-sys-color-primary) 18%, transparent);
+  color: var(--messenger-overlay-text);
 }
 .mode-tab.armed {
-  background: #f59e0b;
-  color: #fff;
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
   animation: tab-pulse 1.4s ease-in-out infinite;
 }
 @keyframes tab-pulse {
-  0%, 100% { box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.55); }
-  50% { box-shadow: 0 0 0 6px rgba(245, 158, 11, 0); }
+  0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--md-sys-color-primary) 55%, transparent); }
+  50% { box-shadow: 0 0 0 6px transparent; }
 }
 .mode-tab.disabled,
 .mode-tab:disabled {
@@ -1060,12 +1068,13 @@ const { titleId } = useOverlayA11y({
   gap: 8px;
   padding: 8px 12px calc(env(safe-area-inset-bottom, 0) + 12px);
   flex-shrink: 0;
-  background: rgba(0, 0, 0, 0.4);
+  background: color-mix(in srgb, var(--messenger-message-media-bg) 40%, transparent);
 }
 
 .action-secondary,
 .action-primary {
   flex: 1;
+  min-height: var(--messenger-touch-target, 48px);
   padding: 12px 16px;
   border-radius: 12px;
   font-size: 14px;
@@ -1074,10 +1083,34 @@ const { titleId } = useOverlayA11y({
   border: none;
 }
 
-.action-secondary { background: rgba(255, 255, 255, 0.12); color: #fff; }
-.action-secondary:active { background: rgba(255, 255, 255, 0.18); }
+.action-secondary { background: color-mix(in srgb, var(--messenger-overlay-text) 12%, transparent); color: var(--messenger-overlay-text); }
+.action-secondary:active { background: color-mix(in srgb, var(--messenger-overlay-text) 18%, transparent); }
 
-.action-primary { background: #f59e0b; color: #fff; }
+.action-primary { background: var(--md-sys-color-primary); color: var(--md-sys-color-on-primary); }
 .action-primary:disabled { opacity: 0.6; cursor: default; }
-.action-primary:active:not(:disabled) { background: #2a7fd4; }
+.action-primary:active:not(:disabled) { background: color-mix(in srgb, var(--md-sys-color-primary) 82%, var(--md-sys-color-on-primary)); }
+
+@media (prefers-reduced-motion: reduce) {
+  .mode-tab.armed {
+    animation: none;
+  }
+
+  .top-btn,
+  .ratio-chip,
+  .color-dot,
+  .size-chip,
+  .tool-btn,
+  .mode-tab,
+  .action-secondary,
+  .action-primary {
+    transition-duration: var(--messenger-motion-reduced, 1ms);
+    transition-delay: 0ms;
+  }
+
+  .color-dot.active,
+  .mode-tab.armed,
+  .action-primary:active:not(:disabled) {
+    transform: none;
+  }
+}
 </style>

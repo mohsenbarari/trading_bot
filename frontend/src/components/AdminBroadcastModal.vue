@@ -105,19 +105,30 @@ async function submitBroadcast() {
   gap: 0;
   margin: 0.85rem 0;
   overflow: hidden;
+  border: 1px solid var(--md-sys-color-outline-variant);
   border-radius: 12px;
-  background: var(--ds-bg-card);
+  background: var(--md-sys-color-surface-container-low);
+  color: var(--md-sys-color-on-surface);
 }
 
 .target-option {
   display: flex;
   align-items: center;
   gap: 0.55rem;
-  min-height: var(--ds-native-row-min-height, 48px);
+  min-height: var(--messenger-touch-target, 48px);
   padding: 0.7rem 0.75rem;
-  border-block-end: 1px solid var(--ds-native-hairline);
-  font-size: var(--ds-font-sm);
+  border-block-end: 1px solid var(--md-sys-color-outline-variant);
+  color: var(--md-sys-color-on-surface);
+  font-size: var(--md-sys-typescale-body-medium-size);
   font-weight: 800;
+  cursor: pointer;
+}
+
+.target-option input[type='checkbox'] {
+  width: 20px;
+  height: 20px;
+  margin: 0;
+  accent-color: var(--md-sys-color-primary);
 }
 
 .target-option:last-child {
@@ -128,18 +139,18 @@ async function submitBroadcast() {
   margin-top: 0.75rem;
   padding: 0.75rem 0.85rem;
   border-radius: 12px;
-  font-size: var(--ds-font-sm);
+  font-size: var(--md-sys-typescale-body-medium-size);
   font-weight: 800;
 }
 
 .form-alert.error {
-  background: var(--ds-danger-50, #fef2f2);
-  color: var(--ds-danger-700, #b91c1c);
+  background: var(--md-sys-color-error-container);
+  color: var(--md-sys-color-on-error-container);
 }
 
 .form-alert.success {
-  background: var(--ds-success-50, #ecfdf5);
-  color: var(--ds-success-700, #047857);
+  background: var(--md-ext-color-success-container);
+  color: var(--md-ext-color-on-success-container);
 }
 
 .broadcast-actions {
