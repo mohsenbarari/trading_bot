@@ -2,7 +2,7 @@
 import { computed, ref } from 'vue'
 import { useOverlayA11y } from '../ui/useOverlayA11y'
 import 'leaflet/dist/leaflet.css'
-import { LMap, LTileLayer } from '@vue-leaflet/vue-leaflet'
+import { LMap, LTileLayer, LMarker, LIcon } from '@vue-leaflet/vue-leaflet'
 
 const emit = defineEmits<{
   (e: 'close'): void
@@ -70,8 +70,8 @@ function openExternalMap() {
         >
           <div class="location-header">
             <h2 :id="titleId" class="location-title" style="flex:1">موقعیت مکانی</h2>
-            
-            <button type="button" class="header-btn" aria-label="باز کردن در برنامهٔ نقشه" title="باز کردن در برنامه‌ی دیگر" @click="openExternalMap" style="margin-left: 8px;">
+
+            <button type="button" class="header-btn" aria-label="باز کردن در برنامهٔ نقشه" title="باز کردن در برنامه‌ی دیگر" @click="openExternalMap">
                <svg viewBox="0 0 24 24" width="20" height="20" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round">
                  <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line>
                </svg>
@@ -90,13 +90,27 @@ function openExternalMap() {
               :options="{ zoomControl: true }"
             >
               <l-tile-layer :url="tileUrl"></l-tile-layer>
+              <!--
+                The pin is a real Leaflet marker so it stays glued to the exact
+                coordinates while the map pans and zooms. A CSS-fixed overlay
+                would drift away from the geographic centre.
+              -->
+              <l-marker :lat-lng="[normalizedLocation.lat, normalizedLocation.lng]">
+                <l-icon :icon-size="[36, 48]" :icon-anchor="[18, 48]" class-name="location-map-pin-icon">
+                  <svg
+                    class="location-map-pin"
+                    viewBox="0 0 36 48"
+                    width="36"
+                    height="48"
+                    fill="var(--md-sys-color-error)"
+                    aria-hidden="true"
+                    focusable="false"
+                  >
+                    <path d="M18 0C8.06 0 0 8.06 0 18c0 13.5 18 30 18 30s18-16.5 18-30C36 8.06 27.94 0 18 0zm0 27a9 9 0 1 1 0-18 9 9 0 0 1 0 18z"/>
+                  </svg>
+                </l-icon>
+              </l-marker>
             </l-map>
-            <!-- Fixed center pin instead of LMarker to avoid Vite icon bug -->
-            <div class="center-pin">
-              <svg viewBox="0 0 24 36" width="36" height="48" fill="#E53935">
-                <path d="M12 0C5.4 0 0 5.4 0 12c0 9 12 24 12 24s12-15 12-24C24 5.4 18.6 0 12 0zm0 18c-3.3 0-6-2.7-6-6s2.7-6 6-6 6 2.7 6 6-2.7 6-6 6z"/>
-              </svg>
-            </div>
           </div>
         </div>
       </div>
@@ -109,12 +123,14 @@ function openExternalMap() {
   position: fixed;
   top: 0;
   left: 0;
-  width: 100vw;
-  height: 100vh;
-  background: rgba(0, 0, 0, 0.7);
+  width: 100%;
+  height: 100dvh;
+  background: var(--messenger-overlay-strong);
   display: flex;
   align-items: center;
   justify-content: center;
+  padding: calc(12px + env(safe-area-inset-top, 0px)) 12px calc(12px + env(safe-area-inset-bottom, 0px));
+  box-sizing: border-box;
   z-index: 10000;
   backdrop-filter: blur(4px);
 }
@@ -122,45 +138,57 @@ function openExternalMap() {
   position: relative;
   width: 90vw;
   max-width: 500px;
-  height: 70vh;
-  max-height: 600px;
-  background: #fff;
+  height: 70dvh;
+  max-height: min(600px, calc(100dvh - 24px));
+  background: var(--md-sys-color-surface-container-low);
+  color: var(--md-sys-color-on-surface);
+  border: 1px solid var(--md-sys-color-outline-variant);
   border-radius: 12px;
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  box-shadow: 0 10px 40px rgba(0,0,0,0.3);
+  box-shadow: var(--md-sys-elevation-level4);
 }
 .location-header {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding: 12px 16px;
-  background: #f8f9fa;
-  border-bottom: 1px solid #e5e7eb;
+  gap: 4px;
+  padding: 8px 12px;
+  background: var(--md-sys-color-surface-container);
+  border-bottom: 1px solid var(--md-sys-color-outline-variant);
 }
 .location-title {
   margin: 0;
   font-weight: 600;
   font-size: 16px;
-  color: #111827;
+  color: var(--md-sys-color-on-surface);
 }
 .header-btn {
   background: none;
   border: none;
-  color: #4b5563;
+  color: var(--md-sys-color-on-surface-variant);
   cursor: pointer;
-  padding: 6px;
-  width: var(--ds-native-row-min-height, 48px);
-  height: var(--ds-native-row-min-height, 48px);
+  padding: 0;
+  width: var(--messenger-touch-target, 48px);
+  height: var(--messenger-touch-target, 48px);
+  min-width: var(--messenger-touch-target, 48px);
+  min-height: var(--messenger-touch-target, 48px);
   display: flex;
   align-items: center;
   justify-content: center;
   border-radius: 8px;
-  transition: background 0.2s;
+  transition: background var(--messenger-motion-fast, 120ms) ease;
 }
 .header-btn:hover {
-  background: #e5e7eb;
+  background: color-mix(in srgb, var(--md-sys-color-on-surface) 8%, transparent);
+}
+.header-btn:active {
+  background: color-mix(in srgb, var(--md-sys-color-on-surface) 14%, transparent);
+}
+.header-btn:focus-visible {
+  outline: 3px solid color-mix(in srgb, var(--md-sys-color-primary) 60%, transparent);
+  outline-offset: 2px;
 }
 .map-container {
   flex: 1;
@@ -173,23 +201,27 @@ function openExternalMap() {
   height: 100%;
   z-index: 0;
 }
-.center-pin {
-  position: absolute;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -100%);
-  pointer-events: none;
-  z-index: 1000;
-  filter: drop-shadow(0px 4px 4px rgba(0,0,0,0.3));
+:deep(.location-map-pin-icon) {
+  background: transparent;
+  border: none;
+  filter: drop-shadow(0 2px 4px color-mix(in srgb, var(--md-sys-color-shadow) 40%, transparent));
 }
 
 .fade-enter-active,
 .fade-leave-active {
-  transition: opacity 0.3s;
+  transition: opacity var(--messenger-motion-standard, 180ms) ease;
 }
 
 .fade-enter-from,
 .fade-leave-to {
   opacity: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fade-enter-active,
+  .fade-leave-active,
+  .header-btn {
+    transition: none;
+  }
 }
 </style>

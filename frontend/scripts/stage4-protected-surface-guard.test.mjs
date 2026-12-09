@@ -152,6 +152,7 @@ import {
   NATIVE_M3_CREATE_CHANNEL_EVIDENCE,
   NATIVE_M3_MESSENGER_EVIDENCE,
   NATIVE_M3_MESSENGER_KIND,
+  NATIVE_M3_MESSENGER_LOCATION_PATH,
   NATIVE_M3_MESSENGER_TOKENS_PATH,
   NATIVE_M3_MESSENGER_XSS_PATH,
   assertNativeM3MessengerDisposition,
@@ -1388,6 +1389,52 @@ describe('Stage 4 protected surface baseline', () => {
     )
   })
 
+  it('fails closed when Stage 9B loses the location LMarker pin or reintroduces .center-pin', () => {
+    const entries = readFileEntries(repoRoot, ownedPaths.messenger)
+    const locationPath = NATIVE_M3_MESSENGER_LOCATION_PATH
+    expect(entries.some((entry) => entry.path === locationPath)).toBe(true)
+
+    const withoutMarker = entries.map((entry) =>
+      entry.path === locationPath
+        ? {
+            ...entry,
+            content: Buffer.from(
+              entry.content
+                .toString('utf8')
+                .replace('<l-marker', '<div')
+                .replace('</l-marker>', '</div>')
+                .replaceAll('LMarker', 'LDiv'),
+              'utf8',
+            ),
+          }
+        : entry,
+    )
+    expect(() => assertNativeM3MessengerDisposition(withoutMarker)).toThrow(
+      /must render the location pin through <l-marker>/,
+    )
+    expect(() => resolveMessengerRuntimeDisposition(withoutMarker)).toThrow(
+      /native-m3-messenger-v1 rejected/,
+    )
+
+    const withCenterPin = entries.map((entry) =>
+      entry.path === locationPath
+        ? {
+            ...entry,
+            content: Buffer.from(
+              `${entry.content.toString('utf8')}\n<style scoped>.center-pin { position: absolute; }</style>\n`,
+              'utf8',
+            ),
+          }
+        : entry,
+    )
+    expect(() => assertNativeM3MessengerDisposition(withCenterPin)).toThrow(
+      /must not reintroduce the drifting \.center-pin overlay/,
+    )
+    expect(() => resolveMessengerRuntimeDisposition(withCenterPin)).toThrow(
+      /native-m3-messenger-v1 rejected/,
+    )
+  })
+
   it('retains the earlier native visual snapshot beside the exact menu-geometry evidence', () => {
     expect(NATIVE_APP_MESSENGER_VISUAL_EVIDENCE).toEqual({
       count: 85,
@@ -1398,7 +1445,7 @@ describe('Stage 4 protected surface baseline', () => {
     expect(Object.isFrozen(NATIVE_APP_MESSENGER_CONTEXT_MENU_GEOMETRY_EVIDENCE)).toBe(true)
     const entries = readFileEntries(repoRoot, ownedPaths.messenger)
     const menu = entries.find(({ path: repoPath }) => repoPath === 'frontend/src/components/chat/ChatContextMenu.vue')
-    expect(fileSha256(menu.content)).toBe('52c3da85ec910ae62a1ae3c64fd673472b64cf2822b1ba503c4bdcdefb213fa4')
+    expect(fileSha256(menu.content)).toBe('20b3a1d8fe10aa80066cc83dc8f77f56a21f042f9bfc00dfe0524f4df1d90f93')
   })
 
   it.each([

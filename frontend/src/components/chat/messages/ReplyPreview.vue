@@ -50,11 +50,12 @@ function getReplyPreviewText(messageType: string, content: string) {
   border-top: 0;
   border-bottom: 0;
   border-left: 0;
+  border-right: 0;
+  border-inline-start: 3px solid var(--md-sys-color-primary);
   color: inherit;
   font: inherit;
   text-align: right;
-  border-right: 2px solid var(--messenger-chat-link, #f59e0b);
-  background: rgba(245, 158, 11, 0.08);
+  background: color-mix(in srgb, var(--md-sys-color-primary) 10%, transparent);
   border-radius: 4px;
   padding: 4px 8px;
   margin-bottom: 6px;
@@ -66,13 +67,13 @@ function getReplyPreviewText(messageType: string, content: string) {
 }
 
 .reply-context:focus-visible {
-  outline: 3px solid rgba(180, 83, 9, 0.42);
+  outline: 3px solid color-mix(in srgb, var(--md-sys-color-primary) 42%, transparent);
   outline-offset: 2px;
 }
 
 .reply-context.is-sent {
-  border-right: 2px solid var(--messenger-chat-success, #43a047);
-  background: rgba(67, 160, 71, 0.1);
+  border-inline-start: 3px solid var(--messenger-bubble-sent-text, var(--md-sys-color-on-primary));
+  background: color-mix(in srgb, var(--messenger-bubble-sent-text, var(--md-sys-color-on-primary)) 14%, transparent);
 }
 
 .reply-content {
@@ -84,11 +85,11 @@ function getReplyPreviewText(messageType: string, content: string) {
 .reply-author {
   font-size: 13px;
   font-weight: 500;
-  color: var(--messenger-chat-link, #f59e0b);
+  color: var(--md-sys-color-primary);
 }
 
 .reply-context.is-sent .reply-author {
-  color: #2ea043;
+  color: var(--messenger-bubble-sent-text, var(--md-sys-color-on-primary));
 }
 
 .reply-text {
@@ -96,7 +97,7 @@ function getReplyPreviewText(messageType: string, content: string) {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  opacity: 0.8;
+  opacity: 0.88;
   display: block;
   max-width: 100%;
 }

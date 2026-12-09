@@ -345,20 +345,21 @@ function emitAction(actionKey: MessengerContextMenuActionKey) {
   border-radius: var(--messenger-radius-panel, 18px);
   overflow-x: hidden;
   overflow-y: auto;
-  max-height: calc(100vh - 16px);
-  border: 1px solid var(--messenger-border-subtle, rgba(148, 163, 184, 0.32));
-  background: var(--messenger-panel-glass-bg, rgba(255, 255, 255, 0.92));
+  max-height: calc(100dvh - 16px);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background: var(--messenger-panel-glass-bg);
+  color: var(--md-sys-color-on-surface);
 }
 
 .telegram-menu-shadow {
-  box-shadow: var(--messenger-shadow-panel, 0 18px 50px rgba(15, 23, 42, 0.12));
+  box-shadow: var(--md-sys-elevation-level3);
   transform-origin: top left;
 }
 
 /* Telegram Zoom-fade animation */
 .zoom-fade-enter-active,
 .zoom-fade-leave-active {
-  transition: opacity 0.15s cubic-bezier(0.2, 0, 0, 1), transform 0.15s cubic-bezier(0.2, 0, 0, 1);
+  transition: opacity var(--messenger-motion-fast, 120ms) cubic-bezier(0.2, 0, 0, 1), transform var(--messenger-motion-fast, 120ms) cubic-bezier(0.2, 0, 0, 1);
 }
 
 .zoom-fade-enter-from,
@@ -381,12 +382,12 @@ function emitAction(actionKey: MessengerContextMenuActionKey) {
   font-size: 14px;
   font-family: inherit;
   text-align: right;
-  color: var(--messenger-text-strong, #111827);
-  transition: background 0.1s;
+  color: var(--md-sys-color-on-surface);
+  transition: background var(--messenger-motion-fast, 120ms);
 }
 
 .menu-item:focus-visible {
-  outline: 3px solid var(--messenger-focus-ring, rgba(180, 83, 9, 0.45));
+  outline: 3px solid color-mix(in srgb, var(--md-sys-color-primary) 60%, transparent);
   outline-offset: -3px;
 }
 
@@ -401,29 +402,29 @@ function emitAction(actionKey: MessengerContextMenuActionKey) {
 }
 
 .menu-item:active {
-  background: rgba(0,0,0,0.08);
+  background: color-mix(in srgb, var(--md-sys-color-on-surface) 14%, transparent);
 }
 
 .menu-item:hover {
-  background: var(--messenger-action-hover-bg, rgba(15, 23, 42, 0.05));
+  background: var(--messenger-action-hover-bg);
 }
 
 .menu-item.is-danger {
-  color: #ef4444;
-  background: linear-gradient(180deg, rgba(254, 242, 242, 0.78), rgba(254, 242, 242, 0.36));
+  color: var(--md-sys-color-error);
+  background: color-mix(in srgb, var(--md-sys-color-error) 10%, transparent);
 }
 
 .menu-item.is-danger:hover {
-  background: rgba(239, 68, 68, 0.06);
+  background: color-mix(in srgb, var(--md-sys-color-error) 18%, transparent);
 }
 
 .menu-item.is-warning {
-  color: #c2410c;
-  background: linear-gradient(180deg, rgba(255, 247, 237, 0.82), rgba(255, 247, 237, 0.38));
+  color: var(--md-ext-color-warning);
+  background: color-mix(in srgb, var(--md-ext-color-warning) 10%, transparent);
 }
 
 .menu-item.is-warning:hover {
-  background: rgba(249, 115, 22, 0.08);
+  background: color-mix(in srgb, var(--md-ext-color-warning) 18%, transparent);
 }
 
 .menu-section-label {
@@ -431,12 +432,12 @@ function emitAction(actionKey: MessengerContextMenuActionKey) {
   font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.2px;
-  color: #64748b;
+  color: var(--md-sys-color-on-surface-variant);
   text-transform: uppercase;
 }
 
 .menu-section-label.is-danger {
-  color: #b91c1c;
+  color: var(--md-sys-color-error);
 }
 
 .reaction-picker-shell {
@@ -468,23 +469,23 @@ function emitAction(actionKey: MessengerContextMenuActionKey) {
 .reaction-dropdown-toggle {
   margin-top: 10px;
   width: 100%;
-  min-height: var(--ds-native-row-min-height, 48px);
+  min-height: var(--messenger-touch-target, 48px);
   border: none;
   border-radius: var(--messenger-radius-bubble, 12px);
-  background: var(--messenger-surface-muted, #f8fafc);
+  background: var(--md-sys-color-surface-container);
   display: inline-flex;
   align-items: center;
   justify-content: space-between;
   padding: 0 12px;
   font-size: 12px;
   font-weight: 600;
-  color: #475569;
+  color: var(--md-sys-color-on-surface-variant);
   cursor: pointer;
-  transition: background 0.16s ease, color 0.16s ease;
+  transition: background var(--messenger-motion-standard, 180ms) ease, color var(--messenger-motion-standard, 180ms) ease;
 }
 
 .reaction-dropdown-toggle svg {
-  transition: transform 0.18s ease;
+  transition: transform var(--messenger-motion-standard, 180ms) ease;
 }
 
 .reaction-dropdown-toggle.is-open svg {
@@ -493,48 +494,49 @@ function emitAction(actionKey: MessengerContextMenuActionKey) {
 
 .reaction-dropdown-toggle:active,
 .reaction-dropdown-toggle:hover {
-  background: rgba(245, 158, 11, 0.1);
-  color: var(--ds-primary-700, #b45309);
+  background: color-mix(in srgb, var(--md-sys-color-primary) 12%, transparent);
+  color: var(--md-sys-color-primary);
 }
 
 .reaction-btn {
   border: none;
-  background: rgba(15, 23, 42, 0.05);
+  background: color-mix(in srgb, var(--md-sys-color-on-surface) 6%, transparent);
   border-radius: var(--messenger-radius-bubble, 12px);
   min-width: 0;
   width: 100%;
-  height: var(--ds-native-row-min-height, 48px);
+  height: var(--messenger-touch-target, 48px);
   display: flex;
   align-items: center;
   justify-content: center;
   font-size: 19px;
   cursor: pointer;
-  transition: transform 0.12s ease, background 0.12s ease, box-shadow 0.12s ease, border-color 0.12s ease;
+  transition: transform var(--messenger-motion-fast, 120ms) ease, background var(--messenger-motion-fast, 120ms) ease, box-shadow var(--messenger-motion-fast, 120ms) ease, border-color var(--messenger-motion-fast, 120ms) ease;
   border: 1px solid transparent;
 }
 
 .reaction-btn.is-secondary {
-  background: rgba(15, 23, 42, 0.035);
+  background: color-mix(in srgb, var(--md-sys-color-on-surface) 4%, transparent);
 }
 
 .reaction-btn.is-active {
-  background: var(--ds-primary-50, #fffbeb);
-  border-color: var(--ds-primary-200, #fde68a);
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.45);
+  background: var(--md-sys-color-primary-container);
+  border-color: var(--md-sys-color-outline-variant);
+  color: var(--md-sys-color-on-primary-container);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--md-sys-color-on-primary-container) 32%, transparent);
 }
 
 .reaction-btn:hover {
-  background: rgba(15, 23, 42, 0.085);
+  background: color-mix(in srgb, var(--md-sys-color-on-surface) 10%, transparent);
 }
 
 .reaction-btn:active {
   transform: scale(0.94);
-  background: rgba(245, 158, 11, 0.14);
+  background: color-mix(in srgb, var(--md-sys-color-primary) 16%, transparent);
 }
 
 .reaction-dropdown-enter-active,
 .reaction-dropdown-leave-active {
-  transition: opacity 0.16s ease, transform 0.16s ease;
+  transition: opacity var(--messenger-motion-standard, 180ms) ease, transform var(--messenger-motion-standard, 180ms) ease;
 }
 
 .reaction-dropdown-enter-from,
@@ -545,7 +547,7 @@ function emitAction(actionKey: MessengerContextMenuActionKey) {
 
 .menu-divider {
   height: 1px;
-  background: var(--messenger-border-subtle, rgba(148, 163, 184, 0.32));
+  background: var(--md-sys-color-outline-variant);
   margin: 4px 0;
 }
 
@@ -563,6 +565,9 @@ function emitAction(actionKey: MessengerContextMenuActionKey) {
   .zoom-fade-leave-active,
   .reaction-dropdown-enter-active,
   .reaction-dropdown-leave-active,
+  .menu-item,
+  .reaction-dropdown-toggle,
+  .reaction-dropdown-toggle svg,
   .reaction-btn {
     transition: none;
   }

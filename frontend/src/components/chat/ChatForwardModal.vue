@@ -358,6 +358,8 @@ const { titleId, descriptionId, ariaDescriptionId } = useOverlayA11y({
             <button type="button" class="close-btn" aria-label="بستن هدایت پیام" @click="emit('close')">✕</button>
           </div>
 
+          <slot name="preview" />
+
           <div v-if="selectedList.length > 0" class="forward-modal-chips">
             <button
               v-for="target in selectedList"

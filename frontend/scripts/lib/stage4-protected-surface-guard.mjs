@@ -722,11 +722,14 @@ export const NATIVE_M3_MESSENGER_XSS_PATH =
 
 export const NATIVE_M3_MESSENGER_TOKENS_PATH = 'frontend/src/styles/messenger-design-tokens.css'
 
+export const NATIVE_M3_MESSENGER_LOCATION_PATH =
+  'frontend/src/components/chat/ChatLocationModal.vue'
+
 export const NATIVE_M3_MESSENGER_EVIDENCE = Object.freeze({
   count: 85,
-  contentBytes: 1322234,
+  contentBytes: 1339938,
   pathSetSha256: 'f6af1f961e45d785ba9c752ee670643571086c6a946843807fe6f581d11aea58',
-  sha256: '2ac5ad330dd1c71ff1014512b4c5a3f8a4257c03c379ac3931f583038e63e9fe',
+  sha256: 'ccafa8693087db6b7726802eaa3fc67610e68e21a0254927983aab8c8aa038eb',
 })
 
 const RUNTIME_SOURCE_EXTENSION = /\.(?:css|[cm]?[jt]sx?|vue)$/
@@ -2641,6 +2644,30 @@ export function assertNativeM3MessengerDisposition(entries) {
     if (!tokensSource.includes(mapping)) {
       throw new Error(`native-m3-messenger-v1 lost the AA bubble bridge: ${mapping}`)
     }
+  }
+
+  // Stage 9B: the location map pin must stay a real Leaflet marker so it can
+  // never drift from its coordinates while panning/zooming, and the removed
+  // CSS-fixed `.center-pin` overlay must never come back.
+  const locationEntry = entriesByPath.get(NATIVE_M3_MESSENGER_LOCATION_PATH)
+  if (!locationEntry) {
+    throw new Error(`native-m3-messenger-v1 is missing ${NATIVE_M3_MESSENGER_LOCATION_PATH}`)
+  }
+  const locationSource = locationEntry.content.toString('utf8')
+  if (!locationSource.includes('<l-marker')) {
+    throw new Error(
+      `native-m3-messenger-v1 must render the location pin through <l-marker> in ${NATIVE_M3_MESSENGER_LOCATION_PATH}`,
+    )
+  }
+  if (!locationSource.includes('LMarker')) {
+    throw new Error(
+      `native-m3-messenger-v1 must import LMarker from @vue-leaflet/vue-leaflet in ${NATIVE_M3_MESSENGER_LOCATION_PATH}`,
+    )
+  }
+  if (locationSource.includes('center-pin')) {
+    throw new Error(
+      `native-m3-messenger-v1 must not reintroduce the drifting .center-pin overlay in ${NATIVE_M3_MESSENGER_LOCATION_PATH}`,
+    )
   }
 
   return assertProtectedFileSetEvidence(

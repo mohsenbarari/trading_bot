@@ -40,7 +40,7 @@
         <l-marker :lat-lng="[location.lat, location.lng]">
           <l-icon :icon-size="[32, 32]" :icon-anchor="[16, 32]">
             <div class="custom-marker">
-              <svg viewBox="0 0 24 24" fill="#E53935">
+              <svg viewBox="0 0 24 24" fill="var(--md-sys-color-error)">
                 <path d="M12 2C8.13 2 5 5.13 5 9c0 5.25 7 13 7 13s7-7.75 7-13c0-3.87-3.13-7-7-7zm0 9.5c-1.38 0-2.5-1.12-2.5-2.5s1.12-2.5 2.5-2.5 2.5 1.12 2.5 2.5-1.12 2.5-2.5 2.5z"/>
               </svg>
             </div>
@@ -89,40 +89,50 @@ function openExternal() {
   position: fixed;
   top: 0;
   left: 0;
-  width: 100vw;
-  height: 100vh;
+  width: 100%;
+  height: 100dvh;
   z-index: 10000;
-  background: white;
+  background: var(--md-sys-color-surface);
+  color: var(--md-sys-color-on-surface);
   display: flex;
   flex-direction: column;
 }
 
 .location-header {
-  height: 56px;
-  background: white;
+  min-height: 56px;
+  padding: env(safe-area-inset-top, 0px) 16px 0;
+  background: var(--md-sys-color-surface-container-low);
+  border-bottom: 1px solid var(--md-sys-color-outline-variant);
   display: flex;
   align-items: center;
-  padding: 0 16px;
-  box-shadow: 0 1px 3px rgba(0,0,0,0.1);
+  box-sizing: content-box;
   z-index: 10;
 }
 
 .back-btn, .external-btn {
   background: none;
   border: none;
-  width: var(--ds-native-row-min-height, 48px);
-  height: var(--ds-native-row-min-height, 48px);
+  width: var(--messenger-touch-target, 48px);
+  height: var(--messenger-touch-target, 48px);
+  min-width: var(--messenger-touch-target, 48px);
+  min-height: var(--messenger-touch-target, 48px);
   display: flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
   border-radius: 50%;
-  color: #64748b;
+  color: var(--md-sys-color-on-surface-variant);
   padding: 0;
+  transition: background-color var(--messenger-motion-fast, 120ms) ease;
 }
 
 .back-btn:active, .external-btn:active {
-  background-color: #f1f5f9;
+  background-color: color-mix(in srgb, var(--md-sys-color-on-surface) 12%, transparent);
+}
+
+.back-btn:focus-visible, .external-btn:focus-visible {
+  outline: 3px solid color-mix(in srgb, var(--md-sys-color-primary) 60%, transparent);
+  outline-offset: 2px;
 }
 
 .back-btn svg { width: 24px; height: 24px; }
@@ -133,7 +143,7 @@ function openExternal() {
   font-size: 18px;
   font-weight: 500;
   margin: 0 16px;
-  color: #1e293b;
+  color: var(--md-sys-color-on-surface);
 }
 
 .map-container {
@@ -148,10 +158,21 @@ function openExternal() {
   display: flex;
   justify-content: center;
   align-items: flex-end;
-  filter: drop-shadow(0px 2px 4px rgba(0,0,0,0.3));
+  filter: drop-shadow(0 2px 4px color-mix(in srgb, var(--md-sys-color-shadow) 40%, transparent));
 }
 .custom-marker svg {
   width: 100%;
   height: 100%;
+}
+:deep(.leaflet-div-icon) {
+  background: transparent;
+  border: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .back-btn,
+  .external-btn {
+    transition: none;
+  }
 }
 </style>

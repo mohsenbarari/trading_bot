@@ -42,6 +42,7 @@ vi.mock('../components/chat/ChatForwardModal.vue', () => ({
         <span class="conversation-count">{{ sortedConversations.length }}</span>
         <span class="include-channels">{{ String(includeChannels) }}</span>
         <span class="include-groups">{{ String(includeGroups) }}</span>
+        <slot name="preview" />
       </div>
     `,
   },
@@ -113,6 +114,16 @@ describe('ShareReceiveView.vue', () => {
     vi.stubGlobal('fetch', vi.fn())
     localStorage.clear()
     localStorage.setItem('auth_token', 'jwt-token')
+    Object.defineProperty(URL, 'createObjectURL', {
+      configurable: true,
+      writable: true,
+      value: vi.fn(() => 'blob:share-preview-thumb'),
+    })
+    Object.defineProperty(URL, 'revokeObjectURL', {
+      configurable: true,
+      writable: true,
+      value: vi.fn(),
+    })
   })
 
   it('shows a receive error state when the service worker redirects with share_error', async () => {
@@ -365,5 +376,119 @@ describe('ShareReceiveView.vue', () => {
 
     await wrapper.findAll('button').find((button) => button.text().includes('بازگشت'))!.trigger('click')
     expect(shareReceiveViewMocks.routerReplaceMock).toHaveBeenCalledWith('/')
+  })
+
+  it('renders the share preview card with file metadata, thumbnails, and the initial merged caption', async () => {
+    const createObjectUrlMock = vi.mocked(URL.createObjectURL)
+    const revokeObjectUrlMock = vi.mocked(URL.revokeObjectURL)
+    shareReceiveViewMocks.readSharedPayloadMock.mockResolvedValue(
+      makeSharedPayload({
+        files: [
+          makeSharedFile('photo.png', 'image/png', 'abcd'),
+          makeSharedFile('document.pdf', 'application/pdf', 'file-payload'),
+        ],
+      }),
+    )
+    shareReceiveViewMocks.apiFetchJsonMock.mockResolvedValue([])
+
+    const wrapper = await mountView()
+
+    const preview = wrapper.get('[data-test="share-preview"]')
+    expect(preview.text()).toContain('محتوای آماده اشتراک‌گذاری')
+    expect(preview.text()).toContain('2 فایل')
+
+    expect(wrapper.findAll('.share-preview-file')).toHaveLength(2)
+    expect(wrapper.findAll('.share-preview-file-name').map((node) => node.text())).toEqual([
+      'photo.png',
+      'document.pdf',
+    ])
+    expect(wrapper.findAll('.share-preview-file-size').map((node) => node.text())).toEqual([
+      '4 بایت',
+      '12 بایت',
+    ])
+
+    // Images get an object-URL thumbnail; documents keep the icon pill.
+    expect(createObjectUrlMock).toHaveBeenCalledTimes(1)
+    expect(wrapper.findAll('.share-preview-thumb')).toHaveLength(1)
+    expect(wrapper.get('.share-preview-thumb').attributes('src')).toBe('blob:share-preview-thumb')
+    expect(wrapper.findAll('.share-preview-doc')).toHaveLength(1)
+
+    const caption = wrapper.get('[data-test="share-caption-input"]').element as HTMLTextAreaElement
+    expect(caption.value).toBe('عنوان اشتراک\nمتن اشتراک\nhttps://example.test/share')
+
+    wrapper.unmount()
+    expect(revokeObjectUrlMock).toHaveBeenCalledWith('blob:share-preview-thumb')
+  })
+
+  it('sends the edited caption text instead of the original merged text', async () => {
+    const fetchMock = vi.mocked(fetch)
+    shareReceiveViewMocks.readSharedPayloadMock.mockResolvedValue(
+      makeSharedPayload({
+        files: [makeSharedFile('photo.png', 'image/png', 'abcd')],
+      }),
+    )
+    shareReceiveViewMocks.apiFetchJsonMock.mockResolvedValue([])
+    fetchMock
+      .mockResolvedValueOnce(makeJsonResponse({
+        file_id: 'file-9',
+        file_name: 'photo.png',
+        mime_type: 'image/png',
+        size: 4,
+      }) as any)
+      .mockResolvedValueOnce(makeJsonResponse({ id: 301 }) as any)
+      .mockResolvedValueOnce(makeJsonResponse({ id: 302 }) as any)
+
+    const wrapper = await mountView()
+    await wrapper.get('[data-test="share-caption-input"]').setValue('کپشن ویرایش‌شده')
+
+    wrapper.getComponent({ name: 'ChatForwardModal' }).vm.$emit('forward-to', [
+      { kind: 'user', id: 4, title: 'کاربر مستقیم' } satisfies ChatForwardTarget,
+    ])
+    await settle()
+
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    const uploadedSendBody = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))
+    expect(uploadedSendBody).toMatchObject({ message_type: 'image' })
+
+    const editedTextBody = JSON.parse(String(fetchMock.mock.calls[2]?.[1]?.body))
+    expect(editedTextBody).toMatchObject({
+      message_type: 'text',
+      content: 'کپشن ویرایش‌شده',
+    })
+  })
+
+  it('skips the trailing text message when the caption is cleared and files are attached', async () => {
+    const fetchMock = vi.mocked(fetch)
+    shareReceiveViewMocks.readSharedPayloadMock.mockResolvedValue(
+      makeSharedPayload({
+        files: [makeSharedFile('photo.png', 'image/png', 'abcd')],
+      }),
+    )
+    shareReceiveViewMocks.apiFetchJsonMock.mockResolvedValue([])
+    fetchMock
+      .mockResolvedValueOnce(makeJsonResponse({
+        file_id: 'file-10',
+        file_name: 'photo.png',
+        mime_type: 'image/png',
+        size: 4,
+      }) as any)
+      .mockResolvedValueOnce(makeJsonResponse({ id: 401 }) as any)
+
+    const wrapper = await mountView()
+    await wrapper.get('[data-test="share-caption-input"]').setValue('   ')
+
+    wrapper.getComponent({ name: 'ChatForwardModal' }).vm.$emit('forward-to', [
+      { kind: 'user', id: 4, title: 'کاربر مستقیم' } satisfies ChatForwardTarget,
+    ])
+    await settle()
+
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/chat/upload-media')
+    const fileOnlySend = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))
+    expect(fileOnlySend).toMatchObject({ message_type: 'image' })
+    expect(fetchMock.mock.calls.some(([, init]) => {
+      const body = init?.body
+      return typeof body === 'string' && body.includes('"message_type":"text"')
+    })).toBe(false)
   })
 })

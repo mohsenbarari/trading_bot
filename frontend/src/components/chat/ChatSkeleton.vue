@@ -51,12 +51,12 @@ defineProps<{
 }
 
 .skel-sent .skel-bubble {
-  background: #e3f0fd;
+  background: var(--md-sys-color-surface-container-high);
   border-bottom-right-radius: 4px;
 }
 
 .skel-received .skel-bubble {
-  background: #f0f0f0;
+  background: var(--md-sys-color-surface-container);
   border-bottom-left-radius: 4px;
 }
 
@@ -77,13 +77,23 @@ defineProps<{
 }
 
 .skel-sent .shimmer-inner {
-  background: linear-gradient(90deg, #cce4f7 25%, #dceefb 50%, #cce4f7 75%);
+  background: linear-gradient(
+    90deg,
+    var(--md-sys-color-surface-container-highest) 25%,
+    var(--md-sys-color-outline-variant) 50%,
+    var(--md-sys-color-surface-container-highest) 75%
+  );
   background-size: 200% 100%;
   animation: shimmer 1.5s ease-in-out infinite;
 }
 
 .skel-received .shimmer-inner {
-  background: linear-gradient(90deg, #e0e0e0 25%, #eeeeee 50%, #e0e0e0 75%);
+  background: linear-gradient(
+    90deg,
+    var(--md-sys-color-surface-container-high) 25%,
+    var(--md-sys-color-surface-container-highest) 50%,
+    var(--md-sys-color-surface-container-high) 75%
+  );
   background-size: 200% 100%;
   animation: shimmer 1.5s ease-in-out infinite;
 }
@@ -96,5 +106,14 @@ defineProps<{
 @keyframes shimmer {
   0% { background-position: 200% 0; }
   100% { background-position: -200% 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .shimmer,
+  .skel-sent .shimmer-inner,
+  .skel-received .shimmer-inner {
+    animation: none;
+    background-image: none;
+  }
 }
 </style>

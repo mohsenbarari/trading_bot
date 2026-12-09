@@ -239,15 +239,16 @@ watch(() => props.currentUserId, () => {
   margin: 0 -12px 0;
   display: flex;
   flex-direction: column;
-  height: min(336px, 44vh);
+  height: min(336px, 44dvh);
   min-height: 0;
   overflow: hidden;
-  border: 1px solid rgba(15, 23, 42, 0.08);
+  border: 1px solid var(--md-sys-color-outline-variant);
   border-radius: 24px 24px 0 0;
   background:
-    radial-gradient(circle at top right, rgba(245, 158, 11, 0.12), transparent 34%),
-    linear-gradient(180deg, rgba(255, 255, 255, 0.98), rgba(244, 247, 251, 0.98));
-  box-shadow: 0 -10px 28px rgba(15, 23, 42, 0.12);
+    radial-gradient(circle at top right, color-mix(in srgb, var(--md-sys-color-primary) 14%, transparent), transparent 34%),
+    var(--md-sys-color-surface-container-low);
+  color: var(--md-sys-color-on-surface);
+  box-shadow: var(--md-sys-elevation-level3);
   backdrop-filter: blur(18px);
   z-index: 1;
 }
@@ -271,23 +272,23 @@ watch(() => props.currentUserId, () => {
   min-width: 0;
   font-size: 12px;
   font-weight: 700;
-  color: #0f172a;
+  color: var(--md-sys-color-on-surface);
 }
 
 .picker-count-badge {
   min-width: 52px;
   padding: 5px 9px;
-  border-radius: 999px;
-  background: rgba(148, 163, 184, 0.12);
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--md-sys-color-surface-container-high);
   font-size: 10px;
   font-weight: 700;
   line-height: 1;
-  color: #64748b;
+  color: var(--md-sys-color-on-surface-variant);
   text-align: center;
 }
 
 .picker-count-badge.limit-reached {
-  color: #dc2626;
+  color: var(--md-sys-color-error);
 }
 
 .picker-close {
@@ -295,8 +296,8 @@ watch(() => props.currentUserId, () => {
   height: 28px;
   border: none;
   border-radius: 50%;
-  background: rgba(148, 163, 184, 0.12);
-  color: #64748b;
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface-variant);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -334,7 +335,7 @@ watch(() => props.currentUserId, () => {
 
 .emoji-cell:active,
 .emoji-cell:hover {
-  background: rgba(245, 158, 11, 0.12);
+  background: color-mix(in srgb, var(--md-sys-color-primary) 16%, transparent);
   transform: translateY(-1px);
 }
 
@@ -347,9 +348,9 @@ watch(() => props.currentUserId, () => {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 7px 10px calc(7px + env(safe-area-inset-bottom));
-  border-top: 1px solid rgba(148, 163, 184, 0.16);
-  background: rgba(255, 255, 255, 0.82);
+  padding: 7px 10px calc(7px + env(safe-area-inset-bottom, 0px));
+  border-top: 1px solid var(--md-sys-color-outline-variant);
+  background: var(--md-sys-color-surface-container-high);
 }
 
 .picker-backspace {
@@ -357,8 +358,8 @@ watch(() => props.currentUserId, () => {
   height: 36px;
   border: none;
   border-radius: 14px;
-  background: rgba(148, 163, 184, 0.12);
-  color: #475569;
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface-variant);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -368,8 +369,8 @@ watch(() => props.currentUserId, () => {
 
 .picker-backspace:hover,
 .picker-backspace:active {
-  background: rgba(245, 158, 11, 0.14);
-  color: #f59e0b;
+  background: color-mix(in srgb, var(--md-sys-color-primary) 18%, transparent);
+  color: var(--md-sys-color-primary);
   transform: translateY(-1px);
 }
 
@@ -386,7 +387,7 @@ watch(() => props.currentUserId, () => {
   border: none;
   border-radius: 14px;
   background: transparent;
-  color: #64748b;
+  color: var(--md-sys-color-on-surface-variant);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -394,9 +395,9 @@ watch(() => props.currentUserId, () => {
 }
 
 .picker-tab.active {
-  background: #ffffff;
-  color: #f59e0b;
-  box-shadow: 0 8px 16px rgba(245, 158, 11, 0.16);
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
+  box-shadow: var(--md-sys-elevation-level1);
 }
 
 .picker-tab:active,
@@ -411,11 +412,36 @@ watch(() => props.currentUserId, () => {
 
 @media (min-width: 640px) {
   .emoji-sticker-picker {
-    height: min(360px, 48vh);
+    height: min(360px, 48dvh);
   }
 
   .picker-grid {
     grid-template-columns: repeat(10, minmax(0, 1fr));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .picker-slide-enter-active,
+  .picker-slide-leave-active,
+  .emoji-cell,
+  .picker-backspace,
+  .picker-tab {
+    transition: none;
+  }
+
+  .picker-slide-enter-from,
+  .picker-slide-leave-to {
+    opacity: 1;
+    transform: none;
+  }
+
+  .emoji-cell:active,
+  .emoji-cell:hover,
+  .picker-backspace:hover,
+  .picker-backspace:active,
+  .picker-tab:active,
+  .picker-tab:hover {
+    transform: none;
   }
 }
 </style>
