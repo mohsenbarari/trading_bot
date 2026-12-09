@@ -1,33 +1,68 @@
-.messenger-page,
-.messenger-refactor-shell {
-  --messenger-surface-page: #f2f2f7;
-  --messenger-surface-panel: #ffffff;
-  --messenger-surface-muted: #f2f2f7;
-  --messenger-bubble-sent: #f59e0b;
-  --messenger-bubble-received: #e9e9eb;
-  --messenger-border-subtle: rgba(60, 60, 67, 0.18);
-  --messenger-text-strong: #1c1c1e;
-  --messenger-text-muted: #8e8e93;
-  --messenger-chat-link: #b45309;
-  --messenger-chat-success: #34c759;
-  --messenger-overlay-faint: rgba(0, 0, 0, 0.04);
-  --messenger-overlay-muted: rgba(0, 0, 0, 0.06);
-  --messenger-overlay-strong: rgba(0, 0, 0, 0.6);
-  --messenger-overlay-medium: rgba(0, 0, 0, 0.34);
-  --messenger-overlay-control: rgba(0, 0, 0, 0.38);
-  --messenger-overlay-soft: rgba(0, 0, 0, 0.24);
-  --messenger-overlay-text: #ffffff;
-  --messenger-accent: #f59e0b;
-  --messenger-accent-strong: #b45309;
-  --messenger-danger: #ff3b30;
-  --messenger-warning: #ff9f0a;
-  --messenger-success: #34c759;
-  --messenger-radius-control: 12px;
+/*
+ * Messenger design tokens — Unified Gold Material Design 3 bridge (Stage 9A)
+ *
+ * Every Messenger colour derives from the single authoritative M3 palette
+ * (`--md-sys-*` / `--md-ext-*`), so Light and Dark are honoured without a
+ * second hardcoded palette. The tokens live on `:root` (not on
+ * `.messenger-page`) so `<Teleport to="body">` Messenger modals, menus,
+ * lightboxes and bottom sheets inherit the exact same values as the shell.
+ *
+ * The `.messenger-page` / `.messenger-refactor-shell` block only keeps the
+ * shell typography contract.
+ */
+
+:root {
+  /* ── Text ───────────────────────────────────────────────────────────── */
+  --messenger-text-strong: var(--md-sys-color-on-surface);
+  --messenger-text-secondary: var(--md-sys-color-on-surface-variant);
+  --messenger-text-muted: var(--md-sys-color-on-surface-variant);
+
+  /* ── Surfaces ───────────────────────────────────────────────────────── */
+  --messenger-surface-page: var(--md-sys-color-surface);
+  --messenger-surface-panel: var(--md-sys-color-surface-container-low);
+  --messenger-surface-muted: var(--md-sys-color-surface-container);
+  --messenger-panel-bg: var(--md-sys-color-surface-container-low);
+  --messenger-border-subtle: var(--md-sys-color-outline-variant);
+
+  /* ── Message bubbles (>= 4.5:1 AA in both Light and Dark) ───────────── */
+  --messenger-bubble-sent: var(--md-sys-color-primary);
+  --messenger-bubble-sent-text: var(--md-sys-color-on-primary);
+  --messenger-bubble-received: var(--md-sys-color-surface-container-high);
+  --messenger-bubble-received-text: var(--md-sys-color-on-surface);
+
+  /* ── Accents / status ───────────────────────────────────────────────── */
+  --messenger-accent: var(--md-sys-color-primary);
+  --messenger-accent-strong: var(--md-sys-color-primary);
+  --messenger-chat-link: var(--md-sys-color-primary);
+  --messenger-chat-success: var(--md-ext-color-success);
+  --messenger-danger: var(--md-sys-color-error);
+  --messenger-warning: var(--md-ext-color-warning);
+  --messenger-success: var(--md-ext-color-success);
+  --messenger-focus-ring: color-mix(in srgb, var(--md-sys-color-primary) 45%, transparent);
+
+  /* ── Overlays (shadow-derived + always-white overlay ink across themes) ─ */
+  --messenger-overlay-faint: color-mix(in srgb, var(--md-sys-color-shadow) 6%, transparent);
+  --messenger-overlay-muted: color-mix(in srgb, var(--md-sys-color-shadow) 18%, transparent);
+  --messenger-overlay-soft: color-mix(in srgb, var(--md-sys-color-shadow) 36%, transparent);
+  --messenger-overlay-medium: color-mix(in srgb, var(--md-sys-color-shadow) 48%, transparent);
+  --messenger-overlay-control: color-mix(in srgb, var(--md-sys-color-shadow) 58%, transparent);
+  --messenger-overlay-strong: color-mix(in srgb, var(--md-sys-color-shadow) 68%, transparent);
+  --messenger-overlay-text: rgb(255 255 255);
+  --messenger-message-media-bg: color-mix(in srgb, var(--md-sys-color-shadow) 92%, var(--md-sys-color-surface));
+  --messenger-message-control-bg: color-mix(in srgb, var(--md-sys-color-surface) 46%, transparent);
+  --messenger-panel-glass-bg: color-mix(in srgb, var(--md-sys-color-surface-container-low) 94%, transparent);
+  --messenger-manager-shell-bg: var(--md-sys-color-surface);
+  --messenger-action-hover-bg: color-mix(in srgb, var(--md-sys-color-on-surface) 8%, transparent);
+
+  /* ── Shape ──────────────────────────────────────────────────────────── */
+  --messenger-radius-control: var(--md-sys-shape-corner-medium);
   --messenger-radius-bubble: 18px;
   --messenger-radius-bubble-tail: 5px;
-  --messenger-radius-media: 14px;
-  --messenger-radius-panel: 12px;
-  --messenger-radius-sheet: 16px;
+  --messenger-radius-media: var(--md-sys-shape-corner-medium);
+  --messenger-radius-panel: var(--md-sys-shape-corner-medium);
+  --messenger-radius-sheet: var(--md-sys-shape-corner-large);
+
+  /* ── Metrics ────────────────────────────────────────────────────────── */
   --messenger-menu-width: 236px;
   --messenger-header-height: 56px;
   --messenger-message-bubble-max-width: 328px;
@@ -38,28 +73,44 @@
   --messenger-message-padding-block: 8px;
   --messenger-message-media-padding: 4px;
   --messenger-message-surface-shadow: none;
-  --messenger-message-media-bg: rgba(8, 14, 20, 0.92);
-  --messenger-message-control-bg: rgba(255, 255, 255, 0.46);
-  --messenger-panel-glass-bg: #ffffff;
-  --messenger-manager-shell-bg: #f2f2f7;
-  --messenger-action-hover-bg: rgba(60, 60, 67, 0.08);
   --messenger-touch-target: 48px;
   --messenger-list-row-min-height: 64px;
   --messenger-list-row-contain-intrinsic-size: 72px;
-  --messenger-motion-fast: 120ms;
-  --messenger-motion-standard: 180ms;
-  --messenger-motion-overlay: 220ms;
+  --messenger-motion-fast: var(--md-sys-motion-duration-short3);
+  --messenger-motion-standard: var(--md-sys-motion-duration-medium1);
+  --messenger-motion-overlay: var(--md-sys-motion-duration-medium2);
   --messenger-motion-reduced: 1ms;
-  --messenger-shadow-panel: none;
+  --messenger-shadow-panel: var(--md-sys-elevation-level2);
+}
+
+/* Shell typography only — every colour token above is global. */
+.messenger-page,
+.messenger-refactor-shell {
   font-family: Vazirmatn, "SF Pro Text", Tahoma, sans-serif;
+  color: var(--messenger-text-strong);
+  background-color: var(--messenger-surface-page);
 }
 
 @media (prefers-reduced-motion: reduce) {
   .messenger-page *,
-  .messenger-refactor-shell * {
+  .messenger-page *::before,
+  .messenger-page *::after,
+  .messenger-refactor-shell *,
+  .messenger-refactor-shell *::before,
+  .messenger-refactor-shell *::after,
+  .location-overlay,
+  .forward-modal-overlay,
+  .lightbox-overlay,
+  .context-menu,
+  .group-manager-overlay,
+  .attachment-backdrop,
+  .camera-capture-overlay,
+  .gallery-preview-overlay {
     animation-duration: var(--messenger-motion-reduced, 1ms) !important;
+    animation-delay: 0ms !important;
     animation-iteration-count: 1 !important;
     scroll-behavior: auto !important;
     transition-duration: var(--messenger-motion-reduced, 1ms) !important;
+    transition-delay: 0ms !important;
   }
 }

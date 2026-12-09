@@ -43,7 +43,52 @@
       :includeGroups="true"
       @close="handleClose"
       @forward-to="handleTargetsPicked"
-    />
+    >
+      <template #preview>
+        <section class="share-preview" data-test="share-preview" aria-label="محتوای آماده اشتراک‌گذاری">
+          <header class="share-preview-header">
+            <span class="share-preview-title">محتوای آماده اشتراک‌گذاری</span>
+            <span v-if="sharePreviews.length > 0" class="share-preview-count">
+              {{ sharePreviews.length }} فایل
+            </span>
+          </header>
+
+          <div v-if="sharePreviews.length > 0" class="share-preview-strip">
+            <article
+              v-for="preview in sharePreviews"
+              :key="preview.key"
+              class="share-preview-file"
+            >
+              <img
+                v-if="preview.thumbnailUrl"
+                :src="preview.thumbnailUrl"
+                :alt="preview.name"
+                class="share-preview-thumb"
+              />
+              <span v-else class="share-preview-doc" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+                  <polyline points="14 2 14 8 20 8"></polyline>
+                </svg>
+              </span>
+              <span class="share-preview-file-copy">
+                <span class="share-preview-file-name">{{ preview.name }}</span>
+                <span class="share-preview-file-size">{{ preview.sizeLabel }}</span>
+              </span>
+            </article>
+          </div>
+
+          <textarea
+            v-model="editableCaption"
+            class="share-caption-input"
+            data-test="share-caption-input"
+            aria-label="متن یا توضیح پیام"
+            placeholder="توضیح دلخواه اضافه کنید..."
+            rows="2"
+          />
+        </section>
+      </template>
+    </ChatForwardModal>
   </div>
 </template>
 
@@ -90,7 +135,62 @@ const mergedText = computed(() => {
   return parts.join('\n').trim()
 })
 
+type SharePreviewFile = {
+  key: string
+  name: string
+  sizeLabel: string
+  thumbnailUrl: string
+}
+
+const editableCaption = ref('')
+const sharePreviews = ref<SharePreviewFile[]>([])
+const createdObjectUrls: string[] = []
+
+const outgoingText = computed(() => editableCaption.value.trim())
+
 const totalSendCount = ref(0)
+
+function formatFileSize(size: number) {
+  const bytes = Number(size) || 0
+  if (bytes < 1024) return `${bytes} بایت`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} کیلوبایت`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} مگابایت`
+}
+
+function releaseObjectUrls() {
+  while (createdObjectUrls.length > 0) {
+    const url = createdObjectUrls.pop()
+    if (!url) continue
+    try {
+      URL.revokeObjectURL(url)
+    } catch {
+      // Revoking is best-effort; a stale URL must never break unmount.
+    }
+  }
+}
+
+function buildSharePreviews(entries: SharedFileEntry[]) {
+  releaseObjectUrls()
+  const canCreateObjectUrl = typeof URL?.createObjectURL === 'function'
+  sharePreviews.value = entries.map((entry, index) => {
+    const isImage = (entry.type || '').startsWith('image/')
+    let thumbnailUrl = ''
+    if (isImage && canCreateObjectUrl) {
+      try {
+        thumbnailUrl = URL.createObjectURL(entry.blob)
+        createdObjectUrls.push(thumbnailUrl)
+      } catch {
+        thumbnailUrl = ''
+      }
+    }
+    return {
+      key: `${index}-${entry.name}`,
+      name: entry.name,
+      sizeLabel: formatFileSize(entry.size),
+      thumbnailUrl,
+    }
+  })
+}
 
 async function loadConversations() {
   try {
@@ -129,13 +229,17 @@ onMounted(async () => {
       errorMsg.value = 'محتوایی برای اشتراک‌گذاری دریافت نشد.'
       return
     }
+    editableCaption.value = mergedText.value
+    buildSharePreviews(files.value)
     await loadConversations()
   } finally {
     loading.value = false
   }
 })
 
-onBeforeUnmount(() => { /* noop — blobs are released by GC */ })
+onBeforeUnmount(() => {
+  releaseObjectUrls()
+})
 
 function handleClose() {
   // User cancelled the picker → go back without sending.
@@ -203,7 +307,7 @@ async function sendMessageRaw(target: ChatForwardTarget, type: Message['message_
 async function handleTargetsPicked(targets: ChatForwardTarget[]) {
   if (!Array.isArray(targets) || targets.length === 0) return
 
-  const perTarget = files.value.length + (mergedText.value ? 1 : 0)
+  const perTarget = files.value.length + (outgoingText.value ? 1 : 0)
   totalSendCount.value = perTarget * targets.length
 
   sending.value = true
@@ -239,9 +343,9 @@ async function handleTargetsPicked(targets: ChatForwardTarget[]) {
         sentCount.value++
       }
     }
-    if (mergedText.value) {
+    if (outgoingText.value) {
       try {
-        await sendMessageRaw(target, 'text', mergedText.value)
+        await sendMessageRaw(target, 'text', outgoingText.value)
       } catch {
         sendErrors.value.push(`ارسال متن به ${target.title} ناموفق`)
       } finally {
@@ -276,8 +380,8 @@ function goHome() { router.replace('/') }
 .share-receive-root {
   min-height: 100dvh;
   height: 100dvh;
-  background: var(--messenger-surface-page, #f2f2f7);
-  color: var(--messenger-text-strong, #1c1c1e);
+  background: var(--messenger-surface-page);
+  color: var(--md-sys-color-on-surface);
 }
 .state-overlay {
   position: fixed;
@@ -289,17 +393,151 @@ function goHome() { router.replace('/') }
   gap: 14px;
   padding: calc(24px + env(safe-area-inset-top, 0px)) 24px calc(24px + env(safe-area-inset-bottom, 0px));
   text-align: center;
-  background: var(--messenger-surface-page, #f2f2f7);
-  color: var(--messenger-text-strong, #1c1c1e);
+  background: var(--messenger-surface-page);
+  color: var(--md-sys-color-on-surface);
   direction: rtl;
   z-index: 10;
 }
-.state-overlay.error { color: var(--ds-danger-700); }
+.state-overlay.error { color: var(--md-sys-color-error); }
 .errors-list {
   list-style: disc;
   padding-inline-start: 20px;
   font-size: 13px;
-  color: var(--ds-warning-700);
+  color: var(--md-ext-color-warning);
   max-width: 320px;
+}
+
+/* ── Share preview card (injected into ChatForwardModal #preview) ───────── */
+.share-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0 16px 4px;
+  padding: 12px;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-medium);
+  background: var(--md-sys-color-surface-container);
+  color: var(--md-sys-color-on-surface);
+  direction: rtl;
+}
+
+.share-preview-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.share-preview-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--md-sys-color-on-surface);
+}
+
+.share-preview-count {
+  flex-shrink: 0;
+  padding: 2px 8px;
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.6;
+}
+
+.share-preview-strip {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+  overscroll-behavior-x: contain;
+}
+
+.share-preview-file {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 200px;
+  padding: 6px 8px;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-medium);
+  background: var(--md-sys-color-surface-container-low);
+  color: var(--md-sys-color-on-surface);
+}
+
+.share-preview-thumb {
+  width: 36px;
+  height: 36px;
+  border-radius: var(--md-sys-shape-corner-small);
+  object-fit: cover;
+  flex-shrink: 0;
+  background: var(--md-sys-color-surface-container-high);
+}
+
+.share-preview-doc {
+  width: 36px;
+  height: 36px;
+  border-radius: var(--md-sys-shape-corner-small);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.share-preview-file-copy {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.share-preview-file-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--md-sys-color-on-surface);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.share-preview-file-size {
+  font-size: 11px;
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.share-caption-input {
+  width: 100%;
+  min-height: var(--messenger-touch-target, 48px);
+  padding: 8px 10px;
+  box-sizing: border-box;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-medium);
+  background: var(--md-sys-color-surface-container-low);
+  color: var(--md-sys-color-on-surface);
+  font-family: inherit;
+  font-size: 16px;
+  line-height: 1.7;
+  resize: vertical;
+  direction: rtl;
+}
+
+.share-caption-input::placeholder {
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.share-caption-input:focus-visible {
+  outline: 3px solid color-mix(in srgb, var(--md-sys-color-primary) 60%, transparent);
+  outline-offset: 1px;
+  border-color: var(--md-sys-color-primary);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .share-preview-strip {
+    scroll-behavior: auto;
+  }
 }
 </style>

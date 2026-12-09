@@ -251,20 +251,39 @@ onBeforeUnmount(() => {
   inset: 0;
   z-index: 9998;
   display: flex;
-  align-items: center;
+  align-items: flex-end;
   justify-content: center;
-  padding: 1.25rem;
-  background: rgba(15, 23, 42, 0.52);
+  padding: 0;
+  background: var(--md-sys-color-scrim);
   backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
 }
 
 .trade-suggestion-card {
-  width: min(100%, 25rem);
-  border-radius: 1.45rem;
-  background: var(--ds-bg-card, #ffffff);
-  box-shadow: 0 24px 70px rgba(15, 23, 42, 0.28);
-  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-height: 90dvh;
+  overflow-y: auto;
+  border-radius: 28px 28px 0 0;
+  background: var(--md-sys-color-surface-container-low);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-block-end: 0;
+  box-shadow: var(--md-sys-elevation-level3);
   animation: tradeSuggestionScaleIn 0.22s ease-out;
+}
+
+@media (min-width: 640px) {
+  .trade-suggestion-overlay {
+    align-items: center;
+    padding: 1.25rem;
+  }
+
+  .trade-suggestion-card {
+    width: min(100%, 25rem);
+    border-radius: 28px;
+    border-block-end: 1px solid var(--md-sys-color-outline-variant);
+  }
 }
 
 .trade-suggestion-topbar {
@@ -273,15 +292,16 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   gap: 0.9rem;
   padding: 1rem 1rem 0.95rem;
-  color: #fff;
 }
 
 .trade-suggestion-topbar.buy {
-  background: linear-gradient(135deg, var(--ds-success-600), var(--ds-success-500));
+  background: var(--md-ext-trade-buy-solid);
+  color: var(--md-ext-trade-buy-on-solid);
 }
 
 .trade-suggestion-topbar.sell {
-  background: linear-gradient(135deg, var(--ds-danger-600), var(--ds-danger-500));
+  background: var(--md-ext-trade-sell-solid);
+  color: var(--md-ext-trade-sell-on-solid);
 }
 
 .trade-suggestion-topbar-copy {
@@ -302,29 +322,30 @@ onBeforeUnmount(() => {
 
 .trade-suggestion-body {
   padding: 1rem;
+  padding-bottom: calc(1rem + env(safe-area-inset-bottom, 0px));
 }
 
 .trade-suggestion-message {
   margin: 0;
   font-size: 0.93rem;
   line-height: 1.85;
-  color: var(--ds-text-secondary, #334155);
+  color: var(--md-sys-color-on-surface-variant);
 }
 
 .trade-offer-card {
   margin-top: 0.9rem;
-  border-radius: 1rem;
-  border: 1px solid rgba(148, 163, 184, 0.16);
-  background: #ffffff;
+  border-radius: var(--md-sys-shape-corner-large);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background: var(--md-sys-color-surface-container);
   padding: 0.95rem;
 }
 
 .trade-offer-card.buy {
-  box-shadow: 0 1px 4px var(--ds-trade-buy-shadow), 0 1px 2px rgba(0, 0, 0, 0.04);
+  box-shadow: 0 1px 4px var(--md-ext-trade-buy-shadow);
 }
 
 .trade-offer-card.sell {
-  box-shadow: 0 1px 4px var(--ds-trade-sell-shadow), 0 1px 2px rgba(0, 0, 0, 0.04);
+  box-shadow: 0 1px 4px var(--md-ext-trade-sell-shadow);
 }
 
 .trade-offer-header {
@@ -338,24 +359,27 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   padding: 0.2rem 0.65rem;
-  border-radius: 0.55rem;
+  border-radius: var(--md-sys-shape-corner-small);
+  border: 1px solid transparent;
   font-size: 0.76rem;
   font-weight: 800;
 }
 
 .trade-offer-badge.buy {
-  background: var(--ds-success-100);
-  color: var(--ds-trade-buy-text);
+  background: var(--md-ext-trade-buy-bg);
+  color: var(--md-ext-trade-buy-text);
+  border-color: color-mix(in srgb, var(--md-ext-trade-buy-solid) 28%, transparent);
 }
 
 .trade-offer-badge.sell {
-  background: var(--ds-danger-100);
-  color: var(--ds-danger-600);
+  background: var(--md-ext-trade-sell-bg);
+  color: var(--md-ext-trade-sell-text);
+  border-color: color-mix(in srgb, var(--md-ext-trade-sell-solid) 28%, transparent);
 }
 
 .trade-offer-live {
   font-size: 0.73rem;
-  color: #94a3b8;
+  color: var(--md-sys-color-on-surface-variant);
 }
 
 .trade-offer-main {
@@ -367,35 +391,37 @@ onBeforeUnmount(() => {
 
 .trade-offer-commodity {
   font-weight: 800;
-  color: #1f2937;
+  color: var(--md-sys-color-on-surface);
   font-size: 0.95rem;
 }
 
 .trade-offer-quantity {
-  background: #f3f4f6;
-  color: #374151;
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface-variant);
   font-size: 0.81rem;
   font-weight: 700;
   padding: 0.28rem 0.62rem;
-  border-radius: 0.55rem;
+  border-radius: var(--md-sys-shape-corner-small);
+  font-variant-numeric: tabular-nums;
 }
 
 .trade-offer-settlement {
-  color: #475569;
+  color: var(--md-sys-color-on-surface-variant);
   font-size: 0.8rem;
   font-weight: 800;
   white-space: nowrap;
 }
 
 .trade-offer-price {
-  color: var(--ds-primary-500, #f59e0b);
+  color: var(--md-sys-color-primary);
   font-weight: 900;
   font-size: 0.94rem;
+  font-variant-numeric: tabular-nums;
 }
 
 .trade-offer-lot-info {
   margin-top: 0.55rem;
-  color: #d97706;
+  color: var(--md-sys-color-primary);
   font-weight: 700;
   font-size: 0.8rem;
 }
@@ -412,32 +438,32 @@ onBeforeUnmount(() => {
   gap: 0.25rem;
   margin-top: 0.85rem;
   padding: 0.75rem 0.8rem;
-  border-radius: 0.85rem;
-  background: var(--ds-bg-inset, #f8fafc);
-  border: 1px solid var(--ds-border-light, rgba(148, 163, 184, 0.25));
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-sys-color-surface-container);
+  border: 1px solid var(--md-sys-color-outline-variant);
 }
 
 .trade-suggestion-recap p {
   margin: 0;
   font-size: 0.82rem;
   line-height: 1.7;
-  color: var(--ds-text-primary, #0f172a);
+  color: var(--md-sys-color-on-surface);
 }
 
 .trade-suggestion-lot-btn {
   padding: 10px 12px;
-  color: white;
+  color: var(--md-ext-trade-buy-on-solid);
   border: 1px solid transparent;
-  border-radius: 8px;
+  border-radius: var(--md-sys-shape-corner-small);
   font-size: 13px;
-  font-weight: 600;
+  font-weight: 700;
   cursor: pointer;
   flex: 1 1 auto;
   min-width: 44px;
   min-height: 44px;
   max-width: 160px;
   text-align: center;
-  transition: all 0.2s ease;
+  transition: filter 0.18s ease, transform 0.18s ease;
   letter-spacing: 0.02em;
   display: inline-flex;
   align-items: center;
@@ -445,33 +471,44 @@ onBeforeUnmount(() => {
   gap: 0.45rem;
 }
 
-.trade-suggestion-lot-btn:active {
-  transform: scale(0.96);
+@media (prefers-reduced-motion: no-preference) {
+  .trade-suggestion-lot-btn:active,
+  .trade-suggestion-dismiss:active {
+    transform: scale(0.96);
+  }
 }
 
 .trade-suggestion-lot-btn.buy {
-  background: linear-gradient(135deg, var(--ds-success-500), var(--ds-success-600));
+  background: var(--md-ext-trade-buy-solid);
+  color: var(--md-ext-trade-buy-on-solid);
+  box-shadow: 0 2px 6px var(--md-ext-trade-buy-shadow);
 }
 
 .trade-suggestion-lot-btn.sell {
-  background: linear-gradient(135deg, var(--ds-danger-500), var(--ds-danger-600));
+  background: var(--md-ext-trade-sell-solid);
+  color: var(--md-ext-trade-sell-on-solid);
+  box-shadow: 0 2px 6px var(--md-ext-trade-sell-shadow);
 }
 
 .trade-suggestion-lot-btn.pending {
-  background: var(--ds-primary-500, #f59e0b);
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
+  box-shadow:
+    0 0 0 2px var(--md-sys-color-primary-container),
+    0 4px 12px color-mix(in srgb, var(--md-sys-color-primary) 28%, transparent);
   animation: pulse-soft 1s ease-in-out infinite;
 }
 
 .trade-suggestion-lot-btn.buy.is-secondary {
-  background: var(--ds-success-100);
-  color: var(--ds-trade-buy-text);
-  border-color: var(--ds-trade-buy-text);
+  background: var(--md-ext-trade-buy-bg);
+  color: var(--md-ext-trade-buy-text);
+  border-color: var(--md-ext-trade-buy-text);
 }
 
 .trade-suggestion-lot-btn.sell.is-secondary {
-  background: var(--ds-danger-50);
-  color: var(--ds-danger-600);
-  border-color: var(--ds-danger-600);
+  background: var(--md-ext-trade-sell-bg);
+  color: var(--md-ext-trade-sell-text);
+  border-color: var(--md-ext-trade-sell-text);
 }
 
 .trade-suggestion-lot-btn:focus-visible {
@@ -497,14 +534,15 @@ onBeforeUnmount(() => {
   width: 100%;
   min-height: 44px;
   padding: 10px 12px;
-  border: 1px solid var(--ds-border-light, rgba(148, 163, 184, 0.25));
-  border-radius: 8px;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-small);
   font-size: 13px;
-  font-weight: 600;
-  transition: all 0.2s ease;
+  font-weight: 700;
+  transition: filter 0.18s ease, transform 0.18s ease;
   letter-spacing: 0.02em;
-  background: var(--ds-bg-hover, #f3f4f6);
-  color: var(--ds-text-secondary, #475569);
+  background: var(--md-sys-color-surface-container);
+  color: var(--md-sys-color-on-surface-variant);
+  cursor: pointer;
 }
 
 .trade-suggestion-dismiss:focus-visible {
@@ -525,10 +563,6 @@ onBeforeUnmount(() => {
   .trade-suggestion-lot-btn.pending {
     animation: none;
   }
-}
-
-.trade-suggestion-dismiss:active {
-  transform: scale(0.96);
 }
 
 @keyframes tradeSuggestionScaleIn {

@@ -110,8 +110,9 @@ function handleClick(event: MouseEvent) {
   width: 100%;
   border: 0;
   border-radius: 0;
-  background: var(--messenger-surface-panel, #ffffff);
-  border-bottom: 1px solid var(--messenger-border-subtle, rgba(60, 60, 67, 0.18));
+  background: var(--md-sys-color-surface-container-low);
+  color: var(--md-sys-color-on-surface);
+  border-bottom: 1px solid var(--md-sys-color-outline-variant);
   padding: 12px 16px;
   display: flex;
   align-items: center;
@@ -119,7 +120,7 @@ function handleClick(event: MouseEvent) {
   text-align: right;
   box-shadow: none;
   min-height: var(--messenger-list-row-min-height, 64px);
-  transition: background-color 0.2s ease;
+  transition: background-color var(--messenger-motion-standard, 180ms) ease;
 }
 
 .chat-user-row.is-interactive {
@@ -127,12 +128,13 @@ function handleClick(event: MouseEvent) {
 }
 
 .chat-user-row.is-interactive:hover {
-  background: var(--messenger-action-hover-bg, rgba(60, 60, 67, 0.08));
+  background: var(--messenger-action-hover-bg);
 }
 
 .chat-user-row.is-selected {
   border-color: transparent;
-  background: var(--ds-primary-50, #fffbeb);
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
 }
 
 .chat-user-row.is-disabled {
@@ -141,12 +143,13 @@ function handleClick(event: MouseEvent) {
 }
 
 .chat-user-row__avatar {
-  width: 48px;
-  height: 48px;
+  width: var(--messenger-touch-target, 48px);
+  height: var(--messenger-touch-target, 48px);
+  min-width: var(--messenger-touch-target, 48px);
   border-radius: 50%;
   overflow: hidden;
-  background: var(--ds-primary-100, #fef3c7);
-  color: var(--ds-primary-700, #b45309);
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -172,7 +175,12 @@ function handleClick(event: MouseEvent) {
 .chat-user-row__title {
   font-size: 0.96rem;
   font-weight: 900;
-  color: #0f172a;
+  color: var(--md-sys-color-on-surface);
+}
+
+.chat-user-row.is-selected .chat-user-row__title,
+.chat-user-row.is-selected .chat-user-row__subtitle {
+  color: var(--md-sys-color-on-primary-container);
 }
 
 .chat-user-row__title.has-badges {
@@ -191,7 +199,7 @@ function handleClick(event: MouseEvent) {
 
 .chat-user-row__subtitle {
   font-size: 0.76rem;
-  color: #64748b;
+  color: var(--md-sys-color-on-surface-variant);
   line-height: 1.7;
   white-space: nowrap;
   overflow: hidden;
@@ -204,42 +212,34 @@ function handleClick(event: MouseEvent) {
   justify-content: center;
   min-height: 18px;
   padding: 0 7px;
-  border-radius: 999px;
+  border-radius: var(--md-sys-shape-corner-full);
   font-size: 0.58rem;
   font-weight: 800;
   line-height: 1;
   direction: ltr;
 }
 
-.chat-user-row__badge.admin {
-  background: rgba(245, 158, 11, 0.14);
-  color: #b45309;
+.chat-user-row__badge.admin,
+.chat-user-row__badge.target,
+.chat-user-row__badge.info {
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
 }
 
 .chat-user-row__badge.member,
 .chat-user-row__badge.muted {
-  background: rgba(148, 163, 184, 0.16);
-  color: #475569;
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface-variant);
 }
 
 .chat-user-row__badge.creator {
-  background: rgba(34, 197, 94, 0.12);
-  color: #15803d;
-}
-
-.chat-user-row__badge.target {
-  background: rgba(245, 158, 11, 0.14);
-  color: var(--ds-primary-700, #b45309);
+  background: var(--md-ext-color-success-container);
+  color: var(--md-ext-color-on-success-container);
 }
 
 .chat-user-row__badge.danger {
-  background: rgba(239, 68, 68, 0.12);
-  color: #b91c1c;
-}
-
-.chat-user-row__badge.info {
-  background: rgba(245, 158, 11, 0.14);
-  color: var(--ds-primary-700, #b45309);
+  background: color-mix(in srgb, var(--md-sys-color-error) 16%, transparent);
+  color: var(--md-sys-color-error);
 }
 
 .chat-user-row__trailing {
@@ -259,12 +259,12 @@ function handleClick(event: MouseEvent) {
 
 :deep(.chat-user-row__action-btn) {
   min-width: 82px;
-  min-height: var(--ds-native-row-min-height, 48px);
+  min-height: var(--messenger-touch-target, 48px);
   padding: 0 12px;
   border: 0;
   border-radius: 12px;
-  background: rgba(226, 232, 240, 0.92);
-  color: #334155;
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface);
   font: inherit;
   font-size: 0.74rem;
   font-weight: 800;
@@ -273,21 +273,22 @@ function handleClick(event: MouseEvent) {
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  transition: background-color 0.18s ease, color 0.18s ease;
+  transition: background-color var(--messenger-motion-standard, 180ms) ease, color var(--messenger-motion-standard, 180ms) ease;
 }
 
 :deep(.chat-user-row__action-btn:hover) {
   transform: none;
+  background: color-mix(in srgb, var(--md-sys-color-on-surface) 12%, var(--md-sys-color-surface-container-high));
 }
 
 :deep(.chat-user-row__action-btn--primary) {
-  background: var(--ds-primary-100, #fef3c7);
-  color: var(--ds-primary-700, #b45309);
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
 }
 
 :deep(.chat-user-row__action-btn--danger) {
-  background: rgba(254, 226, 226, 0.96);
-  color: #b91c1c;
+  background: color-mix(in srgb, var(--md-sys-color-error) 16%, var(--md-sys-color-surface-container-high));
+  color: var(--md-sys-color-error);
 }
 
 :deep(.chat-user-row__action-btn:disabled) {
@@ -308,6 +309,13 @@ function handleClick(event: MouseEvent) {
 
   :deep(.chat-user-row__action-btn) {
     min-width: 76px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-user-row,
+  :deep(.chat-user-row__action-btn) {
+    transition: none;
   }
 }
 </style>

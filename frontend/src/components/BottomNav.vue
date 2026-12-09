@@ -4,9 +4,11 @@ import { useRoute } from 'vue-router'
 import { BriefcaseBusiness, Home, MessageCircle, Menu, Store, UserRound, X } from 'lucide-vue-next'
 import {
   currentUserSummary,
+  isAdminRole,
   isAuthoritativeCurrentUserSummary,
   primeCurrentUserSummary,
 } from '../utils/currentUser'
+import { vRipple } from '../directives/ripple'
 import { useNotificationStore } from '../stores/notifications'
 import { isMarketRuntimeClosed, startMarketRuntimeUpdates, stopMarketRuntimeUpdates } from '../composables/useMarketRuntime'
 
@@ -226,7 +228,6 @@ const baseItems = [
       'profile',
       'settings',
       'notifications',
-      'public-profile',
     ],
   },
 ]
@@ -240,7 +241,10 @@ const navItems = computed(() => {
       return false
     if (
       item.name === 'operations' &&
-      (!hasResolvedUser.value || isAccountant.value || isCustomer.value)
+      (!hasResolvedUser.value ||
+        isAccountant.value ||
+        isCustomer.value ||
+        (isInactiveAccount.value && !isAdminRole(currentUserSummary.value?.role)))
     )
       return false
     return true
@@ -351,6 +355,7 @@ const fabButtonLabel = computed(() => (isExpanded.value ? 'بستن ناوبری
         </div>
         <router-link
           v-else
+          v-ripple
           :to="item.path"
           class="nav-item"
           :class="{
@@ -373,6 +378,14 @@ const fabButtonLabel = computed(() => (isExpanded.value ? 'بستن ناوبری
             <div v-if="item.name === 'messenger' && notificationStore.chatUnreadCount > 0" class="nav-unread-badge" :class="{ 'has-mention': notificationStore.unreadMentionCount > 0 }">
               <span v-if="notificationStore.unreadMentionCount > 0" class="mention-at">@</span>
               {{ notificationStore.chatUnreadCount > 99 ? '99+' : notificationStore.chatUnreadCount }}
+            </div>
+            <!-- Unread indicator for the Account hub -->
+            <div
+              v-else-if="item.name === 'account' && notificationStore.appUnreadCount > 0"
+              class="nav-app-unread-badge"
+              aria-hidden="true"
+            >
+              {{ notificationStore.appUnreadCount > 99 ? '99+' : notificationStore.appUnreadCount }}
             </div>
           </div>
           <span
@@ -421,6 +434,7 @@ const fabButtonLabel = computed(() => (isExpanded.value ? 'بستن ناوبری
           </div>
           <router-link
             v-else
+            v-ripple
             :to="item.path"
             class="fab-item"
             :class="{ active: isActiveNavItem(item), 'market-closed': item.name === 'market' && isMarketClosed }"
@@ -432,6 +446,13 @@ const fabButtonLabel = computed(() => (isExpanded.value ? 'بستن ناوبری
               <div v-if="item.name === 'messenger' && notificationStore.chatUnreadCount > 0" class="fab-unread-badge" :class="{ 'has-mention': notificationStore.unreadMentionCount > 0 }">
                  <span v-if="notificationStore.unreadMentionCount > 0" class="mention-at">@</span>
                  {{ notificationStore.chatUnreadCount > 9 ? '9+' : notificationStore.chatUnreadCount }}
+              </div>
+              <div
+                v-else-if="item.name === 'account' && notificationStore.appUnreadCount > 0"
+                class="fab-app-unread-badge"
+                aria-hidden="true"
+              >
+                {{ notificationStore.appUnreadCount > 9 ? '9+' : notificationStore.appUnreadCount }}
               </div>
             </div>
             <span class="fab-label">
@@ -446,6 +467,7 @@ const fabButtonLabel = computed(() => (isExpanded.value ? 'بستن ناوبری
     <!-- Toggle button -->
     <button 
       type="button"
+      v-ripple
       class="fab-btn" 
       @click="toggleNav" 
       @mousedown="onDragStart"
@@ -470,9 +492,8 @@ const fabButtonLabel = computed(() => (isExpanded.value ? 'بستن ناوبری
 .bottom-nav-wrapper {
   position: fixed;
   bottom: 0;
-  left: 0;
-  right: 0;
-  z-index: 50;
+  inset-inline: 0;
+  z-index: var(--md-sys-z-nav, 40);
   padding: 0;
   pointer-events: none;
 }
@@ -480,17 +501,16 @@ const fabButtonLabel = computed(() => (isExpanded.value ? 'بستن ناوبری
 .bottom-nav-bar {
   max-width: none;
   margin: 0;
-  min-height: 56px;
+  min-height: var(--md-sys-nav-bar-height, 80px);
   display: flex;
   align-items: center;
   justify-content: space-around;
-  padding: 0.25rem 0.25rem calc(0.25rem + var(--ds-safe-area-bottom, env(safe-area-inset-bottom, 0px)));
+  gap: 0.25rem;
+  padding: 0.35rem 0.5rem calc(0.35rem + var(--ds-safe-area-bottom, 0px));
   border-radius: 0;
-  background: rgba(249, 249, 249, 0.94);
-  backdrop-filter: saturate(180%) blur(16px);
-  -webkit-backdrop-filter: saturate(180%) blur(16px);
+  background: var(--md-sys-color-surface-container);
   border: 0;
-  border-top: 1px solid var(--ds-native-hairline, rgba(60, 60, 67, 0.18));
+  border-top: 1px solid var(--md-sys-color-outline-variant);
   box-shadow: none;
   pointer-events: auto;
 }
@@ -501,12 +521,15 @@ const fabButtonLabel = computed(() => (isExpanded.value ? 'بستن ناوبری
   display: flex;
   flex-direction: column;
   align-items: center;
+  justify-content: center;
   gap: 0.2rem;
-  padding: 0.4rem 0.5rem;
-  border-radius: var(--ds-radius-md);
+  padding: 0.25rem 0.5rem;
+  border-radius: var(--md-sys-shape-corner-full);
   text-decoration: none;
-  color: var(--ds-text-placeholder);
-  transition: all 0.25s;
+  color: var(--md-sys-color-on-surface-variant);
+  transition:
+    color var(--md-sys-motion-duration-short3) var(--md-sys-motion-easing-standard),
+    background-color var(--md-sys-motion-duration-short3) var(--md-sys-motion-easing-standard);
   -webkit-tap-highlight-color: transparent;
   position: relative;
   cursor: pointer;
@@ -514,21 +537,28 @@ const fabButtonLabel = computed(() => (isExpanded.value ? 'بستن ناوبری
 .nav-item * {
   pointer-events: none;
 }
-.nav-item.active { color: var(--ds-primary-600); }
-.nav-item.disabled { opacity: 0.4; cursor: default; }
+.nav-item.active { color: var(--md-sys-color-on-surface); }
+.nav-item.disabled { opacity: 0.38; cursor: default; }
+.nav-item:focus-visible {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: 2px;
+}
 
 .nav-icon-wrap {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 36px;
-  height: 36px;
-  border-radius: var(--ds-radius-md);
-  transition: all 0.25s;
+  width: 64px;
+  height: 32px;
+  border-radius: var(--md-sys-shape-corner-full);
+  transition:
+    background-color var(--md-sys-motion-duration-short3) var(--md-sys-motion-easing-standard),
+    color var(--md-sys-motion-duration-short3) var(--md-sys-motion-easing-standard);
 }
 .icon-active {
-  background: var(--ds-primary-50);
-  color: var(--ds-primary-600);
+  background: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
 }
 
 .nav-label {
@@ -546,18 +576,18 @@ const fabButtonLabel = computed(() => (isExpanded.value ? 'بستن ناوبری
 }
 
 .market-closed-text {
-  color: var(--ds-danger-600);
+  color: var(--md-sys-color-error);
   font-size: 0.56rem;
   font-weight: 800;
 }
 
 .nav-item.market-closed .nav-icon-wrap {
-  background: var(--ds-danger-50);
-  color: var(--ds-danger-600);
+  background: var(--md-sys-color-error-container);
+  color: var(--md-sys-color-on-error-container);
 }
 
 .nav-item.market-closed.active {
-  color: var(--ds-danger-600);
+  color: var(--md-sys-color-error);
 }
 
 .soon-dot {
@@ -568,79 +598,123 @@ const fabButtonLabel = computed(() => (isExpanded.value ? 'بستن ناوبری
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: var(--ds-primary-500, #f59e0b);
+  background: var(--md-sys-color-primary);
 }
 
 /* ═══ Unread Badges ═══ */
-.nav-unread-badge {
+.nav-unread-badge,
+.nav-app-unread-badge {
   position: absolute;
-  top: -4px;
-  right: -6px;
-  background: var(--ds-danger-500);
-  color: white;
+  top: 0;
+  inset-inline-end: 10px;
+  background: var(--md-sys-color-error);
+  color: var(--md-sys-color-on-error);
   font-size: 0.65rem;
   font-weight: 700;
   min-width: 16px;
   height: 16px;
-  border-radius: 8px;
+  border-radius: var(--md-sys-shape-corner-full);
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 0 4px;
-  border: 1.5px solid var(--ds-bg-card);
-  box-shadow: var(--ds-shadow-sm);
-  z-index: 10;
+  border: 2px solid var(--md-sys-color-surface-container);
+  z-index: 1;
+}
+
+.nav-app-unread-badge {
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
 }
 
 .nav-unread-badge.has-mention,
 .fab-unread-badge.has-mention {
-  background: #7c3aed !important;
-  box-shadow: 0 0 8px rgba(124, 58, 237, 0.6);
+  background: var(--md-sys-color-tertiary) !important;
+  color: var(--md-sys-color-on-tertiary);
   animation: pulse-mention 2s infinite;
 }
 
 .mention-at {
   font-size: 0.6rem;
-  margin-right: 1px;
+  margin-inline-end: 1px;
   font-weight: 800;
 }
 
 @keyframes pulse-mention {
   0% {
     transform: scale(1);
-    box-shadow: 0 0 0 0 rgba(124, 58, 237, 0.7);
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--md-sys-color-tertiary) 70%, transparent);
   }
   70% {
     transform: scale(1.05);
-    box-shadow: 0 0 0 6px rgba(124, 58, 237, 0);
+    box-shadow: 0 0 0 6px color-mix(in srgb, var(--md-sys-color-tertiary) 0%, transparent);
   }
   100% {
     transform: scale(1);
-    box-shadow: 0 0 0 0 rgba(124, 58, 237, 0);
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--md-sys-color-tertiary) 0%, transparent);
   }
 }
 
-.fab-unread-badge {
+.fab-unread-badge,
+.fab-app-unread-badge {
   position: absolute;
   top: -6px;
-  right: -8px;
-  background: var(--ds-danger-500);
-  color: white;
+  inset-inline-end: -8px;
+  background: var(--md-sys-color-error);
+  color: var(--md-sys-color-on-error);
   font-size: 0.6rem;
   font-weight: 700;
   min-width: 14px;
   height: 14px;
-  border-radius: 7px;
+  border-radius: var(--md-sys-shape-corner-full);
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 0 3px;
-  border: 1px solid var(--ds-bg-card);
-  z-index: 10;
+  border: 1px solid var(--md-sys-color-surface-container-high);
+  z-index: 1;
+}
+
+.fab-app-unread-badge {
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
 }
 
 .relative {
   position: relative;
+}
+
+/* ═══ Adaptive M3 layout: Navigation Rail from 1024px up ═══ */
+@media (min-width: 1024px) {
+  .bottom-nav-wrapper {
+    top: 0;
+    bottom: 0;
+    inset-inline-start: 0;
+    inset-inline-end: auto;
+    width: var(--md-sys-nav-rail-width, 88px);
+  }
+
+  .bottom-nav-bar {
+    flex-direction: column;
+    justify-content: flex-start;
+    align-items: center;
+    padding-top: 1.5rem;
+    padding-bottom: calc(var(--ds-safe-area-bottom, 0px) + 1.5rem);
+    gap: 0.75rem;
+    height: 100%;
+    background: var(--md-sys-color-surface-container-low);
+    border-top: 0;
+    border-inline-end: 1px solid var(--md-sys-color-outline-variant);
+  }
+
+  .nav-item {
+    width: 100%;
+  }
+
+  .nav-icon-wrap {
+    width: 56px;
+    height: 32px;
+  }
 }
 
 /* ═══════════════════════════════
@@ -650,35 +724,38 @@ const fabButtonLabel = computed(() => (isExpanded.value ? 'بستن ناوبری
   position: fixed;
   bottom: 1rem;
   left: 1rem;
-  z-index: 50;
+  z-index: var(--md-sys-z-fab, 45);
   touch-action: none;
   user-select: none;
 }
 
 .fab-container--market {
-  bottom: calc(7rem + env(safe-area-inset-bottom, 0px));
+  bottom: calc(7rem + var(--ds-safe-area-bottom, 0px));
 }
 
 .fab-overlay {
   position: fixed;
   inset: 0;
-  background: rgba(0,0,0,0.2);
+  background: var(--md-sys-color-scrim);
   z-index: -1;
 }
 
 .fab-btn {
   width: var(--ds-native-row-min-height, 48px);
   height: var(--ds-native-row-min-height, 48px);
-  border-radius: 14px;
+  border-radius: var(--md-sys-shape-corner-large, 16px);
   border: none;
-  background: var(--ds-bg-card);
-  color: var(--ds-text-muted);
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface-variant);
   display: flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  box-shadow: 0 2px 12px rgba(0,0,0,0.12);
-  transition: all 0.3s cubic-bezier(0.16, 1, 0.3, 1);
+  box-shadow: var(--md-sys-elevation-level3);
+  transition:
+    background-color var(--md-sys-motion-duration-short3) var(--md-sys-motion-easing-standard),
+    color var(--md-sys-motion-duration-short3) var(--md-sys-motion-easing-standard),
+    transform var(--md-sys-motion-duration-short2) var(--md-sys-motion-easing-emphasized);
   -webkit-tap-highlight-color: transparent;
   touch-action: none;
 }
@@ -690,19 +767,24 @@ const fabButtonLabel = computed(() => (isExpanded.value ? 'بستن ناوبری
 .fab-btn:active {
   transform: scale(0.9);
 }
+.fab-btn:focus-visible {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: 2px;
+}
 .fab-open {
-  background: var(--ds-primary-500);
-  color: white;
-  box-shadow: 0 4px 16px rgba(245, 158, 11, 0.3);
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
 }
 
 .fab-nav {
   position: absolute;
-  background: var(--ds-bg-card);
-  border-radius: var(--ds-radius-lg);
+  z-index: var(--md-sys-z-menu, 60);
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface);
+  border-radius: var(--md-sys-shape-corner-large, 16px);
   padding: 0.5rem;
-  box-shadow: 0 4px 24px rgba(0,0,0,0.12);
-  border: 1px solid rgba(0,0,0,0.04);
+  box-shadow: var(--md-sys-elevation-level3);
+  border: 1px solid var(--md-sys-color-outline-variant);
   display: flex;
   flex-direction: column;
   gap: 0.15rem;
@@ -733,12 +815,14 @@ const fabButtonLabel = computed(() => (isExpanded.value ? 'بستن ناوبری
   align-items: center;
   gap: 0.75rem;
   padding: 0.6rem 0.75rem;
-  border-radius: var(--ds-radius-md);
+  border-radius: var(--md-sys-shape-corner-full);
   text-decoration: none;
-  color: var(--ds-text-muted);
+  color: var(--md-sys-color-on-surface-variant);
   font-size: 0.8rem;
   font-weight: 600;
-  transition: all 0.2s;
+  transition:
+    background-color var(--md-sys-motion-duration-short3) var(--md-sys-motion-easing-standard),
+    color var(--md-sys-motion-duration-short3) var(--md-sys-motion-easing-standard);
   -webkit-tap-highlight-color: transparent;
   cursor: pointer;
 }
@@ -746,20 +830,25 @@ const fabButtonLabel = computed(() => (isExpanded.value ? 'بستن ناوبری
   pointer-events: none;
 }
 .fab-item:active {
-  background: var(--ds-bg-page);
+  background: color-mix(in srgb, var(--md-sys-color-on-surface) 12%, transparent);
+}
+.fab-item:focus-visible {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: 2px;
 }
 .fab-item.active {
-  color: var(--ds-primary-600);
-  background: var(--ds-primary-50);
+  color: var(--md-sys-color-on-secondary-container);
+  background: var(--md-sys-color-secondary-container);
 }
 .fab-item.market-closed {
-  color: var(--ds-danger-600);
+  color: var(--md-sys-color-error);
 }
 .fab-item.market-closed.active {
-  background: var(--ds-danger-50);
+  background: var(--md-sys-color-error-container);
+  color: var(--md-sys-color-on-error-container);
 }
 .fab-item.disabled {
-  opacity: 0.4;
+  opacity: 0.38;
   cursor: default;
 }
 
@@ -775,9 +864,9 @@ const fabButtonLabel = computed(() => (isExpanded.value ? 'بستن ناوبری
   align-items: center;
   justify-content: center;
   padding: 0.1rem 0.36rem;
-  border-radius: 999px;
-  background: var(--ds-danger-50);
-  color: var(--ds-danger-700);
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--md-sys-color-error-container);
+  color: var(--md-sys-color-on-error-container);
   font-size: 0.66rem;
   font-weight: 800;
 }

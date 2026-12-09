@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { AppSettlementBadge, AppStatusBadge } from './ui'
+import { useOverlayA11y } from './ui/useOverlayA11y'
 import type { SettlementType } from '../utils/settlementType'
 
 type ParsedOfferPreview = {
@@ -96,30 +97,35 @@ function handleConfirmClick() {
   emit('confirm')
 }
 
-function handlePreviewEscape(event: KeyboardEvent) {
-  if (event.key !== 'Escape' || props.submitting) return
-  event.preventDefault()
-  emit('cancel')
-}
-
-if (typeof document !== 'undefined') {
-  document.addEventListener('keydown', handlePreviewEscape)
-}
-
-onBeforeUnmount(() => {
-  if (typeof document !== 'undefined') {
-    document.removeEventListener('keydown', handlePreviewEscape)
-  }
+const dialogRef = ref<HTMLElement | null>(null)
+const previewOpen = computed(() => true)
+const { titleId } = useOverlayA11y({
+  open: previewOpen,
+  description: computed(() => undefined),
+  containerRef: dialogRef,
+  close: () => {
+    if (props.submitting) return
+    emit('cancel')
+  },
+  closeOnEscape: computed(() => !props.submitting),
 })
 </script>
 
 <template>
   <div class="offer-preview-overlay" @click.self="emit('cancel')">
-    <div class="offer-preview-card" data-test="offer-preview-card" role="dialog" aria-modal="true" aria-labelledby="offer-preview-title">
+    <div
+      ref="dialogRef"
+      class="offer-preview-card"
+      data-test="offer-preview-card"
+      role="dialog"
+      aria-modal="true"
+      :aria-labelledby="titleId"
+      tabindex="-1"
+    >
       <div class="offer-preview-header">
         <div>
           <p class="offer-preview-kicker">{{ warning ? 'هشدار قبل از انتشار' : 'قبل از انتشار' }}</p>
-          <h2 id="offer-preview-title">{{ warning ? warning.title : 'پیش‌نمایش لفظ' }}</h2>
+          <h2 :id="titleId">{{ warning ? warning.title : 'پیش‌نمایش لفظ' }}</h2>
         </div>
         <button type="button" class="offer-preview-close" data-test="offer-preview-close" @click="emit('cancel')" aria-label="بستن پیش‌نمایش">×</button>
       </div>
@@ -200,21 +206,46 @@ onBeforeUnmount(() => {
   inset: 0;
   z-index: 1200;
   display: flex;
-  align-items: center;
+  align-items: flex-end;
   justify-content: center;
-  padding: 1rem;
-  background: rgba(15, 23, 42, 0.52);
+  padding: 0;
+  background: var(--md-sys-color-scrim);
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
 }
 
 .offer-preview-card {
-  width: min(100%, 30rem);
-  border-radius: 1.25rem;
-  background: var(--ds-bg-card, #ffffff);
-  border: 1px solid var(--ds-border-light, rgba(148, 163, 184, 0.25));
-  box-shadow: 0 28px 80px rgba(15, 23, 42, 0.24);
-  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-height: 90dvh;
+  overflow-y: auto;
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  border-radius: 28px 28px 0 0;
+  background: var(--md-sys-color-surface-container-low);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-block-end: 0;
+  box-shadow: var(--md-sys-elevation-level3);
+}
+
+.offer-preview-card:focus-visible {
+  outline: 2px solid var(--ds-primary-800);
+  outline-offset: 2px;
+}
+
+@media (min-width: 640px) {
+  .offer-preview-overlay {
+    align-items: center;
+    padding: 1rem;
+  }
+
+  .offer-preview-card {
+    width: min(100%, 30rem);
+    max-height: 90dvh;
+    padding-bottom: 0;
+    border-radius: 28px;
+    border-block-end: 1px solid var(--md-sys-color-outline-variant);
+  }
 }
 
 .offer-preview-header {
@@ -222,33 +253,40 @@ onBeforeUnmount(() => {
   align-items: flex-start;
   justify-content: space-between;
   gap: 1rem;
-  padding: 1.25rem 1.25rem 1rem;
+  padding: 1.1rem 1.15rem 0.9rem;
 }
 
 .offer-preview-kicker {
   margin: 0 0 0.2rem;
   font-size: 0.78rem;
   font-weight: 700;
-  color: var(--ds-accent, #b45309);
+  color: var(--md-sys-color-primary);
 }
 
 .offer-preview-header h2 {
   margin: 0;
   font-size: 1.05rem;
   font-weight: 800;
-  color: var(--ds-text-primary, #0f172a);
+  color: var(--md-sys-color-on-surface);
 }
 
 .offer-preview-close {
-  width: 2.75rem;
-  height: 2.75rem;
-  min-width: 44px;
-  min-height: 44px;
-  border-radius: 999px;
-  border: 1px solid var(--ds-border-light, rgba(148, 163, 184, 0.25));
-  background: var(--ds-bg-page, #f8fafc);
-  color: var(--ds-text-secondary, #475569);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 48px;
+  min-height: 48px;
+  border-radius: var(--md-sys-shape-corner-full);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background: var(--md-sys-color-surface-container);
+  color: var(--md-sys-color-on-surface-variant);
   font-size: 1.2rem;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.offer-preview-close:hover {
+  background: var(--md-sys-color-surface-container-high);
 }
 
 .offer-preview-close:focus-visible,
@@ -267,18 +305,18 @@ onBeforeUnmount(() => {
   margin: 0;
   font-size: 0.86rem;
   line-height: 1.7;
-  color: var(--ds-text-primary, #0f172a);
+  color: var(--md-sys-color-on-surface);
 }
 
 .offer-preview-body {
-  padding: 0 1.25rem 1.25rem;
+  padding: 0 1.15rem 1.15rem;
 }
 
 .offer-preview-bubble {
   padding: 1rem;
-  border-radius: 1rem;
-  background: linear-gradient(135deg, rgba(245, 158, 11, 0.12), rgba(251, 191, 36, 0.04));
-  border: 1px solid rgba(245, 158, 11, 0.16);
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-sys-color-surface-container);
+  border: 1px solid var(--md-sys-color-outline-variant);
 }
 
 .offer-preview-badges {
@@ -292,23 +330,23 @@ onBeforeUnmount(() => {
   font-size: 1rem;
   font-weight: 800;
   line-height: 1.9;
-  color: var(--ds-text-primary, #0f172a);
+  color: var(--md-sys-color-on-surface);
 }
 
 .offer-preview-notes {
   margin-top: 0.65rem;
   font-size: 0.92rem;
   line-height: 1.75;
-  color: var(--ds-text-secondary, #475569);
+  color: var(--md-sys-color-on-surface-variant);
 }
 
 .offer-inference-shadow {
   margin-top: 0.9rem;
   padding: 0.9rem 1rem;
-  border: 1px dashed rgba(14, 116, 144, 0.34);
-  border-radius: 0.95rem;
-  background: rgba(14, 116, 144, 0.07);
-  color: #155e75;
+  border: 1px dashed color-mix(in srgb, var(--md-ext-color-info) 42%, transparent);
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-ext-color-info-container);
+  color: var(--md-ext-color-on-info-container);
 }
 
 .offer-inference-shadow-heading {
@@ -327,8 +365,8 @@ onBeforeUnmount(() => {
 
 .offer-inference-shadow-heading span {
   padding: 0.12rem 0.45rem;
-  border-radius: 999px;
-  background: rgba(14, 116, 144, 0.12);
+  border-radius: var(--md-sys-shape-corner-full);
+  background: color-mix(in srgb, var(--md-ext-color-on-info-container) 10%, transparent);
   font-size: 0.73rem;
   font-weight: 700;
 }
@@ -341,16 +379,17 @@ onBeforeUnmount(() => {
 }
 
 .offer-inference-shadow-candidates {
-  color: #0f766e;
+  color: var(--md-ext-color-on-info-container);
   font-weight: 700;
 }
 
 .offer-preview-error {
   margin-top: 0.9rem;
   padding: 0.85rem 1rem;
-  border-radius: 0.9rem;
-  background: rgba(239, 68, 68, 0.1);
-  color: #b91c1c;
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-sys-color-error-container);
+  border: 1px solid color-mix(in srgb, var(--md-sys-color-error) 42%, transparent);
+  color: var(--md-sys-color-on-error-container);
   font-size: 0.9rem;
   line-height: 1.7;
 }
@@ -358,10 +397,10 @@ onBeforeUnmount(() => {
 .offer-preview-warning {
   margin-top: 0.9rem;
   padding: 0.95rem 1rem;
-  border-radius: 0.95rem;
-  background: rgba(245, 158, 11, 0.12);
-  border: 1px solid rgba(245, 158, 11, 0.24);
-  color: #92400e;
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-ext-color-warning-container);
+  border: 1px solid color-mix(in srgb, var(--md-ext-color-warning) 42%, transparent);
+  color: var(--md-ext-color-on-warning-container);
 }
 
 .offer-preview-warning-title {
@@ -379,7 +418,7 @@ onBeforeUnmount(() => {
 }
 
 .offer-preview-warning-meta strong {
-  color: #78350f;
+  color: var(--md-ext-color-on-warning-container);
 }
 
 .offer-preview-warning-hint {
@@ -390,37 +429,66 @@ onBeforeUnmount(() => {
 
 .offer-preview-actions {
   display: flex;
-  gap: 0.75rem;
-  padding: 0 1.25rem 1.25rem;
+  flex-wrap: wrap;
+  gap: 0.65rem;
+  padding: 0 1.15rem 1.15rem;
 }
 
 .offer-preview-actions button {
-  flex: 1;
-  min-height: 3rem;
-  border-radius: 0.95rem;
+  flex: 1 1 auto;
+  min-width: 48px;
+  min-height: 48px;
+  border-radius: var(--md-sys-shape-corner-large);
   font-weight: 800;
+  cursor: pointer;
+  transition: filter 0.18s ease, transform 0.18s ease;
 }
 
 .offer-preview-cancel {
-  background: var(--ds-bg-page, #f8fafc);
-  border: 1px solid var(--ds-border-light, rgba(148, 163, 184, 0.25));
-  color: var(--ds-text-secondary, #475569);
+  background: var(--md-sys-color-surface-container);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  color: var(--md-sys-color-on-surface-variant);
 }
 
 .offer-preview-edit {
-  background: rgba(245, 158, 11, 0.08);
-  border: 1px solid rgba(245, 158, 11, 0.16);
-  color: #b45309;
+  background: var(--md-sys-color-primary-container);
+  border: 1px solid color-mix(in srgb, var(--md-sys-color-primary) 32%, transparent);
+  color: var(--md-sys-color-on-primary-container);
 }
 
 .offer-preview-confirm {
-  background: linear-gradient(135deg, #d97706, #f59e0b);
-  color: #fff;
-  border: none;
-  box-shadow: 0 18px 40px rgba(217, 119, 6, 0.28);
+  background: var(--md-sys-color-primary);
+  border: 1px solid transparent;
+  color: var(--md-sys-color-on-primary);
+  box-shadow: var(--md-sys-elevation-level1);
+}
+
+.offer-preview-actions button:hover:not(:disabled) {
+  filter: brightness(1.04);
 }
 
 .offer-preview-actions button:disabled {
   opacity: 0.65;
+  cursor: not-allowed;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .offer-preview-actions button:active {
+    transform: scale(0.98);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .offer-preview-overlay,
+  .offer-preview-card,
+  .offer-preview-close,
+  .offer-preview-actions button {
+    transition: none;
+    animation: none;
+  }
+
+  .offer-preview-actions button:active {
+    transform: none;
+  }
 }
 </style>

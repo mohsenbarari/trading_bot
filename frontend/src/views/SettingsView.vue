@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { LogOut, Smartphone, Trash2 } from 'lucide-vue-next'
-import { useRoute, useRouter } from 'vue-router'
+import { useRoute } from 'vue-router'
 import OfferOvertimePreferencePanel from '../components/OfferOvertimePreferencePanel.vue'
 import {
   clearStorageFileCache,
@@ -16,12 +16,13 @@ import {
   AppErrorState,
   AppLoadingState,
   AppPage,
-  AppPageHeader,
   AppSectionCard,
   AppStatusBadge,
+  AppTopBar,
 } from '../components/ui'
 import { WorkspaceNotice } from '../components/workspace'
 import { forceLogout } from '../utils/auth'
+import { useSafeBack } from '../composables/useSafeBack'
 import {
   canEditOfferOvertimePreference,
   currentUserSummary,
@@ -101,7 +102,6 @@ function getSafeSessionError(kind: SecurityConfirmationKind, error: unknown): st
   return securitySafeCopy[kind]
 }
 
-const router = useRouter()
 const route = useRoute()
 const settingsPageRoot = ref<HTMLElement | null>(null)
 const STORAGE_CLEAR_RECEIPT_KEY = 'stage4_storage_cache_cleared'
@@ -212,13 +212,13 @@ const securityDialogTitle = computed(() => {
 })
 const securityDialogMessage = computed(() => {
   if (pendingSecurityConfirmation.value === 'terminate-session') {
-    return 'این نشست در همین سرور پایان یابد؟ لغو یا Escape هیچ تغییری ایجاد نمی‌کند.'
+    return 'این نشست پایان یابد؟'
   }
   if (pendingSecurityConfirmation.value === 'logout-others') {
-    return 'همه نشست‌های دیگر این سرور پایان می‌یابند؛ نشست فعلی این دستگاه باز می‌ماند. لغو یا Escape هیچ تغییری ایجاد نمی‌کند.'
+    return 'همه نشست‌های دیگر حساب شما پایان می‌یابند و نشست فعلی این دستگاه باز می‌ماند.'
   }
   if (pendingSecurityConfirmation.value === 'local-logout') {
-    return 'از حساب روی همین دستگاه خارج می‌شوید. نشست‌های دیگر تغییر نمی‌کنند. لغو یا Escape هیچ تغییری ایجاد نمی‌کند.'
+    return 'از حساب روی این دستگاه خارج می‌شوید. نشست‌های دیگر تغییر نمی‌کنند.'
   }
   return ''
 })
@@ -271,9 +271,7 @@ function canTerminateSession(session: AccountSession) {
   return currentSessionIsPrimary.value && !session.isCurrent && !session.isPrimary
 }
 
-function returnToAccount() {
-  void router.push({ name: 'account' })
-}
+const { goBack } = useSafeBack({ name: 'account' })
 
 function focusAfterRender(selector: string) {
   void nextTick(() => settingsPageRoot.value?.querySelector<HTMLElement>(selector)?.focus())
@@ -347,7 +345,7 @@ async function fetchSessions() {
         scope: 'list',
         operation: sessions.value.length > 0 ? 'background-refresh' : 'load-list',
         preserveExistingData: sessions.value.length > 0,
-        fallbackMessage: 'دریافت نشست‌های این سرور انجام نشد.',
+        fallbackMessage: 'دریافت نشست‌های فعال انجام نشد.',
       },
     })
     if (!Array.isArray(payload)) throw new Error('invalid_sessions_payload')
@@ -355,7 +353,7 @@ async function fetchSessions() {
     if (normalized.some((session) => session === null)) throw new Error('invalid_session_record')
     sessions.value = normalized as AccountSession[]
   } catch {
-    sessionsError.value = 'دریافت نشست‌های این سرور انجام نشد.'
+    sessionsError.value = 'دریافت نشست‌های فعال انجام نشد.'
   } finally {
     sessionsLoading.value = false
   }
@@ -411,7 +409,7 @@ async function confirmTerminateSession(session: AccountSession) {
       sessionId: session.id,
       tone: 'success',
       title: 'نشست پایان یافت',
-      message: 'نشست انتخاب‌شده در همین سرور پایان یافت.',
+      message: 'نشست انتخاب‌شده پایان یافت.',
     }
     focusAfterRender('.session-mutation-feedback')
   } catch (error) {
@@ -461,7 +459,7 @@ async function confirmLogoutOthers() {
     logoutOthersFeedback.value = {
       tone: 'success',
       title: 'نشست‌های دیگر پایان یافتند',
-      message: 'نشست‌های دیگر این سرور پایان یافتند. نشست فعلی این دستگاه حفظ شد.',
+      message: 'نشست‌های دیگر پایان یافتند و نشست فعلی این دستگاه حفظ شد.',
     }
     await fetchSessions()
     focusAfterRender('.logout-others-feedback')
@@ -596,16 +594,16 @@ watch(
 <template>
   <div ref="settingsPageRoot" class="ds-page settings-page">
     <AppPage narrow>
-      <AppPageHeader eyebrow="حساب" :title="pageTitle">
-        <template #back>
+      <AppTopBar class="settings-top-bar" :title="pageTitle" subtitle="حساب">
+        <template #leading>
           <AppBackButton
             class="settings-return-control"
             label="بازگشت به حساب"
             text="حساب"
-            @click="returnToAccount"
+            @click="goBack"
           />
         </template>
-      </AppPageHeader>
+      </AppTopBar>
 
       <AppLoadingState
         v-if="identityState === 'loading' && !hasIdentity"
@@ -675,7 +673,7 @@ watch(
         <template v-else-if="isSecurityRoute && canManageSessions">
           <AppSectionCard
             class="settings-section-card settings-security-card"
-            title="نشست‌های این سرور"
+            title="نشست‌های فعال"
           >
             <WorkspaceNotice
               class="session-authority-notice"
@@ -698,13 +696,13 @@ watch(
 
             <AppLoadingState
               v-if="sessionsLoading && sessions.length === 0"
-              label="در حال دریافت نشست‌های این سرور"
+              label="در حال دریافت نشست‌های فعال"
             />
 
             <AppErrorState
               v-if="sessionsError && sessions.length === 0"
               class="sessions-load-error"
-              title="نشست‌های این سرور دریافت نشد"
+              title="نشست‌های فعال دریافت نشد"
               :message="sessionsError"
             >
               <template #actions>
@@ -742,7 +740,7 @@ watch(
 
             <AppEmptyState
               v-if="!sessionsLoading && !sessionsError && sessions.length === 0"
-              title="نشستی در این سرور گزارش نشد"
+              title="نشستی گزارش نشد"
               message="این نتیجه فقط به همین سرور مربوط است."
               tone="info"
               role="status"
@@ -945,7 +943,12 @@ watch(
 
 <style scoped>
 .settings-page {
-  padding-bottom: calc(var(--ds-bottom-nav-height) + var(--ds-safe-area-bottom) + 4rem);
+  min-width: 0;
+  /* Bottom navigation / desktop rail clearance is owned by `App.vue`. */
+}
+
+.settings-top-bar {
+  margin-block-end: 0.5rem;
 }
 
 .settings-return-control {
@@ -973,14 +976,25 @@ watch(
   display: grid;
   gap: 0;
   overflow: hidden;
-  border-radius: 12px;
-  background: var(--ds-bg-card);
+  border-radius: var(--md-sys-shape-corner-medium);
+  background: var(--md-sys-color-surface-container-lowest);
 }
 
 .session-card {
   padding: 0.85rem 1rem;
   background: transparent;
-  box-shadow: inset 0 -1px 0 var(--ds-native-hairline);
+  box-shadow: inset 0 -1px 0 var(--md-sys-color-outline-variant);
+}
+
+.sessions-list > .session-card:last-child {
+  box-shadow: none;
+}
+
+.storage-info {
+  gap: 0.75rem;
+  padding: 0.75rem 0.85rem;
+  border-radius: var(--md-sys-shape-corner-medium);
+  background: var(--md-sys-color-surface-container-low);
 }
 
 .session-card__main,
@@ -1000,18 +1014,18 @@ watch(
 .session-icon {
   width: 48px;
   height: 48px;
-  border-radius: var(--ds-radius-sm);
+  border-radius: var(--md-sys-shape-corner-medium);
   display: flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  background: var(--ds-bg-hover);
-  color: var(--ds-text-muted);
+  background: var(--md-sys-color-surface-container);
+  color: var(--md-sys-color-on-surface-variant);
 }
 
 .session-icon-primary {
-  background: var(--ds-primary-100);
-  color: var(--ds-primary-600);
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
 }
 
 .session-details {
@@ -1027,7 +1041,7 @@ watch(
 }
 
 .session-name {
-  color: var(--ds-text-primary);
+  color: var(--md-sys-color-on-surface);
   font-size: var(--ds-font-sm);
   font-weight: 900;
   overflow-wrap: anywhere;
@@ -1036,7 +1050,7 @@ watch(
 .session-meta,
 .storage-copy,
 .storage-label {
-  color: var(--ds-text-muted);
+  color: var(--md-sys-color-on-surface-variant);
   font-size: var(--ds-font-sm);
   line-height: 1.8;
 }
@@ -1056,7 +1070,7 @@ watch(
 }
 
 .storage-value {
-  color: var(--ds-text-primary);
+  color: var(--md-sys-color-on-surface);
   font-size: var(--ds-font-lg);
   font-weight: 900;
   flex-shrink: 0;

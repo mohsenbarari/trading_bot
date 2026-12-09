@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import OperationsView from './OperationsView.vue'
@@ -21,7 +23,6 @@ vi.mock('vue-router', () => ({
 vi.mock('../utils/currentUser', () => ({
   currentUserSummary: operationsViewMocks.currentUserSummary,
   loadCurrentUserSummary: operationsViewMocks.loadCurrentUserSummaryMock,
-  isAdminRole: (role: string | null | undefined) => role === 'مدیر ارشد' || role === 'مدیر میانی',
   isAuthoritativeCurrentUserSummary: (value: Record<string, unknown> | null | undefined) =>
     Boolean(
       value &&
@@ -32,6 +33,11 @@ vi.mock('../utils/currentUser', () => ({
         typeof value.is_customer === 'boolean',
     ),
 }))
+
+const operationsViewSource = readFileSync(
+  resolve(process.cwd(), 'src/views/OperationsView.vue'),
+  'utf8',
+)
 
 async function mountView() {
   const wrapper = mount(OperationsView)
@@ -47,6 +53,10 @@ function actionTitles(wrapper: ReturnType<typeof mount>) {
   return wrapper
     .findAll('.operations-action-tile')
     .map((action) => action.get('.ui-list-item__copy strong').text())
+}
+
+function setIdentity(identity: Record<string, unknown>) {
+  operationsViewMocks.currentUserSummary.value = identity
 }
 
 describe('OperationsView.vue', () => {
@@ -65,53 +75,182 @@ describe('OperationsView.vue', () => {
     }))
   })
 
-  it('renders the exact owner and management destinations for super admins without access summaries', async () => {
-    operationsViewMocks.currentUserSummary.value = {
+  it('renders the unified M3 hub chrome with the exact super-admin destinations', async () => {
+    setIdentity({
       id: 1,
       role: 'مدیر ارشد',
       account_status: 'active',
       is_customer: false,
       is_accountant: false,
-    }
+    })
 
     const wrapper = await mountView()
 
     expect(operationsViewMocks.loadCurrentUserSummaryMock).toHaveBeenCalledWith({ force: true })
-    expect(wrapper.find('.ds-workspace').exists()).toBe(true)
-    expect(wrapper.get('.ds-workspace').attributes('data-ui-system')).toBe('v2')
-    expect(wrapper.findAll('.ds-workspace-section')).toHaveLength(2)
+    expect(wrapper.find('.ui-page').exists()).toBe(true)
+    expect(wrapper.find('.ui-top-bar').exists()).toBe(true)
+    expect(wrapper.get('.ui-top-bar__title').text()).toBe('عملیات')
+    expect(wrapper.get('.ui-top-bar').classes()).toContain('ui-top-bar--static')
+    expect(wrapper.findAll('.ui-inset-group')).toHaveLength(2)
+    expect(wrapper.findAll('.ui-list-item').length).toBeGreaterThanOrEqual(8)
+    expect(wrapper.find('.ds-workspace').exists()).toBe(false)
     expect(actionTitles(wrapper)).toEqual([
       'مشتریان',
       'حسابداران',
       'ارسال دعوت‌نامه',
+      'ساخت کانال',
       'مدیریت کاربران',
       'مدیریت کالاها',
       'پیام‌های مدیریت',
       'تنظیمات سیستم',
     ])
+    expect(wrapper.text()).toContain('روابط کاری')
+    expect(wrapper.text()).toContain('مدیریت')
     expect(wrapper.text()).not.toMatch(/مسیر فعال|ابزار فعال|وضعیت دسترسی|بر اساس دسترسی/)
     expect(wrapper.find('.operations-header-action').exists()).toBe(false)
 
     await findAction(wrapper, 'مشتریان')!.trigger('click')
+    await findAction(wrapper, 'ساخت کانال')!.trigger('click')
     await findAction(wrapper, 'تنظیمات سیستم')!.trigger('click')
 
     expect(operationsViewMocks.routerPushMock).toHaveBeenNthCalledWith(1, {
       name: 'operations-customers',
     })
     expect(operationsViewMocks.routerPushMock).toHaveBeenNthCalledWith(2, {
+      name: 'admin-channels',
+    })
+    expect(operationsViewMocks.routerPushMock).toHaveBeenNthCalledWith(3, {
       name: 'admin-system',
     })
   })
 
+  it('renders only the two truthful relation destinations for a normal owner', async () => {
+    setIdentity({
+      id: 2,
+      role: 'عادی',
+      account_status: 'active',
+      is_customer: false,
+      is_accountant: false,
+    })
+
+    const wrapper = await mountView()
+
+    expect(actionTitles(wrapper)).toEqual(['مشتریان', 'حسابداران'])
+    expect(wrapper.findAll('.ui-inset-group')).toHaveLength(1)
+    expect(wrapper.text()).not.toMatch(/مدیریت کاربران|دسترسی مدیریتی|مسیر فعال|ابزار فعال/)
+  })
+
+  it('shows the bounded middle-manager destination set without super-admin tools', async () => {
+    setIdentity({
+      id: 22,
+      role: 'مدیر میانی',
+      account_status: 'active',
+      is_customer: false,
+      is_accountant: false,
+    })
+
+    const wrapper = await mountView()
+
+    expect(actionTitles(wrapper)).toEqual([
+      'مشتریان',
+      'حسابداران',
+      'ارسال دعوت‌نامه',
+      'مدیریت کاربران',
+    ])
+    expect(wrapper.text()).not.toMatch(/ساخت کانال|مدیریت کالاها|پیام‌های مدیریت|تنظیمات سیستم/)
+  })
+
+  it('drops owner relations for an inactive normal owner and keeps the Account continuation', async () => {
+    setIdentity({
+      id: 23,
+      role: 'عادی',
+      account_status: 'inactive',
+      is_customer: false,
+      is_accountant: false,
+    })
+
+    const wrapper = await mountView()
+
+    expect(actionTitles(wrapper)).toEqual([])
+    expect(wrapper.findAll('.ui-inset-group')).toHaveLength(0)
+    expect(wrapper.get('.operations-empty-state').text()).toContain('اقدام فعالی در این بخش ندارید')
+    expect(wrapper.text()).not.toMatch(/مشتریان|حسابداران|ارسال دعوت‌نامه|مدیریت کاربران/)
+
+    await wrapper.get('.operations-empty-state .ui-button').trigger('click')
+    expect(operationsViewMocks.routerPushMock).toHaveBeenCalledWith({ name: 'account' })
+  })
+
+  it('keeps every super-admin tool for an inactive admin while hiding owner relations', async () => {
+    setIdentity({
+      id: 24,
+      role: 'مدیر ارشد',
+      account_status: 'inactive',
+      is_customer: false,
+      is_accountant: false,
+    })
+
+    const wrapper = await mountView()
+
+    expect(actionTitles(wrapper)).toEqual([
+      'ارسال دعوت‌نامه',
+      'ساخت کانال',
+      'مدیریت کاربران',
+      'مدیریت کالاها',
+      'پیام‌های مدیریت',
+      'تنظیمات سیستم',
+    ])
+    expect(wrapper.findAll('.ui-inset-group')).toHaveLength(1)
+    expect(wrapper.text()).not.toMatch(/مشتریان|حسابداران/)
+    expect(wrapper.find('.operations-empty-state').exists()).toBe(false)
+  })
+
+  it('gives customer accounts one real continuation without owner or admin tiles', async () => {
+    setIdentity({
+      id: 3,
+      role: 'عادی',
+      account_status: 'active',
+      is_customer: true,
+      is_accountant: false,
+    })
+
+    const wrapper = await mountView()
+
+    expect(actionTitles(wrapper)).toEqual([])
+    expect(wrapper.findAll('.ui-inset-group')).toHaveLength(0)
+    expect(wrapper.get('.operations-empty-state').text()).toContain('اقدام فعالی در این بخش ندارید')
+    expect(wrapper.get('.operations-empty-state').attributes('role')).toBe('status')
+    expect(wrapper.text()).not.toMatch(/مشتریان|حسابداران|ارسال دعوت‌نامه|مدیریت کاربران/)
+
+    await wrapper.get('.operations-empty-state .ui-button').trigger('click')
+    expect(operationsViewMocks.routerPushMock).toHaveBeenCalledWith({ name: 'account' })
+  })
+
+  it('does not misclassify accountants as owners and keeps the same Account continuation', async () => {
+    setIdentity({
+      id: 4,
+      role: 'عادی',
+      account_status: 'active',
+      is_customer: false,
+      is_accountant: true,
+    })
+
+    const wrapper = await mountView()
+
+    expect(actionTitles(wrapper)).toEqual([])
+    expect(wrapper.findAll('.ui-inset-group')).toHaveLength(0)
+    expect(wrapper.get('.operations-empty-state').text()).toContain('رفتن به حساب')
+    expect(wrapper.text()).not.toMatch(/مشتریان|حسابداران|دسترسی|مجوز/)
+  })
+
   it('marks authoritative cached actions as stale while the initial refresh is pending', async () => {
     let resolveRefresh: ((value: Record<string, unknown>) => void) | null = null
-    operationsViewMocks.currentUserSummary.value = {
+    setIdentity({
       id: 11,
       role: 'مدیر ارشد',
       account_status: 'active',
       is_customer: false,
       is_accountant: false,
-    }
+    })
     operationsViewMocks.loadCurrentUserSummaryMock.mockImplementationOnce(
       () =>
         new Promise((resolve) => {
@@ -136,79 +275,6 @@ describe('OperationsView.vue', () => {
     expect(wrapper.find('.operations-identity-stale').exists()).toBe(false)
   })
 
-  it('shows only the two truthful relation destinations for a normal owner', async () => {
-    operationsViewMocks.currentUserSummary.value = {
-      id: 2,
-      role: 'عادی',
-      account_status: 'active',
-      is_customer: false,
-      is_accountant: false,
-    }
-
-    const wrapper = await mountView()
-
-    expect(actionTitles(wrapper)).toEqual(['مشتریان', 'حسابداران'])
-    expect(wrapper.findAll('.ds-workspace-section')).toHaveLength(1)
-    expect(wrapper.text()).not.toMatch(/مدیریت کاربران|دسترسی مدیریتی|مسیر فعال|ابزار فعال/)
-  })
-
-  it('shows the bounded middle-manager destination set without super-admin tools', async () => {
-    operationsViewMocks.currentUserSummary.value = {
-      id: 22,
-      role: 'مدیر میانی',
-      account_status: 'active',
-      is_customer: false,
-      is_accountant: false,
-    }
-
-    const wrapper = await mountView()
-
-    expect(actionTitles(wrapper)).toEqual([
-      'مشتریان',
-      'حسابداران',
-      'ارسال دعوت‌نامه',
-      'مدیریت کاربران',
-    ])
-    expect(wrapper.text()).not.toMatch(/مدیریت کالاها|پیام‌های مدیریت|تنظیمات سیستم/)
-  })
-
-  it('gives customer accounts one real continuation without owner or admin cards', async () => {
-    operationsViewMocks.currentUserSummary.value = {
-      id: 3,
-      role: 'عادی',
-      account_status: 'active',
-      is_customer: true,
-      is_accountant: false,
-    }
-
-    const wrapper = await mountView()
-
-    expect(actionTitles(wrapper)).toEqual([])
-    expect(wrapper.findAll('.ds-workspace-section')).toHaveLength(0)
-    expect(wrapper.get('.operations-empty-state').text()).toContain('اقدام فعالی در این بخش ندارید')
-    expect(wrapper.text()).not.toMatch(/مشتریان|حسابداران|ارسال دعوت‌نامه|مدیریت کاربران/)
-
-    await wrapper.get('.operations-empty-state .ui-button').trigger('click')
-    expect(operationsViewMocks.routerPushMock).toHaveBeenCalledWith({ name: 'account' })
-  })
-
-  it('does not misclassify accountants as owners and keeps the same Account continuation', async () => {
-    operationsViewMocks.currentUserSummary.value = {
-      id: 4,
-      role: 'عادی',
-      account_status: 'active',
-      is_customer: false,
-      is_accountant: true,
-    }
-
-    const wrapper = await mountView()
-
-    expect(actionTitles(wrapper)).toEqual([])
-    expect(wrapper.findAll('.ds-workspace-section')).toHaveLength(0)
-    expect(wrapper.get('.operations-empty-state').text()).toContain('رفتن به حساب')
-    expect(wrapper.text()).not.toMatch(/مشتریان|حسابداران|دسترسی|مجوز/)
-  })
-
   it('shows no invented actions before identity authority and offers a real retry', async () => {
     operationsViewMocks.loadCurrentUserSummaryMock
       .mockResolvedValueOnce({
@@ -218,13 +284,13 @@ describe('OperationsView.vue', () => {
         error: new Error('offline'),
       })
       .mockImplementationOnce(async () => {
-        operationsViewMocks.currentUserSummary.value = {
+        setIdentity({
           id: 7,
           role: 'عادی',
           account_status: 'active',
           is_customer: false,
           is_accountant: false,
-        }
+        })
         return {
           state: 'ready',
           source: 'network',
@@ -248,10 +314,10 @@ describe('OperationsView.vue', () => {
   })
 
   it('renders no actions for a role-only cached identity until authority is complete', async () => {
-    operationsViewMocks.currentUserSummary.value = {
+    setIdentity({
       id: 71,
       role: 'مدیر ارشد',
-    }
+    })
     operationsViewMocks.loadCurrentUserSummaryMock.mockResolvedValueOnce({
       state: 'ready',
       source: 'cache',
@@ -263,18 +329,18 @@ describe('OperationsView.vue', () => {
 
     expect(wrapper.find('.operations-identity-error').exists()).toBe(true)
     expect(actionTitles(wrapper)).toEqual([])
-    expect(wrapper.findAll('.ds-workspace-section')).toHaveLength(0)
+    expect(wrapper.findAll('.ui-inset-group')).toHaveLength(0)
     expect(wrapper.text()).not.toMatch(/مشتریان|حسابداران|تنظیمات سیستم/)
   })
 
   it('retains cached access with an explicit stale marker when refresh fails', async () => {
-    operationsViewMocks.currentUserSummary.value = {
+    setIdentity({
       id: 8,
       role: 'مدیر ارشد',
       account_status: 'active',
       is_customer: false,
       is_accountant: false,
-    }
+    })
     operationsViewMocks.loadCurrentUserSummaryMock.mockResolvedValueOnce({
       state: 'stale',
       source: 'cache',
@@ -286,5 +352,15 @@ describe('OperationsView.vue', () => {
 
     expect(wrapper.get('.operations-identity-stale').text()).toContain('اقدام‌های ذخیره‌شده قبلی')
     expect(findAction(wrapper, 'تنظیمات سیستم')?.exists()).toBe(true)
+  })
+
+  it('owns no duplicate bottom navigation clearance', () => {
+    expect(operationsViewSource).not.toMatch(/ds-bottom-nav-height/)
+    expect(operationsViewSource).not.toMatch(/padding-bottom:\s*calc\(/)
+    expect(operationsViewSource).not.toMatch(/ds-workspace/)
+    expect(operationsViewSource).toMatch(/AppTopBar/)
+    expect(operationsViewSource).toMatch(/AppInsetGroup/)
+    expect(operationsViewSource).toMatch(/AppListItem/)
+    expect(operationsViewSource).toMatch(/-md-sys-color-primary-container/)
   })
 })

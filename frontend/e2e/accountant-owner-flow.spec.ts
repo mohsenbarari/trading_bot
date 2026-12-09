@@ -506,10 +506,8 @@ test.describe('accountant owner lifecycle', () => {
       timeout: 30000,
     })
 
-    await page
-      .locator('.owner-profile-section .settings-btn')
-      .filter({ hasText: 'حسابداران' })
-      .click()
+    // Owner operations live in their own workspace, not as profile shortcuts.
+    await page.goto('/operations/accountants')
     const workspace = page.locator('.accountant-workspace-view')
     await expect(workspace).toBeVisible({ timeout: 30000 })
 
@@ -552,8 +550,7 @@ test.describe('accountant owner lifecycle', () => {
       .locator('.accountant-pending-card')
       .filter({ hasText: cancelledRelationDisplayName })
     await expect(cancelledPendingCard).toContainText('دعوت', { timeout: 30000 })
-    await cancelledPendingCard.getByRole('button', { name: 'اقدام‌های دعوت', exact: true }).click()
-    await cancelledPendingCard.getByRole('menuitem', { name: 'لغو دعوت', exact: true }).click()
+    await cancelledPendingCard.getByRole('button', { name: 'لغو دعوت', exact: true }).click()
 
     const cancellationDialog = page.getByRole('dialog', {
       name: 'لغو رابطه و دعوت حسابدار',
@@ -657,10 +654,8 @@ test.describe('accountant owner lifecycle', () => {
     await expect(page.locator('.public-profile-view')).not.toContainText(relationDisplayName)
     await expect(page.locator('.public-profile-view')).not.toContainText(dutyDescription)
 
-    await page
-      .locator('.owner-profile-section .settings-btn')
-      .filter({ hasText: 'حسابداران' })
-      .click()
+    // Owner operations live in their own workspace, not as profile shortcuts.
+    await page.goto('/operations/accountants')
     await expect(workspace).toBeVisible({ timeout: 30000 })
 
     await workspace

@@ -34,6 +34,7 @@ mainMocks.createPinia.mockReturnValue({ pinia: true })
 vi.mock('vue', () => ({
   createApp: mainMocks.createApp,
   ref: (value: any) => ({ value }),
+  readonly: (value: any) => value,
 }))
 
 vi.mock('pinia', () => ({
@@ -184,8 +185,13 @@ describe('main.ts', () => {
     expect(mainMocks.telegram.ready).toHaveBeenCalled()
     expect(mainMocks.telegram.expand).toHaveBeenCalled()
     expect(mainMocks.telegram.onEvent).toHaveBeenCalledWith('themeChanged', expect.any(Function))
-    expect(document.body.style.backgroundColor).toBe('rgb(249, 250, 251)')
-    expect(document.body.style.color).toBe('rgb(17, 24, 39)')
+    // M3 theming owns the surface colour now: no hardcoded body overrides.
+    expect(document.body.style.backgroundColor).toBe('')
+    expect(document.body.style.color).toBe('')
+    expect(document.documentElement.getAttribute('data-theme')).toBe('light')
+    expect(document.querySelector('meta[name="theme-color"]')?.getAttribute('content')).toBe(
+      '#FCF9F4',
+    )
 
     const preloadHandler = getFirstListener('vite:preloadError')
     const preloadEvent = { preventDefault: vi.fn() }

@@ -430,8 +430,8 @@ export const ROUTE_DESCRIPTORS: RouteDescriptor[] = [
     path: '/admin',
     family: 'admin',
     auth: true,
-    readyText: 'مرکز مدیریت',
-    h1: 'مرکز مدیریت',
+    readyText: 'عملیات',
+    h1: 'عملیات',
     ctaRequired: false,
     scroller: { kind: 'standard', expected: 1 },
     states: {

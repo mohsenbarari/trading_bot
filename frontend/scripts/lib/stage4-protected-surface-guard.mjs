@@ -52,6 +52,8 @@ export const STAGE4_SHARED_DEPENDENCY_ISOLATION_PATHS = Object.freeze([
   TRADING_SETTINGS_PATH,
   'frontend/src/components/UserProfile.vue',
   'frontend/src/components/PublicProfile.vue',
+  'frontend/src/components/profile/ProfileTradeHistoryPanel.vue',
+  'frontend/src/components/workspace/RelationSessionsTab.vue',
   'frontend/src/views/MarketView.vue',
   'frontend/src/components/CreateChannelView.vue',
   'frontend/src/views/NotificationsView.vue',
@@ -66,7 +68,7 @@ export const STAGE4_SHARED_DEPENDENCY_ISOLATION_PATHS = Object.freeze([
 
 const STAGE7_JALALI_CONSUMER_PATHS = Object.freeze([
   'frontend/src/components/UserProfile.vue',
-  'frontend/src/components/PublicProfile.vue',
+  'frontend/src/components/profile/ProfileTradeHistoryPanel.vue',
 ])
 
 const PROTECTED_EMPTY_STATE_CONSUMER_PATHS = Object.freeze([
@@ -80,7 +82,8 @@ const STAGE7_EMPTY_STATE_CONSUMER_PATHS = Object.freeze([
   'frontend/src/views/SettingsView.vue',
   'frontend/src/views/OperationsView.vue',
   'frontend/src/views/AccountantWorkspaceView.vue',
-  'frontend/src/components/PublicProfile.vue',
+  'frontend/src/components/profile/ProfileTradeHistoryPanel.vue',
+  'frontend/src/components/workspace/RelationSessionsTab.vue',
   'frontend/src/components/CommodityManager.vue',
   'frontend/src/components/UserManager.vue',
   'frontend/src/components/CreateInvitationView.vue',
@@ -551,6 +554,43 @@ export const MARKET_SECURITY_TYPE_ONLY_EVIDENCE = Object.freeze({
   sha256: 'ac0797b344c3d740ef6f101f7b01106f440aba6c1f6d7baded54ea55fce6110c',
 })
 
+// ---------------------------------------------------------------------------
+// Stage 10 reviewed Gold M3 Market disposition.
+//
+// One more admission layered on top of (never replacing) every historical
+// Market constant above: the offer card density/animation craft, the `1fr`
+// share of the linear deadline meter, the composer/header/action-bar tokens,
+// the three Market modals and the Home hero stay on the same trade, timer,
+// overtime, two-tap, idempotency and history semantics. Behaviour contracts
+// are re-asserted below and the exact 20-file evidence byte-locks the rest.
+// ---------------------------------------------------------------------------
+
+export const NATIVE_M3_MARKET_KIND = 'native-m3-market-v1'
+
+export const NATIVE_M3_MARKET_EVIDENCE = Object.freeze({
+  count: 20,
+  contentBytes: 198147,
+  pathSetSha256: '6035c31eab716d0061c81427da214fbe9765571ba0d370e218b11edab27678f2',
+  sha256: 'f670f373217e73d1be0f11b635eb43b57b7be922a2631b4815c157f37488560a',
+})
+
+export const NATIVE_M3_MARKET_PATH = 'frontend/src/views/MarketView.vue'
+export const NATIVE_M3_MARKET_OFFERS_PATH = 'frontend/src/components/OffersList.vue'
+export const NATIVE_M3_MARKET_INFERENCE_PATH =
+  'frontend/src/components/CommodityInferenceSelectionModal.vue'
+
+// Markers that only exist under the reviewed Gold M3 Market craft.
+export const NATIVE_M3_MARKET_REQUIRED_MARKERS = Object.freeze([
+  'data-test="market-reset-filters"',
+  'hasActiveMarketFilters',
+  'resetMarketFilters',
+  '--history-card-min-block-size: 8.75rem;',
+  'gap: 8px',
+  'var(--md-ext-trade-buy-solid)',
+  'var(--md-ext-trade-sell-solid)',
+  'var(--md-sys-color-primary-container)',
+])
+
 export const MESSENGER_RUNTIME_BASELINE = Object.freeze({
   count: 85,
   contentBytes: 1312405,
@@ -667,6 +707,72 @@ export const NATIVE_APP_MESSENGER_CONTEXT_MENU_GEOMETRY_EVIDENCE = Object.freeze
   contentBytes: 1294283,
   pathSetSha256: 'f6af1f961e45d785ba9c752ee670643571086c6a946843807fe6f581d11aea58',
   sha256: 'be5246ea89b1d72f68d0b46516e89604bfb0e23ba3180d6d61e18ac2526e83b9',
+})
+
+// ---------------------------------------------------------------------------
+// Stage 7B reviewed M3 successor dispositions.
+//
+// These are one-purpose admissions layered on top of (never replacing) every
+// historical constant above: Stage 4 baseline, Stage 6, Stage 8 and the native
+// visual snapshots all stay readable and immutable.
+// ---------------------------------------------------------------------------
+
+export const NATIVE_M3_ADMIN_MESSAGES_KIND = 'native-m3-admin-messages-v1'
+export const NATIVE_M3_ADMIN_MESSAGES_SHA256 =
+  '06f1b3dac280d682088e0979f18ae8d1727316ead955ffef5e5fe9083a70bf61'
+
+export const NATIVE_M3_TRADING_SETTINGS_KIND = 'native-m3-trading-settings-v1'
+export const NATIVE_M3_TRADING_SETTINGS_SHA256 =
+  'da57e747732d28010fc55defb91a9b359d5ab823db7c3975795bfa79ef890229'
+
+export const NATIVE_M3_CREATE_CHANNEL_KIND = 'native-m3-create-channel-v1'
+export const NATIVE_M3_CREATE_CHANNEL_PATH = 'frontend/src/components/CreateChannelView.vue'
+export const NATIVE_M3_CREATE_CHANNEL_SHA256 =
+  '91d035361654f5a2af639dd4c6082690533ae15dde34f9998c6f35e1821d23a6'
+
+// The exact 85-file Messenger snapshot produced by Stage 7B. Asserting this
+// combined hash *and* the single permitted CreateChannelView.vue hash locks the
+// other 84 Messenger files byte-for-byte: no other file can change without
+// changing the combined sha256 (or the path set / byte count).
+export const NATIVE_M3_CREATE_CHANNEL_EVIDENCE = Object.freeze({
+  count: 85,
+  contentBytes: 1300448,
+  pathSetSha256: 'f6af1f961e45d785ba9c752ee670643571086c6a946843807fe6f581d11aea58',
+  sha256: 'c4e576fd4dfa3bee2f953ea18bf43717c631d37c97332c39a4ddcfbd8d4b273f',
+})
+
+// ---------------------------------------------------------------------------
+// Stage 9A reviewed M3 Messenger core disposition.
+//
+// One more admission layered on top of every historical constant above: the
+// `:root` Gold token bridge, the `P0-1` ChatSearchGlobalList XSS fix, the iOS
+// safe-area header, the desktop 2-pane split view and the Album cancel-download
+// control. Behaviour contracts (REST/WS schemas, negative room keys,
+// `album_id`/`album_index`, uploads, caches, permissions, `legacy-default`) stay
+// byte-frozen by the exact 85-file evidence below.
+// ---------------------------------------------------------------------------
+
+export const NATIVE_M3_MESSENGER_KIND = 'native-m3-messenger-v1'
+
+export const NATIVE_M3_MESSENGER_XSS_PATH =
+  'frontend/src/components/chat/ChatSearchGlobalList.vue'
+
+export const NATIVE_M3_MESSENGER_TOKENS_PATH = 'frontend/src/styles/messenger-design-tokens.css'
+
+export const NATIVE_M3_MESSENGER_LOCATION_PATH =
+  'frontend/src/components/chat/ChatLocationModal.vue'
+
+// Stage 9C extended the same reviewed disposition to the Messenger modals,
+// media pickers and lightbox (`AttachmentMenu`, `ChatLightbox`,
+// `ChatForwardModal`, `ChatGroupManagerModal`, `ChatNewConversationModal`,
+// `GalleryPreviewModal`, `ImageEditorModal`, `AdminBroadcastModal`). Only the
+// combined byte count / hash move; the path set, `count: 85` and every
+// historical constant above stay untouched and immutable.
+export const NATIVE_M3_MESSENGER_EVIDENCE = Object.freeze({
+  count: 85,
+  contentBytes: 1354801,
+  pathSetSha256: 'f6af1f961e45d785ba9c752ee670643571086c6a946843807fe6f581d11aea58',
+  sha256: 'b6e5d0f768794e48c9bca80838c4eb8fb01a7e005f7c62397369ea4c83f87fbe',
 })
 
 const RUNTIME_SOURCE_EXTENSION = /\.(?:css|[cm]?[jt]sx?|vue)$/
@@ -1714,19 +1820,67 @@ export function assertMarketSecurityTypeOnlyDisposition(entries) {
   )
 }
 
+export function assertNativeM3MarketDisposition(entries) {
+  assertMarketHistoryUniformLiveSemantics(entries)
+
+  const market = sourceByPath(entries, NATIVE_M3_MARKET_PATH)
+  const offers = sourceByPath(entries, NATIVE_M3_MARKET_OFFERS_PATH)
+  const inference = sourceByPath(entries, NATIVE_M3_MARKET_INFERENCE_PATH)
+
+  if (inference.includes('#2563eb') || inference.includes('#eff6ff')) {
+    throw new Error(
+      'native M3 Market inference selector restored the legacy Tailwind blue surface',
+    )
+  }
+  if (market.includes('rgba(255, 255, 255, 0.95)') || market.includes('rgba(255, 255, 255, 0.98)')) {
+    throw new Error('native M3 Market composer bar restored a raw translucent white surface')
+  }
+  for (const [label, source] of [
+    ['MarketView.vue', market],
+    ['OffersList.vue', offers],
+    ['CommodityInferenceSelectionModal.vue', inference],
+  ]) {
+    if (/rgba\(\s*255\s*,\s*255\s*,\s*255/u.test(source)) {
+      throw new Error(`native M3 Market ${label} reintroduced a raw white rgba surface`)
+    }
+  }
+  for (const marker of NATIVE_M3_MARKET_REQUIRED_MARKERS) {
+    if (!`${market}\n${offers}`.includes(marker)) {
+      throw new Error(`native M3 Market lost reviewed Gold M3 craft marker: ${marker}`)
+    }
+  }
+
+  const evidence = assertProtectedFileSetEvidence(
+    'native M3 Market disposition',
+    protectedFileSetEvidence(entries, MARKET_RUNTIME_CONTRACT),
+    NATIVE_M3_MARKET_EVIDENCE,
+  )
+  if (evidence.count !== 20) {
+    throw new Error(`native M3 Market disposition requires exactly 20 files, got ${evidence.count}`)
+  }
+  return evidence
+}
+
 export function resolveMarketRuntimeDisposition(entries) {
   try {
     return resolveHistoricalMarketRuntimeDisposition(entries)
   } catch (historicalError) {
     try {
       return {
-        kind: MARKET_SECURITY_TYPE_ONLY_KIND,
-        evidence: assertMarketSecurityTypeOnlyDisposition(entries),
+        kind: NATIVE_M3_MARKET_KIND,
+        evidence: assertNativeM3MarketDisposition(entries),
       }
-    } catch (typeOnlyError) {
-      throw new Error(
-        `${historicalError.message}; Market security type-only disposition rejected (${typeOnlyError.message})`,
-      )
+    } catch (nativeM3Error) {
+      try {
+        return {
+          kind: MARKET_SECURITY_TYPE_ONLY_KIND,
+          evidence: assertMarketSecurityTypeOnlyDisposition(entries),
+        }
+      } catch (typeOnlyError) {
+        throw new Error(
+          `${historicalError.message}; native M3 Market disposition rejected (${nativeM3Error.message}); Market security type-only disposition rejected (${typeOnlyError.message})`,
+        )
+      }
     }
   }
 }
@@ -1953,16 +2107,19 @@ export function assertStage4SharedDependencyIsolation(sources) {
     /const allowsReducedMotionRouteTransition = computed\(([\s\S]*?)\n\)/,
   )?.[1]
   if (
+    !appSource.includes("import { useRouteTransition } from './composables/useRouteTransition'") ||
+    !appSource.includes('const { transitionName: m3RouteTransitionName } = useRouteTransition()') ||
+    !appSource.includes("isProtectedLegacyShell.value ? 'fade' : m3RouteTransitionName.value") ||
     !appSource.includes('getUiRouteContractByName,') ||
     !appSource.includes('UI_ROUTE_PROTECTION,') ||
     !reducedMotionEligibilityBlock?.includes('getUiRouteContractByName(route.name)?.protection') ||
     !reducedMotionEligibilityBlock.includes('UI_ROUTE_PROTECTION.NONE') ||
     !reducedMotionEligibilityBlock.includes('v2Scope.value === UI_V2_SCOPE.SECTION') ||
-    !appSource.includes("shouldScopeRoute.value ? 'ui-v2-route-fade' : 'fade'") ||
     !appSource.includes(
       "allowsReducedMotionRouteTransition.value ? 'app-reduced-motion-route' : undefined",
     ) ||
-    !appSource.includes('<transition :name="routeTransitionName">') ||
+    !appSource.includes('<transition :name="routeTransitionName"') ||
+    !appSource.includes(":mode=\"isProtectedLegacyShell ? undefined : 'out-in'\"") ||
     !appSource.includes(':class="[reducedMotionRouteClass, persianTypographyRouteClass]"')
   ) {
     throw new Error(
@@ -2315,11 +2472,52 @@ export function resolveAdminMessagesDisposition(source) {
       sha256: assertNativeAppAdminMessagesVisualDisposition(source),
     }
   } catch (visualError) {
-    const visualMessage = visualError instanceof Error ? visualError.message : String(visualError)
+    try {
+      return {
+        kind: NATIVE_M3_ADMIN_MESSAGES_KIND,
+        sha256: assertNativeM3AdminMessagesDisposition(source),
+      }
+    } catch (m3Error) {
+      const visualMessage = visualError instanceof Error ? visualError.message : String(visualError)
+      const m3Message = m3Error instanceof Error ? m3Error.message : String(m3Error)
+      throw new Error(
+        `AdminMessagesView rejected after Stage 4 whole-file drift (${ADMIN_MESSAGES_SHA256} -> ${actualSha256}); native-app-admin-messages-visual-v1 rejected (${visualMessage}); native-m3-admin-messages-v1 rejected (${m3Message})`,
+      )
+    }
+  }
+}
+
+/**
+ * Accepts only the reviewed Stage 7B Unified Gold M3 AdminMessagesView.
+ * Historical constants stay untouched; this is an additional successor
+ * disposition, not a baseline rewrite.
+ */
+export function assertNativeM3AdminMessagesDisposition(source) {
+  const text = tradingSettingsSourceText(source)
+  for (const marker of NATIVE_APP_ADMIN_MESSAGES_REQUIRED_MARKERS) {
+    if (!text.includes(marker)) {
+      throw new Error(`native-m3-admin-messages-v1 lost required marker: ${marker}`)
+    }
+  }
+  if (!text.includes('<AppConfirmDialog')) {
+    throw new Error('native-m3-admin-messages-v1 must confirm destructive unpin in a shared dialog')
+  }
+  if (!text.includes('--md-sys-')) {
+    throw new Error('native-m3-admin-messages-v1 must use unified M3 design tokens')
+  }
+  if (text.includes('--ui-v2-') || text.includes('data-ui-system')) {
+    throw new Error('native-m3-admin-messages-v1 must not introduce V2 catalog markers')
+  }
+  if (text.includes('comfortable-target')) {
+    throw new Error('native-m3-admin-messages-v1 must not reintroduce comfortable-target')
+  }
+  const actualSha256 = fileSha256(source)
+  if (actualSha256 !== NATIVE_M3_ADMIN_MESSAGES_SHA256) {
     throw new Error(
-      `AdminMessagesView rejected after Stage 4 whole-file drift (${ADMIN_MESSAGES_SHA256} -> ${actualSha256}); native-app-admin-messages-visual-v1 rejected (${visualMessage})`,
+      `native-m3-admin-messages-v1 allowed file drift: ${NATIVE_M3_ADMIN_MESSAGES_SHA256} -> ${actualSha256}`,
     )
   }
+  return actualSha256
 }
 
 export function assertNativeAppTradingSettingsVisualDisposition(source) {
@@ -2356,7 +2554,8 @@ export function assertNativeAppTradingSettingsVisualDisposition(source) {
 
 /**
  * Stage 4 remains the immutable whole-file baseline. If it no longer matches,
- * Stage 6 reset-dialog is tried next, then native-app visual restyle.
+ * Stage 6 reset-dialog is tried next, then native-app visual restyle, then the
+ * reviewed Stage 7B Unified Gold M3 successor.
  */
 export function resolveTradingSettingsDisposition(source) {
   const actualSha256 = fileSha256(source)
@@ -2378,13 +2577,195 @@ export function resolveTradingSettingsDisposition(source) {
         sha256: assertNativeAppTradingSettingsVisualDisposition(source),
       }
     } catch (visualError) {
-      const stage6Message = stage6Error instanceof Error ? stage6Error.message : String(stage6Error)
-      const visualMessage = visualError instanceof Error ? visualError.message : String(visualError)
-      throw new Error(
-        `TradingSettings rejected after Stage 4 whole-file drift (${TRADING_SETTINGS_SHA256} -> ${actualSha256}); Stage 6 reset-dialog disposition rejected (${stage6Message}); native-app-trading-settings-visual-v1 rejected (${visualMessage})`,
-      )
+      try {
+        return {
+          kind: NATIVE_M3_TRADING_SETTINGS_KIND,
+          sha256: assertNativeM3TradingSettingsDisposition(source),
+        }
+      } catch (m3Error) {
+        const stage6Message = stage6Error instanceof Error ? stage6Error.message : String(stage6Error)
+        const visualMessage = visualError instanceof Error ? visualError.message : String(visualError)
+        const m3Message = m3Error instanceof Error ? m3Error.message : String(m3Error)
+        throw new Error(
+          `TradingSettings rejected after Stage 4 whole-file drift (${TRADING_SETTINGS_SHA256} -> ${actualSha256}); Stage 6 reset-dialog disposition rejected (${stage6Message}); native-app-trading-settings-visual-v1 rejected (${visualMessage}); native-m3-trading-settings-v1 rejected (${m3Message})`,
+        )
+      }
     }
   }
+}
+
+/**
+ * Accepts only the reviewed Stage 7B Unified Gold M3 TradingSettings. The last
+ * native browser confirm in this surface (market-calendar override deletion)
+ * must be gone and both destructive paths must use the shared M3 dialog.
+ */
+export function assertNativeM3TradingSettingsDisposition(source) {
+  const text = tradingSettingsSourceText(source)
+  if (text.includes(STAGE6_TRADING_SETTINGS_REMOVED_RESET_CONFIRM)) {
+    throw new Error('native-m3-trading-settings-v1 must not keep the native reset confirm')
+  }
+  if (text.includes(STAGE6_TRADING_SETTINGS_PROTECTED_CALENDAR_CONFIRM)) {
+    throw new Error('native-m3-trading-settings-v1 must not keep the protected calendar confirm')
+  }
+  if (text.includes('confirm(')) {
+    throw new Error('native-m3-trading-settings-v1 must not call the native browser confirm')
+  }
+  if (!text.includes('<AppConfirmDialog') || !text.includes('requestResetConfirmation')) {
+    throw new Error('native-m3-trading-settings-v1 is missing the shared confirmation dialogs')
+  }
+  if (text.includes('arrow-key-navigation')) {
+    throw new Error('native-m3-trading-settings-v1 must not opt in Jalali arrows')
+  }
+  if (text.includes('--ui-v2-') || text.includes('data-ui-system')) {
+    throw new Error('native-m3-trading-settings-v1 must not introduce V2 catalog markers')
+  }
+  if (
+    !text.includes('trading-settings-market-schedule-header') ||
+    !text.includes('trading-settings-market-calendar-header')
+  ) {
+    throw new Error('native-m3-trading-settings-v1 lost market settings interiors')
+  }
+  if (!text.includes('--md-sys-')) {
+    throw new Error('native-m3-trading-settings-v1 must use unified M3 design tokens')
+  }
+  const actualSha256 = fileSha256(source)
+  if (actualSha256 !== NATIVE_M3_TRADING_SETTINGS_SHA256) {
+    throw new Error(
+      `native-m3-trading-settings-v1 allowed file drift: ${NATIVE_M3_TRADING_SETTINGS_SHA256} -> ${actualSha256}`,
+    )
+  }
+  return actualSha256
+}
+
+/**
+ * Accepts only the reviewed Stage 7B CreateChannelView inside the 85-file
+ * Messenger runtime. The exact combined 85-file evidence plus the exact
+ * CreateChannelView.vue hash together byte-lock the other 84 Messenger files
+ * until Stage 9 owns them.
+ */
+export function assertNativeM3CreateChannelDisposition(entries) {
+  const entriesByPath = new Map(entries.map((entry) => [entry.path, entry]))
+  const entry = entriesByPath.get(NATIVE_M3_CREATE_CHANNEL_PATH)
+  if (!entry) {
+    throw new Error(`native-m3-create-channel-v1 is missing ${NATIVE_M3_CREATE_CHANNEL_PATH}`)
+  }
+  const text = entry.content.toString('utf8')
+  if (!text.includes('--md-sys-')) {
+    throw new Error('native-m3-create-channel-v1 must use unified M3 design tokens')
+  }
+  if (!text.includes('<AppConfirmDialog')) {
+    throw new Error('native-m3-create-channel-v1 must confirm destructive channel actions')
+  }
+  const emptyStateTags = [...text.matchAll(/<AppEmptyState\b[^>]*>/g)].map((match) => match[0])
+  if (!emptyStateTags.length) {
+    throw new Error('native-m3-create-channel-v1 lost its protected AppEmptyState consumers')
+  }
+  if (emptyStateTags.some((tag) => /\s:?role\s*=/.test(tag))) {
+    throw new Error('native-m3-create-channel-v1 must keep AppEmptyState without an explicit role')
+  }
+  if (text.includes('HelpPopover')) {
+    throw new Error('native-m3-create-channel-v1 must not reintroduce HelpPopover')
+  }
+  if (text.includes('--ui-v2-') || text.includes('data-ui-system')) {
+    throw new Error('native-m3-create-channel-v1 must not introduce V2 catalog markers')
+  }
+  const actualSha256 = fileSha256(entry.content)
+  if (actualSha256 !== NATIVE_M3_CREATE_CHANNEL_SHA256) {
+    throw new Error(
+      `native-m3-create-channel-v1 allowed file drift: ${NATIVE_M3_CREATE_CHANNEL_PATH} ${NATIVE_M3_CREATE_CHANNEL_SHA256} -> ${actualSha256}`,
+    )
+  }
+  return assertProtectedFileSetEvidence(
+    'native-m3-create-channel-v1',
+    protectedFileSetEvidence(entries, MESSENGER_RUNTIME_CONTRACT),
+    NATIVE_M3_CREATE_CHANNEL_EVIDENCE,
+  )
+}
+
+/**
+ * Accepts only the reviewed Stage 9A Unified Gold M3 Messenger core. Every
+ * historical constant above stays readable and immutable; this is an additional
+ * successor disposition that re-locks the 85-file runtime path set after the
+ * Stage 9A edits.
+ */
+export function assertNativeM3MessengerDisposition(entries) {
+  const entriesByPath = new Map(entries.map((entry) => [entry.path, entry]))
+
+  const joined = entries.map((entry) => entry.content.toString('utf8')).join('\n')
+  for (const marker of NATIVE_APP_MESSENGER_VISUAL_REQUIRED_MARKERS) {
+    if (!joined.includes(marker)) {
+      throw new Error(`native-m3-messenger-v1 lost required marker: ${marker}`)
+    }
+  }
+  if (joined.includes('--ui-v2-') || joined.includes('data-ui-system')) {
+    throw new Error('native-m3-messenger-v1 must not introduce V2 catalog markers')
+  }
+
+  const searchListEntry = entriesByPath.get(NATIVE_M3_MESSENGER_XSS_PATH)
+  if (!searchListEntry) {
+    throw new Error(`native-m3-messenger-v1 is missing ${NATIVE_M3_MESSENGER_XSS_PATH}`)
+  }
+  const searchListSource = searchListEntry.content.toString('utf8')
+  if (searchListSource.includes('v-html')) {
+    throw new Error(
+      `native-m3-messenger-v1 must not reintroduce a v-html sink in ${NATIVE_M3_MESSENGER_XSS_PATH} (P0-1)`,
+    )
+  }
+  if (!searchListSource.includes('getHighlightedParts')) {
+    throw new Error('native-m3-messenger-v1 lost the P0-1 getHighlightedParts text splitter')
+  }
+
+  const tokensEntry = entriesByPath.get(NATIVE_M3_MESSENGER_TOKENS_PATH)
+  if (!tokensEntry) {
+    throw new Error(`native-m3-messenger-v1 is missing ${NATIVE_M3_MESSENGER_TOKENS_PATH}`)
+  }
+  const tokensSource = tokensEntry.content.toString('utf8')
+  if (!tokensSource.includes(':root {')) {
+    throw new Error('native-m3-messenger-v1 must bridge --messenger-* tokens on :root')
+  }
+  if (!tokensSource.includes('--md-sys-')) {
+    throw new Error('native-m3-messenger-v1 must bridge Messenger colours to --md-sys-* roles')
+  }
+  for (const mapping of [
+    '--messenger-bubble-sent: var(--md-sys-color-primary);',
+    '--messenger-bubble-sent-text: var(--md-sys-color-on-primary);',
+    '--messenger-bubble-received: var(--md-sys-color-surface-container-high);',
+    '--messenger-bubble-received-text: var(--md-sys-color-on-surface);',
+  ]) {
+    if (!tokensSource.includes(mapping)) {
+      throw new Error(`native-m3-messenger-v1 lost the AA bubble bridge: ${mapping}`)
+    }
+  }
+
+  // Stage 9B: the location map pin must stay a real Leaflet marker so it can
+  // never drift from its coordinates while panning/zooming, and the removed
+  // CSS-fixed `.center-pin` overlay must never come back.
+  const locationEntry = entriesByPath.get(NATIVE_M3_MESSENGER_LOCATION_PATH)
+  if (!locationEntry) {
+    throw new Error(`native-m3-messenger-v1 is missing ${NATIVE_M3_MESSENGER_LOCATION_PATH}`)
+  }
+  const locationSource = locationEntry.content.toString('utf8')
+  if (!locationSource.includes('<l-marker')) {
+    throw new Error(
+      `native-m3-messenger-v1 must render the location pin through <l-marker> in ${NATIVE_M3_MESSENGER_LOCATION_PATH}`,
+    )
+  }
+  if (!locationSource.includes('LMarker')) {
+    throw new Error(
+      `native-m3-messenger-v1 must import LMarker from @vue-leaflet/vue-leaflet in ${NATIVE_M3_MESSENGER_LOCATION_PATH}`,
+    )
+  }
+  if (locationSource.includes('center-pin')) {
+    throw new Error(
+      `native-m3-messenger-v1 must not reintroduce the drifting .center-pin overlay in ${NATIVE_M3_MESSENGER_LOCATION_PATH}`,
+    )
+  }
+
+  return assertProtectedFileSetEvidence(
+    'native-m3-messenger-v1',
+    protectedFileSetEvidence(entries, MESSENGER_RUNTIME_CONTRACT),
+    NATIVE_M3_MESSENGER_EVIDENCE,
+  )
 }
 
 export function resolveMessengerRuntimeDisposition(entries) {
@@ -2423,21 +2804,42 @@ export function resolveMessengerRuntimeDisposition(entries) {
               evidence: assertNativeAppMessengerVisualDisposition(entries),
             }
           } catch (nativeVisualError) {
-            const baselineMessage =
-              baselineError instanceof Error ? baselineError.message : String(baselineError)
-            const stage6Message =
-              stage6Error instanceof Error ? stage6Error.message : String(stage6Error)
-            const stage8Message =
-              stage8Error instanceof Error ? stage8Error.message : String(stage8Error)
-            const stage8NamesMessage =
-              stage8NamesError instanceof Error ? stage8NamesError.message : String(stage8NamesError)
-            const nativeVisualMessage =
-              nativeVisualError instanceof Error
-                ? nativeVisualError.message
-                : String(nativeVisualError)
-            throw new Error(
-              `Messenger runtime rejected after Stage 4 baseline drift (${baselineMessage}); Stage 6 URL-privacy disposition rejected (${stage6Message}); Stage 8 CreateChannel HelpPopover placement remediation rejected (${stage8Message}); Stage 8 Messenger unnamed-control names rejected (${stage8NamesMessage}); native-app-messenger-visual-v1 rejected (${nativeVisualMessage})`,
-            )
+            try {
+              return {
+                kind: NATIVE_M3_CREATE_CHANNEL_KIND,
+                evidence: assertNativeM3CreateChannelDisposition(entries),
+              }
+            } catch (m3Error) {
+              try {
+                return {
+                  kind: NATIVE_M3_MESSENGER_KIND,
+                  evidence: assertNativeM3MessengerDisposition(entries),
+                }
+              } catch (m3MessengerError) {
+                const baselineMessage =
+                  baselineError instanceof Error ? baselineError.message : String(baselineError)
+                const stage6Message =
+                  stage6Error instanceof Error ? stage6Error.message : String(stage6Error)
+                const stage8Message =
+                  stage8Error instanceof Error ? stage8Error.message : String(stage8Error)
+                const stage8NamesMessage =
+                  stage8NamesError instanceof Error
+                    ? stage8NamesError.message
+                    : String(stage8NamesError)
+                const nativeVisualMessage =
+                  nativeVisualError instanceof Error
+                    ? nativeVisualError.message
+                    : String(nativeVisualError)
+                const m3Message = m3Error instanceof Error ? m3Error.message : String(m3Error)
+                const m3MessengerMessage =
+                  m3MessengerError instanceof Error
+                    ? m3MessengerError.message
+                    : String(m3MessengerError)
+                throw new Error(
+                  `Messenger runtime rejected after Stage 4 baseline drift (${baselineMessage}); Stage 6 URL-privacy disposition rejected (${stage6Message}); Stage 8 CreateChannel HelpPopover placement remediation rejected (${stage8Message}); Stage 8 Messenger unnamed-control names rejected (${stage8NamesMessage}); native-app-messenger-visual-v1 rejected (${nativeVisualMessage}); native-m3-create-channel-v1 rejected (${m3Message}); native-m3-messenger-v1 rejected (${m3MessengerMessage})`,
+                )
+              }
+            }
           }
         }
       }

@@ -42,14 +42,14 @@ defineProps<{
 }
 
 .customer-context-badge {
-  color: #92400e;
-  background: rgba(251, 191, 36, 0.2);
-  border: 1px solid rgba(245, 158, 11, 0.35);
+  color: var(--md-ext-color-on-warning-container);
+  background: var(--md-ext-color-warning-container);
+  border: 1px solid color-mix(in srgb, var(--md-ext-color-warning) 42%, transparent);
 }
 
 .customer-context-tier {
-  color: #1d4ed8;
-  background: rgba(59, 130, 246, 0.12);
-  border: 1px solid rgba(59, 130, 246, 0.22);
+  color: var(--md-ext-color-on-info-container);
+  background: var(--md-ext-color-info-container);
+  border: 1px solid color-mix(in srgb, var(--md-ext-color-info) 42%, transparent);
 }
 </style>

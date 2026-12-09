@@ -1,4 +1,5 @@
 import { ref } from 'vue'
+import { isAdminRoleValue } from './adminAccess'
 import { apiFetch } from './auth'
 import { AppHttpError } from './httpErrorPolicy'
 import { routeRequestJson } from './routeRequest'
@@ -412,5 +413,5 @@ export async function primeCurrentUserSummary(force = false): Promise<CurrentUse
 }
 
 export function isAdminRole(role: string | null | undefined) {
-  return role === 'مدیر ارشد' || role === 'مدیر میانی'
+  return isAdminRoleValue(role)
 }

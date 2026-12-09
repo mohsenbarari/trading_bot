@@ -108,7 +108,8 @@ describe('ProfileWorkspaceView.vue', () => {
     expect(routerReplaceMock).not.toHaveBeenCalled()
 
     await wrapper.get('button').trigger('click')
-    expect(routerPushMock).toHaveBeenCalledWith('/')
+    expect(routerReplaceMock).toHaveBeenCalledWith({ name: 'home' })
+    expect(routerPushMock).not.toHaveBeenCalled()
   })
 
   it('removes every query value from a valid public profile route', async () => {
@@ -132,5 +133,125 @@ describe('ProfileWorkspaceView.vue', () => {
       name: 'public-profile',
       params: { id: '99' },
     })
+  })
+
+  it('routes the self-profile back action through the safe /account fallback', async () => {
+    routeRequestJsonMock.mockResolvedValue({ id: 42, account_name: 'self-user' })
+
+    const wrapper = mount(ProfileWorkspaceView, {
+      global: {
+        stubs: {
+          PublicProfile: {
+            name: 'PublicProfile',
+            props: ['user'],
+            emits: ['navigate'],
+            template: '<button class="profile-back" @click="$emit(\'navigate\', \'home\')">back</button>',
+          },
+        },
+      },
+    })
+    await flushPromises()
+
+    await wrapper.get('.profile-back').trigger('click')
+
+    expect(routerPushMock).not.toHaveBeenCalled()
+    expect(routerReplaceMock).toHaveBeenCalledWith({ name: 'account' })
+  })
+
+  it('pops real history instead of appending a new entry when a previous route exists', async () => {
+    window.history.replaceState({ back: '/operations' }, '')
+    routeRequestJsonMock.mockResolvedValue({ id: 42, account_name: 'self-user' })
+
+    const wrapper = mount(ProfileWorkspaceView, {
+      global: {
+        stubs: {
+          PublicProfile: {
+            name: 'PublicProfile',
+            props: ['user'],
+            emits: ['navigate'],
+            template: '<button class="profile-back" @click="$emit(\'navigate\', \'home\')">back</button>',
+          },
+        },
+      },
+    })
+    await flushPromises()
+
+    await wrapper.get('.profile-back').trigger('click')
+
+    expect(routerBackMock).toHaveBeenCalledTimes(1)
+    expect(routerPushMock).not.toHaveBeenCalled()
+    expect(routerReplaceMock).not.toHaveBeenCalled()
+
+    window.history.replaceState(null, '')
+  })
+
+  it('falls back to the Market home for a public profile back action', async () => {
+    routeMock.name = 'public-profile'
+    routeMock.params = { id: '99' }
+
+    const wrapper = mount(ProfileWorkspaceView, {
+      global: {
+        stubs: {
+          PublicProfile: {
+            name: 'PublicProfile',
+            emits: ['navigate'],
+            template: '<button class="profile-back" @click="$emit(\'navigate\', \'home\')">back</button>',
+          },
+        },
+      },
+    })
+    await flushPromises()
+
+    await wrapper.get('.profile-back').trigger('click')
+
+    expect(routerPushMock).not.toHaveBeenCalled()
+    expect(routerReplaceMock).toHaveBeenCalledWith({ name: 'home' })
+  })
+
+  it('sends admin settings navigation straight to the admin user route', async () => {
+    routeMock.name = 'public-profile'
+    routeMock.params = { id: '61' }
+
+    const wrapper = mount(ProfileWorkspaceView, {
+      global: {
+        stubs: {
+          PublicProfile: {
+            name: 'PublicProfile',
+            emits: ['navigate'],
+            template: '<button class="admin-settings" @click="$emit(\'navigate\', \'settings\', { userId: 61 })">settings</button>',
+          },
+        },
+      },
+    })
+    await flushPromises()
+
+    await wrapper.get('.admin-settings').trigger('click')
+
+    expect(routerPushMock).toHaveBeenCalledWith({
+      name: 'admin-user-profile',
+      params: { id: '61' },
+    })
+  })
+
+  it('never misroutes a self-profile settings action to account-storage', async () => {
+    routeRequestJsonMock.mockResolvedValue({ id: 42, account_name: 'self-user' })
+
+    const wrapper = mount(ProfileWorkspaceView, {
+      global: {
+        stubs: {
+          PublicProfile: {
+            name: 'PublicProfile',
+            emits: ['navigate'],
+            template: '<button class="self-settings" @click="$emit(\'navigate\', \'settings\')">settings</button>',
+          },
+        },
+      },
+    })
+    await flushPromises()
+
+    await wrapper.get('.self-settings').trigger('click')
+
+    expect(routerPushMock).not.toHaveBeenCalled()
+    expect(routerReplaceMock).not.toHaveBeenCalled()
   })
 })

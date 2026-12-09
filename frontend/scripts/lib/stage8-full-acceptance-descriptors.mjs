@@ -710,14 +710,14 @@ const DESCRIPTORS = {
       }),
       empty: noListInventory(
         'public-profile',
-        'frontend/src/views/PublicProfileView.vue',
-        'PublicProfileView',
+        'frontend/src/views/ProfileWorkspaceView.vue',
+        'ProfileWorkspaceView',
       ),
       normal: yes({ settle: '.public-profile, .app-route-v2-scope' }),
       dense: noListInventory(
         'public-profile',
-        'frontend/src/views/PublicProfileView.vue',
-        'PublicProfileView',
+        'frontend/src/views/ProfileWorkspaceView.vue',
+        'ProfileWorkspaceView',
       ),
       error: yes({ selector: '[role="alert"]' }),
       slow: yes({
@@ -727,8 +727,8 @@ const DESCRIPTORS = {
       offline: yes({ selector: '[role="alert"]' }),
       stale: noListInventory(
         'public-profile',
-        'frontend/src/views/PublicProfileView.vue',
-        'PublicProfileView',
+        'frontend/src/views/ProfileWorkspaceView.vue',
+        'ProfileWorkspaceView',
       ),
     },
     touch: yes({
@@ -744,17 +744,17 @@ const DESCRIPTORS = {
       loading: identityPageData('.loading-container, .ui-loading-state', {
         settle: '.app-route-v2-scope, .loading-container',
       }),
-      empty: noListInventory('profile', 'frontend/src/views/ProfileView.vue', 'ProfileView'),
+      empty: noListInventory('profile', 'frontend/src/views/ProfileWorkspaceView.vue', 'ProfileWorkspaceView'),
       normal: yes({ settle: '.app-route-v2-scope, main' }),
-      dense: noListInventory('profile', 'frontend/src/views/ProfileView.vue', 'ProfileView'),
+      dense: noListInventory('profile', 'frontend/src/views/ProfileWorkspaceView.vue', 'ProfileWorkspaceView'),
       error: identityPageData('.profile-load-error, [role="alert"]'),
       slow: identityPageData('.loading-container, .ui-loading-state'),
       offline: productNa(
         'ProfileView catch path shows a generic load error; there is no distinct offline identity contract.',
-        'frontend/src/views/ProfileView.vue',
+        'frontend/src/views/ProfileWorkspaceView.vue',
         'loadCurrentUser',
       ),
-      stale: noListInventory('profile', 'frontend/src/views/ProfileView.vue', 'ProfileView'),
+      stale: noListInventory('profile', 'frontend/src/views/ProfileWorkspaceView.vue', 'ProfileWorkspaceView'),
     },
     touch: yes({
       selector: 'a[href="/account"], .bottom-nav-wrapper a[href="/account"]',
@@ -816,37 +816,15 @@ const DESCRIPTORS = {
   },
   admin: {
     renderProfileId: 'middle-admin',
-    canonical: null,
-    states: {
-      loading: productNa(
-        'AdminView menu is a static section grid after identity bootstrap.',
-        'frontend/src/views/AdminView.vue',
-        'AdminView',
-      ),
-      empty: noListInventory('admin menu', 'frontend/src/views/AdminView.vue', 'AdminView'),
-      normal: yes({ settle: '.app-route-v2-scope, main' }),
-      dense: noListInventory('admin menu', 'frontend/src/views/AdminView.vue', 'AdminView'),
-      error: productNa(
-        'AdminView menu does not fetch a list inventory.',
-        'frontend/src/views/AdminView.vue',
-        'AdminView',
-      ),
-      slow: productNa(
-        'AdminView menu is a static section grid after identity bootstrap.',
-        'frontend/src/views/AdminView.vue',
-        'AdminView',
-      ),
-      offline: productNa(
-        'AdminView menu does not fetch a list inventory.',
-        'frontend/src/views/AdminView.vue',
-        'AdminView',
-      ),
-      stale: noListInventory('admin menu', 'frontend/src/views/AdminView.vue', 'AdminView'),
-    },
-    touch: yes({
-      selector: '.admin-panel-action',
-      expectedNameAny: ['admin', 'admin-invitations', 'admin-users'],
-    }),
+    canonical: { finalName: 'operations', finalPath: '/operations' },
+    states: allCanonical(
+      'Router redirect record; states execute on canonical operations.',
+      'operations',
+    ),
+    touch: canonicalNa(
+      'Router redirect record; interactions execute on canonical operations.',
+      'operations',
+    ),
     zoom: { internalStrip: null },
   },
   'admin-invitations': {
@@ -878,7 +856,7 @@ const DESCRIPTORS = {
   },
   'admin-channels': {
     renderProfileId: 'senior-admin',
-    canonical: { profileId: 'middle-admin', finalName: 'admin', finalPath: '/admin' },
+    canonical: { profileId: 'middle-admin', finalName: 'operations', finalPath: '/operations' },
     states: {
       loading: formOnly(
         'admin-channels / CreateChannel',
@@ -992,7 +970,7 @@ const DESCRIPTORS = {
   },
   'admin-commodities': {
     renderProfileId: 'senior-admin',
-    canonical: { profileId: 'middle-admin', finalName: 'admin', finalPath: '/admin' },
+    canonical: { profileId: 'middle-admin', finalName: 'operations', finalPath: '/operations' },
     states: listStates({
       endpoint: '/api/commodities',
       itemSelector: '.list-item-btn, .list-group, .ui-list-item, [data-test*="commodity"]',
@@ -1019,7 +997,7 @@ const DESCRIPTORS = {
   },
   'admin-messages': {
     renderProfileId: 'senior-admin',
-    canonical: { profileId: 'middle-admin', finalName: 'admin', finalPath: '/admin' },
+    canonical: { profileId: 'middle-admin', finalName: 'operations', finalPath: '/operations' },
     states: {
       loading: productNa(
         'AdminMessagesView has no page-level loading skeleton; loadDashboard only sets aria-busy on the workspace.',
@@ -1066,7 +1044,7 @@ const DESCRIPTORS = {
   },
   'admin-system': {
     renderProfileId: 'senior-admin',
-    canonical: { profileId: 'middle-admin', finalName: 'admin', finalPath: '/admin' },
+    canonical: { profileId: 'middle-admin', finalName: 'operations', finalPath: '/operations' },
     states: {
       loading: formOnly(
         'admin-system / TradingSettings',

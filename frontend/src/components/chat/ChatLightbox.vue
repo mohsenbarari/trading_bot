@@ -1019,7 +1019,7 @@ function handleTouchEnd(event: TouchEvent) {
   position: fixed;
   inset: 0;
   padding: max(8px, env(safe-area-inset-top)) max(8px, env(safe-area-inset-right)) max(10px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
-  background: rgba(7, 10, 16, 0.76);
+  background: color-mix(in srgb, var(--messenger-message-media-bg) 76%, transparent);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1037,7 +1037,7 @@ function handleTouchEnd(event: TouchEvent) {
   display: grid;
   grid-template-rows: auto minmax(0, 1fr) auto;
   gap: 8px;
-  color: white;
+  color: var(--messenger-overlay-text);
 }
 
 .lightbox-toolbar {
@@ -1074,18 +1074,18 @@ function handleTouchEnd(event: TouchEvent) {
   min-width: 0;
   padding: 6px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.08);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  background: color-mix(in srgb, var(--messenger-overlay-text) 8%, transparent);
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--messenger-overlay-text) 8%, transparent);
   backdrop-filter: blur(12px);
 }
 
 .lightbox-btn {
-  background: rgba(255, 255, 255, 0.12);
+  background: color-mix(in srgb, var(--messenger-overlay-text) 12%, transparent);
   border: none;
-  color: white;
+  color: var(--messenger-overlay-text);
   cursor: pointer;
-  width: var(--ds-native-row-min-height, 48px);
-  height: var(--ds-native-row-min-height, 48px);
+  width: var(--messenger-touch-target, 48px);
+  height: var(--messenger-touch-target, 48px);
   border-radius: 50%;
   display: flex;
   align-items: center;
@@ -1106,7 +1106,7 @@ function handleTouchEnd(event: TouchEvent) {
 }
 
 .lightbox-btn-emphasis {
-  background: rgba(255, 255, 255, 0.18);
+  background: color-mix(in srgb, var(--messenger-overlay-text) 18%, transparent);
 }
 
 .lightbox-btn-label {
@@ -1120,7 +1120,7 @@ function handleTouchEnd(event: TouchEvent) {
 }
 
 .lightbox-btn:hover {
-  background: rgba(255, 255, 255, 0.22);
+  background: color-mix(in srgb, var(--messenger-overlay-text) 22%, transparent);
 }
 
 .lightbox-btn:active {
@@ -1128,15 +1128,15 @@ function handleTouchEnd(event: TouchEvent) {
 }
 
 .lightbox-btn.active {
-  background: rgba(255, 255, 255, 0.24);
+  background: color-mix(in srgb, var(--messenger-overlay-text) 24%, transparent);
 }
 
 .lightbox-btn.close {
-  background: rgba(255, 255, 255, 0.18);
+  background: color-mix(in srgb, var(--messenger-overlay-text) 18%, transparent);
 }
 
 .lightbox-btn.danger {
-  background: rgba(185, 28, 28, 0.32);
+  background: color-mix(in srgb, var(--md-sys-color-error) 32%, transparent);
 }
 
 .lightbox-menu-wrap {
@@ -1150,18 +1150,19 @@ function handleTouchEnd(event: TouchEvent) {
   min-width: 164px;
   padding: 8px;
   border-radius: 18px;
-  background: rgba(12, 17, 24, 0.94);
-  box-shadow: 0 18px 38px rgba(0, 0, 0, 0.34);
+  background: color-mix(in srgb, var(--messenger-message-media-bg) 94%, transparent);
+  box-shadow: 0 18px 38px color-mix(in srgb, var(--messenger-message-media-bg) 34%, transparent);
   backdrop-filter: blur(18px);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid color-mix(in srgb, var(--messenger-overlay-text) 8%, transparent);
   z-index: 5;
 }
 
 .lightbox-menu-item {
   width: 100%;
+  min-height: var(--messenger-touch-target, 48px);
   border: none;
   background: transparent;
-  color: white;
+  color: var(--messenger-overlay-text);
   border-radius: 12px;
   padding: 10px 12px;
   text-align: right;
@@ -1170,15 +1171,16 @@ function handleTouchEnd(event: TouchEvent) {
 }
 
 .lightbox-menu-item:hover {
-  background: rgba(255, 255, 255, 0.08);
+  background: color-mix(in srgb, var(--messenger-overlay-text) 8%, transparent);
 }
 
 .lightbox-menu-item-danger {
-  color: #fecaca;
+  background: var(--md-sys-color-error-container);
+  color: var(--md-sys-color-on-error-container);
 }
 
 .lightbox-menu-item-danger:hover {
-  background: rgba(185, 28, 28, 0.18);
+  background: color-mix(in srgb, var(--md-sys-color-error-container) 84%, var(--md-sys-color-error) 16%);
 }
 
 .lightbox-stage-wrap {
@@ -1204,8 +1206,8 @@ function handleTouchEnd(event: TouchEvent) {
   overflow: hidden;
   display: grid;
   place-items: center;
-  background: rgba(10, 14, 20, 0.46);
-  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.2);
+  background: color-mix(in srgb, var(--messenger-message-media-bg) 46%, transparent);
+  box-shadow: 0 18px 48px color-mix(in srgb, var(--messenger-message-media-bg) 20%, transparent);
 }
 
 .lightbox-stage-scene {
@@ -1269,14 +1271,14 @@ function handleTouchEnd(event: TouchEvent) {
   z-index: 2;
   padding: 8px 12px;
   border-radius: 999px;
-  background: rgba(10, 14, 20, 0.6);
-  color: white;
+  background: color-mix(in srgb, var(--messenger-message-media-bg) 60%, transparent);
+  color: var(--messenger-overlay-text);
   font-size: 12px;
   font-weight: 700;
   line-height: 1;
   letter-spacing: 0.02em;
   backdrop-filter: blur(12px);
-  box-shadow: 0 12px 24px rgba(0, 0, 0, 0.2);
+  box-shadow: 0 12px 24px color-mix(in srgb, var(--messenger-message-media-bg) 20%, transparent);
   pointer-events: none;
 }
 
@@ -1299,7 +1301,7 @@ function handleTouchEnd(event: TouchEvent) {
   object-position: center center;
   background: transparent;
   border-radius: 18px;
-  box-shadow: 0 22px 40px rgba(0, 0, 0, 0.24);
+  box-shadow: 0 22px 40px color-mix(in srgb, var(--messenger-message-media-bg) 24%, transparent);
 }
 
 .lightbox-media.is-zoomable {
@@ -1349,9 +1351,9 @@ function handleTouchEnd(event: TouchEvent) {
   align-items: center;
   justify-content: center;
   padding: 0;
-  color: #0f172a;
-  background: rgba(255, 255, 255, 0.9);
-  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.32);
+  color: var(--md-sys-color-on-primary);
+  background: var(--md-sys-color-primary);
+  box-shadow: 0 18px 44px color-mix(in srgb, var(--messenger-message-media-bg) 32%, transparent);
   transform: translate(-50%, -50%);
   cursor: pointer;
   backdrop-filter: blur(12px);
@@ -1391,12 +1393,12 @@ function handleTouchEnd(event: TouchEvent) {
 
 .lightbox-strip-slot::before {
   left: 0;
-  background: linear-gradient(90deg, rgba(7, 10, 16, 0.82), rgba(7, 10, 16, 0));
+  background: linear-gradient(90deg, color-mix(in srgb, var(--messenger-message-media-bg) 82%, transparent), color-mix(in srgb, var(--messenger-message-media-bg) 0%, transparent));
 }
 
 .lightbox-strip-slot::after {
   right: 0;
-  background: linear-gradient(270deg, rgba(7, 10, 16, 0.82), rgba(7, 10, 16, 0));
+  background: linear-gradient(270deg, color-mix(in srgb, var(--messenger-message-media-bg) 82%, transparent), color-mix(in srgb, var(--messenger-message-media-bg) 0%, transparent));
 }
 
 .lightbox-strip {
@@ -1406,8 +1408,8 @@ function handleTouchEnd(event: TouchEvent) {
   height: calc(var(--thumb-size) + 24px);
   box-sizing: border-box;
   border-radius: 28px;
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.12), rgba(255, 255, 255, 0.04));
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 10px 26px rgba(0, 0, 0, 0.22);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--messenger-overlay-text) 12%, transparent), color-mix(in srgb, var(--messenger-overlay-text) 4%, transparent));
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--messenger-overlay-text) 12%, transparent), 0 10px 26px color-mix(in srgb, var(--messenger-message-media-bg) 22%, transparent);
   perspective: 1200px;
   overflow: hidden;
 }
@@ -1424,7 +1426,7 @@ function handleTouchEnd(event: TouchEvent) {
   overflow: hidden;
   padding: 0;
   cursor: pointer;
-  background: rgba(255, 255, 255, 0.08);
+  background: color-mix(in srgb, var(--messenger-overlay-text) 8%, transparent);
   opacity: 0.68;
   transform-origin: center center;
   transform-style: preserve-3d;
@@ -1448,7 +1450,7 @@ function handleTouchEnd(event: TouchEvent) {
   inset: auto 12px 8px;
   height: 3px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.92);
+  background: color-mix(in srgb, var(--messenger-overlay-text) 92%, transparent);
   transform: scaleX(0.2);
   transform-origin: center;
   opacity: 0;
@@ -1475,7 +1477,7 @@ function handleTouchEnd(event: TouchEvent) {
   width: 28px;
   height: 28px;
   border-radius: 999px;
-  background: rgba(0, 0, 0, 0.56);
+  background: color-mix(in srgb, var(--messenger-message-media-bg) 56%, transparent);
   backdrop-filter: blur(8px);
 }
 
@@ -1483,13 +1485,13 @@ function handleTouchEnd(event: TouchEvent) {
   position: relative;
   z-index: 1;
   transform: translateX(1px);
-  filter: drop-shadow(0 1px 4px rgba(0, 0, 0, 0.28));
+  filter: drop-shadow(0 1px 4px color-mix(in srgb, var(--messenger-message-media-bg) 28%, transparent));
 }
 
 .album-download-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(6, 9, 14, 0.42);
+  background: color-mix(in srgb, var(--messenger-message-media-bg) 42%, transparent);
   display: flex;
   align-items: flex-end;
   justify-content: center;
@@ -1499,15 +1501,15 @@ function handleTouchEnd(event: TouchEvent) {
 
 .album-download-sheet {
   width: min(100%, 560px);
-  max-height: min(76vh, 720px);
+  max-height: min(76dvh, 720px);
   display: grid;
   grid-template-rows: auto auto minmax(0, 1fr) auto;
   gap: 14px;
-  background: rgba(10, 14, 20, 0.96);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: color-mix(in srgb, var(--messenger-message-media-bg) 96%, transparent);
+  border: 1px solid color-mix(in srgb, var(--messenger-overlay-text) 8%, transparent);
   border-radius: 28px;
   padding: 18px;
-  box-shadow: 0 28px 52px rgba(0, 0, 0, 0.38);
+  box-shadow: 0 28px 52px color-mix(in srgb, var(--messenger-message-media-bg) 38%, transparent);
   backdrop-filter: blur(22px);
 }
 
@@ -1526,16 +1528,16 @@ function handleTouchEnd(event: TouchEvent) {
 .album-download-subtitle {
   margin-top: 6px;
   font-size: 13px;
-  color: rgba(255, 255, 255, 0.68);
+  color: color-mix(in srgb, var(--messenger-overlay-text) 68%, transparent);
 }
 
 .album-download-close {
-  width: 36px;
-  height: 36px;
+  width: var(--messenger-touch-target, 48px);
+  height: var(--messenger-touch-target, 48px);
   border-radius: 50%;
   border: none;
-  background: rgba(255, 255, 255, 0.08);
-  color: white;
+  background: color-mix(in srgb, var(--messenger-overlay-text) 8%, transparent);
+  color: var(--messenger-overlay-text);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1550,8 +1552,8 @@ function handleTouchEnd(event: TouchEvent) {
 
 .album-download-chip {
   border: none;
-  background: rgba(255, 255, 255, 0.1);
-  color: white;
+  background: color-mix(in srgb, var(--messenger-overlay-text) 10%, transparent);
+  color: var(--messenger-overlay-text);
   padding: 9px 14px;
   border-radius: 999px;
   cursor: pointer;
@@ -1574,14 +1576,14 @@ function handleTouchEnd(event: TouchEvent) {
   gap: 12px;
   padding: 10px 12px;
   border-radius: 20px;
-  background: rgba(255, 255, 255, 0.05);
+  background: color-mix(in srgb, var(--messenger-overlay-text) 5%, transparent);
   cursor: pointer;
 }
 
 .album-download-checkbox {
   width: 18px;
   height: 18px;
-  accent-color: #59b4ff;
+  accent-color: var(--md-sys-color-primary);
 }
 
 .album-download-thumb-wrap {
@@ -1590,7 +1592,7 @@ function handleTouchEnd(event: TouchEvent) {
   height: 58px;
   border-radius: 16px;
   overflow: hidden;
-  background: rgba(255, 255, 255, 0.08);
+  background: color-mix(in srgb, var(--messenger-overlay-text) 8%, transparent);
   flex-shrink: 0;
 }
 
@@ -1607,7 +1609,7 @@ function handleTouchEnd(event: TouchEvent) {
   bottom: 6px;
   padding: 3px 6px;
   border-radius: 999px;
-  background: rgba(0, 0, 0, 0.56);
+  background: color-mix(in srgb, var(--messenger-message-media-bg) 56%, transparent);
   font-size: 10px;
 }
 
@@ -1625,7 +1627,7 @@ function handleTouchEnd(event: TouchEvent) {
 
 .album-download-current {
   font-size: 12px;
-  color: rgba(255, 255, 255, 0.64);
+  color: color-mix(in srgb, var(--messenger-overlay-text) 64%, transparent);
 }
 
 .album-download-footer {
@@ -1639,18 +1641,19 @@ function handleTouchEnd(event: TouchEvent) {
   border: none;
   border-radius: 16px;
   padding: 12px 18px;
+  min-height: var(--messenger-touch-target, 48px);
   cursor: pointer;
   font-weight: 600;
 }
 
 .album-download-secondary {
-  background: rgba(255, 255, 255, 0.08);
-  color: white;
+  background: color-mix(in srgb, var(--messenger-overlay-text) 8%, transparent);
+  color: var(--messenger-overlay-text);
 }
 
 .album-download-primary {
-  background: linear-gradient(135deg, #4ea8ff, #6bc7ff);
-  color: #081019;
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
 }
 
 .album-download-primary:disabled {
@@ -1666,6 +1669,25 @@ function handleTouchEnd(event: TouchEvent) {
 .lightbox-enter-from,
 .lightbox-leave-to {
   opacity: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lightbox-enter-active,
+  .lightbox-leave-active,
+  .lightbox-btn,
+  .lightbox-video-play-btn,
+  .lightbox-stage-card,
+  .lightbox-stage-card.active,
+  .lightbox-thumb,
+  .lightbox-thumb::after {
+    transition-duration: var(--messenger-motion-reduced, 1ms);
+    transition-delay: 0ms;
+  }
+
+  .lightbox-btn:active,
+  .lightbox-video-play-btn:active {
+    transform: scale(1);
+  }
 }
 
 @media (max-width: 640px) {
@@ -1701,8 +1723,8 @@ function handleTouchEnd(event: TouchEvent) {
   }
 
   .lightbox-btn {
-    width: var(--ds-native-row-min-height, 48px);
-    height: var(--ds-native-row-min-height, 48px);
+    width: var(--messenger-touch-target, 48px);
+    height: var(--messenger-touch-target, 48px);
   }
 
   .lightbox-btn-labeled {
@@ -1721,8 +1743,8 @@ function handleTouchEnd(event: TouchEvent) {
   }
 
   .lightbox-btn-mobile-icon-only {
-    min-width: var(--ds-native-row-min-height, 48px);
-    width: var(--ds-native-row-min-height, 48px);
+    min-width: var(--messenger-touch-target, 48px);
+    width: var(--messenger-touch-target, 48px);
     padding-inline: 0;
     font-size: 0;
     border-radius: 50%;
@@ -1775,7 +1797,7 @@ function handleTouchEnd(event: TouchEvent) {
 
   .album-download-sheet {
     width: 100%;
-    max-height: min(82vh, 720px);
+    max-height: min(82dvh, 720px);
     border-radius: 24px;
     padding: 16px;
   }

@@ -65,18 +65,20 @@ withDefaults(defineProps<{
   border: 0;
   border-radius: 0;
   background: transparent;
-  text-align: right;
+  text-align: start;
 }
 
 .customer-context-title {
   margin-bottom: 6px;
-  font-size: 0.94rem;
+  color: var(--md-sys-color-on-surface);
+  font-size: var(--md-sys-typescale-title-small-size, 13.5px);
   font-weight: 800;
-  color: var(--ds-text-primary);
 }
 
 .customer-context-copy {
   margin: 0;
   overflow-wrap: anywhere;
+  color: var(--md-sys-color-on-surface-variant);
+  font-size: var(--md-sys-typescale-body-medium-size, 14px);
 }
 </style>

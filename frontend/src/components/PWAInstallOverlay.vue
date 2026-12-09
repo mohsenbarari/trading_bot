@@ -22,11 +22,17 @@ const isIOS = computed(() => {
   return /iPad|iPhone|iPod/.test(navigator.userAgent) && !(window as IOSWindow).MSStream
 })
 
+const INSTALL_STEP_GUIDE =
+  'در سافاری دکمه اشتراک را بزنید و «افزودن به صفحه اصلی» را انتخاب کنید.'
+
 const installCopy = computed(() => {
-  if (isIOS.value && showIosGuide.value) {
-    return 'در سافاری دکمه اشتراک را بزنید و «افزودن به صفحه اصلی» را انتخاب کنید.'
+  if (isIOS.value) {
+    // The sheet description stays distinct from the step-by-step guide so the
+    // instructions are never duplicated verbatim.
+    return showIosGuide.value
+      ? 'مراحل نصب در سافاری:'
+      : 'برای افزودن نسخه وب روی آیفون، دکمه راهنما را بزنید.'
   }
-  if (isIOS.value) return 'برای نصب در آیفون، راهنمای کوتاه نصب را باز کنید.'
   return 'روی صفحه اصلی بگذارید تا مثل یک برنامه باز شود.'
 })
 
@@ -142,7 +148,7 @@ const handleInstall = async () => {
       <img src="/pwa-192x192.png" alt="" />
     </div>
     <p v-if="isIOS && showIosGuide" class="ui-v2-pwa-ios-guide pwa-install-guide">
-      {{ installCopy }}
+      {{ INSTALL_STEP_GUIDE }}
     </p>
     <template #actions>
       <AppButton class="pwa-action-dismiss" variant="ghost" @click="dismiss">بعداً</AppButton>
@@ -153,14 +159,40 @@ const handleInstall = async () => {
   </AppBottomSheet>
 </template>
 
+<style>
+/*
+ * `AppBottomSheet` teleports these hooks outside this SFC's subtree, so the
+ * overlay layer, tonal sheet, body and 2-column action grid must be global.
+ */
+.pwa-install-layer {
+  z-index: var(--md-sys-z-sheet, 100);
+}
+
+.pwa-install-sheet {
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface);
+  box-shadow: var(--md-sys-elevation-level3);
+}
+
+.pwa-install-body {
+  color: var(--md-sys-color-on-surface);
+}
+
+.pwa-install-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.75rem;
+}
+</style>
+
 <style scoped>
 .pwa-install-icon {
   width: 3rem;
   height: 3rem;
   overflow: hidden;
   margin: 0 auto;
-  border-radius: 12px;
-  background: var(--ds-bg-inset, #f8fafc);
+  border-radius: var(--md-sys-shape-corner-medium, 12px);
+  background: var(--md-sys-color-surface-container);
 }
 
 .pwa-install-icon img {
@@ -172,14 +204,8 @@ const handleInstall = async () => {
 
 .pwa-install-guide {
   margin: 0.75rem 0 0;
-  color: var(--ds-text-primary);
+  color: var(--md-sys-color-on-surface);
   font-size: var(--ds-font-sm);
   line-height: 1.7;
-}
-
-.pwa-install-actions {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 0.75rem;
 }
 </style>

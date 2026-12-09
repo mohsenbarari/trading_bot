@@ -101,14 +101,18 @@ const emit = defineEmits<{
 
 <style scoped>
 .profile-header-row {
+  position: sticky;
+  top: 0;
+  z-index: var(--md-sys-z-topbar, var(--md-sys-z-sticky, 20));
   display: flex;
   flex-direction: column;
   align-items: stretch;
   gap: 0.4rem;
   min-width: 0;
-  z-index: auto;
-  padding: 0 0 1rem;
-  background: transparent;
+  min-height: 64px;
+  padding: 0.65rem 0;
+  background: var(--md-sys-color-surface);
+  border-block-end: 1px solid var(--md-sys-color-outline-variant);
 }
 
 .profile-header-main {
@@ -133,8 +137,8 @@ const emit = defineEmits<{
 .header-title .profile-identity-title {
   margin: 0;
   min-width: 0;
-  color: var(--ds-text-primary);
-  font-size: 1.25rem;
+  color: var(--md-sys-color-on-surface);
+  font-size: var(--md-sys-typescale-title-large-size, 18px);
   font-weight: 800;
   letter-spacing: -0.02em;
   line-height: 1.25;
@@ -182,13 +186,13 @@ const emit = defineEmits<{
   position: relative;
   width: 92px;
   height: 92px;
-  border-radius: 50%;
+  border-radius: var(--md-sys-shape-corner-full);
   overflow: hidden;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  background: var(--ds-primary-100);
-  color: var(--ds-primary-700);
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
   font-size: 2rem;
   font-weight: 900;
   flex-shrink: 0;
@@ -216,7 +220,7 @@ const emit = defineEmits<{
 }
 
 .profile-avatar--readonly {
-  box-shadow: none;
+  box-shadow: var(--md-sys-elevation-level1);
 }
 
 .profile-avatar-edit-indicator {
@@ -226,14 +230,13 @@ const emit = defineEmits<{
   width: 18px;
   height: 18px;
   transform: translateX(-50%);
-  border-radius: 999px;
+  border-radius: var(--md-sys-shape-corner-full);
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  background: rgba(15, 23, 42, 0.86);
-  color: var(--ds-bg-card);
-  border: 1px solid rgba(255, 255, 255, 0.85);
-  box-shadow: var(--ds-shadow-md);
+  background: var(--md-sys-color-inverse-surface);
+  color: var(--md-sys-color-inverse-on-surface);
+  border: 2px solid var(--md-sys-color-surface);
 }
 
 .profile-avatar-image {
@@ -248,15 +251,15 @@ const emit = defineEmits<{
   display: flex;
   align-items: center;
   justify-content: center;
-  background: rgba(15, 23, 42, 0.38);
-  color: var(--ds-bg-card);
+  background: color-mix(in srgb, var(--md-sys-color-scrim) 56%, transparent);
+  color: var(--md-sys-color-inverse-on-surface);
   font-size: 0.72rem;
   font-weight: 700;
 }
 
 .skeleton-box {
-  border-radius: 8px;
-  background: var(--ds-bg-subtle);
+  border-radius: var(--md-sys-shape-corner-small);
+  background: var(--md-sys-color-surface-container-high);
 }
 
 @media (prefers-reduced-motion: reduce) {

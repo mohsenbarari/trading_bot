@@ -125,6 +125,16 @@ describe('router/index.ts', () => {
       query: {},
       hash: '',
     })
+    expect(routeByName.get('admin')?.component).toBeUndefined()
+    expect(routeByName.get('admin')?.redirect).toEqual({
+      name: 'operations',
+      query: {},
+      hash: '',
+    })
+    expect(routeByName.get('admin')?.meta).toMatchObject({
+      requiresAuth: true,
+      requiresAdmin: true,
+    })
     expect(routeByName.get('admin-invitations')?.component).toBeTypeOf('function')
     expect(routeByName.get('admin-channels')?.component).toBeTypeOf('function')
     expect(routeByName.get('admin-users')?.component).toBeTypeOf('function')
@@ -160,6 +170,57 @@ describe('router/index.ts', () => {
         uiRouteTestId: contract.testId,
       })
     }
+  })
+
+  it('tags every route with the M3 navigation depth used by route transitions', async () => {
+    await import('./index')
+
+    const options = createRouterSpy.mock.calls[0]?.[0] as RouterOptionsUnderTest
+    const depthByName = new Map(
+      options.routes.map((route) => [route.name, route.meta?.routeDepth]),
+    )
+
+    const depthOne = [
+      'home',
+      'login',
+      'market',
+      'operations',
+      'account',
+      'messenger',
+      'invite-landing',
+      'web-register',
+      'system-recovery',
+    ]
+    const depthTwo = [
+      'setup-password',
+      'operations-customers',
+      'operations-accountants',
+      'account-security',
+      'account-storage',
+      'account-notifications',
+      'public-profile',
+      'profile',
+      'settings',
+      'admin',
+      'admin-invitations',
+      'admin-channels',
+      'admin-users',
+      'admin-commodities',
+      'admin-messages',
+      'admin-system',
+      'notifications',
+      'share-receive',
+    ]
+    const depthThree = [
+      'operations-customers-detail',
+      'operations-accountants-detail',
+      'admin-user-profile',
+    ]
+
+    for (const name of depthOne) expect(depthByName.get(name)).toBe(1)
+    for (const name of depthTwo) expect(depthByName.get(name)).toBe(2)
+    for (const name of depthThree) expect(depthByName.get(name)).toBe(3)
+    expect(depthByName.size).toBe(depthOne.length + depthTwo.length + depthThree.length)
   })
 
   it('performs one bounded path-only hard reload and keeps its shared marker through boot', async () => {

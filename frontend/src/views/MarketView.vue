@@ -246,6 +246,17 @@ const settlementFilterOptions: Array<{ key: SettlementFilterType; label: string 
   { key: 'tomorrow', label: 'فردا' },
 ]
 const isMarketOpen = computed(() => marketRuntime.value.is_open)
+const hasActiveMarketFilters = computed(() => (
+  filterType.value !== 'all'
+  || settlementFilterType.value !== 'all'
+  || commodityFilterType.value !== 'all'
+))
+
+function resetMarketFilters() {
+  filterType.value = 'all'
+  settlementFilterType.value = 'all'
+  commodityFilterType.value = 'all'
+}
 const showMarketNotice = computed(() => !marketRuntime.value.is_open || marketRuntime.value.active_web_notice_visible)
 const marketNoticeText = computed(() => (marketRuntime.value.is_open ? 'شروع فعالیت بازار' : 'پایان فعالیت بازار'))
 const marketInputPlaceholder = computed(() => (isMarketOpen.value ? randomPlaceholder.value : 'بازار بسته است'))
@@ -1186,12 +1197,24 @@ onUnmounted(() => {
           <Bell v-else-if="marketOfferPushEnabled" :size="18" />
           <BellOff v-else :size="18" />
         </AppIconButton>
-        <div class="market-filter-strip">
-          <AppFilterChips v-model="filterType" class="tabs-container market-filter-chips" label="فیلتر لفظ‌های بازار" :options="visibleFilterOptions" />
-          <span class="market-filter-divider" aria-hidden="true"></span>
-          <AppFilterChips v-model="settlementFilterType" class="tabs-container market-settlement-filter-chips" label="فیلتر نوع تسویه" :options="settlementFilterOptions" />
-          <span class="market-filter-divider" aria-hidden="true"></span>
-          <AppFilterChips v-model="commodityFilterType" class="tabs-container market-commodity-filter-chips" label="فیلتر کالا" :options="commodityFilterOptions" />
+        <div class="market-filter-shell">
+          <div class="market-filter-strip">
+            <AppFilterChips v-model="filterType" class="tabs-container market-filter-chips" label="فیلتر لفظ‌های بازار" :options="visibleFilterOptions" />
+            <span class="market-filter-divider" aria-hidden="true"></span>
+            <AppFilterChips v-model="settlementFilterType" class="tabs-container market-settlement-filter-chips" label="فیلتر نوع تسویه" :options="settlementFilterOptions" />
+            <span class="market-filter-divider" aria-hidden="true"></span>
+            <AppFilterChips v-model="commodityFilterType" class="tabs-container market-commodity-filter-chips" label="فیلتر کالا" :options="commodityFilterOptions" />
+          </div>
+          <button
+            v-if="hasActiveMarketFilters"
+            type="button"
+            class="market-reset-filters-btn"
+            data-test="market-reset-filters"
+            aria-label="پاک کردن فیلترهای فعال"
+            @click="resetMarketFilters"
+          >
+            پاک کردن فیلترها
+          </button>
         </div>
       </div>
       <div v-if="marketOfferPushError" class="market-notification-error" role="status">
@@ -1390,7 +1413,8 @@ onUnmounted(() => {
   height: 100dvh;
   width: 100%;
   max-width: 100%;
-  background: var(--ds-bg-page);
+  background: var(--md-sys-color-surface);
+  color: var(--md-sys-color-on-surface);
   overflow: hidden;
 }
 
@@ -1400,12 +1424,12 @@ onUnmounted(() => {
   top: 0;
   z-index: 20;
   display: grid;
-  gap: 0.65rem;
-  padding: calc(0.85rem + var(--ds-safe-area-top, 0px)) 1rem 0.65rem;
-  background: var(--ds-bg-card);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  border-bottom: 1px solid var(--ds-border-light);
+  gap: 0.5rem;
+  padding: calc(0.65rem + var(--ds-safe-area-top, 0px)) 1rem 0.55rem;
+  background: color-mix(in srgb, var(--md-sys-color-surface-container-low) 92%, transparent);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border-bottom: 1px solid var(--md-sys-color-outline-variant);
 }
 
 .market-title-row {
@@ -1423,38 +1447,64 @@ onUnmounted(() => {
   font-size: 1.15rem;
   font-weight: 800;
   line-height: 1.4;
-  color: var(--ds-text-primary);
+  color: var(--md-sys-color-on-surface);
 }
 
 .market-status-chip {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-height: 32px;
-  padding: 0 0.75rem;
+  gap: 0.35rem;
+  min-height: 30px;
+  padding: 0 0.7rem;
   border-radius: 999px;
-  border: 1px solid var(--ds-border-medium);
+  border: 1px solid var(--md-sys-color-outline-variant);
   font-size: 0.72rem;
   font-weight: 800;
+  color: var(--md-sys-color-on-surface-variant);
+  background: var(--md-sys-color-surface-container-high);
 }
 
 .market-status-chip.is-open {
-  color: var(--ds-market-open-text);
-  background: var(--ds-market-open-bg);
-  border-color: var(--ds-market-open-border);
+  position: relative;
+  color: var(--md-ext-market-open-text);
+  background: var(--md-ext-market-open-bg);
+  border-color: var(--md-ext-market-open-border);
+}
+
+.market-status-chip.is-open::before {
+  content: '';
+  width: 0.42rem;
+  height: 0.42rem;
+  flex: 0 0 auto;
+  border-radius: 999px;
+  background: var(--md-ext-market-open-text);
+  animation: market-live-pulse 1.8s ease-out infinite;
+}
+
+@keyframes market-live-pulse {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--md-ext-market-open-text) 46%, transparent);
+  }
+  70% {
+    box-shadow: 0 0 0 0.34rem color-mix(in srgb, var(--md-ext-market-open-text) 0%, transparent);
+  }
+  100% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--md-ext-market-open-text) 0%, transparent);
+  }
 }
 
 .market-status-chip.is-closed {
-  color: var(--ds-danger-700);
-  background: var(--ds-market-closed-bg);
-  border-color: var(--ds-market-closed-border);
+  color: var(--md-ext-market-closed-text);
+  background: var(--md-ext-market-closed-bg);
+  border-color: var(--md-ext-market-closed-border);
 }
 
 .header-controls {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
   align-items: center;
-  gap: 0.65rem;
+  gap: 0.5rem;
   max-width: var(--market-rail-max);
   width: 100%;
   margin: 0 auto;
@@ -1464,29 +1514,29 @@ onUnmounted(() => {
   flex: 0 0 auto;
   width: var(--ds-touch-target, 48px);
   height: var(--ds-touch-target, 48px);
-  color: #0f766e;
-  border-color: rgba(15, 118, 110, 0.18);
-  background: rgba(240, 253, 250, 0.92);
+  color: var(--md-sys-color-on-secondary-container);
+  border-color: var(--md-sys-color-outline-variant);
+  background: var(--md-sys-color-secondary-container);
 }
 
 .market-notification-toggle:hover:not(:disabled) {
-  color: #115e59;
-  border-color: rgba(15, 118, 110, 0.28);
-  background: rgba(204, 251, 241, 0.96);
+  color: var(--md-sys-color-on-primary-container);
+  border-color: color-mix(in srgb, var(--md-sys-color-primary) 34%, transparent);
+  background: var(--md-sys-color-primary-container);
 }
 
 .market-notification-toggle--muted {
-  color: var(--ds-text-tertiary, #64748b);
-  border-color: var(--ds-border-light);
-  background: var(--ds-bg-inset);
+  color: var(--md-sys-color-on-surface-variant);
+  border-color: var(--md-sys-color-outline-variant);
+  background: var(--md-sys-color-surface-container-high);
 }
 
 .market-notification-error {
   max-width: var(--market-rail-max);
   width: 100%;
-  margin: -0.25rem auto 0;
+  margin: -0.15rem auto 0;
   padding: 0 0.1rem;
-  color: var(--ds-danger-600);
+  color: var(--md-sys-color-error);
   font-size: 0.72rem;
   font-weight: 700;
   line-height: 1.5;
@@ -1497,7 +1547,15 @@ onUnmounted(() => {
   min-width: max-content;
 }
 
+.market-filter-shell {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-width: 0;
+}
+
 .market-filter-strip {
+  flex: 1 1 auto;
   min-width: 0;
   min-height: var(--ds-touch-target, 48px);
   display: flex;
@@ -1508,13 +1566,53 @@ onUnmounted(() => {
   overflow-y: hidden;
   overscroll-behavior-x: contain;
   scrollbar-width: none;
-  border: 1px solid var(--ds-border-medium);
-  border-radius: var(--ds-radius-md);
-  background: var(--ds-bg-inset);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-sys-color-surface-container);
+  /* Fade the trailing edge so horizontal overflow reads as scrollable. */
+  -webkit-mask-image: linear-gradient(
+    to right,
+    transparent 0,
+    var(--md-sys-color-shadow) 1.1rem,
+    var(--md-sys-color-shadow) 100%
+  );
+  mask-image: linear-gradient(
+    to right,
+    transparent 0,
+    var(--md-sys-color-shadow) 1.1rem,
+    var(--md-sys-color-shadow) 100%
+  );
 }
 
 .market-filter-strip::-webkit-scrollbar {
   display: none;
+}
+
+.market-reset-filters-btn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  padding: 0 0.75rem;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--md-sys-color-primary) 32%, transparent);
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
+  font-size: 0.72rem;
+  font-weight: 800;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: filter 0.18s ease, transform 0.18s ease;
+}
+
+.market-reset-filters-btn:hover {
+  filter: brightness(1.03);
+}
+
+.market-reset-filters-btn:active {
+  transform: scale(0.97);
 }
 
 .market-filter-divider {
@@ -1522,7 +1620,7 @@ onUnmounted(() => {
   height: 1.8rem;
   flex: 0 0 1px;
   margin-inline: 0.15rem;
-  background: var(--ds-border-medium);
+  background: var(--md-sys-color-outline-variant);
 }
 
 .market-filter-chips,
@@ -1544,15 +1642,16 @@ onUnmounted(() => {
 }
 
 .market-settlement-filter-chips :deep(.ui-filter-chip.is-active) {
-  color: var(--ds-info-700);
-  background: var(--ds-info-50);
-  border-color: var(--ds-info-500);
+  color: var(--md-ext-settlement-tomorrow-text);
+  background: var(--md-ext-settlement-tomorrow-bg);
+  border-color: color-mix(in srgb, var(--md-ext-color-info) 42%, transparent);
 }
 
 .market-filter-chips :deep(.ui-filter-chip:focus-visible),
 .market-settlement-filter-chips :deep(.ui-filter-chip:focus-visible),
 .market-commodity-filter-chips :deep(.ui-filter-chip:focus-visible),
 .market-notification-toggle:focus-visible,
+.market-reset-filters-btn:focus-visible,
 .recent-offers-toggle:focus-visible,
 .text-offer-input:focus-visible,
 .send-btn:focus-visible,
@@ -1597,15 +1696,15 @@ onUnmounted(() => {
 }
 
 .market-runtime-notice--open {
-  background: var(--ds-market-open-bg);
-  color: var(--ds-market-open-text);
-  border-color: var(--ds-market-open-border);
+  background: var(--md-ext-market-open-bg);
+  color: var(--md-ext-market-open-text);
+  border-color: var(--md-ext-market-open-border);
 }
 
 .market-runtime-notice--closed {
-  background: var(--ds-market-closed-bg);
-  color: var(--ds-danger-700);
-  border-color: var(--ds-market-closed-border);
+  background: var(--md-ext-market-closed-bg);
+  color: var(--md-ext-market-closed-text);
+  border-color: var(--md-ext-market-closed-border);
 }
 
 .admin-market-message {
@@ -1613,17 +1712,17 @@ onUnmounted(() => {
   width: calc(100% - 2rem);
   margin: 0.75rem auto 0;
   padding: 0.72rem 0.95rem;
-  border-radius: var(--ds-radius-lg);
-  background: linear-gradient(135deg, rgba(255, 251, 235, 0.98), rgba(236, 253, 245, 0.95));
-  border: 1px solid rgba(217, 119, 6, 0.22);
-  box-shadow: 0 12px 28px rgba(15, 23, 42, 0.08);
-  color: var(--ds-text-primary);
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-ext-color-warning-container);
+  border: 1px solid color-mix(in srgb, var(--md-ext-color-warning) 34%, transparent);
+  box-shadow: var(--md-sys-elevation-level2);
+  color: var(--md-ext-color-on-warning-container);
 }
 
 .admin-market-message-title {
   font-size: 0.78rem;
   font-weight: 950;
-  color: #92400e;
+  color: var(--md-ext-color-on-warning-container);
   margin-bottom: 0.3rem;
 }
 
@@ -1648,7 +1747,7 @@ onUnmounted(() => {
 
 .admin-market-message-expand {
   margin-top: 0.45rem;
-  color: #0f766e;
+  color: var(--md-sys-color-primary);
   font-size: 0.78rem;
   font-weight: 900;
 }
@@ -1668,11 +1767,11 @@ onUnmounted(() => {
   right: 0;
   z-index: 30;
   padding: 0.75rem 1rem calc(1rem + var(--ds-safe-area-bottom, 0px));
-  background: rgba(255, 255, 255, 0.95);
+  background: color-mix(in srgb, var(--md-sys-color-surface-container-low) 94%, transparent);
   backdrop-filter: blur(16px);
   -webkit-backdrop-filter: blur(16px);
-  border-top: 1px solid var(--ds-border-light);
-  box-shadow: 0 -4px 20px rgba(0, 0, 0, 0.06);
+  border-top: 1px solid var(--md-sys-color-outline-variant);
+  box-shadow: var(--md-sys-elevation-level2);
 }
 
 .action-bar-inner {
@@ -1705,17 +1804,17 @@ onUnmounted(() => {
   align-items: center;
   justify-content: center;
   border-radius: 999px;
-  color: var(--ds-accent, #b45309);
-  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.06);
+  color: var(--md-sys-color-on-surface-variant);
+  box-shadow: var(--md-sys-elevation-level1);
   transition: transform 0.2s ease, background 0.2s ease, color 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease;
 }
 
 .recent-offers-toggle:hover:not(:disabled),
 .recent-offers-toggle--open {
-  background: rgba(245, 158, 11, 0.14);
-  color: var(--ds-text-primary);
-  border-color: rgba(245, 158, 11, 0.22);
-  box-shadow: 0 10px 24px rgba(15, 23, 42, 0.1);
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
+  border-color: color-mix(in srgb, var(--md-sys-color-primary) 32%, transparent);
+  box-shadow: var(--md-sys-elevation-level2);
 }
 
 .recent-offers-toggle--open {
@@ -1732,10 +1831,11 @@ onUnmounted(() => {
   padding: 0.35rem;
   display: grid;
   gap: 0.25rem;
-  border-radius: 0.85rem;
-  background: rgba(255, 255, 255, 0.98);
-  border: 1px solid var(--ds-border-light);
-  box-shadow: 0 16px 40px rgba(15, 23, 42, 0.14);
+  max-height: calc(100dvh - 2rem - var(--ds-safe-area-bottom, 0px));
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-sys-color-surface-container-high);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  box-shadow: var(--md-sys-elevation-level3);
   backdrop-filter: blur(16px);
   -webkit-backdrop-filter: blur(16px);
   overflow-y: auto;
@@ -1752,15 +1852,15 @@ onUnmounted(() => {
   justify-content: center;
   padding: 0.3rem 0.55rem;
   border-radius: 0.7rem;
-  background: var(--ds-bg-subtle);
-  color: var(--ds-text-muted);
+  background: var(--md-sys-color-surface-container);
+  color: var(--md-sys-color-on-surface-variant);
   font-size: 0.68rem;
   font-weight: 800;
   line-height: 1.2;
 }
 
 .recent-offers-state--error {
-  color: var(--ds-danger-700);
+  color: var(--md-sys-color-error);
 }
 
 .recent-offer-item {
@@ -1768,13 +1868,14 @@ onUnmounted(() => {
   gap: 0.25rem;
   padding: 0.7rem 0.75rem;
   text-align: right;
-  border-radius: 0.85rem;
+  border-radius: var(--md-sys-shape-corner-medium);
   background: transparent;
+  color: var(--md-sys-color-on-surface);
   transition: background 0.18s ease, transform 0.18s ease;
 }
 
 .recent-offer-item:hover {
-  background: var(--ds-bg-page);
+  background: var(--md-sys-color-surface-container-highest);
 }
 
 .recent-offer-item:active {
@@ -1804,20 +1905,20 @@ onUnmounted(() => {
   font-size: 0.8rem;
   font-weight: 700;
   line-height: 1.55;
-  color: var(--ds-text-primary);
+  color: var(--md-sys-color-on-surface);
 }
 
 .recent-offer-item-details {
   min-width: 0;
   font-size: 0.7rem;
   line-height: 1.6;
-  color: var(--ds-text-secondary);
+  color: var(--md-sys-color-on-surface-variant);
   word-break: break-word;
 }
 
 .recent-offer-item-time {
   font-size: 0.68rem;
-  color: var(--ds-text-tertiary, #64748b);
+  color: var(--md-sys-color-on-surface-variant);
 }
 
 .text-offer-input {
@@ -1827,37 +1928,44 @@ onUnmounted(() => {
   max-height: 10rem;
   margin-left: var(--market-chatbox-left-inset);
   padding: 0.82rem var(--market-chatbox-side-padding) 0.82rem var(--market-chatbox-side-padding);
-  background: var(--ds-bg-inset);
-  border: 1px solid var(--ds-border-light);
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface);
+  border: 1px solid var(--md-sys-color-outline-variant);
   border-radius: 1.625rem;
-  font-size: 0.9rem;
+  /* 16px keeps iOS from auto-zooming the composer on focus. */
+  font-size: 16px;
   line-height: 1.75;
   outline: none;
   resize: none;
   white-space: pre-wrap;
   word-break: break-word;
-  transition: all 0.2s;
+  transition: border-color 0.2s ease, box-shadow 0.2s ease, background 0.2s ease;
+}
+
+.text-offer-input::placeholder {
+  color: var(--md-sys-color-on-surface-variant);
+  opacity: 0.9;
 }
 
 .text-offer-input::selection {
-  background: rgba(245, 158, 11, 0.28);
-  color: var(--ds-text-primary, #0f172a);
+  background: color-mix(in srgb, var(--md-sys-color-primary) 28%, transparent);
+  color: var(--md-sys-color-on-surface);
 }
 
 .text-offer-input::-moz-selection {
-  background: rgba(245, 158, 11, 0.28);
-  color: var(--ds-text-primary, #0f172a);
+  background: color-mix(in srgb, var(--md-sys-color-primary) 28%, transparent);
+  color: var(--md-sys-color-on-surface);
 }
 
 .text-offer-input:focus {
-  border-color: var(--ds-primary-400);
-  background: var(--ds-bg-card);
-  box-shadow: 0 0 0 4px var(--ds-primary-50);
+  border-color: var(--md-sys-color-primary);
+  background: var(--md-sys-color-surface-container-high);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--md-sys-color-primary) 20%, transparent);
 }
 
 .text-offer-input:disabled {
-  background: var(--ds-bg-disabled);
-  color: var(--ds-text-disabled);
+  background: var(--md-sys-color-surface-container-highest);
+  color: var(--md-sys-color-on-surface-variant);
   cursor: not-allowed;
 }
 
@@ -1871,19 +1979,27 @@ onUnmounted(() => {
   min-height: var(--ds-touch-target, 48px);
   padding: 0;
   border-radius: 1.45rem;
-  box-shadow: var(--ds-shadow-sm);
-  transition: all 0.2s;
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
+  border-color: transparent;
+  box-shadow: var(--md-sys-elevation-level1);
+  transition: filter 0.2s ease, box-shadow 0.2s ease, transform 0.2s ease;
+}
+
+.send-btn:hover:not(:disabled) {
+  filter: brightness(1.06);
 }
 
 .send-btn:disabled {
-  background: var(--ds-bg-disabled);
-  color: var(--ds-text-disabled);
+  background: var(--md-sys-color-surface-container-highest);
+  color: var(--md-sys-color-on-surface-variant);
+  border-color: transparent;
   box-shadow: none;
 }
 
 .parse-error {
   font-size: 0.7rem;
-  color: var(--ds-danger-600);
+  color: var(--md-sys-color-error);
   font-weight: 600;
   padding: 0 0.5rem;
 }
@@ -1902,11 +2018,50 @@ onUnmounted(() => {
 .fade-enter-active, .fade-leave-active { transition: opacity 0.3s ease; }
 .fade-enter-from, .fade-leave-to { opacity: 0; }
 
+@media (prefers-reduced-motion: reduce) {
+  .market-status-chip,
+  .market-status-chip.is-open::before,
+  .recent-offers-toggle,
+  .recent-offers-dropdown,
+  .recent-offer-item,
+  .market-reset-filters-btn,
+  .send-btn,
+  .text-offer-input,
+  .fade-enter-active,
+  .fade-leave-active,
+  .recent-offers-dropdown-enter-active,
+  .recent-offers-dropdown-leave-active {
+    transition: none;
+    animation: none;
+  }
+
+  .fade-enter-from,
+  .fade-leave-to,
+  .recent-offers-dropdown-enter-from,
+  .recent-offers-dropdown-leave-to {
+    transform: none;
+  }
+
+  .recent-offers-toggle--open {
+    transform: none;
+  }
+
+  .recent-offer-item:active,
+  .market-reset-filters-btn:active {
+    transform: none;
+  }
+}
+
 .ltr { direction: ltr; }
 
 @media (min-width: 1024px) {
   .market-page {
     --market-rail-max: 60rem;
+  }
+
+  /* Keep the composer clear of the desktop RTL Navigation Rail. */
+  .market-action-bar {
+    inset-inline-start: var(--m3-rail-width, 80px);
   }
 }
 </style>

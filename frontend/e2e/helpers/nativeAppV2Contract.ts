@@ -30,6 +30,12 @@ export const VISUAL_SETTLE_BLOCKERS = [
   '.fade-leave-active',
   '.ui-v2-route-fade-enter-active',
   '.ui-v2-route-fade-leave-active',
+  '.m3-route-tab-enter-active',
+  '.m3-route-tab-leave-active',
+  '.m3-route-push-enter-active',
+  '.m3-route-push-leave-active',
+  '.m3-route-pop-enter-active',
+  '.m3-route-pop-leave-active',
 ].join(', ')
 
 export async function waitForVisualStability(
@@ -60,7 +66,9 @@ export async function waitForVisualStability(
       const liveScopes = Array.from(document.querySelectorAll('.app-route-v2-scope')).filter(isLive)
       const liveMains = Array.from(document.querySelectorAll('main, [role="main"]')).filter(isLive)
       const outgoing = Array.from(document.querySelectorAll(
-        '.fade-leave-active, .ui-v2-route-fade-leave-active, .fade-leave-to, .ui-v2-route-fade-leave-to',
+        '.fade-leave-active, .ui-v2-route-fade-leave-active, .fade-leave-to, .ui-v2-route-fade-leave-to, '
+          + '.m3-route-tab-leave-active, .m3-route-tab-leave-to, .m3-route-push-leave-active, '
+          + '.m3-route-push-leave-to, .m3-route-pop-leave-active, .m3-route-pop-leave-to',
       )).filter(isLive)
       const runningTransitions = Array.from(document.querySelectorAll<HTMLElement>('main, [role="main"], .app-route-v2-scope, .app-route-scroll'))
         .filter(isLive)
@@ -282,7 +290,11 @@ export async function collectRouteContract(page: Page, route: RouteDescriptor): 
       documentScrolls: accidental.length > 0,
       internalMessengerCount: internalMessenger.length,
       ctaMissing: Boolean(descriptor.ctaRequired && !lastCta),
-      ctaAboveNav: !lastRect || !navRect ? true : lastRect.bottom <= navRect.top + 2,
+      ctaAboveNav: !lastRect || !navRect
+        ? true
+        : navRect.height > navRect.width
+          ? (lastRect.right <= navRect.left + 2 || lastRect.left >= navRect.right - 2)
+          : lastRect.bottom <= navRect.top + 2,
       ctaHits: !lastCta ? !descriptor.ctaRequired : hitSelf(lastCta),
       reducedMotion: window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches === true,
       longMotion,

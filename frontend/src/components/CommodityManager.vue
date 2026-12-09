@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import {
-  ArrowRight,
+  ChevronLeft,
   Package,
   PencilLine,
   Plus,
+  Search,
   Tag,
   Trash2,
+  X,
 } from 'lucide-vue-next'
 import { routeRequest, routeRequestJson } from '../utils/routeRequest'
 import { useActionState } from '../composables/useActionState'
@@ -73,6 +75,23 @@ const selectedAlias = ref<CommodityAlias | null>(null)
 const pendingDelete = ref<DeleteConfirmation | null>(null)
 const deleteConfirmationError = ref('')
 const form = reactive<FormState>({ name: '', aliasesText: '' })
+const commoditySearchQuery = ref('')
+const normalizedCommoditySearch = computed(() => commoditySearchQuery.value.trim().toLocaleLowerCase('fa'))
+// Strictly client-side filtering keeps the catalogue request/response contract
+// untouched; admins can match a commodity name or any of its aliases.
+const filteredCommodities = computed(() => {
+  const term = normalizedCommoditySearch.value
+  if (!term) return commodities.value
+  return commodities.value.filter((commodity) => (
+    commodity.name.toLocaleLowerCase('fa').includes(term)
+    || commodity.aliases.some((alias) => alias.alias.toLocaleLowerCase('fa').includes(term))
+  ))
+})
+const commodityEmptyStateTitle = computed(() => (
+  commodities.value.length === 0
+    ? 'هنوز کالایی ثبت نشده است'
+    : 'کالایی مطابق جستجو یافت نشد'
+))
 const selectedCommodityIsLockedImam = computed(() => selectedCommodity.value?.name === LOCKED_IMAM_COMMODITY_NAME)
 const selectedCommodityAliasCount = computed(() => selectedCommodity.value?.aliases.length ?? 0)
 const isActionBusy = computed(() => actionBusyKey.value !== null)
@@ -274,6 +293,10 @@ function returnToAliases() {
   invalidateDetailRequest()
   resetMessages()
   viewMode.value = 'aliases'
+}
+
+function clearCommoditySearch() {
+  commoditySearchQuery.value = ''
 }
 
 function onAddCommodityStart() {
@@ -638,25 +661,49 @@ onUnmounted(() => {
         </AppButton>
       </template>
 
+      <div v-if="hasLoadedList && commodities.length > 0" class="commodity-search">
+        <label class="sr-only" for="commodity-directory-search">جستجوی کالا</label>
+        <AppInput
+          id="commodity-directory-search"
+          v-model="commoditySearchQuery"
+          class="commodity-search-input"
+          type="search"
+          inputmode="search"
+          placeholder="جستجوی کالا یا نام مستعار..."
+        />
+        <AppIconButton
+          v-if="commoditySearchQuery"
+          class="commodity-search-clear"
+          label="پاک کردن جستجو"
+          @click="clearCommoditySearch"
+        >
+          <X :size="18" aria-hidden="true" />
+        </AppIconButton>
+      </div>
+
       <AppLoadingState v-if="listLoading && !hasLoadedList" label="در حال دریافت کالاها" />
 
       <AppEmptyState
-        v-else-if="hasLoadedList && commodities.length === 0"
-        title="هنوز کالایی ثبت نشده است"
+        v-else-if="hasLoadedList && filteredCommodities.length === 0"
+        :title="commodityEmptyStateTitle"
         role="status"
       >
         <template #icon>
-          <Package :size="18" />
+          <Package v-if="commodities.length === 0" :size="18" />
+          <Search v-else :size="18" />
         </template>
         <template #actions>
-          <AppButton variant="primary" @click="onAddCommodityStart">افزودن کالای جدید</AppButton>
+          <AppButton v-if="commodities.length === 0" variant="primary" @click="onAddCommodityStart">
+            افزودن کالای جدید
+          </AppButton>
+          <AppButton v-else variant="secondary" @click="clearCommoditySearch">پاک کردن جستجو</AppButton>
         </template>
       </AppEmptyState>
 
       <AppInsetGroup v-else-if="hasLoadedList" :aria-busy="listLoading">
         <div class="list-group">
         <AppListItem
-          v-for="comm in commodities"
+          v-for="comm in filteredCommodities"
           :key="comm.id"
           class="list-item-btn"
           :title="comm.name"
@@ -669,7 +716,7 @@ onUnmounted(() => {
           </template>
           <template #trailing>
             <span class="chevron">
-              <ArrowRight :size="16" />
+              <ChevronLeft :size="18" aria-hidden="true" />
             </span>
           </template>
         </AppListItem>
@@ -719,10 +766,10 @@ onUnmounted(() => {
               </template>
               <template #trailing>
                 <div class="alias-actions">
-                  <AppIconButton @click="onEditAliasStart(alias)" class="commodity-icon-control edit" label="ویرایش نام مستعار" size="sm">
+                  <AppIconButton @click="onEditAliasStart(alias)" class="commodity-icon-control edit" label="ویرایش نام مستعار" size="md">
                     <PencilLine :size="15" />
                   </AppIconButton>
-                  <AppIconButton @click="onDeleteAliasStart(alias)" class="commodity-icon-control delete" label="حذف نام مستعار" variant="danger" size="sm">
+                  <AppIconButton @click="onDeleteAliasStart(alias)" class="commodity-icon-control delete" label="حذف نام مستعار" variant="danger" size="md">
                     <Trash2 :size="15" />
                   </AppIconButton>
                 </div>
@@ -906,12 +953,19 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+/*
+ * Commodity manager — unified Gold Material Design 3 surface.
+ * Feedback banners, cards, locked hints and form footers all resolve to shared
+ * `--md-sys-*` / `--md-ext-*` tokens so light and dark themes both keep AA
+ * contrast. Interactive alias controls keep a >=48px touch target.
+ */
 .commodity-manager {
   display: flex;
   flex-direction: column;
   gap: var(--ds-section-gap);
   font-family: Vazirmatn, Tahoma, Arial, sans-serif;
   font-synthesis: none;
+  color: var(--md-sys-color-on-surface);
 }
 
 .commodity-feedback {
@@ -919,9 +973,9 @@ onUnmounted(() => {
   flex-direction: column;
   gap: 0.3rem;
   padding: 0.9rem 1rem;
-  border: 1px solid transparent;
-  border-radius: var(--ds-radius-lg);
-  box-shadow: none;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-large);
+  box-shadow: var(--md-sys-elevation-level0);
 }
 
 .commodity-feedback strong {
@@ -937,18 +991,57 @@ onUnmounted(() => {
   line-height: 1.8;
   white-space: pre-wrap;
   font-family: inherit;
+  overflow-wrap: anywhere;
 }
 
 .commodity-feedback--success {
-  background: var(--ds-success-50);
-  border-color: var(--ds-success-100);
-  color: var(--ds-success-700);
+  border-color: var(--md-ext-color-success);
+  background: var(--md-ext-color-success-container);
+  color: var(--md-ext-color-on-success-container);
 }
 
 .commodity-feedback--error {
-  background: var(--ds-danger-50);
-  border-color: var(--ds-danger-100);
-  color: var(--ds-danger-700);
+  border-color: var(--md-sys-color-error);
+  background: var(--md-sys-color-error-container);
+  color: var(--md-sys-color-on-error-container);
+}
+
+.commodity-feedback--error :deep(.ui-button) {
+  min-block-size: 48px;
+  color: var(--md-sys-color-on-error-container);
+}
+
+.commodity-search {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-block-end: 0.75rem;
+  min-inline-size: 0;
+}
+
+.sr-only {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.commodity-search-input {
+  flex: 1 1 12rem;
+  min-inline-size: 0;
+  min-block-size: 48px;
+}
+
+.commodity-search-clear {
+  flex: 0 0 auto;
+  min-inline-size: 48px;
+  min-block-size: 48px;
+  color: var(--md-sys-color-on-surface-variant);
 }
 
 .list-group,
@@ -968,13 +1061,22 @@ onUnmounted(() => {
 .list-item-btn,
 .alias-item {
   width: 100%;
+  min-block-size: 48px;
+  background: var(--md-sys-color-surface-container-low);
+  color: var(--md-sys-color-on-surface);
+}
+
+.list-item-btn:focus-visible,
+.alias-item:focus-visible {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: -2px;
 }
 
 .chevron {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: var(--ds-text-muted);
+  color: var(--md-sys-color-on-surface-variant);
 }
 
 .commodity-subview-nav {
@@ -984,30 +1086,35 @@ onUnmounted(() => {
   margin-bottom: 0.75rem;
 }
 
+/* Alias edit/delete controls must stay at the 48px touch target. */
 .commodity-icon-control {
-  width: 2.25rem;
-  height: 2.25rem;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  border: 1px solid var(--ds-border-light);
-  border-radius: var(--ds-radius-md);
-  background: var(--ds-bg-card);
-  color: var(--ds-text-primary);
+  min-inline-size: 48px;
+  min-block-size: 48px;
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface);
   cursor: pointer;
-  transition: border-color 0.2s ease, background-color 0.2s ease, color 0.2s ease;
+  transition:
+    background-color var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-standard),
+    color var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-standard);
 }
 
 .commodity-icon-control:hover {
-  border-color: var(--ds-primary-300);
-  background: var(--ds-primary-50);
-  color: var(--ds-primary-700);
+  background: var(--md-sys-color-surface-container-highest);
+  color: var(--md-sys-color-primary);
+}
+
+.commodity-icon-control:focus-visible {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: 2px;
 }
 
 .commodity-icon-control.delete:hover {
-  border-color: var(--ds-danger-300);
-  background: var(--ds-danger-50);
-  color: var(--ds-danger-700);
+  background: var(--md-sys-color-error-container);
+  color: var(--md-sys-color-on-error-container);
 }
 
 .alias-row {
@@ -1022,16 +1129,14 @@ onUnmounted(() => {
 
 .locked-commodity-hint {
   margin: 0;
-  color: var(--ds-text-secondary);
+  padding: 0.65rem 0.75rem;
+  border: 1px solid var(--md-ext-color-warning);
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-ext-color-warning-container);
+  color: var(--md-ext-color-on-warning-container);
   font-size: var(--ds-font-sm);
   line-height: 1.8;
-}
-
-.locked-commodity-hint {
-  padding: 0.25rem 0 0;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
+  overflow-wrap: anywhere;
 }
 
 .form-footer {
@@ -1042,6 +1147,7 @@ onUnmounted(() => {
 
 .form-footer :deep(.ui-button) {
   flex: 1 1 12rem;
+  min-block-size: 48px;
 }
 
 @media (max-width: 640px) {
@@ -1057,6 +1163,12 @@ onUnmounted(() => {
   .form-footer :deep(.ui-button) {
     width: 100%;
     flex-basis: auto;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .commodity-icon-control {
+    transition: none;
   }
 }
 </style>

@@ -52,13 +52,13 @@ const chatRows = [
   min-height: 100%;
   display: flex;
   flex-direction: column;
-  background: var(--messenger-surface-page, #f2f2f7);
+  background: var(--md-sys-color-surface);
 }
 
 .loader-title {
   margin: 0;
   padding: 12px 16px 8px;
-  color: var(--messenger-text-muted, #8e8e93);
+  color: var(--md-sys-color-on-surface-variant);
   font-size: 0.82rem;
   font-weight: 650;
 }
@@ -76,7 +76,7 @@ const chatRows = [
   gap: 12px;
   min-height: 64px;
   padding: 10px 16px;
-  border-bottom: 1px solid var(--messenger-border-subtle, rgba(60, 60, 67, 0.12));
+  border-bottom: 1px solid var(--md-sys-color-outline-variant);
 }
 
 .avatar-ghost {
@@ -134,8 +134,13 @@ const chatRows = [
 }
 
 .skeleton-wave {
-  background-color: rgba(60, 60, 67, 0.1);
-  background-image: linear-gradient(110deg, rgba(60, 60, 67, 0.08) 8%, rgba(255, 255, 255, 0.72) 18%, rgba(60, 60, 67, 0.08) 33%);
+  background-color: var(--md-sys-color-surface-container-high);
+  background-image: linear-gradient(
+    110deg,
+    var(--md-sys-color-surface-container-high) 8%,
+    var(--md-sys-color-surface-container-highest) 18%,
+    var(--md-sys-color-surface-container-high) 33%
+  );
   background-size: 200% 100%;
   animation: shimmer 1.4s linear infinite;
 }
@@ -149,6 +154,7 @@ const chatRows = [
 @media (prefers-reduced-motion: reduce) {
   .skeleton-wave {
     animation: none;
+    background-image: none;
   }
 }
 </style>

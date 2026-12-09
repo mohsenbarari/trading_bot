@@ -1,0 +1,141 @@
+/*
+ * Material Design 3 — tonal surface + state-layer helpers.
+ *
+ * `.m3-surface-0` .. `.m3-surface-5` pair an M3 tonal container with the
+ * matching elevation level; `.m3-state-layer` paints the hover/focus/press
+ * overlay from `currentColor` without touching the element background.
+ */
+
+.m3-surface-0 {
+  background: var(--md-sys-color-surface);
+  color: var(--md-sys-color-on-surface);
+  box-shadow: var(--md-sys-elevation-level0);
+  border-radius: var(--md-sys-shape-corner-medium);
+}
+
+.m3-surface-1 {
+  background: var(--md-sys-color-surface-container-low);
+  color: var(--md-sys-color-on-surface);
+  box-shadow: var(--md-sys-elevation-level1);
+  border-radius: var(--md-sys-shape-corner-medium);
+}
+
+.m3-surface-2 {
+  background: var(--md-sys-color-surface-container);
+  color: var(--md-sys-color-on-surface);
+  box-shadow: var(--md-sys-elevation-level2);
+  border-radius: var(--md-sys-shape-corner-medium);
+}
+
+.m3-surface-3 {
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface);
+  box-shadow: var(--md-sys-elevation-level3);
+  border-radius: var(--md-sys-shape-corner-large);
+}
+
+.m3-surface-4 {
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface);
+  box-shadow: var(--md-sys-elevation-level4);
+  border-radius: var(--md-sys-shape-corner-extra-large);
+}
+
+.m3-surface-5 {
+  background: var(--md-sys-color-surface-container-highest);
+  color: var(--md-sys-color-on-surface);
+  box-shadow: var(--md-sys-elevation-level5);
+  border-radius: var(--md-sys-shape-corner-extra-large);
+}
+
+.m3-state-layer {
+  position: relative;
+  isolation: isolate;
+}
+
+.m3-state-layer::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  background: color-mix(in srgb, currentColor 0%, transparent);
+  pointer-events: none;
+  transition: background-color var(--md-sys-motion-duration-short3)
+    var(--md-sys-motion-easing-standard);
+}
+
+.m3-state-layer:hover::before {
+  background: color-mix(
+    in srgb,
+    currentColor calc(var(--md-sys-state-hover-opacity) * 100%),
+    transparent
+  );
+}
+
+.m3-state-layer:focus-visible::before {
+  background: color-mix(
+    in srgb,
+    currentColor calc(var(--md-sys-state-focus-opacity) * 100%),
+    transparent
+  );
+}
+
+.m3-state-layer:active::before {
+  background: color-mix(
+    in srgb,
+    currentColor calc(var(--md-sys-state-pressed-opacity) * 100%),
+    transparent
+  );
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .m3-state-layer::before {
+    transition: none;
+  }
+}
+
+/* ── Pointer state ripple (`v-ripple`) ───────────────────────────────── */
+/*
+ * The directive paints `<span class="ripple-effect">` inside any
+ * `.ripple-container`. Colour comes from `currentColor` so the ripple always
+ * matches the foreground of the host control (or an explicit binding colour),
+ * and opacity comes from the M3 pressed state-layer token.
+ */
+.ripple-container {
+  position: relative;
+  overflow: hidden;
+}
+
+.ripple-effect {
+  position: absolute;
+  border-radius: 50%;
+  background-color: currentColor;
+  opacity: 0;
+  transform: scale(0);
+  pointer-events: none;
+  will-change: transform, opacity;
+  transition:
+    transform var(--md-sys-motion-duration-medium2) var(--md-sys-motion-easing-emphasized-decelerate),
+    opacity var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-standard);
+}
+
+.ripple-effect.is-pressed {
+  opacity: var(--md-sys-state-pressed-opacity, 0.12);
+  transform: scale(1);
+}
+
+.ripple-effect.is-releasing {
+  opacity: 0;
+  transform: scale(1);
+  transition: opacity var(--md-sys-motion-duration-short4)
+    var(--md-sys-motion-easing-standard);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ripple-effect,
+  .ripple-effect.is-pressed,
+  .ripple-effect.is-releasing {
+    transition: none;
+  }
+}

@@ -1051,4 +1051,148 @@ describe('WebRegister.vue', () => {
       (wrapper.get('textarea[autocomplete="street-address"]').element as HTMLTextAreaElement).value,
     ).toBe('تهران، خیابان مثال، پلاک ۲۴')
   })
+
+  it.each(['۱۲۳۴۵', '١٢٣٤٥'])(
+    'normalizes the %s OTP draft to five ASCII digits before verifying',
+    async (digits) => {
+      webRegisterMocks.fetch
+        .mockResolvedValueOnce(makeRegistrationContextResponse())
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ detail: 'کد تایید ارسال شد' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ detail: 'کد تایید شد' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        )
+
+      const wrapper = mount(WebRegister)
+      await flushPromises()
+      await wrapper
+        .findAll('button')
+        .find((button) => button.text().includes('دریافت کد تأیید'))!
+        .trigger('click')
+      await flushPromises()
+
+      await wrapper.get('input[autocomplete="one-time-code"]').setValue(digits)
+      const submit = wrapper
+        .findAll('button')
+        .find((button) => button.text().includes('تأیید و ادامه'))!
+      expect(submit.attributes('disabled')).toBeUndefined()
+
+      await submit.trigger('click')
+      await flushPromises()
+
+      const verifyCall = webRegisterMocks.fetch.mock.calls.find(
+        ([url]) => url === '/api/auth/registration-context/otp/verify',
+      )
+      expect(JSON.parse(String(verifyCall?.[1]?.body))).toEqual({ code: '12345' })
+      expect(wrapper.text()).toContain('نشانی دقیق پستی')
+    },
+  )
+
+  it('keeps a ten-space address from passing the postal-address guard', async () => {
+    webRegisterMocks.fetch
+      .mockResolvedValueOnce(makeRegistrationContextResponse())
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ detail: 'کد تایید ارسال شد' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ detail: 'کد تایید شد' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+
+    const wrapper = mount(WebRegister)
+    await flushPromises()
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text().includes('دریافت کد تأیید'))!
+      .trigger('click')
+    await flushPromises()
+    await wrapper.get('input[autocomplete="one-time-code"]').setValue('12345')
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text().includes('تأیید و ادامه'))!
+      .trigger('click')
+    await flushPromises()
+
+    const addressInput = wrapper.get('textarea[autocomplete="street-address"]')
+    await addressInput.setValue('          ')
+    expect((addressInput.element as HTMLTextAreaElement).value.length).toBe(10)
+
+    const submit = wrapper
+      .findAll('button')
+      .find((button) => button.text().includes('تکمیل ثبت‌نام'))!
+    expect(submit.attributes('disabled')).toBeDefined()
+
+    await (wrapper.vm as unknown as { submitRegistration: () => Promise<void> }).submitRegistration()
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('آدرس باید حداقل ۱۰ کاراکتر باشد.')
+    expect(
+      webRegisterMocks.fetch.mock.calls.some(
+        ([url]) => url === '/api/auth/registration-context/complete',
+      ),
+    ).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('counts down to the step-two resend action and re-requests the code', async () => {
+    vi.useFakeTimers()
+    webRegisterMocks.fetch
+      .mockResolvedValueOnce(makeRegistrationContextResponse())
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ detail: 'کد تایید ارسال شد', expires_in: 30 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ detail: 'کد تایید ارسال شد' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+
+    const wrapper = mount(WebRegister)
+    await flushPromises()
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text().includes('دریافت کد تأیید'))!
+      .trigger('click')
+    await flushPromises()
+
+    expect(wrapper.get('.ui-v2-auth-register-countdown').text()).toContain('تا ارسال مجدد کد')
+    expect(
+      wrapper.findAll('button').some((button) => button.text().includes('ارسال مجدد کد')),
+    ).toBe(false)
+
+    vi.advanceTimersByTime(30_000)
+    await flushPromises()
+
+    const resend = wrapper
+      .findAll('button')
+      .find((button) => button.text().includes('ارسال مجدد کد'))
+    expect(resend).toBeTruthy()
+
+    await resend!.trigger('click')
+    await flushPromises()
+
+    expect(
+      webRegisterMocks.fetch.mock.calls.filter(
+        ([url]) => url === '/api/auth/registration-context/otp/request',
+      ),
+    ).toHaveLength(2)
+    expect(wrapper.find('.ui-v2-auth-register-countdown').exists()).toBe(true)
+    wrapper.unmount()
+  })
 })

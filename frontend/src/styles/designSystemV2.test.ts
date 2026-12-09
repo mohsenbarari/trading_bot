@@ -13,8 +13,12 @@ const componentCss = readFileSync(
   path.resolve(process.cwd(), 'src/styles/design-system-v2.components.css'),
   'utf8',
 )
-const workspaceOverlayCss = readFileSync(
-  path.resolve(process.cwd(), 'src/styles/design-system-v2.stage5-overlays.css'),
+const m3OverlayCss = readFileSync(
+  path.resolve(process.cwd(), 'src/styles/m3/overlays.css'),
+  'utf8',
+)
+const workspaceFormActionsSource = readFileSync(
+  path.resolve(process.cwd(), 'src/components/workspace/WorkspaceFormActions.vue'),
   'utf8',
 )
 const appPageSource = readFileSync(
@@ -47,32 +51,32 @@ const expectedCanonicalVariables: Record<string, string> = {
   '--ui-v2-info-subtle': '#e8f5fa',
   '--ui-v2-success-strong': '#0f766e',
   '--ui-v2-success-subtle': '#eaf8f3',
-  '--ui-v2-color-surface-page': 'var(--ui-v2-neutral-surface-100)',
-  '--ui-v2-color-surface-card': 'var(--ui-v2-neutral-white)',
-  '--ui-v2-color-surface-subtle': 'var(--ui-v2-neutral-surface-50)',
-  '--ui-v2-color-surface-brand-soft': 'var(--ui-v2-brand-subtle-100)',
-  '--ui-v2-color-text-primary': 'var(--ui-v2-neutral-ink-900)',
-  '--ui-v2-color-text-strong': 'var(--ui-v2-neutral-ink-950)',
-  '--ui-v2-color-text-secondary': 'var(--ui-v2-neutral-ink-700)',
-  '--ui-v2-color-text-placeholder': 'var(--ui-v2-neutral-ink-700)',
-  '--ui-v2-color-text-on-action': 'var(--ui-v2-neutral-white)',
-  '--ui-v2-color-text-action': 'var(--ui-v2-brand-text-700)',
-  '--ui-v2-color-border-default': 'var(--ui-v2-neutral-border-300)',
-  '--ui-v2-color-border-focus': 'var(--ui-v2-brand-action-600)',
-  '--ui-v2-color-action-primary': 'var(--ui-v2-brand-action-600)',
-  '--ui-v2-color-icon-brand': 'var(--ui-v2-brand-icon-650)',
-  '--ui-v2-color-status-danger-bg': 'var(--ui-v2-danger-subtle)',
-  '--ui-v2-color-status-danger': 'var(--ui-v2-danger-strong)',
-  '--ui-v2-color-status-warning-bg': 'var(--ui-v2-warning-subtle)',
-  '--ui-v2-color-status-warning': 'var(--ui-v2-warning-strong)',
-  '--ui-v2-color-status-info-bg': 'var(--ui-v2-info-subtle)',
-  '--ui-v2-color-status-info': 'var(--ui-v2-info-strong)',
-  '--ui-v2-color-status-success-bg': 'var(--ui-v2-success-subtle)',
-  '--ui-v2-color-status-success': 'var(--ui-v2-success-strong)',
-  '--ui-v2-color-action-secondary': 'var(--ui-v2-neutral-white)',
-  '--ui-v2-color-action-disabled': 'var(--ui-v2-neutral-surface-50)',
-  '--ui-v2-color-action-danger': 'var(--ui-v2-danger-strong)',
-  '--ui-v2-color-text-disabled': 'var(--ui-v2-neutral-ink-500)',
+  '--ui-v2-color-surface-page': 'var(--md-sys-color-surface)',
+  '--ui-v2-color-surface-card': 'var(--md-sys-color-surface-container-lowest)',
+  '--ui-v2-color-surface-subtle': 'var(--md-sys-color-surface-container-low)',
+  '--ui-v2-color-surface-brand-soft': 'var(--md-sys-color-primary-container)',
+  '--ui-v2-color-text-primary': 'var(--md-sys-color-on-surface)',
+  '--ui-v2-color-text-strong': 'var(--md-sys-color-on-surface)',
+  '--ui-v2-color-text-secondary': 'var(--md-sys-color-on-surface-variant)',
+  '--ui-v2-color-text-placeholder': 'var(--md-sys-color-outline)',
+  '--ui-v2-color-text-on-action': 'var(--md-sys-color-on-primary)',
+  '--ui-v2-color-text-action': 'var(--md-sys-color-primary)',
+  '--ui-v2-color-border-default': 'var(--md-sys-color-outline-variant)',
+  '--ui-v2-color-border-focus': 'var(--md-sys-color-primary)',
+  '--ui-v2-color-action-primary': 'var(--md-sys-color-primary)',
+  '--ui-v2-color-icon-brand': 'var(--md-sys-color-primary)',
+  '--ui-v2-color-status-danger-bg': 'var(--md-sys-color-error-container)',
+  '--ui-v2-color-status-danger': 'var(--md-sys-color-error)',
+  '--ui-v2-color-status-warning-bg': 'var(--md-ext-color-warning-container)',
+  '--ui-v2-color-status-warning': 'var(--md-ext-color-warning)',
+  '--ui-v2-color-status-info-bg': 'var(--md-ext-color-info-container)',
+  '--ui-v2-color-status-info': 'var(--md-ext-color-info)',
+  '--ui-v2-color-status-success-bg': 'var(--md-ext-color-success-container)',
+  '--ui-v2-color-status-success': 'var(--md-ext-color-success)',
+  '--ui-v2-color-action-secondary': 'var(--md-sys-color-surface-container-lowest)',
+  '--ui-v2-color-action-disabled': 'var(--md-sys-color-surface-container-high)',
+  '--ui-v2-color-action-danger': 'var(--md-sys-color-error)',
+  '--ui-v2-color-text-disabled': 'var(--md-sys-color-outline)',
   '--ui-v2-spacing-2': '2px',
   '--ui-v2-spacing-4': '4px',
   '--ui-v2-spacing-8': '8px',
@@ -115,26 +119,15 @@ function parseVariables(source: string) {
 
 describe('Design System V2 CSS contract', () => {
   it('keeps create-form actions in normal scroll flow instead of pinning them above keyboards', () => {
-    const rules: import('postcss').Rule[] = []
-    postcss.parse(workspaceOverlayCss).walkRules((rule) => {
-      rules.push(rule)
-    })
-    const inlineActionsRule = rules.find((rule) =>
-      rule.selector.includes('.ui-v2-workspace-inline-form-actions'),
-    )
-    const declarations = Object.fromEntries(
-      inlineActionsRule?.nodes
-        .filter((node) => node.type === 'decl')
-        .map((node) => [node.prop, node.value]) ?? [],
-    )
+    const actionsRule =
+      workspaceFormActionsSource.match(/\.workspace-form-actions\s*\{([\s\S]*?)\}/)?.[1] ?? ''
 
-    expect(declarations).toMatchObject({
-      position: 'static',
-      display: 'grid',
-    })
-    expect(declarations.position).not.toMatch(/fixed|sticky/)
-    expect(workspaceOverlayCss).toContain('.ui-v2-workspace-overlay-body')
-    expect(workspaceOverlayCss).toContain('overflow-y: auto')
+    expect(actionsRule).toMatch(/position:\s*static/)
+    expect(actionsRule).not.toMatch(/position:\s*(fixed|sticky)/)
+    expect(actionsRule).toMatch(/safe-area-inset-bottom/)
+    expect(m3OverlayCss).toContain('.ui-bottom-sheet__body')
+    expect(m3OverlayCss).toContain('.ui-responsive-dialog__body')
+    expect(m3OverlayCss).toMatch(/overflow(-y)?:\s*auto/)
   })
 
   it('keeps live page and stack-workspace widths on the native product scale', () => {

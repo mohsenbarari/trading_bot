@@ -29,10 +29,20 @@ const profileActionsSource = readFileSync(
   resolve(process.cwd(), 'src/components/profile/ProfileActions.vue'),
   'utf8',
 )
+const profileContactSectionSource = readFileSync(
+  resolve(process.cwd(), 'src/components/profile/ProfileContactSection.vue'),
+  'utf8',
+)
+const profileTradeHistoryPanelSource = readFileSync(
+  resolve(process.cwd(), 'src/components/profile/ProfileTradeHistoryPanel.vue'),
+  'utf8',
+)
 const publicProfileSource = [
   publicProfileFileSource,
   profileIdentityHeaderSource,
   profileActionsSource,
+  profileContactSectionSource,
+  profileTradeHistoryPanelSource,
 ].join('\n\n')
 
 vi.mock('../utils/chatFiles', () => ({
@@ -154,6 +164,29 @@ async function setHistoryDate(wrapper: ReturnType<typeof mount>, index: number, 
   await flushPromises()
 }
 
+async function openHistoryFilterSheet(wrapper: ReturnType<typeof mount>) {
+  const trigger = wrapper.findAll('button').find((node) => node.text().includes('فیلترهای پیشرفته'))
+  expect(trigger).toBeTruthy()
+  await trigger!.trigger('click')
+  await flushPromises()
+  expect(wrapper.find('.ui-bottom-sheet').exists()).toBe(true)
+}
+
+async function applySheetFilters(wrapper: ReturnType<typeof mount>) {
+  const sheet = wrapper.get('.ui-bottom-sheet')
+  const applyButton = sheet.findAll('button').find((node) => node.text().includes('اعمال فیلتر'))
+  expect(applyButton).toBeTruthy()
+  await applyButton!.trigger('click')
+  await flushPromises()
+}
+
+async function applyToolbarFilters(wrapper: ReturnType<typeof mount>) {
+  const applyButton = wrapper.findAll('button').find((node) => node.text().includes('اعمال فیلتر'))
+  expect(applyButton).toBeTruthy()
+  await applyButton!.trigger('click')
+  await flushPromises()
+}
+
 // Compile the large SFC before individual test timeouts begin. Each case still
 // imports the cached module independently, preserving its existing isolation.
 beforeAll(async () => {
@@ -182,14 +215,20 @@ describe('PublicProfile.vue', () => {
     localStorage.setItem('auth_token', 'token')
   })
 
-  it('keeps profile-header tracks shrinkable on narrow devices', () => {
-    const headerRule = publicProfileSource.match(/\.profile-header-row\s*\{([\s\S]*?)\n\}/)?.[1]
+  it('keeps the identity header shrinkable inside a sticky M3 tonal top bar', () => {
+    const headerRule = profileIdentityHeaderSource.match(/\.profile-header-row\s*\{([\s\S]*?)\n\}/)?.[1]
 
     expect(headerRule).toContain('display: flex;')
     expect(headerRule).toContain('flex-direction: column;')
     expect(headerRule).toContain('min-width: 0;')
+    expect(headerRule).toContain('position: sticky;')
+    expect(headerRule).toContain('z-index: var(--md-sys-z-topbar')
+    expect(headerRule).toContain('background: var(--md-sys-color-surface);')
+    expect(headerRule).toContain('border-block-end: 1px solid var(--md-sys-color-outline-variant);')
+    expect(headerRule).toContain('min-height: 64px;')
     expect(headerRule).not.toMatch(/grid-template-columns/)
-    expect(publicProfileSource).toMatch(/\.profile-header-row\s*>\s*\*\s*\{\s*min-width:\s*0;/)
+    expect(profileIdentityHeaderSource).toMatch(/\.profile-header-row\s*>\s*\*[\s,]*\{?[\s\S]*?min-width:\s*0;/)
+    expect(publicProfileFileSource).not.toMatch(/\.profile-header-row\s*\{/)
   })
 
   it('keeps public-profile typography locally aligned with the Figma Persian card scale', () => {
@@ -197,10 +236,10 @@ describe('PublicProfile.vue', () => {
     expect(publicProfileSource).toMatch(
       /\.public-profile-typography\s*\{[\s\S]*?font-family:\s*Vazirmatn,\s*Tahoma,\s*Arial,\s*sans-serif;[\s\S]*?font-synthesis:\s*none;/,
     )
-    expect(publicProfileSource).toMatch(/<span class="project-user-mobile" dir="ltr">/)
-    expect(publicProfileSource).toMatch(
-      /\.project-user-mobile\s*\{[\s\S]*?direction:\s*ltr;[\s\S]*?text-align:\s*left;/,
+    expect(profileContactSectionSource).toMatch(
+      /<span class="value" dir="ltr">\{\{ mobileNumber \}\}<\/span>/,
     )
+    expect(profileTradeHistoryPanelSource).toMatch(/<span class="trade-number">#\{\{ trade\.trade_number \}\}<\/span>/)
   })
 
   it('reserves a visible 48px back-navigation target', () => {
@@ -214,57 +253,53 @@ describe('PublicProfile.vue', () => {
   })
 
   it('preserves ordinary profile-control motion while disabling every local control transition for reduced motion', () => {
-    const backRule = publicProfileSource.match(/\.profile-nav-back\s*\{([\s\S]*?)\n\}/)?.[1]
-    const addressEditRule = publicProfileSource.match(/\.address-edit-trigger\s*\{([\s\S]*?)\n\}/)?.[1]
-    const actionCardRule = publicProfileSource.match(/\.profile-action-card\s*\{([\s\S]*?)\n\}/)?.[1]
-    const miniTradeRule = Array.from(
-      publicProfileSource.matchAll(/\.mini-trade-card\s*\{([\s\S]*?)\n\}/g),
-    ).find((match) => match[1]?.includes('transition: background 0.18s ease;'))
-    const miniTradeReducedMotionRule = publicProfileSource.match(
+    const backRule = profileIdentityHeaderSource.match(/\.profile-nav-back\s*\{([\s\S]*?)\n\}/)?.[1]
+    const actionCardRule = profileActionsSource.match(/\.profile-action-card\s*\{([\s\S]*?)\n\}/)?.[1]
+    const miniTradeRule = profileTradeHistoryPanelSource.match(/\.mini-trade-card\s*\{([\s\S]*?)\n\}/)?.[1]
+    const miniTradeReducedMotionRule = profileTradeHistoryPanelSource.match(
       /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{\s*\.mini-trade-card\s*\{\s*transition:\s*none;\s*\}\s*\}/,
     )?.[0]
 
     expect(backRule).toContain('justify-self: start;')
-    expect(addressEditRule).toContain('transition: color 0.18s ease, background 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease;')
+    expect(backRule).toContain('min-block-size: 3rem;')
     expect(actionCardRule).toContain('transition: background 0.18s ease;')
-    expect(miniTradeRule?.[1]).toContain('transition: background 0.18s ease;')
-    expect(publicProfileSource).toMatch(/\.profile-nav-back\s*\{[\s\S]*?min-block-size:\s*3rem;/)
-    expect(publicProfileSource).toMatch(/\.profile-action-card:active\s*\{\s*transform:\s*none;/)
-    expect(publicProfileSource).toMatch(/\.mini-trade-card:active\s*\{\s*transform:\s*none;/)
-    expect(publicProfileSource).toMatch(
-      /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{\s*\.profile-nav-back,\s*\.address-edit-trigger\s*\{\s*transition:\s*none;\s*\}/,
+    expect(miniTradeRule).toContain('transition: background 0.18s ease;')
+    expect(profileActionsSource).toMatch(/\.profile-action-card:active\s*\{\s*transform:\s*none;/)
+    expect(profileTradeHistoryPanelSource).toMatch(/\.mini-trade-card:active\s*\{\s*transform:\s*none;/)
+    expect(profileIdentityHeaderSource).toMatch(
+      /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{\s*\.profile-nav-back,\s*\.profile-avatar-button\s*\{\s*transition:\s*none;\s*\}/,
     )
     expect(profileActionsSource).toMatch(
       /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{\s*\.profile-action-card\s*\{\s*transition:\s*none;\s*\}/,
     )
     expect(miniTradeReducedMotionRule).toBeTruthy()
-    expect(publicProfileSource.indexOf(miniTradeReducedMotionRule!)).toBeGreaterThan(
-      publicProfileSource.indexOf(miniTradeRule![0]),
+    expect(profileTradeHistoryPanelSource.indexOf(miniTradeReducedMotionRule!)).toBeGreaterThan(
+      profileTradeHistoryPanelSource.indexOf(miniTradeRule!),
     )
   })
 
   it('renders remaining public-profile chrome with shared icon and button primitives', () => {
     expect(publicProfileFileSource).not.toContain('HelpPopover')
+    expect(publicProfileFileSource).not.toContain('UserProfile')
     expect(publicProfileFileSource).toMatch(/<ProfileIdentityHeader/)
     expect(publicProfileSource).toMatch(/<AppBackButton[\s\S]*?class="profile-nav-back"/)
-    expect(publicProfileSource).toMatch(/<AppButton class="retry-btn"/)
-    expect(publicProfileSource).toMatch(/<AppIconButton\s+v-if="isOwnProfile"\s+class="address-edit-trigger"/)
+    expect(publicProfileFileSource).toMatch(/<AppButton class="retry-btn"/)
+    expect(profileContactSectionSource).toMatch(/<AppIconButton\s+v-if="isOwnProfile"\s+class="address-edit-trigger"/)
+    expect(profileContactSectionSource).toMatch(/<AppInsetGroup class="profile-contact-section" :title="title">/)
+    expect(profileContactSectionSource).not.toMatch(/<p v-if="addressError"/)
     expect(publicProfileSource).toMatch(/data-test="profile-avatar-trigger"/)
     expect(publicProfileSource).toMatch(/<button\s+v-if="editable"[\s\S]*?class="profile-avatar profile-avatar-button profile-avatar-button--editable"/)
-    expect(publicProfileSource).toMatch(/\.profile-link-btn\s*\{[\s\S]*?color:\s*var\(--ds-success-700\)/)
-    expect(publicProfileSource).toMatch(/\.trade-counterparty \.profile-link-btn\s*\{[\s\S]*?color:\s*var\(--ds-success-700\)/)
-    expect(publicProfileSource).toMatch(/background:\s*var\(--ds-primary-100\)/)
-    expect(publicProfileSource).toMatch(/\.profile-avatar-button--editable\s*\{[\s\S]*?box-shadow:\s*none/)
-    expect(publicProfileSource).toMatch(/\.settings-btn\s*\{[\s\S]*?var\(--ds-primary-50\)/)
-    expect(publicProfileSource).toMatch(/\.block-btn\s*\{[\s\S]*?var\(--ds-danger-50\)/)
-    expect(publicProfileSource).toMatch(/\.unblock-btn\s*\{[\s\S]*?var\(--ds-success-50\)/)
-    expect(publicProfileSource).not.toMatch(/\.project-users-search-submit/)
-    expect(publicProfileSource).toMatch(
-      /<label class="sr-only" for="project-users-directory-search">جستجوی همکاران پروژه<\/label>/,
-    )
-    expect(publicProfileSource).toMatch(
-      /<AppInput\s+id="project-users-directory-search"\s+v-model="projectUsersQuery"/,
-    )
+    expect(profileTradeHistoryPanelSource).toMatch(/\.profile-link-btn\s*\{[\s\S]*?color:\s*var\(--md-sys-color-primary\)/)
+    expect(profileTradeHistoryPanelSource).toMatch(/min-height:\s*var\(--ds-touch-target,\s*48px\)/)
+    expect(publicProfileSource).toMatch(/background:\s*var\(--md-sys-color-primary-container\)/)
+    expect(profileIdentityHeaderSource).toMatch(/\.profile-avatar-button--editable\s*\{[\s\S]*?box-shadow:\s*none/)
+    expect(publicProfileFileSource).toMatch(/\.settings-btn \.profile-action-card__icon\)\s*\{[\s\S]*?var\(--md-sys-color-primary-container\)/)
+    expect(publicProfileFileSource).toMatch(/\.block-btn \.profile-action-card__icon\)\s*\{[\s\S]*?var\(--md-sys-color-error-container\)/)
+    expect(publicProfileFileSource).toMatch(/\.unblock-btn \.profile-action-card__icon\)\s*\{[\s\S]*?var\(--md-ext-color-success-container\)/)
+    expect(publicProfileSource).not.toContain('!important')
+    expect(publicProfileSource).not.toContain('project-users-directory-search')
+    expect(publicProfileFileSource).not.toContain('title=\"لیست همکاران\"')
+    expect(publicProfileFileSource).toMatch(/<AppSkeleton variant="card" \/>/)
   })
 
   it('shows approved contact fields but strips unrelated owner-only fields for an ordinary peer', async () => {
@@ -312,7 +347,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -365,8 +399,8 @@ describe('PublicProfile.vue', () => {
       },
       global: {
         stubs: {
+          Teleport: true,
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -383,18 +417,16 @@ describe('PublicProfile.vue', () => {
     expect(presetFetchCalls.at(-1)?.[0]).toContain('from_date=2026-02-28')
     expect(presetFetchCalls.at(-1)?.[0]).toContain('to_date=2026-05-28')
 
+    await openHistoryFilterSheet(wrapper)
     await setHistoryDate(wrapper, 0, '')
     await setHistoryDate(wrapper, 1, '2026-05-20')
-    const commoditySelect = wrapper.find('.history-filter-field-wide select')
+    const commoditySelect = wrapper.find('.ui-bottom-sheet .history-filter-field-wide select')
     expect(commoditySelect.exists()).toBe(true)
     expect(commoditySelect.classes()).toContain('ui-select')
     await commoditySelect.trigger('focus')
     await flushPromises()
     await commoditySelect.setValue('سکه')
-    const applyButtonWithCommodity = wrapper.findAll('button').find((node) => node.text().includes('اعمال فیلتر'))
-    expect(applyButtonWithCommodity).toBeTruthy()
-    await applyButtonWithCommodity!.trigger('click')
-    await flushPromises()
+    await applySheetFilters(wrapper)
 
     expect(wrapper.text()).toContain('تا')
     expect(wrapper.text()).toContain('کالا: سکه')
@@ -429,8 +461,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
-          OwnerCustomerManagerModal: true,
         },
       },
     })
@@ -492,7 +522,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -506,8 +535,115 @@ describe('PublicProfile.vue', () => {
 
     expect(wrapper.text()).toContain('خریدار بیرونی')
     expect(wrapper.find('.mini-trade-card .trade-settlement').text()).toBe('فردایی')
+    expect(wrapper.find('.mini-trade-card .trade-price').text()).toBe('۱۱۱٬۰۰۰ تومان')
+    expect(wrapper.find('.mini-trade-card .trade-price').text()).not.toContain('ریال')
+    expect(wrapper.find('.mini-trade-card .trade-number').text()).toBe('#10011')
     expect(wrapper.find('.mini-trade-card .trade-counterparty .profile-link-btn').exists()).toBe(false)
   })
+  it('renders a single address error and the raw contact row for the owner', async () => {
+    const fetchMock = vi.mocked(fetch)
+    fetchMock.mockResolvedValueOnce(makeResponse({
+      id: 30,
+      account_name: 'plain30',
+      avatar_file_id: null,
+      mobile_number: '09120000000',
+      address: 'تهران',
+      created_at_jalali: '۱۴۰۵/۰۱/۰۳',
+      trades_count: 4,
+      accountant_relations: [],
+    }))
+
+    const PublicProfile = (await import('./PublicProfile.vue')).default
+    const wrapper = mount(PublicProfile, {
+      props: {
+        user: { id: 30, account_name: 'plain30' },
+        viewerUserId: 30,
+        apiBaseUrl: '',
+        jwtToken: 'token',
+      },
+      global: {
+        stubs: {
+          LoadingSkeleton: true,
+        },
+      },
+    })
+
+    await flushPromises()
+
+    expect(wrapper.get('.info-row .value').attributes('dir')).toBe('ltr')
+    expect(wrapper.get('.info-row .value').text()).toBe('09120000000')
+    expect(wrapper.find('.address-edit-trigger').exists()).toBe(true)
+
+    await wrapper.get('.address-edit-trigger').trigger('click')
+    await flushPromises()
+
+    await wrapper.get('.address-edit-form textarea').setValue('کم')
+    await wrapper.get('.address-edit-form').trigger('submit')
+    await flushPromises()
+
+    const errorNodes = wrapper.findAll('.address-edit-form').filter((node) => node.text().includes('آدرس باید حداقل ۵ کاراکتر داشته باشد.'))
+    expect(errorNodes).toHaveLength(1)
+    expect(wrapper.findAll('.error-text.address-error-text')).toHaveLength(0)
+    expect(wrapper.findAll('.ui-form-field__error, [role="alert"]').filter((node) => node.text().includes('آدرس باید حداقل ۵ کاراکتر داشته باشد.'))).toHaveLength(1)
+  })
+
+  it('clears one active history filter chip at a time and refetches without it', async () => {
+    const fetchMock = vi.mocked(fetch)
+    fetchMock.mockImplementation((input: RequestInfo | URL) => {
+      const url = typeof input === 'string'
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url
+      if (url === '/api/users-public/50') {
+        return Promise.resolve(makeResponse({
+          id: 50,
+          account_name: 'owner50',
+          avatar_file_id: null,
+          mobile_number: '09121112222',
+          address: 'قم',
+          created_at_jalali: '۱۴۰۵/۰۱/۱۰',
+          trades_count: 1,
+          accountant_relations: [],
+        }))
+      }
+      return defaultFetchResponse(url)
+    })
+
+    const PublicProfile = (await import('./PublicProfile.vue')).default
+    const wrapper = mount(PublicProfile, {
+      props: {
+        user: { id: 50, account_name: 'owner50' },
+        viewerUserId: 50,
+        apiBaseUrl: '',
+        jwtToken: 'token',
+      },
+      global: {
+        stubs: {
+          Teleport: true,
+          LoadingSkeleton: true,
+        },
+      },
+    })
+    await flushPromises()
+
+    await openHistoryFilterSheet(wrapper)
+    await wrapper.findAll('.ui-bottom-sheet .history-filter-field select')[1]!.setValue('sell')
+    await applySheetFilters(wrapper)
+
+    expect(wrapper.get('.history-filter-summary').text()).toContain('جهت: فروش')
+    const clearChip = wrapper.get('[aria-label="حذف فیلتر جهت: فروش"]')
+    await clearChip.trigger('click')
+    await flushPromises()
+
+    const lastHistoryCall = fetchMock.mock.calls
+      .filter(([url]) => typeof url === 'string' && url.startsWith('/api/trades/my/page?'))
+      .at(-1)?.[0]
+    expect(lastHistoryCall).toBeTruthy()
+    expect(lastHistoryCall).not.toContain('trade_type=sell')
+    expect(wrapper.find('.history-filter-summary').exists()).toBe(false)
+  })
+
   it('shows formatted last-seen text in the profile hero when a timestamp exists', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-05-22T12:00:00Z'))
@@ -538,7 +674,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -576,7 +711,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -615,7 +749,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -638,7 +771,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -707,7 +839,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -744,8 +875,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
-          OwnerCustomerManagerModal: true,
         },
       },
     })
@@ -774,8 +903,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
-          OwnerCustomerManagerModal: true,
         },
       },
     })
@@ -821,8 +948,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
-          OwnerCustomerManagerModal: true,
         },
       },
     })
@@ -870,8 +995,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
-          OwnerCustomerManagerModal: true,
         },
       },
     })
@@ -912,8 +1035,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
-          OwnerCustomerManagerModal: true,
         },
       },
     })
@@ -964,8 +1085,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
-          OwnerCustomerManagerModal: true,
         },
       },
     })
@@ -1004,8 +1123,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
-          OwnerCustomerManagerModal: true,
         },
       },
     })
@@ -1026,122 +1143,6 @@ describe('PublicProfile.vue', () => {
 
   it('contains no native confirm or alert path for public block mutations', () => {
     expect(publicProfileSource).not.toMatch(/window\.(?:confirm|alert)\s*\(/)
-  })
-
-  it('loads the project users directory for self profiles and navigates through result rows', async () => {
-    const fetchMock = vi.mocked(fetch)
-    const firstPage = Array.from({ length: 25 }, (_, index) => {
-      if (index === 0) {
-        return {
-          id: 44,
-          account_name: 'owner44',
-          mobile_number: '09127777777',
-        }
-      }
-      if (index === 1) {
-        return {
-          id: 61,
-          account_name: 'manager61',
-          mobile_number: '0912****100',
-        }
-      }
-      const userId = 60 + index
-      return {
-        id: userId,
-        account_name: `manager${userId}`,
-        mobile_number: `0912111${String(userId).padStart(4, '0')}`,
-      }
-    })
-    const secondPage = Array.from({ length: 25 }, (_, index) => {
-      const userId = 100 + index
-      return {
-        id: userId,
-        account_name: `manager${userId}`,
-        mobile_number: `0912222${String(userId).padStart(4, '0')}`,
-      }
-    })
-    fetchMock.mockResolvedValueOnce(makeResponse({
-      id: 44,
-      account_name: 'owner44',
-      avatar_file_id: null,
-      mobile_number: '09127777777',
-      address: 'اصفهان',
-      created_at_jalali: '۱۴۰۵/۰۱/۰۵',
-      trades_count: 18,
-      resolved_from_accountant_id: null,
-      highlight_accountant_user_id: null,
-      highlight_accountant_relation_display_name: null,
-      accountant_relations: [],
-    }))
-    fetchMock.mockResolvedValueOnce(makeResponse(firstPage))
-    fetchMock.mockResolvedValueOnce(makeResponse(secondPage))
-    fetchMock.mockResolvedValueOnce(makeResponse([
-      {
-        id: 61,
-        account_name: 'manager61',
-        mobile_number: '09121110000',
-      },
-    ]))
-
-    const PublicProfile = (await import('./PublicProfile.vue')).default
-    const wrapper = mount(PublicProfile, {
-      props: {
-        user: { id: 44, account_name: 'owner44' },
-        viewerUserId: 44,
-        apiBaseUrl: '',
-        jwtToken: 'token',
-      },
-      global: {
-        stubs: {
-          LoadingSkeleton: true,
-          OwnerCustomerManagerModal: true,
-          OwnerAccountantManagerModal: true,
-        },
-      },
-    })
-
-    await flushPromises()
-
-    expect(wrapper.get('label[for="project-users-directory-search"]').text()).toBe('جستجوی همکاران پروژه')
-    expect(wrapper.find('input#project-users-directory-search').exists()).toBe(true)
-
-    await wrapper.get('.project-users-search').trigger('submit')
-    await flushPromises()
-
-    expect(fetchMock.mock.calls.some(([url]) => (
-      url === '/api/users-public/44/project-users?limit=25&offset=0'
-    ))).toBe(true)
-    expect(wrapper.text()).toContain('manager61')
-    expect(wrapper.text()).toContain('0912****100')
-    expect(wrapper.text()).toContain('••••••••')
-    expect(wrapper.text()).not.toContain('09121110000')
-
-    await wrapper.findAll('.ui-list-item').find((item) => item.text().includes('manager61'))!.trigger('click')
-    expect(wrapper.emitted('navigate')?.at(-1)).toEqual([
-      'public_profile',
-      {
-        id: 61,
-      },
-    ])
-
-    await wrapper.get('.project-users-load-more').trigger('click')
-    await flushPromises()
-
-    expect(fetchMock).toHaveBeenNthCalledWith(3, '/api/users-public/44/project-users?limit=25&offset=25', expect.objectContaining({
-      headers: expect.objectContaining({
-        authorization: 'Bearer token',
-      }),
-    }))
-    expect(wrapper.text()).toContain('manager124')
-
-    await wrapper.get('.project-users-search-input').setValue('manager')
-    await wrapper.get('.project-users-search').trigger('submit')
-    await flushPromises()
-
-    expect(fetchMock.mock.calls.some(([url]) => (
-      url === '/api/users-public/44/project-users?limit=25&offset=0&q=manager'
-    ))).toBe(true)
-    expect(wrapper.text()).toContain('manager61')
   })
 
   it('does not treat a resolved accountant target as the owner\'s self profile', async () => {
@@ -1197,8 +1198,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerCustomerManagerModal: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -1217,131 +1216,6 @@ describe('PublicProfile.vue', () => {
     expect(wrapper.text()).not.toContain('تاریخچه معاملات من')
     expect(wrapper.find('.address-row').exists()).toBe(true)
     expect(wrapper.find('.address-edit-trigger').exists()).toBe(false)
-  })
-
-  it('shows project-users fetch errors and lets the owner retry with a new search', async () => {
-    const fetchMock = vi.mocked(fetch)
-    fetchMock.mockResolvedValueOnce(makeResponse({
-      id: 44,
-      account_name: 'owner44',
-      avatar_file_id: null,
-      mobile_number: '09127777777',
-      address: 'اصفهان',
-      created_at_jalali: '۱۴۰۵/۰۱/۰۵',
-      trades_count: 18,
-      resolved_from_accountant_id: null,
-      highlight_accountant_user_id: null,
-      highlight_accountant_relation_display_name: null,
-      accountant_relations: [],
-    }))
-    fetchMock.mockResolvedValueOnce(makeResponse({ detail: 'دریافت کاربران پروژه ممکن نشد' }, false))
-    fetchMock.mockResolvedValueOnce(makeResponse([
-      {
-        id: 61,
-        account_name: 'manager61',
-        mobile_number: '09121110000',
-      },
-    ]))
-
-    const PublicProfile = (await import('./PublicProfile.vue')).default
-    const wrapper = mount(PublicProfile, {
-      props: {
-        user: { id: 44, account_name: 'owner44' },
-        viewerUserId: 44,
-        apiBaseUrl: '',
-        jwtToken: 'token',
-      },
-      global: {
-        stubs: {
-          LoadingSkeleton: true,
-          OwnerCustomerManagerModal: true,
-          OwnerAccountantManagerModal: true,
-        },
-      },
-    })
-
-    await flushPromises()
-
-    await wrapper.get('.project-users-search').trigger('submit')
-    await flushPromises()
-
-    expect(wrapper.text()).toContain('دریافت کاربران پروژه ممکن نشد')
-    expect(wrapper.text()).not.toContain('manager61')
-
-    await wrapper.get('.project-users-search-input').setValue('manager')
-    await wrapper.get('.project-users-search').trigger('submit')
-    await flushPromises()
-
-    expect(fetchMock.mock.calls.some(([url]) => (
-      url === '/api/users-public/44/project-users?limit=25&offset=0&q=manager'
-    ))).toBe(true)
-    expect(wrapper.text()).not.toContain('دریافت کاربران پروژه ممکن نشد')
-    expect(wrapper.text()).toContain('manager61')
-  })
-
-  it('keeps the previous project-user rows and search query when a new search fails', async () => {
-    const fetchMock = vi.mocked(fetch)
-    fetchMock.mockImplementation((input: RequestInfo | URL) => {
-      const url = typeof input === 'string'
-        ? input
-        : input instanceof URL
-          ? input.toString()
-          : input.url
-      if (url === '/api/users-public/44') {
-        return Promise.resolve(makeResponse({
-          id: 44,
-          account_name: 'owner44',
-          avatar_file_id: null,
-          mobile_number: '09127777777',
-          address: 'اصفهان',
-          created_at_jalali: '۱۴۰۵/۰۱/۰۵',
-          trades_count: 18,
-          accountant_relations: [],
-        }))
-      }
-      if (url.includes('/api/users-public/44/project-users?') && url.includes('q=new-query')) {
-        return Promise.resolve(makeResponse({ detail: 'جستجو موقتاً ممکن نیست' }, false, 400))
-      }
-      if (url.includes('/api/users-public/44/project-users?')) {
-        return Promise.resolve(makeResponse([{
-          id: 61,
-          account_name: 'preserved61',
-          mobile_number: '09121110000',
-        }]))
-      }
-      return defaultFetchResponse(url)
-    })
-
-    const PublicProfile = (await import('./PublicProfile.vue')).default
-    const wrapper = mount(PublicProfile, {
-      props: {
-        user: { id: 44, account_name: 'owner44' },
-        viewerUserId: 44,
-        apiBaseUrl: '',
-        jwtToken: 'token',
-      },
-      global: {
-        stubs: {
-          LoadingSkeleton: true,
-          OwnerCustomerManagerModal: true,
-          OwnerAccountantManagerModal: true,
-        },
-      },
-    })
-    await flushPromises()
-
-    await wrapper.get('.project-users-search').trigger('submit')
-    await flushPromises()
-
-    expect(wrapper.text()).toContain('preserved61')
-    await wrapper.get('.project-users-search-input').setValue('new-query')
-    await wrapper.get('.project-users-search').trigger('submit')
-    await flushPromises()
-
-    expect(wrapper.get('.project-users-search-input').element).toHaveProperty('value', 'new-query')
-    expect(wrapper.text()).toContain('جستجو موقتاً ممکن نیست')
-    expect(wrapper.text()).toContain('فهرست قبلی حفظ شده است')
-    expect(wrapper.text()).toContain('preserved61')
   })
 
   it('hides the project users directory on customer self profiles', async () => {
@@ -1376,8 +1250,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerCustomerManagerModal: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -1427,8 +1299,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
-          OwnerCustomerManagerModal: true,
         },
       },
     })
@@ -1474,8 +1344,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
-          OwnerCustomerManagerModal: true,
         },
       },
     })
@@ -1518,8 +1386,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
-          OwnerCustomerManagerModal: true,
         },
       },
     })
@@ -1533,7 +1399,7 @@ describe('PublicProfile.vue', () => {
     expect(wrapper.text()).toContain('شیراز')
   })
 
-  it('opens a local admin user manager for admin viewers on other profiles', async () => {
+  it('sends admins to the dedicated user settings route instead of embedding a profile modal', async () => {
     localStorage.setItem('current_user_summary', JSON.stringify({ role: 'مدیر ارشد' }))
 
     const fetchMock = vi.mocked(fetch)
@@ -1560,25 +1426,6 @@ describe('PublicProfile.vue', () => {
       reason_message: null,
     }))
     fetchMock.mockResolvedValueOnce(makeResponse({ is_blocked_by_me: false }))
-    fetchMock.mockResolvedValueOnce(makeResponse({
-      id: 61,
-      account_name: 'managed61',
-      mobile_number: '09121110000',
-      role: 'عادی',
-      account_status: 'active',
-      is_customer: true,
-      customer_owner_user_id: 20,
-      customer_owner_account_name: 'owner20',
-      customer_management_name: 'مشتری ویژه',
-      customer_tier: 'tier2',
-      has_bot_access: false,
-      trading_restricted_until: null,
-      max_sessions: 1,
-      max_accountants: 3,
-      max_customers: 5,
-      can_block_users: true,
-      max_blocked_users: 10,
-    }))
 
     const PublicProfile = (await import('./PublicProfile.vue')).default
     const wrapper = mount(PublicProfile, {
@@ -1590,14 +1437,7 @@ describe('PublicProfile.vue', () => {
       },
       global: {
         stubs: {
-          Teleport: true,
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
-          UserProfile: {
-            props: ['user'],
-            emits: ['navigate'],
-            template: '<div class="user-profile-stub"><span>{{ user.account_name }}</span><span class="stub-customer-name">{{ user.customer_management_name }}</span><button @click="$emit(\'navigate\', \'manage_users\')">close user profile</button></div>',
-          },
         },
       },
     })
@@ -1609,84 +1449,11 @@ describe('PublicProfile.vue', () => {
     await adminSettingsButton!.trigger('click')
     await flushPromises()
 
-    expect(fetchMock).toHaveBeenNthCalledWith(4, '/api/users/61', expect.objectContaining({
-      headers: expect.objectContaining({
-        authorization: 'Bearer token',
-      }),
-    }))
-    expect(wrapper.find('.user-profile-stub').exists()).toBe(true)
-    expect(wrapper.get('.admin-user-modal').classes()).toContain('ui-responsive-dialog')
-    expect(wrapper.get('.admin-user-modal-overlay').classes()).toContain('ui-responsive-dialog-backdrop')
-    expect(wrapper.text()).toContain('managed61')
-    expect(wrapper.text()).toContain('مشتری ویژه')
-    expect(wrapper.emitted('navigate')).toBeUndefined()
-
-    await wrapper.get('.user-profile-stub button').trigger('click')
-    await flushPromises()
-    expect(wrapper.find('.user-profile-stub').exists()).toBe(false)
-  })
-
-  it('shows an inline admin error when loading user settings fails', async () => {
-    localStorage.setItem('current_user_summary', JSON.stringify({ role: 'مدیر ارشد' }))
-
-    const fetchMock = vi.mocked(fetch)
-    fetchMock.mockResolvedValueOnce(makeResponse({
-      id: 61,
-      account_name: 'managed61',
-      avatar_file_id: null,
-      mobile_number: '09121110000',
-      address: 'تهران',
-      created_at_jalali: '۱۴۰۵/۰۲/۰۱',
-      trades_count: 1,
-      resolved_from_accountant_id: null,
-      highlight_accountant_user_id: null,
-      highlight_accountant_relation_display_name: null,
-      accountant_relations: [],
-    }))
-    fetchMock.mockResolvedValueOnce(makeResponse({
-      can_block: true,
-      can_block_now: true,
-      max_blocked: 10,
-      current_blocked: 0,
-      remaining: 10,
-      reason_code: null,
-      reason_message: null,
-    }))
-    fetchMock.mockResolvedValueOnce(makeResponse({ is_blocked_by_me: false }))
-    fetchMock.mockResolvedValueOnce(makeResponse({ detail: 'بارگذاری تنظیمات کاربر ممکن نشد' }, false))
-
-    const PublicProfile = (await import('./PublicProfile.vue')).default
-    const wrapper = mount(PublicProfile, {
-      props: {
-        user: { id: 61, account_name: 'managed61' },
-        viewerUserId: 99,
-        apiBaseUrl: '',
-        jwtToken: 'token',
-      },
-      global: {
-        stubs: {
-          Teleport: true,
-          LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
-          UserProfile: true,
-        },
-      },
-    })
-
-    await flushPromises()
-
-    const adminSettingsButton = wrapper.findAll('button').find((button) => button.text().includes('تنظیمات کاربر'))
-    expect(adminSettingsButton).toBeTruthy()
-    await adminSettingsButton!.trigger('click')
-    await flushPromises()
-
-    expect(fetchMock).toHaveBeenNthCalledWith(4, '/api/users/61', expect.objectContaining({
-      headers: expect.objectContaining({
-        authorization: 'Bearer token',
-      }),
-    }))
-    expect(wrapper.find('.user-profile-stub').exists()).toBe(false)
-    expect(wrapper.text()).toContain('بارگذاری تنظیمات کاربر ممکن نشد')
+    expect(wrapper.emitted('navigate')?.at(-1)).toEqual(['settings', { userId: 61 }])
+    expect(wrapper.find('.admin-user-modal').exists()).toBe(false)
+    expect(wrapper.find('.admin-user-modal-overlay').exists()).toBe(false)
+    expect(wrapper.find('.ui-responsive-dialog').exists()).toBe(false)
+    expect(fetchMock).not.toHaveBeenCalledWith('/api/users/61', expect.anything())
   })
 
   it('renders the own-profile avatar trigger at the top-right without duplicate hero copy', async () => {
@@ -1717,7 +1484,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -1773,8 +1539,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
-          OwnerCustomerManagerModal: true,
         },
       },
     })
@@ -1821,8 +1585,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
-          OwnerCustomerManagerModal: true,
         },
       },
     })
@@ -1868,7 +1630,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -1926,7 +1687,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -1973,8 +1733,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerCustomerManagerModal: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -1998,7 +1756,7 @@ describe('PublicProfile.vue', () => {
     expect(wrapper.find('.address-edit-form').exists()).toBe(false)
   })
 
-  it('renders owner profile lists without help popovers and keeps accountant list visible as rows', async () => {
+  it('renders read-only accountant rows and drops the duplicated coworker and shortcut sections', async () => {
     const fetchMock = vi.mocked(fetch)
     fetchMock.mockResolvedValueOnce(makeResponse({
       id: 44,
@@ -2040,31 +1798,30 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerCustomerManagerModal: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
 
     await flushPromises()
 
-    expect(wrapper.text()).toContain('لیست همکاران')
     expect(wrapper.text()).toContain('لیست حسابداران')
+    expect(wrapper.text()).toContain('حسابدار اصلی')
+    expect(wrapper.text()).toContain('@acct66')
+    expect(wrapper.text()).not.toContain('لیست همکاران')
     expect(wrapper.text()).not.toContain('لیست مشتریان')
+    expect(wrapper.find('.project-users-section').exists()).toBe(false)
+    expect(wrapper.find('.customer-relations-section').exists()).toBe(false)
     expect(wrapper.find('[data-test="public-profile-customers-help"]').exists()).toBe(false)
     expect(wrapper.find('.profile-accordion').exists()).toBe(false)
-
     expect(wrapper.find('[data-test="public-profile-info-help"]').exists()).toBe(false)
     expect(wrapper.find('[data-test="public-profile-project-users-help"]').exists()).toBe(false)
     expect(wrapper.find('[data-test="public-profile-accountants-help"]').exists()).toBe(false)
     expect(wrapper.find('[data-test="public-profile-history-help"]').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('برای حفظ حریم خصوصی')
     expect(wrapper.text()).not.toContain('با انتخاب نام هر همکار')
-    expect(wrapper.text()).toContain('حسابدار اصلی')
-    expect(wrapper.text()).toContain('@acct66')
   })
 
-  it('exposes owner actions for settings and owner workspace navigation', async () => {
+  it('keeps owner settings, customers, and accountants in their own destinations', async () => {
     const fetchMock = vi.mocked(fetch)
     fetchMock.mockResolvedValueOnce(makeResponse({
       id: 44,
@@ -2097,23 +1854,13 @@ describe('PublicProfile.vue', () => {
 
     await flushPromises()
 
-    const settingsButton = wrapper.findAll('button').find((button) => button.text().includes('تنظیمات کاربری'))
-    expect(settingsButton).toBeTruthy()
-    await settingsButton!.trigger('click')
-    expect(wrapper.emitted('navigate')?.[0]).toEqual(['settings'])
-
-    const accountantButton = wrapper.findAll('button').find((button) => button.text().includes('حسابداران'))
-    expect(accountantButton).toBeTruthy()
-
-    const customerButton = wrapper.findAll('button').find((button) => button.text().includes('مشتریان'))
-    expect(customerButton).toBeTruthy()
-    await customerButton!.trigger('click')
-    expect(wrapper.emitted('navigate')?.[1]).toEqual(['operations_customers'])
-    expect(vi.mocked(alert)).not.toHaveBeenCalled()
-
-    await accountantButton!.trigger('click')
-
-    expect(wrapper.emitted('navigate')?.[2]).toEqual(['operations_accountants'])
+    expect(wrapper.text()).not.toContain('میان‌برهای مدیریت پروفایل')
+    expect(wrapper.find('.owner-profile-section').exists()).toBe(false)
+    expect(wrapper.findAll('button').some((button) => button.text().includes('تنظیمات کاربری'))).toBe(false)
+    expect(wrapper.findAll('button').some((button) => button.text().includes('مشتریان'))).toBe(false)
+    expect(wrapper.findAll('button').some((button) => button.text().includes('حسابداران'))).toBe(false)
+    expect(wrapper.emitted('navigate')).toBeUndefined()
+    expect(wrapper.find('[data-test="profile-trade-history"]').exists()).toBe(true)
   })
 
   it('does not render or request trade history for direct public profiles', async () => {
@@ -2198,7 +1945,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -2258,7 +2004,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -2300,7 +2045,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -2369,7 +2113,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -2468,7 +2211,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -2565,27 +2307,24 @@ describe('PublicProfile.vue', () => {
       },
       global: {
         stubs: {
+          Teleport: true,
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
 
     await flushPromises()
 
-    const applyButtonAfterInvalidRange = wrapper.findAll('button').find((node) => node.text().includes('اعمال فیلتر'))
-    expect(applyButtonAfterInvalidRange).toBeTruthy()
-    await applyButtonAfterInvalidRange!.trigger('click')
-    await flushPromises()
+    await applyToolbarFilters(wrapper)
 
-    const selects = wrapper.findAll('.history-filter-field-wide select')
+    await openHistoryFilterSheet(wrapper)
+    const selects = wrapper.findAll('.ui-bottom-sheet .history-filter-field-wide select')
     expect(selects).toHaveLength(2)
     expect(selects[1]!.classes()).toContain('ui-select')
     await selects[1]!.trigger('focus')
     await flushPromises()
     await selects[1]!.setValue('90')
-    await applyButtonAfterInvalidRange!.trigger('click')
-    await flushPromises()
+    await applySheetFilters(wrapper)
 
     const filteredCall = fetchMock.mock.calls.find(([url]) => typeof url === 'string' && url.startsWith('/api/trades/with/90/page?'))
     expect(filteredCall).toBeTruthy()
@@ -2618,6 +2357,7 @@ describe('PublicProfile.vue', () => {
     fetchMock.mockResolvedValueOnce(makeResponse([]))
     fetchMock.mockResolvedValueOnce(makeResponse([{ id: 1, name: 'سکه', aliases: [{ alias: 'امامی' }] }]))
     fetchMock.mockResolvedValueOnce(makeResponse([]))
+    fetchMock.mockResolvedValueOnce(makeResponse([]))
     fetchMock.mockResolvedValueOnce(new Response('export', {
       status: 200,
       headers: {
@@ -2642,34 +2382,28 @@ describe('PublicProfile.vue', () => {
       },
       global: {
         stubs: {
+          Teleport: true,
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
 
     await flushPromises()
 
-    const applyButtonBeforeFilter = wrapper.findAll('button').find((node) => node.text().includes('اعمال فیلتر'))
-    expect(applyButtonBeforeFilter).toBeTruthy()
-    await applyButtonBeforeFilter!.trigger('click')
-    await flushPromises()
+    await applyToolbarFilters(wrapper)
 
+    await openHistoryFilterSheet(wrapper)
     await setHistoryDate(wrapper, 0, '2026-05-01')
     await setHistoryDate(wrapper, 1, '2026-05-31')
-    const commoditySelect = wrapper.find('.history-filter-field-wide select')
+    const commoditySelect = wrapper.find('.ui-bottom-sheet .history-filter-field-wide select')
     expect(commoditySelect.exists()).toBe(true)
     await commoditySelect.trigger('focus')
     await flushPromises()
     await commoditySelect.setValue('سکه')
-    const historyFilterSelects = wrapper.findAll('.history-filter-field select')
+    const historyFilterSelects = wrapper.findAll('.ui-bottom-sheet .history-filter-field select')
     await historyFilterSelects[1]!.setValue('sell')
     await historyFilterSelects[2]!.setValue('tomorrow')
-
-    const applyButtonAfterFilter = wrapper.findAll('button').find((node) => node.text().includes('اعمال فیلتر'))
-    expect(applyButtonAfterFilter).toBeTruthy()
-    await applyButtonAfterFilter!.trigger('click')
-    await flushPromises()
+    await applySheetFilters(wrapper)
 
     const filteredCall = fetchMock.mock.calls.find(([url]) => (
       typeof url === 'string'
@@ -2763,21 +2497,19 @@ describe('PublicProfile.vue', () => {
       },
       global: {
         stubs: {
+          Teleport: true,
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
     await flushPromises()
 
-    const historySelects = wrapper.findAll('.history-filter-field select')
+    await openHistoryFilterSheet(wrapper)
+    const historySelects = wrapper.findAll('.ui-bottom-sheet .history-filter-field select')
     expect(historySelects).toHaveLength(4)
     await historySelects[1]!.setValue('buy')
     await historySelects[2]!.setValue('cash')
-    const applyButton = wrapper.findAll('button').find((node) => node.text().includes('اعمال فیلتر'))
-    expect(applyButton).toBeTruthy()
-    await applyButton!.trigger('click')
-    await flushPromises()
+    await applySheetFilters(wrapper)
 
     const firstPageCall = fetchMock.mock.calls.find(([url]) => (
       typeof url === 'string'
@@ -2859,25 +2591,26 @@ describe('PublicProfile.vue', () => {
       },
       global: {
         stubs: {
+          Teleport: true,
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
     await flushPromises()
 
-    const tradeTypeSelect = wrapper.findAll('.history-filter-field select')[1]!
-    const applyButton = wrapper.findAll('button').find((node) => node.text().includes('اعمال فیلتر'))!
-    await tradeTypeSelect.setValue('buy')
-    await applyButton.trigger('click')
-    await flushPromises()
+    await openHistoryFilterSheet(wrapper)
+    await wrapper.findAll('.ui-bottom-sheet .history-filter-field select')[1]!.setValue('buy')
+    await applySheetFilters(wrapper)
     expect(wrapper.text()).toContain('#30501')
 
-    await tradeTypeSelect.setValue('sell')
-    await applyButton.trigger('click')
-    await flushPromises()
+    await openHistoryFilterSheet(wrapper)
+    const reopenedTradeTypeSelect = wrapper.findAll('.ui-bottom-sheet .history-filter-field select')[1]!
+    await reopenedTradeTypeSelect.setValue('sell')
+    await applySheetFilters(wrapper)
 
-    expect(tradeTypeSelect.element).toHaveProperty('value', 'sell')
+    await openHistoryFilterSheet(wrapper)
+    const retainedTradeTypeSelect = wrapper.findAll('.ui-bottom-sheet .history-filter-field select')[1]!
+    expect(retainedTradeTypeSelect.element).toHaveProperty('value', 'sell')
     expect(wrapper.text()).toContain('بازخوانی تاریخچه ناموفق بود')
     expect(wrapper.text()).toContain('#30501')
   })
@@ -2941,21 +2674,19 @@ describe('PublicProfile.vue', () => {
       },
       global: {
         stubs: {
+          Teleport: true,
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
     await flushPromises()
 
-    const tradeTypeSelect = wrapper.findAll('.history-filter-field select')[1]!
-    const applyButton = wrapper.findAll('button').find((node) => node.text().includes('اعمال فیلتر'))!
-    await tradeTypeSelect.setValue('buy')
-    await applyButton.trigger('click')
-    await flushPromises()
-    await tradeTypeSelect.setValue('sell')
-    await applyButton.trigger('click')
-    await flushPromises()
+    await openHistoryFilterSheet(wrapper)
+    await wrapper.findAll('.ui-bottom-sheet .history-filter-field select')[1]!.setValue('buy')
+    await applySheetFilters(wrapper)
+    await openHistoryFilterSheet(wrapper)
+    await wrapper.findAll('.ui-bottom-sheet .history-filter-field select')[1]!.setValue('sell')
+    await applySheetFilters(wrapper)
 
     if (!resolveSell || !resolveBuy) throw new Error('Expected both history requests')
     ;(resolveSell as (response: Response) => void)(makeHistoryPage([historyRow(222, 'SELL')]))
@@ -2996,26 +2727,20 @@ describe('PublicProfile.vue', () => {
       },
       global: {
         stubs: {
+          Teleport: true,
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
 
     await flushPromises()
 
-    const applyButtonBeforeInvalidRange = wrapper.findAll('button').find((node) => node.text().includes('اعمال فیلتر'))
-    expect(applyButtonBeforeInvalidRange).toBeTruthy()
-    await applyButtonBeforeInvalidRange!.trigger('click')
-    await flushPromises()
+    await applyToolbarFilters(wrapper)
 
+    await openHistoryFilterSheet(wrapper)
     await setHistoryDate(wrapper, 0, '2026-06-01')
     await setHistoryDate(wrapper, 1, '2026-05-01')
-
-    const applyButtonWithInvalidRange = wrapper.findAll('button').find((node) => node.text().includes('اعمال فیلتر'))
-    expect(applyButtonWithInvalidRange).toBeTruthy()
-    await applyButtonWithInvalidRange!.trigger('click')
-    await flushPromises()
+    await applySheetFilters(wrapper)
 
     expect(wrapper.text()).toContain('بازه زمانی انتخاب‌شده معتبر نیست.')
     expect(fetchMock.mock.calls.filter(([url]) => typeof url === 'string' && url.startsWith('/api/trades/my/page?'))).toHaveLength(1)
@@ -3042,7 +2767,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -3097,7 +2821,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -3142,7 +2865,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -3200,7 +2922,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -3255,7 +2976,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })

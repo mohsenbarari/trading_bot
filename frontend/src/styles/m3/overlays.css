@@ -1,0 +1,269 @@
+/*
+ * Material Design 3 — unified overlay primitives (Stage 2A).
+ *
+ * One stylesheet owns the visual contract for every teleported overlay:
+ * bottom sheets, confirm dialogs, responsive dialogs and overflow menus. All
+ * backdrops are a translucent `--md-sys-color-scrim` (never an opaque grey),
+ * containers sit on the M3 tonal surface ladder with 28px corners and level-3
+ * elevation, stacking comes from the shared `--md-sys-z-*` scale, and every
+ * close/action target keeps a 48px hit area with `env(safe-area-inset-bottom)`
+ * padding on touch devices.
+ */
+
+/* ── Scrim backdrops ─────────────────────────────────────────────────── */
+.ui-sheet-backdrop,
+.ui-dialog-backdrop,
+.ui-responsive-dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  background: var(--md-sys-color-scrim);
+  overscroll-behavior: contain;
+}
+
+.ui-sheet-backdrop {
+  z-index: var(--md-sys-z-sheet);
+  align-items: flex-end;
+  justify-content: center;
+  padding: 1rem 0 0;
+}
+
+.ui-dialog-backdrop,
+.ui-responsive-dialog-backdrop {
+  z-index: var(--md-sys-z-dialog);
+  align-items: center;
+  justify-content: center;
+  padding: calc(1rem + env(safe-area-inset-top, 0px)) 1rem
+    calc(1rem + env(safe-area-inset-bottom, 0px));
+}
+
+/* ── Container surfaces ──────────────────────────────────────────────── */
+.ui-bottom-sheet,
+.ui-responsive-dialog,
+.ui-confirm-dialog {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 0;
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface);
+  box-shadow: var(--md-sys-elevation-level3);
+}
+
+.ui-bottom-sheet,
+.ui-responsive-dialog {
+  width: min(100%, 560px);
+}
+
+.ui-bottom-sheet {
+  max-height: calc(100dvh - env(safe-area-inset-top, 0px) - 1rem);
+  border-radius: var(--md-sys-shape-corner-extra-large)
+    var(--md-sys-shape-corner-extra-large) 0 0;
+  padding-bottom: max(4px, env(safe-area-inset-bottom, 0px));
+  transition: transform var(--md-sys-motion-duration-medium1)
+    var(--md-sys-motion-easing-emphasized-decelerate);
+}
+
+.ui-responsive-dialog {
+  max-height: calc(
+    100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 2rem
+  );
+  border-radius: var(--md-sys-shape-corner-extra-large);
+}
+
+.ui-confirm-dialog {
+  width: min(100%, 420px);
+  border-radius: var(--md-sys-shape-corner-extra-large);
+}
+
+.ui-confirm-dialog--danger {
+  border: 1px solid var(--md-sys-color-error);
+}
+
+.ui-bottom-sheet:focus-visible,
+.ui-responsive-dialog:focus-visible,
+.ui-confirm-dialog:focus-visible {
+  outline: 0;
+  box-shadow:
+    var(--md-sys-elevation-level3),
+    0 0 0 3px color-mix(in srgb, var(--md-sys-color-primary) 38%, transparent);
+}
+
+/* ── Bottom-sheet drag handle ────────────────────────────────────────── */
+.ui-bottom-sheet__handle-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 22px;
+  padding: 8px 0 2px;
+  touch-action: none;
+  cursor: grab;
+}
+
+.ui-bottom-sheet__handle-wrap:active {
+  cursor: grabbing;
+}
+
+.ui-bottom-sheet__handle {
+  width: 32px;
+  height: 4px;
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--md-sys-color-on-surface-variant);
+  opacity: 0.4;
+}
+
+/* ── Sheet / dialog structure ────────────────────────────────────────── */
+.ui-bottom-sheet__header,
+.ui-responsive-dialog__header,
+.ui-bottom-sheet__actions,
+.ui-responsive-dialog__actions,
+.ui-confirm-dialog__actions {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.ui-bottom-sheet__header,
+.ui-responsive-dialog__header {
+  padding: 4px 1rem 12px;
+  border-bottom: 1px solid var(--md-sys-color-outline-variant);
+  touch-action: none;
+}
+
+.ui-bottom-sheet__header h2,
+.ui-responsive-dialog__header h2,
+.ui-confirm-dialog__header h2 {
+  margin: 0;
+  color: var(--md-sys-color-on-surface);
+  font-size: var(--md-sys-typescale-title-large-size, 1.25rem);
+  line-height: var(--md-sys-typescale-title-large-line, 1.6);
+  font-weight: 700;
+}
+
+.ui-bottom-sheet__header p,
+.ui-responsive-dialog__header p,
+.ui-confirm-dialog__header p {
+  margin: 0.25rem 0 0;
+  color: var(--md-sys-color-on-surface-variant);
+  font-size: var(--md-sys-typescale-body-medium-size, 0.875rem);
+  line-height: var(--md-sys-typescale-body-medium-line, 1.8);
+}
+
+.ui-bottom-sheet__body,
+.ui-responsive-dialog__body {
+  min-height: 0;
+  overflow: auto;
+  padding: 1rem;
+  color: var(--md-sys-color-on-surface);
+}
+
+.ui-bottom-sheet__actions,
+.ui-responsive-dialog__actions,
+.ui-confirm-dialog__actions {
+  align-items: stretch;
+  justify-content: stretch;
+  flex-wrap: nowrap;
+  padding: 0.75rem 1rem calc(4px + env(safe-area-inset-bottom, 0px));
+  border-top: 1px solid var(--md-sys-color-outline-variant);
+}
+
+.ui-confirm-dialog__header {
+  padding: 1rem;
+  border-bottom: 1px solid var(--md-sys-color-outline-variant);
+}
+
+.ui-confirm-dialog__eyebrow {
+  margin: 0 0 0.2rem;
+  color: var(--md-sys-color-primary);
+  font-size: var(--md-sys-typescale-label-medium-size, 0.75rem);
+  font-weight: 700;
+  line-height: 1.6;
+}
+
+/* ── 48px hit targets for close + action buttons ─────────────────────── */
+.ui-bottom-sheet__header > .ui-button,
+.ui-responsive-dialog__header > .ui-button,
+.ui-bottom-sheet__actions .ui-button,
+.ui-responsive-dialog__actions .ui-button,
+.ui-confirm-dialog__actions .ui-button {
+  min-height: 48px;
+  min-width: 48px;
+}
+
+/* ── Overflow / popover menus ────────────────────────────────────────── */
+.ui-action-overflow__menu {
+  position: relative;
+  flex: 0 0 auto;
+  z-index: var(--md-sys-z-menu);
+}
+
+.ui-action-overflow__panel {
+  position: absolute;
+  inset-inline-end: 0;
+  top: calc(100% + 0.35rem);
+  z-index: var(--md-sys-z-menu);
+  min-width: 12rem;
+  max-width: min(18rem, calc(100vw - 16px));
+  padding: 0.35rem;
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-large);
+  box-shadow: var(--md-sys-elevation-level2);
+  transform: translateX(var(--ui-overflow-shift-x, 0px));
+  transform-origin: top center;
+}
+
+.ui-action-overflow__panel--above {
+  top: auto;
+  bottom: calc(100% + 0.35rem);
+  transform-origin: bottom center;
+}
+
+.ui-action-overflow__item {
+  min-height: 48px;
+  padding: 0.6rem 0.75rem;
+  border-radius: var(--md-sys-shape-corner-small);
+  transition: background-color var(--md-sys-motion-duration-short3)
+    var(--md-sys-motion-easing-standard);
+}
+
+.ui-action-overflow__item:hover:not(:disabled) {
+  background: color-mix(
+    in srgb,
+    currentColor calc(var(--md-sys-state-hover-opacity) * 100%),
+    transparent
+  );
+}
+
+/* ── Mobile: every dialog docks as a sheet ───────────────────────────── */
+@media (max-width: 767px) {
+  .ui-dialog-backdrop,
+  .ui-responsive-dialog-backdrop {
+    align-items: flex-end;
+    justify-content: center;
+    padding: 0;
+    padding-block-start: env(safe-area-inset-top, 0px);
+  }
+
+  .ui-confirm-dialog,
+  .ui-responsive-dialog {
+    width: 100%;
+    max-width: none;
+    border-radius: var(--md-sys-shape-corner-extra-large)
+      var(--md-sys-shape-corner-extra-large) 0 0;
+    max-height: calc(100dvh - env(safe-area-inset-top, 0px) - 1rem);
+    padding-bottom: max(4px, env(safe-area-inset-bottom, 0px));
+  }
+}
+
+/* ── Reduced motion: keep the scrim instant ──────────────────────────── */
+@media (prefers-reduced-motion: reduce) {
+  .ui-bottom-sheet,
+  .ui-action-overflow__item,
+  .ui-bottom-sheet__handle-wrap {
+    transition: none;
+  }
+}

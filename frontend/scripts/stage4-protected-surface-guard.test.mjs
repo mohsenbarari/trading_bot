@@ -69,7 +69,10 @@ import {
   MARKET_SECURITY_TYPE_ONLY_ALLOWED_PATHS,
   MARKET_SECURITY_TYPE_ONLY_ALLOWED_FILE_SHA256,
   MARKET_SECURITY_TYPE_ONLY_EVIDENCE,
+  NATIVE_M3_MARKET_KIND,
+  NATIVE_M3_MARKET_EVIDENCE,
   assertMarketSecurityTypeOnlyDisposition,
+  assertNativeM3MarketDisposition,
   MARKET_OVERTIME_REQUESTER_ACK_ALLOWED_FILE_SHA256,
   MARKET_OVERTIME_REQUESTER_ACK_ALLOWED_PATHS,
   MARKET_OVERTIME_REQUESTER_ACK_EVIDENCE,
@@ -142,6 +145,23 @@ import {
   NATIVE_APP_ADMIN_MESSAGES_VISUAL_SHA256,
   NATIVE_APP_TRADING_SETTINGS_VISUAL_KIND,
   NATIVE_APP_TRADING_SETTINGS_VISUAL_SHA256,
+  NATIVE_M3_ADMIN_MESSAGES_KIND,
+  NATIVE_M3_ADMIN_MESSAGES_SHA256,
+  NATIVE_M3_TRADING_SETTINGS_KIND,
+  NATIVE_M3_TRADING_SETTINGS_SHA256,
+  NATIVE_M3_CREATE_CHANNEL_KIND,
+  NATIVE_M3_CREATE_CHANNEL_PATH,
+  NATIVE_M3_CREATE_CHANNEL_SHA256,
+  NATIVE_M3_CREATE_CHANNEL_EVIDENCE,
+  NATIVE_M3_MESSENGER_EVIDENCE,
+  NATIVE_M3_MESSENGER_KIND,
+  NATIVE_M3_MESSENGER_LOCATION_PATH,
+  NATIVE_M3_MESSENGER_TOKENS_PATH,
+  NATIVE_M3_MESSENGER_XSS_PATH,
+  assertNativeM3MessengerDisposition,
+  assertNativeM3AdminMessagesDisposition,
+  assertNativeM3TradingSettingsDisposition,
+  assertNativeM3CreateChannelDisposition,
   assertNativeAppAdminMessagesVisualDisposition,
   assertNativeAppTradingSettingsVisualDisposition,
   assertStage6TradingSettingsResetDialogDisposition,
@@ -163,8 +183,11 @@ import {
 import {
   DASHBOARD_MARKET_REGION_PATH,
   DASHBOARD_MARKET_REGION_SHA256,
+  NATIVE_M3_DASHBOARD_MARKET_REGION_KIND,
+  NATIVE_M3_DASHBOARD_MARKET_REGION_SHA256,
   dashboardMarketRegionEvidence,
   extractDashboardMarketSections,
+  resolveDashboardMarketRegionDisposition,
 } from './lib/stage3-protected-region-guard.mjs'
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url))
@@ -181,30 +204,16 @@ function currentEvidence(paths, contract) {
 // Test-only inverse of the exact reviewed three type edits. Production
 // admission never rewrites/normalizes source. These pins prove the historical
 // uniform-live snapshot still passes and all its negative tests stay intact.
-function historicalMarketTypeFixture(entries) {
-  return entries.map((entry) => {
-    if (!MARKET_SECURITY_TYPE_ONLY_ALLOWED_PATHS.includes(entry.path)) return entry
-    expect(fileSha256(entry.content)).toBe(
-      MARKET_SECURITY_TYPE_ONLY_ALLOWED_FILE_SHA256[entry.path],
-    )
-    let source = entry.content.toString('utf8')
-    let expected
-    if (entry.path === 'frontend/src/views/MarketView.vue') {
-      source = source
-        .replace(
-          "candidate: Pick<CoinInferenceShadowCandidate, 'commodity_id' | 'commodity_name'>,",
-          "candidate: Pick<CoinInferenceShadowCandidate, 'commodity_id' | 'commodity_code' | 'commodity_name'>,",
-        )
-        .replace('const suggested = inference.candidates[0]!', 'const suggested = inference.candidates[0]')
-      expected = '6eea08979c7a91ae4ea5f96939165c28459f2729fb6a4c4c75f15f169c80e608'
-    } else {
-      source = source.replace('commodity_name: string | null', 'commodity_name: string')
-      expected = '9f2e8ab3da38e7dbdea13d16e18d3cecf610bc6e928d3e2c27d3bf103e8b6a18'
-    }
-    const content = Buffer.from(source)
-    expect(fileSha256(content)).toBe(expected)
-    return { ...entry, content }
+// The Stage 10 Gold M3 Market craft supersedes every earlier reconstruction
+// fixture: the live 20-file tree is the reviewed source, so historical
+// dispositions must now fail closed on it while their constants stay readable.
+function nativeM3MarketEntries(marketPaths) {
+  const entries = readFileEntries(repoRoot, marketPaths)
+  expect(resolveMarketRuntimeDisposition(entries)).toMatchObject({
+    kind: NATIVE_M3_MARKET_KIND,
+    evidence: NATIVE_M3_MARKET_EVIDENCE,
   })
+  return entries
 }
 
 function currentSharedDependencySources() {
@@ -298,7 +307,7 @@ describe('Stage 4 protected surface baseline', () => {
       protectedJalaliConsumers: 1,
       stage7JalaliOptIns: 4,
       protectedEmptyStateConsumers: 4,
-      stage7EmptyStateOptIns: 21,
+      stage7EmptyStateOptIns: 19,
     })
   })
 
@@ -334,6 +343,32 @@ describe('Stage 4 protected surface baseline', () => {
         ),
     )
     expect(() => assertStage4SharedDependencyIsolation(mixedRouteMotionOptIn)).toThrow(
+      /unprotected-section opt-in contract/,
+    )
+
+    const orphanedRouteTransition = withSharedDependencyMutation(
+      sources,
+      'frontend/src/App.vue',
+      (source) =>
+        source.replace(
+          'const { transitionName: m3RouteTransitionName } = useRouteTransition()',
+          "const m3RouteTransitionName = { value: 'm3-route-tab' as const }",
+        ),
+    )
+    expect(() => assertStage4SharedDependencyIsolation(orphanedRouteTransition)).toThrow(
+      /unprotected-section opt-in contract/,
+    )
+
+    const collapsedLegacyFade = withSharedDependencyMutation(
+      sources,
+      'frontend/src/App.vue',
+      (source) =>
+        source.replace(
+          "isProtectedLegacyShell.value ? 'fade' : m3RouteTransitionName.value",
+          'm3RouteTransitionName.value',
+        ),
+    )
+    expect(() => assertStage4SharedDependencyIsolation(collapsedLegacyFade)).toThrow(
       /unprotected-section opt-in contract/,
     )
 
@@ -390,15 +425,10 @@ describe('Stage 4 protected surface baseline', () => {
   it('keeps every prior Market disposition immutable while admitting uniform live history', () => {
     expect(ownedPaths.market).toContain('frontend/src/utils/settlementType.ts')
     expect(ownedPaths.market).toContain('frontend/src/components/CommodityInferenceSelectionModal.vue')
-    const currentEntries = readFileEntries(repoRoot, ownedPaths.market)
-    const entries = historicalMarketTypeFixture(currentEntries)
-    expect(resolveMarketRuntimeDisposition(currentEntries)).toMatchObject({
-      kind: MARKET_SECURITY_TYPE_ONLY_KIND,
-      evidence: MARKET_SECURITY_TYPE_ONLY_EVIDENCE,
-    })
+    const entries = nativeM3MarketEntries(ownedPaths.market)
     expect(resolveMarketRuntimeDisposition(entries)).toMatchObject({
-      kind: MARKET_HISTORY_UNIFORM_LIVE_KIND,
-      evidence: MARKET_HISTORY_UNIFORM_LIVE_EVIDENCE,
+      kind: NATIVE_M3_MARKET_KIND,
+      evidence: NATIVE_M3_MARKET_EVIDENCE,
     })
     expect(MARKET_RUNTIME_BASELINE).toEqual({
       count: 19,
@@ -655,7 +685,19 @@ describe('Stage 4 protected surface baseline', () => {
     expect(Object.isFrozen(MARKET_HISTORY_UNIFORM_LIVE_ALLOWED_PATHS)).toBe(true)
     expect(Object.isFrozen(MARKET_HISTORY_UNIFORM_LIVE_ALLOWED_FILE_SHA256)).toBe(true)
     expect(Object.isFrozen(MARKET_HISTORY_UNIFORM_LIVE_EVIDENCE)).toBe(true)
-    expect(() => assertMarketHistoryUniformLiveDisposition(entries)).not.toThrow()
+    expect(() => assertMarketHistoryUniformLiveDisposition(entries)).toThrow(/allowed file drift/)
+    expect(NATIVE_M3_MARKET_KIND).toBe('native-m3-market-v1')
+    expect(NATIVE_M3_MARKET_EVIDENCE).toEqual({
+      count: 20,
+      contentBytes: 198147,
+      pathSetSha256: '6035c31eab716d0061c81427da214fbe9765571ba0d370e218b11edab27678f2',
+      sha256: 'f670f373217e73d1be0f11b635eb43b57b7be922a2631b4815c157f37488560a',
+    })
+    expect(Object.isFrozen(NATIVE_M3_MARKET_EVIDENCE)).toBe(true)
+    expect(assertNativeM3MarketDisposition(entries)).toEqual({
+      contract: MARKET_RUNTIME_CONTRACT,
+      ...NATIVE_M3_MARKET_EVIDENCE,
+    })
   })
 
   it('admits only the exact two reviewed type-only Market source identities', () => {
@@ -679,32 +721,24 @@ describe('Stage 4 protected surface baseline', () => {
     expect(Object.isFrozen(MARKET_SECURITY_TYPE_ONLY_ALLOWED_PATHS)).toBe(true)
     expect(Object.isFrozen(MARKET_SECURITY_TYPE_ONLY_ALLOWED_FILE_SHA256)).toBe(true)
     expect(Object.isFrozen(MARKET_SECURITY_TYPE_ONLY_EVIDENCE)).toBe(true)
-    expect(assertMarketSecurityTypeOnlyDisposition(entries)).toEqual({
-      contract: MARKET_RUNTIME_CONTRACT,
-      ...MARKET_SECURITY_TYPE_ONLY_EVIDENCE,
-    })
+    expect(() => assertMarketSecurityTypeOnlyDisposition(entries)).toThrow(/allowed file drift/)
     expect(() => assertMarketHistoryUniformLiveDisposition(entries)).toThrow(/allowed file drift/)
   })
 
   it('rejects unknown type-only edits, cross-mixed revisions and every other Market mutation', () => {
     const entries = readFileEntries(repoRoot, ownedPaths.market)
-    const historical = historicalMarketTypeFixture(entries)
     for (const allowed of MARKET_SECURITY_TYPE_ONLY_ALLOWED_PATHS) {
       const unknown = entries.map((entry) => entry.path === allowed
         ? { ...entry, content: Buffer.concat([entry.content, Buffer.from('\n// unreviewed type-only edit\n')]) }
         : entry)
       expect(() => assertMarketSecurityTypeOnlyDisposition(unknown)).toThrow(/allowed file drift/)
       expect(() => resolveMarketRuntimeDisposition(unknown)).toThrow(/security type-only disposition rejected/)
-      const mixed = entries.map((entry) => entry.path === allowed
-        ? historical.find((old) => old.path === entry.path)
-        : entry)
-      expect(() => resolveMarketRuntimeDisposition(mixed)).toThrow(/security type-only disposition rejected/)
     }
     const unlisted = entries.find((entry) => !MARKET_SECURITY_TYPE_ONLY_ALLOWED_PATHS.includes(entry.path)).path
     const changed = entries.map((entry) => entry.path === unlisted
       ? { ...entry, content: Buffer.concat([entry.content, Buffer.from('\n/* unknown drift */')]) }
       : entry)
-    expect(() => assertMarketSecurityTypeOnlyDisposition(changed)).toThrow(/contentBytes drift/)
+    expect(() => assertMarketSecurityTypeOnlyDisposition(changed)).toThrow(/allowed file drift|contentBytes drift/)
     expect(() => resolveMarketRuntimeDisposition(changed)).toThrow(/security type-only disposition rejected/)
     for (const changedSet of [entries.slice(1), [...entries, entries[0]]]) {
       expect(() => assertMarketSecurityTypeOnlyDisposition(changedSet)).toThrow()
@@ -888,7 +922,7 @@ describe('Stage 4 protected surface baseline', () => {
   })
 
   it('fails closed for any further Market drift inside or outside the inference UX allowlist', () => {
-    const entries = historicalMarketTypeFixture(readFileEntries(repoRoot, ownedPaths.market))
+    const entries = nativeM3MarketEntries(ownedPaths.market)
     const allowedPath = MARKET_INFERENCE_CONFIRMATION_UX_ALLOWED_PATHS[0]
     const changedAllowed = entries.map((entry) =>
       entry.path === allowedPath
@@ -908,13 +942,13 @@ describe('Stage 4 protected surface baseline', () => {
       /Market inference confirmation UX allowed file drift/,
     )
     expect(() => resolveMarketRuntimeDisposition(changedAllowed)).toThrow(
-      /Market inference confirmation UX disposition rejected/,
+      /native M3 Market disposition rejected/,
     )
     expect(() => assertMarketHistoryUniformLiveDisposition(changedUnlisted)).toThrow(
-      /contentBytes drift/,
+      /allowed file drift|contentBytes drift/,
     )
     expect(() => resolveMarketRuntimeDisposition(changedUnlisted)).toThrow(
-      /Market uniform live history disposition rejected/,
+      /native M3 Market disposition rejected/,
     )
   })
 
@@ -940,7 +974,7 @@ describe('Stage 4 protected surface baseline', () => {
     expect(() => assertMarketHistoryTerminalVisualSemantics(
       mutate('frontend/src/components/OffersList.vue', (source) =>
         source.replace(
-          'background: color-mix(in srgb, var(--ds-success-50) 78%, var(--ds-bg-card));',
+          'background: color-mix(in srgb, var(--ds-success-50) 78%, var(--md-sys-color-surface-container-low));',
           'background: var(--ds-warning-50);',
         ),
       ),
@@ -1229,7 +1263,7 @@ describe('Stage 4 protected surface baseline', () => {
     expect(Object.isFrozen(STAGE8_MESSENGER_UNNAMED_CONTROL_EVIDENCE)).toBe(true)
   })
 
-  it('accepts the live messenger frontend under native-app-messenger-visual-v1', () => {
+  it('accepts the live messenger frontend under native-m3-messenger-v1', () => {
     const entries = readFileEntries(repoRoot, ownedPaths.messenger)
     const actual = currentEvidence(ownedPaths.messenger, MESSENGER_RUNTIME_CONTRACT)
     const disposition = resolveMessengerRuntimeDisposition(entries)
@@ -1238,18 +1272,158 @@ describe('Stage 4 protected surface baseline', () => {
     expect(actual).not.toMatchObject(STAGE6_MESSENGER_URL_PRIVACY_EVIDENCE)
     expect(actual).not.toMatchObject(STAGE8_CREATECHANNEL_HELPPOPOVER_PLACEMENT_EVIDENCE)
     expect(actual).not.toMatchObject(STAGE8_MESSENGER_UNNAMED_CONTROL_EVIDENCE)
-    expect(disposition.kind).toBe(NATIVE_APP_MESSENGER_VISUAL_KIND)
+    expect(actual).not.toMatchObject(NATIVE_APP_MESSENGER_CONTEXT_MENU_GEOMETRY_EVIDENCE)
+    expect(actual).not.toMatchObject(NATIVE_M3_CREATE_CHANNEL_EVIDENCE)
+    expect(disposition.kind).toBe(NATIVE_M3_MESSENGER_KIND)
     expect(disposition.evidence).toMatchObject({
       contract: MESSENGER_RUNTIME_CONTRACT,
       count: actual.count,
       pathSetSha256: actual.pathSetSha256,
       sha256: actual.sha256,
     })
-    expect(assertNativeAppMessengerVisualDisposition(entries)).toMatchObject({
+    expect(assertNativeM3MessengerDisposition(entries)).toMatchObject({
       sha256: actual.sha256,
     })
-    expect(actual).toMatchObject(NATIVE_APP_MESSENGER_CONTEXT_MENU_GEOMETRY_EVIDENCE)
+    expect(actual).toMatchObject(NATIVE_M3_MESSENGER_EVIDENCE)
+    expect(Object.isFrozen(NATIVE_M3_MESSENGER_EVIDENCE)).toBe(true)
+    // Historical Stage 7B constants stay readable and immutable.
+    expect(Object.isFrozen(NATIVE_M3_CREATE_CHANNEL_EVIDENCE)).toBe(true)
     expect(Object.isFrozen(NATIVE_APP_MESSENGER_VISUAL_EVIDENCE)).toBe(true)
+  })
+
+  it('keeps the 85 Messenger runtime files byte-locked under the Stage 9A evidence', () => {
+    const entries = readFileEntries(repoRoot, ownedPaths.messenger)
+    const createChannel = entries.find(({ path: repoPath }) => repoPath === NATIVE_M3_CREATE_CHANNEL_PATH)
+    expect(createChannel).toBeTruthy()
+    // Stage 9A never edits the Stage 7B CreateChannelView.
+    expect(fileSha256(createChannel.content)).toBe(NATIVE_M3_CREATE_CHANNEL_SHA256)
+    expect(NATIVE_M3_MESSENGER_EVIDENCE.count).toBe(85)
+    expect(NATIVE_M3_MESSENGER_EVIDENCE.pathSetSha256).toBe(
+      MESSENGER_RUNTIME_BASELINE.pathSetSha256,
+    )
+    expect(currentEvidence(ownedPaths.messenger, MESSENGER_RUNTIME_CONTRACT)).toEqual({
+      contract: MESSENGER_RUNTIME_CONTRACT,
+      ...NATIVE_M3_MESSENGER_EVIDENCE,
+    })
+
+    // A single byte anywhere in the runtime path set invalidates the combined
+    // evidence, so behavior contracts stay locked after Stage 9A.
+    for (const repoPath of [
+      'frontend/src/components/chat/ChatHeader.vue',
+      'frontend/src/components/ChatView.vue',
+      'frontend/src/views/MessengerView.vue',
+      'frontend/src/styles/messenger-design-tokens.css',
+    ]) {
+      const drifted = entries.map((entry) => {
+        if (entry.path !== repoPath) return entry
+        const content = Buffer.from(entry.content)
+        content[content.length - 1] ^= 1
+        return { ...entry, content }
+      })
+      expect(() => assertNativeM3MessengerDisposition(drifted)).toThrow(
+        /native-m3-messenger-v1 (?:contentBytes|sha256) drift/,
+      )
+    }
+  })
+
+  it('fails closed when Stage 9A loses the P0-1 fix, the :root bridge, or a guard marker', () => {
+    const entries = readFileEntries(repoRoot, ownedPaths.messenger)
+
+    const withVhtml = entries.map((entry) =>
+      entry.path === NATIVE_M3_MESSENGER_XSS_PATH
+        ? {
+            ...entry,
+            content: Buffer.from(
+              `${entry.content.toString('utf8')}\n<div v-html="msg.content"></div>\n`,
+              'utf8',
+            ),
+          }
+        : entry,
+    )
+    expect(() => assertNativeM3MessengerDisposition(withVhtml)).toThrow(
+      /must not reintroduce a v-html sink/,
+    )
+    expect(() => resolveMessengerRuntimeDisposition(withVhtml)).toThrow(
+      /native-m3-messenger-v1 rejected/,
+    )
+
+    const withoutRootBridge = entries.map((entry) =>
+      entry.path === NATIVE_M3_MESSENGER_TOKENS_PATH
+        ? {
+            ...entry,
+            content: Buffer.from(
+              entry.content.toString('utf8').replace(':root {', '.messenger-page {'),
+              'utf8',
+            ),
+          }
+        : entry,
+    )
+    expect(() => assertNativeM3MessengerDisposition(withoutRootBridge)).toThrow(
+      /must bridge --messenger-\* tokens on :root/,
+    )
+
+    const withoutNewChatName = entries.map((entry) =>
+      entry.path === 'frontend/src/components/chat/ChatConversationList.vue'
+        ? {
+            ...entry,
+            content: Buffer.from(
+              entry.content
+                .toString('utf8')
+                .replaceAll('aria-label="شروع گفتگوی جدید"', 'aria-label="new chat"'),
+              'utf8',
+            ),
+          }
+        : entry,
+    )
+    expect(() => assertNativeM3MessengerDisposition(withoutNewChatName)).toThrow(
+      /lost required marker: aria-label="شروع گفتگوی جدید"/,
+    )
+  })
+
+  it('fails closed when Stage 9B loses the location LMarker pin or reintroduces .center-pin', () => {
+    const entries = readFileEntries(repoRoot, ownedPaths.messenger)
+    const locationPath = NATIVE_M3_MESSENGER_LOCATION_PATH
+    expect(entries.some((entry) => entry.path === locationPath)).toBe(true)
+
+    const withoutMarker = entries.map((entry) =>
+      entry.path === locationPath
+        ? {
+            ...entry,
+            content: Buffer.from(
+              entry.content
+                .toString('utf8')
+                .replace('<l-marker', '<div')
+                .replace('</l-marker>', '</div>')
+                .replaceAll('LMarker', 'LDiv'),
+              'utf8',
+            ),
+          }
+        : entry,
+    )
+    expect(() => assertNativeM3MessengerDisposition(withoutMarker)).toThrow(
+      /must render the location pin through <l-marker>/,
+    )
+    expect(() => resolveMessengerRuntimeDisposition(withoutMarker)).toThrow(
+      /native-m3-messenger-v1 rejected/,
+    )
+
+    const withCenterPin = entries.map((entry) =>
+      entry.path === locationPath
+        ? {
+            ...entry,
+            content: Buffer.from(
+              `${entry.content.toString('utf8')}\n<style scoped>.center-pin { position: absolute; }</style>\n`,
+              'utf8',
+            ),
+          }
+        : entry,
+    )
+    expect(() => assertNativeM3MessengerDisposition(withCenterPin)).toThrow(
+      /must not reintroduce the drifting \.center-pin overlay/,
+    )
+    expect(() => resolveMessengerRuntimeDisposition(withCenterPin)).toThrow(
+      /native-m3-messenger-v1 rejected/,
+    )
   })
 
   it('retains the earlier native visual snapshot beside the exact menu-geometry evidence', () => {
@@ -1262,7 +1436,7 @@ describe('Stage 4 protected surface baseline', () => {
     expect(Object.isFrozen(NATIVE_APP_MESSENGER_CONTEXT_MENU_GEOMETRY_EVIDENCE)).toBe(true)
     const entries = readFileEntries(repoRoot, ownedPaths.messenger)
     const menu = entries.find(({ path: repoPath }) => repoPath === 'frontend/src/components/chat/ChatContextMenu.vue')
-    expect(fileSha256(menu.content)).toBe('52c3da85ec910ae62a1ae3c64fd673472b64cf2822b1ba503c4bdcdefb213fa4')
+    expect(fileSha256(menu.content)).toBe('20b3a1d8fe10aa80066cc83dc8f77f56a21f042f9bfc00dfe0524f4df1d90f93')
   })
 
   it.each([
@@ -1385,9 +1559,14 @@ describe('Stage 4 protected surface baseline', () => {
   it('reuses the exact six-section f25c Home proof and permits non-Market Dashboard edits', () => {
     const source = readRepoFile(DASHBOARD_MARKET_REGION_PATH, 'utf8')
     const base = dashboardMarketRegionEvidence(source)
-    expect(base.sha256).toBe(DASHBOARD_MARKET_REGION_SHA256)
+    const disposition = resolveDashboardMarketRegionDisposition(source)
+    expect(disposition.kind).toBe(NATIVE_M3_DASHBOARD_MARKET_REGION_KIND)
+    expect(DASHBOARD_MARKET_REGION_SHA256).toBe(
+      'f25c01dac38db208517047ffc0f2458e2c89868e988a6d7f68749221db106860',
+    )
+    expect(NATIVE_M3_DASHBOARD_MARKET_REGION_SHA256).toBe(base.sha256)
     expect(base.sections).toHaveLength(6)
-    expect(base.bytes).toBe(4553)
+    expect(base.bytes).toBe(4589)
 
     const outsideMutation = source.replace(
       '<script setup lang="ts">',
@@ -1423,16 +1602,29 @@ describe('Stage 4 protected surface baseline', () => {
     expect(resolveAdminMessagesDisposition(adminMessages).kind).toBe(
       fileSha256(adminMessages) === ADMIN_MESSAGES_SHA256
         ? 'stage4-baseline'
-        : NATIVE_APP_ADMIN_MESSAGES_VISUAL_KIND,
+        : NATIVE_M3_ADMIN_MESSAGES_KIND,
     )
     expect(resolveTradingSettingsDisposition(tradingSettings).kind).toMatch(
-      /^(stage4-baseline|stage6-trading-settings-reset-dialog|native-app-trading-settings-visual-v1)$/,
+      /^(stage4-baseline|stage6-trading-settings-reset-dialog|native-app-trading-settings-visual-v1|native-m3-trading-settings-v1)$/,
     )
-    expect(assertNativeAppAdminMessagesVisualDisposition(adminMessages)).toBe(
-      NATIVE_APP_ADMIN_MESSAGES_VISUAL_SHA256,
+    expect(assertNativeM3AdminMessagesDisposition(adminMessages)).toBe(
+      NATIVE_M3_ADMIN_MESSAGES_SHA256,
     )
-    expect(assertNativeAppTradingSettingsVisualDisposition(tradingSettings)).toBe(
-      NATIVE_APP_TRADING_SETTINGS_VISUAL_SHA256,
+    expect(assertNativeM3TradingSettingsDisposition(tradingSettings)).toBe(
+      NATIVE_M3_TRADING_SETTINGS_SHA256,
+    )
+    // The superseded native-app snapshots stay readable (and now reject).
+    expect(NATIVE_APP_ADMIN_MESSAGES_VISUAL_SHA256).toBe(
+      'aeb33b605830cedd6cdd6e93b70cd973252d5e0ab27b555f2a21ebd62a8dfb38',
+    )
+    expect(NATIVE_APP_TRADING_SETTINGS_VISUAL_SHA256).toBe(
+      '1d7831ebedd3e09f6ce8a21aedb8b9d7b35fc1135a5d27fa101cf25d2eedaf5f',
+    )
+    expect(() => assertNativeAppAdminMessagesVisualDisposition(adminMessages)).toThrow(
+      /native-app-admin-messages-visual-v1 allowed file drift/,
+    )
+    expect(() => assertNativeAppTradingSettingsVisualDisposition(tradingSettings)).toThrow(
+      /native-app-trading-settings-visual-v1 (?:allowed file drift|lost the protected calendar confirm)/,
     )
     expect(() =>
       resolveAdminMessagesDisposition(
@@ -1447,17 +1639,95 @@ describe('Stage 4 protected surface baseline', () => {
         Buffer.from(
           tradingSettings
             .toString('utf8')
-            .replace("if (!confirm('آیا از حذف این استثنای تقویمی مطمئن هستید؟'))", 'if (false)'),
+            .replace(
+              'requestDeleteOverrideConfirmation(item.id)',
+              "deleteOverride(item.id) /* if (!confirm('آیا از حذف این استثنای تقویمی مطمئن هستید؟')) return */",
+            ),
           'utf8',
         ),
       ),
-    ).toThrow(/protected calendar confirm|lost the protected calendar confirm/)
+    ).toThrow(/native-m3-trading-settings-v1 rejected/)
     expect(() =>
       resolveAdminMessagesDisposition(Buffer.concat([adminMessages, Buffer.from('\n// drift')])),
     ).toThrow(/native-app-admin-messages-visual-v1.*allowed file drift/)
     expect(() =>
       resolveTradingSettingsDisposition(Buffer.concat([tradingSettings, Buffer.from('\n// drift')])),
     ).toThrow(/native-app-trading-settings-visual-v1.*allowed file drift/)
+  })
+
+  it('fails closed for arbitrary Stage 7B M3 drift in AdminMessages, TradingSettings, and CreateChannel', () => {
+    const adminMessages = readRepoFile(ADMIN_MESSAGES_PATH).toString('utf8')
+    const tradingSettings = readRepoFile(TRADING_SETTINGS_PATH).toString('utf8')
+    const entries = readFileEntries(repoRoot, ownedPaths.messenger)
+
+    // AdminMessagesView: any semantic or byte drift fails closed.
+    expect(() =>
+      resolveAdminMessagesDisposition(
+        Buffer.from(adminMessages.replace('<AppConfirmDialog', '<div'), 'utf8'),
+      ),
+    ).toThrow(/native-m3-admin-messages-v1 must confirm destructive unpin/)
+    expect(() =>
+      resolveAdminMessagesDisposition(
+        Buffer.from(`${adminMessages}\n/* comfortable-target */`, 'utf8'),
+      ),
+    ).toThrow(/native-m3-admin-messages-v1 rejected/)
+    expect(() =>
+      assertNativeM3AdminMessagesDisposition(Buffer.from(`${adminMessages}\n<!-- drift -->`, 'utf8')),
+    ).toThrow(/native-m3-admin-messages-v1 allowed file drift/)
+
+    // TradingSettings: the native confirm and Jalali arrow opt-in stay rejected.
+    expect(() =>
+      assertNativeM3TradingSettingsDisposition(
+        Buffer.from(tradingSettings.replace('requestDeleteOverrideConfirmation', 'confirm('), 'utf8'),
+      ),
+    ).toThrow(/native-m3-trading-settings-v1 must not call the native browser confirm/)
+    expect(() =>
+      assertNativeM3TradingSettingsDisposition(
+        Buffer.from(
+          tradingSettings.replace('requestResetConfirmation', 'arrow-key-navigation'),
+          'utf8',
+        ),
+      ),
+    ).toThrow(/native-m3-trading-settings-v1/)
+    expect(() =>
+      assertNativeM3TradingSettingsDisposition(Buffer.from(`${tradingSettings}\n`, 'utf8')),
+    ).toThrow(/native-m3-trading-settings-v1 allowed file drift/)
+
+    // CreateChannelView: protected empty states, HelpPopover, and tokens stay locked.
+    const mutateCreateChannel = (mutate) =>
+      entries.map((entry) => {
+        if (entry.path !== NATIVE_M3_CREATE_CHANNEL_PATH) return entry
+        const source = entry.content.toString('utf8')
+        const next = mutate(source)
+        if (next === source) throw new Error('test mutation did not change CreateChannelView.vue')
+        return { ...entry, content: Buffer.from(next, 'utf8') }
+      })
+
+    expect(() =>
+      assertNativeM3CreateChannelDisposition(
+        mutateCreateChannel((source) => source.replace('<AppConfirmDialog', '<div')),
+      ),
+    ).toThrow(/native-m3-create-channel-v1 must confirm destructive channel actions/)
+    expect(() =>
+      assertNativeM3CreateChannelDisposition(
+        mutateCreateChannel((source) =>
+          source.replace('<AppEmptyState v-else-if', '<AppEmptyState role="status" v-else-if'),
+        ),
+      ),
+    ).toThrow(/native-m3-create-channel-v1 must keep AppEmptyState without an explicit role/)
+    expect(() =>
+      assertNativeM3CreateChannelDisposition(
+        mutateCreateChannel((source) => `${source}\n<!-- HelpPopover -->`),
+      ),
+    ).toThrow(/native-m3-create-channel-v1 must not reintroduce HelpPopover/)
+    expect(() =>
+      assertNativeM3CreateChannelDisposition(
+        mutateCreateChannel((source) => `${source}\n<!-- drift -->`),
+      ),
+    ).toThrow(/native-m3-create-channel-v1 allowed file drift/)
+    expect(() => resolveMessengerRuntimeDisposition(
+      mutateCreateChannel((source) => `${source}\n<!-- drift -->`),
+    )).toThrow(/native-m3-create-channel-v1 rejected/)
   })
 
   it('locks the full/off and mixed/interior invariants in manifest and runtime source', () => {

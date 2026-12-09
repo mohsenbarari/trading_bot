@@ -4,6 +4,10 @@
  * This file is intentionally opt-in. Custom properties only exist on an
  * explicit product scope or an explicit Teleport portal scope, so importing
  * this stylesheet cannot restyle legacy or protected surfaces by itself.
+ *
+ * The semantic colour roles below bridge into the unified Material Design 3
+ * Gold palette (`--md-sys-*` / `--md-ext-*`), so every V2 surface follows
+ * light and dark mode without redefining a second palette.
  */
 :where([data-ui-system='v2'], [data-ui-system='v2-portal']) {
   /* canonical-figma-variables:start */
@@ -30,33 +34,33 @@
   --ui-v2-success-strong: #0f766e;
   --ui-v2-success-subtle: #eaf8f3;
 
-  /* UIUX v2 — Semantic (26 aliases) */
-  --ui-v2-color-surface-page: var(--ui-v2-neutral-surface-100);
-  --ui-v2-color-surface-card: var(--ui-v2-neutral-white);
-  --ui-v2-color-surface-subtle: var(--ui-v2-neutral-surface-50);
-  --ui-v2-color-surface-brand-soft: var(--ui-v2-brand-subtle-100);
-  --ui-v2-color-text-primary: var(--ui-v2-neutral-ink-900);
-  --ui-v2-color-text-strong: var(--ui-v2-neutral-ink-950);
-  --ui-v2-color-text-secondary: var(--ui-v2-neutral-ink-700);
-  --ui-v2-color-text-placeholder: var(--ui-v2-neutral-ink-700);
-  --ui-v2-color-text-on-action: var(--ui-v2-neutral-white);
-  --ui-v2-color-text-action: var(--ui-v2-brand-text-700);
-  --ui-v2-color-border-default: var(--ui-v2-neutral-border-300);
-  --ui-v2-color-border-focus: var(--ui-v2-brand-action-600);
-  --ui-v2-color-action-primary: var(--ui-v2-brand-action-600);
-  --ui-v2-color-icon-brand: var(--ui-v2-brand-icon-650);
-  --ui-v2-color-status-danger-bg: var(--ui-v2-danger-subtle);
-  --ui-v2-color-status-danger: var(--ui-v2-danger-strong);
-  --ui-v2-color-status-warning-bg: var(--ui-v2-warning-subtle);
-  --ui-v2-color-status-warning: var(--ui-v2-warning-strong);
-  --ui-v2-color-status-info-bg: var(--ui-v2-info-subtle);
-  --ui-v2-color-status-info: var(--ui-v2-info-strong);
-  --ui-v2-color-status-success-bg: var(--ui-v2-success-subtle);
-  --ui-v2-color-status-success: var(--ui-v2-success-strong);
-  --ui-v2-color-action-secondary: var(--ui-v2-neutral-white);
-  --ui-v2-color-action-disabled: var(--ui-v2-neutral-surface-50);
-  --ui-v2-color-action-danger: var(--ui-v2-danger-strong);
-  --ui-v2-color-text-disabled: var(--ui-v2-neutral-ink-500);
+  /* UIUX v2 — Semantic (26 aliases bridged to M3 Gold) */
+  --ui-v2-color-surface-page: var(--md-sys-color-surface);
+  --ui-v2-color-surface-card: var(--md-sys-color-surface-container-lowest);
+  --ui-v2-color-surface-subtle: var(--md-sys-color-surface-container-low);
+  --ui-v2-color-surface-brand-soft: var(--md-sys-color-primary-container);
+  --ui-v2-color-text-primary: var(--md-sys-color-on-surface);
+  --ui-v2-color-text-strong: var(--md-sys-color-on-surface);
+  --ui-v2-color-text-secondary: var(--md-sys-color-on-surface-variant);
+  --ui-v2-color-text-placeholder: var(--md-sys-color-outline);
+  --ui-v2-color-text-on-action: var(--md-sys-color-on-primary);
+  --ui-v2-color-text-action: var(--md-sys-color-primary);
+  --ui-v2-color-border-default: var(--md-sys-color-outline-variant);
+  --ui-v2-color-border-focus: var(--md-sys-color-primary);
+  --ui-v2-color-action-primary: var(--md-sys-color-primary);
+  --ui-v2-color-icon-brand: var(--md-sys-color-primary);
+  --ui-v2-color-status-danger-bg: var(--md-sys-color-error-container);
+  --ui-v2-color-status-danger: var(--md-sys-color-error);
+  --ui-v2-color-status-warning-bg: var(--md-ext-color-warning-container);
+  --ui-v2-color-status-warning: var(--md-ext-color-warning);
+  --ui-v2-color-status-info-bg: var(--md-ext-color-info-container);
+  --ui-v2-color-status-info: var(--md-ext-color-info);
+  --ui-v2-color-status-success-bg: var(--md-ext-color-success-container);
+  --ui-v2-color-status-success: var(--md-ext-color-success);
+  --ui-v2-color-action-secondary: var(--md-sys-color-surface-container-lowest);
+  --ui-v2-color-action-disabled: var(--md-sys-color-surface-container-high);
+  --ui-v2-color-action-danger: var(--md-sys-color-error);
+  --ui-v2-color-text-disabled: var(--md-sys-color-outline);
 
   /* UIUX v2 — Dimensions (19) */
   --ui-v2-spacing-2: 2px;

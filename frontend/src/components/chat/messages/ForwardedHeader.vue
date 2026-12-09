@@ -38,7 +38,7 @@ defineEmits<{
 <style scoped>
 .forwarded-banner {
   font-size: 13px;
-  color: var(--messenger-text-muted, #64748b);
+  color: var(--md-sys-color-on-surface-variant);
   margin-bottom: 2px;
   display: flex;
   align-items: center;
@@ -46,15 +46,15 @@ defineEmits<{
 }
 
 .forwarded-banner.is-sent {
-  color: var(--messenger-chat-success, #43a047);
+  color: var(--messenger-bubble-sent-text, var(--md-sys-color-on-primary));
 }
 
 .forward-icon {
-  color: var(--messenger-chat-link, #f59e0b);
+  color: var(--md-sys-color-primary);
 }
 
 .forwarded-banner.is-sent .forward-icon {
-  color: var(--messenger-chat-success, #43a047);
+  color: var(--messenger-bubble-sent-text, var(--md-sys-color-on-primary));
 }
 
 .forward-content {
@@ -65,18 +65,18 @@ defineEmits<{
 .forward-title {
   font-size: 13px;
   font-weight: 500;
-  color: var(--messenger-chat-link, #f59e0b);
+  color: var(--md-sys-color-primary);
   line-height: 1.2;
 }
 
 .forwarded-banner.is-sent .forward-title {
-  color: var(--messenger-chat-success, #43a047);
+  color: var(--messenger-bubble-sent-text, var(--md-sys-color-on-primary));
 }
 
 .forward-text {
   font-size: 13px;
   color: inherit;
-  opacity: 0.8;
+  opacity: 0.92;
   line-height: 1.2;
 }
 
@@ -93,5 +93,11 @@ defineEmits<{
 
 .forward-link:hover {
   opacity: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .forward-link {
+    transition: none;
+  }
 }
 </style>

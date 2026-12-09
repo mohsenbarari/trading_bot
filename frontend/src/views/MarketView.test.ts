@@ -2096,4 +2096,97 @@ describe('MarketView.vue', () => {
     wrapper.unmount()
   })
 
+  it('offers an active-filter reset chip that clears every market filter back to all', async () => {
+    const wrapper = await mountMarketView()
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="market-reset-filters"]').exists()).toBe(false)
+
+    await wrapper.findAll('.market-settlement-filter-chips [role="tab"]')[1]!.trigger('click')
+    await nextTick()
+
+    const resetButton = wrapper.get('[data-test="market-reset-filters"]')
+    expect(resetButton.text()).toBe('پاک کردن فیلترها')
+    expect(resetButton.attributes('aria-label')).toBe('پاک کردن فیلترهای فعال')
+    expect(marketViewMocks.setFiltersMock).toHaveBeenLastCalledWith({
+      offerType: undefined,
+      settlementType: 'cash',
+      commodityId: undefined,
+      ownOnly: false,
+    })
+
+    await wrapper.findAll('.market-commodity-filter-chips [role="tab"]')[1]!.trigger('click')
+    await nextTick()
+    expect(marketViewMocks.setFiltersMock).toHaveBeenLastCalledWith({
+      offerType: undefined,
+      settlementType: 'cash',
+      commodityId: 1,
+      ownOnly: false,
+    })
+
+    await wrapper.get('[data-test="market-reset-filters"]').trigger('click')
+    await nextTick()
+
+    expect(wrapper.find('[data-test="market-reset-filters"]').exists()).toBe(false)
+    expect(marketViewMocks.setFiltersMock).toHaveBeenLastCalledWith({
+      offerType: undefined,
+      settlementType: undefined,
+      commodityId: undefined,
+      ownOnly: false,
+    })
+    expect(wrapper.findAll('.market-settlement-filter-chips [role="tab"]')[0]!.attributes('aria-selected')).toBe('true')
+    expect(wrapper.findAll('.market-commodity-filter-chips [role="tab"]')[0]!.attributes('aria-selected')).toBe('true')
+    expect(wrapper.findAll('.market-filter-chips [role="tab"]')[0]!.attributes('aria-selected')).toBe('true')
+
+    wrapper.unmount()
+  })
+
+  it('closes the commodity inference selector on Escape without publishing an offer', async () => {
+    const wrapper = await mountMarketView()
+    await flushPromises()
+    marketViewMocks.apiFetchMock.mockClear()
+
+    marketViewMocks.apiFetchJsonMock.mockImplementationOnce(async () => ({
+      success: true,
+      data: {
+        trade_type: 'buy',
+        settlement_type: 'cash',
+        commodity_id: null,
+        commodity_name: null,
+        quantity: 100,
+        price: 12000,
+        is_wholesale: false,
+        lot_sizes: null,
+        notes: null,
+        commodity_inference: {
+          mode: 'SELECTABLE',
+          status: 'CONFIRM',
+          decision_key: 'stage10-inference-decision',
+          snapshot_generated_at_utc: null,
+          snapshot_receipt: null,
+          reason: null,
+          candidates: [
+            { commodity_id: 1, commodity_code: 'COIN', commodity_name: 'سکه' },
+            { commodity_id: 2, commodity_code: 'BAR', commodity_name: 'شمش' },
+          ],
+        },
+      },
+    }))
+
+    await wrapper.find('.text-offer-input').setValue('خرید نقد 100 عدد 12000')
+    await wrapper.find('.send-btn').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="commodity-inference-selector"]').exists()).toBe(true)
+
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="commodity-inference-selector"]').exists()).toBe(false)
+    expect(wrapper.find('.offer-preview-card').exists()).toBe(false)
+    expect(marketViewMocks.apiFetchMock.mock.calls.some(([path]) => path === '/api/offers/')).toBe(false)
+
+    wrapper.unmount()
+  })
+
 })

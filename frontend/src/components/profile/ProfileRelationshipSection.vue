@@ -18,3 +18,10 @@ withDefaults(defineProps<{
     </AppInsetGroup>
   </section>
 </template>
+
+<style scoped>
+.profile-section {
+  width: 100%;
+  min-width: 0;
+}
+</style>

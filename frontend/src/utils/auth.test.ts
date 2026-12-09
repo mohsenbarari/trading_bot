@@ -1095,4 +1095,74 @@ describe('auth utils', () => {
 
     await expect(apiFetchJson('/api/json')).resolves.toEqual({ ok: true, value: 7 })
   })
+
+  it('authGuard preserves requiresAdmin across redirects such as /admin to /operations', async () => {
+    const { authGuard } = await import(authModulePath)
+    const { cacheCurrentUserSummary } = await import('./currentUser')
+
+    const next = vi.fn()
+    localStorage.setItem('auth_token', makeJwt(Math.floor(Date.now() / 1000) + 3600))
+    const redirectedFrom = authGuardRoute({
+      path: '/admin',
+      meta: { requiresAuth: true, requiresAdmin: true },
+    })
+
+    cacheCurrentUserSummary(authoritativeSummary())
+    await authGuard(
+      authGuardRoute({
+        path: '/operations',
+        meta: { requiresAuth: true },
+        redirectedFrom,
+      }),
+      authGuardFromRoute,
+      next,
+    )
+    expect(next).toHaveBeenLastCalledWith({
+      name: 'system-recovery',
+      params: { pathMatch: ['__system', 'recovery'] },
+      query: { outcome: SYSTEM_RECOVERY_OUTCOME.FORBIDDEN },
+      replace: true,
+    })
+
+    next.mockClear()
+    cacheCurrentUserSummary(authoritativeSummary({ role: 'مدیر میانی' }))
+    await authGuard(
+      authGuardRoute({
+        path: '/operations',
+        meta: { requiresAuth: true },
+        redirectedFrom,
+      }),
+      authGuardFromRoute,
+      next,
+    )
+    expect(next).toHaveBeenLastCalledWith()
+
+    next.mockClear()
+    cacheCurrentUserSummary(authoritativeSummary())
+    await authGuard(
+      authGuardRoute({
+        path: '/__system/recovery',
+        name: 'system-recovery',
+        meta: {},
+        redirectedFrom,
+      }),
+      authGuardFromRoute,
+      next,
+    )
+    expect(next).toHaveBeenLastCalledWith()
+
+    next.mockClear()
+    localStorage.clear()
+    await authGuard(
+      authGuardRoute({
+        path: '/login',
+        name: 'login',
+        meta: {},
+        redirectedFrom,
+      }),
+      authGuardFromRoute,
+      next,
+    )
+    expect(next).toHaveBeenLastCalledWith()
+  })
 })

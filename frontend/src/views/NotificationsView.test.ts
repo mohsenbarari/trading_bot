@@ -12,27 +12,19 @@ const OPEN_CENTER_RESULT: NotificationHistoryResult = { ok: true, count: 0 }
 
 const routerPushMock = vi.fn()
 const routerReplaceMock = vi.fn()
+const routerBackMock = vi.fn()
 const routerResolveMock = vi.fn()
 const routerCurrentRouteMock = {
   value: { name: 'account-notifications', fullPath: '/account/notifications' },
 }
-const webPushMocks = vi.hoisted(() => ({
-  getWebPushStatus: vi.fn(),
-  enableWebPushNotifications: vi.fn(),
-}))
-
 vi.mock('vue-router', () => ({
   useRouter: () => ({
     push: routerPushMock,
     replace: routerReplaceMock,
+    back: routerBackMock,
     resolve: routerResolveMock,
     currentRoute: routerCurrentRouteMock,
   }),
-}))
-
-vi.mock('../services/webPush', () => ({
-  getWebPushStatus: webPushMocks.getWebPushStatus,
-  enableWebPushNotifications: webPushMocks.enableWebPushNotifications,
 }))
 
 describe('NotificationsView.vue', () => {
@@ -40,6 +32,7 @@ describe('NotificationsView.vue', () => {
     setActivePinia(createPinia())
     routerPushMock.mockReset()
     routerReplaceMock.mockReset()
+    routerBackMock.mockReset()
     routerResolveMock.mockReset()
     routerCurrentRouteMock.value = {
       name: 'account-notifications',
@@ -50,10 +43,6 @@ describe('NotificationsView.vue', () => {
       fullPath: path,
       matched: path.startsWith('/missing') ? [] : [{ name: 'resolved-notification' }],
     }))
-    webPushMocks.getWebPushStatus.mockReset()
-    webPushMocks.enableWebPushNotifications.mockReset()
-    webPushMocks.getWebPushStatus.mockResolvedValue({ state: 'subscribed' })
-    webPushMocks.enableWebPushNotifications.mockResolvedValue({ state: 'subscribed' })
   })
 
   it('renders the loading state while the notification history is still fetching', async () => {
@@ -148,54 +137,22 @@ describe('NotificationsView.vue', () => {
     expect(wrapper.text()).toContain('در حال به‌روزرسانی اعلان‌ها')
   })
 
-  it('shows only the enable action when push notifications are inactive', async () => {
-    webPushMocks.getWebPushStatus.mockResolvedValueOnce({ state: 'unsubscribed' })
-    const store = useNotificationStore()
-    vi.spyOn(store, 'openNotificationCenter').mockResolvedValue(OPEN_CENTER_RESULT)
+  it('keeps the Web Push card out of the notification center', () => {
+    const source = readFileSync(resolve(process.cwd(), 'src/views/NotificationsView.vue'), 'utf8')
 
-    const wrapper = mount(NotificationsView)
-    await flushPromises()
-
-    expect(wrapper.find('.push-enable-btn').exists()).toBe(true)
-    expect(wrapper.find('.push-test-btn').exists()).toBe(false)
-    expect(wrapper.find('.push-disable-btn').exists()).toBe(false)
-
-    await wrapper.get('.push-enable-btn').trigger('click')
-    await flushPromises()
-
-    expect(webPushMocks.enableWebPushNotifications).toHaveBeenCalledTimes(1)
-    expect(wrapper.text()).toContain('فعال شد')
-    expect(wrapper.find('.push-test-btn').exists()).toBe(false)
-    expect(wrapper.find('.push-disable-btn').exists()).toBe(false)
+    expect(source).not.toContain('push-section')
+    expect(source).not.toContain('pushState')
+    expect(source).not.toContain('refreshPushState')
+    expect(source).not.toContain('enablePush')
+    expect(source).not.toContain('services/webPush')
+    expect(source).toContain('AppTopBar')
+    expect(source).toContain('useSafeBack')
+    expect(source).toContain('usePullToRefresh')
+    expect(source).toMatch(/\.notifications-list\s*\{[^}]*\}/)
+    expect(source).not.toMatch(/\.notifications-list\s*\{[^}]*padding-bottom/)
   })
 
-  it.each([
-    ['checking', 'در حال بررسی'],
-    ['unsupported', 'پشتیبانی نمی‌شود'],
-    ['insecure', 'نیازمند HTTPS'],
-    ['server-disabled', 'غیرفعال در سرور'],
-    ['permission-blocked', 'مسدود در مرورگر'],
-    ['permission-default', 'آماده فعال‌سازی'],
-    ['subscribed', 'فعال'],
-    ['unsubscribed', 'غیرفعال'],
-    ['error', 'خطا'],
-  ] as const)('renders the truthful browser Push state %s', async (state, label) => {
-    webPushMocks.getWebPushStatus.mockResolvedValueOnce({ state })
-    const store = useNotificationStore()
-    vi.spyOn(store, 'openNotificationCenter').mockResolvedValue(OPEN_CENTER_RESULT)
-
-    const wrapper = mount(NotificationsView)
-    await flushPromises()
-
-    expect(wrapper.get('.push-section').text()).toContain(label)
-    expect(wrapper.get('.push-device-scope').text()).toBe('فقط برای همین مرورگر.')
-    expect(wrapper.find('.push-enable-btn').exists()).toBe(
-      state === 'permission-default' || state === 'unsubscribed',
-    )
-    expect(wrapper.find('.push-status-retry').exists()).toBe(state === 'error')
-  })
-
-  it('routes back to the canonical account hub and does not render per-notification action buttons', async () => {
+  it('returns through history-safe navigation to the canonical account hub', async () => {
     const store = useNotificationStore()
     store.appNotifications = [
       {
@@ -216,7 +173,46 @@ describe('NotificationsView.vue', () => {
     await flushPromises()
 
     await wrapper.get('.notifications-return').trigger('click')
-    expect(routerPushMock).toHaveBeenCalledWith({ name: 'account' })
+    expect(routerReplaceMock).toHaveBeenCalledWith({ name: 'account' })
+    expect(routerPushMock).not.toHaveBeenCalled()
+  })
+
+  it('pops real history instead of pushing Account again', async () => {
+    const store = useNotificationStore()
+    vi.spyOn(store, 'openNotificationCenter').mockResolvedValue(OPEN_CENTER_RESULT)
+    window.history.replaceState({ back: '/operations' }, '')
+
+    const wrapper = mount(NotificationsView)
+    await flushPromises()
+
+    await wrapper.get('.notifications-return').trigger('click')
+    expect(routerBackMock).toHaveBeenCalledTimes(1)
+    expect(routerReplaceMock).not.toHaveBeenCalled()
+    window.history.replaceState(null, '')
+  })
+
+  it('does not render per-notification action buttons', async () => {
+    const store = useNotificationStore()
+    store.appNotifications = [
+      {
+        id: 11,
+        title: 'اعلان',
+        body: 'بدنه',
+        content: 'بدنه',
+        message: 'بدنه',
+        level: 'warning',
+        category: 'system',
+        is_read: false,
+      },
+    ]
+
+    vi.spyOn(store, 'openNotificationCenter').mockResolvedValue(OPEN_CENTER_RESULT)
+
+    const wrapper = mount(NotificationsView)
+    await flushPromises()
+
+    expect(wrapper.get('.ui-top-bar__title').text()).toBe('اعلان‌ها')
+    expect(wrapper.get('.ui-top-bar__subtitle').text()).toBe('حساب')
     expect(wrapper.find('.clear-btn').exists()).toBe(false)
     expect(wrapper.find('.notification-toolbar').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('صندوق ورودی')
@@ -367,7 +363,7 @@ describe('NotificationsView.vue', () => {
     expect(wrapper.get('.notif-item').attributes('type')).toBe('button')
   })
 
-  it('shows a decorative route affordance only for safely routable non-trade notifications', async () => {
+  it('shows a decorative route affordance for every safely routable notification', async () => {
     const store = useNotificationStore()
     store.appNotifications = [
       {
@@ -442,8 +438,14 @@ describe('NotificationsView.vue', () => {
     const tradeItem = wrapper.get('.notif-item.category-trade')
     expect(tradeItem.element.tagName).toBe('BUTTON')
     expect(tradeItem.attributes('type')).toBe('button')
+    expect(tradeItem.classes()).toContain('ripple-container')
     expect(tradeItem.attributes('aria-label')).toBe('باز کردن اعلان اعلان معامله قابل‌مشاهده')
-    expect(tradeItem.find('.notif-route-affordance').exists()).toBe(false)
+    expect(tradeItem.findAll('.notif-route-affordance')).toHaveLength(1)
+    expect(tradeItem.get('.notif-route-affordance').attributes('aria-hidden')).toBe('true')
+    expect(tradeItem.get('.notif-main').element.lastElementChild).toBe(
+      tradeItem.get('.notif-route-affordance').element,
+    )
+    expect(wrapper.findAll('.notif-route-affordance')).toHaveLength(1)
 
     await wrapper.find('.notification-category-tabs').findAll('[role="tab"]')[1]!.trigger('click')
 

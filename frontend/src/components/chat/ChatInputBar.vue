@@ -22,7 +22,7 @@
     <!-- Reply Banner -->
     <div v-else-if="replyingToMessage" class="reply-banner">
         <div class="reply-banner-icon">
-          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="#f59e0b" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <polyline points="9 14 4 9 9 4"></polyline>
             <path d="M20 20v-7a4 4 0 0 0-4-4H4"></path>
           </svg>
@@ -87,7 +87,7 @@
           aria-label="ارسال پیام صوتی"
           @click="stopVoiceRecording" 
         >
-          <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="#f59e0b" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="transform: rotate(45deg); margin-left: -4px;">
+          <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="transform: rotate(45deg); margin-left: -4px;">
             <line x1="22" y1="2" x2="11" y2="13"></line>
             <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
           </svg>
@@ -96,7 +96,7 @@
         <div class="recording-state">
           <div class="mic-active-pulse"></div>
           <span class="recording-time">{{ recordingDisplay }}</span>
-          <span class="recording-hint animate-pulse" style="color: var(--messenger-accent, #f59e0b);">درحال ضبط...</span>
+          <span class="recording-hint animate-pulse" style="color: var(--messenger-accent);">درحال ضبط...</span>
         </div>
 
         <!-- Cancel Button on the left -->
@@ -107,7 +107,7 @@
           aria-label="لغو ضبط پیام صوتی"
           @click="cancelVoiceRecording"
         >
-          <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="#ef4444" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <polyline points="3 6 5 6 21 6"></polyline>
             <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
           </svg>
@@ -123,7 +123,7 @@
         aria-label="ضبط پیام صوتی"
         @click="startVoiceRecording"
       >
-        <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="#8e8e93" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"></path>
           <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
           <line x1="12" y1="19" x2="12" y2="23"></line>
@@ -132,7 +132,7 @@
       </button>
 
       <button v-if="composerSurface.showAttachmentButton" type="button" aria-label="افزودن پیوست" v-ripple class="attach-btn" @click="handleToggleAttachment">
-        <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="#8e8e93" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"></path>
         </svg>
       </button>
@@ -150,10 +150,10 @@
         @touchstart.prevent="sendMessage"
         :disabled="isSending || !composerSurface.canSubmit"
       >
-        <svg v-if="editingMessage" viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="#f59e0b" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+        <svg v-if="editingMessage" viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
           <polyline points="20 6 9 17 4 12"></polyline>
         </svg>
-        <svg v-else viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="#f59e0b" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="transform: rotate(45deg); margin-left: -4px;">
+        <svg v-else viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="transform: rotate(45deg); margin-left: -4px;">
           <line x1="22" y1="2" x2="11" y2="13"></line>
           <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
         </svg>
@@ -195,7 +195,7 @@
           width="26"
           height="26"
           fill="none"
-          stroke="#f59e0b"
+          stroke="currentColor"
           stroke-width="2"
           stroke-linecap="round"
           stroke-linejoin="round"
@@ -208,7 +208,7 @@
           <path d="M6 13h8"></path>
           <path d="M16 13h2"></path>
         </svg>
-        <svg v-else viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="#8e8e93" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <svg v-else viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <circle cx="12" cy="12" r="10"></circle>
           <path d="M8 14s1.5 2 4 2 4-2 4-2"></path>
           <line x1="9" y1="9" x2="9.01" y2="9"></line>
@@ -1302,30 +1302,31 @@ const sendMessage = () => {
   flex: 1;
   padding: 0 12px;
   gap: 12px;
+  min-height: var(--messenger-touch-target, 48px);
 }
 .mic-active-pulse {
   width: 10px;
   height: 10px;
-  background-color: #E53935;
+  background-color: var(--md-sys-color-error);
   border-radius: 50%;
   animation: pulse-red calc(var(--messenger-motion-standard, 180ms) * 7) infinite;
 }
 @keyframes pulse-red {
-  0% { transform: scale(0.95); box-shadow: 0 0 0 0 rgba(229, 57, 53, 0.7); }
-  70% { transform: scale(1); box-shadow: 0 0 0 6px rgba(229, 57, 53, 0); }
-  100% { transform: scale(0.95); box-shadow: 0 0 0 0 rgba(229, 57, 53, 0); }
+  0% { transform: scale(0.95); box-shadow: 0 0 0 0 color-mix(in srgb, var(--md-sys-color-error) 70%, transparent); }
+  70% { transform: scale(1); box-shadow: 0 0 0 6px color-mix(in srgb, var(--md-sys-color-error) 0%, transparent); }
+  100% { transform: scale(0.95); box-shadow: 0 0 0 0 color-mix(in srgb, var(--md-sys-color-error) 0%, transparent); }
 }
 .recording-time {
   font-family: monospace;
   font-size: 16px;
   font-weight: 500;
-  color: #333;
+  color: var(--md-sys-color-on-surface);
 }
 .recording-hint {
   font-size: 14px;
-  color: #8E8E93;
+  color: var(--md-sys-color-on-surface-variant);
   margin-right: auto;
-  opacity: 0.8;
+  opacity: 0.9;
 }
 .voice-btn {
   user-select: none;
@@ -1334,7 +1335,7 @@ const sendMessage = () => {
 .voice-btn:active svg {
   transform: scale(1.2);
   transition: transform var(--messenger-motion-fast, 120ms);
-  stroke: var(--messenger-accent, #f59e0b);
+  stroke: var(--md-sys-color-primary);
 }
 
 .input-area {
@@ -1342,11 +1343,11 @@ const sendMessage = () => {
   flex-direction: column;
   align-items: stretch;
   padding: 8px 12px calc(12px + var(--ds-safe-area-bottom, env(safe-area-inset-bottom, 0px))) 12px;
-  background: var(--messenger-surface-panel, #ffffff);
+  background: var(--messenger-surface-panel);
+  color: var(--messenger-text-strong);
   gap: 0;
-  border-top: none;
+  border-top: 1px solid var(--messenger-border-subtle);
   box-shadow: none;
-  border-top: 1px solid var(--messenger-border-subtle, rgba(60, 60, 67, 0.18));
   position: relative;
   z-index: 60;
   contain: layout paint;
@@ -1358,8 +1359,8 @@ const sendMessage = () => {
 
 .picker-transition-spacer {
   margin: 0 -12px 0;
-  background: var(--messenger-surface-muted, #f2f2f7);
-  border-top: 1px solid var(--messenger-border-subtle, rgba(60, 60, 67, 0.18));
+  background: var(--messenger-surface-muted);
+  border-top: 1px solid var(--messenger-border-subtle);
   contain: layout paint;
 }
 
@@ -1383,8 +1384,8 @@ const sendMessage = () => {
 .chat-debug-panel {
   margin: 8px -12px 0;
   padding: 10px 12px 12px;
-  background: rgba(15, 23, 42, 0.96);
-  color: #e2e8f0;
+  background: var(--md-sys-color-inverse-surface);
+  color: var(--md-sys-color-inverse-on-surface);
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
   font-size: 11px;
   line-height: 1.45;
@@ -1408,7 +1409,7 @@ const sendMessage = () => {
 .chat-debug-trail {
   margin-top: 8px;
   padding-top: 8px;
-  border-top: 1px solid rgba(148, 163, 184, 0.28);
+  border-top: 1px solid var(--md-sys-color-outline-variant);
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -1420,7 +1421,7 @@ const sendMessage = () => {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  color: rgba(226, 232, 240, 0.86);
+  color: color-mix(in srgb, var(--md-sys-color-inverse-on-surface) 86%, transparent);
 }
 
 .input-container {
@@ -1429,39 +1430,43 @@ const sendMessage = () => {
   flex: 1;
   display: flex;
   align-items: flex-end;
-  background: var(--messenger-surface-muted, #f2f2f7);
-  border: none;
+  background: var(--messenger-surface-muted);
+  color: var(--messenger-text-strong);
+  border: 1px solid transparent;
   border-radius: 20px;
   padding: 8px 6px;
   min-height: var(--messenger-touch-target, 48px);
-  transition: background var(--messenger-motion-standard, 180ms);
+  transition: background var(--messenger-motion-standard, 180ms), border-color var(--messenger-motion-standard, 180ms);
 }
-.input-container:focus-within { background: var(--messenger-bubble-received, #ffffff); }
+.input-container:focus-within {
+  background: var(--md-sys-color-surface-container-high);
+  border-color: var(--md-sys-color-outline-variant);
+}
 .input-container textarea {
   flex: 1; padding: 4px 8px; border: none; background: transparent; outline: none;
-  font-size: 16px; color: #000000; resize: none; overflow-y: auto;
+  font-size: 16px; color: var(--md-sys-color-on-surface); resize: none; overflow-y: auto;
   min-height: 24px; line-height: 24px; max-height: 200px; font-family: inherit; direction: rtl; text-align: right;
 }
 .input-container textarea::selection {
-  background: rgba(245, 158, 11, 0.28);
-  color: #000000;
+  background: color-mix(in srgb, var(--md-sys-color-primary) 32%, transparent);
+  color: var(--md-sys-color-on-surface);
 }
 .input-container textarea::-moz-selection {
-  background: rgba(245, 158, 11, 0.28);
-  color: #000000;
+  background: color-mix(in srgb, var(--md-sys-color-primary) 32%, transparent);
+  color: var(--md-sys-color-on-surface);
 }
-.input-container textarea::placeholder { color: #8E8E93; }
+.input-container textarea::placeholder { color: var(--md-sys-color-on-surface-variant); }
 
 .disabled-banner {
   justify-content: center;
   align-items: center;
   min-height: var(--messenger-touch-target, 48px);
-  border: 1px solid var(--messenger-border-subtle, rgba(148, 163, 184, 0.32));
-  background: var(--messenger-surface-muted, #f8fafc);
+  border: 1px solid var(--messenger-border-subtle);
+  background: var(--messenger-surface-muted);
   border-radius: var(--messenger-radius-bubble, 12px);
 }
 .disabled-text {
-  color: var(--messenger-text-muted, #64748b);
+  color: var(--messenger-text-muted);
   font-size: 14px;
   font-weight: 600;
   text-align: center;
@@ -1469,43 +1474,108 @@ const sendMessage = () => {
 
 .emoji-btn, .attach-btn, .voice-btn, .cancel-voice-btn {
   background: none; border: none; padding: 0; margin: 0; cursor: pointer; display: flex;
-  align-items: center; justify-content: center; flex-shrink: 0; width: 48px; height: 48px;
+  align-items: center; justify-content: center; flex-shrink: 0;
+  width: var(--messenger-touch-target, 48px); height: var(--messenger-touch-target, 48px);
+  min-width: var(--messenger-touch-target, 48px); min-height: var(--messenger-touch-target, 48px);
+  border-radius: 50%;
+  color: var(--md-sys-color-on-surface-variant);
+  transition: background var(--messenger-motion-fast, 120ms), color var(--messenger-motion-fast, 120ms);
 }
 .emoji-btn svg, .attach-btn svg, .voice-btn svg, .cancel-voice-btn svg { width: 28px; height: 28px; }
 .emoji-btn { margin-left: 4px; }
-.emoji-btn.is-active svg { stroke: var(--messenger-accent, #f59e0b); }
+.emoji-btn.is-active { color: var(--md-sys-color-primary); }
+.emoji-btn.is-active svg { stroke: var(--md-sys-color-primary); }
 .attach-btn, .voice-btn { margin-right: 4px; }
-.cancel-voice-btn { margin-left: 4px; }
+.cancel-voice-btn { margin-left: 4px; color: var(--md-sys-color-error); }
+.emoji-btn:hover, .attach-btn:hover, .voice-btn:hover, .cancel-voice-btn:hover {
+  background: var(--messenger-action-hover-bg);
+}
+.emoji-btn:focus-visible, .attach-btn:focus-visible, .voice-btn:focus-visible, .cancel-voice-btn:focus-visible {
+  outline: 3px solid var(--messenger-focus-ring);
+  outline-offset: 2px;
+}
 
 .send-btn-inline {
   background: none; border: none; padding: 0; margin: 0; cursor: pointer; display: flex;
-  align-items: center; justify-content: center; flex-shrink: 0; width: 48px; height: 48px; margin-right: 4px;
+  align-items: center; justify-content: center; flex-shrink: 0;
+  width: var(--messenger-touch-target, 48px); height: var(--messenger-touch-target, 48px);
+  min-width: var(--messenger-touch-target, 48px); min-height: var(--messenger-touch-target, 48px);
+  margin-right: 4px;
+  border-radius: 50%;
+  color: var(--md-sys-color-primary);
+  transition: background var(--messenger-motion-fast, 120ms), color var(--messenger-motion-fast, 120ms);
 }
 .send-btn-inline svg { width: 28px; height: 28px; }
 .send-btn-inline.edit-mode svg { width: 24px; height: 24px; }
+.send-btn-inline:hover { background: var(--messenger-action-hover-bg); }
+.send-btn-inline:focus-visible { outline: 3px solid var(--messenger-focus-ring); outline-offset: 2px; }
 .send-btn-inline:disabled { opacity: 0.5; cursor: not-allowed; }
 
 /* Reply Banner */
 .reply-banner {
-  position: relative; display: flex; align-items: center; background: #FFFFFF;
-  padding: 8px 16px 8px 12px; border-bottom: 1px solid rgba(0, 0, 0, 0.05);
-  animation: slideUp var(--messenger-motion-fast, 120ms) ease-out; min-height: 46px; gap: 12px;
+  position: relative; display: flex; align-items: center;
+  background: var(--md-sys-color-surface-container-low);
+  color: var(--md-sys-color-on-surface);
+  padding: 4px 12px; border-bottom: 1px solid var(--messenger-border-subtle);
+  animation: slideUp var(--messenger-motion-fast, 120ms) ease-out;
+  min-height: var(--messenger-touch-target, 48px); gap: 12px;
   contain: layout paint;
 }
 @keyframes slideUp { from { transform: translateY(100%); opacity: 0; } to { transform: translateY(0); opacity: 1; } }
-.reply-banner-icon { display: flex; align-items: center; justify-content: center; color: var(--messenger-accent, #f59e0b); }
-.reply-banner-content { flex: 1; display: flex; flex-direction: column; border-right: 2px solid var(--messenger-accent, #f59e0b); padding-right: 8px; justify-content: center; overflow: hidden; }
-.reply-banner-author { font-size: 14px; font-weight: 500; color: var(--messenger-accent, #f59e0b); line-height: 1.2; margin-bottom: 2px; }
-.reply-banner-text { font-size: 13px; color: #8e8e93; line-height: 1.2; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.edit-banner-icon { color: var(--messenger-accent, #f59e0b); }
-.close-reply { background: none; border: none; color: #8E8E93; cursor: pointer; padding: 4px; border-radius: 50%; display: flex; align-items: center; justify-content: center; transition: background var(--messenger-motion-standard, 180ms); }
-.close-reply:hover { background: rgba(0, 0, 0, 0.05); color: #000; }
+.reply-banner-icon { display: flex; align-items: center; justify-content: center; color: var(--md-sys-color-primary); }
+.reply-banner-content { flex: 1; display: flex; flex-direction: column; border-inline-start: 2px solid var(--md-sys-color-primary); padding-inline-start: 8px; justify-content: center; overflow: hidden; }
+.reply-banner-author { font-size: 14px; font-weight: 500; color: var(--md-sys-color-primary); line-height: 1.2; margin-bottom: 2px; }
+.reply-banner-text { font-size: 13px; color: var(--md-sys-color-on-surface-variant); line-height: 1.2; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.edit-banner-icon { color: var(--md-sys-color-primary); }
+.close-reply {
+  background: none; border: none; color: var(--md-sys-color-on-surface-variant); cursor: pointer;
+  padding: 0; border-radius: 50%; display: flex; align-items: center; justify-content: center;
+  width: var(--messenger-touch-target, 48px); height: var(--messenger-touch-target, 48px);
+  min-width: var(--messenger-touch-target, 48px); min-height: var(--messenger-touch-target, 48px);
+  flex-shrink: 0;
+  transition: background var(--messenger-motion-standard, 180ms), color var(--messenger-motion-standard, 180ms);
+}
+.close-reply:hover { background: var(--messenger-action-hover-bg); color: var(--md-sys-color-on-surface); }
+.close-reply:focus-visible { outline: 3px solid var(--messenger-focus-ring); outline-offset: 2px; }
 
 /* Selection Bar */
-.selection-bottom-bar { display: flex; align-items: center; justify-content: space-around; width: 100%; padding: 8px 0; background: white; min-height: 56px; contain: layout paint; }
-.selection-action-btn { display: flex; flex-direction: column; align-items: center; justify-content: center; background: none; border: none; color: #8e8e93; font-size: 11px; font-weight: 500; gap: 4px; padding: 6px 16px; border-radius: 8px; cursor: pointer; transition: opacity var(--messenger-motion-standard, 180ms), background var(--messenger-motion-standard, 180ms); }
-.selection-action-btn:hover { background: rgba(0,0,0,0.05); color: #000; }
-.selection-action-btn.delete { color: #ef4444; }
-.selection-action-btn.delete:hover { background: rgba(239, 68, 68, 0.1); }
+.selection-bottom-bar { display: flex; align-items: center; justify-content: space-around; width: 100%; padding: 8px 0 calc(8px + env(safe-area-inset-bottom, 0px)); background: var(--md-sys-color-surface-container-low); min-height: 56px; contain: layout paint; }
+.selection-action-btn {
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  background: none; border: none; color: var(--md-sys-color-on-surface-variant);
+  font-family: inherit; font-size: 11px; font-weight: 500; gap: 4px; padding: 6px 16px;
+  min-height: var(--messenger-touch-target, 48px); border-radius: 8px; cursor: pointer;
+  transition: opacity var(--messenger-motion-standard, 180ms), background var(--messenger-motion-standard, 180ms), color var(--messenger-motion-standard, 180ms);
+}
+.selection-action-btn:hover { background: var(--messenger-action-hover-bg); color: var(--md-sys-color-on-surface); }
+.selection-action-btn:focus-visible { outline: 3px solid var(--messenger-focus-ring); outline-offset: 2px; }
+.selection-action-btn.delete { color: var(--md-sys-color-error); }
+.selection-action-btn.delete:hover { background: color-mix(in srgb, var(--md-sys-color-error) 12%, transparent); }
 .selection-action-btn svg { margin-bottom: 2px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .mic-active-pulse {
+    animation: none;
+  }
+
+  .reply-banner {
+    animation: none;
+  }
+
+  .voice-btn:active svg {
+    transform: none;
+    transition: none;
+  }
+
+  .input-container,
+  .emoji-btn,
+  .attach-btn,
+  .voice-btn,
+  .cancel-voice-btn,
+  .send-btn-inline,
+  .close-reply,
+  .selection-action-btn {
+    transition: none;
+  }
+}
 </style>

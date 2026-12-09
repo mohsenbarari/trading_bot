@@ -17,6 +17,17 @@ function responseOf(data: unknown) {
   }
 }
 
+function confirmDialogButton(label: string) {
+  const dialogs = document.body.querySelectorAll<HTMLElement>('.ui-confirm-dialog')
+  expect(dialogs.length).toBeGreaterThan(0)
+  const dialog = dialogs[dialogs.length - 1]!
+  const button = Array.from(dialog.querySelectorAll('button')).find(
+    (item) => item.textContent?.trim() === label,
+  )
+  expect(button).toBeTruthy()
+  return button!
+}
+
 type MarketMessageFixture = {
   id: number
   content: string
@@ -143,7 +154,7 @@ describe('AdminMessagesView.vue', () => {
     })
   })
 
-  it('starts with only the two management buttons and opens the market panel on click', async () => {
+  it('starts on the live market tab and keeps the chat workspace one click away', async () => {
     const AdminMessagesView = (await import('./AdminMessagesView.vue')).default
     const wrapper = mount(AdminMessagesView)
     await flushPromises()
@@ -153,18 +164,18 @@ describe('AdminMessagesView.vue', () => {
     expect(wrapper.get('[data-test="message-mode-market"]').classes()).toContain('ui-button')
     expect(wrapper.get('[data-test="message-mode-chat"]').classes()).toContain('ui-button')
     expect(wrapper.get('[data-test="message-mode-market"]').attributes('role')).toBe('tab')
+    expect(wrapper.get('[data-test="message-mode-market"]').attributes('aria-selected')).toBe('true')
     expect(wrapper.get('[data-test="message-mode-market"]').attributes('tabindex')).toBe('0')
+    expect(wrapper.get('[data-test="message-mode-chat"]').attributes('aria-selected')).toBe('false')
     expect(wrapper.get('[data-test="message-mode-chat"]').attributes('tabindex')).toBe('-1')
     expect(wrapper.text()).toContain('ارسال پیام در بازار')
-    expect(wrapper.find('[data-test="market-panel"]').exists()).toBe(false)
-    expect(wrapper.find('[data-test="broadcast-panel"]').exists()).toBe(false)
 
-    await wrapper.get('[data-test="message-mode-market"]').trigger('click')
-    await flushPromises()
-
-    expect(wrapper.text()).toContain('پیام فعال بازار')
+    // The market workspace is the default landing panel, not an empty void.
+    expect(wrapper.find('[data-test="market-panel"]').exists()).toBe(true)
     expect(wrapper.get('[data-test="market-panel"]').attributes('role')).toBe('tabpanel')
     expect(wrapper.get('[data-test="market-panel"]').attributes('aria-labelledby')).toBe('admin-message-tab-market')
+    expect(wrapper.find('[data-test="broadcast-panel"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('پیام فعال بازار')
     expect(wrapper.text()).toContain('مشاهده همه پیام')
     expect(wrapper.get('[data-test="market-pin-expand"]').classes()).toContain('ui-button')
     expect(wrapper.find('[data-test="market-history-list"]').exists()).toBe(false)
@@ -199,6 +210,11 @@ describe('AdminMessagesView.vue', () => {
     expect(marketTextarea.classes()).toContain('ui-textarea')
     expect((marketTextarea.element as HTMLTextAreaElement).value).toBe('پیام قبلی بازار')
     expect(adminMessagesMocks.scrollIntoViewMock).toHaveBeenCalled()
+
+    await wrapper.get('[data-test="message-mode-chat"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-test="broadcast-panel"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="market-panel"]').exists()).toBe(false)
   }, 10_000)
 
   it('supports keyboard navigation between management message tabs', async () => {
@@ -278,16 +294,26 @@ describe('AdminMessagesView.vue', () => {
     expect(wrapper.text()).toContain('پیام برای ۶ نفر ارسال شد')
   })
 
-  it('clears the active market pin from the market lane', async () => {
+  it('clears the active market pin from the market lane after confirmation', async () => {
     const AdminMessagesView = (await import('./AdminMessagesView.vue')).default
     const wrapper = mount(AdminMessagesView)
     await flushPromises()
 
-    await wrapper.get('[data-test="message-mode-market"]').trigger('click')
-    await flushPromises()
-
     expect(wrapper.get('[data-test="clear-market-pin"]').classes()).toContain('ui-button')
     await wrapper.get('[data-test="clear-market-pin"]').trigger('click')
+    await flushPromises()
+
+    const dialog = document.body.querySelector('.ui-confirm-dialog')
+    expect(dialog).not.toBeNull()
+    expect(dialog?.textContent).toContain('برداشتن پیام پین‌شده از بازار؟')
+    expect(dialog?.textContent).toContain('لغو یا Escape هیچ تغییری ایجاد نمی‌کند.')
+    expect(
+      adminMessagesMocks.apiFetchMock.mock.calls.some(
+        ([path, init]) => path === '/api/admin-messages/market/current' && init?.method === 'DELETE',
+      ),
+    ).toBe(false)
+
+    confirmDialogButton('برداشتن از بازار').click()
     await flushPromises()
 
     const clearCall = adminMessagesMocks.apiFetchMock.mock.calls.find(
@@ -301,6 +327,28 @@ describe('AdminMessagesView.vue', () => {
     await flushPromises()
 
     expect(wrapper.get('[data-test="market-empty-help-note"]').text()).toContain('در حال حاضر هیچ پیام پین‌شده‌ای برای بازار فعال نیست')
+  })
+
+  it('skips the unpin DELETE when the confirmation is cancelled', async () => {
+    const AdminMessagesView = (await import('./AdminMessagesView.vue')).default
+    const wrapper = mount(AdminMessagesView)
+    await flushPromises()
+
+    await wrapper.get('[data-test="clear-market-pin"]').trigger('click')
+    await flushPromises()
+
+    expect(document.body.querySelector('.ui-confirm-dialog')).not.toBeNull()
+    confirmDialogButton('انصراف').click()
+    await flushPromises()
+
+    expect(
+      adminMessagesMocks.apiFetchMock.mock.calls.some(
+        ([path, init]) => path === '/api/admin-messages/market/current' && init?.method === 'DELETE',
+      ),
+    ).toBe(false)
+    expect(wrapper.text()).toContain('پیام فعال بازار')
+
+    wrapper.unmount()
   })
 
   it('shows a chrome retry when broadcast history fails to load', async () => {
@@ -376,12 +424,46 @@ describe('AdminMessagesView.vue', () => {
     const wrapper = mount(AdminMessagesView)
     await flushPromises()
 
-    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
-    expect(wrapper.text()).not.toContain('دریافت تاریخچه پیام‌های چت ممکن نشد')
+    // Market failures are now surfaced (they used to be silent), while the chat
+    // history that loaded successfully is preserved.
+    expect(wrapper.get('[role="alert"]').text()).toContain('دریافت پیام فعلی بازار ممکن نشد')
+    expect(wrapper.get('[role="alert"]').text()).not.toContain('دریافت تاریخچه پیام‌های چت ممکن نشد')
 
     await wrapper.get('[data-test="message-mode-chat"]').trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('پیام قبلی همگانی')
+
+    wrapper.unmount()
+  })
+
+  it('shows a loading state until the first dashboard response settles', async () => {
+    let resolveCurrent: ((value: unknown) => void) | null = null
+    adminMessagesMocks.apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/admin-messages/market/current') {
+        return new Promise((resolve) => {
+          resolveCurrent = resolve
+        })
+      }
+      if (path.startsWith('/api/admin-messages/market/history')) {
+        return Promise.resolve(responseOf([]))
+      }
+      if (path.startsWith('/api/admin-messages/broadcasts/history')) {
+        return Promise.resolve(responseOf([]))
+      }
+      return Promise.resolve(responseOf(null))
+    })
+
+    const AdminMessagesView = (await import('./AdminMessagesView.vue')).default
+    const wrapper = mount(AdminMessagesView)
+    await flushPromises()
+
+    expect(wrapper.find('.ui-loading-state').exists()).toBe(true)
+    expect(wrapper.text()).toContain('در حال دریافت پیام‌های مدیریت')
+
+    resolveCurrent!(responseOf(null))
+    await flushPromises()
+
+    expect(wrapper.find('.ui-loading-state').exists()).toBe(false)
 
     wrapper.unmount()
   })

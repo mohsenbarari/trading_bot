@@ -952,10 +952,8 @@ test.describe('customer owner lifecycle', () => {
       timeout: 30000,
     })
 
-    await page
-      .locator('.owner-profile-section .settings-btn')
-      .filter({ hasText: 'مشتریان' })
-      .click()
+    // Owner operations live in their own workspace, not as profile shortcuts.
+    await page.goto('/operations/customers')
     await page.waitForURL(/\/operations\/customers(?:\?.*)?$/)
     const workspace = page.locator('.customer-workspace-view')
     await expect(workspace).toBeVisible({ timeout: 30000 })
@@ -981,8 +979,7 @@ test.describe('customer owner lifecycle', () => {
       .locator('.customer-pending-card')
       .filter({ hasText: cancelledManagementName })
     await expect(cancelledPendingCard).toContainText('دعوت', { timeout: 30000 })
-    await cancelledPendingCard.getByRole('button', { name: 'اقدام‌های دعوت', exact: true }).click()
-    await cancelledPendingCard.getByRole('menuitem', { name: 'لغو دعوت', exact: true }).click()
+    await cancelledPendingCard.getByRole('button', { name: 'لغو دعوت', exact: true }).click()
 
     const cancellationDialog = page.getByRole('dialog', {
       name: 'لغو رابطه در انتظار و دعوت مشتری',

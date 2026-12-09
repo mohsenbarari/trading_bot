@@ -263,7 +263,11 @@ export async function authGuard(
       return next(unavailableSystemRecoveryLocation())
     }
   }
-  if (meta.requiresAdmin) {
+  const requiresAdmin =
+    to.name !== 'system-recovery' &&
+    to.name !== 'login' &&
+    Boolean(meta.requiresAdmin || to.redirectedFrom?.meta?.requiresAdmin)
+  if (requiresAdmin) {
     const adminAccess = await ensureAdminAccess()
     if (adminAccess === 'forbidden') {
       return next(forbiddenSystemRecoveryLocation())

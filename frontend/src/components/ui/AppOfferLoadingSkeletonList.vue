@@ -16,25 +16,55 @@ withDefaults(defineProps<{
 .offers-list {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
 }
 
 .skeleton-card {
-  height: 78px;
-  background: rgba(255, 255, 255, 0.5);
-  border-radius: var(--ds-radius-md);
-  border: 1px solid var(--ds-border-accent);
-  animation: pulse-skeleton 1.5s ease-in-out infinite;
+  position: relative;
+  height: 134px;
+  overflow: hidden;
+  background: var(--md-sys-color-surface-container-low);
+  border-radius: var(--md-sys-shape-corner-large);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  animation: pulse-skeleton 1.6s ease-in-out infinite;
+}
+
+.skeleton-card::before {
+  content: '';
+  position: absolute;
+  inset-block-start: 8px;
+  inset-inline: 9px auto;
+  width: 44px;
+  height: 12px;
+  border-radius: 999px;
+  background: var(--md-sys-color-surface-container-highest);
+}
+
+.skeleton-card::after {
+  content: '';
+  position: absolute;
+  inset-block-end: 12px;
+  inset-inline: 9px;
+  height: 44px;
+  border-radius: var(--md-sys-shape-corner-medium);
+  background: var(--md-sys-color-surface-container-highest);
 }
 
 @keyframes pulse-skeleton {
   0%,
   100% {
-    opacity: 0.6;
+    opacity: 0.72;
   }
 
   50% {
     opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .skeleton-card {
+    animation: none;
+    opacity: 0.85;
   }
 }
 </style>

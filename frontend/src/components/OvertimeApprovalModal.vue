@@ -90,11 +90,35 @@ const {
   </Teleport>
 </template>
 
-<style scoped>
+<style>
+/*
+ * `AppBottomSheet` teleports its backdrop, panel, body and footer outside this
+ * component's subtree, so hooks passed through its class props never receive
+ * this SFC's scope id. They must therefore live in an unscoped block to apply
+ * at all (z-index, 2-column action grid, M3 surface tones).
+ */
 .overtime-owner-layer {
-  z-index: 9997;
+  z-index: var(--md-sys-z-overtime, 140);
 }
 
+.overtime-owner-sheet {
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface);
+  box-shadow: var(--md-sys-elevation-level3);
+}
+
+.overtime-owner-body {
+  color: var(--md-sys-color-on-surface);
+}
+
+.overtime-owner-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.75rem;
+}
+</style>
+
+<style scoped>
 .overtime-owner-icon {
   width: 3.5rem;
   height: 3.5rem;
@@ -102,17 +126,17 @@ const {
   display: flex;
   align-items: center;
   justify-content: center;
-  border-radius: 9999px;
-  background: var(--ds-primary-50, #fffbeb);
-  color: var(--ds-primary-700, #b45309);
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
 }
 
 .overtime-offer-text {
   margin: 0;
   padding: 0.85rem;
-  border-radius: 12px;
-  background: var(--ds-bg-inset, #f8fafc);
-  color: var(--ds-text-secondary);
+  border-radius: var(--md-sys-shape-corner-medium, 12px);
+  background: var(--md-sys-color-surface-container);
+  color: var(--md-sys-color-on-surface);
   font-size: var(--ds-font-sm);
   line-height: 1.6;
   white-space: pre-wrap;
@@ -124,40 +148,34 @@ const {
   margin: 0.75rem 0 0;
   text-align: center;
   font-size: var(--ds-font-sm);
-  color: var(--ds-primary-700, #b45309);
+  color: var(--md-sys-color-primary);
   font-weight: 700;
 }
 
 .overtime-countdown {
   margin-top: 0.75rem;
   text-align: center;
-  font-family: ui-monospace, monospace;
+  font-family: var(--ds-font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: var(--ds-font-sm);
-  color: var(--ds-text-muted);
+  color: var(--md-sys-color-on-surface-variant);
 }
 
 .overtime-error {
   margin: 0.75rem 0 0;
   text-align: center;
   font-size: var(--ds-font-sm);
-  color: var(--ds-danger-700, #b91c1c);
-}
-
-.overtime-owner-actions {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 0.75rem;
+  color: var(--md-sys-color-error);
 }
 
 .overtime-requester-banner {
   position: fixed;
-  left: 0;
-  right: 0;
-  bottom: calc(4.5rem + env(safe-area-inset-bottom, 0px));
-  z-index: 9996;
+  inset-inline: 0;
+  bottom: calc(5.25rem + var(--ds-safe-area-bottom, 0px));
+  z-index: calc(var(--md-sys-z-overtime, 140) - 1);
   display: flex;
   justify-content: center;
-  padding: 0 16px;
+  padding-inline: 16px;
   pointer-events: none;
 }
 
@@ -170,9 +188,10 @@ const {
   justify-content: space-between;
   gap: 0.75rem;
   padding: 0.85rem 1rem;
-  border-radius: 12px;
-  background: var(--ds-text-primary, #111827);
-  color: var(--ds-bg-card, #ffffff);
+  border-radius: var(--md-sys-shape-corner-large, 16px);
+  background: var(--md-sys-color-inverse-surface);
+  color: var(--md-sys-color-inverse-on-surface);
+  box-shadow: var(--md-sys-elevation-level3);
 }
 
 .overtime-requester-card p {
@@ -184,8 +203,9 @@ const {
 .overtime-requester-countdown {
   display: inline-block;
   margin-inline-start: 0.4rem;
-  font-family: ui-monospace, monospace;
-  color: var(--ds-success-100, #d1fae5);
+  font-family: var(--ds-font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--md-sys-color-inverse-primary);
 }
 
 .fade-enter-active,

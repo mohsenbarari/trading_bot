@@ -60,7 +60,7 @@ const emit = defineEmits<{
 
 .profile-action-card {
   width: 100%;
-  min-height: var(--ds-native-row-min-height, 48px);
+  min-height: var(--ds-touch-target, 48px);
   border: 0;
   border-radius: 0;
   background: transparent;

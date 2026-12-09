@@ -244,13 +244,47 @@ describe('BottomNav.vue', () => {
     wrapper.unmount()
   })
 
-  it('hides Market for an inactive account while retaining its permitted daily destinations', async () => {
+  it('hides Market and Operations for an inactive non-admin account while retaining its permitted destinations', async () => {
     localStorage.setItem(
       'current_user_summary',
       JSON.stringify({
         id: 11,
         role: 'عادی',
         account_name: 'inactive11',
+        account_status: 'inactive',
+        is_accountant: false,
+        is_customer: false,
+      }),
+    )
+    apiFetchMock.mockRejectedValue(new Error('temporary network issue'))
+
+    const BottomNav = (await import('./BottomNav.vue')).default
+    const wrapper = mount(BottomNav, {
+      global: {
+        stubs: {
+          'router-link': {
+            template: '<a><slot /></a>',
+          },
+        },
+      },
+    })
+
+    await flushPromises()
+
+    expect(wrapper.text()).not.toContain('بازار')
+    expect(wrapper.text()).not.toContain('عملیات')
+    expect(wrapper.text()).toContain('خانه')
+    expect(wrapper.text()).toContain('حساب')
+    wrapper.unmount()
+  })
+
+  it('retains Operations for an inactive senior-admin account', async () => {
+    localStorage.setItem(
+      'current_user_summary',
+      JSON.stringify({
+        id: 15,
+        role: 'مدیر ارشد',
+        account_name: 'inactive-admin',
         account_status: 'inactive',
         is_accountant: false,
         is_customer: false,
@@ -320,6 +354,80 @@ describe('BottomNav.vue', () => {
     expect(wrapper.findAll('.nav-item.active').some((item) => item.text().includes('حساب'))).toBe(
       true,
     )
+
+    wrapper.unmount()
+  })
+
+  it('does not highlight the account tab for a public profile route', async () => {
+    localStorage.setItem(
+      'current_user_summary',
+      JSON.stringify({
+        id: 16,
+        role: 'عادی',
+        account_name: 'public-profile-user',
+        account_status: 'active',
+        is_accountant: false,
+        is_customer: false,
+      }),
+    )
+    apiFetchMock.mockRejectedValue(new Error('temporary network issue'))
+
+    const BottomNav = (await import('./BottomNav.vue')).default
+    const wrapper = mount(BottomNav, {
+      global: {
+        stubs: {
+          'router-link': {
+            template: '<a><slot /></a>',
+          },
+        },
+      },
+    })
+
+    await flushPromises()
+
+    routeState.name = 'public-profile'
+    await nextTick()
+
+    expect(
+      wrapper.findAll('.nav-item.active').some((item) => item.text().includes('حساب')),
+    ).toBe(false)
+
+    wrapper.unmount()
+  })
+
+  it('shows a capped app-notification indicator on the account destination', async () => {
+    localStorage.setItem(
+      'current_user_summary',
+      JSON.stringify({
+        id: 17,
+        role: 'عادی',
+        account_name: 'unread-user',
+        account_status: 'active',
+        is_accountant: false,
+        is_customer: false,
+      }),
+    )
+    apiFetchMock.mockRejectedValue(new Error('temporary network issue'))
+
+    const storeModule = await import('../stores/notifications')
+    const notificationStore = storeModule.useNotificationStore()
+    notificationStore.appUnreadCount = 120
+
+    const BottomNav = (await import('./BottomNav.vue')).default
+    const wrapper = mount(BottomNav, {
+      global: {
+        stubs: {
+          'router-link': {
+            template: '<a><slot /></a>',
+          },
+        },
+      },
+    })
+
+    await flushPromises()
+
+    expect(wrapper.get('.nav-app-unread-badge').text()).toBe('99+')
+    expect(wrapper.findAll('.nav-unread-badge')).toHaveLength(0)
 
     wrapper.unmount()
   })

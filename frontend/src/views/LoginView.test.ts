@@ -1891,4 +1891,103 @@ describe('LoginView.vue', () => {
     consoleSpies.forEach((spy) => spy.mockRestore())
     fetchMock.mockReset()
   })
+
+  it('restores the masked mobile when the OTP step survives a reload', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-07-12T06:00:00.000Z'))
+    sessionStorage.setItem(
+      'login_otp_attempt_v1',
+      JSON.stringify({
+        requestId: 'restored-masked-request',
+        method: 'sms',
+        expiresAt: '2026-07-12T06:02:00.000Z',
+        maskedMobile: '0912****789',
+      }),
+    )
+
+    const wrapper = mount(LoginView)
+    await flushPromises()
+
+    expect(wrapper.find('input[autocomplete="one-time-code"]').exists()).toBe(true)
+    expect(wrapper.get('.ui-v2-auth-login-meta bdi').text()).toBe('0912****789')
+    expect(wrapper.text()).not.toContain('تلاش فعال ورود')
+    expect(wrapper.text()).not.toContain('09123456789')
+
+    await findButtonByText(wrapper, 'ویرایش شماره').trigger('click')
+    await flushPromises()
+
+    expect(sessionStorage.getItem('login_otp_attempt_v1')).toBeNull()
+    expect(wrapper.find('input[type="tel"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('persists only the masked mobile with the active OTP attempt', async () => {
+    const fetchMock = vi.mocked(fetch)
+    fetchMock.mockResolvedValueOnce(
+      makeJsonResponse({
+        otp_request_id: 'persisted-masked-request',
+        method: 'sms',
+        expires_in: 120,
+      }) as any,
+    )
+
+    const wrapper = mount(LoginView)
+    await wrapper.get('input[type="tel"]').setValue('09123456789')
+    await requestOtpFromMobileStep(wrapper)
+
+    const persisted = JSON.parse(String(sessionStorage.getItem('login_otp_attempt_v1')))
+    expect(persisted).toMatchObject({
+      requestId: 'persisted-masked-request',
+      maskedMobile: '0912****789',
+    })
+    expect(sessionStorage.getItem('login_otp_attempt_v1')).not.toContain('09123456789')
+    wrapper.unmount()
+  })
+
+  it('normalizes Persian mobile digits before requesting an OTP', async () => {
+    const fetchMock = vi.mocked(fetch)
+    fetchMock.mockResolvedValueOnce(makeJsonResponse({ method: 'sms' }) as any)
+
+    const wrapper = mount(LoginView)
+    await wrapper.get('input[type="tel"]').setValue('۰۹۱۲۳۴۵۶۷۸۹')
+    await requestOtpFromMobileStep(wrapper)
+
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
+      mobile_number: '09123456789',
+    })
+    expect(wrapper.get('.ui-v2-auth-login-meta bdi').text()).toBe('0912****789')
+    wrapper.unmount()
+  })
+
+  it('verifies Persian and Arabic-Indic OTP digits exactly like ASCII digits', async () => {
+    const fetchMock = vi.mocked(fetch)
+    fetchMock
+      .mockResolvedValueOnce(makeJsonResponse({ method: 'sms' }) as any)
+      .mockResolvedValueOnce(makeJsonResponse({ detail: '' }, false, 401) as any)
+
+    const persianWrapper = mount(LoginView)
+    await persianWrapper.get('input[type="tel"]').setValue('09123456789')
+    await requestOtpFromMobileStep(persianWrapper)
+    await persianWrapper.get('input[autocomplete="one-time-code"]').setValue('۱۲۳۴۵')
+    await flushPromises()
+
+    const persianVerify = fetchMock.mock.calls.find(([url]) => url === '/api/auth/verify-otp')
+    expect(JSON.parse(String(persianVerify?.[1]?.body))).toMatchObject({ code: '12345' })
+    persianWrapper.unmount()
+
+    fetchMock.mockReset()
+    fetchMock
+      .mockResolvedValueOnce(makeJsonResponse({ method: 'sms' }) as any)
+      .mockResolvedValueOnce(makeJsonResponse({ detail: '' }, false, 401) as any)
+
+    const arabicWrapper = mount(LoginView)
+    await arabicWrapper.get('input[type="tel"]').setValue('09123456789')
+    await requestOtpFromMobileStep(arabicWrapper)
+    await arabicWrapper.get('input[autocomplete="one-time-code"]').setValue('١٢٣٤٥')
+    await flushPromises()
+
+    const arabicVerify = fetchMock.mock.calls.find(([url]) => url === '/api/auth/verify-otp')
+    expect(JSON.parse(String(arabicVerify?.[1]?.body))).toMatchObject({ code: '12345' })
+    arabicWrapper.unmount()
+  })
 })

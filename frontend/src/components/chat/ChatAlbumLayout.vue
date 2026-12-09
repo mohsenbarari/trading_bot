@@ -370,15 +370,17 @@ const layout = computed(() => buildLayout(props.items))
             <line x1="12" y1="15" x2="12" y2="3"></line>
           </svg>
         </button>
-        <div
+        <button
           v-if="shouldShowDownloadProgress(cell.item)"
+          type="button"
           class="album-download-progress-overlay"
+          aria-label="لغو دانلود"
           data-context-ignore
           data-swipe-ignore
           @click.stop="emit('cancel-download', cell.item.msg)"
         >
-          <div class="album-download-progress-shell">
-            <svg class="album-download-progress-ring" viewBox="0 0 36 36">
+          <span class="album-download-progress-shell">
+            <svg class="album-download-progress-ring" viewBox="0 0 36 36" aria-hidden="true">
               <circle class="ring-bg" cx="18" cy="18" r="16"></circle>
               <circle
                 class="ring-fg"
@@ -389,8 +391,8 @@ const layout = computed(() => buildLayout(props.items))
               ></circle>
             </svg>
             <span class="album-progress-cancel">✕</span>
-          </div>
-        </div>
+          </span>
+        </button>
         <div v-if="props.isDownloadSelectionMode" class="album-selection-indicator">
           <span class="album-selection-circle" :class="{ selected: isItemSelected(cell.item.msg.id) }">
             <svg v-if="isItemSelected(cell.item.msg.id)" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
@@ -436,7 +438,7 @@ const layout = computed(() => buildLayout(props.items))
   overflow: hidden;
   max-width: 100%;
   cursor: pointer;
-  background: var(--messenger-overlay-faint, rgba(0, 0, 0, 0.04));
+  background: var(--messenger-overlay-faint, color-mix(in srgb, var(--md-sys-color-scrim) 12%, transparent));
 }
 
 .album-row {
@@ -449,11 +451,11 @@ const layout = computed(() => buildLayout(props.items))
   position: relative;
   overflow: hidden;
   flex: none;
-  background: var(--messenger-overlay-muted, rgba(0, 0, 0, 0.06));
+  background: var(--messenger-overlay-muted, color-mix(in srgb, var(--md-sys-color-scrim) 18%, transparent));
 }
 
 .album-item[role='button']:focus-visible {
-  outline: 3px solid rgba(251, 191, 36, 0.92);
+  outline: 3px solid color-mix(in srgb, var(--md-sys-color-primary) 84%, transparent);
   outline-offset: -3px;
 }
 
@@ -465,17 +467,17 @@ const layout = computed(() => buildLayout(props.items))
   content: '';
   position: absolute;
   inset: 0;
-  background: rgba(5, 10, 18, 0.14);
+  background: color-mix(in srgb, var(--md-sys-color-scrim) 40%, transparent);
   z-index: 1;
   pointer-events: none;
 }
 
 .album-item.download-selected::before {
-  background: color-mix(in srgb, var(--messenger-chat-link, #f59e0b) 22%, transparent);
+  background: color-mix(in srgb, var(--messenger-chat-link, var(--md-sys-color-primary)) 22%, transparent);
 }
 
 .album-item.download-unselected::before {
-  background: var(--messenger-overlay-medium, rgba(0, 0, 0, 0.34));
+  background: var(--messenger-overlay-medium, var(--md-sys-color-scrim));
 }
 
 .album-item.highlight-message::after {
@@ -494,8 +496,8 @@ const layout = computed(() => buildLayout(props.items))
     background: transparent;
   }
   15% {
-    box-shadow: inset 0 0 0 3px color-mix(in srgb, var(--messenger-accent, #f59e0b) 92%, transparent), 0 0 0 2px color-mix(in srgb, var(--messenger-accent, #f59e0b) 35%, transparent);
-    background: rgba(255, 200, 0, 0.12);
+    box-shadow: inset 0 0 0 3px color-mix(in srgb, var(--messenger-accent, var(--md-sys-color-primary)) 92%, transparent), 0 0 0 2px color-mix(in srgb, var(--messenger-accent, var(--md-sys-color-primary)) 35%, transparent);
+    background: color-mix(in srgb, var(--md-sys-color-primary) 12%, transparent);
   }
   100% {
     box-shadow: none;
@@ -516,9 +518,7 @@ const layout = computed(() => buildLayout(props.items))
 }
 
 .album-media-fallback {
-  background:
-    linear-gradient(135deg, rgba(255, 255, 255, 0.12), rgba(0, 0, 0, 0.08)),
-    rgba(0, 0, 0, 0.08);
+  background: var(--md-sys-color-surface-container-high);
 }
 
 .album-download-btn {
@@ -528,24 +528,23 @@ const layout = computed(() => buildLayout(props.items))
   display: flex;
   align-items: center;
   justify-content: center;
-  background: color-mix(in srgb, var(--messenger-overlay-strong, rgba(0, 0, 0, 0.6)) 47%, transparent);
-  color: var(--messenger-overlay-text, #ffffff);
+  background: color-mix(in srgb, var(--messenger-overlay-strong, var(--md-sys-color-scrim)) 47%, transparent);
+  color: var(--messenger-overlay-text, rgb(255 255 255));
   cursor: pointer;
   z-index: 3;
   backdrop-filter: blur(4px);
 }
 
 .album-download-btn:hover {
-  background: var(--messenger-overlay-medium, rgba(0, 0, 0, 0.36));
+  background: var(--messenger-overlay-medium, var(--md-sys-color-scrim));
 }
 
 .album-download-btn svg,
 .album-video-center-indicator svg {
-  filter: drop-shadow(0 2px 8px rgba(0, 0, 0, 0.32));
+  filter: drop-shadow(0 2px 8px var(--md-sys-color-scrim));
 }
 
-.album-video-center-indicator,
-.album-download-progress-overlay {
+.album-video-center-indicator {
   position: absolute;
   inset: 0;
   display: flex;
@@ -561,7 +560,7 @@ const layout = computed(() => buildLayout(props.items))
   width: 54px;
   height: 54px;
   border-radius: 999px;
-  background: var(--messenger-overlay-medium, rgba(0, 0, 0, 0.34));
+  background: var(--messenger-overlay-medium, var(--md-sys-color-scrim));
   backdrop-filter: blur(6px);
 }
 
@@ -571,9 +570,27 @@ const layout = computed(() => buildLayout(props.items))
   transform: translateX(1px);
 }
 
+/* Interactive cancel target: the historic div was `pointer-events: none`, so
+   an in-flight album download could never be cancelled by tap or click. */
 .album-download-progress-overlay {
-  background: var(--messenger-overlay-soft, rgba(0, 0, 0, 0.24));
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 3;
+  pointer-events: auto;
+  cursor: pointer;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  background: var(--messenger-overlay-soft, color-mix(in srgb, var(--md-sys-color-scrim) 67%, transparent));
   backdrop-filter: blur(4px);
+}
+
+.album-download-progress-overlay:focus-visible {
+  outline: 3px solid color-mix(in srgb, var(--md-sys-color-primary) 84%, transparent);
+  outline-offset: -3px;
 }
 
 .album-download-progress-shell {
@@ -595,10 +612,10 @@ const layout = computed(() => buildLayout(props.items))
 .album-download-progress-text {
   position: relative;
   z-index: 1;
-  color: var(--messenger-overlay-text, #ffffff);
+  color: var(--messenger-overlay-text, rgb(255 255 255));
   font-size: 12px;
   font-weight: 700;
-  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.4);
+  text-shadow: 0 1px 4px var(--md-sys-color-scrim);
 }
 
 .album-selection-indicator {
@@ -616,15 +633,15 @@ const layout = computed(() => buildLayout(props.items))
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  border: 2px solid rgba(255, 255, 255, 0.92);
-  background: rgba(0, 0, 0, 0.24);
-  color: var(--messenger-overlay-text, #ffffff);
-  box-shadow: 0 8px 18px rgba(0, 0, 0, 0.18);
+  border: 2px solid var(--messenger-overlay-text, rgb(255 255 255));
+  background: var(--messenger-overlay-soft, color-mix(in srgb, var(--md-sys-color-scrim) 67%, transparent));
+  color: var(--messenger-overlay-text, rgb(255 255 255));
+  box-shadow: var(--md-sys-elevation-level1);
 }
 
 .album-selection-circle.selected {
-  background: var(--messenger-chat-link, #f59e0b);
-  border-color: var(--messenger-overlay-text, #ffffff);
+  background: var(--messenger-chat-link, var(--md-sys-color-primary));
+  border-color: var(--messenger-overlay-text, rgb(255 255 255));
 }
 
 .album-upload-overlay {
@@ -635,9 +652,9 @@ const layout = computed(() => buildLayout(props.items))
   align-items: center;
   justify-content: center;
   gap: 10px;
-  background: var(--messenger-overlay-medium, rgba(0, 0, 0, 0.34));
+  background: var(--messenger-overlay-medium, var(--md-sys-color-scrim));
   backdrop-filter: blur(6px);
-  color: var(--messenger-overlay-text, #ffffff);
+  color: var(--messenger-overlay-text, rgb(255 255 255));
   cursor: pointer;
 }
 
@@ -645,7 +662,7 @@ const layout = computed(() => buildLayout(props.items))
   max-width: calc(100% - 18px);
   padding: 4px 10px;
   border-radius: 999px;
-  background: var(--messenger-overlay-control, rgba(0, 0, 0, 0.38));
+  background: var(--messenger-overlay-control, var(--md-sys-color-scrim));
   font-size: 11px;
   line-height: 1.3;
   text-align: center;
@@ -676,13 +693,13 @@ const layout = computed(() => buildLayout(props.items))
 
 .ring-bg {
   fill: none;
-  stroke: color-mix(in srgb, var(--messenger-overlay-text, #ffffff) 28%, transparent);
+  stroke: color-mix(in srgb, var(--messenger-overlay-text, rgb(255 255 255)) 28%, transparent);
   stroke-width: 3;
 }
 
 .ring-fg {
   fill: none;
-  stroke: var(--messenger-overlay-text, #ffffff);
+  stroke: var(--messenger-overlay-text, rgb(255 255 255));
   stroke-width: 3;
   transform: rotate(-90deg);
   transform-origin: center;

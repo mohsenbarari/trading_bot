@@ -15,6 +15,8 @@ defineProps<{
   activityTextByConversation: Record<number, string>
   apiBaseUrl: string
   canStartNewConversation: boolean
+  /** Desktop >=1024px 2-pane split keeps the sidebar list visible next to the active room. */
+  desktopSplit?: boolean
 }>()
 
 defineEmits<{
@@ -27,7 +29,7 @@ defineEmits<{
 
 <template>
   <ChatSearchGlobalList
-    v-if="isSearchActive && !selectedUserId"
+    v-if="isSearchActive && (desktopSplit || !selectedUserId)"
     :searchResults="searchResults"
     :searchQuery="searchQuery"
     :conversations="conversations"
@@ -36,7 +38,7 @@ defineEmits<{
   />
 
   <ChatConversationList
-    v-else-if="!selectedUserId && !isSearchActive"
+    v-else-if="desktopSplit || !selectedUserId"
     :conversations="conversations"
     :selectedUserId="selectedUserId"
     :typingUsers="typingUsers"

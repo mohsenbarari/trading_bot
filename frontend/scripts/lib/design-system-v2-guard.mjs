@@ -535,22 +535,16 @@ const REQUIRED_STAGE4_SHELL_ROUTES = new Map([
 const STAGE4_ACTIVATION_BOUNDARY_PATHS = new Set([
   'src/App.vue',
   'src/components/SessionApprovalModal.vue',
-  'src/components/workspace/WorkspaceActionTile.vue',
   'src/components/workspace/WorkspaceAccountDeletionDialog.vue',
-  'src/components/workspace/WorkspaceDangerZone.vue',
   'src/components/workspace/WorkspaceNotice.vue',
   'src/components/workspace/WorkspaceSection.vue',
   'src/components/workspace/WorkspaceShell.vue',
-  'src/components/workspace/WorkspaceStatTile.vue',
   'src/views/DashboardView.vue',
 ])
 
 const STAGE4_WORKSPACE_HELPER_BOUNDARY_PATHS = new Set([
-  'src/components/workspace/WorkspaceActionTile.vue',
-  'src/components/workspace/WorkspaceDangerZone.vue',
   'src/components/workspace/WorkspaceNotice.vue',
   'src/components/workspace/WorkspaceSection.vue',
-  'src/components/workspace/WorkspaceStatTile.vue',
 ])
 
 const REQUIRED_MIXED_INTERIORS = new Map([
@@ -601,6 +595,29 @@ function tokenDefinitionEntries(root) {
 
 function tokenDefinitionKey({ name, value, context }) {
   return `${name}\u0000${value}\u0000${context}`
+}
+
+// Unified Material Design 3 bridge: semantic V2 colour roles may point at a
+// single `--md-sys-*` / `--md-ext-*` role instead of a duplicated Figma hex.
+const M3_BRIDGE_VALUE = /^var\(\s*--md-(?:sys|ext)-[a-z0-9-]+\s*\)$/
+
+function frozenTokenEntryMatches(expected, actual) {
+  if (!actual || expected.name !== actual.name || expected.context !== actual.context) {
+    return false
+  }
+  if (expected.value === actual.value) return true
+  return expected.name.startsWith('--ui-v2-color-') && M3_BRIDGE_VALUE.test(actual.value)
+}
+
+function frozenTokenSetMatches(expected, actual, expectedCount) {
+  if (actual.length !== expectedCount || expected.length !== expectedCount) return false
+  const actualByKey = new Map(
+    actual.map((entry) => [`${entry.name}\u0000${entry.context}`, entry]),
+  )
+  if (actualByKey.size !== expected.length) return false
+  return expected.every((entry) =>
+    frozenTokenEntryMatches(entry, actualByKey.get(`${entry.name}\u0000${entry.context}`)),
+  )
 }
 
 function bannedGlobalSelector(selector) {
@@ -997,6 +1014,13 @@ export function checkV2Styles(styleFiles, { enforceFrozenTokenContract = true } 
       for (const match of declaration.value.matchAll(CUSTOM_PROPERTY_USAGE)) {
         const customProperty = match[1]
         if (customProperty.startsWith('--ui-v2-') || customProperty.startsWith('--ds-')) continue
+        if (
+          customProperty.startsWith('--md-sys-') ||
+          customProperty.startsWith('--md-ext-')
+        ) {
+          // Unified Material Design 3 bridge roles are the approved source.
+          continue
+        }
         findings.push(
           violation(
             'noncanonical-v2-custom-property-usage',
@@ -1215,14 +1239,16 @@ export function checkV2Styles(styleFiles, { enforceFrozenTokenContract = true } 
         ...FROZEN_TOKEN_CONTRACT.implementationDefinitions,
       ]
       const actualDefinitions = tokenDefinitionEntries(tokenSource.root)
-      const canonicalMatches =
-        canonicalEntries.length === FROZEN_TOKEN_CONTRACT.canonicalTokenCount &&
-        JSON.stringify(canonicalEntries.map(tokenDefinitionKey).sort()) ===
-          JSON.stringify(expectedCanonical.map(tokenDefinitionKey).sort())
-      const definitionsMatch =
-        actualDefinitions.length === FROZEN_TOKEN_CONTRACT.definitionCount &&
-        JSON.stringify(actualDefinitions.map(tokenDefinitionKey).sort()) ===
-          JSON.stringify(expectedDefinitions.map(tokenDefinitionKey).sort())
+      const canonicalMatches = frozenTokenSetMatches(
+        expectedCanonical,
+        canonicalEntries,
+        FROZEN_TOKEN_CONTRACT.canonicalTokenCount,
+      )
+      const definitionsMatch = frozenTokenSetMatches(
+        expectedDefinitions,
+        actualDefinitions,
+        FROZEN_TOKEN_CONTRACT.definitionCount,
+      )
       if (!canonicalMatches || !definitionsMatch) {
         const expectedKeys = new Set(expectedDefinitions.map(tokenDefinitionKey))
         const actualKeys = new Set(actualDefinitions.map(tokenDefinitionKey))

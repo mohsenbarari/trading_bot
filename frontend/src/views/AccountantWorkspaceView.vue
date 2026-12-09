@@ -1,34 +1,38 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { BriefcaseBusiness, Clock, ShieldAlert, UserPlus } from 'lucide-vue-next'
+import { BriefcaseBusiness, ShieldAlert, UserPlus } from 'lucide-vue-next'
 import {
+  RelationPendingCard,
+  RelationSessionsTab,
   WorkspaceAccountDeletionDialog,
   WorkspaceDetailHeader,
   WorkspaceFormActions,
   WorkspaceNotice,
   WorkspaceSection,
-  WorkspaceShell,
 } from '../components/workspace'
 import {
-  AppActionOverflow,
+  AppBackButton,
   AppBottomSheet,
   AppButton,
   AppConfirmDialog,
   AppDangerZone,
   AppEmptyState,
   AppErrorState,
+  AppFab,
   AppFilterChips,
   AppFormField,
   AppInput,
   AppInsetGroup,
   AppListItem,
   AppLoadingState,
+  AppPage,
   AppResponsiveDialog,
   AppSearchField,
   AppStatusBadge,
   AppTabs,
   AppTextarea,
+  AppTopBar,
 } from '../components/ui'
 import {
   createOwnerAccountantRelation,
@@ -43,6 +47,12 @@ import {
   type AccountantRelation,
   type AccountantSessionSummary,
 } from '../composables/useOwnerAccountants'
+import { useSafeBack } from '../composables/useSafeBack'
+import {
+  readRouteScrollTop,
+  useWorkspaceRouteSync,
+  writeRouteScrollTop,
+} from '../composables/useWorkspaceRouteSync'
 import { invitationRelationLink, invitationSmsStatusMessage } from '../utils/invitationContract'
 
 const route = useRoute()
@@ -77,11 +87,7 @@ const confirmRelation = ref<AccountantRelation | null>(null)
 const confirmSession = ref<AccountantSessionSummary | null>(null)
 const isConfirmBusy = ref(false)
 const confirmError = ref('')
-const searchQuery = ref(normalizeSearchQuery(routeQueryValue('q')))
-const relationFilter = ref(relationFilterOptionsValue(routeQueryValue('filter')))
-const listScrollTop = ref(
-  parseListScroll(routeQueryValue('scroll') ?? routeQueryValue('listScroll')),
-)
+const relationListRef = ref<HTMLElement | null>(null)
 const detailSessions = ref<AccountantSessionSummary[]>([])
 const detailSessionsLoading = ref(false)
 const detailSessionsError = ref('')
@@ -98,8 +104,6 @@ let dutyRequestGeneration = 0
 let dutyDraftRevision = 0
 let confirmRequestGeneration = 0
 let confirmRouteGeneration = 0
-let isApplyingRouteContext = false
-let routeScrollTarget: HTMLElement | Window | null = null
 let isDeleteNavigationPending = false
 
 const relationFilterOptions = [
@@ -108,25 +112,6 @@ const relationFilterOptions = [
   { key: 'pending', label: 'دعوت‌ها' },
   { key: 'inactive', label: 'غیرفعال' },
 ]
-
-function routeQueryValue(key: string) {
-  const value = route.query[key]
-  return Array.isArray(value) ? (value[0] ?? null) : (value ?? null)
-}
-
-function normalizeSearchQuery(value: unknown) {
-  return typeof value === 'string' ? value.trim() : ''
-}
-
-function relationFilterOptionsValue(value: unknown) {
-  const normalized = typeof value === 'string' ? value : ''
-  return ['all', 'active', 'pending', 'inactive'].includes(normalized) ? normalized : 'all'
-}
-
-function parseListScroll(value: unknown) {
-  const normalized = Number(value)
-  return Number.isFinite(normalized) && normalized > 0 ? Math.floor(normalized) : 0
-}
 
 const detailTabOptions = [
   { key: 'profile', label: 'مشخصات' },
@@ -147,12 +132,6 @@ const relationIdNumber = computed(() => {
 })
 
 const hasDetailRoute = computed(() => relationId.value != null && relationId.value !== '')
-
-const legacyRouteValues = computed(() =>
-  [routeQueryValue('panel'), routeQueryValue('section')].filter(
-    (value): value is string => typeof value === 'string' && Boolean(value),
-  ),
-)
 
 const activeRelation = computed(() => {
   const id = relationIdNumber.value
@@ -182,18 +161,63 @@ const availableDetailTabOptions = computed(() => {
   return detailTabOptions.filter((option) => option.key === 'profile')
 })
 
+const routeSync = useWorkspaceRouteSync({
+  route,
+  router,
+  filterOptions: relationFilterOptions.map((option) => option.key),
+  tabOptions: detailTabOptions.map((option) => option.key),
+  hasDetail: () => hasDetailRoute.value,
+  canonicalTab: (value) => canonicalRouteTab(value),
+  isNavigationLocked: () => isDeleteNavigationPending,
+  resolveLocation: (query) => ({
+    name: hasDetailRoute.value ? 'operations-accountants-detail' : 'operations-accountants',
+    params: hasDetailRoute.value ? { relationId: String(relationId.value) } : {},
+    query,
+  }),
+  shouldCaptureScroll: () => !hasDetailRoute.value,
+  readScrollTop: () =>
+    hasDetailRoute.value && !isMobile.value
+      ? (relationListRef.value?.scrollTop ?? 0)
+      : readRouteScrollTop(),
+  writeScrollTop: (value) => {
+    if (hasDetailRoute.value && !isMobile.value) {
+      if (relationListRef.value) relationListRef.value.scrollTop = value
+      return
+    }
+    if (!hasDetailRoute.value) writeRouteScrollTop(value)
+  },
+  onLegacyValues: ({ panel }) => {
+    if (panel === 'create') openCreatePanel()
+  },
+})
+
+const {
+  searchQuery,
+  relationFilter,
+  savedScroll: listScrollTop,
+  buildCanonicalQuery,
+  syncCanonicalQuery,
+  syncFromRoute,
+  captureScroll,
+  restoreScroll: restorePageScroll,
+  scheduleCanonicalSync,
+  clearFilters: clearWorkspaceFilters,
+} = routeSync
+
+const { goBack } = useSafeBack({ name: 'operations' })
+
 function getLiveAccountantUserId(relation: AccountantRelation | null | undefined) {
   const id = Number(relation?.accountant_user_id)
   return Number.isInteger(id) && id > 0 ? id : null
 }
 
 function requestedDetailTabFromRoute() {
-  const canonicalTab = routeQueryValue('tab')
-  if (detailTabOptions.some((option) => option.key === canonicalTab)) return canonicalTab
-  const legacyTab = legacyRouteValues.value.find((value) =>
-    detailTabOptions.some((option) => option.key === value),
-  )
-  return legacyTab || canonicalTab
+  return routeSync.requestedTabFromRoute()
+}
+
+function canonicalRouteTab(value: string) {
+  if (!detailTabOptions.some((option) => option.key === value)) return ''
+  return normalizedDetailTab(value)
 }
 
 function normalizedDetailTab(value: unknown) {
@@ -343,91 +367,25 @@ async function loadRelations(force = false) {
 }
 
 function goToOperations() {
-  router.push({ name: 'operations' })
-}
-
-function buildCanonicalQuery(options: { tab?: string; includeTab?: boolean } = {}) {
-  const query: Record<string, string> = {}
-  const normalizedSearch = searchQuery.value.trim()
-  if (normalizedSearch) query.q = normalizedSearch
-  if (relationFilter.value !== 'all') query.filter = relationFilter.value
-  if (listScrollTop.value > 0) query.scroll = String(listScrollTop.value)
-  const shouldIncludeTab = options.includeTab ?? hasDetailRoute.value
-  const tab = options.tab ?? detailTab.value
-  if (shouldIncludeTab && tab !== 'profile') query.tab = tab
-  return query
-}
-
-function currentQueryIsCanonical(query: Record<string, string>) {
-  const currentEntries = Object.entries(route.query)
-  const expectedEntries = Object.entries(query)
-  if (currentEntries.length !== expectedEntries.length) return false
-  if (currentEntries.some(([, value]) => Array.isArray(value))) return false
-  return expectedEntries.every(([key, value]) => routeQueryValue(key) === value)
-}
-
-function replaceCanonicalRouteQuery() {
-  if (isDeleteNavigationPending) return
-  const query = buildCanonicalQuery()
-  if (currentQueryIsCanonical(query)) return
-  const name = hasDetailRoute.value ? 'operations-accountants-detail' : 'operations-accountants'
-  void router.replace({
-    name,
-    params: hasDetailRoute.value ? { relationId: String(relationId.value) } : {},
-    query,
-  })
-}
-
-function syncRouteContextFromQuery() {
-  const nextSearch = normalizeSearchQuery(routeQueryValue('q'))
-  const canonicalFilter = routeQueryValue('filter')
-  const hasValidCanonicalFilter =
-    typeof canonicalFilter === 'string' &&
-    ['all', 'active', 'pending', 'inactive'].includes(canonicalFilter)
-  const nextFilter =
-    !hasValidCanonicalFilter && legacyRouteValues.value.includes('pending')
-      ? 'pending'
-      : relationFilterOptionsValue(canonicalFilter)
-  const nextScroll = parseListScroll(routeQueryValue('scroll') ?? routeQueryValue('listScroll'))
-  isApplyingRouteContext = true
-  searchQuery.value = nextSearch
-  relationFilter.value = nextFilter
-  listScrollTop.value = nextScroll
-  if (legacyRouteValues.value.includes('create')) openCreatePanel()
-  void nextTick(() => {
-    isApplyingRouteContext = false
-  })
-  void restorePageScroll()
-  replaceCanonicalRouteQuery()
-}
-
-function capturePageScroll() {
-  if (typeof window === 'undefined') return
-  if (hasDetailRoute.value) return
-  const scrollTop =
-    routeScrollTarget instanceof HTMLElement
-      ? routeScrollTarget.scrollTop
-      : window.scrollY || document.documentElement.scrollTop || document.body.scrollTop || 0
-  listScrollTop.value = Math.max(0, Math.floor(scrollTop))
-}
-
-async function restorePageScroll() {
-  if (hasDetailRoute.value && isMobile.value) return
-  await nextTick()
-  if (routeScrollTarget instanceof HTMLElement) {
-    routeScrollTarget.scrollTop = listScrollTop.value
+  if (typeof window !== 'undefined' && window.history?.state?.back) {
+    goBack()
     return
   }
-  if (typeof window !== 'undefined') window.scrollTo(0, listScrollTop.value)
+  void router.push({ name: 'operations' })
 }
 
-function resolveRouteScrollTarget() {
-  if (typeof document === 'undefined') return null
-  return document.querySelector<HTMLElement>('.app-route-scroll') || window
+function applyRouteContext() {
+  void syncFromRoute()
+  void restorePageScroll()
+}
+
+function handleListScroll() {
+  captureScroll()
+  scheduleCanonicalSync()
 }
 
 function openRelation(relationId: number) {
-  capturePageScroll()
+  captureScroll()
   router.push({
     name: 'operations-accountants-detail',
     params: { relationId: String(relationId) },
@@ -440,16 +398,13 @@ async function backToList() {
     name: 'operations-accountants',
     query: buildCanonicalQuery({ includeTab: false }),
   })
-  if (routeScrollTarget instanceof HTMLElement) {
-    routeScrollTarget.scrollTop = listScrollTop.value
-  } else if (typeof window !== 'undefined') {
-    window.scrollTo(0, listScrollTop.value)
-  }
+  await nextTick()
+  writeRouteScrollTop(listScrollTop.value)
 }
 
 function handleBack() {
   if (relationId.value) {
-    backToList()
+    void backToList()
     return
   }
   goToOperations()
@@ -997,28 +952,6 @@ function invitationDeadlineText(relation: AccountantRelation) {
     : 'مهلت استفاده برای این دعوت ثبت نشده است.'
 }
 
-function pendingInviteOverflowActions(relation: AccountantRelation) {
-  const actions: { id: string; label: string; tone?: 'neutral' | 'danger' }[] = []
-  if (invitationRelationLink(relation, 'web')) {
-    actions.push({
-      id: 'copy',
-      label: copiedRelationId.value === relation.id ? 'کپی شد' : 'کپی لینک وب',
-    })
-  }
-  actions.push({ id: 'cancel', label: 'لغو دعوت', tone: 'danger' })
-  return actions
-}
-
-function handlePendingInviteOverflow(relation: AccountantRelation, id: string) {
-  if (id === 'copy') {
-    void copyRegistrationLink(relation)
-    return
-  }
-  if (id === 'cancel') {
-    openConfirmDialog('cancel-invitation', relation)
-  }
-}
-
 function sessionPlatformLabel(platform: string | null | undefined) {
   if (platform === 'web') return 'وب'
   if (platform === 'telegram') return 'ربات'
@@ -1026,15 +959,25 @@ function sessionPlatformLabel(platform: string | null | undefined) {
   return 'دستگاه حسابدار'
 }
 
+function describeAccountantSession(session: {
+  platform?: string | null
+  last_active_at?: string | null
+}) {
+  return `${sessionPlatformLabel(session.platform)} · آخرین فعالیت ${formatDate(session.last_active_at)}`
+}
+
+function handleTerminateSessionRequest(session: unknown) {
+  openConfirmDialog(
+    'terminate-session',
+    activeRelation.value,
+    session as AccountantSessionSummary,
+  )
+}
+
 function clearListContext() {
-  searchQuery.value = ''
-  relationFilter.value = 'all'
+  clearWorkspaceFilters()
   listScrollTop.value = 0
-  if (routeScrollTarget instanceof HTMLElement) {
-    routeScrollTarget.scrollTop = 0
-  } else if (typeof window !== 'undefined') {
-    window.scrollTo(0, 0)
-  }
+  writeRouteScrollTop(0)
 }
 
 watch(
@@ -1090,31 +1033,22 @@ watch(relationId, (nextRelationId, previousRelationId) => {
   if (nextRelationId !== previousRelationId) confirmRouteGeneration += 1
 })
 
+watch(() => route.query, applyRouteContext, { deep: true, immediate: true })
+
+watch([searchQuery, relationFilter], () => syncCanonicalQuery())
+
 watch(
-  [
-    relationId,
-    () => route.query.q,
-    () => route.query.filter,
-    () => route.query.scroll,
-    () => route.query.listScroll,
-    () => route.query.tab,
-    () => route.query.panel,
-    () => route.query.section,
-    hasLoadedRelations,
-    () => activeRelation.value?.status ?? null,
-    activeAccountantUserId,
-  ],
-  () => syncRouteContextFromQuery(),
-  { immediate: true },
+  [relationId, hasLoadedRelations, () => activeRelation.value?.status ?? null, activeAccountantUserId],
+  () => syncCanonicalQuery(),
 )
 
-watch([searchQuery, relationFilter, listScrollTop], () => {
-  if (!isApplyingRouteContext) replaceCanonicalRouteQuery()
-})
-
-watch(hasLoadedRelations, (loaded) => {
-  if (loaded) void restorePageScroll()
-})
+watch(
+  hasLoadedRelations,
+  (loaded) => {
+    if (loaded) void restorePageScroll()
+  },
+  { flush: 'post' },
+)
 
 watch(
   () => [
@@ -1152,8 +1086,6 @@ onMounted(() => {
   updateIsMobile()
   if (typeof window !== 'undefined') {
     window.addEventListener('resize', updateIsMobile)
-    routeScrollTarget = resolveRouteScrollTarget()
-    routeScrollTarget?.addEventListener('scroll', capturePageScroll, { passive: true })
   }
   void loadRelations()
   void restorePageScroll()
@@ -1169,600 +1101,519 @@ onBeforeUnmount(() => {
   isDeleteNavigationPending = false
   if (typeof window !== 'undefined') {
     window.removeEventListener('resize', updateIsMobile)
-    routeScrollTarget?.removeEventListener('scroll', capturePageScroll)
-    routeScrollTarget = null
   }
 })
 </script>
 
 <template>
-  <div class="ds-page accountant-workspace-view">
-    <WorkspaceShell
-      class="ui-v2-workspace-accountant-root"
-      title="حسابداران"
-      eyebrow="عملیات"
-      layout="split"
-      v2-scope
-      show-back
-      back-label="بازگشت"
-      @back="handleBack"
-    >
-      <template #actions>
-        <AppButton variant="ghost" class="accountant-workspace-create" @click="openCreatePanel">
-          <template #icon>
-            <UserPlus :size="16" />
-          </template>
-          افزودن حسابدار
-        </AppButton>
+  <AppPage wide class="accountant-workspace-view">
+    <AppTopBar class="accountant-workspace-topbar" title="حسابداران" subtitle="عملیات">
+      <template #leading>
+        <AppBackButton class="ds-workspace-back" label="بازگشت" @click="handleBack" />
       </template>
+      <template #actions>
+        <AppStatusBadge
+          v-if="hasLoadedRelations && accountantState.pendingInvitationRelations.value.length"
+          class="accountant-pending-summary"
+          tone="warning"
+        >
+          {{ accountantState.pendingInvitationRelations.value.length.toLocaleString('fa-IR') }}
+          دعوت نیازمند اقدام
+        </AppStatusBadge>
+      </template>
+    </AppTopBar>
 
-      <WorkspaceNotice
-        v-if="createNotice"
-        class="accountant-global-create-notice"
-        v2-scope
-        tone="success"
-        title="دعوت حسابدار ثبت شد"
-        :message="createNotice"
-      />
+    <WorkspaceNotice
+      v-if="createNotice"
+      class="accountant-global-create-notice"
+      v2-scope
+      tone="success"
+      title="دعوت حسابدار ثبت شد"
+      :message="createNotice"
+    />
 
-      <WorkspaceNotice
-        v-if="error && hasLoadedRelations"
-        class="accountant-global-refresh-error"
-        v2-scope
-        tone="danger"
-        role="alert"
-        title="به‌روزرسانی حسابداران انجام نشد"
-        :message="error"
+    <WorkspaceNotice
+      v-if="error && hasLoadedRelations"
+      class="accountant-global-refresh-error"
+      v2-scope
+      tone="danger"
+      role="alert"
+      title="به‌روزرسانی حسابداران انجام نشد"
+      :message="error"
+    >
+      <AppButton
+        class="accountant-list-retry"
+        size="sm"
+        variant="secondary"
+        :loading="isRefreshingRelations"
+        @click="loadRelations"
       >
-        <AppButton
-          class="accountant-list-retry"
-          size="sm"
-          variant="secondary"
-          :loading="isRefreshingRelations"
-          @click="loadRelations"
-        >
-          تلاش دوباره
-        </AppButton>
-      </WorkspaceNotice>
+        تلاش دوباره
+      </AppButton>
+    </WorkspaceNotice>
 
-      <div class="accountant-stage5-layout ui-v2-workspace-accountant-layout">
-        <WorkspaceSection
-          v-if="!isMobile || hasDetailRoute"
-          class="accountant-detail-section ui-v2-workspace-accountant-detail-section"
-          title="پرونده حسابدار"
-          v2-scope
+    <div
+      class="accountant-workspace-content workspace-master-detail ui-v2-workspace-accountant-layout"
+      :class="{ 'has-detail': hasDetailRoute }"
+    >
+      <WorkspaceSection
+        v-if="!isMobile || hasDetailRoute"
+        class="accountant-detail-section ui-v2-workspace-accountant-detail-section"
+        title="پرونده حسابدار"
+        v2-scope
+      >
+        <AppEmptyState
+          v-if="!hasDetailRoute"
+          title="حسابداری انتخاب نشده است"
+          message="برای دیدن پرونده و تنظیمات، یکی از حسابداران را از فهرست انتخاب کنید."
+          role="status"
+        />
+        <AppErrorState
+          v-else-if="!hasLoadedRelations && error"
+          title="دریافت پرونده حسابدار ممکن نشد"
+          :message="error"
         >
-          <AppEmptyState
-            v-if="!hasDetailRoute"
-            title="حسابداری انتخاب نشده است"
-            message="برای دیدن پرونده و تنظیمات، یکی از حسابداران را از فهرست انتخاب کنید."
-            role="status"
-          />
-          <AppErrorState
-            v-else-if="!hasLoadedRelations && error"
-            title="دریافت پرونده حسابدار ممکن نشد"
-            :message="error"
+          <template #actions>
+            <AppButton
+              class="accountant-detail-retry"
+              size="sm"
+              variant="secondary"
+              :loading="isLoading"
+              @click="loadRelations"
+            >
+              تلاش دوباره
+            </AppButton>
+            <AppButton size="sm" variant="secondary" @click="backToList">
+              بازگشت به فهرست
+            </AppButton>
+          </template>
+        </AppErrorState>
+        <AppLoadingState
+          v-else-if="!hasLoadedRelations && isLoading"
+          class="accountant-detail-loading"
+          label="در حال دریافت پرونده حسابدار"
+        />
+        <AppEmptyState
+          v-else-if="!activeRelation && hasLoadedRelations"
+          title="حسابدار پیدا نشد"
+          message="این رابطه دیگر در دسترس نیست. به فهرست برگردید و یک حسابدار معتبر انتخاب کنید."
+          tone="warning"
+          role="status"
+        >
+          <template #actions>
+            <AppButton size="sm" variant="secondary" @click="backToList"
+              >بازگشت به فهرست</AppButton
+            >
+          </template>
+        </AppEmptyState>
+        <div
+          v-else-if="activeRelation"
+          class="accountant-detail-shell ui-v2-workspace-accountant-detail-shell"
+        >
+          <WorkspaceDetailHeader
+            header-class="accountant-detail-header ui-v2-workspace-accountant-detail-header"
+            badges-class="accountant-detail-badges ui-v2-workspace-accountant-detail-badges"
+            :title="getRelationTitle(activeRelation)"
           >
-            <template #actions>
-              <AppButton
-                class="accountant-detail-retry"
-                size="sm"
-                variant="secondary"
-                :loading="isLoading"
-                @click="loadRelations"
-              >
-                تلاش دوباره
-              </AppButton>
-              <AppButton size="sm" variant="secondary" @click="backToList">
-                بازگشت به فهرست
-              </AppButton>
-            </template>
-          </AppErrorState>
-          <AppLoadingState
-            v-else-if="!hasLoadedRelations && isLoading"
-            class="accountant-detail-loading"
-            label="در حال دریافت پرونده حسابدار"
+            <AppStatusBadge :tone="getStatusTone(activeRelation.status)">
+              {{ getStatusLabel(activeRelation.status) }}
+            </AppStatusBadge>
+          </WorkspaceDetailHeader>
+
+          <WorkspaceNotice
+            v-if="isTerminalRelation"
+            v2-scope
+            tone="info"
+            title="این رابطه پایان یافته است"
+            message="اطلاعات برای مراجعه نمایش داده می‌شود و اقدام مدیریتی دیگری روی این رابطه ممکن نیست."
           />
-          <AppEmptyState
-            v-else-if="!activeRelation && hasLoadedRelations"
-            title="حسابدار پیدا نشد"
-            message="این رابطه دیگر در دسترس نیست. به فهرست برگردید و یک حسابدار معتبر انتخاب کنید."
+          <WorkspaceNotice
+            v-else-if="isPendingRelation"
+            v2-scope
             tone="warning"
-            role="status"
+            title="دعوت هنوز فعال نشده است"
+            message="تا پیش از ثبت‌نام فقط مشخصات دعوت و امکان لغو آن در دسترس است."
+          />
+          <WorkspaceNotice
+            v-else-if="isOrphanActiveRelation"
+            v2-scope
+            tone="warning"
+            title="حساب کاربری متصل در دسترس نیست"
+            message="این رابطه فعال ثبت شده اما به حساب کاربری زنده‌ای متصل نیست؛ نشست‌ها و حذف زنجیره‌ای حساب در دسترس نیستند."
+          />
+
+          <AppTabs
+            class="ui-v2-workspace-accountant-detail-tabs"
+            v-model="detailTab"
+            label="بخش‌های پرونده حسابدار"
+            :options="availableDetailTabOptions"
+            reveal-selection-on-keyboard
+          />
+
+          <AppInsetGroup
+            v-if="detailTab === 'profile'"
+            class="accountant-detail-grid ui-v2-workspace-accountant-detail-grid"
           >
-            <template #actions>
-              <AppButton size="sm" variant="secondary" @click="backToList"
-                >بازگشت به فهرست</AppButton
-              >
-            </template>
-          </AppEmptyState>
+            <AppListItem
+              title="نام نمایشی"
+              :meta="activeRelation.relation_display_name || 'ثبت نشده'"
+            />
+            <AppListItem
+              title="شماره موبایل"
+              :meta="activeRelation.mobile_number || 'ثبت نشده'"
+            />
+            <AppListItem
+              title="حساب کاربری"
+              :meta="
+                activeRelation.accountant_account_name ||
+                activeRelation.global_account_name ||
+                'در انتظار ثبت‌نام'
+              "
+            />
+            <AppListItem
+              title="نام کاربری جهانی"
+              :meta="`@${activeRelation.global_account_name || 'ثبت نشده'}`"
+            />
+            <AppListItem title="فعال‌سازی" :meta="formatDate(activeRelation.activated_at)" />
+            <AppListItem title="ایجاد رابطه" :meta="formatDate(activeRelation.created_at)" />
+          </AppInsetGroup>
+
           <div
-            v-else-if="activeRelation"
-            class="accountant-detail-shell ui-v2-workspace-accountant-detail-shell"
+            v-else-if="detailTab === 'duty' && isActiveRelation"
+            class="accountant-detail-list ui-v2-workspace-accountant-detail-list"
           >
-            <WorkspaceDetailHeader
-              header-class="accountant-detail-header ui-v2-workspace-accountant-detail-header"
-              badges-class="accountant-detail-badges ui-v2-workspace-accountant-detail-badges"
-              :title="getRelationTitle(activeRelation)"
-            >
-              <AppStatusBadge :tone="getStatusTone(activeRelation.status)">
-                {{ getStatusLabel(activeRelation.status) }}
-              </AppStatusBadge>
-            </WorkspaceDetailHeader>
-
-            <WorkspaceNotice
-              v-if="isTerminalRelation"
-              v2-scope
-              tone="info"
-              title="این رابطه پایان یافته است"
-              message="اطلاعات برای مراجعه نمایش داده می‌شود و اقدام مدیریتی دیگری روی این رابطه ممکن نیست."
-            />
-            <WorkspaceNotice
-              v-else-if="isPendingRelation"
-              v2-scope
-              tone="warning"
-              title="دعوت هنوز فعال نشده است"
-              message="تا پیش از ثبت‌نام فقط مشخصات دعوت و امکان لغو آن در دسترس است."
-            />
-            <WorkspaceNotice
-              v-else-if="isOrphanActiveRelation"
-              v2-scope
-              tone="warning"
-              title="حساب کاربری متصل در دسترس نیست"
-              message="این رابطه فعال ثبت شده اما به حساب کاربری زنده‌ای متصل نیست؛ نشست‌ها و حذف زنجیره‌ای حساب در دسترس نیستند."
-            />
-
-            <AppTabs
-              class="ui-v2-workspace-accountant-detail-tabs"
-              v-model="detailTab"
-              label="بخش‌های پرونده حسابدار"
-              :options="availableDetailTabOptions"
-              reveal-selection-on-keyboard
-            />
-
-            <AppInsetGroup
-              v-if="detailTab === 'profile'"
-              class="accountant-detail-grid ui-v2-workspace-accountant-detail-grid"
-            >
-              <AppListItem
-                title="نام نمایشی"
-                :meta="activeRelation.relation_display_name || 'ثبت نشده'"
-              />
-              <AppListItem
-                title="شماره موبایل"
-                :meta="activeRelation.mobile_number || 'ثبت نشده'"
-              />
-              <AppListItem
-                title="حساب کاربری"
-                :meta="
-                  activeRelation.accountant_account_name ||
-                  activeRelation.global_account_name ||
-                  'در انتظار ثبت‌نام'
-                "
-              />
-              <AppListItem
-                title="نام کاربری جهانی"
-                :meta="`@${activeRelation.global_account_name || 'ثبت نشده'}`"
-              />
-              <AppListItem title="فعال‌سازی" :meta="formatDate(activeRelation.activated_at)" />
-              <AppListItem title="ایجاد رابطه" :meta="formatDate(activeRelation.created_at)" />
-            </AppInsetGroup>
-
-            <div
-              v-else-if="detailTab === 'duty' && isActiveRelation"
-              class="accountant-detail-list ui-v2-workspace-accountant-detail-list"
-            >
-              <div class="accountant-edit-form-card ui-v2-workspace-accountant-edit-form-card">
-                <AppFormField label="شرح وظیفه">
-                  <template #default="{ id }">
-                    <AppTextarea
-                      :id="id"
-                      v-model="accountantState.editForm.duty_description"
-                      rows="4"
-                      :disabled="isSavingDuty"
-                      :placeholder="
-                        activeRelation.duty_description ||
-                        'مثلاً پیگیری پیشنهادها و ثبت معاملات روزانه'
-                      "
-                    />
-                  </template>
-                </AppFormField>
-
-                <WorkspaceNotice
-                  v-if="dutyError"
-                  v2-scope
-                  tone="danger"
-                  title="ذخیره شرح وظیفه ناموفق بود"
-                  :message="dutyError"
-                />
-                <WorkspaceNotice
-                  v-else-if="dutyNotice"
-                  v2-scope
-                  tone="success"
-                  title="وضعیت شرح وظیفه"
-                  :message="dutyNotice"
-                />
-
-                <WorkspaceFormActions action-class="accountant-inline-actions ui-v2-workspace-accountant-inline-actions">
-                  <AppButton
-                    variant="secondary"
+            <div class="accountant-edit-form-card ui-v2-workspace-accountant-edit-form-card">
+              <AppFormField label="شرح وظیفه">
+                <template #default="{ id }">
+                  <AppTextarea
+                    :id="id"
+                    v-model="accountantState.editForm.duty_description"
+                    rows="4"
                     :disabled="isSavingDuty"
-                    @click="
-                      accountantState.editForm.duty_description =
-                        activeRelation.duty_description || ''
+                    :placeholder="
+                      activeRelation.duty_description ||
+                      'مثلاً پیگیری پیشنهادها و ثبت معاملات روزانه'
                     "
-                  >
-                    بازنشانی
-                  </AppButton>
-                  <AppButton
-                    variant="primary"
-                    :loading="isSavingDuty"
-                    :disabled="isSavingDuty"
-                    @click="saveDuty"
-                  >
-                    ذخیره تغییرات
-                  </AppButton>
-                </WorkspaceFormActions>
-              </div>
-            </div>
+                  />
+                </template>
+              </AppFormField>
 
-            <div
-              v-else-if="detailTab === 'sessions' && hasLiveAccount"
-              class="accountant-detail-list ui-v2-workspace-accountant-detail-list"
-            >
-              <div class="accountant-detail-toolbar ui-v2-workspace-accountant-detail-toolbar">
-                <strong>نشست‌های فعال حسابدار</strong>
-                <AppButton
-                  size="sm"
-                  variant="secondary"
-                  :loading="detailSessionsLoading"
-                  @click="loadDetailSessions(true)"
-                >
-                  نوسازی
-                </AppButton>
-              </div>
               <WorkspaceNotice
-                v-if="sessionActionNotice"
-                v2-scope
-                tone="success"
-                title="نشست پایان یافت"
-                :message="sessionActionNotice"
-              />
-              <WorkspaceNotice
-                v-if="detailSessionsError"
+                v-if="dutyError"
                 v2-scope
                 tone="danger"
-                role="alert"
-                title="خطا در دریافت نشست‌ها"
-                :message="detailSessionsError"
-              >
-                <AppButton
-                  size="sm"
-                  variant="secondary"
-                  :loading="detailSessionsLoading"
-                  @click="loadDetailSessions(true)"
-                  >تلاش دوباره</AppButton
-                >
-              </WorkspaceNotice>
-              <AppLoadingState
-                v-if="detailSessionsLoading && !detailSessions.length"
-                label="در حال دریافت نشست‌ها"
+                title="ذخیره شرح وظیفه ناموفق بود"
+                :message="dutyError"
               />
-              <AppEmptyState
-                v-else-if="!detailSessionsError && !detailSessions.length"
-                title="نشست فعالی وجود ندارد"
-                message="برای این حسابدار نشست فعالی ثبت نشده است."
-                role="status"
+              <WorkspaceNotice
+                v-else-if="dutyNotice"
+                v2-scope
+                tone="success"
+                title="وضعیت شرح وظیفه"
+                :message="dutyNotice"
               />
-              <AppInsetGroup v-if="detailSessions.length">
-                <AppListItem
-                  v-for="session in detailSessions"
-                  :key="session.id"
-                  :title="session.device_name || session.platform || 'دستگاه بدون نام'"
-                  :description="`${sessionPlatformLabel(session.platform)} · آخرین فعالیت ${formatDate(session.last_active_at)}`"
-                >
-                  <template #leading>
-                    <Clock :size="18" />
-                  </template>
-                  <template #trailing>
-                    <div
-                      class="accountant-session-actions ui-v2-workspace-accountant-session-actions"
-                    >
-                      <AppStatusBadge :tone="session.is_primary ? 'primary' : 'neutral'">
-                        {{ session.is_primary ? 'اصلی' : 'فرعی' }}
-                      </AppStatusBadge>
-                      <AppButton
-                        size="sm"
-                        variant="secondary"
-                        @click.stop="
-                          openConfirmDialog('terminate-session', activeRelation, session)
-                        "
-                      >
-                        پایان نشست
-                      </AppButton>
-                    </div>
-                  </template>
-                </AppListItem>
-              </AppInsetGroup>
-            </div>
 
-            <div
-              v-else-if="detailTab === 'danger' && (isActiveRelation || isPendingRelation)"
-              class="accountant-detail-list ui-v2-workspace-accountant-detail-list"
+              <WorkspaceFormActions action-class="accountant-inline-actions ui-v2-workspace-accountant-inline-actions">
+                <AppButton
+                  variant="secondary"
+                  :disabled="isSavingDuty"
+                  @click="
+                    accountantState.editForm.duty_description =
+                      activeRelation.duty_description || ''
+                  "
+                >
+                  بازنشانی
+                </AppButton>
+                <AppButton
+                  variant="primary"
+                  :loading="isSavingDuty"
+                  :disabled="isSavingDuty"
+                  @click="saveDuty"
+                >
+                  ذخیره تغییرات
+                </AppButton>
+              </WorkspaceFormActions>
+            </div>
+          </div>
+
+          <div
+            v-else-if="detailTab === 'sessions' && hasLiveAccount"
+            class="accountant-detail-list ui-v2-workspace-accountant-detail-list"
+          >
+            <RelationSessionsTab
+              :sessions="detailSessions"
+              :loading="detailSessionsLoading"
+              :error="detailSessionsError"
+              :notice="sessionActionNotice"
+              heading="نشست‌های فعال حسابدار"
+              empty-title="نشست فعالی وجود ندارد"
+              empty-message="برای این حسابدار نشست فعالی ثبت نشده است."
+              loading-label="در حال دریافت نشست‌ها"
+              :describe-session="describeAccountantSession"
+              @retry="loadDetailSessions(true)"
+              @terminate="handleTerminateSessionRequest"
+            />
+          </div>
+
+          <div
+            v-else-if="detailTab === 'danger' && (isActiveRelation || isPendingRelation)"
+            class="accountant-detail-list ui-v2-workspace-accountant-detail-list"
+          >
+            <AppDangerZone
+              :title="
+                isPendingRelation
+                  ? 'لغو رابطه و دعوت حسابدار'
+                  : isOrphanActiveRelation
+                    ? 'حذف رابطه حسابدار'
+                    : 'حذف حساب حسابدار'
+              "
             >
-              <AppDangerZone
-                :title="
-                  isPendingRelation
-                    ? 'لغو رابطه و دعوت حسابدار'
-                    : isOrphanActiveRelation
-                      ? 'حذف رابطه حسابدار'
-                      : 'حذف حساب حسابدار'
-                "
-              >
-                <div class="accountant-danger-card ui-v2-workspace-accountant-danger-card">
-                  <ShieldAlert :size="22" />
-                  <div>
-                    <strong>
-                      {{
-                        activeRelation.status === 'pending'
-                          ? 'لغو رابطه و دعوت حسابدار'
-                          : isOrphanActiveRelation
-                            ? `حذف رابطه ${getRelationTitle(activeRelation)}`
-                            : `حذف حساب ${getRelationTitle(activeRelation)}`
-                      }}
-                    </strong>
-                    <p v-if="isOrphanActiveRelation">فقط همین رابطه حذف می‌شود.</p>
-                  </div>
+              <div class="accountant-danger-card ui-v2-workspace-accountant-danger-card">
+                <ShieldAlert :size="22" />
+                <div>
+                  <strong>
+                    {{
+                      activeRelation.status === 'pending'
+                        ? 'لغو رابطه و دعوت حسابدار'
+                        : isOrphanActiveRelation
+                          ? `حذف رابطه ${getRelationTitle(activeRelation)}`
+                          : `حذف حساب ${getRelationTitle(activeRelation)}`
+                    }}
+                  </strong>
+                  <p v-if="isOrphanActiveRelation">فقط همین رابطه حذف می‌شود.</p>
                 </div>
-                <WorkspaceFormActions action-class="accountant-inline-actions ui-v2-workspace-accountant-inline-actions">
-                  <AppButton
-                    variant="danger"
-                    @click="
-                      openConfirmDialog(
-                        activeRelation.status === 'pending'
-                          ? 'cancel-invitation'
-                          : isOrphanActiveRelation
-                            ? 'delete-relation'
-                            : 'delete-account',
-                        activeRelation,
-                      )
+              </div>
+              <WorkspaceFormActions action-class="accountant-inline-actions ui-v2-workspace-accountant-inline-actions">
+                <AppButton
+                  variant="danger"
+                  @click="
+                    openConfirmDialog(
+                      activeRelation.status === 'pending'
+                        ? 'cancel-invitation'
+                        : isOrphanActiveRelation
+                          ? 'delete-relation'
+                          : 'delete-account',
+                      activeRelation,
+                    )
+                  "
+                >
+                  {{
+                    activeRelation.status === 'pending'
+                      ? 'لغو رابطه و دعوت'
+                      : isOrphanActiveRelation
+                        ? 'حذف رابطه'
+                        : 'حذف حساب'
+                  }}
+                </AppButton>
+              </WorkspaceFormActions>
+            </AppDangerZone>
+          </div>
+        </div>
+      </WorkspaceSection>
+
+      <WorkspaceSection
+        v-if="!isMobile || !hasDetailRoute"
+        class="accountant-list-section ui-v2-workspace-accountant-list-section"
+        title="لیست حسابداران"
+        v2-scope
+      >
+        <template #actions>
+          <div
+            v-if="hasLoadedRelations && accountantState.pendingInvitationRelations.value.length"
+            class="workspace-summary-badges ui-v2-workspace-accountant-summary-badges"
+          >
+            <AppStatusBadge tone="warning">
+              {{
+                accountantState.pendingInvitationRelations.value.length.toLocaleString('fa-IR')
+              }}
+              دعوت نیازمند اقدام
+            </AppStatusBadge>
+          </div>
+        </template>
+        <div class="accountant-list-controls ui-v2-workspace-accountant-list-controls">
+          <AppSearchField
+            v-model="searchQuery"
+            label="جستجوی حسابدار"
+            placeholder="نام، شماره موبایل، حساب یا شرح وظیفه را جستجو کنید."
+          />
+          <AppFilterChips
+            class="ui-v2-workspace-accountant-filter-chips"
+            v-model="relationFilter"
+            label="فیلتر حسابداران"
+            focus-selection-on-keyboard
+            :options="relationFilterOptions"
+          />
+        </div>
+
+        <WorkspaceNotice
+          v-if="listActionNotice"
+          v2-scope
+          tone="success"
+          title="اقدام حسابدار انجام شد"
+          :message="listActionNotice"
+        />
+
+        <AppErrorState
+          v-if="error && !hasLoadedRelations"
+          title="دریافت حسابداران ممکن نشد"
+          :message="error"
+        >
+          <template #actions>
+            <AppButton
+              class="accountant-list-retry"
+              size="sm"
+              variant="secondary"
+              :loading="isLoading"
+              @click="loadRelations"
+            >
+              تلاش دوباره
+            </AppButton>
+          </template>
+        </AppErrorState>
+        <AppLoadingState
+          v-if="isLoading && !hasLoadedRelations"
+          class="accountant-list-loading"
+          label="در حال دریافت فهرست حسابداران"
+        />
+        <AppEmptyState
+          v-if="hasLoadedRelations && !accountantState.orderedRelations.value.length"
+          title="هنوز حسابداری ثبت نشده است"
+          message="برای شروع، از دکمه افزودن حسابدار استفاده کنید."
+          role="status"
+        >
+          <template #actions>
+            <AppButton size="sm" variant="primary" @click="openCreatePanel"
+              >افزودن حسابدار</AppButton
+            >
+          </template>
+        </AppEmptyState>
+        <AppEmptyState
+          v-else-if="hasLoadedRelations && !filteredRelations.length"
+          title="نتیجه‌ای پیدا نشد"
+          message="فیلتر یا عبارت جستجو را پاک کنید تا فهرست کامل برگردد."
+          role="status"
+        >
+          <template #actions>
+            <AppButton size="sm" variant="secondary" @click="clearListContext"
+              >پاک‌کردن جستجو و فیلتر</AppButton
+            >
+          </template>
+        </AppEmptyState>
+        <div
+          v-if="hasLoadedRelations && filteredRelations.length"
+          ref="relationListRef"
+          class="workspace-relation-list accountant-scroll-restoration-region ui-v2-workspace-accountant-relation-list ui-v2-workspace-accountant-scroll-region"
+          @scroll.passive="handleListScroll"
+        >
+          <AppInsetGroup
+            v-if="visiblePendingRelations.length"
+            class="accountant-list-group ui-v2-workspace-accountant-list-group"
+            title="دعوت‌های در انتظار"
+          >
+            <RelationPendingCard
+              v-for="relation in visiblePendingRelations"
+              :key="relation.id"
+              card-class="accountant-pending-card"
+              :title="getRelationTitle(relation)"
+              :mobile-number="relation.mobile_number || ''"
+              :sms-status-message="invitationSmsStatusMessage(relation.sms_status) || ''"
+              :copied-surface="copiedRelationId === relation.id ? 'web' : null"
+              :has-registration-link="Boolean(invitationRelationLink(relation, 'web'))"
+              :has-web-link="Boolean(invitationRelationLink(relation, 'web'))"
+              :feedback="relationFeedback[relation.id] ?? null"
+              :feedback-title="
+                relationFeedback[relation.id]?.tone === 'danger' ? 'کپی انجام نشد' : 'انجام شد'
+              "
+              :deadline-label="invitationDeadlineText(relation)"
+              cancel-label="لغو دعوت"
+              @select-detail="openRelation(relation.id)"
+              @copy-web="copyRegistrationLink(relation)"
+              @cancel-invitation="openConfirmDialog('cancel-invitation', relation)"
+            />
+          </AppInsetGroup>
+
+          <AppInsetGroup
+            v-if="visibleManageableRelations.length"
+            class="accountant-list-group ui-v2-workspace-accountant-list-group"
+            title="روابط ثبت‌شده"
+          >
+            <AppListItem
+              v-for="relation in visibleManageableRelations"
+              :key="relation.id"
+              :title="getRelationTitle(relation)"
+              :description="getRelationDescription(relation)"
+              interactive
+              @select="openRelation(relation.id)"
+            >
+              <template #leading>
+                <BriefcaseBusiness :size="18" />
+              </template>
+              <template #trailing>
+                <div class="accountant-list-badges ui-v2-workspace-accountant-list-badges">
+                  <AppStatusBadge
+                    :tone="
+                      activeRelation?.id === relation.id
+                        ? 'primary'
+                        : getStatusTone(relation.status)
                     "
                   >
                     {{
-                      activeRelation.status === 'pending'
-                        ? 'لغو رابطه و دعوت'
-                        : isOrphanActiveRelation
-                          ? 'حذف رابطه'
-                          : 'حذف حساب'
+                      activeRelation?.id === relation.id
+                        ? 'انتخاب‌شده'
+                        : getStatusLabel(relation.status)
                     }}
-                  </AppButton>
-                </WorkspaceFormActions>
-              </AppDangerZone>
-            </div>
-          </div>
-        </WorkspaceSection>
-
-        <WorkspaceSection
-          v-if="!isMobile || !hasDetailRoute"
-          class="accountant-list-section ui-v2-workspace-accountant-list-section"
-          title="لیست حسابداران"
-          v2-scope
-        >
-          <template #actions>
-            <div
-              v-if="hasLoadedRelations && accountantState.pendingInvitationRelations.value.length"
-              class="workspace-summary-badges ui-v2-workspace-accountant-summary-badges"
-            >
-              <AppStatusBadge tone="warning">
-                {{
-                  accountantState.pendingInvitationRelations.value.length.toLocaleString('fa-IR')
-                }}
-                دعوت نیازمند اقدام
-              </AppStatusBadge>
-            </div>
-          </template>
-          <div class="accountant-list-controls ui-v2-workspace-accountant-list-controls">
-            <AppSearchField
-              v-model="searchQuery"
-              label="جستجوی حسابدار"
-              placeholder="نام، شماره موبایل، حساب یا شرح وظیفه را جستجو کنید."
-            />
-            <AppFilterChips
-              class="ui-v2-workspace-accountant-filter-chips"
-              v-model="relationFilter"
-              label="فیلتر حسابداران"
-              focus-selection-on-keyboard
-              :options="relationFilterOptions"
-            />
-          </div>
-
-          <WorkspaceNotice
-            v-if="listActionNotice"
-            v2-scope
-            tone="success"
-            title="اقدام حسابدار انجام شد"
-            :message="listActionNotice"
-          />
-
-          <AppErrorState
-            v-if="error && !hasLoadedRelations"
-            title="دریافت حسابداران ممکن نشد"
-            :message="error"
-          >
-            <template #actions>
-              <AppButton
-                class="accountant-list-retry"
-                size="sm"
-                variant="secondary"
-                :loading="isLoading"
-                @click="loadRelations"
-              >
-                تلاش دوباره
-              </AppButton>
-            </template>
-          </AppErrorState>
-          <AppLoadingState
-            v-if="isLoading && !hasLoadedRelations"
-            class="accountant-list-loading"
-            label="در حال دریافت فهرست حسابداران"
-          />
-          <AppEmptyState
-            v-if="hasLoadedRelations && !accountantState.orderedRelations.value.length"
-            title="هنوز حسابداری ثبت نشده است"
-            message="برای شروع، از دکمه افزودن حسابدار استفاده کنید."
-            role="status"
-          >
-            <template #actions>
-              <AppButton size="sm" variant="primary" @click="openCreatePanel"
-                >افزودن حسابدار</AppButton
-              >
-            </template>
-          </AppEmptyState>
-          <AppEmptyState
-            v-else-if="hasLoadedRelations && !filteredRelations.length"
-            title="نتیجه‌ای پیدا نشد"
-            message="فیلتر یا عبارت جستجو را پاک کنید تا فهرست کامل برگردد."
-            role="status"
-          >
-            <template #actions>
-              <AppButton size="sm" variant="secondary" @click="clearListContext"
-                >پاک‌کردن جستجو و فیلتر</AppButton
-              >
-            </template>
-          </AppEmptyState>
-          <div
-            v-if="hasLoadedRelations && filteredRelations.length"
-            class="workspace-relation-list accountant-scroll-restoration-region ui-v2-workspace-accountant-relation-list ui-v2-workspace-accountant-scroll-region"
-          >
-            <AppInsetGroup
-              v-if="visiblePendingRelations.length"
-              class="accountant-list-group ui-v2-workspace-accountant-list-group"
-              title="دعوت‌های در انتظار"
-            >
-              <div
-                v-for="relation in visiblePendingRelations"
-                :key="relation.id"
-                class="accountant-pending-card"
-              >
-                <div
-                  class="accountant-pending-card__header ui-v2-workspace-accountant-pending-card-header"
-                >
-                  <div>
-                    <strong>{{ getRelationTitle(relation) }}</strong>
-                    <p>{{ getRelationDescription(relation) }}</p>
-                  </div>
-                  <AppStatusBadge tone="warning">دعوت</AppStatusBadge>
+                  </AppStatusBadge>
                 </div>
-                <p class="accountant-pending-deadline ui-v2-workspace-accountant-pending-deadline">
-                  {{ invitationDeadlineText(relation) }}
-                </p>
-                <AppActionOverflow
-                  class="accountant-inline-actions ui-v2-workspace-accountant-inline-actions"
-                  :actions="pendingInviteOverflowActions(relation)"
-                  more-label="اقدام‌های دعوت"
-                  @select="(id) => handlePendingInviteOverflow(relation, id)"
-                >
-                  <AppButton size="sm" variant="primary" @click="openRelation(relation.id)">
-                    بررسی دعوت
-                  </AppButton>
-                </AppActionOverflow>
-                <p
-                  v-if="invitationSmsStatusMessage(relation.sms_status)"
-                  class="accountant-pending-sms-status ui-v2-workspace-accountant-pending-sms-status"
-                >
-                  {{ invitationSmsStatusMessage(relation.sms_status) }}
-                </p>
-                <WorkspaceNotice
-                  v-if="relationFeedback[relation.id]"
-                  v2-scope
-                  :tone="relationFeedback[relation.id]?.tone"
-                  :title="
-                    relationFeedback[relation.id]?.tone === 'success' ? 'انجام شد' : 'کپی انجام نشد'
-                  "
-                  :message="relationFeedback[relation.id]?.message"
-                />
-              </div>
-            </AppInsetGroup>
+              </template>
+            </AppListItem>
+          </AppInsetGroup>
+        </div>
+      </WorkspaceSection>
+    </div>
 
-            <AppInsetGroup
-              v-if="visibleManageableRelations.length"
-              class="accountant-list-group ui-v2-workspace-accountant-list-group"
-              title="روابط ثبت‌شده"
-            >
-              <AppListItem
-                v-for="relation in visibleManageableRelations"
-                :key="relation.id"
-                :title="getRelationTitle(relation)"
-                :description="getRelationDescription(relation)"
-                interactive
-                @select="openRelation(relation.id)"
-              >
-                <template #leading>
-                  <BriefcaseBusiness :size="18" />
-                </template>
-                <template #trailing>
-                  <div class="accountant-list-badges ui-v2-workspace-accountant-list-badges">
-                    <AppStatusBadge
-                      :tone="
-                        activeRelation?.id === relation.id
-                          ? 'primary'
-                          : getStatusTone(relation.status)
-                      "
-                    >
-                      {{
-                        activeRelation?.id === relation.id
-                          ? 'انتخاب‌شده'
-                          : getStatusLabel(relation.status)
-                      }}
-                    </AppStatusBadge>
-                  </div>
-                </template>
-              </AppListItem>
-            </AppInsetGroup>
-          </div>
-        </WorkspaceSection>
-      </div>
+    <AppConfirmDialog
+      :open="isConfirmDialogOpen && confirmAction !== 'delete-account'"
+      :title="confirmTitle"
+      :message="confirmMessage"
+      :confirm-label="
+        confirmAction === 'terminate-session'
+          ? 'پایان نشست'
+          : confirmAction === 'cancel-invitation'
+            ? 'لغو رابطه و دعوت'
+            : 'حذف رابطه'
+      "
+      :tone="confirmAction === 'terminate-session' ? 'warning' : 'danger'"
+      :busy="isConfirmBusy"
+      :error="confirmError"
+      :confirm-disabled="isConfirmBusy"
+      @cancel="closeConfirmDialog"
+      @confirm="handleConfirmAction"
+    />
 
-      <div id="accountant-workspace-overlay-host" class="ui-v2-workspace-overlay-host" />
+    <WorkspaceAccountDeletionDialog
+      :open="isConfirmDialogOpen && confirmAction === 'delete-account'"
+      :subject-name="confirmRelation ? getRelationTitle(confirmRelation) : ''"
+      :busy="isConfirmBusy"
+      :error="confirmError"
+      @cancel="closeConfirmDialog"
+      @confirm="handleConfirmAction"
+    />
 
-      <AppConfirmDialog
-        backdrop-class="ui-v2-workspace-confirm-backdrop"
-        :open="isConfirmDialogOpen && confirmAction !== 'delete-account'"
-        :title="confirmTitle"
-        :message="confirmMessage"
-        :confirm-label="
-          confirmAction === 'terminate-session'
-            ? 'پایان نشست'
-            : confirmAction === 'cancel-invitation'
-              ? 'لغو رابطه و دعوت'
-              : 'حذف رابطه'
-        "
-        :tone="confirmAction === 'terminate-session' ? 'warning' : 'danger'"
-        :busy="isConfirmBusy"
-        :error="confirmError"
-        :confirm-disabled="isConfirmBusy"
-        @cancel="closeConfirmDialog"
-        @confirm="handleConfirmAction"
-      />
-
-      <WorkspaceAccountDeletionDialog
-        :open="isConfirmDialogOpen && confirmAction === 'delete-account'"
-        :subject-name="confirmRelation ? getRelationTitle(confirmRelation) : ''"
-        :busy="isConfirmBusy"
-        :error="confirmError"
-        @cancel="closeConfirmDialog"
-        @confirm="handleConfirmAction"
-      />
-    </WorkspaceShell>
+    <AppFab
+      v-show="!hasDetailRoute || !isMobile"
+      class="accountant-workspace-create"
+      size="extended"
+      label="افزودن حسابدار"
+      extended-label="افزودن حسابدار"
+      @click="openCreatePanel"
+    >
+      <UserPlus :size="20" />
+    </AppFab>
 
     <component
       :is="isMobile ? AppBottomSheet : AppResponsiveDialog"
       :open="isCreatePanelOpen"
       title="افزودن حسابدار"
-      teleport-to="#accountant-workspace-overlay-host"
-      backdrop-class="ui-v2-workspace-overlay-backdrop"
-      panel-class="ui-v2-workspace-overlay-panel"
-      body-class="ui-v2-workspace-overlay-body"
       :show-close="!isCreateSubmitting"
       :close-on-backdrop="!isCreateSubmitting"
       :close-on-escape="!isCreateSubmitting"
@@ -1799,6 +1650,7 @@ onBeforeUnmount(() => {
             <AppInput
               :id="id"
               v-model="accountantState.createForm.mobile_number"
+              inputmode="tel"
               :disabled="isCreateSubmitting"
               placeholder="0912xxxxxxx"
             />
@@ -1852,26 +1704,171 @@ onBeforeUnmount(() => {
         </WorkspaceFormActions>
       </div>
     </component>
-  </div>
+  </AppPage>
 </template>
 
 <style scoped>
+.accountant-workspace-view {
+  min-block-size: 100%;
+  background: var(--md-sys-color-surface);
+  color: var(--md-sys-color-on-surface);
+}
+
+.accountant-workspace-content {
+  display: grid;
+  gap: 0.75rem;
+  min-inline-size: 0;
+  padding-inline: 1rem;
+  padding-block: 0.5rem 1rem;
+}
+
+.accountant-detail-section,
+.accountant-list-section {
+  min-inline-size: 0;
+}
+
+.accountant-detail-shell {
+  display: grid;
+  gap: 1rem;
+  min-inline-size: 0;
+  padding: 1rem;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-sys-color-surface-container-low);
+}
+
+.accountant-list-controls {
+  display: grid;
+  gap: 0.5rem;
+  min-inline-size: 0;
+}
+
+.workspace-relation-list {
+  display: grid;
+  gap: 0.5rem;
+  min-inline-size: 0;
+  padding-bottom: 5rem;
+}
+
+.accountant-list-group {
+  min-inline-size: 0;
+}
+
+.accountant-detail-grid,
+.accountant-detail-list {
+  display: grid;
+  gap: 0.5rem;
+  min-inline-size: 0;
+}
+
+.accountant-edit-form-card {
+  display: grid;
+  gap: 0.75rem;
+  padding: 0.9rem 1rem;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-sys-color-surface-container-low);
+}
+
 .accountant-danger-card {
   display: flex;
   align-items: flex-start;
-  gap: 12px;
-  min-height: var(--ds-touch-target, 48px);
-  color: var(--ds-text-primary);
+  gap: 0.75rem;
+  min-block-size: 48px;
+  color: var(--md-sys-color-on-surface);
 }
 
 .accountant-danger-card strong {
-  font-size: var(--ds-font-md);
+  font-size: var(--md-sys-typescale-title-small-size);
   font-weight: 700;
 }
 
 .accountant-danger-card p {
-  margin: 4px 0 0;
-  color: var(--ds-text-secondary);
-  font-size: var(--ds-font-sm);
+  margin: 0.25rem 0 0;
+  color: var(--md-sys-color-on-surface-variant);
+  font-size: var(--md-sys-typescale-body-small-size);
+}
+
+.accountant-pending-summary {
+  white-space: nowrap;
+}
+
+.accountant-workspace-create {
+  position: fixed;
+  inset-block-end: calc(var(--ds-bottom-nav-height, 80px) + env(safe-area-inset-bottom, 0px) + 1rem);
+  inset-inline-end: 1rem;
+  z-index: var(--md-sys-z-fab);
+}
+
+.accountant-create-panel {
+  display: grid;
+  gap: 0.75rem;
+  min-inline-size: 0;
+}
+
+.accountant-meta-label {
+  margin: 0;
+  font-size: var(--md-sys-typescale-body-small-size);
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.accountant-generated-account {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.75rem 0.9rem;
+  border-radius: var(--md-sys-shape-corner-medium);
+  background: var(--md-sys-color-surface-container-low);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  color: var(--md-sys-color-on-surface);
+}
+
+@media (min-width: 1024px) {
+  .accountant-workspace-create {
+    inset-block-end: 1.5rem;
+    inset-inline-end: 1.5rem;
+  }
+}
+
+@media (min-width: 900px) {
+  .accountant-workspace-content {
+    grid-template-columns: minmax(320px, 390px) minmax(0, 1fr);
+    align-items: start;
+    gap: 1rem;
+  }
+
+  .accountant-workspace-content:not(.has-detail) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .accountant-list-section {
+    order: 1;
+    position: sticky;
+    inset-block-start: 5rem;
+    max-block-size: calc(100dvh - 8rem);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .accountant-detail-section {
+    order: 2;
+  }
+
+  .accountant-workspace-content.has-detail .workspace-relation-list {
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .accountant-workspace-view,
+  .accountant-workspace-create,
+  .accountant-detail-shell,
+  .accountant-edit-form-card {
+    transition: none;
+  }
 }
 </style>

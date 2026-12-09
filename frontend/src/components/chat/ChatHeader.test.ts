@@ -54,7 +54,6 @@ describe('ChatHeader.vue', () => {
       global: {
         directives: {
           ripple: {},
-          'click-outside': {},
         },
       },
     })
@@ -111,7 +110,6 @@ describe('ChatHeader.vue', () => {
       global: {
         directives: {
           ripple: {},
-          'click-outside': {},
         },
       },
     })
@@ -173,7 +171,6 @@ describe('ChatHeader.vue', () => {
       global: {
         directives: {
           ripple: {},
-          'click-outside': {},
         },
       },
     })
@@ -212,7 +209,6 @@ describe('ChatHeader.vue', () => {
       global: {
         directives: {
           ripple: {},
-          'click-outside': {},
         },
       },
     })
@@ -265,7 +261,6 @@ describe('ChatHeader.vue', () => {
       global: {
         directives: {
           ripple: {},
-          'click-outside': {},
         },
       },
     })
@@ -310,7 +305,6 @@ describe('ChatHeader.vue', () => {
       global: {
         directives: {
           ripple: {},
-          'click-outside': {},
         },
       },
     })
@@ -353,7 +347,6 @@ describe('ChatHeader.vue', () => {
       global: {
         directives: {
           ripple: {},
-          'click-outside': {},
         },
       },
     })
@@ -396,7 +389,6 @@ describe('ChatHeader.vue', () => {
       global: {
         directives: {
           ripple: {},
-          'click-outside': {},
         },
       },
     })
@@ -440,7 +432,6 @@ describe('ChatHeader.vue', () => {
       global: {
         directives: {
           ripple: {},
-          'click-outside': {},
         },
       },
     })
@@ -496,7 +487,6 @@ describe('ChatHeader.vue', () => {
       global: {
         directives: {
           ripple: {},
-          'click-outside': {},
         },
       },
     })
@@ -537,7 +527,6 @@ describe('ChatHeader.vue', () => {
       global: {
         directives: {
           ripple: {},
-          'click-outside': {},
         },
       },
     })
@@ -573,7 +562,6 @@ describe('ChatHeader.vue', () => {
       global: {
         directives: {
           ripple: {},
-          'click-outside': {},
         },
       },
     })
@@ -615,7 +603,6 @@ describe('ChatHeader.vue', () => {
       global: {
         directives: {
           ripple: {},
-          'click-outside': {},
         },
       },
     })
@@ -648,7 +635,6 @@ describe('ChatHeader.vue', () => {
       global: {
         directives: {
           ripple: {},
-          'click-outside': {},
         },
       },
     })
@@ -682,7 +668,6 @@ describe('ChatHeader.vue', () => {
       global: {
         directives: {
           ripple: {},
-          'click-outside': {},
         },
       },
     })
@@ -720,7 +705,6 @@ describe('ChatHeader.vue', () => {
       global: {
         directives: {
           ripple: {},
-          'click-outside': {},
         },
       },
     })
@@ -778,7 +762,6 @@ describe('ChatHeader.vue', () => {
       global: {
         directives: {
           ripple: {},
-          'click-outside': {},
         },
       },
     })
@@ -825,7 +808,6 @@ describe('ChatHeader.vue', () => {
       global: {
         directives: {
           ripple: {},
-          'click-outside': {},
         },
       },
     })

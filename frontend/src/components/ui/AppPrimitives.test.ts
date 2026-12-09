@@ -60,7 +60,7 @@ const stage7EmptyStateConsumerSources = [
   'src/views/SettingsView.vue',
   'src/views/OperationsView.vue',
   'src/views/AccountantWorkspaceView.vue',
-  'src/components/PublicProfile.vue',
+  'src/components/profile/ProfileTradeHistoryPanel.vue',
   'src/components/CommodityManager.vue',
   'src/components/UserManager.vue',
   'src/components/CreateInvitationView.vue',
@@ -481,7 +481,11 @@ describe('ui primitives', () => {
     const portalBackdrop = document.body.querySelector<HTMLElement>('.ui-dialog-backdrop')
     expect(portalDialog).not.toBeNull()
     expect(portalBackdrop).not.toBeNull()
-    expect(portalBackdrop?.parentElement).toBe(document.body)
+    // Vue Test Utils stubs `<Transition>` with a `<transition-stub>` wrapper; the
+    // teleport host is still the document body.
+    const portalHost = portalBackdrop?.parentElement
+    const portalContainer = portalHost?.tagName === 'TRANSITION-STUB' ? portalHost.parentElement : portalHost
+    expect(portalContainer).toBe(document.body)
     expect(document.activeElement).toBe(portalDialog?.querySelector('button'))
     expect(document.body.classList.contains('ui-overlay-open')).toBe(true)
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))

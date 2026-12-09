@@ -8,13 +8,16 @@ import { getNotificationDisplayKind, type ToastNotification } from '../types/not
 import { isSecurityLayerActive } from '../utils/securityLayerState'
 import { validateIntendedRoute } from '../utils/authNavigation'
 import { assertSuccessfulNavigation } from '../utils/navigationResult'
+import { vRipple } from '../directives/ripple'
 import AppToast from './ui/AppToast.vue'
 
 const props = withDefaults(defineProps<{ v2Scope?: boolean }>(), { v2Scope: false })
 
 const store = useNotificationStore()
 const router = useRouter()
-const toastLayerBlocked = computed(() => props.v2Scope && isSecurityLayerActive.value)
+// The M3 snackbar layer is always blocked behind a forced-choice security
+// surface, scoped shell or not, so a toast can never compete with it.
+const toastLayerBlocked = computed(() => isSecurityLayerActive.value)
 const transitionName = computed(() => (props.v2Scope ? 'ui-v2-toast' : 'toast'))
 
 watch(
@@ -161,7 +164,7 @@ const handleToastClick = async (toast: ToastNotification) => {
 
 <template>
   <div
-    class="fixed top-6 left-0 right-0 z-[9999] flex flex-col items-center gap-3 pointer-events-none px-6"
+    class="app-toast-layer"
     :class="{
       'ui-v2-toast-layer': v2Scope,
       'ui-v2-toast-layer--blocked': toastLayerBlocked,
@@ -205,8 +208,9 @@ const handleToastClick = async (toast: ToastNotification) => {
         <button
           class="close-btn-minimal"
           :class="{ 'ui-v2-toast-dismiss': v2Scope }"
-          :type="v2Scope ? 'button' : undefined"
-          :aria-label="v2Scope ? 'بستن اعلان' : undefined"
+          type="button"
+          v-ripple
+          aria-label="بستن اعلان"
           @click.stop="store.removeToast(toast.id)"
         >
           <X :size="16" :stroke-width="2.5" />
@@ -217,6 +221,20 @@ const handleToastClick = async (toast: ToastNotification) => {
 </template>
 
 <style scoped>
+/* M3 snackbar layer: tonal floating surface, safe-area aware, above sheets. */
+.app-toast-layer {
+  position: fixed;
+  top: calc(1rem + var(--ds-safe-area-top, 0px));
+  inset-inline: 0;
+  z-index: var(--md-sys-z-snackbar, 180);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.75rem;
+  padding-inline: 1.5rem;
+  pointer-events: none;
+}
+
 .toast-card-floating {
   position: relative;
   max-width: 400px;
@@ -261,7 +279,7 @@ const handleToastClick = async (toast: ToastNotification) => {
   width: 100%;
   max-width: none;
   min-height: 64px;
-  padding-inline: 3.6rem 2.75rem;
+  padding-inline: 3.6rem 3.25rem;
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
 }
@@ -278,51 +296,62 @@ const handleToastClick = async (toast: ToastNotification) => {
   width: 40px;
   height: 40px;
   position: absolute;
-  margin: 0.78rem 0.85rem 0 0;
-  background: var(--ds-bg-card);
-  color: var(--ds-primary-500);
-  border-radius: var(--ds-radius-md);
+  top: 0.75rem;
+  inset-inline-start: 0.75rem;
+  margin: 0;
+  background: var(--md-sys-color-surface-container);
+  color: var(--md-sys-color-primary);
+  border-radius: var(--md-sys-shape-corner-medium, 12px);
   display: flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  box-shadow: var(--ds-shadow-sm);
+  box-shadow: var(--md-sys-elevation-level1);
   z-index: 1;
 }
 
 .toast-card-floating--success .notif-icon-circle {
-  color: var(--ds-success-700);
+  color: var(--md-ext-color-success);
 }
 
 .toast-card-floating--warning .notif-icon-circle {
-  color: var(--ds-warning-700);
+  color: var(--md-ext-color-warning);
 }
 
 .toast-card-floating--danger .notif-icon-circle {
-  color: var(--ds-danger-700);
+  color: var(--md-sys-color-error);
 }
 
 .toast-card-floating--info .notif-icon-circle {
-  color: var(--ds-info-700);
+  color: var(--md-ext-color-info);
 }
 
+/* 48×48 M3 icon button with a high-contrast currentColor glyph. */
 .close-btn-minimal {
   background: none;
   border: none;
-  color: var(--ds-text-placeholder);
-  padding: 0.25rem;
+  color: currentColor;
+  padding: 0;
+  width: 48px;
+  height: 48px;
   position: absolute;
-  left: 0.85rem;
-  top: 0.85rem;
+  inset-inline-end: 0.25rem;
+  top: 0.5rem;
   cursor: pointer;
   display: flex;
   align-items: center;
   justify-content: center;
-  opacity: 0.5;
-  transition: opacity 0.2s;
+  border-radius: var(--md-sys-shape-corner-full);
+  opacity: 0.75;
+  transition: opacity var(--md-sys-motion-duration-short3) var(--md-sys-motion-easing-standard);
   z-index: 1;
 }
 .close-btn-minimal:hover {
+  opacity: 1;
+}
+.close-btn-minimal:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
   opacity: 1;
 }
 
@@ -353,6 +382,16 @@ const handleToastClick = async (toast: ToastNotification) => {
   to {
     opacity: 0;
     transform: translateY(-20px) scale(0.95);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .toast-enter-active,
+  .toast-leave-active,
+  .ui-v2-toast-enter-active,
+  .ui-v2-toast-leave-active {
+    animation: none;
+    transition: none;
   }
 }
 </style>

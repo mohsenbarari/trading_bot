@@ -358,6 +358,8 @@ const { titleId, descriptionId, ariaDescriptionId } = useOverlayA11y({
             <button type="button" class="close-btn" aria-label="بستن هدایت پیام" @click="emit('close')">✕</button>
           </div>
 
+          <slot name="preview" />
+
           <div v-if="selectedList.length > 0" class="forward-modal-chips">
             <button
               v-for="target in selectedList"
@@ -486,7 +488,7 @@ const { titleId, descriptionId, ariaDescriptionId } = useOverlayA11y({
 .forward-modal-overlay {
   position: fixed;
   inset: 0;
-  background: rgba(15, 23, 42, 0.42);
+  background: var(--messenger-overlay-medium);
   display: flex;
   align-items: flex-end;
   justify-content: center;
@@ -495,9 +497,9 @@ const { titleId, descriptionId, ariaDescriptionId } = useOverlayA11y({
 }
 
 .forward-modal {
-  background: #ffffff;
+  background: var(--md-sys-color-surface-container-low);
   width: min(100%, 460px);
-  max-height: min(86vh, 760px);
+  max-height: min(86dvh, 760px);
   border-radius: 24px 24px 0 0;
   display: flex;
   flex-direction: column;
@@ -506,8 +508,8 @@ const { titleId, descriptionId, ariaDescriptionId } = useOverlayA11y({
 }
 
 .forward-modal-header {
-  padding: 18px 18px 14px;
-  border-bottom: 1px solid #eef2f7;
+  padding: calc(18px + env(safe-area-inset-top, 0px)) 18px 14px;
+  border-bottom: 1px solid var(--md-sys-color-outline-variant);
   display: flex;
   justify-content: space-between;
   align-items: flex-start;
@@ -517,23 +519,23 @@ const { titleId, descriptionId, ariaDescriptionId } = useOverlayA11y({
 .header-copy h3 {
   margin: 0;
   font-size: 19px;
-  color: #111827;
+  color: var(--md-sys-color-on-surface);
 }
 
 .header-copy p {
   margin: 6px 0 0;
   font-size: 13px;
-  color: #6b7280;
+  color: var(--md-sys-color-on-surface-variant);
   line-height: 1.5;
 }
 
 .close-btn {
-  width: var(--ds-native-row-min-height, 48px);
-  height: var(--ds-native-row-min-height, 48px);
+  width: var(--messenger-touch-target, 48px);
+  height: var(--messenger-touch-target, 48px);
   border: none;
   border-radius: 50%;
-  background: #f3f4f6;
-  color: #6b7280;
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface-variant);
   font-size: 18px;
   cursor: pointer;
   flex: none;
@@ -541,27 +543,28 @@ const { titleId, descriptionId, ariaDescriptionId } = useOverlayA11y({
 
 .forward-modal-search {
   padding: 14px 18px;
-  border-bottom: 1px solid #f3f4f6;
+  border-bottom: 1px solid var(--md-sys-color-outline-variant);
 }
 
 .forward-search-input {
   width: 100%;
-  min-height: var(--ds-control-min-height, 48px);
-  height: var(--ds-control-min-height, 48px);
-  border: 1.5px solid var(--ds-control-border, #e5e7eb);
+  min-height: var(--messenger-touch-target, 48px);
+  height: var(--messenger-touch-target, 48px);
+  border: 1.5px solid var(--md-sys-color-outline-variant);
   border-radius: 12px;
-  padding: 0 var(--ds-control-padding-inline, 0.875rem);
+  padding: 0 14px;
   font: inherit;
-  background: var(--ds-control-bg, #f2f2f7);
-  color: #111827;
+  font-size: 16px;
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface);
   outline: none;
   appearance: none;
   -webkit-appearance: none;
 }
 
 .forward-search-input:focus {
-  border-color: #f59e0b;
-  background: #ffffff;
+  border-color: var(--md-sys-color-primary);
+  background: var(--md-sys-color-surface-container-lowest);
 }
 
 .forward-modal-body {
@@ -573,7 +576,7 @@ const { titleId, descriptionId, ariaDescriptionId } = useOverlayA11y({
 .forward-modal-state {
   padding: 36px 20px;
   text-align: center;
-  color: #6b7280;
+  color: var(--md-sys-color-on-surface-variant);
 }
 
 .forward-modal-state.error {
@@ -586,9 +589,9 @@ const { titleId, descriptionId, ariaDescriptionId } = useOverlayA11y({
 .retry-btn {
   border: none;
   border-radius: 999px;
-  background: #f59e0b;
-  color: white;
-  min-height: var(--ds-native-row-min-height, 48px);
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
+  min-height: var(--messenger-touch-target, 48px);
   padding: 0 18px;
   font: inherit;
   cursor: pointer;
@@ -602,12 +605,12 @@ const { titleId, descriptionId, ariaDescriptionId } = useOverlayA11y({
   padding: 10px 18px 8px;
   font-size: 12px;
   font-weight: 700;
-  color: #6b7280;
+  color: var(--md-sys-color-on-surface-variant);
 }
 
 .forward-target-item {
   width: 100%;
-  min-height: var(--ds-native-row-min-height, 48px);
+  min-height: var(--messenger-touch-target, 48px);
   border: none;
   background: transparent;
   display: flex;
@@ -619,11 +622,11 @@ const { titleId, descriptionId, ariaDescriptionId } = useOverlayA11y({
 }
 
 .forward-target-item:hover {
-  background: #f8fafc;
+  background: var(--md-sys-color-surface-container);
 }
 
 .forward-target-item.is-selected {
-  background: #ecfdf5;
+  background: var(--md-sys-color-primary-container);
 }
 
 .forward-target-item.is-disabled {
@@ -635,18 +638,18 @@ const { titleId, descriptionId, ariaDescriptionId } = useOverlayA11y({
   height: 22px;
   min-width: 22px;
   border-radius: 50%;
-  border: 2px solid #d1d5db;
-  background: #ffffff;
+  border: 2px solid var(--md-sys-color-outline);
+  background: var(--md-sys-color-surface-container-lowest);
   display: flex;
   align-items: center;
   justify-content: center;
-  color: white;
+  color: var(--md-sys-color-on-primary);
   transition: background 0.15s ease, border-color 0.15s ease, transform 0.15s ease;
 }
 
 .select-indicator.checked {
-  background: #f59e0b;
-  border-color: #f59e0b;
+  background: var(--md-sys-color-primary);
+  border-color: var(--md-sys-color-primary);
   transform: scale(1.05);
 }
 
@@ -666,12 +669,12 @@ const { titleId, descriptionId, ariaDescriptionId } = useOverlayA11y({
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  min-height: var(--ds-native-row-min-height, 48px);
+  min-height: var(--messenger-touch-target, 48px);
   padding: 0 12px;
   border-radius: 999px;
-  border: 1px solid #f59e0b;
-  background: #ecfdf5;
-  color: #065f46;
+  border: 1px solid var(--md-sys-color-primary);
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
@@ -690,14 +693,14 @@ const { titleId, descriptionId, ariaDescriptionId } = useOverlayA11y({
 }
 
 .header-count {
-  color: #065f46;
+  color: var(--md-sys-color-primary);
   font-weight: 700;
   margin-right: 4px;
   transition: color 0.2s ease;
 }
 
 .header-count.is-flash {
-  color: #dc2626;
+  color: var(--md-sys-color-error);
   animation: limit-shake 0.4s ease;
 }
 
@@ -709,8 +712,8 @@ const { titleId, descriptionId, ariaDescriptionId } = useOverlayA11y({
 
 .forward-modal-footer {
   padding: 12px 16px calc(12px + env(safe-area-inset-bottom, 0px));
-  border-top: 1px solid var(--messenger-border-subtle, rgba(60, 60, 67, 0.18));
-  background: var(--messenger-surface-panel, #ffffff);
+  border-top: 1px solid var(--messenger-border-subtle);
+  background: var(--messenger-surface-panel);
 }
 
 .forward-send-btn {
@@ -718,8 +721,8 @@ const { titleId, descriptionId, ariaDescriptionId } = useOverlayA11y({
   height: 48px;
   border: none;
   border-radius: 999px;
-  background: var(--ds-primary-500, #f59e0b);
-  color: white;
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
   font: inherit;
   font-weight: 700;
   cursor: pointer;
@@ -743,6 +746,19 @@ const { titleId, descriptionId, ariaDescriptionId } = useOverlayA11y({
   .header-count.is-flash {
     animation: none;
   }
+
+  .forward-modal-overlay,
+  .forward-modal,
+  .forward-target-item,
+  .close-btn,
+  .select-indicator,
+  .selected-chip,
+  .modal-slide-enter-active,
+  .modal-slide-leave-active {
+    transition-duration: var(--messenger-motion-reduced, 1ms);
+    transition-delay: 0ms;
+    animation: none;
+  }
 }
 
 .forward-send-btn:not(:disabled):active {
@@ -760,8 +776,8 @@ const { titleId, descriptionId, ariaDescriptionId } = useOverlayA11y({
   height: 46px;
   min-width: 46px;
   border-radius: 50%;
-  background: var(--ds-primary-500, #f59e0b);
-  color: white;
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -770,7 +786,8 @@ const { titleId, descriptionId, ariaDescriptionId } = useOverlayA11y({
 }
 
 .target-avatar.conversation {
-  background: var(--ds-primary-600, #d97706);
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
 }
 
 .target-copy {
@@ -792,7 +809,7 @@ const { titleId, descriptionId, ariaDescriptionId } = useOverlayA11y({
 .target-title {
   font-size: 15px;
   font-weight: 600;
-  color: #111827;
+  color: var(--md-sys-color-on-surface);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -800,37 +817,37 @@ const { titleId, descriptionId, ariaDescriptionId } = useOverlayA11y({
 
 .target-subtitle {
   font-size: 13px;
-  color: #6b7280;
+  color: var(--md-sys-color-on-surface-variant);
 }
 
 .target-chip {
   flex: none;
   border-radius: 999px;
-  background: #e0f2fe;
-  color: #0369a1;
+  background: var(--md-ext-color-info-container);
+  color: var(--md-ext-color-on-info-container);
   padding: 2px 8px;
   font-size: 11px;
   font-weight: 700;
 }
 
 .target-chip.role-accountant {
-  background: rgba(245, 158, 11, 0.12);
-  color: var(--ds-primary-700, #b45309);
+  background: color-mix(in srgb, var(--md-sys-color-primary) 12%, transparent);
+  color: var(--md-sys-color-primary);
 }
 
 .target-chip.role-customer {
-  background: rgba(245, 158, 11, 0.12);
-  color: var(--ds-primary-700, #b45309);
+  background: color-mix(in srgb, var(--md-sys-color-primary) 12%, transparent);
+  color: var(--md-sys-color-primary);
 }
 
 .target-chip.role-colleague {
-  background: rgba(148, 163, 184, 0.14);
-  color: #475569;
+  background: color-mix(in srgb, var(--md-sys-color-outline) 14%, transparent);
+  color: var(--md-sys-color-on-surface-variant);
 }
 
 .target-chip.role-owner {
-  background: rgba(245, 158, 11, 0.14);
-  color: #b45309;
+  background: color-mix(in srgb, var(--md-sys-color-primary) 14%, transparent);
+  color: var(--md-sys-color-primary);
 }
 
 .modal-slide-enter-active,
@@ -865,7 +882,7 @@ const { titleId, descriptionId, ariaDescriptionId } = useOverlayA11y({
 
   .forward-modal {
     width: 100%;
-    max-height: 92vh;
+    max-height: 92dvh;
     border-radius: 24px 24px 0 0;
   }
 }

@@ -1,4 +1,5 @@
 import type { Component } from 'vue'
+import type { SettlementType } from '../../utils/settlementType'
 
 export type ProfileProjection = 'self' | 'public' | 'admin'
 
@@ -41,4 +42,43 @@ export type ProfileCustomerRelation = {
   customer_account_name?: string | null
   management_name: string
   customer_tier: 'tier1' | 'tier2'
+}
+
+export type ProfileFilterOption = {
+  value: string
+  label: string
+}
+
+export type ProfilePresetChipOption = {
+  key: string
+  label: string
+}
+
+export type ProfileTradeHistoryItem = {
+  id: number
+  trade_number: number
+  created_at: string
+  offer_user_id?: number | null
+  offer_user_name?: string | null
+  offer_user_profile_user_id?: number | null
+  offer_user_profile_account_name?: string | null
+  responder_user_id?: number | null
+  responder_user_name?: string | null
+  responder_user_profile_user_id?: number | null
+  responder_user_profile_account_name?: string | null
+  counterparty_user_id?: number | null
+  counterparty_name?: string | null
+  counterparty_profile_user_id?: number | null
+  counterparty_profile_account_name?: string | null
+  customer_context_visible?: boolean
+  customer_context_user_id?: number | null
+  customer_context_management_name?: string | null
+  customer_context_tier?: 'tier1' | 'tier2' | null
+  quantity: number
+  commodity_name: string
+  price: number
+  trade_type?: string
+  settlement_type?: SettlementType
+  trade_path_kind?: string | null
+  trade_path_summary?: string | null
 }

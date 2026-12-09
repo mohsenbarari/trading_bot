@@ -1,6 +1,6 @@
 <script setup lang="ts">
+import { nextTick, onUnmounted, ref } from 'vue'
 import { Info } from 'lucide-vue-next'
-import { onUnmounted, ref } from 'vue'
 
 withDefaults(defineProps<{
   text: string
@@ -17,8 +17,12 @@ withDefaults(defineProps<{
   comfortableTarget: false,
 })
 
+const VIEWPORT_GUTTER_PX = 8
+
 const isOpen = ref(false)
 const timerId = ref<number | null>(null)
+const noteRef = ref<HTMLElement | null>(null)
+const popoverShiftX = ref(0)
 
 function clearTimer() {
   if (timerId.value !== null) {
@@ -27,9 +31,32 @@ function clearTimer() {
   }
 }
 
+/** Keep the note fully inside the viewport, including RTL edge cases. */
+function clampNoteInViewport() {
+  const note = noteRef.value
+  if (!note || typeof window === 'undefined') return
+
+  const viewportWidth = window.innerWidth || 0
+  if (!viewportWidth) return
+
+  const rect = note.getBoundingClientRect()
+  if (!rect.width) return
+
+  let shift = popoverShiftX.value
+  const overflowRight = rect.right - (viewportWidth - VIEWPORT_GUTTER_PX)
+  if (overflowRight > 0) shift -= Math.round(overflowRight)
+
+  const overflowLeft = VIEWPORT_GUTTER_PX - (rect.left + shift - popoverShiftX.value)
+  if (overflowLeft > 0) shift += Math.round(overflowLeft)
+
+  popoverShiftX.value = shift
+}
+
 function showHelp() {
   isOpen.value = true
+  popoverShiftX.value = 0
   clearTimer()
+  void nextTick(clampNoteInViewport)
   timerId.value = window.setTimeout(() => {
     isOpen.value = false
     timerId.value = null
@@ -56,9 +83,18 @@ onUnmounted(clearTimer)
     >
       <Info :size="18" />
     </button>
-    <span v-if="isOpen" class="help-popover-note" :data-test="noteTest">
-      {{ text }}
-    </span>
+    <Transition name="m3-menu">
+      <span
+        v-if="isOpen"
+        ref="noteRef"
+        class="help-popover-note"
+        :data-test="noteTest"
+        role="note"
+        :style="{ '--help-popover-shift': `${popoverShiftX}px` }"
+      >
+        {{ text }}
+      </span>
+    </Transition>
   </span>
 </template>
 
@@ -75,7 +111,7 @@ onUnmounted(clearTimer)
   position: absolute;
   top: 1rem;
   left: 1rem;
-  z-index: 3;
+  z-index: var(--md-sys-z-menu, 60);
 }
 
 .help-popover-trigger {
@@ -87,12 +123,16 @@ onUnmounted(clearTimer)
   height: 3rem;
   min-width: 3rem;
   min-height: 3rem;
-  border: 1px solid var(--ds-native-hairline, rgba(60, 60, 67, 0.14));
-  border-radius: 999px;
-  background: var(--ds-bg-inset, #f8fafc);
-  color: var(--ds-text-secondary, #475569);
+  padding: 0;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-full, 999px);
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface-variant);
   cursor: pointer;
-  transition: border-color 0.2s ease, color 0.2s ease, background 0.2s ease, box-shadow 0.2s ease;
+  transition:
+    border-color var(--md-sys-motion-duration-short3) var(--md-sys-motion-easing-standard),
+    color var(--md-sys-motion-duration-short3) var(--md-sys-motion-easing-standard),
+    background-color var(--md-sys-motion-duration-short3) var(--md-sys-motion-easing-standard);
 }
 
 .help-popover--comfortable-target .help-popover-trigger {
@@ -105,9 +145,9 @@ onUnmounted(clearTimer)
 
 .help-popover-trigger:hover,
 .help-popover-trigger:focus-visible {
-  color: var(--ds-primary-700, #b45309);
-  border-color: var(--ds-primary-200, #fde68a);
-  background: var(--ds-primary-50, #fffbeb);
+  color: var(--md-sys-color-on-primary-container);
+  border-color: var(--md-sys-color-primary);
+  background: var(--md-sys-color-primary-container);
   box-shadow: none;
   outline: none;
 }
@@ -118,17 +158,19 @@ onUnmounted(clearTimer)
   left: 0;
   width: min(17rem, calc(100vw - 2rem));
   padding: 0.72rem 0.85rem;
-  border-radius: 12px;
-  border: 1px solid var(--ds-native-hairline, rgba(60, 60, 67, 0.14));
-  background: var(--ds-bg-card, #ffffff);
-  color: var(--ds-text-primary, #0f172a);
-  font-size: 0.78rem;
+  border-radius: var(--md-sys-shape-corner-medium, 12px);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background: var(--md-sys-color-surface-container-highest);
+  color: var(--md-sys-color-on-surface);
+  font-size: var(--md-sys-typescale-body-small-size, 0.78rem);
   font-weight: 700;
   line-height: 1.8;
   text-align: right;
-  box-shadow: none;
+  box-shadow: var(--md-sys-elevation-level2);
   white-space: normal;
-  z-index: 20;
+  z-index: var(--md-sys-z-menu, 60);
+  transform: translateX(var(--help-popover-shift, 0px));
+  transform-origin: top left;
 }
 
 .help-popover-note::before {
@@ -139,8 +181,14 @@ onUnmounted(clearTimer)
   width: 12px;
   height: 12px;
   background: inherit;
-  border-left: 1px solid var(--ds-native-hairline, rgba(60, 60, 67, 0.14));
-  border-top: 1px solid var(--ds-native-hairline, rgba(60, 60, 67, 0.14));
+  border-left: 1px solid var(--md-sys-color-outline-variant);
+  border-top: 1px solid var(--md-sys-color-outline-variant);
   transform: rotate(45deg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .help-popover-trigger {
+    transition: none;
+  }
 }
 </style>

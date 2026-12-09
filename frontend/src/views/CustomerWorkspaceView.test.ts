@@ -10,7 +10,15 @@ import type {
 } from '../composables/useOwnerCustomers'
 import CustomerWorkspaceView from './CustomerWorkspaceView.vue'
 
-const customerWorkspaceCss = readFileSync('src/styles/design-system-v2.stage5-customer.css', 'utf8')
+const customerWorkspaceSource = readFileSync('src/views/CustomerWorkspaceView.vue', 'utf8')
+const pendingCardSource = readFileSync(
+  'src/components/workspace/RelationPendingCard.vue',
+  'utf8',
+)
+const sessionsTabSource = readFileSync(
+  'src/components/workspace/RelationSessionsTab.vue',
+  'utf8',
+)
 
 enableAutoUnmount(afterEach)
 
@@ -360,11 +368,14 @@ describe('CustomerWorkspaceView.vue', () => {
 
     await flushPromises()
 
-    expect(wrapper.find('.ds-workspace').exists()).toBe(true)
-    expect(wrapper.get('.ui-v2-workspace-adapter').attributes('data-ui-system')).toBe('v2')
-    expect(wrapper.get('.ui-v2-workspace-customer-root').attributes('data-ui-system')).toBe('v2')
-    expect(wrapper.find('.ui-v2-workspace-customer-layout').exists()).toBe(true)
-    expect(wrapper.findAll('.ui-v2-workspace-section-adapter')).toHaveLength(1)
+    expect(wrapper.get('.customer-workspace-view').classes()).toContain('ui-page')
+    expect(wrapper.find('.ui-top-bar').exists()).toBe(true)
+    expect(wrapper.find('.ds-workspace-back').exists()).toBe(true)
+    expect(wrapper.get('.customer-workspace-content').classes()).toContain('workspace-master-detail')
+    expect(wrapper.find('.customer-list-section').exists()).toBe(true)
+    expect(wrapper.findAll('.customer-workspace-create')).toHaveLength(1)
+    expect(wrapper.get('.customer-workspace-create').attributes('aria-label')).toBe('افزودن مشتری')
+    expect(wrapper.find('.ui-fab').exists()).toBe(true)
     expect(wrapper.text()).toContain('مشتریان')
     expect(wrapper.text()).toContain('لیست مشتریان')
     expect(wrapper.text()).toContain('مشتری تست')
@@ -387,10 +398,10 @@ describe('CustomerWorkspaceView.vue', () => {
     expect(document.body.textContent).toContain('ثبت دعوت مشتری')
     const dialog = document.querySelector('.ui-responsive-dialog')
     expect(dialog).not.toBeNull()
-    expect(
-      dialog?.closest('[data-ui-system="v2"]')?.classList.contains('ui-v2-workspace-customer-root'),
-    ).toBe(true)
-    expect(document.querySelectorAll('#customer-workspace-overlay-host')).toHaveLength(1)
+    expect(dialog?.closest('[data-ui-system="v2-portal"]')).not.toBeNull()
+    expect(document.querySelectorAll('#customer-workspace-overlay-host')).toHaveLength(0)
+    expect(document.querySelector('.ui-responsive-dialog-backdrop')).not.toBeNull()
+    expect(document.querySelector('.ui-responsive-dialog__actions')).toBeNull()
     expect(wrapper.find('.customer-manager-stub').exists()).toBe(false)
     wrapper.unmount()
   })
@@ -509,22 +520,30 @@ describe('CustomerWorkspaceView.vue', () => {
     ])
 
     const wrapper = mount(CustomerWorkspaceView)
-    await flushPromises()
-    const more = wrapper.get('.customer-pending-card [aria-label="اقدام‌های دعوت"]')
-    await more.trigger('click')
-    const overflowItems = wrapper.findAll('.customer-pending-card .ui-action-overflow__item')
-    expect(overflowItems).toHaveLength(3)
-    await overflowItems[0]!.trigger('click')
-    await flushPromises()
-    await more.trigger('click')
-    const overflowAfterFirst = wrapper.findAll('.customer-pending-card .ui-action-overflow__item')
-    expect(overflowAfterFirst[0]!.text()).toBe('کپی شد')
-    await overflowAfterFirst[1]!.trigger('click')
-    await flushPromises()
-    expect(clipboardWrite).toHaveBeenNthCalledWith(1, 'https://t.me/bot?start=dual-token')
-    expect(clipboardWrite).toHaveBeenNthCalledWith(2, 'https://example.test/i/CUST0020')
-    wrapper.unmount()
-    vi.useRealTimers()
+    try {
+      await flushPromises()
+      const card = wrapper.get('.customer-pending-card')
+      expect(card.attributes('data-test')).toBe('relation-pending-card')
+      expect(card.text()).toContain('در انتظار ثبت‌نام')
+      expect(card.text()).toContain('09120000020')
+      expect(card.findAll('.ui-button').map((button) => button.text())).toEqual([
+        'بررسی دعوت',
+        'کپی لینک تلگرام',
+        'کپی لینک وب',
+        'لغو دعوت',
+      ])
+
+      await card.findAll('.ui-button')[1]!.trigger('click')
+      await flushPromises()
+      expect(card.findAll('.ui-button')[1]!.text()).toBe('کپی شد')
+      await card.findAll('.ui-button')[2]!.trigger('click')
+      await flushPromises()
+      expect(clipboardWrite).toHaveBeenNthCalledWith(1, 'https://t.me/bot?start=dual-token')
+      expect(clipboardWrite).toHaveBeenNthCalledWith(2, 'https://example.test/i/CUST0020')
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
   })
 
   it('keeps an in-flight create non-dismissible and reconciles its captured draft without erasing newer input', async () => {
@@ -571,9 +590,7 @@ describe('CustomerWorkspaceView.vue', () => {
     )
     expect(createActionButtons).toHaveLength(2)
     expect(createActionButtons.every((button) => button.disabled)).toBe(true)
-    expect(
-      createActionButtons[0]?.closest('.ui-v2-workspace-overlay-body'),
-    ).not.toBeNull()
+    expect(createActionButtons[0]?.closest('.ui-responsive-dialog__body')).not.toBeNull()
     expect(document.querySelector('.ui-responsive-dialog__actions')).toBeNull()
 
     vm.closeCreatePanel()
@@ -731,31 +748,30 @@ describe('CustomerWorkspaceView.vue', () => {
       const wrapper = mount(CustomerWorkspaceView)
       await flushPromises()
 
-      expect(wrapper.get('.ds-workspace').classes()).toContain('ds-workspace--split')
-      expect(wrapper.get('.ui-workspace').classes()).not.toContain('ui-workspace--narrow')
-      const shellBody = wrapper.get('.ui-v2-workspace-adapter__body')
-      expect(shellBody.element.children).toHaveLength(1)
-      expect(shellBody.find('.ui-v2-workspace-adapter__aside').exists()).toBe(false)
-      expect(customerWorkspaceCss).toContain('@media (min-width: 900px)')
-      expect(customerWorkspaceCss).toContain(
-        '.ui-v2-workspace-customer-root.ui-v2-workspace-adapter\n    .ui-v2-workspace-adapter__body {\n    grid-template-columns: minmax(0, 1fr);',
+      expect(wrapper.get('.customer-workspace-content').classes()).toContain('has-detail')
+      expect(wrapper.get('.customer-workspace-content').classes()).toContain(
+        'workspace-master-detail',
+      )
+      expect(customerWorkspaceSource).toContain('@media (min-width: 900px)')
+      expect(customerWorkspaceSource).toMatch(
+        /grid-template-columns:\s*minmax\(320px, 390px\)\s*minmax\(0, 1fr\)/,
       )
       expect(wrapper.find('.customer-list-section').exists()).toBe(true)
       expect(wrapper.find('.customer-detail-section').exists()).toBe(true)
-      expect(wrapper.get('.ui-v2-workspace-customer-layout').classes()).toContain(
-        'ui-v2-workspace-customer-layout--detail',
-      )
     },
   )
 
-  it('keeps workspace touch targets tokenized and removes back motion for reduced-motion users', () => {
-    expect(customerWorkspaceCss).not.toContain('.ui-tabs__tab')
-    expect(customerWorkspaceCss).toMatch(
-      /\.ui-v2-workspace-customer-period-tab\s*\{[\s\S]*?min-block-size: var\(--ui-v2-size-target-min\);/,
+  it('keeps workspace touch targets tokenized and removes motion for reduced-motion users', () => {
+    expect(customerWorkspaceSource).not.toMatch(/\.ui-tabs__tab/)
+    expect(pendingCardSource).toMatch(/\.relation-pending-card__actions :deep\(\.ui-button\)\s*\{[\s\S]*?min-block-size: 48px;/)
+    expect(sessionsTabSource).toContain('role="status"')
+    expect(sessionsTabSource).toContain('role="alert"')
+    expect(customerWorkspaceSource).toMatch(
+      /@media \(prefers-reduced-motion: reduce\)[\s\S]*?transition: none;/,
     )
-    expect(customerWorkspaceCss).toMatch(
-      /@media \(prefers-reduced-motion: reduce\)[\s\S]*?\.ui-v2-workspace-adapter__back\s*\{\s*transition: none;/,
-    )
+    expect(customerWorkspaceSource).toMatch(/\.workspace-relation-list\s*\{[\s\S]*?padding-bottom: 5rem;/)
+    expect(customerWorkspaceSource).toMatch(/--md-sys-z-fab/)
+    expect(customerWorkspaceSource).not.toMatch(/#[0-9a-fA-F]{3,8}\b/)
   })
 
   it('loads route-native customer stats for the detail stats tab', async () => {
@@ -1205,7 +1221,7 @@ describe('CustomerWorkspaceView.vue', () => {
 
     const wrapper = mount(CustomerWorkspaceView)
     await flushPromises()
-    await wrapper.get('.customer-session-actions .ui-button').trigger('click')
+    await wrapper.get('.relation-sessions-tab__actions .ui-button').trigger('click')
     const vm = getCustomerWorkspaceVm(wrapper)
 
     const firstAttempt = vm.handleConfirmAction()
@@ -1279,7 +1295,7 @@ describe('CustomerWorkspaceView.vue', () => {
     await flushPromises()
 
     expect(hasBodyDialog('.ui-confirm-dialog')).toBe(false)
-    expect(wrapper.find('.customer-session-actions').exists()).toBe(false)
+    expect(wrapper.find('.relation-sessions-tab__actions').exists()).toBe(false)
     expect(wrapper.text()).toContain('نشست «Chrome» پایان یافت.')
     expect(wrapper.text()).not.toContain('iran')
     expect(customerWorkspaceMocks.fetchOwnerCustomerSessionsMock).toHaveBeenCalledTimes(1)
@@ -1663,7 +1679,7 @@ describe('CustomerWorkspaceView.vue', () => {
     ).toEqual(['profile', 'trades', 'stats'])
     expect(terminalWrapper.find('.ui-danger-zone').exists()).toBe(false)
     expect(terminalWrapper.find('.customer-edit-form-card').exists()).toBe(false)
-    expect(terminalWrapper.find('.customer-session-actions').exists()).toBe(false)
+    expect(terminalWrapper.find('.relation-sessions-tab__actions').exists()).toBe(false)
     expect(terminalWrapper.text()).toContain('پرونده‌های مشتریان')
     expect(terminalWrapper.text()).not.toContain('مشتریان قابل مدیریت')
     expect(customerWorkspaceMocks.routerReplaceMock).toHaveBeenCalledWith({ query: {} })
@@ -1813,6 +1829,8 @@ describe('CustomerWorkspaceView.vue', () => {
 
     routeScroll.scrollTop = 72
     routeScroll.dispatchEvent(new Event('scroll'))
+    // P1-6: the URL settles through a 150ms idle debounce, never per tick.
+    await new Promise((resolve) => setTimeout(resolve, 200))
     await flushPromises()
     expect(customerWorkspaceMocks.routerReplaceMock).toHaveBeenLastCalledWith({
       query: { scroll: '72' },
@@ -1823,6 +1841,7 @@ describe('CustomerWorkspaceView.vue', () => {
     await flushPromises()
     routeScroll.scrollTop = 144
     routeScroll.dispatchEvent(new Event('scroll'))
+    await new Promise((resolve) => setTimeout(resolve, 200))
     await flushPromises()
 
     expect(getCustomerWorkspaceVm(wrapper).savedListScroll).toBe(72)
@@ -1845,7 +1864,7 @@ describe('CustomerWorkspaceView.vue', () => {
       query: { scroll: '96', tab: 'sessions' },
     })
     expect(
-      (desktopWrapper.get('.ui-v2-workspace-customer-relation-list').element as HTMLElement)
+      (desktopWrapper.get('.workspace-relation-list').element as HTMLElement)
         .scrollTop,
     ).toBe(96)
     expect(document.documentElement.scrollTop).toBe(0)
@@ -1857,7 +1876,7 @@ describe('CustomerWorkspaceView.vue', () => {
     await flushPromises()
     await flushPromises()
 
-    expect(mobileWrapper.find('.ui-v2-workspace-customer-relation-list').exists()).toBe(false)
+    expect(mobileWrapper.find('.workspace-relation-list').exists()).toBe(false)
     expect(mobileWrapper.find('.customer-detail-section').exists()).toBe(true)
     expect(document.documentElement.scrollTop).toBe(0)
   })

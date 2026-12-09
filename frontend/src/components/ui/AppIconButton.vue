@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { vRipple } from '../../directives/ripple'
+
 withDefaults(defineProps<{
   label: string
   variant?: 'neutral' | 'primary' | 'danger'
@@ -15,6 +17,7 @@ withDefaults(defineProps<{
 
 <template>
   <button
+    v-ripple
     :type="type"
     class="ui-icon-button"
     :class="[`ui-icon-button--${variant}`, `ui-icon-button--${size}`]"

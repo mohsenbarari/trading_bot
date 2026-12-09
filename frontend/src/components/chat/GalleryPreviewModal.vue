@@ -234,11 +234,12 @@ const { titleId } = useOverlayA11y({
 .gallery-preview-overlay {
   position: fixed;
   inset: 0;
-  background: #000;
+  height: 100dvh;
+  background: var(--messenger-message-media-bg);
   z-index: 9998;
   display: flex;
   flex-direction: column;
-  color: #fff;
+  color: var(--messenger-overlay-text);
   direction: rtl;
 }
 
@@ -259,16 +260,30 @@ const { titleId } = useOverlayA11y({
 .gp-top-btn {
   background: transparent;
   border: none;
-  color: #fff;
-  width: var(--ds-native-row-min-height, 48px);
-  height: var(--ds-native-row-min-height, 48px);
+  color: var(--messenger-overlay-text);
+  width: var(--messenger-touch-target, 48px);
+  height: var(--messenger-touch-target, 48px);
   display: flex;
   align-items: center;
   justify-content: center;
   border-radius: 8px;
   cursor: pointer;
 }
-.gp-top-btn:active { background: rgba(255, 255, 255, 0.08); }
+.gp-top-btn:active { background: color-mix(in srgb, var(--messenger-overlay-text) 8%, transparent); }
+
+@media (prefers-reduced-motion: reduce) {
+  .gp-top-btn,
+  .gp-cell,
+  .gp-remove,
+  .gp-send {
+    transition-duration: var(--messenger-motion-reduced, 1ms);
+    transition-delay: 0ms;
+  }
+
+  .gp-send:active:not(:disabled) {
+    transform: none;
+  }
+}
 
 .gp-stage {
   flex: 1;
@@ -292,7 +307,7 @@ const { titleId } = useOverlayA11y({
   aspect-ratio: 1;
   border-radius: 10px;
   overflow: hidden;
-  background: #111;
+  background: var(--messenger-overlay-strong);
   cursor: default;
 }
 .gp-cell.editable { cursor: pointer; }
@@ -310,12 +325,12 @@ const { titleId } = useOverlayA11y({
   position: absolute;
   top: 4px;
   left: 4px;
-  width: 24px;
-  height: 24px;
+  width: 32px;
+  height: 32px;
   border-radius: 50%;
   border: none;
-  background: rgba(0, 0, 0, 0.65);
-  color: #fff;
+  background: color-mix(in srgb, var(--messenger-message-media-bg) 65%, transparent);
+  color: var(--messenger-overlay-text);
   font-size: 18px;
   line-height: 1;
   display: flex;
@@ -324,7 +339,7 @@ const { titleId } = useOverlayA11y({
   cursor: pointer;
   padding: 0;
 }
-.gp-remove:active { background: rgba(0, 0, 0, 0.85); }
+.gp-remove:active { background: color-mix(in srgb, var(--messenger-message-media-bg) 85%, transparent); }
 
 .gp-edit-badge {
   position: absolute;
@@ -333,11 +348,11 @@ const { titleId } = useOverlayA11y({
   width: 24px;
   height: 24px;
   border-radius: 50%;
-  background: rgba(0, 0, 0, 0.55);
+  background: color-mix(in srgb, var(--messenger-message-media-bg) 55%, transparent);
   display: flex;
   align-items: center;
   justify-content: center;
-  color: #fff;
+  color: var(--messenger-overlay-text);
   pointer-events: none;
 }
 
@@ -351,7 +366,7 @@ const { titleId } = useOverlayA11y({
 }
 
 .gp-edit-control:focus-visible {
-  outline: 3px solid rgba(251, 191, 36, 0.92);
+  outline: 3px solid color-mix(in srgb, var(--md-sys-color-primary) 92%, transparent);
   outline-offset: -3px;
 }
 
@@ -363,8 +378,8 @@ const { titleId } = useOverlayA11y({
   position: absolute;
   bottom: 4px;
   right: 4px;
-  background: rgba(0, 0, 0, 0.55);
-  color: #fff;
+  background: color-mix(in srgb, var(--messenger-message-media-bg) 55%, transparent);
+  color: var(--messenger-overlay-text);
   padding: 2px 6px;
   border-radius: 8px;
   font-size: 10px;
@@ -373,15 +388,16 @@ const { titleId } = useOverlayA11y({
 .gp-actions {
   padding: 10px 12px calc(env(safe-area-inset-bottom, 0) + 12px);
   flex-shrink: 0;
-  background: rgba(0, 0, 0, 0.4);
+  background: color-mix(in srgb, var(--messenger-message-media-bg) 40%, transparent);
 }
 
 .gp-send {
   width: 100%;
+  min-height: var(--messenger-touch-target, 48px);
   padding: 13px 16px;
   border-radius: 12px;
-  background: #f59e0b;
-  color: #fff;
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
   border: none;
   font-size: 14px;
   font-weight: 600;
@@ -391,5 +407,5 @@ const { titleId } = useOverlayA11y({
   justify-content: center;
 }
 .gp-send:disabled { opacity: 0.5; cursor: default; }
-.gp-send:active:not(:disabled) { background: #2a7fd4; }
+.gp-send:active:not(:disabled) { background: color-mix(in srgb, var(--md-sys-color-primary) 82%, var(--md-sys-color-on-primary)); }
 </style>

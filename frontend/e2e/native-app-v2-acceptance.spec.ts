@@ -343,7 +343,7 @@ async function runCell(
   }
   if (state === 'unauthorized') {
     await expect(page.getByText(/دسترسی|مجاز|پیدا نشد|بازیابی/i).first()).toBeVisible({ timeout: 10_000 })
-    await expect(page.getByText(route.readyText, { exact: false }).first()).toHaveCount(0)
+    await expect(page.locator('main').getByText(route.readyText, { exact: false })).toHaveCount(0)
     expectCleanDiagnostics(diagnostics, label)
     return
   }
@@ -654,20 +654,21 @@ test.describe('Native App V2 keyboard, zoom, motion, overlays', () => {
     })
   }
 
-  test('home sheet Escape restores focus and keeps one live surface', async ({ page }) => {
+  test('home avatar opens profile directly and keeps one live surface', async ({ page }) => {
     const route = ROUTE_DESCRIPTORS.find((item) => item.id === 'home')!
+    const profileRoute = ROUTE_DESCRIPTORS.find((item) => item.id === 'profile')!
     const { diagnostics, diagnosticContext } = await preparePage(page, route, 'normal')
     await page.setViewportSize({ width: 390, height: 844 })
     await gotoRouteWithNavigationRetry(page, '/', diagnosticContext)
     await expect(page.getByRole('heading', { name: 'خانه' })).toBeVisible()
-    const accountTrigger = page.getByLabel(/باز کردن منوی حساب/)
+    const accountTrigger = page.getByLabel(/مشاهده پروفایل/)
+    await expect(accountTrigger).toBeVisible()
     await accountTrigger.click()
-    await expect(page.getByRole('dialog', { name: 'حساب' })).toBeVisible()
-    await page.keyboard.press('Escape')
-    await expect(page.getByRole('dialog', { name: 'حساب' })).toHaveCount(0)
-    await expect(accountTrigger).toBeFocused()
-    await expectRouteContract(page, route, 'home-sheet')
-    expectCleanDiagnostics(diagnostics, 'home-sheet')
+    await expect(page).toHaveURL(/\/profile$/u, { timeout: 15_000 })
+    await expect(page.getByRole('heading', { name: CURRENT_USER.account_name })).toBeVisible({ timeout: 15_000 })
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+    await expectRouteContract(page, profileRoute, 'home-profile')
+    expectCleanDiagnostics(diagnostics, 'home-profile')
   })
 
   test('operations and profile keep phone, address, and relation names', async ({ page }) => {

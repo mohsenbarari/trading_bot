@@ -10,6 +10,8 @@ const settingsViewMocks = vi.hoisted(() => ({
     query: {} as Record<string, string>,
   },
   routerPushMock: vi.fn(),
+  routerReplaceMock: vi.fn(),
+  routerBackMock: vi.fn(),
   apiFetchMock: vi.fn(),
   forceLogoutMock: vi.fn(),
   getCacheSizeMock: vi.fn(),
@@ -21,6 +23,8 @@ vi.mock('vue-router', () => ({
   useRoute: () => settingsViewMocks.route,
   useRouter: () => ({
     push: settingsViewMocks.routerPushMock,
+    replace: settingsViewMocks.routerReplaceMock,
+    back: settingsViewMocks.routerBackMock,
   }),
 }))
 
@@ -134,6 +138,8 @@ describe('SettingsView.vue', () => {
     settingsViewMocks.route.name = 'account-security'
     settingsViewMocks.route.query = {}
     settingsViewMocks.routerPushMock.mockReset()
+    settingsViewMocks.routerReplaceMock.mockReset()
+    settingsViewMocks.routerBackMock.mockReset()
     settingsViewMocks.apiFetchMock.mockReset()
     settingsViewMocks.forceLogoutMock.mockReset()
     settingsViewMocks.getCacheSizeMock.mockReset()
@@ -163,6 +169,7 @@ describe('SettingsView.vue', () => {
   })
 
   afterEach(() => {
+    window.history.replaceState(null, '')
     vi.restoreAllMocks()
     document.body.innerHTML = ''
     document.body.classList.remove('ui-overlay-open')
@@ -173,7 +180,7 @@ describe('SettingsView.vue', () => {
   it('renders only Security on its canonical route and keeps the session list server-local', async () => {
     const wrapper = await mountSettingsView('account-security')
 
-    expect(wrapper.get('.settings-security-card').text()).toContain('نشست‌های این سرور')
+    expect(wrapper.get('.settings-security-card').text()).toContain('نشست‌های فعال')
     expect(wrapper.find('.settings-storage-card').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('اتصال تلگرام')
     expect(settingsViewMocks.getCacheSizeMock).not.toHaveBeenCalled()
@@ -198,6 +205,32 @@ describe('SettingsView.vue', () => {
 
     expect(wrapper.findAll('.session-name')).toHaveLength(1)
     expect(wrapper.get('.session-name').text()).toBe(unbrokenDeviceName)
+  })
+
+  it('keeps engineering jargon and the duplicate bottom clearance out of Settings', () => {
+    const source = readFileSync(resolve(process.cwd(), 'src/views/SettingsView.vue'), 'utf8')
+
+    expect(source).toContain('AppTopBar')
+    expect(source).toContain('useSafeBack')
+    expect(source).toContain('label=\"بازگشت به حساب\"')
+    expect(source).not.toContain('AppPageHeader')
+    expect(source).not.toContain('returnToAccount')
+    expect(source).not.toContain('این نشست در همین سرور پایان یابد')
+    expect(source).not.toContain('لغو یا Escape هیچ تغییری ایجاد نمی‌کند')
+    expect(source).not.toContain('نشست‌های این سرور')
+    expect(source).not.toContain('دریافت نشست‌های این سرور انجام نشد')
+    expect(source).toContain('نشست‌های فعال')
+    expect(source).toContain('این نشست پایان یابد؟')
+    expect(source).toContain('از حساب روی این دستگاه خارج می‌شوید. نشست‌های دیگر تغییر نمی‌کنند.')
+    expect(source).toContain('همه نشست‌های دیگر حساب شما پایان می‌یابند')
+    expect(source).toContain('نشست‌های دیگر پایان یافتند و نشست فعلی این دستگاه حفظ شد.')
+    expect(source).toContain('فقط فایل‌های ذخیره‌شده پیام‌رسان روی همین دستگاه')
+    expect(source).toContain('به معنی صفر بودن فضا نیست')
+    expect(source).toMatch(/\.session-name\s*\{[^}]*overflow-wrap:\s*anywhere\s*;/)
+    expect(source).not.toMatch(/word-break:\s*break-all\s*;/)
+    expect(source).not.toMatch(/\.settings-page\s*\{[^}]*padding-bottom/)
+    expect(source).toContain('var(--md-sys-color-surface-container-lowest)')
+    expect(source).toContain('var(--md-sys-color-outline-variant)')
   })
 
   it('keeps the session-name wrapping contract local to Settings', () => {
@@ -247,12 +280,25 @@ describe('SettingsView.vue', () => {
     expect(settingsViewMocks.getCacheSizeMock).not.toHaveBeenCalled()
   })
 
-  it('returns deterministically to Account instead of browser history', async () => {
+  it('replaces the current entry with Account when no real history entry exists', async () => {
     const wrapper = await mountSettingsView('account-storage')
 
     await wrapper.get('.settings-return-control').trigger('click')
 
-    expect(settingsViewMocks.routerPushMock).toHaveBeenCalledWith({ name: 'account' })
+    expect(settingsViewMocks.routerReplaceMock).toHaveBeenCalledWith({ name: 'account' })
+    expect(settingsViewMocks.routerPushMock).not.toHaveBeenCalled()
+    expect(settingsViewMocks.routerBackMock).not.toHaveBeenCalled()
+  })
+
+  it('pops real history instead of pushing Account again', async () => {
+    window.history.replaceState({ back: '/operations' }, '')
+    const wrapper = await mountSettingsView('settings')
+
+    await wrapper.get('.settings-return-control').trigger('click')
+
+    expect(settingsViewMocks.routerBackMock).toHaveBeenCalledTimes(1)
+    expect(settingsViewMocks.routerReplaceMock).not.toHaveBeenCalled()
+    expect(settingsViewMocks.routerPushMock).not.toHaveBeenCalled()
   })
 
   it('shows primary and current authority exactly as reported by the server', async () => {
@@ -306,7 +352,7 @@ describe('SettingsView.vue', () => {
 
     await wrapper.get('.session-delete-btn').trigger('click')
     const dialog = bodyConfirmDialog()
-    expect(dialog.textContent).toContain('این نشست در همین سرور پایان یابد')
+    expect(dialog.textContent).toContain('این نشست پایان یابد')
     expect(dialog.textContent).not.toContain('Android')
     expect(dialog.textContent).not.toContain('Chrome')
     expect(requestsFor('/api/sessions/session-secondary')).toHaveLength(0)
@@ -322,7 +368,7 @@ describe('SettingsView.vue', () => {
     expect(requestsFor('/api/sessions/session-secondary')).toHaveLength(1)
     expect(wrapper.text()).not.toContain('Android')
     expect(wrapper.get('.session-mutation-feedback').text()).toContain(
-      'نشست انتخاب‌شده در همین سرور پایان یافت',
+      'نشست انتخاب‌شده پایان یافت',
     )
     expect(wrapper.text()).not.toContain('نشست با موفقیت پایان یافت')
   })
@@ -401,12 +447,15 @@ describe('SettingsView.vue', () => {
     )
     await wrapper.get('.logout-all-btn').trigger('click')
     expect(bodyConfirmDialog().textContent).toContain('نشست فعلی این دستگاه باز می‌ماند')
+    expect(bodyConfirmDialog().textContent).toContain('همه نشست‌های دیگر حساب شما پایان می‌یابند')
     expect(requestsFor('/api/sessions/logout-all')).toHaveLength(0)
 
     await confirmBodyDialog()
 
     expect(requestsFor('/api/sessions/logout-all')).toHaveLength(1)
-    expect(wrapper.get('.logout-others-feedback').text()).toContain('نشست فعلی این دستگاه حفظ شد')
+    expect(wrapper.get('.logout-others-feedback').text()).toContain(
+      'نشست‌های دیگر پایان یافتند و نشست فعلی این دستگاه حفظ شد',
+    )
     expect(document.activeElement).toBe(wrapper.get('.logout-others-feedback').element)
     expect(wrapper.text()).toContain('Chrome')
     expect(wrapper.text()).not.toContain('Android')
@@ -434,7 +483,9 @@ describe('SettingsView.vue', () => {
     await confirmBodyDialog()
 
     expect(requestsFor('/api/sessions/active')).toHaveLength(2)
-    expect(wrapper.get('.logout-others-feedback').text()).toContain('نشست فعلی این دستگاه حفظ شد')
+    expect(wrapper.get('.logout-others-feedback').text()).toContain(
+      'نشست‌های دیگر پایان یافتند و نشست فعلی این دستگاه حفظ شد',
+    )
     expect(wrapper.text()).toContain('Chrome')
     expect(wrapper.text()).not.toContain('Android')
     expect(wrapper.get('.sessions-refresh-error').text()).toContain('فهرست قبلی حفظ شده است')
@@ -509,6 +560,7 @@ describe('SettingsView.vue', () => {
 
     await wrapper.get('.logout-btn').trigger('click')
     expect(bodyConfirmDialog().textContent).toContain('نشست‌های دیگر تغییر نمی‌کنند')
+    expect(bodyConfirmDialog().textContent).not.toContain('Escape')
     expect(settingsViewMocks.forceLogoutMock).not.toHaveBeenCalled()
 
     await confirmBodyDialog()
@@ -729,7 +781,7 @@ describe('SettingsView.vue', () => {
     await flushPromises()
 
     expect(requestsFor('/api/sessions/active')).toHaveLength(1)
-    expect(wrapper.get('.settings-security-card').text()).toContain('نشست‌های این سرور')
+    expect(wrapper.get('.settings-security-card').text()).toContain('نشست‌های فعال')
     expect(wrapper.text()).toContain('Chrome')
   })
 

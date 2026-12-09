@@ -1,11 +1,10 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { AppBackButton } from '../components/ui'
-import { pushBackState, popBackState, clearBackStack } from '../composables/useBackButton'
+import { AppBackButton, AppTopBar } from '../components/ui'
+import { useSafeBack } from '../composables/useSafeBack'
 import { routeRequestJson } from '../utils/routeRequest'
 import { isAppHttpError } from '../utils/httpErrorPolicy'
-import AdminPanel from '../components/AdminPanel.vue'
 import UserManager from '../components/UserManager.vue'
 import CommodityManager from '../components/CommodityManager.vue'
 import TradingSettings from '../components/TradingSettings.vue'
@@ -17,12 +16,17 @@ import AppButton from '../components/ui/AppButton.vue'
 import AppErrorState from '../components/ui/AppErrorState.vue'
 import AppLoadingState from '../components/ui/AppLoadingState.vue'
 import AppPage from '../components/ui/AppPage.vue'
-import AppPageHeader from '../components/ui/AppPageHeader.vue'
 import AppSectionCard from '../components/ui/AppSectionCard.vue'
-import { isCachedMiddleManager, isCachedSuperAdmin } from '../utils/adminAccess'
+import {
+  canAccessAdminSection as canAccessAdminSectionForRole,
+  isCachedSuperAdmin,
+  readCachedCurrentUserRole,
+} from '../utils/adminAccess'
+import { currentUserSummary, readCachedCurrentUserSummary } from '../utils/currentUser'
 
 const router = useRouter()
 const route = useRoute()
+const { goBack } = useSafeBack({ name: 'operations' })
 const currentSection = ref('menu')
 const jwtToken = ref<string | null>(null)
 const apiBaseUrl = '' // Relative path for proxy
@@ -45,12 +49,18 @@ let isUserDirectoryScrollCaptureSuppressed = false
 // context before the list exists.
 let pendingUserDirectoryRestoreScroll: number | null = null
 let userDirectoryRestoreGeneration = 0
-let isMenuUserDirectoryNavigationPending = false
 const canAccessSystemSettings = computed(() => isCachedSuperAdmin())
+// P0-7: CreateChannelView needs the signed-in user id to resolve channel
+// membership, creator authority, and "open in messenger" affordances. The
+// reactive summary wins; the cached summary keeps the very first paint correct
+// before /auth/me settles.
+const currentUserId = computed(
+  () => currentUserSummary.value?.id ?? readCachedCurrentUserSummary()?.id ?? undefined,
+)
 const sectionMetaByKey: Record<string, { title: string; description: string }> = {
   menu: {
-    title: 'پنل مدیریت',
-    description: 'ورود به ابزارهای مجاز مدیریتی',
+    title: 'مرکز مدیریت',
+    description: 'انتخاب یکی از ابزارهای مدیریتی',
   },
   create_invitation: {
     title: 'ارسال دعوت‌نامه',
@@ -87,6 +97,9 @@ const currentSectionMeta = computed(() => (
   ?? { title: 'مرکز مدیریت', description: '' }
 ))
 const isUserDirectoryProfileSubview = computed(() => currentSection.value === 'user_profile')
+// There is no admin menu surface any more: `/admin` redirects to the
+// Operations hub, so only a real section can render inside this shell.
+const hasRenderableSection = computed(() => currentSection.value !== 'menu')
 const adminSubviewReturnLabel = computed(() =>
   isUserDirectoryProfileSubview.value ? 'بازگشت به فهرست کاربران' : 'بازگشت به پنل مدیریت',
 )
@@ -132,12 +145,7 @@ function normalizeLegacyAdminSection(section: unknown) {
 }
 
 function canAccessAdminSection(section: string) {
-  if (!routeAdminSections.has(section)) return false
-  if (isCachedSuperAdmin()) return true
-  if (isCachedMiddleManager()) {
-    return section === 'create_invitation' || section === 'manage_users'
-  }
-  return section === 'create_invitation' || section === 'manage_users' || section === 'manage_commodities'
+  return canAccessAdminSectionForRole(readCachedCurrentUserRole(), section)
 }
 
 function getAdminRouteForSection(section: string) {
@@ -149,7 +157,7 @@ function getAdminRouteForSection(section: string) {
   }
 
   const routeName = adminRouteNameBySection[section]
-  return routeName ? { name: routeName } : { name: 'admin' }
+  return routeName ? { name: routeName } : { name: 'operations' }
 }
 
 function isAdminUserDirectoryRoute() {
@@ -366,7 +374,7 @@ function syncUserDirectoryRouteContext(waitForAcceptedList = false) {
         query: buildUserDirectoryRouteQuery(),
       })
     } else {
-      void router.replace({ name: 'admin' })
+      void router.replace({ name: 'operations' })
     }
     return
   }
@@ -413,12 +421,6 @@ function getRouteUserProfileId(): number | null {
   return Number.isInteger(normalized) && normalized > 0 ? normalized : null
 }
 
-function shouldClearRouteUserProfile(): boolean {
-  return getRouteName().startsWith('admin-') ||
-    typeof getSingleParam(route.query.section) === 'string' ||
-    typeof getSingleParam(route.query.user_id) === 'string'
-}
-
 function getRouteAdminSection(): string | null {
   const routeSection = adminRouteSectionByName[getRouteName()]
   if (routeSection) {
@@ -453,13 +455,6 @@ function getDeniedRouteAdminSection(): string | null {
 }
 
 function syncRouteToSection() {
-  // This is the outgoing /admin instance during the route transition. Keep it
-  // on the menu until unmount so only the freshly keyed /admin/users instance
-  // can create the directory and its first request.
-  if (isMenuUserDirectoryNavigationPending && isAdminUserDirectoryRoute()) {
-    return
-  }
-
   const routeUserId = getRouteUserProfileId()
   if (routeUserId) {
     syncUserDirectoryRouteContext()
@@ -468,11 +463,11 @@ function syncRouteToSection() {
   }
 
   if (isLegacyAdminUserProfileRoute()) {
-    syncUserDirectoryRouteContext()
     cancelRouteUserProfileRequest()
     currentSection.value = 'menu'
     selectedUserForProfile.value = null
     routeUserProfileError.value = null
+    void router.replace({ name: 'operations' })
     return
   }
 
@@ -491,7 +486,7 @@ function syncRouteToSection() {
     currentSection.value = 'menu'
     selectedUserForProfile.value = null
     routeUserProfileError.value = null
-    void router.replace({ name: 'admin' })
+    void router.replace({ name: 'operations' })
     return
   }
 
@@ -513,12 +508,14 @@ function syncRouteToSection() {
     return
   }
 
+  // `/admin` itself now redirects to the Operations hub, so an unmapped or
+  // unauthorized section never falls back to a stale admin menu.
   cancelRouteUserProfileRequest()
   clearUserDirectoryScrollRestore()
-  if (currentSection.value !== 'menu') {
-    currentSection.value = 'menu'
-    selectedUserForProfile.value = null
-  }
+  currentSection.value = 'menu'
+  selectedUserForProfile.value = null
+  routeUserProfileError.value = null
+  void router.replace({ name: 'operations' })
 }
 
 function cancelRouteUserProfileRequest() {
@@ -634,43 +631,48 @@ watch(
   { deep: true },
 )
 
-function goToMenu() {
+function goToOperations() {
   cancelRouteUserProfileRequest()
   clearUserDirectoryScrollRestore()
   currentSection.value = 'menu'
   selectedUserForProfile.value = null
   routeUserProfileError.value = null
   isLoadingRouteUserProfile.value = false
-  popBackState()
-  if (shouldClearRouteUserProfile()) {
-    void router.replace({ name: 'admin' })
-  }
+  void router.replace({ name: 'operations' })
 }
 
 function handleAdminSubviewReturn() {
-  if (!isUserDirectoryProfileSubview.value) {
-    goToMenu()
+  if (isUserDirectoryProfileSubview.value) {
+    // L3 (profile) always returns to the L2 directory and keeps the captured
+    // list offset authoritative until UserManager accepts its next response.
+    captureUserDirectoryScroll(false)
+    queueUserDirectoryScrollRestore()
+    cancelRouteUserProfileRequest()
+    selectedUserForProfile.value = null
+    routeUserProfileError.value = null
+    void router.push({
+      name: 'admin-users',
+      query: buildUserDirectoryRouteQuery(),
+    })
     return
   }
 
-  captureUserDirectoryScroll(false)
-  queueUserDirectoryScrollRestore()
+  // L2 admin sub-routes return to the Operations hub through history-aware
+  // navigation; Vue Router owns the route-level back stack.
   cancelRouteUserProfileRequest()
+  clearUserDirectoryScrollRestore()
   selectedUserForProfile.value = null
   routeUserProfileError.value = null
-  popBackState()
-  void router.push({
-    name: 'admin-users',
-    query: buildUserDirectoryRouteQuery(),
-  })
+  isLoadingRouteUserProfile.value = false
+  goBack()
 }
 
 function handleNavigate(section: string, data?: any) {
   if (routeAdminSections.has(section) && !canAccessAdminSection(section)) {
-    goToMenu()
+    goToOperations()
     return
   }
-  
+
   if (section === 'user_profile' && data) {
     const normalizedId = Number(data.id ?? data.user_id)
     if (!Number.isInteger(normalizedId) || normalizedId <= 0) {
@@ -681,10 +683,6 @@ function handleNavigate(section: string, data?: any) {
     // shared scroll container and emit an intermediate scroll event; keep the
     // captured route context authoritative through the transition.
     queueUserDirectoryScrollRestore()
-    if (currentSection.value !== 'menu') {
-      // تغییر ساب‌پیج — جایگزینی state قبلی
-      popBackState()
-    }
     cancelRouteUserProfileRequest()
     selectedUserForProfile.value = null
     routeUserProfileError.value = null
@@ -695,86 +693,44 @@ function handleNavigate(section: string, data?: any) {
       params: { id: String(normalizedId) },
       query: buildUserDirectoryRouteQuery(),
     })
-    pushBackState(() => {
-      currentSection.value = 'menu'
-      selectedUserForProfile.value = null
-    })
     return
   }
-  
-  if (section === 'admin_panel') {
-    goToMenu()
-  } else {
-    const isEnteringUserDirectoryFromMenu =
-      section === 'manage_users' && currentSection.value === 'menu'
-    if (isEnteringUserDirectoryFromMenu) {
-      if (isMenuUserDirectoryNavigationPending) return
-      isMenuUserDirectoryNavigationPending = true
-      // Let the native destination own the first UserManager mount. Rendering
-      // the list while /admin is still active can overlap the outgoing and
-      // incoming AdminView instances during the route transition.
-      void Promise.resolve(router.push(getAdminRouteForSection(section))).then(
-        () => {
-          if (!isAdminUserDirectoryRoute()) {
-            isMenuUserDirectoryNavigationPending = false
-          }
-        },
-        () => {
-          isMenuUserDirectoryNavigationPending = false
-        },
-      )
-      pushBackState(() => {
-        currentSection.value = 'menu'
-        selectedUserForProfile.value = null
-      })
-      return
-    }
 
-    const isReturningFromUserProfile =
-      section === 'manage_users' && currentSection.value === 'user_profile'
-    if (isReturningFromUserProfile) {
-      // UserProfile can also request the directory return (for example after a
-      // bounded action). Keep its captured list context locked until the
-      // incoming directory has accepted a response, just like the shell back
-      // control above.
-      queueUserDirectoryScrollRestore()
-      popBackState()
-      cancelRouteUserProfileRequest()
-      selectedUserForProfile.value = null
-      routeUserProfileError.value = null
-      void router.push(getAdminRouteForSection(section))
-      pushBackState(() => {
-        currentSection.value = 'menu'
-        selectedUserForProfile.value = null
-      })
-      return
-    }
-    if (currentSection.value === 'user_profile') {
-      clearUserDirectoryScrollRestore()
-    }
-    if (currentSection.value !== 'menu') {
-      // تغییر ساب‌پیج — جایگزینی state قبلی
-      popBackState()
-    }
-    if (currentSection.value === 'user_profile') {
-      cancelRouteUserProfileRequest()
-      selectedUserForProfile.value = null
-      routeUserProfileError.value = null
-    }
-    currentSection.value = section
-    void router.push(getAdminRouteForSection(section))
-    pushBackState(() => {
-      currentSection.value = 'menu'
-      selectedUserForProfile.value = null
-    })
+  if (section === 'admin_panel') {
+    goToOperations()
+    return
   }
+
+  const isReturningFromUserProfile =
+    section === 'manage_users' && currentSection.value === 'user_profile'
+  if (isReturningFromUserProfile) {
+    // UserProfile can also request the directory return (for example after a
+    // bounded action). Keep its captured list context locked until the
+    // incoming directory has accepted a response, just like the shell back
+    // control above.
+    queueUserDirectoryScrollRestore()
+    cancelRouteUserProfileRequest()
+    selectedUserForProfile.value = null
+    routeUserProfileError.value = null
+    void router.push(getAdminRouteForSection(section))
+    return
+  }
+
+  if (currentSection.value === 'user_profile') {
+    clearUserDirectoryScrollRestore()
+    cancelRouteUserProfileRequest()
+    selectedUserForProfile.value = null
+    routeUserProfileError.value = null
+  }
+  currentSection.value = section
+  void router.push(getAdminRouteForSection(section))
 }
 
 watch(
   () => currentSection.value,
   (section) => {
     if ((section === 'settings' || section === 'admin_messages') && !canAccessSystemSettings.value) {
-      goToMenu()
+      goToOperations()
     }
   }
 )
@@ -792,108 +748,105 @@ function handleOpenPublicProfile(payload?: { id?: number; account_name?: string 
 }
 
 onUnmounted(() => {
-  isMenuUserDirectoryNavigationPending = false
   cancelRouteUserProfileRequest()
   clearUserDirectoryScrollRestore()
   userDirectoryScrollTarget?.removeEventListener('scroll', handleUserDirectoryScroll)
   userDirectoryScrollTarget = null
-  clearBackStack()
 })
 </script>
 
 <template>
   <AppPage>
     <div class="admin-view">
-      <template v-if="currentSection === 'menu'">
-        <AppPageHeader
-          eyebrow="مدیریت پروژه"
-          title="مرکز مدیریت"
-        />
-        <AdminPanel @navigate="handleNavigate" />
-      </template>
-
-      <template v-else>
-        <section class="admin-subview-shell">
-          <div class="admin-subview-nav">
+      <section v-if="hasRenderableSection" class="admin-subview-shell">
+        <AppTopBar class="admin-subview-topbar" :title="currentSectionMeta.title" sticky>
+          <template #leading>
             <AppBackButton
               class="admin-subview-return"
               :label="adminSubviewReturnLabel"
               @click="handleAdminSubviewReturn"
             />
-            <h1 class="admin-subview-title">{{ currentSectionMeta.title }}</h1>
-          </div>
-          <CreateChannelView
-            v-if="currentSection === 'create_channel'"
+          </template>
+        </AppTopBar>
+
+        <CreateChannelView
+          v-if="currentSection === 'create_channel'"
+          :apiBaseUrl="apiBaseUrl"
+          :jwtToken="jwtToken"
+          :currentUserId="currentUserId"
+          @open-public-profile="handleOpenPublicProfile"
+        />
+
+        <AppSectionCard v-else class="admin-subview-card">
+          <CreateInvitationView
+            v-if="currentSection === 'create_invitation'"
             :apiBaseUrl="apiBaseUrl"
             :jwtToken="jwtToken"
-            @open-public-profile="handleOpenPublicProfile"
           />
-          <AppSectionCard v-else class="admin-subview-card">
 
-            <transition name="fade" mode="out-in">
-              <CreateInvitationView
-                v-if="currentSection === 'create_invitation'"
-                :apiBaseUrl="apiBaseUrl"
-                :jwtToken="jwtToken"
-              />
+          <CommodityManager
+            v-else-if="currentSection === 'manage_commodities'"
+            :apiBaseUrl="apiBaseUrl"
+            :jwtToken="jwtToken"
+            @navigate="handleNavigate"
+          />
 
-              <CommodityManager
-                v-else-if="currentSection === 'manage_commodities'"
-                :apiBaseUrl="apiBaseUrl"
-                :jwtToken="jwtToken"
-                @navigate="handleNavigate"
-              />
+          <UserManager
+            v-else-if="currentSection === 'manage_users'"
+            :apiBaseUrl="apiBaseUrl"
+            :jwtToken="jwtToken"
+            :query="userDirectoryQuery"
+            @navigate="handleNavigate"
+            @query-change="handleUserDirectoryQueryChange"
+            @settled="handleUserDirectorySettled"
+          />
 
-              <UserManager
-                v-else-if="currentSection === 'manage_users'"
-                :apiBaseUrl="apiBaseUrl"
-                :jwtToken="jwtToken"
-                :query="userDirectoryQuery"
-                @navigate="handleNavigate"
-                @query-change="handleUserDirectoryQueryChange"
-                @settled="handleUserDirectorySettled"
-              />
+          <AdminMessagesView
+            v-else-if="currentSection === 'admin_messages' && canAccessSystemSettings"
+          />
 
-              <AdminMessagesView
-                v-else-if="currentSection === 'admin_messages' && canAccessSystemSettings"
-              />
+          <UserProfile
+            v-else-if="currentSection === 'user_profile' && selectedUserForProfile"
+            :user="selectedUserForProfile"
+            :isAdminView="true"
+            :apiBaseUrl="apiBaseUrl"
+            :jwtToken="jwtToken"
+            @navigate="handleNavigate"
+          />
 
-              <UserProfile
-                v-else-if="currentSection === 'user_profile' && selectedUserForProfile"
-                :user="selectedUserForProfile"
-                :isAdminView="true"
-                :apiBaseUrl="apiBaseUrl"
-                :jwtToken="jwtToken"
-                @navigate="handleNavigate"
-              />
+          <AppLoadingState
+            v-else-if="currentSection === 'user_profile' && isLoadingRouteUserProfile"
+            label="در حال بارگذاری پروفایل کاربر"
+          />
 
-              <AppLoadingState
-                v-else-if="currentSection === 'user_profile' && isLoadingRouteUserProfile"
-                label="در حال بارگذاری پروفایل کاربر"
-              />
+          <AppErrorState
+            v-else-if="currentSection === 'user_profile' && routeUserProfileError"
+            class="admin-route-profile-error"
+            :title="routeUserProfileError.title"
+            :message="routeUserProfileError.message"
+          >
+            <template #actions>
+              <AppButton type="button" variant="secondary" @click="retryRouteUserProfile">
+                تلاش مجدد
+              </AppButton>
+            </template>
+          </AppErrorState>
 
-              <AppErrorState
-                v-else-if="currentSection === 'user_profile' && routeUserProfileError"
-                class="admin-route-profile-error"
-                :title="routeUserProfileError.title"
-                :message="routeUserProfileError.message"
-              >
-                <template #actions>
-                  <AppButton type="button" variant="secondary" @click="retryRouteUserProfile">
-                    تلاش مجدد
-                  </AppButton>
-                </template>
-              </AppErrorState>
+          <TradingSettings
+            v-else-if="currentSection === 'settings' && canAccessSystemSettings"
+            :apiBaseUrl="apiBaseUrl"
+            :jwtToken="jwtToken"
+          />
+        </AppSectionCard>
+      </section>
 
-              <TradingSettings
-                v-else-if="currentSection === 'settings' && canAccessSystemSettings"
-                :apiBaseUrl="apiBaseUrl"
-                :jwtToken="jwtToken"
-              />
-            </transition>
-          </AppSectionCard>
-        </section>
-      </template>
+      <!-- `/admin` redirects to the Operations hub; render an inert placeholder
+           while that replace resolves instead of a stale admin menu. -->
+      <AppLoadingState
+        v-else
+        class="admin-shell-pending"
+        label="در حال انتقال به مرکز عملیات"
+      />
     </div>
   </AppPage>
 </template>
@@ -902,50 +855,44 @@ onUnmounted(() => {
 .admin-view {
   display: flex;
   flex-direction: column;
-  gap: var(--ds-section-gap);
+  min-inline-size: 0;
+  color: var(--md-sys-color-on-surface);
 }
 
 .admin-subview-shell {
   display: flex;
   flex-direction: column;
-  gap: 0.9rem;
+  gap: 0.75rem;
+  min-inline-size: 0;
+  inline-size: 100%;
+}
+
+.admin-subview-topbar {
+  padding-inline: 0;
+  margin-block-end: 0.25rem;
+  border-block-end: 1px solid var(--md-sys-color-outline-variant);
+}
+
+.admin-subview-return {
+  min-inline-size: 48px;
+  min-block-size: 48px;
 }
 
 .admin-subview-card {
-  min-width: 0;
+  min-inline-size: 0;
   background: transparent;
   border: 0;
-  box-shadow: none;
+  border-radius: var(--md-sys-shape-corner-large);
+  box-shadow: var(--md-sys-elevation-level0);
 }
 
 .admin-subview-card :deep(.ui-section-card__body) {
   padding: 0;
 }
 
-.admin-subview-nav {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-  min-height: var(--ds-native-row-min-height, 48px);
-}
-
-.admin-subview-title {
-  margin: 0;
-  min-width: 0;
-  color: var(--ds-text-primary);
-  font-size: var(--ds-native-title-size);
-  font-weight: 800;
-  line-height: 1.25;
-}
-
-.fade-enter-active,
-.fade-leave-active {
-  transition: opacity 0.2s ease;
-}
-
-.fade-enter-from,
-.fade-leave-to {
-  opacity: 0;
+.admin-shell-pending {
+  margin-block: 1rem;
+  color: var(--md-sys-color-on-surface-variant);
 }
 
 @media (max-width: 767px) {

@@ -133,21 +133,21 @@ async function save() {
 
 .overtime-pref__copy h3 {
   margin: 0 0 0.35rem;
-  font-size: var(--ds-font-md);
+  font-size: var(--md-sys-typescale-title-small-size);
   font-weight: 700;
-  color: var(--ds-text-primary);
+  color: var(--md-sys-color-on-surface);
 }
 
 .overtime-pref__copy p {
   margin: 0;
-  font-size: var(--ds-font-sm);
-  line-height: 1.55;
-  color: var(--ds-text-secondary);
+  font-size: var(--md-sys-typescale-body-small-size);
+  line-height: 1.7;
+  color: var(--md-sys-color-on-surface-variant);
 }
 
 .overtime-pref__current {
   margin-top: 0.45rem !important;
-  color: var(--ds-primary-700) !important;
+  color: var(--md-sys-color-primary) !important;
   font-weight: 600;
 }
 
@@ -161,15 +161,15 @@ async function save() {
 .overtime-pref__detail,
 .overtime-pref__error {
   margin: 0;
-  font-size: 0.8rem;
-  line-height: 1.5;
+  font-size: var(--md-sys-typescale-label-medium-size);
+  line-height: 1.6;
 }
 
 .overtime-pref__detail {
-  color: var(--ds-success-700);
+  color: var(--md-ext-color-success);
 }
 
 .overtime-pref__error {
-  color: var(--ds-danger-700);
+  color: var(--md-sys-color-error);
 }
 </style>

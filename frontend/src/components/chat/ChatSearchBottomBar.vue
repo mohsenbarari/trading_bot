@@ -66,10 +66,11 @@ const emit = defineEmits<{
   display: flex;
   align-items: center;
   justify-content: space-between;
-  height: 56px;
-  background: white;
-  padding: 0 12px;
-  border-top: 1px solid var(--messenger-border-subtle, rgba(60, 60, 67, 0.18));
+  min-height: 56px;
+  background: var(--md-sys-color-surface-container-low);
+  color: var(--md-sys-color-on-surface);
+  padding: 0 12px env(safe-area-inset-bottom, 0px);
+  border-top: 1px solid var(--md-sys-color-outline-variant);
   width: 100%;
   flex-shrink: 0;
   direction: rtl;
@@ -77,9 +78,9 @@ const emit = defineEmits<{
 
 .search-count-badge {
   font-size: 14px;
-  color: #555;
+  color: var(--md-sys-color-on-surface-variant);
   font-weight: 500;
-  background: #f1f2f6;
+  background: var(--md-sys-color-surface-container);
   padding: 4px 12px;
   border-radius: 12px;
   direction: rtl; /* For Persian text */
@@ -100,23 +101,25 @@ const emit = defineEmits<{
   align-items: center;
   justify-content: center;
   border-radius: 50%;
-  transition: background 0.2s;
-  color: #707579;
-  width: var(--ds-native-row-min-height, 48px);
-  height: var(--ds-native-row-min-height, 48px);
+  transition: background var(--messenger-motion-fast, 120ms) ease;
+  color: var(--md-sys-color-on-surface-variant);
+  width: var(--messenger-touch-target, 48px);
+  height: var(--messenger-touch-target, 48px);
+  min-width: var(--messenger-touch-target, 48px);
+  min-height: var(--messenger-touch-target, 48px);
 }
 
 .nav-btn:hover {
-  background: rgba(0, 0, 0, 0.05);
+  background: color-mix(in srgb, var(--md-sys-color-on-surface) 8%, transparent);
 }
 
 .nav-btn:active {
-  background: rgba(0, 0, 0, 0.1);
-  color: var(--messenger-accent, #f59e0b);
+  background: color-mix(in srgb, var(--md-sys-color-on-surface) 14%, transparent);
+  color: var(--md-sys-color-primary);
 }
 
 .nav-btn:focus-visible {
-  outline: 3px solid rgba(180, 83, 9, 0.42);
+  outline: 3px solid color-mix(in srgb, var(--md-sys-color-primary) 60%, transparent);
   outline-offset: 2px;
 }
 
@@ -127,5 +130,11 @@ const emit = defineEmits<{
 
 .toggle-list-btn {
   margin-left: 8px; /* Give some visual separation */
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .nav-btn {
+    transition: none;
+  }
 }
 </style>

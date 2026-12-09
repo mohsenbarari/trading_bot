@@ -38,6 +38,8 @@ import {
   MARKET_HISTORY_UNIFORM_LIVE_KIND,
   MARKET_SECURITY_TYPE_ONLY_ALLOWED_PATHS,
   MARKET_SECURITY_TYPE_ONLY_KIND,
+  NATIVE_M3_MARKET_KIND,
+  NATIVE_M3_MARKET_EVIDENCE,
   MARKET_OVERTIME_REQUESTER_ACK_ALLOWED_PATHS,
   MARKET_OVERTIME_REQUESTER_ACK_KIND,
   STAGE6_MESSENGER_URL_PRIVACY_ALLOWED_PATHS,
@@ -48,6 +50,11 @@ import {
   NATIVE_APP_MESSENGER_VISUAL_KIND,
   NATIVE_APP_ADMIN_MESSAGES_VISUAL_KIND,
   NATIVE_APP_TRADING_SETTINGS_VISUAL_KIND,
+  NATIVE_M3_ADMIN_MESSAGES_KIND,
+  NATIVE_M3_TRADING_SETTINGS_KIND,
+  NATIVE_M3_CREATE_CHANNEL_KIND,
+  NATIVE_M3_CREATE_CHANNEL_SHA256,
+  NATIVE_M3_MESSENGER_KIND,
   STAGE4_BASE_COMMIT,
   STAGE4_BASE_TREE,
   STAGE4_ROUTE_CONTRACT_PATH,
@@ -69,8 +76,7 @@ import {
 } from './lib/stage4-protected-surface-guard.mjs'
 import {
   DASHBOARD_MARKET_REGION_PATH,
-  DASHBOARD_MARKET_REGION_SHA256,
-  dashboardMarketRegionEvidence,
+  resolveDashboardMarketRegionDisposition,
 } from './lib/stage3-protected-region-guard.mjs'
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url))
@@ -95,14 +101,9 @@ try {
     readFileEntries(repoRoot, ownedPaths.messenger),
   )
 
-  const dashboard = dashboardMarketRegionEvidence(
+  const dashboard = resolveDashboardMarketRegionDisposition(
     readRepoFile(DASHBOARD_MARKET_REGION_PATH, 'utf8'),
-  )
-  if (dashboard.sha256 !== DASHBOARD_MARKET_REGION_SHA256) {
-    throw new Error(
-      `Home market region drift: ${DASHBOARD_MARKET_REGION_SHA256} -> ${dashboard.sha256}`,
-    )
-  }
+  ).evidence
 
   const adminMessages = resolveAdminMessagesDisposition(readRepoFile(ADMIN_MESSAGES_PATH))
   const tradingSettings = resolveTradingSettingsDisposition(readRepoFile(TRADING_SETTINGS_PATH))
@@ -189,6 +190,10 @@ try {
     console.log(
       `PASS Market uniform live-history disposition (exact ${MARKET_HISTORY_UNIFORM_LIVE_ALLOWED_PATHS.length}-file overlay; ${market.evidence.count} files, ${market.evidence.contentBytes} bytes, ${market.evidence.pathSetSha256}, ${market.evidence.sha256})`,
     )
+  } else if (market.kind === NATIVE_M3_MARKET_KIND) {
+    console.log(
+      `PASS ${NATIVE_M3_MARKET_KIND} (exact ${NATIVE_M3_MARKET_EVIDENCE.count}-file Gold M3 Market overlay; ${market.evidence.count} files, ${market.evidence.contentBytes} bytes, ${market.evidence.pathSetSha256}, ${market.evidence.sha256})`,
+    )
   } else if (market.kind === MARKET_SECURITY_TYPE_ONLY_KIND) {
     console.log(
       `PASS Market security exact type-only disposition (exact ${MARKET_SECURITY_TYPE_ONLY_ALLOWED_PATHS.length}-file overlay; ${market.evidence.count} files, ${market.evidence.contentBytes} bytes, ${market.evidence.pathSetSha256}, ${market.evidence.sha256})`,
@@ -216,6 +221,14 @@ try {
     console.log(
       `PASS native-app-messenger-visual-v1 (${messenger.evidence.count} files, ${messenger.evidence.contentBytes} bytes, ${messenger.evidence.pathSetSha256}, ${messenger.evidence.sha256})`,
     )
+  } else if (messenger.kind === NATIVE_M3_CREATE_CHANNEL_KIND) {
+    console.log(
+      `PASS native-m3-create-channel-v1 (exact CreateChannelView.vue ${NATIVE_M3_CREATE_CHANNEL_SHA256} inside byte-locked ${messenger.evidence.count} files, ${messenger.evidence.contentBytes} bytes, ${messenger.evidence.pathSetSha256}, ${messenger.evidence.sha256})`,
+    )
+  } else if (messenger.kind === NATIVE_M3_MESSENGER_KIND) {
+    console.log(
+      `PASS native-m3-messenger-v1 (:root M3 token bridge, P0-1 v-html-free ChatSearchGlobalList, exact ${messenger.evidence.count} files, ${messenger.evidence.contentBytes} bytes, ${messenger.evidence.pathSetSha256}, ${messenger.evidence.sha256})`,
+    )
   } else {
     throw new Error(`unsupported Messenger runtime disposition: ${String(messenger.kind)}`)
   }
@@ -227,6 +240,10 @@ try {
   } else if (adminMessages.kind === NATIVE_APP_ADMIN_MESSAGES_VISUAL_KIND) {
     console.log(
       `PASS native-app-admin-messages-visual-v1 (${adminMessages.sha256}; Stage 4 baseline ${ADMIN_MESSAGES_SHA256} retained)`,
+    )
+  } else if (adminMessages.kind === NATIVE_M3_ADMIN_MESSAGES_KIND) {
+    console.log(
+      `PASS native-m3-admin-messages-v1 (${adminMessages.sha256}; Stage 4 baseline ${ADMIN_MESSAGES_SHA256} and native-app-admin-messages-visual-v1 retained)`,
     )
   } else {
     throw new Error(`unsupported AdminMessages disposition: ${String(adminMessages.kind)}`)
@@ -240,6 +257,10 @@ try {
   } else if (tradingSettings.kind === NATIVE_APP_TRADING_SETTINGS_VISUAL_KIND) {
     console.log(
       `PASS native-app-trading-settings-visual-v1 (${tradingSettings.sha256}; Stage 4 baseline ${TRADING_SETTINGS_SHA256} retained)`,
+    )
+  } else if (tradingSettings.kind === NATIVE_M3_TRADING_SETTINGS_KIND) {
+    console.log(
+      `PASS native-m3-trading-settings-v1 (${tradingSettings.sha256}; Stage 4 baseline ${TRADING_SETTINGS_SHA256} and native-app-trading-settings-visual-v1 retained)`,
     )
   } else {
     throw new Error(`unsupported TradingSettings disposition: ${String(tradingSettings.kind)}`)

@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { createPinia, setActivePinia } from 'pinia'
 import { mount } from '@vue/test-utils'
 import { nextTick, TransitionGroup } from 'vue'
@@ -8,6 +10,11 @@ import {
   resetSecurityLayerStateForTests,
   setSecurityLayerActive,
 } from '../utils/securityLayerState'
+
+const appToastsSource = readFileSync(
+  resolve(process.cwd(), 'src/components/AppToasts.vue'),
+  'utf8',
+)
 
 const routerPushMock = vi.fn()
 const routerReplaceMock = vi.fn()
@@ -149,7 +156,7 @@ describe('AppToasts.vue', () => {
     expect(wrapper.get('.ui-v2-toast-dismiss').attributes('aria-label')).toBe('بستن اعلان')
   })
 
-  it('keeps legacy transition, semantics, and security-layer behavior outside the V2 shell', async () => {
+  it('keeps legacy transition naming while the snackbar stays accessible and blocked', async () => {
     const store = useNotificationStore()
     store.activeToasts = [{ id: 13, title: 'اعلان قدیمی', body: 'متن', kind: 'app' }]
 
@@ -159,14 +166,30 @@ describe('AppToasts.vue', () => {
     expect(wrapper.get('.toast-card-floating').attributes('style')).toContain(
       'all 0.5s cubic-bezier',
     )
-    expect(wrapper.get('.close-btn-minimal').attributes('aria-label')).toBeUndefined()
-    expect(wrapper.get('.close-btn-minimal').attributes('type')).toBeUndefined()
+    expect(wrapper.get('.close-btn-minimal').attributes('aria-label')).toBe('بستن اعلان')
+    expect(wrapper.get('.close-btn-minimal').attributes('type')).toBe('button')
+    expect(wrapper.get('.app-toast-layer').classes()).not.toContain('ui-v2-toast-layer')
     expect(wrapper.find('[class*="ui-v2-toast"]').exists()).toBe(false)
 
     setSecurityLayerActive('session-approval', true)
     await nextTick()
+    expect(wrapper.attributes('aria-hidden')).toBe('true')
+    expect(wrapper.attributes()).toHaveProperty('inert')
+
+    setSecurityLayerActive('session-approval', false)
+    await nextTick()
     expect(wrapper.attributes('aria-hidden')).toBeUndefined()
     expect(wrapper.attributes('inert')).toBeUndefined()
+  })
+
+  it('declares the M3 snackbar surface tokens and reduced-motion collapse', () => {
+    expect(appToastsSource).toContain('top: calc(1rem + var(--ds-safe-area-top, 0px))')
+    expect(appToastsSource).toContain('z-index: var(--md-sys-z-snackbar, 180)')
+    expect(appToastsSource).toContain('width: 48px')
+    expect(appToastsSource).toContain('height: 48px')
+    expect(appToastsSource).toContain('color: currentColor')
+    expect(appToastsSource).toContain('v-ripple')
+    expect(appToastsSource).toContain('@media (prefers-reduced-motion: reduce)')
   })
 
   it('makes the toast layer inert and hidden from assistive technology during a security choice', async () => {
@@ -181,7 +204,7 @@ describe('AppToasts.vue', () => {
     expect(layer.attributes('aria-hidden')).toBe('true')
     expect(layer.attributes()).toHaveProperty('inert')
     expect(layer.classes()).toContain('ui-v2-toast-layer--blocked')
-    expect(layer.classes()).toContain('z-[9999]')
+    expect(layer.classes()).toContain('app-toast-layer')
 
     setSecurityLayerActive('session-approval', false)
     await nextTick()

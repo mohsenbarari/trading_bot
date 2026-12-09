@@ -342,6 +342,47 @@ function updateReducedMotionPreference() {
   prefersReducedMotion.value = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false
 }
 
+const DESKTOP_SPLIT_QUERY = '(min-width: 1024px)'
+const isDesktopSplit = ref(false)
+let desktopSplitMediaQuery: MediaQueryList | null = null
+
+function applyDesktopSplitPreference(matches: boolean) {
+  isDesktopSplit.value = matches === true
+}
+
+function updateDesktopSplitFromViewport() {
+  if (typeof window === 'undefined') return
+  const mediaQuery = window.matchMedia?.(DESKTOP_SPLIT_QUERY)
+  if (!mediaQuery) {
+    // Harnesses without matchMedia (older Vitest suites, SSR) stay single-pane.
+    applyDesktopSplitPreference(false)
+    return
+  }
+  applyDesktopSplitPreference(mediaQuery.matches)
+}
+
+function bindDesktopSplitListener() {
+  if (typeof window === 'undefined') return
+  unbindDesktopSplitListener()
+  const mediaQuery = window.matchMedia?.(DESKTOP_SPLIT_QUERY)
+  if (!mediaQuery) {
+    applyDesktopSplitPreference(false)
+    return
+  }
+  desktopSplitMediaQuery = mediaQuery
+  applyDesktopSplitPreference(mediaQuery.matches)
+  mediaQuery.addEventListener?.('change', handleDesktopSplitChange)
+}
+
+function handleDesktopSplitChange(event: MediaQueryListEvent) {
+  applyDesktopSplitPreference(event.matches)
+}
+
+function unbindDesktopSplitListener() {
+  desktopSplitMediaQuery?.removeEventListener?.('change', handleDesktopSplitChange)
+  desktopSplitMediaQuery = null
+}
+
 function bindOverlayBackState(source: () => boolean, onBack: () => void, consumeProgrammaticClose?: () => boolean) {
   let backStateActive = false
   let closingFromBack = false
@@ -2733,9 +2774,9 @@ function showInlineToast(text: string) {
   toast.textContent = text
   toast.style.cssText = [
     'position:fixed', 'left:50%', 'bottom:90px', 'transform:translateX(-50%)',
-    'background:rgba(40,40,40,0.94)', 'color:#fff', 'padding:10px 16px',
+    'background:var(--md-sys-color-inverse-surface)', 'color:var(--md-sys-color-inverse-on-surface)', 'padding:10px 16px',
     'border-radius:10px', 'font-size:13px', 'z-index:2147483600',
-    'max-width:88vw', 'text-align:center', 'box-shadow:0 4px 18px rgba(0,0,0,0.25)',
+    'max-width:88vw', 'text-align:center', 'box-shadow:var(--md-sys-elevation-level3)',
     'direction:rtl', 'font-family:inherit', 'pointer-events:none',
     'transition:opacity .25s ease', 'opacity:1',
   ].join(';')
@@ -3473,6 +3514,7 @@ watch(() => timelineRenderBudget.value.itemCount, (itemCount) => {
 onMounted(async () => {
   isLoading.value = true
   updateReducedMotionPreference()
+  bindDesktopSplitListener()
 
   if (props.targetUserId) {
     isLoading.value = false
@@ -3868,6 +3910,7 @@ onUnmounted(() => {
   messagesContainerResizeObserver?.disconnect()
   messagesContainerResizeObserver = null
   window.removeEventListener('resize', updateIsMobile)
+  unbindDesktopSplitListener()
   offGlobalWs(WS_NOTIFICATION_EVENTS.sessionRecoveryUpdate, handleRecoveryRealtimeUpdate)
   stopPolling()
   stopStatusPolling()
@@ -4074,6 +4117,7 @@ defineExpose({
     <div
       v-if="selectedUserId && pinnedMessage"
       class="pinned-message-banner"
+      :class="{ 'pinned-message-banner--split': isDesktopSplit }"
     >
       <button
         type="button"
@@ -4116,29 +4160,34 @@ defineExpose({
       <button type="button" @click="error = ''; loadConversations()">تلاش مجدد</button>
     </div>
 
-    <ConversationListContainer
-      v-else-if="!selectedUserId"
-      :isSearchActive="isSearchActive"
-      :selectedUserId="selectedUserId"
-      :searchResults="searchResults"
-      :searchQuery="searchQuery"
-      :conversations="sortedConversations"
-      :currentUserId="currentUserId"
-      :typingUsers="typingUsers"
-      :activityTextByConversation="activityTextByConversation"
-      :apiBaseUrl="apiBaseUrl"
-      :canStartNewConversation="canStartNewConversation"
-      @select-result="handleSearchResultClick"
-      @select-conversation="selectConversation"
-      @conversation-action="handleConversationAction"
-      @new-conversation="openNewConversation"
-    />
+    <div v-else class="chat-workspace" :class="{ 'chat-workspace--split': isDesktopSplit }">
+      <div v-if="!selectedUserId || isDesktopSplit" class="chat-workspace__sidebar">
+        <ConversationListContainer
+          :isSearchActive="isSearchActive"
+          :selectedUserId="selectedUserId"
+          :searchResults="searchResults"
+          :searchQuery="searchQuery"
+          :conversations="sortedConversations"
+          :currentUserId="currentUserId"
+          :typingUsers="typingUsers"
+          :activityTextByConversation="activityTextByConversation"
+          :apiBaseUrl="apiBaseUrl"
+          :canStartNewConversation="canStartNewConversation"
+          :desktopSplit="isDesktopSplit"
+          @select-result="handleSearchResultClick"
+          @select-conversation="selectConversation"
+          @conversation-action="handleConversationAction"
+          @new-conversation="openNewConversation"
+        />
+      </div>
 
-    <ChatRoomContainer
-      v-else
-      :state="chatRoomContainerState"
-      :handlers="chatRoomContainerHandlers"
-    />
+      <div v-if="selectedUserId || isDesktopSplit" class="chat-workspace__main">
+        <ChatRoomContainer
+          :state="chatRoomContainerState"
+          :handlers="chatRoomContainerHandlers"
+        />
+      </div>
+    </div>
 
     <!-- New Conversation Search Modal (outside v-if/v-else chain so it's always available) -->
     <ChatNewConversationModal
@@ -4232,6 +4281,7 @@ defineExpose({
 
 <style scoped>
 .chat-view {
+  --messenger-desktop-sidebar-width: 340px;
   position: fixed;
   top: 0;
   left: 0;
@@ -4240,23 +4290,70 @@ defineExpose({
   display: flex;
   flex-direction: column;
   padding-top: env(safe-area-inset-top, 0px);
-  background-color: var(--messenger-surface-page, #f2f2f7);
+  background-color: var(--messenger-surface-page, var(--md-sys-color-surface));
+  color: var(--messenger-text-strong, var(--md-sys-color-on-surface));
   z-index: 100;
+}
+
+/* Single-pane (mobile / <1024px) workspace wrapper. */
+.chat-workspace {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  position: relative;
+}
+
+.chat-workspace__sidebar,
+.chat-workspace__main {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  position: relative;
+}
+
+/* Desktop >=1024px 2-pane split: RTL sidebar (right) + conversation pane. */
+@media (min-width: 1024px) {
+  .chat-workspace--split {
+    display: grid;
+    grid-template-columns: var(--messenger-desktop-sidebar-width, 340px) minmax(0, 1fr);
+    align-items: stretch;
+  }
+
+  .chat-workspace--split .chat-workspace__sidebar {
+    border-inline-end: 1px solid var(--md-sys-color-outline-variant);
+    overflow: hidden;
+  }
+
+  .chat-workspace--split .chat-workspace__main {
+    min-width: 0;
+  }
+
+  .pinned-message-banner--split {
+    left: auto;
+    right: auto;
+    inset-inline-start: calc(var(--messenger-desktop-sidebar-width, 340px) + 12px);
+    inset-inline-end: 12px;
+  }
 }
 
 .pinned-message-banner {
   position: absolute;
-  top: 60px;
+  top: calc(var(--messenger-header-height, 56px) + env(safe-area-inset-top, 0px) + 4px);
   left: 12px;
   right: 12px;
   z-index: 980;
   display: flex;
   align-items: center;
   padding: 10px 12px;
-  border: 1px solid rgba(148, 163, 184, 0.18);
-  border-radius: 18px;
-  background: rgba(255, 255, 255, 0.92);
-  box-shadow: 0 12px 24px rgba(15, 23, 42, 0.1);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-large);
+  background: color-mix(in srgb, var(--md-sys-color-surface-container-low) 92%, transparent);
+  box-shadow: var(--md-sys-elevation-level2);
   backdrop-filter: blur(18px);
   text-align: right;
 }
@@ -4279,15 +4376,15 @@ defineExpose({
 
 .pinned-message-open:focus-visible,
 .pinned-message-dismiss:focus-visible {
-  outline: 3px solid rgba(180, 83, 9, 0.44);
+  outline: 3px solid color-mix(in srgb, var(--md-sys-color-primary) 44%, transparent);
   outline-offset: 2px;
 }
 
 .pinned-message-accent {
   width: 4px;
   align-self: stretch;
-  border-radius: 999px;
-  background: linear-gradient(180deg, #f59e0b, #f97316);
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--md-sys-color-primary);
 }
 
 .pinned-message-copy {
@@ -4299,19 +4396,19 @@ defineExpose({
 }
 
 .pinned-message-label {
-  color: #b45309;
+  color: var(--md-sys-color-primary);
   font-size: 0.72rem;
   font-weight: 900;
 }
 
 .pinned-message-meta {
-  color: #0f172a;
+  color: var(--md-sys-color-on-surface);
   font-size: 0.78rem;
   font-weight: 800;
 }
 
 .pinned-message-preview {
-  color: #475569;
+  color: var(--md-sys-color-on-surface-variant);
   font-size: 0.82rem;
   font-weight: 700;
   white-space: nowrap;
@@ -4328,15 +4425,16 @@ defineExpose({
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: #64748b;
-  background: rgba(241, 245, 249, 0.92);
+  color: var(--md-sys-color-on-surface-variant);
+  background: var(--md-sys-color-surface-container-high);
+  cursor: pointer;
 }
 
 .channel-manager-overlay {
   position: fixed;
   inset: 0;
   z-index: 2200;
-  background: var(--messenger-overlay-medium, rgba(0, 0, 0, 0.34));
+  background: var(--messenger-overlay-medium, color-mix(in srgb, var(--md-sys-color-scrim) 94%, transparent));
   backdrop-filter: blur(10px);
   display: flex;
   align-items: stretch;
@@ -4346,9 +4444,9 @@ defineExpose({
 
 .channel-manager-sheet {
   width: min(100vw, 560px);
-  height: 100vh;
+  height: 100dvh;
   overflow: hidden;
-  background: var(--messenger-manager-shell-bg, linear-gradient(180deg, #f7fafc 0%, #edf3f8 100%));
+  background: var(--messenger-manager-shell-bg, var(--md-sys-color-surface));
 }
 
 .seen-list-overlay {
@@ -4359,18 +4457,18 @@ defineExpose({
   align-items: flex-end;
   justify-content: center;
   padding: 16px;
-  background: var(--messenger-overlay-medium, rgba(15, 23, 42, 0.28));
+  background: var(--messenger-overlay-medium, color-mix(in srgb, var(--md-sys-color-scrim) 94%, transparent));
   backdrop-filter: blur(8px);
 }
 
 .seen-list-sheet {
   width: min(100%, 420px);
-  max-height: min(72vh, 560px);
+  max-height: min(72dvh, 560px);
   overflow: hidden;
-  border-radius: 22px;
-  border: 1px solid var(--messenger-border-subtle, rgba(148, 163, 184, 0.3));
-  background: var(--messenger-panel-bg, #fff);
-  box-shadow: var(--messenger-shadow-panel, 0 18px 50px rgba(15, 23, 42, 0.16));
+  border-radius: var(--md-sys-shape-corner-extra-large);
+  border: 1px solid var(--messenger-border-subtle, var(--md-sys-color-outline-variant));
+  background: var(--messenger-panel-bg, var(--md-sys-color-surface-container-low));
+  box-shadow: var(--messenger-shadow-panel, var(--md-sys-elevation-level3));
   direction: rtl;
 }
 
@@ -4379,14 +4477,14 @@ defineExpose({
   align-items: center;
   gap: 10px;
   padding: 14px 16px 10px;
-  border-bottom: 1px solid var(--messenger-border-subtle, rgba(148, 163, 184, 0.22));
+  border-bottom: 1px solid var(--messenger-border-subtle, var(--md-sys-color-outline-variant));
 }
 
 .seen-list-header h2 {
   margin: 0;
   font-size: 16px;
   font-weight: 800;
-  color: var(--messenger-text-strong, #0f172a);
+  color: var(--messenger-text-strong, var(--md-sys-color-on-surface));
 }
 
 .seen-list-close {
@@ -4394,8 +4492,8 @@ defineExpose({
   height: 48px;
   border: none;
   border-radius: 50%;
-  background: var(--messenger-action-hover-bg, rgba(15, 23, 42, 0.06));
-  color: var(--messenger-text-secondary, #64748b);
+  background: var(--messenger-action-hover-bg, color-mix(in srgb, var(--md-sys-color-on-surface) 8%, transparent));
+  color: var(--messenger-text-secondary, var(--md-sys-color-on-surface-variant));
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -4403,7 +4501,7 @@ defineExpose({
 }
 
 .seen-list-members {
-  max-height: calc(min(72vh, 560px) - 61px);
+  max-height: calc(min(72dvh, 560px) - 61px);
   overflow-y: auto;
   padding: 6px 0;
 }
@@ -4420,8 +4518,8 @@ defineExpose({
   width: 40px;
   height: 40px;
   border-radius: 50%;
-  background: linear-gradient(135deg, #e0f2fe, #bae6fd);
-  color: #075985;
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -4438,7 +4536,7 @@ defineExpose({
 
 .seen-list-copy strong {
   font-size: 14px;
-  color: var(--messenger-text-strong, #0f172a);
+  color: var(--messenger-text-strong, var(--md-sys-color-on-surface));
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -4446,18 +4544,18 @@ defineExpose({
 
 .seen-list-copy span {
   font-size: 11px;
-  color: var(--messenger-text-secondary, #64748b);
+  color: var(--messenger-text-secondary, var(--md-sys-color-on-surface-variant));
 }
 
 .seen-list-state {
   padding: 30px 18px;
   text-align: center;
   font-size: 13px;
-  color: var(--messenger-text-secondary, #64748b);
+  color: var(--messenger-text-secondary, var(--md-sys-color-on-surface-variant));
 }
 
 .seen-list-state.is-error {
-  color: #b91c1c;
+  color: var(--md-sys-color-error);
 }
 
 @media (min-width: 700px) {
@@ -4467,9 +4565,9 @@ defineExpose({
   }
 
   .channel-manager-sheet {
-    height: min(94vh, 920px);
-    border-radius: var(--messenger-radius-sheet, 28px);
-    box-shadow: var(--messenger-shadow-panel, 0 18px 50px rgba(15, 23, 42, 0.12));
+    height: min(94dvh, 920px);
+    border-radius: var(--messenger-radius-sheet, var(--md-sys-shape-corner-large));
+    box-shadow: var(--messenger-shadow-panel, var(--md-sys-elevation-level3));
   }
 
   .seen-list-overlay {
@@ -4479,7 +4577,7 @@ defineExpose({
 
 .error-state p {
   margin: 0;
-  color: var(--messenger-text-secondary, #64748b);
+  color: var(--messenger-text-secondary, var(--md-sys-color-on-surface-variant));
   font-size: 15px;
   text-align: center;
 }
@@ -4488,23 +4586,15 @@ defineExpose({
   margin-top: 12px;
   min-height: 48px;
   padding: 8px 16px;
-  background: var(--messenger-accent, #f59e0b);
-  color: var(--ds-on-primary, #111827);
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
   border: none;
-  border-radius: 12px;
+  border-radius: var(--md-sys-shape-corner-medium);
   cursor: pointer;
 }
 
-
-
-
-
-
-
-
-
-
-.loading-state, .error-state {
+.loading-state,
+.error-state {
   flex: 1;
   padding-top: 60px;
   width: 100%;
@@ -4514,4 +4604,12 @@ defineExpose({
   align-items: center;
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .pinned-message-banner,
+  .seen-list-sheet,
+  .chat-workspace {
+    transition: none;
+    animation: none;
+  }
+}
 </style>

@@ -1,31 +1,47 @@
 @import "tailwindcss";
+@import "../styles/m3/tokens.css";
+@import "../styles/m3/typography.css";
+@import "../styles/m3/motion.css";
+@import "../styles/m3/surfaces.css";
+@import "../styles/m3/overlays.css";
+@import "../styles/m3/components.css";
 /* @import url('https://fonts.googleapis.com/css2?family=Vazirmatn:wght@100..900&display=swap'); */
 
-/* @theme {
-  --font-sans: 'Vazirmatn', sans-serif;
+@theme {
+  --font-sans: 'Vazirmatn', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Tahoma, Arial, sans-serif;
 
-  --color-primary-50: #fffbf0;
-  --color-primary-100: #fff4c6;
-  --color-primary-200: #ffe688;
-  --color-primary-300: #ffd24d;
-  --color-primary-400: #ffbf1a;
-  --color-primary-500: #f59e0b;
-  --color-primary-600: #d97706;
-  --color-primary-700: #b45309;
-  --color-primary-800: #92400e;
-  --color-primary-900: #78350f;
+  --color-primary-50: #fff8e7;
+  --color-primary-100: var(--md-sys-color-primary-container);
+  --color-primary-200: #f8bd48;
+  --color-primary-300: #d9a03a;
+  --color-primary-400: #b07a17;
+  --color-primary-500: var(--md-sys-color-primary);
+  --color-primary-600: var(--md-sys-color-primary);
+  --color-primary-700: var(--md-sys-color-primary);
+  --color-primary-800: var(--md-sys-color-primary-container);
+  --color-primary-900: var(--md-sys-color-on-primary-container);
 
-  --color-secondary-50: #f8fafc;
-  --color-secondary-100: #f1f5f9;
-  --color-secondary-200: #e2e8f0;
-  --color-secondary-300: #cbd5e1;
-  --color-secondary-400: #94a3b8;
-  --color-secondary-500: #64748b;
-  --color-secondary-600: #475569;
-  --color-secondary-700: #334155;
-  --color-secondary-800: #1e293b;
-  --color-secondary-900: #0f172a;
-} */
+  --color-secondary-50: var(--md-sys-color-surface-container-low);
+  --color-secondary-100: var(--md-sys-color-surface-container);
+  --color-secondary-200: var(--md-sys-color-surface-container-high);
+  --color-secondary-300: var(--md-sys-color-outline-variant);
+  --color-secondary-400: var(--md-sys-color-outline);
+  --color-secondary-500: var(--md-sys-color-secondary);
+  --color-secondary-600: var(--md-sys-color-secondary);
+  --color-secondary-700: var(--md-sys-color-on-secondary-container);
+  --color-secondary-800: var(--md-sys-color-inverse-surface);
+  --color-secondary-900: var(--md-sys-color-on-surface);
+
+  --color-surface-page: var(--md-sys-color-surface);
+  --color-surface-card: var(--md-sys-color-surface-container-lowest);
+  --color-surface-container: var(--md-sys-color-surface-container);
+  --color-surface-container-high: var(--md-sys-color-surface-container-high);
+  --color-on-surface: var(--md-sys-color-on-surface);
+  --color-on-surface-variant: var(--md-sys-color-on-surface-variant);
+  --color-outline: var(--md-sys-color-outline);
+  --color-outline-variant: var(--md-sys-color-outline-variant);
+}
+
 
 
 @layer base {
@@ -34,47 +50,47 @@
      DESIGN TOKENS — Single Source of Truth
      ═══════════════════════════════════════════════ */
   :root {
-    /* Primary (Amber) */
-    --ds-primary-50:  #fffbeb;
-    --ds-primary-100: #fef3c7;
-    --ds-primary-200: #fde68a;
-    --ds-primary-300: #fcd34d;
-    --ds-primary-400: #fbbf24;
-    --ds-primary-500: #f59e0b;
-    --ds-primary-600: #d97706;
-    --ds-primary-700: #b45309;
-    --ds-primary-800: #92400e;
+    /* Primary (Gold M3) */
+    --ds-primary-50:  color-mix(in srgb, var(--md-sys-color-primary-container) 55%, var(--md-sys-color-surface));
+    --ds-primary-100: var(--md-sys-color-primary-container);
+    --ds-primary-200: color-mix(in srgb, var(--md-sys-color-primary) 28%, var(--md-sys-color-primary-container));
+    --ds-primary-300: color-mix(in srgb, var(--md-sys-color-primary) 50%, var(--md-sys-color-primary-container));
+    --ds-primary-400: color-mix(in srgb, var(--md-sys-color-primary) 78%, var(--md-sys-color-primary-container));
+    --ds-primary-500: var(--md-sys-color-primary);
+    --ds-primary-600: var(--md-sys-color-primary);
+    --ds-primary-700: var(--md-sys-color-primary);
+    --ds-primary-800: var(--md-sys-color-on-primary-container);
 
-    /* Success / Buy (Green) */
-    --ds-success-50:  #ecfdf5;
-    --ds-success-100: #d1fae5;
-    --ds-success-500: #10b981;
-    --ds-success-600: #059669;
-    --ds-success-700: #047857;
-    --ds-success-800: #065f46;
+    /* Success / Buy */
+    --ds-success-50:  var(--md-ext-color-success-container);
+    --ds-success-100: var(--md-ext-color-success-container);
+    --ds-success-500: var(--md-ext-color-success);
+    --ds-success-600: var(--md-ext-color-success);
+    --ds-success-700: var(--md-ext-color-success);
+    --ds-success-800: var(--md-ext-color-on-success-container);
 
-    /* Danger / Sell (Red) */
-    --ds-danger-50:  #fef2f2;
-    --ds-danger-100: #fee2e2;
-    --ds-danger-200: #fecaca;
-    --ds-danger-300: #fca5a5;
-    --ds-danger-500: #ef4444;
-    --ds-danger-600: #dc2626;
-    --ds-danger-700: #b91c1c;
-    --ds-danger-800: #991b1b;
+    /* Danger / Sell */
+    --ds-danger-50:  var(--md-sys-color-error-container);
+    --ds-danger-100: var(--md-sys-color-error-container);
+    --ds-danger-200: var(--md-sys-color-error-container);
+    --ds-danger-300: var(--md-sys-color-error);
+    --ds-danger-500: var(--md-sys-color-error);
+    --ds-danger-600: var(--md-sys-color-error);
+    --ds-danger-700: var(--md-sys-color-error);
+    --ds-danger-800: var(--md-sys-color-on-error-container);
 
-    /* Warning (Amber alias) */
-    --ds-warning-50:  #fffbeb;
-    --ds-warning-100: #fef3c7;
-    --ds-warning-500: #f59e0b;
-    --ds-warning-600: #d97706;
-    --ds-warning-700: #b45309;
+    /* Warning (Gold M3) */
+    --ds-warning-50:  var(--md-ext-color-warning-container);
+    --ds-warning-100: var(--md-ext-color-warning-container);
+    --ds-warning-500: var(--md-ext-color-warning);
+    --ds-warning-600: var(--md-ext-color-warning);
+    --ds-warning-700: var(--md-ext-color-warning);
 
-    /* Info (Sky) */
-    --ds-info-50:  #f0f9ff;
-    --ds-info-500: #0ea5e9;
-    --ds-info-600: #0284c7;
-    --ds-info-700: #0369a1;
+    /* Info */
+    --ds-info-50:  var(--md-ext-color-info-container);
+    --ds-info-500: var(--md-ext-color-info);
+    --ds-info-600: var(--md-ext-color-info);
+    --ds-info-700: var(--md-ext-color-info);
 
     /* Telegram brand */
     --ds-telegram-400: #38bdf8;
@@ -88,47 +104,47 @@
     --ds-telegram-gradient: linear-gradient(135deg, var(--ds-telegram-400), var(--ds-telegram-500) 48%, var(--ds-telegram-600));
 
     /* Text */
-    --ds-text-primary:   #1f2937;
-    --ds-text-secondary: #4b5563;
-    --ds-text-muted:     #6b7280;
-    --ds-text-tertiary:  #64748b;
-    --ds-text-placeholder: #9ca3af;
-    --ds-text-disabled:  #9ca3af;
-    --ds-text-faint:     #d1d5db;
+    --ds-text-primary:   var(--md-sys-color-on-surface);
+    --ds-text-secondary: var(--md-sys-color-on-surface-variant);
+    --ds-text-muted:     var(--md-sys-color-on-surface-variant);
+    --ds-text-tertiary:  var(--md-sys-color-on-surface-variant);
+    --ds-text-placeholder: var(--md-sys-color-outline);
+    --ds-text-disabled:  var(--md-sys-color-outline);
+    --ds-text-faint:     var(--md-sys-color-outline-variant);
     --ds-text-strong: var(--ds-text-primary);
-    --ds-on-primary: #111827;
-    --ds-on-danger: #fff;
+    --ds-on-primary: var(--md-sys-color-on-primary);
+    --ds-on-danger: var(--md-sys-color-on-error);
 
     /* Backgrounds */
-    --ds-bg-page:    #f9fafb;
-    --ds-bg-card:    #ffffff;
-    --ds-bg-inset:   #f9fafb;
+    --ds-bg-page:    var(--md-sys-color-surface);
+    --ds-bg-card:    var(--md-sys-color-surface-container-lowest);
+    --ds-bg-inset:   var(--md-sys-color-surface-container-low);
     --ds-bg-surface: var(--ds-bg-card);
-    --ds-bg-subtle:  #f8fafc;
+    --ds-bg-subtle:  var(--md-sys-color-surface-container-low);
     --ds-bg-soft:    var(--ds-bg-inset);
-    --ds-bg-hover:   #f3f4f6;
-    --ds-bg-disabled: var(--ds-bg-hover);
+    --ds-bg-hover:   var(--md-sys-color-surface-container-high);
+    --ds-bg-disabled: var(--md-sys-color-surface-container-high);
 
     /* Borders */
-    --ds-border-light:  #f3f4f6;
-    --ds-border-medium: #e5e7eb;
-    --ds-border-strong: #d1d5db;
+    --ds-border-light:  var(--md-sys-color-surface-container-high);
+    --ds-border-medium: var(--md-sys-color-outline-variant);
+    --ds-border-strong: var(--md-sys-color-outline);
     --ds-border: var(--ds-border-medium);
     --ds-border-subtle: var(--ds-border-light);
-    --ds-border-accent: rgba(245, 158, 11, 0.12);
+    --ds-border-accent: color-mix(in srgb, var(--md-sys-color-primary) 18%, transparent);
 
     /* Border Radius */
-    --ds-radius-sm:   8px;
-    --ds-radius-md:   12px;
-    --ds-radius-lg:   16px;
+    --ds-radius-sm:   var(--md-sys-shape-corner-small);
+    --ds-radius-md:   var(--md-sys-shape-corner-medium);
+    --ds-radius-lg:   var(--md-sys-shape-corner-large);
     --ds-radius-xl:   20px;
-    --ds-radius-full: 9999px;
+    --ds-radius-full: var(--md-sys-shape-corner-full);
 
     /* Shadows */
-    --ds-shadow-xs:  0 1px 2px rgba(0,0,0,0.03);
-    --ds-shadow-sm:  0 1px 3px rgba(0,0,0,0.05);
-    --ds-shadow-md:  0 2px 8px rgba(0,0,0,0.04);
-    --ds-shadow-lg:  0 4px 12px rgba(0,0,0,0.08);
+    --ds-shadow-xs:  var(--md-sys-elevation-level1);
+    --ds-shadow-sm:  var(--md-sys-elevation-level1);
+    --ds-shadow-md:  var(--md-sys-elevation-level2);
+    --ds-shadow-lg:  var(--md-sys-elevation-level4);
 
     /* Spacing */
     --ds-page-padding: 16px;
@@ -139,8 +155,8 @@
     --ds-control-padding-inline: 0.875rem;
     --ds-control-bg: var(--ds-bg-subtle);
     --ds-control-border: var(--ds-border-medium);
-    --ds-native-grouped-bg: #f2f2f7;
-    --ds-native-hairline: rgba(60, 60, 67, 0.14);
+    --ds-native-grouped-bg: var(--md-sys-color-surface);
+    --ds-native-hairline: var(--md-sys-color-outline-variant);
     --ds-native-title-size: 1.7rem;
     --ds-native-row-min-height: var(--ds-touch-target, 48px);
     --ds-inset-group-radius: 12px;
@@ -165,11 +181,15 @@
     --ds-workspace-narrow-width: 760px;
     --ds-workspace-aside-width: 320px;
     --ds-workspace-gap: 1rem;
-    --ds-focus-ring: 0 0 0 4px rgba(245, 158, 11, 0.18);
+    --ds-focus-ring: 0 0 0 4px color-mix(in srgb, var(--md-sys-color-primary) 20%, transparent);
     --ds-touch-target: 48px;
-    --ds-bottom-nav-height: 72px;
+    --md-sys-nav-bar-height: 80px;
+    --md-sys-nav-rail-width: 88px;
+    --ds-bottom-nav-height: var(--md-sys-nav-bar-height);
     --ds-safe-area-top: env(safe-area-inset-top, 0px);
     --ds-safe-area-bottom: env(safe-area-inset-bottom, 0px);
+    --ds-safe-area-left: env(safe-area-inset-left, 0px);
+    --ds-safe-area-right: env(safe-area-inset-right, 0px);
     --ds-z-dropdown: 40;
     --ds-z-sticky: 50;
     --ds-z-overlay: 100;
@@ -181,17 +201,17 @@
     --ds-app-background: var(--ds-native-grouped-bg);
 
     /* Trade/status semantics */
-    --ds-trade-buy-bg: rgba(22, 163, 74, 0.12);
-    --ds-trade-buy-text: #15803d;
-    --ds-trade-buy-shadow: rgba(16, 185, 129, 0.18);
-    --ds-trade-sell-bg: rgba(220, 38, 38, 0.1);
-    --ds-trade-sell-text: var(--ds-danger-700);
-    --ds-trade-sell-shadow: rgba(239, 68, 68, 0.18);
-    --ds-market-open-bg: rgba(15, 118, 110, 0.09);
-    --ds-market-open-text: #0f766e;
-    --ds-market-open-border: rgba(15, 118, 110, 0.18);
-    --ds-market-closed-bg: rgba(185, 28, 28, 0.08);
-    --ds-market-closed-border: rgba(185, 28, 28, 0.16);
+    --ds-trade-buy-bg: var(--md-ext-trade-buy-bg);
+    --ds-trade-buy-text: var(--md-ext-trade-buy-text);
+    --ds-trade-buy-shadow: var(--md-ext-trade-buy-shadow);
+    --ds-trade-sell-bg: var(--md-ext-trade-sell-bg);
+    --ds-trade-sell-text: var(--md-ext-trade-sell-text);
+    --ds-trade-sell-shadow: var(--md-ext-trade-sell-shadow);
+    --ds-market-open-bg: var(--md-ext-market-open-bg);
+    --ds-market-open-text: var(--md-ext-market-open-text);
+    --ds-market-open-border: var(--md-ext-market-open-border);
+    --ds-market-closed-bg: var(--md-ext-market-closed-bg);
+    --ds-market-closed-border: var(--md-ext-market-closed-border);
 
     /* Compatibility aliases for pre-roadmap UI surfaces. Keep these mapped to canonical tokens. */
     --ds-accent: var(--ds-primary-700);
@@ -205,8 +225,8 @@
     --ds-surface-subtle: var(--ds-bg-subtle);
 
     /* Gradient shortcuts */
-    --ds-gradient-primary: linear-gradient(135deg, var(--ds-primary-500), var(--ds-primary-600), var(--ds-primary-700));
-    --ds-gradient-amber-bg: linear-gradient(135deg, #fffbeb, #fef9f0);
+    --ds-gradient-primary: linear-gradient(135deg, var(--md-sys-color-primary), color-mix(in srgb, var(--md-sys-color-primary) 82%, var(--md-sys-color-on-primary)));
+    --ds-gradient-amber-bg: linear-gradient(135deg, color-mix(in srgb, var(--md-sys-color-primary) 12%, var(--md-sys-color-surface)), var(--md-sys-color-surface-container-low));
   }
 
   html {
@@ -302,27 +322,8 @@
   opacity: 0;
 }
 
-/* Base Ripple Setup */
-.ripple-container {
-  position: relative;
-  overflow: hidden;
-}
-
-.ripple-effect {
-  position: absolute;
-  border-radius: 50%;
-  background-color: rgba(0, 0, 0, 0.1);
-  transform: scale(0);
-  animation: ripple 0.6s linear;
-  pointer-events: none;
-}
-
-@keyframes ripple {
-  to {
-    transform: scale(4);
-    opacity: 0;
-  }
-}
+/* Base Ripple Setup lives in `src/styles/m3/surfaces.css` (M3 state layer
+   driven by `currentColor` + `--md-sys-state-pressed-opacity`). */
 
 @layer utilities {
 

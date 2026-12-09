@@ -40,7 +40,7 @@ defineProps<{
   height: 50px;
   min-width: 50px;
   border-radius: 50%;
-  background: #e8e8e8;
+  background: var(--md-sys-color-surface-container-high);
 }
 
 .skeleton-content {
@@ -58,25 +58,30 @@ defineProps<{
 .skeleton-name {
   height: 14px;
   border-radius: 4px;
-  background: #e8e8e8;
+  background: var(--md-sys-color-surface-container-high);
 }
 
 .skeleton-time {
   width: 32px;
   height: 10px;
   border-radius: 4px;
-  background: #e8e8e8;
+  background: var(--md-sys-color-surface-container-high);
 }
 
 .skeleton-preview {
   height: 12px;
   border-radius: 4px;
-  background: #e8e8e8;
+  background: var(--md-sys-color-surface-container-high);
 }
 
 /* Shimmer animation */
 .shimmer {
-  background: linear-gradient(90deg, #e8e8e8 25%, #f5f5f5 50%, #e8e8e8 75%);
+  background: linear-gradient(
+    90deg,
+    var(--md-sys-color-surface-container-high) 25%,
+    var(--md-sys-color-surface-container-highest) 50%,
+    var(--md-sys-color-surface-container-high) 75%
+  );
   background-size: 200% 100%;
   animation: shimmer 1.5s ease-in-out infinite;
 }
@@ -84,5 +89,12 @@ defineProps<{
 @keyframes shimmer {
   0% { background-position: 200% 0; }
   100% { background-position: -200% 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .shimmer {
+    animation: none;
+    background-image: none;
+  }
 }
 </style>

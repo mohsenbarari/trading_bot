@@ -46,6 +46,7 @@ const content = computed(() => outcomeContent[outcome.value])
 
 <template>
   <AuthFlowShell
+    fill-viewport
     :title="content.title"
     :description="content.description"
     data-test="route-system-recovery"

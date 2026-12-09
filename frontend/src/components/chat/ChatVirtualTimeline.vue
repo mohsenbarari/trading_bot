@@ -263,19 +263,32 @@ defineExpose({
 }
 
 .virtual-date-row button {
-  border: 0;
-  border-radius: 999px;
+  min-height: 32px;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-full);
   padding: 4px 12px;
-  background: rgba(15, 23, 42, 0.52);
-  color: #fff;
-  font: inherit;
+  background: var(--md-sys-color-surface-container-highest);
+  color: var(--md-sys-color-on-surface);
+  font-family: inherit;
   font-size: 12px;
+  font-weight: 600;
   cursor: pointer;
-  backdrop-filter: blur(4px);
+  user-select: none;
+  box-shadow: var(--md-sys-elevation-level1);
+}
+
+.virtual-date-row button:hover {
+  background: color-mix(in srgb, var(--md-sys-color-on-surface) 12%, var(--md-sys-color-surface-container-highest));
 }
 
 .virtual-date-row button:focus-visible {
-  outline: 3px solid rgba(180, 83, 9, 0.48);
+  outline: 3px solid color-mix(in srgb, var(--md-sys-color-primary) 42%, transparent);
   outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .virtual-timeline-row {
+    will-change: auto;
+  }
 }
 </style>

@@ -1,23 +1,26 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { Clock, ReceiptText, ShieldAlert, UserPlus, Users } from 'lucide-vue-next'
+import { ReceiptText, ShieldAlert, UserPlus, Users } from 'lucide-vue-next'
 import CustomerNameWithBadge from '../components/CustomerNameWithBadge.vue'
 import {
+  RelationPendingCard,
+  RelationSessionsTab,
   WorkspaceAccountDeletionDialog,
   WorkspaceDetailHeader,
   WorkspaceFormActions,
   WorkspaceNotice,
   WorkspaceSection,
-  WorkspaceShell,
 } from '../components/workspace'
 import {
   AppActionOverflow,
+  AppBackButton,
   AppBottomSheet,
   AppButton,
   AppConfirmDialog,
   AppDangerZone,
   AppEmptyState,
+  AppFab,
   AppFilterChips,
   AppFormField,
   AppInput,
@@ -25,11 +28,13 @@ import {
   AppListItem,
   AppLoadingState,
   AppNumberStepper,
+  AppPage,
   AppResponsiveDialog,
   AppSearchField,
   AppSelect,
   AppStatusBadge,
   AppTabs,
+  AppTopBar,
 } from '../components/ui'
 import {
   buildCustomerDetailUpdatePayload,
@@ -51,6 +56,12 @@ import {
   type CustomerTradeStats,
   type CustomerTradeSummary,
 } from '../composables/useOwnerCustomers'
+import { useSafeBack } from '../composables/useSafeBack'
+import {
+  readRouteScrollTop,
+  useWorkspaceRouteSync,
+  writeRouteScrollTop,
+} from '../composables/useWorkspaceRouteSync'
 import { invitationRelationLink, invitationSmsStatusMessage } from '../utils/invitationContract'
 import { tradeSettlementLabel } from '../utils/settlementType'
 
@@ -87,8 +98,6 @@ const confirmRelation = ref<CustomerRelation | null>(null)
 const confirmSession = ref<CustomerSessionSummary | null>(null)
 const isConfirmBusy = ref(false)
 const confirmError = ref('')
-const searchQuery = ref(routeQueryValue('q'))
-const relationFilter = ref(routeQueryValue('filter') || 'all')
 const detailTrades = ref<CustomerTradeSummary[]>([])
 const detailStats = ref<CustomerTradeStats | null>(null)
 const detailSessions = ref<CustomerSessionSummary[]>([])
@@ -100,7 +109,6 @@ const detailStatsError = ref('')
 const detailSessionsError = ref('')
 const statsPeriodDays = ref(7)
 const relationListRef = ref<HTMLElement | null>(null)
-const savedListScroll = ref(parseRouteScroll())
 const detailTradesLoadedKey = ref<string | null>(null)
 const detailStatsLoadedKey = ref<string | null>(null)
 const detailSessionsLoadedKey = ref<string | null>(null)
@@ -119,8 +127,6 @@ let createRequestController: AbortController | null = null
 let tradesRequestController: AbortController | null = null
 let statsRequestController: AbortController | null = null
 let sessionsRequestController: AbortController | null = null
-let lastCanonicalReplaceSignature = ''
-let routeScrollTarget: HTMLElement | Window | null = null
 let isDeleteNavigationPending = false
 
 const relationFilterOptions = [
@@ -130,10 +136,6 @@ const relationFilterOptions = [
   { key: 'tier2', label: 'سطح ۲' },
   { key: 'inactive', label: 'غیرفعال' },
 ]
-
-if (!relationFilterOptions.some((option) => option.key === relationFilter.value)) {
-  relationFilter.value = 'all'
-}
 
 const detailTabOptions = [
   { key: 'profile', label: 'مشخصات' },
@@ -209,6 +211,48 @@ const availableDetailTabOptions = computed(() => {
 
 const actionablePendingCount = computed(() => customerState.pendingInvitationRelations.value.length)
 
+const routeSync = useWorkspaceRouteSync({
+  route,
+  router,
+  filterOptions: relationFilterOptions.map((option) => option.key),
+  tabOptions: () =>
+    (hasLoadedRelations.value ? availableDetailTabOptions.value : detailTabOptions).map(
+      (option) => option.key,
+    ),
+  hasDetail: () => hasDetailRoute.value,
+  canonicalTab: (value) => canonicalDetailTab(value),
+  isNavigationLocked: () => isDeleteNavigationPending,
+  resolveLocation: (query) => ({ query }),
+  shouldCaptureScroll: () => !hasDetailRoute.value || !isMobile.value,
+  readScrollTop: () =>
+    hasDetailRoute.value && !isMobile.value
+      ? (relationListRef.value?.scrollTop ?? 0)
+      : readRouteScrollTop(),
+  writeScrollTop: (value) => {
+    if (hasDetailRoute.value && !isMobile.value) {
+      if (relationListRef.value) relationListRef.value.scrollTop = value
+      return
+    }
+    if (!hasDetailRoute.value) writeRouteScrollTop(value)
+  },
+  onLegacyValues: ({ panel }) => {
+    if (panel === 'create' && !isCreatePanelOpen.value) openCreatePanel()
+  },
+})
+
+const {
+  searchQuery,
+  relationFilter,
+  savedScroll: savedListScroll,
+  buildCanonicalQuery,
+  syncCanonicalQuery,
+  syncFromRoute: syncWorkspaceRouteContext,
+  captureScroll: captureListScroll,
+  restoreScroll: restoreListScroll,
+  scheduleCanonicalSync: scheduleListScrollSync,
+  clearFilters: clearWorkspaceFilters,
+} = routeSync
+
 const financialReviewRows = computed(() => {
   const relation = activeRelation.value
   const payload = pendingLimitsPayload.value
@@ -234,13 +278,7 @@ const financialReviewRows = computed(() => {
 })
 
 function requestedDetailTabFromRoute() {
-  const canonicalTab = routeQueryValue('tab')
-  if (detailTabOptions.some((option) => option.key === canonicalTab)) return canonicalTab
-  return (
-    [routeQueryValue('panel'), routeQueryValue('section')].find((value) =>
-      detailTabOptions.some((option) => option.key === value),
-    ) || ''
-  )
+  return routeSync.requestedTabFromRoute()
 }
 
 const detailTab = computed({
@@ -254,7 +292,7 @@ const detailTab = computed({
     router.push({
       name: relationIdNumber.value ? 'operations-customers-detail' : 'operations-customers',
       params: relationIdNumber.value ? { relationId: String(relationIdNumber.value) } : {},
-      query: buildCanonicalQuery(tab),
+      query: buildCanonicalQuery({ tab }),
     })
   },
 })
@@ -367,20 +405,7 @@ const generatedCreateAccountName = computed(() => {
   return mobileDigits ? `customer_${mobileDigits}` : ''
 })
 
-function routeQueryValue(key: string) {
-  const value = route.query[key]
-  if (Array.isArray(value)) return String(value[0] ?? '')
-  return value == null ? '' : String(value)
-}
-
-function parseRouteScroll() {
-  const parsed = Number(routeQueryValue('scroll') || routeQueryValue('listScroll'))
-  return Number.isFinite(parsed) && parsed >= 0 ? Math.round(parsed) : 0
-}
-
-function normalizeFilter(value: string) {
-  return relationFilterOptions.some((option) => option.key === value) ? value : 'all'
-}
+const { goBack } = useSafeBack({ name: 'operations' })
 
 function canonicalDetailTab(value: string) {
   if (!relationIdNumber.value) return ''
@@ -392,142 +417,20 @@ function canonicalDetailTab(value: string) {
   return options.some((option) => option.key === value) ? value : ''
 }
 
-function buildCanonicalQuery(tabOverride?: string) {
-  const query: Record<string, string> = {}
-  const normalizedSearch = searchQuery.value.trim()
-  const normalizedFilter = normalizeFilter(relationFilter.value)
-  const normalizedScroll = Math.max(0, Math.round(savedListScroll.value || 0))
-  const requestedTab = tabOverride ?? requestedDetailTabFromRoute()
-  const normalizedTab = canonicalDetailTab(requestedTab)
-
-  if (normalizedSearch) query.q = normalizedSearch
-  if (normalizedFilter !== 'all') query.filter = normalizedFilter
-  if (normalizedScroll > 0) query.scroll = String(normalizedScroll)
-  if (normalizedTab && normalizedTab !== 'profile') query.tab = normalizedTab
-  return query
-}
-
-function serializeQuery(query: Record<string, unknown>) {
-  return JSON.stringify(
-    Object.keys(query)
-      .sort()
-      .map((key) => {
-        const value = query[key]
-        return [
-          key,
-          Array.isArray(value) ? value.map(String) : value == null ? null : String(value),
-        ]
-      }),
-  )
-}
-
-function syncCanonicalRouteQuery(tabOverride?: string) {
-  if (isDeleteNavigationPending) return
-  const canonicalQuery = buildCanonicalQuery(tabOverride)
-  const currentSignature = serializeQuery(route.query as Record<string, unknown>)
-  const canonicalSignature = serializeQuery(canonicalQuery)
-  if (currentSignature === canonicalSignature) {
-    lastCanonicalReplaceSignature = ''
-    return
+function applyRouteContext() {
+  const { scrollChanged } = syncWorkspaceRouteContext()
+  if (scrollChanged && hasLoadedRelations.value && (!hasDetailRoute.value || !isMobile.value)) {
+    void restoreListScroll()
   }
-  const replaceSignature = `${currentSignature}->${canonicalSignature}`
-  if (lastCanonicalReplaceSignature === replaceSignature) return
-  lastCanonicalReplaceSignature = replaceSignature
-  void router.replace({ query: canonicalQuery })
 }
 
-function syncLocalContextFromRoute() {
-  const legacyPanel = routeQueryValue('panel')
-  const legacySection = routeQueryValue('section')
-  const legacyValues = [legacyPanel, legacySection]
-  const nextSearch = routeQueryValue('q').trim()
-  const canonicalFilter = routeQueryValue('filter')
-  const requestedFilter = relationFilterOptions.some((option) => option.key === canonicalFilter)
-    ? canonicalFilter
-    : legacyValues.includes('pending')
-      ? 'pending'
-      : 'all'
-  const nextFilter = normalizeFilter(requestedFilter)
-  const nextScroll = parseRouteScroll()
-  const canonicalTab = routeQueryValue('tab')
-  const requestedTab = detailTabOptions.some((option) => option.key === canonicalTab)
-    ? canonicalTab
-    : legacyValues.find((value) => detailTabOptions.some((option) => option.key === value)) || ''
-  const shouldRestoreScroll = savedListScroll.value !== nextScroll
-  if (searchQuery.value !== nextSearch) searchQuery.value = nextSearch
-  if (relationFilter.value !== nextFilter) relationFilter.value = nextFilter
-  if (savedListScroll.value !== nextScroll) savedListScroll.value = nextScroll
-  if (legacyPanel === 'create' && !isCreatePanelOpen.value) openCreatePanel()
-  if (
-    shouldRestoreScroll &&
-    hasLoadedRelations.value &&
-    (!hasDetailRoute.value || !isMobile.value)
-  ) {
-    restoreListScroll()
-  }
-  syncCanonicalRouteQuery(requestedTab)
-}
-
-function resolveRouteScrollTarget(): HTMLElement | Window | null {
-  if (typeof document !== 'undefined') {
-    return (
-      document.querySelector<HTMLElement>('.app-route-scroll') ??
-      (document.scrollingElement instanceof HTMLElement
-        ? document.scrollingElement
-        : document.documentElement)
-    )
-  }
-  return typeof window !== 'undefined' ? window : null
-}
-
-function routeScrollTop() {
-  if (routeScrollTarget instanceof HTMLElement) return routeScrollTarget.scrollTop
-  if (typeof window === 'undefined') return 0
-  return Math.max(
-    window.scrollY,
-    document.documentElement?.scrollTop ?? 0,
-    document.body?.scrollTop ?? 0,
-  )
-}
-
-function captureListScroll() {
-  const nextScroll =
-    hasDetailRoute.value && !isMobile.value
-      ? (relationListRef.value?.scrollTop ?? 0)
-      : routeScrollTop()
-  savedListScroll.value = Math.max(0, Math.round(nextScroll))
-}
-
-function capturePageScroll() {
-  if (hasDetailRoute.value) return
+function handleListScroll() {
   captureListScroll()
-  syncCanonicalRouteQuery()
-}
-
-function handleListScroll(event: Event) {
-  savedListScroll.value = Math.max(0, Math.round((event.currentTarget as HTMLElement).scrollTop))
-  syncCanonicalRouteQuery()
-}
-
-function restoreListScroll() {
-  void nextTick(() => {
-    if (hasDetailRoute.value && !isMobile.value) {
-      if (relationListRef.value) relationListRef.value.scrollTop = savedListScroll.value
-      return
-    }
-    if (!hasDetailRoute.value) {
-      if (routeScrollTarget instanceof HTMLElement) {
-        routeScrollTarget.scrollTop = savedListScroll.value
-      } else if (typeof window !== 'undefined') {
-        window.scrollTo(0, savedListScroll.value)
-      }
-    }
-  })
+  scheduleListScrollSync()
 }
 
 function clearCustomerSearch() {
-  searchQuery.value = ''
-  relationFilter.value = 'all'
+  clearWorkspaceFilters()
 }
 
 function abortRelationsRequest() {
@@ -614,7 +517,11 @@ async function loadRelations(force = false) {
 }
 
 function goToOperations() {
-  router.push({ name: 'operations' })
+  if (typeof window !== 'undefined' && window.history?.state?.back) {
+    goBack()
+    return
+  }
+  void router.push({ name: 'operations' })
 }
 
 function openRelation(relationId: number) {
@@ -622,20 +529,17 @@ function openRelation(relationId: number) {
   router.push({
     name: 'operations-customers-detail',
     params: { relationId: String(relationId) },
-    query: buildCanonicalQuery('profile'),
+    query: buildCanonicalQuery({ tab: 'profile' }),
   })
 }
 
 async function backToList() {
   await router.push({
     name: 'operations-customers',
-    query: buildCanonicalQuery('profile'),
+    query: buildCanonicalQuery({ tab: 'profile', includeTab: false }),
   })
-  if (routeScrollTarget instanceof HTMLElement) {
-    routeScrollTarget.scrollTop = savedListScroll.value
-  } else if (typeof window !== 'undefined') {
-    window.scrollTo(0, savedListScroll.value)
-  }
+  await nextTick()
+  writeRouteScrollTop(savedListScroll.value)
 }
 
 function handleBack() {
@@ -644,7 +548,7 @@ function handleBack() {
     return
   }
   if (hasDetailRoute.value) {
-    backToList()
+    void backToList()
     return
   }
   goToOperations()
@@ -1349,47 +1253,16 @@ function formatInvitationDeadline(value: string | null | undefined) {
   return `مهلت ثبت‌نام: ${formatDate(value)}`
 }
 
-function getSessionDescription(session: CustomerSessionSummary) {
+function getSessionDescription(session: {
+  platform?: string | null
+  last_active_at?: string | null
+}) {
   const platform = session.platform ? `بستر ${session.platform}` : 'دستگاه ثبت‌شده'
   return `${platform} · آخرین فعالیت ${formatDate(session.last_active_at)}`
 }
 
-function pendingInviteOverflowActions(relation: CustomerRelation) {
-  const actions: { id: string; label: string; tone?: 'neutral' | 'danger' }[] = []
-  if (invitationRelationLink(relation, 'bot')) {
-    actions.push({
-      id: 'bot',
-      label:
-        copiedRelationId.value === relation.id && copiedInvitationSurface.value === 'bot'
-          ? 'کپی شد'
-          : 'کپی لینک تلگرام',
-    })
-  }
-  if (invitationRelationLink(relation, 'web')) {
-    actions.push({
-      id: 'web',
-      label:
-        copiedRelationId.value === relation.id && copiedInvitationSurface.value === 'web'
-          ? 'کپی شد'
-          : 'کپی لینک وب',
-    })
-  }
-  actions.push({ id: 'cancel', label: 'لغو دعوت', tone: 'danger' })
-  return actions
-}
-
-function handlePendingInviteOverflow(relation: CustomerRelation, id: string) {
-  if (id === 'bot') {
-    void copyRegistrationLink(relation, 'bot')
-    return
-  }
-  if (id === 'web') {
-    void copyRegistrationLink(relation, 'web')
-    return
-  }
-  if (id === 'cancel') {
-    openConfirmDialog('cancel-invitation', relation)
-  }
+function handleTerminateSessionRequest(session: unknown) {
+  openConfirmDialog('terminate-session', activeRelation.value, session as CustomerSessionSummary)
 }
 
 function detailInviteCopyActions(relation: CustomerRelation | null) {
@@ -1544,9 +1417,9 @@ watch(
   { immediate: true },
 )
 
-watch(() => route.query, syncLocalContextFromRoute, { deep: true, immediate: true })
+watch(() => route.query, applyRouteContext, { deep: true, immediate: true })
 
-watch([searchQuery, relationFilter], () => syncCanonicalRouteQuery())
+watch([searchQuery, relationFilter], () => syncCanonicalQuery())
 
 watch(
   () => [
@@ -1555,13 +1428,13 @@ watch(
     activeRelation.value?.customer_user_id,
     route.query.tab,
   ],
-  () => syncCanonicalRouteQuery(),
+  () => syncCanonicalQuery(),
 )
 
 watch(
   [hasLoadedRelations, hasDetailRoute, isMobile, () => filteredRelations.value.length],
   ([loaded, detailRoute, mobile, visibleRelationCount]) => {
-    if (loaded && visibleRelationCount > 0 && (!detailRoute || !mobile)) restoreListScroll()
+    if (loaded && visibleRelationCount > 0 && (!detailRoute || !mobile)) void restoreListScroll()
   },
   { flush: 'post' },
 )
@@ -1577,8 +1450,6 @@ onMounted(() => {
   updateIsMobile()
   if (typeof window !== 'undefined') {
     window.addEventListener('resize', updateIsMobile)
-    routeScrollTarget = resolveRouteScrollTarget()
-    routeScrollTarget?.addEventListener('scroll', capturePageScroll, { passive: true })
   }
   void loadRelations()
 })
@@ -1595,859 +1466,790 @@ onBeforeUnmount(() => {
   isDeleteNavigationPending = false
   if (typeof window !== 'undefined') {
     window.removeEventListener('resize', updateIsMobile)
-    routeScrollTarget?.removeEventListener('scroll', capturePageScroll)
-    routeScrollTarget = null
   }
 })
 </script>
 
 <template>
-  <div class="ds-page customer-workspace-view">
-    <WorkspaceShell
-      class="ui-v2-workspace-customer-root"
-      title="مشتریان"
-      eyebrow="عملیات"
-      layout="split"
-      v2-scope
-      show-back
-      back-label="بازگشت"
-      @back="handleBack"
-    >
-      <template #actions>
-        <AppButton variant="ghost" class="customer-workspace-create" @click="openCreatePanel">
-          <template #icon>
-            <UserPlus :size="16" />
-          </template>
-          افزودن مشتری
-        </AppButton>
+  <AppPage wide class="customer-workspace-view">
+    <AppTopBar class="customer-workspace-topbar" title="مشتریان" subtitle="عملیات">
+      <template #leading>
+        <AppBackButton class="ds-workspace-back" label="بازگشت" @click="handleBack" />
       </template>
+      <template #actions>
+        <AppStatusBadge
+          v-if="hasLoadedRelations && actionablePendingCount"
+          class="customer-pending-summary"
+          tone="warning"
+        >
+          {{ actionablePendingCount.toLocaleString('fa-IR') }} دعوت در انتظار اقدام
+        </AppStatusBadge>
+      </template>
+    </AppTopBar>
 
-      <WorkspaceNotice
-        v-if="createNotice"
-        class="ui-v2-workspace-customer-global-notice"
+    <WorkspaceNotice
+      v-if="createNotice"
+      class="customer-workspace-global-notice ui-v2-workspace-customer-global-notice"
+      v2-scope
+      tone="success"
+      title="دعوت مشتری ثبت شد"
+      :message="createNotice"
+    />
+
+    <div
+      class="customer-workspace-content workspace-master-detail ui-v2-workspace-customer-layout"
+      :class="{
+        'has-detail': hasDetailRoute,
+        'workspace-master-detail--detail': hasDetailRoute,
+      }"
+    >
+      <WorkspaceSection
+        v-if="hasDetailRoute"
+        class="customer-detail-section ui-v2-workspace-customer-detail-section"
+        title="پرونده مشتری"
         v2-scope
-        tone="success"
-        title="دعوت مشتری ثبت شد"
-        :message="createNotice"
-      />
-
-      <div
-        class="customer-workspace-content ui-v2-workspace-customer-layout"
-        :class="{
-          'has-detail': hasDetailRoute,
-          'ui-v2-workspace-customer-layout--detail': hasDetailRoute,
-        }"
       >
-        <WorkspaceSection
-          v-if="hasDetailRoute"
-          class="customer-detail-section ui-v2-workspace-customer-detail-section"
-          title="پرونده مشتری"
+        <WorkspaceNotice
+          v-if="!hasLoadedRelations && error"
           v2-scope
+          tone="danger"
+          role="alert"
+          title="دریافت پرونده مشتری ممکن نشد"
+          :message="error"
+        >
+          <AppButton
+            class="customer-detail-retry"
+            size="sm"
+            variant="secondary"
+            :loading="isLoading"
+            @click="loadRelations(true)"
+          >
+            تلاش دوباره
+          </AppButton>
+        </WorkspaceNotice>
+        <AppLoadingState
+          v-else-if="!hasLoadedRelations && isLoading"
+          label="در حال دریافت پرونده مشتری"
+        />
+        <AppEmptyState
+          v-else-if="!activeRelation && hasLoadedRelations"
+          tone="warning"
+          title="مشتری پیدا نشد"
+          message="این رابطه در لیست فعلی وجود ندارد یا هنوز همگام‌سازی نشده است."
+          role="status"
+        >
+          <template #actions>
+            <AppButton variant="secondary" @click="backToList">بازگشت به فهرست مشتریان</AppButton>
+          </template>
+        </AppEmptyState>
+        <div
+          v-else-if="activeRelation"
+          class="customer-detail-shell ui-v2-workspace-customer-detail-shell"
         >
           <WorkspaceNotice
-            v-if="!hasLoadedRelations && error"
+            v-if="error && hasLoadedRelations"
             v2-scope
             tone="danger"
             role="alert"
-            title="دریافت پرونده مشتری ممکن نشد"
+            title="نوسازی پرونده مشتری ناموفق بود"
             :message="error"
           >
             <AppButton
-              class="customer-detail-retry"
+              class="customer-detail-refresh-retry"
               size="sm"
               variant="secondary"
-              :loading="isLoading"
+              :loading="isRefreshingRelations"
               @click="loadRelations(true)"
             >
               تلاش دوباره
             </AppButton>
           </WorkspaceNotice>
-          <AppLoadingState
-            v-else-if="!hasLoadedRelations && isLoading"
-            label="در حال دریافت پرونده مشتری"
-          />
-          <AppEmptyState
-            v-else-if="!activeRelation && hasLoadedRelations"
-            tone="warning"
-            title="مشتری پیدا نشد"
-            message="این رابطه در لیست فعلی وجود ندارد یا هنوز همگام‌سازی نشده است."
-            role="status"
+          <WorkspaceDetailHeader
+            header-class="customer-detail-header ui-v2-workspace-customer-detail-header"
+            badges-class="customer-detail-badges ui-v2-workspace-customer-detail-badges"
           >
-            <template #actions>
-              <AppButton variant="secondary" @click="backToList">بازگشت به فهرست مشتریان</AppButton>
+            <template #title>
+              <CustomerNameWithBadge :name="getRelationTitle(activeRelation)" />
             </template>
-          </AppEmptyState>
+            <AppStatusBadge :tone="getStatusTone(activeRelation.status)">
+              {{ getStatusLabel(activeRelation.status) }}
+            </AppStatusBadge>
+            <AppStatusBadge
+              :tone="activeRelation.customer_tier === 'tier2' ? 'primary' : 'neutral'"
+            >
+              {{ getTierLabel(activeRelation.customer_tier) }}
+            </AppStatusBadge>
+          </WorkspaceDetailHeader>
+
           <div
-            v-else-if="activeRelation"
-            class="customer-detail-shell ui-v2-workspace-customer-detail-shell"
+            v-if="activeRelation.status === 'pending'"
+            class="customer-pending-detail ui-v2-workspace-customer-pending-detail"
           >
+            <AppInsetGroup class="customer-pending-card ui-v2-workspace-customer-pending-card">
+              <div class="customer-pending-card__header ui-v2-workspace-customer-pending-header">
+                <div>
+                  <strong>دعوت در انتظار ثبت‌نام</strong>
+                  <p>{{ getRelationDescription(activeRelation) }}</p>
+                </div>
+                <AppStatusBadge tone="warning">دعوت</AppStatusBadge>
+              </div>
+              <p class="customer-pending-deadline ui-v2-workspace-customer-pending-deadline">
+                {{ formatInvitationDeadline(activeRelation.expires_at) }}
+              </p>
+            </AppInsetGroup>
             <WorkspaceNotice
-              v-if="error && hasLoadedRelations"
+              v-if="invitationSmsStatusMessage(activeRelation.sms_status)"
+              v2-scope
+              tone="warning"
+              title="وضعیت پیامک دعوت"
+              :message="invitationSmsStatusMessage(activeRelation.sms_status)"
+            />
+            <WorkspaceNotice
+              v-if="invitationFeedback[activeRelation.id]"
+              v2-scope
+              :tone="invitationFeedback[activeRelation.id]?.tone"
+              title="بازخورد دعوت"
+              :message="invitationFeedback[activeRelation.id]?.message"
+            />
+            <AppActionOverflow
+              class="customer-pending-detail__actions ui-v2-workspace-customer-pending-actions"
+              :actions="detailInviteCopyActions(activeRelation)"
+              more-label="کپی لینک دعوت"
+              @select="(id) => handleDetailInviteCopy(activeRelation, id)"
+            />
+            <div class="customer-pending-detail__danger ui-v2-workspace-customer-pending-danger">
+              <AppButton
+                variant="danger"
+                block
+                @click="openConfirmDialog('cancel-invitation', activeRelation)"
+              >
+                لغو دعوت
+              </AppButton>
+            </div>
+          </div>
+
+          <AppTabs
+            class="ui-v2-workspace-customer-detail-tabs"
+            v-else
+            v-model="detailTab"
+            label="بخش‌های پرونده مشتری"
+            :options="availableDetailTabOptions"
+            reveal-selection-on-keyboard
+          />
+
+          <WorkspaceNotice
+            v-if="isTerminalRelation"
+            v2-scope
+            tone="info"
+            title="رابطه فقط خواندنی است"
+            message="این رابطه پایان یافته است؛ مشخصات و تاریخچه قابل مشاهده‌اند، اما ویرایش محدودیت‌ها، مدیریت نشست و حذف حساب در دسترس نیست."
+          />
+
+          <AppInsetGroup
+            v-if="activeRelation.status !== 'pending' && detailTab === 'profile'"
+            class="customer-detail-grid ui-v2-workspace-customer-detail-grid"
+          >
+            <AppListItem title="نام مدیریتی">
+              <template #trailing>
+                <CustomerNameWithBadge
+                  v-if="activeRelation.management_name"
+                  :name="activeRelation.management_name"
+                  compact
+                />
+                <span v-else>ثبت نشده</span>
+              </template>
+            </AppListItem>
+            <AppListItem
+              title="شماره موبایل"
+              :meta="activeRelation.mobile_number || 'ثبت نشده'"
+            />
+            <AppListItem
+              title="وضعیت ثبت‌نام"
+              :meta="activeRelation.customer_user_id ? 'تکمیل شده' : 'در انتظار ثبت‌نام'"
+            />
+            <AppListItem
+              title="نرخ کمیسیون"
+              :meta="
+                activeRelation.customer_tier === 'tier2'
+                  ? formatPercent(activeRelation.commission_rate)
+                  : 'ندارد'
+              "
+            />
+            <AppListItem title="فعال‌سازی" :meta="formatDate(activeRelation.activated_at)" />
+            <AppListItem title="ایجاد رابطه" :meta="formatDate(activeRelation.created_at)" />
+          </AppInsetGroup>
+
+          <div
+            v-else-if="canEditLimits && detailTab === 'limits'"
+            class="customer-detail-list ui-v2-workspace-customer-detail-list"
+          >
+            <AppInsetGroup class="customer-detail-grid ui-v2-workspace-customer-detail-grid">
+              <AppListItem
+                v-for="item in activeRelationLimits"
+                :key="item.label"
+                :title="item.label"
+                :meta="item.value"
+              />
+            </AppInsetGroup>
+            <p class="customer-meta-label ui-v2-workspace-customer-meta-label">
+              خالی یعنی بدون سقف
+            </p>
+
+            <div
+              v-if="!isLimitsReviewOpen"
+              class="customer-edit-form-card ui-v2-workspace-customer-edit-card"
+            >
+              <div class="customer-edit-form-grid ui-v2-workspace-customer-form-grid">
+                <AppFormField label="سطح مشتری">
+                  <template #default="{ id }">
+                    <AppSelect
+                      :id="id"
+                      v-model="customerState.detailEditForm.customer_tier"
+                      :options="[
+                        { value: 'tier1', label: 'سطح ۱' },
+                        { value: 'tier2', label: 'سطح ۲' },
+                      ]"
+                    />
+                  </template>
+                </AppFormField>
+
+                <AppFormField
+                  v-if="customerState.detailEditForm.customer_tier === 'tier2'"
+                  label="نرخ کمیسیون"
+                  :hint="`به ازای هر ۱۰۰ میلیون: ${detailCommissionPreview}`"
+                >
+                  <template #default>
+                    <AppNumberStepper
+                      v-model="detailCommissionRate"
+                      label="درصد کمیسیون مشتری"
+                      :min="0"
+                      :max="100"
+                      :step="0.01"
+                    />
+                  </template>
+                </AppFormField>
+
+                <AppFormField label="حداقل مقدار معامله">
+                  <template #default="{ id }">
+                    <AppInput
+                      :id="id"
+                      v-model="customerState.detailEditForm.min_trade_quantity"
+                      inputmode="numeric"
+                      placeholder="مثلاً ۱۰"
+                    />
+                  </template>
+                </AppFormField>
+
+                <AppFormField label="حداکثر مقدار معامله">
+                  <template #default="{ id }">
+                    <AppInput
+                      :id="id"
+                      v-model="customerState.detailEditForm.max_trade_quantity"
+                      inputmode="numeric"
+                      placeholder="مثلاً ۵۰۰"
+                    />
+                  </template>
+                </AppFormField>
+
+                <AppFormField label="حداکثر تعداد روزانه">
+                  <template #default="{ id }">
+                    <AppInput
+                      :id="id"
+                      v-model="customerState.detailEditForm.max_daily_trades"
+                      inputmode="numeric"
+                      placeholder="مثلاً ۴"
+                    />
+                  </template>
+                </AppFormField>
+
+                <AppFormField label="حداکثر حجم روزانه">
+                  <template #default="{ id }">
+                    <AppInput
+                      :id="id"
+                      v-model="customerState.detailEditForm.max_daily_commodity_volume"
+                      inputmode="decimal"
+                      placeholder="مثلاً ۱۰۰۰"
+                    />
+                  </template>
+                </AppFormField>
+              </div>
+
+              <WorkspaceNotice
+                v-if="limitsError"
+                v2-scope
+                tone="danger"
+                title="ذخیره تنظیمات ناموفق بود"
+                :message="limitsError"
+              />
+              <WorkspaceNotice
+                v-else-if="limitsNotice"
+                v2-scope
+                tone="success"
+                title="تغییرات ذخیره شد"
+                :message="limitsNotice"
+              />
+
+              <WorkspaceFormActions action-class="customer-inline-actions ui-v2-workspace-customer-inline-actions">
+                <AppButton variant="primary" :loading="isSavingLimits" @click="saveDetailLimits">
+                  مرور تغییرات
+                </AppButton>
+              </WorkspaceFormActions>
+            </div>
+
+            <div
+              v-else
+              class="customer-financial-review ui-v2-workspace-customer-financial-review"
+            >
+              <header
+                class="customer-financial-review__heading ui-v2-workspace-customer-financial-heading"
+              >
+                <strong>مرور تغییرات</strong>
+                <AppStatusBadge tone="success">فعال</AppStatusBadge>
+              </header>
+              <table
+                class="customer-financial-review__table ui-v2-workspace-customer-financial-table"
+              >
+                <caption class="ui-v2-workspace-customer-financial-caption">
+                  مقایسه تنظیمات مالی قبل و بعد
+                </caption>
+                <thead>
+                  <tr>
+                    <th scope="col">مورد</th>
+                    <th scope="col">قبل</th>
+                    <th scope="col">بعد</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="row in financialReviewRows" :key="row.key">
+                    <th scope="row">{{ row.label }}</th>
+                    <td data-label="قبل">{{ row.before }}</td>
+                    <td data-label="بعد">{{ row.after }}</td>
+                  </tr>
+                </tbody>
+              </table>
+              <WorkspaceNotice
+                v2-scope
+                tone="info"
+                title="اثر از این لحظه به بعد"
+                message="این تغییرها فقط روی معاملات آینده اثر دارند؛ تاریخچه تکمیل‌شده عوض نمی‌شود."
+              />
+              <WorkspaceNotice
+                v-if="limitsError"
+                v2-scope
+                tone="danger"
+                title="ثبت تغییرات ناموفق بود"
+                :message="limitsError"
+              />
+              <WorkspaceFormActions
+                action-class="customer-financial-review__actions ui-v2-workspace-customer-financial-actions"
+              >
+                <AppButton
+                  variant="primary"
+                  :loading="isSavingLimits"
+                  @click="confirmDetailLimits"
+                >
+                  ثبت تغییرات
+                </AppButton>
+                <AppButton
+                  variant="secondary"
+                  :disabled="isSavingLimits"
+                  @click="returnToLimitsEdit"
+                >
+                  بازگشت و اصلاح
+                </AppButton>
+              </WorkspaceFormActions>
+            </div>
+          </div>
+
+          <div
+            v-else-if="canViewHistory && detailTab === 'trades'"
+            class="customer-detail-list ui-v2-workspace-customer-detail-list"
+          >
+            <div class="customer-detail-toolbar ui-v2-workspace-customer-detail-toolbar">
+              <strong>آخرین معاملات</strong>
+              <AppButton
+                size="sm"
+                variant="secondary"
+                :loading="detailTradesLoading"
+                @click="loadDetailTrades(true)"
+              >
+                نوسازی
+              </AppButton>
+            </div>
+            <WorkspaceNotice
+              v-if="detailTradesError"
               v2-scope
               tone="danger"
               role="alert"
-              title="نوسازی پرونده مشتری ناموفق بود"
-              :message="error"
+              title="خطا در دریافت معاملات"
+              :message="detailTradesError"
             >
               <AppButton
-                class="customer-detail-refresh-retry"
                 size="sm"
                 variant="secondary"
-                :loading="isRefreshingRelations"
-                @click="loadRelations(true)"
+                :loading="detailTradesLoading"
+                @click="loadDetailTrades(true)"
+                >تلاش دوباره</AppButton
               >
-                تلاش دوباره
-              </AppButton>
             </WorkspaceNotice>
-            <WorkspaceDetailHeader
-              header-class="customer-detail-header ui-v2-workspace-customer-detail-header"
-              badges-class="customer-detail-badges ui-v2-workspace-customer-detail-badges"
-            >
-              <template #title>
-                <CustomerNameWithBadge :name="getRelationTitle(activeRelation)" />
-              </template>
-              <AppStatusBadge :tone="getStatusTone(activeRelation.status)">
-                {{ getStatusLabel(activeRelation.status) }}
-              </AppStatusBadge>
-              <AppStatusBadge
-                :tone="activeRelation.customer_tier === 'tier2' ? 'primary' : 'neutral'"
-              >
-                {{ getTierLabel(activeRelation.customer_tier) }}
-              </AppStatusBadge>
-            </WorkspaceDetailHeader>
-
-            <div
-              v-if="activeRelation.status === 'pending'"
-              class="customer-pending-detail ui-v2-workspace-customer-pending-detail"
-            >
-              <AppInsetGroup class="customer-pending-card ui-v2-workspace-customer-pending-card">
-                <div class="customer-pending-card__header ui-v2-workspace-customer-pending-header">
-                  <div>
-                    <strong>دعوت در انتظار ثبت‌نام</strong>
-                    <p>{{ getRelationDescription(activeRelation) }}</p>
-                  </div>
-                  <AppStatusBadge tone="warning">دعوت</AppStatusBadge>
-                </div>
-                <p class="customer-pending-deadline ui-v2-workspace-customer-pending-deadline">
-                  {{ formatInvitationDeadline(activeRelation.expires_at) }}
-                </p>
-              </AppInsetGroup>
-              <WorkspaceNotice
-                v-if="invitationSmsStatusMessage(activeRelation.sms_status)"
-                v2-scope
-                tone="warning"
-                title="وضعیت پیامک دعوت"
-                :message="invitationSmsStatusMessage(activeRelation.sms_status)"
-              />
-              <WorkspaceNotice
-                v-if="invitationFeedback[activeRelation.id]"
-                v2-scope
-                :tone="invitationFeedback[activeRelation.id]?.tone"
-                title="بازخورد دعوت"
-                :message="invitationFeedback[activeRelation.id]?.message"
-              />
-              <AppActionOverflow
-                class="customer-pending-detail__actions ui-v2-workspace-customer-pending-actions"
-                :actions="detailInviteCopyActions(activeRelation)"
-                more-label="کپی لینک دعوت"
-                @select="(id) => handleDetailInviteCopy(activeRelation, id)"
-              />
-              <div class="customer-pending-detail__danger ui-v2-workspace-customer-pending-danger">
-                <AppButton
-                  variant="danger"
-                  block
-                  @click="openConfirmDialog('cancel-invitation', activeRelation)"
-                >
-                  لغو دعوت
-                </AppButton>
-              </div>
-            </div>
-
-            <AppTabs
-              class="ui-v2-workspace-customer-detail-tabs"
-              v-else
-              v-model="detailTab"
-              label="بخش‌های پرونده مشتری"
-              :options="availableDetailTabOptions"
-              reveal-selection-on-keyboard
+            <AppLoadingState
+              v-if="detailTradesLoading && !detailTrades.length"
+              label="در حال دریافت ساختار معاملات"
             />
-
             <WorkspaceNotice
-              v-if="isTerminalRelation"
+              v-if="!detailTradesLoading && !detailTradesError && !detailTrades.length"
               v2-scope
               tone="info"
-              title="رابطه فقط خواندنی است"
-              message="این رابطه پایان یافته است؛ مشخصات و تاریخچه قابل مشاهده‌اند، اما ویرایش محدودیت‌ها، مدیریت نشست و حذف حساب در دسترس نیست."
+              title="معامله‌ای ثبت نشده است"
+              message="برای این مشتری هنوز معامله‌ای در بازه اخیر پیدا نشد."
             />
-
-            <AppInsetGroup
-              v-if="activeRelation.status !== 'pending' && detailTab === 'profile'"
-              class="customer-detail-grid ui-v2-workspace-customer-detail-grid"
-            >
-              <AppListItem title="نام مدیریتی">
-                <template #trailing>
-                  <CustomerNameWithBadge
-                    v-if="activeRelation.management_name"
-                    :name="activeRelation.management_name"
-                    compact
-                  />
-                  <span v-else>ثبت نشده</span>
+            <AppInsetGroup v-if="detailTrades.length">
+              <AppListItem
+                v-for="trade in detailTrades"
+                :key="trade.id"
+                :title="`${trade.commodity_name} - ${trade.trade_type}`"
+                :description="`${trade.counterparty_name || 'طرف مقابل نامشخص'} · ${tradeSettlementLabel(trade.settlement_type)} · ${formatDate(trade.created_at)}`"
+                :meta="`${Number(trade.quantity).toLocaleString('fa-IR')} × ${Number(trade.price).toLocaleString('fa-IR')}`"
+              >
+                <template #leading>
+                  <ReceiptText :size="18" />
                 </template>
               </AppListItem>
-              <AppListItem
-                title="شماره موبایل"
-                :meta="activeRelation.mobile_number || 'ثبت نشده'"
-              />
-              <AppListItem
-                title="وضعیت ثبت‌نام"
-                :meta="activeRelation.customer_user_id ? 'تکمیل شده' : 'در انتظار ثبت‌نام'"
-              />
-              <AppListItem
-                title="نرخ کمیسیون"
-                :meta="
-                  activeRelation.customer_tier === 'tier2'
-                    ? formatPercent(activeRelation.commission_rate)
-                    : 'ندارد'
-                "
-              />
-              <AppListItem title="فعال‌سازی" :meta="formatDate(activeRelation.activated_at)" />
-              <AppListItem title="ایجاد رابطه" :meta="formatDate(activeRelation.created_at)" />
             </AppInsetGroup>
-
-            <div
-              v-else-if="canEditLimits && detailTab === 'limits'"
-              class="customer-detail-list ui-v2-workspace-customer-detail-list"
-            >
-              <AppInsetGroup class="customer-detail-grid ui-v2-workspace-customer-detail-grid">
-                <AppListItem
-                  v-for="item in activeRelationLimits"
-                  :key="item.label"
-                  :title="item.label"
-                  :meta="item.value"
-                />
-              </AppInsetGroup>
-              <p class="customer-meta-label ui-v2-workspace-customer-meta-label">
-                خالی یعنی بدون سقف
-              </p>
-
-              <div
-                v-if="!isLimitsReviewOpen"
-                class="customer-edit-form-card ui-v2-workspace-customer-edit-card"
-              >
-                <div class="customer-edit-form-grid ui-v2-workspace-customer-form-grid">
-                  <AppFormField label="سطح مشتری">
-                    <template #default="{ id }">
-                      <AppSelect
-                        :id="id"
-                        v-model="customerState.detailEditForm.customer_tier"
-                        :options="[
-                          { value: 'tier1', label: 'سطح ۱' },
-                          { value: 'tier2', label: 'سطح ۲' },
-                        ]"
-                      />
-                    </template>
-                  </AppFormField>
-
-                  <AppFormField
-                    v-if="customerState.detailEditForm.customer_tier === 'tier2'"
-                    label="نرخ کمیسیون"
-                    :hint="`به ازای هر ۱۰۰ میلیون: ${detailCommissionPreview}`"
-                  >
-                    <template #default>
-                      <AppNumberStepper
-                        v-model="detailCommissionRate"
-                        label="درصد کمیسیون مشتری"
-                        :min="0"
-                        :max="100"
-                        :step="0.01"
-                      />
-                    </template>
-                  </AppFormField>
-
-                  <AppFormField label="حداقل مقدار معامله">
-                    <template #default="{ id }">
-                      <AppInput
-                        :id="id"
-                        v-model="customerState.detailEditForm.min_trade_quantity"
-                        placeholder="مثلاً ۱۰"
-                      />
-                    </template>
-                  </AppFormField>
-
-                  <AppFormField label="حداکثر مقدار معامله">
-                    <template #default="{ id }">
-                      <AppInput
-                        :id="id"
-                        v-model="customerState.detailEditForm.max_trade_quantity"
-                        placeholder="مثلاً ۵۰۰"
-                      />
-                    </template>
-                  </AppFormField>
-
-                  <AppFormField label="حداکثر تعداد روزانه">
-                    <template #default="{ id }">
-                      <AppInput
-                        :id="id"
-                        v-model="customerState.detailEditForm.max_daily_trades"
-                        placeholder="مثلاً ۴"
-                      />
-                    </template>
-                  </AppFormField>
-
-                  <AppFormField label="حداکثر حجم روزانه">
-                    <template #default="{ id }">
-                      <AppInput
-                        :id="id"
-                        v-model="customerState.detailEditForm.max_daily_commodity_volume"
-                        placeholder="مثلاً ۱۰۰۰"
-                      />
-                    </template>
-                  </AppFormField>
-                </div>
-
-                <WorkspaceNotice
-                  v-if="limitsError"
-                  v2-scope
-                  tone="danger"
-                  title="ذخیره تنظیمات ناموفق بود"
-                  :message="limitsError"
-                />
-                <WorkspaceNotice
-                  v-else-if="limitsNotice"
-                  v2-scope
-                  tone="success"
-                  title="تغییرات ذخیره شد"
-                  :message="limitsNotice"
-                />
-
-                <WorkspaceFormActions action-class="customer-inline-actions ui-v2-workspace-customer-inline-actions">
-                  <AppButton variant="primary" :loading="isSavingLimits" @click="saveDetailLimits">
-                    مرور تغییرات
-                  </AppButton>
-                </WorkspaceFormActions>
-              </div>
-
-              <div
-                v-else
-                class="customer-financial-review ui-v2-workspace-customer-financial-review"
-              >
-                <header
-                  class="customer-financial-review__heading ui-v2-workspace-customer-financial-heading"
-                >
-                  <strong>مرور تغییرات</strong>
-                  <AppStatusBadge tone="success">فعال</AppStatusBadge>
-                </header>
-                <table
-                  class="customer-financial-review__table ui-v2-workspace-customer-financial-table"
-                >
-                  <caption class="ui-v2-workspace-customer-financial-caption">
-                    مقایسه تنظیمات مالی قبل و بعد
-                  </caption>
-                  <thead>
-                    <tr>
-                      <th scope="col">مورد</th>
-                      <th scope="col">قبل</th>
-                      <th scope="col">بعد</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <tr v-for="row in financialReviewRows" :key="row.key">
-                      <th scope="row">{{ row.label }}</th>
-                      <td data-label="قبل">{{ row.before }}</td>
-                      <td data-label="بعد">{{ row.after }}</td>
-                    </tr>
-                  </tbody>
-                </table>
-                <WorkspaceNotice
-                  v2-scope
-                  tone="info"
-                  title="اثر از این لحظه به بعد"
-                  message="این تغییرها فقط روی معاملات آینده اثر دارند؛ تاریخچه تکمیل‌شده عوض نمی‌شود."
-                />
-                <WorkspaceNotice
-                  v-if="limitsError"
-                  v2-scope
-                  tone="danger"
-                  title="ثبت تغییرات ناموفق بود"
-                  :message="limitsError"
-                />
-                <WorkspaceFormActions
-                  action-class="customer-financial-review__actions ui-v2-workspace-customer-financial-actions"
-                >
-                  <AppButton
-                    variant="primary"
-                    :loading="isSavingLimits"
-                    @click="confirmDetailLimits"
-                  >
-                    ثبت تغییرات
-                  </AppButton>
-                  <AppButton
-                    variant="secondary"
-                    :disabled="isSavingLimits"
-                    @click="returnToLimitsEdit"
-                  >
-                    بازگشت و اصلاح
-                  </AppButton>
-                </WorkspaceFormActions>
-              </div>
-            </div>
-
-            <div
-              v-else-if="canViewHistory && detailTab === 'trades'"
-              class="customer-detail-list ui-v2-workspace-customer-detail-list"
-            >
-              <div class="customer-detail-toolbar ui-v2-workspace-customer-detail-toolbar">
-                <strong>آخرین معاملات</strong>
-                <AppButton
-                  size="sm"
-                  variant="secondary"
-                  :loading="detailTradesLoading"
-                  @click="loadDetailTrades(true)"
-                >
-                  نوسازی
-                </AppButton>
-              </div>
-              <WorkspaceNotice
-                v-if="detailTradesError"
-                v2-scope
-                tone="danger"
-                role="alert"
-                title="خطا در دریافت معاملات"
-                :message="detailTradesError"
-              >
-                <AppButton
-                  size="sm"
-                  variant="secondary"
-                  :loading="detailTradesLoading"
-                  @click="loadDetailTrades(true)"
-                  >تلاش دوباره</AppButton
-                >
-              </WorkspaceNotice>
-              <AppLoadingState
-                v-if="detailTradesLoading && !detailTrades.length"
-                label="در حال دریافت ساختار معاملات"
-              />
-              <WorkspaceNotice
-                v-if="!detailTradesLoading && !detailTradesError && !detailTrades.length"
-                v2-scope
-                tone="info"
-                title="معامله‌ای ثبت نشده است"
-                message="برای این مشتری هنوز معامله‌ای در بازه اخیر پیدا نشد."
-              />
-              <AppInsetGroup v-if="detailTrades.length">
-                <AppListItem
-                  v-for="trade in detailTrades"
-                  :key="trade.id"
-                  :title="`${trade.commodity_name} - ${trade.trade_type}`"
-                  :description="`${trade.counterparty_name || 'طرف مقابل نامشخص'} · ${tradeSettlementLabel(trade.settlement_type)} · ${formatDate(trade.created_at)}`"
-                  :meta="`${Number(trade.quantity).toLocaleString('fa-IR')} × ${Number(trade.price).toLocaleString('fa-IR')}`"
-                >
-                  <template #leading>
-                    <ReceiptText :size="18" />
-                  </template>
-                </AppListItem>
-              </AppInsetGroup>
-            </div>
-
-            <div
-              v-else-if="canViewHistory && detailTab === 'stats'"
-              class="customer-detail-list ui-v2-workspace-customer-detail-list"
-            >
-              <AppFilterChips
-                class="customer-period-tabs ui-v2-workspace-customer-period-tabs"
-                v-model="statsPeriodKey"
-                label="بازه گزارش مشتری"
-                :options="statsPeriodOptions"
-              />
-              <WorkspaceNotice
-                v-if="detailStatsError"
-                v2-scope
-                tone="danger"
-                role="alert"
-                title="خطا در دریافت آمار"
-                :message="detailStatsError"
-              >
-                <AppButton
-                  size="sm"
-                  variant="secondary"
-                  :loading="detailStatsLoading"
-                  @click="loadDetailStats(true)"
-                  >تلاش دوباره</AppButton
-                >
-              </WorkspaceNotice>
-              <AppLoadingState
-                v-if="detailStatsLoading && !detailStats"
-                label="در حال آماده‌سازی ساختار آمار"
-              />
-              <AppInsetGroup
-                v-if="detailStats"
-                class="customer-stats-grid ui-v2-workspace-customer-stats-grid"
-              >
-                <AppListItem title="تعداد معاملات" :meta="String(detailStats.trade_count)" />
-                <AppListItem title="حجم کل" :meta="String(detailStats.total_quantity)" />
-                <AppListItem
-                  title="سود کمیسیون"
-                  :meta="formatToman(detailStats.commission_profit_toman)"
-                />
-                <div
-                  class="customer-stats-commodities ui-v2-workspace-customer-stats-commodities"
-                >
-                  <span class="customer-meta-label ui-v2-workspace-customer-meta-label"
-                    >تفکیک کالا</span
-                  >
-                  <ul>
-                    <li v-for="commodity in detailStats.commodities" :key="commodity.commodity_id">
-                      <span>{{ commodity.commodity_name }}</span>
-                      <strong>{{
-                        Number(commodity.total_quantity).toLocaleString('fa-IR')
-                      }}</strong>
-                    </li>
-                  </ul>
-                </div>
-              </AppInsetGroup>
-              <WorkspaceNotice
-                v-if="!detailStatsLoading && !detailStatsError && !detailStats"
-                v2-scope
-                tone="info"
-                title="آماری در دسترس نیست"
-                message="برای این مشتری هنوز گزارش قابل نمایش وجود ندارد."
-              />
-            </div>
-
-            <div
-              v-else-if="canManageSessions && detailTab === 'sessions'"
-              class="customer-detail-list ui-v2-workspace-customer-detail-list"
-            >
-              <div class="customer-detail-toolbar ui-v2-workspace-customer-detail-toolbar">
-                <strong>نشست‌های فعال مشتری</strong>
-                <AppButton
-                  size="sm"
-                  variant="secondary"
-                  :loading="detailSessionsLoading"
-                  @click="loadDetailSessions(true)"
-                >
-                  نوسازی
-                </AppButton>
-              </div>
-              <WorkspaceNotice
-                v-if="sessionNotice"
-                v2-scope
-                tone="success"
-                title="نشست پایان یافت"
-                :message="sessionNotice"
-              />
-              <WorkspaceNotice
-                v-if="detailSessionsError"
-                v2-scope
-                tone="danger"
-                role="alert"
-                title="خطا در دریافت نشست‌ها"
-                :message="detailSessionsError"
-              >
-                <AppButton
-                  size="sm"
-                  variant="secondary"
-                  :loading="detailSessionsLoading"
-                  @click="loadDetailSessions(true)"
-                  >تلاش دوباره</AppButton
-                >
-              </WorkspaceNotice>
-              <AppLoadingState
-                v-if="detailSessionsLoading && !detailSessions.length"
-                label="در حال دریافت ساختار نشست‌ها"
-              />
-              <WorkspaceNotice
-                v-else-if="!detailSessionsError && !detailSessions.length"
-                v2-scope
-                tone="info"
-                title="نشست فعالی وجود ندارد"
-                message="برای این مشتری نشست فعالی ثبت نشده است."
-              />
-              <AppInsetGroup v-if="detailSessions.length">
-                <AppListItem
-                  v-for="session in detailSessions"
-                  :key="session.id"
-                  :title="session.device_name || session.platform || 'دستگاه بدون نام'"
-                  :description="getSessionDescription(session)"
-                >
-                  <template #leading>
-                    <Clock :size="18" />
-                  </template>
-                  <template #trailing>
-                    <div class="customer-session-actions ui-v2-workspace-customer-session-actions">
-                      <AppStatusBadge :tone="session.is_primary ? 'primary' : 'neutral'">
-                        {{ session.is_primary ? 'اصلی' : 'فرعی' }}
-                      </AppStatusBadge>
-                      <AppButton
-                        size="sm"
-                        variant="secondary"
-                        @click.stop="
-                          openConfirmDialog('terminate-session', activeRelation, session)
-                        "
-                      >
-                        پایان نشست
-                      </AppButton>
-                    </div>
-                  </template>
-                </AppListItem>
-              </AppInsetGroup>
-            </div>
-
-            <div
-              v-else-if="(canDeleteAccount || canCloseRelationOnly) && detailTab === 'danger'"
-              class="customer-detail-list ui-v2-workspace-customer-detail-list"
-            >
-              <AppDangerZone
-                v-if="canDeleteAccount"
-                title="اقدامات حساس مشتری"
-              >
-                <div class="customer-danger-card ui-v2-workspace-customer-danger-card">
-                  <ShieldAlert :size="22" />
-                  <div>
-                    <strong>حذف حساب</strong>
-                  </div>
-                </div>
-                <WorkspaceFormActions action-class="customer-inline-actions ui-v2-workspace-customer-inline-actions">
-                  <AppButton variant="danger" @click="openAccountDeletionDialog(activeRelation)">
-                    بررسی و حذف حساب
-                  </AppButton>
-                </WorkspaceFormActions>
-              </AppDangerZone>
-              <AppDangerZone
-                v-else
-                title="بستن رابطه مشتری"
-              >
-                <div class="customer-danger-card ui-v2-workspace-customer-danger-card">
-                  <ShieldAlert :size="22" />
-                  <div>
-                    <strong>بستن رابطه بدون حذف حساب</strong>
-                  </div>
-                </div>
-                <WorkspaceFormActions action-class="customer-inline-actions ui-v2-workspace-customer-inline-actions">
-                  <AppButton
-                    variant="danger"
-                    @click="openConfirmDialog('close-relation', activeRelation)"
-                  >
-                    بررسی و بستن رابطه
-                  </AppButton>
-                </WorkspaceFormActions>
-              </AppDangerZone>
-            </div>
           </div>
-        </WorkspaceSection>
 
-        <WorkspaceSection
-          v-if="!hasDetailRoute || !isMobile"
-          class="customer-list-section ui-v2-workspace-customer-list-section"
-          title="لیست مشتریان"
+          <div
+            v-else-if="canViewHistory && detailTab === 'stats'"
+            class="customer-detail-list ui-v2-workspace-customer-detail-list"
+          >
+            <AppFilterChips
+              class="customer-period-tabs ui-v2-workspace-customer-period-tabs"
+              v-model="statsPeriodKey"
+              label="بازه گزارش مشتری"
+              :options="statsPeriodOptions"
+            />
+            <WorkspaceNotice
+              v-if="detailStatsError"
+              v2-scope
+              tone="danger"
+              role="alert"
+              title="خطا در دریافت آمار"
+              :message="detailStatsError"
+            >
+              <AppButton
+                size="sm"
+                variant="secondary"
+                :loading="detailStatsLoading"
+                @click="loadDetailStats(true)"
+                >تلاش دوباره</AppButton
+              >
+            </WorkspaceNotice>
+            <AppLoadingState
+              v-if="detailStatsLoading && !detailStats"
+              label="در حال آماده‌سازی ساختار آمار"
+            />
+            <AppInsetGroup
+              v-if="detailStats"
+              class="customer-stats-grid ui-v2-workspace-customer-stats-grid"
+            >
+              <AppListItem
+                title="تعداد معاملات"
+                :meta="Number(detailStats.trade_count).toLocaleString('fa-IR')"
+              />
+              <AppListItem
+                title="حجم کل"
+                :meta="Number(detailStats.total_quantity).toLocaleString('fa-IR')"
+              />
+              <AppListItem
+                title="سود کمیسیون"
+                :meta="formatToman(detailStats.commission_profit_toman)"
+              />
+              <div
+                class="customer-stats-commodities ui-v2-workspace-customer-stats-commodities"
+              >
+                <span class="customer-meta-label ui-v2-workspace-customer-meta-label"
+                  >تفکیک کالا</span
+                >
+                <ul>
+                  <li v-for="commodity in detailStats.commodities" :key="commodity.commodity_id">
+                    <span>{{ commodity.commodity_name }}</span>
+                    <strong>{{
+                      Number(commodity.total_quantity).toLocaleString('fa-IR')
+                    }}</strong>
+                  </li>
+                </ul>
+              </div>
+            </AppInsetGroup>
+            <WorkspaceNotice
+              v-if="!detailStatsLoading && !detailStatsError && !detailStats"
+              v2-scope
+              tone="info"
+              title="آماری در دسترس نیست"
+              message="برای این مشتری هنوز گزارش قابل نمایش وجود ندارد."
+            />
+          </div>
+
+          <div
+            v-else-if="canManageSessions && detailTab === 'sessions'"
+            class="customer-detail-list ui-v2-workspace-customer-detail-list"
+          >
+            <RelationSessionsTab
+              :sessions="detailSessions"
+              :loading="detailSessionsLoading"
+              :error="detailSessionsError"
+              :notice="sessionNotice"
+              heading="نشست‌های فعال مشتری"
+              empty-title="نشست فعالی وجود ندارد"
+              empty-message="برای این مشتری نشست فعالی ثبت نشده است."
+              loading-label="در حال دریافت نشست‌ها"
+              :describe-session="getSessionDescription"
+              @retry="loadDetailSessions(true)"
+              @terminate="handleTerminateSessionRequest"
+            />
+          </div>
+
+          <div
+            v-else-if="(canDeleteAccount || canCloseRelationOnly) && detailTab === 'danger'"
+            class="customer-detail-list ui-v2-workspace-customer-detail-list"
+          >
+            <AppDangerZone
+              v-if="canDeleteAccount"
+              title="اقدامات حساس مشتری"
+            >
+              <div class="customer-danger-card ui-v2-workspace-customer-danger-card">
+                <ShieldAlert :size="22" />
+                <div>
+                  <strong>حذف حساب</strong>
+                </div>
+              </div>
+              <WorkspaceFormActions action-class="customer-inline-actions ui-v2-workspace-customer-inline-actions">
+                <AppButton variant="danger" @click="openAccountDeletionDialog(activeRelation)">
+                  بررسی و حذف حساب
+                </AppButton>
+              </WorkspaceFormActions>
+            </AppDangerZone>
+            <AppDangerZone
+              v-else
+              title="بستن رابطه مشتری"
+            >
+              <div class="customer-danger-card ui-v2-workspace-customer-danger-card">
+                <ShieldAlert :size="22" />
+                <div>
+                  <strong>بستن رابطه بدون حذف حساب</strong>
+                </div>
+              </div>
+              <WorkspaceFormActions action-class="customer-inline-actions ui-v2-workspace-customer-inline-actions">
+                <AppButton
+                  variant="danger"
+                  @click="openConfirmDialog('close-relation', activeRelation)"
+                >
+                  بررسی و بستن رابطه
+                </AppButton>
+              </WorkspaceFormActions>
+            </AppDangerZone>
+          </div>
+        </div>
+      </WorkspaceSection>
+
+      <WorkspaceSection
+        v-if="!hasDetailRoute || !isMobile"
+        class="customer-list-section ui-v2-workspace-customer-list-section"
+        title="لیست مشتریان"
+        v2-scope
+      >
+        <template #actions>
+          <div
+            v-if="hasLoadedRelations && actionablePendingCount"
+            class="workspace-summary-badges ui-v2-workspace-customer-summary-badges"
+          >
+            <AppStatusBadge tone="warning">
+              {{ actionablePendingCount.toLocaleString('fa-IR') }} دعوت در انتظار اقدام
+            </AppStatusBadge>
+          </div>
+        </template>
+        <div class="customer-list-controls ui-v2-workspace-customer-list-controls">
+          <AppSearchField
+            v-model="searchQuery"
+            label="جستجوی مشتری"
+            placeholder="نام، شماره موبایل یا نام حساب را جستجو کنید."
+          />
+          <AppFilterChips
+            class="ui-v2-workspace-customer-filter-chips"
+            v-model="relationFilter"
+            label="فیلتر مشتریان"
+            focus-selection-on-keyboard
+            :options="relationFilterOptions"
+          />
+        </div>
+
+        <WorkspaceNotice
+          v-if="error && (!hasDetailRoute || hasLoadedRelations)"
           v2-scope
+          tone="danger"
+          role="alert"
+          title="خطا در دریافت مشتریان"
+          :message="error"
+        >
+          <AppButton
+            class="customer-list-retry"
+            size="sm"
+            variant="secondary"
+            :loading="isLoading || isRefreshingRelations"
+            @click="loadRelations(true)"
+          >
+            تلاش دوباره
+          </AppButton>
+        </WorkspaceNotice>
+        <AppLoadingState
+          v-if="isLoading && !hasDetailRoute"
+          label="در حال دریافت ساختار فهرست مشتریان"
+        />
+        <WorkspaceNotice
+          v-if="listActionNotice"
+          v2-scope
+          tone="success"
+          title="اقدام انجام شد"
+          :message="listActionNotice"
+        />
+        <AppEmptyState
+          v-if="hasLoadedRelations && !customerState.orderedRelations.value.length"
+          tone="info"
+          title="هنوز مشتری ثبت نشده است"
+          message="برای شروع، از دکمه افزودن مشتری استفاده کنید."
+          role="status"
         >
           <template #actions>
-            <div
-              v-if="hasLoadedRelations && actionablePendingCount"
-              class="workspace-summary-badges ui-v2-workspace-customer-summary-badges"
-            >
-              <AppStatusBadge tone="warning">
-                {{ actionablePendingCount.toLocaleString('fa-IR') }} دعوت در انتظار اقدام
-              </AppStatusBadge>
-            </div>
+            <AppButton variant="primary" @click="openCreatePanel">افزودن مشتری</AppButton>
           </template>
-          <div class="customer-list-controls ui-v2-workspace-customer-list-controls">
-            <AppSearchField
-              v-model="searchQuery"
-              label="جستجوی مشتری"
-              placeholder="نام، شماره موبایل یا نام حساب را جستجو کنید."
-            />
-            <AppFilterChips
-              class="ui-v2-workspace-customer-filter-chips"
-              v-model="relationFilter"
-              label="فیلتر مشتریان"
-              focus-selection-on-keyboard
-              :options="relationFilterOptions"
-            />
-          </div>
+        </AppEmptyState>
+        <AppEmptyState
+          v-else-if="hasLoadedRelations && !filteredRelations.length"
+          tone="info"
+          title="نتیجه‌ای پیدا نشد"
+          message="فیلتر یا عبارت جستجو را تغییر دهید."
+          role="status"
+        >
+          <template #actions>
+            <AppButton variant="secondary" @click="clearCustomerSearch"
+              >پاک کردن جستجو و فیلتر</AppButton
+            >
+          </template>
+        </AppEmptyState>
+        <div
+          v-if="hasLoadedRelations && filteredRelations.length"
+          ref="relationListRef"
+          class="workspace-relation-list ui-v2-workspace-customer-relation-list"
+          @scroll.passive="handleListScroll"
+        >
+          <AppInsetGroup
+            v-if="visiblePendingRelations.length"
+            class="customer-list-group ui-v2-workspace-customer-list-group"
+            title="دعوت‌های در انتظار"
+          >
+            <RelationPendingCard
+              v-for="relation in visiblePendingRelations"
+              :key="relation.id"
+              card-class="customer-pending-card"
+              :title="getRelationTitle(relation)"
+              :mobile-number="relation.mobile_number || ''"
+              :sms-status-message="invitationSmsStatusMessage(relation.sms_status) || ''"
+              :copied-surface="copiedRelationId === relation.id ? copiedInvitationSurface : null"
+              :has-registration-link="Boolean(invitationRelationLink(relation, 'web'))"
+              :has-bot-link="Boolean(invitationRelationLink(relation, 'bot'))"
+              :has-web-link="Boolean(invitationRelationLink(relation, 'web'))"
+              :feedback="invitationFeedback[relation.id] ?? null"
+              :deadline-label="formatInvitationDeadline(relation.expires_at)"
+              @select-detail="openRelation(relation.id)"
+              @copy-bot="copyRegistrationLink(relation, 'bot')"
+              @copy-web="copyRegistrationLink(relation, 'web')"
+              @cancel-invitation="openConfirmDialog('cancel-invitation', relation)"
+            >
+              <template #title>
+                <CustomerNameWithBadge :name="getRelationTitle(relation)" compact />
+              </template>
+            </RelationPendingCard>
+          </AppInsetGroup>
 
-          <WorkspaceNotice
-            v-if="error && (!hasDetailRoute || hasLoadedRelations)"
-            v2-scope
-            tone="danger"
-            role="alert"
-            title="خطا در دریافت مشتریان"
-            :message="error"
+          <AppInsetGroup
+            v-if="visibleManageableRelations.length"
+            class="customer-list-group ui-v2-workspace-customer-list-group"
+            title="پرونده‌های مشتریان"
           >
-            <AppButton
-              class="customer-list-retry"
-              size="sm"
-              variant="secondary"
-              :loading="isLoading || isRefreshingRelations"
-              @click="loadRelations(true)"
+            <AppListItem
+              v-for="relation in visibleManageableRelations"
+              :key="relation.id"
+              :title="getRelationTitle(relation)"
+              :description="getRelationDescription(relation)"
+              interactive
+              @select="openRelation(relation.id)"
             >
-              تلاش دوباره
-            </AppButton>
-          </WorkspaceNotice>
-          <AppLoadingState
-            v-if="isLoading && !hasDetailRoute"
-            label="در حال دریافت ساختار فهرست مشتریان"
-          />
-          <WorkspaceNotice
-            v-if="listActionNotice"
-            v2-scope
-            tone="success"
-            title="اقدام انجام شد"
-            :message="listActionNotice"
-          />
-          <AppEmptyState
-            v-if="hasLoadedRelations && !customerState.orderedRelations.value.length"
-            tone="info"
-            title="هنوز مشتری ثبت نشده است"
-            message="برای شروع، از دکمه افزودن مشتری استفاده کنید."
-            role="status"
-          >
-            <template #actions>
-              <AppButton variant="primary" @click="openCreatePanel">افزودن مشتری</AppButton>
-            </template>
-          </AppEmptyState>
-          <AppEmptyState
-            v-else-if="hasLoadedRelations && !filteredRelations.length"
-            tone="info"
-            title="نتیجه‌ای پیدا نشد"
-            message="فیلتر یا عبارت جستجو را تغییر دهید."
-            role="status"
-          >
-            <template #actions>
-              <AppButton variant="secondary" @click="clearCustomerSearch"
-                >پاک کردن جستجو و فیلتر</AppButton
-              >
-            </template>
-          </AppEmptyState>
-          <div
-            v-if="hasLoadedRelations && filteredRelations.length"
-            ref="relationListRef"
-            class="workspace-relation-list ui-v2-workspace-customer-relation-list"
-            @scroll.passive="handleListScroll"
-          >
-            <AppInsetGroup
-              v-if="visiblePendingRelations.length"
-              class="customer-list-group ui-v2-workspace-customer-list-group"
-              title="دعوت‌های در انتظار"
-            >
-              <div
-                v-for="relation in visiblePendingRelations"
-                :key="relation.id"
-                class="customer-pending-card ui-v2-workspace-customer-pending-card"
-              >
-                <div class="customer-pending-card__header ui-v2-workspace-customer-pending-header">
-                  <div>
-                    <strong
-                      ><CustomerNameWithBadge :name="getRelationTitle(relation)" compact
-                    /></strong>
-                    <p>{{ getRelationDescription(relation) }}</p>
-                  </div>
-                  <AppStatusBadge tone="warning">دعوت</AppStatusBadge>
+              <template #title>
+                <CustomerNameWithBadge :name="getRelationTitle(relation)" compact />
+              </template>
+              <template #leading>
+                <Users :size="18" />
+              </template>
+              <template #trailing>
+                <div class="customer-list-badges ui-v2-workspace-customer-list-badges">
+                  <AppStatusBadge
+                    :tone="
+                      activeRelation?.id === relation.id
+                        ? 'primary'
+                        : getStatusTone(relation.status)
+                    "
+                  >
+                    {{
+                      activeRelation?.id === relation.id
+                        ? 'انتخاب‌شده'
+                        : getStatusLabel(relation.status)
+                    }}
+                  </AppStatusBadge>
                 </div>
-                <p class="customer-pending-deadline ui-v2-workspace-customer-pending-deadline">
-                  {{ formatInvitationDeadline(relation.expires_at) }}
-                </p>
-                <AppActionOverflow
-                  class="customer-inline-actions ui-v2-workspace-customer-inline-actions"
-                  :actions="pendingInviteOverflowActions(relation)"
-                  more-label="اقدام‌های دعوت"
-                  @select="(id) => handlePendingInviteOverflow(relation, id)"
-                >
-                  <AppButton size="sm" variant="primary" @click="openRelation(relation.id)">
-                    بررسی دعوت
-                  </AppButton>
-                </AppActionOverflow>
-                <WorkspaceNotice
-                  v-if="invitationSmsStatusMessage(relation.sms_status)"
-                  v2-scope
-                  tone="warning"
-                  title="وضعیت پیامک دعوت"
-                  :message="invitationSmsStatusMessage(relation.sms_status)"
-                />
-                <WorkspaceNotice
-                  v-if="invitationFeedback[relation.id]"
-                  v2-scope
-                  :tone="invitationFeedback[relation.id]?.tone"
-                  title="بازخورد دعوت"
-                  :message="invitationFeedback[relation.id]?.message"
-                />
-              </div>
-            </AppInsetGroup>
+              </template>
+            </AppListItem>
+          </AppInsetGroup>
+        </div>
+      </WorkspaceSection>
+    </div>
 
-            <AppInsetGroup
-              v-if="visibleManageableRelations.length"
-              class="customer-list-group ui-v2-workspace-customer-list-group"
-              title="پرونده‌های مشتریان"
-            >
-              <AppListItem
-                v-for="relation in visibleManageableRelations"
-                :key="relation.id"
-                :title="getRelationTitle(relation)"
-                :description="getRelationDescription(relation)"
-                interactive
-                @select="openRelation(relation.id)"
-              >
-                <template #title>
-                  <CustomerNameWithBadge :name="getRelationTitle(relation)" compact />
-                </template>
-                <template #leading>
-                  <Users :size="18" />
-                </template>
-                <template #trailing>
-                  <div class="customer-list-badges ui-v2-workspace-customer-list-badges">
-                    <AppStatusBadge
-                      :tone="
-                        activeRelation?.id === relation.id
-                          ? 'primary'
-                          : getStatusTone(relation.status)
-                      "
-                    >
-                      {{
-                        activeRelation?.id === relation.id
-                          ? 'انتخاب‌شده'
-                          : getStatusLabel(relation.status)
-                      }}
-                    </AppStatusBadge>
-                  </div>
-                </template>
-              </AppListItem>
-            </AppInsetGroup>
-          </div>
-        </WorkspaceSection>
-      </div>
+    <AppConfirmDialog
+      :open="isConfirmDialogOpen"
+      :title="confirmTitle"
+      :message="confirmMessage"
+      :confirm-label="
+        confirmAction === 'terminate-session'
+          ? 'پایان همین نشست'
+          : confirmAction === 'close-relation'
+            ? 'بستن همین رابطه'
+            : 'لغو رابطه و دعوت'
+      "
+      :tone="confirmAction === 'terminate-session' ? 'warning' : 'danger'"
+      :busy="isConfirmBusy"
+      :error="confirmError"
+      :confirm-disabled="isConfirmBusy"
+      @cancel="closeConfirmDialog"
+      @confirm="handleConfirmAction"
+    />
 
-      <div id="customer-workspace-overlay-host" class="ui-v2-workspace-overlay-host" />
+    <WorkspaceAccountDeletionDialog
+      :open="isAccountDeletionDialogOpen"
+      :subject-name="confirmRelation ? getRelationTitle(confirmRelation) : ''"
+      :busy="isConfirmBusy"
+      :error="confirmError"
+      @cancel="closeAccountDeletionDialog"
+      @confirm="handleConfirmAction"
+    />
 
-      <AppConfirmDialog
-        backdrop-class="ui-v2-workspace-confirm-backdrop"
-        :open="isConfirmDialogOpen"
-        :title="confirmTitle"
-        :message="confirmMessage"
-        :confirm-label="
-          confirmAction === 'terminate-session'
-            ? 'پایان همین نشست'
-            : confirmAction === 'close-relation'
-              ? 'بستن همین رابطه'
-              : 'لغو رابطه و دعوت'
-        "
-        :tone="confirmAction === 'terminate-session' ? 'warning' : 'danger'"
-        :busy="isConfirmBusy"
-        :error="confirmError"
-        :confirm-disabled="isConfirmBusy"
-        @cancel="closeConfirmDialog"
-        @confirm="handleConfirmAction"
-      />
-
-      <WorkspaceAccountDeletionDialog
-        :open="isAccountDeletionDialogOpen"
-        :subject-name="confirmRelation ? getRelationTitle(confirmRelation) : ''"
-        :busy="isConfirmBusy"
-        :error="confirmError"
-        @cancel="closeAccountDeletionDialog"
-        @confirm="handleConfirmAction"
-      />
-    </WorkspaceShell>
+    <AppFab
+      v-show="!hasDetailRoute || !isMobile"
+      class="customer-workspace-create"
+      size="extended"
+      label="افزودن مشتری"
+      extended-label="افزودن مشتری"
+      @click="openCreatePanel"
+    >
+      <UserPlus :size="20" />
+    </AppFab>
 
     <component
       :is="isMobile ? AppBottomSheet : AppResponsiveDialog"
@@ -2456,10 +2258,6 @@ onBeforeUnmount(() => {
       :show-close="!isCreateSubmitting"
       :close-on-backdrop="!isCreateSubmitting"
       :close-on-escape="!isCreateSubmitting"
-      teleport-to="#customer-workspace-overlay-host"
-      backdrop-class="ui-v2-workspace-overlay-backdrop"
-      panel-class="ui-v2-workspace-overlay-panel"
-      body-class="ui-v2-workspace-overlay-body"
       @close="closeCreatePanel"
     >
       <div class="customer-create-panel ui-v2-workspace-customer-create-panel">
@@ -2484,6 +2282,7 @@ onBeforeUnmount(() => {
               <AppInput
                 :id="id"
                 v-model="customerState.createForm.mobile_number"
+                inputmode="tel"
                 placeholder="0912xxxxxxx"
               />
             </template>
@@ -2525,6 +2324,7 @@ onBeforeUnmount(() => {
                 <AppInput
                   :id="id"
                   v-model="customerState.createForm.min_trade_quantity"
+                  inputmode="numeric"
                   placeholder="اختیاری"
                 />
               </template>
@@ -2534,6 +2334,7 @@ onBeforeUnmount(() => {
                 <AppInput
                   :id="id"
                   v-model="customerState.createForm.max_trade_quantity"
+                  inputmode="numeric"
                   placeholder="اختیاری"
                 />
               </template>
@@ -2543,6 +2344,7 @@ onBeforeUnmount(() => {
                 <AppInput
                   :id="id"
                   v-model="customerState.createForm.max_daily_trades"
+                  inputmode="numeric"
                   placeholder="اختیاری"
                 />
               </template>
@@ -2552,6 +2354,7 @@ onBeforeUnmount(() => {
                 <AppInput
                   :id="id"
                   v-model="customerState.createForm.max_daily_commodity_volume"
+                  inputmode="numeric"
                   placeholder="اختیاری"
                 />
               </template>
@@ -2597,20 +2400,219 @@ onBeforeUnmount(() => {
         </WorkspaceFormActions>
       </div>
     </component>
-  </div>
+  </AppPage>
 </template>
 
 <style scoped>
+.customer-workspace-view {
+  min-block-size: 100%;
+  background: var(--md-sys-color-surface);
+  color: var(--md-sys-color-on-surface);
+}
+
+.customer-workspace-content {
+  display: grid;
+  gap: 0.75rem;
+  min-inline-size: 0;
+  padding-inline: 1rem;
+  padding-block: 0.5rem 1rem;
+}
+
+.customer-detail-section,
+.customer-list-section {
+  min-inline-size: 0;
+}
+
+.customer-detail-shell {
+  display: grid;
+  gap: 1rem;
+  min-inline-size: 0;
+  padding: 1rem;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-sys-color-surface-container-low);
+}
+
+.customer-list-controls {
+  display: grid;
+  gap: 0.5rem;
+  min-inline-size: 0;
+}
+
+.workspace-relation-list {
+  display: grid;
+  gap: 0.5rem;
+  min-inline-size: 0;
+  padding-bottom: 5rem;
+}
+
+.customer-list-group {
+  min-inline-size: 0;
+}
+
+.customer-detail-grid,
+.customer-stats-grid,
+.customer-detail-list {
+  display: grid;
+  gap: 0.5rem;
+  min-inline-size: 0;
+}
+
+.customer-edit-form-card,
+.customer-financial-review {
+  display: grid;
+  gap: 0.75rem;
+  padding: 0.9rem 1rem;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-sys-color-surface-container-low);
+}
+
+.customer-edit-form-grid {
+  display: grid;
+  gap: 0.75rem;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+}
+
+.customer-financial-review__heading,
+.customer-detail-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.customer-financial-review__table {
+  inline-size: 100%;
+  border-collapse: collapse;
+  font-size: var(--md-sys-typescale-body-small-size);
+}
+
+.customer-financial-review__table th,
+.customer-financial-review__table td {
+  padding: 0.5rem 0.4rem;
+  text-align: start;
+  border-block-end: 1px solid var(--md-sys-color-outline-variant);
+}
+
+.customer-financial-caption {
+  caption-side: top;
+  text-align: start;
+  padding-block-end: 0.4rem;
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.customer-meta-label {
+  margin: 0;
+  font-size: var(--md-sys-typescale-body-small-size);
+  color: var(--md-sys-color-on-surface-variant);
+}
+
 .customer-danger-card {
   display: flex;
   align-items: center;
-  gap: 12px;
-  min-height: var(--ds-touch-target, 48px);
-  color: var(--ds-text-primary);
+  gap: 0.75rem;
+  min-block-size: 48px;
+  color: var(--md-sys-color-on-surface);
 }
 
 .customer-danger-card strong {
-  font-size: var(--ds-font-md);
+  font-size: var(--md-sys-typescale-title-small-size);
   font-weight: 700;
+}
+
+.customer-pending-summary {
+  white-space: nowrap;
+}
+
+.customer-workspace-create {
+  position: fixed;
+  inset-block-end: calc(var(--ds-bottom-nav-height, 80px) + env(safe-area-inset-bottom, 0px) + 1rem);
+  inset-inline-end: 1rem;
+  z-index: var(--md-sys-z-fab);
+}
+
+.customer-create-panel {
+  display: grid;
+  gap: 0.75rem;
+  min-inline-size: 0;
+}
+
+.ui-v2-workspace-customer-create-fieldset {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  display: grid;
+  gap: 0.75rem;
+  min-inline-size: 0;
+}
+
+.ui-v2-workspace-customer-create-fieldset legend {
+  font-size: var(--md-sys-typescale-title-small-size);
+  font-weight: 700;
+  color: var(--md-sys-color-on-surface);
+  margin-block-end: 0.25rem;
+}
+
+.customer-generated-account {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.75rem 0.9rem;
+  border-radius: var(--md-sys-shape-corner-medium);
+  background: var(--md-sys-color-surface-container-low);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  color: var(--md-sys-color-on-surface);
+}
+
+@media (min-width: 1024px) {
+  .customer-workspace-create {
+    inset-block-end: 1.5rem;
+    inset-inline-end: 1.5rem;
+  }
+}
+
+@media (min-width: 900px) {
+  .customer-workspace-content {
+    grid-template-columns: minmax(320px, 390px) minmax(0, 1fr);
+    align-items: start;
+    gap: 1rem;
+  }
+
+  .customer-workspace-content:not(.has-detail) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .customer-list-section {
+    order: 1;
+    position: sticky;
+    inset-block-start: 5rem;
+    max-block-size: calc(100dvh - 8rem);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .customer-detail-section {
+    order: 2;
+  }
+
+  .customer-workspace-content.has-detail .workspace-relation-list {
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .customer-workspace-view,
+  .customer-workspace-create,
+  .customer-detail-shell,
+  .customer-edit-form-card,
+  .customer-financial-review {
+    transition: none;
+  }
 }
 </style>

@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { Bell, ChevronDown, LogOut, Store, UserRound } from 'lucide-vue-next'
+import { Bell, RefreshCw, Store } from 'lucide-vue-next'
 import { useNotificationStore } from '../stores/notifications'
-import { apiFetch, forceLogout, isAppConnecting } from '../utils/auth'
+import { isAppConnecting } from '../utils/auth'
 import {
   clearCurrentUserSummary,
   currentUserSummary,
@@ -12,15 +12,15 @@ import {
 } from '../utils/currentUser'
 import { formatIranDateTime, parseIranDisplayDate } from '../utils/iranTime'
 import { marketRuntime } from '../composables/useMarketRuntime'
+import { usePullToRefresh } from '../composables/usePullToRefresh'
+import { vRipple } from '../directives/ripple'
 import PWAInstallOverlay from '../components/PWAInstallOverlay.vue'
 import DashboardDailySections from '../components/dashboard/DashboardDailySections.vue'
 import {
-  AppBottomSheet,
   AppButton,
   AppDesignSystemScope,
   AppErrorState,
   AppIconButton,
-  AppListItem,
   AppLoadingState,
   AppPage,
   AppStatusBadge,
@@ -49,9 +49,9 @@ const user = ref<DashboardUser | null>(cachedUser)
 const identityState = ref<HomeIdentityState>(cachedUser ? 'stale' : 'loading')
 const browserOnline = ref(typeof navigator === 'undefined' || navigator.onLine !== false)
 const userError = ref('')
-const accountMenuOpen = ref(false)
-const accountMenuBusy = ref(false)
-const accountMenuTrigger = ref<HTMLButtonElement | null>(null)
+const dashboardRoot = ref<InstanceType<typeof AppPage> | null>(null)
+const pullScrollTarget = ref<HTMLElement | null>(null)
+const dailySectionsRef = ref<InstanceType<typeof DashboardDailySections> | null>(null)
 let userRequestInFlight = false
 
 const loading = computed(() => identityState.value === 'loading')
@@ -189,53 +189,30 @@ function openMarket() {
   router.push('/market')
 }
 
-function closeAccountMenu() {
-  accountMenuOpen.value = false
-  void nextTick(() => accountMenuTrigger.value?.focus())
-}
-
-function toggleAccountMenu() {
-  accountMenuOpen.value = !accountMenuOpen.value
-}
-
-function openAccountMenuAndFocusFirst() {
-  accountMenuOpen.value = true
-}
-
 function openProfile() {
-  closeAccountMenu()
   void router.push('/profile')
 }
 
-async function logout() {
-  if (accountMenuBusy.value) return
-  accountMenuBusy.value = true
-  closeAccountMenu()
-  try {
-    const response = await apiFetch('/api/sessions/active', { retryNetwork: false })
-    const payload = response.ok ? await response.json().catch(() => null) : null
-    const currentSession = Array.isArray(payload)
-      ? payload.find(
-          (session) => session && typeof session === 'object' && session.is_current === true,
-        )
-      : null
-    const sessionId = Number(currentSession?.id)
-    if (Number.isInteger(sessionId) && sessionId > 0) {
-      await apiFetch(`/api/sessions/${sessionId}`, {
-        method: 'DELETE',
-        retryNetwork: false,
-      })
-    }
-  } catch {
-    // Local logout must finish even when server-side session cleanup is unavailable.
-  } finally {
-    forceLogout()
-  }
+async function refreshDashboard() {
+  const tasks: Array<Promise<unknown>> = [fetchUser()]
+  const sectionsRefresh = dailySectionsRef.value?.refresh()
+  if (sectionsRefresh) tasks.push(Promise.resolve(sectionsRefresh))
+  await Promise.allSettled(tasks)
 }
+
+const { pullProgress, isPulling, isRefreshing } = usePullToRefresh({
+  scrollElementRef: pullScrollTarget,
+  onRefresh: refreshDashboard,
+  disabled: loading,
+})
 
 onMounted(() => {
   window.addEventListener('offline', handleBrowserOffline)
   window.addEventListener('online', handleBrowserOnline)
+  pullScrollTarget.value =
+    (dashboardRoot.value?.$el as HTMLElement | undefined)?.closest<HTMLElement>(
+      '.app-route-scroll',
+    ) ?? null
   void fetchUser()
 })
 
@@ -246,7 +223,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <AppPage class="dashboard-page">
+  <AppPage ref="dashboardRoot" class="dashboard-page">
     <AppLoadingState v-if="loading" class="ds-loading-state" label="در حال دریافت خانه" />
 
     <AppErrorState
@@ -267,64 +244,37 @@ onUnmounted(() => {
     </AppErrorState>
 
     <div v-else-if="user" class="dashboard-content">
+      <div
+        v-if="isPulling || isRefreshing"
+        class="dashboard-pull-indicator"
+        role="status"
+        aria-live="polite"
+        :style="{ '--pull-progress': pullProgress }"
+      >
+        <RefreshCw
+          :size="16"
+          :class="{ 'is-spinning': isRefreshing }"
+          aria-hidden="true"
+        />
+        <span>{{ isRefreshing ? 'در حال به‌روزرسانی خانه' : 'برای به‌روزرسانی رها کنید' }}</span>
+      </div>
+
       <div class="dashboard-home-top">
         <header
           class="dashboard-header"
           aria-labelledby="dashboard-page-title"
         >
           <div class="dashboard-header-main">
-            <div class="dashboard-account-menu">
-              <button
-                ref="accountMenuTrigger"
-                type="button"
-                class="user-info-center dashboard-account-menu__trigger"
-                aria-haspopup="dialog"
-                :aria-expanded="accountMenuOpen"
-                :aria-label="`باز کردن منوی حساب ${currentUserDisplayName}`"
-                @click="toggleAccountMenu"
-                @keydown.down.prevent="openAccountMenuAndFocusFirst"
-              >
-                <span class="avatar" aria-hidden="true">{{ userInitial }}</span>
-                <span class="user-name">{{ currentUserDisplayName }}</span>
-                <ChevronDown
-                  :size="17"
-                  class="dashboard-account-menu__chevron"
-                  :class="{ 'is-open': accountMenuOpen }"
-                  aria-hidden="true"
-                />
-              </button>
-
-              <AppBottomSheet
-                :open="accountMenuOpen"
-                title="حساب"
-                close-label="بستن"
-                panel-class="dashboard-account-sheet"
-                @close="closeAccountMenu"
-              >
-                <AppListItem
-                  title="پروفایل"
-                  interactive
-                  role="menuitem"
-                  @select="openProfile"
-                >
-                  <template #leading>
-                    <UserRound :size="18" aria-hidden="true" />
-                  </template>
-                </AppListItem>
-                <AppListItem
-                  title="خروج"
-                  class="dashboard-account-menu__logout"
-                  interactive
-                  role="menuitem"
-                  :disabled="accountMenuBusy"
-                  @select="logout"
-                >
-                  <template #leading>
-                    <LogOut :size="18" aria-hidden="true" />
-                  </template>
-                </AppListItem>
-              </AppBottomSheet>
-            </div>
+            <button
+              v-ripple
+              type="button"
+              class="user-info-center"
+              :aria-label="`مشاهده پروفایل ${currentUserDisplayName}`"
+              @click="openProfile"
+            >
+              <span class="avatar" aria-hidden="true">{{ userInitial }}</span>
+              <span class="user-name">{{ currentUserDisplayName }}</span>
+            </button>
 
             <AppIconButton
               type="button"
@@ -424,7 +374,7 @@ onUnmounted(() => {
         </button>
         </template>
 
-        <DashboardDailySections :user="user" />
+        <DashboardDailySections ref="dailySectionsRef" :user="user" />
 
         <AppDesignSystemScope as="div" class="ui-v2-pwa-section">
           <PWAInstallOverlay :eligible="pwaPromptEligible" />
@@ -473,43 +423,43 @@ onUnmounted(() => {
   outline-offset: 3px;
 }
 
-.dashboard-account-menu {
-  position: relative;
-  min-width: 0;
-}
-
-.dashboard-account-menu__trigger {
-  max-width: min(18rem, calc(100vw - 7rem));
-}
-
-.dashboard-account-menu__chevron {
-  flex: none;
-  transition: transform 0.18s ease;
-}
-
-.dashboard-account-menu__chevron.is-open {
-  transform: rotate(180deg);
-}
-
-.dashboard-account-sheet :deep(.ui-list-item) {
-  padding-inline: 0.25rem;
-}
-
-.dashboard-account-menu__logout {
-  color: var(--ds-danger-700);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .dashboard-account-menu__chevron {
-    transition-duration: 1ms;
-  }
-}
-
 .dashboard-home-top {
   display: grid;
   width: 100%;
   gap: var(--ds-page-padding);
   margin-block-end: var(--ds-page-padding);
+}
+
+.dashboard-pull-indicator {
+  display: flex;
+  width: fit-content;
+  align-items: center;
+  gap: 0.4rem;
+  margin-block-end: 0.6rem;
+  margin-inline: auto;
+  padding: 0.3rem 0.8rem;
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
+  font-size: var(--md-sys-typescale-label-medium-size);
+  font-weight: 600;
+  line-height: 1.7;
+  box-shadow: var(--md-sys-elevation-level1);
+}
+
+.dashboard-pull-indicator svg {
+  opacity: calc(0.45 + (var(--pull-progress, 0) * 0.55));
+}
+
+.dashboard-pull-indicator .is-spinning {
+  opacity: 1;
+  animation: dashboard-pull-spin 0.9s linear infinite;
+}
+
+@keyframes dashboard-pull-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .dashboard-header {
@@ -527,34 +477,67 @@ onUnmounted(() => {
 .user-info-center {
   display: inline-flex;
   min-width: 0;
+  max-width: min(20rem, calc(100vw - 6.5rem));
   min-height: var(--ds-native-row-min-height);
   align-items: center;
-  gap: 0.5rem;
-  padding: 0;
+  gap: 0.6rem;
+  margin-inline-start: -0.35rem;
+  padding-block: 0.2rem;
+  padding-inline: 0.35rem 0.6rem;
   border: 0;
+  border-radius: var(--md-sys-shape-corner-full);
   background: transparent;
-  color: var(--ds-text-primary);
+  color: var(--md-sys-color-on-surface);
   font: inherit;
   text-align: start;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition: background var(--md-sys-motion-duration-short4)
+    var(--md-sys-motion-easing-standard);
+}
+
+.user-info-center:hover {
+  background: var(--md-sys-color-surface-container);
+}
+
+.user-info-center:active {
+  background: var(--md-sys-color-surface-container-high);
 }
 
 .avatar {
   display: inline-flex;
-  width: var(--ds-native-row-min-height);
-  height: var(--ds-native-row-min-height);
+  width: 48px;
+  height: 48px;
   flex: 0 0 auto;
   align-items: center;
   justify-content: center;
-  border-radius: var(--ds-radius-full);
-  background: var(--ds-primary-50);
-  color: var(--ds-primary-700);
-  font-size: var(--ds-font-lg);
-  font-weight: 750;
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
+  font-size: var(--md-sys-typescale-title-medium-size);
+  font-weight: 700;
+  line-height: 1;
+}
+
+.notif-btn {
+  position: relative;
+  flex: 0 0 auto;
+}
+
+.notif-dot {
+  position: absolute;
+  top: 8px;
+  inset-inline-end: 8px;
+  width: 10px;
+  height: 10px;
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--md-sys-color-error);
+  border: 2px solid var(--md-sys-color-surface);
 }
 
 .dashboard-page-title {
   margin: 0;
-  color: var(--ds-text-primary);
+  color: var(--md-sys-color-on-surface);
   font-size: var(--ds-native-title-size);
   font-weight: 800;
   letter-spacing: -0.03em;
@@ -565,14 +548,25 @@ onUnmounted(() => {
   box-sizing: border-box;
   max-width: none;
   width: 100%;
-  box-shadow: none;
   padding: 0.7rem 0.85rem;
-  border-radius: var(--ds-inset-group-radius, 12px);
+  /* Tone colours stay owned by the shared `AppToast` M3 roles. */
+  border-radius: var(--md-sys-shape-corner-large);
+  box-shadow: none;
 }
 
 .dashboard-notice :deep(.ui-button) {
   min-width: 0;
   margin-block-start: 0.4rem;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .user-info-center {
+    transition-duration: 1ms;
+  }
+
+  .dashboard-pull-indicator .is-spinning {
+    animation: none;
+  }
 }
 
 /* ═══ Hero Button ═══ */
@@ -583,45 +577,36 @@ onUnmounted(() => {
   justify-content: space-between;
   min-height: 112px;
   padding: 1.1rem 1.15rem;
-  border-radius: var(--ds-radius-lg);
-  border: 1px solid var(--ds-border-subtle);
+  border-radius: var(--md-sys-shape-corner-large);
+  border: 1px solid var(--md-sys-color-outline-variant);
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
-  background: var(--ds-bg-card);
-  box-shadow: var(--ds-shadow-sm);
+  background: var(--md-sys-color-surface-container-low);
+  color: var(--md-sys-color-on-surface);
+  box-shadow: var(--md-sys-elevation-level1);
   transition: transform 0.2s, box-shadow 0.2s, border-color 0.2s, background 0.2s;
 }
 .hero-btn:active {
   transform: scale(0.98);
 }
 .hero-btn:hover {
-  box-shadow: inset 0 0 0 1px rgba(15, 23, 42, 0.04);
+  box-shadow: var(--md-sys-elevation-level2);
 }
 .hero-btn--open {
-  border-color: var(--ds-market-open-border);
-  background: linear-gradient(135deg, rgba(240, 253, 250, 0.98), rgba(255, 255, 255, 0.96));
-  box-shadow:
-    inset 0 0 0 1px rgba(22, 163, 74, 0.1),
-    inset 0 -24px 42px rgba(22, 163, 74, 0.16);
+  border-color: var(--md-ext-market-open-border);
+  background: linear-gradient(135deg, var(--md-ext-market-open-bg), var(--md-sys-color-surface-container-low));
 }
 .hero-btn--closed {
-  border-color: var(--ds-market-closed-border);
-  background: linear-gradient(135deg, rgba(254, 242, 242, 0.96), rgba(255, 255, 255, 0.96));
-  box-shadow:
-    inset 0 0 0 1px rgba(220, 38, 38, 0.1),
-    inset 0 -24px 42px rgba(220, 38, 38, 0.14);
+  border-color: var(--md-ext-market-closed-border);
+  background: linear-gradient(135deg, var(--md-ext-market-closed-bg), var(--md-sys-color-surface-container-low));
 }
 
 .hero-btn--open:hover {
-  box-shadow:
-    inset 0 0 0 1px rgba(22, 163, 74, 0.14),
-    inset 0 -28px 48px rgba(22, 163, 74, 0.22);
+  box-shadow: var(--md-sys-elevation-level2);
 }
 
 .hero-btn--closed:hover {
-  box-shadow:
-    inset 0 0 0 1px rgba(220, 38, 38, 0.14),
-    inset 0 -28px 48px rgba(220, 38, 38, 0.2);
+  box-shadow: var(--md-sys-elevation-level2);
 }
 
 .hero-btn-content {
@@ -635,12 +620,12 @@ onUnmounted(() => {
 .hero-icon-box {
   width: 56px;
   height: 56px;
-  background: rgba(15, 23, 42, 0.04);
-  border-radius: var(--ds-radius-lg);
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface);
+  border-radius: var(--md-sys-shape-corner-large);
   display: flex;
   align-items: center;
   justify-content: center;
-  color: var(--ds-text-primary);
 }
 
 .hero-text {
@@ -658,7 +643,7 @@ onUnmounted(() => {
 .hero-title {
   font-size: 1.05rem;
   font-weight: 900;
-  color: var(--ds-text-primary);
+  color: var(--md-sys-color-on-surface);
   line-height: 1.25;
 }
 .hero-status-pill {
@@ -668,7 +653,7 @@ onUnmounted(() => {
 }
 .hero-subtitle {
   font-size: var(--ds-font-sm);
-  color: var(--ds-text-secondary);
+  color: var(--md-sys-color-on-surface-variant);
   margin-top: 0.15rem;
   font-weight: 500;
   line-height: 1.55;
@@ -681,11 +666,21 @@ onUnmounted(() => {
   min-height: 2rem;
   padding: 0.25rem 0.7rem;
   border-radius: 999px;
-  background: rgba(245, 158, 11, 0.1);
-  color: var(--ds-primary-700);
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
   font-size: 0.72rem;
   font-weight: 900;
   flex-shrink: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hero-btn {
+    transition: none;
+  }
+
+  .hero-btn:active {
+    transform: none;
+  }
 }
 
 </style>

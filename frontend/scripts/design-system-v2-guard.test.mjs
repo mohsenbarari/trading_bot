@@ -982,12 +982,9 @@ describe('UIUX v2 route policy guard', () => {
 
   it('allows only default-off Stage 4 workspace adapter activation', () => {
     const workspacePaths = [
-      'src/components/workspace/WorkspaceActionTile.vue',
-      'src/components/workspace/WorkspaceDangerZone.vue',
       'src/components/workspace/WorkspaceNotice.vue',
       'src/components/workspace/WorkspaceSection.vue',
       'src/components/workspace/WorkspaceShell.vue',
-      'src/components/workspace/WorkspaceStatTile.vue',
     ]
     const activationSources = workspacePaths.map((sourcePath) => ({
       path: sourcePath,
@@ -1017,7 +1014,7 @@ describe('UIUX v2 route policy guard', () => {
     }
 
     const helperAdapter = activationSources.find(({ path: sourcePath }) =>
-      sourcePath.endsWith('/WorkspaceActionTile.vue'),
+      sourcePath.endsWith('/WorkspaceSection.vue'),
     )
     const withoutConditionalScopeClass = helperAdapter.source.replace("'ui-v2-scope': v2Scope,", '')
     expect(withoutConditionalScopeClass).not.toBe(helperAdapter.source)

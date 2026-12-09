@@ -354,7 +354,7 @@
               </button>
               <!-- Fixed center pin -->
               <div class="center-pin">
-                <svg viewBox="0 0 24 36" width="36" height="48" fill="#E53935">
+                <svg class="center-pin-icon" viewBox="0 0 24 36" width="36" height="48">
                   <path d="M12 0C5.4 0 0 5.4 0 12c0 9 12 24 12 24s12-15 12-24C24 5.4 18.6 0 12 0zm0 18c-3.3 0-6-2.7-6-6s2.7-6 6-6 6 2.7 6 6-2.7 6-6 6z"/>
                 </svg>
               </div>
@@ -2430,7 +2430,7 @@ onBeforeUnmount(() => {
 .attachment-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.4);
+  background: color-mix(in srgb, var(--messenger-message-media-bg) 40%, transparent);
   z-index: 999;
 }
 
@@ -2438,7 +2438,7 @@ onBeforeUnmount(() => {
   position: fixed;
   inset: 0;
   z-index: 1001;
-  background: #000;
+  background: var(--messenger-message-media-bg);
 }
 
 .camera-capture-shell {
@@ -2446,8 +2446,8 @@ onBeforeUnmount(() => {
   height: 100%;
   display: flex;
   flex-direction: column;
-  background: #000;
-  color: #fff;
+  background: var(--messenger-message-media-bg);
+  color: var(--messenger-overlay-text);
 }
 
 .camera-topbar {
@@ -2466,8 +2466,8 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: center;
-  background: rgba(255, 255, 255, 0.14);
-  color: white;
+  background: color-mix(in srgb, var(--messenger-overlay-text) 14%, transparent);
+  color: var(--messenger-overlay-text);
   cursor: pointer;
 }
 
@@ -2482,24 +2482,24 @@ onBeforeUnmount(() => {
   gap: 6px;
   padding: 4px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.12);
+  background: color-mix(in srgb, var(--messenger-overlay-text) 12%, transparent);
 }
 
 .camera-mode-btn {
   border: none;
   background: transparent;
-  color: rgba(255, 255, 255, 0.82);
+  color: color-mix(in srgb, var(--messenger-overlay-text) 82%, transparent);
   padding: 8px 14px;
   border-radius: 999px;
   font-size: 13px;
   font-weight: 600;
   cursor: pointer;
-  min-height: var(--ds-native-row-min-height, 48px);
+  min-height: var(--messenger-touch-target, 48px);
 }
 
 .camera-mode-btn.active {
-  background: rgba(255, 255, 255, 0.22);
-  color: white;
+  background: color-mix(in srgb, var(--messenger-overlay-text) 22%, transparent);
+  color: var(--messenger-overlay-text);
 }
 
 .camera-mode-btn:disabled {
@@ -2521,7 +2521,7 @@ onBeforeUnmount(() => {
   width: 100%;
   height: 100%;
   object-fit: cover;
-  background: #050505;
+  background: var(--messenger-message-media-bg);
 }
 
 .camera-status-overlay {
@@ -2534,21 +2534,21 @@ onBeforeUnmount(() => {
   gap: 14px;
   padding: 20px;
   text-align: center;
-  background: rgba(0, 0, 0, 0.58);
+  background: color-mix(in srgb, var(--messenger-message-media-bg) 58%, transparent);
   backdrop-filter: blur(10px);
 }
 
 .camera-status-overlay.error {
-  background: rgba(15, 15, 15, 0.82);
+  background: color-mix(in srgb, var(--messenger-message-media-bg) 82%, transparent);
 }
 
 .camera-status-overlay.native {
-  background: linear-gradient(180deg, rgba(10, 10, 10, 0.7), rgba(10, 10, 10, 0.88));
+  background: linear-gradient(180deg, color-mix(in srgb, var(--messenger-message-media-bg) 70%, transparent), color-mix(in srgb, var(--messenger-message-media-bg) 88%, transparent));
 }
 
 .camera-fallback-hint {
   max-width: 320px;
-  color: rgba(255, 255, 255, 0.72);
+  color: color-mix(in srgb, var(--messenger-overlay-text) 72%, transparent);
   font-size: 14px;
   line-height: 1.6;
 }
@@ -2557,8 +2557,8 @@ onBeforeUnmount(() => {
   border: none;
   border-radius: 999px;
   padding: 10px 16px;
-  background: #f59e0b;
-  color: white;
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
   font-size: 14px;
   font-weight: 600;
   cursor: pointer;
@@ -2574,11 +2574,11 @@ onBeforeUnmount(() => {
   gap: 10px;
   max-width: min(88vw, 360px);
   padding: 10px 14px 10px 12px;
-  border: 1px solid rgba(255, 255, 255, 0.28);
+  border: 1px solid color-mix(in srgb, var(--messenger-overlay-text) 28%, transparent);
   border-radius: var(--messenger-radius-panel, 18px);
-  background: rgba(8, 17, 28, 0.78);
-  color: white;
-  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.34);
+  background: color-mix(in srgb, var(--messenger-message-media-bg) 78%, transparent);
+  color: var(--messenger-overlay-text);
+  box-shadow: 0 18px 44px color-mix(in srgb, var(--messenger-message-media-bg) 34%, transparent);
   transform: translateX(-50%);
   backdrop-filter: blur(18px);
   animation: camera-feedback-in 180ms ease-out;
@@ -2593,8 +2593,8 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  background: linear-gradient(135deg, #22c55e, #16a34a);
-  box-shadow: 0 8px 22px rgba(34, 197, 94, 0.32);
+  background: var(--md-ext-color-success);
+  box-shadow: 0 8px 22px color-mix(in srgb, var(--md-ext-color-success) 32%, transparent);
 }
 
 .camera-capture-feedback-text {
@@ -2613,7 +2613,7 @@ onBeforeUnmount(() => {
 }
 
 .camera-capture-feedback-text span {
-  color: rgba(255, 255, 255, 0.72);
+  color: color-mix(in srgb, var(--messenger-overlay-text) 72%, transparent);
   font-size: 12px;
   font-weight: 650;
   line-height: 1.2;
@@ -2639,8 +2639,8 @@ onBeforeUnmount(() => {
   gap: 10px;
   padding: 10px 12px;
   border-radius: 18px;
-  background: rgba(0, 0, 0, 0.48);
-  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.24);
+  background: color-mix(in srgb, var(--messenger-message-media-bg) 48%, transparent);
+  box-shadow: 0 10px 24px color-mix(in srgb, var(--messenger-message-media-bg) 24%, transparent);
   backdrop-filter: blur(10px);
   z-index: 2;
 }
@@ -2655,7 +2655,7 @@ onBeforeUnmount(() => {
 
 .camera-zoom-label {
   text-align: center;
-  color: rgba(255, 255, 255, 0.92);
+  color: color-mix(in srgb, var(--messenger-overlay-text) 92%, transparent);
   font-size: 12px;
   font-weight: 700;
   letter-spacing: 0.02em;
@@ -2663,7 +2663,7 @@ onBeforeUnmount(() => {
 
 .camera-zoom-slider {
   width: 100%;
-  accent-color: #39a0ff;
+  accent-color: var(--md-sys-color-primary);
 }
 
 .camera-zoom-btn {
@@ -2674,8 +2674,8 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: white;
-  background: rgba(255, 255, 255, 0.14);
+  color: var(--messenger-overlay-text);
+  background: color-mix(in srgb, var(--messenger-overlay-text) 14%, transparent);
   cursor: pointer;
 }
 
@@ -2709,16 +2709,16 @@ onBeforeUnmount(() => {
   border-radius: var(--messenger-radius-panel, 18px);
   overflow: hidden;
   padding: 0;
-  background: rgba(0, 0, 0, 0.38);
-  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.22);
+  background: color-mix(in srgb, var(--messenger-message-media-bg) 38%, transparent);
+  box-shadow: 0 10px 24px color-mix(in srgb, var(--messenger-message-media-bg) 22%, transparent);
 }
 
 .camera-captured-item.latest {
-  outline: 3px solid rgba(34, 197, 94, 0.96);
+  outline: 3px solid color-mix(in srgb, var(--md-ext-color-success) 96%, transparent);
   outline-offset: 2px;
   box-shadow:
-    0 0 0 6px rgba(34, 197, 94, 0.2),
-    0 14px 30px rgba(0, 0, 0, 0.3);
+    0 0 0 6px color-mix(in srgb, var(--md-ext-color-success) 20%, transparent),
+    0 14px 30px color-mix(in srgb, var(--messenger-message-media-bg) 30%, transparent);
 }
 
 .camera-captured-thumb,
@@ -2750,8 +2750,8 @@ onBeforeUnmount(() => {
   padding: 2px 6px;
   font-size: 10px;
   font-weight: 700;
-  background: rgba(0, 0, 0, 0.68);
-  color: white;
+  background: color-mix(in srgb, var(--messenger-message-media-bg) 68%, transparent);
+  color: var(--messenger-overlay-text);
 }
 
 .camera-captured-remove {
@@ -2764,15 +2764,15 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: center;
-  background: rgba(0, 0, 0, 0.62);
-  color: white;
+  background: color-mix(in srgb, var(--messenger-message-media-bg) 62%, transparent);
+  color: var(--messenger-overlay-text);
   font-size: 16px;
   line-height: 1;
   border: none;
   cursor: pointer;
   padding: 0;
 }
-.camera-captured-remove:active { background: rgba(0, 0, 0, 0.85); }
+.camera-captured-remove:active { background: color-mix(in srgb, var(--messenger-message-media-bg) 85%, transparent); }
 
 .camera-captured-item.editable { cursor: pointer; }
 
@@ -2780,8 +2780,8 @@ onBeforeUnmount(() => {
   width: 10px;
   height: 10px;
   border-radius: 999px;
-  background: #ef4444;
-  box-shadow: 0 0 0 5px rgba(239, 68, 68, 0.16);
+  background: var(--md-sys-color-error);
+  box-shadow: 0 0 0 5px color-mix(in srgb, var(--md-sys-color-error) 16%, transparent);
 }
 
 .camera-control-bar {
@@ -2790,7 +2790,7 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 12px;
   padding: 18px 16px calc(18px + env(safe-area-inset-bottom));
-  background: linear-gradient(to top, rgba(0, 0, 0, 0.76), rgba(0, 0, 0, 0.36));
+  background: linear-gradient(to top, color-mix(in srgb, var(--messenger-message-media-bg) 76%, transparent), color-mix(in srgb, var(--messenger-message-media-bg) 36%, transparent));
 }
 
 .camera-control-row {
@@ -2809,8 +2809,8 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   gap: 8px;
-  color: white;
-  background: rgba(255, 255, 255, 0.16);
+  color: var(--messenger-overlay-text);
+  background: color-mix(in srgb, var(--messenger-overlay-text) 16%, transparent);
   font-size: 13px;
   font-weight: 700;
   padding: 0 16px;
@@ -2828,7 +2828,7 @@ onBeforeUnmount(() => {
   justify-self: end;
   min-width: 56px;
   padding-inline: 14px;
-  background: linear-gradient(135deg, #28b463, #1e8f4e);
+  background: var(--md-ext-color-success);
 }
 
 .camera-send-count {
@@ -2840,8 +2840,8 @@ onBeforeUnmount(() => {
   width: 88px;
   height: 88px;
   border-radius: 999px;
-  border: 4px solid rgba(255, 255, 255, 0.95);
-  background: rgba(255, 255, 255, 0.18);
+  border: 4px solid color-mix(in srgb, var(--messenger-overlay-text) 95%, transparent);
+  background: color-mix(in srgb, var(--messenger-overlay-text) 18%, transparent);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2862,14 +2862,14 @@ onBeforeUnmount(() => {
   width: 68px;
   height: 68px;
   border-radius: 999px;
-  background: white;
+  background: var(--messenger-overlay-text);
   transition: all 0.18s ease;
 }
 
 .camera-shutter-btn.video .camera-shutter-core {
   width: 54px;
   height: 54px;
-  background: #ef4444;
+  background: var(--md-sys-color-error);
 }
 
 .camera-shutter-btn.recording .camera-shutter-core {
@@ -2880,7 +2880,7 @@ onBeforeUnmount(() => {
 
 .camera-capture-label {
   min-height: 20px;
-  color: rgba(255, 255, 255, 0.84);
+  color: color-mix(in srgb, var(--messenger-overlay-text) 84%, transparent);
   font-size: 13px;
   font-weight: 500;
 }
@@ -2898,15 +2898,15 @@ onBeforeUnmount(() => {
   gap: 8px;
   border-radius: 999px;
   padding: 6px 12px;
-  background: rgba(229, 57, 53, 0.18);
-  color: white;
+  background: color-mix(in srgb, var(--md-sys-color-error) 18%, transparent);
+  color: var(--messenger-overlay-text);
   font-size: 13px;
   font-weight: 700;
   direction: ltr;
 }
 
 .camera-capture-queue-label {
-  color: rgba(255, 255, 255, 0.72);
+  color: color-mix(in srgb, var(--messenger-overlay-text) 72%, transparent);
   font-size: 12px;
   font-weight: 600;
 }
@@ -2916,14 +2916,15 @@ onBeforeUnmount(() => {
   bottom: 0;
   left: 0;
   right: 0;
-  background: var(--messenger-panel-glass-bg, rgba(255, 255, 255, 0.92));
+  background: var(--messenger-panel-glass-bg);
   border-radius: var(--messenger-radius-sheet, 28px) var(--messenger-radius-sheet, 28px) 0 0;
   z-index: 1000;
-  max-height: 75vh;
+  max-height: 75dvh;
   display: flex;
   flex-direction: column;
-  border: 1px solid rgba(148, 163, 184, 0.12);
-  box-shadow: var(--messenger-shadow-panel, 0 18px 50px rgba(15, 23, 42, 0.12));
+  border: 1px solid color-mix(in srgb, var(--md-sys-color-outline) 12%, transparent);
+  box-shadow: var(--messenger-shadow-panel);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
   transition: all 0.2s ease-out;
   will-change: transform, height, max-height, border-radius, top;
 }
@@ -2968,12 +2969,12 @@ onBeforeUnmount(() => {
   width: 36px;
   height: 4px;
   border-radius: 2px;
-  background: #d1d5db;
+  background: var(--md-sys-color-outline-variant);
 }
 
 .sheet-tabs {
   display: flex;
-  border-bottom: 1px solid var(--messenger-border-subtle, rgba(148, 163, 184, 0.32));
+  border-bottom: 1px solid var(--messenger-border-subtle);
   padding: 0 8px;
 }
 .tab-btn {
@@ -2986,7 +2987,7 @@ onBeforeUnmount(() => {
   background: none;
   border: none;
   cursor: pointer;
-  color: #9ca3af;
+  color: var(--messenger-text-secondary);
   font-size: 12px;
   font-weight: 500;
   border-bottom: 2px solid transparent;
@@ -2994,8 +2995,8 @@ onBeforeUnmount(() => {
   transition: color var(--messenger-motion-standard, 180ms), border-color var(--messenger-motion-standard, 180ms);
 }
 .tab-btn.active {
-  color: #f59e0b;
-  border-bottom-color: #f59e0b;
+  color: var(--md-sys-color-primary);
+  border-bottom-color: var(--md-sys-color-primary);
 }
 .tab-icon { display: flex; align-items: center; }
 
@@ -3004,6 +3005,12 @@ onBeforeUnmount(() => {
   overflow-y: auto;
   padding: 16px;
   min-height: 200px;
+}
+
+/* iOS refuses to stay at 100% zoom for inputs below the 16px floor. */
+.attachment-sheet input:not([type='file']),
+.attachment-sheet textarea {
+  font-size: 16px;
 }
 
 .tab-panel {
@@ -3019,8 +3026,8 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 10px;
   padding: 20px 24px;
-  background: var(--messenger-surface-muted, #f8fafc);
-  border: 1px solid var(--messenger-border-subtle, rgba(148, 163, 184, 0.32));
+  background: var(--messenger-surface-muted);
+  border: 1px solid var(--messenger-border-subtle);
   border-radius: var(--messenger-radius-panel, 18px);
   cursor: pointer;
   transition: transform var(--messenger-motion-fast, 120ms), background var(--messenger-motion-fast, 120ms);
@@ -3029,7 +3036,7 @@ onBeforeUnmount(() => {
 }
 .action-card:active {
   transform: scale(0.95);
-  background: #f3f4f6;
+  background: var(--md-sys-color-surface-container-high);
 }
 
 .action-icon {
@@ -3040,14 +3047,14 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
 }
-.camera-icon { background: #e0f2fe; color: #0284c7; }
-.gallery-icon { background: #fce7f3; color: #db2777; }
-.file-icon { background: #ede9fe; color: #7c3aed; }
+.camera-icon { background: color-mix(in srgb, var(--md-sys-color-primary) 16%, transparent); color: var(--md-sys-color-primary); }
+.gallery-icon { background: color-mix(in srgb, var(--md-ext-color-info) 16%, transparent); color: var(--md-ext-color-info); }
+.file-icon { background: color-mix(in srgb, var(--md-ext-color-success) 16%, transparent); color: var(--md-ext-color-success); }
 
 .action-label {
   font-size: 13px;
   font-weight: 700;
-  color: var(--messenger-text-strong, #374151);
+  color: var(--messenger-text-strong);
 }
 
 /* Location panel */
@@ -3063,13 +3070,39 @@ onBeforeUnmount(() => {
   height: 280px;
   border-radius: 12px;
   overflow: hidden;
-  border: 1px solid #e5e7eb;
+  border: 1px solid var(--md-sys-color-outline-variant);
 }
 
 .location-map {
   width: 100%;
   height: 100%;
   z-index: 1;
+}
+
+/*
+ * Leaflet paints its own default white tile backdrop and a white icon frame
+ * for custom markers. Both are re-skinned from the unified M3 palette so no
+ * default white square ever shows through in Light or Dark theme.
+ */
+.map-wrapper :deep(.leaflet-container) {
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface);
+  font-family: inherit;
+}
+
+.map-wrapper :deep(.leaflet-marker-icon) {
+  background: transparent;
+  border: 0;
+}
+
+.map-wrapper :deep(.leaflet-control-attribution) {
+  background: var(--messenger-panel-glass-bg);
+  color: var(--md-sys-color-on-surface-variant);
+  font-size: 10px;
+}
+
+.map-wrapper :deep(.leaflet-control-attribution a) {
+  color: var(--md-sys-color-primary);
 }
 
 .my-location-btn {
@@ -3079,21 +3112,21 @@ onBeforeUnmount(() => {
   z-index: 1000;
   width: 48px;
   height: 48px;
-  background: white;
+  background: var(--md-sys-color-surface-container-lowest);
   border: none;
   border-radius: 50%;
-  border: 1px solid #e5e7eb;
+  border: 1px solid var(--md-sys-color-outline-variant);
   display: flex;
   align-items: center;
   justify-content: center;
-  color: #f59e0b;
-  box-shadow: 0 2px 8px rgba(0,0,0,0.15);
+  color: var(--md-sys-color-primary);
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--messenger-message-media-bg) 15%, transparent);
   cursor: pointer;
   transition: all 0.2s;
 }
 .my-location-btn:active {
   transform: scale(0.9);
-  background: #f3f4f6;
+  background: var(--md-sys-color-surface-container-high);
 }
 
 .location-status {
@@ -3103,22 +3136,22 @@ onBeforeUnmount(() => {
   gap: 12px;
   padding: 10px 12px;
   border-radius: 12px;
-  background: #eff6ff;
-  color: #1d4ed8;
+  background: color-mix(in srgb, var(--md-ext-color-info-container) 70%, var(--md-sys-color-surface));
+  color: var(--md-ext-color-on-info-container);
   font-size: 13px;
   line-height: 1.5;
 }
 
 .location-status.is-error {
-  background: #fef2f2;
-  color: #b91c1c;
+  background: var(--md-sys-color-error-container);
+  color: var(--md-sys-color-on-error-container);
 }
 
 .location-status-action {
   flex-shrink: 0;
   border: none;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.78);
+  background: var(--md-sys-color-surface-container-high);
   color: inherit;
   padding: 6px 10px;
   font-size: 12px;
@@ -3130,10 +3163,10 @@ onBeforeUnmount(() => {
   margin: 12px 16px 0;
   padding: 14px 14px 12px;
   border-radius: 16px;
-  background: linear-gradient(180deg, #fff7ed 0%, #fffbeb 100%);
-  border: 1px solid #fed7aa;
-  color: #7c2d12;
-  box-shadow: 0 10px 24px rgba(194, 65, 12, 0.08);
+  background: color-mix(in srgb, var(--md-ext-color-warning-container) 55%, var(--md-sys-color-surface));
+  border: 1px solid var(--md-sys-color-outline-variant);
+  color: var(--md-ext-color-on-warning-container);
+  box-shadow: 0 10px 24px color-mix(in srgb, var(--md-ext-color-warning) 8%, transparent);
 }
 
 .precise-location-guide-header {
@@ -3148,8 +3181,8 @@ onBeforeUnmount(() => {
   min-height: 24px;
   padding: 0 10px;
   border-radius: 999px;
-  background: rgba(249, 115, 22, 0.12);
-  color: #c2410c;
+  background: color-mix(in srgb, var(--md-ext-color-warning) 12%, transparent);
+  color: var(--md-ext-color-on-warning-container);
   font-size: 11px;
   font-weight: 700;
 }
@@ -3158,12 +3191,12 @@ onBeforeUnmount(() => {
   margin-top: 8px;
   font-size: 15px;
   font-weight: 800;
-  color: #9a3412;
+  color: var(--md-ext-color-on-warning-container);
 }
 
 .precise-location-guide-description {
   margin: 8px 0 0;
-  color: #7c2d12;
+  color: var(--md-ext-color-on-warning-container);
   font-size: 13px;
   line-height: 1.7;
 }
@@ -3177,7 +3210,7 @@ onBeforeUnmount(() => {
 .precise-location-guide-chooser-title {
   font-size: 13px;
   font-weight: 700;
-  color: #9a3412;
+  color: var(--md-ext-color-on-warning-container);
 }
 
 .precise-location-guide-choice-row {
@@ -3187,9 +3220,9 @@ onBeforeUnmount(() => {
 }
 
 .precise-location-guide-choice {
-  border: 1px solid #fdba74;
-  background: rgba(255, 255, 255, 0.76);
-  color: #9a3412;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background: var(--md-sys-color-surface-container-low);
+  color: var(--md-ext-color-on-warning-container);
   padding: 11px 10px;
   border-radius: 12px;
   font-size: 13px;
@@ -3208,15 +3241,15 @@ onBeforeUnmount(() => {
   gap: 8px;
   font-size: 13px;
   line-height: 1.75;
-  color: #7c2d12;
+  color: var(--md-ext-color-on-warning-container);
 }
 
 .precise-location-guide-note {
   margin-top: 10px;
   padding: 10px 12px;
   border-radius: 12px;
-  background: rgba(255, 255, 255, 0.72);
-  color: #9a3412;
+  background: var(--md-sys-color-surface-container-low);
+  color: var(--md-ext-color-on-warning-container);
   font-size: 12px;
   font-weight: 700;
   line-height: 1.7;
@@ -3227,7 +3260,7 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  color: #7c2d12;
+  color: var(--md-ext-color-on-warning-container);
   font-size: 13px;
   font-weight: 700;
   cursor: pointer;
@@ -3236,7 +3269,7 @@ onBeforeUnmount(() => {
 .precise-location-guide-dismiss input {
   width: 18px;
   height: 18px;
-  accent-color: #ea580c;
+  accent-color: var(--md-sys-color-primary);
 }
 
 .center-pin {
@@ -3246,7 +3279,12 @@ onBeforeUnmount(() => {
   transform: translate(-50%, -100%);
   z-index: 1000;
   pointer-events: none;
-  filter: drop-shadow(0 2px 4px rgba(0,0,0,0.3));
+  filter: drop-shadow(0 2px 4px color-mix(in srgb, var(--messenger-message-media-bg) 30%, transparent));
+}
+
+/* Theme-aware pin ink: an SVG presentation attribute cannot read `var(...)`. */
+.center-pin-icon {
+  fill: var(--md-sys-color-error);
 }
 
 .send-location-btn {
@@ -3256,8 +3294,8 @@ onBeforeUnmount(() => {
   gap: 8px;
   width: 100%;
   padding: 12px;
-  background: #f59e0b;
-  color: white;
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
   border: none;
   border-radius: 12px;
   font-size: 15px;
@@ -3266,11 +3304,11 @@ onBeforeUnmount(() => {
   transition: background 0.2s;
 }
 .send-location-btn:active {
-  background: #d97706;
+  background: color-mix(in srgb, var(--md-sys-color-primary) 80%, var(--md-sys-color-on-primary));
 }
 
 .send-location-btn:disabled {
-  background: #fcd34d;
+  background: color-mix(in srgb, var(--md-sys-color-primary) 45%, var(--md-sys-color-surface));
   cursor: not-allowed;
 }
 
@@ -3287,6 +3325,9 @@ onBeforeUnmount(() => {
   .camera-shutter-btn,
   .camera-shutter-core,
   .action-card,
+  .attachment-sheet,
+  .my-location-btn,
+  .send-location-btn,
   .fade-enter-active,
   .fade-leave-active,
   .slide-up-enter-active,

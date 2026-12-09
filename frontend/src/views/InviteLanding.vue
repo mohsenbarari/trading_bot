@@ -251,6 +251,14 @@ async function goToWebRegister() {
   }
 }
 
+async function goToLogin() {
+  try {
+    assertSuccessfulNavigation(await router.replace({ name: 'login' }))
+  } catch {
+    error.value = 'بازگشت به ورود اکنون ممکن نشد. دوباره تلاش کنید.'
+  }
+}
+
 function goToTelegramRegister() {
   const username = botUsername.value
   const invitationToken = token.value
@@ -274,8 +282,11 @@ function goToTelegramRegister() {
         :title="retryAvailable ? 'بررسی دعوت‌نامه انجام نشد' : 'دعوت‌نامه قابل استفاده نیست'"
         :message="error"
       >
-        <template v-if="retryAvailable" #actions>
-          <AppButton block :loading="loading" @click="loadInvitation">تلاش مجدد</AppButton>
+        <template #actions>
+          <AppButton v-if="retryAvailable" block :loading="loading" @click="loadInvitation">
+            تلاش مجدد
+          </AppButton>
+          <AppButton variant="secondary" block @click="goToLogin">بازگشت به ورود</AppButton>
         </template>
       </AppErrorState>
     </div>

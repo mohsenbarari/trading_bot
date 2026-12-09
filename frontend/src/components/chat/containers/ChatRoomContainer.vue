@@ -31,307 +31,309 @@ const useVirtualTimeline = computed(() => {
 <template>
   <ChatEmptyState v-if="!state.selectedUserId" />
 
-  <ChatSearchGlobalList
-    v-if="state.isSearchActive && state.selectedUserId && state.showInChatSearchList"
-    :searchResults="state.searchResults"
-    :searchQuery="state.searchQuery"
-    :conversations="state.sortedConversations"
-    :currentUserId="state.currentUserId"
-    @select-result="handlers.handleSearchResultClick"
-  />
+  <template v-else>
+    <ChatSearchGlobalList
+      v-if="state.isSearchActive && state.selectedUserId && state.showInChatSearchList"
+      :searchResults="state.searchResults"
+      :searchQuery="state.searchQuery"
+      :conversations="state.sortedConversations"
+      :currentUserId="state.currentUserId"
+      @select-result="handlers.handleSearchResultClick"
+    />
 
-  <div v-else class="chat-content">
-    <div v-if="state.isLoadingMessages" class="loading-state">
-      <div v-if="state.prefersReducedMotion" class="compact-chat-loading" role="status">
-        <span class="loading-spinner compact-spinner"></span>
-        <span>در حال باز کردن گفتگو</span>
-      </div>
-      <MessengerLoadingScreen
-        v-else
-        mode="chat"
-        title="در حال بارگذاری…"
-      />
-    </div>
-
-    <div
-      v-else
-      :class="['messages-container', { 'has-pinned-message': !!state.pinnedMessage }]"
-      :ref="handlers.setMessagesContainer"
-      @scroll.passive="handlers.handleMessagesScroll"
-    >
-      <div v-if="state.isLoadingOlderMessages" class="history-loading-indicator">
-        <span class="history-loading-dot"></span>
-        <span>در حال بارگذاری پیام‌های قبلی...</span>
-      </div>
-
-      <div v-if="state.messagePanelError" class="chat-panel-error" role="status">
-        <div>
-          <strong>دریافت گفتگو انجام نشد</strong>
-          <p>{{ state.messagePanelError }}</p>
+    <div v-else class="chat-content">
+      <div v-if="state.isLoadingMessages" class="loading-state">
+        <div v-if="state.prefersReducedMotion" class="compact-chat-loading" role="status">
+          <span class="loading-spinner compact-spinner"></span>
+          <span>در حال باز کردن گفتگو</span>
         </div>
-        <button type="button" @click="handlers.retryLoadMessages">تلاش مجدد</button>
+        <MessengerLoadingScreen
+          v-else
+          mode="chat"
+          title="در حال بارگذاری…"
+        />
       </div>
-
-      <div v-else-if="state.messages.length === 0" class="empty-state">
-        <span>💬</span>
-        <p>شروع گفتگو...</p>
-      </div>
-
-      <ChatVirtualTimeline
-        v-if="useVirtualTimeline"
-        :ref="handlers.setVirtualTimelineRef"
-        :groups="state.groupedMessages"
-        :state="state"
-        :handlers="handlers"
-      />
 
       <div
         v-else
-        v-for="group in state.groupedMessages"
-        :key="group.label"
-        class="message-group"
-        v-auto-animate
-        v-memo="[group, state.searchQuery, state.isSelectionMode, state.activeAlbumSelectionId, state.selectionMemoKey]"
+        :class="['messages-container', { 'has-pinned-message': !!state.pinnedMessage }]"
+        :ref="handlers.setMessagesContainer"
+        @scroll.passive="handlers.handleMessagesScroll"
       >
-        <div class="date-separator sticky-date">
-          <button
-            type="button"
-            :aria-label="`رفتن به پیام‌های ${group.label}`"
-            @click="handlers.scrollToTimelineGroup(group)"
-          >
-            {{ group.label }}
-          </button>
+        <div v-if="state.isLoadingOlderMessages" class="history-loading-indicator">
+          <span class="history-loading-dot"></span>
+          <span>در حال بارگذاری پیام‌های قبلی...</span>
         </div>
 
-        <template v-for="item in group.items" :key="item.id">
-          <MessageRenderBoundary
-            :messageId="item.id"
-            :renderKey="`${state.searchQuery}:${state.isSelectionMode}:${state.selectionMemoKey}`"
-          >
-            <ChatMessageItem
-              v-memo="[item, state.searchQuery, state.isSelectionMode, handlers.isAlbumInDownloadSelection(item), state.selectionMemoKey]"
-              :msg="handlers.getTimelineItemMessage(item)"
-              :isAlbum="handlers.isAlbumTimelineItem(item)"
-              :albumItems="handlers.getTimelineItemAlbumItems(item)"
-              :isAlbumDownloadMode="handlers.isAlbumInDownloadSelection(item)"
-              :selectedAlbumDownloadMessageIds="state.selectedMessages"
-              :currentUserId="state.currentUserId"
-              :selectedUserName="state.selectedUserName"
-              :selectedMessages="state.selectedMessages"
-              :imageCache="state.imageCache"
-              :isSelectionMode="state.isSelectionMode"
-              :searchQuery="state.searchQuery"
-              :isManagementMessage="state.isSelectedManagementRoom"
-              :room-kind="state.selectedRoomKind"
-              @swipe-reply="handlers.handleReply"
-              @select="handlers.handleGroupedItemSelection(item)"
-              @click-message="handlers.handleMessageClick"
-              @context-menu="handlers.showContextMenu"
-              @scroll-to="handlers.scrollToMessage"
-              @media-click="handlers.handleMediaInteraction"
-              @location-click="handlers.handleLocationClick"
-              @download="handlers.downloadMedia"
-              @cancel-send="handlers.handleCancelSend"
-              @cancel-download="handlers.handleCancelDownload"
-              @reply-album-item="handlers.handleAlbumReplyItem"
-              @forward-album-item="handlers.handleAlbumForwardItem"
-              @delete-album-item="handlers.handleAlbumDeleteItem"
-              @toggle-album-download-item="handlers.handleAlbumDownloadItemToggle"
-              @toggle-reaction="handlers.handleMessageReactionToggle"
-              @recovery-action="handlers.handleRecoveryAction"
-              @open-public-profile="handlers.openPublicProfile"
-              :on-load="() => handlers.hydrateRenderedMedia(item)"
-            />
-          </MessageRenderBoundary>
-        </template>
-      </div>
+        <div v-if="state.messagePanelError" class="chat-panel-error" role="status">
+          <div>
+            <strong>دریافت گفتگو انجام نشد</strong>
+            <p>{{ state.messagePanelError }}</p>
+          </div>
+          <button type="button" @click="handlers.retryLoadMessages">تلاش مجدد</button>
+        </div>
 
-      <button
-        v-if="state.showScrollButton"
-        class="scroll-bottom-btn"
-        :class="{ 'has-mention': state.unreadMentionMessages.length > 0 }"
-        @click="handlers.handleScrollButtonClick"
-      >
-        <span v-if="state.unreadNewMessagesCount > 0" class="scroll-badge">{{ state.unreadNewMessagesCount }}</span>
-        <span v-if="state.unreadMentionMessages.length > 0" class="scroll-mention-badge">@</span>
-        <svg viewBox="0 0 24 24" fill="currentColor" width="24" height="24">
-          <path d="M7.41 8.59L12 13.17l4.59-4.58L18 10l-6 6-6-6 1.41-1.41z"/>
+        <div v-else-if="state.messages.length === 0" class="empty-state">
+          <span>💬</span>
+          <p>شروع گفتگو...</p>
+        </div>
+
+        <ChatVirtualTimeline
+          v-if="useVirtualTimeline"
+          :ref="handlers.setVirtualTimelineRef"
+          :groups="state.groupedMessages"
+          :state="state"
+          :handlers="handlers"
+        />
+
+        <div
+          v-else
+          v-for="group in state.groupedMessages"
+          :key="group.label"
+          class="message-group"
+          v-auto-animate
+          v-memo="[group, state.searchQuery, state.isSelectionMode, state.activeAlbumSelectionId, state.selectionMemoKey]"
+        >
+          <div class="date-separator sticky-date">
+            <button
+              type="button"
+              :aria-label="`رفتن به پیام‌های ${group.label}`"
+              @click="handlers.scrollToTimelineGroup(group)"
+            >
+              {{ group.label }}
+            </button>
+          </div>
+
+          <template v-for="item in group.items" :key="item.id">
+            <MessageRenderBoundary
+              :messageId="item.id"
+              :renderKey="`${state.searchQuery}:${state.isSelectionMode}:${state.selectionMemoKey}`"
+            >
+              <ChatMessageItem
+                v-memo="[item, state.searchQuery, state.isSelectionMode, handlers.isAlbumInDownloadSelection(item), state.selectionMemoKey]"
+                :msg="handlers.getTimelineItemMessage(item)"
+                :isAlbum="handlers.isAlbumTimelineItem(item)"
+                :albumItems="handlers.getTimelineItemAlbumItems(item)"
+                :isAlbumDownloadMode="handlers.isAlbumInDownloadSelection(item)"
+                :selectedAlbumDownloadMessageIds="state.selectedMessages"
+                :currentUserId="state.currentUserId"
+                :selectedUserName="state.selectedUserName"
+                :selectedMessages="state.selectedMessages"
+                :imageCache="state.imageCache"
+                :isSelectionMode="state.isSelectionMode"
+                :searchQuery="state.searchQuery"
+                :isManagementMessage="state.isSelectedManagementRoom"
+                :room-kind="state.selectedRoomKind"
+                @swipe-reply="handlers.handleReply"
+                @select="handlers.handleGroupedItemSelection(item)"
+                @click-message="handlers.handleMessageClick"
+                @context-menu="handlers.showContextMenu"
+                @scroll-to="handlers.scrollToMessage"
+                @media-click="handlers.handleMediaInteraction"
+                @location-click="handlers.handleLocationClick"
+                @download="handlers.downloadMedia"
+                @cancel-send="handlers.handleCancelSend"
+                @cancel-download="handlers.handleCancelDownload"
+                @reply-album-item="handlers.handleAlbumReplyItem"
+                @forward-album-item="handlers.handleAlbumForwardItem"
+                @delete-album-item="handlers.handleAlbumDeleteItem"
+                @toggle-album-download-item="handlers.handleAlbumDownloadItemToggle"
+                @toggle-reaction="handlers.handleMessageReactionToggle"
+                @recovery-action="handlers.handleRecoveryAction"
+                @open-public-profile="handlers.openPublicProfile"
+                :on-load="() => handlers.hydrateRenderedMedia(item)"
+              />
+            </MessageRenderBoundary>
+          </template>
+        </div>
+
+        <button
+          v-if="state.showScrollButton"
+          class="scroll-bottom-btn"
+          :class="{ 'has-mention': state.unreadMentionMessages.length > 0 }"
+          @click="handlers.handleScrollButtonClick"
+        >
+          <span v-if="state.unreadNewMessagesCount > 0" class="scroll-badge">{{ state.unreadNewMessagesCount }}</span>
+          <span v-if="state.unreadMentionMessages.length > 0" class="scroll-mention-badge">@</span>
+          <svg viewBox="0 0 24 24" fill="currentColor" width="24" height="24">
+            <path d="M7.41 8.59L12 13.17l4.59-4.58L18 10l-6 6-6-6 1.41-1.41z"/>
+          </svg>
+        </button>
+      </div>
+    </div>
+
+    <ChatSearchBottomBar
+      v-if="state.selectedUserId && state.isSearchActive && state.searchResults.length > 0"
+      :currentSearchIndex="state.currentSearchIndex"
+      :totalResults="state.searchResults.length"
+      :showInChatSearchList="state.showInChatSearchList"
+      @next="handlers.nextSearchResult"
+      @prev="handlers.prevSearchResult"
+      @toggle-list="handlers.handleToggleInChatList"
+    />
+
+    <div v-else-if="state.selectedUserId && state.isAlbumDownloadSelectionMode" class="album-download-selection-bar">
+      <button type="button" class="selection-action-btn" @click="handlers.clearSelection">
+        <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <line x1="18" y1="6" x2="6" y2="18"></line>
+          <line x1="6" y1="6" x2="18" y2="18"></line>
         </svg>
+        <span>انصراف</span>
+      </button>
+      <div class="album-download-selection-summary">
+        {{ state.selectedMessages.length }} مدیا برای دانلود انتخاب شده
+      </div>
+      <button type="button" class="selection-action-btn primary" @click="handlers.handleDownloadSelectedAlbumMessages">
+        <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+          <polyline points="7 10 12 15 17 10"></polyline>
+          <line x1="12" y1="15" x2="12" y2="3"></line>
+        </svg>
+        <span>دانلود</span>
       </button>
     </div>
-  </div>
 
-  <ChatSearchBottomBar
-    v-if="state.selectedUserId && state.isSearchActive && state.searchResults.length > 0"
-    :currentSearchIndex="state.currentSearchIndex"
-    :totalResults="state.searchResults.length"
-    :showInChatSearchList="state.showInChatSearchList"
-    @next="handlers.nextSearchResult"
-    @prev="handlers.prevSearchResult"
-    @toggle-list="handlers.handleToggleInChatList"
-  />
-
-  <div v-else-if="state.selectedUserId && state.isAlbumDownloadSelectionMode" class="album-download-selection-bar">
-    <button type="button" class="selection-action-btn" @click="handlers.clearSelection">
-      <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-        <line x1="18" y1="6" x2="6" y2="18"></line>
-        <line x1="6" y1="6" x2="18" y2="18"></line>
-      </svg>
-      <span>انصراف</span>
-    </button>
-    <div class="album-download-selection-summary">
-      {{ state.selectedMessages.length }} مدیا برای دانلود انتخاب شده
+    <div v-else-if="state.selectedUserId && state.isAlbumForwardSelectionMode" class="album-download-selection-bar">
+      <button type="button" class="selection-action-btn" @click="handlers.clearSelection">
+        <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <line x1="18" y1="6" x2="6" y2="18"></line>
+          <line x1="6" y1="6" x2="18" y2="18"></line>
+        </svg>
+        <span>انصراف</span>
+      </button>
+      <div class="album-download-selection-summary">
+        {{ state.selectedMessages.length }} مدیا برای هدایت انتخاب شده
+      </div>
+      <button type="button" class="selection-action-btn primary" :disabled="state.selectedMessages.length === 0" @click="handlers.handleForwardSelectedAlbumMessages">
+        <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <polyline points="15 14 20 9 15 4"></polyline>
+          <path d="M4 20v-7a4 4 0 0 1 4-4h12"></path>
+        </svg>
+        <span>هدایت</span>
+      </button>
     </div>
-    <button type="button" class="selection-action-btn primary" @click="handlers.handleDownloadSelectedAlbumMessages">
-      <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
-        <polyline points="7 10 12 15 17 10"></polyline>
-        <line x1="12" y1="15" x2="12" y2="3"></line>
-      </svg>
-      <span>دانلود</span>
-    </button>
-  </div>
 
-  <div v-else-if="state.selectedUserId && state.isAlbumForwardSelectionMode" class="album-download-selection-bar">
-    <button type="button" class="selection-action-btn" @click="handlers.clearSelection">
-      <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-        <line x1="18" y1="6" x2="6" y2="18"></line>
-        <line x1="6" y1="6" x2="18" y2="18"></line>
-      </svg>
-      <span>انصراف</span>
-    </button>
-    <div class="album-download-selection-summary">
-      {{ state.selectedMessages.length }} مدیا برای هدایت انتخاب شده
+    <div v-else-if="state.selectedUserId && state.isAlbumShareSelectionMode" class="album-download-selection-bar">
+      <button type="button" class="selection-action-btn" @click="handlers.clearSelection">
+        <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <line x1="18" y1="6" x2="6" y2="18"></line>
+          <line x1="6" y1="6" x2="18" y2="18"></line>
+        </svg>
+        <span>انصراف</span>
+      </button>
+      <div class="album-download-selection-summary">
+        {{ state.selectedMessages.length }} مدیا برای اشتراک‌گذاری انتخاب شده
+      </div>
+      <button type="button" class="selection-action-btn primary" :disabled="state.selectedMessages.length === 0" @click="handlers.handleShareSelectedAlbumMessages">
+        <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="18" cy="5" r="3"></circle>
+          <circle cx="6" cy="12" r="3"></circle>
+          <circle cx="18" cy="19" r="3"></circle>
+          <line x1="8.59" y1="13.51" x2="15.42" y2="17.49"></line>
+          <line x1="15.41" y1="6.51" x2="8.59" y2="10.49"></line>
+        </svg>
+        <span>اشتراک‌گذاری</span>
+      </button>
     </div>
-    <button type="button" class="selection-action-btn primary" :disabled="state.selectedMessages.length === 0" @click="handlers.handleForwardSelectedAlbumMessages">
-      <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-        <polyline points="15 14 20 9 15 4"></polyline>
-        <path d="M4 20v-7a4 4 0 0 1 4-4h12"></path>
-      </svg>
-      <span>هدایت</span>
-    </button>
-  </div>
 
-  <div v-else-if="state.selectedUserId && state.isAlbumShareSelectionMode" class="album-download-selection-bar">
-    <button type="button" class="selection-action-btn" @click="handlers.clearSelection">
-      <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-        <line x1="18" y1="6" x2="6" y2="18"></line>
-        <line x1="6" y1="6" x2="18" y2="18"></line>
-      </svg>
-      <span>انصراف</span>
-    </button>
-    <div class="album-download-selection-summary">
-      {{ state.selectedMessages.length }} مدیا برای اشتراک‌گذاری انتخاب شده
-    </div>
-    <button type="button" class="selection-action-btn primary" :disabled="state.selectedMessages.length === 0" @click="handlers.handleShareSelectedAlbumMessages">
-      <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-        <circle cx="18" cy="5" r="3"></circle>
-        <circle cx="6" cy="12" r="3"></circle>
-        <circle cx="18" cy="19" r="3"></circle>
-        <line x1="8.59" y1="13.51" x2="15.42" y2="17.49"></line>
-        <line x1="15.41" y1="6.51" x2="8.59" y2="10.49"></line>
-      </svg>
-      <span>اشتراک‌گذاری</span>
-    </button>
-  </div>
+    <ChatInputBar
+      v-else-if="state.selectedUserId"
+      :ref="handlers.setChatInputBarRef"
+      :modelValue="state.messageInput"
+      :stickerPickerOpen="state.showStickerPicker"
+      :editingMessage="state.editingMessage"
+      :isSelectionMode="state.isSelectionMode"
+      :replyingToMessage="state.replyingToMessage"
+      :selectedUserName="state.selectedUserName"
+      :currentUserId="state.currentUserId"
+      :selectedMessagesCount="state.selectedMessages.length"
+      :canDeleteSelected="state.canDeleteSelected"
+      :canCopySelected="state.canCopySelected"
+      :isSending="state.isSending"
+      :isDeleted="state.isSelectedUserDeleted"
+      :isReadOnly="state.isSelectedRoomReadOnly"
+      :readOnlyBannerText="state.readOnlyBannerText"
+      :disableRichComposer="state.isSelectedRoomReadOnly"
+      :allowVoiceRecording="!state.isSelectedRoomReadOnly"
+      :selectedMessages="state.selectedMessages"
+      :isUploading="state.isUploading"
+      @update:modelValue="handlers.updateMessageInput"
+      @update:stickerPickerOpen="handlers.updateStickerPickerOpen"
+      @cancel-edit="handlers.cancelEdit"
+      @cancel-reply="handlers.cancelReply"
+      @delete-selected="handlers.handleDeleteSelected"
+      @reply-selected="handlers.handleReplySelected"
+      @copy-selected="handlers.handleCopySelected"
+      @forward-selected="handlers.openForwardModal"
+      @toggle-attachment="handlers.handleToggleAttachment"
+      @send-text="handlers.handleSendText"
+      @send-voice="handlers.handleSendVoice"
+      @typing="handlers.handleTypingForCurrentRoom"
+    />
 
-  <ChatInputBar
-    v-else-if="state.selectedUserId"
-    :ref="handlers.setChatInputBarRef"
-    :modelValue="state.messageInput"
-    :stickerPickerOpen="state.showStickerPicker"
-    :editingMessage="state.editingMessage"
-    :isSelectionMode="state.isSelectionMode"
-    :replyingToMessage="state.replyingToMessage"
-    :selectedUserName="state.selectedUserName"
-    :currentUserId="state.currentUserId"
-    :selectedMessagesCount="state.selectedMessages.length"
-    :canDeleteSelected="state.canDeleteSelected"
-    :canCopySelected="state.canCopySelected"
-    :isSending="state.isSending"
-    :isDeleted="state.isSelectedUserDeleted"
-    :isReadOnly="state.isSelectedRoomReadOnly"
-    :readOnlyBannerText="state.readOnlyBannerText"
-    :disableRichComposer="state.isSelectedRoomReadOnly"
-    :allowVoiceRecording="!state.isSelectedRoomReadOnly"
-    :selectedMessages="state.selectedMessages"
-    :isUploading="state.isUploading"
-    @update:modelValue="handlers.updateMessageInput"
-    @update:stickerPickerOpen="handlers.updateStickerPickerOpen"
-    @cancel-edit="handlers.cancelEdit"
-    @cancel-reply="handlers.cancelReply"
-    @delete-selected="handlers.handleDeleteSelected"
-    @reply-selected="handlers.handleReplySelected"
-    @copy-selected="handlers.handleCopySelected"
-    @forward-selected="handlers.openForwardModal"
-    @toggle-attachment="handlers.handleToggleAttachment"
-    @send-text="handlers.handleSendText"
-    @send-voice="handlers.handleSendVoice"
-    @typing="handlers.handleTypingForCurrentRoom"
-  />
+    <AttachmentMenu
+      v-if="state.showAttachmentMenu || state.keepInactiveMessengerSurfacesMounted"
+      :modelValue="state.showAttachmentMenu"
+      :allowLocation="!state.isSelectedRoomReadOnly"
+      @update:modelValue="handlers.updateAttachmentMenu"
+      @select-media="handlers.handleAttachmentMediaSelection"
+      @select-file="handlers.handleAttachmentFileSelection"
+      @select-location="handlers.handleSendLocation"
+    />
 
-  <AttachmentMenu
-    v-if="state.showAttachmentMenu || state.keepInactiveMessengerSurfacesMounted"
-    :modelValue="state.showAttachmentMenu"
-    :allowLocation="!state.isSelectedRoomReadOnly"
-    @update:modelValue="handlers.updateAttachmentMenu"
-    @select-media="handlers.handleAttachmentMediaSelection"
-    @select-file="handlers.handleAttachmentFileSelection"
-    @select-location="handlers.handleSendLocation"
-  />
+    <ChatForwardModal
+      v-if="state.showForwardModal || state.keepInactiveMessengerSurfacesMounted"
+      :showForwardModal="state.showForwardModal"
+      :sortedConversations="state.sortedConversations"
+      :includeChannels="true"
+      :includeGroups="true"
+      @close="handlers.closeForwardModal"
+      @forward-to="handlers.forwardSelectedMessages"
+    />
 
-  <ChatForwardModal
-    v-if="state.showForwardModal || state.keepInactiveMessengerSurfacesMounted"
-    :showForwardModal="state.showForwardModal"
-    :sortedConversations="state.sortedConversations"
-    :includeChannels="true"
-    :includeGroups="true"
-    @close="handlers.closeForwardModal"
-    @forward-to="handlers.forwardSelectedMessages"
-  />
+    <ChatContextMenu
+      :menuState="state.contextMenu"
+      :isAlbumSelection="state.contextMenu.messageIds.length > 1"
+      :currentUserId="state.currentUserId"
+      :canEdit="state.canEdit"
+      :canDelete="state.canDelete"
+      :canPin="state.canPinContextMessage"
+      :canViewSeenList="state.canViewContextSeenList"
+      :isPinnedMessage="state.isContextMessagePinned"
+      :availableReactions="state.availableMessageReactions"
+      @react="handlers.handleContextMenuReaction"
+      @reply="handlers.handleReplyMessage"
+      @forward="handlers.handleForwardMessage"
+      @copy="handlers.handleCopyMessage"
+      @edit="handlers.handleEditMessage"
+      @delete="handlers.handleDeleteMessage"
+      @pin-message="handlers.handlePinMessage"
+      @seen-list="handlers.handleSeenListMessage"
+      @close="handlers.closeContextMenu"
+      @save-media="handlers.handleSaveMedia"
+      @save-album="handlers.handleSaveAlbum"
+      @share="handlers.handleShareMessage"
+      @share-album="handlers.handleShareAlbum"
+    />
 
-  <ChatContextMenu
-    :menuState="state.contextMenu"
-    :isAlbumSelection="state.contextMenu.messageIds.length > 1"
-    :currentUserId="state.currentUserId"
-    :canEdit="state.canEdit"
-    :canDelete="state.canDelete"
-    :canPin="state.canPinContextMessage"
-    :canViewSeenList="state.canViewContextSeenList"
-    :isPinnedMessage="state.isContextMessagePinned"
-    :availableReactions="state.availableMessageReactions"
-    @react="handlers.handleContextMenuReaction"
-    @reply="handlers.handleReplyMessage"
-    @forward="handlers.handleForwardMessage"
-    @copy="handlers.handleCopyMessage"
-    @edit="handlers.handleEditMessage"
-    @delete="handlers.handleDeleteMessage"
-    @pin-message="handlers.handlePinMessage"
-    @seen-list="handlers.handleSeenListMessage"
-    @close="handlers.closeContextMenu"
-    @save-media="handlers.handleSaveMedia"
-    @save-album="handlers.handleSaveAlbum"
-    @share="handlers.handleShareMessage"
-    @share-album="handlers.handleShareAlbum"
-  />
+    <ChatLightbox
+      v-if="state.lightboxMedia || state.keepInactiveMessengerSurfacesMounted"
+      :lightboxMedia="state.lightboxMedia"
+      :currentUserId="state.currentUserId"
+      @close="handlers.closeLightbox"
+      @navigate="handlers.handleLightboxNavigate"
+      @reply="handlers.handleLightboxReply"
+      @forward="handlers.handleLightboxForward"
+      @share="handlers.handleLightboxShare"
+      @delete="handlers.handleLightboxDelete"
+    />
 
-  <ChatLightbox
-    v-if="state.lightboxMedia || state.keepInactiveMessengerSurfacesMounted"
-    :lightboxMedia="state.lightboxMedia"
-    :currentUserId="state.currentUserId"
-    @close="handlers.closeLightbox"
-    @navigate="handlers.handleLightboxNavigate"
-    @reply="handlers.handleLightboxReply"
-    @forward="handlers.handleLightboxForward"
-    @share="handlers.handleLightboxShare"
-    @delete="handlers.handleLightboxDelete"
-  />
-
-  <ChatLocationModal
-    v-if="state.selectedLocation || state.keepInactiveMessengerSurfacesMounted"
-    :location="state.selectedLocation"
-    @close="handlers.closeLocationModal"
-  />
+    <ChatLocationModal
+      v-if="state.selectedLocation || state.keepInactiveMessengerSurfacesMounted"
+      :location="state.selectedLocation"
+      @close="handlers.closeLocationModal"
+    />
+  </template>
 </template>
 
 <style scoped>
@@ -352,10 +354,14 @@ const useVirtualTimeline = computed(() => {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  /* Sticky date chips sit inside .chat-view (which owns safe-area-inset-top),
+     so clear only the header height and pinned banner inside the scroll box. */
+  --messenger-sticky-date-top: calc(var(--messenger-header-height, 56px) + 8px);
 }
 
 .messages-container.has-pinned-message {
   padding-top: 126px;
+  --messenger-sticky-date-top: calc(var(--messenger-header-height, 56px) + 76px);
 }
 
 .history-loading-indicator {
@@ -367,7 +373,7 @@ const useVirtualTimeline = computed(() => {
   margin-bottom: 6px;
   border-radius: 0;
   background: transparent;
-  color: var(--messenger-text-secondary, #5f6d79);
+  color: var(--messenger-text-secondary, var(--md-sys-color-on-surface-variant));
   font-size: 12px;
   box-shadow: none;
   position: sticky;
@@ -379,7 +385,7 @@ const useVirtualTimeline = computed(() => {
   width: 10px;
   height: 10px;
   border-radius: 50%;
-  background: linear-gradient(135deg, #f59e0b, #f59e0b);
+  background: var(--md-sys-color-primary);
   animation: history-loading-pulse calc(var(--messenger-motion-standard, 180ms) * 7) ease-in-out infinite;
 }
 
@@ -411,36 +417,31 @@ const useVirtualTimeline = computed(() => {
 
 .sticky-date {
   position: sticky;
-  top: 10px;
+  top: var(--messenger-sticky-date-top, calc(var(--messenger-header-height, 56px) + 8px));
 }
 
 .date-separator button {
-  border: 0;
-  font-family: inherit;
-  background-color: rgba(0, 0, 0, 0.15);
-  color: #fff;
+  min-height: 32px;
   padding: 4px 12px;
-  border-radius: 12px;
+  border-radius: var(--md-sys-shape-corner-full);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background: var(--md-sys-color-surface-container-highest);
+  color: var(--md-sys-color-on-surface);
+  font-family: inherit;
   font-size: 12px;
-  text-shadow: 0 1px 2px rgba(0,0,0,0.1);
-  backdrop-filter: blur(4px);
+  font-weight: 600;
   cursor: pointer;
   user-select: none;
+  box-shadow: var(--md-sys-elevation-level1);
+}
+
+.date-separator button:hover {
+  background: color-mix(in srgb, var(--md-sys-color-on-surface) 12%, var(--md-sys-color-surface-container-highest));
 }
 
 .date-separator button:focus-visible {
-  outline: 3px solid rgba(180, 83, 9, 0.42);
+  outline: 3px solid color-mix(in srgb, var(--md-sys-color-primary) 42%, transparent);
   outline-offset: 2px;
-}
-
-@media (prefers-color-scheme: light) {
-  .date-separator button {
-    background-color: rgba(0, 0, 0, 0.2);
-    color: #fff;
-    text-shadow: none;
-    font-weight: 500;
-    border: none;
-  }
 }
 
 .loading-state {
@@ -474,7 +475,7 @@ const useVirtualTimeline = computed(() => {
   border: 0;
   border-radius: 0;
   background: transparent;
-  color: #7f1d1d;
+  color: var(--md-sys-color-error);
   box-shadow: none;
   display: flex;
   gap: 12px;
@@ -497,9 +498,9 @@ const useVirtualTimeline = computed(() => {
 .chat-panel-error button {
   flex: 0 0 auto;
   border: none;
-  border-radius: 10px;
-  background: #b91c1c;
-  color: #fff;
+  border-radius: var(--md-sys-shape-corner-medium);
+  background: var(--md-sys-color-error);
+  color: var(--md-sys-color-on-error);
   padding: 8px 12px;
   font-size: 13px;
   cursor: pointer;
@@ -512,44 +513,44 @@ const useVirtualTimeline = computed(() => {
   width: var(--ds-native-row-min-height, 48px);
   height: var(--ds-native-row-min-height, 48px);
   border-radius: 50%;
-  background: #fff;
-  border: none;
+  background: var(--md-sys-color-surface-container-high);
+  border: 1px solid var(--md-sys-color-outline-variant);
   display: flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  color: #8e8e93;
+  color: var(--md-sys-color-on-surface-variant);
   z-index: 999;
-  transition: transform var(--messenger-motion-standard, 180ms), box-shadow var(--messenger-motion-standard, 180ms), background var(--messenger-motion-standard, 180ms);
-  box-shadow: 0 2px 8px rgba(0,0,0,0.15);
+  transition: transform var(--messenger-motion-standard, 250ms), box-shadow var(--messenger-motion-standard, 250ms), background var(--messenger-motion-standard, 250ms);
+  box-shadow: var(--md-sys-elevation-level2);
 }
 
 .scroll-bottom-btn:hover {
   transform: none;
-  box-shadow: 0 2px 8px rgba(0,0,0,0.15);
+  box-shadow: var(--md-sys-elevation-level2);
 }
 
 .scroll-badge {
   position: absolute;
   top: -5px;
   left: -5px;
-  background: #ff3b30;
-  color: white;
-  border-radius: 10px;
+  background: var(--md-sys-color-error);
+  color: var(--md-sys-color-on-error);
+  border-radius: var(--md-sys-shape-corner-medium);
   padding: 2px 6px;
   font-size: 11px;
   font-weight: bold;
   min-width: 18px;
   text-align: center;
-  box-shadow: 0 2px 4px rgba(0,0,0,0.2);
+  box-shadow: var(--md-sys-elevation-level1);
 }
 
 .scroll-mention-badge {
   position: absolute;
   top: -5px;
   right: -5px;
-  background: #7c3aed;
-  color: white;
+  background: var(--md-sys-color-tertiary);
+  color: var(--md-sys-color-on-tertiary);
   border-radius: 50%;
   width: 18px;
   height: 18px;
@@ -558,13 +559,13 @@ const useVirtualTimeline = computed(() => {
   display: flex;
   align-items: center;
   justify-content: center;
-  box-shadow: 0 2px 4px rgba(0,0,0,0.2);
+  box-shadow: var(--md-sys-elevation-level1);
   animation: pulse-mention calc(var(--messenger-motion-standard, 180ms) * 11) infinite;
 }
 
 .scroll-bottom-btn.has-mention {
-  border: 1.5px solid #7c3aed;
-  color: #7c3aed;
+  border: 1.5px solid var(--md-sys-color-tertiary);
+  color: var(--md-sys-color-tertiary);
 }
 
 @keyframes pulse-mention {
@@ -580,19 +581,19 @@ const useVirtualTimeline = computed(() => {
   justify-content: center;
   background: none;
   border: none;
-  color: #8e8e93;
+  color: var(--md-sys-color-on-surface-variant);
   font-size: 11px;
   font-weight: 500;
   gap: 4px;
   padding: 6px 16px;
   border-radius: 8px;
   cursor: pointer;
-  transition: opacity var(--messenger-motion-standard, 180ms), background var(--messenger-motion-standard, 180ms);
+  transition: opacity var(--messenger-motion-standard, 250ms), background var(--messenger-motion-standard, 250ms);
 }
 
 .selection-action-btn:hover {
-  background: rgba(0,0,0,0.05);
-  color: #000;
+  background: color-mix(in srgb, var(--md-sys-color-on-surface) 8%, transparent);
+  color: var(--md-sys-color-on-surface);
 }
 
 .selection-action-btn svg {
@@ -600,12 +601,12 @@ const useVirtualTimeline = computed(() => {
 }
 
 .selection-action-btn.primary {
-  color: #f59e0b;
+  color: var(--md-sys-color-primary);
 }
 
 .selection-action-btn.primary:hover {
-  background: rgba(245, 158, 11, 0.1);
-  color: #b45309;
+  background: color-mix(in srgb, var(--md-sys-color-primary) 12%, transparent);
+  color: var(--md-sys-color-primary);
 }
 
 .album-download-selection-bar {
@@ -615,8 +616,8 @@ const useVirtualTimeline = computed(() => {
   gap: 12px;
   width: 100%;
   padding: 10px 14px;
-  background: rgba(255, 255, 255, 0.98);
-  border-top: 1px solid rgba(0, 0, 0, 0.06);
+  background: var(--md-sys-color-surface-container-low);
+  border-top: 1px solid var(--md-sys-color-outline-variant);
   min-height: 60px;
 }
 
@@ -625,6 +626,18 @@ const useVirtualTimeline = computed(() => {
   text-align: center;
   font-size: 13px;
   font-weight: 600;
-  color: #374151;
+  color: var(--md-sys-color-on-surface);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .scroll-bottom-btn,
+  .selection-action-btn {
+    transition: none;
+  }
+
+  .scroll-mention-badge,
+  .history-loading-dot {
+    animation: none;
+  }
 }
 </style>

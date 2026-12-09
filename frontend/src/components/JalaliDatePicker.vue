@@ -313,53 +313,55 @@ watch(isOpen, async (opened) => {
       </span>
     </button>
 
-    <div v-if="inline || isOpen" class="jalali-calendar-panel" :class="{ 'is-popover': !inline }" :style="!inline ? { '--jalali-popover-shift': `${popoverShift}px` } : undefined" role="dialog" aria-label="تقویم جلالی">
-      <div class="jalali-calendar-header">
-        <button type="button" class="jalali-calendar-nav" aria-label="ماه قبل" @click="goToPreviousMonth">
-          <ChevronRight :size="20" />
-        </button>
-        <div class="jalali-calendar-title" :aria-label="visibleMonthTitle">
-          <select class="jalali-calendar-select" aria-label="انتخاب ماه" :value="visibleMonth.jMonth()" @change="updateVisibleMonth">
-            <option v-for="option in monthOptions" :key="option.value" :value="option.value">
-              {{ option.label }}
-            </option>
-          </select>
-          <select class="jalali-calendar-select year-select" aria-label="انتخاب سال" :value="visibleMonth.jYear()" @change="updateVisibleYear">
-            <option v-for="option in yearOptions" :key="option.value" :value="option.value">
-              {{ option.label }}
-            </option>
-          </select>
+    <Transition name="m3-menu">
+      <div v-if="inline || isOpen" class="jalali-calendar-panel" :class="{ 'is-popover': !inline }" :style="!inline ? { '--jalali-popover-shift': `${popoverShift}px` } : undefined" role="dialog" aria-label="تقویم جلالی">
+        <div class="jalali-calendar-header">
+          <button type="button" class="jalali-calendar-nav" aria-label="ماه قبل" @click="goToPreviousMonth">
+            <ChevronRight :size="20" />
+          </button>
+          <div class="jalali-calendar-title" :aria-label="visibleMonthTitle">
+            <select class="jalali-calendar-select" aria-label="انتخاب ماه" :value="visibleMonth.jMonth()" @change="updateVisibleMonth">
+              <option v-for="option in monthOptions" :key="option.value" :value="option.value">
+                {{ option.label }}
+              </option>
+            </select>
+            <select class="jalali-calendar-select year-select" aria-label="انتخاب سال" :value="visibleMonth.jYear()" @change="updateVisibleYear">
+              <option v-for="option in yearOptions" :key="option.value" :value="option.value">
+                {{ option.label }}
+              </option>
+            </select>
+          </div>
+          <button type="button" class="jalali-calendar-nav" aria-label="ماه بعد" @click="goToNextMonth">
+            <ChevronLeft :size="20" />
+          </button>
         </div>
-        <button type="button" class="jalali-calendar-nav" aria-label="ماه بعد" @click="goToNextMonth">
-          <ChevronLeft :size="20" />
-        </button>
-      </div>
 
-      <div class="jalali-calendar-weekdays" aria-hidden="true">
-        <span v-for="weekday in weekdayNames" :key="weekday">{{ weekday }}</span>
-      </div>
+        <div class="jalali-calendar-weekdays" aria-hidden="true">
+          <span v-for="weekday in weekdayNames" :key="weekday">{{ weekday }}</span>
+        </div>
 
-      <div class="jalali-calendar-grid">
-        <button
-          v-for="cell in calendarCells"
-          :key="cell.key"
-          type="button"
-          class="jalali-calendar-day"
-          :class="{ 'is-empty': !cell.date, 'is-selected': cell.isSelected, 'is-today': cell.isToday }"
-          :data-day-key="cell.date ? cell.key : undefined"
-          :disabled="!cell.date"
-          @click="selectDate(cell.date)"
-          @keydown="handleDayKeydown($event, cell.date)"
-        >
-          {{ cell.label }}
-        </button>
-      </div>
+        <div class="jalali-calendar-grid">
+          <button
+            v-for="cell in calendarCells"
+            :key="cell.key"
+            type="button"
+            class="jalali-calendar-day"
+            :class="{ 'is-empty': !cell.date, 'is-selected': cell.isSelected, 'is-today': cell.isToday }"
+            :data-day-key="cell.date ? cell.key : undefined"
+            :disabled="!cell.date"
+            @click="selectDate(cell.date)"
+            @keydown="handleDayKeydown($event, cell.date)"
+          >
+            {{ cell.label }}
+          </button>
+        </div>
 
-      <div class="jalali-calendar-footer">
-        <button type="button" class="jalali-calendar-link" @click="goToToday">امروز</button>
-        <button v-if="clearable" type="button" class="jalali-calendar-link muted" @click="clearValue">پاک کردن</button>
+        <div class="jalali-calendar-footer">
+          <button type="button" class="jalali-calendar-link" @click="goToToday">امروز</button>
+          <button v-if="clearable" type="button" class="jalali-calendar-link muted" @click="clearValue">پاک کردن</button>
+        </div>
       </div>
-    </div>
+    </Transition>
   </div>
 </template>
 
@@ -422,16 +424,16 @@ watch(isOpen, async (opened) => {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
-  color: #64748b;
+  color: var(--md-sys-color-on-surface-variant);
 }
 
 .jalali-date-trigger.has-value .jalali-date-trigger__text {
-  color: #172033;
+  color: var(--md-sys-color-on-surface);
   font-weight: 700;
 }
 
 .jalali-date-trigger__chevron {
-  color: #8290a5;
+  color: var(--md-sys-color-on-surface-variant);
   text-align: center;
   font-size: 18px;
   line-height: 1;
@@ -439,13 +441,13 @@ watch(isOpen, async (opened) => {
 
 .jalali-calendar-panel {
   width: min(100%, 360px);
-  border: 1px solid var(--ds-native-hairline, rgba(60, 60, 67, 0.14));
-  border-radius: 12px;
-  background: var(--ds-bg-card, #ffffff);
-  box-shadow: none;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-large, 16px);
+  background: var(--md-sys-color-surface-container-high);
+  box-shadow: var(--md-sys-elevation-level2);
   padding: 12px;
-  color: var(--ds-text-primary, #172033);
-  z-index: 50;
+  color: var(--md-sys-color-on-surface);
+  z-index: var(--md-sys-z-menu, 60);
 }
 
 .jalali-calendar-panel.is-popover {
@@ -520,9 +522,9 @@ watch(isOpen, async (opened) => {
   width: var(--ds-native-row-min-height, 48px);
   height: var(--ds-native-row-min-height, 48px);
   border: 0;
-  border-radius: var(--ds-radius-full, 999px);
-  background: var(--ds-bg-inset, #f8fafc);
-  color: var(--ds-text-primary, #113f45);
+  border-radius: var(--md-sys-shape-corner-full, 999px);
+  background: var(--md-sys-color-surface-container-highest);
+  color: var(--md-sys-color-on-surface);
   font-size: 24px;
   line-height: 1;
 }
@@ -543,7 +545,7 @@ watch(isOpen, async (opened) => {
 
 .jalali-calendar-weekdays {
   margin-bottom: 6px;
-  color: #79869a;
+  color: var(--md-sys-color-on-surface-variant);
   font-weight: 700;
   font-size: 12px;
   text-align: center;
@@ -555,8 +557,8 @@ watch(isOpen, async (opened) => {
   min-height: 40px;
   border: 0;
   border-radius: 8px;
-  background: var(--ds-bg-inset, #f8fafc);
-  color: var(--ds-text-primary, #243447);
+  background: var(--md-sys-color-surface-container-lowest);
+  color: var(--md-sys-color-on-surface);
   font-weight: 700;
   font-size: 13px;
   box-shadow: none;
@@ -570,12 +572,12 @@ watch(isOpen, async (opened) => {
 }
 
 .jalali-calendar-day.is-today {
-  box-shadow: inset 0 0 0 2px var(--ds-primary-500, #f59e0b);
+  box-shadow: inset 0 0 0 2px var(--md-sys-color-primary);
 }
 
 .jalali-calendar-day.is-selected {
-  background: var(--ds-primary-500, #f59e0b);
-  color: #ffffff;
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
   box-shadow: none;
 }
 
@@ -595,9 +597,9 @@ watch(isOpen, async (opened) => {
 
 .jalali-calendar-link {
   border: 0;
-  border-radius: 12px;
-  background: var(--ds-bg-inset, #f8fafc);
-  color: var(--ds-text-primary, #113f45);
+  border-radius: var(--md-sys-shape-corner-medium, 12px);
+  background: var(--md-sys-color-surface-container-highest);
+  color: var(--md-sys-color-on-surface);
   min-height: var(--ds-native-row-min-height, 48px);
   padding: 8px 14px;
   font-weight: 800;
@@ -605,8 +607,8 @@ watch(isOpen, async (opened) => {
 }
 
 .jalali-calendar-link.muted {
-  background: var(--ds-bg-hover, #f3f4f6);
-  color: var(--ds-text-muted, #64748b);
+  background: var(--md-sys-color-surface-container-highest);
+  color: var(--md-sys-color-on-surface-variant);
 }
 
 .jalali-calendar-link:hover,
