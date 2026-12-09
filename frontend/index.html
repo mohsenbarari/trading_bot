@@ -4,10 +4,38 @@
 <head>
   <meta charset="UTF-8">
   <meta name="referrer" content="no-referrer">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content">
+  <script>
+    try {
+      var storedThemeMode = window.localStorage ? window.localStorage.getItem('app_theme_mode') : null
+      if (storedThemeMode !== 'light' && storedThemeMode !== 'dark' && storedThemeMode !== 'system') {
+        storedThemeMode = 'system'
+      }
+      var prefersDark = false
+      try {
+        prefersDark = Boolean(
+          window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches,
+        )
+      } catch (mediaError) {
+        prefersDark = false
+      }
+      var resolvedTheme = storedThemeMode === 'system' ? (prefersDark ? 'dark' : 'light') : storedThemeMode
+      var themeRoot = document.documentElement
+      themeRoot.setAttribute('data-theme', resolvedTheme)
+      themeRoot.setAttribute('data-theme-mode', storedThemeMode)
+      themeRoot.style.colorScheme = resolvedTheme
+      if (resolvedTheme === 'dark') {
+        var earlyThemeMeta = document.querySelector('meta[name="theme-color"]')
+        if (earlyThemeMeta) earlyThemeMeta.setAttribute('content', '#15130E')
+      }
+    } catch (themeError) {
+      /* Keep the CSS light defaults when storage or matchMedia is unavailable. */
+    }
+  </script>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content">
   
   <!-- PWA Essential Meta Tags -->
-  <meta name="theme-color" content="#f2f2f7">
+  <meta name="theme-color" content="#FCF9F4">
+  <meta name="color-scheme" content="light dark">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
@@ -23,7 +51,12 @@
     body {
       margin: 0;
       min-height: 100%;
-      background: #f2f2f7;
+      background: #FCF9F4;
+    }
+
+    html[data-theme='dark'],
+    html[data-theme='dark'] body {
+      background: #15130E;
     }
 
     body {
@@ -37,9 +70,13 @@
       align-items: center;
       justify-content: center;
       padding: 24px;
-      background: #f2f2f7;
+      background: #FCF9F4;
       z-index: 9999;
       transition: opacity 0.25s ease, visibility 0.25s ease;
+    }
+
+    html[data-theme='dark'] #boot-loader {
+      background: #15130E;
     }
 
     #boot-loader-card {
@@ -47,34 +84,53 @@
       border-radius: 16px;
       padding: 28px 24px;
       text-align: center;
-      background: #ffffff;
-      box-shadow: none;
-      border: 1px solid rgba(60, 60, 67, 0.14);
+      background: #FFFFFF;
+      box-shadow: 0 1px 2px rgba(29, 27, 22, 0.10), 0 2px 6px 2px rgba(29, 27, 22, 0.08);
+      border: 1px solid #D1C5B4;
+    }
+
+    html[data-theme='dark'] #boot-loader-card {
+      background: #211F1A;
+      border-color: #4E4639;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.48), 0 2px 6px 2px rgba(0, 0, 0, 0.38);
     }
 
     #boot-loader-spinner {
       width: 44px;
       height: 44px;
       margin: 0 auto 16px;
-      border: 4px solid #fde68a;
+      border: 4px solid #8C5A00;
       border-top-color: transparent;
       border-radius: 9999px;
       animation: boot-spin 0.9s linear infinite;
     }
 
+    html[data-theme='dark'] #boot-loader-spinner {
+      border-color: #F8BD48;
+      border-top-color: transparent;
+    }
+
     #boot-loader-title {
-      color: #111827;
+      color: #1D1B16;
       font-size: 18px;
       font-weight: 700;
       margin-bottom: 8px;
     }
 
+    html[data-theme='dark'] #boot-loader-title {
+      color: #E8E2D8;
+    }
+
     #boot-loader-note {
-      color: #6b7280;
+      color: #4E4639;
       font-size: 14px;
       line-height: 1.7;
       display: none;
       margin-top: 8px;
+    }
+
+    html[data-theme='dark'] #boot-loader-note {
+      color: #D1C5B4;
     }
 
     #boot-loader-refresh {
@@ -82,12 +138,17 @@
       margin: 16px auto 0;
       border: 0;
       border-radius: 9999px;
-      background: linear-gradient(135deg, #f59e0b, #d97706);
-      color: #fff;
+      background: #8C5A00;
+      color: #FFFFFF;
       font: inherit;
       font-weight: 700;
       padding: 12px 18px;
       cursor: pointer;
+    }
+
+    html[data-theme='dark'] #boot-loader-refresh {
+      background: #F8BD48;
+      color: #452B00;
     }
 
     html[data-app-boot-timeout='1'] #boot-loader-note,

@@ -11,6 +11,8 @@ import {
 import './assets/main.css'
 import 'vazirmatn/Vazirmatn-font-face.css'
 import './utils/pwaInstall'
+import { initTheme } from './composables/useTheme'
+import { syncThemeColor } from './composables/useThemeColor'
 
 const app = createApp(App)
 
@@ -103,13 +105,10 @@ const initTelegram = () => {
     tg.ready()
     tg.expand()
 
-    // Force light theme or adapt to user pref (here forcing light/gold based on design)
-    const root = document.documentElement
+    // Keep the M3 surface and the Telegram chrome colour in sync with the
+    // active light/dark theme instead of pinning a hardcoded background.
     const applyTheme = () => {
-      // We can use tg.colorScheme to detect dark mode if we want to support it later
-      // For now, consistent style:
-      document.body.style.backgroundColor = '#f9fafb' // gray-50
-      document.body.style.color = '#111827'
+      syncThemeColor()
     }
     applyTheme()
     tg.onEvent('themeChanged', applyTheme)
@@ -118,6 +117,10 @@ const initTelegram = () => {
   }
 }
 
+// Resolve light/dark (stored preference or system scheme) before first paint
+// of the mounted tree so the M3 tokens are already correct.
+initTheme()
+
 // Try immediately, then retry after a short delay (async script may not be ready yet)
 initTelegram()
 if (!appWindow.Telegram?.WebApp) {
@@ -125,6 +128,8 @@ if (!appWindow.Telegram?.WebApp) {
 }
 
 app.mount('#app')
+
+syncThemeColor()
 
 try {
   sessionStorage.removeItem('app_boot_recovery_attempted')

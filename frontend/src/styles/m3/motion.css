@@ -1,0 +1,197 @@
+/*
+ * Material Design 3 — expressive motion tokens and reusable Vue
+ * `<Transition>` classes. Stages 2–3 bind these names; nothing here mutates
+ * markup on its own.
+ */
+
+:root {
+  --md-sys-motion-easing-emphasized: cubic-bezier(0.2, 0, 0, 1);
+  --md-sys-motion-easing-emphasized-decelerate: cubic-bezier(0.05, 0.7, 0.1, 1);
+  --md-sys-motion-easing-emphasized-accelerate: cubic-bezier(0.3, 0, 0.8, 0.15);
+  --md-sys-motion-easing-standard: cubic-bezier(0.2, 0, 0, 1);
+  --md-sys-motion-easing-standard-decelerate: cubic-bezier(0, 0, 0, 1);
+  --md-sys-motion-easing-standard-accelerate: cubic-bezier(0.3, 0, 1, 1);
+
+  --md-sys-motion-duration-short1: 50ms;
+  --md-sys-motion-duration-short2: 100ms;
+  --md-sys-motion-duration-short3: 150ms;
+  --md-sys-motion-duration-short4: 200ms;
+  --md-sys-motion-duration-medium1: 250ms;
+  --md-sys-motion-duration-medium2: 300ms;
+  --md-sys-motion-duration-medium3: 350ms;
+  --md-sys-motion-duration-medium4: 400ms;
+  --md-sys-motion-duration-long1: 450ms;
+  --md-sys-motion-duration-long2: 500ms;
+}
+
+/* ── M3 fade-through (same-level tab / bottom-nav switches) ─────────── */
+.m3-route-tab-enter-active,
+.m3-route-tab-leave-active {
+  transition:
+    opacity var(--md-sys-motion-duration-medium2) var(--md-sys-motion-easing-emphasized),
+    transform var(--md-sys-motion-duration-medium2) var(--md-sys-motion-easing-emphasized);
+  will-change: opacity, transform;
+}
+
+.m3-route-tab-enter-from {
+  opacity: 0;
+  transform: scale(0.96);
+}
+
+.m3-route-tab-leave-to {
+  opacity: 0;
+  transform: scale(1.04);
+}
+
+/* ── RTL-aware directional push / pop ────────────────────────────────── */
+.m3-route-push-enter-active,
+.m3-route-push-leave-active,
+.m3-route-pop-enter-active,
+.m3-route-pop-leave-active {
+  transition:
+    opacity var(--md-sys-motion-duration-medium3) var(--md-sys-motion-easing-emphasized-decelerate),
+    transform var(--md-sys-motion-duration-medium3) var(--md-sys-motion-easing-emphasized-decelerate);
+  will-change: opacity, transform;
+}
+
+/* RTL forward navigation: new page slides in from the left edge. */
+.m3-route-push-enter-from {
+  opacity: 0;
+  transform: translate3d(-24px, 0, 0);
+}
+
+.m3-route-push-leave-to {
+  opacity: 0;
+  transform: translate3d(24px, 0, 0);
+}
+
+/* RTL back navigation: previous page returns from the right edge. */
+.m3-route-pop-enter-from {
+  opacity: 0;
+  transform: translate3d(24px, 0, 0);
+}
+
+.m3-route-pop-leave-to {
+  opacity: 0;
+  transform: translate3d(-24px, 0, 0);
+}
+
+/* LTR mirrors (public auth flows can opt in) stay predictable. */
+[dir='ltr'] .m3-route-push-enter-from,
+[dir='ltr'] .m3-route-pop-leave-to {
+  transform: translate3d(24px, 0, 0);
+}
+
+[dir='ltr'] .m3-route-push-leave-to,
+[dir='ltr'] .m3-route-pop-enter-from {
+  transform: translate3d(-24px, 0, 0);
+}
+
+/* ── Bottom sheet ───────────────────────────────────────────────────── */
+.m3-sheet-enter-active,
+.m3-sheet-leave-active {
+  transition: transform var(--md-sys-motion-duration-medium3)
+    var(--md-sys-motion-easing-emphasized-decelerate);
+  will-change: transform;
+}
+
+.m3-sheet-enter-from,
+.m3-sheet-leave-to {
+  transform: translate3d(0, 100%, 0);
+}
+
+.m3-sheet-scrim-enter-active,
+.m3-sheet-scrim-leave-active {
+  transition: opacity var(--md-sys-motion-duration-short4)
+    var(--md-sys-motion-easing-standard);
+}
+
+.m3-sheet-scrim-enter-from,
+.m3-sheet-scrim-leave-to {
+  opacity: 0;
+}
+
+/* ── Dialog (M3 container transform: 94% → 100%) ─────────────────────── */
+.m3-dialog-enter-active,
+.m3-dialog-leave-active {
+  transition:
+    opacity var(--md-sys-motion-duration-medium1) var(--md-sys-motion-easing-emphasized-decelerate),
+    transform var(--md-sys-motion-duration-medium1) var(--md-sys-motion-easing-emphasized-decelerate);
+  will-change: opacity, transform;
+}
+
+.m3-dialog-enter-from {
+  opacity: 0;
+  transform: scale(0.94);
+}
+
+.m3-dialog-leave-to {
+  opacity: 0;
+  transform: scale(0.94);
+}
+
+/* ── Menus / overflow popovers ──────────────────────────────────────── */
+.m3-menu-enter-active,
+.m3-menu-leave-active {
+  transform-origin: top center;
+  transition:
+    opacity var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-standard),
+    transform var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-emphasized-decelerate);
+  will-change: opacity, transform;
+}
+
+.m3-menu-enter-from,
+.m3-menu-leave-to {
+  opacity: 0;
+  transform: scale(0.9);
+}
+
+/* ── Reduced motion: collapse every duration and disable the recipes ─── */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --md-sys-motion-duration-short1: 1ms;
+    --md-sys-motion-duration-short2: 1ms;
+    --md-sys-motion-duration-short3: 1ms;
+    --md-sys-motion-duration-short4: 1ms;
+    --md-sys-motion-duration-medium1: 1ms;
+    --md-sys-motion-duration-medium2: 1ms;
+    --md-sys-motion-duration-medium3: 1ms;
+    --md-sys-motion-duration-medium4: 1ms;
+    --md-sys-motion-duration-long1: 1ms;
+    --md-sys-motion-duration-long2: 1ms;
+  }
+
+  .m3-route-tab-enter-active,
+  .m3-route-tab-leave-active,
+  .m3-route-push-enter-active,
+  .m3-route-push-leave-active,
+  .m3-route-pop-enter-active,
+  .m3-route-pop-leave-active,
+  .m3-sheet-enter-active,
+  .m3-sheet-leave-active,
+  .m3-sheet-scrim-enter-active,
+  .m3-sheet-scrim-leave-active,
+  .m3-dialog-enter-active,
+  .m3-dialog-leave-active,
+  .m3-menu-enter-active,
+  .m3-menu-leave-active {
+    transition: none;
+    animation: none;
+  }
+
+  .m3-route-tab-enter-from,
+  .m3-route-tab-leave-to,
+  .m3-route-push-enter-from,
+  .m3-route-push-leave-to,
+  .m3-route-pop-enter-from,
+  .m3-route-pop-leave-to,
+  .m3-sheet-enter-from,
+  .m3-sheet-leave-to,
+  .m3-dialog-enter-from,
+  .m3-dialog-leave-to,
+  .m3-menu-enter-from,
+  .m3-menu-leave-to {
+    opacity: 1;
+    transform: none;
+  }
+}

@@ -330,10 +330,17 @@ function assertMainCssGlobalTypographyContract(mainCssSource) {
   const globalDeclarations = []
 
   root.walkDecls((declaration) => {
+    const parentAtRule = declaration.parent?.type === 'atrule' ? declaration.parent : null
+    const insideThemeAtRule = parentAtRule?.name?.toLowerCase() === 'theme'
     const parentRule = declaration.parent?.type === 'rule' ? declaration.parent : null
     const selectors = parentRule?.selectors?.map(normalizedSelector) ?? []
     const targetsSharedRoot = selectors.some(hasSharedRootSelector)
     const exactRoot = selectors.length === 1 && selectors[0] === ':root'
+
+    // Tailwind v4 `@theme` is the approved Material Design 3 bridge for the
+    // utility palette (`--font-sans`, `--color-*`); it is not a document-level
+    // cascade declaration and never overrides the route-local bridge.
+    if (insideThemeAtRule) return
 
     if (isTypographyCustomProperty(declaration.prop) && (targetsSharedRoot || !parentRule)) {
       if (!exactRoot) {

@@ -1,0 +1,277 @@
+/*
+ * Material Design 3 — Gold (M3) token foundation
+ *
+ * Single source of truth for every M3 colour role, domain extension, shape,
+ * elevation, state-layer and z-index token used by the PWA. Light is the
+ * default; dark is opt-in through `data-theme="dark"` (written by
+ * `useTheme`) and is also honoured for the system preference when no explicit
+ * light override exists.
+ */
+
+:root {
+  color-scheme: light;
+
+  /* ── Light colour roles ─────────────────────────────────────────────── */
+  --md-sys-color-primary: #8c5a00;
+  --md-sys-color-on-primary: #ffffff;
+  --md-sys-color-primary-container: #ffdf9e;
+  --md-sys-color-on-primary-container: #2c1a00;
+  --md-sys-color-secondary: #4f606e;
+  --md-sys-color-on-secondary: #ffffff;
+  --md-sys-color-secondary-container: #dce3eb;
+  --md-sys-color-on-secondary-container: #15222d;
+  --md-sys-color-tertiary: #0f6d5a;
+  --md-sys-color-on-tertiary: #ffffff;
+  --md-sys-color-tertiary-container: #c2efe2;
+  --md-sys-color-on-tertiary-container: #002019;
+  --md-sys-color-error: #b3261e;
+  --md-sys-color-on-error: #ffffff;
+  --md-sys-color-error-container: #f9dedc;
+  --md-sys-color-on-error-container: #410e0b;
+  --md-sys-color-surface: #fcf9f4;
+  --md-sys-color-surface-dim: #dedad2;
+  --md-sys-color-surface-bright: #fcf9f4;
+  --md-sys-color-surface-container-lowest: #ffffff;
+  --md-sys-color-surface-container-low: #f6f3ec;
+  --md-sys-color-surface-container: #f0ede5;
+  --md-sys-color-surface-container-high: #eae6de;
+  --md-sys-color-surface-container-highest: #e5e1d8;
+  --md-sys-color-on-surface: #1d1b16;
+  --md-sys-color-on-surface-variant: #4e4639;
+  --md-sys-color-outline: #7f7667;
+  --md-sys-color-outline-variant: #d1c5b4;
+  --md-sys-color-scrim: rgba(0, 0, 0, 0.36);
+  --md-sys-color-inverse-surface: #32302a;
+  --md-sys-color-inverse-on-surface: #f5f0e8;
+  --md-sys-color-inverse-primary: #f8bd48;
+  --md-sys-color-shadow: #000000;
+
+  /* ── Light domain locks (status/trade/settlement/market) ────────────── */
+  --md-ext-color-success: #0f6d5a;
+  --md-ext-color-on-success: #ffffff;
+  --md-ext-color-success-container: #c2efe2;
+  --md-ext-color-on-success-container: #002019;
+  --md-ext-color-warning: #7a5900;
+  --md-ext-color-on-warning: #ffffff;
+  --md-ext-color-warning-container: #ffdf9e;
+  --md-ext-color-on-warning-container: #2c1a00;
+  --md-ext-color-info: #0f5c8c;
+  --md-ext-color-on-info: #ffffff;
+  --md-ext-color-info-container: #cbe6f6;
+  --md-ext-color-on-info-container: #001e30;
+  --md-ext-trade-buy-bg: rgba(15, 109, 90, 0.12);
+  --md-ext-trade-buy-text: #0b5a49;
+  --md-ext-trade-buy-solid: #0f6d5a;
+  --md-ext-trade-buy-on-solid: #ffffff;
+  --md-ext-trade-buy-shadow: rgba(15, 109, 90, 0.18);
+  --md-ext-trade-sell-bg: rgba(179, 38, 30, 0.1);
+  --md-ext-trade-sell-text: #9a231c;
+  --md-ext-trade-sell-solid: #b3261e;
+  --md-ext-trade-sell-on-solid: #ffffff;
+  --md-ext-trade-sell-shadow: rgba(179, 38, 30, 0.18);
+  --md-ext-settlement-cash-bg: #fff4d8;
+  --md-ext-settlement-cash-text: #7a5200;
+  --md-ext-settlement-tomorrow-bg: #e6f3fb;
+  --md-ext-settlement-tomorrow-text: #0c5680;
+  --md-ext-market-open-bg: #e6f4ef;
+  --md-ext-market-open-text: #0b5a49;
+  --md-ext-market-open-border: rgba(15, 109, 90, 0.28);
+  --md-ext-market-closed-bg: #fdecea;
+  --md-ext-market-closed-text: #9a231c;
+  --md-ext-market-closed-border: rgba(179, 38, 30, 0.28);
+
+  /* ── Shape scale ───────────────────────────────────────────────────── */
+  --md-sys-shape-corner-none: 0px;
+  --md-sys-shape-corner-extra-small: 4px;
+  --md-sys-shape-corner-small: 8px;
+  --md-sys-shape-corner-medium: 12px;
+  --md-sys-shape-corner-large: 16px;
+  --md-sys-shape-corner-extra-large: 28px;
+  --md-sys-shape-corner-full: 9999px;
+
+  /* ── Elevation (ambient + key, warm-tinted) ────────────────────────── */
+  --md-sys-elevation-level0: none;
+  --md-sys-elevation-level1: 0 1px 2px rgba(29, 27, 22, 0.1), 0 1px 3px 1px rgba(29, 27, 22, 0.06);
+  --md-sys-elevation-level2: 0 1px 2px rgba(29, 27, 22, 0.12), 0 2px 6px 2px rgba(29, 27, 22, 0.08);
+  --md-sys-elevation-level3: 0 2px 4px rgba(29, 27, 22, 0.14), 0 4px 12px 4px rgba(29, 27, 22, 0.1);
+  --md-sys-elevation-level4: 0 3px 6px rgba(29, 27, 22, 0.16), 0 6px 18px 6px rgba(29, 27, 22, 0.12);
+  --md-sys-elevation-level5: 0 4px 8px rgba(29, 27, 22, 0.18), 0 8px 28px 8px rgba(29, 27, 22, 0.14);
+
+  /* ── State layer opacities ─────────────────────────────────────────── */
+  --md-sys-state-hover-opacity: 0.08;
+  --md-sys-state-focus-opacity: 0.12;
+  --md-sys-state-pressed-opacity: 0.12;
+  --md-sys-state-dragged-opacity: 0.16;
+
+  /* ── Unified z-index scale ─────────────────────────────────────────── */
+  --md-sys-z-sticky: 20;
+  --md-sys-z-nav: 40;
+  --md-sys-z-fab: 45;
+  --md-sys-z-menu: 60;
+  --md-sys-z-sheet: 100;
+  --md-sys-z-dialog: 120;
+  --md-sys-z-overtime: 140;
+  --md-sys-z-security: 160;
+  --md-sys-z-snackbar: 180;
+}
+
+/* ── Dark colour roles (explicit `data-theme="dark"`) ────────────────── */
+:root[data-theme='dark'] {
+  color-scheme: dark;
+
+  --md-sys-color-primary: #f8bd48;
+  --md-sys-color-on-primary: #452b00;
+  --md-sys-color-primary-container: #633f00;
+  --md-sys-color-on-primary-container: #ffdf9e;
+  --md-sys-color-secondary: #b7c8d8;
+  --md-sys-color-on-secondary: #22323f;
+  --md-sys-color-secondary-container: #384856;
+  --md-sys-color-on-secondary-container: #d3e4f4;
+  --md-sys-color-tertiary: #7ed7be;
+  --md-sys-color-on-tertiary: #00382c;
+  --md-sys-color-tertiary-container: #005141;
+  --md-sys-color-on-tertiary-container: #9af3da;
+  --md-sys-color-error: #f2b8b5;
+  --md-sys-color-on-error: #601410;
+  --md-sys-color-error-container: #8c1d18;
+  --md-sys-color-on-error-container: #f9dedc;
+  --md-sys-color-surface: #15130e;
+  --md-sys-color-surface-dim: #15130e;
+  --md-sys-color-surface-bright: #3c3932;
+  --md-sys-color-surface-container-lowest: #0f0e0a;
+  --md-sys-color-surface-container-low: #1d1b16;
+  --md-sys-color-surface-container: #211f1a;
+  --md-sys-color-surface-container-high: #2c2a24;
+  --md-sys-color-surface-container-highest: #37342e;
+  --md-sys-color-on-surface: #e8e2d8;
+  --md-sys-color-on-surface-variant: #d1c5b4;
+  --md-sys-color-outline: #9a8f80;
+  --md-sys-color-outline-variant: #4e4639;
+  --md-sys-color-scrim: rgba(0, 0, 0, 0.56);
+  --md-sys-color-inverse-surface: #e8e2d8;
+  --md-sys-color-inverse-on-surface: #32302a;
+  --md-sys-color-inverse-primary: #8c5a00;
+  --md-sys-color-shadow: #000000;
+
+  --md-ext-color-success: #7ed7be;
+  --md-ext-color-on-success: #00382c;
+  --md-ext-color-success-container: #005141;
+  --md-ext-color-on-success-container: #9af3da;
+  --md-ext-color-warning: #efc26b;
+  --md-ext-color-on-warning: #402d00;
+  --md-ext-color-warning-container: #5d4300;
+  --md-ext-color-on-warning-container: #ffdf9e;
+  --md-ext-color-info: #9ccbf0;
+  --md-ext-color-on-info: #00344f;
+  --md-ext-color-info-container: #0b4a6b;
+  --md-ext-color-on-info-container: #cbe6f6;
+  --md-ext-trade-buy-bg: rgba(126, 215, 190, 0.16);
+  --md-ext-trade-buy-text: #9af3da;
+  --md-ext-trade-buy-solid: #7ed7be;
+  --md-ext-trade-buy-on-solid: #00382c;
+  --md-ext-trade-buy-shadow: rgba(0, 0, 0, 0.45);
+  --md-ext-trade-sell-bg: rgba(242, 184, 181, 0.16);
+  --md-ext-trade-sell-text: #f9dedc;
+  --md-ext-trade-sell-solid: #f2b8b5;
+  --md-ext-trade-sell-on-solid: #601410;
+  --md-ext-trade-sell-shadow: rgba(0, 0, 0, 0.45);
+  --md-ext-settlement-cash-bg: #4d3500;
+  --md-ext-settlement-cash-text: #ffdf9e;
+  --md-ext-settlement-tomorrow-bg: #0c3d59;
+  --md-ext-settlement-tomorrow-text: #b8e1fa;
+  --md-ext-market-open-bg: #123a31;
+  --md-ext-market-open-text: #9af3da;
+  --md-ext-market-open-border: rgba(126, 215, 190, 0.36);
+  --md-ext-market-closed-bg: #47201d;
+  --md-ext-market-closed-text: #f9dedc;
+  --md-ext-market-closed-border: rgba(242, 184, 181, 0.36);
+
+  --md-sys-elevation-level0: none;
+  --md-sys-elevation-level1: 0 1px 2px rgba(0, 0, 0, 0.48), 0 1px 3px 1px rgba(0, 0, 0, 0.32);
+  --md-sys-elevation-level2: 0 1px 2px rgba(0, 0, 0, 0.52), 0 2px 6px 2px rgba(0, 0, 0, 0.38);
+  --md-sys-elevation-level3: 0 2px 4px rgba(0, 0, 0, 0.56), 0 4px 12px 4px rgba(0, 0, 0, 0.44);
+  --md-sys-elevation-level4: 0 3px 6px rgba(0, 0, 0, 0.6), 0 6px 18px 6px rgba(0, 0, 0, 0.48);
+  --md-sys-elevation-level5: 0 4px 8px rgba(0, 0, 0, 0.64), 0 8px 28px 8px rgba(0, 0, 0, 0.52);
+}
+/* ── Dark colour roles (system preference, no explicit light override) ─ */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']),
+  :root[data-theme-mode='system'] {
+    color-scheme: dark;
+
+    --md-sys-color-primary: #f8bd48;
+    --md-sys-color-on-primary: #452b00;
+    --md-sys-color-primary-container: #633f00;
+    --md-sys-color-on-primary-container: #ffdf9e;
+    --md-sys-color-secondary: #b7c8d8;
+    --md-sys-color-on-secondary: #22323f;
+    --md-sys-color-secondary-container: #384856;
+    --md-sys-color-on-secondary-container: #d3e4f4;
+    --md-sys-color-tertiary: #7ed7be;
+    --md-sys-color-on-tertiary: #00382c;
+    --md-sys-color-tertiary-container: #005141;
+    --md-sys-color-on-tertiary-container: #9af3da;
+    --md-sys-color-error: #f2b8b5;
+    --md-sys-color-on-error: #601410;
+    --md-sys-color-error-container: #8c1d18;
+    --md-sys-color-on-error-container: #f9dedc;
+    --md-sys-color-surface: #15130e;
+    --md-sys-color-surface-dim: #15130e;
+    --md-sys-color-surface-bright: #3c3932;
+    --md-sys-color-surface-container-lowest: #0f0e0a;
+    --md-sys-color-surface-container-low: #1d1b16;
+    --md-sys-color-surface-container: #211f1a;
+    --md-sys-color-surface-container-high: #2c2a24;
+    --md-sys-color-surface-container-highest: #37342e;
+    --md-sys-color-on-surface: #e8e2d8;
+    --md-sys-color-on-surface-variant: #d1c5b4;
+    --md-sys-color-outline: #9a8f80;
+    --md-sys-color-outline-variant: #4e4639;
+    --md-sys-color-scrim: rgba(0, 0, 0, 0.56);
+    --md-sys-color-inverse-surface: #e8e2d8;
+    --md-sys-color-inverse-on-surface: #32302a;
+    --md-sys-color-inverse-primary: #8c5a00;
+    --md-sys-color-shadow: #000000;
+
+    --md-ext-color-success: #7ed7be;
+    --md-ext-color-on-success: #00382c;
+    --md-ext-color-success-container: #005141;
+    --md-ext-color-on-success-container: #9af3da;
+    --md-ext-color-warning: #efc26b;
+    --md-ext-color-on-warning: #402d00;
+    --md-ext-color-warning-container: #5d4300;
+    --md-ext-color-on-warning-container: #ffdf9e;
+    --md-ext-color-info: #9ccbf0;
+    --md-ext-color-on-info: #00344f;
+    --md-ext-color-info-container: #0b4a6b;
+    --md-ext-color-on-info-container: #cbe6f6;
+    --md-ext-trade-buy-bg: rgba(126, 215, 190, 0.16);
+    --md-ext-trade-buy-text: #9af3da;
+    --md-ext-trade-buy-solid: #7ed7be;
+    --md-ext-trade-buy-on-solid: #00382c;
+    --md-ext-trade-buy-shadow: rgba(0, 0, 0, 0.45);
+    --md-ext-trade-sell-bg: rgba(242, 184, 181, 0.16);
+    --md-ext-trade-sell-text: #f9dedc;
+    --md-ext-trade-sell-solid: #f2b8b5;
+    --md-ext-trade-sell-on-solid: #601410;
+    --md-ext-trade-sell-shadow: rgba(0, 0, 0, 0.45);
+    --md-ext-settlement-cash-bg: #4d3500;
+    --md-ext-settlement-cash-text: #ffdf9e;
+    --md-ext-settlement-tomorrow-bg: #0c3d59;
+    --md-ext-settlement-tomorrow-text: #b8e1fa;
+    --md-ext-market-open-bg: #123a31;
+    --md-ext-market-open-text: #9af3da;
+    --md-ext-market-open-border: rgba(126, 215, 190, 0.36);
+    --md-ext-market-closed-bg: #47201d;
+    --md-ext-market-closed-text: #f9dedc;
+    --md-ext-market-closed-border: rgba(242, 184, 181, 0.36);
+
+    --md-sys-elevation-level0: none;
+    --md-sys-elevation-level1: 0 1px 2px rgba(0, 0, 0, 0.48), 0 1px 3px 1px rgba(0, 0, 0, 0.32);
+    --md-sys-elevation-level2: 0 1px 2px rgba(0, 0, 0, 0.52), 0 2px 6px 2px rgba(0, 0, 0, 0.38);
+    --md-sys-elevation-level3: 0 2px 4px rgba(0, 0, 0, 0.56), 0 4px 12px 4px rgba(0, 0, 0, 0.44);
+    --md-sys-elevation-level4: 0 3px 6px rgba(0, 0, 0, 0.6), 0 6px 18px 6px rgba(0, 0, 0, 0.48);
+    --md-sys-elevation-level5: 0 4px 8px rgba(0, 0, 0, 0.64), 0 8px 28px 8px rgba(0, 0, 0, 0.52);
+  }
+}
+
