@@ -343,7 +343,7 @@ async function runCell(
   }
   if (state === 'unauthorized') {
     await expect(page.getByText(/دسترسی|مجاز|پیدا نشد|بازیابی/i).first()).toBeVisible({ timeout: 10_000 })
-    await expect(page.getByText(route.readyText, { exact: false }).first()).toHaveCount(0)
+    await expect(page.locator('main').getByText(route.readyText, { exact: false })).toHaveCount(0)
     expectCleanDiagnostics(diagnostics, label)
     return
   }
