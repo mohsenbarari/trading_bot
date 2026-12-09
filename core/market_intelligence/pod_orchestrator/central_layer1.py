@@ -55,14 +55,13 @@ EXTERNAL_PODS: tuple[str, ...] = (
     "cross_asset_leadlag_pod",
 )
 BUBBLE_WEIGHTS: dict[str, float] = {
-    "bubble_pod": 0.50,
-    "offer_microstructure_pod": 0.35,
-    "regime_time_pod": 0.15,
+    "bubble_pod": 0.55,
+    "offer_microstructure_pod": 0.45,
 }
 EXTERNAL_WEIGHTS: dict[str, float] = {
-    "herat_pod": 0.45,
-    "structure_global_pod": 0.25,
-    "cross_asset_leadlag_pod": 0.30,
+    "herat_pod": 0.55,
+    "structure_global_pod": 0.30,
+    "cross_asset_leadlag_pod": 0.15,
 }
 #: V1 five-pod baseline weights (kept for the ``pod_v1_baseline`` replay row).
 V1_BUBBLE_WEIGHTS: dict[str, float] = {

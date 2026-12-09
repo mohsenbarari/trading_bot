@@ -1118,7 +1118,10 @@ def _train_fold_pods(
     )
     bundles["cross_asset_leadlag_pod"] = leadlag_bundle
     for horizon, values in _leadlag_predictions(
-        leadlag_bundle, fold_ds.leadlag_X, target_horizons
+        leadlag_bundle,
+        fold_ds.leadlag_X,
+        target_horizons,
+        overnight=fold_ds.overnight,
     ).items():
         predictions["cross_asset_leadlag_pod"][str(horizon)] = values
 

@@ -50,9 +50,10 @@ META_POD_ORDER: tuple[str, ...] = (
     "herat_pod",
     "structure_global_pod",
 )
-META_GLOBAL_LAMBDAS: tuple[float, ...] = (0.05, 0.25, 1.0, 4.0, 15.0, 60.0, 1e6)
-META_REGIME_LAMBDAS: tuple[float, ...] = (0.5, 2.0, 8.0, 30.0, 1e6)
-META_MAX_SPECIALIST_BETA = 0.25
+META_GLOBAL_LAMBDAS: tuple[float, ...] = (0.25, 1.0, 4.0, 15.0, 60.0, 1e6)
+META_REGIME_LAMBDAS: tuple[float, ...] = (2.0, 10.0, 40.0, 1e6)
+META_MAX_SPECIALIST_BETA = 0.20
+META_MAX_TOTAL_BETA = 0.35
 META_DIRECTION_C: tuple[float, ...] = (0.02, 0.05, 0.15, 0.5)
 META_PROB_BLENDS: tuple[float, ...] = (0.0, 0.2, 0.4, 0.6, 0.8, 1.0)
 META_DEADBAND_BPS = 1.5
@@ -60,6 +61,22 @@ META_CONFORMAL_PRIOR_MASS = 50.0
 META_CONFORMAL_MIN_BPS = 24.0
 META_CONFORMAL_MAX_BPS = 170.0
 META_MIN_REGIME_ROWS = 50
+META_MIN_REGIME_TILT_ROWS = 150
+META_SCENARIO_PRIOR_MASS = 60.0
+CONFLICT_PRIOR_PROBS: dict[str, tuple[float, float, float]] = {
+    "ALIGNED": (0.56, 0.28, 0.16),
+    "DIVERGENCE": (0.39, 0.34, 0.27),
+    "NEUTRAL": (0.46, 0.28, 0.26),
+}
+
+
+def _conflict_group(state: str) -> str:
+    text = str(state or "")
+    if text.startswith("ALIGNED"):
+        return "ALIGNED"
+    if text.startswith("DIVERGENCE"):
+        return "DIVERGENCE"
+    return "NEUTRAL"
 META_HORIZON_WIDTH_FLOORS_BPS: dict[str, float] = {
     "30m": 24.0,
     "60m": 38.0,
@@ -141,6 +158,7 @@ def _solve_residual_betas(
     prior_betas: Sequence[float] | None = None,
     lam: float = 1.0,
     max_beta: float = META_MAX_SPECIALIST_BETA,
+    max_total_beta: float = META_MAX_TOTAL_BETA,
 ) -> list[float]:
     """Bounded L2-regularized additive tilts on top of ``price_anchor_pod``."""
 
@@ -150,10 +168,15 @@ def _solve_residual_betas(
     k_spec = max(n_pods - 1, 0)
     if k_spec == 0:
         return []
+    cap = float(max_beta)
+    total_cap = float(max_total_beta)
     if prior_betas is not None and len(prior_betas) == k_spec:
-        prior = np.clip(np.asarray(prior_betas, dtype=np.float64), 0.0, float(max_beta))
+        prior = np.clip(np.asarray(prior_betas, dtype=np.float64), 0.0, cap)
     else:
         prior = np.zeros(k_spec, dtype=np.float64)
+    prior_sum = float(np.sum(prior))
+    if prior_sum > total_cap > 0.0:
+        prior = prior * (total_cap / prior_sum)
     if int(preds.shape[0]) < 15 or float(lam) >= 1e5:
         return [float(v) for v in prior]
 
@@ -162,44 +185,58 @@ def _solve_residual_betas(
     spec = clean_preds[:, 1:]
     clean_y = np.asarray(actual, dtype=np.float64)
     penalty = float(lam)
-    cap = float(max_beta)
 
     def _objective(betas: np.ndarray) -> float:
-        err = (anchor + spec @ betas) - clean_y
+        err = (anchor + (spec - anchor[:, None]) @ betas) - clean_y
         abs_err = np.sqrt(err * err + 0.0625) - 0.25
         diff = betas - prior
         return float(np.mean(abs_err) + penalty * np.sum(diff * diff))
 
+    constraints = (
+        ({"type": "ineq", "fun": lambda betas: total_cap - float(np.sum(betas))},)
+        if total_cap > 0.0
+        else ()
+    )
     res = minimize(
         _objective,
         x0=prior.copy(),
         method="SLSQP",
         bounds=[(0.0, cap)] * k_spec,
+        constraints=constraints,
         options={"maxiter": 200, "ftol": 1e-8},
     )
     if not res.success or not np.all(np.isfinite(res.x)):
         return [float(v) for v in prior]
     clipped = np.clip(np.asarray(res.x, dtype=np.float64), 0.0, cap)
+    clipped_sum = float(np.sum(clipped))
+    if clipped_sum > total_cap > 0.0:
+        clipped = clipped * (total_cap / clipped_sum)
     return [float(v) for v in clipped]
 
 
 def _betas_to_normalized_weights(betas: Sequence[float]) -> list[float]:
-    """Express ``anchor + sum beta_j * spec_j`` as convex UI/contract weights."""
+    """Express ``(1 - sum beta_j) * anchor + sum beta_j * spec_j`` as convex weights."""
 
-    raw = [1.0] + [max(0.0, float(b)) for b in betas]
-    return _normalize_weights(raw)
+    spec = [max(0.0, float(b)) for b in betas]
+    total_spec = float(sum(spec))
+    if total_spec > 1.0:
+        spec = [val / total_spec for val in spec]
+        anchor_w = 0.0
+    else:
+        anchor_w = max(0.0, 1.0 - total_spec)
+    return _normalize_weights([anchor_w] + spec)
 
 
 def _residual_meta_prediction(
     preds: np.ndarray, betas: Sequence[float]
 ) -> np.ndarray:
-    """Evaluate additive residual stacking: ``anchor + spec @ betas``."""
+    """Evaluate strictly convex residual blending: ``anchor + (spec - anchor) @ betas``."""
 
     clean = np.nan_to_num(np.asarray(preds, dtype=np.float64), nan=0.0)
     if clean.shape[1] <= 1 or not betas:
         return clean[:, 0]
     b = np.asarray(betas, dtype=np.float64)
-    return clean[:, 0] + clean[:, 1:] @ b
+    return clean[:, 0] + (clean[:, 1:] - clean[:, 0:1]) @ b
 
 
 def _meta_prediction(
@@ -396,6 +433,7 @@ def train_central_meta_v2_bundle(
         splits = _inner_splits(usable, inner_blocks)
         chosen_lam = 1e6
         best_score = float("inf")
+        best_gains: list[float] = []
         anchor_cv_scores: list[float] = []
         fold_report: list[dict[str, Any]] = []
         for lam in ridge_alphas:
@@ -434,13 +472,18 @@ def train_central_meta_v2_bundle(
                 }
             )
             if score < best_score - 1e-9:
-                best_score, chosen_lam = score, float(lam)
+                best_score, chosen_lam, best_gains = score, float(lam), list(gains)
 
         anchor_cv_mae = (
             float(np.mean(anchor_cv_scores)) if anchor_cv_scores else anchor_mae
         )
+        required_wins = (
+            min(len(best_gains), max(2, len(best_gains) - 1)) if best_gains else 0
+        )
         improved = (
-            bool(best_score < anchor_cv_mae - 1e-4)
+            bool(best_score < anchor_cv_mae - 0.05)
+            and bool(best_gains)
+            and sum(1 for g in best_gains if g > 0.0) >= required_wins
             if anchor_cv_scores
             else False
         )
@@ -469,9 +512,10 @@ def train_central_meta_v2_bundle(
             name: round(float(value), 6)
             for name, value in zip(META_POD_ORDER, glob_weights)
         }
+        glob_anchor_beta = max(0.0, 1.0 - float(sum(max(0.0, float(v)) for v in glob_betas)))
         global_residual_betas[horizon] = {
             name: round(float(value), 6)
-            for name, value in zip(META_POD_ORDER, [1.0] + list(glob_betas))
+            for name, value in zip(META_POD_ORDER, [glob_anchor_beta] + list(glob_betas))
         }
 
         by_regime: dict[str, dict[str, float]] = {}
@@ -479,7 +523,7 @@ def train_central_meta_v2_bundle(
         raw_betas_by_reg: dict[str, list[float]] = {}
         for position, code in enumerate(MARKET_REGIMES):
             regime_rows = usable[codes[usable] == position]
-            if regime_rows.size < META_MIN_REGIME_ROWS:
+            if regime_rows.size < META_MIN_REGIME_TILT_ROWS:
                 by_regime[code] = dict(global_weights[horizon])
                 betas_by_reg[code] = dict(global_residual_betas[horizon])
                 raw_betas_by_reg[code] = list(glob_betas)
@@ -522,7 +566,7 @@ def train_central_meta_v2_bundle(
                     mean_r_cv = float(np.mean(r_scores))
                     if mean_r_cv < best_r_cv - 1e-9:
                         best_r_cv, best_r_lam = mean_r_cv, float(r_lam)
-            if best_r_cv < global_cv - 1e-4:
+            if best_r_cv < global_cv - 0.08:
                 regime_betas = _solve_residual_betas(
                     preds[regime_rows],
                     actual[regime_rows],
@@ -536,9 +580,14 @@ def train_central_meta_v2_bundle(
                 name: round(float(value), 6)
                 for name, value in zip(META_POD_ORDER, regime_weights)
             }
+            reg_anchor_beta = max(
+                0.0, 1.0 - float(sum(max(0.0, float(v)) for v in regime_betas))
+            )
             betas_by_reg[code] = {
                 name: round(float(value), 6)
-                for name, value in zip(META_POD_ORDER, [1.0] + list(regime_betas))
+                for name, value in zip(
+                    META_POD_ORDER, [reg_anchor_beta] + list(regime_betas)
+                )
             }
             raw_betas_by_reg[code] = list(regime_betas)
         weights[horizon] = by_regime
@@ -581,9 +630,9 @@ def train_central_meta_v2_bundle(
         p_a_emp = _clip(
             float(np.mean(residual <= 0.65 * max(global_q80, horizon_floor)))
             if residual.size
-            else 0.56,
-            0.48,
-            0.68,
+            else 0.54,
+            0.46,
+            0.58,
         )
         rem = 1.0 - p_a_emp
         scenario_priors[horizon] = [
@@ -666,6 +715,7 @@ def train_central_meta_v2_bundle(
         "global_residual_betas": global_residual_betas,
         "conformal": conformal,
         "scenario_priors": scenario_priors,
+        "scenario_priors_by_conflict": {},
         "direction": direction,
         "direction_features": list(META_DIRECTION_FEATURES),
         "validation": validation,
@@ -844,8 +894,9 @@ def _preserve_scenario_targets(
     *,
     base_price: float,
     meta_price: float,
+    old_anchor: float = 0.0,
 ) -> list[float]:
-    """Update Scenario A center while preserving Layer-1 S/R & divergence B/C geometry."""
+    """Update Scenario A center without crossing ALIGNED scenario geometry."""
 
     existing = [
         _safe_float(item.target_price_toman, base_price) for item in pack.scenarios
@@ -853,19 +904,27 @@ def _preserve_scenario_targets(
     while len(existing) < 3:
         existing.append(base_price)
     state = str(pack.conflict_state or "")
-    if state.startswith("ALIGNED") or state.startswith("DIVERGENCE"):
-        main_target = meta_price
-    else:
-        main_target = 0.5 * (base_price + meta_price)
-    alt_target = existing[1]
-    risk_target = existing[2]
     low_bound = base_price * 0.965
     high_bound = base_price * 1.035
-    return [
-        _clip(main_target, low_bound, high_bound),
-        alt_target,
-        risk_target,
-    ]
+    if state.startswith("ALIGNED"):
+        ref_anchor = old_anchor if old_anchor > 0.0 else base_price
+        main_target = _clip(
+            existing[0] + 0.35 * (meta_price - ref_anchor), low_bound, high_bound
+        )
+        alt_target = _clip(0.5 * (base_price + meta_price), low_bound, high_bound)
+        if (state == "ALIGNED_BULL" and main_target < alt_target) or (
+            state == "ALIGNED_BEAR" and main_target > alt_target
+        ):
+            main_target = _clip(existing[0], low_bound, high_bound)
+            alt_target = _clip(existing[1], low_bound, high_bound)
+    elif state.startswith("DIVERGENCE"):
+        main_target = _clip(meta_price, low_bound, high_bound)
+        alt_target = existing[1]
+    else:
+        main_target = _clip(0.5 * (base_price + meta_price), low_bound, high_bound)
+        alt_target = existing[1]
+    risk_target = existing[2]
+    return [main_target, alt_target, risk_target]
 
 
 def _calibrated_pack_probabilities(
@@ -874,28 +933,43 @@ def _calibrated_pack_probabilities(
     *,
     prob_blend: float = 0.10,
     scenario_prior: Sequence[float] | None = None,
+    conflict_prior: Sequence[float] | None = None,
 ) -> list[float]:
-    """Direction-matched calibrated probabilities preserving ``p_main >= p_alt >= p_risk``."""
+    """Calibrated scenario probabilities preserving ``p_main >= p_alt >= p_risk``."""
 
-    alpha = _clip(_safe_float(prob_blend, 0.10), 0.0, 1.0)
-    has_emp = (
-        scenario_prior is not None
-        and len(scenario_prior) >= 3
-        and all(math.isfinite(_safe_float(v, float("nan"))) for v in scenario_prior[:3])
+    _ = (prob_blend, scenario_prior)
+    has_conflict_prior = (
+        conflict_prior is not None
+        and len(conflict_prior) >= 3
+        and all(math.isfinite(_safe_float(v, float("nan"))) for v in conflict_prior[:3])
     )
-    raw = []
-    for position, item in enumerate(pack.scenarios[:3]):
-        dir_key = "RANGE" if str(item.direction) not in ("UP", "DOWN") else str(item.direction)
-        learned_p = _safe_float(probs.get(dir_key), 1.0 / 3.0)
-        prior_p = max(_safe_float(item.probability, 1.0 / 3.0), 1e-4)
-        if has_emp:
-            emp_p = max(_safe_float(scenario_prior[position], prior_p), 1e-4)
-            raw.append(0.55 * prior_p + 0.35 * emp_p + 0.10 * learned_p)
-        else:
-            raw.append((1.0 - alpha) * prior_p + alpha * learned_p)
+    if has_conflict_prior and conflict_prior is not None:
+        raw = [max(_safe_float(conflict_prior[i], 1.0 / 3.0), 1e-4) for i in range(3)]
+    else:
+        raw = [
+            max(_safe_float(item.probability, 1.0 / 3.0), 1e-4)
+            for item in pack.scenarios[:3]
+        ]
     while len(raw) < 3:
         raw.append(1.0 / 3.0)
-    # Enforce monotonic descending order across A >= B >= C cleanly before normalizing.
+    dirs = [str(getattr(item, "direction", "RANGE")) for item in pack.scenarios[:3]]
+    p_up = _safe_float(probs.get("UP"), float("nan"))
+    p_dn = _safe_float(probs.get("DOWN"), float("nan"))
+    if (
+        math.isfinite(p_up)
+        and math.isfinite(p_dn)
+        and (p_up + p_dn) > 1e-6
+        and "UP" in dirs
+        and "DOWN" in dirs
+    ):
+        up_idx = dirs.index("UP")
+        dn_idx = dirs.index("DOWN")
+        pair_sum = raw[up_idx] + raw[dn_idx]
+        emp_up_share = raw[up_idx] / max(pair_sum, 1e-9)
+        dir_up_share = p_up / (p_up + p_dn)
+        new_up_share = 0.96 * emp_up_share + 0.04 * dir_up_share
+        raw[up_idx] = max(pair_sum * new_up_share, 1e-4)
+        raw[dn_idx] = max(pair_sum * (1.0 - new_up_share), 1e-4)
     p0 = max(raw[0], 1e-4)
     p1 = min(max(raw[1], 1e-4), p0)
     p2 = min(max(raw[2], 1e-4), p1)
@@ -924,6 +998,7 @@ def apply_central_meta_v2(
     global_betas_table = meta_bundle.get("global_residual_betas") or {}
     conformal = meta_bundle.get("conformal") or {}
     scenario_priors_table = meta_bundle.get("scenario_priors") or {}
+    conflict_priors_table = meta_bundle.get("scenario_priors_by_conflict") or {}
     direction_table = meta_bundle.get("direction") or {}
     regime_code, regime_fa = _regime_for_pack(signals, market_ctx)
     ctx = dict(market_ctx or {})
@@ -942,19 +1017,22 @@ def apply_central_meta_v2(
         anchor_price = _safe_float(pack.anchor_price_toman)
         base = origin if origin > 0.0 else max(anchor_price, 1.0)
         if betas and "price_anchor_pod" in pod_bps:
-            meta_bps = float(pod_bps["price_anchor_pod"]) + sum(
-                _safe_float(betas.get(name), 0.0) * pod_bps[name]
+            spec_terms = {
+                name: max(0.0, _safe_float(betas.get(name), 0.0))
                 for name in META_POD_ORDER[1:]
                 if name in pod_bps
-            )
-            raw_shares = {
-                name: (1.0 if name == "price_anchor_pod" else max(0.0, _safe_float(betas.get(name), 0.0)))
-                for name in META_POD_ORDER
-                if name in pod_bps
             }
-            share_sum = float(sum(raw_shares.values())) or 1.0
+            spec_sum = float(sum(spec_terms.values()))
+            if spec_sum > 1.0:
+                spec_terms = {name: val / spec_sum for name, val in spec_terms.items()}
+                spec_sum = 1.0
+            anchor_share = max(0.0, 1.0 - spec_sum)
+            meta_bps = anchor_share * float(pod_bps["price_anchor_pod"]) + sum(
+                weight * float(pod_bps[name]) for name, weight in spec_terms.items()
+            )
             learned = {
-                name: round(val / share_sum, 6) for name, val in raw_shares.items()
+                "price_anchor_pod": round(anchor_share, 6),
+                **{name: round(val, 6) for name, val in spec_terms.items()},
             }
         else:
             available = {
@@ -997,7 +1075,7 @@ def apply_central_meta_v2(
             META_CONFORMAL_MAX_BPS,
         )
         targets = _preserve_scenario_targets(
-            pack, base_price=base, meta_price=meta_price
+            pack, base_price=base, meta_price=meta_price, old_anchor=anchor_price
         )
 
         model = direction_table.get(horizon) or {}
@@ -1026,11 +1104,15 @@ def apply_central_meta_v2(
                 consensus = layer1_dir
         else:
             consensus = "RANGE"
+        conflict_prior = (conflict_priors_table.get(horizon) or {}).get(
+            _conflict_group(str(pack.conflict_state or ""))
+        )
         probability_values = _calibrated_pack_probabilities(
             pack,
             probs,
             prob_blend=prob_blend,
             scenario_prior=scenario_priors_table.get(horizon),
+            conflict_prior=conflict_prior,
         )
 
         scenarios: list[ScenarioItem] = []

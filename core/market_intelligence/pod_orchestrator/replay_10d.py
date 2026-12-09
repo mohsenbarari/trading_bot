@@ -46,7 +46,11 @@ from core.market_intelligence.pod_orchestrator.central_layer1 import (
     synthesize_central_layer1,
 )
 from core.market_intelligence.pod_orchestrator.central_meta_v2 import (
+    CONFLICT_PRIOR_PROBS,
     META_POD_ORDER,
+    META_SCENARIO_PRIOR_MASS,
+    _conflict_group,
+    _write_bundle,
     train_central_meta_v2_bundle,
 )
 from core.market_intelligence.pod_orchestrator.contracts import (
@@ -60,6 +64,7 @@ from core.market_intelligence.pod_orchestrator.contracts import (
     PodHealth,
     PodSignal,
     direction_from_bps,
+    normalize_probabilities,
     utc_now_iso,
 )
 from core.market_intelligence.pod_orchestrator.specialists_v2 import (
@@ -496,12 +501,19 @@ def _weighted_meta_bps(
 
     if residual_betas and drop != "price_anchor_pod" and "price_anchor_pod" in preds:
         anchor = float(preds["price_anchor_pod"])
-        tilt = sum(
-            float(residual_betas.get(pod, 0.0)) * float(preds[pod])
+        spec_w = {
+            pod: max(0.0, float(residual_betas.get(pod, 0.0)))
             for pod in META_POD_ORDER[1:]
             if pod != drop and pod in preds
+        }
+        spec_sum = float(sum(spec_w.values()))
+        if spec_sum > 1.0:
+            spec_w = {pod: val / spec_sum for pod, val in spec_w.items()}
+            spec_sum = 1.0
+        anchor_w = max(0.0, 1.0 - spec_sum)
+        return anchor_w * anchor + sum(
+            weight * float(preds[pod]) for pod, weight in spec_w.items()
         )
-        return anchor + tilt
 
     total = 0.0
     weight_sum = 0.0
@@ -578,9 +590,23 @@ def _regime_time_predictions(
         )
         gbm = np.asarray(model.predict(matrix), dtype=np.float64)
         settings = (bundle.get("blend") or {}).get(horizon) or {}
-        weight = _safe_float(settings.get("w_gbm"), 0.5)
-        alpha = _safe_float(settings.get("alpha"), 1.0)
-        out[horizon] = alpha * (weight * gbm + (1.0 - weight) * eb_column)
+        w_in = _safe_float(
+            settings.get("w_gbm_intraday"), _safe_float(settings.get("w_gbm"), 0.5)
+        )
+        a_in = _safe_float(
+            settings.get("alpha_intraday"), _safe_float(settings.get("alpha"), 1.0)
+        )
+        w_ov = _safe_float(
+            settings.get("w_gbm_overnight"), _safe_float(settings.get("w_gbm"), 0.5)
+        )
+        a_ov = _safe_float(
+            settings.get("alpha_overnight"), _safe_float(settings.get("alpha"), 1.0)
+        )
+        out[horizon] = np.where(
+            night,
+            a_ov * (w_ov * gbm + (1.0 - w_ov) * eb_column),
+            a_in * (w_in * gbm + (1.0 - w_in) * eb_column),
+        )
     return out
 
 
@@ -596,22 +622,45 @@ def _ridge_predict_rows(model: Mapping[str, Any], X: np.ndarray) -> np.ndarray:
 
 
 def _leadlag_predictions(
-    bundle: Mapping[str, Any], X: np.ndarray, horizons: Sequence[str]
+    bundle: Mapping[str, Any],
+    X: np.ndarray,
+    horizons: Sequence[str],
+    *,
+    overnight: Mapping[str, np.ndarray] | None = None,
 ) -> dict[str, np.ndarray]:
     matrix = np.asarray(X, dtype=np.float64)
+    overnight_map = dict(overnight or {})
     out: dict[str, np.ndarray] = {}
     for horizon in horizons:
         model = (bundle.get("models") or {}).get(horizon)
         if model is None:
             continue
+        night = np.asarray(
+            overnight_map.get(horizon, np.zeros(matrix.shape[0], dtype=bool)),
+            dtype=bool,
+        )
         gbm = np.asarray(model.predict(matrix), dtype=np.float64)
         linear = _ridge_predict_rows(
             (bundle.get("linear") or {}).get(horizon) or {}, matrix
         )
         settings = (bundle.get("blend") or {}).get(horizon) or {}
-        weight = _safe_float(settings.get("w_gbm"), 0.5)
-        alpha = _safe_float(settings.get("alpha"), 1.0)
-        out[horizon] = alpha * (weight * gbm + (1.0 - weight) * linear)
+        w_in = _safe_float(
+            settings.get("w_gbm_intraday"), _safe_float(settings.get("w_gbm"), 0.5)
+        )
+        a_in = _safe_float(
+            settings.get("alpha_intraday"), _safe_float(settings.get("alpha"), 1.0)
+        )
+        w_ov = _safe_float(
+            settings.get("w_gbm_overnight"), _safe_float(settings.get("w_gbm"), 0.5)
+        )
+        a_ov = _safe_float(
+            settings.get("alpha_overnight"), _safe_float(settings.get("alpha"), 1.0)
+        )
+        out[horizon] = np.where(
+            night,
+            a_ov * (w_ov * gbm + (1.0 - w_ov) * linear),
+            a_in * (w_in * gbm + (1.0 - w_in) * linear),
+        )
     return out
 
 
@@ -941,7 +990,10 @@ def _train_v2_base_pods(
     )
     bundles["cross_asset_leadlag_pod"] = leadlag_bundle
     predictions["cross_asset_leadlag_pod"] = _leadlag_predictions(
-        leadlag_bundle, dataset.leadlag_X, target_horizons
+        leadlag_bundle,
+        dataset.leadlag_X,
+        target_horizons,
+        overnight=dataset.overnight,
     )
 
     ta_signals: dict[str, dict[str, np.ndarray]] = {}
@@ -1128,6 +1180,111 @@ def _train_v2_base_pods(
     }
 
 
+def _fit_val_scenario_priors_by_conflict(
+    dataset: Any,
+    predictions: Mapping[str, Mapping[str, np.ndarray]],
+    meta_bundle: Mapping[str, Any],
+    horizons: Sequence[str],
+) -> dict[str, dict[str, list[float]]]:
+    """Fit empirical Scenario A/B/C priors per conflict group strictly on ``val_rows``."""
+
+    val_rows = np.asarray(dataset.val_rows, dtype=np.int64)
+    bars_map = getattr(dataset, "bars_by_asset", None) or {}
+    herat_series = _bars_series(bars_map.get("HERAT_PAPER_TOMORROW"))
+    xau_series = _bars_series(bars_map.get("XAUUSD"))
+    counts: dict[str, dict[str, np.ndarray]] = {
+        str(horizon): {grp: np.zeros(3, dtype=np.float64) for grp in CONFLICT_PRIOR_PROBS}
+        for horizon in horizons
+    }
+    first_horizon = str(horizons[0]) if horizons else "60m"
+    for row_val in val_rows:
+        row = int(row_val)
+        origin = _safe_float(dataset.absh_close[row])
+        if origin <= 0.0:
+            continue
+        epoch = int(dataset.epochs[row])
+        parity = _safe_float(dataset.parity_toman[row]) or origin
+        regime_code = MARKET_REGIMES[int(dataset.regime_codes[row])]
+        anchor_first = _safe_float(
+            (predictions.get("price_anchor_pod") or {}).get(first_horizon, np.zeros(row + 1))[row]
+            if first_horizon in (predictions.get("price_anchor_pod") or {})
+            else 0.0
+        )
+        ctx = _eval_market_ctx(
+            dataset,
+            row,
+            epoch=epoch,
+            origin=origin,
+            parity=parity,
+            anchor_bps=anchor_first,
+            herat_series=herat_series,
+            xau_series=xau_series,
+        )
+        signals: list[PodSignal] = []
+        valid_horizons: list[str] = []
+        for horizon in horizons:
+            h_str = str(horizon)
+            actual_arr = dataset.targets.get(h_str)
+            if actual_arr is None or not math.isfinite(_safe_float(actual_arr[row], float("nan"))):
+                continue
+            valid_horizons.append(h_str)
+            signals.append(_regime_signal(dataset, row, h_str, epoch))
+            for pod in META_POD_ORDER:
+                arr = (predictions.get(pod) or {}).get(h_str)
+                val_bps = _safe_float(arr[row]) if arr is not None else 0.0
+                signals.append(
+                    _make_signal(
+                        epoch=epoch,
+                        pod=pod,
+                        horizon=h_str,
+                        bps=val_bps,
+                        sigma_bps=max(abs(val_bps) * 0.6, 6.0),
+                        origin=origin,
+                        evidence={"source": "val_calibration", "regime": regime_code},
+                        regime=regime_code,
+                    )
+                )
+        if not valid_horizons:
+            continue
+        res = synthesize_central_layer1(
+            epoch,
+            signals,
+            [PodHealth(pod_name=sig.pod_name, status="OK") for sig in signals],
+            market_ctx=ctx,
+            meta_bundle=meta_bundle,
+        )
+        by_h = {str(pack.horizon): pack for pack in (res.get("packs") or [])}
+        for h_str in valid_horizons:
+            pack = by_h.get(h_str)
+            if pack is None:
+                continue
+            actual_bps = float(dataset.targets[h_str][row])
+            actual_price = origin * math.exp(actual_bps / BPS)
+            winner = _winning_scenario(pack.scenarios, actual_price)
+            if winner in SCENARIO_IDS:
+                idx_w = SCENARIO_IDS.index(winner)
+                grp = _conflict_group(pack.conflict_state)
+                counts[h_str][grp][idx_w] += 1.0
+
+    out: dict[str, dict[str, list[float]]] = {}
+    mass = float(META_SCENARIO_PRIOR_MASS)
+    for horizon in horizons:
+        h_str = str(horizon)
+        h_out: dict[str, list[float]] = {}
+        for grp, prior in CONFLICT_PRIOR_PROBS.items():
+            cnt = counts[h_str][grp]
+            shrunk = (cnt + mass * np.asarray(prior, dtype=np.float64)) / (
+                float(cnt.sum()) + mass
+            )
+            p0 = max(float(shrunk[0]), 1e-4)
+            p1 = min(max(float(shrunk[1]), 1e-4), p0)
+            p2 = min(max(float(shrunk[2]), 1e-4), p1)
+            normed = normalize_probabilities([p0, p1, p2])
+            h_out[grp] = [round(float(v), 4) for v in normed]
+        out[h_str] = h_out
+    return out
+
+
 def _val_meta_bundle(
     dataset: Any,
     predictions: Mapping[str, Mapping[str, np.ndarray]],
@@ -1156,7 +1313,7 @@ def _val_meta_bundle(
             dataset.overnight.get(horizon, np.zeros(dataset.n_rows, dtype=bool)),
             dtype=bool,
         )[val_rows]
-    return train_central_meta_v2_bundle(
+    bundle = train_central_meta_v2_bundle(
         base_preds=base_preds,
         regime_probs=np.asarray(dataset.regime_probs, dtype=np.float64)[val_rows],
         regime_codes=np.asarray(dataset.regime_codes, dtype=np.int64)[val_rows],
@@ -1164,8 +1321,14 @@ def _val_meta_bundle(
         crosses_overnight=night,
         actual_ret_bps=actual,
         horizons=list(horizons),
-        bundle_path=bundle_path,
+        bundle_path=None,
     )
+    bundle["scenario_priors_by_conflict"] = _fit_val_scenario_priors_by_conflict(
+        dataset, predictions, bundle, horizons
+    )
+    if bundle_path is not None:
+        bundle["bundle_path"] = _write_bundle(bundle_path, bundle)
+    return bundle
 
 
 
@@ -1651,8 +1814,8 @@ def run_pod_replay_10d(
         "delta": {
             "mae_bps_improvement_vs_v1": delta_mae,
             "brier_improvement_vs_v1": _diff(
-                (v1_block.get("scenario") or {}).get("mean_scenario_brier"),
                 (v2_block.get("scenario") or {}).get("mean_scenario_brier"),
+                (v1_block.get("scenario") or {}).get("mean_scenario_brier"),
             ),
             "main_hit_rate_improvement_vs_v1": _diff(
                 (v1_block.get("scenario") or {}).get("main_hit_rate"),

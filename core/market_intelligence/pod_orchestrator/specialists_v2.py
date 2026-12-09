@@ -1864,7 +1864,7 @@ def fit_regime_time_eb_tables(
 
     rows = np.asarray(fit_rows, dtype=np.int64).reshape(-1)
     y = _as_float(target)
-    rows = rows[(rows >= 0) & (rows < y.size)]
+    rows = rows[(rows >= 0) & (rows < y.size) & np.isfinite(y[rows])]
     regimes = np.asarray(context["regime_codes"], dtype=np.int64)
     regime_keys = [MARKET_REGIMES[int(code)] for code in regimes]
     session_keys = [str(value) for value in context["session_block"]]
@@ -1875,31 +1875,36 @@ def fit_regime_time_eb_tables(
         else np.zeros(y.size, dtype=bool)
     )
     overnight_keys = ["overnight" if value else "intraday" for value in overnight]
+    in_rows = rows[~overnight[rows]]
+    if in_rows.size < 10:
+        in_rows = rows
 
-    global_mean = float(np.mean(y[rows])) if rows.size else 0.0
-    level0_stats = _cell_stats(regime_keys, y, rows)
+    global_mean = float(np.mean(y[in_rows])) if in_rows.size else 0.0
+    level0_stats = _cell_stats(regime_keys, y, in_rows)
     level0 = {
         key: (total / count if count > 0.0 else global_mean)
         for key, (total, count) in level0_stats.items()
     }
     session_l1 = _shrunk_means(
-        _cell_stats(session_keys, y, rows), {}, global_mean, prior_mass
+        _cell_stats(session_keys, y, in_rows), {}, global_mean, prior_mass
     )
     weekday_l1 = _shrunk_means(
-        _cell_stats(weekday_keys, y, rows), {}, global_mean, prior_mass
+        _cell_stats(weekday_keys, y, in_rows), {}, global_mean, prior_mass
     )
     overnight_l1 = _shrunk_means(
         _cell_stats(overnight_keys, y, rows), {}, global_mean, overnight_mass
     )
 
     def _level2(
-        child_keys: Sequence[str], parents: Mapping[str, float]
+        child_keys: Sequence[str],
+        parents: Mapping[str, float],
+        use_rows: np.ndarray,
     ) -> dict[str, Any]:
         combo_keys = [
             f"{regime_keys[position]}|{child_keys[position]}"
             for position in range(y.size)
         ]
-        stats = _cell_stats(combo_keys, y, rows)
+        stats = _cell_stats(combo_keys, y, use_rows)
         out: dict[str, Any] = {}
         for key, (total, count) in stats.items():
             regime_key, child = key.split("|", 1)
@@ -1921,9 +1926,9 @@ def fit_regime_time_eb_tables(
         "level1_session": session_l1,
         "level1_weekday": weekday_l1,
         "level1_overnight": overnight_l1,
-        "level2_session": _level2(session_keys, session_l1),
-        "level2_weekday": _level2(weekday_keys, weekday_l1),
-        "level2_overnight": _level2(overnight_keys, overnight_l1),
+        "level2_session": _level2(session_keys, session_l1, in_rows),
+        "level2_weekday": _level2(weekday_keys, weekday_l1, in_rows),
+        "level2_overnight": _level2(overnight_keys, overnight_l1, rows),
         "regime_counts": {
             str(k): float(count) for k, (_t, count) in level0_stats.items()
         },
@@ -2038,21 +2043,32 @@ def _eb_blend(
 
 
 def _fit_blend_alpha(
-    gbm: np.ndarray, eb: np.ndarray, target: np.ndarray, rows: np.ndarray
+    gbm: np.ndarray,
+    eb: np.ndarray,
+    target: np.ndarray,
+    rows: np.ndarray,
+    *,
+    min_gain_bps: float = 0.05,
+    max_alpha: float = 1.0,
 ) -> tuple[float, float, float]:
-    """Chronological val-fit of ``(blend_w, alpha)`` minimising MAE."""
+    """Chronological val-fit of ``(blend_w, alpha)`` minimising MAE with zero-gain gate."""
 
     idx = np.asarray(rows, dtype=np.int64)
     idx = idx[np.isfinite(target[idx]) & np.isfinite(gbm[idx]) & np.isfinite(eb[idx])]
     if idx.size < 10:
-        return 0.5, 1.0, float("inf")
-    best = (0.5, 1.0, float("inf"))
+        return 0.5, 0.0, float("inf")
+    zero_mae = float(np.mean(np.abs(target[idx])))
+    best = (0.5, 0.0, zero_mae)
+    alpha_cap = float(max(0.0, min(1.0, max_alpha)))
+    alphas = np.linspace(0.0, alpha_cap, 21) if alpha_cap > 0.0 else np.asarray([0.0])
     for weight in np.linspace(0.0, 1.0, 11):
         blended = weight * gbm + (1.0 - weight) * eb
-        for alpha in np.linspace(0.0, 1.0, 21):
+        for alpha in alphas:
             mae = float(np.mean(np.abs(alpha * blended[idx] - target[idx])))
             if mae < best[2] - 1e-12:
                 best = (float(weight), float(alpha), mae)
+    if best[1] > 0.0 and zero_mae - best[2] < float(min_gain_bps):
+        return 0.5, 0.0, zero_mae
     return best
 
 
@@ -2085,8 +2101,15 @@ def train_regime_time_bundle(
         night = np.asarray(
             night_map.get(horizon, np.zeros(y.size, dtype=bool)), dtype=bool
         )
+        ok_fit = fit_idx[np.isfinite(y[fit_idx])]
+        ok_val = val_idx[np.isfinite(y[val_idx])]
+        if ok_fit.size < 120 or ok_val.size < 30:
+            continue
+        in_fit = ok_fit[~night[ok_fit]]
+        in_median = float(np.median(y[in_fit])) if in_fit.size > 0 else 0.0
+        y_train = np.where(~night, y - in_median, y)
         tables = fit_regime_time_eb_tables(
-            context, y, fit_idx, crosses_overnight=night
+            context, y_train, fit_idx, crosses_overnight=night
         )
         matrix = build_regime_time_matrix(context, tables, horizon, overnight=night)
         eb_column = (
@@ -2094,13 +2117,9 @@ def train_regime_time_bundle(
             + EB_BLEND_WEIGHTS["weekday"] * matrix[:, 13]
             + EB_BLEND_WEIGHTS["overnight"] * matrix[:, 14]
         )
-        ok_fit = fit_idx[np.isfinite(y[fit_idx])]
-        ok_val = val_idx[np.isfinite(y[val_idx])]
-        if ok_fit.size < 120 or ok_val.size < 30:
-            continue
         model = fit_lightgbm_l1(
             matrix[ok_fit],
-            y[ok_fit],
+            y_train[ok_fit],
             X_val=matrix[ok_val],
             y_val=y[ok_val],
             num_leaves=7,
@@ -2115,8 +2134,31 @@ def train_regime_time_bundle(
             seed=int(order),
         )
         gbm = np.asarray(model.predict(matrix), dtype=np.float64)
-        weight, alpha, mae = _fit_blend_alpha(gbm, eb_column, y, ok_val)
-        blended = weight * gbm + (1.0 - weight) * eb_column
+        in_val = ok_val[~night[ok_val]]
+        ov_val = ok_val[night[ok_val]]
+        w_glob, alpha_glob, mae = _fit_blend_alpha(
+            gbm, eb_column, y, ok_val, min_gain_bps=0.05, max_alpha=0.75
+        )
+        w_in, alpha_in, _ = (
+            _fit_blend_alpha(
+                gbm, eb_column, y, in_val, min_gain_bps=0.10, max_alpha=0.50
+            )
+            if in_val.size >= 10
+            else (0.5, 0.0, float("inf"))
+        )
+        w_ov, alpha_ov, _ = (
+            _fit_blend_alpha(
+                gbm, eb_column, y, ov_val, min_gain_bps=0.05, max_alpha=1.00
+            )
+            if ov_val.size >= 10
+            else (w_glob, alpha_glob, mae)
+        )
+        blended = np.where(
+            night,
+            alpha_ov * (w_ov * gbm + (1.0 - w_ov) * eb_column),
+            alpha_in * (w_in * gbm + (1.0 - w_in) * eb_column),
+        )
+        mae = float(np.mean(np.abs(blended[ok_val] - y[ok_val])))
         zero_mae = float(np.mean(np.abs(y[ok_val])))
         validation[horizon] = {
             "val_n": int(ok_val.size),
@@ -2131,7 +2173,14 @@ def train_regime_time_bundle(
         }
         models[horizon] = model
         eb_tables[horizon] = tables
-        blend[horizon] = {"w_gbm": round(weight, 4), "alpha": round(alpha, 4)}
+        blend[horizon] = {
+            "w_gbm": round(w_glob, 4),
+            "alpha": round(alpha_glob, 4),
+            "w_gbm_intraday": round(w_in, 4),
+            "alpha_intraday": round(alpha_in, 4),
+            "w_gbm_overnight": round(w_ov, 4),
+            "alpha_overnight": round(alpha_ov, 4),
+        }
         _ = blended
 
     if not models:
@@ -2215,8 +2264,15 @@ def predict_regime_time_bundle(
         eb_column = _eb_blend(matrix[0, 12], matrix[0, 13], matrix[0, 14])
         gbm = float(np.asarray(model.predict(matrix))[0])
         settings = (bundle.get("blend") or {}).get(horizon) or {}
-        weight = _safe_float(settings.get("w_gbm"), 0.5)
-        alpha = _safe_float(settings.get("alpha"), 1.0)
+        is_ov = bool(night[0])
+        weight = _safe_float(
+            settings.get("w_gbm_overnight" if is_ov else "w_gbm_intraday"),
+            _safe_float(settings.get("w_gbm"), 0.5),
+        )
+        alpha = _safe_float(
+            settings.get("alpha_overnight" if is_ov else "alpha_intraday"),
+            _safe_float(settings.get("alpha"), 1.0),
+        )
         blended = weight * gbm + (1.0 - weight) * eb_column
         eb_regime, eb_session, eb_weekday, eb_overnight, sample_n = _eb_lookup(
             tables,
@@ -2645,16 +2701,36 @@ def load_leadlag_bars(
 
 
 def _ridge_fit(
-    X: np.ndarray, y: np.ndarray, *, alpha: float = 200.0
+    X: np.ndarray,
+    y: np.ndarray,
+    *,
+    alpha: float = 200.0,
+    zero_intercept: bool = False,
 ) -> dict[str, np.ndarray]:
     """Closed-form ridge on standardised columns (strictly fit-row only)."""
 
     matrix = np.asarray(X, dtype=np.float64)
+    if matrix.size == 0 or matrix.shape[0] < 10:
+        return {
+            "mean": np.zeros(matrix.shape[1]),
+            "std": np.ones(matrix.shape[1]),
+            "weights": np.zeros(matrix.shape[1] + 1),
+        }
     target = np.asarray(y, dtype=np.float64)
     mean = np.mean(matrix, axis=0)
     std = np.maximum(np.std(matrix, axis=0), 1e-6)
+    scaled = (matrix - mean) / std
+    if zero_intercept:
+        gram_s = scaled.T @ scaled
+        penalty_s = np.eye(scaled.shape[1], dtype=np.float64) * float(alpha)
+        try:
+            slopes = np.linalg.solve(gram_s + penalty_s, scaled.T @ target)
+        except np.linalg.LinAlgError:
+            slopes = np.zeros(scaled.shape[1], dtype=np.float64)
+        weights = np.concatenate([np.zeros(1, dtype=np.float64), slopes])
+        return {"mean": mean, "std": std, "weights": weights}
     design = np.column_stack(
-        [np.ones(matrix.shape[0], dtype=np.float64), (matrix - mean) / std]
+        [np.ones(matrix.shape[0], dtype=np.float64), scaled]
     )
     gram = design.T @ design
     penalty = np.eye(gram.shape[0], dtype=np.float64) * float(alpha)
@@ -2718,27 +2794,51 @@ def train_cross_asset_leadlag_bundle(
         ok_val = val_idx[np.isfinite(y[val_idx])]
         if ok_fit.size < 120 or ok_val.size < 30:
             continue
+        in_fit = ok_fit[~night[ok_fit]]
+        in_median = float(np.median(y[in_fit])) if in_fit.size > 0 else 0.0
+        y_train = np.where(~night, y - in_median, y)
         model = fit_lightgbm_l1(
             matrix[ok_fit],
-            y[ok_fit],
+            y_train[ok_fit],
             X_val=matrix[ok_val],
             y_val=y[ok_val],
-            num_leaves=15,
-            max_depth=4,
-            min_child_samples=80,
-            colsample_bytree=0.75,
-            reg_alpha=5.0,
-            reg_lambda=25.0,
-            n_estimators=220,
-            learning_rate=0.035,
+            num_leaves=7,
+            max_depth=3,
+            min_child_samples=140,
+            colsample_bytree=0.55,
+            reg_alpha=8.0,
+            reg_lambda=60.0,
+            n_estimators=200,
+            learning_rate=0.03,
             n_jobs=int(n_jobs),
             seed=int(order),
         )
         gbm = np.asarray(model.predict(matrix), dtype=np.float64)
-        ridge = _ridge_fit(matrix[ok_fit], y[ok_fit], alpha=200.0)
+        ridge = _ridge_fit(
+            matrix[ok_fit], y_train[ok_fit], alpha=1000.0, zero_intercept=True
+        )
         lin = _ridge_predict(ridge, matrix)
-        weight, alpha, mae = _fit_blend_alpha(gbm, lin, y, ok_val)
-        blended = alpha * (weight * gbm + (1.0 - weight) * lin)
+        in_val = ok_val[~night[ok_val]]
+        ov_val = ok_val[night[ok_val]]
+        w_glob, alpha_glob, mae = _fit_blend_alpha(
+            gbm, lin, y, ok_val, min_gain_bps=0.05, max_alpha=0.75
+        )
+        w_in, alpha_in, _ = (
+            _fit_blend_alpha(gbm, lin, y, in_val, min_gain_bps=0.05, max_alpha=0.50)
+            if in_val.size >= 10
+            else (0.5, 0.0, float("inf"))
+        )
+        w_ov, alpha_ov, _ = (
+            _fit_blend_alpha(gbm, lin, y, ov_val, min_gain_bps=0.05, max_alpha=0.75)
+            if ov_val.size >= 10
+            else (w_glob, alpha_glob, mae)
+        )
+        blended = np.where(
+            night,
+            alpha_ov * (w_ov * gbm + (1.0 - w_ov) * lin),
+            alpha_in * (w_in * gbm + (1.0 - w_in) * lin),
+        )
+        mae = float(np.mean(np.abs(blended[ok_val] - y[ok_val])))
         residual = blended[ok_val] - y[ok_val]
         zero_mae = float(np.mean(np.abs(y[ok_val])))
         bands[horizon] = {
@@ -2759,7 +2859,14 @@ def train_cross_asset_leadlag_bundle(
         }
         models[horizon] = model
         linear[horizon] = ridge
-        blend[horizon] = {"w_gbm": round(weight, 4), "alpha": round(alpha, 4)}
+        blend[horizon] = {
+            "w_gbm": round(w_glob, 4),
+            "alpha": round(alpha_glob, 4),
+            "w_gbm_intraday": round(w_in, 4),
+            "alpha_intraday": round(alpha_in, 4),
+            "w_gbm_overnight": round(w_ov, 4),
+            "alpha_overnight": round(alpha_ov, 4),
+        }
 
     if not models:
         raise RuntimeError("cross-asset lead-lag specialist could not be trained")
@@ -2804,8 +2911,17 @@ def predict_cross_asset_leadlag_bundle(
         gbm = float(np.asarray(model.predict(aligned))[0])
         lin = float(_ridge_predict((bundle.get("linear") or {}).get(horizon) or {}, aligned)[0])
         settings = (bundle.get("blend") or {}).get(horizon) or {}
-        weight = _safe_float(settings.get("w_gbm"), 0.5)
-        alpha = _safe_float(settings.get("alpha"), 1.0)
+        is_ov = _crosses_overnight(
+            int(tick_epoch), int(tick_epoch) + HORIZON_SECONDS[horizon]
+        )
+        weight = _safe_float(
+            settings.get("w_gbm_overnight" if is_ov else "w_gbm_intraday"),
+            _safe_float(settings.get("w_gbm"), 0.5),
+        )
+        alpha = _safe_float(
+            settings.get("alpha_overnight" if is_ov else "alpha_intraday"),
+            _safe_float(settings.get("alpha"), 1.0),
+        )
         pred_bps = float(alpha * (weight * gbm + (1.0 - weight) * lin))
         band = (bundle.get("bands") or {}).get(horizon) or {}
         out[horizon] = {

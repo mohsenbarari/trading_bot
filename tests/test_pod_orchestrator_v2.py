@@ -737,6 +737,31 @@ class SpecialistPodTests(unittest.TestCase):
         self.assertGreater(cell_many["mean"], 250.0)
         self.assertGreater(cell_many["count"], small["level2_session"][key]["count"])
 
+    def test_eb_intraday_tables_ignore_overnight_spikes(self) -> None:
+        n = 320
+        epochs = TICK - 300 * (n + 1) + 300 * np.arange(n, dtype=np.int64)
+        probs = np.tile(np.asarray([0.05, 0.05, 0.85, 0.05]), (n, 1))
+        context = sv.build_calendar_context(epochs, probs)
+        rows = np.arange(0, n, dtype=np.int64)
+        night = (np.arange(n) % 5) == 0
+        target_base = np.full(n, 2.0, dtype=np.float64)
+        target_spike = np.where(night, 1_500.0, 2.0)
+        eb_base = sv.fit_regime_time_eb_tables(
+            context, target_base, rows, crosses_overnight=night
+        )
+        eb_spike = sv.fit_regime_time_eb_tables(
+            context, target_spike, rows, crosses_overnight=night
+        )
+        self.assertAlmostEqual(
+            eb_base["global_mean"], eb_spike["global_mean"], places=6
+        )
+        self.assertEqual(eb_base["level1_session"], eb_spike["level1_session"])
+        self.assertEqual(eb_base["level1_weekday"], eb_spike["level1_weekday"])
+        self.assertGreater(
+            eb_spike["level1_overnight"]["overnight"],
+            eb_base["level1_overnight"]["overnight"] + 100.0,
+        )
+
     def test_specialists_fail_open_without_bundles(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -1069,6 +1094,86 @@ class CentralMetaV2Tests(unittest.TestCase):
             )
             self.assertEqual([pack.to_dict() for pack in result], baseline)
         self.assertTrue(bundle["weights_by_regime"])
+
+    def test_convex_residual_weights_stay_inside_pod_hull(self) -> None:
+        bundle = meta.train_central_meta_v2_bundle(
+            **_meta_training_inputs(), horizons=("60m",)
+        )
+        for horizon, betas_by_reg in bundle["residual_betas_by_regime"].items():
+            for regime, betas in betas_by_reg.items():
+                self.assertAlmostEqual(
+                    sum(betas.values()), 1.0, places=5, msg=f"{horizon}/{regime}"
+                )
+        manual_bundle = {
+            **bundle,
+            "residual_betas_by_regime": {
+                "60m": {
+                    regime: {
+                        "price_anchor_pod": 0.65,
+                        "bubble_pod": 0.20,
+                        "offer_microstructure_pod": 0.15,
+                        "regime_time_pod": 0.0,
+                        "cross_asset_leadlag_pod": 0.0,
+                        "herat_pod": 0.0,
+                        "structure_global_pod": 0.0,
+                    }
+                    for regime in pc.MARKET_REGIMES
+                }
+            },
+        }
+        signals = _meta_signals(("60m",))
+        pod_bps_vals = [
+            s.pred_bps for s in signals if s.horizon == "60m" and s.pod_name != "market_regime_pod"
+        ]
+        out = meta.apply_central_meta_v2(
+            TICK, signals, [_meta_pack()], None, meta_bundle=manual_bundle
+        )[0]
+        self.assertAlmostEqual(sum(out.learned_pod_weights.values()), 1.0, places=5)
+        out_bps = 10_000.0 * np.log(out.anchor_price_toman / ORIGIN_TOMAN)
+        expected_bps = 0.65 * 14.0 + 0.20 * 6.0 + 0.15 * 9.0
+        self.assertAlmostEqual(out_bps, expected_bps, places=2)
+        self.assertGreaterEqual(out_bps, min(pod_bps_vals) - 1e-6)
+        self.assertLessEqual(out_bps, max(pod_bps_vals) + 1e-6)
+
+    def test_preserve_scenario_targets_never_crosses_aligned_geometry(self) -> None:
+        bull_pack = _meta_pack()
+        bull_targets = meta._preserve_scenario_targets(
+            bull_pack,
+            base_price=ORIGIN_TOMAN,
+            meta_price=ORIGIN_TOMAN * 0.992,
+            old_anchor=ORIGIN_TOMAN * 1.002,
+        )
+        self.assertGreaterEqual(bull_targets[0], bull_targets[1])
+
+        bear_pack = _meta_pack()
+        bear_pack.conflict_state = "ALIGNED_BEAR"
+        bear_pack.scenarios[0].direction = "DOWN"
+        bear_pack.scenarios[0].target_price_toman = ORIGIN_TOMAN * 0.994
+        bear_pack.scenarios[1].target_price_toman = ORIGIN_TOMAN
+        bear_targets = meta._preserve_scenario_targets(
+            bear_pack,
+            base_price=ORIGIN_TOMAN,
+            meta_price=ORIGIN_TOMAN * 1.008,
+            old_anchor=ORIGIN_TOMAN * 0.996,
+        )
+        self.assertLessEqual(bear_targets[0], bear_targets[1])
+
+    def test_calibrated_pack_probabilities_uses_conflict_prior(self) -> None:
+        pack = _meta_pack()
+        pack.conflict_state = "NEUTRAL_RANGE"
+        pack.scenarios[0].direction = "RANGE"
+        pack.scenarios[1].direction = "UP"
+        pack.scenarios[2].direction = "DOWN"
+        calibrated = meta._calibrated_pack_probabilities(
+            pack,
+            {"UP": 0.60, "DOWN": 0.36, "RANGE": 0.04},
+            conflict_prior=(0.82, 0.11, 0.07),
+        )
+        self.assertEqual(len(calibrated), 3)
+        self.assertAlmostEqual(sum(calibrated), 1.0, places=6)
+        self.assertGreaterEqual(calibrated[0], calibrated[1])
+        self.assertGreaterEqual(calibrated[1], calibrated[2])
+        self.assertAlmostEqual(calibrated[0], 0.82, places=3)
 
 
 
