@@ -26,6 +26,42 @@ DEFAULT_TA_SHADOW_DIR = Path(
 )
 DEFAULT_TA_SHADOW_SNAPSHOT_PATH = DEFAULT_TA_SHADOW_DIR / "ta_shadow_latest_snapshot.json"
 DEFAULT_TA_SHADOW_LEDGER_PATH = DEFAULT_TA_SHADOW_DIR / "ta_shadow_ledger.sqlite3"
+DEFAULT_POD_ORCHESTRATOR_DIR = Path(
+    "/srv/trading-bot/market-data/research-models/pod-orchestrator"
+)
+DEFAULT_POD_SIGNAL_BUS_PATH = DEFAULT_POD_ORCHESTRATOR_DIR / "signal_bus.sqlite3"
+DEFAULT_POD_SCENARIO_LEDGER_PATH = DEFAULT_POD_ORCHESTRATOR_DIR / "scenario_ledger.sqlite3"
+
+POD_TIMELINE_HORIZONS: tuple[str, ...] = ("30m", "60m", "240m")
+POD_PREDICTIVE_NAMES: tuple[str, ...] = (
+    "price_anchor_pod",
+    "bubble_pod",
+    "offer_microstructure_pod",
+    "regime_time_pod",
+    "cross_asset_leadlag_pod",
+    "herat_pod",
+    "structure_global_pod",
+)
+POD_SERIES_ORDER: tuple[str, ...] = (
+    "pod_v2_meta",
+    "pod_main_scenario",
+    "pod_bubble_path",
+    "pod_dollar_path",
+    "price_anchor_pod",
+    "bubble_pod",
+    "offer_microstructure_pod",
+    "regime_time_pod",
+    "cross_asset_leadlag_pod",
+    "herat_pod",
+    "structure_global_pod",
+)
+POD_CONFLICT_LABELS_FA: dict[str, str] = {
+    "ALIGNED_BULL": "هم‌سویی صعودی",
+    "ALIGNED_BEAR": "هم‌سویی نزولی",
+    "DIVERGENCE_BUBBLE_UP_DOLLAR_DOWN": "واگرایی: حباب بالا / دلار پایین",
+    "DIVERGENCE_BUBBLE_DOWN_DOLLAR_UP": "واگرایی: حباب پایین / دلار بالا",
+    "NEUTRAL_RANGE": "رنج خنثی",
+}
 
 ALLOWED_HORIZONS: tuple[str, ...] = (
     "30m",
@@ -175,6 +211,30 @@ def _resolve_ta_ledger_path(ledger_path: Path | None) -> Path:
     if env_val:
         return Path(env_val)
     return DEFAULT_TA_SHADOW_LEDGER_PATH
+
+
+def _resolve_pod_signal_bus_path(signal_bus_path: Path | None) -> Path:
+    if signal_bus_path is not None:
+        return Path(signal_bus_path)
+    env_val = os.environ.get("POD_SIGNAL_BUS_PATH", "").strip()
+    if env_val:
+        return Path(env_val)
+    dir_val = os.environ.get("POD_ORCHESTRATOR_DIR", "").strip()
+    if dir_val:
+        return Path(dir_val) / "signal_bus.sqlite3"
+    return DEFAULT_POD_SIGNAL_BUS_PATH
+
+
+def _resolve_pod_scenario_ledger_path(scenario_ledger_path: Path | None) -> Path:
+    if scenario_ledger_path is not None:
+        return Path(scenario_ledger_path)
+    env_val = os.environ.get("POD_SCENARIO_LEDGER_PATH", "").strip()
+    if env_val:
+        return Path(env_val)
+    dir_val = os.environ.get("POD_ORCHESTRATOR_DIR", "").strip()
+    if dir_val:
+        return Path(dir_val) / "scenario_ledger.sqlite3"
+    return DEFAULT_POD_SCENARIO_LEDGER_PATH
 
 
 
@@ -472,6 +532,8 @@ def build_bubble_shadow_timeline_document(
     now_epoch: int | None = None,
     ta_snapshot_path: Path | None = None,
     ta_ledger_path: Path | None = None,
+    pod_signal_bus_path: Path | None = None,
+    pod_scenario_ledger_path: Path | None = None,
 ) -> dict[str, Any]:
     """Build the 48-hour (or configurable 6-168h) Bubble Shadow timeline JSON payload."""
 
@@ -487,6 +549,12 @@ def build_bubble_shadow_timeline_document(
     now_ep = int(now_epoch) if now_epoch is not None else int(time.time())
     complementary_ta = load_complementary_ta_block(
         ta_snapshot_path, ta_ledger_path, hours=hours, now_epoch=now_ep
+    )
+    pod_models = load_pod_timeline_block(
+        pod_signal_bus_path,
+        pod_scenario_ledger_path,
+        hours=hours,
+        now_epoch=now_ep,
     )
 
     if not resolved_ledger.exists():
@@ -504,6 +572,7 @@ def build_bubble_shadow_timeline_document(
             "latest_horizons": [],
             "summary": {},
             "complementary_ta": complementary_ta,
+            "pod_models": pod_models,
         }
 
     cutoff_ep = now_ep - hours * 3600
@@ -939,6 +1008,7 @@ def build_bubble_shadow_timeline_document(
         "bundle_id": str(bundle_meta.get("bundle_id") or latest_run.get("bundle_id") or ""),
         "promotion_readiness": promo,
         "complementary_ta": complementary_ta,
+        "pod_models": pod_models,
         "distinct_tehran_days": int(lvp.get("distinct_tehran_days") or 0),
         "summary": {
             "total_points": len(points),
@@ -1342,5 +1412,403 @@ def load_ta_sr_overlay_for_series(
         "support_zones": list(entry.get("support_zones") or [])[:3],
         "resistance_zones": list(entry.get("resistance_zones") or [])[:3],
         "latest_close": entry.get("latest_close"),
+    }
+
+
+def _pod_toman_from_bps(origin_toman: float, pred_bps: float) -> int:
+    bps_f = max(-800.0, min(800.0, float(pred_bps)))
+    return int(round(float(origin_toman) * math.exp(bps_f / 10_000.0)))
+
+
+def _pod_bps_from_price(origin_toman: float, target_toman: float) -> float:
+    if origin_toman <= 0.0 or target_toman <= 0.0:
+        return 0.0
+    return round(10_000.0 * math.log(float(target_toman) / float(origin_toman)), 2)
+
+
+def load_pod_timeline_block(
+    signal_bus_path: Path | None = None,
+    scenario_ledger_path: Path | None = None,
+    *,
+    hours: int = 48,
+    now_epoch: int | None = None,
+) -> dict[str, Any]:
+    """Read-only Pod V2 multi-horizon timeline + per-pod diff vs Meta (pure stdlib)."""
+
+    now_ep = int(now_epoch) if now_epoch is not None else int(time.time())
+    window_hours = max(6, min(168, int(hours)))
+    cutoff_ep = now_ep - window_hours * 3600
+
+    empty: dict[str, Any] = {
+        "available": False,
+        "window_hours": window_hours,
+        "allowed_horizons": list(POD_TIMELINE_HORIZONS),
+        "series_order": list(POD_SERIES_ORDER),
+        "horizons": {},
+    }
+
+    ledger_path = _resolve_pod_scenario_ledger_path(scenario_ledger_path)
+    bus_path = _resolve_pod_signal_bus_path(signal_bus_path)
+    if not ledger_path.exists():
+        return empty
+
+    scenario_rows: list[Any] = []
+    try:
+        s_conn = _open_readonly_sqlite(
+            ledger_path, "SELECT 1 FROM scenario_forecasts LIMIT 1"
+        )
+    except (OSError, sqlite3.Error):
+        return empty
+
+    try:
+        scenario_rows = s_conn.execute(
+            """
+            SELECT tick_epoch, horizon, target_epoch, crosses_overnight,
+                   origin_abshodeh_toman, anchor_price_toman,
+                   bubble_only_price_toman, dollar_implied_price_toman,
+                   main_target_toman, main_p10_toman, main_p90_toman,
+                   conflict_state, consensus_direction,
+                   prob_main, prob_alt, prob_risk,
+                   matured_at_utc, actual_abshodeh_toman,
+                   scenario_brier, main_hit, anchor_abs_err_toman, zero_abs_err_toman
+            FROM scenario_forecasts
+            WHERE horizon IN ('30m', '60m', '240m')
+              AND tick_epoch >= ?
+            ORDER BY target_epoch ASC, tick_epoch ASC
+            LIMIT 1200
+            """,
+            (cutoff_ep,),
+        ).fetchall()
+    except sqlite3.Error:
+        scenario_rows = []
+    finally:
+        s_conn.close()
+
+    if not scenario_rows:
+        return empty
+
+    min_tick = min(int(row[0]) for row in scenario_rows)
+    signal_index: dict[tuple[int, str, str], tuple[float, float, str, str]] = {}
+    if bus_path.exists():
+        try:
+            b_conn = _open_readonly_sqlite(
+                bus_path, "SELECT 1 FROM pod_signals LIMIT 1"
+            )
+        except (OSError, sqlite3.Error):
+            b_conn = None
+        if b_conn is not None:
+            try:
+                placeholders = ",".join("?" for _ in POD_PREDICTIVE_NAMES)
+                sig_rows = b_conn.execute(
+                    f"""
+                    SELECT tick_epoch, horizon, pod_name, pred_bps, pred_toman, status, regime
+                    FROM pod_signals
+                    WHERE tick_epoch >= ?
+                      AND horizon IN ('30m', '60m', '240m')
+                      AND pod_name IN ({placeholders})
+                      AND status IN ('OK', 'STALE', 'DEGRADED')
+                    """,
+                    (min_tick, *POD_PREDICTIVE_NAMES),
+                ).fetchall()
+                for t_ep, h_str, p_name, p_bps, p_tom, st, reg in sig_rows:
+                    signal_index[(int(t_ep), str(h_str), str(p_name))] = (
+                        float(p_bps),
+                        float(p_tom),
+                        str(st),
+                        str(reg),
+                    )
+            except sqlite3.Error:
+                pass
+            finally:
+                b_conn.close()
+
+    ts_cache: dict[int, dict[str, str]] = {}
+
+    def _ts(ep: int) -> dict[str, str]:
+        cached = ts_cache.get(ep)
+        if cached is None:
+            cached = _format_tehran_ts(ep)
+            ts_cache[ep] = cached
+        return cached
+
+    horizon_series: dict[str, dict[str, list[dict[str, Any]]]] = {
+        h: {} for h in POD_TIMELINE_HORIZONS
+    }
+    horizon_stats: dict[str, dict[str, dict[str, Any]]] = {
+        h: {} for h in POD_TIMELINE_HORIZONS
+    }
+    horizon_board: dict[str, dict[str, Any]] = {
+        h: {
+            "total_ticks": 0,
+            "matured_count": 0,
+            "pending_count": 0,
+            "briers": [],
+            "hits": [],
+            "meta_errs": [],
+            "zero_errs": [],
+            "latest_conflict_state": "",
+            "latest_conflict_fa": "",
+            "latest_tick_jalali": "",
+            "latest_tick_epoch": 0,
+        }
+        for h in POD_TIMELINE_HORIZONS
+    }
+
+    for row in scenario_rows:
+        (
+            t_ep_raw,
+            h_raw,
+            tgt_ep_raw,
+            ov_raw,
+            origin_raw,
+            anchor_raw,
+            bubble_only_raw,
+            dollar_imp_raw,
+            main_tgt_raw,
+            p10_raw,
+            p90_raw,
+            conflict_raw,
+            consensus_raw,
+            prob_m_raw,
+            prob_a_raw,
+            prob_r_raw,
+            matured_utc,
+            actual_raw,
+            brier_raw,
+            main_hit_raw,
+            anchor_err_raw,
+            zero_err_raw,
+        ) = row
+
+        h_str = str(h_raw)
+        if h_str not in horizon_series:
+            continue
+        origin_f = float(origin_raw or 0.0)
+        if origin_f <= 0.0 or not math.isfinite(origin_f):
+            continue
+        tick_ep = int(t_ep_raw)
+        target_ep = int(tgt_ep_raw)
+        orig_ts = _ts(tick_ep)
+        tgt_ts = _ts(target_ep)
+        origin_i = int(round(origin_f))
+
+        meta_f = float(anchor_raw or origin_f)
+        if meta_f <= 0.0 or not math.isfinite(meta_f):
+            meta_f = origin_f
+        meta_i = int(round(meta_f))
+        conflict_s = str(conflict_raw or "NEUTRAL_RANGE")
+        conflict_fa = POD_CONFLICT_LABELS_FA.get(conflict_s, conflict_s)
+
+        is_matured = matured_utc is not None and actual_raw is not None and float(actual_raw) > 0.0
+        status = "matured" if is_matured else "pending"
+        actual_i = int(round(float(actual_raw))) if is_matured else None
+        zero_err = (
+            abs(float(zero_err_raw))
+            if is_matured and zero_err_raw is not None and math.isfinite(float(zero_err_raw))
+            else (abs(float(actual_i - origin_i)) if is_matured and actual_i is not None else None)
+        )
+
+        hb = horizon_board[h_str]
+        hb["total_ticks"] += 1
+        if tick_ep >= hb["latest_tick_epoch"]:
+            hb["latest_tick_epoch"] = tick_ep
+            hb["latest_tick_jalali"] = orig_ts["jalali_dt"]
+            hb["latest_conflict_state"] = conflict_s
+            hb["latest_conflict_fa"] = conflict_fa
+        if is_matured:
+            hb["matured_count"] += 1
+            if brier_raw is not None and math.isfinite(float(brier_raw)):
+                hb["briers"].append(float(brier_raw))
+            if main_hit_raw is not None:
+                hb["hits"].append(int(main_hit_raw))
+            m_err = (
+                abs(float(anchor_err_raw))
+                if anchor_err_raw is not None and math.isfinite(float(anchor_err_raw))
+                else (abs(float(actual_i - meta_i)) if actual_i is not None else None)
+            )
+            if m_err is not None:
+                hb["meta_errs"].append(m_err)
+            if zero_err is not None:
+                hb["zero_errs"].append(zero_err)
+        else:
+            hb["pending_count"] += 1
+
+        def _append_pt(
+            series_id: str,
+            pred_price_i: int,
+            pred_bps_val: float,
+            extra: Mapping[str, Any] | None = None,
+        ) -> None:
+            chg = pred_price_i - origin_i
+            diff_meta = pred_price_i - meta_i
+            p_err = (actual_i - pred_price_i) if is_matured and actual_i is not None else None
+            d_hit: int | None = None
+            if is_matured and actual_i is not None:
+                act_chg = actual_i - origin_i
+                if act_chg != 0 and chg != 0:
+                    d_hit = 1 if ((chg > 0 and act_chg > 0) or (chg < 0 and act_chg < 0)) else 0
+            pt: dict[str, Any] = {
+                "origin_epoch": tick_ep,
+                "target_epoch": target_ep,
+                "crosses_overnight": bool(ov_raw),
+                "status": status,
+                "origin_time": orig_ts["time"],
+                "origin_jalali": orig_ts["jalali_dt"],
+                "target_time": tgt_ts["time"],
+                "target_date_jalali": tgt_ts["date_jalali"],
+                "target_jalali": tgt_ts["jalali_dt"],
+                "origin_abshodeh_toman": origin_i,
+                "pred_abshodeh_toman": pred_price_i,
+                "pred_change_toman": chg,
+                "diff_vs_meta_toman": diff_meta,
+                "pred_bps": round(float(pred_bps_val), 2),
+                "actual_abshodeh_toman": actual_i,
+                "price_error_toman": p_err,
+                "dir_hit": d_hit,
+            }
+            if extra:
+                pt.update(extra)
+            horizon_series[h_str].setdefault(series_id, []).append(pt)
+            st_acc = horizon_stats[h_str].setdefault(
+                series_id,
+                {"matured": 0, "pending": 0, "errs": [], "zero_errs": [], "hits": []},
+            )
+            if is_matured:
+                st_acc["matured"] += 1
+                if p_err is not None:
+                    st_acc["errs"].append(abs(float(p_err)))
+                if zero_err is not None:
+                    st_acc["zero_errs"].append(float(zero_err))
+                if d_hit is not None:
+                    st_acc["hits"].append(d_hit)
+            else:
+                st_acc["pending"] += 1
+
+        meta_extra = {
+            "p10_toman": int(round(float(p10_raw))) if p10_raw and float(p10_raw) > 0 else None,
+            "p90_toman": int(round(float(p90_raw))) if p90_raw and float(p90_raw) > 0 else None,
+            "conflict_state": conflict_s,
+            "conflict_fa": conflict_fa,
+            "consensus_direction": str(consensus_raw or "RANGE"),
+            "prob_main": round(float(prob_m_raw), 3) if prob_m_raw is not None else None,
+            "prob_alt": round(float(prob_a_raw), 3) if prob_a_raw is not None else None,
+            "prob_risk": round(float(prob_r_raw), 3) if prob_r_raw is not None else None,
+            "scenario_brier": round(float(brier_raw), 4) if is_matured and brier_raw is not None else None,
+            "main_hit": int(main_hit_raw) if is_matured and main_hit_raw is not None else None,
+        }
+        _append_pt("pod_v2_meta", meta_i, _pod_bps_from_price(origin_f, meta_f), meta_extra)
+
+        for sid, raw_val in (
+            ("pod_main_scenario", main_tgt_raw),
+            ("pod_bubble_path", bubble_only_raw),
+            ("pod_dollar_path", dollar_imp_raw),
+        ):
+            val_f = float(raw_val or 0.0)
+            if val_f > 0.0 and math.isfinite(val_f):
+                _append_pt(sid, int(round(val_f)), _pod_bps_from_price(origin_f, val_f))
+
+        for pod_name in POD_PREDICTIVE_NAMES:
+            sig = signal_index.get((tick_ep, h_str, pod_name))
+            if sig is None:
+                continue
+            p_bps, p_tom, sig_status, sig_regime = sig
+            if not math.isfinite(p_bps):
+                continue
+            if (
+                pod_name == "price_anchor_pod"
+                and math.isfinite(p_tom)
+                and 0.9 * origin_f <= p_tom <= 1.1 * origin_f
+            ):
+                pod_price_i = int(round(p_tom))
+            else:
+                pod_price_i = _pod_toman_from_bps(origin_f, p_bps)
+            _append_pt(
+                pod_name,
+                pod_price_i,
+                p_bps,
+                {"pod_status": sig_status, "pod_regime": sig_regime},
+            )
+
+    horizons_out: dict[str, Any] = {}
+    any_data = False
+    for h_str in POD_TIMELINE_HORIZONS:
+        raw_series = horizon_series[h_str]
+        if not raw_series:
+            continue
+        any_data = True
+        ordered_ser: dict[str, list[dict[str, Any]]] = {}
+        ordered_sum: dict[str, dict[str, Any]] = {}
+        for sid in POD_SERIES_ORDER:
+            pts = raw_series.get(sid)
+            if not pts:
+                continue
+            ordered_ser[sid] = pts
+            acc = horizon_stats[h_str][sid]
+            errs = acc["errs"]
+            z_errs = acc["zero_errs"]
+            hits = acc["hits"]
+            n_sk = min(len(errs), len(z_errs))
+            sum_z = sum(z_errs[:n_sk]) if n_sk else 0.0
+            latest = max(pts, key=lambda p: (int(p["origin_epoch"]), int(p["target_epoch"])))
+            ordered_sum[sid] = {
+                "total_points": len(pts),
+                "matured_count": int(acc["matured"]),
+                "pending_count": int(acc["pending"]),
+                "price_mae_toman": int(round(sum(errs) / len(errs))) if errs else None,
+                "skill_pct": (
+                    round(100.0 * (1.0 - sum(errs[:n_sk]) / sum_z), 2)
+                    if n_sk and sum_z > 0.0
+                    else None
+                ),
+                "dir_acc": round(sum(hits) / len(hits), 3) if hits else None,
+                "latest_pred_abshodeh_toman": latest["pred_abshodeh_toman"],
+                "latest_pred_change_toman": latest["pred_change_toman"],
+                "latest_diff_vs_meta_toman": latest["diff_vs_meta_toman"],
+                "latest_pred_bps": latest["pred_bps"],
+                "latest_target_time": latest["target_time"],
+                "latest_target_epoch": latest["target_epoch"],
+            }
+        hb = horizon_board[h_str]
+        n_m = len(hb["meta_errs"])
+        n_z = min(n_m, len(hb["zero_errs"]))
+        m_sum_z = sum(hb["zero_errs"][:n_z]) if n_z else 0.0
+        meta_mae = int(round(sum(hb["meta_errs"]) / n_m)) if n_m else None
+        zero_mae = int(round(m_sum_z / n_z)) if n_z else None
+        horizons_out[h_str] = {
+            "series": ordered_ser,
+            "summary": ordered_sum,
+            "scoreboard": {
+                "total_ticks": int(hb["total_ticks"]),
+                "matured_count": int(hb["matured_count"]),
+                "pending_count": int(hb["pending_count"]),
+                "meta_mae_toman": meta_mae,
+                "zero_mae_toman": zero_mae,
+                "meta_skill_pct": (
+                    round(100.0 * (1.0 - sum(hb["meta_errs"][:n_z]) / m_sum_z), 2)
+                    if n_z and m_sum_z > 0.0
+                    else None
+                ),
+                "mean_brier": (
+                    round(sum(hb["briers"]) / len(hb["briers"]), 4)
+                    if hb["briers"]
+                    else None
+                ),
+                "main_hit_rate": (
+                    round(sum(hb["hits"]) / len(hb["hits"]), 3) if hb["hits"] else None
+                ),
+                "latest_conflict_state": hb["latest_conflict_state"],
+                "latest_conflict_fa": hb["latest_conflict_fa"],
+                "latest_tick_jalali": hb["latest_tick_jalali"],
+            },
+        }
+
+    if not any_data:
+        return empty
+    return {
+        "available": True,
+        "window_hours": window_hours,
+        "allowed_horizons": list(POD_TIMELINE_HORIZONS),
+        "series_order": list(POD_SERIES_ORDER),
+        "horizons": horizons_out,
     }
 

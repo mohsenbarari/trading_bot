@@ -2394,6 +2394,160 @@ class ComplementaryTAServerTests(_ChartsDashboardCase):
         self.assertIn("data-bs-focus-joint", script)
         self.assertIn("bs-comp-joint-cards", script)
 
+    def test_bubble_panel_includes_separate_pod_chart(self) -> None:
+        page = self.live_server.render_page(
+            self.state,
+            page="bubble_shadow",
+            charts_path="/estimate/charts",
+            charts_data_path="/estimate/charts/data.json",
+            bubble_shadow_path="/estimate/bubble-shadow",
+            bubble_shadow_data_path="/estimate/bubble-shadow/data.json",
+        ).decode("utf-8")
+        self.assertIn('id="bs-pod-chart-panel"', page)
+        self.assertIn('id="bs-pod-timeline-canvas"', page)
+        self.assertIn('id="bs-pod-horizon-btns"', page)
+        self.assertIn('id="bs-pod-mode-btns"', page)
+        self.assertIn('data-bs-pod-mode="spread_vs_meta"', page)
+        self.assertIn('id="bs-pod-model-pills"', page)
+        self.assertIn('id="bs-pod-hud"', page)
+        self.assertLess(
+            page.index('id="bs-timeline-canvas"'),
+            page.index('id="bs-pod-chart-panel"'),
+        )
+        script = self.live_server.BUBBLE_SHADOW_JS
+        self.assertIn("function drawPodChart(", script)
+        self.assertIn("function renderPodHud(", script)
+        self.assertIn("spread_vs_meta", script)
+
+    def test_pod_timeline_block_reads_signals_and_computes_toman_and_diff(self) -> None:
+        from core.market_intelligence.bubble_shadow_dashboard_reader import (
+            load_pod_timeline_block,
+        )
+
+        now_ep = 1796825000
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "shadow_ledger.sqlite3"
+            bus_path = root / "signal_bus.sqlite3"
+            sc_path = root / "scenario_ledger.sqlite3"
+            _create_shadow_db(db_path, now_epoch=now_ep)
+
+            empty = load_pod_timeline_block(
+                root / "missing_bus.sqlite3",
+                root / "missing_sc.sqlite3",
+                hours=48,
+                now_epoch=now_ep,
+            )
+            self.assertFalse(empty["available"])
+            self.assertEqual(empty["horizons"], {})
+
+            b_conn = sqlite3.connect(bus_path)
+            s_conn = sqlite3.connect(sc_path)
+            try:
+                b_conn.execute(
+                    """
+                    CREATE TABLE pod_signals (
+                        schema_version TEXT NOT NULL, tick_epoch INTEGER NOT NULL,
+                        pod_name TEXT NOT NULL, horizon TEXT NOT NULL, status TEXT NOT NULL,
+                        direction TEXT NOT NULL, strength REAL NOT NULL, confidence REAL NOT NULL,
+                        pred_bps REAL NOT NULL, pred_toman REAL NOT NULL, p10_bps REAL NOT NULL,
+                        p50_bps REAL NOT NULL, p90_bps REAL NOT NULL, regime TEXT NOT NULL,
+                        source_bar_epoch INTEGER NOT NULL, freshness_sec INTEGER NOT NULL,
+                        latency_ms REAL NOT NULL, evidence_json TEXT NOT NULL,
+                        PRIMARY KEY (tick_epoch, pod_name, horizon)
+                    )
+                    """
+                )
+                s_conn.execute(
+                    """
+                    CREATE TABLE scenario_forecasts (
+                        tick_epoch INTEGER NOT NULL, horizon TEXT NOT NULL, minutes INTEGER NOT NULL,
+                        target_epoch INTEGER NOT NULL, crosses_overnight INTEGER NOT NULL,
+                        origin_abshodeh_toman REAL NOT NULL, origin_parity_toman REAL NOT NULL,
+                        origin_herat_toman REAL NOT NULL, origin_xauusd REAL NOT NULL,
+                        start_bubble_bps REAL NOT NULL, anchor_price_toman REAL NOT NULL,
+                        bubble_only_price_toman REAL NOT NULL, dollar_implied_price_toman REAL NOT NULL,
+                        divergence_gap_toman REAL NOT NULL, conflict_state TEXT NOT NULL,
+                        conflict_score REAL NOT NULL, consensus_direction TEXT NOT NULL,
+                        main_scenario_id TEXT NOT NULL, main_target_toman REAL NOT NULL,
+                        main_p10_toman REAL NOT NULL, main_p90_toman REAL NOT NULL,
+                        prob_main REAL NOT NULL, prob_alt REAL NOT NULL, prob_risk REAL NOT NULL,
+                        alt_target_toman REAL NOT NULL, risk_target_toman REAL NOT NULL,
+                        ai_mode TEXT NOT NULL, ai_verified INTEGER NOT NULL,
+                        scenarios_json TEXT NOT NULL, ai_narrative_json TEXT NOT NULL,
+                        matured_at_utc TEXT, matched_bar_epoch INTEGER,
+                        actual_abshodeh_toman REAL, actual_herat_toman REAL,
+                        actual_xauusd REAL, actual_ret_bps REAL, winning_scenario_id TEXT,
+                        main_hit INTEGER, top2_hit INTEGER, in_main_band INTEGER,
+                        scenario_brier REAL, anchor_abs_err_toman REAL, zero_abs_err_toman REAL,
+                        PRIMARY KEY (tick_epoch, horizon)
+                    )
+                    """
+                )
+                origin = 100_000_000.0
+                tick1 = now_ep - 4200
+                tick2 = now_ep - 600
+                s_conn.execute(
+                    "INSERT INTO scenario_forecasts VALUES (" + ",".join(["?"] * 43) + ")",
+                    (
+                        tick1, "60m", 60, tick1 + 3600, 0, origin, origin, origin * 0.99, 2650.0,
+                        0.0, 100_100_000.0, 100_150_000.0, 99_950_000.0, 200_000.0,
+                        "DIVERGENCE_BUBBLE_UP_DOLLAR_DOWN", 0.5, "UP", "SCENARIO_A_MAIN",
+                        100_120_000.0, 99_700_000.0, 100_500_000.0, 0.50, 0.30, 0.20,
+                        99_950_000.0, 100_150_000.0, "GPU_AI_VERIFIED", 1, "[]", "{}",
+                        "2026-12-09T13:00:00Z", tick1 + 3600, 100_180_000.0, origin * 0.99,
+                        2651.0, 17.98, "SCENARIO_A_MAIN", 1, 1, 1, 0.25, 80_000.0, 180_000.0,
+                    ),
+                )
+                s_conn.execute(
+                    "INSERT INTO scenario_forecasts VALUES (" + ",".join(["?"] * 43) + ")",
+                    (
+                        tick2, "60m", 60, tick2 + 3600, 0, origin, origin, origin * 0.99, 2650.0,
+                        0.0, 100_050_000.0, 99_980_000.0, 100_080_000.0, -100_000.0,
+                        "NEUTRAL_RANGE", 0.1, "RANGE", "SCENARIO_A_MAIN",
+                        100_025_000.0, 99_650_000.0, 100_450_000.0, 0.85, 0.10, 0.05,
+                        100_200_000.0, 99_800_000.0, "GPU_AI_VERIFIED", 1, "[]", "{}",
+                        None, None, None, None, None, None, None, None, None, None, None, None, None,
+                    ),
+                )
+                # Heterogeneous pred_toman units (delta vs Herat vs 0.0 vs Abshodeh)
+                pod_rows = [
+                    ("pod_bus_v2", tick1, "offer_microstructure_pod", "60m", "OK", "UP", 0.5, 0.7, 20.0, 200_000.0, 0.0, 20.0, 40.0, "CALM_RANGE", tick1, 0, 1.0, "{}"),
+                    ("pod_bus_v2", tick1, "herat_pod", "60m", "OK", "DOWN", 0.3, 0.6, -10.0, -100_000.0, -20.0, -10.0, 0.0, "CALM_RANGE", tick1, 0, 1.0, "{}"),
+                    ("pod_bus_v2", tick2, "regime_time_pod", "60m", "OK", "UP", 0.2, 0.5, 15.0, 0.0, 0.0, 15.0, 30.0, "CALM_RANGE", tick2, 0, 1.0, "{}"),
+                    ("pod_bus_v2", tick2, "price_anchor_pod", "60m", "OK", "UP", 0.3, 0.6, 5.0, 100_050_000.0, -10.0, 5.0, 20.0, "CALM_RANGE", tick2, 0, 1.0, "{}"),
+                ]
+                b_conn.executemany(
+                    "INSERT INTO pod_signals VALUES (" + ",".join(["?"] * 18) + ")",
+                    pod_rows,
+                )
+                b_conn.commit()
+                s_conn.commit()
+            finally:
+                b_conn.close()
+                s_conn.close()
+
+            doc = build_bubble_shadow_timeline_document(
+                {"horizon": ["60m"], "hours": ["48"]},
+                ledger_path=db_path,
+                now_epoch=now_ep,
+                pod_signal_bus_path=bus_path,
+                pod_scenario_ledger_path=sc_path,
+            )
+            pm = doc["pod_models"]
+            self.assertTrue(pm["available"])
+            h60 = pm["horizons"]["60m"]
+            self.assertEqual(h60["scoreboard"]["total_ticks"], 2)
+            self.assertEqual(h60["scoreboard"]["matured_count"], 1)
+            self.assertEqual(h60["scoreboard"]["meta_mae_toman"], 80_000)
+            offer_pt = h60["series"]["offer_microstructure_pod"][0]
+            # +20 bps on 100M origin = ~100,200,200 T, never raw 200,000 delta Toman!
+            self.assertGreater(offer_pt["pred_abshodeh_toman"], 100_190_000)
+            self.assertEqual(offer_pt["diff_vs_meta_toman"], offer_pt["pred_abshodeh_toman"] - 100_100_000)
+            rt_pt = h60["series"]["regime_time_pod"][0]
+            self.assertGreater(rt_pt["pred_abshodeh_toman"], 100_140_000)
+            self.assertEqual(rt_pt["diff_vs_meta_toman"], rt_pt["pred_abshodeh_toman"] - 100_050_000)
+
     def test_charts_ta_sr_route_and_toggle(self) -> None:
         page = self.live_server.render_page(
             self.state,

@@ -5186,6 +5186,60 @@ def render_bubble_shadow_panel(
         '    </div>'
         '    <div class="bs-upcoming-strip" id="bs-upcoming-strip" hidden></div>'
         '  </div>'
+        '  <section class="bs-chart-panel bs-pod-chart-panel surface-panel" id="bs-pod-chart-panel">'
+        '    <div class="bs-pod-panel-top">'
+        '      <div>'
+        '        <span class="section-kicker">معماری مایکروسرویسی پادها (V2) · نمودار مقایسه مجزا</span>'
+        '        <h3>نمودار مقایسه مدل‌های پاد و متا-روتر V2 در کنار قیمت واقعی</h3>'
+        '      </div>'
+        '      <div class="bs-pod-summary-badges" id="bs-pod-summary-badges">'
+        '        <span class="bs-badge">در حال بارگذاری داده پادها...</span>'
+        '      </div>'
+        '    </div>'
+        '    <div class="bs-chart-head">'
+        '      <div class="bs-chart-mode-row">'
+        '        <span class="bs-tool-label">افق پاد:</span>'
+        '        <div class="bs-btn-row" id="bs-pod-horizon-btns">'
+        '          <button type="button" class="bs-btn" data-bs-pod-horizon="30m">۳۰ دقیقه</button>'
+        '          <button type="button" class="bs-btn is-active" data-bs-pod-horizon="60m">۶۰ دقیقه</button>'
+        '          <button type="button" class="bs-btn" data-bs-pod-horizon="240m">۴ ساعت</button>'
+        '        </div>'
+        '        <span class="bs-tool-label" style="margin-inline-start:6px;">نمای نمودار پادها:</span>'
+        '        <div class="bs-btn-row" id="bs-pod-mode-btns">'
+        '          <button type="button" class="bs-btn is-active" data-bs-pod-mode="price">قیمت آبشده (پادها + متا V2 + واقعی)</button>'
+        '          <button type="button" class="bs-btn" data-bs-pod-mode="delta">تغییر مورد انتظار (تومان)</button>'
+        '          <button type="button" class="bs-btn" data-bs-pod-mode="spread_vs_meta">اختلاف هر پاد با متا V2 (تشخیص واگرایی)</button>'
+        '        </div>'
+        '      </div>'
+        '      <div class="bs-legend" id="bs-pod-chart-legend">'
+        '        <span><i class="bs-dot bs-dot-act"></i>قیمت واقعی آبشده همان زمان</span>'
+        '      </div>'
+        '      <span class="bs-chart-note" id="bs-pod-chart-note">برای تشخیص اختلاف دقیق بین پادها از نمای «اختلاف هر پاد با متا V2» استفاده کنید.</span>'
+        '    </div>'
+        '    <div class="bs-series-controls" id="bs-pod-series-controls">'
+        '      <div class="bs-series-toolbar">'
+        '        <span class="bs-tool-label">پادهای روی نمودار (کلیک = محو / روشن):</span>'
+        '        <div class="bs-series-toolbar-actions">'
+        '          <div class="bs-btn-row" id="bs-pod-fade-mode-btns">'
+        '            <button type="button" class="bs-btn is-active" data-bs-pod-fade="hide">محو کامل (۰٪)</button>'
+        '            <button type="button" class="bs-btn" data-bs-pod-fade="ghost">شبح کم‌رنگ (۱۵٪)</button>'
+        '          </div>'
+        '          <div class="bs-btn-row" id="bs-pod-preset-btns">'
+        '            <button type="button" class="bs-btn is-active" data-bs-pod-preset="specialists">متا V2 + ۷ پاد تخصصی</button>'
+        '            <button type="button" class="bs-btn" data-bs-pod-preset="paths">مسیر حباب و دلار</button>'
+        '            <button type="button" class="bs-btn" data-bs-pod-preset="all">نمایش همه</button>'
+        '            <button type="button" class="bs-btn" data-bs-pod-preset="only_meta">فقط متا V2</button>'
+        '          </div>'
+        '        </div>'
+        '      </div>'
+        '      <div class="bs-model-pills" id="bs-pod-model-pills" role="group" aria-label="محو یا نمایش هر پاد روی نمودار"></div>'
+        '    </div>'
+        '    <div class="bs-hud bs-hud-bar" id="bs-pod-hud"></div>'
+        '    <div class="bs-canvas-wrap" id="bs-pod-canvas-wrap">'
+        '      <canvas id="bs-pod-timeline-canvas" aria-label="نمودار تایم‌لاین مقایسه مدل‌های پاد"></canvas>'
+        '      <div class="bs-empty" id="bs-pod-empty" hidden>هنوز داده‌ای از سرویس پادها ثبت نشده است.</div>'
+        '    </div>'
+        '  </section>'
         '  <div class="bs-grid-two">'
         '    <div class="bs-table-panel surface-panel">'
         '      <div class="bs-table-head">'
@@ -8493,7 +8547,21 @@ BUBBLE_SHADOW_CSS = """
   border: 1px solid rgba(255, 255, 255, 0.06);
   overflow: hidden;
 }
-#bs-timeline-canvas { width: 100%; height: 100%; display: block; cursor: crosshair; }
+#bs-timeline-canvas, #bs-pod-timeline-canvas { width: 100%; height: 100%; display: block; cursor: crosshair; }
+.bs-pod-chart-panel {
+  border-color: rgba(56, 189, 248, 0.34);
+  background: linear-gradient(180deg, rgba(14, 116, 144, 0.08), rgba(15, 23, 42, 0.92));
+}
+.bs-pod-panel-top {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+.bs-pod-panel-top h3 { margin: 2px 0 0; font-size: 16px; font-weight: 800; color: #f8fafc; }
+.bs-pod-summary-badges { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .bs-hud {
   position: static;
   width: 100%;
@@ -8821,6 +8889,61 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     fadeMode: "hide",
     booted: false,
     timerId: null
+  };
+  var POD_SERIES_ORDER = [
+    "pod_v2_meta",
+    "pod_main_scenario",
+    "pod_bubble_path",
+    "pod_dollar_path",
+    "price_anchor_pod",
+    "bubble_pod",
+    "offer_microstructure_pod",
+    "regime_time_pod",
+    "cross_asset_leadlag_pod",
+    "herat_pod",
+    "structure_global_pod"
+  ];
+  var POD_SERIES_META = {
+    pod_v2_meta: { color: "#10b981", dash: [], width: 2.9, label: "متا-روتر نهایی V2" },
+    pod_main_scenario: { color: "#34d399", dash: [5, 3], width: 2.1, label: "هدف سناریوی اصلی" },
+    pod_bubble_path: { color: "#f59e0b", dash: [6, 3], width: 2.2, label: "مسیر حباب داخلی" },
+    pod_dollar_path: { color: "#38bdf8", dash: [4, 3], width: 2.2, label: "مسیر دلار/اونس" },
+    price_anchor_pod: { color: "#fbbf24", dash: [2, 3], width: 2.0, label: "پاد لنگر قیمت" },
+    bubble_pod: { color: "#f43f5e", dash: [], width: 1.9, label: "پاد حباب" },
+    offer_microstructure_pod: { color: "#a855f7", dash: [], width: 2.1, label: "پاد ریزساختار آفر" },
+    regime_time_pod: { color: "#ec4899", dash: [3, 3], width: 1.8, label: "پاد رژیم و زمان" },
+    cross_asset_leadlag_pod: { color: "#60a5fa", dash: [], width: 2.1, label: "پاد هم‌بستگی دارایی‌ها" },
+    herat_pod: { color: "#84cc16", dash: [5, 3], width: 1.9, label: "پاد هرات + تکنیکال" },
+    structure_global_pod: { color: "#94a3b8", dash: [2, 4], width: 1.8, label: "پاد ساختار و اونس" }
+  };
+  var POD_SPECIALIST_IDS = {
+    pod_v2_meta: true,
+    price_anchor_pod: true,
+    bubble_pod: true,
+    offer_microstructure_pod: true,
+    regime_time_pod: true,
+    cross_asset_leadlag_pod: true,
+    herat_pod: true,
+    structure_global_pod: true
+  };
+  var POD_PATH_IDS = {
+    pod_v2_meta: true,
+    pod_main_scenario: true,
+    pod_bubble_path: true,
+    pod_dollar_path: true
+  };
+  var podState = {
+    horizon: "60m",
+    mode: "price",
+    fadeMode: "hide",
+    faded: {
+      pod_main_scenario: true,
+      pod_bubble_path: true,
+      pod_dollar_path: true
+    },
+    coords: [],
+    seriesList: [],
+    hoverIdx: -1
   };
 
   function toFa(val) {
@@ -9659,6 +9782,576 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     renderHud(state.hoverIdx);
   }
 
+  function podSeriesMetaFor(code) {
+    if (POD_SERIES_META[code]) return POD_SERIES_META[code];
+    return { color: "#e2e8f0", dash: [3, 3], width: 1.7, label: code };
+  }
+
+  function isPodFaded(code) {
+    return Boolean(podState.faded && podState.faded[code]);
+  }
+
+  function getPodHorizonBlock() {
+    var pm = state.doc && state.doc.pod_models;
+    if (!pm || !pm.available || !pm.horizons) return null;
+    if (pm.horizons[podState.horizon]) return pm.horizons[podState.horizon];
+    var keys = Object.keys(pm.horizons);
+    if (keys.length) {
+      podState.horizon = keys[0];
+      return pm.horizons[keys[0]];
+    }
+    return null;
+  }
+
+  function getAvailablePodSeries(hBlock) {
+    if (!hBlock || !hBlock.series) return [];
+    var serMap = hBlock.series;
+    var sumMap = hBlock.summary || {};
+    var out = [];
+    var seen = {};
+    for (var i = 0; i < POD_SERIES_ORDER.length; i++) {
+      var sid = POD_SERIES_ORDER[i];
+      if (Array.isArray(serMap[sid]) && serMap[sid].length) {
+        seen[sid] = true;
+        out.push({ id: sid, meta: podSeriesMetaFor(sid), pts: serMap[sid], summary: sumMap[sid] || null });
+      }
+    }
+    var extras = Object.keys(serMap);
+    for (var j = 0; j < extras.length; j++) {
+      var ek = extras[j];
+      if (!seen[ek] && Array.isArray(serMap[ek]) && serMap[ek].length) {
+        out.push({ id: ek, meta: podSeriesMetaFor(ek), pts: serMap[ek], summary: sumMap[ek] || null });
+      }
+    }
+    return out;
+  }
+
+  function getPodSeriesVal(serId, pt, mode) {
+    if (!pt) return null;
+    var raw = null;
+    if (mode === "price") raw = pt.pred_abshodeh_toman;
+    else if (mode === "delta") raw = pt.pred_change_toman;
+    else raw = pt.diff_vs_meta_toman;
+    if (raw === null || raw === undefined) return null;
+    var num = Number(raw);
+    return isFinite(num) ? num : null;
+  }
+
+  function buildPodTimeline(seriesList) {
+    if (!seriesList || !seriesList.length) return [];
+    var byKey = {};
+    var keys = [];
+    for (var s = 0; s < seriesList.length; s++) {
+      var ser = seriesList[s];
+      for (var i = 0; i < ser.pts.length; i++) {
+        var pt = ser.pts[i];
+        var tEp = Number(pt.target_epoch);
+        var oEp = Number(pt.origin_epoch);
+        if (!isFinite(tEp)) continue;
+        var slotKey = String(tEp) + "|" + String(oEp);
+        var slot = byKey[slotKey];
+        if (!slot) {
+          slot = {
+            target_epoch: tEp,
+            origin_epoch: oEp,
+            target_time: pt.target_time || "",
+            target_date_jalali: pt.target_date_jalali || "",
+            target_jalali: pt.target_jalali || "",
+            origin_jalali: pt.origin_jalali || "",
+            crosses_overnight: Boolean(pt.crosses_overnight),
+            status: pt.status || "pending",
+            origin_abshodeh_toman: Number(pt.origin_abshodeh_toman),
+            actual_abshodeh_toman: null,
+            meta_abshodeh_toman: null,
+            actual_delta_toman: null,
+            actual_vs_meta_toman: null,
+            byPod: {},
+            metaPt: null
+          };
+          byKey[slotKey] = slot;
+          keys.push(slotKey);
+        }
+        slot.byPod[ser.id] = pt;
+        if (ser.id === "pod_v2_meta") {
+          slot.metaPt = pt;
+          if (isFinite(Number(pt.pred_abshodeh_toman))) slot.meta_abshodeh_toman = Number(pt.pred_abshodeh_toman);
+        }
+        if (pt.status === "matured") slot.status = "matured";
+        if (pt.actual_abshodeh_toman !== null && pt.actual_abshodeh_toman !== undefined && isFinite(Number(pt.actual_abshodeh_toman))) {
+          slot.actual_abshodeh_toman = Number(pt.actual_abshodeh_toman);
+        }
+      }
+    }
+    var slots = keys.map(function (k) { return byKey[k]; });
+    slots.sort(function (a, b) {
+      return (a.target_epoch !== b.target_epoch) ? (a.target_epoch - b.target_epoch) : (a.origin_epoch - b.origin_epoch);
+    });
+    for (var u = 0; u < slots.length; u++) {
+      var sl = slots[u];
+      if (sl.actual_abshodeh_toman !== null) {
+        if (isFinite(sl.origin_abshodeh_toman)) sl.actual_delta_toman = sl.actual_abshodeh_toman - sl.origin_abshodeh_toman;
+        if (sl.meta_abshodeh_toman !== null && isFinite(sl.meta_abshodeh_toman)) sl.actual_vs_meta_toman = sl.actual_abshodeh_toman - sl.meta_abshodeh_toman;
+      }
+    }
+    return slots;
+  }
+
+  function renderPodSummaryBadges(hBlock) {
+    var host = document.getElementById("bs-pod-summary-badges");
+    if (!host) return;
+    if (!hBlock || !hBlock.scoreboard) {
+      host.innerHTML = "<span class='bs-badge'>داده پادها هنوز ثبت نشده است</span>";
+      return;
+    }
+    var sb = hBlock.scoreboard;
+    var badges = [];
+    if (sb.latest_conflict_fa) badges.push("<span class='bs-badge bs-badge-iso'>وضعیت تعارض: " + esc(sb.latest_conflict_fa) + "</span>");
+    badges.push("<span class='bs-badge'>تیک‌های ثبت‌شده (" + esc(podState.horizon) + "): " + toFa(sb.total_ticks || 0) + " (" + toFa(sb.matured_count || 0) + " تسویه)</span>");
+    if (sb.meta_mae_toman !== null && sb.meta_mae_toman !== undefined) {
+      var skTxt = (sb.meta_skill_pct !== null && sb.meta_skill_pct !== undefined) ? (" · مهارت " + fmtBps(sb.meta_skill_pct, true) + "٪") : "";
+      badges.push("<span class='bs-badge'>MAE متا V2: " + fmtToman(sb.meta_mae_toman, false) + " ت" + skTxt + "</span>");
+    }
+    if (sb.mean_brier !== null && sb.mean_brier !== undefined) {
+      badges.push("<span class='bs-badge'>بریر سناریو: " + toFa(Number(sb.mean_brier).toFixed(3)) + "</span>");
+    }
+    if (sb.latest_tick_jalali) badges.push("<span class='bs-badge'>آخرین تیک پادها: " + toFa(sb.latest_tick_jalali) + "</span>");
+    host.innerHTML = badges.join("");
+  }
+
+  function renderPodLegend(seriesList) {
+    var host = document.getElementById("bs-pod-chart-legend");
+    if (!host) return;
+    var list = seriesList || [];
+    var visCnt = 0;
+    for (var i = 0; i < list.length; i++) {
+      if (!isPodFaded(list[i].id)) visCnt += 1;
+    }
+    if (podState.mode === "price") {
+      host.innerHTML = ""
+        + "<span><i class='bs-dot bs-dot-act'></i>قیمت واقعی آبشده همان زمان</span>"
+        + "<span><i class='bs-dot bs-dot-band'></i>باند P10..P90 متا V2 (آینده)</span>"
+        + "<span><i class='bs-dot bs-dot-joint'></i>پادهای فعال: " + toFa(visCnt) + " از " + toFa(list.length) + "</span>";
+    } else if (podState.mode === "delta") {
+      host.innerHTML = ""
+        + "<span><i class='bs-dot bs-dot-actual-bar'></i>تغییر واقعی بازار (ستون)</span>"
+        + "<span><i class='bs-dot bs-dot-joint'></i>پادهای فعال: " + toFa(visCnt) + " از " + toFa(list.length) + "</span>";
+    } else {
+      host.innerHTML = ""
+        + "<span><i class='bs-dot bs-dot-actual-bar'></i>اختلاف قیمت واقعی با متا V2 (ستون)</span>"
+        + "<span><i class='bs-dot bs-dot-joint'></i>خط صفر = متا-روتر V2 · پادهای فعال: " + toFa(visCnt) + " از " + toFa(list.length) + "</span>";
+    }
+  }
+
+  function renderPodPills(seriesList) {
+    var host = document.getElementById("bs-pod-model-pills");
+    if (!host) return;
+    var list = seriesList || [];
+    var actualTitle = podState.mode === "spread_vs_meta"
+      ? "انحراف واقعی از متا (مبنا)"
+      : (podState.mode === "delta" ? "تغییر واقعی بازار (مبنا)" : "قیمت واقعی آبشده (مبنا)");
+    var parts = [
+      "<span class='bs-model-pill-actual'><i class='bs-pill-dot' style='background:#22d3ee'></i>" + esc(actualTitle) + "</span>"
+    ];
+    for (var i = 0; i < list.length; i++) {
+      var ser = list[i];
+      var faded = isPodFaded(ser.id);
+      var isPrimary = ser.id === "pod_v2_meta";
+      var sum = ser.summary;
+      var statTxt = "";
+      if (sum) {
+        if (podState.mode === "spread_vs_meta" && sum.latest_diff_vs_meta_toman !== null && sum.latest_diff_vs_meta_toman !== undefined) {
+          statTxt = fmtToman(sum.latest_diff_vs_meta_toman, true) + " ت";
+        } else if (sum.price_mae_toman !== null && sum.price_mae_toman !== undefined) {
+          statTxt = "MAE " + fmtToman(sum.price_mae_toman, false) + " ت";
+        } else if (sum.latest_pred_bps !== null && sum.latest_pred_bps !== undefined) {
+          statTxt = fmtBps(sum.latest_pred_bps, true) + " bps";
+        }
+      }
+      var cls = "bs-model-pill" + (isPrimary ? " is-primary" : "") + (faded ? " is-faded" : "");
+      parts.push(
+        "<button type='button' class='" + cls + "' data-bs-toggle-pod='" + esc(ser.id) + "' aria-pressed='" + (faded ? "false" : "true") + "' title='کلیک برای محو یا نمایش روی نمودار پادها'>"
+        + "<i class='bs-pill-dot' style='background:" + esc(ser.meta.color) + "'></i>"
+        + "<span>" + esc(ser.meta.label) + "</span>"
+        + (isPrimary ? "<span class='bs-pill-primary-tag'>نهایی</span>" : "")
+        + (statTxt ? ("<span class='bs-pill-stat'>" + esc(statTxt) + "</span>") : "")
+        + "</button>"
+      );
+    }
+    host.innerHTML = parts.join("");
+
+    var fBtns = document.getElementById("bs-pod-fade-mode-btns");
+    if (fBtns) {
+      fBtns.querySelectorAll("[data-bs-pod-fade]").forEach(function (b) {
+        b.classList.toggle("is-active", b.getAttribute("data-bs-pod-fade") === podState.fadeMode);
+      });
+    }
+    var pBtns = document.getElementById("bs-pod-preset-btns");
+    if (pBtns) {
+      var visSet = {};
+      var visCount = 0;
+      for (var k = 0; k < list.length; k++) {
+        if (!isPodFaded(list[k].id)) { visSet[list[k].id] = true; visCount += 1; }
+      }
+      var matchSpec = list.length > 0;
+      var matchPaths = list.length > 0;
+      for (var m = 0; m < list.length; m++) {
+        var pid = list[m].id;
+        if (Boolean(POD_SPECIALIST_IDS[pid]) !== Boolean(visSet[pid])) matchSpec = false;
+        if (Boolean(POD_PATH_IDS[pid]) !== Boolean(visSet[pid])) matchPaths = false;
+      }
+      var activePreset = "";
+      if (list.length && visCount === list.length) activePreset = "all";
+      else if (visCount === 1 && visSet.pod_v2_meta) activePreset = "only_meta";
+      else if (matchSpec) activePreset = "specialists";
+      else if (matchPaths) activePreset = "paths";
+      pBtns.querySelectorAll("[data-bs-pod-preset]").forEach(function (b) {
+        b.classList.toggle("is-active", b.getAttribute("data-bs-pod-preset") === activePreset);
+      });
+    }
+  }
+
+  function syncPodControlButtons() {
+    var hBtns = document.getElementById("bs-pod-horizon-btns");
+    if (hBtns) {
+      hBtns.querySelectorAll("[data-bs-pod-horizon]").forEach(function (b) {
+        b.classList.toggle("is-active", b.getAttribute("data-bs-pod-horizon") === podState.horizon);
+      });
+    }
+    var mBtns = document.getElementById("bs-pod-mode-btns");
+    if (mBtns) {
+      mBtns.querySelectorAll("[data-bs-pod-mode]").forEach(function (b) {
+        b.classList.toggle("is-active", b.getAttribute("data-bs-pod-mode") === podState.mode);
+      });
+    }
+  }
+
+  function renderPodHud(idx) {
+    var hud = document.getElementById("bs-pod-hud");
+    if (!hud) return;
+    if (!podState.coords.length) {
+      hud.innerHTML = "<span class='bs-hud-chip'>با ثبت نقاط سرویس پادها (هر ۱۵ دقیقه)، مقایسه پادهای تخصصی و متا-روتر V2 اینجا نمایش داده می‌شود.</span>";
+      return;
+    }
+    var isHover = idx >= 0 && idx < podState.coords.length;
+    var item = podState.coords[isHover ? idx : (podState.coords.length - 1)];
+    var sl = item.slot;
+    var mode = podState.mode;
+    var list = podState.seriesList || [];
+    var prefixTxt = isHover ? "نقطه انتخابی" : (sl.status === "pending" ? "آخرین تیک پیشِ رو" : "آخرین تیک پادها");
+    var mPt = sl.metaPt;
+    var cTag = (mPt && mPt.conflict_fa) ? (" · " + mPt.conflict_fa + (mPt.prob_main ? (" (" + fmtPct(mPt.prob_main) + ")") : "")) : "";
+    var chips = [
+      "<span class='bs-hud-badge'>" + prefixTxt + " · " + toFa(sl.target_jalali || "") + (sl.crosses_overnight ? " (شبانه)" : "") + esc(cTag) + "</span>"
+    ];
+    var actVal = (mode === "price") ? sl.actual_abshodeh_toman : ((mode === "delta") ? sl.actual_delta_toman : sl.actual_vs_meta_toman);
+    if (actVal !== null && actVal !== undefined && isFinite(actVal)) {
+      var actLbl = (mode === "spread_vs_meta") ? "واقعی − متا" : "واقعی";
+      chips.push("<span class='bs-hud-chip'><i class='bs-pill-dot' style='background:#22d3ee'></i> " + actLbl + ": <strong class='bs-cyan'>" + fmtToman(actVal, mode !== "price") + " ت</strong></span>");
+    } else if (sl.origin_abshodeh_toman) {
+      chips.push("<span class='bs-hud-chip bs-amber'>مبنای ثبت: " + fmtToman(sl.origin_abshodeh_toman, false) + " ت (در انتظار تا " + toFa(sl.target_time || "—") + ")</span>");
+    }
+    var shown = 0;
+    for (var i = 0; i < list.length; i++) {
+      var ser = list[i];
+      if (isPodFaded(ser.id)) continue;
+      var pt = sl.byPod[ser.id];
+      var val = getPodSeriesVal(ser.id, pt, mode);
+      if (val === null) continue;
+      shown += 1;
+      var bpsTxt = (pt && pt.pred_bps !== null && pt.pred_bps !== undefined) ? (" (" + fmtBps(pt.pred_bps, true) + " bps)") : "";
+      chips.push(
+        "<span class='bs-hud-chip'><i class='bs-pill-dot' style='background:" + esc(ser.meta.color) + "'></i> "
+        + esc(ser.meta.label) + ": <strong>" + fmtToman(val, mode !== "price") + " ت</strong>"
+        + "<small style='color:#94a3b8'>" + bpsTxt + "</small></span>"
+      );
+    }
+    if (!shown) chips.push("<span class='bs-hud-chip'>همه پادها محو هستند — یکی از قرص‌های بالا را کلیک کنید.</span>");
+    hud.innerHTML = chips.join("");
+  }
+
+  function drawPodChart() {
+    var canvas = document.getElementById("bs-pod-timeline-canvas");
+    var wrap = document.getElementById("bs-pod-canvas-wrap");
+    var emptyEl = document.getElementById("bs-pod-empty");
+    var noteEl = document.getElementById("bs-pod-chart-note");
+    if (!canvas || !wrap) return;
+
+    var hBlock = getPodHorizonBlock();
+    var seriesList = getAvailablePodSeries(hBlock);
+    podState.seriesList = seriesList;
+    syncPodControlButtons();
+    renderPodSummaryBadges(hBlock);
+    renderPodPills(seriesList);
+    renderPodLegend(seriesList);
+
+    var rect = wrap.getBoundingClientRect();
+    var width = Math.max(320, Math.floor(rect.width || 800));
+    var height = Math.max(260, Math.floor(rect.height || 380));
+    var dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.floor(width * dpr);
+    canvas.height = Math.floor(height * dpr);
+    var ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+
+    var slots = buildPodTimeline(seriesList);
+    if (!slots.length) {
+      podState.coords = [];
+      if (emptyEl) {
+        emptyEl.textContent = "هنوز داده‌ای در آرشیو پادها برای این افق ثبت نشده است (تیک بعدی سرویس هر ۱۵ دقیقه ثبت می‌شود).";
+        emptyEl.hidden = false;
+      }
+      renderPodHud(-1);
+      return;
+    }
+    if (emptyEl) emptyEl.hidden = true;
+
+    var mode = podState.mode;
+    if (noteEl) {
+      var visCount = 0;
+      for (var vc = 0; vc < seriesList.length; vc++) {
+        if (!isPodFaded(seriesList[vc].id)) visCount += 1;
+      }
+      if (mode === "spread_vs_meta") {
+        noteEl.textContent = "اختلاف هر پاد با خروجی نهایی متا-روتر V2 (تومان) · بزرگ‌نماییِ مستقیم واگرایی و هم‌گرایی " + toFa(visCount) + " پاد فعال.";
+      } else if (mode === "delta") {
+        noteEl.textContent = "تغییر مورد انتظار هر پاد از لحظه ثبت تیک (حول صفر) در برابر تغییر واقعی بازار.";
+      } else {
+        noteEl.textContent = "مقایسه هم‌زمان قیمت هدف " + toFa(visCount) + " پاد فعال و متا-روتر V2 با قیمت واقعی آبشده (فیروزه‌ای).";
+      }
+    }
+
+    var pad = { left: 16, right: 104, top: 24, bottom: 38 };
+    var plotW = Math.max(80, width - pad.left - pad.right);
+    var plotH = Math.max(80, height - pad.top - pad.bottom);
+
+    var yVals = (mode === "price") ? [] : [0];
+    for (var yi = 0; yi < slots.length; yi++) {
+      var slY = slots[yi];
+      if (mode === "price" && slY.actual_abshodeh_toman !== null) yVals.push(slY.actual_abshodeh_toman);
+      if (mode === "delta" && slY.actual_delta_toman !== null) yVals.push(slY.actual_delta_toman);
+      for (var si = 0; si < seriesList.length; si++) {
+        var sItem = seriesList[si];
+        if (isPodFaded(sItem.id)) continue;
+        var vS = getPodSeriesVal(sItem.id, slY.byPod[sItem.id], mode);
+        if (vS !== null) yVals.push(vS);
+      }
+      if (mode === "price" && !isPodFaded("pod_v2_meta") && slY.metaPt && slY.metaPt.status === "pending" && slY.metaPt.p10_toman && slY.metaPt.p90_toman) {
+        yVals.push(Number(slY.metaPt.p10_toman));
+        yVals.push(Number(slY.metaPt.p90_toman));
+      }
+    }
+    if (!yVals.length) yVals.push(0);
+
+    var minY = Math.min.apply(null, yVals);
+    var maxY = Math.max.apply(null, yVals);
+    var minSpan = (mode === "spread_vs_meta") ? 20000 : ((mode === "delta") ? 60000 : 140000);
+    var spanY = Math.max(minSpan, maxY - minY);
+    var padFrac = (mode === "price") ? 0.14 : 0.18;
+    minY -= spanY * padFrac;
+    maxY += spanY * padFrac;
+
+    var ts = makeCompressedTimeScale(slots, pad.left, plotW);
+    function xOf(t) { return ts.xOf(t); }
+    function yOf(v) { return pad.top + (1 - (v - minY) / (maxY - minY)) * plotH; }
+
+    drawChartAxes(ctx, pad, plotW, plotH, minY, maxY, xOf, slots, function (val) {
+      return fmtToman(val, mode !== "price") + " ت";
+    }, ts);
+
+    if (mode !== "price" && minY <= 0 && maxY >= 0) {
+      var yZero = yOf(0);
+      ctx.save();
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = "rgba(226, 232, 240, 0.45)";
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(pad.left, yZero);
+      ctx.lineTo(pad.left + plotW, yZero);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    var coords = [];
+    for (var ci = 0; ci < slots.length; ci++) {
+      coords.push({
+        x: xOf(slots[ci].target_epoch),
+        slot: slots[ci],
+        pt: { target_epoch: slots[ci].target_epoch, status: slots[ci].status }
+      });
+    }
+    podState.coords = coords;
+
+    if (mode === "delta" || mode === "spread_vs_meta") {
+      var yZeroB = yOf(0);
+      var barW = Math.max(3, Math.min(9, Math.floor(plotW / Math.max(12, coords.length * 1.8))));
+      for (var bi = 0; bi < coords.length; bi++) {
+        var bVal = (mode === "delta") ? coords[bi].slot.actual_delta_toman : coords[bi].slot.actual_vs_meta_toman;
+        if (bVal === null || bVal === undefined || !isFinite(bVal)) continue;
+        var clamped = Math.max(minY, Math.min(maxY, bVal));
+        var yActB = yOf(clamped);
+        ctx.fillStyle = bVal >= 0 ? "rgba(6, 182, 212, 0.24)" : "rgba(244, 63, 94, 0.24)";
+        ctx.fillRect(coords[bi].x - barW * 0.5, Math.min(yZeroB, yActB), barW, Math.max(2, Math.abs(yActB - yZeroB)));
+        if (clamped !== bVal) {
+          ctx.fillStyle = bVal >= 0 ? "#22d3ee" : "#fb7185";
+          ctx.fillRect(coords[bi].x - barW * 0.5, bVal >= 0 ? pad.top : (pad.top + plotH - 2), barW, 2);
+        }
+      }
+    }
+
+    if (mode === "price" && !isPodFaded("pod_v2_meta")) {
+      var bandGroups = [];
+      var grpBuf = [];
+      for (var bp = 0; bp < coords.length; bp++) {
+        var mPtB = coords[bp].slot.metaPt;
+        var hasBand = Boolean(mPtB && mPtB.status === "pending" && mPtB.p10_toman && mPtB.p90_toman);
+        if (!hasBand) {
+          if (grpBuf.length) { bandGroups.push(grpBuf); grpBuf = []; }
+          continue;
+        }
+        if (grpBuf.length && ts.isGapBefore(bp)) { bandGroups.push(grpBuf); grpBuf = []; }
+        grpBuf.push({ x: coords[bp].x, lo: Number(mPtB.p10_toman), hi: Number(mPtB.p90_toman) });
+      }
+      if (grpBuf.length) bandGroups.push(grpBuf);
+      if (bandGroups.length) {
+        ctx.save();
+        ctx.fillStyle = "rgba(16, 185, 129, 0.13)";
+        var yClampB = function (v) { return Math.max(pad.top, Math.min(pad.top + plotH, yOf(v))); };
+        for (var bgi = 0; bgi < bandGroups.length; bgi++) {
+          var bg = bandGroups[bgi];
+          ctx.beginPath();
+          for (var g1 = 0; g1 < bg.length; g1++) {
+            if (g1 === 0) ctx.moveTo(bg[g1].x - (bg.length === 1 ? 10 : 0), yClampB(bg[g1].hi));
+            else ctx.lineTo(bg[g1].x, yClampB(bg[g1].hi));
+          }
+          if (bg.length === 1) {
+            ctx.lineTo(bg[0].x + 10, yClampB(bg[0].hi));
+            ctx.lineTo(bg[0].x + 10, yClampB(bg[0].lo));
+            ctx.lineTo(bg[0].x - 10, yClampB(bg[0].lo));
+          } else {
+            for (var g2 = bg.length - 1; g2 >= 0; g2--) ctx.lineTo(bg[g2].x, yClampB(bg[g2].lo));
+          }
+          ctx.closePath();
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+    }
+
+    var ghostPasses = [];
+    var regularPasses = [];
+    var primaryPasses = [];
+    for (var pi = 0; pi < seriesList.length; pi++) {
+      var ps = seriesList[pi];
+      if (isPodFaded(ps.id)) {
+        if (podState.fadeMode === "ghost") ghostPasses.push(ps);
+      } else if (ps.id === "pod_v2_meta") {
+        primaryPasses.push(ps);
+      } else {
+        regularPasses.push(ps);
+      }
+    }
+    var orderedPasses = ghostPasses.concat(regularPasses, primaryPasses);
+    for (var op = 0; op < orderedPasses.length; op++) {
+      var ser = orderedPasses[op];
+      var isGhost = isPodFaded(ser.id);
+      ctx.save();
+      ctx.globalAlpha = isGhost ? 0.15 : (ser.id === "pod_v2_meta" ? 1.0 : 0.90);
+      ctx.strokeStyle = ser.meta.color;
+      ctx.lineWidth = isGhost ? 1.2 : ser.meta.width;
+      if (ser.meta.dash && ser.meta.dash.length) ctx.setLineDash(ser.meta.dash);
+      ctx.beginPath();
+      var started = false;
+      for (var ii = 0; ii < coords.length; ii++) {
+        var val = getPodSeriesVal(ser.id, coords[ii].slot.byPod[ser.id], mode);
+        if (val === null) { started = false; continue; }
+        var yy = yOf(val);
+        if (!started || ts.isGapBefore(ii)) { ctx.moveTo(coords[ii].x, yy); started = true; }
+        else ctx.lineTo(coords[ii].x, yy);
+      }
+      ctx.stroke();
+      if (!isGhost) {
+        var rBase = ser.id === "pod_v2_meta" ? 3.6 : 2.5;
+        ctx.setLineDash([]);
+        for (var di = 0; di < coords.length; di++) {
+          var dVal = getPodSeriesVal(ser.id, coords[di].slot.byPod[ser.id], mode);
+          if (dVal === null) continue;
+          ctx.fillStyle = ser.meta.color;
+          ctx.beginPath();
+          ctx.arc(coords[di].x, yOf(dVal), di === podState.hoverIdx ? (rBase + 2.2) : rBase, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      ctx.restore();
+    }
+
+    if (mode === "price") {
+      ctx.save();
+      ctx.strokeStyle = "#06b6d4";
+      ctx.lineWidth = 2.7;
+      ctx.beginPath();
+      var aStart = false;
+      for (var ai = 0; ai < coords.length; ai++) {
+        var aRaw = coords[ai].slot.actual_abshodeh_toman;
+        if (aRaw === null || aRaw === undefined || !isFinite(aRaw)) { aStart = false; continue; }
+        var aY = yOf(aRaw);
+        if (!aStart || ts.isGapBefore(ai)) { ctx.moveTo(coords[ai].x, aY); aStart = true; }
+        else ctx.lineTo(coords[ai].x, aY);
+      }
+      ctx.stroke();
+      for (var ad = 0; ad < coords.length; ad++) {
+        var adRaw = coords[ad].slot.actual_abshodeh_toman;
+        if (adRaw === null || adRaw === undefined || !isFinite(adRaw)) continue;
+        ctx.fillStyle = "#22d3ee";
+        ctx.beginPath();
+        ctx.arc(coords[ad].x, yOf(adRaw), ad === podState.hoverIdx ? 5.8 : 3.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    var tagSer = primaryPasses.length ? primaryPasses[0] : (regularPasses.length ? regularPasses[regularPasses.length - 1] : null);
+    var tagY = null;
+    var tagTxt = "";
+    var tagClr = "#10b981";
+    if (tagSer) {
+      for (var ti = coords.length - 1; ti >= 0; ti--) {
+        var tv = getPodSeriesVal(tagSer.id, coords[ti].slot.byPod[tagSer.id], mode);
+        if (tv !== null) {
+          tagY = yOf(tv);
+          tagTxt = fmtToman(tv, mode !== "price") + " ت";
+          tagClr = tagSer.meta.color;
+          break;
+        }
+      }
+    }
+    var taggedCoords = coords.map(function (c) {
+      var vt = tagSer ? getPodSeriesVal(tagSer.id, c.slot.byPod[tagSer.id], mode) : null;
+      return { x: c.x, pt: c.pt, yTag: vt !== null ? yOf(vt) : tagY };
+    });
+    drawFutureZoneAndTag(ctx, pad, plotW, plotH, taggedCoords, "yTag", tagTxt, tagClr);
+
+    if (podState.hoverIdx >= 0 && podState.hoverIdx < coords.length) {
+      var pch = coords[podState.hoverIdx];
+      ctx.save();
+      ctx.strokeStyle = "rgba(248, 250, 252, 0.35)";
+      ctx.setLineDash([3, 3]);
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(pch.x, pad.top);
+      ctx.lineTo(pch.x, pad.top + plotH);
+      ctx.stroke();
+      ctx.restore();
+    }
+    renderPodHud(podState.hoverIdx);
+  }
+
+  function renderPodChartPanel() {
+    podState.hoverIdx = -1;
+    drawPodChart();
+  }
+
   function renderHud(idx) {
     var hud = document.getElementById("bs-hud");
     if (!hud) return;
@@ -10109,6 +10802,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
       state.hoverIdx = -1;
       renderTablesAndKpis();
       drawChart();
+      renderPodChartPanel();
     } catch (_) {}
   }
 
@@ -10151,6 +10845,9 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
         var btn = ev.target.closest("[data-bs-horizon]");
         if (!btn) return;
         state.horizon = btn.getAttribute("data-bs-horizon") || "60m";
+        if (state.horizon === "30m" || state.horizon === "60m" || state.horizon === "240m") {
+          podState.horizon = state.horizon;
+        }
         syncHorizonButtons(state.horizon);
         loadTimeline();
       });
@@ -10292,8 +10989,91 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
       });
     }
     window.addEventListener("resize", function () {
-      if (state.booted && panelVisible()) drawChart();
+      if (state.booted && panelVisible()) {
+        drawChart();
+        drawPodChart();
+      }
     });
+
+    var podHBtns = document.getElementById("bs-pod-horizon-btns");
+    if (podHBtns) {
+      podHBtns.addEventListener("click", function (ev) {
+        var btn = ev.target.closest("[data-bs-pod-horizon]");
+        if (!btn) return;
+        podState.horizon = btn.getAttribute("data-bs-pod-horizon") || "60m";
+        podState.hoverIdx = -1;
+        drawPodChart();
+      });
+    }
+    var podMBtns = document.getElementById("bs-pod-mode-btns");
+    if (podMBtns) {
+      podMBtns.addEventListener("click", function (ev) {
+        var btn = ev.target.closest("[data-bs-pod-mode]");
+        if (!btn) return;
+        podState.mode = btn.getAttribute("data-bs-pod-mode") || "price";
+        podState.hoverIdx = -1;
+        drawPodChart();
+      });
+    }
+    var podPills = document.getElementById("bs-pod-model-pills");
+    if (podPills) {
+      podPills.addEventListener("click", function (ev) {
+        var btn = ev.target.closest("[data-bs-toggle-pod]");
+        if (!btn) return;
+        var pid = btn.getAttribute("data-bs-toggle-pod");
+        if (!pid) return;
+        podState.faded[pid] = !isPodFaded(pid);
+        drawPodChart();
+      });
+    }
+    var podFBtns = document.getElementById("bs-pod-fade-mode-btns");
+    if (podFBtns) {
+      podFBtns.addEventListener("click", function (ev) {
+        var btn = ev.target.closest("[data-bs-pod-fade]");
+        if (!btn) return;
+        podState.fadeMode = btn.getAttribute("data-bs-pod-fade") || "hide";
+        drawPodChart();
+      });
+    }
+    var podPresets = document.getElementById("bs-pod-preset-btns");
+    if (podPresets) {
+      podPresets.addEventListener("click", function (ev) {
+        var btn = ev.target.closest("[data-bs-pod-preset]");
+        if (!btn) return;
+        var preset = btn.getAttribute("data-bs-pod-preset") || "specialists";
+        var list = podState.seriesList || getAvailablePodSeries(getPodHorizonBlock());
+        for (var i = 0; i < list.length; i++) {
+          var sid = list[i].id;
+          if (preset === "all") podState.faded[sid] = false;
+          else if (preset === "only_meta") podState.faded[sid] = (sid !== "pod_v2_meta");
+          else if (preset === "paths") podState.faded[sid] = !POD_PATH_IDS[sid];
+          else podState.faded[sid] = !POD_SPECIALIST_IDS[sid];
+        }
+        drawPodChart();
+      });
+    }
+    var podCanvas = document.getElementById("bs-pod-timeline-canvas");
+    if (podCanvas) {
+      podCanvas.addEventListener("mousemove", function (ev) {
+        if (!podState.coords.length) return;
+        var rect = podCanvas.getBoundingClientRect();
+        var mx = ev.clientX - rect.left;
+        var best = -1;
+        var bestDist = Infinity;
+        for (var i = 0; i < podState.coords.length; i++) {
+          var dist = Math.abs(podState.coords[i].x - mx);
+          if (dist < bestDist) { bestDist = dist; best = i; }
+        }
+        if (best !== podState.hoverIdx) {
+          podState.hoverIdx = best;
+          drawPodChart();
+        }
+      });
+      podCanvas.addEventListener("mouseleave", function () {
+        podState.hoverIdx = -1;
+        drawPodChart();
+      });
+    }
   }
 
   function boot() {
