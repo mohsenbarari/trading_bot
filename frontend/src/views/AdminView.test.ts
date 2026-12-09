@@ -21,9 +21,7 @@ const adminViewMocks = vi.hoisted(() => ({
   },
   routerPushMock: vi.fn(),
   routerReplaceMock: vi.fn(),
-  pushBackStateMock: vi.fn(),
-  popBackStateMock: vi.fn(),
-  clearBackStackMock: vi.fn(),
+  routerBackMock: vi.fn(),
   apiFetchMock: vi.fn(),
   userManagerMountedMock: vi.fn(),
 }))
@@ -32,6 +30,7 @@ type AdminViewTestVm = {
   currentSection: string
   isLoadingRouteUserProfile: boolean
   handleNavigate: (section: string, data?: unknown) => void
+  handleAdminSubviewReturn: () => void
   syncRouteToSection: () => void
   handleOpenPublicProfile: (payload?: { id?: number; account_name?: string }) => void
 }
@@ -45,17 +44,12 @@ vi.mock('vue-router', () => ({
   useRouter: () => ({
     push: adminViewMocks.routerPushMock,
     replace: adminViewMocks.routerReplaceMock,
+    back: adminViewMocks.routerBackMock,
   }),
 }))
 
 vi.mock('../utils/auth', () => ({
   apiFetch: adminViewMocks.apiFetchMock,
-}))
-
-vi.mock('../composables/useBackButton', () => ({
-  pushBackState: adminViewMocks.pushBackStateMock,
-  popBackState: adminViewMocks.popBackStateMock,
-  clearBackStack: adminViewMocks.clearBackStackMock,
 }))
 
 describe('AdminView.vue', () => {
@@ -68,20 +62,10 @@ describe('AdminView.vue', () => {
     })
     adminViewMocks.routerPushMock.mockReset()
     adminViewMocks.routerReplaceMock.mockReset()
-    adminViewMocks.routerReplaceMock.mockImplementation((location: unknown) => {
-      const target = location as { name?: unknown }
-      if (target?.name !== 'admin') return
-
-      adminViewMocks.route.name = 'admin'
-      adminViewMocks.route.path = '/admin'
-      adminViewMocks.route.params = reactive({}) as Record<string, string>
-      adminViewMocks.route.query = reactive({}) as Record<string, string>
-    })
-    adminViewMocks.pushBackStateMock.mockReset()
-    adminViewMocks.popBackStateMock.mockReset()
-    adminViewMocks.clearBackStackMock.mockReset()
+    adminViewMocks.routerBackMock.mockReset()
     adminViewMocks.apiFetchMock.mockReset()
     adminViewMocks.userManagerMountedMock.mockReset()
+    window.history.replaceState(null, '')
     localStorage.clear()
     localStorage.setItem('auth_token', 'admin-jwt-token')
     localStorage.setItem('current_user_summary', JSON.stringify({ role: 'مدیر ارشد' }))
@@ -89,6 +73,7 @@ describe('AdminView.vue', () => {
 
   afterEach(() => {
     document.querySelector('.app-route-scroll')?.remove()
+    window.history.replaceState(null, '')
   })
 
   function mountView() {
@@ -171,188 +156,113 @@ describe('AdminView.vue', () => {
     adminViewMocks.route.query = reactive(query) as Record<string, string>
   }
 
-  it('renders the real admin panel menu and opens the invitation section with the stored JWT token', async () => {
+  function setHistoryBack(target: string) {
+    window.history.replaceState({ back: target }, '')
+  }
+
+  it('renders a native admin sub-route inside the shared M3 top bar with a single h1', async () => {
+    adminViewMocks.route.name = 'admin-invitations'
     const wrapper = mountView()
     await flushPromises()
 
-    expect(wrapper.text()).toContain('مرکز مدیریت')
-    expect(wrapper.findAll('h1')).toHaveLength(1)
-    expect(wrapper.get('h1').text()).toBe('مرکز مدیریت')
-    await wrapper.get('.admin-panel-action.primary').trigger('click')
-    await flushPromises()
-
-    expect(adminViewMocks.pushBackStateMock).toHaveBeenCalledTimes(1)
-    expect(adminViewMocks.routerPushMock).toHaveBeenCalledWith({ name: 'admin-invitations' })
-    expect(wrapper.text()).toContain('ارسال دعوت‌نامه')
     expect(wrapper.findAll('h1')).toHaveLength(1)
     expect(wrapper.get('h1').text()).toBe('ارسال دعوت‌نامه')
+    expect(wrapper.find('.ui-top-bar').exists()).toBe(true)
     expect(wrapper.find('.admin-subview-card.ui-section-card').exists()).toBe(true)
-    expect(wrapper.get('.admin-subview-return').classes()).toContain('ui-back-button')
-    expect(wrapper.get('.admin-subview-return').attributes('aria-label')).toBe(
-      'بازگشت به پنل مدیریت',
-    )
     expect(wrapper.get('.create-invitation-stub').text()).toBe('admin-jwt-token')
+
+    const returnButton = wrapper.get('.admin-subview-return')
+    expect(returnButton.classes()).toContain('ui-back-button')
+    expect(returnButton.attributes('aria-label')).toBe('بازگشت به پنل مدیریت')
+    expect(returnButton.element.closest('.ui-top-bar__leading')).toBeTruthy()
+  })
+
+  it('returns an L2 admin sub-route to the operations hub through history-aware back', async () => {
+    adminViewMocks.route.name = 'admin-commodities'
+    setHistoryBack('/operations')
+    const wrapper = mountView()
+    await flushPromises()
 
     await wrapper.get('.admin-subview-return').trigger('click')
     await flushPromises()
 
-    expect(adminViewMocks.popBackStateMock).toHaveBeenCalledTimes(1)
-    expect(wrapper.get('.admin-panel-container').attributes('aria-label')).toBe('ابزارهای مدیریت')
+    expect(adminViewMocks.routerBackMock).toHaveBeenCalledTimes(1)
+    expect(adminViewMocks.routerPushMock).not.toHaveBeenCalled()
+    expect(adminViewMocks.routerReplaceMock).not.toHaveBeenCalled()
   })
 
-  it('routes from the users section into the authoritative admin user profile view', async () => {
-    let resolveUserDirectoryPush: (() => void) | undefined
-    const pendingUserDirectoryPush = new Promise<void>((resolve) => {
-      resolveUserDirectoryPush = resolve
-    })
-    adminViewMocks.routerPushMock.mockImplementationOnce(() => pendingUserDirectoryPush)
+  it('replaces the current entry with the operations hub when there is no history entry', async () => {
+    adminViewMocks.route.name = 'admin-users'
     const wrapper = mountView()
     await flushPromises()
 
-    const usersButton = wrapper
-      .findAll('.admin-panel-action')
-      .find((button) => button.text().includes('مدیریت کاربران'))
-    expect(usersButton).toBeTruthy()
-    await usersButton!.trigger('click')
-    await flushPromises()
-    expect(adminViewMocks.routerPushMock).toHaveBeenCalledWith({
-      name: 'admin-users',
-      query: {},
-    })
-
-    commitNativeUserDirectoryRoute()
-    resolveUserDirectoryPush?.()
-    await nextTick()
+    await wrapper.get('.admin-subview-return').trigger('click')
     await flushPromises()
 
-    expect(wrapper.findComponent({ name: 'UserManager' }).exists()).toBe(false)
-    wrapper.unmount()
+    expect(adminViewMocks.routerBackMock).not.toHaveBeenCalled()
+    expect(adminViewMocks.routerReplaceMock).toHaveBeenCalledWith({ name: 'operations' })
+  })
 
-    const destinationWrapper = mountView()
-    await flushPromises()
-    await destinationWrapper.get('.user-manager-open-profile').trigger('click')
+  it('renders every native admin sub-route from its route name', async () => {
+    const expectations: Array<[string, (wrapper: ReturnType<typeof mountView>) => void]> = [
+      ['admin-invitations', (wrapper) => expect(wrapper.find('.create-invitation-stub').exists()).toBe(true)],
+      ['admin-channels', (wrapper) => expect(wrapper.findComponent({ name: 'CreateChannelView' }).exists()).toBe(true)],
+      ['admin-commodities', (wrapper) => expect(wrapper.find('.commodity-manager-stub').exists()).toBe(true)],
+      ['admin-users', (wrapper) => expect(wrapper.findComponent({ name: 'UserManager' }).exists()).toBe(true)],
+      ['admin-messages', (wrapper) => expect(wrapper.find('.admin-messages-stub').exists()).toBe(true)],
+      ['admin-system', (wrapper) => expect(wrapper.find('.trading-settings-stub').exists()).toBe(true)],
+    ]
+
+    for (const [routeName, assertion] of expectations) {
+      adminViewMocks.route.name = routeName
+      adminViewMocks.route.path = `/admin/${routeName.replace('admin-', '')}`
+      const wrapper = mountView()
+      await flushPromises()
+
+      expect(wrapper.findAll('h1')).toHaveLength(1)
+      assertion(wrapper)
+      wrapper.unmount()
+      adminViewMocks.route.name = 'admin'
+    }
+  })
+
+  it('opens the user profile from the directory and returns to the scroll-only list', async () => {
+    adminViewMocks.route.name = 'admin-users'
+    adminViewMocks.route.query = reactive({ scroll: '32' }) as Record<string, string>
+    const routeScroll = mountRouteScroll()
+    const wrapper = mountView()
     await flushPromises()
 
-    expect(adminViewMocks.pushBackStateMock).toHaveBeenCalledTimes(2)
-    expect(adminViewMocks.popBackStateMock).toHaveBeenCalledTimes(1)
+    const userManager = wrapper.getComponent({ name: 'UserManager' })
+    userManager.vm.$emit('settled')
+    await flushPromises()
+    userManager.vm.$emit('query-change', '09120000000')
+    routeScroll.scrollTop = 72.6
+    adminViewMocks.routerPushMock.mockClear()
+
+    await wrapper.get('.user-manager-open-profile').trigger('click')
+    await flushPromises()
+
     expect(adminViewMocks.routerPushMock).toHaveBeenCalledWith({
       name: 'admin-user-profile',
       params: { id: '77' },
-      query: {},
+      query: { scroll: '72' },
     })
-    expect(destinationWrapper.text()).toContain('پروفایل کاربر')
-    expect(destinationWrapper.text()).toContain('در حال بارگذاری پروفایل کاربر')
-    expect(destinationWrapper.find('.user-profile-stub').exists()).toBe(false)
-  })
+    expect(JSON.stringify(adminViewMocks.routerPushMock.mock.calls)).not.toContain('09120000000')
+    expect(JSON.stringify(adminViewMocks.routerPushMock.mock.calls)).not.toContain('account_name')
 
-  it('waits for the native users route before mounting UserManager from the menu', async () => {
-    let resolveUserDirectoryPush: (() => void) | undefined
-    const pendingUserDirectoryPush = new Promise<void>((resolve) => {
-      resolveUserDirectoryPush = resolve
-    })
-    adminViewMocks.routerPushMock.mockImplementationOnce(() => pendingUserDirectoryPush)
+    expect(wrapper.text()).toContain('پروفایل کاربر')
+    expect(wrapper.text()).toContain('در حال بارگذاری پروفایل کاربر')
+    expect(wrapper.get('.admin-subview-return').attributes('aria-label')).toBe('بازگشت به فهرست کاربران')
 
-    const wrapper = mountView()
+    await wrapper.get('.admin-subview-return').trigger('click')
     await flushPromises()
 
-    const usersButton = wrapper
-      .findAll('.admin-panel-action')
-      .find((button) => button.text().includes('مدیریت کاربران'))
-    expect(usersButton).toBeTruthy()
-    await usersButton!.trigger('click')
-    await usersButton!.trigger('click')
-    await nextTick()
-
-    expect(adminViewMocks.routerPushMock).toHaveBeenCalledWith({
-      name: 'admin-users',
-      query: {},
-    })
-    expect(adminViewMocks.routerPushMock).toHaveBeenCalledTimes(1)
-    expect(adminViewMocks.pushBackStateMock).toHaveBeenCalledTimes(1)
-    const backToMenu = adminViewMocks.pushBackStateMock.mock.calls[0]?.[0]
-    expect(typeof backToMenu).toBe('function')
-    expect(adminViewMocks.popBackStateMock).not.toHaveBeenCalled()
-    expect(getAdminViewVm(wrapper).currentSection).toBe('menu')
-    expect(wrapper.findComponent({ name: 'UserManager' }).exists()).toBe(false)
-    expect(adminViewMocks.userManagerMountedMock).not.toHaveBeenCalled()
-
-    commitNativeUserDirectoryRoute()
-    resolveUserDirectoryPush?.()
-    await nextTick()
-    await flushPromises()
-
-    expect(getAdminViewVm(wrapper).currentSection).toBe('menu')
-    expect(wrapper.findComponent({ name: 'UserManager' }).exists()).toBe(false)
-    expect(adminViewMocks.userManagerMountedMock).not.toHaveBeenCalled()
-
-    backToMenu?.()
-    await nextTick()
-    expect(getAdminViewVm(wrapper).currentSection).toBe('menu')
-
-    wrapper.unmount()
-    adminViewMocks.userManagerMountedMock.mockClear()
-    const destinationWrapper = mountView()
-    await flushPromises()
-
-    expect(getAdminViewVm(destinationWrapper).currentSection).toBe('manage_users')
-    expect(destinationWrapper.findComponent({ name: 'UserManager' }).exists()).toBe(true)
-    expect(adminViewMocks.userManagerMountedMock).toHaveBeenCalledTimes(1)
-  })
-
-  it('releases a rejected menu-to-directory navigation so a retry can await the native route', async () => {
-    adminViewMocks.routerPushMock.mockRejectedValueOnce(new Error('navigation blocked'))
-    const wrapper = mountView()
-    await flushPromises()
-
-    const usersButton = wrapper
-      .findAll('.admin-panel-action')
-      .find((button) => button.text().includes('مدیریت کاربران'))
-    expect(usersButton).toBeTruthy()
-    await usersButton!.trigger('click')
-    await flushPromises()
-
-    expect(adminViewMocks.routerPushMock).toHaveBeenCalledTimes(1)
     expect(adminViewMocks.routerPushMock).toHaveBeenLastCalledWith({
       name: 'admin-users',
-      query: {},
+      query: { scroll: '72' },
     })
-    expect(getAdminViewVm(wrapper).currentSection).toBe('menu')
-    expect(wrapper.findComponent({ name: 'UserManager' }).exists()).toBe(false)
-    expect(adminViewMocks.userManagerMountedMock).not.toHaveBeenCalled()
-
-    let resolveUserDirectoryPush: (() => void) | undefined
-    const pendingUserDirectoryPush = new Promise<void>((resolve) => {
-      resolveUserDirectoryPush = resolve
-    })
-    adminViewMocks.routerPushMock.mockImplementationOnce(() => pendingUserDirectoryPush)
-    await usersButton!.trigger('click')
-    await nextTick()
-
-    expect(adminViewMocks.routerPushMock).toHaveBeenCalledTimes(2)
-    expect(adminViewMocks.routerPushMock).toHaveBeenLastCalledWith({
-      name: 'admin-users',
-      query: {},
-    })
-    expect(getAdminViewVm(wrapper).currentSection).toBe('menu')
-    expect(wrapper.findComponent({ name: 'UserManager' }).exists()).toBe(false)
-
-    commitNativeUserDirectoryRoute()
-    resolveUserDirectoryPush?.()
-    await nextTick()
-    await flushPromises()
-
-    expect(getAdminViewVm(wrapper).currentSection).toBe('menu')
-    expect(wrapper.findComponent({ name: 'UserManager' }).exists()).toBe(false)
-    expect(adminViewMocks.userManagerMountedMock).not.toHaveBeenCalled()
-
-    wrapper.unmount()
-    adminViewMocks.userManagerMountedMock.mockClear()
-    const destinationWrapper = mountView()
-    await flushPromises()
-
-    expect(getAdminViewVm(destinationWrapper).currentSection).toBe('manage_users')
-    expect(destinationWrapper.findComponent({ name: 'UserManager' }).exists()).toBe(true)
-    expect(adminViewMocks.userManagerMountedMock).toHaveBeenCalledTimes(1)
+    expect(adminViewMocks.routerBackMock).not.toHaveBeenCalled()
   })
 
   it('keeps UserManager search state ephemeral and canonicalizes only list scroll in the URL', async () => {
@@ -440,64 +350,6 @@ describe('AdminView.vue', () => {
       query: { scroll: '31' },
     })
     wrapper.unmount()
-  })
-
-  it('returns from the user directory list to the management menu', async () => {
-    adminViewMocks.route.name = 'admin-users'
-    adminViewMocks.route.query = reactive({ scroll: '32' }) as Record<string, string>
-    const routeScroll = mountRouteScroll()
-    const wrapper = mountView()
-    await flushPromises()
-
-    routeScroll.scrollTop = 72.6
-    adminViewMocks.routerPushMock.mockClear()
-    adminViewMocks.routerReplaceMock.mockClear()
-
-    expect(wrapper.get('.admin-subview-return').attributes('aria-label')).toBe(
-      'بازگشت به پنل مدیریت',
-    )
-    await wrapper.get('.admin-subview-return').trigger('click')
-    await flushPromises()
-
-    expect(adminViewMocks.routerReplaceMock).toHaveBeenCalledWith({
-      name: 'admin',
-    })
-    expect(adminViewMocks.routerPushMock).not.toHaveBeenCalled()
-  })
-
-  it('carries only normalized scroll context from the list to detail and back', async () => {
-    adminViewMocks.route.name = 'admin-users'
-    adminViewMocks.route.query = reactive({ scroll: '32' }) as Record<string, string>
-    const routeScroll = mountRouteScroll()
-    const wrapper = mountView()
-    await flushPromises()
-
-    const userManager = wrapper.getComponent({ name: 'UserManager' })
-    userManager.vm.$emit('settled')
-    await flushPromises()
-    userManager.vm.$emit('query-change', '09120000000')
-    routeScroll.scrollTop = 72.6
-    adminViewMocks.routerPushMock.mockClear()
-
-    await wrapper.get('.user-manager-open-profile').trigger('click')
-    await flushPromises()
-
-    expect(adminViewMocks.routerPushMock).toHaveBeenCalledWith({
-      name: 'admin-user-profile',
-      params: { id: '77' },
-      query: { scroll: '72' },
-    })
-    expect(JSON.stringify(adminViewMocks.routerPushMock.mock.calls)).not.toContain('09120000000')
-    expect(JSON.stringify(adminViewMocks.routerPushMock.mock.calls)).not.toContain('account_name')
-
-    const vm = getAdminViewVm(wrapper)
-    vm.handleNavigate('manage_users')
-    await flushPromises()
-
-    expect(adminViewMocks.routerPushMock).toHaveBeenLastCalledWith({
-      name: 'admin-users',
-      query: { scroll: '72' },
-    })
   })
 
   it('keeps captured list scroll authoritative while the detail transition emits an intermediate scroll', async () => {
@@ -590,11 +442,10 @@ describe('AdminView.vue', () => {
   })
 
   it('opens the public profile route from the channel manager payload', async () => {
+    adminViewMocks.route.name = 'admin-channels'
     const wrapper = mountView()
     await flushPromises()
 
-    wrapper.getComponent({ name: 'AdminPanel' }).vm.$emit('navigate', 'create_channel')
-    await flushPromises()
     await wrapper.get('.channel-open-public-profile').trigger('click')
 
     expect(adminViewMocks.routerPushMock).toHaveBeenCalledWith({
@@ -637,7 +488,7 @@ describe('AdminView.vue', () => {
     })
   })
 
-  it('clears an invalid legacy profile context instead of retaining its query fields', async () => {
+  it('clears an invalid legacy profile context by redirecting to the operations hub', async () => {
     adminViewMocks.route.query = reactive({
       section: 'user_profile',
       user_id: 'not-an-id',
@@ -648,9 +499,20 @@ describe('AdminView.vue', () => {
     const wrapper = mountView()
     await flushPromises()
 
-    expect(wrapper.get('.admin-panel-container').attributes('aria-label')).toBe('ابزارهای مدیریت')
     expect(adminViewMocks.apiFetchMock).not.toHaveBeenCalled()
-    expect(adminViewMocks.routerReplaceMock).toHaveBeenCalledWith({ name: 'admin' })
+    expect(wrapper.find('.admin-shell-pending').exists()).toBe(true)
+    expect(wrapper.findAll('h1')).toHaveLength(0)
+    expect(adminViewMocks.routerReplaceMock).toHaveBeenCalledWith({ name: 'operations' })
+  })
+
+  it('redirects an unmapped admin shell state to the operations hub without a menu surface', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+
+    expect(wrapper.find('.admin-shell-pending').exists()).toBe(true)
+    expect(wrapper.findAll('h1')).toHaveLength(0)
+    expect(adminViewMocks.routerReplaceMock).toHaveBeenCalledTimes(1)
+    expect(adminViewMocks.routerReplaceMock).toHaveBeenCalledWith({ name: 'operations' })
   })
 
   it('recovers an invalid native profile id to the scroll-only user directory', async () => {
@@ -739,31 +601,6 @@ describe('AdminView.vue', () => {
     expect(JSON.stringify(adminViewMocks.routerPushMock.mock.calls)).not.toContain('account_name')
   })
 
-  it('opens admin sections directly from route names and params', async () => {
-    adminViewMocks.route.name = 'admin-system'
-    const systemWrapper = mountView()
-    await flushPromises()
-
-    expect(systemWrapper.text()).toContain('تنظیمات سیستم')
-    expect(systemWrapper.find('.trading-settings-stub').exists()).toBe(true)
-
-    adminViewMocks.route.name = 'admin-user-profile'
-    adminViewMocks.route.params = {
-      id: '91',
-    }
-    adminViewMocks.apiFetchMock.mockResolvedValue({
-      ok: true,
-      json: async () => ({ id: 91, account_name: 'route-param-user' }),
-    })
-
-    const profileWrapper = mountView()
-    await flushPromises()
-
-    expect(adminViewMocks.apiFetchMock).toHaveBeenCalledWith('/api/users/91', expect.any(Object))
-    expect(profileWrapper.text()).toContain('پروفایل کاربر')
-    expect(profileWrapper.get('.user-profile-stub').text()).toBe('route-param-user')
-  })
-
   it('keeps legacy section query deep links working for allowed admin tools', async () => {
     adminViewMocks.route.query = {
       section: 'create_channel',
@@ -776,7 +613,20 @@ describe('AdminView.vue', () => {
     expect(wrapper.findComponent({ name: 'CreateChannelView' }).exists()).toBe(true)
   })
 
+  it('keeps legacy system_settings query deep links mapped to the system route', async () => {
+    adminViewMocks.route.query = {
+      section: 'system_settings',
+    }
+
+    const wrapper = mountView()
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('تنظیمات سیستم')
+    expect(wrapper.find('.trading-settings-stub').exists()).toBe(true)
+  })
+
   it('renders the route-profile loading state when the profile section is awaiting route data', async () => {
+    adminViewMocks.route.name = 'admin-users'
     const wrapper = mountView()
     await flushPromises()
 
@@ -906,61 +756,15 @@ describe('AdminView.vue', () => {
     await flushPromises()
 
     expect(adminViewMocks.apiFetchMock).not.toHaveBeenCalled()
-    expect(wrapper.get('.admin-panel-container').attributes('aria-label')).toBe('ابزارهای مدیریت')
+    expect(adminViewMocks.routerReplaceMock).toHaveBeenCalledWith({ name: 'operations' })
 
     const vm = getAdminViewVm(wrapper)
+    adminViewMocks.routerPushMock.mockClear()
     vm.handleOpenPublicProfile()
     vm.handleOpenPublicProfile({ id: 0, account_name: 'bad-user' })
     vm.handleOpenPublicProfile({ id: Number.NaN, account_name: 'bad-user' })
 
     expect(adminViewMocks.routerPushMock).not.toHaveBeenCalled()
-  })
-
-  it('replaces prior back state when switching sub-pages and clears route handoff on admin-panel navigation', async () => {
-    adminViewMocks.route.query = {
-      user_id: '44',
-    }
-    const wrapper = mountView()
-    await flushPromises()
-
-    const vm = getAdminViewVm(wrapper)
-    vm.handleNavigate('settings')
-    await flushPromises()
-    vm.handleNavigate('manage_commodities')
-    await flushPromises()
-
-    expect(adminViewMocks.pushBackStateMock).toHaveBeenCalledTimes(2)
-    expect(adminViewMocks.popBackStateMock).toHaveBeenCalledTimes(1)
-    expect(wrapper.text()).toContain('مدیریت کالاها')
-
-    vm.handleNavigate('admin_panel')
-    await flushPromises()
-
-    expect(wrapper.get('.admin-panel-container').attributes('aria-label')).toBe('ابزارهای مدیریت')
-    expect(adminViewMocks.popBackStateMock).toHaveBeenCalledTimes(2)
-    expect(adminViewMocks.routerReplaceMock).toHaveBeenCalledWith({ name: 'admin' })
-  })
-
-  it('clears the custom back stack on unmount', async () => {
-    const wrapper = mountView()
-    await flushPromises()
-
-    wrapper.unmount()
-
-    expect(adminViewMocks.clearBackStackMock).toHaveBeenCalledTimes(1)
-  })
-
-  it('blocks system settings navigation for middle managers', async () => {
-    localStorage.setItem('current_user_summary', JSON.stringify({ role: 'مدیر میانی' }))
-    const wrapper = mountView()
-    await flushPromises()
-
-    const vm = getAdminViewVm(wrapper)
-    vm.handleNavigate('settings')
-    await flushPromises()
-
-    expect(wrapper.get('.admin-panel-container').attributes('aria-label')).toBe('ابزارهای مدیریت')
-    expect(wrapper.find('.trading-settings-stub').exists()).toBe(false)
   })
 
   it('blocks super-admin only route names for middle managers', async () => {
@@ -970,41 +774,22 @@ describe('AdminView.vue', () => {
     const wrapper = mountView()
     await flushPromises()
 
-    expect(wrapper.get('.admin-panel-container').attributes('aria-label')).toBe('ابزارهای مدیریت')
     expect(wrapper.findComponent({ name: 'CreateChannelView' }).exists()).toBe(false)
-    expect(adminViewMocks.routerReplaceMock).toHaveBeenCalledWith({ name: 'admin' })
+    expect(wrapper.find('.admin-shell-pending').exists()).toBe(true)
+    expect(adminViewMocks.routerReplaceMock).toHaveBeenCalledWith({ name: 'operations' })
   })
 
-  it('canonicalizes denied admin messages routes to the menu for middle managers', async () => {
+  it('canonicalizes denied admin messages routes to the operations hub for middle managers', async () => {
     localStorage.setItem('current_user_summary', JSON.stringify({ role: 'مدیر میانی' }))
-    adminViewMocks.route.name = 'admin-messages'
-
-    const wrapper = mountView()
-    await flushPromises()
-
-    expect(wrapper.get('.admin-panel-container').attributes('aria-label')).toBe('ابزارهای مدیریت')
-    expect(wrapper.findComponent({ name: 'AdminMessagesView' }).exists()).toBe(false)
-    expect(adminViewMocks.routerReplaceMock).toHaveBeenCalledWith({ name: 'admin' })
-    expect(adminViewMocks.route.path).toBe('/admin')
-  })
-
-  it('canonicalizes a denied admin messages route exactly once after mount for middle managers', async () => {
-    localStorage.setItem('current_user_summary', JSON.stringify({ role: 'مدیر میانی' }))
-    const wrapper = mountView()
-    await flushPromises()
-
-    expect(adminViewMocks.routerReplaceMock).not.toHaveBeenCalled()
-
     adminViewMocks.route.name = 'admin-messages'
     adminViewMocks.route.path = '/admin/messages'
-    await nextTick()
+
+    const wrapper = mountView()
     await flushPromises()
 
-    expect(wrapper.get('.admin-panel-container').attributes('aria-label')).toBe('ابزارهای مدیریت')
     expect(wrapper.findComponent({ name: 'AdminMessagesView' }).exists()).toBe(false)
     expect(adminViewMocks.routerReplaceMock).toHaveBeenCalledTimes(1)
-    expect(adminViewMocks.routerReplaceMock).toHaveBeenCalledWith({ name: 'admin' })
-    expect(adminViewMocks.route).toMatchObject({ name: 'admin', path: '/admin', query: {} })
+    expect(adminViewMocks.routerReplaceMock).toHaveBeenCalledWith({ name: 'operations' })
   })
 
   it('keeps the admin messages route and content for senior admins', async () => {
@@ -1016,7 +801,6 @@ describe('AdminView.vue', () => {
 
     expect(wrapper.findComponent({ name: 'AdminMessagesView' }).exists()).toBe(true)
     expect(adminViewMocks.routerReplaceMock).not.toHaveBeenCalled()
-    expect(adminViewMocks.route).toMatchObject({ name: 'admin-messages', path: '/admin/messages' })
   })
 
   it('blocks legacy section query deep links that are not allowed for middle managers', async () => {
@@ -1028,27 +812,11 @@ describe('AdminView.vue', () => {
     const wrapper = mountView()
     await flushPromises()
 
-    expect(wrapper.get('.admin-panel-container').attributes('aria-label')).toBe('ابزارهای مدیریت')
     expect(wrapper.findComponent({ name: 'CreateChannelView' }).exists()).toBe(false)
-    expect(adminViewMocks.routerReplaceMock).toHaveBeenCalledWith({ name: 'admin' })
+    expect(adminViewMocks.routerReplaceMock).toHaveBeenCalledWith({ name: 'operations' })
   })
 
-  it('canonicalizes denied legacy admin messages queries to the menu for middle managers', async () => {
-    localStorage.setItem('current_user_summary', JSON.stringify({ role: 'مدیر میانی' }))
-    adminViewMocks.route.query = {
-      section: 'admin_messages',
-    }
-
-    const wrapper = mountView()
-    await flushPromises()
-
-    expect(wrapper.get('.admin-panel-container').attributes('aria-label')).toBe('ابزارهای مدیریت')
-    expect(wrapper.findComponent({ name: 'AdminMessagesView' }).exists()).toBe(false)
-    expect(adminViewMocks.routerReplaceMock).toHaveBeenCalledWith({ name: 'admin' })
-    expect(adminViewMocks.route.path).toBe('/admin')
-  })
-
-  it('reacts to route query changes after mount and executes stored back callbacks', async () => {
+  it('reacts to route query changes after mount and renders the new section', async () => {
     adminViewMocks.apiFetchMock.mockResolvedValue({
       ok: true,
       json: async () => ({ id: 92, account_name: 'route-reactive-user' }),
@@ -1058,64 +826,22 @@ describe('AdminView.vue', () => {
     await flushPromises()
 
     adminViewMocks.route.query.section = 'settings'
-    adminViewMocks.route.query.user_id = '92'
     await nextTick()
     await flushPromises()
     expect(adminViewMocks.apiFetchMock).not.toHaveBeenCalled()
+    expect(wrapper.find('.trading-settings-stub').exists()).toBe(true)
 
     adminViewMocks.route.query.section = 'user_profile'
+    adminViewMocks.route.query.user_id = '92'
     await nextTick()
     await flushPromises()
     expect(adminViewMocks.apiFetchMock).toHaveBeenCalledWith('/api/users/92', expect.any(Object))
     expect(wrapper.get('.user-profile-stub').text()).toBe('route-reactive-user')
 
-    const vm = getAdminViewVm(wrapper)
-    vm.handleNavigate('settings')
-    await flushPromises()
-    const settingsBack = adminViewMocks.pushBackStateMock.mock.lastCall?.[0]
-    expect(typeof settingsBack).toBe('function')
-    settingsBack()
-    await flushPromises()
-    expect(wrapper.get('.admin-panel-container').attributes('aria-label')).toBe('ابزارهای مدیریت')
-
-    const usersButton = wrapper
-      .findAll('.admin-panel-action')
-      .find((button) => button.text().includes('مدیریت کاربران'))
-    expect(usersButton).toBeTruthy()
-    let resolveUserDirectoryPush: (() => void) | undefined
-    const pendingUserDirectoryPush = new Promise<void>((resolve) => {
-      resolveUserDirectoryPush = resolve
-    })
-    adminViewMocks.routerPushMock.mockImplementationOnce(() => pendingUserDirectoryPush)
-    await usersButton!.trigger('click')
-    await flushPromises()
-    commitNativeUserDirectoryRoute()
-    resolveUserDirectoryPush?.()
+    adminViewMocks.route.query.section = 'create_channel'
+    delete (adminViewMocks.route.query as Record<string, string>).user_id
     await nextTick()
     await flushPromises()
-    expect(wrapper.findComponent({ name: 'UserManager' }).exists()).toBe(false)
-    wrapper.unmount()
-
-    const destinationWrapper = mountView()
-    await flushPromises()
-    await destinationWrapper.get('.user-manager-open-profile').trigger('click')
-    await flushPromises()
-    const profileBack = adminViewMocks.pushBackStateMock.mock.lastCall?.[0]
-    expect(typeof profileBack).toBe('function')
-    profileBack()
-    await flushPromises()
-    expect(destinationWrapper.get('.admin-panel-container').attributes('aria-label')).toBe('ابزارهای مدیریت')
-  })
-
-  it('keeps legacy system_settings query deep links mapped to the system route', async () => {
-    adminViewMocks.route.query = {
-      section: 'system_settings',
-    }
-
-    const wrapper = mountView()
-    await flushPromises()
-
-    expect(wrapper.text()).toContain('تنظیمات سیستم')
-    expect(wrapper.find('.trading-settings-stub').exists()).toBe(true)
+    expect(wrapper.findComponent({ name: 'CreateChannelView' }).exists()).toBe(true)
   })
 })

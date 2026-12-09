@@ -12,6 +12,14 @@ import { onMounted, onUnmounted } from 'vue'
 
 type BackHandler = () => void
 
+/**
+ * Telegram WebApp is injected asynchronously (and never at all in a normal
+ * browser/PWA tab). Polling for it must therefore be bounded: 20 attempts at
+ * 100ms covers the lazy script load within ~2s and then stops for good.
+ */
+const TELEGRAM_INIT_INTERVAL_MS = 100
+const MAX_TELEGRAM_INIT_ATTEMPTS = 20
+
 // پشته سراسری — هر ورودی یک callback بازگشت است
 const backStack: BackHandler[] = []
 
@@ -21,6 +29,7 @@ let ignoreNextPopState = false
 let ignoredPopStateCallback: BackHandler | null = null
 let ignoredPopStateFallbackTimer: number | null = null
 let telegramInitInterval: any = null
+let telegramInitAttempts = 0
 
 function handlePopState() {
   if (ignoreNextPopState) {
@@ -58,18 +67,28 @@ function handleTelegramBackClick() {
   window.history.back()
 }
 
+function stopTelegramInitPolling() {
+  if (telegramInitInterval !== null) {
+    clearInterval(telegramInitInterval)
+    telegramInitInterval = null
+  }
+}
+
 function initTelegramBackButton() {
   const tg = (window as any).Telegram?.WebApp
   if (tg?.BackButton) {
     if (!isTelegramListening) {
       isTelegramListening = true
       tg.BackButton.onClick(handleTelegramBackClick)
-      if (telegramInitInterval) {
-        clearInterval(telegramInitInterval)
-        telegramInitInterval = null
-      }
     }
+    stopTelegramInitPolling()
     updateTelegramBackButton()
+    return
+  }
+
+  telegramInitAttempts += 1
+  if (telegramInitAttempts >= MAX_TELEGRAM_INIT_ATTEMPTS) {
+    stopTelegramInitPolling()
   }
 }
 
@@ -81,8 +100,9 @@ function startListening() {
 
   initTelegramBackButton()
 
-  if (!isTelegramListening && !telegramInitInterval) {
-    telegramInitInterval = setInterval(initTelegramBackButton, 100)
+  if (!isTelegramListening && telegramInitInterval === null) {
+    telegramInitAttempts = 0
+    telegramInitInterval = setInterval(initTelegramBackButton, TELEGRAM_INIT_INTERVAL_MS)
   }
 }
 
@@ -165,10 +185,8 @@ export function clearBackStack() {
     window.clearTimeout(ignoredPopStateFallbackTimer)
     ignoredPopStateFallbackTimer = null
   }
-  if (telegramInitInterval) {
-    clearInterval(telegramInitInterval)
-    telegramInitInterval = null
-  }
+  stopTelegramInitPolling()
+  telegramInitAttempts = 0
   const tg = (window as any).Telegram?.WebApp
   if (tg?.BackButton && isTelegramListening) {
     tg.BackButton.offClick(handleTelegramBackClick)
@@ -178,17 +196,68 @@ export function clearBackStack() {
 }
 
 /**
+ * یک callback مشخص را از پشته حذف می‌کند (بدون دست زدن به history یا بقیه
+ * callbackهای کامپوننت‌های فعال دیگر).
+ */
+function removeBackHandler(handler: BackHandler) {
+  let removed = false
+  for (let index = backStack.length - 1; index >= 0; index -= 1) {
+    if (backStack[index] === handler) {
+      backStack.splice(index, 1)
+      removed = true
+    }
+  }
+  return removed
+}
+
+/**
  * Composable برای cleanup خودکار وقتی کامپوننت unmount می‌شود
+ *
+ * هر نمونه فقط callbackهایی را که خودش push کرده پاک می‌کند. کامپوننت‌های
+ * فعال دیگر و callbackهای سطح ماژول دست‌نخورده می‌مانند تا دکمه بازگشت آن‌ها
+ * پس از unmount یک همسایه از کار نیفتد.
  */
 export function useBackButton() {
+  const instanceHandlers = new Set<BackHandler>()
+
+  function instancePushBackState(onBack: BackHandler) {
+    instanceHandlers.add(onBack)
+    pushBackState(onBack)
+  }
+
+  function instancePopBackState() {
+    // پشته ماژول بالاترین handler را pop می‌کند؛ همان را از مجموعه این نمونه
+    // هم بردار تا cleanup بعدی به آن دست نزند.
+    const topHandler = backStack[backStack.length - 1]
+    const didPop = popBackState()
+    if (didPop && topHandler) instanceHandlers.delete(topHandler)
+    return didPop
+  }
+
+  function removeInstanceHandlers() {
+    if (!instanceHandlers.size) return
+    for (const handler of instanceHandlers) removeBackHandler(handler)
+    instanceHandlers.clear()
+    updateTelegramBackButton()
+  }
+
+  function instanceClearBackStack() {
+    removeInstanceHandlers()
+  }
+
   onMounted(() => {
     startListening()
   })
 
   onUnmounted(() => {
-    // فقط stateهای این کامپوننت را پاک کن — نمی‌خواهیم listener سراسری را حذف کنیم
-    // چون ممکن است view دیگری هم ازش استفاده کند
+    // فقط stateهای این کامپوننت را پاک کن — listener سراسری حذف نمی‌شود
+    // چون view دیگری هم ممکن است از آن استفاده کند.
+    removeInstanceHandlers()
   })
 
-  return { pushBackState, popBackState, clearBackStack }
+  return {
+    pushBackState: instancePushBackState,
+    popBackState: instancePopBackState,
+    clearBackStack: instanceClearBackStack,
+  }
 }

@@ -40,7 +40,6 @@ const tradeColorPatterns = [
 
 const modalOverlayAllowlist = new Set([
   'src/components/TradingView.vue',
-  'src/components/UserProfile.vue',
   'src/components/PublicProfile.vue',
 ])
 

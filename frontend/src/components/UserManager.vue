@@ -305,6 +305,8 @@ onUnmounted(() => {
           id="user-directory-search"
           v-model="searchQuery"
           class="user-search-input"
+          type="search"
+          inputmode="search"
           placeholder="نام، نام کاربری یا موبایل..."
         />
         <AppButton type="submit" class="user-search-submit search-submit-btn">
@@ -458,6 +460,12 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+/*
+ * Admin user directory — unified Gold Material Design 3 surface.
+ * All colours resolve to shared `--md-sys-*` / `--md-ext-*` tokens so light and
+ * dark themes both keep AA contrast; structural contracts (container query,
+ * ellipsis rows, Persian type scale) stay intact.
+ */
 .user-manager {
   display: flex;
   flex-direction: column;
@@ -466,6 +474,7 @@ onUnmounted(() => {
   /* Local bridge to the Figma Persian type scale; do not widen V2 scope. */
   font-family: Vazirmatn, Tahoma, Arial, sans-serif;
   font-synthesis: none;
+  color: var(--md-sys-color-on-surface);
 }
 
 .user-search-form {
@@ -488,6 +497,7 @@ onUnmounted(() => {
 .search-submit-btn,
 .user-search-clear {
   flex: 0 0 auto;
+  min-block-size: 48px;
 }
 
 .loading-state {
@@ -536,7 +546,8 @@ onUnmounted(() => {
   justify-content: space-between;
   gap: 0.75rem;
   padding: 0.65rem 1rem 0.75rem;
-  border-top: 1px solid var(--ds-native-hairline);
+  border-top: 1px solid var(--md-sys-color-outline-variant);
+  background: var(--md-sys-color-surface-container-low);
 }
 
 .user-flag-copy {
@@ -544,21 +555,23 @@ onUnmounted(() => {
   min-width: 0;
   flex-direction: column;
   gap: 0.16rem;
-  color: var(--ds-text-secondary);
+  color: var(--md-sys-color-on-surface-variant);
   font-size: var(--ds-font-xs);
 }
 
 .user-flag-copy strong {
-  color: var(--ds-warning-700);
+  color: var(--md-ext-color-warning);
   font-size: var(--ds-font-sm);
 }
 
 .user-flag-copy small {
-  color: var(--ds-text-placeholder);
+  color: var(--md-sys-color-on-surface-variant);
 }
 
 .user-flag-resolve {
   flex: 0 0 auto;
+  min-block-size: 48px;
+  min-inline-size: 48px;
 }
 
 .user-refresh-error {
@@ -567,36 +580,53 @@ onUnmounted(() => {
   justify-content: space-between;
   gap: 0.75rem;
   margin-bottom: 0.5rem;
-  padding: 0.6rem 0;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  color: var(--ds-danger-700);
-  font-size: var(--ds-font-xs);
+  padding: 0.6rem 0.75rem;
+  border: 1px solid var(--md-sys-color-error);
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-sys-color-error-container);
+  color: var(--md-sys-color-on-error-container);
+  font-size: var(--ds-font-sm);
+}
+
+.user-refresh-error :deep(.ui-button) {
+  min-block-size: 48px;
+  color: var(--md-sys-color-on-error-container);
 }
 
 .user-query-stale-notice {
   margin: 0 0 0.5rem;
-  color: var(--ds-text-secondary);
-  font-size: var(--ds-font-xs);
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface-variant);
+  font-size: var(--ds-font-sm);
 }
 
 .no-results {
   padding: 3rem 1rem;
   text-align: center;
-  color: var(--ds-text-placeholder);
+  color: var(--md-sys-color-on-surface-variant);
 }
 
 .user-item {
   width: 100%;
+  min-block-size: 48px;
   appearance: none;
+  background: var(--md-sys-color-surface-container-low);
+  color: var(--md-sys-color-on-surface);
+}
+
+.user-item:focus-visible {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: -2px;
 }
 
 .user-item :deep(.ui-list-item__leading) {
   width: var(--ds-native-row-min-height, 48px);
   height: var(--ds-native-row-min-height, 48px);
-  background: var(--ds-primary-100);
-  color: var(--ds-primary-700);
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
   font-size: 1.2rem;
   font-weight: 800;
 }
@@ -605,7 +635,7 @@ onUnmounted(() => {
   direction: ltr;
   unicode-bidi: isolate;
   font-family: var(--ds-font-mono);
-  color: var(--ds-text-placeholder);
+  color: var(--md-sys-color-on-surface-variant);
 }
 
 .user-item :deep(.ui-list-item__trailing) {
@@ -625,7 +655,7 @@ onUnmounted(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: var(--ds-text-primary);
+  color: var(--md-sys-color-on-surface);
   font-size: 14px;
   font-weight: 600;
   line-height: 24px;
@@ -644,7 +674,7 @@ onUnmounted(() => {
   align-items: center;
   min-height: 18px;
   padding: 1px 7px;
-  border-radius: 999px;
+  border-radius: var(--md-sys-shape-corner-full);
   font-size: 0.62rem;
   font-weight: 900;
   line-height: 1.25;
@@ -652,15 +682,15 @@ onUnmounted(() => {
 }
 
 .relation-badge--owner {
-  border: 1px solid var(--ds-border-medium);
-  background: var(--ds-info-50);
-  color: var(--ds-info-700);
+  border: 1px solid var(--md-ext-color-info);
+  background: var(--md-ext-color-info-container);
+  color: var(--md-ext-color-on-info-container);
 }
 
 .relation-badge--accountant {
-  border: 1px solid var(--ds-primary-200);
-  background: var(--ds-primary-50);
-  color: var(--ds-primary-800);
+  border: 1px solid var(--md-sys-color-primary);
+  background: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
 }
 
 .user-meta {
@@ -675,7 +705,7 @@ onUnmounted(() => {
 
 .chevron-icon {
   flex: 0 0 auto;
-  color: var(--ds-text-disabled);
+  color: var(--md-sys-color-on-surface-variant);
 }
 
 .sr-only {

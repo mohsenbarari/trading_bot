@@ -144,4 +144,91 @@ describe('useBackButton', () => {
     clearBackStack()
     expect(telegramBackButton.offClick).toHaveBeenCalledWith(clickHandler)
   })
+
+  it('stops polling for a Telegram BackButton that never loads after the bounded budget', async () => {
+    vi.useFakeTimers()
+    try {
+      delete (window as any).Telegram
+      let telegramLookups = 0
+      Object.defineProperty(window, 'Telegram', {
+        configurable: true,
+        get() {
+          telegramLookups += 1
+          return undefined
+        },
+      })
+
+      pushBackState(vi.fn())
+      expect(telegramBackButton.onClick).not.toHaveBeenCalled()
+
+      // The full 2s budget (20 attempts at 100ms) must still be spent looking.
+      await vi.advanceTimersByTimeAsync(2000)
+      const lookupsAfterBudget = telegramLookups
+      expect(lookupsAfterBudget).toBeGreaterThanOrEqual(2)
+
+      // Once the budget is exhausted the interval is cleared for good.
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(telegramLookups).toBe(lookupsAfterBudget)
+
+      // A later push may re-arm one more bounded 2s window (still required so a
+      // lazy script load is detected within 200ms), but it can never become an
+      // unbounded forever-poll again: five seconds of a 100ms interval would
+      // add ~50 lookups, one bounded window adds ~22.
+      pushBackState(vi.fn())
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(telegramLookups).toBeLessThan(lookupsAfterBudget + 30)
+    } finally {
+      vi.useRealTimers()
+      delete (window as any).Telegram
+    }
+  })
+
+  it('unmounts only the handlers pushed by its own composable instance', () => {
+    const handlers = {
+      neighbour: vi.fn(),
+      module: vi.fn(),
+      ownerFirst: vi.fn(),
+      ownerSecond: vi.fn(),
+    }
+
+    let neighbourComposable!: ReturnType<typeof useBackButton>
+    const neighbourInstance = defineComponent({
+      setup() {
+        neighbourComposable = useBackButton()
+        return () => h('div')
+      },
+    })
+    const neighbour = mount(neighbourInstance)
+    neighbourComposable.pushBackState(handlers.neighbour)
+
+    // A module-level handler that no composable instance owns.
+    pushBackState(handlers.module)
+
+    let ownerComposable!: ReturnType<typeof useBackButton>
+    const ownerInstance = defineComponent({
+      setup() {
+        ownerComposable = useBackButton()
+        ownerComposable.pushBackState(handlers.ownerFirst)
+        ownerComposable.pushBackState(handlers.ownerSecond)
+        return () => h('div')
+      },
+    })
+    const owner = mount(ownerInstance)
+
+    owner.unmount()
+
+    // The neighbour's handler is still on top of the module-level one: order is
+    // preserved and only the unmounted instance's handlers were dropped.
+    window.dispatchEvent(new PopStateEvent('popstate'))
+    expect(handlers.module).toHaveBeenCalledTimes(1)
+    expect(handlers.ownerFirst).not.toHaveBeenCalled()
+    expect(handlers.ownerSecond).not.toHaveBeenCalled()
+
+    window.dispatchEvent(new PopStateEvent('popstate'))
+    expect(handlers.neighbour).toHaveBeenCalledTimes(1)
+    expect(handlers.ownerFirst).not.toHaveBeenCalled()
+    expect(handlers.ownerSecond).not.toHaveBeenCalled()
+
+    neighbour.unmount()
+  })
 })

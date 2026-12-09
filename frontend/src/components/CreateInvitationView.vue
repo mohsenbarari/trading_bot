@@ -396,7 +396,7 @@ function normalizeMobile(mobile: string): string {
         <AppInput v-model="invite.account_name" id="account_name" type="text" placeholder="مثلاً alireza" required />
       </AppFormField>
       <AppFormField class="form-group" id="mobile_number" label="شماره موبایل (ایران)">
-        <AppInput v-model="invite.mobile_number" id="mobile_number" type="tel" placeholder="09123456789" required />
+        <AppInput v-model="invite.mobile_number" id="mobile_number" type="tel" inputmode="tel" placeholder="09123456789" required />
       </AppFormField>
       <AppFormField class="form-group" id="role" label="نقش">
         <AppSelect v-model="invite.role" id="role" :options="availableRoles" />
@@ -524,11 +524,17 @@ function normalizeMobile(mobile: string): string {
 </template>
 
 <style scoped>
+/*
+ * Invitation manager — unified Gold Material Design 3 surface.
+ * The form card, generated-link card, SMS status box and pending list all sit
+ * on the M3 tonal ladder with `--md-sys-*` / `--md-ext-*` tokens so light and
+ * dark themes keep AA contrast. Every action keeps a >=48px touch target.
+ */
 .invitation-manager {
   display: grid;
   gap: var(--ds-section-gap);
   min-width: 0;
-  color: var(--ds-text-primary);
+  color: var(--md-sys-color-on-surface);
   font-family: Vazirmatn, Tahoma, Arial, sans-serif;
   font-synthesis: none;
 }
@@ -536,9 +542,19 @@ function normalizeMobile(mobile: string): string {
 .invitation-form {
   display: grid;
   gap: var(--ds-section-gap);
+  padding: 1rem;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-sys-color-surface-container-low);
 }
 
-.form-group { margin: 0; }
+.form-group {
+  margin: 0;
+}
+
+.invitation-form :deep(.ui-button) {
+  min-block-size: 48px;
+}
 
 .copy-container {
   display: flex;
@@ -546,50 +562,53 @@ function normalizeMobile(mobile: string): string {
   gap: var(--ds-section-gap);
 }
 
-.result-box.error,
-.success-box,
-.pending-notice,
-.pending-refresh-error,
-.pending-state {
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-}
-
-.result-box.error,
-.pending-refresh-error {
-  border-color: transparent;
-  background: transparent;
-  color: var(--ds-danger-800);
-}
-
 .result-box.error {
-  padding: 0.25rem 0;
+  padding: 0.65rem 0.75rem;
+  border: 1px solid var(--md-sys-color-error);
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-sys-color-error-container);
+  color: var(--md-sys-color-on-error-container);
   font-size: var(--ds-font-sm);
   line-height: 1.75;
   overflow-wrap: anywhere;
 }
 
-.result-box :deep(strong) { color: var(--ds-danger-600); }
+.result-box :deep(strong) {
+  color: var(--md-sys-color-on-error-container);
+}
 
 .success-box {
   display: grid;
   gap: var(--ds-section-gap);
   padding: 1rem;
+  border: 1px solid var(--md-sys-color-primary);
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
+}
+
+.success-box :deep(.ui-button) {
+  min-block-size: 48px;
 }
 
 .result-message,
 .pending-title {
-  color: var(--ds-text-primary);
+  color: var(--md-sys-color-on-surface);
   font-size: var(--ds-font-sm);
   font-weight: 700;
   line-height: 1.7;
 }
 
+.success-box .result-message {
+  color: var(--md-sys-color-on-secondary-container);
+  font-size: var(--ds-font-base);
+  font-weight: 800;
+}
+
 .pending-title { overflow-wrap: anywhere; }
 
 .link-label {
-  color: var(--ds-text-secondary);
+  color: var(--md-sys-color-on-secondary-container);
   font-size: var(--ds-font-xs);
   font-weight: 600;
   line-height: 1.7;
@@ -604,16 +623,24 @@ function normalizeMobile(mobile: string): string {
 .invitation-expiry,
 .sms-status {
   margin: 0;
-  color: var(--ds-text-secondary);
+  color: var(--md-sys-color-on-surface-variant);
   font-size: var(--ds-font-xs);
   line-height: 1.8;
+  overflow-wrap: anywhere;
+}
+
+.success-box .invitation-expiry,
+.success-box .sms-status {
+  color: var(--md-sys-color-on-secondary-container);
 }
 
 .pending-section {
   display: grid;
   gap: var(--ds-section-gap);
-  padding-top: 1.25rem;
-  border-top: 1px solid var(--ds-border-light);
+  padding: 1rem;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-sys-color-surface-container-low);
 }
 
 .pending-header {
@@ -625,29 +652,35 @@ function normalizeMobile(mobile: string): string {
 
 .pending-header h3 {
   margin: 0;
-  color: var(--ds-text-primary);
+  color: var(--md-sys-color-on-surface);
   font-size: var(--ds-font-md, 1rem);
   font-weight: 700;
   line-height: 1.6;
 }
 
-.pending-refresh-btn { flex: 0 0 auto; }
+.pending-refresh-btn {
+  flex: 0 0 auto;
+  min-block-size: 48px;
+}
 
-.pending-error { margin: 0; }
+.pending-error {
+  margin: 0;
+}
 
 .pending-notice,
 .pending-refresh-error,
 .pending-state {
   margin: 0;
-  padding: 0.25rem 0;
+  padding: 0.5rem 0.75rem;
   font-size: var(--ds-font-xs);
   line-height: 1.7;
+  border-radius: var(--md-sys-shape-corner-large);
 }
 
 .pending-notice {
-  border-color: transparent;
-  background: transparent;
-  color: var(--ds-success-800);
+  border: 1px solid var(--md-ext-color-success);
+  background: var(--md-ext-color-success-container);
+  color: var(--md-ext-color-on-success-container);
 }
 
 .pending-refresh-error {
@@ -655,11 +688,19 @@ function normalizeMobile(mobile: string): string {
   align-items: center;
   justify-content: space-between;
   gap: var(--ds-section-gap);
+  border: 1px solid var(--md-sys-color-error);
+  background: var(--md-sys-color-error-container);
+  color: var(--md-sys-color-on-error-container);
+}
+
+.pending-refresh-error :deep(.ui-button) {
+  min-block-size: 48px;
+  color: var(--md-sys-color-on-error-container);
 }
 
 .pending-state {
-  background: var(--ds-bg-inset);
-  color: var(--ds-text-muted);
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface-variant);
   text-align: center;
 }
 
@@ -676,21 +717,23 @@ function normalizeMobile(mobile: string): string {
   border: 0;
   border-radius: 0;
   background: transparent;
-  box-shadow: inset 0 -1px 0 var(--ds-native-hairline);
+  box-shadow: inset 0 -1px 0 var(--md-sys-color-outline-variant);
 }
 
 .pending-row:last-child {
   box-shadow: none;
 }
 
-.pending-main { min-width: 0; }
+.pending-main {
+  min-width: 0;
+}
 
 .pending-meta {
   display: flex;
   flex-wrap: wrap;
   gap: 0.25rem var(--ds-section-gap);
   margin-top: 0.25rem;
-  color: var(--ds-text-muted);
+  color: var(--md-sys-color-on-surface-variant);
   font-size: var(--ds-font-xs);
   line-height: 1.7;
 }
@@ -700,10 +743,16 @@ function normalizeMobile(mobile: string): string {
   margin-top: var(--ds-section-gap);
 }
 
-.pending-copy-btn { width: 100%; }
+.pending-copy-btn {
+  width: 100%;
+  min-block-size: 48px;
+}
 
 .delete-pending-btn {
+  min-block-size: 48px;
+  min-inline-size: 48px;
   min-width: max-content;
+  color: var(--md-sys-color-error);
 }
 
 @media (max-width: 540px) {

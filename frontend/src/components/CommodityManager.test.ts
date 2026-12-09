@@ -188,6 +188,36 @@ describe('CommodityManager.vue', () => {
     delete document.body.dataset.uiOverlayLockCount
   })
 
+  it('filters the commodity list client-side by name or alias and reuses the single empty state', async () => {
+    const wrapper = await mountCommodityManager()
+    await flushPromises()
+
+    const search = wrapper.get('#commodity-directory-search')
+    expect(search.attributes('type')).toBe('search')
+    expect(search.attributes('inputmode')).toBe('search')
+    expect(wrapper.findAll('.list-item-btn')).toHaveLength(2)
+
+    await search.setValue('امامی')
+    await flushPromises()
+    const aliasMatch = wrapper.findAll('.list-item-btn')
+    expect(aliasMatch).toHaveLength(1)
+    expect(aliasMatch[0]!.text()).toContain('امام')
+    expect(commodityManagerMocks.apiFetchMock).toHaveBeenCalledTimes(1)
+
+    await search.setValue('کالای ناموجود')
+    await flushPromises()
+    expect(wrapper.findAll('.list-item-btn')).toHaveLength(0)
+    expect(wrapper.findAll('.ui-empty-state')).toHaveLength(1)
+    expect(wrapper.get('.ui-empty-state').attributes('role')).toBe('status')
+    expect(wrapper.get('.ui-empty-state').text()).toContain('کالایی مطابق جستجو یافت نشد')
+
+    await wrapper.get('.commodity-search-clear').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('.list-item-btn')).toHaveLength(2)
+
+    disposeWrapper(wrapper)
+  })
+
   it('keeps Persian typography scoped to the commodity-manager root without changing text metrics', () => {
     const rootStyle = commodityManagerSource.match(/\.commodity-manager\s*\{([^}]*)\}/)?.[1]
 

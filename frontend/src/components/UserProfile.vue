@@ -427,11 +427,6 @@ const tempTimePart = ref('');
 const blockTimePickerRef = ref<{ modelValue?: unknown } | null>(null);
 const limitTimePickerRef = ref<{ modelValue?: unknown } | null>(null);
 
-// Watch tempTimePart for debugging
-watch(tempTimePart, (newVal, oldVal) => {
-    console.log('tempTimePart changed via watch:', oldVal, '->', newVal);
-});
-
 watch(
   () => [props.user?.max_sessions, props.user?.is_accountant] as const,
   ([value, isAccountant]) => {
@@ -511,10 +506,6 @@ function handleNextStep() {
 }
 
 function handleFinalSubmit() {
-    // Log current state for debugging
-    console.log('tempDatePart before submit:', tempDatePart.value);
-    console.log('tempTimePart before submit:', tempTimePart.value);
-
     if (!tempDatePart.value) {
         if (showBlockDateModal.value) blockError.value = 'لطفاً تاریخ را انتخاب کنید.';
         if (showLimitDateModal.value) limitationsError.value = 'لطفاً تاریخ را انتخاب کنید.';
@@ -529,7 +520,6 @@ function handleFinalSubmit() {
         const pickerRef = showBlockDateModal.value ? blockTimePickerRef.value : limitTimePickerRef.value;
         if (pickerRef && pickerRef.modelValue) {
             const pickerVal = pickerRef.modelValue;
-            console.log('Reading from picker ref:', pickerVal);
             if (typeof pickerVal === 'string') {
                 timePart = pickerVal;
             } else if (pickerVal instanceof Date) {
@@ -541,11 +531,9 @@ function handleFinalSubmit() {
     // Final fallback to current time
     if (!timePart || timePart === '') {
         timePart = moment().format('HH:mm');
-        console.log('Using fallback current time:', timePart);
     }
 
     const finalVal = `${tempDatePart.value} ${timePart}`;
-    console.log('Final Submit (Jalali):', finalVal);
 
     if (showBlockDateModal.value) {
         customDate.value = finalVal;
@@ -556,13 +544,6 @@ function handleFinalSubmit() {
     }
 }
 
-// Legacy handler - can be removed or kept as alias
-// Explicit update handlers to ensure v-model sync works for custom integration
-function updateDatePart(val: unknown) {
-    console.log('updateDatePart received:', val, 'type:', typeof val);
-    // Do NOT modify tempDatePart here - v-model handles it.
-    // This handler is only for logging/debugging.
-}
 
 const roles = [
   { value: 'تماشا', label: 'تماشا' },
@@ -1291,6 +1272,7 @@ async function confirmPendingAction() {
             <AppInput
               v-model.number="editMaxAccountants"
               type="number"
+              inputmode="numeric"
               min="0"
               step="1"
               class="form-input-sm max-accountants-input"
@@ -1306,6 +1288,7 @@ async function confirmPendingAction() {
             <AppInput
               v-model.number="editMaxCustomers"
               type="number"
+              inputmode="numeric"
               min="0"
               step="1"
               class="form-input-sm max-customers-input"
@@ -1337,6 +1320,7 @@ async function confirmPendingAction() {
             <AppInput
               v-model.number="editMaxBlockedUsers"
               type="number"
+              inputmode="numeric"
               min="1"
               max="100"
               step="1"
@@ -1506,7 +1490,6 @@ async function confirmPendingAction() {
     <AppResponsiveDialog
       :open="showBlockModal && canPerformSensitiveAdminActions"
       title="مدت زمان مسدودیت"
-      backdrop-class="modal-overlay"
       panel-class="modal-content"
       @close="closeBlockModal"
     >
@@ -1563,19 +1546,18 @@ async function confirmPendingAction() {
     <AppResponsiveDialog
       :open="showLimitationsModal && canPerformSensitiveAdminActions"
       title="اعمال محدودیت"
-      backdrop-class="modal-overlay"
       panel-class="modal-content"
       @close="closeLimitationsModal"
     >
       <div class="limitations-form">
       <AppFormField v-slot="{ id }" label="مجموع تعداد معاملات:">
-        <AppInput :id="id" v-model.number="limitMaxTrades" class="form-input" type="number" min="0" placeholder="نامحدود (خالی)" :disabled="isUserMutationBusy" />
+        <AppInput :id="id" v-model.number="limitMaxTrades" class="form-input" type="number" inputmode="numeric" min="0" placeholder="نامحدود (خالی)" :disabled="isUserMutationBusy" />
       </AppFormField>
       <AppFormField v-slot="{ id }" label="مجموع تعداد کالای معامله شده:">
-        <AppInput :id="id" v-model.number="limitMaxCommodities" class="form-input" type="number" min="0" placeholder="نامحدود (خالی)" :disabled="isUserMutationBusy" />
+        <AppInput :id="id" v-model.number="limitMaxCommodities" class="form-input" type="number" inputmode="numeric" min="0" placeholder="نامحدود (خالی)" :disabled="isUserMutationBusy" />
       </AppFormField>
       <AppFormField v-slot="{ id }" label="مجموع ارسال لفظ در کانال:">
-        <AppInput :id="id" v-model.number="limitMaxRequests" class="form-input" type="number" min="0" placeholder="نامحدود (خالی)" :disabled="isUserMutationBusy" />
+        <AppInput :id="id" v-model.number="limitMaxRequests" class="form-input" type="number" inputmode="numeric" min="0" placeholder="نامحدود (خالی)" :disabled="isUserMutationBusy" />
       </AppFormField>
 
       <AppFormField v-slot="{ id }" label="مدت زمان محدودیت:">
@@ -1640,12 +1622,9 @@ async function confirmPendingAction() {
     <AppResponsiveDialog
       :open="showBlockDateModal && canPerformSensitiveAdminActions"
       :title="pickerStep === 1 ? 'انتخاب تاریخ' : 'انتخاب ساعت'"
-      backdrop-class="modal-overlay date-modal-overlay"
-      panel-class="modal-content date-modal-content"
-      body-class="date-modal-body"
+      panel-class="modal-content"
       :show-close="false"
       :close-on-backdrop="false"
-      :close-on-escape="false"
       @close="showBlockDateModal = false"
     >
       <div class="date-picker-wrapper">
@@ -1658,7 +1637,6 @@ async function confirmPendingAction() {
           arrow-key-navigation
           :clearable="false"
           :auto-close="false"
-          @change="updateDatePart"
         />
         <!-- Step 2: Time - Using native HTML5 input for reliability -->
         <div v-if="pickerStep === 2" class="native-time-picker">
@@ -1683,12 +1661,9 @@ async function confirmPendingAction() {
     <AppResponsiveDialog
       :open="showLimitDateModal && canPerformSensitiveAdminActions"
       :title="pickerStep === 1 ? 'انتخاب تاریخ' : 'انتخاب ساعت'"
-      backdrop-class="modal-overlay date-modal-overlay"
-      panel-class="modal-content date-modal-content"
-      body-class="date-modal-body"
+      panel-class="modal-content"
       :show-close="false"
       :close-on-backdrop="false"
-      :close-on-escape="false"
       @close="showLimitDateModal = false"
     >
       <div class="date-picker-wrapper">
@@ -1701,7 +1676,6 @@ async function confirmPendingAction() {
           arrow-key-navigation
           :clearable="false"
           :auto-close="false"
-          @change="updateDatePart"
         />
         <!-- Step 2: Time - Using native HTML5 input for reliability -->
         <div v-if="pickerStep === 2" class="native-time-picker">
@@ -1738,283 +1712,111 @@ async function confirmPendingAction() {
   </div>
 </template>
 
-<style>
-/* Integrated Footer Styles */
-.integrated-footer {
-    width: 100%;
-    max-width: 320px;
-    padding: 0.75rem;
-    border-top: 1px solid var(--ds-border-light);
-    background: var(--ds-bg-card);
-    text-align: center;
-    border-bottom-left-radius: var(--ds-radius-md);
-    border-bottom-right-radius: var(--ds-radius-md);
-    margin-top: -5px;
-    z-index: 10;
-    display: flex;
-    justify-content: space-between;
-    gap: 0.625rem;
-}
-
-.integrated-save-btn,
-.integrated-cancel-btn {
-    flex: 1;
-}
-
-/* Native time picker styles */
-.native-time-picker {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    padding: 1.25rem;
-    background: var(--ds-bg-inset);
-    border-radius: var(--ds-radius-md);
-    margin: 0.625rem 0;
-}
-
-.native-time-picker label {
-    font-size: var(--ds-font-lg);
-    font-weight: 800;
-    color: var(--ds-text-primary);
-    margin-bottom: 0.875rem;
-}
-
-.native-time-picker .time-input {
-    font-size: 1.5rem;
-    min-height: 3.5rem;
-    padding: 0.875rem 1.25rem;
-    border: 1.5px solid var(--ds-control-border, var(--ds-border-medium));
-    border-radius: var(--ds-control-radius, 12px);
-    text-align: center;
-    background: var(--ds-control-bg, var(--ds-bg-subtle));
-    color: var(--ds-text-primary);
-    width: auto;
-    min-width: 10rem;
-}
-
-.native-time-picker .time-input:focus-visible {
-    outline: none;
-    border-color: var(--ds-primary-500);
-    box-shadow: var(--ds-focus-ring);
-}
-
-
-/* Hide original actions just in case they appear */
-.vpd-actions {
-    display: none !important;
-}
-
-.vpd-main {
-    height: auto !important;
-    overflow: visible !important;
-    flex: 1 !important;
-}
-
-.vpd-days {
-    height: auto !important;
-    overflow: visible !important;
-    padding-bottom: 10px !important;
-}
-
-/* Hide header submit/check buttons to prevent reset bug */
-.vpd-header button[class*="vpd-"][class$="-btn"] svg {
-    display: block;
-}
-
-/* Specific fix for the top-left button in Time View (which resets date) */
-/* In RTL, :last-child is usually the left-most element in a flex row */
-.vpd-content.vpd-is-time .vpd-header button[class*="vpd-"][class$="-btn"]:last-child,
-.vpd-time .vpd-header button[class*="vpd-"][class$="-btn"]:last-child {
-    display: none !important;
-}
-
-/* Hide any button explicitly named 'submit' or having check icon class in header */
-.vpd-header button[class*="vpd-"][class$="-btn"].vpd-check,
-.vpd-header button[class*="vpd-"][class$="-btn"].vpd-tick {
-    display: none !important;
-}
-
-/* Hide library footer to use custom buttons */
-.vpd-actions {
-    display: none !important;
-}
-
-/* More specific width control to prevent full-width ugly look */
-.date-picker-wrapper {
-    width: 100%;
-    max-width: 320px; /* Force standard calendar width */
-    margin: 0 auto; /* Center it */
-    border-radius: 8px;
-    overflow: hidden;
-    box-shadow: 0 4px 12px rgba(0,0,0,0.1);
-}
-
-.date-modal-content {
-    width: auto !important;
-    min-width: 300px;
-    max-width: 360px !important;
-    padding: 0 !important; /* Remove padding to let picker fill nicely */
-    background: transparent !important; /* Let picker bg show */
-    box-shadow: none !important; /* Remove double shadow */
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-}
-
-.date-modal-overlay {
-    z-index: 2010;
-}
-
-.date-modal-body {
-    width: 100%;
-    padding: 0 !important;
-    overflow: visible !important;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-}
-
-/* Hide redundant input field (white box with date) in inline mode */
-.date-picker-wrapper .vpd-input-group {
-    display: none !important;
-}
-
-.date-modal-content .ui-responsive-dialog__header {
-    background: #fff;
-    width: 100%;
-    text-align: center;
-    padding: 10px;
-    max-width: 320px;
-    border: 0;
-    border-radius: 8px 8px 0 0;
-    justify-content: center;
-}
-
-.date-modal-content .ui-responsive-dialog__header h2 {
-    font-size: 1rem;
-    color: #333;
-}
-
-/* Stronger layout fix for width */
-.vpd-container, .vpd-wrapper {
-    width: 100% !important;
-    max-width: 320px !important;
-    margin: 0 auto !important;
-}
-
-/* Fix for top-left header button in Time View */
-/* Hide ALL icon buttons in header in time view to prevent accidental resets */
-.vpd-content.vpd-is-time .vpd-header button[class*="vpd-"][class$="-btn"],
-.vpd-time .vpd-header button[class*="vpd-"][class$="-btn"] {
-    display: none !important;
-}
-
-/* Just in case, explicit hide for check/tick class if present */
-.vpd-header button[class*="vpd-"][class$="-btn"].vpd-check,
-.vpd-header button[class*="vpd-"][class$="-btn"].vpd-tick {
-    display: none !important;
-}
-
-/* Neutral trigger that looks like an input but acts like a div */
-.custom-date-trigger {
-    display: block;
-    width: 100%;
-    min-height: var(--ds-touch-target);
-    transition: all 0.2s;
-    text-align: center;
-}
-
-.custom-date-trigger:active {
-    background-color: var(--ds-bg-inset);
-    border-color: var(--ds-primary-400);
-}
-
-.date-picker-wrapper {
-    display: flex;
-    justify-content: center;
-    margin-bottom: 20px;
-}
-</style>
-
 <style scoped>
+/*
+ * Admin user profile — unified Gold Material Design 3 surface.
+ * Every value resolves to a shared `--md-sys-*` / `--md-ext-*` token so light
+ * and dark themes both keep >=4.5:1 contrast. The date/time picker styles live
+ * here (scoped) because Vue attaches this component's scope id to the nodes it
+ * places inside `<AppResponsiveDialog>`'s teleported slot — nothing leaks
+ * globally any more.
+ */
 .admin-user-profile {
   display: flex;
   flex-direction: column;
   gap: var(--ds-section-gap);
+  min-inline-size: 0;
+  color: var(--md-sys-color-on-surface);
   font-family: Vazirmatn, Tahoma, Arial, sans-serif;
   font-synthesis: none;
 }
+
 .admin-user-profile > .header-row {
   padding: 0 0 0.25rem;
   background: transparent;
   max-width: none;
 }
+
 .profile-nav-back {
   justify-self: start;
 }
+
 h2 {
   margin: 0;
   font-size: var(--ds-font-lg);
   font-weight: 800;
-  color: var(--ds-text-primary);
+  color: var(--md-sys-color-on-surface);
 }
+
+/* ── Detail card ─────────────────────────────────────────────────────── */
 .profile-details {
   display: grid;
   gap: 0;
-  min-width: 0;
+  min-inline-size: 0;
   overflow: hidden;
-  border-radius: 12px;
-  background: var(--ds-bg-card);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-sys-color-surface-container-low);
 }
+
 .detail-item {
   display: flex;
   justify-content: space-between;
   align-items: center;
   gap: 0.75rem;
-  min-width: 0;
-  min-height: var(--ds-native-row-min-height, 48px);
+  min-inline-size: 0;
+  min-block-size: var(--ds-native-row-min-height, 48px);
   padding: 0.75rem 0.875rem;
-  background: var(--ds-bg-card);
+  background: transparent;
   border: 0;
-  border-block-end: 1px solid var(--ds-native-hairline);
+  border-block-end: 1px solid var(--md-sys-color-outline-variant);
   border-radius: 0;
 }
+
 .detail-item:last-child {
   border-block-end: 0;
 }
+
 .label {
   font-weight: 700;
-  color: var(--ds-text-placeholder);
+  color: var(--md-sys-color-on-surface-variant);
   font-size: var(--ds-font-sm);
+  overflow-wrap: anywhere;
 }
+
 .value {
   font-weight: 700;
-  color: var(--ds-text-primary);
+  color: var(--md-sys-color-on-surface);
   font-size: var(--ds-font-base);
-  min-width: 0;
+  min-inline-size: 0;
   text-align: left;
+  overflow-wrap: anywhere;
 }
+
 .value.code {
   direction: ltr;
   font-family: var(--ds-font-mono);
 }
 
+/* ── Role editor ─────────────────────────────────────────────────────── */
 .edit-section {
-  background: var(--ds-primary-50);
-  padding: 1rem;
-  border-radius: var(--ds-radius-lg);
-  border: 1px solid rgba(245, 158, 11, 0.18);
-  margin-top: 0.25rem;
   display: grid;
   gap: 0.75rem;
+  margin-block-start: 0.25rem;
+  padding: 1rem;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-sys-color-surface-container-low);
 }
+
 .form-select,
 .form-input {
-  width: 100%;
-  min-height: var(--ds-control-min-height, 48px);
+  inline-size: 100%;
+  min-block-size: var(--ds-control-min-height, 48px);
   box-sizing: border-box;
   transition: all 0.2s;
 }
+
 input[type="number"].form-select,
 input[type="number"].form-input {
   -moz-appearance: textfield;
@@ -2022,6 +1824,7 @@ input[type="number"].form-input {
   cursor: text;
   user-select: text;
 }
+
 input[type="number"].form-select::-webkit-outer-spin-button,
 input[type="number"].form-select::-webkit-inner-spin-button,
 input[type="number"].form-input::-webkit-outer-spin-button,
@@ -2031,112 +1834,154 @@ input[type="number"].form-input::-webkit-inner-spin-button {
 }
 
 .action-buttons {
-  margin-top: 0.75rem;
+  margin-block-start: 0.75rem;
 }
 
+/* ── Action cards ────────────────────────────────────────────────────── */
 .profile-menu-card {
   position: relative;
-  margin-top: 0.25rem;
-  padding: 0;
-  border: 0;
-  border-radius: 12px;
-  background: var(--ds-bg-card);
-  box-shadow: none;
   display: flex;
   flex-direction: column;
   gap: 0;
+  margin-block-start: 0.25rem;
+  padding: 0;
   overflow: hidden;
-  min-width: 0;
+  min-inline-size: 0;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-sys-color-surface-container-low);
+  box-shadow: var(--md-sys-elevation-level0);
 }
 
 .profile-user-actions {
-  margin-top: 0.25rem;
+  margin-block-start: 0.25rem;
 }
 
 .profile-control {
-  width: 100%;
-  min-height: var(--ds-native-row-min-height, 48px);
+  inline-size: 100%;
+  min-block-size: var(--ds-native-row-min-height, 48px);
   border: 0;
   border-radius: 0;
-  background: var(--ds-bg-card);
-  box-shadow: inset 0 -1px 0 var(--ds-native-hairline);
+  background: transparent;
+  box-shadow: inset 0 -1px 0 var(--md-sys-color-outline-variant);
   transition: all 0.2s;
 }
 
-.text-red { color: var(--ds-danger-600); font-weight: 800; }
+.profile-control:last-child {
+  box-shadow: none;
+}
 
+.profile-control:focus-visible {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: -2px;
+}
+
+.text-red {
+  color: var(--md-sys-color-error);
+  font-weight: 800;
+}
+
+/* ── Dialogs / duration picker ───────────────────────────────────────── */
 .modal-content {
   text-align: right;
 }
+
 .duration-list {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 0.5rem;
-  margin-bottom: 0.25rem;
+  margin-block-end: 0.25rem;
 }
+
 .duration-btn {
-  width: 100%;
+  inline-size: 100%;
+  min-block-size: 48px;
   white-space: normal;
   transition: all 0.2s;
 }
+
 .duration-list .duration-btn:last-child {
   grid-column: 1 / -1;
 }
-.full-width { width: 100%; }
+
+.full-width {
+  inline-size: 100%;
+}
+
 .custom-date-section {
   display: flex;
   flex-direction: column;
   gap: 0.75rem;
-  margin-bottom: 0.25rem;
+  margin-block-end: 0.25rem;
   text-align: right;
 }
+
 .custom-date-label {
   font-size: var(--ds-font-sm);
   font-weight: 700;
-  color: var(--ds-text-secondary);
+  color: var(--md-sys-color-on-surface-variant);
 }
+
+.custom-date-trigger {
+  display: block;
+  inline-size: 100%;
+  min-block-size: var(--ds-touch-target, 48px);
+  text-align: center;
+  transition: all 0.2s;
+}
+
+.custom-date-trigger:active {
+  background-color: var(--md-sys-color-surface-container-highest);
+  border-color: var(--md-sys-color-primary);
+}
+
 .limitations-form {
   display: grid;
   gap: 0.75rem;
 }
 
+/* ── Usage / restriction readouts ────────────────────────────────────── */
 .limitations-box {
-  background: transparent;
-  border: 0;
-  border-block-start: 1px solid var(--ds-native-hairline);
-  border-radius: 0;
   padding: 0.75rem 0 0;
+  border: 0;
+  border-block-start: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: 0;
+  background: transparent;
 }
+
 .limitations-box h4 {
-  margin: 0 0 0.5rem 0;
-  font-size: var(--ds-font-base);
-  font-weight: 800;
-  color: var(--ds-text-primary);
   display: inline-flex;
   align-items: center;
   gap: 0.35rem;
+  margin: 0 0 0.5rem;
+  font-size: var(--ds-font-base);
+  font-weight: 800;
+  color: var(--md-sys-color-on-surface);
 }
+
 .limit-item {
   display: flex;
   justify-content: space-between;
   gap: 0.75rem;
+  margin-block-end: 0.25rem;
   font-size: var(--ds-font-sm);
-  margin-bottom: 0.25rem;
-  color: var(--ds-text-primary);
+  color: var(--md-sys-color-on-surface);
 }
+
 .limit-expiry {
-  margin-top: 0.5rem;
-  padding-top: 0.5rem;
-  border-top: 1px solid var(--ds-native-hairline);
-  font-size: var(--ds-font-xs);
-  color: var(--ds-text-secondary);
   display: flex;
   justify-content: space-between;
+  margin-block-start: 0.5rem;
+  padding-block-start: 0.5rem;
+  border-block-start: 1px solid var(--md-sys-color-outline-variant);
+  font-size: var(--ds-font-xs);
+  color: var(--md-sys-color-on-surface-variant);
 }
+
 .usage-ratio {
   font-family: 'Vazirmatn', tahoma, sans-serif;
   font-weight: 700;
-  color: var(--ds-text-primary);
+  color: var(--md-sys-color-on-surface);
   direction: ltr;
 }
 
@@ -2148,122 +1993,274 @@ input[type="number"].form-input::-webkit-inner-spin-button {
   border-radius: 0;
   animation: none;
 }
+
 .restriction-countdown {
   background: transparent;
   border: 0;
-  border-block-start: 1px solid var(--ds-native-hairline);
+  border-block-start: 1px solid var(--md-sys-color-outline-variant);
 }
-.countdown-icon { font-size: 1rem; }
-.countdown-label { font-size: var(--ds-font-sm); color: var(--ds-danger-800); }
+
+.countdown-icon {
+  font-size: 1rem;
+}
+
+.countdown-label {
+  font-size: var(--ds-font-sm);
+  color: var(--md-sys-color-error);
+}
+
 .countdown-value {
+  margin-inline-start: auto;
+  padding: 0.25rem 0.625rem;
+  border-radius: var(--md-sys-shape-corner-small, 8px);
+  background: var(--md-sys-color-error-container);
+  color: var(--md-sys-color-on-error-container);
   font-family: 'Vazirmatn', var(--ds-font-mono);
   font-size: var(--ds-font-base);
   font-weight: 700;
-  color: var(--ds-danger-600);
-  background: var(--ds-bg-card);
-  padding: 0.25rem 0.625rem;
-  border-radius: var(--ds-radius-sm);
-  margin-right: auto;
   direction: ltr;
 }
+
 .countdown-inline {
   display: flex;
   align-items: center;
   gap: 0.375rem;
-  margin-top: 0.625rem;
-  padding-top: 0.625rem;
-  border-top: 1px dashed var(--ds-primary-300);
-}
-.countdown-inline .countdown-icon { font-size: 0.8rem; }
-.countdown-inline .countdown-label { font-size: var(--ds-font-xs); color: var(--ds-primary-800); }
-.countdown-inline .countdown-value {
-  font-size: var(--ds-font-sm);
-  font-weight: 700;
-  color: var(--ds-primary-600);
-  background: var(--ds-primary-100);
-  padding: 0.15rem 0.5rem;
-  border-radius: var(--ds-radius-sm);
-}
-@keyframes pulse {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0.85; }
+  margin-block-start: 0.625rem;
+  padding-block-start: 0.625rem;
+  border-block-start: 1px dashed var(--md-sys-color-outline-variant);
 }
 
+.countdown-inline .countdown-icon {
+  font-size: 0.8rem;
+}
+
+.countdown-inline .countdown-label {
+  font-size: var(--ds-font-xs);
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.countdown-inline .countdown-value {
+  padding: 0.15rem 0.5rem;
+  background: var(--md-sys-color-surface-container-highest);
+  color: var(--md-sys-color-on-surface);
+  font-size: var(--ds-font-sm);
+}
+
+@keyframes pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.85;
+  }
+}
+
+/* ── Session / quota configuration ───────────────────────────────────── */
 .sessions-config-box {
-  margin: 0.25rem 0;
-  padding: 0;
-  background: transparent;
-  border: 0;
-  border-radius: 0;
   display: grid;
   gap: 0;
+  margin: 0.25rem 0;
+  padding: 0;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-sys-color-surface-container-low);
+  overflow: hidden;
 }
+
 .admin-sensitive-readonly {
   margin: 0.25rem 0;
-  padding: 0.7rem 0;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  color: var(--ds-text-secondary);
+  padding: 0.7rem 0.875rem;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-sys-color-surface-container-highest);
+  color: var(--md-sys-color-on-surface-variant);
   font-size: var(--ds-font-base);
   line-height: 1.75;
 }
+
 .user-action-feedback {
   margin: 0.25rem 0;
   padding: 0.65rem 0.75rem;
-  border: 1px solid;
-  border-radius: var(--ds-radius-md);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-large);
   font-size: var(--ds-font-sm);
   line-height: 1.7;
   text-align: right;
+  overflow-wrap: anywhere;
 }
+
 .user-action-feedback--success {
-  color: var(--ds-success-800);
-  background: var(--ds-success-50);
-  border-color: rgba(16, 185, 129, 0.28);
+  background: var(--md-ext-color-success-container);
+  border-color: var(--md-ext-color-success);
+  color: var(--md-ext-color-on-success-container);
 }
+
 .user-action-feedback--error {
-  color: var(--ds-danger-800);
-  background: var(--ds-danger-50);
-  border-color: var(--ds-danger-200);
+  background: var(--md-sys-color-error-container);
+  border-color: var(--md-sys-color-error);
+  color: var(--md-sys-color-on-error-container);
 }
+
 .quota-feedback {
-  margin-bottom: 0;
+  margin-block-end: 0;
 }
+
 .sessions-config-box .detail-item {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  background: var(--ds-bg-card);
+  background: transparent;
 }
+
 .owner-limit-row {
-  margin-top: 0;
+  margin-block-start: 0;
 }
+
 .inline-edit {
   display: flex;
   align-items: center;
-  min-width: 0;
+  min-inline-size: 0;
 }
+
 .form-select-sm {
-  min-width: 4.5rem;
+  min-inline-size: 4.5rem;
 }
+
 .form-input-sm {
-  width: 5.5rem;
-  min-height: var(--ds-control-min-height, 48px);
+  inline-size: 5.5rem;
+  min-block-size: var(--ds-control-min-height, 48px);
   text-align: center;
 }
+
 .inline-control.is-disabled {
-  color: var(--ds-danger-800);
-  background: var(--ds-danger-50);
-  border-color: var(--ds-danger-200);
+  background: var(--md-sys-color-error-container);
+  border-color: var(--md-sys-color-error);
+  color: var(--md-sys-color-on-error-container);
 }
+
 .terminate-sessions-row {
   align-items: flex-start;
 }
+
 .admin-lock-note {
+  margin-inline-end: 0.5rem;
   font-size: var(--ds-font-sm);
-  color: var(--ds-text-muted);
-  margin-right: 0.5rem;
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.profile-details-heading {
+  margin: 0;
+  padding: 0.75rem 0.875rem 0.25rem;
+  border-block-start: 1px solid var(--md-sys-color-outline-variant);
+  color: var(--md-sys-color-on-surface-variant);
+  font-size: var(--ds-font-sm);
+  font-weight: 800;
+}
+
+/* ── Teleported date / time picker content ───────────────────────────── */
+.integrated-footer {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.625rem;
+  inline-size: 100%;
+  max-inline-size: 320px;
+  margin-inline: auto;
+  margin-block-start: 0.5rem;
+  padding: 0.75rem;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-sys-color-surface-container-low);
+  text-align: center;
+}
+
+.integrated-save-btn,
+.integrated-cancel-btn {
+  flex: 1 1 auto;
+  min-block-size: 48px;
+}
+
+.native-time-picker {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.875rem;
+  margin: 0.625rem 0;
+  padding: 1.25rem;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-sys-color-surface-container-low);
+}
+
+.native-time-picker label {
+  font-size: var(--ds-font-lg);
+  font-weight: 800;
+  color: var(--md-sys-color-on-surface);
+}
+
+.native-time-picker .time-input {
+  inline-size: auto;
+  min-inline-size: 10rem;
+  min-block-size: 3.5rem;
+  padding: 0.875rem 1.25rem;
+  border: 1.5px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-sys-color-surface-container-highest);
+  color: var(--md-sys-color-on-surface);
+  font-size: 1.5rem;
+  text-align: center;
+}
+
+.native-time-picker .time-input:focus-visible {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: 2px;
+  border-color: var(--md-sys-color-primary);
+}
+
+.date-picker-wrapper {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  inline-size: 100%;
+  max-inline-size: 320px;
+  margin: 0 auto 0.5rem;
+  overflow: hidden;
+  border-radius: var(--md-sys-shape-corner-large);
+}
+
+.date-picker-wrapper :deep(.jalali-calendar-panel) {
+  inline-size: 100%;
+  max-inline-size: 320px;
+  border: 0;
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-sys-color-surface-container-low);
+  box-shadow: var(--md-sys-elevation-level0);
+}
+
+/* The inline calendar already owns its own semantic input group; keep any
+ * upstream `vpd-*` shell inert instead of letting it leak a second surface. */
+.date-picker-wrapper :deep(.vpd-container),
+.date-picker-wrapper :deep(.vpd-wrapper) {
+  inline-size: 100%;
+  max-inline-size: 320px;
+  margin: 0 auto;
+}
+
+.date-picker-wrapper :deep(.vpd-actions) {
+  display: none;
+}
+
+.date-picker-wrapper :deep(.vpd-main) {
+  block-size: auto;
+  overflow: visible;
+  flex: 1;
+}
+
+.date-picker-wrapper :deep(.vpd-days) {
+  block-size: auto;
+  overflow: visible;
+  padding-block-end: 10px;
+}
+
+.date-picker-wrapper :deep(.vpd-input-group) {
+  display: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -2276,6 +2273,7 @@ input[type="number"].form-input::-webkit-inner-spin-button {
   .custom-date-trigger {
     transition: none;
   }
+
   .countdown-box {
     animation: none;
   }
