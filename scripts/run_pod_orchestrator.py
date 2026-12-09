@@ -67,6 +67,9 @@ from core.market_intelligence.pod_orchestrator.pods import (  # noqa: E402
 from core.market_intelligence.pod_orchestrator.replay_10d import (  # noqa: E402
     run_pod_replay_10d,
 )
+from core.market_intelligence.pod_orchestrator.replay_multifold import (  # noqa: E402
+    run_pod_replay_multifold,
+)
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -77,6 +80,17 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--tick", action="store_true", help="run all pods + Layer 1 for the current tick")
     parser.add_argument("--settle-only", action="store_true", help="settle matured scenarios and refresh scoreboard")
     parser.add_argument("--replay-10d", action="store_true", help="run the frozen 10-day OOS replay")
+    parser.add_argument(
+        "--replay-multifold",
+        action="store_true",
+        help="run the zero-leakage multi-fold 20-day suite (walk-forward + block CV)",
+    )
+    parser.add_argument(
+        "--multifold-suite",
+        choices=("both", "walk-forward", "block-cv"),
+        default="both",
+        help="which multi-fold suite to run with --replay-multifold",
+    )
     parser.add_argument("--enable-gpu-ai", action="store_true", help="optional Layer-2 GPU narrative hook")
     parser.add_argument("--gpu-ssh-host", default="local-gpu", help="GPU host alias for Layer 2")
     parser.add_argument("--gpu-model-id", default=DEFAULT_GPU_MODEL_ID)
@@ -309,12 +323,59 @@ def _run_replay(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
     }
 
 
+def _run_replay_multifold(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {
+        "output_dir": output_dir,
+        "ohlcv_db_path": args.ohlcv_db,
+        "suite": str(args.multifold_suite),
+        "n_jobs": int(args.n_jobs),
+    }
+    if args.snapshot:
+        kwargs["snapshot_path"] = args.snapshot
+    report = run_pod_replay_multifold(**kwargs)
+    walk_forward = report.get("walk_forward_20d") or {}
+    block_cv = report.get("block_cv_20d") or {}
+
+    def _summary(block: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "n_scored_rows": block.get("n_scored_rows"),
+            "n_folds": block.get("n_folds"),
+            "causal": block.get("causal"),
+            "stability": block.get("stability"),
+            "pooled_overall": (block.get("pooled_overall") or {}).get("models"),
+            "bootstrap_95": block.get("bootstrap_95"),
+            "skipped_folds": block.get("skipped_folds"),
+        }
+
+    return {
+        "mode": "replay-multifold",
+        "status": report.get("status"),
+        "suite": str(args.multifold_suite),
+        "environment": report.get("environment"),
+        "walk_forward_20d": _summary(walk_forward) if walk_forward else None,
+        "block_cv_20d": _summary(block_cv) if block_cv else None,
+        "outputs": report.get("outputs")
+        or [
+            str(output_dir / "pod_replay_multifold_report.json"),
+            str(output_dir / "pod_replay_multifold_report.md"),
+        ],
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    if not any((args.tick, args.settle_only, args.train_bundles, args.replay_10d)):
+    if not any(
+        (
+            args.tick,
+            args.settle_only,
+            args.train_bundles,
+            args.replay_10d,
+            args.replay_multifold,
+        )
+    ):
         args.tick = True
 
     summaries: list[dict[str, Any]] = []
@@ -326,6 +387,8 @@ def main(argv: list[str] | None = None) -> int:
         summaries.append(_run_settle(args, output_dir))
     if args.replay_10d:
         summaries.append(_run_replay(args, output_dir))
+    if args.replay_multifold:
+        summaries.append(_run_replay_multifold(args, output_dir))
 
     print(json.dumps(summaries, ensure_ascii=False, indent=2, default=str))
     return 0

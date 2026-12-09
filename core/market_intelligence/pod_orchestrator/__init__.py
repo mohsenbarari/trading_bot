@@ -11,6 +11,8 @@ Public surface:
 * :mod:`central_layer1` - Layer-1 force synthesis + conflict detector + scenarios
 * :mod:`central_layer2` - Layer-2 local GPU analyst + anti-hallucination verifier
 * :mod:`replay_10d` - strict frozen 10-day OOS replay of Layer 1
+* :mod:`replay_multifold` - zero-leakage multi-fold 20-day suite (walk-forward
+  + purged block CV) of the whole V2 bus
 """
 
 from core.market_intelligence.pod_orchestrator.bus import (
@@ -91,6 +93,9 @@ from core.market_intelligence.pod_orchestrator.pods import (
 from core.market_intelligence.pod_orchestrator.replay_10d import (
     REPLAY_CUTOFF_EPOCH,
     run_pod_replay_10d,
+)
+from core.market_intelligence.pod_orchestrator.replay_multifold import (
+    run_pod_replay_multifold,
 )
 from core.market_intelligence.pod_orchestrator.specialists_v2 import (
     CROSS_ASSET_FEATURE_NAMES,
@@ -184,6 +189,7 @@ __all__ = [
     "run_offer_microstructure_pod",
     "run_orderflow_rent_pod",
     "run_pod_replay_10d",
+    "run_pod_replay_multifold",
     "run_price_anchor_pod",
     "run_regime_time_pod",
     "run_structure_global_pod",
