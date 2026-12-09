@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import { useOverlayA11y } from './ui/useOverlayA11y'
 
 type Candidate = {
   commodity_id: number
@@ -33,6 +34,15 @@ const canEditSuggestion = computed(() => {
   return (props.editCandidates ?? []).some((candidate) => candidate.commodity_id !== suggestedId)
 })
 
+const dialogRef = ref<HTMLElement | null>(null)
+const selectorOpen = computed(() => true)
+const { titleId } = useOverlayA11y({
+  open: selectorOpen,
+  description: computed(() => undefined),
+  containerRef: dialogRef,
+  close: () => emit('cancel'),
+})
+
 watch(
   () => [props.candidates, props.startEditing] as const,
   () => {
@@ -52,15 +62,23 @@ function selectCandidate(candidate: Candidate) {
 
 <template>
   <div class="commodity-inference-overlay" @click.self="emit('cancel')">
-    <section class="commodity-inference-card" data-test="commodity-inference-selector" role="dialog" aria-modal="true" aria-labelledby="commodity-inference-title">
+    <section
+      ref="dialogRef"
+      class="commodity-inference-card"
+      data-test="commodity-inference-selector"
+      role="dialog"
+      aria-modal="true"
+      :aria-labelledby="titleId"
+      tabindex="-1"
+    >
       <div class="commodity-inference-heading">
         <div>
           <p>تشخیص کالا</p>
-          <h2 id="commodity-inference-title">
+          <h2 :id="titleId">
             {{ isSingleSuggestion ? 'کالای پیشنهادی' : 'کالا را انتخاب کنید' }}
           </h2>
         </div>
-        <button type="button" aria-label="بستن" @click="emit('cancel')">×</button>
+        <button type="button" class="commodity-inference-close" aria-label="بستن" @click="emit('cancel')">×</button>
       </div>
       <p class="commodity-inference-copy">
         <template v-if="editing">کالای درست را از گزینه‌های نزدیک به قیمت لفظ (تا ۱۰٪ اختلاف) انتخاب کنید.</template>
@@ -107,28 +125,206 @@ function selectCandidate(candidate: Candidate) {
         >
           ویرایش
         </button>
-        <button type="button" data-test="commodity-inference-cancel" @click="emit('cancel')">انصراف</button>
+        <button type="button" class="commodity-inference-cancel" data-test="commodity-inference-cancel" @click="emit('cancel')">انصراف</button>
       </div>
     </section>
   </div>
 </template>
 
 <style scoped>
-.commodity-inference-overlay { position: fixed; inset: 0; z-index: 1200; display: flex; align-items: center; justify-content: center; padding: 1rem; background: rgba(15, 23, 42, .52); backdrop-filter: blur(10px); }
-.commodity-inference-card { width: min(100%, 31rem); padding: 1.25rem; border: 1px solid var(--ds-border-light, #e2e8f0); border-radius: 1.25rem; background: var(--ds-bg-card, #fff); box-shadow: 0 28px 80px rgba(15, 23, 42, .24); }
-.commodity-inference-heading { display: flex; justify-content: space-between; gap: 1rem; }
-.commodity-inference-heading p { margin: 0 0 .2rem; color: var(--ds-accent, #b45309); font-size: .8rem; font-weight: 700; }
-.commodity-inference-heading h2 { margin: 0; color: var(--ds-text-primary, #0f172a); font-size: 1.05rem; }
-.commodity-inference-heading button { width: 2rem; height: 2rem; border: 1px solid var(--ds-border-light, #e2e8f0); border-radius: 50%; background: transparent; font-size: 1.2rem; }
-.commodity-inference-copy { margin: 1rem 0; color: var(--ds-text-secondary, #475569); font-size: .9rem; line-height: 1.8; }
-.commodity-inference-hint { display: block; margin-top: .3rem; font-size: .8rem; }
-.commodity-inference-suggestion { display: grid; place-items: center; min-height: 5rem; padding: 1rem; border: 1px solid var(--ds-primary, #2563eb); border-radius: .9rem; background: var(--ds-primary-50, #eff6ff); color: var(--ds-text-primary, #0f172a); }
-.commodity-inference-suggestion strong { font-size: 1.15rem; }
-.commodity-inference-options { display: grid; gap: .65rem; }
-.commodity-inference-option { display: grid; gap: .25rem; width: 100%; min-height: 2.75rem; padding: .7rem .9rem; border: 1px solid var(--ds-border-light, #e2e8f0); border-radius: .8rem; background: var(--ds-bg-page, #f8fafc); text-align: right; color: var(--ds-text-primary, #0f172a); cursor: pointer; }
-.commodity-inference-option:hover { border-color: var(--ds-primary, #2563eb); background: var(--ds-primary-50, #eff6ff); }
-.commodity-inference-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: .65rem; margin-top: 1.15rem; }
-.commodity-inference-actions button { min-height: 2.75rem; padding: .6rem .9rem; border: 1px solid var(--ds-border-light, #e2e8f0); border-radius: .65rem; background: transparent; color: var(--ds-text-secondary, #475569); }
-.commodity-inference-actions .commodity-inference-confirm { border-color: var(--ds-primary, #2563eb); background: var(--ds-primary, #2563eb); color: #fff; }
-.commodity-inference-actions .commodity-inference-edit { border-color: var(--ds-primary, #2563eb); color: var(--ds-primary, #2563eb); }
+.commodity-inference-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  padding: 0;
+  background: var(--md-sys-color-scrim);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+
+.commodity-inference-card {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-height: 90dvh;
+  overflow-y: auto;
+  padding: 1.15rem 1.1rem calc(1.15rem + env(safe-area-inset-bottom, 0px));
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-block-end: 0;
+  border-radius: 28px 28px 0 0;
+  background: var(--md-sys-color-surface-container-low);
+  box-shadow: var(--md-sys-elevation-level3);
+  color: var(--md-sys-color-on-surface);
+}
+
+.commodity-inference-card:focus-visible {
+  outline: 2px solid var(--ds-primary-800);
+  outline-offset: 2px;
+}
+
+@media (min-width: 640px) {
+  .commodity-inference-overlay {
+    align-items: center;
+    padding: 1rem;
+  }
+
+  .commodity-inference-card {
+    width: min(100%, 31rem);
+    padding-bottom: 1.15rem;
+    border-radius: 28px;
+    border-block-end: 1px solid var(--md-sys-color-outline-variant);
+  }
+}
+
+.commodity-inference-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.commodity-inference-heading p {
+  margin: 0 0 0.2rem;
+  color: var(--md-sys-color-primary);
+  font-size: 0.8rem;
+  font-weight: 700;
+}
+
+.commodity-inference-heading h2 {
+  margin: 0;
+  color: var(--md-sys-color-on-surface);
+  font-size: 1.05rem;
+  font-weight: 800;
+}
+
+.commodity-inference-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 48px;
+  min-height: 48px;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--md-sys-color-surface-container);
+  color: var(--md-sys-color-on-surface-variant);
+  font-size: 1.2rem;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.commodity-inference-close:focus-visible,
+.commodity-inference-option:focus-visible,
+.commodity-inference-actions button:focus-visible {
+  outline: 2px solid var(--ds-primary-800);
+  outline-offset: 2px;
+}
+
+.commodity-inference-copy {
+  margin: 1rem 0;
+  color: var(--md-sys-color-on-surface-variant);
+  font-size: 0.9rem;
+  line-height: 1.8;
+}
+
+.commodity-inference-hint {
+  display: block;
+  margin-top: 0.3rem;
+  font-size: 0.8rem;
+}
+
+.commodity-inference-suggestion {
+  display: grid;
+  place-items: center;
+  min-height: 5rem;
+  padding: 1rem;
+  border: 1px solid color-mix(in srgb, var(--md-sys-color-primary) 42%, transparent);
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
+}
+
+.commodity-inference-suggestion strong {
+  font-size: 1.15rem;
+}
+
+.commodity-inference-options {
+  display: grid;
+  gap: 0.65rem;
+}
+
+.commodity-inference-option {
+  display: grid;
+  gap: 0.25rem;
+  width: 100%;
+  min-width: 48px;
+  min-height: 48px;
+  padding: 0.7rem 0.9rem;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-sys-color-surface-container);
+  text-align: right;
+  color: var(--md-sys-color-on-surface);
+  cursor: pointer;
+  transition: background 0.18s ease, border-color 0.18s ease;
+}
+
+.commodity-inference-option:hover {
+  border-color: color-mix(in srgb, var(--md-sys-color-primary) 42%, transparent);
+  background: var(--md-sys-color-surface-container-high);
+}
+
+.commodity-inference-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.65rem;
+  margin-top: 1.15rem;
+}
+
+.commodity-inference-actions button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 48px;
+  min-height: 48px;
+  padding: 0.6rem 0.9rem;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-large);
+  background: transparent;
+  color: var(--md-sys-color-on-surface-variant);
+  font-weight: 800;
+  cursor: pointer;
+  transition: filter 0.18s ease, background 0.18s ease;
+}
+
+.commodity-inference-actions .commodity-inference-confirm {
+  border-color: transparent;
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
+  box-shadow: var(--md-sys-elevation-level1);
+}
+
+.commodity-inference-actions .commodity-inference-edit {
+  border-color: color-mix(in srgb, var(--md-sys-color-primary) 32%, transparent);
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
+}
+
+.commodity-inference-actions button:hover {
+  filter: brightness(1.04);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .commodity-inference-overlay,
+  .commodity-inference-card,
+  .commodity-inference-option,
+  .commodity-inference-close,
+  .commodity-inference-actions button {
+    transition: none;
+    animation: none;
+  }
+}
 </style>

@@ -38,6 +38,8 @@ import {
   MARKET_HISTORY_UNIFORM_LIVE_KIND,
   MARKET_SECURITY_TYPE_ONLY_ALLOWED_PATHS,
   MARKET_SECURITY_TYPE_ONLY_KIND,
+  NATIVE_M3_MARKET_KIND,
+  NATIVE_M3_MARKET_EVIDENCE,
   MARKET_OVERTIME_REQUESTER_ACK_ALLOWED_PATHS,
   MARKET_OVERTIME_REQUESTER_ACK_KIND,
   STAGE6_MESSENGER_URL_PRIVACY_ALLOWED_PATHS,
@@ -74,8 +76,7 @@ import {
 } from './lib/stage4-protected-surface-guard.mjs'
 import {
   DASHBOARD_MARKET_REGION_PATH,
-  DASHBOARD_MARKET_REGION_SHA256,
-  dashboardMarketRegionEvidence,
+  resolveDashboardMarketRegionDisposition,
 } from './lib/stage3-protected-region-guard.mjs'
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url))
@@ -100,14 +101,9 @@ try {
     readFileEntries(repoRoot, ownedPaths.messenger),
   )
 
-  const dashboard = dashboardMarketRegionEvidence(
+  const dashboard = resolveDashboardMarketRegionDisposition(
     readRepoFile(DASHBOARD_MARKET_REGION_PATH, 'utf8'),
-  )
-  if (dashboard.sha256 !== DASHBOARD_MARKET_REGION_SHA256) {
-    throw new Error(
-      `Home market region drift: ${DASHBOARD_MARKET_REGION_SHA256} -> ${dashboard.sha256}`,
-    )
-  }
+  ).evidence
 
   const adminMessages = resolveAdminMessagesDisposition(readRepoFile(ADMIN_MESSAGES_PATH))
   const tradingSettings = resolveTradingSettingsDisposition(readRepoFile(TRADING_SETTINGS_PATH))
@@ -193,6 +189,10 @@ try {
   } else if (market.kind === MARKET_HISTORY_UNIFORM_LIVE_KIND) {
     console.log(
       `PASS Market uniform live-history disposition (exact ${MARKET_HISTORY_UNIFORM_LIVE_ALLOWED_PATHS.length}-file overlay; ${market.evidence.count} files, ${market.evidence.contentBytes} bytes, ${market.evidence.pathSetSha256}, ${market.evidence.sha256})`,
+    )
+  } else if (market.kind === NATIVE_M3_MARKET_KIND) {
+    console.log(
+      `PASS ${NATIVE_M3_MARKET_KIND} (exact ${NATIVE_M3_MARKET_EVIDENCE.count}-file Gold M3 Market overlay; ${market.evidence.count} files, ${market.evidence.contentBytes} bytes, ${market.evidence.pathSetSha256}, ${market.evidence.sha256})`,
     )
   } else if (market.kind === MARKET_SECURITY_TYPE_ONLY_KIND) {
     console.log(

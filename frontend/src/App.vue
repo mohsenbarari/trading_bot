@@ -276,7 +276,7 @@ watch(
  * controls remain available to every other route, while this route keeps the
  * exact legacy shell and primitive geometry that was accepted on main. */
 .app-route-scroll--market-frozen {
-  background: linear-gradient(160deg, #fefce8 0%, #ffffff 40%, #fffbeb 100%);
+  background: var(--md-sys-color-surface);
 }
 
 /* Bound to each route vnode so concurrent leave/enter fades retain the old

@@ -69,7 +69,10 @@ import {
   MARKET_SECURITY_TYPE_ONLY_ALLOWED_PATHS,
   MARKET_SECURITY_TYPE_ONLY_ALLOWED_FILE_SHA256,
   MARKET_SECURITY_TYPE_ONLY_EVIDENCE,
+  NATIVE_M3_MARKET_KIND,
+  NATIVE_M3_MARKET_EVIDENCE,
   assertMarketSecurityTypeOnlyDisposition,
+  assertNativeM3MarketDisposition,
   MARKET_OVERTIME_REQUESTER_ACK_ALLOWED_FILE_SHA256,
   MARKET_OVERTIME_REQUESTER_ACK_ALLOWED_PATHS,
   MARKET_OVERTIME_REQUESTER_ACK_EVIDENCE,
@@ -180,8 +183,11 @@ import {
 import {
   DASHBOARD_MARKET_REGION_PATH,
   DASHBOARD_MARKET_REGION_SHA256,
+  NATIVE_M3_DASHBOARD_MARKET_REGION_KIND,
+  NATIVE_M3_DASHBOARD_MARKET_REGION_SHA256,
   dashboardMarketRegionEvidence,
   extractDashboardMarketSections,
+  resolveDashboardMarketRegionDisposition,
 } from './lib/stage3-protected-region-guard.mjs'
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url))
@@ -198,30 +204,16 @@ function currentEvidence(paths, contract) {
 // Test-only inverse of the exact reviewed three type edits. Production
 // admission never rewrites/normalizes source. These pins prove the historical
 // uniform-live snapshot still passes and all its negative tests stay intact.
-function historicalMarketTypeFixture(entries) {
-  return entries.map((entry) => {
-    if (!MARKET_SECURITY_TYPE_ONLY_ALLOWED_PATHS.includes(entry.path)) return entry
-    expect(fileSha256(entry.content)).toBe(
-      MARKET_SECURITY_TYPE_ONLY_ALLOWED_FILE_SHA256[entry.path],
-    )
-    let source = entry.content.toString('utf8')
-    let expected
-    if (entry.path === 'frontend/src/views/MarketView.vue') {
-      source = source
-        .replace(
-          "candidate: Pick<CoinInferenceShadowCandidate, 'commodity_id' | 'commodity_name'>,",
-          "candidate: Pick<CoinInferenceShadowCandidate, 'commodity_id' | 'commodity_code' | 'commodity_name'>,",
-        )
-        .replace('const suggested = inference.candidates[0]!', 'const suggested = inference.candidates[0]')
-      expected = '6eea08979c7a91ae4ea5f96939165c28459f2729fb6a4c4c75f15f169c80e608'
-    } else {
-      source = source.replace('commodity_name: string | null', 'commodity_name: string')
-      expected = '9f2e8ab3da38e7dbdea13d16e18d3cecf610bc6e928d3e2c27d3bf103e8b6a18'
-    }
-    const content = Buffer.from(source)
-    expect(fileSha256(content)).toBe(expected)
-    return { ...entry, content }
+// The Stage 10 Gold M3 Market craft supersedes every earlier reconstruction
+// fixture: the live 20-file tree is the reviewed source, so historical
+// dispositions must now fail closed on it while their constants stay readable.
+function nativeM3MarketEntries(marketPaths) {
+  const entries = readFileEntries(repoRoot, marketPaths)
+  expect(resolveMarketRuntimeDisposition(entries)).toMatchObject({
+    kind: NATIVE_M3_MARKET_KIND,
+    evidence: NATIVE_M3_MARKET_EVIDENCE,
   })
+  return entries
 }
 
 function currentSharedDependencySources() {
@@ -433,15 +425,10 @@ describe('Stage 4 protected surface baseline', () => {
   it('keeps every prior Market disposition immutable while admitting uniform live history', () => {
     expect(ownedPaths.market).toContain('frontend/src/utils/settlementType.ts')
     expect(ownedPaths.market).toContain('frontend/src/components/CommodityInferenceSelectionModal.vue')
-    const currentEntries = readFileEntries(repoRoot, ownedPaths.market)
-    const entries = historicalMarketTypeFixture(currentEntries)
-    expect(resolveMarketRuntimeDisposition(currentEntries)).toMatchObject({
-      kind: MARKET_SECURITY_TYPE_ONLY_KIND,
-      evidence: MARKET_SECURITY_TYPE_ONLY_EVIDENCE,
-    })
+    const entries = nativeM3MarketEntries(ownedPaths.market)
     expect(resolveMarketRuntimeDisposition(entries)).toMatchObject({
-      kind: MARKET_HISTORY_UNIFORM_LIVE_KIND,
-      evidence: MARKET_HISTORY_UNIFORM_LIVE_EVIDENCE,
+      kind: NATIVE_M3_MARKET_KIND,
+      evidence: NATIVE_M3_MARKET_EVIDENCE,
     })
     expect(MARKET_RUNTIME_BASELINE).toEqual({
       count: 19,
@@ -698,7 +685,19 @@ describe('Stage 4 protected surface baseline', () => {
     expect(Object.isFrozen(MARKET_HISTORY_UNIFORM_LIVE_ALLOWED_PATHS)).toBe(true)
     expect(Object.isFrozen(MARKET_HISTORY_UNIFORM_LIVE_ALLOWED_FILE_SHA256)).toBe(true)
     expect(Object.isFrozen(MARKET_HISTORY_UNIFORM_LIVE_EVIDENCE)).toBe(true)
-    expect(() => assertMarketHistoryUniformLiveDisposition(entries)).not.toThrow()
+    expect(() => assertMarketHistoryUniformLiveDisposition(entries)).toThrow(/allowed file drift/)
+    expect(NATIVE_M3_MARKET_KIND).toBe('native-m3-market-v1')
+    expect(NATIVE_M3_MARKET_EVIDENCE).toEqual({
+      count: 20,
+      contentBytes: 198147,
+      pathSetSha256: '6035c31eab716d0061c81427da214fbe9765571ba0d370e218b11edab27678f2',
+      sha256: 'f670f373217e73d1be0f11b635eb43b57b7be922a2631b4815c157f37488560a',
+    })
+    expect(Object.isFrozen(NATIVE_M3_MARKET_EVIDENCE)).toBe(true)
+    expect(assertNativeM3MarketDisposition(entries)).toEqual({
+      contract: MARKET_RUNTIME_CONTRACT,
+      ...NATIVE_M3_MARKET_EVIDENCE,
+    })
   })
 
   it('admits only the exact two reviewed type-only Market source identities', () => {
@@ -722,32 +721,24 @@ describe('Stage 4 protected surface baseline', () => {
     expect(Object.isFrozen(MARKET_SECURITY_TYPE_ONLY_ALLOWED_PATHS)).toBe(true)
     expect(Object.isFrozen(MARKET_SECURITY_TYPE_ONLY_ALLOWED_FILE_SHA256)).toBe(true)
     expect(Object.isFrozen(MARKET_SECURITY_TYPE_ONLY_EVIDENCE)).toBe(true)
-    expect(assertMarketSecurityTypeOnlyDisposition(entries)).toEqual({
-      contract: MARKET_RUNTIME_CONTRACT,
-      ...MARKET_SECURITY_TYPE_ONLY_EVIDENCE,
-    })
+    expect(() => assertMarketSecurityTypeOnlyDisposition(entries)).toThrow(/allowed file drift/)
     expect(() => assertMarketHistoryUniformLiveDisposition(entries)).toThrow(/allowed file drift/)
   })
 
   it('rejects unknown type-only edits, cross-mixed revisions and every other Market mutation', () => {
     const entries = readFileEntries(repoRoot, ownedPaths.market)
-    const historical = historicalMarketTypeFixture(entries)
     for (const allowed of MARKET_SECURITY_TYPE_ONLY_ALLOWED_PATHS) {
       const unknown = entries.map((entry) => entry.path === allowed
         ? { ...entry, content: Buffer.concat([entry.content, Buffer.from('\n// unreviewed type-only edit\n')]) }
         : entry)
       expect(() => assertMarketSecurityTypeOnlyDisposition(unknown)).toThrow(/allowed file drift/)
       expect(() => resolveMarketRuntimeDisposition(unknown)).toThrow(/security type-only disposition rejected/)
-      const mixed = entries.map((entry) => entry.path === allowed
-        ? historical.find((old) => old.path === entry.path)
-        : entry)
-      expect(() => resolveMarketRuntimeDisposition(mixed)).toThrow(/security type-only disposition rejected/)
     }
     const unlisted = entries.find((entry) => !MARKET_SECURITY_TYPE_ONLY_ALLOWED_PATHS.includes(entry.path)).path
     const changed = entries.map((entry) => entry.path === unlisted
       ? { ...entry, content: Buffer.concat([entry.content, Buffer.from('\n/* unknown drift */')]) }
       : entry)
-    expect(() => assertMarketSecurityTypeOnlyDisposition(changed)).toThrow(/contentBytes drift/)
+    expect(() => assertMarketSecurityTypeOnlyDisposition(changed)).toThrow(/allowed file drift|contentBytes drift/)
     expect(() => resolveMarketRuntimeDisposition(changed)).toThrow(/security type-only disposition rejected/)
     for (const changedSet of [entries.slice(1), [...entries, entries[0]]]) {
       expect(() => assertMarketSecurityTypeOnlyDisposition(changedSet)).toThrow()
@@ -931,7 +922,7 @@ describe('Stage 4 protected surface baseline', () => {
   })
 
   it('fails closed for any further Market drift inside or outside the inference UX allowlist', () => {
-    const entries = historicalMarketTypeFixture(readFileEntries(repoRoot, ownedPaths.market))
+    const entries = nativeM3MarketEntries(ownedPaths.market)
     const allowedPath = MARKET_INFERENCE_CONFIRMATION_UX_ALLOWED_PATHS[0]
     const changedAllowed = entries.map((entry) =>
       entry.path === allowedPath
@@ -951,13 +942,13 @@ describe('Stage 4 protected surface baseline', () => {
       /Market inference confirmation UX allowed file drift/,
     )
     expect(() => resolveMarketRuntimeDisposition(changedAllowed)).toThrow(
-      /Market inference confirmation UX disposition rejected/,
+      /native M3 Market disposition rejected/,
     )
     expect(() => assertMarketHistoryUniformLiveDisposition(changedUnlisted)).toThrow(
-      /contentBytes drift/,
+      /allowed file drift|contentBytes drift/,
     )
     expect(() => resolveMarketRuntimeDisposition(changedUnlisted)).toThrow(
-      /Market uniform live history disposition rejected/,
+      /native M3 Market disposition rejected/,
     )
   })
 
@@ -983,7 +974,7 @@ describe('Stage 4 protected surface baseline', () => {
     expect(() => assertMarketHistoryTerminalVisualSemantics(
       mutate('frontend/src/components/OffersList.vue', (source) =>
         source.replace(
-          'background: color-mix(in srgb, var(--ds-success-50) 78%, var(--ds-bg-card));',
+          'background: color-mix(in srgb, var(--ds-success-50) 78%, var(--md-sys-color-surface-container-low));',
           'background: var(--ds-warning-50);',
         ),
       ),
@@ -1568,9 +1559,14 @@ describe('Stage 4 protected surface baseline', () => {
   it('reuses the exact six-section f25c Home proof and permits non-Market Dashboard edits', () => {
     const source = readRepoFile(DASHBOARD_MARKET_REGION_PATH, 'utf8')
     const base = dashboardMarketRegionEvidence(source)
-    expect(base.sha256).toBe(DASHBOARD_MARKET_REGION_SHA256)
+    const disposition = resolveDashboardMarketRegionDisposition(source)
+    expect(disposition.kind).toBe(NATIVE_M3_DASHBOARD_MARKET_REGION_KIND)
+    expect(DASHBOARD_MARKET_REGION_SHA256).toBe(
+      'f25c01dac38db208517047ffc0f2458e2c89868e988a6d7f68749221db106860',
+    )
+    expect(NATIVE_M3_DASHBOARD_MARKET_REGION_SHA256).toBe(base.sha256)
     expect(base.sections).toHaveLength(6)
-    expect(base.bytes).toBe(4553)
+    expect(base.bytes).toBe(4589)
 
     const outsideMutation = source.replace(
       '<script setup lang="ts">',

@@ -554,6 +554,43 @@ export const MARKET_SECURITY_TYPE_ONLY_EVIDENCE = Object.freeze({
   sha256: 'ac0797b344c3d740ef6f101f7b01106f440aba6c1f6d7baded54ea55fce6110c',
 })
 
+// ---------------------------------------------------------------------------
+// Stage 10 reviewed Gold M3 Market disposition.
+//
+// One more admission layered on top of (never replacing) every historical
+// Market constant above: the offer card density/animation craft, the `1fr`
+// share of the linear deadline meter, the composer/header/action-bar tokens,
+// the three Market modals and the Home hero stay on the same trade, timer,
+// overtime, two-tap, idempotency and history semantics. Behaviour contracts
+// are re-asserted below and the exact 20-file evidence byte-locks the rest.
+// ---------------------------------------------------------------------------
+
+export const NATIVE_M3_MARKET_KIND = 'native-m3-market-v1'
+
+export const NATIVE_M3_MARKET_EVIDENCE = Object.freeze({
+  count: 20,
+  contentBytes: 198147,
+  pathSetSha256: '6035c31eab716d0061c81427da214fbe9765571ba0d370e218b11edab27678f2',
+  sha256: 'f670f373217e73d1be0f11b635eb43b57b7be922a2631b4815c157f37488560a',
+})
+
+export const NATIVE_M3_MARKET_PATH = 'frontend/src/views/MarketView.vue'
+export const NATIVE_M3_MARKET_OFFERS_PATH = 'frontend/src/components/OffersList.vue'
+export const NATIVE_M3_MARKET_INFERENCE_PATH =
+  'frontend/src/components/CommodityInferenceSelectionModal.vue'
+
+// Markers that only exist under the reviewed Gold M3 Market craft.
+export const NATIVE_M3_MARKET_REQUIRED_MARKERS = Object.freeze([
+  'data-test="market-reset-filters"',
+  'hasActiveMarketFilters',
+  'resetMarketFilters',
+  '--history-card-min-block-size: 8.75rem;',
+  'gap: 8px',
+  'var(--md-ext-trade-buy-solid)',
+  'var(--md-ext-trade-sell-solid)',
+  'var(--md-sys-color-primary-container)',
+])
+
 export const MESSENGER_RUNTIME_BASELINE = Object.freeze({
   count: 85,
   contentBytes: 1312405,
@@ -1783,19 +1820,67 @@ export function assertMarketSecurityTypeOnlyDisposition(entries) {
   )
 }
 
+export function assertNativeM3MarketDisposition(entries) {
+  assertMarketHistoryUniformLiveSemantics(entries)
+
+  const market = sourceByPath(entries, NATIVE_M3_MARKET_PATH)
+  const offers = sourceByPath(entries, NATIVE_M3_MARKET_OFFERS_PATH)
+  const inference = sourceByPath(entries, NATIVE_M3_MARKET_INFERENCE_PATH)
+
+  if (inference.includes('#2563eb') || inference.includes('#eff6ff')) {
+    throw new Error(
+      'native M3 Market inference selector restored the legacy Tailwind blue surface',
+    )
+  }
+  if (market.includes('rgba(255, 255, 255, 0.95)') || market.includes('rgba(255, 255, 255, 0.98)')) {
+    throw new Error('native M3 Market composer bar restored a raw translucent white surface')
+  }
+  for (const [label, source] of [
+    ['MarketView.vue', market],
+    ['OffersList.vue', offers],
+    ['CommodityInferenceSelectionModal.vue', inference],
+  ]) {
+    if (/rgba\(\s*255\s*,\s*255\s*,\s*255/u.test(source)) {
+      throw new Error(`native M3 Market ${label} reintroduced a raw white rgba surface`)
+    }
+  }
+  for (const marker of NATIVE_M3_MARKET_REQUIRED_MARKERS) {
+    if (!`${market}\n${offers}`.includes(marker)) {
+      throw new Error(`native M3 Market lost reviewed Gold M3 craft marker: ${marker}`)
+    }
+  }
+
+  const evidence = assertProtectedFileSetEvidence(
+    'native M3 Market disposition',
+    protectedFileSetEvidence(entries, MARKET_RUNTIME_CONTRACT),
+    NATIVE_M3_MARKET_EVIDENCE,
+  )
+  if (evidence.count !== 20) {
+    throw new Error(`native M3 Market disposition requires exactly 20 files, got ${evidence.count}`)
+  }
+  return evidence
+}
+
 export function resolveMarketRuntimeDisposition(entries) {
   try {
     return resolveHistoricalMarketRuntimeDisposition(entries)
   } catch (historicalError) {
     try {
       return {
-        kind: MARKET_SECURITY_TYPE_ONLY_KIND,
-        evidence: assertMarketSecurityTypeOnlyDisposition(entries),
+        kind: NATIVE_M3_MARKET_KIND,
+        evidence: assertNativeM3MarketDisposition(entries),
       }
-    } catch (typeOnlyError) {
-      throw new Error(
-        `${historicalError.message}; Market security type-only disposition rejected (${typeOnlyError.message})`,
-      )
+    } catch (nativeM3Error) {
+      try {
+        return {
+          kind: MARKET_SECURITY_TYPE_ONLY_KIND,
+          evidence: assertMarketSecurityTypeOnlyDisposition(entries),
+        }
+      } catch (typeOnlyError) {
+        throw new Error(
+          `${historicalError.message}; native M3 Market disposition rejected (${nativeM3Error.message}); Market security type-only disposition rejected (${typeOnlyError.message})`,
+        )
+      }
     }
   }
 }

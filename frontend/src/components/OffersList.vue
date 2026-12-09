@@ -112,9 +112,41 @@ let confirmTimeout: any = null;
 const now = ref(Date.now() / 1000)
 let animationFrameId: number | null = null
 
-function tick() {
-  now.value = Date.now() / 1000
+// The animation loop only runs while a visible offer actually owns a live
+// server-authoritative timer, and it parks itself whenever the tab is hidden.
+const hasAnyVisibleTimer = computed(() => filteredOffers.value.some((offer) => hasTimer(offer)))
+
+function isDocumentVisible(): boolean {
+  return typeof document === 'undefined' || !document.hidden
+}
+
+function stopTimerLoop() {
+  if (animationFrameId !== null) {
+    cancelAnimationFrame(animationFrameId)
+    animationFrameId = null
+  }
+}
+
+function startTimerLoop() {
+  if (typeof requestAnimationFrame !== 'function') return
+  if (animationFrameId !== null) return
+  if (!hasAnyVisibleTimer.value || !isDocumentVisible()) return
   animationFrameId = requestAnimationFrame(tick)
+}
+
+function syncTimerLoop() {
+  if (hasAnyVisibleTimer.value && isDocumentVisible()) startTimerLoop()
+  else stopTimerLoop()
+}
+
+function tick() {
+  animationFrameId = null
+  now.value = Date.now() / 1000
+  startTimerLoop()
+}
+
+function handleDocumentVisibilityChange() {
+  syncTimerLoop()
 }
 
 function clearPendingConfirm() {
@@ -155,9 +187,11 @@ function handlePendingEscape(event: KeyboardEvent) {
 
 onMounted(() => {
   componentActive = true;
-  animationFrameId = requestAnimationFrame(tick)
+  now.value = Date.now() / 1000
+  syncTimerLoop()
   if (typeof document !== 'undefined') {
     document.addEventListener('keydown', handlePendingEscape)
+    document.addEventListener('visibilitychange', handleDocumentVisibilityChange)
   }
 })
 
@@ -165,11 +199,13 @@ onUnmounted(() => {
   componentActive = false
   if (typeof document !== 'undefined') {
     document.removeEventListener('keydown', handlePendingEscape)
+    document.removeEventListener('visibilitychange', handleDocumentVisibilityChange)
   }
-  if (animationFrameId) cancelAnimationFrame(animationFrameId)
+  stopTimerLoop()
   if (confirmTimeout) clearTimeout(confirmTimeout)
   if (tradeErrorTimeout) clearTimeout(tradeErrorTimeout)
 })
+
 
 // --- Timer percent (server phase + timer_total_seconds; no client phase invention) ---
 function timerTotalSeconds(offer: any): number {
@@ -369,6 +405,9 @@ function timeAgo(dateString: string) {
     if (!dateString) return '';
     return dateString;
 }
+
+// Resume/park the animation loop as the visible timer population changes.
+watch(hasAnyVisibleTimer, () => syncTimerLoop())
 
 // --- Lot buttons logic (matching Telegram channel) ---
 function getLotButtons(offer: any): number[] {
@@ -1110,7 +1149,7 @@ async function cancelOwnOffer(offerId: number) {
 
 <style scoped>
 /* ══════════════════════════════════════
-   Offer Card — Mini-App-style layout
+   Offer Card — Gold M3 tonal layout
    ══════════════════════════════════════ */
 
 /* ── Offers list ── */
@@ -1118,33 +1157,45 @@ async function cancelOwnOffer(offerId: number) {
   --market-focus-ring: var(--ds-primary-800);
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 8px;
 }
 
 /* ── Card wrapper ── */
 .offer-card-wrap {
   --market-focus-ring: var(--ds-primary-800);
   position: relative;
-  border-radius: var(--ds-radius-md);
-  border: 1px solid var(--ds-border-light);
+  border-radius: var(--md-sys-shape-corner-large);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background: var(--md-sys-color-surface-container-low);
   overflow: hidden;
 }
 
 .offer-card-wrap.has-timer {
-  border-color: color-mix(in srgb, var(--t-color) 34%, var(--ds-border-light));
+  border-color: color-mix(in srgb, var(--t-color) 34%, var(--md-sys-color-outline-variant));
 }
 
 /* ── Inner card ── */
 .offer-card-inner {
   position: relative;
-  background: var(--ds-bg-card);
-  border-radius: var(--ds-radius-md);
+  background: var(--md-sys-color-surface-container-low);
+  border-radius: inherit;
   padding: 8px 9px 9px;
   z-index: 0;
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--md-sys-color-surface-bright) 78%, transparent);
+}
+
+.offer-card-inner.buy {
+  border-inline-start: 3px solid var(--md-ext-trade-buy-solid);
+}
+
+.offer-card-inner.sell {
+  border-inline-start: 3px solid var(--md-ext-trade-sell-solid);
 }
 
 .offer-card-wrap.is-history .offer-card-inner {
   box-shadow: none;
+  border-inline-start-width: 0;
 }
 
 /* Match every regular terminal row to the tallest compact mobile variant.
@@ -1154,7 +1205,7 @@ async function cancelOwnOffer(offerId: number) {
   min-block-size: var(--history-card-min-block-size);
   box-shadow:
     0 -8px 18px -8px color-mix(in srgb, var(--ds-text-primary) 55%, transparent),
-    inset 0 1px 0 color-mix(in srgb, white 72%, transparent);
+    inset 0 1px 0 color-mix(in srgb, var(--md-sys-color-surface-bright) 72%, transparent);
 }
 
 .offer-card-wrap.is-history .offer-card-inner {
@@ -1234,44 +1285,43 @@ async function cancelOwnOffer(offerId: number) {
   padding-block: 2px;
   line-height: 1.35;
 }
-
 .offer-card-wrap.is-expired .offer-card-inner {
   background: linear-gradient(
     145deg,
-    var(--ds-bg-subtle),
-    color-mix(in srgb, var(--ds-border-strong) 24%, var(--ds-bg-card))
+    var(--md-sys-color-surface-container),
+    color-mix(in srgb, var(--md-sys-color-outline-variant) 24%, var(--md-sys-color-surface-container-low))
   );
 }
 
 .offer-card-wrap.is-expired {
-  border-color: var(--ds-border-strong);
+  border-color: var(--md-sys-color-outline-variant);
   border-inline-start: 3px solid var(--ds-text-tertiary);
 }
 
 .offer-card-wrap.is-fully-traded .offer-card-inner {
   background: linear-gradient(
     145deg,
-    color-mix(in srgb, var(--ds-success-50) 88%, var(--ds-bg-card)),
-    color-mix(in srgb, var(--ds-success-100) 58%, var(--ds-bg-card))
+    color-mix(in srgb, var(--md-ext-color-success-container) 88%, var(--md-sys-color-surface-container-low)),
+    color-mix(in srgb, var(--md-ext-color-success-container) 58%, var(--md-sys-color-surface-container-low))
   );
 }
 
 .offer-card-wrap.is-fully-traded {
-  border-color: color-mix(in srgb, var(--ds-success-600) 46%, var(--ds-border-light));
+  border-color: color-mix(in srgb, var(--md-ext-color-success) 46%, var(--md-sys-color-outline-variant));
   border-inline-start: 3px solid var(--ds-success-600);
 }
 
 .offer-card-wrap.is-partially-traded .offer-card-inner {
   background: linear-gradient(
     145deg,
-    color-mix(in srgb, var(--ds-success-50) 68%, var(--ds-bg-card)),
-    color-mix(in srgb, var(--ds-success-100) 34%, var(--ds-bg-card))
+    color-mix(in srgb, var(--md-ext-color-success-container) 68%, var(--md-sys-color-surface-container-low)),
+    color-mix(in srgb, var(--md-ext-color-success-container) 34%, var(--md-sys-color-surface-container-low))
   );
 }
 
 .offer-card-wrap.is-partially-traded {
-  border-color: color-mix(in srgb, var(--ds-success-600) 34%, var(--ds-border-light));
-  border-inline-start: 3px solid color-mix(in srgb, var(--ds-success-600) 76%, var(--ds-border-strong));
+  border-color: color-mix(in srgb, var(--md-ext-color-success) 34%, var(--md-sys-color-outline-variant));
+  border-inline-start: 3px solid color-mix(in srgb, var(--ds-success-600) 76%, var(--md-sys-color-outline));
 }
 
 .offer-card-wrap.is-history :is(.offer-body, .offer-time, .offer-settlement, .role-badge) {
@@ -1280,7 +1330,7 @@ async function cancelOwnOffer(offerId: number) {
 
 .offer-card-wrap.is-history .price,
 .offer-card-wrap.is-history .commodity {
-  color: var(--ds-text-primary);
+  color: var(--md-sys-color-on-surface);
 }
 
 .history-ribbon,
@@ -1298,7 +1348,7 @@ async function cancelOwnOffer(offerId: number) {
 }
 
 .history-ribbon {
-  box-shadow: inset 0 1px 0 color-mix(in srgb, white 72%, transparent);
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--md-sys-color-surface-bright) 72%, transparent);
 }
 
 .history-ribbon :deep(.history-ribbon__icon) {
@@ -1306,20 +1356,20 @@ async function cancelOwnOffer(offerId: number) {
 }
 
 .expired-ribbon {
-  background: color-mix(in srgb, var(--ds-border-medium) 58%, var(--ds-bg-card));
-  color: var(--ds-text-secondary);
-  border-color: var(--ds-border-strong);
+  background: var(--md-sys-color-surface-container);
+  color: var(--md-sys-color-on-surface-variant);
+  border-color: var(--md-sys-color-outline-variant);
 }
 
 .traded-ribbon {
-  background: color-mix(in srgb, var(--ds-success-100) 72%, var(--ds-bg-card));
-  color: var(--ds-success-800);
-  border-color: color-mix(in srgb, var(--ds-success-600) 42%, var(--ds-bg-card));
+  background: color-mix(in srgb, var(--md-ext-color-success-container) 72%, var(--md-sys-color-surface-container-low));
+  color: var(--md-ext-color-on-success-container);
+  border-color: color-mix(in srgb, var(--md-ext-color-success) 42%, var(--md-sys-color-surface-container-low));
 }
 
 .offer-card-wrap.is-partially-traded .traded-ribbon {
-  background: color-mix(in srgb, var(--ds-success-50) 78%, var(--ds-bg-card));
-  border-color: color-mix(in srgb, var(--ds-success-600) 32%, var(--ds-bg-card));
+  background: color-mix(in srgb, var(--ds-success-50) 78%, var(--md-sys-color-surface-container-low));
+  border-color: color-mix(in srgb, var(--ds-success-600) 32%, var(--md-sys-color-surface-container-low));
 }
 
 .offer-overtime-sticker {
@@ -1329,15 +1379,13 @@ async function cancelOwnOffer(offerId: number) {
   width: 26px;
   height: 26px;
   flex: 0 0 26px;
-  border: 1px solid color-mix(in srgb, var(--ds-warning-600) 72%, white);
+  border: 1px solid color-mix(in srgb, var(--md-ext-color-warning) 55%, transparent);
   border-radius: 9px;
-  color: var(--ds-warning-700);
-  background:
-    radial-gradient(circle at 36% 28%, rgba(255, 255, 255, 0.96), transparent 34%),
-    linear-gradient(145deg, var(--ds-warning-50), color-mix(in srgb, var(--ds-warning-100) 80%, white));
+  color: var(--md-ext-color-on-warning-container);
+  background: var(--md-ext-color-warning-container);
   box-shadow:
-    0 4px 12px color-mix(in srgb, var(--ds-warning-600) 16%, transparent),
-    inset 0 1px 0 rgba(255, 255, 255, 0.82);
+    0 4px 12px color-mix(in srgb, var(--md-ext-color-warning) 18%, transparent),
+    inset 0 1px 0 color-mix(in srgb, var(--md-sys-color-surface-bright) 82%, transparent);
 }
 
 .offer-overtime-sticker__icon {
@@ -1364,24 +1412,27 @@ async function cancelOwnOffer(offerId: number) {
 }
 
 .offer-lifecycle-chip--final-tail {
-  background: #f8fafc;
-  color: #475569;
-  border-color: #cbd5e1;
+  background: var(--md-sys-color-surface-container);
+  color: var(--md-sys-color-on-surface-variant);
+  border-color: var(--md-sys-color-outline-variant);
 }
 
 .offer-lifecycle-chip--overtime-trade {
-  background: var(--ds-warning-50);
-  color: var(--ds-warning-700);
-  border-color: var(--ds-warning-600);
+  background: var(--md-ext-color-warning-container);
+  color: var(--md-ext-color-on-warning-container);
+  border-color: color-mix(in srgb, var(--md-ext-color-warning) 55%, transparent);
 }
-
-/* Subtle outer shadow for depth */
+/* Tonal depth stays inside the Gold M3 roles. */
 .offer-card-inner.buy {
-  box-shadow: 0 1px 4px 0 var(--ds-trade-buy-shadow), 0 1px 2px 0 rgba(0,0,0,0.04);
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--md-sys-color-surface-bright) 78%, transparent),
+    0 1px 4px 0 var(--md-ext-trade-buy-shadow);
 }
 
 .offer-card-inner.sell {
-  box-shadow: 0 1px 4px 0 var(--ds-trade-sell-shadow), 0 1px 2px 0 rgba(0,0,0,0.04);
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--md-sys-color-surface-bright) 78%, transparent),
+    0 1px 4px 0 var(--md-ext-trade-sell-shadow);
 }
 
 /* ── Header ── */
@@ -1389,8 +1440,8 @@ async function cancelOwnOffer(offerId: number) {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  gap: 0.45rem;
-  margin-bottom: 4px;
+  gap: 7px;
+  margin-bottom: 3px;
 }
 
 .offer-classification {
@@ -1416,17 +1467,20 @@ async function cancelOwnOffer(offerId: number) {
   padding: 2px 7px;
   border-radius: 6px;
   font-size: 10.5px;
-  font-weight: 700;
+  font-weight: 800;
+  border: 1px solid transparent;
 }
 
 .role-badge.buy {
-  background: var(--ds-success-100);
-  color: var(--ds-trade-buy-text);
+  background: var(--md-ext-trade-buy-bg);
+  color: var(--md-ext-trade-buy-text);
+  border-color: color-mix(in srgb, var(--md-ext-trade-buy-solid) 28%, transparent);
 }
 
 .role-badge.sell {
-  background: var(--ds-danger-100);
-  color: var(--ds-danger-600);
+  background: var(--md-ext-trade-sell-bg);
+  color: var(--md-ext-trade-sell-text);
+  border-color: color-mix(in srgb, var(--md-ext-trade-sell-solid) 28%, transparent);
 }
 
 .offer-meta-end {
@@ -1440,7 +1494,7 @@ async function cancelOwnOffer(offerId: number) {
 
 .offer-time {
   font-size: 10px;
-  color: var(--ds-text-placeholder);
+  color: var(--md-sys-color-on-surface-variant);
   line-height: 14px;
   white-space: nowrap;
 }
@@ -1449,20 +1503,20 @@ async function cancelOwnOffer(offerId: number) {
   margin: 0.3rem 0 0;
   font-size: 11.5px;
   font-weight: 700;
-  color: #475569;
+  color: var(--md-sys-color-on-surface-variant);
 }
 
 .offer-deadline {
-  margin-top: 0.36rem;
+  margin-top: 0.25rem;
 }
 
 .offer-deadline-meter {
   position: relative;
-  height: 5px;
+  height: 6px;
   overflow: hidden;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--t-color) 14%, var(--ds-bg-hover));
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--t-color) 18%, transparent);
+  background: var(--md-sys-color-surface-container-highest);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--md-sys-color-outline-variant) 76%, transparent);
 }
 
 .offer-deadline-meter__value {
@@ -1471,10 +1525,10 @@ async function cancelOwnOffer(offerId: number) {
   border-radius: inherit;
   background: linear-gradient(
     90deg,
-    color-mix(in srgb, var(--t-color) 78%, white),
+    color-mix(in srgb, var(--t-color) 74%, var(--md-sys-color-surface-bright)),
     var(--t-color)
   );
-  box-shadow: 0 0 8px color-mix(in srgb, var(--t-color) 24%, transparent);
+  box-shadow: 0 0 10px color-mix(in srgb, var(--t-color) 32%, transparent);
   transform: scaleX(var(--t-ratio, 1));
   transform-origin: right center;
   will-change: transform;
@@ -1493,79 +1547,92 @@ async function cancelOwnOffer(offerId: number) {
 
 /* ── Body ── */
 .offer-body {
-  margin-bottom: 5px;
+  margin-bottom: 4px;
 }
 
+/* Two balanced columns keep ~4.5-5 active cards visible on 390x844. */
 .offer-main {
   display: grid;
-  gap: 0.28rem;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 0.6rem;
+  row-gap: 0.16rem;
 }
 
 .offer-metrics {
   display: flex;
-  justify-content: space-between;
   align-items: flex-end;
-  gap: 0.45rem;
-  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.55rem;
+  flex-wrap: nowrap;
+  min-width: 0;
 }
 
 .offer-remaining,
 .offer-price-block {
   display: grid;
-  gap: 0.15rem;
+  gap: 0.16rem;
   min-width: 0;
 }
 
 .offer-remaining-label,
 .offer-price-label {
-  font-size: 10.5px;
-  font-weight: 600;
-  color: var(--ds-text-secondary);
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1.2;
+  color: var(--md-sys-color-on-surface-variant);
+  white-space: nowrap;
 }
 
 .offer-price-value {
   display: inline-flex;
   align-items: baseline;
   gap: 0.25rem;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
 }
 
 .offer-price-unit {
-  font-size: 10.5px;
+  font-size: 9.5px;
   font-weight: 700;
-  color: var(--ds-text-secondary);
+  color: var(--md-sys-color-on-surface-variant);
 }
 
 .commodity {
-  font-weight: 700;
+  font-weight: 800;
   font-size: 13.5px;
-  color: var(--ds-text-primary);
+  line-height: 1.3;
+  min-width: 0;
+  color: var(--md-sys-color-on-surface);
+  overflow-wrap: anywhere;
 }
 
 .quantity-badge {
-  background: var(--ds-bg-hover);
+  background: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
   padding: 2px 8px;
   border-radius: 6px;
   font-size: 11.5px;
-  font-weight: 500;
-  color: var(--ds-text-secondary);
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
 }
 
 .price {
   font-weight: 800;
-  font-size: 12.5px;
-  color: var(--ds-primary-500);
+  font-size: 13.5px;
+  color: var(--md-sys-color-primary);
+  font-variant-numeric: tabular-nums;
 }
 
 .offer-notes {
   margin-top: 4px;
   font-size: 11px;
   line-height: 1.4;
-  color: var(--ds-text-muted);
-  background: var(--ds-bg-inset);
+  color: var(--md-sys-color-on-surface-variant);
+  background: var(--md-sys-color-surface-container);
   padding: 3px 7px;
   border-radius: 6px;
 }
-
 /* ── Footer ── */
 .offer-footer {
   display: flex;
@@ -1585,41 +1652,57 @@ async function cancelOwnOffer(offerId: number) {
 
 .trade-btn {
   padding: 8px 10px;
-  color: white;
+  color: var(--md-ext-trade-buy-on-solid);
   border: 1px solid transparent;
   border-radius: var(--ds-radius-sm);
   font-size: 11.5px;
-  font-weight: 600;
+  font-weight: 700;
   cursor: pointer;
   flex: 1 1 auto;
   min-width: 44px;
   min-height: 44px;
   max-width: 160px;
   text-align: center;
-  transition: all 0.2s ease;
+  transition: transform 0.18s ease, filter 0.18s ease, box-shadow 0.18s ease, background 0.18s ease;
   letter-spacing: 0.02em;
-}
-
-.trade-btn:active {
-  filter: brightness(0.96);
+  font-variant-numeric: tabular-nums;
 }
 
 .trade-btn.buy {
-  background: linear-gradient(135deg, var(--ds-success-500), var(--ds-success-600));
+  background: linear-gradient(135deg, var(--md-ext-trade-buy-solid), color-mix(in srgb, var(--md-ext-trade-buy-solid) 86%, var(--md-sys-color-on-surface)));
+  color: var(--md-ext-trade-buy-on-solid);
+  box-shadow: 0 2px 6px var(--md-ext-trade-buy-shadow);
 }
 
 .trade-btn.sell {
-  background: linear-gradient(135deg, var(--ds-danger-500), var(--ds-danger-600));
+  background: linear-gradient(135deg, var(--md-ext-trade-sell-solid), color-mix(in srgb, var(--md-ext-trade-sell-solid) 86%, var(--md-sys-color-on-surface)));
+  color: var(--md-ext-trade-sell-on-solid);
+  box-shadow: 0 2px 6px var(--md-ext-trade-sell-shadow);
 }
 
 .trade-btn.pending {
-  background: var(--ds-primary-500);
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
+  box-shadow:
+    0 0 0 2px var(--md-sys-color-primary-container),
+    0 4px 12px color-mix(in srgb, var(--md-sys-color-primary) 28%, transparent);
   animation: pulse-soft 1s ease-in-out infinite;
 }
 
 .trade-btn:focus-visible {
   outline: 2px solid var(--market-focus-ring);
   outline-offset: 2px;
+}
+
+.trade-btn:hover:not(:disabled) {
+  filter: brightness(1.04);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .trade-btn:active,
+  .cancel-own-offer-btn:active {
+    transform: scale(0.97);
+  }
 }
 
 .trade-btn.busy {
@@ -1642,17 +1725,17 @@ async function cancelOwnOffer(offerId: number) {
   width: 100%;
   min-height: 44px;
   padding: 10px 12px;
-  background: var(--ds-danger-50);
-  color: var(--ds-danger-600);
-  border: 1px solid var(--ds-danger-200);
-  border-radius: var(--ds-radius-sm);
+  background: var(--md-sys-color-error-container);
+  color: var(--md-sys-color-on-error-container);
+  border: 1px solid color-mix(in srgb, var(--md-sys-color-error) 35%, transparent);
+  border-radius: var(--ds-radius-md);
   font-size: 12px;
-  font-weight: 700;
+  font-weight: 800;
   cursor: pointer;
   display: flex;
   align-items: center;
   justify-content: center;
-  transition: all 0.2s;
+  transition: transform 0.18s ease, filter 0.18s ease;
 }
 
 .cancel-own-offer-btn:focus-visible {
@@ -1660,8 +1743,8 @@ async function cancelOwnOffer(offerId: number) {
   outline-offset: 2px;
 }
 
-.cancel-own-offer-btn:hover {
-  background: var(--ds-danger-100);
+.cancel-own-offer-btn:hover:not(:disabled) {
+  filter: brightness(0.97);
 }
 
 .cancel-own-offer-btn:disabled {
@@ -1683,16 +1766,16 @@ async function cancelOwnOffer(offerId: number) {
   align-items: center;
   justify-content: center;
   gap: 6px;
-  min-height: 34px;
+  min-height: 44px;
   padding: 7px 14px;
   border-radius: 999px;
-  border: 1px solid var(--ds-border-subtle);
-  background: var(--ds-bg-card);
-  color: var(--ds-text-secondary);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background: var(--md-sys-color-surface-container-low);
+  color: var(--md-sys-color-on-surface-variant);
   font-size: 12px;
   font-weight: 800;
   cursor: pointer;
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+  box-shadow: var(--md-sys-elevation-level1);
 }
 
 .active-load-more-btn:disabled,
@@ -1708,12 +1791,12 @@ async function cancelOwnOffer(offerId: number) {
   justify-content: space-between;
   gap: 0.75rem;
   padding: 0.75rem;
-  color: var(--ds-danger-700);
+  color: var(--md-sys-color-on-error-container);
   font-size: 0.78rem;
   font-weight: 700;
-  border: 1px solid var(--ds-danger-200);
+  border: 1px solid color-mix(in srgb, var(--md-sys-color-error) 35%, transparent);
   border-radius: var(--ds-radius-md);
-  background: var(--ds-danger-50);
+  background: var(--md-sys-color-error-container);
 }
 
 /* ── Soft pulse for confirm state ── */
@@ -1722,10 +1805,15 @@ async function cancelOwnOffer(offerId: number) {
   50%      { opacity: 0.85; }
 }
 
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+  .offer-card-wrap:not(.is-history):hover {
+    box-shadow: var(--md-sys-elevation-level2);
+  }
+}
+
 /* ── Toasts ── */
 .fade-enter-active, .fade-leave-active { transition: opacity 0.3s ease; }
 .fade-enter-from, .fade-leave-to { opacity: 0; }
-
 @media (min-width: 1024px) {
   .offers-list {
     gap: 10px;

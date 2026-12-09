@@ -5,8 +5,8 @@ import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 import {
   DASHBOARD_MARKET_REGION_PATH,
-  DASHBOARD_MARKET_REGION_SHA256,
-  dashboardMarketRegionEvidence,
+  NATIVE_M3_DASHBOARD_MARKET_REGION_KIND,
+  resolveDashboardMarketRegionDisposition,
 } from './lib/stage3-protected-region-guard.mjs'
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url))
@@ -14,15 +14,20 @@ const repoRoot = path.resolve(scriptDir, '..', '..')
 const workingPath = path.join(repoRoot, DASHBOARD_MARKET_REGION_PATH)
 
 try {
-  const current = dashboardMarketRegionEvidence(fs.readFileSync(workingPath, 'utf8'))
-  if (current.sha256 !== DASHBOARD_MARKET_REGION_SHA256) {
-    throw new Error(
-      `protected Home market region drift: ${DASHBOARD_MARKET_REGION_SHA256} -> ${current.sha256}`,
+  const disposition = resolveDashboardMarketRegionDisposition(
+    fs.readFileSync(workingPath, 'utf8'),
+  )
+  const { evidence } = disposition
+  if (disposition.kind === NATIVE_M3_DASHBOARD_MARKET_REGION_KIND) {
+    console.log(
+      `PASS Stage 10 Gold M3 Home market region (${NATIVE_M3_DASHBOARD_MARKET_REGION_KIND}, `
+        + `${evidence.sections.length} sections, ${evidence.bytes} bytes, ${evidence.sha256})`,
+    )
+  } else {
+    console.log(
+      `PASS Stage 3 protected Home market region (${evidence.sections.length} sections, ${evidence.bytes} bytes, ${evidence.sha256})`,
     )
   }
-  console.log(
-    `PASS Stage 3 protected Home market region (${current.sections.length} sections, ${current.bytes} bytes, ${current.sha256})`,
-  )
 } catch (error) {
   console.error(
     `FAIL Stage 3 protected Home market region: ${error instanceof Error ? error.message : String(error)}`,

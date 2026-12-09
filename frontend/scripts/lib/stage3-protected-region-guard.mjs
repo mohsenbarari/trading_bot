@@ -6,6 +6,41 @@ export const DASHBOARD_MARKET_REGION_CONTRACT = 'stage3-dashboard-market-region-
 export const DASHBOARD_MARKET_REGION_SHA256 =
   'f25c01dac38db208517047ffc0f2458e2c89868e988a6d7f68749221db106860'
 
+// ---------------------------------------------------------------------------
+// Stage 10 reviewed Gold M3 Home hero disposition.
+//
+// One more admission layered on top of (never replacing) the historical f25c
+// six-section proof above. Only the `hero-css` slice is re-reviewed: the hero
+// card moves from legacy gradients to the Gold M3 tokens so it matches the
+// rest of the native shell in both Light and Dark. The other five protected
+// slices, the anchors and the byte-lock of the Market logic stay inherited.
+// ---------------------------------------------------------------------------
+
+export const NATIVE_M3_DASHBOARD_MARKET_REGION_KIND = 'native-m3-dashboard-market-v1'
+
+export const NATIVE_M3_DASHBOARD_MARKET_REGION_SHA256 =
+  '5d8d7c0357e2079d2743448c0d7dd409fa42fbac0e535180ea245cb24fc3ad02'
+
+export const NATIVE_M3_DASHBOARD_MARKET_REGION_EVIDENCE = Object.freeze({
+  bytes: 4589,
+  sha256: NATIVE_M3_DASHBOARD_MARKET_REGION_SHA256,
+  sections: Object.freeze([
+    Object.freeze({ id: 'market-computed', bytes: 447 }),
+    Object.freeze({ id: 'open-market', bytes: 110 }),
+    Object.freeze({ id: 'template-hero', bytes: 988 }),
+    Object.freeze({ id: 'hero-disabled-css', bytes: 61 }),
+    Object.freeze({ id: 'hero-focus-css', bytes: 220 }),
+    Object.freeze({ id: 'hero-css', bytes: 2621 }),
+  ]),
+})
+
+// The reviewed M3 hero must never reintroduce a raw translucent white surface
+// or an off-token hex/legacy gradient.
+const NATIVE_M3_DASHBOARD_HERO_FORBIDDEN_FRAGMENTS = Object.freeze([
+  'rgba(255, 255, 255',
+  'rgba(255,255,255',
+])
+
 const SECTION_IDS = [
   'market-computed',
   'open-market',
@@ -129,5 +164,43 @@ export function dashboardMarketRegionEvidence(source) {
     bytes: composite.byteLength,
     sha256: sha256(composite),
     sections: sectionEvidence,
+  }
+}
+
+/**
+ * Accepts only the historical f25c Home proof or the single reviewed Stage 10
+ * Gold M3 hero successor. The M3 branch fails closed when the hero slice
+ * reintroduces a raw translucent white surface.
+ */
+export function assertNativeM3DashboardHeroTokens(heroSource) {
+  if (typeof heroSource !== 'string') {
+    throw new TypeError('native M3 Home hero must be UTF-8 text')
+  }
+  for (const fragment of NATIVE_M3_DASHBOARD_HERO_FORBIDDEN_FRAGMENTS) {
+    if (heroSource.includes(fragment)) {
+      throw new Error(`native M3 Home hero reintroduced a raw translucent surface: ${fragment}`)
+    }
+  }
+  return { forbiddenFragments: NATIVE_M3_DASHBOARD_HERO_FORBIDDEN_FRAGMENTS.length }
+}
+
+export function resolveDashboardMarketRegionDisposition(source) {
+  const evidence = dashboardMarketRegionEvidence(source)
+  if (evidence.sha256 === DASHBOARD_MARKET_REGION_SHA256) {
+    return { kind: 'stage3-baseline', evidence }
+  }
+  if (evidence.sha256 !== NATIVE_M3_DASHBOARD_MARKET_REGION_SHA256) {
+    throw new Error(
+      `protected Home market region drift: ${DASHBOARD_MARKET_REGION_SHA256} -> ${evidence.sha256}`,
+    )
+  }
+
+  assertNativeM3DashboardHeroTokens(extractDashboardMarketSections(source).get('hero-css') ?? '')
+  return {
+    kind: NATIVE_M3_DASHBOARD_MARKET_REGION_KIND,
+    evidence: {
+      ...evidence,
+      sections: evidence.sections.map(({ id, bytes }) => ({ id, bytes })),
+    },
   }
 }

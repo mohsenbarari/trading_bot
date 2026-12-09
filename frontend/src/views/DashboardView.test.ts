@@ -14,8 +14,13 @@ import {
   currentUserSummary,
   primeCurrentUserSummary,
 } from '../utils/currentUser'
+import {
+  NATIVE_M3_DASHBOARD_MARKET_REGION_KIND,
+  NATIVE_M3_DASHBOARD_MARKET_REGION_SHA256,
+  dashboardMarketRegionEvidence,
+  resolveDashboardMarketRegionDisposition,
 // @ts-expect-error The production guard helper is intentionally shipped as plain ESM.
-import { DASHBOARD_MARKET_REGION_SHA256, dashboardMarketRegionEvidence } from '../../scripts/lib/stage3-protected-region-guard.mjs'
+} from '../../scripts/lib/stage3-protected-region-guard.mjs'
 
 const dashboardViewMocks = vi.hoisted(() => ({
   routerPushMock: vi.fn(),
@@ -710,8 +715,14 @@ describe('DashboardView.vue Stage 4 Home contract', () => {
       'hero-focus-css',
       'hero-css',
     ])
-    expect(evidence.bytes).toBe(4553)
-    expect(evidence.sha256).toBe(DASHBOARD_MARKET_REGION_SHA256)
-    expect(evidence.sha256).toBe('f25c01dac38db208517047ffc0f2458e2c89868e988a6d7f68749221db106860')
+    expect(evidence.bytes).toBe(4589)
+    expect(evidence.sha256).toBe(NATIVE_M3_DASHBOARD_MARKET_REGION_SHA256)
+    expect(evidence.sha256).toBe('5d8d7c0357e2079d2743448c0d7dd409fa42fbac0e535180ea245cb24fc3ad02')
+
+    const disposition = resolveDashboardMarketRegionDisposition(source)
+    expect(disposition.kind).toBe(NATIVE_M3_DASHBOARD_MARKET_REGION_KIND)
+    expect(disposition.evidence.sections.map(({ id }: { id: string }) => id)).toEqual(
+      evidence.sections.map(({ id }: { id: string }) => id),
+    )
   })
 })

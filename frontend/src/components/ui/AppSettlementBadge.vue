@@ -56,14 +56,14 @@ const ariaLabel = computed(() => `نوع تسویه: ${label.value}`)
 }
 
 .ui-settlement-badge--cash {
-  color: var(--ds-warning-700);
-  background: var(--ds-warning-100);
-  border-color: var(--ds-warning-500);
+  color: var(--md-ext-settlement-cash-text);
+  background: var(--md-ext-settlement-cash-bg);
+  border-color: color-mix(in srgb, var(--md-ext-color-warning) 42%, transparent);
 }
 
 .ui-settlement-badge--tomorrow {
-  color: var(--ds-info-700);
-  background: var(--ds-info-50);
-  border-color: var(--ds-info-500);
+  color: var(--md-ext-settlement-tomorrow-text);
+  background: var(--md-ext-settlement-tomorrow-bg);
+  border-color: color-mix(in srgb, var(--md-ext-color-info) 42%, transparent);
 }
 </style>

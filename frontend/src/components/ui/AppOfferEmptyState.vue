@@ -15,19 +15,23 @@ import { Search } from 'lucide-vue-next'
 .empty-state {
   text-align: center;
   padding: 24px 16px;
-  color: var(--ds-text-placeholder);
+  color: var(--md-sys-color-on-surface-variant);
   font-size: 0.76rem;
 }
 
+.empty-state p {
+  margin: 0;
+}
+
 .empty-icon {
-  width: 42px;
-  height: 42px;
-  background: var(--ds-primary-50);
-  border-radius: 12px;
+  width: 44px;
+  height: 44px;
+  background: var(--md-sys-color-primary-container);
+  border-radius: var(--md-sys-shape-corner-large);
   display: flex;
   align-items: center;
   justify-content: center;
   margin: 0 auto 8px;
-  color: var(--ds-primary-500);
+  color: var(--md-sys-color-on-primary-container);
 }
 </style>
