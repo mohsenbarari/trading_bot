@@ -272,7 +272,7 @@
 }
 
 .ui-search-field input {
-  min-height: 44px;
+  min-height: 48px;
   font-size: max(16px, 1rem);
   color: var(--md-sys-color-on-surface);
 }
@@ -403,6 +403,13 @@
   border: 1px solid var(--md-sys-color-outline-variant);
   background: var(--md-sys-color-surface-container-lowest);
   border-radius: var(--md-sys-shape-corner-medium);
+}
+
+.ui-list-item__trailing {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  white-space: nowrap;
 }
 
 .ui-list-item__leading {

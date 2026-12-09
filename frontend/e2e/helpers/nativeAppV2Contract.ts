@@ -290,7 +290,11 @@ export async function collectRouteContract(page: Page, route: RouteDescriptor): 
       documentScrolls: accidental.length > 0,
       internalMessengerCount: internalMessenger.length,
       ctaMissing: Boolean(descriptor.ctaRequired && !lastCta),
-      ctaAboveNav: !lastRect || !navRect ? true : lastRect.bottom <= navRect.top + 2,
+      ctaAboveNav: !lastRect || !navRect
+        ? true
+        : navRect.height > navRect.width
+          ? (lastRect.right <= navRect.left + 2 || lastRect.left >= navRect.right - 2)
+          : lastRect.bottom <= navRect.top + 2,
       ctaHits: !lastCta ? !descriptor.ctaRequired : hitSelf(lastCta),
       reducedMotion: window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches === true,
       longMotion,
