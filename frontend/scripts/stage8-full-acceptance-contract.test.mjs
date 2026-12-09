@@ -1013,7 +1013,7 @@ describe('Stage 8 N/A taxonomy is fail-closed', () => {
         expect(item.source?.file).toMatch(/\S/)
       }
       if (item.taxonomy === NA_TAXONOMY.CANONICAL_ALIAS) {
-        expect(item.source?.targetRoute).toBe('account-notifications')
+        expect(['account-notifications', 'operations']).toContain(item.source?.targetRoute)
       }
     }
   })

@@ -153,7 +153,7 @@ const router = createRouter({
     {
       path: '/admin',
       name: 'admin',
-      component: () => import('../views/AdminView.vue'),
+      redirect: { name: 'operations', query: {}, hash: '' },
       meta: routeMeta('admin', { requiresAuth: true, requiresAdmin: true }, 2),
     },
     {

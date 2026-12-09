@@ -38,7 +38,7 @@ withDefaults(defineProps<{
   flex-wrap: wrap;
   align-items: flex-start;
   justify-content: space-between;
-  gap: var(--ds-section-gap);
+  gap: 0.75rem;
   min-width: 0;
 }
 

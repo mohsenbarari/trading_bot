@@ -19,7 +19,11 @@ import AppLoadingState from '../components/ui/AppLoadingState.vue'
 import AppPage from '../components/ui/AppPage.vue'
 import AppPageHeader from '../components/ui/AppPageHeader.vue'
 import AppSectionCard from '../components/ui/AppSectionCard.vue'
-import { isCachedMiddleManager, isCachedSuperAdmin } from '../utils/adminAccess'
+import {
+  canAccessAdminSection as canAccessAdminSectionForRole,
+  isCachedSuperAdmin,
+  readCachedCurrentUserRole,
+} from '../utils/adminAccess'
 
 const router = useRouter()
 const route = useRoute()
@@ -132,12 +136,7 @@ function normalizeLegacyAdminSection(section: unknown) {
 }
 
 function canAccessAdminSection(section: string) {
-  if (!routeAdminSections.has(section)) return false
-  if (isCachedSuperAdmin()) return true
-  if (isCachedMiddleManager()) {
-    return section === 'create_invitation' || section === 'manage_users'
-  }
-  return section === 'create_invitation' || section === 'manage_users' || section === 'manage_commodities'
+  return canAccessAdminSectionForRole(readCachedCurrentUserRole(), section)
 }
 
 function getAdminRouteForSection(section: string) {

@@ -125,6 +125,16 @@ describe('router/index.ts', () => {
       query: {},
       hash: '',
     })
+    expect(routeByName.get('admin')?.component).toBeUndefined()
+    expect(routeByName.get('admin')?.redirect).toEqual({
+      name: 'operations',
+      query: {},
+      hash: '',
+    })
+    expect(routeByName.get('admin')?.meta).toMatchObject({
+      requiresAuth: true,
+      requiresAdmin: true,
+    })
     expect(routeByName.get('admin-invitations')?.component).toBeTypeOf('function')
     expect(routeByName.get('admin-channels')?.component).toBeTypeOf('function')
     expect(routeByName.get('admin-users')?.component).toBeTypeOf('function')

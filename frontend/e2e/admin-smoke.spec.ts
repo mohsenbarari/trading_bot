@@ -33,7 +33,8 @@ async function setAuthTokens(page: Page, tokens: AuthTokens) {
 
 async function openAdmin(page: Page) {
   await page.goto('/admin', { waitUntil: 'domcontentloaded' })
-  await expect(page.getByRole('heading', { name: 'مرکز مدیریت' })).toBeVisible({ timeout: 30000 })
+  // `/admin` is a canonical redirect alias to the consolidated Operations hub.
+  await expect(page.getByRole('heading', { name: 'عملیات' })).toBeVisible({ timeout: 30000 })
 }
 
 test.describe('Admin smoke regressions', () => {
@@ -45,7 +46,7 @@ test.describe('Admin smoke regressions', () => {
 
     await page
       .locator('button:visible')
-      .filter({ hasText: /ارسال لینک دعوت/ })
+      .filter({ hasText: /ارسال دعوت‌نامه/ })
       .first()
       .click()
     const accountNameInput = page.locator('#account_name:visible').first()

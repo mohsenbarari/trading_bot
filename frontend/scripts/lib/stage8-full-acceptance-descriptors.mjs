@@ -816,37 +816,15 @@ const DESCRIPTORS = {
   },
   admin: {
     renderProfileId: 'middle-admin',
-    canonical: null,
-    states: {
-      loading: productNa(
-        'AdminView menu is a static section grid after identity bootstrap.',
-        'frontend/src/views/AdminView.vue',
-        'AdminView',
-      ),
-      empty: noListInventory('admin menu', 'frontend/src/views/AdminView.vue', 'AdminView'),
-      normal: yes({ settle: '.app-route-v2-scope, main' }),
-      dense: noListInventory('admin menu', 'frontend/src/views/AdminView.vue', 'AdminView'),
-      error: productNa(
-        'AdminView menu does not fetch a list inventory.',
-        'frontend/src/views/AdminView.vue',
-        'AdminView',
-      ),
-      slow: productNa(
-        'AdminView menu is a static section grid after identity bootstrap.',
-        'frontend/src/views/AdminView.vue',
-        'AdminView',
-      ),
-      offline: productNa(
-        'AdminView menu does not fetch a list inventory.',
-        'frontend/src/views/AdminView.vue',
-        'AdminView',
-      ),
-      stale: noListInventory('admin menu', 'frontend/src/views/AdminView.vue', 'AdminView'),
-    },
-    touch: yes({
-      selector: '.admin-panel-action',
-      expectedNameAny: ['admin', 'admin-invitations', 'admin-users'],
-    }),
+    canonical: { finalName: 'operations', finalPath: '/operations' },
+    states: allCanonical(
+      'Router redirect record; states execute on canonical operations.',
+      'operations',
+    ),
+    touch: canonicalNa(
+      'Router redirect record; interactions execute on canonical operations.',
+      'operations',
+    ),
     zoom: { internalStrip: null },
   },
   'admin-invitations': {
@@ -878,7 +856,7 @@ const DESCRIPTORS = {
   },
   'admin-channels': {
     renderProfileId: 'senior-admin',
-    canonical: { profileId: 'middle-admin', finalName: 'admin', finalPath: '/admin' },
+    canonical: { profileId: 'middle-admin', finalName: 'operations', finalPath: '/operations' },
     states: {
       loading: formOnly(
         'admin-channels / CreateChannel',
@@ -992,7 +970,7 @@ const DESCRIPTORS = {
   },
   'admin-commodities': {
     renderProfileId: 'senior-admin',
-    canonical: { profileId: 'middle-admin', finalName: 'admin', finalPath: '/admin' },
+    canonical: { profileId: 'middle-admin', finalName: 'operations', finalPath: '/operations' },
     states: listStates({
       endpoint: '/api/commodities',
       itemSelector: '.list-item-btn, .list-group, .ui-list-item, [data-test*="commodity"]',
@@ -1019,7 +997,7 @@ const DESCRIPTORS = {
   },
   'admin-messages': {
     renderProfileId: 'senior-admin',
-    canonical: { profileId: 'middle-admin', finalName: 'admin', finalPath: '/admin' },
+    canonical: { profileId: 'middle-admin', finalName: 'operations', finalPath: '/operations' },
     states: {
       loading: productNa(
         'AdminMessagesView has no page-level loading skeleton; loadDashboard only sets aria-busy on the workspace.',
@@ -1066,7 +1044,7 @@ const DESCRIPTORS = {
   },
   'admin-system': {
     renderProfileId: 'senior-admin',
-    canonical: { profileId: 'middle-admin', finalName: 'admin', finalPath: '/admin' },
+    canonical: { profileId: 'middle-admin', finalName: 'operations', finalPath: '/operations' },
     states: {
       loading: formOnly(
         'admin-system / TradingSettings',

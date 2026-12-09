@@ -1,12 +1,11 @@
 import { mount } from '@vue/test-utils'
 import { describe, expect, it } from 'vitest'
 import {
-  WorkspaceActionTile,
-  WorkspaceDangerZone,
+  WorkspaceDetailHeader,
+  WorkspaceFormActions,
   WorkspaceNotice,
   WorkspaceSection,
   WorkspaceShell,
-  WorkspaceStatTile,
 } from './index'
 
 describe('workspace primitives', () => {
@@ -70,7 +69,7 @@ describe('workspace primitives', () => {
     expect(wrapper.emitted('back')).toHaveLength(1)
   })
 
-  it('renders section, notice, stat, and danger zone primitives with stable classes', () => {
+  it('renders section and notice primitives with stable classes', () => {
     const section = mount(WorkspaceSection, {
       props: {
         title: 'محدودیت‌ها',
@@ -103,93 +102,36 @@ describe('workspace primitives', () => {
     expect(notice.classes()).toContain('ui-toast')
     expect(notice.classes()).toContain('ui-toast--success')
     expect(notice.attributes('data-ui-system')).toBeUndefined()
-
-    const stat = mount(WorkspaceStatTile, {
-      props: {
-        label: 'تعداد معاملات',
-        value: '۱۲',
-        hint: 'در ۷ روز گذشته',
-        tone: 'primary',
-      },
-    })
-    expect(stat.classes()).toContain('ds-stat-tile--primary')
-    expect(stat.classes()).toContain('ui-metric-card')
-    expect(stat.classes()).toContain('ui-metric-card--primary')
-    expect(stat.text()).toContain('۱۲')
-    expect(stat.attributes('data-ui-system')).toBeUndefined()
-
-    const danger = mount(WorkspaceDangerZone, {
-      props: {
-        title: 'اقدامات حساس',
-        description: 'این عملیات قابل بازگشت نیست.',
-      },
-      slots: {
-        default: '<button class="danger-action">قطع رابطه</button>',
-      },
-    })
-    expect(danger.classes()).toContain('ui-danger-zone')
-    expect(danger.find('.danger-action').exists()).toBe(true)
-    expect(danger.text()).toContain('اقدامات حساس')
-    expect(danger.attributes('data-ui-system')).toBeUndefined()
   })
 
-  it('supports standalone V2 opt-in on every leaf workspace adapter', () => {
+  it('supports standalone V2 opt-in on the remaining leaf workspace adapters', () => {
     const section = mount(WorkspaceSection, {
       props: { title: 'بخش', v2Scope: true },
     })
     const notice = mount(WorkspaceNotice, {
       props: { title: 'پیام', v2Scope: true },
     })
-    const stat = mount(WorkspaceStatTile, {
-      props: { label: 'برچسب', value: '۱', v2Scope: true },
-    })
-    const danger = mount(WorkspaceDangerZone, {
-      props: { title: 'خطر', v2Scope: true },
-    })
-    const action = mount(WorkspaceActionTile, {
-      props: { title: 'اقدام', v2Scope: true },
-    })
 
-    for (const wrapper of [section, notice, stat, danger, action]) {
+    for (const wrapper of [section, notice]) {
       expect(wrapper.attributes('data-ui-system')).toBe('v2')
+      expect(wrapper.classes()).toContain('ui-v2-scope')
     }
     expect(section.classes()).toContain('ui-v2-workspace-section-adapter')
     expect(notice.classes()).toContain('ui-v2-workspace-notice-adapter')
-    expect(stat.classes()).toContain('ui-v2-workspace-stat-adapter')
-    expect(danger.classes()).toContain('ui-v2-workspace-danger-adapter')
-    expect(action.classes()).toContain('ui-v2-workspace-action-adapter')
-    for (const wrapper of [section, notice, stat, danger, action]) {
-      expect(wrapper.classes()).toContain('ui-v2-scope')
-    }
   })
 
-  it('emits action tile selection and respects disabled state', async () => {
-    const wrapper = mount(WorkspaceActionTile, {
+  it('keeps the shared detail header and keyboard-safe form actions available to workspaces', () => {
+    const header = mount(WorkspaceDetailHeader, {
       props: {
-        title: 'مدیریت مشتریان',
-        description: 'مشاهده و ویرایش روابط',
-        badge: 'فعال',
-        active: true,
-        tone: 'primary',
-      },
-      slots: {
-        icon: '<span>●</span>',
+        title: 'همکار نمونه',
+        description: 'رابطه فعال',
       },
     })
+    const actions = mount(WorkspaceFormActions, {
+      slots: { default: '<button type="button">ثبت</button>' },
+    })
 
-    expect(wrapper.classes()).toContain('ds-action-tile--primary')
-    expect(wrapper.classes()).toContain('ui-list-item')
-    expect(wrapper.classes()).toContain('ui-list-item--interactive')
-    expect(wrapper.classes()).toContain('is-active')
-    expect(wrapper.attributes('data-ui-system')).toBeUndefined()
-    expect(wrapper.text()).toContain('مدیریت مشتریان')
-    expect(wrapper.text()).toContain('فعال')
-
-    await wrapper.trigger('click')
-    expect(wrapper.emitted('select')).toHaveLength(1)
-
-    await wrapper.setProps({ disabled: true })
-    await wrapper.trigger('click')
-    expect(wrapper.emitted('select')).toHaveLength(1)
+    expect(header.get('h2').text()).toBe('همکار نمونه')
+    expect(actions.get('[data-test="workspace-form-actions"]').text()).toContain('ثبت')
   })
 })

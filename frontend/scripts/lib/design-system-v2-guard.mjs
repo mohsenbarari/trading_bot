@@ -535,22 +535,16 @@ const REQUIRED_STAGE4_SHELL_ROUTES = new Map([
 const STAGE4_ACTIVATION_BOUNDARY_PATHS = new Set([
   'src/App.vue',
   'src/components/SessionApprovalModal.vue',
-  'src/components/workspace/WorkspaceActionTile.vue',
   'src/components/workspace/WorkspaceAccountDeletionDialog.vue',
-  'src/components/workspace/WorkspaceDangerZone.vue',
   'src/components/workspace/WorkspaceNotice.vue',
   'src/components/workspace/WorkspaceSection.vue',
   'src/components/workspace/WorkspaceShell.vue',
-  'src/components/workspace/WorkspaceStatTile.vue',
   'src/views/DashboardView.vue',
 ])
 
 const STAGE4_WORKSPACE_HELPER_BOUNDARY_PATHS = new Set([
-  'src/components/workspace/WorkspaceActionTile.vue',
-  'src/components/workspace/WorkspaceDangerZone.vue',
   'src/components/workspace/WorkspaceNotice.vue',
   'src/components/workspace/WorkspaceSection.vue',
-  'src/components/workspace/WorkspaceStatTile.vue',
 ])
 
 const REQUIRED_MIXED_INTERIORS = new Map([
