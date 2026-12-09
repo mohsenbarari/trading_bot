@@ -3,7 +3,6 @@ import { describe, expect, it } from 'vitest'
 import { MessageCircle } from 'lucide-vue-next'
 import ProfileActions from './ProfileActions.vue'
 import ProfileIdentityHeader from './ProfileIdentityHeader.vue'
-import ProfilePageShell from './ProfilePageShell.vue'
 import ProfilePresence from './ProfilePresence.vue'
 import ProfileSummary from './ProfileSummary.vue'
 
@@ -101,22 +100,5 @@ describe('profile presentation primitives', () => {
     expect(summary.text()).not.toContain('سطح')
     await actions.get('.profile-action-card').trigger('click')
     expect(actions.emitted('select')?.[0]?.[0]).toMatchObject({ key: 'message' })
-  })
-
-  it('keeps a stable loading and retry root', async () => {
-    const loading = mount(ProfilePageShell, {
-      props: { status: 'loading', loadingLabel: 'در حال دریافت پروفایل' },
-    })
-    expect(loading.get('[data-test="profile-page-shell"]').attributes('data-status')).toBe('loading')
-    expect(loading.text()).toContain('در حال دریافت پروفایل')
-
-    const error = mount(ProfilePageShell, {
-      props: {
-        status: 'error',
-        errorMessage: 'دریافت پروفایل ممکن نشد.',
-      },
-    })
-    await error.get('.retry-btn').trigger('click')
-    expect(error.emitted('retry')).toHaveLength(1)
   })
 })

@@ -25,6 +25,7 @@ const sources = {
     motion: readIfPresent(M3_STYLE_PATHS.motion),
     surfaces: readIfPresent(M3_STYLE_PATHS.surfaces),
     overlays: readIfPresent(M3_STYLE_PATHS.overlays),
+    components: readIfPresent(M3_STYLE_PATHS.components),
   },
   indexHtml: readIfPresent('index.html'),
   mainCss: readIfPresent('src/assets/main.css'),
@@ -53,6 +54,7 @@ try {
       + `${summary.extTokens} domain tokens, ${summary.typescaleTokens} typescale tokens, `
       + `${summary.motionTokens} motion tokens, ${summary.transitionClasses} transition classes, `
       + `${summary.surfaceClasses} surface helpers, ${summary.overlaySelectors} overlay primitives, `
+      + `${summary.componentSelectors} component primitives, `
       + `${summary.dsCompatTokens} compatibility tokens, `
       + `${summary.routes} routes)`,
   )

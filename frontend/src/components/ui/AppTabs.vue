@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { nextTick } from 'vue'
+import { vRipple } from '../../directives/ripple'
 
 interface AppTabOption {
   key: string
@@ -80,6 +81,7 @@ function handleKeydown(event: KeyboardEvent, index: number) {
     <button
       v-for="(option, index) in options"
       :key="option.key"
+      v-ripple
       type="button"
       class="ui-tabs__tab"
       :class="{ 'is-active': modelValue === option.key }"

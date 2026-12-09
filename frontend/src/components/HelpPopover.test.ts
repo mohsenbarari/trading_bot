@@ -82,8 +82,6 @@ describe('HelpPopover.vue', () => {
     expect(helpPopoverCalls(publicProfile)).toHaveLength(0)
     expect(helpPopoverCalls(userProfile)).toHaveLength(0)
     expect(helpPopoverCalls(componentSource('CreateChannelView.vue'))).toHaveLength(0)
-    expect(helpPopoverCalls(componentSource('OwnerCustomerManagerModal.vue'))).toHaveLength(0)
-    expect(helpPopoverCalls(componentSource('OwnerAccountantManagerModal.vue'))).toHaveLength(0)
 
     expect(componentSource('AdminMessagesView.vue')).not.toContain('comfortable-target')
   })

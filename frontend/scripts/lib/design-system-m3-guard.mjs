@@ -16,6 +16,7 @@ export const M3_STYLE_PATHS = Object.freeze({
   motion: 'src/styles/m3/motion.css',
   surfaces: 'src/styles/m3/surfaces.css',
   overlays: 'src/styles/m3/overlays.css',
+  components: 'src/styles/m3/components.css',
 })
 
 export const M3_REQUIRED_COLOR_ROLES = Object.freeze([
@@ -247,6 +248,7 @@ export const M3_REQUIRED_MAIN_CSS_IMPORTS = Object.freeze([
   '@import "../styles/m3/motion.css";',
   '@import "../styles/m3/surfaces.css";',
   '@import "../styles/m3/overlays.css";',
+  '@import "../styles/m3/components.css";',
 ])
 
 /**
@@ -277,6 +279,52 @@ export const M3_REQUIRED_OVERLAY_TOKENS = Object.freeze([
   'var(--md-sys-z-menu)',
   'env(safe-area-inset-bottom',
 ])
+
+/**
+ * Shared component primitives upgraded to unified M3 in Stage 2B. Every entry
+ * must stay styled from `components.css` so no legacy dialect can regress.
+ */
+export const M3_REQUIRED_COMPONENT_SELECTORS = Object.freeze([
+  '.ui-button',
+  '.ui-button--primary',
+  '.ui-button--secondary',
+  '.ui-button--ghost',
+  '.ui-button--danger',
+  '.ui-icon-button',
+  '.ui-input',
+  '.ui-select',
+  '.ui-textarea',
+  '.ui-search-field',
+  '.ui-checkbox__box',
+  '.ui-list-item',
+  '.ui-tabs__tab',
+  '.ui-disclosure__toggle',
+  '.ui-section-card',
+  '.ui-danger-zone',
+  '.ui-status-badge',
+  '.ui-toast',
+  '.ui-page--compact',
+  '.ui-page--standard',
+  '.ui-page--wide',
+])
+
+export const M3_REQUIRED_COMPONENT_TOKENS = Object.freeze([
+  'var(--md-sys-color-surface-container-lowest)',
+  'var(--md-sys-color-surface-container-low)',
+  'var(--md-sys-color-outline)',
+  'var(--md-sys-color-outline-variant)',
+  'var(--md-sys-color-primary)',
+  'var(--md-sys-color-on-primary)',
+  'var(--md-sys-color-secondary-container)',
+  'var(--md-sys-shape-corner-full)',
+  'var(--md-sys-shape-corner-medium)',
+  'var(--md-sys-elevation-level3)',
+  'var(--md-sys-state-hover-opacity)',
+  'var(--md-sys-state-pressed-opacity)',
+])
+
+export const M3_REQUIRED_COMPONENT_PAGE_WIDTHS = Object.freeze(['560px', '680px', '760px', '1180px'])
+
 
 export const M3_EXPECTED_LIGHT_PRIMARY = '#8c5a00'
 export const M3_EXPECTED_DARK_PRIMARY = '#f8bd48'
@@ -656,6 +704,71 @@ function ruleSelectorLabel(selectors) {
   return selectors.map((selector) => normalizeSelector(selector)).join(', ') || '(rule)'
 }
 
+function checkComponentsStylesheet(source) {
+  const file = M3_STYLE_PATHS.components
+  const findings = []
+  const root = parseCss(file, source)
+  const selectors = []
+  root.walkRules((rule) => {
+    for (const selector of rule.selectors ?? []) selectors.push(normalizeSelector(selector))
+  })
+
+  for (const required of M3_REQUIRED_COMPONENT_SELECTORS) {
+    if (selectors.includes(required)) continue
+    findings.push(
+      violation('missing-m3-component-selector', file, `${required} is not defined`),
+    )
+  }
+
+  for (const token of M3_REQUIRED_COMPONENT_TOKENS) {
+    if (source.includes(token)) continue
+    findings.push(violation('missing-m3-component-token', file, `components must use ${token}`))
+  }
+
+  for (const width of M3_REQUIRED_COMPONENT_PAGE_WIDTHS) {
+    if (source.includes(`min(100%, ${width})`)) continue
+    findings.push(
+      violation(
+        'missing-m3-component-page-width',
+        file,
+        `page widths must keep the ${width} reading step`,
+      ),
+    )
+  }
+
+  if (!/min-height:\s*48px/.test(source)) {
+    findings.push(
+      violation(
+        'missing-m3-component-hit-target',
+        file,
+        'shared controls must keep a 48px minimum hit area',
+      ),
+    )
+  }
+
+  if (!/color-mix\(\s*in srgb/i.test(source)) {
+    findings.push(
+      violation(
+        'missing-m3-component-state-layer',
+        file,
+        'component state layers must derive from color-mix(in srgb, ...)',
+      ),
+    )
+  }
+
+  if (!/font-size:\s*max\(16px,\s*1rem\)/.test(source)) {
+    findings.push(
+      violation(
+        'm3-component-input-zoom',
+        file,
+        'text fields must keep the iOS zoom guard font-size: max(16px, 1rem)',
+      ),
+    )
+  }
+
+  return findings
+}
+
 function checkSurfacesStylesheet(source) {
   const file = M3_STYLE_PATHS.surfaces
   const findings = []
@@ -1017,6 +1130,9 @@ export function collectM3GuardFindings(sources) {
   if (typeof styles.overlays === 'string') {
     findings.push(...checkOverlaysStylesheet(styles.overlays))
   }
+  if (typeof styles.components === 'string') {
+    findings.push(...checkComponentsStylesheet(styles.components))
+  }
 
   if (typeof sources?.indexHtml === 'string') {
     findings.push(...checkIndexHtml(sources.indexHtml))
@@ -1071,6 +1187,7 @@ export function assertDesignSystemM3Contract(sources) {
     transitionClasses: M3_REQUIRED_TRANSITION_CLASSES.length,
     surfaceClasses: M3_REQUIRED_SURFACE_CLASSES.length,
     overlaySelectors: M3_REQUIRED_OVERLAY_SELECTORS.length,
+    componentSelectors: M3_REQUIRED_COMPONENT_SELECTORS.length,
     dsCompatTokens: M3_REQUIRED_DS_COMPAT_TOKENS.length,
     routes: M3_EXPECTED_ROUTE_COUNT,
   })

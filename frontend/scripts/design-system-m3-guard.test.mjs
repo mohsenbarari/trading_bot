@@ -30,6 +30,7 @@ function currentSources() {
       motion: read(M3_STYLE_PATHS.motion),
       surfaces: read(M3_STYLE_PATHS.surfaces),
       overlays: read(M3_STYLE_PATHS.overlays),
+      components: read(M3_STYLE_PATHS.components),
     },
     indexHtml: read('index.html'),
     mainCss: read('src/assets/main.css'),
@@ -69,6 +70,7 @@ describe('unified Material Design 3 guard', () => {
       transitionClasses: 13,
       surfaceClasses: 7,
       overlaySelectors: 10,
+      componentSelectors: 21,
       dsCompatTokens: 33,
       routes: M3_EXPECTED_ROUTE_COUNT,
     })
@@ -184,6 +186,56 @@ describe('unified Material Design 3 guard', () => {
     )
   })
 
+  it('keeps the shared component primitives on the unified M3 contract', () => {
+    expectMutationToFail(
+      sources,
+      (next) => {
+        delete next.styles.components
+      },
+      'missing-m3-stylesheet',
+    )
+    expectMutationToFail(
+      sources,
+      (next) => {
+        next.styles.components = next.styles.components.replace(
+          '.ui-status-badge {',
+          '.ui-status-pill {',
+        )
+      },
+      'missing-m3-component-selector',
+    )
+    expectMutationToFail(
+      sources,
+      (next) => {
+        next.styles.components = next.styles.components.replaceAll(
+          'min-height: 48px;',
+          'min-height: 32px;',
+        )
+      },
+      'missing-m3-component-hit-target',
+    )
+    expectMutationToFail(
+      sources,
+      (next) => {
+        next.styles.components = next.styles.components.replaceAll(
+          'var(--md-sys-color-outline-variant)',
+          'rgba(0, 0, 0, 0.1)',
+        )
+      },
+      'missing-m3-component-token',
+    )
+    expectMutationToFail(
+      sources,
+      (next) => {
+        next.styles.components = next.styles.components.replace(
+          'width: min(100%, 1180px);',
+          'width: min(100%, 900px);',
+        )
+      },
+      'missing-m3-component-page-width',
+    )
+  })
+
   it('keeps index.html zoomable, colour-scheme aware and boot-recoverable', () => {
     expectMutationToFail(
       sources,
@@ -226,7 +278,15 @@ describe('unified Material Design 3 guard', () => {
     )
   })
 
-  it('keeps the Tailwind v4 @theme and the five M3 imports in main.css', () => {
+  it('keeps the Tailwind v4 @theme and the six M3 imports in main.css', () => {
+    expect(sources.mainCss).toContain('@import "../styles/m3/components.css";')
+    expectMutationToFail(
+      sources,
+      (next) => {
+        next.mainCss = next.mainCss.replace('@import "../styles/m3/components.css";\n', '')
+      },
+      'main-css-import-order',
+    )
     expectMutationToFail(
       sources,
       (next) => {

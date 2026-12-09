@@ -312,7 +312,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -366,7 +365,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -429,8 +427,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
-          OwnerCustomerManagerModal: true,
         },
       },
     })
@@ -492,7 +488,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -538,7 +533,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -576,7 +570,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -615,7 +608,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -638,7 +630,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -707,7 +698,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -744,8 +734,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
-          OwnerCustomerManagerModal: true,
         },
       },
     })
@@ -774,8 +762,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
-          OwnerCustomerManagerModal: true,
         },
       },
     })
@@ -821,8 +807,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
-          OwnerCustomerManagerModal: true,
         },
       },
     })
@@ -870,8 +854,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
-          OwnerCustomerManagerModal: true,
         },
       },
     })
@@ -912,8 +894,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
-          OwnerCustomerManagerModal: true,
         },
       },
     })
@@ -964,8 +944,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
-          OwnerCustomerManagerModal: true,
         },
       },
     })
@@ -1004,8 +982,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
-          OwnerCustomerManagerModal: true,
         },
       },
     })
@@ -1094,8 +1070,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerCustomerManagerModal: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -1197,8 +1171,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerCustomerManagerModal: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -1254,8 +1226,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerCustomerManagerModal: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -1323,8 +1293,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerCustomerManagerModal: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -1376,8 +1344,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerCustomerManagerModal: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -1427,8 +1393,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
-          OwnerCustomerManagerModal: true,
         },
       },
     })
@@ -1474,8 +1438,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
-          OwnerCustomerManagerModal: true,
         },
       },
     })
@@ -1518,8 +1480,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
-          OwnerCustomerManagerModal: true,
         },
       },
     })
@@ -1592,7 +1552,6 @@ describe('PublicProfile.vue', () => {
         stubs: {
           Teleport: true,
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
           UserProfile: {
             props: ['user'],
             emits: ['navigate'],
@@ -1667,7 +1626,6 @@ describe('PublicProfile.vue', () => {
         stubs: {
           Teleport: true,
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
           UserProfile: true,
         },
       },
@@ -1717,7 +1675,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -1773,8 +1730,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
-          OwnerCustomerManagerModal: true,
         },
       },
     })
@@ -1821,8 +1776,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
-          OwnerCustomerManagerModal: true,
         },
       },
     })
@@ -1868,7 +1821,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -1926,7 +1878,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -1973,8 +1924,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerCustomerManagerModal: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -2040,8 +1989,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerCustomerManagerModal: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -2198,7 +2145,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -2258,7 +2204,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -2300,7 +2245,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -2369,7 +2313,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -2468,7 +2411,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -2566,7 +2508,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -2643,7 +2584,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -2764,7 +2704,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -2860,7 +2799,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -2942,7 +2880,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -2997,7 +2934,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -3042,7 +2978,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -3097,7 +3032,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -3142,7 +3076,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -3200,7 +3133,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })
@@ -3255,7 +3187,6 @@ describe('PublicProfile.vue', () => {
       global: {
         stubs: {
           LoadingSkeleton: true,
-          OwnerAccountantManagerModal: true,
         },
       },
     })

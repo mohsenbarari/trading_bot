@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, useId } from 'vue'
+import { vRipple } from '../../directives/ripple'
 
 const props = withDefaults(defineProps<{
   title: string
@@ -35,6 +36,7 @@ const resolvedPanelId = computed(() => props.panelId || `${generatedId}-panel`)
     :aria-labelledby="resolvedTitleId"
   >
     <button
+      v-ripple
       type="button"
       class="ui-disclosure__toggle"
       :class="toggleClass"

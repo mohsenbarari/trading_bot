@@ -1,0 +1,646 @@
+/*
+ * Material Design 3 — unified component primitives (Stage 2B).
+ *
+ * One stylesheet owns the M3 visual contract for the shared `ui-*` controls:
+ * buttons, icon buttons, text fields, checkboxes, list rows, tabs,
+ * disclosures, badges, toasts, grouped surfaces and page widths. Rules here
+ * are intentionally unlayered so they win over the frozen legacy recipes in
+ * `main.css` while every class name, prop and slot stays backward compatible.
+ */
+
+/* ── Buttons ─────────────────────────────────────────────────────────── */
+.ui-button {
+  min-height: 48px;
+  border: 1px solid transparent;
+  border-radius: var(--md-sys-shape-corner-full);
+  padding: 0.6rem 1.35rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  font: inherit;
+  font-size: var(--md-sys-typescale-label-large-size);
+  font-weight: 700;
+  line-height: var(--md-sys-typescale-label-large-line);
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+  transition:
+    background-color var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-standard),
+    border-color var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-standard),
+    color var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-standard),
+    box-shadow var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-standard);
+}
+
+.ui-button:hover:not(:disabled) {
+  box-shadow: inset 0 0 0 100px
+    color-mix(
+      in srgb,
+      currentColor calc(var(--md-sys-state-hover-opacity) * 100%),
+      transparent
+    );
+}
+
+.ui-button:active:not(:disabled) {
+  box-shadow: inset 0 0 0 100px
+    color-mix(
+      in srgb,
+      currentColor calc(var(--md-sys-state-pressed-opacity) * 100%),
+      transparent
+    );
+}
+
+.ui-button--sm {
+  min-height: 48px;
+  padding-inline: 1rem;
+  border-radius: var(--md-sys-shape-corner-medium);
+}
+
+.ui-button--lg {
+  min-height: 56px;
+  padding-inline: 1.6rem;
+}
+
+/* Filled (legacy `primary`) — pinned AA-safe Gold pair. */
+.ui-button--primary,
+.ui-button--filled {
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
+  border-color: transparent;
+}
+
+/* Outlined (legacy `secondary`). */
+.ui-button--secondary,
+.ui-button--outlined {
+  background: transparent;
+  color: var(--md-sys-color-primary);
+  border-color: var(--md-sys-color-outline);
+}
+
+/* Text (legacy `ghost`). */
+.ui-button--ghost,
+.ui-button--text {
+  background: transparent;
+  color: var(--md-sys-color-primary);
+  border-color: transparent;
+}
+
+.ui-button--tonal {
+  background: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
+  border-color: transparent;
+}
+
+.ui-button--elevated {
+  background: var(--md-sys-color-surface-container-low);
+  color: var(--md-sys-color-primary);
+  border-color: transparent;
+  box-shadow: var(--md-sys-elevation-level1);
+}
+
+.ui-button--elevated:hover:not(:disabled) {
+  box-shadow:
+    var(--md-sys-elevation-level2),
+    inset 0 0 0 100px
+      color-mix(
+        in srgb,
+        currentColor calc(var(--md-sys-state-hover-opacity) * 100%),
+        transparent
+      );
+}
+
+.ui-button--danger {
+  background: var(--md-sys-color-error);
+  color: var(--md-sys-color-on-error);
+  border-color: transparent;
+}
+
+.ds-native-actions--stack > .ui-button--danger,
+.ds-native-actions--row > .ui-button--danger,
+.ui-button--ghost.ds-native-danger {
+  background: transparent;
+  color: var(--md-sys-color-error);
+  border-color: transparent;
+}
+
+.ui-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+  box-shadow: none;
+}
+
+.ui-button__label {
+  min-inline-size: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: center;
+}
+
+/* ── Icon buttons ────────────────────────────────────────────────────── */
+.ui-icon-button {
+  min-inline-size: 48px;
+  min-block-size: 48px;
+  border: 0;
+  border-radius: var(--md-sys-shape-corner-full);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+  transition:
+    background-color var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-standard),
+    box-shadow var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-standard),
+    color var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-standard);
+}
+
+.ui-icon-button:hover:not(:disabled) {
+  box-shadow: inset 0 0 0 100px
+    color-mix(
+      in srgb,
+      currentColor calc(var(--md-sys-state-hover-opacity) * 100%),
+      transparent
+    );
+}
+
+.ui-icon-button:active:not(:disabled) {
+  box-shadow: inset 0 0 0 100px
+    color-mix(
+      in srgb,
+      currentColor calc(var(--md-sys-state-pressed-opacity) * 100%),
+      transparent
+    );
+}
+
+.ui-icon-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+  box-shadow: none;
+}
+
+/* ── Text fields (outlined) ──────────────────────────────────────────── */
+.ui-input,
+.ui-select,
+.ui-textarea {
+  box-sizing: border-box;
+  inline-size: 100%;
+  min-height: 48px;
+  padding: 0.6rem 0.9rem;
+  border: 1px solid var(--md-sys-color-outline);
+  border-radius: var(--md-sys-shape-corner-small);
+  background: var(--md-sys-color-surface-container-lowest);
+  color: var(--md-sys-color-on-surface);
+  font: inherit;
+  font-size: max(16px, 1rem);
+  font-weight: 500;
+  line-height: 1.7;
+  outline: 0;
+  appearance: none;
+  -webkit-appearance: none;
+  transition:
+    border-color var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-standard),
+    background-color var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-standard),
+    box-shadow var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-standard);
+}
+
+.ui-textarea {
+  min-height: 112px;
+  padding-block: 0.75rem;
+  resize: vertical;
+}
+
+.ui-select {
+  cursor: pointer;
+}
+
+.ui-input:hover:not(:disabled),
+.ui-select:hover:not(:disabled),
+.ui-textarea:hover:not(:disabled) {
+  border-color: var(--md-sys-color-on-surface);
+}
+
+.ui-input:focus,
+.ui-select:focus,
+.ui-textarea:focus {
+  border: 2px solid var(--md-sys-color-primary);
+  padding-block: calc(0.6rem - 1px);
+  padding-inline: calc(0.9rem - 1px);
+  outline: 0;
+}
+
+.ui-input.is-invalid,
+.ui-select.is-invalid,
+.ui-textarea.is-invalid {
+  border-color: var(--md-sys-color-error);
+  background: color-mix(
+    in srgb,
+    var(--md-sys-color-error-container) 40%,
+    var(--md-sys-color-surface-container-lowest)
+  );
+}
+
+.ui-input:disabled,
+.ui-select:disabled,
+.ui-textarea:disabled {
+  color: var(--md-sys-color-on-surface-variant);
+  background: var(--md-sys-color-surface-container);
+  border-color: var(--md-sys-color-outline-variant);
+  cursor: not-allowed;
+}
+
+.ui-input::placeholder,
+.ui-textarea::placeholder {
+  color: var(--md-sys-color-on-surface-variant);
+  font-weight: 400;
+}
+
+.ui-search-field {
+  min-height: 48px;
+  border: 1px solid var(--md-sys-color-outline);
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--md-sys-color-surface-container-lowest);
+  color: var(--md-sys-color-on-surface-variant);
+  transition:
+    border-color var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-standard),
+    box-shadow var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-standard);
+}
+
+.ui-search-field:focus-within {
+  border: 2px solid var(--md-sys-color-primary);
+  outline: 0;
+  box-shadow: none;
+}
+
+.ui-search-field input {
+  min-height: 44px;
+  font-size: max(16px, 1rem);
+  color: var(--md-sys-color-on-surface);
+}
+
+/* ── Checkbox ────────────────────────────────────────────────────────── */
+.ui-checkbox-field {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.55rem;
+  min-height: 48px;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.ui-checkbox-field.is-disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.ui-checkbox {
+  position: absolute;
+  inset-block-start: 50%;
+  inset-inline-start: -14px;
+  transform: translateY(-50%);
+  inline-size: 48px;
+  block-size: 48px;
+  margin: 0;
+  padding: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.ui-checkbox:disabled {
+  cursor: not-allowed;
+}
+
+.ui-checkbox__box {
+  flex: 0 0 auto;
+  inline-size: 20px;
+  block-size: 20px;
+  border: 2px solid var(--md-sys-color-outline);
+  border-radius: var(--md-sys-shape-corner-extra-small);
+  background: var(--md-sys-color-surface-container-lowest);
+  color: var(--md-sys-color-on-primary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition:
+    background-color var(--md-sys-motion-duration-short3) var(--md-sys-motion-easing-standard),
+    border-color var(--md-sys-motion-duration-short3) var(--md-sys-motion-easing-standard);
+}
+
+.ui-checkbox__check {
+  inline-size: 16px;
+  block-size: 16px;
+  opacity: 0;
+  transform: scale(0.6);
+  transition:
+    opacity var(--md-sys-motion-duration-short3) var(--md-sys-motion-easing-standard),
+    transform var(--md-sys-motion-duration-short3) var(--md-sys-motion-easing-emphasized);
+}
+
+.ui-checkbox:checked ~ .ui-checkbox__box {
+  background: var(--md-sys-color-primary);
+  border-color: var(--md-sys-color-primary);
+}
+
+.ui-checkbox:checked ~ .ui-checkbox__box .ui-checkbox__check {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.ui-checkbox:focus-visible ~ .ui-checkbox__box {
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--md-sys-color-primary) 30%, transparent);
+}
+
+.ui-checkbox-field.is-invalid .ui-checkbox__box {
+  border-color: var(--md-sys-color-error);
+}
+
+.ui-checkbox:disabled ~ .ui-checkbox__box {
+  border-color: var(--md-sys-color-outline-variant);
+  background: var(--md-sys-color-surface-container);
+  color: var(--md-sys-color-outline);
+}
+
+.ui-checkbox__label {
+  color: var(--md-sys-color-on-surface);
+  font-size: var(--md-sys-typescale-body-medium-size);
+  line-height: var(--md-sys-typescale-body-medium-line);
+}
+
+/* ── List rows / grouped surfaces ────────────────────────────────────── */
+.ui-list-item {
+  min-height: 48px;
+  box-shadow: inset 0 -1px 0 var(--md-sys-color-outline-variant);
+  transition:
+    background-color var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-standard),
+    box-shadow var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-standard);
+}
+
+.ui-list-item--interactive:hover:not(:disabled) {
+  background: color-mix(
+    in srgb,
+    var(--md-sys-color-on-surface) calc(var(--md-sys-state-hover-opacity) * 100%),
+    transparent
+  );
+}
+
+.ui-list-item--interactive:active:not(:disabled) {
+  background: color-mix(
+    in srgb,
+    var(--md-sys-color-on-surface) calc(var(--md-sys-state-pressed-opacity) * 100%),
+    transparent
+  );
+}
+
+.ui-list-item--interactive:focus-visible {
+  outline: 0;
+  box-shadow:
+    inset 0 -1px 0 var(--md-sys-color-outline-variant),
+    0 0 0 2px var(--md-sys-color-primary);
+}
+
+.ui-list-item--card {
+  box-shadow: none;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background: var(--md-sys-color-surface-container-lowest);
+  border-radius: var(--md-sys-shape-corner-medium);
+}
+
+.ui-list-item__leading {
+  background: var(--md-sys-color-surface-container);
+  color: var(--md-sys-color-primary);
+}
+
+.ui-inset-group__body {
+  background: var(--md-sys-color-surface-container-lowest);
+  border: 1px solid var(--md-sys-color-outline-variant);
+}
+
+.ui-inset-group__body > .ui-list-item:last-child,
+.ui-inset-group__body > :last-child.ui-list-item {
+  box-shadow: none;
+}
+
+.ui-inset-group__title {
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+/* ── Tabs ────────────────────────────────────────────────────────────── */
+.ui-tabs__tab {
+  position: relative;
+  min-height: 48px;
+  border-radius: var(--md-sys-shape-corner-medium) var(--md-sys-shape-corner-medium) 0 0;
+  transition:
+    background-color var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-standard),
+    color var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-standard);
+}
+
+.ui-tabs__tab:hover:not(:disabled) {
+  background: color-mix(
+    in srgb,
+    var(--md-sys-color-on-surface) calc(var(--md-sys-state-hover-opacity) * 100%),
+    transparent
+  );
+}
+
+.ui-tabs__tab.is-active {
+  color: var(--md-sys-color-primary);
+}
+
+.ui-tabs__tab::after {
+  content: '';
+  position: absolute;
+  inset-inline: 12px;
+  inset-block-end: 0;
+  block-size: 3px;
+  border-radius: 3px 3px 0 0;
+  background: transparent;
+  transition: background-color var(--md-sys-motion-duration-short4)
+    var(--md-sys-motion-easing-standard);
+}
+
+.ui-tabs__tab.is-active::after {
+  background: var(--md-sys-color-primary);
+}
+
+.app-route-scroll--market-frozen .ui-tabs__tab {
+  min-width: 0;
+  min-height: 40px;
+}
+
+/* ── Disclosure ──────────────────────────────────────────────────────── */
+.ui-disclosure {
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-sys-color-surface-container-lowest);
+}
+
+.ui-disclosure__toggle {
+  min-height: 48px;
+  transition: background-color var(--md-sys-motion-duration-short4)
+    var(--md-sys-motion-easing-standard);
+}
+
+.ui-disclosure__toggle:hover {
+  background: color-mix(
+    in srgb,
+    var(--md-sys-color-on-surface) calc(var(--md-sys-state-hover-opacity) * 100%),
+    transparent
+  );
+}
+
+.ui-disclosure__leading {
+  background: var(--md-sys-color-surface-container);
+  color: var(--md-sys-color-primary);
+}
+
+.ui-disclosure__panel {
+  border-top: 1px solid var(--md-sys-color-outline-variant);
+}
+
+/* ── Section cards / groups ──────────────────────────────────────────── */
+.ui-section-card {
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-sys-color-surface-container-lowest);
+  box-shadow: var(--md-sys-elevation-level0);
+}
+
+.ui-section-card__header,
+.ui-danger-zone__header {
+  border-bottom: 1px solid var(--md-sys-color-outline-variant);
+}
+
+.ui-danger-zone {
+  border: 1px solid
+    color-mix(in srgb, var(--md-sys-color-error) 32%, var(--md-sys-color-outline-variant));
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-sys-color-error-container);
+  color: var(--md-sys-color-on-error-container);
+}
+
+.ui-danger-zone__header h2 {
+  color: var(--md-sys-color-on-error-container);
+}
+
+.ui-danger-zone__header p {
+  color: color-mix(
+    in srgb,
+    var(--md-sys-color-on-error-container) 84%,
+    var(--md-sys-color-error)
+  );
+}
+
+/* ── Badges ──────────────────────────────────────────────────────────── */
+.ui-status-badge {
+  min-height: 24px;
+  border-radius: var(--md-sys-shape-corner-full);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background: var(--md-sys-color-surface-container);
+  color: var(--md-sys-color-on-surface-variant);
+  font-weight: 700;
+}
+
+.ui-status-badge--primary {
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
+  border-color: transparent;
+}
+
+.ui-status-badge--success {
+  background: var(--md-ext-color-success-container);
+  color: var(--md-ext-color-on-success-container);
+  border-color: transparent;
+}
+
+.ui-status-badge--warning {
+  background: var(--md-ext-color-warning-container);
+  color: var(--md-ext-color-on-warning-container);
+  border-color: transparent;
+}
+
+.ui-status-badge--danger {
+  background: var(--md-sys-color-error-container);
+  color: var(--md-sys-color-on-error-container);
+  border-color: transparent;
+}
+
+.ui-status-badge--info {
+  background: var(--md-ext-color-info-container);
+  color: var(--md-ext-color-on-info-container);
+  border-color: transparent;
+}
+
+/* ── Toasts (M3 snackbar surfaces) ───────────────────────────────────── */
+.ui-toast {
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-medium);
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface);
+  box-shadow: var(--md-sys-elevation-level3);
+}
+
+.ui-toast--success {
+  background: var(--md-ext-color-success-container);
+  color: var(--md-ext-color-on-success-container);
+  border-color: transparent;
+}
+
+.ui-toast--warning {
+  background: var(--md-ext-color-warning-container);
+  color: var(--md-ext-color-on-warning-container);
+  border-color: transparent;
+}
+
+.ui-toast--danger {
+  background: var(--md-sys-color-error-container);
+  color: var(--md-sys-color-on-error-container);
+  border-color: transparent;
+}
+
+.ui-toast--info {
+  background: var(--md-ext-color-info-container);
+  color: var(--md-ext-color-on-info-container);
+  border-color: transparent;
+}
+
+.ui-toast span {
+  color: inherit;
+}
+
+/* ── Page widths (M3 reading scale) ──────────────────────────────────── */
+.ui-page {
+  width: min(100%, 680px);
+}
+
+.ui-page--compact {
+  width: min(100%, 560px);
+}
+
+.ui-page--wide {
+  width: min(100%, 1180px);
+}
+
+.ui-page--narrow,
+.ui-page--standard {
+  width: min(100%, 760px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ui-button,
+  .ui-icon-button,
+  .ui-input,
+  .ui-select,
+  .ui-textarea,
+  .ui-search-field,
+  .ui-checkbox__box,
+  .ui-checkbox__check,
+  .ui-list-item,
+  .ui-tabs__tab,
+  .ui-tabs__tab::after,
+  .ui-disclosure__toggle {
+    transition: none;
+  }
+}
+
+
+
