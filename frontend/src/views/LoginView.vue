@@ -15,6 +15,7 @@ import { AppButton, AppFormField, AppInput, AppOtpInput, AuthFlowShell } from '.
 import LoginRecoveryStep, {
   type LoginRecoveryStatusStep,
 } from '../components/auth/LoginRecoveryStep.vue'
+import LoginPwaInstallCard from '../components/auth/LoginPwaInstallCard.vue'
 
 const router = useRouter()
 const route = useRoute()
@@ -1595,5 +1596,7 @@ function goBackToMobile() {
         </div>
       </div>
     </transition>
+
+    <LoginPwaInstallCard v-if="step === 'mobile'" />
   </AuthFlowShell>
 </template>

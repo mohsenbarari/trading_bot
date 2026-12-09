@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, onBeforeUnmount, onMounted, computed, watch } from 'vue'
 import { usePWAInstall } from '../utils/pwaInstall'
+import { detectIosPlatform } from '../utils/pwaPlatform'
 import { isSecurityLayerActive } from '../utils/securityLayerState'
 import AppBottomSheet from './ui/AppBottomSheet.vue'
 import AppButton from './ui/AppButton.vue'
@@ -15,12 +16,9 @@ const isOnline = ref(typeof navigator === 'undefined' ? true : navigator.onLine)
 
 const PROMPT_DISMISSED_KEY = 'pwa_install_prompt_dismissed_at_v2'
 const PROMPT_DISMISS_TTL_MS = 24 * 60 * 60 * 1000
-type IOSWindow = Window & { MSStream?: unknown }
 type IOSNavigator = Navigator & { standalone?: boolean }
 
-const isIOS = computed(() => {
-  return /iPad|iPhone|iPod/.test(navigator.userAgent) && !(window as IOSWindow).MSStream
-})
+const isIOS = computed(() => detectIosPlatform())
 
 const INSTALL_STEP_GUIDE =
   'در سافاری دکمه اشتراک را بزنید و «افزودن به صفحه اصلی» را انتخاب کنید.'

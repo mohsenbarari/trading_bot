@@ -126,4 +126,54 @@ describe('pwaInstall', () => {
     expect(pwa.isInstallable.value).toBe(false)
     expect((window as Window & { deferredPrompt?: unknown }).deferredPrompt).toBeNull()
   })
+
+  it('detects standalone mode via matchMedia and accurately classifies iOS Safari, iPadOS desktop UA, and Android', async () => {
+    const originalMatchMedia = window.matchMedia
+    const originalUa = window.navigator.userAgent
+    const originalMaxTouchPoints = window.navigator.maxTouchPoints
+    const originalPlatform = window.navigator.platform
+
+    try {
+      stubMatchMedia(true)
+      const module = await importFreshModule()
+      const pwa = module.usePWAInstall()
+      expect(pwa.isInstalled.value).toBe(true)
+
+      Object.defineProperty(window.navigator, 'userAgent', {
+        configurable: true,
+        value:
+          'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1',
+      })
+      expect(module.detectIosPlatform()).toBe(true)
+      expect(module.detectIosSafari()).toBe(true)
+      expect(module.detectAndroidPlatform()).toBe(false)
+
+      Object.defineProperty(window.navigator, 'userAgent', {
+        configurable: true,
+        value:
+          'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/131.0.0.0 Mobile/15E148 Safari/604.1',
+      })
+      Object.defineProperty(window.navigator, 'maxTouchPoints', { configurable: true, value: 5 })
+      Object.defineProperty(window.navigator, 'platform', { configurable: true, value: 'MacIntel' })
+      expect(module.detectIosPlatform()).toBe(true)
+      expect(module.detectIosSafari()).toBe(false)
+
+      Object.defineProperty(window.navigator, 'userAgent', {
+        configurable: true,
+        value:
+          'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36',
+      })
+      Object.defineProperty(window.navigator, 'maxTouchPoints', { configurable: true, value: 0 })
+      expect(module.detectIosPlatform()).toBe(false)
+      expect(module.detectAndroidPlatform()).toBe(true)
+    } finally {
+      Object.defineProperty(window, 'matchMedia', { configurable: true, value: originalMatchMedia })
+      Object.defineProperty(window.navigator, 'userAgent', { configurable: true, value: originalUa })
+      Object.defineProperty(window.navigator, 'maxTouchPoints', {
+        configurable: true,
+        value: originalMaxTouchPoints,
+      })
+      Object.defineProperty(window.navigator, 'platform', { configurable: true, value: originalPlatform })
+    }
+  })
 })

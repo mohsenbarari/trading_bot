@@ -1349,7 +1349,7 @@ describe('LoginView.vue', () => {
     wrapper.unmount()
   })
 
-  it('keeps public authentication free of local PWA install UI and event ownership', async () => {
+  it('delegates PWA install state to shared pwaInstall without local beforeinstallprompt listeners in LoginView', async () => {
     vi.useFakeTimers()
     const promptEvent = {
       preventDefault: vi.fn(),
@@ -1359,18 +1359,19 @@ describe('LoginView.vue', () => {
 
     const wrapper = mount(LoginView)
 
-    expect(wrapper.text()).not.toContain('نصب اپلیکیشن')
+    expect(wrapper.find('[data-test="login-pwa-install-card"]').exists()).toBe(false)
     await vi.advanceTimersByTimeAsync(4000)
     await flushPromises()
-    expect(wrapper.text()).not.toContain('نصب اپلیکیشن')
+    expect(wrapper.find('[data-test="login-pwa-install-card"]').exists()).toBe(false)
 
     window.dispatchEvent(Object.assign(new Event('beforeinstallprompt'), promptEvent))
     await flushPromises()
 
-    expect(promptEvent.preventDefault).not.toHaveBeenCalled()
-    expect(wrapper.text()).not.toContain('نصب اپلیکیشن')
+    expect(promptEvent.preventDefault).toHaveBeenCalledTimes(1)
     expect(promptEvent.prompt).not.toHaveBeenCalled()
-    expect(wrapper.find('[class*="install"]').exists()).toBe(false)
+    expect(wrapper.get('[data-test="login-pwa-install-card"]').attributes('data-pwa-platform')).toBe(
+      'android-prompt',
+    )
 
     wrapper.unmount()
   })
@@ -1741,8 +1742,8 @@ describe('LoginView.vue', () => {
     }
     window.dispatchEvent(Object.assign(new Event('beforeinstallprompt'), deferredPrompt))
     await flushPromises()
-    expect(deferredPrompt.preventDefault).not.toHaveBeenCalled()
-    expect(wrapper.text()).not.toContain('نصب اپلیکیشن')
+    expect(deferredPrompt.preventDefault).toHaveBeenCalledTimes(1)
+    expect(deferredPrompt.prompt).not.toHaveBeenCalled()
 
     await wrapper.get('input[type="tel"]').setValue('09123456789')
     await requestOtpFromMobileStep(wrapper)
@@ -1989,5 +1990,34 @@ describe('LoginView.vue', () => {
     const arabicVerify = fetchMock.mock.calls.find(([url]) => url === '/api/auth/verify-otp')
     expect(JSON.parse(String(arabicVerify?.[1]?.body))).toMatchObject({ code: '12345' })
     arabicWrapper.unmount()
+  })
+
+  it('shows the iOS Add-to-Home-Screen card on the mobile step only without local prompt hijacking', async () => {
+    const fetchMock = vi.mocked(fetch)
+    fetchMock.mockResolvedValueOnce(makeJsonResponse({ method: 'sms' }) as any)
+
+    const originalUa = navigator.userAgent
+    Object.defineProperty(window.navigator, 'userAgent', {
+      configurable: true,
+      value:
+        'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1',
+    })
+
+    try {
+      const wrapper = mount(LoginView)
+      const card = wrapper.get('[data-test="login-pwa-install-card"]')
+      expect(card.attributes('data-pwa-platform')).toBe('ios')
+      expect(card.text()).toContain('افزودن به صفحه اصلی')
+
+      await wrapper.get('input[type="tel"]').setValue('09123456789')
+      await requestOtpFromMobileStep(wrapper)
+      expect(wrapper.find('[data-test="login-pwa-install-card"]').exists()).toBe(false)
+      wrapper.unmount()
+    } finally {
+      Object.defineProperty(window.navigator, 'userAgent', {
+        configurable: true,
+        value: originalUa,
+      })
+    }
   })
 })

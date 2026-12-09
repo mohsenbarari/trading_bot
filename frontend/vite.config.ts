@@ -114,6 +114,31 @@ export default defineConfig({
         clientsClaim: true,
         skipWaiting: true,
         importScripts: ['share-target-sw.js', 'upload-background-sw.js', 'push-notifications-sw.js'],
+        globIgnores: [
+          '**/heic2any-*.js',
+          '**/leaflet-*.js',
+          '**/cropper.esm-*.js',
+          '**/index.min-*.js',
+        ],
+        runtimeCaching: [
+          {
+            urlPattern: ({ request, sameOrigin, url }) =>
+              sameOrigin &&
+              url.pathname.startsWith('/assets/') &&
+              (request.destination === 'script' ||
+                request.destination === 'style' ||
+                request.destination === 'font' ||
+                request.destination === 'image'),
+            handler: 'CacheFirst',
+            options: {
+              cacheName: 'hashed-assets-runtime-v1',
+              expiration: {
+                maxEntries: 80,
+                maxAgeSeconds: 30 * 24 * 60 * 60,
+              },
+            },
+          },
+        ],
         // Don't intercept POST navigations — let our share-target handler
         // (above) own POST /share-receive, and let normal API POSTs hit the
         // network without going through the navigation fallback.
@@ -140,6 +165,10 @@ export default defineConfig({
         background_color: '#FCF9F4',
         display: 'standalone',
         display_override: ['standalone', 'minimal-ui'],
+        prefer_related_applications: false,
+        launch_handler: {
+          client_mode: ['focus-existing', 'auto'],
+        },
         start_url: '/',
         scope: '/',
         orientation: 'portrait',

@@ -37,6 +37,7 @@ import { toPersianDigits } from '../constants/offerOvertimeCopy'
 import { getStorageCacheSize } from '../composables/useStorageCacheMetrics'
 import { isThemePreference, setThemePreference, themePreference } from '../composables/useTheme'
 import { usePWAInstall } from '../utils/pwaInstall'
+import { detectIosPlatform } from '../utils/pwaPlatform'
 import { apiFetch, forceLogout } from '../utils/auth'
 import { storeLocalLogoutReceipt, type LocalLogoutOutcome } from '../utils/localLogoutReceipt'
 import { useNotificationStore } from '../stores/notifications'
@@ -60,8 +61,6 @@ const THEME_OPTIONS = [
   { key: 'light', label: 'روشن' },
   { key: 'dark', label: 'تیره' },
 ]
-
-type IOSWindow = Window & { MSStream?: unknown }
 
 const router = useRouter()
 const notificationStore = useNotificationStore()
@@ -90,12 +89,7 @@ const logoutBusy = ref(false)
 const logoutError = ref('')
 const iosInstallGuideOpen = ref(false)
 
-const isIOS = computed(
-  () =>
-    typeof navigator !== 'undefined' &&
-    /iPad|iPhone|iPod/.test(navigator.userAgent) &&
-    !(window as IOSWindow).MSStream,
-)
+const isIOS = computed(() => detectIosPlatform())
 
 const user = computed(() => currentUserSummary.value)
 const displayName = computed(
