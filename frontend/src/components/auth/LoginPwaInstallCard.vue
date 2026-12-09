@@ -351,7 +351,7 @@ onBeforeUnmount(() => {
   width: 100%;
   min-height: 48px;
   padding: 0.65rem 1rem;
-  border-radius: var(--md-sys-shape-corner-full, 9999px);
+  border-radius: var(--ui-v2-radius-control, var(--md-sys-shape-corner-medium, 12px));
   background: var(--md-sys-color-primary);
   color: var(--md-sys-color-on-primary);
   font-size: var(--ds-font-sm, 0.9rem);
