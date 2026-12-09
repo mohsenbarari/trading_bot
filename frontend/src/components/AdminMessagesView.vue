@@ -4,7 +4,15 @@ import { computed, nextTick, onMounted, ref } from 'vue'
 import { apiFetch } from '../utils/auth'
 import { formatIranDateTime } from '../utils/iranTime'
 import HelpPopover from './HelpPopover.vue'
-import { AppButton, AppCheckbox, AppIconButton, AppInsetGroup, AppTextarea } from './ui'
+import {
+  AppButton,
+  AppCheckbox,
+  AppConfirmDialog,
+  AppIconButton,
+  AppInsetGroup,
+  AppLoadingState,
+  AppTextarea,
+} from './ui'
 
 type AdminMarketMessage = {
   id: number
@@ -41,7 +49,9 @@ const broadcastContent = ref('')
 const broadcastTargets = ref<string[]>(targetOptions.map((option) => option.key))
 const activeMarketMessage = ref<AdminMarketMessage | null>(null)
 const marketHistory = ref<AdminMarketMessage[]>([])
-const activePanel = ref<'market' | 'chat' | null>(null)
+// Admins land directly on the live Market workspace instead of an empty void
+// below the mode switcher.
+const activePanel = ref<'market' | 'chat'>('market')
 const isMarketHistoryOpen = ref(false)
 const isMarketPinExpanded = ref(false)
 const broadcastHistory = ref<AdminBroadcastMessage[]>([])
@@ -53,7 +63,18 @@ const isPublishingMarket = ref(false)
 const isPublishingBroadcast = ref(false)
 const isClearingMarketPin = ref(false)
 const isLoading = ref(false)
+const hasLoadedDashboard = ref(false)
 const broadcastLoadError = ref('')
+const marketLoadError = ref('')
+const pendingUnpin = ref(false)
+const unpinError = ref('')
+const MARKET_CURRENT_LOAD_FAILURE = 'دریافت پیام فعلی بازار ممکن نشد. دوباره تلاش کنید.'
+const MARKET_HISTORY_LOAD_FAILURE = 'دریافت تاریخچه پیام‌های بازار ممکن نشد. دوباره تلاش کنید.'
+const BROADCAST_HISTORY_LOAD_FAILURE = 'دریافت تاریخچه پیام‌های چت ممکن نشد. دوباره تلاش کنید.'
+const UNPIN_CONFIRM_TITLE = 'برداشتن پیام پین‌شده از بازار؟'
+const UNPIN_CONFIRM_MESSAGE =
+  'پیام فعال بازار از حالت پین خارج می‌شود و دیگر به کاربران نمایش داده نمی‌شود. لغو یا Escape هیچ تغییری ایجاد نمی‌کند.'
+const UNPIN_CONFIRM_FAILURE = 'برداشتن پین بازار ناموفق بود.'
 const marketComposerInputRef = ref<{
   focus: (options?: FocusOptions) => void
   scrollIntoView: (arg?: boolean | ScrollIntoViewOptions) => void
@@ -85,7 +106,7 @@ function selectPanel(panel: 'market' | 'chat') {
 }
 
 function isPanelTabbable(panel: 'market' | 'chat') {
-  return activePanel.value === null ? panel === 'market' : activePanel.value === panel
+  return activePanel.value === panel
 }
 
 function handlePanelKeydown(event: KeyboardEvent, panel: 'market' | 'chat') {
@@ -121,30 +142,44 @@ async function readJsonIfOk(response: Response) {
 async function loadDashboard() {
   isLoading.value = true
   broadcastLoadError.value = ''
+  marketLoadError.value = ''
   const [currentResult, marketResult, broadcastResult] = await Promise.allSettled([
     apiFetch('/api/admin-messages/market/current'),
     apiFetch('/api/admin-messages/market/history?limit=50'),
     apiFetch('/api/admin-messages/broadcasts/history?limit=50'),
   ])
   if (currentResult.status === 'fulfilled') {
-    activeMarketMessage.value = await readJsonIfOk(currentResult.value)
-    isMarketPinExpanded.value = false
+    if (currentResult.value.ok) {
+      activeMarketMessage.value = await readJsonIfOk(currentResult.value)
+      isMarketPinExpanded.value = false
+    } else {
+      marketLoadError.value = MARKET_CURRENT_LOAD_FAILURE
+    }
+  } else {
+    marketLoadError.value = MARKET_CURRENT_LOAD_FAILURE
   }
   if (marketResult.status === 'fulfilled') {
     const history = await readJsonIfOk(marketResult.value)
-    if (history) marketHistory.value = history
+    if (history) {
+      marketHistory.value = history
+    } else if (!marketLoadError.value) {
+      marketLoadError.value = MARKET_HISTORY_LOAD_FAILURE
+    }
+  } else if (!marketLoadError.value) {
+    marketLoadError.value = MARKET_HISTORY_LOAD_FAILURE
   }
   if (broadcastResult.status === 'fulfilled') {
     const history = await readJsonIfOk(broadcastResult.value)
     if (history) {
       broadcastHistory.value = history
     } else {
-      broadcastLoadError.value = 'دریافت تاریخچه پیام‌های چت ممکن نشد. دوباره تلاش کنید.'
+      broadcastLoadError.value = BROADCAST_HISTORY_LOAD_FAILURE
     }
   } else {
-    broadcastLoadError.value = 'دریافت تاریخچه پیام‌های چت ممکن نشد. دوباره تلاش کنید.'
+    broadcastLoadError.value = BROADCAST_HISTORY_LOAD_FAILURE
   }
   isLoading.value = false
+  hasLoadedDashboard.value = true
 }
 
 function focusMarketComposer() {
@@ -195,21 +230,36 @@ async function clearMarketPin() {
   isClearingMarketPin.value = true
   marketError.value = ''
   marketSuccess.value = ''
+  unpinError.value = ''
   try {
     const response = await apiFetch('/api/admin-messages/market/current', {
       method: 'DELETE',
     })
-    const payload = await response.json().catch(() => ({}))
+    await response.json().catch(() => ({}))
     if (!response.ok) {
-      throw new Error(payload?.detail || 'برداشتن پین بازار ناموفق بود')
+      throw new Error(UNPIN_CONFIRM_FAILURE)
     }
     marketSuccess.value = 'پین فعال بازار برداشته شد.'
+    pendingUnpin.value = false
     await loadDashboard()
   } catch (err) {
-    marketError.value = err instanceof Error ? err.message : 'برداشتن پین بازار ناموفق بود'
+    unpinError.value = err instanceof Error && err.message ? err.message : UNPIN_CONFIRM_FAILURE
+    marketError.value = unpinError.value
   } finally {
     isClearingMarketPin.value = false
   }
+}
+
+function requestUnpinConfirmation() {
+  if (!activeMarketMessage.value || isClearingMarketPin.value) return
+  unpinError.value = ''
+  pendingUnpin.value = true
+}
+
+function cancelUnpinConfirmation() {
+  if (isClearingMarketPin.value) return
+  pendingUnpin.value = false
+  unpinError.value = ''
 }
 
 async function publishBroadcastMessage() {
@@ -294,15 +344,21 @@ onMounted(loadDashboard)
     </div>
 
     <div
-      v-if="broadcastLoadError"
+      v-if="marketLoadError || broadcastLoadError"
       class="admin-messages-load-error"
       role="alert"
     >
-      <p>{{ broadcastLoadError }}</p>
+      <p v-if="marketLoadError">{{ marketLoadError }}</p>
+      <p v-if="broadcastLoadError">{{ broadcastLoadError }}</p>
       <AppButton type="button" variant="secondary" :loading="isLoading" @click="loadDashboard">
         تلاش دوباره
       </AppButton>
     </div>
+
+    <AppLoadingState
+      v-if="isLoading && !hasLoadedDashboard"
+      label="در حال دریافت پیام‌های مدیریت"
+    />
 
     <div class="message-workspace" :aria-busy="isLoading">
       <section
@@ -326,7 +382,7 @@ onMounted(loadDashboard)
                 variant="ghost"
                 data-test="clear-market-pin"
                 :disabled="isClearingMarketPin"
-                @click="clearMarketPin"
+                @click="requestUnpinConfirmation"
               >
                 <PinOff :size="16" />
                 <span>{{ isClearingMarketPin ? 'در حال برداشتن...' : 'برداشتن از بازار' }}</span>
@@ -476,9 +532,14 @@ onMounted(loadDashboard)
               <span class="history-badge">{{ selectedBroadcastCount.toLocaleString('fa-IR') }} انتخاب</span>
             </div>
             <div class="target-grid">
-              <label v-for="option in targetOptions" :key="option.key" class="target-option" :class="{ 'target-option--active': broadcastTargets.includes(option.key) }">
+              <label
+                v-for="option in targetOptions"
+                :key="option.key"
+                class="target-option"
+                :class="{ 'target-option--active': broadcastTargets.includes(option.key) }"
+              >
                 <AppCheckbox v-model="broadcastTargets" class="target-option-input" :value="option.key" />
-                <span>{{ option.label }}</span>
+                <span class="target-option-label">{{ option.label }}</span>
               </label>
             </div>
           </div>
@@ -511,6 +572,20 @@ onMounted(loadDashboard)
         </AppInsetGroup>
       </section>
     </div>
+
+    <AppConfirmDialog
+      :open="pendingUnpin"
+      :title="UNPIN_CONFIRM_TITLE"
+      :message="UNPIN_CONFIRM_MESSAGE"
+      :confirm-label="isClearingMarketPin ? 'در حال برداشتن...' : 'برداشتن از بازار'"
+      cancel-label="انصراف"
+      tone="danger"
+      :busy="isClearingMarketPin"
+      :error="unpinError || undefined"
+      :confirm-disabled="isClearingMarketPin"
+      @cancel="cancelUnpinConfirmation"
+      @confirm="clearMarketPin"
+    />
   </div>
 </template>
 
@@ -519,6 +594,7 @@ onMounted(loadDashboard)
   display: flex;
   flex-direction: column;
   gap: 0.95rem;
+  color: var(--md-sys-color-on-surface);
 }
 
 .message-mode-switcher {
@@ -532,26 +608,26 @@ onMounted(loadDashboard)
   align-items: center;
   justify-content: center;
   gap: 0.55rem;
-  min-height: var(--ds-native-row-min-height, 48px);
-  border: 1px solid var(--ds-native-hairline);
-  border-radius: 12px;
-  color: var(--ds-text-primary);
+  min-block-size: 48px;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-medium);
+  color: var(--md-sys-color-on-surface);
   font: inherit;
   font-weight: 800;
   cursor: pointer;
-  background: var(--ds-bg-card);
+  background: var(--md-sys-color-surface-container-low);
   box-shadow: none;
   transition: background 0.18s ease, border-color 0.18s ease, color 0.18s ease;
 }
 
 .message-mode-button--market,
 .message-mode-button--chat {
-  border-color: var(--ds-native-hairline);
-  background: var(--ds-bg-card);
+  border-color: var(--md-sys-color-outline-variant);
+  background: var(--md-sys-color-surface-container-low);
 }
 
 .message-mode-button:hover {
-  background: var(--ds-bg-inset);
+  background: var(--md-sys-color-surface-container-high);
 }
 
 .message-mode-button:focus-visible,
@@ -561,16 +637,16 @@ onMounted(loadDashboard)
 .primary-action:focus-visible,
 .secondary-action:focus-visible,
 .target-option:focus-within {
-  outline: 3px solid rgba(245, 158, 11, 0.34);
-  outline-offset: 3px;
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: 2px;
 }
 
 .message-mode-button--active,
 .message-mode-button--market.message-mode-button--active,
 .message-mode-button--chat.message-mode-button--active {
-  color: var(--ds-primary-700);
-  border-color: var(--ds-primary-500);
-  background: var(--ds-primary-50);
+  color: var(--md-sys-color-on-secondary-container);
+  border-color: var(--md-sys-color-secondary);
+  background: var(--md-sys-color-secondary-container);
   box-shadow: none;
 }
 
@@ -598,9 +674,9 @@ onMounted(loadDashboard)
 .composer-card,
 .history-card,
 .audience-panel {
-  border-radius: 12px;
-  border: 1px solid var(--ds-native-hairline);
-  background: var(--ds-bg-card);
+  border-radius: var(--md-sys-shape-corner-large);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background: var(--md-sys-color-surface-container-low);
   box-shadow: none;
 }
 
@@ -628,7 +704,7 @@ onMounted(loadDashboard)
 
 .message-panel--chat .history-item {
   padding: 0.9rem 1rem;
-  border-top: 1px solid var(--ds-native-hairline);
+  border-top: 1px solid var(--md-sys-color-outline-variant);
 }
 
 .message-panel--chat .history-item:first-of-type {
@@ -646,7 +722,7 @@ onMounted(loadDashboard)
 }
 
 .market-pin-card {
-  background: var(--ds-bg-card);
+  background: var(--md-sys-color-surface-container-low);
 }
 
 .market-pin-card-header,
@@ -694,9 +770,9 @@ onMounted(loadDashboard)
 .composer-header h4,
 .history-header h4 {
   margin: 0;
-  color: #0f172a;
+  color: var(--md-sys-color-on-surface);
   font-size: 1rem;
-  font-weight: 950;
+  font-weight: 900;
 }
 
 .status-meta,
@@ -705,28 +781,28 @@ onMounted(loadDashboard)
 .composer-hint,
 .target-summary {
   margin: 0;
-  color: #64748b;
-  font-size: var(--ds-font-meta);
+  color: var(--md-sys-color-on-surface-variant);
+  font-size: 0.8rem;
   line-height: 1.75;
 }
 
 .admin-market-preview {
   margin-top: 0.95rem;
-  border-radius: 12px;
-  border: 1px solid var(--ds-native-hairline);
-  background: var(--ds-bg-inset);
+  border-radius: var(--md-sys-shape-corner-medium);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background: var(--md-sys-color-surface-container);
   padding: 0.9rem 0.95rem;
 }
 
 .admin-market-preview-title {
   margin: 0 0 0.2rem;
-  color: #b45309;
-  font-size: var(--ds-font-helper);
-  font-weight: 950;
+  color: var(--md-sys-color-primary);
+  font-size: 0.74rem;
+  font-weight: 900;
 }
 
 .admin-market-preview-body {
-  color: #1f2937;
+  color: var(--md-sys-color-on-surface);
   line-height: 1.9;
   white-space: pre-wrap;
   font-weight: 700;
@@ -746,8 +822,8 @@ onMounted(loadDashboard)
   justify-content: space-between;
   align-items: center;
   gap: 0.8rem;
-  color: #64748b;
-  font-size: var(--ds-font-meta);
+  color: var(--md-sys-color-on-surface-variant);
+  font-size: 0.8rem;
 }
 
 .history-header--market {
@@ -758,17 +834,17 @@ onMounted(loadDashboard)
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: var(--ds-native-row-min-height, 48px);
-  height: var(--ds-native-row-min-height, 48px);
+  width: 48px;
+  height: 48px;
   border: 0;
-  border-radius: var(--ds-radius-full);
-  background: var(--ds-bg-inset);
-  color: var(--ds-text-secondary);
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface-variant);
   cursor: pointer;
 }
 
 .history-toggle-button:hover {
-  background: var(--ds-bg-hover);
+  background: var(--md-sys-color-surface-container-highest);
 }
 
 .history-toggle-icon {
@@ -785,10 +861,10 @@ onMounted(loadDashboard)
   justify-content: center;
   width: 2rem;
   height: 2rem;
-  border: 1px solid rgba(15, 23, 42, 0.08);
-  border-radius: 999px;
-  background: rgba(248, 250, 252, 0.94);
-  color: #475569;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface-variant);
   cursor: pointer;
   transition: border-color 0.2s ease, color 0.2s ease, background 0.2s ease;
 }
@@ -801,19 +877,19 @@ onMounted(loadDashboard)
 }
 
 .help-trigger:hover {
-  color: var(--ds-primary-700);
-  border-color: rgba(245, 158, 11, 0.28);
-  background: var(--ds-primary-50);
+  color: var(--md-sys-color-primary);
+  border-color: var(--md-sys-color-primary);
+  background: var(--md-sys-color-primary-container);
 }
 
 .inline-help-note {
   margin-top: 0.7rem;
   padding: 0.72rem 0.85rem;
-  border-radius: 14px;
-  border: 1px solid rgba(245, 158, 11, 0.2);
-  background: var(--ds-primary-50);
-  color: var(--ds-primary-800);
-  font-size: var(--ds-font-helper);
+  border-radius: var(--md-sys-shape-corner-medium);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
+  font-size: 0.74rem;
   line-height: 1.8;
   box-shadow: none;
 }
@@ -827,9 +903,9 @@ onMounted(loadDashboard)
 
 .history-item--compact {
   padding: 0.9rem;
-  border-radius: 12px;
-  border: 1px solid var(--ds-native-hairline);
-  background: var(--ds-bg-inset);
+  border-radius: var(--md-sys-shape-corner-medium);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background: var(--md-sys-color-surface-container);
 }
 
 .history-item-top {
@@ -843,12 +919,12 @@ onMounted(loadDashboard)
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: var(--ds-native-row-min-height, 48px);
-  height: var(--ds-native-row-min-height, 48px);
+  width: 48px;
+  height: 48px;
   border: 0;
-  border-radius: var(--ds-radius-full);
-  background: var(--ds-bg-inset);
-  color: var(--ds-text-secondary);
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
   cursor: pointer;
 }
 
@@ -860,37 +936,37 @@ onMounted(loadDashboard)
   justify-content: center;
   min-height: 1.9rem;
   padding: 0 0.75rem;
-  border-radius: 999px;
-  font-size: var(--ds-font-badge);
+  border-radius: var(--md-sys-shape-corner-full);
+  font-size: 0.72rem;
   font-weight: 900;
 }
 
 .date-chip {
-  background: rgba(15, 23, 42, 0.06);
-  color: #475569;
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface-variant);
 }
 
 .status-pill--active {
-  background: rgba(217, 119, 6, 0.12);
-  color: #b45309;
+  background: var(--md-sys-color-tertiary-container);
+  color: var(--md-sys-color-on-tertiary-container);
 }
 
 .status-pill--muted {
-  background: rgba(148, 163, 184, 0.14);
-  color: #475569;
+  background: var(--md-sys-color-surface-container-highest);
+  color: var(--md-sys-color-on-surface-variant);
 }
 
 .status-pill--info,
 .history-badge {
-  background: rgba(245, 158, 11, 0.12);
-  color: var(--ds-primary-700);
+  background: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
 }
 
 .status-copy {
   margin: 0.85rem 0;
   white-space: pre-wrap;
   line-height: 1.95;
-  color: #0f172a;
+  color: var(--md-sys-color-on-surface);
   font-weight: 700;
 }
 
@@ -898,9 +974,9 @@ onMounted(loadDashboard)
   display: inline-flex;
   align-items: center;
   gap: 0.55rem;
-  font-size: var(--ds-font-helper);
+  font-size: 0.78rem;
   font-weight: 900;
-  color: #0f172a;
+  color: var(--md-sys-color-on-surface);
 }
 
 .message-textarea {
@@ -908,34 +984,33 @@ onMounted(loadDashboard)
   min-height: 168px;
   resize: vertical;
   margin-top: 0.85rem;
-  border: 1.5px solid var(--ds-control-border);
-  border-radius: var(--ds-control-radius);
-  padding: 0.95rem var(--ds-control-padding-inline);
-  background: var(--ds-control-bg);
-  color: var(--ds-text-primary);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-medium);
+  padding: 0.95rem;
+  background: var(--md-sys-color-surface-container-lowest);
+  color: var(--md-sys-color-on-surface);
   font: inherit;
   line-height: 1.9;
 }
 
 .message-textarea:focus {
-  outline: none;
-  border-color: var(--ds-primary-500);
-  box-shadow: var(--ds-focus-ring);
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: 1px;
+  border-color: var(--md-sys-color-primary);
+  box-shadow: none;
 }
 
 .audience-panel {
   margin-top: 0.9rem;
   padding: 0.9rem;
+  background: var(--md-sys-color-surface-container);
 }
 
 .target-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 0;
+  grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+  gap: 0.6rem;
   margin-top: 0.85rem;
-  overflow: hidden;
-  border-radius: 12px;
-  background: var(--ds-bg-card);
 }
 
 .target-option {
@@ -943,52 +1018,55 @@ onMounted(loadDashboard)
   display: flex;
   align-items: center;
   justify-content: flex-start;
-  min-height: var(--ds-native-row-min-height, 48px);
-  padding: 0.75rem 0.9rem;
-  border-radius: 0;
-  border: 0;
-  border-block-end: 1px solid var(--ds-native-hairline);
-  background: var(--ds-bg-card);
-  color: var(--ds-text-primary);
-  font-weight: 750;
+  gap: 0.6rem;
+  min-block-size: 48px;
+  padding: 0.7rem 0.9rem;
+  border-radius: var(--md-sys-shape-corner-medium);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background: var(--md-sys-color-surface-container-low);
+  color: var(--md-sys-color-on-surface);
+  font-weight: 700;
   text-align: start;
   cursor: pointer;
-}
-
-.target-option:last-child {
-  border-block-end: 0;
+  transition: background 0.18s ease, border-color 0.18s ease, color 0.18s ease;
 }
 
 .target-option--active {
-  background: var(--ds-primary-50);
-  border-color: var(--ds-primary-500);
-  color: var(--ds-primary-700);
+  background: var(--md-sys-color-secondary-container);
+  border-color: var(--md-sys-color-secondary);
+  color: var(--md-sys-color-on-secondary-container);
   box-shadow: none;
 }
 
 .target-option-input {
-  position: absolute;
-  inset: 0;
-  opacity: 0;
+  flex: 0 0 auto;
+  inline-size: 1.35rem;
+  block-size: 1.35rem;
+  opacity: 1;
   cursor: pointer;
+}
+
+.target-option-label {
+  flex: 1;
+  min-width: 0;
 }
 
 .alert {
   margin-top: 0.85rem;
   padding: 0.82rem 0.9rem;
-  border-radius: 16px;
+  border-radius: var(--md-sys-shape-corner-medium);
   font-size: 0.82rem;
-  font-weight: 850;
+  font-weight: 800;
 }
 
 .alert.error {
-  color: #b91c1c;
-  background: rgba(254, 226, 226, 0.92);
+  color: var(--md-sys-color-on-error-container);
+  background: var(--md-sys-color-error-container);
 }
 
 .alert.success {
-  color: #047857;
-  background: rgba(220, 252, 231, 0.92);
+  color: var(--md-ext-color-on-success-container);
+  background: var(--md-ext-color-success-container);
 }
 
 .admin-messages-load-error {
@@ -997,17 +1075,17 @@ onMounted(loadDashboard)
   align-items: center;
   justify-content: space-between;
   gap: 0.75rem;
-  min-height: var(--ds-native-row-min-height, 48px);
+  min-height: 48px;
   padding: 0.82rem 0.9rem;
-  border-radius: 16px;
-  color: #b91c1c;
-  background: rgba(254, 226, 226, 0.92);
+  border-radius: var(--md-sys-shape-corner-medium);
+  color: var(--md-sys-color-on-error-container);
+  background: var(--md-sys-color-error-container);
 }
 
 .admin-messages-load-error p {
   margin: 0;
   font-size: 0.82rem;
-  font-weight: 850;
+  font-weight: 800;
 }
 
 .composer-actions {
@@ -1036,6 +1114,7 @@ onMounted(loadDashboard)
   font: inherit;
   font-weight: 900;
   cursor: pointer;
+  min-height: 48px;
 }
 
 .primary-action,
@@ -1061,7 +1140,7 @@ onMounted(loadDashboard)
 
 .history-item {
   padding: 0.9rem 0;
-  border-top: 1px solid rgba(15, 23, 42, 0.08);
+  border-top: 1px solid var(--md-sys-color-outline-variant);
 }
 
 .history-item:first-of-type {
@@ -1073,19 +1152,28 @@ onMounted(loadDashboard)
   margin: 0.5rem 0 0.65rem;
   white-space: pre-wrap;
   line-height: 1.85;
-  color: #0f172a;
+  color: var(--md-sys-color-on-surface);
   font-weight: 700;
 }
 
 .history-meta,
 .history-footer {
-  color: #64748b;
+  color: var(--md-sys-color-on-surface-variant);
   font-size: 0.77rem;
 }
 
 .empty-history {
   font-size: 0.86rem;
   padding-top: 0.2rem;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .message-mode-button,
+  .history-toggle-icon,
+  .help-trigger,
+  .target-option {
+    transition: none;
+  }
 }
 
 @media (max-width: 720px) {

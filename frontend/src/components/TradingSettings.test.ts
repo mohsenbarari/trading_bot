@@ -305,7 +305,47 @@ describe('TradingSettings.vue', () => {
     await overrideDeleteButton.trigger('click')
     await flushPromises()
 
-    expect(confirmMock).toHaveBeenCalledWith('آیا از حذف این استثنای تقویمی مطمئن هستید؟')
+    // The native confirm is gone: the shared destructive dialog owns the gate.
+    expect(confirmMock).not.toHaveBeenCalled()
+    const deleteDialog = document.body.querySelector('.ui-confirm-dialog')
+    expect(deleteDialog).not.toBeNull()
+    expect(deleteDialog?.textContent).toContain('حذف استثنای تقویمی بازار')
+    expect(deleteDialog?.textContent).toContain('لغو یا Escape هیچ تغییری ایجاد نمی‌کند.')
+    expect(
+      tradingSettingsMocks.apiFetchMock.mock.calls.some(
+        ([path, options]) => path === '/api/trading-settings/market-overrides/2' && options?.method === 'DELETE',
+      ),
+    ).toBe(false)
+
+    const deleteCancel = Array.from(deleteDialog!.querySelectorAll('button')).find((button) =>
+      button.textContent?.includes('انصراف'),
+    )
+    expect(deleteCancel).toBeTruthy()
+    deleteCancel!.click()
+    await flushPromises()
+    expect(wrapper.findAll('[data-testid="market-override-row"]').length).toBe(3)
+    expect(
+      tradingSettingsMocks.apiFetchMock.mock.calls.some(
+        ([path, options]) => path === '/api/trading-settings/market-overrides/2' && options?.method === 'DELETE',
+      ),
+    ).toBe(false)
+
+    await overrideDeleteButton.trigger('click')
+    await flushPromises()
+    const deleteDialogs = Array.from(document.body.querySelectorAll<HTMLElement>('.ui-confirm-dialog'))
+    const reopenedDialog = deleteDialogs.filter((dialog) =>
+      dialog.textContent?.includes('حذف استثنای تقویمی بازار'),
+    ).pop()
+    expect(reopenedDialog).toBeTruthy()
+    const deleteConfirm = Array.from(reopenedDialog!.querySelectorAll('button')).find(
+      (button) => button.textContent?.trim() === 'حذف',
+    )
+    expect(deleteConfirm).toBeTruthy()
+    deleteConfirm!.click()
+    await flushPromises()
+    await flushPromises()
+
+    expect(confirmMock).not.toHaveBeenCalled()
     expect(wrapper.text()).toContain('استثنای تقویمی حذف شد')
     expect(wrapper.findAll('[data-testid="market-override-row"]').length).toBe(2)
 

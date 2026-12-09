@@ -54,6 +54,36 @@ function makeResponse(payload: unknown, ok = true, status = ok ? 200 : 400) {
   })
 }
 
+function currentConfirmDialog(): HTMLElement | null {
+  const dialogs = document.body.querySelectorAll<HTMLElement>('.ui-confirm-dialog')
+  return dialogs.length ? dialogs[dialogs.length - 1]! : null
+}
+
+async function confirmChannelDialog(confirmLabel: string) {
+  await flushPromises()
+  const dialog = currentConfirmDialog()
+  expect(dialog).toBeTruthy()
+  expect(dialog!.textContent).toContain('لغو یا Escape هیچ تغییری ایجاد نمی‌کند.')
+  const confirmButton = Array.from(dialog!.querySelectorAll('button')).find(
+    (button) => button.textContent?.trim() === confirmLabel,
+  )
+  expect(confirmButton).toBeTruthy()
+  confirmButton!.click()
+  await flushPromises()
+}
+
+async function cancelChannelDialog() {
+  await flushPromises()
+  const dialog = currentConfirmDialog()
+  expect(dialog).toBeTruthy()
+  const cancelButton = Array.from(dialog!.querySelectorAll('button')).find((button) =>
+    button.textContent?.includes('انصراف'),
+  )
+  expect(cancelButton).toBeTruthy()
+  cancelButton!.click()
+  await flushPromises()
+}
+
 describe('CreateChannelView.vue', () => {
   beforeEach(() => {
     invalidateChatManagerCache()
@@ -491,6 +521,7 @@ describe('CreateChannelView.vue', () => {
     expect(demoteButton).toBeTruthy()
     expect(demoteButton!.classes()).toContain('ui-button')
     await demoteButton!.trigger('click')
+    await confirmChannelDialog('حذف ادمین')
     await flushPromises()
     await flushPromises()
 
@@ -504,6 +535,7 @@ describe('CreateChannelView.vue', () => {
     const deleteChannelButton = wrapper.findAll('button').find((button) => button.text().includes('حذف کانال'))
     expect(deleteChannelButton).toBeTruthy()
     await deleteChannelButton!.trigger('click')
+    await confirmChannelDialog('حذف کانال')
     await flushPromises()
     await flushPromises()
 
@@ -1063,6 +1095,106 @@ describe('CreateChannelView.vue', () => {
 
     expect(wrapper.emitted('close')).toHaveLength(1)
     expect(popBackStateMock).not.toHaveBeenCalled()
+  })
+
+  it('confirms destructive channel member actions and skips the mutation on cancel', async () => {
+    const activeChannel = {
+      id: 31,
+      type: 'channel' as const,
+      title: 'Channel Thirty One',
+      description: 'Guarded channel',
+      avatar_file_id: null,
+      created_by_id: 1,
+      is_system: false,
+      is_mandatory: false,
+      member_count: 2,
+      created_at: '2026-05-12T12:00:00',
+    }
+    const creator = {
+      user_id: 1,
+      account_name: 'owner1',
+      full_name: 'Owner One',
+      mobile_number: '09120000001',
+      avatar_file_id: null,
+      role: 'admin' as const,
+      joined_at: '2026-05-12T12:00:00',
+      is_channel_creator: true,
+    }
+    const member = {
+      user_id: 2,
+      account_name: 'member2',
+      full_name: 'Member Two',
+      mobile_number: '09120000002',
+      avatar_file_id: null,
+      role: 'member' as const,
+      joined_at: '2026-05-12T12:01:00',
+      is_channel_creator: false,
+    }
+    let currentMembers = [creator, member]
+
+    apiFetchJsonMock.mockImplementation(async (url: string) => {
+      if (url === '/api/chat/channels') return [activeChannel]
+      if (url === '/api/chat/channels/31/members') return currentMembers
+      if (url.startsWith('/api/chat/channels/invite-candidates?')) {
+        return { items: [], total: 0, active_total: 0 }
+      }
+      throw new Error(`Unhandled apiFetchJson call: ${url}`)
+    })
+
+    apiFetchMock.mockImplementation(async (url: string) => {
+      if (url === '/api/chat/channels/31/members/2') {
+        currentMembers = currentMembers.filter((item) => item.user_id !== 2)
+        return makeResponse({ chat_id: 31, user_id: 2, role: null, removed: true, member_count: 1 })
+      }
+      throw new Error(`Unhandled apiFetch call: ${url}`)
+    })
+
+    const CreateChannelView = (await import('./CreateChannelView.vue')).default
+    const wrapper = mount(CreateChannelView, {
+      props: {
+        apiBaseUrl: '',
+        jwtToken: 'token',
+        currentUserId: 1,
+        showCloseButton: true,
+        initialChannelId: 31,
+      },
+      global: {
+        directives: { ripple: {} },
+        stubs: { transition: false },
+      },
+    })
+    await flushPromises()
+    await flushPromises()
+
+    const membersEntry = wrapper.findAll('button').find((button) => button.text().includes('اعضای کانال'))
+    expect(membersEntry).toBeTruthy()
+    await membersEntry!.trigger('click')
+    await flushPromises()
+
+    const memberRow = wrapper.findAll('.chat-user-row').find((row) => row.text().includes('Member Two'))
+    expect(memberRow).toBeTruthy()
+    const removeButton = memberRow!.findAll('.channel-member-action').find((button) => button.text().includes('حذف'))
+    expect(removeButton).toBeTruthy()
+
+    await removeButton!.trigger('click')
+    await cancelChannelDialog()
+
+    expect((wrapper.vm as unknown as Record<string, any>).pendingChannelAction).toBeNull()
+    expect(apiFetchMock).not.toHaveBeenCalledWith('/api/chat/channels/31/members/2', expect.anything())
+    expect(currentMembers).toHaveLength(2)
+
+    await removeButton!.trigger('click')
+    await confirmChannelDialog('حذف عضو')
+    await flushPromises()
+
+    expect(apiFetchMock).toHaveBeenCalledWith(
+      '/api/chat/channels/31/members/2',
+      expect.objectContaining({ method: 'PATCH' }),
+    )
+    expect(currentMembers).toHaveLength(1)
+    expect(wrapper.text()).toContain('Member Two از کانال حذف شد.')
+
+    wrapper.unmount()
   })
 
   it('keeps the live channel manager free of HelpPopover and nested web cards', () => {

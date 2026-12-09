@@ -22,6 +22,7 @@ import {
   isCachedSuperAdmin,
   readCachedCurrentUserRole,
 } from '../utils/adminAccess'
+import { currentUserSummary, readCachedCurrentUserSummary } from '../utils/currentUser'
 
 const router = useRouter()
 const route = useRoute()
@@ -49,6 +50,13 @@ let isUserDirectoryScrollCaptureSuppressed = false
 let pendingUserDirectoryRestoreScroll: number | null = null
 let userDirectoryRestoreGeneration = 0
 const canAccessSystemSettings = computed(() => isCachedSuperAdmin())
+// P0-7: CreateChannelView needs the signed-in user id to resolve channel
+// membership, creator authority, and "open in messenger" affordances. The
+// reactive summary wins; the cached summary keeps the very first paint correct
+// before /auth/me settles.
+const currentUserId = computed(
+  () => currentUserSummary.value?.id ?? readCachedCurrentUserSummary()?.id ?? undefined,
+)
 const sectionMetaByKey: Record<string, { title: string; description: string }> = {
   menu: {
     title: 'مرکز مدیریت',
@@ -765,6 +773,7 @@ onUnmounted(() => {
           v-if="currentSection === 'create_channel'"
           :apiBaseUrl="apiBaseUrl"
           :jwtToken="jwtToken"
+          :currentUserId="currentUserId"
           @open-public-profile="handleOpenPublicProfile"
         />
 

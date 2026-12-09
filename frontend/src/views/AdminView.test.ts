@@ -116,10 +116,10 @@ describe('AdminView.vue', () => {
           },
           CreateChannelView: {
             name: 'CreateChannelView',
-            props: ['apiBaseUrl', 'jwtToken'],
+            props: ['apiBaseUrl', 'jwtToken', 'currentUserId'],
             emits: ['open-public-profile'],
             template:
-              '<button class="channel-open-public-profile" @click="$emit(\'open-public-profile\', { id: 88, account_name: \'owner-88\' })">open public profile</button>',
+              '<div class="channel-manager-stub"><span class="channel-current-user">{{ currentUserId }}</span><button class="channel-open-public-profile" @click="$emit(\'open-public-profile\', { id: 88, account_name: \'owner-88\' })">open public profile</button></div>',
           },
         },
       },
@@ -452,6 +452,30 @@ describe('AdminView.vue', () => {
       name: 'public-profile',
       params: { id: '88' },
     })
+  })
+
+  it('passes the cached current user id into the channel manager (P0-7)', async () => {
+    localStorage.setItem(
+      'current_user_summary',
+      JSON.stringify({ id: 77, role: 'مدیر ارشد', account_status: 'active' }),
+    )
+    adminViewMocks.route.name = 'admin-channels'
+    const wrapper = mountView()
+    await flushPromises()
+
+    const channelManager = wrapper.getComponent({ name: 'CreateChannelView' })
+    expect(channelManager.props('currentUserId')).toBe(77)
+    expect(wrapper.get('.channel-current-user').text()).toBe('77')
+  })
+
+  it('keeps the channel manager user id undefined when no cached identity exists', async () => {
+    adminViewMocks.route.name = 'admin-channels'
+    localStorage.setItem('current_user_summary', JSON.stringify({ role: 'مدیر ارشد' }))
+    const wrapper = mountView()
+    await flushPromises()
+
+    const channelManager = wrapper.getComponent({ name: 'CreateChannelView' })
+    expect(channelManager.props('currentUserId')).toBeUndefined()
   })
 
   it('reads a legacy profile handoff once, then canonicalizes to native scroll-only detail', async () => {

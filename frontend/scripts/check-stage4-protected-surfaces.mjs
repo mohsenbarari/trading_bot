@@ -48,6 +48,10 @@ import {
   NATIVE_APP_MESSENGER_VISUAL_KIND,
   NATIVE_APP_ADMIN_MESSAGES_VISUAL_KIND,
   NATIVE_APP_TRADING_SETTINGS_VISUAL_KIND,
+  NATIVE_M3_ADMIN_MESSAGES_KIND,
+  NATIVE_M3_TRADING_SETTINGS_KIND,
+  NATIVE_M3_CREATE_CHANNEL_KIND,
+  NATIVE_M3_CREATE_CHANNEL_SHA256,
   STAGE4_BASE_COMMIT,
   STAGE4_BASE_TREE,
   STAGE4_ROUTE_CONTRACT_PATH,
@@ -216,6 +220,10 @@ try {
     console.log(
       `PASS native-app-messenger-visual-v1 (${messenger.evidence.count} files, ${messenger.evidence.contentBytes} bytes, ${messenger.evidence.pathSetSha256}, ${messenger.evidence.sha256})`,
     )
+  } else if (messenger.kind === NATIVE_M3_CREATE_CHANNEL_KIND) {
+    console.log(
+      `PASS native-m3-create-channel-v1 (exact CreateChannelView.vue ${NATIVE_M3_CREATE_CHANNEL_SHA256} inside byte-locked ${messenger.evidence.count} files, ${messenger.evidence.contentBytes} bytes, ${messenger.evidence.pathSetSha256}, ${messenger.evidence.sha256})`,
+    )
   } else {
     throw new Error(`unsupported Messenger runtime disposition: ${String(messenger.kind)}`)
   }
@@ -227,6 +235,10 @@ try {
   } else if (adminMessages.kind === NATIVE_APP_ADMIN_MESSAGES_VISUAL_KIND) {
     console.log(
       `PASS native-app-admin-messages-visual-v1 (${adminMessages.sha256}; Stage 4 baseline ${ADMIN_MESSAGES_SHA256} retained)`,
+    )
+  } else if (adminMessages.kind === NATIVE_M3_ADMIN_MESSAGES_KIND) {
+    console.log(
+      `PASS native-m3-admin-messages-v1 (${adminMessages.sha256}; Stage 4 baseline ${ADMIN_MESSAGES_SHA256} and native-app-admin-messages-visual-v1 retained)`,
     )
   } else {
     throw new Error(`unsupported AdminMessages disposition: ${String(adminMessages.kind)}`)
@@ -240,6 +252,10 @@ try {
   } else if (tradingSettings.kind === NATIVE_APP_TRADING_SETTINGS_VISUAL_KIND) {
     console.log(
       `PASS native-app-trading-settings-visual-v1 (${tradingSettings.sha256}; Stage 4 baseline ${TRADING_SETTINGS_SHA256} retained)`,
+    )
+  } else if (tradingSettings.kind === NATIVE_M3_TRADING_SETTINGS_KIND) {
+    console.log(
+      `PASS native-m3-trading-settings-v1 (${tradingSettings.sha256}; Stage 4 baseline ${TRADING_SETTINGS_SHA256} and native-app-trading-settings-visual-v1 retained)`,
     )
   } else {
     throw new Error(`unsupported TradingSettings disposition: ${String(tradingSettings.kind)}`)

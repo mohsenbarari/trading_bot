@@ -142,6 +142,17 @@ import {
   NATIVE_APP_ADMIN_MESSAGES_VISUAL_SHA256,
   NATIVE_APP_TRADING_SETTINGS_VISUAL_KIND,
   NATIVE_APP_TRADING_SETTINGS_VISUAL_SHA256,
+  NATIVE_M3_ADMIN_MESSAGES_KIND,
+  NATIVE_M3_ADMIN_MESSAGES_SHA256,
+  NATIVE_M3_TRADING_SETTINGS_KIND,
+  NATIVE_M3_TRADING_SETTINGS_SHA256,
+  NATIVE_M3_CREATE_CHANNEL_KIND,
+  NATIVE_M3_CREATE_CHANNEL_PATH,
+  NATIVE_M3_CREATE_CHANNEL_SHA256,
+  NATIVE_M3_CREATE_CHANNEL_EVIDENCE,
+  assertNativeM3AdminMessagesDisposition,
+  assertNativeM3TradingSettingsDisposition,
+  assertNativeM3CreateChannelDisposition,
   assertNativeAppAdminMessagesVisualDisposition,
   assertNativeAppTradingSettingsVisualDisposition,
   assertStage6TradingSettingsResetDialogDisposition,
@@ -1255,7 +1266,7 @@ describe('Stage 4 protected surface baseline', () => {
     expect(Object.isFrozen(STAGE8_MESSENGER_UNNAMED_CONTROL_EVIDENCE)).toBe(true)
   })
 
-  it('accepts the live messenger frontend under native-app-messenger-visual-v1', () => {
+  it('accepts the live messenger frontend under native-m3-create-channel-v1', () => {
     const entries = readFileEntries(repoRoot, ownedPaths.messenger)
     const actual = currentEvidence(ownedPaths.messenger, MESSENGER_RUNTIME_CONTRACT)
     const disposition = resolveMessengerRuntimeDisposition(entries)
@@ -1264,18 +1275,54 @@ describe('Stage 4 protected surface baseline', () => {
     expect(actual).not.toMatchObject(STAGE6_MESSENGER_URL_PRIVACY_EVIDENCE)
     expect(actual).not.toMatchObject(STAGE8_CREATECHANNEL_HELPPOPOVER_PLACEMENT_EVIDENCE)
     expect(actual).not.toMatchObject(STAGE8_MESSENGER_UNNAMED_CONTROL_EVIDENCE)
-    expect(disposition.kind).toBe(NATIVE_APP_MESSENGER_VISUAL_KIND)
+    expect(actual).not.toMatchObject(NATIVE_APP_MESSENGER_CONTEXT_MENU_GEOMETRY_EVIDENCE)
+    expect(disposition.kind).toBe(NATIVE_M3_CREATE_CHANNEL_KIND)
     expect(disposition.evidence).toMatchObject({
       contract: MESSENGER_RUNTIME_CONTRACT,
       count: actual.count,
       pathSetSha256: actual.pathSetSha256,
       sha256: actual.sha256,
     })
-    expect(assertNativeAppMessengerVisualDisposition(entries)).toMatchObject({
+    expect(assertNativeM3CreateChannelDisposition(entries)).toMatchObject({
       sha256: actual.sha256,
     })
-    expect(actual).toMatchObject(NATIVE_APP_MESSENGER_CONTEXT_MENU_GEOMETRY_EVIDENCE)
+    expect(actual).toMatchObject(NATIVE_M3_CREATE_CHANNEL_EVIDENCE)
+    expect(Object.isFrozen(NATIVE_M3_CREATE_CHANNEL_EVIDENCE)).toBe(true)
     expect(Object.isFrozen(NATIVE_APP_MESSENGER_VISUAL_EVIDENCE)).toBe(true)
+  })
+
+  it('keeps the 84 non-CreateChannel Messenger files byte-locked through the exact 85-file evidence', () => {
+    const entries = readFileEntries(repoRoot, ownedPaths.messenger)
+    const createChannel = entries.find(({ path: repoPath }) => repoPath === NATIVE_M3_CREATE_CHANNEL_PATH)
+    expect(createChannel).toBeTruthy()
+    expect(fileSha256(createChannel.content)).toBe(NATIVE_M3_CREATE_CHANNEL_SHA256)
+    expect(NATIVE_M3_CREATE_CHANNEL_EVIDENCE.count).toBe(85)
+    expect(NATIVE_M3_CREATE_CHANNEL_EVIDENCE.pathSetSha256).toBe(
+      MESSENGER_RUNTIME_BASELINE.pathSetSha256,
+    )
+    expect(currentEvidence(ownedPaths.messenger, MESSENGER_RUNTIME_CONTRACT)).toEqual({
+      contract: MESSENGER_RUNTIME_CONTRACT,
+      ...NATIVE_M3_CREATE_CHANNEL_EVIDENCE,
+    })
+
+    // A single byte anywhere in the other 84 files invalidates the combined
+    // evidence, so they stay locked until Stage 9 owns them.
+    for (const repoPath of [
+      'frontend/src/components/chat/ChatHeader.vue',
+      'frontend/src/components/ChatView.vue',
+      'frontend/src/views/MessengerView.vue',
+      'frontend/src/styles/messenger-design-tokens.css',
+    ]) {
+      const drifted = entries.map((entry) => {
+        if (entry.path !== repoPath) return entry
+        const content = Buffer.from(entry.content)
+        content[content.length - 1] ^= 1
+        return { ...entry, content }
+      })
+      expect(() => assertNativeM3CreateChannelDisposition(drifted)).toThrow(
+        /native-m3-create-channel-v1 (?:contentBytes|sha256) drift/,
+      )
+    }
   })
 
   it('retains the earlier native visual snapshot beside the exact menu-geometry evidence', () => {
@@ -1449,16 +1496,29 @@ describe('Stage 4 protected surface baseline', () => {
     expect(resolveAdminMessagesDisposition(adminMessages).kind).toBe(
       fileSha256(adminMessages) === ADMIN_MESSAGES_SHA256
         ? 'stage4-baseline'
-        : NATIVE_APP_ADMIN_MESSAGES_VISUAL_KIND,
+        : NATIVE_M3_ADMIN_MESSAGES_KIND,
     )
     expect(resolveTradingSettingsDisposition(tradingSettings).kind).toMatch(
-      /^(stage4-baseline|stage6-trading-settings-reset-dialog|native-app-trading-settings-visual-v1)$/,
+      /^(stage4-baseline|stage6-trading-settings-reset-dialog|native-app-trading-settings-visual-v1|native-m3-trading-settings-v1)$/,
     )
-    expect(assertNativeAppAdminMessagesVisualDisposition(adminMessages)).toBe(
-      NATIVE_APP_ADMIN_MESSAGES_VISUAL_SHA256,
+    expect(assertNativeM3AdminMessagesDisposition(adminMessages)).toBe(
+      NATIVE_M3_ADMIN_MESSAGES_SHA256,
     )
-    expect(assertNativeAppTradingSettingsVisualDisposition(tradingSettings)).toBe(
-      NATIVE_APP_TRADING_SETTINGS_VISUAL_SHA256,
+    expect(assertNativeM3TradingSettingsDisposition(tradingSettings)).toBe(
+      NATIVE_M3_TRADING_SETTINGS_SHA256,
+    )
+    // The superseded native-app snapshots stay readable (and now reject).
+    expect(NATIVE_APP_ADMIN_MESSAGES_VISUAL_SHA256).toBe(
+      'aeb33b605830cedd6cdd6e93b70cd973252d5e0ab27b555f2a21ebd62a8dfb38',
+    )
+    expect(NATIVE_APP_TRADING_SETTINGS_VISUAL_SHA256).toBe(
+      '1d7831ebedd3e09f6ce8a21aedb8b9d7b35fc1135a5d27fa101cf25d2eedaf5f',
+    )
+    expect(() => assertNativeAppAdminMessagesVisualDisposition(adminMessages)).toThrow(
+      /native-app-admin-messages-visual-v1 allowed file drift/,
+    )
+    expect(() => assertNativeAppTradingSettingsVisualDisposition(tradingSettings)).toThrow(
+      /native-app-trading-settings-visual-v1 (?:allowed file drift|lost the protected calendar confirm)/,
     )
     expect(() =>
       resolveAdminMessagesDisposition(
@@ -1473,17 +1533,95 @@ describe('Stage 4 protected surface baseline', () => {
         Buffer.from(
           tradingSettings
             .toString('utf8')
-            .replace("if (!confirm('آیا از حذف این استثنای تقویمی مطمئن هستید؟'))", 'if (false)'),
+            .replace(
+              'requestDeleteOverrideConfirmation(item.id)',
+              "deleteOverride(item.id) /* if (!confirm('آیا از حذف این استثنای تقویمی مطمئن هستید؟')) return */",
+            ),
           'utf8',
         ),
       ),
-    ).toThrow(/protected calendar confirm|lost the protected calendar confirm/)
+    ).toThrow(/native-m3-trading-settings-v1 rejected/)
     expect(() =>
       resolveAdminMessagesDisposition(Buffer.concat([adminMessages, Buffer.from('\n// drift')])),
     ).toThrow(/native-app-admin-messages-visual-v1.*allowed file drift/)
     expect(() =>
       resolveTradingSettingsDisposition(Buffer.concat([tradingSettings, Buffer.from('\n// drift')])),
     ).toThrow(/native-app-trading-settings-visual-v1.*allowed file drift/)
+  })
+
+  it('fails closed for arbitrary Stage 7B M3 drift in AdminMessages, TradingSettings, and CreateChannel', () => {
+    const adminMessages = readRepoFile(ADMIN_MESSAGES_PATH).toString('utf8')
+    const tradingSettings = readRepoFile(TRADING_SETTINGS_PATH).toString('utf8')
+    const entries = readFileEntries(repoRoot, ownedPaths.messenger)
+
+    // AdminMessagesView: any semantic or byte drift fails closed.
+    expect(() =>
+      resolveAdminMessagesDisposition(
+        Buffer.from(adminMessages.replace('<AppConfirmDialog', '<div'), 'utf8'),
+      ),
+    ).toThrow(/native-m3-admin-messages-v1 must confirm destructive unpin/)
+    expect(() =>
+      resolveAdminMessagesDisposition(
+        Buffer.from(`${adminMessages}\n/* comfortable-target */`, 'utf8'),
+      ),
+    ).toThrow(/native-m3-admin-messages-v1 rejected/)
+    expect(() =>
+      assertNativeM3AdminMessagesDisposition(Buffer.from(`${adminMessages}\n<!-- drift -->`, 'utf8')),
+    ).toThrow(/native-m3-admin-messages-v1 allowed file drift/)
+
+    // TradingSettings: the native confirm and Jalali arrow opt-in stay rejected.
+    expect(() =>
+      assertNativeM3TradingSettingsDisposition(
+        Buffer.from(tradingSettings.replace('requestDeleteOverrideConfirmation', 'confirm('), 'utf8'),
+      ),
+    ).toThrow(/native-m3-trading-settings-v1 must not call the native browser confirm/)
+    expect(() =>
+      assertNativeM3TradingSettingsDisposition(
+        Buffer.from(
+          tradingSettings.replace('requestResetConfirmation', 'arrow-key-navigation'),
+          'utf8',
+        ),
+      ),
+    ).toThrow(/native-m3-trading-settings-v1/)
+    expect(() =>
+      assertNativeM3TradingSettingsDisposition(Buffer.from(`${tradingSettings}\n`, 'utf8')),
+    ).toThrow(/native-m3-trading-settings-v1 allowed file drift/)
+
+    // CreateChannelView: protected empty states, HelpPopover, and tokens stay locked.
+    const mutateCreateChannel = (mutate) =>
+      entries.map((entry) => {
+        if (entry.path !== NATIVE_M3_CREATE_CHANNEL_PATH) return entry
+        const source = entry.content.toString('utf8')
+        const next = mutate(source)
+        if (next === source) throw new Error('test mutation did not change CreateChannelView.vue')
+        return { ...entry, content: Buffer.from(next, 'utf8') }
+      })
+
+    expect(() =>
+      assertNativeM3CreateChannelDisposition(
+        mutateCreateChannel((source) => source.replace('<AppConfirmDialog', '<div')),
+      ),
+    ).toThrow(/native-m3-create-channel-v1 must confirm destructive channel actions/)
+    expect(() =>
+      assertNativeM3CreateChannelDisposition(
+        mutateCreateChannel((source) =>
+          source.replace('<AppEmptyState v-else-if', '<AppEmptyState role="status" v-else-if'),
+        ),
+      ),
+    ).toThrow(/native-m3-create-channel-v1 must keep AppEmptyState without an explicit role/)
+    expect(() =>
+      assertNativeM3CreateChannelDisposition(
+        mutateCreateChannel((source) => `${source}\n<!-- HelpPopover -->`),
+      ),
+    ).toThrow(/native-m3-create-channel-v1 must not reintroduce HelpPopover/)
+    expect(() =>
+      assertNativeM3CreateChannelDisposition(
+        mutateCreateChannel((source) => `${source}\n<!-- drift -->`),
+      ),
+    ).toThrow(/native-m3-create-channel-v1 allowed file drift/)
+    expect(() => resolveMessengerRuntimeDisposition(
+      mutateCreateChannel((source) => `${source}\n<!-- drift -->`),
+    )).toThrow(/native-m3-create-channel-v1 rejected/)
   })
 
   it('locks the full/off and mixed/interior invariants in manifest and runtime source', () => {

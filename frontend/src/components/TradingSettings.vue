@@ -299,29 +299,56 @@ const saveOverride = async () => {
   }
 }
 
+const DELETE_OVERRIDE_CONFIRM_TITLE = 'حذف استثنای تقویمی بازار'
+const DELETE_OVERRIDE_CONFIRM_MESSAGE =
+  'این استثنای تقویمی حذف می‌شود و برنامه بازار به حالت عادی برمی‌گردد. لغو یا Escape هیچ تغییری ایجاد نمی‌کند.'
+const DELETE_OVERRIDE_FAILURE = 'حذف استثنای تقویمی انجام نشد.'
+
+const pendingDeleteOverrideId = ref<number | null>(null)
+const deleteOverrideError = ref('')
+
+const requestDeleteOverrideConfirmation = (overrideId: number) => {
+  if (overrideDeletingId.value !== null) return
+  deleteOverrideError.value = ''
+  pendingDeleteOverrideId.value = overrideId
+}
+
+const cancelDeleteOverrideConfirmation = () => {
+  if (overrideDeletingId.value !== null) return
+  pendingDeleteOverrideId.value = null
+  deleteOverrideError.value = ''
+}
+
 const deleteOverride = async (overrideId: number) => {
-  if (!confirm('آیا از حذف این استثنای تقویمی مطمئن هستید؟')) {
-    return
-  }
+  if (pendingDeleteOverrideId.value !== overrideId || overrideDeletingId.value !== null) return
 
   try {
     overrideDeletingId.value = overrideId
+    deleteOverrideError.value = ''
     message.value = ''
     await fetchApi('DELETE', `/trading-settings/market-overrides/${overrideId}`)
     if (editingOverrideId.value === overrideId) {
       resetOverrideForm()
     }
+    pendingDeleteOverrideId.value = null
     message.value = 'استثنای تقویمی حذف شد'
     messageType.value = 'success'
     showViewportToast('success', message.value)
     await Promise.all([loadOverrides(), loadMarketState()])
   } catch (error: any) {
-    message.value = error.message || 'خطا در حذف استثنای تقویمی'
+    deleteOverrideError.value = error?.message || DELETE_OVERRIDE_FAILURE
+    message.value = deleteOverrideError.value
     messageType.value = 'danger'
     showViewportToast('danger', message.value)
   } finally {
     overrideDeletingId.value = null
   }
+}
+
+const confirmDeleteOverride = () => {
+  const overrideId = pendingDeleteOverrideId.value
+  if (overrideId === null) return
+  return deleteOverride(overrideId)
 }
 
 const saveSettings = async () => {
@@ -451,8 +478,11 @@ onBeforeUnmount(() => {
         </AppButton>
       </div>
 
-      <!-- دعوت‌نامه -->
-      <div class="settings-section" :class="{ open: openSections.invitation }">
+      <div class="settings-group settings-group--core" role="group" aria-label="تنظیمات عمومی معاملات">
+        <p class="settings-group__title">تنظیمات عمومی</p>
+
+        <!-- دعوت‌نامه -->
+        <div class="settings-section" :class="{ open: openSections.invitation }">
         <AppButton
           id="trading-settings-invitation-header"
           class="settings-section__header"
@@ -479,6 +509,7 @@ onBeforeUnmount(() => {
             <label class="ds-label">مدت اعتبار لینک دعوت (روز)</label>
             <AppInput
               type="number"
+              inputmode="numeric"
               v-model.number="form.invitation_expiry_days"
               :placeholder="settings.invitation_expiry_days?.toString()"
               min="1"
@@ -517,6 +548,7 @@ onBeforeUnmount(() => {
             <label class="ds-label">مدت اعتبار لفظ (دقیقه)</label>
             <AppInput
               type="number"
+              inputmode="numeric"
               v-model.number="form.offer_expiry_minutes"
               :placeholder="settings.offer_expiry_minutes?.toString()"
               min="1"
@@ -529,6 +561,7 @@ onBeforeUnmount(() => {
               <label class="ds-label">حداقل تعداد کالا</label>
               <AppInput
                 type="number"
+                inputmode="numeric"
                 v-model.number="form.offer_min_quantity"
                 :placeholder="settings.offer_min_quantity?.toString()"
                 min="1"
@@ -540,6 +573,7 @@ onBeforeUnmount(() => {
               <label class="ds-label">حداکثر تعداد کالا</label>
               <AppInput
                 type="number"
+                inputmode="numeric"
                 v-model.number="form.offer_max_quantity"
                 :placeholder="settings.offer_max_quantity?.toString()"
                 min="1"
@@ -552,6 +586,7 @@ onBeforeUnmount(() => {
             <label class="ds-label">حداکثر لفظ‌های فعال همزمان</label>
             <AppInput
               type="number"
+              inputmode="numeric"
               v-model.number="form.max_active_offers"
               :placeholder="settings.max_active_offers?.toString()"
               min="1"
@@ -605,6 +640,7 @@ onBeforeUnmount(() => {
             <label class="ds-label">حداکثر منقضی شدن در دقیقه</label>
             <AppInput
               type="number"
+              inputmode="numeric"
               v-model.number="form.offer_expire_rate_per_minute"
               :placeholder="settings.offer_expire_rate_per_minute?.toString()"
               min="1"
@@ -617,6 +653,7 @@ onBeforeUnmount(() => {
             <label class="ds-label">آستانه منقضی شدن روزانه</label>
             <AppInput
               type="number"
+              inputmode="numeric"
               v-model.number="form.offer_expire_daily_limit_after_threshold"
               :placeholder="settings.offer_expire_daily_limit_after_threshold?.toString()"
               min="1"
@@ -655,6 +692,7 @@ onBeforeUnmount(() => {
             <label class="ds-label">آستانه پایه روزانه</label>
             <AppInput
               type="number"
+              inputmode="numeric"
               v-model.number="form.anti_abuse_daily_base"
               :placeholder="settings.anti_abuse_daily_base?.toString()"
               min="1"
@@ -666,6 +704,7 @@ onBeforeUnmount(() => {
             <label class="ds-label">آستانه پایه هفتگی</label>
             <AppInput
               type="number"
+              inputmode="numeric"
               v-model.number="form.anti_abuse_weekly_base"
               :placeholder="settings.anti_abuse_weekly_base?.toString()"
               min="1"
@@ -677,6 +716,7 @@ onBeforeUnmount(() => {
             <label class="ds-label">آستانه پایه ماهانه</label>
             <AppInput
               type="number"
+              inputmode="numeric"
               v-model.number="form.anti_abuse_monthly_base"
               :placeholder="settings.anti_abuse_monthly_base?.toString()"
               min="1"
@@ -687,8 +727,13 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <!-- برنامه بازار -->
-      <div class="settings-section" :class="{ open: openSections.marketSchedule }">
+      </div>
+
+      <div class="settings-group settings-group--market" role="group" aria-label="برنامه و تقویم بازار">
+        <p class="settings-group__title">برنامه و تقویم بازار</p>
+
+        <!-- برنامه بازار -->
+        <div class="settings-section" :class="{ open: openSections.marketSchedule }">
         <AppButton
           id="trading-settings-market-schedule-header"
           class="settings-section__header"
@@ -872,13 +917,15 @@ onBeforeUnmount(() => {
               </div>
               <div class="override-card__actions ds-native-actions ds-native-actions--row">
                 <AppButton type="button" :data-testid="`override-edit-${item.id}`" variant="ghost" @click="startEditingOverride(item)">ویرایش</AppButton>
-                <AppButton type="button" :data-testid="`override-delete-${item.id}`" class="ds-native-danger" variant="ghost" @click="deleteOverride(item.id)" :disabled="overrideDeletingId === item.id">
+                <AppButton type="button" :data-testid="`override-delete-${item.id}`" class="ds-native-danger" variant="ghost" @click="requestDeleteOverrideConfirmation(item.id)" :disabled="overrideDeletingId === item.id">
                   {{ overrideDeletingId === item.id ? 'در حال حذف...' : 'حذف' }}
                 </AppButton>
               </div>
             </div>
           </div>
         </div>
+      </div>
+
       </div>
 
       <!-- دکمه‌ها -->
@@ -894,6 +941,19 @@ onBeforeUnmount(() => {
         </AppButton>
       </div>
     </div>
+    <AppConfirmDialog
+      :open="pendingDeleteOverrideId !== null"
+      :title="DELETE_OVERRIDE_CONFIRM_TITLE"
+      :message="DELETE_OVERRIDE_CONFIRM_MESSAGE"
+      confirm-label="حذف"
+      cancel-label="انصراف"
+      tone="danger"
+      :busy="overrideDeletingId !== null"
+      :error="deleteOverrideError || undefined"
+      :confirm-disabled="overrideDeletingId !== null"
+      @cancel="cancelDeleteOverrideConfirmation"
+      @confirm="confirmDeleteOverride"
+    />
     <AppConfirmDialog
       :open="pendingResetConfirmation"
       :title="RESET_CONFIRMATION_TITLE"
@@ -928,19 +988,19 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 0.75rem;
-  min-height: var(--ds-native-row-min-height, 48px);
+  min-height: 48px;
   padding: 0.75rem 0.9rem;
-  border-radius: 12px;
+  border-radius: var(--md-sys-shape-corner-medium);
 }
 
 .ds-message.danger {
-  background: rgba(254, 242, 242, 0.96);
-  color: #b91c1c;
+  background: var(--md-sys-color-error-container);
+  color: var(--md-sys-color-on-error-container);
 }
 
 .ds-message.success {
-  background: rgba(240, 253, 244, 0.96);
-  color: #047857;
+  background: var(--md-ext-color-success-container);
+  color: var(--md-ext-color-on-success-container);
 }
 
 .settings-viewport-toast {
@@ -950,47 +1010,78 @@ onBeforeUnmount(() => {
   z-index: 1305;
   width: min(520px, calc(100vw - 28px));
   transform: translateX(-50%);
-  border-radius: 18px;
+  border-radius: var(--md-sys-shape-corner-large);
   padding: 0.85rem 1rem;
   direction: rtl;
   text-align: right;
   font-size: 0.88rem;
-  font-weight: 850;
+  font-weight: 800;
   line-height: 1.8;
   box-shadow: none;
-  border: 1px solid var(--ds-native-hairline);
+  border: 1px solid var(--md-sys-color-outline-variant);
 }
 
 .settings-viewport-toast--success {
-  border: 1px solid rgba(16, 185, 129, 0.28);
-  background: rgba(240, 253, 244, 0.96);
-  color: #047857;
+  border: 1px solid var(--md-ext-color-success);
+  background: var(--md-ext-color-success-container);
+  color: var(--md-ext-color-on-success-container);
 }
 
 .settings-viewport-toast--danger {
-  border: 1px solid rgba(239, 68, 68, 0.26);
-  background: rgba(254, 242, 242, 0.96);
-  color: #b91c1c;
+  border: 1px solid var(--md-sys-color-error);
+  background: var(--md-sys-color-error-container);
+  color: var(--md-sys-color-on-error-container);
 }
 
 .section-icon {
-  color: var(--ds-primary-500);
+  color: var(--md-sys-color-primary);
+}
+
+.settings-group {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  padding: 0.85rem;
+  border-radius: var(--md-sys-shape-corner-large);
+  border: 1px solid var(--md-sys-color-outline-variant);
+}
+
+.settings-group--core {
+  background: var(--md-sys-color-surface-container-low);
+}
+
+.settings-group--market {
+  background: var(--md-sys-color-surface-container);
+}
+
+.settings-group__title {
+  margin: 0;
+  padding-inline: 0.15rem;
+  font-size: 0.8rem;
+  font-weight: 800;
+  letter-spacing: 0.01em;
+  color: var(--md-sys-color-on-surface-variant);
 }
 
 .settings-section {
-  background: var(--ds-bg-card);
-  border: 1px solid var(--ds-native-hairline);
-  border-radius: 12px;
+  background: var(--md-sys-color-surface-container-lowest);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-large);
   overflow: hidden;
 }
 
 .settings-section__header {
   width: 100%;
-  min-height: var(--ds-native-row-min-height, 48px);
+  min-height: 48px;
   padding: 0.7rem 1rem;
   border-radius: 0;
   text-align: right;
-  box-shadow: inset 0 -1px 0 var(--ds-native-hairline);
+  box-shadow: inset 0 -1px 0 var(--md-sys-color-outline-variant);
+}
+
+.settings-section__header:focus-visible {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: -2px;
 }
 
 .settings-section__body {
@@ -1024,7 +1115,7 @@ onBeforeUnmount(() => {
   margin: 0;
   font-size: 0.95rem;
   font-weight: 800;
-  color: var(--ds-text-primary);
+  color: var(--md-sys-color-on-surface);
 }
 
 .form-row {
@@ -1034,13 +1125,13 @@ onBeforeUnmount(() => {
 }
 
 .is-default {
-  color: var(--ds-text-placeholder) !important;
+  color: var(--md-sys-color-on-surface-variant) !important;
 }
 
 .footer-actions {
-  margin-top: 1.5rem;
+  margin-top: 0.5rem;
   padding-top: 1rem;
-  border-top: 1px solid var(--ds-native-hairline);
+  border-top: 1px solid var(--md-sys-color-outline-variant);
 }
 
 .footer-control {
@@ -1049,7 +1140,7 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   gap: 0.5rem;
-  min-height: var(--ds-native-row-min-height, 48px);
+  min-height: 48px;
   padding: 0.85rem;
 }
 
@@ -1057,9 +1148,9 @@ onBeforeUnmount(() => {
   display: grid;
   gap: 0.65rem;
   padding: 0.95rem;
-  border: 1px solid var(--ds-border-light);
-  border-radius: var(--ds-radius-lg);
-  background: var(--ds-bg-subtle);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-medium);
+  background: var(--md-sys-color-surface-container-low);
   margin-bottom: 1rem;
 }
 
@@ -1068,14 +1159,12 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   gap: 1rem;
   font-size: 0.82rem;
+  color: var(--md-sys-color-on-surface);
 }
 
-.market-preview-row.muted {
-  color: var(--ds-text-secondary);
-}
-
+.market-preview-row.muted,
 .preview-label {
-  color: var(--ds-text-secondary);
+  color: var(--md-sys-color-on-surface-variant);
 }
 
 .preview-value {
@@ -1084,60 +1173,72 @@ onBeforeUnmount(() => {
 }
 
 .preview-value.open {
-  color: var(--ds-success-700);
+  color: var(--md-ext-market-open-text);
 }
 
 .preview-value.closed {
-  color: var(--ds-danger-700);
+  color: var(--md-ext-market-closed-text);
 }
 
 .schedule-toggle {
   display: flex;
   align-items: center;
   gap: 0.75rem;
-  min-height: var(--ds-native-row-min-height, 48px);
+  min-height: 48px;
   padding: 0.85rem 0.9rem;
-  border: 1px solid var(--ds-native-hairline);
-  border-radius: 12px;
-  background: var(--ds-bg-card);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-medium);
+  background: var(--md-sys-color-surface-container-lowest);
   margin-bottom: 1rem;
   font-weight: 700;
+  color: var(--md-sys-color-on-surface);
+  cursor: pointer;
+  transition: background 0.18s ease, border-color 0.18s ease;
+}
+
+.schedule-toggle:hover {
+  background: var(--md-sys-color-surface-container);
+}
+
+.schedule-toggle:focus-within {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: 2px;
 }
 
 .weekday-grid {
-  display: flex;
-  flex-direction: column;
-  flex-wrap: nowrap;
-  gap: 0;
-  overflow: hidden;
-  border-radius: 12px;
-  background: var(--ds-bg-card);
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(6.5rem, 1fr));
+  gap: 0.55rem;
+  direction: rtl;
 }
 
 .weekday-chip {
   display: inline-flex;
   align-items: center;
-  gap: 0.45rem;
-  width: 100%;
-  min-height: var(--ds-native-row-min-height, 48px);
-  padding: 0.55rem 0.85rem;
-  border-radius: 0;
-  border: 0;
-  border-block-end: 1px solid var(--ds-native-hairline);
-  background: var(--ds-bg-card);
+  justify-content: flex-start;
+  gap: 0.5rem;
+  inline-size: 100%;
+  min-block-size: 48px;
+  padding: 0.6rem 0.75rem;
+  border-radius: var(--md-sys-shape-corner-medium);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background: var(--md-sys-color-surface-container-lowest);
+  color: var(--md-sys-color-on-surface);
   cursor: pointer;
-  font-size: 0.78rem;
+  font-size: 0.82rem;
   font-weight: 700;
-}
-
-.weekday-chip:last-child {
-  border-block-end: 0;
+  transition: background 0.18s ease, border-color 0.18s ease, color 0.18s ease;
 }
 
 .weekday-chip.active {
-  border-color: var(--ds-primary-300);
-  background: var(--ds-primary-50);
-  color: var(--ds-primary-800);
+  border-color: var(--md-sys-color-secondary);
+  background: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
+}
+
+.weekday-chip:focus-within {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: 2px;
 }
 
 .weekday-checkbox {
@@ -1156,7 +1257,7 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 0.6rem;
   font-size: 0.82rem;
-  color: var(--ds-text-secondary);
+  color: var(--md-sys-color-on-surface-variant);
   padding: 0.75rem 0;
 }
 
@@ -1172,9 +1273,10 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   gap: 1rem;
   padding: 0.9rem;
-  border: 1px solid var(--ds-border-light);
-  border-radius: var(--ds-radius-lg);
-  background: var(--ds-bg-card);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-medium);
+  background: var(--md-sys-color-surface-container-lowest);
+  color: var(--md-sys-color-on-surface);
 }
 
 .override-card__main {
@@ -1194,9 +1296,9 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   padding: 0.2rem 0.55rem;
-  border-radius: 999px;
-  background: var(--ds-bg-subtle);
-  color: var(--ds-text-secondary);
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
   font-size: 0.72rem;
   font-weight: 700;
 }
@@ -1204,12 +1306,20 @@ onBeforeUnmount(() => {
 .override-hours,
 .override-note {
   font-size: 0.8rem;
-  color: var(--ds-text-secondary);
+  color: var(--md-sys-color-on-surface-variant);
 }
 
 .override-card__actions {
   margin-top: 0.75rem;
   justify-content: flex-end;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .schedule-toggle,
+  .weekday-chip,
+  .settings-section__chevron {
+    transition: none;
+  }
 }
 
 @media (max-width: 720px) {

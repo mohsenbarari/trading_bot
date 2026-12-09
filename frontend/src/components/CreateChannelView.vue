@@ -6,6 +6,7 @@ import {
   AppBackButton,
   AppButton,
   AppCheckbox,
+  AppConfirmDialog,
   AppEmptyState,
   AppFormField,
   AppIconButton,
@@ -165,6 +166,16 @@ const avatarBusy = ref(false)
 const avatarInput = ref<HTMLInputElement | null>(null)
 let searchTimer: ReturnType<typeof setTimeout> | null = null
 
+type PendingChannelAction =
+  | { kind: 'leave' }
+  | { kind: 'remove'; member: ChannelMember }
+  | { kind: 'demote'; member: ChannelMember }
+
+const pendingChannelAction = ref<PendingChannelAction | null>(null)
+const channelActionBusy = ref(false)
+const channelActionError = ref('')
+const CHANNEL_ACTION_FAILURE = 'این عملیات انجام نشد. دوباره تلاش کنید.'
+
 const isMembershipManagementLocked = computed(() => Boolean(activeChannel.value?.is_mandatory || activeChannel.value?.is_system))
 const selectedCount = computed(() => (selectAllActiveUsers.value ? activeTotal.value : selectedUserIds.value.size))
 const canSaveDetails = computed(() => title.value.trim().length > 0)
@@ -197,6 +208,66 @@ const currentChannelRoleLabel = computed(() => {
 const currentChannelKindTone = computed(() => (
   activeChannel.value?.is_mandatory ? 'warning' : activeChannel.value?.is_system ? 'info' : 'neutral'
 ))
+
+const pendingChannelActionTitle = computed(() => {
+  const action = pendingChannelAction.value
+  if (!action) return ''
+  if (action.kind === 'leave') return isCurrentUserChannelCreator.value ? 'حذف کانال' : 'خروج از کانال'
+  if (action.kind === 'remove') return 'حذف عضو از کانال'
+  return 'گرفتن دسترسی ادمین'
+})
+
+const pendingChannelActionMessage = computed(() => {
+  const action = pendingChannelAction.value
+  if (!action) return ''
+  const channelTitle = activeChannel.value?.title || 'این کانال'
+  if (action.kind === 'leave') {
+    return isCurrentUserChannelCreator.value
+      ? `«${channelTitle}» برای همه اعضا حذف می‌شود. لغو یا Escape هیچ تغییری ایجاد نمی‌کند.`
+      : `از «${channelTitle}» خارج می‌شوید. لغو یا Escape هیچ تغییری ایجاد نمی‌کند.`
+  }
+  const memberName = getChannelUserDisplayName(action.member)
+  if (action.kind === 'remove') {
+    return `${memberName} از «${channelTitle}» حذف می‌شود. لغو یا Escape هیچ تغییری ایجاد نمی‌کند.`
+  }
+  return `دسترسی ادمینی ${memberName} در «${channelTitle}» برداشته می‌شود. لغو یا Escape هیچ تغییری ایجاد نمی‌کند.`
+})
+
+const pendingChannelActionConfirmLabel = computed(() => {
+  const action = pendingChannelAction.value
+  if (!action) return 'تأیید'
+  if (action.kind === 'leave') return isCurrentUserChannelCreator.value ? 'حذف کانال' : 'خروج'
+  if (action.kind === 'remove') return 'حذف عضو'
+  return 'حذف ادمین'
+})
+
+function clearPendingChannelAction() {
+  pendingChannelAction.value = null
+  channelActionError.value = ''
+}
+
+function requestLeaveConfirmation() {
+  if (!activeChannel.value || isMembershipManagementLocked.value || channelActionBusy.value) return
+  channelActionError.value = ''
+  pendingChannelAction.value = { kind: 'leave' }
+}
+
+function requestRemoveMemberConfirmation(member: ChannelMember) {
+  if (isMembershipManagementLocked.value || channelActionBusy.value) return
+  channelActionError.value = ''
+  pendingChannelAction.value = { kind: 'remove', member }
+}
+
+function requestDemoteMemberConfirmation(member: ChannelMember) {
+  if (isMembershipManagementLocked.value || channelActionBusy.value) return
+  channelActionError.value = ''
+  pendingChannelAction.value = { kind: 'demote', member }
+}
+
+function cancelPendingChannelAction() {
+  if (channelActionBusy.value) return
+  clearPendingChannelAction()
+}
 
 function normalizeSearch(value: string) {
   return value.trim().toLowerCase()
@@ -852,6 +923,34 @@ async function removeMember(member: ChannelMember) {
   await mutateMember(member, { remove_member: true }, `${getChannelUserDisplayName(member)} از کانال حذف شد.`)
 }
 
+/**
+ * Every destructive channel action funnels through this single confirmed
+ * executor: nothing reaches the API until the operator confirms the dialog, and
+ * a failed mutation keeps the dialog (and its safe error copy) open for retry.
+ */
+async function confirmPendingChannelAction() {
+  const action = pendingChannelAction.value
+  if (!action || channelActionBusy.value) return
+  channelActionBusy.value = true
+  channelActionError.value = ''
+  try {
+    if (action.kind === 'leave') {
+      await unfollowCurrentChannel()
+    } else if (action.kind === 'remove') {
+      await removeMember(action.member)
+    } else {
+      await demoteMember(action.member)
+    }
+    if (errorMessage.value) {
+      channelActionError.value = errorMessage.value || CHANNEL_ACTION_FAILURE
+      return
+    }
+    clearPendingChannelAction()
+  } finally {
+    channelActionBusy.value = false
+  }
+}
+
 function openCurrentChannelInMessenger() {
   if (!activeChannel.value) return
   discardManagerBackState()
@@ -973,6 +1072,17 @@ defineExpose({
   promoteMember,
   demoteMember,
   removeMember,
+  pendingChannelAction,
+  channelActionBusy,
+  channelActionError,
+  pendingChannelActionTitle,
+  pendingChannelActionMessage,
+  pendingChannelActionConfirmLabel,
+  requestLeaveConfirmation,
+  requestRemoveMemberConfirmation,
+  requestDemoteMemberConfirmation,
+  cancelPendingChannelAction,
+  confirmPendingChannelAction,
   openCurrentChannelInMessenger,
 })
 
@@ -1164,7 +1274,7 @@ onBeforeUnmount(() => {
         </AppInsetGroup>
 
         <AppInsetGroup v-if="currentUserMembership && !isMembershipManagementLocked" title="خروج و حذف">
-          <AppListItem :title="currentChannelExitLabel" :description="currentChannelExitSubtitle" interactive :disabled="isSaving" @select="unfollowCurrentChannel">
+          <AppListItem :title="currentChannelExitLabel" :description="currentChannelExitSubtitle" interactive :disabled="isSaving" @select="requestLeaveConfirmation">
             <template #leading><LogOut :size="18" /></template>
             <template #trailing>
               <ChevronLeft :size="18" aria-hidden="true" />
@@ -1203,7 +1313,7 @@ onBeforeUnmount(() => {
                 class="channel-member-action channel-member-action--danger"
                 variant="danger"
                 :disabled="mutatingUserId === member.user_id"
-                @click.stop="removeMember(member)"
+                @click.stop="requestRemoveMemberConfirmation(member)"
               >
                 حذف
               </AppButton>
@@ -1241,7 +1351,7 @@ onBeforeUnmount(() => {
                 class="channel-member-action"
                 variant="secondary"
                 :disabled="mutatingUserId === member.user_id"
-                @click.stop="demoteMember(member)"
+                @click.stop="requestDemoteMemberConfirmation(member)"
               >
                 حذف ادمین
               </AppButton>
@@ -1364,6 +1474,20 @@ onBeforeUnmount(() => {
         </AppButton>
       </template>
     </div>
+
+    <AppConfirmDialog
+      :open="pendingChannelAction !== null"
+      :title="pendingChannelActionTitle"
+      :message="pendingChannelActionMessage"
+      :confirm-label="pendingChannelActionConfirmLabel"
+      cancel-label="انصراف"
+      tone="danger"
+      :busy="channelActionBusy"
+      :error="channelActionError || undefined"
+      :confirm-disabled="channelActionBusy"
+      @cancel="cancelPendingChannelAction"
+      @confirm="confirmPendingChannelAction"
+    />
   </section>
 </template>
 
@@ -1375,12 +1499,13 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   direction: rtl;
-  background: var(--ds-native-grouped-bg, #f2f2f7);
+  background: var(--md-sys-color-surface-container-low);
+  color: var(--md-sys-color-on-surface);
 }
 
 .channel-admin-shell--sheet {
-  max-height: min(88vh, 880px);
-  border-radius: var(--ds-inset-group-radius, 12px);
+  max-height: min(88dvh, 880px);
+  border-radius: var(--md-sys-shape-corner-large);
 }
 
 .channel-admin-shell--page {
@@ -1401,8 +1526,8 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 12px;
   padding: 14px 16px;
-  background: var(--ds-bg-card, #fff);
-  border-bottom: 1px solid var(--ds-native-hairline, rgba(60, 60, 67, 0.12));
+  background: var(--md-sys-color-surface-container);
+  border-bottom: 1px solid var(--md-sys-color-outline-variant);
 }
 
 .channel-admin-header--page {
@@ -1411,18 +1536,15 @@ onBeforeUnmount(() => {
   border-bottom: 0;
 }
 
-.channel-admin-header-btn {
-  width: var(--messenger-touch-target, 48px);
-  height: var(--messenger-touch-target, 48px);
-  border: 0;
-  border-radius: var(--messenger-radius-control, 8px);
-  background: rgba(226, 232, 240, 0.72);
-  color: #334155;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  flex-shrink: 0;
+.channel-admin-header :deep(button) {
+  min-inline-size: 48px;
+  min-block-size: 48px;
+  border-radius: var(--md-sys-shape-corner-full);
+}
+
+.channel-admin-header :deep(button:focus-visible) {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: 2px;
 }
 
 .header-copy {
@@ -1437,21 +1559,21 @@ onBeforeUnmount(() => {
   margin: 0;
   font-size: 1rem;
   font-weight: 800;
-  color: var(--ds-text-primary);
+  color: var(--md-sys-color-on-surface);
 }
 
 .channel-admin-header--page .header-copy h2 {
-  font-size: var(--ds-native-title-size, 1.7rem);
+  font-size: clamp(1.35rem, 4vw, 1.7rem);
 }
 
 .header-copy span {
-  color: var(--ds-text-secondary);
-  font-size: var(--ds-font-sm);
+  color: var(--md-sys-color-on-surface-variant);
+  font-size: 0.78rem;
 }
 
 .header-spacer {
-  width: var(--ds-native-row-min-height, 48px);
-  height: var(--ds-native-row-min-height, 48px);
+  width: 48px;
+  height: 48px;
   flex-shrink: 0;
 }
 
@@ -1479,67 +1601,68 @@ onBeforeUnmount(() => {
 .selection-banner,
 .manager-role-strip,
 .select-all-toggle {
-  border-radius: var(--ds-inset-group-radius, 12px);
+  border-radius: var(--md-sys-shape-corner-medium);
   padding: 12px 14px;
   display: flex;
   align-items: center;
   gap: 10px;
-  min-height: var(--ds-native-row-min-height, 48px);
+  min-height: 48px;
 }
 
 .channel-status-banner.error {
-  background: rgba(254, 242, 242, 0.95);
-  color: #b91c1c;
-  border: 1px solid rgba(248, 113, 113, 0.18);
+  background: var(--md-sys-color-error-container);
+  color: var(--md-sys-color-on-error-container);
+  border: 1px solid var(--md-sys-color-error);
   flex-wrap: wrap;
   justify-content: space-between;
 }
 
 .channel-status-banner.success {
-  background: rgba(236, 253, 245, 0.94);
-  color: #047857;
-  border: 1px solid rgba(52, 211, 153, 0.18);
+  background: var(--md-ext-color-success-container);
+  color: var(--md-ext-color-on-success-container);
+  border: 1px solid var(--md-ext-color-success);
 }
 
 .channel-status-banner.warning {
-  background: rgba(255, 247, 237, 0.96);
-  color: #9a3412;
-  border: 1px solid rgba(245, 158, 11, 0.18);
+  background: var(--md-ext-color-warning-container);
+  color: var(--md-ext-color-on-warning-container);
+  border: 1px solid var(--md-ext-color-warning);
 }
 
 .channel-status-banner.info {
-  background: rgba(239, 246, 255, 0.96);
-  color: #1d4ed8;
-  border: 1px solid rgba(59, 130, 246, 0.16);
+  background: var(--md-ext-color-info-container);
+  color: var(--md-ext-color-on-info-container);
+  border: 1px solid var(--md-ext-color-info);
 }
 
 .selection-banner {
   justify-content: space-between;
-  background: var(--ds-bg-card);
-  border: 1px solid var(--ds-native-hairline, rgba(60, 60, 67, 0.12));
-  color: var(--ds-text-primary);
+  background: var(--md-sys-color-surface-container-high);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  color: var(--md-sys-color-on-surface);
   font-weight: 800;
 }
 
 .manager-role-strip {
   justify-content: space-between;
-  background: var(--ds-bg-card);
-  border: 1px solid var(--ds-native-hairline, rgba(60, 60, 67, 0.12));
-  color: var(--ds-text-secondary);
+  background: var(--md-sys-color-surface-container-high);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  color: var(--md-sys-color-on-surface-variant);
   font-size: 0.82rem;
   font-weight: 800;
 }
 
 .manager-role-strip strong {
-  color: var(--ds-text-primary);
+  color: var(--md-sys-color-on-surface);
   font-size: 0.86rem;
 }
 
 .select-all-toggle {
   justify-content: space-between;
-  background: var(--ds-bg-card);
-  border: 1px solid var(--ds-native-hairline, rgba(60, 60, 67, 0.12));
-  color: var(--ds-text-primary);
+  background: var(--md-sys-color-surface-container-high);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  color: var(--md-sys-color-on-surface);
+  font-weight: 700;
   cursor: pointer;
 }
 
@@ -1548,7 +1671,14 @@ onBeforeUnmount(() => {
 }
 
 .select-all-toggle.active {
-  border-color: var(--ds-native-hairline, rgba(60, 60, 67, 0.18));
+  background: var(--md-sys-color-secondary-container);
+  border-color: var(--md-sys-color-secondary);
+  color: var(--md-sys-color-on-secondary-container);
+}
+
+.select-all-toggle:focus-within {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: 2px;
 }
 
 .channel-identity {
@@ -1562,9 +1692,8 @@ onBeforeUnmount(() => {
 
 .manager-avatar,
 .row-avatar {
-  background: var(--ds-primary-100, #fef3c7);
-  color: var(--ds-primary-700, #b45309);
-  color: #fff;
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1579,12 +1708,17 @@ onBeforeUnmount(() => {
   height: 86px;
   border: 0;
   padding: 0;
-  border-radius: 50%;
+  border-radius: var(--md-sys-shape-corner-full);
   font-size: 2rem;
 }
 
 .manager-avatar.editable-avatar {
   cursor: pointer;
+}
+
+.manager-avatar:focus-visible {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: 2px;
 }
 
 .avatar-edit-badge {
@@ -1593,10 +1727,10 @@ onBeforeUnmount(() => {
   bottom: 6px;
   min-height: 20px;
   padding: 0 8px;
-  border-radius: 999px;
-  background: rgba(15, 23, 42, 0.82);
-  color: #fff;
-  font-size: var(--ds-font-badge);
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
+  font-size: 0.68rem;
   font-weight: 900;
   display: inline-flex;
   align-items: center;
@@ -1607,7 +1741,7 @@ onBeforeUnmount(() => {
   overflow: hidden;
   width: 48px;
   height: 48px;
-  border-radius: 50%;
+  border-radius: var(--md-sys-shape-corner-full);
   font-size: 1rem;
 }
 
@@ -1628,8 +1762,8 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: center;
-  background: rgba(15, 23, 42, 0.34);
-  color: #fff;
+  background: color-mix(in srgb, var(--md-sys-color-scrim) 45%, transparent);
+  color: var(--md-sys-color-inverse-on-surface);
 }
 
 .avatar-tool-row {
@@ -1665,13 +1799,13 @@ onBeforeUnmount(() => {
 .manager-preview-title {
   font-size: 1.18rem;
   font-weight: 800;
-  color: var(--ds-text-primary);
+  color: var(--md-sys-color-on-surface);
 }
 
 .manager-preview-meta,
 .manager-preview-description {
-  color: var(--ds-text-secondary);
-  font-size: var(--ds-font-meta);
+  color: var(--md-sys-color-on-surface-variant);
+  font-size: 0.82rem;
 }
 
 .manager-preview-description {
@@ -1691,9 +1825,9 @@ onBeforeUnmount(() => {
 .row-check {
   width: 24px;
   height: 24px;
-  border-radius: 50%;
-  border: 2px solid #cbd5e1;
-  color: #fff;
+  border-radius: var(--md-sys-shape-corner-full);
+  border: 2px solid var(--md-sys-color-outline);
+  color: var(--md-sys-color-on-primary);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1701,25 +1835,26 @@ onBeforeUnmount(() => {
 }
 
 .row-check.active {
-  border-color: #f59e0b;
-  background: #f59e0b;
+  border-color: var(--md-sys-color-primary);
+  background: var(--md-sys-color-primary);
 }
 
 .channel-member-action {
-  min-height: var(--ds-native-row-min-height, 48px);
-  padding: 0.45rem 0.8rem;
-  border: 1px solid var(--ds-native-hairline, rgba(60, 60, 67, 0.18));
-  border-radius: 12px;
-  background: transparent;
-  color: #475569;
-  font-size: var(--ds-font-badge);
+  min-height: 48px;
+  min-inline-size: 48px;
+  padding: 0.45rem 0.9rem;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-medium);
+  background: var(--md-sys-color-surface-container-low);
+  color: var(--md-sys-color-on-surface);
+  font-size: 0.78rem;
   font-weight: 800;
   line-height: 1;
   cursor: pointer;
 }
 
 .channel-member-action:focus-visible {
-  outline: 3px solid rgba(245, 158, 11, 0.18);
+  outline: 2px solid var(--md-sys-color-primary);
   outline-offset: 2px;
 }
 
@@ -1729,7 +1864,19 @@ onBeforeUnmount(() => {
 }
 
 .channel-member-action--danger {
-  color: #b91c1c;
+  color: var(--md-sys-color-error);
+  border-color: var(--md-sys-color-error);
+}
+
+/* Messenger rows stay byte-frozen; the shell only guarantees the M3 touch and
+   focus contract for the interactive rows it embeds. */
+.manager-body :deep(.chat-user-row) {
+  min-block-size: 48px;
+}
+
+.manager-body :deep(.chat-user-row:focus-visible) {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: -2px;
 }
 
 .spin {
@@ -1746,12 +1893,24 @@ onBeforeUnmount(() => {
   .spin {
     animation: none;
   }
+
+  .channel-admin-shell *,
+  .channel-admin-shell *::before,
+  .channel-admin-shell *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
 }
 
 @media (max-width: 520px) {
   .row-actions {
     width: 100%;
     justify-content: flex-start;
+  }
+
+  .channel-member-action {
+    flex: 1 1 100%;
   }
 }
 </style>
