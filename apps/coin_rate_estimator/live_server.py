@@ -132,6 +132,12 @@ from core.market_intelligence.bubble_shadow_dashboard_reader import (  # noqa: E
     load_bubble_shadow_tab_pills,
     load_ta_sr_overlay_for_series,
 )
+from core.market_intelligence.pod_dashboard_reader import (  # noqa: E402
+    load_pod_scenarios_payload,
+)
+from core.market_intelligence.pod_dashboard_html import (  # noqa: E402
+    render_pod_scenarios_page,
+)
 from core.market_intelligence.herat_gold_chart_engine import (  # noqa: E402
     ABSHODEH_PAPER_TOMORROW as CHART_ABSHODEH_DEFAULT_SERIES,
     CHART_SERIES_SPECS as CHART_SERIES_SPECS,
@@ -5036,6 +5042,16 @@ def _derive_herat_ta_v2_path(bubble_shadow_path: str) -> str:
     return "/herat-ta-v2-10d"
 
 
+def _derive_pod_scenarios_path(bubble_shadow_path: str) -> str:
+    """Derive the prefix-preserving /pod-scenarios link from bubble_shadow_path."""
+
+    cleaned = (bubble_shadow_path or "").rstrip("/")
+    if cleaned.endswith("/bubble-shadow"):
+        prefix = cleaned[: -len("/bubble-shadow")]
+        return (prefix or "") + "/pod-scenarios"
+    return "/pod-scenarios"
+
+
 def render_bubble_shadow_panel(
     *,
     bubble_shadow_path: str = "/bubble-shadow",
@@ -5057,6 +5073,7 @@ def render_bubble_shadow_panel(
     resolved_herat_ta_v2_path = (
         herat_ta_v2_path or _derive_herat_ta_v2_path(bubble_shadow_path)
     )
+    resolved_pod_scenarios_path = _derive_pod_scenarios_path(bubble_shadow_path)
     return (
         f'<section id="bubble-shadow-studio" class="bs-shell"'
         f' data-bubble-shadow-path="{html.escape(bubble_shadow_path)}"'
@@ -5075,6 +5092,7 @@ def render_bubble_shadow_panel(
         f'      <a class="bs-btn bs-btn-v2-link" id="bs-v2-10d-link" href="{html.escape(resolved_v2_path)}" target="_blank" rel="noopener">مقایسه ۱۰روزه همه ۲۲ مدل (با RentTime V2) ↗</a>'
         f'      <a class="bs-btn bs-btn-v2-link" id="bs-v3-gpu-10d-link" href="{html.escape(resolved_v3_gpu_path)}" target="_blank" rel="noopener">مقایسه GPU در برابر CPU (۱۰روزه) ↗</a>'
         f'      <a class="bs-btn bs-btn-v2-link" id="bs-herat-ta-v2-10d-link" href="{html.escape(resolved_herat_ta_v2_path)}" target="_blank" rel="noopener">الگوهای هرات + تکنیکال V2 (۱۰روزه) ↗</a>'
+        f'      <a class="bs-btn bs-btn-v2-link" id="bs-pod-scenarios-link" href="{html.escape(resolved_pod_scenarios_path)}" target="_blank" rel="noopener">اتاق فرمان پادها و سناریوها ↗</a>'
         '    </div>'
         '  </div>'
         '  <section class="bs-comp-panel surface-panel" id="bs-complementary-panel" hidden>'
@@ -15644,6 +15662,8 @@ def handler_factory(
         "" if normalized == "/" else normalized
     ) + "/offer-rent-time-v3-gpu-10d"
     herat_ta_v2_path = ("" if normalized == "/" else normalized) + "/herat-ta-v2-10d"
+    pod_scenarios_path = ("" if normalized == "/" else normalized) + "/pod-scenarios"
+    pod_scenarios_data_path = pod_scenarios_path + "/data.json"
     parse_offer_path = manual_path + "/parse-text"
     session_store = SessionStore(RUNTIME_ROOT / "web_sessions.sqlite3")
     condition_review_service = ConditionReviewService(
@@ -15951,6 +15971,51 @@ def handler_factory(
                     "application/json; charset=utf-8",
                     len(body),
                     extra_headers=extra_headers,
+                )
+                self.wfile.write(body)
+                return
+            if path == pod_scenarios_data_path:
+                try:
+                    payload = load_pod_scenarios_payload()
+                    body = json.dumps(
+                        payload, ensure_ascii=False, separators=(",", ":")
+                    ).encode("utf-8")
+                    status = HTTPStatus.OK
+                except (OSError, sqlite3.Error, ValueError):
+                    body = json.dumps(
+                        {
+                            "available": False,
+                            "reason_fa": "دادهٔ اتاق فرمان پادها در دسترس نیست.",
+                        },
+                        ensure_ascii=False,
+                    ).encode("utf-8")
+                    status = HTTPStatus.SERVICE_UNAVAILABLE
+                self._headers(
+                    status,
+                    "application/json; charset=utf-8",
+                    len(body),
+                    extra_headers={"Cache-Control": "no-store"},
+                )
+                self.wfile.write(body)
+                return
+            if path == pod_scenarios_path:
+                try:
+                    payload = load_pod_scenarios_payload()
+                except (OSError, sqlite3.Error, ValueError):
+                    payload = {
+                        "available": False,
+                        "reason_fa": "دادهٔ اتاق فرمان پادها در دسترس نیست.",
+                    }
+                body = render_pod_scenarios_page(
+                    pod_scenarios_data_path,
+                    payload,
+                    home_url=bubble_shadow_path,
+                ).encode("utf-8")
+                self._headers(
+                    HTTPStatus.OK,
+                    "text/html; charset=utf-8",
+                    len(body),
+                    extra_headers={"Cache-Control": "no-store"},
                 )
                 self.wfile.write(body)
                 return
@@ -16308,6 +16373,7 @@ def handler_factory(
                 "/offer-rent-time-v2-10d",
                 "/offer-rent-time-v3-gpu-10d",
                 "/herat-ta-v2-10d",
+                "/pod-scenarios",
             ):
                 # Short tab links without the private dashboard prefix (already
                 # authenticated above) land on the real prefixed tab.

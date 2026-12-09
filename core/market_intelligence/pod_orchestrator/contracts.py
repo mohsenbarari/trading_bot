@@ -1,0 +1,430 @@
+"""Contracts, constants, and dataclasses for the modular pod bus (Phase 1).
+
+Everything here is pure data: no I/O, no model fitting, no database access.
+Phase 1 is an isolated CPU math core, therefore every object is serialisable
+to JSON atomically and replayable later.
+"""
+
+from __future__ import annotations
+
+from dataclasses import MISSING, dataclass, field, fields
+from datetime import datetime, timezone
+import json
+import math
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+SCHEMA_VERSION = "pod_bus_v1"
+
+DEFAULT_POD_OUTPUT_DIR = Path(
+    "/srv/trading-bot/market-data/research-models/pod-orchestrator"
+)
+DEFAULT_OHLCV_DB = Path(
+    "/srv/trading-bot/production-data/market-pipeline/snapshots/herat-abshodeh-ohlcv.sqlite3"
+)
+DEFAULT_BUBBLE_SHADOW_LEDGER = Path(
+    "/srv/trading-bot/market-data/research-models/bubble-pattern-lab-shadow/shadow_ledger.sqlite3"
+)
+DEFAULT_BUBBLE_OFFERS_PARQUET = Path(
+    "/srv/trading-bot/market-data/research-models/bubble-pattern-lab-shadow/tail_cache/offers.parquet"
+)
+DEFAULT_TA_SHADOW_SNAPSHOT = Path(
+    "/srv/trading-bot/market-data/research-models/ta-lab-shadow/ta_shadow_latest_snapshot.json"
+)
+DEFAULT_TA_SHADOW_LEDGER = Path(
+    "/srv/trading-bot/market-data/research-models/ta-lab-shadow/ta_shadow_ledger.sqlite3"
+)
+
+DEFAULT_HERAT_BUNDLE = DEFAULT_POD_OUTPUT_DIR / "herat_v2_live_bundle.pkl"
+DEFAULT_SIGNAL_BUS_DB = DEFAULT_POD_OUTPUT_DIR / "signal_bus.sqlite3"
+DEFAULT_SCENARIO_LEDGER_DB = DEFAULT_POD_OUTPUT_DIR / "scenario_ledger.sqlite3"
+
+POD_HORIZONS: tuple[str, ...] = ("30m", "60m", "240m")
+HORIZON_MINUTES: dict[str, int] = {"30m": 30, "60m": 60, "240m": 240}
+HORIZON_SECONDS: dict[str, int] = {"30m": 1_800, "60m": 3_600, "240m": 14_400}
+
+CORE_POD_NAMES: tuple[str, ...] = (
+    "bubble_pod",
+    "orderflow_rent_pod",
+    "herat_pod",
+    "structure_global_pod",
+    "price_anchor_pod",
+)
+RESERVED_POD_NAMES: tuple[str, ...] = ("xau_cloud_news_pod",)
+
+SIGNAL_STATUSES: tuple[str, ...] = ("OK", "STALE", "DEGRADED", "OFFLINE", "RESERVED")
+SCENARIO_IDS: tuple[str, ...] = (
+    "SCENARIO_A_MAIN",
+    "SCENARIO_B_ALTERNATIVE",
+    "SCENARIO_C_RISK",
+)
+
+CONFLICT_STATES: tuple[str, ...] = (
+    "ALIGNED_BULL",
+    "ALIGNED_BEAR",
+    "DIVERGENCE_BUBBLE_UP_DOLLAR_DOWN",
+    "DIVERGENCE_BUBBLE_DOWN_DOLLAR_UP",
+    "NEUTRAL_RANGE",
+)
+
+POD_METADATA_FA: dict[str, dict[str, str]] = {
+    "bubble_pod": {
+        "label_fa": "پاد حباب و پاریتی",
+        "role_fa": "اختلاف قیمت ابشوده با پاریتی و قرائت مدل‌های زندهٔ حباب",
+    },
+    "orderflow_rent_pod": {
+        "label_fa": "پاد جریان سفارش و رانت",
+        "role_fa": "فشار خرید/فروش آفرها، تراکم قیمت، آفر شرطی و رانت زمانی",
+    },
+    "herat_pod": {
+        "label_fa": "پاد دلار هرات (الگو + تکنیکال V2)",
+        "role_fa": "الگوهای صعود/نزول هرات، جریان تتر و هم‌سویی چندتایم‌فریمی",
+    },
+    "structure_global_pod": {
+        "label_fa": "پاد ساختار جهانی و اونس",
+        "role_fa": "رژیم اونس، حمایت/مقاومت، RSI، PDH/PDL و فاصله از VWAP سانس",
+    },
+    "price_anchor_pod": {
+        "label_fa": "پاد لنگر قیمت (Joint V2 Meta)",
+        "role_fa": "لنگر نقطه‌ای قیمت ابشوده و باند عدم‌قطعیت آن",
+    },
+    "xau_cloud_news_pod": {
+        "label_fa": "پاد رزرو اونس و اخبار (فاز ۴)",
+        "role_fa": "رزرو برای فاز ۴: اخبار لحظه‌ای جهانی و تحلیل کلاد اونس",
+    },
+}
+
+_POD_LABELS_FA: dict[str, str] = {
+    name: meta["label_fa"] for name, meta in POD_METADATA_FA.items()
+}
+_POD_ROLES_FA: dict[str, str] = {
+    name: meta["role_fa"] for name, meta in POD_METADATA_FA.items()
+}
+
+DIVERGENCE_DEADBAND_BPS = 1.8
+ALIGNED_SUM_BPS = 3.0
+LARGE_GAP_BPS = 14.0
+MAX_FUTURE_SKEW_SECONDS = 600
+
+
+def pod_label_fa(pod_name: str) -> str:
+    """Persian label for a pod, with a safe fallback for unknown pods."""
+
+    return _POD_LABELS_FA.get(str(pod_name), str(pod_name))
+
+
+def pod_role_fa(pod_name: str) -> str:
+    """Persian role description for a pod, with a safe fallback."""
+
+    return _POD_ROLES_FA.get(str(pod_name), "")
+
+
+def utc_now_iso() -> str:
+    """UTC timestamp in the project's ISO-8601 style."""
+
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def epoch_to_utc_iso(epoch: int | float | None) -> str:
+    """Convert a unix epoch to ISO-8601 UTC (empty string when invalid)."""
+
+    try:
+        value = float(epoch)
+    except (TypeError, ValueError):
+        return ""
+    if not math.isfinite(value) or value <= 0:
+        return ""
+    return datetime.fromtimestamp(value, tz=timezone.utc).replace(
+        microsecond=0
+    ).isoformat()
+
+
+def direction_from_bps(bps: float, deadband_bps: float = 1.5) -> str:
+    """Map a bps move onto ``UP`` / ``DOWN`` / ``FLAT`` with a dead-band."""
+
+    try:
+        value = float(bps)
+    except (TypeError, ValueError):
+        return "FLAT"
+    if not math.isfinite(value):
+        return "FLAT"
+    band = abs(float(deadband_bps))
+    if value > band:
+        return "UP"
+    if value < -band:
+        return "DOWN"
+    return "FLAT"
+
+
+def normalize_probabilities(probs: Sequence[float]) -> list[float]:
+    """Normalise probabilities so they always sum to exactly ``1.0``."""
+
+    values = [max(float(p), 0.0) for p in probs if p is not None]
+    if not values:
+        return []
+    total = float(sum(values))
+    if not math.isfinite(total) or total <= 0.0:
+        values = [1.0 / len(values)] * len(values)
+    else:
+        values = [value / total for value in values]
+    values = [round(value, 4) for value in values]
+    index = max(range(len(values)), key=lambda i: values[i])
+    residual = round(1.0 - (sum(values) - values[index]), 4)
+    values[index] = max(residual, 0.0)
+    return values
+
+
+def _coerce_value(default: Any, value: Any) -> Any:
+    """Best-effort type coercion for ``from_dict`` payloads."""
+
+    if value is None:
+        return None
+    if isinstance(default, bool):
+        return bool(value)
+    if isinstance(default, int):
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return int(default)
+    if isinstance(default, float):
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return float(default)
+    if isinstance(default, str):
+        return str(value)
+    if isinstance(default, dict):
+        if isinstance(value, str):
+            return dict(json.loads(value))
+        return dict(value)
+    if isinstance(default, list):
+        if isinstance(value, str):
+            return list(json.loads(value))
+        return list(value)
+    return value
+
+
+def _from_mapping(cls: type, payload: Any) -> Any:
+    """Build a dataclass from a mapping, tolerating missing/extra keys."""
+
+    if isinstance(payload, (bytes, bytearray)):
+        payload = payload.decode("utf-8")
+    if isinstance(payload, str):
+        payload = json.loads(payload)
+    data: Mapping[str, Any] = payload or {}
+    kwargs: dict[str, Any] = {}
+    for item in fields(cls):
+        if item.name not in data:
+            continue
+        if item.default is not MISSING:
+            default = item.default
+        elif item.default_factory is not MISSING:  # type: ignore[comparison-overlap]
+            default = item.default_factory()  # type: ignore[misc]
+        else:
+            default = None
+        kwargs[item.name] = _coerce_value(default, data[item.name])
+    return cls(**kwargs)
+
+
+@dataclass
+class PodSignal:
+    """One pod opinion for one horizon at one tick."""
+
+    tick_epoch: int
+    pod_name: str
+    horizon: str
+    schema_version: str = SCHEMA_VERSION
+    status: str = "OK"
+    direction: str = "FLAT"
+    strength: float = 0.0
+    confidence: float = 0.0
+    pred_bps: float = 0.0
+    pred_toman: float = 0.0
+    p10_bps: float = 0.0
+    p50_bps: float = 0.0
+    p90_bps: float = 0.0
+    regime: str = "UNKNOWN"
+    source_bar_epoch: int = 0
+    freshness_sec: int = 0
+    latency_ms: float = 0.0
+    evidence: dict[str, Any] = field(default_factory=dict)
+
+    def key(self) -> tuple[int, str, str]:
+        return (int(self.tick_epoch), str(self.pod_name), str(self.horizon))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": str(self.schema_version),
+            "tick_epoch": int(self.tick_epoch),
+            "pod_name": str(self.pod_name),
+            "horizon": str(self.horizon),
+            "status": str(self.status),
+            "direction": str(self.direction),
+            "strength": float(self.strength),
+            "confidence": float(self.confidence),
+            "pred_bps": float(self.pred_bps),
+            "pred_toman": float(self.pred_toman),
+            "p10_bps": float(self.p10_bps),
+            "p50_bps": float(self.p50_bps),
+            "p90_bps": float(self.p90_bps),
+            "regime": str(self.regime),
+            "source_bar_epoch": int(self.source_bar_epoch),
+            "freshness_sec": int(self.freshness_sec),
+            "latency_ms": float(self.latency_ms),
+            "evidence": dict(self.evidence),
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Any) -> "PodSignal":
+        return _from_mapping(cls, payload)
+
+
+@dataclass
+class PodHealth:
+    """Liveness/quality record for a single pod at one tick."""
+
+    pod_name: str
+    label_fa: str = ""
+    role_fa: str = ""
+    status: str = "OK"
+    optional: bool = False
+    last_tick_epoch: int = 0
+    last_ok_epoch: int | None = None
+    freshness_sec: int = 0
+    latency_ms: float = 0.0
+    error_msg: str = ""
+    version: str = SCHEMA_VERSION
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "pod_name": str(self.pod_name),
+            "label_fa": str(self.label_fa),
+            "role_fa": str(self.role_fa),
+            "status": str(self.status),
+            "optional": bool(self.optional),
+            "last_tick_epoch": int(self.last_tick_epoch),
+            "last_ok_epoch": (
+                None if self.last_ok_epoch is None else int(self.last_ok_epoch)
+            ),
+            "freshness_sec": int(self.freshness_sec),
+            "latency_ms": float(self.latency_ms),
+            "error_msg": str(self.error_msg),
+            "version": str(self.version),
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Any) -> "PodHealth":
+        return _from_mapping(cls, payload)
+
+
+@dataclass
+class ScenarioItem:
+    """One of the three issued scenarios for a horizon."""
+
+    scenario_id: str
+    title_fa: str = ""
+    probability: float = 0.0
+    direction: str = "RANGE"
+    target_price_toman: float = 0.0
+    expected_move_toman: float = 0.0
+    expected_move_bps: float = 0.0
+    p10_price_toman: float = 0.0
+    p90_price_toman: float = 0.0
+    expected_bubble_delta_bps: float = 0.0
+    trigger_fa: str = ""
+    invalidation_fa: str = ""
+    rationale_fa: str = ""
+    support_pods: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "scenario_id": str(self.scenario_id),
+            "title_fa": str(self.title_fa),
+            "probability": float(self.probability),
+            "direction": str(self.direction),
+            "target_price_toman": float(self.target_price_toman),
+            "expected_move_toman": float(self.expected_move_toman),
+            "expected_move_bps": float(self.expected_move_bps),
+            "p10_price_toman": float(self.p10_price_toman),
+            "p90_price_toman": float(self.p90_price_toman),
+            "expected_bubble_delta_bps": float(self.expected_bubble_delta_bps),
+            "trigger_fa": str(self.trigger_fa),
+            "invalidation_fa": str(self.invalidation_fa),
+            "rationale_fa": str(self.rationale_fa),
+            "support_pods": [str(p) for p in self.support_pods],
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Any) -> "ScenarioItem":
+        return _from_mapping(cls, payload)
+
+
+@dataclass
+class HorizonScenarioPack:
+    """Full Layer 1 scenario pack for one horizon."""
+
+    horizon: str
+    minutes: int = 60
+    tick_epoch: int = 0
+    target_epoch: int = 0
+    crosses_overnight: bool = False
+    origin_abshodeh_toman: float = 0.0
+    origin_parity_toman: float = 0.0
+    origin_herat_toman: float = 0.0
+    origin_xauusd: float = 0.0
+    start_bubble_bps: float = 0.0
+    anchor_price_toman: float = 0.0
+    bubble_only_price_toman: float = 0.0
+    dollar_implied_price_toman: float = 0.0
+    divergence_gap_toman: float = 0.0
+    conflict_state: str = "NEUTRAL_RANGE"
+    conflict_label_fa: str = ""
+    conflict_score: float = 0.0
+    consensus_direction: str = "RANGE"
+    scenarios: list[ScenarioItem] = field(default_factory=list)
+    trader_note_fa: str = ""
+
+    def scenario(self, scenario_id: str) -> ScenarioItem | None:
+        for item in self.scenarios:
+            if item.scenario_id == scenario_id:
+                return item
+        return None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "horizon": str(self.horizon),
+            "minutes": int(self.minutes),
+            "tick_epoch": int(self.tick_epoch),
+            "target_epoch": int(self.target_epoch),
+            "crosses_overnight": bool(self.crosses_overnight),
+            "origin_abshodeh_toman": float(self.origin_abshodeh_toman),
+            "origin_parity_toman": float(self.origin_parity_toman),
+            "origin_herat_toman": float(self.origin_herat_toman),
+            "origin_xauusd": float(self.origin_xauusd),
+            "start_bubble_bps": float(self.start_bubble_bps),
+            "anchor_price_toman": float(self.anchor_price_toman),
+            "bubble_only_price_toman": float(self.bubble_only_price_toman),
+            "dollar_implied_price_toman": float(self.dollar_implied_price_toman),
+            "divergence_gap_toman": float(self.divergence_gap_toman),
+            "conflict_state": str(self.conflict_state),
+            "conflict_label_fa": str(self.conflict_label_fa),
+            "conflict_score": float(self.conflict_score),
+            "consensus_direction": str(self.consensus_direction),
+            "scenarios": [item.to_dict() for item in self.scenarios],
+            "trader_note_fa": str(self.trader_note_fa),
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Any) -> "HorizonScenarioPack":
+        if isinstance(payload, (bytes, bytearray)):
+            payload = payload.decode("utf-8")
+        if isinstance(payload, str):
+            payload = json.loads(payload)
+        data = dict(payload or {})
+        scenarios = [
+            item if isinstance(item, ScenarioItem) else ScenarioItem.from_dict(item)
+            for item in (data.pop("scenarios", []) or [])
+        ]
+        pack = _from_mapping(cls, data)
+        pack.scenarios = scenarios
+        return pack

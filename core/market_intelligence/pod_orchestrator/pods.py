@@ -1,0 +1,1950 @@
+"""Fail-open specialist pods for the modular pod architecture (Phase 1).
+
+Every pod is a pure function of causal inputs: it reads read-only external
+stores, computes its own opinion, and returns ``(signals, health)``.  A pod
+NEVER raises: any missing/corrupt database, parquet, snapshot, or bundle
+degrades that pod into ``OFFLINE``/``DEGRADED`` while the rest of the bus
+keeps publishing.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+import json
+import math
+from pathlib import Path
+import pickle
+import sqlite3
+import time
+from typing import Any, Mapping, Sequence
+
+import numpy as np
+
+from core.market_intelligence.bubble_lab_calendar import TEHRAN_TZ
+from core.market_intelligence.bubble_ta_finetune_v2 import fit_lightgbm_l1
+from core.market_intelligence.herat_pattern_ta_v2 import (
+    HERAT_SERIES,
+    HERAT_TIMEFRAME_SECONDS,
+    PATTERN_CATALOG,
+    build_herat_targets,
+    compute_herat_domain_features,
+    compute_pattern_flags,
+    compute_upgraded_ta_v2_features,
+    shift_bars_to_close_epoch,
+)
+from core.market_intelligence.offer_rent_time_v2 import _fit_shrinkage
+from core.market_intelligence.pod_orchestrator.bus import (
+    open_readonly_sqlite,
+    write_json_atomic,
+)
+from core.market_intelligence.pod_orchestrator.contracts import (
+    DEFAULT_BUBBLE_OFFERS_PARQUET,
+    DEFAULT_BUBBLE_SHADOW_LEDGER,
+    DEFAULT_HERAT_BUNDLE,
+    DEFAULT_OHLCV_DB,
+    DEFAULT_TA_SHADOW_LEDGER,
+    DEFAULT_TA_SHADOW_SNAPSHOT,
+    HORIZON_MINUTES,
+    HORIZON_SECONDS,
+    POD_HORIZONS,
+    PodHealth,
+    PodSignal,
+    direction_from_bps,
+    pod_label_fa,
+    pod_role_fa,
+    utc_now_iso,
+)
+from core.market_intelligence.ta_lab_data import AssetBars, load_asset_bars
+
+BPS = 10_000.0
+STALE_AFTER_SECONDS = 1_800
+HERAT_TAIL_DAYS = 45
+MTF_TIMEFRAMES: tuple[str, ...] = ("15m", "1h", "4h")
+HERAT_PATTERNS = PATTERN_CATALOG
+BUBBLE_ARMS: tuple[str, ...] = (
+    "regime_ensemble_v2",
+    "lgbm_spreads_plus_patterns",
+    "lgbm_quote_spreads",
+    "granite_ttm_finetuned",
+    "past_state",
+)
+PRIMARY_BUBBLE_ARM = "regime_ensemble_v2"
+OFFERFLOW_MODEL = "offer_seq_hybrid"
+OFFER_PARQUET_COLUMNS: tuple[str, ...] = (
+    "occurred_epoch",
+    "trade_form",
+    "settlement",
+    "side",
+    "raw_price_toman",
+    "quantity",
+    "is_ml_spot_eligible",
+    "is_conditional",
+    "quality_state",
+)
+
+
+# ---------------------------------------------------------------------------
+# Shared helpers
+# ---------------------------------------------------------------------------
+
+
+def _elapsed_ms(started: float) -> float:
+    return round((time.perf_counter() - started) * 1000.0, 3)
+
+
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return default
+    return out if math.isfinite(out) else default
+
+
+def _clip(value: float, low: float, high: float) -> float:
+    return float(min(max(value, low), high))
+
+
+def _health(
+    pod_name: str,
+    tick_epoch: int,
+    status: str,
+    *,
+    freshness_sec: int = 0,
+    latency_ms: float = 0.0,
+    error_msg: str = "",
+    optional: bool = False,
+) -> PodHealth:
+    last_ok = int(tick_epoch) if status == "OK" else None
+    return PodHealth(
+        pod_name=str(pod_name),
+        label_fa=pod_label_fa(pod_name),
+        role_fa=pod_role_fa(pod_name),
+        status=str(status),
+        optional=bool(optional),
+        last_tick_epoch=int(tick_epoch),
+        last_ok_epoch=last_ok,
+        freshness_sec=int(max(freshness_sec, 0)),
+        latency_ms=float(latency_ms),
+        error_msg=str(error_msg)[:240],
+    )
+
+
+def _signal(
+    tick_epoch: int,
+    pod_name: str,
+    horizon: str,
+    *,
+    status: str,
+    pred_bps: float,
+    pred_toman: float,
+    p10_bps: float,
+    p90_bps: float,
+    regime: str,
+    source_bar_epoch: int,
+    freshness_sec: int,
+    latency_ms: float,
+    evidence: Mapping[str, Any],
+    strength: float | None = None,
+    confidence: float | None = None,
+) -> PodSignal:
+    bps = _safe_float(pred_bps)
+    low = min(_safe_float(p10_bps), bps)
+    high = max(_safe_float(p90_bps), bps)
+    if strength is None:
+        strength = _clip(abs(bps) / 25.0, 0.0, 1.0)
+    if confidence is None:
+        confidence = _clip(0.25 + abs(bps) / 80.0, 0.0, 1.0)
+    return PodSignal(
+        tick_epoch=int(tick_epoch),
+        pod_name=str(pod_name),
+        horizon=str(horizon),
+        status=str(status),
+        direction=direction_from_bps(bps),
+        strength=float(strength),
+        confidence=float(confidence),
+        pred_bps=bps,
+        pred_toman=_safe_float(pred_toman),
+        p10_bps=low,
+        p50_bps=bps,
+        p90_bps=high,
+        regime=str(regime),
+        source_bar_epoch=int(source_bar_epoch),
+        freshness_sec=int(max(freshness_sec, 0)),
+        latency_ms=float(latency_ms),
+        evidence=dict(evidence),
+    )
+
+
+def _flat_pack(
+    tick_epoch: int,
+    pod_name: str,
+    horizons: Sequence[str],
+    *,
+    status: str,
+    error_msg: str = "",
+    latency_ms: float = 0.0,
+    optional: bool = False,
+) -> tuple[list[PodSignal], PodHealth]:
+    """Uniform ``(signals, health)`` payload for any degraded/offline pod."""
+
+    signals = [
+        _signal(
+            tick_epoch,
+            pod_name,
+            horizon,
+            status=status,
+            pred_bps=0.0,
+            pred_toman=0.0,
+            p10_bps=0.0,
+            p90_bps=0.0,
+            regime="UNKNOWN",
+            source_bar_epoch=0,
+            freshness_sec=0,
+            latency_ms=latency_ms,
+            evidence={"note_fa": "داده کافی برای این پاد در دسترس نیست"},
+            strength=0.0,
+            confidence=0.0,
+        )
+        for horizon in horizons
+    ]
+    return signals, _health(
+        pod_name,
+        tick_epoch,
+        status,
+        latency_ms=latency_ms,
+        error_msg=error_msg,
+        optional=optional,
+    )
+
+
+def load_json_snapshot(path: Path | str | None) -> dict[str, Any]:
+    """Read a JSON snapshot defensively (empty dict on any failure)."""
+
+    if path is None:
+        return {}
+    try:
+        with open(Path(path), "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _session_label_fa(hour: float) -> str:
+    if 9.0 <= hour < 11.0:
+        return "آغاز بازار"
+    if 11.0 <= hour < 14.0:
+        return "میان‌روز"
+    if 14.0 <= hour < 18.0:
+        return "عصر"
+    return "پشت‌خطی"
+
+
+def _tehran_parts(epoch: int) -> tuple[datetime, float, str]:
+    moment = datetime.fromtimestamp(int(epoch), tz=TEHRAN_TZ)
+    hour = moment.hour + moment.minute / 60.0
+    return moment, hour, _session_label_fa(hour)
+
+
+def _crosses_overnight(tick_epoch: int, target_epoch: int) -> bool:
+    start = datetime.fromtimestamp(int(tick_epoch), tz=TEHRAN_TZ).date()
+    end = datetime.fromtimestamp(int(target_epoch), tz=TEHRAN_TZ).date()
+    return bool(start != end)
+
+
+def _truncate_bars(
+    bars: AssetBars,
+    max_close_epoch: int,
+    min_close_epoch: int | None = None,
+) -> AssetBars:
+    """Strict causal truncation on already-close-shifted bar epochs."""
+
+    epochs = np.asarray(bars.bar_epoch, dtype=np.int64)
+    if epochs.size == 0:
+        return bars
+    keep = epochs <= int(max_close_epoch)
+    if min_close_epoch is not None:
+        keep &= epochs >= int(min_close_epoch)
+    if bool(keep.all()):
+        return bars
+    return AssetBars(
+        asset=bars.asset,
+        timeframe=bars.timeframe,
+        bar_epoch=epochs[keep],
+        open=np.asarray(bars.open)[keep],
+        high=np.asarray(bars.high)[keep],
+        low=np.asarray(bars.low)[keep],
+        close=np.asarray(bars.close)[keep],
+        tick_count=np.asarray(bars.tick_count)[keep],
+        trade_count=np.asarray(bars.trade_count)[keep],
+        buy_count=np.asarray(bars.buy_count)[keep],
+        sell_count=np.asarray(bars.sell_count)[keep],
+    )
+
+
+
+# ---------------------------------------------------------------------------
+# Pod 1: bubble / parity
+# ---------------------------------------------------------------------------
+
+
+def _read_bubble_rows(
+    shadow_ledger_path: Path | str, tick_epoch: int
+) -> tuple[int, dict[str, dict[str, dict[str, Any]]]]:
+    """Latest bubble shadow rows at or before the tick, grouped by horizon."""
+
+    connection = open_readonly_sqlite(
+        shadow_ledger_path, probe_sql="SELECT 1 FROM shadow_predictions LIMIT 1"
+    )
+    try:
+        row = connection.execute(
+            "SELECT MAX(bar_end_epoch) AS bar_end FROM shadow_predictions "
+            "WHERE bar_end_epoch <= ?",
+            (int(tick_epoch),),
+        ).fetchone()
+        latest = None if row is None else row["bar_end"]
+        if latest is None:
+            return 0, {}
+        rows = connection.execute(
+            "SELECT * FROM shadow_predictions WHERE bar_end_epoch = ?",
+            (int(latest),),
+        ).fetchall()
+    finally:
+        connection.close()
+
+    grouped: dict[str, dict[str, dict[str, Any]]] = {}
+    for item in rows:
+        record = dict(item)
+        horizon = str(record.get("horizon"))
+        if horizon not in POD_HORIZONS:
+            continue
+        grouped.setdefault(horizon, {})[str(record.get("model"))] = record
+    return int(latest), grouped
+
+
+def run_bubble_pod(
+    tick_epoch: int,
+    *,
+    shadow_ledger_path: Path | str = DEFAULT_BUBBLE_SHADOW_LEDGER,
+) -> tuple[list[PodSignal], PodHealth]:
+    """Bubble/parity pod: reads the live bubble shadow arms read-only."""
+
+    started = time.perf_counter()
+    tick = int(tick_epoch)
+    try:
+        latest, grouped = _read_bubble_rows(shadow_ledger_path, tick)
+    except (FileNotFoundError, sqlite3.Error) as exc:
+        return _flat_pack(
+            tick,
+            "bubble_pod",
+            POD_HORIZONS,
+            status="OFFLINE",
+            error_msg=f"{type(exc).__name__}: {exc}",
+            latency_ms=_elapsed_ms(started),
+        )
+    if latest <= 0 or not grouped:
+        return _flat_pack(
+            tick,
+            "bubble_pod",
+            POD_HORIZONS,
+            status="OFFLINE",
+            error_msg="no bubble shadow rows at or before tick",
+            latency_ms=_elapsed_ms(started),
+        )
+
+    freshness = max(tick - latest, 0)
+    missing_horizons: list[str] = []
+    signals: list[PodSignal] = []
+    latency = _elapsed_ms(started)
+
+    for horizon in POD_HORIZONS:
+        arms = grouped.get(horizon, {})
+        if not arms:
+            missing_horizons.append(horizon)
+            signals.append(
+                _signal(
+                    tick,
+                    "bubble_pod",
+                    horizon,
+                    status="DEGRADED",
+                    pred_bps=0.0,
+                    pred_toman=0.0,
+                    p10_bps=0.0,
+                    p90_bps=0.0,
+                    regime="UNKNOWN",
+                    source_bar_epoch=latest,
+                    freshness_sec=freshness,
+                    latency_ms=latency,
+                    evidence={"note_fa": "افق حباب در دفتر سایه موجود نیست"},
+                    strength=0.0,
+                    confidence=0.0,
+                )
+            )
+            continue
+
+        arm_preds = {
+            model: _safe_float(
+                arms[model].get("pred_change_bps")
+                if arms[model].get("pred_change_bps") is not None
+                else _safe_float(arms[model].get("pred_final_bps"))
+                - _safe_float(arms[model].get("start_bubble_bps"))
+            )
+            for model in BUBBLE_ARMS
+            if model in arms
+        }
+        primary = arms.get(PRIMARY_BUBBLE_ARM)
+        others = [v for k, v in arm_preds.items() if k != PRIMARY_BUBBLE_ARM]
+        if primary is not None:
+            delta_bps = 0.6 * arm_preds[PRIMARY_BUBBLE_ARM] + 0.4 * (
+                float(np.mean(others)) if others else arm_preds[PRIMARY_BUBBLE_ARM]
+            )
+        else:
+            missing_horizons.append(horizon)
+            delta_bps = float(np.mean(list(arm_preds.values()))) if arm_preds else 0.0
+
+        reference = primary or next(iter(arms.values()))
+        parity = _safe_float(reference.get("parity_price_toman"))
+        start_bubble = _safe_float(reference.get("start_bubble_bps"))
+        final_bps = start_bubble + delta_bps
+        sigma = max(_safe_float(reference.get("sigma_bps"), 18.0), 8.0)
+        p10 = delta_bps - 1.2816 * sigma
+        p90 = delta_bps + 1.2816 * sigma
+        bubble_delta_toman = parity * (
+            math.expm1(final_bps / BPS) - math.expm1(start_bubble / BPS)
+        )
+        abshodeh_price = parity * math.exp(final_bps / BPS)
+
+        direction = direction_from_bps(delta_bps)
+        agreeing = [
+            value
+            for value in arm_preds.values()
+            if direction == "FLAT" or direction_from_bps(value) == direction
+        ]
+        agreement = float(len(agreeing)) / len(arm_preds) if arm_preds else 0.0
+        prob_positive = _safe_float(reference.get("prob_more_positive"))
+        prob_negative = _safe_float(reference.get("prob_more_negative"))
+        prob_parity = _safe_float(reference.get("prob_toward_parity"))
+        confidence = _clip(
+            0.45 * agreement + 0.55 * max(prob_positive, prob_negative), 0.0, 1.0
+        )
+
+        status = "STALE" if freshness > STALE_AFTER_SECONDS else "OK"
+        if primary is None:
+            status = "DEGRADED"
+        signals.append(
+            _signal(
+                tick,
+                "bubble_pod",
+                horizon,
+                status=status,
+                pred_bps=delta_bps,
+                pred_toman=bubble_delta_toman,
+                p10_bps=p10,
+                p90_bps=p90,
+                regime=str(reference.get("predicted_state") or "STABLE"),
+                source_bar_epoch=latest,
+                freshness_sec=freshness,
+                latency_ms=latency,
+                evidence={
+                    "arm_preds_bps": {k: round(v, 3) for k, v in arm_preds.items()},
+                    "agreement_ratio": round(agreement, 4),
+                    "start_bubble_bps": round(start_bubble, 3),
+                    "pred_change_bps": round(delta_bps, 3),
+                    "pred_final_bps": round(final_bps, 3),
+                    "predicted_state": str(reference.get("predicted_state") or "STABLE"),
+                    "prob_more_positive": round(prob_positive, 6),
+                    "prob_more_negative": round(prob_negative, 6),
+                    "prob_toward_parity": round(prob_parity, 6),
+                    "crosses_overnight": bool(reference.get("crosses_overnight")),
+                    "abshodeh_price_toman": round(abshodeh_price, 2),
+                    "parity_price_toman": round(parity, 2),
+                    "bubble_delta_toman": round(bubble_delta_toman, 2),
+                    "sigma_bps": round(sigma, 3),
+                    "start_zone": str(reference.get("start_zone") or ""),
+                    "target_epoch": int(_safe_float(reference.get("target_epoch"))),
+                    "bundle_id": str(reference.get("bundle_id") or ""),
+                    "models_available": sorted(arms),
+                },
+                strength=_clip(abs(delta_bps) / 20.0, 0.0, 1.0),
+                confidence=confidence,
+            )
+        )
+
+    status = "OK"
+    if freshness > STALE_AFTER_SECONDS:
+        status = "STALE"
+    if missing_horizons:
+        status = "DEGRADED"
+    return signals, _health(
+        "bubble_pod",
+        tick,
+        status,
+        freshness_sec=freshness,
+        latency_ms=latency,
+        error_msg=(
+            f"missing horizons: {', '.join(missing_horizons)}"
+            if missing_horizons
+            else ""
+        ),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Pod 2: orderflow / coded rent
+# ---------------------------------------------------------------------------
+
+
+def _load_offer_tail(
+    offers_parquet_path: Path | str, tick_epoch: int, window_seconds: int = 14_400
+) -> dict[str, Any]:
+    """Causal offer tail (last 4h) with strict quality filtering."""
+
+    import pandas as pd
+
+    frame = pd.read_parquet(
+        Path(offers_parquet_path), columns=list(OFFER_PARQUET_COLUMNS)
+    )
+    if frame.empty:
+        return {"error": "offers.parquet is empty"}
+    occurred = frame["occurred_epoch"].astype("float64")
+    keep = (occurred <= float(tick_epoch)) & (
+        occurred > float(tick_epoch) - float(window_seconds)
+    )
+    frame = frame.loc[keep]
+    frame = frame[frame["quality_state"].astype(str) != "REJECTED"]
+    if frame.empty:
+        return {"error": "no offers inside the recent window"}
+
+    occurred = frame["occurred_epoch"].astype("float64")
+    quantity = frame["quantity"].astype("float64").fillna(0.0).clip(lower=0.0)
+    price = frame["raw_price_toman"].astype("float64").fillna(0.0)
+    side = frame["side"].astype(str).str.upper()
+    buy_mask = side == "BUY"
+    sell_mask = side == "SELL"
+
+    def _window(seconds: int) -> "pd.Series":
+        return occurred > float(tick_epoch) - float(seconds)
+
+    last_30 = _window(1_800)
+    last_60 = _window(3_600)
+    last_5 = _window(300)
+    buy_60 = float(quantity[buy_mask & last_60].sum())
+    sell_60 = float(quantity[sell_mask & last_60].sum())
+    total_60 = buy_60 + sell_60
+    imbalance_60 = (buy_60 - sell_60) / total_60 if total_60 > 0.0 else 0.0
+    burst_window = max((float(tick_epoch) - float(occurred.min())) / 300.0, 1.0)
+    baseline = float(len(frame)) / burst_window
+    _, _hour, session_fa = _tehran_parts(tick_epoch)
+    return {
+        "session_fa": session_fa,
+        "offers_total": int(len(frame)),
+        "offer_count_30m": int(last_30.sum()),
+        "offer_count_60m": int(last_60.sum()),
+        "offer_count_5m": int(last_5.sum()),
+        "buy_qty_60m": round(buy_60, 3),
+        "sell_qty_60m": round(sell_60, 3),
+        "buy_sell_ratio_60m": round(buy_60 / sell_60, 4) if sell_60 > 0 else 1.0,
+        "imbalance_60m": round(imbalance_60, 4),
+        "conditional_share_60m": round(
+            float(frame.loc[last_60, "is_conditional"].astype(bool).mean())
+            if int(last_60.sum())
+            else 0.0,
+            4,
+        ),
+        "ml_eligible_share_60m": round(
+            float(frame.loc[last_60, "is_ml_spot_eligible"].astype(bool).mean())
+            if int(last_60.sum())
+            else 0.0,
+            4,
+        ),
+        "round_100k_share": round(float((price % 100_000 == 0).mean()), 4),
+        "non_zero_1k_share": round(float((price % 1_000 != 0).mean()), 4),
+        "burst_intensity": round(float(last_5.sum()) / baseline, 4) if baseline > 0 else 0.0,
+        "last_offer_price_toman": round(float(price[occurred.idxmax()]), 2),
+        "last_offer_epoch": int(occurred.max()),
+    }
+
+
+def run_orderflow_rent_pod(
+    tick_epoch: int,
+    *,
+    shadow_ledger_path: Path | str = DEFAULT_BUBBLE_SHADOW_LEDGER,
+    offers_parquet_path: Path | str = DEFAULT_BUBBLE_OFFERS_PARQUET,
+) -> tuple[list[PodSignal], PodHealth]:
+    """Orderflow/coded-rent pod: offer-sequence shadow + live offer tail."""
+
+    started = time.perf_counter()
+    tick = int(tick_epoch)
+    _, _, session_fa = _tehran_parts(tick)
+
+    shadow_rows: dict[str, dict[str, Any]] = {}
+    shadow_latest = 0
+    shadow_error = ""
+    try:
+        latest, grouped = _read_bubble_rows(shadow_ledger_path, tick)
+        shadow_latest = int(latest)
+        for horizon, arms in grouped.items():
+            if OFFERFLOW_MODEL in arms:
+                shadow_rows[horizon] = arms[OFFERFLOW_MODEL]
+    except (FileNotFoundError, sqlite3.Error) as exc:
+        shadow_error = f"{type(exc).__name__}: {exc}"
+
+    offers: dict[str, Any] = {}
+    offers_error = ""
+    try:
+        offers = _load_offer_tail(offers_parquet_path, tick)
+        offers_error = str(offers.get("error") or "")
+    except Exception as exc:  # parquet engines raise many error types
+        offers_error = f"{type(exc).__name__}: {exc}"
+
+    latency = _elapsed_ms(started)
+    if not shadow_rows and not offers:
+        return _flat_pack(
+            tick,
+            "orderflow_rent_pod",
+            POD_HORIZONS,
+            status="OFFLINE",
+            error_msg=f"shadow[{shadow_error}] offers[{offers_error}]",
+            latency_ms=latency,
+        )
+
+    imbalance = _safe_float(offers.get("imbalance_60m"))
+    live_tilt_bps = _clip(imbalance * 30.0, -20.0, 20.0)
+    freshness = max(tick - shadow_latest, 0) if shadow_latest else 0
+
+    signals: list[PodSignal] = []
+    for horizon in POD_HORIZONS:
+        row = shadow_rows.get(horizon)
+        if row is not None:
+            shadow_bps = (
+                _safe_float(row.get("pred_change_bps"))
+                if row.get("pred_change_bps") is not None
+                else _safe_float(row.get("pred_final_bps"))
+                - _safe_float(row.get("start_bubble_bps"))
+            )
+        else:
+            shadow_bps = 0.0
+        abshodeh_price = _safe_float(row.get("abshodeh_price_toman")) if row else 0.0
+        parity = _safe_float(row.get("parity_price_toman")) if row else 0.0
+        sigma = max(_safe_float(row.get("sigma_bps"), 18.0) if row else 18.0, 8.0)
+        if row is not None and offers:
+            final_bps = 0.75 * shadow_bps + 0.25 * live_tilt_bps
+            status = "STALE" if freshness > STALE_AFTER_SECONDS else "OK"
+        elif row is not None:
+            final_bps = shadow_bps
+            status = "DEGRADED"
+        else:
+            final_bps = 0.6 * live_tilt_bps
+            status = "DEGRADED"
+        pred_toman = (
+            abshodeh_price * math.expm1(final_bps / BPS) if abshodeh_price > 0 else 0.0
+        )
+        signals.append(
+            _signal(
+                tick,
+                "orderflow_rent_pod",
+                horizon,
+                status=status,
+                pred_bps=final_bps,
+                pred_toman=pred_toman,
+                p10_bps=final_bps - 1.2816 * sigma,
+                p90_bps=final_bps + 1.2816 * sigma,
+                regime=str(offers.get("session_fa") or session_fa),
+                source_bar_epoch=shadow_latest or int(offers.get("last_offer_epoch", 0)),
+                freshness_sec=freshness,
+                latency_ms=latency,
+                evidence={
+                    "offer_seq_bps": round(shadow_bps, 3),
+                    "live_tilt_bps": round(live_tilt_bps, 3),
+                    "fusion_weights": {"offer_seq": 0.75, "live_orderflow": 0.25},
+                    "buy_sell_ratio_60m": offers.get("buy_sell_ratio_60m", 1.0),
+                    "imbalance_60m": imbalance,
+                    "conditional_share_60m": offers.get("conditional_share_60m", 0.0),
+                    "ml_eligible_share_60m": offers.get("ml_eligible_share_60m", 0.0),
+                    "round_100k_share": offers.get("round_100k_share", 0.0),
+                    "non_zero_1k_share": offers.get("non_zero_1k_share", 0.0),
+                    "burst_intensity": offers.get("burst_intensity", 0.0),
+                    "offer_count_30m": offers.get("offer_count_30m", 0),
+                    "offer_count_60m": offers.get("offer_count_60m", 0),
+                    "offers_total_4h": offers.get("offers_total", 0),
+                    "session_fa": str(offers.get("session_fa") or session_fa),
+                    "last_offer_price_toman": offers.get("last_offer_price_toman", 0.0),
+                    "abshodeh_price_toman": round(abshodeh_price, 2),
+                    "parity_price_toman": round(parity, 2),
+                    "crosses_overnight": bool(row.get("crosses_overnight")) if row else False,
+                    "target_epoch": int(_safe_float(row.get("target_epoch"))) if row else 0,
+                },
+                strength=_clip(abs(final_bps) / 20.0, 0.0, 1.0),
+            )
+        )
+
+    status = "OK"
+    if not offers or not shadow_rows:
+        status = "DEGRADED"
+    elif freshness > STALE_AFTER_SECONDS:
+        status = "STALE"
+    return signals, _health(
+        "orderflow_rent_pod",
+        tick,
+        status,
+        freshness_sec=freshness,
+        latency_ms=latency,
+        error_msg="; ".join(part for part in (shadow_error, offers_error) if part),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Pod 3: Herat dollar (patterns + TA V2) - shared plumbing
+# ---------------------------------------------------------------------------
+
+HERAT_PATTERN_TITLES_FA: dict[str, str] = {
+    spec.code: spec.title_fa for spec in HERAT_PATTERNS
+}
+HERAT_PATTERN_SIDES: dict[str, str] = {
+    spec.code: spec.expected_side for spec in HERAT_PATTERNS
+}
+
+
+def _load_herat_frames(
+    ohlcv_db_path: Path | str,
+    tick_epoch: int,
+    *,
+    tail_days: int = HERAT_TAIL_DAYS,
+    full_history: bool = False,
+) -> tuple[dict[str, AssetBars], dict[str, AssetBars]]:
+    """Load close-shifted 5m + MTF Herat frames, strictly truncated."""
+
+    tick = int(tick_epoch)
+    floor = None if full_history else tick - int(tail_days) * 86_400
+    bars_5m: dict[str, AssetBars] = {}
+    for series in HERAT_SERIES:
+        bars = shift_bars_to_close_epoch(
+            load_asset_bars(ohlcv_db_path, "5m", series), 300
+        )
+        bars_5m[series] = _truncate_bars(bars, tick, floor)
+    mtf_herat: dict[str, AssetBars] = {}
+    for timeframe in MTF_TIMEFRAMES:
+        bars = shift_bars_to_close_epoch(
+            load_asset_bars(ohlcv_db_path, timeframe, "HERAT_PAPER_TOMORROW"),
+            HERAT_TIMEFRAME_SECONDS[timeframe],
+        )
+        mtf_floor = None if floor is None else floor - 7 * 86_400
+        mtf_herat[timeframe] = _truncate_bars(bars, tick, mtf_floor)
+    return bars_5m, mtf_herat
+
+
+def _pattern_columns(
+    flags: Mapping[str, np.ndarray],
+    horizons: Sequence[str],
+    scales: Mapping[str, float],
+) -> tuple[list[str], np.ndarray]:
+    """Pattern summary block shared by training and live inference."""
+
+    size = len(next(iter(flags.values()))) if flags else 0
+    bull = np.zeros(size, dtype=np.float64)
+    bear = np.zeros(size, dtype=np.float64)
+    for spec in HERAT_PATTERNS:
+        mask = flags.get(spec.code)
+        if mask is None:
+            continue
+        mask_f = np.asarray(mask, dtype=np.float64)
+        if spec.expected_side == "UP":
+            bull += mask_f
+        elif spec.expected_side == "DOWN":
+            bear += mask_f
+    net = bull - bear
+    names: list[str] = ["pat_bull_count", "pat_bear_count", "pat_net_count"]
+    columns: list[np.ndarray] = [bull, bear, net]
+    for horizon in horizons:
+        names.append(f"pat_score_{horizon}")
+        columns.append(net * float(scales.get(horizon, 0.0)))
+    for spec in HERAT_PATTERNS:
+        if spec.code in flags:
+            names.append(f"pat_flag_{spec.code}")
+            columns.append(np.asarray(flags[spec.code], dtype=np.float64))
+    matrix = (
+        np.column_stack(columns) if columns and size else np.zeros((size, 0))
+    )
+    return names, matrix
+
+
+def _fit_pattern_scales(
+    net_count: np.ndarray,
+    targets: Mapping[str, Any],
+    fit_rows: np.ndarray,
+    horizons: Sequence[str],
+) -> dict[str, float]:
+    """Causal one-parameter pattern scale per horizon (fit rows only)."""
+
+    scales: dict[str, float] = {}
+    rows = np.asarray(fit_rows, dtype=np.int64)
+    for horizon in horizons:
+        target = targets.get(horizon)
+        if target is None:
+            scales[horizon] = 0.0
+            continue
+        y = np.asarray(target.target_bps, dtype=np.float64)
+        usable = rows[np.isfinite(y[rows])] if rows.size else np.zeros(0, dtype=np.int64)
+        if usable.size < 40:
+            scales[horizon] = 0.0
+            continue
+        x = np.asarray(net_count[usable], dtype=np.float64)
+        denom = float(np.sum(x * x))
+        beta = float(np.sum(x * y[usable]) / denom) if denom > 0.0 else 0.0
+        scales[horizon] = float(np.clip(beta, -2.5, 2.5))
+    return scales
+
+
+def train_herat_v2_live_bundle(
+    ohlcv_db_path: Path | str = DEFAULT_OHLCV_DB,
+    bundle_path: Path | str | None = None,
+    *,
+    n_jobs: int = 4,
+) -> dict[str, Any]:
+    """Train the live Herat V2 bundle (patterns + TA V2 -> LightGBM L1)."""
+
+    target_path = Path(bundle_path) if bundle_path else DEFAULT_HERAT_BUNDLE
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    started = time.perf_counter()
+
+    bars_5m, mtf_herat = _load_herat_frames(
+        ohlcv_db_path, int(time.time()), full_history=True
+    )
+    tom = bars_5m["HERAT_PAPER_TOMORROW"]
+    if tom.n_bars < 500:
+        raise RuntimeError(
+            f"not enough HERAT_PAPER_TOMORROW bars for training: {tom.n_bars}"
+        )
+    epochs = np.asarray(tom.bar_epoch, dtype=np.int64)
+    latest_epoch = int(epochs[-1])
+    targets = build_herat_targets(tom, POD_HORIZONS)
+
+    maturity = np.full(epochs.size, -1, dtype=np.int64)
+    for horizon in POD_HORIZONS:
+        maturity = np.maximum(
+            maturity, np.asarray(targets[horizon].maturity_epoch, dtype=np.int64)
+        )
+    usable = np.flatnonzero((maturity > 0) & (maturity <= latest_epoch))
+    if usable.size < 300:
+        raise RuntimeError(f"not enough matured rows for training: {usable.size}")
+
+    split_pos = int(0.82 * usable.size)
+    split_pos = min(max(split_pos, 50), usable.size - 20)
+    val_start_epoch = int(epochs[usable[split_pos]])
+    embargo = val_start_epoch - 86_400
+    fit_rows = usable[maturity[usable] <= embargo]
+    if fit_rows.size < 200:
+        fit_rows = usable[:split_pos]
+    val_rows = usable[split_pos:]
+
+    dom_names, dom_X, _dom_meta = compute_herat_domain_features(
+        bars_5m, targets=targets
+    )
+    ta_names, ta_X = compute_upgraded_ta_v2_features(
+        tom, mtf_herat, fit_rows=fit_rows
+    )
+    base_names = dom_names + ta_names
+    base_X = (
+        np.hstack([dom_X, ta_X])
+        if tom.n_bars > 0
+        else np.zeros((0, 0), dtype=np.float64)
+    )
+    flags = compute_pattern_flags(base_names, base_X, fit_rows)
+
+    size = base_X.shape[0]
+    bull = np.zeros(size, dtype=np.float64)
+    bear = np.zeros(size, dtype=np.float64)
+    for spec in HERAT_PATTERNS:
+        mask = flags.get(spec.code)
+        if mask is None:
+            continue
+        mask_f = np.asarray(mask, dtype=np.float64)
+        if spec.expected_side == "UP":
+            bull += mask_f
+        elif spec.expected_side == "DOWN":
+            bear += mask_f
+    scales = _fit_pattern_scales(bull - bear, targets, fit_rows, POD_HORIZONS)
+    pat_names, pat_X = _pattern_columns(flags, POD_HORIZONS, scales)
+    feature_names = base_names + pat_names
+    X_all = np.hstack([base_X, pat_X])
+
+    models: dict[str, Any] = {}
+    shrinkage: dict[str, dict[str, float]] = {}
+    residuals: dict[str, dict[str, float]] = {}
+    validation: dict[str, dict[str, float]] = {}
+    for index, horizon in enumerate(POD_HORIZONS):
+        target = targets[horizon]
+        y = np.asarray(target.target_bps, dtype=np.float64)
+        overnight = np.asarray(target.crosses_overnight, dtype=bool)
+        ok_fit = fit_rows[np.isfinite(y[fit_rows])]
+        ok_val = val_rows[np.isfinite(y[val_rows])]
+        if ok_fit.size < 100 or ok_val.size < 20:
+            continue
+        model = fit_lightgbm_l1(
+            X_all[ok_fit],
+            y[ok_fit],
+            X_val=X_all[ok_val],
+            y_val=y[ok_val],
+            num_leaves=7,
+            max_depth=3,
+            learning_rate=0.02,
+            n_estimators=350,
+            min_child_samples=60,
+            colsample_bytree=0.5,
+            reg_alpha=5.0,
+            reg_lambda=25.0,
+            n_jobs=int(n_jobs),
+            seed=int(index),
+        )
+        raw = np.asarray(model.predict(X_all), dtype=np.float64)
+        a_in = float(_fit_shrinkage(raw, y, ok_val[~overnight[ok_val]]))
+        a_ov = float(_fit_shrinkage(raw, y, ok_val[overnight[ok_val]]))
+        scaled = np.where(overnight, a_ov, a_in) * raw
+        residual = scaled[ok_val] - y[ok_val]
+        p10 = float(np.percentile(residual, 10)) if residual.size else 0.0
+        p90 = float(np.percentile(residual, 90)) if residual.size else 0.0
+        models[horizon] = model
+        shrinkage[horizon] = {"intraday": a_in, "overnight": a_ov}
+        residuals[horizon] = {
+            "p10_bps": p10,
+            "p90_bps": p90,
+            "sigma_bps": float(np.std(residual)) if residual.size else 0.0,
+        }
+        mae = float(np.mean(np.abs(scaled[ok_val] - y[ok_val]))) if ok_val.size else 0.0
+        zero_mae = float(np.mean(np.abs(y[ok_val]))) if ok_val.size else 0.0
+        validation[horizon] = {
+            "val_n": int(ok_val.size),
+            "val_mae_bps": round(mae, 4),
+            "val_zero_mae_bps": round(zero_mae, 4),
+            "val_skill_pct": round(100.0 * (1.0 - mae / zero_mae), 3)
+            if zero_mae > 0
+            else 0.0,
+        }
+
+    if not models:
+        raise RuntimeError("no Herat horizon model could be trained")
+
+    bundle: dict[str, Any] = {
+        "schema_version": "herat_v2_live_bundle_v1",
+        "created_at_utc": utc_now_iso(),
+        "latest_bar_epoch": latest_epoch,
+        "n_bars": int(tom.n_bars),
+        "fit_rows": int(fit_rows.size),
+        "val_rows": int(val_rows.size),
+        "horizons": list(POD_HORIZONS),
+        "feature_names": feature_names,
+        "models": models,
+        "shrinkage": shrinkage,
+        "residuals": residuals,
+        "pattern_scales": scales,
+        "validation": validation,
+        "fit_flag_rows": np.asarray(fit_rows, dtype=np.int64),
+        "train_seconds": round(time.perf_counter() - started, 2),
+    }
+    with open(target_path, "wb") as handle:
+        handle.write(pickle.dumps(bundle, protocol=5))
+    meta_path = target_path.with_name(f"{target_path.stem}_meta.json")
+    write_json_atomic(
+        meta_path,
+        {
+            "schema_version": bundle["schema_version"],
+            "created_at_utc": bundle["created_at_utc"],
+            "bundle_path": str(target_path),
+            "latest_bar_epoch": latest_epoch,
+            "n_bars": bundle["n_bars"],
+            "fit_rows": bundle["fit_rows"],
+            "val_rows": bundle["val_rows"],
+            "horizons": bundle["horizons"],
+            "n_features": len(feature_names),
+            "pattern_scales": scales,
+            "shrinkage": shrinkage,
+            "residuals": residuals,
+            "validation": validation,
+            "train_seconds": bundle["train_seconds"],
+        },
+    )
+    return {
+        "bundle_path": str(target_path),
+        "meta_path": str(meta_path),
+        "horizons": list(models),
+        "n_features": len(feature_names),
+        "n_bars": bundle["n_bars"],
+        "fit_rows": bundle["fit_rows"],
+        "val_rows": bundle["val_rows"],
+        "validation": validation,
+        "pattern_scales": scales,
+        "train_seconds": bundle["train_seconds"],
+    }
+
+
+def _align_features(
+    required_names: Sequence[str], names: Sequence[str], matrix: np.ndarray
+) -> np.ndarray:
+    """Align a freshly computed matrix onto the bundle's feature order."""
+
+    index = {name: position for position, name in enumerate(names)}
+    out = np.zeros((matrix.shape[0], len(required_names)), dtype=np.float64)
+    for column, name in enumerate(required_names):
+        position = index.get(name)
+        if position is None:
+            continue
+        out[:, column] = np.nan_to_num(
+            np.asarray(matrix[:, position], dtype=np.float64),
+            nan=0.0,
+            posinf=0.0,
+            neginf=0.0,
+        )
+    return out
+
+
+def _pattern_calibration_rows(bundle: Mapping[str, Any], n_rows: int) -> np.ndarray:
+    """Causal rows used to calibrate live pattern thresholds."""
+
+    raw_rows = bundle.get("fit_flag_rows")
+    if raw_rows is None:
+        raw_rows = []
+    rows = np.asarray(raw_rows, dtype=np.int64).reshape(-1)
+    rows = rows[(rows >= 0) & (rows < int(n_rows))]
+    if rows.size >= 20:
+        return rows
+    return np.arange(max(0, int(n_rows) - 500), int(n_rows), dtype=np.int64)
+
+
+def _feature_value(
+    names: Sequence[str], matrix: np.ndarray, name: str, row: int, default: float = 0.0
+) -> float:
+    index = {value: position for position, value in enumerate(names)}.get(name)
+    if index is None or matrix.shape[0] == 0:
+        return default
+    return _safe_float(matrix[int(row), index], default)
+
+
+def _snapshot_joint_entries(snapshot: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    joint = snapshot.get("joint_latest") or []
+    if isinstance(joint, dict):
+        joint = [joint]
+    entries: dict[str, dict[str, Any]] = {}
+    for item in joint:
+        if isinstance(item, dict) and item.get("horizon") in POD_HORIZONS:
+            entries[str(item["horizon"])] = item
+    return entries
+
+
+def _herat_snapshot_fallback(
+    tick_epoch: int,
+    snapshot: Mapping[str, Any],
+    *,
+    status: str,
+    error_msg: str,
+    latency_ms: float,
+    snapshot_path: Path | str,
+    extra_evidence: Mapping[str, Any] | None = None,
+) -> tuple[list[PodSignal], PodHealth]:
+    """Fail open to the TA-shadow snapshot Herat forecasts."""
+
+    tick = int(tick_epoch)
+    joint = _snapshot_joint_entries(snapshot)
+    assets = snapshot.get("assets") or {}
+    asset15 = assets.get("HERAT_PAPER_TOMORROW|15m") or {}
+    herat_close = _safe_float(asset15.get("latest_close"))
+    source_epoch = int(_safe_float(asset15.get("timestamp"))) or 0
+    forecasts = asset15.get("forecasts") or {}
+    if not joint and not forecasts:
+        return _flat_pack(
+            tick,
+            "herat_pod",
+            POD_HORIZONS,
+            status="OFFLINE",
+            error_msg=error_msg or f"no Herat fallback in {snapshot_path}",
+            latency_ms=latency_ms,
+        )
+
+    signals: list[PodSignal] = []
+    for horizon in POD_HORIZONS:
+        entry = joint.get(horizon)
+        if entry is not None:
+            bps = _safe_float(entry.get("herat_ens_bps"))
+            rule_bps = _safe_float(entry.get("herat_rule_bps"))
+            regime = str(entry.get("herat_regime") or "UNKNOWN")
+            breakthrough = bool(entry.get("recent_break"))
+            origin_epoch = int(_safe_float(entry.get("origin_epoch"))) or source_epoch
+            target_epoch = int(_safe_float(entry.get("target_epoch")))
+            herat_price = herat_close
+        else:
+            key = "H16" if horizon == "240m" else "H4"
+            forecast = forecasts.get(key) or {}
+            scale = 0.55 if horizon == "30m" else 1.0
+            bps = scale * _safe_float(forecast.get("ret_p50_bps"))
+            rule_bps = 0.6 * bps
+            regime = str(asset15.get("regime") or "UNKNOWN")
+            breakthrough = False
+            origin_epoch = source_epoch
+            target_epoch = tick + HORIZON_SECONDS[horizon]
+            herat_price = herat_close
+        sigma = max(abs(bps) * 0.6, 6.0)
+        signals.append(
+            _signal(
+                tick,
+                "herat_pod",
+                horizon,
+                status="DEGRADED",
+                pred_bps=bps,
+                pred_toman=herat_price * math.expm1(bps / BPS),
+                p10_bps=bps - 1.2816 * sigma,
+                p90_bps=bps + 1.2816 * sigma,
+                regime=regime,
+                source_bar_epoch=origin_epoch,
+                freshness_sec=max(tick - origin_epoch, 0) if origin_epoch else 0,
+                latency_ms=latency_ms,
+                evidence={
+                    "source": str(snapshot_path),
+                    "fallback": "ta_shadow_snapshot",
+                    "ta_v1_rule_bps": round(rule_bps, 3),
+                    "herat_price_toman": round(herat_price, 2),
+                    "recent_break": breakthrough,
+                    "target_epoch": target_epoch,
+                    **dict(extra_evidence or {}),
+                },
+            )
+        )
+    return signals, _health(
+        "herat_pod",
+        tick,
+        status,
+        freshness_sec=max(tick - source_epoch, 0) if source_epoch else 0,
+        latency_ms=latency_ms,
+        error_msg=error_msg,
+    )
+
+
+def _herat_market_evidence(
+    names: Sequence[str],
+    matrix: np.ndarray,
+    row: int,
+    bars_5m: Mapping[str, AssetBars],
+    tick_epoch: int,
+    snapshot: Mapping[str, Any],
+    joint_entry: Mapping[str, Any] | None,
+    active_patterns: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Compact live Herat market picture (all values causal)."""
+
+    tick = int(tick_epoch)
+    tom = bars_5m.get("HERAT_PAPER_TOMORROW")
+    today = bars_5m.get("HERAT_PAPER_TODAY")
+    usdt = bars_5m.get("USDT_IRT")
+    tom_close = float(tom.close[-1]) if tom is not None and tom.n_bars else 0.0
+    today_age = (
+        int(max(tick - int(np.asarray(today.bar_epoch)[-1]), 0))
+        if today is not None and today.n_bars
+        else 0
+    )
+    usdt_close = float(usdt.close[-1]) if usdt is not None and usdt.n_bars else 0.0
+    entry = joint_entry or {}
+    return {
+        "herat_price_toman": round(tom_close, 2),
+        "herat_today_price_toman": round(
+            float(today.close[-1]), 2
+        ) if today is not None and today.n_bars else 0.0,
+        "herat_cash_price_toman": round(
+            float(bars_5m["HERAT_CASH"].close[-1]), 2
+        ) if bars_5m.get("HERAT_CASH") is not None and bars_5m["HERAT_CASH"].n_bars else 0.0,
+        "tom_minus_cash_bps": round(
+            _feature_value(names, matrix, "herat_tom_minus_cash_bps", row), 3
+        ),
+        "tom_minus_today_bps": round(
+            _feature_value(names, matrix, "herat_tom_minus_today_bps", row), 3
+        ),
+        "today_age_sec": today_age,
+        "trades_activity_z": round(
+            _feature_value(names, matrix, "herat_trades_activity_z", row), 3
+        ),
+        "trades_burst_ratio": round(
+            _feature_value(names, matrix, "herat_trades_burst_ratio", row), 3
+        ),
+        "all3_log_buy_sell_1h": round(
+            _feature_value(names, matrix, "herat_all3_log_bs_1h", row), 3
+        ),
+        "tom_cvd_1h_z": round(
+            _feature_value(names, matrix, "tom_cvd_1h_z", row), 3
+        ),
+        "cash_bs_imb_1h": round(
+            _feature_value(names, matrix, "cash_bs_imb_1h", row), 3
+        ),
+        "usdt_irt_close": round(usdt_close, 2),
+        "usdt_lead_diff_1h": round(
+            _feature_value(names, matrix, "usdt_lead_diff_1h", row), 3
+        ),
+        "usdt_overnight_gap_bps": round(
+            _feature_value(names, matrix, "usdt_overnight_gap_bps", row), 3
+        ),
+        "usdt_ret_1h_bps": round(
+            _feature_value(names, matrix, "usdt_ret_1h_bps", row), 3
+        ),
+        "mtf_trend_confluence": round(
+            _feature_value(names, matrix, "mtf_trend_confluence", row), 3
+        ),
+        "ta_v1_rule_bps": round(_safe_float(entry.get("herat_rule_bps")), 3),
+        "ta_v1_ens_bps": round(_safe_float(entry.get("herat_ens_bps")), 3),
+        "ta_v1_regime": str(entry.get("herat_regime") or ""),
+        "recent_break": bool(entry.get("recent_break")) if entry else False,
+        "active_patterns": [dict(item) for item in active_patterns],
+        "snapshot_bundle_id": str(snapshot.get("bundle_id") or ""),
+    }
+
+
+def run_herat_pod(
+    tick_epoch: int,
+    *,
+    ohlcv_db_path: Path | str = DEFAULT_OHLCV_DB,
+    bundle_path: Path | str | None = None,
+    ta_snapshot_path: Path | str = DEFAULT_TA_SHADOW_SNAPSHOT,
+) -> tuple[list[PodSignal], PodHealth]:
+    """Herat dollar pod: patterns + TA V2 LightGBM with snapshot fallback."""
+
+    started = time.perf_counter()
+    tick = int(tick_epoch)
+    snapshot = load_json_snapshot(ta_snapshot_path)
+    joint = _snapshot_joint_entries(snapshot)
+    bundle_file = Path(bundle_path) if bundle_path else DEFAULT_HERAT_BUNDLE
+
+    bundle: dict[str, Any] | None = None
+    bundle_error = ""
+    if bundle_file.exists():
+        try:
+            with open(bundle_file, "rb") as handle:
+                loaded = pickle.load(handle)
+            if isinstance(loaded, dict) and loaded.get("models"):
+                bundle = loaded
+            else:
+                bundle_error = "bundle payload is not a Herat V2 bundle"
+        except Exception as exc:
+            bundle_error = f"bundle unreadable: {type(exc).__name__}: {exc}"
+    else:
+        bundle_error = f"bundle missing: {bundle_file}"
+
+    if bundle is None:
+        return _herat_snapshot_fallback(
+            tick,
+            snapshot,
+            status="DEGRADED" if (joint or snapshot.get("assets")) else "OFFLINE",
+            error_msg=bundle_error,
+            latency_ms=_elapsed_ms(started),
+            snapshot_path=ta_snapshot_path,
+        )
+
+    try:
+        bars_5m, mtf_herat = _load_herat_frames(ohlcv_db_path, tick)
+        tom = bars_5m["HERAT_PAPER_TOMORROW"]
+        if tom.n_bars < 144:
+            return _herat_snapshot_fallback(
+                tick,
+                snapshot,
+                status="DEGRADED",
+                error_msg=f"insufficient Herat 5m bars: {tom.n_bars}",
+                latency_ms=_elapsed_ms(started),
+                snapshot_path=ta_snapshot_path,
+            )
+        dom_names, dom_X, _meta = compute_herat_domain_features(bars_5m)
+        ta_names, ta_X = compute_upgraded_ta_v2_features(tom, mtf_herat)
+        base_names = dom_names + ta_names
+        base_X = np.hstack([dom_X, ta_X])
+        fit_rows = _pattern_calibration_rows(bundle, base_X.shape[0])
+        flags = compute_pattern_flags(base_names, base_X, fit_rows)
+        pat_names, pat_X = _pattern_columns(
+            flags, POD_HORIZONS, bundle.get("pattern_scales") or {}
+        )
+        names = base_names + pat_names
+        matrix = np.hstack([base_X, pat_X])
+        aligned = _align_features(bundle["feature_names"], names, matrix)
+        last_row = int(aligned.shape[0] - 1)
+
+        last_epoch = int(np.asarray(tom.bar_epoch, dtype=np.int64)[-1])
+        freshness = max(tick - last_epoch, 0)
+        active_patterns = [
+            {"code": code, "title_fa": HERAT_PATTERN_TITLES_FA.get(code, code)}
+            for code, mask in flags.items()
+            if np.asarray(mask, dtype=bool).size and bool(mask[last_row])
+        ]
+        evidence = _herat_market_evidence(
+            names,
+            matrix,
+            last_row,
+            bars_5m,
+            tick,
+            snapshot,
+            joint.get("60m"),
+            active_patterns,
+        )
+        evidence["bundle_path"] = str(bundle_file)
+        evidence["n_features"] = len(bundle["feature_names"])
+
+        latency = _elapsed_ms(started)
+        signals: list[PodSignal] = []
+        missing: list[str] = []
+        for horizon in POD_HORIZONS:
+            model = bundle["models"].get(horizon)
+            if model is None:
+                missing.append(horizon)
+                continue
+            target_epoch = tick + HORIZON_SECONDS[horizon]
+            overnight = _crosses_overnight(tick, target_epoch)
+            raw = float(np.asarray(model.predict(aligned[last_row : last_row + 1]))[0])
+            shrink = (bundle.get("shrinkage") or {}).get(horizon) or {}
+            alpha = _safe_float(
+                shrink.get("overnight" if overnight else "intraday"), 1.0
+            )
+            pred_bps = float(alpha * raw)
+            band = (bundle.get("residuals") or {}).get(horizon) or {}
+            p10 = pred_bps + _safe_float(band.get("p10_bps"))
+            p90 = pred_bps + _safe_float(band.get("p90_bps"))
+            signals.append(
+                _signal(
+                    tick,
+                    "herat_pod",
+                    horizon,
+                    status="STALE" if freshness > STALE_AFTER_SECONDS else "OK",
+                    pred_bps=pred_bps,
+                    pred_toman=evidence["herat_price_toman"]
+                    * math.expm1(pred_bps / BPS),
+                    p10_bps=p10,
+                    p90_bps=p90,
+                    regime=str(
+                        joint.get("60m", {}).get("herat_regime") or "UNKNOWN"
+                    ),
+                    source_bar_epoch=last_epoch,
+                    freshness_sec=freshness,
+                    latency_ms=latency,
+                    evidence={
+                        **evidence,
+                        "shrinkage_alpha": round(alpha, 4),
+                        "crosses_overnight": overnight,
+                        "target_epoch": target_epoch,
+                        "p10_residual_bps": round(_safe_float(band.get("p10_bps")), 3),
+                        "p90_residual_bps": round(_safe_float(band.get("p90_bps")), 3),
+                    },
+                    strength=_clip(abs(pred_bps) / 30.0, 0.0, 1.0),
+                    confidence=_clip(
+                        0.45 + abs(pred_bps) / 90.0 + (0.1 if active_patterns else 0.0),
+                        0.0,
+                        1.0,
+                    ),
+                )
+            )
+        if not signals:
+            return _herat_snapshot_fallback(
+                tick,
+                snapshot,
+                status="DEGRADED",
+                error_msg="bundle has no usable horizon model",
+                latency_ms=latency,
+                snapshot_path=ta_snapshot_path,
+            )
+        status = "STALE" if freshness > STALE_AFTER_SECONDS else "OK"
+        if missing:
+            status = "DEGRADED"
+        return signals, _health(
+            "herat_pod",
+            tick,
+            status,
+            freshness_sec=freshness,
+            latency_ms=latency,
+            error_msg=(f"missing horizons: {', '.join(missing)}" if missing else ""),
+        )
+    except Exception as exc:
+        return _herat_snapshot_fallback(
+            tick,
+            snapshot,
+            status="DEGRADED" if (joint or snapshot.get("assets")) else "OFFLINE",
+            error_msg=f"{type(exc).__name__}: {exc}",
+            latency_ms=_elapsed_ms(started),
+            snapshot_path=ta_snapshot_path,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Pod 4: structure / global (XAUUSD + parity + S/R structure)
+# ---------------------------------------------------------------------------
+
+
+def _session_levels(
+    bars: AssetBars | None, tick_epoch: int
+) -> dict[str, float]:
+    """PDH/PDL and Tehran-session VWAP distance for one asset (causal)."""
+
+    if bars is None or bars.n_bars == 0:
+        return {}
+    epochs = np.asarray(bars.bar_epoch, dtype=np.int64)
+    close = np.asarray(bars.close, dtype=np.float64)
+    high = np.asarray(bars.high, dtype=np.float64)
+    low = np.asarray(bars.low, dtype=np.float64)
+    ticks = np.asarray(bars.tick_count, dtype=np.float64)
+    days = np.asarray(
+        [datetime.fromtimestamp(int(value), tz=TEHRAN_TZ).date() for value in epochs]
+    )
+    today = datetime.fromtimestamp(int(tick_epoch), tz=TEHRAN_TZ).date()
+    today_mask = days == today
+    prior_mask = days < today
+    price = float(close[-1])
+    out: dict[str, float] = {"close": round(price, 4)}
+    if bool(today_mask.any()):
+        weights = np.where(ticks[today_mask] > 0, ticks[today_mask], 1.0)
+        vwap = float(np.sum(close[today_mask] * weights) / np.sum(weights))
+        out["session_vwap"] = round(vwap, 4)
+        out["dist_session_vwap_bps"] = round(BPS * math.log(price / vwap), 3) if vwap > 0 else 0.0
+    if bool(prior_mask.any()):
+        prior_days = days[prior_mask]
+        last_prior = max(prior_days)
+        block = prior_mask & (days == last_prior)
+        pdh = float(np.max(high[block]))
+        pdl = float(np.min(low[block]))
+        out["pdh"] = round(pdh, 4)
+        out["pdl"] = round(pdl, 4)
+        out["dist_pdh_bps"] = round(BPS * math.log(price / pdh), 3) if pdh > 0 else 0.0
+        out["dist_pdl_bps"] = round(BPS * math.log(price / pdl), 3) if pdl > 0 else 0.0
+    return out
+
+
+def _zone_pressure_bps(
+    asset_snapshot: Mapping[str, Any], price: float
+) -> tuple[float, dict[str, Any]]:
+    """Small mean-reverting push away from the closest S/R wall."""
+
+    supports = [
+        z for z in (asset_snapshot.get("support_zones") or []) if isinstance(z, dict)
+    ]
+    resistances = [
+        z
+        for z in (asset_snapshot.get("resistance_zones") or [])
+        if isinstance(z, dict)
+    ]
+    pressure = 0.0
+    detail: dict[str, Any] = {"nearest_support": None, "nearest_resistance": None}
+    if supports:
+        nearest_support = min(
+            supports,
+            key=lambda z: abs(_safe_float(z.get("distance_atr"), 99.0)),
+        )
+        distance = abs(_safe_float(nearest_support.get("distance_atr"), 99.0))
+        detail["nearest_support"] = {
+            "level": round(_safe_float(nearest_support.get("level")), 4),
+            "touches": int(_safe_float(nearest_support.get("touches"))),
+            "strength": round(_safe_float(nearest_support.get("strength")), 4),
+            "distance_atr": round(distance, 4),
+        }
+        if distance <= 0.5:
+            pressure += 3.0
+    if resistances:
+        nearest_resistance = min(
+            resistances,
+            key=lambda z: abs(_safe_float(z.get("distance_atr"), 99.0)),
+        )
+        distance = abs(_safe_float(nearest_resistance.get("distance_atr"), 99.0))
+        detail["nearest_resistance"] = {
+            "level": round(_safe_float(nearest_resistance.get("level")), 4),
+            "touches": int(_safe_float(nearest_resistance.get("touches"))),
+            "strength": round(_safe_float(nearest_resistance.get("strength")), 4),
+            "distance_atr": round(distance, 4),
+        }
+        if distance <= 0.5:
+            pressure -= 3.0
+    detail["price"] = round(float(price), 4)
+    return pressure, detail
+
+
+def _momentum_bps(bars: AssetBars | None, minutes: int) -> float:
+    """Realised same-length momentum in bps (causal, clipped)."""
+
+    if bars is None or bars.n_bars < 2:
+        return 0.0
+    close = np.asarray(bars.close, dtype=np.float64)
+    steps = max(int(round(minutes / 5.0)), 1)
+    if close.size <= steps:
+        steps = close.size - 1
+    start = float(close[-1 - steps])
+    end = float(close[-1])
+    if start <= 0.0 or end <= 0.0:
+        return 0.0
+    return _clip(BPS * math.log(end / start), -80.0, 80.0)
+
+
+def run_structure_global_pod(
+    tick_epoch: int,
+    *,
+    ta_snapshot_path: Path | str = DEFAULT_TA_SHADOW_SNAPSHOT,
+    ohlcv_db_path: Path | str = DEFAULT_OHLCV_DB,
+) -> tuple[list[PodSignal], PodHealth]:
+    """Global structure pod: XAUUSD regime/forecast + parity + S/R levels."""
+
+    started = time.perf_counter()
+    tick = int(tick_epoch)
+    snapshot = load_json_snapshot(ta_snapshot_path)
+    assets = snapshot.get("assets") or {}
+    errors: list[str] = []
+
+    bars: dict[str, AssetBars] = {}
+    try:
+        for asset in (
+            "XAUUSD",
+            "USDT_IRT",
+            "ABSHODEH_PAPER_TOMORROW",
+            "HERAT_PAPER_TOMORROW",
+        ):
+            raw_bars = shift_bars_to_close_epoch(
+                load_asset_bars(ohlcv_db_path, "5m", asset), 300
+            )
+            bars[asset] = _truncate_bars(raw_bars, tick, tick - 10 * 86_400)
+    except Exception as exc:
+        errors.append(f"{type(exc).__name__}: {exc}")
+
+    xau_asset = assets.get("XAUUSD|15m") or {}
+    xau_asset_1h = assets.get("XAUUSD|1h") or {}
+    absh_asset = assets.get("ABSHODEH_PAPER_TOMORROW|1h") or {}
+    herat_asset = assets.get("HERAT_PAPER_TOMORROW|1h") or {}
+
+    absh_close = float(
+        bars["ABSHODEH_PAPER_TOMORROW"].close[-1]
+    ) if bars.get("ABSHODEH_PAPER_TOMORROW") is not None and bars["ABSHODEH_PAPER_TOMORROW"].n_bars else 0.0
+    herat_close = float(
+        bars["HERAT_PAPER_TOMORROW"].close[-1]
+    ) if bars.get("HERAT_PAPER_TOMORROW") is not None and bars["HERAT_PAPER_TOMORROW"].n_bars else 0.0
+    xau_close = float(
+        bars["XAUUSD"].close[-1]
+    ) if bars.get("XAUUSD") is not None and bars["XAUUSD"].n_bars else _safe_float(xau_asset.get("latest_close"))
+    usdt_close = float(
+        bars["USDT_IRT"].close[-1]
+    ) if bars.get("USDT_IRT") is not None and bars["USDT_IRT"].n_bars else 0.0
+
+    if not assets and not bars:
+        return _flat_pack(
+            tick,
+            "structure_global_pod",
+            POD_HORIZONS,
+            status="OFFLINE",
+            error_msg="; ".join(errors) or "no TA snapshot and no OHLCV bars",
+            latency_ms=_elapsed_ms(started),
+        )
+
+    forecasts = xau_asset.get("forecasts") or {}
+    forecast_h4 = forecasts.get("H4") or {}
+    forecast_h16 = forecasts.get("H16") or {}
+    forecast_1h = (xau_asset_1h.get("forecasts") or {}).get("H4") or {}
+    source_epoch = int(_safe_float(xau_asset.get("timestamp"))) or int(
+        _safe_float(snapshot.get("generated_at_epoch"))
+    )
+    regime = str(xau_asset.get("regime") or "UNKNOWN")
+    regime_1h = str(xau_asset_1h.get("regime") or regime)
+    fresh = max(tick - source_epoch, 0) if source_epoch else 0
+
+    zone_pressure, zone_detail = _zone_pressure_bps(xau_asset, xau_close)
+    absh_levels = _session_levels(bars.get("ABSHODEH_PAPER_TOMORROW"), tick)
+    herat_levels = _session_levels(bars.get("HERAT_PAPER_TOMORROW"), tick)
+    latency = _elapsed_ms(started)
+
+    signals: list[PodSignal] = []
+    for horizon in POD_HORIZONS:
+        minutes = HORIZON_MINUTES[horizon]
+        if horizon == "240m":
+            xau_fc = _safe_float(forecast_h16.get("ret_p50_bps"))
+        elif horizon == "60m":
+            xau_fc = _safe_float(forecast_h4.get("ret_p50_bps"))
+        else:
+            xau_fc = 0.5 * _safe_float(forecast_h4.get("ret_p50_bps"))
+        if abs(xau_fc) < 1e-9 and forecast_1h:
+            xau_fc = (
+                _safe_float(forecast_1h.get("ret_p50_bps"))
+                * (1.0 if horizon != "240m" else 4.0)
+                * (0.5 if horizon == "30m" else 1.0)
+            )
+        parity_drift = _momentum_bps(bars.get("XAUUSD"), minutes)
+        usdt_drift = _momentum_bps(bars.get("USDT_IRT"), minutes)
+        global_drift = _clip(parity_drift + 0.35 * usdt_drift, -90.0, 90.0)
+        final_bps = 0.6 * xau_fc + 0.4 * global_drift + 0.5 * zone_pressure
+        sigma = max(0.6 * abs(xau_fc) + 0.4 * abs(global_drift), 8.0)
+        status = "STALE" if fresh > STALE_AFTER_SECONDS else "OK"
+        if not assets:
+            status = "DEGRADED"
+        signals.append(
+            _signal(
+                tick,
+                "structure_global_pod",
+                horizon,
+                status=status,
+                pred_bps=final_bps,
+                pred_toman=absh_close * math.expm1(final_bps / BPS) if absh_close > 0 else 0.0,
+                p10_bps=final_bps - 1.2816 * sigma,
+                p90_bps=final_bps + 1.2816 * sigma,
+                regime=regime,
+                source_bar_epoch=source_epoch,
+                freshness_sec=fresh,
+                latency_ms=latency,
+                evidence={
+                    "xauusd_close": round(xau_close, 3),
+                    "xauusd_forecast_bps": round(xau_fc, 3),
+                    "xauusd_h4_p50_bps": round(_safe_float(forecast_h4.get("ret_p50_bps")), 3),
+                    "xauusd_h16_p50_bps": round(_safe_float(forecast_h16.get("ret_p50_bps")), 3),
+                    "xauusd_regime": regime,
+                    "xauusd_regime_1h": regime_1h,
+                    "xauusd_regime_fa": str(xau_asset.get("regime_fa") or ""),
+                    "xauusd_rsi_14": round(_safe_float(xau_asset.get("rsi_14")), 3),
+                    "xauusd_last_bos": _safe_float(xau_asset.get("last_bos")),
+                    "xauusd_last_choch": _safe_float(xau_asset.get("last_choch")),
+                    "xauusd_trend_state": int(_safe_float(xau_asset.get("trend_state"))),
+                    "tri_asset_alignment": round(
+                        _safe_float(xau_asset.get("tri_asset_alignment_score")), 3
+                    ),
+                    "zones": zone_detail,
+                    "abshodeh_close_toman": round(absh_close, 2),
+                    "herat_close_toman": round(herat_close, 2),
+                    "usdt_irt_close": round(usdt_close, 2),
+                    "usdt_drift_bps": round(usdt_drift, 3),
+                    "session_fa": _tehran_parts(tick)[2],
+                    "parity_drift_bps": round(parity_drift, 3),
+                    "global_drift_bps": round(global_drift, 3),
+                    "abshodeh_levels": absh_levels,
+                    "herat_levels": herat_levels,
+                    "abshodeh_support": (absh_asset.get("support_zones") or [])[:2],
+                    "abshodeh_resistance": (absh_asset.get("resistance_zones") or [])[:2],
+                    "herat_support": (herat_asset.get("support_zones") or [])[:2],
+                    "herat_resistance": (herat_asset.get("resistance_zones") or [])[:2],
+                    "crosses_overnight": _crosses_overnight(
+                        tick, tick + HORIZON_SECONDS[horizon]
+                    ),
+                    "target_epoch": tick + HORIZON_SECONDS[horizon],
+                },
+                strength=_clip(abs(final_bps) / 30.0, 0.0, 1.0),
+            )
+        )
+
+    status = "OK"
+    if not assets:
+        status = "DEGRADED"
+    elif fresh > STALE_AFTER_SECONDS:
+        status = "STALE"
+    return signals, _health(
+        "structure_global_pod",
+        tick,
+        status,
+        freshness_sec=fresh,
+        latency_ms=latency,
+        error_msg="; ".join(errors),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Pod 5: price anchor (Joint V2 Meta)
+# ---------------------------------------------------------------------------
+
+
+def _read_joint_from_ledger(
+    ta_ledger_path: Path | str, tick_epoch: int
+) -> dict[str, dict[str, Any]]:
+    """Fallback: latest Joint rows strictly at or before the tick."""
+
+    connection = open_readonly_sqlite(
+        ta_ledger_path, probe_sql="SELECT 1 FROM joint_shadow_predictions LIMIT 1"
+    )
+    try:
+        rows = connection.execute(
+            "SELECT * FROM joint_shadow_predictions WHERE origin_epoch <= ? "
+            "ORDER BY origin_epoch DESC LIMIT 80",
+            (int(tick_epoch),),
+        ).fetchall()
+    finally:
+        connection.close()
+    entries: dict[str, dict[str, Any]] = {}
+    for item in rows:
+        record = dict(item)
+        horizon = str(record.get("horizon"))
+        if horizon in POD_HORIZONS and horizon not in entries:
+            entries[horizon] = record
+    return entries
+
+
+def _latest_close_price(bars: AssetBars | None) -> float:
+    if bars is None or bars.n_bars == 0:
+        return 0.0
+    return _safe_float(np.asarray(bars.close, dtype=np.float64)[-1])
+
+
+def run_price_anchor_pod(
+    tick_epoch: int,
+    *,
+    ta_snapshot_path: Path | str = DEFAULT_TA_SHADOW_SNAPSHOT,
+    ta_ledger_path: Path | str = DEFAULT_TA_SHADOW_LEDGER,
+    bubble_signals: Sequence[PodSignal] = (),
+    ohlcv_db_path: Path | str = DEFAULT_OHLCV_DB,
+) -> tuple[list[PodSignal], PodHealth]:
+    """Price-anchor pod: Joint V2 Meta point forecasts for Abshodeh Toman."""
+
+    started = time.perf_counter()
+    tick = int(tick_epoch)
+    snapshot = load_json_snapshot(ta_snapshot_path)
+    entries = {
+        horizon: entry
+        for horizon, entry in _snapshot_joint_entries(snapshot).items()
+        if int(_safe_float(entry.get("origin_epoch"))) <= tick
+    }
+    source = "ta_shadow_snapshot" if entries else ""
+    error_msg = ""
+    if not entries:
+        try:
+            entries = _read_joint_from_ledger(ta_ledger_path, tick)
+            source = "ta_shadow_ledger" if entries else ""
+        except (FileNotFoundError, sqlite3.Error) as exc:
+            error_msg = f"{type(exc).__name__}: {exc}"
+
+    origin = _safe_float(
+        entries.get("60m", {}).get("origin_abshodeh_toman")
+    ) or _safe_float(entries.get("240m", {}).get("origin_abshodeh_toman"))
+    parity = _safe_float(entries.get("60m", {}).get("origin_parity_toman")) or _safe_float(
+        entries.get("240m", {}).get("origin_parity_toman")
+    )
+    if origin <= 0.0:
+        try:
+            bars = _truncate_bars(
+                shift_bars_to_close_epoch(
+                    load_asset_bars(ohlcv_db_path, "5m", "ABSHODEH_PAPER_TOMORROW"), 300
+                ),
+                tick,
+                tick - 2 * 86_400,
+            )
+            origin = _latest_close_price(bars)
+        except Exception as exc:
+            error_msg = error_msg or f"{type(exc).__name__}: {exc}"
+
+    if origin <= 0.0 and not entries:
+        return _flat_pack(
+            tick,
+            "price_anchor_pod",
+            POD_HORIZONS,
+            status="OFFLINE",
+            error_msg=error_msg or "no Joint V2 Meta rows and no Abshodeh close",
+            latency_ms=_elapsed_ms(started),
+        )
+
+    ta_fx_60 = _safe_float(entries.get("60m", {}).get("ta_fx_bps"))
+    bubble_30 = next(
+        (
+            _safe_float(signal.pred_bps)
+            for signal in bubble_signals
+            if str(signal.horizon) == "30m"
+        ),
+        0.0,
+    )
+    latency = _elapsed_ms(started)
+    signals: list[PodSignal] = []
+    for horizon in POD_HORIZONS:
+        entry = entries.get(horizon)
+        derived = False
+        if entry is not None:
+            pred_bps = _safe_float(entry.get("joint_pred_ret_bps"))
+            pred_toman = _safe_float(entry.get("joint_pred_toman"))
+            origin_epoch = int(_safe_float(entry.get("origin_epoch")))
+            target_epoch = int(_safe_float(entry.get("target_epoch")))
+            if pred_toman <= 0.0 and origin > 0.0:
+                pred_toman = origin * math.exp(pred_bps / BPS)
+            status = "OK"
+        elif horizon == "30m" and origin > 0.0 and "60m" in entries:
+            derived = True
+            pred_bps = 0.5 * ta_fx_60 + 0.20 * bubble_30
+            pred_toman = origin * math.exp(pred_bps / BPS)
+            origin_epoch = int(
+                _safe_float(entries.get("60m", {}).get("origin_epoch"))
+            )
+            target_epoch = tick + HORIZON_SECONDS["30m"]
+            status = "OK"
+        else:
+            continue
+        freshness = max(tick - origin_epoch, 0) if origin_epoch else 0
+        if status == "OK" and freshness > STALE_AFTER_SECONDS:
+            status = "STALE"
+        base_entry = entry or entries.get("60m", {})
+        sigma = max(abs(_safe_float(base_entry.get("ta_fx_bps"))) * 0.8 + 8.0, 8.0)
+        signals.append(
+            _signal(
+                tick,
+                "price_anchor_pod",
+                horizon,
+                status=status,
+                pred_bps=pred_bps,
+                pred_toman=pred_toman,
+                p10_bps=pred_bps - 1.2816 * sigma,
+                p90_bps=pred_bps + 1.2816 * sigma,
+                regime=str(base_entry.get("herat_regime") or "UNKNOWN"),
+                source_bar_epoch=origin_epoch,
+                freshness_sec=freshness,
+                latency_ms=latency,
+                evidence={
+                    "source": source,
+                    "derived_30m": derived,
+                    "origin_abshodeh_toman": round(origin, 2),
+                    "origin_parity_toman": round(parity, 2),
+                    "start_bubble_bps": round(_safe_float(base_entry.get("start_bubble_bps")), 3),
+                    "joint_pred_toman": round(pred_toman, 2),
+                    "joint_pred_ret_bps": round(pred_bps, 3),
+                    "ta_fx_bps": round(_safe_float(base_entry.get("ta_fx_bps")), 3),
+                    "gated_bubble_delta_bps": round(
+                        _safe_float(base_entry.get("gated_bubble_delta_bps")), 3
+                    ),
+                    "bubble_pred_change_bps": round(
+                        _safe_float(base_entry.get("bubble_pred_change_bps")), 3
+                    ),
+                    "herat_rule_bps": round(_safe_float(base_entry.get("herat_rule_bps")), 3),
+                    "herat_ens_bps": round(_safe_float(base_entry.get("herat_ens_bps")), 3),
+                    "confluence_state": str(base_entry.get("confluence_state") or ""),
+                    "risk_gate_status": str(base_entry.get("risk_gate_status") or ""),
+                    "combination_tag": str(base_entry.get("combination_tag") or ""),
+                    "ta_tf": str(base_entry.get("ta_tf") or ""),
+                    "ta_h": int(_safe_float(base_entry.get("ta_h"))),
+                    "ta_bar_close_epoch": int(
+                        _safe_float(base_entry.get("ta_bar_close_epoch"))
+                    ),
+                    "target_epoch": target_epoch,
+                    "crosses_overnight": bool(base_entry.get("crosses_overnight")),
+                },
+                strength=_clip(abs(pred_bps) / 25.0, 0.0, 1.0),
+            )
+        )
+
+    if not signals:
+        return _flat_pack(
+            tick,
+            "price_anchor_pod",
+            POD_HORIZONS,
+            status="DEGRADED",
+            error_msg=error_msg or "Joint V2 Meta has no 60m/240m anchor",
+            latency_ms=latency,
+        )
+    status = "OK"
+    if any(signal.status == "DEGRADED" for signal in signals):
+        status = "DEGRADED"
+    elif any(signal.status == "STALE" for signal in signals):
+        status = "STALE"
+    return signals, _health(
+        "price_anchor_pod",
+        tick,
+        status,
+        freshness_sec=max(signal.freshness_sec for signal in signals),
+        latency_ms=latency,
+        error_msg=error_msg,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Pod 6: reserved global-news / ounce-cloud pod (Phase 4 placeholder)
+# ---------------------------------------------------------------------------
+
+RESERVED_PHASE4_NOTE_FA = (
+    "رزرو برای فاز ۴: اسکرپر لحظه‌ای اخبار جهانی (بورس‌های بزرگ، فدرال رزرو "
+    "و بانک‌های مرکزی) + تحلیل کلاد اونس"
+)
+
+
+def build_reserved_xau_cloud_news_pod(
+    tick_epoch: int,
+) -> tuple[list[PodSignal], PodHealth]:
+    """Reserved Phase-4 pod: zero influence by construction."""
+
+    tick = int(tick_epoch)
+    evidence = {"phase": 4, "note_fa": RESERVED_PHASE4_NOTE_FA}
+    signals = [
+        _signal(
+            tick,
+            "xau_cloud_news_pod",
+            horizon,
+            status="RESERVED",
+            pred_bps=0.0,
+            pred_toman=0.0,
+            p10_bps=0.0,
+            p90_bps=0.0,
+            regime="RESERVED",
+            source_bar_epoch=0,
+            freshness_sec=0,
+            latency_ms=0.0,
+            evidence=evidence,
+            strength=0.0,
+            confidence=0.0,
+        )
+        for horizon in POD_HORIZONS
+    ]
+    return signals, _health(
+        "xau_cloud_news_pod", tick, "RESERVED", optional=True
+    )
+
+
+# ---------------------------------------------------------------------------
+# Orchestration entry point
+# ---------------------------------------------------------------------------
+
+
+def run_all_pods(
+    tick_epoch: int,
+    *,
+    shadow_ledger_path: Path | str = DEFAULT_BUBBLE_SHADOW_LEDGER,
+    offers_parquet_path: Path | str = DEFAULT_BUBBLE_OFFERS_PARQUET,
+    ta_snapshot_path: Path | str = DEFAULT_TA_SHADOW_SNAPSHOT,
+    ta_ledger_path: Path | str = DEFAULT_TA_SHADOW_LEDGER,
+    ohlcv_db_path: Path | str = DEFAULT_OHLCV_DB,
+    herat_bundle_path: Path | str | None = None,
+) -> tuple[list[PodSignal], list[PodHealth]]:
+    """Run the five core pods plus the reserved pod, never raising."""
+
+    tick = int(tick_epoch)
+    signals: list[PodSignal] = []
+    health: list[PodHealth] = []
+
+    def _run(name: str, runner: Any) -> list[PodSignal]:
+        try:
+            pod_signals, pod_health = runner()
+        except Exception as exc:
+            pod_signals, pod_health = _flat_pack(
+                tick,
+                name,
+                POD_HORIZONS,
+                status="OFFLINE",
+                error_msg=f"{type(exc).__name__}: {exc}",
+            )
+        signals.extend(pod_signals)
+        health.append(pod_health)
+        return list(pod_signals)
+
+    bubble_signals = _run(
+        "bubble_pod",
+        lambda: run_bubble_pod(tick, shadow_ledger_path=shadow_ledger_path),
+    )
+    _run(
+        "orderflow_rent_pod",
+        lambda: run_orderflow_rent_pod(
+            tick,
+            shadow_ledger_path=shadow_ledger_path,
+            offers_parquet_path=offers_parquet_path,
+        ),
+    )
+    _run(
+        "herat_pod",
+        lambda: run_herat_pod(
+            tick,
+            ohlcv_db_path=ohlcv_db_path,
+            bundle_path=herat_bundle_path,
+            ta_snapshot_path=ta_snapshot_path,
+        ),
+    )
+    _run(
+        "structure_global_pod",
+        lambda: run_structure_global_pod(
+            tick, ta_snapshot_path=ta_snapshot_path, ohlcv_db_path=ohlcv_db_path
+        ),
+    )
+    _run(
+        "price_anchor_pod",
+        lambda: run_price_anchor_pod(
+            tick,
+            ta_snapshot_path=ta_snapshot_path,
+            ta_ledger_path=ta_ledger_path,
+            bubble_signals=bubble_signals,
+            ohlcv_db_path=ohlcv_db_path,
+        ),
+    )
+    _run("xau_cloud_news_pod", lambda: build_reserved_xau_cloud_news_pod(tick))
+    return signals, health

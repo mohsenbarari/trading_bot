@@ -22,6 +22,8 @@ from core.market_intelligence.bubble_shadow_dashboard_reader import (
     load_complementary_ta_block,
     load_ta_sr_overlay_for_series,
 )
+from core.market_intelligence.pod_dashboard_html import render_pod_scenarios_page
+from core.market_intelligence.pod_dashboard_reader import load_pod_scenarios_payload
 
 
 def _insert_prediction_row(db_path: Path, row: tuple) -> None:
@@ -589,6 +591,801 @@ class BubbleShadowDashboardServerTests(_ChartsDashboardCase):
             auth.path = "/herat-ta-v2-10d"
             auth.do_GET()
             auth._redirect.assert_called_once_with("/estimate/herat-ta-v2-10d")
+
+
+POD_LEDGER_SCHEMA = """
+CREATE TABLE scenario_forecasts (
+    tick_epoch INTEGER NOT NULL,
+    horizon TEXT NOT NULL,
+    minutes INTEGER NOT NULL,
+    target_epoch INTEGER NOT NULL,
+    crosses_overnight INTEGER NOT NULL,
+    origin_abshodeh_toman REAL NOT NULL,
+    origin_parity_toman REAL NOT NULL,
+    origin_herat_toman REAL NOT NULL,
+    origin_xauusd REAL NOT NULL,
+    start_bubble_bps REAL NOT NULL,
+    anchor_price_toman REAL NOT NULL,
+    bubble_only_price_toman REAL NOT NULL,
+    dollar_implied_price_toman REAL NOT NULL,
+    divergence_gap_toman REAL NOT NULL,
+    conflict_state TEXT NOT NULL,
+    conflict_score REAL NOT NULL,
+    consensus_direction TEXT NOT NULL,
+    main_scenario_id TEXT NOT NULL,
+    main_target_toman REAL NOT NULL,
+    main_p10_toman REAL NOT NULL,
+    main_p90_toman REAL NOT NULL,
+    prob_main REAL NOT NULL,
+    prob_alt REAL NOT NULL,
+    prob_risk REAL NOT NULL,
+    alt_target_toman REAL NOT NULL,
+    risk_target_toman REAL NOT NULL,
+    ai_mode TEXT NOT NULL,
+    ai_verified INTEGER NOT NULL,
+    scenarios_json TEXT NOT NULL,
+    ai_narrative_json TEXT NOT NULL,
+    matured_at_utc TEXT,
+    matched_bar_epoch INTEGER,
+    actual_abshodeh_toman REAL,
+    actual_herat_toman REAL,
+    actual_xauusd REAL,
+    actual_ret_bps REAL,
+    winning_scenario_id TEXT,
+    main_hit INTEGER,
+    top2_hit INTEGER,
+    in_main_band INTEGER,
+    scenario_brier REAL,
+    anchor_abs_err_toman REAL,
+    zero_abs_err_toman REAL,
+    PRIMARY KEY (tick_epoch, horizon)
+);
+"""
+
+_POD_FORECAST_DEFAULTS: dict = {
+    "crosses_overnight": 0,
+    "origin_abshodeh_toman": 113_800_000.0,
+    "origin_parity_toman": 114_407_194.14,
+    "origin_herat_toman": 290_500.0,
+    "origin_xauusd": 3765.6,
+    "start_bubble_bps": -40.042,
+    "anchor_price_toman": 113_818_170.38,
+    "bubble_only_price_toman": 113_813_638.93,
+    "dollar_implied_price_toman": 113_813_910.53,
+    "divergence_gap_toman": -271.6,
+    "conflict_score": 0.0448,
+    "consensus_direction": "UP",
+    "main_scenario_id": "SCENARIO_A_MAIN",
+    "main_target_toman": 113_825_671.49,
+    "main_p10_toman": 113_371_278.2,
+    "main_p90_toman": 114_281_886.0,
+    "prob_main": 0.56,
+    "prob_alt": 0.28,
+    "prob_risk": 0.16,
+    "alt_target_toman": 114_934_757.49,
+    "risk_target_toman": 111_621_747.41,
+    "ai_mode": "GPU_AI_VERIFIED",
+    "ai_verified": 1,
+    "scenarios_json": "[]",
+    "ai_narrative_json": "{}",
+}
+
+
+def _insert_pod_forecast(conn: sqlite3.Connection, **values) -> None:
+    row = dict(_POD_FORECAST_DEFAULTS)
+    row.update(values)
+    row.setdefault("target_epoch", int(row["tick_epoch"]) + int(row["minutes"]) * 60)
+    columns = ", ".join(row)
+    placeholders = ", ".join(["?"] * len(row))
+    conn.execute(
+        f"INSERT INTO scenario_forecasts ({columns}) VALUES ({placeholders})",
+        tuple(row.values()),
+    )
+
+
+def _pod_horizon_block(
+    horizon: str,
+    minutes: int,
+    *,
+    now_epoch: int,
+    conflict_state: str,
+    conflict_label_fa: str,
+    divergence_gap_toman: float,
+) -> dict:
+    return {
+        "horizon": horizon,
+        "minutes": minutes,
+        "tick_epoch": now_epoch,
+        "target_epoch": now_epoch + minutes * 60,
+        "crosses_overnight": False,
+        "origin_abshodeh_toman": 113_800_000.0,
+        "origin_parity_toman": 114_407_194.14,
+        "origin_herat_toman": 290_500.0,
+        "origin_xauusd": 3765.6,
+        "start_bubble_bps": -40.042,
+        "anchor_price_toman": 113_818_170.38,
+        "bubble_only_price_toman": 113_813_638.93,
+        "dollar_implied_price_toman": 113_813_910.53,
+        "divergence_gap_toman": divergence_gap_toman,
+        "conflict_state": conflict_state,
+        "conflict_label_fa": conflict_label_fa,
+        "conflict_score": 0.0448,
+        "consensus_direction": "UP",
+        "scenarios": [
+            {
+                "scenario_id": "SCENARIO_A_MAIN",
+                "title_fa": "ادامه صعود هم‌سو (سناریوی اصلی)",
+                "probability": 0.56,
+                "direction": "UP",
+                "target_price_toman": 113_825_671.49,
+                "expected_move_toman": 25_671.49,
+                "expected_move_bps": 2.26,
+                "p10_price_toman": 113_371_278.2,
+                "p90_price_toman": 114_281_886.0,
+                "expected_bubble_delta_bps": 0.01,
+                "trigger_fa": "تثبیت قیمت بالای 114,476,850 تومان",
+                "invalidation_fa": "بازگشت زیر 112,070,028 تومان",
+                "rationale_fa": "حباب داخلی و دلار/اونس هم‌جهت‌اند.",
+                "trader_action_fa": "خرید پله‌ای در بازگشت به حمایت.",
+                "trap_warning_fa": "تله شکست کاذب مقاومت.",
+                "support_pods": ["bubble_pod", "price_anchor_pod"],
+            },
+            {
+                "scenario_id": "SCENARIO_B_ALTERNATIVE",
+                "title_fa": "شکست صعودی بالای مقاومت",
+                "probability": 0.28,
+                "direction": "UP",
+                "target_price_toman": 114_934_757.49,
+                "expected_move_toman": 1_134_757.49,
+                "expected_move_bps": 99.22,
+                "p10_price_toman": 114_606_513.69,
+                "p90_price_toman": 115_263_941.4,
+                "expected_bubble_delta_bps": 0.84,
+                "trigger_fa": "عبور و تثبیت بالای 114,476,850 تومان",
+                "invalidation_fa": "بازگشت زیر مقاومت",
+                "rationale_fa": "شکست مقاومت نزدیک فضای صعودی باز می‌کند.",
+                "support_pods": ["structure_global_pod"],
+            },
+            {
+                "scenario_id": "SCENARIO_C_RISK",
+                "title_fa": "شکست نزولی زیر حمایت",
+                "probability": 0.16,
+                "direction": "DOWN",
+                "target_price_toman": 111_621_747.41,
+                "expected_move_toman": -2_178_252.59,
+                "expected_move_bps": -193.27,
+                "p10_price_toman": 111_274_030.28,
+                "p90_price_toman": 111_970_551.11,
+                "expected_bubble_delta_bps": 0.96,
+                "trigger_fa": "شکست و تثبیت زیر 112,070,028 تومان",
+                "invalidation_fa": "بازگشت بالای حمایت",
+                "rationale_fa": "شکست حمایت ریسک ادامه نزول را بالا می‌برد.",
+                "support_pods": ["herat_pod"],
+            },
+        ],
+        "trader_note_fa": "یادداشت معامله‌گر برای این افق.",
+    }
+
+
+_POD_EVIDENCE = {
+    "bubble_pod": {
+        "start_bubble_bps": -40.042,
+        "predicted_state": "TOWARD_PARITY",
+        "sigma_bps": 26.669,
+        "agreement_ratio": 0.4,
+        "bundle_id": "shadow-test-1",
+    },
+    "orderflow_rent_pod": {
+        "buy_sell_ratio_60m": 0.943,
+        "imbalance_60m": -0.0294,
+        "conditional_share_60m": 0.187,
+        "burst_intensity": 0.9126,
+        "offer_count_60m": 2658,
+    },
+    "herat_pod": {
+        "tom_minus_cash_bps": 103.807,
+        "tom_minus_today_bps": 0.0,
+        "active_patterns": [
+            {"code": "bear_usdt_gap_reopen", "title_fa": "گپ منفی تتر در بازگشایی / توقف هرات"}
+        ],
+        "ta_v1_rule_bps": 2.977,
+        "ta_v1_ens_bps": 2.754,
+        "mtf_trend_confluence": 0.0,
+    },
+    "structure_global_pod": {
+        "xauusd_forecast_bps": -1.489,
+        "xauusd_regime_fa": "رنج فشرده",
+        "xauusd_rsi_14": 49.695,
+        "tri_asset_alignment": 58.46,
+        "zones": {
+            "nearest_support": {"level": 3759.2767},
+            "nearest_resistance": {"level": 3770.3589},
+        },
+        "abshodeh_support": [{"level": 112_070_027.52}],
+        "abshodeh_resistance": [{"level": 114_476_850.09}],
+        "abshodeh_levels": {
+            "pdh": 113_700_000.0,
+            "pdl": 112_100_000.0,
+            "dist_session_vwap_bps": 27.724,
+        },
+    },
+    "price_anchor_pod": {
+        "joint_pred_toman": 113_818_170.38,
+        "joint_pred_ret_bps": 1.597,
+        "confluence_state": "NEUTRAL",
+        "risk_gate_status": "NORMAL",
+        "combination_tag": "60m_intraday_joint_v2_meta",
+        "ta_tf": "15m",
+        "gated_bubble_delta_bps": -0.085,
+    },
+    "xau_cloud_news_pod": {
+        "phase": 4,
+        "note_fa": "رزرو برای فاز ۴: اخبار لحظه‌ای جهانی و تحلیل کلاد اونس",
+    },
+}
+
+_POD_HEALTH_FIXTURE = (
+    ("bubble_pod", "پاد حباب و پاریتی", "اختلاف قیمت آبشده با پریتی", "OK", False, 145, 1.216),
+    ("orderflow_rent_pod", "پاد جریان سفارش و رانت", "فشار خرید و فروش آفرها", "OK", False, 145, 36.147),
+    ("herat_pod", "پاد دلار هرات (الگو + تکنیکال V2)", "الگوهای هرات و جریان تتر", "OK", False, 1345, 966.48),
+    ("structure_global_pod", "پاد ساختار جهانی و اونس", "رژیم اونس و حمایت/مقاومت", "OK", False, 1345, 199.326),
+    ("price_anchor_pod", "پاد لنگر قیمت (Joint V2 Meta)", "لنگر نقطه‌ای قیمت آبشده", "OK", False, 745, 0.392),
+    ("xau_cloud_news_pod", "پاد رزرو اونس و اخبار (فاز ۴)", "رزرو برای فاز ۴", "RESERVED", True, 0, 0.0),
+)
+
+
+def _pod_bus_document(now_epoch: int) -> dict:
+    health = [
+        {
+            "pod_name": name,
+            "label_fa": label,
+            "role_fa": role,
+            "status": status,
+            "optional": optional,
+            "last_tick_epoch": now_epoch,
+            "last_ok_epoch": now_epoch if status == "OK" else None,
+            "freshness_sec": freshness,
+            "latency_ms": latency,
+            "error_msg": "",
+            "version": "pod_bus_v1",
+        }
+        for name, label, role, status, optional, freshness, latency in _POD_HEALTH_FIXTURE
+    ]
+    signals = []
+    for item in health:
+        for horizon in ("30m", "60m", "240m"):
+            signals.append(
+                {
+                    "schema_version": "pod_bus_v1",
+                    "tick_epoch": now_epoch,
+                    "pod_name": item["pod_name"],
+                    "horizon": horizon,
+                    "status": item["status"],
+                    "direction": "DOWN" if horizon == "240m" else "UP",
+                    "strength": 0.21,
+                    "confidence": 0.62,
+                    "pred_bps": -6.22 if horizon == "240m" else 2.11,
+                    "pred_toman": -70_883.99 if horizon == "240m" else 24_032.46,
+                    "regime": "STABLE",
+                    "freshness_sec": item["freshness_sec"],
+                    "latency_ms": item["latency_ms"],
+                    "evidence": dict(_POD_EVIDENCE[item["pod_name"]]),
+                }
+            )
+    return {
+        "schema_version": "pod_bus_v1",
+        "tick_epoch": now_epoch,
+        "generated_at_utc": "2026-12-09T07:52:27+00:00",
+        "signals": signals,
+        "health": health,
+    }
+
+
+def _create_pod_orchestrator_dir(root: Path, *, now_epoch: int = 1796802745) -> Path:
+    """Minimal but schema-faithful pod-orchestrator artifact directory."""
+
+    root.mkdir(parents=True, exist_ok=True)
+    horizons = {
+        "30m": _pod_horizon_block(
+            "30m",
+            30,
+            now_epoch=now_epoch,
+            conflict_state="NEUTRAL_RANGE",
+            conflict_label_fa="رنج خنثی بدون فشار ساختاری",
+            divergence_gap_toman=-271.6,
+        ),
+        "60m": _pod_horizon_block(
+            "60m",
+            60,
+            now_epoch=now_epoch,
+            conflict_state="DIVERGENCE_BUBBLE_UP_DOLLAR_DOWN",
+            conflict_label_fa="واگرایی: حباب صعودی، دلار/اونس نزولی",
+            divergence_gap_toman=-51_043.55,
+        ),
+        "240m": _pod_horizon_block(
+            "240m",
+            240,
+            now_epoch=now_epoch,
+            conflict_state="ALIGNED_BEAR",
+            conflict_label_fa="هم‌سویی نزولی حباب و دلار/اونس",
+            divergence_gap_toman=59_503.0,
+        ),
+    }
+    scenarios = {
+        "schema_version": "pod_bus_v1",
+        "tick_epoch": now_epoch,
+        "generated_at_utc": "2026-12-09T07:52:27+00:00",
+        "market_snapshot": {
+            "origin_abshodeh_toman": 113_800_000.0,
+            "origin_parity_toman": 114_407_194.14,
+            "origin_herat_toman": 290_500.0,
+            "origin_xauusd": 3765.6,
+            "start_bubble_bps": -40.042,
+            "anchor_price_toman": 113_818_170.38,
+            "support_price_toman": 112_070_027.52,
+            "resistance_price_toman": 114_476_850.09,
+            "ta_v1_rule_bps": 2.977,
+            "active_patterns": ["گپ منفی تتر در بازگشایی / توقف هرات"],
+            "session_fa": "میان‌روز",
+        },
+        "pods_status": {
+            "bubble_pod": "OK",
+            "orderflow_rent_pod": "OK",
+            "herat_pod": "OK",
+            "structure_global_pod": "OK",
+            "price_anchor_pod": "OK",
+            "xau_cloud_news_pod": "RESERVED",
+        },
+        "horizons": horizons,
+        "packs": [horizons["30m"], horizons["60m"], horizons["240m"]],
+        "ai_mode": "GPU_AI_VERIFIED",
+        "ai_verified": 1,
+        "ai_model": "Qwen/Qwen2.5-3B-Instruct",
+        "gpu_latency_ms": 812.5,
+        "peak_vram_mib": 2225.71,
+        "rejection_reasons": [],
+        "headline_fa": "تصویر لحظه‌ای طلا: هم‌سویی حباب و دلار/اونس.",
+        "conflict_diagnosis_fa": "بیشترین فاصله مسیر حباب و دلار کوچک است.",
+        "pod_latency_ms": 123.4,
+    }
+    (root / "scenarios_latest.json").write_text(
+        json.dumps(scenarios, ensure_ascii=False), encoding="utf-8"
+    )
+    (root / "pod_bus_latest.json").write_text(
+        json.dumps(_pod_bus_document(now_epoch), ensure_ascii=False), encoding="utf-8"
+    )
+    empty_block = {
+        "n": 0,
+        "main_hit_rate": None,
+        "top2_hit_rate": None,
+        "main_band_coverage": None,
+        "mean_scenario_brier": None,
+        "anchor_mae_toman": None,
+        "zero_mae_toman": None,
+        "anchor_skill_pct": None,
+        "direction_accuracy": None,
+    }
+    replay = {
+        "generated_at_utc": "2026-12-09T07:52:27+00:00",
+        "cutoff_epoch": now_epoch - 259_200,
+        "horizons": ["60m", "240m"],
+        "uniform_brier_baseline": 0.6667,
+        "status": "OK",
+        "n_rows": 3074,
+        "overall": {
+            "n": 3074,
+            "main_hit_rate": 0.6623,
+            "top2_hit_rate": 0.8634,
+            "main_band_coverage": 0.7840,
+            "mean_scenario_brier": 0.5598,
+            "anchor_mae_toman": 462_415.21,
+            "zero_mae_toman": 480_042.29,
+            "anchor_skill_pct": 3.672,
+            "direction_accuracy": 0.5164,
+        },
+        "by_horizon": {
+            "60m": {
+                "n": 1537,
+                "main_hit_rate": 0.7996,
+                "top2_hit_rate": 0.9343,
+                "main_band_coverage": 0.8009,
+                "mean_scenario_brier": 0.5038,
+                "anchor_mae_toman": 291_382.18,
+                "zero_mae_toman": 299_076.12,
+                "anchor_skill_pct": 2.5726,
+                "direction_accuracy": 0.5127,
+            },
+            "240m": {
+                "n": 1537,
+                "main_hit_rate": 0.5250,
+                "top2_hit_rate": 0.7925,
+                "main_band_coverage": 0.7671,
+                "mean_scenario_brier": 0.6158,
+                "anchor_mae_toman": 633_448.25,
+                "zero_mae_toman": 661_008.46,
+                "anchor_skill_pct": 4.1694,
+                "direction_accuracy": 0.5171,
+            },
+        },
+        "by_conflict_state": {
+            "ALIGNED": {
+                "n": 760,
+                "main_hit_rate": 0.5053,
+                "top2_hit_rate": 0.8737,
+                "main_band_coverage": 0.7474,
+                "mean_scenario_brier": 0.6050,
+                "anchor_mae_toman": 540_083.87,
+                "zero_mae_toman": 560_881.58,
+                "anchor_skill_pct": 3.7080,
+                "direction_accuracy": 0.5330,
+            },
+            "DIVERGENCE": {
+                "n": 640,
+                "main_hit_rate": 0.3938,
+                "top2_hit_rate": 0.6984,
+                "main_band_coverage": 0.7813,
+                "mean_scenario_brier": 0.6634,
+                "anchor_mae_toman": 589_625.25,
+                "zero_mae_toman": 615_593.75,
+                "anchor_skill_pct": 4.2184,
+                "direction_accuracy": 0.4329,
+            },
+            "NEUTRAL": {
+                "n": 1674,
+                "main_hit_rate": 0.8363,
+                "top2_hit_rate": 0.9217,
+                "main_band_coverage": 0.8017,
+                "mean_scenario_brier": 0.4997,
+                "anchor_mae_toman": 378_518.80,
+                "zero_mae_toman": 391_517.32,
+                "anchor_skill_pct": 3.3200,
+                "direction_accuracy": 0.6316,
+            },
+        },
+        "conflict_mix": {
+            "ALIGNED_BULL": 468,
+            "ALIGNED_BEAR": 292,
+            "DIVERGENCE_BUBBLE_UP_DOLLAR_DOWN": 255,
+            "DIVERGENCE_BUBBLE_DOWN_DOLLAR_UP": 385,
+            "NEUTRAL_RANGE": 1674,
+        },
+        "brier_edge_vs_uniform": 0.1069,
+    }
+    (root / "pod_replay_10d_report.json").write_text(
+        json.dumps(replay, ensure_ascii=False), encoding="utf-8"
+    )
+    (root / "scoreboard.json").write_text(
+        json.dumps(
+            {
+                "lookback_hours": 168,
+                "generated_at_utc": "2026-12-09T07:52:27+00:00",
+                "window_start_epoch": now_epoch - 168 * 3600,
+                "settled": 0,
+                "pending_matured": 0,
+                "overall": dict(empty_block),
+                "by_horizon": {
+                    "30m": dict(empty_block),
+                    "60m": dict(empty_block),
+                    "240m": dict(empty_block),
+                },
+                "by_conflict_state": {
+                    "ALIGNED": dict(empty_block),
+                    "DIVERGENCE": dict(empty_block),
+                    "NEUTRAL": dict(empty_block),
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    conn = sqlite3.connect(root / "scenario_ledger.sqlite3")
+    try:
+        conn.executescript(POD_LEDGER_SCHEMA)
+        _insert_pod_forecast(
+            conn,
+            tick_epoch=now_epoch,
+            horizon="60m",
+            minutes=60,
+            conflict_state="DIVERGENCE_BUBBLE_UP_DOLLAR_DOWN",
+            main_target_toman=113_900_000.0,
+            matured_at_utc="2026-12-09T08:52:27+00:00",
+            matched_bar_epoch=now_epoch + 3600,
+            actual_abshodeh_toman=113_950_000.0,
+            actual_ret_bps=12.4,
+            winning_scenario_id="SCENARIO_A_MAIN",
+            main_hit=1,
+            top2_hit=1,
+            in_main_band=1,
+            scenario_brier=0.31,
+            anchor_abs_err_toman=90_000.0,
+            zero_abs_err_toman=180_000.0,
+        )
+        _insert_pod_forecast(
+            conn,
+            tick_epoch=now_epoch,
+            horizon="240m",
+            minutes=240,
+            conflict_state="ALIGNED_BEAR",
+            main_target_toman=113_757_885.34,
+            matured_at_utc="2026-12-09T12:52:27+00:00",
+            matched_bar_epoch=now_epoch + 14_400,
+            actual_abshodeh_toman=113_400_000.0,
+            actual_ret_bps=-22.0,
+            winning_scenario_id="SCENARIO_C_RISK",
+            main_hit=0,
+            top2_hit=1,
+            in_main_band=0,
+            scenario_brier=0.52,
+            anchor_abs_err_toman=310_000.0,
+            zero_abs_err_toman=640_000.0,
+        )
+        _insert_pod_forecast(
+            conn,
+            tick_epoch=now_epoch,
+            horizon="30m",
+            minutes=30,
+            conflict_state="NEUTRAL_RANGE",
+            main_target_toman=113_809_085.19,
+        )
+        _insert_pod_forecast(
+            conn,
+            tick_epoch=now_epoch - 400 * 3600,
+            horizon="60m",
+            minutes=60,
+            conflict_state="ALIGNED_BULL",
+            matured_at_utc="2026-11-24T09:00:00+00:00",
+            matched_bar_epoch=now_epoch - 400 * 3600 + 3600,
+            actual_abshodeh_toman=113_000_000.0,
+            actual_ret_bps=5.0,
+            main_hit=1,
+            top2_hit=1,
+            in_main_band=1,
+            scenario_brier=0.2,
+            anchor_abs_err_toman=10_000.0,
+            zero_abs_err_toman=20_000.0,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return root
+
+
+class PodScenariosDashboardTests(_ChartsDashboardCase):
+    """Read-only Phase 3 ``/pod-scenarios`` command room route + renderer."""
+
+    def test_pod_scenarios_route_and_data_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            empty_dir = Path(tmp) / "empty-pod"
+            empty_dir.mkdir()
+            with mock.patch.dict(
+                os.environ, {"POD_ORCHESTRATOR_DIR": str(empty_dir)}
+            ):
+                html_handler = self.handler()
+                html_handler.path = "/estimate/pod-scenarios"
+                html_handler.do_GET()
+                status, content_type, _length = html_handler._headers.call_args.args[:3]
+                self.assertEqual(status, 200)
+                self.assertEqual(content_type, "text/html; charset=utf-8")
+                self.assertEqual(
+                    html_handler._headers.call_args.kwargs.get("extra_headers"),
+                    {"Cache-Control": "no-store"},
+                )
+                unavailable_html = html_handler.wfile.getvalue().decode("utf-8")
+                self.assertIn(
+                    "اتاق فرمان پادهای تخصصی و سناریوهای مرکزی", unavailable_html
+                )
+                self.assertIn('id="pod-scenarios-root"', unavailable_html)
+                self.assertIn("اتاق فرمان پادها در دسترس نیست", unavailable_html)
+
+                data_handler = self.handler()
+                data_handler.path = "/estimate/pod-scenarios/data.json"
+                data_handler.do_GET()
+                status, content_type, _length = data_handler._headers.call_args.args[:3]
+                self.assertEqual(status, 200)
+                self.assertEqual(content_type, "application/json; charset=utf-8")
+                unavailable_payload = json.loads(
+                    data_handler.wfile.getvalue().decode("utf-8")
+                )
+                self.assertFalse(unavailable_payload["available"])
+                self.assertTrue(unavailable_payload["reason_fa"])
+                self.assertEqual(unavailable_payload["pod_dir"], str(empty_dir))
+                self.assertEqual(unavailable_payload["pods"], [])
+
+                anonymous = self.handler(token=None)
+                anonymous.path = "/estimate/pod-scenarios/data.json"
+                anonymous.do_GET()
+                self.assertEqual(
+                    anonymous.wfile.getvalue(), b'{"error":"unauthorized"}'
+                )
+
+                short = self.handler()
+                short._redirect = mock.Mock()
+                short.path = "/pod-scenarios"
+                short.do_GET()
+                short._redirect.assert_called_once_with("/estimate/pod-scenarios")
+
+            pod_dir = _create_pod_orchestrator_dir(Path(tmp) / "pod-orchestrator")
+            with mock.patch.dict(
+                os.environ, {"POD_ORCHESTRATOR_DIR": str(pod_dir)}
+            ):
+                page_handler = self.handler()
+                page_handler.path = "/estimate/pod-scenarios"
+                page_handler.do_GET()
+                status, content_type, _length = page_handler._headers.call_args.args[:3]
+                self.assertEqual(status, 200)
+                self.assertEqual(content_type, "text/html; charset=utf-8")
+                page = page_handler.wfile.getvalue().decode("utf-8")
+                self.assertIn("پاد حباب", page)
+                self.assertIn("پاد جریان آفر و رانت", page)
+                self.assertIn("پاد لنگر قیمت آبشده", page)
+                self.assertIn("رزرو فاز ۴", page)
+                self.assertIn('id="pod-body"', page)
+                self.assertIn('id="pod-refresh-btn"', page)
+                self.assertIn(
+                    'data-pod-data-url="/estimate/pod-scenarios/data.json"', page
+                )
+                self.assertIn('id="pod-back-link"', page)
+                self.assertIn('href="/estimate/bubble-shadow"', page)
+                self.assertEqual(page.count("</script>"), 1)
+
+                payload_handler = self.handler()
+                payload_handler.path = "/estimate/pod-scenarios/data.json"
+                payload_handler.do_GET()
+                status, content_type, _length = payload_handler._headers.call_args.args[:3]
+                self.assertEqual(status, 200)
+                self.assertEqual(content_type, "application/json; charset=utf-8")
+                self.assertEqual(
+                    payload_handler._headers.call_args.kwargs.get("extra_headers"),
+                    {"Cache-Control": "no-store"},
+                )
+                payload = json.loads(payload_handler.wfile.getvalue().decode("utf-8"))
+                self.assertTrue(payload["available"])
+                self.assertEqual(payload["ai_mode"], "GPU_AI_VERIFIED")
+                self.assertEqual(payload["ai_verified"], 1)
+                self.assertEqual(payload["ai_model"], "Qwen/Qwen2.5-3B-Instruct")
+                self.assertEqual(payload["active_horizon"], "60m")
+                self.assertEqual(payload["pod_dir"], str(pod_dir))
+                self.assertEqual(payload["market_snapshot"]["herat_toman"], 290_500.0)
+
+                self.assertEqual(len(payload["pods"]), 6)
+                pods_by_name = {pod["pod_name"]: pod for pod in payload["pods"]}
+                self.assertTrue(pods_by_name["xau_cloud_news_pod"]["reserved"])
+                self.assertEqual(
+                    pods_by_name["xau_cloud_news_pod"]["status"], "RESERVED"
+                )
+                self.assertEqual(pods_by_name["bubble_pod"]["title_fa"], "پاد حباب")
+                self.assertIn("60m", pods_by_name["bubble_pod"]["horizons"])
+                orderflow_bullets = pods_by_name["orderflow_rent_pod"][
+                    "evidence_bullets"
+                ]
+                self.assertTrue(
+                    any("نسبت خرید/فروش" in bullet for bullet in orderflow_bullets)
+                )
+                structure_bullets = pods_by_name["structure_global_pod"][
+                    "evidence_bullets"
+                ]
+                self.assertTrue(
+                    any("پیش‌بینی اونس" in bullet for bullet in structure_bullets)
+                )
+
+                horizons = payload["horizons"]
+                self.assertEqual(sorted(horizons), ["240m", "30m", "60m"])
+                active_block = horizons["60m"]
+                self.assertTrue(active_block["conflict_is_divergence"])
+                self.assertEqual(
+                    active_block["conflict_label_fa"],
+                    "واگرایی: حباب صعودی، دلار/اونس نزولی",
+                )
+                self.assertEqual(
+                    [item["role"] for item in active_block["scenarios"]],
+                    ["main", "alt", "risk"],
+                )
+                self.assertEqual(active_block["scenarios"][0]["role_label_fa"], "اصلی")
+                self.assertEqual(
+                    active_block["scenarios"][0]["trader_action_fa"],
+                    "خرید پله‌ای در بازگشت به حمایت.",
+                )
+
+                ledger = payload["ledger"]
+                self.assertTrue(ledger["available"])
+                self.assertEqual(ledger["total_rows"], 3)
+                self.assertEqual(ledger["settled_rows"], 2)
+                self.assertAlmostEqual(ledger["main_hit_rate"], 0.5)
+                self.assertAlmostEqual(ledger["band_coverage"], 0.5)
+                self.assertAlmostEqual(ledger["mean_brier"], 0.415)
+                self.assertAlmostEqual(ledger["anchor_mae_toman"], 200_000.0)
+                self.assertAlmostEqual(ledger["zero_mae_toman"], 410_000.0)
+                self.assertAlmostEqual(ledger["anchor_skill_pct"], 51.2195, places=3)
+                self.assertAlmostEqual(ledger["direction_accuracy"], 0.5)
+                divergence_group = ledger["aligned_vs_divergence"]["DIVERGENCE"]
+                self.assertAlmostEqual(divergence_group["main_hit_rate"], 1.0)
+                aligned_group = ledger["aligned_vs_divergence"]["ALIGNED"]
+                self.assertAlmostEqual(aligned_group["main_hit_rate"], 0.0)
+                self.assertEqual(len(ledger["recent_history"]), 2)
+                self.assertEqual(
+                    {row["horizon"] for row in ledger["recent_history"]},
+                    {"60m", "240m"},
+                )
+
+                replay = payload["replay"]
+                self.assertTrue(replay["available"])
+                self.assertEqual(replay["n_rows"], 3074)
+                self.assertAlmostEqual(replay["overall"]["main_hit_rate"], 0.6623)
+                self.assertAlmostEqual(
+                    replay["by_conflict_state"]["DIVERGENCE"]["anchor_mae_toman"],
+                    589_625.25,
+                )
+                self.assertEqual(
+                    replay["conflict_mix"]["DIVERGENCE_BUBBLE_DOWN_DOLLAR_UP"], 385
+                )
+                self.assertTrue(payload["scoreboard"]["available"])
+
+        tab_page = self.live_server.render_page(
+            self.state,
+            page="bubble_shadow",
+            charts_path="/estimate/charts",
+            charts_data_path="/estimate/charts/data.json",
+            bubble_shadow_path="/estimate/bubble-shadow",
+            bubble_shadow_data_path="/estimate/bubble-shadow/data.json",
+        ).decode("utf-8")
+        self.assertIn('id="bs-pod-scenarios-link"', tab_page)
+        self.assertIn('href="/estimate/pod-scenarios"', tab_page)
+        self.assertIn("اتاق فرمان پادها و سناریوها", tab_page)
+
+    def test_node_check_accepts_pod_scenarios_script(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not installed")
+        root = Path(tempfile.mkdtemp(prefix="pod-scenarios-js-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        with tempfile.TemporaryDirectory() as tmp:
+            populated = load_pod_scenarios_payload(
+                _create_pod_orchestrator_dir(Path(tmp) / "pod-orchestrator")
+            )
+            missing_dir = Path(tmp) / "missing-pod"
+            missing_dir.mkdir()
+            unavailable = load_pod_scenarios_payload(missing_dir)
+
+        for name, payload in (
+            ("pod-scenarios.js", populated),
+            ("pod-scenarios-unavailable.js", unavailable),
+        ):
+            page = render_pod_scenarios_page(
+                "/estimate/pod-scenarios/data.json",
+                payload,
+                home_url="/estimate/bubble-shadow",
+            )
+            self.assertEqual(page.count("</script>"), 1)
+            script = page.split("<script>", 1)[1].split("</script>", 1)[0]
+            script_path = root / name
+            script_path.write_text(script, encoding="utf-8")
+            result = subprocess.run(
+                [node, "--check", str(script_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, f"{name}: {result.stderr}")
+
+        sneaky = render_pod_scenarios_page(
+            "/x",
+            {
+                "available": True,
+                "headline_fa": "</script><b>bad</b>",
+                "pods": [],
+            },
+        )
+        self.assertEqual(sneaky.count("</script>"), 1)
+        self.assertIn("<\\/script>", sneaky)
+
+
+
+
+
+
+
+
+
 
 
 if __name__ == "__main__":

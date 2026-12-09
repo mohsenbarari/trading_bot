@@ -1,0 +1,956 @@
+"""Pure-stdlib HTML renderer for the read-only Phase 3 ``/pod-scenarios`` page.
+
+Only the Python standard library is imported (``html``/``json``/``typing``)
+because the operator dashboard runs under system ``python3``. All JavaScript is
+classic (non-module) inline script that passes ``node --check`` cleanly, and no
+external CDN/font assets are referenced.
+"""
+
+from __future__ import annotations
+
+import html
+import json
+from typing import Any, Mapping
+
+POD_SCENARIOS_CSS = """
+:root {
+  --pod-bg: #070b14;
+  --pod-card: #0f172a;
+  --pod-card-2: #111c33;
+  --pod-line: rgba(148, 163, 184, 0.22);
+  --pod-text: #e2e8f0;
+  --pod-muted: #94a3b8;
+  --pod-emerald: #34d399;
+  --pod-amber: #fbbf24;
+  --pod-rose: #fb7185;
+  --pod-sky: #38bdf8;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  padding: 0;
+  background: var(--pod-bg);
+  color: var(--pod-text);
+  font-family: Vazirmatn, "Vazir", Tahoma, "Segoe UI", sans-serif;
+  font-size: 14px;
+  line-height: 1.7;
+}
+a { color: var(--pod-sky); text-decoration: none; }
+a:hover { text-decoration: underline; }
+.pod-shell { max-width: 1480px; margin: 0 auto; padding: 18px 16px 40px; }
+.pod-header {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  justify-content: space-between;
+  align-items: flex-start;
+  background: linear-gradient(135deg, #0f172a, #0b1324 60%, #0f172a);
+  border: 1px solid var(--pod-line);
+  border-radius: 18px;
+  padding: 18px 20px;
+  margin-bottom: 16px;
+}
+.pod-kicker { color: var(--pod-muted); font-size: 12px; letter-spacing: 0.2px; }
+.pod-header h1 { margin: 6px 0 4px; font-size: 22px; line-height: 1.5; }
+.pod-sub { margin: 0; color: var(--pod-muted); font-size: 13px; }
+.pod-header-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  justify-content: flex-end;
+  max-width: 560px;
+}
+.pod-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border-radius: 999px;
+  border: 1px solid var(--pod-line);
+  background: rgba(15, 23, 42, 0.72);
+  color: var(--pod-text);
+  padding: 5px 12px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.pod-pill-muted { color: var(--pod-muted); }
+.pod-pill-gpu {
+  border-color: rgba(52, 211, 153, 0.5);
+  background: rgba(16, 185, 129, 0.16);
+  color: #a7f3d0;
+}
+.pod-pill-cpu {
+  border-color: rgba(251, 191, 36, 0.45);
+  background: rgba(251, 191, 36, 0.12);
+  color: #fde68a;
+}
+.pod-refresh {
+  cursor: pointer;
+  border-radius: 999px;
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  background: rgba(56, 189, 248, 0.14);
+  color: #bae6fd;
+  padding: 6px 16px;
+  font-family: inherit;
+  font-size: 12px;
+}
+.pod-refresh:disabled { opacity: 0.6; cursor: progress; }
+.pod-back {
+  border-radius: 999px;
+  border: 1px solid var(--pod-line);
+  padding: 6px 14px;
+  font-size: 12px;
+}
+.pod-section-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 26px 0 12px;
+  font-size: 16px;
+}
+.pod-section-title::before {
+  content: "";
+  width: 6px;
+  height: 18px;
+  border-radius: 4px;
+  background: linear-gradient(180deg, var(--pod-sky), var(--pod-emerald));
+}
+.pod-card {
+  background: var(--pod-card);
+  border: 1px solid var(--pod-line);
+  border-radius: 16px;
+  padding: 16px;
+}
+.pod-loading { color: var(--pod-muted); text-align: center; }
+.pod-market-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+}
+.pod-market-cell {
+  background: var(--pod-card);
+  border: 1px solid var(--pod-line);
+  border-radius: 14px;
+  padding: 12px 14px;
+}
+.pod-market-label { color: var(--pod-muted); font-size: 12px; }
+.pod-market-value { font-size: 17px; font-weight: 700; margin-top: 2px; direction: ltr; text-align: right; }
+.pod-alert {
+  border-radius: 16px;
+  padding: 14px 18px;
+  margin-bottom: 6px;
+  border: 1px solid var(--pod-line);
+  background: var(--pod-card);
+}
+.pod-alert.is-warning {
+  border-color: rgba(251, 113, 133, 0.55);
+  background: linear-gradient(135deg, rgba(251, 113, 133, 0.16), rgba(15, 23, 42, 0.9));
+}
+.pod-alert.is-calm {
+  border-color: rgba(52, 211, 153, 0.45);
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.14), rgba(15, 23, 42, 0.9));
+}
+.pod-alert-head { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.pod-alert-title { font-size: 15px; font-weight: 700; }
+.pod-alert-state { font-size: 11px; color: var(--pod-muted); direction: ltr; }
+.pod-alert-body { margin: 8px 0 0; color: var(--pod-text); font-size: 13px; }
+.pod-alert-body + .pod-alert-body { margin-top: 6px; color: var(--pod-muted); }
+.pod-pod-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(285px, 1fr));
+  gap: 12px;
+}
+.pod-pod-card { display: flex; flex-direction: column; gap: 8px; }
+.pod-pod-card.is-reserved {
+  border-style: dashed;
+  border-color: rgba(148, 163, 184, 0.35);
+  opacity: 0.72;
+}
+.pod-pod-head { display: flex; justify-content: space-between; gap: 8px; align-items: flex-start; }
+.pod-pod-title { font-size: 15px; font-weight: 700; }
+.pod-pod-role { color: var(--pod-muted); font-size: 12px; min-height: 18px; }
+.pod-status {
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 11px;
+  border: 1px solid var(--pod-line);
+  white-space: nowrap;
+}
+.pod-status-ok { color: #a7f3d0; border-color: rgba(52, 211, 153, 0.45); background: rgba(16, 185, 129, 0.14); }
+.pod-status-stale { color: #fde68a; border-color: rgba(251, 191, 36, 0.4); background: rgba(251, 191, 36, 0.12); }
+.pod-status-reserved { color: #cbd5f5; border-color: rgba(148, 163, 184, 0.4); background: rgba(148, 163, 184, 0.12); }
+.pod-status-error { color: #fecdd3; border-color: rgba(251, 113, 133, 0.5); background: rgba(251, 113, 133, 0.16); }
+.pod-reserved-badge {
+  align-self: flex-start;
+  font-size: 11px;
+  border-radius: 999px;
+  padding: 2px 10px;
+  border: 1px dashed rgba(148, 163, 184, 0.5);
+  color: var(--pod-muted);
+}
+.pod-dir-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.pod-dir {
+  border-radius: 10px;
+  padding: 3px 10px;
+  font-size: 12px;
+  font-weight: 700;
+  border: 1px solid var(--pod-line);
+}
+.pod-dir-up { color: #a7f3d0; border-color: rgba(52, 211, 153, 0.45); background: rgba(16, 185, 129, 0.14); }
+.pod-dir-down { color: #fecdd3; border-color: rgba(251, 113, 133, 0.5); background: rgba(251, 113, 133, 0.16); }
+.pod-dir-flat { color: #cbd5f5; border-color: rgba(148, 163, 184, 0.4); background: rgba(148, 163, 184, 0.12); }
+.pod-move { font-size: 12px; color: var(--pod-muted); direction: ltr; }
+.pod-bar { height: 7px; border-radius: 999px; background: rgba(148, 163, 184, 0.18); overflow: hidden; }
+.pod-bar > span { display: block; height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--pod-sky), var(--pod-emerald)); }
+.pod-bar-note { display: flex; justify-content: space-between; font-size: 11px; color: var(--pod-muted); }
+.pod-bullets { margin: 0; padding-inline-start: 18px; color: var(--pod-muted); font-size: 12px; }
+.pod-bullets li { margin-bottom: 2px; }
+.pod-bullets li::marker { color: var(--pod-sky); }
+.pod-horizon-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+.pod-tab {
+  cursor: pointer;
+  border-radius: 999px;
+  border: 1px solid var(--pod-line);
+  background: var(--pod-card);
+  color: var(--pod-text);
+  padding: 6px 18px;
+  font-family: inherit;
+  font-size: 13px;
+}
+.pod-tab.is-active {
+  border-color: rgba(56, 189, 248, 0.6);
+  background: rgba(56, 189, 248, 0.16);
+  color: #bae6fd;
+}
+.pod-horizon-meta { color: var(--pod-muted); font-size: 12px; margin-bottom: 12px; }
+.pod-scenario-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 12px; }
+.pod-scenario { display: flex; flex-direction: column; gap: 8px; }
+.pod-scenario-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.pod-role {
+  border-radius: 999px;
+  padding: 3px 12px;
+  font-size: 11px;
+  border: 1px solid var(--pod-line);
+  color: var(--pod-muted);
+}
+.pod-role-main { color: #bae6fd; border-color: rgba(56, 189, 248, 0.5); background: rgba(56, 189, 248, 0.14); }
+.pod-role-alt { color: #fde68a; border-color: rgba(251, 191, 36, 0.4); background: rgba(251, 191, 36, 0.12); }
+.pod-role-risk { color: #fecdd3; border-color: rgba(251, 113, 133, 0.5); background: rgba(251, 113, 133, 0.16); }
+.pod-scenario-title { font-size: 15px; font-weight: 700; }
+.pod-prob-row { display: flex; justify-content: space-between; align-items: baseline; font-size: 12px; color: var(--pod-muted); }
+.pod-prob-value { font-size: 15px; font-weight: 700; color: var(--pod-text); }
+.pod-target { font-size: 18px; font-weight: 700; direction: ltr; text-align: right; }
+.pod-delta { font-size: 12px; color: var(--pod-muted); direction: ltr; text-align: right; }
+.pod-range { position: relative; height: 26px; margin-top: 4px; }
+.pod-range-track {
+  position: absolute; inset-inline: 0; top: 10px; height: 6px;
+  border-radius: 999px; background: rgba(148, 163, 184, 0.2);
+}
+.pod-range-marker {
+  position: absolute; top: 4px; width: 3px; height: 18px; border-radius: 2px;
+  background: var(--pod-text); transform: translateX(-50%);
+}
+.pod-range-marker.is-target { background: var(--pod-emerald); }
+.pod-range-labels { display: flex; justify-content: space-between; font-size: 11px; color: var(--pod-muted); direction: ltr; }
+.pod-kv { display: grid; grid-template-columns: 108px 1fr; gap: 4px 8px; font-size: 12px; }
+.pod-kv dt { color: var(--pod-muted); }
+.pod-kv dd { margin: 0; }
+.pod-trap { color: #fda4af; font-size: 12px; }
+.pod-score-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 12px; }
+.pod-panel { background: var(--pod-card); border: 1px solid var(--pod-line); border-radius: 16px; padding: 16px; }
+.pod-panel h2 { margin: 0 0 4px; font-size: 15px; }
+.pod-panel-sub { margin: 0 0 12px; color: var(--pod-muted); font-size: 12px; }
+.pod-metric-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; margin-bottom: 12px; }
+.pod-metric { border: 1px solid var(--pod-line); border-radius: 12px; padding: 8px 10px; background: var(--pod-card-2); }
+.pod-metric-label { color: var(--pod-muted); font-size: 11px; }
+.pod-metric-value { font-size: 15px; font-weight: 700; direction: ltr; text-align: right; }
+.pod-table-wrap { overflow-x: auto; }
+.pod-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.pod-table th, .pod-table td { padding: 6px 8px; border-bottom: 1px solid var(--pod-line); text-align: right; white-space: nowrap; }
+.pod-table th { color: var(--pod-muted); font-weight: 600; }
+.pod-table td.is-num { direction: ltr; text-align: right; }
+.pod-hit-yes { color: #a7f3d0; }
+.pod-hit-no { color: #fecdd3; }
+.pod-hit-none { color: var(--pod-muted); }
+.pod-empty { color: var(--pod-muted); font-size: 12px; padding: 10px 0; }
+.pod-unavailable { border: 1px dashed rgba(251, 191, 36, 0.45); background: rgba(251, 191, 36, 0.08); border-radius: 16px; padding: 18px; }
+.pod-unavailable h2 { margin: 0 0 6px; font-size: 16px; }
+.pod-unavailable p { margin: 0 0 10px; color: var(--pod-muted); font-size: 13px; }
+.pod-footer { margin-top: 26px; color: var(--pod-muted); font-size: 11px; text-align: center; }
+@media (max-width: 720px) {
+  .pod-header { flex-direction: column; }
+  .pod-header-meta { justify-content: flex-start; }
+  .pod-score-grid { grid-template-columns: 1fr; }
+}
+"""
+
+POD_SCENARIOS_JS = r"""
+(function () {
+  "use strict";
+
+  var MISSING = "—";
+  var HORIZON_LABELS = { "30m": "۳۰ دقیقه", "60m": "۱ ساعت", "240m": "۴ ساعت" };
+  var DIRECTION_LABELS = { UP: "صعودی", DOWN: "نزولی", FLAT: "خنثی", RANGE: "رنج" };
+  var DIRECTION_ARROWS = { UP: "▲", DOWN: "▼", FLAT: "◆", RANGE: "≈" };
+  var ROLE_LABELS = { main: "اصلی", alt: "جایگزین", risk: "ریسک/ابطال" };
+  var STATUS_CLASS = {
+    OK: "pod-status-ok",
+    STALE: "pod-status-stale",
+    RESERVED: "pod-status-reserved",
+    ERROR: "pod-status-error",
+    DISABLED: "pod-status-error",
+    UNKNOWN: "pod-status-reserved"
+  };
+  var CONFLICT_GROUP_LABELS = {
+    ALIGNED: "هم‌سو (ALIGNED)",
+    DIVERGENCE: "واگرایی (DIVERGENCE)",
+    NEUTRAL: "خنثی (NEUTRAL)"
+  };
+
+  var root = document.getElementById("pod-scenarios-root");
+  var DATA_URL = root ? (root.getAttribute("data-pod-data-url") || "") : "";
+  var backLink = document.getElementById("pod-back-link");
+  var BACK_URL = backLink ? (backLink.getAttribute("href") || "./bubble-shadow") : "./bubble-shadow";
+  var INITIAL_DATA = __INITIAL_DATA__;
+
+  var state = { payload: INITIAL_DATA, horizon: "" };
+
+  function esc(value) {
+    return String(value === null || value === undefined ? "" : value)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function isNumber(value) {
+    return value !== null && value !== undefined && value !== "" && isFinite(Number(value));
+  }
+
+  function faNumber(value, digits) {
+    var number = Number(value);
+    if (!isFinite(number)) { return MISSING; }
+    var places = typeof digits === "number" ? digits : 0;
+    return number.toLocaleString("fa-IR", {
+      minimumFractionDigits: places,
+      maximumFractionDigits: places
+    });
+  }
+
+  function faSigned(value, digits, unit) {
+    var number = Number(value);
+    if (!isFinite(number)) { return MISSING; }
+    var places = typeof digits === "number" ? digits : 1;
+    var prefix = number > 0 ? "+" : "";
+    return prefix + faNumber(number, places) + (unit ? " " + unit : "");
+  }
+
+  function faPct(ratio, digits) {
+    var number = Number(ratio);
+    if (!isFinite(number)) { return MISSING; }
+    return faNumber(number * 100, typeof digits === "number" ? digits : 1) + "٪";
+  }
+
+  function toman(value) {
+    var number = Number(value);
+    if (!isFinite(number)) { return MISSING; }
+    return faNumber(number, 0) + " تومان";
+  }
+
+  function directionClass(direction) {
+    if (direction === "UP") { return "pod-dir-up"; }
+    if (direction === "DOWN") { return "pod-dir-down"; }
+    return "pod-dir-flat";
+  }
+
+  function directionLabel(direction) {
+    return DIRECTION_LABELS[direction] || DIRECTION_LABELS.FLAT;
+  }
+
+  function directionArrow(direction) {
+    return DIRECTION_ARROWS[direction] || DIRECTION_ARROWS.FLAT;
+  }
+
+  function hitBadge(value) {
+    if (value === null || value === undefined) {
+      return '<span class="pod-hit-none">—</span>';
+    }
+    if (Number(value) === 1) {
+      return '<span class="pod-hit-yes">✓</span>';
+    }
+    return '<span class="pod-hit-no">✗</span>';
+  }
+
+  function renderHeader(payload) {
+    if (!payload) { return; }
+    var gpu = payload.ai_mode === "GPU_AI_VERIFIED";
+    var badge = document.getElementById("pod-ai-badge");
+    var generated = document.getElementById("pod-generated-pill");
+    var aiMeta = document.getElementById("pod-ai-meta-pill");
+    if (badge) {
+      badge.className = "pod-pill " + (gpu ? "pod-pill-gpu" : "pod-pill-cpu");
+      badge.textContent = gpu
+        ? "هوش مصنوعی GPU تاییدشده (RTX 3050 Ti)"
+        : "حالت پایدار CPU ۲۴/۷";
+    }
+    if (generated) {
+      generated.textContent = "آخرین تیک: " + (payload.generated_jalali || MISSING);
+    }
+    if (aiMeta) {
+      var parts = ["مدل: " + (payload.ai_model || "CPU")];
+      if (gpu || isNumber(payload.gpu_latency_ms)) {
+        parts.push("تاخیر GPU: " + faNumber(payload.gpu_latency_ms, 0) + "ms");
+      }
+      if (isNumber(payload.peak_vram_mib) && Number(payload.peak_vram_mib) > 0) {
+        parts.push("VRAM: " + faNumber(payload.peak_vram_mib, 0) + "MiB");
+      }
+      aiMeta.textContent = parts.join(" · ");
+    }
+  }
+
+  function renderUnavailable(payload) {
+    var reason = payload && payload.reason_fa
+      ? payload.reason_fa
+      : "دادهٔ زندهٔ اتاق فرمان پادها در دسترس نیست.";
+    var podDir = payload && payload.pod_dir ? String(payload.pod_dir) : "";
+    var html = '<section class="pod-unavailable">';
+    html += "<h2>اتاق فرمان پادها در دسترس نیست</h2>";
+    html += "<p>" + esc(reason) + "</p>";
+    if (podDir) {
+      html += '<p>مسیر داده: <span dir="ltr">' + esc(podDir) + "</span></p>";
+    }
+    html += '<a href="' + esc(BACK_URL) + '" id="pod-unavailable-back">بازگشت به تب ۴ حباب ↗</a>';
+    html += "</section>";
+    return html;
+  }
+
+  function renderMarketStrip(payload) {
+    var market = payload.market_snapshot || {};
+    var bubble = toman(market.bubble_toman) + " / " + faSigned(market.bubble_bps, 1, "bps");
+    var cells = [
+      ["آبشده فردایی", toman(market.abshodeh_toman)],
+      ["پریتی", toman(market.parity_toman)],
+      ["حباب فعلی (تومان / bps)", bubble],
+      ["دلار هرات", toman(market.herat_toman)],
+      ["اونس جهانی (XAUUSD)", faNumber(market.xauusd, 1) + " دلار"]
+    ];
+    var html = '<section class="pod-market-strip">';
+    for (var i = 0; i < cells.length; i += 1) {
+      html += '<div class="pod-market-cell">';
+      html += '<div class="pod-market-label">' + esc(cells[i][0]) + "</div>";
+      html += '<div class="pod-market-value">' + esc(cells[i][1]) + "</div>";
+      html += "</div>";
+    }
+    html += "</section>";
+    return html;
+  }
+
+  function renderAlert(payload, block) {
+    block = block || {};
+    var stateKey = block.conflict_state || "NEUTRAL_RANGE";
+    var isDivergence = block.conflict_is_divergence === true || stateKey.indexOf("DIVERGENCE") === 0;
+    var title = isDivergence
+      ? "هشدار حلقه واگرایی (جنگ حباب و دلار)"
+      : (stateKey.indexOf("ALIGNED") === 0 ? "هم‌سویی کامل" : "رنج خنثی بدون فشار ساختاری");
+    var label = block.conflict_label_fa || stateKey;
+    var html = '<section class="pod-alert ' + (isDivergence ? "is-warning" : "is-calm") + '">';
+    html += '<div class="pod-alert-head">';
+    html += '<span class="pod-alert-title">' + esc(title) + "</span>";
+    html += '<span class="pod-pill pod-pill-muted">' + esc(label) + "</span>";
+    html += '<span class="pod-alert-state">' + esc(stateKey) + "</span>";
+    if (isNumber(block.divergence_gap_toman)) {
+      html += '<span class="pod-pill pod-pill-muted">شکاف واگرایی: ' + esc(toman(block.divergence_gap_toman)) + "</span>";
+    }
+    html += "</div>";
+    if (payload.headline_fa) {
+      html += '<p class="pod-alert-body">' + esc(payload.headline_fa) + "</p>";
+    }
+    if (payload.conflict_diagnosis_fa) {
+      html += '<p class="pod-alert-body">' + esc(payload.conflict_diagnosis_fa) + "</p>";
+    }
+    html += "</section>";
+    return html;
+  }
+
+  function renderBullets(bullets) {
+    if (!bullets || !bullets.length) { return ""; }
+    var html = '<ul class="pod-bullets">';
+    for (var i = 0; i < bullets.length; i += 1) {
+      html += "<li>" + esc(bullets[i]) + "</li>";
+    }
+    html += "</ul>";
+    return html;
+  }
+
+  function renderPodCard(pod, horizon) {
+    var horizons = pod.horizons || {};
+    var signal = horizons[horizon] || null;
+    if (!signal) {
+      var keys = Object.keys(horizons);
+      signal = keys.length ? horizons[keys[0]] : null;
+    }
+    var reserved = pod.reserved === true;
+    var status = pod.status || "UNKNOWN";
+    var statusClass = STATUS_CLASS[status] || STATUS_CLASS.UNKNOWN;
+    var html = '<article class="pod-card pod-pod-card' + (reserved ? " is-reserved" : "") + '"';
+    html += ' data-pod-name="' + esc(pod.pod_name) + '">';
+    html += '<div class="pod-pod-head"><div>';
+    html += '<div class="pod-pod-title">' + esc(pod.title_fa || pod.pod_name) + "</div>";
+    var roleText = pod.role_fa || "";
+    if (pod.label_fa && pod.label_fa !== pod.title_fa) {
+      roleText = pod.label_fa + (roleText ? " · " + roleText : "");
+    }
+    html += '<div class="pod-pod-role">' + esc(roleText) + "</div>";
+
+    html += "</div>";
+    html += '<span class="pod-status ' + statusClass + '">' + esc(pod.status_fa || status) + "</span>";
+    html += "</div>";
+    if (reserved) {
+      html += '<span class="pod-reserved-badge">رزرو فاز ۴</span>';
+    }
+    if (signal) {
+      var direction = signal.direction || "FLAT";
+      html += '<div class="pod-dir-row">';
+      html += '<span class="pod-dir ' + directionClass(direction) + '">';
+      html += directionArrow(direction) + " " + esc(directionLabel(direction)) + "</span>";
+      html += '<span class="pod-move">' + esc(faSigned(signal.pred_bps, 1, "bps"));
+      html += " · " + esc(toman(signal.pred_toman)) + "</span>";
+      html += "</div>";
+      var confidence = isNumber(signal.confidence)
+        ? Math.max(0, Math.min(100, Math.round(Number(signal.confidence) * 100)))
+        : 0;
+      html += "<div>";
+      html += '<div class="pod-bar"><span style="width:' + confidence + '%"></span></div>';
+      html += '<div class="pod-bar-note"><span>اطمینان</span><span>';
+      html += faNumber(confidence, 0) + "٪</span></div></div>";
+      html += '<div class="pod-move">تازگی داده: ' + esc(pod.freshness_fa || MISSING);
+      if (isNumber(signal.freshness_sec)) {
+        html += " (" + faNumber(signal.freshness_sec, 0) + " ثانیه)";
+      }
+      html += "</div>";
+      html += renderBullets(signal.evidence_bullets);
+    } else if (pod.evidence_bullets && pod.evidence_bullets.length) {
+      html += renderBullets(pod.evidence_bullets);
+    } else {
+      html += '<div class="pod-empty">سیگنالی برای این پاد در تیک جاری ثبت نشده است.</div>';
+    }
+    html += "</article>";
+    return html;
+  }
+
+  function renderPods(payload, horizon) {
+    var pods = payload.pods || [];
+    var html = '<h2 class="pod-section-title">پادهای تخصصی (۵ پاد فعال + ۱ پاد رزرو فاز ۴)</h2>';
+    html += '<div class="pod-pod-grid">';
+    for (var i = 0; i < pods.length; i += 1) {
+      html += renderPodCard(pods[i], horizon);
+    }
+    html += "</div>";
+    return html;
+  }
+
+  function renderHorizonTabs(payload, horizon) {
+    var horizons = payload.horizons || {};
+    var order = payload.horizon_order || [];
+    var keys = order.length ? order : Object.keys(horizons);
+    var html = '<div class="pod-horizon-tabs" id="pod-horizon-tabs">';
+    for (var i = 0; i < keys.length; i += 1) {
+      var key = keys[i];
+      if (!horizons[key]) { continue; }
+      html += '<button type="button" class="pod-tab';
+      html += (key === horizon ? " is-active" : "") + '"';
+      html += ' data-horizon="' + esc(key) + '">';
+      html += esc(HORIZON_LABELS[key] || key) + "</button>";
+    }
+    html += "</div>";
+    return html;
+  }
+
+  function renderRangeBar(scenario) {
+    var p10 = Number(scenario.p10_price_toman);
+    var p90 = Number(scenario.p90_price_toman);
+    var target = Number(scenario.target_price_toman);
+    if (!isFinite(p10) || !isFinite(p90) || !isFinite(target) || p90 <= p10) {
+      return '<div class="pod-empty">باند P10–P90 برای این سناریو ثبت نشده است.</div>';
+    }
+    var position = Math.max(0, Math.min(100, ((target - p10) / (p90 - p10)) * 100));
+    var html = '<div class="pod-range">';
+    html += '<div class="pod-range-track"></div>';
+    html += '<div class="pod-range-marker is-target" style="left:' + position.toFixed(1) + '%"></div>';
+    html += "</div>";
+    html += '<div class="pod-range-labels"><span>P10: ' + esc(toman(p10)) + "</span>";
+    html += "<span>P90: " + esc(toman(p90)) + "</span></div>";
+    return html;
+  }
+
+  function renderScenarioCard(scenario) {
+    var role = scenario.role || "main";
+    var probability = isNumber(scenario.probability)
+      ? Math.max(0, Math.min(100, Math.round(Number(scenario.probability) * 100)))
+      : 0;
+    var html = '<article class="pod-card pod-scenario" data-scenario-role="' + esc(role) + '">';
+    html += '<div class="pod-scenario-head">';
+    html += '<span class="pod-role pod-role-' + esc(role) + '">';
+    html += esc(ROLE_LABELS[role] || scenario.role_label_fa || role) + "</span>";
+    html += '<span class="pod-dir ' + directionClass(scenario.direction) + '">';
+    html += directionArrow(scenario.direction) + " ";
+    html += esc(directionLabel(scenario.direction)) + "</span>";
+    html += "</div>";
+    html += '<div class="pod-scenario-title">' + esc(scenario.title_fa || MISSING) + "</div>";
+    html += '<div class="pod-prob-row"><span>احتمال وقوع</span>';
+    html += '<span class="pod-prob-value">' + esc(faPct(scenario.probability, 1)) + "</span></div>";
+    html += '<div class="pod-bar"><span style="width:' + probability + '%"></span></div>';
+    html += '<div class="pod-target">' + esc(toman(scenario.target_price_toman)) + "</div>";
+    html += '<div class="pod-delta">دلتا: ' + esc(faSigned(scenario.expected_move_toman, 0, "تومان"));
+    html += " · " + esc(faSigned(scenario.expected_move_bps, 1, "bps")) + "</div>";
+    html += renderRangeBar(scenario);
+    html += '<dl class="pod-kv">';
+    html += "<dt>شرط فعال‌سازی</dt><dd>" + esc(scenario.trigger_fa || MISSING) + "</dd>";
+    html += "<dt>حد ابطال</dt><dd>" + esc(scenario.invalidation_fa || MISSING) + "</dd>";
+    html += "<dt>تحلیل و سناریو</dt><dd>" + esc(scenario.rationale_fa || MISSING) + "</dd>";
+    html += "<dt>پیشنهاد معامله‌گر</dt><dd>" + esc(scenario.trader_action_fa || MISSING) + "</dd>";
+    html += "</dl>";
+    html += '<div class="pod-trap">هشدار تله بازار: ' + esc(scenario.trap_warning_fa || "-") + "</div>";
+    html += "</article>";
+    return html;
+  }
+
+  function renderScenarioSection(payload, horizons, horizon) {
+    var block = horizons[horizon] || {};
+    var meta = [];
+    if (block.target_jalali) { meta.push("هدف افق: " + block.target_jalali); }
+    if (block.conflict_label_fa) { meta.push("وضعیت تعارض: " + block.conflict_label_fa); }
+    if (isNumber(block.divergence_gap_toman)) {
+      meta.push("شکاف واگرایی: " + toman(block.divergence_gap_toman));
+    }
+    if (block.consensus_direction_fa) {
+      meta.push("اجماع جهت: " + block.consensus_direction_fa);
+    }
+    var html = '<h2 class="pod-section-title">سناریوهای مرکزی آبشده فردایی</h2>';
+    html += renderHorizonTabs(payload, horizon);
+    html += '<div class="pod-horizon-meta">' + esc(meta.join(" · ")) + "</div>";
+    var scenarios = block.scenarios || [];
+    if (!scenarios.length) {
+      html += '<div class="pod-card pod-empty">برای این افق سناریوی ثبت‌شده‌ای وجود ندارد.</div>';
+    } else {
+      html += '<div class="pod-scenario-grid">';
+      for (var i = 0; i < scenarios.length; i += 1) {
+        html += renderScenarioCard(scenarios[i]);
+      }
+      html += "</div>";
+    }
+    if (block.trader_note_fa) {
+      html += '<p class="pod-horizon-meta">یادداشت معامله‌گر: ' + esc(block.trader_note_fa) + "</p>";
+    }
+    return html;
+  }
+
+  function pctValue(value, digits) {
+    var number = Number(value);
+    if (!isFinite(number)) { return MISSING; }
+    return faNumber(number, typeof digits === "number" ? digits : 1) + "٪";
+  }
+
+  function renderMetricGrid(items) {
+    var html = '<div class="pod-metric-grid">';
+    for (var i = 0; i < items.length; i += 1) {
+      html += '<div class="pod-metric">';
+      html += '<div class="pod-metric-label">' + esc(items[i][0]) + "</div>";
+      html += '<div class="pod-metric-value">' + esc(items[i][1]) + "</div>";
+      html += "</div>";
+    }
+    html += "</div>";
+    return html;
+  }
+
+  function renderReplayPanel(replay) {
+    var html = '<div class="pod-panel">';
+    html += "<h2>۱۰ روز گذشته (آفلاین بدون نشت)</h2>";
+    if (!replay || replay.available !== true) {
+      html += '<p class="pod-panel-sub">رپلی ۱۰ روزهٔ آفلاین در دسترس نیست.</p>';
+      html += '<div class="pod-empty">';
+      html += esc((replay && replay.reason_fa) || "گزارش رپلی تولید نشده است.");
+      html += "</div></div>";
+      return html;
+    }
+    var overall = replay.overall || {};
+    var horizons = replay.horizons || [];
+    html += '<p class="pod-panel-sub">';
+    html += faNumber(replay.n_rows, 0) + " پیش‌بینی روی " + faNumber(horizons.length, 0) + " افق";
+    html += " · تولید " + esc(replay.generated_jalali || MISSING);
+    html += "</p>";
+    html += renderMetricGrid([
+      ["برخورد اصلی", faPct(overall.main_hit_rate, 1)],
+      ["برخورد دو-اول", faPct(overall.top2_hit_rate, 1)],
+      ["پوشش باند", faPct(overall.main_band_coverage, 1)],
+      ["میانگین Brier", faNumber(overall.mean_scenario_brier, 3)],
+      ["MAE لنگر (تومان)", faNumber(overall.anchor_mae_toman, 0)],
+      ["مهارت لنگر", pctValue(overall.anchor_skill_pct, 1)],
+      ["دقت جهت", faPct(overall.direction_accuracy, 1)]
+    ]);
+    var conflict = replay.by_conflict_state || {};
+    var groups = ["ALIGNED", "DIVERGENCE", "NEUTRAL"];
+    html += '<div class="pod-table-wrap"><table class="pod-table"><thead><tr>';
+    html += "<th>وضعیت</th><th>تعداد</th><th>MAE لنگر</th><th>مهارت</th>";
+    html += "<th>دقت جهت</th><th>دو-اول</th>";
+    html += "</tr></thead><tbody>";
+    for (var i = 0; i < groups.length; i += 1) {
+      var group = groups[i];
+      var block = conflict[group] || {};
+      html += "<tr><td>" + esc(CONFLICT_GROUP_LABELS[group] || group) + "</td>";
+      html += '<td class="is-num">' + faNumber(block.n, 0) + "</td>";
+      html += '<td class="is-num">' + faNumber(block.anchor_mae_toman, 0) + "</td>";
+      html += '<td class="is-num">' + pctValue(block.anchor_skill_pct, 1) + "</td>";
+      html += '<td class="is-num">' + faPct(block.direction_accuracy, 1) + "</td>";
+      html += '<td class="is-num">' + faPct(block.top2_hit_rate, 1) + "</td></tr>";
+    }
+    html += "</tbody></table></div>";
+    var byHorizon = replay.by_horizon || {};
+    var keys = Object.keys(byHorizon);
+    if (keys.length) {
+      html += '<div class="pod-table-wrap" style="margin-top:10px"><table class="pod-table"><thead><tr>';
+      html += "<th>افق</th><th>تعداد</th><th>اصلی</th><th>دو-اول</th><th>MAE</th><th>مهارت</th>";
+      html += "</tr></thead><tbody>";
+      for (var j = 0; j < keys.length; j += 1) {
+        var horizon = keys[j];
+        var stats = byHorizon[horizon] || {};
+        html += "<tr><td>" + esc(HORIZON_LABELS[horizon] || horizon) + "</td>";
+        html += '<td class="is-num">' + faNumber(stats.n, 0) + "</td>";
+        html += '<td class="is-num">' + faPct(stats.main_hit_rate, 1) + "</td>";
+        html += '<td class="is-num">' + faPct(stats.top2_hit_rate, 1) + "</td>";
+        html += '<td class="is-num">' + faNumber(stats.anchor_mae_toman, 0) + "</td>";
+        html += '<td class="is-num">' + pctValue(stats.anchor_skill_pct, 1) + "</td></tr>";
+      }
+      html += "</tbody></table></div>";
+    }
+    html += "</div>";
+    return html;
+  }
+
+  function renderLedgerPanel(ledger) {
+    var html = '<div class="pod-panel">';
+    html += "<h2>عملکرد زنده دفترچه سناریوها (Scenario Ledger)</h2>";
+    if (!ledger || ledger.available !== true) {
+      html += '<p class="pod-panel-sub">دفترچهٔ سناریوهای زنده در دسترس نیست.</p>';
+      html += '<div class="pod-empty">';
+      html += esc((ledger && ledger.reason_fa) || "دفترچهٔ سناریوها خوانده نشد.");
+      html += "</div></div>";
+      return html;
+    }
+    html += '<p class="pod-panel-sub">';
+    html += "تسویه‌شده: " + faNumber(ledger.settled_rows, 0) + " از ";
+    html += faNumber(ledger.total_rows, 0) + " ردیف";
+    html += " · پنجره " + faNumber(ledger.lookback_hours, 0) + " ساعته";
+    html += "</p>";
+    var groups = ledger.aligned_vs_divergence || {};
+    var aligned = groups.ALIGNED || {};
+    var divergence = groups.DIVERGENCE || {};
+    html += renderMetricGrid([
+      ["برخورد اصلی", faPct(ledger.main_hit_rate, 1)],
+      ["برخورد دو-اول", faPct(ledger.top2_hit_rate, 1)],
+      ["پوشش باند", faPct(ledger.band_coverage, 1)],
+      ["میانگین Brier", faNumber(ledger.mean_brier, 3)],
+      ["MAE لنگر (تومان)", faNumber(ledger.anchor_mae_toman, 0)],
+      ["مهارت لنگر", pctValue(ledger.anchor_skill_pct, 1)],
+      ["دقت جهت", faPct(ledger.direction_accuracy, 1)],
+      ["MAE هم‌سو / واگرایی", faNumber(aligned.anchor_mae_toman, 0) + " / " + faNumber(divergence.anchor_mae_toman, 0)]
+    ]);
+    var rows = ledger.recent_history || [];
+    html += '<div class="pod-table-wrap"><table class="pod-table" id="pod-history-table"><thead><tr>';
+    html += "<th>زمان (تهران)</th><th>افق</th><th>تعارض</th><th>هدف اصلی</th><th>واقعی</th>";
+    html += "<th>اصلی</th><th>دو-اول</th><th>باند</th>";
+    html += "</tr></thead><tbody>";
+    if (!rows.length) {
+      html += '<tr><td colspan="8" class="pod-empty">هنوز پیش‌بینی تسویه‌شده‌ای ثبت نشده است.</td></tr>';
+    }
+    for (var i = 0; i < rows.length; i += 1) {
+      var row = rows[i];
+      html += "<tr>";
+      html += "<td>" + esc(row.tick_jalali || MISSING) + "</td>";
+      html += "<td>" + esc(HORIZON_LABELS[row.horizon] || row.horizon || MISSING) + "</td>";
+      html += "<td>" + esc(row.conflict_label_fa || row.conflict_state || MISSING) + "</td>";
+      html += '<td class="is-num">' + faNumber(row.main_target_toman, 0) + "</td>";
+      html += '<td class="is-num">' + faNumber(row.actual_abshodeh_toman, 0) + "</td>";
+      html += "<td>" + hitBadge(row.main_hit) + "</td>";
+      html += "<td>" + hitBadge(row.top2_hit) + "</td>";
+      html += "<td>" + hitBadge(row.in_main_band) + "</td>";
+      html += "</tr>";
+    }
+    html += "</tbody></table></div>";
+    html += "</div>";
+    return html;
+  }
+
+  function renderScorePanels(payload) {
+    var html = '<h2 class="pod-section-title">کارنامه و تاریخچه</h2>';
+    html += '<section class="pod-score-grid">';
+    html += renderReplayPanel(payload.replay || {});
+    html += renderLedgerPanel(payload.ledger || {});
+    html += "</section>";
+    return html;
+  }
+
+  function pickHorizon(payload) {
+    var horizons = payload.horizons || {};
+    if (state.horizon && horizons[state.horizon]) { return state.horizon; }
+    if (payload.active_horizon && horizons[payload.active_horizon]) {
+      return payload.active_horizon;
+    }
+    var keys = Object.keys(horizons);
+    return keys.length ? keys[0] : "";
+  }
+
+  function renderBody(payload) {
+    var body = document.getElementById("pod-body");
+    if (!body) { return; }
+    if (!payload || payload.available !== true) {
+      body.innerHTML = renderUnavailable(payload);
+      return;
+    }
+    var horizon = pickHorizon(payload);
+    state.horizon = horizon;
+    var horizons = payload.horizons || {};
+    body.innerHTML =
+      renderMarketStrip(payload) +
+      renderAlert(payload, horizons[horizon] || {}) +
+      renderPods(payload, horizon) +
+      renderScenarioSection(payload, horizons, horizon) +
+      renderScorePanels(payload);
+  }
+
+  function setRefreshState(busy) {
+    var button = document.getElementById("pod-refresh-btn");
+    if (!button) { return; }
+    button.disabled = busy;
+    button.textContent = busy ? "در حال به‌روزرسانی…" : "به‌روزرسانی";
+  }
+
+  function applyPayload(payload) {
+    state.payload = payload;
+    renderHeader(payload);
+    renderBody(payload);
+  }
+
+  function refresh() {
+    if (!DATA_URL) { return; }
+    setRefreshState(true);
+    fetch(DATA_URL, { cache: "no-store" })
+      .then(function (response) {
+        if (!response.ok) { throw new Error("HTTP " + response.status); }
+        return response.json();
+      })
+      .then(function (payload) {
+        applyPayload(payload);
+        setRefreshState(false);
+      })
+      .catch(function (error) {
+        var message = error && error.message ? error.message : String(error);
+        var body = document.getElementById("pod-body");
+        if (body) {
+          body.innerHTML = renderUnavailable({
+            reason_fa: "خطا در دریافت دادهٔ زنده: " + message,
+            pod_dir: state.payload ? state.payload.pod_dir : ""
+          });
+        }
+        setRefreshState(false);
+      });
+  }
+
+  function bindEvents() {
+    var refreshButton = document.getElementById("pod-refresh-btn");
+    if (refreshButton) {
+      refreshButton.addEventListener("click", refresh);
+    }
+    var body = document.getElementById("pod-body");
+    if (body) {
+      body.addEventListener("click", function (event) {
+        var target = event.target;
+        if (!target || !target.getAttribute) { return; }
+        var horizon = target.getAttribute("data-horizon");
+        if (!horizon) { return; }
+        state.horizon = horizon;
+        renderBody(state.payload);
+      });
+    }
+  }
+
+  bindEvents();
+  renderHeader(state.payload);
+  renderBody(state.payload);
+})();
+"""
+
+PAGE_TITLE_FA = "اتاق فرمان پادهای تخصصی و سناریوهای مرکزی"
+
+
+def _embed_json(payload: Mapping[str, Any]) -> str:
+    """Embed the initial payload inside a classic ``<script>`` block safely."""
+
+    return json.dumps(
+        payload, ensure_ascii=False, separators=(",", ":")
+    ).replace("</", "<\\/")
+
+
+def render_pod_scenarios_page(
+    data_url: str,
+    initial_payload: dict[str, Any],
+    *,
+    home_url: str = "./bubble-shadow",
+) -> str:
+    """Render the full read-only ``/pod-scenarios`` HTML document (pure stdlib)."""
+
+    payload: Mapping[str, Any] = (
+        initial_payload if isinstance(initial_payload, Mapping) else {}
+    )
+    script = POD_SCENARIOS_JS.replace("__INITIAL_DATA__", _embed_json(payload))
+    safe_data_url = html.escape(str(data_url or ""))
+    safe_home_url = html.escape(str(home_url or "./bubble-shadow"))
+    return (
+        "<!DOCTYPE html>\n"
+        '<html lang="fa" dir="rtl">\n'
+        "<head>\n"
+        '<meta charset="utf-8" />\n'
+        '<meta name="viewport" content="width=device-width, initial-scale=1" />\n'
+        f"<title>{PAGE_TITLE_FA}</title>\n"
+        "<style>" + POD_SCENARIOS_CSS + "</style>\n"
+        "</head>\n"
+        "<body>\n"
+        '<div class="pod-shell" id="pod-scenarios-root"'
+        f' data-pod-data-url="{safe_data_url}">\n'
+        '  <header class="pod-header">\n'
+        "    <div>\n"
+        '      <span class="pod-kicker">فاز ۳ · معماری پادهای ماژولار · فقط خواندنی '
+        "(بدون اثر بر ربات تولید)</span>\n"
+        f"      <h1>{PAGE_TITLE_FA}</h1>\n"
+        '      <p class="pod-sub">۵ پاد تخصصی + هدایت مرکزی + دفترچه سناریوهای آبشده '
+        "فردایی · خواندن بدون تغییر هیچ‌یک از مسیرهای تولید</p>\n"
+        "    </div>\n"
+        '    <div class="pod-header-meta">\n'
+        '      <span class="pod-pill pod-pill-cpu" id="pod-ai-badge">'
+        "حالت پایدار CPU ۲۴/۷</span>\n"
+        '      <span class="pod-pill pod-pill-muted" id="pod-generated-pill">'
+        "آخرین تیک: —</span>\n"
+        '      <span class="pod-pill pod-pill-muted" id="pod-ai-meta-pill">'
+        "مدل: CPU</span>\n"
+        '      <button type="button" class="pod-refresh" id="pod-refresh-btn">'
+        "به‌روزرسانی</button>\n"
+        f'      <a class="pod-back" id="pod-back-link" href="{safe_home_url}">'
+        "بازگشت به تب ۴ حباب ↗</a>\n"
+        "    </div>\n"
+        "  </header>\n"
+        '  <main id="pod-body">\n'
+        '    <section class="pod-card pod-loading">'
+        "در حال بارگذاری اتاق فرمان پادها…</section>\n"
+        "  </main>\n"
+        '  <noscript><p class="pod-empty">برای نمایش زندهٔ اتاق فرمان پادها، '
+        "جاوااسکریپت را فعال کنید.</p></noscript>\n"
+        '  <footer class="pod-footer">اتاق فرمان پادهای تخصصی · '
+        "داده‌ها فقط از فایل‌های JSON/SQLite تولیدشده در مسیر research-models خوانده "
+        "می‌شوند و هیچ نوشتنی انجام نمی‌شود.</footer>\n"
+        "</div>\n"
+        "<script>" + script + "</script>\n"
+        "</body>\n"
+        "</html>\n"
+    )

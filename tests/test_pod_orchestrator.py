@@ -1,0 +1,769 @@
+"""Unit tests for the Phase-1 modular pod orchestrator.
+
+Fast, synthetic, and fully isolated from production/shadow stores::
+
+    /srv/trading-bot/market-data/bubble-lab-venv/bin/python \
+        -m unittest tests/test_pod_orchestrator.py -v
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sqlite3
+import tempfile
+import time
+import unittest
+
+import numpy as np
+
+from core.market_intelligence.pod_orchestrator import contracts as pc
+from core.market_intelligence.pod_orchestrator import pods as podmod
+from core.market_intelligence.pod_orchestrator.bus import (
+    ScenarioLedgerStore,
+    SignalBusStore,
+)
+from core.market_intelligence.pod_orchestrator.central_layer1 import (
+    synthesize_central_layer1,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+ORCH_DIR = REPO_ROOT / "core" / "market_intelligence" / "pod_orchestrator"
+SCRIPT_PATH = REPO_ROOT / "scripts" / "run_pod_orchestrator.py"
+FORBIDDEN_TOKEN = "".join(["life", "time", "_", "sec", "onds"])
+TICK = 1_796_000_100
+ORIGIN_TOMAN = 100_000_000.0
+
+
+def _signal(
+    pod: str,
+    horizon: str,
+    bps: float,
+    *,
+    status: str = "OK",
+    evidence: dict | None = None,
+) -> pc.PodSignal:
+    return pc.PodSignal(
+        tick_epoch=TICK,
+        pod_name=pod,
+        horizon=horizon,
+        status=status,
+        direction=pc.direction_from_bps(bps),
+        strength=min(abs(bps) / 25.0, 1.0),
+        confidence=0.5,
+        pred_bps=bps,
+        pred_toman=ORIGIN_TOMAN * np.expm1(bps / 10_000.0),
+        p10_bps=bps - 6.0,
+        p50_bps=bps,
+        p90_bps=bps + 6.0,
+        regime="RANGE_COMPRESSED",
+        source_bar_epoch=TICK - 300,
+        freshness_sec=300,
+        latency_ms=1.0,
+        evidence=dict(evidence or {}),
+    )
+
+
+def _market_ctx() -> dict:
+    return {
+        "origin_abshodeh_toman": ORIGIN_TOMAN,
+        "origin_parity_toman": ORIGIN_TOMAN,
+        "anchor_price_toman": ORIGIN_TOMAN,
+        "start_bubble_bps": 0.0,
+        "origin_herat_toman": 300_000.0,
+        "origin_xauusd": 3_700.0,
+        "support_price_toman": ORIGIN_TOMAN * 0.995,
+        "resistance_price_toman": ORIGIN_TOMAN * 1.005,
+    }
+
+
+def _healthy(pod: str) -> pc.PodHealth:
+    return pc.PodHealth(pod_name=pod, status="OK", last_tick_epoch=TICK, last_ok_epoch=TICK)
+
+
+def _write_shadow_ledger(path: Path, tick_epoch: int) -> None:
+    connection = sqlite3.connect(str(path))
+    connection.executescript(
+        """
+        CREATE TABLE shadow_predictions (
+            bar_end_epoch INTEGER NOT NULL,
+            horizon TEXT NOT NULL,
+            model TEXT NOT NULL,
+            bundle_id TEXT NOT NULL,
+            minutes INTEGER NOT NULL,
+            threshold_bps REAL NOT NULL,
+            emitted_at_utc TEXT NOT NULL,
+            emitted_epoch INTEGER NOT NULL,
+            is_pre_maturity INTEGER NOT NULL,
+            target_epoch INTEGER NOT NULL,
+            crosses_overnight INTEGER NOT NULL,
+            start_bubble_bps REAL NOT NULL,
+            start_zone TEXT NOT NULL,
+            parity_price_toman REAL NOT NULL,
+            abshodeh_price_toman REAL NOT NULL,
+            pred_change_bps REAL NOT NULL,
+            pred_final_bps REAL NOT NULL,
+            sigma_bps REAL NOT NULL,
+            prob_stable REAL NOT NULL,
+            prob_more_negative REAL NOT NULL,
+            prob_more_positive REAL NOT NULL,
+            prob_toward_parity REAL NOT NULL,
+            prob_enter_positive REAL NOT NULL,
+            prob_enter_negative REAL NOT NULL,
+            predicted_state TEXT NOT NULL,
+            top_active_patterns_json TEXT NOT NULL
+        );
+        """
+    )
+    bar_end = int(tick_epoch) - 300
+    for horizon, minutes, bps in (("30m", 30, 12.0), ("60m", 60, 18.0), ("240m", 240, 26.0)):
+        for model, scale in (
+            ("regime_ensemble_v2", 1.0),
+            ("lgbm_spreads_plus_patterns", 0.8),
+            ("lgbm_quote_spreads", 0.7),
+            ("granite_ttm_finetuned", 0.6),
+            ("past_state", 0.5),
+            ("offer_seq_hybrid", 0.9),
+        ):
+            connection.execute(
+                "INSERT INTO shadow_predictions VALUES "
+                "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    bar_end,
+                    horizon,
+                    model,
+                    "unit-test-bundle",
+                    minutes,
+                    15.0,
+                    "2026-12-09T00:00:00+00:00",
+                    bar_end,
+                    1,
+                    bar_end + minutes * 60,
+                    0,
+                    -4.0,
+                    "NEGATIVE",
+                    ORIGIN_TOMAN * 1.0004,
+                    ORIGIN_TOMAN,
+                    bps * scale,
+                    -4.0 + bps * scale,
+                    10.0,
+                    0.4,
+                    0.2,
+                    0.25,
+                    0.15,
+                    0.05,
+                    0.02,
+                    "POSITIVE" if bps > 0 else "NEGATIVE",
+                    "[]",
+                ),
+            )
+    connection.execute(
+        "INSERT INTO shadow_predictions VALUES "
+        "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            int(tick_epoch) + 300,
+            "60m",
+            "regime_ensemble_v2",
+            "unit-test-bundle",
+            60,
+            15.0,
+            "2026-12-09T00:00:00+00:00",
+            int(tick_epoch) + 300,
+            1,
+            int(tick_epoch) + 3_900,
+            0,
+            -4.0,
+            "NEGATIVE",
+            ORIGIN_TOMAN * 1.0004,
+            ORIGIN_TOMAN,
+            999.0,
+            995.0,
+            10.0,
+            0.4,
+            0.2,
+            0.25,
+            0.15,
+            0.05,
+            0.02,
+            "POSITIVE",
+            "[]",
+        ),
+    )
+    connection.commit()
+    connection.close()
+
+
+def _write_ta_snapshot(path: Path, tick_epoch: int) -> None:
+    payload = {
+        "bundle_id": "unit-test-ta",
+        "generated_at_epoch": int(tick_epoch) - 300,
+        "assets": {
+            "XAUUSD|15m": {
+                "asset": "XAUUSD",
+                "timeframe": "15m",
+                "timestamp": int(tick_epoch) - 900,
+                "latest_close": 3700.0,
+                "regime": "RANGE_COMPRESSED",
+                "regime_fa": "رنج فشرده",
+                "rsi_14": 51.5,
+                "last_bos": -1.0,
+                "last_choch": 1.0,
+                "trend_state": 1,
+                "tri_asset_alignment_score": 44.0,
+                "support_zones": [
+                    {"kind": "SUPPORT", "level": 3690.0, "touches": 2, "strength": 0.9, "distance_atr": 0.4}
+                ],
+                "resistance_zones": [
+                    {"kind": "RESISTANCE", "level": 3710.0, "touches": 3, "strength": 1.2, "distance_atr": 0.3}
+                ],
+                "forecasts": {
+                    "H4": {"ret_p50_bps": 6.0, "ret_p10_bps": -20.0, "ret_p90_bps": 30.0},
+                    "H16": {"ret_p50_bps": -9.0, "ret_p10_bps": -40.0, "ret_p90_bps": 26.0},
+                },
+            },
+            "XAUUSD|1h": {"asset": "XAUUSD", "timeframe": "1h", "latest_close": 3700.0, "regime": "BULL_CALM"},
+            "ABSHODEH_PAPER_TOMORROW|1h": {
+                "asset": "ABSHODEH_PAPER_TOMORROW",
+                "timeframe": "1h",
+                "latest_close": ORIGIN_TOMAN,
+                "support_zones": [{"kind": "SUPPORT", "level": ORIGIN_TOMAN * 0.994, "touches": 3, "distance_atr": 1.0}],
+                "resistance_zones": [{"kind": "RESISTANCE", "level": ORIGIN_TOMAN * 1.006, "touches": 2, "distance_atr": 1.1}],
+            },
+            "HERAT_PAPER_TOMORROW|1h": {"asset": "HERAT_PAPER_TOMORROW", "timeframe": "1h", "latest_close": 300_000.0},
+            "HERAT_PAPER_TOMORROW|15m": {
+                "asset": "HERAT_PAPER_TOMORROW",
+                "timeframe": "15m",
+                "timestamp": int(tick_epoch) - 900,
+                "latest_close": 300_000.0,
+                "regime": "RANGE_COMPRESSED",
+                "forecasts": {"H4": {"ret_p50_bps": 4.0}, "H16": {"ret_p50_bps": -6.0}},
+            },
+        },
+        "joint_latest": [
+            {
+                "horizon": "60m",
+                "minutes": 60,
+                "origin_epoch": int(tick_epoch) - 300,
+                "target_epoch": int(tick_epoch) + 3_600,
+                "crosses_overnight": False,
+                "origin_abshodeh_toman": ORIGIN_TOMAN,
+                "origin_parity_toman": ORIGIN_TOMAN * 1.0002,
+                "start_bubble_bps": -2.0,
+                "bubble_pred_change_bps": -8.0,
+                "bubble_only_pred_toman": ORIGIN_TOMAN * 0.999,
+                "joint_pred_toman": ORIGIN_TOMAN * 1.002,
+                "joint_pred_ret_bps": 20.0,
+                "ta_fx_bps": 3.0,
+                "gated_bubble_delta_bps": -4.0,
+                "herat_rule_bps": 2.5,
+                "herat_ens_bps": 7.5,
+                "herat_regime": "RANGE_COMPRESSED",
+                "recent_break": False,
+                "ta_tf": "15m",
+                "ta_h": 4,
+                "ta_bar_close_epoch": int(tick_epoch) - 900,
+                "confluence_state": "ALIGNED",
+                "risk_gate_status": "NORMAL",
+                "combination_tag": "60m_intraday_joint_v2_meta",
+            },
+            {
+                "horizon": "240m",
+                "minutes": 240,
+                "origin_epoch": int(tick_epoch) - 300,
+                "target_epoch": int(tick_epoch) + 14_400,
+                "crosses_overnight": True,
+                "origin_abshodeh_toman": ORIGIN_TOMAN,
+                "origin_parity_toman": ORIGIN_TOMAN * 1.0002,
+                "start_bubble_bps": -2.0,
+                "bubble_pred_change_bps": -14.0,
+                "bubble_only_pred_toman": ORIGIN_TOMAN * 0.998,
+                "joint_pred_toman": ORIGIN_TOMAN * 0.999,
+                "joint_pred_ret_bps": -10.0,
+                "ta_fx_bps": -5.0,
+                "gated_bubble_delta_bps": -6.0,
+                "herat_rule_bps": -3.0,
+                "herat_ens_bps": -9.0,
+                "herat_regime": "HIGH_VOL_BEAR",
+                "recent_break": False,
+                "ta_tf": "1h",
+                "ta_h": 4,
+                "ta_bar_close_epoch": int(tick_epoch) - 3_600,
+                "confluence_state": "CONFLICTED",
+                "risk_gate_status": "HIGH_VOL_CAUTION",
+                "combination_tag": "240m_intraday_joint_v2_meta",
+            },
+        ],
+    }
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+
+def _write_offers_parquet(path: Path, tick_epoch: int) -> None:
+    import pandas as pd
+
+    rows = []
+    for index in range(48):
+        occurred = int(tick_epoch) - 300 * (index + 1)
+        rows.append(
+            {
+                "occurred_epoch": occurred,
+                "trade_form": "PHYSICAL" if index % 2 else "PAPER_NORMAL",
+                "settlement": "TOMORROW",
+                "side": "BUY" if index % 3 else "SELL",
+                "raw_price_toman": 100_000_000.0 + (index % 5) * 100_000.0,
+                "quantity": float(1 + index % 4),
+                "is_ml_spot_eligible": True,
+                "is_conditional": bool(index % 7 == 0),
+                "quality_state": "REJECTED" if index % 16 == 0 else "ELIGIBLE",
+            }
+        )
+    pd.DataFrame(rows).to_parquet(path, index=False)
+
+
+def _write_ohlcv_db(path: Path, series_closes: dict[str, list[tuple[int, float]]]) -> None:
+    connection = sqlite3.connect(str(path))
+    connection.executescript(
+        """
+        CREATE TABLE rollup_bars (
+            timeframe TEXT NOT NULL,
+            series_code TEXT NOT NULL,
+            bar_epoch INTEGER NOT NULL,
+            open REAL NOT NULL,
+            high REAL NOT NULL,
+            low REAL NOT NULL,
+            close REAL NOT NULL,
+            tick_count INTEGER NOT NULL,
+            trade_count INTEGER NOT NULL DEFAULT 0,
+            buy_count INTEGER NOT NULL DEFAULT 0,
+            sell_count INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (timeframe, series_code, bar_epoch)
+        );
+        """
+    )
+    for series, bars in series_closes.items():
+        for bar_epoch, close in bars:
+            connection.execute(
+                "INSERT INTO rollup_bars VALUES ('5m', ?, ?, ?, ?, ?, ?, 10, 5, 3, 2)",
+                (series, int(bar_epoch), float(close), float(close), float(close), float(close)),
+            )
+    connection.commit()
+    connection.close()
+
+
+class PodFileHygieneTests(unittest.TestCase):
+    def test_no_forbidden_lifetime_token(self) -> None:
+        targets = sorted(ORCH_DIR.glob("*.py")) + [SCRIPT_PATH]
+        self.assertTrue(targets)
+        offenders: list[str] = []
+        for path in targets:
+            text = path.read_text(encoding="utf-8")
+            if FORBIDDEN_TOKEN in text:
+                offenders.append(str(path))
+        self.assertEqual(offenders, [], f"forbidden token found in {offenders}")
+
+    def test_all_phase1_modules_exist(self) -> None:
+        for name in (
+            "__init__.py",
+            "contracts.py",
+            "bus.py",
+            "pods.py",
+            "central_layer1.py",
+            "replay_10d.py",
+        ):
+            self.assertTrue((ORCH_DIR / name).exists(), name)
+        self.assertTrue(SCRIPT_PATH.exists())
+
+
+class FailOpenTests(unittest.TestCase):
+    def test_missing_and_corrupt_inputs_still_publish(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            corrupt_parquet = tmp_path / "offers.parquet"
+            corrupt_parquet.write_text("this is not a parquet file", encoding="utf-8")
+            corrupt_snapshot = tmp_path / "ta_shadow_latest_snapshot.json"
+            corrupt_snapshot.write_text("{ not valid json", encoding="utf-8")
+
+            signals, health = podmod.run_all_pods(
+                TICK,
+                shadow_ledger_path=tmp_path / "missing_shadow.sqlite3",
+                offers_parquet_path=corrupt_parquet,
+                ta_snapshot_path=corrupt_snapshot,
+                ta_ledger_path=tmp_path / "missing_ta.sqlite3",
+                ohlcv_db_path=tmp_path / "missing_ohlcv.sqlite3",
+                herat_bundle_path=tmp_path / "missing_bundle.pkl",
+            )
+
+            self.assertEqual(len(health), 6)
+            statuses = {item.pod_name: item.status for item in health}
+            for pod in pc.CORE_POD_NAMES:
+                self.assertIn(statuses[pod], ("OFFLINE", "DEGRADED"), pod)
+            self.assertEqual(statuses["xau_cloud_news_pod"], "RESERVED")
+            self.assertEqual(len(signals), 18)
+
+            result = synthesize_central_layer1(TICK, signals, health)
+            self.assertEqual(len(result["packs"]), 3)
+            for pack in result["packs"]:
+                self.assertEqual(pack.scenario(pc.SCENARIO_IDS[0]).direction, "RANGE")
+                total = sum(item.probability for item in pack.scenarios)
+                self.assertAlmostEqual(total, 1.0, places=6)
+
+            with SignalBusStore(tmp_path / "bus.sqlite3") as bus:
+                bus.publish_tick(
+                    TICK,
+                    signals,
+                    health,
+                    bus_json_path=tmp_path / "pod_bus_latest.json",
+                )
+                stored_signals, stored_health = bus.read_tick(TICK)
+            self.assertEqual(len(stored_signals), 18)
+            self.assertEqual(len(stored_health), 6)
+            payload = json.loads((tmp_path / "pod_bus_latest.json").read_text(encoding="utf-8"))
+            self.assertEqual(payload["schema_version"], pc.SCHEMA_VERSION)
+            self.assertEqual(len(payload["signals"]), 18)
+
+
+class ConflictDetectorTests(unittest.TestCase):
+    def _pack(self, signals: list[pc.PodSignal], horizon: str = "60m") -> pc.HorizonScenarioPack:
+        health = [_healthy(name) for name in pc.CORE_POD_NAMES]
+        result = synthesize_central_layer1(
+            TICK, signals, health, market_ctx=_market_ctx()
+        )
+        pack = next(item for item in result["packs"] if item.horizon == horizon)
+        return pack
+
+    def test_bubble_up_vs_dollar_down_is_divergence(self) -> None:
+        signals = [
+            _signal("bubble_pod", "60m", 25.0),
+            _signal("herat_pod", "60m", -22.0),
+        ]
+        pack = self._pack(signals)
+        self.assertEqual(pack.conflict_state, "DIVERGENCE_BUBBLE_UP_DOLLAR_DOWN")
+        self.assertGreater(pack.conflict_score, 0.5)
+        self.assertGreater(pack.divergence_gap_toman, 0.0)
+        main = pack.scenario(pc.SCENARIO_IDS[0])
+        self.assertIsNotNone(main)
+        self.assertEqual(main.direction, "RANGE")
+
+    def test_bubble_down_vs_dollar_up_is_divergence(self) -> None:
+        signals = [
+            _signal("bubble_pod", "60m", -25.0),
+            _signal("herat_pod", "60m", 22.0),
+        ]
+        pack = self._pack(signals)
+        self.assertEqual(pack.conflict_state, "DIVERGENCE_BUBBLE_DOWN_DOLLAR_UP")
+        self.assertGreater(pack.conflict_score, 0.5)
+
+    def test_both_up_is_aligned_bull(self) -> None:
+        signals = [
+            _signal("bubble_pod", "60m", 20.0),
+            _signal("herat_pod", "60m", 20.0),
+        ]
+        pack = self._pack(signals)
+        self.assertEqual(pack.conflict_state, "ALIGNED_BULL")
+        self.assertEqual(pack.consensus_direction, "UP")
+        self.assertLess(pack.conflict_score, 0.55)
+        main = pack.scenario(pc.SCENARIO_IDS[0])
+        self.assertEqual(main.direction, "UP")
+        self.assertGreater(main.target_price_toman, ORIGIN_TOMAN)
+
+    def test_detect_conflict_is_symmetric_and_bounded(self) -> None:
+        for bubble, external in (
+            (0.0, 0.0),
+            (2.0, 2.0),
+            (-9.0, -9.0),
+            (30.0, -30.0),
+            (-30.0, 30.0),
+            (60.0, 1.0),
+        ):
+            state, score = podmod_central().detect_conflict(bubble, external)
+            self.assertIn(state, pc.CONFLICT_STATES)
+            self.assertGreaterEqual(score, 0.0)
+            self.assertLessEqual(score, 1.0)
+
+
+def podmod_central():
+    from core.market_intelligence.pod_orchestrator import central_layer1
+
+    return central_layer1
+
+
+class ScenarioValidityTests(unittest.TestCase):
+    def _assert_pack_is_valid(self, pack: pc.HorizonScenarioPack) -> None:
+        probabilities = [item.probability for item in pack.scenarios]
+        self.assertEqual(len(pack.scenarios), 3)
+        self.assertAlmostEqual(sum(probabilities), 1.0, places=6)
+        self.assertGreaterEqual(probabilities[0], probabilities[1])
+        self.assertGreaterEqual(probabilities[1], probabilities[2])
+        self.assertEqual(
+            [item.scenario_id for item in pack.scenarios], list(pc.SCENARIO_IDS)
+        )
+        for item in pack.scenarios:
+            self.assertLessEqual(item.p10_price_toman, item.target_price_toman)
+            self.assertLessEqual(item.target_price_toman, item.p90_price_toman)
+            self.assertGreater(item.target_price_toman, 0.0)
+            self.assertTrue(item.title_fa)
+            self.assertTrue(item.rationale_fa)
+        self.assertIn(pack.conflict_state, pc.CONFLICT_STATES)
+        self.assertIn(pack.consensus_direction, ("UP", "DOWN", "RANGE"))
+
+    def test_all_three_states_produce_valid_packs(self) -> None:
+        scenarios = {
+            "ALIGNED_BULL": [
+                _signal("bubble_pod", "60m", 22.0),
+                _signal("herat_pod", "60m", 18.0),
+                _signal("price_anchor_pod", "60m", 5.0, evidence={"joint_pred_toman": ORIGIN_TOMAN * 1.001}),
+            ],
+            "DIVERGENCE_BUBBLE_UP_DOLLAR_DOWN": [
+                _signal("bubble_pod", "60m", 25.0),
+                _signal("herat_pod", "60m", -22.0),
+            ],
+            "NEUTRAL_RANGE": [
+                _signal("bubble_pod", "60m", 1.0),
+                _signal("herat_pod", "60m", -1.0),
+            ],
+        }
+        for expected_state, signals in scenarios.items():
+            health = [_healthy(name) for name in pc.CORE_POD_NAMES]
+            result = synthesize_central_layer1(
+                TICK, signals, health, market_ctx=_market_ctx()
+            )
+            self.assertEqual(len(result["packs"]), 3)
+            self.assertEqual(result["packs"][1].conflict_state, expected_state)
+            for pack in result["packs"]:
+                self._assert_pack_is_valid(pack)
+
+    def test_reserved_pod_has_zero_influence(self) -> None:
+        base_signals = [
+            _signal("bubble_pod", "60m", 18.0),
+            _signal("herat_pod", "60m", 12.0),
+        ]
+        reserved_signals, reserved_health = podmod.build_reserved_xau_cloud_news_pod(TICK)
+        for signal in reserved_signals:
+            self.assertEqual(signal.status, "RESERVED")
+            self.assertEqual(signal.direction, "FLAT")
+            self.assertEqual(signal.strength, 0.0)
+            self.assertEqual(signal.confidence, 0.0)
+            self.assertEqual(signal.pred_bps, 0.0)
+            self.assertEqual(signal.pred_toman, 0.0)
+        self.assertTrue(reserved_health.optional)
+        self.assertEqual(reserved_health.status, "RESERVED")
+
+        health = [_healthy(name) for name in pc.CORE_POD_NAMES]
+        without = synthesize_central_layer1(TICK, base_signals, health, market_ctx=_market_ctx())
+        with_reserved = synthesize_central_layer1(
+            TICK,
+            list(base_signals) + list(reserved_signals),
+            health + [reserved_health],
+            market_ctx=_market_ctx(),
+        )
+        self.assertEqual(without["horizons"], with_reserved["horizons"])
+        self.assertEqual(
+            with_reserved["pods_status"]["xau_cloud_news_pod"], "RESERVED"
+        )
+
+
+class PodIntegrationTests(unittest.TestCase):
+    def test_pods_read_synthetic_stores_causally(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ledger = tmp_path / "shadow.sqlite3"
+            _write_shadow_ledger(ledger, TICK)
+
+            bubble_signals, bubble_health = podmod.run_bubble_pod(
+                TICK, shadow_ledger_path=ledger
+            )
+            self.assertEqual(bubble_health.status, "OK")
+            self.assertEqual(len(bubble_signals), 3)
+            for signal in bubble_signals:
+                self.assertGreater(signal.pred_bps, 0.0)
+                self.assertEqual(signal.source_bar_epoch, TICK - 300)
+                self.assertLess(signal.pred_bps, 500.0)
+                self.assertIn("arm_preds_bps", signal.evidence)
+                self.assertIn("parity_price_toman", signal.evidence)
+                self.assertIn("prob_toward_parity", signal.evidence)
+
+            parquet = tmp_path / "offers.parquet"
+            _write_offers_parquet(parquet, TICK)
+            offer_signals, offer_health = podmod.run_orderflow_rent_pod(
+                TICK,
+                shadow_ledger_path=ledger,
+                offers_parquet_path=parquet,
+            )
+            self.assertEqual(offer_health.status, "OK")
+            evidence = offer_signals[0].evidence
+            self.assertIn("buy_sell_ratio_60m", evidence)
+            self.assertIn("conditional_share_60m", evidence)
+            self.assertIn("round_100k_share", evidence)
+            self.assertIn("non_zero_1k_share", evidence)
+            self.assertIn("burst_intensity", evidence)
+            self.assertIn("session_fa", evidence)
+            self.assertGreaterEqual(evidence["offer_count_60m"], 1)
+
+            snapshot = tmp_path / "ta_shadow_latest_snapshot.json"
+            _write_ta_snapshot(snapshot, TICK)
+            missing = tmp_path / "missing.sqlite3"
+
+            anchor_signals, anchor_health = podmod.run_price_anchor_pod(
+                TICK,
+                ta_snapshot_path=snapshot,
+                ta_ledger_path=missing,
+                bubble_signals=bubble_signals,
+                ohlcv_db_path=missing,
+            )
+            self.assertEqual(anchor_health.status, "OK")
+            sixty = next(item for item in anchor_signals if item.horizon == "60m")
+            self.assertAlmostEqual(sixty.pred_toman, ORIGIN_TOMAN * 1.002, places=0)
+            derived_30m = next(item for item in anchor_signals if item.horizon == "30m")
+            self.assertTrue(derived_30m.evidence["derived_30m"])
+
+            structure_signals, structure_health = podmod.run_structure_global_pod(
+                TICK, ta_snapshot_path=snapshot, ohlcv_db_path=missing
+            )
+            self.assertIn(structure_health.status, ("OK", "STALE"))
+            self.assertEqual(len(structure_signals), 3)
+            self.assertIn("xauusd_regime", structure_signals[0].evidence)
+
+            herat_signals, herat_health = podmod.run_herat_pod(
+                TICK,
+                ohlcv_db_path=missing,
+                bundle_path=tmp_path / "missing_bundle.pkl",
+                ta_snapshot_path=snapshot,
+            )
+            self.assertEqual(herat_health.status, "DEGRADED")
+            self.assertEqual(len(herat_signals), 3)
+            self.assertTrue(all(item.evidence["fallback"] == "ta_shadow_snapshot" for item in herat_signals))
+            self.assertIn("ta_v1_rule_bps", herat_signals[0].evidence)
+
+
+class SettlementTests(unittest.TestCase):
+    def _pack(self, tick_epoch: int, target_epoch: int) -> pc.HorizonScenarioPack:
+        main = pc.ScenarioItem(
+            scenario_id=pc.SCENARIO_IDS[0],
+            title_fa="ادامه صعود هم‌سو (سناریوی اصلی)",
+            probability=0.5,
+            direction="UP",
+            target_price_toman=110.0,
+            expected_move_toman=10.0,
+            expected_move_bps=953.1,
+            p10_price_toman=105.0,
+            p90_price_toman=115.0,
+            trigger_fa="تثبیت بالای مقاومت",
+            invalidation_fa="بازگشت زیر حمایت",
+            rationale_fa="هم‌سویی حباب و دلار",
+            support_pods=["bubble_pod"],
+        )
+        alt = pc.ScenarioItem(
+            scenario_id=pc.SCENARIO_IDS[1],
+            title_fa="رنج یا اصلاح جزئی",
+            probability=0.3,
+            direction="RANGE",
+            target_price_toman=100.0,
+            p10_price_toman=95.0,
+            p90_price_toman=105.0,
+            support_pods=[],
+        )
+        risk = pc.ScenarioItem(
+            scenario_id=pc.SCENARIO_IDS[2],
+            title_fa="برگشت شارپ زیر حمایت",
+            probability=0.2,
+            direction="DOWN",
+            target_price_toman=90.0,
+            p10_price_toman=85.0,
+            p90_price_toman=95.0,
+            support_pods=[],
+        )
+        return pc.HorizonScenarioPack(
+            horizon="60m",
+            minutes=60,
+            tick_epoch=tick_epoch,
+            target_epoch=target_epoch,
+            origin_abshodeh_toman=100.0,
+            origin_parity_toman=100.0,
+            anchor_price_toman=110.0,
+            conflict_state="ALIGNED_BULL",
+            conflict_score=0.1,
+            consensus_direction="UP",
+            scenarios=[main, alt, risk],
+        )
+
+    def _bars(self, start: int, end: int, absh_closes: dict[int, float]) -> dict[str, list[tuple[int, float]]]:
+        """Bars keyed by *close* epoch; the raw bucket start is close-300s."""
+
+        epochs = list(range(start, end + 1, 300))
+        return {
+            "ABSHODEH_PAPER_TOMORROW": [
+                (e - 300, absh_closes.get(e, 100.0)) for e in epochs
+            ],
+            "HERAT_PAPER_TOMORROW": [(e - 300, 300_000.0) for e in epochs],
+            "XAUUSD": [(e - 300, 3_700.0) for e in epochs],
+        }
+
+    def test_settlement_is_never_premature(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tick = int(time.time()) - 7_200
+            tick -= tick % 300
+            target = tick + 3_600
+            ledger = ScenarioLedgerStore(tmp_path / "scenario_ledger.sqlite3")
+            try:
+                inserted = ledger.record_tick(tick, [self._pack(tick, target)])
+                self.assertEqual(inserted, 1)
+
+                early_db = tmp_path / "ohlcv_early.sqlite3"
+                _write_ohlcv_db(
+                    early_db, self._bars(target - 3_600, target - 300, {})
+                )
+                self.assertEqual(
+                    ledger.settle_matured_scenarios(early_db, now_epoch=target), 0
+                )
+                row = ledger.read_forecast(tick, "60m")
+                self.assertIsNotNone(row)
+                self.assertIsNone(row["matured_at_utc"])
+                self.assertIsNone(row["actual_abshodeh_toman"])
+
+                late_db = tmp_path / "ohlcv_late.sqlite3"
+                _write_ohlcv_db(
+                    late_db,
+                    self._bars(
+                        target - 3_600,
+                        target + 300,
+                        {target: 110.0, target + 300: 112.0},
+                    ),
+                )
+                self.assertEqual(
+                    ledger.settle_matured_scenarios(late_db, now_epoch=target + 600),
+                    1,
+                )
+                settled = ledger.read_forecast(tick, "60m")
+                self.assertIsNotNone(settled)
+                self.assertIsNotNone(settled["matured_at_utc"])
+                self.assertEqual(settled["matched_bar_epoch"], target)
+                self.assertAlmostEqual(settled["actual_abshodeh_toman"], 110.0)
+                self.assertAlmostEqual(settled["actual_herat_toman"], 300_000.0)
+                self.assertAlmostEqual(settled["actual_xauusd"], 3_700.0)
+                self.assertEqual(settled["winning_scenario_id"], pc.SCENARIO_IDS[0])
+                self.assertEqual(settled["main_hit"], 1)
+                self.assertEqual(settled["top2_hit"], 1)
+                self.assertEqual(settled["in_main_band"], 1)
+                self.assertAlmostEqual(settled["scenario_brier"], 0.38, places=6)
+                self.assertAlmostEqual(settled["anchor_abs_err_toman"], 0.0)
+                self.assertAlmostEqual(settled["zero_abs_err_toman"], 10.0)
+
+                board = ledger.compute_scoreboard()
+                self.assertEqual(board["overall"]["n"], 1)
+                self.assertAlmostEqual(board["overall"]["main_hit_rate"], 1.0)
+                self.assertAlmostEqual(board["overall"]["top2_hit_rate"], 1.0)
+                self.assertAlmostEqual(board["overall"]["main_band_coverage"], 1.0)
+                self.assertEqual(board["by_horizon"]["60m"]["n"], 1)
+                self.assertEqual(board["by_conflict_state"]["ALIGNED"]["n"], 1)
+
+                # Re-running settlement must stay idempotent.
+                self.assertEqual(
+                    ledger.settle_matured_scenarios(late_db, now_epoch=target + 900),
+                    0,
+                )
+            finally:
+                ledger.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

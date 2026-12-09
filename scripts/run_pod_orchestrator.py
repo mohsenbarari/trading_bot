@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+"""CLI entry point for the Phase-1 modular pod orchestrator.
+
+Examples::
+
+    python scripts/run_pod_orchestrator.py --train-bundles
+    python scripts/run_pod_orchestrator.py --tick
+    python scripts/run_pod_orchestrator.py --settle-only
+    python scripts/run_pod_orchestrator.py --replay-10d
+
+Everything is fail-open: a missing pod input degrades that pod, never the run.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import sys
+import time
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from core.market_intelligence.pod_orchestrator.bus import (  # noqa: E402
+    ScenarioLedgerStore,
+    SignalBusStore,
+    write_json_atomic,
+)
+from core.market_intelligence.pod_orchestrator.central_layer1 import (  # noqa: E402
+    result_to_json,
+    synthesize_central_layer1,
+)
+from core.market_intelligence.pod_orchestrator.central_layer2 import (  # noqa: E402
+    DEFAULT_GPU_MODEL_ID,
+    DEFAULT_GPU_TIMEOUT_SEC,
+    apply_layer2_to_scenarios,
+    build_disabled_layer2_result,
+    request_gpu_ai_analysis,
+)
+from core.market_intelligence.pod_orchestrator.contracts import (  # noqa: E402
+    DEFAULT_BUBBLE_OFFERS_PARQUET,
+    DEFAULT_BUBBLE_SHADOW_LEDGER,
+    DEFAULT_HERAT_BUNDLE,
+    DEFAULT_OHLCV_DB,
+    DEFAULT_POD_OUTPUT_DIR,
+    DEFAULT_TA_SHADOW_LEDGER,
+    DEFAULT_TA_SHADOW_SNAPSHOT,
+    HorizonScenarioPack,
+    utc_now_iso,
+)
+from core.market_intelligence.pod_orchestrator.pods import (  # noqa: E402
+    run_all_pods,
+    train_herat_v2_live_bundle,
+)
+from core.market_intelligence.pod_orchestrator.replay_10d import (  # noqa: E402
+    run_pod_replay_10d,
+)
+
+
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Modular pod orchestrator (Phase 1 CPU Layer-1 core)"
+    )
+    parser.add_argument("--train-bundles", action="store_true", help="train herat_v2_live_bundle.pkl")
+    parser.add_argument("--tick", action="store_true", help="run all pods + Layer 1 for the current tick")
+    parser.add_argument("--settle-only", action="store_true", help="settle matured scenarios and refresh scoreboard")
+    parser.add_argument("--replay-10d", action="store_true", help="run the frozen 10-day OOS replay")
+    parser.add_argument("--enable-gpu-ai", action="store_true", help="optional Layer-2 GPU narrative hook")
+    parser.add_argument("--gpu-ssh-host", default="local-gpu", help="GPU host alias for Layer 2")
+    parser.add_argument("--gpu-model-id", default=DEFAULT_GPU_MODEL_ID)
+    parser.add_argument("--gpu-timeout-sec", type=int, default=DEFAULT_GPU_TIMEOUT_SEC)
+    parser.add_argument("--output-dir", default=str(DEFAULT_POD_OUTPUT_DIR))
+    parser.add_argument("--n-jobs", type=int, default=4)
+    parser.add_argument("--tick-epoch", type=int, default=None, help="override the tick epoch (research)")
+    parser.add_argument("--shadow-ledger", default=str(DEFAULT_BUBBLE_SHADOW_LEDGER))
+    parser.add_argument("--offers-parquet", default=str(DEFAULT_BUBBLE_OFFERS_PARQUET))
+    parser.add_argument("--ta-snapshot", default=str(DEFAULT_TA_SHADOW_SNAPSHOT))
+    parser.add_argument("--ta-ledger", default=str(DEFAULT_TA_SHADOW_LEDGER))
+    parser.add_argument("--ohlcv-db", default=str(DEFAULT_OHLCV_DB))
+    return parser.parse_args(argv)
+
+
+def _try_layer2(
+    result: dict[str, Any],
+    *,
+    gpu_ssh_host: str,
+    model_id: str,
+    timeout_sec: int,
+) -> dict[str, Any]:
+    """Optional Layer-2 GPU narrative; always fail open to CPU-only output."""
+
+    payload = result.get("ai_prompt_payload") or {}
+    snapshot = result_to_json(result)
+    try:
+        return request_gpu_ai_analysis(
+            payload,
+            snapshot,
+            ssh_host=gpu_ssh_host,
+            model_id=model_id,
+            timeout_sec=timeout_sec,
+        )
+    except Exception as exc:  # noqa: BLE001 - Layer 2 must never break a tick
+        return {
+            "ai_mode": "CPU_ONLY_OFFLINE",
+            "ai_verified": False,
+            "ai_model": str(model_id),
+            "gpu_latency_ms": 0.0,
+            "peak_vram_mib": 0.0,
+            "rejection_reasons": [
+                f"layer2 request failed: {type(exc).__name__}: {exc}"
+            ],
+            "narrative": None,
+        }
+
+
+def _run_tick(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
+    started_iso = utc_now_iso()
+    tick = int(args.tick_epoch if args.tick_epoch is not None else time.time())
+    bundle_path = output_dir / DEFAULT_HERAT_BUNDLE.name
+
+    pod_started = time.time()
+    signals, health = run_all_pods(
+        tick,
+        shadow_ledger_path=args.shadow_ledger,
+        offers_parquet_path=args.offers_parquet,
+        ta_snapshot_path=args.ta_snapshot,
+        ta_ledger_path=args.ta_ledger,
+        ohlcv_db_path=args.ohlcv_db,
+        herat_bundle_path=bundle_path,
+    )
+    result = synthesize_central_layer1(tick, signals, health)
+    layer1_snapshot = result_to_json(result)
+    if args.enable_gpu_ai:
+        layer2 = _try_layer2(
+            result,
+            gpu_ssh_host=str(args.gpu_ssh_host),
+            model_id=str(args.gpu_model_id),
+            timeout_sec=int(args.gpu_timeout_sec),
+        )
+    else:
+        layer2 = build_disabled_layer2_result()
+
+    payload = apply_layer2_to_scenarios(layer1_snapshot, layer2)
+    ai_mode = str(payload.get("ai_mode") or "CPU_ONLY_OFFLINE")
+    ai_verified = int(payload.get("ai_verified") or 0)
+    ai_narrative = layer2.get("narrative") or {}
+    packs = [
+        HorizonScenarioPack.from_dict(item) for item in (payload.get("packs") or [])
+    ]
+
+    with SignalBusStore(output_dir / "signal_bus.sqlite3") as bus:
+        bus.publish_tick(
+            tick,
+            signals,
+            health,
+            bus_json_path=output_dir / "pod_bus_latest.json",
+        )
+    inserted = 0
+    with ScenarioLedgerStore(output_dir / "scenario_ledger.sqlite3") as ledger:
+        inserted = ledger.record_tick(
+            tick,
+            packs,
+            ai_mode=ai_mode,
+            ai_verified=ai_verified,
+            ai_narrative=ai_narrative,
+        )
+        settled = ledger.settle_matured_scenarios(args.ohlcv_db)
+        scoreboard = ledger.compute_scoreboard()
+        ledger.record_run(
+            tick_epoch=tick,
+            started_at_utc=started_iso,
+            finished_at_utc=utc_now_iso(),
+            status="OK",
+            ai_mode=ai_mode,
+            ai_verified=ai_verified,
+            ai_model=str(payload.get("ai_model") or ""),
+            gpu_latency_ms=float(payload.get("gpu_latency_ms") or 0.0),
+            inserted_rows=inserted,
+            settled_rows=settled,
+            message="pod_orchestrator tick",
+        )
+    write_json_atomic(output_dir / "scoreboard.json", scoreboard)
+    payload["pod_latency_ms"] = round((time.time() - pod_started) * 1000.0, 2)
+    payload["inserted_rows"] = inserted
+    payload["settled_rows"] = settled
+    write_json_atomic(output_dir / "scenarios_latest.json", payload)
+    return {
+        "mode": "tick",
+        "tick_epoch": tick,
+        "pods": payload.get("pods_status"),
+        "inserted_rows": inserted,
+        "settled_rows": settled,
+        "conflict_states": {pack.horizon: pack.conflict_state for pack in packs},
+        "ai_mode": ai_mode,
+        "ai_verified": ai_verified,
+        "layer2": ai_mode,
+        "outputs": [
+            str(output_dir / "pod_bus_latest.json"),
+            str(output_dir / "scenarios_latest.json"),
+            str(output_dir / "scoreboard.json"),
+        ],
+    }
+
+
+def _run_settle(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
+    with ScenarioLedgerStore(output_dir / "scenario_ledger.sqlite3") as ledger:
+        settled = ledger.settle_matured_scenarios(args.ohlcv_db)
+        scoreboard = ledger.compute_scoreboard()
+        ledger.record_run(
+            status="OK",
+            ai_mode="cpu",
+            settled_rows=settled,
+            message="settle-only",
+        )
+    write_json_atomic(output_dir / "scoreboard.json", scoreboard)
+    return {
+        "mode": "settle-only",
+        "settled_rows": settled,
+        "scoreboard": scoreboard.get("overall"),
+        "outputs": [str(output_dir / "scoreboard.json")],
+    }
+
+
+def _run_train(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
+    bundle_path = output_dir / DEFAULT_HERAT_BUNDLE.name
+    summary = train_herat_v2_live_bundle(
+        args.ohlcv_db, bundle_path, n_jobs=int(args.n_jobs)
+    )
+    return {"mode": "train-bundles", **summary}
+
+
+def _run_replay(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
+    report = run_pod_replay_10d(
+        output_dir=output_dir, ohlcv_db_path=args.ohlcv_db
+    )
+    return {
+        "mode": "replay-10d",
+        "status": report.get("status"),
+        "n_rows": report.get("n_rows"),
+        "overall": report.get("overall"),
+        "by_horizon": report.get("by_horizon"),
+        "by_conflict_state": report.get("by_conflict_state"),
+        "outputs": [
+            str(output_dir / "pod_replay_10d_report.json"),
+            str(output_dir / "pod_replay_10d_report.md"),
+        ],
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_args(argv)
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    if not any((args.tick, args.settle_only, args.train_bundles, args.replay_10d)):
+        args.tick = True
+
+    summaries: list[dict[str, Any]] = []
+    if args.train_bundles:
+        summaries.append(_run_train(args, output_dir))
+    if args.tick:
+        summaries.append(_run_tick(args, output_dir))
+    if args.settle_only:
+        summaries.append(_run_settle(args, output_dir))
+    if args.replay_10d:
+        summaries.append(_run_replay(args, output_dir))
+
+    print(json.dumps(summaries, ensure_ascii=False, indent=2, default=str))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
