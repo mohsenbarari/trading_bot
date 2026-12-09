@@ -2065,8 +2065,13 @@ def build_news_pod_snapshot(
             if (
                 target_domain == "IRAN"
                 and age_sec <= 12 * 3600
-                and (int(r["is_bazaar_policy"]) == 1 or "تعطیل" in note_fa)
-                and ("تعطیل" in note_fa or "تعطیل" in str(r["canonical_title"]))
+                and str(r["category"]) == "IRAN_GOLD_BAZAAR"
+                and imp >= 0.50
+                and (
+                    "تعطیل" in note_fa
+                    or "توقف" in note_fa
+                    or "تعطیل" in str(r["canonical_title"])
+                )
             ):
                 bazaar_alert = True
 

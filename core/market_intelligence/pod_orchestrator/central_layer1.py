@@ -825,6 +825,7 @@ def build_ai_prompt_payload(
 
     market = dict(result.get("market_snapshot") or {})
     core_pods = set(CORE_POD_NAMES)
+    allowed_prompt_pods = core_pods | set(LEGACY_POD_NAMES)
     compact_signals = [
         {
             "p": signal.pod_name,
@@ -835,6 +836,7 @@ def build_ai_prompt_payload(
         }
         for signal in signals
         if str(signal.status) not in ("RESERVED", "OFFLINE")
+        and str(signal.pod_name) in allowed_prompt_pods
     ]
     pod_votes: dict[str, dict[str, Any]] = {}
     for signal in signals:
@@ -896,15 +898,20 @@ def build_ai_prompt_payload(
             if str(signal.pod_name) != news_pod or str(signal.status) != "OK":
                 continue
             ev = signal.evidence or {}
+            shock_val = round(_safe_float(ev.get("shock_band_multiplier"), 1.0), 2)
+            bias_val = round(_safe_float(ev.get("directional_bias"), 0.0), 2)
+            bazaar_flag = bool(ev.get("bazaar_closure_alert"))
+            if not (shock_val > 1.0 or abs(bias_val) >= 0.05 or bazaar_flag):
+                break
             raw_summary = str(ev.get("summary_fa") or "")
             sanitized_summary = re.sub(
                 r"[\d۰-۹٠-٩]+(?:[.,،/][\d۰-۹٠-٩]+)*", "", raw_summary
             )
-            sanitized_summary = re.sub(r"\s+", " ", sanitized_summary).strip()[:95]
+            sanitized_summary = re.sub(r"\s+", " ", sanitized_summary).strip()[:65]
             news_context[news_pod] = {
-                "shock": round(_safe_float(ev.get("shock_band_multiplier"), 1.0), 2),
-                "bias": round(_safe_float(ev.get("directional_bias"), 0.0), 2),
-                "bazaar_alert": bool(ev.get("bazaar_closure_alert")),
+                "shock": shock_val,
+                "bias": bias_val,
+                "bazaar_alert": bazaar_flag,
                 "summary": sanitized_summary,
             }
             break
