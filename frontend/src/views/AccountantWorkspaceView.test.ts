@@ -8,8 +8,16 @@ import type {
 } from '../composables/useOwnerAccountants'
 import AccountantWorkspaceView from './AccountantWorkspaceView.vue'
 
-const accountantStage5Css = readFileSync(
-  'src/styles/design-system-v2.stage5-accountant.css',
+const accountantWorkspaceSource = readFileSync(
+  'src/views/AccountantWorkspaceView.vue',
+  'utf8',
+)
+const pendingCardSource = readFileSync(
+  'src/components/workspace/RelationPendingCard.vue',
+  'utf8',
+)
+const sessionsTabSource = readFileSync(
+  'src/components/workspace/RelationSessionsTab.vue',
   'utf8',
 )
 
@@ -268,10 +276,17 @@ describe('AccountantWorkspaceView.vue', () => {
 
     await flushPromises()
 
-    expect(wrapper.find('.ds-workspace').exists()).toBe(true)
-    expect(wrapper.get('.ds-workspace').attributes('data-ui-system')).toBe('v2')
-    expect(wrapper.find('.ui-v2-workspace-accountant-layout').exists()).toBe(true)
-    expect(wrapper.find('.ui-v2-workspace-accountant-list-section').exists()).toBe(true)
+    expect(wrapper.get('.accountant-workspace-view').classes()).toContain('ui-page')
+    expect(wrapper.find('.ui-top-bar').exists()).toBe(true)
+    expect(wrapper.find('.ds-workspace-back').exists()).toBe(true)
+    expect(wrapper.get('.accountant-workspace-content').classes()).toContain(
+      'workspace-master-detail',
+    )
+    expect(wrapper.find('.accountant-list-section').exists()).toBe(true)
+    expect(wrapper.findAll('.accountant-workspace-create')).toHaveLength(1)
+    expect(wrapper.get('.accountant-workspace-create').attributes('aria-label')).toBe(
+      'افزودن حسابدار',
+    )
     expect(wrapper.text()).toContain('حسابداران')
     expect(wrapper.text()).toContain('لیست حسابداران')
     expect(wrapper.text()).toContain('حسابدار تست')
@@ -294,13 +309,11 @@ describe('AccountantWorkspaceView.vue', () => {
 
     expect(document.body.textContent).toContain('افزودن حسابدار')
     expect(document.body.textContent).toContain('ثبت دعوت حسابدار')
-    expect(document.querySelectorAll('#accountant-workspace-overlay-host')).toHaveLength(1)
-    const createDialog = document.querySelector('.ui-v2-workspace-overlay-panel')
-    expect(
-      createDialog
-        ?.closest('[data-ui-system="v2"]')
-        ?.classList.contains('ui-v2-workspace-accountant-root'),
-    ).toBe(true)
+    expect(document.querySelectorAll('#accountant-workspace-overlay-host')).toHaveLength(0)
+    const createDialog = document.querySelector('.ui-responsive-dialog')
+    expect(createDialog).not.toBeNull()
+    expect(createDialog?.closest('[data-ui-system="v2-portal"]')).not.toBeNull()
+    expect(document.querySelector('.ui-responsive-dialog-backdrop')).not.toBeNull()
     expect(wrapper.find('.accountant-manager-stub').exists()).toBe(false)
     wrapper.unmount()
   })
@@ -550,6 +563,8 @@ describe('AccountantWorkspaceView.vue', () => {
       expect(routeScroll.scrollTop).toBe(96)
       routeScroll.scrollTop = 124
       routeScroll.dispatchEvent(new Event('scroll'))
+      // P1-6: canonical scroll settles after the 150ms idle debounce.
+      await new Promise((resolve) => setTimeout(resolve, 200))
       await flushPromises()
 
       expect(viewVm(wrapper).listScrollTop).toBe(124)
@@ -576,11 +591,15 @@ describe('AccountantWorkspaceView.vue', () => {
       await flushPromises()
       await flushPromises()
 
-      expect(routeScroll.scrollTop).toBe(96)
+      expect(
+        (wrapper.get('.workspace-relation-list').element as HTMLElement).scrollTop,
+      ).toBe(96)
+      expect(routeScroll.scrollTop).toBe(0)
       expect(scrollToMock).not.toHaveBeenCalledWith(0, 96)
 
       routeScroll.scrollTop = 124
       routeScroll.dispatchEvent(new Event('scroll'))
+      await new Promise((resolve) => setTimeout(resolve, 200))
       await flushPromises()
 
       expect(viewVm(wrapper).listScrollTop).toBe(96)
@@ -676,7 +695,7 @@ describe('AccountantWorkspaceView.vue', () => {
     await flushPromises()
     await flushPromises()
 
-    await wrapper.get('.accountant-session-actions .ui-button').trigger('click')
+    await wrapper.get('.relation-sessions-tab__actions .ui-button').trigger('click')
     expect(confirmDialog().text()).toContain('Chrome')
     expect(confirmDialog().text()).toContain('فقط دسترسی همین نشست قطع می‌شود')
     expect(confirmDialog().text()).toContain('نشست‌های دیگر باقی می‌مانند')
@@ -707,7 +726,7 @@ describe('AccountantWorkspaceView.vue', () => {
     await flushPromises()
     await flushPromises()
     const vm = viewVm(wrapper)
-    await wrapper.get('.accountant-session-actions .ui-button').trigger('click')
+    await wrapper.get('.relation-sessions-tab__actions .ui-button').trigger('click')
     const pushCallsBeforeFailure = accountantWorkspaceMocks.routerPushMock.mock.calls.length
     const replaceCallsBeforeFailure = accountantWorkspaceMocks.routerReplaceMock.mock.calls.length
 
@@ -884,8 +903,12 @@ describe('AccountantWorkspaceView.vue', () => {
     const rawServerDetail = 'raw-server-detail: accountant relation=12'
     const wrapper = mount(AccountantWorkspaceView)
     await flushPromises()
-    await wrapper.get('.accountant-pending-card [aria-label="اقدام‌های دعوت"]').trigger('click')
-    await wrapper.get('.accountant-pending-card .ui-action-overflow__item--danger').trigger('click')
+    const pendingCard = wrapper.get('.accountant-pending-card')
+    const cancelButton = pendingCard
+      .findAll('.ui-button')
+      .find((button) => button.text() === 'لغو دعوت')
+    expect(cancelButton).toBeDefined()
+    await cancelButton!.trigger('click')
     const vm = viewVm(wrapper)
 
     expect(confirmDialog().text()).toContain('لغو رابطه و دعوت حسابدار')
@@ -1100,20 +1123,24 @@ describe('AccountantWorkspaceView.vue', () => {
         Object.defineProperty(window, 'innerWidth', { configurable: true, value: width })
         const wideDetail = mount(AccountantWorkspaceView)
         await flushPromises()
-        expect(wideDetail.get('.ds-workspace').classes()).toContain('ds-workspace--split')
-        expect(wideDetail.get('.ds-workspace').classes()).not.toContain('ui-workspace--narrow')
-        expect(wideDetail.get('.ds-workspace').classes()).toContain(
-          'ui-v2-workspace-accountant-root',
+        expect(wideDetail.get('.accountant-workspace-content').classes()).toContain(
+          'workspace-master-detail',
         )
-        expect(accountantStage5Css).toContain(
-          '.ui-v2-workspace-accountant-root.ui-v2-workspace-adapter',
+        expect(wideDetail.get('.accountant-workspace-content').classes()).toContain('has-detail')
+        expect(accountantWorkspaceSource).toContain('@media (min-width: 900px)')
+        expect(accountantWorkspaceSource).toMatch(
+          /grid-template-columns:\s*minmax\(320px, 390px\)\s*minmax\(0, 1fr\)/,
         )
-        expect(accountantStage5Css).toContain('grid-template-columns: minmax(0, 1fr);')
-        expect(accountantStage5Css).not.toContain('.ui-tabs__tab')
-        expect(accountantStage5Css).toContain('@media (prefers-reduced-motion: reduce)')
-        expect(accountantStage5Css).toContain('transition: none;')
-        expect(accountantStage5Css).not.toContain('padding-bottom')
-        expect(accountantStage5Css).not.toContain('position: sticky')
+        expect(accountantWorkspaceSource).not.toMatch(/\.ui-tabs__tab/)
+        expect(accountantWorkspaceSource).toContain('@media (prefers-reduced-motion: reduce)')
+        expect(accountantWorkspaceSource).toContain('transition: none;')
+        expect(accountantWorkspaceSource).toMatch(
+          /\.workspace-relation-list\s*\{[\s\S]*?padding-bottom: 5rem;/,
+        )
+        expect(accountantWorkspaceSource).toMatch(/--md-sys-z-fab/)
+        expect(accountantWorkspaceSource).not.toMatch(/#[0-9a-fA-F]{3,8}\b/)
+        expect(sessionsTabSource).toContain('role="status"')
+        expect(pendingCardSource).toContain('var(--md-sys-color-surface-container-low)')
         expect(wideDetail.find('.accountant-list-section').exists()).toBe(true)
         expect(wideDetail.find('.accountant-detail-section').exists()).toBe(true)
         wideDetail.unmount()
@@ -1383,23 +1410,27 @@ describe('AccountantWorkspaceView.vue', () => {
       const duplicateRequest = vm.createRelation()
       await flushPromises()
       expect(accountantWorkspaceMocks.createOwnerAccountantRelationMock).toHaveBeenCalledTimes(1)
-      expect(wrapper.get('.ui-v2-workspace-accountant-create-panel').attributes('aria-busy')).toBe(
-        'true',
+      expect(
+        document
+          .querySelector('.ui-v2-workspace-accountant-create-panel')
+          ?.getAttribute('aria-busy'),
+      ).toBe('true')
+      expect(
+        Array.from(
+          document.querySelectorAll<HTMLInputElement>(
+            '.ui-v2-workspace-accountant-create-panel input',
+          ),
+        ).every((input) => input.disabled),
+      ).toBe(true)
+      const createActionButtons = Array.from(
+        document.querySelectorAll<HTMLButtonElement>(
+          '.ui-v2-workspace-accountant-create-actions .ui-button',
+        ),
       )
+      expect(createActionButtons.length).toBe(2)
+      expect(createActionButtons.every((button) => button.disabled)).toBe(true)
       expect(
-        wrapper
-          .findAll('.ui-v2-workspace-accountant-create-panel input')
-          .every((input) => input.attributes('disabled') !== undefined),
-      ).toBe(true)
-      expect(
-        wrapper
-          .findAll('.ui-v2-workspace-accountant-create-actions .ui-button')
-          .every((button) => button.attributes('disabled') !== undefined),
-      ).toBe(true)
-      expect(
-        wrapper
-          .get('.ui-v2-workspace-accountant-create-actions')
-          .element.closest('.ui-v2-workspace-overlay-body'),
+        createActionButtons[0]?.closest('.ui-bottom-sheet__body, .ui-responsive-dialog__body'),
       ).not.toBeNull()
       expect(wrapper.find('.ui-bottom-sheet__actions').exists()).toBe(false)
       expect(document.querySelector('.ui-bottom-sheet__header button')).toBeNull()
@@ -1446,7 +1477,7 @@ describe('AccountantWorkspaceView.vue', () => {
       })
       await vm.createRelation()
       await flushPromises()
-      expect(wrapper.text()).toContain('پاسخ ایجاد حسابدار معتبر نبود.')
+      expect(document.body.textContent).toContain('پاسخ ایجاد حسابدار معتبر نبود.')
       expect(
         vm.accountantState.relations.value.some((relation: { id: number }) => relation.id === 99),
       ).toBe(false)
@@ -1618,7 +1649,7 @@ describe('AccountantWorkspaceView.vue', () => {
     accountantWorkspaceMocks.routeState.query = { panel: 'create' }
     const createWrapper = mount(AccountantWorkspaceView)
     await flushPromises()
-    expect(createWrapper.find('.ui-v2-workspace-accountant-create-panel').exists()).toBe(true)
+    expect(document.querySelector('.ui-v2-workspace-accountant-create-panel')).not.toBeNull()
     expect(accountantWorkspaceMocks.routerReplaceMock).toHaveBeenLastCalledWith({
       name: 'operations-accountants',
       params: {},

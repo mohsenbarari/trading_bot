@@ -13,8 +13,12 @@ const componentCss = readFileSync(
   path.resolve(process.cwd(), 'src/styles/design-system-v2.components.css'),
   'utf8',
 )
-const workspaceOverlayCss = readFileSync(
-  path.resolve(process.cwd(), 'src/styles/design-system-v2.stage5-overlays.css'),
+const m3OverlayCss = readFileSync(
+  path.resolve(process.cwd(), 'src/styles/m3/overlays.css'),
+  'utf8',
+)
+const workspaceFormActionsSource = readFileSync(
+  path.resolve(process.cwd(), 'src/components/workspace/WorkspaceFormActions.vue'),
   'utf8',
 )
 const appPageSource = readFileSync(
@@ -115,26 +119,15 @@ function parseVariables(source: string) {
 
 describe('Design System V2 CSS contract', () => {
   it('keeps create-form actions in normal scroll flow instead of pinning them above keyboards', () => {
-    const rules: import('postcss').Rule[] = []
-    postcss.parse(workspaceOverlayCss).walkRules((rule) => {
-      rules.push(rule)
-    })
-    const inlineActionsRule = rules.find((rule) =>
-      rule.selector.includes('.ui-v2-workspace-inline-form-actions'),
-    )
-    const declarations = Object.fromEntries(
-      inlineActionsRule?.nodes
-        .filter((node) => node.type === 'decl')
-        .map((node) => [node.prop, node.value]) ?? [],
-    )
+    const actionsRule =
+      workspaceFormActionsSource.match(/\.workspace-form-actions\s*\{([\s\S]*?)\}/)?.[1] ?? ''
 
-    expect(declarations).toMatchObject({
-      position: 'static',
-      display: 'grid',
-    })
-    expect(declarations.position).not.toMatch(/fixed|sticky/)
-    expect(workspaceOverlayCss).toContain('.ui-v2-workspace-overlay-body')
-    expect(workspaceOverlayCss).toContain('overflow-y: auto')
+    expect(actionsRule).toMatch(/position:\s*static/)
+    expect(actionsRule).not.toMatch(/position:\s*(fixed|sticky)/)
+    expect(actionsRule).toMatch(/safe-area-inset-bottom/)
+    expect(m3OverlayCss).toContain('.ui-bottom-sheet__body')
+    expect(m3OverlayCss).toContain('.ui-responsive-dialog__body')
+    expect(m3OverlayCss).toMatch(/overflow(-y)?:\s*auto/)
   })
 
   it('keeps live page and stack-workspace widths on the native product scale', () => {

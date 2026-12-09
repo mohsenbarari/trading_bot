@@ -1,9 +1,11 @@
 <script setup lang="ts">
 withDefaults(defineProps<{
   narrow?: boolean
+  wide?: boolean
   size?: 'compact' | 'standard' | 'wide'
 }>(), {
   narrow: false,
+  wide: false,
 })
 </script>
 
@@ -11,7 +13,7 @@ withDefaults(defineProps<{
   <main
     class="ui-page"
     :class="[
-      { 'ui-page--narrow': narrow },
+      { 'ui-page--narrow': narrow, 'ui-page--wide': wide },
       size ? `ui-page--${size}` : '',
     ]"
   >
