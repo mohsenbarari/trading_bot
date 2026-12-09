@@ -17,13 +17,21 @@ import math
 from typing import Any, Mapping, Sequence
 
 from core.market_intelligence.bubble_lab_calendar import TEHRAN_TZ
+from core.market_intelligence.pod_orchestrator.central_meta_v2 import (
+    apply_central_meta_v2,
+    load_central_meta_bundle,
+)
 from core.market_intelligence.pod_orchestrator.contracts import (
     ALIGNED_SUM_BPS,
     CORE_POD_NAMES,
+    DEFAULT_CENTRAL_META_BUNDLE,
+    DEFAULT_MARKET_REGIME,
     DIVERGENCE_DEADBAND_BPS,
     HORIZON_MINUTES,
     HORIZON_SECONDS,
     LARGE_GAP_BPS,
+    MARKET_REGIME_LABELS_FA,
+    MARKET_REGIMES,
     POD_HORIZONS,
     RESERVED_POD_NAMES,
     SCENARIO_IDS,
@@ -34,19 +42,40 @@ from core.market_intelligence.pod_orchestrator.contracts import (
     ScenarioItem,
     direction_from_bps,
     normalize_probabilities,
+    pod_label_fa,
     utc_now_iso,
 )
 
 BPS = 10_000.0
 
-BUBBLE_PODS: tuple[str, ...] = ("bubble_pod", "orderflow_rent_pod")
-EXTERNAL_PODS: tuple[str, ...] = ("herat_pod", "structure_global_pod")
-BUBBLE_WEIGHTS: dict[str, float] = {"bubble_pod": 0.70, "orderflow_rent_pod": 0.30}
+BUBBLE_PODS: tuple[str, ...] = ("bubble_pod", "offer_microstructure_pod")
+EXTERNAL_PODS: tuple[str, ...] = (
+    "herat_pod",
+    "structure_global_pod",
+    "cross_asset_leadlag_pod",
+)
+BUBBLE_WEIGHTS: dict[str, float] = {
+    "bubble_pod": 0.50,
+    "offer_microstructure_pod": 0.35,
+    "regime_time_pod": 0.15,
+}
 EXTERNAL_WEIGHTS: dict[str, float] = {
+    "herat_pod": 0.45,
+    "structure_global_pod": 0.25,
+    "cross_asset_leadlag_pod": 0.30,
+}
+#: V1 five-pod baseline weights (kept for the ``pod_v1_baseline`` replay row).
+V1_BUBBLE_WEIGHTS: dict[str, float] = {
+    "bubble_pod": 0.70,
+    "orderflow_rent_pod": 0.30,
+}
+V1_EXTERNAL_WEIGHTS: dict[str, float] = {
     "herat_pod": 0.65,
     "structure_global_pod": 0.35,
 }
 USABLE_STATUSES: tuple[str, ...] = ("OK", "STALE", "DEGRADED")
+#: Retired V1 pods still accepted by the synthesizer (V1 baseline replay only).
+LEGACY_POD_NAMES: tuple[str, ...] = ("orderflow_rent_pod",)
 
 CONFLICT_LABELS_FA: dict[str, str] = {
     "ALIGNED_BULL": "همسویی صعودی حباب و دلار/اونس",
@@ -75,9 +104,10 @@ def _signal_index(
     """Only usable core-pod signals; reserved/offline pods are dropped."""
 
     index: dict[tuple[str, str], PodSignal] = {}
+    allowed = set(CORE_POD_NAMES) | set(LEGACY_POD_NAMES)
     for signal in signals:
         pod = str(signal.pod_name)
-        if pod not in CORE_POD_NAMES or pod in RESERVED_POD_NAMES:
+        if pod not in allowed or pod in RESERVED_POD_NAMES:
             continue
         if str(signal.status) not in USABLE_STATUSES:
             continue
@@ -247,6 +277,35 @@ HORIZON_UNCERTAINTY_FLOOR_BPS: dict[str, float] = {
     "60m": 40.0,
     "240m": 88.0,
 }
+
+
+def _regime_context(
+    index: Mapping[tuple[str, str], PodSignal],
+    market_ctx: Mapping[str, Any] | None,
+) -> tuple[str, str, dict[str, Any]]:
+    """Market regime from the contextual pod (or an explicit context override)."""
+
+    ctx = dict(market_ctx or {})
+    explicit = str(ctx.get("market_regime") or "")
+    if explicit in MARKET_REGIMES:
+        return (
+            explicit,
+            str(ctx.get("market_regime_fa") or MARKET_REGIME_LABELS_FA.get(explicit, "")),
+            dict(ctx.get("regime_evidence") or {}),
+        )
+    for horizon in POD_HORIZONS:
+        signal = index.get(("market_regime_pod", horizon))
+        if signal is None:
+            continue
+        evidence = dict(signal.evidence or {})
+        code = str(evidence.get("regime_code") or "")
+        if code in MARKET_REGIMES:
+            return code, MARKET_REGIME_LABELS_FA.get(code, ""), evidence
+    return (
+        DEFAULT_MARKET_REGIME,
+        MARKET_REGIME_LABELS_FA.get(DEFAULT_MARKET_REGIME, ""),
+        {},
+    )
 
 
 def _horizon_uncertainty(
@@ -576,9 +635,26 @@ def _trader_note_fa(
     )
 
 
-def _consensus_direction(bubble_force_bps: float, external_force_bps: float) -> str:
-    blended = 0.6 * _safe_float(bubble_force_bps) + 0.4 * _safe_float(external_force_bps)
-    word = direction_from_bps(blended, 2.0)
+def _consensus_direction(
+    bubble_force_bps: float,
+    external_force_bps: float,
+    anchor_bps: float = 0.0,
+    *,
+    deadband_bps: float = 2.0,
+) -> str:
+    """Anchor-led consensus direction (Bug 5: ``price_anchor_pod`` is no longer ignored).
+
+    ``0.45 * anchor + 0.30 * bubble_force + 0.25 * external_force`` keeps the
+    Joint V2 Meta point forecast as the dominant term while the two structural
+    forces still steer it when they strongly agree.
+    """
+
+    blended = (
+        0.45 * _safe_float(anchor_bps)
+        + 0.30 * _safe_float(bubble_force_bps)
+        + 0.25 * _safe_float(external_force_bps)
+    )
+    word = direction_from_bps(blended, deadband_bps)
     return "RANGE" if word == "FLAT" else word
 
 
@@ -588,12 +664,33 @@ def synthesize_central_layer1(
     health: Sequence[PodHealth],
     *,
     market_ctx: Mapping[str, Any] | None = None,
+    meta_bundle: Mapping[str, Any] | None = None,
+    use_meta_v2: bool = False,
+    bubble_weights: Mapping[str, float] | None = None,
+    external_weights: Mapping[str, float] | None = None,
 ) -> dict[str, Any]:
-    """Synthesise the three horizons of Layer-1 scenarios (pure CPU)."""
+    """Synthesise the three horizons of Layer-1 scenarios (pure CPU).
+
+    When a learned ``central_meta_v2`` bundle is supplied (or found on disk via
+    ``use_meta_v2=True``) the packs are enriched by the regime-gated
+    meta-router.  Without a bundle the synthesis stays byte-for-byte
+    deterministic V1 behaviour so synthetic unit tests never depend on files.
+
+    ``bubble_weights`` / ``external_weights`` let the 10-day replay reproduce the
+    frozen V1 ``0.70/0.30`` baseline exactly, without touching the V2 defaults.
+    """
 
     tick = int(tick_epoch)
+    bubble_weights = dict(bubble_weights or BUBBLE_WEIGHTS)
+    external_weights = dict(external_weights or EXTERNAL_WEIGHTS)
     index = _signal_index(signals)
+
     ctx = _market_context(index, market_ctx)
+    regime_code, regime_fa, regime_evidence = _regime_context(index, market_ctx)
+    ctx["market_regime"] = regime_code
+    ctx["market_regime_fa"] = regime_fa
+    ctx["regime_probabilities"] = regime_evidence.get("probabilities") or {}
+    ctx["vol_scale"] = _safe_float(regime_evidence.get("vol_scale"), 1.0)
     origin = _safe_float(ctx["origin_abshodeh_toman"])
     parity = _safe_float(ctx["origin_parity_toman"])
     start_bubble = _safe_float(ctx["start_bubble_bps"])
@@ -603,10 +700,13 @@ def synthesize_central_layer1(
 
     packs: list[HorizonScenarioPack] = []
     for horizon in POD_HORIZONS:
-        bubble_force, bubble_pods = _weighted_force(index, horizon, BUBBLE_WEIGHTS)
-        external_force, external_pods = _weighted_force(index, horizon, EXTERNAL_WEIGHTS)
+        bubble_force, bubble_pods = _weighted_force(index, horizon, bubble_weights)
+        external_force, external_pods = _weighted_force(
+            index, horizon, external_weights
+        )
         anchor_signal = index.get(("price_anchor_pod", horizon))
         horizon_anchor = _safe_float(anchor_signal.pred_toman if anchor_signal else 0.0)
+        anchor_bps = _safe_float(anchor_signal.pred_bps if anchor_signal else 0.0)
         if horizon_anchor <= 0.0:
             horizon_anchor = anchor
         if horizon_anchor > 0.0 and anchor > 0.0:
@@ -652,12 +752,24 @@ def synthesize_central_layer1(
                 conflict_state=state,
                 conflict_label_fa=CONFLICT_LABELS_FA.get(state, ""),
                 conflict_score=score,
-                consensus_direction=_consensus_direction(bubble_force, external_force),
+                consensus_direction=_consensus_direction(
+                    bubble_force, external_force, anchor_bps
+                ),
                 scenarios=scenarios,
                 trader_note_fa=_trader_note_fa(
                     state, bubble_force, external_force, bubble_only, dollar_implied
                 ),
+                market_regime=regime_code,
+                market_regime_fa=regime_fa,
             )
+        )
+
+    effective_meta = meta_bundle
+    if effective_meta is None and use_meta_v2:
+        effective_meta = load_central_meta_bundle(DEFAULT_CENTRAL_META_BUNDLE)
+    if effective_meta:
+        packs = apply_central_meta_v2(
+            tick, signals, packs, ctx, meta_bundle=effective_meta
         )
 
     market_snapshot = {
@@ -675,6 +787,9 @@ def synthesize_central_layer1(
             for item in (ctx.get("active_patterns") or [])[:6]
         ],
         "session_fa": str(ctx.get("session_fa") or ""),
+        "market_regime": regime_code,
+        "market_regime_fa": regime_fa,
+        "vol_scale": round(_safe_float(ctx.get("vol_scale"), 1.0), 4),
     }
     result: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
@@ -697,6 +812,7 @@ def build_ai_prompt_payload(
     """Tiny Layer-2 prompt payload (< 1,200 tokens) for the optional GPU step."""
 
     market = dict(result.get("market_snapshot") or {})
+    core_pods = set(CORE_POD_NAMES)
     compact_signals = [
         {
             "p": signal.pod_name,
@@ -708,6 +824,33 @@ def build_ai_prompt_payload(
         for signal in signals
         if str(signal.status) not in ("RESERVED", "OFFLINE")
     ]
+    pod_votes: dict[str, dict[str, Any]] = {}
+    for signal in signals:
+        pod = str(signal.pod_name)
+        if pod not in core_pods:
+            continue
+        votes = pod_votes.setdefault(
+            pod, {"label_fa": pod_label_fa(pod), "horizons": {}}
+        )
+        votes["horizons"][str(signal.horizon)] = {
+            "dir": str(signal.direction),
+            "bps": round(_safe_float(signal.pred_bps), 2),
+            "status": str(signal.status),
+        }
+    micro_patterns: list[str] = []
+    for signal in signals:
+        if str(signal.pod_name) != "offer_microstructure_pod":
+            continue
+        for item in (signal.evidence or {}).get("active_micro_patterns") or []:
+            title = str(item.get("title_fa") or item.get("code") or "")
+            if title and title not in micro_patterns:
+                micro_patterns.append(title)
+        if micro_patterns:
+            break
+    learned_weights: dict[str, Any] = {}
+    for pack in result.get("packs") or []:
+        if isinstance(pack, HorizonScenarioPack) and pack.learned_pod_weights:
+            learned_weights[str(pack.horizon)] = dict(pack.learned_pod_weights)
     layer1: dict[str, Any] = {}
     for pack in result.get("packs") or []:
         main = pack.scenario(SCENARIO_IDS[0])
@@ -717,6 +860,8 @@ def build_ai_prompt_payload(
             "c": pack.conflict_state,
             "g": round(pack.divergence_gap_toman, 0),
             "dir": pack.consensus_direction,
+            "regime": pack.market_regime,
+            "meta": pack.meta_model_version,
             "m": [
                 main.direction if main else "RANGE",
                 round(main.target_price_toman if main else 0.0, 0),
@@ -746,8 +891,15 @@ def build_ai_prompt_payload(
             "res": market.get("resistance_price_toman"),
             "patterns": market.get("active_patterns"),
             "session": market.get("session_fa"),
+            "market_regime": market.get("market_regime"),
+            "market_regime_fa": market.get("market_regime_fa"),
         },
+        "market_regime": market.get("market_regime"),
+        "market_regime_fa": market.get("market_regime_fa"),
+        "learned_pod_weights": learned_weights,
+        "active_micro_patterns": micro_patterns[:4],
         "pods": compact_signals,
+        "pod_votes": pod_votes,
         "layer1": layer1,
         "health": {item.pod_name: item.status for item in health},
     }

@@ -74,6 +74,18 @@ a:hover { text-decoration: underline; }
   white-space: nowrap;
 }
 .pod-pill-muted { color: var(--pod-muted); }
+.pod-pill[hidden] { display: none; }
+.pod-pill-regime {
+  border-color: rgba(56, 189, 248, 0.45);
+  background: rgba(56, 189, 248, 0.12);
+  color: #bae6fd;
+}
+.pod-pill-meta-v2 {
+  border-color: rgba(52, 211, 153, 0.45);
+  background: rgba(16, 185, 129, 0.14);
+  color: #a7f3d0;
+  direction: ltr;
+}
 .pod-pill-gpu {
   border-color: rgba(52, 211, 153, 0.5);
   background: rgba(16, 185, 129, 0.16);
@@ -189,6 +201,31 @@ a:hover { text-decoration: underline; }
   border: 1px dashed rgba(148, 163, 184, 0.5);
   color: var(--pod-muted);
 }
+.pod-card-badges { display: flex; flex-wrap: wrap; gap: 6px; }
+.pod-weight-pill {
+  font-size: 11px;
+  border-radius: 999px;
+  padding: 2px 10px;
+  border: 1px solid rgba(52, 211, 153, 0.45);
+  background: rgba(16, 185, 129, 0.14);
+  color: #a7f3d0;
+}
+.pod-group-pill {
+  font-size: 11px;
+  border-radius: 999px;
+  padding: 2px 10px;
+  border: 1px solid var(--pod-line);
+  background: rgba(148, 163, 184, 0.12);
+  color: var(--pod-muted);
+}
+.pod-micro-pill {
+  font-size: 11px;
+  border-radius: 999px;
+  padding: 2px 10px;
+  border: 1px solid rgba(56, 189, 248, 0.4);
+  background: rgba(56, 189, 248, 0.12);
+  color: #bae6fd;
+}
 .pod-dir-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .pod-dir {
   border-radius: 10px;
@@ -274,6 +311,18 @@ a:hover { text-decoration: underline; }
 .pod-hit-no { color: #fecdd3; }
 .pod-hit-none { color: var(--pod-muted); }
 .pod-empty { color: var(--pod-muted); font-size: 12px; padding: 10px 0; }
+.pod-v2-block {
+  margin-top: 12px;
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  border-radius: 14px;
+  background: rgba(56, 189, 248, 0.05);
+  padding: 10px 12px;
+}
+.pod-v2-block h3 { margin: 0 0 8px; font-size: 13px; color: #bae6fd; }
+.pod-v2-note { margin: 0 0 8px; font-size: 11px; color: var(--pod-muted); }
+.pod-v2-delta { margin: 8px 0 0; font-size: 11px; color: var(--pod-muted); }
+.pod-delta-good { color: #a7f3d0; }
+.pod-delta-bad { color: #fecdd3; }
 .pod-unavailable { border: 1px dashed rgba(251, 191, 36, 0.45); background: rgba(251, 191, 36, 0.08); border-radius: 16px; padding: 18px; }
 .pod-unavailable h2 { margin: 0 0 6px; font-size: 16px; }
 .pod-unavailable p { margin: 0 0 10px; color: var(--pod-muted); font-size: 13px; }
@@ -306,6 +355,32 @@ POD_SCENARIOS_JS = r"""
     ALIGNED: "هم‌سو (ALIGNED)",
     DIVERGENCE: "واگرایی (DIVERGENCE)",
     NEUTRAL: "خنثی (NEUTRAL)"
+  };
+  var POD_LABELS = {
+    market_regime_pod: "پاد رژیم بازار",
+    offer_microstructure_pod: "پاد ریزساختار آفر",
+    regime_time_pod: "پاد رژیم و زمان تهران",
+    cross_asset_leadlag_pod: "پاد هم‌سویی بین‌بازاری",
+    bubble_pod: "پاد حباب",
+    orderflow_rent_pod: "پاد جریان آفر و رانت",
+    herat_pod: "پاد دلار هرات",
+    structure_global_pod: "پاد ساختار و بازار جهانی",
+    price_anchor_pod: "پاد لنگر قیمت آبشده",
+    xau_cloud_news_pod: "پاد اخبار و اونس کلاد (رزرو)"
+  };
+  var MODEL_LABELS = {
+    pod_v2_meta_router: "روتر متای V2",
+    pod_v1_baseline: "پایه V1 (لایه یک)",
+    joint_v2_meta: "Joint V2 Meta",
+    bubble_v1_live: "حباب V1 زنده",
+    offer_seq_hybrid: "آفر سکونسیال هیبرید",
+    ta_only: "تکنیکال تنها"
+  };
+  var REGIME_LABELS = {
+    TREND_UP_HIGH_VOL: "روند صعودی پرنوسان",
+    TREND_DOWN_HIGH_VOL: "روند نزولی پرنوسان",
+    CALM_RANGE: "بازار آرام و کم‌نوسان",
+    SHOCK_DIVERGENCE: "شوک نوسانی یا کشیدگی حباب"
   };
 
   var root = document.getElementById("pod-scenarios-root");
@@ -389,6 +464,8 @@ POD_SCENARIOS_JS = r"""
     var badge = document.getElementById("pod-ai-badge");
     var generated = document.getElementById("pod-generated-pill");
     var aiMeta = document.getElementById("pod-ai-meta-pill");
+    var regimePill = document.getElementById("pod-regime-pill");
+    var metaPill = document.getElementById("pod-meta-pill");
     if (badge) {
       badge.className = "pod-pill " + (gpu ? "pod-pill-gpu" : "pod-pill-cpu");
       badge.textContent = gpu
@@ -407,6 +484,28 @@ POD_SCENARIOS_JS = r"""
         parts.push("VRAM: " + faNumber(payload.peak_vram_mib, 0) + "MiB");
       }
       aiMeta.textContent = parts.join(" · ");
+    }
+    if (regimePill) {
+      var regimeFa = payload.market_regime_fa || REGIME_LABELS[payload.market_regime] || "";
+      if (regimeFa) {
+        regimePill.hidden = false;
+        regimePill.textContent = "پاد رژیم: " + regimeFa;
+      } else {
+        regimePill.hidden = true;
+        regimePill.textContent = "";
+      }
+    }
+    if (metaPill) {
+      var metaVersion = payload.meta_model_version || "";
+      if (metaVersion) {
+        var isMetaV2 = metaVersion === "central_meta_v2";
+        metaPill.hidden = false;
+        metaPill.className = "pod-pill " + (isMetaV2 ? "pod-pill-meta-v2" : "pod-pill-muted");
+        metaPill.textContent = "نسخه متا: " + metaVersion;
+      } else {
+        metaPill.hidden = true;
+        metaPill.textContent = "";
+      }
     }
   }
 
@@ -510,6 +609,23 @@ POD_SCENARIOS_JS = r"""
     if (reserved) {
       html += '<span class="pod-reserved-badge">رزرو فاز ۴</span>';
     }
+    var badges = "";
+    var learnedWeight = Number(pod.learned_weight);
+    if (isNumber(pod.learned_weight) && learnedWeight > 0) {
+      badges += '<span class="pod-weight-pill">وزن متا: ' + faNumber(learnedWeight * 100, 1) + "٪</span>";
+    }
+    if (pod.group_fa) {
+      badges += '<span class="pod-group-pill">' + esc(pod.group_fa) + "</span>";
+    }
+    var microPatterns = pod.active_micro_patterns;
+    if (microPatterns && microPatterns.length) {
+      for (var m = 0; m < microPatterns.length && m < 3; m += 1) {
+        badges += '<span class="pod-micro-pill">' + esc(microPatterns[m]) + "</span>";
+      }
+    }
+    if (badges) {
+      html += '<div class="pod-card-badges">' + badges + "</div>";
+    }
     if (signal) {
       var direction = signal.direction || "FLAT";
       html += '<div class="pod-dir-row">';
@@ -540,9 +656,16 @@ POD_SCENARIOS_JS = r"""
     return html;
   }
 
+  function podGridTitle(count) {
+    if (count >= 9) {
+      return "پادهای تخصصی (۸ پاد فعال + ۱ پاد رزرو فاز ۴)";
+    }
+    return "پادهای تخصصی (۵ پاد فعال + ۱ پاد رزرو فاز ۴)";
+  }
+
   function renderPods(payload, horizon) {
     var pods = payload.pods || [];
-    var html = '<h2 class="pod-section-title">پادهای تخصصی (۵ پاد فعال + ۱ پاد رزرو فاز ۴)</h2>';
+    var html = '<h2 class="pod-section-title">' + esc(podGridTitle(pods.length)) + "</h2>";
     html += '<div class="pod-pod-grid">';
     for (var i = 0; i < pods.length; i += 1) {
       html += renderPodCard(pods[i], horizon);
@@ -665,6 +788,144 @@ POD_SCENARIOS_JS = r"""
     return html;
   }
 
+  function podLabel(name) {
+    return POD_LABELS[name] || name || MISSING;
+  }
+
+  function modelLabel(name) {
+    return MODEL_LABELS[name] || name || MISSING;
+  }
+
+  function deltaCell(value, digits) {
+    if (!isNumber(value)) { return '<span class="pod-hit-none">—</span>'; }
+    var number = Number(value);
+    var cls = number > 0 ? "pod-delta-good" : (number < 0 ? "pod-delta-bad" : "");
+    return '<span class="' + cls + '">' + esc(faSigned(number, typeof digits === "number" ? digits : 2, "")) + "</span>";
+  }
+
+  function renderV2VsV1(block) {
+    if (!block || (!block.pod_v2_meta_router && !block.pod_v1_baseline && !block.joint_v2_meta)) {
+      return "";
+    }
+    var rows = ["pod_v2_meta_router", "pod_v1_baseline", "joint_v2_meta"];
+    var html = '<div class="pod-v2-block">';
+    html += "<h3>مقایسه V2 در برابر V1 و Joint V2 Meta</h3>";
+    html += '<div class="pod-table-wrap"><table class="pod-table"><thead><tr>';
+    html += "<th>مدل</th><th>MAE bps</th><th>Skill %</th><th>Brier</th>";
+    html += "<th>Main Hit %</th><th>DirAcc %</th>";
+    html += "</tr></thead><tbody>";
+    for (var i = 0; i < rows.length; i += 1) {
+      var row = block[rows[i]];
+      if (!row) { continue; }
+      var scenario = row.scenario || {};
+      html += "<tr><td>" + esc(modelLabel(rows[i])) + "</td>";
+      html += '<td class="is-num">' + faNumber(row.mae_bps, 2) + "</td>";
+      html += '<td class="is-num">' + pctValue(row.skill_vs_zero_pct, 1) + "</td>";
+      html += '<td class="is-num">' + faNumber(scenario.mean_scenario_brier, 3) + "</td>";
+      html += '<td class="is-num">' + faPct(scenario.main_hit_rate, 1) + "</td>";
+      html += '<td class="is-num">' + faPct(row.direction_accuracy, 1) + "</td></tr>";
+    }
+    html += "</tbody></table></div>";
+    var delta = block.delta || {};
+    var deltaParts = [];
+    if (isNumber(delta.mae_bps_improvement_vs_v1)) {
+      deltaParts.push("بهبود MAE نسبت به V1: " + faSigned(delta.mae_bps_improvement_vs_v1, 2, "bps"));
+    }
+    if (isNumber(delta.brier_improvement_vs_v1)) {
+      deltaParts.push("بهبود Brier: " + faSigned(delta.brier_improvement_vs_v1, 4, ""));
+    }
+    if (isNumber(delta.main_hit_rate_improvement_vs_v1)) {
+      deltaParts.push("بهبود برخورد اصلی: " + faPct(delta.main_hit_rate_improvement_vs_v1, 1));
+    }
+    if (isNumber(delta.band_coverage_improvement_vs_v1)) {
+      deltaParts.push("بهبود پوشش باند: " + faPct(delta.band_coverage_improvement_vs_v1, 1));
+    }
+    if (deltaParts.length) {
+      html += '<p class="pod-v2-delta">' + esc(deltaParts.join(" · ")) + "</p>";
+    }
+    html += "</div>";
+    return html;
+  }
+
+  function renderPerRegime(block) {
+    if (!block) { return ""; }
+    var keys = Object.keys(block);
+    if (!keys.length) { return ""; }
+    var html = '<div class="pod-v2-block">';
+    html += "<h3>عملکرد به تفکیک رژیم بازار</h3>";
+    html += '<div class="pod-table-wrap"><table class="pod-table"><thead><tr>';
+    html += "<th>رژیم بازار</th><th>تعداد</th><th>Main Hit</th><th>Top-2 Hit</th>";
+    html += "<th>MAE (تومان)</th><th>Skill %</th><th>DirAcc</th>";
+    html += "</tr></thead><tbody>";
+    for (var i = 0; i < keys.length; i += 1) {
+      var entry = block[keys[i]] || {};
+      var scenario = entry.scenario || {};
+      var label = entry.label_fa || REGIME_LABELS[entry.regime_code] || keys[i];
+      html += "<tr><td>" + esc(label) + "</td>";
+      html += '<td class="is-num">' + faNumber(scenario.n, 0) + "</td>";
+      html += '<td class="is-num">' + faPct(scenario.main_hit_rate, 1) + "</td>";
+      html += '<td class="is-num">' + faPct(scenario.top2_hit_rate, 1) + "</td>";
+      html += '<td class="is-num">' + faNumber(scenario.anchor_mae_toman, 0) + "</td>";
+      html += '<td class="is-num">' + pctValue(scenario.anchor_skill_pct, 1) + "</td>";
+      html += '<td class="is-num">' + faPct(scenario.direction_accuracy, 1) + "</td></tr>";
+    }
+    html += "</tbody></table></div></div>";
+    return html;
+  }
+
+  function renderPodAblations(block) {
+    if (!block) { return ""; }
+    var keys = Object.keys(block);
+    if (!keys.length) { return ""; }
+    var html = '<div class="pod-v2-block">';
+    html += "<h3>ابلیشن تک‌پاد و حذف‌تک‌پاد</h3>";
+    html += '<p class="pod-v2-note">ΔMAE مثبت یعنی حذف آن پاد خطای روتر متا را بیشتر می‌کند.</p>';
+    html += '<div class="pod-table-wrap"><table class="pod-table"><thead><tr>';
+    html += "<th>پاد</th><th>تعداد</th><th>MAE تک‌پاد</th><th>MAE حذف‌تک‌پاد</th>";
+    html += "<th>ΔMAE</th><th>DirAcc</th>";
+    html += "</tr></thead><tbody>";
+    for (var i = 0; i < keys.length; i += 1) {
+      var entry = block[keys[i]] || {};
+      var single = entry.single_pod || {};
+      var loo = entry.leave_one_out || {};
+      html += "<tr><td>" + esc(podLabel(keys[i])) + "</td>";
+      html += '<td class="is-num">' + faNumber(single.n, 0) + "</td>";
+      html += '<td class="is-num">' + faNumber(single.mae_bps, 2) + "</td>";
+      html += '<td class="is-num">' + faNumber(loo.mae_bps, 2) + "</td>";
+      html += '<td class="is-num">' + deltaCell(entry.loo_delta_mae_bps, 2) + "</td>";
+      html += '<td class="is-num">' + faPct(loo.direction_accuracy, 1) + "</td></tr>";
+    }
+    html += "</tbody></table></div></div>";
+    return html;
+  }
+
+  function renderLearnedWeights(summary) {
+    if (!summary) { return ""; }
+    var weights = summary.global_weights || {};
+    var podOrder = summary.pod_order || [];
+    var keys = podOrder.length ? podOrder : Object.keys(weights);
+    var rows = [];
+    for (var i = 0; i < keys.length; i += 1) {
+      var value = Number(weights[keys[i]]);
+      if (!isFinite(value)) { continue; }
+      rows.push([keys[i], value]);
+    }
+    if (!rows.length) { return ""; }
+    rows.sort(function (left, right) { return right[1] - left[1]; });
+    var html = '<div class="pod-v2-block">';
+    html += "<h3>وزن‌های یادگرفته‌شده روتر متا</h3>";
+    html += '<div class="pod-table-wrap"><table class="pod-table"><thead><tr>';
+    html += "<th>پاد</th><th>وزن متا</th><th>سهم</th>";
+    html += "</tr></thead><tbody>";
+    for (var j = 0; j < rows.length; j += 1) {
+      html += "<tr><td>" + esc(podLabel(rows[j][0])) + "</td>";
+      html += '<td class="is-num">' + faNumber(rows[j][1], 4) + "</td>";
+      html += '<td class="is-num">' + faPct(rows[j][1], 1) + "</td></tr>";
+    }
+    html += "</tbody></table></div></div>";
+    return html;
+  }
+
   function renderReplayPanel(replay) {
     var html = '<div class="pod-panel">';
     html += "<h2>۱۰ روز گذشته (آفلاین بدون نشت)</h2>";
@@ -725,6 +986,10 @@ POD_SCENARIOS_JS = r"""
       }
       html += "</tbody></table></div>";
     }
+    html += renderV2VsV1(replay.v2_vs_v1);
+    html += renderPerRegime(replay.per_regime);
+    html += renderPodAblations(replay.pod_ablations);
+    html += renderLearnedWeights(replay.learned_weights_summary);
     html += "</div>";
     return html;
   }
@@ -924,12 +1189,14 @@ def render_pod_scenarios_page(
         '      <span class="pod-kicker">فاز ۳ · معماری پادهای ماژولار · فقط خواندنی '
         "(بدون اثر بر ربات تولید)</span>\n"
         f"      <h1>{PAGE_TITLE_FA}</h1>\n"
-        '      <p class="pod-sub">۵ پاد تخصصی + هدایت مرکزی + دفترچه سناریوهای آبشده '
+        '      <p class="pod-sub">پادهای تخصصی، روتر متای V2 و دفترچه سناریوهای آبشده '
         "فردایی · خواندن بدون تغییر هیچ‌یک از مسیرهای تولید</p>\n"
         "    </div>\n"
         '    <div class="pod-header-meta">\n'
         '      <span class="pod-pill pod-pill-cpu" id="pod-ai-badge">'
         "حالت پایدار CPU ۲۴/۷</span>\n"
+        '      <span class="pod-pill pod-pill-regime" id="pod-regime-pill" hidden></span>\n'
+        '      <span class="pod-pill pod-pill-muted" id="pod-meta-pill" hidden></span>\n'
         '      <span class="pod-pill pod-pill-muted" id="pod-generated-pill">'
         "آخرین تیک: —</span>\n"
         '      <span class="pod-pill pod-pill-muted" id="pod-ai-meta-pill">'

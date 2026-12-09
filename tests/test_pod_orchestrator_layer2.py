@@ -624,6 +624,71 @@ class GpuScriptTests(unittest.TestCase):
         self.assertIn("system_prompt", printed)
         self.assertIn("user_prompt", printed)
 
+    def test_prompt_includes_v2_regime_micro_patterns_and_learned_weights(self) -> None:
+        module = self._module()
+        core_pods = (
+            "market_regime_pod",
+            "offer_microstructure_pod",
+            "regime_time_pod",
+            "cross_asset_leadlag_pod",
+            "bubble_pod",
+            "herat_pod",
+            "structure_global_pod",
+            "price_anchor_pod",
+        )
+        for name in core_pods + ("xau_cloud_news_pod", "orderflow_rent_pod"):
+            self.assertIn(name, module._POD_FA)
+
+        payload = {
+            "tick": TICK,
+            "market": {
+                "abshodeh": ABSHODEH,
+                "parity": ABSHODEH + 607_194.14,
+                "herat": HERAT,
+                "xauusd": XAUUSD,
+                "anchor": ANCHOR,
+            },
+            "market_regime": "CALM_RANGE",
+            "market_regime_fa": "بازار آرام و کم‌نوسان",
+            "active_micro_patterns": [
+                "جاروب زنجیره‌ای آفر خرید",
+                "قطعی سریع آفر فروش",
+            ],
+            "learned_pod_weights": {
+                "60m": {
+                    "price_anchor_pod": 0.38,
+                    "bubble_pod": 0.14,
+                    "herat_pod": 0.11,
+                    "structure_global_pod": 0.09,
+                },
+                "240m": {
+                    "price_anchor_pod": 0.41,
+                    "regime_time_pod": 0.11,
+                    "herat_pod": 0.1,
+                },
+            },
+            "pods": [
+                {"p": name, "h": horizon, "d": "UP", "bps": 2.5, "s": "OK"}
+                for name in core_pods
+                for horizon in ("30m", "60m", "240m")
+            ],
+            "health": {name: "OK" for name in core_pods},
+        }
+        prompt = module.build_user_prompt(payload)
+
+        for name in core_pods:
+            self.assertIn(module._POD_FA[name], prompt)
+        self.assertIn("پاد رژیم بازار", prompt)
+        self.assertIn("پاد ریزساختار آفر", prompt)
+        self.assertIn("بازار آرام و کم‌نوسان", prompt)
+        self.assertIn("CALM_RANGE", prompt)
+        self.assertIn("الگوهای خرد فعال آفر", prompt)
+        self.assertIn("جاروب زنجیره‌ای آفر خرید", prompt)
+        self.assertIn("وزن‌های روتر متا در 60m", prompt)
+        self.assertIn("وزن‌های روتر متا در 240m", prompt)
+        self.assertIn(f"{module._POD_FA['price_anchor_pod']} 38.0٪", prompt)
+        self.assertLess(len(prompt), 15_000)
+
     def test_extract_json_object_strips_code_fences(self) -> None:
         module = self._module()
         text = '```json\n{"headline_fa": "تیتر کوتاه", "horizons": {}}\n```'

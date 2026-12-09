@@ -74,12 +74,16 @@ _CONFLICT_FA = {
 }
 
 _POD_FA = {
+    "market_regime_pod": "پاد رژیم بازار",
+    "offer_microstructure_pod": "پاد ریزساختار آفر",
+    "regime_time_pod": "پاد رژیم و زمان تهران",
+    "cross_asset_leadlag_pod": "پاد هم‌سویی بین‌بازاری",
     "bubble_pod": "پاد حباب",
-    "orderflow_rent_pod": "پاد آفر و رانت",
     "herat_pod": "پاد هرات",
     "structure_global_pod": "پاد ساختار و جهانی",
     "price_anchor_pod": "پاد لنگر قیمت",
     "xau_cloud_news_pod": "پاد اخبار اونس (رزرو)",
+    "orderflow_rent_pod": "پاد آفر و رانت",
 }
 
 _DIR_FA = {
@@ -98,6 +102,96 @@ def _fmt_num(value: Any, decimals: int = 0) -> str:
     if decimals <= 0:
         return f"{num:,.0f}"
     return f"{num:,.{decimals}f}"
+
+
+def _text(value: Any) -> str:
+    if value is None:
+        return ""
+    return str(value).strip()
+
+
+def _as_float(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number != number or number in (float("inf"), float("-inf")):
+        return None
+    return number
+
+
+def _clean_weights(raw: Any) -> dict[str, float]:
+    """Sanitize a ``pod_name -> weight`` mapping into plain floats."""
+
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, float] = {}
+    for key, value in raw.items():
+        name = _text(key)
+        weight = _as_float(value)
+        if name and weight is not None:
+            out[name] = weight
+    return out
+
+
+def _clean_titles(raw: Any) -> list[str]:
+    if not isinstance(raw, (list, tuple)):
+        return []
+    titles: list[str] = []
+    for item in raw:
+        if isinstance(item, dict):
+            title = _text(item.get("title_fa") or item.get("code") or item.get("name"))
+        else:
+            title = _text(item)
+        if title and title not in titles:
+            titles.append(title)
+    return titles
+
+
+def _weights_by_horizon(
+    data: dict[str, Any], layer1: dict[str, Any]
+) -> dict[str, dict[str, float]]:
+    """Normalize ``learned_pod_weights`` (global or per horizon) for the prompt."""
+
+    out: dict[str, dict[str, float]] = {}
+    raw = data.get("learned_pod_weights")
+    if isinstance(raw, dict):
+        flat = _clean_weights({k: v for k, v in raw.items() if not isinstance(v, dict)})
+        if flat:
+            out["global"] = flat
+        for key, value in raw.items():
+            if not isinstance(value, dict):
+                continue
+            horizon = _text(key)
+            cleaned = _clean_weights(value)
+            if horizon and cleaned:
+                out[horizon] = cleaned
+    for horizon, block in layer1.items():
+        if not isinstance(block, dict) or horizon in out:
+            continue
+        cleaned = _clean_weights(block.get("learned_pod_weights"))
+        if cleaned:
+            out[horizon] = cleaned
+    return out
+
+
+def _format_weight_lines(weights: dict[str, dict[str, float]]) -> list[str]:
+    """Top-3 learned meta weights per horizon as a compact Persian line."""
+
+    lines: list[str] = []
+    for horizon in ("30m", "60m", "240m", "global"):
+        horizon_weights = weights.get(horizon)
+        if not horizon_weights:
+            continue
+        top = sorted(horizon_weights.items(), key=lambda item: -item[1])[:3]
+        parts = [
+            f"{_POD_FA.get(name, name)} {value * 100.0:.1f}٪"
+            for name, value in top
+        ]
+        lines.append(f"  * وزن‌های روتر متا در {horizon}: " + "، ".join(parts))
+    return lines
 
 
 def _fmt_scenario_item(raw: Any) -> str:
@@ -156,6 +250,22 @@ def build_user_prompt(payload: dict[str, Any]) -> str:
         if patterns:
             lines.append("- الگوهای فعال هرات: " + "؛ ".join(str(p) for p in patterns))
 
+    regime_code = _text(data.get("market_regime")) or _text(market.get("market_regime"))
+    regime_fa = _text(data.get("market_regime_fa")) or _text(
+        market.get("market_regime_fa")
+    )
+    if regime_fa or regime_code:
+        regime_line = "- رژیم فعال بازار: " + (regime_fa or regime_code)
+        if regime_code and regime_fa:
+            regime_line += f" ({regime_code})"
+        lines.append(regime_line)
+
+    micro_patterns = _clean_titles(data.get("active_micro_patterns"))
+    if not micro_patterns:
+        micro_patterns = _clean_titles(market.get("micro_patterns"))
+    if micro_patterns:
+        lines.append("- الگوهای خرد فعال آفر: " + "؛ ".join(micro_patterns[:4]))
+
     if layer1:
         lines.append("- جمع‌بندی لایه اول به تفکیک افق:")
         for horizon in ("30m", "60m", "240m"):
@@ -185,6 +295,11 @@ def build_user_prompt(payload: dict[str, Any]) -> str:
             f"{_POD_FA.get(str(k), str(k))}={v}" for k, v in health.items()
         ]
         lines.append("- سلامت پادها: " + "، ".join(h_parts))
+
+    weight_lines = _format_weight_lines(_weights_by_horizon(data, layer1))
+    if weight_lines:
+        lines.append("- وزن‌های یادگرفته‌شده روتر متا:")
+        lines.extend(weight_lines)
 
     compact_raw = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     lines.append(f"دادهٔ خام مرجع: {compact_raw}")

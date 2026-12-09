@@ -40,8 +40,13 @@ from core.market_intelligence.pod_orchestrator.bus import (
 from core.market_intelligence.pod_orchestrator.contracts import (
     DEFAULT_BUBBLE_OFFERS_PARQUET,
     DEFAULT_BUBBLE_SHADOW_LEDGER,
+    DEFAULT_CENTRAL_META_BUNDLE,
     DEFAULT_HERAT_BUNDLE,
+    DEFAULT_LEADLAG_BUNDLE,
+    DEFAULT_OFFER_MICRO_BUNDLE,
     DEFAULT_OHLCV_DB,
+    DEFAULT_REGIME_BUNDLE,
+    DEFAULT_REGIME_TIME_BUNDLE,
     DEFAULT_TA_SHADOW_LEDGER,
     DEFAULT_TA_SHADOW_SNAPSHOT,
     HORIZON_MINUTES,
@@ -54,6 +59,17 @@ from core.market_intelligence.pod_orchestrator.contracts import (
     pod_role_fa,
     utc_now_iso,
 )
+from core.market_intelligence.pod_orchestrator.specialists_v2 import (
+    build_pod_dataset_from_snapshot,
+    run_cross_asset_leadlag_pod,
+    run_market_regime_pod,
+    run_offer_microstructure_pod,
+    run_regime_time_pod,
+    train_cross_asset_leadlag_bundle,
+    train_market_regime_bundle,
+    train_offer_microstructure_bundle,
+    train_regime_time_bundle,
+)
 from core.market_intelligence.ta_lab_data import AssetBars, load_asset_bars
 
 BPS = 10_000.0
@@ -65,6 +81,17 @@ BUBBLE_ARMS: tuple[str, ...] = (
     "regime_ensemble_v2",
     "lgbm_spreads_plus_patterns",
     "lgbm_quote_spreads",
+    "granite_ttm_finetuned",
+    "past_state",
+)
+#: Only these bubble arms were validated in the frozen 10-day studies; anything
+#: else is kept as a *diagnostic* arm with exactly zero weight.
+VALIDATED_BUBBLE_WEIGHTS: dict[str, float] = {
+    "regime_ensemble_v2": 0.55,
+    "lgbm_spreads_plus_patterns": 0.30,
+    "lgbm_quote_spreads": 0.15,
+}
+DIAGNOSTIC_BUBBLE_ARMS: tuple[str, ...] = (
     "granite_ttm_finetuned",
     "past_state",
 )
@@ -392,15 +419,35 @@ def run_bubble_pod(
             for model in BUBBLE_ARMS
             if model in arms
         }
+        validated = {
+            model: arm_preds[model]
+            for model in VALIDATED_BUBBLE_WEIGHTS
+            if model in arm_preds
+        }
+        diagnostic = {
+            model: arm_preds[model]
+            for model in DIAGNOSTIC_BUBBLE_ARMS
+            if model in arm_preds
+        }
         primary = arms.get(PRIMARY_BUBBLE_ARM)
-        others = [v for k, v in arm_preds.items() if k != PRIMARY_BUBBLE_ARM]
-        if primary is not None:
-            delta_bps = 0.6 * arm_preds[PRIMARY_BUBBLE_ARM] + 0.4 * (
-                float(np.mean(others)) if others else arm_preds[PRIMARY_BUBBLE_ARM]
+        if validated:
+            weights = {
+                model: VALIDATED_BUBBLE_WEIGHTS[model] for model in validated
+            }
+            total_weight = float(sum(weights.values()))
+            delta_bps = (
+                float(
+                    sum(weights[model] * validated[model] for model in validated)
+                )
+                / total_weight
+                if total_weight > 0.0
+                else float(np.mean(list(validated.values())))
             )
+            fusion_source = "validated_arms"
         else:
             missing_horizons.append(horizon)
             delta_bps = float(np.mean(list(arm_preds.values()))) if arm_preds else 0.0
+            fusion_source = "fallback_all_arms"
 
         reference = primary or next(iter(arms.values()))
         parity = _safe_float(reference.get("parity_price_toman"))
@@ -415,12 +462,13 @@ def run_bubble_pod(
         abshodeh_price = parity * math.exp(final_bps / BPS)
 
         direction = direction_from_bps(delta_bps)
+        voting_arms = validated if validated else arm_preds
         agreeing = [
             value
-            for value in arm_preds.values()
+            for value in voting_arms.values()
             if direction == "FLAT" or direction_from_bps(value) == direction
         ]
-        agreement = float(len(agreeing)) / len(arm_preds) if arm_preds else 0.0
+        agreement = float(len(agreeing)) / len(voting_arms) if voting_arms else 0.0
         prob_positive = _safe_float(reference.get("prob_more_positive"))
         prob_negative = _safe_float(reference.get("prob_more_negative"))
         prob_parity = _safe_float(reference.get("prob_toward_parity"))
@@ -447,6 +495,19 @@ def run_bubble_pod(
                 latency_ms=latency,
                 evidence={
                     "arm_preds_bps": {k: round(v, 3) for k, v in arm_preds.items()},
+                    "validated_arms_bps": {
+                        k: round(v, 3) for k, v in validated.items()
+                    },
+                    "diagnostic_arms_bps": {
+                        k: round(v, 3) for k, v in diagnostic.items()
+                    },
+                    "validated_weights": {
+                        k: VALIDATED_BUBBLE_WEIGHTS[k] for k in validated
+                    },
+                    "diagnostic_weights": {
+                        k: 0.0 for k in diagnostic
+                    },
+                    "fusion_source": fusion_source,
                     "agreement_ratio": round(agreement, 4),
                     "start_bubble_bps": round(start_bubble, 3),
                     "pred_change_bps": round(delta_bps, 3),
@@ -571,7 +632,17 @@ def run_orderflow_rent_pod(
     shadow_ledger_path: Path | str = DEFAULT_BUBBLE_SHADOW_LEDGER,
     offers_parquet_path: Path | str = DEFAULT_BUBBLE_OFFERS_PARQUET,
 ) -> tuple[list[PodSignal], PodHealth]:
-    """Orderflow/coded-rent pod: offer-sequence shadow + live offer tail."""
+    """LEGACY V1 orderflow pod (kept only for backward import compatibility).
+
+    ``run_all_pods`` no longer runs this pod: V2 replaces it with the two
+    orthogonal specialists ``offer_microstructure_pod`` (pure offer-to-offer
+    relational dynamics) and ``regime_time_pod`` (regime x Tehran calendar).
+
+    The old uncalibrated ``imbalance_60m * 30 bps`` tilt has been removed, so the
+    published ``pred_bps`` is exactly the causally read ``offer_seq_hybrid``
+    shadow arm.  Live offer-tail statistics stay in ``evidence`` as diagnostics
+    only, with zero contribution to the point forecast.
+    """
 
     started = time.perf_counter()
     tick = int(tick_epoch)
@@ -609,7 +680,6 @@ def run_orderflow_rent_pod(
         )
 
     imbalance = _safe_float(offers.get("imbalance_60m"))
-    live_tilt_bps = _clip(imbalance * 30.0, -20.0, 20.0)
     freshness = max(tick - shadow_latest, 0) if shadow_latest else 0
 
     signals: list[PodSignal] = []
@@ -627,14 +697,10 @@ def run_orderflow_rent_pod(
         abshodeh_price = _safe_float(row.get("abshodeh_price_toman")) if row else 0.0
         parity = _safe_float(row.get("parity_price_toman")) if row else 0.0
         sigma = max(_safe_float(row.get("sigma_bps"), 18.0) if row else 18.0, 8.0)
+        final_bps = shadow_bps
         if row is not None and offers:
-            final_bps = 0.75 * shadow_bps + 0.25 * live_tilt_bps
             status = "STALE" if freshness > STALE_AFTER_SECONDS else "OK"
-        elif row is not None:
-            final_bps = shadow_bps
-            status = "DEGRADED"
         else:
-            final_bps = 0.6 * live_tilt_bps
             status = "DEGRADED"
         pred_toman = (
             abshodeh_price * math.expm1(final_bps / BPS) if abshodeh_price > 0 else 0.0
@@ -654,9 +720,14 @@ def run_orderflow_rent_pod(
                 freshness_sec=freshness,
                 latency_ms=latency,
                 evidence={
+                    "legacy_v1_pod": True,
+                    "note_fa": (
+                        "این پاد بازنشسته شد؛ در V2 جای آن را پاد ریزساختار آفر "
+                        "و پاد رژیم-زمان گرفتند"
+                    ),
                     "offer_seq_bps": round(shadow_bps, 3),
-                    "live_tilt_bps": round(live_tilt_bps, 3),
-                    "fusion_weights": {"offer_seq": 0.75, "live_orderflow": 0.25},
+                    "fusion_weights": {"offer_seq": 1.0},
+                    "diagnostic_tilt_removed": True,
                     "buy_sell_ratio_60m": offers.get("buy_sell_ratio_60m", 1.0),
                     "imbalance_60m": imbalance,
                     "conditional_share_60m": offers.get("conditional_share_60m", 0.0),
@@ -1558,9 +1629,8 @@ def run_structure_global_pod(
             )
         parity_drift = _momentum_bps(bars.get("XAUUSD"), minutes)
         usdt_drift = _momentum_bps(bars.get("USDT_IRT"), minutes)
-        global_drift = _clip(parity_drift + 0.35 * usdt_drift, -90.0, 90.0)
-        final_bps = 0.6 * xau_fc + 0.4 * global_drift + 0.5 * zone_pressure
-        sigma = max(0.6 * abs(xau_fc) + 0.4 * abs(global_drift), 8.0)
+        final_bps = xau_fc + 0.45 * zone_pressure
+        sigma = max(0.6 * abs(xau_fc) + 0.45 * abs(zone_pressure), 8.0)
         status = "STALE" if fresh > STALE_AFTER_SECONDS else "OK"
         if not assets:
             status = "DEGRADED"
@@ -1600,7 +1670,11 @@ def run_structure_global_pod(
                     "usdt_drift_bps": round(usdt_drift, 3),
                     "session_fa": _tehran_parts(tick)[2],
                     "parity_drift_bps": round(parity_drift, 3),
-                    "global_drift_bps": round(global_drift, 3),
+                    "cross_asset_drift_moved": True,
+                    "note_fa": (
+                        "کشش درفت بین‌بازاری از این پاد حذف شد و به پاد "
+                        "هم‌سویی بین‌بازاری (آموزش‌دیده و علّی) منتقل شد"
+                    ),
                     "abshodeh_levels": absh_levels,
                     "herat_levels": herat_levels,
                     "abshodeh_support": (absh_asset.get("support_zones") or [])[:2],
@@ -1887,8 +1961,17 @@ def run_all_pods(
     ta_ledger_path: Path | str = DEFAULT_TA_SHADOW_LEDGER,
     ohlcv_db_path: Path | str = DEFAULT_OHLCV_DB,
     herat_bundle_path: Path | str | None = None,
+    regime_bundle_path: Path | str | None = None,
+    offer_micro_bundle_path: Path | str | None = None,
+    regime_time_bundle_path: Path | str | None = None,
+    leadlag_bundle_path: Path | str | None = None,
 ) -> tuple[list[PodSignal], list[PodHealth]]:
-    """Run the five core pods plus the reserved pod, never raising."""
+    """Run the **8 V2 core pods** plus the reserved Phase-4 pod, never raising.
+
+    Pod order is causal and dependency-aware: the contextual ``market_regime_pod``
+    runs first so ``regime_time_pod`` can gate on the fresh regime, and
+    ``price_anchor_pod`` runs last so it can read the bubble context.
+    """
 
     tick = int(tick_epoch)
     signals: list[PodSignal] = []
@@ -1897,7 +1980,7 @@ def run_all_pods(
     def _run(name: str, runner: Any) -> list[PodSignal]:
         try:
             pod_signals, pod_health = runner()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - a pod must never break the bus
             pod_signals, pod_health = _flat_pack(
                 tick,
                 name,
@@ -1909,16 +1992,41 @@ def run_all_pods(
         health.append(pod_health)
         return list(pod_signals)
 
+    regime_signals = _run(
+        "market_regime_pod",
+        lambda: run_market_regime_pod(
+            tick,
+            ohlcv_db_path=ohlcv_db_path,
+            shadow_ledger_path=shadow_ledger_path,
+            bundle_path=regime_bundle_path,
+        ),
+    )
     bubble_signals = _run(
         "bubble_pod",
         lambda: run_bubble_pod(tick, shadow_ledger_path=shadow_ledger_path),
     )
     _run(
-        "orderflow_rent_pod",
-        lambda: run_orderflow_rent_pod(
+        "offer_microstructure_pod",
+        lambda: run_offer_microstructure_pod(
             tick,
-            shadow_ledger_path=shadow_ledger_path,
             offers_parquet_path=offers_parquet_path,
+            bundle_path=offer_micro_bundle_path,
+        ),
+    )
+    _run(
+        "regime_time_pod",
+        lambda: run_regime_time_pod(
+            tick,
+            regime_signals=regime_signals,
+            bundle_path=regime_time_bundle_path,
+        ),
+    )
+    _run(
+        "cross_asset_leadlag_pod",
+        lambda: run_cross_asset_leadlag_pod(
+            tick,
+            ohlcv_db_path=ohlcv_db_path,
+            bundle_path=leadlag_bundle_path,
         ),
     )
     _run(
@@ -1948,3 +2056,173 @@ def run_all_pods(
     )
     _run("xau_cloud_news_pod", lambda: build_reserved_xau_cloud_news_pod(tick))
     return signals, health
+
+
+# ---------------------------------------------------------------------------
+# V2 bundle training (live CLI path)
+# ---------------------------------------------------------------------------
+
+
+def train_all_v2_live_bundles(
+    output_dir: Path | str | None = None,
+    *,
+    ohlcv_db_path: Path | str = DEFAULT_OHLCV_DB,
+    snapshot_path: Path | str | None = None,
+    offers_parquet_path: Path | str | None = None,
+    quotes_parquet_path: Path | str | None = None,
+    shadow_ledger_path: Path | str = DEFAULT_BUBBLE_SHADOW_LEDGER,
+    n_jobs: int = 4,
+    cutoff_epoch: int | None = None,
+    horizons: Sequence[str] = POD_HORIZONS,
+) -> dict[str, Any]:
+    """Train every V2 bundle in one chronological, leak-free pass.
+
+    ``cutoff_epoch is None`` is the live ``--train-bundles`` path: an 80/20
+    chronological split with a one-day embargo over ``gpu_v3_snapshot.npz``
+    (+ OHLCV context) is used.  Passing an explicit ``cutoff_epoch`` reproduces
+    the frozen pre-cutoff training used by the 10-day replay.
+    """
+
+    started = time.perf_counter()
+    out_dir = Path(output_dir) if output_dir is not None else DEFAULT_REGIME_BUNDLE.parent
+    out_dir.mkdir(parents=True, exist_ok=True)
+    snapshot = (
+        Path(snapshot_path)
+        if snapshot_path is not None
+        else Path(
+            "/srv/trading-bot/market-data/research-models/bubble-pattern-lab/"
+            "offer-rent-time-v3-gpu-10d/snapshot/gpu_v3_snapshot.npz"
+        )
+    )
+    _ = (offers_parquet_path, quotes_parquet_path, shadow_ledger_path)
+    dataset = build_pod_dataset_from_snapshot(
+        snapshot,
+        ohlcv_db_path=ohlcv_db_path,
+        cutoff_epoch=cutoff_epoch,
+        horizons=horizons,
+    )
+    summary: dict[str, Any] = {
+        "snapshot_path": str(snapshot),
+        "n_rows": dataset.n_rows,
+        "n_fit_rows": int(dataset.fit_rows.size),
+        "n_val_rows": int(dataset.val_rows.size),
+        "cutoff_epoch": int(cutoff_epoch) if cutoff_epoch is not None else 0,
+        "bundles": {},
+        "errors": {},
+    }
+
+    regime_path = out_dir / DEFAULT_REGIME_BUNDLE.name
+    try:
+        bundle = train_market_regime_bundle(
+            dataset.absh_close,
+            dataset.bubble_bps,
+            dataset.fit_rows,
+            bundle_path=regime_path,
+            extra_meta={"n_rows": dataset.n_rows},
+        )
+        summary["bundles"]["market_regime"] = {
+            "bundle_path": str(regime_path),
+            "thresholds": bundle["thresholds"],
+        }
+    except Exception as exc:  # noqa: BLE001 - fail-open per bundle
+        summary["errors"]["market_regime"] = f"{type(exc).__name__}: {exc}"
+
+    offer_path = out_dir / DEFAULT_OFFER_MICRO_BUNDLE.name
+    try:
+        bundle = train_offer_microstructure_bundle(
+            dataset.offer_X,
+            dataset.targets,
+            dataset.overnight,
+            dataset.matured,
+            dataset.fit_rows,
+            dataset.val_rows,
+            horizons=horizons,
+            n_jobs=int(n_jobs),
+            bundle_path=offer_path,
+            feature_names=dataset.offer_names,
+        )
+        summary["bundles"]["offer_microstructure"] = {
+            "bundle_path": str(offer_path),
+            "horizons": bundle["horizons"],
+            "n_features": bundle["n_features"],
+            "validation": bundle["validation"],
+        }
+    except Exception as exc:  # noqa: BLE001
+        summary["errors"]["offer_microstructure"] = f"{type(exc).__name__}: {exc}"
+
+    regime_time_path = out_dir / DEFAULT_REGIME_TIME_BUNDLE.name
+    try:
+        bundle = train_regime_time_bundle(
+            dataset.calendar,
+            dataset.targets,
+            dataset.fit_rows,
+            dataset.val_rows,
+            overnight=dataset.overnight,
+            horizons=horizons,
+            n_jobs=int(n_jobs),
+            bundle_path=regime_time_path,
+        )
+        summary["bundles"]["regime_time"] = {
+            "bundle_path": str(regime_time_path),
+            "horizons": bundle["horizons"],
+            "validation": bundle["validation"],
+        }
+    except Exception as exc:  # noqa: BLE001
+        summary["errors"]["regime_time"] = f"{type(exc).__name__}: {exc}"
+
+    leadlag_path = out_dir / DEFAULT_LEADLAG_BUNDLE.name
+    try:
+        bundle = train_cross_asset_leadlag_bundle(
+            dataset.leadlag_X,
+            dataset.targets,
+            dataset.overnight,
+            dataset.matured,
+            dataset.fit_rows,
+            dataset.val_rows,
+            horizons=horizons,
+            n_jobs=int(n_jobs),
+            bundle_path=leadlag_path,
+            feature_names=dataset.leadlag_names,
+        )
+        summary["bundles"]["cross_asset_leadlag"] = {
+            "bundle_path": str(leadlag_path),
+            "horizons": bundle["horizons"],
+            "n_features": bundle["n_features"],
+            "validation": bundle["validation"],
+        }
+    except Exception as exc:  # noqa: BLE001
+        summary["errors"]["cross_asset_leadlag"] = f"{type(exc).__name__}: {exc}"
+
+    meta_path = out_dir / DEFAULT_CENTRAL_META_BUNDLE.name
+    try:
+        from core.market_intelligence.pod_orchestrator.replay_10d import (
+            _train_v2_base_pods,
+            _val_meta_bundle,
+        )
+
+        trained = _train_v2_base_pods(
+            dataset,
+            n_jobs=int(n_jobs),
+            ohlcv_db_path=ohlcv_db_path,
+            cutoff_epoch=cutoff_epoch,
+            out_dir=out_dir,
+            horizons=horizons,
+        )
+        meta_bundle = _val_meta_bundle(
+            dataset,
+            trained["predictions"],
+            horizons=horizons,
+            bundle_path=meta_path,
+        )
+        summary["bundles"]["central_meta_v2"] = {
+            "bundle_path": str(meta_path),
+            "horizons": meta_bundle.get("horizons"),
+            "validation": meta_bundle.get("validation"),
+        }
+    except Exception as exc:  # noqa: BLE001
+        summary["errors"]["central_meta_v2"] = f"{type(exc).__name__}: {exc}"
+
+    summary["elapsed_sec"] = round(time.perf_counter() - started, 2)
+    write_json_atomic(out_dir / "v2_bundles_training_summary.json", summary)
+    return summary
+

@@ -12,6 +12,7 @@ from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -23,7 +24,10 @@ from core.market_intelligence.bubble_shadow_dashboard_reader import (
     load_ta_sr_overlay_for_series,
 )
 from core.market_intelligence.pod_dashboard_html import render_pod_scenarios_page
-from core.market_intelligence.pod_dashboard_reader import load_pod_scenarios_payload
+from core.market_intelligence.pod_dashboard_reader import (
+    V2_POD_ORDER,
+    load_pod_scenarios_payload,
+)
 
 
 def _insert_prediction_row(db_path: Path, row: tuple) -> None:
@@ -1150,7 +1154,365 @@ def _create_pod_orchestrator_dir(root: Path, *, now_epoch: int = 1796802745) -> 
     return root
 
 
+_POD_EVIDENCE_V2 = {
+    "market_regime_pod": {
+        "regime_code": "CALM_RANGE",
+        "regime_fa": "بازار آرام و کم‌نوسان",
+        "probabilities": {
+            "TREND_UP_HIGH_VOL": 0.12,
+            "TREND_DOWN_HIGH_VOL": 0.08,
+            "CALM_RANGE": 0.68,
+            "SHOCK_DIVERGENCE": 0.12,
+        },
+        "vol_scale": 2.1,
+        "vol_ratio": 0.936,
+        "bubble_abs_z": 0.418,
+        "dollar_herat_gap_bps": 18.42,
+        "crosses_overnight": False,
+        "contextual_pod": True,
+    },
+    "offer_microstructure_pod": {
+        "order_flow_imbalance": 0.1842,
+        "sweep_pressure": 1.423,
+        "active_micro_patterns": [
+            {"code": "offer_sweep_buy", "title_fa": "جاروب زنجیره‌ای آفر خرید"},
+            {"code": "fast_cancel_sell", "title_fa": "قطعی سریع آفر فروش"},
+        ],
+        "crosses_overnight": False,
+        "raw_bps": 2.412,
+        "offers_in_window": 2190,
+    },
+    "regime_time_pod": {
+        "regime_code": "CALM_RANGE",
+        "regime_fa": "بازار آرام و کم‌نوسان",
+        "session_block": "MIDDAY",
+        "session_fa": "میان‌روز",
+        "weekday_group_fa": "روزهای میانی هفته",
+        "tehran_hour": 13.5,
+        "eb_prior_bps": 1.842,
+        "gbm_bps": 2.118,
+        "sample_n": 412,
+    },
+    "cross_asset_leadlag_pod": {
+        "xau_lead_bps": 4.118,
+        "tether_herat_lead_bps": -1.352,
+        "spread_z": 0.862,
+        "slide_score": 0.371,
+        "gbm_bps": 1.924,
+        "linear_bps": 1.411,
+    },
+    "price_anchor_pod": {
+        "joint_pred_toman": 113_818_170.38,
+        "joint_pred_ret_bps": 1.597,
+        "confluence_state": "NEUTRAL",
+        "risk_gate_status": "NORMAL",
+        "combination_tag": "60m_intraday_joint_v2_meta",
+        "ta_tf": "15m",
+        "gated_bubble_delta_bps": -0.085,
+        "anchor_weight": 0.382,
+        "joint_v2_meta": "central_meta_v2",
+        "clock_prior_bps": 1.124,
+        "ta_v1_rule_bps": 2.977,
+    },
+}
+
+_V2_POD_HEALTH_FIXTURE = (
+    ("market_regime_pod", "پاد رژیم بازار", "تشخیص روند/رنج/شوک بازار", "OK", True, 120, 18.42),
+    ("offer_microstructure_pod", "پاد ریزساختار آفر", "الگوهای رابطه‌ای آفر به آفر", "OK", True, 95, 61.28),
+    ("regime_time_pod", "پاد رژیم و زمان تهران", "تمایل تاریخی رژیم در سانس تهران", "OK", True, 0, 4.86),
+    ("cross_asset_leadlag_pod", "پاد هم‌سویی بین‌بازاری", "لید-لگ اونس، تتر و هرات", "OK", True, 180, 71.51),
+    ("bubble_pod", "پاد حباب و پاریتی", "اختلاف قیمت آبشده با پریتی", "OK", False, 145, 1.216),
+    ("herat_pod", "پاد دلار هرات (الگو + تکنیکال V2)", "الگوهای هرات و جریان تتر", "OK", False, 1345, 966.48),
+    ("structure_global_pod", "پاد ساختار جهانی و اونس", "رژیم اونس و حمایت/مقاومت", "OK", False, 1345, 199.326),
+    ("price_anchor_pod", "پاد لنگر قیمت (Joint V2 Meta)", "لنگر نقطه‌ای قیمت آبشده", "OK", False, 745, 0.392),
+    ("xau_cloud_news_pod", "پاد رزرو اونس و اخبار (فاز ۴)", "رزرو برای فاز ۴", "RESERVED", True, 0, 0.0),
+)
+
+_V2_LEARNED_WEIGHTS = {
+    "30m": {
+        "price_anchor_pod": 0.34,
+        "bubble_pod": 0.16,
+        "offer_microstructure_pod": 0.13,
+        "regime_time_pod": 0.1,
+        "cross_asset_leadlag_pod": 0.07,
+        "herat_pod": 0.11,
+        "structure_global_pod": 0.09,
+    },
+    "60m": {
+        "price_anchor_pod": 0.38,
+        "bubble_pod": 0.14,
+        "offer_microstructure_pod": 0.12,
+        "regime_time_pod": 0.09,
+        "cross_asset_leadlag_pod": 0.07,
+        "herat_pod": 0.11,
+        "structure_global_pod": 0.09,
+    },
+    "240m": {
+        "price_anchor_pod": 0.41,
+        "bubble_pod": 0.12,
+        "offer_microstructure_pod": 0.09,
+        "regime_time_pod": 0.11,
+        "cross_asset_leadlag_pod": 0.08,
+        "herat_pod": 0.1,
+        "structure_global_pod": 0.09,
+    },
+}
+
+
+def _v2_pod_evidence(pod_name: str) -> dict:
+    if pod_name in _POD_EVIDENCE_V2:
+        return dict(_POD_EVIDENCE_V2[pod_name])
+def _v2_replay_blocks() -> dict:
+    """V2-only ``pod_replay_10d_report.json`` blocks (router, regimes, ablations)."""
+
+    router = {
+        "n": 3074,
+        "mae_bps": 41.82,
+        "rmse_bps": 96.41,
+        "bias_bps": 1.12,
+        "direction_accuracy": 0.5742,
+        "zero_mae_bps": 45.6,
+        "skill_vs_zero_pct": 8.289,
+    }
+    baseline = {
+        "n": 3011,
+        "mae_bps": 45.6,
+        "rmse_bps": 101.2,
+        "bias_bps": -0.42,
+        "direction_accuracy": 0.5164,
+        "zero_mae_bps": 45.6,
+        "skill_vs_zero_pct": 0.0,
+    }
+    joint = {
+        "n": 3074,
+        "mae_bps": 40.11,
+        "rmse_bps": 94.02,
+        "bias_bps": 0.87,
+        "direction_accuracy": 0.5881,
+        "zero_mae_bps": 45.6,
+        "skill_vs_zero_pct": 12.039,
+    }
+    ablation_pods = (
+        "price_anchor_pod",
+        "bubble_pod",
+        "offer_microstructure_pod",
+        "regime_time_pod",
+        "cross_asset_leadlag_pod",
+        "herat_pod",
+        "structure_global_pod",
+    )
+    ablations = {}
+    for index, pod in enumerate(ablation_pods):
+        single_mae = round(52.4 + index * 1.35, 2)
+        loo_mae = round(43.1 + index * 1.15, 2)
+        ablations[pod] = {
+            "single_pod": {**router, "mae_bps": single_mae},
+            "leave_one_out": {**router, "mae_bps": loo_mae},
+        }
+    return {
+        "schema_version": "pod_bus_v2",
+        "n_v1_rows": 3011,
+        "models_comparison": {
+            "pod_v2_meta_router": dict(router),
+            "pod_v1_baseline": dict(baseline),
+            "joint_v2_meta": dict(joint),
+        },
+        "v2_vs_v1": {
+            "pod_v2_meta_router": {**router, "meta_model_version": "central_meta_v2"},
+            "pod_v1_baseline": {**baseline, "meta_model_version": "layer1_v1"},
+            "joint_v2_meta": dict(joint),
+            "delta": {
+                "mae_bps_improvement_vs_v1": 3.78,
+                "brier_improvement_vs_v1": 0.0421,
+                "main_hit_rate_improvement_vs_v1": 0.0614,
+                "band_coverage_improvement_vs_v1": 0.0207,
+            },
+        },
+        "per_regime": {
+            "CALM_RANGE": {
+                "label_fa": "بازار آرام و کم‌نوسان",
+                "scenario": {
+                    "n": 1204,
+                    "main_hit_rate": 0.8121,
+                    "top2_hit_rate": 0.9288,
+                    "main_band_coverage": 0.8021,
+                    "mean_scenario_brier": 0.4982,
+                    "anchor_mae_toman": 361_204.5,
+                    "zero_mae_toman": 372_014.8,
+                    "anchor_skill_pct": 2.9061,
+                    "direction_accuracy": 0.6394,
+                },
+            },
+            "SHOCK_DIVERGENCE": {
+                "label_fa": "شوک نوسانی یا کشیدگی حباب",
+                "scenario": {
+                    "n": 705,
+                    "main_hit_rate": 0.4322,
+                    "top2_hit_rate": 0.7011,
+                    "main_band_coverage": 0.7612,
+                    "mean_scenario_brier": 0.6211,
+                    "anchor_mae_toman": 601_402.7,
+                    "zero_mae_toman": 640_811.2,
+                    "anchor_skill_pct": 6.1512,
+                    "direction_accuracy": 0.4318,
+                },
+            },
+            "TREND_DOWN_HIGH_VOL": {
+                "label_fa": "روند نزولی پرنوسان",
+                "scenario": {
+                    "n": 590,
+                    "main_hit_rate": 0.5211,
+                    "top2_hit_rate": 0.7902,
+                    "main_band_coverage": 0.7748,
+                    "mean_scenario_brier": 0.5804,
+                    "anchor_mae_toman": 522_881.4,
+                    "zero_mae_toman": 561_204.9,
+                    "anchor_skill_pct": 6.8312,
+                    "direction_accuracy": 0.5102,
+                },
+            },
+            "TREND_UP_HIGH_VOL": {
+                "label_fa": "روند صعودی پرنوسان",
+                "scenario": {
+                    "n": 575,
+                    "main_hit_rate": 0.5872,
+                    "top2_hit_rate": 0.8114,
+                    "main_band_coverage": 0.7911,
+                    "mean_scenario_brier": 0.5702,
+                    "anchor_mae_toman": 508_112.6,
+                    "zero_mae_toman": 548_902.3,
+                    "anchor_skill_pct": 7.4312,
+                    "direction_accuracy": 0.5221,
+                },
+            },
+        },
+        "pod_ablations": ablations,
+        "learned_weights_summary": {
+            "pod_order": list(ablation_pods),
+            "weights_by_regime": {
+                "CALM_RANGE": dict(_V2_LEARNED_WEIGHTS["60m"]),
+                "SHOCK_DIVERGENCE": dict(_V2_LEARNED_WEIGHTS["30m"]),
+            },
+            "residual_betas_by_regime": {
+                "CALM_RANGE": {
+                    "price_anchor_pod": 1.0,
+                    "bubble_pod": 0.184,
+                    "herat_pod": 0.071,
+                }
+            },
+            "global_weights": dict(_V2_LEARNED_WEIGHTS["60m"]),
+        },
+    }
+
+
+
+    return dict(_POD_EVIDENCE[pod_name])
+
+
+
+def _create_pod_orchestrator_v2_dir(root: Path, *, now_epoch: int = 1796802745) -> Path:
+    """``pod_bus_v2`` artifact directory: 9 pods + V2 replay blocks."""
+
+    root = _create_pod_orchestrator_dir(root, now_epoch=now_epoch)
+
+    scenarios = json.loads((root / "scenarios_latest.json").read_text(encoding="utf-8"))
+    scenarios["schema_version"] = "pod_bus_v2"
+    scenarios["market_regime"] = "CALM_RANGE"
+    scenarios["market_regime_fa"] = "بازار آرام و کم‌نوسان"
+    scenarios["meta_model_version"] = "central_meta_v2"
+    scenarios["active_micro_patterns"] = [
+        "جاروب زنجیره‌ای آفر خرید",
+        "قطعی سریع آفر فروش",
+    ]
+    scenarios["market_snapshot"]["market_regime"] = "CALM_RANGE"
+    scenarios["market_snapshot"]["market_regime_fa"] = "بازار آرام و کم‌نوسان"
+    scenarios["market_snapshot"]["vol_scale"] = 2.1
+    for horizon in ("30m", "60m", "240m"):
+        block = scenarios["horizons"][horizon]
+        block["market_regime"] = "CALM_RANGE"
+        block["market_regime_fa"] = "بازار آرام و کم‌نوسان"
+        block["meta_model_version"] = "central_meta_v2"
+        block["learned_pod_weights"] = dict(_V2_LEARNED_WEIGHTS[horizon])
+        block["active_micro_patterns"] = ["جاروب زنجیره‌ای آفر خرید"]
+    scenarios["packs"] = [
+        scenarios["horizons"][horizon] for horizon in ("30m", "60m", "240m")
+    ]
+    scenarios["pods_status"] = {
+        name: status
+        for name, _label, _role, status, _optional, _fresh, _lat in (
+            _V2_POD_HEALTH_FIXTURE
+        )
+    }
+    (root / "scenarios_latest.json").write_text(
+        json.dumps(scenarios, ensure_ascii=False), encoding="utf-8"
+    )
+
+    health = [
+        {
+            "pod_name": name,
+            "label_fa": label,
+            "role_fa": role,
+            "status": status,
+            "optional": optional,
+            "last_tick_epoch": now_epoch,
+            "last_ok_epoch": now_epoch if status == "OK" else None,
+            "freshness_sec": freshness,
+            "latency_ms": latency,
+            "error_msg": "",
+            "version": "pod_bus_v2",
+        }
+        for name, label, role, status, optional, freshness, latency in (
+            _V2_POD_HEALTH_FIXTURE
+        )
+    ]
+    signals = []
+    for item in health:
+        for horizon in ("30m", "60m", "240m"):
+            signals.append(
+                {
+                    "schema_version": "pod_bus_v2",
+                    "tick_epoch": now_epoch,
+                    "pod_name": item["pod_name"],
+                    "horizon": horizon,
+                    "status": item["status"],
+                    "direction": "DOWN" if horizon == "240m" else "UP",
+                    "strength": 0.21,
+                    "confidence": 0.62,
+                    "pred_bps": -6.22 if horizon == "240m" else 2.11,
+                    "pred_toman": -70_883.99 if horizon == "240m" else 24_032.46,
+                    "regime": "CALM_RANGE",
+                    "freshness_sec": item["freshness_sec"],
+                    "latency_ms": item["latency_ms"],
+                    "evidence": _v2_pod_evidence(item["pod_name"]),
+                }
+            )
+    (root / "pod_bus_latest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "pod_bus_v2",
+                "tick_epoch": now_epoch,
+                "generated_at_utc": "2026-12-09T07:52:27+00:00",
+                "signals": signals,
+                "health": health,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    replay = json.loads(
+        (root / "pod_replay_10d_report.json").read_text(encoding="utf-8")
+    )
+    replay.update(_v2_replay_blocks())
+    (root / "pod_replay_10d_report.json").write_text(
+        json.dumps(replay, ensure_ascii=False), encoding="utf-8"
+    )
+    return root
+
+
+
 class PodScenariosDashboardTests(_ChartsDashboardCase):
+
     """Read-only Phase 3 ``/pod-scenarios`` command room route + renderer."""
 
     def test_pod_scenarios_route_and_data_json(self) -> None:
@@ -1377,10 +1739,201 @@ class PodScenariosDashboardTests(_ChartsDashboardCase):
         )
         self.assertEqual(sneaky.count("</script>"), 1)
         self.assertIn("<\\/script>", sneaky)
+    def test_pod_scenarios_supports_v2_9pods_and_replay_blocks(self) -> None:
+        repo_root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as tmp:
+            pod_dir = _create_pod_orchestrator_v2_dir(
+                Path(tmp) / "pod-orchestrator-v2"
+            )
+            payload = load_pod_scenarios_payload(pod_dir)
+
+            self.assertTrue(payload["available"])
+            self.assertEqual(payload["schema_version"], "pod_bus_v2")
+            self.assertTrue(payload["is_v2"])
+            self.assertEqual(len(payload["pods"]), 9)
+            self.assertEqual(
+                [pod["pod_name"] for pod in payload["pods"]], list(V2_POD_ORDER)
+            )
+            self.assertEqual(payload["market_regime"], "CALM_RANGE")
+            self.assertEqual(payload["market_regime_fa"], "بازار آرام و کم‌نوسان")
+            self.assertEqual(payload["meta_model_version"], "central_meta_v2")
+            self.assertEqual(
+                payload["active_micro_patterns"][0], "جاروب زنجیره‌ای آفر خرید"
+            )
+
+            weights = payload["learned_pod_weights"]
+            self.assertEqual(set(weights), set(_V2_LEARNED_WEIGHTS["60m"]))
+            for weight in weights.values():
+                self.assertIsInstance(weight, float)
+            self.assertAlmostEqual(weights["price_anchor_pod"], 0.38)
+
+            pods_by_name = {pod["pod_name"]: pod for pod in payload["pods"]}
+            self.assertAlmostEqual(
+                pods_by_name["price_anchor_pod"]["learned_weight"], 0.38
+            )
+            self.assertEqual(pods_by_name["market_regime_pod"]["group_fa"], "زمینه‌ای")
+            self.assertEqual(pods_by_name["price_anchor_pod"]["group_fa"], "مرکزی")
+            self.assertTrue(pods_by_name["xau_cloud_news_pod"]["reserved"])
+            self.assertEqual(
+                pods_by_name["xau_cloud_news_pod"]["group_fa"], "رزرو فاز ۴"
+            )
+            self.assertIsNone(pods_by_name["market_regime_pod"]["learned_weight"])
+
+            regime_bullets = pods_by_name["market_regime_pod"]["evidence_bullets"]
+            self.assertTrue(
+                any("رژیم فعال بازار" in bullet for bullet in regime_bullets)
+            )
+            micro_bullets = pods_by_name["offer_microstructure_pod"][
+                "evidence_bullets"
+            ]
+            self.assertTrue(
+                any("الگوهای خرد فعال" in bullet for bullet in micro_bullets)
+            )
+            self.assertEqual(
+                pods_by_name["offer_microstructure_pod"]["active_micro_patterns"][0],
+                "جاروب زنجیره‌ای آفر خرید",
+            )
+            regime_time_bullets = pods_by_name["regime_time_pod"]["evidence_bullets"]
+            self.assertTrue(
+                any("پیشین تجربی رژیم" in bullet for bullet in regime_time_bullets)
+            )
+            leadlag_bullets = pods_by_name["cross_asset_leadlag_pod"][
+                "evidence_bullets"
+            ]
+            self.assertTrue(any("لید اونس" in bullet for bullet in leadlag_bullets))
+            anchor_bullets = pods_by_name["price_anchor_pod"]["evidence_bullets"]
+            self.assertTrue(
+                any("وزن لنگر در متا" in bullet for bullet in anchor_bullets)
+            )
+            self.assertTrue(any("پیشین زمانی" in bullet for bullet in anchor_bullets))
+
+            active_block = payload["horizons"]["60m"]
+            self.assertEqual(active_block["market_regime"], "CALM_RANGE")
+            self.assertEqual(active_block["meta_model_version"], "central_meta_v2")
+            self.assertAlmostEqual(
+                active_block["learned_pod_weights"]["bubble_pod"], 0.14
+            )
+            self.assertEqual(
+                active_block["active_micro_patterns"], ["جاروب زنجیره‌ای آفر خرید"]
+            )
 
 
 
 
+
+
+
+
+            replay = payload["replay"]
+            self.assertTrue(replay["available"])
+            self.assertEqual(replay["schema_version"], "pod_bus_v2")
+            self.assertEqual(replay["n_v1_rows"], 3011)
+            self.assertAlmostEqual(
+                replay["v2_vs_v1"]["pod_v2_meta_router"]["mae_bps"], 41.82
+            )
+            self.assertAlmostEqual(
+                replay["v2_vs_v1"]["pod_v1_baseline"]["mae_bps"], 45.6
+            )
+            self.assertAlmostEqual(
+                replay["v2_vs_v1"]["delta"]["mae_bps_improvement_vs_v1"], 3.78
+            )
+            self.assertEqual(
+                set(replay["per_regime"]),
+                {
+                    "CALM_RANGE",
+                    "SHOCK_DIVERGENCE",
+                    "TREND_DOWN_HIGH_VOL",
+                    "TREND_UP_HIGH_VOL",
+                },
+            )
+            calm = replay["per_regime"]["CALM_RANGE"]
+            self.assertEqual(calm["label_fa"], "بازار آرام و کم‌نوسان")
+            self.assertEqual(calm["scenario"]["n"], 1204)
+            self.assertAlmostEqual(calm["scenario"]["anchor_skill_pct"], 2.9061)
+            ablations = replay["pod_ablations"]
+            self.assertEqual(
+                set(ablations), set(replay["learned_weights_summary"]["pod_order"])
+            )
+            self.assertAlmostEqual(
+                ablations["price_anchor_pod"]["single_pod"]["mae_bps"], 52.4
+            )
+            self.assertAlmostEqual(
+                ablations["price_anchor_pod"]["leave_one_out"]["mae_bps"], 43.1
+            )
+            self.assertAlmostEqual(
+                ablations["price_anchor_pod"]["loo_delta_mae_bps"], -9.3
+            )
+            summary = replay["learned_weights_summary"]
+            self.assertEqual(summary["pod_order"][0], "price_anchor_pod")
+            self.assertAlmostEqual(summary["global_weights"]["price_anchor_pod"], 0.38)
+            self.assertAlmostEqual(
+                summary["residual_betas_by_regime"]["CALM_RANGE"]["bubble_pod"], 0.184
+            )
+
+            page = render_pod_scenarios_page(
+                "/estimate/pod-scenarios/data.json",
+                payload,
+                home_url="/estimate/bubble-shadow",
+            )
+            self.assertEqual(page.count("</script>"), 1)
+            for label in (
+                "مقایسه V2 در برابر V1",
+                "عملکرد به تفکیک رژیم بازار",
+                "ابلیشن",
+                "ΔMAE",
+                "وزن متا: ",
+                "pod-regime-pill",
+                "pod-meta-pill",
+                "پاد رژیم بازار",
+            ):
+                self.assertIn(label, page)
+            script = page.split("<script>", 1)[1].split("</script>", 1)[0]
+
+            node = shutil.which("node")
+            if node:
+                js_path = Path(tmp) / "pod-scenarios-v2.js"
+                js_path.write_text(script, encoding="utf-8")
+                result = subprocess.run(
+                    [node, "--check", str(js_path)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+            guard = "\n".join(
+                [
+                    "import sys",
+                    "BLOCKED = {'numpy', 'pandas', 'lightgbm', 'torch', 'sklearn'}",
+                    "class Blocker:",
+                    "    def find_spec(self, name, path=None, target=None):",
+                    "        if name.split('.')[0] in BLOCKED:",
+                    "            raise ImportError('blocked third-party import: ' + name)",
+                    "        return None",
+                    "sys.meta_path.insert(0, Blocker())",
+                    "from core.market_intelligence.pod_dashboard_reader import (",
+                    "    load_pod_scenarios_payload,",
+                    ")",
+                    "from core.market_intelligence.pod_dashboard_html import (",
+                    "    render_pod_scenarios_page,",
+                    ")",
+                    f"payload = load_pod_scenarios_payload({str(pod_dir)!r})",
+                    "page = render_pod_scenarios_page('/x/data.json', payload)",
+                    "assert payload['is_v2'] is True",
+                    "assert len(payload['pods']) == 9",
+                    "assert page.count('</script>') == 1",
+                    "print('STDLIB_ONLY_OK')",
+                ]
+            )
+            probe = subprocess.run(
+                [sys.executable, "-c", guard],
+                capture_output=True,
+                text=True,
+                check=False,
+                cwd=str(repo_root),
+            )
+            self.assertEqual(probe.returncode, 0, probe.stderr)
+            self.assertIn("STDLIB_ONLY_OK", probe.stdout)
 
 
 

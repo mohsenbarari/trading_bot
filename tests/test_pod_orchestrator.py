@@ -390,14 +390,18 @@ class FailOpenTests(unittest.TestCase):
                 ta_ledger_path=tmp_path / "missing_ta.sqlite3",
                 ohlcv_db_path=tmp_path / "missing_ohlcv.sqlite3",
                 herat_bundle_path=tmp_path / "missing_bundle.pkl",
+                regime_bundle_path=tmp_path / "missing_regime.pkl",
+                offer_micro_bundle_path=tmp_path / "missing_offer_micro.pkl",
+                regime_time_bundle_path=tmp_path / "missing_regime_time.pkl",
+                leadlag_bundle_path=tmp_path / "missing_leadlag.pkl",
             )
 
-            self.assertEqual(len(health), 6)
+            self.assertEqual(len(health), 9)
             statuses = {item.pod_name: item.status for item in health}
             for pod in pc.CORE_POD_NAMES:
                 self.assertIn(statuses[pod], ("OFFLINE", "DEGRADED"), pod)
             self.assertEqual(statuses["xau_cloud_news_pod"], "RESERVED")
-            self.assertEqual(len(signals), 18)
+            self.assertEqual(len(signals), 27)
 
             result = synthesize_central_layer1(TICK, signals, health)
             self.assertEqual(len(result["packs"]), 3)
@@ -414,11 +418,11 @@ class FailOpenTests(unittest.TestCase):
                     bus_json_path=tmp_path / "pod_bus_latest.json",
                 )
                 stored_signals, stored_health = bus.read_tick(TICK)
-            self.assertEqual(len(stored_signals), 18)
-            self.assertEqual(len(stored_health), 6)
+            self.assertEqual(len(stored_signals), 27)
+            self.assertEqual(len(stored_health), 9)
             payload = json.loads((tmp_path / "pod_bus_latest.json").read_text(encoding="utf-8"))
             self.assertEqual(payload["schema_version"], pc.SCHEMA_VERSION)
-            self.assertEqual(len(payload["signals"]), 18)
+            self.assertEqual(len(payload["signals"]), 27)
 
 
 class ConflictDetectorTests(unittest.TestCase):

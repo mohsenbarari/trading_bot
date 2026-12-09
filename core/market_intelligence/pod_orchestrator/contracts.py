@@ -14,7 +14,7 @@ import math
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-SCHEMA_VERSION = "pod_bus_v1"
+SCHEMA_VERSION = "pod_bus_v2"
 
 DEFAULT_POD_OUTPUT_DIR = Path(
     "/srv/trading-bot/market-data/research-models/pod-orchestrator"
@@ -36,6 +36,11 @@ DEFAULT_TA_SHADOW_LEDGER = Path(
 )
 
 DEFAULT_HERAT_BUNDLE = DEFAULT_POD_OUTPUT_DIR / "herat_v2_live_bundle.pkl"
+DEFAULT_REGIME_BUNDLE = DEFAULT_POD_OUTPUT_DIR / "market_regime_v2_bundle.pkl"
+DEFAULT_OFFER_MICRO_BUNDLE = DEFAULT_POD_OUTPUT_DIR / "offer_microstructure_v2_bundle.pkl"
+DEFAULT_REGIME_TIME_BUNDLE = DEFAULT_POD_OUTPUT_DIR / "regime_time_v2_bundle.pkl"
+DEFAULT_LEADLAG_BUNDLE = DEFAULT_POD_OUTPUT_DIR / "cross_asset_leadlag_v2_bundle.pkl"
+DEFAULT_CENTRAL_META_BUNDLE = DEFAULT_POD_OUTPUT_DIR / "central_meta_v2_bundle.pkl"
 DEFAULT_SIGNAL_BUS_DB = DEFAULT_POD_OUTPUT_DIR / "signal_bus.sqlite3"
 DEFAULT_SCENARIO_LEDGER_DB = DEFAULT_POD_OUTPUT_DIR / "scenario_ledger.sqlite3"
 
@@ -44,13 +49,30 @@ HORIZON_MINUTES: dict[str, int] = {"30m": 30, "60m": 60, "240m": 240}
 HORIZON_SECONDS: dict[str, int] = {"30m": 1_800, "60m": 3_600, "240m": 14_400}
 
 CORE_POD_NAMES: tuple[str, ...] = (
+    "market_regime_pod",
+    "offer_microstructure_pod",
+    "regime_time_pod",
+    "cross_asset_leadlag_pod",
     "bubble_pod",
-    "orderflow_rent_pod",
     "herat_pod",
     "structure_global_pod",
     "price_anchor_pod",
 )
 RESERVED_POD_NAMES: tuple[str, ...] = ("xau_cloud_news_pod",)
+
+MARKET_REGIMES: tuple[str, ...] = (
+    "TREND_UP_HIGH_VOL",
+    "TREND_DOWN_HIGH_VOL",
+    "CALM_RANGE",
+    "SHOCK_DIVERGENCE",
+)
+MARKET_REGIME_LABELS_FA: dict[str, str] = {
+    "TREND_UP_HIGH_VOL": "روند صعودی پرنوسان",
+    "TREND_DOWN_HIGH_VOL": "روند نزولی پرنوسان",
+    "CALM_RANGE": "بازار آرام و کم‌نوسان",
+    "SHOCK_DIVERGENCE": "شوک نوسانی یا کشیدگی حباب",
+}
+DEFAULT_MARKET_REGIME = "CALM_RANGE"
 
 SIGNAL_STATUSES: tuple[str, ...] = ("OK", "STALE", "DEGRADED", "OFFLINE", "RESERVED")
 SCENARIO_IDS: tuple[str, ...] = (
@@ -68,13 +90,25 @@ CONFLICT_STATES: tuple[str, ...] = (
 )
 
 POD_METADATA_FA: dict[str, dict[str, str]] = {
+    "market_regime_pod": {
+        "label_fa": "پاد رژیم بازار",
+        "role_fa": "تشخیص روند/رنج/شوک با نوسان و کشیدگی حباب (پاد زمینه‌ای)",
+    },
     "bubble_pod": {
         "label_fa": "پاد حباب و پاریتی",
         "role_fa": "اختلاف قیمت ابشوده با پاریتی و قرائت مدل‌های زندهٔ حباب",
     },
-    "orderflow_rent_pod": {
-        "label_fa": "پاد جریان سفارش و رانت",
-        "role_fa": "فشار خرید/فروش آفرها، تراکم قیمت، آفر شرطی و رانت زمانی",
+    "offer_microstructure_pod": {
+        "label_fa": "پاد ریزساختار آفر",
+        "role_fa": "الگوهای رابطه‌ای و ترتیبی آفر به آفر (بدون زمان و بدون حباب)",
+    },
+    "regime_time_pod": {
+        "label_fa": "پاد رژیم و زمان تهران",
+        "role_fa": "تمایل تاریخی رژیم بازار در سانس و روزهای تقویم تهران",
+    },
+    "cross_asset_leadlag_pod": {
+        "label_fa": "پاد هم‌سویی بین‌بازاری",
+        "role_fa": "لید-لگ اونس، تتر و هرات با ابشوده و ساختار سرسره",
     },
     "herat_pod": {
         "label_fa": "پاد دلار هرات (الگو + تکنیکال V2)",
@@ -383,6 +417,10 @@ class HorizonScenarioPack:
     consensus_direction: str = "RANGE"
     scenarios: list[ScenarioItem] = field(default_factory=list)
     trader_note_fa: str = ""
+    market_regime: str = DEFAULT_MARKET_REGIME
+    market_regime_fa: str = ""
+    meta_model_version: str = "layer1_v1"
+    learned_pod_weights: dict[str, float] = field(default_factory=dict)
 
     def scenario(self, scenario_id: str) -> ScenarioItem | None:
         for item in self.scenarios:
@@ -412,6 +450,13 @@ class HorizonScenarioPack:
             "consensus_direction": str(self.consensus_direction),
             "scenarios": [item.to_dict() for item in self.scenarios],
             "trader_note_fa": str(self.trader_note_fa),
+            "market_regime": str(self.market_regime),
+            "market_regime_fa": str(self.market_regime_fa),
+            "meta_model_version": str(self.meta_model_version),
+            "learned_pod_weights": {
+                str(key): float(value)
+                for key, value in dict(self.learned_pod_weights).items()
+            },
         }
 
     @classmethod

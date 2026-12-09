@@ -40,12 +40,20 @@ from core.market_intelligence.pod_orchestrator.central_layer2 import (  # noqa: 
     build_disabled_layer2_result,
     request_gpu_ai_analysis,
 )
+from core.market_intelligence.pod_orchestrator.central_meta_v2 import (  # noqa: E402
+    load_central_meta_bundle,
+)
 from core.market_intelligence.pod_orchestrator.contracts import (  # noqa: E402
     DEFAULT_BUBBLE_OFFERS_PARQUET,
     DEFAULT_BUBBLE_SHADOW_LEDGER,
+    DEFAULT_CENTRAL_META_BUNDLE,
     DEFAULT_HERAT_BUNDLE,
+    DEFAULT_LEADLAG_BUNDLE,
+    DEFAULT_OFFER_MICRO_BUNDLE,
     DEFAULT_OHLCV_DB,
     DEFAULT_POD_OUTPUT_DIR,
+    DEFAULT_REGIME_BUNDLE,
+    DEFAULT_REGIME_TIME_BUNDLE,
     DEFAULT_TA_SHADOW_LEDGER,
     DEFAULT_TA_SHADOW_SNAPSHOT,
     HorizonScenarioPack,
@@ -53,6 +61,7 @@ from core.market_intelligence.pod_orchestrator.contracts import (  # noqa: E402
 )
 from core.market_intelligence.pod_orchestrator.pods import (  # noqa: E402
     run_all_pods,
+    train_all_v2_live_bundles,
     train_herat_v2_live_bundle,
 )
 from core.market_intelligence.pod_orchestrator.replay_10d import (  # noqa: E402
@@ -64,7 +73,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Modular pod orchestrator (Phase 1 CPU Layer-1 core)"
     )
-    parser.add_argument("--train-bundles", action="store_true", help="train herat_v2_live_bundle.pkl")
+    parser.add_argument("--train-bundles", action="store_true", help="train all V2 bundles")
     parser.add_argument("--tick", action="store_true", help="run all pods + Layer 1 for the current tick")
     parser.add_argument("--settle-only", action="store_true", help="settle matured scenarios and refresh scoreboard")
     parser.add_argument("--replay-10d", action="store_true", help="run the frozen 10-day OOS replay")
@@ -80,6 +89,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--ta-snapshot", default=str(DEFAULT_TA_SHADOW_SNAPSHOT))
     parser.add_argument("--ta-ledger", default=str(DEFAULT_TA_SHADOW_LEDGER))
     parser.add_argument("--ohlcv-db", default=str(DEFAULT_OHLCV_DB))
+    parser.add_argument("--snapshot", default=None, help="gpu_v3_snapshot.npz for --train-bundles")
+    parser.add_argument("--bubble-parquet", default=None, help="V3 10-day predictions parquet")
+    parser.add_argument("--herat-parquet", default=None, help="Herat TA V2 10-day predictions parquet")
+    parser.add_argument("--cutoff-epoch", type=int, default=None, help="override the replay cutoff")
+    parser.add_argument("--enable-meta-v2", action="store_true", help="apply the learned central_meta_v2 router")
+    parser.add_argument("--skip-herat-bundle", action="store_true", help="skip the Herat V2 bundle")
     return parser.parse_args(argv)
 
 
@@ -130,8 +145,21 @@ def _run_tick(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
         ta_ledger_path=args.ta_ledger,
         ohlcv_db_path=args.ohlcv_db,
         herat_bundle_path=bundle_path,
+        regime_bundle_path=output_dir / DEFAULT_REGIME_BUNDLE.name,
+        offer_micro_bundle_path=output_dir / DEFAULT_OFFER_MICRO_BUNDLE.name,
+        regime_time_bundle_path=output_dir / DEFAULT_REGIME_TIME_BUNDLE.name,
+        leadlag_bundle_path=output_dir / DEFAULT_LEADLAG_BUNDLE.name,
     )
-    result = synthesize_central_layer1(tick, signals, health)
+    meta_path = output_dir / DEFAULT_CENTRAL_META_BUNDLE.name
+    use_meta = bool(args.enable_meta_v2) or meta_path.exists()
+    meta_bundle = load_central_meta_bundle(meta_path) if use_meta else None
+    result = synthesize_central_layer1(
+        tick,
+        signals,
+        health,
+        meta_bundle=meta_bundle,
+        use_meta_v2=use_meta,
+    )
     layer1_snapshot = result_to_json(result)
     if args.enable_gpu_ai:
         layer2 = _try_layer2(
@@ -225,24 +253,55 @@ def _run_settle(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
 
 
 def _run_train(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
-    bundle_path = output_dir / DEFAULT_HERAT_BUNDLE.name
-    summary = train_herat_v2_live_bundle(
-        args.ohlcv_db, bundle_path, n_jobs=int(args.n_jobs)
+    herat_path = output_dir / DEFAULT_HERAT_BUNDLE.name
+    herat_summary: dict[str, Any] = {}
+    if not args.skip_herat_bundle:
+        herat_summary = train_herat_v2_live_bundle(
+            args.ohlcv_db, herat_path, n_jobs=int(args.n_jobs)
+        )
+    v2_summary = train_all_v2_live_bundles(
+        output_dir,
+        ohlcv_db_path=args.ohlcv_db,
+        snapshot_path=args.snapshot,
+        offers_parquet_path=args.offers_parquet,
+        shadow_ledger_path=args.shadow_ledger,
+        n_jobs=int(args.n_jobs),
+        cutoff_epoch=None,
     )
-    return {"mode": "train-bundles", **summary}
+    return {
+        "mode": "train-bundles",
+        "herat": {
+            "bundle_path": herat_summary.get("bundle_path"),
+            "horizons": herat_summary.get("horizons"),
+            "train_seconds": herat_summary.get("train_seconds"),
+        }
+        if herat_summary
+        else {"skipped": True},
+        "v2": v2_summary,
+    }
 
 
 def _run_replay(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
-    report = run_pod_replay_10d(
-        output_dir=output_dir, ohlcv_db_path=args.ohlcv_db
-    )
+    kwargs: dict[str, Any] = {
+        "output_dir": output_dir,
+        "ohlcv_db_path": args.ohlcv_db,
+        "n_jobs": int(args.n_jobs),
+    }
+    if args.bubble_parquet:
+        kwargs["bubble_parquet_path"] = args.bubble_parquet
+    if args.herat_parquet:
+        kwargs["herat_parquet_path"] = args.herat_parquet
+    if args.cutoff_epoch is not None:
+        kwargs["cutoff_epoch"] = int(args.cutoff_epoch)
+    report = run_pod_replay_10d(**kwargs)
     return {
         "mode": "replay-10d",
         "status": report.get("status"),
         "n_rows": report.get("n_rows"),
         "overall": report.get("overall"),
+        "v2_vs_v1": report.get("v2_vs_v1"),
         "by_horizon": report.get("by_horizon"),
-        "by_conflict_state": report.get("by_conflict_state"),
+        "herat_lookup": report.get("herat_lookup"),
         "outputs": [
             str(output_dir / "pod_replay_10d_report.json"),
             str(output_dir / "pod_replay_10d_report.md"),
