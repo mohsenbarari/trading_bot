@@ -24,6 +24,7 @@ interface TelegramWebApp {
 
 type TelegramWindow = Window & {
   Telegram?: { WebApp?: TelegramWebApp }
+  TelegramWebviewProxy?: unknown
   __PLAYWRIGHT_DISABLE_PWA_REGISTRATION__?: boolean
   __PLAYWRIGHT_ENABLE_PWA_REGISTRATION__?: boolean
 }
@@ -67,6 +68,7 @@ function registerPwaWhenStable() {
 
   try {
     registerSW({
+      immediate: true,
       onNeedRefresh() {
         // autoUpdate mode handles the reload automatically via controllerchange.
         // Do NOT call window.location.reload() here — it would trigger a double
@@ -96,6 +98,27 @@ function registerPwaWhenStable() {
   }
 }
 
+const TELEGRAM_WEBAPP_SDK_SRC = 'https://telegram.org/js/telegram-web-app.js'
+
+function shouldLoadTelegramWebAppSdk(): boolean {
+  if (appWindow.Telegram?.WebApp) return false
+  if (Boolean(appWindow.TelegramWebviewProxy)) return true
+  const locationContext = `${window.location.search || ''}${window.location.hash || ''}`
+  if (/(?:[?#&]|^)tgWebApp(?:Data|Version|Platform)=/i.test(locationContext)) return true
+  return /Telegram/i.test(navigator.userAgent || '')
+}
+
+function loadTelegramWebAppSdkIfNeeded(): void {
+  if (!shouldLoadTelegramWebAppSdk()) return
+  if (document.querySelector('script[data-telegram-webapp-sdk="1"]')) return
+  const script = document.createElement('script')
+  script.src = TELEGRAM_WEBAPP_SDK_SRC
+  script.async = true
+  script.setAttribute('data-telegram-webapp-sdk', '1')
+  script.onload = () => initTelegram()
+  document.head.appendChild(script)
+}
+
 // --- Telegram WebApp Theme Handling ---
 // Wait briefly for async Telegram script to load
 const initTelegram = () => {
@@ -121,7 +144,10 @@ const initTelegram = () => {
 // of the mounted tree so the M3 tokens are already correct.
 initTheme()
 
-// Try immediately, then retry after a short delay (async script may not be ready yet)
+// Try immediately in case Telegram WebApp is already injected; only load the external
+// Telegram SDK when actually running inside a Telegram WebApp host/query context so
+// Iranian networks where telegram.org hangs cannot block window.load or PWA installability.
+loadTelegramWebAppSdkIfNeeded()
 initTelegram()
 if (!appWindow.Telegram?.WebApp) {
   setTimeout(initTelegram, 500)

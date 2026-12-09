@@ -139,10 +139,14 @@ describe('main.ts', () => {
       value: timeoutImpl,
     })
 
+    delete (window as any).TelegramWebviewProxy
+    document.querySelectorAll('script[data-telegram-webapp-sdk="1"]').forEach((node) => node.remove())
     Object.defineProperty(window, 'location', {
       configurable: true,
       value: {
         pathname: '/',
+        search: '',
+        hash: '',
         reload: mainMocks.reloadSpy,
         replace: mainMocks.locationReplaceSpy,
       },
@@ -206,6 +210,7 @@ describe('main.ts', () => {
     expect(mainMocks.registerSW).toHaveBeenCalledTimes(1)
 
     const registerOptions = mainMocks.registerSW.mock.calls[0]?.[0]
+    expect(registerOptions.immediate).toBe(true)
     registerOptions.onNeedRefresh()
     expect(mainMocks.reloadSpy).not.toHaveBeenCalled()
 
@@ -372,5 +377,35 @@ describe('main.ts', () => {
     logSpy.mockRestore()
     warnSpy.mockRestore()
     errorSpy.mockRestore()
+  })
+
+  it('skips loading telegram-web-app.js in regular browsers and loads it inside Telegram WebApp contexts', async () => {
+    setReadyState('complete')
+    const originalUa = navigator.userAgent
+
+    try {
+      Object.defineProperty(navigator, 'userAgent', {
+        configurable: true,
+        value: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36',
+      })
+      await importFreshMain()
+      expect(document.querySelector('script[data-telegram-webapp-sdk="1"]')).toBeNull()
+
+      window.location.hash = '#tgWebAppPlatform=android&tgWebAppVersion=7.0'
+      await importFreshMain()
+      const injectedScript = document.querySelector<HTMLScriptElement>(
+        'script[data-telegram-webapp-sdk="1"]',
+      )
+      expect(injectedScript).not.toBeNull()
+      expect(injectedScript?.src).toBe('https://telegram.org/js/telegram-web-app.js')
+      expect(injectedScript?.async).toBe(true)
+
+      setTelegram(true)
+      injectedScript?.onload?.(new Event('load'))
+      expect(mainMocks.telegram.ready).toHaveBeenCalled()
+    } finally {
+      Object.defineProperty(navigator, 'userAgent', { configurable: true, value: originalUa })
+      document.querySelectorAll('script[data-telegram-webapp-sdk="1"]').forEach((node) => node.remove())
+    }
   })
 })

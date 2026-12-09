@@ -114,12 +114,7 @@ export default defineConfig({
         clientsClaim: true,
         skipWaiting: true,
         importScripts: ['share-target-sw.js', 'upload-background-sw.js', 'push-notifications-sw.js'],
-        globIgnores: [
-          '**/heic2any-*.js',
-          '**/leaflet-*.js',
-          '**/cropper.esm-*.js',
-          '**/index.min-*.js',
-        ],
+        globPatterns: ['index.html', 'assets/index-*.{js,css}'],
         runtimeCaching: [
           {
             urlPattern: ({ request, sameOrigin, url }) =>
@@ -133,7 +128,7 @@ export default defineConfig({
             options: {
               cacheName: 'hashed-assets-runtime-v1',
               expiration: {
-                maxEntries: 80,
+                maxEntries: 200,
                 maxAgeSeconds: 30 * 24 * 60 * 60,
               },
             },
@@ -150,12 +145,9 @@ export default defineConfig({
         'pwa-512x512.png',
         'pwa-maskable-192x192.png',
         'pwa-maskable-512x512.png',
-        'share-target-sw.js',
-        'upload-background-sw.js',
-        'push-notifications-sw.js',
       ],
       manifest: {
-        id: '/?source=pwa',
+        id: '/',
         name: 'Gold',
         short_name: 'Gold',
         lang: 'fa',
