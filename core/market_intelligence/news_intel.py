@@ -104,6 +104,31 @@ DEFAULT_HABITUATED_THEMES: dict[str, tuple[float, float, bool]] = {
     "OTHER_THEME": (0.45, 0.85, False),
 }
 
+THEME_PRIMARY_SYMBOL_THRESHOLDS_BPS: dict[str, dict[str, float]] = {
+    "FED_RATE_POLICY": {"XAUUSD": 25.0},
+    "US_MACRO_DATA": {"XAUUSD": 25.0},
+    "GOLD_FLOW_POSITIONING": {"XAUUSD": 25.0},
+    "GLOBAL_TRADE_TARIFFS_RISK": {"XAUUSD": 25.0},
+    "TEHRAN_GOLD_BAZAAR": {"ABSHODEH_PAPER_TOMORROW": 30.0, "USDT_IRT": 30.0},
+    "IRAN_CBI_FX_POLICY": {"ABSHODEH_PAPER_TOMORROW": 30.0, "USDT_IRT": 30.0},
+    "IRAN_DOMESTIC_ENERGY_HOLIDAY": {"ABSHODEH_PAPER_TOMORROW": 30.0, "USDT_IRT": 30.0},
+    "US_IRAN_VERBAL_THREATS": {"ABSHODEH_PAPER_TOMORROW": 30.0, "USDT_IRT": 30.0},
+    "HORMUZ_MARITIME_INCIDENTS": {"ABSHODEH_PAPER_TOMORROW": 30.0, "USDT_IRT": 30.0},
+    "HOUTHI_REGIONAL_STRIKES": {"ABSHODEH_PAPER_TOMORROW": 30.0, "USDT_IRT": 30.0},
+    "SANCTIONS_OIL_EXPORT": {"ABSHODEH_PAPER_TOMORROW": 30.0, "USDT_IRT": 30.0},
+    "DIRECT_MILITARY_ESCALATION": {
+        "ABSHODEH_PAPER_TOMORROW": 30.0,
+        "USDT_IRT": 30.0,
+        "XAUUSD": 35.0,
+    },
+    "DIPLOMACY_CEASEFIRE_TALKS": {
+        "ABSHODEH_PAPER_TOMORROW": 30.0,
+        "USDT_IRT": 30.0,
+        "XAUUSD": 35.0,
+    },
+    "OTHER_THEME": {"XAUUSD": 25.0, "ABSHODEH_PAPER_TOMORROW": 30.0},
+}
+
 GEMINI_MODEL_ID = "models/gemini-4-hydrogen"
 GEMINI_ENDPOINT = (
     f"https://generativelanguage.googleapis.com/v1beta/{GEMINI_MODEL_ID}:generateContent"
@@ -892,35 +917,60 @@ def compute_theme_sensitivity_table(
             try:
                 rows = conn.execute(
                     f"""
-                    SELECT cluster_id, theme, category, canonical_title,
-                           MIN(CASE WHEN actual_outcome IN ('INCREASE', 'DECREASE') THEN 0 ELSE 1 END) AS cluster_no_effect,
-                           MAX(ABS(COALESCE(return_bps, 0.0))) AS max_abs_bps
-                    FROM (
-                        SELECT i.cluster_id, {theme_col} AS theme, a.category, c.canonical_title,
-                               i.actual_outcome, i.return_bps
-                        FROM news_market_impacts i
-                        JOIN news_clusters c ON c.cluster_id = i.cluster_id
-                        JOIN news_analyses a ON a.cluster_id = i.cluster_id
-                        WHERE i.settled_epoch IS NOT NULL
-                          AND i.settled_epoch <= ?
-                          AND i.published_epoch >= ?
-                          AND i.horizon_label = '60m'
-                          AND i.symbol IN ('XAUUSD', 'ABSHODEH_PAPER_TOMORROW', 'USDT_IRT')
-                          AND i.actual_outcome IN ('INCREASE', 'DECREASE', 'NO_EFFECT')
-                          {dedup_sql}
-                    )
-                    GROUP BY cluster_id, theme, category, canonical_title
+                    SELECT i.cluster_id, {theme_col} AS theme, a.category, c.canonical_title,
+                           i.symbol, i.actual_outcome, i.return_bps
+                    FROM news_market_impacts i
+                    JOIN news_clusters c ON c.cluster_id = i.cluster_id
+                    JOIN news_analyses a ON a.cluster_id = i.cluster_id
+                    WHERE i.settled_epoch IS NOT NULL
+                      AND i.settled_epoch <= ?
+                      AND i.published_epoch >= ?
+                      AND i.horizon_label = '60m'
+                      AND i.symbol IN ('XAUUSD', 'ABSHODEH_PAPER_TOMORROW', 'USDT_IRT')
+                      AND i.actual_outcome IN ('INCREASE', 'DECREASE', 'NO_EFFECT')
+                      {dedup_sql}
                     """,
                     (int(as_of_epoch), min_pub),
                 ).fetchall()
+                by_cluster: dict[int, tuple[str, list[tuple[str, str, float | None]]]] = {}
                 for r in rows:
-                    th = str(r[1] or "")
-                    if th not in EVENT_THEMES or th == "OTHER_THEME":
-                        th = infer_event_theme(str(r[3] or ""), "", str(r[2] or "OTHER"))
-                    slot = observed.setdefault(th, {"n": 0.0, "no_eff": 0.0, "sum_bps": 0.0})
+                    cid = int(r[0])
+                    if cid not in by_cluster:
+                        th = str(r[1] or "")
+                        if th not in EVENT_THEMES or th == "OTHER_THEME":
+                            th = infer_event_theme(str(r[3] or ""), "", str(r[2] or "OTHER"))
+                        by_cluster[cid] = (th, [])
+                    raw_bps = float(r[6]) if r[6] is not None else None
+                    by_cluster[cid][1].append((str(r[4] or ""), str(r[5] or ""), raw_bps))
+
+                for th, items in by_cluster.values():
+                    tmap = THEME_PRIMARY_SYMBOL_THRESHOLDS_BPS.get(
+                        th, {"XAUUSD": 25.0, "ABSHODEH_PAPER_TOMORROW": 30.0}
+                    )
+                    primary_rows = [
+                        (sym, out, bps) for sym, out, bps in items if sym in tmap
+                    ]
+                    if not primary_rows:
+                        continue
+                    moved = any(
+                        (
+                            abs(float(bps)) >= float(tmap[sym])
+                            if bps is not None
+                            else str(out) in ("INCREASE", "DECREASE")
+                        )
+                        for sym, out, bps in primary_rows
+                    )
+                    cluster_no_effect = 0.0 if moved else 1.0
+                    cluster_max_bps = max(
+                        (abs(float(bps)) for _, _, bps in primary_rows if bps is not None),
+                        default=0.0,
+                    )
+                    slot = observed.setdefault(
+                        th, {"n": 0.0, "no_eff": 0.0, "sum_bps": 0.0}
+                    )
                     slot["n"] += 1.0
-                    slot["no_eff"] += float(r[4] or 0)
-                    slot["sum_bps"] += float(r[5] or 0.0)
+                    slot["no_eff"] += cluster_no_effect
+                    slot["sum_bps"] += cluster_max_bps
             except sqlite3.Error:
                 pass
     finally:
@@ -942,7 +992,7 @@ def compute_theme_sensitivity_table(
         avg_max_bps = round(obs["sum_bps"] / n_settled, 1) if n_settled > 0 else None
         bps_adj = 0.0
         if n_settled >= 4 and avg_max_bps is not None:
-            if avg_max_bps >= 55.0:
+            if avg_max_bps >= 55.0 and shrunk_no_eff < 0.50:
                 bps_adj = 0.12
             elif avg_max_bps < 22.0:
                 bps_adj = -0.10
@@ -951,8 +1001,10 @@ def compute_theme_sensitivity_table(
             (shrunk_no_eff >= 0.60)
             or (sens <= 0.45)
             or (th in forced_hab)
-            or (default_hab and n_settled < 4)
+            or (default_hab and n_settled < 12 and shrunk_no_eff >= 0.48)
         )
+        if is_hab:
+            sens = min(sens, 0.45)
         table[th] = {
             "event_theme": th,
             "label_fa": EVENT_THEME_LABELS_FA.get(th, th),

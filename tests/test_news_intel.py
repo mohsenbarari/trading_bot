@@ -1692,6 +1692,57 @@ class NewsIntelUnitTests(unittest.TestCase):
             self.assertTrue(ts_table["SANCTIONS_OIL_EXPORT"]["is_habituated"])
             self.assertLessEqual(ts_table["SANCTIONS_OIL_EXPORT"]["market_sensitivity"], 0.45)
 
+            # 5. Domain-matched primary-symbol sensitivity: noisy XAUUSD moves (e.g. FOMC day)
+            # must NOT unmask 100% flat Abshodeh outcomes for US_IRAN_VERBAL_THREATS.
+            with sqlite3.connect(news_db) as conn:
+                for k in range(6):
+                    cur = conn.execute(
+                        """
+                        INSERT INTO news_clusters (
+                            domain, canonical_title, canonical_body, tokens_json,
+                            first_seen_epoch, last_seen_epoch, published_epoch,
+                            mention_count, source_ids_json, max_reliability,
+                            max_relevance, is_bazaar_policy, needs_analysis, analyzed_epoch
+                        ) VALUES ('GLOBAL', ?, '', '[]', ?, ?, ?, 1, '["rss_bbc_me"]', 0.88, 0.7, 0, 0, ?)
+                        """,
+                        (f"US-Iran verbal threat overlap {k}", t0 - 40000 - k * 100, t0 - 40000, t0 - 40000 - k * 100, t0 - 39900),
+                    )
+                    cid_u = int(cur.lastrowid)
+                    conn.execute(
+                        """
+                        INSERT INTO news_analyses (
+                            cluster_id, analyzed_epoch, model_id, relevance, category,
+                            horizon, xau_direction, iran_fx_direction, abshodeh_direction,
+                            impact_magnitude, volatility_risk, confidence,
+                            bazaar_status_note_fa, summary_fa, raw_response_json,
+                            event_theme, escalation_level
+                        ) VALUES (?, ?, 'm', 'HIGH', 'GEOPOLITICS', 'INTRADAY', 'BULLISH', 'BULLISH', 'BULLISH',
+                                  0.7, 0.6, 0.8, 'عادی', 'تست', '{}', 'US_IRAN_VERBAL_THREATS', 'ROUTINE_IN_REGIME')
+                        """,
+                        (cid_u, t0 - 39900),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO news_market_impacts (
+                            cluster_id, domain, symbol, horizon_sec, horizon_label,
+                            published_epoch, target_epoch, return_bps, actual_outcome, settled_epoch
+                        ) VALUES (?, 'GLOBAL', 'XAUUSD', 3600, '60m', ?, ?, 75.0, 'INCREASE', ?)
+                        """,
+                        (cid_u, t0 - 40000 - k * 100, t0 - 36400, t0 - 36000),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO news_market_impacts (
+                            cluster_id, domain, symbol, horizon_sec, horizon_label,
+                            published_epoch, target_epoch, return_bps, actual_outcome, settled_epoch
+                        ) VALUES (?, 'GLOBAL', 'ABSHODEH_PAPER_TOMORROW', 3600, '60m', ?, ?, 6.0, 'NO_EFFECT', ?)
+                        """,
+                        (cid_u, t0 - 40000 - k * 100, t0 - 36400, t0 - 36000),
+                    )
+            ts_table2 = compute_theme_sensitivity_table(news_db, as_of_epoch=t0)
+            self.assertTrue(ts_table2["US_IRAN_VERBAL_THREATS"]["is_habituated"])
+            self.assertLessEqual(ts_table2["US_IRAN_VERBAL_THREATS"]["market_sensitivity"], 0.45)
+
             dash_sum = build_news_dashboard_summary(news_db, as_of_epoch=t1 + 1260)
             self.assertTrue(len(dash_sum["theme_sensitivity"]) >= 5)
             html_doc = render_pod_scenarios_page(
