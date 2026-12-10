@@ -38,9 +38,12 @@ from core.market_intelligence.news_intel import (
     DEFAULT_OHLCV_DB,
     DEFAULT_POD_OUTPUT_DIR,
     DEFAULT_ROLLUP_BAR_SEC,
+    EVENT_THEMES,
     NewsIntelStore,
     POD_HORIZONS,
     USER_AGENT,
+    compute_theme_sensitivity_table,
+    infer_event_theme,
     load_gemini_api_key,
 )
 
@@ -572,12 +575,23 @@ def load_local_xau_ta_and_calendar(
             pass
 
     recent_news: list[dict[str, Any]] = []
+    habituated_themes: list[dict[str, Any]] = []
     prev_verdict: dict[str, Any] | None = None
     db_p = Path(news_db_path)
     if db_p.exists():
         try:
             conn = sqlite3.connect(f"file:{db_p}?mode=ro", uri=True)
             conn.row_factory = sqlite3.Row
+            theme_stats = compute_theme_sensitivity_table(conn, as_of_epoch=now_epoch)
+            habituated_themes = [
+                {
+                    "theme": row["event_theme"],
+                    "no_effect_rate": row["no_effect_rate"],
+                    "sensitivity": row["market_sensitivity"],
+                }
+                for row in theme_stats.values()
+                if row["is_habituated"]
+            ]
             cluster_cols = {
                 str(r[1])
                 for r in conn.execute("PRAGMA table_info(news_clusters)").fetchall()
@@ -640,6 +654,7 @@ def load_local_xau_ta_and_calendar(
         "local_ta": local_ta,
         "calendar_events": calendar_events[:6],
         "recent_global_news": recent_news,
+        "habituated_themes": habituated_themes,
         "previous_analysis": prev_verdict,
     }
 
@@ -675,23 +690,52 @@ def should_run_xau_strategist(
         last_ts = int(last_row["ts_epoch"])
         elapsed = max(0, now_epoch - last_ts)
 
-        # Event-driven HIGH global/geopolitical news check
+        # Event-driven HIGH global/geopolitical news check (filtered by regime habituation)
         if elapsed >= XAU_EVENT_COOLDOWN_SEC:
             cluster_cols = {
                 str(r[1])
                 for r in conn.execute("PRAGMA table_info(news_clusters)").fetchall()
+            }
+            an_cols = {
+                str(r[1])
+                for r in conn.execute("PRAGMA table_info(news_analyses)").fetchall()
             }
             has_dedup = (
                 "canonical_cluster_id" in cluster_cols
                 and "novelty" in cluster_cols
                 and "story_key" in cluster_cols
             )
+            has_confirm = "market_confirm_status" in cluster_cols
+            has_theme = "event_theme" in an_cols and "escalation_level" in an_cols
+            theme_stats = compute_theme_sensitivity_table(conn, as_of_epoch=now_epoch)
+            habituated_set = {
+                th for th, info in theme_stats.items() if info.get("is_habituated")
+            }
+
+            sel_confirm = ", c.market_confirm_status" if has_confirm else ""
+            sel_theme = (
+                ", a.event_theme, a.escalation_level, a.market_surprise_score"
+                if has_theme
+                else ""
+            )
             if has_dedup:
-                new_high = conn.execute(
-                    """
-                    SELECT COUNT(*) FROM news_clusters c
+                conf_clause = (
+                    "OR (COALESCE(c.market_confirm_status, '') = 'CONFIRMED_BY_MARKET' "
+                    "AND ABS(COALESCE(c.telegram_sent_epoch, 0)) > ?)"
+                    if has_confirm
+                    else ""
+                )
+                params: list[Any] = [last_ts]
+                if has_confirm:
+                    params.append(last_ts)
+                params.extend([now_epoch - 3 * 3600, last_ts, last_ts - 18 * 3600])
+                candidates_high = conn.execute(
+                    f"""
+                    SELECT c.cluster_id, c.canonical_title, a.category, a.impact_magnitude
+                           {sel_confirm} {sel_theme}
+                    FROM news_clusters c
                     JOIN news_analyses a ON a.cluster_id = c.cluster_id
-                    WHERE a.analyzed_epoch > ?
+                    WHERE (a.analyzed_epoch > ? {conf_clause})
                       AND a.relevance = 'HIGH'
                       AND c.published_epoch >= ?
                       AND (c.domain = 'GLOBAL' OR a.category IN ('GEOPOLITICS', 'FED_MACRO'))
@@ -710,25 +754,45 @@ def should_run_xau_strategist(
                           )
                       )
                     """,
-                    (
-                        last_ts,
-                        now_epoch - 3 * 3600,
-                        last_ts,
-                        last_ts - 18 * 3600,
-                    ),
-                ).fetchone()[0]
+                    params,
+                ).fetchall()
             else:
-                new_high = conn.execute(
-                    """
-                    SELECT COUNT(*) FROM news_clusters c
+                candidates_high = conn.execute(
+                    f"""
+                    SELECT c.cluster_id, c.canonical_title, a.category, a.impact_magnitude
+                           {sel_confirm} {sel_theme}
+                    FROM news_clusters c
                     JOIN news_analyses a ON a.cluster_id = c.cluster_id
                     WHERE a.analyzed_epoch > ?
                       AND a.relevance = 'HIGH'
                       AND (c.domain = 'GLOBAL' OR a.category IN ('GEOPOLITICS', 'FED_MACRO'))
                     """,
                     (last_ts,),
-                ).fetchone()[0]
-            if int(new_high or 0) > 0:
+                ).fetchall()
+
+            triggered = False
+            for r in candidates_high:
+                rk = set(r.keys())
+                m_conf = str(r["market_confirm_status"] or "") if "market_confirm_status" in rk else ""
+                if m_conf == "CONFIRMED_BY_MARKET":
+                    triggered = True
+                    break
+                esc = str(r["escalation_level"] or "") if "escalation_level" in rk else ""
+                if esc in ("REGIME_SHIFT", "DE_ESCALATION_SHIFT"):
+                    triggered = True
+                    break
+                th = str(r["event_theme"] or "") if "event_theme" in rk else ""
+                if th not in EVENT_THEMES or th == "OTHER_THEME":
+                    th = infer_event_theme(str(r["canonical_title"] or ""), "", str(r["category"] or "OTHER"))
+                surp = (
+                    float(r["market_surprise_score"])
+                    if ("market_surprise_score" in rk and r["market_surprise_score"] is not None)
+                    else float(r["impact_magnitude"] or 0.0)
+                )
+                if th not in habituated_set and surp >= 0.65:
+                    triggered = True
+                    break
+            if triggered:
                 return True, "EVENT_DRIVEN_HIGH_NEWS", "high"
     finally:
         conn.close()

@@ -139,7 +139,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if analyze and not args.skip_telegram:
         tg_cycle = publish_pending_telegram_alerts(
-            args.news_db, env_path=args.env_path
+            args.news_db, env_path=args.env_path, ohlcv_db_path=args.ohlcv_db
         )
 
     compact = {

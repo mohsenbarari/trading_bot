@@ -373,6 +373,57 @@ a:hover { text-decoration: underline; }
   background: rgba(148, 163, 184, 0.10);
   margin-inline-end: 4px;
 }
+.pod-conf-badge {
+  display: inline-block;
+  border-radius: 999px;
+  padding: 1px 7px;
+  font-size: 10px;
+  color: #fde68a;
+  border: 1px solid rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.16);
+  margin-inline-end: 4px;
+}
+.pod-wait-badge {
+  display: inline-block;
+  border-radius: 999px;
+  padding: 1px 7px;
+  font-size: 10px;
+  color: #bae6fd;
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  background: rgba(56, 189, 248, 0.12);
+  margin-inline-end: 4px;
+}
+.pod-shift-badge {
+  display: inline-block;
+  border-radius: 999px;
+  padding: 1px 7px;
+  font-size: 10px;
+  color: #f5d0fe;
+  border: 1px solid rgba(217, 70, 239, 0.45);
+  background: rgba(217, 70, 239, 0.14);
+  margin-inline-end: 4px;
+}
+.pod-theme-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.pod-theme-chip {
+  border-radius: 10px;
+  border: 1px solid var(--pod-line);
+  background: var(--pod-card-2);
+  padding: 6px 10px;
+  font-size: 11px;
+}
+.pod-theme-chip.is-habituated {
+  border-color: rgba(251, 191, 36, 0.42);
+  background: rgba(251, 191, 36, 0.08);
+}
+.pod-theme-chip.is-sensitive {
+  border-color: rgba(52, 211, 153, 0.42);
+  background: rgba(16, 185, 129, 0.08);
+}
 .pod-unavailable { border: 1px dashed rgba(251, 191, 36, 0.45); background: rgba(251, 191, 36, 0.08); border-radius: 16px; padding: 18px; }
 .pod-unavailable h2 { margin: 0 0 6px; font-size: 16px; }
 .pod-unavailable p { margin: 0 0 10px; color: var(--pod-muted); font-size: 13px; }
@@ -1192,14 +1243,30 @@ POD_SCENARIOS_JS = r"""
       if (item.telegram_sent) {
         badges += '<span class="pod-tg-badge">📨 تلگرام</span>';
       }
+      var escLvl = String(item.escalation_level || "").toUpperCase();
+      if (escLvl === "REGIME_SHIFT") {
+        badges += '<span class="pod-shift-badge">⚡ تغییر سطح</span>';
+      } else if (escLvl === "DE_ESCALATION_SHIFT") {
+        badges += '<span class="pod-shift-badge">🕊 تغییر کاهشی</span>';
+      }
+      var mcStatus = String(item.market_confirm_status || "");
+      if (mcStatus === "CONFIRMED_BY_MARKET") {
+        var mcBps = isNumber(item.market_confirm_bps) ? (" (" + faSigned(item.market_confirm_bps, 1, "bps") + ")") : "";
+        badges += '<span class="pod-conf-badge">🔥 تأیید بازار' + esc(mcBps) + "</span>";
+      } else if (mcStatus === "PENDING_CONFIRM") {
+        badges += '<span class="pod-wait-badge">⏳ انتظار تأیید قیمت</span>';
+      } else if (mcStatus === "SUPPRESSED_NO_REACTION") {
+        badges += '<span class="pod-dup-badge">🔕 بی‌واکنش در بازار</span>';
+      }
       if (mergedDups > 0) {
         badges += '<span class="pod-dup-badge">+' + faNumber(mergedDups, 0) + " تکراری ادغام‌شده</span>";
       } else if (srcList.length > 1) {
         badges += '<span class="pod-dup-badge">' + faNumber(srcList.length, 0) + " منبع</span>";
       }
 
+      var themeNote = item.event_theme_fa ? ("<br><span style=\"font-size:10px;color:#94a3b8\">" + esc(item.event_theme_fa) + "</span>") : "";
       html += "<tr>";
-      html += "<td>" + esc(item.domain === "GLOBAL" ? "جهانی" : "ایران") + '<br><span style="font-size:10px;color:var(--pod-muted)">' + esc(item.category || "") + "</span></td>";
+      html += "<td>" + esc(item.domain === "GLOBAL" ? "جهانی" : "ایران") + '<br><span style="font-size:10px;color:var(--pod-muted)">' + esc(item.category || "") + "</span>" + themeNote + "</td>";
       html += '<td style="white-space:normal;min-width:260px;max-width:460px"><div style="margin-bottom:3px">' + badges + '</div><div style="font-weight:600">' + esc(item.title || "") + '</div><div style="font-size:11px;color:var(--pod-muted)">' + esc(item.summary_fa || "") + "</div></td>";
       html += "<td>" + esc(predDir || "NEUTRAL") + (item.bazaar_status_note_fa ? ('<br><span style="font-size:10px;color:#fbbf24">' + esc(item.bazaar_status_note_fa) + "</span>") : "") + "</td>";
       html += '<td class="is-num">' + faPct(item.impact_magnitude || 0, 0) + " / " + faPct(item.volatility_risk || 0, 0) + "</td>";
@@ -1304,6 +1371,29 @@ POD_SCENARIOS_JS = r"""
         html += "</tr>";
       }
       html += "</tbody></table></div>";
+    }
+
+    var themeSens = news.theme_sensitivity || [];
+    if (themeSens.length) {
+      html += '<div style="margin-bottom:6px;font-size:12px;font-weight:700;color:#cbd5e1">حساسیت تجربی بازار به موضوعات خبری (Headline Fatigue / Bayesian ۳۰روزه):</div>';
+      html += '<div class="pod-theme-strip" id="pod-news-theme-strip">';
+      var shownThemes = 0;
+      for (var t = 0; t < themeSens.length && shownThemes < 10; t += 1) {
+        var th = themeSens[t];
+        if (!th || (Number(th.n_settled || 0) === 0 && !th.is_habituated)) { continue; }
+        shownThemes += 1;
+        var chipCls = th.is_habituated ? "is-habituated" : "is-sensitive";
+        var stateTxt = th.is_habituated ? "اشباع‌شده (فیلتر انتظار قیمت)" : "حساس و اثرگذار";
+        html += '<div class="pod-theme-chip ' + chipCls + '">';
+        html += '<div style="font-weight:700">' + esc(th.label_fa || th.event_theme || "") + "</div>";
+        html += '<div style="font-size:10px;color:var(--pod-muted)">'
+          + "حساسیت: " + faPct(th.market_sensitivity || 0, 0)
+          + " · بی‌اثر: " + faPct(th.no_effect_rate || 0, 0)
+          + (Number(th.n_settled || 0) > 0 ? (" · نمونه: " + faNumber(th.n_settled, 0)) : "")
+          + " · " + esc(stateTxt)
+          + "</div></div>";
+      }
+      html += "</div>";
     }
 
     html += '<div id="pod-news-feed-section">' + renderNewsFeedSection(news) + "</div>";

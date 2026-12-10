@@ -24,11 +24,17 @@ from core.market_intelligence.news_intel import (
     CALENDAR_SOURCE,
     DEFAULT_NEWS_DB,
     DEFAULT_NEWS_ENV_PATH,
+    DEFAULT_OHLCV_DB,
+    DEFAULT_ROLLUP_BAR_SEC,
+    EVENT_THEMES,
     SOURCE_BY_ID,
     _extract_concept_tokens,
+    _lookup_closed_rollup_bar,
     _should_merge_clusters,
     _split_gnews_publisher,
     _tokenize_for_dedup,
+    compute_theme_sensitivity_table,
+    infer_event_theme,
 )
 
 TEHRAN_TZ = timezone(timedelta(hours=3, minutes=30))
@@ -39,6 +45,22 @@ TELEGRAM_DEDUP_LOOKBACK_SEC = 18 * 3600
 TELEGRAM_STORY_UPDATE_MIN_GAP_SEC = 3600
 XAU_ROUTINE_SEND_INTERVAL_SEC = 4 * 3600
 XAU_EVENT_TELEGRAM_COOLDOWN_SEC = 5400
+
+MARKET_CONFIRM_MIN_WAIT_SEC = 15 * 60
+MARKET_CONFIRM_MAX_WAIT_SEC = 25 * 60
+MARKET_CONFIRM_THRESH_BPS: dict[str, float] = {
+    "XAUUSD": 25.0,
+    "ABSHODEH_PAPER_TOMORROW": 40.0,
+    "USDT_IRT": 40.0,
+    "HERAT_PAPER_TOMORROW": 40.0,
+}
+
+_CONFIRM_SYMBOL_LABEL_FA: dict[str, str] = {
+    "XAUUSD": "اونس جهانی",
+    "ABSHODEH_PAPER_TOMORROW": "آبشده تهران",
+    "USDT_IRT": "تتر",
+    "HERAT_PAPER_TOMORROW": "دلار هرات",
+}
 
 _FA_DIGITS_MAP = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
 _PREVIEW_CHATTER_PATTERNS: tuple[str, ...] = (
@@ -99,32 +121,172 @@ def _format_sources_fa(
     return src_txt
 
 
-def is_telegram_worthy_news(row: Mapping[str, Any]) -> bool:
-    """Strict gate ensuring only truly market-moving catalysts reach Telegram."""
+def classify_telegram_delivery_mode(
+    row: Mapping[str, Any],
+    theme_stats: Mapping[str, Mapping[str, Any]] | None = None,
+) -> str:
+    """Return `'SEND_IMMEDIATE'`, `'WAIT_MARKET_CONFIRM'`, or `'SKIP_LOW_IMPACT'`."""
 
     if str(row.get("relevance") or "").upper() != "HIGH":
-        return False
+        return "SKIP_LOW_IMPACT"
     if row.get("canonical_cluster_id") is not None:
-        return False
+        return "SKIP_LOW_IMPACT"
     novelty = str(row.get("novelty") or "NEW_CATALYST").upper()
     if novelty not in ("NEW_CATALYST", "MATERIAL_UPDATE"):
-        return False
-    if "telegram_worthy" in row and row.get("telegram_worthy") is not None:
-        if int(row.get("telegram_worthy") or 0) == 0:
-            return False
+        return "SKIP_LOW_IMPACT"
 
     is_bazaar = bool(row.get("is_bazaar_policy"))
     imp = float(row.get("impact_magnitude") or 0.0)
     conf = float(row.get("confidence") or 0.0)
-    if not ((is_bazaar and imp >= 0.55) or (imp >= 0.70 and conf >= 0.70)):
-        return False
-
     src_json = str(row.get("source_ids_json") or "")
     if not is_bazaar and "macro_calendar_sidecar" not in src_json:
         title_low = str(row.get("canonical_title") or "").lower()
         if any(pat in title_low for pat in _PREVIEW_CHATTER_PATTERNS):
-            return False
-    return True
+            return "SKIP_LOW_IMPACT"
+
+    if is_bazaar and imp >= 0.55:
+        return "SEND_IMMEDIATE"
+
+    raw_tg = row.get("telegram_worthy")
+    tg_flag_false = "telegram_worthy" in row and raw_tg is not None and int(raw_tg or 0) == 0
+
+    raw_theme = str(row.get("event_theme") or "").strip().upper()
+    if raw_theme in EVENT_THEMES and raw_theme != "OTHER_THEME":
+        theme = raw_theme
+    else:
+        theme = infer_event_theme(
+            str(row.get("canonical_title") or ""),
+            str(row.get("canonical_body") or ""),
+            str(row.get("category") or "OTHER"),
+        )
+    esc = str(row.get("escalation_level") or "ROUTINE_IN_REGIME").upper()
+    theme_info = (theme_stats or {}).get(theme) or {}
+    is_habituated = bool(theme_info.get("is_habituated", False))
+    surp = (
+        float(row["market_surprise_score"])
+        if ("market_surprise_score" in row and row["market_surprise_score"] is not None)
+        else imp
+    )
+
+    if esc in ("REGIME_SHIFT", "DE_ESCALATION_SHIFT"):
+        if not tg_flag_false and imp >= 0.70 and conf >= 0.70:
+            return "SEND_IMMEDIATE"
+        return "SKIP_LOW_IMPACT"
+
+    if is_habituated:
+        if imp >= 0.65 and conf >= 0.70:
+            return "WAIT_MARKET_CONFIRM"
+        return "SKIP_LOW_IMPACT"
+
+    if not tg_flag_false and imp >= 0.70 and conf >= 0.70 and surp >= 0.60:
+        return "SEND_IMMEDIATE"
+    return "SKIP_LOW_IMPACT"
+
+
+def is_telegram_worthy_news(row: Mapping[str, Any]) -> bool:
+    """Backward-compatible wrapper returning True for immediate Telegram catalysts."""
+
+    return classify_telegram_delivery_mode(row, {}) == "SEND_IMMEDIATE"
+
+
+def check_live_market_reaction(
+    published_epoch: int,
+    domain: str,
+    *,
+    ohlcv_db_path: Path | str = DEFAULT_OHLCV_DB,
+    now_epoch: int,
+) -> dict[str, Any]:
+    """Check strictly causal closed 5m OHLCV price movement after news release."""
+
+    elapsed = max(0, int(now_epoch) - int(published_epoch))
+    if elapsed < MARKET_CONFIRM_MIN_WAIT_SEC:
+        return {
+            "decision": "WAIT",
+            "best_symbol": None,
+            "best_bps": 0.0,
+            "elapsed_sec": elapsed,
+        }
+
+    ohlcv_p = Path(ohlcv_db_path)
+    if not ohlcv_p.exists():
+        return {
+            "decision": "WAIT" if elapsed < MARKET_CONFIRM_MAX_WAIT_SEC else "NO_REACTION",
+            "best_symbol": None,
+            "best_bps": 0.0,
+            "elapsed_sec": elapsed,
+        }
+
+    try:
+        ohlcv_conn = sqlite3.connect(f"file:{ohlcv_p}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return {
+            "decision": "WAIT" if elapsed < MARKET_CONFIRM_MAX_WAIT_SEC else "NO_REACTION",
+            "best_symbol": None,
+            "best_bps": 0.0,
+            "elapsed_sec": elapsed,
+        }
+
+    symbols = (
+        ("XAUUSD", "ABSHODEH_PAPER_TOMORROW")
+        if str(domain or "GLOBAL").upper() == "GLOBAL"
+        else ("ABSHODEH_PAPER_TOMORROW", "USDT_IRT", "HERAT_PAPER_TOMORROW", "XAUUSD")
+    )
+    best_sym: str | None = None
+    best_bps = 0.0
+    best_ratio = 0.0
+    confirmed_sym: str | None = None
+    confirmed_bps = 0.0
+    try:
+        for sym in symbols:
+            orig = _lookup_closed_rollup_bar(
+                ohlcv_conn,
+                series_code=sym,
+                as_of_epoch=int(published_epoch),
+                min_bar_epoch=int(published_epoch) - 12 * 3600,
+            )
+            if orig is None:
+                continue
+            curr = _lookup_closed_rollup_bar(
+                ohlcv_conn,
+                series_code=sym,
+                as_of_epoch=int(now_epoch),
+                min_bar_epoch=int(orig[0]) + DEFAULT_ROLLUP_BAR_SEC,
+            )
+            if curr is None:
+                continue
+            ret_bps = (float(curr[1]) - float(orig[1])) / float(orig[1]) * 10000.0
+            thresh = MARKET_CONFIRM_THRESH_BPS.get(sym, 40.0)
+            ratio = abs(ret_bps) / max(1.0, thresh)
+            if ratio > best_ratio:
+                best_ratio = ratio
+                best_sym = sym
+                best_bps = round(ret_bps, 1)
+            if abs(ret_bps) >= thresh and confirmed_sym is None:
+                confirmed_sym = sym
+                confirmed_bps = round(ret_bps, 1)
+    finally:
+        ohlcv_conn.close()
+
+    if confirmed_sym is not None:
+        return {
+            "decision": "CONFIRMED",
+            "best_symbol": confirmed_sym,
+            "best_bps": confirmed_bps,
+            "elapsed_sec": elapsed,
+        }
+    if elapsed < MARKET_CONFIRM_MAX_WAIT_SEC:
+        return {
+            "decision": "WAIT",
+            "best_symbol": best_sym,
+            "best_bps": best_bps,
+            "elapsed_sec": elapsed,
+        }
+    return {
+        "decision": "NO_REACTION",
+        "best_symbol": best_sym,
+        "best_bps": best_bps,
+        "elapsed_sec": elapsed,
+    }
 
 _DIR_LABEL_FA = {
     "BULLISH": "📈 صعودی",
@@ -290,6 +452,14 @@ def format_high_news_telegram_html(row: Mapping[str, Any]) -> str:
     ]
     if bazaar_note and bazaar_note != "عادی":
         lines.append(f"🚨 <b>وضعیت بازار:</b> {bazaar_note}")
+    confirm_status = str(row.get("market_confirm_status") or "")
+    confirm_sym = str(row.get("market_confirm_symbol") or "")
+    confirm_bps = row.get("market_confirm_bps")
+    if confirm_status == "CONFIRMED_BY_MARKET" or confirm_sym:
+        sym_fa = _CONFIRM_SYMBOL_LABEL_FA.get(confirm_sym, confirm_sym or "بازار")
+        bps_txt = _fa_digits(f"{float(confirm_bps):+.1f}") if confirm_bps is not None else ""
+        detail_c = f"{sym_fa} ({bps_txt} bps)" if bps_txt else sym_fa
+        lines.append(f"🔥 <b>تأییدشده توسط واکنش واقعی بازار:</b> {html.escape(detail_c)}")
     lines.extend(
         [
             "",
@@ -414,6 +584,7 @@ def publish_pending_telegram_alerts(
     db_path: Path | str = DEFAULT_NEWS_DB,
     *,
     env_path: Path | str | None = DEFAULT_NEWS_ENV_PATH,
+    ohlcv_db_path: Path | str = DEFAULT_OHLCV_DB,
     now_epoch: int | None = None,
     send_fn: Callable[[str, str, str], tuple[bool, str]] | None = None,
 ) -> dict[str, Any]:
@@ -425,6 +596,8 @@ def publish_pending_telegram_alerts(
             "status": "SKIPPED_UNCONFIGURED",
             "sent_news": 0,
             "suppressed_news": 0,
+            "waiting_confirm_news": 0,
+            "confirmed_by_market_news": 0,
             "sent_xau": 0,
             "errors": [],
         }
@@ -435,6 +608,8 @@ def publish_pending_telegram_alerts(
             "status": "NO_DB",
             "sent_news": 0,
             "suppressed_news": 0,
+            "waiting_confirm_news": 0,
+            "confirmed_by_market_news": 0,
             "sent_xau": 0,
             "errors": [],
         }
@@ -443,15 +618,19 @@ def publish_pending_telegram_alerts(
     sender = send_fn or _send_telegram_bot_message
     sent_news = 0
     suppressed_news = 0
+    waiting_confirm_news = 0
+    confirmed_by_market_news = 0
     sent_xau = 0
     errors: list[str] = []
 
     conn = sqlite3.connect(str(path), timeout=30.0)
     conn.row_factory = sqlite3.Row
     try:
-        # 1. HIGH news clusters not yet sent (with Layer-3 pre-send dedup guard)
+        # 1. HIGH news clusters not yet sent (two-stage habituation + Layer-3 dedup)
         cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(news_clusters)").fetchall()}
         has_dedup_cols = "canonical_cluster_id" in cols and "novelty" in cols and "story_key" in cols
+        has_confirm_cols = "market_confirm_status" in cols and "market_confirm_bps" in cols
+        theme_stats = compute_theme_sensitivity_table(conn, as_of_epoch=now_ts)
         if "telegram_sent_epoch" in cols:
             dedup_where = (
                 "AND c.canonical_cluster_id IS NULL "
@@ -511,7 +690,8 @@ def publish_pending_telegram_alerts(
                     break
                 cid = int(row["cluster_id"])
                 row_dict = dict(row)
-                if not is_telegram_worthy_news(row_dict):
+                mode = classify_telegram_delivery_mode(row_dict, theme_stats)
+                if mode == "SKIP_LOW_IMPACT":
                     conn.execute(
                         """
                         UPDATE news_clusters
@@ -522,6 +702,61 @@ def publish_pending_telegram_alerts(
                     )
                     suppressed_news += 1
                     continue
+
+                if mode == "WAIT_MARKET_CONFIRM":
+                    react = check_live_market_reaction(
+                        int(row["published_epoch"] or now_ts),
+                        str(row["domain"] or "GLOBAL"),
+                        ohlcv_db_path=ohlcv_db_path,
+                        now_epoch=now_ts,
+                    )
+                    if react["decision"] == "WAIT":
+                        if has_confirm_cols:
+                            conn.execute(
+                                "UPDATE news_clusters SET market_confirm_status = 'PENDING_CONFIRM' WHERE cluster_id = ?",
+                                (cid,),
+                            )
+                        waiting_confirm_news += 1
+                        continue
+                    if react["decision"] == "NO_REACTION":
+                        if has_confirm_cols:
+                            conn.execute(
+                                """
+                                UPDATE news_clusters
+                                SET telegram_sent_epoch = ?,
+                                    telegram_message_id = 'SUPPRESSED_NO_REACTION',
+                                    market_confirm_status = 'SUPPRESSED_NO_REACTION',
+                                    market_confirm_bps = ?
+                                WHERE cluster_id = ?
+                                """,
+                                (-now_ts, react["best_bps"], cid),
+                            )
+                        else:
+                            conn.execute(
+                                """
+                                UPDATE news_clusters
+                                SET telegram_sent_epoch = ?, telegram_message_id = 'SUPPRESSED_NO_REACTION'
+                                WHERE cluster_id = ?
+                                """,
+                                (-now_ts, cid),
+                            )
+                        suppressed_news += 1
+                        continue
+                    # CONFIRMED!
+                    if has_confirm_cols:
+                        conn.execute(
+                            """
+                            UPDATE news_clusters
+                            SET market_confirm_status = 'CONFIRMED_BY_MARKET',
+                                market_confirm_bps = ?
+                            WHERE cluster_id = ?
+                            """,
+                            (react["best_bps"], cid),
+                        )
+                    row_dict["market_confirm_status"] = "CONFIRMED_BY_MARKET"
+                    row_dict["market_confirm_symbol"] = react["best_symbol"]
+                    row_dict["market_confirm_bps"] = react["best_bps"]
+
                 c_title = str(row["canonical_title"] or "")
                 c_body = str(row["canonical_body"] or "")
                 c_domain = str(row["domain"] or "GLOBAL")
@@ -568,7 +803,7 @@ def publish_pending_telegram_alerts(
                     suppressed_news += 1
                     continue
 
-                msg_html = format_high_news_telegram_html(dict(row))
+                msg_html = format_high_news_telegram_html(row_dict)
                 ok, info = sender(token, channel_id, msg_html)
                 if ok:
                     conn.execute(
@@ -580,6 +815,8 @@ def publish_pending_telegram_alerts(
                         (now_ts, info, cid),
                     )
                     sent_news += 1
+                    if row_dict.get("market_confirm_status") == "CONFIRMED_BY_MARKET":
+                        confirmed_by_market_news += 1
                     sent_history.insert(
                         0,
                         {
@@ -668,6 +905,8 @@ def publish_pending_telegram_alerts(
         "status": status,
         "sent_news": sent_news,
         "suppressed_news": suppressed_news,
+        "waiting_confirm_news": waiting_confirm_news,
+        "confirmed_by_market_news": confirmed_by_market_news,
         "sent_xau": sent_xau,
         "errors": errors,
     }

@@ -47,9 +47,62 @@ DEFAULT_OHLCV_DB = Path(
 DEFAULT_NEWS_DB = DEFAULT_POD_OUTPUT_DIR / "news_intel.sqlite3"
 DEFAULT_NEWS_LATEST_JSON = DEFAULT_POD_OUTPUT_DIR / "news_intel_latest.json"
 DEFAULT_NEWS_ENV_PATH = DEFAULT_POD_OUTPUT_DIR / ".news_ai.env"
+DEFAULT_REGIME_OVERRIDES_PATH = DEFAULT_POD_OUTPUT_DIR / "news_regime_overrides.json"
 DEFAULT_MACRO_SIDECAR = Path(
     "/srv/trading-bot/production-data/market-pipeline/snapshots/latest-macro-event-intelligence.json"
 )
+
+EVENT_THEMES: tuple[str, ...] = (
+    "FED_RATE_POLICY",
+    "US_MACRO_DATA",
+    "GOLD_FLOW_POSITIONING",
+    "TEHRAN_GOLD_BAZAAR",
+    "IRAN_CBI_FX_POLICY",
+    "HOUTHI_REGIONAL_STRIKES",
+    "HORMUZ_MARITIME_INCIDENTS",
+    "US_IRAN_VERBAL_THREATS",
+    "DIRECT_MILITARY_ESCALATION",
+    "SANCTIONS_OIL_EXPORT",
+    "DIPLOMACY_CEASEFIRE_TALKS",
+    "IRAN_DOMESTIC_ENERGY_HOLIDAY",
+    "GLOBAL_TRADE_TARIFFS_RISK",
+    "OTHER_THEME",
+)
+
+EVENT_THEME_LABELS_FA: dict[str, str] = {
+    "FED_RATE_POLICY": "سیاست پولی و نرخ بهره (فد / ECB)",
+    "US_MACRO_DATA": "آمارهای کلان و تورم آمریکا",
+    "GOLD_FLOW_POSITIONING": "جریان نقدینگی و ETF طلا",
+    "TEHRAN_GOLD_BAZAAR": "بازار فیزیکی طلای تهران و اتحادیه",
+    "IRAN_CBI_FX_POLICY": "سیاست ارزی و سکه بانک مرکزی",
+    "HOUTHI_REGIONAL_STRIKES": "حملات منطقه‌ای حوثی‌ها / یمن",
+    "HORMUZ_MARITIME_INCIDENTS": "حوادث دریایی و کشتیرانی تنگه هرمز",
+    "US_IRAN_VERBAL_THREATS": "تنش لفظی و موضع‌گیری سیاسی آمریکا/ایران",
+    "DIRECT_MILITARY_ESCALATION": "تشدید مستقیم نظامی و درگیری جدید",
+    "SANCTIONS_OIL_EXPORT": "تحریم‌های جدید و صادرات نفت",
+    "DIPLOMACY_CEASEFIRE_TALKS": "مذاکرات دیپلماتیک، هسته‌ای و آتش‌بس",
+    "IRAN_DOMESTIC_ENERGY_HOLIDAY": "تعطیلی اداری/سراسری مصرف انرژی",
+    "GLOBAL_TRADE_TARIFFS_RISK": "تعرفه‌ها و شوک تجارت جهانی",
+    "OTHER_THEME": "سایر موضوعات خبری",
+}
+
+# (prior_no_effect_rate, prior_sensitivity, default_habituated)
+DEFAULT_HABITUATED_THEMES: dict[str, tuple[float, float, bool]] = {
+    "HOUTHI_REGIONAL_STRIKES": (0.72, 0.30, True),
+    "HORMUZ_MARITIME_INCIDENTS": (0.70, 0.30, True),
+    "US_IRAN_VERBAL_THREATS": (0.78, 0.25, True),
+    "TEHRAN_GOLD_BAZAAR": (0.20, 1.10, False),
+    "FED_RATE_POLICY": (0.20, 1.10, False),
+    "US_MACRO_DATA": (0.25, 1.05, False),
+    "DIRECT_MILITARY_ESCALATION": (0.20, 1.15, False),
+    "DIPLOMACY_CEASEFIRE_TALKS": (0.30, 1.00, False),
+    "IRAN_CBI_FX_POLICY": (0.35, 0.95, False),
+    "SANCTIONS_OIL_EXPORT": (0.40, 0.90, False),
+    "IRAN_DOMESTIC_ENERGY_HOLIDAY": (0.55, 0.55, False),
+    "GOLD_FLOW_POSITIONING": (0.45, 0.85, False),
+    "GLOBAL_TRADE_TARIFFS_RISK": (0.45, 0.85, False),
+    "OTHER_THEME": (0.45, 0.85, False),
+}
 
 GEMINI_MODEL_ID = "models/gemini-4-hydrogen"
 GEMINI_ENDPOINT = (
@@ -511,6 +564,8 @@ _HIGH_PRIORITY_GLOBAL_EN: dict[str, float] = {
     "nuclear": 0.42,
     "missile": 0.42,
     "strike": 0.35,
+    "hormuz": 0.42,
+    "tanker": 0.32,
     "opec": 0.35,
     "crude": 0.30,
 }
@@ -673,6 +728,7 @@ _CONCEPT_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("C_US_NFP", ("nonfarm", "payrolls", "nfp", "اشتغال آمریکا")),
     ("C_HORMUZ", ("strait of hormuz", "hormuz", "تنگه هرمز", "هرمز")),
     ("C_HORMUZ_CONTROL", ("retain control", "under its control", "کنترل تنگه هرمز", "حفظ کنترل")),
+    ("C_HORMUZ_BLOCKADE", ("completely closed", "blockade", "closes strait", "shut strait", "بسته شد", "بستن تنگه هرمز", "مسدود")),
     ("C_TANKER", ("tanker", "نفتکش")),
     ("C_HOUTHI", ("houthi", "حوثی")),
     ("C_RIYADH_TOWER", ("skyscraper", "kingdom tower", "برج المملکه", "ریاض", "riyadh")),
@@ -704,6 +760,7 @@ _SPECIFIC_EVENT_CONCEPTS: frozenset[str] = frozenset(
         "C_US_NFP",
         "C_HORMUZ",
         "C_HORMUZ_CONTROL",
+        "C_HORMUZ_BLOCKADE",
         "C_TANKER",
         "C_HOUTHI",
         "C_RIYADH_TOWER",
@@ -738,6 +795,218 @@ def _jaccard_similarity(a: set[str], b: set[str]) -> float:
     return inter / max(1, union)
 
 
+def infer_event_theme(title: str, body: str = "", category: str = "OTHER") -> str:
+    """Deterministic classifier mapping a news cluster to a stable `EVENT_THEMES` key."""
+
+    txt = normalize_text(f"{title} {body[:240]}").lower()
+    cat = str(category or "OTHER").upper()
+    if any(k in txt for k in ("حوثی", "یمن", "houthi", "yemen", "kingdom tower", "ریاض", "riyadh", "برج المملکه")):
+        return "HOUTHI_REGIONAL_STRIKES"
+    if any(k in txt for k in ("بازار طلای تهران", "اتحادیه طلا", "تعطیلی بازار طلا", "پاساژ فروردین", "آبشده")) or cat == "IRAN_GOLD_BAZAAR":
+        return "TEHRAN_GOLD_BAZAAR"
+    if any(k in txt for k in ("هرمز", "نفتکش", "کشتیرانی", "hormuz", "tanker", "shipping")):
+        return "HORMUZ_MARITIME_INCIDENTS"
+    if any(k in txt for k in ("فدرال رزرو", "federal reserve", "fomc", "بانک مرکزی آمریکا", "نرخ بهره آمریکا", "وارش", "پاول", "warsh", "powell", "ecb", "lagarde")):
+        return "FED_RATE_POLICY"
+    if any(k in txt for k in ("cpi", "pce", "nonfarm", "payrolls", "nfp", "gdp", "existing home sales", "تورم آمریکا")):
+        return "US_MACRO_DATA"
+    if any(k in txt for k in ("حراج سکه", "ضرب سکه", "مرکز مبادله", "فرزین", "همتی")) or cat == "IRAN_FX_POLICY":
+        return "IRAN_CBI_FX_POLICY"
+    if any(k in txt for k in ("آتش بس", "مذاکره", "مذاکرات", "توافق", "ceasefire", "nuclear talks", "گروسی", "اورانیوم", "غنی سازی", "تبادل پیام")):
+        return "DIPLOMACY_CEASEFIRE_TALKS"
+    if any(k in txt for k in ("تعطیلی سراسری", "دستور تعطیلی", "کمیته انرژی", "صرفه جویی انرژی", "conserve fuel", "shuts government", "nationwide holiday")):
+        return "IRAN_DOMESTIC_ENERGY_HOLIDAY"
+    if any(k in txt for k in ("f-16", "ف-۱۶", "اف-16", "airstrike", "missile strike", "sinks ", "غرق", "سقوط یک فروند جنگنده")):
+        return "DIRECT_MILITARY_ESCALATION"
+    if any(k in txt for k in ("تحریم", "صادرات نفت", "محموله نفتی", "sanctions", "oil export")) and not any(
+        w in txt for w in ("تهدید", "وارن", "warns", "accuses", "متهم کرد", "بهانه تراشی", "اختیارات")
+    ):
+        return "SANCTIONS_OIL_EXPORT"
+    if any(k in txt for k in ("تهدید", "مدعی شد", "ادعای", "اختیارات", "روبیو", "نتانیاهو", "ترامپ", "rubio", "netanyahu", "trump", "warns", "accuses", "urged more planning")):
+        return "US_IRAN_VERBAL_THREATS"
+    if any(k in txt for k in ("tariff", "تعرفه", "trade war")):
+        return "GLOBAL_TRADE_TARIFFS_RISK"
+    if cat == "GOLD_FLOW":
+        return "GOLD_FLOW_POSITIONING"
+    if cat == "FED_MACRO":
+        return "FED_RATE_POLICY"
+    return "OTHER_THEME"
+
+
+def _load_regime_overrides(
+    override_path: Path | str = DEFAULT_REGIME_OVERRIDES_PATH,
+) -> dict[str, Any]:
+    path = Path(override_path)
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def compute_theme_sensitivity_table(
+    conn_or_path: sqlite3.Connection | Path | str = DEFAULT_NEWS_DB,
+    *,
+    as_of_epoch: int,
+    lookback_days: int = 30,
+    prior_mass: float = 8.0,
+    override_path: Path | str = DEFAULT_REGIME_OVERRIDES_PATH,
+) -> dict[str, dict[str, Any]]:
+    """Causal Bayesian empirical sensitivity per `event_theme` from settled OHLCV impacts."""
+
+    close_conn = False
+    if isinstance(conn_or_path, sqlite3.Connection):
+        conn = conn_or_path
+    else:
+        db_p = Path(conn_or_path)
+        if not db_p.exists():
+            conn = None
+        else:
+            conn = sqlite3.connect(f"file:{db_p}?mode=ro", uri=True)
+            conn.row_factory = sqlite3.Row
+            close_conn = True
+
+    observed: dict[str, dict[str, float]] = {}
+    try:
+        if conn is not None:
+            an_cols = {
+                str(r[1])
+                for r in conn.execute("PRAGMA table_info(news_analyses)").fetchall()
+            }
+            cl_cols = {
+                str(r[1])
+                for r in conn.execute("PRAGMA table_info(news_clusters)").fetchall()
+            }
+            has_theme = "event_theme" in an_cols
+            has_dedup = "canonical_cluster_id" in cl_cols and "novelty" in cl_cols
+            theme_col = "COALESCE(NULLIF(a.event_theme, ''), 'OTHER_THEME')" if has_theme else "'OTHER_THEME'"
+            dedup_sql = (
+                "AND c.canonical_cluster_id IS NULL "
+                "AND COALESCE(c.novelty, 'NEW_CATALYST') NOT IN ('DUPLICATE_REHASH', 'PRICE_RECAP_ONLY')"
+                if has_dedup
+                else ""
+            )
+            min_pub = int(as_of_epoch) - int(lookback_days) * 86400
+            try:
+                rows = conn.execute(
+                    f"""
+                    SELECT cluster_id, theme, category, canonical_title,
+                           MIN(CASE WHEN actual_outcome IN ('INCREASE', 'DECREASE') THEN 0 ELSE 1 END) AS cluster_no_effect,
+                           MAX(ABS(COALESCE(return_bps, 0.0))) AS max_abs_bps
+                    FROM (
+                        SELECT i.cluster_id, {theme_col} AS theme, a.category, c.canonical_title,
+                               i.actual_outcome, i.return_bps
+                        FROM news_market_impacts i
+                        JOIN news_clusters c ON c.cluster_id = i.cluster_id
+                        JOIN news_analyses a ON a.cluster_id = i.cluster_id
+                        WHERE i.settled_epoch IS NOT NULL
+                          AND i.settled_epoch <= ?
+                          AND i.published_epoch >= ?
+                          AND i.horizon_label = '60m'
+                          AND i.symbol IN ('XAUUSD', 'ABSHODEH_PAPER_TOMORROW', 'USDT_IRT')
+                          AND i.actual_outcome IN ('INCREASE', 'DECREASE', 'NO_EFFECT')
+                          {dedup_sql}
+                    )
+                    GROUP BY cluster_id, theme, category, canonical_title
+                    """,
+                    (int(as_of_epoch), min_pub),
+                ).fetchall()
+                for r in rows:
+                    th = str(r[1] or "")
+                    if th not in EVENT_THEMES or th == "OTHER_THEME":
+                        th = infer_event_theme(str(r[3] or ""), "", str(r[2] or "OTHER"))
+                    slot = observed.setdefault(th, {"n": 0.0, "no_eff": 0.0, "sum_bps": 0.0})
+                    slot["n"] += 1.0
+                    slot["no_eff"] += float(r[4] or 0)
+                    slot["sum_bps"] += float(r[5] or 0.0)
+            except sqlite3.Error:
+                pass
+    finally:
+        if close_conn and conn is not None:
+            conn.close()
+
+    overrides = _load_regime_overrides(override_path)
+    forced_hab = set(str(x).upper() for x in (overrides.get("habituated_themes") or []))
+
+    table: dict[str, dict[str, Any]] = {}
+    for th in EVENT_THEMES:
+        prior_no_eff, _, default_hab = DEFAULT_HABITUATED_THEMES.get(th, (0.45, 0.85, False))
+        obs = observed.get(th) or {"n": 0.0, "no_eff": 0.0, "sum_bps": 0.0}
+        n_settled = int(obs["n"])
+        n_no_eff = int(obs["no_eff"])
+        shrunk_no_eff = (float(prior_mass) * float(prior_no_eff) + float(n_no_eff)) / (
+            float(prior_mass) + float(n_settled)
+        )
+        avg_max_bps = round(obs["sum_bps"] / n_settled, 1) if n_settled > 0 else None
+        bps_adj = 0.0
+        if n_settled >= 4 and avg_max_bps is not None:
+            if avg_max_bps >= 55.0:
+                bps_adj = 0.12
+            elif avg_max_bps < 22.0:
+                bps_adj = -0.10
+        sens = _clip(1.25 - 1.35 * shrunk_no_eff + bps_adj, 0.15, 1.20)
+        is_hab = (
+            (shrunk_no_eff >= 0.60)
+            or (sens <= 0.45)
+            or (th in forced_hab)
+            or (default_hab and n_settled < 4)
+        )
+        table[th] = {
+            "event_theme": th,
+            "label_fa": EVENT_THEME_LABELS_FA.get(th, th),
+            "n_settled": n_settled,
+            "no_effect_rate": round(shrunk_no_eff, 3),
+            "avg_max_abs_bps": avg_max_bps,
+            "market_sensitivity": round(sens, 3),
+            "is_habituated": bool(is_hab),
+        }
+    return table
+
+
+def build_regime_memory_for_prompt(
+    store: NewsIntelStore,
+    *,
+    now_epoch: int,
+    override_path: Path | str = DEFAULT_REGIME_OVERRIDES_PATH,
+) -> dict[str, Any]:
+    """Build compact causal market-sensitivity context for Gemini prompts."""
+
+    with store._connect() as conn:
+        table = compute_theme_sensitivity_table(
+            conn, as_of_epoch=now_epoch, override_path=override_path
+        )
+    overrides = _load_regime_overrides(override_path)
+    habituated = [
+        {
+            "event_theme": row["event_theme"],
+            "no_effect_rate": row["no_effect_rate"],
+            "market_sensitivity": row["market_sensitivity"],
+            "n_settled": row["n_settled"],
+        }
+        for row in table.values()
+        if row["is_habituated"]
+    ]
+    sensitive = [
+        {
+            "event_theme": row["event_theme"],
+            "no_effect_rate": row["no_effect_rate"],
+            "market_sensitivity": row["market_sensitivity"],
+        }
+        for row in table.values()
+        if not row["is_habituated"] and row["market_sensitivity"] >= 0.70
+    ]
+    return {
+        "habituated_themes": habituated,
+        "high_sensitivity_themes": sensitive[:8],
+        "regime_note": str(
+            overrides.get("regime_note")
+            or "Ongoing regional escalation regime: market prices have habituated to routine Houthi strikes, Hormuz tanker incidents, and verbal US-Iran threats unless a threshold-breaking REGIME_SHIFT occurs."
+        ),
+    }
+
+
 def _should_merge_clusters(
     title_a: str,
     all_a: set[str],
@@ -765,7 +1034,10 @@ def _should_merge_clusters(
             return True
         if {"C_FED", "C_RATE_CUT"} <= shared and (not presser_mismatch or t_jac >= 0.35):
             return True
-        if {"C_HORMUZ", "C_TANKER"} <= shared:
+        if (
+            {"C_HORMUZ", "C_TANKER"} <= shared
+            and ("C_HORMUZ_BLOCKADE" in concepts_a) == ("C_HORMUZ_BLOCKADE" in concepts_b)
+        ):
             return True
         if {"C_HORMUZ", "C_HORMUZ_CONTROL"} <= shared:
             return True
@@ -1455,14 +1727,33 @@ class NewsIntelStore:
                 "news_detail_fa",
                 "why_important_fa",
                 "gemini_analysis_fa",
+                "event_theme",
+                "escalation_level",
             ):
                 if col_name not in analysis_cols:
                     conn.execute(
                         f"ALTER TABLE news_analyses ADD COLUMN {col_name} TEXT"
                     )
+            for col_name in ("market_surprise_score", "effective_impact"):
+                if col_name not in analysis_cols:
+                    conn.execute(
+                        f"ALTER TABLE news_analyses ADD COLUMN {col_name} REAL"
+                    )
             if "telegram_worthy" not in analysis_cols:
                 conn.execute(
                     "ALTER TABLE news_analyses ADD COLUMN telegram_worthy INTEGER DEFAULT 0"
+                )
+            cluster_cols2 = {
+                str(r[1])
+                for r in conn.execute("PRAGMA table_info(news_clusters)").fetchall()
+            }
+            if "market_confirm_status" not in cluster_cols2:
+                conn.execute(
+                    "ALTER TABLE news_clusters ADD COLUMN market_confirm_status TEXT"
+                )
+            if "market_confirm_bps" not in cluster_cols2:
+                conn.execute(
+                    "ALTER TABLE news_clusters ADD COLUMN market_confirm_bps REAL"
                 )
 
     def ingest_candidates(
@@ -1900,12 +2191,13 @@ class NewsIntelStore:
 
         saved = 0
         with self._connect() as conn:
+            theme_stats = compute_theme_sensitivity_table(conn, as_of_epoch=now_epoch)
             for item in items:
                 cluster_id = int(item.get("cluster_id", 0))
                 if cluster_id <= 0:
                     continue
                 cluster_row = conn.execute(
-                    "SELECT domain, published_epoch FROM news_clusters WHERE cluster_id = ?",
+                    "SELECT domain, published_epoch, canonical_title, canonical_body FROM news_clusters WHERE cluster_id = ?",
                     (cluster_id,),
                 ).fetchone()
                 if cluster_row is None:
@@ -2046,6 +2338,44 @@ class NewsIntelStore:
                 else:
                     tg_worthy = 1 if bool(raw_tg_worthy) else 0
 
+                raw_theme = str(item.get("event_theme") or "").strip().upper()
+                if raw_theme in EVENT_THEMES and raw_theme != "OTHER_THEME":
+                    event_theme = raw_theme
+                else:
+                    event_theme = infer_event_theme(
+                        str(cluster_row["canonical_title"] or ""),
+                        str(cluster_row["canonical_body"] or ""),
+                        category,
+                    )
+
+                raw_esc = str(item.get("escalation_level") or "").strip().upper()
+                if raw_esc in ("ROUTINE_IN_REGIME", "REGIME_SHIFT", "DE_ESCALATION_SHIFT"):
+                    escalation_level = raw_esc
+                else:
+                    escalation_level = (
+                        "REGIME_SHIFT"
+                        if (relevance == "HIGH" and imp_mag >= 0.80 and not is_duplicate_or_recap)
+                        else "ROUTINE_IN_REGIME"
+                    )
+
+                if item.get("market_surprise_score") is not None:
+                    surprise_score = round(
+                        _clip(_safe_float(item.get("market_surprise_score"), imp_mag), 0.0, 1.0),
+                        3,
+                    )
+                else:
+                    surprise_score = round(imp_mag, 3)
+
+                theme_sens = float(
+                    (theme_stats.get(event_theme) or {}).get("market_sensitivity", 0.85)
+                )
+                eff_sens = (
+                    max(theme_sens, 0.85)
+                    if escalation_level in ("REGIME_SHIFT", "DE_ESCALATION_SHIFT")
+                    else theme_sens
+                )
+                effective_impact = round(_clip(imp_mag * eff_sens, 0.0, 1.0), 3)
+
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO news_analyses (
@@ -2056,8 +2386,10 @@ class NewsIntelStore:
                         bazaar_status_note_fa, summary_fa,
                         headline_fa, news_detail_fa, why_important_fa,
                         gemini_analysis_fa, telegram_worthy,
+                        event_theme, escalation_level,
+                        market_surprise_score, effective_impact,
                         raw_response_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         cluster_id,
@@ -2082,6 +2414,10 @@ class NewsIntelStore:
                         why_important_fa,
                         gemini_analysis_fa,
                         tg_worthy,
+                        event_theme,
+                        escalation_level,
+                        surprise_score,
+                        effective_impact,
                         json.dumps(dict(item), ensure_ascii=False),
                     ),
                 )
@@ -2231,6 +2567,19 @@ def _gemini_response_schema() -> dict[str, Any]:
                         "why_important_fa": {"type": "STRING"},
                         "gemini_analysis_fa": {"type": "STRING"},
                         "telegram_worthy": {"type": "BOOLEAN"},
+                        "event_theme": {
+                            "type": "STRING",
+                            "enum": list(EVENT_THEMES),
+                        },
+                        "escalation_level": {
+                            "type": "STRING",
+                            "enum": [
+                                "ROUTINE_IN_REGIME",
+                                "REGIME_SHIFT",
+                                "DE_ESCALATION_SHIFT",
+                            ],
+                        },
+                        "market_surprise_score": {"type": "NUMBER"},
                     },
                     "required": [
                         "cluster_id",
@@ -2256,6 +2605,9 @@ def _gemini_response_schema() -> dict[str, Any]:
                         "why_important_fa",
                         "gemini_analysis_fa",
                         "telegram_worthy",
+                        "event_theme",
+                        "escalation_level",
+                        "market_surprise_score",
                     ],
                 },
             }
@@ -2269,6 +2621,7 @@ def _call_gemini_batch(
     *,
     api_key: str,
     recent_stories: Sequence[Mapping[str, Any]] | None = None,
+    regime_memory: Mapping[str, Any] | None = None,
     timeout_sec: int = DEFAULT_GEMINI_TIMEOUT_SEC,
 ) -> tuple[list[dict[str, Any]], dict[str, int], str | None]:
     """Call Gemini 4 Hydrogen once for up to `DEFAULT_BATCH_SIZE` news clusters."""
@@ -2324,6 +2677,17 @@ def _call_gemini_batch(
         "- Tehran gold market closure/holiday or supply restriction raises uncertainty and often "
         "adds local premium or widens spreads (reflect in abshodeh_direction and volatility_risk).\n"
         "- Non-market fluff -> relevance=NOISE, telegram_worthy=false, magnitude=0, prob_up=0, prob_down=0, prob_range=1.\n"
+        "- Regime Habituation & Market Surprise Rules (CRITICAL):\n"
+        "  * Inspect `market_regime_memory.habituated_themes`. Markets grow numb to repeated regional tension themes "
+        "(e.g. routine Houthi attacks, minor Hormuz tanker incidents, verbal US-Iran threats).\n"
+        "  * Classify `event_theme` cleanly and choose `escalation_level`:\n"
+        "    - `ROUTINE_IN_REGIME`: continuation of an ongoing multi-month pattern in a habituated theme without crossing a new threshold.\n"
+        "    - `REGIME_SHIFT`: breaks a new qualitative threshold (e.g. full Hormuz blockade, direct strike on sovereign capital/oil/nuclear core hub, Tehran Gold Bazaar closure, surprise FOMC/CBI shift).\n"
+        "    - `DE_ESCALATION_SHIFT`: verified ceasefire, nuclear breakthrough, or unexpected peace easing.\n"
+        "  * Estimate `market_surprise_score` (0.0-1.0) separately from intrinsic event severity (`impact_magnitude`): "
+        "for a `ROUTINE_IN_REGIME` event inside a habituated theme, keep `market_surprise_score <= 0.45` and set `telegram_worthy=false` "
+        "(and note explicitly in `gemini_analysis_fa` that in the current regime markets tend to treat routine incidents of this type as priced-in unless wider escalation occurs).\n"
+        "  * Set `telegram_worthy=true` ONLY for `REGIME_SHIFT`/`DE_ESCALATION_SHIFT`, Tehran Gold Bazaar / CBI policy decrees, FOMC/US Tier-1 macro surprises, or non-habituated high-surprise shocks.\n"
         "- Estimate prob_up, prob_down, prob_range (summing to 1.0) for the primary market "
         "(XAUUSD for GLOBAL domain; Abshodeh/Iran FX for IRAN domain).\n"
         "- Do not fabricate numbers or prices; return strict JSON matching the schema.\n"
@@ -2332,12 +2696,13 @@ def _call_gemini_batch(
         "  * `headline_fa`: crisp Persian news headline (8-16 words).\n"
         "  * `news_detail_fa`: 2-3 complete sentences with full details, key numbers, actors, and concrete context (NOT overly terse).\n"
         "  * `why_important_fa`: 1-2 clear sentences explaining WHY this catalyst matters for global Gold (XAUUSD), Herat/Tether USD, or Tehran Abshodeh.\n"
-        "  * `gemini_analysis_fa`: 2-3 insightful sentences giving Gemini's analytical read on market transmission channels, priced-in/reversal risks, and near/medium-term scenario outlook.\n"
+        "  * `gemini_analysis_fa`: 2-3 insightful sentences giving Gemini's analytical read on market transmission channels, priced-in/habituation risks, and near/medium-term scenario outlook.\n"
         "  * `summary_fa`: 1 concise sentence for compact dashboard table.\n"
         "- For LOW/DUPLICATE_REHASH/PRICE_RECAP_ONLY items: keep detail/why/analysis brief (1 short phrase or empty); for NOISE set them to ''."
     )
     user_payload = json.dumps(
         {
+            "market_regime_memory": dict(regime_memory or {}),
             "recent_stories": list(recent_stories or []),
             "news_items": compact_items,
         },
@@ -2432,13 +2797,14 @@ def analyze_pending_clusters_with_gemini(
         return summary
 
     accepts_recent = False
+    accepts_regime = False
     try:
-        accepts_recent = (
-            call_fn is _call_gemini_batch
-            or "recent_stories" in inspect.signature(call_fn).parameters
-        )
+        sig_params = inspect.signature(call_fn).parameters
+        accepts_recent = call_fn is _call_gemini_batch or "recent_stories" in sig_params
+        accepts_regime = call_fn is _call_gemini_batch or "regime_memory" in sig_params
     except (TypeError, ValueError):
         accepts_recent = False
+        accepts_regime = False
 
     for _ in range(max_calls_per_cycle):
         budget = store.get_budget_status(now_epoch=now_epoch)
@@ -2473,13 +2839,16 @@ def analyze_pending_clusters_with_gemini(
                 break
 
         t0 = time.monotonic()
+        call_kwargs: dict[str, Any] = {"api_key": api_key}
         if accepts_recent:
-            recent_stories = store.fetch_recent_canonical_stories(now_epoch=now_epoch)
-            items, tokens, err = call_fn(
-                pending, api_key=api_key, recent_stories=recent_stories
+            call_kwargs["recent_stories"] = store.fetch_recent_canonical_stories(
+                now_epoch=now_epoch
             )
-        else:
-            items, tokens, err = call_fn(pending, api_key=api_key)
+        if accepts_regime:
+            call_kwargs["regime_memory"] = build_regime_memory_for_prompt(
+                store, now_epoch=now_epoch
+            )
+        items, tokens, err = call_fn(pending, **call_kwargs)
         latency_ms = int((time.monotonic() - t0) * 1000)
         summary["calls"] += 1
 
@@ -2767,13 +3136,24 @@ def build_news_pod_snapshot(
             str(r[1])
             for r in conn.execute("PRAGMA table_info(news_clusters)").fetchall()
         }
+        analysis_cols = {
+            str(r[1])
+            for r in conn.execute("PRAGMA table_info(news_analyses)").fetchall()
+        }
         has_dedup_cols = "canonical_cluster_id" in cluster_cols and "novelty" in cluster_cols
+        has_theme_cols = "event_theme" in analysis_cols and "escalation_level" in analysis_cols
+        theme_select = (
+            ", a.event_theme, a.escalation_level, a.market_surprise_score, a.effective_impact"
+            if has_theme_cols
+            else ""
+        )
         dedup_filter = (
             " AND c.canonical_cluster_id IS NULL "
             "AND COALESCE(c.novelty, 'NEW_CATALYST') NOT IN ('DUPLICATE_REHASH', 'PRICE_RECAP_ONLY')"
             if has_dedup_cols
             else ""
         )
+        theme_stats = compute_theme_sensitivity_table(conn, as_of_epoch=as_of_ts)
         rows = conn.execute(
             f"""
             SELECT c.cluster_id, c.domain, c.canonical_title, c.published_epoch,
@@ -2782,6 +3162,7 @@ def build_news_pod_snapshot(
                    a.xau_direction, a.iran_fx_direction, a.abshodeh_direction,
                    a.impact_magnitude, a.volatility_risk, a.confidence,
                    a.bazaar_status_note_fa, a.summary_fa
+                   {theme_select}
             FROM news_clusters c
             JOIN news_analyses a ON a.cluster_id = c.cluster_id
             WHERE c.published_epoch <= ?
@@ -2824,8 +3205,30 @@ def build_news_pod_snapshot(
             half_life = 18 * 3600.0 if h_type == "MULTIDAY" else 4 * 3600.0
             decay = math.exp(-math.log(2.0) * age_sec / half_life)
 
-            imp = _clip(float(r["impact_magnitude"]), 0.0, 1.0)
-            vol_risk = _clip(float(r["volatility_risk"]), 0.0, 1.0)
+            r_keys = set(r.keys())
+            raw_theme = str(r["event_theme"] or "") if "event_theme" in r_keys else ""
+            if raw_theme in EVENT_THEMES and raw_theme != "OTHER_THEME":
+                ev_theme = raw_theme
+            else:
+                ev_theme = infer_event_theme(
+                    str(r["canonical_title"] or ""), "", str(r["category"] or "OTHER")
+                )
+            esc_lvl = (
+                str(r["escalation_level"] or "ROUTINE_IN_REGIME").upper()
+                if "escalation_level" in r_keys
+                else "ROUTINE_IN_REGIME"
+            )
+            sens = float((theme_stats.get(ev_theme) or {}).get("market_sensitivity", 0.85))
+            eff_sens = (
+                max(sens, 0.85)
+                if esc_lvl in ("REGIME_SHIFT", "DE_ESCALATION_SHIFT")
+                else sens
+            )
+
+            imp_raw = _clip(float(r["impact_magnitude"]), 0.0, 1.0)
+            vol_raw = _clip(float(r["volatility_risk"]), 0.0, 1.0)
+            imp = _clip(imp_raw * eff_sens, 0.0, 1.0)
+            vol_risk = _clip(vol_raw * (0.35 + 0.65 * eff_sens), 0.0, 1.0)
             conf = _clip(float(r["confidence"]), 0.1, 1.0)
             rel = _clip(float(r["max_reliability"]), 0.3, 1.0)
             multi_boost = 1.0 + 0.12 * min(4, max(0, int(r["mention_count"]) - 1))
@@ -3057,11 +3460,16 @@ def build_news_dashboard_summary(
             except json.JSONDecodeError:
                 source_health = []
 
+        has_confirm_cols = "market_confirm_status" in cluster_cols and "market_confirm_bps" in cluster_cols
+        theme_stats = compute_theme_sensitivity_table(conn, as_of_epoch=now_ts)
         select_extra = (
             ", c.story_key, c.novelty, c.canonical_cluster_id"
             ", (SELECT COUNT(*) FROM news_clusters ch WHERE ch.canonical_cluster_id = c.cluster_id) AS child_dups"
             if has_dedup_cols
             else ""
+        )
+        select_confirm = (
+            ", c.market_confirm_status, c.market_confirm_bps" if has_confirm_cols else ""
         )
         select_tg = (
             ", c.telegram_sent_epoch, c.telegram_message_id" if has_tg_cols else ""
@@ -3076,6 +3484,7 @@ def build_news_dashboard_summary(
             SELECT c.cluster_id, c.domain, c.canonical_title, c.published_epoch,
                    c.mention_count, c.source_ids_json, c.is_bazaar_policy
                    {select_extra}
+                   {select_confirm}
                    {select_tg},
                    a.*
             FROM news_clusters c
@@ -3135,6 +3544,42 @@ def build_news_dashboard_summary(
                     "why_important_fa": str(r["why_important_fa"] or "") if "why_important_fa" in row_keys else "",
                     "gemini_analysis_fa": str(r["gemini_analysis_fa"] or "") if "gemini_analysis_fa" in row_keys else "",
                     "telegram_worthy": bool(r["telegram_worthy"]) if "telegram_worthy" in row_keys else (str(r["relevance"]) == "HIGH"),
+                    "event_theme": (
+                        str(r["event_theme"] or "")
+                        if ("event_theme" in row_keys and str(r["event_theme"] or "") in EVENT_THEMES and str(r["event_theme"] or "") != "OTHER_THEME")
+                        else infer_event_theme(str(r["canonical_title"]), "", str(r["category"]))
+                    ),
+                    "event_theme_fa": EVENT_THEME_LABELS_FA.get(
+                        str(r["event_theme"] or "")
+                        if ("event_theme" in row_keys and str(r["event_theme"] or "") in EVENT_THEMES and str(r["event_theme"] or "") != "OTHER_THEME")
+                        else infer_event_theme(str(r["canonical_title"]), "", str(r["category"])),
+                        "سایر موضوعات خبری",
+                    ),
+                    "escalation_level": (
+                        str(r["escalation_level"] or "ROUTINE_IN_REGIME")
+                        if "escalation_level" in row_keys
+                        else "ROUTINE_IN_REGIME"
+                    ),
+                    "market_surprise_score": (
+                        r["market_surprise_score"]
+                        if "market_surprise_score" in row_keys
+                        else None
+                    ),
+                    "effective_impact": (
+                        r["effective_impact"]
+                        if "effective_impact" in row_keys
+                        else None
+                    ),
+                    "market_confirm_status": (
+                        str(r["market_confirm_status"] or "")
+                        if "market_confirm_status" in row_keys
+                        else ""
+                    ),
+                    "market_confirm_bps": (
+                        r["market_confirm_bps"]
+                        if "market_confirm_bps" in row_keys
+                        else None
+                    ),
                     "bazaar_status_note_fa": str(r["bazaar_status_note_fa"]),
                     "published_utc": _utc_iso(int(r["published_epoch"])),
                     "published_epoch": int(r["published_epoch"]),
@@ -3264,6 +3709,10 @@ def build_news_dashboard_summary(
         "source_health": source_health,
         "recent_feed": recent_feed,
         "scorecard": scorecard,
+        "theme_sensitivity": sorted(
+            theme_stats.values(),
+            key=lambda row: (-int(row["n_settled"]), float(row["market_sensitivity"])),
+        ),
     }
 
 
@@ -3541,3 +3990,83 @@ def retro_consolidate_recent_clusters(
                     }
                 )
     return stats
+
+
+def backfill_event_themes(
+    db_path: Path | str = DEFAULT_NEWS_DB,
+    *,
+    now_epoch: int | None = None,
+) -> int:
+    """Idempotently populate `event_theme`, `escalation_level`, & `effective_impact`."""
+
+    now_ts = int(now_epoch if now_epoch is not None else time.time())
+    store = NewsIntelStore(db_path)
+    updated = 0
+    with store._connect() as conn:
+        theme_stats = compute_theme_sensitivity_table(conn, as_of_epoch=now_ts)
+        rows = conn.execute(
+            """
+            SELECT a.analysis_id, a.cluster_id, a.category, a.relevance,
+                   a.impact_magnitude, a.event_theme, a.escalation_level,
+                   a.market_surprise_score, a.effective_impact,
+                   c.canonical_title, c.canonical_body, c.canonical_cluster_id, c.novelty
+            FROM news_analyses a
+            JOIN news_clusters c ON c.cluster_id = a.cluster_id
+            WHERE a.event_theme IS NULL
+               OR a.event_theme = ''
+               OR a.event_theme = 'OTHER_THEME'
+               OR a.effective_impact IS NULL
+            """
+        ).fetchall()
+        for r in rows:
+            cur_th = str(r["event_theme"] or "").strip().upper()
+            if cur_th in EVENT_THEMES and cur_th != "OTHER_THEME":
+                theme = cur_th
+            else:
+                theme = infer_event_theme(
+                    str(r["canonical_title"] or ""),
+                    str(r["canonical_body"] or ""),
+                    str(r["category"] or "OTHER"),
+                )
+            imp_mag = _clip(_safe_float(r["impact_magnitude"], 0.0), 0.0, 1.0)
+            esc_lvl = str(r["escalation_level"] or "").strip().upper()
+            if esc_lvl not in ("ROUTINE_IN_REGIME", "REGIME_SHIFT", "DE_ESCALATION_SHIFT"):
+                is_dup = r["canonical_cluster_id"] is not None or str(r["novelty"] or "") in (
+                    "DUPLICATE_REHASH",
+                    "PRICE_RECAP_ONLY",
+                )
+                esc_lvl = (
+                    "REGIME_SHIFT"
+                    if (
+                        str(r["relevance"] or "") == "HIGH"
+                        and imp_mag >= 0.80
+                        and not is_dup
+                        and not (theme in DEFAULT_HABITUATED_THEMES and DEFAULT_HABITUATED_THEMES[theme][2])
+                    )
+                    else "ROUTINE_IN_REGIME"
+                )
+            sens = float((theme_stats.get(theme) or {}).get("market_sensitivity", 0.85))
+            eff_sens = (
+                max(sens, 0.85)
+                if esc_lvl in ("REGIME_SHIFT", "DE_ESCALATION_SHIFT")
+                else sens
+            )
+            eff_imp = round(_clip(imp_mag * eff_sens, 0.0, 1.0), 3)
+            surprise = (
+                round(_clip(float(r["market_surprise_score"]), 0.0, 1.0), 3)
+                if r["market_surprise_score"] is not None
+                else round(imp_mag * eff_sens, 3)
+            )
+            conn.execute(
+                """
+                UPDATE news_analyses
+                SET event_theme = ?,
+                    escalation_level = ?,
+                    market_surprise_score = ?,
+                    effective_impact = ?
+                WHERE analysis_id = ?
+                """,
+                (theme, esc_lvl, surprise, eff_imp, int(r["analysis_id"])),
+            )
+            updated += 1
+    return updated

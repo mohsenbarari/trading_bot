@@ -1084,6 +1084,8 @@ class NewsIntelUnitTests(unittest.TestCase):
                         "confidence": 0.85,
                         "bazaar_status_note_fa": "عادی",
                         "summary_fa": "تحریم جدید انرژی اروپا.",
+                        "event_theme": "SANCTIONS_OIL_EXPORT",
+                        "escalation_level": "REGIME_SHIFT",
                     },
                     {
                         "cluster_id": p_rows[1]["cluster_id"],
@@ -1101,6 +1103,8 @@ class NewsIntelUnitTests(unittest.TestCase):
                         "confidence": 0.82,
                         "bazaar_status_note_fa": "عادی",
                         "summary_fa": "تکمیل خبر تحریم دریایی.",
+                        "event_theme": "SANCTIONS_OIL_EXPORT",
+                        "escalation_level": "REGIME_SHIFT",
                     },
                 ],
                 now_epoch=t0 + 1440,
@@ -1312,6 +1316,9 @@ class NewsIntelUnitTests(unittest.TestCase):
                         "why_important_fa": "هرگونه اختلال در امنیت عبور انرژی از تنگه هرمز ریسک تورمی جهانی، تقاضای پناهگاه امن اونس طلا و پریمیوم ریسک ارز و آبشده تهران را به‌سرعت بالا می‌برد.",
                         "gemini_analysis_fa": "با توجه به تداوم تنش‌های منطقه‌ای، در صورت تایید توقف عبور نفتکش‌ها احتمال جهش سریع اونس جهانی و افزایش تقاضای احتیاطی دلار هرات وجود دارد؛ اما اگر عبورومرور عادی بماند نوسان اولیه می‌تواند تخلیه شود.",
                         "telegram_worthy": True,
+                        "event_theme": "HORMUZ_MARITIME_INCIDENTS",
+                        "escalation_level": "REGIME_SHIFT",
+                        "market_surprise_score": 0.88,
                     },
                     {
                         "cluster_id": c_preview["cluster_id"],
@@ -1393,6 +1400,310 @@ class NewsIntelUnitTests(unittest.TestCase):
                 hormuz_feed["why_important_fa"],
                 "هرگونه اختلال در امنیت عبور انرژی از تنگه هرمز ریسک تورمی جهانی، تقاضای پناهگاه امن اونس طلا و پریمیوم ریسک ارز و آبشده تهران را به‌سرعت بالا می‌برد.",
             )
+
+    def test_habituated_theme_sensitivity_and_market_confirmation_gate(self) -> None:
+        from core.market_intelligence.news_intel import (
+            compute_theme_sensitivity_table,
+        )
+        from core.market_intelligence.news_telegram_publisher import (
+            publish_pending_telegram_alerts,
+        )
+        from core.market_intelligence.pod_dashboard_html import (
+            render_pod_scenarios_page,
+        )
+        from core.market_intelligence.xau_cloud_strategist import (
+            init_xau_strategist_schema,
+            should_run_xau_strategist,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            news_db = tmp_dir / "news_intel.sqlite3"
+            ohlcv_db = tmp_dir / "ohlcv.sqlite3"
+            env_file = tmp_dir / "tg.env"
+            env_file.write_text(
+                "GEMINI_API_KEY=k\nNEWS_TG_BOT_TOKEN=1:a\nNEWS_TG_CHANNEL_ID=-1001\n",
+                encoding="utf-8",
+            )
+            store = NewsIntelStore(news_db)
+            init_xau_strategist_schema(news_db)
+            t0 = 1_796_842_800  # 19:00 UTC
+
+            # Seed an XAU Neon run at t0 - 3000 so XAU_EVENT_COOLDOWN_SEC (2700s) is satisfied
+            with sqlite3.connect(news_db) as conn:
+                conn.execute(
+                    """
+                    INSERT INTO xau_strategist_analyses (
+                        ts_epoch, trigger_reason, model_id, thinking_level, anchor_mode,
+                        bias_60m, bias_240m, bias_24h, expected_move_bps_60m,
+                        expected_move_bps_240m, expected_move_bps_24h, prob_up, prob_down,
+                        prob_range, confidence, volatility_risk, shock_band_multiplier,
+                        priced_in_verdict, headline_fa, reasoning_fa, context_json, raw_response_json,
+                        telegram_sent_epoch, telegram_message_id
+                    ) VALUES (?, 'INITIAL', 'm', 'medium', 'SPOT', 'NEUTRAL', 'NEUTRAL', 'NEUTRAL',
+                              0, 0, 0, 0.34, 0.33, 0.33, 0.6, 0.4, 1.0, 'RANGE_WAIT',
+                              'تیتر', 'دلیل', '{}', '{}', ?, '1')
+                    """,
+                    (t0 - 3000, t0 - 3000),
+                )
+
+            # OHLCV: flat around t0..t0+1800, then +38 bps XAUUSD spike around t1=t0+2000 -> t1+1080
+            t1 = t0 + 2000
+            bars = [
+                ("XAUUSD", t0 - 300, 3800.0),
+                ("XAUUSD", t0 + 1200, 3800.8),  # +2.1 bps (flat -> NO_REACTION)
+                ("ABSHODEH_PAPER_TOMORROW", t0 - 300, 115_000_000.0),
+                ("ABSHODEH_PAPER_TOMORROW", t0 + 1200, 115_050_000.0),  # +4.3 bps (flat)
+                ("XAUUSD", t1 - 300, 3800.0),
+                ("XAUUSD", t1 + 780, 3814.5),  # +38.2 bps at +18m closed bar (3800->3814.5)
+            ]
+            _create_mock_ohlcv_db(ohlcv_db, bars)
+
+            # 1. Habituated routine Hormuz cluster at t0: waits at +5m, suppresses at +26m, never wakes XAU Neon
+            c1 = RawNewsCandidate(
+                source_id="rss_aljazeera",
+                external_id="aj-h1",
+                domain="GLOBAL",
+                source_type="rss",
+                tier=1,
+                reliability=0.88,
+                language="en",
+                url="https://aj.com/h1",
+                title="Minor oil tanker incident reported in Strait of Hormuz",
+                body="Shipping authorities inspect vessel east of Strait of Hormuz.",
+                published_epoch=t0,
+            )
+            store.ingest_candidates([c1], now_epoch=t0 + 60)
+            p1 = store.fetch_pending_clusters(now_epoch=t0 + 90)
+            store.save_analyses(
+                [
+                    {
+                        "cluster_id": p1[0]["cluster_id"],
+                        "relevance": "HIGH",
+                        "story_key": "hormuz_minor_incident_1",
+                        "novelty": "NEW_CATALYST",
+                        "duplicate_of_cluster_id": 0,
+                        "category": "GEOPOLITICS",
+                        "horizon": "INTRADAY",
+                        "xau_direction": "BULLISH",
+                        "iran_fx_direction": "BULLISH",
+                        "abshodeh_direction": "BULLISH",
+                        "impact_magnitude": 0.78,
+                        "volatility_risk": 0.72,
+                        "confidence": 0.82,
+                        "bazaar_status_note_fa": "عادی",
+                        "summary_fa": "حادثه دریایی جدید در تنگه هرمز گزارش شد.",
+                        "telegram_worthy": False,
+                        "event_theme": "HORMUZ_MARITIME_INCIDENTS",
+                        "escalation_level": "ROUTINE_IN_REGIME",
+                        "market_surprise_score": 0.35,
+                    }
+                ],
+                now_epoch=t0 + 120,
+            )
+
+            # Must NOT trigger XAU Neon while habituated routine
+            due_hab, _, _ = should_run_xau_strategist(news_db, now_epoch=t0 + 200)
+            self.assertFalse(due_hab)
+
+            sent_msgs: list[str] = []
+            # At +5m: enters PENDING_CONFIRM
+            r_wait = publish_pending_telegram_alerts(
+                news_db,
+                env_path=env_file,
+                ohlcv_db_path=ohlcv_db,
+                now_epoch=t0 + 300,
+                send_fn=lambda t, c, x: (sent_msgs.append(x) or True, "10"),
+            )
+            self.assertEqual(r_wait["sent_news"], 0)
+            self.assertEqual(r_wait["waiting_confirm_news"], 1)
+
+            # At +26m with flat market: suppressed as SUPPRESSED_NO_REACTION
+            r_noreact = publish_pending_telegram_alerts(
+                news_db,
+                env_path=env_file,
+                ohlcv_db_path=ohlcv_db,
+                now_epoch=t0 + 1560,
+                send_fn=lambda t, c, x: (sent_msgs.append(x) or True, "11"),
+            )
+            self.assertEqual(r_noreact["sent_news"], 0)
+            self.assertEqual(r_noreact["suppressed_news"], 1)
+            with sqlite3.connect(news_db) as conn:
+                st_c1 = conn.execute(
+                    "SELECT market_confirm_status, telegram_message_id FROM news_clusters WHERE cluster_id = ?",
+                    (p1[0]["cluster_id"],),
+                ).fetchone()
+            self.assertEqual(st_c1[0], "SUPPRESSED_NO_REACTION")
+            self.assertEqual(st_c1[1], "SUPPRESSED_NO_REACTION")
+
+            # 2. Separate habituated Houthi cluster at t1=t0+2000 where XAUUSD actually jumps +38.2 bps at +18m!
+            c2 = RawNewsCandidate(
+                source_id="rss_bbc_me",
+                external_id="bbc-h2",
+                domain="GLOBAL",
+                source_type="rss",
+                tier=1,
+                reliability=0.90,
+                language="en",
+                url="https://bbc.co.uk/h2",
+                title="Houthi missile drone barrage targets Riyadh district overnight",
+                body="Houthi forces launched missiles and strike drones toward Saudi capital.",
+                published_epoch=t1,
+            )
+            store.ingest_candidates([c2], now_epoch=t1 + 60)
+            p2 = store.fetch_pending_clusters(now_epoch=t1 + 90)
+            store.save_analyses(
+                [
+                    {
+                        "cluster_id": p2[0]["cluster_id"],
+                        "relevance": "HIGH",
+                        "story_key": "houthi_riyadh_barrage_2",
+                        "novelty": "NEW_CATALYST",
+                        "duplicate_of_cluster_id": 0,
+                        "category": "GEOPOLITICS",
+                        "horizon": "INTRADAY",
+                        "xau_direction": "BULLISH",
+                        "iran_fx_direction": "BULLISH",
+                        "abshodeh_direction": "BULLISH",
+                        "impact_magnitude": 0.78,
+                        "volatility_risk": 0.75,
+                        "confidence": 0.85,
+                        "bazaar_status_note_fa": "عادی",
+                        "summary_fa": "حمله پهپادی حوثی‌ها به ریاض.",
+                        "headline_fa": "حمله پهپادی جدید حوثی‌ها به ریاض",
+                        "news_detail_fa": "گزارش‌ها حاکی از اصابت پرتابه‌های جدید حوثی‌ها در پایتخت عربستان است.",
+                        "why_important_fa": "در صورت گسترش درگیری می‌تواند تقاضای پناهگاه امن را تحریک کند.",
+                        "gemini_analysis_fa": "بازار معمولاً به حملات تکراری عادت کرده مگر واکنش قیمتی تایید شود.",
+                        "telegram_worthy": False,
+                        "event_theme": "HOUTHI_REGIONAL_STRIKES",
+                        "escalation_level": "ROUTINE_IN_REGIME",
+                        "market_surprise_score": 0.35,
+                    }
+                ],
+                now_epoch=t1 + 120,
+            )
+            r_conf = publish_pending_telegram_alerts(
+                news_db,
+                env_path=env_file,
+                ohlcv_db_path=ohlcv_db,
+                now_epoch=t1 + 1080,  # +18m -> closed bar at t1+780 has +38.2 bps XAUUSD jump
+                send_fn=lambda t, c, x: (sent_msgs.append(x) or True, "12"),
+            )
+            self.assertEqual(r_conf["sent_news"], 1)
+            self.assertEqual(r_conf["confirmed_by_market_news"], 1)
+            self.assertIn("تأییدشده توسط واکنش واقعی بازار", sent_msgs[-1])
+
+            # Market confirmation now unlocks XAU Neon trigger!
+            due_after_conf, reason_conf, _ = should_run_xau_strategist(
+                news_db, now_epoch=t1 + 1100
+            )
+            self.assertTrue(due_after_conf)
+            self.assertEqual(reason_conf, "EVENT_DRIVEN_HIGH_NEWS")
+
+            # 3. REGIME_SHIFT inside habituated theme sends IMMEDIATELY
+            c3 = RawNewsCandidate(
+                source_id="rss_bbc_me",
+                external_id="bbc-shift",
+                domain="GLOBAL",
+                source_type="rss",
+                tier=1,
+                reliability=0.92,
+                language="en",
+                url="https://bbc.co.uk/shift",
+                title="Strait of Hormuz completely closed to all commercial tankers",
+                body="Naval forces shut Strait of Hormuz transit indefinitely.",
+                published_epoch=t1 + 1200,
+            )
+            store.ingest_candidates([c3], now_epoch=t1 + 1220)
+            p3 = store.fetch_pending_clusters(now_epoch=t1 + 1230)
+            store.save_analyses(
+                [
+                    {
+                        "cluster_id": p3[0]["cluster_id"],
+                        "relevance": "HIGH",
+                        "story_key": "hormuz_full_closure_shift",
+                        "novelty": "NEW_CATALYST",
+                        "duplicate_of_cluster_id": 0,
+                        "category": "GEOPOLITICS",
+                        "horizon": "MULTIDAY",
+                        "xau_direction": "BULLISH",
+                        "iran_fx_direction": "BULLISH",
+                        "abshodeh_direction": "BULLISH",
+                        "impact_magnitude": 0.95,
+                        "volatility_risk": 0.95,
+                        "confidence": 0.92,
+                        "bazaar_status_note_fa": "عادی",
+                        "summary_fa": "بسته شدن کامل تنگه هرمز یک شوک بزرگ ژئوپلیتیکی است.",
+                        "telegram_worthy": True,
+                        "event_theme": "HORMUZ_MARITIME_INCIDENTS",
+                        "escalation_level": "REGIME_SHIFT",
+                        "market_surprise_score": 0.95,
+                    }
+                ],
+                now_epoch=t1 + 1240,
+            )
+            r_shift = publish_pending_telegram_alerts(
+                news_db,
+                env_path=env_file,
+                ohlcv_db_path=ohlcv_db,
+                now_epoch=t1 + 1250,
+                send_fn=lambda t, c, x: (sent_msgs.append(x) or True, "13"),
+            )
+            self.assertEqual(r_shift["sent_news"], 1)
+
+            # 4. Empirical Bayesian sensitivity: 10 settled NO_EFFECT rows turn a theme habituated
+            with sqlite3.connect(news_db) as conn:
+                for k in range(10):
+                    cur = conn.execute(
+                        """
+                        INSERT INTO news_clusters (
+                            domain, canonical_title, canonical_body, tokens_json,
+                            first_seen_epoch, last_seen_epoch, published_epoch,
+                            mention_count, source_ids_json, max_reliability,
+                            max_relevance, is_bazaar_policy, needs_analysis, analyzed_epoch
+                        ) VALUES ('IRAN', ?, '', '[]', ?, ?, ?, 1, '["rss_donya"]', 0.85, 0.5, 0, 0, ?)
+                        """,
+                        (f"Synthetic oil sanctions chatter {k}", t0 - 50000 - k * 100, t0 - 50000, t0 - 50000 - k * 100, t0 - 49900),
+                    )
+                    cid_s = int(cur.lastrowid)
+                    conn.execute(
+                        """
+                        INSERT INTO news_analyses (
+                            cluster_id, analyzed_epoch, model_id, relevance, category,
+                            horizon, xau_direction, iran_fx_direction, abshodeh_direction,
+                            impact_magnitude, volatility_risk, confidence,
+                            bazaar_status_note_fa, summary_fa, raw_response_json,
+                            event_theme, escalation_level
+                        ) VALUES (?, ?, 'm', 'MEDIUM', 'GEOPOLITICS', 'INTRADAY', 'NEUTRAL', 'NEUTRAL', 'NEUTRAL',
+                                  0.5, 0.4, 0.7, 'عادی', 'تست', '{}', 'SANCTIONS_OIL_EXPORT', 'ROUTINE_IN_REGIME')
+                        """,
+                        (cid_s, t0 - 49900),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO news_market_impacts (
+                            cluster_id, domain, symbol, horizon_sec, horizon_label,
+                            published_epoch, target_epoch, return_bps, actual_outcome, settled_epoch
+                        ) VALUES (?, 'IRAN', 'ABSHODEH_PAPER_TOMORROW', 3600, '60m', ?, ?, 3.0, 'NO_EFFECT', ?)
+                        """,
+                        (cid_s, t0 - 50000 - k * 100, t0 - 46400, t0 - 46000),
+                    )
+            ts_table = compute_theme_sensitivity_table(news_db, as_of_epoch=t0)
+            self.assertTrue(ts_table["SANCTIONS_OIL_EXPORT"]["is_habituated"])
+            self.assertLessEqual(ts_table["SANCTIONS_OIL_EXPORT"]["market_sensitivity"], 0.45)
+
+            dash_sum = build_news_dashboard_summary(news_db, as_of_epoch=t1 + 1260)
+            self.assertTrue(len(dash_sum["theme_sensitivity"]) >= 5)
+            html_doc = render_pod_scenarios_page(
+                "/pod-scenarios/data.json",
+                {
+                    "available": True,
+                    "schema_version": "pod_bus_v2",
+                    "horizons": {"60m": {"horizon": "60m", "scenarios": []}},
+                    "news_intel": dash_sum,
+                },
+            )
+            self.assertIn("pod-news-theme-strip", html_doc)
 
 
 if __name__ == "__main__":
