@@ -63,12 +63,15 @@ from core.market_intelligence.pod_orchestrator.contracts import (
     PodHealth,
     PodSignal,
     classify_freshness_status,
+    crosses_tehran_overnight,
     direction_from_bps,
     pod_label_fa,
     pod_role_fa,
     utc_now_iso,
 )
 from core.market_intelligence.pod_orchestrator.specialists_v2 import (
+    RESIDUAL_CONVENTION_ACTUAL_MINUS_PRED,
+    _apply_residual_band,
     build_pod_dataset_from_snapshot,
     run_cross_asset_leadlag_pod,
     run_market_regime_pod,
@@ -83,6 +86,13 @@ from core.market_intelligence.ta_lab_data import AssetBars, load_asset_bars
 
 BPS = 10_000.0
 STALE_AFTER_SECONDS = 1_800
+#: ``XAUUSD|1h`` publishes a ``H4`` forecast, i.e. it already spans 240 minutes.
+#: Shorter horizons therefore scale it *down* instead of multiplying it up.
+STRUCTURE_1H_FALLBACK_SCALE: dict[str, float] = {
+    "30m": 0.125,
+    "60m": 0.25,
+    "240m": 1.0,
+}
 HERAT_TAIL_DAYS = 45
 MTF_TIMEFRAMES: tuple[str, ...] = ("15m", "1h", "4h")
 HERAT_PATTERNS = PATTERN_CATALOG
@@ -283,9 +293,7 @@ def _tehran_parts(epoch: int) -> tuple[datetime, float, str]:
 
 
 def _crosses_overnight(tick_epoch: int, target_epoch: int) -> bool:
-    start = datetime.fromtimestamp(int(tick_epoch), tz=TEHRAN_TZ).date()
-    end = datetime.fromtimestamp(int(target_epoch), tz=TEHRAN_TZ).date()
-    return bool(start != end)
+    return bool(crosses_tehran_overnight(tick_epoch, target_epoch))
 
 
 def _truncate_bars(
@@ -1000,7 +1008,7 @@ def train_herat_v2_live_bundle(
         a_in = float(_fit_shrinkage(raw, y, ok_val[~overnight[ok_val]]))
         a_ov = float(_fit_shrinkage(raw, y, ok_val[overnight[ok_val]]))
         scaled = np.where(overnight, a_ov, a_in) * raw
-        residual = scaled[ok_val] - y[ok_val]
+        residual = y[ok_val] - scaled[ok_val]
         p10 = float(np.percentile(residual, 10)) if residual.size else 0.0
         p90 = float(np.percentile(residual, 90)) if residual.size else 0.0
         models[horizon] = model
@@ -1036,6 +1044,7 @@ def train_herat_v2_live_bundle(
         "models": models,
         "shrinkage": shrinkage,
         "residuals": residuals,
+        "residual_convention": RESIDUAL_CONVENTION_ACTUAL_MINUS_PRED,
         "pattern_scales": scales,
         "validation": validation,
         "fit_flag_rows": np.asarray(fit_rows, dtype=np.int64),
@@ -1404,6 +1413,7 @@ def run_herat_pod(
             pure_ta_toman = evidence["herat_price_toman"] * math.expm1(pure_ta_bps / BPS)
             pred_bps = pure_ta_bps
             band = (bundle.get("residuals") or {}).get(horizon) or {}
+            residual_convention = bundle.get("residual_convention")
             res_p10 = _safe_float(band.get("p10_bps"))
             res_p90 = _safe_float(band.get("p90_bps"))
             conf = _clip(
@@ -1411,6 +1421,14 @@ def run_herat_pod(
                 0.0,
                 1.0,
             )
+            # Pure-TA reference kept aside *before* any news adjustment so the
+            # no-news comparator can be rebuilt from an identical snapshot.
+            pure_ta_confidence = conf
+            pure_ta_direction = direction_from_bps(pure_ta_bps)
+            pure_ta_p10_bps, pure_ta_p90_bps = _apply_residual_band(
+                pure_ta_bps, band, residual_convention=residual_convention
+            )
+            band_scale = 1.0
 
             ns = news_by_h.get(horizon)
             news_align = "NONE"
@@ -1429,8 +1447,7 @@ def run_herat_pod(
                         conf = _clip(conf + 0.10, 0.0, 1.0)
                     elif news_align == "CONFLICTED":
                         conf = _clip(conf * 0.75, 0.1, 1.0)
-                        res_p10 *= 1.25
-                        res_p90 *= 1.25
+                        band_scale = 1.25
                     if abs(high_fx_bias) >= 0.45:
                         max_nudge = 4.0 if horizon == "30m" else 8.0
                         news_nudge_bps = round(
@@ -1438,8 +1455,14 @@ def run_herat_pod(
                         )
                         pred_bps = pure_ta_bps + news_nudge_bps
 
-            p10 = pred_bps + res_p10
-            p90 = pred_bps + res_p90
+            p10, p90 = _apply_residual_band(
+                pred_bps,
+                {
+                    "p10_bps": res_p10 * band_scale,
+                    "p90_bps": res_p90 * band_scale,
+                },
+                residual_convention=residual_convention,
+            )
             signals.append(
                 _signal(
                     tick,
@@ -1471,6 +1494,10 @@ def run_herat_pod(
                         "p90_residual_bps": round(_safe_float(band.get("p90_bps")), 3),
                         "pure_ta_pred_bps": round(pure_ta_bps, 3),
                         "pure_ta_pred_toman": round(pure_ta_toman, 2),
+                        "pure_ta_confidence": round(pure_ta_confidence, 4),
+                        "pure_ta_p10_bps": round(pure_ta_p10_bps, 3),
+                        "pure_ta_p90_bps": round(pure_ta_p90_bps, 3),
+                        "pure_ta_direction": pure_ta_direction,
                         "news_nudge_bps": news_nudge_bps,
                         "news_alignment": news_align,
                         "iran_high_fx_bias": round(high_fx_bias, 3),
@@ -1717,10 +1744,10 @@ def run_structure_global_pod(
         else:
             xau_fc = 0.5 * _safe_float(forecast_h4.get("ret_p50_bps"))
         if abs(xau_fc) < 1e-9 and forecast_1h:
-            xau_fc = (
-                _safe_float(forecast_1h.get("ret_p50_bps"))
-                * (1.0 if horizon != "240m" else 4.0)
-                * (0.5 if horizon == "30m" else 1.0)
+            # ``1h|H4`` is already a 4-hour (240m) forecast, so shorter horizons
+            # take a *fraction* of it -- never a multiple.
+            xau_fc = _safe_float(forecast_1h.get("ret_p50_bps")) * (
+                STRUCTURE_1H_FALLBACK_SCALE.get(horizon, 0.25)
             )
         parity_drift = _momentum_bps(bars.get("XAUUSD"), minutes)
         usdt_drift = _momentum_bps(bars.get("USDT_IRT"), minutes)
@@ -1730,6 +1757,10 @@ def run_structure_global_pod(
         )
         sigma = max(0.6 * abs(xau_fc) + 0.45 * abs(zone_pressure), 8.0)
         conf = _clip(0.35 + abs(pure_ta_bps) / 65.0, 0.15, 0.85)
+        pure_ta_conf = conf
+        pure_ta_p10_bps = pure_ta_bps - 1.2816 * sigma
+        pure_ta_p90_bps = pure_ta_bps + 1.2816 * sigma
+        pure_ta_direction = direction_from_bps(pure_ta_bps)
 
         csig = cloud_by_h.get(horizon)
         gsig = gnews_by_h.get(horizon)
@@ -1831,6 +1862,10 @@ def run_structure_global_pod(
                     "target_epoch": tick + HORIZON_SECONDS[horizon],
                     "pure_ta_pred_bps": round(pure_ta_bps, 3),
                     "pure_ta_pred_toman": round(pure_ta_toman, 2),
+                    "pure_ta_confidence": round(pure_ta_conf, 4),
+                    "pure_ta_p10_bps": round(pure_ta_p10_bps, 3),
+                    "pure_ta_p90_bps": round(pure_ta_p90_bps, 3),
+                    "pure_ta_direction": pure_ta_direction,
                     "cloud_nudge_bps": cloud_nudge_bps,
                     "news_alignment": news_align,
                     "xau_cloud_bias": round(xau_cloud_bias, 3),
@@ -2131,7 +2166,12 @@ def _run_news_domain_pod(
     pack = dict(snap.get(domain_key) or {})
     avail = bool(snap.get("available"))
     stale = bool(pack.get("stale", True))
-    status = "OK" if (avail and not stale) else ("STALE" if avail else "OFFLINE")
+    degraded = bool(snap.get("degraded"))
+    status = (
+        "OK"
+        if (avail and not stale)
+        else ("STALE" if avail else ("DEGRADED" if degraded else "OFFLINE"))
+    )
     shock_mult = _clip(_safe_float(pack.get("shock_band_multiplier"), 1.0), 1.0, 1.35)
     bias = _clip(_safe_float(pack.get("directional_bias"), 0.0), -1.0, 1.0)
     conf = _clip(_safe_float(pack.get("confidence"), 0.45), 0.0, 1.0)
@@ -2452,8 +2492,26 @@ def run_all_pods(
         ),
         "CALM_RANGE",
     )
-    shared_snap = build_news_pod_snapshot(news_db_path, as_of_epoch=tick)
-    xau_cloud_snap = build_xau_cloud_pod_snapshot(news_db_path, as_of_epoch=tick)
+
+    def _fail_open_snapshot(builder: Any) -> dict[str, Any]:
+        """News snapshots must never raise: a bad DB degrades the news pods only."""
+
+        try:
+            snapshot = builder()
+        except Exception as exc:  # noqa: BLE001 - news DB is never load-bearing
+            return {
+                "available": False,
+                "degraded": True,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+        return dict(snapshot or {})
+
+    shared_snap = _fail_open_snapshot(
+        lambda: build_news_pod_snapshot(news_db_path, as_of_epoch=tick)
+    )
+    xau_cloud_snap = _fail_open_snapshot(
+        lambda: build_xau_cloud_pod_snapshot(news_db_path, as_of_epoch=tick)
+    )
     global_news_signals = _run(
         "global_macro_news_pod",
         lambda: run_global_macro_news_pod(
@@ -2504,19 +2562,31 @@ def run_all_pods(
             global_news_signals=global_news_signals,
         ),
     )
-    pure_ta_signals = [
-        _dc_replace(
-            s,
-            pod_name="structure_global_pure_ta",
-            pred_bps=_safe_float((s.evidence or {}).get("pure_ta_pred_bps"), s.pred_bps),
-            p50_bps=_safe_float((s.evidence or {}).get("pure_ta_pred_bps"), s.pred_bps),
-            pred_toman=_safe_float((s.evidence or {}).get("pure_ta_pred_toman"), s.pred_toman),
-            direction=direction_from_bps(
-                _safe_float((s.evidence or {}).get("pure_ta_pred_bps"), s.pred_bps)
-            ),
+    def _pure_ta_signal(signal: PodSignal) -> PodSignal:
+        """Structure-pod signal rebuilt from its pure-TA (pre-news) metadata."""
+
+        evidence = dict(signal.evidence or {})
+        pure_bps = _safe_float(evidence.get("pure_ta_pred_bps"), signal.pred_bps)
+        pure_toman = _safe_float(evidence.get("pure_ta_pred_toman"), signal.pred_toman)
+        pure_conf = _safe_float(evidence.get("pure_ta_confidence"), signal.confidence)
+        pure_p10 = _safe_float(evidence.get("pure_ta_p10_bps"), signal.p10_bps)
+        pure_p90 = _safe_float(evidence.get("pure_ta_p90_bps"), signal.p90_bps)
+        pure_direction = str(
+            evidence.get("pure_ta_direction") or direction_from_bps(pure_bps)
         )
-        for s in struct_signals
-    ]
+        return _dc_replace(
+            signal,
+            pod_name="structure_global_pure_ta",
+            pred_bps=pure_bps,
+            p50_bps=pure_bps,
+            pred_toman=pure_toman,
+            p10_bps=min(pure_p10, pure_bps),
+            p90_bps=max(pure_p90, pure_bps),
+            confidence=pure_conf,
+            direction=pure_direction,
+        )
+
+    pure_ta_signals = [_pure_ta_signal(signals_item) for signals_item in struct_signals]
     if pure_ta_signals:
         signals.extend(pure_ta_signals)
         health.append(

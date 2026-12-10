@@ -545,6 +545,84 @@ class ScenarioLedgerStore:
             )
         return len(rows)
 
+    def update_tick_narrative(
+        self,
+        *,
+        tick_epoch: int,
+        scenarios: Sequence[HorizonScenarioPack | Mapping[str, Any]] | None = None,
+        summary_by_horizon: Mapping[str, Mapping[str, Any]] | None = None,
+        ai_mode: str | None = None,
+        ai_verified: int | None = None,
+        ai_narrative: Mapping[str, Any] | None = None,
+    ) -> int:
+        """Attach late Layer-2 narrative text to an already recorded tick.
+
+        Phase 1 of ``run_pod_orchestrator.py`` publishes Layer-1 numbers
+        immediately; a slow GPU narrative then lands here. Only narrative columns
+        are written (``scenarios_json`` text fields, ``ai_narrative_json``,
+        ``ai_mode``, ``ai_verified``): numeric predictions, origins, bands, the
+        scenario targets, and every settlement column stay byte-identical to the
+        Phase-1 row. Returns the number of scenario rows refreshed.
+        """
+
+        tick = int(tick_epoch)
+        summaries = {
+            str(horizon): dict(block or {})
+            for horizon, block in (summary_by_horizon or {}).items()
+        }
+        narrative_payload = dict(ai_narrative or {})
+        if summaries:
+            horizons_block = dict(narrative_payload.get("horizons") or {})
+            horizons_block.update(summaries)
+            narrative_payload["horizons"] = horizons_block
+        narrative_json = (
+            None
+            if ai_narrative is None and not summaries
+            else json.dumps(narrative_payload, ensure_ascii=False, default=str)
+        )
+
+        scenario_rows: list[tuple[str, int, str]] = []
+        for item in scenarios or []:
+            if isinstance(item, HorizonScenarioPack):
+                horizon = str(item.horizon)
+                scenarios_payload: Any = [scenario.to_dict() for scenario in item.scenarios]
+            elif isinstance(item, Mapping):
+                horizon = str(item.get("horizon") or "")
+                scenarios_payload = list(item.get("scenarios") or [])
+            else:
+                continue
+            if not horizon:
+                continue
+            scenario_rows.append(
+                (
+                    json.dumps(scenarios_payload, ensure_ascii=False, default=str),
+                    tick,
+                    horizon,
+                )
+            )
+
+        with self._conn:
+            if scenario_rows:
+                self._conn.executemany(
+                    "UPDATE scenario_forecasts SET scenarios_json = ? "
+                    "WHERE tick_epoch = ? AND horizon = ?",
+                    scenario_rows,
+                )
+            if narrative_json is not None:
+                assignments = ["ai_narrative_json = ?"]
+                values: list[Any] = [narrative_json]
+                if ai_mode is not None:
+                    assignments.append("ai_mode = ?")
+                    values.append(str(ai_mode))
+                if ai_verified is not None:
+                    assignments.append("ai_verified = ?")
+                    values.append(int(bool(ai_verified)))
+                self._conn.execute(
+                    f"UPDATE scenario_forecasts SET {', '.join(assignments)} "
+                    "WHERE tick_epoch = ?",
+                    (*values, tick),
+                )
+        return len(scenario_rows)
 
     # -- settlement --------------------------------------------------------
     def settle_matured_scenarios(

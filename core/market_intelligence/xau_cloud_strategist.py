@@ -1519,6 +1519,10 @@ def build_xau_cloud_pod_snapshot(
             """,
             (as_of_ts,),
         ).fetchone()
+    except (sqlite3.Error, OSError, ValueError):
+        # Corrupt/locked strategist DB: degrade to the reserved (zero-weight)
+        # snapshot instead of raising into the pod orchestrator.
+        return dict(empty, degraded=True)
     finally:
         conn.close()
 

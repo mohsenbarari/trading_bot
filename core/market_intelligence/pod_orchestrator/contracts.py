@@ -229,6 +229,38 @@ def is_tehran_abshodeh_open(epoch: int | float) -> bool:
     return SESSION_OPEN_HOUR <= dt.hour < SESSION_CLOSE_HOUR
 
 
+def crosses_tehran_overnight(start_epoch: float, end_epoch: float) -> bool:
+    """True when ``[start_epoch, end_epoch]`` spans a Tehran night/closed session.
+
+    A horizon crosses overnight when its two edges fall on different Tehran
+    calendar dates, or when either edge sits outside the bazaar session window
+    ``[SESSION_OPEN_HOUR, SESSION_CLOSE_HOUR)`` — that second rule catches a
+    horizon that starts before the open or ends after the close on the same date.
+    Invalid or non-finite timestamps are treated as *not* crossing so a bad input
+    can never inflate overnight shrinkage.
+    """
+
+    try:
+        start_value = float(start_epoch)
+        end_value = float(end_epoch)
+    except (TypeError, ValueError):
+        return False
+    if not (math.isfinite(start_value) and math.isfinite(end_value)):
+        return False
+    try:
+        start_dt = _tehran_datetime(start_value)
+        end_dt = _tehran_datetime(end_value)
+    except (TypeError, ValueError, OSError, OverflowError):
+        return False
+    if start_dt.date() != end_dt.date():
+        return True
+    if not (SESSION_OPEN_HOUR <= start_dt.hour < SESSION_CLOSE_HOUR):
+        return True
+    if not (SESSION_OPEN_HOUR <= end_dt.hour < SESSION_CLOSE_HOUR):
+        return True
+    return False
+
+
 def is_herat_market_open(epoch: int | float) -> bool:
     """True when the Herat (Afghan) gold/FX market is open, in Tehran time.
 

@@ -12,12 +12,10 @@ The reserved Phase-4 pod is never read here, so it has exactly zero influence.
 
 from __future__ import annotations
 
-from datetime import datetime
 import math
 import re
 from typing import Any, Mapping, Sequence
 
-from core.market_intelligence.bubble_lab_calendar import TEHRAN_TZ
 from core.market_intelligence.pod_orchestrator.central_meta_v2 import (
     apply_central_meta_v2,
     load_central_meta_bundle,
@@ -41,6 +39,7 @@ from core.market_intelligence.pod_orchestrator.contracts import (
     PodHealth,
     PodSignal,
     ScenarioItem,
+    crosses_tehran_overnight,
     direction_from_bps,
     normalize_probabilities,
     pod_label_fa,
@@ -115,12 +114,35 @@ def _signal_index(
     return index
 
 
+#: Status multipliers for the Layer-1 force aggregation. A pod that is only
+#: reporting a stale/closed/degraded snapshot must not speak as loudly as a fresh
+#: ``OK`` one, but it still carries directional information, so it is shrunk
+#: rather than dropped.
+STATUS_FORCE_MULTIPLIERS: dict[str, float] = {
+    "OK": 1.0,
+    "STALE": 0.35,
+    "MARKET_CLOSED": 0.25,
+    "DEGRADED": 0.50,
+}
+
+
+def _status_force_multiplier(status: str) -> float:
+    """Downweighting multiplier for one pod status (``0.0`` = non-contributive)."""
+
+    return float(STATUS_FORCE_MULTIPLIERS.get(str(status or "").upper(), 0.0))
+
+
 def _weighted_force(
     index: Mapping[tuple[str, str], PodSignal],
     horizon: str,
     weights: Mapping[str, float],
 ) -> tuple[float, list[str]]:
-    """Weighted bps force renormalised over the pods that answered."""
+    """Weighted bps force renormalised over the pods that answered.
+
+    Each pod's nominal weight is scaled by its freshness status so a stale,
+    closed-market, or degraded pod cannot dominate a fresh one. Pods outside
+    :data:`USABLE_STATUSES` (or with a zero multiplier) stay excluded.
+    """
 
     used: list[str] = []
     total_weight = 0.0
@@ -129,8 +151,12 @@ def _weighted_force(
         signal = index.get((pod, horizon))
         if signal is None:
             continue
-        total += float(weight) * _safe_float(signal.pred_bps)
-        total_weight += float(weight)
+        multiplier = _status_force_multiplier(str(signal.status))
+        if multiplier <= 0.0:
+            continue
+        scaled = float(weight) * multiplier
+        total += scaled * _safe_float(signal.pred_bps)
+        total_weight += scaled
         used.append(pod)
     if total_weight <= 0.0:
         return 0.0, used
@@ -138,9 +164,7 @@ def _weighted_force(
 
 
 def _crosses_overnight(tick_epoch: int, target_epoch: int) -> bool:
-    start = datetime.fromtimestamp(int(tick_epoch), tz=TEHRAN_TZ).date()
-    end = datetime.fromtimestamp(int(target_epoch), tz=TEHRAN_TZ).date()
-    return bool(start != end)
+    return bool(crosses_tehran_overnight(tick_epoch, target_epoch))
 
 
 def detect_conflict(
@@ -200,29 +224,42 @@ def _market_context(
         anchor_60.pred_toman if anchor_60 else 0.0
     )
     anchor_bps = _safe_float(anchor_60.pred_bps if anchor_60 else 0.0)
-    origin_abshodeh = _safe_float(ctx.get("origin_abshodeh_toman")) or _safe_float(
-        anchor_evidence.get("origin_abshodeh_toman")
-    )
+    # ``bubble_pod`` publishes one coherent (abshodeh, parity) snapshot, so when
+    # both legs are valid they are preferred as a *pair*; mixing an abshodeh price
+    # from one source with a parity price from another would silently invent a
+    # bubble that never existed.
+    bubble_abshodeh = _safe_float(bubble_evidence.get("abshodeh_price_toman"))
+    bubble_parity = _safe_float(bubble_evidence.get("parity_price_toman"))
+    paired_bubble = bubble_abshodeh > 0.0 and bubble_parity > 0.0
+    origin_abshodeh = _safe_float(ctx.get("origin_abshodeh_toman"))
+    if origin_abshodeh <= 0.0 and paired_bubble:
+        origin_abshodeh = bubble_abshodeh
+    if origin_abshodeh <= 0.0:
+        origin_abshodeh = _safe_float(anchor_evidence.get("origin_abshodeh_toman"))
     if origin_abshodeh <= 0.0 and anchor_price > 0.0:
         origin_abshodeh = anchor_price * math.exp(-anchor_bps / BPS)
     if origin_abshodeh <= 0.0:
         origin_abshodeh = _safe_float(structure_evidence.get("abshodeh_close_toman"))
-    if bubble_evidence and _safe_float(bubble_evidence.get("parity_price_toman")) > 0.0:
-        origin_parity = _safe_float(ctx.get("origin_parity_toman")) or _safe_float(
-            bubble_evidence.get("parity_price_toman")
-        )
-        start_bubble = _safe_float(ctx.get("start_bubble_bps")) or _safe_float(
-            bubble_evidence.get("start_bubble_bps")
-        )
-    else:
-        origin_parity = _safe_float(ctx.get("origin_parity_toman")) or _safe_float(
-            anchor_evidence.get("origin_parity_toman")
-        )
-        start_bubble = _safe_float(ctx.get("start_bubble_bps")) or _safe_float(
-            anchor_evidence.get("start_bubble_bps")
-        )
+
+    origin_parity = _safe_float(ctx.get("origin_parity_toman"))
+    if origin_parity <= 0.0 and paired_bubble:
+        origin_parity = bubble_parity
+    if origin_parity <= 0.0:
+        origin_parity = _safe_float(anchor_evidence.get("origin_parity_toman"))
     if origin_parity <= 0.0:
         origin_parity = origin_abshodeh
+
+    # Derive the start bubble from the two origin prices whenever both are
+    # positive so ``origin_abshodeh_toman``, ``origin_parity_toman`` and
+    # ``start_bubble_bps`` can never disagree.
+    start_bubble = _safe_float(ctx.get("start_bubble_bps"))
+    if origin_abshodeh > 0.0 and origin_parity > 0.0:
+        start_bubble = round(BPS * math.log(origin_abshodeh / origin_parity), 3)
+    elif start_bubble == 0.0:
+        start_bubble = _safe_float(
+            bubble_evidence.get("start_bubble_bps")
+        ) or _safe_float(anchor_evidence.get("start_bubble_bps"))
+
     origin_herat = _safe_float(ctx.get("origin_herat_toman")) or _safe_float(
         herat_evidence.get("herat_price_toman")
     )
@@ -1010,12 +1047,22 @@ def build_no_news_baseline_signals(
         if pname in ("structure_global_pod", "herat_pod") and "pure_ta_pred_bps" in ev:
             pure_bps = _safe_float(ev.get("pure_ta_pred_bps"), s.pred_bps)
             pure_tom = _safe_float(ev.get("pure_ta_pred_toman"), s.pred_toman)
+            pure_conf = _safe_float(ev.get("pure_ta_confidence"), s.confidence)
+            pure_p10 = _safe_float(ev.get("pure_ta_p10_bps"), s.p10_bps)
+            pure_p90 = _safe_float(ev.get("pure_ta_p90_bps"), s.p90_bps)
+            pure_direction = str(
+                ev.get("pure_ta_direction") or direction_from_bps(pure_bps)
+            )
             base_signals.append(
                 _dc_replace(
                     s,
                     pred_bps=pure_bps,
                     p50_bps=pure_bps,
                     pred_toman=pure_tom,
+                    p10_bps=min(pure_p10, pure_bps),
+                    p90_bps=max(pure_p90, pure_bps),
+                    confidence=pure_conf,
+                    direction=pure_direction,
                 )
             )
         else:

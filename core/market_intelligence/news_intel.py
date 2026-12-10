@@ -3308,6 +3308,19 @@ def build_news_pod_snapshot(
             """,
             (as_of_ts, as_of_ts, as_of_ts - 36 * 3600),
         ).fetchall()
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        # A corrupt/locked/unreadable news DB must degrade the news pods, never
+        # crash the market pods that run beside them.
+        return {
+            "available": False,
+            "degraded": True,
+            "error": f"{type(exc).__name__}: {exc}",
+            "as_of_epoch": as_of_ts,
+            "last_run_epoch": None,
+            "global_macro_news_pod": dict(default_pod),
+            "iran_news_pod": dict(default_pod),
+            "combined_shock_multiplier": 1.0,
+        }
     finally:
         conn.close()
 

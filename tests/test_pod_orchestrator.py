@@ -9,6 +9,7 @@ Fast, synthetic, and fully isolated from production/shadow stores::
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -842,6 +843,349 @@ class SettlementTests(unittest.TestCase):
                 self.assertEqual(board["by_horizon"]["60m"]["n"], 0)
             finally:
                 ledger.close()
+
+
+class NewsFailureIsolationTests(unittest.TestCase):
+    """Fix 4: a corrupt/unreadable news DB may never crash the market pods."""
+
+    def _corrupt_db(self, path: Path) -> Path:
+        path.write_bytes(b"this is definitely not a sqlite database" * 8)
+        return path
+
+    def test_news_snapshots_fail_open_on_corrupt_db(self) -> None:
+        from core.market_intelligence.news_intel import build_news_pod_snapshot
+        from core.market_intelligence.xau_cloud_strategist import (
+            build_xau_cloud_pod_snapshot,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            corrupt = self._corrupt_db(Path(tmp) / "news_intel.sqlite3")
+            news = build_news_pod_snapshot(corrupt, as_of_epoch=TICK)
+            self.assertFalse(news["available"])
+            self.assertTrue(news.get("degraded"))
+            self.assertIn("error", news)
+            self.assertIn("global_macro_news_pod", news)
+            self.assertIn("iran_news_pod", news)
+            self.assertEqual(news["combined_shock_multiplier"], 1.0)
+
+            xau = build_xau_cloud_pod_snapshot(corrupt, as_of_epoch=TICK)
+            self.assertFalse(xau["available"])
+            self.assertTrue(xau.get("degraded"))
+            self.assertEqual(xau["directional_bias"], 0.0)
+            self.assertEqual(xau["shock_band_multiplier"], 1.0)
+
+    def test_run_all_pods_survives_corrupt_news_db(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            corrupt = self._corrupt_db(tmp_path / "news_intel.sqlite3")
+            signals, health = podmod.run_all_pods(
+                TICK,
+                shadow_ledger_path=tmp_path / "missing_shadow.sqlite3",
+                offers_parquet_path=tmp_path / "missing.parquet",
+                ta_snapshot_path=tmp_path / "missing_snapshot.json",
+                ta_ledger_path=tmp_path / "missing_ta.sqlite3",
+                ohlcv_db_path=tmp_path / "missing_ohlcv.sqlite3",
+                herat_bundle_path=tmp_path / "missing_herat.pkl",
+                regime_bundle_path=tmp_path / "missing_regime.pkl",
+                offer_micro_bundle_path=tmp_path / "missing_offer_micro.pkl",
+                regime_time_bundle_path=tmp_path / "missing_regime_time.pkl",
+                leadlag_bundle_path=tmp_path / "missing_leadlag.pkl",
+                news_db_path=corrupt,
+            )
+            statuses = {item.pod_name: item.status for item in health}
+            for pod in pc.CORE_POD_NAMES:
+                self.assertIn(statuses[pod], ("OFFLINE", "DEGRADED"), pod)
+            self.assertIn(
+                statuses["global_macro_news_pod"], ("DEGRADED", "OFFLINE", "STALE")
+            )
+            self.assertIn(statuses["iran_news_pod"], ("DEGRADED", "OFFLINE", "STALE"))
+            self.assertIn(
+                statuses["xau_cloud_news_pod"], ("DEGRADED", "RESERVED", "OFFLINE")
+            )
+            self.assertEqual(len(health), 12)
+            self.assertEqual(len(signals), 36)
+            result = synthesize_central_layer1(TICK, signals, health)
+            self.assertEqual(len(result["packs"]), 3)
+
+
+class TwoPhasePublishTests(unittest.TestCase):
+    """Fix 5: Layer-1 numbers publish immediately; GPU narrative lands later."""
+
+    def _module(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "run_pod_orchestrator_under_test", SCRIPT_PATH
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def _args(self, module, output_dir: Path, tmp_path: Path):
+        return module._parse_args(
+            [
+                "--tick",
+                "--enable-gpu-ai",
+                "--tick-epoch",
+                str(TICK),
+                "--output-dir",
+                str(output_dir),
+                "--shadow-ledger",
+                str(tmp_path / "missing_shadow.sqlite3"),
+                "--offers-parquet",
+                str(tmp_path / "missing.parquet"),
+                "--ta-snapshot",
+                str(tmp_path / "missing_snapshot.json"),
+                "--ta-ledger",
+                str(tmp_path / "missing_ta.sqlite3"),
+                "--ohlcv-db",
+                str(tmp_path / "missing_ohlcv.sqlite3"),
+                "--news-db",
+                str(tmp_path / "missing_news.sqlite3"),
+            ]
+        )
+
+    def test_layer1_publishes_before_layer2_failure(self) -> None:
+        from unittest import mock
+
+        module = self._module()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            output_dir = tmp_path / "pod_out"
+            output_dir.mkdir()
+            args = self._args(module, output_dir, tmp_path)
+            observed: dict = {}
+
+            def _exploding_layer2(result, *, gpu_ssh_host, model_id, timeout_sec):
+                observed["bus_json"] = (output_dir / "pod_bus_latest.json").exists()
+                observed["scoreboard"] = (output_dir / "scoreboard.json").exists()
+                observed["scenarios"] = (output_dir / "scenarios_latest.json").exists()
+                observed["bus_db"] = (output_dir / "signal_bus.sqlite3").exists()
+                with ScenarioLedgerStore(output_dir / "scenario_ledger.sqlite3") as ledger:
+                    row = ledger.read_forecast(TICK, "60m")
+                    observed["row"] = row
+                    observed["runs_before"] = ledger._conn.execute(
+                        "SELECT COUNT(*) AS n FROM scenario_runs"
+                    ).fetchone()["n"]
+                raise RuntimeError("gpu transport exploded")
+
+            with mock.patch.object(
+                module, "_try_layer2", side_effect=_exploding_layer2
+            ):
+                summary = module._run_tick(args, output_dir)
+
+            self.assertTrue(observed["bus_json"])
+            self.assertTrue(observed["bus_db"])
+            self.assertTrue(observed["scoreboard"])
+            self.assertTrue(observed["scenarios"])
+            self.assertIsNotNone(observed["row"])
+            self.assertEqual(observed["runs_before"], 0)
+            self.assertEqual(summary["inserted_rows"], 3)
+            self.assertIn("gpu transport exploded", summary["layer2_error"])
+            self.assertEqual(summary["narrative_updated_rows"], 0)
+            with ScenarioLedgerStore(output_dir / "scenario_ledger.sqlite3") as ledger:
+                runs = ledger._conn.execute(
+                    "SELECT status, message FROM scenario_runs"
+                ).fetchall()
+                row = ledger.read_forecast(TICK, "60m")
+            self.assertEqual(len(runs), 1)
+            self.assertEqual(str(runs[0]["status"]), "DEGRADED")
+            self.assertIn("layer2_failed", str(runs[0]["message"]))
+            self.assertEqual(row["scenarios_json"], observed["row"]["scenarios_json"])
+            self.assertEqual(row["ai_mode"], observed["row"]["ai_mode"])
+
+
+    def test_layer2_narrative_updates_row_without_touching_numbers(self) -> None:
+        from unittest import mock
+
+        module = self._module()
+        narrative = {
+            "headline_fa": "سرخط تاییدشده",
+            "conflict_diagnosis_fa": "تشخیص تاییدشده",
+            "horizons": {
+                "60m": {
+                    "summary_fa": "خلاصه شصت دقیقه",
+                    "trader_action_fa": "اقدام معاملاتی",
+                    "scenarios": {
+                        "SCENARIO_A_MAIN": {
+                            "title_fa": "سناریوی اصلی تاییدشده",
+                            "rationale_fa": "دلیل تاییدشده شصت دقیقه",
+                            "trigger_fa": "تریگر تاییدشده",
+                            "invalidation_fa": "باطل‌کننده تاییدشده",
+                        }
+                    },
+                }
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            output_dir = tmp_path / "pod_out"
+            output_dir.mkdir()
+            args = self._args(module, output_dir, tmp_path)
+            observed: dict = {}
+
+            def _verified_layer2(result, *, gpu_ssh_host, model_id, timeout_sec):
+                with ScenarioLedgerStore(
+                    output_dir / "scenario_ledger.sqlite3"
+                ) as ledger:
+                    observed["phase1_row"] = ledger.read_forecast(TICK, "60m")
+                return {
+                    "ai_mode": "GPU_AI_VERIFIED",
+                    "ai_verified": True,
+                    "ai_model": "Qwen/Qwen3-4B-Instruct-2507",
+                    "gpu_latency_ms": 12.5,
+                    "peak_vram_mib": 111.0,
+                    "rejection_reasons": [],
+                    "narrative": narrative,
+                }
+
+            with mock.patch.object(module, "_try_layer2", side_effect=_verified_layer2):
+                summary = module._run_tick(args, output_dir)
+
+            self.assertEqual(summary["layer2_error"], "")
+            self.assertEqual(summary["narrative_updated_rows"], 3)
+            self.assertEqual(summary["ai_mode"], "GPU_AI_VERIFIED")
+            with ScenarioLedgerStore(output_dir / "scenario_ledger.sqlite3") as ledger:
+                row = ledger.read_forecast(TICK, "60m")
+                runs = ledger._conn.execute(
+                    "SELECT status, ai_mode FROM scenario_runs"
+                ).fetchall()
+            self.assertEqual(str(row["ai_mode"]), "GPU_AI_VERIFIED")
+            self.assertEqual(int(row["ai_verified"]), 1)
+            self.assertIn("سرخط تاییدشده", str(row["ai_narrative_json"]))
+            self.assertIn("خلاصه شصت دقیقه", str(row["ai_narrative_json"]))
+            phase1 = observed["phase1_row"]
+            self.assertIn("دلیل تاییدشده شصت دقیقه", str(row["scenarios_json"]))
+            self.assertNotIn("دلیل تاییدشده شصت دقیقه", str(phase1["scenarios_json"]))
+            # Layer-1 numbers, origins, bands, and settlement state are untouched.
+            for column in (
+                "origin_abshodeh_toman",
+                "origin_parity_toman",
+                "start_bubble_bps",
+                "anchor_price_toman",
+                "main_target_toman",
+                "main_p10_toman",
+                "main_p90_toman",
+                "prob_main",
+                "prob_alt",
+                "prob_risk",
+                "target_epoch",
+                "consensus_direction",
+                "conflict_state",
+                "matured_at_utc",
+                "actual_abshodeh_toman",
+                "winning_scenario_id",
+            ):
+                self.assertEqual(row[column], phase1[column], column)
+            self.assertEqual(len(runs), 1)
+            self.assertEqual(str(runs[0]["ai_mode"]), "GPU_AI_VERIFIED")
+            saved = json.loads(
+                (output_dir / "scenarios_latest.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(saved["headline_fa"], "سرخط تاییدشده")
+
+
+
+
+class LayerOneParityTests(unittest.TestCase):
+    """Fix 7: paired bubble origins, derived bubble, status downweighting."""
+
+    def test_market_context_prefers_paired_bubble_origin(self) -> None:
+        from core.market_intelligence.pod_orchestrator import (
+            central_layer1 as cl_module,
+        )
+
+        abshodeh = ORIGIN_TOMAN
+        parity = ORIGIN_TOMAN * 0.985
+        bubble = _signal(
+            "bubble_pod",
+            "60m",
+            12.0,
+            evidence={
+                "abshodeh_price_toman": abshodeh,
+                "parity_price_toman": parity,
+                # Deliberately inconsistent stored bubble must be re-derived.
+                "start_bubble_bps": -999.0,
+            },
+        )
+        index = cl_module._signal_index([bubble])
+        ctx = cl_module._market_context(index, {})
+        self.assertAlmostEqual(ctx["origin_abshodeh_toman"], abshodeh, places=6)
+        self.assertAlmostEqual(ctx["origin_parity_toman"], parity, places=6)
+        expected = 10_000.0 * math.log(abshodeh / parity)
+        self.assertLess(abs(ctx["start_bubble_bps"] - expected), 0.05)
+
+    def test_market_context_ignores_half_paired_bubble_evidence(self) -> None:
+        from core.market_intelligence.pod_orchestrator import (
+            central_layer1 as cl_module,
+        )
+
+        bubble = _signal(
+            "bubble_pod",
+            "60m",
+            5.0,
+            evidence={"parity_price_toman": ORIGIN_TOMAN * 0.99},
+        )
+        anchor = _signal(
+            "price_anchor_pod",
+            "60m",
+            3.0,
+            evidence={
+                "origin_abshodeh_toman": ORIGIN_TOMAN,
+                "origin_parity_toman": ORIGIN_TOMAN * 0.995,
+            },
+        )
+        index = cl_module._signal_index([bubble, anchor])
+        ctx = cl_module._market_context(index, {})
+        # A single leg is never paired with a leg from another snapshot.
+        self.assertAlmostEqual(ctx["origin_abshodeh_toman"], ORIGIN_TOMAN, places=6)
+        self.assertAlmostEqual(
+            ctx["origin_parity_toman"], ORIGIN_TOMAN * 0.995, places=6
+        )
+        expected = 10_000.0 * math.log(
+            ctx["origin_abshodeh_toman"] / ctx["origin_parity_toman"]
+        )
+        self.assertLess(abs(ctx["start_bubble_bps"] - expected), 0.05)
+
+    def test_weighted_force_downweights_stale_and_closed_pods(self) -> None:
+        from core.market_intelligence.pod_orchestrator import (
+            central_layer1 as cl_module,
+        )
+
+        self.assertEqual(cl_module._status_force_multiplier("OK"), 1.0)
+        self.assertEqual(cl_module._status_force_multiplier("STALE"), 0.35)
+        self.assertEqual(cl_module._status_force_multiplier("MARKET_CLOSED"), 0.25)
+        self.assertEqual(cl_module._status_force_multiplier("DEGRADED"), 0.50)
+        self.assertEqual(cl_module._status_force_multiplier("OFFLINE"), 0.0)
+        weights = {"herat_pod": 0.5, "structure_global_pod": 0.5}
+
+        def _force(struct_status: str) -> float:
+            index = cl_module._signal_index(
+                [
+                    _signal("herat_pod", "60m", 30.0),
+                    _signal("structure_global_pod", "60m", -30.0, status=struct_status),
+                ]
+            )
+            value, used = cl_module._weighted_force(index, "60m", weights)
+            self.assertEqual(len(used), 2)
+            return value
+
+        self.assertAlmostEqual(_force("OK"), 0.0, places=9)
+        self.assertAlmostEqual(_force("STALE"), 14.444444444444445, places=6)
+        self.assertAlmostEqual(_force("MARKET_CLOSED"), 18.0, places=6)
+        self.assertAlmostEqual(_force("DEGRADED"), 10.0, places=6)
+        # Non-contributive statuses are dropped, not silently renormalised.
+        index = cl_module._signal_index(
+            [
+                _signal("herat_pod", "60m", 30.0),
+                _signal("structure_global_pod", "60m", -30.0, status="OFFLINE"),
+            ]
+        )
+        value, used = cl_module._weighted_force(index, "60m", weights)
+        self.assertEqual(used, ["herat_pod"])
+        self.assertAlmostEqual(value, 30.0, places=9)
+
+
 
 
 if __name__ == "__main__":

@@ -18,7 +18,7 @@ import json
 from pathlib import Path
 import sys
 import time
-from typing import Any
+from typing import Any, Mapping
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -148,6 +148,35 @@ def _try_layer2(
         }
 
 
+#: Narrative-only fields that Phase 2 is allowed to add to an already-published
+#: tick. Numbers (targets, bands, origins) never travel through this path.
+_LAYER2_TEXT_FIELDS: tuple[str, ...] = (
+    "summary_fa",
+    "trader_action_fa",
+    "trap_warning_fa",
+    "trader_note_fa",
+)
+
+
+def _layer2_summary_by_horizon(
+    payload: Mapping[str, Any],
+) -> dict[str, dict[str, Any]]:
+    """Compact per-horizon narrative block (text only) for the ledger row."""
+
+    summaries: dict[str, dict[str, Any]] = {}
+    for horizon, block in (payload.get("horizons") or {}).items():
+        if not isinstance(block, Mapping):
+            continue
+        text = {
+            field: str(block.get(field) or "")
+            for field in _LAYER2_TEXT_FIELDS
+            if block.get(field)
+        }
+        if text:
+            summaries[str(horizon)] = text
+    return summaries
+
+
 def _run_tick(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
     started_iso = utc_now_iso()
     tick = int(args.tick_epoch if args.tick_epoch is not None else time.time())
@@ -179,20 +208,15 @@ def _run_tick(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
         use_meta_v2=use_meta,
     )
     layer1_snapshot = result_to_json(result)
-    if args.enable_gpu_ai:
-        layer2 = _try_layer2(
-            result,
-            gpu_ssh_host=str(args.gpu_ssh_host),
-            model_id=str(args.gpu_model_id),
-            timeout_sec=int(args.gpu_timeout_sec),
-        )
-    else:
-        layer2 = build_disabled_layer2_result()
 
-    payload = apply_layer2_to_scenarios(layer1_snapshot, layer2)
+    # ---- Phase 1: publish the CPU Layer-1 numbers immediately -------------
+    # The GPU narrative is optional and can take 69-120s; Layer-1 must not wait.
+    payload = apply_layer2_to_scenarios(
+        layer1_snapshot,
+        build_disabled_layer2_result("layer-2 pending: cpu phase-1 publish"),
+    )
     ai_mode = str(payload.get("ai_mode") or "CPU_ONLY_OFFLINE")
     ai_verified = int(payload.get("ai_verified") or 0)
-    ai_narrative = layer2.get("narrative") or {}
     packs = [
         HorizonScenarioPack.from_dict(item) for item in (payload.get("packs") or [])
     ]
@@ -220,35 +244,82 @@ def _run_tick(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
             health,
             bus_json_path=output_dir / "pod_bus_latest.json",
         )
-    inserted = 0
     with ScenarioLedgerStore(output_dir / "scenario_ledger.sqlite3") as ledger:
         inserted = ledger.record_tick(
             tick,
             packs,
             ai_mode=ai_mode,
             ai_verified=ai_verified,
-            ai_narrative=ai_narrative,
+            ai_narrative={},
         )
         settled = ledger.settle_matured_scenarios(args.ohlcv_db)
         scoreboard = ledger.compute_scoreboard()
+    write_json_atomic(output_dir / "scoreboard.json", scoreboard)
+    payload["pod_latency_ms"] = round((time.time() - pod_started) * 1000.0, 2)
+    payload["inserted_rows"] = inserted
+    payload["settled_rows"] = settled
+    write_json_atomic(output_dir / "scenarios_latest.json", payload)
+
+    # ---- Phase 2: GPU Layer-2 narrative enrichment (Phase 1 stays intact) --
+    layer2_error = ""
+    narrative_updated = 0
+    try:
+        if args.enable_gpu_ai:
+            layer2 = _try_layer2(
+                result,
+                gpu_ssh_host=str(args.gpu_ssh_host),
+                model_id=str(args.gpu_model_id),
+                timeout_sec=int(args.gpu_timeout_sec),
+            )
+        else:
+            layer2 = build_disabled_layer2_result()
+        enriched = apply_layer2_to_scenarios(layer1_snapshot, layer2)
+        ai_mode = str(enriched.get("ai_mode") or ai_mode)
+        ai_verified = int(enriched.get("ai_verified") or 0)
+        enriched_packs = [
+            HorizonScenarioPack.from_dict(item)
+            for item in (enriched.get("packs") or [])
+        ]
+        summary_by_horizon = _layer2_summary_by_horizon(enriched)
+        if enriched_packs:
+            with ScenarioLedgerStore(
+                output_dir / "scenario_ledger.sqlite3"
+            ) as ledger:
+                narrative_updated = ledger.update_tick_narrative(
+                    tick_epoch=tick,
+                    scenarios=enriched_packs,
+                    summary_by_horizon=summary_by_horizon,
+                    ai_mode=ai_mode,
+                    ai_verified=ai_verified,
+                    ai_narrative=layer2.get("narrative") or {},
+                )
+            payload = enriched
+            payload["pod_latency_ms"] = round((time.time() - pod_started) * 1000.0, 2)
+            payload["inserted_rows"] = inserted
+            payload["settled_rows"] = settled
+            write_json_atomic(output_dir / "scenarios_latest.json", payload)
+    except Exception as exc:  # noqa: BLE001 - Phase 2 must never break Phase 1
+        layer2_error = f"{type(exc).__name__}: {exc}"
+
+    with ScenarioLedgerStore(output_dir / "scenario_ledger.sqlite3") as ledger:
         ledger.record_run(
             tick_epoch=tick,
             started_at_utc=started_iso,
             finished_at_utc=utc_now_iso(),
-            status="OK",
+            status="OK" if not layer2_error else "DEGRADED",
             ai_mode=ai_mode,
             ai_verified=ai_verified,
             ai_model=str(payload.get("ai_model") or ""),
             gpu_latency_ms=float(payload.get("gpu_latency_ms") or 0.0),
             inserted_rows=inserted,
             settled_rows=settled,
-            message="pod_orchestrator tick",
+            message=(
+                f"pod_orchestrator tick (narrative_rows={narrative_updated})"
+                if not layer2_error
+                else f"pod_orchestrator tick layer2_failed: {layer2_error}"
+            ),
         )
-    write_json_atomic(output_dir / "scoreboard.json", scoreboard)
-    payload["pod_latency_ms"] = round((time.time() - pod_started) * 1000.0, 2)
-    payload["inserted_rows"] = inserted
-    payload["settled_rows"] = settled
-    write_json_atomic(output_dir / "scenarios_latest.json", payload)
+
     return {
         "mode": "tick",
         "tick_epoch": tick,
@@ -259,6 +330,8 @@ def _run_tick(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
         "ai_mode": ai_mode,
         "ai_verified": ai_verified,
         "layer2": ai_mode,
+        "narrative_updated_rows": narrative_updated,
+        "layer2_error": layer2_error,
         "outputs": [
             str(output_dir / "pod_bus_latest.json"),
             str(output_dir / "scenarios_latest.json"),

@@ -73,6 +73,7 @@ from core.market_intelligence.pod_orchestrator.contracts import (
     PodHealth,
     PodSignal,
     classify_freshness_status,
+    crosses_tehran_overnight,
     direction_from_bps,
     pod_label_fa,
     pod_role_fa,
@@ -274,6 +275,42 @@ def _clip(value: float, low: float, high: float) -> float:
     return float(min(max(value, low), high))
 
 
+#: Convention marker for bundles trained with ``residual = actual - pred``.
+RESIDUAL_CONVENTION_ACTUAL_MINUS_PRED = "actual_minus_pred"
+
+
+def _apply_residual_band(
+    pred_bps: float,
+    band: Mapping[str, Any] | None,
+    *,
+    residual_convention: str | None,
+) -> tuple[float, float]:
+    """Turn a stored residual band into ``(p10_bps, p90_bps)`` around a prediction.
+
+    Newer bundles store quantiles of ``actual - pred`` (``residual_convention ==
+    "actual_minus_pred"``), so both edges are added to the point forecast. Legacy
+    ``.pkl`` bundles on disk were trained with ``residual = pred - actual`` and
+    carry no convention marker, so their quantiles are mirrored and subtracted at
+    inference time (no retraining needed). The pair is always ordered so callers
+    can never emit an inverted band.
+    """
+
+    payload = dict(band or {})
+    low = _safe_float(payload.get("p10_bps"))
+    high = _safe_float(payload.get("p90_bps"))
+    pred = _safe_float(pred_bps)
+    if str(residual_convention or "") == RESIDUAL_CONVENTION_ACTUAL_MINUS_PRED:
+        p10 = pred + low
+        p90 = pred + high
+    else:
+        # Legacy convention: ``pred - actual`` quantiles are flipped around pred.
+        p10 = pred - high
+        p90 = pred - low
+    if p10 > p90:
+        p10, p90 = p90, p10
+    return float(p10), float(p90)
+
+
 def _as_float(values: Any) -> np.ndarray:
     return np.nan_to_num(
         np.asarray(values, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0
@@ -332,9 +369,7 @@ def _tehran_parts(epoch: int) -> dict[str, Any]:
 
 
 def _crosses_overnight(tick_epoch: int, target_epoch: int) -> bool:
-    start = datetime.fromtimestamp(int(tick_epoch), tz=TEHRAN_TZ).date()
-    end = datetime.fromtimestamp(int(target_epoch), tz=TEHRAN_TZ).date()
-    return bool(start != end)
+    return bool(crosses_tehran_overnight(tick_epoch, target_epoch))
 
 
 def _truncate_bars(
@@ -1145,7 +1180,20 @@ def build_live_offer_stream_for_tick(
     keep = np.asarray(
         [str(item or "").strip().upper() != "REJECTED" for item in quality], dtype=bool
     )
-    keep &= occurred <= float(tick)
+    # An offer is only *known* once it occurred AND was made available/persisted,
+    # so late-available or backfilled rows can never leak into earlier ticks.
+    eff_avail = np.where(
+        np.isfinite(available) & (available > 0.0),
+        np.maximum(occurred, available),
+        occurred,
+    )
+    eff_pers = np.where(
+        np.isfinite(persisted) & (persisted > 0.0),
+        np.maximum(occurred, persisted),
+        occurred,
+    )
+    eff_known = np.maximum(eff_avail, eff_pers)
+    keep &= (occurred <= float(tick)) & (eff_known <= float(tick))
     if not bool(keep.any()):
         raise ValueError("no eligible offers at or before the tick")
     occurred = occurred[keep]
@@ -1409,7 +1457,7 @@ def train_offer_microstructure_bundle(
         raw = np.asarray(model.predict(matrix), dtype=np.float64)
         alphas = _fit_arm_shrinkage(raw, y, ok_val, night)
         scaled = np.where(night, alphas["overnight"], alphas["intraday"]) * raw
-        residual = scaled[ok_val] - y[ok_val]
+        residual = y[ok_val] - scaled[ok_val]
         bands[horizon] = {
             "p10_bps": float(np.percentile(residual, 10)) if residual.size else 0.0,
             "p90_bps": float(np.percentile(residual, 90)) if residual.size else 0.0,
@@ -1443,6 +1491,7 @@ def train_offer_microstructure_bundle(
         "models": models,
         "shrinkage": shrinkage,
         "bands": bands,
+        "residual_convention": RESIDUAL_CONVENTION_ACTUAL_MINUS_PRED,
         "validation": validation,
         "pattern_thresholds": patterns,
         "n_fit_rows": int(fit_idx.size),
@@ -1553,14 +1602,19 @@ def predict_offer_microstructure_bundle(
         )
         pred_bps = float(alpha * raw)
         band = (bundle.get("bands") or {}).get(horizon) or {}
+        p10_bps, p90_bps = _apply_residual_band(
+            pred_bps,
+            band,
+            residual_convention=bundle.get("residual_convention"),
+        )
         out[horizon] = {
             "pred_bps": pred_bps,
             "raw_bps": raw,
             "alpha": alpha,
             "crosses_overnight": night,
             "reference_price_toman": reference_price,
-            "p10_bps": pred_bps + _safe_float(band.get("p10_bps")),
-            "p90_bps": pred_bps + _safe_float(band.get("p90_bps")),
+            "p10_bps": p10_bps,
+            "p90_bps": p90_bps,
             "active_micro_patterns": _active_micro_patterns(
                 bundle, required, aligned[0], horizon
             ),
@@ -2855,7 +2909,7 @@ def train_cross_asset_leadlag_bundle(
             alpha_in * (w_in * gbm + (1.0 - w_in) * lin),
         )
         mae = float(np.mean(np.abs(blended[ok_val] - y[ok_val])))
-        residual = blended[ok_val] - y[ok_val]
+        residual = y[ok_val] - blended[ok_val]
         zero_mae = float(np.mean(np.abs(y[ok_val])))
         bands[horizon] = {
             "p10_bps": float(np.percentile(residual, 10)) if residual.size else 0.0,
@@ -2897,6 +2951,7 @@ def train_cross_asset_leadlag_bundle(
         "linear": linear,
         "blend": blend,
         "bands": bands,
+        "residual_convention": RESIDUAL_CONVENTION_ACTUAL_MINUS_PRED,
         "validation": validation,
         "assets": list(LEADLAG_ASSETS),
         "n_fit_rows": int(fit_idx.size),
@@ -2940,14 +2995,19 @@ def predict_cross_asset_leadlag_bundle(
         )
         pred_bps = float(alpha * (weight * gbm + (1.0 - weight) * lin))
         band = (bundle.get("bands") or {}).get(horizon) or {}
+        p10_bps, p90_bps = _apply_residual_band(
+            pred_bps,
+            band,
+            residual_convention=bundle.get("residual_convention"),
+        )
         out[horizon] = {
             "pred_bps": pred_bps,
             "gbm_bps": gbm,
             "linear_bps": lin,
             "w_gbm": weight,
             "alpha": alpha,
-            "p10_bps": pred_bps + _safe_float(band.get("p10_bps")),
-            "p90_bps": pred_bps + _safe_float(band.get("p90_bps")),
+            "p10_bps": p10_bps,
+            "p90_bps": p90_bps,
             "features": {
                 name: round(float(aligned[0, position]), 4)
                 for position, name in enumerate(required)

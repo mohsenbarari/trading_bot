@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import pickle
 import sqlite3
 import tempfile
 import unittest
@@ -290,6 +291,88 @@ def _healthy(pod: str) -> pc.PodHealth:
     return pc.PodHealth(
         pod_name=pod, status="OK", last_tick_epoch=TICK, last_ok_epoch=TICK
     )
+
+
+class _FixedBpsModel:
+    """Picklable stand-in for a trained booster: always predicts one bps value."""
+
+    def __init__(self, pred_bps: float) -> None:
+        self.pred_bps = float(pred_bps)
+
+    def predict(self, X) -> np.ndarray:
+        matrix = np.asarray(X)
+        rows = int(matrix.shape[0]) if matrix.ndim else 1
+        return np.full(rows, self.pred_bps, dtype=np.float64)
+
+
+def _mtf_ohlcv_db(path: Path, tick: int) -> None:
+    """Synthetic OHLCV store: Herat 5m series plus the 15m/1h/4h MTF frames."""
+
+    connection = sqlite3.connect(str(path))
+    connection.executescript(
+        """
+        CREATE TABLE rollup_bars (
+            timeframe TEXT NOT NULL,
+            series_code TEXT NOT NULL,
+            bar_epoch INTEGER NOT NULL,
+            open REAL NOT NULL,
+            high REAL NOT NULL,
+            low REAL NOT NULL,
+            close REAL NOT NULL,
+            tick_count INTEGER NOT NULL,
+            trade_count INTEGER NOT NULL DEFAULT 0,
+            buy_count INTEGER NOT NULL DEFAULT 0,
+            sell_count INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (timeframe, series_code, bar_epoch)
+        );
+        """
+    )
+
+    def _insert(
+        timeframe: str, series: str, step: int, n: int, close: float, drift: float
+    ) -> None:
+        first = int(tick) - step * (n + 1)
+        for index in range(n):
+            price = close * (1.0 + drift) ** index
+            connection.execute(
+                "INSERT INTO rollup_bars VALUES (?, ?, ?, ?, ?, ?, ?, 10, 5, 3, 2)",
+                (timeframe, series, first + step * index, price, price, price, price),
+            )
+
+    for series, close, drift in (
+        ("HERAT_PAPER_TOMORROW", 300_000.0, 1e-5),
+        ("HERAT_CASH", 299_000.0, 1e-5),
+        ("HERAT_PAPER_TODAY", 299_500.0, 1e-5),
+        ("HERAT_TRADES", 300_100.0, 1e-5),
+        ("USDT_IRT", 60_000.0, 0.0),
+        ("XAUUSD", 3_700.0, 1e-5),
+        ("ABSHODEH_PAPER_TOMORROW", ORIGIN_TOMAN, 0.0),
+    ):
+        _insert("5m", series, 300, 600, close, drift)
+    for timeframe, step in (("15m", 900), ("1h", 3_600), ("4h", 14_400)):
+        _insert(timeframe, "HERAT_PAPER_TOMORROW", step, 400, 300_000.0, 1e-5)
+    connection.commit()
+    connection.close()
+
+
+def _herat_bundle(pred_bps: float, band: dict[str, float], *, convention: str | None) -> dict:
+    """Minimal Herat V2 bundle (flat model + residual band) for sign tests."""
+
+    bundle: dict = {
+        "schema_version": "herat_v2_live_bundle_v1",
+        "horizons": list(HORIZONS),
+        "feature_names": [],
+        "models": {horizon: _FixedBpsModel(pred_bps) for horizon in HORIZONS},
+        "shrinkage": {
+            horizon: {"intraday": 1.0, "overnight": 1.0} for horizon in HORIZONS
+        },
+        "residuals": {horizon: dict(band) for horizon in HORIZONS},
+        "pattern_scales": {},
+        "fit_flag_rows": np.arange(0, 40, dtype=np.int64),
+    }
+    if convention is not None:
+        bundle["residual_convention"] = convention
+    return bundle
 
 
 def _market_ctx(**overrides) -> dict:
@@ -1699,6 +1782,479 @@ class Replay10dV2Tests(unittest.TestCase):
             self.assertGreater(conn_60, base_60)
 
 
+class AuditStep1QuantileSignTests(unittest.TestCase):
+    """Fix 1: residual bands must bracket the point forecast in both conventions."""
+
+    def test_residual_band_convention_and_swap_guard(self) -> None:
+        band = {"p10_bps": -3.0, "p90_bps": 5.0}
+        self.assertEqual(
+            sv._apply_residual_band(
+                10.0, band, residual_convention="actual_minus_pred"
+            ),
+            (7.0, 15.0),
+        )
+        # Legacy ``.pkl`` bundles stored ``pred - actual`` quantiles.
+        self.assertEqual(
+            sv._apply_residual_band(10.0, band, residual_convention=None),
+            (5.0, 13.0),
+        )
+        # A stored pair that would invert the band is re-ordered, never emitted.
+        self.assertEqual(
+            sv._apply_residual_band(
+                10.0, {"p10_bps": 6.0, "p90_bps": -2.0}, residual_convention=None
+            ),
+            (4.0, 12.0),
+        )
+        self.assertEqual(
+            sv._apply_residual_band(
+                10.0,
+                {"p10_bps": 6.0, "p90_bps": -2.0},
+                residual_convention="actual_minus_pred",
+            ),
+            (8.0, 16.0),
+        )
+        self.assertEqual(
+            sv._apply_residual_band(10.0, None, residual_convention="actual_minus_pred"),
+            (10.0, 10.0),
+        )
+
+    def test_offer_microstructure_band_sign_convention(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            parquet = Path(tmp) / "offers.parquet"
+            _write_offers(parquet, TICK)
+            stream = sv.build_live_offer_stream_for_tick(parquet, TICK)
+            for convention, expected in (
+                ("actual_minus_pred", (7.0, 15.0)),
+                (None, (5.0, 13.0)),
+            ):
+                bundle = {
+                    "horizons": ["60m"],
+                    "feature_names": [],
+                    "models": {"60m": _FixedBpsModel(10.0)},
+                    "shrinkage": {"60m": {"intraday": 1.0, "overnight": 1.0}},
+                    "bands": {"60m": {"p10_bps": -3.0, "p90_bps": 5.0}},
+                    "pattern_thresholds": {},
+                }
+                if convention is not None:
+                    bundle["residual_convention"] = convention
+                out = sv.predict_offer_microstructure_bundle(bundle, stream, TICK)["60m"]
+                self.assertAlmostEqual(out["pred_bps"], 10.0, places=9)
+                self.assertAlmostEqual(out["p10_bps"], expected[0], places=9)
+                self.assertAlmostEqual(out["p90_bps"], expected[1], places=9)
+                self.assertLessEqual(out["p10_bps"], out["pred_bps"])
+                self.assertGreaterEqual(out["p90_bps"], out["pred_bps"])
+
+    def test_cross_asset_leadlag_band_sign_convention(self) -> None:
+        start = TICK - 300 * 400
+        bars = {
+            asset: _synthetic_bars(start, 400, drift=1e-6 * (index + 1))
+            for index, asset in enumerate(sv.LEADLAG_ASSETS)
+        }
+        leadlag_names, _matrix = sv.compute_leadlag_features(
+            bars, np.asarray([TICK], dtype=np.int64)
+        )
+        width = len(leadlag_names)
+        linear_model = {
+            "mean": np.zeros(width, dtype=np.float64),
+            "std": np.ones(width, dtype=np.float64),
+            "weights": np.zeros(width + 1, dtype=np.float64),
+        }
+        for convention, expected in (
+            ("actual_minus_pred", (7.0, 15.0)),
+            (None, (5.0, 13.0)),
+        ):
+            bundle = {
+                "horizons": ["60m"],
+                "feature_names": [],
+                "models": {"60m": _FixedBpsModel(10.0)},
+                "linear": {"60m": dict(linear_model)},
+                "blend": {
+                    "60m": {
+                        "w_gbm": 1.0,
+                        "alpha": 1.0,
+                        "w_gbm_intraday": 1.0,
+                        "alpha_intraday": 1.0,
+                        "w_gbm_overnight": 1.0,
+                        "alpha_overnight": 1.0,
+                    }
+                },
+                "bands": {"60m": {"p10_bps": -3.0, "p90_bps": 5.0}},
+            }
+            if convention is not None:
+                bundle["residual_convention"] = convention
+            out = sv.predict_cross_asset_leadlag_bundle(bundle, bars, TICK)["60m"]
+            self.assertAlmostEqual(out["pred_bps"], 10.0, places=9)
+            self.assertAlmostEqual(out["p10_bps"], expected[0], places=9)
+            self.assertAlmostEqual(out["p90_bps"], expected[1], places=9)
+            self.assertLessEqual(out["p10_bps"], out["pred_bps"])
+            self.assertGreaterEqual(out["p90_bps"], out["pred_bps"])
+
+    def test_herat_pod_band_sign_convention(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            db = tmp_path / "ohlcv.sqlite3"
+            _mtf_ohlcv_db(db, TICK)
+            snapshot = tmp_path / "ta_snapshot.json"
+            _ta_snapshot(snapshot, TICK)
+            for convention, expected in (
+                ("actual_minus_pred", (7.0, 15.0)),
+                (None, (5.0, 13.0)),
+            ):
+                bundle_path = tmp_path / f"herat_{convention or 'legacy'}.pkl"
+                with open(bundle_path, "wb") as handle:
+                    pickle.dump(
+                        _herat_bundle(
+                            10.0,
+                            {"p10_bps": -3.0, "p90_bps": 5.0},
+                            convention=convention,
+                        ),
+                        handle,
+                        protocol=5,
+                    )
+                signals, health = podmod.run_herat_pod(
+                    TICK,
+                    ohlcv_db_path=db,
+                    bundle_path=bundle_path,
+                    ta_snapshot_path=snapshot,
+                )
+                self.assertNotEqual(health.status, "OFFLINE", health.error_msg)
+                s60 = next(item for item in signals if item.horizon == "60m")
+                self.assertAlmostEqual(s60.pred_bps, 10.0, places=6)
+                self.assertAlmostEqual(s60.p10_bps, expected[0], places=6)
+                self.assertAlmostEqual(s60.p90_bps, expected[1], places=6)
+                self.assertLessEqual(s60.p10_bps, s60.pred_bps)
+                self.assertGreaterEqual(s60.p90_bps, s60.pred_bps)
+                for key in (
+                    "pure_ta_confidence",
+                    "pure_ta_p10_bps",
+                    "pure_ta_p90_bps",
+                    "pure_ta_direction",
+                ):
+                    self.assertIn(key, s60.evidence)
+
+
+
+class AuditStep1OfferCausalityTests(unittest.TestCase):
+    """Fix 2: an offer is only known once ``available``/``persisted`` have landed."""
+
+    def _frame(self, *, late_available: bool, late_persisted: bool):
+        import pandas as pd
+
+        rows = []
+        for index in range(40):
+            occurred = int(TICK) - 300 * (40 - index)
+            rows.append(
+                {
+                    "occurred_epoch": float(occurred),
+                    "available_epoch": float(occurred),
+                    "persisted_epoch": float(occurred),
+                    "source_sequence": int(index),
+                    "trade_form": "PAPER_NORMAL",
+                    "settlement": "TOMORROW",
+                    "side": "BUY" if index % 2 else "SELL",
+                    "raw_price_toman": float(ORIGIN_TOMAN + index * 1_000.0),
+                    "quantity": 1.0,
+                    "is_ml_spot_eligible": True,
+                    "is_conditional": False,
+                    "quality_state": "ELIGIBLE",
+                }
+            )
+        if late_available:
+            rows[-1]["available_epoch"] = float(TICK) + 900.0
+        if late_persisted:
+            rows[-1]["persisted_epoch"] = float(TICK) + 900.0
+        return pd.DataFrame(rows)
+
+    def test_live_offer_stream_excludes_late_available_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            clean = tmp_path / "clean.parquet"
+            leaked = tmp_path / "leaked.parquet"
+            stale = tmp_path / "stale.parquet"
+            self._frame(late_available=False, late_persisted=False).to_parquet(
+                clean, index=False
+            )
+            self._frame(late_available=True, late_persisted=False).to_parquet(
+                leaked, index=False
+            )
+            self._frame(late_available=False, late_persisted=True).to_parquet(
+                stale, index=False
+            )
+            baseline = sv.build_live_offer_stream_for_tick(clean, TICK)
+            self.assertEqual(baseline.meta["rows_after_quality_filter"], 40)
+            for path in (leaked, stale):
+                stream = sv.build_live_offer_stream_for_tick(path, TICK)
+                self.assertEqual(stream.meta["rows_after_quality_filter"], 39)
+                self.assertLessEqual(int(stream.effective_known_epoch.max()), int(TICK))
+                self.assertLessEqual(int(stream.occurred_epoch.max()), int(TICK))
+            # Late-available rows must not leak into the earlier feature rows either.
+            query = np.asarray([TICK - 900], dtype=np.int64)
+            leaky_stream = sv.build_live_offer_stream_for_tick(leaked, TICK)
+            truncated = tmp_path / "truncated.parquet"
+            self._frame(late_available=False, late_persisted=False).iloc[:-1].to_parquet(
+                truncated, index=False
+            )
+            short_stream = sv.build_live_offer_stream_for_tick(truncated, TICK)
+            names_a, matrix_a = sv.build_offer_feature_matrix(leaky_stream, query)
+            names_b, matrix_b = sv.build_offer_feature_matrix(short_stream, query)
+            self.assertEqual(names_a, names_b)
+            np.testing.assert_allclose(matrix_a, matrix_b, atol=0.0, rtol=0.0)
+
+
+class AuditStep1StructureFallbackTests(unittest.TestCase):
+    """Fix 3: ``1h|H4`` is a 240m forecast, so shorter horizons scale it down."""
+
+    def test_structure_global_fallback_scales_h4_forecast_down(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            snapshot = tmp_path / "ta_snapshot_1h.json"
+            snapshot.write_text(
+                json.dumps(
+                    {
+                        "bundle_id": "unit-test-ta",
+                        "generated_at_epoch": TICK - 300,
+                        "assets": {
+                            "XAUUSD|15m": {
+                                "asset": "XAUUSD",
+                                "timeframe": "15m",
+                                "timestamp": TICK - 900,
+                                "latest_close": 3_700.0,
+                                "regime": "RANGE_COMPRESSED",
+                                "support_zones": [],
+                                "resistance_zones": [],
+                                "forecasts": {
+                                    "H4": {"ret_p50_bps": 0.0},
+                                    "H16": {"ret_p50_bps": 0.0},
+                                },
+                            },
+                            "XAUUSD|1h": {
+                                "asset": "XAUUSD",
+                                "timeframe": "1h",
+                                "latest_close": 3_700.0,
+                                "regime": "BULL_CALM",
+                                "forecasts": {"H4": {"ret_p50_bps": 40.0}},
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            signals, health = podmod.run_structure_global_pod(
+                TICK,
+                ta_snapshot_path=snapshot,
+                ohlcv_db_path=tmp_path / "missing_ohlcv.sqlite3",
+            )
+            self.assertEqual(health.status, "OK", health.error_msg)
+            by_horizon = {item.horizon: item for item in signals}
+            expected = {"240m": 40.0, "60m": 10.0, "30m": 5.0}
+            for horizon, want in expected.items():
+                signal = by_horizon[horizon]
+                self.assertAlmostEqual(
+                    signal.evidence["xauusd_forecast_bps"], want, places=6
+                )
+                # No news pod and no zones -> the point forecast is the scaled TA.
+                self.assertAlmostEqual(signal.pred_bps, want, places=6)
+                self.assertAlmostEqual(
+                    signal.p90_bps - signal.pred_bps,
+                    signal.pred_bps - signal.p10_bps,
+                    places=6,
+                )
+
+
+
+class AuditStep1NoNewsParityTests(unittest.TestCase):
+    """Fix 6: no-news comparators restore the full pure-TA opinion, not just bps."""
+
+    _PURE_META = {
+        "pure_ta_pred_bps": 2.0,
+        "pure_ta_pred_toman": ORIGIN_TOMAN,
+        "pure_ta_confidence": 0.21,
+        "pure_ta_p10_bps": -8.0,
+        "pure_ta_p90_bps": 12.0,
+        "pure_ta_direction": "UP",
+    }
+
+    def _tainted(
+        self, horizon: str = "60m", *, with_meta: bool = True
+    ) -> pc.PodSignal:
+        evidence: dict = {"cloud_nudge_bps": 18.0}
+        if with_meta:
+            evidence.update(self._PURE_META)
+        payload = _signal(
+            "structure_global_pod", horizon, 20.0, evidence=evidence
+        ).to_dict()
+        payload.update(
+            {
+                "p10_bps": -40.0,
+                "p90_bps": 60.0,
+                "confidence": 0.88,
+                "direction": "UP",
+            }
+        )
+        return pc.PodSignal.from_dict(payload)
+
+    def test_structure_global_pure_ta_restores_band_and_confidence(self) -> None:
+        from unittest import mock
+
+        tainted = [self._tainted(h) for h in HORIZONS]
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            with mock.patch.object(
+                podmod,
+                "run_structure_global_pod",
+                return_value=(tainted, [_healthy("structure_global_pod")]),
+            ):
+                signals, _health_items = podmod.run_all_pods(
+                    TICK,
+                    shadow_ledger_path=tmp_path / "missing_shadow.sqlite3",
+                    offers_parquet_path=tmp_path / "missing.parquet",
+                    ta_snapshot_path=tmp_path / "missing_snapshot.json",
+                    ta_ledger_path=tmp_path / "missing_ta.sqlite3",
+                    ohlcv_db_path=tmp_path / "missing_ohlcv.sqlite3",
+                    herat_bundle_path=tmp_path / "missing_herat.pkl",
+                    regime_bundle_path=tmp_path / "missing_regime.pkl",
+                    offer_micro_bundle_path=tmp_path / "missing_offer_micro.pkl",
+                    regime_time_bundle_path=tmp_path / "missing_regime_time.pkl",
+                    leadlag_bundle_path=tmp_path / "missing_leadlag.pkl",
+                    news_db_path=tmp_path / "missing_news.sqlite3",
+                )
+        pure = [item for item in signals if item.pod_name == "structure_global_pure_ta"]
+        self.assertEqual(len(pure), len(HORIZONS))
+        for item in pure:
+            self.assertAlmostEqual(item.pred_bps, 2.0, places=6)
+            self.assertAlmostEqual(item.pred_toman, ORIGIN_TOMAN, places=2)
+            self.assertAlmostEqual(item.confidence, 0.21, places=6)
+            self.assertAlmostEqual(item.p10_bps, -8.0, places=6)
+            self.assertAlmostEqual(item.p90_bps, 12.0, places=6)
+            self.assertEqual(item.direction, "UP")
+
+
+
+    def test_no_news_baseline_restores_pure_ta_opinion(self) -> None:
+        from unittest import mock
+
+        from core.market_intelligence.pod_orchestrator import (
+            central_layer1 as cl_module,
+        )
+
+        tainted = self._tainted()
+        news_signal = _signal("iran_news_pod", "60m", 15.0)
+        health = [_healthy("structure_global_pod"), _healthy("iran_news_pod")]
+        captured: dict = {}
+
+        def _fake_synth(tick_epoch, sigs, health_items, **_kwargs):
+            captured["signals"] = list(sigs)
+            captured["health"] = list(health_items)
+            return {"packs": [_meta_pack()]}
+
+        with mock.patch.object(
+            cl_module, "synthesize_central_layer1", side_effect=_fake_synth
+        ):
+            out = cl_module.build_no_news_baseline_signals(
+                TICK, [tainted, news_signal], health
+            )
+        self.assertEqual(len(out), 1)
+        self.assertEqual(str(out[0].pod_name), "pod_v2_no_news_baseline")
+        base_signals = captured["signals"]
+        self.assertEqual(
+            {str(item.pod_name) for item in base_signals}, {"structure_global_pod"}
+        )
+        restored = base_signals[0]
+        self.assertAlmostEqual(restored.pred_bps, 2.0, places=6)
+        self.assertAlmostEqual(restored.p50_bps, 2.0, places=6)
+        self.assertAlmostEqual(restored.pred_toman, ORIGIN_TOMAN, places=2)
+        self.assertAlmostEqual(restored.confidence, 0.21, places=6)
+        self.assertAlmostEqual(restored.p10_bps, -8.0, places=6)
+        self.assertAlmostEqual(restored.p90_bps, 12.0, places=6)
+        self.assertEqual(restored.direction, "UP")
+        self.assertEqual(
+            {str(item.pod_name) for item in captured["health"]},
+            {"structure_global_pod"},
+        )
+
+    def test_structure_global_pod_emits_pure_ta_opinion_with_conflicted_news(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            snapshot = tmp_path / "ta_snapshot.json"
+            _ta_snapshot(snapshot, TICK)
+            no_news_signals, _ = podmod.run_structure_global_pod(
+                TICK,
+                ta_snapshot_path=snapshot,
+                ohlcv_db_path=tmp_path / "missing_ohlcv.sqlite3",
+            )
+            conflicted_cloud = _signal(
+                "xau_cloud_news_pod",
+                "60m",
+                -25.0,
+                evidence={"directional_bias": -0.9},
+            )
+            tainted_signals, _ = podmod.run_structure_global_pod(
+                TICK,
+                ta_snapshot_path=snapshot,
+                ohlcv_db_path=tmp_path / "missing_ohlcv.sqlite3",
+                xau_cloud_signals=[conflicted_cloud],
+            )
+        ref = next(s for s in no_news_signals if s.horizon == "60m")
+        tainted = next(s for s in tainted_signals if s.horizon == "60m")
+        self.assertNotAlmostEqual(tainted.pred_bps, ref.pred_bps, places=3)
+        self.assertNotAlmostEqual(tainted.confidence, ref.confidence, places=3)
+        self.assertAlmostEqual(
+            tainted.evidence["pure_ta_pred_bps"], ref.pred_bps, places=3
+        )
+        self.assertAlmostEqual(
+            tainted.evidence["pure_ta_confidence"], ref.confidence, places=4
+        )
+        self.assertAlmostEqual(
+            tainted.evidence["pure_ta_p10_bps"], ref.p10_bps, places=3
+        )
+        self.assertAlmostEqual(
+            tainted.evidence["pure_ta_p90_bps"], ref.p90_bps, places=3
+        )
+        self.assertEqual(tainted.evidence["pure_ta_direction"], ref.direction)
+
+
+class AuditStep1OvernightContractTests(unittest.TestCase):
+    """Fix 7: one unified Tehran overnight/closed-session definition."""
+
+    def test_crosses_tehran_overnight(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        tehran_tz = timezone(timedelta(hours=3, minutes=30))
+
+        def tehran(hour: int, minute: int = 0) -> float:
+            return datetime(2026, 12, 7, hour, minute, tzinfo=tehran_tz).timestamp()
+
+        midday = tehran(12)
+        self.assertFalse(pc.crosses_tehran_overnight(midday, midday + 3_600))
+        self.assertFalse(pc.crosses_tehran_overnight(tehran(9), tehran(21, 59)))
+        # Calendar-date roll-over always crosses.
+        self.assertTrue(pc.crosses_tehran_overnight(tehran(23), tehran(23) + 3_600))
+        self.assertTrue(pc.crosses_tehran_overnight(midday, midday + 12 * 3_600))
+        # A horizon whose start sits outside the bazaar session also crosses.
+        self.assertTrue(pc.crosses_tehran_overnight(tehran(8), tehran(8) + 3_600))
+        # Same for an edge that runs past the 22:00 close.
+        late = tehran(21, 30)
+        self.assertTrue(pc.crosses_tehran_overnight(late, late + 3_600))
+        # Invalid timestamps are never treated as overnight.
+        self.assertFalse(pc.crosses_tehran_overnight(float("nan"), midday))
+        self.assertFalse(pc.crosses_tehran_overnight("not-a-timestamp", midday))
+        self.assertFalse(pc.crosses_tehran_overnight(float("inf"), midday))
+
+    def test_pods_and_layer1_share_the_same_helper(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        moment = datetime(
+            2026, 12, 7, 8, 0, tzinfo=timezone(timedelta(hours=3, minutes=30))
+        ).timestamp()
+        for module in (podmod, sv):
+            expected = pc.crosses_tehran_overnight(moment, moment + 3_600)
+            self.assertTrue(expected)
+            self.assertEqual(module._crosses_overnight(moment, moment + 3_600), expected)
+
+
+
+
 if __name__ == "__main__":
     unittest.main()
-
