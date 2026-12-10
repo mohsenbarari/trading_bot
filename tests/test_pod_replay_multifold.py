@@ -544,6 +544,105 @@ def _dataset(
     return _DATASET_CACHE[key]
 
 
+# ---------------------------------------------------------------------------
+# Step 2 (Codex audit): exact elapsed-time labels across folds
+# ---------------------------------------------------------------------------
+
+
+class FoldExactHorizonTests(unittest.TestCase):
+    """Fold datasets must carry the exact-time target maps, not row offsets."""
+
+    def test_herat_trades_is_not_a_leadlag_input(self) -> None:
+        self.assertNotIn("HERAT_TRADES", sv.LEADLAG_ASSETS)
+        self.assertEqual(
+            [name for name in sv.CROSS_ASSET_FEATURE_NAMES if "trades" in name], []
+        )
+        self.assertEqual([name for name in mf.HERAT_AUX_FEATURES if "trades" in name], [])
+
+    def test_fold_dataset_carries_target_maps_and_helpers_agree(self) -> None:
+        raw = _dataset(600)
+        epochs = np.asarray(raw.epochs, dtype=np.int64)
+        bubble = np.asarray(raw.bubble_bps, dtype=np.float64)
+        target_indices: dict[str, np.ndarray] = {}
+        target_epochs: dict[str, np.ndarray] = {}
+        bubble_targets: dict[str, np.ndarray] = {}
+        for horizon in ("60m", "240m"):
+            t_idx, t_ep, matched = sv.match_exact_horizon_targets(
+                epochs, int(sv.HORIZON_SECONDS[horizon])
+            )
+            safe = np.clip(t_idx, 0, raw.n_rows - 1)
+            target_indices[horizon] = np.where(matched, t_idx, -1).astype(np.int64)
+            target_epochs[horizon] = np.where(matched, t_ep, -1).astype(np.int64)
+            bubble_targets[horizon] = np.where(
+                matched, bubble[safe] - bubble, 0.0
+            )
+        base = dataclasses.replace(
+            raw,
+            target_indices=target_indices,
+            target_epochs=target_epochs,
+            bubble_targets=bubble_targets,
+        )
+        fold = mf._make_fold_dataset(
+            base,
+            fit_rows=np.arange(0, 300, dtype=np.int64),
+            val_rows=np.arange(300, 450, dtype=np.int64),
+            eval_rows=np.arange(450, 600, dtype=np.int64),
+            cutoff_epoch=int(base.epochs[450]),
+        )
+        self.assertIs(fold.target_indices, base.target_indices)
+        self.assertIs(fold.target_epochs, base.target_epochs)
+        self.assertIs(fold.bubble_targets, base.bubble_targets)
+        for horizon in ("60m", "240m"):
+            np.testing.assert_array_equal(
+                mf._horizon_bubble_target(fold, horizon), bubble_targets[horizon]
+            )
+            t_idx, t_ep, matched = sv.match_exact_horizon_targets(
+                epochs, int(sv.HORIZON_SECONDS[horizon])
+            )
+            np.testing.assert_array_equal(
+                target_epochs[horizon], np.where(matched, t_ep, -1).astype(np.int64)
+            )
+
+    def test_bubble_pod_predictions_use_exact_elapsed_targets(self) -> None:
+        base = _dataset(700)
+        horizon = "240m"
+        steps = int(sv.HORIZON_STEPS_BARS[horizon])
+        stat_X = np.asarray(base.bubble_bps, dtype=np.float64).reshape(base.n_rows, 1)
+        fit_tr = np.arange(0, 350, dtype=np.int64)
+        fit_es = np.arange(350, 420, dtype=np.int64)
+        pred, model, alpha = mf._bubble_pod_predictions(
+            base, stat_X, fit_tr=fit_tr, fit_es=fit_es, horizon=horizon, n_jobs=2
+        )
+        self.assertIsNotNone(model)
+        raw = np.nan_to_num(np.asarray(model.predict(stat_X), dtype=np.float64), nan=0.0)
+        np.testing.assert_array_equal(pred, float(alpha) * raw)
+        exact = mf._horizon_bubble_target(base, horizon)
+        offset = np.zeros(base.n_rows, dtype=np.float64)
+        offset[: base.n_rows - steps] = (
+            np.asarray(base.bubble_bps, dtype=np.float64)[steps:]
+            - np.asarray(base.bubble_bps, dtype=np.float64)[: -steps]
+        )
+        # 1800s bars make 240m exactly 8 rows, never the legacy 48-row offset.
+        self.assertFalse(np.array_equal(exact, offset))
+        matured = mf._matured_mask(base, horizon)
+        tr = fit_tr[matured[fit_tr]]
+        va = fit_es[matured[fit_es]]
+        exact_model = sv.fit_lightgbm_l1(
+            stat_X[tr],
+            exact[tr],
+            X_val=stat_X[va] if va.size >= 20 else None,
+            y_val=exact[va] if va.size >= 20 else None,
+            seed=11,
+            n_jobs=2,
+        )
+        np.testing.assert_array_equal(
+            raw,
+            np.nan_to_num(
+                np.asarray(exact_model.predict(stat_X), dtype=np.float64), nan=0.0
+            ),
+        )
+
+
 if __name__ == "__main__":  # pragma: no cover - unittest entry point
     unittest.main()
 

@@ -16,8 +16,13 @@ Postgres ``market_archive`` through three independent watermarked streams:
    of RSS.
 
 ``--market-store-only`` is the offline fallback: it rebuilds the same bars from
-the hot ``market-store.sqlite`` when Postgres is unreachable.  The summary is a
-single JSON document on stdout; no estimator model tree is ever written.
+the hot ``market-store.sqlite`` when Postgres is unreachable.  ``--rebuild-herat``
+deletes and re-streams only the four Herat dollar series: the
+``HERAT_PAPER_TOMORROW`` / ``HERAT_PAPER_TODAY`` / ``HERAT_CASH`` quote candles
+(offer-only, no executed ``TRADE`` ticks) plus the visual-only ``HERAT_TRADES``
+tape, while leaving every companion series and its watermark untouched.  The
+summary is a single JSON document on stdout; no estimator model tree is ever
+written.
 """
 
 from __future__ import annotations
@@ -40,6 +45,10 @@ if str(REPO_ROOT) not in sys.path:
 
 from core.market_intelligence.herat_gold_chart_engine import (  # noqa: E402
     CHART_ENGINE_VERSION,
+    HERAT_CASH,
+    HERAT_PAPER_TODAY,
+    HERAT_PAPER_TOMORROW,
+    HERAT_TRADES,
     ChartStoreWriter,
     epoch_seconds,
     iso_utc,
@@ -51,6 +60,7 @@ from core.market_intelligence.herat_gold_chart_engine import (  # noqa: E402
     rebuild_rollup_bars,
     seed_despiker_from_store,
     utc_datetime,
+    write_watermark,
 )
 
 
@@ -99,6 +109,23 @@ FROM market_data.market_facts
 WHERE source_code IN ('USD_HERAT', 'XAUUSD', 'WALLEX_PUBLIC_API')
   AND quality_state = 'ELIGIBLE'
   AND occurred_at_utc >= to_timestamp(%s::double precision)
+ORDER BY occurred_at_utc ASC
+"""
+
+#: Every Herat dollar series that the ``--rebuild-herat`` path owns.  Companion
+#: series (``ABSHODEH_*`` / ``XAUUSD`` / ``USDT_IRT``) are never rewritten.
+HERAT_REBUILD_SERIES: tuple[str, ...] = (
+    HERAT_PAPER_TOMORROW,
+    HERAT_PAPER_TODAY,
+    HERAT_CASH,
+    HERAT_TRADES,
+)
+
+HERAT_ONLY_QUERY = """
+SELECT source_code, occurred_at_utc, payload
+FROM market_data.market_facts
+WHERE source_code = 'USD_HERAT'
+  AND quality_state = 'ELIGIBLE'
 ORDER BY occurred_at_utc ASC
 """
 
@@ -368,6 +395,12 @@ def _accumulate(target: dict[str, Any], result: Mapping[str, Any]) -> None:
         target.get("max_bar_epoch") is None or maximum > target["max_bar_epoch"]
     ):
         target["max_bar_epoch"] = int(maximum)
+    watermark_epoch = result.get("watermark_epoch")
+    if watermark_epoch is not None and (
+        target.get("watermark_epoch") is None
+        or int(watermark_epoch) > int(target["watermark_epoch"])
+    ):
+        target["watermark_epoch"] = int(watermark_epoch)
 
 
 def ingest_cursor(
@@ -375,7 +408,7 @@ def ingest_cursor(
     cursor: Any,
     tick_factory: Any,
     *,
-    source_name: str,
+    source_name: str | None,
     batch_size: int = 100_000,
     despike: bool = True,
 ) -> dict[str, Any]:
@@ -561,6 +594,77 @@ def refresh_from_market_store(
     return maintain_rollups(writer, totals, rebuild_rollups=rebuild_rollups)
 
 
+def rebuild_herat_series_from_postgres(
+    connection: Any,
+    writer: ChartStoreWriter,
+    *,
+    batch_size: int = 100_000,
+) -> dict[str, Any]:
+    """Delete and re-stream **only** the Herat dollar series from Postgres.
+
+    ``HERAT_TRADES`` stays a visual-only tape, while ``HERAT_PAPER_TOMORROW`` /
+    ``HERAT_PAPER_TODAY`` / ``HERAT_CASH`` are rebuilt from offer-only facts,
+    so a historical archive full of executed ``TRADE`` facts can never leak into
+    the quote candles or the ML/specialist features derived from them.
+
+    Companion series (``ABSHODEH_*`` / ``XAUUSD`` / ``USDT_IRT``) are never
+    touched, and the ``pg_herat_and_companions`` watermark is preserved so the
+    next incremental cron sync does not have to re-stream the whole archive.
+    """
+
+    saved_watermark = read_watermark(writer.connection, WATERMARK_HERAT_COMPANIONS)
+    placeholders = ", ".join("?" for _ in HERAT_REBUILD_SERIES)
+    deleted: dict[str, int] = {}
+    for table in ("minute_bars", "rollup_bars"):
+        cursor = writer.connection.execute(
+            f"DELETE FROM {table} WHERE series_code IN ({placeholders})",
+            HERAT_REBUILD_SERIES,
+        )
+        deleted[table] = int(cursor.rowcount or 0)
+    writer.connection.commit()
+
+    # The despiker windows are per-series deques, so dropping only the four
+    # Herat keys keeps every companion window (and its causal state) intact.
+    cleared_despiker: list[str] = []
+    for code in HERAT_REBUILD_SERIES:
+        if writer.despiker._windows.pop(code, None) is not None:  # noqa: SLF001
+            cleared_despiker.append(code)
+
+    cursor = open_stream_cursor(connection, "herat_chart_rebuild_herat")
+    try:
+        cursor.execute(HERAT_ONLY_QUERY)
+        totals = ingest_cursor(
+            writer,
+            cursor,
+            companion_ticks,
+            source_name=None,
+            batch_size=batch_size,
+        )
+    finally:
+        cursor.close()
+
+    # Streamed ticks never move the companion watermark, so restore it to the
+    # newest of (previous, streamed) instead of letting a rebuild regress it.
+    restored = max(
+        int(saved_watermark[0]) if saved_watermark is not None else 0,
+        int(totals.get("watermark_epoch") or 0),
+    )
+    if saved_watermark is not None or restored > 0:
+        write_watermark(
+            writer.connection,
+            WATERMARK_HERAT_COMPANIONS,
+            restored,
+            saved_watermark[1] if saved_watermark is not None else "",
+        )
+        writer.connection.commit()
+
+    totals["mode"] = "postgres_rebuild_herat"
+    totals["deleted_rows"] = deleted
+    totals["despiker_cleared"] = cleared_despiker
+    totals["herat_watermark_epoch"] = restored
+    return maintain_rollups(writer, totals, rebuild_rollups=True)
+
+
 def summarize(
     result: Mapping[str, Any], *, elapsed_seconds: float, output_db: Path | str
 ) -> dict[str, Any]:
@@ -632,6 +736,14 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="rebuild the pre-aggregated rollup_bars table from minute_bars",
     )
+    parser.add_argument(
+        "--rebuild-herat",
+        action="store_true",
+        help=(
+            "delete and re-stream only the Herat dollar series from Postgres "
+            "(quote-only candles plus the visual HERAT_TRADES tape)"
+        ),
+    )
     return parser
 
 
@@ -660,11 +772,43 @@ def run(
     lookback_days: int = DEFAULT_LOOKBACK_DAYS,
     now: datetime | None = None,
     rebuild_rollups: bool = False,
+    rebuild_herat: bool = False,
 ) -> dict[str, Any]:
     """Run one full refresh and return the aggregated result."""
 
     writer = ChartStoreWriter(output_db)
     try:
+        if rebuild_herat:
+            # A Herat-only rebuild always needs the archive: the hot market
+            # store cannot prove that older TRADE facts were folded into the
+            # quote candles, so there is no safe offline fallback here.
+            try:
+                connection = connect_market_archive(
+                    application_name="herat-gold-charts-rebuild"
+                )
+            except Exception as exc:  # noqa: BLE001 - report, never fake a fix
+                return {
+                    "status": "FAILED",
+                    "mode": "postgres_rebuild_herat",
+                    "fallback_reason": f"{type(exc).__name__}: {exc}",
+                }
+            try:
+                try:
+                    connection.set_session(readonly=True, autocommit=False)
+                except Exception:  # pragma: no cover - mocks have no sessions
+                    pass
+                result = rebuild_herat_series_from_postgres(connection, writer)
+            finally:
+                try:
+                    connection.rollback()
+                except Exception:  # pragma: no cover - closed session
+                    pass
+                try:
+                    connection.close()
+                except Exception:  # pragma: no cover - already closed
+                    pass
+            result["status"] = "OK"
+            return result
         if market_store_only:
             return refresh_from_market_store(
                 writer,
@@ -719,6 +863,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         market_store_only=bool(args.market_store_only),
         lookback_days=int(args.lookback_days),
         rebuild_rollups=bool(getattr(args, "rebuild_rollups", False)),
+        rebuild_herat=bool(getattr(args, "rebuild_herat", False)),
     )
     summary = summarize(
         result,

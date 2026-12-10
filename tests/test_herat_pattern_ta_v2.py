@@ -162,6 +162,54 @@ class CausalityHeratV2Tests(unittest.TestCase):
         )
 
 
+class HeratTradesIsolationTests(unittest.TestCase):
+    """Step 2: the executed ``HERAT_TRADES`` tape never reaches the models."""
+
+    def test_trades_series_and_patterns_are_gone(self) -> None:
+        self.assertNotIn("HERAT_TRADES", herat_v2.HERAT_SERIES)
+        codes = {spec.code for spec in herat_v2.PATTERN_CATALOG}
+        self.assertEqual(len(herat_v2.PATTERN_CATALOG), 20)
+        self.assertNotIn("bull_trades_above_quote", codes)
+        self.assertNotIn("bear_trades_below_quote", codes)
+        self.assertEqual([code for code in codes if "trades" in code], [])
+
+    def test_perturbing_trades_bars_keeps_domain_and_patterns_bit_identical(self) -> None:
+        bars_a, mtf, ep = _synthetic_bundle(900, seed=23)
+        trades = bars_a["HERAT_TRADES"]
+        bars_b = dict(bars_a)
+        bars_b["HERAT_TRADES"] = AssetBars(
+            asset=trades.asset,
+            timeframe=trades.timeframe,
+            bar_epoch=trades.bar_epoch,
+            open=trades.open * 1.50,
+            high=trades.high * 1.70,
+            low=trades.low * 0.50,
+            close=trades.close * 1.40,
+            tick_count=trades.tick_count * 3.0,
+            trade_count=trades.trade_count * 25.0,
+            buy_count=trades.buy_count + 500.0,
+            sell_count=trades.sell_count + 500.0,
+        )
+        cutoff_ep = int(ep[620])
+        kwargs = {
+            "cutoff_epoch": cutoff_ep,
+            "last_bar_epoch": int(ep[-1]),
+            "embargo_seconds": 3600,
+            "mtf_fixture": mtf,
+        }
+        ds_a = herat_v2.build_herat_v2_dataset(bars_5m_fixture=bars_a, **kwargs)
+        ds_b = herat_v2.build_herat_v2_dataset(bars_5m_fixture=bars_b, **kwargs)
+        self.assertEqual(ds_a.domain_names, ds_b.domain_names)
+        self.assertEqual(
+            [name for name in ds_a.domain_names if "trades" in name], []
+        )
+        self.assertEqual(
+            [name for name in ds_a.pattern_names if "trades" in name], []
+        )
+        np.testing.assert_array_equal(ds_a.domain_X, ds_b.domain_X)
+        np.testing.assert_array_equal(ds_a.pattern_X, ds_b.pattern_X)
+
+
 class ForbiddenConstantTests(unittest.TestCase):
     def test_no_forbidden_lifetime_constant(self) -> None:
         forbidden = "lifetime" + "_seconds"

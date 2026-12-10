@@ -1265,12 +1265,6 @@ def _herat_market_evidence(
             _feature_value(names, matrix, "herat_tom_minus_today_bps", row), 3
         ),
         "today_age_sec": today_age,
-        "trades_activity_z": round(
-            _feature_value(names, matrix, "herat_trades_activity_z", row), 3
-        ),
-        "trades_burst_ratio": round(
-            _feature_value(names, matrix, "herat_trades_burst_ratio", row), 3
-        ),
         "all3_log_buy_sell_1h": round(
             _feature_value(names, matrix, "herat_all3_log_bs_1h", row), 3
         ),
@@ -2731,6 +2725,7 @@ def train_all_v2_live_bundles(
             dataset.fit_rows,
             dataset.val_rows,
             overnight=dataset.overnight,
+            matured=dataset.matured,
             horizons=horizons,
             n_jobs=int(n_jobs),
             bundle_path=regime_time_path,

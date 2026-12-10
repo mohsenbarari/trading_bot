@@ -56,6 +56,7 @@ from core.market_intelligence.pod_orchestrator.central_meta_v2 import (
 from core.market_intelligence.pod_orchestrator.contracts import (
     DEFAULT_OHLCV_DB,
     DEFAULT_POD_OUTPUT_DIR,
+    HORIZON_SECONDS,
     MARKET_REGIME_LABELS_FA,
     MARKET_REGIMES,
     POD_HORIZONS,
@@ -68,8 +69,10 @@ from core.market_intelligence.pod_orchestrator.contracts import (
     utc_now_iso,
 )
 from core.market_intelligence.pod_orchestrator.specialists_v2 import (
+    HORIZON_MATCH_TOLERANCE_SECONDS,
     _fit_shrinkage,
     build_pod_dataset_from_snapshot,
+    match_exact_horizon_targets,
     train_cross_asset_leadlag_bundle,
     train_offer_microstructure_bundle,
     train_regime_time_bundle,
@@ -119,7 +122,6 @@ HERAT_AUX_FEATURES: tuple[str, ...] = (
     "z_herat_60m",
     "z_herat_240m",
     "herat_tom_vs_cash_bps",
-    "herat_tom_vs_trades_bps",
     "ret_usdt_60m",
 )
 XAU_AUX_FEATURES: tuple[str, ...] = (
@@ -150,6 +152,48 @@ def _bps_change(price: float, origin: float) -> float:
     if price <= 0.0 or origin <= 0.0:
         return 0.0
     return BPS * math.log(price / origin)
+
+
+def _horizon_bubble_target(dataset: Any, horizon: str) -> np.ndarray:
+    """Exact elapsed-time bubble delta target for ``horizon``.
+
+    The frozen :class:`PodDataset` carries ``bubble_targets`` already matched to
+    the real bar that printed ``horizon`` seconds later; any dataset that
+    predates that field (or a hand-built fixture) recomputes the identical label
+    with :func:`match_exact_horizon_targets` instead of a fixed row offset.
+    """
+
+    n = int(getattr(dataset, "n_rows", len(dataset.epochs)))
+    stored = getattr(dataset, "bubble_targets", None) or {}
+    target = stored.get(horizon)
+    if target is not None and np.asarray(target).size == n:
+        return np.asarray(target, dtype=np.float64)
+    bubble = np.asarray(dataset.bubble_bps, dtype=np.float64)
+    if n == 0:
+        return np.zeros(0, dtype=np.float64)
+    t_idx, _t_ep, matched = match_exact_horizon_targets(
+        np.asarray(dataset.epochs, dtype=np.int64),
+        int(HORIZON_SECONDS.get(horizon, 3_600)),
+        max_slip_seconds=HORIZON_MATCH_TOLERANCE_SECONDS,
+    )
+    safe_idx = np.clip(t_idx, 0, n - 1)
+    return np.where(matched, bubble[safe_idx] - bubble, 0.0)
+
+
+def _horizon_maturity_epochs(dataset: Any, horizon: str) -> np.ndarray:
+    """Epoch at which each row's ``horizon`` label really becomes observable."""
+
+    n = int(getattr(dataset, "n_rows", len(dataset.epochs)))
+    stored = getattr(dataset, "target_epochs", None) or {}
+    t_ep = stored.get(horizon)
+    if t_ep is None or np.asarray(t_ep).size != n:
+        _t_idx, t_ep, _matched = match_exact_horizon_targets(
+            np.asarray(dataset.epochs, dtype=np.int64),
+            int(HORIZON_SECONDS.get(horizon, 3_600)),
+            max_slip_seconds=HORIZON_MATCH_TOLERANCE_SECONDS,
+        )
+    values = np.asarray(t_ep, dtype=np.int64).reshape(-1)
+    return np.where(values > 0, values, np.iinfo(np.int64).max).astype(np.int64)
 
 
 # ---------------------------------------------------------------------------
@@ -798,15 +842,9 @@ def _fit_joint_v2_meta_oof_and_eval(
         HALF_LIFE_DAYS,
         PRIOR_WEIGHT,
     )
-    from core.market_intelligence.pod_orchestrator.specialists_v2 import (
-        HORIZON_STEPS_BARS,
-    )
 
     n = int(dataset.n_rows)
-    steps = int(HORIZON_STEPS_BARS.get(horizon, 12))
-    maturity = np.full(n, np.iinfo(np.int64).max, dtype=np.int64)
-    if n > steps:
-        maturity[:-steps] = dataset.epochs[steps:]
+    maturity = _horizon_maturity_epochs(dataset, horizon)
     target_ret = np.nan_to_num(
         np.asarray(dataset.targets.get(horizon, np.zeros(n)), dtype=np.float64),
         nan=0.0,
@@ -922,10 +960,6 @@ def _train_v2_base_pods(
 ) -> dict[str, Any]:
     """Train all seven directional V2 pods strictly before ``cutoff_epoch``."""
 
-    from core.market_intelligence.pod_orchestrator.specialists_v2 import (
-        HORIZON_STEPS_BARS,
-    )
-
     fit_rows = np.asarray(dataset.fit_rows, dtype=np.int64)
     val_rows = np.asarray(dataset.val_rows, dtype=np.int64)
     target_horizons = list(horizons)
@@ -969,6 +1003,7 @@ def _train_v2_base_pods(
         fit_tr,
         fit_es,
         overnight=dataset.overnight,
+        matured=dataset.matured,
         horizons=POD_HORIZONS,
         n_jobs=int(n_jobs),
     )
@@ -1037,10 +1072,7 @@ def _train_v2_base_pods(
         for horizon in target_horizons:
             if horizon not in ta_signals:
                 continue
-            steps = int(HORIZON_STEPS_BARS.get(horizon, 12))
-            b_target = np.zeros(dataset.n_rows, dtype=np.float64)
-            if dataset.n_rows > steps:
-                b_target[:-steps] = dataset.bubble_bps[steps:] - dataset.bubble_bps[:-steps]
+            b_target = _horizon_bubble_target(dataset, horizon)
             matured_h = np.asarray(
                 dataset.matured.get(horizon, np.ones(dataset.n_rows, dtype=bool)),
                 dtype=bool,
@@ -1227,6 +1259,14 @@ def _fit_val_scenario_priors_by_conflict(
             actual_arr = dataset.targets.get(h_str)
             if actual_arr is None or not math.isfinite(_safe_float(actual_arr[row], float("nan"))):
                 continue
+            matured_h = np.asarray(
+                (getattr(dataset, "matured", None) or {}).get(
+                    h_str, np.ones(int(dataset.n_rows), dtype=bool)
+                ),
+                dtype=bool,
+            )
+            if not bool(matured_h[row]):
+                continue
             valid_horizons.append(h_str)
             signals.append(_regime_signal(dataset, row, h_str, epoch))
             for pod in META_POD_ORDER:
@@ -1307,8 +1347,16 @@ def _val_meta_bundle(
         target = np.asarray(
             dataset.targets.get(horizon, np.zeros(dataset.n_rows)), dtype=np.float64
         )
+        matured_h = np.asarray(
+            (getattr(dataset, "matured", None) or {}).get(
+                horizon, np.ones(dataset.n_rows, dtype=bool)
+            ),
+            dtype=bool,
+        )
         base_preds[horizon] = matrix[val_rows]
-        actual[horizon] = target[val_rows]
+        # Unmatured labels are 0.0 placeholders, so they must never reach the
+        # meta-router's validation MAE / shrinkage / residual bands.
+        actual[horizon] = np.where(matured_h, target, np.nan)[val_rows]
         night[horizon] = np.asarray(
             dataset.overnight.get(horizon, np.zeros(dataset.n_rows, dtype=bool)),
             dtype=bool,
@@ -1463,7 +1511,25 @@ def _score_eval_rows(
     regime_pairs: dict[str, dict[str, list[tuple[float, float]]]] = {}
     herat_status = {"OK": 0, "STALE": 0, "DEGRADED": 0}
     skipped_pre_cutoff = 0
+    skipped_unmatured = 0
     missing_context = 0
+
+    target_epochs_map = getattr(dataset, "target_epochs", None) or {}
+    matured_map = getattr(dataset, "matured", None) or {}
+    n_ds = int(getattr(dataset, "n_rows", len(dataset.epochs)))
+    eval_valid_by_h: dict[str, np.ndarray] = {}
+    for raw_h in horizons:
+        h_key = str(raw_h)
+        t_ep_arr = target_epochs_map.get(h_key)
+        if t_ep_arr is not None and np.asarray(t_ep_arr).size == n_ds:
+            # Post-cutoff eval rows must be checked against exact elapsed-time
+            # maturity (``target_epochs > 0``), NOT ``dataset.matured`` which
+            # ANDs in ``snapshot_matured`` (strictly <= cutoff_epoch for fit/val).
+            eval_valid_by_h[h_key] = np.asarray(t_ep_arr, dtype=np.int64) > 0
+        else:
+            eval_valid_by_h[h_key] = np.asarray(
+                matured_map.get(h_key, np.ones(n_ds, dtype=bool)), dtype=bool
+            )
 
     for epoch, horizon in sorted(price_grid):
         if int(epoch) <= int(cutoff_epoch):
@@ -1475,6 +1541,12 @@ def _score_eval_rows(
         row = row_index.get(int(epoch))
         if row is None:
             missing_context += 1
+            continue
+        valid_eval = eval_valid_by_h.get(str(horizon))
+        if valid_eval is not None and not bool(valid_eval[row]):
+            # The horizon never actually printed inside the accepted slip, so
+            # this cell has no honest realised label to score.
+            skipped_unmatured += 1
             continue
         origin = _safe_float(dataset.absh_close[row])
         if origin <= 0.0:
@@ -1637,6 +1709,7 @@ def _score_eval_rows(
         "regime_pairs": regime_pairs,
         "herat_status": herat_status,
         "skipped_pre_cutoff_rows": skipped_pre_cutoff,
+        "skipped_unmatured_rows": skipped_unmatured,
         "missing_frozen_context_rows": missing_context,
     }
 
@@ -1765,6 +1838,7 @@ def run_pod_replay_10d(
     report["n_rows"] = len(v2_rows)
     report["n_v1_rows"] = len(v1_rows)
     report["skipped_pre_cutoff_rows"] = scored["skipped_pre_cutoff_rows"]
+    report["skipped_unmatured_rows"] = scored["skipped_unmatured_rows"]
     report["missing_frozen_context_rows"] = scored["missing_frozen_context_rows"]
     report["overall"] = _aggregate_scoreboard(v2_rows)
     report["by_horizon"] = {
@@ -1941,6 +2015,7 @@ def render_replay_report_md(report: Mapping[str, Any]) -> str:
         f"- افق‌ها: {', '.join(report.get('horizons') or [])}",
         f"- تعداد ردیف ارزیابی V2: {report.get('n_rows')}",
         f"- ردیف‌های قبل از برش (حذف‌شده): {report.get('skipped_pre_cutoff_rows')}",
+        f"- ردیف‌های نابالغ (حذف‌شده): {report.get('skipped_unmatured_rows')}",
         f"- مبنای بریر یکنواخت: {report.get('uniform_brier_baseline')}",
         f"- برتری بریر نسبت به یکنواخت: {report.get('brier_edge_vs_uniform')}",
         f"- زمان اجرا (ثانیه): {report.get('elapsed_sec')}",

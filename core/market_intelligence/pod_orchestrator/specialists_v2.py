@@ -250,8 +250,53 @@ OFFER_MICRO_BUNDLE_SCHEMA = "offer_microstructure_v2_bundle_v1"
 REGIME_TIME_BUNDLE_SCHEMA = "regime_time_v2_bundle_v1"
 LEADLAG_BUNDLE_SCHEMA = "cross_asset_leadlag_v2_bundle_v1"
 
-#: 5m bar steps per pod horizon (30m / 60m / 240m).
+#: Legacy 5m bar steps per pod horizon (30m / 60m / 240m).  Kept for external
+#: imports/tests only: target labelling now uses
+#: :func:`match_exact_horizon_targets`, so a market closure can never shift a
+#: label onto the wrong bar.
 HORIZON_STEPS_BARS: dict[str, int] = {"30m": 6, "60m": 12, "240m": 48}
+
+#: Maximum accepted lateness when matching a target horizon to a real bar end.
+#: Mirrors ``SETTLE_MATCH_TOLERANCE_SECONDS`` in ``bus.py``.
+HORIZON_MATCH_TOLERANCE_SECONDS: int = 600
+
+
+def match_exact_horizon_targets(
+    epochs: np.ndarray,
+    horizon_seconds: int,
+    *,
+    max_slip_seconds: int = HORIZON_MATCH_TOLERANCE_SECONDS,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Match every row to the first real bar at/after its exact elapsed horizon.
+
+    ``epochs`` must be sorted (ascending).  For row ``i`` the target is
+    ``epochs[i] + horizon_seconds``; the match is the first bar whose own epoch
+    is at or after that target, accepted only while the slip (``bar - target``)
+    stays inside ``[0, max_slip_seconds]``.  A row that would need a bar after
+    the sample end, or that would have to skip a longer closure/gap, yields
+    ``index = -1`` / ``epoch = -1`` / ``matched = False`` so it can never be
+    labelled with a placeholder forward return.
+    """
+
+    values = np.asarray(epochs, dtype=np.int64).reshape(-1)
+    n = int(values.size)
+    if n == 0:
+        return (
+            np.zeros(0, dtype=np.int64),
+            np.zeros(0, dtype=np.int64),
+            np.zeros(0, dtype=bool),
+        )
+    target = values + int(horizon_seconds)
+    j = np.searchsorted(values, target, side="left")
+    in_bounds = j < n
+    safe_j = np.minimum(j, max(n - 1, 0))
+    slip = values[safe_j] - target
+    matched = in_bounds & (slip >= 0) & (slip <= int(max_slip_seconds))
+    return (
+        np.where(matched, safe_j, -1).astype(np.int64),
+        np.where(matched, values[safe_j], -1).astype(np.int64),
+        matched.astype(bool),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1435,7 +1480,7 @@ def train_offer_microstructure_bundle(
             matured.get(horizon, np.ones(y.size, dtype=bool)), dtype=bool
         )
         ok_fit = fit_idx[mature[fit_idx] & np.isfinite(y[fit_idx])]
-        ok_val = val_idx[np.isfinite(y[val_idx])]
+        ok_val = val_idx[mature[val_idx] & np.isfinite(y[val_idx])]
         if ok_fit.size < 120 or ok_val.size < 20:
             continue
         model = fit_lightgbm_l1(
@@ -2149,16 +2194,23 @@ def train_regime_time_bundle(
     val_rows: Sequence[int] | np.ndarray,
     *,
     overnight: Mapping[str, np.ndarray] | None = None,
+    matured: Mapping[str, np.ndarray] | None = None,
     horizons: Sequence[str] = ("30m", "60m", "240m"),
     n_jobs: int = 4,
     bundle_path: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Train the regime x Tehran-calendar specialist strictly on ``fit_rows``."""
+    """Train the regime x Tehran-calendar specialist strictly on ``fit_rows``.
+
+    ``matured`` masks out rows whose horizon never actually printed (closures /
+    gaps), so an unmatured 0.0 placeholder label can never reach the EB tables,
+    the LightGBM fit, or the validation MAE / shrinkage.
+    """
 
     started = time.perf_counter()
     fit_idx = np.asarray(fit_rows, dtype=np.int64).reshape(-1)
     val_idx = np.asarray(val_rows, dtype=np.int64).reshape(-1)
     night_map = dict(overnight or {})
+    matured_map = dict(matured or {})
     models: dict[str, Any] = {}
     eb_tables: dict[str, Any] = {}
     blend: dict[str, dict[str, float]] = {}
@@ -2171,15 +2223,18 @@ def train_regime_time_bundle(
         night = np.asarray(
             night_map.get(horizon, np.zeros(y.size, dtype=bool)), dtype=bool
         )
-        ok_fit = fit_idx[np.isfinite(y[fit_idx])]
-        ok_val = val_idx[np.isfinite(y[val_idx])]
+        mature = np.asarray(
+            matured_map.get(horizon, np.ones(y.size, dtype=bool)), dtype=bool
+        )
+        ok_fit = fit_idx[mature[fit_idx] & np.isfinite(y[fit_idx])]
+        ok_val = val_idx[mature[val_idx] & np.isfinite(y[val_idx])]
         if ok_fit.size < 120 or ok_val.size < 30:
             continue
         in_fit = ok_fit[~night[ok_fit]]
         in_median = float(np.median(y[in_fit])) if in_fit.size > 0 else 0.0
         y_train = np.where(~night, y - in_median, y)
         tables = fit_regime_time_eb_tables(
-            context, y_train, fit_idx, crosses_overnight=night
+            context, y_train, ok_fit, crosses_overnight=night
         )
         matrix = build_regime_time_matrix(context, tables, horizon, overnight=night)
         eb_column = (
@@ -2522,7 +2577,6 @@ LEADLAG_ASSETS: tuple[str, ...] = (
     "ABSHODEH_SWIM_TOMORROW",
     "HERAT_PAPER_TOMORROW",
     "HERAT_CASH",
-    "HERAT_TRADES",
     "USDT_IRT",
     "XAUUSD",
 )
@@ -2533,7 +2587,6 @@ LEADLAG_SHORT: dict[str, str] = {
     "ABSHODEH_SWIM_TOMORROW": "absh_swim",
     "HERAT_PAPER_TOMORROW": "herat",
     "HERAT_CASH": "herat_cash",
-    "HERAT_TRADES": "herat_trades",
     "USDT_IRT": "usdt",
     "XAUUSD": "xau",
 }
@@ -2583,9 +2636,7 @@ CROSS_ASSET_FEATURE_NAMES: tuple[str, ...] = tuple(
         "absh_swim_tom_vs_paper_tom_chg_30m_bps",
         "absh_swim_tom_vs_paper_tom_chg_60m_bps",
         "herat_tom_vs_cash_bps",
-        "herat_tom_vs_trades_bps",
         "herat_tom_vs_cash_chg_60m_bps",
-        "herat_tom_vs_trades_chg_60m_bps",
     ]
     + [
         f"stale_hours_{LEADLAG_SHORT[asset]}"
@@ -2712,9 +2763,6 @@ def compute_leadlag_features(
     columns["herat_tom_vs_cash_bps"] = _spread_bps(
         "HERAT_PAPER_TOMORROW", "HERAT_CASH"
     )
-    columns["herat_tom_vs_trades_bps"] = _spread_bps(
-        "HERAT_PAPER_TOMORROW", "HERAT_TRADES"
-    )
     def _lagged_change(series: np.ndarray, steps: int) -> np.ndarray:
         """Causal ``steps``-bar change with a safe warm-up of zeros."""
 
@@ -2738,8 +2786,9 @@ def compute_leadlag_features(
         ("absh_swim_tom_vs_paper_tom", 12),
     ):
         columns[f"{name}_chg_60m_bps"] = _lagged_change(columns[f"{name}_bps"], steps)
-    for name in ("herat_tom_vs_cash", "herat_tom_vs_trades"):
-        columns[f"{name}_chg_60m_bps"] = _lagged_change(columns[f"{name}_bps"], 12)
+    columns["herat_tom_vs_cash_chg_60m_bps"] = _lagged_change(
+        columns["herat_tom_vs_cash_bps"], 12
+    )
     for asset in (
         "ABSHODEH_PAPER_TOMORROW",
         "HERAT_PAPER_TOMORROW",
@@ -2861,7 +2910,7 @@ def train_cross_asset_leadlag_bundle(
             matured.get(horizon, np.ones(y.size, dtype=bool)), dtype=bool
         )
         ok_fit = fit_idx[mature[fit_idx] & np.isfinite(y[fit_idx])]
-        ok_val = val_idx[np.isfinite(y[val_idx])]
+        ok_val = val_idx[mature[val_idx] & np.isfinite(y[val_idx])]
         if ok_fit.size < 120 or ok_val.size < 30:
             continue
         in_fit = ok_fit[~night[ok_fit]]
@@ -3182,6 +3231,9 @@ class PodDataset:
     targets: dict[str, np.ndarray] = field(default_factory=dict)
     overnight: dict[str, np.ndarray] = field(default_factory=dict)
     matured: dict[str, np.ndarray] = field(default_factory=dict)
+    target_indices: dict[str, np.ndarray] = field(default_factory=dict)
+    target_epochs: dict[str, np.ndarray] = field(default_factory=dict)
+    bubble_targets: dict[str, np.ndarray] = field(default_factory=dict)
     fit_rows: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int64))
     val_rows: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int64))
     eval_rows: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int64))
@@ -3274,29 +3326,53 @@ def build_pod_dataset_from_snapshot(
     # strictly backward-looking.
     targets: dict[str, np.ndarray] = {}
     matured: dict[str, np.ndarray] = {}
-    overnight = {
-        horizon: np.asarray(payload[f"overnight_{horizon}"], dtype=bool)[order]
-        for horizon in horizons
-        if f"overnight_{horizon}" in payload
-    }
+    target_indices: dict[str, np.ndarray] = {}
+    target_epochs: dict[str, np.ndarray] = {}
+    bubble_targets: dict[str, np.ndarray] = {}
+    overnight: dict[str, np.ndarray] = {}
     for horizon in horizons:
-        steps = int(HORIZON_STEPS_BARS.get(horizon, 12))
-        forward = np.zeros(n, dtype=np.float64)
-        valid = np.zeros(n, dtype=bool)
-        if n > steps:
-            okay = (absh[:-steps] > 0.0) & (absh[steps:] > 0.0)
-            forward[:-steps] = np.where(
-                okay, BPS * np.log(np.maximum(absh[steps:], 1e-9) / np.maximum(absh[:-steps], 1e-9)), 0.0
-            )
-            valid[:-steps] = okay
+        sec = int(HORIZON_SECONDS[horizon])
+        t_idx, t_ep, matched = match_exact_horizon_targets(
+            epochs,
+            sec,
+            max_slip_seconds=HORIZON_MATCH_TOLERANCE_SECONDS,
+        )
         snapshot_matured = (
             np.asarray(payload[f"matured_{horizon}"], dtype=bool)[order]
             if f"matured_{horizon}" in payload
             else np.ones(n, dtype=bool)
         )
-        targets[horizon] = forward
-        matured[horizon] = valid & snapshot_matured
-        overnight.setdefault(horizon, np.zeros(n, dtype=bool))
+        if n > 0:
+            safe_idx = np.clip(t_idx, 0, n - 1)
+            valid = matched & (absh > 0.0) & (absh[safe_idx] > 0.0)
+            forward = np.where(
+                valid,
+                BPS
+                * np.log(np.maximum(absh[safe_idx], 1e-9) / np.maximum(absh, 1e-9)),
+                0.0,
+            )
+            b_delta = np.where(valid, bubble[safe_idx] - bubble, 0.0)
+            night = np.asarray(
+                [
+                    crosses_tehran_overnight(
+                        int(epochs[i]),
+                        int(t_ep[i] if t_ep[i] > 0 else epochs[i] + sec),
+                    )
+                    for i in range(n)
+                ],
+                dtype=bool,
+            )
+        else:
+            valid = np.zeros(0, dtype=bool)
+            forward = np.zeros(0, dtype=np.float64)
+            b_delta = np.zeros(0, dtype=np.float64)
+            night = np.zeros(0, dtype=bool)
+        targets[horizon] = np.asarray(forward, dtype=np.float64)
+        matured[horizon] = np.asarray(valid & snapshot_matured, dtype=bool)
+        overnight[horizon] = np.asarray(night, dtype=bool)
+        target_indices[horizon] = np.where(valid, t_idx, -1).astype(np.int64)
+        target_epochs[horizon] = np.where(valid, t_ep, -1).astype(np.int64)
+        bubble_targets[horizon] = np.asarray(b_delta, dtype=np.float64)
 
     if cutoff_epoch is None:
         matured_all = np.zeros(n, dtype=bool)
@@ -3347,6 +3423,9 @@ def build_pod_dataset_from_snapshot(
         targets=targets,
         overnight=overnight,
         matured=matured,
+        target_indices=target_indices,
+        target_epochs=target_epochs,
+        bubble_targets=bubble_targets,
         fit_rows=np.asarray(fit_rows, dtype=np.int64),
         val_rows=np.asarray(val_rows, dtype=np.int64),
         eval_rows=np.asarray(eval_rows, dtype=np.int64),
@@ -3360,6 +3439,8 @@ def build_pod_dataset_from_snapshot(
             "n_eval_rows": int(np.asarray(eval_rows).size),
             "first_epoch": int(epochs[0]) if n else 0,
             "last_epoch": int(epochs[-1]) if n else 0,
+            "target_matching": "exact_elapsed_time",
+            "target_max_slip_seconds": HORIZON_MATCH_TOLERANCE_SECONDS,
         },
     )
 

@@ -410,16 +410,25 @@ class SeriesMappingTests(unittest.TestCase):
         )
         self.assertEqual(
             engine.map_herat_series("TOMORROW", "PAPER_NORMAL", "TRADE"),
-            (engine.HERAT_PAPER_TOMORROW, engine.HERAT_TRADES),
+            (engine.HERAT_TRADES,),
         )
         self.assertEqual(
             engine.map_herat_series("TODAY", "PHYSICAL", "TRADE"),
-            (engine.HERAT_CASH, engine.HERAT_TRADES),
+            (engine.HERAT_TRADES,),
         )
         self.assertEqual(
             engine.map_herat_series(None, "PAPER_NORMAL", "TRADE"),
-            (engine.HERAT_PAPER_TOMORROW, engine.HERAT_TRADES),
+            (engine.HERAT_TRADES,),
         )
+        # Execution ticks stay isolated: the quote series are never appended.
+        for settlement, form in (
+            (None, "PAPER_NORMAL"),
+            ("TOMORROW", "PAPER_NORMAL"),
+            ("TODAY", "PHYSICAL"),
+            ("CASH", "PAPER_NORMAL"),
+        ):
+            for quote in (engine.HERAT_PAPER_TOMORROW, engine.HERAT_PAPER_TODAY, engine.HERAT_CASH):
+                self.assertNotIn(quote, engine.map_herat_series(settlement, form, "TRADE"))
 
     def test_companion_mapping(self) -> None:
         self.assertEqual(engine.map_companion_series("USDT_IRT"), (engine.USDT_IRT,))
@@ -1279,6 +1288,11 @@ class RefreshScriptTests(ChartEngineTestCase):
                 "SELECT trade_count FROM minute_bars WHERE series_code = ?",
                 (engine.HERAT_TRADES,),
             ).fetchone()[0]
+            paper_trades = writer.connection.execute(
+                "SELECT COALESCE(SUM(trade_count), 0) FROM minute_bars "
+                "WHERE series_code = ?",
+                (engine.HERAT_PAPER_TOMORROW,),
+            ).fetchone()[0]
             watermarks = {
                 name: engine.read_watermark(writer.connection, name)
                 for name in (
@@ -1303,6 +1317,7 @@ class RefreshScriptTests(ChartEngineTestCase):
         self.assertEqual(counts[engine.XAUUSD], 1)
         self.assertEqual(counts[engine.USDT_IRT], 1)
         self.assertEqual(trades, 1)
+        self.assertEqual(paper_trades, 0)
         self.assertEqual(result["bars_written"], sum(counts.values()))
         self.assertEqual(result["mode"], "postgres")
         for name, watermark in watermarks.items():
@@ -1354,6 +1369,175 @@ class RefreshScriptTests(ChartEngineTestCase):
         self.assertEqual(second["bars_written"], 0)
         self.assertGreater(second["ticks_skipped"], 0)
         self.assertEqual(before, after)
+
+    def test_rebuild_herat_series_strips_trades_keeps_companions(self) -> None:
+        db_path = self.path("rebuild-herat.sqlite3")
+        writer = engine.ChartStoreWriter(db_path)
+        minute = self.START
+        tick = int(minute.timestamp())
+        saved_watermark = tick + 900
+        try:
+            # A pre-Step-2 store: an executed TRADE tick was folded into the
+            # paper-tomorrow candle, plus untouched companion history.
+            writer.write_ticks(
+                [
+                    (engine.HERAT_PAPER_TOMORROW, tick + 5, 294_000.0, False, "SELL"),
+                    (engine.HERAT_PAPER_TOMORROW, tick + 25, 300_000.0, True, "BUY"),
+                    (engine.HERAT_TRADES, tick + 25, 300_500.0, True, "BUY"),
+                    (
+                        engine.ABSHODEH_PAPER_TOMORROW,
+                        tick + 5,
+                        114_000_000.0,
+                        False,
+                        "SELL",
+                    ),
+                    (engine.XAUUSD, tick + 5, 3_755.0, False, "MID"),
+                    (engine.USDT_IRT, tick + 5, 304_000.0, False, "MID"),
+                ]
+            )
+            engine.write_watermark(
+                writer.connection,
+                refresh.WATERMARK_HERAT_COMPANIONS,
+                saved_watermark,
+            )
+            writer.connection.commit()
+            companions_before = self._rows_for(
+                writer.connection,
+                (
+                    engine.ABSHODEH_PAPER_TOMORROW,
+                    engine.XAUUSD,
+                    engine.USDT_IRT,
+                ),
+            )
+            result = refresh.rebuild_herat_series_from_postgres(
+                # ``HERAT_ONLY_QUERY`` only ever returns ``USD_HERAT`` facts.
+                _FakeConnection(
+                    {
+                        "companions": [
+                            row
+                            for row in self._rows()["companions"]
+                            if row[0] == "USD_HERAT"
+                        ]
+                    }
+                ),
+                writer,
+            )
+            quote_trades = {
+                code: writer.connection.execute(
+                    "SELECT COALESCE(SUM(trade_count), 0) FROM minute_bars "
+                    "WHERE series_code = ?",
+                    (code,),
+                ).fetchone()[0]
+                for code in (
+                    engine.HERAT_PAPER_TOMORROW,
+                    engine.HERAT_PAPER_TODAY,
+                    engine.HERAT_CASH,
+                )
+            }
+            paper_row = writer.connection.execute(
+                "SELECT close, tick_count, trade_count FROM minute_bars "
+                "WHERE series_code = ?",
+                (engine.HERAT_PAPER_TOMORROW,),
+            ).fetchone()
+            trades_row = writer.connection.execute(
+                "SELECT close, tick_count, trade_count FROM minute_bars "
+                "WHERE series_code = ?",
+                (engine.HERAT_TRADES,),
+            ).fetchone()
+            rollup_rows = {
+                (row[0], row[1]): int(row[2])
+                for row in writer.connection.execute(
+                    "SELECT timeframe, series_code, SUM(trade_count) FROM rollup_bars "
+                    "WHERE series_code IN (?, ?) GROUP BY 1, 2",
+                    (engine.HERAT_PAPER_TOMORROW, engine.HERAT_TRADES),
+                ).fetchall()
+            }
+            companions_after = self._rows_for(
+                writer.connection,
+                (
+                    engine.ABSHODEH_PAPER_TOMORROW,
+                    engine.XAUUSD,
+                    engine.USDT_IRT,
+                ),
+            )
+            watermark = engine.read_watermark(
+                writer.connection, refresh.WATERMARK_HERAT_COMPANIONS
+            )
+        finally:
+            writer.close()
+        self.assertEqual(result["mode"], "postgres_rebuild_herat")
+        self.assertEqual(quote_trades, {
+            engine.HERAT_PAPER_TOMORROW: 0,
+            engine.HERAT_PAPER_TODAY: 0,
+            engine.HERAT_CASH: 0,
+        })
+        self.assertEqual(paper_row, (294_600.0, 1, 0))
+        self.assertEqual(trades_row, (294_500.0, 1, 1))
+        self.assertEqual(rollup_rows[("5m", engine.HERAT_PAPER_TOMORROW)], 0)
+        self.assertEqual(rollup_rows[("5m", engine.HERAT_TRADES)], 1)
+        self.assertEqual(companions_after, companions_before)
+        self.assertIsNotNone(watermark)
+        self.assertEqual(watermark[0], saved_watermark)
+        self.assertGreaterEqual(int(result["herat_watermark_epoch"]), saved_watermark)
+
+    def _rows_for(self, connection: sqlite3.Connection, codes: tuple[str, ...]) -> list:
+        placeholders = ", ".join("?" for _ in codes)
+        return connection.execute(
+            "SELECT series_code, bar_epoch, open, high, low, close, tick_count, "
+            f"trade_count FROM minute_bars WHERE series_code IN ({placeholders}) "
+            "ORDER BY series_code, bar_epoch",
+            codes,
+        ).fetchall()
+
+    def test_rebuild_herat_flag_wires_through_run_and_cli(self) -> None:
+        args = refresh.build_parser().parse_args(
+            ["--rebuild-herat", "--output-db", str(self.path("cli.sqlite3"))]
+        )
+        self.assertTrue(args.rebuild_herat)
+        self.assertFalse(refresh.build_parser().parse_args([]).rebuild_herat)
+        herat_only = {
+            "companions": [
+                row for row in self._rows()["companions"] if row[0] == "USD_HERAT"
+            ]
+        }
+        db_path = self.path("cli-rebuild.sqlite3")
+        with mock.patch.object(
+            refresh,
+            "connect_market_archive",
+            return_value=_FakeConnection(herat_only),
+        ):
+            result = refresh.run(
+                output_db=db_path,
+                market_store_db=self.path("unused.sqlite"),
+                rebuild_herat=True,
+            )
+        self.assertEqual(result["status"], "OK")
+        self.assertEqual(result["mode"], "postgres_rebuild_herat")
+        connection = sqlite3.connect(db_path)
+        try:
+            paper = connection.execute(
+                "SELECT close, trade_count FROM minute_bars WHERE series_code = ?",
+                (engine.HERAT_PAPER_TOMORROW,),
+            ).fetchone()
+            trades = connection.execute(
+                "SELECT close, trade_count FROM minute_bars WHERE series_code = ?",
+                (engine.HERAT_TRADES,),
+            ).fetchone()
+        finally:
+            connection.close()
+        self.assertEqual(paper, (294_600.0, 0))
+        self.assertEqual(trades, (294_500.0, 1))
+        cli_db = self.path("cli-main.sqlite3")
+        with mock.patch.object(
+            refresh,
+            "connect_market_archive",
+            return_value=_FakeConnection(herat_only),
+        ):
+            exit_code = refresh.main(
+                ["--rebuild-herat", "--quiet", "--output-db", str(cli_db)]
+            )
+        self.assertEqual(exit_code, 0)
+        self.assertTrue(cli_db.exists())
 
     def test_market_store_fallback_rebuilds_and_is_idempotent(self) -> None:
         store = self.path("fallback/market-store.sqlite")

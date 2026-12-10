@@ -423,21 +423,24 @@ def map_herat_series(
     Early archive rows have ``settlement`` NULL/``UNKNOWN`` while being plain
     paper quotes; those fold into ``HERAT_PAPER_TOMORROW`` so the paper tomorrow
     line stays continuous across the whole 106-day archive.
+
+    Execution ``TRADE`` facts stay *isolated* in the visual-only
+    ``HERAT_TRADES`` series and are never folded into ``HERAT_PAPER_TOMORROW`` /
+    ``HERAT_PAPER_TODAY`` / ``HERAT_CASH``.  Those three candles (and every ML /
+    specialist feature derived from them) therefore remain quote/offer-only,
+    while the executed tape still has its own chart line.
     """
 
     term = _code(settlement)
     form = _code(trade_form)
     kind = _code(event_type)
-    codes: list[str] = []
-    if form == "PHYSICAL" or term == "CASH":
-        codes.append(HERAT_CASH)
-    elif term == "TODAY":
-        codes.append(HERAT_PAPER_TODAY)
-    else:
-        codes.append(HERAT_PAPER_TOMORROW)
     if kind == "TRADE":
-        codes.append(HERAT_TRADES)
-    return tuple(codes)
+        return (HERAT_TRADES,)
+    if form == "PHYSICAL" or term == "CASH":
+        return (HERAT_CASH,)
+    if term == "TODAY":
+        return (HERAT_PAPER_TODAY,)
+    return (HERAT_PAPER_TOMORROW,)
 
 
 def map_companion_series(

@@ -1,8 +1,9 @@
 """Isolated Herat Dollar Rise/Fall Pattern Lab, Enhanced TA V2, and Joint V4 Eval.
 
 Discovers and benchmarks causal Herat Dollar (USD_HERAT) rise/fall patterns
-using all 4 Herat submarkets (HERAT_PAPER_TOMORROW, HERAT_PAPER_TODAY,
-HERAT_CASH, HERAT_TRADES), buy/sell order-flow ratios, Tether (USDT_IRT)
+using the 3 quote submarkets (HERAT_PAPER_TOMORROW, HERAT_PAPER_TODAY,
+HERAT_CASH; the visual-only HERAT_TRADES execution tape is deliberately
+excluded), buy/sell order-flow ratios, Tether (USDT_IRT)
 lead-lag and overnight/Friday gaps, gold parity context, Tehran time/weekday
 effects, and an upgraded multi-timeframe TA Engine V2 (5m + 15m/1h/4h/1d
 confluence, PDH/PDL/PDC, session VWAP, BB/Keltner Squeeze, round-number magnets
@@ -103,7 +104,6 @@ HERAT_SERIES: tuple[str, ...] = (
     "HERAT_PAPER_TOMORROW",
     "HERAT_CASH",
     "HERAT_PAPER_TODAY",
-    "HERAT_TRADES",
     "USDT_IRT",
     "XAUUSD",
     "ABSHODEH_PAPER_TOMORROW",
@@ -456,10 +456,9 @@ def compute_herat_domain_features(
     cols["is_post_gap_30m"] = (gap_sec >= 1800.0).astype(np.float64)
     cols["is_post_overnight_gap"] = (gap_sec >= 3600.0 * 4).astype(np.float64)
 
-    # 1) Term Structure: Tomorrow / Today / Cash / Trades
+    # 1) Term Structure: Tomorrow / Today / Cash (quote-only submarkets)
     cash = bars_5m.get("HERAT_CASH")
     today = bars_5m.get("HERAT_PAPER_TODAY")
-    trades = bars_5m.get("HERAT_TRADES")
 
     if cash is not None and cash.n_bars > 0:
         c_idx, c_fresh, c_age = _asof_join_index(ep, cash.bar_epoch, max_staleness_seconds=18 * 3600)
@@ -517,30 +516,6 @@ def compute_herat_domain_features(
             "herat_tom_minus_today_chg6",
             "today_is_fresh",
             "herat_today_minus_cash_bps",
-        ):
-            cols[k] = np.zeros(n, dtype=np.float64)
-
-    if trades is not None and trades.n_bars > 0:
-        tr_idx, tr_fresh, _ = _asof_join_index(ep, trades.bar_epoch, max_staleness_seconds=4 * 3600)
-        tr_px = np.where(tr_idx >= 0, trades.close[np.clip(tr_idx, 0, trades.n_bars - 1)], tom_close)
-        tr_spread = np.where(tr_fresh & (tr_px > 0), BPS * np.log(np.maximum(tr_px, EPS) / tom_close), 0.0)
-        cols["herat_trades_minus_tom_bps"] = tr_spread
-        cols["herat_trades_minus_tom_ma12"] = _causal_roll_mean(tr_spread, 12)
-        tr_flow = _causal_timewindow_flow(ep, trades, (900, 3600, 14400))
-        tr_cnt_15m = tr_flow["trade_900"]
-        tr_cnt_1h = tr_flow["trade_3600"]
-        cols["herat_trades_activity_z"] = _zscore_causal(np.log1p(tr_cnt_1h), 96)
-        cols["herat_trades_burst_ratio"] = np.clip(
-            tr_cnt_15m / (tr_cnt_1h / 4.0 + 1.0), 0.0, 6.0
-        )
-        cols["trades_is_fresh"] = tr_fresh.astype(np.float64)
-    else:
-        for k in (
-            "herat_trades_minus_tom_bps",
-            "herat_trades_minus_tom_ma12",
-            "herat_trades_activity_z",
-            "herat_trades_burst_ratio",
-            "trades_is_fresh",
         ):
             cols[k] = np.zeros(n, dtype=np.float64)
 
@@ -936,8 +911,6 @@ PATTERN_CATALOG: tuple[PatternSpec, ...] = (
     PatternSpec("bear_tom_cash_discount", "تخلیه/منفی شدن صرف فردایی به نقدی", "ساختار هرات", "DOWN"),
     PatternSpec("bull_tom_today_premium", "صرف مثبت فردایی به امروزی", "ساختار هرات", "UP"),
     PatternSpec("bear_tom_today_discount", "تخلیه صرف فردایی به امروزی", "ساختار هرات", "DOWN"),
-    PatternSpec("bull_trades_above_quote", "انجام معاملات قطعی بالاتر از مظنه + حجم بالا", "معاملات قطعی", "UP"),
-    PatternSpec("bear_trades_below_quote", "انجام معاملات قطعی پایین‌تر از مظنه + حجم بالا", "معاملات قطعی", "DOWN"),
     PatternSpec("bull_all3_buy_dominance", "غلبه خرید به فروش هم‌زمان فردایی+امروزی+نقدی", "نسبت خرید/فروش", "UP"),
     PatternSpec("bear_all3_sell_dominance", "غلبه فروش به خرید هم‌زمان فردایی+امروزی+نقدی", "نسبت خرید/فروش", "DOWN"),
     PatternSpec("bull_tom_cash_buy_surge", "جهش هم‌زمان خریدار فردایی و نقدی (CVD مثبت)", "نسبت خرید/فروش", "UP"),
@@ -983,8 +956,6 @@ def compute_pattern_flags(
 
     tc_z = _col("herat_tom_minus_cash_z48")
     tt_z = _col("herat_tom_minus_today_z48")
-    tr_sp = _col("herat_trades_minus_tom_ma12")
-    tr_az = _col("herat_trades_activity_z")
     all3_bs = _col("herat_all3_log_bs_1h")
     tom_cvd = _col("tom_cvd_1h_z")
     cash_bs = _col("cash_bs_imb_1h")
@@ -1011,8 +982,6 @@ def compute_pattern_flags(
         "bear_tom_cash_discount": (tc_z <= -0.75) & (_col("cash_is_fresh") > 0.5),
         "bull_tom_today_premium": (tt_z >= 0.75) & (_col("today_is_fresh") > 0.5),
         "bear_tom_today_discount": (tt_z <= -0.75) & (_col("today_is_fresh") > 0.5),
-        "bull_trades_above_quote": (tr_sp >= 1.5) & (tr_az >= 0.5) & (_col("trades_is_fresh") > 0.5),
-        "bear_trades_below_quote": (tr_sp <= -1.5) & (tr_az >= 0.5) & (_col("trades_is_fresh") > 0.5),
         "bull_all3_buy_dominance": all3_bs >= q_bs_hi,
         "bear_all3_sell_dominance": all3_bs <= q_bs_lo,
         "bull_tom_cash_buy_surge": (tom_cvd >= 0.8) & (cash_bs >= 0.05),

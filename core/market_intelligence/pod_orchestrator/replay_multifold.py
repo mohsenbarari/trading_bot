@@ -73,6 +73,7 @@ from core.market_intelligence.pod_orchestrator.replay_10d import (
     _fit_aux_pod,
     _fit_joint_v2_meta_oof_and_eval,
     _fit_parity_anchor,
+    _horizon_bubble_target,
     _leadlag_predictions,
     _make_signal,
     _model_metrics,
@@ -86,7 +87,6 @@ from core.market_intelligence.pod_orchestrator.replay_10d import (
     _weighted_meta_bps,
 )
 from core.market_intelligence.pod_orchestrator.specialists_v2 import (
-    HORIZON_STEPS_BARS,
     PodDataset,
     build_calendar_context,
     build_pod_dataset_from_snapshot,
@@ -229,6 +229,9 @@ def _make_fold_dataset(
         targets=base_dataset.targets,
         overnight=base_dataset.overnight,
         matured=base_dataset.matured,
+        target_indices=base_dataset.target_indices,
+        target_epochs=base_dataset.target_epochs,
+        bubble_targets=base_dataset.bubble_targets,
         fit_rows=fit,
         val_rows=val,
         eval_rows=evals,
@@ -1009,11 +1012,7 @@ def _bubble_pod_predictions(
     """Stationary-feature L1 LGBM bubble arm + ``fit_es`` shrinkage."""
 
     n = int(fold_ds.n_rows)
-    steps = int(HORIZON_STEPS_BARS.get(horizon, 12))
-    bubble = np.asarray(fold_ds.bubble_bps, dtype=np.float64)
-    b_target = np.zeros(n, dtype=np.float64)
-    if n > steps:
-        b_target[:-steps] = bubble[steps:] - bubble[:-steps]
+    b_target = _horizon_bubble_target(fold_ds, horizon)
     matured_h = _matured_mask(fold_ds, horizon)
     tr_rows = fit_tr[matured_h[fit_tr]]
     va_rows = fit_es[matured_h[fit_es]]
@@ -1096,6 +1095,7 @@ def _train_fold_pods(
         tr,
         es,
         overnight=fold_ds.overnight,
+        matured=fold_ds.matured,
         horizons=POD_HORIZONS,
         n_jobs=int(n_jobs),
     )

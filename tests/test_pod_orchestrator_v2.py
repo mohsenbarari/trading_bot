@@ -8,11 +8,13 @@ Fast, synthetic, and fully isolated from production/shadow stores::
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
 import pickle
 import sqlite3
 import tempfile
+from typing import Mapping
 import unittest
 
 import numpy as np
@@ -2254,6 +2256,409 @@ class AuditStep1OvernightContractTests(unittest.TestCase):
             self.assertEqual(module._crosses_overnight(moment, moment + 3_600), expected)
 
 
+
+
+# ---------------------------------------------------------------------------
+# Step 2 (Codex audit): HERAT_TRADES hygiene + exact elapsed-time labels
+# ---------------------------------------------------------------------------
+
+
+def _write_pod_snapshot(
+    root: Path,
+    *,
+    n_rows: int = 1_200,
+    gap_after: int | None = None,
+    gap_seconds: int = 12 * 3_600,
+    spacing: int = 300,
+    offsets: list[int] | None = None,
+    seed: int = 5,
+) -> Path:
+    """Synthetic ``gpu_v3_snapshot.npz`` with an optional real market closure."""
+
+    root.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(seed)
+    total = int(n_rows)
+    if offsets is not None:
+        epochs = int(TICK) + np.asarray(offsets, dtype=np.int64)
+        total = int(epochs.size)
+    else:
+        values = np.empty(total, dtype=np.int64)
+        cursor = int(TICK) - int(spacing) * total
+        for index in range(total):
+            if gap_after is not None and index == int(gap_after):
+                cursor += int(gap_seconds)
+            values[index] = cursor
+            cursor += int(spacing)
+        epochs = values
+    absh = 1e8 * np.exp(np.cumsum(rng.normal(0.0, 3e-4, total)))
+    parity = absh * np.exp(rng.normal(0.0, 2e-4, total))
+    bubble = np.log(absh / parity) * 10_000.0
+    payload: dict = {
+        "bar_end_epoch": epochs,
+        "X": rng.normal(0, 0.5, (total, 110)).astype(np.float32),
+        "feature_names": np.asarray(
+            [f"f{index}" for index in range(110)], dtype="<U30"
+        ),
+        "bubble_bps": bubble.astype(np.float64),
+        "parity_toman": parity,
+        "abshodeh_toman": absh,
+        "seq_cont": rng.normal(0, 0.3, (total, 64, 14)).astype(np.float16),
+        "seq_valid": np.ones((total, 64), dtype=bool),
+        "seq_side": np.tile(np.where(np.arange(64) % 2, 2, 1), (total, 1)).astype(
+            np.uint8
+        ),
+        "seq_quantity": np.full((total, 64), 2, dtype=np.uint8),
+        "seq_conditional": np.ones((total, 64), dtype=np.uint8),
+        "seq_coded_ending": np.tile(np.arange(64) % 10, (total, 1)).astype(np.uint8),
+        "fit_rows": np.arange(0, int(0.55 * total), dtype=np.int64),
+        "val_rows": np.arange(int(0.60 * total), int(0.80 * total), dtype=np.int64),
+        "eval_rows": np.arange(int(0.80 * total), total, dtype=np.int64),
+        "cutoff_epoch": np.asarray([int(epochs[int(0.80 * total) - 1])]),
+        "embargo_seconds": np.asarray([86_400]),
+    }
+    snapshot_path = root / "gpu_v3_snapshot.npz"
+    np.savez(snapshot_path, **payload)
+    return snapshot_path
+
+
+class AuditStep2DataHygieneTests(unittest.TestCase):
+    """HERAT_TRADES isolation plus exact elapsed-time horizon labelling."""
+
+    def test_herat_trades_is_absent_from_leadlag_inputs(self) -> None:
+        self.assertNotIn("HERAT_TRADES", sv.LEADLAG_ASSETS)
+        self.assertNotIn("HERAT_TRADES", sv.LEADLAG_SHORT)
+        self.assertEqual(
+            [name for name in sv.CROSS_ASSET_FEATURE_NAMES if "trades" in name], []
+        )
+
+    def test_perturbing_herat_trades_keeps_leadlag_features_bit_identical(self) -> None:
+        start = TICK - 300 * 400
+        bars = {
+            asset: _synthetic_bars(start, 400, drift=1e-5 * (index + 1))
+            for index, asset in enumerate(sv.LEADLAG_ASSETS)
+        }
+        trades = _synthetic_bars(start, 400, drift=5e-3)
+        bars_with_trades = dict(bars)
+        bars_with_trades["HERAT_TRADES"] = trades
+        wild = dict(bars_with_trades)
+        wild["HERAT_TRADES"] = sv.AssetBars(
+            asset=trades.asset,
+            timeframe=trades.timeframe,
+            bar_epoch=np.asarray(trades.bar_epoch),
+            open=np.asarray(trades.open) * 1.5,
+            high=np.asarray(trades.high) * 1.7,
+            low=np.asarray(trades.low) * 0.5,
+            close=np.asarray(trades.close) * 1.4,
+            tick_count=np.asarray(trades.tick_count) * 3.0,
+            trade_count=np.asarray(trades.trade_count) + 500.0,
+            buy_count=np.asarray(trades.buy_count) + 500.0,
+            sell_count=np.asarray(trades.sell_count) + 500.0,
+        )
+        query = np.asarray([start + 300 * 380], dtype=np.int64)
+        names_a, matrix_a = sv.compute_leadlag_features(bars_with_trades, query)
+        names_b, matrix_b = sv.compute_leadlag_features(wild, query)
+        self.assertEqual(names_a, names_b)
+        self.assertEqual(len(names_a), len(sv.CROSS_ASSET_FEATURE_NAMES))
+        np.testing.assert_array_equal(matrix_a, matrix_b)
+
+    def test_match_exact_horizon_targets_slip_boundaries(self) -> None:
+        empty = sv.match_exact_horizon_targets(np.zeros(0, dtype=np.int64), 1_800)
+        self.assertEqual(empty[0].size, 0)
+        self.assertEqual(empty[1].size, 0)
+        self.assertEqual(empty[2].size, 0)
+        self.assertEqual(sv.HORIZON_MATCH_TOLERANCE_SECONDS, 600)
+        epochs = np.asarray([0, 1_800, 3_600], dtype=np.int64)
+        t_idx, t_ep, matched = sv.match_exact_horizon_targets(epochs, 1_800)
+        np.testing.assert_array_equal(t_idx, np.asarray([1, 2, -1], dtype=np.int64))
+        np.testing.assert_array_equal(
+            t_ep, np.asarray([1_800, 3_600, -1], dtype=np.int64)
+        )
+        np.testing.assert_array_equal(matched, np.asarray([True, True, False]))
+        # 600s of slip is still the same horizon; 601s is a different one.
+        _idx, _ep, ok_600 = sv.match_exact_horizon_targets(
+            np.asarray([0, 2_400], dtype=np.int64), 1_800
+        )
+        np.testing.assert_array_equal(ok_600, np.asarray([True, False]))
+        idx_601, ep_601, ok_601 = sv.match_exact_horizon_targets(
+            np.asarray([0, 2_401], dtype=np.int64), 1_800
+        )
+        np.testing.assert_array_equal(ok_601, np.asarray([False, False]))
+        np.testing.assert_array_equal(idx_601, np.asarray([-1, -1], dtype=np.int64))
+        np.testing.assert_array_equal(ep_601, np.asarray([-1, -1], dtype=np.int64))
+
+    def test_closure_gap_splits_matured_from_placeholders(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write_pod_snapshot(Path(tmp) / "snap", n_rows=1_200, gap_after=480)
+            payload = np.load(path, allow_pickle=True)
+            epochs = np.asarray(payload["bar_end_epoch"], dtype=np.int64)
+            absh = np.asarray(payload["abshodeh_toman"], dtype=np.float64)
+            bubble = np.asarray(payload["bubble_bps"], dtype=np.float64)
+            ds = sv.build_pod_dataset_from_snapshot(
+                path, cutoff_epoch=int(epochs[995])
+            )
+        self.assertEqual(ds.meta["target_matching"], "exact_elapsed_time")
+        self.assertEqual(ds.meta["target_max_slip_seconds"], 600)
+        # A real 12h closure: the bars that would have matured inside it are not
+        # labelled at all (no placeholder forward return, no fake target epoch).
+        self.assertFalse(bool(np.any(ds.matured["60m"][468:480])))
+        np.testing.assert_array_equal(
+            ds.target_epochs["60m"][468:480], np.full(12, -1, dtype=np.int64)
+        )
+        np.testing.assert_array_equal(
+            ds.target_indices["60m"][468:480], np.full(12, -1, dtype=np.int64)
+        )
+        np.testing.assert_array_equal(
+            ds.targets["60m"][468:480], np.zeros(12, dtype=np.float64)
+        )
+        # The last row whose 60m horizon still closes inside the session matches.
+        self.assertTrue(bool(ds.matured["60m"][467]))
+        self.assertEqual(int(ds.target_epochs["60m"][467]), int(epochs[479]))
+        # Normal rows use the exact elapsed price/bubble move, never a row count.
+        for row in (50, 200, 500):
+            target_epoch = int(epochs[row] + sv.HORIZON_SECONDS["60m"])
+            column = int(np.flatnonzero(epochs == target_epoch)[0])
+            self.assertTrue(bool(ds.matured["60m"][row]))
+            self.assertEqual(int(ds.target_epochs["60m"][row]), target_epoch)
+            self.assertEqual(int(ds.target_indices["60m"][row]), column)
+            self.assertAlmostEqual(
+                float(ds.targets["60m"][row]),
+                float(10_000.0 * np.log(absh[column] / absh[row])),
+                places=9,
+            )
+            self.assertAlmostEqual(
+                float(ds.bubble_targets["60m"][row]),
+                float(bubble[column] - bubble[row]),
+                places=9,
+            )
+
+    def test_sixty_one_second_slip_is_never_matured(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write_pod_snapshot(
+                Path(tmp) / "snap",
+                offsets=[0, 300, 600, 1_200, 2_401, 2_701, 3_001],
+            )
+            ds = sv.build_pod_dataset_from_snapshot(path, cutoff_epoch=TICK + 1)
+        # Row 0 needs T+1800 and only finds T+2401 (601s slip) -> excluded.
+        self.assertFalse(bool(ds.matured["30m"][0]))
+        self.assertEqual(int(ds.target_epochs["30m"][0]), -1)
+        # Row 2 lands on T+2401 with a 1s slip -> matched.
+        self.assertTrue(bool(ds.matured["30m"][2]))
+        self.assertEqual(int(ds.target_epochs["30m"][2]), TICK + 2_401)
+
+    def test_unmatured_validation_placeholders_never_move_bundles(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write_pod_snapshot(Path(tmp) / "snap", n_rows=1_200, gap_after=480)
+            payload = np.load(path, allow_pickle=True)
+            epochs = np.asarray(payload["bar_end_epoch"], dtype=np.int64)
+            ds = sv.build_pod_dataset_from_snapshot(path, cutoff_epoch=int(epochs[995]))
+        horizons = ("30m", "60m", "240m")
+        masked: dict[str, np.ndarray] = {}
+        for horizon in horizons:
+            target = np.asarray(ds.targets[horizon], dtype=np.float64).copy()
+            mature = np.asarray(ds.matured[horizon], dtype=bool)
+            # ``±9999`` sentinel instead of the 0.0 placeholder.
+            target[~mature] = np.where(target[~mature] >= 0.0, 9_999.0, -9_999.0)
+            masked[horizon] = target
+        self.assertFalse(bool(ds.matured["60m"][468:480].any()))
+        self.assertFalse(bool(ds.matured["240m"][468:480].any()))
+
+        clean_offer = sv.train_offer_microstructure_bundle(
+            ds.offer_X,
+            ds.targets,
+            ds.overnight,
+            ds.matured,
+            ds.fit_rows,
+            ds.val_rows,
+            horizons=horizons,
+            n_jobs=2,
+            feature_names=ds.offer_names,
+        )
+        noisy_offer = sv.train_offer_microstructure_bundle(
+            ds.offer_X,
+            masked,
+            ds.overnight,
+            ds.matured,
+            ds.fit_rows,
+            ds.val_rows,
+            horizons=horizons,
+            n_jobs=2,
+            feature_names=ds.offer_names,
+        )
+        clean_leadlag = sv.train_cross_asset_leadlag_bundle(
+            ds.leadlag_X,
+            ds.targets,
+            ds.overnight,
+            ds.matured,
+            ds.fit_rows,
+            ds.val_rows,
+            horizons=horizons,
+            n_jobs=2,
+            feature_names=ds.leadlag_names,
+        )
+        noisy_leadlag = sv.train_cross_asset_leadlag_bundle(
+            ds.leadlag_X,
+            masked,
+            ds.overnight,
+            ds.matured,
+            ds.fit_rows,
+            ds.val_rows,
+            horizons=horizons,
+            n_jobs=2,
+            feature_names=ds.leadlag_names,
+        )
+        clean_regime = sv.train_regime_time_bundle(
+            ds.calendar,
+            ds.targets,
+            ds.fit_rows,
+            ds.val_rows,
+            overnight=ds.overnight,
+            matured=ds.matured,
+            horizons=horizons,
+            n_jobs=2,
+        )
+        noisy_regime = sv.train_regime_time_bundle(
+            ds.calendar,
+            masked,
+            ds.fit_rows,
+            ds.val_rows,
+            overnight=ds.overnight,
+            matured=ds.matured,
+            horizons=horizons,
+            n_jobs=2,
+        )
+        for clean, noisy in (
+            (clean_offer, noisy_offer),
+            (clean_leadlag, noisy_leadlag),
+        ):
+            self.assertEqual(clean["horizons"], noisy["horizons"])
+            self.assertEqual(clean["validation"], noisy["validation"])
+            self.assertEqual(clean["bands"], noisy["bands"])
+            for key in ("shrinkage", "blend"):
+                if key in clean:
+                    self.assertEqual(clean[key], noisy[key], key)
+        for horizon in clean_offer["horizons"]:
+            np.testing.assert_array_equal(
+                np.asarray(clean_offer["models"][horizon].predict(ds.offer_X)),
+                np.asarray(noisy_offer["models"][horizon].predict(ds.offer_X)),
+            )
+        for horizon in clean_leadlag["horizons"]:
+            np.testing.assert_array_equal(
+                np.asarray(clean_leadlag["models"][horizon].predict(ds.leadlag_X)),
+                np.asarray(noisy_leadlag["models"][horizon].predict(ds.leadlag_X)),
+            )
+        self.assertEqual(clean_regime["validation"], noisy_regime["validation"])
+        self.assertEqual(clean_regime["blend"], noisy_regime["blend"])
+        for horizon in clean_regime["horizons"]:
+            np.testing.assert_array_equal(
+                np.asarray(clean_regime["models"][horizon].predict(
+                    sv.build_regime_time_matrix(
+                        ds.calendar,
+                        clean_regime["eb_tables"][horizon],
+                        horizon,
+                        overnight=np.asarray(ds.overnight[horizon], dtype=bool),
+                    )
+                )),
+                np.asarray(noisy_regime["models"][horizon].predict(
+                    sv.build_regime_time_matrix(
+                        ds.calendar,
+                        noisy_regime["eb_tables"][horizon],
+                        horizon,
+                        overnight=np.asarray(ds.overnight[horizon], dtype=bool),
+                    )
+                )),
+            )
+
+        predictions = {
+            pod: {horizon: np.zeros(ds.n_rows, dtype=np.float64) for horizon in horizons}
+            for pod in meta.META_POD_ORDER
+        }
+        clean_meta = replay._val_meta_bundle(ds, predictions, horizons=horizons)
+        noisy_meta = replay._val_meta_bundle(
+            dataclasses.replace(ds, targets=masked), predictions, horizons=horizons
+        )
+        self.assertTrue(clean_meta["validation"])
+        self.assertEqual(clean_meta["validation"], noisy_meta["validation"])
+        self.assertEqual(
+            clean_meta["scenario_priors_by_conflict"],
+            noisy_meta["scenario_priors_by_conflict"],
+        )
+        self.assertEqual(clean_meta["global_weights"], noisy_meta["global_weights"])
+
+    def test_score_eval_rows_uses_target_epochs_not_pre_cutoff_snapshot_matured(
+        self,
+    ) -> None:
+        from core.market_intelligence.pod_orchestrator import central_meta_v2 as meta
+        from core.market_intelligence.pod_orchestrator import replay_10d as replay
+
+        n = 12
+        t0 = 1_795_000_000
+        epochs = (t0 + 300 * np.arange(n, dtype=np.int64)).astype(np.int64)
+        absh = np.full(n, ORIGIN_TOMAN, dtype=np.float64)
+        parity = np.full(n, ORIGIN_TOMAN * 0.995, dtype=np.float64)
+        bubble = np.log(absh / parity) * 10_000.0
+        # Snapshot freezes pre-cutoff training mask (matured=False for ALL eval rows),
+        # while row -3 has a valid exact target_epoch > 0 and row -2 crosses a gap (-1).
+        ds = sv.PodDataset(
+            epochs=epochs,
+            absh_close=absh,
+            parity_toman=parity,
+            bubble_bps=bubble,
+            offer_names=["f0"],
+            offer_X=np.zeros((n, 1), dtype=np.float64),
+            regime_feats=sv.compute_regime_features(absh, bubble),
+            regime_thresholds={},
+            regime_probs=np.full(
+                (n, len(meta.MARKET_REGIMES)),
+                1.0 / len(meta.MARKET_REGIMES),
+                dtype=np.float64,
+            ),
+            regime_codes=np.zeros(n, dtype=np.int64),
+            vol_scale=np.ones(n, dtype=np.float64),
+            calendar={},
+            leadlag_names=[],
+            leadlag_X=np.zeros((n, 0), dtype=np.float64),
+            targets={"60m": np.zeros(n, dtype=np.float64)},
+            overnight={"60m": np.zeros(n, dtype=bool)},
+            matured={"60m": np.zeros(n, dtype=bool)},
+            target_epochs={
+                "60m": np.asarray(
+                    [t0 + 3_600] * (n - 2) + [-1, -1], dtype=np.int64
+                )
+            },
+        )
+        cutoff = int(epochs[-4])
+        scored_epoch = int(epochs[-3])
+        skipped_epoch = int(epochs[-2])
+        price_grid = {
+            (scored_epoch, "60m"): {replay.JOINT_MODEL: ORIGIN_TOMAN},
+            (skipped_epoch, "60m"): {replay.JOINT_MODEL: ORIGIN_TOMAN},
+        }
+        actuals = {
+            (scored_epoch, "60m"): ORIGIN_TOMAN * 1.001,
+            (skipped_epoch, "60m"): ORIGIN_TOMAN * 1.002,
+        }
+
+        class _StubHeratIndex:
+            def blend(self, _epoch: int, _horizon: str) -> tuple[float, str, int]:
+                return 0.0, "OK", 60
+
+        predictions = {
+            pod: {"60m": np.zeros(n, dtype=np.float64)}
+            for pod in meta.META_POD_ORDER
+        }
+        scored = replay._score_eval_rows(
+            ds,
+            cutoff_epoch=cutoff,
+            horizons=("60m",),
+            price_grid=price_grid,
+            actuals=actuals,
+            herat_index=_StubHeratIndex(),  # type: ignore[arg-type]
+            predictions=predictions,
+            meta_bundle={},
+        )
+        self.assertEqual(len(scored["v2_rows"]), 1)
+        self.assertEqual(int(scored["v2_rows"][0]["tick_epoch"]), scored_epoch)
+        self.assertEqual(int(scored["skipped_unmatured_rows"]), 1)
 
 
 if __name__ == "__main__":
