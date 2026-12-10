@@ -1211,6 +1211,189 @@ class NewsIntelUnitTests(unittest.TestCase):
             self.assertEqual(st["new_clusters"], 3)
             self.assertEqual(st["merged_clusters"], 0)
 
+    def test_rich_persian_telegram_format_and_strict_impact_gate_and_body_merge(self) -> None:
+        from core.market_intelligence.news_telegram_publisher import (
+            format_high_news_telegram_html,
+            is_telegram_worthy_news,
+            publish_pending_telegram_alerts,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            news_db = tmp_dir / "news_intel.sqlite3"
+            env_file = tmp_dir / "tg.env"
+            env_file.write_text(
+                "GEMINI_API_KEY=k\nNEWS_TG_BOT_TOKEN=1:a\nNEWS_TG_CHANNEL_ID=-1001\n",
+                encoding="utf-8",
+            )
+            store = NewsIntelStore(news_db)
+            t0 = 1_796_842_800
+
+            # Merge stub body with longer fuller body from same story before analysis
+            short_stub = RawNewsCandidate(
+                source_id="rss_gnews_iran",
+                external_id="gnews-hormuz-1",
+                domain="IRAN",
+                source_type="rss",
+                tier=2,
+                reliability=0.83,
+                language="en",
+                url="https://aa.com.tr/hormuz",
+                title="Iran says oil tanker caught fire after hitting mine in Strait of Hormuz",
+                body="Iran says oil tanker caught fire after hitting mine in Strait of Hormuz",
+                published_epoch=t0,
+                raw_meta={"gnews_publisher": "Anadolu Ajansı"},
+            )
+            full_report = RawNewsCandidate(
+                source_id="tg_khabar_fouri",
+                external_id="kf-hormuz-1",
+                domain="IRAN",
+                source_type="telegram_news",
+                tier=1,
+                reliability=0.84,
+                language="fa",
+                url="https://t.me/Khabar_Fouri/9001",
+                title="برخورد یک نفتکش با مین در تنگه هرمز و آتش‌سوزی شدید",
+                body=(
+                    "سخنگوی نیروی دریایی اعلام کرد یک فروند نفتکش عبوری در شرق تنگه هرمز "
+                    "بر اثر برخورد با مین دریایی دچار حریق شده و تردد موقتاً با اختلال مواجه شد."
+                ),
+                published_epoch=t0 + 120,
+            )
+            chatter_preview = RawNewsCandidate(
+                source_id="rss_gnews_gold",
+                external_id="fxs-preview-1",
+                domain="GLOBAL",
+                source_type="rss",
+                tier=2,
+                reliability=0.83,
+                language="en",
+                url="https://fxstreet.com/preview",
+                title="Gold price edges higher ahead of Fed rate decision in focus",
+                body="Traders await next week Federal Reserve rate decision.",
+                published_epoch=t0 + 180,
+                raw_meta={"gnews_publisher": "FXStreet"},
+            )
+            store.ingest_candidates([short_stub, full_report, chatter_preview], now_epoch=t0 + 240)
+            with sqlite3.connect(news_db) as conn:
+                merged_body = conn.execute(
+                    "SELECT canonical_body FROM news_clusters WHERE cluster_id = 1"
+                ).fetchone()[0]
+            self.assertIn("حریق شده", merged_body)
+
+            pending = store.fetch_pending_clusters(now_epoch=t0 + 250)
+            self.assertEqual(len(pending), 2)
+            # Save rich analysis on cluster 1 (worthy) and low-worthiness on preview cluster 2
+            c_hormuz = next(p for p in pending if p["cluster_id"] == 1)
+            c_preview = next(p for p in pending if p["cluster_id"] != 1)
+            store.save_analyses(
+                [
+                    {
+                        "cluster_id": c_hormuz["cluster_id"],
+                        "relevance": "HIGH",
+                        "story_key": "hormuz_tanker_mine_fire",
+                        "novelty": "NEW_CATALYST",
+                        "duplicate_of_cluster_id": 0,
+                        "category": "GEOPOLITICS",
+                        "horizon": "IMMEDIATE",
+                        "xau_direction": "BULLISH",
+                        "iran_fx_direction": "BULLISH",
+                        "abshodeh_direction": "BULLISH",
+                        "impact_magnitude": 0.84,
+                        "volatility_risk": 0.88,
+                        "confidence": 0.85,
+                        "prob_up": 0.68,
+                        "prob_down": 0.12,
+                        "prob_range": 0.20,
+                        "bazaar_status_note_fa": "عادی",
+                        "summary_fa": "حریق نفتکش در تنگه هرمز ریسک انرژی و تقاضای امن طلا و ارز را بالا می‌برد.",
+                        "headline_fa": "برخورد نفتکش با مین دریایی و آتش‌سوزی در شرق تنگه هرمز",
+                        "news_detail_fa": "گزارش‌های رسمی نشان می‌دهد یک فروند نفتکش عبوری در شرق تنگه هرمز پس از برخورد با مین دچار حریق شده است. هم‌زمان سطح آماده‌باش کشتیرانی و بیمه نفتکش‌ها در منطقه خلیج فارس افزایش یافته است.",
+                        "why_important_fa": "هرگونه اختلال در امنیت عبور انرژی از تنگه هرمز ریسک تورمی جهانی، تقاضای پناهگاه امن اونس طلا و پریمیوم ریسک ارز و آبشده تهران را به‌سرعت بالا می‌برد.",
+                        "gemini_analysis_fa": "با توجه به تداوم تنش‌های منطقه‌ای، در صورت تایید توقف عبور نفتکش‌ها احتمال جهش سریع اونس جهانی و افزایش تقاضای احتیاطی دلار هرات وجود دارد؛ اما اگر عبورومرور عادی بماند نوسان اولیه می‌تواند تخلیه شود.",
+                        "telegram_worthy": True,
+                    },
+                    {
+                        "cluster_id": c_preview["cluster_id"],
+                        "relevance": "HIGH",  # Even if rated HIGH, telegram_worthy=False & preview title blocks it
+                        "story_key": "gold_ahead_fed_preview",
+                        "novelty": "NEW_CATALYST",
+                        "duplicate_of_cluster_id": 0,
+                        "category": "FED_MACRO",
+                        "horizon": "INTRADAY",
+                        "xau_direction": "NEUTRAL",
+                        "iran_fx_direction": "NEUTRAL",
+                        "abshodeh_direction": "NEUTRAL",
+                        "impact_magnitude": 0.55,
+                        "volatility_risk": 0.50,
+                        "confidence": 0.70,
+                        "prob_up": 0.35,
+                        "prob_down": 0.30,
+                        "prob_range": 0.35,
+                        "bazaar_status_note_fa": "عادی",
+                        "summary_fa": "بازار طلا در انتظار نشست فدرال رزرو.",
+                        "headline_fa": "نوسان طلا پیش از تصمیم فدرال رزرو",
+                        "news_detail_fa": "معامله‌گران در انتظار نشست آتی فدرال رزرو هستند.",
+                        "why_important_fa": "انتظارات نرخ بهره بر طلا اثرگذار است.",
+                        "gemini_analysis_fa": "پیش از بیانیه رسمی جهت قطعی نیست.",
+                        "telegram_worthy": False,
+                    },
+                ],
+                now_epoch=t0 + 260,
+            )
+
+            sent_msgs: list[str] = []
+            pub = publish_pending_telegram_alerts(
+                news_db,
+                env_path=env_file,
+                now_epoch=t0 + 300,
+                send_fn=lambda tok, ch, txt: (sent_msgs.append(txt) or True, str(len(sent_msgs))),
+            )
+            self.assertEqual(pub["sent_news"], 1)
+            self.assertEqual(pub["suppressed_news"], 1)
+
+            card = sent_msgs[0]
+            # Verify exact section order: detail -> why -> gemini -> impact -> probs -> separator -> date -> source
+            idx_detail = card.index("شرح خبر:")
+            idx_why = card.index("چرا مهم است؟")
+            idx_analysis = card.index("تحلیل Gemini و چشم‌انداز آینده:")
+            idx_impact = card.index("اثر مورد انتظار روی بازارها:")
+            idx_probs = card.index("احتمالات سناریوهای آینده:")
+            idx_sep = card.index("──────────────")
+            idx_date = card.index("تاریخ و ساعت:")
+            idx_src = card.index("منبع:")
+            self.assertTrue(
+                idx_detail < idx_why < idx_analysis < idx_impact < idx_probs < idx_sep < idx_date < idx_src
+            )
+            self.assertIn("کانال تلگرامی خبرفوری", card)
+            self.assertNotIn("tg_khabar_fouri", card)
+            self.assertNotIn("rss_gnews_", card)
+            self.assertEqual(card.count("\n"), card.count("\n"))
+            self.assertIn("\n🗓 <b>تاریخ و ساعت:</b>", card)
+            self.assertIn("\n🗞 <b>منبع:</b>", card)
+
+            # Verify helper rejects preview chatter even if telegram_worthy omitted
+            self.assertFalse(
+                is_telegram_worthy_news(
+                    {
+                        "relevance": "HIGH",
+                        "canonical_cluster_id": None,
+                        "novelty": "NEW_CATALYST",
+                        "is_bazaar_policy": False,
+                        "impact_magnitude": 0.85,
+                        "confidence": 0.85,
+                        "source_ids_json": '["rss_gnews_gold"]',
+                        "canonical_title": "Gold climbs ahead of Fed rate decision",
+                    }
+                )
+            )
+            dash = build_news_dashboard_summary(news_db, as_of_epoch=t0 + 320)
+            hormuz_feed = next(r for r in dash["recent_feed"] if r["cluster_id"] == c_hormuz["cluster_id"])
+            self.assertEqual(
+                hormuz_feed["why_important_fa"],
+                "هرگونه اختلال در امنیت عبور انرژی از تنگه هرمز ریسک تورمی جهانی، تقاضای پناهگاه امن اونس طلا و پریمیوم ریسک ارز و آبشده تهران را به‌سرعت بالا می‌برد.",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

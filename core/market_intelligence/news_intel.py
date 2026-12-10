@@ -1450,6 +1450,20 @@ class NewsIntelStore:
                     conn.execute(
                         f"ALTER TABLE news_analyses ADD COLUMN {col_name} REAL"
                     )
+            for col_name in (
+                "headline_fa",
+                "news_detail_fa",
+                "why_important_fa",
+                "gemini_analysis_fa",
+            ):
+                if col_name not in analysis_cols:
+                    conn.execute(
+                        f"ALTER TABLE news_analyses ADD COLUMN {col_name} TEXT"
+                    )
+            if "telegram_worthy" not in analysis_cols:
+                conn.execute(
+                    "ALTER TABLE news_analyses ADD COLUMN telegram_worthy INTEGER DEFAULT 0"
+                )
 
     def ingest_candidates(
         self,
@@ -1504,6 +1518,7 @@ class NewsIntelStore:
                         "cluster_id": int(row["cluster_id"]),
                         "domain": str(row["domain"]),
                         "title": title_s,
+                        "body_len": len(body_s),
                         "published_epoch": int(row["published_epoch"]),
                         "tokens": toks,
                         "concepts": _extract_concept_tokens(f"{title_s} {body_s[:160]}"),
@@ -1571,27 +1586,57 @@ class NewsIntelStore:
                         best_cluster["is_bazaar_policy"] = max(
                             best_cluster["is_bazaar_policy"], int(is_bazaar)
                         )
-                        conn.execute(
-                            """
-                            UPDATE news_clusters
-                            SET last_seen_epoch = MAX(last_seen_epoch, ?),
-                                mention_count = ?,
-                                source_ids_json = ?,
-                                max_reliability = ?,
-                                max_relevance = ?,
-                                is_bazaar_policy = ?
-                            WHERE cluster_id = ?
-                            """,
-                            (
-                                now_epoch,
-                                best_cluster["mention_count"],
-                                json.dumps(best_cluster["source_ids"], ensure_ascii=False),
-                                best_cluster["max_reliability"],
-                                best_cluster["max_relevance"],
-                                best_cluster["is_bazaar_policy"],
-                                cluster_id,
-                            ),
+                        enrich_body = (
+                            best_cluster["needs_analysis"] == 1
+                            and len(cand.body) > int(best_cluster.get("body_len", 0)) + 40
                         )
+                        if enrich_body:
+                            best_cluster["body_len"] = len(cand.body)
+                            conn.execute(
+                                """
+                                UPDATE news_clusters
+                                SET last_seen_epoch = MAX(last_seen_epoch, ?),
+                                    mention_count = ?,
+                                    source_ids_json = ?,
+                                    max_reliability = ?,
+                                    max_relevance = ?,
+                                    is_bazaar_policy = ?,
+                                    canonical_body = ?
+                                WHERE cluster_id = ?
+                                """,
+                                (
+                                    now_epoch,
+                                    best_cluster["mention_count"],
+                                    json.dumps(best_cluster["source_ids"], ensure_ascii=False),
+                                    best_cluster["max_reliability"],
+                                    best_cluster["max_relevance"],
+                                    best_cluster["is_bazaar_policy"],
+                                    cand.body,
+                                    cluster_id,
+                                ),
+                            )
+                        else:
+                            conn.execute(
+                                """
+                                UPDATE news_clusters
+                                SET last_seen_epoch = MAX(last_seen_epoch, ?),
+                                    mention_count = ?,
+                                    source_ids_json = ?,
+                                    max_reliability = ?,
+                                    max_relevance = ?,
+                                    is_bazaar_policy = ?
+                                WHERE cluster_id = ?
+                                """,
+                                (
+                                    now_epoch,
+                                    best_cluster["mention_count"],
+                                    json.dumps(best_cluster["source_ids"], ensure_ascii=False),
+                                    best_cluster["max_reliability"],
+                                    best_cluster["max_relevance"],
+                                    best_cluster["is_bazaar_policy"],
+                                    cluster_id,
+                                ),
+                            )
                         stats["merged_clusters"] += 1
                     else:
                         cur = conn.execute(
@@ -1625,6 +1670,7 @@ class NewsIntelStore:
                                 "cluster_id": cluster_id,
                                 "domain": eff_domain,
                                 "title": cand.title,
+                                "body_len": len(cand.body),
                                 "published_epoch": pub_epoch,
                                 "tokens": tokens,
                                 "concepts": concepts,
@@ -1987,6 +2033,18 @@ class NewsIntelStore:
                         prob_up, prob_down, prob_range = 0.25, 0.25, 0.50
                 bazaar_note = str(item.get("bazaar_status_note_fa") or "")[:160]
                 summary_fa = str(item.get("summary_fa") or "")[:360]
+                headline_fa = str(item.get("headline_fa") or "")[:240]
+                news_detail_fa = str(item.get("news_detail_fa") or "")[:750]
+                why_important_fa = str(item.get("why_important_fa") or "")[:480]
+                gemini_analysis_fa = str(item.get("gemini_analysis_fa") or "")[:750]
+                raw_tg_worthy = item.get("telegram_worthy")
+                if is_duplicate_or_recap or relevance != "HIGH":
+                    tg_worthy = 0
+                elif raw_tg_worthy is None:
+                    # Backward compatibility for mock items omitting new field
+                    tg_worthy = 1
+                else:
+                    tg_worthy = 1 if bool(raw_tg_worthy) else 0
 
                 conn.execute(
                     """
@@ -1995,8 +2053,11 @@ class NewsIntelStore:
                         horizon, xau_direction, iran_fx_direction, abshodeh_direction,
                         impact_magnitude, volatility_risk, confidence,
                         prob_up, prob_down, prob_range,
-                        bazaar_status_note_fa, summary_fa, raw_response_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        bazaar_status_note_fa, summary_fa,
+                        headline_fa, news_detail_fa, why_important_fa,
+                        gemini_analysis_fa, telegram_worthy,
+                        raw_response_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         cluster_id,
@@ -2016,6 +2077,11 @@ class NewsIntelStore:
                         prob_range,
                         bazaar_note,
                         summary_fa,
+                        headline_fa,
+                        news_detail_fa,
+                        why_important_fa,
+                        gemini_analysis_fa,
+                        tg_worthy,
                         json.dumps(dict(item), ensure_ascii=False),
                     ),
                 )
@@ -2160,6 +2226,11 @@ def _gemini_response_schema() -> dict[str, Any]:
                         "prob_range": {"type": "NUMBER"},
                         "bazaar_status_note_fa": {"type": "STRING"},
                         "summary_fa": {"type": "STRING"},
+                        "headline_fa": {"type": "STRING"},
+                        "news_detail_fa": {"type": "STRING"},
+                        "why_important_fa": {"type": "STRING"},
+                        "gemini_analysis_fa": {"type": "STRING"},
+                        "telegram_worthy": {"type": "BOOLEAN"},
                     },
                     "required": [
                         "cluster_id",
@@ -2180,6 +2251,11 @@ def _gemini_response_schema() -> dict[str, Any]:
                         "prob_range",
                         "bazaar_status_note_fa",
                         "summary_fa",
+                        "headline_fa",
+                        "news_detail_fa",
+                        "why_important_fa",
+                        "gemini_analysis_fa",
+                        "telegram_worthy",
                     ],
                 },
             }
@@ -2217,7 +2293,7 @@ def _call_gemini_batch(
                 "sources": srcs[:4],
                 "is_bazaar_policy": bool(cl.get("is_bazaar_policy")),
                 "title": str(cl["canonical_title"])[:220],
-                "text": str(cl["canonical_body"])[:750],
+                "text": str(cl["canonical_body"])[:1100],
             }
         )
 
@@ -2228,25 +2304,37 @@ def _call_gemini_batch(
         "sanctions/talks, and Middle East escalation).\n"
         "Classify each news item conservatively for short-term market impact AND deduplicate "
         "stories against `recent_stories` and earlier items in `news_items`.\n"
-        "Rules:\n"
+        "Strict Filtering & Telegram Worthiness Rules:\n"
         "- Assign a concise snake_case `story_key` (e.g. `fed_dec_2026_hike_25bps`, `hormuz_tanker_fire`) "
         "identifying the core underlying real-world event.\n"
         "- If an item reports the SAME event/announcement already in `recent_stories` or earlier in `news_items` "
         "(including translations between English & Persian or a different media outlet): set "
-        "`novelty='DUPLICATE_REHASH'`, `duplicate_of_cluster_id=<existing cluster_id>`, and set `relevance='LOW'` (NEVER `HIGH`).\n"
+        "`novelty='DUPLICATE_REHASH'`, `duplicate_of_cluster_id=<existing cluster_id>`, `relevance='LOW'`, `telegram_worthy=false`.\n"
         "- If an item only summarizes market price moves after a known event (e.g. 'Gold slips/jumps after Fed'), "
         "daily local price tables, or vague analyst commentary: set `novelty='PRICE_RECAP_ONLY'`, "
-        "`duplicate_of_cluster_id` (matching cluster_id or 0), and `relevance='LOW'` or `'NOISE'`.\n"
-        "- Use `novelty='MATERIAL_UPDATE'` ONLY for a genuinely new twist (e.g. Warsh dovish presser shifting market direction after hike).\n"
-        "- Reserve `relevance='HIGH'` strictly for first-seen primary catalysts or material twists with urgent market impact.\n"
+        "`duplicate_of_cluster_id` (matching cluster_id or 0), `relevance='LOW'` or `'NOISE'`, `telegram_worthy=false`.\n"
+        "- Reserve `relevance='HIGH'` AND `telegram_worthy=true` STRICTLY for truly market-moving Tier-1 catalysts:\n"
+        "  * Global: Actual Central Bank rate decisions/surprises/Chair press-conference pivots (`FOMC`, `ECB`), "
+        "Tier-1 US macro releases (`CPI`, `PCE`, `NFP`, `GDP`), verified kinetic strikes/ceasefires/Hormuz shipping disruptions, major sovereign/tariff shocks.\n"
+        "  * Iran: Tehran Gold Bazaar physical closures/halts/union circulars, Central Bank of Iran (`CBI`) FX/gold/coin auction decrees, "
+        "verified major sanctions/oil blockades/nuclear breakthroughs or military strikes involving Iran.\n"
+        "- Mark `telegram_worthy=false` (and `relevance='MEDIUM'` or `'LOW'`) for pre-event previews ('در آستانه تصمیم', 'markets await'), "
+        "routine political rhetoric/verbal threats without concrete action, third-party damage estimates, and all rehashes/recaps.\n"
+        "- Use `novelty='MATERIAL_UPDATE'` ONLY for a genuinely new market-moving twist (e.g. Chair dovish presser shifting direction after hike).\n"
         "- Tehran gold market closure/holiday or supply restriction raises uncertainty and often "
         "adds local premium or widens spreads (reflect in abshodeh_direction and volatility_risk).\n"
-        "- Non-market fluff -> relevance=NOISE, magnitude=0, prob_up=0, prob_down=0, prob_range=1.\n"
+        "- Non-market fluff -> relevance=NOISE, telegram_worthy=false, magnitude=0, prob_up=0, prob_down=0, prob_range=1.\n"
         "- Estimate prob_up, prob_down, prob_range (summing to 1.0) for the primary market "
         "(XAUUSD for GLOBAL domain; Abshodeh/Iran FX for IRAN domain).\n"
         "- Do not fabricate numbers or prices; return strict JSON matching the schema.\n"
-        "- Write summary_fa in natural, concise Persian (max 1 sentence) and bazaar_status_note_fa "
-        "in 2-6 Persian words (e.g. 'عادی' or 'تعطیلی بازار طلای تهران')."
+        "Persian Writing Quality Rules:\n"
+        "- For HIGH and MEDIUM items: write natural, complete journalistic Persian:\n"
+        "  * `headline_fa`: crisp Persian news headline (8-16 words).\n"
+        "  * `news_detail_fa`: 2-3 complete sentences with full details, key numbers, actors, and concrete context (NOT overly terse).\n"
+        "  * `why_important_fa`: 1-2 clear sentences explaining WHY this catalyst matters for global Gold (XAUUSD), Herat/Tether USD, or Tehran Abshodeh.\n"
+        "  * `gemini_analysis_fa`: 2-3 insightful sentences giving Gemini's analytical read on market transmission channels, priced-in/reversal risks, and near/medium-term scenario outlook.\n"
+        "  * `summary_fa`: 1 concise sentence for compact dashboard table.\n"
+        "- For LOW/DUPLICATE_REHASH/PRICE_RECAP_ONLY items: keep detail/why/analysis brief (1 short phrase or empty); for NOISE set them to ''."
     )
     user_payload = json.dumps(
         {
@@ -2263,7 +2351,7 @@ def _call_gemini_batch(
             "generationConfig": {
                 "responseMimeType": "application/json",
                 "responseSchema": _gemini_response_schema(),
-                "maxOutputTokens": 4096,
+                "maxOutputTokens": 8192,
                 "thinkingConfig": {"thinkingLevel": "low"},
             },
         },
@@ -3042,6 +3130,11 @@ def build_news_dashboard_summary(
                     "domain": str(r["domain"]),
                     "title": str(r["canonical_title"]),
                     "summary_fa": str(r["summary_fa"]),
+                    "headline_fa": str(r["headline_fa"] or "") if "headline_fa" in row_keys else "",
+                    "news_detail_fa": str(r["news_detail_fa"] or "") if "news_detail_fa" in row_keys else "",
+                    "why_important_fa": str(r["why_important_fa"] or "") if "why_important_fa" in row_keys else "",
+                    "gemini_analysis_fa": str(r["gemini_analysis_fa"] or "") if "gemini_analysis_fa" in row_keys else "",
+                    "telegram_worthy": bool(r["telegram_worthy"]) if "telegram_worthy" in row_keys else (str(r["relevance"]) == "HIGH"),
                     "bazaar_status_note_fa": str(r["bazaar_status_note_fa"]),
                     "published_utc": _utc_iso(int(r["published_epoch"])),
                     "published_epoch": int(r["published_epoch"]),

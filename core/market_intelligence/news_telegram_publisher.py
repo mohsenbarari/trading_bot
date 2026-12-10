@@ -21,10 +21,13 @@ import urllib.error
 import urllib.request
 
 from core.market_intelligence.news_intel import (
+    CALENDAR_SOURCE,
     DEFAULT_NEWS_DB,
     DEFAULT_NEWS_ENV_PATH,
+    SOURCE_BY_ID,
     _extract_concept_tokens,
     _should_merge_clusters,
+    _split_gnews_publisher,
     _tokenize_for_dedup,
 )
 
@@ -36,6 +39,92 @@ TELEGRAM_DEDUP_LOOKBACK_SEC = 18 * 3600
 TELEGRAM_STORY_UPDATE_MIN_GAP_SEC = 3600
 XAU_ROUTINE_SEND_INTERVAL_SEC = 4 * 3600
 XAU_EVENT_TELEGRAM_COOLDOWN_SEC = 5400
+
+_FA_DIGITS_MAP = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
+_PREVIEW_CHATTER_PATTERNS: tuple[str, ...] = (
+    "در آستانه تصمیم",
+    "پیش از تصمیم",
+    "ahead of",
+    "brace for",
+    "braces for",
+    "in focus",
+    "awaits ",
+    "await ",
+)
+_CATEGORY_WHY_FALLBACK_FA = {
+    "FED_MACRO": "سیاست پولی و نرخ بهره آمریکا مستقیماً بازده اوراق خزانه، شاخص دلار (DXY) و جذابیت نگهداری اونس جهانی طلا را تغییر می‌دهد.",
+    "GEOPOLITICS": "تشدید یا کاهش تنش‌های ژئوپلیتیکی و ریسک تنگه هرمز مستقیماً تقاضای پناهگاه امن اونس جهانی و انتظارات ریسک دلار تهران/هرات را جابه‌جا می‌کند.",
+    "GOLD_FLOW": "جریان نقدینگی ETFها، بانک‌های مرکزی و قراردادهای طلا جهت مومنتوم میان‌مدت اونس جهانی را شکل می‌دهد.",
+    "IRAN_FX_POLICY": "تصمیمات ارزی و مداخله بانک مرکزی مستقیماً عرضه ارز، انتظارات تورمی و نرخ دلار هرات/تتر را تحت تاثیر قرار می‌دهد.",
+    "IRAN_GOLD_BAZAAR": "تعطیلی یا محدودیت معاملات فیزیکی بازار طلای تهران باعث افت نقدشوندگی، افزایش ریسک حباب و شکاف قیمتی در آبشده می‌شود.",
+    "OTHER": "این رویداد می‌تواند نوسان کوتاه‌مدت در بازارهای ارز و طلا ایجاد کند.",
+}
+
+
+def _fa_digits(text: str) -> str:
+    return str(text or "").translate(_FA_DIGITS_MAP)
+
+
+def _format_sources_fa(
+    source_ids_json: Any,
+    title: str,
+    mention_count: int = 1,
+    gnews_publisher: str = "",
+) -> str:
+    try:
+        srcs = json.loads(str(source_ids_json or "[]"))
+    except json.JSONDecodeError:
+        srcs = []
+    labels: list[str] = []
+    pub_hint = str(gnews_publisher or "").strip()
+    if not pub_hint:
+        _, pub_hint = _split_gnews_publisher(str(title or ""))
+    for sid in srcs:
+        sid_str = str(sid or "").strip()
+        if not sid_str:
+            continue
+        if sid_str == CALENDAR_SOURCE.source_id:
+            label = CALENDAR_SOURCE.title_fa
+        elif sid_str in ("rss_gnews_gold", "rss_gnews_iran") and pub_hint:
+            label = f"خبرگزاری {pub_hint}"
+        elif sid_str in SOURCE_BY_ID:
+            label = SOURCE_BY_ID[sid_str].title_fa
+        else:
+            label = sid_str
+        if label not in labels:
+            labels.append(label)
+    src_txt = "، ".join(labels[:4]) or "منبع خبری"
+    if int(mention_count or 1) > 1:
+        src_txt = f"{src_txt} ({_fa_digits(str(int(mention_count)))} گزارش هم‌سو)"
+    return src_txt
+
+
+def is_telegram_worthy_news(row: Mapping[str, Any]) -> bool:
+    """Strict gate ensuring only truly market-moving catalysts reach Telegram."""
+
+    if str(row.get("relevance") or "").upper() != "HIGH":
+        return False
+    if row.get("canonical_cluster_id") is not None:
+        return False
+    novelty = str(row.get("novelty") or "NEW_CATALYST").upper()
+    if novelty not in ("NEW_CATALYST", "MATERIAL_UPDATE"):
+        return False
+    if "telegram_worthy" in row and row.get("telegram_worthy") is not None:
+        if int(row.get("telegram_worthy") or 0) == 0:
+            return False
+
+    is_bazaar = bool(row.get("is_bazaar_policy"))
+    imp = float(row.get("impact_magnitude") or 0.0)
+    conf = float(row.get("confidence") or 0.0)
+    if not ((is_bazaar and imp >= 0.55) or (imp >= 0.70 and conf >= 0.70)):
+        return False
+
+    src_json = str(row.get("source_ids_json") or "")
+    if not is_bazaar and "macro_calendar_sidecar" not in src_json:
+        title_low = str(row.get("canonical_title") or "").lower()
+        if any(pat in title_low for pat in _PREVIEW_CHATTER_PATTERNS):
+            return False
+    return True
 
 _DIR_LABEL_FA = {
     "BULLISH": "📈 صعودی",
@@ -129,55 +218,87 @@ def _pct(val: Any, default: float = 0.0) -> int:
 
 
 def format_high_news_telegram_html(row: Mapping[str, Any]) -> str:
-    """Format one HIGH-relevance news cluster + Gemini analysis as Persian HTML."""
+    """Format one HIGH-impact news catalyst with full explanation & bottom date/source."""
 
     domain = str(row.get("domain") or "GLOBAL").upper()
     domain_hdr = "🌍 خبر مهم کلان و جهانی" if domain == "GLOBAL" else "🇮🇷 خبر مهم ایران و بازار طلا"
-    cat = _CATEGORY_LABEL_FA.get(str(row.get("category") or ""), str(row.get("category") or ""))
-    pub_str = _tehran_jalali_str(int(row.get("published_epoch") or time.time()))
-    try:
-        srcs = json.loads(str(row.get("source_ids_json") or "[]"))
-    except json.JSONDecodeError:
-        srcs = []
-    src_txt = ", ".join(str(s) for s in srcs[:3]) or "منبع خبری"
-    mention_cnt = int(row.get("mention_count") or 1)
-    if mention_cnt > 1:
-        src_txt = f"{src_txt} ({mention_cnt} منبع)"
+    cat_key = str(row.get("category") or "OTHER")
+    cat = _CATEGORY_LABEL_FA.get(cat_key, cat_key)
+    pub_str = _fa_digits(_tehran_jalali_str(int(row.get("published_epoch") or time.time())))
+    src_txt = _format_sources_fa(
+        row.get("source_ids_json"),
+        str(row.get("canonical_title") or ""),
+        int(row.get("mention_count") or 1),
+        str(row.get("gnews_publisher") or ""),
+    )
     novelty = str(row.get("novelty") or "").upper()
     novelty_tag = " · 🔄 تحول جدید" if novelty == "MATERIAL_UPDATE" else ""
 
-    title = html.escape(str(row.get("canonical_title") or "")[:200])
-    summary = html.escape(str(row.get("summary_fa") or "")[:360])
+    clean_canon_title, _ = _split_gnews_publisher(str(row.get("canonical_title") or ""))
+    headline_raw = str(row.get("headline_fa") or "").strip() or clean_canon_title
+    headline = html.escape(headline_raw[:220])
+
+    detail_raw = str(row.get("news_detail_fa") or "").strip()
+    summary_raw = str(row.get("summary_fa") or "").strip()
+    if not detail_raw:
+        body_raw = str(row.get("canonical_body") or "").strip()
+        if body_raw and len(body_raw) > len(clean_canon_title) + 40 and any("\u0600" <= ch <= "\u06ff" for ch in body_raw):
+            detail_raw = body_raw[:500]
+        else:
+            detail_raw = summary_raw or clean_canon_title
+    detail_txt = html.escape(detail_raw[:750])
+
+    why_raw = str(row.get("why_important_fa") or "").strip() or _CATEGORY_WHY_FALLBACK_FA.get(
+        cat_key, _CATEGORY_WHY_FALLBACK_FA["OTHER"]
+    )
+    why_txt = html.escape(why_raw[:480])
+
+    analysis_raw = str(row.get("gemini_analysis_fa") or "").strip() or summary_raw or detail_raw
+    analysis_txt = html.escape(analysis_raw[:750])
+
     xau_dir = _DIR_LABEL_FA.get(str(row.get("xau_direction") or "NEUTRAL"), "➖ خنثی")
     fx_dir = _DIR_LABEL_FA.get(str(row.get("iran_fx_direction") or "NEUTRAL"), "➖ خنثی")
     abs_dir = _DIR_LABEL_FA.get(str(row.get("abshodeh_direction") or "NEUTRAL"), "➖ خنثی")
 
-    p_up = _pct(row.get("prob_up"), 0.34)
-    p_rg = _pct(row.get("prob_range"), 0.33)
-    p_dn = _pct(row.get("prob_down"), 0.33)
-    conf = _pct(row.get("confidence"), 0.5)
-    imp = _pct(row.get("impact_magnitude"), 0.5)
-    vol = _pct(row.get("volatility_risk"), 0.5)
+    p_up = _fa_digits(str(_pct(row.get("prob_up"), 0.34)))
+    p_rg = _fa_digits(str(_pct(row.get("prob_range"), 0.33)))
+    p_dn = _fa_digits(str(_pct(row.get("prob_down"), 0.33)))
+    conf = _fa_digits(str(_pct(row.get("confidence"), 0.5)))
+    imp = _fa_digits(str(_pct(row.get("impact_magnitude"), 0.5)))
+    vol = _fa_digits(str(_pct(row.get("volatility_risk"), 0.5)))
     bazaar_note = html.escape(str(row.get("bazaar_status_note_fa") or "").strip())
 
     lines = [
         f"<b>{html.escape(domain_hdr)}</b> · <i>{html.escape(cat)}</i>{novelty_tag}",
-        f"🕒 {pub_str} تهران | منبع: <code>{html.escape(src_txt)}</code>",
         "",
-        f"<b>{title}</b>",
-        f"🧠 تحلیل Gemini: {summary}",
+        f"📌 <b>{headline}</b>",
+        "",
+        f"📰 <b>شرح خبر:</b>\n{detail_txt}",
+        "",
+        f"💡 <b>چرا مهم است؟</b>\n{why_txt}",
+        "",
+        f"🧠 <b>تحلیل Gemini و چشم‌انداز آینده:</b>\n{analysis_txt}",
         "",
         f"📊 <b>اثر مورد انتظار روی بازارها:</b>",
         f"• اونس جهانی (XAUUSD): {xau_dir}",
         f"• دلار هرات / تتر: {fx_dir}",
         f"• آبشده تهران: {abs_dir}",
         "",
-        f"🎯 <b>احتمالات:</b> صعودی {p_up}٪ | رنج {p_rg}٪ | نزولی {p_dn}٪",
-        f"⚡ شدت اثر: {imp}٪ · ریسک نوسان: {vol}٪ · اطمینان: {conf}٪",
+        f"🎯 <b>احتمالات سناریوهای آینده:</b>",
+        f"• صعودی: <b>{p_up}٪</b> | رنج: <b>{p_rg}٪</b> | نزولی: <b>{p_dn}٪</b>",
+        f"⚡ شدت اثر: <b>{imp}٪</b> · ریسک نوسان: <b>{vol}٪</b> · اطمینان: <b>{conf}٪</b>",
     ]
     if bazaar_note and bazaar_note != "عادی":
         lines.append(f"🚨 <b>وضعیت بازار:</b> {bazaar_note}")
-    return "\n".join(lines)
+    lines.extend(
+        [
+            "",
+            "──────────────",
+            f"🗓 <b>تاریخ و ساعت:</b> {html.escape(pub_str)} تهران",
+            f"🗞 <b>منبع:</b> {html.escape(src_txt)}",
+        ]
+    )
+    return "\n".join(lines)[:4000]
 
 
 def format_xau_neon_telegram_html(row: Mapping[str, Any]) -> str:
@@ -348,9 +469,9 @@ def publish_pending_telegram_alerts(
                   AND c.published_epoch >= ?
                   {dedup_where}
                 ORDER BY c.published_epoch ASC
-                LIMIT ?
+                LIMIT 20
                 """,
-                (now_ts - HIGH_NEWS_MAX_AGE_SEC, MAX_HIGH_NEWS_PER_CYCLE),
+                (now_ts - HIGH_NEWS_MAX_AGE_SEC,),
             ).fetchall()
 
             sent_select_key = ", story_key" if "story_key" in cols else ""
@@ -386,7 +507,21 @@ def publish_pending_telegram_alerts(
                 )
 
             for row in pending_news:
+                if sent_news >= MAX_HIGH_NEWS_PER_CYCLE:
+                    break
                 cid = int(row["cluster_id"])
+                row_dict = dict(row)
+                if not is_telegram_worthy_news(row_dict):
+                    conn.execute(
+                        """
+                        UPDATE news_clusters
+                        SET telegram_sent_epoch = ?, telegram_message_id = 'SUPPRESSED_LOW_IMPACT'
+                        WHERE cluster_id = ?
+                        """,
+                        (-now_ts, cid),
+                    )
+                    suppressed_news += 1
+                    continue
                 c_title = str(row["canonical_title"] or "")
                 c_body = str(row["canonical_body"] or "")
                 c_domain = str(row["domain"] or "GLOBAL")
