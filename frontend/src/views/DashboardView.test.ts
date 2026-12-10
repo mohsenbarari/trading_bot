@@ -725,4 +725,59 @@ describe('DashboardView.vue Stage 4 Home contract', () => {
       evidence.sections.map(({ id }: { id: string }) => id),
     )
   })
+
+  it('keeps pull-to-refresh out of normal layout flow and ignores minor tap jitter', async () => {
+    const source = readFileSync(resolve(process.cwd(), 'src/views/DashboardView.vue'), 'utf8')
+    expect(source).toMatch(/\.dashboard-pull-indicator\s*\{[\s\S]*?position:\s*absolute;[\s\S]*?pointer-events:\s*none;/)
+
+    mockIdentity({
+      id: 77,
+      full_name: 'کاربر تست',
+      account_name: 'user77',
+      account_status: 'active',
+    })
+    const scrollContainer = document.createElement('div')
+    scrollContainer.className = 'app-route-scroll'
+    Object.defineProperty(scrollContainer, 'scrollTop', { value: 0, writable: true, configurable: true })
+    document.body.appendChild(scrollContainer)
+    const host = document.createElement('div')
+    scrollContainer.appendChild(host)
+
+    const wrapper = mount(DashboardView, {
+      attachTo: host,
+      global: {
+        stubs: {
+          DashboardDailySections: DashboardDailySectionsStub,
+          AppToast: { template: '<div />' },
+          PWAInstallOverlay: { template: '<div />' },
+        },
+      },
+    })
+    await flushPromises()
+
+    scrollContainer.dispatchEvent(
+      new PointerEvent('pointerdown', { bubbles: true, cancelable: true, clientX: 100, clientY: 200 }),
+    )
+    scrollContainer.dispatchEvent(
+      new PointerEvent('pointermove', { bubbles: true, cancelable: true, clientX: 102, clientY: 208 }),
+    )
+    await flushPromises()
+
+    expect(wrapper.find('.dashboard-pull-indicator').exists()).toBe(false)
+
+    scrollContainer.dispatchEvent(
+      new PointerEvent('pointermove', { bubbles: true, cancelable: true, clientX: 100, clientY: 260 }),
+    )
+    await flushPromises()
+    expect(wrapper.find('.dashboard-pull-indicator').text()).toContain('برای به‌روزرسانی به پایین بکشید')
+
+    scrollContainer.dispatchEvent(
+      new PointerEvent('pointermove', { bubbles: true, cancelable: true, clientX: 100, clientY: 360 }),
+    )
+    await flushPromises()
+    expect(wrapper.find('.dashboard-pull-indicator').text()).toContain('برای به‌روزرسانی رها کنید')
+
+    wrapper.unmount()
+    scrollContainer.remove()
+  })
 })

@@ -13,6 +13,7 @@ export const PULL_TO_REFRESH_THRESHOLD_PX = 64
 export const PULL_TO_REFRESH_MAX_PULL_PX = 88
 export const PULL_TO_REFRESH_DAMPING = 0.45
 export const PULL_TO_REFRESH_DIRECTION_LOCK_PX = 6
+export const PULL_TO_REFRESH_ACTIVATION_SLOP_PX = 18
 
 export type PullToRefreshOptions = {
   scrollElementRef: Readonly<Ref<HTMLElement | null>>
@@ -76,6 +77,10 @@ export function usePullToRefresh(options: PullToRefreshOptions): PullToRefreshSt
 
   function onPointerDown(event: PointerEvent) {
     if (isDisabled() || isRefreshing.value) return
+    if (event.pointerType === 'mouse') return
+    if (typeof event.button === 'number' && event.button > 0) return
+    const target = event.target as HTMLElement | null
+    if (target?.closest?.('input, textarea, select, [contenteditable="true"]')) return
 
     // A second finger aborts the gesture instead of mixing touch positions.
     if (tracking || trackedPointerId !== null) {
@@ -120,7 +125,12 @@ export function usePullToRefresh(options: PullToRefreshOptions): PullToRefreshSt
     }
 
     if (horizontalSwipe) return
-    if (deltaY <= 0) {
+    if (deltaY < PULL_TO_REFRESH_ACTIVATION_SLOP_PX) {
+      resetPull()
+      return
+    }
+    if (Math.abs(deltaX) > 0 && deltaY <= Math.abs(deltaX) * 1.25) {
+      horizontalSwipe = true
       resetPull()
       return
     }

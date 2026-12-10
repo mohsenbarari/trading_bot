@@ -210,12 +210,19 @@ onMounted(async () => {
       <div
         v-if="isPulling || isRefreshing"
         class="notifications-pull-indicator"
+        :class="{ 'is-ready': !isRefreshing && pullProgress >= 1 }"
         role="status"
         aria-live="polite"
         :style="{ '--pull-progress': pullProgress }"
       >
         <RefreshCw :size="16" :class="{ 'is-spinning': isRefreshing }" aria-hidden="true" />
-        <span>{{ isRefreshing ? 'در حال به‌روزرسانی اعلان‌ها' : 'برای به‌روزرسانی رها کنید' }}</span>
+        <span>{{
+          isRefreshing
+            ? 'در حال به‌روزرسانی اعلان‌ها'
+            : pullProgress >= 1
+              ? 'برای به‌روزرسانی رها کنید'
+              : 'برای به‌روزرسانی به پایین بکشید'
+        }}</span>
       </div>
 
       <div class="notifications-topbar" aria-label="دسته‌بندی مرکز اعلان‌ها">
@@ -447,6 +454,7 @@ onMounted(async () => {
 
 <style scoped>
 .notifications-view {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 0.85rem;
@@ -468,23 +476,37 @@ onMounted(async () => {
 }
 
 .notifications-pull-indicator {
+  position: absolute;
+  top: 0;
+  inset-inline: 0;
+  z-index: 20;
   display: flex;
   width: fit-content;
   align-items: center;
   gap: 0.4rem;
   margin-inline: auto;
-  padding: 0.3rem 0.8rem;
+  padding: 0.35rem 0.85rem;
   border-radius: var(--md-sys-shape-corner-full);
   background: var(--md-sys-color-secondary-container);
   color: var(--md-sys-color-on-secondary-container);
   font-size: var(--md-sys-typescale-label-medium-size);
   font-weight: 600;
   line-height: 1.7;
-  box-shadow: var(--md-sys-elevation-level1);
+  box-shadow: var(--md-sys-elevation-level2);
+  pointer-events: none;
+  transform: translateY(calc(var(--pull-progress, 0) * 12px));
+  transition: background var(--md-sys-motion-duration-short3) var(--md-sys-motion-easing-standard),
+    color var(--md-sys-motion-duration-short3) var(--md-sys-motion-easing-standard);
+}
+
+.notifications-pull-indicator.is-ready {
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
 }
 
 .notifications-pull-indicator svg {
   opacity: calc(0.45 + (var(--pull-progress, 0) * 0.55));
+  transform: rotate(calc(var(--pull-progress, 0) * 180deg));
 }
 
 .notifications-pull-indicator .is-spinning {
@@ -863,6 +885,10 @@ onMounted(async () => {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .notifications-pull-indicator {
+    transition: none;
+  }
+
   .notifications-pull-indicator .is-spinning {
     animation: none;
   }

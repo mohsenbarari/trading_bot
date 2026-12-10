@@ -247,6 +247,7 @@ onUnmounted(() => {
       <div
         v-if="isPulling || isRefreshing"
         class="dashboard-pull-indicator"
+        :class="{ 'is-ready': !isRefreshing && pullProgress >= 1 }"
         role="status"
         aria-live="polite"
         :style="{ '--pull-progress': pullProgress }"
@@ -256,7 +257,13 @@ onUnmounted(() => {
           :class="{ 'is-spinning': isRefreshing }"
           aria-hidden="true"
         />
-        <span>{{ isRefreshing ? 'در حال به‌روزرسانی خانه' : 'برای به‌روزرسانی رها کنید' }}</span>
+        <span>{{
+          isRefreshing
+            ? 'در حال به‌روزرسانی خانه'
+            : pullProgress >= 1
+              ? 'برای به‌روزرسانی رها کنید'
+              : 'برای به‌روزرسانی به پایین بکشید'
+        }}</span>
       </div>
 
       <div class="dashboard-home-top">
@@ -398,6 +405,7 @@ onUnmounted(() => {
 }
 
 .dashboard-content {
+  position: relative;
   width: 100%;
   min-width: 0;
 }
@@ -431,24 +439,37 @@ onUnmounted(() => {
 }
 
 .dashboard-pull-indicator {
+  position: absolute;
+  top: 0;
+  inset-inline: 0;
+  z-index: 20;
   display: flex;
   width: fit-content;
   align-items: center;
   gap: 0.4rem;
-  margin-block-end: 0.6rem;
   margin-inline: auto;
-  padding: 0.3rem 0.8rem;
+  padding: 0.35rem 0.85rem;
   border-radius: var(--md-sys-shape-corner-full);
   background: var(--md-sys-color-secondary-container);
   color: var(--md-sys-color-on-secondary-container);
   font-size: var(--md-sys-typescale-label-medium-size);
   font-weight: 600;
   line-height: 1.7;
-  box-shadow: var(--md-sys-elevation-level1);
+  box-shadow: var(--md-sys-elevation-level2);
+  pointer-events: none;
+  transform: translateY(calc(var(--pull-progress, 0) * 12px));
+  transition: background var(--md-sys-motion-duration-short3) var(--md-sys-motion-easing-standard),
+    color var(--md-sys-motion-duration-short3) var(--md-sys-motion-easing-standard);
+}
+
+.dashboard-pull-indicator.is-ready {
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
 }
 
 .dashboard-pull-indicator svg {
   opacity: calc(0.45 + (var(--pull-progress, 0) * 0.55));
+  transform: rotate(calc(var(--pull-progress, 0) * 180deg));
 }
 
 .dashboard-pull-indicator .is-spinning {
@@ -562,6 +583,10 @@ onUnmounted(() => {
 @media (prefers-reduced-motion: reduce) {
   .user-info-center {
     transition-duration: 1ms;
+  }
+
+  .dashboard-pull-indicator {
+    transition: none;
   }
 
   .dashboard-pull-indicator .is-spinning {

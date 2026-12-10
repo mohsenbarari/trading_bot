@@ -2,6 +2,7 @@ import { mount } from '@vue/test-utils'
 import { defineComponent, ref } from 'vue'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  PULL_TO_REFRESH_ACTIVATION_SLOP_PX,
   PULL_TO_REFRESH_DAMPING,
   PULL_TO_REFRESH_MAX_PULL_PX,
   usePullToRefresh,
@@ -175,6 +176,45 @@ describe('usePullToRefresh', () => {
 
     element.dispatchEvent(pointer('pointermove', { clientX: 0, clientY: 200 }))
     expect(state.pullDistance.value).toBe(0)
+    wrapper.unmount()
+  })
+
+  it('ignores tap jitter below the vertical activation slop, mouse/secondary buttons, inputs, and diagonal swipes', () => {
+    const input = document.createElement('input')
+    const { wrapper, element, state } = mountGesture()
+    element.appendChild(input)
+
+    // Micro-jitter during taps (2px, 10px, 17px < 18px) must never arm pull-to-refresh.
+    for (const dy of [2, 10, PULL_TO_REFRESH_ACTIVATION_SLOP_PX - 1]) {
+      const move = pointer('pointermove', { clientX: 10, clientY: 10 + dy })
+      const preventSpy = vi.spyOn(move, 'preventDefault')
+      element.dispatchEvent(pointer('pointerdown', { clientX: 10, clientY: 10 }))
+      element.dispatchEvent(move)
+      expect(state.isPulling.value).toBe(false)
+      expect(state.pullDistance.value).toBe(0)
+      expect(preventSpy).not.toHaveBeenCalled()
+      element.dispatchEvent(pointer('pointerup'))
+    }
+
+    // Desktop mouse drags and right-clicks do not arm mobile pull-to-refresh.
+    element.dispatchEvent(pointer('pointerdown', { clientX: 0, clientY: 0, pointerType: 'mouse' }))
+    element.dispatchEvent(pointer('pointermove', { clientX: 0, clientY: 120, pointerType: 'mouse' }))
+    expect(state.isPulling.value).toBe(false)
+
+    element.dispatchEvent(pointer('pointerdown', { clientX: 0, clientY: 0, pointerType: 'touch', button: 2 }))
+    element.dispatchEvent(pointer('pointermove', { clientX: 0, clientY: 120, pointerType: 'touch' }))
+    expect(state.isPulling.value).toBe(false)
+
+    // Starting on an input inside the scroller must not arm pull-to-refresh.
+    input.dispatchEvent(pointer('pointerdown', { clientX: 0, clientY: 0, pointerType: 'touch' }))
+    element.dispatchEvent(pointer('pointermove', { clientX: 0, clientY: 120, pointerType: 'touch' }))
+    expect(state.isPulling.value).toBe(false)
+
+    // Weak diagonal swipes (deltaY <= 1.25 * |deltaX|) are ignored as horizontal gestures.
+    element.dispatchEvent(pointer('pointerdown', { clientX: 0, clientY: 0, pointerType: 'touch' }))
+    element.dispatchEvent(pointer('pointermove', { clientX: 20, clientY: 22, pointerType: 'touch' }))
+    expect(state.isPulling.value).toBe(false)
+
     wrapper.unmount()
   })
 
