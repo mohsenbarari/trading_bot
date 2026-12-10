@@ -541,8 +541,10 @@ class NewsIntelUnitTests(unittest.TestCase):
             self.assertFalse(build_xau_cloud_pod_snapshot(news_db, as_of_epoch=t0 - 1)["available"])
             snap_ok = build_xau_cloud_pod_snapshot(news_db, as_of_epoch=t0 + 60)
             self.assertEqual(snap_ok["status"], "OK")
-            self.assertGreater(snap_ok["horizon_bps"]["240m"], 27.5)
-            self.assertLessEqual(snap_ok["horizon_bps"]["240m"], 28.0)
+            # Phase-4F: emitted 240m size is verdict-shrunk (FRESH_CATALYST 0.72x of 28bps).
+            self.assertGreater(snap_ok["horizon_bps"]["240m"], 19.9)
+            self.assertLessEqual(snap_ok["horizon_bps"]["240m"], 20.2)
+            self.assertLessEqual(snap_ok["shock_band_multiplier"], 1.30)
 
             # Event-driven re-trigger enforces 45m cooldown at t0+1100, triggers with thinkingLevel="high" once >= 2700s elapsed
             store.ingest_candidates(
@@ -1755,6 +1757,663 @@ class NewsIntelUnitTests(unittest.TestCase):
                 },
             )
             self.assertIn("pod-news-theme-strip", html_doc)
+
+
+class NewsIntelPhase4FHardeningTests(unittest.TestCase):
+    """Phase-4F hardening: cap raise, stale backlog expiry, prompt compaction."""
+
+    NOW = 1_796_842_800
+
+    @staticmethod
+    def _insert_pending_cluster(
+        db_path: Path,
+        *,
+        title: str,
+        published_epoch: int,
+        is_bazaar_policy: int = 0,
+        max_relevance: float = 0.60,
+    ) -> int:
+        conn = sqlite3.connect(str(db_path))
+        try:
+            cur = conn.execute(
+                """
+                INSERT INTO news_clusters (
+                    domain, canonical_title, canonical_body, tokens_json,
+                    first_seen_epoch, last_seen_epoch, published_epoch, mention_count,
+                    source_ids_json, max_reliability, max_relevance, is_bazaar_policy,
+                    needs_analysis
+                ) VALUES ('GLOBAL', ?, 'body text', '[]', ?, ?, ?, 1, '[]', 0.90, ?, ?, 1)
+                """,
+                (
+                    title,
+                    published_epoch,
+                    published_epoch,
+                    published_epoch,
+                    max_relevance,
+                    is_bazaar_policy,
+                ),
+            )
+            conn.commit()
+            return int(cur.lastrowid)
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _xau_indicator_payload() -> dict[str, float]:
+        keys = (
+            "close",
+            "chg_1d_pct",
+            "chg_1h_pct",
+            "chg_4h_pct",
+            "rsi_15m",
+            "rsi_1h",
+            "rsi_4h",
+            "rsi_1d",
+            "rec_15m",
+            "rec_1h",
+            "rec_4h",
+            "rec_1d",
+            "adx_1h",
+            "atr_1h",
+            "ema20_1h",
+            "ema50_1h",
+            "ema200_1h",
+            "ema50_4h",
+            "ema200_4h",
+            "macd_1h",
+            "macd_sig_1h",
+            "pivot_s1",
+            "pivot_mid",
+            "pivot_r1",
+        )
+        return {key: 1.0 for key in keys}
+
+    def test_daily_cap_raise_and_stale_pending_backlog_expiry(self) -> None:
+        import core.market_intelligence.news_intel as ni
+
+        self.assertEqual(ni.DEFAULT_DAILY_CALL_CAP, 70)
+        self.assertEqual(ni.DEFAULT_BATCH_SIZE, 10)
+        self.assertEqual(ni.DEFAULT_BATCH_MIN_NONURGENT, 5)
+        self.assertEqual(ni.DEFAULT_BATCH_MAX_WAIT_SEC, 18 * 60)
+        self.assertEqual(ni.DEFAULT_PENDING_MAX_AGE_SEC, 6 * 3600)
+        self.assertEqual(ni.BAZAAR_POLICY_PENDING_MAX_AGE_SEC, 12 * 3600)
+
+        now_ts = self.NOW
+        with tempfile.TemporaryDirectory() as tmp:
+            news_db = Path(tmp) / "news_intel.sqlite3"
+            store = NewsIntelStore(news_db)
+            stale_normal = self._insert_pending_cluster(
+                news_db, title="stale normal 8h", published_epoch=now_ts - 8 * 3600
+            )
+            bazaar_kept = self._insert_pending_cluster(
+                news_db,
+                title="bazaar 8h kept",
+                published_epoch=now_ts - 8 * 3600,
+                is_bazaar_policy=1,
+            )
+            ancient_bazaar = self._insert_pending_cluster(
+                news_db,
+                title="bazaar 13h expired",
+                published_epoch=now_ts - 13 * 3600,
+                is_bazaar_policy=1,
+            )
+            fresh_normal = self._insert_pending_cluster(
+                news_db, title="fresh normal 1h", published_epoch=now_ts - 3600
+            )
+
+            expired = store.expire_stale_pending_clusters(now_epoch=now_ts)
+            self.assertEqual(expired, 2)
+            pending_ids = {
+                int(r["cluster_id"]) for r in store.fetch_pending_clusters(now_epoch=now_ts)
+            }
+            self.assertEqual(pending_ids, {bazaar_kept, fresh_normal})
+            self.assertNotIn(stale_normal, pending_ids)
+            self.assertNotIn(ancient_bazaar, pending_ids)
+            # Idempotent: nothing left to expire.
+            self.assertEqual(store.expire_stale_pending_clusters(now_epoch=now_ts), 0)
+
+        # A >6h stale backlog must never consume a Gemini call.
+        with tempfile.TemporaryDirectory() as tmp:
+            news_db = Path(tmp) / "news_intel.sqlite3"
+            store = NewsIntelStore(news_db)
+            self._insert_pending_cluster(
+                news_db, title="stale normal 8h", published_epoch=now_ts - 8 * 3600
+            )
+            kept_bazaar = self._insert_pending_cluster(
+                news_db,
+                title="bazaar 8h kept",
+                published_epoch=now_ts - 8 * 3600,
+                is_bazaar_policy=1,
+            )
+            self._insert_pending_cluster(
+                news_db,
+                title="bazaar 13h expired",
+                published_epoch=now_ts - 13 * 3600,
+                is_bazaar_policy=1,
+            )
+            kept_fresh = self._insert_pending_cluster(
+                news_db, title="fresh normal 1h", published_epoch=now_ts - 3600
+            )
+            seen: list[list[int]] = []
+
+            def fake_call(clusters, *, api_key, timeout_sec=40):
+                seen.append([int(cl["cluster_id"]) for cl in clusters])
+                return [], {}, None
+
+            res = analyze_pending_clusters_with_gemini(
+                store,
+                now_epoch=now_ts,
+                api_key="dummy-key",
+                coalesce=False,
+                call_fn=fake_call,
+            )
+            self.assertEqual(res["expired_stale"], 2)
+            self.assertEqual(len(seen), 1)
+            self.assertEqual(sorted(seen[0]), sorted([kept_bazaar, kept_fresh]))
+
+            # The summary key is always present, even when expiry is disabled.
+            res_no_expire = analyze_pending_clusters_with_gemini(
+                store,
+                now_epoch=now_ts,
+                api_key="dummy-key",
+                expire_stale=False,
+                coalesce=False,
+                call_fn=fake_call,
+            )
+            self.assertEqual(res_no_expire["expired_stale"], 0)
+
+    def test_compact_tv_prompt_preserves_macro_drivers(self) -> None:
+        from core.market_intelligence.xau_cloud_strategist import (
+            TV_PROMPT_DXY_KEYS,
+            TV_PROMPT_REDUNDANT_TOKEN_TICKERS,
+            _compact_tv_for_prompt,
+            build_xau_strategist_dashboard_summary,
+            run_xau_strategist_cycle,
+        )
+
+        xau_payload = self._xau_indicator_payload()
+        macro_payload = {
+            "close": 4.4,
+            "chg_1d_pct": 0.12,
+            "chg_1h_pct": 0.05,
+            "chg_4h_pct": 0.20,
+            "rsi_15m": 55.0,
+            "rsi_1h": 54.0,
+            "rsi_4h": 53.0,
+            "rsi_1d": 51.0,
+            "rec_15m": 0.1,
+            "rec_1h": 0.2,
+            "rec_4h": 0.3,
+            "rec_1d": 0.4,
+            "adx_1h": 18.0,
+            "atr_1h": 6.5,
+            "ema50_1h": 4.3,
+            "ema200_1h": 4.1,
+            "macd_1h": 0.01,
+            "macd_sig_1h": 0.02,
+            "pivot_s1": 4.2,
+            "pivot_mid": 4.35,
+            "pivot_r1": 4.5,
+        }
+        tv_data = {
+            "status": "OK",
+            "tickers": {
+                "OANDA:XAUUSD": xau_payload,
+                "TVC:DXY": dict(macro_payload, close=104.2, chg_1d_pct=0.31),
+                "TVC:US10Y": dict(macro_payload, close=4.40),
+                "TVC:US02Y": dict(macro_payload, close=4.10),
+                "TVC:VIX": dict(macro_payload, close=20.5),
+                "SP:SPX": dict(macro_payload, close=5_600.0),
+                "COMEX:GC1!": dict(macro_payload, close=3_798.5),
+                "AMEX:GLD": dict(macro_payload, close=350.0),
+                "TVC:SILVER": dict(macro_payload, close=46.0),
+                "BINANCE:PAXGUSDT": {"close": 3_791.0, "chg_1d_pct": 0.2},
+                "OKX:XAUTUSDT": {"close": 3_793.0, "chg_1d_pct": 0.2},
+                "BYBIT:XAUTUSDT": {"close": 3_792.0, "chg_1d_pct": 0.2},
+                "BITFINEX:XAUTUSD": {"close": 3_790.0, "chg_1d_pct": 0.2},
+                "CUSTOM:FOO": {"close": 1.0, "chg_1d_pct": 2.0, "rsi_15m": 50.0, "junk": 9.0},
+            },
+            "derived": {
+                "comex_basis_usd": 18.5,
+                "gold_silver_ratio": 82.0,
+                "yield_curve_2s10s": 0.30,
+                "tokenized_gold_composite": 3_792.0,
+                "tokenized_vs_spot_gap_bps": 31.7,
+                "redundant_extra": 123,
+            },
+        }
+
+        compact = _compact_tv_for_prompt(tv_data)
+        self.assertEqual(compact["status"], "OK")
+        self.assertEqual(len(compact["tickers"]["OANDA:XAUUSD"]), 24)
+        self.assertEqual(set(compact["tickers"]["TVC:DXY"]), set(TV_PROMPT_DXY_KEYS))
+        compact_keys = {"close", "chg_1d_pct", "chg_1h_pct", "chg_4h_pct", "rsi_1h", "rec_1h"}
+        for macro_symbol in (
+            "TVC:US10Y",
+            "TVC:US02Y",
+            "TVC:VIX",
+            "SP:SPX",
+            "COMEX:GC1!",
+            "AMEX:GLD",
+            "TVC:SILVER",
+        ):
+            self.assertEqual(set(compact["tickers"][macro_symbol]), compact_keys)
+        for token_symbol in TV_PROMPT_REDUNDANT_TOKEN_TICKERS:
+            self.assertNotIn(token_symbol, compact["tickers"])
+        # Unknown synthetic tickers keep the compact subset only (None dropped).
+        self.assertEqual(set(compact["tickers"]["CUSTOM:FOO"]), {"close", "chg_1d_pct"})
+        self.assertEqual(
+            set(compact["derived"]),
+            {
+                "comex_basis_usd",
+                "gold_silver_ratio",
+                "yield_curve_2s10s",
+                "tokenized_gold_composite",
+                "tokenized_vs_spot_gap_bps",
+            },
+        )
+        # The raw payload must not be mutated by compaction.
+        self.assertEqual(len(tv_data["tickers"]), 14)
+        self.assertIn("BINANCE:PAXGUSDT", tv_data["tickers"])
+
+        # End-to-end: the stored prompt context is compact AND the dashboard still
+        # reads every macro driver out of it.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            news_db = tmp_dir / "news_intel.sqlite3"
+            env_file = tmp_dir / "env"
+            env_file.write_text("GEMINI_API_KEY=dummy\n", encoding="utf-8")
+            NewsIntelStore(news_db)
+            captured: dict[str, object] = {}
+
+            def fake_neon(ctx, *, api_key, thinking_level="medium", timeout_sec=75):
+                captured.update(ctx)
+                return (
+                    {
+                        "bias_60m": "NEUTRAL",
+                        "bias_240m": "NEUTRAL",
+                        "bias_24h": "NEUTRAL",
+                        "expected_move_bps_60m": 4.0,
+                        "expected_move_bps_240m": 6.0,
+                        "expected_move_bps_24h": 8.0,
+                        "prob_up": 0.3,
+                        "prob_down": 0.3,
+                        "prob_range": 0.4,
+                        "confidence": 0.55,
+                        "volatility_risk": 0.35,
+                        "shock_band_multiplier": 1.0,
+                        "priced_in_verdict": "RANGE_WAIT",
+                        "key_support_usd": 3_740.0,
+                        "key_resistance_usd": 3_830.0,
+                        "invalidation_usd": 3_700.0,
+                        "headline_fa": "بازار در حال تثبیت است",
+                        "reasoning_fa": "نوسان کم و رنج‌زدگی غالب است.",
+                    },
+                    {"prompt_tokens": 100, "candidates_tokens": 40, "thoughts_tokens": 10},
+                    None,
+                )
+
+            run_xau_strategist_cycle(
+                db_path=news_db,
+                latest_json_path=tmp_dir / "xau.json",
+                env_path=env_file,
+                ohlcv_db_path=tmp_dir / "missing_ohlcv.sqlite3",
+                ta_snapshot_path=tmp_dir / "missing_ta.json",
+                sidecar_path=tmp_dir / "missing_cal.json",
+                now_epoch=self.NOW,
+                tv_fn=lambda: tv_data,
+                paxg_fn=lambda: {
+                    "status": "OK",
+                    "mark_price": 3_791.0,
+                    "funding_rate_8h_bps": 1.2,
+                },
+                okx_fn=lambda: {"status": "OK", "last": 3_793.0},
+                cot_fn=lambda db, now_epoch: {"status": "OK", "mm_net_pct_oi": 26.4},
+                call_fn=fake_neon,
+            )
+            prompt_tv = captured["tradingview_macro_and_technicals"]
+            self.assertEqual(len(prompt_tv["tickers"]["OANDA:XAUUSD"]), 24)
+            self.assertNotIn("BINANCE:PAXGUSDT", prompt_tv["tickers"])
+            self.assertIn("TVC:US10Y", prompt_tv["tickers"])
+            self.assertEqual(prompt_tv["derived"]["tokenized_vs_spot_gap_bps"], 31.7)
+
+            dash = build_xau_strategist_dashboard_summary(news_db, as_of_epoch=self.NOW)
+            drivers = dash["macro_drivers"]
+            self.assertAlmostEqual(drivers["dxy"], 104.2)
+            self.assertAlmostEqual(drivers["us10y"], 4.40)
+            self.assertAlmostEqual(drivers["us02y"], 4.10)
+            self.assertAlmostEqual(drivers["vix"], 20.5)
+            self.assertAlmostEqual(drivers["comex_basis_usd"], 18.5)
+            self.assertAlmostEqual(drivers["gold_silver_ratio"], 82.0)
+            self.assertAlmostEqual(drivers["paxg_funding_8h_bps"], 1.2)
+
+    def test_adaptive_thinking_level_scheduled_low_and_spot_move_upgrade(self) -> None:
+        from datetime import datetime as _dt, timezone as _tz
+
+        from core.market_intelligence.xau_cloud_strategist import (
+            run_xau_strategist_cycle,
+            should_run_xau_strategist,
+        )
+
+        wed_noon = int(_dt(2026, 12, 16, 12, 0, tzinfo=_tz.utc).timestamp())
+        sat_noon = int(_dt(2026, 12, 19, 12, 0, tzinfo=_tz.utc).timestamp())
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            news_db = tmp_dir / "news_intel.sqlite3"
+            env_file = tmp_dir / "env"
+            env_file.write_text("GEMINI_API_KEY=dummy\n", encoding="utf-8")
+            store = NewsIntelStore(news_db)
+            first_ts = wed_noon - 3700
+
+            seen: list[str] = []
+
+            def fake_neon(ctx, *, api_key, thinking_level="medium", timeout_sec=75):
+                seen.append(thinking_level)
+                return (
+                    {
+                        "bias_60m": "NEUTRAL",
+                        "bias_240m": "NEUTRAL",
+                        "bias_24h": "NEUTRAL",
+                        "expected_move_bps_60m": 5.0,
+                        "expected_move_bps_240m": 7.0,
+                        "expected_move_bps_24h": 9.0,
+                        "prob_up": 0.3,
+                        "prob_down": 0.3,
+                        "prob_range": 0.4,
+                        "confidence": 0.55,
+                        "volatility_risk": 0.35,
+                        "shock_band_multiplier": 1.0,
+                        "priced_in_verdict": "RANGE_WAIT",
+                        "key_support_usd": 3_740.0,
+                        "key_resistance_usd": 3_830.0,
+                        "invalidation_usd": 3_700.0,
+                        "headline_fa": "آرامش بازار",
+                        "reasoning_fa": "رنج‌زدگی و نوسان پایین.",
+                    },
+                    {"prompt_tokens": 90, "candidates_tokens": 30, "thoughts_tokens": 5},
+                    None,
+                )
+
+            def run_cycle(now_epoch: int, spot: float, gap_bps: float) -> dict:
+                return run_xau_strategist_cycle(
+                    db_path=news_db,
+                    latest_json_path=tmp_dir / "xau.json",
+                    env_path=env_file,
+                    ohlcv_db_path=tmp_dir / "missing_ohlcv.sqlite3",
+                    ta_snapshot_path=tmp_dir / "missing_ta.json",
+                    sidecar_path=tmp_dir / "missing_cal.json",
+                    now_epoch=now_epoch,
+                    tv_fn=lambda: {
+                        "status": "OK",
+                        "tickers": {
+                            "OANDA:XAUUSD": {"close": spot, "chg_1h_pct": 0.1},
+                            "TVC:VIX": {"close": 17.0},
+                        },
+                        "derived": {
+                            "tokenized_gold_composite": spot,
+                            "tokenized_vs_spot_gap_bps": gap_bps,
+                        },
+                    },
+                    paxg_fn=lambda: {"status": "OK", "mark_price": spot},
+                    okx_fn=lambda: {"status": "OK", "last": spot},
+                    cot_fn=lambda db, now_epoch: {"status": "OK", "mm_net_pct_oi": 20.0},
+                    call_fn=fake_neon,
+                )
+
+            # Cycle 1 (INITIAL): medium
+            run_cycle(first_ts, 3_780.0, 5.0)
+            self.assertEqual(seen, ["medium"])
+
+            due, reason, thinking = should_run_xau_strategist(news_db, now_epoch=wed_noon)
+            self.assertTrue(due)
+            self.assertEqual(reason, "SCHEDULED_1H")
+            self.assertEqual(thinking, "low")
+
+            # Cycle 2: flat tape -> routine scheduled run stays at "low".
+            run_cycle(wed_noon, 3_780.0, 5.0)
+            self.assertEqual(seen[-1], "low")
+
+            # Cycle 3: spot moved >= 35 bps vs the previous stored verdict -> "medium".
+            moved_spot = 3_780.0 * (1.0 + 40.0 / 10_000.0)
+            run_cycle(wed_noon + 3700, moved_spot, 5.0)
+            self.assertEqual(seen[-1], "medium")
+
+            # Weekend scheduled runs also start at "low".
+            due_sat, reason_sat, thinking_sat = should_run_xau_strategist(
+                news_db, now_epoch=sat_noon
+            )
+            self.assertTrue(due_sat)
+            self.assertEqual(reason_sat, "SCHEDULED_WEEKEND_3H")
+            self.assertEqual(thinking_sat, "low")
+            # Hydrogen budget stays untouched by Neon runs.
+            self.assertEqual(store.get_budget_status(now_epoch=wed_noon)["calls_today"], 0)
+
+            # A fresh Tier-1 HIGH global shock must escalate to "high".
+            ing_ts = wed_noon + 3700
+            store.ingest_candidates(
+                [
+                    RawNewsCandidate(
+                        source_id="rss_bbc_me",
+                        external_id="bbc-phase4f",
+                        domain="GLOBAL",
+                        source_type="rss",
+                        tier=1,
+                        reliability=0.92,
+                        language="en",
+                        url="https://bbc.co.uk/phase4f",
+                        title="Sudden Middle East strike escalation rattles markets",
+                        body="Explosions reported near a strategic energy corridor.",
+                        published_epoch=ing_ts + 100,
+                    )
+                ],
+                now_epoch=ing_ts + 120,
+            )
+            late_pending = store.fetch_pending_clusters(now_epoch=ing_ts + 150)
+            store.save_analyses(
+                [
+                    {
+                        "cluster_id": late_pending[0]["cluster_id"],
+                        "relevance": "HIGH",
+                        "story_key": "mideast_strike_escalation_4f",
+                        "novelty": "NEW_CATALYST",
+                        "duplicate_of_cluster_id": 0,
+                        "category": "GEOPOLITICS",
+                        "horizon": "IMMEDIATE",
+                        "xau_direction": "BULLISH",
+                        "iran_fx_direction": "BULLISH",
+                        "abshodeh_direction": "BULLISH",
+                        "impact_magnitude": 0.92,
+                        "volatility_risk": 0.90,
+                        "confidence": 0.88,
+                        "prob_up": 0.78,
+                        "prob_down": 0.10,
+                        "prob_range": 0.12,
+                        "bazaar_status_note_fa": "عادی",
+                        "summary_fa": "تشدید تنش منطقه‌ای محرک تقاضای امن طلاست.",
+                    }
+                ],
+                now_epoch=ing_ts + 150,
+            )
+            due_ev, reason_ev, thinking_ev = should_run_xau_strategist(
+                news_db, now_epoch=ing_ts + 2760
+            )
+            self.assertTrue(due_ev)
+            self.assertEqual(reason_ev, "EVENT_DRIVEN_HIGH_NEWS")
+            self.assertEqual(thinking_ev, "high")
+
+    def test_calibrated_shock_multiplier_and_verdict_shrinkage(self) -> None:
+        from core.market_intelligence.xau_cloud_strategist import (
+            XAU_SHOCK_HALF_LIFE_SEC,
+            _calibrate_shock_multiplier,
+            build_xau_cloud_pod_snapshot,
+            init_xau_strategist_schema,
+        )
+
+        self.assertAlmostEqual(XAU_SHOCK_HALF_LIFE_SEC, 5400.0)
+        cal = _calibrate_shock_multiplier
+
+        # RANGE_WAIT on a routine run resets any raw shock to 1.0.
+        self.assertEqual(
+            cal(
+                1.30,
+                trigger_reason="SCHEDULED_1H",
+                priced_in_verdict="RANGE_WAIT",
+                volatility_risk=0.90,
+            ),
+            1.0,
+        )
+        # Routine 1.30 with calm tape and priced-in verdict collapses to 1.0.
+        self.assertEqual(
+            cal(
+                1.30,
+                trigger_reason="SCHEDULED_1H",
+                priced_in_verdict="PARTIALLY_PRICED_IN",
+                volatility_risk=0.50,
+                xau_chg_1h_pct=0.10,
+                weekend_gap_bps=10.0,
+                vix=18.0,
+            ),
+            1.0,
+        )
+        # ...but elevated volatility keeps the damped 1.15 band.
+        self.assertEqual(
+            cal(
+                1.30,
+                trigger_reason="SCHEDULED_1H",
+                priced_in_verdict="PARTIALLY_PRICED_IN",
+                volatility_risk=0.85,
+                xau_chg_1h_pct=0.10,
+                weekend_gap_bps=10.0,
+                vix=18.0,
+            ),
+            1.15,
+        )
+        # Breaking Tier-1 event keeps the full 1.30 band.
+        self.assertEqual(
+            cal(
+                1.30,
+                trigger_reason="EVENT_DRIVEN_HIGH_NEWS",
+                priced_in_verdict="FRESH_CATALYST",
+                volatility_risk=0.50,
+            ),
+            1.30,
+        )
+        # |chg_1h| >= 0.9% and VIX >= 28 also justify 1.30.
+        self.assertEqual(
+            cal(
+                1.30,
+                trigger_reason="SCHEDULED_1H",
+                priced_in_verdict="FRESH_CATALYST",
+                volatility_risk=0.40,
+                xau_chg_1h_pct=1.20,
+            ),
+            1.30,
+        )
+        self.assertEqual(
+            cal(
+                1.30,
+                trigger_reason="SCHEDULED_1H",
+                priced_in_verdict="FRESH_CATALYST",
+                volatility_risk=0.40,
+                vix=30.0,
+            ),
+            1.30,
+        )
+        # FRESH_CATALYST with elevated volatility keeps 1.15.
+        self.assertEqual(
+            cal(
+                1.15,
+                trigger_reason="INITIAL",
+                priced_in_verdict="FRESH_CATALYST",
+                volatility_risk=0.90,
+            ),
+            1.15,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            news_db = Path(tmp) / "news_intel.sqlite3"
+            init_xau_strategist_schema(news_db)
+            now_ts = self.NOW
+
+            def seed(
+                *,
+                age_sec: int,
+                verdict: str,
+                shock: float,
+                trigger: str,
+                mv240: float = 40.0,
+            ) -> None:
+                conn = sqlite3.connect(str(news_db))
+                try:
+                    conn.execute(
+                        """
+                        INSERT INTO xau_strategist_analyses (
+                            ts_epoch, trigger_reason, model_id, thinking_level, anchor_mode,
+                            bias_60m, bias_240m, bias_24h, expected_move_bps_60m,
+                            expected_move_bps_240m, expected_move_bps_24h, prob_up, prob_down,
+                            prob_range, confidence, volatility_risk, shock_band_multiplier,
+                            priced_in_verdict, headline_fa, reasoning_fa, context_json,
+                            raw_response_json
+                        ) VALUES (?, ?, 'm', 'low', 'SPOT_AND_MACRO', 'BULLISH', 'BULLISH',
+                                  'BULLISH', 30.0, ?, 50.0, 0.5, 0.2, 0.3, 0.7, 0.5, ?, ?,
+                                  'تیتر', 'دلیل', '{}', '{}')
+                        """,
+                        (now_ts - age_sec, trigger, mv240, shock, verdict),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+
+            # PARTIALLY_PRICED_IN: 50% verdict shrink + shock capped at 1.10, then decayed.
+            seed(
+                age_sec=60,
+                verdict="PARTIALLY_PRICED_IN",
+                shock=1.30,
+                trigger="SCHEDULED_1H",
+            )
+            snap = build_xau_cloud_pod_snapshot(news_db, as_of_epoch=now_ts)
+            self.assertEqual(snap["status"], "OK")
+            self.assertAlmostEqual(snap["horizon_bps"]["240m"], 19.94, places=1)
+            self.assertLessEqual(snap["shock_band_multiplier"], 1.10)
+            self.assertAlmostEqual(snap["shock_band_multiplier"], 1.099, places=3)
+
+            # 90 minutes later the shock excess must have halved (half-life decay).
+            snap_90m = build_xau_cloud_pod_snapshot(
+                news_db, as_of_epoch=now_ts + int(XAU_SHOCK_HALF_LIFE_SEC)
+            )
+            self.assertAlmostEqual(snap_90m["shock_band_multiplier"], 1.05, places=3)
+            self.assertLess(
+                snap_90m["horizon_bps"]["240m"], snap["horizon_bps"]["240m"]
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            news_db = Path(tmp) / "news_intel.sqlite3"
+            init_xau_strategist_schema(news_db)
+            now_ts = self.NOW
+            conn = sqlite3.connect(str(news_db))
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO xau_strategist_analyses (
+                        ts_epoch, trigger_reason, model_id, thinking_level, anchor_mode,
+                        bias_60m, bias_240m, bias_24h, expected_move_bps_60m,
+                        expected_move_bps_240m, expected_move_bps_24h, prob_up, prob_down,
+                        prob_range, confidence, volatility_risk, shock_band_multiplier,
+                        priced_in_verdict, headline_fa, reasoning_fa, context_json,
+                        raw_response_json
+                    ) VALUES (?, 'SCHEDULED_1H', 'm', 'low', 'SPOT_AND_MACRO', 'NEUTRAL',
+                              'NEUTRAL', 'NEUTRAL', 20.0, 40.0, 60.0, 0.4, 0.3, 0.3, 0.5, 0.4,
+                              1.30, 'RANGE_WAIT', 'تیتر', 'دلیل', '{}', '{}')
+                    """,
+                    (now_ts - 60,),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+            range_snap = build_xau_cloud_pod_snapshot(news_db, as_of_epoch=now_ts)
+            # RANGE_WAIT shrinks 240m by 0.30 and resets the shock band to exactly 1.0.
+            self.assertAlmostEqual(range_snap["horizon_bps"]["240m"], 11.97, places=1)
+            self.assertEqual(range_snap["shock_band_multiplier"], 1.0)
 
 
 if __name__ == "__main__":

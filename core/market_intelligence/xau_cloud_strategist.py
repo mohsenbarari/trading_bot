@@ -80,6 +80,65 @@ XAU_OUTCOME_NO_EFFECT_BPS: dict[str, float] = {
     "ABSHODEH_PAPER_TOMORROW": 25.0,
 }
 
+# Phase-4F Priority-2 calibration: shrink emitted move magnitudes per verdict and
+# halve the news shock band every 90 minutes of staleness.
+XAU_VERDICT_MOVE_SCALE: dict[str, float] = {
+    "FRESH_CATALYST": 0.72,
+    "WEEKEND_GAP_RISK": 0.65,
+    "PARTIALLY_PRICED_IN": 0.50,
+    "PRICED_IN_REVERSAL_RISK": 0.40,
+    "RANGE_WAIT": 0.30,
+}
+XAU_SHOCK_HALF_LIFE_SEC = 5400.0
+
+# Prompt-side compaction keys (token optimisation, zero analytical loss).
+TV_PROMPT_DXY_TICKER = "TVC:DXY"
+TV_PROMPT_XAU_TICKER = "OANDA:XAUUSD"
+TV_PROMPT_DXY_KEYS: tuple[str, ...] = (
+    "close",
+    "chg_1d_pct",
+    "chg_1h_pct",
+    "chg_4h_pct",
+    "rsi_1h",
+    "rsi_4h",
+    "rsi_1d",
+    "rec_1h",
+    "rec_4h",
+    "ema50_1h",
+    "ema200_1h",
+    "adx_1h",
+)
+TV_PROMPT_COMPACT_KEYS: tuple[str, ...] = (
+    "close",
+    "chg_1d_pct",
+    "chg_1h_pct",
+    "chg_4h_pct",
+    "rsi_1h",
+    "rec_1h",
+)
+TV_PROMPT_MACRO_TICKERS: tuple[str, ...] = (
+    "TVC:US10Y",
+    "TVC:US02Y",
+    "TVC:VIX",
+    "SP:SPX",
+    "COMEX:GC1!",
+    "AMEX:GLD",
+    "TVC:SILVER",
+)
+TV_PROMPT_REDUNDANT_TOKEN_TICKERS: tuple[str, ...] = (
+    "BINANCE:PAXGUSDT",
+    "OKX:XAUTUSDT",
+    "BYBIT:XAUTUSDT",
+    "BITFINEX:XAUTUSD",
+)
+TV_DERIVED_KEYS: tuple[str, ...] = (
+    "comex_basis_usd",
+    "gold_silver_ratio",
+    "yield_curve_2s10s",
+    "tokenized_gold_composite",
+    "tokenized_vs_spot_gap_bps",
+)
+
 TV_SCAN_URL = "https://scanner.tradingview.com/global/scan"
 TV_TICKERS: tuple[str, ...] = (
     "OANDA:XAUUSD",
@@ -168,6 +227,93 @@ def is_global_xau_weekend(epoch: int | float) -> bool:
     if wd == 6 and dt.hour < 22:
         return True
     return False
+
+
+def _compact_tv_for_prompt(tv_data: Mapping[str, Any]) -> dict[str, Any]:
+    """Compress the TradingView payload to the tokens the Neon strategist needs.
+
+    * ``OANDA:XAUUSD`` keeps ALL of its multi-timeframe indicator keys.
+    * ``TVC:DXY`` keeps its medium/macro subset.
+    * Other macro drivers keep a compact 6-field subset (``None`` dropped).
+    * Redundant 24/7 tokenized tickers are dropped because
+      ``derived.tokenized_gold_composite`` / ``derived.tokenized_vs_spot_gap_bps``,
+      ``binance_paxg_perp`` and ``okx_xaut_spot`` already carry them.
+    """
+
+    if not isinstance(tv_data, Mapping):
+        return {}
+
+    out: dict[str, Any] = {}
+    if "status" in tv_data:
+        out["status"] = tv_data.get("status")
+
+    derived = tv_data.get("derived")
+    if isinstance(derived, Mapping):
+        out["derived"] = {key: derived.get(key) for key in TV_DERIVED_KEYS}
+
+    tickers_in = tv_data.get("tickers")
+    tickers_out: dict[str, dict[str, Any]] = {}
+    if isinstance(tickers_in, Mapping):
+        for symbol, payload in tickers_in.items():
+            sym = str(symbol)
+            if sym in TV_PROMPT_REDUNDANT_TOKEN_TICKERS:
+                continue
+            if not isinstance(payload, Mapping):
+                continue
+            if sym == TV_PROMPT_XAU_TICKER:
+                tickers_out[sym] = dict(payload)
+                continue
+            if sym == TV_PROMPT_DXY_TICKER:
+                keys = TV_PROMPT_DXY_KEYS
+            else:
+                keys = TV_PROMPT_COMPACT_KEYS
+            tickers_out[sym] = {
+                key: payload[key] for key in keys if payload.get(key) is not None
+            }
+    out["tickers"] = tickers_out
+    return out
+
+
+def _calibrate_shock_multiplier(
+    raw_mult: float,
+    *,
+    trigger_reason: str,
+    priced_in_verdict: str,
+    volatility_risk: float,
+    xau_chg_1h_pct: float | None = None,
+    weekend_gap_bps: float | None = None,
+    vix: float | None = None,
+) -> float:
+    """Discretize + dampen the model's raw shock multiplier deterministically.
+
+    A ``1.30`` band is reserved for genuinely breaking events (Tier-1 news,
+    ``|chg_1h| >= 0.9%``, ``|weekend gap| >= 45bps`` or ``VIX >= 28``); routine
+    or already priced-in context collapses back to ``1.0``/``1.15``.
+    """
+
+    base = 1.30 if raw_mult >= 1.22 else (1.15 if raw_mult >= 1.08 else 1.0)
+    is_event = str(trigger_reason).startswith("EVENT_DRIVEN_")
+    verdict = str(priced_in_verdict or "RANGE_WAIT").upper()
+    chg1h = abs(_safe_float(xau_chg_1h_pct, 0.0))
+    wkgap = abs(_safe_float(weekend_gap_bps, 0.0))
+    vix_val = _safe_float(vix, 0.0)
+
+    if verdict == "RANGE_WAIT" and not is_event:
+        return 1.0
+    if base >= 1.29 and not (
+        is_event or chg1h >= 0.9 or wkgap >= 45.0 or vix_val >= 28.0
+    ):
+        base = 1.15
+    if (
+        base > 1.0
+        and not is_event
+        and verdict != "FRESH_CATALYST"
+        and volatility_risk < 0.78
+        and chg1h < 0.5
+        and wkgap < 35.0
+    ):
+        base = 1.0
+    return round(base, 2)
 
 
 def init_xau_strategist_schema(db_path: Path | str = DEFAULT_NEWS_DB) -> None:
@@ -609,31 +755,35 @@ def load_local_xau_ta_and_calendar(
                        a.impact_magnitude, a.volatility_risk, a.summary_fa
                 FROM news_clusters c
                 JOIN news_analyses a ON a.cluster_id = c.cluster_id
-                WHERE a.relevance IN ('HIGH', 'MEDIUM')
-                  AND c.published_epoch >= ?
+                WHERE (
+                        (a.relevance = 'HIGH' AND c.published_epoch >= ?)
+                        OR (a.relevance = 'MEDIUM' AND c.published_epoch >= ?)
+                      )
                   AND (c.domain = 'GLOBAL' OR a.category IN ('GEOPOLITICS', 'FED_MACRO'))
                   {dedup_sql}
                 ORDER BY CASE WHEN a.relevance = 'HIGH' THEN 0 ELSE 1 END,
                          a.impact_magnitude DESC, c.published_epoch DESC
-                LIMIT 8
+                LIMIT 5
                 """,
-                (now_epoch - 18 * 3600,),
+                (now_epoch - 12 * 3600, now_epoch - 6 * 3600),
             ).fetchall()
             for r in rows:
-                recent_news.append(
-                    {
-                        "age_min": round(max(0, now_epoch - int(r["published_epoch"])) / 60.0, 1),
-                        "relevance": str(r["relevance"]),
-                        "category": str(r["category"]),
-                        "xau_dir": str(r["xau_direction"]),
-                        "imp": round(float(r["impact_magnitude"]), 2),
-                        "title": str(r["canonical_title"])[:140],
-                        "summary_fa": str(r["summary_fa"])[:180],
-                    }
-                )
+                title_s = str(r["canonical_title"] or "")
+                news_item: dict[str, Any] = {
+                    "age_min": round(max(0, now_epoch - int(r["published_epoch"])) / 60.0, 1),
+                    "relevance": str(r["relevance"]),
+                    "category": str(r["category"]),
+                    "xau_dir": str(r["xau_direction"]),
+                    "imp": round(float(r["impact_magnitude"]), 2),
+                    "title": title_s[:120],
+                }
+                # `summary_fa` is redundant for long self-describing headlines.
+                if len(title_s) < 35:
+                    news_item["summary_fa"] = str(r["summary_fa"])[:180]
+                recent_news.append(news_item)
             prev_row = conn.execute(
                 """
-                SELECT ts_epoch, bias_240m, priced_in_verdict, reasoning_fa
+                SELECT ts_epoch, bias_240m, priced_in_verdict, spot_xau_usd, reasoning_fa
                 FROM xau_strategist_analyses
                 ORDER BY ts_epoch DESC
                 LIMIT 1
@@ -644,7 +794,8 @@ def load_local_xau_ta_and_calendar(
                     "age_min": round(max(0, now_epoch - int(prev_row["ts_epoch"])) / 60.0, 1),
                     "bias_240m": str(prev_row["bias_240m"]),
                     "priced_in_verdict": str(prev_row["priced_in_verdict"]),
-                    "reasoning_fa": str(prev_row["reasoning_fa"])[:180],
+                    "spot_xau_usd": _opt_round(prev_row["spot_xau_usd"], 2),
+                    "reasoning_fa": str(prev_row["reasoning_fa"])[:110],
                 }
             conn.close()
         except sqlite3.Error:
@@ -817,7 +968,7 @@ def should_run_xau_strategist(
     )
     if elapsed >= interval:
         reason = "SCHEDULED_WEEKEND_3H" if is_global_xau_weekend(now_epoch) else "SCHEDULED_1H"
-        return True, reason, "medium"
+        return True, reason, "low"
     return False, "COOLDOWN", "medium"
 
 
@@ -897,9 +1048,10 @@ def _call_gemini_neon(
         "4) Active global/geopolitical news & economic calendar prints (check whether news is ALREADY priced in or facing key S/R exhaustion!).\n"
         "Rules:\n"
         "- Think carefully like a macro PM: bullish headlines into overbought resistance + rising US10Y/DXY can mean PRICED_IN_REVERSAL_RISK.\n"
-        "- Keep expected_move_bps conservative: within [-45, +45] for 60m/240m, [-90, +90] for 24h.\n"
+        "- Keep expected_move_bps conservative and mean-reverting in magnitude: within [-25, +25] for 60m, [-35, +35] for 240m, [-75, +75] for 24h.\n"
+        "- If the market is consolidating, the verdict is priced in, or the previous directional move already played out, prefer NEUTRAL bias with |expected_move_bps| <= 8; NEVER extrapolate the same directional move repetitively without a fresh catalyst.\n"
         "- Ensure prob_up + prob_down + prob_range == 1.0.\n"
-        "- shock_band_multiplier must be one of 1.0, 1.15, or 1.30.\n"
+        "- shock_band_multiplier must be one of 1.0, 1.15, or 1.30. Reserve 1.30 STRICTLY for breaking Tier-1 events (FOMC/CPI/NFP shocks, kinetic escalation), |chg_1h| >= 0.9%, or VIX >= 28; use 1.15 only for elevated volatility or a FRESH_CATALYST; use 1.0 for routine tape and RANGE_WAIT.\n"
         "- Pick key_support_usd, key_resistance_usd, invalidation_usd grounded strictly in the provided technical/pivot levels.\n"
         "- Write headline_fa (1 short sentence <= 15 words) and reasoning_fa (2 concise Persian sentences covering macro driver + technical level)."
     )
@@ -1132,6 +1284,26 @@ def run_xau_strategist_cycle(
             wk_gap_bps = round((float(tok_gold) - float(spot_xau)) / float(spot_xau) * 10000.0, 1)
         anchor_mode = "TOKENIZED_WEEKEND" if weekend else "SPOT_AND_MACRO"
 
+        # Priority-2 calibration: only pay for extra reasoning on a routine run when
+        # the tape itself is moving (weekend gap or >=35bps spot move since last verdict).
+        if (
+            trigger_reason.startswith("SCHEDULED_")
+            and thinking_level == "low"
+        ):
+            prev_px = (local_ctx.get("previous_analysis") or {}).get("spot_xau_usd")
+            big_gap = abs(_safe_float(wk_gap_bps, 0.0)) >= 35.0
+            spot_moved = False
+            try:
+                if prev_px and float(prev_px) > 0.0 and spot_xau:
+                    spot_moved = (
+                        abs(float(spot_xau) - float(prev_px)) / float(prev_px) * 10000.0
+                        >= 35.0
+                    )
+            except (TypeError, ValueError):
+                spot_moved = False
+            if big_gap or spot_moved:
+                thinking_level = "medium"
+
         context_payload = {
             "as_of_utc": _utc_iso(now_ts),
             "trigger_reason": trigger_reason,
@@ -1140,7 +1312,7 @@ def run_xau_strategist_cycle(
             "spot_xau_usd": spot_xau,
             "tokenized_gold_usd": tok_gold,
             "weekend_gap_bps": wk_gap_bps,
-            "tradingview_macro_and_technicals": tv_data,
+            "tradingview_macro_and_technicals": _compact_tv_for_prompt(tv_data),
             "binance_paxg_perp": paxg_data,
             "okx_xaut_spot": okx_data,
             "cftc_managed_money_cot": cot_data,
@@ -1184,10 +1356,21 @@ def run_xau_strategist_cycle(
             p_up, p_dn, p_rg = round(p_up / p_sum, 3), round(p_dn / p_sum, 3), round(p_rg / p_sum, 3)
 
             raw_mult = _safe_float(decoded.get("shock_band_multiplier"), 1.0)
-            shock_mult = 1.30 if raw_mult >= 1.22 else (1.15 if raw_mult >= 1.08 else 1.0)
-            mv60 = round(_clip(_safe_float(decoded.get("expected_move_bps_60m"), 0.0), -45.0, 45.0), 2)
-            mv240 = round(_clip(_safe_float(decoded.get("expected_move_bps_240m"), 0.0), -45.0, 45.0), 2)
-            mv24h = round(_clip(_safe_float(decoded.get("expected_move_bps_24h"), 0.0), -90.0, 90.0), 2)
+            verdict_code = str(decoded.get("priced_in_verdict") or "RANGE_WAIT")[:40]
+            shock_mult = _calibrate_shock_multiplier(
+                raw_mult,
+                trigger_reason=trigger_reason,
+                priced_in_verdict=verdict_code,
+                volatility_risk=_clip(
+                    _safe_float(decoded.get("volatility_risk"), 0.3), 0.0, 1.0
+                ),
+                xau_chg_1h_pct=(tickers.get("OANDA:XAUUSD") or {}).get("chg_1h_pct"),
+                weekend_gap_bps=wk_gap_bps,
+                vix=(tickers.get("TVC:VIX") or {}).get("close"),
+            )
+            mv60 = round(_clip(_safe_float(decoded.get("expected_move_bps_60m"), 0.0), -35.0, 35.0), 2)
+            mv240 = round(_clip(_safe_float(decoded.get("expected_move_bps_240m"), 0.0), -40.0, 40.0), 2)
+            mv24h = round(_clip(_safe_float(decoded.get("expected_move_bps_24h"), 0.0), -80.0, 80.0), 2)
             b60 = str(decoded.get("bias_60m") or "NEUTRAL").upper()
             b240 = str(decoded.get("bias_240m") or "NEUTRAL").upper()
             b24h = str(decoded.get("bias_24h") or "NEUTRAL").upper()
@@ -1228,7 +1411,7 @@ def run_xau_strategist_cycle(
                         round(_clip(_safe_float(decoded.get("confidence"), 0.5), 0.0, 1.0), 3),
                         round(_clip(_safe_float(decoded.get("volatility_risk"), 0.3), 0.0, 1.0), 3),
                         shock_mult,
-                        str(decoded.get("priced_in_verdict") or "RANGE_WAIT")[:40],
+                        verdict_code,
                         _opt_round(decoded.get("key_support_usd"), 2),
                         _opt_round(decoded.get("key_resistance_usd"), 2),
                         _opt_round(decoded.get("invalidation_usd"), 2),
@@ -1347,14 +1530,29 @@ def build_xau_cloud_pod_snapshot(
     stale = freshness > freshness_limit_sec
     status = "STALE" if stale else "OK"
 
-    mv60 = _clip(_safe_float(row["expected_move_bps_60m"], 0.0), -45.0, 45.0)
-    mv240 = _clip(_safe_float(row["expected_move_bps_240m"], 0.0), -45.0, 45.0)
-    mv30 = round(_clip(0.55 * mv60, -35.0, 35.0), 2)
+    # Priority-2: verdict-aware shrink of emitted move magnitudes.
+    verdict = str(row["priced_in_verdict"] or "RANGE_WAIT")
+    v_scale = XAU_VERDICT_MOVE_SCALE.get(verdict, 0.50)
+    mv60 = _clip(_safe_float(row["expected_move_bps_60m"], 0.0) * v_scale, -28.0, 28.0)
+    mv240 = _clip(_safe_float(row["expected_move_bps_240m"], 0.0) * v_scale, -32.0, 32.0)
+    mv30 = round(_clip(0.50 * mv60, -16.0, 16.0), 2)
     # Time decay gently toward 0 near expiry window
     decay = math.exp(-math.log(2.0) * freshness / (4 * 3600.0))
     bias_240 = str(row["bias_240m"])
     bias_val = 1.0 if bias_240 == "BULLISH" else (-1.0 if bias_240 == "BEARISH" else 0.0)
     conf = _clip(_safe_float(row["confidence"], 0.5) * (0.65 + 0.35 * decay), 0.0, 1.0)
+
+    # Priority-2: verdict cap + 90m half-life decay for the news shock band.
+    raw_shock = _clip(_safe_float(row["shock_band_multiplier"], 1.0), 1.0, 1.30)
+    if not str(row["trigger_reason"]).startswith("EVENT_DRIVEN_"):
+        if verdict == "RANGE_WAIT":
+            raw_shock = 1.0
+        elif verdict in ("PARTIALLY_PRICED_IN", "PRICED_IN_REVERSAL_RISK"):
+            raw_shock = min(raw_shock, 1.10)
+    shock_decay = math.exp(-math.log(2.0) * freshness / XAU_SHOCK_HALF_LIFE_SEC)
+    emitted_shock = (
+        round(1.0 + (raw_shock - 1.0) * shock_decay, 3) if not stale else 1.0
+    )
 
     return {
         "available": True,
@@ -1368,7 +1566,7 @@ def build_xau_cloud_pod_snapshot(
         "spot_xau_usd": row["spot_xau_usd"],
         "tokenized_gold_usd": row["tokenized_gold_usd"],
         "weekend_gap_bps": row["weekend_gap_bps"],
-        "shock_band_multiplier": _safe_float(row["shock_band_multiplier"], 1.0) if not stale else 1.0,
+        "shock_band_multiplier": emitted_shock,
         "directional_bias": round(bias_val * conf, 4) if not stale else 0.0,
         "bias_60m": str(row["bias_60m"]),
         "bias_240m": bias_240,

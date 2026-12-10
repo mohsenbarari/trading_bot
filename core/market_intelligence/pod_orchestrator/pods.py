@@ -62,6 +62,7 @@ from core.market_intelligence.pod_orchestrator.contracts import (
     POD_HORIZONS,
     PodHealth,
     PodSignal,
+    classify_freshness_status,
     direction_from_bps,
     pod_label_fa,
     pod_role_fa,
@@ -484,7 +485,12 @@ def run_bubble_pod(
             0.45 * agreement + 0.55 * max(prob_positive, prob_negative), 0.0, 1.0
         )
 
-        status = "STALE" if freshness > STALE_AFTER_SECONDS else "OK"
+        status = classify_freshness_status(
+            freshness,
+            tick_epoch=tick,
+            market="TEHRAN",
+            stale_after_sec=STALE_AFTER_SECONDS,
+        )
         if primary is None:
             status = "DEGRADED"
         signals.append(
@@ -541,7 +547,12 @@ def run_bubble_pod(
 
     status = "OK"
     if freshness > STALE_AFTER_SECONDS:
-        status = "STALE"
+        status = classify_freshness_status(
+            freshness,
+            tick_epoch=tick,
+            market="TEHRAN",
+            stale_after_sec=STALE_AFTER_SECONDS,
+        )
     if missing_horizons:
         status = "DEGRADED"
     return signals, _health(
@@ -707,7 +718,12 @@ def run_orderflow_rent_pod(
         sigma = max(_safe_float(row.get("sigma_bps"), 18.0) if row else 18.0, 8.0)
         final_bps = shadow_bps
         if row is not None and offers:
-            status = "STALE" if freshness > STALE_AFTER_SECONDS else "OK"
+            status = classify_freshness_status(
+                freshness,
+                tick_epoch=tick,
+                market="TEHRAN",
+                stale_after_sec=STALE_AFTER_SECONDS,
+            )
         else:
             status = "DEGRADED"
         pred_toman = (
@@ -761,7 +777,12 @@ def run_orderflow_rent_pod(
     if not offers or not shadow_rows:
         status = "DEGRADED"
     elif freshness > STALE_AFTER_SECONDS:
-        status = "STALE"
+        status = classify_freshness_status(
+            freshness,
+            tick_epoch=tick,
+            market="TEHRAN",
+            stale_after_sec=STALE_AFTER_SECONDS,
+        )
     return signals, _health(
         "orderflow_rent_pod",
         tick,
@@ -1424,7 +1445,12 @@ def run_herat_pod(
                     tick,
                     "herat_pod",
                     horizon,
-                    status="STALE" if freshness > STALE_AFTER_SECONDS else "OK",
+                    status=classify_freshness_status(
+                        freshness,
+                        tick_epoch=tick,
+                        market="HERAT",
+                        stale_after_sec=STALE_AFTER_SECONDS,
+                    ),
                     pred_bps=pred_bps,
                     pred_toman=evidence["herat_price_toman"]
                     * math.expm1(pred_bps / BPS),
@@ -1462,7 +1488,12 @@ def run_herat_pod(
                 latency_ms=latency,
                 snapshot_path=ta_snapshot_path,
             )
-        status = "STALE" if freshness > STALE_AFTER_SECONDS else "OK"
+        status = classify_freshness_status(
+            freshness,
+            tick_epoch=tick,
+            market="HERAT",
+            stale_after_sec=STALE_AFTER_SECONDS,
+        )
         if missing:
             status = "DEGRADED"
         return signals, _health(
@@ -1739,7 +1770,12 @@ def run_structure_global_pod(
                 sigma *= 1.25
 
         final_bps = pure_ta_bps + cloud_nudge_bps
-        status = "STALE" if fresh > STALE_AFTER_SECONDS else "OK"
+        status = classify_freshness_status(
+            fresh,
+            tick_epoch=tick,
+            market="GLOBAL_XAU",
+            stale_after_sec=STALE_AFTER_SECONDS,
+        )
         if not assets and csig is None:
             status = "DEGRADED"
         signals.append(
@@ -1808,7 +1844,12 @@ def run_structure_global_pod(
     if not assets and not cloud_by_h:
         status = "DEGRADED"
     elif fresh > STALE_AFTER_SECONDS and not cloud_by_h:
-        status = "STALE"
+        status = classify_freshness_status(
+            fresh,
+            tick_epoch=tick,
+            market="GLOBAL_XAU",
+            stale_after_sec=STALE_AFTER_SECONDS,
+        )
     return signals, _health(
         "structure_global_pod",
         tick,
@@ -1946,7 +1987,12 @@ def run_price_anchor_pod(
             continue
         freshness = max(tick - origin_epoch, 0) if origin_epoch else 0
         if status == "OK" and freshness > STALE_AFTER_SECONDS:
-            status = "STALE"
+            status = classify_freshness_status(
+                freshness,
+                tick_epoch=tick,
+                market="TEHRAN",
+                stale_after_sec=STALE_AFTER_SECONDS,
+            )
         base_entry = entry or entries.get("60m", {})
         sigma = max(abs(_safe_float(base_entry.get("ta_fx_bps"))) * 0.8 + 8.0, 8.0)
         signals.append(
@@ -2009,6 +2055,8 @@ def run_price_anchor_pod(
         status = "DEGRADED"
     elif any(signal.status == "STALE" for signal in signals):
         status = "STALE"
+    elif any(signal.status == "MARKET_CLOSED" for signal in signals):
+        status = "MARKET_CLOSED"
     return signals, _health(
         "price_anchor_pod",
         tick,

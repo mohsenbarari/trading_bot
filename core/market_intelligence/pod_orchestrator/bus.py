@@ -27,6 +27,7 @@ from core.market_intelligence.pod_orchestrator.contracts import (
     PodSignal,
     ScenarioItem,
     epoch_to_utc_iso,
+    is_tehran_abshodeh_open,
     normalize_probabilities,
     utc_now_iso,
 )
@@ -34,6 +35,7 @@ from core.market_intelligence.pod_orchestrator.contracts import (
 BPS = 10_000.0
 SETTLE_MATCH_TOLERANCE_SECONDS = 600
 BAR_SHIFT_SECONDS_5M = 300
+CLOSED_MARKET_WINNING_ID = "MARKET_CLOSED"
 
 
 def open_readonly_sqlite(
@@ -637,7 +639,10 @@ class ScenarioLedgerStore:
             dict(row)
             for row in self._conn.execute(
                 "SELECT * FROM scenario_forecasts "
-                "WHERE matured_at_utc IS NOT NULL AND tick_epoch >= ? "
+                "WHERE matured_at_utc IS NOT NULL "
+                "AND actual_abshodeh_toman IS NOT NULL "
+                "AND COALESCE(winning_scenario_id, '') != 'MARKET_CLOSED' "
+                "AND tick_epoch >= ? "
                 "ORDER BY tick_epoch DESC",
                 (window_start,),
             ).fetchall()
@@ -647,12 +652,18 @@ class ScenarioLedgerStore:
             "WHERE matured_at_utc IS NULL AND target_epoch <= ?",
             (now,),
         ).fetchone()
+        closed_row = self._conn.execute(
+            "SELECT COUNT(*) AS n FROM scenario_forecasts "
+            "WHERE winning_scenario_id = 'MARKET_CLOSED' AND tick_epoch >= ?",
+            (window_start,),
+        ).fetchone()
         board: dict[str, Any] = {
             "lookback_hours": lookback,
             "generated_at_utc": utc_now_iso(),
             "window_start_epoch": window_start,
             "settled": len(rows),
             "pending_matured": int(pending_row["n"] or 0),
+            "closed_market_skipped": int(closed_row["n"] or 0),
             "overall": _aggregate_scoreboard(rows),
             "by_horizon": {
                 horizon: _aggregate_scoreboard(
@@ -876,6 +887,30 @@ def _settle_pending_row(
         absh_ep, target, latest_close_epoch, now_epoch=int(now_epoch)
     )
     if index is None:
+        # Overnight gap: the market was closed across the whole horizon, so the
+        # next session open would be a fake "move". Mark it as closed instead of
+        # settling on a gap bar — but only once BOTH bar time and wall-clock time
+        # passed the tolerance window, so a delayed feed can never settle early.
+        if (
+            int(latest_close_epoch) > target + SETTLE_MATCH_TOLERANCE_SECONDS
+            and int(now_epoch) > target + SETTLE_MATCH_TOLERANCE_SECONDS
+            and not is_tehran_abshodeh_open(target)
+        ):
+            return (
+                epoch_to_utc_iso(now_epoch) or utc_now_iso(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                CLOSED_MARKET_WINNING_ID,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
         return None
     matched_epoch = int(absh_ep[index])
     actual_absh = _safe_float(absh_px[index])

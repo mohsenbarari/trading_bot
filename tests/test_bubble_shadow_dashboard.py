@@ -1739,6 +1739,53 @@ class PodScenariosDashboardTests(_ChartsDashboardCase):
         )
         self.assertEqual(sneaky.count("</script>"), 1)
         self.assertIn("<\\/script>", sneaky)
+    def test_pod_scenarios_market_closed_badge_and_script(self) -> None:
+        from core.market_intelligence.pod_dashboard_reader import STATUS_LABELS_FA
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not installed")
+        self.assertEqual(STATUS_LABELS_FA["MARKET_CLOSED"], "بازار بسته")
+
+        root = Path(tempfile.mkdtemp(prefix="pod-closed-js-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        payload = {
+            "available": True,
+            "schema_version": "pod_bus_v2",
+            "tick_epoch": 1_796_000_100,
+            "generated_at_utc": "2026-12-07T20:00:00Z",
+            "headline_fa": "بازار بسته است",
+            "pods": [
+                {
+                    "pod_name": "bubble_pod",
+                    "label_fa": "پاد حباب و پاریتی",
+                    "status": "MARKET_CLOSED",
+                    "status_fa": STATUS_LABELS_FA["MARKET_CLOSED"],
+                }
+            ],
+            "horizons": {"60m": {"horizon": "60m", "scenarios": []}},
+        }
+        page = render_pod_scenarios_page(
+            "/estimate/pod-scenarios/data.json",
+            payload,
+            home_url="/estimate/bubble-shadow",
+        )
+        self.assertIn("pod-status-closed", page)
+        self.assertIn(".pod-status-closed", page)
+        self.assertIn("MARKET_CLOSED: \"pod-status-closed\"", page)
+        self.assertIn("بازار بسته", page)
+
+        script = page.split("<script>", 1)[1].split("</script>", 1)[0]
+        script_path = root / "pod-scenarios-closed.js"
+        script_path.write_text(script, encoding="utf-8")
+        result = subprocess.run(
+            [node, "--check", str(script_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_pod_scenarios_supports_v2_9pods_and_replay_blocks(self) -> None:
         repo_root = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as tmp:

@@ -15,37 +15,95 @@ Public surface:
   + purged block CV) of the whole V2 bus
 """
 
-from core.market_intelligence.pod_orchestrator.bus import (
-    ScenarioLedgerStore,
-    SignalBusStore,
-    open_readonly_sqlite,
-    write_json_atomic,
-)
-from core.market_intelligence.pod_orchestrator.central_layer1 import (
-    build_ai_prompt_payload,
-    build_no_news_baseline_signals,
-    detect_conflict,
-    result_to_json,
-    synthesize_central_layer1,
-)
-from core.market_intelligence.pod_orchestrator.central_layer2 import (
-    AI_MODES,
-    apply_layer2_to_scenarios,
-    build_cpu_narrative_fields,
-    build_disabled_layer2_result,
-    extract_allowed_reference_numbers,
-    normalize_digits,
-    request_gpu_ai_analysis,
-    run_central_layer2,
-    verify_ai_scenario_narrative,
-)
-from core.market_intelligence.pod_orchestrator.central_meta_v2 import (
-    META_POD_ORDER,
-    apply_central_meta_v2,
-    load_central_meta_bundle,
-    train_central_meta_v2_bundle,
-)
-from core.market_intelligence.pod_orchestrator.contracts import (
+from __future__ import annotations
+
+import importlib
+from typing import Any
+
+# Submodule re-exports are resolved lazily so that pure-stdlib consumers
+# (e.g. ``pod_orchestrator.contracts``) stay importable without numpy/lightgbm.
+_LAZY_MODULES: dict[str, tuple[str, ...]] = {
+    "bus": (
+        "ScenarioLedgerStore",
+        "SignalBusStore",
+        "open_readonly_sqlite",
+        "write_json_atomic",
+    ),
+    "central_layer1": (
+        "build_ai_prompt_payload",
+        "build_no_news_baseline_signals",
+        "detect_conflict",
+        "result_to_json",
+        "synthesize_central_layer1",
+    ),
+    "central_layer2": (
+        "AI_MODES",
+        "apply_layer2_to_scenarios",
+        "build_cpu_narrative_fields",
+        "build_disabled_layer2_result",
+        "extract_allowed_reference_numbers",
+        "normalize_digits",
+        "request_gpu_ai_analysis",
+        "run_central_layer2",
+        "verify_ai_scenario_narrative",
+    ),
+    "central_meta_v2": (
+        "META_POD_ORDER",
+        "apply_central_meta_v2",
+        "load_central_meta_bundle",
+        "train_central_meta_v2_bundle",
+    ),
+    "pods": (
+        "VALIDATED_BUBBLE_WEIGHTS",
+        "build_reserved_xau_cloud_news_pod",
+        "run_all_pods",
+        "run_bubble_pod",
+        "run_global_macro_news_pod",
+        "run_herat_pod",
+        "run_iran_news_pod",
+        "run_orderflow_rent_pod",
+        "run_price_anchor_pod",
+        "run_structure_global_pod",
+        "run_xau_cloud_news_pod",
+        "train_all_v2_live_bundles",
+        "train_herat_v2_live_bundle",
+    ),
+    "replay_10d": (
+        "REPLAY_CUTOFF_EPOCH",
+        "run_pod_replay_10d",
+    ),
+    "replay_multifold": (
+        "run_pod_replay_multifold",
+    ),
+    "specialists_v2": (
+        "CROSS_ASSET_FEATURE_NAMES",
+        "OFFER_RELATIONAL_FEATURE_NAMES",
+        "PURE_OFFER_BASE_COLUMNS",
+        "build_live_offer_stream_for_tick",
+        "build_pod_dataset_from_snapshot",
+        "classify_regime_series",
+        "compute_leadlag_features",
+        "compute_regime_features",
+        "extract_offer_relational_features_from_tensor",
+        "fit_regime_thresholds",
+        "run_cross_asset_leadlag_pod",
+        "run_market_regime_pod",
+        "run_offer_microstructure_pod",
+        "run_regime_time_pod",
+        "train_cross_asset_leadlag_bundle",
+        "train_market_regime_bundle",
+        "train_offer_microstructure_bundle",
+        "train_regime_time_bundle",
+    ),
+}
+
+_LAZY_EXPORTS: dict[str, str] = {
+    name: module
+    for module, export_names in _LAZY_MODULES.items()
+    for name in export_names
+}
+
+from core.market_intelligence.pod_orchestrator.contracts import (  # noqa: E402
     CONFLICT_STATES,
     CORE_POD_NAMES,
     DEFAULT_BUBBLE_OFFERS_PARQUET,
@@ -82,48 +140,23 @@ from core.market_intelligence.pod_orchestrator.contracts import (
     direction_from_bps,
     normalize_probabilities,
 )
-from core.market_intelligence.pod_orchestrator.pods import (
-    VALIDATED_BUBBLE_WEIGHTS,
-    build_reserved_xau_cloud_news_pod,
-    run_all_pods,
-    run_bubble_pod,
-    run_global_macro_news_pod,
-    run_herat_pod,
-    run_iran_news_pod,
-    run_orderflow_rent_pod,
-    run_price_anchor_pod,
-    run_structure_global_pod,
-    run_xau_cloud_news_pod,
-    train_all_v2_live_bundles,
-    train_herat_v2_live_bundle,
-)
-from core.market_intelligence.pod_orchestrator.replay_10d import (
-    REPLAY_CUTOFF_EPOCH,
-    run_pod_replay_10d,
-)
-from core.market_intelligence.pod_orchestrator.replay_multifold import (
-    run_pod_replay_multifold,
-)
-from core.market_intelligence.pod_orchestrator.specialists_v2 import (
-    CROSS_ASSET_FEATURE_NAMES,
-    OFFER_RELATIONAL_FEATURE_NAMES,
-    PURE_OFFER_BASE_COLUMNS,
-    build_live_offer_stream_for_tick,
-    build_pod_dataset_from_snapshot,
-    classify_regime_series,
-    compute_leadlag_features,
-    compute_regime_features,
-    extract_offer_relational_features_from_tensor,
-    fit_regime_thresholds,
-    run_cross_asset_leadlag_pod,
-    run_market_regime_pod,
-    run_offer_microstructure_pod,
-    run_regime_time_pod,
-    train_cross_asset_leadlag_bundle,
-    train_market_regime_bundle,
-    train_offer_microstructure_bundle,
-    train_regime_time_bundle,
-)
+
+
+def __getattr__(name: str) -> Any:
+    """Resolve a lazily re-exported submodule attribute on first access."""
+
+    module_name = _LAZY_EXPORTS.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module = importlib.import_module(f"{__name__}.{module_name}")
+    value = getattr(module, name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(__all__)
+
 
 __all__ = [
     "AI_MODES",

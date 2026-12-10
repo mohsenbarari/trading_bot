@@ -133,11 +133,13 @@ GEMINI_MODEL_ID = "models/gemini-4-hydrogen"
 GEMINI_ENDPOINT = (
     f"https://generativelanguage.googleapis.com/v1beta/{GEMINI_MODEL_ID}:generateContent"
 )
-DEFAULT_DAILY_CALL_CAP = 45
+DEFAULT_DAILY_CALL_CAP = 70
 DEFAULT_HOURLY_CALL_CAP = 32
 DEFAULT_BATCH_SIZE = 10
 DEFAULT_BATCH_MIN_NONURGENT = 5
 DEFAULT_BATCH_MAX_WAIT_SEC = 18 * 60
+DEFAULT_PENDING_MAX_AGE_SEC = 6 * 3600
+BAZAAR_POLICY_PENDING_MAX_AGE_SEC = 12 * 3600
 DEFAULT_MAX_CALLS_PER_CYCLE = 2
 DEFAULT_HTTP_TIMEOUT_SEC = 14
 DEFAULT_GEMINI_TIMEOUT_SEC = 40
@@ -2125,15 +2127,61 @@ class NewsIntelStore:
             "thoughts_tokens_today": int(tokens_today[2] or 0),
         }
 
+    def expire_stale_pending_clusters(
+        self,
+        *,
+        now_epoch: int,
+        max_age_sec: int = DEFAULT_PENDING_MAX_AGE_SEC,
+        bazaar_max_age_sec: int = BAZAAR_POLICY_PENDING_MAX_AGE_SEC,
+    ) -> int:
+        """Atomically drop un-analyzable stale backlog from the pending queue.
+
+        A cluster is expired only when it has NO analysis row yet and its reference
+        epoch (``published_epoch`` or ``first_seen_epoch``) is older than the normal
+        (6h) window, or older than the wider bazaar-policy (12h) window.
+        """
+
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE news_clusters
+                SET needs_analysis = 0
+                WHERE needs_analysis = 1
+                  AND NOT EXISTS (
+                      SELECT 1 FROM news_analyses a
+                      WHERE a.cluster_id = news_clusters.cluster_id
+                  )
+                  AND (
+                      (
+                          COALESCE(is_bazaar_policy, 0) = 0
+                          AND COALESCE(NULLIF(published_epoch, 0), first_seen_epoch) < ?
+                      )
+                      OR (
+                          COALESCE(is_bazaar_policy, 0) = 1
+                          AND COALESCE(NULLIF(published_epoch, 0), first_seen_epoch) < ?
+                      )
+                  )
+                """,
+                (
+                    int(now_epoch) - int(max_age_sec),
+                    int(now_epoch) - int(bazaar_max_age_sec),
+                ),
+            )
+        return int(cur.rowcount or 0)
+
     def fetch_pending_clusters(
         self,
         *,
         limit: int = DEFAULT_BATCH_SIZE,
         now_epoch: int,
-        max_age_sec: int = 24 * 3600,
+        max_age_sec: int = DEFAULT_PENDING_MAX_AGE_SEC,
     ) -> list[dict[str, Any]]:
-        """Fetch top priority un-analyzed primary news clusters."""
+        """Fetch top priority un-analyzed primary news clusters (6h freshness first)."""
 
+        normal_cutoff = int(now_epoch) - int(max_age_sec)
+        bazaar_cutoff = int(now_epoch) - max(
+            int(max_age_sec), BAZAAR_POLICY_PENDING_MAX_AGE_SEC
+        )
         with self._connect() as conn:
             rows = conn.execute(
                 """
@@ -2143,12 +2191,15 @@ class NewsIntelStore:
                 FROM news_clusters
                 WHERE needs_analysis = 1
                   AND canonical_cluster_id IS NULL
-                  AND published_epoch >= ?
+                  AND (
+                      published_epoch >= ?
+                      OR (COALESCE(is_bazaar_policy, 0) = 1 AND published_epoch >= ?)
+                  )
                 ORDER BY is_bazaar_policy DESC, max_relevance DESC,
-                         mention_count DESC, published_epoch DESC
+                         published_epoch DESC, mention_count DESC
                 LIMIT ?
                 """,
-                (now_epoch - max_age_sec, int(limit)),
+                (normal_cutoff, bazaar_cutoff, int(limit)),
             ).fetchall()
         return [dict(r) for r in rows]
 
@@ -2157,7 +2208,7 @@ class NewsIntelStore:
         *,
         now_epoch: int,
         window_sec: int = 24 * 3600,
-        limit: int = 35,
+        limit: int = 24,
     ) -> list[dict[str, Any]]:
         """Return recent unique non-noise analyzed stories for Gemini dedup memory."""
 
@@ -2183,17 +2234,21 @@ class NewsIntelStore:
             ).fetchall()
         out: list[dict[str, Any]] = []
         for r in rows:
-            out.append(
-                {
-                    "cluster_id": int(r["cluster_id"]),
-                    "story_key": str(r["story_key"] or ""),
-                    "domain": str(r["domain"]),
-                    "relevance": str(r["relevance"]),
-                    "published_utc": _utc_iso(int(r["published_epoch"])),
-                    "title": str(r["canonical_title"] or "")[:140],
-                    "summary_fa": str(r["summary_fa"] or "")[:160],
-                }
-            )
+            story_key = str(r["story_key"] or "")
+            title_s = str(r["canonical_title"] or "")
+            item: dict[str, Any] = {
+                "cluster_id": int(r["cluster_id"]),
+                "story_key": story_key,
+                "domain": str(r["domain"]),
+                "relevance": str(r["relevance"]),
+                "published_utc": _utc_iso(int(r["published_epoch"])),
+                "title": title_s[:115],
+            }
+            # Keep `summary_fa` only when it adds dedup value: no story_key or a
+            # very short title cannot describe the event on its own.
+            if not story_key or len(title_s) < 25:
+                item["summary_fa"] = str(r["summary_fa"] or "")[:100]
+            out.append(item)
         return out
 
     def record_api_usage(
@@ -2689,18 +2744,27 @@ def _call_gemini_batch(
             srcs = json.loads(str(cl.get("source_ids_json") or "[]"))
         except json.JSONDecodeError:
             srcs = []
-        compact_items.append(
-            {
-                "cluster_id": int(cl["cluster_id"]),
-                "domain": str(cl["domain"]),
-                "published_utc": _utc_iso(int(cl["published_epoch"])),
-                "mentions": int(cl["mention_count"]),
-                "sources": srcs[:4],
-                "is_bazaar_policy": bool(cl.get("is_bazaar_policy")),
-                "title": str(cl["canonical_title"])[:220],
-                "text": str(cl["canonical_body"])[:1100],
-            }
+        mentions = int(cl.get("mention_count") or 1)
+        is_bazaar = bool(cl.get("is_bazaar_policy"))
+        # Give high-signal items more context, keep low-signal items lean.
+        body_limit = (
+            900
+            if (is_bazaar or mentions >= 2 or float(cl.get("max_relevance") or 0.0) >= 0.72)
+            else 550
         )
+        item_dict: dict[str, Any] = {
+            "cluster_id": int(cl["cluster_id"]),
+            "domain": str(cl["domain"]),
+            "published_utc": _utc_iso(int(cl["published_epoch"])),
+            "sources": srcs[:3],
+            "title": str(cl["canonical_title"])[:220],
+            "text": str(cl["canonical_body"])[:body_limit],
+        }
+        if mentions >= 2:
+            item_dict["mentions"] = mentions
+        if is_bazaar:
+            item_dict["is_bazaar_policy"] = True
+        compact_items.append(item_dict)
 
     system_prompt = (
         "You are a quantitative financial & geopolitical risk analyst covering "
@@ -2839,14 +2903,29 @@ def analyze_pending_clusters_with_gemini(
     coalesce: bool = True,
     min_batch_nonurgent: int = DEFAULT_BATCH_MIN_NONURGENT,
     min_batch_wait_sec: int = DEFAULT_BATCH_MAX_WAIT_SEC,
+    expire_stale: bool = True,
+    pending_max_age_sec: int = DEFAULT_PENDING_MAX_AGE_SEC,
     call_fn=_call_gemini_batch,
 ) -> dict[str, Any]:
     """Analyze pending clusters with Gemini 4 Hydrogen within strict budget & batching."""
 
-    summary: dict[str, Any] = {"calls": 0, "analyzed": 0, "status": "SKIPPED_NO_PENDING"}
+    summary: dict[str, Any] = {
+        "calls": 0,
+        "analyzed": 0,
+        "expired_stale": 0,
+        "status": "SKIPPED_NO_PENDING",
+    }
     if not api_key:
         summary["status"] = "NO_API_KEY"
         return summary
+
+    if expire_stale:
+        expired_stale = store.expire_stale_pending_clusters(
+            now_epoch=now_epoch, max_age_sec=pending_max_age_sec
+        )
+        summary["expired_stale"] = int(expired_stale)
+    else:
+        summary["expired_stale"] = 0
 
     accepts_recent = False
     accepts_regime = False
@@ -2867,7 +2946,9 @@ def analyze_pending_clusters_with_gemini(
             summary["status"] = "HOURLY_CAP_REACHED"
             break
 
-        pending = store.fetch_pending_clusters(limit=batch_size, now_epoch=now_epoch)
+        pending = store.fetch_pending_clusters(
+            limit=batch_size, now_epoch=now_epoch, max_age_sec=pending_max_age_sec
+        )
         if not pending:
             if summary["calls"] == 0:
                 summary["status"] = "NO_PENDING"

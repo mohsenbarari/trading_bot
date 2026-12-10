@@ -191,6 +191,7 @@ a:hover { text-decoration: underline; }
 }
 .pod-status-ok { color: #a7f3d0; border-color: rgba(52, 211, 153, 0.45); background: rgba(16, 185, 129, 0.14); }
 .pod-status-stale { color: #fde68a; border-color: rgba(251, 191, 36, 0.4); background: rgba(251, 191, 36, 0.12); }
+.pod-status-closed { color: #cbd5e1; border-color: rgba(148, 163, 184, 0.35); background: rgba(148, 163, 184, 0.16); }
 .pod-status-reserved { color: #cbd5f5; border-color: rgba(148, 163, 184, 0.4); background: rgba(148, 163, 184, 0.12); }
 .pod-status-error { color: #fecdd3; border-color: rgba(251, 113, 133, 0.5); background: rgba(251, 113, 133, 0.16); }
 .pod-reserved-badge {
@@ -446,6 +447,7 @@ POD_SCENARIOS_JS = r"""
   var ROLE_LABELS = { main: "اصلی", alt: "جایگزین", risk: "ریسک/ابطال" };
   var STATUS_CLASS = {
     OK: "pod-status-ok",
+    MARKET_CLOSED: "pod-status-closed",
     STALE: "pod-status-stale",
     RESERVED: "pod-status-reserved",
     ERROR: "pod-status-error",

@@ -769,5 +769,80 @@ class SettlementTests(unittest.TestCase):
                 ledger.close()
 
 
+    def test_overnight_closed_market_target_settles_as_market_closed(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        # Monday 20:00 UTC == Monday 23:30 Tehran -> Abshodeh bazaar is closed.
+        target = int(
+            datetime(2026, 12, 7, 20, 0, tzinfo=timezone.utc).timestamp()
+        )
+        self.assertEqual(
+            datetime.fromtimestamp(target, tz=timezone.utc).weekday(), 0
+        )
+        teheran_target = datetime.fromtimestamp(
+            target, tz=timezone(timedelta(hours=3, minutes=30))
+        )
+        self.assertGreaterEqual(teheran_target.hour, 22)
+
+        tick = target - 3600
+        pre_close = [(e - 300, 100.0) for e in range(target - 7200, target - 1200, 300)]
+        next_session = [(e - 300, 108.0) for e in range(target + 3600, target + 5100, 300)]
+
+        def bars(absh: list[tuple[int, float]]) -> dict[str, list[tuple[int, float]]]:
+            epochs = [close + 300 for close, _ in absh]
+            return {
+                "ABSHODEH_PAPER_TOMORROW": absh,
+                "HERAT_PAPER_TOMORROW": [(e - 300, 300_000.0) for e in epochs],
+                "XAUUSD": [(e - 300, 3_700.0) for e in epochs],
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ledger = ScenarioLedgerStore(tmp_path / "scenario_ledger.sqlite3")
+            try:
+                self.assertEqual(ledger.record_tick(tick, [self._pack(tick, target)]), 1)
+
+                # 1) Before the next session opens (bar feed stops before target):
+                #    the row must stay unsettled even though wall-clock time passed.
+                early_db = tmp_path / "ohlcv_early.sqlite3"
+                _write_ohlcv_db(early_db, bars(pre_close))
+                self.assertEqual(
+                    ledger.settle_matured_scenarios(early_db, now_epoch=target + 1200), 0
+                )
+                row = ledger.read_forecast(tick, "60m")
+                self.assertIsNotNone(row)
+                self.assertIsNone(row["matured_at_utc"])
+                self.assertIsNone(row["actual_abshodeh_toman"])
+                board_pending = ledger.compute_scoreboard()
+                self.assertEqual(board_pending["pending_matured"], 1)
+
+                # 2) Next session is trading past target + tolerance: the gap must be
+                #    booked as MARKET_CLOSED instead of a fake realised move.
+                late_db = tmp_path / "ohlcv_late.sqlite3"
+                _write_ohlcv_db(late_db, bars(pre_close + next_session))
+                self.assertEqual(
+                    ledger.settle_matured_scenarios(late_db, now_epoch=target + 6000), 1
+                )
+                settled = ledger.read_forecast(tick, "60m")
+                self.assertIsNotNone(settled)
+                self.assertIsNotNone(settled["matured_at_utc"])
+                self.assertEqual(settled["winning_scenario_id"], "MARKET_CLOSED")
+                self.assertIsNone(settled["matched_bar_epoch"])
+                self.assertIsNone(settled["actual_abshodeh_toman"])
+                self.assertIsNone(settled["main_hit"])
+                self.assertIsNone(settled["scenario_brier"])
+
+                # 3) Scoreboard: dropped from pending, counted as closed, never scored.
+                board = ledger.compute_scoreboard()
+                self.assertEqual(board["pending_matured"], 0)
+                self.assertEqual(board["closed_market_skipped"], 1)
+                self.assertEqual(board["settled"], 0)
+                self.assertEqual(board["overall"]["n"], 0)
+                self.assertIsNone(board["overall"]["main_hit_rate"])
+                self.assertEqual(board["by_horizon"]["60m"]["n"], 0)
+            finally:
+                ledger.close()
+
+
 if __name__ == "__main__":
     unittest.main()

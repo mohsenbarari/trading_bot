@@ -1516,7 +1516,7 @@ def load_pod_timeline_block(
                     WHERE tick_epoch >= ?
                       AND horizon IN ('30m', '60m', '240m')
                       AND pod_name IN ({placeholders})
-                      AND status IN ('OK', 'STALE', 'DEGRADED')
+                      AND status IN ('OK', 'MARKET_CLOSED', 'STALE', 'DEGRADED')
                     """,
                     (min_tick, *POD_PREDICTIVE_NAMES),
                 ).fetchall()

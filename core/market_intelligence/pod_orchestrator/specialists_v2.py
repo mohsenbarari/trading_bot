@@ -72,6 +72,7 @@ from core.market_intelligence.pod_orchestrator.contracts import (
     POD_HORIZONS,
     PodHealth,
     PodSignal,
+    classify_freshness_status,
     direction_from_bps,
     pod_label_fa,
     pod_role_fa,
@@ -788,7 +789,12 @@ def run_market_regime_pod(
         )
 
     freshness = int(state["freshness_sec"])
-    status = "STALE" if freshness > STALE_AFTER_SECONDS else "OK"
+    status = classify_freshness_status(
+        freshness,
+        tick_epoch=tick,
+        market="TEHRAN",
+        stale_after_sec=STALE_AFTER_SECONDS,
+    )
     if state["bundle_degraded"]:
         status = "DEGRADED"
     latency = _elapsed_ms(started)
@@ -1626,7 +1632,12 @@ def run_offer_microstructure_pod(
                 tick_epoch=tick,
                 pod_name="offer_microstructure_pod",
                 horizon=horizon,
-                status="STALE" if freshness > STALE_AFTER_SECONDS else "OK",
+                status=classify_freshness_status(
+                    freshness,
+                    tick_epoch=tick,
+                    market="TEHRAN",
+                    stale_after_sec=STALE_AFTER_SECONDS,
+                ),
                 direction=direction_from_bps(pred_bps),
                 strength=_clip(abs(pred_bps) / 25.0, 0.0, 1.0),
                 confidence=_clip(
@@ -1669,7 +1680,12 @@ def run_offer_microstructure_pod(
     if missing:
         status = "DEGRADED"
     elif freshness > STALE_AFTER_SECONDS:
-        status = "STALE"
+        status = classify_freshness_status(
+            freshness,
+            tick_epoch=tick,
+            market="TEHRAN",
+            stale_after_sec=STALE_AFTER_SECONDS,
+        )
     return signals, PodHealth(
         pod_name="offer_microstructure_pod",
         label_fa=pod_label_fa("offer_microstructure_pod"),
@@ -3011,7 +3027,12 @@ def run_cross_asset_leadlag_pod(
                 tick_epoch=tick,
                 pod_name="cross_asset_leadlag_pod",
                 horizon=horizon,
-                status="STALE" if freshness > STALE_AFTER_SECONDS else "OK",
+                status=classify_freshness_status(
+                    freshness,
+                    tick_epoch=tick,
+                    market="TEHRAN",
+                    stale_after_sec=STALE_AFTER_SECONDS,
+                ),
                 direction=direction_from_bps(pred_bps),
                 strength=_clip(abs(pred_bps) / 25.0, 0.0, 1.0),
                 confidence=_clip(0.30 + abs(pred_bps) / 80.0, 0.0, 1.0),
@@ -3054,7 +3075,12 @@ def run_cross_asset_leadlag_pod(
     if missing:
         status = "DEGRADED"
     elif freshness > STALE_AFTER_SECONDS:
-        status = "STALE"
+        status = classify_freshness_status(
+            freshness,
+            tick_epoch=tick,
+            market="TEHRAN",
+            stale_after_sec=STALE_AFTER_SECONDS,
+        )
     return signals, PodHealth(
         pod_name="cross_asset_leadlag_pod",
         label_fa=pod_label_fa("cross_asset_leadlag_pod"),

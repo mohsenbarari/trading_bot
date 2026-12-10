@@ -1072,12 +1072,14 @@ def apply_central_meta_v2(
         horizon_floor = max(
             META_HORIZON_WIDTH_FLOORS_BPS.get(horizon, 32.0), META_CONFORMAL_MIN_BPS
         )
+        news_shock = _clip(_safe_float(ctx.get("news_shock_multiplier"), 1.0), 1.0, 1.22)
+        horizon_shock = 1.0 + (news_shock - 1.0) * (0.55 if horizon == "240m" else 1.0)
         width = _clip(
             _safe_float(
                 (band.get("by_regime") or {}).get(regime_code) or band.get("global_q80"),
                 horizon_floor,
             )
-            * _clip(_safe_float(ctx.get("news_shock_multiplier"), 1.0), 1.0, 1.35),
+            * horizon_shock,
             horizon_floor,
             META_CONFORMAL_MAX_BPS,
         )

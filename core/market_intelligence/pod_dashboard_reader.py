@@ -115,6 +115,7 @@ DIRECTION_LABELS_FA: dict[str, str] = {
 }
 STATUS_LABELS_FA: dict[str, str] = {
     "OK": "فعال",
+    "MARKET_CLOSED": "بازار بسته",
     "STALE": "تاخیر",
     "RESERVED": "رزرو",
     "ERROR": "خطا",
@@ -1191,7 +1192,10 @@ def _load_ledger(ledger_path: Path, *, lookback_hours: int) -> dict[str, Any]:
             dict(row)
             for row in conn.execute(
                 "SELECT * FROM scenario_forecasts "
-                "WHERE matured_at_utc IS NOT NULL AND tick_epoch >= ? "
+                "WHERE matured_at_utc IS NOT NULL "
+                "AND actual_abshodeh_toman IS NOT NULL "
+                "AND COALESCE(winning_scenario_id, '') != 'MARKET_CLOSED' "
+                "AND tick_epoch >= ? "
                 "ORDER BY tick_epoch DESC",
                 (window_start,),
             ).fetchall()

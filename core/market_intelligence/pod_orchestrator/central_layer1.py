@@ -73,7 +73,7 @@ V1_EXTERNAL_WEIGHTS: dict[str, float] = {
     "herat_pod": 0.65,
     "structure_global_pod": 0.35,
 }
-USABLE_STATUSES: tuple[str, ...] = ("OK", "STALE", "DEGRADED")
+USABLE_STATUSES: tuple[str, ...] = ("OK", "MARKET_CLOSED", "STALE", "DEGRADED")
 #: Retired V1 pods still accepted by the synthesizer (V1 baseline replay only).
 LEGACY_POD_NAMES: tuple[str, ...] = ("orderflow_rent_pod",)
 
@@ -715,7 +715,7 @@ def synthesize_central_layer1(
                         ),
                         3,
                     )
-    shock_mult = _clip(shock_mult, 1.0, 1.35)
+    shock_mult = _clip(shock_mult, 1.0, 1.22)
     ctx["news_shock_multiplier"] = round(shock_mult, 4)
     if xau_cloud_overlay_bps:
         ctx["xau_cloud_overlay_bps"] = xau_cloud_overlay_bps

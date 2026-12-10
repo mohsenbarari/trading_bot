@@ -8,7 +8,7 @@ to JSON atomically and replayable later.
 from __future__ import annotations
 
 from dataclasses import MISSING, dataclass, field, fields
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import math
 from pathlib import Path
@@ -80,7 +80,23 @@ MARKET_REGIME_LABELS_FA: dict[str, str] = {
 }
 DEFAULT_MARKET_REGIME = "CALM_RANGE"
 
-SIGNAL_STATUSES: tuple[str, ...] = ("OK", "STALE", "DEGRADED", "OFFLINE", "RESERVED")
+SIGNAL_STATUSES: tuple[str, ...] = (
+    "OK",
+    "MARKET_CLOSED",
+    "STALE",
+    "DEGRADED",
+    "OFFLINE",
+    "RESERVED",
+)
+
+# Tehran has had no DST since 2022, so a fixed +03:30 offset is exact and keeps
+# this module pure stdlib (no zoneinfo database dependency).
+TEHRAN_TZ = timezone(timedelta(hours=3, minutes=30))
+
+# Tehran Abshodeh bazaar session hours (matches bubble_lab_calendar constants).
+SESSION_OPEN_HOUR = 9
+SESSION_CLOSE_HOUR = 22
+
 SCENARIO_IDS: tuple[str, ...] = (
     "SCENARIO_A_MAIN",
     "SCENARIO_B_ALTERNATIVE",
@@ -191,6 +207,92 @@ def utc_now_iso() -> str:
     """UTC timestamp in the project's ISO-8601 style."""
 
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def _tehran_datetime(epoch: int | float) -> datetime:
+    """Epoch -> Tehran local ``datetime`` (fixed +03:30 offset)."""
+
+    return datetime.fromtimestamp(float(epoch), tz=TEHRAN_TZ)
+
+
+def is_tehran_abshodeh_open(epoch: int | float) -> bool:
+    """True when the Tehran Abshodeh bazaar session is open (``[09:00, 22:00)``).
+
+    The physical bazaar trades on all seven days inside that window; only the
+    hour band matters here.
+    """
+
+    try:
+        dt = _tehran_datetime(epoch)
+    except (TypeError, ValueError, OSError, OverflowError):
+        return False
+    return SESSION_OPEN_HOUR <= dt.hour < SESSION_CLOSE_HOUR
+
+
+def is_herat_market_open(epoch: int | float) -> bool:
+    """True when the Herat (Afghan) gold/FX market is open, in Tehran time.
+
+    Closed before 08:30 and from 21:00; closed Thursday from 17:30 and Friday
+    from 13:00 onward.
+    """
+
+    try:
+        dt = _tehran_datetime(epoch)
+    except (TypeError, ValueError, OSError, OverflowError):
+        return False
+    if dt.hour < 8 or (dt.hour == 8 and dt.minute < 30) or dt.hour >= 21:
+        return False
+    if dt.weekday() == 3 and (dt.hour > 17 or (dt.hour == 17 and dt.minute >= 30)):
+        return False
+    if dt.weekday() == 4 and dt.hour >= 13:
+        return False
+    return True
+
+
+def is_global_xau_market_open(epoch: int | float) -> bool:
+    """False while global OTC/COMEX spot gold is closed (Fri 22:00 -> Sun 22:00 UTC)."""
+
+    dt = datetime.fromtimestamp(float(epoch), tz=timezone.utc)
+    weekday = dt.weekday()  # Mon=0 .. Sun=6
+    if weekday == 4 and dt.hour >= 22:
+        return False
+    if weekday == 5:
+        return False
+    if weekday == 6 and dt.hour < 22:
+        return False
+    return True
+
+
+def classify_freshness_status(
+    freshness_sec: int | float,
+    *,
+    tick_epoch: int,
+    market: str,
+    stale_after_sec: int = 1_800,
+) -> str:
+    """Classify a stale signal as ``MARKET_CLOSED`` when its venue is shut.
+
+    ``MARKET_CLOSED`` means the feed is quiet because the market itself is
+    closed, not because the upstream poller broke — the UI must not alarm on it.
+    """
+
+    try:
+        fresh = float(freshness_sec)
+        stale_after = float(stale_after_sec)
+    except (TypeError, ValueError):
+        return "STALE"
+    if not math.isfinite(fresh):
+        return "STALE"
+    if int(fresh) <= int(stale_after):
+        return "OK"
+    code = str(market or "").upper()
+    if code == "TEHRAN" and not is_tehran_abshodeh_open(tick_epoch):
+        return "MARKET_CLOSED"
+    if code == "HERAT" and not is_herat_market_open(tick_epoch):
+        return "MARKET_CLOSED"
+    if code == "GLOBAL_XAU" and not is_global_xau_market_open(tick_epoch):
+        return "MARKET_CLOSED"
+    return "STALE"
 
 
 def epoch_to_utc_iso(epoch: int | float | None) -> str:

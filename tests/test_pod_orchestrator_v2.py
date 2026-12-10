@@ -312,6 +312,98 @@ class V2ContractsTests(unittest.TestCase):
     def test_schema_is_v2(self) -> None:
         self.assertEqual(pc.SCHEMA_VERSION, "pod_bus_v2")
 
+    def test_market_closed_status_and_session_helpers(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        self.assertIn("MARKET_CLOSED", pc.SIGNAL_STATUSES)
+        self.assertEqual(
+            pc.SIGNAL_STATUSES,
+            ("OK", "MARKET_CLOSED", "STALE", "DEGRADED", "OFFLINE", "RESERVED"),
+        )
+        # Fixed +03:30 Tehran offset keeps contracts.py pure stdlib.
+        self.assertEqual(pc.TEHRAN_TZ.utcoffset(None), timedelta(hours=3, minutes=30))
+
+        def tehran_epoch(day: int, hour: int, minute: int = 0) -> int:
+            return int(
+                datetime(
+                    2026, 12, day, hour, minute, tzinfo=pc.TEHRAN_TZ
+                ).timestamp()
+            )
+
+        # 2026-12-09 is a Wednesday, 12-10 Thursday, 12-11 Friday, 12-13 Sunday.
+        self.assertEqual(datetime(2026, 12, 9).weekday(), 2)
+
+        # Tehran Abshodeh: [09:00, 22:00) and open all seven days.
+        self.assertFalse(pc.is_tehran_abshodeh_open(tehran_epoch(9, 8, 59)))
+        self.assertTrue(pc.is_tehran_abshodeh_open(tehran_epoch(9, 9, 0)))
+        self.assertTrue(pc.is_tehran_abshodeh_open(tehran_epoch(9, 21, 59)))
+        self.assertFalse(pc.is_tehran_abshodeh_open(tehran_epoch(9, 22, 0)))
+        self.assertFalse(pc.is_tehran_abshodeh_open(tehran_epoch(12, 3, 0)))
+        self.assertTrue(pc.is_tehran_abshodeh_open(tehran_epoch(12, 12, 0)))
+
+        # Herat: 08:30-21:00, Thursday from 17:30, Friday from 13:00.
+        self.assertFalse(pc.is_herat_market_open(tehran_epoch(9, 8, 29)))
+        self.assertTrue(pc.is_herat_market_open(tehran_epoch(9, 8, 30)))
+        self.assertTrue(pc.is_herat_market_open(tehran_epoch(9, 20, 59)))
+        self.assertFalse(pc.is_herat_market_open(tehran_epoch(9, 21, 0)))
+        self.assertTrue(pc.is_herat_market_open(tehran_epoch(10, 17, 29)))
+        self.assertFalse(pc.is_herat_market_open(tehran_epoch(10, 17, 30)))
+        self.assertTrue(pc.is_herat_market_open(tehran_epoch(11, 12, 59)))
+        self.assertFalse(pc.is_herat_market_open(tehran_epoch(11, 13, 0)))
+
+        # Global XAU: closed Fri >= 22:00 UTC through Sun < 22:00 UTC.
+        def utc_epoch(day: int, hour: int, minute: int = 0) -> int:
+            return int(datetime(2026, 12, day, hour, minute, tzinfo=timezone.utc).timestamp())
+
+        self.assertTrue(pc.is_global_xau_market_open(utc_epoch(11, 21, 59)))
+        self.assertFalse(pc.is_global_xau_market_open(utc_epoch(11, 22, 0)))
+        self.assertFalse(pc.is_global_xau_market_open(utc_epoch(12, 12, 0)))
+        self.assertFalse(pc.is_global_xau_market_open(utc_epoch(13, 21, 59)))
+        self.assertTrue(pc.is_global_xau_market_open(utc_epoch(13, 22, 0)))
+
+        # classify_freshness_status: fresh wins, closed venue masks staleness.
+        self.assertEqual(
+            pc.classify_freshness_status(60, tick_epoch=tehran_epoch(9, 23, 0), market="TEHRAN"),
+            "OK",
+        )
+        self.assertEqual(
+            pc.classify_freshness_status(3_600, tick_epoch=tehran_epoch(9, 23, 0), market="TEHRAN"),
+            "MARKET_CLOSED",
+        )
+        self.assertEqual(
+            pc.classify_freshness_status(3_600, tick_epoch=tehran_epoch(9, 12, 0), market="TEHRAN"),
+            "STALE",
+        )
+        self.assertEqual(
+            pc.classify_freshness_status(3_600, tick_epoch=tehran_epoch(9, 22, 0), market="HERAT"),
+            "MARKET_CLOSED",
+        )
+        self.assertEqual(
+            pc.classify_freshness_status(3_600, tick_epoch=tehran_epoch(9, 12, 0), market="HERAT"),
+            "STALE",
+        )
+        self.assertEqual(
+            pc.classify_freshness_status(
+                3_600, tick_epoch=utc_epoch(12, 12, 0), market="GLOBAL_XAU"
+            ),
+            "MARKET_CLOSED",
+        )
+        self.assertEqual(
+            pc.classify_freshness_status(
+                3_600, tick_epoch=utc_epoch(9, 12, 0), market="GLOBAL_XAU"
+            ),
+            "STALE",
+        )
+        self.assertEqual(
+            pc.classify_freshness_status(
+                3_600,
+                tick_epoch=tehran_epoch(9, 23, 0),
+                market="UNKNOWN_VENUE",
+                stale_after_sec=900,
+            ),
+            "STALE",
+        )
+
     def test_core_pods_are_the_eight_v2_specialists(self) -> None:
         self.assertEqual(
             pc.CORE_POD_NAMES,
