@@ -2532,8 +2532,21 @@ class ComplementaryTAServerTests(_ChartsDashboardCase):
                     """
                 )
                 origin = 100_000_000.0
+                tick_closed = now_ep - 10_800
                 tick1 = now_ep - 4200
                 tick2 = now_ep - 600
+                s_conn.execute(
+                    "INSERT INTO scenario_forecasts VALUES (" + ",".join(["?"] * 43) + ")",
+                    (
+                        tick_closed, "60m", 60, tick_closed + 3600, 1, origin, origin, origin * 0.99, 2650.0,
+                        0.0, 100_020_000.0, 100_030_000.0, 100_010_000.0, 20_000.0,
+                        "NEUTRAL_RANGE", 0.1, "RANGE", "SCENARIO_A_MAIN",
+                        100_020_000.0, 99_600_000.0, 100_400_000.0, 0.70, 0.20, 0.10,
+                        100_100_000.0, 99_900_000.0, "CPU_ONLY_OFFLINE", 0, "[]", "{}",
+                        "2026-12-09T11:00:00Z", None, None, None,
+                        None, None, "MARKET_CLOSED", None, None, None, None, None, None,
+                    ),
+                )
                 s_conn.execute(
                     "INSERT INTO scenario_forecasts VALUES (" + ",".join(["?"] * 43) + ")",
                     (
@@ -2586,7 +2599,14 @@ class ComplementaryTAServerTests(_ChartsDashboardCase):
             h60 = pm["horizons"]["60m"]
             self.assertEqual(h60["scoreboard"]["total_ticks"], 2)
             self.assertEqual(h60["scoreboard"]["matured_count"], 1)
+            self.assertEqual(h60["scoreboard"]["pending_count"], 1)
+            self.assertEqual(h60["scoreboard"]["closed_count"], 1)
             self.assertEqual(h60["scoreboard"]["meta_mae_toman"], 80_000)
+            matured_targets = [p["target_epoch"] for p in h60["series"]["pod_v2_meta"] if p["status"] == "matured"]
+            pending_targets = [p["target_epoch"] for p in h60["series"]["pod_v2_meta"] if p["status"] == "pending"]
+            self.assertEqual(len(matured_targets), 1)
+            self.assertEqual(len(pending_targets), 1)
+            self.assertGreater(min(pending_targets), max(matured_targets))
             offer_pt = h60["series"]["offer_microstructure_pod"][0]
             # +20 bps on 100M origin = ~100,200,200 T, never raw 200,000 delta Toman!
             self.assertGreater(offer_pt["pred_abshodeh_toman"], 100_190_000)

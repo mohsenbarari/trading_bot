@@ -9148,6 +9148,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
           slot.origin_bubble_toman = Number(pt.origin_bubble_toman);
         }
         if (pt.status === "matured") slot.status = "matured";
+        else if (pt.status === "closed" && slot.status !== "matured") slot.status = "closed";
         var actAbs = (ser.id === "joint_ta") ? pt.actual_abshodeh_toman : pt.target_abshodeh_toman;
         if (actAbs !== null && actAbs !== undefined && isFinite(Number(actAbs))) {
           if (slot.actual_abshodeh_toman === null || ser.id === state.model || ser.id === "joint_ta") {
@@ -9401,8 +9402,15 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
 
   function drawFutureZoneAndTag(ctx, pad, plotW, plotH, coords, yKey, tagText, tagColor) {
     if (!coords || !coords.length) return;
+    var lastMatured = -1;
+    for (var m = coords.length - 1; m >= 0; m--) {
+      if (coords[m].pt && coords[m].pt.status === "matured") {
+        lastMatured = m;
+        break;
+      }
+    }
     var firstPending = -1;
-    for (var i = 0; i < coords.length; i++) {
+    for (var i = lastMatured + 1; i < coords.length; i++) {
       if (coords[i].pt && coords[i].pt.status === "pending") {
         firstPending = i;
         break;
@@ -9898,6 +9906,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
           if (isFinite(Number(pt.pred_abshodeh_toman))) slot.meta_abshodeh_toman = Number(pt.pred_abshodeh_toman);
         }
         if (pt.status === "matured") slot.status = "matured";
+        else if (pt.status === "closed" && slot.status !== "matured") slot.status = "closed";
         if (pt.actual_abshodeh_toman !== null && pt.actual_abshodeh_toman !== undefined && isFinite(Number(pt.actual_abshodeh_toman))) {
           slot.actual_abshodeh_toman = Number(pt.actual_abshodeh_toman);
         }
@@ -10150,6 +10159,14 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     var plotW = Math.max(80, width - pad.left - pad.right);
     var plotH = Math.max(80, height - pad.top - pad.bottom);
 
+    var lastMaturedSlotIdx = -1;
+    for (var lm = slots.length - 1; lm >= 0; lm--) {
+      if (slots[lm].status === "matured") {
+        lastMaturedSlotIdx = lm;
+        break;
+      }
+    }
+
     var yVals = (mode === "price") ? [] : [0];
     for (var yi = 0; yi < slots.length; yi++) {
       var slY = slots[yi];
@@ -10161,7 +10178,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
         var vS = getPodSeriesVal(sItem.id, slY.byPod[sItem.id], mode);
         if (vS !== null) yVals.push(vS);
       }
-      if (mode === "price" && !isPodFaded("pod_v2_meta") && slY.metaPt && slY.metaPt.status === "pending" && slY.metaPt.p10_toman && slY.metaPt.p90_toman) {
+      if (mode === "price" && yi > lastMaturedSlotIdx && !isPodFaded("pod_v2_meta") && slY.metaPt && slY.metaPt.status === "pending" && slY.metaPt.p10_toman && slY.metaPt.p90_toman) {
         yVals.push(Number(slY.metaPt.p10_toman));
         yVals.push(Number(slY.metaPt.p90_toman));
       }
@@ -10229,7 +10246,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
       var grpBuf = [];
       for (var bp = 0; bp < coords.length; bp++) {
         var mPtB = coords[bp].slot.metaPt;
-        var hasBand = Boolean(mPtB && mPtB.status === "pending" && mPtB.p10_toman && mPtB.p90_toman);
+        var hasBand = Boolean(bp > lastMaturedSlotIdx && mPtB && mPtB.status === "pending" && mPtB.p10_toman && mPtB.p90_toman);
         if (!hasBand) {
           if (grpBuf.length) { bandGroups.push(grpBuf); grpBuf = []; }
           continue;

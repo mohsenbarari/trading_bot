@@ -1480,7 +1480,8 @@ def load_pod_timeline_block(
                    conflict_state, consensus_direction,
                    prob_main, prob_alt, prob_risk,
                    matured_at_utc, actual_abshodeh_toman,
-                   scenario_brier, main_hit, anchor_abs_err_toman, zero_abs_err_toman
+                   scenario_brier, main_hit, anchor_abs_err_toman, zero_abs_err_toman,
+                   winning_scenario_id
             FROM scenario_forecasts
             WHERE horizon IN ('30m', '60m', '240m')
               AND tick_epoch >= ?
@@ -1552,6 +1553,7 @@ def load_pod_timeline_block(
             "total_ticks": 0,
             "matured_count": 0,
             "pending_count": 0,
+            "closed_count": 0,
             "briers": [],
             "hits": [],
             "meta_errs": [],
@@ -1588,6 +1590,7 @@ def load_pod_timeline_block(
             main_hit_raw,
             anchor_err_raw,
             zero_err_raw,
+            winning_raw,
         ) = row
 
         h_str = str(h_raw)
@@ -1610,6 +1613,15 @@ def load_pod_timeline_block(
         conflict_fa = POD_CONFLICT_LABELS_FA.get(conflict_s, conflict_s)
 
         is_matured = matured_utc is not None and actual_raw is not None and float(actual_raw) > 0.0
+        is_closed = (not is_matured) and (
+            str(winning_raw or "").upper() == "MARKET_CLOSED"
+            or matured_utc is not None
+            or target_ep <= now_ep - 900
+        )
+        hb = horizon_board[h_str]
+        if is_closed:
+            hb["closed_count"] += 1
+            continue
         status = "matured" if is_matured else "pending"
         actual_i = int(round(float(actual_raw))) if is_matured else None
         zero_err = (
@@ -1618,7 +1630,6 @@ def load_pod_timeline_block(
             else (abs(float(actual_i - origin_i)) if is_matured and actual_i is not None else None)
         )
 
-        hb = horizon_board[h_str]
         hb["total_ticks"] += 1
         if tick_ep >= hb["latest_tick_epoch"]:
             hb["latest_tick_epoch"] = tick_ep
@@ -1791,6 +1802,7 @@ def load_pod_timeline_block(
                 "total_ticks": int(hb["total_ticks"]),
                 "matured_count": int(hb["matured_count"]),
                 "pending_count": int(hb["pending_count"]),
+                "closed_count": int(hb["closed_count"]),
                 "meta_mae_toman": meta_mae,
                 "zero_mae_toman": zero_mae,
                 "meta_skill_pct": (
