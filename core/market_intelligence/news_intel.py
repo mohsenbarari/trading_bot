@@ -23,6 +23,7 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import hashlib
 import html
+import inspect
 import json
 import math
 import os
@@ -56,12 +57,14 @@ GEMINI_ENDPOINT = (
 )
 DEFAULT_DAILY_CALL_CAP = 45
 DEFAULT_HOURLY_CALL_CAP = 32
-DEFAULT_BATCH_SIZE = 8
+DEFAULT_BATCH_SIZE = 10
+DEFAULT_BATCH_MIN_NONURGENT = 5
+DEFAULT_BATCH_MAX_WAIT_SEC = 18 * 60
 DEFAULT_MAX_CALLS_PER_CYCLE = 2
 DEFAULT_HTTP_TIMEOUT_SEC = 14
 DEFAULT_GEMINI_TIMEOUT_SEC = 40
 DEFAULT_SCRAPE_MAX_AGE_SEC = 48 * 3600
-DEFAULT_DEDUP_WINDOW_SEC = 6 * 3600
+DEFAULT_DEDUP_WINDOW_SEC = 24 * 3600
 DEFAULT_FRESH_RUN_SEC = 3600
 DEFAULT_ROLLUP_BAR_SEC = 300
 
@@ -344,11 +347,103 @@ _NOISE_PATTERNS_EN = (
     "weather forecast",
     "horoscope",
     "sponsored",
+    "steals",
+    "salvation army",
+    "robbery",
+    "lottery",
+)
+
+_GNEWS_TRUSTED_PUBLISHERS: tuple[str, ...] = (
+    "reuters",
+    "bloomberg",
+    "wsj",
+    "wall street journal",
+    "financial times",
+    "cnbc",
+    "associated press",
+    "ap news",
+    "bbc",
+    "al jazeera",
+    "aljazeera",
+    "al arabiya",
+    "fxstreet",
+    "forexlive",
+    "kitco",
+    "marketwatch",
+    "tradingview",
+    "investing.com",
+    "barron",
+    "economist",
+    "axios",
+    "politico",
+    "guardian",
+    "new york times",
+    "washington post",
+    "france 24",
+    "dw",
+    "middle east eye",
+    "times of israel",
+    "haaretz",
+    "anadolu",
+    "the national",
+    "south china morning post",
+    "forbes",
+    "mining.com",
+    "bullionvault",
+    "world gold council",
+    "comex",
+    "cme",
+)
+
+_PRICE_RECAP_PATTERNS_FA: tuple[str, ...] = (
+    "قیمت طلا امروز",
+    "قیمت طلای 18 عیار امروز",
+    "قیمت طلا 18 عیار امروز",
+    "قیمت طلا و سکه امروز",
+    "قیمت سکه امروز",
+    "قیمت دلار امروز",
+    "قیمت انواع سکه",
+    "جدول قیمت",
+    "نرخ روز طلا",
+    "آخرین قیمت طلا",
+    "نرخ لحظه ای",
+    "صبحانه خبری",
+    "صبحانه_خبری",
+    "پیشخوان مطبوعات",
+    "بسته خبری",
+)
+
+_PRICE_RECAP_PATTERNS_EN: tuple[str, ...] = (
+    "gold price today",
+    "daily gold trading report",
+    "why is gold up today",
+    "why is gold down today",
+    "metals minute",
+    "peter schiff",
+    "michael pento",
+    "gold forecast",
+    "santa rally",
+    "gold could fall",
+    "gold could rise",
+    "can gold sustain",
+    "gold wavers near",
+    "gold roughly flat",
+    "gold ticks up with",
+    "gold holds near",
+    "| watch",
+    "trading alert:",
+    "session wrap",
+    "asia-pacific market news",
+    "european session wrap",
+    "north america session wrap",
+    "morning wrap",
 )
 
 _HIGH_PRIORITY_IRAN_FA: dict[str, float] = {
     "تعطیلی بازار": 0.65,
     "تعطیل شد": 0.50,
+    "تعطیلی سراسری": 0.35,
+    "دستور تعطیلی": 0.32,
     "بازار طلا": 0.45,
     "اتحادیه طلا": 0.55,
     "آبشده": 0.48,
@@ -430,8 +525,6 @@ _BAZAAR_POLICY_TRIGGERS_FA = (
     "بانک مرکزی",
     "ممنوع",
     "مصوبه",
-    "شنبه",
-    "یکشنبه",
     "تعطیلی",
 )
 
@@ -542,10 +635,97 @@ def _strip_html(raw_html: str) -> str:
     return normalize_text(text)
 
 
+def _split_gnews_publisher(title: str) -> tuple[str, str]:
+    """Split trailing `' - Publisher'` from a Google News headline."""
+
+    cleaned = normalize_text(title)
+    if " - " not in cleaned:
+        return cleaned, ""
+    head, pub = cleaned.rsplit(" - ", 1)
+    head = head.strip()
+    pub = pub.strip()
+    if len(head) >= 12 and 2 <= len(pub) <= 60:
+        return head, pub
+    return cleaned, ""
+
+
 def _tokenize_for_dedup(text: str) -> set[str]:
     norm = normalize_text(text).lower()
     tokens = re.findall(r"[a-z0-9]{2,}|[\u0600-\u06ff]{2,}", norm)
     return {t for t in tokens if t not in _STOPWORDS and len(t) >= 2}
+
+
+def _tokenize_title_for_dedup(title: str) -> set[str]:
+    clean_title, _ = _split_gnews_publisher(title)
+    stripped = re.sub(r"[\U00010000-\U0010ffff\u2600-\u27bf]+", " ", clean_title)
+    return _tokenize_for_dedup(stripped)
+
+
+_CONCEPT_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("C_FED", ("federal reserve", "fomc", "فدرال رزرو", "بانک مرکزی آمریکا", "نرخ بهره آمریکا", "fed ", "fed's")),
+    ("C_RATE_HIKE", ("rate hike", "raises interest", "raises rates", "hikes rates", "rate rise", "افزایش نرخ بهره", "نرخ بهره را افزایش", "افزایش 25", "25 واحد پایه", "25 صدم درصد", "tightening", "انقباضی")),
+    ("C_RATE_CUT", ("rate cut", "cuts interest", "cuts rates", "lowers rates", "کاهش نرخ بهره", "نرخ بهره را کاهش")),
+    ("C_RATE_DECISION", ("interest rate", "rate decision", "rate call", "تصمیم نرخ بهره", "نرخ بهره")),
+    ("C_FED_PRESSER", ("warsh", "dovish", "press conference", "نشست خبری", "وارش", "انبساطی")),
+    ("C_2027", ("2027", "۲۰۲۷")),
+    ("C_GOLD", ("gold", "xauusd", "bullion", "طلا", "اونس", "آبشده")),
+    ("C_US_CPI", ("cpi", "inflation", "pce", "تورم")),
+    ("C_US_NFP", ("nonfarm", "payrolls", "nfp", "اشتغال آمریکا")),
+    ("C_HORMUZ", ("strait of hormuz", "hormuz", "تنگه هرمز", "هرمز")),
+    ("C_HORMUZ_CONTROL", ("retain control", "under its control", "کنترل تنگه هرمز", "حفظ کنترل")),
+    ("C_TANKER", ("tanker", "نفتکش")),
+    ("C_HOUTHI", ("houthi", "حوثی")),
+    ("C_RIYADH_TOWER", ("skyscraper", "kingdom tower", "برج المملکه", "ریاض", "riyadh")),
+    ("C_BAZAAR_CLOSURE", ("تعطیلی بازار طلا", "بازار طلای تهران", "اتحادیه طلا", "توقف معاملات")),
+    ("C_IRAN_HOLIDAY", ("تعطیلی سراسری", "دستور تعطیلی", "کمیته انرژی", "صرفه جویی انرژی", "save energy", "conserve fuel", "nationwide holiday", "shuts government")),
+    ("C_F16", ("f-16", "f16", "جنگنده", "اف-16")),
+    ("C_KUH_KOLANG", ("کوه کلنگ", "kolang")),
+    ("C_SANCTIONS", ("sanctions", "تحریم")),
+    ("C_TRUMP", ("trump", "ترامپ")),
+    ("C_RUBIO", ("rubio", "روبیو")),
+    ("C_NETANYAHU", ("netanyahu", "نتانیاهو")),
+    ("C_CENTCOM", ("centcom", "سنتکام", "brad cooper")),
+    ("C_CEASEFIRE", ("ceasefire", "آتش بس")),
+    ("C_NUCLEAR", ("nuclear", "هسته ای", "اورانیوم", "غنی سازی", "گروسی", "iaea")),
+    ("C_IRAN", ("iran", "ایران")),
+    ("C_ISRAEL", ("israel", "اسرائیل")),
+    ("C_WAR_BUDGET", ("war", "جنگ", "حمله")),
+    ("C_CBI_COIN", ("بانک مرکزی", "حراج سکه", "مرکز مبادله", "ضرب سکه")),
+)
+
+_SPECIFIC_EVENT_CONCEPTS: frozenset[str] = frozenset(
+    {
+        "C_FED",
+        "C_RATE_HIKE",
+        "C_RATE_CUT",
+        "C_FED_PRESSER",
+        "C_2027",
+        "C_US_CPI",
+        "C_US_NFP",
+        "C_HORMUZ",
+        "C_HORMUZ_CONTROL",
+        "C_TANKER",
+        "C_HOUTHI",
+        "C_RIYADH_TOWER",
+        "C_BAZAAR_CLOSURE",
+        "C_IRAN_HOLIDAY",
+        "C_F16",
+        "C_KUH_KOLANG",
+        "C_CENTCOM",
+        "C_CBI_COIN",
+    }
+)
+
+
+def _extract_concept_tokens(text: str) -> set[str]:
+    norm = f" {normalize_text(text).lower()} "
+    found: set[str] = set()
+    for code, needles in _CONCEPT_RULES:
+        for needle in needles:
+            if needle in norm:
+                found.add(code)
+                break
+    return found
 
 
 def _jaccard_similarity(a: set[str], b: set[str]) -> float:
@@ -556,6 +736,69 @@ def _jaccard_similarity(a: set[str], b: set[str]) -> float:
         return 0.0
     union = len(a | b)
     return inter / max(1, union)
+
+
+def _should_merge_clusters(
+    title_a: str,
+    all_a: set[str],
+    concepts_a: set[str],
+    domain_a: str,
+    title_b: str,
+    all_b: set[str],
+    concepts_b: set[str],
+    domain_b: str,
+    age_diff_sec: int,
+) -> bool:
+    """Layer-1 bilingual & title-first semantic duplicate matcher."""
+
+    tok_ta = _tokenize_title_for_dedup(title_a)
+    tok_tb = _tokenize_title_for_dedup(title_b)
+    t_inter = len(tok_ta & tok_tb)
+    t_jac = t_inter / max(1, len(tok_ta | tok_tb)) if (tok_ta and tok_tb) else 0.0
+    t_overlap = t_inter / max(1, min(len(tok_ta), len(tok_tb))) if (tok_ta and tok_tb) else 0.0
+
+    shared = concepts_a & concepts_b
+    presser_mismatch = ("C_FED_PRESSER" in concepts_a) != ("C_FED_PRESSER" in concepts_b)
+
+    if abs(int(age_diff_sec)) <= 18 * 3600:
+        if {"C_FED", "C_RATE_HIKE"} <= shared and (not presser_mismatch or t_jac >= 0.35):
+            return True
+        if {"C_FED", "C_RATE_CUT"} <= shared and (not presser_mismatch or t_jac >= 0.35):
+            return True
+        if {"C_HORMUZ", "C_TANKER"} <= shared:
+            return True
+        if {"C_HORMUZ", "C_HORMUZ_CONTROL"} <= shared:
+            return True
+        if {"C_HOUTHI", "C_RIYADH_TOWER"} <= shared:
+            return True
+        if "C_BAZAAR_CLOSURE" in shared and abs(int(age_diff_sec)) <= 12 * 3600:
+            return True
+        if (
+            "C_IRAN_HOLIDAY" in shared
+            and abs(int(age_diff_sec)) <= 18 * 3600
+            and ("C_BAZAAR_CLOSURE" in concepts_a) == ("C_BAZAAR_CLOSURE" in concepts_b)
+        ):
+            return True
+        if {"C_F16", "C_IRAN"} <= shared:
+            return True
+        if "C_KUH_KOLANG" in shared:
+            return True
+        if {"C_CENTCOM", "C_IRAN"} <= shared:
+            return True
+        if len(shared & _SPECIFIC_EVENT_CONCEPTS) >= 2 and len(shared) >= 3 and not presser_mismatch:
+            return True
+
+    if domain_a != domain_b:
+        return False
+
+    if t_inter >= 2 and t_jac >= 0.35:
+        return True
+    if t_inter >= 3 and t_overlap >= 0.58:
+        return True
+    full_inter = len(all_a & all_b)
+    if full_inter >= 3 and _jaccard_similarity(all_a, all_b) >= 0.38:
+        return True
+    return False
 
 
 def _parse_timestamp_to_epoch(raw_value: str | None, fallback_epoch: int) -> int:
@@ -726,7 +969,28 @@ def parse_rss_xml(
         if ext_id in seen_ids:
             continue
         seen_ids.add(ext_id)
-        body = f"{title}\n{desc}".strip() if desc and desc != title else title
+        raw_meta: dict[str, Any] = {"pub_raw": pub_raw[:80]}
+        if source.source_id.startswith("rss_gnews_"):
+            clean_t, pub_name = _split_gnews_publisher(title)
+            if clean_t:
+                title = clean_t
+            if pub_name:
+                raw_meta["gnews_publisher"] = pub_name
+        desc_norm = normalize_text(desc).lower()
+        title_norm = normalize_text(title).lower()
+        if (
+            desc
+            and desc_norm != title_norm
+            and not (
+                source.source_id.startswith("rss_gnews_")
+                and title_norm
+                and title_norm in desc_norm
+                and len(desc_norm) <= len(title_norm) + 80
+            )
+        ):
+            body = f"{title}\n{desc}".strip()
+        else:
+            body = title
         out.append(
             RawNewsCandidate(
                 source_id=source.source_id,
@@ -740,7 +1004,7 @@ def parse_rss_xml(
                 title=title[:220],
                 body=body[:1800],
                 published_epoch=pub_epoch,
-                raw_meta={"pub_raw": pub_raw[:80]},
+                raw_meta=raw_meta,
             )
         )
     return out
@@ -842,6 +1106,19 @@ def score_relevance_and_filter(
     if len(text_norm) < 12:
         return 0.0, False, False, "too_short"
 
+    if candidate.source_id.startswith("rss_gnews_"):
+        pub = str((candidate.raw_meta or {}).get("gnews_publisher") or "").strip()
+        if not pub:
+            _, pub = _split_gnews_publisher(candidate.title)
+        pub_low = normalize_text(pub).lower()
+        if not pub_low or not any(tp in pub_low for tp in _GNEWS_TRUSTED_PUBLISHERS):
+            return (
+                0.05,
+                False,
+                False,
+                f"untrusted_gnews_publisher:{pub_low[:32] or 'unknown'}",
+            )
+
     for bad in _NOISE_PATTERNS_FA:
         if bad in text_norm:
             return 0.05, False, False, f"noise_fa:{bad}"
@@ -877,6 +1154,19 @@ def score_relevance_and_filter(
     ):
         score = max(score, 0.72)
 
+    if (
+        not bazaar_policy
+        and candidate.source_type != "calendar"
+        and candidate.source_id not in ("rss_fed", "rss_ecb", "rss_cbi")
+    ):
+        for pat in _PRICE_RECAP_PATTERNS_FA:
+            if pat in text_norm:
+                return 0.08, False, False, f"price_recap_fa:{pat}"
+        if candidate.language == "en":
+            for pat in _PRICE_RECAP_PATTERNS_EN:
+                if pat in text_norm:
+                    return 0.08, False, False, f"price_recap_en:{pat}"
+
     score = _clip(score, 0.0, 1.0)
     spec = SOURCE_BY_ID.get(candidate.source_id)
     thresh = (
@@ -887,6 +1177,46 @@ def score_relevance_and_filter(
     keep = score >= thresh
     reason = ",".join(hits[:4]) if hits else ("kept_desk" if keep else "low_relevance")
     return score, keep, bazaar_policy, reason
+
+
+def _resolve_effective_domain(cand: RawNewsCandidate, is_bazaar_policy: bool) -> str:
+    """Route pure global macro items scraped from general Iran feeds to GLOBAL."""
+
+    if (
+        cand.domain == "IRAN"
+        and not is_bazaar_policy
+        and cand.source_id not in ("tg_tahliil_farzad", "rss_cbi")
+    ):
+        text_norm = normalize_text(f"{cand.title}\n{cand.body[:400]}").lower()
+        fed_terms = (
+            "فدرال رزرو",
+            "بانک مرکزی آمریکا",
+            "نرخ بهره آمریکا",
+            "fomc",
+            "federal reserve",
+            "پاول",
+            "وارش",
+        )
+        iran_terms = (
+            "ایران",
+            "تهران",
+            "هرات",
+            "آبشده",
+            "سکه",
+            "تومان",
+            "ریال",
+            "تحریم",
+            "سپاه",
+            "هرمز",
+            "اسرائیل",
+            "مذاکره",
+            "تعطیلی بازار",
+        )
+        if any(t in text_norm for t in fed_terms) and not any(
+            t in text_norm for t in iran_terms
+        ):
+            return "GLOBAL"
+    return cand.domain
 
 
 def fetch_source_candidates(
@@ -1081,10 +1411,34 @@ class NewsIntelStore:
                 conn.execute(
                     "ALTER TABLE news_clusters ADD COLUMN telegram_message_id TEXT"
                 )
+            if "story_key" not in cluster_cols:
+                conn.execute(
+                    "ALTER TABLE news_clusters ADD COLUMN story_key TEXT"
+                )
+            if "novelty" not in cluster_cols:
+                conn.execute(
+                    "ALTER TABLE news_clusters ADD COLUMN novelty TEXT"
+                )
+            if "canonical_cluster_id" not in cluster_cols:
+                conn.execute(
+                    "ALTER TABLE news_clusters ADD COLUMN canonical_cluster_id INTEGER"
+                )
             conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_clusters_tg_unsent
                     ON news_clusters(telegram_sent_epoch, published_epoch DESC)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_clusters_story_key
+                    ON news_clusters(story_key, published_epoch DESC)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_clusters_canonical
+                    ON news_clusters(canonical_cluster_id)
                 """
             )
             analysis_cols = {
@@ -1120,14 +1474,15 @@ class NewsIntelStore:
         with self._connect() as conn:
             recent_rows = conn.execute(
                 """
-                SELECT cluster_id, domain, tokens_json, source_ids_json,
-                       mention_count, max_reliability, max_relevance,
-                       is_bazaar_policy, last_seen_epoch, published_epoch,
-                       needs_analysis
+                SELECT cluster_id, domain, canonical_title, canonical_body,
+                       tokens_json, source_ids_json, mention_count,
+                       max_reliability, max_relevance, is_bazaar_policy,
+                       last_seen_epoch, published_epoch, needs_analysis
                 FROM news_clusters
                 WHERE last_seen_epoch >= ?
+                  AND canonical_cluster_id IS NULL
                 ORDER BY last_seen_epoch DESC
-                LIMIT 250
+                LIMIT 400
                 """,
                 (now_epoch - dedup_window_sec,),
             ).fetchall()
@@ -1142,11 +1497,16 @@ class NewsIntelStore:
                     src_ids = list(json.loads(row["source_ids_json"]))
                 except json.JSONDecodeError:
                     src_ids = []
+                title_s = str(row["canonical_title"] or "")
+                body_s = str(row["canonical_body"] or "")
                 recent_cache.append(
                     {
                         "cluster_id": int(row["cluster_id"]),
                         "domain": str(row["domain"]),
+                        "title": title_s,
+                        "published_epoch": int(row["published_epoch"]),
                         "tokens": toks,
+                        "concepts": _extract_concept_tokens(f"{title_s} {body_s[:160]}"),
                         "source_ids": src_ids,
                         "mention_count": int(row["mention_count"]),
                         "max_reliability": float(row["max_reliability"]),
@@ -1168,18 +1528,32 @@ class NewsIntelStore:
                     continue
 
                 rel_score, keep, is_bazaar, reason = score_relevance_and_filter(cand)
+                eff_domain = _resolve_effective_domain(cand, is_bazaar)
                 filter_status = "KEPT" if keep else "FILTERED_NOISE"
                 cluster_id: int | None = None
 
                 if keep:
                     tokens = _tokenize_for_dedup(f"{cand.title} {cand.body[:400]}")
+                    concepts = _extract_concept_tokens(f"{cand.title} {cand.body[:160]}")
                     best_cluster: dict[str, Any] | None = None
-                    best_sim = 0.0
+                    best_sim = -1.0
                     for rc in recent_cache:
-                        if rc["domain"] != cand.domain:
+                        if not _should_merge_clusters(
+                            cand.title,
+                            tokens,
+                            concepts,
+                            eff_domain,
+                            rc["title"],
+                            rc["tokens"],
+                            rc["concepts"],
+                            rc["domain"],
+                            pub_epoch - rc["published_epoch"],
+                        ):
                             continue
-                        sim = _jaccard_similarity(tokens, rc["tokens"])
-                        if sim >= 0.42 and sim > best_sim:
+                        sim = _jaccard_similarity(tokens, rc["tokens"]) + 0.25 * len(
+                            concepts & rc["concepts"]
+                        )
+                        if sim > best_sim:
                             best_sim = sim
                             best_cluster = rc
 
@@ -1230,7 +1604,7 @@ class NewsIntelStore:
                             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
                             """,
                             (
-                                cand.domain,
+                                eff_domain,
                                 cand.title,
                                 cand.body,
                                 json.dumps(sorted(tokens), ensure_ascii=False),
@@ -1249,8 +1623,11 @@ class NewsIntelStore:
                             0,
                             {
                                 "cluster_id": cluster_id,
-                                "domain": cand.domain,
+                                "domain": eff_domain,
+                                "title": cand.title,
+                                "published_epoch": pub_epoch,
                                 "tokens": tokens,
+                                "concepts": concepts,
                                 "source_ids": [cand.source_id],
                                 "mention_count": 1,
                                 "max_reliability": float(cand.reliability),
@@ -1274,7 +1651,7 @@ class NewsIntelStore:
                     (
                         cand.source_id,
                         cand.external_id,
-                        cand.domain,
+                        eff_domain,
                         cand.source_type,
                         int(cand.tier),
                         float(cand.reliability),
@@ -1366,16 +1743,18 @@ class NewsIntelStore:
         now_epoch: int,
         max_age_sec: int = 24 * 3600,
     ) -> list[dict[str, Any]]:
-        """Fetch top priority un-analyzed news clusters."""
+        """Fetch top priority un-analyzed primary news clusters."""
 
         with self._connect() as conn:
             rows = conn.execute(
                 """
                 SELECT cluster_id, domain, canonical_title, canonical_body,
-                       published_epoch, mention_count, source_ids_json,
-                       max_reliability, max_relevance, is_bazaar_policy
+                       first_seen_epoch, published_epoch, mention_count,
+                       source_ids_json, max_reliability, max_relevance, is_bazaar_policy
                 FROM news_clusters
-                WHERE needs_analysis = 1 AND published_epoch >= ?
+                WHERE needs_analysis = 1
+                  AND canonical_cluster_id IS NULL
+                  AND published_epoch >= ?
                 ORDER BY is_bazaar_policy DESC, max_relevance DESC,
                          mention_count DESC, published_epoch DESC
                 LIMIT ?
@@ -1383,6 +1762,50 @@ class NewsIntelStore:
                 (now_epoch - max_age_sec, int(limit)),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def fetch_recent_canonical_stories(
+        self,
+        *,
+        now_epoch: int,
+        window_sec: int = 24 * 3600,
+        limit: int = 35,
+    ) -> list[dict[str, Any]]:
+        """Return recent unique non-noise analyzed stories for Gemini dedup memory."""
+
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT c.cluster_id, c.story_key, c.domain, c.published_epoch,
+                       c.canonical_title, a.relevance, a.summary_fa
+                FROM news_clusters c
+                JOIN news_analyses a ON a.cluster_id = c.cluster_id
+                WHERE c.canonical_cluster_id IS NULL
+                  AND COALESCE(c.novelty, 'NEW_CATALYST') IN ('NEW_CATALYST', 'MATERIAL_UPDATE')
+                  AND a.relevance != 'NOISE'
+                  AND c.published_epoch >= ?
+                  AND c.published_epoch <= ?
+                ORDER BY CASE WHEN a.relevance = 'HIGH' THEN 0
+                              WHEN a.relevance = 'MEDIUM' THEN 1
+                              ELSE 2 END,
+                         c.published_epoch DESC
+                LIMIT ?
+                """,
+                (now_epoch - window_sec, now_epoch, int(limit)),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            out.append(
+                {
+                    "cluster_id": int(r["cluster_id"]),
+                    "story_key": str(r["story_key"] or ""),
+                    "domain": str(r["domain"]),
+                    "relevance": str(r["relevance"]),
+                    "published_utc": _utc_iso(int(r["published_epoch"])),
+                    "title": str(r["canonical_title"] or "")[:140],
+                    "summary_fa": str(r["summary_fa"] or "")[:160],
+                }
+            )
+        return out
 
     def record_api_usage(
         self,
@@ -1445,6 +1868,97 @@ class NewsIntelStore:
                 relevance = str(item.get("relevance") or "LOW").upper()
                 if relevance not in ("HIGH", "MEDIUM", "LOW", "NOISE"):
                     relevance = "LOW"
+                raw_story_key = str(item.get("story_key") or "").strip().lower()
+                story_key = re.sub(r"[^a-z0-9_]+", "_", raw_story_key).strip("_")[:64]
+                novelty = str(item.get("novelty") or "NEW_CATALYST").strip().upper()
+                if novelty not in (
+                    "NEW_CATALYST",
+                    "MATERIAL_UPDATE",
+                    "DUPLICATE_REHASH",
+                    "PRICE_RECAP_ONLY",
+                ):
+                    novelty = "NEW_CATALYST"
+                dup_raw = item.get("duplicate_of_cluster_id")
+                try:
+                    dup_cid = int(dup_raw) if dup_raw not in (None, "", 0, "0") else 0
+                except (TypeError, ValueError):
+                    dup_cid = 0
+                if dup_cid == cluster_id:
+                    dup_cid = 0
+
+                pub_epoch = int(cluster_row["published_epoch"])
+                canonical_id: int | None = None
+                if dup_cid > 0:
+                    target_row = conn.execute(
+                        "SELECT cluster_id, canonical_cluster_id FROM news_clusters WHERE cluster_id = ?",
+                        (dup_cid,),
+                    ).fetchone()
+                    if target_row is not None:
+                        root_id = int(target_row["canonical_cluster_id"] or target_row["cluster_id"])
+                        if root_id != cluster_id:
+                            canonical_id = root_id
+                            if novelty == "NEW_CATALYST":
+                                novelty = "DUPLICATE_REHASH"
+
+                if canonical_id is None and story_key and novelty != "MATERIAL_UPDATE":
+                    prior_row = conn.execute(
+                        """
+                        SELECT cluster_id
+                        FROM news_clusters
+                        WHERE story_key = ?
+                          AND cluster_id != ?
+                          AND canonical_cluster_id IS NULL
+                          AND published_epoch >= ?
+                          AND published_epoch <= ?
+                        ORDER BY published_epoch ASC, cluster_id ASC
+                        LIMIT 1
+                        """,
+                        (story_key, cluster_id, pub_epoch - 24 * 3600, pub_epoch + 3600),
+                    ).fetchone()
+                    if prior_row is not None:
+                        canonical_id = int(prior_row["cluster_id"])
+                        novelty = "DUPLICATE_REHASH"
+
+                is_duplicate_or_recap = (
+                    canonical_id is not None
+                    or novelty in ("DUPLICATE_REHASH", "PRICE_RECAP_ONLY")
+                )
+                if is_duplicate_or_recap and relevance == "HIGH":
+                    relevance = "LOW"
+
+                if canonical_id is not None:
+                    cur_src_row = conn.execute(
+                        "SELECT source_ids_json, mention_count FROM news_clusters WHERE cluster_id = ?",
+                        (cluster_id,),
+                    ).fetchone()
+                    pri_src_row = conn.execute(
+                        "SELECT source_ids_json, mention_count FROM news_clusters WHERE cluster_id = ?",
+                        (canonical_id,),
+                    ).fetchone()
+                    if cur_src_row is not None and pri_src_row is not None:
+                        try:
+                            cur_srcs = list(json.loads(str(cur_src_row["source_ids_json"] or "[]")))
+                        except json.JSONDecodeError:
+                            cur_srcs = []
+                        try:
+                            pri_srcs = list(json.loads(str(pri_src_row["source_ids_json"] or "[]")))
+                        except json.JSONDecodeError:
+                            pri_srcs = []
+                        for s in cur_srcs:
+                            if s not in pri_srcs:
+                                pri_srcs.append(s)
+                        new_mentions = int(pri_src_row["mention_count"] or 1) + max(
+                            1, int(cur_src_row["mention_count"] or 1)
+                        )
+                        conn.execute(
+                            """
+                            UPDATE news_clusters
+                            SET source_ids_json = ?, mention_count = ?
+                            WHERE cluster_id = ?
+                            """,
+                            (json.dumps(pri_srcs, ensure_ascii=False), new_mentions, canonical_id),
+                        )
+
                 category = str(item.get("category") or "OTHER").upper()
                 horizon = str(item.get("horizon") or "INTRADAY").upper()
                 xau_dir = str(item.get("xau_direction") or "NEUTRAL").upper()
@@ -1508,15 +2022,18 @@ class NewsIntelStore:
                 conn.execute(
                     """
                     UPDATE news_clusters
-                    SET needs_analysis = 0, analyzed_epoch = ?
+                    SET needs_analysis = 0,
+                        analyzed_epoch = ?,
+                        story_key = COALESCE(NULLIF(?, ''), story_key),
+                        novelty = ?,
+                        canonical_cluster_id = ?
                     WHERE cluster_id = ?
                     """,
-                    (now_epoch, cluster_id),
+                    (now_epoch, story_key, novelty, canonical_id, cluster_id),
                 )
 
-                if relevance != "NOISE":
+                if relevance != "NOISE" and not is_duplicate_or_recap:
                     domain = str(cluster_row["domain"])
-                    pub_epoch = int(cluster_row["published_epoch"])
                     pred_by_symbol = {
                         "XAUUSD": xau_dir,
                         "USDT_IRT": fx_dir,
@@ -1597,6 +2114,17 @@ def _gemini_response_schema() -> dict[str, Any]:
                             "type": "STRING",
                             "enum": ["HIGH", "MEDIUM", "LOW", "NOISE"],
                         },
+                        "story_key": {"type": "STRING"},
+                        "novelty": {
+                            "type": "STRING",
+                            "enum": [
+                                "NEW_CATALYST",
+                                "MATERIAL_UPDATE",
+                                "DUPLICATE_REHASH",
+                                "PRICE_RECAP_ONLY",
+                            ],
+                        },
+                        "duplicate_of_cluster_id": {"type": "INTEGER"},
                         "category": {
                             "type": "STRING",
                             "enum": [
@@ -1636,6 +2164,9 @@ def _gemini_response_schema() -> dict[str, Any]:
                     "required": [
                         "cluster_id",
                         "relevance",
+                        "story_key",
+                        "novelty",
+                        "duplicate_of_cluster_id",
                         "category",
                         "horizon",
                         "xau_direction",
@@ -1661,9 +2192,10 @@ def _call_gemini_batch(
     clusters: Sequence[Mapping[str, Any]],
     *,
     api_key: str,
+    recent_stories: Sequence[Mapping[str, Any]] | None = None,
     timeout_sec: int = DEFAULT_GEMINI_TIMEOUT_SEC,
 ) -> tuple[list[dict[str, Any]], dict[str, int], str | None]:
-    """Call Gemini 4 Hydrogen once for up to 8 news clusters."""
+    """Call Gemini 4 Hydrogen once for up to `DEFAULT_BATCH_SIZE` news clusters."""
 
     if not api_key:
         return [], {}, "missing_api_key"
@@ -1694,8 +2226,19 @@ def _call_gemini_batch(
         "(1) Global XAUUSD Spot Gold / Fed / USD macro and (2) Iran FX (Herat/Tether USD/IRR) "
         "and Tehran Abshodeh Gold Bazaar (including physical market closures, CBI policy, "
         "sanctions/talks, and Middle East escalation).\n"
-        "Classify each news item conservatively for short-term market impact.\n"
+        "Classify each news item conservatively for short-term market impact AND deduplicate "
+        "stories against `recent_stories` and earlier items in `news_items`.\n"
         "Rules:\n"
+        "- Assign a concise snake_case `story_key` (e.g. `fed_dec_2026_hike_25bps`, `hormuz_tanker_fire`) "
+        "identifying the core underlying real-world event.\n"
+        "- If an item reports the SAME event/announcement already in `recent_stories` or earlier in `news_items` "
+        "(including translations between English & Persian or a different media outlet): set "
+        "`novelty='DUPLICATE_REHASH'`, `duplicate_of_cluster_id=<existing cluster_id>`, and set `relevance='LOW'` (NEVER `HIGH`).\n"
+        "- If an item only summarizes market price moves after a known event (e.g. 'Gold slips/jumps after Fed'), "
+        "daily local price tables, or vague analyst commentary: set `novelty='PRICE_RECAP_ONLY'`, "
+        "`duplicate_of_cluster_id` (matching cluster_id or 0), and `relevance='LOW'` or `'NOISE'`.\n"
+        "- Use `novelty='MATERIAL_UPDATE'` ONLY for a genuinely new twist (e.g. Warsh dovish presser shifting market direction after hike).\n"
+        "- Reserve `relevance='HIGH'` strictly for first-seen primary catalysts or material twists with urgent market impact.\n"
         "- Tehran gold market closure/holiday or supply restriction raises uncertainty and often "
         "adds local premium or widens spreads (reflect in abshodeh_direction and volatility_risk).\n"
         "- Non-market fluff -> relevance=NOISE, magnitude=0, prob_up=0, prob_down=0, prob_range=1.\n"
@@ -1705,7 +2248,13 @@ def _call_gemini_batch(
         "- Write summary_fa in natural, concise Persian (max 1 sentence) and bazaar_status_note_fa "
         "in 2-6 Persian words (e.g. 'عادی' or 'تعطیلی بازار طلای تهران')."
     )
-    user_payload = json.dumps({"news_items": compact_items}, ensure_ascii=False)
+    user_payload = json.dumps(
+        {
+            "recent_stories": list(recent_stories or []),
+            "news_items": compact_items,
+        },
+        ensure_ascii=False,
+    )
 
     body = json.dumps(
         {
@@ -1782,14 +2331,26 @@ def analyze_pending_clusters_with_gemini(
     max_calls_per_cycle: int = DEFAULT_MAX_CALLS_PER_CYCLE,
     daily_call_cap: int = DEFAULT_DAILY_CALL_CAP,
     hourly_call_cap: int = DEFAULT_HOURLY_CALL_CAP,
+    coalesce: bool = True,
+    min_batch_nonurgent: int = DEFAULT_BATCH_MIN_NONURGENT,
+    min_batch_wait_sec: int = DEFAULT_BATCH_MAX_WAIT_SEC,
     call_fn=_call_gemini_batch,
 ) -> dict[str, Any]:
-    """Analyze pending clusters with Gemini 4 Hydrogen within strict budget limits."""
+    """Analyze pending clusters with Gemini 4 Hydrogen within strict budget & batching."""
 
     summary: dict[str, Any] = {"calls": 0, "analyzed": 0, "status": "SKIPPED_NO_PENDING"}
     if not api_key:
         summary["status"] = "NO_API_KEY"
         return summary
+
+    accepts_recent = False
+    try:
+        accepts_recent = (
+            call_fn is _call_gemini_batch
+            or "recent_stories" in inspect.signature(call_fn).parameters
+        )
+    except (TypeError, ValueError):
+        accepts_recent = False
 
     for _ in range(max_calls_per_cycle):
         budget = store.get_budget_status(now_epoch=now_epoch)
@@ -1806,8 +2367,31 @@ def analyze_pending_clusters_with_gemini(
                 summary["status"] = "NO_PENDING"
             break
 
+        if coalesce and summary["calls"] == 0:
+            has_urgent = any(
+                bool(p.get("is_bazaar_policy"))
+                or float(p.get("max_relevance") or 0.0) >= 0.72
+                or float(p.get("max_reliability") or 0.0) >= 0.94
+                or int(p.get("mention_count") or 1) >= 2
+                for p in pending
+            )
+            oldest_first_seen = min(
+                int(p.get("first_seen_epoch") or p.get("published_epoch") or now_epoch)
+                for p in pending
+            )
+            waited_long_enough = (now_epoch - oldest_first_seen) >= int(min_batch_wait_sec)
+            if not has_urgent and len(pending) < int(min_batch_nonurgent) and not waited_long_enough:
+                summary["status"] = "BATCHING_WAIT"
+                break
+
         t0 = time.monotonic()
-        items, tokens, err = call_fn(pending, api_key=api_key)
+        if accepts_recent:
+            recent_stories = store.fetch_recent_canonical_stories(now_epoch=now_epoch)
+            items, tokens, err = call_fn(
+                pending, api_key=api_key, recent_stories=recent_stories
+            )
+        else:
+            items, tokens, err = call_fn(pending, api_key=api_key)
         latency_ms = int((time.monotonic() - t0) * 1000)
         summary["calls"] += 1
 
@@ -2091,8 +2675,19 @@ def build_news_pod_snapshot(
             last_run_epoch is None or (as_of_ts - last_run_epoch) > freshness_sec
         )
 
+        cluster_cols = {
+            str(r[1])
+            for r in conn.execute("PRAGMA table_info(news_clusters)").fetchall()
+        }
+        has_dedup_cols = "canonical_cluster_id" in cluster_cols and "novelty" in cluster_cols
+        dedup_filter = (
+            " AND c.canonical_cluster_id IS NULL "
+            "AND COALESCE(c.novelty, 'NEW_CATALYST') NOT IN ('DUPLICATE_REHASH', 'PRICE_RECAP_ONLY')"
+            if has_dedup_cols
+            else ""
+        )
         rows = conn.execute(
-            """
+            f"""
             SELECT c.cluster_id, c.domain, c.canonical_title, c.published_epoch,
                    c.mention_count, c.max_reliability, c.is_bazaar_policy,
                    a.analyzed_epoch, a.relevance, a.category, a.horizon,
@@ -2105,6 +2700,7 @@ def build_news_pod_snapshot(
               AND a.analyzed_epoch <= ?
               AND c.published_epoch >= ?
               AND a.relevance != 'NOISE'
+              {dedup_filter}
             ORDER BY c.published_epoch DESC
             LIMIT 120
             """,
@@ -2300,7 +2896,14 @@ def build_news_dashboard_summary(
         pod_snap = build_news_pod_snapshot(path, as_of_epoch=now_ts)
         utc_date = datetime.fromtimestamp(now_ts, tz=timezone.utc).strftime("%Y-%m-%d")
 
-        counts = conn.execute(
+        cluster_cols = {
+            str(r[1])
+            for r in conn.execute("PRAGMA table_info(news_clusters)").fetchall()
+        }
+        has_dedup_cols = "canonical_cluster_id" in cluster_cols and "novelty" in cluster_cols
+        has_tg_cols = "telegram_sent_epoch" in cluster_cols
+
+        counts_row = conn.execute(
             """
             SELECT
                 (SELECT COUNT(*) FROM news_raw_items) AS raw_total,
@@ -2309,6 +2912,40 @@ def build_news_dashboard_summary(
                 (SELECT COUNT(*) FROM news_analyses) AS analysis_total
             """
         ).fetchone()
+        counts: dict[str, Any] = dict(counts_row) if counts_row is not None else {}
+        if has_dedup_cols:
+            extra_counts = conn.execute(
+                """
+                SELECT
+                    SUM(CASE WHEN c.canonical_cluster_id IS NULL
+                              AND COALESCE(c.novelty, 'NEW_CATALYST') IN ('NEW_CATALYST', 'MATERIAL_UPDATE')
+                              AND a.relevance = 'HIGH' THEN 1 ELSE 0 END) AS high_unique,
+                    SUM(CASE WHEN c.canonical_cluster_id IS NULL
+                              AND COALESCE(c.novelty, 'NEW_CATALYST') IN ('NEW_CATALYST', 'MATERIAL_UPDATE')
+                              AND a.relevance = 'MEDIUM' THEN 1 ELSE 0 END) AS medium_unique,
+                    SUM(CASE WHEN c.canonical_cluster_id IS NULL
+                              AND COALESCE(c.novelty, 'NEW_CATALYST') IN ('NEW_CATALYST', 'MATERIAL_UPDATE')
+                              AND a.relevance = 'LOW' THEN 1 ELSE 0 END) AS low_unique,
+                    SUM(CASE WHEN a.relevance = 'NOISE' THEN 1 ELSE 0 END) AS noise_count,
+                    SUM(CASE WHEN c.canonical_cluster_id IS NOT NULL
+                              OR c.novelty IN ('DUPLICATE_REHASH', 'PRICE_RECAP_ONLY') THEN 1 ELSE 0 END) AS duplicates_merged
+                FROM news_clusters c
+                LEFT JOIN news_analyses a ON a.cluster_id = c.cluster_id
+                """
+            ).fetchone()
+            if extra_counts is not None:
+                counts.update({k: int(extra_counts[k] or 0) for k in extra_counts.keys()})
+        if has_tg_cols:
+            tg_counts = conn.execute(
+                """
+                SELECT
+                    SUM(CASE WHEN telegram_sent_epoch IS NOT NULL AND telegram_sent_epoch > 0 THEN 1 ELSE 0 END) AS telegram_sent_count,
+                    SUM(CASE WHEN telegram_sent_epoch IS NOT NULL AND telegram_sent_epoch < 0 THEN 1 ELSE 0 END) AS telegram_suppressed_count
+                FROM news_clusters
+                """
+            ).fetchone()
+            if tg_counts is not None:
+                counts.update({k: int(tg_counts[k] or 0) for k in tg_counts.keys()})
 
         budget_row = conn.execute(
             """
@@ -2332,16 +2969,32 @@ def build_news_dashboard_summary(
             except json.JSONDecodeError:
                 source_health = []
 
+        select_extra = (
+            ", c.story_key, c.novelty, c.canonical_cluster_id"
+            ", (SELECT COUNT(*) FROM news_clusters ch WHERE ch.canonical_cluster_id = c.cluster_id) AS child_dups"
+            if has_dedup_cols
+            else ""
+        )
+        select_tg = (
+            ", c.telegram_sent_epoch, c.telegram_message_id" if has_tg_cols else ""
+        )
+        where_primary = (
+            "WHERE c.canonical_cluster_id IS NULL AND COALESCE(c.novelty, 'NEW_CATALYST') != 'PRICE_RECAP_ONLY'"
+            if has_dedup_cols
+            else ""
+        )
         recent_rows = conn.execute(
-            """
+            f"""
             SELECT c.cluster_id, c.domain, c.canonical_title, c.published_epoch,
-                   c.mention_count, c.source_ids_json, c.is_bazaar_policy,
+                   c.mention_count, c.source_ids_json, c.is_bazaar_policy
+                   {select_extra}
+                   {select_tg},
                    a.*
             FROM news_clusters c
             JOIN news_analyses a ON a.cluster_id = c.cluster_id
-            WHERE a.relevance != 'NOISE'
+            {where_primary}
             ORDER BY c.published_epoch DESC
-            LIMIT 16
+            LIMIT 120
             """
         ).fetchall()
 
@@ -2369,6 +3022,7 @@ def build_news_dashboard_summary(
                     "ai_hit": ir["ai_hit"],
                 }
 
+        row_keys = set(recent_rows[0].keys()) if recent_rows else set()
         for r in recent_rows:
             cid = int(r["cluster_id"])
             try:
@@ -2379,6 +3033,9 @@ def build_news_dashboard_summary(
                 "XAUUSD" if str(r["domain"]) == "GLOBAL" else "ABSHODEH_PAPER_TOMORROW"
             )
             imp_map = impacts_by_cluster.get(cid, {})
+            tg_ep = r["telegram_sent_epoch"] if "telegram_sent_epoch" in row_keys else None
+            mentions = int(r["mention_count"] or 1)
+            child_dups = int(r["child_dups"] or 0) if "child_dups" in row_keys else 0
             recent_feed.append(
                 {
                     "cluster_id": cid,
@@ -2389,7 +3046,8 @@ def build_news_dashboard_summary(
                     "published_utc": _utc_iso(int(r["published_epoch"])),
                     "published_epoch": int(r["published_epoch"]),
                     "age_min": round(max(0, now_ts - int(r["published_epoch"])) / 60.0, 1),
-                    "mentions": int(r["mention_count"]),
+                    "mentions": mentions,
+                    "merged_duplicates": max(0, mentions - 1) + child_dups,
                     "sources": srcs,
                     "relevance": str(r["relevance"]),
                     "category": str(r["category"]),
@@ -2399,32 +3057,57 @@ def build_news_dashboard_summary(
                     "abshodeh_direction": str(r["abshodeh_direction"]),
                     "impact_magnitude": float(r["impact_magnitude"]),
                     "volatility_risk": float(r["volatility_risk"]),
-                    "prob_up": r["prob_up"] if "prob_up" in r.keys() else None,
-                    "prob_down": r["prob_down"] if "prob_down" in r.keys() else None,
-                    "prob_range": r["prob_range"] if "prob_range" in r.keys() else None,
+                    "prob_up": r["prob_up"] if "prob_up" in row_keys else None,
+                    "prob_down": r["prob_down"] if "prob_down" in row_keys else None,
+                    "prob_range": r["prob_range"] if "prob_range" in row_keys else None,
                     "is_bazaar_policy": bool(r["is_bazaar_policy"]),
+                    "story_key": str(r["story_key"] or "") if "story_key" in row_keys else "",
+                    "novelty": str(r["novelty"] or "NEW_CATALYST") if "novelty" in row_keys else "NEW_CATALYST",
+                    "telegram_sent": bool(tg_ep is not None and int(tg_ep) > 0),
+                    "telegram_suppressed": bool(tg_ep is not None and int(tg_ep) < 0),
                     "impact_30m": imp_map.get(f"{primary_sym}:30m"),
                     "impact_60m": imp_map.get(f"{primary_sym}:60m"),
                     "impact_4h": imp_map.get(f"{primary_sym}:4h"),
                 }
             )
 
-        score_rows = conn.execute(
-            """
-            SELECT horizon_label, horizon_sec, symbol,
-                   COUNT(*) AS total_rows,
-                   SUM(CASE WHEN actual_outcome IN ('INCREASE', 'DECREASE', 'NO_EFFECT') THEN 1 ELSE 0 END) AS settled_rows,
-                   SUM(CASE WHEN actual_outcome = 'INCREASE' THEN 1 ELSE 0 END) AS increase_cnt,
-                   SUM(CASE WHEN actual_outcome = 'DECREASE' THEN 1 ELSE 0 END) AS decrease_cnt,
-                   SUM(CASE WHEN actual_outcome = 'NO_EFFECT' THEN 1 ELSE 0 END) AS no_effect_cnt,
-                   AVG(CASE WHEN return_bps IS NOT NULL THEN ABS(return_bps) END) AS avg_abs_bps,
-                   SUM(CASE WHEN ai_hit = 1 THEN 1 ELSE 0 END) AS ai_hits,
-                   SUM(CASE WHEN ai_hit IN (0, 1) THEN 1 ELSE 0 END) AS ai_graded
-            FROM news_market_impacts
-            GROUP BY horizon_label, horizon_sec, symbol
-            ORDER BY symbol ASC, horizon_sec ASC
-            """
-        ).fetchall()
+        if has_dedup_cols:
+            score_rows = conn.execute(
+                """
+                SELECT i.horizon_label, i.horizon_sec, i.symbol,
+                       COUNT(*) AS total_rows,
+                       SUM(CASE WHEN i.actual_outcome IN ('INCREASE', 'DECREASE', 'NO_EFFECT') THEN 1 ELSE 0 END) AS settled_rows,
+                       SUM(CASE WHEN i.actual_outcome = 'INCREASE' THEN 1 ELSE 0 END) AS increase_cnt,
+                       SUM(CASE WHEN i.actual_outcome = 'DECREASE' THEN 1 ELSE 0 END) AS decrease_cnt,
+                       SUM(CASE WHEN i.actual_outcome = 'NO_EFFECT' THEN 1 ELSE 0 END) AS no_effect_cnt,
+                       AVG(CASE WHEN i.return_bps IS NOT NULL THEN ABS(i.return_bps) END) AS avg_abs_bps,
+                       SUM(CASE WHEN i.ai_hit = 1 THEN 1 ELSE 0 END) AS ai_hits,
+                       SUM(CASE WHEN i.ai_hit IN (0, 1) THEN 1 ELSE 0 END) AS ai_graded
+                FROM news_market_impacts i
+                JOIN news_clusters c ON c.cluster_id = i.cluster_id
+                WHERE c.canonical_cluster_id IS NULL
+                  AND COALESCE(c.novelty, 'NEW_CATALYST') NOT IN ('DUPLICATE_REHASH', 'PRICE_RECAP_ONLY')
+                GROUP BY i.horizon_label, i.horizon_sec, i.symbol
+                ORDER BY i.symbol ASC, i.horizon_sec ASC
+                """
+            ).fetchall()
+        else:
+            score_rows = conn.execute(
+                """
+                SELECT horizon_label, horizon_sec, symbol,
+                       COUNT(*) AS total_rows,
+                       SUM(CASE WHEN actual_outcome IN ('INCREASE', 'DECREASE', 'NO_EFFECT') THEN 1 ELSE 0 END) AS settled_rows,
+                       SUM(CASE WHEN actual_outcome = 'INCREASE' THEN 1 ELSE 0 END) AS increase_cnt,
+                       SUM(CASE WHEN actual_outcome = 'DECREASE' THEN 1 ELSE 0 END) AS decrease_cnt,
+                       SUM(CASE WHEN actual_outcome = 'NO_EFFECT' THEN 1 ELSE 0 END) AS no_effect_cnt,
+                       AVG(CASE WHEN return_bps IS NOT NULL THEN ABS(return_bps) END) AS avg_abs_bps,
+                       SUM(CASE WHEN ai_hit = 1 THEN 1 ELSE 0 END) AS ai_hits,
+                       SUM(CASE WHEN ai_hit IN (0, 1) THEN 1 ELSE 0 END) AS ai_graded
+                FROM news_market_impacts
+                GROUP BY horizon_label, horizon_sec, symbol
+                ORDER BY symbol ASC, horizon_sec ASC
+                """
+            ).fetchall()
 
         scorecard: list[dict[str, Any]] = []
         for sr in score_rows:
@@ -2471,7 +3154,7 @@ def build_news_dashboard_summary(
             if pod_snap.get("last_run_epoch")
             else None
         ),
-        "counts": dict(counts) if counts is not None else {},
+        "counts": counts,
         "budget": {
             "utc_date": utc_date,
             "daily_cap": DEFAULT_DAILY_CALL_CAP,
@@ -2596,3 +3279,172 @@ def run_news_intel_cycle(
     }
     _atomic_write_json(latest_json_path, summary)
     return summary
+
+
+def retro_consolidate_recent_clusters(
+    db_path: Path | str = DEFAULT_NEWS_DB,
+    *,
+    lookback_sec: int = 48 * 3600,
+    now_epoch: int | None = None,
+) -> dict[str, int]:
+    """Idempotently retroactively merge duplicate & recap clusters in SQLite."""
+
+    now_ts = int(now_epoch if now_epoch is not None else time.time())
+    store = NewsIntelStore(db_path)
+    stats = {"scanned": 0, "marked_recap": 0, "merged_duplicates": 0, "downgraded_high": 0}
+
+    with store._connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT c.cluster_id, c.domain, c.canonical_title, c.canonical_body,
+                   c.tokens_json, c.published_epoch, c.mention_count,
+                   c.source_ids_json, c.is_bazaar_policy, c.needs_analysis,
+                   c.novelty, c.canonical_cluster_id,
+                   a.relevance AS analysis_relevance
+            FROM news_clusters c
+            LEFT JOIN news_analyses a ON a.cluster_id = c.cluster_id
+            WHERE c.published_epoch >= ?
+            ORDER BY c.published_epoch ASC, c.cluster_id ASC
+            """,
+            (now_ts - int(lookback_sec),),
+        ).fetchall()
+
+        primaries: list[dict[str, Any]] = []
+        for row in rows:
+            stats["scanned"] += 1
+            cid = int(row["cluster_id"])
+            title = str(row["canonical_title"] or "")
+            body = str(row["canonical_body"] or "")
+            pub_ep = int(row["published_epoch"])
+            try:
+                src_ids = list(json.loads(str(row["source_ids_json"] or "[]")))
+            except json.JSONDecodeError:
+                src_ids = []
+            try:
+                toks = set(json.loads(str(row["tokens_json"] or "[]")))
+            except json.JSONDecodeError:
+                toks = _tokenize_for_dedup(f"{title} {body[:400]}")
+
+            raw_row = conn.execute(
+                """
+                SELECT source_id, source_type, tier, reliability, language, external_id, url, raw_meta_json
+                FROM news_raw_items WHERE cluster_id = ? ORDER BY raw_id ASC LIMIT 1
+                """,
+                (cid,),
+            ).fetchone()
+            src_id = str(raw_row["source_id"]) if raw_row is not None else (str(src_ids[0]) if src_ids else "")
+            try:
+                raw_meta = json.loads(str(raw_row["raw_meta_json"])) if raw_row is not None else {}
+            except (json.JSONDecodeError, TypeError):
+                raw_meta = {}
+            if src_id.startswith("rss_gnews_") and not raw_meta.get("gnews_publisher"):
+                _, inferred_pub = _split_gnews_publisher(title)
+                if inferred_pub:
+                    raw_meta["gnews_publisher"] = inferred_pub
+
+            cand = RawNewsCandidate(
+                source_id=src_id,
+                external_id=str(raw_row["external_id"]) if raw_row is not None else str(cid),
+                domain=str(row["domain"]),
+                source_type=str(raw_row["source_type"]) if raw_row is not None else "rss",
+                tier=int(raw_row["tier"]) if raw_row is not None else 2,
+                reliability=float(raw_row["reliability"]) if raw_row is not None else 0.85,
+                language=str(raw_row["language"]) if raw_row is not None else "en",
+                url=str(raw_row["url"]) if raw_row is not None else "",
+                title=title,
+                body=body,
+                published_epoch=pub_ep,
+                raw_meta=raw_meta,
+            )
+            _, keep, is_bazaar, reason = score_relevance_and_filter(cand)
+            eff_domain = _resolve_effective_domain(cand, is_bazaar)
+
+            if not keep and reason.startswith(
+                ("price_recap_", "untrusted_gnews_publisher", "noise_")
+            ):
+                if str(row["novelty"] or "") != "PRICE_RECAP_ONLY":
+                    conn.execute(
+                        "UPDATE news_clusters SET novelty = 'PRICE_RECAP_ONLY', needs_analysis = 0 WHERE cluster_id = ?",
+                        (cid,),
+                    )
+                    stats["marked_recap"] += 1
+                if str(row["analysis_relevance"] or "") == "HIGH":
+                    conn.execute(
+                        "UPDATE news_analyses SET relevance = 'LOW' WHERE cluster_id = ?",
+                        (cid,),
+                    )
+                    stats["downgraded_high"] += 1
+                continue
+
+            if row["canonical_cluster_id"] is not None:
+                continue
+
+            concepts = _extract_concept_tokens(f"{title} {body[:160]}")
+            matched_pri: dict[str, Any] | None = None
+            for pri in primaries:
+                if _should_merge_clusters(
+                    title,
+                    toks,
+                    concepts,
+                    eff_domain,
+                    pri["title"],
+                    pri["tokens"],
+                    pri["concepts"],
+                    pri["domain"],
+                    pub_ep - pri["published_epoch"],
+                ):
+                    matched_pri = pri
+                    break
+
+            if matched_pri is not None:
+                pri_id = int(matched_pri["cluster_id"])
+                for s in src_ids:
+                    if s not in matched_pri["source_ids"]:
+                        matched_pri["source_ids"].append(s)
+                matched_pri["mention_count"] += max(1, int(row["mention_count"] or 1))
+                conn.execute(
+                    """
+                    UPDATE news_clusters
+                    SET source_ids_json = ?, mention_count = ?
+                    WHERE cluster_id = ?
+                    """,
+                    (
+                        json.dumps(matched_pri["source_ids"], ensure_ascii=False),
+                        matched_pri["mention_count"],
+                        pri_id,
+                    ),
+                )
+                conn.execute(
+                    """
+                    UPDATE news_clusters
+                    SET canonical_cluster_id = ?, novelty = 'DUPLICATE_REHASH', needs_analysis = 0
+                    WHERE cluster_id = ?
+                    """,
+                    (pri_id, cid),
+                )
+                if str(row["analysis_relevance"] or "") == "HIGH":
+                    conn.execute(
+                        "UPDATE news_analyses SET relevance = 'LOW' WHERE cluster_id = ?",
+                        (cid,),
+                    )
+                    stats["downgraded_high"] += 1
+                stats["merged_duplicates"] += 1
+            else:
+                if eff_domain != str(row["domain"]):
+                    conn.execute(
+                        "UPDATE news_clusters SET domain = ? WHERE cluster_id = ?",
+                        (eff_domain, cid),
+                    )
+                primaries.append(
+                    {
+                        "cluster_id": cid,
+                        "domain": eff_domain,
+                        "title": title,
+                        "published_epoch": pub_ep,
+                        "tokens": toks,
+                        "concepts": concepts,
+                        "source_ids": list(src_ids),
+                        "mention_count": int(row["mention_count"] or 1),
+                    }
+                )
+    return stats

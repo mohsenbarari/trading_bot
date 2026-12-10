@@ -544,7 +544,7 @@ class NewsIntelUnitTests(unittest.TestCase):
             self.assertGreater(snap_ok["horizon_bps"]["240m"], 27.5)
             self.assertLessEqual(snap_ok["horizon_bps"]["240m"], 28.0)
 
-            # Event-driven re-trigger on a newer HIGH news after 15m uses thinkingLevel="high"
+            # Event-driven re-trigger enforces 45m cooldown at t0+1100, triggers with thinkingLevel="high" once >= 2700s elapsed
             store.ingest_candidates(
                 [
                     RawNewsCandidate(
@@ -569,6 +569,9 @@ class NewsIntelUnitTests(unittest.TestCase):
                     {
                         "cluster_id": p2[0]["cluster_id"],
                         "relevance": "HIGH",
+                        "story_key": "mideast_strike_escalation",
+                        "novelty": "NEW_CATALYST",
+                        "duplicate_of_cluster_id": 0,
                         "category": "GEOPOLITICS",
                         "horizon": "IMMEDIATE",
                         "xau_direction": "BULLISH",
@@ -586,7 +589,11 @@ class NewsIntelUnitTests(unittest.TestCase):
                 ],
                 now_epoch=t0 + 1050,
             )
-            due, reason, thk = should_run_xau_strategist(news_db, now_epoch=t0 + 1100)
+            due_early, reason_early, _ = should_run_xau_strategist(news_db, now_epoch=t0 + 1100)
+            self.assertFalse(due_early)
+            self.assertEqual(reason_early, "COOLDOWN")
+
+            due, reason, thk = should_run_xau_strategist(news_db, now_epoch=t0 + 2760)
             self.assertTrue(due)
             self.assertEqual(reason, "EVENT_DRIVEN_HIGH_NEWS")
             self.assertEqual(thk, "high")
@@ -641,6 +648,568 @@ class NewsIntelUnitTests(unittest.TestCase):
             )
             self.assertEqual(pub2["sent_news"], 0)
             self.assertEqual(pub2["sent_xau"], 0)
+
+    def test_gnews_publisher_filter_and_price_recap_rejection(self) -> None:
+        src_gnews = NewsSourceSpec(
+            source_id="rss_gnews_gold",
+            domain="GLOBAL",
+            source_type="rss",
+            tier=2,
+            reliability=0.83,
+            url="https://news.google.com/rss/search?q=gold",
+            title_fa="GNews Gold",
+            language="en",
+            min_relevance=0.22,
+        )
+        rss_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel>
+          <item>
+            <title>Gold Price Tops $3,750/oz After Fed Rate Hike - BigGo Finance</title>
+            <link>https://example.com/1</link>
+            <guid>g1</guid>
+            <pubDate>Wed, 09 Dec 2026 20:55:00 GMT</pubDate>
+            <description>Gold Price Tops $3,750/oz After Fed Rate Hike BigGo Finance</description>
+          </item>
+          <item>
+            <title>Gold price slides as Fed signals 50 bps more tightening in 2027 - FXStreet</title>
+            <link>https://example.com/2</link>
+            <guid>g2</guid>
+            <pubDate>Wed, 09 Dec 2026 19:14:00 GMT</pubDate>
+            <description>Federal Reserve signals two hikes in 2027 putting pressure on gold bullion.</description>
+          </item>
+          <item>
+            <title>Gold Could Fall Before It Rallies | Michael Pento - Reuters</title>
+            <link>https://example.com/3</link>
+            <guid>g3</guid>
+            <pubDate>Wed, 09 Dec 2026 21:00:00 GMT</pubDate>
+            <description>Analyst commentary on gold price.</description>
+          </item>
+        </channel></rss>"""
+        parsed = parse_rss_xml(rss_xml, src_gnews, now_epoch=1_796_850_000)
+        self.assertEqual(len(parsed), 3)
+        self.assertEqual(parsed[1].title, "Gold price slides as Fed signals 50 bps more tightening in 2027")
+
+        _, keep_untrusted, _, r1 = score_relevance_and_filter(parsed[0])
+        self.assertFalse(keep_untrusted)
+        self.assertIn("untrusted_gnews_publisher", r1)
+
+        _, keep_trusted, _, _ = score_relevance_and_filter(parsed[1])
+        self.assertTrue(keep_trusted)
+
+        _, keep_recap, _, r3 = score_relevance_and_filter(parsed[2])
+        self.assertFalse(keep_recap)
+        self.assertIn("price_recap_en", r3)
+
+        daily_fa = RawNewsCandidate(
+            source_id="rss_donya",
+            external_id="d1",
+            domain="IRAN",
+            source_type="rss",
+            tier=1,
+            reliability=0.90,
+            language="fa",
+            url="https://donya.ir/1",
+            title="قیمت طلا و سکه امروز پنجشنبه 19 آذر 1405 / افزایش قیمت طلای 18 عیار",
+            body="جدول قیمت طلا و سکه امروز در بازار تهران اعلام شد.",
+            published_epoch=1_796_850_000,
+        )
+        _, keep_fa_recap, _, r_fa = score_relevance_and_filter(daily_fa)
+        self.assertFalse(keep_fa_recap)
+        self.assertIn("price_recap_fa", r_fa)
+
+    def test_bilingual_cross_domain_dedup_and_layer2_story_consolidation(self) -> None:
+        from core.market_intelligence.news_telegram_publisher import (
+            publish_pending_telegram_alerts,
+        )
+        from core.market_intelligence.xau_cloud_strategist import (
+            should_run_xau_strategist,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            news_db = tmp_dir / "news_intel.sqlite3"
+            env_file = tmp_dir / "tg.env"
+            env_file.write_text(
+                "GEMINI_API_KEY=k\nNEWS_TG_BOT_TOKEN=1:a\nNEWS_TG_CHANNEL_ID=ID: -100123456\n",
+                encoding="utf-8",
+            )
+            store = NewsIntelStore(news_db)
+            t0 = 1_796_842_800  # 19:00 UTC
+
+            # Cross-language / cross-source rehashes of the SAME 25bps Fed hike collapse in Layer 1
+            fed_items = [
+                RawNewsCandidate(
+                    source_id="rss_fed",
+                    external_id="fed-stmt",
+                    domain="GLOBAL",
+                    source_type="rss",
+                    tier=1,
+                    reliability=0.99,
+                    language="en",
+                    url="https://fed.gov/1",
+                    title="Federal Reserve raises interest rates by 25 bps in final meeting",
+                    body="FOMC hikes rates 25 bps and signals more tightening in 2027.",
+                    published_epoch=t0,
+                ),
+                RawNewsCandidate(
+                    source_id="rss_gnews_gold",
+                    external_id="fxs-1",
+                    domain="GLOBAL",
+                    source_type="rss",
+                    tier=2,
+                    reliability=0.83,
+                    language="en",
+                    url="https://fxstreet.com/1",
+                    title="Gold price slides as Fed raises interest rates and signals 2027 hikes",
+                    body="Spot gold fell after the Federal Reserve hike.",
+                    published_epoch=t0 + 600,
+                    raw_meta={"gnews_publisher": "FXStreet"},
+                ),
+                RawNewsCandidate(
+                    source_id="tg_khabar_fouri",
+                    external_id="kf-1",
+                    domain="IRAN",
+                    source_type="telegram_news",
+                    tier=1,
+                    reliability=0.84,
+                    language="fa",
+                    url="https://t.me/Khabar_Fouri/1",
+                    title="فوری / بانک مرکزی آمریکا نرخ بهره را 25 واحد پایه افزایش داد",
+                    body="فدرال رزرو نرخ بهره را به میزان 25 واحد پایه افزایش داد.",
+                    published_epoch=t0 + 900,
+                ),
+                RawNewsCandidate(
+                    source_id="tg_tahliil_farzad",
+                    external_id="tf-1",
+                    domain="IRAN",
+                    source_type="telegram_desk",
+                    tier=1,
+                    reliability=0.84,
+                    language="fa",
+                    url="https://t.me/tahliil_farzad/1",
+                    title="طبق پیش بینی ها نرخ بهره آمریکا با افزایش 25 صدم درصدی اعلام شد",
+                    body="نرخ بهره آمریکا 25 صدم درصد افزایش یافت.",
+                    published_epoch=t0 + 1000,
+                ),
+            ]
+            st = store.ingest_candidates(fed_items, now_epoch=t0 + 1100)
+            self.assertEqual(st["new_clusters"], 1)
+            self.assertEqual(st["merged_clusters"], 3)
+
+            # A distinct update (Warsh dovish presser) stays a separate cluster!
+            presser = RawNewsCandidate(
+                source_id="rss_forexlive",
+                external_id="fl-presser",
+                domain="GLOBAL",
+                source_type="rss",
+                tier=1,
+                reliability=0.88,
+                language="en",
+                url="https://forexlive.com/presser",
+                title="Fed Chair Warsh dovish press conference remarks weigh on Treasury yields",
+                body="Gold hits session high as Warsh sounds dovish in press conference.",
+                published_epoch=t0 + 3600,
+            )
+            st2 = store.ingest_candidates([presser], now_epoch=t0 + 3660)
+            self.assertEqual(st2["new_clusters"], 1)
+
+            # Smart coalescing: 2nd urgent batch triggers immediately and includes recent_stories
+            captured_recent: list[list[dict]] = []
+
+            def fake_gemini_dedup(clusters, *, api_key, recent_stories=None, timeout_sec=40):
+                captured_recent.append(list(recent_stories or []))
+                out = []
+                for idx, cl in enumerate(clusters):
+                    out.append(
+                        {
+                            "cluster_id": cl["cluster_id"],
+                            "relevance": "HIGH",
+                            "story_key": "fed_dec_hike_25bps" if idx == 0 else "fed_warsh_presser",
+                            "novelty": "NEW_CATALYST",
+                            "duplicate_of_cluster_id": 0,
+                            "category": "FED_MACRO",
+                            "horizon": "IMMEDIATE",
+                            "xau_direction": "BEARISH" if idx == 0 else "BULLISH",
+                            "iran_fx_direction": "NEUTRAL",
+                            "abshodeh_direction": "BEARISH" if idx == 0 else "BULLISH",
+                            "impact_magnitude": 0.80,
+                            "volatility_risk": 0.70,
+                            "confidence": 0.85,
+                            "bazaar_status_note_fa": "عادی",
+                            "summary_fa": "تحلیل خبر فدرال رزرو.",
+                        }
+                    )
+                return out, {"prompt_tokens": 200, "candidates_tokens": 100, "thoughts_tokens": 20}, None
+
+            res_ai = analyze_pending_clusters_with_gemini(
+                store, now_epoch=t0 + 3700, api_key="k", call_fn=fake_gemini_dedup
+            )
+            self.assertEqual(res_ai["analyzed"], 2)
+
+            # Now simulate an unrelatedly phrased rehash that bypasses Layer 1, caught by Layer 2
+            rehash = RawNewsCandidate(
+                source_id="rss_aljazeera",
+                external_id="aj-rehash",
+                domain="GLOBAL",
+                source_type="rss",
+                tier=2,
+                reliability=0.85,
+                language="en",
+                url="https://aljazeera.com/99",
+                title="Bullion retreats as Washington policymakers extend restrictive borrowing costs",
+                body="Bullion traders weighed tighter policy signals late Wednesday.",
+                published_epoch=t0 + 4000,
+            )
+            st3 = store.ingest_candidates([rehash], now_epoch=t0 + 4020)
+            self.assertEqual(st3["new_clusters"], 1)
+
+            def fake_gemini_dup_catch(clusters, *, api_key, recent_stories=None, timeout_sec=40):
+                captured_recent.append(list(recent_stories or []))
+                return (
+                    [
+                        {
+                            "cluster_id": clusters[0]["cluster_id"],
+                            "relevance": "HIGH",  # Even if Gemini forgot to lower relevance!
+                            "story_key": "fed_dec_hike_25bps",
+                            "novelty": "DUPLICATE_REHASH",
+                            "duplicate_of_cluster_id": 1,
+                            "category": "FED_MACRO",
+                            "horizon": "IMMEDIATE",
+                            "xau_direction": "BEARISH",
+                            "iran_fx_direction": "NEUTRAL",
+                            "abshodeh_direction": "BEARISH",
+                            "impact_magnitude": 0.70,
+                            "volatility_risk": 0.60,
+                            "confidence": 0.80,
+                            "bazaar_status_note_fa": "عادی",
+                            "summary_fa": "تکرار خبر افزایش نرخ بهره.",
+                        }
+                    ],
+                    {"prompt_tokens": 150, "candidates_tokens": 80, "thoughts_tokens": 10},
+                    None,
+                )
+
+            analyze_pending_clusters_with_gemini(
+                store,
+                now_epoch=t0 + 4050,
+                api_key="k",
+                coalesce=False,
+                call_fn=fake_gemini_dup_catch,
+            )
+            self.assertGreaterEqual(len(captured_recent[-1]), 2)
+
+            with sqlite3.connect(news_db) as conn:
+                dup_row = conn.execute(
+                    """
+                    SELECT c.canonical_cluster_id, c.novelty, a.relevance,
+                           (SELECT COUNT(*) FROM news_market_impacts i WHERE i.cluster_id = c.cluster_id)
+                    FROM news_clusters c JOIN news_analyses a ON a.cluster_id = c.cluster_id
+                    WHERE c.canonical_title LIKE 'Bullion retreats%'
+                    """
+                ).fetchone()
+            self.assertEqual(dup_row[0], 1)
+            self.assertEqual(dup_row[1], "DUPLICATE_REHASH")
+            self.assertEqual(dup_row[2], "LOW")
+            self.assertEqual(dup_row[3], 0)
+
+            # Seed an XAU Neon run right at t0+3700; duplicate rehash at t0+4050 must NOT trigger Neon!
+            with sqlite3.connect(news_db) as conn:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS xau_strategist_analyses (
+                        analysis_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        ts_epoch INTEGER NOT NULL, trigger_reason TEXT NOT NULL,
+                        model_id TEXT NOT NULL, thinking_level TEXT NOT NULL,
+                        anchor_mode TEXT NOT NULL, spot_xau_usd REAL,
+                        tokenized_gold_usd REAL, weekend_gap_bps REAL,
+                        bias_60m TEXT NOT NULL, bias_240m TEXT NOT NULL, bias_24h TEXT NOT NULL,
+                        expected_move_bps_60m REAL NOT NULL, expected_move_bps_240m REAL NOT NULL,
+                        expected_move_bps_24h REAL NOT NULL, prob_up REAL NOT NULL,
+                        prob_down REAL NOT NULL, prob_range REAL NOT NULL,
+                        confidence REAL NOT NULL, volatility_risk REAL NOT NULL,
+                        shock_band_multiplier REAL NOT NULL, priced_in_verdict TEXT NOT NULL,
+                        key_support_usd REAL, key_resistance_usd REAL, invalidation_usd REAL,
+                        headline_fa TEXT NOT NULL, reasoning_fa TEXT NOT NULL,
+                        context_json TEXT NOT NULL, raw_response_json TEXT NOT NULL,
+                        telegram_sent_epoch INTEGER, telegram_message_id TEXT
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    INSERT INTO xau_strategist_analyses (
+                        ts_epoch, trigger_reason, model_id, thinking_level, anchor_mode,
+                        bias_60m, bias_240m, bias_24h, expected_move_bps_60m,
+                        expected_move_bps_240m, expected_move_bps_24h, prob_up, prob_down,
+                        prob_range, confidence, volatility_risk, shock_band_multiplier,
+                        priced_in_verdict, headline_fa, reasoning_fa, context_json, raw_response_json
+                    ) VALUES (?, 'INITIAL', 'm', 'medium', 'SPOT', 'BEARISH', 'BEARISH', 'BEARISH',
+                              -15, -20, -25, 0.2, 0.6, 0.2, 0.7, 0.6, 1.15, 'FRESH_CATALYST',
+                              'تیتر', 'دلیل', '{}', '{}')
+                    """,
+                    (t0 + 3700,),
+                )
+            due_dup, reason_dup, _ = should_run_xau_strategist(news_db, now_epoch=t0 + 6800)
+            self.assertFalse(due_dup)
+            self.assertEqual(reason_dup, "COOLDOWN")
+
+            # Layer-3 Telegram pre-send guard + ID: prefix stripping
+            sent_texts: list[str] = []
+            pub = publish_pending_telegram_alerts(
+                news_db,
+                env_path=env_file,
+                now_epoch=t0 + 4100,
+                send_fn=lambda tok, ch, txt: (sent_texts.append(f"{ch}:{txt}") or True, str(len(sent_texts))),
+            )
+            self.assertEqual(pub["sent_news"], 2)  # Fed hike + Warsh presser (NOT the rehash!)
+            self.assertEqual(pub["sent_xau"], 1)
+            self.assertTrue(all(x.startswith("-100123456:") for x in sent_texts))
+
+    def test_smart_batch_coalescing_and_layer3_suppression_and_dashboard_filters(self) -> None:
+        from core.market_intelligence.news_telegram_publisher import (
+            publish_pending_telegram_alerts,
+        )
+        from core.market_intelligence.pod_dashboard_html import (
+            render_pod_scenarios_page,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            news_db = tmp_dir / "news_intel.sqlite3"
+            env_file = tmp_dir / "tg.env"
+            env_file.write_text(
+                "GEMINI_API_KEY=k\nNEWS_TG_BOT_TOKEN=1:a\nNEWS_TG_CHANNEL_ID=-1001\n",
+                encoding="utf-8",
+            )
+            store = NewsIntelStore(news_db)
+            t0 = 1_796_842_800
+
+            # Single non-urgent item waits to form a bigger batch!
+            low_urgency = RawNewsCandidate(
+                source_id="rss_donya",
+                external_id="d-low-1",
+                domain="IRAN",
+                source_type="rss",
+                tier=2,
+                reliability=0.80,
+                language="fa",
+                url="https://donya.ir/low1",
+                title="نشست بررسی نرخ تورم و سیاست نقدینگی در اتاق بازرگانی برگزار شد",
+                body="کارشناسان درباره تورم و نقدینگی گفتگو کردند.",
+                published_epoch=t0,
+            )
+            store.ingest_candidates([low_urgency], now_epoch=t0 + 10)
+            wait_res = analyze_pending_clusters_with_gemini(
+                store, now_epoch=t0 + 60, api_key="k", call_fn=lambda c, **kw: ([], {}, None)
+            )
+            self.assertEqual(wait_res["status"], "BATCHING_WAIT")
+            self.assertEqual(wait_res["calls"], 0)
+
+            # Once >= 18m elapsed, coalescer flushes even a single item
+            flush_res = analyze_pending_clusters_with_gemini(
+                store,
+                now_epoch=t0 + 1200,
+                api_key="k",
+                call_fn=lambda c, **kw: (
+                    [
+                        {
+                            "cluster_id": c[0]["cluster_id"],
+                            "relevance": "MEDIUM",
+                            "story_key": "tehran_chamber_inflation",
+                            "novelty": "NEW_CATALYST",
+                            "duplicate_of_cluster_id": 0,
+                            "category": "IRAN_FX_POLICY",
+                            "horizon": "INTRADAY",
+                            "xau_direction": "NEUTRAL",
+                            "iran_fx_direction": "NEUTRAL",
+                            "abshodeh_direction": "NEUTRAL",
+                            "impact_magnitude": 0.4,
+                            "volatility_risk": 0.3,
+                            "confidence": 0.7,
+                            "bazaar_status_note_fa": "عادی",
+                            "summary_fa": "بررسی تورم و نقدینگی در اتاق بازرگانی.",
+                        }
+                    ],
+                    {"prompt_tokens": 100, "candidates_tokens": 50, "thoughts_tokens": 10},
+                    None,
+                ),
+            )
+            self.assertEqual(flush_res["status"], "OK")
+            self.assertEqual(flush_res["calls"], 1)
+
+            # Test Layer-3 Telegram guard directly when two HIGH items share story_key or >90m XAU cooldown
+            c_hi1 = RawNewsCandidate(
+                source_id="rss_bbc_me",
+                external_id="bbc-1",
+                domain="GLOBAL",
+                source_type="rss",
+                tier=1,
+                reliability=0.90,
+                language="en",
+                url="https://bbc.co.uk/1",
+                title="EU imposes sweeping energy sanctions on Gulf shipping routes",
+                body="Sanctions package targets tankers and port insurance.",
+                published_epoch=t0 + 1300,
+            )
+            c_hi2 = RawNewsCandidate(
+                source_id="rss_aljazeera",
+                external_id="aj-2",
+                domain="GLOBAL",
+                source_type="rss",
+                tier=2,
+                reliability=0.85,
+                language="en",
+                url="https://aj.com/2",
+                title="Bullion surges after crude oil insurers halt Hormuz transit",
+                body="Gold rallied as maritime insurance withdrawals disrupted crude supply.",
+                published_epoch=t0 + 1400,
+            )
+            store.ingest_candidates([c_hi1, c_hi2], now_epoch=t0 + 1420)
+            p_rows = store.fetch_pending_clusters(now_epoch=t0 + 1430)
+            store.save_analyses(
+                [
+                    {
+                        "cluster_id": p_rows[0]["cluster_id"],
+                        "relevance": "HIGH",
+                        "story_key": "eu_maritime_sanctions",
+                        "novelty": "NEW_CATALYST",
+                        "duplicate_of_cluster_id": 0,
+                        "category": "GEOPOLITICS",
+                        "horizon": "INTRADAY",
+                        "xau_direction": "BULLISH",
+                        "iran_fx_direction": "NEUTRAL",
+                        "abshodeh_direction": "BULLISH",
+                        "impact_magnitude": 0.78,
+                        "volatility_risk": 0.72,
+                        "confidence": 0.85,
+                        "bazaar_status_note_fa": "عادی",
+                        "summary_fa": "تحریم جدید انرژی اروپا.",
+                    },
+                    {
+                        "cluster_id": p_rows[1]["cluster_id"],
+                        "relevance": "HIGH",
+                        "story_key": "eu_maritime_sanctions",
+                        "novelty": "MATERIAL_UPDATE",
+                        "duplicate_of_cluster_id": 0,
+                        "category": "GEOPOLITICS",
+                        "horizon": "INTRADAY",
+                        "xau_direction": "BULLISH",
+                        "iran_fx_direction": "NEUTRAL",
+                        "abshodeh_direction": "BULLISH",
+                        "impact_magnitude": 0.76,
+                        "volatility_risk": 0.70,
+                        "confidence": 0.82,
+                        "bazaar_status_note_fa": "عادی",
+                        "summary_fa": "تکمیل خبر تحریم دریایی.",
+                    },
+                ],
+                now_epoch=t0 + 1440,
+            )
+            sent: list[str] = []
+            tg_res = publish_pending_telegram_alerts(
+                news_db,
+                env_path=env_file,
+                now_epoch=t0 + 1500,
+                send_fn=lambda tok, ch, txt: (sent.append(txt) or True, str(len(sent))),
+            )
+            self.assertEqual(tg_res["sent_news"], 1)
+            self.assertEqual(tg_res["suppressed_news"], 1)
+
+            dash_sum = build_news_dashboard_summary(news_db, as_of_epoch=t0 + 1500)
+            self.assertIn("high_unique", dash_sum["counts"])
+            self.assertIn("telegram_suppressed_count", dash_sum["counts"])
+            html_doc = render_pod_scenarios_page(
+                "/pod-scenarios/data.json",
+                {
+                    "available": True,
+                    "schema_version": "pod_bus_v2",
+                    "horizons": {"60m": {"horizon": "60m", "scenarios": []}},
+                    "news_intel": dash_sum,
+                },
+            )
+            self.assertIn("pod-news-filter-bar", html_doc)
+            self.assertIn("data-news-rel", html_doc)
+            self.assertIn("data-news-dom", html_doc)
+            self.assertIn("data-news-tg", html_doc)
+
+    def test_bazaar_closure_stays_distinct_from_general_holiday_and_session_wraps_filtered(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            news_db = Path(tmp) / "news_intel.sqlite3"
+            store = NewsIntelStore(news_db)
+            t0 = 1_796_810_000
+
+            items = [
+                RawNewsCandidate(
+                    source_id="rss_forexlive",
+                    external_id="fl-wrap",
+                    domain="GLOBAL",
+                    source_type="rss",
+                    tier=1,
+                    reliability=0.88,
+                    language="en",
+                    url="https://forexlive.com/wrap",
+                    title="investingLive European session wrap: Dollar holds steady, tech jitters linger as Fed looms",
+                    body="FOMC preview: Fed rate decision ahead, interest rate expectations mixed.",
+                    published_epoch=t0,
+                ),
+                RawNewsCandidate(
+                    source_id="tg_entekhab_ir",
+                    external_id="ent-breakfast",
+                    domain="IRAN",
+                    source_type="telegram_news",
+                    tier=1,
+                    reliability=0.88,
+                    language="fa",
+                    url="https://t.me/entekhab_ir/1",
+                    title="#صبحانه_خبری ، 19 آذر 1405؛ از پیام رهبر انقلاب تا دلار و طلا",
+                    body="مرور اخبار صبحگاهی دلار و بازار.",
+                    published_epoch=t0 + 60,
+                ),
+                RawNewsCandidate(
+                    source_id="tg_entekhab_ir",
+                    external_id="ent-holiday",
+                    domain="IRAN",
+                    source_type="telegram_news",
+                    tier=1,
+                    reliability=0.88,
+                    language="fa",
+                    url="https://t.me/entekhab_ir/2",
+                    title="عسگری دبیر کمیته انرژی کشور: دستور تعطیلی حداقل سه روزه استان تهران صادر شد",
+                    body="به دلیل صرفه جویی انرژی دستور تعطیلی حداقل سه روزه ادارات استان تهران صادر شد.",
+                    published_epoch=t0 + 120,
+                ),
+                RawNewsCandidate(
+                    source_id="tg_tahliil_farzad",
+                    external_id="tf-bazaar",
+                    domain="IRAN",
+                    source_type="telegram_desk",
+                    tier=1,
+                    reliability=0.84,
+                    language="fa",
+                    url="https://t.me/tahliil_farzad/11",
+                    title="اطلاعیه تعطیلی بازار طلای تهران در روزهای شنبه و یکشنبه",
+                    body="بازار طلای تهران به اعلام اتحادیه طلا روزهای شنبه و یکشنبه تعطیل است.",
+                    published_epoch=t0 + 180,
+                ),
+                RawNewsCandidate(
+                    source_id="tg_khabar_fouri",
+                    external_id="kf-hike",
+                    domain="IRAN",
+                    source_type="telegram_news",
+                    tier=1,
+                    reliability=0.84,
+                    language="fa",
+                    url="https://t.me/Khabar_Fouri/239",
+                    title="بانک مرکزی آمریکا نرخ بهره را به میزان 25 واحد پایه افزایش داد",
+                    body="فدرال رزرو نرخ بهره را ۲۵ واحد پایه بالا برد.",
+                    published_epoch=t0 + 240,
+                ),
+            ]
+            st = store.ingest_candidates(items, now_epoch=t0 + 300)
+            # Wrap & breakfast dropped by CPU filter; holiday, bazaar closure, and Fed hike each stay distinct!
+            self.assertEqual(st["kept_new"], 3)
+            self.assertEqual(st["new_clusters"], 3)
+            self.assertEqual(st["merged_clusters"], 0)
 
 
 if __name__ == "__main__":

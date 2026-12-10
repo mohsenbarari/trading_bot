@@ -323,6 +323,56 @@ a:hover { text-decoration: underline; }
 .pod-v2-delta { margin: 8px 0 0; font-size: 11px; color: var(--pod-muted); }
 .pod-delta-good { color: #a7f3d0; }
 .pod-delta-bad { color: #fecdd3; }
+.pod-news-toolbar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 10px; }
+.pod-news-pill {
+  cursor: pointer;
+  border-radius: 999px;
+  border: 1px solid var(--pod-line);
+  background: var(--pod-card-2);
+  color: var(--pod-muted);
+  padding: 4px 12px;
+  font-family: inherit;
+  font-size: 11px;
+}
+.pod-news-pill.is-active {
+  border-color: rgba(56, 189, 248, 0.65);
+  background: rgba(56, 189, 248, 0.16);
+  color: #bae6fd;
+}
+.pod-news-sep { width: 1px; height: 18px; background: var(--pod-line); margin: 0 2px; }
+.pod-rel-badge {
+  display: inline-block;
+  border-radius: 999px;
+  padding: 1px 8px;
+  font-size: 10px;
+  font-weight: 700;
+  border: 1px solid var(--pod-line);
+  margin-inline-end: 4px;
+}
+.pod-rel-high { color: #fecdd3; border-color: rgba(251, 113, 133, 0.55); background: rgba(251, 113, 133, 0.16); }
+.pod-rel-medium { color: #fde68a; border-color: rgba(251, 191, 36, 0.45); background: rgba(251, 191, 36, 0.14); }
+.pod-rel-low { color: #bae6fd; border-color: rgba(56, 189, 248, 0.45); background: rgba(56, 189, 248, 0.12); }
+.pod-rel-noise { color: #94a3b8; border-color: rgba(148, 163, 184, 0.35); background: rgba(148, 163, 184, 0.10); }
+.pod-tg-badge {
+  display: inline-block;
+  border-radius: 999px;
+  padding: 1px 7px;
+  font-size: 10px;
+  color: #a7f3d0;
+  border: 1px solid rgba(52, 211, 153, 0.45);
+  background: rgba(16, 185, 129, 0.14);
+  margin-inline-end: 4px;
+}
+.pod-dup-badge {
+  display: inline-block;
+  border-radius: 999px;
+  padding: 1px 7px;
+  font-size: 10px;
+  color: #cbd5e1;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: rgba(148, 163, 184, 0.10);
+  margin-inline-end: 4px;
+}
 .pod-unavailable { border: 1px dashed rgba(251, 191, 36, 0.45); background: rgba(251, 191, 36, 0.08); border-radius: 16px; padding: 18px; }
 .pod-unavailable h2 { margin: 0 0 6px; font-size: 16px; }
 .pod-unavailable p { margin: 0 0 10px; color: var(--pod-muted); font-size: 13px; }
@@ -391,7 +441,11 @@ POD_SCENARIOS_JS = r"""
   var BACK_URL = backLink ? (backLink.getAttribute("href") || "./bubble-shadow") : "./bubble-shadow";
   var INITIAL_DATA = __INITIAL_DATA__;
 
-  var state = { payload: INITIAL_DATA, horizon: "" };
+  var state = {
+    payload: INITIAL_DATA,
+    horizon: "",
+    newsFilter: { relevance: "NON_NOISE", domain: "ALL", telegramOnly: false }
+  };
 
   function esc(value) {
     return String(value === null || value === undefined ? "" : value)
@@ -1060,6 +1114,103 @@ POD_SCENARIOS_JS = r"""
     return '<span class="pod-hit-none">در انتظار</span>';
   }
 
+  function filterNewsItems(feed) {
+    var flt = state.newsFilter || { relevance: "NON_NOISE", domain: "ALL", telegramOnly: false };
+    var out = [];
+    for (var i = 0; i < feed.length; i += 1) {
+      var item = feed[i];
+      var rel = String(item.relevance || "LOW").toUpperCase();
+      if (flt.relevance === "NON_NOISE") {
+        if (rel === "NOISE") { continue; }
+      } else if (flt.relevance && flt.relevance !== "ALL") {
+        if (rel !== flt.relevance) { continue; }
+      }
+      if (flt.domain && flt.domain !== "ALL" && String(item.domain || "") !== flt.domain) {
+        continue;
+      }
+      if (flt.telegramOnly && !item.telegram_sent) {
+        continue;
+      }
+      out.push(item);
+    }
+    return out;
+  }
+
+  function renderNewsFeedSection(news) {
+    var feed = news && news.recent_feed ? news.recent_feed : [];
+    var flt = state.newsFilter || { relevance: "NON_NOISE", domain: "ALL", telegramOnly: false };
+    var filtered = filterNewsItems(feed);
+
+    var relPills = [
+      ["NON_NOISE", "همه معتبر"],
+      ["HIGH", "🔴 مهم (HIGH)"],
+      ["MEDIUM", "🟡 متوسط (MEDIUM)"],
+      ["LOW", "🔵 کم‌اثر (LOW)"],
+      ["NOISE", "⚪ نویز (NOISE)"]
+    ];
+    var domPills = [
+      ["ALL", "همه"],
+      ["GLOBAL", "🌍 جهانی"],
+      ["IRAN", "🇮🇷 ایران"]
+    ];
+
+    var html = '<div class="pod-news-toolbar" id="pod-news-filter-bar">';
+    for (var r = 0; r < relPills.length; r += 1) {
+      var rKey = relPills[r][0];
+      html += '<button type="button" class="pod-news-pill' + (flt.relevance === rKey ? " is-active" : "") + '" data-news-rel="' + esc(rKey) + '">' + esc(relPills[r][1]) + "</button>";
+    }
+    html += '<span class="pod-news-sep"></span>';
+    for (var d = 0; d < domPills.length; d += 1) {
+      var dKey = domPills[d][0];
+      html += '<button type="button" class="pod-news-pill' + (flt.domain === dKey ? " is-active" : "") + '" data-news-dom="' + esc(dKey) + '">' + esc(domPills[d][1]) + "</button>";
+    }
+    html += '<span class="pod-news-sep"></span>';
+    html += '<button type="button" class="pod-news-pill' + (flt.telegramOnly ? " is-active" : "") + '" data-news-tg="1">📨 فقط ارسال‌شده به تلگرام</button>';
+    html += '<span class="pod-panel-sub" style="margin:0;margin-inline-start:auto">نمایش ' + faNumber(filtered.length, 0) + " از " + faNumber(feed.length, 0) + " خبر یکتا</span>";
+    html += "</div>";
+
+    html += '<div class="pod-table-wrap"><table class="pod-table"><thead><tr>';
+    html += "<th>حوزه / سطح</th><th>عنوان و تحلیل Gemini 4</th><th>جهت پیش‌بینی</th><th>شدت / ریسک</th><th>اثر ۳۰دقیقه</th><th>اثر ۶۰دقیقه</th>";
+    html += "</tr></thead><tbody>";
+    if (!filtered.length) {
+      html += '<tr><td colspan="6" class="pod-empty">خبری با فیلتر انتخاب‌شده یافت نشد.</td></tr>';
+    }
+    var relClass = { HIGH: "pod-rel-high", MEDIUM: "pod-rel-medium", LOW: "pod-rel-low", NOISE: "pod-rel-noise" };
+    for (var f = 0; f < filtered.length; f += 1) {
+      var item = filtered[f];
+      var predDir = item.domain === "GLOBAL" ? item.xau_direction : item.abshodeh_direction;
+      var rel = String(item.relevance || "LOW").toUpperCase();
+      var mergedDups = Number(item.merged_duplicates || 0);
+      var srcList = item.sources || [];
+      var novelty = String(item.novelty || "NEW_CATALYST").toUpperCase();
+      var badges = '<span class="pod-rel-badge ' + (relClass[rel] || "pod-rel-low") + '">' + esc(rel) + "</span>";
+      if (novelty === "MATERIAL_UPDATE") {
+        badges += '<span class="pod-dup-badge">🔄 تحول جدید</span>';
+      } else if (novelty === "NEW_CATALYST") {
+        badges += '<span class="pod-dup-badge">تازه</span>';
+      }
+      if (item.telegram_sent) {
+        badges += '<span class="pod-tg-badge">📨 تلگرام</span>';
+      }
+      if (mergedDups > 0) {
+        badges += '<span class="pod-dup-badge">+' + faNumber(mergedDups, 0) + " تکراری ادغام‌شده</span>";
+      } else if (srcList.length > 1) {
+        badges += '<span class="pod-dup-badge">' + faNumber(srcList.length, 0) + " منبع</span>";
+      }
+
+      html += "<tr>";
+      html += "<td>" + esc(item.domain === "GLOBAL" ? "جهانی" : "ایران") + '<br><span style="font-size:10px;color:var(--pod-muted)">' + esc(item.category || "") + "</span></td>";
+      html += '<td style="white-space:normal;min-width:260px;max-width:460px"><div style="margin-bottom:3px">' + badges + '</div><div style="font-weight:600">' + esc(item.title || "") + '</div><div style="font-size:11px;color:var(--pod-muted)">' + esc(item.summary_fa || "") + "</div></td>";
+      html += "<td>" + esc(predDir || "NEUTRAL") + (item.bazaar_status_note_fa ? ('<br><span style="font-size:10px;color:#fbbf24">' + esc(item.bazaar_status_note_fa) + "</span>") : "") + "</td>";
+      html += '<td class="is-num">' + faPct(item.impact_magnitude || 0, 0) + " / " + faPct(item.volatility_risk || 0, 0) + "</td>";
+      html += "<td>" + renderNewsOutcomeBadge(item.impact_30m) + "</td>";
+      html += "<td>" + renderNewsOutcomeBadge(item.impact_60m) + "</td>";
+      html += "</tr>";
+    }
+    html += "</tbody></table></div>";
+    return html;
+  }
+
   function renderNewsIntelPanel(news) {
     if (!news || news.available !== true) { return ""; }
     var counts = news.counts || {};
@@ -1068,11 +1219,16 @@ POD_SCENARIOS_JS = r"""
     var iPod = news.iran_news_pod || {};
     var html = '<h2 class="pod-section-title">رادار اخبار زنده و کارنامه اثرگذاری بازار (Gemini 4 Hydrogen)</h2>';
     html += '<section class="pod-panel" id="pod-news-intel-panel">';
-    html += '<p class="pod-panel-sub">پایش پیوسته کانال‌های تلگرام و منابع خبری معتبر + ثبت تاریخی اثر افزایش/کاهش/بی‌اثری روی طلا و دلار</p>';
+    html += '<p class="pod-panel-sub">پایش پیوسته کانال‌های تلگرام و منابع خبری معتبر + ضدتکرار سه‌لایه + ثبت تاریخی اثر افزایش/کاهش/بی‌اثری روی طلا و دلار</p>';
+    var uniqueLabel = counts.high_unique !== undefined
+      ? (faNumber(counts.high_unique || 0, 0) + " / " + faNumber(counts.medium_unique || 0, 0) + " / " + faNumber(counts.low_unique || 0, 0))
+      : faNumber(counts.analysis_total || 0, 0);
     html += renderMetricGrid([
       ["کل خبر خام / مرتبط", faNumber(counts.raw_total || 0, 0) + " / " + faNumber(counts.raw_kept || 0, 0)],
-      ["تحلیل‌شده (Gemini 4)", faNumber(counts.analysis_total || 0, 0)],
-      ["مصرف API امروز", faNumber(budget.calls_today || 0, 0) + " / " + faNumber(budget.daily_cap || 250, 0)],
+      ["اخبار یکتا (مهم / متوسط / کم)", uniqueLabel],
+      ["تکراری حذف/ادغام‌شده", faNumber(counts.duplicates_merged || 0, 0)],
+      ["ارسال‌شده به تلگرام", faNumber(counts.telegram_sent_count || 0, 0)],
+      ["مصرف API امروز", faNumber(budget.calls_today || 0, 0) + " / " + faNumber(budget.daily_cap || 45, 0)],
       ["ضریب شوک فعال", faNumber(news.combined_shock_multiplier || 1.0, 2) + "×"],
       ["بازار طلای تهران", iPod.bazaar_closure_alert ? "هشدار تعطیلی/محدودیت" : "عادی"],
       ["آخرین رصد (UTC)", news.last_run_utc || MISSING]
@@ -1150,26 +1306,7 @@ POD_SCENARIOS_JS = r"""
       html += "</tbody></table></div>";
     }
 
-    var feed = news.recent_feed || [];
-    html += '<div class="pod-table-wrap"><table class="pod-table"><thead><tr>';
-    html += "<th>حوزه</th><th>عنوان و تحلیل Gemini 4</th><th>جهت پیش‌بینی</th><th>شدت / ریسک</th><th>اثر ۳۰دقیقه</th><th>اثر ۶۰دقیقه</th>";
-    html += "</tr></thead><tbody>";
-    if (!feed.length) {
-      html += '<tr><td colspan="6" class="pod-empty">هنوز خبر تحلیل‌شده‌ای ثبت نشده است.</td></tr>';
-    }
-    for (var f = 0; f < feed.length; f += 1) {
-      var item = feed[f];
-      var predDir = item.domain === "GLOBAL" ? item.xau_direction : item.abshodeh_direction;
-      html += "<tr>";
-      html += "<td>" + esc(item.domain === "GLOBAL" ? "جهانی" : "ایران") + "<br><span style=\"font-size:10px;color:var(--pod-muted)\">" + esc(item.category || "") + "</span></td>";
-      html += '<td style="white-space:normal;min-width:260px;max-width:440px"><div style="font-weight:600">' + esc(item.title || "") + '</div><div style="font-size:11px;color:var(--pod-muted)">' + esc(item.summary_fa || "") + "</div></td>";
-      html += "<td>" + esc(predDir || "NEUTRAL") + (item.bazaar_status_note_fa ? ('<br><span style="font-size:10px;color:#fbbf24">' + esc(item.bazaar_status_note_fa) + "</span>") : "") + "</td>";
-      html += '<td class="is-num">' + faPct(item.impact_magnitude || 0, 0) + " / " + faPct(item.volatility_risk || 0, 0) + "</td>";
-      html += "<td>" + renderNewsOutcomeBadge(item.impact_30m) + "</td>";
-      html += "<td>" + renderNewsOutcomeBadge(item.impact_60m) + "</td>";
-      html += "</tr>";
-    }
-    html += "</tbody></table></div>";
+    html += '<div id="pod-news-feed-section">' + renderNewsFeedSection(news) + "</div>";
     html += "</section>";
     return html;
   }
@@ -1259,11 +1396,34 @@ POD_SCENARIOS_JS = r"""
     if (body) {
       body.addEventListener("click", function (event) {
         var target = event.target;
-        if (!target || !target.getAttribute) { return; }
-        var horizon = target.getAttribute("data-horizon");
-        if (!horizon) { return; }
-        state.horizon = horizon;
-        renderBody(state.payload);
+        if (!target || !target.closest) { return; }
+        var btn = target.closest("[data-horizon], [data-news-rel], [data-news-dom], [data-news-tg]");
+        if (!btn) { return; }
+        var horizon = btn.getAttribute("data-horizon");
+        if (horizon) {
+          state.horizon = horizon;
+          renderBody(state.payload);
+          return;
+        }
+        var relVal = btn.getAttribute("data-news-rel");
+        if (relVal) {
+          state.newsFilter.relevance = relVal;
+          var sec = document.getElementById("pod-news-feed-section");
+          if (sec && state.payload) { sec.innerHTML = renderNewsFeedSection(state.payload.news_intel || {}); }
+          return;
+        }
+        var domVal = btn.getAttribute("data-news-dom");
+        if (domVal) {
+          state.newsFilter.domain = domVal;
+          var secDom = document.getElementById("pod-news-feed-section");
+          if (secDom && state.payload) { secDom.innerHTML = renderNewsFeedSection(state.payload.news_intel || {}); }
+          return;
+        }
+        if (btn.getAttribute("data-news-tg")) {
+          state.newsFilter.telegramOnly = !state.newsFilter.telegramOnly;
+          var secTg = document.getElementById("pod-news-feed-section");
+          if (secTg && state.payload) { secTg.innerHTML = renderNewsFeedSection(state.payload.news_intel || {}); }
+        }
       });
     }
   }

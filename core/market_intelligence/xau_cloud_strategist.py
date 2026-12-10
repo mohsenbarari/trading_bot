@@ -57,7 +57,7 @@ XAU_NEON_DAILY_CAP = 36
 XAU_NEON_HOURLY_CAP = 6
 XAU_WEEKDAY_INTERVAL_SEC = 3600
 XAU_WEEKEND_INTERVAL_SEC = 10800
-XAU_EVENT_COOLDOWN_SEC = 900
+XAU_EVENT_COOLDOWN_SEC = 2700
 XAU_FRESHNESS_SEC = 4 * 3600
 XAU_COT_CACHE_SEC = 12 * 3600
 XAU_HTTP_TIMEOUT_SEC = 9
@@ -578,8 +578,18 @@ def load_local_xau_ta_and_calendar(
         try:
             conn = sqlite3.connect(f"file:{db_p}?mode=ro", uri=True)
             conn.row_factory = sqlite3.Row
+            cluster_cols = {
+                str(r[1])
+                for r in conn.execute("PRAGMA table_info(news_clusters)").fetchall()
+            }
+            dedup_sql = (
+                " AND c.canonical_cluster_id IS NULL "
+                "AND COALESCE(c.novelty, 'NEW_CATALYST') NOT IN ('DUPLICATE_REHASH', 'PRICE_RECAP_ONLY')"
+                if ("canonical_cluster_id" in cluster_cols and "novelty" in cluster_cols)
+                else ""
+            )
             rows = conn.execute(
-                """
+                f"""
                 SELECT c.domain, c.published_epoch, c.canonical_title,
                        a.relevance, a.category, a.xau_direction,
                        a.impact_magnitude, a.volatility_risk, a.summary_fa
@@ -588,6 +598,7 @@ def load_local_xau_ta_and_calendar(
                 WHERE a.relevance IN ('HIGH', 'MEDIUM')
                   AND c.published_epoch >= ?
                   AND (c.domain = 'GLOBAL' OR a.category IN ('GEOPOLITICS', 'FED_MACRO'))
+                  {dedup_sql}
                 ORDER BY CASE WHEN a.relevance = 'HIGH' THEN 0 ELSE 1 END,
                          a.impact_magnitude DESC, c.published_epoch DESC
                 LIMIT 8
@@ -666,16 +677,57 @@ def should_run_xau_strategist(
 
         # Event-driven HIGH global/geopolitical news check
         if elapsed >= XAU_EVENT_COOLDOWN_SEC:
-            new_high = conn.execute(
-                """
-                SELECT COUNT(*) FROM news_clusters c
-                JOIN news_analyses a ON a.cluster_id = c.cluster_id
-                WHERE a.analyzed_epoch > ?
-                  AND a.relevance = 'HIGH'
-                  AND (c.domain = 'GLOBAL' OR a.category IN ('GEOPOLITICS', 'FED_MACRO'))
-                """,
-                (last_ts,),
-            ).fetchone()[0]
+            cluster_cols = {
+                str(r[1])
+                for r in conn.execute("PRAGMA table_info(news_clusters)").fetchall()
+            }
+            has_dedup = (
+                "canonical_cluster_id" in cluster_cols
+                and "novelty" in cluster_cols
+                and "story_key" in cluster_cols
+            )
+            if has_dedup:
+                new_high = conn.execute(
+                    """
+                    SELECT COUNT(*) FROM news_clusters c
+                    JOIN news_analyses a ON a.cluster_id = c.cluster_id
+                    WHERE a.analyzed_epoch > ?
+                      AND a.relevance = 'HIGH'
+                      AND c.published_epoch >= ?
+                      AND (c.domain = 'GLOBAL' OR a.category IN ('GEOPOLITICS', 'FED_MACRO'))
+                      AND c.canonical_cluster_id IS NULL
+                      AND COALESCE(c.novelty, 'NEW_CATALYST') IN ('NEW_CATALYST', 'MATERIAL_UPDATE')
+                      AND (
+                          COALESCE(c.novelty, 'NEW_CATALYST') = 'MATERIAL_UPDATE'
+                          OR COALESCE(c.story_key, '') = ''
+                          OR NOT EXISTS (
+                              SELECT 1 FROM news_clusters p
+                              JOIN news_analyses pa ON pa.cluster_id = p.cluster_id
+                              WHERE p.story_key = c.story_key
+                                AND p.cluster_id != c.cluster_id
+                                AND pa.analyzed_epoch <= ?
+                                AND p.published_epoch >= ?
+                          )
+                      )
+                    """,
+                    (
+                        last_ts,
+                        now_epoch - 3 * 3600,
+                        last_ts,
+                        last_ts - 18 * 3600,
+                    ),
+                ).fetchone()[0]
+            else:
+                new_high = conn.execute(
+                    """
+                    SELECT COUNT(*) FROM news_clusters c
+                    JOIN news_analyses a ON a.cluster_id = c.cluster_id
+                    WHERE a.analyzed_epoch > ?
+                      AND a.relevance = 'HIGH'
+                      AND (c.domain = 'GLOBAL' OR a.category IN ('GEOPOLITICS', 'FED_MACRO'))
+                    """,
+                    (last_ts,),
+                ).fetchone()[0]
             if int(new_high or 0) > 0:
                 return True, "EVENT_DRIVEN_HIGH_NEWS", "high"
     finally:
@@ -795,7 +847,7 @@ def _call_gemini_neon(
             "generationConfig": {
                 "responseMimeType": "application/json",
                 "responseSchema": _xau_neon_response_schema(),
-                "maxOutputTokens": 4096,
+                "maxOutputTokens": 8192,
                 "thinkingConfig": {"thinkingLevel": str(thinking_level or "medium")},
             },
         },

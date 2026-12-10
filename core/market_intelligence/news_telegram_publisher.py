@@ -13,19 +13,29 @@ import html
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import time
 from typing import Any, Callable, Mapping
 import urllib.error
 import urllib.request
 
-from core.market_intelligence.news_intel import DEFAULT_NEWS_DB, DEFAULT_NEWS_ENV_PATH
+from core.market_intelligence.news_intel import (
+    DEFAULT_NEWS_DB,
+    DEFAULT_NEWS_ENV_PATH,
+    _extract_concept_tokens,
+    _should_merge_clusters,
+    _tokenize_for_dedup,
+)
 
 TEHRAN_TZ = timezone(timedelta(hours=3, minutes=30))
 DEFAULT_HTTP_TIMEOUT_SEC = 12
 MAX_HIGH_NEWS_PER_CYCLE = 4
-HIGH_NEWS_MAX_AGE_SEC = 6 * 3600
+HIGH_NEWS_MAX_AGE_SEC = 4 * 3600
+TELEGRAM_DEDUP_LOOKBACK_SEC = 18 * 3600
+TELEGRAM_STORY_UPDATE_MIN_GAP_SEC = 3600
 XAU_ROUTINE_SEND_INTERVAL_SEC = 4 * 3600
+XAU_EVENT_TELEGRAM_COOLDOWN_SEC = 5400
 
 _DIR_LABEL_FA = {
     "BULLISH": "📈 صعودی",
@@ -107,6 +117,7 @@ def load_telegram_news_config(
                     channel_id = val
         except OSError:
             pass
+    channel_id = re.sub(r"(?i)^id\s*:\s*", "", channel_id).strip()
     return token, channel_id
 
 
@@ -129,6 +140,11 @@ def format_high_news_telegram_html(row: Mapping[str, Any]) -> str:
     except json.JSONDecodeError:
         srcs = []
     src_txt = ", ".join(str(s) for s in srcs[:3]) or "منبع خبری"
+    mention_cnt = int(row.get("mention_count") or 1)
+    if mention_cnt > 1:
+        src_txt = f"{src_txt} ({mention_cnt} منبع)"
+    novelty = str(row.get("novelty") or "").upper()
+    novelty_tag = " · 🔄 تحول جدید" if novelty == "MATERIAL_UPDATE" else ""
 
     title = html.escape(str(row.get("canonical_title") or "")[:200])
     summary = html.escape(str(row.get("summary_fa") or "")[:360])
@@ -145,7 +161,7 @@ def format_high_news_telegram_html(row: Mapping[str, Any]) -> str:
     bazaar_note = html.escape(str(row.get("bazaar_status_note_fa") or "").strip())
 
     lines = [
-        f"<b>{html.escape(domain_hdr)}</b> · <i>{html.escape(cat)}</i>",
+        f"<b>{html.escape(domain_hdr)}</b> · <i>{html.escape(cat)}</i>{novelty_tag}",
         f"🕒 {pub_str} تهران | منبع: <code>{html.escape(src_txt)}</code>",
         "",
         f"<b>{title}</b>",
@@ -287,40 +303,136 @@ def publish_pending_telegram_alerts(
         return {
             "status": "SKIPPED_UNCONFIGURED",
             "sent_news": 0,
+            "suppressed_news": 0,
             "sent_xau": 0,
             "errors": [],
         }
 
     path = Path(db_path)
     if not path.exists():
-        return {"status": "NO_DB", "sent_news": 0, "sent_xau": 0, "errors": []}
+        return {
+            "status": "NO_DB",
+            "sent_news": 0,
+            "suppressed_news": 0,
+            "sent_xau": 0,
+            "errors": [],
+        }
 
     now_ts = int(now_epoch if now_epoch is not None else time.time())
     sender = send_fn or _send_telegram_bot_message
     sent_news = 0
+    suppressed_news = 0
     sent_xau = 0
     errors: list[str] = []
 
     conn = sqlite3.connect(str(path), timeout=30.0)
     conn.row_factory = sqlite3.Row
     try:
-        # 1. HIGH news clusters not yet sent
+        # 1. HIGH news clusters not yet sent (with Layer-3 pre-send dedup guard)
         cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(news_clusters)").fetchall()}
+        has_dedup_cols = "canonical_cluster_id" in cols and "novelty" in cols and "story_key" in cols
         if "telegram_sent_epoch" in cols:
+            dedup_where = (
+                "AND c.canonical_cluster_id IS NULL "
+                "AND COALESCE(c.novelty, 'NEW_CATALYST') IN ('NEW_CATALYST', 'MATERIAL_UPDATE')"
+                if has_dedup_cols
+                else ""
+            )
             pending_news = conn.execute(
-                """
+                f"""
                 SELECT c.*, a.*
                 FROM news_clusters c
                 JOIN news_analyses a ON a.cluster_id = c.cluster_id
                 WHERE a.relevance = 'HIGH'
                   AND c.telegram_sent_epoch IS NULL
                   AND c.published_epoch >= ?
+                  {dedup_where}
                 ORDER BY c.published_epoch ASC
                 LIMIT ?
                 """,
                 (now_ts - HIGH_NEWS_MAX_AGE_SEC, MAX_HIGH_NEWS_PER_CYCLE),
             ).fetchall()
+
+            sent_select_key = ", story_key" if "story_key" in cols else ""
+            sent_rows = conn.execute(
+                f"""
+                SELECT cluster_id, domain, canonical_title, canonical_body,
+                       published_epoch, telegram_sent_epoch {sent_select_key}
+                FROM news_clusters
+                WHERE telegram_sent_epoch IS NOT NULL
+                  AND telegram_sent_epoch > 0
+                  AND telegram_sent_epoch >= ?
+                ORDER BY telegram_sent_epoch DESC
+                LIMIT 200
+                """,
+                (now_ts - TELEGRAM_DEDUP_LOOKBACK_SEC,),
+            ).fetchall()
+
+            sent_history: list[dict[str, Any]] = []
+            for sr in sent_rows:
+                s_title = str(sr["canonical_title"] or "")
+                s_body = str(sr["canonical_body"] or "")
+                sent_history.append(
+                    {
+                        "cluster_id": int(sr["cluster_id"]),
+                        "domain": str(sr["domain"]),
+                        "story_key": str(sr["story_key"] or "") if "story_key" in cols else "",
+                        "title": s_title,
+                        "published_epoch": int(sr["published_epoch"]),
+                        "telegram_sent_epoch": int(sr["telegram_sent_epoch"]),
+                        "tokens": _tokenize_for_dedup(f"{s_title} {s_body[:400]}"),
+                        "concepts": _extract_concept_tokens(f"{s_title} {s_body[:160]}"),
+                    }
+                )
+
             for row in pending_news:
+                cid = int(row["cluster_id"])
+                c_title = str(row["canonical_title"] or "")
+                c_body = str(row["canonical_body"] or "")
+                c_domain = str(row["domain"] or "GLOBAL")
+                c_pub = int(row["published_epoch"] or now_ts)
+                c_key = str(row["story_key"] or "") if has_dedup_cols else ""
+                c_novelty = str(row["novelty"] or "NEW_CATALYST").upper() if has_dedup_cols else "NEW_CATALYST"
+                c_toks = _tokenize_for_dedup(f"{c_title} {c_body[:400]}")
+                c_concepts = _extract_concept_tokens(f"{c_title} {c_body[:160]}")
+
+                is_dup = False
+                for prev in sent_history:
+                    if c_key and prev["story_key"] and c_key == prev["story_key"]:
+                        if (
+                            c_novelty == "MATERIAL_UPDATE"
+                            and (now_ts - int(prev["telegram_sent_epoch"]))
+                            >= TELEGRAM_STORY_UPDATE_MIN_GAP_SEC
+                        ):
+                            continue
+                        is_dup = True
+                        break
+                    if _should_merge_clusters(
+                        c_title,
+                        c_toks,
+                        c_concepts,
+                        c_domain,
+                        prev["title"],
+                        prev["tokens"],
+                        prev["concepts"],
+                        prev["domain"],
+                        c_pub - int(prev["published_epoch"]),
+                    ):
+                        is_dup = True
+                        break
+
+                if is_dup:
+                    conn.execute(
+                        """
+                        UPDATE news_clusters
+                        SET telegram_sent_epoch = ?, telegram_message_id = 'SUPPRESSED_DUP'
+                        WHERE cluster_id = ?
+                        """,
+                        (-now_ts, cid),
+                    )
+                    suppressed_news += 1
+                    continue
+
                 msg_html = format_high_news_telegram_html(dict(row))
                 ok, info = sender(token, channel_id, msg_html)
                 if ok:
@@ -330,11 +442,24 @@ def publish_pending_telegram_alerts(
                         SET telegram_sent_epoch = ?, telegram_message_id = ?
                         WHERE cluster_id = ?
                         """,
-                        (now_ts, info, int(row["cluster_id"])),
+                        (now_ts, info, cid),
                     )
                     sent_news += 1
+                    sent_history.insert(
+                        0,
+                        {
+                            "cluster_id": cid,
+                            "domain": c_domain,
+                            "story_key": c_key,
+                            "title": c_title,
+                            "published_epoch": c_pub,
+                            "telegram_sent_epoch": now_ts,
+                            "tokens": c_toks,
+                            "concepts": c_concepts,
+                        },
+                    )
                 else:
-                    errors.append(f"news_{row['cluster_id']}:{info}")
+                    errors.append(f"news_{cid}:{info}")
 
         # 2. Gemini 4 Neon XAU strategist key updates
         xau_tbl = conn.execute(
@@ -354,8 +479,8 @@ def publish_pending_telegram_alerts(
             ):
                 prev_sent = conn.execute(
                     """
-                    SELECT ts_epoch, bias_240m FROM xau_strategist_analyses
-                    WHERE telegram_sent_epoch IS NOT NULL
+                    SELECT ts_epoch, bias_240m, telegram_sent_epoch FROM xau_strategist_analyses
+                    WHERE telegram_sent_epoch IS NOT NULL AND telegram_sent_epoch > 0
                     ORDER BY telegram_sent_epoch DESC LIMIT 1
                     """
                 ).fetchone()
@@ -365,11 +490,17 @@ def publish_pending_telegram_alerts(
                     prev_sent is not None
                     and str(prev_sent["bias_240m"]) != str(latest_xau["bias_240m"])
                 )
+                elapsed_prev = (
+                    now_ts - int(prev_sent["telegram_sent_epoch"])
+                    if prev_sent is not None
+                    else XAU_ROUTINE_SEND_INTERVAL_SEC
+                )
                 routine_due = (
                     prev_sent is None
                     or (now_ts - int(prev_sent["ts_epoch"])) >= XAU_ROUTINE_SEND_INTERVAL_SEC
                 )
-                if is_event or flipped or routine_due:
+                event_due = is_event and elapsed_prev >= XAU_EVENT_TELEGRAM_COOLDOWN_SEC
+                if prev_sent is None or flipped or event_due or routine_due:
                     xau_html = format_xau_neon_telegram_html(dict(latest_xau))
                     ok, info = sender(token, channel_id, xau_html)
                     if ok:
@@ -384,6 +515,15 @@ def publish_pending_telegram_alerts(
                         sent_xau += 1
                     else:
                         errors.append(f"xau_{latest_xau['analysis_id']}:{info}")
+                elif is_event:
+                    conn.execute(
+                        """
+                        UPDATE xau_strategist_analyses
+                        SET telegram_sent_epoch = ?, telegram_message_id = 'SUPPRESSED_COOLDOWN'
+                        WHERE analysis_id = ?
+                        """,
+                        (-now_ts, int(latest_xau["analysis_id"])),
+                    )
         conn.commit()
     finally:
         conn.close()
@@ -392,6 +532,7 @@ def publish_pending_telegram_alerts(
     return {
         "status": status,
         "sent_news": sent_news,
+        "suppressed_news": suppressed_news,
         "sent_xau": sent_xau,
         "errors": errors,
     }
