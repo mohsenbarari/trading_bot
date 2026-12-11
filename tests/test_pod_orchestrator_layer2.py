@@ -14,6 +14,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -723,6 +724,538 @@ class Layer2FileHygieneTests(unittest.TestCase):
         self.assertIn("use_kernels=False", text)
         self.assertIn("do_sample=False", text)
         self.assertIn("enable_thinking=False", text)
+
+def _numeric_fingerprint(snapshot: dict) -> str:
+    """Every Layer-1 numeric field that must never change through Layer 2."""
+
+    rows = []
+    for pack in snapshot.get("packs") or []:
+        rows.append(
+            (
+                pack.get("horizon"),
+                pack.get("conflict_state"),
+                pack.get("conflict_score"),
+                pack.get("anchor_price_toman"),
+                pack.get("divergence_gap_toman"),
+            )
+        )
+        for scenario in pack.get("scenarios") or []:
+            rows.append(
+                (
+                    scenario.get("scenario_id"),
+                    scenario.get("probability"),
+                    scenario.get("target_price_toman"),
+                    scenario.get("p10_price_toman"),
+                    scenario.get("p90_price_toman"),
+                )
+            )
+    return json.dumps(rows, sort_keys=True)
+
+
+def _routine_snapshot() -> dict:
+    """A calm tick: no divergence, no VOL_SHOCK, no news escalation trigger."""
+
+    snapshot = _layer1_snapshot()
+    packs = []
+    for pack in snapshot["packs"]:
+        calm = dict(pack)
+        calm["conflict_state"] = "NEUTRAL_RANGE"
+        calm["conflict_score"] = 0.0
+        packs.append(calm)
+    snapshot["packs"] = packs
+    snapshot["horizons"] = {pack["horizon"]: pack for pack in packs}
+    snapshot["signals"] = [{"pod_name": "bubble_pod", "status": "OK", "pred_bps": 5.0}]
+    return snapshot
+
+
+def _create_usage_db(path: Path) -> None:
+    conn = sqlite3.connect(str(path))
+    try:
+        conn.execute(
+            """
+            CREATE TABLE news_api_usage (
+                ts_epoch INTEGER NOT NULL,
+                utc_date TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                cluster_count INTEGER NOT NULL DEFAULT 0,
+                prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                candidates_tokens INTEGER NOT NULL DEFAULT 0,
+                thoughts_tokens INTEGER NOT NULL DEFAULT 0,
+                latency_ms INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'OK',
+                error_text TEXT NOT NULL DEFAULT ''
+            )
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+class CloudLayer2Tests(unittest.TestCase):
+    def test_cloud_deepseek_verified(self) -> None:
+        snapshot = _layer1_snapshot()
+        seen_prompts: list[tuple[str, str]] = []
+
+        def fake_call(*, system_prompt, user_content, api_key, model_id):
+            seen_prompts.append((system_prompt, user_content))
+            return (
+                _valid_narrative(),
+                {"prompt_tokens": 1200, "candidates_tokens": 380, "thoughts_tokens": 90},
+                None,
+            )
+
+        result = layer2.request_cloud_ai_analysis(
+            snapshot["ai_prompt_payload"],
+            snapshot,
+            provider="openrouter",
+            api_key="test-openrouter-key",
+            call_fn=fake_call,
+        )
+        self.assertTrue(result["ai_verified"], result["rejection_reasons"])
+        self.assertEqual(result["ai_mode"], "CLOUD_DEEPSEEK_VERIFIED")
+        self.assertEqual(result["ai_model"], "deepseek/deepseek-v4.1-flash-1017")
+        self.assertEqual(result["provider"], "openrouter")
+        self.assertEqual(result["peak_vram_mib"], 0.0)
+        self.assertGreater(result["gpu_latency_ms"], 0.0)
+        self.assertEqual(
+            result["usage"],
+            {"prompt_tokens": 1200, "candidates_tokens": 380, "thoughts_tokens": 90},
+        )
+        self.assertIsNotNone(result["narrative"])
+        self.assertEqual(len(seen_prompts), 1)
+        system_prompt, user_prompt = seen_prompts[0]
+        self.assertIn("headline_fa", system_prompt)
+        self.assertIn("30m", system_prompt)
+        self.assertIn("آبشده", user_prompt)
+
+    def test_cloud_gemini_verified(self) -> None:
+        snapshot = _layer1_snapshot()
+
+        def fake_call(*, system_prompt, user_content, api_key, model_id):
+            self.assertEqual(model_id, "models/gemini-4-hydrogen")
+            return _valid_narrative(), {"prompt_tokens": 900, "candidates_tokens": 260}, None
+
+        result = layer2.request_cloud_ai_analysis(
+            snapshot["ai_prompt_payload"],
+            snapshot,
+            provider="gemini",
+            api_key="test-gemini-key",
+            call_fn=fake_call,
+        )
+        self.assertTrue(result["ai_verified"], result["rejection_reasons"])
+        self.assertEqual(result["ai_mode"], "CLOUD_GEMINI_VERIFIED")
+        self.assertEqual(result["ai_model"], "models/gemini-4-hydrogen")
+        self.assertEqual(result["provider"], "gemini")
+        self.assertEqual(result["usage"]["thoughts_tokens"], 0)
+
+    def test_cloud_numeric_hallucination_is_rejected(self) -> None:
+        snapshot = _layer1_snapshot()
+        narrative = _valid_narrative()
+        narrative["headline_fa"] = "قیمت آبشده اکنون ۱۵۰,۰۰۰,۰۰۰ تومان است."
+        result = layer2.request_cloud_ai_analysis(
+            snapshot["ai_prompt_payload"],
+            snapshot,
+            provider="openrouter",
+            api_key="test-openrouter-key",
+            call_fn=lambda **_: (
+                narrative,
+                {"prompt_tokens": 1100, "candidates_tokens": 300},
+                None,
+            ),
+        )
+        self.assertFalse(result["ai_verified"])
+        self.assertEqual(result["ai_mode"], "CPU_FALLBACK_REJECTED")
+        self.assertIsNone(result["narrative"])
+        self.assertTrue(result["rejection_reasons"])
+        self.assertTrue(
+            any("Abshodeh" in reason for reason in result["rejection_reasons"]),
+            result["rejection_reasons"],
+        )
+
+    def test_cloud_http_error_fails_open_without_leaking_key(self) -> None:
+        snapshot = _layer1_snapshot()
+        secret = "test-openrouter-secret-placeholder"
+        result = layer2.request_cloud_ai_analysis(
+            snapshot["ai_prompt_payload"],
+            snapshot,
+            provider="openrouter",
+            api_key=secret,
+            call_fn=lambda **_: (
+                None,
+                {"prompt_tokens": 15},
+                "http_502: upstream proxy error",
+            ),
+        )
+        self.assertFalse(result["ai_verified"])
+        self.assertEqual(result["ai_mode"], "CPU_ONLY_OFFLINE")
+        reasons = " ".join(result["rejection_reasons"])
+        self.assertIn("http_502", reasons)
+        self.assertNotIn(secret, reasons)
+
+    def test_missing_api_key_never_calls_transport(self) -> None:
+        snapshot = _layer1_snapshot()
+
+        def boom(**_):
+            raise AssertionError("transport must not be called without an api key")
+
+        result = layer2.request_cloud_ai_analysis(
+            snapshot["ai_prompt_payload"],
+            snapshot,
+            provider="gemini",
+            api_key="",
+            call_fn=boom,
+        )
+        self.assertFalse(result["ai_verified"])
+        self.assertEqual(result["ai_mode"], "CPU_ONLY_OFFLINE")
+        self.assertEqual(result["rejection_reasons"], ["gemini: missing api key"])
+
+class HybridLayer2Tests(unittest.TestCase):
+    def test_routine_tick_uses_deepseek_only(self) -> None:
+        snapshot = _routine_snapshot()
+        models_called: list[str] = []
+
+        def fake_cloud(*, system_prompt, user_content, api_key, model_id):
+            models_called.append(model_id)
+            return (
+                _valid_narrative(),
+                {"prompt_tokens": 950, "candidates_tokens": 280, "thoughts_tokens": 0},
+                None,
+            )
+
+        def gpu_must_not_run(*_args, **_kwargs):
+            raise AssertionError("routine tick must not touch the local GPU")
+
+        result = layer2.request_hybrid_layer2_analysis(
+            snapshot["ai_prompt_payload"],
+            snapshot,
+            openrouter_api_key="test-openrouter-key",
+            gemini_api_key="test-gemini-key",
+            cloud_call_fn=fake_cloud,
+            gpu_call_fn=gpu_must_not_run,
+        )
+        self.assertTrue(result["ai_verified"], result["rejection_reasons"])
+        self.assertEqual(result["ai_mode"], "CLOUD_DEEPSEEK_VERIFIED")
+        self.assertEqual(result["provider"], "openrouter")
+        self.assertEqual(models_called, ["deepseek/deepseek-v4.1-flash-1017"])
+        self.assertEqual(len(result["cloud_usages"]), 1)
+        self.assertEqual(result["cloud_usages"][0]["provider"], "openrouter")
+        self.assertEqual(result["usage"]["prompt_tokens"], 950)
+
+    def test_divergence_tick_escalates_to_gemini_first(self) -> None:
+        snapshot = _layer1_snapshot()
+        self.assertTrue(layer2.should_escalate_layer2_to_gemini(snapshot))
+        models_called: list[str] = []
+
+        def fake_cloud(*, system_prompt, user_content, api_key, model_id):
+            models_called.append(model_id)
+            return (
+                _valid_narrative(),
+                {"prompt_tokens": 1400, "candidates_tokens": 320, "thoughts_tokens": 180},
+                None,
+            )
+
+        def gpu_must_not_run(*_args, **_kwargs):
+            raise AssertionError("escalated cloud tick must not touch the GPU")
+
+        result = layer2.request_hybrid_layer2_analysis(
+            snapshot["ai_prompt_payload"],
+            snapshot,
+            openrouter_api_key="test-openrouter-key",
+            gemini_api_key="test-gemini-key",
+            cloud_call_fn=fake_cloud,
+            gpu_call_fn=gpu_must_not_run,
+        )
+        self.assertTrue(result["ai_verified"], result["rejection_reasons"])
+        self.assertEqual(result["ai_mode"], "CLOUD_GEMINI_VERIFIED")
+        self.assertEqual(result["provider"], "gemini")
+        self.assertEqual(models_called, ["models/gemini-4-hydrogen"])
+        self.assertEqual(result["cloud_usages"][0]["provider"], "gemini")
+
+    def test_vol_shock_and_news_signal_escalate(self) -> None:
+        vol_shock = _routine_snapshot()
+        vol_shock["market_snapshot"]["market_regime"] = "VOL_SHOCK"
+        self.assertTrue(layer2.should_escalate_layer2_to_gemini(vol_shock))
+
+        news_tick = _routine_snapshot()
+        news_tick["signals"] = [
+            {"pod_name": "iran_news_pod", "status": "OK", "pred_bps": -18.0}
+        ]
+        self.assertTrue(layer2.should_escalate_layer2_to_gemini(news_tick))
+
+        quiet_news = _routine_snapshot()
+        quiet_news["signals"] = [
+            {"pod_name": "iran_news_pod", "status": "OK", "pred_bps": 4.0},
+            {"pod_name": "global_macro_news_pod", "status": "OFFLINE", "pred_bps": 40.0},
+        ]
+        self.assertFalse(layer2.should_escalate_layer2_to_gemini(quiet_news))
+
+    def test_compact_prompt_pods_trigger_news_escalation(self) -> None:
+        snapshot = _routine_snapshot()
+        snapshot.pop("signals", None)
+        snapshot["ai_prompt_payload"] = {
+            "tick": TICK,
+            "market": {"abshodeh": ABSHODEH},
+            "pods": [
+                {"p": "iran_news_pod", "h": "60m", "d": "DOWN", "bps": -17.5, "s": "OK"},
+                {"p": "bubble_pod", "h": "60m", "d": "FLAT", "bps": 1.0, "s": "OK"},
+            ],
+        }
+        self.assertTrue(layer2.should_escalate_layer2_to_gemini(snapshot))
+
+        calm = _routine_snapshot()
+        calm.pop("signals", None)
+        calm["ai_prompt_payload"] = {
+            "tick": TICK,
+            "pods": [
+                {"p": "iran_news_pod", "h": "60m", "d": "FLAT", "bps": 3.0, "s": "OK"},
+            ],
+        }
+        self.assertFalse(layer2.should_escalate_layer2_to_gemini(calm))
+
+class HybridLayer2FallbackTests(unittest.TestCase):
+    def test_cloud_unreachable_falls_back_to_local_gpu(self) -> None:
+        snapshot = _routine_snapshot()
+        gpu_calls: list[dict] = []
+
+        def fake_cloud(**_kwargs):
+            return None, {"prompt_tokens": 40}, "http_503: service unavailable"
+
+        def fake_gpu(payload, layer1_snapshot, **kwargs):
+            gpu_calls.append(dict(kwargs))
+            return {
+                "ai_mode": "GPU_AI_VERIFIED",
+                "ai_verified": True,
+                "ai_model": "Qwen/Qwen3-4B-Instruct-2507",
+                "gpu_latency_ms": 812.5,
+                "peak_vram_mib": 2_980.4,
+                "rejection_reasons": [],
+                "narrative": _valid_narrative(),
+            }
+
+        result = layer2.request_hybrid_layer2_analysis(
+            snapshot["ai_prompt_payload"],
+            snapshot,
+            openrouter_api_key="test-openrouter-key",
+            gemini_api_key="test-gemini-key",
+            cloud_call_fn=fake_cloud,
+            gpu_call_fn=fake_gpu,
+            gpu_kwargs={
+                "ssh_host": "local-gpu",
+                "model_id": "gpu-model",
+                "timeout_sec": 90,
+            },
+        )
+        self.assertTrue(result["ai_verified"], result["rejection_reasons"])
+        self.assertEqual(result["ai_mode"], "GPU_AI_VERIFIED")
+        self.assertEqual(len(gpu_calls), 1)
+        self.assertEqual(gpu_calls[0]["ssh_host"], "local-gpu")
+        # OpenRouter primary plus the Gemini secondary fallback were both tried.
+        self.assertEqual(
+            [attempt["provider"] for attempt in result["cloud_usages"]],
+            ["openrouter", "gemini"],
+        )
+
+    def test_cloud_only_mode_never_touches_gpu(self) -> None:
+        snapshot = _routine_snapshot()
+
+        def fake_cloud(**_kwargs):
+            return None, {"prompt_tokens": 10}, "URLError: network unreachable"
+
+        def gpu_must_not_run(*_args, **_kwargs):
+            raise AssertionError("cloud-only mode must not call the GPU")
+
+        result = layer2.request_hybrid_layer2_analysis(
+            snapshot["ai_prompt_payload"],
+            snapshot,
+            mode="cloud-only",
+            openrouter_api_key="test-openrouter-key",
+            gemini_api_key="test-gemini-key",
+            cloud_call_fn=fake_cloud,
+            gpu_call_fn=gpu_must_not_run,
+        )
+        self.assertFalse(result["ai_verified"])
+        self.assertEqual(result["ai_mode"], "CPU_ONLY_OFFLINE")
+        self.assertTrue(result["rejection_reasons"])
+
+    def test_verified_cloud_merge_keeps_layer1_numbers_identical(self) -> None:
+        snapshot = _layer1_snapshot()
+        before = _numeric_fingerprint(snapshot)
+
+        def fake_cloud(*, system_prompt, user_content, api_key, model_id):
+            return (
+                _valid_narrative(),
+                {"prompt_tokens": 800, "candidates_tokens": 240},
+                None,
+            )
+
+        result = layer2.request_hybrid_layer2_analysis(
+            snapshot["ai_prompt_payload"],
+            snapshot,
+            openrouter_api_key="test-openrouter-key",
+            gemini_api_key="",
+            cloud_call_fn=fake_cloud,
+            enable_local_gpu_fallback=False,
+        )
+        enriched = layer2.apply_layer2_to_scenarios(snapshot, result)
+        self.assertEqual(enriched["ai_mode"], "CLOUD_DEEPSEEK_VERIFIED")
+        self.assertEqual(enriched["ai_verified"], 1)
+        self.assertEqual(_numeric_fingerprint(enriched), before)
+        cpu_headline = layer2.build_cpu_narrative_fields(snapshot)["headline_fa"]
+        self.assertNotEqual(enriched["headline_fa"], cpu_headline)
+        for pack in enriched["packs"]:
+            self.assertTrue(pack["summary_fa"])
+
+    def test_gpu_only_mode_calls_gpu_path_directly(self) -> None:
+        snapshot = _routine_snapshot()
+        gpu_calls: list[dict] = []
+
+        def fake_gpu(payload, layer1_snapshot, **kwargs):
+            gpu_calls.append(dict(kwargs))
+            return {
+                "ai_mode": "GPU_AI_VERIFIED",
+                "ai_verified": True,
+                "ai_model": "Qwen/Qwen3-4B-Instruct-2507",
+                "gpu_latency_ms": 700.0,
+                "peak_vram_mib": 2_900.0,
+                "rejection_reasons": [],
+                "narrative": _valid_narrative(),
+            }
+
+        result = layer2.request_hybrid_layer2_analysis(
+            snapshot["ai_prompt_payload"],
+            snapshot,
+            mode="gpu-only",
+            openrouter_api_key="test-openrouter-key",
+            gemini_api_key="test-gemini-key",
+            gpu_call_fn=fake_gpu,
+            gpu_kwargs={
+                "ssh_host": "local-gpu",
+                "model_id": "gpu-model",
+                "timeout_sec": 42,
+            },
+        )
+        self.assertEqual(result["ai_mode"], "GPU_AI_VERIFIED")
+        self.assertEqual(result["cloud_usages"], [])
+        self.assertEqual(len(gpu_calls), 1)
+        self.assertEqual(gpu_calls[0]["timeout_sec"], 42)
+
+class Layer2CloudUsageTests(unittest.TestCase):
+    def test_record_layer2_cloud_usage_persists_attempt_tokens(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "news_intel.sqlite3"
+            result = {
+                "ai_mode": "CLOUD_DEEPSEEK_VERIFIED",
+                "ai_verified": True,
+                "ai_model": "deepseek/deepseek-v4.1-flash-1017",
+                "provider": "openrouter",
+                "cloud_usages": [
+                    {
+                        "provider": "openrouter",
+                        "model_id": "deepseek/deepseek-v4.1-flash-1017",
+                        "ai_mode": "CLOUD_DEEPSEEK_VERIFIED",
+                        "ai_verified": True,
+                        "latency_ms": 640.0,
+                        "usage": {
+                            "prompt_tokens": 900,
+                            "candidates_tokens": 300,
+                            "thoughts_tokens": 40,
+                        },
+                        "rejection_reasons": [],
+                    },
+                    {
+                        "provider": "gemini",
+                        "model_id": "models/gemini-4-hydrogen",
+                        "ai_mode": "CPU_ONLY_OFFLINE",
+                        "ai_verified": False,
+                        "latency_ms": 120.0,
+                        "usage": {"prompt_tokens": 20},
+                        "rejection_reasons": ["gemini: http_500: upstream"],
+                    },
+                ],
+            }
+            # Fail-open: a missing DB must never raise or claim success.
+            self.assertFalse(layer2.record_layer2_cloud_usage(db_path, result))
+
+            _create_usage_db(db_path)
+            self.assertTrue(
+                layer2.record_layer2_cloud_usage(db_path, result, now_epoch=TICK)
+            )
+            conn = sqlite3.connect(str(db_path))
+            conn.row_factory = sqlite3.Row
+            try:
+                rows = conn.execute(
+                    "SELECT * FROM news_api_usage ORDER BY model_id"
+                ).fetchall()
+            finally:
+                conn.close()
+            self.assertEqual(len(rows), 2)
+            by_model = {str(row["model_id"]): row for row in rows}
+            deepseek_row = by_model["deepseek/deepseek-v4.1-flash-1017"]
+            self.assertEqual(int(deepseek_row["cluster_count"]), 0)
+            self.assertEqual(int(deepseek_row["prompt_tokens"]), 900)
+            self.assertEqual(int(deepseek_row["candidates_tokens"]), 300)
+            self.assertEqual(int(deepseek_row["thoughts_tokens"]), 40)
+            self.assertEqual(str(deepseek_row["status"]), "OK")
+            self.assertEqual(int(deepseek_row["ts_epoch"]), TICK)
+            gemini_row = by_model["models/gemini-4-hydrogen"]
+            self.assertEqual(str(gemini_row["status"]), "ERROR")
+            self.assertIn("http_500", str(gemini_row["error_text"]))
+
+    def test_record_layer2_cloud_usage_supports_single_usage_payload(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "news_intel.sqlite3"
+            _create_usage_db(db_path)
+            self.assertTrue(
+                layer2.record_layer2_cloud_usage(
+                    db_path,
+                    {
+                        "ai_mode": "CPU_ONLY_OFFLINE",
+                        "ai_model": "",
+                        "provider": "openrouter",
+                        "gpu_latency_ms": 90.0,
+                        "usage": {"prompt_tokens": 5, "candidates_tokens": 2},
+                    },
+                    now_epoch=TICK,
+                )
+            )
+            conn = sqlite3.connect(str(db_path))
+            conn.row_factory = sqlite3.Row
+            try:
+                row = conn.execute("SELECT * FROM news_api_usage").fetchone()
+            finally:
+                conn.close()
+            self.assertIsNotNone(row)
+            self.assertEqual(int(row["prompt_tokens"]), 5)
+            self.assertEqual(int(row["cluster_count"]), 0)
+
+    def test_record_layer2_cloud_usage_fails_open(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "news_intel.sqlite3"
+            _create_usage_db(db_path)
+            # Nothing to log -> False, never an exception.
+            self.assertFalse(layer2.record_layer2_cloud_usage(db_path, {}))
+            self.assertFalse(
+                layer2.record_layer2_cloud_usage(
+                    db_path, {"ai_mode": "CPU_ONLY_OFFLINE"}, now_epoch=TICK
+                )
+            )
+            # Corrupt file path must be swallowed too.
+            bogus = Path(tmp) / "bogus.sqlite3"
+            bogus.write_text("not a sqlite database", encoding="utf-8")
+            self.assertFalse(
+                layer2.record_layer2_cloud_usage(
+                    bogus,
+                    {
+                        "cloud_usages": [
+                            {
+                                "provider": "openrouter",
+                                "usage": {"prompt_tokens": 1},
+                            }
+                        ]
+                    },
+                    now_epoch=TICK,
+                )
+            )
 
 
 if __name__ == "__main__":

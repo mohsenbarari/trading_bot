@@ -15,6 +15,10 @@ Everything is fail-open: a dead GPU, an SSH timeout, or a rejected narrative
 simply keeps the deterministic CPU Layer-1 Persian text. Numeric fields
 (``probability``, ``target_price_toman``, ``p10``, ``p90``, ``conflict_state``,
 ``conflict_score``) are never modified by this module.
+
+Phase 3A adds a 24/7 cloud-first path: OpenRouter DeepSeek V4.1 Flash is the
+primary analyst, Gemini 4 Hydrogen escalates on divergence/volatility-shock
+ticks, and the local GPU stays available as the hybrid fallback.
 """
 
 from __future__ import annotations
@@ -24,18 +28,32 @@ import json
 import math
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 import time
+from datetime import datetime, timezone
 from typing import Any, Mapping, Sequence
 
+from core.market_intelligence.llm_router import (
+    DEFAULT_NEWS_ENV_PATH,
+    DEFAULT_OPENROUTER_MODEL_ID,
+    GEMINI_HYDROGEN_MODEL_ID,
+    call_gemini_json,
+    call_openrouter_json,
+)
 from core.market_intelligence.pod_orchestrator.bus import write_json_atomic
 from core.market_intelligence.pod_orchestrator.contracts import (
     POD_HORIZONS,
     SCENARIO_IDS,
 )
 
-AI_MODES: tuple[str, ...] = (
+VERIFIED_AI_MODES: tuple[str, ...] = (
     "GPU_AI_VERIFIED",
+    "CLOUD_DEEPSEEK_VERIFIED",
+    "CLOUD_GEMINI_VERIFIED",
+    "CLOUD_AI_VERIFIED",
+)
+AI_MODES: tuple[str, ...] = VERIFIED_AI_MODES + (
     "CPU_FALLBACK_REJECTED",
     "CPU_ONLY_OFFLINE",
 )
@@ -46,7 +64,13 @@ DEFAULT_GPU_SSH_HOST = "local-gpu"
 DEFAULT_REMOTE_PYTHON = "~/gpu-lab/gpu-venv/bin/python"
 DEFAULT_REMOTE_SCRIPT = "~/gpu-lab/repo/scripts/run_central_ai_gpu_analyst.py"
 DEFAULT_GPU_TIMEOUT_SEC = 120
+DEFAULT_CLOUD_TIMEOUT_SEC = 45
 LAYER2_OUTPUT_NAME = "central_layer2_latest.json"
+CLOUD_NEWS_PODS: tuple[str, ...] = (
+    "global_macro_news_pod",
+    "iran_news_pod",
+    "xau_cloud_news_pod",
+)
 
 ABSHODEH_RANGE: tuple[float, float] = (50_000_000.0, 300_000_000.0)
 HERAT_RANGE: tuple[float, float] = (100_000.0, 1_000_000.0)
@@ -541,10 +565,12 @@ def apply_layer2_to_scenarios(
     payload = copy.deepcopy(dict(layer1_snapshot or {}))
     result = dict(layer2_result or {})
     verified = bool(result.get("ai_verified"))
-    mode = str(
-        result.get("ai_mode")
-        or ("GPU_AI_VERIFIED" if verified else "CPU_ONLY_OFFLINE")
-    )
+    mode = str(result.get("ai_mode") or "").strip()
+    if not mode:
+        mode = "GPU_AI_VERIFIED" if verified else "CPU_ONLY_OFFLINE"
+    elif verified and mode not in VERIFIED_AI_MODES:
+        # A verified cloud mode (CLOUD_*_VERIFIED) is never downgraded to GPU.
+        mode = "GPU_AI_VERIFIED"
     payload["ai_mode"] = mode
     payload["ai_verified"] = int(verified)
     payload["ai_model"] = str(result.get("ai_model") or "")
@@ -767,6 +793,686 @@ def request_gpu_ai_analysis(
         result["narrative"] = None
         result["rejection_reasons"] = list(errors[:25])
     return result
+
+
+LAYER2_SYSTEM_PROMPT = """تو «تحلیل‌گر ارشد بازار طلای آبشده ایران، دلار هرات و اونس جهانی» هستی.
+وظیفهٔ تو تبدیل خلاصهٔ عددی یک تیک به تحلیل فارسی روان، دقیق و کاربردی برای معامله‌گر طلاست.
+
+قوانین سخت و غیرقابل‌عبور:
+1) هیچ قیمت، درصد یا عدد جدیدی نساز. هر عددی که می‌نویسی باید عیناً در دادهٔ کاربر باشد.
+2) هیچ فیلدی را خالی نگذار و هیچ جمله‌ای را بین افق‌های ۳۰ دقیقه، ۱ ساعت و ۴ ساعت کپی نکن.
+3) فارسی طبیعی، ساده و حرفه‌ای بنویس (هر فیلد حداقل ۶ کاراکتر و حدود ۸ تا ۱۴ کلمه).
+4) تحلیل هر افق باید دقیقاً متناسب با وضعیت تعارض، سناریوها و رأی پادهای همان افق باشد.
+5) خروجی فقط یک آبجکت JSON معتبر است که با {"headline_fa": شروع می‌شود؛ بدون متن اضافی و بدون بلوک کد.
+
+ساختار دقیق خروجی (فقط همین ۱۱ فیلد متنی):
+{
+  "headline_fa": "تیتر کوتاه و طبیعی وضعیت کلی بازار و هم‌سویی یا تعارض پادها",
+  "conflict_diagnosis_fa": "توضیح روشن تعارض یا هم‌سویی حباب داخلی و دلار هرات",
+  "horizons": {
+    "30m": {
+      "summary_fa": "خلاصه وضعیت و مسیر محتمل ۳۰ دقیقه",
+      "trader_action_fa": "پیشنهاد عملی کوتاه‌مدت ۳۰ دقیقه",
+      "trap_warning_fa": "هشدار تله یا ریسک ۳۰ دقیقه"
+    },
+    "60m": {
+      "summary_fa": "خلاصه وضعیت و مسیر محتمل ۱ ساعت",
+      "trader_action_fa": "پیشنهاد عملی افق ۱ ساعت",
+      "trap_warning_fa": "هشدار تله یا ریسک ۱ ساعت"
+    },
+    "240m": {
+      "summary_fa": "خلاصه وضعیت و مسیر محتمل ۴ ساعت",
+      "trader_action_fa": "پیشنهاد عملی افق ۴ ساعت",
+      "trap_warning_fa": "هشدار تله یا ریسک ۴ ساعت"
+    }
+  }
+}"""
+
+LAYER2_CONFLICT_LABELS_FA: dict[str, str] = {
+    "ALIGNED_BULL": "هم‌سویی صعودی حباب و دلار/اونس",
+    "ALIGNED_BEAR": "هم‌سویی نزولی حباب و دلار/اونس",
+    "DIVERGENCE_BUBBLE_UP_DOLLAR_DOWN": "واگرایی: حباب صعودی، دلار/اونس نزولی",
+    "DIVERGENCE_BUBBLE_DOWN_DOLLAR_UP": "واگرایی: حباب نزولی، دلار/اونس صعودی",
+    "NEUTRAL_RANGE": "رنج خنثی بدون فشار ساختاری",
+}
+
+LAYER2_POD_LABELS_FA: dict[str, str] = {
+    "market_regime_pod": "پاد رژیم بازار",
+    "offer_microstructure_pod": "پاد ریزساختار آفر",
+    "regime_time_pod": "پاد رژیم و زمان تهران",
+    "cross_asset_leadlag_pod": "پاد هم‌سویی بین‌بازاری",
+    "bubble_pod": "پاد حباب",
+    "herat_pod": "پاد هرات",
+    "structure_global_pod": "پاد ساختار و جهانی",
+    "price_anchor_pod": "پاد لنگر قیمت",
+    "xau_cloud_news_pod": "پاد اخبار اونس (رزرو)",
+    "global_macro_news_pod": "پاد اخبار جهانی",
+    "iran_news_pod": "پاد اخبار ایران",
+    "orderflow_rent_pod": "پاد آفر و رانت",
+}
+
+LAYER2_DIRECTION_LABELS_FA: dict[str, str] = {
+    "UP": "صعودی",
+    "DOWN": "نزولی",
+    "FLAT": "خنثی",
+    "RANGE": "رنج",
+}
+
+
+def _layer2_num(value: Any, decimals: int = 0) -> str:
+    """Format an allowed Layer-1 number for the prompt (``نامشخص`` if absent)."""
+
+    number = _safe_float(value, float("nan"))
+    if not math.isfinite(number):
+        return "نامشخص"
+    if decimals <= 0:
+        return f"{number:,.0f}"
+    return f"{number:,.{decimals}f}"
+
+
+def _layer2_scenario_item(raw: Any) -> str:
+    """Render a compact Layer-1 ``[direction, target, probability]`` triple."""
+
+    if not isinstance(raw, (list, tuple)) or len(raw) < 3:
+        return "نامشخص"
+    direction = LAYER2_DIRECTION_LABELS_FA.get(str(raw[0]).upper(), str(raw[0]))
+    probability = _safe_float(raw[2], float("nan"))
+    prob_txt = f"{round(probability * 100)}٪" if math.isfinite(probability) else "نامشخص"
+    return f"{direction} تا {_layer2_num(raw[1])} تومان (احتمال {prob_txt})"
+
+
+def _layer2_weight_lines(raw_weights: Any) -> list[str]:
+    """Top-3 learned meta weights per horizon as compact Persian lines."""
+
+    if not isinstance(raw_weights, Mapping):
+        return []
+    lines: list[str] = []
+    for horizon in POD_HORIZONS:
+        block = raw_weights.get(horizon)
+        if not isinstance(block, Mapping):
+            continue
+        cleaned = {
+            str(name): _safe_float(weight, 0.0)
+            for name, weight in block.items()
+            if isinstance(weight, (int, float)) and not isinstance(weight, bool)
+        }
+        if not cleaned:
+            continue
+        top = sorted(cleaned.items(), key=lambda item: -item[1])[:3]
+        parts = [
+            f"{LAYER2_POD_LABELS_FA.get(name, name)} {weight * 100.0:.1f}٪"
+            for name, weight in top
+        ]
+        lines.append(f"  * وزن‌های روتر متا در {horizon}: " + "، ".join(parts))
+    return lines
+
+
+
+def build_layer2_prompts(
+    ai_prompt_payload: Mapping[str, Any],
+) -> tuple[str, str]:
+    """Persian system + user prompts for the 11-field Layer-2 narrative.
+
+    Every number the model may quote is printed here straight from
+    ``ai_prompt_payload`` (Layer-1 ground truth); nothing is invented.
+    """
+
+    data = dict(ai_prompt_payload or {})
+    market = data.get("market") if isinstance(data.get("market"), Mapping) else {}
+    layer1 = data.get("layer1") if isinstance(data.get("layer1"), Mapping) else {}
+    health = data.get("health") if isinstance(data.get("health"), Mapping) else {}
+    pods = [
+        dict(item) for item in (data.get("pods") or []) if isinstance(item, Mapping)
+    ]
+
+    lines = [f"خلاصهٔ دادهٔ تیک {data.get('tick', '')} (تنها اعداد مجاز برای استناد):"]
+    market_parts: list[str] = []
+    if "abshodeh" in market:
+        market_parts.append(f"آبشده: {_layer2_num(market.get('abshodeh'))} تومان")
+    if "parity" in market:
+        market_parts.append(f"پریتی: {_layer2_num(market.get('parity'))} تومان")
+    if "bubble_bps" in market:
+        market_parts.append(f"حباب: {_layer2_num(market.get('bubble_bps'), 2)} bps")
+    if "herat" in market:
+        market_parts.append(f"هرات: {_layer2_num(market.get('herat'))} تومان")
+    if "xauusd" in market:
+        market_parts.append(f"اونس: {_layer2_num(market.get('xauusd'), 1)} دلار")
+    if market_parts:
+        lines.append("- بازار: " + " | ".join(market_parts))
+
+    levels: list[str] = []
+    if "anchor" in market:
+        levels.append(f"لنگر: {_layer2_num(market.get('anchor'))}")
+    if "sup" in market:
+        levels.append(f"حمایت: {_layer2_num(market.get('sup'))}")
+    if "res" in market:
+        levels.append(f"مقاومت: {_layer2_num(market.get('res'))}")
+    if market.get("session"):
+        levels.append(f"سشن: {market.get('session')}")
+    if levels:
+        lines.append("- سطوح: " + " | ".join(levels))
+
+    regime_code = str(data.get("market_regime") or market.get("market_regime") or "")
+    regime_fa = str(data.get("market_regime_fa") or market.get("market_regime_fa") or "")
+    if regime_code or regime_fa:
+        regime_line = "- رژیم فعال بازار: " + (regime_fa or regime_code)
+        if regime_code and regime_fa:
+            regime_line += f" ({regime_code})"
+        lines.append(regime_line)
+
+    patterns = market.get("patterns") or []
+    if isinstance(patterns, (list, tuple)) and patterns:
+        lines.append("- الگوهای فعال هرات: " + "؛ ".join(str(p) for p in patterns[:4]))
+    micro_raw = data.get("active_micro_patterns") or market.get("micro_patterns") or []
+    if isinstance(micro_raw, (list, tuple)) and micro_raw:
+        titles: list[str] = []
+        for item in micro_raw[:4]:
+            title = (
+                str(item.get("title_fa") or item.get("code") or "")
+                if isinstance(item, Mapping)
+                else str(item)
+            )
+            if title and title not in titles:
+                titles.append(title)
+        if titles:
+            lines.append("- الگوهای خرد فعال آفر: " + "؛ ".join(titles))
+
+    if layer1:
+        lines.append("- جمع‌بندی لایه اول به تفکیک افق:")
+        for horizon in POD_HORIZONS:
+            block = layer1.get(horizon)
+            if not isinstance(block, Mapping):
+                continue
+            conflict = LAYER2_CONFLICT_LABELS_FA.get(
+                str(block.get("c", "")), str(block.get("c", ""))
+            )
+            lines.append(
+                f"  * افق {horizon}: وضعیت={conflict} | "
+                f"فاصله دو مسیر={_layer2_num(block.get('g'))} تومان | "
+                f"اصلی={_layer2_scenario_item(block.get('m'))} | "
+                f"جایگزین={_layer2_scenario_item(block.get('a'))} | "
+                f"ریسک={_layer2_scenario_item(block.get('r'))}"
+            )
+            pod_votes: list[str] = []
+            for pod in pods:
+                if str(pod.get("h") or "") != horizon:
+                    continue
+                name = LAYER2_POD_LABELS_FA.get(
+                    str(pod.get("p") or ""), str(pod.get("p") or "")
+                )
+                direction = LAYER2_DIRECTION_LABELS_FA.get(
+                    str(pod.get("d") or "").upper(), str(pod.get("d") or "")
+                )
+                pod_votes.append(
+                    f"{name}: {direction} ({_layer2_num(pod.get('bps'), 2)} bps)"
+                )
+            if pod_votes:
+                lines.append(f"    رأی پادها در {horizon}: " + "، ".join(pod_votes))
+
+    if health:
+        health_parts = [
+            f"{LAYER2_POD_LABELS_FA.get(str(key), str(key))}={value}"
+            for key, value in health.items()
+        ]
+        lines.append("- سلامت پادها: " + "، ".join(health_parts))
+
+    weight_lines = _layer2_weight_lines(data.get("learned_pod_weights"))
+    if weight_lines:
+        lines.append("- وزن‌های یادگرفته‌شده روتر متا:")
+        lines.extend(weight_lines)
+
+    news_context = data.get("news_context")
+    if isinstance(news_context, Mapping) and news_context:
+        news_parts: list[str] = []
+        for pod_key, info in news_context.items():
+            if not isinstance(info, Mapping):
+                continue
+            label = LAYER2_POD_LABELS_FA.get(str(pod_key), str(pod_key))
+            alert = " | هشدار تعطیلی بازار طلا" if info.get("bazaar_alert") else ""
+            summary_txt = str(info.get("summary") or "")[:65]
+            news_parts.append(
+                f"{label} (ضریب شوک {_layer2_num(info.get('shock'), 2)}{alert}): {summary_txt}"
+            )
+        if news_parts:
+            lines.append("- ریسک خبری: " + " ؛ ".join(news_parts))
+
+    lines.append(
+        'حالا فقط آبجکت JSON خروجی را با {"headline_fa": شروع کن و برگردان؛ '
+        "هیچ متنی خارج از JSON ننویس."
+    )
+    return LAYER2_SYSTEM_PROMPT, "\n".join(lines)
+
+
+
+def should_escalate_layer2_to_gemini(layer1_snapshot: Mapping[str, Any]) -> bool:
+    """True when this tick deserves the premium Gemini escalation."""
+
+    for pack in _pack_items(layer1_snapshot):
+        state = str(pack.get("conflict_state") or "")
+        if state.startswith("DIVERGENCE_") and abs(
+            _safe_float(pack.get("conflict_score"))
+        ) >= 0.45:
+            return True
+
+    market = layer1_snapshot.get("market_snapshot")
+    market_regime = (
+        str(market.get("market_regime") or "") if isinstance(market, Mapping) else ""
+    )
+    if not market_regime:
+        market_regime = str(layer1_snapshot.get("market_regime") or "")
+    if market_regime == "VOL_SHOCK":
+        return True
+
+    for signal in _layer2_signal_candidates(layer1_snapshot):
+        if str(signal.get("pod_name") or "") not in CLOUD_NEWS_PODS:
+            continue
+        if str(signal.get("status") or "").upper() != "OK":
+            continue
+        if abs(_safe_float(signal.get("pred_bps"))) >= 12.0:
+            return True
+    return False
+
+
+def _layer2_signal_candidates(
+    layer1_snapshot: Mapping[str, Any],
+) -> list[Mapping[str, Any]]:
+    """Layer-1 signals in either the verbose or compact prompt shape."""
+
+    candidates: list[Mapping[str, Any]] = [
+        item
+        for item in (layer1_snapshot.get("signals") or [])
+        if isinstance(item, Mapping)
+    ]
+    prompt_payload = layer1_snapshot.get("ai_prompt_payload")
+    if isinstance(prompt_payload, Mapping):
+        for pod in prompt_payload.get("pods") or []:
+            if not isinstance(pod, Mapping):
+                continue
+            candidates.append(
+                {
+                    "pod_name": pod.get("p"),
+                    "status": pod.get("s"),
+                    "pred_bps": pod.get("bps"),
+                }
+            )
+    return candidates
+
+
+def _cloud_usage_tokens(usage: Any) -> dict[str, int]:
+    source = usage if isinstance(usage, Mapping) else {}
+    return {
+        "prompt_tokens": int(source.get("prompt_tokens") or 0),
+        "candidates_tokens": int(source.get("candidates_tokens") or 0),
+        "thoughts_tokens": int(source.get("thoughts_tokens") or 0),
+    }
+
+
+def request_cloud_ai_analysis(
+    ai_prompt_payload: Mapping[str, Any],
+    layer1_snapshot: Mapping[str, Any],
+    *,
+    provider: str = "openrouter",
+    api_key: str,
+    model_id: str | None = None,
+    timeout_sec: int = DEFAULT_CLOUD_TIMEOUT_SEC,
+    call_fn: Any = None,
+) -> dict[str, Any]:
+    """One 24/7 cloud Layer-2 call, verified by the same strict gate as the GPU."""
+
+    provider_name = str(provider or "openrouter").strip().lower()
+    if provider_name not in ("openrouter", "gemini"):
+        provider_name = "openrouter"
+    resolved_model = str(
+        model_id
+        or (
+            DEFAULT_OPENROUTER_MODEL_ID
+            if provider_name == "openrouter"
+            else GEMINI_HYDROGEN_MODEL_ID
+        )
+    )
+    result: dict[str, Any] = {
+        "ai_mode": "CPU_ONLY_OFFLINE",
+        "ai_verified": False,
+        "ai_model": resolved_model,
+        "provider": provider_name,
+        "gpu_latency_ms": 0.0,
+        "peak_vram_mib": 0.0,
+        "rejection_reasons": [],
+        "narrative": None,
+        "usage": _cloud_usage_tokens({}),
+    }
+    if not api_key:
+        result["rejection_reasons"] = [f"{provider_name}: missing api key"]
+        return result
+
+    system_prompt, user_prompt = build_layer2_prompts(ai_prompt_payload)
+    started = time.perf_counter()
+    try:
+        if call_fn is not None:
+            ai_output, tokens, err = call_fn(
+                system_prompt=system_prompt,
+                user_content=user_prompt,
+                api_key=api_key,
+                model_id=resolved_model,
+            )
+        elif provider_name == "gemini":
+            ai_output, tokens, err = call_gemini_json(
+                system_prompt=system_prompt,
+                user_content=user_prompt,
+                api_key=api_key,
+                model_id=resolved_model,
+                temperature=0.15,
+                max_output_tokens=2400,
+                thinking_level="low",
+                timeout_sec=int(timeout_sec),
+            )
+        else:
+            ai_output, tokens, err = call_openrouter_json(
+                system_prompt=system_prompt,
+                user_content=user_prompt,
+                api_key=api_key,
+                model_id=resolved_model,
+                temperature=0.15,
+                max_tokens=6000,
+                timeout_sec=int(timeout_sec),
+                reasoning_effort="low",
+            )
+    except Exception as exc:  # noqa: BLE001 - Layer 2 must never break a tick
+        result["gpu_latency_ms"] = round((time.perf_counter() - started) * 1000.0, 2)
+        result["rejection_reasons"] = [
+            f"{provider_name}: {type(exc).__name__}: {exc}"[:200]
+        ]
+        return result
+
+    result["gpu_latency_ms"] = round((time.perf_counter() - started) * 1000.0, 2)
+    result["usage"] = _cloud_usage_tokens(tokens)
+    if err is not None or ai_output is None:
+        result["rejection_reasons"] = [
+            f"{provider_name}: {str(err or 'empty_output')[:200]}"
+        ]
+        return result
+
+    verified, errors, sanitized = verify_ai_scenario_narrative(
+        ai_output, layer1_snapshot
+    )
+    if verified:
+        result["ai_mode"] = (
+            "CLOUD_DEEPSEEK_VERIFIED"
+            if provider_name == "openrouter"
+            else "CLOUD_GEMINI_VERIFIED"
+        )
+        result["ai_verified"] = True
+        result["narrative"] = sanitized
+        result["rejection_reasons"] = []
+    else:
+        result["ai_mode"] = "CPU_FALLBACK_REJECTED"
+        result["ai_verified"] = False
+        result["narrative"] = None
+        result["rejection_reasons"] = list(errors[:25])
+    return result
+
+
+
+def _sum_cloud_usages(usages: Sequence[Mapping[str, Any]]) -> dict[str, int]:
+    total = _cloud_usage_tokens({})
+    for usage in usages:
+        source = usage.get("usage") if isinstance(usage, Mapping) else {}
+        tokens = _cloud_usage_tokens(source)
+        for key in total:
+            total[key] += tokens[key]
+    return total
+
+
+def request_hybrid_layer2_analysis(
+    ai_prompt_payload: Mapping[str, Any],
+    layer1_snapshot: Mapping[str, Any],
+    *,
+    mode: str = "hybrid",
+    openrouter_api_key: str = "",
+    gemini_api_key: str = "",
+    openrouter_model_id: str = DEFAULT_OPENROUTER_MODEL_ID,
+    gemini_model_id: str = GEMINI_HYDROGEN_MODEL_ID,
+    timeout_sec: int = DEFAULT_CLOUD_TIMEOUT_SEC,
+    gemini_escalation_enabled: bool = True,
+    enable_local_gpu_fallback: bool = True,
+    gpu_call_fn: Any = None,
+    cloud_call_fn: Any = None,
+    gpu_kwargs: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Cloud-first Layer 2 (DeepSeek → Gemini escalation → local GPU fallback).
+
+    ``mode`` is one of ``hybrid``, ``cloud-only`` or ``gpu-only``. Every step is
+    fail-open and the returned dict always carries ``ai_mode``/``ai_verified`` so
+    :func:`apply_layer2_to_scenarios` can keep Layer-1 numbers untouched.
+    """
+
+    mode_norm = str(mode or "hybrid").strip().lower()
+    if mode_norm not in ("hybrid", "cloud-only", "gpu-only"):
+        mode_norm = "hybrid"
+    gpu_fn = gpu_call_fn or request_gpu_ai_analysis
+    gpu_params = dict(gpu_kwargs or {})
+    cloud_attempts: list[dict[str, Any]] = []
+    rejection_reasons: list[str] = []
+    started = time.perf_counter()
+
+    def _call_gpu() -> dict[str, Any]:
+        params = dict(gpu_params)
+        if gpu_fn is request_gpu_ai_analysis:
+            allowed = {
+                "ssh_host",
+                "remote_python",
+                "remote_script",
+                "model_id",
+                "timeout_sec",
+            }
+            params = {key: value for key, value in params.items() if key in allowed}
+            params.setdefault("timeout_sec", DEFAULT_GPU_TIMEOUT_SEC)
+        return gpu_fn(ai_prompt_payload, layer1_snapshot, **params)
+
+    def _call_cloud(provider: str, api_key: str, model_id: str) -> dict[str, Any]:
+        attempt = request_cloud_ai_analysis(
+            ai_prompt_payload,
+            layer1_snapshot,
+            provider=provider,
+            api_key=api_key,
+            model_id=model_id,
+            timeout_sec=timeout_sec,
+            call_fn=cloud_call_fn,
+        )
+        cloud_attempts.append(
+            {
+                "provider": provider,
+                "model_id": str(attempt.get("ai_model") or model_id),
+                "ai_mode": str(attempt.get("ai_mode") or ""),
+                "ai_verified": bool(attempt.get("ai_verified")),
+                "latency_ms": round(_safe_float(attempt.get("gpu_latency_ms")), 2),
+                "usage": _cloud_usage_tokens(attempt.get("usage")),
+                "rejection_reasons": list(attempt.get("rejection_reasons") or []),
+            }
+        )
+        return attempt
+
+    def _final(result: Mapping[str, Any]) -> dict[str, Any]:
+        out = dict(result)
+        out["provider"] = str(out.get("provider") or "")
+        out["gpu_latency_ms"] = round(_safe_float(out.get("gpu_latency_ms")), 2)
+        out["peak_vram_mib"] = round(_safe_float(out.get("peak_vram_mib")), 2)
+        usage = out.get("usage")
+        out["usage"] = (
+            _cloud_usage_tokens(usage) if usage else _sum_cloud_usages(cloud_attempts)
+        )
+        out["cloud_usages"] = list(cloud_attempts)
+        return out
+
+    if mode_norm == "gpu-only":
+        try:
+            return _final(_call_gpu())
+        except Exception as exc:  # noqa: BLE001 - never break the tick
+            return _final(
+                {
+                    "ai_mode": "CPU_ONLY_OFFLINE",
+                    "ai_verified": False,
+                    "ai_model": str(gpu_params.get("model_id") or ""),
+                    "provider": "gpu",
+                    "gpu_latency_ms": round(
+                        (time.perf_counter() - started) * 1000.0, 2
+                    ),
+                    "peak_vram_mib": 0.0,
+                    "rejection_reasons": [f"gpu: {type(exc).__name__}: {exc}"[:200]],
+                    "narrative": None,
+                }
+            )
+
+
+    reached_verifier = False
+    gemini_tried = False
+
+    def _consume(attempt: Mapping[str, Any]) -> None:
+        nonlocal reached_verifier
+        if str(attempt.get("ai_mode") or "") == "CPU_FALLBACK_REJECTED":
+            reached_verifier = True
+        rejection_reasons.extend(
+            str(reason) for reason in (attempt.get("rejection_reasons") or [])
+        )
+
+    if (
+        gemini_escalation_enabled
+        and gemini_api_key
+        and should_escalate_layer2_to_gemini(layer1_snapshot)
+    ):
+        gemini_tried = True
+        escalation = _call_cloud("gemini", gemini_api_key, gemini_model_id)
+        if bool(escalation.get("ai_verified")):
+            return _final(escalation)
+        _consume(escalation)
+
+    if openrouter_api_key:
+        primary = _call_cloud("openrouter", openrouter_api_key, openrouter_model_id)
+        if bool(primary.get("ai_verified")):
+            return _final(primary)
+        _consume(primary)
+
+    if not gemini_tried and gemini_api_key:
+        gemini_tried = True
+        secondary = _call_cloud("gemini", gemini_api_key, gemini_model_id)
+        if bool(secondary.get("ai_verified")):
+            return _final(secondary)
+        _consume(secondary)
+
+    if mode_norm == "hybrid" and enable_local_gpu_fallback:
+        gpu_result: dict[str, Any] | None = None
+        try:
+            gpu_result = _call_gpu()
+        except Exception as exc:  # noqa: BLE001 - never break the tick
+            gpu_result = None
+            rejection_reasons.append(f"gpu: {type(exc).__name__}: {exc}"[:200])
+        if gpu_result is not None:
+            if bool(gpu_result.get("ai_verified")):
+                return _final(gpu_result)
+            _consume(gpu_result)
+
+    return _final(
+        {
+            "ai_mode": (
+                "CPU_FALLBACK_REJECTED" if reached_verifier else "CPU_ONLY_OFFLINE"
+            ),
+            "ai_verified": False,
+            "ai_model": "",
+            "provider": "",
+            "gpu_latency_ms": round((time.perf_counter() - started) * 1000.0, 2),
+            "peak_vram_mib": 0.0,
+            "rejection_reasons": rejection_reasons[:25],
+            "narrative": None,
+        }
+    )
+
+
+def record_layer2_cloud_usage(
+    news_db_path: Path | str,
+    layer2_result: Mapping[str, Any],
+    *,
+    now_epoch: int | None = None,
+) -> bool:
+    """Fail-open token accounting for cloud Layer-2 attempts (``news_api_usage``)."""
+
+    try:
+        path = Path(news_db_path)
+        if not path.exists():
+            return False
+        result = dict(layer2_result or {})
+        attempts: list[Mapping[str, Any]] = []
+        raw_attempts = result.get("cloud_usages")
+        if isinstance(raw_attempts, (list, tuple)):
+            attempts = [
+                item for item in raw_attempts if isinstance(item, Mapping) and item
+            ]
+        if not attempts:
+            usage = result.get("usage")
+            if not isinstance(usage, Mapping) or not usage:
+                return False
+            attempts = [
+                {
+                    "provider": str(result.get("provider") or ""),
+                    "model_id": str(result.get("ai_model") or ""),
+                    "ai_mode": str(result.get("ai_mode") or ""),
+                    "latency_ms": result.get("gpu_latency_ms", 0.0),
+                    "usage": dict(usage),
+                    "rejection_reasons": list(result.get("rejection_reasons") or []),
+                }
+            ]
+
+        ts_epoch = int(now_epoch if now_epoch is not None else time.time())
+        utc_date = datetime.fromtimestamp(ts_epoch, tz=timezone.utc).strftime("%Y-%m-%d")
+        rows: list[tuple[Any, ...]] = []
+        for attempt in attempts:
+            provider = str(attempt.get("provider") or "")
+            model_id = str(attempt.get("model_id") or "")
+            if not model_id:
+                model_id = (
+                    GEMINI_HYDROGEN_MODEL_ID
+                    if provider == "gemini"
+                    else DEFAULT_OPENROUTER_MODEL_ID
+                )
+            tokens = _cloud_usage_tokens(attempt.get("usage"))
+            mode = str(attempt.get("ai_mode") or "")
+            status = (
+                "ERROR"
+                if mode == "CPU_ONLY_OFFLINE"
+                else ("REJECTED" if mode == "CPU_FALLBACK_REJECTED" else "OK")
+            )
+            reasons = [str(reason) for reason in (attempt.get("rejection_reasons") or [])]
+            rows.append(
+                (
+                    ts_epoch,
+                    utc_date,
+                    model_id,
+                    0,
+                    int(tokens["prompt_tokens"]),
+                    int(tokens["candidates_tokens"]),
+                    int(tokens["thoughts_tokens"]),
+                    int(_safe_float(attempt.get("latency_ms"))),
+                    status,
+                    " | ".join(reasons)[:400],
+                )
+            )
+        if not rows:
+            return False
+        with sqlite3.connect(str(path)) as conn:
+            conn.executemany(
+                """
+                INSERT INTO news_api_usage (
+                    ts_epoch, utc_date, model_id, cluster_count,
+                    prompt_tokens, candidates_tokens, thoughts_tokens,
+                    latency_ms, status, error_text
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows,
+            )
+            conn.commit()
+        return True
+    except Exception:  # noqa: BLE001 - accounting must never break the tick
+        return False
+
 
 
 def run_central_layer2(

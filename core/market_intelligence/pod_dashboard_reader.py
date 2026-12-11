@@ -1662,6 +1662,7 @@ def _base_payload(pod_dir: Path, lookback_hours: int) -> dict[str, Any]:
         "bus_tick_epoch": None,
         "ai_mode": AI_MODE_CPU,
         "ai_mode_raw": "",
+        "ai_backend": "cpu",
         "ai_verified": 0,
         "ai_model": "",
         "gpu_latency_ms": 0.0,
@@ -1724,13 +1725,27 @@ def load_pod_scenarios_payload(
     layer2 = raw_layer2 if isinstance(raw_layer2, Mapping) else {}
     ai_verified = _safe_int(scenarios.get("ai_verified", layer2.get("ai_verified")), 0)
     ai_mode_raw = _clean_text(scenarios.get("ai_mode") or layer2.get("ai_mode"))
+    ai_mode_upper = ai_mode_raw.upper()
+    cloud_verified = ai_mode_upper.startswith("CLOUD_")
     ai_mode = (
         AI_MODE_GPU
-        if ai_verified or ai_mode_raw.upper() == AI_MODE_GPU
+        if ai_verified or ai_mode_upper == AI_MODE_GPU or cloud_verified
         else AI_MODE_CPU
     )
+    if cloud_verified:
+        if "DEEPSEEK" in ai_mode_upper:
+            ai_backend = "cloud_deepseek"
+        elif "GEMINI" in ai_mode_upper:
+            ai_backend = "cloud_gemini"
+        else:
+            ai_backend = "cloud_ai"
+    elif ai_mode == AI_MODE_GPU:
+        ai_backend = "local_gpu"
+    else:
+        ai_backend = "cpu"
     payload["ai_mode"] = ai_mode
     payload["ai_mode_raw"] = ai_mode_raw
+    payload["ai_backend"] = ai_backend
     payload["ai_verified"] = 1 if ai_verified else 0
     payload["ai_model"] = _clean_text(
         scenarios.get("ai_model") or layer2.get("ai_model")

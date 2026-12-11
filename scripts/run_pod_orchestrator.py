@@ -14,6 +14,7 @@ Everything is fail-open: a missing pod input degrades that pod, never the run.
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 from pathlib import Path
 import sys
@@ -24,6 +25,11 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from core.market_intelligence.llm_router import (  # noqa: E402
+    DEFAULT_NEWS_ENV_PATH,
+    load_gemini_api_key,
+    load_openrouter_api_key,
+)
 from core.market_intelligence.pod_orchestrator.bus import (  # noqa: E402
     ScenarioLedgerStore,
     SignalBusStore,
@@ -39,7 +45,9 @@ from core.market_intelligence.pod_orchestrator.central_layer2 import (  # noqa: 
     DEFAULT_GPU_TIMEOUT_SEC,
     apply_layer2_to_scenarios,
     build_disabled_layer2_result,
+    record_layer2_cloud_usage,
     request_gpu_ai_analysis,
+    request_hybrid_layer2_analysis,
 )
 from core.market_intelligence.pod_orchestrator.central_meta_v2 import (  # noqa: E402
     load_central_meta_bundle,
@@ -94,6 +102,17 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="which multi-fold suite to run with --replay-multifold",
     )
     parser.add_argument("--enable-gpu-ai", action="store_true", help="optional Layer-2 GPU narrative hook")
+    parser.add_argument(
+        "--layer2-mode",
+        choices=("hybrid", "gpu-only", "cloud-only"),
+        default="hybrid",
+        help="Layer-2 backend strategy when --enable-gpu-ai is set",
+    )
+    parser.add_argument(
+        "--env-path",
+        default=str(DEFAULT_NEWS_ENV_PATH),
+        help="root-only env file holding the cloud LLM API keys",
+    )
     parser.add_argument("--gpu-ssh-host", default="local-gpu", help="GPU host alias for Layer 2")
     parser.add_argument("--gpu-model-id", default=DEFAULT_GPU_MODEL_ID)
     parser.add_argument("--gpu-timeout-sec", type=int, default=DEFAULT_GPU_TIMEOUT_SEC)
@@ -121,19 +140,40 @@ def _try_layer2(
     gpu_ssh_host: str,
     model_id: str,
     timeout_sec: int,
+    layer2_mode: str = "hybrid",
+    env_path: Path | str = DEFAULT_NEWS_ENV_PATH,
+    news_db_path: Path | str = DEFAULT_NEWS_DB,
 ) -> dict[str, Any]:
-    """Optional Layer-2 GPU narrative; always fail open to CPU-only output."""
+    """Optional Layer-2 narrative (cloud-first hybrid); always fail open to CPU."""
 
     payload = result.get("ai_prompt_payload") or {}
     snapshot = result_to_json(result)
+    mode = str(layer2_mode or "hybrid").strip().lower()
+    if mode not in ("hybrid", "gpu-only", "cloud-only"):
+        mode = "hybrid"
     try:
-        return request_gpu_ai_analysis(
+        openrouter_api_key = (
+            load_openrouter_api_key(env_path) if mode != "gpu-only" else ""
+        )
+        gemini_api_key = load_gemini_api_key(env_path) if mode != "gpu-only" else ""
+        layer2 = request_hybrid_layer2_analysis(
             payload,
             snapshot,
-            ssh_host=gpu_ssh_host,
-            model_id=model_id,
-            timeout_sec=timeout_sec,
+            mode=mode,
+            openrouter_api_key=openrouter_api_key,
+            gemini_api_key=gemini_api_key,
+            gemini_escalation_enabled=True,
+            enable_local_gpu_fallback=(mode == "hybrid"),
+            gpu_kwargs={
+                "ssh_host": gpu_ssh_host,
+                "model_id": model_id,
+                "timeout_sec": timeout_sec,
+            },
         )
+        record_layer2_cloud_usage(
+            news_db_path, layer2, now_epoch=int(time.time())
+        )
+        return layer2
     except Exception as exc:  # noqa: BLE001 - Layer 2 must never break a tick
         return {
             "ai_mode": "CPU_ONLY_OFFLINE",
@@ -265,12 +305,28 @@ def _run_tick(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
     narrative_updated = 0
     try:
         if args.enable_gpu_ai:
-            layer2 = _try_layer2(
-                result,
-                gpu_ssh_host=str(args.gpu_ssh_host),
-                model_id=str(args.gpu_model_id),
-                timeout_sec=int(args.gpu_timeout_sec),
+            layer2_kwargs: dict[str, Any] = {
+                "gpu_ssh_host": str(args.gpu_ssh_host),
+                "model_id": str(args.gpu_model_id),
+                "timeout_sec": int(args.gpu_timeout_sec),
+            }
+            optional_kwargs: dict[str, Any] = {
+                "layer2_mode": str(getattr(args, "layer2_mode", "hybrid")),
+                "env_path": str(getattr(args, "env_path", DEFAULT_NEWS_ENV_PATH)),
+                "news_db_path": str(args.news_db),
+            }
+            try:
+                supported = set(inspect.signature(_try_layer2).parameters)
+            except (TypeError, ValueError):
+                supported = set()
+            layer2_kwargs.update(
+                {
+                    key: value
+                    for key, value in optional_kwargs.items()
+                    if key in supported
+                }
             )
+            layer2 = _try_layer2(result, **layer2_kwargs)
         else:
             layer2 = build_disabled_layer2_result()
         enriched = apply_layer2_to_scenarios(layer1_snapshot, layer2)

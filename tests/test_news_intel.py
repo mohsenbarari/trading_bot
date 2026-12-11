@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from unittest import mock
 
+from core.market_intelligence import llm_router
 from core.market_intelligence.news_intel import (
     CALENDAR_SOURCE,
     NewsIntelStore,
     NewsSourceSpec,
     RawNewsCandidate,
+    analyze_pending_clusters_hybrid,
     analyze_pending_clusters_with_gemini,
     build_news_dashboard_summary,
     build_news_pod_snapshot,
@@ -20,6 +24,7 @@ from core.market_intelligence.news_intel import (
     parse_telegram_public_html,
     score_relevance_and_filter,
     settle_news_market_impacts,
+    should_escalate_cluster_to_gemini,
 )
 
 
@@ -2414,6 +2419,665 @@ class NewsIntelPhase4FHardeningTests(unittest.TestCase):
             # RANGE_WAIT shrinks 240m by 0.30 and resets the shock band to exactly 1.0.
             self.assertAlmostEqual(range_snap["horizon_bps"]["240m"], 11.97, places=1)
             self.assertEqual(range_snap["shock_band_multiplier"], 1.0)
+HYBRID_NOW = 1_796_000_100
+DEEPSEEK_MODEL_ID = "deepseek/deepseek-v4.1-flash-1017"
+GEMINI_HYDROGEN_MODEL = "models/gemini-4-hydrogen"
+
+
+def _insert_hybrid_cluster(
+    db_path: Path,
+    *,
+    title: str,
+    published_epoch: int,
+    is_bazaar_policy: int = 0,
+    max_relevance: float = 0.60,
+) -> int:
+    conn = sqlite3.connect(str(db_path))
+    try:
+        cur = conn.execute(
+            """
+            INSERT INTO news_clusters (
+                domain, canonical_title, canonical_body, tokens_json,
+                first_seen_epoch, last_seen_epoch, published_epoch, mention_count,
+                source_ids_json, max_reliability, max_relevance, is_bazaar_policy,
+                needs_analysis
+            ) VALUES ('GLOBAL', ?, 'body text', '[]', ?, ?, ?, 1, '[]', 0.90, ?, ?, 1)
+            """,
+            (
+                title,
+                published_epoch,
+                published_epoch,
+                published_epoch,
+                max_relevance,
+                is_bazaar_policy,
+            ),
+        )
+        conn.commit()
+        return int(cur.lastrowid)
+    finally:
+        conn.close()
+
+
+def _saved_analysis_models(db_path: Path) -> dict[int, str]:
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute(
+            "SELECT cluster_id, model_id FROM news_analyses"
+        ).fetchall()
+    finally:
+        conn.close()
+    return {int(row["cluster_id"]): str(row["model_id"]) for row in rows}
+
+
+def _tier1_item(cluster_id: int, **overrides: object) -> dict:
+    item: dict = {
+        "cluster_id": int(cluster_id),
+        "relevance": "LOW",
+        "story_key": "",
+        "novelty": "NEW_CATALYST",
+        "duplicate_of_cluster_id": 0,
+        "category": "OTHER",
+        "horizon": "INTRADAY",
+        "xau_direction": "NEUTRAL",
+        "iran_fx_direction": "NEUTRAL",
+        "abshodeh_direction": "NEUTRAL",
+        "impact_magnitude": 0.2,
+        "volatility_risk": 0.3,
+        "confidence": 0.8,
+        "prob_up": 0.3,
+        "prob_down": 0.3,
+        "prob_range": 0.4,
+        "bazaar_status_note_fa": "",
+        "summary_fa": "خلاصه آزمایشی خبر برای تحلیل لایه اول",
+        "headline_fa": "تیتر آزمایشی خبر",
+        "news_detail_fa": "جزئیات آزمایشی خبر برای تحلیل دقیق بازار",
+        "why_important_fa": "اهمیت آزمایشی این خبر برای بازار طلا",
+        "gemini_analysis_fa": "تحلیل آزمایشی مسیر انتقال اثر خبر",
+        "telegram_worthy": False,
+        "event_theme": "OTHER_THEME",
+        "escalation_level": "ROUTINE_IN_REGIME",
+        "market_surprise_score": 0.2,
+    }
+    item.update(overrides)
+    return item
+class LlmRouterHelperTests(unittest.TestCase):
+    def test_extract_json_object_strips_think_blocks_and_fences(self) -> None:
+        raw = (
+            "preamble  thinkinginternal reasoning only</think>\n"
+            '```json\n{"items": [{"cluster_id": 7}]}\n```\ntrailing prose'
+        )
+        self.assertEqual(
+            llm_router.extract_json_object(raw), {"items": [{"cluster_id": 7}]}
+        )
+        self.assertEqual(
+            llm_router.extract_json_object('prefix {"a": {"b": 2}} trailing'),
+            {"a": {"b": 2}},
+        )
+        self.assertIsNone(llm_router.extract_json_object("no json here"))
+        self.assertIsNone(llm_router.extract_json_object(""))
+        self.assertIsNone(llm_router.extract_json_object("[1, 2, 3]"))
+
+    def test_estimate_call_cost_usd_uses_per_model_pricing(self) -> None:
+        self.assertAlmostEqual(
+            llm_router.estimate_call_cost_usd(
+                DEEPSEEK_MODEL_ID,
+                prompt_tokens=1_000_000,
+                candidates_tokens=1_000_000,
+            ),
+            0.55,
+        )
+        self.assertAlmostEqual(
+            llm_router.estimate_call_cost_usd(
+                DEEPSEEK_MODEL_ID,
+                prompt_tokens=0,
+                candidates_tokens=0,
+                thoughts_tokens=1_000_000,
+            ),
+            0.4,
+        )
+        self.assertAlmostEqual(
+            llm_router.estimate_call_cost_usd(
+                GEMINI_HYDROGEN_MODEL,
+                prompt_tokens=1_000_000,
+                candidates_tokens=1_000_000,
+            ),
+            3.5,
+        )
+        self.assertEqual(
+            llm_router.estimate_call_cost_usd(
+                "unknown/model", prompt_tokens=10, candidates_tokens=10
+            ),
+            0.0,
+        )
+
+    def test_load_env_secret_prefers_env_then_parses_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".news_ai.env"
+            env_file.write_text(
+                "# root-only secrets\n"
+                "\n"
+                "OPENROUTER_API_KEY='test-deepseek-placeholder'\n"
+                'GEMINI_API_KEY="test-gemini-placeholder"\n',
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ):
+                os.environ.pop("OPENROUTER_API_KEY", None)
+                os.environ.pop("GEMINI_API_KEY", None)
+                self.assertEqual(
+                    llm_router.load_env_secret("OPENROUTER_API_KEY", env_file),
+                    "test-deepseek-placeholder",
+                )
+                self.assertEqual(
+                    llm_router.load_openrouter_api_key(env_file),
+                    "test-deepseek-placeholder",
+                )
+                self.assertEqual(
+                    llm_router.load_gemini_api_key(env_file),
+                    "test-gemini-placeholder",
+                )
+                self.assertEqual(llm_router.load_env_secret("MISSING_KEY", env_file), "")
+                self.assertEqual(
+                    llm_router.load_env_secret(
+                        "OPENROUTER_API_KEY", Path(tmp) / "absent.env"
+                    ),
+                    "",
+                )
+                self.assertEqual(llm_router.load_env_secret("", env_file), "")
+                os.environ["OPENROUTER_API_KEY"] = "env-wins"
+                self.assertEqual(
+                    llm_router.load_env_secret("OPENROUTER_API_KEY", env_file),
+                    "env-wins",
+                )
+class HybridNewsEscalationTests(unittest.TestCase):
+    def test_escalation_gate_cases(self) -> None:
+        cluster = {"cluster_id": 1, "is_bazaar_policy": 0}
+        low = _tier1_item(1, relevance="LOW", impact_magnitude=0.2, confidence=0.9)
+        self.assertFalse(should_escalate_cluster_to_gemini(cluster, low))
+        self.assertTrue(
+            should_escalate_cluster_to_gemini(cluster, _tier1_item(1, relevance="HIGH"))
+        )
+        self.assertTrue(
+            should_escalate_cluster_to_gemini(
+                cluster, _tier1_item(1, telegram_worthy=True)
+            )
+        )
+        self.assertTrue(
+            should_escalate_cluster_to_gemini(
+                {"cluster_id": 1, "is_bazaar_policy": 1}, low
+            )
+        )
+        self.assertTrue(
+            should_escalate_cluster_to_gemini(
+                cluster, _tier1_item(1, bazaar_status_note_fa="تعطیلی بازار طلا")
+            )
+        )
+        self.assertTrue(
+            should_escalate_cluster_to_gemini(
+                cluster, _tier1_item(1, escalation_level="REGIME_SHIFT")
+            )
+        )
+        self.assertTrue(
+            should_escalate_cluster_to_gemini(
+                cluster, _tier1_item(1, impact_magnitude=0.70)
+            )
+        )
+        # MEDIUM + material impact but low confidence escalates (uncertain call).
+        self.assertTrue(
+            should_escalate_cluster_to_gemini(
+                cluster,
+                _tier1_item(1, relevance="MEDIUM", impact_magnitude=0.5, confidence=0.5),
+            )
+        )
+        # MEDIUM + material impact with confidence stays Tier-1 cheap.
+        self.assertFalse(
+            should_escalate_cluster_to_gemini(
+                cluster,
+                _tier1_item(1, relevance="MEDIUM", impact_magnitude=0.5, confidence=0.9),
+            )
+        )
+        # Rehashes and confirmed duplicates never spend Gemini tokens.
+        self.assertFalse(
+            should_escalate_cluster_to_gemini(
+                cluster, _tier1_item(1, relevance="HIGH", novelty="DUPLICATE_REHASH")
+            )
+        )
+        self.assertFalse(
+            should_escalate_cluster_to_gemini(
+                cluster, _tier1_item(1, relevance="HIGH", novelty="PRICE_RECAP_ONLY")
+            )
+        )
+        self.assertFalse(
+            should_escalate_cluster_to_gemini(
+                cluster, _tier1_item(1, relevance="HIGH", duplicate_of_cluster_id=9)
+            )
+        )
+
+    def test_hybrid_routine_batch_uses_deepseek_only(self) -> None:
+        import core.market_intelligence.news_intel as ni
+
+        with tempfile.TemporaryDirectory() as tmp:
+            news_db = Path(tmp) / "news_intel.sqlite3"
+            store = NewsIntelStore(news_db)
+            routine = _insert_hybrid_cluster(
+                news_db, title="routine macro note", published_epoch=HYBRID_NOW - 600
+            )
+            deepseek_seen: list[list[int]] = []
+            gemini_seen: list[list[int]] = []
+
+            def fake_deepseek(
+                clusters, *, api_key, recent_stories=None, regime_memory=None, timeout_sec=45
+            ):
+                deepseek_seen.append([int(cl["cluster_id"]) for cl in clusters])
+                return (
+                    [_tier1_item(int(cl["cluster_id"])) for cl in clusters],
+                    {"prompt_tokens": 100, "candidates_tokens": 50, "thoughts_tokens": 10},
+                    None,
+                )
+
+            def fake_gemini(
+                clusters, *, api_key, recent_stories=None, regime_memory=None, timeout_sec=40
+            ):
+                gemini_seen.append([int(cl["cluster_id"]) for cl in clusters])
+                return [], {}, None
+
+            result = analyze_pending_clusters_hybrid(
+                store,
+                now_epoch=HYBRID_NOW,
+                openrouter_api_key="test-openrouter-key",
+                gemini_api_key="test-gemini-key",
+                coalesce=False,
+                deepseek_call_fn=fake_deepseek,
+                gemini_call_fn=fake_gemini,
+            )
+            self.assertEqual(result["status"], "OK")
+            self.assertEqual(result["deepseek_calls"], 1)
+            self.assertEqual(result["gemini_calls"], 0)
+            self.assertEqual(result["escalated"], 0)
+            self.assertEqual(result["calls"], 1)
+            self.assertEqual(result["analyzed"], 1)
+            self.assertEqual(deepseek_seen, [[routine]])
+            self.assertEqual(gemini_seen, [])
+            self.assertEqual(
+                _saved_analysis_models(news_db),
+                {routine: ni.OPENROUTER_DEEPSEEK_MODEL_ID},
+            )
+            budget = store.get_budget_status(
+                now_epoch=HYBRID_NOW, model_id=ni.OPENROUTER_DEEPSEEK_MODEL_ID
+            )
+            self.assertEqual(budget["calls_today"], 1)
+            self.assertEqual(budget["prompt_tokens_today"], 100)
+
+    def test_hybrid_mixed_batch_escalates_only_high(self) -> None:
+        import core.market_intelligence.news_intel as ni
+
+        with tempfile.TemporaryDirectory() as tmp:
+            news_db = Path(tmp) / "news_intel.sqlite3"
+            store = NewsIntelStore(news_db)
+            high_id = _insert_hybrid_cluster(
+                news_db,
+                title="Fed surprises with 50bps cut",
+                published_epoch=HYBRID_NOW - 300,
+                max_relevance=0.92,
+            )
+            low_id = _insert_hybrid_cluster(
+                news_db,
+                title="routine analyst commentary",
+                published_epoch=HYBRID_NOW - 200,
+                max_relevance=0.40,
+            )
+            deepseek_seen: list[list[int]] = []
+            gemini_seen: list[list[int]] = []
+
+            def fake_deepseek(
+                clusters, *, api_key, recent_stories=None, regime_memory=None, timeout_sec=45
+            ):
+                deepseek_seen.append([int(cl["cluster_id"]) for cl in clusters])
+                out = []
+                for cl in clusters:
+                    cid = int(cl["cluster_id"])
+                    if cid == high_id:
+                        out.append(
+                            _tier1_item(
+                                cid,
+                                relevance="HIGH",
+                                impact_magnitude=0.8,
+                                telegram_worthy=True,
+                            )
+                        )
+                    else:
+                        out.append(_tier1_item(cid, relevance="LOW", impact_magnitude=0.1))
+                return (
+                    out,
+                    {"prompt_tokens": 200, "candidates_tokens": 80, "thoughts_tokens": 0},
+                    None,
+                )
+
+            def fake_gemini(
+                clusters, *, api_key, recent_stories=None, regime_memory=None, timeout_sec=40
+            ):
+                gemini_seen.append([int(cl["cluster_id"]) for cl in clusters])
+                return (
+                    [
+                        _tier1_item(
+                            int(cl["cluster_id"]),
+                            relevance="HIGH",
+                            impact_magnitude=0.9,
+                            headline_fa="تیتر ارتقا یافته تحلیل گوگل",
+                        )
+                        for cl in clusters
+                    ],
+                    {"prompt_tokens": 300, "candidates_tokens": 120, "thoughts_tokens": 40},
+                    None,
+                )
+
+            result = analyze_pending_clusters_hybrid(
+                store,
+                now_epoch=HYBRID_NOW,
+                openrouter_api_key="test-openrouter-key",
+                gemini_api_key="test-gemini-key",
+                coalesce=False,
+                deepseek_call_fn=fake_deepseek,
+                gemini_call_fn=fake_gemini,
+            )
+            self.assertEqual(result["status"], "OK")
+            self.assertEqual(result["deepseek_calls"], 1)
+            self.assertEqual(result["gemini_calls"], 1)
+            self.assertEqual(result["escalated"], 1)
+            self.assertEqual(result["calls"], 2)
+            self.assertEqual(result["analyzed"], 2)
+            self.assertEqual(len(deepseek_seen), 1)
+            self.assertEqual(set(deepseek_seen[0]), {high_id, low_id})
+            self.assertEqual(gemini_seen, [[high_id]])
+            self.assertEqual(
+                _saved_analysis_models(news_db),
+                {high_id: ni.GEMINI_MODEL_ID, low_id: ni.OPENROUTER_DEEPSEEK_MODEL_ID},
+            )
+
+    def test_hybrid_deepseek_error_falls_back_to_gemini(self) -> None:
+        import core.market_intelligence.news_intel as ni
+
+        with tempfile.TemporaryDirectory() as tmp:
+            news_db = Path(tmp) / "news_intel.sqlite3"
+            store = NewsIntelStore(news_db)
+            cid = _insert_hybrid_cluster(
+                news_db, title="Hormuz tanker incident", published_epoch=HYBRID_NOW - 120
+            )
+            gemini_seen: list[list[int]] = []
+
+            def failing_deepseek(
+                clusters, *, api_key, recent_stories=None, regime_memory=None, timeout_sec=45
+            ):
+                return (
+                    [],
+                    {"prompt_tokens": 11, "candidates_tokens": 0, "thoughts_tokens": 0},
+                    "http_503: upstream unavailable",
+                )
+
+            def fake_gemini(
+                clusters, *, api_key, recent_stories=None, regime_memory=None, timeout_sec=40
+            ):
+                gemini_seen.append([int(cl["cluster_id"]) for cl in clusters])
+                return (
+                    [
+                        _tier1_item(int(cl["cluster_id"]), relevance="MEDIUM")
+                        for cl in clusters
+                    ],
+                    {"prompt_tokens": 400, "candidates_tokens": 150, "thoughts_tokens": 60},
+                    None,
+                )
+
+            result = analyze_pending_clusters_hybrid(
+                store,
+                now_epoch=HYBRID_NOW,
+                openrouter_api_key="test-openrouter-key",
+                gemini_api_key="test-gemini-key",
+                coalesce=False,
+                deepseek_call_fn=failing_deepseek,
+                gemini_call_fn=fake_gemini,
+            )
+            self.assertEqual(result["deepseek_calls"], 1)
+            self.assertEqual(result["gemini_calls"], 1)
+            self.assertEqual(result["escalated"], 0)
+            self.assertEqual(result["status"], "OK")
+            self.assertEqual(result["analyzed"], 1)
+            self.assertEqual(gemini_seen, [[cid]])
+            self.assertEqual(_saved_analysis_models(news_db), {cid: ni.GEMINI_MODEL_ID})
+            deepseek_budget = store.get_budget_status(
+                now_epoch=HYBRID_NOW, model_id=ni.OPENROUTER_DEEPSEEK_MODEL_ID
+            )
+            self.assertEqual(deepseek_budget["calls_today"], 1)
+            gemini_budget = store.get_budget_status(
+                now_epoch=HYBRID_NOW, model_id=ni.GEMINI_MODEL_ID
+            )
+            self.assertEqual(gemini_budget["calls_today"], 1)
+            self.assertEqual(gemini_budget["prompt_tokens_today"], 400)
+
+    def test_hybrid_gemini_capped_preserves_tier1_deepseek(self) -> None:
+        import core.market_intelligence.news_intel as ni
+
+        with tempfile.TemporaryDirectory() as tmp:
+            news_db = Path(tmp) / "news_intel.sqlite3"
+            store = NewsIntelStore(news_db)
+            cid = _insert_hybrid_cluster(
+                news_db,
+                title="Tehran gold bazaar halts trading",
+                published_epoch=HYBRID_NOW - 90,
+                max_relevance=0.95,
+            )
+            # Burn the single allowed Gemini slot for today.
+            store.record_api_usage(
+                now_epoch=HYBRID_NOW,
+                cluster_count=1,
+                status="OK",
+                model_id=ni.GEMINI_MODEL_ID,
+            )
+            gemini_seen: list[list[int]] = []
+
+            def fake_deepseek(
+                clusters, *, api_key, recent_stories=None, regime_memory=None, timeout_sec=45
+            ):
+                return (
+                    [
+                        _tier1_item(int(cl["cluster_id"]), relevance="HIGH")
+                        for cl in clusters
+                    ],
+                    {"prompt_tokens": 90, "candidates_tokens": 30, "thoughts_tokens": 0},
+                    None,
+                )
+
+            def fake_gemini(
+                clusters, *, api_key, recent_stories=None, regime_memory=None, timeout_sec=40
+            ):
+                gemini_seen.append([int(cl["cluster_id"]) for cl in clusters])
+                return [_tier1_item(int(cl["cluster_id"]))], {}, None
+
+            result = analyze_pending_clusters_hybrid(
+                store,
+                now_epoch=HYBRID_NOW,
+                openrouter_api_key="test-openrouter-key",
+                gemini_api_key="test-gemini-key",
+                daily_call_cap=1,
+                coalesce=False,
+                deepseek_call_fn=fake_deepseek,
+                gemini_call_fn=fake_gemini,
+            )
+            self.assertEqual(result["gemini_calls"], 0)
+            self.assertEqual(result["escalated"], 0)
+            self.assertEqual(result["analyzed"], 1)
+            self.assertEqual(gemini_seen, [])
+            self.assertEqual(
+                _saved_analysis_models(news_db),
+                {cid: ni.OPENROUTER_DEEPSEEK_MODEL_ID},
+            )
+
+    def test_hybrid_without_openrouter_key_uses_legacy_gemini_path(self) -> None:
+        import core.market_intelligence.news_intel as ni
+
+        with tempfile.TemporaryDirectory() as tmp:
+            news_db = Path(tmp) / "news_intel.sqlite3"
+            store = NewsIntelStore(news_db)
+            cid = _insert_hybrid_cluster(
+                news_db, title="FOMC statement preview", published_epoch=HYBRID_NOW - 60
+            )
+
+            def fake_gemini(
+                clusters, *, api_key, recent_stories=None, regime_memory=None, timeout_sec=40
+            ):
+                return (
+                    [
+                        _tier1_item(int(cl["cluster_id"]), relevance="HIGH")
+                        for cl in clusters
+                    ],
+                    {"prompt_tokens": 50, "candidates_tokens": 20, "thoughts_tokens": 0},
+                    None,
+                )
+
+            result = analyze_pending_clusters_hybrid(
+                store,
+                now_epoch=HYBRID_NOW,
+                openrouter_api_key="",
+                gemini_api_key="test-gemini-key",
+                coalesce=False,
+                gemini_call_fn=fake_gemini,
+            )
+            self.assertEqual(result["deepseek_calls"], 0)
+            self.assertEqual(result["escalated"], 0)
+            self.assertEqual(result["gemini_calls"], result["calls"])
+            self.assertEqual(result["calls"], 1)
+            self.assertEqual(result["analyzed"], 1)
+            self.assertEqual(_saved_analysis_models(news_db), {cid: ni.GEMINI_MODEL_ID})
+
+    def test_deepseek_batch_sets_model_id_and_rejects_bad_items(self) -> None:
+        import core.market_intelligence.news_intel as ni
+
+        clusters = [
+            {
+                "cluster_id": 5,
+                "domain": "GLOBAL",
+                "published_epoch": HYBRID_NOW,
+                "canonical_title": "Fed holds rates steady",
+                "canonical_body": "body text",
+                "source_ids_json": "[]",
+                "mention_count": 1,
+                "max_relevance": 0.8,
+                "is_bazaar_policy": 0,
+            }
+        ]
+        captured: dict = {}
+
+        def fake_openrouter(**kwargs):
+            captured.update(kwargs)
+            return (
+                {
+                    "items": [
+                        {"cluster_id": 5, "relevance": "HIGH"},
+                        {"cluster_id": 6, "relevance": "LOW"},
+                    ]
+                },
+                {"prompt_tokens": 10, "candidates_tokens": 5, "thoughts_tokens": 1},
+                None,
+            )
+
+        with mock.patch.object(ni, "call_openrouter_json", fake_openrouter):
+            items, tokens, err = ni._call_deepseek_news_batch(
+                clusters, api_key="test-openrouter-key"
+            )
+        self.assertIsNone(err)
+        self.assertEqual(tokens["prompt_tokens"], 10)
+        self.assertEqual([item["cluster_id"] for item in items], [5, 6])
+        self.assertTrue(
+            all(item["_model_id"] == ni.OPENROUTER_DEEPSEEK_MODEL_ID for item in items)
+        )
+        self.assertEqual(captured["model_id"], ni.OPENROUTER_DEEPSEEK_MODEL_ID)
+        self.assertEqual(captured["reasoning_effort"], "low")
+        self.assertIn("cluster_id", captured["system_prompt"])
+        self.assertIn("market_surprise_score", captured["system_prompt"])
+        self.assertIn("news_items", captured["user_content"])
+
+        with mock.patch.object(ni, "call_openrouter_json", lambda **_: ({}, {}, None)):
+            bad_items, _, bad_err = ni._call_deepseek_news_batch(
+                clusters, api_key="test-openrouter-key"
+            )
+        self.assertEqual(bad_items, [])
+        self.assertEqual(bad_err, "missing_items_array")
+
+        def no_transport(**_kwargs):
+            raise AssertionError("transport must not run without an api key")
+
+        with mock.patch.object(ni, "call_openrouter_json", no_transport):
+            key_items, key_tokens, key_err = ni._call_deepseek_news_batch(
+                clusters, api_key=""
+            )
+        self.assertEqual(key_items, [])
+        self.assertEqual(key_tokens, {})
+        self.assertEqual(key_err, "missing_api_key")
+
+    def test_dashboard_summary_reports_hybrid_ai_breakdown(self) -> None:
+        import core.market_intelligence.news_intel as ni
+
+        with tempfile.TemporaryDirectory() as tmp:
+            news_db = Path(tmp) / "news_intel.sqlite3"
+            store = NewsIntelStore(news_db)
+            store.record_api_usage(
+                now_epoch=HYBRID_NOW,
+                cluster_count=3,
+                prompt_tokens=1000,
+                candidates_tokens=400,
+                thoughts_tokens=100,
+                latency_ms=180,
+                status="OK",
+                model_id=ni.OPENROUTER_DEEPSEEK_MODEL_ID,
+            )
+            store.record_api_usage(
+                now_epoch=HYBRID_NOW,
+                cluster_count=1,
+                prompt_tokens=2000,
+                candidates_tokens=600,
+                thoughts_tokens=300,
+                latency_ms=640,
+                status="OK",
+                model_id=ni.GEMINI_MODEL_ID,
+            )
+            store.record_api_usage(
+                now_epoch=HYBRID_NOW,
+                cluster_count=1,
+                prompt_tokens=100,
+                candidates_tokens=50,
+                thoughts_tokens=0,
+                status="OK",
+                model_id="custom/unpriced-model",
+            )
+            summary = build_news_dashboard_summary(news_db, as_of_epoch=HYBRID_NOW)
+            hybrid = summary["hybrid_ai"]
+            self.assertEqual(hybrid["deepseek"]["calls"], 1)
+            self.assertEqual(hybrid["deepseek"]["prompt_tokens"], 1000)
+            self.assertEqual(hybrid["deepseek"]["candidates_tokens"], 400)
+            self.assertEqual(hybrid["deepseek"]["thoughts_tokens"], 100)
+            self.assertEqual(hybrid["gemini_hydrogen"]["calls"], 1)
+            self.assertEqual(hybrid["gemini_neon"]["calls"], 0)
+            self.assertEqual(hybrid["other"]["calls"], 1)
+            self.assertEqual(hybrid["other"]["est_cost_usd"], 0.0)
+            self.assertEqual(hybrid["roles"]["deepseek"]["calls"], 1)
+            expected_total = llm_router.estimate_call_cost_usd(
+                ni.OPENROUTER_DEEPSEEK_MODEL_ID,
+                prompt_tokens=1000,
+                candidates_tokens=400,
+                thoughts_tokens=100,
+            ) + llm_router.estimate_call_cost_usd(
+                ni.GEMINI_MODEL_ID,
+                prompt_tokens=2000,
+                candidates_tokens=600,
+                thoughts_tokens=300,
+            )
+            self.assertAlmostEqual(
+                hybrid["total_est_cost_usd"], round(expected_total, 6), places=6
+            )
+            self.assertGreater(hybrid["deepseek"]["est_cost_usd"], 0.0)
+            self.assertGreater(hybrid["gemini_hydrogen"]["est_cost_usd"], 0.0)
+            # The legacy Gemini-only budget block must stay intact.
+            self.assertEqual(summary["budget"]["calls_today"], 1)
+            self.assertEqual(summary["budget"]["prompt_tokens"], 2000)
 
 
 if __name__ == "__main__":

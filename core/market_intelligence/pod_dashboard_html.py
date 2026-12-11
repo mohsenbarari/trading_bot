@@ -569,25 +569,35 @@ POD_SCENARIOS_JS = r"""
 
   function renderHeader(payload) {
     if (!payload) { return; }
+    var modeRaw = String(payload.ai_mode_raw || "").toUpperCase();
     var gpu = payload.ai_mode === "GPU_AI_VERIFIED";
+    var cloud = modeRaw.indexOf("CLOUD_") === 0;
     var badge = document.getElementById("pod-ai-badge");
     var generated = document.getElementById("pod-generated-pill");
     var aiMeta = document.getElementById("pod-ai-meta-pill");
     var regimePill = document.getElementById("pod-regime-pill");
     var metaPill = document.getElementById("pod-meta-pill");
     if (badge) {
-      badge.className = "pod-pill " + (gpu ? "pod-pill-gpu" : "pod-pill-cpu");
-      badge.textContent = gpu
-        ? "هوش مصنوعی GPU تاییدشده (RTX 3050 Ti)"
-        : "حالت پایدار CPU ۲۴/۷";
+      var aiLabel = "حالت پایدار CPU ۲۴/۷";
+      if (modeRaw === "CLOUD_DEEPSEEK_VERIFIED") {
+        aiLabel = "هوش مصنوعی کلود تاییدشده (DeepSeek)";
+      } else if (modeRaw === "CLOUD_GEMINI_VERIFIED") {
+        aiLabel = "هوش مصنوعی کلود تاییدشده (Gemini)";
+      } else if (modeRaw === "CLOUD_AI_VERIFIED") {
+        aiLabel = "هوش مصنوعی کلود تاییدشده ۲۴/۷";
+      } else if (gpu) {
+        aiLabel = "هوش مصنوعی GPU تاییدشده (RTX 3050 Ti)";
+      }
+      badge.className = "pod-pill " + ((gpu || cloud) ? "pod-pill-gpu" : "pod-pill-cpu");
+      badge.textContent = aiLabel;
     }
     if (generated) {
       generated.textContent = "آخرین تیک: " + (payload.generated_jalali || MISSING);
     }
     if (aiMeta) {
       var parts = ["مدل: " + (payload.ai_model || "CPU")];
-      if (gpu || isNumber(payload.gpu_latency_ms)) {
-        parts.push("تاخیر GPU: " + faNumber(payload.gpu_latency_ms, 0) + "ms");
+      if (gpu || cloud || isNumber(payload.gpu_latency_ms)) {
+        parts.push((gpu ? "تاخیر GPU: " : "تاخیر AI: ") + faNumber(payload.gpu_latency_ms, 0) + "ms");
       }
       if (isNumber(payload.peak_vram_mib) && Number(payload.peak_vram_mib) > 0) {
         parts.push("VRAM: " + faNumber(payload.peak_vram_mib, 0) + "MiB");

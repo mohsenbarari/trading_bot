@@ -1739,6 +1739,78 @@ class PodScenariosDashboardTests(_ChartsDashboardCase):
         )
         self.assertEqual(sneaky.count("</script>"), 1)
         self.assertIn("<\\/script>", sneaky)
+    def test_pod_scenarios_accepts_cloud_verified_modes_and_node_check(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pod_dir = _create_pod_orchestrator_dir(Path(tmp) / "pod-orchestrator")
+            scenarios_path = pod_dir / "scenarios_latest.json"
+            base = json.loads(scenarios_path.read_text(encoding="utf-8"))
+            expectations = (
+                (
+                    "CLOUD_DEEPSEEK_VERIFIED",
+                    1,
+                    "cloud_deepseek",
+                    "deepseek/deepseek-v4.1-flash-1017",
+                ),
+                ("CLOUD_GEMINI_VERIFIED", 1, "cloud_gemini", "models/gemini-4-hydrogen"),
+                ("CLOUD_AI_VERIFIED", 1, "cloud_ai", "cloud-router"),
+                ("GPU_AI_VERIFIED", 1, "local_gpu", "Qwen/Qwen2.5-3B-Instruct"),
+                ("CPU_ONLY_OFFLINE", 0, "cpu", ""),
+            )
+            for ai_mode, verified, backend, model in expectations:
+                doc = dict(base)
+                doc["ai_mode"] = ai_mode
+                doc["ai_verified"] = verified
+                doc["ai_model"] = model
+                scenarios_path.write_text(
+                    json.dumps(doc, ensure_ascii=False), encoding="utf-8"
+                )
+                payload = load_pod_scenarios_payload(pod_dir)
+                self.assertTrue(payload["available"])
+                self.assertEqual(payload["ai_mode_raw"], ai_mode)
+                self.assertEqual(payload["ai_backend"], backend)
+                self.assertEqual(payload["ai_model"], model)
+                if verified:
+                    # A verified cloud mode still surfaces as verified AI.
+                    self.assertEqual(payload["ai_mode"], "GPU_AI_VERIFIED")
+                    self.assertEqual(payload["ai_verified"], 1)
+                else:
+                    self.assertEqual(payload["ai_mode"], "CPU_ONLY_OFFLINE")
+                    self.assertEqual(payload["ai_verified"], 0)
+
+            deepseek_doc = dict(base)
+            deepseek_doc["ai_mode"] = "CLOUD_DEEPSEEK_VERIFIED"
+            deepseek_doc["ai_verified"] = 1
+            deepseek_doc["ai_model"] = "deepseek/deepseek-v4.1-flash-1017"
+            deepseek_doc["gpu_latency_ms"] = 640.0
+            scenarios_path.write_text(
+                json.dumps(deepseek_doc, ensure_ascii=False), encoding="utf-8"
+            )
+            payload = load_pod_scenarios_payload(pod_dir)
+            page = render_pod_scenarios_page(
+                "/estimate/pod-scenarios/data.json", payload
+            )
+            self.assertIn("هوش مصنوعی کلود تاییدشده (DeepSeek)", page)
+            self.assertIn("هوش مصنوعی کلود تاییدشده (Gemini)", page)
+            self.assertIn("هوش مصنوعی کلود تاییدشده ۲۴/۷", page)
+            self.assertIn("هوش مصنوعی GPU تاییدشده (RTX 3050 Ti)", page)
+            self.assertIn("حالت پایدار CPU ۲۴/۷", page)
+            self.assertIn("تاخیر AI: ", page)
+            self.assertEqual(page.count("</script>"), 1)
+
+            node = shutil.which("node")
+            if not node:
+                return
+            script = page.split("<script>", 1)[1].split("</script>", 1)[0]
+            script_path = Path(tmp) / "pod-cloud-modes.js"
+            script_path.write_text(script, encoding="utf-8")
+            result = subprocess.run(
+                [node, "--check", str(script_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_pod_scenarios_market_closed_badge_and_script(self) -> None:
         from core.market_intelligence.pod_dashboard_reader import STATUS_LABELS_FA
 

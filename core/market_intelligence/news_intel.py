@@ -36,6 +36,15 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 
+from core.market_intelligence.llm_router import (
+    DEFAULT_OPENROUTER_MODEL_ID,
+    GEMINI_NEON_MODEL_ID,
+    call_openrouter_json,
+    estimate_call_cost_usd,
+    load_gemini_api_key as load_gemini_api_key_shared,
+    load_openrouter_api_key,
+)
+
 POD_HORIZONS: tuple[str, ...] = ("30m", "60m", "240m")
 DEFAULT_POD_OUTPUT_DIR = Path(
     "/srv/trading-bot/market-data/research-models/pod-orchestrator"
@@ -133,8 +142,11 @@ GEMINI_MODEL_ID = "models/gemini-4-hydrogen"
 GEMINI_ENDPOINT = (
     f"https://generativelanguage.googleapis.com/v1beta/{GEMINI_MODEL_ID}:generateContent"
 )
+OPENROUTER_DEEPSEEK_MODEL_ID = DEFAULT_OPENROUTER_MODEL_ID
 DEFAULT_DAILY_CALL_CAP = 70
 DEFAULT_HOURLY_CALL_CAP = 32
+DEFAULT_DEEPSEEK_DAILY_CAP = 300
+DEFAULT_DEEPSEEK_HOURLY_CAP = 35
 DEFAULT_BATCH_SIZE = 10
 DEFAULT_BATCH_MIN_NONURGENT = 5
 DEFAULT_BATCH_MAX_WAIT_SEC = 18 * 60
@@ -1153,23 +1165,7 @@ def _parse_timestamp_to_epoch(raw_value: str | None, fallback_epoch: int) -> int
 def load_gemini_api_key(env_path: Path | str | None = None) -> str:
     """Read GEMINI_API_KEY from environment or secure `.news_ai.env` file."""
 
-    env_val = str(os.environ.get("GEMINI_API_KEY") or "").strip()
-    if env_val:
-        return env_val
-    path = Path(env_path) if env_path is not None else DEFAULT_NEWS_ENV_PATH
-    if not path.exists():
-        return ""
-    try:
-        for line in path.read_text(encoding="utf-8").splitlines():
-            stripped = line.strip()
-            if not stripped or stripped.startswith("#") or "=" not in stripped:
-                continue
-            k, v = stripped.split("=", 1)
-            if k.strip() == "GEMINI_API_KEY":
-                return v.strip().strip('"').strip("'")
-    except OSError:
-        return ""
-    return ""
+    return load_gemini_api_key_shared(env_path)
 
 
 def parse_telegram_public_html(
@@ -2293,8 +2289,9 @@ class NewsIntelStore:
         items: Sequence[Mapping[str, Any]],
         *,
         now_epoch: int,
+        default_model_id: str = GEMINI_MODEL_ID,
     ) -> int:
-        """Persist structured Gemini analyses and enqueue causal impact tracking."""
+        """Persist structured AI analyses and enqueue causal impact tracking."""
 
         saved = 0
         with self._connect() as conn:
@@ -2501,7 +2498,11 @@ class NewsIntelStore:
                     (
                         cluster_id,
                         now_epoch,
-                        GEMINI_MODEL_ID,
+                        str(
+                            item.get("_model_id")
+                            or default_model_id
+                            or GEMINI_MODEL_ID
+                        ),
                         relevance,
                         category,
                         horizon,
@@ -2723,20 +2724,17 @@ def _gemini_response_schema() -> dict[str, Any]:
     }
 
 
-def _call_gemini_batch(
+def _build_news_batch_prompt_payload(
     clusters: Sequence[Mapping[str, Any]],
     *,
-    api_key: str,
     recent_stories: Sequence[Mapping[str, Any]] | None = None,
     regime_memory: Mapping[str, Any] | None = None,
-    timeout_sec: int = DEFAULT_GEMINI_TIMEOUT_SEC,
-) -> tuple[list[dict[str, Any]], dict[str, int], str | None]:
-    """Call Gemini 4 Hydrogen once for up to `DEFAULT_BATCH_SIZE` news clusters."""
+) -> tuple[str, str]:
+    """Shared system + user prompt for every news batch analyzer.
 
-    if not api_key:
-        return [], {}, "missing_api_key"
-    if not clusters:
-        return [], {}, None
+    Both the Gemini escalation path and the DeepSeek Tier-1 screener call this
+    helper so prompt building and schema constraints are never duplicated.
+    """
 
     compact_items = []
     for cl in clusters:
@@ -2823,6 +2821,27 @@ def _call_gemini_batch(
             "news_items": compact_items,
         },
         ensure_ascii=False,
+    )
+    return system_prompt, user_payload
+
+
+def _call_gemini_batch(
+    clusters: Sequence[Mapping[str, Any]],
+    *,
+    api_key: str,
+    recent_stories: Sequence[Mapping[str, Any]] | None = None,
+    regime_memory: Mapping[str, Any] | None = None,
+    timeout_sec: int = DEFAULT_GEMINI_TIMEOUT_SEC,
+) -> tuple[list[dict[str, Any]], dict[str, int], str | None]:
+    """Call Gemini 4 Hydrogen once for up to `DEFAULT_BATCH_SIZE` news clusters."""
+
+    if not api_key:
+        return [], {}, "missing_api_key"
+    if not clusters:
+        return [], {}, None
+
+    system_prompt, user_payload = _build_news_batch_prompt_payload(
+        clusters, recent_stories=recent_stories, regime_memory=regime_memory
     )
 
     body = json.dumps(
@@ -3013,6 +3032,462 @@ def analyze_pending_clusters_with_gemini(
         summary["status"] = "OK"
         if len(pending) < batch_size:
             break
+    return summary
+
+
+def _deepseek_schema_contract_text() -> str:
+    """Explicit JSON contract for OpenRouter, derived from the Gemini schema."""
+
+    schema = _gemini_response_schema()
+    items_spec = ((schema.get("properties") or {}).get("items") or {}) or {}
+    item_schema = items_spec.get("items") or {}
+    properties = item_schema.get("properties") or {}
+    required = set(item_schema.get("required") or [])
+    lines = [
+        "Strict JSON contract (return exactly one object with an `items` array;",
+        "every item must carry ALL of these fields, no extra keys, no markdown):",
+    ]
+    for name, spec in properties.items():
+        spec_map = spec if isinstance(spec, Mapping) else {}
+        kind = str(spec_map.get("type") or "STRING")
+        duty = "required" if name in required else "optional"
+        enum = spec_map.get("enum")
+        if isinstance(enum, (list, tuple)) and enum:
+            lines.append(f"- {name} ({kind}, {duty}): one of {list(enum)}")
+        else:
+            lines.append(f"- {name} ({kind}, {duty})")
+    lines.append('Top-level shape: {"items": [ { ...26 fields... }, ... ]}.')
+    return "\n".join(lines)
+
+
+def _call_deepseek_news_batch(
+    clusters: Sequence[Mapping[str, Any]],
+    *,
+    api_key: str,
+    recent_stories: Sequence[Mapping[str, Any]] | None = None,
+    regime_memory: Mapping[str, Any] | None = None,
+    model_id: str = OPENROUTER_DEEPSEEK_MODEL_ID,
+    timeout_sec: int = 45,
+) -> tuple[list[dict[str, Any]], dict[str, int], str | None]:
+    """Tier-1 screen of a news batch with OpenRouter DeepSeek V4.1 Flash."""
+
+    if not api_key:
+        return [], {}, "missing_api_key"
+    if not clusters:
+        return [], {}, None
+
+    system_prompt, user_payload = _build_news_batch_prompt_payload(
+        clusters, recent_stories=recent_stories, regime_memory=regime_memory
+    )
+    system_prompt = f"{system_prompt}\n{_deepseek_schema_contract_text()}"
+
+    decoded, tokens, err = call_openrouter_json(
+        system_prompt=system_prompt,
+        user_content=user_payload,
+        api_key=api_key,
+        model_id=model_id,
+        temperature=0.15,
+        max_tokens=8192,
+        timeout_sec=max(int(timeout_sec or 45), 60),
+        reasoning_effort="low",
+    )
+    if err is not None:
+        return [], tokens, err
+    if not isinstance(decoded, Mapping):
+        return [], tokens, "invalid_json_payload"
+
+    items = decoded.get("items")
+    if not isinstance(items, list):
+        return [], tokens, "missing_items_array"
+
+    out: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        entry = dict(item)
+        entry["_model_id"] = str(model_id)
+        out.append(entry)
+    return out, tokens, None
+
+
+def should_escalate_cluster_to_gemini(
+    cluster: Mapping[str, Any],
+    tier1_item: Mapping[str, Any],
+) -> bool:
+    """Premium Gemini escalation gate on top of a DeepSeek Tier-1 verdict."""
+
+    novelty = str(tier1_item.get("novelty") or "").strip().upper()
+    if novelty in ("DUPLICATE_REHASH", "PRICE_RECAP_ONLY"):
+        return False
+    try:
+        duplicate_of = int(tier1_item.get("duplicate_of_cluster_id") or 0)
+    except (TypeError, ValueError):
+        duplicate_of = 0
+    if duplicate_of > 0:
+        return False
+
+    relevance = str(tier1_item.get("relevance") or "").strip().upper()
+    if relevance == "HIGH":
+        return True
+    if bool(tier1_item.get("telegram_worthy")):
+        return True
+    if bool(cluster.get("is_bazaar_policy")) or bool(
+        str(tier1_item.get("bazaar_status_note_fa") or "").strip()
+    ):
+        return True
+    if str(tier1_item.get("escalation_level") or "").strip().upper() in (
+        "REGIME_SHIFT",
+        "DE_ESCALATION_SHIFT",
+    ):
+        return True
+    if _safe_float(tier1_item.get("impact_magnitude"), 0.0) >= 0.65:
+        return True
+    return (
+        relevance == "MEDIUM"
+        and _safe_float(tier1_item.get("impact_magnitude"), 0.0) >= 0.45
+        and _safe_float(tier1_item.get("confidence"), 1.0) < 0.55
+    )
+
+
+def _save_deepseek_tier_with_escalation(
+    store: NewsIntelStore,
+    *,
+    pending: Sequence[Mapping[str, Any]],
+    tier1_items: Sequence[Mapping[str, Any]],
+    now_epoch: int,
+    gemini_api_key: str,
+    daily_call_cap: int,
+    hourly_call_cap: int,
+    recent_stories: Sequence[Mapping[str, Any]] | None,
+    regime_memory: Mapping[str, Any] | None,
+    accepts_recent_gm: bool,
+    accepts_regime_gm: bool,
+    gemini_call_fn: Any,
+) -> dict[str, Any]:
+    """Persist a DeepSeek Tier-1 batch, overlaying Gemini on escalated clusters."""
+
+    items_by_id: dict[int, dict[str, Any]] = {}
+    for item in tier1_items:
+        if not isinstance(item, Mapping):
+            continue
+        try:
+            cid = int(item.get("cluster_id") or 0)
+        except (TypeError, ValueError):
+            cid = 0
+        if cid <= 0:
+            continue
+        entry = dict(item)
+        entry["_model_id"] = OPENROUTER_DEEPSEEK_MODEL_ID
+        items_by_id[cid] = entry
+
+    escalate_clusters: list[Mapping[str, Any]] = []
+    for cluster in pending:
+        try:
+            cid = int(cluster.get("cluster_id") or 0)
+        except (TypeError, ValueError):
+            cid = 0
+        tier1_item = items_by_id.get(cid)
+        if tier1_item is None:
+            continue
+        if should_escalate_cluster_to_gemini(cluster, tier1_item):
+            escalate_clusters.append(cluster)
+
+    gemini_calls = 0
+    escalated = 0
+    if escalate_clusters and gemini_api_key:
+        budget = store.get_budget_status(now_epoch=now_epoch, model_id=GEMINI_MODEL_ID)
+        allowed = int(budget["calls_today"]) < int(daily_call_cap) and int(
+            budget["calls_last_hour"]
+        ) < int(hourly_call_cap)
+        if allowed:
+            gm_kwargs: dict[str, Any] = {"api_key": gemini_api_key}
+            if accepts_recent_gm:
+                gm_kwargs["recent_stories"] = recent_stories
+            if accepts_regime_gm:
+                gm_kwargs["regime_memory"] = regime_memory
+            started = time.monotonic()
+            gemini_items, g_tokens, g_err = gemini_call_fn(escalate_clusters, **gm_kwargs)
+            latency_ms = int((time.monotonic() - started) * 1000)
+            gemini_calls = 1
+            store.record_api_usage(
+                now_epoch=now_epoch,
+                cluster_count=len(escalate_clusters),
+                prompt_tokens=int(g_tokens.get("prompt_tokens", 0)),
+                candidates_tokens=int(g_tokens.get("candidates_tokens", 0)),
+                thoughts_tokens=int(g_tokens.get("thoughts_tokens", 0)),
+                latency_ms=latency_ms,
+                status="ERROR" if g_err is not None else "OK",
+                error_text=g_err or "",
+                model_id=GEMINI_MODEL_ID,
+            )
+            if g_err is None:
+                escalated = len(escalate_clusters)
+                for item in gemini_items:
+                    if not isinstance(item, Mapping):
+                        continue
+                    try:
+                        cid = int(item.get("cluster_id") or 0)
+                    except (TypeError, ValueError):
+                        cid = 0
+                    if cid not in items_by_id:
+                        continue
+                    entry = dict(item)
+                    entry["_model_id"] = GEMINI_MODEL_ID
+                    items_by_id[cid] = entry
+
+    saved = store.save_analyses(list(items_by_id.values()), now_epoch=now_epoch)
+    return {
+        "status": "OK",
+        "analyzed": saved,
+        "gemini_calls": gemini_calls,
+        "escalated": escalated,
+    }
+
+
+def _call_fn_accepts_kwarg(call_fn: Any, name: str) -> bool:
+    """True when a batch callable explicitly accepts ``name`` as a keyword."""
+
+    try:
+        return name in inspect.signature(call_fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def analyze_pending_clusters_hybrid(
+    store: NewsIntelStore,
+    *,
+    now_epoch: int,
+    openrouter_api_key: str,
+    gemini_api_key: str = "",
+    batch_size: int = DEFAULT_BATCH_SIZE,
+    max_calls_per_cycle: int = DEFAULT_MAX_CALLS_PER_CYCLE,
+    daily_call_cap: int = DEFAULT_DAILY_CALL_CAP,
+    hourly_call_cap: int = DEFAULT_HOURLY_CALL_CAP,
+    deepseek_daily_cap: int = DEFAULT_DEEPSEEK_DAILY_CAP,
+    deepseek_hourly_cap: int = DEFAULT_DEEPSEEK_HOURLY_CAP,
+    coalesce: bool = True,
+    min_batch_nonurgent: int = DEFAULT_BATCH_MIN_NONURGENT,
+    min_batch_wait_sec: int = DEFAULT_BATCH_MAX_WAIT_SEC,
+    expire_stale: bool = True,
+    pending_max_age_sec: int = DEFAULT_PENDING_MAX_AGE_SEC,
+    deepseek_call_fn=_call_deepseek_news_batch,
+    gemini_call_fn=_call_gemini_batch,
+) -> dict[str, Any]:
+    """Two-tier hybrid analysis: DeepSeek screens every batch, Gemini escalates.
+
+    Tier 1 (cheap, 24/7): OpenRouter DeepSeek V4.1 Flash classifies each pending
+    cluster and keeps a full 26-field analysis. Tier 2 (premium): only clusters
+    that clear :func:`should_escalate_cluster_to_gemini` are re-analyzed by
+    Gemini 4 Hydrogen, whose text overlays the Tier-1 row in place.
+
+    Every path stays fail-open: a DeepSeek outage falls back to the legacy
+    Gemini batch analyzer, and a capped/failing escalation keeps the Tier-1
+    DeepSeek analyses instead of dropping the batch.
+    """
+
+    summary: dict[str, Any] = {
+        "calls": 0,
+        "deepseek_calls": 0,
+        "gemini_calls": 0,
+        "escalated": 0,
+        "analyzed": 0,
+        "expired_stale": 0,
+        "status": "SKIPPED_NO_PENDING",
+    }
+
+    if not openrouter_api_key:
+        fallback = analyze_pending_clusters_with_gemini(
+            store,
+            now_epoch=now_epoch,
+            api_key=gemini_api_key,
+            batch_size=batch_size,
+            max_calls_per_cycle=max_calls_per_cycle,
+            daily_call_cap=daily_call_cap,
+            hourly_call_cap=hourly_call_cap,
+            coalesce=coalesce,
+            min_batch_nonurgent=min_batch_nonurgent,
+            min_batch_wait_sec=min_batch_wait_sec,
+            expire_stale=expire_stale,
+            pending_max_age_sec=pending_max_age_sec,
+            call_fn=gemini_call_fn,
+        )
+        fallback["deepseek_calls"] = 0
+        fallback["gemini_calls"] = int(fallback.get("calls", 0))
+        fallback["escalated"] = 0
+        fallback["provider"] = "gemini"
+        return fallback
+
+    if expire_stale:
+        summary["expired_stale"] = int(
+            store.expire_stale_pending_clusters(
+                now_epoch=now_epoch, max_age_sec=pending_max_age_sec
+            )
+        )
+
+    accepts_recent_ds = _call_fn_accepts_kwarg(deepseek_call_fn, "recent_stories")
+    accepts_regime_ds = _call_fn_accepts_kwarg(deepseek_call_fn, "regime_memory")
+    accepts_recent_gm = _call_fn_accepts_kwarg(gemini_call_fn, "recent_stories")
+    accepts_regime_gm = _call_fn_accepts_kwarg(gemini_call_fn, "regime_memory")
+    recent_stories: Sequence[Mapping[str, Any]] | None = None
+    regime_memory: Mapping[str, Any] | None = None
+
+    for _ in range(max(int(max_calls_per_cycle), 1)):
+        pending = store.fetch_pending_clusters(
+            limit=batch_size, now_epoch=now_epoch, max_age_sec=pending_max_age_sec
+        )
+        if not pending:
+            if summary["calls"] == 0:
+                summary["status"] = "NO_PENDING"
+            break
+
+        if coalesce and summary["calls"] == 0:
+            has_urgent = any(
+                bool(p.get("is_bazaar_policy"))
+                or float(p.get("max_relevance") or 0.0) >= 0.72
+                or float(p.get("max_reliability") or 0.0) >= 0.94
+                or int(p.get("mention_count") or 1) >= 2
+                for p in pending
+            )
+            oldest_first_seen = min(
+                int(p.get("first_seen_epoch") or p.get("published_epoch") or now_epoch)
+                for p in pending
+            )
+            waited_long_enough = (now_epoch - oldest_first_seen) >= int(
+                min_batch_wait_sec
+            )
+            if (
+                not has_urgent
+                and len(pending) < int(min_batch_nonurgent)
+                and not waited_long_enough
+            ):
+                summary["status"] = "BATCHING_WAIT"
+                break
+
+        if recent_stories is None:
+            recent_stories = store.fetch_recent_canonical_stories(now_epoch=now_epoch)
+        if regime_memory is None:
+            regime_memory = build_regime_memory_for_prompt(store, now_epoch=now_epoch)
+
+        deepseek_budget = store.get_budget_status(
+            now_epoch=now_epoch, model_id=OPENROUTER_DEEPSEEK_MODEL_ID
+        )
+        deepseek_allowed = (
+            int(deepseek_budget["calls_today"]) < int(deepseek_daily_cap)
+            and int(deepseek_budget["calls_last_hour"]) < int(deepseek_hourly_cap)
+        )
+
+        tier1_items: list[dict[str, Any]] = []
+        deepseek_ok = False
+        if deepseek_allowed:
+            ds_kwargs: dict[str, Any] = {"api_key": openrouter_api_key}
+            if accepts_recent_ds:
+                ds_kwargs["recent_stories"] = recent_stories
+            if accepts_regime_ds:
+                ds_kwargs["regime_memory"] = regime_memory
+            t0 = time.monotonic()
+            tier1_items, tokens, ds_err = deepseek_call_fn(pending, **ds_kwargs)
+            latency_ms = int((time.monotonic() - t0) * 1000)
+            summary["deepseek_calls"] += 1
+            store.record_api_usage(
+                now_epoch=now_epoch,
+                cluster_count=len(pending),
+                prompt_tokens=int(tokens.get("prompt_tokens", 0)),
+                candidates_tokens=int(tokens.get("candidates_tokens", 0)),
+                thoughts_tokens=int(tokens.get("thoughts_tokens", 0)),
+                latency_ms=latency_ms,
+                status="ERROR" if ds_err is not None else "OK",
+                error_text=ds_err or "",
+                model_id=OPENROUTER_DEEPSEEK_MODEL_ID,
+            )
+            deepseek_ok = ds_err is None and bool(tier1_items)
+            if not deepseek_ok:
+                summary["status"] = f"DEEPSEEK_ERROR:{(ds_err or 'empty_items')[:80]}"
+        else:
+            summary["status"] = "DEEPSEEK_CAP_REACHED"
+
+        if deepseek_ok:
+            tier_result = _save_deepseek_tier_with_escalation(
+                store,
+                pending=pending,
+                tier1_items=tier1_items,
+                now_epoch=now_epoch,
+                gemini_api_key=gemini_api_key,
+                daily_call_cap=daily_call_cap,
+                hourly_call_cap=hourly_call_cap,
+                recent_stories=recent_stories,
+                regime_memory=regime_memory,
+                accepts_recent_gm=accepts_recent_gm,
+                accepts_regime_gm=accepts_regime_gm,
+                gemini_call_fn=gemini_call_fn,
+            )
+            summary["analyzed"] += int(tier_result.get("analyzed", 0))
+            summary["gemini_calls"] += int(tier_result.get("gemini_calls", 0))
+            summary["escalated"] += int(tier_result.get("escalated", 0))
+            summary["status"] = str(tier_result.get("status") or "OK")
+            summary["calls"] = int(summary["deepseek_calls"]) + int(
+                summary["gemini_calls"]
+            )
+            if len(pending) < batch_size:
+                break
+            continue
+
+        gemini_budget = store.get_budget_status(
+            now_epoch=now_epoch, model_id=GEMINI_MODEL_ID
+        )
+        gemini_allowed = bool(gemini_api_key) and (
+            int(gemini_budget["calls_today"]) < int(daily_call_cap)
+            and int(gemini_budget["calls_last_hour"]) < int(hourly_call_cap)
+        )
+        if not gemini_allowed:
+            if not gemini_api_key:
+                summary["status"] = "NO_PROVIDER_AVAILABLE"
+            elif int(gemini_budget["calls_today"]) >= int(daily_call_cap):
+                summary["status"] = "GEMINI_DAILY_CAP_REACHED"
+            else:
+                summary["status"] = "GEMINI_HOURLY_CAP_REACHED"
+            break
+
+        gm_kwargs: dict[str, Any] = {"api_key": gemini_api_key}
+        if accepts_recent_gm:
+            gm_kwargs["recent_stories"] = recent_stories
+        if accepts_regime_gm:
+            gm_kwargs["regime_memory"] = regime_memory
+        t0 = time.monotonic()
+        gemini_items, g_tokens, g_err = gemini_call_fn(pending, **gm_kwargs)
+        latency_ms = int((time.monotonic() - t0) * 1000)
+        summary["gemini_calls"] += 1
+        store.record_api_usage(
+            now_epoch=now_epoch,
+            cluster_count=len(pending),
+            prompt_tokens=int(g_tokens.get("prompt_tokens", 0)),
+            candidates_tokens=int(g_tokens.get("candidates_tokens", 0)),
+            thoughts_tokens=int(g_tokens.get("thoughts_tokens", 0)),
+            latency_ms=latency_ms,
+            status="ERROR" if g_err is not None else "OK",
+            error_text=g_err or "",
+            model_id=GEMINI_MODEL_ID,
+        )
+        summary["calls"] = int(summary["deepseek_calls"]) + int(
+            summary["gemini_calls"]
+        )
+        if g_err is not None:
+            summary["status"] = f"ERROR:{g_err[:80]}"
+            break
+
+        annotated: list[dict[str, Any]] = []
+        for item in gemini_items:
+            if not isinstance(item, Mapping):
+                continue
+            entry = dict(item)
+            entry["_model_id"] = GEMINI_MODEL_ID
+            annotated.append(entry)
+        saved = store.save_analyses(annotated, now_epoch=now_epoch)
+        summary["analyzed"] += saved
+        summary["status"] = "OK"
+        if len(pending) < batch_size:
+            break
+
+    summary["calls"] = int(summary["deepseek_calls"]) + int(summary["gemini_calls"])
     return summary
 
 
@@ -3511,6 +3986,80 @@ def build_news_pod_snapshot(
     }
 
 
+HYBRID_AI_ROLE_BY_MODEL: dict[str, str] = {
+    OPENROUTER_DEEPSEEK_MODEL_ID: "deepseek",
+    GEMINI_MODEL_ID: "gemini_hydrogen",
+    GEMINI_NEON_MODEL_ID: "gemini_neon",
+}
+HYBRID_AI_ROLES: tuple[str, ...] = (
+    "deepseek",
+    "gemini_hydrogen",
+    "gemini_neon",
+    "other",
+)
+
+
+def _build_hybrid_ai_usage_summary(
+    conn: sqlite3.Connection,
+    *,
+    utc_date: str,
+) -> dict[str, Any]:
+    """Today's hybrid LLM spend grouped by role (``deepseek`` vs Gemini tiers)."""
+
+    roles: dict[str, dict[str, Any]] = {
+        role: {
+            "calls": 0,
+            "prompt_tokens": 0,
+            "candidates_tokens": 0,
+            "thoughts_tokens": 0,
+            "est_cost_usd": 0.0,
+        }
+        for role in HYBRID_AI_ROLES
+    }
+    total_cost = 0.0
+    try:
+        rows = conn.execute(
+            """
+            SELECT model_id, prompt_tokens, candidates_tokens, thoughts_tokens
+            FROM news_api_usage WHERE utc_date = ?
+            """,
+            (utc_date,),
+        ).fetchall()
+    except sqlite3.Error:
+        rows = []
+
+    for row in rows:
+        model_id = str(row["model_id"] or "")
+        role = HYBRID_AI_ROLE_BY_MODEL.get(model_id, "other")
+        bucket = roles[role]
+        prompt = int(row["prompt_tokens"] or 0)
+        candidates = int(row["candidates_tokens"] or 0)
+        thoughts = int(row["thoughts_tokens"] or 0)
+        cost = estimate_call_cost_usd(
+            model_id,
+            prompt_tokens=prompt,
+            candidates_tokens=candidates,
+            thoughts_tokens=thoughts,
+        )
+        bucket["calls"] += 1
+        bucket["prompt_tokens"] += prompt
+        bucket["candidates_tokens"] += candidates
+        bucket["thoughts_tokens"] += thoughts
+        bucket["est_cost_usd"] = float(bucket["est_cost_usd"]) + cost
+        total_cost += cost
+
+    for bucket in roles.values():
+        bucket["est_cost_usd"] = round(float(bucket["est_cost_usd"]), 6)
+
+    summary: dict[str, Any] = {
+        "utc_date": utc_date,
+        "total_est_cost_usd": round(total_cost, 6),
+        "roles": roles,
+    }
+    summary.update(roles)
+    return summary
+
+
 def build_news_dashboard_summary(
     db_path: Path | str = DEFAULT_NEWS_DB,
     *,
@@ -3595,6 +4144,7 @@ def build_news_dashboard_summary(
             """,
             (utc_date, GEMINI_MODEL_ID),
         ).fetchone()
+        hybrid_ai = _build_hybrid_ai_usage_summary(conn, utc_date=utc_date)
 
         last_run = conn.execute(
             "SELECT * FROM news_runs ORDER BY ts_epoch DESC LIMIT 1"
@@ -3852,6 +4402,7 @@ def build_news_dashboard_summary(
         "iran_news_pod": pod_snap["iran_news_pod"],
         "combined_shock_multiplier": pod_snap["combined_shock_multiplier"],
         "xau_strategist": xau_strat,
+        "hybrid_ai": hybrid_ai,
         "source_health": source_health,
         "recent_feed": recent_feed,
         "scorecard": scorecard,
@@ -3926,14 +4477,25 @@ def run_news_intel_cycle(
 
     ai_stats: dict[str, Any] = {"calls": 0, "analyzed": 0, "status": "SKIPPED"}
     if analyze:
-        api_key = load_gemini_api_key(env_path)
-        ai_stats = analyze_pending_clusters_with_gemini(
-            store,
-            now_epoch=now_ts,
-            api_key=api_key,
-            daily_call_cap=daily_call_cap,
-            max_calls_per_cycle=max_calls_per_cycle,
-        )
+        gemini_api_key = load_gemini_api_key(env_path)
+        openrouter_api_key = load_openrouter_api_key(env_path)
+        if openrouter_api_key:
+            ai_stats = analyze_pending_clusters_hybrid(
+                store,
+                now_epoch=now_ts,
+                openrouter_api_key=openrouter_api_key,
+                gemini_api_key=gemini_api_key,
+                daily_call_cap=daily_call_cap,
+                max_calls_per_cycle=max_calls_per_cycle,
+            )
+        else:
+            ai_stats = analyze_pending_clusters_with_gemini(
+                store,
+                now_epoch=now_ts,
+                api_key=gemini_api_key,
+                daily_call_cap=daily_call_cap,
+                max_calls_per_cycle=max_calls_per_cycle,
+            )
 
     settled_count = 0
     if settle:
