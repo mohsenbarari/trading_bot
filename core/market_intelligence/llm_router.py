@@ -1,4 +1,4 @@
-"""Hybrid LLM router: OpenRouter (DeepSeek V4.1 Flash) + Gemini 4.
+"""Hybrid LLM router: OpenRouter (GPT-6 Luna Tier-1) + Gemini 4.
 
 Pure Python stdlib module (imports identically under system ``/usr/bin/python3``
 without ``numpy``/``pandas``/``requests``/``httpx``) providing:
@@ -10,6 +10,8 @@ without ``numpy``/``pandas``/``requests``/``httpx``) providing:
 3. A single cheap Tier-1 caller (:func:`call_openrouter_json`) and a single
    premium escalation caller (:func:`call_gemini_json`), both fail-open.
 4. Per-model USD cost estimation so the dashboards can show today's spend.
+5. A fail-open Gemini free-credit daily budget governor
+   (:func:`get_gemini_daily_spend_usd`) read straight from ``news_api_usage``.
 
 Numeric authority stays in Layer 1 / the deterministic CPU code: nothing here
 parses, rewrites, or invents a price.
@@ -17,30 +19,72 @@ parses, rewrites, or invents a price.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import re
+import sqlite3
 from typing import Any, Mapping
 import urllib.error
 import urllib.request
 
 OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"
-DEFAULT_OPENROUTER_MODEL_ID = "deepseek/deepseek-v4.1-flash-1017"
+OPENROUTER_GPT_LUNA_MODEL_ID = "openai/gpt-6-luna"
+OPENROUTER_CLAUDE_HAIKU_MODEL_ID = "anthropic/claude-haiku-5.5"
+OPENROUTER_DEEPSEEK_MODEL_ID = "deepseek/deepseek-v4.1-flash-1017"
+DEFAULT_OPENROUTER_MODEL_ID = OPENROUTER_GPT_LUNA_MODEL_ID
 
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
 GEMINI_HYDROGEN_MODEL_ID = "models/gemini-4-hydrogen"
 GEMINI_NEON_MODEL_ID = "models/gemini-4-neon"
 
+# ~$34.5/month inside the user's $45/month free Gemini credit envelope.
+DEFAULT_GEMINI_DAILY_BUDGET_USD = 1.15
+
 DEFAULT_NEWS_ENV_PATH = Path(
     "/srv/trading-bot/market-data/research-models/pod-orchestrator/.news_ai.env"
 )
 
-MODEL_PRICING_PER_1M_USD: dict[str, dict[str, float]] = {
-    "deepseek/deepseek-v4.1-flash-1017": {"input": 0.15, "output": 0.40},
-    "models/gemini-4-hydrogen": {"input": 0.50, "output": 3.00},
-    "models/gemini-4-neon": {"input": 2.00, "output": 12.00},
+# OpenRouter ``completion_tokens`` already includes ``reasoning_tokens``; the
+# ``reasoning_included`` flag keeps that from being billed twice.
+MODEL_PRICING_PER_1M_USD: dict[str, dict[str, Any]] = {
+    OPENROUTER_GPT_LUNA_MODEL_ID: {
+        "input": 0.10,
+        "output": 0.50,
+        "reasoning_included": True,
+    },
+    OPENROUTER_CLAUDE_HAIKU_MODEL_ID: {
+        "input": 0.10,
+        "output": 0.50,
+        "reasoning_included": True,
+    },
+    OPENROUTER_DEEPSEEK_MODEL_ID: {
+        "input": 0.045,
+        "output": 0.25,
+        "reasoning_included": True,
+    },
+    "models/gemini-4-hydrogen": {
+        "input": 1.50,
+        "output": 7.50,
+        "reasoning_included": False,
+    },
+    "models/gemini-4-neon": {
+        "input": 3.00,
+        "output": 15.00,
+        "reasoning_included": False,
+    },
 }
+
+# Reasoning-capable OpenRouter families reject ``temperature`` alongside
+# ``reasoning`` on the chat-completions endpoint.
+OPENROUTER_NO_TEMPERATURE_PREFIXES: tuple[str, ...] = (
+    "openai/gpt-5",
+    "openai/gpt-6",
+    "openai/o",
+    "anthropic/claude",
+)
 
 OPENROUTER_TITLE = "TradingBot Market Intelligence"
 OPENROUTER_REFERER = "https://trading-bot.local"
@@ -135,21 +179,125 @@ def estimate_call_cost_usd(
     candidates_tokens: int,
     thoughts_tokens: int = 0,
 ) -> float:
-    """Estimated USD cost of one call; ``0.0`` for models without pricing."""
+    """Estimated USD cost of one call; ``0.0`` for models without pricing.
+
+    OpenRouter bills ``completion_tokens`` that ALREADY include the reasoning
+    tokens, so a ``reasoning_included`` model must not add ``thoughts_tokens``
+    on top (that would double-count the same billed reasoning output).
+    """
 
     pricing = MODEL_PRICING_PER_1M_USD.get(str(model_id or "").strip())
     if not pricing:
         return 0.0
     prompt = max(int(prompt_tokens or 0), 0)
-    completion = max(int(candidates_tokens or 0), 0) + max(int(thoughts_tokens or 0), 0)
+    completion = max(int(candidates_tokens or 0), 0)
+    if not pricing.get("reasoning_included"):
+        completion += max(int(thoughts_tokens or 0), 0)
     cost = (prompt / 1_000_000.0) * float(pricing.get("input", 0.0)) + (
         completion / 1_000_000.0
     ) * float(pricing.get("output", 0.0))
     return round(cost, 6)
 
 
-def _empty_tokens() -> dict[str, int]:
+def _empty_tokens() -> dict[str, Any]:
     return {"prompt_tokens": 0, "candidates_tokens": 0, "thoughts_tokens": 0}
+
+
+def get_gemini_daily_spend_usd(
+    db_path: Path | str | None,
+    *,
+    utc_date: str | None = None,
+    daily_budget_usd: float = DEFAULT_GEMINI_DAILY_BUDGET_USD,
+) -> dict[str, Any]:
+    """Today's estimated Gemini (free-credit) spend and remaining soft budget.
+
+    Reads ``news_api_usage`` read-only and sums the per-row
+    :func:`estimate_call_cost_usd` for Gemini model ids only. Every failure
+    (missing path, locked/corrupt DB, absent table) fails open with zero spend
+    and an available budget so a tick is never blocked by accounting.
+    """
+
+    try:
+        budget = max(float(daily_budget_usd), 0.0)
+    except (TypeError, ValueError):
+        budget = DEFAULT_GEMINI_DAILY_BUDGET_USD
+    day = str(utc_date or "").strip() or datetime.now(tz=timezone.utc).strftime(
+        "%Y-%m-%d"
+    )
+    out: dict[str, Any] = {
+        "utc_date": day,
+        "spend_usd": 0.0,
+        "daily_budget_usd": round(budget, 6),
+        "remaining_usd": round(budget, 6),
+        "budget_available": True,
+        "calls_today": 0,
+        "by_model": {},
+    }
+    if db_path is None:
+        return out
+    path = Path(db_path)
+    try:
+        if not path.exists():
+            return out
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    except (OSError, sqlite3.Error, ValueError):
+        return out
+
+    rows: list[Any] = []
+    try:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            """
+            SELECT model_id,
+                   COUNT(*) AS calls,
+                   COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                   COALESCE(SUM(candidates_tokens), 0) AS candidates_tokens,
+                   COALESCE(SUM(thoughts_tokens), 0) AS thoughts_tokens
+            FROM news_api_usage
+            WHERE utc_date = ?
+              AND (model_id LIKE 'models/gemini-%' OR LOWER(model_id) LIKE 'google/gemini%')
+            GROUP BY model_id
+            """,
+            (day,),
+        ).fetchall()
+    except (sqlite3.Error, ValueError):
+        return out
+    finally:
+        conn.close()
+
+    spend = 0.0
+    calls_today = 0
+    by_model: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        model_id = str(row["model_id"] or "")
+        calls = int(row["calls"] or 0)
+        cost = estimate_call_cost_usd(
+            model_id,
+            prompt_tokens=int(row["prompt_tokens"] or 0),
+            candidates_tokens=int(row["candidates_tokens"] or 0),
+            thoughts_tokens=int(row["thoughts_tokens"] or 0),
+        )
+        by_model[model_id] = {
+            "calls": calls,
+            "prompt_tokens": int(row["prompt_tokens"] or 0),
+            "candidates_tokens": int(row["candidates_tokens"] or 0),
+            "thoughts_tokens": int(row["thoughts_tokens"] or 0),
+            "est_cost_usd": cost,
+        }
+        spend += cost
+        calls_today += calls
+
+    spend_usd = round(spend, 6)
+    out.update(
+        {
+            "spend_usd": spend_usd,
+            "remaining_usd": round(max(budget - spend_usd, 0.0), 6),
+            "budget_available": spend_usd < budget,
+            "calls_today": calls_today,
+            "by_model": by_model,
+        }
+    )
+    return out
 
 
 def call_openrouter_json(
@@ -162,25 +310,31 @@ def call_openrouter_json(
     max_tokens: int = 4096,
     timeout_sec: int = 45,
     reasoning_effort: str | None = None,
-) -> tuple[dict[str, Any] | None, dict[str, int], str | None]:
+) -> tuple[dict[str, Any] | None, dict[str, Any], str | None]:
     """One OpenRouter chat-completions call returning ``(obj, tokens, error)``."""
 
     tokens = _empty_tokens()
     if not api_key:
         return None, tokens, "missing_api_key"
 
+    resolved_model = str(model_id or DEFAULT_OPENROUTER_MODEL_ID)
     payload: dict[str, Any] = {
-        "model": str(model_id or DEFAULT_OPENROUTER_MODEL_ID),
+        "model": resolved_model,
         "messages": [
             {"role": "system", "content": str(system_prompt or "")},
             {"role": "user", "content": str(user_content or "")},
         ],
-        "temperature": float(temperature),
         "max_tokens": int(max_tokens),
         "response_format": {"type": "json_object"},
     }
     if reasoning_effort:
         payload["reasoning"] = {"effort": str(reasoning_effort)}
+    # Reasoning-first model families reject `temperature` alongside `reasoning`.
+    if not (
+        reasoning_effort
+        and resolved_model.startswith(OPENROUTER_NO_TEMPERATURE_PREFIXES)
+    ):
+        payload["temperature"] = float(temperature)
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     request = urllib.request.Request(
         OPENROUTER_API_URL,
@@ -219,6 +373,11 @@ def call_openrouter_json(
                 or 0
             ),
         }
+        # OpenRouter returns the authoritative billed USD cost; keep it when numeric.
+        billed = usage.get("cost")
+        if isinstance(billed, (int, float)) and not isinstance(billed, bool):
+            if math.isfinite(float(billed)):
+                tokens["billed_cost_usd"] = float(billed)
 
     choices = parsed.get("choices") or []
     message: Mapping[str, Any] = {}

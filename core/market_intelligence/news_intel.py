@@ -37,10 +37,15 @@ import urllib.request
 import xml.etree.ElementTree as ET
 
 from core.market_intelligence.llm_router import (
+    DEFAULT_GEMINI_DAILY_BUDGET_USD,
     DEFAULT_OPENROUTER_MODEL_ID,
     GEMINI_NEON_MODEL_ID,
+    OPENROUTER_CLAUDE_HAIKU_MODEL_ID,
+    OPENROUTER_DEEPSEEK_MODEL_ID,
+    OPENROUTER_GPT_LUNA_MODEL_ID,
     call_openrouter_json,
     estimate_call_cost_usd,
+    get_gemini_daily_spend_usd,
     load_gemini_api_key as load_gemini_api_key_shared,
     load_openrouter_api_key,
 )
@@ -142,7 +147,9 @@ GEMINI_MODEL_ID = "models/gemini-4-hydrogen"
 GEMINI_ENDPOINT = (
     f"https://generativelanguage.googleapis.com/v1beta/{GEMINI_MODEL_ID}:generateContent"
 )
-OPENROUTER_DEEPSEEK_MODEL_ID = DEFAULT_OPENROUTER_MODEL_ID
+# `OPENROUTER_DEEPSEEK_MODEL_ID` is re-exported from `llm_router` for backward
+# compatibility; Tier-1 now defaults to the cheaper `openai/gpt-6-luna`.
+OPENROUTER_TIER1_MODEL_ID = DEFAULT_OPENROUTER_MODEL_ID
 DEFAULT_DAILY_CALL_CAP = 70
 DEFAULT_HOURLY_CALL_CAP = 32
 DEFAULT_DEEPSEEK_DAILY_CAP = 300
@@ -3057,6 +3064,12 @@ def _deepseek_schema_contract_text() -> str:
         else:
             lines.append(f"- {name} ({kind}, {duty})")
     lines.append('Top-level shape: {"items": [ { ...26 fields... }, ... ]}.')
+    lines.append(
+        "The same contract applies verbatim to the concise Tier-1 models "
+        f"({OPENROUTER_GPT_LUNA_MODEL_ID}, {OPENROUTER_CLAUDE_HAIKU_MODEL_ID}): "
+        "emit every field for every cluster, keep Persian text in the *_fa "
+        "fields, and never replace a full analysis with prose or a summary."
+    )
     return "\n".join(lines)
 
 
@@ -3066,10 +3079,14 @@ def _call_deepseek_news_batch(
     api_key: str,
     recent_stories: Sequence[Mapping[str, Any]] | None = None,
     regime_memory: Mapping[str, Any] | None = None,
-    model_id: str = OPENROUTER_DEEPSEEK_MODEL_ID,
+    model_id: str = OPENROUTER_TIER1_MODEL_ID,
     timeout_sec: int = 45,
-) -> tuple[list[dict[str, Any]], dict[str, int], str | None]:
-    """Tier-1 screen of a news batch with OpenRouter DeepSeek V4.1 Flash."""
+) -> tuple[list[dict[str, Any]], dict[str, Any], str | None]:
+    """Tier-1 screen of a news batch with the cheap OpenRouter model.
+
+    The historical name is kept for callers; the default Tier-1 model is
+    ``openai/gpt-6-luna`` (DeepSeek V4.1 Flash stays available via ``model_id``).
+    """
 
     if not api_key:
         return [], {}, "missing_api_key"
@@ -3163,8 +3180,14 @@ def _save_deepseek_tier_with_escalation(
     accepts_recent_gm: bool,
     accepts_regime_gm: bool,
     gemini_call_fn: Any,
+    tier1_model_id: str = OPENROUTER_TIER1_MODEL_ID,
+    gemini_budget_available: bool = True,
 ) -> dict[str, Any]:
-    """Persist a DeepSeek Tier-1 batch, overlaying Gemini on escalated clusters."""
+    """Persist the Tier-1 OpenRouter batch, overlaying Gemini on escalated clusters.
+
+    ``gemini_budget_available=False`` keeps every Tier-1 analysis untouched and
+    simply skips the premium escalation (soft free-credit budget governor).
+    """
 
     items_by_id: dict[int, dict[str, Any]] = {}
     for item in tier1_items:
@@ -3177,7 +3200,7 @@ def _save_deepseek_tier_with_escalation(
         if cid <= 0:
             continue
         entry = dict(item)
-        entry["_model_id"] = OPENROUTER_DEEPSEEK_MODEL_ID
+        entry["_model_id"] = str(tier1_model_id or OPENROUTER_TIER1_MODEL_ID)
         items_by_id[cid] = entry
 
     escalate_clusters: list[Mapping[str, Any]] = []
@@ -3194,7 +3217,7 @@ def _save_deepseek_tier_with_escalation(
 
     gemini_calls = 0
     escalated = 0
-    if escalate_clusters and gemini_api_key:
+    if escalate_clusters and gemini_api_key and gemini_budget_available:
         budget = store.get_budget_status(now_epoch=now_epoch, model_id=GEMINI_MODEL_ID)
         allowed = int(budget["calls_today"]) < int(daily_call_cap) and int(
             budget["calls_last_hour"]
@@ -3253,6 +3276,32 @@ def _call_fn_accepts_kwarg(call_fn: Any, name: str) -> bool:
         return False
 
 
+def _gemini_budget_block(
+    db_path: Path | str | None,
+    *,
+    utc_date: str | None = None,
+    daily_budget_usd: float = DEFAULT_GEMINI_DAILY_BUDGET_USD,
+) -> dict[str, Any]:
+    """Dashboard-ready Gemini free-credit budget block (fail-open)."""
+
+    spend = get_gemini_daily_spend_usd(
+        db_path, utc_date=utc_date, daily_budget_usd=daily_budget_usd
+    )
+    spend_today = round(float(spend.get("spend_usd") or 0.0), 6)
+    return {
+        "utc_date": str(spend.get("utc_date") or ""),
+        "spend_today_usd": spend_today,
+        "daily_budget_usd": round(
+            float(spend.get("daily_budget_usd") or DEFAULT_GEMINI_DAILY_BUDGET_USD), 6
+        ),
+        "remaining_usd": round(float(spend.get("remaining_usd") or 0.0), 6),
+        "budget_available": bool(spend.get("budget_available", True)),
+        "monthly_est_usd": round(spend_today * 30.0, 2),
+        "calls_today": int(spend.get("calls_today") or 0),
+        "by_model": dict(spend.get("by_model") or {}),
+    }
+
+
 def analyze_pending_clusters_hybrid(
     store: NewsIntelStore,
     *,
@@ -3270,19 +3319,26 @@ def analyze_pending_clusters_hybrid(
     min_batch_wait_sec: int = DEFAULT_BATCH_MAX_WAIT_SEC,
     expire_stale: bool = True,
     pending_max_age_sec: int = DEFAULT_PENDING_MAX_AGE_SEC,
+    tier1_model_id: str = OPENROUTER_TIER1_MODEL_ID,
+    gemini_daily_budget_usd: float = DEFAULT_GEMINI_DAILY_BUDGET_USD,
     deepseek_call_fn=_call_deepseek_news_batch,
     gemini_call_fn=_call_gemini_batch,
 ) -> dict[str, Any]:
-    """Two-tier hybrid analysis: DeepSeek screens every batch, Gemini escalates.
+    """Two-tier hybrid analysis: OpenRouter screens every batch, Gemini escalates.
 
-    Tier 1 (cheap, 24/7): OpenRouter DeepSeek V4.1 Flash classifies each pending
-    cluster and keeps a full 26-field analysis. Tier 2 (premium): only clusters
-    that clear :func:`should_escalate_cluster_to_gemini` are re-analyzed by
-    Gemini 4 Hydrogen, whose text overlays the Tier-1 row in place.
+    Tier 1 (cheap, 24/7): OpenRouter (``openai/gpt-6-luna`` by default, DeepSeek
+    V4.1 Flash still selectable) classifies each pending cluster and keeps a full
+    26-field analysis. Tier 2 (premium): only clusters that clear
+    :func:`should_escalate_cluster_to_gemini` are re-analyzed by Gemini 4
+    Hydrogen, whose text overlays the Tier-1 row in place.
 
-    Every path stays fail-open: a DeepSeek outage falls back to the legacy
+    The Gemini free-credit soft budget (:func:`get_gemini_daily_spend_usd`) gates
+    the escalation: once today's estimated spend reaches the daily budget the
+    Tier-1 OpenRouter analyses are still saved and the tick stays green.
+
+    Every path stays fail-open: an OpenRouter outage falls back to the legacy
     Gemini batch analyzer, and a capped/failing escalation keeps the Tier-1
-    DeepSeek analyses instead of dropping the batch.
+    analyses instead of dropping the batch.
     """
 
     summary: dict[str, Any] = {
@@ -3292,8 +3348,14 @@ def analyze_pending_clusters_hybrid(
         "escalated": 0,
         "analyzed": 0,
         "expired_stale": 0,
+        "tier1_model_id": str(tier1_model_id or OPENROUTER_TIER1_MODEL_ID),
         "status": "SKIPPED_NO_PENDING",
     }
+    gemini_budget = _gemini_budget_block(
+        store.db_path, daily_budget_usd=gemini_daily_budget_usd
+    )
+    gemini_budget_available = bool(gemini_budget.get("budget_available"))
+    summary["gemini_budget"] = gemini_budget
 
     if not openrouter_api_key:
         fallback = analyze_pending_clusters_with_gemini(
@@ -3326,6 +3388,7 @@ def analyze_pending_clusters_hybrid(
 
     accepts_recent_ds = _call_fn_accepts_kwarg(deepseek_call_fn, "recent_stories")
     accepts_regime_ds = _call_fn_accepts_kwarg(deepseek_call_fn, "regime_memory")
+    accepts_model_ds = _call_fn_accepts_kwarg(deepseek_call_fn, "model_id")
     accepts_recent_gm = _call_fn_accepts_kwarg(gemini_call_fn, "recent_stories")
     accepts_regime_gm = _call_fn_accepts_kwarg(gemini_call_fn, "regime_memory")
     recent_stories: Sequence[Mapping[str, Any]] | None = None
@@ -3369,7 +3432,7 @@ def analyze_pending_clusters_hybrid(
             regime_memory = build_regime_memory_for_prompt(store, now_epoch=now_epoch)
 
         deepseek_budget = store.get_budget_status(
-            now_epoch=now_epoch, model_id=OPENROUTER_DEEPSEEK_MODEL_ID
+            now_epoch=now_epoch, model_id=summary["tier1_model_id"]
         )
         deepseek_allowed = (
             int(deepseek_budget["calls_today"]) < int(deepseek_daily_cap)
@@ -3384,6 +3447,8 @@ def analyze_pending_clusters_hybrid(
                 ds_kwargs["recent_stories"] = recent_stories
             if accepts_regime_ds:
                 ds_kwargs["regime_memory"] = regime_memory
+            if accepts_model_ds:
+                ds_kwargs["model_id"] = summary["tier1_model_id"]
             t0 = time.monotonic()
             tier1_items, tokens, ds_err = deepseek_call_fn(pending, **ds_kwargs)
             latency_ms = int((time.monotonic() - t0) * 1000)
@@ -3397,7 +3462,7 @@ def analyze_pending_clusters_hybrid(
                 latency_ms=latency_ms,
                 status="ERROR" if ds_err is not None else "OK",
                 error_text=ds_err or "",
-                model_id=OPENROUTER_DEEPSEEK_MODEL_ID,
+                model_id=summary["tier1_model_id"],
             )
             deepseek_ok = ds_err is None and bool(tier1_items)
             if not deepseek_ok:
@@ -3419,11 +3484,15 @@ def analyze_pending_clusters_hybrid(
                 accepts_recent_gm=accepts_recent_gm,
                 accepts_regime_gm=accepts_regime_gm,
                 gemini_call_fn=gemini_call_fn,
+                tier1_model_id=summary["tier1_model_id"],
+                gemini_budget_available=gemini_budget_available,
             )
             summary["analyzed"] += int(tier_result.get("analyzed", 0))
             summary["gemini_calls"] += int(tier_result.get("gemini_calls", 0))
             summary["escalated"] += int(tier_result.get("escalated", 0))
             summary["status"] = str(tier_result.get("status") or "OK")
+            if not gemini_budget_available:
+                summary["status"] = "TIER1_ONLY_GEMINI_BUDGET_REACHED"
             summary["calls"] = int(summary["deepseek_calls"]) + int(
                 summary["gemini_calls"]
             )
@@ -3434,13 +3503,19 @@ def analyze_pending_clusters_hybrid(
         gemini_budget = store.get_budget_status(
             now_epoch=now_epoch, model_id=GEMINI_MODEL_ID
         )
-        gemini_allowed = bool(gemini_api_key) and (
-            int(gemini_budget["calls_today"]) < int(daily_call_cap)
-            and int(gemini_budget["calls_last_hour"]) < int(hourly_call_cap)
+        gemini_allowed = (
+            bool(gemini_api_key)
+            and gemini_budget_available
+            and (
+                int(gemini_budget["calls_today"]) < int(daily_call_cap)
+                and int(gemini_budget["calls_last_hour"]) < int(hourly_call_cap)
+            )
         )
         if not gemini_allowed:
             if not gemini_api_key:
                 summary["status"] = "NO_PROVIDER_AVAILABLE"
+            elif not gemini_budget_available:
+                summary["status"] = "GEMINI_DAILY_BUDGET_REACHED"
             elif int(gemini_budget["calls_today"]) >= int(daily_call_cap):
                 summary["status"] = "GEMINI_DAILY_CAP_REACHED"
             else:
@@ -3987,11 +4062,15 @@ def build_news_pod_snapshot(
 
 
 HYBRID_AI_ROLE_BY_MODEL: dict[str, str] = {
+    OPENROUTER_GPT_LUNA_MODEL_ID: "gpt_luna",
+    OPENROUTER_CLAUDE_HAIKU_MODEL_ID: "claude_haiku",
     OPENROUTER_DEEPSEEK_MODEL_ID: "deepseek",
     GEMINI_MODEL_ID: "gemini_hydrogen",
     GEMINI_NEON_MODEL_ID: "gemini_neon",
 }
 HYBRID_AI_ROLES: tuple[str, ...] = (
+    "gpt_luna",
+    "claude_haiku",
     "deepseek",
     "gemini_hydrogen",
     "gemini_neon",
@@ -3999,12 +4078,21 @@ HYBRID_AI_ROLES: tuple[str, ...] = (
 )
 
 
+def _is_gemini_model_id(model_id: str) -> bool:
+    """True for any Gemini model id written by either API surface."""
+
+    value = str(model_id or "").strip()
+    return value.startswith("models/gemini-") or value.lower().startswith(
+        "google/gemini"
+    )
+
+
 def _build_hybrid_ai_usage_summary(
     conn: sqlite3.Connection,
     *,
     utc_date: str,
 ) -> dict[str, Any]:
-    """Today's hybrid LLM spend grouped by role (``deepseek`` vs Gemini tiers)."""
+    """Today's hybrid LLM spend grouped by role (OpenRouter vs Gemini tiers)."""
 
     roles: dict[str, dict[str, Any]] = {
         role: {
@@ -4017,6 +4105,8 @@ def _build_hybrid_ai_usage_summary(
         for role in HYBRID_AI_ROLES
     }
     total_cost = 0.0
+    gemini_cost = 0.0
+    openrouter_cost = 0.0
     try:
         rows = conn.execute(
             """
@@ -4047,17 +4137,39 @@ def _build_hybrid_ai_usage_summary(
         bucket["thoughts_tokens"] += thoughts
         bucket["est_cost_usd"] = float(bucket["est_cost_usd"]) + cost
         total_cost += cost
+        if _is_gemini_model_id(model_id):
+            gemini_cost += cost
+        else:
+            openrouter_cost += cost
 
     for bucket in roles.values():
         bucket["est_cost_usd"] = round(float(bucket["est_cost_usd"]), 6)
 
+    gemini_budget = _gemini_budget_block(_connection_db_path(conn), utc_date=utc_date)
+
     summary: dict[str, Any] = {
         "utc_date": utc_date,
         "total_est_cost_usd": round(total_cost, 6),
+        "gemini_total_est_cost_usd": round(gemini_cost, 6),
+        "openrouter_total_est_cost_usd": round(openrouter_cost, 6),
+        "gemini_budget": gemini_budget,
         "roles": roles,
     }
     summary.update(roles)
     return summary
+
+
+def _connection_db_path(conn: sqlite3.Connection) -> str | None:
+    """Filesystem path behind a SQLite connection (``None`` for in-memory)."""
+
+    try:
+        for row in conn.execute("PRAGMA database_list").fetchall():
+            if str(row[1] if not isinstance(row, sqlite3.Row) else row["name"]) == "main":
+                path = str(row[2] if not isinstance(row, sqlite3.Row) else row["file"])
+                return path or None
+    except (sqlite3.Error, IndexError, TypeError, ValueError):
+        return None
+    return None
 
 
 def build_news_dashboard_summary(

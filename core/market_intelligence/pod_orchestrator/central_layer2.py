@@ -16,9 +16,13 @@ simply keeps the deterministic CPU Layer-1 Persian text. Numeric fields
 (``probability``, ``target_price_toman``, ``p10``, ``p90``, ``conflict_state``,
 ``conflict_score``) are never modified by this module.
 
-Phase 3A adds a 24/7 cloud-first path: OpenRouter DeepSeek V4.1 Flash is the
-primary analyst, Gemini 4 Hydrogen escalates on divergence/volatility-shock
-ticks, and the local GPU stays available as the hybrid fallback.
+Phase 3A adds a 24/7 cloud-first path: OpenRouter is the primary analyst, Gemini 4
+Hydrogen escalates on divergence/volatility-shock ticks, and the local GPU stays
+available as the hybrid fallback.
+
+Phase 3B makes the cheap `openai/gpt-6-luna` the Tier-1 OpenRouter default, adds
+`anthropic/claude-haiku-5.5` as an alternate verified analyst, and gates the
+premium Gemini escalation behind the free-credit daily budget governor.
 """
 
 from __future__ import annotations
@@ -35,21 +39,28 @@ from datetime import datetime, timezone
 from typing import Any, Mapping, Sequence
 
 from core.market_intelligence.llm_router import (
+    DEFAULT_GEMINI_DAILY_BUDGET_USD,
     DEFAULT_NEWS_ENV_PATH,
     DEFAULT_OPENROUTER_MODEL_ID,
     GEMINI_HYDROGEN_MODEL_ID,
+    OPENROUTER_CLAUDE_HAIKU_MODEL_ID,
+    OPENROUTER_GPT_LUNA_MODEL_ID,
     call_gemini_json,
     call_openrouter_json,
+    get_gemini_daily_spend_usd,
 )
 from core.market_intelligence.pod_orchestrator.bus import write_json_atomic
 from core.market_intelligence.pod_orchestrator.contracts import (
     POD_HORIZONS,
     SCENARIO_IDS,
+    is_tehran_abshodeh_open,
 )
 
 VERIFIED_AI_MODES: tuple[str, ...] = (
     "GPU_AI_VERIFIED",
     "CLOUD_DEEPSEEK_VERIFIED",
+    "CLOUD_GPT_LUNA_VERIFIED",
+    "CLOUD_CLAUDE_HAIKU_VERIFIED",
     "CLOUD_GEMINI_VERIFIED",
     "CLOUD_AI_VERIFIED",
 )
@@ -58,6 +69,10 @@ AI_MODES: tuple[str, ...] = VERIFIED_AI_MODES + (
     "CPU_ONLY_OFFLINE",
 )
 DISABLED_AI_MODE = "CPU_ONLY_DISABLED"
+
+# Phase 3B model roles: cheap Tier-1 analyst + independent second opinion.
+LAYER2_TIER1_OPENROUTER_MODEL_ID = OPENROUTER_GPT_LUNA_MODEL_ID
+LAYER2_SECOND_OPINION_MODEL_ID = OPENROUTER_CLAUDE_HAIKU_MODEL_ID
 
 DEFAULT_GPU_MODEL_ID = "Qwen/Qwen3-4B-Instruct-2507"
 DEFAULT_GPU_SSH_HOST = "local-gpu"
@@ -1037,6 +1052,16 @@ def build_layer2_prompts(
             lines.append("- ریسک خبری: " + " ؛ ".join(news_parts))
 
     lines.append(
+        "- الزام کیفیت متن: تیتر و تشخیص تعارض باید یک جملهٔ کامل، گویا و "
+        "خودبسنده باشند؛ در تشخیص تعارض صریحاً محرک‌های متعارض همان تیک را "
+        "نام ببر (مثلاً حباب داخلی در برابر دلار هرات یا اونس) و هرگز عدد یا "
+        "سطح تازه‌ای که در دادهٔ بالا نیست نساز."
+    )
+    lines.append(
+        "- مدل‌های خلاصه‌گو (مانند openai/gpt-6-luna) هم باید هر ۱۱ فیلد را با "
+        "جملهٔ کامل فارسی پر کنند؛ جملهٔ ناقص، تک‌کلمه‌ای یا انگلیسی مجاز نیست."
+    )
+    lines.append(
         'حالا فقط آبجکت JSON خروجی را با {"headline_fa": شروع کن و برگردان؛ '
         "هیچ متنی خارج از JSON ننویس."
     )
@@ -1044,33 +1069,120 @@ def build_layer2_prompts(
 
 
 
-def should_escalate_layer2_to_gemini(layer1_snapshot: Mapping[str, Any]) -> bool:
-    """True when this tick deserves the premium Gemini escalation."""
+HIGH_VOL_REGIMES: tuple[str, ...] = (
+    "TREND_UP_HIGH_VOL",
+    "TREND_DOWN_HIGH_VOL",
+    "SHOCK_DIVERGENCE",
+)
+NEWS_SHOCK_ESCALATION_THRESHOLD = 1.15
+NEWS_POD_ESCALATION_BPS = 12.0
+
+
+def _layer2_market_regime(layer1_snapshot: Mapping[str, Any]) -> str:
+    """Active market regime code from the prompt payload, market or horizons."""
+
+    prompt_payload = layer1_snapshot.get("ai_prompt_payload")
+    if isinstance(prompt_payload, Mapping):
+        regime = str(prompt_payload.get("market_regime") or "").strip()
+        if regime:
+            return regime
+    market = layer1_snapshot.get("market_snapshot")
+    if isinstance(market, Mapping):
+        regime = str(market.get("market_regime") or "").strip()
+        if regime:
+            return regime
+    regime = str(layer1_snapshot.get("market_regime") or "").strip()
+    if regime:
+        return regime
+    for pack in _pack_items(layer1_snapshot):
+        regime = str(pack.get("market_regime") or "").strip()
+        if regime:
+            return regime
+    return ""
+
+
+def _layer2_tick_epoch(layer1_snapshot: Mapping[str, Any]) -> int:
+    """Tick epoch driving the Tehran session check (``0`` when unknown)."""
+
+    prompt_payload = layer1_snapshot.get("ai_prompt_payload")
+    for source in (prompt_payload, layer1_snapshot):
+        if not isinstance(source, Mapping):
+            continue
+        try:
+            tick = int(_safe_float(source.get("tick") or source.get("tick_epoch"), 0.0))
+        except (TypeError, ValueError):
+            tick = 0
+        if tick > 0:
+            return tick
+    return 0
+
+
+def _layer2_news_shocks(layer1_snapshot: Mapping[str, Any]) -> list[float]:
+    """News-pod shock multipliers carried by the compact prompt payload."""
+
+    prompt_payload = layer1_snapshot.get("ai_prompt_payload")
+    if not isinstance(prompt_payload, Mapping):
+        return []
+    news_context = prompt_payload.get("news_context")
+    if not isinstance(news_context, Mapping):
+        return []
+    shocks: list[float] = []
+    for info in news_context.values():
+        if isinstance(info, Mapping):
+            shocks.append(_safe_float(info.get("shock"), 0.0))
+    return shocks
+
+
+def should_escalate_layer2_to_gemini(
+    layer1_snapshot: Mapping[str, Any],
+    *,
+    tehran_open: bool | None = None,
+) -> tuple[bool, list[str]]:
+    """True plus the trigger names when this tick deserves premium Gemini.
+
+    ``tehran_open`` lets unit tests pin the Tehran session instead of deriving
+    it from the tick epoch.
+    """
+
+    reasons: list[str] = []
 
     for pack in _pack_items(layer1_snapshot):
         state = str(pack.get("conflict_state") or "")
         if state.startswith("DIVERGENCE_") and abs(
             _safe_float(pack.get("conflict_score"))
         ) >= 0.45:
-            return True
+            reasons.append(f"DIVERGENCE:{state}")
+            break
 
-    market = layer1_snapshot.get("market_snapshot")
-    market_regime = (
-        str(market.get("market_regime") or "") if isinstance(market, Mapping) else ""
-    )
-    if not market_regime:
-        market_regime = str(layer1_snapshot.get("market_regime") or "")
+    market_regime = _layer2_market_regime(layer1_snapshot)
     if market_regime == "VOL_SHOCK":
-        return True
+        reasons.append("VOL_SHOCK")
 
     for signal in _layer2_signal_candidates(layer1_snapshot):
         if str(signal.get("pod_name") or "") not in CLOUD_NEWS_PODS:
             continue
         if str(signal.get("status") or "").upper() != "OK":
             continue
-        if abs(_safe_float(signal.get("pred_bps"))) >= 12.0:
-            return True
-    return False
+        if abs(_safe_float(signal.get("pred_bps"))) >= NEWS_POD_ESCALATION_BPS:
+            reasons.append(f"news_pod:{signal.get('pod_name')}")
+            break
+
+    if any(
+        shock >= NEWS_SHOCK_ESCALATION_THRESHOLD
+        for shock in _layer2_news_shocks(layer1_snapshot)
+    ):
+        reasons.append("news_shock")
+
+    if market_regime in HIGH_VOL_REGIMES:
+        session_open = (
+            bool(tehran_open)
+            if tehran_open is not None
+            else is_tehran_abshodeh_open(_layer2_tick_epoch(layer1_snapshot))
+        )
+        if session_open:
+            reasons.append("high_vol_tehran_active")
+
+    return bool(reasons), reasons
 
 
 def _layer2_signal_candidates(
@@ -1105,6 +1217,21 @@ def _cloud_usage_tokens(usage: Any) -> dict[str, int]:
         "candidates_tokens": int(source.get("candidates_tokens") or 0),
         "thoughts_tokens": int(source.get("thoughts_tokens") or 0),
     }
+
+
+def _cloud_verified_ai_mode(provider: str, model_id: str) -> str:
+    """Map a verified cloud call to its precise ``ai_mode`` label."""
+
+    if str(provider or "").strip().lower() == "gemini":
+        return "CLOUD_GEMINI_VERIFIED"
+    model = str(model_id or "").strip().lower()
+    if "gpt-6-luna" in model:
+        return "CLOUD_GPT_LUNA_VERIFIED"
+    if "claude-haiku" in model:
+        return "CLOUD_CLAUDE_HAIKU_VERIFIED"
+    if "deepseek" in model:
+        return "CLOUD_DEEPSEEK_VERIFIED"
+    return "CLOUD_AI_VERIFIED"
 
 
 def request_cloud_ai_analysis(
@@ -1196,11 +1323,7 @@ def request_cloud_ai_analysis(
         ai_output, layer1_snapshot
     )
     if verified:
-        result["ai_mode"] = (
-            "CLOUD_DEEPSEEK_VERIFIED"
-            if provider_name == "openrouter"
-            else "CLOUD_GEMINI_VERIFIED"
-        )
+        result["ai_mode"] = _cloud_verified_ai_mode(provider_name, resolved_model)
         result["ai_verified"] = True
         result["narrative"] = sanitized
         result["rejection_reasons"] = []
@@ -1238,17 +1361,30 @@ def request_hybrid_layer2_analysis(
     gpu_call_fn: Any = None,
     cloud_call_fn: Any = None,
     gpu_kwargs: Mapping[str, Any] | None = None,
+    news_db_path: Path | str | None = None,
+    daily_gemini_budget_usd: float = DEFAULT_GEMINI_DAILY_BUDGET_USD,
 ) -> dict[str, Any]:
-    """Cloud-first Layer 2 (DeepSeek → Gemini escalation → local GPU fallback).
+    """Cloud-first Layer 2 (Tier-1 OpenRouter → Gemini escalation → local GPU).
 
     ``mode`` is one of ``hybrid``, ``cloud-only`` or ``gpu-only``. Every step is
     fail-open and the returned dict always carries ``ai_mode``/``ai_verified`` so
     :func:`apply_layer2_to_scenarios` can keep Layer-1 numbers untouched.
+
+    When ``news_db_path`` is given, the Gemini free-credit daily budget governs
+    the premium escalation: an exhausted budget disables Gemini so the cheap
+    Tier-1 OpenRouter analyst (``openai/gpt-6-luna``) carries the tick.
     """
 
     mode_norm = str(mode or "hybrid").strip().lower()
     if mode_norm not in ("hybrid", "cloud-only", "gpu-only"):
         mode_norm = "hybrid"
+    gemini_budget: dict[str, Any] | None = None
+    if news_db_path is not None:
+        gemini_budget = get_gemini_daily_spend_usd(
+            news_db_path, daily_budget_usd=daily_gemini_budget_usd
+        )
+        if not bool(gemini_budget.get("budget_available")):
+            gemini_escalation_enabled = False
     gpu_fn = gpu_call_fn or request_gpu_ai_analysis
     gpu_params = dict(gpu_kwargs or {})
     cloud_attempts: list[dict[str, Any]] = []
@@ -1302,6 +1438,9 @@ def request_hybrid_layer2_analysis(
             _cloud_usage_tokens(usage) if usage else _sum_cloud_usages(cloud_attempts)
         )
         out["cloud_usages"] = list(cloud_attempts)
+        out["gemini_escalation_enabled"] = bool(gemini_escalation_enabled)
+        if gemini_budget is not None:
+            out["gemini_budget"] = dict(gemini_budget)
         return out
 
     if mode_norm == "gpu-only":
@@ -1335,16 +1474,14 @@ def request_hybrid_layer2_analysis(
             str(reason) for reason in (attempt.get("rejection_reasons") or [])
         )
 
-    if (
-        gemini_escalation_enabled
-        and gemini_api_key
-        and should_escalate_layer2_to_gemini(layer1_snapshot)
-    ):
-        gemini_tried = True
-        escalation = _call_cloud("gemini", gemini_api_key, gemini_model_id)
-        if bool(escalation.get("ai_verified")):
-            return _final(escalation)
-        _consume(escalation)
+    if gemini_escalation_enabled and gemini_api_key:
+        escalate, _escalate_reasons = should_escalate_layer2_to_gemini(layer1_snapshot)
+        if escalate:
+            gemini_tried = True
+            escalation = _call_cloud("gemini", gemini_api_key, gemini_model_id)
+            if bool(escalation.get("ai_verified")):
+                return _final(escalation)
+            _consume(escalation)
 
     if openrouter_api_key:
         primary = _call_cloud("openrouter", openrouter_api_key, openrouter_model_id)
@@ -1352,7 +1489,7 @@ def request_hybrid_layer2_analysis(
             return _final(primary)
         _consume(primary)
 
-    if not gemini_tried and gemini_api_key:
+    if gemini_escalation_enabled and not gemini_tried and gemini_api_key:
         gemini_tried = True
         secondary = _call_cloud("gemini", gemini_api_key, gemini_model_id)
         if bool(secondary.get("ai_verified")):

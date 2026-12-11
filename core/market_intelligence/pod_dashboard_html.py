@@ -444,6 +444,9 @@ POD_SCENARIOS_JS = r"""
   var HORIZON_LABELS = { "30m": "۳۰ دقیقه", "60m": "۱ ساعت", "240m": "۴ ساعت" };
   var DIRECTION_LABELS = { UP: "صعودی", DOWN: "نزولی", FLAT: "خنثی", RANGE: "رنج" };
   var DIRECTION_ARROWS = { UP: "▲", DOWN: "▼", FLAT: "◆", RANGE: "≈" };
+  var SHADOW_ROLE_LABELS = { claude_haiku: "Claude Haiku 5.5", gpt_luna: "GPT-6 Luna" };
+  var SHADOW_HORIZON_LABELS = [["60m", "۶۰ دقیقه"], ["240m", "۲۴۰ دقیقه"]];
+  var SHADOW_AGREEMENT_LABELS = { AGREE: "هم‌سو", PARTIAL: "نیمه‌هم‌سو", CONFLICT: "متعارض" };
   var ROLE_LABELS = { main: "اصلی", alt: "جایگزین", risk: "ریسک/ابطال" };
   var STATUS_CLASS = {
     OK: "pod-status-ok",
@@ -577,10 +580,25 @@ POD_SCENARIOS_JS = r"""
     var aiMeta = document.getElementById("pod-ai-meta-pill");
     var regimePill = document.getElementById("pod-regime-pill");
     var metaPill = document.getElementById("pod-meta-pill");
+    var gptLunaPill = document.getElementById("pod-gpt-luna-pill");
+    var claudeHaikuPill = document.getElementById("pod-claude-haiku-pill");
+    var backend = String(payload.ai_backend || "");
+    if (gptLunaPill) {
+      gptLunaPill.hidden = backend !== "cloud_gpt_luna";
+      gptLunaPill.textContent = "GPT-6 Luna ۲۴/۷";
+    }
+    if (claudeHaikuPill) {
+      claudeHaikuPill.hidden = backend !== "cloud_claude_haiku";
+      claudeHaikuPill.textContent = "Claude Haiku 5.5 ۲۴/۷";
+    }
     if (badge) {
       var aiLabel = "حالت پایدار CPU ۲۴/۷";
       if (modeRaw === "CLOUD_DEEPSEEK_VERIFIED") {
         aiLabel = "هوش مصنوعی کلود تاییدشده (DeepSeek)";
+      } else if (modeRaw === "CLOUD_GPT_LUNA_VERIFIED") {
+        aiLabel = "هوش مصنوعی کلود تاییدشده (GPT-6 Luna)";
+      } else if (modeRaw === "CLOUD_CLAUDE_HAIKU_VERIFIED") {
+        aiLabel = "هوش مصنوعی کلود تاییدشده (Claude Haiku)";
       } else if (modeRaw === "CLOUD_GEMINI_VERIFIED") {
         aiLabel = "هوش مصنوعی کلود تاییدشده (Gemini)";
       } else if (modeRaw === "CLOUD_AI_VERIFIED") {
@@ -1361,7 +1379,23 @@ POD_SCENARIOS_JS = r"""
         + " | حمایت: $" + faNumber(xSnap.key_support_usd, 1)
         + " / مقاومت: $" + faNumber(xSnap.key_resistance_usd, 1)
         + " / ابطال: $" + faNumber(xSnap.invalidation_usd, 1)
-        + "</div></div>";
+        + "</div>";
+      var second = xauStrat.second_opinion || xSnap.second_opinion || null;
+      if (second) {
+        var agree = String(second.agreement_state || "PARTIAL").toUpperCase();
+        var agreeClass = agree === "AGREE" ? "pod-hit-yes" : (agree === "CONFLICT" ? "pod-hit-no" : "pod-hit-none");
+        html += '<div class="pod-panel-sub" style="margin-top:6px">'
+          + "داور مستقل ثانویه (Claude Haiku 5.5): " + '<span class="' + agreeClass + '">' + esc(agree) + "</span>"
+          + " · سوگیری ۶۰د: " + esc(second.second_bias_60m || MISSING)
+          + " · سوگیری ۲۴۰د: " + esc(second.second_bias_240m || MISSING)
+          + " · اطمینان: " + faPct(second.second_confidence, 0)
+          + "</div>";
+        if (second.conflict_note_fa) {
+          html += '<div class="pod-panel-sub" style="margin-top:4px;color:#fbbf24">'
+            + "یادداشت تعارض: " + esc(second.conflict_note_fa) + "</div>";
+        }
+      }
+      html += "</div>";
     }
 
     var scorecard = news.scorecard || [];
@@ -1413,12 +1447,177 @@ POD_SCENARIOS_JS = r"""
     return html;
   }
 
+  function renderShadowScorecard(rows) {
+    if (!rows || !rows.length) { return ""; }
+    var html = '<div class="pod-table-wrap" style="margin-bottom:12px"><table class="pod-table"><thead><tr>';
+    html += "<th>چلنجر</th><th>افق</th><th>ثبت / تسویه</th><th>بستهٔ بازار</th>"
+      + "<th>دقت جهت حباب</th><th>دقت جهت هرات</th><th>دقت جهت آبشده</th>"
+      + "<th>میانگین خطای آبشده</th><th>میانگین خطای لایه ۱</th><th>بهتر از لایه ۱</th></tr></thead><tbody>";
+    for (var i = 0; i < rows.length; i += 1) {
+      var row = rows[i] || {};
+      html += "<tr>";
+      html += "<td>" + esc(SHADOW_ROLE_LABELS[row.role] || row.role || MISSING) + "</td>";
+      html += "<td>" + esc(row.horizon_label || MISSING) + "</td>";
+      html += '<td class="is-num">' + esc(faNumber(row.total, 0) + " / " + faNumber(row.settled, 0)) + "</td>";
+      html += '<td class="is-num">' + esc(faNumber(row.closed_skipped, 0)) + "</td>";
+      html += '<td class="is-num">' + esc(row.bubble_dir_hit_pct !== null && row.bubble_dir_hit_pct !== undefined ? faNumber(row.bubble_dir_hit_pct, 1) + "٪" : MISSING) + "</td>";
+      html += '<td class="is-num">' + esc(row.herat_dir_hit_pct !== null && row.herat_dir_hit_pct !== undefined ? faNumber(row.herat_dir_hit_pct, 1) + "٪" : MISSING) + "</td>";
+      html += '<td class="is-num">' + esc(row.abshodeh_dir_hit_pct !== null && row.abshodeh_dir_hit_pct !== undefined ? faNumber(row.abshodeh_dir_hit_pct, 1) + "٪" : MISSING) + "</td>";
+      html += '<td class="is-num">' + esc(faNumber(row.mean_abshodeh_err_toman, 0)) + "</td>";
+      html += '<td class="is-num">' + esc(faNumber(row.mean_layer1_err_toman, 0)) + "</td>";
+      html += '<td class="is-num">' + esc(row.beat_layer1_pct !== null && row.beat_layer1_pct !== undefined ? faNumber(row.beat_layer1_pct, 1) + "٪" : MISSING) + "</td>";
+      html += "</tr>";
+    }
+    html += "</tbody></table></div>";
+    return html;
+  }
+
+  function renderShadowBudgetGauge(payload) {
+    var news = payload.news_intel || {};
+    var hybrid = news.hybrid_ai || {};
+    var budget = hybrid.gemini_budget || news.budget || null;
+    if (!budget) { return ""; }
+    var daily = Number(budget.daily_budget_usd);
+    var spend = Number(budget.spend_today_usd !== undefined ? budget.spend_today_usd : budget.spend_usd);
+    var pct = (isFinite(daily) && daily > 0 && isFinite(spend)) ? Math.max(0, Math.min(1, spend / daily)) : null;
+    var exhausted = budget.budget_available === false;
+    var html = '<div class="pod-metric" style="padding:8px 12px;margin-bottom:12px">';
+    html += '<div style="font-weight:700;margin-bottom:4px">گیج بودجهٔ اعتبار رایگان Gemini 4</div>';
+    html += '<div style="height:8px;border-radius:6px;background:rgba(148,163,184,0.25);overflow:hidden;margin-bottom:4px">';
+    html += '<div style="height:8px;width:' + (pct === null ? 0 : Math.round(pct * 100)) + "%;background:" + (exhausted ? "#ef4444" : "#22c55e") + '"></div></div>';
+    html += '<div class="pod-panel-sub" style="margin:0">'
+      + "مصرف امروز: " + esc("$" + faNumber(spend, 4)) + " از " + esc("$" + faNumber(daily, 2))
+      + " · باقی‌مانده: " + esc("$" + faNumber(budget.remaining_usd, 4))
+      + " · برآورد ماهانه: " + esc("$" + faNumber(budget.monthly_est_usd, 2))
+      + " · وضعیت: " + esc(exhausted ? "سقف مصرف شده" : "در دسترس")
+      + "</div></div>";
+    return html;
+  }
+
+  function renderShadowBubblePanel(payload) {
+    var shadow = payload.shadow_bubble_herat || {};
+    if (!shadow || shadow.available !== true) { return ""; }
+    var latest = shadow.latest_by_role || {};
+    var cycle = shadow.last_cycle || {};
+    var mkt = cycle.market || {};
+    var html = '<h2 class="pod-section-title">⚖️ رقابت سایهٔ حباب و هرات (Claude Haiku vs GPT-6 Luna vs لایه ۱)</h2>';
+    html += '<section class="pod-panel" id="pod-shadow-bubble-panel">';
+    html += '<p class="pod-panel-sub">حالت چلنجر غیرالزام‌آور: هیچ عددی از لایه ۱ بازنویسی نمی‌شود؛ فقط پیش‌بینی موازی ۶۰ و ۲۴۰ دقیقه‌ای حباب، دلار هرات و آبشده با اعتبارسنجی دقیق پاریتی ثبت و بعداً روی کندل بستهٔ ۵ دقیقه تسویه می‌شود.</p>';
+    html += renderMetricGrid([
+      ["آبشده مرجع", toman(mkt.abshodeh_toman)],
+      ["هرات مرجع", toman(mkt.herat_toman)],
+      ["اونس مرجع", faNumber(mkt.xauusd, 2) + " دلار"],
+      ["حباب مرجع", faSigned(mkt.bubble_bps, 1, "bps")],
+      ["مبنای لایه ۱ (۶۰د / ۲۴۰د)", faSigned(mkt.layer1_abshodeh_delta_60m, 0, "تومان") + " / " + faSigned(mkt.layer1_abshodeh_delta_240m, 0, "تومان")],
+      ["دور بعدی", cycle.due ? "اجرا شد" : (cycle.trigger_reason || MISSING)],
+      ["تسویه‌شده در این دور", faNumber(cycle.settled, 0)],
+      ["آخرین اجرا (UTC)", shadow.last_run_utc || MISSING]
+    ]);
+    html += renderShadowBudgetGauge(payload);
+    html += '<div class="pod-score-grid" style="margin-bottom:12px">';
+    html += renderShadowChallengerCard("claude_haiku", latest.claude_haiku);
+    html += renderShadowChallengerCard("gpt_luna", latest.gpt_luna);
+    html += "</div>";
+    html += renderShadowScorecard(shadow.scorecard || []);
+    html += '<p class="pod-panel-sub" style="margin:0">مبنا: لایه ۱ (سناریوی اصلی) — ستون «بهتر از لایه ۱» سهم تسویه‌هایی است که خطای آبشدهٔ چلنجر کمتر از خطای مبنا بوده است.</p>';
+    html += "</section>";
+    return html;
+  }
+
+  function renderWeeklyPostMortemPanel(pm) {
+    if (!pm || pm.available !== true) { return ""; }
+    var html = '<section class="pod-panel" id="pod-weekly-postmortem-panel" style="margin-top:12px">';
+    html += '<div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;margin-bottom:6px">';
+    html += '<span style="font-weight:700">🧾 پست‌مورتم هفتگی (Gemini 4 Hydrogen)</span>';
+    html += '<span class="pod-panel-sub" style="margin:0">آخرین گزارش: ' + esc(pm.last_run_utc || MISSING) + " · وضعیت: " + esc(pm.status || MISSING) + "</span></div>";
+    html += '<div style="font-weight:600;margin-bottom:4px">' + esc(pm.headline_fa || MISSING) + "</div>";
+    var patterns = pm.top_failure_patterns || [];
+    if (patterns.length) {
+      html += '<div class="pod-theme-strip">';
+      for (var i = 0; i < patterns.length; i += 1) {
+        html += '<div class="pod-theme-chip is-sensitive">' + esc(patterns[i]) + "</div>";
+      }
+      html += "</div>";
+    }
+    if (pm.bubble_herat_challenger_verdict_fa) {
+      html += '<div class="pod-panel-sub" style="margin:6px 0 0">داوری چلنجرهای سایه: ' + esc(pm.bubble_herat_challenger_verdict_fa) + "</div>";
+    }
+    if (pm.xau_strategist_diagnosis_fa) {
+      html += '<div class="pod-panel-sub" style="margin:2px 0 0">تشخیص استراتژیست اونس: ' + esc(pm.xau_strategist_diagnosis_fa) + "</div>";
+    }
+    var actions = pm.calibration_actions || [];
+    if (actions.length) {
+      html += '<div class="pod-panel-sub" style="margin-top:6px">اقدامات کالیبراسیون پیشنهادی:</div><ul style="margin:0;padding-inline-start:18px;font-size:12px">';
+      for (var a = 0; a < actions.length; a += 1) {
+        html += "<li>" + esc(actions[a]) + "</li>";
+      }
+      html += "</ul>";
+    }
+    html += "</section>";
+    return html;
+  }
+
   function renderScorePanels(payload) {
     var html = '<h2 class="pod-section-title">کارنامه و تاریخچه</h2>';
     html += '<section class="pod-score-grid">';
     html += renderReplayPanel(payload.replay || {});
     html += renderLedgerPanel(payload.ledger || {});
     html += "</section>";
+    return html;
+  }
+
+  function shadowDirCell(direction, delta, unit) {
+    var dir = String(direction || "FLAT").toUpperCase();
+    var digits = unit === "bps" ? 1 : 0;
+    return '<span class="' + directionClass(dir) + '">'
+      + esc(directionArrow(dir) + " " + directionLabel(dir)) + "</span>"
+      + '<br><span style="font-size:11px">' + esc(faSigned(delta, digits, unit)) + "</span>";
+  }
+
+  function renderShadowChallengerCard(role, block) {
+    var name = SHADOW_ROLE_LABELS[role] || role;
+    block = block || {};
+    var html = '<div class="pod-metric" style="padding:10px 12px">';
+    html += '<div style="display:flex;justify-content:space-between;gap:6px;font-weight:700;margin-bottom:4px">';
+    html += "<span>" + esc(name) + "</span>";
+    html += '<span class="pod-pill pod-pill-muted">' + esc(block.model_id || role) + "</span></div>";
+    if (!block.pred_id) {
+      html += '<div class="pod-panel-sub" style="margin:0">هنوز پیش‌بینی تأییدشده‌ای ثبت نشده است.</div>';
+      html += "</div>";
+      return html;
+    }
+    html += '<div class="pod-panel-sub" style="margin-bottom:4px">'
+      + "وضعیت: " + esc(block.status || MISSING)
+      + " · رژیم: " + esc(block.market_regime || MISSING)
+      + " · زمان: " + esc(block.ts_utc || MISSING)
+      + " · هزینه: " + esc("$" + faNumber(block.est_cost_usd, 4))
+      + "</div>";
+    html += '<div class="pod-table-wrap"><table class="pod-table"><thead><tr>'
+      + "<th>افق</th><th>حباب (bps)</th><th>دلار هرات (تومان)</th>"
+      + "<th>تغییر آبشده</th><th>اطمینان</th><th>خطای پاریتی</th></tr></thead><tbody>";
+    for (var i = 0; i < SHADOW_HORIZON_LABELS.length; i += 1) {
+      var key = SHADOW_HORIZON_LABELS[i][0];
+      var title = SHADOW_HORIZON_LABELS[i][1];
+      html += "<tr>";
+      html += "<td>" + esc(title) + "</td>";
+      html += "<td>" + shadowDirCell(block["bubble_dir_" + key], block["bubble_delta_bps_" + key], "bps") + "</td>";
+      html += "<td>" + shadowDirCell(block["herat_dir_" + key], block["herat_delta_toman_" + key], "تومان") + "</td>";
+      html += '<td class="is-num">' + esc(faSigned(block["final_abshodeh_delta_toman_" + key], 0, "تومان")) + "</td>";
+      html += '<td class="is-num">' + esc(faPct(block["confidence_" + key], 0)) + "</td>";
+      html += '<td class="is-num">' + esc(faNumber(block["parity_mismatch_bps_" + key], 2)) + "</td>";
+      html += "</tr>";
+    }
+    html += "</tbody></table></div>";
+    if (block.key_drivers_fa) {
+      html += '<div class="pod-panel-sub" style="margin:4px 0 0">محرک‌ها: ' + esc(block.key_drivers_fa) + "</div>";
+    }
+    if (block.invalidation_fa) {
+      html += '<div class="pod-panel-sub" style="margin:2px 0 0">ابطال: ' + esc(block.invalidation_fa) + "</div>";
+    }
+    if (block.analysis_fa) {
+      html += '<div style="font-size:12px;margin-top:4px">' + esc(block.analysis_fa) + "</div>";
+    }
+    html += "</div>";
     return html;
   }
 
@@ -1448,7 +1647,9 @@ POD_SCENARIOS_JS = r"""
       renderPods(payload, horizon) +
       renderScenarioSection(payload, horizons, horizon) +
       renderScorePanels(payload) +
-      renderNewsIntelPanel(payload.news_intel || {});
+      renderNewsIntelPanel(payload.news_intel || {}) +
+      renderShadowBubblePanel(payload) +
+      renderWeeklyPostMortemPanel(payload.weekly_post_mortem || {});
   }
 
   function setRefreshState(busy) {
@@ -1584,6 +1785,10 @@ def render_pod_scenarios_page(
         '    <div class="pod-header-meta">\n'
         '      <span class="pod-pill pod-pill-cpu" id="pod-ai-badge">'
         "حالت پایدار CPU ۲۴/۷</span>\n"
+        '      <span class="pod-pill pod-pill-gpu" id="pod-gpt-luna-pill" hidden>'
+        "GPT-6 Luna ۲۴/۷</span>\n"
+        '      <span class="pod-pill pod-pill-gpu" id="pod-claude-haiku-pill" hidden>'
+        "Claude Haiku 5.5 ۲۴/۷</span>\n"
         '      <span class="pod-pill pod-pill-regime" id="pod-regime-pill" hidden></span>\n'
         '      <span class="pod-pill pod-pill-muted" id="pod-meta-pill" hidden></span>\n'
         '      <span class="pod-pill pod-pill-muted" id="pod-generated-pill">'

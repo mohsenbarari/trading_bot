@@ -80,6 +80,11 @@ from core.market_intelligence.pod_orchestrator.replay_10d import (  # noqa: E402
 from core.market_intelligence.pod_orchestrator.replay_multifold import (  # noqa: E402
     run_pod_replay_multifold,
 )
+from core.market_intelligence.shadow_bubble_herat_predictor import (  # noqa: E402
+    DEFAULT_SHADOW_BUBBLE_DB,
+    DEFAULT_SHADOW_BUBBLE_LATEST_JSON,
+    run_shadow_bubble_herat_cycle,
+)
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -131,6 +136,16 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--cutoff-epoch", type=int, default=None, help="override the replay cutoff")
     parser.add_argument("--enable-meta-v2", action="store_true", help="apply the learned central_meta_v2 router")
     parser.add_argument("--skip-herat-bundle", action="store_true", help="skip the Herat V2 bundle")
+    parser.add_argument(
+        "--force-shadow-bubble",
+        action="store_true",
+        help="force the non-binding Shadow Bubble & Herat challenger round now",
+    )
+    parser.add_argument(
+        "--skip-shadow-bubble",
+        action="store_true",
+        help="skip the non-binding Shadow Bubble & Herat challenger round",
+    )
     return parser.parse_args(argv)
 
 
@@ -169,6 +184,7 @@ def _try_layer2(
                 "model_id": model_id,
                 "timeout_sec": timeout_sec,
             },
+            news_db_path=news_db_path,
         )
         record_layer2_cloud_usage(
             news_db_path, layer2, now_epoch=int(time.time())
@@ -357,6 +373,39 @@ def _run_tick(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001 - Phase 2 must never break Phase 1
         layer2_error = f"{type(exc).__name__}: {exc}"
 
+    # ---- Phase 3B: non-binding Shadow Bubble & Herat challengers -----------
+    # Strictly after the Layer-1 publish and the Layer-2 narrative update, and
+    # strictly read-only for every Layer-1 number: the challengers only append
+    # their own ledger rows + dashboard JSON, and always fail open.
+    shadow_status: dict[str, Any] = {"status": "SKIPPED"}
+    shadow_error = ""
+    if not bool(getattr(args, "skip_shadow_bubble", False)):
+        research_tick = getattr(args, "tick_epoch", None) is not None
+        if research_tick and not bool(getattr(args, "force_shadow_bubble", False)):
+            # A replay/research tick must never spend a real challenger call.
+            shadow_status = {
+                "status": "SKIPPED_RESEARCH_TICK",
+                "due": False,
+                "trigger_reason": "RESEARCH_TICK",
+            }
+        else:
+            try:
+                shadow_dash = run_shadow_bubble_herat_cycle(
+                    payload,
+                    db_path=output_dir / DEFAULT_SHADOW_BUBBLE_DB.name,
+                    latest_json_path=output_dir
+                    / DEFAULT_SHADOW_BUBBLE_LATEST_JSON.name,
+                    news_db_path=args.news_db,
+                    ohlcv_db_path=args.ohlcv_db,
+                    env_path=str(getattr(args, "env_path", DEFAULT_NEWS_ENV_PATH)),
+                    now_epoch=tick,
+                    force=bool(getattr(args, "force_shadow_bubble", False)),
+                )
+                shadow_status = dict(shadow_dash.get("last_cycle") or {})
+            except Exception as exc:  # noqa: BLE001 - challengers never break a tick
+                shadow_error = f"{type(exc).__name__}: {exc}"
+                shadow_status = {"status": "ERROR", "due": False}
+
     with ScenarioLedgerStore(output_dir / "scenario_ledger.sqlite3") as ledger:
         ledger.record_run(
             tick_epoch=tick,
@@ -388,6 +437,14 @@ def _run_tick(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
         "layer2": ai_mode,
         "narrative_updated_rows": narrative_updated,
         "layer2_error": layer2_error,
+        "shadow_bubble": {
+            "status": shadow_status.get("status"),
+            "due": shadow_status.get("due"),
+            "trigger_reason": shadow_status.get("trigger_reason"),
+            "settled": shadow_status.get("settled"),
+            "challengers": shadow_status.get("challengers"),
+            "error": shadow_error,
+        },
         "outputs": [
             str(output_dir / "pod_bus_latest.json"),
             str(output_dir / "scenarios_latest.json"),

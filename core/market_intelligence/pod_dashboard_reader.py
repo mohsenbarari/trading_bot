@@ -1690,6 +1690,8 @@ def _base_payload(pod_dir: Path, lookback_hours: int) -> dict[str, Any]:
         ),
         "scoreboard": _empty_scoreboard(),
         "news_intel": {"available": False},
+        "shadow_bubble_herat": {"available": False},
+        "weekly_post_mortem": {"available": False},
     }
 
 
@@ -1701,6 +1703,10 @@ def load_pod_scenarios_payload(
     resolved = _resolve_pod_dir(pod_dir)
     lookback = max(int(lookback_hours), 1)
     payload = _base_payload(resolved, lookback)
+    # The non-binding challenger + weekly post-mortem blocks are independent of
+    # the Layer-1 scenario payload, so they load even when it is missing.
+    payload["shadow_bubble_herat"] = _load_shadow_bubble_block(resolved)
+    payload["weekly_post_mortem"] = _load_weekly_post_mortem_block(resolved)
 
     scenarios = _load_json(resolved / "scenarios_latest.json")
     if not isinstance(scenarios, Mapping):
@@ -1735,6 +1741,10 @@ def load_pod_scenarios_payload(
     if cloud_verified:
         if "DEEPSEEK" in ai_mode_upper:
             ai_backend = "cloud_deepseek"
+        elif "GPT_LUNA" in ai_mode_upper:
+            ai_backend = "cloud_gpt_luna"
+        elif "CLAUDE_HAIKU" in ai_mode_upper:
+            ai_backend = "cloud_claude_haiku"
         elif "GEMINI" in ai_mode_upper:
             ai_backend = "cloud_gemini"
         else:
@@ -1876,6 +1886,33 @@ def load_pod_scenarios_payload(
     else:
         payload["news_intel"] = {"available": False}
     return payload
+
+
+def _load_shadow_bubble_block(pod_dir: Path) -> dict[str, Any]:
+    """Non-binding challenger block: latest JSON first, DB summary as fallback."""
+
+    raw = _load_json(pod_dir / "shadow_bubble_herat_latest.json")
+    if isinstance(raw, Mapping) and raw.get("available") is not None:
+        return dict(raw)
+    try:
+        from core.market_intelligence.shadow_bubble_herat_predictor import (
+            build_shadow_bubble_dashboard_summary,
+        )
+
+        return build_shadow_bubble_dashboard_summary(
+            pod_dir / "shadow_bubble_herat.sqlite3"
+        )
+    except Exception:  # noqa: BLE001 - the dashboard must never break on challengers
+        return {"available": False}
+
+
+def _load_weekly_post_mortem_block(pod_dir: Path) -> dict[str, Any]:
+    """Weekly post-mortem block (`weekly_post_mortem_latest.json`), fail-open."""
+
+    raw = _load_json(pod_dir / "weekly_post_mortem_latest.json")
+    if isinstance(raw, Mapping):
+        return dict(raw)
+    return {"available": False}
 
 
 

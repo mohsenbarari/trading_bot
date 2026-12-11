@@ -2108,7 +2108,7 @@ class NewsIntelPhase4FHardeningTests(unittest.TestCase):
             env_file = tmp_dir / "env"
             env_file.write_text("GEMINI_API_KEY=dummy\n", encoding="utf-8")
             store = NewsIntelStore(news_db)
-            first_ts = wed_noon - 3700
+            first_ts = wed_noon - 5500
 
             seen: list[str] = []
 
@@ -2180,7 +2180,7 @@ class NewsIntelPhase4FHardeningTests(unittest.TestCase):
 
             # Cycle 3: spot moved >= 35 bps vs the previous stored verdict -> "medium".
             moved_spot = 3_780.0 * (1.0 + 40.0 / 10_000.0)
-            run_cycle(wed_noon + 3700, moved_spot, 5.0)
+            run_cycle(wed_noon + 5500, moved_spot, 5.0)
             self.assertEqual(seen[-1], "medium")
 
             # Weekend scheduled runs also start at "low".
@@ -2194,7 +2194,7 @@ class NewsIntelPhase4FHardeningTests(unittest.TestCase):
             self.assertEqual(store.get_budget_status(now_epoch=wed_noon)["calls_today"], 0)
 
             # A fresh Tier-1 HIGH global shock must escalate to "high".
-            ing_ts = wed_noon + 3700
+            ing_ts = wed_noon + 5500
             store.ingest_candidates(
                 [
                     RawNewsCandidate(
@@ -2245,6 +2245,253 @@ class NewsIntelPhase4FHardeningTests(unittest.TestCase):
             self.assertTrue(due_ev)
             self.assertEqual(reason_ev, "EVENT_DRIVEN_HIGH_NEWS")
             self.assertEqual(thinking_ev, "high")
+
+    def test_xau_second_opinion_conflict_dampening_and_settlement(self) -> None:
+        from datetime import datetime, timezone
+
+        from core.market_intelligence.xau_cloud_strategist import (
+            XAU_NEON_MODEL_ID,
+            build_xau_cloud_pod_snapshot,
+            build_xau_strategist_dashboard_summary,
+            run_xau_strategist_cycle,
+            settle_xau_strategist_outcomes,
+        )
+
+        t0 = int(datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc).timestamp())
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            news_db = tmp_dir / "news_intel.sqlite3"
+            ohlcv_db = tmp_dir / "ohlcv.sqlite3"
+            env_file = tmp_dir / "env"
+            env_file.write_text("GEMINI_API_KEY=dummy\n", encoding="utf-8")
+            _create_mock_ohlcv_db(
+                ohlcv_db,
+                [
+                    ("XAUUSD", t0 - 300, 3_780.0),
+                    ("XAUUSD", t0 + 3300, 3_750.0),  # -79 bps -> DECREASE
+                ],
+            )
+
+            def fake_neon(ctx, *, api_key, thinking_level="medium", timeout_sec=75):
+                return (
+                    {
+                        "bias_60m": "BULLISH",
+                        "bias_240m": "BULLISH",
+                        "bias_24h": "BULLISH",
+                        "expected_move_bps_60m": 18.0,
+                        "expected_move_bps_240m": 28.0,
+                        "expected_move_bps_24h": 45.0,
+                        "prob_up": 0.70,
+                        "prob_down": 0.10,
+                        "prob_range": 0.20,
+                        "confidence": 0.82,
+                        "volatility_risk": 0.72,
+                        "shock_band_multiplier": 1.15,
+                        "priced_in_verdict": "FRESH_CATALYST",
+                        "key_support_usd": 3_760.0,
+                        "key_resistance_usd": 3_825.0,
+                        "invalidation_usd": 3_745.0,
+                        "headline_fa": "کاهش نرخ بهره و گپ مثبت توکن‌های طلا",
+                        "reasoning_fa": "توکن‌های طلا بالاتر از اسپات و جریان کلان صعودی است.",
+                    },
+                    {
+                        "prompt_tokens": 900,
+                        "candidates_tokens": 200,
+                        "thoughts_tokens": 300,
+                    },
+                    None,
+                )
+
+            seen_keys: list[str] = []
+
+            def fake_second_opinion(context, verdict, *, api_key):
+                seen_keys.append(api_key)
+                self.assertEqual(verdict["bias_240m"], "BULLISH")
+                return (
+                    {
+                        "model_id": "anthropic/claude-haiku-5.5",
+                        "second_bias_60m": "BEARISH",
+                        "second_bias_240m": "BEARISH",
+                        "second_expected_move_bps_60m": -12.0,
+                        "second_expected_move_bps_240m": -22.0,
+                        "agreement_state": "CONFLICT",
+                        "second_confidence": 0.71,
+                        "conflict_note_fa": "تعارض روایت خبری با ساختار فنی",
+                        "key_risk_fa": "ریسک بازگشت سریع اونس",
+                    },
+                    {
+                        "prompt_tokens": 700,
+                        "candidates_tokens": 90,
+                        "thoughts_tokens": 40,
+                    },
+                    None,
+                )
+
+            dash = run_xau_strategist_cycle(
+                db_path=news_db,
+                latest_json_path=tmp_dir / "xau.json",
+                env_path=env_file,
+                ohlcv_db_path=tmp_dir / "missing_ohlcv.sqlite3",
+                ta_snapshot_path=tmp_dir / "missing_ta.json",
+                sidecar_path=tmp_dir / "missing_cal.json",
+                now_epoch=t0,
+                force=True,
+                openrouter_api_key="test-openrouter-key",
+                tv_fn=lambda: {
+                    "status": "OK",
+                    "tickers": {"OANDA:XAUUSD": {"close": 3_780.0}},
+                    "derived": {"tokenized_vs_spot_gap_bps": 12.0},
+                },
+                paxg_fn=lambda: {"status": "OK", "mark_price": 3_781.0},
+                okx_fn=lambda: {"status": "OK", "last": 3_782.0},
+                cot_fn=lambda db, now_epoch: {"status": "FRESH", "mm_net_pct_oi": 24.0},
+                call_fn=fake_neon,
+                second_opinion_fn=fake_second_opinion,
+            )
+            self.assertEqual(dash["last_cycle"]["second_opinion"], "OK:CONFLICT")
+            self.assertEqual(seen_keys, ["test-openrouter-key"])
+
+            conn = sqlite3.connect(str(news_db))
+            conn.row_factory = sqlite3.Row
+            try:
+                opinions = conn.execute("SELECT * FROM xau_second_opinions").fetchall()
+                outcomes = conn.execute(
+                    "SELECT horizon_label, predicted_bias, actual_outcome "
+                    "FROM xau_second_opinion_outcomes ORDER BY horizon_sec"
+                ).fetchall()
+            finally:
+                conn.close()
+            self.assertEqual(len(opinions), 1)
+            self.assertEqual(str(opinions[0]["model_id"]), "anthropic/claude-haiku-5.5")
+            self.assertEqual(int(opinions[0]["analysis_id"]), 1)
+            self.assertEqual(str(opinions[0]["agreement_state"]), "CONFLICT")
+            self.assertAlmostEqual(float(opinions[0]["second_confidence"]), 0.71)
+            self.assertEqual(
+                [(str(r["horizon_label"]), str(r["predicted_bias"])) for r in outcomes],
+                [("60m", "BEARISH"), ("4h", "BEARISH")],
+            )
+            self.assertTrue(all(str(r["actual_outcome"]) == "PENDING" for r in outcomes))
+
+            store = NewsIntelStore(news_db)
+            self.assertEqual(
+                store.get_budget_status(
+                    now_epoch=t0, model_id="anthropic/claude-haiku-5.5"
+                )["calls_today"],
+                1,
+            )
+            self.assertEqual(
+                store.get_budget_status(now_epoch=t0, model_id=XAU_NEON_MODEL_ID)[
+                    "calls_today"
+                ],
+                1,
+            )
+
+            # CONFLICT damps confidence (x0.80) and horizon bps (x0.75) deterministically.
+            snap = build_xau_cloud_pod_snapshot(news_db, as_of_epoch=t0 + 60)
+            self.assertEqual(snap["second_opinion"]["agreement_state"], "CONFLICT")
+            self.assertAlmostEqual(snap["confidence"], 0.655, places=3)
+            self.assertAlmostEqual(snap["horizon_bps"]["240m"], 15.08, places=2)
+
+            settled = settle_xau_strategist_outcomes(
+                news_db, ohlcv_db_path=ohlcv_db, now_epoch=t0 + 3900
+            )
+            self.assertGreaterEqual(settled, 1)
+            conn = sqlite3.connect(str(news_db))
+            conn.row_factory = sqlite3.Row
+            try:
+                settled_row = conn.execute(
+                    "SELECT actual_outcome, ai_hit, return_bps "
+                    "FROM xau_second_opinion_outcomes WHERE horizon_label = '60m'"
+                ).fetchone()
+            finally:
+                conn.close()
+            self.assertEqual(str(settled_row["actual_outcome"]), "DECREASE")
+            self.assertEqual(int(settled_row["ai_hit"]), 1)
+            self.assertLess(float(settled_row["return_bps"]), 0.0)
+
+            dash_after = build_xau_strategist_dashboard_summary(
+                news_db, as_of_epoch=t0 + 3900
+            )
+            self.assertEqual(dash_after["second_opinion"]["agreement_state"], "CONFLICT")
+            score_60m = next(
+                r
+                for r in dash_after["second_opinion_scorecard"]
+                if r["horizon_label"] == "60m"
+            )
+            self.assertEqual(score_60m["agreement_state"], "CONFLICT")
+            self.assertEqual(score_60m["total"], 1)
+            self.assertEqual(score_60m["settled"], 1)
+            self.assertEqual(score_60m["hits"], 1)
+            self.assertEqual(score_60m["hit_pct"], 100.0)
+
+    def test_xau_routine_run_deferred_when_gemini_daily_budget_spent(self) -> None:
+        from core.market_intelligence.xau_cloud_strategist import (
+            XAU_NEON_MODEL_ID,
+            init_xau_strategist_schema,
+            should_run_xau_strategist,
+        )
+
+        now_ts = int(llm_router.datetime.now(tz=llm_router.timezone.utc).timestamp())
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            news_db = tmp_dir / "news_intel.sqlite3"
+            sidecar = tmp_dir / "missing_cal.json"
+            store = NewsIntelStore(news_db)
+            init_xau_strategist_schema(news_db)
+            conn = sqlite3.connect(str(news_db))
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO xau_strategist_analyses (
+                        ts_epoch, trigger_reason, model_id, thinking_level, anchor_mode,
+                        bias_60m, bias_240m, bias_24h, expected_move_bps_60m,
+                        expected_move_bps_240m, expected_move_bps_24h, prob_up, prob_down,
+                        prob_range, confidence, volatility_risk, shock_band_multiplier,
+                        priced_in_verdict, headline_fa, reasoning_fa, context_json,
+                        raw_response_json
+                    ) VALUES (?, 'SCHEDULED_1H', 'm', 'low', 'SPOT_AND_MACRO', 'NEUTRAL',
+                              'NEUTRAL', 'NEUTRAL', 5.0, 7.0, 9.0, 0.3, 0.3, 0.4, 0.55,
+                              0.35, 1.0, 'RANGE_WAIT', 'تیتر', 'دلیل', '{}', '{}')
+                    """,
+                    (now_ts - 20_000,),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+            # Today's Neon spend already exceeds the free-credit daily budget.
+            store.record_api_usage(
+                now_epoch=now_ts,
+                cluster_count=1,
+                prompt_tokens=400_000,
+                candidates_tokens=400_000,
+                status="OK",
+                model_id=XAU_NEON_MODEL_ID,
+            )
+
+            due, reason, thinking = should_run_xau_strategist(
+                news_db, now_epoch=now_ts, sidecar_path=sidecar
+            )
+            self.assertFalse(due)
+            self.assertEqual(reason, "GEMINI_DAILY_BUDGET_REACHED")
+            self.assertEqual(thinking, "low")
+
+            # A forced run always bypasses the soft budget.
+            due_forced, reason_forced, _ = should_run_xau_strategist(
+                news_db, now_epoch=now_ts, sidecar_path=sidecar, force=True
+            )
+            self.assertTrue(due_forced)
+            self.assertEqual(reason_forced, "FORCED")
+
+            # A wider explicit budget lets the routine run through again.
+            due_wide, reason_wide, thinking_wide = should_run_xau_strategist(
+                news_db,
+                now_epoch=now_ts,
+                sidecar_path=sidecar,
+                daily_budget_usd=10.0,
+            )
+            self.assertTrue(due_wide)
+            self.assertTrue(str(reason_wide).startswith("SCHEDULED_"))
+            self.assertEqual(thinking_wide, "low")
 
     def test_calibrated_shock_multiplier_and_verdict_shrinkage(self) -> None:
         from core.market_intelligence.xau_cloud_strategist import (
@@ -2421,6 +2668,8 @@ class NewsIntelPhase4FHardeningTests(unittest.TestCase):
             self.assertEqual(range_snap["shock_band_multiplier"], 1.0)
 HYBRID_NOW = 1_796_000_100
 DEEPSEEK_MODEL_ID = "deepseek/deepseek-v4.1-flash-1017"
+GPT_LUNA_MODEL_ID = "openai/gpt-6-luna"
+CLAUDE_HAIKU_MODEL_ID = "anthropic/claude-haiku-5.5"
 GEMINI_HYDROGEN_MODEL = "models/gemini-4-hydrogen"
 
 
@@ -2525,8 +2774,9 @@ class LlmRouterHelperTests(unittest.TestCase):
                 prompt_tokens=1_000_000,
                 candidates_tokens=1_000_000,
             ),
-            0.55,
+            0.295,
         )
+        # DeepSeek completion_tokens already include reasoning: no double count.
         self.assertAlmostEqual(
             llm_router.estimate_call_cost_usd(
                 DEEPSEEK_MODEL_ID,
@@ -2534,7 +2784,7 @@ class LlmRouterHelperTests(unittest.TestCase):
                 candidates_tokens=0,
                 thoughts_tokens=1_000_000,
             ),
-            0.4,
+            0.0,
         )
         self.assertAlmostEqual(
             llm_router.estimate_call_cost_usd(
@@ -2542,7 +2792,17 @@ class LlmRouterHelperTests(unittest.TestCase):
                 prompt_tokens=1_000_000,
                 candidates_tokens=1_000_000,
             ),
-            3.5,
+            9.0,
+        )
+        # Gemini reports thoughts separately, so they are billed on top.
+        self.assertAlmostEqual(
+            llm_router.estimate_call_cost_usd(
+                GEMINI_HYDROGEN_MODEL,
+                prompt_tokens=0,
+                candidates_tokens=0,
+                thoughts_tokens=1_000_000,
+            ),
+            7.5,
         )
         self.assertEqual(
             llm_router.estimate_call_cost_usd(
@@ -2550,6 +2810,154 @@ class LlmRouterHelperTests(unittest.TestCase):
             ),
             0.0,
         )
+        self.assertEqual(llm_router.DEFAULT_OPENROUTER_MODEL_ID, GPT_LUNA_MODEL_ID)
+        self.assertEqual(
+            llm_router.DEFAULT_OPENROUTER_MODEL_ID,
+            llm_router.OPENROUTER_GPT_LUNA_MODEL_ID,
+        )
+        self.assertAlmostEqual(llm_router.DEFAULT_GEMINI_DAILY_BUDGET_USD, 1.15)
+
+    def test_openrouter_reasoning_tokens_are_not_double_counted(self) -> None:
+        # OpenRouter `completion_tokens` already include `reasoning_tokens`.
+        self.assertAlmostEqual(
+            llm_router.estimate_call_cost_usd(
+                GPT_LUNA_MODEL_ID,
+                prompt_tokens=1_000_000,
+                candidates_tokens=1_000_000,
+                thoughts_tokens=1_000_000,
+            ),
+            0.6,
+        )
+        self.assertAlmostEqual(
+            llm_router.estimate_call_cost_usd(
+                CLAUDE_HAIKU_MODEL_ID,
+                prompt_tokens=1_000_000,
+                candidates_tokens=1_000_000,
+                thoughts_tokens=1_000_000,
+            ),
+            0.6,
+        )
+        # Without billed reasoning inclusion the extra thoughts are billed.
+        self.assertAlmostEqual(
+            llm_router.estimate_call_cost_usd(
+                "models/gemini-4-neon",
+                prompt_tokens=1_000_000,
+                candidates_tokens=1_000_000,
+                thoughts_tokens=1_000_000,
+            ),
+            33.0,
+        )
+
+    def test_openrouter_omits_temperature_for_reasoning_models(self) -> None:
+        captured: list[dict] = []
+
+        class _FakeResponse:
+            def __init__(self, payload: dict) -> None:
+                self._payload = payload
+
+            def read(self, _size: int = 0) -> bytes:
+                return json.dumps(self._payload).encode("utf-8")
+
+            def __enter__(self) -> "_FakeResponse":
+                return self
+
+            def __exit__(self, *_exc: object) -> bool:
+                return False
+
+        def fake_urlopen(request, timeout=0):
+            captured.append(json.loads(request.data.decode("utf-8")))
+            return _FakeResponse(
+                {
+                    "choices": [{"message": {"content": '{"ok": true}'}}],
+                    "usage": {
+                        "prompt_tokens": 100,
+                        "completion_tokens": 40,
+                        "completion_tokens_details": {"reasoning_tokens": 25},
+                        "cost": 0.0042,
+                    },
+                }
+            )
+
+        with mock.patch.object(llm_router.urllib.request, "urlopen", fake_urlopen):
+            for model_id in (GPT_LUNA_MODEL_ID, CLAUDE_HAIKU_MODEL_ID):
+                decoded, tokens, err = llm_router.call_openrouter_json(
+                    system_prompt="s",
+                    user_content="u",
+                    api_key="test-openrouter-key",
+                    model_id=model_id,
+                    reasoning_effort="low",
+                )
+                self.assertIsNone(err)
+                self.assertEqual(decoded, {"ok": True})
+                self.assertNotIn("temperature", captured[-1])
+                self.assertEqual(
+                    captured[-1]["reasoning"],
+                    {"effort": "low"},
+                )
+                self.assertEqual(tokens["prompt_tokens"], 100)
+                self.assertEqual(tokens["candidates_tokens"], 40)
+                self.assertEqual(tokens["thoughts_tokens"], 25)
+                self.assertAlmostEqual(tokens["billed_cost_usd"], 0.0042)
+
+            # A non-reasoning model keeps temperature in the payload.
+            _decoded, _tokens, err = llm_router.call_openrouter_json(
+                system_prompt="s",
+                user_content="u",
+                api_key="test-openrouter-key",
+                model_id=DEEPSEEK_MODEL_ID,
+            )
+            self.assertIsNone(err)
+            self.assertIn("temperature", captured[-1])
+
+    def test_gemini_daily_spend_usd_reads_usage_and_fails_open(self) -> None:
+        self.assertTrue(llm_router.get_gemini_daily_spend_usd(None)["budget_available"])
+        self.assertEqual(
+            llm_router.get_gemini_daily_spend_usd(Path("/nonexistent/x.sqlite3"))[
+                "spend_usd"
+            ],
+            0.0,
+        )
+        day = llm_router.datetime.fromtimestamp(
+            HYBRID_NOW, tz=llm_router.timezone.utc
+        ).strftime("%Y-%m-%d")
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "news_intel.sqlite3"
+            store = NewsIntelStore(db_path)
+            store.record_api_usage(
+                now_epoch=HYBRID_NOW,
+                cluster_count=1,
+                prompt_tokens=1_000_000,
+                candidates_tokens=1_000_000,
+                status="OK",
+                model_id=GEMINI_HYDROGEN_MODEL,
+            )
+            store.record_api_usage(
+                now_epoch=HYBRID_NOW,
+                cluster_count=1,
+                status="OK",
+                model_id=GPT_LUNA_MODEL_ID,
+            )
+            spend = llm_router.get_gemini_daily_spend_usd(db_path, utc_date=day)
+            self.assertEqual(spend["utc_date"], day)
+            self.assertAlmostEqual(spend["spend_usd"], 9.0)
+            self.assertEqual(spend["calls_today"], 1)
+            self.assertFalse(spend["budget_available"])
+            self.assertEqual(spend["remaining_usd"], 0.0)
+            self.assertAlmostEqual(spend["daily_budget_usd"], 1.15)
+            self.assertIn(GEMINI_HYDROGEN_MODEL, spend["by_model"])
+            self.assertNotIn(GPT_LUNA_MODEL_ID, spend["by_model"])
+            self.assertTrue(
+                llm_router.get_gemini_daily_spend_usd(
+                    db_path, utc_date=day, daily_budget_usd=20.0
+                )["budget_available"]
+            )
+            # Corrupt database fails open with zero spend and a full budget.
+            junk = Path(tmp) / "junk.sqlite3"
+            junk.write_bytes(b"not a sqlite database at all")
+            self.assertEqual(
+                llm_router.get_gemini_daily_spend_usd(junk, utc_date=day)["spend_usd"],
+                0.0,
+            )
 
     def test_load_env_secret_prefers_env_then_parses_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2700,10 +3108,10 @@ class HybridNewsEscalationTests(unittest.TestCase):
             self.assertEqual(gemini_seen, [])
             self.assertEqual(
                 _saved_analysis_models(news_db),
-                {routine: ni.OPENROUTER_DEEPSEEK_MODEL_ID},
+                {routine: ni.OPENROUTER_TIER1_MODEL_ID},
             )
             budget = store.get_budget_status(
-                now_epoch=HYBRID_NOW, model_id=ni.OPENROUTER_DEEPSEEK_MODEL_ID
+                now_epoch=HYBRID_NOW, model_id=ni.OPENROUTER_TIER1_MODEL_ID
             )
             self.assertEqual(budget["calls_today"], 1)
             self.assertEqual(budget["prompt_tokens_today"], 100)
@@ -2791,7 +3199,7 @@ class HybridNewsEscalationTests(unittest.TestCase):
             self.assertEqual(gemini_seen, [[high_id]])
             self.assertEqual(
                 _saved_analysis_models(news_db),
-                {high_id: ni.GEMINI_MODEL_ID, low_id: ni.OPENROUTER_DEEPSEEK_MODEL_ID},
+                {high_id: ni.GEMINI_MODEL_ID, low_id: ni.OPENROUTER_TIER1_MODEL_ID},
             )
 
     def test_hybrid_deepseek_error_falls_back_to_gemini(self) -> None:
@@ -2844,7 +3252,7 @@ class HybridNewsEscalationTests(unittest.TestCase):
             self.assertEqual(gemini_seen, [[cid]])
             self.assertEqual(_saved_analysis_models(news_db), {cid: ni.GEMINI_MODEL_ID})
             deepseek_budget = store.get_budget_status(
-                now_epoch=HYBRID_NOW, model_id=ni.OPENROUTER_DEEPSEEK_MODEL_ID
+                now_epoch=HYBRID_NOW, model_id=ni.OPENROUTER_TIER1_MODEL_ID
             )
             self.assertEqual(deepseek_budget["calls_today"], 1)
             gemini_budget = store.get_budget_status(
@@ -2908,7 +3316,76 @@ class HybridNewsEscalationTests(unittest.TestCase):
             self.assertEqual(gemini_seen, [])
             self.assertEqual(
                 _saved_analysis_models(news_db),
-                {cid: ni.OPENROUTER_DEEPSEEK_MODEL_ID},
+                {cid: ni.OPENROUTER_TIER1_MODEL_ID},
+            )
+
+    def test_hybrid_gemini_daily_budget_keeps_tier1_analyses(self) -> None:
+        import core.market_intelligence.news_intel as ni
+
+        with tempfile.TemporaryDirectory() as tmp:
+            news_db = Path(tmp) / "news_intel.sqlite3"
+            store = NewsIntelStore(news_db)
+            cid = _insert_hybrid_cluster(
+                news_db,
+                title="Tehran gold bazaar halts trading",
+                published_epoch=HYBRID_NOW - 90,
+                max_relevance=0.95,
+            )
+            # One premium Hydrogen call already exhausts today's free credit.
+            today_epoch = int(
+                llm_router.datetime.now(tz=llm_router.timezone.utc).timestamp()
+            )
+            store.record_api_usage(
+                now_epoch=today_epoch,
+                cluster_count=1,
+                prompt_tokens=800_000,
+                candidates_tokens=800_000,
+                status="OK",
+                model_id=ni.GEMINI_MODEL_ID,
+            )
+            gemini_seen: list[list[int]] = []
+
+            def fake_tier1(
+                clusters, *, api_key, recent_stories=None, regime_memory=None, timeout_sec=45
+            ):
+                return (
+                    [
+                        _tier1_item(int(cl["cluster_id"]), relevance="HIGH")
+                        for cl in clusters
+                    ],
+                    {"prompt_tokens": 120, "candidates_tokens": 60, "thoughts_tokens": 20},
+                    None,
+                )
+
+            def fake_gemini(
+                clusters, *, api_key, recent_stories=None, regime_memory=None, timeout_sec=40
+            ):
+                gemini_seen.append([int(cl["cluster_id"]) for cl in clusters])
+                return (
+                    [_tier1_item(int(cl["cluster_id"])) for cl in clusters],
+                    {},
+                    None,
+                )
+
+            result = analyze_pending_clusters_hybrid(
+                store,
+                now_epoch=HYBRID_NOW,
+                openrouter_api_key="test-openrouter-key",
+                gemini_api_key="test-gemini-key",
+                coalesce=False,
+                deepseek_call_fn=fake_tier1,
+                gemini_call_fn=fake_gemini,
+            )
+            self.assertFalse(result["gemini_budget"]["budget_available"])
+            self.assertGreater(result["gemini_budget"]["spend_today_usd"], 1.15)
+            self.assertEqual(gemini_seen, [])
+            self.assertEqual(result["gemini_calls"], 0)
+            self.assertEqual(result["escalated"], 0)
+            self.assertEqual(result["analyzed"], 1)
+            self.assertEqual(result["status"], "TIER1_ONLY_GEMINI_BUDGET_REACHED")
+            self.assertEqual(
+                _saved_analysis_models(news_db),
+                {cid: ni.OPENROUTER_TIER1_MODEL_ID},
             )
 
     def test_hybrid_without_openrouter_key_uses_legacy_gemini_path(self) -> None:
@@ -2987,9 +3464,9 @@ class HybridNewsEscalationTests(unittest.TestCase):
         self.assertEqual(tokens["prompt_tokens"], 10)
         self.assertEqual([item["cluster_id"] for item in items], [5, 6])
         self.assertTrue(
-            all(item["_model_id"] == ni.OPENROUTER_DEEPSEEK_MODEL_ID for item in items)
+            all(item["_model_id"] == ni.OPENROUTER_TIER1_MODEL_ID for item in items)
         )
-        self.assertEqual(captured["model_id"], ni.OPENROUTER_DEEPSEEK_MODEL_ID)
+        self.assertEqual(captured["model_id"], ni.OPENROUTER_TIER1_MODEL_ID)
         self.assertEqual(captured["reasoning_effort"], "low")
         self.assertIn("cluster_id", captured["system_prompt"])
         self.assertIn("market_surprise_score", captured["system_prompt"])
@@ -3078,6 +3555,35 @@ class HybridNewsEscalationTests(unittest.TestCase):
             # The legacy Gemini-only budget block must stay intact.
             self.assertEqual(summary["budget"]["calls_today"], 1)
             self.assertEqual(summary["budget"]["prompt_tokens"], 2000)
+            # Phase 3B: tiered totals + Gemini free-credit budget block.
+            self.assertIn("gpt_luna", hybrid["roles"])
+            self.assertIn("claude_haiku", hybrid["roles"])
+            self.assertEqual(hybrid["gpt_luna"]["calls"], 0)
+            self.assertEqual(hybrid["claude_haiku"]["calls"], 0)
+            gemini_est = llm_router.estimate_call_cost_usd(
+                ni.GEMINI_MODEL_ID,
+                prompt_tokens=2000,
+                candidates_tokens=600,
+                thoughts_tokens=300,
+            )
+            self.assertAlmostEqual(
+                hybrid["gemini_total_est_cost_usd"], round(gemini_est, 6), places=6
+            )
+            self.assertAlmostEqual(
+                hybrid["openrouter_total_est_cost_usd"],
+                round(expected_total - gemini_est, 6),
+                places=6,
+            )
+            budget_block = hybrid["gemini_budget"]
+            self.assertAlmostEqual(budget_block["spend_today_usd"], gemini_est, places=6)
+            self.assertAlmostEqual(budget_block["daily_budget_usd"], 1.15, places=6)
+            self.assertGreater(budget_block["remaining_usd"], 1.0)
+            self.assertTrue(budget_block["budget_available"])
+            self.assertAlmostEqual(
+                budget_block["monthly_est_usd"],
+                round(gemini_est * 30.0, 2),
+                places=2,
+            )
 
 
 if __name__ == "__main__":

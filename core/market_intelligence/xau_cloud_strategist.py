@@ -13,9 +13,12 @@ powering the Phase-4B `xau_cloud_news_pod`:
 2. Weekend-aware 24/7 tracking via gold-pegged tokens (`PAXG` + `XAUT`) and
    tokenized-vs-close weekend gap computation.
 3. Event-driven + scheduled `models/gemini-4-neon` reasoning (`medium` on routine
-   runs, `high` on HIGH news/calendar releases, hard daily cap 36 calls/day).
+   runs, `high` on HIGH news/calendar releases, hard daily cap 22 calls/day,
+   routine runs deferred once the Gemini free-credit daily budget is spent).
 4. Point-in-Time causal market impact tracking (`60m` / `4h` / `24h`) and pod
    snapshot builder (`build_xau_cloud_pod_snapshot`).
+5. `anthropic/claude-haiku-5.5` second-opinion auditor stored beside the Neon
+   verdict with its own causal outcome ledger and agreement dampening.
 """
 
 from __future__ import annotations
@@ -31,6 +34,13 @@ from typing import Any, Mapping, Sequence
 import urllib.error
 import urllib.request
 
+from core.market_intelligence.llm_router import (
+    DEFAULT_GEMINI_DAILY_BUDGET_USD,
+    OPENROUTER_CLAUDE_HAIKU_MODEL_ID,
+    call_openrouter_json,
+    get_gemini_daily_spend_usd,
+    load_openrouter_api_key,
+)
 from core.market_intelligence.news_intel import (
     DEFAULT_MACRO_SIDECAR,
     DEFAULT_NEWS_DB,
@@ -56,9 +66,9 @@ XAU_NEON_MODEL_ID = "models/gemini-4-neon"
 XAU_NEON_ENDPOINT = (
     f"https://generativelanguage.googleapis.com/v1beta/{XAU_NEON_MODEL_ID}:generateContent"
 )
-XAU_NEON_DAILY_CAP = 36
+XAU_NEON_DAILY_CAP = 22
 XAU_NEON_HOURLY_CAP = 6
-XAU_WEEKDAY_INTERVAL_SEC = 3600
+XAU_WEEKDAY_INTERVAL_SEC = 5400
 XAU_WEEKEND_INTERVAL_SEC = 10800
 XAU_EVENT_COOLDOWN_SEC = 2700
 XAU_FRESHNESS_SEC = 4 * 3600
@@ -395,6 +405,51 @@ def init_xau_strategist_schema(db_path: Path | str = DEFAULT_NEWS_DB) -> None:
                 mm_net_pct_oi REAL,
                 raw_json TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS xau_second_opinions (
+                opinion_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                analysis_id INTEGER NOT NULL,
+                ts_epoch INTEGER NOT NULL,
+                model_id TEXT NOT NULL,
+                second_bias_60m TEXT NOT NULL,
+                second_bias_240m TEXT NOT NULL,
+                second_expected_move_bps_60m REAL,
+                second_expected_move_bps_240m REAL,
+                agreement_state TEXT NOT NULL,
+                second_confidence REAL,
+                conflict_note_fa TEXT,
+                key_risk_fa TEXT,
+                latency_ms INTEGER,
+                raw_response_json TEXT
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_xau_second_opinions_analysis
+                ON xau_second_opinions(analysis_id);
+
+            CREATE TABLE IF NOT EXISTS xau_second_opinion_outcomes (
+                outcome_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                opinion_id INTEGER NOT NULL,
+                analysis_id INTEGER NOT NULL,
+                symbol TEXT NOT NULL,
+                horizon_sec INTEGER NOT NULL,
+                horizon_label TEXT NOT NULL,
+                origin_epoch INTEGER NOT NULL,
+                origin_bar_epoch INTEGER,
+                origin_price REAL,
+                target_epoch INTEGER NOT NULL,
+                target_bar_epoch INTEGER,
+                target_price REAL,
+                return_bps REAL,
+                actual_outcome TEXT NOT NULL,
+                predicted_bias TEXT NOT NULL,
+                agreement_state TEXT NOT NULL,
+                ai_hit INTEGER,
+                settled_epoch INTEGER,
+                UNIQUE(opinion_id, symbol, horizon_sec)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_xau_second_outcomes_pending
+                ON xau_second_opinion_outcomes(actual_outcome, target_epoch);
             """
         )
         conn.commit()
@@ -817,8 +872,14 @@ def should_run_xau_strategist(
     sidecar_path: Path | str = DEFAULT_MACRO_SIDECAR,
     force: bool = False,
     daily_cap: int = XAU_NEON_DAILY_CAP,
+    daily_budget_usd: float = DEFAULT_GEMINI_DAILY_BUDGET_USD,
 ) -> tuple[bool, str, str]:
-    """Decide whether to call `gemini-4-neon` now and with what thinkingLevel."""
+    """Decide whether to call `gemini-4-neon` now and with what thinkingLevel.
+
+    Routine scheduled runs are deferred once today's estimated Gemini spend
+    reaches the free-credit soft budget; event-driven triggers keep running up
+    to the hard ``daily_cap`` so a real shock is never skipped.
+    """
 
     init_xau_strategist_schema(db_path)
     store = NewsIntelStore(db_path)
@@ -968,6 +1029,12 @@ def should_run_xau_strategist(
     )
     if elapsed >= interval:
         reason = "SCHEDULED_WEEKEND_3H" if is_global_xau_weekend(now_epoch) else "SCHEDULED_1H"
+        if not force:
+            budget = get_gemini_daily_spend_usd(
+                db_path, daily_budget_usd=daily_budget_usd
+            )
+            if not bool(budget.get("budget_available")):
+                return False, "GEMINI_DAILY_BUDGET_REACHED", "low"
         return True, reason, "low"
     return False, "COOLDOWN", "medium"
 
@@ -1116,19 +1183,340 @@ def _call_gemini_neon(
     return decoded, tokens, None
 
 
-def settle_xau_strategist_outcomes(
-    db_path: Path | str = DEFAULT_NEWS_DB,
+XAU_SECOND_OPINION_HORIZONS: tuple[tuple[int, str], ...] = (
+    (3600, "60m"),
+    (14400, "4h"),
+)
+XAU_SECOND_OPINION_SYMBOL = "XAUUSD"
+XAU_SECOND_OPINION_TIMEOUT_SEC = 45
+XAU_AGREEMENT_STATES: tuple[str, ...] = ("AGREE", "PARTIAL", "CONFLICT")
+XAU_BIAS_STATES: tuple[str, ...] = ("BULLISH", "BEARISH", "NEUTRAL")
+XAU_SECOND_OPINION_CONFLICT_CONF_FACTOR = 0.80
+XAU_SECOND_OPINION_CONFLICT_MOVE_FACTOR = 0.75
+
+
+def _normalize_bias(value: Any) -> str:
+    """Model bias string -> one of ``BULLISH``/``BEARISH``/``NEUTRAL``."""
+
+    bias = str(value or "").strip().upper()
+    return bias if bias in XAU_BIAS_STATES else "NEUTRAL"
+
+
+def _derive_agreement_state(second_bias_240m: str, neon_bias_240m: str) -> str:
+    """Deterministic fallback agreement when the model omits a valid label."""
+
+    second = _normalize_bias(second_bias_240m)
+    neon = _normalize_bias(neon_bias_240m)
+    if second == neon:
+        return "AGREE"
+    if {second, neon} == {"BULLISH", "BEARISH"}:
+        return "CONFLICT"
+    return "PARTIAL"
+
+
+def _call_xau_second_opinion(
+    context_payload: Mapping[str, Any],
+    neon_verdict: Mapping[str, Any],
     *,
-    ohlcv_db_path: Path | str = DEFAULT_OHLCV_DB,
-    now_epoch: int | None = None,
+    api_key: str,
+    model_id: str = OPENROUTER_CLAUDE_HAIKU_MODEL_ID,
+    timeout_sec: int = XAU_SECOND_OPINION_TIMEOUT_SEC,
+) -> tuple[dict[str, Any] | None, dict[str, Any], str | None]:
+    """Independent `claude-haiku-5.5` audit of one Neon XAU verdict.
+
+    The auditor never overwrites Neon numbers; it only returns its own bias,
+    expected move, confidence and agreement label so the pod can dampen a
+    genuinely conflicting verdict. Fully fail-open.
+    """
+
+    if not api_key:
+        return None, {}, "missing_api_key"
+
+    system_prompt = (
+        "You are an independent second-opinion auditor for XAUUSD (Gold).\n"
+        "A primary strategist model already produced the verdict in `neon_verdict`.\n"
+        "Audit it against the SAME quantitative evidence: multi-timeframe technicals,\n"
+        "macro rates/dollar, positioning/tokenized gold, news and calendar.\n"
+        "Rules:\n"
+        "- Do NOT copy the primary verdict blindly; judge whether the evidence supports it.\n"
+        "- Use only numbers already present in the payload; never invent prices or levels.\n"
+        "- second_expected_move_bps_60m within [-40, 40], second_expected_move_bps_240m within [-60, 60].\n"
+        "- agreement_state is AGREE when your 240m bias equals the primary 240m bias,\n"
+        "  CONFLICT when they are opposite (BULLISH vs BEARISH), else PARTIAL.\n"
+        "- conflict_note_fa: one concise Persian sentence naming the conflicting drivers\n"
+        "  (or why you agree). key_risk_fa: one concise Persian sentence with the top risk.\n"
+        'Return exactly one JSON object: {"second_bias_60m": "BULLISH|BEARISH|NEUTRAL",\n'
+        '"second_bias_240m": "BULLISH|BEARISH|NEUTRAL", "second_expected_move_bps_60m": 0.0,\n'
+        '"second_expected_move_bps_240m": 0.0, "second_confidence": 0.0,\n'
+        '"agreement_state": "AGREE|PARTIAL|CONFLICT", "conflict_note_fa": "", "key_risk_fa": ""}.\n'
+        "No markdown, no commentary outside the JSON."
+    )
+    auditor_payload = {
+        "as_of_utc": context_payload.get("as_of_utc"),
+        "trigger_reason": context_payload.get("trigger_reason"),
+        "is_global_xau_weekend": context_payload.get("is_global_xau_weekend"),
+        "spot_xau_usd": context_payload.get("spot_xau_usd"),
+        "tokenized_gold_usd": context_payload.get("tokenized_gold_usd"),
+        "weekend_gap_bps": context_payload.get("weekend_gap_bps"),
+        "tradingview_macro_and_technicals": context_payload.get(
+            "tradingview_macro_and_technicals"
+        ),
+        "binance_paxg_perp": context_payload.get("binance_paxg_perp"),
+        "okx_xaut_spot": context_payload.get("okx_xaut_spot"),
+        "cftc_managed_money_cot": context_payload.get("cftc_managed_money_cot"),
+        "local_ta": context_payload.get("local_ta"),
+        "calendar_events": context_payload.get("calendar_events"),
+        "recent_global_news": context_payload.get("recent_global_news"),
+        "previous_analysis": context_payload.get("previous_analysis"),
+        "neon_verdict": {
+            "bias_60m": _normalize_bias(neon_verdict.get("bias_60m")),
+            "bias_240m": _normalize_bias(neon_verdict.get("bias_240m")),
+            "bias_24h": _normalize_bias(neon_verdict.get("bias_24h")),
+            "expected_move_bps_60m": neon_verdict.get("expected_move_bps_60m"),
+            "expected_move_bps_240m": neon_verdict.get("expected_move_bps_240m"),
+            "confidence": neon_verdict.get("confidence"),
+            "volatility_risk": neon_verdict.get("volatility_risk"),
+            "priced_in_verdict": neon_verdict.get("priced_in_verdict"),
+            "headline_fa": neon_verdict.get("headline_fa"),
+            "reasoning_fa": neon_verdict.get("reasoning_fa"),
+        },
+    }
+
+    decoded, tokens, err = call_openrouter_json(
+        system_prompt=system_prompt,
+        user_content=json.dumps(auditor_payload, ensure_ascii=False),
+        api_key=api_key,
+        model_id=str(model_id or OPENROUTER_CLAUDE_HAIKU_MODEL_ID),
+        temperature=0.10,
+        max_tokens=2048,
+        timeout_sec=max(int(timeout_sec or XAU_SECOND_OPINION_TIMEOUT_SEC), 20),
+        reasoning_effort="low",
+    )
+    if err is not None:
+        return None, tokens, err
+    if not isinstance(decoded, Mapping):
+        return None, tokens, "invalid_json_payload"
+
+    bias_60m = _normalize_bias(decoded.get("second_bias_60m"))
+    bias_240m = _normalize_bias(decoded.get("second_bias_240m"))
+    agreement = str(decoded.get("agreement_state") or "").strip().upper()
+    if agreement not in XAU_AGREEMENT_STATES:
+        agreement = _derive_agreement_state(
+            bias_240m, _normalize_bias(neon_verdict.get("bias_240m"))
+        )
+
+    verdict: dict[str, Any] = {
+        "model_id": str(model_id or OPENROUTER_CLAUDE_HAIKU_MODEL_ID),
+        "second_bias_60m": bias_60m,
+        "second_bias_240m": bias_240m,
+        "second_expected_move_bps_60m": round(
+            _clip(
+                _safe_float(decoded.get("second_expected_move_bps_60m"), 0.0),
+                -40.0,
+                40.0,
+            ),
+            2,
+        ),
+        "second_expected_move_bps_240m": round(
+            _clip(
+                _safe_float(decoded.get("second_expected_move_bps_240m"), 0.0),
+                -60.0,
+                60.0,
+            ),
+            2,
+        ),
+        "agreement_state": agreement,
+        "second_confidence": round(
+            _clip(_safe_float(decoded.get("second_confidence"), 0.5), 0.0, 1.0), 3
+        ),
+        "conflict_note_fa": str(decoded.get("conflict_note_fa") or "")[:400],
+        "key_risk_fa": str(decoded.get("key_risk_fa") or "")[:400],
+    }
+    return verdict, tokens, None
+
+
+def _settle_outcome_table(
+    conn: sqlite3.Connection,
+    ohlcv_conn: sqlite3.Connection,
+    *,
+    table: str,
+    id_column: str,
+    now_ts: int,
 ) -> int:
-    """Causally settle pending +60m/+4h/+24h XAU strategist predictions vs OHLCV."""
+    """Causally settle one PENDING outcome table against closed 5m OHLCV bars.
+
+    ``table``/``id_column`` are internal literals only (never user input).
+    """
 
     from core.market_intelligence.news_intel import (
         _classify_market_outcome,
         _compute_ai_hit,
         _lookup_closed_rollup_bar,
     )
+
+    try:
+        pending = conn.execute(
+            f"""
+            SELECT {id_column} AS row_id, symbol, origin_epoch, target_epoch,
+                   origin_bar_epoch, origin_price, predicted_bias
+            FROM {table}
+            WHERE actual_outcome = 'PENDING' AND target_epoch <= ?
+            ORDER BY target_epoch ASC
+            LIMIT 300
+            """,
+            (now_ts - DEFAULT_ROLLUP_BAR_SEC,),
+        ).fetchall()
+    except sqlite3.Error:
+        return 0
+
+    settled = 0
+    for row in pending:
+        oid = int(row["row_id"])
+        sym = str(row["symbol"])
+        orig_ep = int(row["origin_epoch"])
+        tgt_ep = int(row["target_epoch"])
+
+        orig_bar_ep = row["origin_bar_epoch"]
+        orig_px = row["origin_price"]
+        if orig_bar_ep is None or orig_px is None:
+            orig = _lookup_closed_rollup_bar(
+                ohlcv_conn,
+                series_code=sym,
+                as_of_epoch=orig_ep,
+                min_bar_epoch=orig_ep - 36 * 3600,
+            )
+            if orig is None:
+                if now_ts - tgt_ep > 3 * 86400:
+                    conn.execute(
+                        f"UPDATE {table} SET actual_outcome='NO_DATA', settled_epoch=? "
+                        f"WHERE {id_column}=?",
+                        (now_ts, oid),
+                    )
+                    settled += 1
+                continue
+            orig_bar_ep, orig_px = orig
+            conn.execute(
+                f"UPDATE {table} SET origin_bar_epoch=?, origin_price=? "
+                f"WHERE {id_column}=?",
+                (orig_bar_ep, orig_px, oid),
+            )
+
+        cutoff = min(now_ts, tgt_ep)
+        tgt = _lookup_closed_rollup_bar(
+            ohlcv_conn,
+            series_code=sym,
+            as_of_epoch=cutoff,
+            min_bar_epoch=int(orig_bar_ep) + DEFAULT_ROLLUP_BAR_SEC,
+        )
+        if tgt is None:
+            if now_ts - tgt_ep > 3 * 86400:
+                conn.execute(
+                    f"UPDATE {table} SET actual_outcome='NO_DATA', settled_epoch=? "
+                    f"WHERE {id_column}=?",
+                    (now_ts, oid),
+                )
+                settled += 1
+            continue
+
+        tgt_bar_ep, tgt_px = tgt
+        ret_bps = (tgt_px - float(orig_px)) / float(orig_px) * 10000.0
+        band_bps = XAU_OUTCOME_NO_EFFECT_BPS.get(sym, 20.0)
+        outcome = _classify_market_outcome(ret_bps, band_bps)
+        hit = _compute_ai_hit(str(row["predicted_bias"]), outcome)
+        conn.execute(
+            f"""
+            UPDATE {table}
+            SET target_bar_epoch=?, target_price=?, return_bps=?,
+                actual_outcome=?, ai_hit=?, settled_epoch=?
+            WHERE {id_column}=?
+            """,
+            (tgt_bar_ep, tgt_px, round(ret_bps, 2), outcome, hit, now_ts, oid),
+        )
+        settled += 1
+    return settled
+
+
+def _record_xau_second_opinion(
+    db_path: Path | str,
+    *,
+    analysis_id: int,
+    now_ts: int,
+    verdict: Mapping[str, Any],
+    latency_ms: int,
+) -> int:
+    """Persist one Second-Opinion Auditor verdict and enqueue its 60m/4h rows."""
+
+    pred_by_h = {
+        "60m": str(verdict.get("second_bias_60m") or "NEUTRAL"),
+        "4h": str(verdict.get("second_bias_240m") or "NEUTRAL"),
+    }
+    agreement = str(verdict.get("agreement_state") or "PARTIAL")
+    conn = sqlite3.connect(str(db_path), timeout=30.0)
+    try:
+        cur = conn.execute(
+            """
+            INSERT INTO xau_second_opinions (
+                analysis_id, ts_epoch, model_id, second_bias_60m, second_bias_240m,
+                second_expected_move_bps_60m, second_expected_move_bps_240m,
+                agreement_state, second_confidence, conflict_note_fa, key_risk_fa,
+                latency_ms, raw_response_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                int(analysis_id),
+                int(now_ts),
+                str(verdict.get("model_id") or OPENROUTER_CLAUDE_HAIKU_MODEL_ID),
+                pred_by_h["60m"],
+                pred_by_h["4h"],
+                verdict.get("second_expected_move_bps_60m"),
+                verdict.get("second_expected_move_bps_240m"),
+                agreement,
+                verdict.get("second_confidence"),
+                str(verdict.get("conflict_note_fa") or "")[:400],
+                str(verdict.get("key_risk_fa") or "")[:400],
+                int(latency_ms),
+                json.dumps(dict(verdict), ensure_ascii=False),
+            ),
+        )
+        opinion_id = int(cur.lastrowid)
+        for h_sec, h_lbl in XAU_SECOND_OPINION_HORIZONS:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO xau_second_opinion_outcomes (
+                    opinion_id, analysis_id, symbol, horizon_sec, horizon_label,
+                    origin_epoch, target_epoch, actual_outcome, predicted_bias,
+                    agreement_state
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)
+                """,
+                (
+                    opinion_id,
+                    int(analysis_id),
+                    XAU_SECOND_OPINION_SYMBOL,
+                    h_sec,
+                    h_lbl,
+                    int(now_ts),
+                    int(now_ts) + h_sec,
+                    pred_by_h.get(h_lbl, "NEUTRAL"),
+                    agreement,
+                ),
+            )
+        conn.commit()
+        return opinion_id
+    finally:
+        conn.close()
+
+
+def settle_xau_strategist_outcomes(
+    db_path: Path | str = DEFAULT_NEWS_DB,
+    *,
+    ohlcv_db_path: Path | str = DEFAULT_OHLCV_DB,
+    now_epoch: int | None = None,
+) -> int:
+    """Causally settle pending +60m/+4h/+24h XAU strategist predictions vs OHLCV.
+
+    The Second-Opinion Auditor ledger (`xau_second_opinion_outcomes`) settles in
+    the same pass with the exact same closed-bar lookup.
+    """
 
     now_ts = int(now_epoch if now_epoch is not None else time.time())
     ohlcv_p = Path(ohlcv_db_path)
@@ -1144,77 +1532,20 @@ def settle_xau_strategist_outcomes(
         conn = sqlite3.connect(str(db_path), timeout=30.0)
         conn.row_factory = sqlite3.Row
         try:
-            pending = conn.execute(
-                """
-                SELECT outcome_id, symbol, origin_epoch, target_epoch,
-                       origin_bar_epoch, origin_price, predicted_bias
-                FROM xau_strategist_outcomes
-                WHERE actual_outcome = 'PENDING' AND target_epoch <= ?
-                ORDER BY target_epoch ASC
-                LIMIT 300
-                """,
-                (now_ts - DEFAULT_ROLLUP_BAR_SEC,),
-            ).fetchall()
-            for row in pending:
-                oid = int(row["outcome_id"])
-                sym = str(row["symbol"])
-                orig_ep = int(row["origin_epoch"])
-                tgt_ep = int(row["target_epoch"])
-
-                orig_bar_ep = row["origin_bar_epoch"]
-                orig_px = row["origin_price"]
-                if orig_bar_ep is None or orig_px is None:
-                    orig = _lookup_closed_rollup_bar(
-                        ohlcv_conn,
-                        series_code=sym,
-                        as_of_epoch=orig_ep,
-                        min_bar_epoch=orig_ep - 36 * 3600,
-                    )
-                    if orig is None:
-                        if now_ts - tgt_ep > 3 * 86400:
-                            conn.execute(
-                                "UPDATE xau_strategist_outcomes SET actual_outcome='NO_DATA', settled_epoch=? WHERE outcome_id=?",
-                                (now_ts, oid),
-                            )
-                            settled += 1
-                        continue
-                    orig_bar_ep, orig_px = orig
-                    conn.execute(
-                        "UPDATE xau_strategist_outcomes SET origin_bar_epoch=?, origin_price=? WHERE outcome_id=?",
-                        (orig_bar_ep, orig_px, oid),
-                    )
-
-                cutoff = min(now_ts, tgt_ep)
-                tgt = _lookup_closed_rollup_bar(
-                    ohlcv_conn,
-                    series_code=sym,
-                    as_of_epoch=cutoff,
-                    min_bar_epoch=int(orig_bar_ep) + DEFAULT_ROLLUP_BAR_SEC,
-                )
-                if tgt is None:
-                    if now_ts - tgt_ep > 3 * 86400:
-                        conn.execute(
-                            "UPDATE xau_strategist_outcomes SET actual_outcome='NO_DATA', settled_epoch=? WHERE outcome_id=?",
-                            (now_ts, oid),
-                        )
-                        settled += 1
-                    continue
-
-                tgt_bar_ep, tgt_px = tgt
-                ret_bps = (tgt_px - float(orig_px)) / float(orig_px) * 10000.0
-                band_bps = XAU_OUTCOME_NO_EFFECT_BPS.get(sym, 20.0)
-                outcome = _classify_market_outcome(ret_bps, band_bps)
-                hit = _compute_ai_hit(str(row["predicted_bias"]), outcome)
-                conn.execute(
-                    """
-                    UPDATE xau_strategist_outcomes
-                    SET target_bar_epoch=?, target_price=?, return_bps=?,
-                        actual_outcome=?, ai_hit=?, settled_epoch=?
-                    WHERE outcome_id=?
-                    """,
-                    (tgt_bar_ep, tgt_px, round(ret_bps, 2), outcome, hit, now_ts, oid),
-                )
-                settled += 1
+            settled += _settle_outcome_table(
+                conn,
+                ohlcv_conn,
+                table="xau_strategist_outcomes",
+                id_column="outcome_id",
+                now_ts=now_ts,
+            )
+            settled += _settle_outcome_table(
+                conn,
+                ohlcv_conn,
+                table="xau_second_opinion_outcomes",
+                id_column="outcome_id",
+                now_ts=now_ts,
+            )
             conn.commit()
         finally:
             conn.close()
@@ -1234,13 +1565,20 @@ def run_xau_strategist_cycle(
     now_epoch: int | None = None,
     force: bool = False,
     daily_cap: int = XAU_NEON_DAILY_CAP,
+    openrouter_api_key: str | None = None,
     tv_fn=fetch_tradingview_xau_macro,
     paxg_fn=fetch_binance_paxg_perp,
     okx_fn=fetch_okx_xaut_spot,
     cot_fn=fetch_cftc_gold_cot_cached,
     call_fn=_call_gemini_neon,
+    second_opinion_fn: Any = _call_xau_second_opinion,
 ) -> dict[str, Any]:
-    """Run XAU strategist check, call `gemini-4-neon` if due, and settle outcomes."""
+    """Run XAU strategist check, call `gemini-4-neon` if due, and settle outcomes.
+
+    ``second_opinion_fn`` audits the fresh Neon verdict with
+    ``anthropic/claude-haiku-5.5`` when an OpenRouter key is available; that step
+    is fail-open and never blocks or rewrites the Neon numbers.
+    """
 
     now_ts = int(now_epoch if now_epoch is not None else time.time())
     init_xau_strategist_schema(db_path)
@@ -1256,6 +1594,7 @@ def run_xau_strategist_cycle(
 
     analyzed = 0
     call_status = f"SKIPPED:{trigger_reason}"
+    second_opinion_status = "SKIPPED"
     if due:
         api_key = load_gemini_api_key(env_path)
         tv_data = tv_fn()
@@ -1447,6 +1786,53 @@ def run_xau_strategist_cycle(
                 conn.close()
             analyzed = 1
             call_status = "OK"
+            second_opinion_status = "SKIPPED_NO_OPENROUTER_KEY"
+            second_key = str(openrouter_api_key or load_openrouter_api_key(env_path) or "")
+            if second_key:
+                second_opinion_status = "ERROR:unknown"
+                try:
+                    t1 = time.monotonic()
+                    second_verdict, second_tokens, second_err = second_opinion_fn(
+                        context_payload, decoded, api_key=second_key
+                    )
+                    second_latency_ms = int((time.monotonic() - t1) * 1000)
+                except Exception as exc:  # noqa: BLE001 - auditor is always fail-open
+                    second_verdict, second_tokens, second_err = (
+                        None,
+                        {},
+                        f"{type(exc).__name__}: {str(exc)[:160]}",
+                    )
+                    second_latency_ms = 0
+                store.record_api_usage(
+                    now_epoch=now_ts,
+                    cluster_count=1,
+                    prompt_tokens=int(second_tokens.get("prompt_tokens", 0)),
+                    candidates_tokens=int(second_tokens.get("candidates_tokens", 0)),
+                    thoughts_tokens=int(second_tokens.get("thoughts_tokens", 0)),
+                    latency_ms=second_latency_ms,
+                    status="ERROR" if (second_err or second_verdict is None) else "OK",
+                    error_text=str(second_err or "empty_output")[:200],
+                    model_id=str(
+                        (second_verdict or {}).get("model_id")
+                        or OPENROUTER_CLAUDE_HAIKU_MODEL_ID
+                    ),
+                )
+                if second_verdict is not None:
+                    try:
+                        _record_xau_second_opinion(
+                            db_path,
+                            analysis_id=analysis_id,
+                            now_ts=now_ts,
+                            verdict=second_verdict,
+                            latency_ms=second_latency_ms,
+                        )
+                        second_opinion_status = (
+                            f"OK:{second_verdict.get('agreement_state')}"
+                        )
+                    except (sqlite3.Error, ValueError, TypeError) as exc:
+                        second_opinion_status = f"ERROR:{type(exc).__name__}"
+                else:
+                    second_opinion_status = f"ERROR:{str(second_err or 'empty')[:80]}"
 
     settled = settle_xau_strategist_outcomes(
         db_path, ohlcv_db_path=ohlcv_db_path, now_epoch=now_ts
@@ -1457,6 +1843,7 @@ def run_xau_strategist_cycle(
         "trigger_reason": trigger_reason,
         "thinking_level": thinking_level,
         "status": call_status,
+        "second_opinion": second_opinion_status,
         "analyzed": analyzed,
         "settled": settled,
     }
@@ -1495,6 +1882,7 @@ def build_xau_cloud_pod_snapshot(
         "anchor_mode": "SPOT_AND_MACRO",
         "headline_fa": "",
         "reasoning_fa": "استراتژیست اونس هنوز اجرا نشده است.",
+        "second_opinion": None,
     }
     if not path.exists():
         return empty
@@ -1519,6 +1907,20 @@ def build_xau_cloud_pod_snapshot(
             """,
             (as_of_ts,),
         ).fetchone()
+        second_row = None
+        if row is not None:
+            try:
+                second_row = conn.execute(
+                    """
+                    SELECT * FROM xau_second_opinions
+                    WHERE analysis_id = ? AND ts_epoch <= ?
+                    ORDER BY ts_epoch DESC, opinion_id DESC
+                    LIMIT 1
+                    """,
+                    (int(row["analysis_id"]), as_of_ts),
+                ).fetchone()
+            except sqlite3.Error:
+                second_row = None
     except (sqlite3.Error, OSError, ValueError):
         # Corrupt/locked strategist DB: degrade to the reserved (zero-weight)
         # snapshot instead of raising into the pod orchestrator.
@@ -1558,6 +1960,30 @@ def build_xau_cloud_pod_snapshot(
         round(1.0 + (raw_shock - 1.0) * shock_decay, 3) if not stale else 1.0
     )
 
+    # Second-Opinion Auditor: a genuine CONFLICT damps (never rewrites) the pod.
+    second_opinion: dict[str, Any] | None = None
+    if second_row is not None:
+        second_opinion = {
+            "opinion_id": int(second_row["opinion_id"]),
+            "analysis_id": int(second_row["analysis_id"]),
+            "ts_epoch": int(second_row["ts_epoch"]),
+            "model_id": str(second_row["model_id"]),
+            "second_bias_60m": str(second_row["second_bias_60m"]),
+            "second_bias_240m": str(second_row["second_bias_240m"]),
+            "second_expected_move_bps_60m": second_row["second_expected_move_bps_60m"],
+            "second_expected_move_bps_240m": second_row["second_expected_move_bps_240m"],
+            "second_confidence": second_row["second_confidence"],
+            "agreement_state": str(second_row["agreement_state"]),
+            "conflict_note_fa": str(second_row["conflict_note_fa"] or ""),
+            "key_risk_fa": str(second_row["key_risk_fa"] or ""),
+            "latency_ms": second_row["latency_ms"],
+        }
+    second_conflict = bool(
+        second_opinion and second_opinion["agreement_state"] == "CONFLICT"
+    )
+    conf_factor = XAU_SECOND_OPINION_CONFLICT_CONF_FACTOR if second_conflict else 1.0
+    move_factor = XAU_SECOND_OPINION_CONFLICT_MOVE_FACTOR if second_conflict else 1.0
+
     return {
         "available": True,
         "status": status,
@@ -1576,11 +2002,12 @@ def build_xau_cloud_pod_snapshot(
         "bias_240m": bias_240,
         "bias_24h": str(row["bias_24h"]),
         "horizon_bps": {
-            "30m": round(mv30 * decay, 2) if not stale else 0.0,
-            "60m": round(mv60 * decay, 2) if not stale else 0.0,
-            "240m": round(mv240 * decay, 2) if not stale else 0.0,
+            "30m": round(mv30 * decay * move_factor, 2) if not stale else 0.0,
+            "60m": round(mv60 * decay * move_factor, 2) if not stale else 0.0,
+            "240m": round(mv240 * decay * move_factor, 2) if not stale else 0.0,
         },
-        "confidence": round(conf, 3) if not stale else 0.0,
+        "confidence": round(conf * conf_factor, 3) if not stale else 0.0,
+        "second_opinion": second_opinion,
         "volatility_risk": round(_safe_float(row["volatility_risk"], 0.0), 3),
         "prob_up": round(_safe_float(row["prob_up"], 0.33), 3),
         "prob_down": round(_safe_float(row["prob_down"], 0.33), 3),
@@ -1605,20 +2032,35 @@ def build_xau_strategist_dashboard_summary(
     snap = build_xau_cloud_pod_snapshot(db_path, as_of_epoch=now_ts)
     path = Path(db_path)
     if not path.exists():
-        return {"available": False, "snapshot": snap}
+        return {
+            "available": False,
+            "snapshot": snap,
+            "second_opinion": snap.get("second_opinion"),
+            "second_opinion_scorecard": [],
+        }
 
     try:
         conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
     except sqlite3.Error:
-        return {"available": False, "snapshot": snap}
+        return {
+            "available": False,
+            "snapshot": snap,
+            "second_opinion": snap.get("second_opinion"),
+            "second_opinion_scorecard": [],
+        }
 
     try:
         tbl = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='xau_strategist_analyses'"
         ).fetchone()
         if tbl is None:
-            return {"available": False, "snapshot": snap}
+            return {
+                "available": False,
+                "snapshot": snap,
+                "second_opinion": snap.get("second_opinion"),
+                "second_opinion_scorecard": [],
+            }
 
         utc_date = datetime.fromtimestamp(now_ts, tz=timezone.utc).strftime("%Y-%m-%d")
         budget_row = conn.execute(
@@ -1689,6 +2131,43 @@ def build_xau_strategist_dashboard_summary(
             }
             for r in score_rows
         ]
+
+        second_rows: list[sqlite3.Row] = []
+        try:
+            second_rows = conn.execute(
+                """
+                SELECT agreement_state, horizon_label,
+                       COUNT(*) AS total,
+                       SUM(CASE WHEN actual_outcome IN ('INCREASE', 'DECREASE', 'NO_EFFECT') THEN 1 ELSE 0 END) AS settled,
+                       SUM(CASE WHEN ai_hit = 1 THEN 1 ELSE 0 END) AS hits,
+                       SUM(CASE WHEN ai_hit IN (0, 1) THEN 1 ELSE 0 END) AS graded,
+                       AVG(CASE WHEN return_bps IS NOT NULL THEN return_bps END) AS avg_bps
+                FROM xau_second_opinion_outcomes
+                GROUP BY agreement_state, horizon_label, horizon_sec
+                ORDER BY agreement_state ASC, horizon_sec ASC
+                """
+            ).fetchall()
+        except sqlite3.Error:
+            second_rows = []
+        second_opinion_scorecard = [
+            {
+                "agreement_state": str(r["agreement_state"]),
+                "horizon_label": str(r["horizon_label"]),
+                "total": int(r["total"] or 0),
+                "settled": int(r["settled"] or 0),
+                "hits": int(r["hits"] or 0),
+                "graded": int(r["graded"] or 0),
+                "hit_pct": (
+                    round(100.0 * int(r["hits"]) / int(r["graded"]), 1)
+                    if int(r["graded"] or 0) > 0
+                    else None
+                ),
+                "avg_bps": (
+                    round(float(r["avg_bps"]), 1) if r["avg_bps"] is not None else None
+                ),
+            }
+            for r in second_rows
+        ]
     finally:
         conn.close()
 
@@ -1703,4 +2182,6 @@ def build_xau_strategist_dashboard_summary(
         "snapshot": snap,
         "macro_drivers": macro_drivers,
         "scorecard": scorecard,
+        "second_opinion": snap.get("second_opinion"),
+        "second_opinion_scorecard": second_opinion_scorecard,
     }

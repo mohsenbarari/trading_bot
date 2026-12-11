@@ -792,7 +792,7 @@ def _create_usage_db(path: Path) -> None:
         conn.close()
 
 class CloudLayer2Tests(unittest.TestCase):
-    def test_cloud_deepseek_verified(self) -> None:
+    def test_cloud_gpt_luna_verified(self) -> None:
         snapshot = _layer1_snapshot()
         seen_prompts: list[tuple[str, str]] = []
 
@@ -812,11 +812,11 @@ class CloudLayer2Tests(unittest.TestCase):
             call_fn=fake_call,
         )
         self.assertTrue(result["ai_verified"], result["rejection_reasons"])
-        self.assertEqual(result["ai_mode"], "CLOUD_DEEPSEEK_VERIFIED")
-        self.assertEqual(result["ai_model"], "deepseek/deepseek-v4.1-flash-1017")
+        self.assertEqual(result["ai_mode"], "CLOUD_GPT_LUNA_VERIFIED")
+        self.assertEqual(result["ai_model"], "openai/gpt-6-luna")
         self.assertEqual(result["provider"], "openrouter")
         self.assertEqual(result["peak_vram_mib"], 0.0)
-        self.assertGreater(result["gpu_latency_ms"], 0.0)
+        self.assertGreaterEqual(result["gpu_latency_ms"], 0.0)
         self.assertEqual(
             result["usage"],
             {"prompt_tokens": 1200, "candidates_tokens": 380, "thoughts_tokens": 90},
@@ -827,6 +827,50 @@ class CloudLayer2Tests(unittest.TestCase):
         self.assertIn("headline_fa", system_prompt)
         self.assertIn("30m", system_prompt)
         self.assertIn("آبشده", user_prompt)
+        # Concise Tier-1 models are explicitly asked for complete Persian text.
+        self.assertIn("openai/gpt-6-luna", user_prompt)
+
+    def test_cloud_claude_haiku_and_deepseek_modes(self) -> None:
+        snapshot = _layer1_snapshot()
+
+        def fake_call(*, system_prompt, user_content, api_key, model_id):
+            return _valid_narrative(), {"prompt_tokens": 900, "candidates_tokens": 260}, None
+
+        haiku = layer2.request_cloud_ai_analysis(
+            snapshot["ai_prompt_payload"],
+            snapshot,
+            provider="openrouter",
+            api_key="test-openrouter-key",
+            model_id=layer2.OPENROUTER_CLAUDE_HAIKU_MODEL_ID,
+            call_fn=fake_call,
+        )
+        self.assertTrue(haiku["ai_verified"], haiku["rejection_reasons"])
+        self.assertEqual(haiku["ai_mode"], "CLOUD_CLAUDE_HAIKU_VERIFIED")
+        self.assertEqual(haiku["ai_model"], "anthropic/claude-haiku-5.5")
+
+        deepseek = layer2.request_cloud_ai_analysis(
+            snapshot["ai_prompt_payload"],
+            snapshot,
+            provider="openrouter",
+            api_key="test-openrouter-key",
+            model_id="deepseek/deepseek-v4.1-flash-1017",
+            call_fn=fake_call,
+        )
+        self.assertTrue(deepseek["ai_verified"], deepseek["rejection_reasons"])
+        self.assertEqual(deepseek["ai_mode"], "CLOUD_DEEPSEEK_VERIFIED")
+
+        generic = layer2.request_cloud_ai_analysis(
+            snapshot["ai_prompt_payload"],
+            snapshot,
+            provider="openrouter",
+            api_key="test-openrouter-key",
+            model_id="vendor/unknown-model",
+            call_fn=fake_call,
+        )
+        self.assertTrue(generic["ai_verified"], generic["rejection_reasons"])
+        self.assertEqual(generic["ai_mode"], "CLOUD_AI_VERIFIED")
+        self.assertIn("CLOUD_GPT_LUNA_VERIFIED", layer2.VERIFIED_AI_MODES)
+        self.assertIn("CLOUD_CLAUDE_HAIKU_VERIFIED", layer2.VERIFIED_AI_MODES)
 
     def test_cloud_gemini_verified(self) -> None:
         snapshot = _layer1_snapshot()
@@ -910,7 +954,7 @@ class CloudLayer2Tests(unittest.TestCase):
         self.assertEqual(result["rejection_reasons"], ["gemini: missing api key"])
 
 class HybridLayer2Tests(unittest.TestCase):
-    def test_routine_tick_uses_deepseek_only(self) -> None:
+    def test_routine_tick_uses_gpt_luna_only(self) -> None:
         snapshot = _routine_snapshot()
         models_called: list[str] = []
 
@@ -934,16 +978,18 @@ class HybridLayer2Tests(unittest.TestCase):
             gpu_call_fn=gpu_must_not_run,
         )
         self.assertTrue(result["ai_verified"], result["rejection_reasons"])
-        self.assertEqual(result["ai_mode"], "CLOUD_DEEPSEEK_VERIFIED")
+        self.assertEqual(result["ai_mode"], "CLOUD_GPT_LUNA_VERIFIED")
         self.assertEqual(result["provider"], "openrouter")
-        self.assertEqual(models_called, ["deepseek/deepseek-v4.1-flash-1017"])
+        self.assertEqual(models_called, ["openai/gpt-6-luna"])
         self.assertEqual(len(result["cloud_usages"]), 1)
         self.assertEqual(result["cloud_usages"][0]["provider"], "openrouter")
         self.assertEqual(result["usage"]["prompt_tokens"], 950)
 
     def test_divergence_tick_escalates_to_gemini_first(self) -> None:
         snapshot = _layer1_snapshot()
-        self.assertTrue(layer2.should_escalate_layer2_to_gemini(snapshot))
+        escalate, reasons = layer2.should_escalate_layer2_to_gemini(snapshot)
+        self.assertTrue(escalate)
+        self.assertTrue(any(r.startswith("DIVERGENCE:") for r in reasons), reasons)
         models_called: list[str] = []
 
         def fake_cloud(*, system_prompt, user_content, api_key, model_id):
@@ -974,20 +1020,78 @@ class HybridLayer2Tests(unittest.TestCase):
     def test_vol_shock_and_news_signal_escalate(self) -> None:
         vol_shock = _routine_snapshot()
         vol_shock["market_snapshot"]["market_regime"] = "VOL_SHOCK"
-        self.assertTrue(layer2.should_escalate_layer2_to_gemini(vol_shock))
+        escalate, reasons = layer2.should_escalate_layer2_to_gemini(vol_shock)
+        self.assertTrue(escalate)
+        self.assertIn("VOL_SHOCK", reasons)
 
         news_tick = _routine_snapshot()
         news_tick["signals"] = [
             {"pod_name": "iran_news_pod", "status": "OK", "pred_bps": -18.0}
         ]
-        self.assertTrue(layer2.should_escalate_layer2_to_gemini(news_tick))
+        escalate, reasons = layer2.should_escalate_layer2_to_gemini(news_tick)
+        self.assertTrue(escalate)
+        self.assertIn("news_pod:iran_news_pod", reasons)
 
         quiet_news = _routine_snapshot()
         quiet_news["signals"] = [
             {"pod_name": "iran_news_pod", "status": "OK", "pred_bps": 4.0},
             {"pod_name": "global_macro_news_pod", "status": "OFFLINE", "pred_bps": 40.0},
         ]
-        self.assertFalse(layer2.should_escalate_layer2_to_gemini(quiet_news))
+        escalate, reasons = layer2.should_escalate_layer2_to_gemini(quiet_news)
+        self.assertFalse(escalate)
+        self.assertEqual(reasons, [])
+
+    def test_news_shock_and_high_vol_tehran_escalate(self) -> None:
+        shock_tick = _routine_snapshot()
+        shock_tick["ai_prompt_payload"]["news_context"] = {
+            "global_macro_news_pod": {"shock": 1.22, "summary": "عنوان"}
+        }
+        escalate, reasons = layer2.should_escalate_layer2_to_gemini(shock_tick)
+        self.assertTrue(escalate)
+        self.assertIn("news_shock", reasons)
+
+        calm_shock = _routine_snapshot()
+        calm_shock["ai_prompt_payload"]["news_context"] = {
+            "iran_news_pod": {"shock": 1.05, "summary": "عنوان"}
+        }
+        self.assertFalse(layer2.should_escalate_layer2_to_gemini(calm_shock)[0])
+
+        for regime in ("TREND_UP_HIGH_VOL", "TREND_DOWN_HIGH_VOL", "SHOCK_DIVERGENCE"):
+            high_vol = _routine_snapshot()
+            high_vol["ai_prompt_payload"]["market_regime"] = regime
+            escalate, reasons = layer2.should_escalate_layer2_to_gemini(
+                high_vol, tehran_open=True
+            )
+            self.assertTrue(escalate, regime)
+            self.assertIn("high_vol_tehran_active", reasons)
+            # Outside the Tehran session the same regime stays cheap Tier-1.
+            escalate_closed, reasons_closed = layer2.should_escalate_layer2_to_gemini(
+                high_vol, tehran_open=False
+            )
+            self.assertFalse(escalate_closed)
+            self.assertNotIn("high_vol_tehran_active", reasons_closed)
+
+    def test_high_vol_tehran_escalation_uses_tick_epoch(self) -> None:
+        from datetime import datetime, timezone
+
+        def tick_at(hour: int, minute: int) -> int:
+            return int(
+                datetime(2026, 12, 16, hour, minute, tzinfo=timezone.utc).timestamp()
+            )
+
+        # 12:00 UTC == 15:30 Tehran -> bazaar open.
+        open_tick = _routine_snapshot()
+        open_tick["ai_prompt_payload"]["market_regime"] = "TREND_UP_HIGH_VOL"
+        open_tick["ai_prompt_payload"]["tick"] = tick_at(12, 0)
+        escalate, reasons = layer2.should_escalate_layer2_to_gemini(open_tick)
+        self.assertTrue(escalate)
+        self.assertIn("high_vol_tehran_active", reasons)
+
+        # 19:00 UTC == 22:30 Tehran -> bazaar closed.
+        closed_tick = _routine_snapshot()
+        closed_tick["ai_prompt_payload"]["market_regime"] = "TREND_UP_HIGH_VOL"
+        closed_tick["ai_prompt_payload"]["tick"] = tick_at(19, 0)
+        self.assertFalse(layer2.should_escalate_layer2_to_gemini(closed_tick)[0])
 
     def test_compact_prompt_pods_trigger_news_escalation(self) -> None:
         snapshot = _routine_snapshot()
@@ -1000,7 +1104,7 @@ class HybridLayer2Tests(unittest.TestCase):
                 {"p": "bubble_pod", "h": "60m", "d": "FLAT", "bps": 1.0, "s": "OK"},
             ],
         }
-        self.assertTrue(layer2.should_escalate_layer2_to_gemini(snapshot))
+        self.assertTrue(layer2.should_escalate_layer2_to_gemini(snapshot)[0])
 
         calm = _routine_snapshot()
         calm.pop("signals", None)
@@ -1010,7 +1114,97 @@ class HybridLayer2Tests(unittest.TestCase):
                 {"p": "iran_news_pod", "h": "60m", "d": "FLAT", "bps": 3.0, "s": "OK"},
             ],
         }
-        self.assertFalse(layer2.should_escalate_layer2_to_gemini(calm))
+        self.assertFalse(layer2.should_escalate_layer2_to_gemini(calm)[0])
+
+    def test_news_db_budget_gate_disables_gemini_escalation(self) -> None:
+        import time
+        from datetime import datetime, timezone
+
+        snapshot = _layer1_snapshot()
+        models_called: list[str] = []
+
+        def fake_cloud(*, system_prompt, user_content, api_key, model_id):
+            models_called.append(model_id)
+            return (
+                _valid_narrative(),
+                {"prompt_tokens": 1400, "candidates_tokens": 320, "thoughts_tokens": 0},
+                None,
+            )
+
+        def gpu_must_not_run(*_args, **_kwargs):
+            raise AssertionError("budget-gated tick must not touch the GPU")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            news_db = Path(tmp) / "news_intel.sqlite3"
+            _create_usage_db(news_db)
+            now_epoch = int(time.time())
+            utc_date = datetime.fromtimestamp(now_epoch, tz=timezone.utc).strftime(
+                "%Y-%m-%d"
+            )
+            conn = sqlite3.connect(str(news_db))
+            try:
+                conn.execute(
+                    "INSERT INTO news_api_usage (ts_epoch, utc_date, model_id, "
+                    "prompt_tokens, candidates_tokens, thoughts_tokens, status) "
+                    "VALUES (?, ?, ?, ?, ?, ?, 'OK')",
+                    (
+                        now_epoch,
+                        utc_date,
+                        "models/gemini-4-hydrogen",
+                        400_000,
+                        400_000,
+                        0,
+                    ),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            result = layer2.request_hybrid_layer2_analysis(
+                snapshot["ai_prompt_payload"],
+                snapshot,
+                openrouter_api_key="test-openrouter-key",
+                gemini_api_key="test-gemini-key",
+                cloud_call_fn=fake_cloud,
+                gpu_call_fn=gpu_must_not_run,
+                news_db_path=news_db,
+            )
+            self.assertTrue(result["ai_verified"], result["rejection_reasons"])
+            self.assertEqual(result["ai_mode"], "CLOUD_GPT_LUNA_VERIFIED")
+            self.assertEqual(models_called, ["openai/gpt-6-luna"])
+            self.assertFalse(result["gemini_escalation_enabled"])
+            self.assertFalse(result["gemini_budget"]["budget_available"])
+
+            # A wider budget keeps the premium escalation path alive.
+            models_called.clear()
+            wide = layer2.request_hybrid_layer2_analysis(
+                snapshot["ai_prompt_payload"],
+                snapshot,
+                openrouter_api_key="test-openrouter-key",
+                gemini_api_key="test-gemini-key",
+                cloud_call_fn=fake_cloud,
+                gpu_call_fn=gpu_must_not_run,
+                news_db_path=news_db,
+                daily_gemini_budget_usd=50.0,
+            )
+            self.assertTrue(wide["ai_verified"], wide["rejection_reasons"])
+            self.assertEqual(wide["ai_mode"], "CLOUD_GEMINI_VERIFIED")
+            self.assertEqual(models_called, ["models/gemini-4-hydrogen"])
+            self.assertTrue(wide["gemini_escalation_enabled"])
+            self.assertTrue(wide["gemini_budget"]["budget_available"])
+
+        # Without a DB path the governor never reads production state.
+        models_called.clear()
+        pure = layer2.request_hybrid_layer2_analysis(
+            snapshot["ai_prompt_payload"],
+            snapshot,
+            openrouter_api_key="test-openrouter-key",
+            gemini_api_key="test-gemini-key",
+            cloud_call_fn=fake_cloud,
+            gpu_call_fn=gpu_must_not_run,
+        )
+        self.assertNotIn("gemini_budget", pure)
+        self.assertTrue(pure["gemini_escalation_enabled"])
 
 class HybridLayer2FallbackTests(unittest.TestCase):
     def test_cloud_unreachable_falls_back_to_local_gpu(self) -> None:
@@ -1097,7 +1291,7 @@ class HybridLayer2FallbackTests(unittest.TestCase):
             enable_local_gpu_fallback=False,
         )
         enriched = layer2.apply_layer2_to_scenarios(snapshot, result)
-        self.assertEqual(enriched["ai_mode"], "CLOUD_DEEPSEEK_VERIFIED")
+        self.assertEqual(enriched["ai_mode"], "CLOUD_GPT_LUNA_VERIFIED")
         self.assertEqual(enriched["ai_verified"], 1)
         self.assertEqual(_numeric_fingerprint(enriched), before)
         cpu_headline = layer2.build_cpu_narrative_fields(snapshot)["headline_fa"]

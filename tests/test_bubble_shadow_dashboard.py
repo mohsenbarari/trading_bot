@@ -1752,6 +1752,18 @@ class PodScenariosDashboardTests(_ChartsDashboardCase):
                     "deepseek/deepseek-v4.1-flash-1017",
                 ),
                 ("CLOUD_GEMINI_VERIFIED", 1, "cloud_gemini", "models/gemini-4-hydrogen"),
+                (
+                    "CLOUD_GPT_LUNA_VERIFIED",
+                    1,
+                    "cloud_gpt_luna",
+                    "openai/gpt-6-luna",
+                ),
+                (
+                    "CLOUD_CLAUDE_HAIKU_VERIFIED",
+                    1,
+                    "cloud_claude_haiku",
+                    "anthropic/claude-haiku-5.5",
+                ),
                 ("CLOUD_AI_VERIFIED", 1, "cloud_ai", "cloud-router"),
                 ("GPU_AI_VERIFIED", 1, "local_gpu", "Qwen/Qwen2.5-3B-Instruct"),
                 ("CPU_ONLY_OFFLINE", 0, "cpu", ""),
@@ -1791,6 +1803,10 @@ class PodScenariosDashboardTests(_ChartsDashboardCase):
             )
             self.assertIn("هوش مصنوعی کلود تاییدشده (DeepSeek)", page)
             self.assertIn("هوش مصنوعی کلود تاییدشده (Gemini)", page)
+            self.assertIn("هوش مصنوعی کلود تاییدشده (GPT-6 Luna)", page)
+            self.assertIn("هوش مصنوعی کلود تاییدشده (Claude Haiku)", page)
+            self.assertIn("GPT-6 Luna ۲۴/۷", page)
+            self.assertIn("Claude Haiku 5.5 ۲۴/۷", page)
             self.assertIn("هوش مصنوعی کلود تاییدشده ۲۴/۷", page)
             self.assertIn("هوش مصنوعی GPU تاییدشده (RTX 3050 Ti)", page)
             self.assertIn("حالت پایدار CPU ۲۴/۷", page)
@@ -1810,6 +1826,259 @@ class PodScenariosDashboardTests(_ChartsDashboardCase):
                 check=False,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_pod_scenarios_shadow_bubble_second_opinion_and_postmortem(self) -> None:
+        shadow_doc = {
+            "available": True,
+            "last_run_utc": "2026-12-16T08:00:00+00:00",
+            "latest_by_role": {
+                "claude_haiku": {
+                    "pred_id": 7,
+                    "status": "VERIFIED",
+                    "model_id": "anthropic/claude-haiku-5.5",
+                    "market_regime": "CALM_RANGE",
+                    "ts_utc": "2026-12-16T08:00:00+00:00",
+                    "est_cost_usd": 0.00021,
+                    "bubble_dir_60m": "UP",
+                    "bubble_delta_bps_60m": 40.0,
+                    "herat_dir_60m": "UP",
+                    "herat_delta_toman_60m": 1000.0,
+                    "final_abshodeh_delta_toman_60m": 744827.59,
+                    "confidence_60m": 0.62,
+                    "parity_mismatch_bps_60m": 0.0,
+                    "bubble_dir_240m": "UP",
+                    "bubble_delta_bps_240m": 55.0,
+                    "herat_dir_240m": "UP",
+                    "herat_delta_toman_240m": 1500.0,
+                    "final_abshodeh_delta_toman_240m": 1067241.38,
+                    "confidence_240m": 0.55,
+                    "parity_mismatch_bps_240m": 0.0,
+                    "key_drivers_fa": "رشد دلار هرات",
+                    "invalidation_fa": "بازگشت حباب به زیر صفر",
+                    "analysis_fa": "هم‌سویی حباب و دلار هرات",
+                },
+                "gpt_luna": {
+                    "pred_id": 8,
+                    "status": "VERIFIED",
+                    "model_id": "openai/gpt-6-luna",
+                    "market_regime": "CALM_RANGE",
+                    "ts_utc": "2026-12-16T08:00:00+00:00",
+                    "est_cost_usd": 0.00019,
+                    "bubble_dir_60m": "DOWN",
+                    "bubble_delta_bps_60m": -100.0,
+                    "herat_dir_60m": "DOWN",
+                    "herat_delta_toman_60m": -5000.0,
+                    "final_abshodeh_delta_toman_60m": -2724137.93,
+                    "confidence_60m": 0.48,
+                    "parity_mismatch_bps_60m": 0.0,
+                    "bubble_dir_240m": "DOWN",
+                    "bubble_delta_bps_240m": -120.0,
+                    "herat_dir_240m": "DOWN",
+                    "herat_delta_toman_240m": -6000.0,
+                    "final_abshodeh_delta_toman_240m": -3096551.72,
+                    "confidence_240m": 0.44,
+                    "parity_mismatch_bps_240m": 0.0,
+                    "key_drivers_fa": "فشار فروش آبشده",
+                    "invalidation_fa": "عبور از مقاومت",
+                    "analysis_fa": "اصلاح حباب داخلی",
+                },
+            },
+            "recent_history": [],
+            "scorecard": [
+                {
+                    "role": "claude_haiku",
+                    "model_id": "anthropic/claude-haiku-5.5",
+                    "horizon_label": "60m",
+                    "total": 2,
+                    "settled": 2,
+                    "closed_skipped": 0,
+                    "bubble_dir_hit_pct": 100.0,
+                    "herat_dir_hit_pct": 50.0,
+                    "abshodeh_dir_hit_pct": 100.0,
+                    "mean_bubble_err_bps": 12.3,
+                    "mean_herat_err_toman": 1200.0,
+                    "mean_abshodeh_err_toman": 180000.0,
+                    "mean_layer1_err_toman": 400000.0,
+                    "beat_layer1_pct": 100.0,
+                },
+                {
+                    "role": "gpt_luna",
+                    "model_id": "openai/gpt-6-luna",
+                    "horizon_label": "60m",
+                    "total": 2,
+                    "settled": 1,
+                    "closed_skipped": 1,
+                    "bubble_dir_hit_pct": 0.0,
+                    "herat_dir_hit_pct": 0.0,
+                    "abshodeh_dir_hit_pct": 0.0,
+                    "mean_bubble_err_bps": 140.0,
+                    "mean_herat_err_toman": 6100.0,
+                    "mean_abshodeh_err_toman": 3320000.0,
+                    "mean_layer1_err_toman": 400000.0,
+                    "beat_layer1_pct": 0.0,
+                },
+            ],
+        }
+
+        postmortem_doc = {
+            "available": True,
+            "last_run_utc": "2026-12-16T09:00:00+00:00",
+            "status": "OK",
+            "headline_fa": "هفتهٔ پرنوسان و خطای جهت در افق ۲۴۰ دقیقه",
+            "top_failure_patterns": ["خطای جهت در افق ۲۴۰ دقیقه"],
+            "bubble_herat_challenger_verdict_fa": "چلنجر سایه در ۶۰ دقیقه بهتر از لایه ۱ بود",
+            "xau_strategist_diagnosis_fa": "تأخیر واکنش اونس به داده‌های کلان",
+            "calibration_actions": ["کاهش وزن پاد حباب در رژیم پرنوسان"],
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pod_dir = _create_pod_orchestrator_dir(Path(tmp) / "pod-orchestrator")
+            (pod_dir / "shadow_bubble_herat_latest.json").write_text(
+                json.dumps(shadow_doc, ensure_ascii=False), encoding="utf-8"
+            )
+            (pod_dir / "weekly_post_mortem_latest.json").write_text(
+                json.dumps(postmortem_doc, ensure_ascii=False), encoding="utf-8"
+            )
+            payload = load_pod_scenarios_payload(pod_dir)
+            self.assertTrue(payload["available"])
+            self.assertTrue(payload["shadow_bubble_herat"]["available"])
+            self.assertEqual(
+                payload["shadow_bubble_herat"]["latest_by_role"]["claude_haiku"][
+                    "pred_id"
+                ],
+                7,
+            )
+            self.assertEqual(
+                payload["shadow_bubble_herat"]["last_run_utc"],
+                "2026-12-16T08:00:00+00:00",
+            )
+            self.assertTrue(payload["weekly_post_mortem"]["available"])
+            self.assertEqual(
+                payload["weekly_post_mortem"]["headline_fa"],
+                postmortem_doc["headline_fa"],
+            )
+
+            payload["news_intel"] = {
+                "available": True,
+                "counts": {},
+                "budget": {"calls_today": 3, "daily_cap": 45},
+                "combined_shock_multiplier": 1.1,
+                "iran_news_pod": {},
+                "global_macro_news_pod": {},
+                "xau_strategist": {
+                    "available": True,
+                    "calls_today": 2,
+                    "daily_cap": 22,
+                    "last_run_utc": "2026-12-16T08:00:00+00:00",
+                    "macro_drivers": {
+                        "dxy": 99.1,
+                        "us10y": 4.25,
+                        "vix": 17.2,
+                        "cot_mm_net_pct_oi": 21.0,
+                    },
+                    "snapshot": {
+                        "anchor_mode": "SPOT_AND_MACRO",
+                        "spot_xau_usd": 3710.0,
+                        "tokenized_gold_usd": 3712.0,
+                        "weekend_gap_bps": 5.0,
+                        "headline_fa": "سرخط استراتژیست اونس",
+                        "reasoning_fa": "دلیل استراتژیست اونس",
+                        "prob_up": 0.5,
+                        "prob_range": 0.3,
+                        "prob_down": 0.2,
+                        "priced_in_verdict": "FRESH_CATALYST",
+                        "key_support_usd": 3650.0,
+                        "key_resistance_usd": 3800.0,
+                        "invalidation_usd": 3600.0,
+                    },
+                    "second_opinion": {
+                        "agreement_state": "CONFLICT",
+                        "second_bias_60m": "BEARISH",
+                        "second_bias_240m": "BEARISH",
+                        "second_confidence": 0.71,
+                        "conflict_note_fa": "تعارض روایت خبری با ساختار فنی",
+                    },
+                },
+                "hybrid_ai": {
+                    "gemini_budget": {
+                        "spend_today_usd": 0.42,
+                        "daily_budget_usd": 1.15,
+                        "remaining_usd": 0.73,
+                        "budget_available": True,
+                        "monthly_est_usd": 12.6,
+                        "calls_today": 9,
+                    }
+                },
+                "scorecard": [],
+                "theme_sensitivity": [],
+                "recent_feed": [],
+            }
+
+            page = render_pod_scenarios_page(
+                "/estimate/pod-scenarios/data.json", payload
+            )
+
+        self.assertIn("pod-xau-neon-panel", page)
+        self.assertIn("داور مستقل ثانویه (Claude Haiku 5.5)", page)
+        self.assertIn("CONFLICT", page)
+        self.assertIn("یادداشت تعارض", page)
+        self.assertIn("تعارض روایت خبری با ساختار فنی", page)
+
+        self.assertIn("pod-shadow-bubble-panel", page)
+        self.assertIn(
+            "⚖️ رقابت سایهٔ حباب و هرات (Claude Haiku vs GPT-6 Luna vs لایه ۱)", page
+        )
+        self.assertIn("Claude Haiku 5.5", page)
+        self.assertIn("GPT-6 Luna", page)
+        self.assertIn("بهتر از لایه ۱", page)
+        self.assertIn("گیج بودجهٔ اعتبار رایگان Gemini 4", page)
+
+        self.assertIn("pod-weekly-postmortem-panel", page)
+        self.assertIn("🧾 پست‌مورتم هفتگی (Gemini 4 Hydrogen)", page)
+        self.assertIn(postmortem_doc["headline_fa"], page)
+        self.assertIn(postmortem_doc["calibration_actions"][0], page)
+        self.assertIn(postmortem_doc["bubble_herat_challenger_verdict_fa"], page)
+
+        self.assertEqual(page.count("</script>"), 1)
+        node = shutil.which("node")
+        if not node:
+            return
+        script = page.split("<script>", 1)[1].split("</script>", 1)[0]
+        script_dir = Path(tempfile.mkdtemp(prefix="pod-shadow-js-"))
+        self.addCleanup(shutil.rmtree, script_dir, True)
+        script_path = script_dir / "shadow.js"
+        script_path.write_text(script, encoding="utf-8")
+        result = subprocess.run(
+            [node, "--check", str(script_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_shadow_bubble_reader_falls_back_to_db_and_fails_open(self) -> None:
+        from core.market_intelligence.shadow_bubble_herat_predictor import (
+            init_shadow_bubble_schema,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_only_dir = Path(tmp) / "db-only"
+            db_only_dir.mkdir()
+            init_shadow_bubble_schema(db_only_dir / "shadow_bubble_herat.sqlite3")
+            payload = load_pod_scenarios_payload(db_only_dir)
+            self.assertTrue(payload["shadow_bubble_herat"]["available"])
+            self.assertIsNone(
+                payload["shadow_bubble_herat"]["latest_by_role"]["claude_haiku"]
+            )
+            self.assertEqual(payload["shadow_bubble_herat"]["scorecard"], [])
+            self.assertFalse(payload["weekly_post_mortem"]["available"])
+
+            empty_dir = Path(tmp) / "empty"
+            empty_dir.mkdir()
+            empty_payload = load_pod_scenarios_payload(empty_dir)
+            self.assertFalse(empty_payload["shadow_bubble_herat"]["available"])
+            self.assertFalse(empty_payload["weekly_post_mortem"]["available"])
+
 
     def test_pod_scenarios_market_closed_badge_and_script(self) -> None:
         from core.market_intelligence.pod_dashboard_reader import STATUS_LABELS_FA
