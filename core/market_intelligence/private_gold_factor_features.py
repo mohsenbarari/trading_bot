@@ -1487,20 +1487,13 @@ class _ExternalCausalState:
 
     def herat_primary(self, cutoff: float) -> tuple[float, float]:
         tomorrow = self._values.get("HERAT_TOMORROW")
-        if tomorrow is not None and cutoff - tomorrow[1] <= HERAT_FRESH_SECONDS:
+        if tomorrow is None:
+            return 0.0, 0.0
+        if cutoff - tomorrow[1] <= HERAT_FRESH_SECONDS:
             return tomorrow[0], tomorrow[1]
-        today = self._values.get("HERAT_TODAY")
-        if today is not None and cutoff - today[1] <= HERAT_FRESH_SECONDS:
-            return today[0], today[1]
-        best_value = 0.0
-        best_ts = 0.0
-        for series in ("HERAT_TOMORROW", "HERAT_TODAY"):
-            item = self._values.get(series)
-            if item is None or cutoff - item[1] > EXTERNAL_MAX_STALENESS_SECONDS:
-                continue
-            if item[1] > best_ts:
-                best_value, best_ts = item[0], item[1]
-        return best_value, best_ts
+        if cutoff - tomorrow[1] > EXTERNAL_MAX_STALENESS_SECONDS:
+            return 0.0, 0.0
+        return tomorrow[0], tomorrow[1]
 
     def xau_effective(self, cutoff: float) -> tuple[float, float]:
         xau = self._values.get("XAUUSD")
@@ -1525,10 +1518,6 @@ class _ExternalCausalState:
         tomorrow = self._values.get("HERAT_TOMORROW")
         if tomorrow is not None and cutoff - tomorrow[1] <= HERAT_FRESH_SECONDS:
             return tomorrow[0], tomorrow[1]
-        today = self._values.get("HERAT_TODAY")
-        if today is not None and cutoff - today[1] <= HERAT_FRESH_SECONDS:
-            carry_factor = math.exp(self.carry_bps / BPS)
-            return today[0] * carry_factor, today[1]
         usdt = self._values.get("USDT_TOMAN")
         if (
             usdt is not None

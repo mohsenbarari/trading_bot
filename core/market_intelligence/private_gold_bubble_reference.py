@@ -21,8 +21,9 @@ from core.market_intelligence.private_gold_factor_features import (
 )
 
 
-BUBBLE_REFERENCE_POLICY = "last_xau_max_last_herat_today_tomorrow"
-REFERENCE_SERIES = frozenset({"XAUUSD", "HERAT_TODAY", "HERAT_TOMORROW"})
+BUBBLE_REFERENCE_POLICY = "last_xau_last_herat_tomorrow"
+LEGACY_BUBBLE_REFERENCE_POLICIES = frozenset({"last_xau_max_last_herat_today_tomorrow"})
+REFERENCE_SERIES = frozenset({"XAUUSD", "HERAT_TOMORROW"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,12 +33,7 @@ class BubbleReference:
 
     @classmethod
     def from_quotes(cls, latest: Mapping[str, ExternalQuoteTick]) -> BubbleReference:
-        today = latest.get("HERAT_TODAY")
-        tomorrow = latest.get("HERAT_TOMORROW")
-        selected = today if today is not None and (
-            tomorrow is None or today.price > tomorrow.price
-        ) else tomorrow
-        return cls(latest.get("XAUUSD"), selected)
+        return cls(latest.get("XAUUSD"), latest.get("HERAT_TOMORROW"))
 
     @property
     def parity_toman(self) -> float:

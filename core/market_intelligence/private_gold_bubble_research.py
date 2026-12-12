@@ -140,9 +140,9 @@ def _reference_and_market_features(
 
     xau = values["XAUUSD"]
     tomorrow, today = values["HERAT_TOMORROW"], values["HERAT_TODAY"]
-    use_today = np.isfinite(today) & (~np.isfinite(tomorrow) | (today > tomorrow))
-    selected = np.fmax(tomorrow, today)
-    selected_age = np.where(use_today, ages["HERAT_TODAY"], ages["HERAT_TOMORROW"])
+    use_today = np.zeros(grid.size, dtype=bool)
+    selected = tomorrow
+    selected_age = ages["HERAT_TOMORROW"]
     parity = xau * selected / OUNCE_TO_MESGHAL_705
     reference = ReferenceSeries(
         parity[indexes], xau[indexes], selected[indexes], ages["XAUUSD"][indexes],
@@ -785,7 +785,7 @@ def run_bubble_study(
             "formula": "10000 * log(channel_price_toman / observed_parity_toman)",
             "outcome": "future_minus_origin_log_bubble_bps",
             "reference_policy": BUBBLE_REFERENCE_POLICY,
-            "parity_inputs": {"gold": "last_XAUUSD", "dollar": "max(last_HERAT_TODAY,last_HERAT_TOMORROW)"},
+            "parity_inputs": {"gold": "last_XAUUSD", "dollar": "last_HERAT_TOMORROW"},
             "availability_clock": "max(source_availability, local_insert, occurrence)",
             "external_feature_lags": "wall_clock_direct_quotes",
         },

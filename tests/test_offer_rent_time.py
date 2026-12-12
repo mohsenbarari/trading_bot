@@ -583,5 +583,94 @@ class ThreeArmEndToEndTests(unittest.TestCase):
             self.assertIn(column, frame.columns)
 
 
+PARITY_BASE_EPOCH = _tehran_epoch(2026, 5, 6, 10, 0)
+LATE_XAU = 3_730.16
+LIVE_HERAT_TOMORROW = 285_200.0
+STALE_HERAT_TODAY = 289_500.0
+STALE_HERAT_UNSPECIFIED = 292_000.0
+
+
+def _write_parity_fixture(
+    tmpdir: Path, *, include_tomorrow: bool = True
+) -> tuple[Path, Path]:
+    """Offers next to a live ``HERAT_TOMORROW`` and stale higher Herat marks."""
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    base = PARITY_BASE_EPOCH
+    occurred = [float(base + offset) for offset in (60, 120, 240, 360, 420)]
+    quote_rows = [
+        (base - 60, "XAUUSD", LATE_XAU),
+        (base - 2 * 86_400, "HERAT_TODAY", STALE_HERAT_TODAY),
+        (base - 2 * 86_400 + 30, "HERAT_UNSPECIFIED", STALE_HERAT_UNSPECIFIED),
+    ]
+    if include_tomorrow:
+        quote_rows.append((base - 45, "HERAT_TOMORROW", LIVE_HERAT_TOMORROW))
+    quote_rows.sort(key=lambda row: row[0])
+    offers = pa.table(
+        {
+            "occurred_epoch": pa.array(occurred, pa.float64()),
+            "available_epoch": pa.array([moment + 2.0 for moment in occurred], pa.float64()),
+            "persisted_epoch": pa.array([moment + 3.0 for moment in occurred], pa.float64()),
+            "source_sequence": pa.array(list(range(1, len(occurred) + 1)), pa.int64()),
+            "trade_form": pa.array(["PAPER_NORMAL"] * len(occurred), pa.string()),
+            "settlement": pa.array(["TOMORROW"] * len(occurred), pa.string()),
+            "side": pa.array(["BUY", "SELL", "BUY", "SELL", "BUY"], pa.string()),
+            "raw_price_toman": pa.array(
+                [120_000_000.0, 120_100_000.0, 120_050_000.0, 120_200_000.0, 120_150_000.0],
+                pa.float64(),
+            ),
+            "quantity": pa.array([1.0] * len(occurred), pa.float64()),
+            "is_ml_spot_eligible": pa.array([True] * len(occurred), pa.bool_()),
+            "is_conditional": pa.array([False] * len(occurred), pa.bool_()),
+            "quality_state": pa.array(["ELIGIBLE"] * len(occurred), pa.string()),
+        }
+    )
+    quotes = pa.table(
+        {
+            "occurred_epoch": pa.array([float(row[0]) for row in quote_rows], pa.float64()),
+            "available_epoch": pa.array(
+                [float(row[0]) + 2.0 for row in quote_rows], pa.float64()
+            ),
+            "persisted_epoch": pa.array(
+                [float(row[0]) + 3.0 for row in quote_rows], pa.float64()
+            ),
+            "series": pa.array([row[1] for row in quote_rows], pa.string()),
+            "price": pa.array([row[2] for row in quote_rows], pa.float64()),
+        }
+    )
+    offers_path = tmpdir / "parity-offers.parquet"
+    quotes_path = tmpdir / "parity-quotes.parquet"
+    pq.write_table(offers, offers_path)
+    pq.write_table(quotes, quotes_path)
+    return offers_path, quotes_path
+
+
+class OfferRentParityPolicyTests(unittest.TestCase):
+    """The offer-rent parity joins the live ``HERAT_TOMORROW`` mark only."""
+
+    def _stream(self, *, include_tomorrow: bool = True):
+        tmpdir = Path(tempfile.mkdtemp(prefix="offer-rent-parity-"))
+        self.addCleanup(shutil.rmtree, tmpdir, ignore_errors=True)
+        offers_path, quotes_path = _write_parity_fixture(
+            tmpdir, include_tomorrow=include_tomorrow
+        )
+        return stream_mod.load_offer_stream(offers_path, quotes_path)
+
+    def test_stream_parity_uses_only_the_live_herat_tomorrow_mark(self) -> None:
+        stream = self._stream()
+        expected = stream_mod.parity_price_toman(LATE_XAU, LIVE_HERAT_TOMORROW)
+        self.assertNotEqual(
+            expected, stream_mod.parity_price_toman(LATE_XAU, STALE_HERAT_TODAY)
+        )
+        np.testing.assert_allclose(stream.parity_toman, expected)
+
+    def test_stream_parity_is_zero_without_herat_tomorrow(self) -> None:
+        stream = self._stream(include_tomorrow=False)
+        np.testing.assert_array_equal(stream.parity_toman, 0.0)
+        self.assertTrue(np.isnan(stream.offer_bubble_bps).all())
+
+
 if __name__ == "__main__":
     unittest.main()

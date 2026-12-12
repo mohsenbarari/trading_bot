@@ -22,6 +22,7 @@ import numpy as np
 from core.market_intelligence import bubble_lab_calendar as cal
 from core.market_intelligence import bubble_lab_models as lab_models
 from core.market_intelligence import bubble_lab_patterns as lab_patterns
+from core.market_intelligence import bubble_lab_tape as tape_mod
 from core.market_intelligence.bubble_lab_tape import (
     DESPIKE_CLEAN,
     FLAG_CROSSED,
@@ -151,6 +152,79 @@ def synthetic_parquet(tmpdir: Path) -> tuple[Path, Path]:
     pq.write_table(offers, offers_path)
     pq.write_table(quotes, quotes_path)
     return offers_path, quotes_path
+
+LATE_XAU = 3_730.16
+LIVE_HERAT_TOMORROW = 285_200.0
+EARLIER_HERAT_TOMORROW = 284_000.0
+STALE_HERAT_TODAY = 289_500.0
+STALE_HERAT_UNSPECIFIED = 292_000.0
+PARITY_BASE_EPOCH = tehran_epoch(2026, 5, 6, 10, 0)
+
+
+def parity_parquet(
+    tmpdir: Path, *, include_tomorrow: bool = True
+) -> tuple[Path, Path]:
+    """Two 5m bars whose only live dollar leg is ``HERAT_TOMORROW``.
+
+    The higher ``HERAT_TODAY`` (289,500) and ``HERAT_UNSPECIFIED`` (292,000)
+    marks are two days old, so the legacy ``max(HERAT_TODAY, HERAT_TOMORROW)``
+    rule would have selected them and inflated the parity by ~1.7M Toman.
+    """
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    base = PARITY_BASE_EPOCH
+    occurred = [float(base + offset) for offset in (60, 120, 240, 360, 420)]
+    sides = ["BUY", "SELL", "BUY", "SELL", "BUY"]
+    prices = [
+        120_000_000.0, 120_100_000.0, 120_050_000.0, 120_200_000.0, 120_150_000.0,
+    ]
+    quote_rows = [
+        (base - 1_800, "XAUUSD", LATE_XAU),
+        (base - 2 * 86_400, "HERAT_TODAY", STALE_HERAT_TODAY),
+        (base - 2 * 86_400 + 30, "HERAT_UNSPECIFIED", STALE_HERAT_UNSPECIFIED),
+    ]
+    if include_tomorrow:
+        quote_rows.append((base - 1_200, "HERAT_TOMORROW", EARLIER_HERAT_TOMORROW))
+        quote_rows.append((base - 45, "HERAT_TOMORROW", LIVE_HERAT_TOMORROW))
+    quote_rows.sort(key=lambda row: row[0])
+    offers = pa.table(
+        {
+            "occurred_epoch": pa.array(occurred, pa.float64()),
+            "available_epoch": pa.array([moment + 2.0 for moment in occurred], pa.float64()),
+            "persisted_epoch": pa.array([moment + 3.0 for moment in occurred], pa.float64()),
+            "source_sequence": pa.array(list(range(1, len(occurred) + 1)), pa.int64()),
+            "trade_form": pa.array(["PAPER_NORMAL"] * len(occurred), pa.string()),
+            "settlement": pa.array(["TOMORROW"] * len(occurred), pa.string()),
+            "side": pa.array(sides, pa.string()),
+            "raw_price_toman": pa.array(prices, pa.float64()),
+            "quantity": pa.array([1.0] * len(occurred), pa.float64()),
+            "is_ml_spot_eligible": pa.array([True] * len(occurred), pa.bool_()),
+            "is_conditional": pa.array([False] * len(occurred), pa.bool_()),
+            "quality_state": pa.array(["ELIGIBLE"] * len(occurred), pa.string()),
+        }
+    )
+    quotes = pa.table(
+        {
+            "occurred_epoch": pa.array([float(row[0]) for row in quote_rows], pa.float64()),
+            "available_epoch": pa.array(
+                [float(row[0]) + 2.0 for row in quote_rows], pa.float64()
+            ),
+            "persisted_epoch": pa.array(
+                [float(row[0]) + 3.0 for row in quote_rows], pa.float64()
+            ),
+            "series": pa.array([row[1] for row in quote_rows], pa.string()),
+            "price": pa.array([row[2] for row in quote_rows], pa.float64()),
+        }
+    )
+    offers_path = tmpdir / "parity-offers.parquet"
+    quotes_path = tmpdir / "parity-quotes.parquet"
+    pq.write_table(offers, offers_path)
+    pq.write_table(quotes, quotes_path)
+    return offers_path, quotes_path
+
+
 
 _SHARED: dict[str, object] = {}
 
@@ -1151,6 +1225,52 @@ class ModelHarnessTests(unittest.TestCase):
         )
 
 
+class ParityPolicyTests(unittest.TestCase):
+    """The parity/bubble dollar leg is the live ``HERAT_TOMORROW`` mark only."""
+
+    def _paths(self, *, include_tomorrow: bool = True) -> tuple[Path, Path]:
+        tmpdir = Path(tempfile.mkdtemp(prefix="bubble-lab-parity-"))
+        self.addCleanup(shutil.rmtree, tmpdir, ignore_errors=True)
+        return parity_parquet(tmpdir, include_tomorrow=include_tomorrow)
+
+    def test_parity_uses_the_live_herat_tomorrow_mark_only(self) -> None:
+        offers_path, quotes_path = self._paths()
+        expected = tape_mod.parity_price_toman(LATE_XAU, LIVE_HERAT_TOMORROW)
+        self.assertEqual(tape_mod.PARITY_POLICY, "last_xau_last_herat_tomorrow")
+        self.assertNotEqual(
+            expected, tape_mod.parity_price_toman(LATE_XAU, STALE_HERAT_TODAY)
+        )
+        tape = build_unified_event_tape(offers_path, quotes_path)
+        np.testing.assert_allclose(tape.parity_toman, expected)
+        dataset = build_lab_bar_dataset(tape)
+        np.testing.assert_allclose(dataset.parity_price_toman, expected)
+        features, parity, _gold, herat = tape_mod._quote_block(
+            tape, dataset.bar_end_epoch
+        )
+        np.testing.assert_allclose(parity, expected)
+        np.testing.assert_allclose(herat, LIVE_HERAT_TOMORROW)
+        np.testing.assert_allclose(
+            features["herat_age_seconds"],
+            dataset.bar_end_epoch - (PARITY_BASE_EPOCH - 45),
+        )
+        lagged = tape_mod.BPS * math.log(LIVE_HERAT_TOMORROW / EARLIER_HERAT_TOMORROW)
+        np.testing.assert_allclose(features["parity_ret_15m_bps"], lagged)
+
+    def test_missing_herat_tomorrow_never_falls_back_to_stale_marks(self) -> None:
+        offers_path, quotes_path = self._paths(include_tomorrow=False)
+        tape = build_unified_event_tape(offers_path, quotes_path)
+        np.testing.assert_array_equal(tape.parity_toman, 0.0)
+        self.assertTrue(np.isnan(tape.offer_bubble_bps).all())
+        dataset = build_lab_bar_dataset(tape)
+        np.testing.assert_array_equal(dataset.parity_price_toman, 0.0)
+        features, parity, _gold, herat = tape_mod._quote_block(
+            tape, dataset.bar_end_epoch
+        )
+        np.testing.assert_array_equal(parity, 0.0)
+        self.assertTrue(np.isnan(herat).all())
+        np.testing.assert_array_equal(features["herat_age_seconds"], 86_400.0)
+        np.testing.assert_array_equal(features["usdt_herat_spread_bps"], 0.0)
+
+
 if __name__ == "__main__":
     unittest.main()
-

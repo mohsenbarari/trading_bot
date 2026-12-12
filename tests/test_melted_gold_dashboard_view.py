@@ -553,7 +553,7 @@ class MeltedGoldViewHierarchyTests(unittest.TestCase):
             "پایان کندل ",
             "حباب نسبت به مرجع",
             "قیمت کاغذ فردا",
-            "ارزش برابری · با هرات روز",
+            "ارزش برابری · با هرات فردا",
             "سن اونس ",
             "سن هرات ",
         ):
@@ -569,7 +569,7 @@ class MeltedGoldViewHierarchyTests(unittest.TestCase):
             center.index('id="mg-observed-bubble"'),
             center.index("پیش‌بینی زندهٔ آب‌شده در این لحظه"),
         )
-        self.assertIn("ارزش برابری · با هرات روز", center)
+        self.assertIn("ارزش برابری · با هرات فردا", center)
 
     def test_bubble_study_is_collapsed_and_still_carries_its_evidence(self) -> None:
         center = self._center()
@@ -587,6 +587,29 @@ class MeltedGoldViewHierarchyTests(unittest.TestCase):
             "پژوهشی",
         ):
             self.assertIn(marker, study)
+
+    def test_bubble_study_announces_the_herat_tomorrow_only_reference(self) -> None:
+        center = self._center()
+        study = center[
+            center.index('id="mg-bubble"') : center.index('id="private-gold-research"')
+        ]
+        self.assertIn(
+            "مرجع از آخرین مظنهٔ اونس و آخرین نرخ هرات فردایی به دست می‌آید.", study
+        )
+        self.assertNotIn("بزرگ‌ترِ آخرین نرخ‌های روز و فردای هرات", study)
+        self.assertNotIn("هرات روز در", study)
+        self.assertIn("ادامهٔ آخرین نرخ در ۶ کندل", study)
+
+    def test_legacy_bubble_study_keeps_its_documented_reference(self) -> None:
+        legacy = copy.deepcopy(BUBBLE_DISPLAY)
+        legacy["reference_policy"] = "last_xau_max_last_herat_today_tomorrow"
+        center = self._center(bubble=legacy)
+        study = center[
+            center.index('id="mg-bubble"') : center.index('id="private-gold-research"')
+        ]
+        self.assertIn("بزرگ‌ترِ آخرین نرخ‌های روز و فردای هرات", study)
+        self.assertIn("هرات روز در ۶۰ کندل", study)
+        self.assertNotIn("آخرین نرخ هرات فردایی", study)
 
     def test_share_thresholds_are_percentages_and_raw_bp_labels_never_render(self) -> None:
         center = self._center()
@@ -616,7 +639,7 @@ OBSERVED_BUBBLE = {
     "gold_usd": 4_000.0,
     "gold_age_seconds": 3_600,
     "herat_toman": 150_000,
-    "herat_series": "HERAT_TODAY",
+    "herat_series": "HERAT_TOMORROW",
     "herat_age_seconds": 120,
 }
 
@@ -625,6 +648,7 @@ BUBBLE_DISPLAY = {
     "direct_bars": 120,
     "price_bars": 480,
     "observed_policy": True,
+    "reference_policy": BUBBLE_REFERENCE_POLICY,
     "today_bars": 60,
     "carried_bars": 6,
     "candidate_columns": 3_037,

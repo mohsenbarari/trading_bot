@@ -22,7 +22,11 @@ from core.market_intelligence.private_gold_bubble_features import (  # noqa: F40
     build_market_candidates,
     extract_book_seeds,
 )
-from core.market_intelligence.private_gold_bubble_reference import bubble_reference_at, latest_observed_bubble
+from core.market_intelligence.private_gold_bubble_reference import (
+    BubbleReference,
+    bubble_reference_at,
+    latest_observed_bubble,
+)
 from core.market_intelligence.private_gold_bubble_research import (
     BUBBLE_REPORT_SCHEMA,
     BubbleLabels,
@@ -169,7 +173,7 @@ def test_factor_quarters_compare_only_within_the_same_bubble_level_band():
     assert negative["low"]["transition_rates"]["MORE_NEGATIVE"] == 1
 
 
-def test_observed_anchor_carries_last_close_and_selects_the_higher_herat_market():
+def test_observed_anchor_carries_last_close_and_pins_herat_tomorrow():
     quotes = [
         ExternalQuoteTick(START - 120, START - 110, "XAUUSD", 2_000),
         ExternalQuoteTick(START - 170, START + 10, "XAUUSD", 2_100),
@@ -184,12 +188,34 @@ def test_observed_anchor_carries_last_close_and_selects_the_higher_herat_market(
     times = np.asarray([START, START + 25, START + 40, START + 60, START + 1_300, START + 172_800])
     reference, features = _reference_and_market_features(times, quotes)
     np.testing.assert_array_equal(reference.gold_usd, [2_000, 2_000, 2_000, 2_020, 2_020, 2_020])
-    np.testing.assert_array_equal(reference.herat_toman, [150_000, 150_000, 150_000, 160_000, 160_000, 150_000])
+    np.testing.assert_array_equal(reference.herat_toman, [150_000] * 6)
+    assert not reference.herat_today.any()
     assert reference.herat_age[-1] > 1_200
     assert reference.parity[-1] == parity_price_toman(2_020, 150_000)
     assert features["herat_unspecified_age_s"][-1] == 172_180
     for row, origin in enumerate(times):
         assert bubble_reference_at(origin, reversed(quotes)).parity_toman == reference.parity[row]
+
+
+def test_bubble_reference_never_falls_back_to_herat_today_or_unspecified():
+    quotes = (
+        ExternalQuoteTick(START - 120, START - 110, "XAUUSD", 2_000),
+        ExternalQuoteTick(START - 100, START - 90, "HERAT_TODAY", 160_000),
+        ExternalQuoteTick(START - 95, START - 85, "HERAT_UNSPECIFIED", 170_000),
+    )
+    latest = {"XAUUSD": quotes[0], "HERAT_TODAY": quotes[1], "HERAT_UNSPECIFIED": quotes[2]}
+    reference = BubbleReference.from_quotes(latest)
+    assert reference.herat is None
+    assert reference.parity_toman == 0.0
+    assert bubble_reference_at(START, quotes).parity_toman == 0.0
+    offers = tuple(
+        ScrubbedOfferTick(
+            START + offset, START + offset, "PAPER_NORMAL", "TOMORROW", side, price,
+            quantity=3, is_ml_spot_eligible=True,
+        )
+        for offset, side, price in ((5, "BUY", 34_000_000), (15, "SELL", 34_100_000))
+    )
+    assert latest_observed_bubble(START + 450, offers, quotes) is None
 
 
 def _offer(offset, *, available=None, trade_form="PAPER_NORMAL", side="BUY", price=34_000_000):
@@ -214,11 +240,11 @@ def test_observed_bubble_uses_a_closed_bar_even_after_legacy_reference_expiry():
     assert dataset.bar_end_epoch == (START + 300,)
     assert live is not None
     assert live["channel_price_toman"] == dataset.bar_price_toman[0] == 34_000_000
-    assert live["parity_toman"] == dataset.parity_price_toman[0] == parity_price_toman(2_000, 155_000)
-    assert live["herat_series"] == "HERAT_TODAY"
+    assert live["parity_toman"] == dataset.parity_price_toman[0] == parity_price_toman(2_000, 150_000)
+    assert live["herat_series"] == "HERAT_TOMORROW"
     assert live["gold_age_seconds"] > 259_200
     rendered = render_melted_gold_forecast_center({"status": "NO_DATA", "observed_bubble": live}, None)
-    assert 'id="mg-observed-bubble"' in rendered and "ارزش برابری · با هرات روز" in rendered
+    assert 'id="mg-observed-bubble"' in rendered and "ارزش برابری · با هرات فردا" in rendered
 
 
 def test_unknown_herat_settlement_is_preserved_as_a_separate_input(tmp_path):
@@ -630,6 +656,33 @@ def _bubble_report_document() -> dict:
             }
         },
     }
+
+
+def test_legacy_and_tomorrow_only_bubble_reports_both_load_as_observed(tmp_path):
+    from core.market_intelligence.private_gold_bubble_reference import (
+        BUBBLE_REFERENCE_POLICY,
+        LEGACY_BUBBLE_REFERENCE_POLICIES,
+    )
+
+    document = _bubble_report_document()
+    document["coverage"]["observed_reference_bars"] = 140
+    path = Path(tmp_path) / "bubble.json"
+    document["target"]["reference_policy"] = BUBBLE_REFERENCE_POLICY
+    path.write_text(json.dumps(document), encoding="utf-8")
+    fresh = load_bubble_display(path)
+    assert fresh is not None
+    assert fresh["observed_policy"] is True
+    assert fresh["reference_policy"] == BUBBLE_REFERENCE_POLICY
+    assert fresh["direct_bars"] == 140
+
+    legacy_policy = next(iter(LEGACY_BUBBLE_REFERENCE_POLICIES))
+    document["target"]["reference_policy"] = legacy_policy
+    path.write_text(json.dumps(document), encoding="utf-8")
+    legacy = load_bubble_display(path)
+    assert legacy is not None
+    assert legacy["observed_policy"] is True
+    assert legacy["reference_policy"] == legacy_policy
+    assert legacy["direct_bars"] == 140
 
 
 class MeltedGoldDashboardOrderTests(unittest.TestCase):

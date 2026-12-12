@@ -629,7 +629,9 @@ class LiveIntelligenceEngineTests(unittest.TestCase):
                 price_unit="USD_PER_TROY_OUNCE",
             )
             upsert_observation(self._connection, replace(candidate, event_type="TRADE"))
-        for term, price in (("TODAY", 119_100.0), ("UNKNOWN", 145_000.0)):
+        for term, price in (
+            ("TOMORROW", 119_100.0), ("TODAY", 135_000.0), ("UNKNOWN", 145_000.0),
+        ):
             candidate = _external_quote(
                 key=f"herat-latest-{term}", moment=BASE_MOMENT - timedelta(seconds=4),
                 instrument="USD_HERAT", price=price, price_unit="TOMAN_PER_USD",
@@ -653,7 +655,7 @@ class LiveIntelligenceEngineTests(unittest.TestCase):
         self.assertEqual(bubble["gold_usd"], 4_000)
         self.assertEqual(bubble["gold_age_seconds"], 345_600)
         self.assertEqual(bubble["herat_toman"], 119_100)
-        self.assertEqual(bubble["herat_series"], "HERAT_TODAY")
+        self.assertEqual(bubble["herat_series"], "HERAT_TOMORROW")
         clock.return_value = 5
         engine._refresh((BASE_MOMENT + timedelta(hours=2)).timestamp())
         self.assertFalse(engine._bubble_quote_ids)

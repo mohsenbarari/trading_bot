@@ -319,14 +319,8 @@ def load_offer_stream(
     xau, _ = asof_quote(quote_grid["XAUUSD"], known)
     paxg, _ = asof_quote(quote_grid["PAXG"], known)
     gold_usd = np.where(np.isfinite(xau), xau, paxg)
-    today, _ = asof_quote(quote_grid["HERAT_TODAY"], known)
     tomorrow, _ = asof_quote(quote_grid["HERAT_TOMORROW"], known)
-    unspecified, _ = asof_quote(quote_grid["HERAT_UNSPECIFIED"], known)
-    herat = np.where(
-        np.isfinite(today) & (~np.isfinite(tomorrow) | (today > tomorrow)),
-        today,
-        np.where(np.isfinite(tomorrow), tomorrow, unspecified),
-    )
+    herat = tomorrow
     parity = np.asarray(
         [parity_price_toman(float(g), float(h)) for g, h in zip(gold_usd, herat)],
         dtype=np.float64,

@@ -155,7 +155,7 @@ EXTERNAL_PRICE_BOUNDS: dict[str, tuple[float, float]] = {
 MESGHAL_705_FINE_GRAMS = 4.6083 * 0.705
 TROY_OUNCE_GRAMS = 31.1034768
 OUNCE_TO_MESGHAL_705 = TROY_OUNCE_GRAMS / MESGHAL_705_FINE_GRAMS
-PARITY_POLICY = "last_xau_max_last_herat_today_tomorrow"
+PARITY_POLICY = "last_xau_last_herat_tomorrow"
 
 
 def parity_price_toman(xau_eff_usd: float, fx_eff_toman: float) -> float:
@@ -718,14 +718,8 @@ def build_unified_event_tape(
     xau, xau_idx = asof_quote(quote_grid["XAUUSD"], known)
     paxg, paxg_idx = asof_quote(quote_grid["PAXG"], known)
     gold_usd = np.where(np.isfinite(xau), xau, paxg)
-    today, today_idx = asof_quote(quote_grid["HERAT_TODAY"], known)
-    tomorrow, tomorrow_idx = asof_quote(quote_grid["HERAT_TOMORROW"], known)
-    unspecified, unspecified_idx = asof_quote(quote_grid["HERAT_UNSPECIFIED"], known)
-    herat = np.where(
-        np.isfinite(today) & (~np.isfinite(tomorrow) | (today > tomorrow)),
-        today,
-        np.where(np.isfinite(tomorrow), tomorrow, unspecified),
-    )
+    tomorrow, _ = asof_quote(quote_grid["HERAT_TOMORROW"], known)
+    herat = tomorrow
     parity = np.asarray(
         [parity_price_toman(float(g), float(h)) for g, h in zip(gold_usd, herat)],
         dtype=np.float64,
@@ -1004,24 +998,16 @@ def _quote_block(
 
     xau, xau_stamp = series("XAUUSD")
     paxg, paxg_stamp = series("PAXG")
-    today, today_stamp = series("HERAT_TODAY")
+    today, _ = series("HERAT_TODAY")
     tomorrow, tomorrow_stamp = series("HERAT_TOMORROW")
-    unspecified, unspecified_stamp = series("HERAT_UNSPECIFIED")
     usdt, usdt_stamp = series("USDT_TOMAN")
     union, _ = series("GOLD_UNION")
     aggregate, _ = series("GOLD_AGGREGATE")
 
     gold = np.where(np.isfinite(xau), xau, paxg)
     gold_stamp = np.where(np.isfinite(xau), xau_stamp, paxg_stamp)
-    use_today = np.isfinite(today) & (~np.isfinite(tomorrow) | (today > tomorrow))
-    herat = np.where(
-        use_today, today, np.where(np.isfinite(tomorrow), tomorrow, unspecified)
-    )
-    herat_stamp = np.where(
-        use_today,
-        today_stamp,
-        np.where(np.isfinite(tomorrow), tomorrow_stamp, unspecified_stamp),
-    )
+    herat = tomorrow
+    herat_stamp = tomorrow_stamp
     parity = np.asarray(
         [parity_price_toman(float(g), float(h)) for g, h in zip(gold, herat)],
         dtype=np.float64,
@@ -1035,11 +1021,7 @@ def _quote_block(
         xau_lag = lagged("XAUUSD", seconds)
         paxg_lag = lagged("PAXG", seconds)
         g = np.where(np.isfinite(xau_lag), xau_lag, paxg_lag)
-        td = lagged("HERAT_TODAY", seconds)
-        tm = lagged("HERAT_TOMORROW", seconds)
-        un = lagged("HERAT_UNSPECIFIED", seconds)
-        use_td = np.isfinite(td) & (~np.isfinite(tm) | (td > tm))
-        h = np.where(use_td, td, np.where(np.isfinite(tm), tm, un))
+        h = lagged("HERAT_TOMORROW", seconds)
         return np.asarray(
             [parity_price_toman(float(a), float(b)) for a, b in zip(g, h)],
             dtype=np.float64,

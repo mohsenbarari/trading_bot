@@ -8,7 +8,10 @@ import math
 from pathlib import Path
 from typing import Any
 
-from core.market_intelligence.private_gold_bubble_reference import BUBBLE_REFERENCE_POLICY
+from core.market_intelligence.private_gold_bubble_reference import (
+    BUBBLE_REFERENCE_POLICY,
+    LEGACY_BUBBLE_REFERENCE_POLICIES,
+)
 
 REPORT_FILENAME = "private-gold-research-report-v1.json"
 REPORT_SCHEMA = "private-gold-research-report-v1"
@@ -428,7 +431,9 @@ def load_bubble_display(path: Path) -> dict[str, Any] | None:
     ):
         return None
     coverage = _object(report.get("coverage"))
-    observed_policy = target.get("reference_policy") == BUBBLE_REFERENCE_POLICY
+    observed_policy = target.get("reference_policy") in (
+        BUBBLE_REFERENCE_POLICY, *LEGACY_BUBBLE_REFERENCE_POLICIES
+    )
     latest = _number(
         coverage.get("last_direct_reference_epoch"), lower=946_684_800, upper=4_102_444_800
     )
@@ -489,6 +494,7 @@ def load_bubble_display(path: Path) -> dict[str, Any] | None:
         ),
         "price_bars": _number(coverage.get("closed_price_bars"), lower=0, upper=10**8),
         "observed_policy": observed_policy,
+        "reference_policy": target.get("reference_policy"),
         "today_bars": _number(coverage.get("herat_today_selected_bars"), lower=0, upper=10**8),
         "carried_bars": _number(coverage.get("carried_reference_bars"), lower=0, upper=10**8),
         "candidate_columns": _number(

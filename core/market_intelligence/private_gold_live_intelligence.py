@@ -1504,7 +1504,7 @@ class LivePrivateGoldIntelligenceEngine:
                 price=scaled,
             )
             if series == "XAUUSD" or (
-                str(row[3]) == "USD_HERAT" and str(row[4]) in {"TODAY", "TOMORROW"}
+                str(row[3]) == "USD_HERAT" and str(row[4]) == "TOMORROW"
             ):
                 self._bubble_quote_ids.add(quote_id)
             else:
@@ -1515,8 +1515,7 @@ class LivePrivateGoldIntelligenceEngine:
 
         self._bubble_quote_seeds = []
         for instrument, term, series in (
-            ("XAUUSD", "", "XAUUSD"), ("USD_HERAT", "TODAY", "HERAT_TODAY"),
-            ("USD_HERAT", "TOMORROW", "HERAT_TOMORROW"),
+            ("XAUUSD", "", "XAUUSD"), ("USD_HERAT", "TOMORROW", "HERAT_TOMORROW"),
         ):
             filter_term = "AND settlement_term = ?" if term else ""
             row = self._connection.execute(

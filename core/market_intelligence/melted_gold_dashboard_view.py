@@ -1573,12 +1573,18 @@ def _render_bubble_study(study: dict[str, Any], *, step: str = "۷") -> str:
     description = "آزمون تاریخی بر پایهٔ آفرهای کاغذ فردا و مظنه‌های مرجع اونس و هرات."
     cutoff_label = "پایان پوشش مستقیم"
     if study.get("observed_policy") is True:
-        description += " مرجع از آخرین مظنهٔ اونس و بزرگ‌ترِ آخرین نرخ‌های روز و فردای هرات به دست می‌آید."
-        cutoff_label = "آخرین کندل قابل‌سنجش"
-        coverage += (
-            f" · هرات روز در {_fa_integer(study.get('today_bars'))} کندل"
-            f" · ادامهٔ آخرین نرخ در {_fa_integer(study.get('carried_bars'))} کندل"
+        from core.market_intelligence.private_gold_bubble_reference import (
+            LEGACY_BUBBLE_REFERENCE_POLICIES,
         )
+
+        legacy_policy = study.get("reference_policy") in LEGACY_BUBBLE_REFERENCE_POLICIES
+        if legacy_policy:
+            description += " مرجع از آخرین مظنهٔ اونس و بزرگ‌ترِ آخرین نرخ‌های روز و فردای هرات به دست می‌آید."
+            coverage += f" · هرات روز در {_fa_integer(study.get('today_bars'))} کندل"
+        else:
+            description += " مرجع از آخرین مظنهٔ اونس و آخرین نرخ هرات فردایی به دست می‌آید."
+        cutoff_label = "آخرین کندل قابل‌سنجش"
+        coverage += f" · ادامهٔ آخرین نرخ در {_fa_integer(study.get('carried_bars'))} کندل"
     return (
         '<section id="mg-bubble" class="mg-section mg-research" aria-labelledby="mg-bubble-title">'
         '<details class="mg-details" data-mg-details="bubble-research">'
