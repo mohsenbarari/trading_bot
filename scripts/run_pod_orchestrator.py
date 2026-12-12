@@ -65,6 +65,10 @@ from core.market_intelligence.pod_orchestrator.central_p2_shadow import (  # noq
     build_p2_shadow_dashboard_summary,
     run_p2_shadow_cycle,
 )
+from core.market_intelligence.pod_orchestrator.desk_bubble import (  # noqa: E402
+    DEFAULT_DESK_BUBBLE_LATEST_JSON,
+    run_bubble_desk_cycle,
+)
 from core.market_intelligence.pod_orchestrator.desk_herat import (  # noqa: E402
     DEFAULT_DESK_HERAT_LATEST_JSON,
     run_herat_desk_cycle,
@@ -198,6 +202,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         default=False,
         help="skip the Phase 2 Herat FX Desk (7 parallel Herat branches)",
+    )
+    parser.add_argument(
+        "--skip-desk-bubble",
+        action="store_true",
+        default=False,
+        help="skip the Phase 3 Bubble & Microstructure Desk (5 parallel branches)",
     )
     parser.add_argument(
         "--skip-blind-challenger",
@@ -573,6 +583,7 @@ def _run_tick(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
     if (
         not bool(getattr(args, "skip_desk_xau", False))
         or not bool(getattr(args, "skip_desk_herat", False))
+        or not bool(getattr(args, "skip_desk_bubble", False))
         or not bool(getattr(args, "skip_eval_ledger", False))
     ):
         try:
@@ -623,6 +634,7 @@ def _run_tick(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
     desk_herat_status: dict[str, Any] = {"status": "SKIPPED", "non_binding": True}
     desk_herat_error = ""
     desk_herat_branches: list[Any] = []
+    herat_synthesis: Any = None
     if not bool(getattr(args, "skip_desk_herat", False)):
         try:
             herat_synthesis, desk_herat_branches = run_herat_desk_cycle(
@@ -660,6 +672,45 @@ def _run_tick(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
             desk_herat_error = f"{type(exc).__name__}: {exc}"
             desk_herat_status = {"status": "ERROR", "non_binding": True}
 
+    # ---- Phase 3: Bubble & Microstructure Desk (5 parallel branches) ------
+    # Runs on the exact same shared canonical clock as the XAU/Herat desks and
+    # the eval ledger; strictly non-binding for every V2/P2 central number.
+    desk_bubble_status: dict[str, Any] = {"status": "SKIPPED", "non_binding": True}
+    desk_bubble_error = ""
+    desk_bubble_branches: list[Any] = []
+    if not bool(getattr(args, "skip_desk_bubble", False)):
+        try:
+            bubble_synthesis, desk_bubble_branches = run_bubble_desk_cycle(
+                bus_signals,
+                tick_epoch=tick,
+                clocks=shared_clocks,
+                ohlcv_db_path=args.ohlcv_db,
+                macro_calendar_db_path=output_dir
+                / DEFAULT_MACRO_CALENDAR_DB.name,
+                xau_synthesis=desk_synthesis,
+                herat_synthesis=herat_synthesis,
+                latest_json_path=output_dir / DEFAULT_DESK_BUBBLE_LATEST_JSON.name,
+            )
+            desk_bubble_status = {
+                "status": "OK",
+                "tick_epoch": int(bubble_synthesis.tick_epoch),
+                "horizons": sorted(bubble_synthesis.horizons),
+                "fusion_modes": {
+                    str(horizon): str(verdict.fusion_mode)
+                    for horizon, verdict in bubble_synthesis.horizons.items()
+                },
+                "decision_regimes": {
+                    str(horizon): str(verdict.bubble_decision_regime)
+                    for horizon, verdict in bubble_synthesis.horizons.items()
+                },
+                "branches": int(len(desk_bubble_branches)),
+                "active_event_cluster_key": bubble_synthesis.active_event_cluster_key,
+                "non_binding": True,
+            }
+        except Exception as exc:  # noqa: BLE001 - the desk never breaks a tick
+            desk_bubble_error = f"{type(exc).__name__}: {exc}"
+            desk_bubble_status = {"status": "ERROR", "non_binding": True}
+
     if not bool(getattr(args, "skip_eval_ledger", False)):
         try:
             eval_summary = run_eval_ledger_cycle(
@@ -669,7 +720,11 @@ def _run_tick(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
                 latest_json_path=output_dir / DEFAULT_V3_EVAL_LATEST_JSON.name,
                 ohlcv_db_path=args.ohlcv_db,
                 p2_synthesis=p2_synthesis,
-                extra_branches=[*desk_xau_branches, *desk_herat_branches],
+                extra_branches=[
+                    *desk_xau_branches,
+                    *desk_herat_branches,
+                    *desk_bubble_branches,
+                ],
                 model_bundle_versions={
                     "layer1": str(payload.get("meta_model_version") or ""),
                     "schema_version": str(payload.get("schema_version") or ""),
@@ -752,6 +807,10 @@ def _run_tick(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
             **desk_herat_status,
             "error": desk_herat_error,
         },
+        "desk_bubble": {
+            **desk_bubble_status,
+            "error": desk_bubble_error,
+        },
         "macro_calendar": {
             "equity_regime_tag": cal_ctx.get("equity_regime_tag") or None,
             "shield_by_horizon": cal_ctx.get("shield_by_horizon") or {},
@@ -765,6 +824,7 @@ def _run_tick(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
             str(output_dir / "scoreboard.json"),
             str(output_dir / DEFAULT_DESK_XAU_LATEST_JSON.name),
             str(output_dir / DEFAULT_DESK_HERAT_LATEST_JSON.name),
+            str(output_dir / DEFAULT_DESK_BUBBLE_LATEST_JSON.name),
             str(output_dir / DEFAULT_V3_EVAL_LATEST_JSON.name),
         ],
     }
