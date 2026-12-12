@@ -89,6 +89,13 @@ XAU_OUTCOME_NO_EFFECT_BPS: dict[str, float] = {
     "XAUUSD": 12.0,
     "ABSHODEH_PAPER_TOMORROW": 25.0,
 }
+#: Horizon-aware dead-bands (live n=42: a flat 12 bps band produced 0/16
+#: NEUTRAL hits on 4h XAUUSD and 0/11 on 24h). ``XAU_OUTCOME_NO_EFFECT_BPS``
+#: stays as the per-symbol fallback when a horizon label is unknown.
+XAU_OUTCOME_NO_EFFECT_BPS_BY_HORIZON: dict[str, dict[str, float]] = {
+    "XAUUSD": {"60m": 12.0, "4h": 25.0, "24h": 45.0},
+    "ABSHODEH_PAPER_TOMORROW": {"60m": 25.0, "4h": 45.0, "24h": 80.0},
+}
 
 # Phase-4F Priority-2 calibration: shrink emitted move magnitudes per verdict and
 # halve the news shock band every 90 minutes of staleness.
@@ -1193,6 +1200,8 @@ XAU_AGREEMENT_STATES: tuple[str, ...] = ("AGREE", "PARTIAL", "CONFLICT")
 XAU_BIAS_STATES: tuple[str, ...] = ("BULLISH", "BEARISH", "NEUTRAL")
 XAU_SECOND_OPINION_CONFLICT_CONF_FACTOR = 0.80
 XAU_SECOND_OPINION_CONFLICT_MOVE_FACTOR = 0.75
+XAU_SECOND_OPINION_PARTIAL_CONF_FACTOR = 0.90
+XAU_SECOND_OPINION_PARTIAL_MOVE_FACTOR = 0.90
 
 
 def _normalize_bias(value: Any) -> str:
@@ -1357,8 +1366,8 @@ def _settle_outcome_table(
     try:
         pending = conn.execute(
             f"""
-            SELECT {id_column} AS row_id, symbol, origin_epoch, target_epoch,
-                   origin_bar_epoch, origin_price, predicted_bias
+            SELECT {id_column} AS row_id, symbol, horizon_label, origin_epoch,
+                   target_epoch, origin_bar_epoch, origin_price, predicted_bias
             FROM {table}
             WHERE actual_outcome = 'PENDING' AND target_epoch <= ?
             ORDER BY target_epoch ASC
@@ -1420,7 +1429,10 @@ def _settle_outcome_table(
 
         tgt_bar_ep, tgt_px = tgt
         ret_bps = (tgt_px - float(orig_px)) / float(orig_px) * 10000.0
-        band_bps = XAU_OUTCOME_NO_EFFECT_BPS.get(sym, 20.0)
+        horizon_label = str(row["horizon_label"] or "")
+        band_bps = XAU_OUTCOME_NO_EFFECT_BPS_BY_HORIZON.get(sym, {}).get(
+            horizon_label, XAU_OUTCOME_NO_EFFECT_BPS.get(sym, 20.0)
+        )
         outcome = _classify_market_outcome(ret_bps, band_bps)
         hit = _compute_ai_hit(str(row["predicted_bias"]), outcome)
         conn.execute(
@@ -1936,16 +1948,26 @@ def build_xau_cloud_pod_snapshot(
     stale = freshness > freshness_limit_sec
     status = "STALE" if stale else "OK"
 
-    # Priority-2: verdict-aware shrink of emitted move magnitudes.
+    # Priority-2: verdict-aware shrink of emitted move magnitudes, plus the
+    # horizon dampening proven by live 4h/24h outcomes (4h XAUUSD directional
+    # accuracy 42.3% vs 81.8% on 24h).
     verdict = str(row["priced_in_verdict"] or "RANGE_WAIT")
     v_scale = XAU_VERDICT_MOVE_SCALE.get(verdict, 0.50)
-    mv60 = _clip(_safe_float(row["expected_move_bps_60m"], 0.0) * v_scale, -28.0, 28.0)
-    mv240 = _clip(_safe_float(row["expected_move_bps_240m"], 0.0) * v_scale, -32.0, 32.0)
-    mv30 = round(_clip(0.50 * mv60, -16.0, 16.0), 2)
+    mv60 = _clip(
+        _safe_float(row["expected_move_bps_60m"], 0.0) * v_scale * 0.70, -18.0, 18.0
+    )
+    mv240 = _clip(
+        _safe_float(row["expected_move_bps_240m"], 0.0) * v_scale * 0.55, -22.0, 22.0
+    )
+    mv30 = round(_clip(0.50 * mv60, -12.0, 12.0), 2)
     # Time decay gently toward 0 near expiry window
     decay = math.exp(-math.log(2.0) * freshness / (4 * 3600.0))
     bias_240 = str(row["bias_240m"])
-    bias_val = 1.0 if bias_240 == "BULLISH" else (-1.0 if bias_240 == "BEARISH" else 0.0)
+    bias_24h = str(row["bias_24h"])
+    bias_240_val = 1.0 if bias_240 == "BULLISH" else (-1.0 if bias_240 == "BEARISH" else 0.0)
+    bias_24h_val = 1.0 if bias_24h == "BULLISH" else (-1.0 if bias_24h == "BEARISH" else 0.0)
+    # The weaker 4h read is blended toward the stronger 24h macro horizon.
+    bias_val = 0.40 * bias_240_val + 0.60 * bias_24h_val
     conf = _clip(_safe_float(row["confidence"], 0.5) * (0.65 + 0.35 * decay), 0.0, 1.0)
 
     # Priority-2: verdict cap + 90m half-life decay for the news shock band.
@@ -1981,8 +2003,14 @@ def build_xau_cloud_pod_snapshot(
     second_conflict = bool(
         second_opinion and second_opinion["agreement_state"] == "CONFLICT"
     )
+    second_partial = bool(
+        second_opinion and second_opinion["agreement_state"] == "PARTIAL"
+    )
     conf_factor = XAU_SECOND_OPINION_CONFLICT_CONF_FACTOR if second_conflict else 1.0
     move_factor = XAU_SECOND_OPINION_CONFLICT_MOVE_FACTOR if second_conflict else 1.0
+    if second_partial:
+        conf_factor = XAU_SECOND_OPINION_PARTIAL_CONF_FACTOR
+        move_factor = XAU_SECOND_OPINION_PARTIAL_MOVE_FACTOR
 
     return {
         "available": True,

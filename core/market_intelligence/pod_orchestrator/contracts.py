@@ -301,11 +301,18 @@ def classify_freshness_status(
     tick_epoch: int,
     market: str,
     stale_after_sec: int = 1_800,
+    source_bar_epoch: int | None = None,
+    warmup_grace_sec: int = 0,
 ) -> str:
     """Classify a stale signal as ``MARKET_CLOSED`` when its venue is shut.
 
     ``MARKET_CLOSED`` means the feed is quiet because the market itself is
     closed, not because the upstream poller broke — the UI must not alarm on it.
+
+    ``source_bar_epoch``/``warmup_grace_sec`` add a *morning warm-up grace*: a
+    240m/60m bar from the prior night (opened before the overnight gap) is not
+    stale during the first ``warmup_grace_sec`` after the Tehran ``09:00`` open,
+    even though the market is already trading and no morning candle has closed.
     """
 
     try:
@@ -320,6 +327,23 @@ def classify_freshness_status(
     code = str(market or "").upper()
     if code == "TEHRAN" and not is_tehran_abshodeh_open(tick_epoch):
         return "MARKET_CLOSED"
+    if code == "TEHRAN" and source_bar_epoch is not None:
+        try:
+            grace_sec = float(warmup_grace_sec)
+        except (TypeError, ValueError):
+            grace_sec = 0.0
+        if math.isfinite(grace_sec) and grace_sec > 0.0:
+            if crosses_tehran_overnight(source_bar_epoch, tick_epoch):
+                try:
+                    dt = _tehran_datetime(tick_epoch)
+                except (TypeError, ValueError, OSError, OverflowError):
+                    dt = None
+                if dt is not None:
+                    open_dt = dt.replace(
+                        hour=SESSION_OPEN_HOUR, minute=0, second=0, microsecond=0
+                    )
+                    if 0 <= (dt - open_dt).total_seconds() < grace_sec:
+                        return "MARKET_CLOSED"
     if code == "HERAT" and not is_herat_market_open(tick_epoch):
         return "MARKET_CLOSED"
     if code == "GLOBAL_XAU" and not is_global_xau_market_open(tick_epoch):

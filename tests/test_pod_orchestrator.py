@@ -444,9 +444,24 @@ class ConflictDetectorTests(unittest.TestCase):
         self.assertEqual(pack.conflict_state, "DIVERGENCE_BUBBLE_UP_DOLLAR_DOWN")
         self.assertGreater(pack.conflict_score, 0.5)
         self.assertGreater(pack.divergence_gap_toman, 0.0)
+        # Empirical ``external_led_v2`` ordering (n=61 settled rows: 47.5%
+        # Dollar/XAU, 34.4% Bubble, 18.0% Range).
         main = pack.scenario(pc.SCENARIO_IDS[0])
+        alt = pack.scenario(pc.SCENARIO_IDS[1])
+        risk = pack.scenario(pc.SCENARIO_IDS[2])
         self.assertIsNotNone(main)
-        self.assertEqual(main.direction, "RANGE")
+        self.assertIsNotNone(alt)
+        self.assertIsNotNone(risk)
+        self.assertEqual(main.direction, "DOWN")
+        self.assertEqual(alt.direction, "UP")
+        self.assertEqual(risk.direction, "RANGE")
+        self.assertAlmostEqual(main.target_price_toman, pack.dollar_implied_price_toman, places=2)
+        self.assertAlmostEqual(alt.target_price_toman, pack.bubble_only_price_toman, places=2)
+        self.assertGreaterEqual(main.probability, alt.probability)
+        self.assertGreaterEqual(alt.probability, risk.probability)
+        self.assertAlmostEqual(main.probability, 0.45, places=6)
+        self.assertAlmostEqual(alt.probability, 0.33, places=6)
+        self.assertAlmostEqual(risk.probability, 0.22, places=6)
 
     def test_bubble_down_vs_dollar_up_is_divergence(self) -> None:
         signals = [

@@ -102,6 +102,8 @@ SHADOW_REQUIRED_KEYS: tuple[str, ...] = (
     "analysis_fa",
 )
 SHADOW_TEXT_KEYS: tuple[str, ...] = ("key_drivers_fa", "invalidation_fa", "analysis_fa")
+#: The two confidence keys; exactly one may be backfilled from the other.
+SHADOW_CONFIDENCE_KEYS: tuple[str, ...] = ("confidence_60m", "confidence_240m")
 
 # Directional grading dead-bands: a move inside its band is "flat" and never
 # graded as a directional hit (same spirit as ``news_intel._compute_ai_hit``).
@@ -329,6 +331,12 @@ def verify_shadow_bubble_prediction(
     with ``tol = max(PARITY_MISMATCH_TOL_TOMAN, abshodeh * PARITY_MISMATCH_TOL_BPS / 1e4)``.
     Returns ``(ok, reasons, meta)``; ``meta`` always carries the normalised
     numbers, the text fields, and the recorded ``parity_mismatch_bps_*``.
+
+    One omitted confidence key is recoverable: when exactly one of
+    ``confidence_60m`` / ``confidence_240m`` is absent but the sibling is present
+    and inside ``[0.0, 1.0]``, the missing one is backfilled (``60m * 0.90`` for
+    the ``240m`` horizon) and ``meta["confidence_backfilled"]`` is set. Both
+    confidence keys missing (or an invalid survivor) still rejects.
     """
 
     reasons: list[str] = []
@@ -337,8 +345,13 @@ def verify_shadow_bubble_prediction(
         return False, ["decoded: not a JSON object"], meta
 
     missing = [key for key in SHADOW_REQUIRED_KEYS if key not in decoded]
-    if missing:
-        reasons.append("missing_keys: " + ",".join(missing))
+    # A single omitted confidence key is recoverable (see the backfill below):
+    # live telemetry showed 3/3 ``claude_haiku`` rejections were only a missing
+    # ``confidence_240m`` while every other key and the exact parity math passed.
+    missing_confidence = [key for key in SHADOW_CONFIDENCE_KEYS if key in missing]
+    missing_other = [key for key in missing if key not in SHADOW_CONFIDENCE_KEYS]
+    if missing_other:
+        reasons.append("missing_keys: " + ",".join(missing_other))
 
     for _h_sec, label in SHADOW_HORIZONS:
         for prefix in ("bubble_dir", "herat_dir"):
@@ -382,6 +395,26 @@ def verify_shadow_bubble_prediction(
                 reasons.append(f"{conf_key}: {conf_value:.3f} outside [0, 1]")
             else:
                 meta[conf_key] = round(conf_value, 3)
+
+    if len(missing_confidence) == 2:
+        reasons.append("missing_keys: " + ",".join(SHADOW_CONFIDENCE_KEYS))
+    elif missing_confidence:
+        absent = missing_confidence[0]
+        survivor = (
+            "confidence_60m" if absent == "confidence_240m" else "confidence_240m"
+        )
+        survivor_value = meta.get(survivor)
+        if survivor_value is None:
+            # The surviving confidence was absent/invalid: never backfill garbage.
+            reasons.append(f"missing_keys: {absent}")
+        elif absent == "confidence_240m":
+            meta["confidence_240m"] = round(
+                max(0.0, min(1.0, float(survivor_value) * 0.90)), 3
+            )
+            meta["confidence_backfilled"] = True
+        else:
+            meta["confidence_60m"] = round(float(survivor_value), 3)
+            meta["confidence_backfilled"] = True
 
     for text_key in SHADOW_TEXT_KEYS:
         if text_key not in decoded:
@@ -1114,6 +1147,10 @@ def _challenger_prompt(market: Mapping[str, Any]) -> tuple[str, str]:
         "- |bubble_delta_bps_<h>| <= 200, |herat_delta_toman_<h>| <= 15000,\n"
         "  0 <= confidence_<h> <= 1.\n"
         "- key_drivers_fa, invalidation_fa, analysis_fa: concise Persian sentences.\n"
+        "- ALL 15 keys below are MANDATORY: emit BOTH confidence_60m AND\n"
+        "  confidence_240m (even when the two horizons look identical); a single\n"
+        "  missing confidence key is only backfilled as a last resort.\n"
+
         "Return exactly one JSON object with these 15 keys and nothing else:\n"
         '{"bubble_dir_60m":"UP|DOWN|FLAT","bubble_delta_bps_60m":0.0,'
         '"herat_dir_60m":"UP|DOWN|FLAT","herat_delta_toman_60m":0.0,'

@@ -2021,6 +2021,8 @@ def run_price_anchor_pod(
                 tick_epoch=tick,
                 market="TEHRAN",
                 stale_after_sec=STALE_AFTER_SECONDS,
+                source_bar_epoch=origin_epoch,
+                warmup_grace_sec=(4500 if horizon == "240m" else 1800),
             )
         base_entry = entry or entries.get("60m", {})
         sigma = max(abs(_safe_float(base_entry.get("ta_fx_bps"))) * 0.8 + 8.0, 8.0)

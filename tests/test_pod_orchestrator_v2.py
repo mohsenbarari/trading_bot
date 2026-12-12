@@ -489,6 +489,98 @@ class V2ContractsTests(unittest.TestCase):
             "STALE",
         )
 
+    def test_price_anchor_morning_warmup_grace(self) -> None:
+        """Fix 3: a prior-night bar at 09:10 must not read as STALE."""
+        from datetime import datetime
+
+        def tehran_epoch(day: int, hour: int, minute: int = 0) -> int:
+            return int(
+                datetime(2026, 12, day, hour, minute, tzinfo=pc.TEHRAN_TZ).timestamp()
+            )
+
+        prior_bar = tehran_epoch(8, 21, 30)
+        stale_after = 1_800
+
+        # 09:10 Tehran in both the 60m (1800s) and 240m (4500s) grace windows.
+        tick_0910 = tehran_epoch(9, 9, 10)
+        self.assertGreater(tick_0910 - prior_bar, stale_after)
+        for grace in (1_800, 4_500):
+            self.assertEqual(
+                pc.classify_freshness_status(
+                    tick_0910 - prior_bar,
+                    tick_epoch=tick_0910,
+                    market="TEHRAN",
+                    stale_after_sec=stale_after,
+                    source_bar_epoch=prior_bar,
+                    warmup_grace_sec=grace,
+                ),
+                "MARKET_CLOSED",
+            )
+
+        # 09:40 Tehran: the 60m grace (1800s) is over, the 240m grace (4500s) not.
+        tick_0940 = tehran_epoch(9, 9, 40)
+        self.assertEqual(
+            pc.classify_freshness_status(
+                tick_0940 - prior_bar,
+                tick_epoch=tick_0940,
+                market="TEHRAN",
+                stale_after_sec=stale_after,
+                source_bar_epoch=prior_bar,
+                warmup_grace_sec=1_800,
+            ),
+            "STALE",
+        )
+        self.assertEqual(
+            pc.classify_freshness_status(
+                tick_0940 - prior_bar,
+                tick_epoch=tick_0940,
+                market="TEHRAN",
+                stale_after_sec=stale_after,
+                source_bar_epoch=prior_bar,
+                warmup_grace_sec=4_500,
+            ),
+            "MARKET_CLOSED",
+        )
+
+        # 10:20 Tehran: both warm-up windows are over.
+        tick_1020 = tehran_epoch(9, 10, 20)
+        for grace in (1_800, 4_500):
+            self.assertEqual(
+                pc.classify_freshness_status(
+                    tick_1020 - prior_bar,
+                    tick_epoch=tick_1020,
+                    market="TEHRAN",
+                    stale_after_sec=stale_after,
+                    source_bar_epoch=prior_bar,
+                    warmup_grace_sec=grace,
+                ),
+                "STALE",
+            )
+
+        # No source bar / no grace keeps the legacy behaviour verbatim, and an
+        # intraday bar that never crossed the overnight gap is never graced.
+        self.assertEqual(
+            pc.classify_freshness_status(
+                tick_0910 - prior_bar,
+                tick_epoch=tick_0910,
+                market="TEHRAN",
+                stale_after_sec=stale_after,
+                warmup_grace_sec=4_500,
+            ),
+            "STALE",
+        )
+        self.assertEqual(
+            pc.classify_freshness_status(
+                tick_0940 - tehran_epoch(9, 9, 0),
+                tick_epoch=tick_0940,
+                market="TEHRAN",
+                stale_after_sec=stale_after,
+                source_bar_epoch=tehran_epoch(9, 9, 0),
+                warmup_grace_sec=4_500,
+            ),
+            "STALE",
+        )
+
     def test_core_pods_are_the_eight_v2_specialists(self) -> None:
         self.assertEqual(
             pc.CORE_POD_NAMES,
@@ -1335,6 +1427,77 @@ class CentralMetaV2Tests(unittest.TestCase):
         )
         self.assertLessEqual(bear_targets[0], bear_targets[1])
 
+    def test_divergence_orders_dollar_bubble_range_in_layer1(self) -> None:
+        signals = [
+            _signal("bubble_pod", "60m", 25.0),
+            _signal("herat_pod", "60m", -22.0),
+        ]
+        health = [_healthy(pod) for pod in pc.CORE_POD_NAMES]
+        packs = synthesize_central_layer1(
+            TICK, signals, health, market_ctx=_market_ctx()
+        )["packs"]
+        pack = next(item for item in packs if item.horizon == "60m")
+        self.assertTrue(pack.conflict_state.startswith("DIVERGENCE"))
+        main = pack.scenario(pc.SCENARIO_IDS[0])
+        alt = pack.scenario(pc.SCENARIO_IDS[1])
+        risk = pack.scenario(pc.SCENARIO_IDS[2])
+        self.assertEqual(main.direction, "DOWN")
+        self.assertEqual(alt.direction, "UP")
+        self.assertEqual(risk.direction, "RANGE")
+        self.assertGreaterEqual(main.probability, alt.probability)
+        self.assertGreaterEqual(alt.probability, risk.probability)
+        self.assertIn("دلار", main.title_fa)
+        self.assertIn("حباب", alt.title_fa)
+        self.assertIn("رنج", risk.title_fa)
+        self.assertIn("دلار/اونس", pack.trader_note_fa)
+
+    def test_divergence_legacy_bundle_uses_external_led_priors_and_range_slot(self) -> None:
+        bundle = meta.train_central_meta_v2_bundle(
+            **_meta_training_inputs(), horizons=("60m",)
+        )
+        self.assertEqual(bundle["divergence_layout"], meta.DIVERGENCE_LAYOUT_VERSION)
+        legacy = {key: value for key, value in bundle.items() if key != "divergence_layout"}
+        self.assertNotIn("divergence_layout", legacy)
+        # Legacy RANGE-first priors stored inside an older ``.pkl`` bundle.
+        legacy["scenario_priors_by_conflict"] = {
+            "60m": {
+                "DIVERGENCE": [0.70, 0.20, 0.10],
+                "ALIGNED": [0.56, 0.28, 0.16],
+                "NEUTRAL": [0.46, 0.28, 0.26],
+            }
+        }
+        pack = _meta_pack()
+        pack.conflict_state = "DIVERGENCE_BUBBLE_DOWN_DOLLAR_UP"
+        pack.scenarios[0].direction = "UP"
+        pack.scenarios[0].target_price_toman = ORIGIN_TOMAN * 1.010
+        pack.scenarios[1].direction = "DOWN"
+        pack.scenarios[1].target_price_toman = ORIGIN_TOMAN * 0.990
+        pack.scenarios[2].direction = "RANGE"
+        pack.scenarios[2].target_price_toman = ORIGIN_TOMAN
+        out = meta.apply_central_meta_v2(
+            TICK,
+            _meta_signals(("60m",)),
+            [pack],
+            _market_ctx(),
+            meta_bundle=legacy,
+        )[0]
+        probabilities = [item.probability for item in out.scenarios]
+        self.assertAlmostEqual(probabilities[2], 0.22, delta=0.005)
+        self.assertAlmostEqual(probabilities[0] + probabilities[1], 0.78, delta=0.005)
+        self.assertGreaterEqual(probabilities[0], probabilities[1])
+        self.assertGreaterEqual(probabilities[1], probabilities[2])
+        # Dollar/XAU directional leg keeps its own target; the RANGE slot takes
+        # the meta price instead.
+        self.assertAlmostEqual(
+            out.scenarios[0].target_price_toman, ORIGIN_TOMAN * 1.010, places=1
+        )
+        self.assertAlmostEqual(
+            out.scenarios[2].target_price_toman, out.anchor_price_toman, places=1
+        )
+        self.assertNotAlmostEqual(
+            out.scenarios[0].target_price_toman, out.anchor_price_toman, places=2
+        )
+
     def test_calibrated_pack_probabilities_uses_conflict_prior(self) -> None:
         pack = _meta_pack()
         pack.conflict_state = "NEUTRAL_RANGE"
@@ -1761,7 +1924,7 @@ class Replay10dV2Tests(unittest.TestCase):
             self.assertEqual(struct_health.status, "OK")
             s60 = next(s for s in struct_sigs if s.horizon == "60m")
             self.assertAlmostEqual(s60.evidence["pure_ta_pred_bps"], 6.0, places=2)
-            self.assertGreater(s60.evidence["cloud_nudge_bps"], 5.0)
+            self.assertGreater(s60.evidence["cloud_nudge_bps"], 4.0)
             self.assertEqual(s60.evidence["news_alignment"], "ALIGNED")
 
             bundle = meta.train_central_meta_v2_bundle(

@@ -295,6 +295,63 @@ class ShadowParityVerificationTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(reasons, ["decoded: not a JSON object"])
 
+    def test_backfills_only_missing_confidence_240m(self) -> None:
+        market = {"abshodeh_origin": ABSHODEH, "herat_origin": HERAT}
+        answer = _consistent_answer(confidence_60m=0.62)
+        answer.pop("confidence_240m")
+
+        ok, reasons, meta = verify_shadow_bubble_prediction(answer, market)
+        self.assertTrue(ok, reasons)
+        self.assertEqual(reasons, [])
+        self.assertEqual(meta["confidence_240m"], round(0.62 * 0.90, 3))
+        self.assertIs(meta["confidence_backfilled"], True)
+        self.assertAlmostEqual(meta["parity_mismatch_bps_240m"], 0.0, places=6)
+
+        # Symmetric: only confidence_60m missing is backfilled from 240m.
+        mirrored = _consistent_answer(confidence_240m=0.55)
+        mirrored.pop("confidence_60m")
+        ok, reasons, meta = verify_shadow_bubble_prediction(mirrored, market)
+        self.assertTrue(ok, reasons)
+        self.assertEqual(meta["confidence_60m"], round(0.55, 3))
+        self.assertIs(meta["confidence_backfilled"], True)
+
+    def test_still_rejects_other_missing_keys_and_dual_confidence_gap(self) -> None:
+        market = {"abshodeh_origin": ABSHODEH, "herat_origin": HERAT}
+
+        both_conf = _consistent_answer()
+        both_conf.pop("confidence_60m")
+        both_conf.pop("confidence_240m")
+        ok, reasons, meta = verify_shadow_bubble_prediction(both_conf, market)
+        self.assertFalse(ok)
+        self.assertTrue(any("missing_keys" in reason for reason in reasons), reasons)
+        self.assertTrue(
+            any("confidence_60m" in reason for reason in reasons) and
+            any("confidence_240m" in reason for reason in reasons),
+            reasons,
+        )
+        self.assertNotIn("confidence_backfilled", meta)
+
+        non_conf = _consistent_answer()
+        non_conf.pop("herat_delta_toman_240m")
+        ok, reasons, _meta = verify_shadow_bubble_prediction(non_conf, market)
+        self.assertFalse(ok)
+        self.assertTrue(
+            any(
+                reason.startswith("missing_keys")
+                and "herat_delta_toman_240m" in reason
+                for reason in reasons
+            ),
+            reasons,
+        )
+
+        invalid_survivor = _consistent_answer()
+        invalid_survivor["confidence_60m"] = 1.4
+        invalid_survivor.pop("confidence_240m")
+        ok, reasons, meta = verify_shadow_bubble_prediction(invalid_survivor, market)
+        self.assertFalse(ok)
+        self.assertNotIn("confidence_backfilled", meta)
+        self.assertTrue(any("confidence_60m" in reason for reason in reasons), reasons)
+
     def test_layer1_baseline_extraction_and_market_context(self) -> None:
         tick = _utc_epoch(2026, 12, 16, 8, 0)
         payload = _scenarios_payload(tick)

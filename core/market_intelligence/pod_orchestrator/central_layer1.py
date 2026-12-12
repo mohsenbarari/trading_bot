@@ -534,34 +534,20 @@ def _scenario_set(
         return items
 
     if state.startswith("DIVERGENCE"):
-        probabilities = normalize_probabilities([0.39, 0.34, 0.27])
+        # Live ledger (n=61 settled DIVERGENCE rows): 47.5% Dollar/XAU leg,
+        # 34.4% domestic Bubble leg and only 18.0% Range, so the empirical
+        # ordering is external-led -> bubble -> range.
+        probabilities = normalize_probabilities([0.45, 0.33, 0.22])
         dollar_up = dollar_implied >= origin_price
         bubble_up = bubble_only >= origin_price
         items = [
             _make_item(
                 SCENARIO_IDS[0],
-                title_fa="کش‌وقوس کنترل‌شده (سناریوی اصلی)",
+                title_fa="دلار و اونس پیشرو (سناریوی اصلی واگرایی)",
                 probability=probabilities[0],
-                direction="RANGE",
-                target_price_toman=anchor_price,
-                uncertainty_bps=uncertainty_bps,
-                origin_toman=origin_price,
-                expected_bubble_delta_bps=bubble_force_bps,
-                trigger_fa="حرکت خنثی و پرتلاطم در محدوده لنگر قیمت",
-                invalidation_fa="غلبه یکی از دو نیرو و خروج از محدوده",
-                rationale_fa=(
-                    "حباب و دلار خلاف جهت هم هستند؛ تا حل نشدن واگرایی، "
-                    "قیمت حول لنگر نوسان می‌کند."
-                ),
-                support_pods=_supporting_pods(index, horizon, "RANGE"),
-            ),
-            _make_item(
-                SCENARIO_IDS[1],
-                title_fa="دلار و اونس پیشرو (شکست ارزی)",
-                probability=probabilities[1],
                 direction="UP" if dollar_up else "DOWN",
                 target_price_toman=dollar_implied,
-                uncertainty_bps=uncertainty_bps * 1.1,
+                uncertainty_bps=uncertainty_bps,
                 origin_toman=origin_price,
                 expected_bubble_delta_bps=0.2 * bubble_force_bps,
                 trigger_fa=(
@@ -574,12 +560,12 @@ def _scenario_set(
                 support_pods=list(EXTERNAL_PODS),
             ),
             _make_item(
-                SCENARIO_IDS[2],
-                title_fa="غلبه حباب داخلی",
-                probability=probabilities[2],
+                SCENARIO_IDS[1],
+                title_fa="غلبه حباب داخلی (سناریوی جایگزین)",
+                probability=probabilities[1],
                 direction="UP" if bubble_up else "DOWN",
                 target_price_toman=bubble_only,
-                uncertainty_bps=uncertainty_bps * 1.2,
+                uncertainty_bps=uncertainty_bps * 1.1,
                 origin_toman=origin_price,
                 expected_bubble_delta_bps=bubble_force_bps,
                 trigger_fa=(
@@ -590,6 +576,23 @@ def _scenario_set(
                 invalidation_fa="هم‌جهت شدن دلار با حباب",
                 rationale_fa="در این حالت حباب داخلی بر دلار/اونس غلبه می‌کند.",
                 support_pods=list(BUBBLE_PODS),
+            ),
+            _make_item(
+                SCENARIO_IDS[2],
+                title_fa="کش‌وقوس کنترل‌شده حول لنگر (سناریوی رنج)",
+                probability=probabilities[2],
+                direction="RANGE",
+                target_price_toman=anchor_price,
+                uncertainty_bps=uncertainty_bps * 1.15,
+                origin_toman=origin_price,
+                expected_bubble_delta_bps=0.5 * bubble_force_bps,
+                trigger_fa="حرکت خنثی و پرتلاطم در محدوده لنگر قیمت",
+                invalidation_fa="غلبه یکی از دو نیرو و خروج از محدوده",
+                rationale_fa=(
+                    "حباب و دلار خلاف جهت هم هستند؛ تا حل نشدن واگرایی، "
+                    "قیمت حول لنگر نوسان می‌کند."
+                ),
+                support_pods=_supporting_pods(index, horizon, "RANGE"),
             ),
         ]
         return items
@@ -651,8 +654,9 @@ def _trader_note_fa(
     gap = bubble_only - dollar_implied
     if state.startswith("DIVERGENCE"):
         return (
-            "حباب داخلی و دلار/اونس خلاف جهت هم هستند؛ سناریوی اصلی نوسان حول "
-            f"لنگر قیمت است و فاصله دو مسیر حدود {gap:,.0f} تومان می‌شود."
+            "حباب داخلی و دلار/اونس واگرا هستند؛ سناریوی اصلی از رهبری دلار/اونس "
+            "پیروی می‌کند و فاصله دو مسیر حدود "
+            f"{abs(gap):,.0f} تومان است."
         )
     if state == "ALIGNED_BULL":
         return (

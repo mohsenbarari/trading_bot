@@ -63,9 +63,15 @@ META_CONFORMAL_MAX_BPS = 170.0
 META_MIN_REGIME_ROWS = 50
 META_MIN_REGIME_TILT_ROWS = 150
 META_SCENARIO_PRIOR_MASS = 60.0
+#: DIVERGENCE layout marker. ``external_led_v2`` means the Dollar/XAU-led leg
+#: owns ``SCENARIO_A_MAIN``, the domestic bubble leg owns
+#: ``SCENARIO_B_ALTERNATIVE`` and ``RANGE`` sits in ``SCENARIO_C_RISK`` (the
+#: legacy layout was RANGE-first). Older ``.pkl`` bundles lack this marker and
+#: therefore keep RANGE-first conflict priors/targets.
+DIVERGENCE_LAYOUT_VERSION = "external_led_v2"
 CONFLICT_PRIOR_PROBS: dict[str, tuple[float, float, float]] = {
     "ALIGNED": (0.56, 0.28, 0.16),
-    "DIVERGENCE": (0.39, 0.34, 0.27),
+    "DIVERGENCE": (0.45, 0.33, 0.22),
     "NEUTRAL": (0.46, 0.28, 0.26),
 }
 
@@ -716,6 +722,7 @@ def train_central_meta_v2_bundle(
         "conformal": conformal,
         "scenario_priors": scenario_priors,
         "scenario_priors_by_conflict": {},
+        "divergence_layout": DIVERGENCE_LAYOUT_VERSION,
         "direction": direction,
         "direction_features": list(META_DIRECTION_FEATURES),
         "validation": validation,
@@ -895,8 +902,15 @@ def _preserve_scenario_targets(
     base_price: float,
     meta_price: float,
     old_anchor: float = 0.0,
+    divergence_layout: str = "",
 ) -> list[float]:
-    """Update Scenario A center without crossing ALIGNED scenario geometry."""
+    """Update Scenario A center without crossing ALIGNED scenario geometry.
+
+    ``DIVERGENCE`` keeps both directional legs untouched (clipped inside
+    ``[low_bound, high_bound]``) and re-centers only the ``RANGE`` slot with the
+    meta price — slot 2 for ``external_led_v2`` packs and slot 0 for any legacy
+    RANGE-first pack.
+    """
 
     existing = [
         _safe_float(item.target_price_toman, base_price) for item in pack.scenarios
@@ -918,8 +932,14 @@ def _preserve_scenario_targets(
             main_target = _clip(existing[0], low_bound, high_bound)
             alt_target = _clip(existing[1], low_bound, high_bound)
     elif state.startswith("DIVERGENCE"):
-        main_target = _clip(meta_price, low_bound, high_bound)
-        alt_target = existing[1]
+        targets = [_clip(value, low_bound, high_bound) for value in existing[:3]]
+        range_slot = 2 if divergence_layout == "external_led_v2" else 0
+        for position, item in enumerate(pack.scenarios[:3]):
+            if str(getattr(item, "direction", "RANGE")) == "RANGE":
+                range_slot = position
+                break
+        targets[range_slot] = _clip(meta_price, low_bound, high_bound)
+        return targets
     else:
         main_target = _clip(0.5 * (base_price + meta_price), low_bound, high_bound)
         alt_target = existing[1]
@@ -1084,7 +1104,11 @@ def apply_central_meta_v2(
             META_CONFORMAL_MAX_BPS,
         )
         targets = _preserve_scenario_targets(
-            pack, base_price=base, meta_price=meta_price, old_anchor=anchor_price
+            pack,
+            base_price=base,
+            meta_price=meta_price,
+            old_anchor=anchor_price,
+            divergence_layout=str(meta_bundle.get("divergence_layout") or ""),
         )
 
         model = direction_table.get(horizon) or {}
@@ -1113,9 +1137,16 @@ def apply_central_meta_v2(
                 consensus = layer1_dir
         else:
             consensus = "RANGE"
-        conflict_prior = (conflict_priors_table.get(horizon) or {}).get(
-            _conflict_group(str(pack.conflict_state or ""))
-        )
+        conflict_group = _conflict_group(str(pack.conflict_state or ""))
+        conflict_prior = (conflict_priors_table.get(horizon) or {}).get(conflict_group)
+        if (
+            conflict_group == "DIVERGENCE"
+            and meta_bundle.get("divergence_layout") != DIVERGENCE_LAYOUT_VERSION
+        ):
+            # Legacy ``.pkl`` bundles store RANGE-first DIVERGENCE priors; the
+            # empirical ``external_led_v2`` ordering must win immediately, with
+            # no retraining required.
+            conflict_prior = CONFLICT_PRIOR_PROBS["DIVERGENCE"]
         probability_values = _calibrated_pack_probabilities(
             pack,
             probs,

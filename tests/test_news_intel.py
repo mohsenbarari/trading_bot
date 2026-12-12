@@ -546,9 +546,10 @@ class NewsIntelUnitTests(unittest.TestCase):
             self.assertFalse(build_xau_cloud_pod_snapshot(news_db, as_of_epoch=t0 - 1)["available"])
             snap_ok = build_xau_cloud_pod_snapshot(news_db, as_of_epoch=t0 + 60)
             self.assertEqual(snap_ok["status"], "OK")
-            # Phase-4F: emitted 240m size is verdict-shrunk (FRESH_CATALYST 0.72x of 28bps).
-            self.assertGreater(snap_ok["horizon_bps"]["240m"], 19.9)
-            self.assertLessEqual(snap_ok["horizon_bps"]["240m"], 20.2)
+            # Phase-4F: emitted 240m size is verdict-shrunk (FRESH_CATALYST 0.72x
+            # of 28bps) and horizon-dampened (x0.55, 22 bps cap).
+            self.assertGreater(snap_ok["horizon_bps"]["240m"], 11.0)
+            self.assertLessEqual(snap_ok["horizon_bps"]["240m"], 11.1)
             self.assertLessEqual(snap_ok["shock_band_multiplier"], 1.30)
 
             # Event-driven re-trigger enforces 45m cooldown at t0+1100, triggers with thinkingLevel="high" once >= 2700s elapsed
@@ -2390,7 +2391,7 @@ class NewsIntelPhase4FHardeningTests(unittest.TestCase):
             snap = build_xau_cloud_pod_snapshot(news_db, as_of_epoch=t0 + 60)
             self.assertEqual(snap["second_opinion"]["agreement_state"], "CONFLICT")
             self.assertAlmostEqual(snap["confidence"], 0.655, places=3)
-            self.assertAlmostEqual(snap["horizon_bps"]["240m"], 15.08, places=2)
+            self.assertAlmostEqual(snap["horizon_bps"]["240m"], 8.29, places=2)
 
             settled = settle_xau_strategist_outcomes(
                 news_db, ohlcv_db_path=ohlcv_db, now_epoch=t0 + 3900
@@ -2423,6 +2424,162 @@ class NewsIntelPhase4FHardeningTests(unittest.TestCase):
             self.assertEqual(score_60m["settled"], 1)
             self.assertEqual(score_60m["hits"], 1)
             self.assertEqual(score_60m["hit_pct"], 100.0)
+
+    def test_xau_horizon_aware_no_effect_deadbands(self) -> None:
+        from core.market_intelligence.xau_cloud_strategist import (
+            XAU_OUTCOME_NO_EFFECT_BPS_BY_HORIZON,
+            init_xau_strategist_schema,
+            settle_xau_strategist_outcomes,
+        )
+
+        self.assertEqual(
+            XAU_OUTCOME_NO_EFFECT_BPS_BY_HORIZON["XAUUSD"],
+            {"60m": 12.0, "4h": 25.0, "24h": 45.0},
+        )
+        self.assertEqual(
+            XAU_OUTCOME_NO_EFFECT_BPS_BY_HORIZON["ABSHODEH_PAPER_TOMORROW"],
+            {"60m": 25.0, "4h": 45.0, "24h": 80.0},
+        )
+
+        now_ts = self.NOW
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            news_db = tmp_dir / "news_intel.sqlite3"
+            ohlcv_db = tmp_dir / "ohlcv.sqlite3"
+            init_xau_strategist_schema(news_db)
+            # +20 bps inside the 4h band but outside the 60m band.
+            _create_mock_ohlcv_db(
+                ohlcv_db,
+                [
+                    ("XAUUSD", now_ts - 300, 3_780.0),
+                    ("XAUUSD", now_ts + 3_300, 3_787.56),
+                    ("XAUUSD", now_ts + 14_100, 3_787.56),
+                ],
+            )
+            conn = sqlite3.connect(str(news_db))
+            try:
+                for horizon_sec, label, predicted in (
+                    (3_600, "60m", "BULLISH"),
+                    (14_400, "4h", "NEUTRAL"),
+                ):
+                    conn.execute(
+                        """
+                        INSERT INTO xau_strategist_outcomes (
+                            analysis_id, symbol, horizon_sec, horizon_label,
+                            origin_epoch, origin_bar_epoch, origin_price,
+                            target_epoch, predicted_bias
+                        ) VALUES (1, 'XAUUSD', ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            horizon_sec,
+                            label,
+                            now_ts,
+                            now_ts - 300,
+                            3_780.0,
+                            now_ts + horizon_sec,
+                            predicted,
+                        ),
+                    )
+                conn.commit()
+            finally:
+                conn.close()
+
+            settled = settle_xau_strategist_outcomes(
+                news_db, ohlcv_db_path=ohlcv_db, now_epoch=now_ts + 14_700
+            )
+            self.assertEqual(settled, 2)
+
+            conn = sqlite3.connect(str(news_db))
+            conn.row_factory = sqlite3.Row
+            try:
+                rows = {
+                    str(r["horizon_label"]): r
+                    for r in conn.execute(
+                        "SELECT horizon_label, return_bps, actual_outcome, ai_hit "
+                        "FROM xau_strategist_outcomes"
+                    ).fetchall()
+                }
+            finally:
+                conn.close()
+            self.assertAlmostEqual(float(rows["60m"]["return_bps"]), 20.0, places=2)
+            self.assertEqual(str(rows["60m"]["actual_outcome"]), "INCREASE")
+            self.assertEqual(int(rows["60m"]["ai_hit"]), 1)
+            self.assertAlmostEqual(float(rows["4h"]["return_bps"]), 20.0, places=2)
+            # 20 bps is inside the 25 bps 4h XAUUSD band -> NO_EFFECT/NEUTRAL hit.
+            self.assertEqual(str(rows["4h"]["actual_outcome"]), "NO_EFFECT")
+            self.assertEqual(int(rows["4h"]["ai_hit"]), 1)
+
+    def test_xau_24h_bias_blend_and_partial_vs_conflict_dampening(self) -> None:
+        from core.market_intelligence.xau_cloud_strategist import (
+            build_xau_cloud_pod_snapshot,
+            init_xau_strategist_schema,
+        )
+
+        now_ts = self.NOW
+        with tempfile.TemporaryDirectory() as tmp:
+            news_db = Path(tmp) / "news_intel.sqlite3"
+            init_xau_strategist_schema(news_db)
+            conn = sqlite3.connect(str(news_db))
+            try:
+                cur = conn.execute(
+                    """
+                    INSERT INTO xau_strategist_analyses (
+                        ts_epoch, trigger_reason, model_id, thinking_level, anchor_mode,
+                        bias_60m, bias_240m, bias_24h, expected_move_bps_60m,
+                        expected_move_bps_240m, expected_move_bps_24h, prob_up, prob_down,
+                        prob_range, confidence, volatility_risk, shock_band_multiplier,
+                        priced_in_verdict, headline_fa, reasoning_fa, context_json,
+                        raw_response_json
+                    ) VALUES (?, 'SCHEDULED_1H', 'm', 'low', 'SPOT_AND_MACRO', 'NEUTRAL',
+                              'BULLISH', 'BEARISH', 30.0, 40.0, 55.0, 0.4, 0.4, 0.2,
+                              0.70, 0.6, 1.15, 'FRESH_CATALYST', 'تیتر', 'دلیل', '{}', '{}')
+                    """,
+                    (now_ts - 60,),
+                )
+                analysis_id = int(cur.lastrowid)
+                conn.execute(
+                    """
+                    INSERT INTO xau_second_opinions (
+                        analysis_id, ts_epoch, model_id, second_bias_60m,
+                        second_bias_240m, agreement_state
+                    ) VALUES (?, ?, 'anthropic/claude-haiku-5.5', 'NEUTRAL',
+                              'BULLISH', 'PARTIAL')
+                    """,
+                    (analysis_id, now_ts - 30),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            snap = build_xau_cloud_pod_snapshot(news_db, as_of_epoch=now_ts)
+            self.assertEqual(snap["second_opinion"]["agreement_state"], "PARTIAL")
+            # 0.40 * (+1 4h) + 0.60 * (-1 24h) = -0.20, so the 24h macro horizon
+            # flips the emitted bias despite the bullish 4h read.
+            self.assertLess(snap["directional_bias"], 0.0)
+            self.assertAlmostEqual(snap["directional_bias"], -0.1399, places=3)
+            # 40 bps * FRESH_CATALYST 0.72 * 4h dampening 0.55 * PARTIAL 0.90.
+            self.assertAlmostEqual(snap["horizon_bps"]["240m"], 14.21, places=2)
+            self.assertLessEqual(abs(snap["horizon_bps"]["240m"]), 22.0)
+            partial_conf = snap["confidence"]
+            partial_240 = snap["horizon_bps"]["240m"]
+
+            conn = sqlite3.connect(str(news_db))
+            try:
+                conn.execute(
+                    "UPDATE xau_second_opinions SET agreement_state = 'CONFLICT'"
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            conflict_snap = build_xau_cloud_pod_snapshot(news_db, as_of_epoch=now_ts)
+            self.assertEqual(
+                conflict_snap["second_opinion"]["agreement_state"], "CONFLICT"
+            )
+            self.assertLess(conflict_snap["confidence"], partial_conf)
+            self.assertLess(conflict_snap["horizon_bps"]["240m"], partial_240)
+            self.assertAlmostEqual(conflict_snap["confidence"], 0.559, places=3)
+            self.assertAlmostEqual(conflict_snap["horizon_bps"]["240m"], 11.85, places=2)
 
     def test_xau_routine_run_deferred_when_gemini_daily_budget_spent(self) -> None:
         from core.market_intelligence.xau_cloud_strategist import (
@@ -2625,7 +2782,7 @@ class NewsIntelPhase4FHardeningTests(unittest.TestCase):
             )
             snap = build_xau_cloud_pod_snapshot(news_db, as_of_epoch=now_ts)
             self.assertEqual(snap["status"], "OK")
-            self.assertAlmostEqual(snap["horizon_bps"]["240m"], 19.94, places=1)
+            self.assertAlmostEqual(snap["horizon_bps"]["240m"], 10.97, places=2)
             self.assertLessEqual(snap["shock_band_multiplier"], 1.10)
             self.assertAlmostEqual(snap["shock_band_multiplier"], 1.099, places=3)
 
@@ -2663,8 +2820,9 @@ class NewsIntelPhase4FHardeningTests(unittest.TestCase):
             finally:
                 conn.close()
             range_snap = build_xau_cloud_pod_snapshot(news_db, as_of_epoch=now_ts)
-            # RANGE_WAIT shrinks 240m by 0.30 and resets the shock band to exactly 1.0.
-            self.assertAlmostEqual(range_snap["horizon_bps"]["240m"], 11.97, places=1)
+            # RANGE_WAIT shrinks 240m by 0.30, horizon-dampens by 0.55 and resets
+            # the shock band to exactly 1.0.
+            self.assertAlmostEqual(range_snap["horizon_bps"]["240m"], 6.58, places=2)
             self.assertEqual(range_snap["shock_band_multiplier"], 1.0)
 HYBRID_NOW = 1_796_000_100
 DEEPSEEK_MODEL_ID = "deepseek/deepseek-v4.1-flash-1017"
