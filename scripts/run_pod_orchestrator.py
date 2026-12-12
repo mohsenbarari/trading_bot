@@ -85,6 +85,10 @@ from core.market_intelligence.pod_orchestrator.eval_ledger import (  # noqa: E40
     resolve_canonical_clocks,
     run_eval_ledger_cycle,
 )
+from core.market_intelligence.pod_orchestrator.master_brain import (  # noqa: E402
+    DEFAULT_MASTER_BRAIN_4A_LATEST_JSON,
+    run_master_brain_4a_cycle,
+)
 from core.market_intelligence.pod_orchestrator.contracts import (  # noqa: E402
     DEFAULT_BUBBLE_OFFERS_PARQUET,
     DEFAULT_BUBBLE_SHADOW_LEDGER,
@@ -208,6 +212,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         default=False,
         help="skip the Phase 3 Bubble & Microstructure Desk (5 parallel branches)",
+    )
+    parser.add_argument(
+        "--skip-master-brain-4a",
+        action="store_true",
+        default=False,
+        help="skip the Phase 4A pure quant Master Brain structural core",
     )
     parser.add_argument(
         "--skip-blind-challenger",
@@ -584,6 +594,7 @@ def _run_tick(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
         not bool(getattr(args, "skip_desk_xau", False))
         or not bool(getattr(args, "skip_desk_herat", False))
         or not bool(getattr(args, "skip_desk_bubble", False))
+        or not bool(getattr(args, "skip_master_brain_4a", False))
         or not bool(getattr(args, "skip_eval_ledger", False))
     ):
         try:
@@ -678,6 +689,7 @@ def _run_tick(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
     desk_bubble_status: dict[str, Any] = {"status": "SKIPPED", "non_binding": True}
     desk_bubble_error = ""
     desk_bubble_branches: list[Any] = []
+    bubble_synthesis: Any = None
     if not bool(getattr(args, "skip_desk_bubble", False)):
         try:
             bubble_synthesis, desk_bubble_branches = run_bubble_desk_cycle(
@@ -711,6 +723,62 @@ def _run_tick(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
             desk_bubble_error = f"{type(exc).__name__}: {exc}"
             desk_bubble_status = {"status": "ERROR", "non_binding": True}
 
+    # ---- Phase 4A: Master Brain pure quant structural core ---------------
+    # Runs on the exact same shared canonical clock, right after the bubble
+    # desk, and is strictly non-binding for every V2/P2 central number.
+    master_brain_status: dict[str, Any] = {"status": "SKIPPED", "non_binding": True}
+    master_brain_error = ""
+    master_brain_branches: list[Any] = []
+    if (
+        not bool(getattr(args, "skip_master_brain_4a", False))
+        and (
+            bubble_synthesis is not None
+            or desk_synthesis is not None
+            or herat_synthesis is not None
+        )
+    ):
+        try:
+            brain_synthesis, master_brain_branches = run_master_brain_4a_cycle(
+                xau_synthesis=desk_synthesis,
+                herat_synthesis=herat_synthesis,
+                bubble_synthesis=bubble_synthesis,
+                tick_epoch=tick,
+                clocks=shared_clocks,
+                layer1_snapshot=layer1_snapshot,
+                ohlcv_db_path=args.ohlcv_db,
+                eval_ledger_db_path=output_dir / DEFAULT_V3_EVAL_LEDGER_DB.name,
+                latest_json_path=output_dir
+                / DEFAULT_MASTER_BRAIN_4A_LATEST_JSON.name,
+            )
+            master_brain_status = {
+                "status": "OK",
+                "tick_epoch": int(brain_synthesis.tick_epoch),
+                "horizons": sorted(brain_synthesis.horizons),
+                "fusion_modes": {
+                    str(horizon): str(verdict.fusion_mode)
+                    for horizon, verdict in brain_synthesis.horizons.items()
+                },
+                "decision_regimes": {
+                    str(horizon): str(verdict.brain_decision_regime)
+                    for horizon, verdict in brain_synthesis.horizons.items()
+                },
+                "residual_sources": {
+                    str(horizon): str(verdict.residual_source)
+                    for horizon, verdict in brain_synthesis.horizons.items()
+                },
+                "branches": int(len(master_brain_branches)),
+                "origin_abshodeh_toman": float(
+                    brain_synthesis.origin_abshodeh_toman
+                ),
+                "llm_authority_enabled": bool(
+                    brain_synthesis.llm_authority_enabled
+                ),
+                "non_binding": True,
+            }
+        except Exception as exc:  # noqa: BLE001 - the brain never breaks a tick
+            master_brain_error = f"{type(exc).__name__}: {exc}"
+            master_brain_status = {"status": "ERROR", "non_binding": True}
+
     if not bool(getattr(args, "skip_eval_ledger", False)):
         try:
             eval_summary = run_eval_ledger_cycle(
@@ -724,6 +792,7 @@ def _run_tick(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
                     *desk_xau_branches,
                     *desk_herat_branches,
                     *desk_bubble_branches,
+                    *master_brain_branches,
                 ],
                 model_bundle_versions={
                     "layer1": str(payload.get("meta_model_version") or ""),
@@ -811,6 +880,10 @@ def _run_tick(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
             **desk_bubble_status,
             "error": desk_bubble_error,
         },
+        "master_brain_4a": {
+            **master_brain_status,
+            "error": master_brain_error,
+        },
         "macro_calendar": {
             "equity_regime_tag": cal_ctx.get("equity_regime_tag") or None,
             "shield_by_horizon": cal_ctx.get("shield_by_horizon") or {},
@@ -825,6 +898,7 @@ def _run_tick(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
             str(output_dir / DEFAULT_DESK_XAU_LATEST_JSON.name),
             str(output_dir / DEFAULT_DESK_HERAT_LATEST_JSON.name),
             str(output_dir / DEFAULT_DESK_BUBBLE_LATEST_JSON.name),
+            str(output_dir / DEFAULT_MASTER_BRAIN_4A_LATEST_JSON.name),
             str(output_dir / DEFAULT_V3_EVAL_LATEST_JSON.name),
         ],
     }

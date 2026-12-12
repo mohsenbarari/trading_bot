@@ -146,6 +146,9 @@ DEFAULT_MATCHED_COMPARISONS: tuple[tuple[str, str], ...] = (
     ("herat_desk_fused", "herat_minus_news"),
     ("bubble_with_offer_session", "bubble_base"),
     ("quant_core_4a", "v2_main_scenario"),
+    ("quant_core_4a", "unchanged_zero_dist"),
+    ("quant_core_4a", "v2_anchor"),
+    ("quant_core_4a", "p2_shadow"),
     ("brain_final_4b", "quant_core_4a"),
     ("brain_final_4b", "brain_no_gemini_escalated"),
 )
