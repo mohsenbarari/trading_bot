@@ -1221,6 +1221,7 @@ def _train_fold_ta_pods(
             val_rows=np.asarray(fold_ds.val_rows, dtype=np.int64),
         )
         predictions["price_anchor_pod"][horizon] = anchor_pred
+        joint_weights.pop("ta_fx_bps", None)
         anchor_weights[horizon] = joint_weights
     bundles["bubble_pod"] = {
         "models": bubble_models,

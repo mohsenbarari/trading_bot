@@ -685,17 +685,29 @@ def classify_regime_series(
     regimes = np.full(n, DEFAULT_MARKET_REGIME, dtype=object)
     regimes[trend_up] = "TREND_UP_HIGH_VOL"
     regimes[trend_down] = "TREND_DOWN_HIGH_VOL"
-    regimes[bub_shock | (vol_shock & (cross_div > 1.0))] = "SHOCK_DIVERGENCE"
+    shock_mask = bub_shock | (vol_shock & (cross_div > 1.0))
+    regimes[shock_mask] = "SHOCK_DIVERGENCE"
 
-    excess = np.maximum(vol_ratio - 1.0, 0.0)
-    scores = np.column_stack(
-        [
-            z_trend / 1.5 + excess * 0.8,
-            -z_trend / 1.5 + excess * 0.8,
-            -np.abs(z_trend) / 1.5 - excess * 0.6,
-            np.abs(bubble_z) / 1.2 + excess * 1.4 + cross_div * 0.3,
-        ]
+    # Threshold-aligned continuous scores: every rule mask above is positive
+    # evidence for exactly one class, so ``argmax(_softmax_rows(scores))`` can
+    # never disagree with ``regimes`` while the probabilities stay smooth.
+    trend_norm = z_trend / trend_q
+    bub_norm = np.abs(bubble_z) / bub_shock_q
+    vol_norm = vol_ratio / vol_shock_q
+    shock_drive = np.maximum(
+        bub_norm,
+        np.where(cross_div > 1.0, vol_norm, 0.5 * vol_norm),
     )
+    s_up = np.clip(2.0 * (trend_norm - 1.0), -20.0, 20.0)
+    s_down = np.clip(2.0 * (-trend_norm - 1.0), -20.0, 20.0)
+    s_calm = np.zeros(n, dtype=np.float64)
+    raw_shock = np.clip(2.5 * (shock_drive - 1.0), -20.0, 20.0)
+    s_shock = np.where(
+        shock_mask,
+        np.maximum(raw_shock, np.maximum(np.maximum(s_up, s_down), 0.0) + 0.25),
+        np.minimum(raw_shock, -0.05),
+    )
+    scores = np.column_stack([s_up, s_down, s_calm, s_shock])
     probs = _softmax_rows(scores)
     order = {name: position for position, name in enumerate(MARKET_REGIMES)}
     return {
@@ -798,7 +810,29 @@ def latest_regime_state(
     close = np.asarray(bars.close, dtype=np.float64)
     epochs = np.asarray(bars.bar_epoch, dtype=np.int64)
     bubble, bubble_epoch = _bubble_series_from_shadow(shadow_ledger_path, tick, epochs)
-    feats = compute_regime_features(close, bubble)
+
+    herat_close: np.ndarray | None = None
+    xau_close: np.ndarray | None = None
+    for asset in ("HERAT_PAPER_TOMORROW", "XAUUSD"):
+        try:
+            companion = _load_closed_bars(
+                ohlcv_db_path, asset, "5m", tick, tail_days=14
+            )
+        except Exception:  # noqa: BLE001 - a missing companion fails open
+            continue
+        if companion.n_bars == 0:
+            continue
+        values, _age = _asof_values(
+            np.asarray(companion.bar_epoch, dtype=np.int64),
+            np.asarray(companion.close, dtype=np.float64),
+            epochs,
+        )
+        if asset == "HERAT_PAPER_TOMORROW":
+            herat_close = values
+        else:
+            xau_close = values
+
+    feats = compute_regime_features(close, bubble, herat_close, xau_close)
     bundle = load_pod_bundle(bundle_path)
     degraded = not bundle or not isinstance(bundle.get("thresholds"), dict)
     if degraded:
@@ -827,6 +861,8 @@ def latest_regime_state(
         "ret_4h_bps": round(float(feats["ret_4h"][last]), 3),
         "ret_24h_bps": round(float(feats["ret_24h"][last]), 3),
         "cross_divergence": round(float(feats["cross_divergence"][last]), 4),
+        "herat_divergence_available": bool(herat_close is not None),
+        "xau_divergence_available": bool(xau_close is not None),
         "thresholds": {
             key: round(_safe_float(value), 6) for key, value in thresholds.items()
         },
@@ -892,6 +928,8 @@ def run_market_regime_pod(
         "ret_4h_bps": state["ret_4h_bps"],
         "ret_24h_bps": state["ret_24h_bps"],
         "cross_divergence": state["cross_divergence"],
+        "herat_divergence_available": state["herat_divergence_available"],
+        "xau_divergence_available": state["xau_divergence_available"],
         "thresholds": state["thresholds"],
         "bundle_degraded": state["bundle_degraded"],
         "n_bars": state["n_bars"],
@@ -2605,6 +2643,31 @@ LEADLAG_SHORT_HORIZONS: tuple[tuple[str, int], ...] = (
 )
 LEADLAG_STALE_CAP_HOURS = 24.0
 
+#: ``(column_prefix, left_asset, right_asset)`` spread pairs used by the
+#: term-structure columns. Every pair has a ``*_bps`` level column plus
+#: ``*_chg_30m_bps`` / ``*_chg_60m_bps`` exact timestamp-lagged changes.
+_SPREAD_PAIRS: tuple[tuple[str, str, str], ...] = (
+    (
+        "absh_paper_tom_vs_today",
+        "ABSHODEH_PAPER_TOMORROW",
+        "ABSHODEH_PAPER_TODAY",
+    ),
+    (
+        "absh_physical_tom_vs_paper_tom",
+        "ABSHODEH_PHYSICAL_TOMORROW",
+        "ABSHODEH_PAPER_TOMORROW",
+    ),
+    (
+        "absh_swim_tom_vs_paper_tom",
+        "ABSHODEH_SWIM_TOMORROW",
+        "ABSHODEH_PAPER_TOMORROW",
+    ),
+    ("herat_tom_vs_cash", "HERAT_PAPER_TOMORROW", "HERAT_CASH"),
+)
+_SPREAD_COLUMN_NAMES: dict[tuple[str, str], str] = {
+    (left, right): name for name, left, right in _SPREAD_PAIRS
+}
+
 CROSS_ASSET_FEATURE_NAMES: tuple[str, ...] = tuple(
     [
         f"ret_{LEADLAG_SHORT[asset]}_{label}"
@@ -2701,10 +2764,12 @@ def compute_leadlag_features(
     for asset in LEADLAG_ASSETS:
         close_at.setdefault(asset, np.zeros(n, dtype=np.float64))
         stale.setdefault(asset, np.full(n, LEADLAG_STALE_CAP_HOURS, dtype=np.float64))
+    overridden: set[str] = set()
     for asset, values in (extra_closes or {}).items():
         arr = _as_float(values)
         if arr.size == n:
             close_at[str(asset)] = arr
+            overridden.add(str(asset))
 
     columns: dict[str, np.ndarray] = {}
     for asset in (
@@ -2743,13 +2808,46 @@ def compute_leadlag_features(
             )
 
 
-    def _spread_bps(left: str, right: str) -> np.ndarray:
-        left_values = close_at.get(left, np.zeros(n, dtype=np.float64))
-        right_values = close_at.get(right, np.zeros(n, dtype=np.float64))
+    def _spread_bps_from(
+        cmap: Mapping[str, np.ndarray], left: str, right: str
+    ) -> tuple[np.ndarray, np.ndarray]:
+        left_values = cmap.get(left, np.zeros(n, dtype=np.float64))
+        right_values = cmap.get(right, np.zeros(n, dtype=np.float64))
         ok = (left_values > 0.0) & (right_values > 0.0)
         out = np.zeros(n, dtype=np.float64)
         out[ok] = BPS * np.log(left_values[ok] / right_values[ok])
-        return out
+        return out, ok
+
+    def _spread_bps(left: str, right: str) -> np.ndarray:
+        return _spread_bps_from(close_at, left, right)[0]
+
+    spread_assets = (
+        "ABSHODEH_PAPER_TOMORROW",
+        "ABSHODEH_PAPER_TODAY",
+        "ABSHODEH_PHYSICAL_TOMORROW",
+        "ABSHODEH_SWIM_TOMORROW",
+        "HERAT_PAPER_TOMORROW",
+        "HERAT_CASH",
+    )
+    bar_backed: set[str] = set()
+    for asset in spread_assets:
+        bars = bars_by_asset.get(asset)
+        if bars is None or getattr(bars, "n_bars", 0) <= 0:
+            continue
+        if asset in overridden:
+            continue
+        bar_backed.add(asset)
+    close_at_lag: dict[int, dict[str, np.ndarray]] = {}
+    for lag_sec in (1_800, 3_600):
+        lagged: dict[str, np.ndarray] = {}
+        lag_query = query - int(lag_sec)
+        for asset in bar_backed:
+            bars = bars_by_asset[asset]
+            epochs = np.asarray(bars.bar_epoch, dtype=np.int64)
+            close = np.asarray(bars.close, dtype=np.float64)
+            values, _age = _asof_values(epochs, close, lag_query)
+            lagged[asset] = values
+        close_at_lag[lag_sec] = lagged
 
     columns["absh_paper_tom_vs_today_bps"] = _spread_bps(
         "ABSHODEH_PAPER_TOMORROW", "ABSHODEH_PAPER_TODAY"
@@ -2763,6 +2861,7 @@ def compute_leadlag_features(
     columns["herat_tom_vs_cash_bps"] = _spread_bps(
         "HERAT_PAPER_TOMORROW", "HERAT_CASH"
     )
+
     def _lagged_change(series: np.ndarray, steps: int) -> np.ndarray:
         """Causal ``steps``-bar change with a safe warm-up of zeros."""
 
@@ -2774,21 +2873,30 @@ def compute_leadlag_features(
         out[lag:] = values[lag:] - values[:-lag]
         return out
 
-    for name, steps in (
-        ("absh_paper_tom_vs_today", 6),
-        ("absh_physical_tom_vs_paper_tom", 6),
-        ("absh_swim_tom_vs_paper_tom", 6),
-    ):
-        columns[f"{name}_chg_30m_bps"] = _lagged_change(columns[f"{name}_bps"], steps)
-    for name, steps in (
-        ("absh_paper_tom_vs_today", 12),
-        ("absh_physical_tom_vs_paper_tom", 12),
-        ("absh_swim_tom_vs_paper_tom", 12),
-    ):
-        columns[f"{name}_chg_60m_bps"] = _lagged_change(columns[f"{name}_bps"], steps)
-    columns["herat_tom_vs_cash_chg_60m_bps"] = _lagged_change(
-        columns["herat_tom_vs_cash_bps"], 12
-    )
+    def _spread_change(
+        left: str,
+        right: str,
+        *,
+        lag_sec: int,
+        fallback_steps: int,
+    ) -> np.ndarray:
+        """Exact timestamp-lagged spread change (index fallback when needed)."""
+
+        column = f"{_SPREAD_COLUMN_NAMES[(left, right)]}_bps"
+        if left in bar_backed and right in bar_backed:
+            now_val, now_ok = _spread_bps_from(close_at, left, right)
+            past_val, past_ok = _spread_bps_from(close_at_lag[lag_sec], left, right)
+            return np.where(now_ok & past_ok, now_val - past_val, 0.0)
+        return _lagged_change(columns[column], fallback_steps)
+
+    for name, left, right in _SPREAD_PAIRS:
+        columns[f"{name}_chg_30m_bps"] = _spread_change(
+            left, right, lag_sec=1_800, fallback_steps=6
+        )
+    for name, left, right in _SPREAD_PAIRS:
+        columns[f"{name}_chg_60m_bps"] = _spread_change(
+            left, right, lag_sec=3_600, fallback_steps=12
+        )
     for asset in (
         "ABSHODEH_PAPER_TOMORROW",
         "HERAT_PAPER_TOMORROW",
@@ -3314,6 +3422,25 @@ def build_pod_dataset_from_snapshot(
             herat_close = values
         else:
             xau_close = values
+
+    if herat_close is not None and xau_close is not None:
+        # Rebuild canonical ``HERAT_TOMORROW``-only parity & bubble so stale
+        # legacy ``HERAT_TODAY`` snapshot columns cannot pollute retraining.
+        from core.market_intelligence.bubble_lab_tape import OUNCE_TO_MESGHAL_705
+
+        valid_par = (herat_close > 0.0) & (xau_close > 0.0) & (absh > 0.0)
+        if np.any(valid_par):
+            recomputed_parity = np.where(
+                valid_par, (xau_close * herat_close) / OUNCE_TO_MESGHAL_705, parity
+            )
+            recomputed_bubble = np.where(
+                valid_par,
+                BPS
+                * np.log(np.maximum(absh, 1e-9) / np.maximum(recomputed_parity, 1e-9)),
+                bubble,
+            )
+            parity = recomputed_parity
+            bubble = recomputed_bubble
 
     regime_feats = compute_regime_features(absh, bubble, herat_close, xau_close)
     raw_fit = np.asarray(payload["fit_rows"], dtype=np.int64).reshape(-1)

@@ -2913,5 +2913,373 @@ class ScenarioBubbleDeltaTests(unittest.TestCase):
         self.assertEqual(len(set(preserved)), 3)
 
 
+class P1TrainLiveParityTests(unittest.TestCase):
+    """Phase P1: regime keys, exact timestamp lags, purged CV, clean parity."""
+
+    def test_direction_row_reads_canonical_regime_keys(self) -> None:
+        probs = {
+            "TREND_UP_HIGH_VOL": 0.1112,
+            "TREND_DOWN_HIGH_VOL": 0.3674,
+            "CALM_RANGE": 0.0944,
+            "SHOCK_DIVERGENCE": 0.4271,
+        }
+        row = meta._direction_row(
+            meta_bps=5.0,
+            pod_bps={},
+            conflict=0.0,
+            vol_scale=1.0,
+            night=False,
+            regime_probs=probs,
+        )
+        self.assertEqual(row.shape, (len(meta.META_DIRECTION_FEATURES),))
+        np.testing.assert_allclose(
+            row[-4:], [0.1112, 0.3674, 0.0944, 0.4271], rtol=0.0, atol=1e-12
+        )
+        # Legacy short codes still populate the same four columns.
+        legacy = {
+            "TREND_UP": 0.25,
+            "TREND_DOWN": 0.25,
+            "CALM_RANGE": 0.25,
+            "STRESS_SHOCK": 0.25,
+        }
+        legacy_row = meta._direction_row(
+            meta_bps=5.0,
+            pod_bps={},
+            conflict=0.0,
+            vol_scale=1.0,
+            night=False,
+            regime_probs=legacy,
+        )
+        np.testing.assert_allclose(
+            legacy_row[-4:], [0.25, 0.25, 0.25, 0.25], rtol=0.0, atol=1e-12
+        )
+
+    def _leadlag_bars(self) -> dict:
+        start = TICK - 300 * 500
+        epochs = start + 300 * np.arange(500, dtype=np.int64)
+
+        def _bars(asset: str, base: float, drift: float, wave: float) -> "sv.AssetBars":
+            steps = np.arange(500, dtype=np.float64)
+            close = base * np.exp(drift * steps + wave * np.sin(steps / 7.0))
+            return sv.AssetBars(
+                asset=asset,
+                timeframe="5m",
+                bar_epoch=epochs,
+                open=close.copy(),
+                high=close * 1.0005,
+                low=close * 0.9995,
+                close=close,
+                tick_count=np.full(500, 10.0),
+                trade_count=np.full(500, 5.0),
+                buy_count=np.full(500, 3.0),
+                sell_count=np.full(500, 2.0),
+            )
+
+        return {
+            "ABSHODEH_PAPER_TOMORROW": _bars(
+                "ABSHODEH_PAPER_TOMORROW", 1e8, 2e-4, 4e-4
+            ),
+            "ABSHODEH_PAPER_TODAY": _bars("ABSHODEH_PAPER_TODAY", 1e8, 1e-4, 3e-4),
+            "ABSHODEH_PHYSICAL_TOMORROW": _bars(
+                "ABSHODEH_PHYSICAL_TOMORROW", 1e8, 3e-4, 5e-4
+            ),
+            "ABSHODEH_SWIM_TOMORROW": _bars(
+                "ABSHODEH_SWIM_TOMORROW", 1e8, 1.5e-4, 6e-4
+            ),
+            "HERAT_PAPER_TOMORROW": _bars("HERAT_PAPER_TOMORROW", 3e5, 4e-4, 8e-4),
+            "HERAT_CASH": _bars("HERAT_CASH", 3e5, 1e-4, 2e-4),
+        }
+
+    def test_leadlag_single_row_matches_full_grid(self) -> None:
+        bars = self._leadlag_bars()
+        grid_epochs = np.asarray(bars["HERAT_PAPER_TOMORROW"].bar_epoch)[100:]
+        names, full = sv.compute_leadlag_features(bars, grid_epochs)
+        for name in (
+            "herat_tom_vs_cash_chg_60m_bps",
+            "absh_paper_tom_vs_today_chg_30m_bps",
+            "absh_paper_tom_vs_today_chg_60m_bps",
+            "absh_physical_tom_vs_paper_tom_chg_30m_bps",
+            "absh_physical_tom_vs_paper_tom_chg_60m_bps",
+            "absh_swim_tom_vs_paper_tom_chg_30m_bps",
+            "absh_swim_tom_vs_paper_tom_chg_60m_bps",
+        ):
+            column = full[:, names.index(name)]
+            self.assertGreater(float(np.max(np.abs(column))), 0.0, name)
+        for position in (0, 37, 120, len(grid_epochs) - 1):
+            tick = int(grid_epochs[position])
+            one_names, one = sv.compute_leadlag_features(
+                bars, np.asarray([tick], dtype=np.int64)
+            )
+            self.assertEqual(one_names, names)
+            np.testing.assert_allclose(
+                one[0], full[position], rtol=0.0, atol=1e-9, err_msg=str(tick)
+            )
+
+
+    def test_classify_regime_probabilities_agree_with_rule_regime(self) -> None:
+        regimes = {
+            "vol_ratio": np.asarray([1.0, 1.0, 1.0, 3.0]),
+            "bubble_z_288": np.asarray([0.0, 0.0, 0.0, 3.0]),
+            "z_trend_4h": np.asarray([2.5, -2.5, 0.2, 0.1]),
+            "vol_2h": np.asarray([1.2, 1.2, 1.2, 3.0]),
+            "cross_divergence": np.asarray([0.0, 0.0, 0.0, 1.6]),
+        }
+        thresholds = {
+            "vol_shock_q": 1.5,
+            "bub_shock_q": 2.0,
+            "trend_q": 1.0,
+            "median_vol": 1.2,
+        }
+        out = sv.classify_regime_series(regimes, thresholds)
+        expected = [
+            "TREND_UP_HIGH_VOL",
+            "TREND_DOWN_HIGH_VOL",
+            "CALM_RANGE",
+            "SHOCK_DIVERGENCE",
+        ]
+        self.assertEqual([str(code) for code in out["regimes"]], expected)
+        probs = np.asarray(out["probs"], dtype=np.float64)
+        np.testing.assert_allclose(
+            probs.sum(axis=1), np.ones(4), rtol=0.0, atol=1e-12
+        )
+        argmax = [pc.MARKET_REGIMES[int(np.argmax(row))] for row in probs]
+        self.assertEqual(argmax, expected)
+        # Random sweep: ``argmax(probs)`` never disagrees with the rule regime.
+        rng = np.random.default_rng(11)
+        sweep = {
+            "vol_ratio": rng.uniform(0.3, 3.0, 400),
+            "bubble_z_288": rng.normal(0.0, 2.5, 400),
+            "z_trend_4h": rng.normal(0.0, 2.5, 400),
+            "vol_2h": rng.uniform(0.5, 9.0, 400),
+            "cross_divergence": rng.uniform(0.0, 2.0, 400),
+        }
+        sweep_out = sv.classify_regime_series(sweep, thresholds)
+        sweep_probs = np.asarray(sweep_out["probs"], dtype=np.float64)
+        sweep_argmax = np.asarray(
+            [pc.MARKET_REGIMES[int(np.argmax(row))] for row in sweep_probs],
+            dtype=object,
+        )
+        np.testing.assert_array_equal(
+            sweep_argmax, np.asarray(sweep_out["regimes"], dtype=object)
+        )
+
+    def test_latest_regime_state_computes_cross_divergence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            db = tmp_path / "ohlcv.sqlite3"
+            _ohlcv_db(
+                db,
+                {
+                    "ABSHODEH_PAPER_TOMORROW": _trend_bars(
+                        TICK, 900, start=ORIGIN_TOMAN, drift=0.0
+                    ),
+                    "HERAT_PAPER_TOMORROW": _trend_bars(
+                        TICK, 900, start=300_000.0, drift=3e-4
+                    ),
+                    "XAUUSD": _trend_bars(TICK, 900, start=3_700.0, drift=1e-5),
+                },
+            )
+            state = sv.latest_regime_state(
+                TICK,
+                ohlcv_db_path=db,
+                shadow_ledger_path=tmp_path / "missing.sqlite3",
+                bundle_path=tmp_path / "missing.pkl",
+            )
+        self.assertTrue(state["herat_divergence_available"])
+        self.assertTrue(state["xau_divergence_available"])
+        self.assertGreater(float(state["cross_divergence"]), 0.0)
+        self.assertIn(state["regime_code"], pc.MARKET_REGIMES)
+
+
+    def test_live_herat_clock_prior_is_non_zero_and_causal(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            db = tmp_path / "ohlcv.sqlite3"
+            _mtf_ohlcv_db(db, TICK)
+            snapshot = tmp_path / "ta_snapshot.json"
+            _ta_snapshot(snapshot, TICK)
+            bundle_path = tmp_path / "herat.pkl"
+            with open(bundle_path, "wb") as handle:
+                pickle.dump(
+                    _herat_bundle(
+                        10.0, {"p10_bps": -3.0, "p90_bps": 5.0}, convention=None
+                    ),
+                    handle,
+                    protocol=5,
+                )
+            captured: dict = {}
+            real = podmod.compute_herat_domain_features
+
+            def _spy(bars_5m, *, targets=None):
+                out = real(bars_5m, targets=targets)
+                captured["targets"] = targets
+                captured["names"] = list(out[0])
+                captured["matrix"] = np.asarray(out[1], dtype=np.float64).copy()
+                return out
+
+            with mock.patch.object(
+                podmod, "compute_herat_domain_features", side_effect=_spy
+            ):
+                signals, health = podmod.run_herat_pod(
+                    TICK,
+                    ohlcv_db_path=db,
+                    bundle_path=bundle_path,
+                    ta_snapshot_path=snapshot,
+                )
+            self.assertNotEqual(health.status, "OFFLINE", health.error_msg)
+            self.assertEqual(len(signals), 3)
+            self.assertIsNotNone(captured.get("targets"))
+            names = captured["names"]
+            matrix = captured["matrix"]
+            for horizon in pc.POD_HORIZONS:
+                name = f"herat_clock_prior_{horizon}"
+                self.assertIn(name, names)
+                column = matrix[:, names.index(name)]
+                self.assertGreater(float(np.max(np.abs(column))), 0.0, name)
+                self.assertNotEqual(float(column[-1]), 0.0, name)
+
+            # Suffix perturbation: dropping bars after ``TICK - 1h`` must leave
+            # every earlier clock-prior row bit-identical.
+            full_bars, _mtf = podmod._load_herat_frames(db, TICK)
+            short_bars, _mtf_short = podmod._load_herat_frames(db, TICK - 3_600)
+            full_targets = podmod.build_herat_targets(
+                full_bars["HERAT_PAPER_TOMORROW"], pc.POD_HORIZONS
+            )
+            short_targets = podmod.build_herat_targets(
+                short_bars["HERAT_PAPER_TOMORROW"], pc.POD_HORIZONS
+            )
+            full_names, full_X, _ = real(full_bars, targets=full_targets)
+            short_names, short_X, _ = real(short_bars, targets=short_targets)
+            self.assertEqual(full_names, short_names)
+            common = int(short_X.shape[0])
+            self.assertGreater(common, 100)
+            np.testing.assert_allclose(short_X, full_X[:common], rtol=0.0, atol=1e-12)
+
+
+    def test_inner_splits_purge_label_maturity(self) -> None:
+        n = 400
+        origin = (TICK + 300 * np.arange(n, dtype=np.int64)).astype(np.int64)
+        target = origin + 14_400
+        idx = np.arange(n, dtype=np.int64)
+        splits = meta._inner_splits(
+            idx,
+            blocks=3,
+            origin_epochs=origin,
+            target_epochs=target,
+            horizon_seconds=14_400,
+        )
+        self.assertTrue(splits)
+        for train_slice, test_slice in splits:
+            val_start = int(np.min(origin[test_slice]))
+            self.assertTrue(bool(np.all(target[train_slice] <= val_start)))
+            self.assertGreaterEqual(int(train_slice.size), 20)
+            self.assertGreaterEqual(int(test_slice.size), 10)
+        # Without the maturity inputs the legacy behaviour is bit-identical.
+        legacy = meta._inner_splits(idx, blocks=3)
+        self.assertEqual(len(legacy), len(splits))
+        np.testing.assert_array_equal(legacy[0][1], splits[0][1])
+
+    def test_val_meta_bundle_gets_real_conflict_and_purged_cv(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write_pod_snapshot(Path(tmp) / "snap", n_rows=1_200)
+            payload = np.load(path, allow_pickle=True)
+            epochs = np.asarray(payload["bar_end_epoch"], dtype=np.int64)
+            ds = sv.build_pod_dataset_from_snapshot(
+                path, cutoff_epoch=int(epochs[995])
+            )
+        n = int(ds.n_rows)
+        steps = np.arange(n, dtype=np.float64)
+        swing = np.where(np.arange(n) % 6 < 3, -28.0, 6.0)
+        predictions: dict[str, dict[str, np.ndarray]] = {
+            pod: {} for pod in meta.META_POD_ORDER
+        }
+        for horizon in pc.POD_HORIZONS:
+            predictions["bubble_pod"][horizon] = 18.0 + 2.0 * np.sin(steps / 9.0)
+            predictions["offer_microstructure_pod"][horizon] = 14.0 + np.cos(
+                steps / 5.0
+            )
+            predictions["herat_pod"][horizon] = swing
+            predictions["structure_global_pod"][horizon] = 0.9 * swing
+            predictions["cross_asset_leadlag_pod"][horizon] = 0.8 * swing
+            predictions["regime_time_pod"][horizon] = np.zeros(n)
+            predictions["price_anchor_pod"][horizon] = np.zeros(n)
+        bundle = replay._val_meta_bundle(ds, predictions, horizons=pc.POD_HORIZONS)
+        conflict_index = meta.META_DIRECTION_FEATURES.index("conflict_score")
+        checked = 0
+        for horizon in pc.POD_HORIZONS:
+            model = (bundle.get("direction") or {}).get(horizon)
+            if model is None:
+                continue
+            checked += 1
+            self.assertGreater(
+                float(model["feature_std"][conflict_index]), 1e-4, horizon
+            )
+            self.assertIs(
+                bundle["inner_cv"][horizon]["purged_inner_splits"], True, horizon
+            )
+        self.assertGreaterEqual(checked, 1)
+
+
+    def test_snapshot_dataset_recomputes_canonical_parity_and_bubble(self) -> None:
+        from core.market_intelligence.bubble_lab_tape import OUNCE_TO_MESGHAL_705
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            path = _write_pod_snapshot(tmp_path / "snap", n_rows=360)
+            payload = np.load(path, allow_pickle=True)
+            epochs = np.asarray(payload["bar_end_epoch"], dtype=np.int64)
+            absh = np.asarray(payload["abshodeh_toman"], dtype=np.float64)
+            stale_parity = np.asarray(payload["parity_toman"], dtype=np.float64)
+            # Force a stale ``HERAT_TODAY``-style parity into the snapshot.
+            payload_dict = {
+                key: np.asarray(value) for key, value in payload.items()
+            }
+            payload_dict["parity_toman"] = stale_parity * 1.01
+            np.savez(path, **payload_dict)
+            db = tmp_path / "ohlcv.sqlite3"
+            steps = np.arange(epochs.size, dtype=np.float64)
+            herat = 300_000.0 * (1.0 + 2e-4 * steps)
+            xau = 3_700.0 * (1.0 + 5e-5 * steps)
+            _ohlcv_db(
+                db,
+                {
+                    "HERAT_PAPER_TOMORROW": [
+                        (int(epoch) - 300, float(price))
+                        for epoch, price in zip(epochs, herat)
+                    ],
+                    "XAUUSD": [
+                        (int(epoch) - 300, float(price))
+                        for epoch, price in zip(epochs, xau)
+                    ],
+                },
+            )
+            cutoff = int(epochs[int(0.8 * epochs.size)])
+            clean = sv.build_pod_dataset_from_snapshot(
+                path, ohlcv_db_path=db, cutoff_epoch=cutoff
+            )
+            untouched = sv.build_pod_dataset_from_snapshot(
+                path, cutoff_epoch=cutoff
+            )
+        expected_parity = (xau * herat) / OUNCE_TO_MESGHAL_705
+        np.testing.assert_allclose(
+            clean.parity_toman, expected_parity, rtol=1e-12, atol=1e-6
+        )
+        np.testing.assert_allclose(
+            clean.bubble_bps,
+            10_000.0 * np.log(absh / expected_parity),
+            rtol=1e-10,
+            atol=1e-6,
+        )
+        # No OHLCV context -> the synthetic snapshot columns stay untouched.
+        np.testing.assert_allclose(
+            untouched.parity_toman, stale_parity * 1.01, rtol=1e-12, atol=1e-6
+        )
+        self.assertGreater(
+            float(np.max(np.abs(clean.parity_toman - stale_parity * 1.01))), 0.0
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

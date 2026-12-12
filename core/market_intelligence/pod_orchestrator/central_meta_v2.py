@@ -107,6 +107,25 @@ META_DIRECTION_FEATURES: tuple[str, ...] = (
     "p_shock",
 )
 META_DIRECTION_CLASSES: tuple[str, ...] = ("UP", "DOWN", "RANGE")
+#: Legacy (pre-``MARKET_REGIMES``) regime names that may still appear in older
+#: callers/bundles. Canonical reads never rely on them, but they keep backward
+#: compatibility for replay harnesses that still emit the short codes.
+_LEGACY_REGIME_ALIASES: dict[str, str] = {
+    "TREND_UP_HIGH_VOL": "TREND_UP",
+    "TREND_DOWN_HIGH_VOL": "TREND_DOWN",
+    "SHOCK_DIVERGENCE": "STRESS_SHOCK",
+}
+
+
+def _regime_prob_for(regime_probs: Mapping[str, float], code: str) -> float:
+    """Read one regime probability by canonical code, then legacy alias."""
+
+    if code in regime_probs:
+        return _safe_float(regime_probs.get(code), 0.0)
+    legacy = _LEGACY_REGIME_ALIASES.get(code)
+    if legacy and legacy in regime_probs:
+        return _safe_float(regime_probs.get(legacy), 0.0)
+    return 0.0
 
 
 def _safe_float(value: Any, default: float = 0.0) -> float:
@@ -137,14 +156,31 @@ def _normalize_weights(values: Sequence[float]) -> list[float]:
 
 
 def _inner_splits(
-    ordered_idx: np.ndarray, blocks: int = 3
+    ordered_idx: np.ndarray,
+    blocks: int = 3,
+    *,
+    origin_epochs: np.ndarray | None = None,
+    target_epochs: np.ndarray | None = None,
+    horizon_seconds: int = 0,
 ) -> list[tuple[np.ndarray, np.ndarray]]:
-    """Chronological expanding-window ``(train_idx, test_idx)`` splits."""
+    """Chronological expanding-window ``(train_idx, test_idx)`` splits.
+
+    When ``origin_epochs`` is provided the training side of every inner split is
+    additionally purged of rows whose label only matures *after* the first test
+    decision, so an inner fold can never peek at a label that was still unknown
+    at validation time.
+    """
 
     idx = np.asarray(ordered_idx, dtype=np.int64)
     n_rows = int(idx.size)
     if n_rows < 30:
         return []
+    if origin_epochs is not None:
+        origins_full = np.asarray(origin_epochs, dtype=np.float64).reshape(-1)
+        if idx.size and origins_full.size > int(np.max(idx)):
+            order = np.argsort(origins_full[idx], kind="stable")
+            if not np.array_equal(order, np.arange(idx.size)):
+                idx = idx[order]
     count = max(int(blocks), 2)
     edges = np.linspace(0, n_rows, count + 1).astype(int)
     splits: list[tuple[np.ndarray, np.ndarray]] = []
@@ -153,6 +189,21 @@ def _inner_splits(
         test_end = int(edges[pos + 1])
         train_slice = idx[:train_end]
         test_slice = idx[train_end:test_end]
+        if origin_epochs is not None and test_slice.size:
+            origins = np.asarray(origin_epochs, dtype=np.float64).reshape(-1)
+            val_start = int(np.min(origins[test_slice]))
+            train_origins = origins[train_slice]
+            if target_epochs is not None:
+                labels = np.asarray(target_epochs, dtype=np.float64).reshape(-1)
+                train_targets = labels[train_slice]
+                train_maturity = np.where(
+                    train_targets > 0.0,
+                    train_targets,
+                    train_origins + float(int(horizon_seconds)),
+                )
+            else:
+                train_maturity = train_origins + float(int(horizon_seconds))
+            train_slice = train_slice[train_maturity <= float(val_start)]
         if train_slice.size >= 20 and test_slice.size >= 10:
             splits.append((train_slice, test_slice))
     return splits
@@ -402,6 +453,8 @@ def train_central_meta_v2_bundle(
     inner_blocks: int = 3,
     bundle_path: Path | str | None = None,
     extra_meta: Mapping[str, Any] | None = None,
+    origin_epochs: np.ndarray | None = None,
+    target_epochs: Mapping[str, np.ndarray] | None = None,
 ) -> dict[str, Any]:
     """Train the learned regime-gated meta-router on ``val_rows`` only."""
 
@@ -409,6 +462,11 @@ def train_central_meta_v2_bundle(
     probs = np.asarray(regime_probs, dtype=np.float64)
     codes = np.asarray(regime_codes, dtype=np.int64).reshape(-1)
     n_rows = int(codes.size)
+    origin_ep = (
+        None
+        if origin_epochs is None
+        else np.asarray(origin_epochs, dtype=np.int64).reshape(-1)
+    )
     weights: dict[str, dict[str, dict[str, float]]] = {}
     global_weights: dict[str, dict[str, float]] = {}
     residual_betas_by_regime: dict[str, dict[str, dict[str, float]]] = {}
@@ -437,7 +495,18 @@ def train_central_meta_v2_bundle(
         anchor = preds[:, 0]
         anchor_mae = float(np.mean(np.abs(anchor[usable] - actual[usable])))
 
-        splits = _inner_splits(usable, inner_blocks)
+        t_ep_h = (
+            None
+            if not target_epochs or horizon not in target_epochs
+            else np.asarray(target_epochs[horizon], dtype=np.int64).reshape(-1)
+        )
+        horizon_seconds = int(HORIZON_MINUTES.get(horizon, 0)) * 60
+        purge_kwargs: dict[str, Any] = {
+            "origin_epochs": origin_ep,
+            "target_epochs": t_ep_h,
+            "horizon_seconds": horizon_seconds,
+        }
+        splits = _inner_splits(usable, inner_blocks, **purge_kwargs)
         chosen_lam = 1e6
         best_score = float("inf")
         best_gains: list[float] = []
@@ -535,7 +604,7 @@ def train_central_meta_v2_bundle(
                 betas_by_reg[code] = dict(global_residual_betas[horizon])
                 raw_betas_by_reg[code] = list(glob_betas)
                 continue
-            r_splits = _inner_splits(regime_rows, 2)
+            r_splits = _inner_splits(regime_rows, 2, **purge_kwargs)
             best_r_lam = 1e6
             best_r_cv = float("inf")
             global_cv = float("inf")
@@ -654,7 +723,10 @@ def train_central_meta_v2_bundle(
             "improved_over_anchor": bool(improved),
             "lambda": chosen_lam,
         }
-        inner_cv[horizon] = {"folds": fold_report}
+        inner_cv[horizon] = {
+            "folds": fold_report,
+            "purged_inner_splits": bool(origin_ep is not None),
+        }
 
         features = _direction_features(
             meta_pred,
@@ -845,10 +917,7 @@ def _direction_row(
             _safe_float(conflict, 0.0),
             _safe_float(vol_scale, 1.0),
             1.0 if night else 0.0,
-            _safe_float(regime_probs.get("TREND_UP"), 0.0),
-            _safe_float(regime_probs.get("TREND_DOWN"), 0.0),
-            _safe_float(regime_probs.get("CALM_RANGE"), 0.0),
-            _safe_float(regime_probs.get("STRESS_SHOCK"), 0.0),
+            *[_regime_prob_for(regime_probs, code) for code in MARKET_REGIMES],
         ],
         dtype=np.float64,
     )

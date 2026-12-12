@@ -877,6 +877,7 @@ def _fit_joint_v2_meta_oof_and_eval(
         dataset.overnight.get(horizon, np.zeros(n, dtype=bool)), dtype=bool
     )
     preds = np.zeros(n, dtype=np.float64)
+    ta_fx_preds = np.zeros(n, dtype=np.float64)
     fit_tail = fit_rows
     val_epochs = dataset.epochs[val_rows] if val_rows.size else np.zeros(0, dtype=np.int64)
 
@@ -912,6 +913,11 @@ def _fit_joint_v2_meta_oof_and_eval(
                 dtype=np.float64,
             )
         preds[block] = np.where(night[block], matrix[block] @ w_ov, matrix[block] @ w_in)
+        ta_fx_preds[block] = np.where(
+            night[block],
+            matrix[block][:, 1:] @ w_ov[1:],
+            matrix[block][:, 1:] @ w_in[1:],
+        )
 
     vr = val_rows[matured[val_rows]]
     full_w_in = np.asarray([1.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
@@ -942,9 +948,17 @@ def _fit_joint_v2_meta_oof_and_eval(
         matrix[eval_mask] @ full_w_ov,
         matrix[eval_mask] @ full_w_in,
     )
+    ta_fx_preds[eval_mask] = np.where(
+        night[eval_mask],
+        matrix[eval_mask][:, 1:] @ full_w_ov[1:],
+        matrix[eval_mask][:, 1:] @ full_w_in[1:],
+    )
     return np.nan_to_num(preds, nan=0.0, posinf=0.0, neginf=0.0), {
         "intraday_weights": [round(float(v), 6) for v in full_w_in],
         "overnight_weights": [round(float(v), 6) for v in full_w_ov],
+        "ta_fx_bps": np.nan_to_num(
+            ta_fx_preds, nan=0.0, posinf=0.0, neginf=0.0
+        ),
     }
 
 
@@ -1067,6 +1081,7 @@ def _train_v2_base_pods(
             )
         bubble_bundles: dict[str, Any] = {}
         anchor_weights: dict[str, Any] = {}
+        ta_fx_by_horizon: dict[str, np.ndarray] = {}
         bubble_shrinkage: dict[str, float] = {}
         _ = herat_index
         for horizon in target_horizons:
@@ -1134,9 +1149,15 @@ def _train_v2_base_pods(
                 val_rows=val_rows,
             )
             predictions["price_anchor_pod"][horizon] = anchor_pred
+            ta_fx_arr = joint_w.pop("ta_fx_bps", None)
             anchor_weights[horizon] = joint_w
+            if ta_fx_arr is not None:
+                ta_fx_by_horizon[horizon] = np.asarray(ta_fx_arr, dtype=np.float64)
 
-        # Scale shorter horizons not present in JOINT_HORIZON_PAIRS (e.g. "30m").
+        # "30m" is not present in JOINT_HORIZON_PAIRS: derive it exactly like the
+        # live ``price_anchor_pod`` (``pods.py``): ``0.5 * ta_fx_60m`` plus
+        # ``0.20 * bubble_30m``, where the other pods scale their 60m forecast by
+        # ``0.55``.
         for horizon in target_horizons:
             if horizon in predictions["price_anchor_pod"]:
                 continue
@@ -1146,9 +1167,17 @@ def _train_v2_base_pods(
                     "bubble_pod",
                     "structure_global_pod",
                     "herat_pod",
-                    "price_anchor_pod",
                 ):
                     predictions[pod_name][horizon] = 0.55 * predictions[pod_name][ref]
+                ta_fx_ref = ta_fx_by_horizon.get(ref)
+                if ta_fx_ref is not None:
+                    predictions["price_anchor_pod"][horizon] = (
+                        0.5 * ta_fx_ref + 0.20 * predictions["bubble_pod"][horizon]
+                    )
+                else:
+                    predictions["price_anchor_pod"][horizon] = (
+                        0.55 * predictions["price_anchor_pod"][ref]
+                    )
 
         bundles["bubble_pod"] = {
             "models": bubble_bundles,
@@ -1325,6 +1354,47 @@ def _fit_val_scenario_priors_by_conflict(
     return out
 
 
+def _val_conflict_scores(
+    predictions: Mapping[str, Mapping[str, np.ndarray]],
+    horizon: str,
+    val_rows: np.ndarray,
+    n_rows: int,
+) -> np.ndarray:
+    """Real Layer-1 ``conflict_score`` for every val row (train == live)."""
+
+    from core.market_intelligence.pod_orchestrator.central_layer1 import (
+        BUBBLE_WEIGHTS,
+        EXTERNAL_WEIGHTS,
+        detect_conflict,
+    )
+
+    rows = np.asarray(val_rows, dtype=np.int64)
+
+    def _force(weights: Mapping[str, float]) -> np.ndarray:
+        total = 0.0
+        acc = np.zeros(rows.size, dtype=np.float64)
+        for pod_name, weight in weights.items():
+            values = predictions.get(pod_name, {}).get(horizon)
+            if values is None:
+                continue
+            arr = np.asarray(values, dtype=np.float64)
+            if arr.size != int(n_rows):
+                continue
+            acc += float(weight) * np.nan_to_num(arr[rows], nan=0.0)
+            total += float(weight)
+        return acc / total if total > 0.0 else acc
+
+    bubble_force = _force(BUBBLE_WEIGHTS)
+    external_force = _force(EXTERNAL_WEIGHTS)
+    return np.asarray(
+        [
+            float(detect_conflict(float(bubble), float(external))[1])
+            for bubble, external in zip(bubble_force, external_force)
+        ],
+        dtype=np.float64,
+    )
+
+
 def _val_meta_bundle(
     dataset: Any,
     predictions: Mapping[str, Mapping[str, np.ndarray]],
@@ -1338,6 +1408,10 @@ def _val_meta_bundle(
     base_preds: dict[str, np.ndarray] = {}
     actual: dict[str, np.ndarray] = {}
     night: dict[str, np.ndarray] = {}
+    conflict_scores: dict[str, np.ndarray] = {}
+    horizon_target_epochs: dict[str, np.ndarray] = {}
+    dataset_epochs = np.asarray(dataset.epochs, dtype=np.int64)
+    dataset_target_epochs = getattr(dataset, "target_epochs", None) or {}
     for horizon in horizons:
         columns = [
             np.asarray(predictions.get(pod, {}).get(horizon, np.zeros(dataset.n_rows)))
@@ -1361,6 +1435,13 @@ def _val_meta_bundle(
             dataset.overnight.get(horizon, np.zeros(dataset.n_rows, dtype=bool)),
             dtype=bool,
         )[val_rows]
+        conflict_scores[horizon] = _val_conflict_scores(
+            predictions, horizon, val_rows, dataset.n_rows
+        )
+        if horizon in dataset_target_epochs:
+            horizon_target_epochs[horizon] = np.asarray(
+                dataset_target_epochs[horizon], dtype=np.int64
+            )[val_rows]
     bundle = train_central_meta_v2_bundle(
         base_preds=base_preds,
         regime_probs=np.asarray(dataset.regime_probs, dtype=np.float64)[val_rows],
@@ -1368,8 +1449,11 @@ def _val_meta_bundle(
         vol_scale=np.asarray(dataset.vol_scale, dtype=np.float64)[val_rows],
         crosses_overnight=night,
         actual_ret_bps=actual,
+        conflict_score=conflict_scores,
         horizons=list(horizons),
         bundle_path=None,
+        origin_epochs=dataset_epochs[val_rows],
+        target_epochs=horizon_target_epochs,
     )
     bundle["scenario_priors_by_conflict"] = _fit_val_scenario_priors_by_conflict(
         dataset, predictions, bundle, horizons

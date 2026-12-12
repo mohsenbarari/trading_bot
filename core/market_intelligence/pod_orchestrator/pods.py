@@ -72,6 +72,7 @@ from core.market_intelligence.pod_orchestrator.contracts import (
 from core.market_intelligence.pod_orchestrator.specialists_v2 import (
     RESIDUAL_CONVENTION_ACTUAL_MINUS_PRED,
     _apply_residual_band,
+    _asof_values,
     build_pod_dataset_from_snapshot,
     run_cross_asset_leadlag_pod,
     run_market_regime_pod,
@@ -1359,7 +1360,10 @@ def run_herat_pod(
                 latency_ms=_elapsed_ms(started),
                 snapshot_path=ta_snapshot_path,
             )
-        dom_names, dom_X, _meta = compute_herat_domain_features(bars_5m)
+        live_targets = build_herat_targets(tom, POD_HORIZONS)
+        dom_names, dom_X, _meta = compute_herat_domain_features(
+            bars_5m, targets=live_targets
+        )
         ta_names, ta_X = compute_upgraded_ta_v2_features(tom, mtf_herat)
         base_names = dom_names + ta_names
         base_X = np.hstack([dom_X, ta_X])
@@ -2712,10 +2716,27 @@ def train_all_v2_live_bundles(
 
     regime_path = out_dir / DEFAULT_REGIME_BUNDLE.name
     try:
+        herat_close: np.ndarray | None = None
+        xau_close: np.ndarray | None = None
+        for asset in ("HERAT_PAPER_TOMORROW", "XAUUSD"):
+            bars = dataset.bars_by_asset.get(asset)
+            if bars is None or bars.n_bars == 0:
+                continue
+            values, _age = _asof_values(
+                np.asarray(bars.bar_epoch, dtype=np.int64),
+                np.asarray(bars.close, dtype=np.float64),
+                np.asarray(dataset.epochs, dtype=np.int64),
+            )
+            if asset == "HERAT_PAPER_TOMORROW":
+                herat_close = values
+            else:
+                xau_close = values
         bundle = train_market_regime_bundle(
             dataset.absh_close,
             dataset.bubble_bps,
             dataset.fit_rows,
+            herat_close=herat_close,
+            xau_close=xau_close,
             bundle_path=regime_path,
             extra_meta={"n_rows": dataset.n_rows},
         )
