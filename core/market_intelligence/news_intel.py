@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 import hashlib
 import html
@@ -877,6 +877,673 @@ def infer_event_theme(title: str, body: str = "", category: str = "OTHER") -> st
     if cat == "FED_MACRO":
         return "FED_RATE_POLICY"
     return "OTHER_THEME"
+
+
+# ---------------------------------------------------------------------------
+# Phase 0A: 5-Stage News Scoring Engine, Live 5-15m Tape Confirmation and the
+# Dual-Channel Transmission Matrix (XAU vs Herat). 100% pure stdlib.
+# ---------------------------------------------------------------------------
+
+# 4-tier action ladder: rhetoric can never outrank executed policy/kinetic action.
+ACTION_LADDER_LEVELS: dict[str, dict[str, float]] = {
+    "L1_RHETORIC": {
+        "multiplier": 0.15,
+        "half_life_xau_sec": 1800.0,  # 30m
+        "half_life_herat_sec": 1800.0,  # 30m
+    },
+    "L2_SIGNAL_TALKS": {
+        "multiplier": 0.45,
+        "half_life_xau_sec": 7200.0,  # 2h
+        "half_life_herat_sec": 7200.0,  # 2h
+    },
+    "L3_POLICY_ACTION": {
+        "multiplier": 0.80,
+        "half_life_xau_sec": 14400.0,  # 4h
+        "half_life_herat_sec": 14400.0,  # 4h
+    },
+    "L4_KINETIC_CLOSURE": {
+        "multiplier": 1.00,
+        "half_life_xau_sec": 43200.0,  # 12h
+        "half_life_herat_sec": 86400.0,  # 24h
+    },
+}
+
+ACTION_LADDER_ORDER: tuple[str, ...] = (
+    "L1_RHETORIC",
+    "L2_SIGNAL_TALKS",
+    "L3_POLICY_ACTION",
+    "L4_KINETIC_CLOSURE",
+)
+
+TAPE_STATUS_VALUES: tuple[str, ...] = (
+    "TAPE_CONFIRMED",
+    "TAPE_PENDING",
+    "TAPE_PENDING_CLOSED",
+    "TAPE_PRICED_IN_FLAT",
+    "TAPE_REVERSED",
+)
+
+TAPE_CONFIRMED_DEADBAND_BPS_XAU = 10.0
+TAPE_CONFIRMED_DEADBAND_BPS_HERAT = 12.0
+TAPE_REACTION_MIN_SEC = 300
+TAPE_REACTION_MAX_SEC = 900
+
+_RHETORIC_CUES: tuple[str, ...] = (
+    "تهدید لفظی",
+    "هشدار داد",
+    "هشدار می‌دهد",
+    "گمانه‌زنی",
+    "گمانه زنی",
+    "احتمال دارد",
+    "تحلیلگران",
+    "کارشناسان معتقدند",
+    "warned",
+    "warns",
+    "could consider",
+    "may consider",
+    "might consider",
+    "analyst says",
+    "analysts say",
+    "analysts believe",
+    "speculation",
+    "speculative",
+    "rhetoric",
+)
+
+_TALKS_CUES: tuple[str, ...] = (
+    "مذاکره",
+    "مذاکرات",
+    "دیدار",
+    "گفتگو",
+    "talks",
+    "negotiation",
+    "guidance",
+    "ahead of",
+    "در آستانه",
+)
+
+_KINETIC_CUES: tuple[str, ...] = (
+    "حمله مستقیم",
+    "حمله موشکی",
+    "حمله هوایی",
+    "شلیک موشک",
+    "بسته شدن تنگه هرمز",
+    "تنگه هرمز بسته",
+    "تعطیلی بازار",
+    "توقف معاملات",
+    "airstrike",
+    "air strike",
+    "missile strike",
+    "direct strike",
+    "kinetic strike",
+    "hormuz blockade",
+    "strait of hormuz closed",
+    "blockade of hormuz",
+    "ceasefire signed",
+    "emergency rate",
+)
+
+_BAZAAR_CLOSURE_CUES: tuple[str, ...] = (
+    "تعطیلی بازار",
+    "توقف معاملات",
+    "بسته شدن بازار",
+    "تعطیل شد",
+    "closure",
+    "closed",
+    "halted trading",
+)
+
+_DECREE_EXECUTION_CUES: tuple[str, ...] = (
+    "مصوبه",
+    "بخشنامه",
+    "ابلاغ شد",
+    "حراج سکه",
+    "حراج شمش",
+    "نرخ توافقی",
+    "tariff imposed",
+    "sanctions imposed",
+    "rate decision",
+    "executive order signed",
+)
+
+_POLICY_CUES: tuple[str, ...] = (
+    "cpi",
+    "nfp",
+    "pce",
+    "fomc",
+    "gdp",
+    "nonfarm",
+    "payrolls",
+    "rate decision",
+    "تحریم جدید",
+    "مصوبه",
+    "بخشنامه بانک مرکزی",
+    "حراج سکه",
+    "حراج شمش",
+    "نرخ توافقی",
+    "tariff imposed",
+    "sanctions imposed",
+)
+
+_IRAN_DOMESTIC_CATEGORIES: tuple[str, ...] = (
+    "IRAN_GOLD_BAZAAR",
+    "IRAN_FX_CBI",
+    "IRAN_FX_POLICY",
+    "IRAN_POLICY",
+)
+
+_IRAN_DOMESTIC_THEMES: tuple[str, ...] = (
+    "TEHRAN_GOLD_BAZAAR",
+    "IRAN_CBI_FX_POLICY",
+)
+
+_IRAN_DOMESTIC_TITLE_CUES: tuple[str, ...] = (
+    "بازار طلای تهران",
+    "اتحادیه طلا",
+    "حراج سکه",
+    "حراج شمش",
+    "نرخ توافقی",
+    "بخشنامه بانک مرکزی",
+    "مصوبه بانک مرکزی",
+    "آبشده",
+    "tehran gold bazaar",
+    "central bank of iran",
+)
+
+_MIDEAST_KINETIC_THEMES: tuple[str, ...] = (
+    "HORMUZ_MARITIME_INCIDENTS",
+    "DIRECT_MILITARY_ESCALATION",
+    "HOUTHI_REGIONAL_STRIKES",
+)
+
+_MIDEAST_TITLE_CUES: tuple[str, ...] = (
+    "هرمز",
+    "تنگه هرمز",
+    "hormuz",
+    "اسرائیل",
+    "israel",
+    "israeli",
+    "حمله موشکی",
+    "missile strike",
+    "airstrike",
+    "air strike",
+    "direct strike",
+    "حمله مستقیم",
+    "غزه",
+    "gaza",
+    "حوثی",
+    "houthi",
+    "حزب الله",
+    "hezbollah",
+)
+
+_US_MACRO_TITLE_CUES: tuple[str, ...] = (
+    "fomc",
+    "cpi",
+    "nfp",
+    "pce",
+    "gdp",
+    "ecb",
+    "boj",
+    "boe",
+    "federal reserve",
+    "rate decision",
+    "nonfarm",
+    "payrolls",
+)
+
+_IRAN_CONTAMINATION_CUES: tuple[str, ...] = (
+    "ایران",
+    "iran",
+    "هرات",
+    "herat",
+    "تومان",
+    "toman",
+    "ریال",
+    "rial",
+)
+
+
+_CONFIRMED_EXECUTION_CUES: tuple[str, ...] = (
+    "انجام شد",
+    "رخ داد",
+    "اصابت کرد",
+    "شلیک شد",
+    "تعطیل شد",
+    "بسته شد",
+    "متوقف شد",
+    "تایید شد",
+    "confirmed",
+    "struck",
+    "hit ",
+    "hits ",
+    "launched",
+    "fired",
+    "closed",
+    "halted",
+    "signed",
+    "exploded",
+)
+
+_SPECULATIVE_CONDITIONAL_CUES: tuple[str, ...] = (
+    "احتمال",
+    "ممکن است",
+    "در صورت",
+    "هشدار داد",
+    "هشدار می‌دهد",
+    "تهدید کرد",
+    "تهدید به",
+    "گمانه‌زنی",
+    "گمانه زنی",
+    "possible ",
+    "potential ",
+    "could ",
+    "may ",
+    "might ",
+    "threatens to",
+    "threatened to",
+    "warned of",
+    "warns of",
+    "fear of",
+    "risk of",
+)
+
+
+def _has_physical_execution(txt: str) -> bool:
+    """True when the text carries an explicit physical/kinetic execution cue."""
+
+    physical = (
+        "airstrike",
+        "air strike",
+        "missile strike",
+        "direct strike",
+        "kinetic strike",
+        "حمله موشکی",
+        "حمله هوایی",
+        "شلیک موشک",
+        "حمله مستقیم",
+        "hormuz blockade",
+        "blockade of hormuz",
+        "بسته شدن تنگه هرمز",
+        "تنگه هرمز بسته",
+        "تعطیلی بازار",
+        "توقف معاملات",
+        "ceasefire signed",
+        "emergency rate",
+    )
+    return any(k in txt for k in physical)
+
+
+def classify_action_ladder(
+    title: str,
+    body: str,
+    *,
+    category: str = "",
+    escalation_level: str = "",
+    is_bazaar_policy: bool = False,
+    raw_ladder: str = "",
+) -> str:
+    """Deterministic 4-tier action ladder with anti-hallucination guardrails.
+
+    LLM output is only trusted when no explicit safety guardrail overrides it:
+    verbal rhetoric or speculative/conditional kinetic warnings are capped at
+    `L1_RHETORIC` (or `L2_SIGNAL_TALKS` for official diplomacy), while verified
+    kinetic execution / physical closures always win.
+    """
+
+    txt = normalize_text(f"{title}\n{str(body or '')[:480]}").lower()
+    cat = str(category or "").upper()
+    esc = str(escalation_level or "").upper()
+    raw = str(raw_ladder or "").strip().upper()
+    candidate = raw if raw in ACTION_LADDER_LEVELS else ""
+
+    has_kinetic = any(k in txt for k in _KINETIC_CUES)
+    has_decree = any(k in txt for k in _DECREE_EXECUTION_CUES)
+    has_rhetoric = any(k in txt for k in _RHETORIC_CUES)
+    has_speculative = any(k in txt for k in _SPECULATIVE_CONDITIONAL_CUES)
+    has_confirmed_exec = any(k in txt for k in _CONFIRMED_EXECUTION_CUES)
+    has_talks = any(k in txt for k in _TALKS_CUES)
+    has_policy = any(k in txt for k in _POLICY_CUES)
+
+    # Guardrail 1: speculative/conditional warnings about a strike (e.g.
+    # "analysts warned of a possible direct strike") without confirmed execution
+    # are rhetoric, NEVER L4 kinetic action.
+    if (has_rhetoric or has_speculative) and not has_decree and not has_confirmed_exec:
+        return "L2_SIGNAL_TALKS" if has_talks else "L1_RHETORIC"
+
+    # Guardrail 2: verified kinetic execution / abrupt physical closure always wins.
+    if has_kinetic and _has_physical_execution(txt):
+        return "L4_KINETIC_CLOSURE"
+    if has_kinetic and not has_rhetoric:
+        return "L4_KINETIC_CLOSURE"
+    if is_bazaar_policy and any(k in txt for k in _BAZAAR_CLOSURE_CUES):
+        return "L4_KINETIC_CLOSURE"
+
+    # Confirmed macro data / formal policy decrees.
+    if has_policy:
+        return "L3_POLICY_ACTION"
+
+    if has_talks:
+        if candidate in ("L3_POLICY_ACTION", "L4_KINETIC_CLOSURE"):
+            return candidate
+        return "L2_SIGNAL_TALKS"
+
+    if candidate:
+        return candidate
+
+    if esc in ("REGIME_SHIFT", "DE_ESCALATION_SHIFT"):
+        return "L3_POLICY_ACTION"
+    if cat in ("CENTRAL_BANK", "US_MACRO", "IRAN_CBI") or cat in _IRAN_DOMESTIC_CATEGORIES:
+        return "L2_SIGNAL_TALKS"
+    return "L1_RHETORIC"
+
+
+def _ladder_decay_multiplier(
+    action_ladder: str, *, channel: str = "GLOBAL", age_sec: float = 0.0
+) -> float:
+    """Exponential half-life decay for one ladder level and one channel."""
+
+    spec = ACTION_LADDER_LEVELS.get(
+        str(action_ladder or "").upper(), ACTION_LADDER_LEVELS["L2_SIGNAL_TALKS"]
+    )
+    key = (
+        "half_life_herat_sec"
+        if str(channel or "").upper() == "IRAN"
+        else "half_life_xau_sec"
+    )
+    half_life = max(1.0, _safe_float(spec.get(key), 3600.0))
+    age = max(0.0, _safe_float(age_sec, 0.0))
+    return float(math.exp(-math.log(2.0) * age / half_life))
+
+
+def _coerce_source_ids(source_ids: Sequence[str] | str | None) -> list[str]:
+    """Accept a list, JSON string, or single id and return clean distinct ids."""
+
+    if source_ids is None:
+        return []
+    if isinstance(source_ids, str):
+        raw = source_ids.strip()
+        if not raw:
+            return []
+        if raw.startswith("["):
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError:
+                return [raw]
+            if isinstance(parsed, list):
+                return [str(s).strip() for s in parsed if str(s or "").strip()]
+            return [raw]
+        return [raw]
+    return [str(s).strip() for s in source_ids if str(s or "").strip()]
+
+
+def compute_novelty_source_multiplier(
+    *,
+    novelty: str,
+    source_ids: Sequence[str] | str,
+    mention_count: int,
+    max_reliability: float,
+    tape_status: str = "",
+) -> float:
+    """Stage 2: novelty x source-confidence multiplier (rumors capped at 0.35)."""
+
+    nov = str(novelty or "").strip().upper()
+    if nov in ("DUPLICATE_REHASH", "PRICE_RECAP_ONLY"):
+        return 0.10
+
+    distinct_sources = {s for s in _coerce_source_ids(source_ids) if s}
+    mentions = max(0, int(_safe_float(mention_count, 0.0)))
+    n_sources = max(len(distinct_sources), 1 if mentions >= 1 else 0)
+    reliability = _clip(_safe_float(max_reliability, 0.0), 0.0, 1.0)
+    tape = str(tape_status or "").strip().upper()
+
+    if (
+        n_sources >= 2
+        or mentions >= 2
+        or reliability >= 0.85
+        or tape == "TAPE_CONFIRMED"
+    ):
+        return 1.00
+    return 0.35
+
+
+def compute_theme_sensitivity_multiplier(
+    theme_stat: Mapping[str, Any] | None,
+    *,
+    escalation_level: str = "",
+    action_ladder: str = "",
+) -> float:
+    """Stage 3: 30-day causal theme sensitivity multiplier (habituation-aware)."""
+
+    esc = str(escalation_level or "").upper()
+    ladder = str(action_ladder or "").upper()
+    regime_shift = esc in ("REGIME_SHIFT", "DE_ESCALATION_SHIFT")
+    stat: Mapping[str, Any] = theme_stat if isinstance(theme_stat, Mapping) else {}
+    n_settled = int(_safe_float(stat.get("n_settled"), 0.0))
+    no_effect = _clip(_safe_float(stat.get("no_effect_rate"), 0.0), 0.0, 1.0)
+    sens = _clip(_safe_float(stat.get("market_sensitivity"), 0.0), 0.0, 1.5)
+
+    if (
+        n_settled >= 8
+        and no_effect >= 0.65
+        and not regime_shift
+        and ladder != "L4_KINETIC_CLOSURE"
+    ):
+        # Fatigued theme: repeated "no effect" outcomes crush the multiplier.
+        return round(_clip(0.30 * (1.0 - no_effect) / 0.35, 0.15, 0.30), 4)
+    if n_settled >= 5 and sens >= 0.55:
+        return round(_clip(0.85 + 0.55 * sens, 0.95, 1.20), 4)
+    if n_settled >= 5:
+        return round(_clip(sens, 0.35, 1.05), 4)
+    if regime_shift or ladder in ("L3_POLICY_ACTION", "L4_KINETIC_CLOSURE"):
+        return 0.90
+    return 0.75
+
+
+def compute_tape_confirmation_multiplier(
+    tape_status: str, *, action_ladder: str = "L2_SIGNAL_TALKS"
+) -> float:
+    """Stage 5: live 5-15m tape confirmation multiplier."""
+
+    status = str(tape_status or "").strip().upper()
+    ladder = str(action_ladder or "").strip().upper()
+    hard_action = ladder in ("L3_POLICY_ACTION", "L4_KINETIC_CLOSURE")
+    if status == "TAPE_CONFIRMED":
+        return 1.20
+    if status == "TAPE_PRICED_IN_FLAT":
+        return 0.20
+    if status == "TAPE_REVERSED":
+        return 0.10
+    if status == "TAPE_PENDING_CLOSED":
+        return 0.75 if hard_action else 0.50
+    return 0.85 if hard_action else 0.60
+
+
+def compute_channel_transmission_weights(
+    *,
+    domain: str,
+    category: str,
+    event_theme: str,
+    title: str,
+    action_ladder: str,
+    is_bazaar_policy: bool = False,
+) -> tuple[float, float]:
+    """Stage 4: dual-channel `(w_xau, w_herat)` transmission matrix."""
+
+    dom = str(domain or "").upper()
+    cat = str(category or "").upper()
+    theme = str(event_theme or "").upper()
+    ladder = str(action_ladder or "").upper()
+    txt = normalize_text(str(title or "")).lower()
+
+    iran_domestic = (
+        bool(is_bazaar_policy)
+        or cat in _IRAN_DOMESTIC_CATEGORIES
+        or theme in _IRAN_DOMESTIC_THEMES
+        or any(k in txt for k in _IRAN_DOMESTIC_TITLE_CUES)
+    )
+    if iran_domestic:
+        # Iran domestic CBI/bazaar policy NEVER contaminates global XAU.
+        return (0.0, 1.0)
+
+    hard_action = ladder in ("L3_POLICY_ACTION", "L4_KINETIC_CLOSURE")
+    mideast_kinetic = theme in _MIDEAST_KINETIC_THEMES or any(
+        k in txt for k in _MIDEAST_TITLE_CUES
+    )
+    if mideast_kinetic and hard_action:
+        # Direct Middle-East / Iran-linked regional escalation compounds on both.
+        return (0.75, 1.0)
+
+    macro_title = any(k in txt for k in _US_MACRO_TITLE_CUES)
+    contaminated = any(k in txt for k in _IRAN_CONTAMINATION_CUES)
+    if (
+        cat in ("FED_MACRO", "US_MACRO")
+        or theme in ("FED_RATE_POLICY", "US_MACRO_DATA")
+        or macro_title
+    ) and not contaminated:
+        # Pure global macro must not leak into the Herat FX channel.
+        return (1.0, 0.0)
+
+    if theme == "GLOBAL_TRADE_TARIFFS_RISK" or any(
+        k in txt for k in ("tariff", "تعرفه", "trade war")
+    ):
+        return (1.0, 0.10)
+
+    if dom == "IRAN" or theme in ("SANCTIONS_OIL_EXPORT", "DIPLOMACY_CEASEFIRE_TALKS"):
+        return (0.15 if ladder == "L4_KINETIC_CLOSURE" else 0.0, 1.0)
+
+    return (1.0, 0.0)
+
+
+def compute_five_stage_cluster_scores(
+    *,
+    title: str,
+    body: str = "",
+    domain: str = "GLOBAL",
+    category: str = "",
+    event_theme: str = "",
+    escalation_level: str = "",
+    action_ladder: str = "",
+    xau_direction: str = "NEUTRAL",
+    iran_fx_direction: str = "NEUTRAL",
+    abshodeh_direction: str = "NEUTRAL",
+    impact_magnitude: float = 0.0,
+    novelty: str = "NEW_CATALYST",
+    source_ids: Sequence[str] | str = (),
+    mention_count: int = 1,
+    max_reliability: float = 0.0,
+    is_bazaar_policy: bool = False,
+    theme_stat: Mapping[str, Any] | None = None,
+    tape_status: str = "",
+    age_sec: float = 0.0,
+) -> dict[str, Any]:
+    """Combine all 5 scoring stages for one cluster into an auditable breakdown.
+
+    Stages: (1) action-ladder multiplier, (2) novelty x source confidence,
+    (3) 30-day theme sensitivity, (4) dual-channel transmission weights, and
+    (5) live tape confirmation, each compounded with ladder-specific decay.
+    """
+
+    ladder = classify_action_ladder(
+        title,
+        body,
+        category=category,
+        escalation_level=escalation_level,
+        is_bazaar_policy=is_bazaar_policy,
+        raw_ladder=action_ladder,
+    )
+    spec = ACTION_LADDER_LEVELS[ladder]
+    m_ladder = _safe_float(spec.get("multiplier"), 0.45)
+    age = max(0.0, _safe_float(age_sec, 0.0))
+    decay_xau = _ladder_decay_multiplier(ladder, channel="GLOBAL", age_sec=age)
+    decay_herat = _ladder_decay_multiplier(ladder, channel="IRAN", age_sec=age)
+    m_novelty_src = compute_novelty_source_multiplier(
+        novelty=novelty,
+        source_ids=source_ids,
+        mention_count=mention_count,
+        max_reliability=max_reliability,
+        tape_status=tape_status,
+    )
+    m_theme_30d = compute_theme_sensitivity_multiplier(
+        theme_stat, escalation_level=escalation_level, action_ladder=ladder
+    )
+    m_tape = compute_tape_confirmation_multiplier(tape_status, action_ladder=ladder)
+    w_xau, w_herat = compute_channel_transmission_weights(
+        domain=domain,
+        category=category,
+        event_theme=event_theme,
+        title=title,
+        action_ladder=ladder,
+        is_bazaar_policy=is_bazaar_policy,
+    )
+
+    mag = _clip(_safe_float(impact_magnitude, 0.0), 0.0, 1.0)
+    sign_xau = _direction_sign(xau_direction)
+    sign_herat = _direction_sign(iran_fx_direction)
+    if sign_herat == 0.0:
+        sign_herat = _direction_sign(abshodeh_direction)
+    xau_raw = sign_xau * mag
+    herat_raw = sign_herat * mag
+
+    common = m_ladder * m_novelty_src * m_theme_30d * m_tape
+    xau_effective = _clip(xau_raw * float(w_xau) * common * decay_xau, -1.0, 1.0)
+    herat_effective = _clip(herat_raw * float(w_herat) * common * decay_herat, -1.0, 1.0)
+
+    return {
+        "action_ladder": ladder,
+        "xau_effective_score": round(xau_effective, 4),
+        "herat_effective_score": round(herat_effective, 4),
+        "xau_raw_score": round(xau_raw, 4),
+        "herat_raw_score": round(herat_raw, 4),
+        "m_ladder": round(m_ladder, 4),
+        "m_novelty_src": round(m_novelty_src, 4),
+        "m_theme_30d": round(m_theme_30d, 4),
+        "m_tape": round(m_tape, 4),
+        "decay_xau": round(decay_xau, 4),
+        "decay_herat": round(decay_herat, 4),
+        "w_xau": round(float(w_xau), 4),
+        "w_herat": round(float(w_herat), 4),
+        "tape_status": str(tape_status or "").strip().upper(),
+        "age_sec": round(age, 1),
+    }
+
+
+# Iran abolished DST in 2022; a fixed +03:30 offset keeps this module pure
+# stdlib (no tzdata dependency) while matching the Tehran wall clock.
+_TEHRAN_TZ = timezone(timedelta(hours=3, minutes=30), name="Asia/Tehran")
+
+
+def is_herat_market_open(epoch: int | float) -> bool:
+    """True when the Herat (Afghan) gold/FX market is open, in Tehran time."""
+
+    try:
+        dt = datetime.fromtimestamp(float(epoch), tz=_TEHRAN_TZ)
+    except (TypeError, ValueError, OSError, OverflowError):
+        return False
+    if dt.hour < 8 or (dt.hour == 8 and dt.minute < 30) or dt.hour >= 21:
+        return False
+    if dt.weekday() == 3 and (dt.hour > 17 or (dt.hour == 17 and dt.minute >= 30)):
+        return False
+    if dt.weekday() == 4 and dt.hour >= 13:
+        return False
+    return True
+
+
+def is_global_xau_market_open(epoch: int | float) -> bool:
+    """False while global OTC/COMEX spot gold is closed (Fri 22:00 -> Sun 22:00 UTC)."""
+
+    try:
+        dt = datetime.fromtimestamp(float(epoch), tz=timezone.utc)
+    except (TypeError, ValueError, OSError, OverflowError):
+        return False
+    weekday = dt.weekday()  # Mon=0 .. Sun=6
+    if weekday == 4 and dt.hour >= 22:
+        return False
+    if weekday == 5:
+        return False
+    if weekday == 6 and dt.hour < 22:
+        return False
+    return True
 
 
 def _load_regime_overrides(
@@ -1796,6 +2463,16 @@ class NewsIntelStore:
                     conn.execute(
                         f"ALTER TABLE news_analyses ADD COLUMN {col_name} REAL"
                     )
+            # Phase 0A 5-stage scoring audit columns (idempotent).
+            if "action_ladder" not in analysis_cols:
+                conn.execute(
+                    "ALTER TABLE news_analyses ADD COLUMN action_ladder TEXT"
+                )
+            for col_name in ("xau_effective_score", "herat_effective_score"):
+                if col_name not in analysis_cols:
+                    conn.execute(
+                        f"ALTER TABLE news_analyses ADD COLUMN {col_name} REAL"
+                    )
             if "telegram_worthy" not in analysis_cols:
                 conn.execute(
                     "ALTER TABLE news_analyses ADD COLUMN telegram_worthy INTEGER DEFAULT 0"
@@ -2308,7 +2985,9 @@ class NewsIntelStore:
                 if cluster_id <= 0:
                     continue
                 cluster_row = conn.execute(
-                    "SELECT domain, published_epoch, canonical_title, canonical_body FROM news_clusters WHERE cluster_id = ?",
+                    "SELECT domain, published_epoch, canonical_title, canonical_body, "
+                    "is_bazaar_policy, source_ids_json, mention_count, max_reliability "
+                    "FROM news_clusters WHERE cluster_id = ?",
                     (cluster_id,),
                 ).fetchone()
                 if cluster_row is None:
@@ -2487,6 +3166,49 @@ class NewsIntelStore:
                 )
                 effective_impact = round(_clip(imp_mag * eff_sens, 0.0, 1.0), 3)
 
+                # Phase 0A: 4-tier action ladder + initial 5-stage scores (age=0).
+                action_ladder = classify_action_ladder(
+                    str(cluster_row["canonical_title"] or ""),
+                    str(cluster_row["canonical_body"] or ""),
+                    category=category,
+                    escalation_level=escalation_level,
+                    is_bazaar_policy=bool(cluster_row["is_bazaar_policy"]),
+                    raw_ladder=str(item.get("action_ladder") or ""),
+                )
+                cluster_source_ids: list[str] = []
+                try:
+                    parsed_sources = json.loads(
+                        str(cluster_row["source_ids_json"] or "[]")
+                    )
+                except (json.JSONDecodeError, TypeError):
+                    parsed_sources = []
+                if isinstance(parsed_sources, list):
+                    cluster_source_ids = [str(s) for s in parsed_sources if s]
+                five_stage = compute_five_stage_cluster_scores(
+                    title=str(cluster_row["canonical_title"] or ""),
+                    body=str(cluster_row["canonical_body"] or ""),
+                    domain=str(cluster_row["domain"] or "GLOBAL"),
+                    category=category,
+                    event_theme=event_theme,
+                    escalation_level=escalation_level,
+                    action_ladder=action_ladder,
+                    xau_direction=xau_dir,
+                    iran_fx_direction=fx_dir,
+                    abshodeh_direction=abs_dir,
+                    impact_magnitude=imp_mag,
+                    novelty=novelty,
+                    source_ids=cluster_source_ids,
+                    mention_count=int(cluster_row["mention_count"] or 1),
+                    max_reliability=_safe_float(cluster_row["max_reliability"], 0.0),
+                    is_bazaar_policy=bool(cluster_row["is_bazaar_policy"]),
+                    theme_stat=theme_stats.get(event_theme),
+                    tape_status="",
+                    age_sec=0.0,
+                )
+                action_ladder = str(five_stage["action_ladder"])
+                xau_effective_score = float(five_stage["xau_effective_score"])
+                herat_effective_score = float(five_stage["herat_effective_score"])
+
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO news_analyses (
@@ -2499,8 +3221,9 @@ class NewsIntelStore:
                         gemini_analysis_fa, telegram_worthy,
                         event_theme, escalation_level,
                         market_surprise_score, effective_impact,
+                        action_ladder, xau_effective_score, herat_effective_score,
                         raw_response_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         cluster_id,
@@ -2533,6 +3256,9 @@ class NewsIntelStore:
                         escalation_level,
                         surprise_score,
                         effective_impact,
+                        action_ladder,
+                        xau_effective_score,
+                        herat_effective_score,
                         json.dumps(dict(item), ensure_ascii=False),
                     ),
                 )
@@ -2695,6 +3421,10 @@ def _gemini_response_schema() -> dict[str, Any]:
                             ],
                         },
                         "market_surprise_score": {"type": "NUMBER"},
+                        "action_ladder": {
+                            "type": "STRING",
+                            "enum": list(ACTION_LADDER_ORDER),
+                        },
                     },
                     "required": [
                         "cluster_id",
@@ -2811,6 +3541,18 @@ def _build_news_batch_prompt_payload(
         "  * Set `telegram_worthy=true` ONLY for `REGIME_SHIFT`/`DE_ESCALATION_SHIFT`, Tehran Gold Bazaar / CBI policy decrees, FOMC/US Tier-1 macro surprises, or non-habituated high-surprise shocks.\n"
         "- Estimate prob_up, prob_down, prob_range (summing to 1.0) for the primary market "
         "(XAUUSD for GLOBAL domain; Abshodeh/Iran FX for IRAN domain).\n"
+        "- Action Ladder Rules (structural, non-negotiable):\n"
+        "  * Classify every item with `action_ladder` on the 4-tier ladder:\n"
+        "    - `L1_RHETORIC`: verbal threats, warnings, analyst opinions, speculation, routine commentary.\n"
+        "    - `L2_SIGNAL_TALKS`: diplomatic talks, official guidance, draft proposals, pre-event expectations.\n"
+        "    - `L3_POLICY_ACTION`: confirmed macro data (CPI/NFP/PCE/GDP), FOMC/ECB/BoJ/BoE rate decisions, "
+        "official CBI FX decrees/coin-bar auctions, formal sanctions/tariffs.\n"
+        "    - `L4_KINETIC_CLOSURE`: verified military/kinetic strikes, Hormuz blockade, abrupt Tehran/Herat "
+        "bazaar closure, emergency sovereign crisis.\n"
+        "  * NEVER label unexecuted rhetoric, threats, or speculation as `L4_KINETIC_CLOSURE`; verified "
+        "physical execution is required. Default to `L1_RHETORIC`/`L2_SIGNAL_TALKS` when unsure.\n"
+        "  * Iran domestic bazaar/CBI policy drives the Herat/Iran FX channel only (never global XAU); "
+        "pure US macro (CPI/FOMC) drives global XAU only; direct Middle-East kinetic escalation drives both.\n"
         "- Do not fabricate numbers or prices; return strict JSON matching the schema.\n"
         "Persian Writing Quality Rules:\n"
         "- For HIGH and MEDIUM items: write natural, complete journalistic Persian:\n"
@@ -3753,6 +4495,245 @@ def _direction_sign(direction: str) -> float:
     return 0.0
 
 
+def _open_readonly_sqlite(path: Path | str) -> sqlite3.Connection | None:
+    """Open a SQLite file strictly read-only, falling back to `immutable=1`."""
+
+    db_path = Path(path)
+    if not db_path.exists():
+        return None
+    for uri in (
+        f"file:{db_path}?mode=ro",
+        f"file:{db_path}?mode=ro&immutable=1",
+    ):
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(uri, uri=True, timeout=10.0)
+            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
+            return conn
+        except sqlite3.Error:
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+    return None
+
+
+@contextmanager
+def _news_db_connection(store_or_db_path: NewsIntelStore | Path | str):
+    """Yield a writable news connection for a store instance or a DB path."""
+
+    if isinstance(store_or_db_path, NewsIntelStore):
+        with store_or_db_path._connect() as conn:
+            yield conn
+        return
+    db_path = Path(store_or_db_path)
+    if not db_path.exists():
+        yield None
+        return
+    conn = sqlite3.connect(str(db_path), timeout=30.0)
+    conn.row_factory = sqlite3.Row
+    try:
+        with conn:
+            yield conn
+    finally:
+        conn.close()
+
+
+def _lookup_reaction_bar(
+    ohlcv_conn: sqlite3.Connection,
+    *,
+    series_code: str,
+    published_epoch: int,
+    now_ts: int,
+    bar_sec: int = DEFAULT_ROLLUP_BAR_SEC,
+) -> tuple[int, float] | None:
+    """Latest strictly causal closed 5m bar inside the +5m..+15m reaction window."""
+
+    lower_bar_epoch = int(published_epoch) + TAPE_REACTION_MIN_SEC - bar_sec
+    upper_bar_epoch = (
+        min(int(now_ts), int(published_epoch) + TAPE_REACTION_MAX_SEC) - bar_sec
+    )
+    if upper_bar_epoch < lower_bar_epoch:
+        return None
+    row = ohlcv_conn.execute(
+        """
+        SELECT bar_epoch, close
+        FROM rollup_bars
+        WHERE series_code = ? AND timeframe = '5m'
+          AND bar_epoch >= ? AND bar_epoch <= ?
+        ORDER BY bar_epoch DESC
+        LIMIT 1
+        """,
+        (series_code, int(lower_bar_epoch), int(upper_bar_epoch)),
+    ).fetchone()
+    if row is None:
+        return None
+    close_val = _safe_float(row[1], 0.0)
+    if close_val <= 0.0:
+        return None
+    return int(row[0]), close_val
+
+
+def update_cluster_tape_confirmations(
+    store_or_db_path: NewsIntelStore | Path | str = DEFAULT_NEWS_DB,
+    *,
+    ohlcv_db_path: Path | str = DEFAULT_OHLCV_DB,
+    now_epoch: int | None = None,
+    lookback_sec: int = 6 * 3600,
+) -> dict[str, int]:
+    """Stage 5 live tape: classify 5-15m causal reactions for recent clusters.
+
+    Strictly read-only on the OHLCV database and strictly causal on bar closes
+    (`bar_epoch + 300 <= now_ts`), never looking at future reaction bars.
+    """
+
+    stats = {
+        "checked": 0,
+        "confirmed": 0,
+        "priced_in_flat": 0,
+        "reversed": 0,
+        "pending": 0,
+    }
+    now_ts = int(now_epoch if now_epoch is not None else time.time())
+    ohlcv_conn = _open_readonly_sqlite(ohlcv_db_path)
+    if ohlcv_conn is None:
+        return stats
+
+    try:
+        with _news_db_connection(store_or_db_path) as conn:
+            if conn is None:
+                return stats
+            cluster_cols = {
+                str(r[1])
+                for r in conn.execute("PRAGMA table_info(news_clusters)").fetchall()
+            }
+            if "market_confirm_status" not in cluster_cols:
+                return stats
+            pending_rows = conn.execute(
+                """
+                SELECT c.cluster_id, c.domain, c.published_epoch,
+                       COALESCE(c.market_confirm_status, '') AS confirm_status,
+                       a.xau_direction, a.iran_fx_direction, a.abshodeh_direction
+                FROM news_clusters c
+                JOIN news_analyses a ON a.cluster_id = c.cluster_id
+                WHERE c.published_epoch >= ?
+                  AND c.published_epoch <= ?
+                  AND COALESCE(c.market_confirm_status, '')
+                      IN ('', 'TAPE_PENDING', 'TAPE_PENDING_CLOSED')
+                ORDER BY c.published_epoch ASC
+                LIMIT 500
+                """,
+                (now_ts - int(lookback_sec), now_ts),
+            ).fetchall()
+
+            for row in pending_rows:
+                cluster_id = int(row["cluster_id"])
+                domain = str(row["domain"] or "").upper()
+                pub_epoch = int(row["published_epoch"])
+                stats["checked"] += 1
+
+                status = "TAPE_PENDING"
+                predicted_sign = 0.0
+                symbol = "XAUUSD"
+                deadband_bps = TAPE_CONFIRMED_DEADBAND_BPS_XAU
+                origin: tuple[int, float] | None = None
+
+                if domain == "GLOBAL":
+                    predicted_sign = _direction_sign(str(row["xau_direction"]))
+                    if is_global_xau_market_open(pub_epoch):
+                        origin = _lookup_closed_rollup_bar(
+                            ohlcv_conn,
+                            series_code=symbol,
+                            as_of_epoch=pub_epoch,
+                            min_bar_epoch=pub_epoch - 3600,
+                        )
+                    else:
+                        status = "TAPE_PENDING_CLOSED"
+                else:
+                    # Herat FX: prefer the 24/7 USDT_IRT proxy, else Herat paper.
+                    symbol = "USDT_IRT"
+                    deadband_bps = TAPE_CONFIRMED_DEADBAND_BPS_HERAT
+                    predicted_sign = _direction_sign(str(row["iran_fx_direction"]))
+                    if predicted_sign == 0.0:
+                        predicted_sign = _direction_sign(str(row["abshodeh_direction"]))
+                    origin = _lookup_closed_rollup_bar(
+                        ohlcv_conn,
+                        series_code=symbol,
+                        as_of_epoch=pub_epoch,
+                        min_bar_epoch=pub_epoch - 3600,
+                    )
+                    if origin is None:
+                        if is_herat_market_open(pub_epoch):
+                            alt = _lookup_closed_rollup_bar(
+                                ohlcv_conn,
+                                series_code="HERAT_PAPER_TOMORROW",
+                                as_of_epoch=pub_epoch,
+                                min_bar_epoch=pub_epoch - 3600,
+                            )
+                            if alt is not None:
+                                symbol, origin = "HERAT_PAPER_TOMORROW", alt
+                        else:
+                            status = "TAPE_PENDING_CLOSED"
+
+                ret_bps: float | None = None
+                if status != "TAPE_PENDING_CLOSED":
+                    if origin is None:
+                        status = "TAPE_PENDING"
+                    elif now_ts - pub_epoch < TAPE_REACTION_MIN_SEC:
+                        status = "TAPE_PENDING"
+                    else:
+                        reaction = _lookup_reaction_bar(
+                            ohlcv_conn,
+                            series_code=symbol,
+                            published_epoch=pub_epoch,
+                            now_ts=now_ts,
+                        )
+                        if reaction is None:
+                            status = "TAPE_PENDING"
+                        else:
+                            origin_close = float(origin[1])
+                            reaction_close = float(reaction[1])
+                            ret_bps = 10000.0 * (reaction_close / origin_close - 1.0)
+                            if predicted_sign == 0.0 or abs(ret_bps) < deadband_bps:
+                                status = (
+                                    "TAPE_PRICED_IN_FLAT"
+                                    if now_ts - pub_epoch >= TAPE_REACTION_MAX_SEC
+                                    else "TAPE_PENDING"
+                                )
+                            elif ret_bps * predicted_sign > 0:
+                                status = "TAPE_CONFIRMED"
+                            else:
+                                status = "TAPE_REVERSED"
+
+                if status == "TAPE_CONFIRMED":
+                    stats["confirmed"] += 1
+                elif status == "TAPE_REVERSED":
+                    stats["reversed"] += 1
+                elif status == "TAPE_PRICED_IN_FLAT":
+                    stats["priced_in_flat"] += 1
+                else:
+                    stats["pending"] += 1
+
+                conn.execute(
+                    """
+                    UPDATE news_clusters
+                    SET market_confirm_status = ?, market_confirm_bps = ?
+                    WHERE cluster_id = ?
+                    """,
+                    (
+                        status,
+                        round(ret_bps, 2) if ret_bps is not None else None,
+                        cluster_id,
+                    ),
+                )
+    except (sqlite3.Error, OSError, ValueError):
+        return stats
+    finally:
+        ohlcv_conn.close()
+    return stats
+
+
 def build_news_pod_snapshot(
     db_path: Path | str = DEFAULT_NEWS_DB,
     *,
@@ -3775,6 +4756,13 @@ def build_news_pod_snapshot(
         "bazaar_closure_alert": False,
         "top_headlines_fa": [],
         "summary_fa": "سرویس اخبار پیوسته هنوز داده ثبت نکرده است.",
+        "effective_score": 0.0,
+        "xau_effective_score": 0.0,
+        "herat_effective_score": 0.0,
+        "dominant_ladder": "NONE",
+        "tape_confirmed_count": 0,
+        "priced_in_filtered_count": 0,
+        "top_catalysts": [],
     }
     if not path.exists():
         return {
@@ -3837,15 +4825,31 @@ def build_news_pod_snapshot(
             else ""
         )
         theme_stats = compute_theme_sensitivity_table(conn, as_of_epoch=as_of_ts)
+        extra_cluster_select = ", c.canonical_body, c.source_ids_json"
+        if has_dedup_cols:
+            extra_cluster_select += ", c.novelty"
+        if "market_confirm_status" in cluster_cols:
+            extra_cluster_select += ", c.market_confirm_status"
+        if "market_confirm_bps" in cluster_cols:
+            extra_cluster_select += ", c.market_confirm_bps"
+        phase0a_select = ""
+        for col_name in (
+            "action_ladder",
+            "xau_effective_score",
+            "herat_effective_score",
+        ):
+            if col_name in analysis_cols:
+                phase0a_select += f", a.{col_name}"
         rows = conn.execute(
             f"""
             SELECT c.cluster_id, c.domain, c.canonical_title, c.published_epoch,
-                   c.mention_count, c.max_reliability, c.is_bazaar_policy,
+                   c.mention_count, c.max_reliability, c.is_bazaar_policy
+                   {extra_cluster_select},
                    a.analyzed_epoch, a.relevance, a.category, a.horizon,
                    a.xau_direction, a.iran_fx_direction, a.abshodeh_direction,
                    a.impact_magnitude, a.volatility_risk, a.confidence,
                    a.bazaar_status_note_fa, a.summary_fa
-                   {theme_select}
+                   {theme_select}{phase0a_select}
             FROM news_clusters c
             JOIN news_analyses a ON a.cluster_id = c.cluster_id
             WHERE c.published_epoch <= ?
@@ -3873,6 +4877,157 @@ def build_news_pod_snapshot(
         }
     finally:
         conn.close()
+
+    # Phase 0A: pre-compute the 5-stage dual-channel score for every cluster so
+    # both pods aggregate from one deterministic, fully auditable breakdown.
+    scored_rows: list[dict[str, Any]] = []
+    for r in rows:
+        r_keys = set(r.keys())
+        raw_theme = str(r["event_theme"] or "") if "event_theme" in r_keys else ""
+        if raw_theme in EVENT_THEMES and raw_theme != "OTHER_THEME":
+            ev_theme = raw_theme
+        else:
+            ev_theme = infer_event_theme(
+                str(r["canonical_title"] or ""),
+                str(r["canonical_body"] or "") if "canonical_body" in r_keys else "",
+                str(r["category"] or "OTHER"),
+            )
+        esc_lvl = (
+            str(r["escalation_level"] or "ROUTINE_IN_REGIME").upper()
+            if "escalation_level" in r_keys
+            else "ROUTINE_IN_REGIME"
+        )
+        tape_status = (
+            str(r["market_confirm_status"] or "").strip().upper()
+            if "market_confirm_status" in r_keys
+            else ""
+        )
+        tape_bps = (
+            _safe_float(r["market_confirm_bps"], 0.0)
+            if "market_confirm_bps" in r_keys
+            else 0.0
+        )
+        novelty = (
+            str(r["novelty"] or "NEW_CATALYST")
+            if "novelty" in r_keys
+            else "NEW_CATALYST"
+        )
+        source_ids = (
+            _coerce_source_ids(str(r["source_ids_json"] or "[]"))
+            if "source_ids_json" in r_keys
+            else []
+        )
+        age_sec = max(0, as_of_ts - int(r["published_epoch"]))
+        scores = compute_five_stage_cluster_scores(
+            title=str(r["canonical_title"] or ""),
+            body=str(r["canonical_body"] or "") if "canonical_body" in r_keys else "",
+            domain=str(r["domain"] or "GLOBAL"),
+            category=str(r["category"] or "OTHER"),
+            event_theme=ev_theme,
+            escalation_level=esc_lvl,
+            action_ladder=(
+                str(r["action_ladder"] or "") if "action_ladder" in r_keys else ""
+            ),
+            xau_direction=str(r["xau_direction"] or "NEUTRAL"),
+            iran_fx_direction=str(r["iran_fx_direction"] or "NEUTRAL"),
+            abshodeh_direction=str(r["abshodeh_direction"] or "NEUTRAL"),
+            impact_magnitude=_safe_float(r["impact_magnitude"], 0.0),
+            novelty=novelty,
+            source_ids=source_ids,
+            mention_count=int(r["mention_count"] or 1),
+            max_reliability=_safe_float(r["max_reliability"], 0.0),
+            is_bazaar_policy=bool(r["is_bazaar_policy"]),
+            theme_stat=theme_stats.get(ev_theme),
+            tape_status=tape_status,
+            age_sec=float(age_sec),
+        )
+        scored_rows.append(
+            {
+                "cluster_id": int(r["cluster_id"]),
+                "title": str(r["canonical_title"] or ""),
+                "event_theme": ev_theme,
+                "category": str(r["category"] or ""),
+                "tape_status": tape_status,
+                "tape_bps": round(tape_bps, 2),
+                "age_sec": age_sec,
+                "action_ladder": str(scores["action_ladder"]),
+                "xau_effective_score": float(scores["xau_effective_score"]),
+                "herat_effective_score": float(scores["herat_effective_score"]),
+                "m_ladder": float(scores["m_ladder"]),
+                "m_novelty_src": float(scores["m_novelty_src"]),
+                "m_theme_30d": float(scores["m_theme_30d"]),
+                "m_tape": float(scores["m_tape"]),
+                "w_xau": float(scores["w_xau"]),
+                "w_herat": float(scores["w_herat"]),
+            }
+        )
+
+    def _sublinear_aggregate(values: Sequence[float]) -> float:
+        """Dominant-catalyst + sub-linear reinforcement (prevents weak-rumor stacking)."""
+
+        pos = sorted((float(v) for v in values if float(v) > 0.0), reverse=True)
+        neg = sorted((-float(v) for v in values if float(v) < 0.0), reverse=True)
+        pos_agg = (
+            min(1.0, pos[0] + 0.35 * sum(pos[1:]), 1.45 * pos[0]) if pos else 0.0
+        )
+        neg_agg = (
+            min(1.0, neg[0] + 0.35 * sum(neg[1:]), 1.45 * neg[0]) if neg else 0.0
+        )
+        return round(_clip(pos_agg - neg_agg, -1.0, 1.0), 4)
+
+    def _five_stage_pack(channel: str) -> dict[str, Any]:
+        score_key = (
+            "xau_effective_score" if channel == "GLOBAL" else "herat_effective_score"
+        )
+        weight_key = "w_xau" if channel == "GLOBAL" else "w_herat"
+        eff_values: list[float] = []
+        ladder_totals: dict[str, float] = {}
+        tape_confirmed = 0
+        priced_in = 0
+        catalysts: list[dict[str, Any]] = []
+        for item in scored_rows:
+            # Dual-channel isolation: zero-weight clusters never leak across pods.
+            if float(item[weight_key]) <= 0.0:
+                continue
+            eff = float(item[score_key])
+            eff_values.append(eff)
+            if abs(eff) > 0.0:
+                ladder_totals[item["action_ladder"]] = (
+                    ladder_totals.get(item["action_ladder"], 0.0) + abs(eff)
+                )
+            if item["tape_status"] == "TAPE_CONFIRMED":
+                tape_confirmed += 1
+            elif item["tape_status"] in ("TAPE_PRICED_IN_FLAT", "TAPE_REVERSED"):
+                priced_in += 1
+            catalysts.append(
+                {
+                    "cluster_id": int(item["cluster_id"]),
+                    "title": str(item["title"]),
+                    "action_ladder": str(item["action_ladder"]),
+                    "tape_status": str(item["tape_status"]),
+                    "tape_bps": float(item["tape_bps"]),
+                    "effective_score": round(eff, 4),
+                    "age_min": round(float(item["age_sec"]) / 60.0, 1),
+                    "m_ladder": float(item["m_ladder"]),
+                    "m_novelty_src": float(item["m_novelty_src"]),
+                    "m_theme_30d": float(item["m_theme_30d"]),
+                    "m_tape": float(item["m_tape"]),
+                }
+            )
+        catalysts.sort(key=lambda c: abs(float(c["effective_score"])), reverse=True)
+        dominant = "NONE"
+        if ladder_totals:
+            dominant = max(ladder_totals.items(), key=lambda kv: kv[1])[0]
+        agg = _sublinear_aggregate(eff_values)
+        return {
+            "effective_score": agg,
+            "xau_effective_score": agg if channel == "GLOBAL" else 0.0,
+            "herat_effective_score": agg if channel == "IRAN" else 0.0,
+            "dominant_ladder": dominant,
+            "tape_confirmed_count": tape_confirmed,
+            "priced_in_filtered_count": priced_in,
+            "top_catalysts": catalysts[:4],
+        }
 
     def _aggregate_for_domain(target_domain: str) -> dict[str, Any]:
         weighted_dir = 0.0
@@ -4047,6 +5202,16 @@ def build_news_pod_snapshot(
 
     global_pack = _aggregate_for_domain("GLOBAL")
     iran_pack = _aggregate_for_domain("IRAN")
+    # Phase 0A: attach the 5-stage dual-channel pack to each pod. A GLOBAL
+    # Middle-East L3/L4 cluster (w_herat > 0) contributes to iran_news_pod, while
+    # an IRAN domestic/CBI cluster (w_xau == 0.0) never pollutes the global pod.
+    for pack, channel, score_key in (
+        (global_pack, "GLOBAL", "xau_effective_score"),
+        (iran_pack, "IRAN", "herat_effective_score"),
+    ):
+        phase0a_pack = _five_stage_pack(channel)
+        pack.update(phase0a_pack)
+        pack[score_key] = phase0a_pack["effective_score"]
     combined_mult = max(
         float(global_pack["shock_band_multiplier"]),
         float(iran_pack["shock_band_multiplier"]),
@@ -4610,10 +5775,31 @@ def run_news_intel_cycle(
             )
 
     settled_count = 0
+    tape_confirm_stats: dict[str, int] = {
+        "checked": 0,
+        "confirmed": 0,
+        "priced_in_flat": 0,
+        "reversed": 0,
+        "pending": 0,
+    }
     if settle:
         settled_count = settle_news_market_impacts(
             store, ohlcv_db_path=ohlcv_db_path, now_epoch=now_ts
         )
+        # Phase 0A live 5-15m tape confirmation: fail-open, never blocks a cycle.
+        try:
+            tape_confirm_stats = update_cluster_tape_confirmations(
+                store, ohlcv_db_path=ohlcv_db_path, now_epoch=now_ts
+            )
+        except Exception:  # noqa: BLE001 - news cycle must never crash
+            tape_confirm_stats = {
+                "checked": 0,
+                "confirmed": 0,
+                "priced_in_flat": 0,
+                "reversed": 0,
+                "pending": 0,
+                "error": 1,
+            }
 
     duration_ms = int((time.monotonic() - t0) * 1000)
     ok_sources = sum(1 for sh in source_health if sh["status"] == "OK")
@@ -4638,6 +5824,7 @@ def run_news_intel_cycle(
         "ingest": ingest_stats,
         "gemini": ai_stats,
         "settled_count": settled_count,
+        "tape_confirm": tape_confirm_stats,
     }
     _atomic_write_json(latest_json_path, summary)
     return summary

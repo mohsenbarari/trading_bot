@@ -3744,5 +3744,646 @@ class HybridNewsEscalationTests(unittest.TestCase):
             )
 
 
+class NewsIntelPhase0AFiveStageTests(unittest.TestCase):
+    """Phase 0A: 5-stage scoring, live tape confirmation & dual-channel matrix."""
+
+    @staticmethod
+    def _seed_cluster(
+        db_path: Path,
+        *,
+        domain: str,
+        title: str,
+        body: str,
+        published_epoch: int,
+        category: str,
+        event_theme: str,
+        xau_direction: str,
+        iran_fx_direction: str,
+        abshodeh_direction: str,
+        impact_magnitude: float,
+        source_ids: list[str],
+        mention_count: int = 1,
+        max_reliability: float = 0.60,
+        novelty: str = "NEW_CATALYST",
+        relevance: str = "HIGH",
+        is_bazaar_policy: bool = False,
+        escalation_level: str = "ROUTINE_IN_REGIME",
+        analyzed_epoch: int | None = None,
+    ) -> int:
+        """Insert one cluster + analysis directly for full point-in-time control."""
+
+        ts = int(published_epoch)
+        analyzed = analyzed_epoch if analyzed_epoch is not None else ts + 60
+        with sqlite3.connect(str(db_path)) as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO news_clusters (
+                    domain, canonical_title, canonical_body, tokens_json,
+                    first_seen_epoch, last_seen_epoch, published_epoch, mention_count,
+                    source_ids_json, max_reliability, max_relevance, is_bazaar_policy,
+                    needs_analysis, analyzed_epoch, story_key, novelty,
+                    canonical_cluster_id
+                ) VALUES (?, ?, ?, '[]', ?, ?, ?, ?, ?, ?, 0.8, ?, 0, ?, 'k', ?, NULL)
+                """,
+                (
+                    domain,
+                    title,
+                    body,
+                    ts,
+                    ts,
+                    ts,
+                    int(mention_count),
+                    json.dumps(source_ids),
+                    float(max_reliability),
+                    1 if is_bazaar_policy else 0,
+                    analyzed,
+                    novelty,
+                ),
+            )
+            cluster_id = int(cur.lastrowid)
+            conn.execute(
+                """
+                INSERT INTO news_analyses (
+                    cluster_id, analyzed_epoch, model_id, relevance, category, horizon,
+                    xau_direction, iran_fx_direction, abshodeh_direction,
+                    impact_magnitude, volatility_risk, confidence,
+                    bazaar_status_note_fa, summary_fa, raw_response_json,
+                    event_theme, escalation_level
+                ) VALUES (?, ?, 'mock', ?, ?, 'INTRADAY', ?, ?, ?, ?, 0.60, 0.72,
+                          '', 's', '{}', ?, ?)
+                """,
+                (
+                    cluster_id,
+                    analyzed,
+                    relevance,
+                    category,
+                    xau_direction,
+                    iran_fx_direction,
+                    abshodeh_direction,
+                    float(impact_magnitude),
+                    event_theme,
+                    escalation_level,
+                ),
+            )
+            conn.commit()
+        return cluster_id
+
+
+    def test_action_ladder_classification_and_rhetoric_cap(self) -> None:
+        from core.market_intelligence.news_intel import (
+            ACTION_LADDER_LEVELS,
+            classify_action_ladder,
+            compute_five_stage_cluster_scores,
+        )
+
+        self.assertEqual(ACTION_LADDER_LEVELS["L1_RHETORIC"]["multiplier"], 0.15)
+        self.assertEqual(ACTION_LADDER_LEVELS["L4_KINETIC_CLOSURE"]["multiplier"], 1.00)
+        self.assertEqual(
+            ACTION_LADDER_LEVELS["L4_KINETIC_CLOSURE"]["half_life_xau_sec"], 43200
+        )
+        self.assertEqual(
+            ACTION_LADDER_LEVELS["L4_KINETIC_CLOSURE"]["half_life_herat_sec"], 86400
+        )
+
+        # 1. Rhetoric can never stay L4 even if the LLM insists.
+        rhetoric = classify_action_ladder(
+            "US warned Iran it could consider military action, analysts say",
+            "Officials warned Tehran again; no strike has been executed, only speculation.",
+            category="GEOPOLITICS",
+            escalation_level="REGIME_SHIFT",
+            raw_ladder="L4_KINETIC_CLOSURE",
+        )
+        self.assertEqual(rhetoric, "L1_RHETORIC")
+
+        # Rhetoric that is explicitly about official talks stays at L2.
+        rhetoric_talks = classify_action_ladder(
+            "Tehran warned ahead of nuclear talks that it may consider options",
+            "Analysts say the delegation arrives in Geneva for negotiations.",
+            category="GEOPOLITICS",
+            raw_ladder="L4_KINETIC_CLOSURE",
+        )
+        self.assertEqual(rhetoric_talks, "L2_SIGNAL_TALKS")
+
+        # 2. Confirmed macro data / CBI decree -> L3.
+        self.assertEqual(
+            classify_action_ladder(
+                "US CPI release confirms inflation at 3.2 percent",
+                "BLS published the Tier-1 macro data this morning.",
+                category="FED_MACRO",
+            ),
+            "L3_POLICY_ACTION",
+        )
+        self.assertEqual(
+            classify_action_ladder(
+                "بانک مرکزی مصوبه جدید نرخ توافقی ارز را ابلاغ کرد",
+                "بر اساس بخشنامه بانک مرکزی، حراج سکه از فردا آغاز می‌شود.",
+                category="IRAN_FX_POLICY",
+                is_bazaar_policy=True,
+            ),
+            "L3_POLICY_ACTION",
+        )
+
+        # 3. Verified kinetic execution / abrupt bazaar closure -> L4.
+        self.assertEqual(
+            classify_action_ladder(
+                "Israeli airstrike hits Tehran missile base",
+                "A direct missile strike was confirmed by local officials.",
+                category="GEOPOLITICS",
+                raw_ladder="L1_RHETORIC",
+            ),
+            "L4_KINETIC_CLOSURE",
+        )
+        self.assertEqual(
+            classify_action_ladder(
+                "تعطیلی بازار طلای تهران و توقف معاملات",
+                "اتحادیه طلا اعلام کرد بازار تا اطلاع ثانوی بسته است.",
+                category="IRAN_GOLD_BAZAAR",
+                is_bazaar_policy=True,
+            ),
+            "L4_KINETIC_CLOSURE",
+        )
+
+        # 4. Ladder-specific half-life decay: L1 30m decays far faster than L4 12h.
+        l1_scores = compute_five_stage_cluster_scores(
+            title="Gold market commentary update",
+            body="",
+            domain="GLOBAL",
+            category="OTHER",
+            action_ladder="L1_RHETORIC",
+            xau_direction="BULLISH",
+            iran_fx_direction="BULLISH",
+            impact_magnitude=1.0,
+            source_ids=["rss_reuters", "rss_bloomberg"],
+            mention_count=2,
+            max_reliability=0.90,
+            age_sec=1800,
+        )
+        l4_scores = compute_five_stage_cluster_scores(
+            title="Direct airstrike destroys Tehran military site",
+            body="A missile strike was confirmed.",
+            domain="GLOBAL",
+            category="GEOPOLITICS",
+            action_ladder="L4_KINETIC_CLOSURE",
+            xau_direction="BULLISH",
+            iran_fx_direction="BULLISH",
+            impact_magnitude=1.0,
+            source_ids=["rss_reuters", "rss_bloomberg"],
+            mention_count=2,
+            max_reliability=0.90,
+            age_sec=1800,
+        )
+        self.assertEqual(l1_scores["action_ladder"], "L1_RHETORIC")
+        self.assertEqual(l4_scores["action_ladder"], "L4_KINETIC_CLOSURE")
+        self.assertAlmostEqual(l1_scores["decay_xau"], 0.5, places=3)
+        self.assertGreater(l4_scores["decay_xau"], 0.9)
+        self.assertGreater(l4_scores["decay_herat"], l4_scores["decay_xau"])
+        self.assertLess(l1_scores["xau_effective_score"], 0.05)
+        self.assertGreater(l4_scores["xau_effective_score"], 0.30)
+
+    def test_five_stage_rhetoric_rumor_suppression(self) -> None:
+        from core.market_intelligence.news_intel import (
+            compute_five_stage_cluster_scores,
+        )
+
+        fatigued_theme = {
+            "event_theme": "US_IRAN_VERBAL_THREATS",
+            "n_settled": 9,
+            "no_effect_rate": 0.72,
+            "market_sensitivity": 0.30,
+        }
+        scores = compute_five_stage_cluster_scores(
+            title="US warned Iran of consequences, analysts say",
+            body="No action taken; speculation continues in Tehran.",
+            domain="GLOBAL",
+            category="GEOPOLITICS",
+            event_theme="US_IRAN_VERBAL_THREATS",
+            xau_direction="BULLISH",
+            iran_fx_direction="BULLISH",
+            impact_magnitude=0.85,
+            novelty="NEW_CATALYST",
+            source_ids=["rss_one_blog"],
+            mention_count=1,
+            max_reliability=0.60,
+            theme_stat=fatigued_theme,
+            tape_status="TAPE_PRICED_IN_FLAT",
+            age_sec=600,
+        )
+        self.assertEqual(scores["action_ladder"], "L1_RHETORIC")
+        self.assertAlmostEqual(scores["m_ladder"], 0.15, places=4)
+        self.assertAlmostEqual(scores["m_novelty_src"], 0.35, places=4)
+        self.assertLessEqual(scores["m_theme_30d"], 0.30)
+        self.assertGreaterEqual(scores["m_theme_30d"], 0.15)
+        self.assertAlmostEqual(scores["m_tape"], 0.20, places=4)
+        # Raw 0.85 collapses below 5% of its raw magnitude (practically zero).
+        self.assertLess(abs(scores["xau_effective_score"]), 0.05)
+        self.assertLess(abs(scores["xau_effective_score"]), 0.85 * 0.05)
+
+
+    def test_dual_channel_transmission_isolation(self) -> None:
+        from core.market_intelligence.news_intel import (
+            compute_five_stage_cluster_scores,
+        )
+
+        # 1. Iran CBI decree -> Herat only, strict zero on global XAU.
+        iran_cbi = compute_five_stage_cluster_scores(
+            title="بانک مرکزی مصوبه نرخ توافقی ارز و حراج سکه را ابلاغ کرد",
+            body="بخشنامه بانک مرکزی امروز اجرایی شد.",
+            domain="IRAN",
+            category="IRAN_FX_POLICY",
+            event_theme="IRAN_CBI_FX_POLICY",
+            action_ladder="L3_POLICY_ACTION",
+            xau_direction="BULLISH",
+            iran_fx_direction="BULLISH",
+            impact_magnitude=0.90,
+            source_ids=["rss_cbi"],
+            max_reliability=0.90,
+        )
+        self.assertEqual(iran_cbi["action_ladder"], "L3_POLICY_ACTION")
+        self.assertEqual(iran_cbi["w_xau"], 0.0)
+        self.assertEqual(iran_cbi["xau_effective_score"], 0.0)
+        self.assertEqual(iran_cbi["w_herat"], 1.0)
+        self.assertGreater(iran_cbi["herat_effective_score"], 0.4)
+
+        # 2. US CPI release -> pure global macro, zero Herat contamination.
+        us_cpi = compute_five_stage_cluster_scores(
+            title="US CPI release confirms inflation at 3.1 percent",
+            body="BLS published the Tier-1 macro data this morning.",
+            domain="GLOBAL",
+            category="FED_MACRO",
+            event_theme="US_MACRO_DATA",
+            action_ladder="L3_POLICY_ACTION",
+            xau_direction="BULLISH",
+            iran_fx_direction="BULLISH",
+            impact_magnitude=0.90,
+            source_ids=["rss_fed"],
+            max_reliability=0.92,
+        )
+        self.assertEqual(us_cpi["action_ladder"], "L3_POLICY_ACTION")
+        self.assertEqual(us_cpi["w_xau"], 1.0)
+        self.assertEqual(us_cpi["w_herat"], 0.0)
+        self.assertGreater(us_cpi["xau_effective_score"], 0.3)
+        self.assertEqual(us_cpi["herat_effective_score"], 0.0)
+
+        # 3. Direct Middle-East L4 kinetic strike -> compounds on BOTH channels.
+        strike = compute_five_stage_cluster_scores(
+            title="Israeli airstrike hits Iranian nuclear site",
+            body="A direct missile strike was confirmed by officials.",
+            domain="GLOBAL",
+            category="GEOPOLITICS",
+            event_theme="DIRECT_MILITARY_ESCALATION",
+            action_ladder="L4_KINETIC_CLOSURE",
+            escalation_level="REGIME_SHIFT",
+            xau_direction="BULLISH",
+            iran_fx_direction="BULLISH",
+            impact_magnitude=0.95,
+            source_ids=["rss_reuters"],
+            max_reliability=0.92,
+        )
+        self.assertEqual(strike["action_ladder"], "L4_KINETIC_CLOSURE")
+        self.assertEqual(strike["w_xau"], 0.75)
+        self.assertEqual(strike["w_herat"], 1.0)
+        self.assertGreater(strike["xau_effective_score"], 0.3)
+        self.assertGreater(strike["herat_effective_score"], 0.4)
+        self.assertGreater(
+            strike["herat_effective_score"], strike["xau_effective_score"]
+        )
+
+
+    def test_live_tape_confirmation_confirmed_flat_reversed(self) -> None:
+        from datetime import datetime, timezone
+
+        from core.market_intelligence.news_intel import (
+            compute_five_stage_cluster_scores,
+            update_cluster_tape_confirmations,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            news_db = tmp_dir / "news_intel.sqlite3"
+            ohlcv_db = tmp_dir / "ohlcv.sqlite3"
+            NewsIntelStore(news_db)
+
+            # Wednesday 2026-06-10 14:00 UTC: XAU open and Herat (17:30 Tehran) open.
+            now_ts = int(datetime(2026, 6, 10, 14, 0, tzinfo=timezone.utc).timestamp())
+
+            bars: list[tuple[str, int, float]] = []
+            # Cluster A (IRAN, +15 bps confirming move).
+            pub_a = now_ts - 1800
+            bars += [
+                ("USDT_IRT", pub_a - 300, 1_000_000.0),
+                ("USDT_IRT", pub_a + 300, 1_001_500.0),
+            ]
+            # Cluster B (IRAN, flat inside the 5-15m window).
+            pub_b = now_ts - 2700
+            bars += [
+                ("USDT_IRT", pub_b - 300, 1_000_000.0),
+                ("USDT_IRT", pub_b + 300, 1_000_050.0),
+            ]
+            # Cluster C (IRAN, -15 bps opposite move).
+            pub_c = now_ts - 3900
+            bars += [
+                ("USDT_IRT", pub_c - 300, 1_000_000.0),
+                ("USDT_IRT", pub_c + 300, 998_500.0),
+            ]
+            # Cluster D (GLOBAL XAU, +10.5 bps confirming move).
+            pub_d = now_ts - 1800
+            bars += [
+                ("XAUUSD", pub_d - 300, 3800.0),
+                ("XAUUSD", pub_d + 300, 3804.0),
+            ]
+            # Cluster E (GLOBAL XAU, only a future bar -> must stay pending).
+            pub_e = now_ts - 600
+            bars.append(("XAUUSD", pub_e - 300, 3800.0))
+            # Future bars strictly beyond now_epoch must never be used.
+            bars += [
+                ("USDT_IRT", now_ts + 300, 1_100_000.0),
+                ("XAUUSD", now_ts + 300, 4200.0),
+            ]
+            _create_mock_ohlcv_db(ohlcv_db, bars)
+
+            def _seed(domain: str, title: str, pub: int, theme: str, cat: str) -> int:
+                return self._seed_cluster(
+                    news_db,
+                    domain=domain,
+                    title=title,
+                    body="Tape confirmation test cluster.",
+                    published_epoch=pub,
+                    category=cat,
+                    event_theme=theme,
+                    xau_direction="BULLISH",
+                    iran_fx_direction="BULLISH",
+                    abshodeh_direction="BULLISH",
+                    impact_magnitude=0.80,
+                    source_ids=["rss_cbi" if domain == "IRAN" else "rss_reuters"],
+                    max_reliability=0.60,
+                )
+
+            cid_conf = _seed("IRAN", "بانک مرکزی نرخ توافقی ارز", pub_a, "IRAN_CBI_FX_POLICY", "IRAN_FX_POLICY")
+            cid_flat = _seed("IRAN", "بانک مرکزی حراج سکه", pub_b, "IRAN_CBI_FX_POLICY", "IRAN_FX_POLICY")
+            cid_rev = _seed("IRAN", "بخشنامه بانک مرکزی ارز", pub_c, "IRAN_CBI_FX_POLICY", "IRAN_FX_POLICY")
+            cid_xau = _seed("GLOBAL", "Fed official confirms CPI path", pub_d, "US_MACRO_DATA", "FED_MACRO")
+            cid_fut = _seed("GLOBAL", "US CPI preview data", pub_e, "US_MACRO_DATA", "FED_MACRO")
+
+            stats = update_cluster_tape_confirmations(
+                news_db, ohlcv_db_path=ohlcv_db, now_epoch=now_ts
+            )
+            self.assertEqual(stats["checked"], 5)
+            self.assertEqual(stats["confirmed"], 2)
+            self.assertEqual(stats["priced_in_flat"], 1)
+            self.assertEqual(stats["reversed"], 1)
+            self.assertEqual(stats["pending"], 1)
+
+            with sqlite3.connect(news_db) as conn:
+                statuses = {
+                    int(row[0]): (str(row[1]), row[2])
+                    for row in conn.execute(
+                        "SELECT cluster_id, market_confirm_status, market_confirm_bps "
+                        "FROM news_clusters"
+                    ).fetchall()
+                }
+            self.assertEqual(statuses[cid_conf][0], "TAPE_CONFIRMED")
+            self.assertGreaterEqual(float(statuses[cid_conf][1]), 12.0)
+            self.assertEqual(statuses[cid_flat][0], "TAPE_PRICED_IN_FLAT")
+            self.assertLess(abs(float(statuses[cid_flat][1])), 12.0)
+            self.assertEqual(statuses[cid_rev][0], "TAPE_REVERSED")
+            self.assertLessEqual(float(statuses[cid_rev][1]), -12.0)
+            self.assertEqual(statuses[cid_xau][0], "TAPE_CONFIRMED")
+            self.assertGreaterEqual(float(statuses[cid_xau][1]), 10.0)
+            self.assertEqual(statuses[cid_fut][0], "TAPE_PENDING")
+
+            # TAPE_CONFIRMED (1.20x) lifts the single-source rumor cap to 1.00.
+            confirmed_scores = compute_five_stage_cluster_scores(
+                title="بانک مرکزی نرخ توافقی ارز",
+                body="Tape confirmation test cluster.",
+                domain="IRAN",
+                category="IRAN_FX_POLICY",
+                event_theme="IRAN_CBI_FX_POLICY",
+                xau_direction="BULLISH",
+                iran_fx_direction="BULLISH",
+                impact_magnitude=0.80,
+                source_ids=["rss_one_rumor"],
+                mention_count=1,
+                max_reliability=0.60,
+                tape_status="TAPE_CONFIRMED",
+            )
+            self.assertAlmostEqual(confirmed_scores["m_novelty_src"], 1.0, places=4)
+            self.assertAlmostEqual(confirmed_scores["m_tape"], 1.20, places=4)
+
+
+    def test_build_news_pod_snapshot_exposes_five_stage_fields_and_keeps_legacy_keys(
+        self,
+    ) -> None:
+        from datetime import datetime, timezone
+
+        from core.market_intelligence.news_intel import ACTION_LADDER_ORDER
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            news_db = tmp_dir / "news_intel.sqlite3"
+            store = NewsIntelStore(news_db)
+            now_ts = int(datetime(2026, 6, 10, 14, 0, tzinfo=timezone.utc).timestamp())
+            pub = now_ts - 600
+
+            cid_cpi = self._seed_cluster(
+                news_db,
+                domain="GLOBAL",
+                title="US CPI release confirms inflation at 3.2 percent",
+                body="BLS published the Tier-1 macro data this morning.",
+                published_epoch=pub,
+                category="FED_MACRO",
+                event_theme="US_MACRO_DATA",
+                xau_direction="BULLISH",
+                iran_fx_direction="BULLISH",
+                abshodeh_direction="BULLISH",
+                impact_magnitude=0.90,
+                source_ids=["rss_fed"],
+                max_reliability=0.92,
+            )
+            cid_cbi = self._seed_cluster(
+                news_db,
+                domain="IRAN",
+                title="بانک مرکزی مصوبه نرخ توافقی ارز را ابلاغ کرد",
+                body="بخشنامه بانک مرکزی امروز اجرایی شد.",
+                published_epoch=pub,
+                category="IRAN_FX_POLICY",
+                event_theme="IRAN_CBI_FX_POLICY",
+                xau_direction="BULLISH",
+                iran_fx_direction="BULLISH",
+                abshodeh_direction="BULLISH",
+                impact_magnitude=0.85,
+                source_ids=["rss_cbi"],
+                max_reliability=0.88,
+            )
+            cid_strike = self._seed_cluster(
+                news_db,
+                domain="GLOBAL",
+                title="Israeli airstrike hits Iranian nuclear site",
+                body="A direct missile strike was confirmed by officials.",
+                published_epoch=pub,
+                category="GEOPOLITICS",
+                event_theme="DIRECT_MILITARY_ESCALATION",
+                xau_direction="BULLISH",
+                iran_fx_direction="BULLISH",
+                abshodeh_direction="BULLISH",
+                impact_magnitude=0.95,
+                source_ids=["rss_reuters"],
+                max_reliability=0.92,
+                escalation_level="REGIME_SHIFT",
+            )
+
+            store.record_run(
+                now_epoch=now_ts,
+                status="OK",
+                fetched_count=3,
+                kept_count=3,
+                new_clusters=3,
+                analyzed_count=3,
+                settled_count=0,
+                source_health=[],
+                duration_ms=10,
+            )
+            snap = build_news_pod_snapshot(news_db, as_of_epoch=now_ts)
+            self.assertTrue(snap["available"])
+            global_pack = snap["global_macro_news_pod"]
+            iran_pack = snap["iran_news_pod"]
+
+            legacy_keys = (
+                "status",
+                "stale",
+                "freshness_sec",
+                "shock_band_multiplier",
+                "directional_bias",
+                "horizon_bps",
+                "confidence",
+                "active_headline_count",
+                "max_volatility_risk",
+                "bazaar_closure_alert",
+                "top_headlines_fa",
+                "summary_fa",
+                "high_impact_count",
+                "high_top_title_fa",
+                "high_xau_bias",
+                "high_fx_bias",
+                "high_abshodeh_bias",
+            )
+            phase0a_keys = (
+                "effective_score",
+                "dominant_ladder",
+                "tape_confirmed_count",
+                "priced_in_filtered_count",
+                "top_catalysts",
+            )
+            for pack in (global_pack, iran_pack):
+                for key in legacy_keys + phase0a_keys:
+                    self.assertIn(key, pack)
+                self.assertEqual(pack["status"], "OK")
+                self.assertIn(pack["dominant_ladder"], ACTION_LADDER_ORDER)
+                self.assertIsInstance(pack["tape_confirmed_count"], int)
+                self.assertIsInstance(pack["priced_in_filtered_count"], int)
+                self.assertIsInstance(pack["top_catalysts"], list)
+                self.assertGreaterEqual(len(pack["top_catalysts"]), 1)
+                self.assertLessEqual(len(pack["top_catalysts"]), 4)
+                for cat in pack["top_catalysts"]:
+                    for key in (
+                        "cluster_id",
+                        "title",
+                        "action_ladder",
+                        "tape_status",
+                        "tape_bps",
+                        "effective_score",
+                        "age_min",
+                        "m_ladder",
+                        "m_novelty_src",
+                        "m_theme_30d",
+                        "m_tape",
+                    ):
+                        self.assertIn(key, cat)
+                self.assertGreaterEqual(pack["active_headline_count"], 1)
+                self.assertIsInstance(pack["directional_bias"], float)
+
+            self.assertIn("xau_effective_score", global_pack)
+            self.assertIn("herat_effective_score", iran_pack)
+            self.assertEqual(
+                global_pack["xau_effective_score"], global_pack["effective_score"]
+            )
+            self.assertEqual(
+                iran_pack["herat_effective_score"], iran_pack["effective_score"]
+            )
+            self.assertGreater(global_pack["xau_effective_score"], 0.0)
+            self.assertGreater(iran_pack["herat_effective_score"], 0.0)
+
+            global_ids = [c["cluster_id"] for c in global_pack["top_catalysts"]]
+            iran_ids = [c["cluster_id"] for c in iran_pack["top_catalysts"]]
+            # Iran domestic CBI never pollutes the global XAU pod.
+            self.assertNotIn(cid_cbi, global_ids)
+            self.assertIn(cid_cpi, global_ids)
+            # GLOBAL Middle-East L4 strike compounds into the Iran pod too.
+            self.assertIn(cid_strike, iran_ids)
+            self.assertIn(cid_cbi, iran_ids)
+            self.assertGreaterEqual(snap["combined_shock_multiplier"], 1.0)
+
+    def test_audit_regressions_speculative_strike_and_sublinear_rumor_cap(self) -> None:
+        from datetime import datetime, timezone
+
+        from core.market_intelligence.news_intel import classify_action_ladder
+
+        # Speculative warning mentioning "حمله مستقیم" must NEVER become L4.
+        self.assertEqual(
+            classify_action_ladder(
+                "تحلیلگران هشدار دادند احتمال حمله مستقیم وجود دارد",
+                "گمانه‌زنی رسانه‌ها درباره احتمال تنش جدید",
+                category="GEOPOLITICS",
+                raw_ladder="L4_KINETIC_CLOSURE",
+            ),
+            "L1_RHETORIC",
+        )
+        # Confirmed strike STILL cleanly resolves to L4.
+        self.assertEqual(
+            classify_action_ladder(
+                "حمله موشکی مستقیم به پایگاه تایید شد",
+                "اصابت موشک به اهداف نظامی انجام شد",
+                category="GEOPOLITICS",
+                raw_ladder="L4_KINETIC_CLOSURE",
+            ),
+            "L4_KINETIC_CLOSURE",
+        )
+
+        # Ten stacked weak L1 rumors must NOT linearly pile up into a huge shock.
+        with tempfile.TemporaryDirectory() as tmp:
+            news_db = Path(tmp) / "news_intel.sqlite3"
+            store = NewsIntelStore(news_db)
+            now_ts = int(datetime(2026, 6, 10, 14, 0, tzinfo=timezone.utc).timestamp())
+            for idx in range(10):
+                self._seed_cluster(
+                    news_db,
+                    domain="IRAN",
+                    title=f"گمانه‌زنی کانال غیررسمی درباره احتمال نوسان ارز #{idx}",
+                    body="تحلیلگران هشدار دادند احتمال نوسان وجود دارد.",
+                    published_epoch=now_ts - 600,
+                    category="GEOPOLITICS",
+                    event_theme="US_IRAN_VERBAL_THREATS",
+                    xau_direction="BULLISH",
+                    iran_fx_direction="BULLISH",
+                    abshodeh_direction="BULLISH",
+                    impact_magnitude=0.80,
+                    source_ids=[f"tg_rumor_{idx}"],
+                    max_reliability=0.60,
+                )
+            store.record_run(
+                now_epoch=now_ts,
+                status="OK",
+                fetched_count=10,
+                kept_count=10,
+                new_clusters=10,
+                analyzed_count=10,
+                settled_count=0,
+                source_health=[],
+                duration_ms=5,
+            )
+            snap = build_news_pod_snapshot(news_db, as_of_epoch=now_ts)
+            self.assertLess(abs(snap["iran_news_pod"]["herat_effective_score"]), 0.08)
+            self.assertEqual(snap["global_macro_news_pod"]["xau_effective_score"], 0.0)
+
+
 if __name__ == "__main__":
     unittest.main()
