@@ -444,7 +444,7 @@ POD_SCENARIOS_JS = r"""
   var HORIZON_LABELS = { "30m": "۳۰ دقیقه", "60m": "۱ ساعت", "240m": "۴ ساعت" };
   var DIRECTION_LABELS = { UP: "صعودی", DOWN: "نزولی", FLAT: "خنثی", RANGE: "رنج" };
   var DIRECTION_ARROWS = { UP: "▲", DOWN: "▼", FLAT: "◆", RANGE: "≈" };
-  var SHADOW_ROLE_LABELS = { claude_haiku: "Claude Haiku 5.5", gpt_luna: "GPT-6 Luna" };
+  var SHADOW_ROLE_LABELS = { claude_haiku: "Claude Haiku 5.5", gpt_luna: "GPT-6 Luna", claude_haiku_blind: "Claude Haiku 5.5 (کور / مستقل)" };
   var SHADOW_HORIZON_LABELS = [["60m", "۶۰ دقیقه"], ["240m", "۲۴۰ دقیقه"]];
   var SHADOW_AGREEMENT_LABELS = { AGREE: "هم‌سو", PARTIAL: "نیمه‌هم‌سو", CONFLICT: "متعارض" };
   var ROLE_LABELS = { main: "اصلی", alt: "جایگزین", risk: "ریسک/ابطال" };
@@ -1517,12 +1517,170 @@ POD_SCENARIOS_JS = r"""
     html += '<div class="pod-score-grid" style="margin-bottom:12px">';
     html += renderShadowChallengerCard("claude_haiku", latest.claude_haiku);
     html += renderShadowChallengerCard("gpt_luna", latest.gpt_luna);
+    if (latest.claude_haiku_blind) {
+      html += renderShadowChallengerCard("claude_haiku_blind", latest.claude_haiku_blind);
+    }
     html += "</div>";
     html += renderShadowScorecard(shadow.scorecard || []);
     html += '<p class="pod-panel-sub" style="margin:0">مبنا: لایه ۱ (سناریوی اصلی) — ستون «بهتر از لایه ۱» سهم تسویه‌هایی است که خطای آبشدهٔ چلنجر کمتر از خطای مبنا بوده است.</p>';
     html += "</section>";
     return html;
   }
+  var P2_DECISION_LABELS = {
+    CALL_UP: "صعودی", CALL_DOWN: "نزولی", CALL_RANGE: "رنج قطعی", ABSTAIN: "خودداری"
+  };
+
+  function p2DecisionBadge(state, reason) {
+    var cls = "pod-status-reserved";
+    if (state === "CALL_UP") { cls = "pod-status-ok"; }
+    else if (state === "CALL_DOWN") { cls = "pod-status-error"; }
+    else if (state === "CALL_RANGE") { cls = "pod-status-stale"; }
+    var label = P2_DECISION_LABELS[state] || state || MISSING;
+    if (reason) { label += " · " + reason; }
+    return '<span class="pod-pill ' + cls + '">' + esc(label) + "</span>";
+  }
+
+  function p2PctOrMissing(value) {
+    if (value === null || value === undefined || !isFinite(Number(value))) {
+      return MISSING;
+    }
+    return faPct(Number(value) / 100, 1);
+  }
+
+  function p2RatioOrMissing(value, digits) {
+    if (value === null || value === undefined || !isFinite(Number(value))) {
+      return MISSING;
+    }
+    return faPct(Number(value), digits);
+  }
+
+  function p2TomanOrMissing(value) {
+    if (value === null || value === undefined || !isFinite(Number(value))) {
+      return MISSING;
+    }
+    return toman(value);
+  }
+
+  function p2SignedOrMissing(value, digits) {
+    if (value === null || value === undefined || !isFinite(Number(value))) {
+      return MISSING;
+    }
+    return faSigned(value, digits, "bps");
+  }
+
+  function p2NumOrMissing(value, digits) {
+    if (value === null || value === undefined || !isFinite(Number(value))) {
+      return MISSING;
+    }
+    return faNumber(value, digits);
+  }
+
+  function renderP2HorizonTable(latest) {
+    var horizons = ["30m", "60m", "240m"];
+    var html = '<div class="pod-table-wrap" style="margin-bottom:12px">';
+    html += '<table class="pod-table"><thead><tr>'
+      + "<th>افق</th><th>P50 (تومان / bps)</th><th>P10–P90</th>"
+      + "<th>P(صعود / رنج / نزول)</th><th>تصمیم</th>"
+      + "<th>تفکیک عامل‌ها (اونس / هرات / حباب / ریزساختار)</th>"
+      + "<th>وزن مسیرها (لنگر / ساختاری)</th></tr></thead><tbody>";
+    for (var i = 0; i < horizons.length; i += 1) {
+      var key = horizons[i];
+      var row = latest[key] || {};
+      html += "<tr>";
+      html += "<td>" + esc(HORIZON_LABELS[key] || key) + "</td>";
+      html += '<td class="is-num">' + esc(p2TomanOrMissing(row.p50_toman)) + "<br>"
+        + esc(p2SignedOrMissing(row.p50_bps, 1)) + "</td>";
+      html += '<td class="is-num">' + esc(p2TomanOrMissing(row.p10_toman) + " – " + p2TomanOrMissing(row.p90_toman)) + "</td>";
+      html += '<td class="is-num">' + esc(
+        p2RatioOrMissing(row.prob_up, 0) + " / " + p2RatioOrMissing(row.prob_range, 0)
+        + " / " + p2RatioOrMissing(row.prob_down, 0)
+      ) + "</td>";
+      html += "<td>" + p2DecisionBadge(row.decision_state, row.abstain_reason) + "</td>";
+      html += '<td class="is-num">' + esc(
+        p2SignedOrMissing(row.factor_xau_bps, 1) + " / "
+        + p2SignedOrMissing(row.factor_herat_bps, 1) + " / "
+        + p2SignedOrMissing(row.factor_bubble_bps, 1) + " / "
+        + p2SignedOrMissing(row.factor_micro_bps, 1)
+      ) + "</td>";
+      html += '<td class="is-num">' + esc(
+        p2RatioOrMissing(row.w_direct, 0) + " / " + p2RatioOrMissing(row.w_factor, 0)
+      ) + "</td>";
+      html += "</tr>";
+    }
+    html += "</tbody></table></div>";
+    return html;
+  }
+
+
+
+  function renderP2Scoreboard(scorecard) {
+    var horizons = ["overall", "30m", "60m", "240m"];
+    var byHorizon = scorecard.by_horizon || {};
+    var html = '<div class="pod-table-wrap" style="margin-bottom:12px">';
+    html += '<table class="pod-table"><thead><tr>'
+      + "<th>افق</th><th>MAE بی‌تغییر</th><th>MAE لنگر مستقیم</th>"
+      + "<th>MAE مرکزی V2</th><th>MAE ساختاری P2</th><th>MAE ترکیبی P2</th>"
+      + "<th>Winkler 80% (V2 / P2)</th><th>پوشش 80% (V2 / P2)</th>"
+      + "<th>Event Brier (V2 / P2)</th><th>نرخ خودداری</th><th>برد مقابل V2</th>"
+      + "</tr></thead><tbody>";
+    for (var i = 0; i < horizons.length; i += 1) {
+      var key = horizons[i];
+      var row = key === "overall" ? (scorecard.overall || {}) : (byHorizon[key] || {});
+      html += "<tr>";
+      html += "<td>" + esc(key === "overall" ? "کل" : (HORIZON_LABELS[key] || key)) + "</td>";
+      html += '<td class="is-num">' + esc(p2NumOrMissing(row.mae_unchanged_toman, 0)) + "</td>";
+      html += '<td class="is-num">' + esc(p2NumOrMissing(row.mae_direct_toman, 0)) + "</td>";
+      html += '<td class="is-num">' + esc(p2NumOrMissing(row.mae_v2_toman, 0)) + "</td>";
+      html += '<td class="is-num">' + esc(p2NumOrMissing(row.mae_p2_factor_toman, 0)) + "</td>";
+      html += '<td class="is-num">' + esc(p2NumOrMissing(row.mae_p2_combined_toman, 0)) + "</td>";
+      html += '<td class="is-num">' + esc(
+        p2NumOrMissing(row.winkler_v2_toman, 0) + " / " + p2NumOrMissing(row.winkler_p2_toman, 0)
+      ) + "</td>";
+      html += '<td class="is-num">' + esc(
+        p2PctOrMissing(row.coverage_v2_pct) + " / " + p2PctOrMissing(row.coverage_p2_pct)
+      ) + "</td>";
+      html += '<td class="is-num">' + esc(
+        p2NumOrMissing(row.brier_v2, 3) + " / " + p2NumOrMissing(row.brier_p2, 3)
+      ) + "</td>";
+      html += '<td class="is-num">' + esc(p2PctOrMissing(row.abstain_rate_pct)) + "</td>";
+      html += '<td class="is-num">' + esc(p2PctOrMissing(row.beat_v2_mae_pct)) + "</td>";
+      html += "</tr>";
+    }
+    html += "</tbody></table></div>";
+    return html;
+  }
+
+  function renderP2ShadowPanel(payload) {
+    var p2 = payload.p2_shadow || {};
+    if (!p2 || p2.available !== true) { return ""; }
+    var latest = p2.latest_by_horizon || {};
+    var scorecard = p2.scorecard || {};
+    var gate = p2.promotion_gate || {};
+    var sample = latest["60m"] || latest["30m"] || {};
+    var corr = sample.empirical_corr_hb;
+    var xauState = (sample.xau_open === 1 || sample.xau_open === true)
+      ? "باز"
+      : ((sample.xau_open === 0 || sample.xau_open === false) ? "بسته (ضریب صفر)" : MISSING);
+    var gateLabel = gate.status || MISSING;
+    if (gate.summary_fa) { gateLabel += " — " + gate.summary_fa; }
+    var html = '<h2 class="pod-section-title">🧪 موتور سایهٔ ساختاری P2 (توزیع یکپارچهٔ ۳-عاملی vs V2)</h2>';
+    html += '<section class="pod-panel" id="pod-p2-shadow-panel">';
+    html += '<p class="pod-panel-sub">حالت سایه و فقط‌خواندنی: توزیع مرکب مسیر «لنگر مستقیم» و مسیر «۳-عاملی ساختاری» (اونس + هرات + حباب + ریزساختار) کنار V2 ثبت می‌شود؛ هیچ عدد، باند یا بستهٔ V2 بازنویسی نمی‌شود.</p>';
+    html += renderMetricGrid([
+      ["تسویه‌شده", faNumber(gate.settled_total, 0)],
+      ["روزهای متمایز", faNumber(gate.distinct_days, 0)],
+      ["دروازهٔ ارتقا", gateLabel],
+      ["همبستگی تجربی هرات–حباب", (corr === null || corr === undefined) ? MISSING : faNumber(corr, 3)],
+      ["وضعیت بازار اونس", xauState],
+      ["آخرین اجرا (UTC)", p2.last_run_utc || MISSING]
+    ]);
+    html += renderP2HorizonTable(latest);
+    html += renderP2Scoreboard(scorecard);
+    html += '<p class="pod-panel-sub" style="margin:0">کارنامهٔ علمی: MAE بر پایهٔ بار بستهٔ ۵ دقیقهٔ هم‌زمان یا بعد از هدف، Winkler 80% برای باندهای V2 و P2، و Event Brier سه‌کلاسه (صعود / رنج / نزول).</p>';
+    html += "</section>";
+    return html;
+  }
+
 
   function renderWeeklyPostMortemPanel(pm) {
     if (!pm || pm.available !== true) { return ""; }
@@ -1649,6 +1807,7 @@ POD_SCENARIOS_JS = r"""
       renderScorePanels(payload) +
       renderNewsIntelPanel(payload.news_intel || {}) +
       renderShadowBubblePanel(payload) +
+      renderP2ShadowPanel(payload) +
       renderWeeklyPostMortemPanel(payload.weekly_post_mortem || {});
   }
 

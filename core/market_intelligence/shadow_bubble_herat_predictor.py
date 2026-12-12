@@ -67,6 +67,13 @@ SHADOW_CHALLENGER_MODELS: tuple[tuple[str, str], ...] = (
     ("claude_haiku", OPENROUTER_CLAUDE_HAIKU_MODEL_ID),
     ("gpt_luna", OPENROUTER_GPT_LUNA_MODEL_ID),
 )
+#: Blind independent challengers: same router/model, no Layer-1 anchor shown.
+BLIND_SHADOW_CHALLENGER_MODELS: tuple[tuple[str, str], ...] = (
+    ("claude_haiku_blind", OPENROUTER_CLAUDE_HAIKU_MODEL_ID),
+)
+BLIND_SHADOW_CHALLENGER_ROLES: tuple[str, ...] = tuple(
+    role for role, _model in BLIND_SHADOW_CHALLENGER_MODELS
+)
 SHADOW_HORIZONS: tuple[tuple[int, str], ...] = ((3600, "60m"), (14400, "240m"))
 SHADOW_CHALLENGER_ROLES: tuple[str, ...] = tuple(
     role for role, _model in SHADOW_CHALLENGER_MODELS
@@ -1033,6 +1040,30 @@ def build_shadow_bubble_dashboard_summary(
                 None if row is None else _prediction_dict(row)
             )
 
+        for role, model_id in BLIND_SHADOW_CHALLENGER_MODELS:
+            try:
+                exists_row = conn.execute(
+                    "SELECT 1 FROM shadow_bubble_predictions WHERE role = ? LIMIT 1",
+                    (role,),
+                ).fetchone()
+                if exists_row is None:
+                    continue
+                latest_row = conn.execute(
+                    """
+                    SELECT * FROM shadow_bubble_predictions
+                    WHERE role = ? AND status = 'VERIFIED' AND ts_epoch <= ?
+                    ORDER BY ts_epoch DESC, pred_id DESC
+                    LIMIT 1
+                    """,
+                    (role, now_ts),
+                ).fetchone()
+            except sqlite3.Error:
+                continue
+            summary["latest_by_role"][role] = (
+                None if latest_row is None else _prediction_dict(latest_row)
+            )
+            summary["challengers"].append({"role": role, "model_id": model_id})
+
         recent_rows = conn.execute(
             """
             SELECT * FROM shadow_bubble_predictions
@@ -1127,9 +1158,22 @@ def build_shadow_bubble_dashboard_summary(
 
 
 
-def _challenger_prompt(market: Mapping[str, Any]) -> tuple[str, str]:
-    """Deterministic (system, user) prompt pair for one challenger call."""
+def _challenger_prompt(
+    market: Mapping[str, Any], *, blind: bool = False
+) -> tuple[str, str]:
+    """Deterministic (system, user) prompt pair for one challenger call.
 
+    ``blind=True`` hides the Layer-1 baseline anchor and horizon targets so the
+    challenger has to reason purely from the raw market state and pod signals.
+    """
+
+    blind_note = (
+        "BLIND INDEPENDENT MODE: No Layer-1 baseline anchor or target is provided; "
+        "estimate bubble and Herat moves purely from the raw market state and "
+        "specialist pod signals.\n"
+        if blind
+        else ""
+    )
     system_prompt = (
         "You are an independent, NON-BINDING shadow challenger for the Tehran\n"
         "melted-gold (Abshodeh) market. You never override the deterministic\n"
@@ -1151,7 +1195,8 @@ def _challenger_prompt(market: Mapping[str, Any]) -> tuple[str, str]:
         "  confidence_240m (even when the two horizons look identical); a single\n"
         "  missing confidence key is only backfilled as a last resort.\n"
 
-        "Return exactly one JSON object with these 15 keys and nothing else:\n"
+        + blind_note
+        + "Return exactly one JSON object with these 15 keys and nothing else:\n"
         '{"bubble_dir_60m":"UP|DOWN|FLAT","bubble_delta_bps_60m":0.0,'
         '"herat_dir_60m":"UP|DOWN|FLAT","herat_delta_toman_60m":0.0,'
         '"final_abshodeh_delta_toman_60m":0.0,"confidence_60m":0.0,'
@@ -1172,13 +1217,14 @@ def _challenger_prompt(market: Mapping[str, Any]) -> tuple[str, str]:
             "market_regime": market.get("market_regime"),
             "conflict_state": market.get("conflict_state"),
         },
-        "horizon_targets": market.get("horizon_targets") or {},
-        "layer1_baseline_abshodeh_delta_toman": {
-            "60m": market.get("layer1_abshodeh_delta_60m"),
-            "240m": market.get("layer1_abshodeh_delta_240m"),
-        },
         "horizons_sec": {label: horizon_sec for horizon_sec, label in SHADOW_HORIZONS},
     }
+    if not blind:
+        user_payload["horizon_targets"] = market.get("horizon_targets") or {}
+        user_payload["layer1_baseline_abshodeh_delta_toman"] = {
+            "60m": market.get("layer1_abshodeh_delta_60m"),
+            "240m": market.get("layer1_abshodeh_delta_240m"),
+        }
     if market.get("active_micro_patterns"):
         user_payload["active_micro_patterns"] = market["active_micro_patterns"]
     if market.get("pod_votes"):
@@ -1195,10 +1241,11 @@ def _call_challenger(
     model_id: str,
     call_fn: Callable[..., Any] | None = None,
     timeout_sec: int = SHADOW_HTTP_TIMEOUT_SEC,
+    blind: bool = False,
 ) -> tuple[dict[str, Any] | None, dict[str, Any], str | None, int]:
     """One fail-open challenger call returning ``(decoded, tokens, error, latency_ms)``."""
 
-    system_prompt, user_content = _challenger_prompt(market)
+    system_prompt, user_content = _challenger_prompt(market, blind=blind)
     runner: Callable[..., Any] = call_fn or call_openrouter_json
     started = time.monotonic()
     try:
@@ -1272,18 +1319,34 @@ def _last_prediction_epoch(db_path: Path | str) -> int | None:
     return int(last_ts) if last_ts else None
 
 
-def _calls_today(conn: sqlite3.Connection, *, model_id: str, utc_date: str) -> int:
-    """Billed challenger attempts for one model on one UTC date."""
+def _calls_today(
+    conn: sqlite3.Connection,
+    *,
+    model_id: str,
+    utc_date: str,
+    role: str | None = None,
+) -> int:
+    """Billed challenger attempts for one model (or role) on one UTC date."""
 
     try:
-        row = conn.execute(
-            """
-            SELECT COUNT(*) AS calls FROM shadow_bubble_predictions
-            WHERE utc_date = ? AND model_id = ?
-              AND status IN ('VERIFIED', 'REJECTED_PARITY', 'ERROR')
-            """,
-            (str(utc_date), str(model_id)),
-        ).fetchone()
+        if role is not None:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS calls FROM shadow_bubble_predictions
+                WHERE utc_date = ? AND role = ?
+                  AND status IN ('VERIFIED', 'REJECTED_PARITY', 'ERROR')
+                """,
+                (str(utc_date), str(role)),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS calls FROM shadow_bubble_predictions
+                WHERE utc_date = ? AND model_id = ?
+                  AND status IN ('VERIFIED', 'REJECTED_PARITY', 'ERROR')
+                """,
+                (str(utc_date), str(model_id)),
+            ).fetchone()
     except sqlite3.Error:
         return 0
     return int(row["calls"] or 0) if row is not None else 0
@@ -1430,6 +1493,7 @@ def run_shadow_bubble_herat_cycle(
     env_path: Path | str = DEFAULT_NEWS_ENV_PATH,
     now_epoch: int | None = None,
     force: bool = False,
+    include_blind: bool = False,
     call_fn: Callable[..., Any] | None = None,
     daily_cap: int = SHADOW_BUBBLE_DAILY_CAP_PER_MODEL,
 ) -> dict[str, Any]:
@@ -1439,7 +1503,14 @@ def run_shadow_bubble_herat_cycle(
     open and at least ``SHADOW_BUBBLE_INTERVAL_SEC`` has passed since the last
     stored prediction, and only under the per-model daily cap. Settlement always
     runs first so a cycle never needs a network call to stay honest.
+
+    ``include_blind=True`` adds the blind independent challenger (same cheap
+    model, but its prompt never sees the Layer-1 anchor or horizon targets).
     """
+
+    active_models: tuple[tuple[str, str], ...] = SHADOW_CHALLENGER_MODELS + (
+        BLIND_SHADOW_CHALLENGER_MODELS if include_blind else ()
+    )
 
     now_ts = int(now_epoch if now_epoch is not None else time.time())
     init_shadow_bubble_schema(db_path)
@@ -1488,7 +1559,7 @@ def run_shadow_bubble_herat_cycle(
             "parity_mismatch_bps_240m": None,
             "reasons": [],
         }
-        for role, model_id in SHADOW_CHALLENGER_MODELS
+        for role, model_id in active_models
     }
 
     if due and market_ready:
@@ -1501,7 +1572,7 @@ def run_shadow_bubble_herat_cycle(
         utc_day = _utc_date(now_ts)
 
 
-        for role, model_id in SHADOW_CHALLENGER_MODELS:
+        for role, model_id in active_models:
             entry = results[role]
             calls_today = 0
             try:
@@ -1509,7 +1580,7 @@ def run_shadow_bubble_herat_cycle(
                 conn.row_factory = sqlite3.Row
                 try:
                     calls_today = _calls_today(
-                        conn, model_id=model_id, utc_date=utc_day
+                        conn, model_id=model_id, utc_date=utc_day, role=role
                     )
                 finally:
                     conn.close()
@@ -1524,7 +1595,11 @@ def run_shadow_bubble_herat_cycle(
                 continue
 
             decoded, tokens, err, latency_ms = _call_challenger(
-                market, api_key=api_key, model_id=model_id, call_fn=call_fn
+                market,
+                api_key=api_key,
+                model_id=model_id,
+                call_fn=call_fn,
+                blind=role in BLIND_SHADOW_CHALLENGER_ROLES,
             )
             prompt_tokens = int(_safe_float(tokens.get("prompt_tokens"), 0.0))
             completion_tokens = int(_safe_float(tokens.get("candidates_tokens"), 0.0))

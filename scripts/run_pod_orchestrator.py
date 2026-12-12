@@ -52,6 +52,13 @@ from core.market_intelligence.pod_orchestrator.central_layer2 import (  # noqa: 
 from core.market_intelligence.pod_orchestrator.central_meta_v2 import (  # noqa: E402
     load_central_meta_bundle,
 )
+from core.market_intelligence.pod_orchestrator.central_p2_shadow import (  # noqa: E402
+    DEFAULT_P2_SHADOW_DB,
+    DEFAULT_P2_SHADOW_LATEST_JSON,
+    P2ShadowStore,
+    build_p2_shadow_dashboard_summary,
+    run_p2_shadow_cycle,
+)
 from core.market_intelligence.pod_orchestrator.contracts import (  # noqa: E402
     DEFAULT_BUBBLE_OFFERS_PARQUET,
     DEFAULT_BUBBLE_SHADOW_LEDGER,
@@ -145,6 +152,18 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--skip-shadow-bubble",
         action="store_true",
         help="skip the non-binding Shadow Bubble & Herat challenger round",
+    )
+    parser.add_argument(
+        "--skip-p2-shadow",
+        action="store_true",
+        default=False,
+        help="skip the non-binding P2 structural shadow challenger",
+    )
+    parser.add_argument(
+        "--skip-blind-challenger",
+        action="store_true",
+        default=False,
+        help="skip the blind independent LLM shadow challenger",
     )
     return parser.parse_args(argv)
 
@@ -400,11 +419,34 @@ def _run_tick(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
                     env_path=str(getattr(args, "env_path", DEFAULT_NEWS_ENV_PATH)),
                     now_epoch=tick,
                     force=bool(getattr(args, "force_shadow_bubble", False)),
+                    include_blind=not bool(
+                        getattr(args, "skip_blind_challenger", False)
+                    ),
                 )
                 shadow_status = dict(shadow_dash.get("last_cycle") or {})
             except Exception as exc:  # noqa: BLE001 - challengers never break a tick
                 shadow_error = f"{type(exc).__name__}: {exc}"
                 shadow_status = {"status": "ERROR", "due": False}
+
+    # ---- Phase 3C: non-binding P2 Structural Shadow Engine ---------------
+    # A 3-factor joint distribution + unified mixture challenger. Strictly
+    # read-only for Layer-1/2 numbers, run after Phase 2 & Phase 3B, fail-open.
+    p2_shadow_status: dict[str, Any] = {"status": "SKIPPED"}
+    p2_shadow_error = ""
+    if not bool(getattr(args, "skip_p2_shadow", False)):
+        try:
+            p2_dash = run_p2_shadow_cycle(
+                layer1_snapshot,
+                signals,
+                db_path=output_dir / DEFAULT_P2_SHADOW_DB.name,
+                latest_json_path=output_dir / DEFAULT_P2_SHADOW_LATEST_JSON.name,
+                ohlcv_db_path=args.ohlcv_db,
+                now_epoch=tick,
+            )
+            p2_shadow_status = dict(p2_dash.get("last_cycle") or {"status": "OK"})
+        except Exception as exc:  # noqa: BLE001
+            p2_shadow_error = f"{type(exc).__name__}: {exc}"
+            p2_shadow_status = {"status": "ERROR"}
 
     with ScenarioLedgerStore(output_dir / "scenario_ledger.sqlite3") as ledger:
         ledger.record_run(
@@ -445,6 +487,14 @@ def _run_tick(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
             "challengers": shadow_status.get("challengers"),
             "error": shadow_error,
         },
+        "p2_shadow": {
+            "status": p2_shadow_status.get("status"),
+            "settled": p2_shadow_status.get("settled"),
+            "recorded": p2_shadow_status.get("recorded"),
+            "tick_epoch": p2_shadow_status.get("tick_epoch"),
+            "non_binding": True,
+            "error": p2_shadow_error,
+        },
         "outputs": [
             str(output_dir / "pod_bus_latest.json"),
             str(output_dir / "scenarios_latest.json"),
@@ -464,9 +514,26 @@ def _run_settle(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
             message="settle-only",
         )
     write_json_atomic(output_dir / "scoreboard.json", scoreboard)
+    p2_settled = 0
+    p2_db = output_dir / DEFAULT_P2_SHADOW_DB.name
+    if p2_db.exists():
+        try:
+            now_ts = int(
+                args.tick_epoch if args.tick_epoch is not None else time.time()
+            )
+            p2_settled = P2ShadowStore(p2_db).settle_matured_outcomes(
+                args.ohlcv_db, now_epoch=now_ts
+            )
+            p2_summary = build_p2_shadow_dashboard_summary(p2_db, as_of_epoch=now_ts)
+            write_json_atomic(
+                output_dir / DEFAULT_P2_SHADOW_LATEST_JSON.name, p2_summary
+            )
+        except Exception:  # noqa: BLE001 - the P2 shadow never breaks settlement
+            p2_settled = 0
     return {
         "mode": "settle-only",
         "settled_rows": settled,
+        "p2_shadow_settled": p2_settled,
         "scoreboard": scoreboard.get("overall"),
         "outputs": [str(output_dir / "scoreboard.json")],
     }

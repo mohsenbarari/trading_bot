@@ -10,9 +10,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from core.market_intelligence.shadow_bubble_herat_predictor import (
+    BLIND_SHADOW_CHALLENGER_MODELS,
+    BLIND_SHADOW_CHALLENGER_ROLES,
     PARITY_MISMATCH_TOL_BPS,
     PARITY_MISMATCH_TOL_TOMAN,
+    SHADOW_CHALLENGER_MODELS,
+    SHADOW_CHALLENGER_ROLES,
     SHADOW_HORIZONS,
+    _calls_today,
+    _challenger_prompt,
     build_market_context,
     build_shadow_bubble_dashboard_summary,
     bubble_bps_from_prices,
@@ -1043,4 +1049,173 @@ class ShadowCycleGuardTests(unittest.TestCase):
                 self.assertIn("parity_mismatch_60m", str(row["error_text"]))
             self.assertEqual(_outcome_rows(db), [])
             self.assertIsNone(dash["latest_by_role"]["claude_haiku"])
+
+
+class BlindChallengerTests(unittest.TestCase):
+    """Blind independent mode: no Layer-1 anchor in the prompt, own daily cap."""
+
+    def test_blind_prompt_omits_layer1_anchor_and_targets(self) -> None:
+        t0 = _utc_epoch(2026, 12, 16, 8, 0)
+        market = build_market_context(_scenarios_payload(t0), as_of_epoch=t0)
+        normal_system, normal_user = _challenger_prompt(market)
+        blind_system, blind_user = _challenger_prompt(market, blind=True)
+        normal_payload = json.loads(normal_user)
+        blind_payload = json.loads(blind_user)
+        self.assertIn("layer1_baseline_abshodeh_delta_toman", normal_payload)
+        self.assertIn("horizon_targets", normal_payload)
+        self.assertNotIn("layer1_baseline_abshodeh_delta_toman", blind_payload)
+        self.assertNotIn("horizon_targets", blind_payload)
+        self.assertIn("BLIND INDEPENDENT MODE", blind_system)
+        self.assertNotIn("BLIND INDEPENDENT MODE", normal_system)
+        self.assertEqual(blind_payload["market"], normal_payload["market"])
+        self.assertEqual(
+            blind_payload["horizons_sec"], normal_payload["horizons_sec"]
+        )
+
+    def test_blind_cycle_runs_three_roles_with_independent_caps(self) -> None:
+        open_epoch = _utc_epoch(2026, 12, 16, 8, 0)
+        calls: list[dict] = []
+
+        def counting_call(**kwargs):
+            calls.append(dict(kwargs))
+            return _fake_call(_consistent_answer())(**kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ohlcv = root / "ohlcv.sqlite3"
+            _create_mock_ohlcv_db(ohlcv, [])
+            db = root / "shadow.sqlite3"
+            kwargs = {
+                "db_path": db,
+                "latest_json_path": root / "latest.json",
+                "news_db_path": root / "news.sqlite3",
+                "ohlcv_db_path": ohlcv,
+                "env_path": _write_env(root / "env"),
+                "call_fn": counting_call,
+            }
+            first = run_shadow_bubble_herat_cycle(
+                _scenarios_payload(open_epoch),
+                now_epoch=open_epoch,
+                force=True,
+                include_blind=True,
+                daily_cap=2,
+                **kwargs,
+            )
+            self.assertEqual(len(calls), 3)
+            self.assertEqual(
+                set(first["last_cycle"]["challengers"].keys()),
+                {"claude_haiku", "gpt_luna", "claude_haiku_blind"},
+            )
+            blind_calls = [
+                call
+                for call in calls
+                if "BLIND INDEPENDENT MODE" in str(call.get("system_prompt"))
+            ]
+            self.assertEqual(len(blind_calls), 1)
+            self.assertEqual(
+                blind_calls[0]["model_id"],
+                dict(BLIND_SHADOW_CHALLENGER_MODELS)["claude_haiku_blind"],
+            )
+            for call in calls:
+                payload = json.loads(call["user_content"])
+                if "BLIND INDEPENDENT MODE" in str(call.get("system_prompt")):
+                    self.assertNotIn(
+                        "layer1_baseline_abshodeh_delta_toman", payload
+                    )
+                    self.assertNotIn("horizon_targets", payload)
+                else:
+                    self.assertIn(
+                        "layer1_baseline_abshodeh_delta_toman", payload
+                    )
+            self.assertIsNotNone(first["latest_by_role"]["claude_haiku_blind"])
+            self.assertIn(
+                "claude_haiku_blind",
+                {row["role"] for row in first["scorecard"]},
+            )
+            self.assertIn(
+                {
+                    "role": "claude_haiku_blind",
+                    "model_id": "anthropic/claude-haiku-5.5",
+                },
+                first["challengers"],
+            )
+
+            # Cap is independent per role: 1 call each < cap 2, so all re-run.
+            second = run_shadow_bubble_herat_cycle(
+                _scenarios_payload(open_epoch),
+                now_epoch=open_epoch + 60,
+                force=True,
+                include_blind=True,
+                daily_cap=2,
+                **kwargs,
+            )
+            self.assertEqual(len(calls), 6)
+            self.assertEqual(
+                {
+                    block["status"]
+                    for block in second["last_cycle"]["challengers"].values()
+                },
+                {"VERIFIED"},
+            )
+            self.assertEqual(len(_prediction_rows(db)), 6)
+
+            capped = run_shadow_bubble_herat_cycle(
+                _scenarios_payload(open_epoch),
+                now_epoch=open_epoch + 120,
+                force=True,
+                include_blind=True,
+                daily_cap=3,
+                **kwargs,
+            )
+            self.assertEqual(len(calls), 9)
+            self.assertEqual(
+                {
+                    block["status"]
+                    for block in capped["last_cycle"]["challengers"].values()
+                },
+                {"VERIFIED"},
+            )
+
+
+class BlindChallengerDailyCapTests(unittest.TestCase):
+    """Per-role daily cap bookkeeping for the blind challenger."""
+    def test_calls_today_filters_by_role_when_given(self) -> None:
+        open_epoch = _utc_epoch(2026, 12, 16, 8, 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ohlcv = root / "ohlcv.sqlite3"
+            _create_mock_ohlcv_db(ohlcv, [])
+            db = root / "shadow.sqlite3"
+            run_shadow_bubble_herat_cycle(
+                _scenarios_payload(open_epoch),
+                db_path=db,
+                latest_json_path=root / "latest.json",
+                news_db_path=root / "news.sqlite3",
+                ohlcv_db_path=ohlcv,
+                env_path=_write_env(root / "env"),
+                now_epoch=open_epoch,
+                force=True,
+                include_blind=True,
+                call_fn=_fake_call(_consistent_answer()),
+            )
+            utc_day = "2026-12-16"
+            model_id = dict(BLIND_SHADOW_CHALLENGER_MODELS)["claude_haiku_blind"]
+            conn = sqlite3.connect(str(db))
+            conn.row_factory = sqlite3.Row
+            try:
+                by_role = _calls_today(
+                    conn,
+                    model_id=model_id,
+                    utc_date=utc_day,
+                    role="claude_haiku_blind",
+                )
+                by_model = _calls_today(conn, model_id=model_id, utc_date=utc_day)
+            finally:
+                conn.close()
+            self.assertEqual(by_role, 1)
+            self.assertEqual(by_model, 2)
+            self.assertEqual(SHADOW_CHALLENGER_ROLES, ("claude_haiku", "gpt_luna"))
+            self.assertEqual(BLIND_SHADOW_CHALLENGER_ROLES, ("claude_haiku_blind",))
+            self.assertEqual(len(SHADOW_CHALLENGER_MODELS), 2)
+
 

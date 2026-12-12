@@ -1691,6 +1691,7 @@ def _base_payload(pod_dir: Path, lookback_hours: int) -> dict[str, Any]:
         "scoreboard": _empty_scoreboard(),
         "news_intel": {"available": False},
         "shadow_bubble_herat": {"available": False},
+        "p2_shadow": {"available": False},
         "weekly_post_mortem": {"available": False},
     }
 
@@ -1706,6 +1707,7 @@ def load_pod_scenarios_payload(
     # The non-binding challenger + weekly post-mortem blocks are independent of
     # the Layer-1 scenario payload, so they load even when it is missing.
     payload["shadow_bubble_herat"] = _load_shadow_bubble_block(resolved)
+    payload["p2_shadow"] = _load_p2_shadow_block(resolved)
     payload["weekly_post_mortem"] = _load_weekly_post_mortem_block(resolved)
 
     scenarios = _load_json(resolved / "scenarios_latest.json")
@@ -1903,6 +1905,22 @@ def _load_shadow_bubble_block(pod_dir: Path) -> dict[str, Any]:
             pod_dir / "shadow_bubble_herat.sqlite3"
         )
     except Exception:  # noqa: BLE001 - the dashboard must never break on challengers
+        return {"available": False}
+
+
+def _load_p2_shadow_block(pod_dir: Path) -> dict[str, Any]:
+    """P2 structural shadow block: latest JSON first, DB summary as fallback."""
+
+    raw = _load_json(pod_dir / "p2_shadow_latest.json")
+    if isinstance(raw, Mapping) and raw.get("available") is not None:
+        return dict(raw)
+    try:
+        from core.market_intelligence.pod_orchestrator.central_p2_shadow import (
+            build_p2_shadow_dashboard_summary,
+        )
+
+        return build_p2_shadow_dashboard_summary(pod_dir / "p2_shadow_ledger.sqlite3")
+    except Exception:  # noqa: BLE001 - the dashboard must never break on P2
         return {"available": False}
 
 

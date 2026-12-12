@@ -3011,6 +3011,66 @@ class ComplementaryTAServerTests(_ChartsDashboardCase):
             self.assertEqual(result.returncode, 0, f"{name}: {result.stderr}")
 
 
+class P2ShadowDashboardTests(unittest.TestCase):
+    """The read-only P2 shadow block renders on the /pod-scenarios page."""
+
+    def test_p2_shadow_payload_panel_and_blind_card(self) -> None:
+        from core.market_intelligence.pod_orchestrator import central_p2_shadow as p2
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pod_dir = _create_pod_orchestrator_dir(Path(tmp) / "pod-orchestrator")
+            scenarios = json.loads(
+                (pod_dir / "scenarios_latest.json").read_text(encoding="utf-8")
+            )
+            tick = int(scenarios.get("tick_epoch") or 0)
+            dash = p2.run_p2_shadow_cycle(
+                scenarios,
+                [],
+                db_path=pod_dir / p2.DEFAULT_P2_SHADOW_DB.name,
+                latest_json_path=pod_dir / p2.DEFAULT_P2_SHADOW_LATEST_JSON.name,
+                ohlcv_db_path=pod_dir / "missing-ohlcv.sqlite3",
+                now_epoch=tick,
+            )
+            self.assertTrue(dash["available"])
+            payload = load_pod_scenarios_payload(pod_dir)
+            self.assertTrue(payload["p2_shadow"]["available"])
+            self.assertIn("60m", payload["p2_shadow"]["latest_by_horizon"])
+
+            # DB-only fallback path (latest JSON removed) must stay available.
+            (pod_dir / p2.DEFAULT_P2_SHADOW_LATEST_JSON.name).unlink()
+            fallback = load_pod_scenarios_payload(pod_dir)
+            self.assertTrue(fallback["p2_shadow"]["available"])
+            self.assertIn("promotion_gate", fallback["p2_shadow"])
+
+            page = render_pod_scenarios_page(
+                "/estimate/pod-scenarios/data.json",
+                payload,
+                home_url="/estimate/bubble-shadow",
+            )
+            self.assertIn("pod-p2-shadow-panel", page)
+            self.assertIn("claude_haiku_blind", page)
+
+        node = shutil.which("node")
+        if not node:
+            return
+        script = page.split("<script>", 1)[1].split("</script>", 1)[0]
+        script_path = Path(tempfile.mkdtemp(prefix="p2-shadow-page-js-")) / "page.js"
+        self.addCleanup(shutil.rmtree, script_path.parent, True)
+        script_path.write_text(script, encoding="utf-8")
+        result = subprocess.run(
+            [node, "--check", str(script_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+
 
 if __name__ == "__main__":
     unittest.main()
