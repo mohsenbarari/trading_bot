@@ -30,6 +30,12 @@ from core.market_intelligence.llm_router import (  # noqa: E402
     load_gemini_api_key,
     load_openrouter_api_key,
 )
+from core.market_intelligence.macro_calendar_engine import (  # noqa: E402
+    DEFAULT_MACRO_CALENDAR_DB,
+    DEFAULT_MACRO_CALENDAR_LATEST_JSON,
+    MacroCalendarStore,
+    evaluate_horizon_event_shields,
+)
 from core.market_intelligence.pod_orchestrator.bus import (  # noqa: E402
     ScenarioLedgerStore,
     SignalBusStore,
@@ -265,6 +271,68 @@ def _layer2_summary_by_horizon(
     return summaries
 
 
+MACRO_CALENDAR_FRESHNESS_SEC = 7_200
+
+
+def _load_macro_calendar_eval_context(
+    output_dir: Path, *, now_epoch: int | None = None
+) -> dict[str, Any]:
+    """Read-only, fail-open read of ``macro_calendar_latest.json`` for eval tags.
+
+    Returns an empty mapping when the snapshot is missing, malformed or older
+    than two hours, so the evaluation ledger never depends on the calendar.
+    """
+
+    path = Path(output_dir) / DEFAULT_MACRO_CALENDAR_LATEST_JSON.name
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    if not isinstance(payload, Mapping):
+        return {}
+    try:
+        as_of_epoch = int(payload.get("as_of_epoch") or 0)
+    except (TypeError, ValueError):
+        as_of_epoch = 0
+    now_ts = int(now_epoch if now_epoch is not None else time.time())
+    if as_of_epoch <= 0 or now_ts - as_of_epoch > MACRO_CALENDAR_FRESHNESS_SEC:
+        return {}
+    equity = payload.get("equity_watch")
+    equity = equity if isinstance(equity, Mapping) else {}
+    shields = payload.get("horizon_shields")
+    shields = shields if isinstance(shields, Mapping) else {}
+    # Re-evaluate shields at the orchestrator's exact tick when the local
+    # macro_calendar.sqlite3 DB is present so shield states are never stale.
+    cal_db = Path(output_dir) / DEFAULT_MACRO_CALENDAR_DB.name
+    if cal_db.exists():
+        try:
+            with MacroCalendarStore(cal_db) as cal_store:
+                red_events = cal_store.get_events(importance="RED_TIER1")
+            shields = evaluate_horizon_event_shields(
+                red_events, tick_epoch=now_ts
+            )
+        except Exception:  # noqa: BLE001 - fall back to cached JSON shields
+            pass
+    horizons = shields.get("horizons")
+    horizons = horizons if isinstance(horizons, Mapping) else {}
+    shield_modes = {
+        str(horizon): str(block.get("shield_mode") or "")
+        for horizon, block in horizons.items()
+        if isinstance(block, Mapping)
+    }
+    cluster_key = shields.get("active_event_cluster_key")
+    return {
+        "equity_regime_tag": str(equity.get("equity_regime_tag") or ""),
+        "shield_by_horizon": shield_modes,
+        "any_active_abstain": bool(shields.get("any_active_abstain")),
+        "any_spanning_red": bool(shields.get("any_spanning_red")),
+        "active_event_cluster_key": (
+            str(cluster_key) if cluster_key else None
+        ),
+        "as_of_epoch": as_of_epoch,
+    }
+
+
 def _run_tick(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
     started_iso = utc_now_iso()
     tick = int(args.tick_epoch if args.tick_epoch is not None else time.time())
@@ -468,6 +536,14 @@ def _run_tick(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
     # to the V2/P2 numbers, fail-open, and only writes its own isolated DB.
     eval_ledger_status: dict[str, Any] = {"status": "SKIPPED", "non_binding": True}
     eval_ledger_error = ""
+    cal_ctx = _load_macro_calendar_eval_context(output_dir, now_epoch=tick)
+    eval_tags: dict[str, Any] = {"ai_mode": ai_mode, "ai_verified": ai_verified}
+    if cal_ctx.get("equity_regime_tag"):
+        eval_tags["equity_regime_tag"] = cal_ctx["equity_regime_tag"]
+    if cal_ctx.get("shield_by_horizon"):
+        eval_tags["shield_by_horizon"] = cal_ctx["shield_by_horizon"]
+    if cal_ctx:
+        eval_tags["pre_event_shield"] = bool(cal_ctx.get("any_active_abstain"))
     if not bool(getattr(args, "skip_eval_ledger", False)):
         try:
             eval_summary = run_eval_ledger_cycle(
@@ -481,7 +557,8 @@ def _run_tick(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
                     "layer1": str(payload.get("meta_model_version") or ""),
                     "schema_version": str(payload.get("schema_version") or ""),
                 },
-                tags={"ai_mode": ai_mode, "ai_verified": ai_verified},
+                tags=eval_tags,
+                event_cluster_key=cal_ctx.get("active_event_cluster_key"),
                 now_epoch=tick,
             )
             last_cycle = dict(eval_summary.get("last_cycle") or {})
@@ -548,6 +625,13 @@ def _run_tick(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
         "eval_ledger": {
             **eval_ledger_status,
             "error": eval_ledger_error,
+        },
+        "macro_calendar": {
+            "equity_regime_tag": cal_ctx.get("equity_regime_tag") or None,
+            "shield_by_horizon": cal_ctx.get("shield_by_horizon") or {},
+            "any_active_abstain": bool(cal_ctx.get("any_active_abstain")),
+            "active_event_cluster_key": cal_ctx.get("active_event_cluster_key"),
+            "non_binding": True,
         },
         "outputs": [
             str(output_dir / "pod_bus_latest.json"),

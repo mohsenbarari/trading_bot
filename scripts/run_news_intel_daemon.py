@@ -19,6 +19,12 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from core.market_intelligence.macro_calendar_engine import (  # noqa: E402
+    DEFAULT_MACRO_CALENDAR_DB,
+    DEFAULT_MACRO_CALENDAR_LATEST_JSON,
+    run_event_clock_sniper_poll,
+    run_macro_calendar_cycle,
+)
 from core.market_intelligence.news_intel import (  # noqa: E402
     DEFAULT_DAILY_CALL_CAP,
     DEFAULT_MACRO_SIDECAR,
@@ -106,11 +112,37 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--scenario-db", default=str(DEFAULT_SCENARIO_LEDGER_DB))
     parser.add_argument("--shadow-db", default=str(DEFAULT_SHADOW_BUBBLE_DB))
+    parser.add_argument(
+        "--skip-macro-calendar",
+        action="store_true",
+        help="Skip the Phase 0B macro calendar / equity watch cycle",
+    )
+    parser.add_argument(
+        "--force-macro-calendar",
+        action="store_true",
+        help="Force a full 35-day macro calendar refresh now",
+    )
+    parser.add_argument(
+        "--sniper-only",
+        action="store_true",
+        help="Run one event-clock sniper poll and print JSON, then exit",
+    )
+    parser.add_argument(
+        "--macro-calendar-db", default=str(DEFAULT_MACRO_CALENDAR_DB)
+    )
+    parser.add_argument(
+        "--macro-calendar-json", default=str(DEFAULT_MACRO_CALENDAR_LATEST_JSON)
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+
+    if args.sniper_only:
+        sniper = run_event_clock_sniper_poll(args.macro_calendar_db)
+        print(json.dumps(sniper, ensure_ascii=False, indent=2))
+        return 0
 
     if args.summary and not (args.tick or args.scrape_only or args.settle_only):
         summary = build_news_dashboard_summary(args.news_db)
@@ -186,12 +218,31 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:  # noqa: BLE001 - post-mortem must never break a run
             postmortem_cycle = {"status": f"ERROR:{type(exc).__name__}"}
 
+    # ---- Phase 0B: 35-day macro calendar / equity watch / event clock -------
+    # Fail-open and strictly isolated: writes only macro_calendar.sqlite3 and
+    # macro_calendar_latest.json. Smart cadence skips redundant 35-day pulls.
+    macro_cycle: dict[str, object] = {"status": "SKIPPED"}
+    if not args.skip_macro_calendar and not args.settle_only:
+        try:
+            macro_summary = run_macro_calendar_cycle(
+                db_path=args.macro_calendar_db,
+                latest_json_path=args.macro_calendar_json,
+                sidecar_path=args.sidecar_path,
+                force=bool(args.force_macro_calendar),
+            )
+            macro_cycle = dict(
+                macro_summary.get("last_cycle") or {"status": "OK"}
+            )
+        except Exception as exc:  # noqa: BLE001 - calendar must never break a run
+            macro_cycle = {"status": f"ERROR:{type(exc).__name__}"}
+
     compact = {
         "available": summary.get("available"),
         "last_cycle": summary.get("last_cycle"),
         "xau_strategist_cycle": xau_cycle,
         "telegram_cycle": tg_cycle,
         "postmortem_cycle": postmortem_cycle,
+        "macro_calendar_cycle": macro_cycle,
         "counts": summary.get("counts"),
         "budget": summary.get("budget"),
         "combined_shock_multiplier": summary.get("combined_shock_multiplier"),
