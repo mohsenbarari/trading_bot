@@ -1781,8 +1781,12 @@ def run_structure_global_pod(
         csig = cloud_by_h.get(horizon)
         gsig = gnews_by_h.get(horizon)
         cloud_nudge_bps = 0.0
+        breaking_news_nudge_bps = 0.0
         xau_cloud_bias = 0.0
         ext_bias = 0.0
+        global_news_effective_score = 0.0
+        global_news_dominant_ladder = "NONE"
+        fresh_breaking_since_cloud = False
         if csig is not None:
             xau_cloud_bias = _safe_float(
                 (csig.evidence or {}).get("directional_bias"), 0.0
@@ -1793,14 +1797,104 @@ def run_structure_global_pod(
                 _clip(0.35 * _safe_float(csig.pred_bps) * _safe_float(csig.confidence), -cap, cap),
                 3,
             )
-        elif gsig is not None:
-            high_xau = _safe_float((gsig.evidence or {}).get("high_xau_bias"), 0.0)
-            high_cnt = int((gsig.evidence or {}).get("high_impact_count") or 0)
-            if high_cnt >= 1 and abs(high_xau) >= 0.25:
+        # The global macro/news pod is ALWAYS inspected. A fresh breaking
+        # catalyst must never be dropped just because the 90m cloud strategist
+        # already exists (this replaces the legacy `elif gsig is not None:`
+        # blind spot that silently ignored kinetic/policy news).
+        if gsig is not None:
+            g_evidence = gsig.evidence or {}
+            global_news_effective_score = _safe_float(
+                g_evidence.get("xau_effective_score"),
+                _safe_float(g_evidence.get("effective_score"), 0.0),
+            )
+            global_news_dominant_ladder = str(
+                g_evidence.get("dominant_ladder") or "NONE"
+            )
+            high_xau = _safe_float(g_evidence.get("high_xau_bias"), 0.0)
+            high_cnt = int(g_evidence.get("high_impact_count") or 0)
+            strong_ladder = global_news_dominant_ladder in (
+                "L3_POLICY_ACTION",
+                "L4_KINETIC_CLOSURE",
+            )
+            phase0a1_active = abs(global_news_effective_score) >= 0.15
+            legacy_active = high_cnt >= 1 and abs(high_xau) >= 0.45
+            if phase0a1_active or legacy_active:
+                breaking_cap = (
+                    4.0 if horizon == "30m" else (8.0 if horizon == "60m" else 12.0)
+                )
+                if phase0a1_active:
+                    magnitude = _clip(
+                        global_news_effective_score
+                        * (12.0 if strong_ladder else 8.0),
+                        -breaking_cap,
+                        breaking_cap,
+                    )
+                else:
+                    magnitude = _clip(high_xau * 8.0, -breaking_cap, breaking_cap)
+                catalyst_epoch = 0
+                for item in list(g_evidence.get("top_catalysts") or []):
+                    if not isinstance(item, dict):
+                        continue
+                    if str(item.get("event_status") or "") in ("DENIED", "CANCELLED"):
+                        continue
+                    if str(item.get("tape_status") or "") in (
+                        "TAPE_PRICED_IN_FLAT",
+                        "TAPE_REVERSED",
+                    ):
+                        continue
+                    if abs(_safe_float(item.get("effective_score"), 0.0)) <= 0.0:
+                        continue
+                    try:
+                        age_min = float(item.get("age_min"))
+                    except (TypeError, ValueError):
+                        continue
+                    if not math.isfinite(age_min) or age_min < 0.0:
+                        continue
+                    candidate = int(gsig.tick_epoch) - int(age_min * 60.0)
+                    if candidate > catalyst_epoch:
+                        catalyst_epoch = candidate
+                cloud_source_epoch = (
+                    int(csig.source_bar_epoch) if csig is not None else 0
+                )
+                fresh_breaking_since_cloud = bool(
+                    csig is None
+                    or cloud_source_epoch <= 0
+                    or (
+                        catalyst_epoch > 0
+                        and catalyst_epoch > cloud_source_epoch
+                    )
+                )
+                breaking_news_nudge_bps = round(
+                    magnitude
+                    if fresh_breaking_since_cloud
+                    else 0.25 * magnitude,
+                    3,
+                )
+                if csig is not None:
+                    total_cap = (
+                        12.0 if horizon == "30m" else (20.0 if horizon == "60m" else 28.0)
+                    )
+                    total_nudge = cloud_nudge_bps + breaking_news_nudge_bps
+                    if abs(total_nudge) > total_cap and abs(total_nudge) > 0.0:
+                        scale = total_cap / abs(total_nudge)
+                        cloud_nudge_bps = round(cloud_nudge_bps * scale, 3)
+                        breaking_news_nudge_bps = round(
+                            breaking_news_nudge_bps * scale, 3
+                        )
+                    if fresh_breaking_since_cloud:
+                        ext_bias = (
+                            global_news_effective_score
+                            if phase0a1_active
+                            else high_xau
+                        )
+                else:
+                    ext_bias = (
+                        global_news_effective_score
+                        if phase0a1_active
+                        else high_xau
+                    )
+            elif csig is None and high_cnt >= 1 and abs(high_xau) >= 0.25:
                 ext_bias = high_xau
-                cap = 4.0 if horizon == "30m" else 8.0
-                if abs(high_xau) >= 0.45:
-                    cloud_nudge_bps = round(_clip(high_xau * 8.0, -cap, cap), 3)
 
         news_align = "NONE"
         if abs(ext_bias) >= 0.15:
@@ -1808,7 +1902,7 @@ def run_structure_global_pod(
                 news_align = (
                     "ALIGNED" if (pure_ta_bps * ext_bias) > 0.0 else "CONFLICTED"
                 )
-            elif csig is not None:
+            elif csig is not None or gsig is not None:
                 news_align = "ALIGNED"
             if news_align == "ALIGNED":
                 conf = _clip(conf + 0.12, 0.0, 0.95)
@@ -1816,7 +1910,7 @@ def run_structure_global_pod(
                 conf = _clip(conf * 0.75, 0.10, 0.95)
                 sigma *= 1.25
 
-        final_bps = pure_ta_bps + cloud_nudge_bps
+        final_bps = pure_ta_bps + cloud_nudge_bps + breaking_news_nudge_bps
         status = classify_freshness_status(
             fresh,
             tick_epoch=tick,
@@ -1883,6 +1977,12 @@ def run_structure_global_pod(
                     "pure_ta_p90_bps": round(pure_ta_p90_bps, 3),
                     "pure_ta_direction": pure_ta_direction,
                     "cloud_nudge_bps": cloud_nudge_bps,
+                    "breaking_news_nudge_bps": breaking_news_nudge_bps,
+                    "fresh_breaking_since_cloud": bool(fresh_breaking_since_cloud),
+                    "global_news_effective_score": round(
+                        global_news_effective_score, 4
+                    ),
+                    "global_news_dominant_ladder": global_news_dominant_ladder,
                     "news_alignment": news_align,
                     "xau_cloud_bias": round(xau_cloud_bias, 3),
                 },
@@ -2370,6 +2470,9 @@ def run_xau_cloud_news_pod(
         "headline_fa": snap.get("headline_fa"),
         "reasoning_fa": snap.get("reasoning_fa"),
         "summary_fa": snap.get("headline_fa") or snap.get("reasoning_fa") or "",
+        # Second-Opinion Auditor verdict (never double-dampens `pred_bps`; the
+        # strategist already applied its own conflict dampening upstream).
+        "second_opinion": snap.get("second_opinion"),
     }
     latency = _elapsed_ms(started)
     signals = []

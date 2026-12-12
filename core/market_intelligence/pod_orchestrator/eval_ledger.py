@@ -2892,6 +2892,7 @@ def run_eval_ledger_cycle(
     model_bundle_versions: Mapping[str, Any] | None = None,
     tags: Mapping[str, Any] | None = None,
     event_cluster_key: str | None = None,
+    clocks: Mapping[str, CanonicalHorizonClock] | None = None,
     now_epoch: int | None = None,
 ) -> dict[str, Any]:
     """Record -> settle -> summarise one unified evaluation cycle.
@@ -2905,14 +2906,18 @@ def run_eval_ledger_cycle(
         if now_epoch is not None
         else (_snapshot_tick_epoch(layer1_snapshot) or time.time())
     )
-    clocks = resolve_canonical_clocks(
-        tick, ohlcv_db_path, event_cluster_key=event_cluster_key
+    resolved_clocks = (
+        dict(clocks)
+        if clocks
+        else resolve_canonical_clocks(
+            tick, ohlcv_db_path, event_cluster_key=event_cluster_key
+        )
     )
-    origin = _extract_origin(layer1_snapshot, clocks, ohlcv_db_path)
+    origin = _extract_origin(layer1_snapshot, resolved_clocks, ohlcv_db_path)
     branches = extract_baseline_branches_from_tick(
         layer1_snapshot,
         signals,
-        clocks=clocks,
+        clocks=resolved_clocks,
         ohlcv_db_path=ohlcv_db_path,
         p2_synthesis=p2_synthesis,
         extra_branches=extra_branches,
@@ -2923,7 +2928,7 @@ def run_eval_ledger_cycle(
     store.init_schema()
     recorded = store.record_tick_predictions(
         tick_epoch=tick,
-        clocks=clocks,
+        clocks=resolved_clocks,
         branches=branches,
         origin=origin,
         market_regime=market_regime,
@@ -2934,7 +2939,7 @@ def run_eval_ledger_cycle(
     last_cycle = {
         "status": "OK",
         "tick_epoch": tick,
-        "horizons": sorted(clocks),
+        "horizons": sorted(resolved_clocks),
         "recorded": int(recorded),
         "branches_total": len(branches),
         "branches_available": int(

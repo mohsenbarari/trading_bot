@@ -65,11 +65,16 @@ from core.market_intelligence.pod_orchestrator.central_p2_shadow import (  # noq
     build_p2_shadow_dashboard_summary,
     run_p2_shadow_cycle,
 )
+from core.market_intelligence.pod_orchestrator.desk_xau import (  # noqa: E402
+    DEFAULT_DESK_XAU_LATEST_JSON,
+    run_xau_desk_cycle,
+)
 from core.market_intelligence.pod_orchestrator.eval_ledger import (  # noqa: E402
     DEFAULT_V3_EVAL_LATEST_JSON,
     DEFAULT_V3_EVAL_LEDGER_DB,
     EvalLedgerStore,
     build_eval_ledger_summary,
+    resolve_canonical_clocks,
     run_eval_ledger_cycle,
 )
 from core.market_intelligence.pod_orchestrator.contracts import (  # noqa: E402
@@ -177,6 +182,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         default=False,
         help="skip the non-binding V3 unified parallel evaluation ledger",
+    )
+    parser.add_argument(
+        "--skip-desk-xau",
+        action="store_true",
+        default=False,
+        help="skip the Phase 1 XAU Global Desk (3 parallel XAU branches)",
     )
     parser.add_argument(
         "--skip-blind-challenger",
@@ -544,6 +555,55 @@ def _run_tick(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
         eval_tags["shield_by_horizon"] = cal_ctx["shield_by_horizon"]
     if cal_ctx:
         eval_tags["pre_event_shield"] = bool(cal_ctx.get("any_active_abstain"))
+
+    # ---- Phase 1: XAU Global Desk (3 parallel branches, non-binding) ------
+    # Resolve the shared canonical clock ONCE so the desk and eval ledger are
+    # guaranteed bit-for-bit identical (origin_bar_epoch, target_epoch, states).
+    shared_clocks: dict[str, Any] | None = None
+    if not bool(getattr(args, "skip_desk_xau", False)) or not bool(
+        getattr(args, "skip_eval_ledger", False)
+    ):
+        try:
+            shared_clocks = resolve_canonical_clocks(
+                tick,
+                args.ohlcv_db,
+                event_cluster_key=cal_ctx.get("active_event_cluster_key"),
+            )
+        except Exception:  # noqa: BLE001 - fail-open to per-component resolution
+            shared_clocks = None
+
+    desk_xau_status: dict[str, Any] = {"status": "SKIPPED", "non_binding": True}
+    desk_xau_error = ""
+    desk_xau_branches: list[Any] = []
+    if not bool(getattr(args, "skip_desk_xau", False)):
+        try:
+            desk_synthesis, desk_xau_branches = run_xau_desk_cycle(
+                bus_signals,
+                tick_epoch=tick,
+                clocks=shared_clocks,
+                ohlcv_db_path=args.ohlcv_db,
+                macro_calendar_db_path=output_dir
+                / DEFAULT_MACRO_CALENDAR_DB.name,
+                macro_calendar_latest_path=output_dir
+                / DEFAULT_MACRO_CALENDAR_LATEST_JSON.name,
+                latest_json_path=output_dir / DEFAULT_DESK_XAU_LATEST_JSON.name,
+            )
+            desk_xau_status = {
+                "status": "OK",
+                "tick_epoch": int(desk_synthesis.tick_epoch),
+                "horizons": sorted(desk_synthesis.horizons),
+                "fusion_modes": {
+                    str(horizon): str(verdict.fusion_mode)
+                    for horizon, verdict in desk_synthesis.horizons.items()
+                },
+                "branches": int(len(desk_xau_branches)),
+                "active_event_cluster_key": desk_synthesis.active_event_cluster_key,
+                "non_binding": True,
+            }
+        except Exception as exc:  # noqa: BLE001 - the desk never breaks a tick
+            desk_xau_error = f"{type(exc).__name__}: {exc}"
+            desk_xau_status = {"status": "ERROR", "non_binding": True}
+
     if not bool(getattr(args, "skip_eval_ledger", False)):
         try:
             eval_summary = run_eval_ledger_cycle(
@@ -553,12 +613,14 @@ def _run_tick(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
                 latest_json_path=output_dir / DEFAULT_V3_EVAL_LATEST_JSON.name,
                 ohlcv_db_path=args.ohlcv_db,
                 p2_synthesis=p2_synthesis,
+                extra_branches=desk_xau_branches,
                 model_bundle_versions={
                     "layer1": str(payload.get("meta_model_version") or ""),
                     "schema_version": str(payload.get("schema_version") or ""),
                 },
                 tags=eval_tags,
                 event_cluster_key=cal_ctx.get("active_event_cluster_key"),
+                clocks=shared_clocks,
                 now_epoch=tick,
             )
             last_cycle = dict(eval_summary.get("last_cycle") or {})
@@ -626,6 +688,10 @@ def _run_tick(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
             **eval_ledger_status,
             "error": eval_ledger_error,
         },
+        "desk_xau": {
+            **desk_xau_status,
+            "error": desk_xau_error,
+        },
         "macro_calendar": {
             "equity_regime_tag": cal_ctx.get("equity_regime_tag") or None,
             "shield_by_horizon": cal_ctx.get("shield_by_horizon") or {},
@@ -637,6 +703,7 @@ def _run_tick(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
             str(output_dir / "pod_bus_latest.json"),
             str(output_dir / "scenarios_latest.json"),
             str(output_dir / "scoreboard.json"),
+            str(output_dir / DEFAULT_DESK_XAU_LATEST_JSON.name),
             str(output_dir / DEFAULT_V3_EVAL_LATEST_JSON.name),
         ],
     }

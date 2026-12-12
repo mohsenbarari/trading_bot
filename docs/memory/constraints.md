@@ -21,3 +21,5 @@
 - Web offer-overtime preference belongs under Account/Settings; never render it in the Market feed.
 - Finland consolidation is topology-only: preserve Web/Bot policy, contract,
   state, timing and side effects. Fixes need separate approval; unknown parity blocks.
+- Desk fusion applies the venue market clock before any number, never zeroes
+  variance across a Sunday reopen, and applies the pre-event shield prior exactly once.
