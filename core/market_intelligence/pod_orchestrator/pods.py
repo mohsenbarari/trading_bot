@@ -476,7 +476,15 @@ def run_bubble_pod(
         bubble_delta_toman = parity * (
             math.expm1(final_bps / BPS) - math.expm1(start_bubble / BPS)
         )
-        abshodeh_price = parity * math.exp(final_bps / BPS)
+        # The *observed* closed-bar Abshodeh is today's origin for every horizon
+        # and must never move with the 60m forecast; the bubble model's predicted
+        # price is published separately as ``implied_abshodeh_toman``.
+        observed_abshodeh = _safe_float(reference.get("abshodeh_price_toman"))
+        if observed_abshodeh <= 0.0 and parity > 0.0:
+            observed_abshodeh = parity * math.exp(start_bubble / BPS)
+        implied_abshodeh = (
+            parity * math.exp(final_bps / BPS) if parity > 0.0 else 0.0
+        )
 
         direction = direction_from_bps(delta_bps)
         voting_arms = validated if validated else arm_preds
@@ -539,7 +547,9 @@ def run_bubble_pod(
                     "prob_more_negative": round(prob_negative, 6),
                     "prob_toward_parity": round(prob_parity, 6),
                     "crosses_overnight": bool(reference.get("crosses_overnight")),
-                    "abshodeh_price_toman": round(abshodeh_price, 2),
+                    "abshodeh_price_toman": round(observed_abshodeh, 2),
+                    "observed_abshodeh_toman": round(observed_abshodeh, 2),
+                    "implied_abshodeh_toman": round(implied_abshodeh, 2),
                     "parity_price_toman": round(parity, 2),
                     "bubble_delta_toman": round(bubble_delta_toman, 2),
                     "sigma_bps": round(sigma, 3),
@@ -1423,12 +1433,24 @@ def run_herat_pod(
                 pure_ta_bps, band, residual_convention=residual_convention
             )
             band_scale = 1.0
+            herat_status = classify_freshness_status(
+                freshness,
+                tick_epoch=tick,
+                market="HERAT",
+                stale_after_sec=STALE_AFTER_SECONDS,
+            )
+            news_suppressed_reason = ""
 
             ns = news_by_h.get(horizon)
             news_align = "NONE"
             high_fx_bias = 0.0
             news_nudge_bps = 0.0
-            if ns is not None:
+            if ns is not None and herat_status != "OK":
+                # News may never nudge or boost a stale/closed Herat snapshot:
+                # the market data itself is not tradable, so the pure-TA
+                # reference stays exactly as computed above.
+                news_suppressed_reason = f"market_{herat_status.lower()}"
+            elif ns is not None:
                 nev = ns.evidence or {}
                 high_fx_bias = _safe_float(nev.get("high_fx_bias"), 0.0)
                 high_cnt = int(nev.get("high_impact_count") or 0)
@@ -1462,12 +1484,7 @@ def run_herat_pod(
                     tick,
                     "herat_pod",
                     horizon,
-                    status=classify_freshness_status(
-                        freshness,
-                        tick_epoch=tick,
-                        market="HERAT",
-                        stale_after_sec=STALE_AFTER_SECONDS,
-                    ),
+                    status=herat_status,
                     pred_bps=pred_bps,
                     pred_toman=evidence["herat_price_toman"]
                     * math.expm1(pred_bps / BPS),
@@ -1494,6 +1511,7 @@ def run_herat_pod(
                         "pure_ta_direction": pure_ta_direction,
                         "news_nudge_bps": news_nudge_bps,
                         "news_alignment": news_align,
+                        "news_suppressed_reason": news_suppressed_reason,
                         "iran_high_fx_bias": round(high_fx_bias, 3),
                     },
                     strength=_clip(abs(pred_bps) / 30.0, 0.0, 1.0),
@@ -2015,6 +2033,17 @@ def run_price_anchor_pod(
         else:
             continue
         freshness = max(tick - origin_epoch, 0) if origin_epoch else 0
+        base_60_target = int(_safe_float(entries.get("60m", {}).get("target_epoch")))
+        derived_source_expired = bool(
+            derived and base_60_target > 0 and base_60_target <= tick
+        )
+        expired = bool(
+            (target_epoch > 0 and target_epoch <= tick) or derived_source_expired
+        )
+        if expired and status == "OK":
+            # A forecast whose target already passed is stale by definition: it
+            # must never outvote fresh specialists or drag the central anchor.
+            status = "STALE"
         if status == "OK" and freshness > STALE_AFTER_SECONDS:
             status = classify_freshness_status(
                 freshness,
@@ -2066,6 +2095,7 @@ def run_price_anchor_pod(
                         _safe_float(base_entry.get("ta_bar_close_epoch"))
                     ),
                     "target_epoch": target_epoch,
+                    "expired": expired,
                     "crosses_overnight": bool(base_entry.get("crosses_overnight")),
                 },
                 strength=_clip(abs(pred_bps) / 25.0, 0.0, 1.0),

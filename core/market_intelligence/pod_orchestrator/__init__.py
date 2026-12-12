@@ -42,6 +42,7 @@ _LAZY_MODULES: dict[str, tuple[str, ...]] = {
         "build_cpu_narrative_fields",
         "build_disabled_layer2_result",
         "extract_allowed_reference_numbers",
+        "extract_horizon_reference_numbers",
         "normalize_digits",
         "request_gpu_ai_analysis",
         "run_central_layer2",
@@ -138,6 +139,7 @@ from core.market_intelligence.pod_orchestrator.contracts import (  # noqa: E402
     PodSignal,
     ScenarioItem,
     direction_from_bps,
+    is_signal_expired,
     normalize_probabilities,
 )
 
@@ -216,8 +218,10 @@ __all__ = [
     "detect_conflict",
     "direction_from_bps",
     "extract_allowed_reference_numbers",
+    "extract_horizon_reference_numbers",
     "extract_offer_relational_features_from_tensor",
     "fit_regime_thresholds",
+    "is_signal_expired",
     "load_central_meta_bundle",
     "normalize_digits",
     "normalize_probabilities",

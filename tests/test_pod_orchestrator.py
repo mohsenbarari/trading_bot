@@ -350,6 +350,123 @@ def _write_ohlcv_db(path: Path, series_closes: dict[str, list[tuple[int, float]]
     connection.close()
 
 
+def _write_bubble_origin_ledger(
+    path: Path,
+    tick_epoch: int,
+    *,
+    pred_change_bps_60m: float,
+    abshodeh_price: float,
+    parity_price: float,
+) -> None:
+    """Shadow ledger whose only varying input is the 60m bubble forecast."""
+
+    _write_shadow_ledger(path, tick_epoch)
+    connection = sqlite3.connect(str(path))
+    try:
+        connection.execute(
+            "UPDATE shadow_predictions SET abshodeh_price_toman = ?, "
+            "parity_price_toman = ?",
+            (float(abshodeh_price), float(parity_price)),
+        )
+        connection.execute(
+            "UPDATE shadow_predictions SET pred_change_bps = ?, pred_final_bps = ? "
+            "WHERE horizon = '60m' AND model IN (?, ?, ?)",
+            (
+                float(pred_change_bps_60m),
+                float(pred_change_bps_60m),
+                "regime_ensemble_v2",
+                "lgbm_spreads_plus_patterns",
+                "lgbm_quote_spreads",
+            ),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+class _FixedBpsModel:
+    """Picklable stand-in for a trained Herat booster."""
+
+    def __init__(self, pred_bps: float) -> None:
+        self.pred_bps = float(pred_bps)
+
+    def predict(self, X) -> np.ndarray:
+        matrix = np.asarray(X)
+        rows = int(matrix.shape[0]) if matrix.ndim else 1
+        return np.full(rows, self.pred_bps, dtype=np.float64)
+
+
+def _herat_bundle(pred_bps: float, band: dict[str, float]) -> dict:
+    return {
+        "schema_version": "herat_v2_live_bundle_v1",
+        "horizons": list(pc.POD_HORIZONS),
+        "feature_names": [],
+        "models": {horizon: _FixedBpsModel(pred_bps) for horizon in pc.POD_HORIZONS},
+        "shrinkage": {
+            horizon: {"intraday": 1.0, "overnight": 1.0}
+            for horizon in pc.POD_HORIZONS
+        },
+        "residuals": {
+            horizon: dict(band) for horizon in pc.POD_HORIZONS
+        },
+        "pattern_scales": {},
+        "fit_flag_rows": np.arange(0, 40, dtype=np.int64),
+        "residual_convention": "actual_minus_pred",
+    }
+
+
+def _write_herat_mtf_db(
+    path: Path, tick_epoch: int, *, stale_seconds: int = 7_200
+) -> None:
+    """Herat 5m + MTF bars whose last close is ``stale_seconds`` before the tick."""
+
+    connection = sqlite3.connect(str(path))
+    connection.executescript(
+        """
+        CREATE TABLE rollup_bars (
+            timeframe TEXT NOT NULL,
+            series_code TEXT NOT NULL,
+            bar_epoch INTEGER NOT NULL,
+            open REAL NOT NULL,
+            high REAL NOT NULL,
+            low REAL NOT NULL,
+            close REAL NOT NULL,
+            tick_count INTEGER NOT NULL,
+            trade_count INTEGER NOT NULL DEFAULT 0,
+            buy_count INTEGER NOT NULL DEFAULT 0,
+            sell_count INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (timeframe, series_code, bar_epoch)
+        );
+        """
+    )
+    last_close = int(tick_epoch) - int(stale_seconds)
+    bases = {
+        "HERAT_PAPER_TOMORROW": 300_000.0,
+        "HERAT_CASH": 299_000.0,
+        "HERAT_PAPER_TODAY": 299_500.0,
+        "USDT_IRT": 60_000.0,
+        "XAUUSD": 3_700.0,
+        "ABSHODEH_PAPER_TOMORROW": ORIGIN_TOMAN,
+    }
+    for series, base in bases.items():
+        for index in range(200):
+            close_epoch = last_close - 300 * (199 - index)
+            connection.execute(
+                "INSERT INTO rollup_bars VALUES ('5m', ?, ?, ?, ?, ?, ?, 10, 5, 3, 2)",
+                (series, close_epoch - 300, base, base, base, base),
+            )
+    for timeframe, step in (("15m", 900), ("1h", 3_600), ("4h", 14_400)):
+        for index in range(120):
+            close_epoch = last_close - step * (119 - index)
+            connection.execute(
+                "INSERT INTO rollup_bars VALUES (?, 'HERAT_PAPER_TOMORROW', ?, "
+                "300000, 300000, 300000, 300000, 10, 5, 3, 2)",
+                (timeframe, close_epoch - step),
+            )
+    connection.commit()
+    connection.close()
+
+
 class PodFileHygieneTests(unittest.TestCase):
     def test_no_forbidden_lifetime_token(self) -> None:
         targets = sorted(ORCH_DIR.glob("*.py")) + [SCRIPT_PATH]
@@ -1201,6 +1318,238 @@ class LayerOneParityTests(unittest.TestCase):
         self.assertAlmostEqual(value, 30.0, places=9)
 
 
+
+
+class BubbleOriginIntegrityTests(unittest.TestCase):
+    """P0-1: the observed Abshodeh origin never moves with a 60m forecast."""
+
+    OBSERVED_ABSHODEH = 111_070_000.0
+    OBSERVED_PARITY = 111_316_264.48
+
+    def _synthesize(self, tmp_path: Path, sixty_min_delta: float) -> dict:
+        ledger = tmp_path / f"shadow_{sixty_min_delta:+.0f}.sqlite3"
+        _write_bubble_origin_ledger(
+            ledger,
+            TICK,
+            pred_change_bps_60m=sixty_min_delta,
+            abshodeh_price=self.OBSERVED_ABSHODEH,
+            parity_price=self.OBSERVED_PARITY,
+        )
+        signals, health = podmod.run_bubble_pod(TICK, shadow_ledger_path=ledger)
+        self.assertEqual(health.status, "OK")
+        sixty = next(item for item in signals if item.horizon == "60m")
+        self.assertAlmostEqual(
+            sixty.evidence["observed_abshodeh_toman"], self.OBSERVED_ABSHODEH, places=2
+        )
+        self.assertAlmostEqual(
+            sixty.evidence["implied_abshodeh_toman"],
+            self.OBSERVED_PARITY
+            * math.exp(
+                (sixty.evidence["start_bubble_bps"] + sixty_min_delta) / 10_000.0
+            ),
+            delta=1.0,
+        )
+        result = synthesize_central_layer1(TICK, signals, [health])
+        result["_implied_abshodeh"] = sixty.evidence["implied_abshodeh_toman"]
+        return result
+
+    def test_observed_origin_is_identical_across_forecast_variants(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bullish = self._synthesize(tmp_path, 15.0)
+            bearish = self._synthesize(tmp_path, -25.0)
+
+        origins = set()
+        parities = set()
+        bubbles = set()
+        for result in (bullish, bearish):
+            for horizon in pc.POD_HORIZONS:
+                pack = result["horizons"][horizon]
+                origins.add(pack["origin_abshodeh_toman"])
+                parities.add(pack["origin_parity_toman"])
+                bubbles.add(pack["start_bubble_bps"])
+
+        self.assertEqual(origins, {round(self.OBSERVED_ABSHODEH, 2)})
+        self.assertEqual(parities, {round(self.OBSERVED_PARITY, 2)})
+        self.assertEqual(len(bubbles), 1)
+        expected_bubble = round(
+            10_000.0 * math.log(self.OBSERVED_ABSHODEH / self.OBSERVED_PARITY), 3
+        )
+        self.assertAlmostEqual(next(iter(bubbles)), expected_bubble, places=3)
+        # The implied (forecast) price still moves with the 60m delta.
+        self.assertNotEqual(
+            bullish["_implied_abshodeh"], bearish["_implied_abshodeh"]
+        )
+
+
+class MissingParityIntegrityTests(unittest.TestCase):
+    """P0-1: a missing parity is reported, never faked as zero bubble."""
+
+    def test_missing_parity_does_not_fabricate_zero_bubble(self) -> None:
+        from core.market_intelligence.pod_orchestrator import central_layer1 as cl
+
+        index = cl._signal_index([], tick_epoch=TICK)
+        ctx = cl._market_context(index, {"origin_abshodeh_toman": ORIGIN_TOMAN})
+        self.assertEqual(ctx["origin_parity_toman"], 0.0)
+        self.assertIs(ctx["parity_valid"], False)
+        self.assertNotEqual(ctx["origin_parity_toman"], ctx["origin_abshodeh_toman"])
+        self.assertEqual(ctx["start_bubble_bps"], 0.0)
+
+        result = synthesize_central_layer1(
+            TICK, [], [], market_ctx={"origin_abshodeh_toman": ORIGIN_TOMAN}
+        )
+        self.assertIs(result["market_snapshot"]["parity_valid"], False)
+        self.assertEqual(result["market_snapshot"]["origin_parity_toman"], 0.0)
+        for horizon in pc.POD_HORIZONS:
+            self.assertEqual(result["horizons"][horizon]["origin_parity_toman"], 0.0)
+
+
+class PostTargetSettlementTests(unittest.TestCase):
+    """P0-3: only a close at/after the target may settle a forecast."""
+
+    def test_match_close_index_never_returns_a_pre_target_bar(self) -> None:
+        from core.market_intelligence.pod_orchestrator.bus import _match_close_index
+
+        target = TICK + 3_600
+        epochs = np.asarray([target - 120, target + 180], dtype=np.int64)
+        index = _match_close_index(epochs, target, target + 180)
+        self.assertIsNotNone(index)
+        self.assertEqual(int(epochs[index]), target + 180)
+
+        only_pre = np.asarray([target - 120], dtype=np.int64)
+        self.assertIsNone(_match_close_index(only_pre, target, target + 900))
+
+    def test_settlement_uses_earliest_post_target_bar(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tick = int(time.time()) - 7_200
+            tick -= tick % 300
+            target = tick + 3_600
+            ledger = ScenarioLedgerStore(tmp_path / "scenario_ledger.sqlite3")
+            try:
+                self.assertEqual(ledger.record_tick(tick, [self._pack(tick, target)]), 1)
+                db = tmp_path / "ohlcv.sqlite3"
+                _write_ohlcv_db(
+                    db,
+                    {
+                        "ABSHODEH_PAPER_TOMORROW": [
+                            (target - 420, 99.0),
+                            (target - 120, 111.0),
+                        ],
+                        "HERAT_PAPER_TOMORROW": [
+                            (target - 420, 300_000.0),
+                            (target - 120, 300_000.0),
+                        ],
+                        "XAUUSD": [
+                            (target - 420, 3_700.0),
+                            (target - 120, 3_700.0),
+                        ],
+                    },
+                )
+                self.assertEqual(
+                    ledger.settle_matured_scenarios(db, now_epoch=target + 600), 1
+                )
+                row = ledger.read_forecast(tick, "60m")
+                self.assertIsNotNone(row)
+                self.assertEqual(row["matched_bar_epoch"], target + 180)
+                self.assertAlmostEqual(row["actual_abshodeh_toman"], 111.0)
+            finally:
+                ledger.close()
+
+    def test_pre_target_only_never_settles_even_after_clock_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tick = int(time.time()) - 7_200
+            tick -= tick % 300
+            target = tick + 3_600
+            ledger = ScenarioLedgerStore(tmp_path / "scenario_ledger.sqlite3")
+            try:
+                self.assertEqual(ledger.record_tick(tick, [self._pack(tick, target)]), 1)
+                db = tmp_path / "ohlcv.sqlite3"
+                _write_ohlcv_db(
+                    db,
+                    {
+                        "ABSHODEH_PAPER_TOMORROW": [(target - 420, 99.0)],
+                        "HERAT_PAPER_TOMORROW": [(target - 420, 300_000.0)],
+                        "XAUUSD": [(target - 420, 3_700.0)],
+                    },
+                )
+                self.assertEqual(
+                    ledger.settle_matured_scenarios(db, now_epoch=target + 900), 0
+                )
+                row = ledger.read_forecast(tick, "60m")
+                self.assertIsNotNone(row)
+                self.assertIsNone(row["matured_at_utc"])
+                self.assertIsNone(row["actual_abshodeh_toman"])
+            finally:
+                ledger.close()
+
+    def _pack(self, tick_epoch: int, target_epoch: int) -> pc.HorizonScenarioPack:
+        return SettlementTests._pack(self, tick_epoch, target_epoch)
+
+
+class HeratNewsSuppressionTests(unittest.TestCase):
+    """P0-6: stale/closed Herat market data ignores iran_news_pod nudges."""
+
+    def _frame(self):
+        import pickle
+        from datetime import datetime, timezone
+
+        # Monday 08:30 UTC == Monday 12:00 Tehran; Herat is open but the bar is old.
+        tick = int(datetime(2026, 12, 7, 8, 30, tzinfo=timezone.utc).timestamp())
+        self.assertEqual(datetime.fromtimestamp(tick, tz=timezone.utc).weekday(), 0)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        tmp_path = Path(tmp.name)
+        db = tmp_path / "ohlcv.sqlite3"
+        _write_herat_mtf_db(db, tick)
+        snapshot = tmp_path / "ta_shadow_latest_snapshot.json"
+        _write_ta_snapshot(snapshot, tick)
+        bundle_path = tmp_path / "herat.pkl"
+        with open(bundle_path, "wb") as handle:
+            pickle.dump(
+                _herat_bundle(6.0, {"p10_bps": -12.0, "p90_bps": 12.0}),
+                handle,
+                protocol=5,
+            )
+        news = [
+            _signal(
+                "iran_news_pod",
+                horizon,
+                0.0,
+                evidence={"high_fx_bias": 0.9, "high_impact_count": 3},
+            )
+            for horizon in pc.POD_HORIZONS
+        ]
+        return tick, db, snapshot, bundle_path, news
+
+    def test_stale_herat_never_receives_news_nudge_or_confidence_boost(self) -> None:
+        tick, db, snapshot, bundle_path, news = self._frame()
+        signals, _health = podmod.run_herat_pod(
+            tick,
+            ohlcv_db_path=db,
+            bundle_path=bundle_path,
+            ta_snapshot_path=snapshot,
+            iran_news_signals=news,
+        )
+        self.assertEqual(len(signals), 3)
+        sixty = next(item for item in signals if item.horizon == "60m")
+        self.assertEqual(sixty.status, "STALE")
+        self.assertEqual(sixty.evidence["news_suppressed_reason"], "market_stale")
+        self.assertEqual(sixty.evidence["news_nudge_bps"], 0.0)
+        self.assertEqual(sixty.evidence["news_alignment"], "NONE")
+        self.assertAlmostEqual(
+            sixty.pred_bps, sixty.evidence["pure_ta_pred_bps"], places=3
+        )
+        self.assertAlmostEqual(
+            sixty.confidence, sixty.evidence["pure_ta_confidence"], places=4
+        )
+        self.assertAlmostEqual(
+            sixty.p10_bps, sixty.evidence["pure_ta_p10_bps"], places=3
+        )
+        self.assertAlmostEqual(
+            sixty.p90_bps, sixty.evidence["pure_ta_p90_bps"], places=3
+        )
 
 
 if __name__ == "__main__":

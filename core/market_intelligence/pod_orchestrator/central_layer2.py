@@ -49,7 +49,6 @@ from core.market_intelligence.llm_router import (
     call_openrouter_json,
     get_gemini_daily_spend_usd,
 )
-from core.market_intelligence.pod_orchestrator.bus import write_json_atomic
 from core.market_intelligence.pod_orchestrator.contracts import (
     POD_HORIZONS,
     SCENARIO_IDS,
@@ -96,6 +95,9 @@ PRICE_TOLERANCE = 0.018
 HERAT_TOLERANCE = 0.020
 XAU_TOLERANCE = 0.018
 MAX_TOMAN_DELTA = 2_500_000.0
+#: Percentage points: ``55.39%`` matches ``55%`` but a hallucinated ``99%`` is
+#: rejected when the Layer-1 scenarios are ``55%/28%/17%``.
+PCT_TOLERANCE = 1.5
 
 MIN_FIELD_CHARS = 6
 MAX_FIELD_CHARS = 900
@@ -212,6 +214,7 @@ def extract_allowed_reference_numbers(
     herat: list[float] = []
     xau: list[float] = []
     deltas: list[float] = []
+    percentages: list[float] = []
 
     def _add(bucket: list[float], value: Any, low: float, high: float) -> None:
         price = _safe_float(value)
@@ -255,12 +258,21 @@ def extract_allowed_reference_numbers(
         _add(herat, pack.get("origin_herat_toman"), *HERAT_RANGE)
         _add(xau, pack.get("origin_xauusd"), *XAU_RANGE)
         _add_delta(pack.get("divergence_gap_toman"))
+        scenario_probs: list[float] = []
         for scenario in pack.get("scenarios") or []:
             if not isinstance(scenario, Mapping):
                 continue
             for key in ("target_price_toman", "p10_price_toman", "p90_price_toman"):
                 _add(abshodeh, scenario.get(key), *ABSHODEH_RANGE)
             _add_delta(scenario.get("expected_move_toman"))
+            probability = _safe_float(scenario.get("probability"), float("nan"))
+            if math.isfinite(probability) and 0.0 <= probability <= 1.0:
+                scenario_probs.append(probability)
+        percentages.extend(round(prob * 100.0, 2) for prob in scenario_probs)
+        if len(scenario_probs) >= 2:
+            percentages.append(
+                round((scenario_probs[0] + scenario_probs[1]) * 100.0, 2)
+            )
 
     million = [value / 1_000_000.0 for value in abshodeh]
     return {
@@ -269,6 +281,114 @@ def extract_allowed_reference_numbers(
         "herat_prices": _dedupe(herat),
         "xau_prices": _dedupe(xau),
         "deltas": _dedupe(deltas),
+        "percentages": _dedupe(percentages),
+    }
+
+
+def extract_horizon_reference_numbers(
+    layer1_snapshot: Mapping[str, Any],
+    horizon: str,
+) -> dict[str, list[float]]:
+    """Ground-truth numbers a *single* horizon narrative may quote.
+
+    Shared observed market numbers are valid for every horizon, but each
+    horizon's own pack (anchor, m/a/r targets, conformal bands, probabilities) is
+    kept strictly separate so a 240m narrative can never borrow the 60m anchor.
+    """
+
+    market = dict(layer1_snapshot.get("market_snapshot") or {})
+    target_horizon = str(horizon)
+
+    abshodeh: list[float] = []
+    herat: list[float] = []
+    xau: list[float] = []
+    deltas: list[float] = []
+    percentages: list[float] = []
+
+    def _add(bucket: list[float], value: Any, low: float, high: float) -> None:
+        price = _safe_float(value)
+        if low <= price <= high:
+            bucket.append(price)
+
+    def _add_delta(value: Any, cap: float = MAX_TOMAN_DELTA) -> None:
+        delta = abs(_safe_float(value))
+        if 0.0 < delta <= cap:
+            deltas.append(delta)
+
+    # Shared observed market state only (never the market-level anchor, which is
+    # just the 60m anchor and must not leak into other horizons).
+    for key in (
+        "origin_abshodeh_toman",
+        "origin_parity_toman",
+        "support_price_toman",
+        "resistance_price_toman",
+    ):
+        _add(abshodeh, market.get(key), *ABSHODEH_RANGE)
+    m_abs = _safe_float(market.get("origin_abshodeh_toman"))
+    m_par = _safe_float(market.get("origin_parity_toman"))
+    if m_abs > 0.0 and m_par > 0.0:
+        _add_delta(abs(m_abs - m_par), cap=5_000_000.0)
+    _add(herat, market.get("origin_herat_toman"), *HERAT_RANGE)
+    for key in ("origin_xauusd", "xauusd_support", "xauusd_resistance"):
+        _add(xau, market.get(key), *XAU_RANGE)
+
+    foreign_prices: list[float] = []
+    for pack in _pack_items(layer1_snapshot):
+        pack_horizon = str(pack.get("horizon"))
+        if pack_horizon != target_horizon:
+            # Another horizon's own anchor/targets are never quotable here.
+            if pack_horizon in POD_HORIZONS:
+                _add(foreign_prices, pack.get("anchor_price_toman"), *ABSHODEH_RANGE)
+                for scenario in pack.get("scenarios") or []:
+                    if not isinstance(scenario, Mapping):
+                        continue
+                    for key in (
+                        "target_price_toman",
+                        "p10_price_toman",
+                        "p90_price_toman",
+                    ):
+                        _add(foreign_prices, scenario.get(key), *ABSHODEH_RANGE)
+            continue
+        for key in (
+            "origin_abshodeh_toman",
+            "origin_parity_toman",
+            "anchor_price_toman",
+            "bubble_only_price_toman",
+            "dollar_implied_price_toman",
+        ):
+            _add(abshodeh, pack.get(key), *ABSHODEH_RANGE)
+        p_abs = _safe_float(pack.get("origin_abshodeh_toman"))
+        p_par = _safe_float(pack.get("origin_parity_toman"))
+        if p_abs > 0.0 and p_par > 0.0:
+            _add_delta(abs(p_abs - p_par), cap=5_000_000.0)
+        _add(herat, pack.get("origin_herat_toman"), *HERAT_RANGE)
+        _add(xau, pack.get("origin_xauusd"), *XAU_RANGE)
+        _add_delta(pack.get("divergence_gap_toman"))
+        scenario_probs: list[float] = []
+        for scenario in pack.get("scenarios") or []:
+            if not isinstance(scenario, Mapping):
+                continue
+            for key in ("target_price_toman", "p10_price_toman", "p90_price_toman"):
+                _add(abshodeh, scenario.get(key), *ABSHODEH_RANGE)
+            _add_delta(scenario.get("expected_move_toman"))
+            probability = _safe_float(scenario.get("probability"), float("nan"))
+            if math.isfinite(probability) and 0.0 <= probability <= 1.0:
+                scenario_probs.append(probability)
+        percentages.extend(round(prob * 100.0, 2) for prob in scenario_probs)
+        if len(scenario_probs) >= 2:
+            percentages.append(
+                round((scenario_probs[0] + scenario_probs[1]) * 100.0, 2)
+            )
+
+    million = [value / 1_000_000.0 for value in abshodeh]
+    return {
+        "abshodeh_prices": _dedupe(abshodeh),
+        "million_prices": _dedupe(million),
+        "herat_prices": _dedupe(herat),
+        "xau_prices": _dedupe(xau),
+        "deltas": _dedupe(deltas),
+        "percentages": _dedupe(percentages),
+        "foreign_prices": _dedupe(foreign_prices),
     }
 
 
@@ -334,13 +454,20 @@ def _has_million_context(after: str) -> bool:
     return bool(_MILLION_PREFIX_RE.match(stripped))
 
 
+def _is_percentage_context(before: str, after: str) -> bool:
+    stripped_after = after.lstrip()
+    if stripped_after.startswith(("%", "٪", "درصد")):
+        return True
+    return before.rstrip().endswith(("%", "٪"))
+
+
 def _check_numbers(
     path: str,
     raw_text: str,
     references: Mapping[str, Sequence[float]],
     errors: list[str],
 ) -> None:
-    """Every quoted price must be grounded in the Layer-1 snapshot."""
+    """Every quoted price and probability must be grounded in the snapshot."""
 
     text = normalize_digits(raw_text)
     for match in NUMBER_RE.finditer(text):
@@ -352,6 +479,25 @@ def _check_numbers(
         after = text[end : end + 24]
         delta_context = _is_delta_context(before, after)
 
+        if (
+            0.0 < value <= 100.0
+            and _is_percentage_context(before, after)
+            and (value > 5.0 or "احتمال" in before[-20:])
+        ):
+            # Probabilities are horizon-specific: a ``99%`` claim is rejected
+            # when the issued scenarios are only ``55%/28%/17%``.  Tiny move
+            # percentages (``0.5%``) stay allowed unless explicitly labelled as
+            # a probability after ``احتمال``.
+            percentage_refs = references.get("percentages") or []
+            if percentage_refs and not any(
+                abs(value - float(ref)) <= PCT_TOLERANCE
+                for ref in percentage_refs
+            ):
+                errors.append(
+                    f"{path}: probability {value:.1f}% not grounded in Layer 1"
+                )
+            continue
+
         if ABSHODEH_RANGE[0] <= value <= ABSHODEH_RANGE[1]:
             # Only a plausible move (<= 2.5M Toman) may borrow delta phrasing;
             # a full-size Abshodeh figure must still match a real price.
@@ -361,6 +507,23 @@ def _check_numbers(
                 grounded = _matches(
                     value, references["abshodeh_prices"], PRICE_TOLERANCE
                 )
+            # A price that was copied verbatim from another horizon's pack
+            # (anchor/target/band) is rejected unless this horizon also owns it.
+            foreign_prices = references.get("foreign_prices") or []
+            if grounded and foreign_prices:
+                exact_foreign = any(
+                    abs(value - float(ref)) <= 0.5 for ref in foreign_prices
+                )
+                exact_own = any(
+                    abs(value - float(ref)) <= 0.5
+                    for ref in references["abshodeh_prices"]
+                )
+                if exact_foreign and not exact_own:
+                    grounded = False
+                    errors.append(
+                        f"{path}: Abshodeh price {value:,.0f} belongs to another horizon"
+                    )
+                    continue
             if not grounded:
                 errors.append(
                     f"{path}: Abshodeh price {value:,.0f} not grounded in Layer 1"
@@ -430,13 +593,16 @@ def verify_ai_scenario_narrative(
         if not isinstance(block, Mapping):
             errors.append(f"horizons.{horizon}: missing")
             continue
+        # Each horizon narrative is grounded only in its own pack (plus shared
+        # observed market state); a 240m text may never quote the 60m anchor.
+        h_refs = extract_horizon_reference_numbers(layer1_snapshot, horizon)
         out_block: dict[str, Any] = {}
         for field in HORIZON_TEXT_FIELDS:
             path = f"horizons.{horizon}.{field}"
             text = _check_field(path, block.get(field), errors)
             if text:
                 out_block[field] = text
-                _check_numbers(path, text, references, errors)
+                _check_numbers(path, text, h_refs, errors)
 
         scenarios_in = block.get("scenarios")
         scenarios_out: dict[str, Any] = {}
@@ -457,7 +623,7 @@ def verify_ai_scenario_narrative(
                     text = _check_field(path, item.get(field), errors)
                     if text:
                         out_item[field] = text
-                        _check_numbers(path, text, references, errors)
+                        _check_numbers(path, text, h_refs, errors)
                 scenarios_out[scenario_id] = out_item
         out_block["scenarios"] = scenarios_out
         horizons_out[horizon] = out_block
@@ -818,7 +984,8 @@ LAYER2_SYSTEM_PROMPT = """تو «تحلیل‌گر ارشد بازار طلای 
 2) هیچ فیلدی را خالی نگذار و هیچ جمله‌ای را بین افق‌های ۳۰ دقیقه، ۱ ساعت و ۴ ساعت کپی نکن.
 3) فارسی طبیعی، ساده و حرفه‌ای بنویس (هر فیلد حداقل ۶ کاراکتر و حدود ۸ تا ۱۴ کلمه).
 4) تحلیل هر افق باید دقیقاً متناسب با وضعیت تعارض، سناریوها و رأی پادهای همان افق باشد.
-5) خروجی فقط یک آبجکت JSON معتبر است که با {"headline_fa": شروع می‌شود؛ بدون متن اضافی و بدون بلوک کد.
+5) هر قیمت، لنگر، هدف یا درصد را فقط از دادهٔ همان افق نقل کن؛ عدد یا لنگر افق دیگر (مثلاً لنگر ۶۰ دقیقه در متن ۴ ساعت) ممنوع است و هر درصد احتمال باید عیناً همان احتمال سناریوهای همان افق باشد.
+6) خروجی فقط یک آبجکت JSON معتبر است که با {"headline_fa": شروع می‌شود؛ بدون متن اضافی و بدون بلوک کد.
 
 ساختار دقیق خروجی (فقط همین ۱۱ فیلد متنی):
 {
@@ -1002,7 +1169,8 @@ def build_layer2_prompts(
                 str(block.get("c", "")), str(block.get("c", ""))
             )
             lines.append(
-                f"  * افق {horizon}: وضعیت={conflict} | "
+                f"  * افق {horizon}: لنگر={_layer2_num(block.get('anchor'))} | "
+                f"وضعیت={conflict} | "
                 f"فاصله دو مسیر={_layer2_num(block.get('g'))} تومان | "
                 f"اصلی={_layer2_scenario_item(block.get('m'))} | "
                 f"جایگزین={_layer2_scenario_item(block.get('a'))} | "
@@ -1634,6 +1802,10 @@ def run_central_layer2(
     record: dict[str, Any] = dict(result)
     record["scenarios"] = enriched
     if output_dir:
+        # Lazy import keeps ``central_layer2`` pure-stdlib importable (``bus``
+        # pulls in numpy for the SQLite/ledger helpers).
+        from core.market_intelligence.pod_orchestrator.bus import write_json_atomic
+
         try:
             write_json_atomic(
                 Path(output_dir) / LAYER2_OUTPUT_NAME,

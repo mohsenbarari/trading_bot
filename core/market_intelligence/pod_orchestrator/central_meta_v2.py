@@ -36,6 +36,7 @@ from core.market_intelligence.pod_orchestrator.contracts import (
     PodSignal,
     ScenarioItem,
     direction_from_bps,
+    is_signal_expired,
     normalize_probabilities,
 )
 
@@ -798,7 +799,11 @@ def _regime_for_pack(
     return code, MARKET_REGIME_LABELS_FA.get(code, code)
 
 
-def _pod_bps_index(signals: Sequence[PodSignal], horizon: str) -> dict[str, float]:
+def _pod_bps_index(
+    signals: Sequence[PodSignal],
+    horizon: str,
+    tick_epoch: int | None = None,
+) -> dict[str, float]:
     """Collect finite, active ``pred_bps`` values per pod for one horizon."""
 
     out: dict[str, float] = {}
@@ -807,6 +812,8 @@ def _pod_bps_index(signals: Sequence[PodSignal], horizon: str) -> dict[str, floa
             continue
         status = str(signal.status or "OK").upper()
         if status in ("OFFLINE", "RESERVED"):
+            continue
+        if is_signal_expired(signal, tick_epoch):
             continue
         value = _safe_float(signal.pred_bps, float("nan"))
         if math.isfinite(value):
@@ -1032,7 +1039,7 @@ def apply_central_meta_v2(
             or global_betas_table.get(horizon)
             or {}
         )
-        pod_bps = _pod_bps_index(signals, horizon)
+        pod_bps = _pod_bps_index(signals, horizon, tick_epoch=tick_epoch)
         origin = _safe_float(pack.origin_abshodeh_toman)
         anchor_price = _safe_float(pack.anchor_price_toman)
         base = origin if origin > 0.0 else max(anchor_price, 1.0)
@@ -1062,10 +1069,11 @@ def apply_central_meta_v2(
             }
             total_weight = float(sum(float(weights[name]) for name in available))
             if total_weight <= 0.0:
-                meta_bps = _safe_float(pod_bps.get("price_anchor_pod"))
-                learned = {
-                    name: round(float(value), 6) for name, value in weights.items()
-                }
+                # Every weighted pod (e.g. an expired anchor) was excluded: emit
+                # a neutral zero tilt and never report fake weights for pods that
+                # did not actually contribute.
+                meta_bps = 0.0
+                learned = {}
             else:
                 meta_bps = (
                     float(
@@ -1159,6 +1167,12 @@ def apply_central_meta_v2(
         width_scales = (1.0, 1.15, 1.30)
         for position, item in enumerate(pack.scenarios):
             target = targets[position % 3]
+            # Each scenario keeps its own Layer-1 bubble *delta*; mixing the
+            # bubble *level* (``start_bubble_bps + 0.5 * meta_bps``) into all
+            # three slots erased the per-scenario differentiation.
+            item_bubble_delta = _safe_float(
+                getattr(item, "expected_bubble_delta_bps", 0.0), 0.0
+            )
             scenarios.append(
                 _rescore_scenario(
                     item,
@@ -1166,8 +1180,7 @@ def apply_central_meta_v2(
                     probability=probability_values[position % 3],
                     width_bps=width * width_scales[position % 3],
                     origin=origin if origin > 0.0 else base,
-                    bubble_delta_bps=_safe_float(pack.start_bubble_bps)
-                    + 0.5 * meta_bps,
+                    bubble_delta_bps=item_bubble_delta,
                 )
             )
         pack.scenarios = scenarios

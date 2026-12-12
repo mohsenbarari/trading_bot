@@ -2824,5 +2824,94 @@ class AuditStep2DataHygieneTests(unittest.TestCase):
         self.assertEqual(int(scored["skipped_unmatured_rows"]), 1)
 
 
+class ExpiredPodSignalTests(unittest.TestCase):
+    """P0-2: an expired forecast is dropped before it can steer the centre."""
+
+    def test_expired_price_anchor_is_rejected_everywhere(self) -> None:
+        bundle = meta.train_central_meta_v2_bundle(
+            **_meta_training_inputs(), horizons=("60m",)
+        )
+        expired = _signal(
+            "price_anchor_pod",
+            "60m",
+            60.0,
+            evidence={"target_epoch": TICK - 480},
+        )
+        self.assertTrue(pc.is_signal_expired(expired, TICK))
+        self.assertFalse(pc.is_signal_expired(expired, TICK - 960))
+
+        age_index = _signal_index_with_expired(expired)
+        self.assertNotIn(("price_anchor_pod", "60m"), age_index)
+        self.assertNotIn("price_anchor_pod", meta._pod_bps_index([expired], "60m", TICK))
+
+        fresh = [s for s in _meta_signals(("60m",)) if s.pod_name != "price_anchor_pod"]
+        health = [_healthy(name) for name in pc.CORE_POD_NAMES]
+        baseline = synthesize_central_layer1(
+            TICK, fresh, health, market_ctx=_market_ctx(), meta_bundle=bundle
+        )
+        poisoned = synthesize_central_layer1(
+            TICK, fresh + [expired], health, market_ctx=_market_ctx(), meta_bundle=bundle
+        )
+        base_pack = next(p for p in baseline["packs"] if p.horizon == "60m")
+        bad_pack = next(p for p in poisoned["packs"] if p.horizon == "60m")
+
+        self.assertNotIn("price_anchor_pod", bad_pack.learned_pod_weights)
+        self.assertEqual(bad_pack.learned_pod_weights, base_pack.learned_pod_weights)
+        self.assertEqual(bad_pack.anchor_price_toman, base_pack.anchor_price_toman)
+        self.assertLess(bad_pack.anchor_price_toman, ORIGIN_TOMAN * 1.004)
+
+        # A *fresh* anchor at the same +60 bps still moves the central anchor.
+        live = _signal(
+            "price_anchor_pod",
+            "60m",
+            60.0,
+            evidence={"target_epoch": TICK + 3_600},
+        )
+        pulled = synthesize_central_layer1(
+            TICK, fresh + [live], health, market_ctx=_market_ctx(), meta_bundle=bundle
+        )
+        pulled_pack = next(p for p in pulled["packs"] if p.horizon == "60m")
+        self.assertGreater(
+            pulled_pack.anchor_price_toman, bad_pack.anchor_price_toman
+        )
+        # P0-5: the market snapshot follows the post-meta 60m anchor exactly.
+        self.assertAlmostEqual(
+            pulled["market_snapshot"]["anchor_price_toman"],
+            pulled_pack.anchor_price_toman,
+            places=2,
+        )
+        self.assertAlmostEqual(
+            poisoned["market_snapshot"]["anchor_price_toman"],
+            bad_pack.anchor_price_toman,
+            places=2,
+        )
+
+
+def _signal_index_with_expired(signal: pc.PodSignal) -> dict:
+    from core.market_intelligence.pod_orchestrator import central_layer1 as cl
+
+    return cl._signal_index([signal], tick_epoch=TICK)
+
+
+class ScenarioBubbleDeltaTests(unittest.TestCase):
+    """P0-4: each scenario keeps its own Layer-1 bubble delta."""
+
+    def test_apply_preserves_distinct_expected_bubble_delta_bps(self) -> None:
+        bundle = meta.train_central_meta_v2_bundle(
+            **_meta_training_inputs(), horizons=("60m",)
+        )
+        pack = _meta_pack()
+        deltas = (12.0, 6.0, -9.6)
+        for item, value in zip(pack.scenarios, deltas):
+            item.expected_bubble_delta_bps = value
+
+        out = meta.apply_central_meta_v2(
+            TICK, _meta_signals(("60m",)), [pack], None, meta_bundle=bundle
+        )[0]
+        preserved = [item.expected_bubble_delta_bps for item in out.scenarios]
+        self.assertEqual(preserved, list(deltas))
+        self.assertEqual(len(set(preserved)), 3)
+
+
 if __name__ == "__main__":
     unittest.main()

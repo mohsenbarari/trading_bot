@@ -376,6 +376,148 @@ class VerifierTests(unittest.TestCase):
         self.assertTrue(any("repetition" in error for error in errors), errors)
 
 
+def _plain_narrative() -> dict:
+    """Numberless Persian narrative (used to isolate one numeric claim)."""
+
+    summaries = {
+        "30m": "خلاصه کوتاه مدت: بازار آرام و بدون فشار فروش سنگین است.",
+        "60m": "خلاصه یک ساعته: تعادل میان حباب داخلی و دلار هرات دیده می‌شود.",
+        "240m": "خلاصه چهار ساعته: روند میان مدت به داده جهانی وابسته است.",
+    }
+    actions = {
+        "30m": "در کوتاه مدت ورود پله‌ای نزدیک حمایت توصیه می‌شود.",
+        "60m": "در یک ساعت آینده تا تثبیت جهت صبر کنید.",
+        "240m": "در چهار ساعت آینده افزایش حجم را به تأیید روند موکول کنید.",
+    }
+    traps = {
+        "30m": "تله شکست کاذب مقاومت نزدیک بدون تأیید دلار هرات.",
+        "60m": "تله واگرایی حباب و افت موقت تقاضای نقدی.",
+        "240m": "تله چرخش ناگهانی اونس و فشار فروش پایانی.",
+    }
+    horizons: dict[str, dict] = {}
+    for horizon in POD_HORIZONS:
+        horizons[horizon] = {
+            "summary_fa": summaries[horizon],
+            "trader_action_fa": actions[horizon],
+            "trap_warning_fa": traps[horizon],
+            "scenarios": {
+                SCENARIO_IDS[0]: _narrative_scenario(
+                    "نوسان کنترل‌شده حول لنگر",
+                    "قیمت حول لنگر همان افق نوسان می‌کند و جهت غالب روشن نیست.",
+                    "تثبیت بالای لنگر با حجم معاملات",
+                    "بازگشت زیر حمایت نزدیک",
+                ),
+                SCENARIO_IDS[1]: _narrative_scenario(
+                    "غلبه سمت ارزی",
+                    "دلار هرات مسیر صعودی را تقویت می‌کند.",
+                    "عبور از مقاومت نزدیک",
+                    "تثبیت دوباره قیمت نزدیک لنگر",
+                ),
+                SCENARIO_IDS[2]: _narrative_scenario(
+                    "ریسک تخلیه حباب",
+                    "فشار فروش داخلی می‌تواند حباب را تخلیه کند.",
+                    "شکست حمایت نزدیک با حجم بالا",
+                    "بازگشت سریع قیمت به ناحیه میانی",
+                ),
+            },
+        }
+    return {
+        "headline_fa": "بازار طلا در تعادل است و فشار ساختاری غالب دیده نمی‌شود.",
+        "conflict_diagnosis_fa": "تعارض میان حباب داخلی و دلار هرات هنوز حل نشده است.",
+        "horizons": horizons,
+    }
+
+
+def _distinct_horizon_snapshot() -> dict:
+    """60m and 240m get clearly different anchors, targets, and probabilities."""
+
+    snapshot = _layer1_snapshot()
+    for pack in snapshot["packs"]:
+        if pack["horizon"] == "60m":
+            pack["anchor_price_toman"] = 110_888_412.0
+            pack["scenarios"][0]["target_price_toman"] = 110_950_000.0
+            pack["scenarios"][0]["probability"] = 0.55
+            pack["scenarios"][1]["probability"] = 0.28
+            pack["scenarios"][2]["probability"] = 0.17
+        elif pack["horizon"] == "240m":
+            pack["anchor_price_toman"] = 111_062_306.0
+            pack["scenarios"][0]["target_price_toman"] = 116_000_000.0
+            pack["scenarios"][1]["target_price_toman"] = 117_000_000.0
+            pack["scenarios"][2]["target_price_toman"] = 118_000_000.0
+            pack["scenarios"][0]["probability"] = 0.5
+            pack["scenarios"][1]["probability"] = 0.3
+            pack["scenarios"][2]["probability"] = 0.2
+    return snapshot
+
+
+class HorizonGroundingTests(unittest.TestCase):
+    """P0-5: per-horizon numeric grounding for anchors, targets, probabilities."""
+
+    def test_cross_horizon_anchor_is_rejected(self) -> None:
+        snapshot = _distinct_horizon_snapshot()
+
+        leaked = _plain_narrative()
+        leaked["horizons"]["240m"]["summary_fa"] = (
+            "لنگر یکساعته ۱۱۰,۸۸۸,۴۱۲ تومان مبنای تصمیم است."
+        )
+        ok, errors, _ = layer2.verify_ai_scenario_narrative(leaked, snapshot)
+        self.assertFalse(ok)
+        self.assertTrue(
+            any("another horizon" in error for error in errors), errors
+        )
+
+        own = _plain_narrative()
+        own["horizons"]["240m"]["summary_fa"] = (
+            "لنگر چهارساعته ۱۱۱,۰۶۲,۳۰۶ تومان مبنای تصمیم است."
+        )
+        ok_own, errors_own, _ = layer2.verify_ai_scenario_narrative(own, snapshot)
+        self.assertTrue(ok_own, errors_own)
+
+    def test_ungrounded_probability_is_rejected(self) -> None:
+        snapshot = _distinct_horizon_snapshot()
+
+        fabricated = _plain_narrative()
+        fabricated["horizons"]["60m"]["summary_fa"] = (
+            "احتمال ۹۹٪ برای ادامه روند صعودی وجود دارد."
+        )
+        ok, errors, _ = layer2.verify_ai_scenario_narrative(fabricated, snapshot)
+        self.assertFalse(ok)
+        self.assertTrue(
+            any("probability" in error for error in errors), errors
+        )
+
+        grounded = _plain_narrative()
+        grounded["horizons"]["60m"]["summary_fa"] = (
+            "احتمال ۵۵٪ برای سناریوی اصلی و نوسان ۰.۵٪ در کوتاه مدت محتمل است."
+        )
+        ok_grounded, errors_grounded, _ = layer2.verify_ai_scenario_narrative(
+            grounded, snapshot
+        )
+        self.assertTrue(ok_grounded, errors_grounded)
+
+
+class PromptAnchorTests(unittest.TestCase):
+    def test_prompt_payload_includes_per_horizon_anchor(self) -> None:
+        from core.market_intelligence.pod_orchestrator.central_layer1 import (
+            build_ai_prompt_payload,
+        )
+        from core.market_intelligence.pod_orchestrator.contracts import (
+            HorizonScenarioPack,
+        )
+
+        snapshot = _layer1_snapshot()
+        result = dict(snapshot)
+        result["packs"] = [
+            HorizonScenarioPack.from_dict(pack) for pack in snapshot["packs"]
+        ]
+        payload = build_ai_prompt_payload(result, [], [])
+        for horizon in POD_HORIZONS:
+            self.assertIn("anchor", payload["layer1"][horizon])
+            self.assertAlmostEqual(
+                payload["layer1"][horizon]["anchor"], ANCHOR, places=0
+            )
+
+
 class MergeTests(unittest.TestCase):
     def test_verified_narrative_merges_text_and_preserves_numbers(self) -> None:
         snapshot = _layer1_snapshot()

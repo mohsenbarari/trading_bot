@@ -41,6 +41,7 @@ from core.market_intelligence.pod_orchestrator.contracts import (
     ScenarioItem,
     crosses_tehran_overnight,
     direction_from_bps,
+    is_signal_expired,
     normalize_probabilities,
     pod_label_fa,
     utc_now_iso,
@@ -99,8 +100,9 @@ def _clip(value: float, low: float, high: float) -> float:
 
 def _signal_index(
     signals: Sequence[PodSignal],
+    tick_epoch: int | None = None,
 ) -> dict[tuple[str, str], PodSignal]:
-    """Only usable core-pod signals; reserved/offline pods are dropped."""
+    """Only usable core-pod signals; reserved/offline/expired pods are dropped."""
 
     index: dict[tuple[str, str], PodSignal] = {}
     allowed = set(CORE_POD_NAMES) | set(LEGACY_POD_NAMES)
@@ -110,8 +112,14 @@ def _signal_index(
             continue
         if str(signal.status) not in USABLE_STATUSES:
             continue
+        if is_signal_expired(signal, tick_epoch):
+            continue
         index[(pod, str(signal.horizon))] = signal
     return index
+
+
+#: Descriptive alias kept for callers that phrase the same filter as "usable".
+_usable_signals = _signal_index
 
 
 #: Status multipliers for the Layer-1 force aggregation. A pod that is only
@@ -227,8 +235,12 @@ def _market_context(
     # ``bubble_pod`` publishes one coherent (abshodeh, parity) snapshot, so when
     # both legs are valid they are preferred as a *pair*; mixing an abshodeh price
     # from one source with a parity price from another would silently invent a
-    # bubble that never existed.
-    bubble_abshodeh = _safe_float(bubble_evidence.get("abshodeh_price_toman"))
+    # bubble that never existed.  ``observed_abshodeh_toman`` is the closed-bar
+    # observation and never the bubble model's implied (forecast) price.
+    bubble_abshodeh = _safe_float(
+        bubble_evidence.get("observed_abshodeh_toman")
+        or bubble_evidence.get("abshodeh_price_toman")
+    )
     bubble_parity = _safe_float(bubble_evidence.get("parity_price_toman"))
     paired_bubble = bubble_abshodeh > 0.0 and bubble_parity > 0.0
     origin_abshodeh = _safe_float(ctx.get("origin_abshodeh_toman"))
@@ -246,19 +258,18 @@ def _market_context(
         origin_parity = bubble_parity
     if origin_parity <= 0.0:
         origin_parity = _safe_float(anchor_evidence.get("origin_parity_toman"))
-    if origin_parity <= 0.0:
-        origin_parity = origin_abshodeh
 
     # Derive the start bubble from the two origin prices whenever both are
     # positive so ``origin_abshodeh_toman``, ``origin_parity_toman`` and
-    # ``start_bubble_bps`` can never disagree.
-    start_bubble = _safe_float(ctx.get("start_bubble_bps"))
-    if origin_abshodeh > 0.0 and origin_parity > 0.0:
+    # ``start_bubble_bps`` can never disagree.  A missing parity is reported as
+    # ``parity_valid=False`` instead of fabricating a zero bubble by copying the
+    # Abshodeh price into the parity slot.
+    parity_valid = origin_abshodeh > 0.0 and origin_parity > 0.0
+    if parity_valid:
         start_bubble = round(BPS * math.log(origin_abshodeh / origin_parity), 3)
-    elif start_bubble == 0.0:
-        start_bubble = _safe_float(
-            bubble_evidence.get("start_bubble_bps")
-        ) or _safe_float(anchor_evidence.get("start_bubble_bps"))
+    else:
+        origin_parity = 0.0
+        start_bubble = 0.0
 
     origin_herat = _safe_float(ctx.get("origin_herat_toman")) or _safe_float(
         herat_evidence.get("herat_price_toman")
@@ -297,6 +308,7 @@ def _market_context(
     return {
         "origin_abshodeh_toman": origin_abshodeh,
         "origin_parity_toman": origin_parity,
+        "parity_valid": parity_valid,
         "origin_herat_toman": origin_herat,
         "origin_xauusd": origin_xauusd,
         "start_bubble_bps": start_bubble,
@@ -724,7 +736,7 @@ def synthesize_central_layer1(
     tick = int(tick_epoch)
     bubble_weights = dict(bubble_weights or BUBBLE_WEIGHTS)
     external_weights = dict(external_weights or EXTERNAL_WEIGHTS)
-    index = _signal_index(signals)
+    index = _signal_index(signals, tick_epoch=tick)
 
     ctx = _market_context(index, market_ctx)
     regime_code, regime_fa, regime_evidence = _regime_context(index, market_ctx)
@@ -843,13 +855,28 @@ def synthesize_central_layer1(
             tick, signals, packs, ctx, meta_bundle=effective_meta
         )
 
+    # The market-level anchor must reflect the *post-meta* packs, otherwise the
+    # snapshot would keep serving a stale pre-meta price to Layer 2.
+    market_anchor = anchor
+    packs_by_horizon = {str(pack.horizon): pack for pack in packs}
+    preferred_60 = packs_by_horizon.get("60m")
+    if preferred_60 is not None and _safe_float(preferred_60.anchor_price_toman) > 0.0:
+        market_anchor = _safe_float(preferred_60.anchor_price_toman)
+    else:
+        for horizon_key in POD_HORIZONS:
+            candidate = packs_by_horizon.get(horizon_key)
+            if candidate is not None and _safe_float(candidate.anchor_price_toman) > 0.0:
+                market_anchor = _safe_float(candidate.anchor_price_toman)
+                break
+
     market_snapshot = {
         "origin_abshodeh_toman": round(origin, 2),
         "origin_parity_toman": round(parity, 2),
+        "parity_valid": bool(ctx.get("parity_valid")),
         "origin_herat_toman": round(_safe_float(ctx["origin_herat_toman"]), 2),
         "origin_xauusd": round(_safe_float(ctx["origin_xauusd"]), 3),
         "start_bubble_bps": round(start_bubble, 3),
-        "anchor_price_toman": round(anchor, 2),
+        "anchor_price_toman": round(market_anchor, 2),
         "support_price_toman": round(support, 2),
         "resistance_price_toman": round(resistance, 2),
         "ta_v1_rule_bps": round(_safe_float(ctx["ta_v1_rule_bps"]), 3),
@@ -936,6 +963,7 @@ def build_ai_prompt_payload(
             "dir": pack.consensus_direction,
             "regime": pack.market_regime,
             "meta": pack.meta_model_version,
+            "anchor": round(pack.anchor_price_toman, 0),
             "m": [
                 main.direction if main else "RANGE",
                 round(main.target_price_toman if main else 0.0, 0),

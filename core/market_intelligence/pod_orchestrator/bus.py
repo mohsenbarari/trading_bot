@@ -893,11 +893,13 @@ def _match_close_index(
     tolerance_seconds: int = SETTLE_MATCH_TOLERANCE_SECONDS,
     now_epoch: int | None = None,
 ) -> int | None:
-    """Exact close-epoch match, else a tolerance match that is never premature.
+    """Strictly post-target close-epoch match (never premature, never early).
 
-    A tolerance match is only allowed after a strictly post-target bar exists or
-    ``target_epoch + tolerance`` has elapsed in both bar time and wall-clock time,
-    so a delayed feed can never settle a scenario before its horizon matured.
+    Only bars whose close epoch is at or *after* ``target_epoch`` and within
+    ``[0, tolerance]`` may settle a forecast.  Any bar strictly before the
+    target is ignored, so a delayed feed can never settle a scenario on a
+    pre-target price.  ``now_epoch`` is accepted for backwards compatibility of
+    existing callers and is not needed by the strictly causal rule.
     """
 
     ep = np.asarray(close_epochs, dtype=np.int64)
@@ -906,21 +908,13 @@ def _match_close_index(
     target = int(target_epoch)
     if int(latest_close_epoch) < target:
         return None
-    exact = np.flatnonzero(ep == target)
-    if exact.size:
-        return int(exact[-1])
     diffs = ep - target
     tolerance = int(tolerance_seconds)
-    within = np.flatnonzero(np.abs(diffs) <= tolerance)
-    if within.size == 0:
+    post = np.flatnonzero((diffs >= 0) & (diffs <= tolerance))
+    if post.size == 0:
         return None
-    post_target_exists = bool(np.any(ep > target))
-    bar_elapsed = int(latest_close_epoch) >= target + tolerance
-    clock_elapsed = now_epoch is not None and int(now_epoch) >= target + tolerance
-    if not (post_target_exists or bar_elapsed or clock_elapsed):
-        return None
-    nearest = within[np.argmin(np.abs(diffs[within]))]
-    return int(nearest)
+    earliest = post[int(np.argmin(diffs[post]))]
+    return int(earliest)
 
 
 def _winning_scenario(

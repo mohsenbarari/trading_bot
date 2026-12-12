@@ -665,3 +665,21 @@ class HorizonScenarioPack:
         pack = _from_mapping(cls, data)
         pack.scenarios = scenarios
         return pack
+
+
+def is_signal_expired(
+    signal: PodSignal, tick_epoch: int | None = None
+) -> bool:
+    """Return True when a signal's forecast ``target_epoch`` is already at or before ``tick_epoch``."""
+
+    ev = signal.evidence or {}
+    if bool(ev.get("expired")):
+        return True
+    try:
+        target_ep = int(float(ev.get("target_epoch") or 0))
+    except (TypeError, ValueError):
+        return False
+    if target_ep <= 0:
+        return False
+    ref_tick = int(signal.tick_epoch) if tick_epoch is None else int(tick_epoch)
+    return ref_tick > 0 and target_ep <= ref_tick
