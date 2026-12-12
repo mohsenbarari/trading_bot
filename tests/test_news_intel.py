@@ -4151,7 +4151,8 @@ class NewsIntelPhase0AFiveStageTests(unittest.TestCase):
             self.assertGreaterEqual(float(statuses[cid_xau][1]), 10.0)
             self.assertEqual(statuses[cid_fut][0], "TAPE_PENDING")
 
-            # TAPE_CONFIRMED (1.20x) lifts the single-source rumor cap to 1.00.
+            # Phase 0A.1: an unverified single-source rumor the tape is reacting to
+            # is capped at 0.70 (NOT 1.00) and stays explicitly unverified.
             confirmed_scores = compute_five_stage_cluster_scores(
                 title="بانک مرکزی نرخ توافقی ارز",
                 body="Tape confirmation test cluster.",
@@ -4166,7 +4167,9 @@ class NewsIntelPhase0AFiveStageTests(unittest.TestCase):
                 max_reliability=0.60,
                 tape_status="TAPE_CONFIRMED",
             )
-            self.assertAlmostEqual(confirmed_scores["m_novelty_src"], 1.0, places=4)
+            self.assertAlmostEqual(confirmed_scores["m_novelty_src"], 0.70, places=4)
+            self.assertFalse(confirmed_scores["is_factually_verified"])
+            self.assertTrue(confirmed_scores["rumor_moving_tape"])
             self.assertAlmostEqual(confirmed_scores["m_tape"], 1.20, places=4)
 
 
@@ -4383,6 +4386,438 @@ class NewsIntelPhase0AFiveStageTests(unittest.TestCase):
             snap = build_news_pod_snapshot(news_db, as_of_epoch=now_ts)
             self.assertLess(abs(snap["iran_news_pod"]["herat_effective_score"]), 0.08)
             self.assertEqual(snap["global_macro_news_pod"]["xau_effective_score"], 0.0)
+
+
+    def test_phase0a1_denial_and_cancellation_guardrails(self) -> None:
+        from datetime import datetime, timezone
+
+        from core.market_intelligence.news_intel import (
+            classify_action_ladder,
+            classify_event_status,
+        )
+
+        denial_title = "تعطیلی بازار طلا تکذیب شد"
+        denial_body = "اتحادیه طلا شایعه تعطیلی بازار را تکذیب کرد."
+        self.assertEqual(classify_event_status(denial_title, denial_body), "DENIED")
+        # Guardrail 0 beats kinetic cues, bazaar policy and the LLM raw ladder.
+        self.assertEqual(
+            classify_action_ladder(
+                denial_title,
+                denial_body,
+                category="IRAN_GOLD_BAZAAR",
+                is_bazaar_policy=True,
+                raw_ladder="L1_RHETORIC",
+            ),
+            "L1_RHETORIC",
+        )
+        self.assertEqual(
+            classify_action_ladder(
+                denial_title,
+                denial_body,
+                category="IRAN_GOLD_BAZAAR",
+                is_bazaar_policy=True,
+                raw_ladder="L4_KINETIC_CLOSURE",
+            ),
+            "L1_RHETORIC",
+        )
+
+        cancel_title = "لغو شد: حمله مستقیم به تاسیسات انجام نمی‌شود"
+        self.assertEqual(classify_event_status(cancel_title), "CANCELLED")
+        self.assertEqual(
+            classify_action_ladder(
+                cancel_title,
+                "برنامه حمله مستقیم لغو شد.",
+                category="GEOPOLITICS",
+                raw_ladder="L4_KINETIC_CLOSURE",
+            ),
+            "L1_RHETORIC",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            news_db = Path(tmp) / "news_intel.sqlite3"
+            store = NewsIntelStore(news_db)
+            now_ts = int(datetime(2026, 6, 10, 14, 0, tzinfo=timezone.utc).timestamp())
+            pub = now_ts - 600
+            cid = self._seed_cluster(
+                news_db,
+                domain="IRAN",
+                title=denial_title,
+                body=denial_body,
+                published_epoch=pub,
+                category="IRAN_GOLD_BAZAAR",
+                event_theme="TEHRAN_GOLD_BAZAAR",
+                xau_direction="BULLISH",
+                iran_fx_direction="BULLISH",
+                abshodeh_direction="BULLISH",
+                impact_magnitude=0.90,
+                source_ids=["tg_bazaar_rumor"],
+                max_reliability=0.60,
+                is_bazaar_policy=True,
+                escalation_level="REGIME_SHIFT",
+            )
+            store.record_run(
+                now_epoch=now_ts,
+                status="OK",
+                fetched_count=1,
+                kept_count=1,
+                new_clusters=1,
+                analyzed_count=1,
+                settled_count=0,
+                source_health=[],
+                duration_ms=4,
+            )
+            snap = build_news_pod_snapshot(news_db, as_of_epoch=now_ts)
+            iran_pack = snap["iran_news_pod"]
+            self.assertFalse(iran_pack["bazaar_closure_alert"])
+            self.assertFalse(snap["global_macro_news_pod"]["bazaar_closure_alert"])
+            self.assertEqual(iran_pack["high_impact_count"], 0)
+            self.assertEqual(iran_pack["high_fx_bias"], 0.0)
+            self.assertLess(abs(iran_pack["herat_effective_score"]), 0.05)
+            catalysts = {int(c["cluster_id"]): c for c in iran_pack["top_catalysts"]}
+            self.assertIn(cid, catalysts)
+            self.assertEqual(catalysts[cid]["event_status"], "DENIED")
+            self.assertEqual(catalysts[cid]["action_ladder"], "L1_RHETORIC")
+            self.assertGreaterEqual(iran_pack["event_status_counts"].get("DENIED", 0), 1)
+
+    def test_phase0a1_single_source_repeated_mentions_stays_capped(self) -> None:
+        from core.market_intelligence.news_intel import (
+            compute_novelty_source_multiplier,
+            is_cluster_factually_verified,
+        )
+
+        # Repeated mentions from the SAME single source are never corroboration.
+        single = compute_novelty_source_multiplier(
+            novelty="NEW_CATALYST",
+            source_ids=["tg_single_rumor"],
+            mention_count=3,
+            max_reliability=0.65,
+        )
+        self.assertAlmostEqual(single, 0.35, places=4)
+        self.assertFalse(
+            is_cluster_factually_verified(
+                source_ids=["tg_single_rumor"],
+                max_reliability=0.65,
+            )
+        )
+        # TAPE_CONFIRMED lifts an unverified single-source rumor only to 0.70.
+        rumor_tape = compute_novelty_source_multiplier(
+            novelty="NEW_CATALYST",
+            source_ids=["tg_single_rumor"],
+            mention_count=3,
+            max_reliability=0.65,
+            tape_status="TAPE_CONFIRMED",
+        )
+        self.assertAlmostEqual(rumor_tape, 0.70, places=4)
+        self.assertFalse(
+            is_cluster_factually_verified(
+                source_ids=["tg_single_rumor"],
+                max_reliability=0.65,
+            )
+        )
+        # Two genuinely independent sources fully corroborate the story.
+        multi = compute_novelty_source_multiplier(
+            novelty="NEW_CATALYST",
+            source_ids=["tg_a", "rss_b"],
+            mention_count=1,
+            max_reliability=0.60,
+        )
+        self.assertAlmostEqual(multi, 1.00, places=4)
+        self.assertTrue(
+            is_cluster_factually_verified(
+                source_ids=["tg_a", "rss_b"],
+                max_reliability=0.60,
+            )
+        )
+
+
+    def test_phase0a1_neutral_direction_big_move_not_labeled_flat(self) -> None:
+        from datetime import datetime, timezone
+
+        from core.market_intelligence.news_intel import (
+            TAPE_STATUS_VALUES,
+            update_cluster_tape_confirmations,
+        )
+
+        self.assertIn("TAPE_MOVED_NEUTRAL_DIR", TAPE_STATUS_VALUES)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            news_db = tmp_dir / "news_intel.sqlite3"
+            ohlcv_db = tmp_dir / "ohlcv.sqlite3"
+            store = NewsIntelStore(news_db)
+            now_ts = int(datetime(2026, 6, 10, 14, 0, tzinfo=timezone.utc).timestamp())
+            pub = now_ts - 900
+            _create_mock_ohlcv_db(
+                ohlcv_db,
+                [
+                    ("USDT_IRT", pub - 300, 1_000_000.0),
+                    ("USDT_IRT", pub + 300, 1_002_000.0),  # +20 bps above deadband
+                ],
+            )
+            cid = self._seed_cluster(
+                news_db,
+                domain="IRAN",
+                title="گزارش تازه از وضعیت بازار ارز هرات",
+                body="منابع محلی از تغییر شرایط بازار خبر دادند.",
+                published_epoch=pub,
+                category="IRAN_FX_POLICY",
+                event_theme="IRAN_CBI_FX_POLICY",
+                xau_direction="NEUTRAL",
+                iran_fx_direction="NEUTRAL",
+                abshodeh_direction="NEUTRAL",
+                impact_magnitude=0.70,
+                source_ids=["tg_herat_desk", "rss_herat_news"],
+                max_reliability=0.80,
+            )
+            stats = update_cluster_tape_confirmations(
+                news_db, ohlcv_db_path=ohlcv_db, now_epoch=now_ts
+            )
+            self.assertIn("neutral_moved", stats)
+            self.assertEqual(stats["neutral_moved"], 1)
+            self.assertEqual(stats["priced_in_flat"], 0)
+
+            with sqlite3.connect(news_db) as conn:
+                row = conn.execute(
+                    "SELECT market_confirm_status, market_confirm_bps FROM news_clusters "
+                    "WHERE cluster_id = ?",
+                    (cid,),
+                ).fetchone()
+                obs = conn.execute(
+                    "SELECT tape_status FROM news_tape_observations "
+                    "WHERE cluster_id = ? AND channel = 'HERAT'",
+                    (cid,),
+                ).fetchall()
+            self.assertEqual(row[0], "TAPE_MOVED_NEUTRAL_DIR")
+            self.assertGreaterEqual(float(row[1]), 12.0)
+            self.assertEqual([str(o[0]) for o in obs], ["TAPE_MOVED_NEUTRAL_DIR"])
+
+            store.record_run(
+                now_epoch=now_ts,
+                status="OK",
+                fetched_count=1,
+                kept_count=1,
+                new_clusters=1,
+                analyzed_count=1,
+                settled_count=0,
+                source_health=[],
+                duration_ms=3,
+            )
+            snap = build_news_pod_snapshot(news_db, as_of_epoch=now_ts)
+            iran_pack = snap["iran_news_pod"]
+            self.assertGreaterEqual(iran_pack["neutral_moved_count"], 1)
+            catalysts = {int(c["cluster_id"]): c for c in iran_pack["top_catalysts"]}
+            self.assertEqual(catalysts[cid]["tape_status"], "TAPE_MOVED_NEUTRAL_DIR")
+
+
+    def test_phase0a1_per_channel_timestamped_tape_causal_replay(self) -> None:
+        from datetime import datetime, timezone
+
+        from core.market_intelligence.news_intel import (
+            update_cluster_tape_confirmations,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            news_db = tmp_dir / "news_intel.sqlite3"
+            ohlcv_db = tmp_dir / "ohlcv.sqlite3"
+            store = NewsIntelStore(news_db)
+            # Saturday 2026-06-13 12:00 UTC: XAU closed, USDT_IRT open 24/7.
+            now_ts = int(datetime(2026, 6, 13, 12, 0, tzinfo=timezone.utc).timestamp())
+            pub = now_ts - 900
+            _create_mock_ohlcv_db(
+                ohlcv_db,
+                [
+                    ("USDT_IRT", pub - 300, 1_000_000.0),
+                    ("USDT_IRT", pub + 300, 1_002_500.0),  # +25 bps jump
+                ],
+            )
+            cid = self._seed_cluster(
+                news_db,
+                domain="GLOBAL",
+                title="Israeli airstrike hits Iranian nuclear site",
+                body="A direct missile strike was confirmed by officials.",
+                published_epoch=pub,
+                category="GEOPOLITICS",
+                event_theme="DIRECT_MILITARY_ESCALATION",
+                xau_direction="BULLISH",
+                iran_fx_direction="BULLISH",
+                abshodeh_direction="BULLISH",
+                impact_magnitude=0.95,
+                source_ids=["rss_reuters"],
+                max_reliability=0.92,
+                escalation_level="REGIME_SHIFT",
+            )
+            stats = update_cluster_tape_confirmations(
+                news_db, ohlcv_db_path=ohlcv_db, now_epoch=now_ts
+            )
+            self.assertEqual(stats["checked"], 1)
+
+            with sqlite3.connect(news_db) as conn:
+                obs = {
+                    (int(r[0]), str(r[1])): (str(r[2]), r[3], int(r[4]))
+                    for r in conn.execute(
+                        "SELECT cluster_id, channel, tape_status, return_bps, "
+                        "checked_epoch FROM news_tape_observations"
+                    ).fetchall()
+                }
+                legacy = conn.execute(
+                    "SELECT market_confirm_status FROM news_clusters WHERE cluster_id = ?",
+                    (cid,),
+                ).fetchone()[0]
+            # Both channels are stored independently, never overwriting each other.
+            self.assertEqual(obs[(cid, "XAU")][0], "TAPE_PENDING_CLOSED")
+            self.assertEqual(obs[(cid, "HERAT")][0], "TAPE_CONFIRMED")
+            self.assertGreaterEqual(float(obs[(cid, "HERAT")][1]), 12.0)
+            self.assertEqual(obs[(cid, "HERAT")][2], now_ts)
+            # Legacy primary-channel column keeps backward compatibility.
+            self.assertEqual(legacy, "TAPE_PENDING_CLOSED")
+
+            store.record_run(
+                now_epoch=pub + 60,
+                status="OK",
+                fetched_count=1,
+                kept_count=1,
+                new_clusters=1,
+                analyzed_count=1,
+                settled_count=0,
+                source_health=[],
+                duration_ms=3,
+            )
+
+            def _catalyst(pack: dict, cluster_id: int) -> dict:
+                for item in pack["top_catalysts"]:
+                    if int(item["cluster_id"]) == cluster_id:
+                        return item
+                self.fail(f"cluster {cluster_id} missing from top_catalysts")
+
+            # Minute 2 replay (before minute-15 observation): BOTH channels must
+            # see empty tape_status — zero future leakage from news_clusters!
+            early = build_news_pod_snapshot(news_db, as_of_epoch=pub + 120)
+            early_herat = _catalyst(early["iran_news_pod"], cid)
+            early_xau = _catalyst(early["global_macro_news_pod"], cid)
+            self.assertEqual(early_herat["tape_status"], "")
+            self.assertEqual(early_xau["tape_status"], "")
+            self.assertEqual(early["iran_news_pod"]["tape_confirmed_count"], 0)
+            self.assertEqual(early["global_macro_news_pod"]["tape_confirmed_count"], 0)
+
+            # Minute 16 replay: per-channel causal statuses & multipliers visible.
+            late = build_news_pod_snapshot(news_db, as_of_epoch=pub + 960)
+            late_herat = _catalyst(late["iran_news_pod"], cid)
+            late_xau = _catalyst(late["global_macro_news_pod"], cid)
+            self.assertEqual(late_herat["tape_status"], "TAPE_CONFIRMED")
+            self.assertGreaterEqual(float(late_herat["tape_bps"]), 12.0)
+            self.assertAlmostEqual(float(late_herat["m_tape"]), 1.20, places=4)
+            self.assertEqual(late_xau["tape_status"], "TAPE_PENDING_CLOSED")
+            self.assertAlmostEqual(float(late_xau["m_tape"]), 0.75, places=4)
+            self.assertGreaterEqual(late["iran_news_pod"]["tape_confirmed_count"], 1)
+
+            # Repeat call with unchanged tape state MUST NOT create bloat rows.
+            update_cluster_tape_confirmations(
+                news_db, ohlcv_db_path=ohlcv_db, now_epoch=now_ts + 180
+            )
+            with sqlite3.connect(news_db) as conn:
+                row_count = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM news_tape_observations WHERE cluster_id = ?",
+                        (cid,),
+                    ).fetchone()[0]
+                )
+            self.assertEqual(row_count, 2)
+
+    def test_phase0a1_audit_regressions_per_channel_novelty_prompt_and_tg_preserve(self) -> None:
+        from datetime import datetime, timezone
+
+        from core.market_intelligence.news_intel import (
+            _build_news_batch_prompt_payload,
+            compute_five_stage_cluster_scores,
+            update_cluster_tape_confirmations,
+        )
+
+        # 1. Prompt must not contain literal escaped "\n" sequences.
+        sys_prompt, _ = _build_news_batch_prompt_payload([])
+        self.assertNotIn("\\n", sys_prompt)
+        self.assertIn("Event Status Rules", sys_prompt)
+
+        # 2. Single-source Middle-East cluster with different per-channel tape
+        #    verdicts must compute m_novelty_src independently per channel.
+        sc = compute_five_stage_cluster_scores(
+            title="Direct missile strike hits regional oil terminal",
+            body="Direct missile strike confirmed by local witnesses.",
+            domain="GLOBAL",
+            category="GEOPOLITICS",
+            event_theme="DIRECT_MILITARY_ESCALATION",
+            escalation_level="REGIME_SHIFT",
+            action_ladder="L4_KINETIC_CLOSURE",
+            xau_direction="BULLISH",
+            iran_fx_direction="BULLISH",
+            abshodeh_direction="BULLISH",
+            impact_magnitude=0.90,
+            novelty="NEW_CATALYST",
+            source_ids=["tg_single_unverified"],
+            mention_count=2,
+            max_reliability=0.60,
+            xau_tape_status="TAPE_PENDING_CLOSED",
+            herat_tape_status="TAPE_CONFIRMED",
+        )
+        self.assertAlmostEqual(sc["m_novelty_src_xau"], 0.35, places=4)
+        self.assertAlmostEqual(sc["m_novelty_src_herat"], 0.70, places=4)
+        self.assertAlmostEqual(sc["m_tape_xau"], 0.75, places=4)
+        self.assertAlmostEqual(sc["m_tape_herat"], 1.20, places=4)
+        self.assertFalse(sc["is_factually_verified"])
+        self.assertTrue(sc["rumor_moving_tape"])
+        self.assertGreater(sc["herat_effective_score"], sc["xau_effective_score"])
+
+        # 3. Updating tape observations must preserve Telegram publisher states
+        #    on news_clusters.market_confirm_status while still logging per-channel obs.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            news_db = tmp_dir / "news_intel.sqlite3"
+            ohlcv_db = tmp_dir / "ohlcv.sqlite3"
+            NewsIntelStore(news_db)
+            now_ts = int(datetime(2026, 6, 10, 14, 0, tzinfo=timezone.utc).timestamp())
+            pub = now_ts - 900
+            _create_mock_ohlcv_db(
+                ohlcv_db,
+                [
+                    ("USDT_IRT", pub - 300, 1_000_000.0),
+                    ("USDT_IRT", pub + 300, 1_002_000.0),
+                ],
+            )
+            cid = self._seed_cluster(
+                news_db,
+                domain="IRAN",
+                title="مصوبه جدید بانک مرکزی درباره بازار ارز ابلاغ شد",
+                body="بخشنامه رسمی بانک مرکزی اجرایی شد.",
+                published_epoch=pub,
+                category="IRAN_FX_POLICY",
+                event_theme="IRAN_CBI_FX_POLICY",
+                xau_direction="NEUTRAL",
+                iran_fx_direction="BULLISH",
+                abshodeh_direction="BULLISH",
+                impact_magnitude=0.80,
+                source_ids=["rss_cbi"],
+                max_reliability=0.90,
+            )
+            with sqlite3.connect(news_db) as conn:
+                conn.execute(
+                    "UPDATE news_clusters SET market_confirm_status = 'CONFIRMED_BY_MARKET' "
+                    "WHERE cluster_id = ?",
+                    (cid,),
+                )
+            update_cluster_tape_confirmations(
+                news_db, ohlcv_db_path=ohlcv_db, now_epoch=now_ts
+            )
+            with sqlite3.connect(news_db) as conn:
+                legacy_st = conn.execute(
+                    "SELECT market_confirm_status FROM news_clusters WHERE cluster_id = ?",
+                    (cid,),
+                ).fetchone()[0]
+                obs_st = conn.execute(
+                    "SELECT tape_status FROM news_tape_observations "
+                    "WHERE cluster_id = ? AND channel = 'HERAT'",
+                    (cid,),
+                ).fetchone()[0]
+            self.assertEqual(legacy_st, "CONFIRMED_BY_MARKET")
+            self.assertEqual(obs_st, "TAPE_CONFIRMED")
 
 
 if __name__ == "__main__":

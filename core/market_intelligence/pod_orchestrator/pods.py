@@ -2226,6 +2226,16 @@ def _run_news_domain_pod(
         "high_xau_bias": _safe_float(pack.get("high_xau_bias"), 0.0),
         "high_fx_bias": _safe_float(pack.get("high_fx_bias"), 0.0),
         "high_abshodeh_bias": _safe_float(pack.get("high_abshodeh_bias"), 0.0),
+        # Phase 0A.1 5-stage audit surface (purely additive; legacy keys untouched).
+        "effective_score": _safe_float(pack.get("effective_score"), 0.0),
+        "xau_effective_score": _safe_float(pack.get("xau_effective_score"), 0.0),
+        "herat_effective_score": _safe_float(pack.get("herat_effective_score"), 0.0),
+        "dominant_ladder": str(pack.get("dominant_ladder") or "NONE"),
+        "tape_confirmed_count": int(pack.get("tape_confirmed_count") or 0),
+        "priced_in_filtered_count": int(pack.get("priced_in_filtered_count") or 0),
+        "neutral_moved_count": int(pack.get("neutral_moved_count") or 0),
+        "event_status_counts": dict(pack.get("event_status_counts") or {}),
+        "top_catalysts": list(pack.get("top_catalysts") or [])[:4],
     }
     latency = _elapsed_ms(started)
     signals = []

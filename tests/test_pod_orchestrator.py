@@ -1551,6 +1551,176 @@ class HeratNewsSuppressionTests(unittest.TestCase):
             sixty.p90_bps, sixty.evidence["pure_ta_p90_bps"], places=3
         )
 
+def _seed_phase0a1_news_cluster(
+    db_path: Path,
+    *,
+    domain: str,
+    title: str,
+    body: str,
+    category: str,
+    event_theme: str,
+    direction: str,
+    max_reliability: float,
+    source_ids: list[str],
+    published_epoch: int | None = None,
+) -> int:
+    ts = int(published_epoch if published_epoch is not None else TICK - 600)
+    with sqlite3.connect(str(db_path)) as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO news_clusters (
+                domain, canonical_title, canonical_body, tokens_json,
+                first_seen_epoch, last_seen_epoch, published_epoch, mention_count,
+                source_ids_json, max_reliability, max_relevance, is_bazaar_policy,
+                needs_analysis, analyzed_epoch, story_key, novelty,
+                canonical_cluster_id
+            ) VALUES (?, ?, ?, '[]', ?, ?, ?, 1, ?, ?, 0.8, 0, 0, ?, 'k',
+                      'NEW_CATALYST', NULL)
+            """,
+            (
+                domain,
+                title,
+                body,
+                ts,
+                ts,
+                ts,
+                json.dumps(source_ids),
+                float(max_reliability),
+                ts + 60,
+            ),
+        )
+        cluster_id = int(cur.lastrowid)
+        conn.execute(
+            """
+            INSERT INTO news_analyses (
+                cluster_id, analyzed_epoch, model_id, relevance, category, horizon,
+                xau_direction, iran_fx_direction, abshodeh_direction,
+                impact_magnitude, volatility_risk, confidence,
+                bazaar_status_note_fa, summary_fa, raw_response_json,
+                event_theme, escalation_level
+            ) VALUES (?, ?, 'mock', 'HIGH', ?, 'INTRADAY', ?, ?, ?, 0.90, 0.60, 0.72,
+                      '', 's', '{}', ?, 'ROUTINE_IN_REGIME')
+            """,
+            (
+                cluster_id,
+                ts + 60,
+                category,
+                direction,
+                direction,
+                direction,
+                event_theme,
+            ),
+        )
+        conn.commit()
+    return cluster_id
+
+
+class NewsPodPhase0A1EvidenceTests(unittest.TestCase):
+    """Phase 0A.1: news pods forward the 5-stage audit surface onto evidence."""
+
+    def test_news_pods_forward_phase0a1_evidence(self) -> None:
+        from core.market_intelligence.news_intel import NewsIntelStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            news_db = Path(tmp) / "news_intel.sqlite3"
+            store = NewsIntelStore(news_db)
+            cid_global = _seed_phase0a1_news_cluster(
+                news_db,
+                domain="GLOBAL",
+                title="US CPI release confirms inflation at 3.2 percent",
+                body="BLS published the Tier-1 macro data this morning.",
+                category="FED_MACRO",
+                event_theme="US_MACRO_DATA",
+                direction="BULLISH",
+                max_reliability=0.92,
+                source_ids=["rss_fed"],
+            )
+            cid_iran = _seed_phase0a1_news_cluster(
+                news_db,
+                domain="IRAN",
+                title="بانک مرکزی مصوبه نرخ توافقی ارز را ابلاغ کرد",
+                body="بخشنامه بانک مرکزی امروز اجرایی شد.",
+                category="IRAN_FX_POLICY",
+                event_theme="IRAN_CBI_FX_POLICY",
+                direction="BULLISH",
+                max_reliability=0.88,
+                source_ids=["rss_cbi"],
+            )
+            store.record_run(
+                now_epoch=TICK,
+                status="OK",
+                fetched_count=2,
+                kept_count=2,
+                new_clusters=2,
+                analyzed_count=2,
+                settled_count=0,
+                source_health=[],
+                duration_ms=6,
+            )
+
+            global_signals, _ = podmod.run_global_macro_news_pod(
+                TICK, news_db_path=news_db
+            )
+            iran_signals, _ = podmod.run_iran_news_pod(TICK, news_db_path=news_db)
+            self.assertTrue(global_signals)
+            self.assertTrue(iran_signals)
+
+            required_keys = (
+                "effective_score",
+                "xau_effective_score",
+                "herat_effective_score",
+                "dominant_ladder",
+                "tape_confirmed_count",
+                "priced_in_filtered_count",
+                "neutral_moved_count",
+                "event_status_counts",
+                "top_catalysts",
+            )
+            legacy_keys = (
+                "phase",
+                "role",
+                "shock_band_multiplier",
+                "directional_bias",
+                "active_headline_count",
+                "max_volatility_risk",
+                "bazaar_closure_alert",
+                "top_headlines_fa",
+                "summary_fa",
+            )
+            for signals in (global_signals, iran_signals):
+                evidence = signals[0].evidence
+                for key in legacy_keys + required_keys:
+                    self.assertIn(key, evidence)
+                self.assertIsInstance(evidence["event_status_counts"], dict)
+                self.assertIsInstance(evidence["neutral_moved_count"], int)
+                self.assertIsInstance(evidence["top_catalysts"], list)
+                self.assertLessEqual(len(evidence["top_catalysts"]), 4)
+                for catalyst in evidence["top_catalysts"]:
+                    self.assertIn("event_status", catalyst)
+                    self.assertIn("is_factually_verified", catalyst)
+
+            global_ids = [
+                int(c["cluster_id"]) for c in global_signals[0].evidence["top_catalysts"]
+            ]
+            iran_ids = [
+                int(c["cluster_id"]) for c in iran_signals[0].evidence["top_catalysts"]
+            ]
+            self.assertIn(cid_global, global_ids)
+            self.assertNotIn(cid_iran, global_ids)
+            self.assertIn(cid_iran, iran_ids)
+            self.assertIn("OCCURRED", global_signals[0].evidence["event_status_counts"])
+            self.assertGreater(global_signals[0].evidence["xau_effective_score"], 0.0)
+            self.assertGreater(iran_signals[0].evidence["herat_effective_score"], 0.0)
+            self.assertIn(
+                iran_signals[0].evidence["dominant_ladder"],
+                (
+                    "L1_RHETORIC",
+                    "L2_SIGNAL_TALKS",
+                    "L3_POLICY_ACTION",
+                    "L4_KINETIC_CLOSURE",
+                ),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
