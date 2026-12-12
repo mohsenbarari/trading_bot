@@ -59,6 +59,13 @@ from core.market_intelligence.pod_orchestrator.central_p2_shadow import (  # noq
     build_p2_shadow_dashboard_summary,
     run_p2_shadow_cycle,
 )
+from core.market_intelligence.pod_orchestrator.eval_ledger import (  # noqa: E402
+    DEFAULT_V3_EVAL_LATEST_JSON,
+    DEFAULT_V3_EVAL_LEDGER_DB,
+    EvalLedgerStore,
+    build_eval_ledger_summary,
+    run_eval_ledger_cycle,
+)
 from core.market_intelligence.pod_orchestrator.contracts import (  # noqa: E402
     DEFAULT_BUBBLE_OFFERS_PARQUET,
     DEFAULT_BUBBLE_SHADOW_LEDGER,
@@ -158,6 +165,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         default=False,
         help="skip the non-binding P2 structural shadow challenger",
+    )
+    parser.add_argument(
+        "--skip-eval-ledger",
+        action="store_true",
+        default=False,
+        help="skip the non-binding V3 unified parallel evaluation ledger",
     )
     parser.add_argument(
         "--skip-blind-challenger",
@@ -433,6 +446,7 @@ def _run_tick(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
     # read-only for Layer-1/2 numbers, run after Phase 2 & Phase 3B, fail-open.
     p2_shadow_status: dict[str, Any] = {"status": "SKIPPED"}
     p2_shadow_error = ""
+    p2_synthesis: dict[str, Any] | None = None
     if not bool(getattr(args, "skip_p2_shadow", False)):
         try:
             p2_dash = run_p2_shadow_cycle(
@@ -444,9 +458,45 @@ def _run_tick(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
                 now_epoch=tick,
             )
             p2_shadow_status = dict(p2_dash.get("last_cycle") or {"status": "OK"})
+            p2_synthesis = dict(p2_dash)
         except Exception as exc:  # noqa: BLE001
             p2_shadow_error = f"{type(exc).__name__}: {exc}"
             p2_shadow_status = {"status": "ERROR"}
+
+    # ---- Phase 0A.2: V3 unified parallel evaluation ledger (non-binding) --
+    # One canonical shared clock for every baseline branch; strictly read-only
+    # to the V2/P2 numbers, fail-open, and only writes its own isolated DB.
+    eval_ledger_status: dict[str, Any] = {"status": "SKIPPED", "non_binding": True}
+    eval_ledger_error = ""
+    if not bool(getattr(args, "skip_eval_ledger", False)):
+        try:
+            eval_summary = run_eval_ledger_cycle(
+                layer1_snapshot,
+                bus_signals,
+                db_path=output_dir / DEFAULT_V3_EVAL_LEDGER_DB.name,
+                latest_json_path=output_dir / DEFAULT_V3_EVAL_LATEST_JSON.name,
+                ohlcv_db_path=args.ohlcv_db,
+                p2_synthesis=p2_synthesis,
+                model_bundle_versions={
+                    "layer1": str(payload.get("meta_model_version") or ""),
+                    "schema_version": str(payload.get("schema_version") or ""),
+                },
+                tags={"ai_mode": ai_mode, "ai_verified": ai_verified},
+                now_epoch=tick,
+            )
+            last_cycle = dict(eval_summary.get("last_cycle") or {})
+            eval_ledger_status = {
+                "status": str(last_cycle.get("status") or "OK"),
+                "recorded": last_cycle.get("recorded"),
+                "branches_total": last_cycle.get("branches_total"),
+                "branches_available": last_cycle.get("branches_available"),
+                "outcomes_updated": last_cycle.get("outcomes_updated"),
+                "branch_scores_written": last_cycle.get("branch_scores_written"),
+                "non_binding": True,
+            }
+        except Exception as exc:  # noqa: BLE001 - the ledger never breaks a tick
+            eval_ledger_error = f"{type(exc).__name__}: {exc}"
+            eval_ledger_status = {"status": "ERROR", "non_binding": True}
 
     with ScenarioLedgerStore(output_dir / "scenario_ledger.sqlite3") as ledger:
         ledger.record_run(
@@ -495,10 +545,15 @@ def _run_tick(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
             "non_binding": True,
             "error": p2_shadow_error,
         },
+        "eval_ledger": {
+            **eval_ledger_status,
+            "error": eval_ledger_error,
+        },
         "outputs": [
             str(output_dir / "pod_bus_latest.json"),
             str(output_dir / "scenarios_latest.json"),
             str(output_dir / "scoreboard.json"),
+            str(output_dir / DEFAULT_V3_EVAL_LATEST_JSON.name),
         ],
     }
 
@@ -530,10 +585,33 @@ def _run_settle(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
             )
         except Exception:  # noqa: BLE001 - the P2 shadow never breaks settlement
             p2_settled = 0
+    eval_ledger_settled: dict[str, int] = {
+        "outcomes_updated": 0,
+        "branch_scores_written": 0,
+    }
+    eval_db = output_dir / DEFAULT_V3_EVAL_LEDGER_DB.name
+    if eval_db.exists():
+        try:
+            now_ts = int(
+                args.tick_epoch if args.tick_epoch is not None else time.time()
+            )
+            eval_ledger_settled = EvalLedgerStore(
+                eval_db
+            ).settle_matured_outcomes(args.ohlcv_db, now_epoch=now_ts)
+            eval_summary = build_eval_ledger_summary(eval_db, as_of_epoch=now_ts)
+            write_json_atomic(
+                output_dir / DEFAULT_V3_EVAL_LATEST_JSON.name, eval_summary
+            )
+        except Exception:  # noqa: BLE001 - the eval ledger never breaks settlement
+            eval_ledger_settled = {
+                "outcomes_updated": 0,
+                "branch_scores_written": 0,
+            }
     return {
         "mode": "settle-only",
         "settled_rows": settled,
         "p2_shadow_settled": p2_settled,
+        "eval_ledger_settled": eval_ledger_settled,
         "scoreboard": scoreboard.get("overall"),
         "outputs": [str(output_dir / "scoreboard.json")],
     }
