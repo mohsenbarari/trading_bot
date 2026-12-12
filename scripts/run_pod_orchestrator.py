@@ -89,6 +89,11 @@ from core.market_intelligence.pod_orchestrator.master_brain import (  # noqa: E4
     DEFAULT_MASTER_BRAIN_4A_LATEST_JSON,
     run_master_brain_4a_cycle,
 )
+from core.market_intelligence.pod_orchestrator.brain_committee import (  # noqa: E402
+    DEFAULT_BRAIN_COMMITTEE_DB,
+    DEFAULT_MASTER_BRAIN_4B_LATEST_JSON,
+    run_brain_committee_cycle,
+)
 from core.market_intelligence.pod_orchestrator.contracts import (  # noqa: E402
     DEFAULT_BUBBLE_OFFERS_PARQUET,
     DEFAULT_BUBBLE_SHADOW_LEDGER,
@@ -218,6 +223,18 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         default=False,
         help="skip the Phase 4A pure quant Master Brain structural core",
+    )
+    parser.add_argument(
+        "--skip-brain-committee",
+        action="store_true",
+        default=False,
+        help="skip the Phase 4B incremental 3-agent LLM committee",
+    )
+    parser.add_argument(
+        "--force-brain-committee",
+        action="store_true",
+        default=False,
+        help="force the Phase 4B committee round now (bypasses cooldown and research-tick skip)",
     )
     parser.add_argument(
         "--skip-blind-challenger",
@@ -362,6 +379,22 @@ def _load_macro_calendar_eval_context(
         if isinstance(block, Mapping)
     }
     cluster_key = shields.get("active_event_cluster_key")
+    upcoming: list[dict[str, Any]] = []
+    for key in ("upcoming_events", "spotlights", "red_tier1"):
+        candidate = payload.get(key)
+        if isinstance(candidate, list) and candidate:
+            upcoming = [
+                {
+                    "title_fa": str(item.get("title_fa") or item.get("title_en") or ""),
+                    "title_en": str(item.get("title_en") or ""),
+                    "country": str(item.get("country") or ""),
+                    "minutes_to_event": item.get("minutes_to_event"),
+                    "event_epoch": item.get("event_epoch"),
+                }
+                for item in candidate[:6]
+                if isinstance(item, Mapping)
+            ]
+            break
     return {
         "equity_regime_tag": str(equity.get("equity_regime_tag") or ""),
         "shield_by_horizon": shield_modes,
@@ -370,6 +403,7 @@ def _load_macro_calendar_eval_context(
         "active_event_cluster_key": (
             str(cluster_key) if cluster_key else None
         ),
+        "upcoming_macro_events": upcoming,
         "as_of_epoch": as_of_epoch,
     }
 
@@ -595,6 +629,7 @@ def _run_tick(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
         or not bool(getattr(args, "skip_desk_herat", False))
         or not bool(getattr(args, "skip_desk_bubble", False))
         or not bool(getattr(args, "skip_master_brain_4a", False))
+        or not bool(getattr(args, "skip_brain_committee", False))
         or not bool(getattr(args, "skip_eval_ledger", False))
     ):
         try:
@@ -729,6 +764,7 @@ def _run_tick(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
     master_brain_status: dict[str, Any] = {"status": "SKIPPED", "non_binding": True}
     master_brain_error = ""
     master_brain_branches: list[Any] = []
+    brain_synthesis: Any = None
     if (
         not bool(getattr(args, "skip_master_brain_4a", False))
         and (
@@ -779,6 +815,84 @@ def _run_tick(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
             master_brain_error = f"{type(exc).__name__}: {exc}"
             master_brain_status = {"status": "ERROR", "non_binding": True}
 
+    # ---- Phase 4B: incremental 3-agent LLM committee (bounded, fail-open) --
+    # A replay/research tick must never spend a real LLM call, exactly like the
+    # Shadow challenger guard: only --force-brain-committee can override it.
+    brain_committee_status: dict[str, Any] = {"status": "SKIPPED", "non_binding": True}
+    brain_committee_error = ""
+    brain_committee_branches: list[Any] = []
+    if (
+        not bool(getattr(args, "skip_brain_committee", False))
+        and brain_synthesis is not None
+    ):
+        research_tick = getattr(args, "tick_epoch", None) is not None
+        if research_tick and not bool(getattr(args, "force_brain_committee", False)):
+            brain_committee_status = {
+                "status": "SKIPPED_RESEARCH_TICK",
+                "due": False,
+                "trigger_reason": "RESEARCH_TICK",
+                "committee_mode": "SKIPPED_RESEARCH_TICK",
+                "non_binding": True,
+            }
+        else:
+            try:
+                committee_synthesis, brain_committee_branches = (
+                    run_brain_committee_cycle(
+                        brain_4a_synthesis=brain_synthesis,
+                        xau_synthesis=desk_synthesis,
+                        herat_synthesis=herat_synthesis,
+                        bubble_synthesis=bubble_synthesis,
+                        layer1_snapshot=layer1_snapshot,
+                        signals=bus_signals,
+                        macro_calendar_ctx=cal_ctx,
+                        tick_epoch=tick,
+                        clocks=shared_clocks,
+                        committee_db_path=output_dir
+                        / DEFAULT_BRAIN_COMMITTEE_DB.name,
+                        latest_json_path=output_dir
+                        / DEFAULT_MASTER_BRAIN_4B_LATEST_JSON.name,
+                        news_db_path=args.news_db,
+                        eval_ledger_db_path=output_dir
+                        / DEFAULT_V3_EVAL_LEDGER_DB.name,
+                        env_path=str(
+                            getattr(args, "env_path", DEFAULT_NEWS_ENV_PATH)
+                        ),
+                        force=bool(getattr(args, "force_brain_committee", False)),
+                    )
+                )
+                brain_committee_status = {
+                    "status": "OK",
+                    "tick_epoch": int(committee_synthesis.tick_epoch),
+                    "committee_mode": str(committee_synthesis.committee_mode),
+                    "escalated": bool(committee_synthesis.escalated),
+                    "escalation_reasons": list(
+                        committee_synthesis.escalation_reasons
+                    ),
+                    "gemini_fallback_reason": str(
+                        committee_synthesis.gemini_fallback_reason
+                    ),
+                    "horizons": sorted(committee_synthesis.horizons),
+                    "branches": int(len(brain_committee_branches)),
+                    "trust_mode": str(
+                        committee_synthesis.trust.get("trust_mode") or ""
+                    ),
+                    "trust_weights": dict(
+                        committee_synthesis.meta.get("active_weights")
+                        or committee_synthesis.trust.get("weights")
+                        or {}
+                    ),
+                    "agent_status": dict(
+                        committee_synthesis.meta.get("agent_status") or {}
+                    ),
+                    "origin_abshodeh_toman": float(
+                        committee_synthesis.origin_abshodeh_toman
+                    ),
+                    "non_binding": True,
+                }
+            except Exception as exc:  # noqa: BLE001 - the committee never breaks a tick
+                brain_committee_error = f"{type(exc).__name__}: {exc}"
+                brain_committee_status = {"status": "ERROR", "non_binding": True}
+
     if not bool(getattr(args, "skip_eval_ledger", False)):
         try:
             eval_summary = run_eval_ledger_cycle(
@@ -793,6 +907,7 @@ def _run_tick(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
                     *desk_herat_branches,
                     *desk_bubble_branches,
                     *master_brain_branches,
+                    *brain_committee_branches,
                 ],
                 model_bundle_versions={
                     "layer1": str(payload.get("meta_model_version") or ""),
@@ -884,6 +999,10 @@ def _run_tick(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
             **master_brain_status,
             "error": master_brain_error,
         },
+        "brain_committee_4b": {
+            **brain_committee_status,
+            "error": brain_committee_error,
+        },
         "macro_calendar": {
             "equity_regime_tag": cal_ctx.get("equity_regime_tag") or None,
             "shield_by_horizon": cal_ctx.get("shield_by_horizon") or {},
@@ -899,6 +1018,7 @@ def _run_tick(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
             str(output_dir / DEFAULT_DESK_HERAT_LATEST_JSON.name),
             str(output_dir / DEFAULT_DESK_BUBBLE_LATEST_JSON.name),
             str(output_dir / DEFAULT_MASTER_BRAIN_4A_LATEST_JSON.name),
+            str(output_dir / DEFAULT_MASTER_BRAIN_4B_LATEST_JSON.name),
             str(output_dir / DEFAULT_V3_EVAL_LATEST_JSON.name),
         ],
     }

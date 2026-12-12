@@ -149,8 +149,11 @@ DEFAULT_MATCHED_COMPARISONS: tuple[tuple[str, str], ...] = (
     ("quant_core_4a", "unchanged_zero_dist"),
     ("quant_core_4a", "v2_anchor"),
     ("quant_core_4a", "p2_shadow"),
+    ("brain_plus_luna", "quant_core_4a"),
+    ("brain_plus_haiku", "quant_core_4a"),
     ("brain_final_4b", "quant_core_4a"),
     ("brain_final_4b", "brain_no_gemini_escalated"),
+    ("brain_final_4b", "v2_main_scenario"),
 )
 
 #: Fallback Gaussian sigma (bps) for the empirical zero-distribution branch.
