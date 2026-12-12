@@ -159,3 +159,4 @@ deploy/monitoring/.env.monitoring.local
 # Content below this directory is never committed and must follow retention rules.
 /.local/
 /.cline-runs/
+/herat-gold-charts-*/
