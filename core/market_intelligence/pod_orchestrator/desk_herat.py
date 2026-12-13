@@ -147,7 +147,9 @@ HERAT_DESK_DEFAULT_PRIORS: dict[str, Any] = {
     "pattern_per_code_bps": {"30m": 3.5, "60m": 5.5, "240m": 8.0},
     "rt_news_bps_scale": {"30m": 26.0, "60m": 40.0, "240m": 62.0},
     "rt_news_cap_bps": {"30m": 22.0, "60m": 35.0, "240m": 55.0},
-    "fused_shrinkage": {"30m": 0.78, "60m": 0.88, "240m": 1.00},
+    "branch_prior_weights": {"ta": 1.0, "pattern_usdt": 0.30, "news": 0.35},
+    "carry_baseline_min_pairs": 48,
+    "fused_shrinkage": {"30m": 0.72, "60m": 0.85, "240m": 1.00},
     "reopen_fallback_sigma_bps": {"30m": 32.0, "60m": 44.0, "240m": 65.0},
     "overlap_haircut": 0.50,
     "overlap_window_min": 20.0,
@@ -949,6 +951,7 @@ def load_herat_orderflow_spreads_from_db(
     *,
     origin_bar_epoch: int,
     today_max_age_sec: int = 7_200,
+    carry_baseline_min_pairs: int = 48,
 ) -> dict[str, Any]:
     """Strictly causal Branch-2 fallback: spreads, order flow and USDT lead-lag.
 
@@ -963,6 +966,10 @@ def load_herat_orderflow_spreads_from_db(
         "source": "OHLCV_DB_FALLBACK",
         "tom_minus_cash_bps": 0.0,
         "tom_minus_today_bps": 0.0,
+        "carry_baseline_tom_cash_bps": 0.0,
+        "carry_baseline_tom_today_bps": 0.0,
+        "carry_tom_cash_pairs": 0,
+        "carry_tom_today_pairs": 0,
         "today_age_sec": None,
         "all3_log_buy_sell_1h": 0.0,
         "tom_cvd_1h_z": 0.0,
@@ -1048,11 +1055,48 @@ def load_herat_orderflow_spreads_from_db(
                 end_epoch=last_tom_epoch,
             )
 
+    tom_by_ep = {
+        int(bar["close_epoch"]): float(bar["close"])
+        for bar in tom
+        if float(bar["close"]) > 0.0
+    }
+    tc_spreads: list[float] = []
+    for bar in cash:
+        ep = int(bar["close_epoch"])
+        c_val = float(bar["close"])
+        if ep in tom_by_ep and c_val > 0.0:
+            val = log_return_bps(c_val, tom_by_ep[ep])
+            if val is not None and abs(val) <= 400.0:
+                tc_spreads.append(float(val))
+    tt_spreads: list[float] = []
+    for bar in today:
+        ep = int(bar["close_epoch"])
+        t_val = float(bar["close"])
+        if ep in tom_by_ep and t_val > 0.0:
+            val = log_return_bps(t_val, tom_by_ep[ep])
+            if val is not None and abs(val) <= 400.0:
+                tt_spreads.append(float(val))
+    min_pairs = max(int(carry_baseline_min_pairs), 1)
+    carry_tc = (
+        round(float(statistics.median(tc_spreads)), 3)
+        if len(tc_spreads) >= min_pairs
+        else 0.0
+    )
+    carry_tt = (
+        round(float(statistics.median(tt_spreads)), 3)
+        if len(tt_spreads) >= min_pairs
+        else 0.0
+    )
+
     return {
         "available": True,
         "source": "OHLCV_DB_FALLBACK",
         "tom_minus_cash_bps": round(float(tom_minus_cash), 3),
         "tom_minus_today_bps": round(float(tom_minus_today), 3),
+        "carry_baseline_tom_cash_bps": float(carry_tc),
+        "carry_baseline_tom_today_bps": float(carry_tt),
+        "carry_tom_cash_pairs": int(len(tc_spreads)),
+        "carry_tom_today_pairs": int(len(tt_spreads)),
         "today_age_sec": today_age,
         "all3_log_buy_sell_1h": float(all3),
         "tom_cvd_1h_z": float(tom_cvd_z),
@@ -1651,8 +1695,12 @@ def _build_herat_pattern_usdt_branch(
     )
     tom_minus_cash = _f(evidence.get("tom_minus_cash_bps"))
     tom_minus_today = _f(evidence.get("tom_minus_today_bps"))
-    spread_bps = _clip(0.18 * tom_minus_cash, -8.0, 8.0)
-    spread_bps += _clip(0.12 * tom_minus_today, -5.0, 5.0) if today_ok else 0.0
+    carry_tc = _f((db_spreads or {}).get("carry_baseline_tom_cash_bps"), 0.0)
+    carry_tt = _f((db_spreads or {}).get("carry_baseline_tom_today_bps"), 0.0)
+    tom_minus_cash_excess = tom_minus_cash - carry_tc
+    tom_minus_today_excess = tom_minus_today - carry_tt
+    spread_bps = _clip(0.18 * tom_minus_cash_excess, -8.0, 8.0)
+    spread_bps += _clip(0.12 * tom_minus_today_excess, -5.0, 5.0) if today_ok else 0.0
     spread_bps = _clip(spread_bps, -13.0, 13.0)
 
     orderflow_raw = (
@@ -1729,6 +1777,10 @@ def _build_herat_pattern_usdt_branch(
             "today_age_sec": None if today_age is None else int(today_age),
             "tom_minus_cash_bps": round(float(tom_minus_cash), 3),
             "tom_minus_today_bps": round(float(tom_minus_today), 3),
+            "carry_baseline_tom_cash_bps": round(float(carry_tc), 3),
+            "carry_baseline_tom_today_bps": round(float(carry_tt), 3),
+            "tom_minus_cash_excess_bps": round(float(tom_minus_cash_excess), 3),
+            "tom_minus_today_excess_bps": round(float(tom_minus_today_excess), 3),
             "usdt_overnight_gap_bps": round(
                 float(evidence.get("usdt_overnight_gap_bps") or 0.0), 3
             ),
@@ -2028,25 +2080,36 @@ def _detect_shared_drivers(
 
 def _weighted_precision(
     cores: Mapping[str, Mapping[str, Any]],
+    *,
+    priors: Mapping[str, Any] | None = None,
 ) -> tuple[float, float]:
-    """``(weighted_mean, inv_var_total)`` incorporating news quality weighting."""
+    """``(weighted_mean, inv_var_total)`` with branch priors and news quality."""
 
-    inv_total = 0.0
+    raw_weights = dict((priors or {}).get("branch_prior_weights") or {})
+    raw_inv_total = 0.0
+    w_inv_total = 0.0
     weighted = 0.0
     for name, core in cores.items():
+        prior_w = _clip(_f(raw_weights.get(str(name)), 1.0), 0.05, 2.0)
         quality = _news_quality(core.get("meta") or {}) if str(name) == "news" else 1.0
-        inv_var = quality / max(float(core["sigma"]) ** 2, 64.0)
-        inv_total += inv_var
-        weighted += float(core["p50"]) * inv_var
-    if inv_total <= 0.0:
+        raw_inv_var = 1.0 / max(float(core["sigma"]) ** 2, 64.0)
+        w_inv_var = prior_w * quality * raw_inv_var
+        raw_inv_total += raw_inv_var
+        w_inv_total += w_inv_var
+        weighted += float(core["p50"]) * w_inv_var
+    if w_inv_total <= 0.0:
         return (0.0, 0.0)
-    return (weighted / inv_total, inv_total)
+    return (weighted / w_inv_total, raw_inv_total)
 
 
-def _weighted_mean(cores: Mapping[str, Mapping[str, Any]]) -> float:
-    """Inverse-variance weighted mean of the supplied branch cores."""
+def _weighted_mean(
+    cores: Mapping[str, Mapping[str, Any]],
+    *,
+    priors: Mapping[str, Any] | None = None,
+) -> float:
+    """Prior- and precision-weighted mean of the supplied branch cores."""
 
-    return _weighted_precision(cores)[0]
+    return _weighted_precision(cores, priors=priors)[0]
 
 
 def _herat_core_fusion(
@@ -2175,7 +2238,7 @@ def _herat_core_fusion(
             and occurred
             and tape_confirmed > 0
         ):
-            weighted_others = _weighted_mean(others)
+            weighted_others = _weighted_mean(others, priors=priors)
             return {
                 "available": True,
                 "mode": "FUSED_SHOCK_OVERRIDE",
@@ -2193,7 +2256,7 @@ def _herat_core_fusion(
             or denied_only
             or (priced_in > 0 and tape_confirmed == 0)
         ):
-            weighted_others = _weighted_mean(others)
+            weighted_others = _weighted_mean(others, priors=priors)
             return {
                 "available": True,
                 "mode": "FUSED_NOISE_FILTERED",
@@ -2213,7 +2276,7 @@ def _herat_core_fusion(
         return {
             "available": True,
             "mode": "FUSED_CONFLICT_SHRUNK",
-            "p50": 0.60 * _weighted_mean(cores),
+            "p50": 0.60 * _weighted_mean(cores, priors=priors),
             "sigma": max(float(v["sigma"]) for v in cores.values()) * conflict_mult,
             "confidence": _clip(
                 min(float(v["conf"]) for v in cores.values()) * 0.90, 0.0, 0.90
@@ -2227,7 +2290,7 @@ def _herat_core_fusion(
         signs = {1 if float(v["p50"]) > 0.0 else -1 for v in active.values()}
         aligned = len(signs) == 1
     if aligned:
-        mean_val, inv_total = _weighted_precision(active)
+        mean_val, inv_total = _weighted_precision(active, priors=priors)
         min_sigma = min(float(v["sigma"]) for v in active.values())
         precision_sigma = math.sqrt(1.0 / max(inv_total, 1e-9))
         return {
@@ -2243,15 +2306,15 @@ def _herat_core_fusion(
             "conflict_score": round(float(conflict), 4),
         }
 
-    # Quiet / neutral auxiliary branch(es): keep the informative branch's sharp
-    # sigma instead of artificially inflating the band by 1.10x.
+    # Quiet / neutral branches: keep quiet ``ta`` inside the weighted mean so
+    # auxiliary branches cannot hijack 100% of the verdict, and preserve sharp sigma.
     pool = active or cores
     return {
         "available": True,
-        "mode": "FUSED_3WAY_ALIGNED" if len(pool) >= 3 else "FUSED_2WAY_ALIGNED",
-        "p50": _weighted_mean(pool),
+        "mode": "FUSED_3WAY_ALIGNED" if len(cores) >= 3 else "FUSED_2WAY_ALIGNED",
+        "p50": _weighted_mean(cores, priors=priors),
         "sigma": max(float(v["sigma"]) for v in pool.values()),
-        "confidence": _clip(max(float(v["conf"]) for v in pool.values()), 0.0, 0.90),
+        "confidence": _clip(max(float(v["conf"]) for v in cores.values()), 0.0, 0.90),
         "conflict_score": round(float(conflict), 4),
     }
 def _herat_decision_gate(
@@ -2629,6 +2692,9 @@ def synthesize_herat_desk(
                 ohlcv_db_path,
                 origin_bar_epoch=origin,
                 today_max_age_sec=int(today_max_age),
+                carry_baseline_min_pairs=int(
+                    _f(resolved_priors.get("carry_baseline_min_pairs"), 48)
+                ),
             )
         if origin not in move_cache:
             move_cache[origin] = load_recent_series_move_bps(

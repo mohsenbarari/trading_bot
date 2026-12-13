@@ -1336,4 +1336,74 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertEqual(no_offer.status, "DEGRADED")
         self.assertFalse(no_offer.meta["bubble_component_usable"])
 
+    def test_jensen_correction_eliminates_asymmetric_beta_phantom_drift(self) -> None:
+        xau, herat, _ = _default_desks(xau_p50=0.0, herat_p50=0.0)
+        asym_bubble = _bubble_synthesis(
+            beta_up=-0.75, beta_down=-0.10, flat_bps=0.0, uncond_bps=0.0
+        )
+        synthesis = _synthesize(
+            self.tick,
+            xau=xau,
+            herat=herat,
+            bubble=asym_bubble,
+            priors={
+                "mc_paths": 2000,
+                "abstain_mean_shrinkage": {"30m": 1.0, "60m": 1.0, "240m": 1.0},
+            },
+        )
+        for horizon, verdict in synthesis.horizons.items():
+            self.assertLess(
+                abs(verdict.factor_means_bps["delta_bubble_bps"]), 1.5, horizon
+            )
+            self.assertEqual(
+                verdict.factor_means_bps["max_path_identity_err_bps"], 0.0, horizon
+            )
+            self.assertLess(
+                verdict.meta["jensen_delta_bubble_correction_bps"], -3.0, horizon
+            )
+
+    def test_abstain_mean_shrinkage_damps_p50_while_preserving_identity_and_probs(
+        self,
+    ) -> None:
+        # Small factor tilts (below 1.5 * deadband) -> NO_DIRECTIONAL_EDGE -> ABSTAIN
+        xau, herat, _ = _default_desks(xau_p50=2.0, herat_p50=2.0)
+        bubble = _bubble_synthesis(beta_up=-0.42, beta_down=-0.42, flat_bps=2.0)
+        undamped = _synthesize(
+            self.tick,
+            xau=xau,
+            herat=herat,
+            bubble=bubble,
+            priors={"abstain_mean_shrinkage": {"30m": 1.0, "60m": 1.0, "240m": 1.0}},
+        )
+        damped = _synthesize(
+            self.tick,
+            xau=xau,
+            herat=herat,
+            bubble=bubble,
+        )
+        for horizon in HORIZONS:
+            u_v = undamped.horizons[horizon]
+            d_v = damped.horizons[horizon]
+            self.assertIn(d_v.quant_branch.decision_state, ("ABSTAIN", "CALL_RANGE"))
+            self.assertTrue(d_v.meta["abstain_mean_damped"], horizon)
+            self.assertLess(
+                abs(d_v.quant_branch.p50_bps), abs(u_v.quant_branch.p50_bps), horizon
+            )
+            self.assertEqual(
+                d_v.factor_means_bps["max_path_identity_err_bps"], 0.0, horizon
+            )
+            self.assertAlmostEqual(
+                sum(d_v.paths_bps) / len(d_v.paths_bps),
+                d_v.factor_means_bps["abshodeh_bps"],
+                places=2,
+            )
+            self.assertAlmostEqual(
+                d_v.quant_branch.prob_up
+                + d_v.quant_branch.prob_range
+                + d_v.quant_branch.prob_down,
+                1.0,
+                places=9,
+            )
+
+
 

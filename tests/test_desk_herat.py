@@ -1513,6 +1513,82 @@ class AuditRegressionTests(unittest.TestCase):
         # Calm 2 bps 5m bars * sqrt(48) ≈ 14 bps, NOT ~350 bps from the overnight jump!
         self.assertLess(sigma, 30.0)
 
+    def test_carry_baseline_neutralizes_constant_tom_minus_cash_premium(
+        self,
+    ) -> None:
+        tick = _utc(2026, 12, 15, 10, 0)
+        cash_price = HERAT_TOMAN * math.exp(-50.0 / 10_000.0)
+        today_price = HERAT_TOMAN * math.exp(-20.0 / 10_000.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            ohlcv = Path(tmp) / "ohlcv.sqlite3"
+            bars: list[tuple[str, int, float, float, float]] = []
+            for idx in range(60):
+                close_epoch = tick - 300 * (60 - idx)
+                bars.append(_herat_bar(close_epoch, HERAT_TOMAN))
+                bars.append((dh.HERAT_CASH_SERIES, close_epoch, cash_price, 10.0, 10.0))
+                bars.append((dh.HERAT_TODAY_SERIES, close_epoch, today_price, 10.0, 10.0))
+                bars.append((dh.USDT_SERIES, close_epoch, 42_000.0, 10.0, 10.0))
+            _create_ohlcv(ohlcv, bars)
+            # Case A: OHLCV DB fallback
+            fallback_syn = dh.synthesize_herat_desk(
+                _iran_news_signals(tick, effective=0.0),
+                tick_epoch=tick,
+                clocks=_clocks(tick),
+                ohlcv_db_path=ohlcv,
+                ta_snapshot_path=None,
+            ).horizons["60m"].pattern_usdt_branch
+            # Case B: HERAT_POD signals carrying raw +50/+20 bps spreads
+            pod_syn = dh.synthesize_herat_desk(
+                _herat_pod_signals(
+                    tick,
+                    ta_v1_ens_bps=0.0,
+                    tom_minus_cash_bps=50.0,
+                    tom_minus_today_bps=20.0,
+                ),
+                tick_epoch=tick,
+                clocks=_clocks(tick),
+                ohlcv_db_path=ohlcv,
+                ta_snapshot_path=None,
+            ).horizons["60m"].pattern_usdt_branch
+
+        for branch in (fallback_syn, pod_syn):
+            self.assertAlmostEqual(
+                branch.meta["carry_baseline_tom_cash_bps"], 50.0, delta=0.5
+            )
+            self.assertAlmostEqual(
+                branch.meta["carry_baseline_tom_today_bps"], 20.0, delta=0.5
+            )
+            self.assertAlmostEqual(
+                branch.meta["tom_minus_cash_excess_bps"], 0.0, delta=0.5
+            )
+            self.assertAlmostEqual(
+                branch.meta["tom_minus_today_excess_bps"], 0.0, delta=0.5
+            )
+            self.assertAlmostEqual(branch.meta["spread_bps"], 0.0, delta=0.2)
+
+    def test_quiet_ta_is_retained_and_prior_weights_limit_auxiliary_drift(
+        self,
+    ) -> None:
+        tick = _utc(2026, 12, 15, 10, 0)
+        # Quiet TA (+0.5 bps) + Pattern/USDT (+10.0 bps via behavioral patterns)
+        verdict = dh.synthesize_herat_desk(
+            _herat_pod_signals(
+                tick,
+                ta_v1_ens_bps=0.5,
+                patterns=[
+                    {"code": "bull_all3_buy_dominance"},
+                    {"code": "bull_poshtkhati_momentum"},
+                ],
+            ),
+            tick_epoch=tick,
+            clocks=_clocks(tick),
+            ta_snapshot_path=None,
+        ).horizons["60m"]
+        self.assertGreater(abs(verdict.pattern_usdt_branch.p50_bps), 8.0)
+        self.assertLess(abs(verdict.ta_branch.p50_bps), 2.0)
+        # Quiet TA must NOT be dropped: branch_prior_weights keeps fused p50 < 4 bps.
+        self.assertLess(abs(verdict.fused_branch.p50_bps), 4.0)
+
 
 if __name__ == "__main__":
     unittest.main()

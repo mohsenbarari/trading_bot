@@ -109,6 +109,8 @@ MASTER_BRAIN_4A_DEFAULT_PRIORS: dict[str, Any] = {
     "flat_conviction_prob_threshold": 0.50,
     "flat_max_desk_conflict": 0.45,
     "reopen_call_z_threshold": 1.0,
+    "abstain_mean_shrinkage": {"30m": 0.35, "60m": 0.50, "240m": 0.45},
+    "abstain_shrink_max_factor_mult": 1.5,
     # Safety guard on extreme simulated Abshodeh quantiles (bps).
     "abshodeh_cap_bps": {"30m": 120.0, "60m": 180.0, "240m": 320.0},
     "experimental_prior": True,
@@ -1486,23 +1488,44 @@ def _synthesize_horizon(
 
 
     # ---- Exact path-level identity r_A = r_X + r_H + DeltaB ---------------
-    paths: list[float] = []
     xau_paths: list[float] = []
     herat_paths: list[float] = []
     parity_paths: list[float] = []
-    bubble_paths: list[float] = []
-    max_identity_err = 0.0
+    raw_delta_means: list[float] = []
+    eps_b_draws: list[float] = []
     for eps_x, eps_h, eps_b in residuals:
         r_x = 0.0 if not xau_usable else xau_mu + float(eps_x)
         r_h = 0.0 if not herat_usable else herat_mu + float(eps_h)
         parity = r_x + r_h
         delta_mean, _ = predict_conditional_delta_bubble(bubble_verdict, parity)
-        r_b = float(delta_mean) + float(eps_b)
-        r_a = r_x + r_h + r_b
-        max_identity_err = max(max_identity_err, abs(r_a - (r_x + r_h + r_b)))
         xau_paths.append(r_x)
         herat_paths.append(r_h)
         parity_paths.append(parity)
+        raw_delta_means.append(float(delta_mean))
+        eps_b_draws.append(float(eps_b))
+
+    expected_parity_mean = (
+        (0.0 if not xau_usable else float(xau_mu))
+        + (0.0 if not herat_usable else float(herat_mu))
+    )
+    target_delta_mean, _ = predict_conditional_delta_bubble(
+        bubble_verdict, expected_parity_mean
+    )
+    jensen_correction = (
+        (statistics.fmean(raw_delta_means) - float(target_delta_mean))
+        if raw_delta_means
+        else 0.0
+    )
+
+    paths: list[float] = []
+    bubble_paths: list[float] = []
+    max_identity_err = 0.0
+    for r_x, r_h, d_mean, eps_b in zip(
+        xau_paths, herat_paths, raw_delta_means, eps_b_draws
+    ):
+        r_b = (d_mean - jensen_correction) + eps_b
+        r_a = r_x + r_h + r_b
+        max_identity_err = max(max_identity_err, abs(r_a - (r_x + r_h + r_b)))
         bubble_paths.append(r_b)
         paths.append(r_a)
 
@@ -1590,6 +1613,67 @@ def _synthesize_horizon(
         )
 
 
+    shrink_s = _clip(
+        _prior_map(priors, "abstain_mean_shrinkage").get(key, 1.0), 0.10, 1.0
+    )
+    max_factor_mult = _f(priors.get("abstain_shrink_max_factor_mult"), 1.5)
+    strong_factor = max(
+        abs(xau_mu) if xau_usable else 0.0,
+        abs(herat_mu) if herat_usable else 0.0,
+    ) > max_factor_mult * abs(deadband)
+    abstain_mean_damped = False
+    applied_shrinkage = 1.0
+    if (
+        decision_state in ("ABSTAIN", "CALL_RANGE")
+        and shrink_s < 1.0
+        and not strong_factor
+        and paths
+    ):
+        drop = 1.0 - shrink_s
+        mean_x = statistics.fmean(xau_paths) if xau_usable and xau_paths else 0.0
+        mean_h = statistics.fmean(herat_paths) if herat_usable and herat_paths else 0.0
+        mean_b = statistics.fmean(bubble_paths) if bubble_paths else 0.0
+        if xau_usable:
+            xau_paths = [val - drop * mean_x for val in xau_paths]
+        if herat_usable:
+            herat_paths = [val - drop * mean_h for val in herat_paths]
+        bubble_paths = [val - drop * mean_b for val in bubble_paths]
+        parity_paths = [rx + rh for rx, rh in zip(xau_paths, herat_paths)]
+        paths = [
+            rx + rh + rb for rx, rh, rb in zip(xau_paths, herat_paths, bubble_paths)
+        ]
+        max_identity_err = max(
+            (
+                abs(ra - (rx + rh + rb))
+                for ra, rx, rh, rb in zip(paths, xau_paths, herat_paths, bubble_paths)
+            ),
+            default=0.0,
+        )
+        factor_means = {
+            "xau_bps": _mean(xau_paths),
+            "herat_bps": _mean(herat_paths),
+            "parity_bps": _mean(parity_paths),
+            "delta_bubble_bps": _mean(bubble_paths),
+            "abshodeh_bps": _mean(paths),
+            "max_path_identity_err_bps": round(max_identity_err, 9),
+        }
+        distribution = recompute_distribution_from_shifted_paths(
+            paths,
+            shift_bps=0.0,
+            deadband_bps=deadband,
+            origin_abshodeh_toman=origin,
+            cap_bps=cap_bps,
+        )
+        p10 = round(float(distribution["p10_bps"]), 3)
+        p50 = round(float(distribution["p50_bps"]), 3)
+        p90 = round(float(distribution["p90_bps"]), 3)
+        prob_up = float(distribution["prob_up"])
+        prob_range = float(distribution["prob_range"])
+        prob_down = float(distribution["prob_down"])
+        std_bps = float(distribution["std_bps"])
+        abstain_mean_damped = True
+        applied_shrinkage = round(float(shrink_s), 4)
+
     bubble_usable = bool(bubble_verdict is not None and offer_available)
     horizon_status = (
         "OK"
@@ -1628,6 +1712,9 @@ def _synthesize_horizon(
                 "delta_bubble": round(target_sigmas[2], 3),
             },
             "empirical_residual_sigmas_bps": dict(emp_sigmas),
+            "jensen_delta_bubble_correction_bps": round(float(jensen_correction), 4),
+            "abstain_mean_damped": bool(abstain_mean_damped),
+            "abstain_mean_shrinkage": float(applied_shrinkage),
             "xau_component_usable": bool(xau_usable),
             "herat_component_usable": bool(herat_usable),
             "bubble_component_usable": bool(bubble_usable),
