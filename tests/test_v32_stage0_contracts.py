@@ -1202,7 +1202,6 @@ class V32Stage0HarnessProfileTests(unittest.TestCase):
         self.assertEqual(
             set(harness.OUTSTANDING_ADAPTERS),
             {
-                "wave2_challengers",
                 "holdout_release_evidence",
             },
         )

@@ -2067,11 +2067,14 @@ def run_4a_trajectory_cycle(
         decision = decision_map[horizon]
         if abstain_reason is None:
             base = ensemble.horizon(horizon).quantiles_bps
-            center = float(base["P50"])
-            requested = {
-                key: center + widening_factor * (float(base[key]) - center)
-                for key in QUANTILE_KEYS
-            }
+            if widening_factor == 1.0:
+                requested = dict(base)
+            else:
+                center = float(base["P50"])
+                requested = {
+                    key: center + widening_factor * (float(base[key]) - center)
+                    for key in QUANTILE_KEYS
+                }
         else:
             requested = {key: 0.0 for key in QUANTILE_KEYS}
         quantiles = validate_quantiles(requested) or {}

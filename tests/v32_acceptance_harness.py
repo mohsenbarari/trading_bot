@@ -1,10 +1,12 @@
-"""Fail-closed dual-profile acceptance harness for POD V3.2 Stages 0-3.
+"""Fail-closed dual-profile acceptance harness for POD V3.2 Stages 0-4.
 
 ``--profile self-test`` must exit ``0`` only when the real Stage 0 contract
 tests, the real Stage 1 foundation tests, the real Stage 2 pillar/OOF tests, the
-real Stage 3 4A/4B tests and every injected failure probe pass.
-``--profile full`` must exit ``1`` while any Stage 4-5 adapter is outstanding so
-a stub or partial implementation can never pass a release profile.
+real Stage 3 4A/4B tests, the real Stage 4 wave-2 challenger tests and every
+injected failure probe pass.
+``--profile full`` must exit ``1`` while the Stage 5 holdout adapter is
+outstanding so a stub or partial implementation can never pass a release
+profile.
 
 The harness performs no network, model, message, store or feature-flag action.
 """
@@ -67,6 +69,9 @@ from core.market_intelligence.pod_v32 import (  # noqa: E402
 )
 from core.market_intelligence.pod_v32 import sim_4a as v32_sim  # noqa: E402
 from core.market_intelligence.pod_v32 import arb_4b as v32_arb  # noqa: E402
+from core.market_intelligence.pod_v32 import wave2_leadlag as v32_leadlag  # noqa: E402
+from core.market_intelligence.pod_v32 import wave2_memory_cal as v32_memory  # noqa: E402
+from core.market_intelligence.pod_v32 import wave2_ttm as v32_ttm  # noqa: E402
 
 STAGE0_TEST_CASE_CLASS = "V32Stage0ContractTests"
 MIN_STAGE0_CONTRACT_TESTS = 25
@@ -76,6 +81,8 @@ STAGE2_TEST_CASE_CLASS = "V32Stage2PillarsAndOOFTests"
 MIN_STAGE2_PILLAR_TESTS = 24
 STAGE3_TEST_CASE_CLASS = "V32Stage3TrajectoryAndCommitteeTests"
 MIN_STAGE3_4A_4B_TESTS = 24
+STAGE4_TEST_CASE_CLASS = "V32Stage4Wave2ChallengersTests"
+MIN_STAGE4_WAVE2_TESTS = 24
 CLI_PATH = Path(__file__).resolve()
 
 STATUS_IMPLEMENTED = "IMPLEMENTED_AND_VERIFIED"
@@ -225,9 +232,26 @@ STAGE_REGISTRY: tuple[StageSpec, ...] = (
     StageSpec(
         stage=4,
         name="Independent additions and challengers",
-        status=STATUS_OUTSTANDING,
+        status=STATUS_IMPLEMENTED,
         adapters=("wave2_challengers",),
-        items=(),
+        items=(
+            StageItem(
+                "dual_endpoint_leadlag_and_outage_guard",
+                "causal 5m dual-endpoint returns, 48,900s outage masking, mid-session vs reopen separation",
+            ),
+            StageItem(
+                "soft_shrinkage_memory_and_staged_calibration",
+                "exact-settlement paired memory with integrity/policy halts plus 40/120 session-gated calibration",
+            ),
+            StageItem(
+                "regime_dispersion_and_watchdog_escalation",
+                "CONTEXT-only dispersion plus WATCHDOG states with zero numeric quantile authority",
+            ),
+            StageItem(
+                "granite_ttm_240m_prefix_freeze",
+                "intraday-only 240m TTM with bit-for-bit steps 0..11/30m/60m freeze and four-cell parity",
+            ),
+        ),
     ),
     StageSpec(
         stage=5,
@@ -1373,6 +1397,401 @@ def _check_t4b_collective_cap_and_late_response_rejected() -> None:
         )
 
 
+# ---------------------------------------------------------------------------
+# Stage 4 fail-closed meta-checks (wave-2 challengers)
+# ---------------------------------------------------------------------------
+
+
+def _w2_ttm_fixture(n_paths: int = 4):
+    cycle = _cycle("cycle-w2-ttm", _ORIGIN - 600)
+    decisions = {
+        horizon: DecisionSpec(
+            decision_id=f"dec-w2-ttm-{horizon}",
+            cycle_id="cycle-w2-ttm",
+            horizon_minutes=horizon,
+            origin_close_epoch=_ORIGIN,
+            target_close_epoch=_ORIGIN + 60 * horizon,
+            decision_deadline_epoch=_ORIGIN + 300,
+        )
+        for horizon in (30, 60, 240)
+    }
+    all_open = (True,) * v32_sim.STEPS_PER_TRAJECTORY
+    masks = v32_sim.VenueStepMasks(
+        xau_open=all_open, herat_open=all_open, tehran_open=all_open
+    )
+    origin = v32_sim.OriginPrices(2400.0, 300000.0, 400000.0)
+    curve = v32_sim.ConditionalBubbleCurve(
+        flat_p50_bps=0.0, beta_up=-0.4, beta_down=-0.4
+    )
+    grid = v32_sim.SharedLatentGrid(
+        "cycle-w2-ttm", _ORIGIN, n_paths, "stage4-meta"
+    )
+    innovations = v32_sim.gaussian_fallback(
+        grid, ((4.0, 0.0, 0.0), (0.0, 4.0, 0.0), (0.0, 0.0, 0.5))
+    )
+    return cycle, decisions, masks, origin, curve, innovations
+
+
+def _w2_ttm_config(**overrides) -> "v32_ttm.TtmChallengerConfig":
+    values = dict(
+        enabled=True,
+        session_state=v32_ttm.TTM_SESSION_INTRADAY,
+        mode=v32_ttm.TTM_MODE_POST60_CONTINUATION,
+        horizon_minutes=240,
+        shift_240m_bps=30.0,
+    )
+    values.update(overrides)
+    return v32_ttm.TtmChallengerConfig(**values)
+
+
+def _check_w2_leadlag_48900s_gap_masked_and_excluded_from_reopen() -> None:
+    usdt = [
+        v32_leadlag.AssetBarPoint(t, t, 100.0) for t in (0, 48600, 48900)
+    ]
+    herat = [
+        v32_leadlag.AssetBarPoint(0, 0, 100.0),
+        v32_leadlag.AssetBarPoint(48900, 48900, 101.0),
+    ]
+    usdt_return = v32_leadlag.compute_dual_endpoint_return(
+        usdt, query_epoch=48900, information_cutoff_epoch=48900
+    )
+    herat_return = v32_leadlag.compute_dual_endpoint_return(
+        herat, query_epoch=48900, information_cutoff_epoch=48900
+    )
+    if usdt_return.is_missing or usdt_return.return_bps != 0.0:
+        raise HarnessFailure(
+            "POISON_NOT_DETECTED", "USDT 5m return was not exactly 0.0"
+        )
+    if not (
+        herat_return.is_missing
+        and herat_return.return_bps is None
+        and herat_return.missing_reason
+        == v32_leadlag.MISSING_STALE_START_ENDPOINT
+        and herat_return.actual_elapsed_sec == 48900
+    ):
+        raise HarnessFailure(
+            "POISON_NOT_DETECTED",
+            f"HERAT outage not masked: {herat_return}",
+        )
+    catchup = v32_leadlag.compute_catchup_usdt_minus_herat_5m(
+        usdt_return, herat_return
+    )
+    if not catchup.is_missing or catchup.catchup_bps is not None:
+        raise HarnessFailure(
+            "POISON_NOT_DETECTED",
+            f"catchup leaked across 48,900s outage: {catchup}",
+        )
+    gap = v32_leadlag.classify_gap_event("HERAT_FX", 0, 48900)
+    if gap.classification != v32_leadlag.GAP_GENUINE_REOPEN:
+        raise HarnessFailure(
+            "POISON_NOT_DETECTED", f"spanned closure classified {gap.classification}"
+        )
+    missing_selector = v32_leadlag.filter_reopen_jump_samples(
+        [v32_leadlag.ReopenJumpSample("HERAT_FX", 0, 48900, None, gap)]
+    )
+    if missing_selector.included:
+        raise HarnessFailure(
+            "POISON_NOT_DETECTED", "missing-return sample entered reopen estimation"
+        )
+    outage = v32_leadlag.classify_gap_event("HERAT_FX", 48600, 50100)
+    if outage.classification != v32_leadlag.GAP_MID_SESSION_OUTAGE:
+        raise HarnessFailure(
+            "POISON_NOT_DETECTED", f"mid-session gap classified {outage.classification}"
+        )
+    outage_selector = v32_leadlag.filter_reopen_jump_samples(
+        [v32_leadlag.ReopenJumpSample("HERAT_FX", 48600, 50100, 12.0, outage)]
+    )
+    if outage_selector.included:
+        raise HarnessFailure(
+            "POISON_NOT_DETECTED", "mid-session outage sample entered reopen estimation"
+        )
+
+
+def _check_w2_memory_zero_support_disabled_and_integrity_halt_unbypassable() -> None:
+    capabilities = resolve_capability_grant(
+        ("center",), declared_capabilities=("center",)
+    )
+    engine = v32_memory.CanonicalMemoryEngine(capabilities=capabilities)
+    decision = engine.evaluate([], cutoff_epoch=_ORIGIN)
+    if (
+        decision.enabled
+        or decision.reliability_weight != 0.0
+        or decision.status != v32_memory.STATUS_DISABLED_INSUFFICIENT
+    ):
+        raise HarnessFailure(
+            "POISON_NOT_DETECTED", f"zero support memory state {decision}"
+        )
+    halted = v32_memory.CanonicalMemoryEngine(
+        min_pairs=5,
+        min_sessions=2,
+        soft_floor=0.15,
+        data_integrity_halt=True,
+        capabilities=capabilities,
+    )
+    rows = [
+        v32_memory.PairedSettledOutcome(
+            f"halt-{index}",
+            "slow",
+            _ORIGIN - 5000,
+            _ORIGIN - 4700,
+            _ORIGIN - 4600,
+            "EXACT",
+            True,
+            f"session-{index % 10}",
+            f"cluster-{index % 3}",
+            1.0,
+            10.0,
+            1.0,
+        )
+        for index in range(40)
+    ]
+    decision = halted.evaluate(rows, cutoff_epoch=_ORIGIN)
+    if (
+        decision.enabled
+        or decision.reliability_weight != 0.0
+        or decision.status != v32_memory.STATUS_HALTED_INTEGRITY
+    ):
+        raise HarnessFailure(
+            "POISON_NOT_DETECTED",
+            f"soft floor bypassed the integrity halt: {decision}",
+        )
+
+
+def _w2_calibration_rows(per_session: int, sessions: int, *, varying: bool):
+    rows = []
+    for session in range(sessions):
+        for index in range(per_session):
+            residual = (
+                float(((session + index) % 9) - 4) * 3.0 if varying else 5.0
+            )
+            rows.append(
+                v32_memory.CalibrationRow(
+                    f"cal-{session}-{index}",
+                    30,
+                    "OPEN",
+                    "CALM",
+                    f"session-{session}",
+                    _ORIGIN,
+                    _ORIGIN,
+                    0.0,
+                    residual,
+                )
+            )
+    return rows
+
+
+def _check_w2_calibration_session_thresholds_40_and_120_enforced() -> None:
+    capabilities = resolve_capability_grant(
+        ("scale",), declared_capabilities=("scale",)
+    )
+    calibrator = v32_memory.StagedSessionCalibrator(capabilities=capabilities)
+    quantiles = {"P10": -10.0, "P25": -4.0, "P50": 1.0, "P75": 6.0, "P90": 12.0}
+    cutoff = _ORIGIN + 2 * v32_memory.MIN_CALIBRATION_EMBARGO_SECONDS
+    try:
+        calibrator.fit(
+            _w2_calibration_rows(2, 2, varying=False),
+            fit_cutoff_epoch=cutoff,
+            embargo_seconds=v32_memory.MIN_CALIBRATION_EMBARGO_SECONDS - 1,
+        )
+    except ContractViolation as exc:
+        if exc.code != "EMBARGO_TOO_SHORT":
+            raise HarnessFailure(
+                "POISON_NOT_DETECTED", f"embargo probe returned {exc.code}"
+            ) from exc
+    else:
+        raise HarnessFailure("POISON_NOT_DETECTED", "short embargo was accepted")
+
+    fit0 = calibrator.fit(
+        _w2_calibration_rows(34, 15, varying=False), fit_cutoff_epoch=cutoff
+    )
+    stage0 = calibrator.calibrate(
+        quantiles, fit=fit0, horizon_minutes=30, venue_state="OPEN", regime="CALM"
+    )
+    if stage0.stage != v32_memory.CALIBRATION_STAGE_0 or dict(
+        stage0.quantiles_bps
+    ) != quantiles:
+        raise HarnessFailure(
+            "POISON_NOT_DETECTED",
+            f"510-bar/15-session calibration was not identity: {stage0.stage}",
+        )
+    fit1 = calibrator.fit(
+        _w2_calibration_rows(2, 50, varying=False), fit_cutoff_epoch=cutoff
+    )
+    stage1 = calibrator.calibrate(
+        quantiles, fit=fit1, horizon_minutes=30, venue_state="OPEN", regime="CALM"
+    )
+    if (
+        stage1.stage != v32_memory.CALIBRATION_STAGE_1
+        or stage1.scale < 1.0
+        or stage1.quantiles_bps["P50"] != quantiles["P50"]
+    ):
+        raise HarnessFailure(
+            "POISON_NOT_DETECTED", f"stage-1 calibration invalid: {stage1}"
+        )
+    fit2 = calibrator.fit(
+        _w2_calibration_rows(1, 130, varying=True), fit_cutoff_epoch=cutoff
+    )
+    stage2 = calibrator.calibrate(
+        quantiles, fit=fit2, horizon_minutes=30, venue_state="OPEN", regime="CALM"
+    )
+    ordered = [
+        stage2.quantiles_bps[key] for key in ("P10", "P25", "P50", "P75", "P90")
+    ]
+    if (
+        stage2.stage != v32_memory.CALIBRATION_STAGE_2
+        or ordered != sorted(ordered)
+        or stage2.quantiles_bps["P50"] != quantiles["P50"]
+    ):
+        raise HarnessFailure(
+            "POISON_NOT_DETECTED", f"stage-2 calibration invalid: {stage2}"
+        )
+
+
+def _check_w2_ttm_banned_at_30m_60m_and_freezes_steps_1_to_12() -> None:
+    for bad in (
+        _w2_ttm_config(horizon_minutes=30),
+        _w2_ttm_config(horizon_minutes=60),
+        _w2_ttm_config(horizon_30m_bps=1.0),
+        _w2_ttm_config(horizon_60m_bps=-1.0),
+        _w2_ttm_config(nested_legacy_ttm_active=True),
+    ):
+        _expect_contract_code(
+            "TTM_FORBIDDEN_SHORT_HORIZON",
+            lambda config=bad: v32_ttm.validate_ttm_request(config),
+        )
+    for bad in (
+        _w2_ttm_config(early_scale_delta=0.1),
+        _w2_ttm_config(early_policy_override="aggressive"),
+        _w2_ttm_config(early_committee_shift_bps=2.0),
+    ):
+        _expect_contract_code(
+            "TTM_EARLY_PARAMETER_MUTATION",
+            lambda config=bad: v32_ttm.validate_ttm_request(config),
+        )
+    _, _, masks, origin, curve, innovations = _w2_ttm_fixture(3)
+    baseline = v32_ttm.simulate_ttm_continuation(
+        origin=origin,
+        masks=masks,
+        curve=curve,
+        baseline_innovations=innovations,
+        config=_w2_ttm_config(enabled=False),
+        cycle_id="w2-ttm-baseline",
+    )
+    spread = v32_ttm.apply_naive_backward_spread(innovations, 48.0)
+    candidate = v32_sim.simulate_trajectory_ensemble(
+        origin, masks, curve, spread, cycle_id="w2-ttm-spread"
+    )
+    _expect_contract_code(
+        "TTM_PREFIX_LEAKAGE",
+        lambda: v32_ttm.assert_ttm_prefix_frozen(baseline, candidate),
+    )
+    frozen = v32_ttm.simulate_ttm_continuation(
+        origin=origin,
+        masks=masks,
+        curve=curve,
+        baseline_innovations=innovations,
+        config=_w2_ttm_config(),
+        cycle_id="w2-ttm-intraday",
+    )
+    v32_ttm.assert_ttm_prefix_frozen(baseline, frozen)
+    if (
+        frozen.cumulative_r_a_bps[0][47]
+        <= baseline.cumulative_r_a_bps[0][47]
+    ):
+        raise HarnessFailure(
+            "POISON_NOT_DETECTED", "intraday TTM did not shift the 240m horizon"
+        )
+
+
+def _check_w2_ttm_overnight_four_cell_a_eq_c_and_b_eq_d() -> None:
+    cycle, decisions, masks, origin, curve, innovations = _w2_ttm_fixture(4)
+    result = v32_ttm.run_ttm_four_cell_comparison(
+        cycle=cycle,
+        decisions=decisions,
+        origin=origin,
+        masks=masks,
+        curve=curve,
+        baseline_innovations=innovations,
+        config=_w2_ttm_config(session_state=v32_ttm.TTM_SESSION_OVERNIGHT),
+    )
+    if not result.overnight_exact:
+        raise HarnessFailure(
+            "POISON_NOT_DETECTED", "overnight four-cell was not marked exact"
+        )
+    for field in (
+        "eps_b_bps",
+        "delta_b_bps",
+        "r_a_bps",
+        "cumulative_r_a_bps",
+        "a_direct_toman",
+    ):
+        if getattr(result.cell_a.ensemble, field) != getattr(
+            result.cell_c.ensemble, field
+        ):
+            raise HarnessFailure(
+                "POISON_NOT_DETECTED", f"overnight A/C diverged on {field}"
+            )
+        if getattr(result.cell_b.ensemble, field) != getattr(
+            result.cell_d.ensemble, field
+        ):
+            raise HarnessFailure(
+                "POISON_NOT_DETECTED", f"overnight B/D diverged on {field}"
+            )
+    for horizon in (30, 60, 240):
+        if dict(result.cell_a.quantiles_bps[horizon]) != dict(
+            result.cell_c.quantiles_bps[horizon]
+        ):
+            raise HarnessFailure(
+                "POISON_NOT_DETECTED", f"overnight A/C {horizon}m quantiles diverged"
+            )
+        if dict(result.cell_b.quantiles_bps[horizon]) != dict(
+            result.cell_d.quantiles_bps[horizon]
+        ):
+            raise HarnessFailure(
+                "POISON_NOT_DETECTED", f"overnight B/D {horizon}m quantiles diverged"
+            )
+
+
+def _check_w2_watchdog_passive_family_isolation_and_escalation_gate() -> None:
+    engine = v32_memory.WatchdogEscalationEngine()
+    quantiles = {"P10": -1.0, "P25": -0.5, "P50": 0.0, "P75": 0.5, "P90": 1.0}
+    passive = engine.evaluate(passive_family_divergence_bps=100.0)
+    if (
+        passive.state != v32_memory.WATCHDOG_ALERT_PASSIVE
+        or not passive.passive_alert
+        or passive.halt_trading
+        or passive.numeric_shift_bps != 0.0
+    ):
+        raise HarnessFailure(
+            "POISON_NOT_DETECTED", f"passive alert state {passive}"
+        )
+    if dict(engine.apply_to_quantiles(quantiles)) != quantiles:
+        raise HarnessFailure(
+            "POISON_NOT_DETECTED", "passive alert mutated 4A/4B quantiles"
+        )
+    halt = engine.evaluate(nonfinite_inputs=True)
+    if halt.state != v32_memory.WATCHDOG_HALT_INTEGRITY or not halt.halt_trading:
+        raise HarnessFailure(
+            "POISON_NOT_DETECTED", f"integrity fault state {halt}"
+        )
+    latency = engine.evaluate(latency_ms=engine.latency_budget_ms + 1.0)
+    if latency.state != v32_memory.WATCHDOG_ESCALATE_REVIEW:
+        raise HarnessFailure(
+            "POISON_NOT_DETECTED", f"latency breach state {latency}"
+        )
+    _expect_contract_code(
+        "WATCHDOG_NUMERIC_SHIFT_FORBIDDEN",
+        lambda: v32_memory.WatchdogDecision(
+            state=v32_memory.WATCHDOG_OK,
+            halt_trading=False,
+            escalate_review=False,
+            passive_alert=False,
+            alerts=(),
+            numeric_shift_bps=1.0,
+        ),
+    )
+
+
 _META_CHECKS: tuple[tuple[str, Callable[[], None]], ...] = (
     (
         "missing_adapter",
@@ -1434,6 +1853,30 @@ _META_CHECKS: tuple[tuple[str, Callable[[], None]], ...] = (
     (
         "t4b_collective_cap_and_late_response_rejected",
         _check_t4b_collective_cap_and_late_response_rejected,
+    ),
+    (
+        "w2_leadlag_48900s_gap_masked_and_excluded_from_reopen",
+        _check_w2_leadlag_48900s_gap_masked_and_excluded_from_reopen,
+    ),
+    (
+        "w2_memory_zero_support_disabled_and_integrity_halt_unbypassable",
+        _check_w2_memory_zero_support_disabled_and_integrity_halt_unbypassable,
+    ),
+    (
+        "w2_calibration_session_thresholds_40_and_120_enforced",
+        _check_w2_calibration_session_thresholds_40_and_120_enforced,
+    ),
+    (
+        "w2_ttm_banned_at_30m_60m_and_freezes_steps_1_to_12",
+        _check_w2_ttm_banned_at_30m_60m_and_freezes_steps_1_to_12,
+    ),
+    (
+        "w2_ttm_overnight_four_cell_a_eq_c_and_b_eq_d",
+        _check_w2_ttm_overnight_four_cell_a_eq_c_and_b_eq_d,
+    ),
+    (
+        "w2_watchdog_passive_family_isolation_and_escalation_gate",
+        _check_w2_watchdog_passive_family_isolation_and_escalation_gate,
     ),
 )
 
@@ -1530,6 +1973,16 @@ def load_stage3_4a_4b_suite() -> tuple[unittest.TestSuite, int]:
     )
 
 
+def load_stage4_wave2_suite() -> tuple[unittest.TestSuite, int]:
+    return _load_named_suite(
+        "tests.test_v32_stage4_wave2",
+        STAGE4_TEST_CASE_CLASS,
+        MIN_STAGE4_WAVE2_TESTS,
+        small_code="STAGE4_WAVE2_SLICE_TOO_SMALL",
+        label="stage4 wave2 challenger suite",
+    )
+
+
 def _run_named_suite(
     loader: Callable[[], tuple[unittest.TestSuite, int]], label: str
 ) -> tuple[int, int]:
@@ -1569,6 +2022,10 @@ def run_stage3_4a_4b_suite() -> tuple[int, int]:
     return _run_named_suite(load_stage3_4a_4b_suite, "stage3_4a_4b")
 
 
+def run_stage4_wave2_suite() -> tuple[int, int]:
+    return _run_named_suite(load_stage4_wave2_suite, "stage4_wave2")
+
+
 
 def probe_unknown_flag() -> int:
     process = subprocess.run(
@@ -1604,6 +2061,7 @@ def run_self_test() -> int:
         foundation_count, _ = run_stage1_foundation_suite()
         stage2_count, _ = run_stage2_pillars_suite()
         stage3_count, _ = run_stage3_4a_4b_suite()
+        stage4_count, _ = run_stage4_wave2_suite()
         meta = run_fail_closed_meta_checks()
         probe_unknown_flag()
     except HarnessFailure as exc:
@@ -1620,9 +2078,10 @@ def run_self_test() -> int:
         f"{foundation_count} Stage 1 foundation tests, "
         f"{stage2_count} Stage 2 pillar/OOF tests, "
         f"{stage3_count} Stage 3 4A/4B tests, "
+        f"{stage4_count} Stage 4 wave2 challenger tests, "
         f"{len(meta)} fail-closed meta-checks, unknown-flag exit 2 verified."
     )
-    print("Stage 4-5 adapters remain OUTSTANDING; no release authority is granted.")
+    print("Stage 5 holdout_release_evidence remains OUTSTANDING; no release authority is granted.")
     return 0
 
 
@@ -1647,13 +2106,19 @@ def run_full_profile() -> int:
         stage3_note = f"Stage 3 4A/4B: {stage3_count} tests passed"
     except HarnessFailure as exc:
         stage3_note = f"Stage 3 4A/4B: FAILED ({exc.code}: {exc.detail})"
+    try:
+        stage4_count, _ = run_stage4_wave2_suite()
+        stage4_note = f"Stage 4 wave2 challengers: {stage4_count} tests passed"
+    except HarnessFailure as exc:
+        stage4_note = f"Stage 4 wave2 challengers: FAILED ({exc.code}: {exc.detail})"
     print(format_stage_table())
     print()
     print(stage0_note)
     print(stage1_note)
     print(stage2_note)
     print(stage3_note)
-    print("OUTSTANDING Stage 4-5 adapters:")
+    print(stage4_note)
+    print("OUTSTANDING Stage 5 adapters:")
     for adapter in OUTSTANDING_ADAPTERS:
         print(f"  - {adapter}")
     print(
@@ -1666,13 +2131,13 @@ def run_full_profile() -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="v32_acceptance_harness",
-        description="POD V3.2 Stages 0-3 fail-closed acceptance harness.",
+        description="POD V3.2 Stages 0-4 fail-closed acceptance harness.",
         allow_abbrev=False,
     )
     parser.add_argument(
         "--profile",
         choices=("self-test", "full"),
-        help="self-test: Stage 0/1/2/3 suites + probes; full: release gate",
+        help="self-test: Stage 0/1/2/3/4 suites + probes; full: release gate",
     )
     return parser
 
