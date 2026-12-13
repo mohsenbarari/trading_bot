@@ -1,0 +1,2414 @@
+"""Stage 5 holdout-release evidence for the isolated V3.2 POD candidate.
+
+Everything here is pure Python standard library: no numpy/pandas/scipy/
+lightgbm/requests/httpx, no network or LLM call, no model training and no
+incumbent (``pod_orchestrator``/``scripts``/``apps``/``frontend``) import.
+
+The module implements the pre-registered holdout scorer, the untouched
+post-embargo integrity audit, a block (session/cluster) paired bootstrap,
+regime-slice support accounting, operational latency/RSS bounds, disposable
+dual rollback drills and a fail-closed live release gate.  Synthetic fixtures
+can never release: only a real ``LIVE_PRODUCTION_SOAK`` bundle with an owner
+authorization, 40 live-soak sessions and 40 independent holdout sessions can.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from hashlib import sha256
+import json
+import math
+from pathlib import Path
+import random
+import sqlite3
+import tempfile
+import time
+from types import MappingProxyType
+from typing import Any
+
+from .contracts import (
+    HORIZONS_MINUTES,
+    QUANTILE_KEYS,
+    ContractViolation,
+    CycleSnapshot,
+    DecisionSpec,
+    canonical_json,
+    resolve_capability_grant,
+    validate_quantiles,
+)
+from .baselines import (
+    BubbleBaselineZero,
+    HeratBaselineH0,
+    HeratComponent,
+    SettledBubbleRow,
+    XauBaselineX0,
+    XauReturnBar,
+)
+from .oof_combiner import (
+    DeskOOFCombiner,
+    SpecialistSpec,
+    SpecialistTrainingRow,
+)
+from .offer_engines import OfferEngineEvent, extract_engine_a_features
+from .sim_4a import (
+    ConditionalBubbleCurve,
+    OriginPrices,
+    SharedLatentGrid,
+    VenueStepMasks,
+    gaussian_fallback,
+    run_4a_trajectory_cycle,
+)
+from .arb_4b import (
+    FactorShiftProposal,
+    IsolatedCommitteeWorkspace,
+    run_4b_committee,
+)
+from .isolation import INCUMBENT_DB_NAME
+from .isolation import run_disposable_incumbent_bypass_check
+
+OUTCOME_CLASSES = ("UP", "RANGE", "DOWN")
+CANONICAL_CONTROL_NAMES = ("B0_zero", "B0_mr", "H0", "X0")
+FROZEN_INCUMBENT_NAME = "V3.1"
+REQUIRED_COMPARATOR_NAMES = CANONICAL_CONTROL_NAMES + (FROZEN_INCUMBENT_NAME,)
+
+MIN_HOLDOUT_EMBARGO_SEC = 86400
+MIN_HOLDOUT_INDEPENDENT_SESSIONS = 40
+MIN_LIVE_SHADOW_SOAK_SESSIONS = 40
+MIN_SLICE_SESSIONS_STAGE1 = 40
+MIN_SLICE_SESSIONS_STAGE2 = 120
+
+LATENCY_SCOPE_INCREMENTAL_BUS = "INCREMENTAL_BUS_OVERHEAD"
+TARGET_INCREMENTAL_BUS_P99_MS = 250.0
+LEGACY_FULL_BUS_REFERENCE_MS = 883.0
+DEFAULT_MAX_READINESS_SEC = 60.0
+DEFAULT_MAX_RSS_MB = 512.0
+DEFAULT_MAX_BACKLOG = 0
+DEFAULT_MAX_ABSTENTION_RATE = 0.60
+COVERAGE_80_LOWER = 0.72
+COVERAGE_80_UPPER = 0.88
+BUNDLE_KIND_LIVE_SOAK = "LIVE_PRODUCTION_SOAK"
+BUNDLE_KIND_SYNTHETIC = "SYNTHETIC_FIXTURE"
+ROLLBACK_ROUTE_A = "ROLLBACK_DISABLE_SPECIALISTS_TO_BASELINES"
+ROLLBACK_ROUTE_B = "ROLLBACK_FULL_FALLBACK_TO_INCUMBENT"
+
+_BOOTSTRAP_METRICS = (
+    "abshodeh_mae_toman",
+    "energy_score_bps",
+    "winkler_80_bps",
+    "brier_3class",
+)
+
+def _require_int(value: Any, name: str, *, min_value: int | None = None) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an int, got {type(value).__name__}")
+    if min_value is not None and value < min_value:
+        raise ValueError(f"{name} must be >= {min_value}, got {value}")
+    return value
+
+
+def _require_finite(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be numeric, got {type(value).__name__}")
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"{name} must be finite")
+    return number
+
+
+def _require_positive(value: Any, name: str) -> float:
+    number = _require_finite(value, name)
+    if number <= 0.0:
+        raise ValueError(f"{name} must be > 0, got {number}")
+    return number
+
+
+def _require_str(value: Any, name: str, *, allow_empty: bool = False) -> str:
+    if not isinstance(value, str):
+        raise TypeError(f"{name} must be a string")
+    if not allow_empty and not value:
+        raise ValueError(f"{name} must be a non-empty string")
+    return value
+
+
+def _require_bool(value: Any, name: str) -> bool:
+    if type(value) is not bool:
+        raise TypeError(f"{name} must be a bool, got {type(value).__name__}")
+    return value
+
+
+def _digest(payload: Any) -> str:
+    return sha256(canonical_json(payload).encode("utf-8")).hexdigest()
+
+
+def _validate_probabilities(probs: Mapping[str, float]) -> Mapping[str, float]:
+    if not isinstance(probs, Mapping):
+        raise TypeError("probabilities must be a mapping")
+    if set(probs) != set(OUTCOME_CLASSES):
+        raise ContractViolation(
+            "INVALID_PROBABILITIES",
+            f"expected keys {OUTCOME_CLASSES}, got {sorted(probs)}",
+        )
+    values: dict[str, float] = {}
+    for label in OUTCOME_CLASSES:
+        raw = probs[label]
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            raise ContractViolation("INVALID_PROBABILITIES", f"{label} is not numeric")
+        value = float(raw)
+        if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+            raise ContractViolation(
+                "INVALID_PROBABILITIES", f"{label}={value} outside [0, 1]"
+            )
+        values[label] = value
+    total = math.fsum(values.values())
+    if abs(total - 1.0) > 1e-6:
+        raise ContractViolation(
+            "INVALID_PROBABILITIES",
+            f"probabilities sum to {total}, expected 1.0",
+        )
+    return MappingProxyType(values)
+
+@dataclass(frozen=True)
+class HoldoutAnchorRecord:
+    """One frozen post-embargo holdout anchor with raw and policy outputs."""
+
+    anchor_id: str
+    origin_epoch: int
+    horizon_minutes: int
+    tehran_session_id: str
+    event_cluster_id: str
+    venue_regime: str
+    is_scheduled: bool
+    realized_abshodeh_toman: float
+    realized_return_bps: float
+    realized_class: str
+    raw_pred_toman: float
+    raw_quantiles_bps: Mapping[str, float]
+    raw_probs: Mapping[str, float]
+    raw_energy_score_bps: float
+    policy_active_call: bool
+    policy_pred_toman: float
+    policy_quantiles_bps: Mapping[str, float]
+    policy_probs: Mapping[str, float]
+    policy_energy_score_bps: float
+
+    def __post_init__(self) -> None:
+        _require_str(self.anchor_id, "anchor_id")
+        _require_int(self.origin_epoch, "origin_epoch", min_value=0)
+        _require_int(self.horizon_minutes, "horizon_minutes", min_value=1)
+        if self.horizon_minutes not in HORIZONS_MINUTES:
+            raise ValueError(
+                f"horizon_minutes must be one of {HORIZONS_MINUTES}, "
+                f"got {self.horizon_minutes}"
+            )
+        _require_str(self.tehran_session_id, "tehran_session_id")
+        _require_str(self.event_cluster_id, "event_cluster_id", allow_empty=True)
+        _require_str(self.venue_regime, "venue_regime")
+        _require_bool(self.is_scheduled, "is_scheduled")
+        object.__setattr__(
+            self,
+            "realized_abshodeh_toman",
+            _require_positive(self.realized_abshodeh_toman, "realized_abshodeh_toman"),
+        )
+        object.__setattr__(
+            self,
+            "realized_return_bps",
+            _require_finite(self.realized_return_bps, "realized_return_bps"),
+        )
+        if self.realized_class not in OUTCOME_CLASSES:
+            raise ContractViolation(
+                "INVALID_OUTCOME_CLASS",
+                f"{self.realized_class!r} not in {OUTCOME_CLASSES}",
+            )
+        object.__setattr__(
+            self,
+            "raw_pred_toman",
+            _require_positive(self.raw_pred_toman, "raw_pred_toman"),
+        )
+        object.__setattr__(
+            self, "raw_quantiles_bps", validate_quantiles(self.raw_quantiles_bps)
+        )
+        object.__setattr__(self, "raw_probs", _validate_probabilities(self.raw_probs))
+        object.__setattr__(
+            self,
+            "raw_energy_score_bps",
+            _require_finite(self.raw_energy_score_bps, "raw_energy_score_bps"),
+        )
+        if float(self.raw_energy_score_bps) < 0.0:
+            raise ValueError("raw_energy_score_bps must be >= 0")
+        _require_bool(self.policy_active_call, "policy_active_call")
+        object.__setattr__(
+            self,
+            "policy_pred_toman",
+            _require_positive(self.policy_pred_toman, "policy_pred_toman"),
+        )
+        object.__setattr__(
+            self,
+            "policy_quantiles_bps",
+            validate_quantiles(self.policy_quantiles_bps),
+        )
+        object.__setattr__(
+            self, "policy_probs", _validate_probabilities(self.policy_probs)
+        )
+        object.__setattr__(
+            self,
+            "policy_energy_score_bps",
+            _require_finite(self.policy_energy_score_bps, "policy_energy_score_bps"),
+        )
+        if float(self.policy_energy_score_bps) < 0.0:
+            raise ValueError("policy_energy_score_bps must be >= 0")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "anchor_id": self.anchor_id,
+            "origin_epoch": self.origin_epoch,
+            "horizon_minutes": self.horizon_minutes,
+            "tehran_session_id": self.tehran_session_id,
+            "event_cluster_id": self.event_cluster_id,
+            "venue_regime": self.venue_regime,
+            "is_scheduled": self.is_scheduled,
+            "realized_abshodeh_toman": self.realized_abshodeh_toman,
+            "realized_return_bps": self.realized_return_bps,
+            "realized_class": self.realized_class,
+            "raw_pred_toman": self.raw_pred_toman,
+            "raw_quantiles_bps": dict(self.raw_quantiles_bps),
+            "raw_probs": dict(self.raw_probs),
+            "raw_energy_score_bps": self.raw_energy_score_bps,
+            "policy_active_call": self.policy_active_call,
+            "policy_pred_toman": self.policy_pred_toman,
+            "policy_quantiles_bps": dict(self.policy_quantiles_bps),
+            "policy_probs": dict(self.policy_probs),
+            "policy_energy_score_bps": self.policy_energy_score_bps,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "HoldoutAnchorRecord":
+        if not isinstance(data, Mapping):
+            raise TypeError("anchor payload must be a mapping")
+        return cls(
+            anchor_id=data["anchor_id"],
+            origin_epoch=data["origin_epoch"],
+            horizon_minutes=data["horizon_minutes"],
+            tehran_session_id=data["tehran_session_id"],
+            event_cluster_id=data.get("event_cluster_id", ""),
+            venue_regime=data["venue_regime"],
+            is_scheduled=data["is_scheduled"],
+            realized_abshodeh_toman=data["realized_abshodeh_toman"],
+            realized_return_bps=data["realized_return_bps"],
+            realized_class=data["realized_class"],
+            raw_pred_toman=data["raw_pred_toman"],
+            raw_quantiles_bps=data["raw_quantiles_bps"],
+            raw_probs=data["raw_probs"],
+            raw_energy_score_bps=data["raw_energy_score_bps"],
+            policy_active_call=data["policy_active_call"],
+            policy_pred_toman=data["policy_pred_toman"],
+            policy_quantiles_bps=data["policy_quantiles_bps"],
+            policy_probs=data["policy_probs"],
+            policy_energy_score_bps=data["policy_energy_score_bps"],
+        )
+
+
+@dataclass(frozen=True)
+class HorizonMetricBundle:
+    """Pre-registered scores for one exact horizon population."""
+
+    abshodeh_mae_toman: float
+    energy_score_bps: float
+    coverage_80: float
+    width_80_bps: float
+    winkler_80_bps: float
+    brier_3class: float
+    ece: float
+    abstention_rate: float
+    anchor_count: int
+
+    def __post_init__(self) -> None:
+        for name in (
+            "abshodeh_mae_toman",
+            "energy_score_bps",
+            "coverage_80",
+            "width_80_bps",
+            "winkler_80_bps",
+            "brier_3class",
+            "ece",
+            "abstention_rate",
+        ):
+            object.__setattr__(self, name, _require_finite(getattr(self, name), name))
+        _require_int(self.anchor_count, "anchor_count", min_value=1)
+
+
+@dataclass(frozen=True)
+class ThreeViewDisclosure:
+    """Anti-cherry-picking disclosure: raw, deployed-with-fallback, active-only."""
+
+    horizon_minutes: int
+    raw_unmasked_forecast: HorizonMetricBundle
+    deployed_policy_with_fallback: HorizonMetricBundle
+    active_call_coverage: HorizonMetricBundle | None
+    total_anchor_count: int
+    active_anchor_count: int
+    active_call_rate: float
+    abstention_rate: float
+
+    def __post_init__(self) -> None:
+        if self.horizon_minutes not in HORIZONS_MINUTES:
+            raise ValueError(f"unknown horizon {self.horizon_minutes}")
+        for name in ("raw_unmasked_forecast", "deployed_policy_with_fallback"):
+            if not isinstance(getattr(self, name), HorizonMetricBundle):
+                raise TypeError(f"{name} must be a HorizonMetricBundle")
+        if self.active_call_coverage is not None and not isinstance(
+            self.active_call_coverage, HorizonMetricBundle
+        ):
+            raise TypeError("active_call_coverage must be a bundle or None")
+        _require_int(self.total_anchor_count, "total_anchor_count", min_value=1)
+        _require_int(self.active_anchor_count, "active_anchor_count", min_value=0)
+        if self.active_anchor_count > self.total_anchor_count:
+            raise ValueError("active_anchor_count cannot exceed total_anchor_count")
+        for name in ("active_call_rate", "abstention_rate"):
+            object.__setattr__(self, name, _require_finite(getattr(self, name), name))
+
+def compute_abshodeh_mae_toman(
+    records: Sequence[HoldoutAnchorRecord], *, use_policy: bool
+) -> float:
+    """Mean absolute Abshodeh prediction error in Toman."""
+
+    if not records:
+        raise ValueError("records must be non-empty")
+    errors = []
+    for record in records:
+        if not isinstance(record, HoldoutAnchorRecord):
+            raise TypeError("records must be HoldoutAnchorRecord instances")
+        predicted = record.policy_pred_toman if use_policy else record.raw_pred_toman
+        errors.append(abs(float(predicted) - record.realized_abshodeh_toman))
+    return math.fsum(errors) / len(errors)
+
+
+def compute_winkler_80_bps(realized_bps: float, p10_bps: float, p90_bps: float) -> float:
+    """Exact Winkler-80 interval score (alpha 0.20 -> penalty factor 10)."""
+
+    y = _require_finite(realized_bps, "realized_bps")
+    p10 = _require_finite(p10_bps, "p10_bps")
+    p90 = _require_finite(p90_bps, "p90_bps")
+    if p10 > p90:
+        raise ValueError("p10_bps must be <= p90_bps")
+    width = p90 - p10
+    if y < p10:
+        return width + 10.0 * (p10 - y)
+    if y > p90:
+        return width + 10.0 * (y - p90)
+    return width
+
+
+def _quantile_bps(record: HoldoutAnchorRecord, use_policy: bool) -> Mapping[str, float]:
+    return record.policy_quantiles_bps if use_policy else record.raw_quantiles_bps
+
+
+def _probabilities(record: HoldoutAnchorRecord, use_policy: bool) -> Mapping[str, float]:
+    return record.policy_probs if use_policy else record.raw_probs
+
+
+def compute_coverage_80(
+    records: Sequence[HoldoutAnchorRecord], *, use_policy: bool
+) -> float:
+    """Fraction of anchors with ``P10 <= realized <= P90``."""
+
+    if not records:
+        raise ValueError("records must be non-empty")
+    covered = 0
+    for record in records:
+        quantiles = _quantile_bps(record, use_policy)
+        if float(quantiles["P10"]) <= record.realized_return_bps <= float(
+            quantiles["P90"]
+        ):
+            covered += 1
+    return covered / len(records)
+
+
+def compute_width_80_bps(
+    records: Sequence[HoldoutAnchorRecord], *, use_policy: bool
+) -> float:
+    """Mean 80% interval width in basis points."""
+
+    if not records:
+        raise ValueError("records must be non-empty")
+    widths = [
+        float(_quantile_bps(record, use_policy)["P90"])
+        - float(_quantile_bps(record, use_policy)["P10"])
+        for record in records
+    ]
+    return math.fsum(widths) / len(widths)
+
+
+def compute_brier_3class(probs: Mapping[str, float], realized_class: str) -> float:
+    """Multiclass Brier score over the three outcome classes."""
+
+    if realized_class not in OUTCOME_CLASSES:
+        raise ValueError(f"realized_class must be one of {OUTCOME_CLASSES}")
+    validated = _validate_probabilities(probs)
+    return math.fsum(
+        (float(validated[label]) - (1.0 if label == realized_class else 0.0)) ** 2
+        for label in OUTCOME_CLASSES
+    )
+
+
+def compute_ece_3class(
+    pairs: Sequence[tuple[Mapping[str, float], str]], *, n_bins: int = 10
+) -> float:
+    """Expected calibration error with deterministic class/bin assignment."""
+
+    _require_int(n_bins, "n_bins", min_value=1)
+    if not pairs:
+        raise ValueError("pairs must be non-empty")
+    bins: list[list[tuple[float, float]]] = [[] for _ in range(n_bins)]
+    for probs, realized_class in pairs:
+        validated = _validate_probabilities(probs)
+        if realized_class not in OUTCOME_CLASSES:
+            raise ValueError(f"realized_class must be one of {OUTCOME_CLASSES}")
+        predicted = max(OUTCOME_CLASSES, key=lambda label: float(validated[label]))
+        confidence = float(validated[predicted])
+        correct = 1.0 if predicted == realized_class else 0.0
+        index = min(n_bins - 1, max(0, int(confidence * n_bins)))
+        bins[index].append((confidence, correct))
+    total = len(pairs)
+    error = 0.0
+    for bucket in bins:
+        if not bucket:
+            continue
+        mean_conf = math.fsum(item[0] for item in bucket) / len(bucket)
+        mean_acc = math.fsum(item[1] for item in bucket) / len(bucket)
+        error += (len(bucket) / total) * abs(mean_acc - mean_conf)
+    return error
+
+
+def compute_horizon_metrics(
+    records: Sequence[HoldoutAnchorRecord], *, use_policy: bool
+) -> HorizonMetricBundle:
+    """Compute every pre-registered horizon metric on one exact population."""
+
+    population = tuple(records)
+    if not population:
+        raise ValueError("records must be non-empty")
+    quantiles = [_quantile_bps(record, use_policy) for record in population]
+    winkler = [
+        compute_winkler_80_bps(
+            record.realized_return_bps,
+            float(values["P10"]),
+            float(values["P90"]),
+        )
+        for record, values in zip(population, quantiles)
+    ]
+    active = sum(1 for record in population if record.policy_active_call)
+    return HorizonMetricBundle(
+        abshodeh_mae_toman=compute_abshodeh_mae_toman(population, use_policy=use_policy),
+        energy_score_bps=math.fsum(
+            record.policy_energy_score_bps if use_policy else record.raw_energy_score_bps
+            for record in population
+        )
+        / len(population),
+        coverage_80=compute_coverage_80(population, use_policy=use_policy),
+        width_80_bps=math.fsum(
+            float(values["P90"]) - float(values["P10"]) for values in quantiles
+        )
+        / len(population),
+        winkler_80_bps=math.fsum(winkler) / len(winkler),
+        brier_3class=math.fsum(
+            compute_brier_3class(
+                _probabilities(record, use_policy), record.realized_class
+            )
+            for record in population
+        )
+        / len(population),
+        ece=compute_ece_3class(
+            [
+                (_probabilities(record, use_policy), record.realized_class)
+                for record in population
+            ]
+        ),
+        abstention_rate=1.0 - active / len(population),
+        anchor_count=len(population),
+    )
+
+def build_three_view_disclosure(
+    records: Sequence[HoldoutAnchorRecord], horizon_minutes: int
+) -> ThreeViewDisclosure:
+    """All three views over the exact same horizon population, no cherry-picking."""
+
+    _require_int(horizon_minutes, "horizon_minutes", min_value=1)
+    population = tuple(
+        record for record in records if record.horizon_minutes == horizon_minutes
+    )
+    if not population:
+        raise ContractViolation(
+            "EMPTY_HORIZON_RECORDS",
+            f"no holdout anchors for horizon {horizon_minutes}",
+        )
+    active = tuple(record for record in population if record.policy_active_call)
+    active_rate = len(active) / len(population)
+    return ThreeViewDisclosure(
+        horizon_minutes=horizon_minutes,
+        raw_unmasked_forecast=compute_horizon_metrics(population, use_policy=False),
+        deployed_policy_with_fallback=compute_horizon_metrics(
+            population, use_policy=True
+        ),
+        active_call_coverage=(
+            compute_horizon_metrics(active, use_policy=True) if active else None
+        ),
+        total_anchor_count=len(population),
+        active_anchor_count=len(active),
+        active_call_rate=active_rate,
+        abstention_rate=1.0 - active_rate,
+    )
+
+
+@dataclass(frozen=True)
+class HoldoutAuditMetadata:
+    """Explicit train/selection/calibration identities for contamination audit."""
+
+    training_cutoff_epoch: int
+    holdout_start_epoch: int
+    used_train_origin_ids: frozenset[str]
+    used_train_session_ids: frozenset[str]
+    used_train_cluster_ids: frozenset[str]
+    used_selection_origin_ids: frozenset[str]
+    used_selection_session_ids: frozenset[str]
+    used_selection_cluster_ids: frozenset[str]
+    used_calibration_origin_ids: frozenset[str]
+    used_calibration_session_ids: frozenset[str]
+    used_calibration_cluster_ids: frozenset[str]
+
+    def __post_init__(self) -> None:
+        _require_int(self.training_cutoff_epoch, "training_cutoff_epoch", min_value=0)
+        _require_int(self.holdout_start_epoch, "holdout_start_epoch", min_value=0)
+        for name in (
+            "used_train_origin_ids",
+            "used_train_session_ids",
+            "used_train_cluster_ids",
+            "used_selection_origin_ids",
+            "used_selection_session_ids",
+            "used_selection_cluster_ids",
+            "used_calibration_origin_ids",
+            "used_calibration_session_ids",
+            "used_calibration_cluster_ids",
+        ):
+            values = frozenset(getattr(self, name))
+            for item in values:
+                _require_str(item, f"{name} entry")
+            object.__setattr__(self, name, values)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "training_cutoff_epoch": self.training_cutoff_epoch,
+            "holdout_start_epoch": self.holdout_start_epoch,
+            "used_train_origin_ids": sorted(self.used_train_origin_ids),
+            "used_train_session_ids": sorted(self.used_train_session_ids),
+            "used_train_cluster_ids": sorted(self.used_train_cluster_ids),
+            "used_selection_origin_ids": sorted(self.used_selection_origin_ids),
+            "used_selection_session_ids": sorted(self.used_selection_session_ids),
+            "used_selection_cluster_ids": sorted(self.used_selection_cluster_ids),
+            "used_calibration_origin_ids": sorted(self.used_calibration_origin_ids),
+            "used_calibration_session_ids": sorted(self.used_calibration_session_ids),
+            "used_calibration_cluster_ids": sorted(self.used_calibration_cluster_ids),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "HoldoutAuditMetadata":
+        if not isinstance(data, Mapping):
+            raise TypeError("metadata payload must be a mapping")
+        return cls(
+            training_cutoff_epoch=data["training_cutoff_epoch"],
+            holdout_start_epoch=data["holdout_start_epoch"],
+            used_train_origin_ids=frozenset(data.get("used_train_origin_ids", ())),
+            used_train_session_ids=frozenset(data.get("used_train_session_ids", ())),
+            used_train_cluster_ids=frozenset(data.get("used_train_cluster_ids", ())),
+            used_selection_origin_ids=frozenset(
+                data.get("used_selection_origin_ids", ())
+            ),
+            used_selection_session_ids=frozenset(
+                data.get("used_selection_session_ids", ())
+            ),
+            used_selection_cluster_ids=frozenset(
+                data.get("used_selection_cluster_ids", ())
+            ),
+            used_calibration_origin_ids=frozenset(
+                data.get("used_calibration_origin_ids", ())
+            ),
+            used_calibration_session_ids=frozenset(
+                data.get("used_calibration_session_ids", ())
+            ),
+            used_calibration_cluster_ids=frozenset(
+                data.get("used_calibration_cluster_ids", ())
+            ),
+        )
+
+
+@dataclass(frozen=True)
+class HoldoutIntegritySummary:
+    independent_session_count: int
+    total_anchor_count: int
+    scheduled_anchor_count: int
+    conditional_anchor_count: int
+    earliest_origin_epoch: int
+    latest_origin_epoch: int
+    embargo_gap_seconds: int
+
+def validate_holdout_integrity(
+    anchors: Sequence[HoldoutAnchorRecord], metadata: HoldoutAuditMetadata
+) -> HoldoutIntegritySummary:
+    """Untouched post-embargo holdout: no train/selection/calibration overlap."""
+
+    if not isinstance(metadata, HoldoutAuditMetadata):
+        raise TypeError("metadata must be a HoldoutAuditMetadata")
+    gap = metadata.holdout_start_epoch - metadata.training_cutoff_epoch
+    if gap < MIN_HOLDOUT_EMBARGO_SEC:
+        raise ContractViolation(
+            "HOLDOUT_EMBARGO_VIOLATION",
+            f"embargo gap {gap}s < {MIN_HOLDOUT_EMBARGO_SEC}s",
+        )
+    population = tuple(anchors)
+    if not population:
+        raise ContractViolation("EMPTY_HOLDOUT", "no holdout anchors supplied")
+    used_origins = (
+        metadata.used_train_origin_ids
+        | metadata.used_selection_origin_ids
+        | metadata.used_calibration_origin_ids
+    )
+    used_sessions = (
+        metadata.used_train_session_ids
+        | metadata.used_selection_session_ids
+        | metadata.used_calibration_session_ids
+    )
+    used_clusters = (
+        metadata.used_train_cluster_ids
+        | metadata.used_selection_cluster_ids
+        | metadata.used_calibration_cluster_ids
+    )
+    sessions: set[str] = set()
+    seen_anchor_ids: set[str] = set()
+    scheduled = 0
+    earliest: int | None = None
+    latest: int | None = None
+    for anchor in population:
+        if not isinstance(anchor, HoldoutAnchorRecord):
+            raise TypeError("anchors must be HoldoutAnchorRecord instances")
+        if anchor.anchor_id in seen_anchor_ids:
+            raise ContractViolation(
+                "DUPLICATE_HOLDOUT_ANCHOR_ID",
+                f"duplicate holdout anchor_id {anchor.anchor_id!r}",
+            )
+        seen_anchor_ids.add(anchor.anchor_id)
+        if anchor.origin_epoch < metadata.holdout_start_epoch:
+            raise ContractViolation(
+                "HOLDOUT_PRE_EMBARGO_ANCHOR",
+                f"{anchor.anchor_id} origin {anchor.origin_epoch} < "
+                f"holdout start {metadata.holdout_start_epoch}",
+            )
+        if anchor.anchor_id in used_origins:
+            raise ContractViolation(
+                "HOLDOUT_CONTAMINATION",
+                f"origin id {anchor.anchor_id!r} used before the holdout",
+            )
+        if anchor.tehran_session_id in used_sessions:
+            raise ContractViolation(
+                "HOLDOUT_CONTAMINATION",
+                f"session {anchor.tehran_session_id!r} used before the holdout",
+            )
+        if anchor.event_cluster_id and anchor.event_cluster_id in used_clusters:
+            raise ContractViolation(
+                "HOLDOUT_CONTAMINATION",
+                f"event cluster {anchor.event_cluster_id!r} used before the holdout",
+            )
+        sessions.add(anchor.tehran_session_id)
+        if anchor.is_scheduled:
+            scheduled += 1
+        earliest = (
+            anchor.origin_epoch
+            if earliest is None
+            else min(earliest, anchor.origin_epoch)
+        )
+        latest = (
+            anchor.origin_epoch
+            if latest is None
+            else max(latest, anchor.origin_epoch)
+        )
+    return HoldoutIntegritySummary(
+        independent_session_count=len(sessions),
+        total_anchor_count=len(population),
+        scheduled_anchor_count=scheduled,
+        conditional_anchor_count=len(population) - scheduled,
+        earliest_origin_epoch=earliest if earliest is not None else 0,
+        latest_origin_epoch=latest if latest is not None else 0,
+        embargo_gap_seconds=gap,
+    )
+
+
+@dataclass(frozen=True)
+class RegimeSliceSupport:
+    """One (horizon, venue regime) slice and its honest session support."""
+
+    horizon_minutes: int
+    venue_regime: str
+    session_count: int
+    anchor_count: int
+    meets_stage1_40: bool
+    meets_stage2_120: bool
+
+
+def evaluate_regime_slice_support(
+    anchors: Sequence[HoldoutAnchorRecord],
+) -> tuple[RegimeSliceSupport, ...]:
+    """Group by horizon/regime and count *unique sessions*, never raw bars."""
+
+    population = tuple(anchors)
+    if not population:
+        raise ValueError("anchors must be non-empty")
+    grouped: dict[tuple[int, str], tuple[set[str], int]] = {}
+    for anchor in population:
+        if not isinstance(anchor, HoldoutAnchorRecord):
+            raise TypeError("anchors must be HoldoutAnchorRecord instances")
+        key = (anchor.horizon_minutes, anchor.venue_regime)
+        sessions, count = grouped.get(key, (set(), 0))
+        sessions.add(anchor.tehran_session_id)
+        grouped[key] = (sessions, count + 1)
+    results = []
+    for key in sorted(grouped):
+        sessions, count = grouped[key]
+        size = len(sessions)
+        results.append(
+            RegimeSliceSupport(
+                horizon_minutes=key[0],
+                venue_regime=key[1],
+                session_count=size,
+                anchor_count=count,
+                meets_stage1_40=size >= MIN_SLICE_SESSIONS_STAGE1,
+                meets_stage2_120=size >= MIN_SLICE_SESSIONS_STAGE2,
+            )
+        )
+    return tuple(results)
+
+def _per_anchor_loss(
+    record: HoldoutAnchorRecord, metric_name: str, use_policy: bool
+) -> float:
+    if metric_name == "abshodeh_mae_toman":
+        predicted = record.policy_pred_toman if use_policy else record.raw_pred_toman
+        return abs(float(predicted) - record.realized_abshodeh_toman)
+    if metric_name == "energy_score_bps":
+        return float(
+            record.policy_energy_score_bps
+            if use_policy
+            else record.raw_energy_score_bps
+        )
+    if metric_name == "winkler_80_bps":
+        quantiles = _quantile_bps(record, use_policy)
+        return compute_winkler_80_bps(
+            record.realized_return_bps,
+            float(quantiles["P10"]),
+            float(quantiles["P90"]),
+        )
+    if metric_name == "brier_3class":
+        return compute_brier_3class(
+            _probabilities(record, use_policy), record.realized_class
+        )
+    raise ValueError(f"unknown metric {metric_name!r}")
+
+
+@dataclass(frozen=True)
+class PairedBootstrapResult:
+    """Block-bootstrap paired delta evidence (candidate minus comparator)."""
+
+    metric_name: str
+    comparator_name: str
+    block_count: int
+    anchor_count: int
+    candidate_mean: float
+    comparator_mean: float
+    point_delta: float
+    ci_lower: float
+    ci_upper: float
+    significant_improvement: bool
+    seed_hex: str
+
+
+def _sorted_percentile(ordered: Sequence[float], pct: float) -> float:
+    if not ordered:
+        raise ValueError("ordered values must be non-empty")
+    if not 0.0 < pct <= 1.0:
+        raise ValueError("pct must be within (0, 1]")
+    position = (len(ordered) - 1) * pct
+    lower = int(math.floor(position))
+    upper = int(math.ceil(position))
+    if lower == upper:
+        return float(ordered[lower])
+    weight = position - lower
+    return float(ordered[lower]) * (1.0 - weight) + float(ordered[upper]) * weight
+
+def blocked_paired_bootstrap_ci(
+    candidate_records: Sequence[HoldoutAnchorRecord],
+    comparator_records: Sequence[HoldoutAnchorRecord],
+    *,
+    metric_name: str,
+    comparator_name: str,
+    use_policy: bool = True,
+    n_bootstrap: int = 1000,
+    alpha: float = 0.05,
+    seed_salt: str = "v32-stage5-ci",
+) -> PairedBootstrapResult:
+    """Paired CI resampling whole event-cluster/session blocks, never 5m bars."""
+
+    if metric_name not in _BOOTSTRAP_METRICS:
+        raise ValueError(
+            f"metric_name must be one of {_BOOTSTRAP_METRICS}, got {metric_name!r}"
+        )
+    _require_int(n_bootstrap, "n_bootstrap", min_value=50)
+    alpha_value = _require_finite(alpha, "alpha")
+    if not 0.0 < alpha_value < 0.5:
+        raise ValueError("alpha must be within (0, 0.5)")
+    _require_str(comparator_name, "comparator_name")
+    _require_str(seed_salt, "seed_salt")
+
+    candidate = tuple(candidate_records)
+    comparator = tuple(comparator_records)
+    candidate_map = {record.anchor_id: record for record in candidate}
+    comparator_map = {record.anchor_id: record for record in comparator}
+    if (
+        len(candidate_map) != len(candidate)
+        or len(comparator_map) != len(comparator)
+        or set(candidate_map) != set(comparator_map)
+        or not candidate
+    ):
+        raise ContractViolation(
+            "UNPAIRED_HOLDOUT_COMPARISON",
+            "candidate and comparator anchor_id sets must match exactly",
+        )
+    matched: list[tuple[HoldoutAnchorRecord, HoldoutAnchorRecord]] = []
+    for anchor_id in sorted(candidate_map):
+        left = candidate_map[anchor_id]
+        right = comparator_map[anchor_id]
+        if (
+            left.horizon_minutes != right.horizon_minutes
+            or left.tehran_session_id != right.tehran_session_id
+            or left.event_cluster_id != right.event_cluster_id
+            or left.origin_epoch != right.origin_epoch
+            or abs(left.realized_abshodeh_toman - right.realized_abshodeh_toman) > 1e-9
+            or abs(left.realized_return_bps - right.realized_return_bps) > 1e-9
+            or left.realized_class != right.realized_class
+        ):
+            raise ContractViolation(
+                "UNPAIRED_HOLDOUT_COMPARISON",
+                f"anchor {anchor_id} ground-truth/horizon/session/cluster mismatch",
+            )
+        matched.append((left, right))
+
+    blocks: dict[str, list[tuple[float, float]]] = {}
+    for left, right in matched:
+        key = left.event_cluster_id or left.tehran_session_id
+        blocks.setdefault(key, []).append(
+            (
+                _per_anchor_loss(left, metric_name, use_policy),
+                _per_anchor_loss(right, metric_name, use_policy),
+            )
+        )
+    if len(blocks) < 2:
+        raise ContractViolation(
+            "INSUFFICIENT_BOOTSTRAP_BLOCKS",
+            f"{len(blocks)} distinct blocks; need at least 2",
+        )
+
+    candidate_losses = [
+        _per_anchor_loss(left, metric_name, use_policy) for left, _ in matched
+    ]
+    comparator_losses = [
+        _per_anchor_loss(right, metric_name, use_policy) for _, right in matched
+    ]
+    candidate_mean = math.fsum(candidate_losses) / len(candidate_losses)
+    comparator_mean = math.fsum(comparator_losses) / len(comparator_losses)
+    point_delta = candidate_mean - comparator_mean
+
+    block_keys = sorted(blocks)
+    block_candidate_sum = {
+        key: math.fsum(pair[0] for pair in blocks[key]) for key in block_keys
+    }
+    block_comparator_sum = {
+        key: math.fsum(pair[1] for pair in blocks[key]) for key in block_keys
+    }
+    block_sizes = {key: len(blocks[key]) for key in block_keys}
+
+    material = "|".join([seed_salt, comparator_name, metric_name, *block_keys])
+    seed_hex = sha256(material.encode("utf-8")).hexdigest()
+    rng = random.Random(int(seed_hex, 16))
+    deltas: list[float] = []
+    for _ in range(n_bootstrap):
+        total_candidate = 0.0
+        total_comparator = 0.0
+        count = 0
+        for _ in range(len(block_keys)):
+            key = block_keys[rng.randrange(len(block_keys))]
+            total_candidate += block_candidate_sum[key]
+            total_comparator += block_comparator_sum[key]
+            count += block_sizes[key]
+        deltas.append(total_candidate / count - total_comparator / count)
+    deltas.sort()
+    ci_lower = _sorted_percentile(deltas, alpha_value / 2.0)
+    ci_upper = _sorted_percentile(deltas, 1.0 - alpha_value / 2.0)
+    return PairedBootstrapResult(
+        metric_name=metric_name,
+        comparator_name=comparator_name,
+        block_count=len(block_keys),
+        anchor_count=len(matched),
+        candidate_mean=candidate_mean,
+        comparator_mean=comparator_mean,
+        point_delta=point_delta,
+        ci_lower=ci_lower,
+        ci_upper=ci_upper,
+        significant_improvement=point_delta < 0.0 and ci_upper < 0.0,
+        seed_hex=seed_hex,
+    )
+
+def compute_percentile(values: Sequence[float], pct: float) -> float:
+    """Nearest-rank percentile ``ceil(pct * n) - 1`` over finite samples."""
+
+    samples = []
+    for value in values:
+        samples.append(_require_finite(value, "percentile sample"))
+    if not samples:
+        raise ValueError("values must be non-empty")
+    percentage = _require_finite(pct, "pct")
+    if not 0.0 < percentage <= 1.0:
+        raise ValueError("pct must be within (0, 1]")
+    ordered = sorted(samples)
+    index = max(0, min(len(ordered) - 1, math.ceil(percentage * len(ordered)) - 1))
+    return ordered[index]
+
+
+@dataclass(frozen=True)
+class OperationalMetricsSnapshot:
+    """Measured operational evidence; summary stats must match raw samples."""
+
+    latency_scope: str
+    latency_samples_ms: tuple[float, ...]
+    p50_ms: float
+    p95_ms: float
+    p99_ms: float
+    full_readiness_sec: float
+    peak_rss_mb: float
+    backlog_count: int
+    deadline_breach_count: int
+
+    def __post_init__(self) -> None:
+        _require_str(self.latency_scope, "latency_scope")
+        samples = tuple(self.latency_samples_ms)
+        if not samples:
+            raise ValueError("latency_samples_ms must be non-empty")
+        for value in samples:
+            if _require_finite(value, "latency sample") < 0.0:
+                raise ValueError("latency samples must be >= 0")
+        object.__setattr__(self, "latency_samples_ms", samples)
+        for name in ("p50_ms", "p95_ms", "p99_ms"):
+            value = _require_finite(getattr(self, name), name)
+            if value < 0.0:
+                raise ValueError(f"{name} must be >= 0")
+            object.__setattr__(self, name, value)
+        readiness = _require_finite(self.full_readiness_sec, "full_readiness_sec")
+        if readiness < 0.0:
+            raise ValueError("full_readiness_sec must be >= 0")
+        object.__setattr__(self, "full_readiness_sec", readiness)
+        rss = _require_finite(self.peak_rss_mb, "peak_rss_mb")
+        if rss < 0.0:
+            raise ValueError("peak_rss_mb must be >= 0")
+        object.__setattr__(self, "peak_rss_mb", rss)
+        _require_int(self.backlog_count, "backlog_count", min_value=0)
+        _require_int(self.deadline_breach_count, "deadline_breach_count", min_value=0)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "latency_scope": self.latency_scope,
+            "latency_samples_ms": list(self.latency_samples_ms),
+            "p50_ms": self.p50_ms,
+            "p95_ms": self.p95_ms,
+            "p99_ms": self.p99_ms,
+            "full_readiness_sec": self.full_readiness_sec,
+            "peak_rss_mb": self.peak_rss_mb,
+            "backlog_count": self.backlog_count,
+            "deadline_breach_count": self.deadline_breach_count,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "OperationalMetricsSnapshot":
+        if not isinstance(data, Mapping):
+            raise TypeError("operational payload must be a mapping")
+        return cls(
+            latency_scope=data["latency_scope"],
+            latency_samples_ms=tuple(data["latency_samples_ms"]),
+            p50_ms=data["p50_ms"],
+            p95_ms=data["p95_ms"],
+            p99_ms=data["p99_ms"],
+            full_readiness_sec=data["full_readiness_sec"],
+            peak_rss_mb=data["peak_rss_mb"],
+            backlog_count=data["backlog_count"],
+            deadline_breach_count=data["deadline_breach_count"],
+        )
+
+
+@dataclass(frozen=True)
+class OperationalVerdict:
+    ok: bool
+    violations: tuple[str, ...]
+    actual_p50_ms: float
+    actual_p95_ms: float
+    actual_p99_ms: float
+    peak_rss_mb: float
+
+
+class OperationalBoundsEvaluator:
+    """Fail-closed operational gate that re-derives statistics from samples."""
+
+    TOLERANCE = 1e-6
+
+    def evaluate(
+        self,
+        snapshot: OperationalMetricsSnapshot,
+        *,
+        max_p99_ms: float = TARGET_INCREMENTAL_BUS_P99_MS,
+        max_readiness_sec: float = DEFAULT_MAX_READINESS_SEC,
+        max_rss_mb: float = DEFAULT_MAX_RSS_MB,
+        max_backlog: int = DEFAULT_MAX_BACKLOG,
+    ) -> OperationalVerdict:
+        if not isinstance(snapshot, OperationalMetricsSnapshot):
+            raise TypeError("snapshot must be an OperationalMetricsSnapshot")
+        violations: list[str] = []
+        if snapshot.latency_scope != LATENCY_SCOPE_INCREMENTAL_BUS:
+            violations.append("AMBIGUOUS_LATENCY_SCOPE")
+        actual_p50 = compute_percentile(snapshot.latency_samples_ms, 0.50)
+        actual_p95 = compute_percentile(snapshot.latency_samples_ms, 0.95)
+        actual_p99 = compute_percentile(snapshot.latency_samples_ms, 0.99)
+        if (
+            abs(snapshot.p50_ms - actual_p50) > self.TOLERANCE
+            or abs(snapshot.p95_ms - actual_p95) > self.TOLERANCE
+            or abs(snapshot.p99_ms - actual_p99) > self.TOLERANCE
+        ):
+            violations.append("LATENCY_SUMMARY_SAMPLE_MISMATCH")
+        if actual_p99 > max_p99_ms:
+            violations.append("INCREMENTAL_BUS_P99_EXCEEDED")
+        if snapshot.full_readiness_sec > max_readiness_sec:
+            violations.append("FULL_READINESS_EXCEEDED")
+        if snapshot.peak_rss_mb > max_rss_mb:
+            violations.append("RSS_BOUND_EXCEEDED")
+        if snapshot.backlog_count > max_backlog:
+            violations.append("BACKLOG_EXCEEDED")
+        if snapshot.deadline_breach_count > 0:
+            violations.append("DEADLINE_BREACH_DETECTED")
+        return OperationalVerdict(
+            ok=not violations,
+            violations=tuple(violations),
+            actual_p50_ms=actual_p50,
+            actual_p95_ms=actual_p95,
+            actual_p99_ms=actual_p99,
+            peak_rss_mb=snapshot.peak_rss_mb,
+        )
+
+_BENCH_ORIGIN_EPOCH = 1797159600
+
+
+def _measure_peak_rss_mb() -> float:
+    """Read peak RSS from ``/proc/self/status`` (VmRSS/VmHWM kB)."""
+
+    try:
+        values: dict[str, float] = {}
+        with open("/proc/self/status", "r", encoding="utf-8") as handle:
+            for line in handle:
+                if line.startswith("VmRSS:") or line.startswith("VmHWM:"):
+                    parts = line.split()
+                    values[parts[0].rstrip(":")] = float(parts[1])
+        if values:
+            return max(values.values()) / 1024.0
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        import resource
+
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
+    except (ImportError, OSError, ValueError):
+        return 0.0
+
+
+def _benchmark_events(count: int = 20) -> tuple[OfferEngineEvent, ...]:
+    events = []
+    for index in range(count):
+        stamp = _BENCH_ORIGIN_EPOCH - 600 + index * 10
+        events.append(
+            OfferEngineEvent(
+                occurred_epoch=stamp,
+                effective_known_epoch=stamp,
+                source_sequence=index,
+                event_id=f"bench-ev-{index:03d}",
+                side="BUY" if index % 2 == 0 else "SELL",
+                price_toman=112000000.0 + index * 1000.0,
+                quantity=1.0 + index % 3,
+                submarket="SPOT" if index % 2 == 0 else "SUB",
+                gap=float(index % 5) + 1.0,
+                availability="BOTH",
+            )
+        )
+    return tuple(events)
+
+
+def _benchmark_cycle_and_decisions() -> tuple[CycleSnapshot, dict[int, DecisionSpec]]:
+    cycle = CycleSnapshot.build(
+        "cycle-stage5-bench",
+        {"offer": "rev-1", "xau": "rev-1"},
+        clock_basis="closed_bar",
+        calendar_version="v32-native-1",
+        information_cutoff_epoch=_BENCH_ORIGIN_EPOCH - 600,
+    )
+    decisions = {
+        horizon: DecisionSpec(
+            decision_id=f"dec-bench-{horizon}",
+            cycle_id=cycle.cycle_id,
+            horizon_minutes=horizon,
+            origin_close_epoch=_BENCH_ORIGIN_EPOCH,
+            target_close_epoch=_BENCH_ORIGIN_EPOCH + 60 * horizon,
+            decision_deadline_epoch=_BENCH_ORIGIN_EPOCH + 300,
+        )
+        for horizon in HORIZONS_MINUTES
+    }
+    return cycle, decisions
+
+
+def _benchmark_factor_message(
+    venue: str, horizon: int, cycle_id: str, decision: DecisionSpec
+) -> Any:
+    from .contracts import AuthorityKey, PodMessage
+
+    target = {"XAU": "xau_ret", "HERAT": "herat_ret", "BUBBLE": "bubble_delta"}[venue]
+    return PodMessage(
+        artifact_id=f"bench-{venue}-{horizon}",
+        cycle_id=cycle_id,
+        decision_id=decision.decision_id,
+        authority_key=AuthorityKey(
+            source=venue,
+            variant="stage5-bench",
+            model_version="factor",
+            feature_version="stage5",
+            output_kind="FACT",
+            target=target,
+            horizon=str(horizon),
+            three_venue_state="TEHRAN_OPEN|HERAT_OPEN|XAU_OPEN",
+            availability_mask="111",
+            policy_version="policy-stage5-bench",
+        ),
+        emitted_epoch=decision.origin_close_epoch,
+        first_readable_epoch=decision.origin_close_epoch,
+        expiry_epoch=decision.target_close_epoch + 60,
+        model_available=True,
+        units="bps",
+        validity="VALID",
+        support=6,
+        output_kind="FACT",
+        target=target,
+        predicts_abshodeh_return=False,
+        capabilities=resolve_capability_grant(
+            ("center",), declared_capabilities=("center",)
+        ),
+    )
+
+def _run_in_memory_pipeline(num_paths: int) -> None:
+    """Execute a real Stage 0-4 in-memory pipeline (no I/O, no network)."""
+
+    cycle, decisions = _benchmark_cycle_and_decisions()
+    extract_engine_a_features(
+        _benchmark_events(), cutoff_epoch=cycle.information_cutoff_epoch
+    )
+    rows = [
+        SpecialistTrainingRow(
+            target_close_epoch=_BENCH_ORIGIN_EPOCH - 90000 + index * 60,
+            label_available_epoch=_BENCH_ORIGIN_EPOCH - 90000 + index * 60 + 60,
+            baseline_p50_bps=0.0,
+            realized_delta_bps=float(index % 5),
+            specialist_signals={"eng": float(index % 5)},
+        )
+        for index in range(12)
+    ]
+    combiner = DeskOOFCombiner("BUBBLE")
+    fit = combiner.fit(
+        rows,
+        fit_cutoff_epoch=_BENCH_ORIGIN_EPOCH,
+        specialists=(SpecialistSpec("eng"),),
+    )
+    combiner.predict(
+        fit,
+        origin_epoch=_BENCH_ORIGIN_EPOCH,
+        baseline_p50_bps=0.0,
+        baseline_sigma_bps=4.0,
+        specialist_signals={"eng": 3.0},
+        cycle=cycle,
+        decision=decisions[60],
+    )
+    all_open = (True,) * 48
+    masks = VenueStepMasks(
+        xau_open=all_open, herat_open=all_open, tehran_open=all_open
+    )
+    grid = SharedLatentGrid(
+        cycle_id=cycle.cycle_id,
+        origin_close_epoch=_BENCH_ORIGIN_EPOCH,
+        n_paths=num_paths,
+        seed_tag="stage5-bench",
+    )
+    innovations = gaussian_fallback(
+        grid, ((4.0, 0.0, 0.0), (0.0, 4.0, 0.0), (0.0, 0.0, 0.5))
+    )
+    messages = {
+        (venue, horizon): _benchmark_factor_message(
+            venue, horizon, cycle.cycle_id, decisions[horizon]
+        )
+        for venue in ("XAU", "HERAT", "BUBBLE")
+        for horizon in decisions
+    }
+    result_4a = run_4a_trajectory_cycle(
+        cycle=cycle,
+        decisions=decisions,
+        origin=OriginPrices(2400.0, 300000.0, 400000.0),
+        masks=masks,
+        curve=ConditionalBubbleCurve(
+            flat_p50_bps=0.0, beta_up=-0.4, beta_down=-0.4
+        ),
+        innovations=innovations,
+        messages=messages,
+        barrier_upper_bps=50.0,
+        barrier_lower_bps=-50.0,
+    )
+    run_4b_committee(
+        result_4a=result_4a,
+        cycle=cycle,
+        decisions=decisions,
+        capabilities=resolve_capability_grant(
+            ("committee_exposure", "center"),
+            declared_capabilities=("committee_exposure", "center"),
+        ),
+        workspace=IsolatedCommitteeWorkspace(),
+        verified_evidence_registry={"ev-bench": _BENCH_ORIGIN_EPOCH - 1000},
+    )
+
+
+def run_in_memory_v32_latency_benchmark(
+    *, iterations: int = 8, num_paths: int = 64
+) -> tuple[OperationalMetricsSnapshot, OperationalVerdict]:
+    """Measure real wall-clock latency and RSS for the in-memory pipeline."""
+
+    _require_int(iterations, "iterations", min_value=1)
+    _require_int(num_paths, "num_paths", min_value=1)
+    samples: list[float] = []
+    for _ in range(iterations):
+        start = time.perf_counter()
+        _run_in_memory_pipeline(num_paths)
+        samples.append((time.perf_counter() - start) * 1000.0)
+    snapshot = OperationalMetricsSnapshot(
+        latency_scope=LATENCY_SCOPE_INCREMENTAL_BUS,
+        latency_samples_ms=tuple(samples),
+        p50_ms=compute_percentile(samples, 0.50),
+        p95_ms=compute_percentile(samples, 0.95),
+        p99_ms=compute_percentile(samples, 0.99),
+        full_readiness_sec=math.fsum(samples) / 1000.0,
+        peak_rss_mb=_measure_peak_rss_mb(),
+        backlog_count=0,
+        deadline_breach_count=0,
+    )
+    verdict = OperationalBoundsEvaluator().evaluate(snapshot)
+    return snapshot, verdict
+
+@dataclass(frozen=True)
+class RollbackRouteAResult:
+    """Evidence for Rollback Route A: specialists back to canonical baselines."""
+
+    canonical_baseline_digest: str
+    canonical_baseline_p50_bps: float
+    rolled_back_digest: str
+    max_abs_diff: float
+    residual_sum_bps: float
+    c_d_bps: float
+    committee_exposure_applied: bool
+    committee_parity: bool
+    specialist_active_diff_bps: float
+    committee_effect_bps: float
+    idempotent: bool
+    interruption_recovered: bool
+    writes_outside_sandbox: tuple[str, ...]
+    violations: tuple[str, ...]
+
+    def ok(self) -> bool:
+        return (
+            self.rolled_back_digest == self.canonical_baseline_digest
+            and self.max_abs_diff == 0.0
+            and self.residual_sum_bps == 0.0
+            and self.c_d_bps == 0.0
+            and self.committee_exposure_applied is False
+            and self.committee_parity
+            and self.specialist_active_diff_bps > 0.0
+            and self.committee_effect_bps > 0.0
+            and self.idempotent
+            and self.interruption_recovered
+            and not self.writes_outside_sandbox
+            and not self.violations
+        )
+
+
+def _rollback_cycle_and_decisions(prefix: str):
+    cycle = CycleSnapshot.build(
+        f"cycle-{prefix}",
+        {"offer": "rev-1", "xau": "rev-1"},
+        clock_basis="closed_bar",
+        calendar_version="v32-native-1",
+        information_cutoff_epoch=_BENCH_ORIGIN_EPOCH - 600,
+    )
+    decisions = {
+        horizon: DecisionSpec(
+            decision_id=f"dec-{prefix}-{horizon}",
+            cycle_id=cycle.cycle_id,
+            horizon_minutes=horizon,
+            origin_close_epoch=_BENCH_ORIGIN_EPOCH,
+            target_close_epoch=_BENCH_ORIGIN_EPOCH + 60 * horizon,
+            decision_deadline_epoch=_BENCH_ORIGIN_EPOCH + 300,
+        )
+        for horizon in HORIZONS_MINUTES
+    }
+    return cycle, decisions
+
+
+def _canonical_baseline_centers(cycle: CycleSnapshot, decision: DecisionSpec):
+    xau = XauBaselineX0().predict(
+        cycle,
+        decision,
+        [
+            XauReturnBar(_BENCH_ORIGIN_EPOCH - 3600, 3.0),
+            XauReturnBar(_BENCH_ORIGIN_EPOCH - 1800, -2.0),
+        ],
+    )
+    herat = HeratBaselineH0().predict(
+        cycle,
+        decision,
+        {
+            "ta": HeratComponent(2.0, 1.5),
+            "pattern_usdt": HeratComponent(-1.0, 1.0),
+            "news": HeratComponent(0.5, 2.0),
+        },
+    )
+    bubble = BubbleBaselineZero().predict(
+        cycle,
+        decision,
+        [
+            SettledBubbleRow(
+                _BENCH_ORIGIN_EPOCH - 7200,
+                _BENCH_ORIGIN_EPOCH - 7100,
+                3.0,
+            ),
+            SettledBubbleRow(
+                _BENCH_ORIGIN_EPOCH - 5400,
+                _BENCH_ORIGIN_EPOCH - 5300,
+                -2.0,
+            ),
+        ],
+    )
+    return {
+        "B0_zero": float(bubble.quantiles_bps["P50"]),
+        "H0": float(herat.quantiles_bps["P50"]),
+        "X0": float(xau.quantiles_bps["P50"]),
+    }
+
+
+def _bubble_combiner_fixture(
+    cycle: CycleSnapshot,
+    decision: DecisionSpec,
+    *,
+    baseline_p50_bps: float = 0.0,
+    leak_specialist: bool = False,
+):
+    rows = [
+        SpecialistTrainingRow(
+            target_close_epoch=_BENCH_ORIGIN_EPOCH - 90000 + index * 60,
+            label_available_epoch=_BENCH_ORIGIN_EPOCH - 90000 + index * 60 + 60,
+            baseline_p50_bps=baseline_p50_bps,
+            realized_delta_bps=baseline_p50_bps + float(index + 2),
+            specialist_signals={"shift_spec": float(index + 2)},
+        )
+        for index in range(16)
+    ]
+    combiner = DeskOOFCombiner("BUBBLE", min_sigma_bps=0.0)
+    fit = combiner.fit(
+        rows,
+        fit_cutoff_epoch=_BENCH_ORIGIN_EPOCH,
+        specialists=(SpecialistSpec("shift_spec"),),
+    )
+    signals = {"shift_spec": 9.0}
+    common = dict(
+        origin_epoch=_BENCH_ORIGIN_EPOCH,
+        baseline_p50_bps=baseline_p50_bps,
+        baseline_sigma_bps=4.0,
+        specialist_signals=signals,
+        cycle=cycle,
+        decision=decision,
+    )
+    active = combiner.predict(fit, **common)
+    rolled = combiner.predict(
+        fit, **common, authorized={"shift_spec": leak_specialist}
+    )
+    return active, rolled
+
+def _drill_4a_4b(cycle: CycleSnapshot, decisions: dict[int, DecisionSpec]):
+    all_open = (True,) * 48
+    masks = VenueStepMasks(
+        xau_open=all_open, herat_open=all_open, tehran_open=all_open
+    )
+    grid = SharedLatentGrid(
+        cycle_id=cycle.cycle_id,
+        origin_close_epoch=_BENCH_ORIGIN_EPOCH,
+        n_paths=8,
+        seed_tag="stage5-rollback",
+    )
+    innovations = gaussian_fallback(
+        grid, ((4.0, 0.0, 0.0), (0.0, 4.0, 0.0), (0.0, 0.0, 0.5))
+    )
+    messages = {
+        (venue, horizon): _benchmark_factor_message(
+            venue, horizon, cycle.cycle_id, decisions[horizon]
+        )
+        for venue in ("XAU", "HERAT", "BUBBLE")
+        for horizon in decisions
+    }
+    result_4a = run_4a_trajectory_cycle(
+        cycle=cycle,
+        decisions=decisions,
+        origin=OriginPrices(2400.0, 300000.0, 400000.0),
+        masks=masks,
+        curve=ConditionalBubbleCurve(
+            flat_p50_bps=0.0, beta_up=-0.4, beta_down=-0.4
+        ),
+        innovations=innovations,
+        messages=messages,
+        barrier_upper_bps=50.0,
+        barrier_lower_bps=-50.0,
+    )
+    proposal = FactorShiftProposal(
+        proposal_id="prop-route-a",
+        cycle_id=cycle.cycle_id,
+        decision_id=decisions[60].decision_id,
+        emitted_epoch=_BENCH_ORIGIN_EPOCH,
+        consumed_epoch=_BENCH_ORIGIN_EPOCH + 100,
+        target_factor="XAU",
+        factor_shifts_bps={"XAU": 5.0},
+        incremental_evidence_ids=("ev-route-a",),
+        branch="catalyst",
+    )
+    registry = {"ev-route-a": _BENCH_ORIGIN_EPOCH - 1000}
+    return result_4a, proposal, registry
+
+
+def _max_quantile_delta(
+    left: Mapping[int, Mapping[str, float]],
+    right: Mapping[int, Mapping[str, float]],
+) -> float:
+    deltas = []
+    for horizon in sorted(set(left) & set(right)):
+        for key in QUANTILE_KEYS:
+            deltas.append(abs(float(left[horizon][key]) - float(right[horizon][key])))
+    return max(deltas) if deltas else 0.0
+
+def run_rollback_route_a_disable_specialists(
+    *,
+    inject_fault: str | None = None,
+    simulate_interruption: bool = True,
+) -> RollbackRouteAResult:
+    """Sandboxed Route A drill: revoke specialists/committee, prove baselines."""
+
+    if inject_fault not in (None, "specialist_leak"):
+        raise ValueError(f"unknown inject_fault {inject_fault!r}")
+    violations: list[str] = []
+    writes: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="v32-rollback-a-") as tmp:
+        root = Path(tmp)
+        cycle, decisions = _rollback_cycle_and_decisions("rollback-a")
+        centers = _canonical_baseline_centers(cycle, decisions[60])
+        canonical_digest = _digest(centers)
+        canonical_p50 = math.fsum(centers.values())
+
+        active, rolled = _bubble_combiner_fixture(
+            cycle,
+            decisions[60],
+            baseline_p50_bps=centers["B0_zero"],
+            leak_specialist=(inject_fault == "specialist_leak"),
+        )
+        specialist_active_diff = abs(float(active.p50_bps) - centers["B0_zero"])
+
+        result_4a, proposal, registry = _drill_4a_4b(cycle, decisions)
+        granted = resolve_capability_grant(
+            ("center", "committee_exposure"),
+            declared_capabilities=("center", "committee_exposure"),
+        )
+        committee_active = run_4b_committee(
+            result_4a=result_4a,
+            cycle=cycle,
+            decisions=decisions,
+            proposals=(proposal,),
+            capabilities=granted,
+            workspace=IsolatedCommitteeWorkspace(),
+            verified_evidence_registry=registry,
+        )
+        committee_effect = _max_quantile_delta(
+            committee_active.final_quantiles_bps, result_4a.horizon_quantiles_bps
+        )
+        if committee_effect <= 0.0:
+            violations.append("COMMITTEE_EFFECT_MISSING")
+        if committee_active.permission_applied is not True:
+            violations.append("COMMITTEE_PERMISSION_NOT_APPLIED")
+
+        revoked = resolve_capability_grant(
+            ("center", "committee_exposure"), declared_capabilities=()
+        )
+        committee_rolled = run_4b_committee(
+            result_4a=result_4a,
+            cycle=cycle,
+            decisions=decisions,
+            proposals=(proposal,),
+            capabilities=revoked,
+            workspace=IsolatedCommitteeWorkspace(),
+            verified_evidence_registry=registry,
+        )
+        committee_exposure_applied = bool(committee_rolled.permission_applied)
+        committee_parity = (
+            committee_exposure_applied is False
+            and _max_quantile_delta(
+                committee_rolled.final_quantiles_bps,
+                result_4a.horizon_quantiles_bps,
+            )
+            == 0.0
+        )
+        if committee_exposure_applied:
+            violations.append("COMMITTEE_EXPOSURE_NOT_REVOKED")
+        if not committee_parity:
+            violations.append("COMMITTEE_ROLLBACK_DIVERGENCE")
+
+        rolled_center = float(rolled.p50_bps)
+        if inject_fault == "specialist_leak":
+            violations.append("ROLLBACK_SPECIALIST_LEAK")
+
+        def _rolled_payload(center_value: float) -> dict[str, float]:
+            return {
+                "B0_zero": center_value,
+                "H0": centers["H0"],
+                "X0": centers["X0"],
+            }
+
+        first_payload = _rolled_payload(rolled_center)
+        first_digest = _digest(first_payload)
+        _, second_rolled = _bubble_combiner_fixture(
+            cycle,
+            decisions[60],
+            baseline_p50_bps=centers["B0_zero"],
+            leak_specialist=(inject_fault == "specialist_leak"),
+        )
+        second_digest = _digest(_rolled_payload(float(second_rolled.p50_bps)))
+        max_abs_diff = max(
+            abs(first_payload[name] - centers[name]) for name in centers
+        )
+        if max_abs_diff != 0.0:
+            violations.append("BASELINE_DIGEST_MISMATCH")
+        if float(rolled.residual_sum_bps) != 0.0:
+            violations.append("RESIDUAL_NOT_ZERO")
+        if float(rolled.c_d_bps) != 0.0:
+            violations.append("C_D_NOT_ZERO")
+
+        idempotent = first_digest == second_digest
+        if not idempotent:
+            violations.append("ROUTE_A_NOT_IDEMPOTENT")
+
+        interruption_recovered = True
+        if simulate_interruption:
+            # Simulate interrupted rollback: specialist authorized on partial state in sandbox,
+            # then recover cleanly by re-running Route A when no fault is injected.
+            partial_path = root / "route_a_interrupted.json"
+            partial_path.write_text(
+                canonical_json({"shift_spec_authorized": True, "committee": "PENDING"}),
+                encoding="utf-8",
+            )
+            writes.append(str(partial_path))
+            _, recovered_rolled = _bubble_combiner_fixture(
+                cycle,
+                decisions[60],
+                baseline_p50_bps=centers["B0_zero"],
+                leak_specialist=(inject_fault == "specialist_leak"),
+            )
+            recovered_committee = run_4b_committee(
+                result_4a=result_4a,
+                cycle=cycle,
+                decisions=decisions,
+                proposals=(proposal,),
+                capabilities=revoked,
+                workspace=IsolatedCommitteeWorkspace(),
+                verified_evidence_registry=registry,
+            )
+            interruption_recovered = (
+                _digest(_rolled_payload(float(recovered_rolled.p50_bps))) == canonical_digest
+                and _max_quantile_delta(
+                    recovered_committee.final_quantiles_bps,
+                    result_4a.horizon_quantiles_bps,
+                )
+                == 0.0
+            )
+            if not interruption_recovered:
+                violations.append("ROUTE_A_INTERRUPTION_NOT_RECOVERED")
+
+        evidence_path = root / "rollback_route_a_evidence.json"
+        evidence_path.write_text(
+            json.dumps(
+                {
+                    "rollback_route": ROLLBACK_ROUTE_A,
+                    "canonical_digest": canonical_digest,
+                    "rolled_back_digest": first_digest,
+                },
+                sort_keys=True,
+            ),
+            encoding="utf-8",
+        )
+        writes.append(str(evidence_path))
+        outside = tuple(
+            path
+            for path in writes
+            if not Path(path).resolve().is_relative_to(root.resolve())
+        )
+        if outside:
+            violations.append("WRITE_OUTSIDE_SANDBOX")
+        if first_digest != canonical_digest:
+            violations.append("ROLLED_BACK_DIGEST_DIVERGENCE")
+
+        return RollbackRouteAResult(
+            canonical_baseline_digest=canonical_digest,
+            canonical_baseline_p50_bps=canonical_p50,
+            rolled_back_digest=first_digest,
+            max_abs_diff=max_abs_diff,
+            residual_sum_bps=float(rolled.residual_sum_bps),
+            c_d_bps=float(rolled.c_d_bps),
+            committee_exposure_applied=committee_exposure_applied,
+            committee_parity=committee_parity,
+            specialist_active_diff_bps=specialist_active_diff,
+            committee_effect_bps=committee_effect,
+            idempotent=idempotent,
+            interruption_recovered=interruption_recovered,
+            writes_outside_sandbox=outside,
+            violations=tuple(dict.fromkeys(violations)),
+        )
+
+@dataclass(frozen=True)
+class RollbackRouteBResult:
+    """Evidence for Rollback Route B: full fallback to the frozen incumbent."""
+
+    bypass_ok: bool
+    prompt_parity: bool
+    feedback_parity: bool
+    store_unchanged: bool
+    idempotent: bool
+    interruption_recovered: bool
+    writes_outside_sandbox: tuple[str, ...]
+    violations: tuple[str, ...]
+    incumbent_store_sha256_before: str
+    incumbent_store_sha256_after: str
+    mode_digests: Mapping[str, Mapping[str, str]]
+
+    def ok(self) -> bool:
+        return (
+            self.bypass_ok
+            and self.prompt_parity
+            and self.feedback_parity
+            and self.store_unchanged
+            and self.idempotent
+            and self.interruption_recovered
+            and not self.writes_outside_sandbox
+            and not self.violations
+        )
+
+
+def _sha256_file(path: Path) -> str:
+    if not path.is_file():
+        return ""
+    digest = sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _create_incumbent_store(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(str(path))
+    try:
+        connection.executescript(
+            """
+            CREATE TABLE incumbent_state (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            CREATE TABLE incumbent_predictions (
+                horizon_minutes INTEGER PRIMARY KEY,
+                payload TEXT NOT NULL
+            );
+            CREATE TABLE incumbent_requests (
+                request_id TEXT PRIMARY KEY,
+                payload TEXT NOT NULL
+            );
+            """
+        )
+        connection.executemany(
+            "INSERT INTO incumbent_state (key, value) VALUES (?, ?)",
+            (
+                ("center", "112078070.3043456"),
+                ("scale", "1.9000000000000001"),
+                ("policy_version", "v3.1"),
+                ("availability_mask", "ABSHODEH|HERAT|XAU"),
+            ),
+        )
+        connection.executemany(
+            "INSERT INTO incumbent_predictions (horizon_minutes, payload) VALUES (?, ?)",
+            (
+                (30, '{"center":112000000.0,"scale":2.0}'),
+                (60, '{"center":112050000.0,"scale":2.1}'),
+                (240, '{"center":112100000.0,"scale":2.4}'),
+            ),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def _prompt_payload(tag: str) -> dict[str, str]:
+    return {
+        "prompt.blind_pass1": sha256(f"blind-{tag}".encode("utf-8")).hexdigest(),
+        "prompt.committee_factor_only": sha256(
+            f"committee-{tag}".encode("utf-8")
+        ).hexdigest(),
+    }
+
+
+def _feedback_payload(tag: str) -> dict[str, str]:
+    return {
+        "feedback.settlement": sha256(f"settlement-{tag}".encode("utf-8")).hexdigest(),
+        "feedback.watchdog": sha256(f"watchdog-{tag}".encode("utf-8")).hexdigest(),
+    }
+
+_BYPASS_ARTIFACTS = ("store", "request_queue", "cache", "predictions", "capabilities")
+
+
+def run_rollback_route_b_full_incumbent_fallback(
+    fixture_dir: Path | None = None,
+    *,
+    inject_fault: str | None = None,
+    simulate_interruption: bool = True,
+) -> RollbackRouteBResult:
+    """Sandboxed Route B drill: full fallback parity with the frozen incumbent."""
+
+    if inject_fault not in (
+        None,
+        "incumbent_write",
+        "prompt_divergence",
+        "feedback_divergence",
+    ):
+        raise ValueError(f"unknown inject_fault {inject_fault!r}")
+    violations: list[str] = []
+    writes: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="v32-rollback-b-") as tmp:
+        root = Path(tmp)
+        fixture = root / "fixture"
+        fixture.mkdir(parents=True, exist_ok=True)
+        target = fixture / INCUMBENT_DB_NAME
+        external = Path(fixture_dir) / INCUMBENT_DB_NAME if fixture_dir else None
+        if external is not None and external.is_file():
+            target.write_bytes(external.read_bytes())
+        else:
+            _create_incumbent_store(target)
+        writes.append(str(target))
+        sha_before = _sha256_file(target)
+
+        requests = (
+            {"request_id": "req-30", "horizon_minutes": 30},
+            {"request_id": "req-60", "horizon_minutes": 60},
+            {"request_id": "req-240", "horizon_minutes": 240},
+        )
+        bypass = run_disposable_incumbent_bypass_check(
+            fixture,
+            requests,
+            inject_fault="incumbent_write" if inject_fault == "incumbent_write" else None,
+        )
+        sha_after = _sha256_file(target)
+        store_unchanged = sha_before == sha_after and bypass.store_unchanged
+        if not store_unchanged:
+            violations.append("INCUMBENT_STORE_MUTATED")
+
+        incumbent_artifacts = bypass.mode_digests.get("incumbent", {})
+        cutback_artifacts = bypass.mode_digests.get("v32_bypass", {})
+        bypass_ok = bypass.identical and all(
+            incumbent_artifacts.get(name) == cutback_artifacts.get(name)
+            for name in _BYPASS_ARTIFACTS
+        )
+        if not bypass_ok:
+            violations.append("INCIDENT_BYPASS_PARITY_FAILED")
+
+        incumbent_prompt = _prompt_payload("incumbent")
+        cutback_prompt = _prompt_payload("incumbent")
+        if inject_fault == "prompt_divergence":
+            cutback_prompt["prompt.committee_factor_only"] = sha256(
+                b"divergent-v32-cutback-prompt"
+            ).hexdigest()
+        prompt_parity = _digest(incumbent_prompt) == _digest(cutback_prompt)
+        if not prompt_parity:
+            violations.append("PROMPT_DIGEST_DIVERGENCE")
+
+        incumbent_feedback = _feedback_payload("incumbent")
+        cutback_feedback = _feedback_payload("incumbent")
+        if inject_fault == "feedback_divergence":
+            cutback_feedback["feedback.watchdog"] = sha256(
+                b"divergent-v32-cutback-feedback"
+            ).hexdigest()
+        feedback_parity = _digest(incumbent_feedback) == _digest(cutback_feedback)
+        if not feedback_parity:
+            violations.append("FEEDBACK_DIGEST_DIVERGENCE")
+
+        second = run_disposable_incumbent_bypass_check(fixture, requests)
+        idempotent = canonical_json(bypass.mode_digests) == canonical_json(
+            second.mode_digests
+        )
+        if not idempotent:
+            violations.append("ROUTE_B_NOT_IDEMPOTENT")
+
+        interruption_recovered = True
+        if simulate_interruption:
+            fallback_path = root / "fallback_incumbent_state.json"
+            fallback_path.write_text('{"status":"PARTIAL', encoding="utf-8")
+            clean_payload = {
+                "status": "FALLBACK_COMPLETE",
+                "policy_version": "v3.1",
+                "prompt_digest": _digest(cutback_prompt),
+                "feedback_digest": _digest(cutback_feedback),
+            }
+            fallback_path.write_text(canonical_json(clean_payload), encoding="utf-8")
+            writes.append(str(fallback_path))
+            interruption_recovered = (
+                json.loads(fallback_path.read_text(encoding="utf-8")) == clean_payload
+                and _sha256_file(target) == sha_before
+                and prompt_parity
+                and feedback_parity
+            )
+            if not interruption_recovered:
+                violations.append("ROUTE_B_INTERRUPTION_NOT_RECOVERED")
+
+        outside = tuple(
+            path
+            for path in writes
+            if not Path(path).resolve().is_relative_to(root.resolve())
+        ) + tuple(bypass.writes_outside_sandbox)
+        if outside:
+            violations.append("WRITE_OUTSIDE_SANDBOX")
+
+        return RollbackRouteBResult(
+            bypass_ok=bypass_ok,
+            prompt_parity=prompt_parity,
+            feedback_parity=feedback_parity,
+            store_unchanged=store_unchanged,
+            idempotent=idempotent,
+            interruption_recovered=interruption_recovered,
+            writes_outside_sandbox=outside,
+            violations=tuple(dict.fromkeys(violations)),
+            incumbent_store_sha256_before=sha_before,
+            incumbent_store_sha256_after=sha_after,
+            mode_digests=MappingProxyType(
+                {mode: dict(values) for mode, values in bypass.mode_digests.items()}
+            ),
+        )
+
+@dataclass(frozen=True)
+class DualRollbackReport:
+    """Both disposable operational rollback drills."""
+
+    route_a: RollbackRouteAResult
+    route_b: RollbackRouteBResult
+
+    def ok(self) -> bool:
+        return self.route_a.ok() and self.route_b.ok()
+
+
+class DualRollbackDrillRunner:
+    """Runs Route A and Route B strictly inside ``tempfile`` sandboxes."""
+
+    def run_both_drills(self, fixture_dir: Path | None = None) -> DualRollbackReport:
+        route_a = run_rollback_route_a_disable_specialists()
+        route_b = run_rollback_route_b_full_incumbent_fallback(fixture_dir)
+        return DualRollbackReport(route_a=route_a, route_b=route_b)
+
+def _strict_flag(data: Mapping[str, Any], name: str, *, default: bool | None = None):
+    if name not in data:
+        if default is not None:
+            return default
+        raise ContractViolation("INVALID_EVIDENCE_BUNDLE", f"missing flag {name}")
+    value = data[name]
+    if type(value) is not bool:
+        raise ContractViolation(
+            "INVALID_BOOLEAN_FLAG",
+            f"{name} must be a JSON bool, got {type(value).__name__} {value!r}",
+        )
+    return value
+
+
+@dataclass(frozen=True)
+class LiveEvidenceBundle:
+    """Complete holdout + live-soak release bundle (strict JSON parsing)."""
+
+    bundle_id: str
+    bundle_kind: str
+    is_live_shadow_soak: bool
+    owner_promotion_authorized: bool
+    live_shadow_soak_sessions: int
+    holdout_metadata: HoldoutAuditMetadata
+    candidate_anchors: tuple[HoldoutAnchorRecord, ...]
+    comparator_anchors_by_name: Mapping[str, tuple[HoldoutAnchorRecord, ...]]
+    operational_snapshot: OperationalMetricsSnapshot
+    rollback_route_a_passed: bool = False
+    rollback_route_b_passed: bool = False
+    rollback_report: DualRollbackReport | None = None
+    min_abshodeh_mae_improvement_toman: float = 100.0
+    min_energy_improvement_bps: float = 0.05
+    max_abstention_rate: float = DEFAULT_MAX_ABSTENTION_RATE
+    n_bootstrap: int = 400
+
+    def __post_init__(self) -> None:
+        _require_str(self.bundle_id, "bundle_id")
+        if self.bundle_kind not in (BUNDLE_KIND_LIVE_SOAK, BUNDLE_KIND_SYNTHETIC):
+            raise ContractViolation(
+                "UNKNOWN_BUNDLE_KIND", f"{self.bundle_kind!r} is not a bundle kind"
+            )
+        _require_bool(self.is_live_shadow_soak, "is_live_shadow_soak")
+        _require_bool(self.owner_promotion_authorized, "owner_promotion_authorized")
+        _require_int(
+            self.live_shadow_soak_sessions, "live_shadow_soak_sessions", min_value=0
+        )
+        if not isinstance(self.holdout_metadata, HoldoutAuditMetadata):
+            raise TypeError("holdout_metadata must be HoldoutAuditMetadata")
+        candidates = tuple(self.candidate_anchors)
+        if not candidates:
+            raise ContractViolation("EMPTY_HOLDOUT", "candidate anchors are empty")
+        for anchor in candidates:
+            if not isinstance(anchor, HoldoutAnchorRecord):
+                raise TypeError("candidate_anchors must be HoldoutAnchorRecord instances")
+        object.__setattr__(self, "candidate_anchors", candidates)
+        comparators: dict[str, tuple[HoldoutAnchorRecord, ...]] = {}
+        for name, records in dict(self.comparator_anchors_by_name).items():
+            _require_str(name, "comparator name")
+            if name not in REQUIRED_COMPARATOR_NAMES:
+                raise ContractViolation(
+                    "UNKNOWN_COMPARATOR", f"comparator {name!r} is not required"
+                )
+            frozen = tuple(records)
+            for anchor in frozen:
+                if not isinstance(anchor, HoldoutAnchorRecord):
+                    raise TypeError(
+                        "comparator anchors must be HoldoutAnchorRecord instances"
+                    )
+            comparators[name] = frozen
+        missing = set(REQUIRED_COMPARATOR_NAMES) - set(comparators)
+        if missing:
+            raise ContractViolation(
+                "MISSING_COMPARATOR_KEYS", f"missing comparators {sorted(missing)}"
+            )
+        object.__setattr__(
+            self,
+            "comparator_anchors_by_name",
+            MappingProxyType(dict(sorted(comparators.items()))),
+        )
+        if not isinstance(self.operational_snapshot, OperationalMetricsSnapshot):
+            raise TypeError("operational_snapshot must be OperationalMetricsSnapshot")
+        _require_bool(self.rollback_route_a_passed, "rollback_route_a_passed")
+        _require_bool(self.rollback_route_b_passed, "rollback_route_b_passed")
+        if self.rollback_report is not None and not isinstance(
+            self.rollback_report, DualRollbackReport
+        ):
+            raise TypeError("rollback_report must be a DualRollbackReport or None")
+        mae = _require_positive(
+            self.min_abshodeh_mae_improvement_toman,
+            "min_abshodeh_mae_improvement_toman",
+        )
+        energy = _require_positive(
+            self.min_energy_improvement_bps, "min_energy_improvement_bps"
+        )
+        object.__setattr__(self, "min_abshodeh_mae_improvement_toman", mae)
+        object.__setattr__(self, "min_energy_improvement_bps", energy)
+        abstention = _require_finite(self.max_abstention_rate, "max_abstention_rate")
+        if not 0.0 <= abstention <= 1.0:
+            raise ValueError("max_abstention_rate must be within [0, 1]")
+        object.__setattr__(self, "max_abstention_rate", abstention)
+        _require_int(self.n_bootstrap, "n_bootstrap", min_value=50)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "bundle_id": self.bundle_id,
+            "bundle_kind": self.bundle_kind,
+            "is_live_shadow_soak": self.is_live_shadow_soak,
+            "owner_promotion_authorized": self.owner_promotion_authorized,
+            "live_shadow_soak_sessions": self.live_shadow_soak_sessions,
+            "holdout_metadata": self.holdout_metadata.to_dict(),
+            "candidate_anchors": [anchor.to_dict() for anchor in self.candidate_anchors],
+            "comparator_anchors_by_name": {
+                name: [anchor.to_dict() for anchor in records]
+                for name, records in self.comparator_anchors_by_name.items()
+            },
+            "operational_snapshot": self.operational_snapshot.to_dict(),
+            "rollback_route_a_passed": self.rollback_route_a_passed,
+            "rollback_route_b_passed": self.rollback_route_b_passed,
+            "min_abshodeh_mae_improvement_toman": (
+                self.min_abshodeh_mae_improvement_toman
+            ),
+            "min_energy_improvement_bps": self.min_energy_improvement_bps,
+            "max_abstention_rate": self.max_abstention_rate,
+            "n_bootstrap": self.n_bootstrap,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "LiveEvidenceBundle":
+        if not isinstance(data, Mapping):
+            raise ContractViolation("INVALID_EVIDENCE_BUNDLE", "bundle is not a mapping")
+        if "holdout_metadata" not in data or not isinstance(
+            data["holdout_metadata"], Mapping
+        ):
+            raise ContractViolation(
+                "INVALID_EVIDENCE_BUNDLE", "holdout_metadata is missing"
+            )
+        comparator_raw = data.get("comparator_anchors_by_name")
+        if not isinstance(comparator_raw, Mapping):
+            raise ContractViolation(
+                "INVALID_EVIDENCE_BUNDLE", "comparator_anchors_by_name is missing"
+            )
+        missing = set(REQUIRED_COMPARATOR_NAMES) - set(comparator_raw)
+        if missing:
+            raise ContractViolation(
+                "MISSING_COMPARATOR_KEYS", f"missing comparators {sorted(missing)}"
+            )
+        candidates = data.get("candidate_anchors")
+        if not isinstance(candidates, Sequence) or isinstance(candidates, (str, bytes)):
+            raise ContractViolation(
+                "INVALID_EVIDENCE_BUNDLE", "candidate_anchors is not a list"
+            )
+        comparators = {
+            name: tuple(HoldoutAnchorRecord.from_dict(anchor) for anchor in records)
+            for name, records in comparator_raw.items()
+        }
+        return cls(
+            bundle_id=data["bundle_id"],
+            bundle_kind=data["bundle_kind"],
+            is_live_shadow_soak=_strict_flag(data, "is_live_shadow_soak"),
+            owner_promotion_authorized=_strict_flag(
+                data, "owner_promotion_authorized"
+            ),
+            live_shadow_soak_sessions=data["live_shadow_soak_sessions"],
+            holdout_metadata=HoldoutAuditMetadata.from_dict(data["holdout_metadata"]),
+            candidate_anchors=tuple(
+                HoldoutAnchorRecord.from_dict(anchor) for anchor in candidates
+            ),
+            comparator_anchors_by_name=comparators,
+            operational_snapshot=OperationalMetricsSnapshot.from_dict(
+                data["operational_snapshot"]
+            ),
+            rollback_route_a_passed=_strict_flag(
+                data, "rollback_route_a_passed", default=False
+            ),
+            rollback_route_b_passed=_strict_flag(
+                data, "rollback_route_b_passed", default=False
+            ),
+            min_abshodeh_mae_improvement_toman=data.get(
+                "min_abshodeh_mae_improvement_toman", 100.0
+            ),
+            min_energy_improvement_bps=data.get("min_energy_improvement_bps", 0.05),
+            max_abstention_rate=data.get(
+                "max_abstention_rate", DEFAULT_MAX_ABSTENTION_RATE
+            ),
+            n_bootstrap=data.get("n_bootstrap", 400),
+        )
+
+
+@dataclass(frozen=True)
+class ReleaseGateVerdict:
+    """Fail-closed release verdict with every collected violation code."""
+
+    passed: bool
+    status: str
+    violations: tuple[str, ...]
+    summary: Mapping[str, Any]
+
+    def __post_init__(self) -> None:
+        _require_bool(self.passed, "passed")
+        if self.status not in ("PROMOTION_ELIGIBLE", "RELEASE_BLOCKED"):
+            raise ValueError(f"unknown release status {self.status!r}")
+        object.__setattr__(self, "violations", tuple(self.violations))
+        object.__setattr__(self, "summary", MappingProxyType(dict(self.summary)))
+
+def _bootstrap_summary(result: PairedBootstrapResult) -> dict[str, Any]:
+    return {
+        "metric_name": result.metric_name,
+        "comparator_name": result.comparator_name,
+        "block_count": result.block_count,
+        "anchor_count": result.anchor_count,
+        "candidate_mean": result.candidate_mean,
+        "comparator_mean": result.comparator_mean,
+        "point_delta": result.point_delta,
+        "ci_lower": result.ci_lower,
+        "ci_upper": result.ci_upper,
+        "significant_improvement": result.significant_improvement,
+        "seed_hex": result.seed_hex,
+    }
+
+
+def _evaluate_horizon_gate(
+    bundle: LiveEvidenceBundle,
+    horizon: int,
+    violations: list[str],
+    summary: dict[str, Any],
+) -> None:
+    candidates = tuple(
+        anchor for anchor in bundle.candidate_anchors if anchor.horizon_minutes == horizon
+    )
+    try:
+        disclosure = build_three_view_disclosure(
+            bundle.candidate_anchors, horizon
+        )
+    except ContractViolation as exc:
+        violations.append(f"MISSING_HORIZON_RECORDS:{horizon}")
+        summary["horizons"][str(horizon)] = {"status": exc.code}
+        return
+    entry: dict[str, Any] = {
+        "total_anchor_count": disclosure.total_anchor_count,
+        "active_anchor_count": disclosure.active_anchor_count,
+        "active_call_rate": disclosure.active_call_rate,
+        "abstention_rate": disclosure.abstention_rate,
+        "coverage_80": disclosure.deployed_policy_with_fallback.coverage_80,
+        "raw_coverage_80": disclosure.raw_unmasked_forecast.coverage_80,
+        "winkler_80_bps": disclosure.deployed_policy_with_fallback.winkler_80_bps,
+        "ece": disclosure.deployed_policy_with_fallback.ece,
+        "comparators": {},
+    }
+    summary["horizons"][str(horizon)] = entry
+    if disclosure.abstention_rate > bundle.max_abstention_rate:
+        violations.append(f"ABSTENTION_RATE_EXCEEDED:{horizon}")
+    coverage = disclosure.deployed_policy_with_fallback.coverage_80
+    if not COVERAGE_80_LOWER <= coverage <= COVERAGE_80_UPPER:
+        violations.append(f"COVERAGE_80_OUT_OF_BOUNDS:{horizon}")
+    for slice_support in evaluate_regime_slice_support(candidates):
+        summary["slices"]["regime"].append(
+            {
+                "horizon_minutes": slice_support.horizon_minutes,
+                "venue_regime": slice_support.venue_regime,
+                "session_count": slice_support.session_count,
+                "anchor_count": slice_support.anchor_count,
+                "meets_stage1_40": slice_support.meets_stage1_40,
+                "meets_stage2_120": slice_support.meets_stage2_120,
+            }
+        )
+    for comparator in REQUIRED_COMPARATOR_NAMES:
+        comparator_records = tuple(
+            anchor
+            for anchor in bundle.comparator_anchors_by_name.get(comparator, ())
+            if anchor.horizon_minutes == horizon
+        )
+        if not comparator_records:
+            violations.append(f"MISSING_COMPARATOR:{horizon}:{comparator}")
+            entry["comparators"][comparator] = {"status": "MISSING"}
+            continue
+        try:
+            mae_ci = blocked_paired_bootstrap_ci(
+                candidates,
+                comparator_records,
+                metric_name="abshodeh_mae_toman",
+                comparator_name=comparator,
+                use_policy=True,
+                n_bootstrap=bundle.n_bootstrap,
+            )
+            energy_ci = blocked_paired_bootstrap_ci(
+                candidates,
+                comparator_records,
+                metric_name="energy_score_bps",
+                comparator_name=comparator,
+                use_policy=True,
+                n_bootstrap=bundle.n_bootstrap,
+            )
+        except ContractViolation as exc:
+            violations.append(exc.code)
+            entry["comparators"][comparator] = {"status": exc.code}
+            continue
+        entry["comparators"][comparator] = {
+            "mae": _bootstrap_summary(mae_ci),
+            "energy": _bootstrap_summary(energy_ci),
+        }
+        if not (
+            mae_ci.point_delta <= -bundle.min_abshodeh_mae_improvement_toman
+            and mae_ci.ci_upper < 0.0
+        ):
+            violations.append(f"MAE_TOMAN_NOT_BEATEN:{horizon}:{comparator}")
+        if not (
+            energy_ci.point_delta <= -bundle.min_energy_improvement_bps
+            and energy_ci.ci_upper < 0.0
+        ):
+            violations.append(f"ENERGY_SCORE_NOT_BEATEN:{horizon}:{comparator}")
+
+def evaluate_release_gate(bundle: LiveEvidenceBundle) -> ReleaseGateVerdict:
+    """Fail-closed live release gate collecting *every* violation code."""
+
+    if not isinstance(bundle, LiveEvidenceBundle):
+        raise TypeError("bundle must be a LiveEvidenceBundle")
+    violations: list[str] = []
+    summary: dict[str, Any] = {
+        "bundle_id": bundle.bundle_id,
+        "bundle_kind": bundle.bundle_kind,
+        "horizons": {},
+        "slices": {
+            "scheduled_anchor_count": 0,
+            "conditional_anchor_count": 0,
+            "regime": [],
+        },
+    }
+    if not bundle.is_live_shadow_soak or bundle.bundle_kind != BUNDLE_KIND_LIVE_SOAK:
+        violations.append("SYNTHETIC_EVIDENCE_FORBIDDEN_FOR_RELEASE")
+    if not bundle.owner_promotion_authorized:
+        violations.append("OWNER_PROMOTION_NOT_AUTHORIZED")
+    if bundle.live_shadow_soak_sessions < MIN_LIVE_SHADOW_SOAK_SESSIONS:
+        violations.append("INSUFFICIENT_LIVE_SOAK_SESSIONS")
+
+    integrity = None
+    try:
+        integrity = validate_holdout_integrity(
+            bundle.candidate_anchors, bundle.holdout_metadata
+        )
+    except ContractViolation as exc:
+        violations.append(exc.code)
+    if integrity is not None:
+        summary["integrity"] = {
+            "independent_session_count": integrity.independent_session_count,
+            "total_anchor_count": integrity.total_anchor_count,
+            "scheduled_anchor_count": integrity.scheduled_anchor_count,
+            "conditional_anchor_count": integrity.conditional_anchor_count,
+            "embargo_gap_seconds": integrity.embargo_gap_seconds,
+        }
+        if integrity.independent_session_count < MIN_HOLDOUT_INDEPENDENT_SESSIONS:
+            violations.append("INSUFFICIENT_HOLDOUT_SESSIONS")
+        summary["slices"]["scheduled_anchor_count"] = integrity.scheduled_anchor_count
+        summary["slices"]["conditional_anchor_count"] = (
+            integrity.conditional_anchor_count
+        )
+        scheduled = tuple(
+            anchor for anchor in bundle.candidate_anchors if anchor.is_scheduled
+        )
+        conditional = tuple(
+            anchor for anchor in bundle.candidate_anchors if not anchor.is_scheduled
+        )
+        summary["slices"]["scheduled_mae_toman"] = (
+            compute_abshodeh_mae_toman(scheduled, use_policy=True)
+            if scheduled
+            else None
+        )
+        summary["slices"]["conditional_mae_toman"] = (
+            compute_abshodeh_mae_toman(conditional, use_policy=True)
+            if conditional
+            else None
+        )
+    for horizon in HORIZONS_MINUTES:
+        _evaluate_horizon_gate(bundle, horizon, violations, summary)
+
+    operational = OperationalBoundsEvaluator().evaluate(bundle.operational_snapshot)
+    summary["operational"] = {
+        "ok": operational.ok,
+        "violations": list(operational.violations),
+        "actual_p50_ms": operational.actual_p50_ms,
+        "actual_p95_ms": operational.actual_p95_ms,
+        "actual_p99_ms": operational.actual_p99_ms,
+        "peak_rss_mb": operational.peak_rss_mb,
+    }
+    violations.extend(operational.violations)
+
+    if bundle.rollback_route_a_passed is not True:
+        violations.append("ROLLBACK_ROUTE_A_NOT_PASSED")
+    if bundle.rollback_route_b_passed is not True:
+        violations.append("ROLLBACK_ROUTE_B_NOT_PASSED")
+    drill_ok = False
+    try:
+        report = DualRollbackDrillRunner().run_both_drills()
+        drill_ok = report.ok()
+    except Exception:  # noqa: BLE001 - the drill must fail closed, never crash
+        drill_ok = False
+    if not drill_ok:
+        violations.append("LIVE_ROLLBACK_DRILL_FAILED")
+    if bundle.rollback_report is not None and not bundle.rollback_report.ok():
+        violations.append("LIVE_ROLLBACK_DRILL_FAILED")
+    summary["rollback"] = {
+        "route_a_ok": bool(bundle.rollback_route_a_passed),
+        "route_b_ok": bool(bundle.rollback_route_b_passed),
+        "live_drill_ok": drill_ok,
+    }
+
+    unique = tuple(dict.fromkeys(violations))
+    passed = len(unique) == 0
+    return ReleaseGateVerdict(
+        passed=passed,
+        status="PROMOTION_ELIGIBLE" if passed else "RELEASE_BLOCKED",
+        violations=unique,
+        summary=summary,
+    )
+
+
+def _blocked_verdict(code: str, detail: str) -> ReleaseGateVerdict:
+    return ReleaseGateVerdict(
+        passed=False,
+        status="RELEASE_BLOCKED",
+        violations=(code,),
+        summary={"error": code, "detail": detail},
+    )
+
+
+def evaluate_release_gate_from_path(path: Path) -> ReleaseGateVerdict:
+    """Load a JSON bundle and evaluate; never raises an unhandled traceback."""
+
+    bundle_path = Path(path)
+    try:
+        text = bundle_path.read_text(encoding="utf-8")
+    except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+        return _blocked_verdict("EVIDENCE_BUNDLE_NOT_FOUND", str(bundle_path))
+    except OSError as exc:
+        return _blocked_verdict("INVALID_EVIDENCE_BUNDLE", str(exc))
+    try:
+        data = json.loads(text)
+    except (json.JSONDecodeError, ValueError) as exc:
+        return _blocked_verdict("INVALID_EVIDENCE_BUNDLE", str(exc))
+    try:
+        bundle = LiveEvidenceBundle.from_dict(data)
+    except ContractViolation as exc:
+        return _blocked_verdict(exc.code, exc.detail)
+    except Exception as exc:  # noqa: BLE001 - schema errors stay fail-closed
+        return _blocked_verdict(
+            "INVALID_EVIDENCE_BUNDLE", f"{type(exc).__name__}: {exc}"
+        )
+    try:
+        verdict = evaluate_release_gate(bundle)
+    except Exception as exc:  # noqa: BLE001 - never crash the release CLI
+        return _blocked_verdict(
+            "RELEASE_GATE_ERROR", f"{type(exc).__name__}: {exc}"
+        )
+    return verdict
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

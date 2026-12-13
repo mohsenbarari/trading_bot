@@ -14,8 +14,12 @@ coherent 48-step ``4A`` trajectory simulator and the isolated factor-only ``4B``
 committee (blind pass-1 wall).  Stage 4 adds the wave-2 challengers: the
 dual-endpoint lead-lag heads, the soft-shrinkage memory / staged calibration /
 watchdog family and the prefix-frozen intraday ``granite_ttm`` 240m challenger.
-Holdout evidence remains explicitly outstanding and is registered by the
-acceptance harness.
+Stage 5 adds pre-registered holdout scoring, the untouched post-embargo holdout
+audit, a session/cluster block paired bootstrap, three-view abstention
+disclosure, regime-slice support, operational latency/RSS bounds, two
+disposable rollback drills and the fail-closed live release gate.  Live
+production soak evidence remains explicitly outstanding and is registered by
+the acceptance harness.
 """
 
 from __future__ import annotations
@@ -344,6 +348,64 @@ from .wave2_ttm import (
     simulate_ttm_continuation,
     validate_ttm_request,
 )
+from .stage5_release import (
+    BUNDLE_KIND_LIVE_SOAK,
+    BUNDLE_KIND_SYNTHETIC,
+    CANONICAL_CONTROL_NAMES,
+    COVERAGE_80_LOWER,
+    COVERAGE_80_UPPER,
+    DEFAULT_MAX_ABSTENTION_RATE,
+    DEFAULT_MAX_BACKLOG,
+    DEFAULT_MAX_READINESS_SEC,
+    DEFAULT_MAX_RSS_MB,
+    FROZEN_INCUMBENT_NAME,
+    LATENCY_SCOPE_INCREMENTAL_BUS,
+    LEGACY_FULL_BUS_REFERENCE_MS,
+    MIN_HOLDOUT_EMBARGO_SEC,
+    MIN_HOLDOUT_INDEPENDENT_SESSIONS,
+    MIN_LIVE_SHADOW_SOAK_SESSIONS,
+    MIN_SLICE_SESSIONS_STAGE1,
+    MIN_SLICE_SESSIONS_STAGE2,
+    OUTCOME_CLASSES,
+    REQUIRED_COMPARATOR_NAMES,
+    ROLLBACK_ROUTE_A,
+    ROLLBACK_ROUTE_B,
+    TARGET_INCREMENTAL_BUS_P99_MS,
+    DualRollbackDrillRunner,
+    DualRollbackReport,
+    HoldoutAnchorRecord,
+    HoldoutAuditMetadata,
+    HoldoutIntegritySummary,
+    HorizonMetricBundle,
+    LiveEvidenceBundle,
+    OperationalBoundsEvaluator,
+    OperationalMetricsSnapshot,
+    OperationalVerdict,
+    PairedBootstrapResult,
+    RegimeSliceSupport,
+    ReleaseGateVerdict,
+    RollbackRouteAResult,
+    RollbackRouteBResult,
+    ThreeViewDisclosure,
+    blocked_paired_bootstrap_ci,
+    build_three_view_disclosure,
+    compute_abshodeh_mae_toman,
+    compute_brier_3class,
+    compute_coverage_80,
+    compute_ece_3class,
+    compute_horizon_metrics,
+    compute_percentile,
+    compute_width_80_bps,
+    compute_winkler_80_bps,
+    evaluate_regime_slice_support,
+    evaluate_release_gate,
+    evaluate_release_gate_from_path,
+    run_in_memory_v32_latency_benchmark,
+    run_rollback_route_a_disable_specialists,
+    run_rollback_route_b_full_incumbent_fallback,
+    validate_holdout_integrity,
+)
+
 
 __all__ = [
     "ALLOWED_DISPOSITIONS",
@@ -655,4 +717,65 @@ __all__ += [
     "run_ttm_four_cell_comparison",
     "simulate_ttm_continuation",
     "validate_ttm_request",
+]
+
+STAGE5_NAMESPACE_VERSION = "pod-v32-stage5-1"
+
+__all__ += [
+    "BUNDLE_KIND_LIVE_SOAK",
+    "BUNDLE_KIND_SYNTHETIC",
+    "CANONICAL_CONTROL_NAMES",
+    "COVERAGE_80_LOWER",
+    "COVERAGE_80_UPPER",
+    "DEFAULT_MAX_ABSTENTION_RATE",
+    "DEFAULT_MAX_BACKLOG",
+    "DEFAULT_MAX_READINESS_SEC",
+    "DEFAULT_MAX_RSS_MB",
+    "DualRollbackDrillRunner",
+    "DualRollbackReport",
+    "FROZEN_INCUMBENT_NAME",
+    "HoldoutAnchorRecord",
+    "HoldoutAuditMetadata",
+    "HoldoutIntegritySummary",
+    "HorizonMetricBundle",
+    "LATENCY_SCOPE_INCREMENTAL_BUS",
+    "LEGACY_FULL_BUS_REFERENCE_MS",
+    "LiveEvidenceBundle",
+    "MIN_HOLDOUT_EMBARGO_SEC",
+    "MIN_HOLDOUT_INDEPENDENT_SESSIONS",
+    "MIN_LIVE_SHADOW_SOAK_SESSIONS",
+    "MIN_SLICE_SESSIONS_STAGE1",
+    "MIN_SLICE_SESSIONS_STAGE2",
+    "OUTCOME_CLASSES",
+    "OperationalBoundsEvaluator",
+    "OperationalMetricsSnapshot",
+    "OperationalVerdict",
+    "PairedBootstrapResult",
+    "REQUIRED_COMPARATOR_NAMES",
+    "ROLLBACK_ROUTE_A",
+    "ROLLBACK_ROUTE_B",
+    "RegimeSliceSupport",
+    "ReleaseGateVerdict",
+    "RollbackRouteAResult",
+    "RollbackRouteBResult",
+    "STAGE5_NAMESPACE_VERSION",
+    "TARGET_INCREMENTAL_BUS_P99_MS",
+    "ThreeViewDisclosure",
+    "blocked_paired_bootstrap_ci",
+    "build_three_view_disclosure",
+    "compute_abshodeh_mae_toman",
+    "compute_brier_3class",
+    "compute_coverage_80",
+    "compute_ece_3class",
+    "compute_horizon_metrics",
+    "compute_percentile",
+    "compute_width_80_bps",
+    "compute_winkler_80_bps",
+    "evaluate_regime_slice_support",
+    "evaluate_release_gate",
+    "evaluate_release_gate_from_path",
+    "run_in_memory_v32_latency_benchmark",
+    "run_rollback_route_a_disable_specialists",
+    "run_rollback_route_b_full_incumbent_fallback",
+    "validate_holdout_integrity",
 ]

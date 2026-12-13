@@ -1202,7 +1202,7 @@ class V32Stage0HarnessProfileTests(unittest.TestCase):
         self.assertEqual(
             set(harness.OUTSTANDING_ADAPTERS),
             {
-                "holdout_release_evidence",
+                "live_shadow_soak_40_sessions_evidence",
             },
         )
 

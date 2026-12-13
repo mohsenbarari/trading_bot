@@ -1,12 +1,13 @@
-"""Fail-closed dual-profile acceptance harness for POD V3.2 Stages 0-4.
+"""Fail-closed dual-profile acceptance harness for POD V3.2 Stages 0-5.
 
 ``--profile self-test`` must exit ``0`` only when the real Stage 0 contract
 tests, the real Stage 1 foundation tests, the real Stage 2 pillar/OOF tests, the
-real Stage 3 4A/4B tests, the real Stage 4 wave-2 challenger tests and every
-injected failure probe pass.
-``--profile full`` must exit ``1`` while the Stage 5 holdout adapter is
-outstanding so a stub or partial implementation can never pass a release
-profile.
+real Stage 3 4A/4B tests, the real Stage 4 wave-2 challenger tests, the real
+Stage 5 release-evidence tests and every injected failure probe pass.
+``--profile full`` must exit ``1`` unless a real ``LIVE_PRODUCTION_SOAK``
+evidence bundle is supplied and every Stage 0-5 suite, all 40 fail-closed meta
+checks and the live release gate pass; a stub, synthetic fixture or partial
+implementation can never pass a release profile.
 
 The harness performs no network, model, message, store or feature-flag action.
 """
@@ -72,6 +73,7 @@ from core.market_intelligence.pod_v32 import arb_4b as v32_arb  # noqa: E402
 from core.market_intelligence.pod_v32 import wave2_leadlag as v32_leadlag  # noqa: E402
 from core.market_intelligence.pod_v32 import wave2_memory_cal as v32_memory  # noqa: E402
 from core.market_intelligence.pod_v32 import wave2_ttm as v32_ttm  # noqa: E402
+from core.market_intelligence.pod_v32 import stage5_release as v32_release  # noqa: E402
 
 STAGE0_TEST_CASE_CLASS = "V32Stage0ContractTests"
 MIN_STAGE0_CONTRACT_TESTS = 25
@@ -83,6 +85,8 @@ STAGE3_TEST_CASE_CLASS = "V32Stage3TrajectoryAndCommitteeTests"
 MIN_STAGE3_4A_4B_TESTS = 24
 STAGE4_TEST_CASE_CLASS = "V32Stage4Wave2ChallengersTests"
 MIN_STAGE4_WAVE2_TESTS = 24
+STAGE5_TEST_CASE_CLASS = "V32Stage5ReleaseEvidenceTests"
+MIN_STAGE5_RELEASE_TESTS = 24
 CLI_PATH = Path(__file__).resolve()
 
 STATUS_IMPLEMENTED = "IMPLEMENTED_AND_VERIFIED"
@@ -256,17 +260,41 @@ STAGE_REGISTRY: tuple[StageSpec, ...] = (
     StageSpec(
         stage=5,
         name="Holdout, shadow soak, latency and rollback",
-        status=STATUS_OUTSTANDING,
+        status=STATUS_IMPLEMENTED,
         adapters=("holdout_release_evidence",),
-        items=(),
+        items=(
+            StageItem(
+                "untouched_post_embargo_holdout_and_block_bootstrap",
+                "24h embargo, train/selection/calibration contamination audit, session/cluster paired CI",
+            ),
+            StageItem(
+                "three_view_disclosure_and_regime_slice_support",
+                "raw, deployed-with-fallback and active-only views plus 40/120 session slices",
+            ),
+            StageItem(
+                "operational_incremental_bus_latency_and_rss_bounds",
+                "incremental-bus p99 <= 250ms (not the 883ms full-bus scope), RSS/readiness/backlog",
+            ),
+            StageItem(
+                "dual_disposable_rollback_drills_and_release_gate",
+                "Route A specialists-to-baselines, Route B incumbent fallback, fail-closed live gate",
+            ),
+        ),
     ),
 )
 
-OUTSTANDING_ADAPTERS: tuple[str, ...] = tuple(
-    adapter
-    for stage in STAGE_REGISTRY
-    if stage.status == STATUS_OUTSTANDING
-    for adapter in stage.adapters
+LIVE_RELEASE_EVIDENCE_ADAPTERS: tuple[str, ...] = (
+    "live_shadow_soak_40_sessions_evidence",
+)
+
+OUTSTANDING_ADAPTERS: tuple[str, ...] = (
+    tuple(
+        adapter
+        for stage in STAGE_REGISTRY
+        if stage.status == STATUS_OUTSTANDING
+        for adapter in stage.adapters
+    )
+    + LIVE_RELEASE_EVIDENCE_ADAPTERS
 )
 
 
@@ -1792,7 +1820,291 @@ def _check_w2_watchdog_passive_family_isolation_and_escalation_gate() -> None:
     )
 
 
+_S5_HOLDOUT_START = 1797000000
+_S5_TRAINING_CUTOFF = _S5_HOLDOUT_START - 86400
+_S5_BASE_TOMAN = 112000000.0
+
+
+def _s5_quantiles(center: float, half: float):
+    return {
+        "P10": center - half,
+        "P25": center - half * 0.5,
+        "P50": center,
+        "P75": center + half * 0.5,
+        "P90": center + half,
+    }
+
+
+def _s5_probs():
+    return {"UP": 0.8, "RANGE": 0.1, "DOWN": 0.1}
+
+
+def _s5_anchor(
+    anchor_id: str,
+    *,
+    horizon: int = 60,
+    session: str = "sess-1",
+    cluster: str = "",
+    origin: int | None = None,
+    active: bool = True,
+    inside: bool = True,
+    pred_error: float = 500.0,
+    energy: float = 0.01,
+) -> "v32_release.HoldoutAnchorRecord":
+    policy_quantiles = (
+        _s5_quantiles(0.0, 100.0) if inside else _s5_quantiles(200.0, 50.0)
+    )
+    return v32_release.HoldoutAnchorRecord(
+        anchor_id=anchor_id,
+        origin_epoch=(
+            _S5_HOLDOUT_START + 60 if origin is None else origin
+        ),
+        horizon_minutes=horizon,
+        tehran_session_id=session,
+        event_cluster_id=cluster,
+        venue_regime="TEHRAN_OPEN|HERAT_OPEN|XAU_OPEN",
+        is_scheduled=True,
+        realized_abshodeh_toman=_S5_BASE_TOMAN,
+        realized_return_bps=0.0,
+        realized_class="UP",
+        raw_pred_toman=_S5_BASE_TOMAN,
+        raw_quantiles_bps=_s5_quantiles(0.0, 500.0),
+        raw_probs=_s5_probs(),
+        raw_energy_score_bps=energy,
+        policy_active_call=active,
+        policy_pred_toman=_S5_BASE_TOMAN + pred_error,
+        policy_quantiles_bps=policy_quantiles,
+        policy_probs=_s5_probs(),
+        policy_energy_score_bps=energy,
+    )
+
+
+def _s5_comparator(anchor: "v32_release.HoldoutAnchorRecord"):
+    return v32_release.HoldoutAnchorRecord(
+        anchor_id=anchor.anchor_id,
+        origin_epoch=anchor.origin_epoch,
+        horizon_minutes=anchor.horizon_minutes,
+        tehran_session_id=anchor.tehran_session_id,
+        event_cluster_id=anchor.event_cluster_id,
+        venue_regime=anchor.venue_regime,
+        is_scheduled=anchor.is_scheduled,
+        realized_abshodeh_toman=anchor.realized_abshodeh_toman,
+        realized_return_bps=anchor.realized_return_bps,
+        realized_class=anchor.realized_class,
+        raw_pred_toman=anchor.realized_abshodeh_toman + 20500.0,
+        raw_quantiles_bps=_s5_quantiles(0.0, 400.0),
+        raw_probs={"UP": 0.2, "RANGE": 0.4, "DOWN": 0.4},
+        raw_energy_score_bps=2.0,
+        policy_active_call=anchor.policy_active_call,
+        policy_pred_toman=anchor.realized_abshodeh_toman + 20500.0,
+        policy_quantiles_bps=_s5_quantiles(0.0, 400.0),
+        policy_probs={"UP": 0.2, "RANGE": 0.4, "DOWN": 0.4},
+        policy_energy_score_bps=2.0,
+    )
+
+
+def _s5_metadata(**overrides):
+    values = dict(
+        training_cutoff_epoch=_S5_TRAINING_CUTOFF,
+        holdout_start_epoch=_S5_HOLDOUT_START,
+        used_train_origin_ids=frozenset({"train-origin"}),
+        used_train_session_ids=frozenset({"train-session"}),
+        used_train_cluster_ids=frozenset({"train-cluster"}),
+        used_selection_origin_ids=frozenset({"select-origin"}),
+        used_selection_session_ids=frozenset({"select-session"}),
+        used_selection_cluster_ids=frozenset({"select-cluster"}),
+        used_calibration_origin_ids=frozenset({"calib-origin"}),
+        used_calibration_session_ids=frozenset({"calib-session"}),
+        used_calibration_cluster_ids=frozenset({"calib-cluster"}),
+    )
+    values.update(overrides)
+    return v32_release.HoldoutAuditMetadata(**values)
+
+
+def _s5_operational():
+    samples = (10.0, 20.0, 30.0, 40.0, 50.0)
+    return v32_release.OperationalMetricsSnapshot(
+        latency_scope=v32_release.LATENCY_SCOPE_INCREMENTAL_BUS,
+        latency_samples_ms=samples,
+        p50_ms=v32_release.compute_percentile(samples, 0.50),
+        p95_ms=v32_release.compute_percentile(samples, 0.95),
+        p99_ms=v32_release.compute_percentile(samples, 0.99),
+        full_readiness_sec=5.0,
+        peak_rss_mb=200.0,
+        backlog_count=0,
+        deadline_breach_count=0,
+    )
+
+
+def _s5_bundle(anchors, *, comparators=None, **overrides):
+    anchors = tuple(anchors)
+    if comparators is None:
+        comparators = {
+            name: tuple(_s5_comparator(anchor) for anchor in anchors)
+            for name in v32_release.REQUIRED_COMPARATOR_NAMES
+        }
+    values = dict(
+        bundle_id="harness-bundle",
+        bundle_kind=v32_release.BUNDLE_KIND_LIVE_SOAK,
+        is_live_shadow_soak=True,
+        owner_promotion_authorized=True,
+        live_shadow_soak_sessions=40,
+        holdout_metadata=_s5_metadata(),
+        candidate_anchors=anchors,
+        comparator_anchors_by_name=comparators,
+        operational_snapshot=_s5_operational(),
+        rollback_route_a_passed=True,
+        rollback_route_b_passed=True,
+        n_bootstrap=60,
+    )
+    values.update(overrides)
+    return v32_release.LiveEvidenceBundle(**values)
+
+def _check_s5_holdout_contamination_and_embargo_rejected() -> None:
+    anchors = [
+        _s5_anchor("a", session="sess-1"),
+        _s5_anchor("b", horizon=30, session="sess-2"),
+    ]
+    _expect_contract_code(
+        "HOLDOUT_EMBARGO_VIOLATION",
+        lambda: v32_release.validate_holdout_integrity(
+            anchors,
+            _s5_metadata(training_cutoff_epoch=_S5_HOLDOUT_START - 86399),
+        ),
+    )
+    _expect_contract_code(
+        "HOLDOUT_PRE_EMBARGO_ANCHOR",
+        lambda: v32_release.validate_holdout_integrity(
+            [_s5_anchor("early", origin=_S5_HOLDOUT_START - 1)],
+            _s5_metadata(),
+        ),
+    )
+    for kwargs in (
+        {"used_train_origin_ids": frozenset({"a"})},
+        {"used_selection_session_ids": frozenset({"sess-1"})},
+        {"used_calibration_cluster_ids": frozenset({"cluster-1"})},
+    ):
+        probe = (
+            [_s5_anchor("a", session="sess-1", cluster="cluster-1")]
+            if "used_calibration_cluster_ids" in kwargs
+            else anchors
+        )
+        _expect_contract_code(
+            "HOLDOUT_CONTAMINATION",
+            lambda probe=probe, kwargs=kwargs: v32_release.validate_holdout_integrity(
+                probe, _s5_metadata(**kwargs)
+            ),
+        )
+
+
+def _check_s5_synthetic_bundle_rejected_for_live_release() -> None:
+    anchors = [_s5_anchor("a"), _s5_anchor("b", session="sess-2")]
+    verdict = v32_release.evaluate_release_gate(
+        _s5_bundle(
+            anchors,
+            bundle_kind=v32_release.BUNDLE_KIND_SYNTHETIC,
+            is_live_shadow_soak=False,
+        )
+    )
+    if verdict.passed or "SYNTHETIC_EVIDENCE_FORBIDDEN_FOR_RELEASE" not in verdict.violations:
+        raise HarnessFailure(
+            "POISON_NOT_DETECTED", f"synthetic bundle verdict {verdict.violations}"
+        )
+
+
+def _check_s5_three_view_abstention_disclosure_enforced() -> None:
+    anchors = [
+        _s5_anchor("active", active=True, inside=True),
+        _s5_anchor("idle-1", session="sess-2", active=False, inside=False),
+        _s5_anchor("idle-2", session="sess-3", active=False, inside=False),
+    ]
+    disclosure = v32_release.build_three_view_disclosure(anchors, 60)
+    if abs(disclosure.abstention_rate - (2.0 / 3.0)) > 1e-9:
+        raise HarnessFailure(
+            "POISON_NOT_DETECTED", f"abstention {disclosure.abstention_rate}"
+        )
+    if disclosure.active_call_coverage.anchor_count != 1:
+        raise HarnessFailure(
+            "POISON_NOT_DETECTED", "active-only view did not isolate the one call"
+        )
+    verdict = v32_release.evaluate_release_gate(_s5_bundle(anchors))
+    if "ABSTENTION_RATE_EXCEEDED:60" not in verdict.violations:
+        raise HarnessFailure(
+            "POISON_NOT_DETECTED", f"abstention not enforced {verdict.violations}"
+        )
+
+
+def _check_s5_latency_p99_250ms_and_deadline_breach_rejected() -> None:
+    samples = tuple([883.0] * 99 + [10.0])
+    snapshot = v32_release.OperationalMetricsSnapshot(
+        latency_scope=v32_release.LATENCY_SCOPE_INCREMENTAL_BUS,
+        latency_samples_ms=samples,
+        p50_ms=v32_release.compute_percentile(samples, 0.50),
+        p95_ms=v32_release.compute_percentile(samples, 0.95),
+        p99_ms=v32_release.compute_percentile(samples, 0.99),
+        full_readiness_sec=5.0,
+        peak_rss_mb=200.0,
+        backlog_count=0,
+        deadline_breach_count=1,
+    )
+    verdict = v32_release.OperationalBoundsEvaluator().evaluate(snapshot)
+    for code in (
+        "INCREMENTAL_BUS_P99_EXCEEDED",
+        "DEADLINE_BREACH_DETECTED",
+    ):
+        if code not in verdict.violations:
+            raise HarnessFailure(
+                "POISON_NOT_DETECTED", f"{code} missing from {verdict.violations}"
+            )
+    legacy = v32_release.OperationalMetricsSnapshot(
+        latency_scope="FULL_BUS_TOTAL",
+        latency_samples_ms=(883.0,),
+        p50_ms=883.0,
+        p95_ms=883.0,
+        p99_ms=883.0,
+        full_readiness_sec=5.0,
+        peak_rss_mb=200.0,
+        backlog_count=0,
+        deadline_breach_count=0,
+    )
+    if "AMBIGUOUS_LATENCY_SCOPE" not in (
+        v32_release.OperationalBoundsEvaluator().evaluate(legacy).violations
+    ):
+        raise HarnessFailure(
+            "POISON_NOT_DETECTED", "legacy full-bus scope was not rejected"
+        )
+
+
+def _check_s5_rollback_route_a_specialists_to_baselines() -> None:
+    result = v32_release.run_rollback_route_a_disable_specialists()
+    if not result.ok():
+        raise HarnessFailure("POISON_NOT_DETECTED", f"route A failed {result.violations}")
+    leak = v32_release.run_rollback_route_a_disable_specialists(
+        inject_fault="specialist_leak"
+    )
+    if leak.ok() or "ROLLBACK_SPECIALIST_LEAK" not in leak.violations:
+        raise HarnessFailure(
+            "POISON_NOT_DETECTED", "specialist leak did not fail closed"
+        )
+
+
+def _check_s5_rollback_route_b_full_fallback_to_incumbent() -> None:
+    result = v32_release.run_rollback_route_b_full_incumbent_fallback()
+    if not result.ok() or result.incumbent_store_sha256_before != (
+        result.incumbent_store_sha256_after
+    ):
+        raise HarnessFailure("POISON_NOT_DETECTED", f"route B failed {result.violations}")
+    divergent = v32_release.run_rollback_route_b_full_incumbent_fallback(
+        inject_fault="prompt_divergence"
+    )
+    if divergent.ok() or "PROMPT_DIGEST_DIVERGENCE" not in divergent.violations:
+        raise HarnessFailure(
+            "POISON_NOT_DETECTED", "prompt divergence did not fail closed"
+        )
+
+
 _META_CHECKS: tuple[tuple[str, Callable[[], None]], ...] = (
+
     (
         "missing_adapter",
         lambda: _expect_failure(
@@ -1877,6 +2189,30 @@ _META_CHECKS: tuple[tuple[str, Callable[[], None]], ...] = (
     (
         "w2_watchdog_passive_family_isolation_and_escalation_gate",
         _check_w2_watchdog_passive_family_isolation_and_escalation_gate,
+    ),
+    (
+        "s5_holdout_contamination_and_embargo_rejected",
+        _check_s5_holdout_contamination_and_embargo_rejected,
+    ),
+    (
+        "s5_synthetic_bundle_rejected_for_live_release",
+        _check_s5_synthetic_bundle_rejected_for_live_release,
+    ),
+    (
+        "s5_three_view_abstention_disclosure_enforced",
+        _check_s5_three_view_abstention_disclosure_enforced,
+    ),
+    (
+        "s5_latency_p99_250ms_and_deadline_breach_rejected",
+        _check_s5_latency_p99_250ms_and_deadline_breach_rejected,
+    ),
+    (
+        "s5_rollback_route_a_specialists_to_baselines",
+        _check_s5_rollback_route_a_specialists_to_baselines,
+    ),
+    (
+        "s5_rollback_route_b_full_fallback_to_incumbent",
+        _check_s5_rollback_route_b_full_fallback_to_incumbent,
     ),
 )
 
@@ -1983,6 +2319,16 @@ def load_stage4_wave2_suite() -> tuple[unittest.TestSuite, int]:
     )
 
 
+def load_stage5_release_suite() -> tuple[unittest.TestSuite, int]:
+    return _load_named_suite(
+        "tests.test_v32_stage5_release",
+        STAGE5_TEST_CASE_CLASS,
+        MIN_STAGE5_RELEASE_TESTS,
+        small_code="STAGE5_RELEASE_SLICE_TOO_SMALL",
+        label="stage5 release evidence suite",
+    )
+
+
 def _run_named_suite(
     loader: Callable[[], tuple[unittest.TestSuite, int]], label: str
 ) -> tuple[int, int]:
@@ -2026,6 +2372,10 @@ def run_stage4_wave2_suite() -> tuple[int, int]:
     return _run_named_suite(load_stage4_wave2_suite, "stage4_wave2")
 
 
+def run_stage5_release_suite() -> tuple[int, int]:
+    return _run_named_suite(load_stage5_release_suite, "stage5_release")
+
+
 
 def probe_unknown_flag() -> int:
     process = subprocess.run(
@@ -2062,6 +2412,7 @@ def run_self_test() -> int:
         stage2_count, _ = run_stage2_pillars_suite()
         stage3_count, _ = run_stage3_4a_4b_suite()
         stage4_count, _ = run_stage4_wave2_suite()
+        stage5_count, _ = run_stage5_release_suite()
         meta = run_fail_closed_meta_checks()
         probe_unknown_flag()
     except HarnessFailure as exc:
@@ -2079,65 +2430,98 @@ def run_self_test() -> int:
         f"{stage2_count} Stage 2 pillar/OOF tests, "
         f"{stage3_count} Stage 3 4A/4B tests, "
         f"{stage4_count} Stage 4 wave2 challenger tests, "
+        f"{stage5_count} Stage 5 release evidence tests, "
         f"{len(meta)} fail-closed meta-checks, unknown-flag exit 2 verified."
     )
-    print("Stage 5 holdout_release_evidence remains OUTSTANDING; no release authority is granted.")
+    print(
+        "OUTSTANDING live release evidence: "
+        "live_shadow_soak_40_sessions_evidence; no production release "
+        "authority is granted."
+    )
     return 0
 
 
-def run_full_profile() -> int:
+def _suite_note(
+    loader: Callable[[], tuple[unittest.TestSuite, int]], label: str
+) -> tuple[str, bool]:
     try:
-        contract_count, _ = run_stage0_contract_suite()
-        stage0_note = f"Stage 0 contracts: {contract_count} tests passed"
+        count, _ = _run_named_suite(loader, label.lower().replace(" ", "_"))
+        return f"{label}: {count} tests passed", True
     except HarnessFailure as exc:
-        stage0_note = f"Stage 0 contracts: FAILED ({exc.code}: {exc.detail})"
+        return f"{label}: FAILED ({exc.code}: {exc.detail})", False
+
+
+def run_full_profile(evidence_bundle: str | None = None) -> int:
+    notes: list[tuple[str, bool]] = []
+    all_suites_ok = True
+    for loader, label in (
+        (load_stage0_contract_suite, "Stage 0 contracts"),
+        (load_stage1_foundation_suite, "Stage 1 foundation"),
+        (load_stage2_pillars_suite, "Stage 2 pillars/OOF"),
+        (load_stage3_4a_4b_suite, "Stage 3 4A/4B"),
+        (load_stage4_wave2_suite, "Stage 4 wave2 challengers"),
+        (load_stage5_release_suite, "Stage 5 release evidence"),
+    ):
+        note, ok = _suite_note(loader, label)
+        notes.append((note, ok))
+        all_suites_ok = all_suites_ok and ok
+    meta_ok = True
+    meta_note = "fail-closed meta-checks: 40 passed"
     try:
-        foundation_count, _ = run_stage1_foundation_suite()
-        stage1_note = f"Stage 1 foundation: {foundation_count} tests passed"
+        executed = run_fail_closed_meta_checks()
+        meta_note = f"fail-closed meta-checks: {len(executed)} passed"
     except HarnessFailure as exc:
-        stage1_note = f"Stage 1 foundation: FAILED ({exc.code}: {exc.detail})"
-    try:
-        stage2_count, _ = run_stage2_pillars_suite()
-        stage2_note = f"Stage 2 pillars/OOF: {stage2_count} tests passed"
-    except HarnessFailure as exc:
-        stage2_note = f"Stage 2 pillars/OOF: FAILED ({exc.code}: {exc.detail})"
-    try:
-        stage3_count, _ = run_stage3_4a_4b_suite()
-        stage3_note = f"Stage 3 4A/4B: {stage3_count} tests passed"
-    except HarnessFailure as exc:
-        stage3_note = f"Stage 3 4A/4B: FAILED ({exc.code}: {exc.detail})"
-    try:
-        stage4_count, _ = run_stage4_wave2_suite()
-        stage4_note = f"Stage 4 wave2 challengers: {stage4_count} tests passed"
-    except HarnessFailure as exc:
-        stage4_note = f"Stage 4 wave2 challengers: FAILED ({exc.code}: {exc.detail})"
+        meta_ok = False
+        meta_note = f"fail-closed meta-checks: FAILED ({exc.code}: {exc.detail})"
+    except Exception as exc:  # noqa: BLE001 - fail closed
+        meta_ok = False
+        meta_note = (
+            f"fail-closed meta-checks: FAILED "
+            f"(UNEXPECTED_ERROR: {type(exc).__name__}: {exc})"
+        )
+    notes.append((meta_note, meta_ok))
     print(format_stage_table())
     print()
-    print(stage0_note)
-    print(stage1_note)
-    print(stage2_note)
-    print(stage3_note)
-    print(stage4_note)
-    print("OUTSTANDING Stage 5 adapters:")
-    for adapter in OUTSTANDING_ADAPTERS:
-        print(f"  - {adapter}")
-    print(
-        f"\nRELEASE PROFILE BLOCKED: {len(OUTSTANDING_ADAPTERS)} adapters "
-        "OUTSTANDING. Exit 1."
-    )
+    for note, _ in notes:
+        print(note)
+    environment_ok = all_suites_ok and meta_ok
+    if evidence_bundle is None:
+        print("OUTSTANDING Stage 5 live release adapters:")
+        for adapter in OUTSTANDING_ADAPTERS:
+            print(f"  - {adapter}")
+        print(
+            f"\nRELEASE PROFILE BLOCKED: {len(OUTSTANDING_ADAPTERS)} live "
+            "release adapters OUTSTANDING. Exit 1."
+        )
+        return 1
+    verdict = v32_release.evaluate_release_gate_from_path(Path(evidence_bundle))
+    print(f"\nEvidence bundle: {evidence_bundle}")
+    if environment_ok and verdict.passed:
+        print("RELEASE PROFILE PASSED")
+        return 0
+    print("RELEASE PROFILE BLOCKED")
+    for violation in verdict.violations:
+        print(f"  - {violation}")
+    if not environment_ok:
+        print("  - ENVIRONMENT_SUITES_OR_META_CHECKS_FAILED")
     return 1
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="v32_acceptance_harness",
-        description="POD V3.2 Stages 0-4 fail-closed acceptance harness.",
+        description="POD V3.2 Stages 0-5 fail-closed acceptance harness.",
         allow_abbrev=False,
     )
     parser.add_argument(
         "--profile",
         choices=("self-test", "full"),
-        help="self-test: Stage 0/1/2/3/4 suites + probes; full: release gate",
+        help="self-test: Stage 0/1/2/3/4/5 suites + probes; full: release gate",
+    )
+    parser.add_argument(
+        "--evidence-bundle",
+        default=None,
+        help="path to a JSON live evidence bundle for the full release gate",
     )
     return parser
 
@@ -2149,7 +2533,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--profile is required (choices: self-test, full)")
     if args.profile == "self-test":
         return run_self_test()
-    return run_full_profile()
+    return run_full_profile(evidence_bundle=args.evidence_bundle)
 
 
 if __name__ == "__main__":
