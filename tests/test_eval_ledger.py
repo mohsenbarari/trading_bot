@@ -1450,3 +1450,317 @@ class GeminiAuditRegressionTests(unittest.TestCase):
             conn.close()
             self.assertEqual(rows["v2_anchor"], t_pass1)
             self.assertEqual(rows["xau_pure_ta"], t_pass2)
+
+
+def _origin_payload(
+    absh: float,
+    herat: float,
+    xau: float,
+    *,
+    parity: float | None = None,
+) -> dict:
+    return {
+        "market_snapshot": {
+            "origin_abshodeh_toman": absh,
+            "origin_herat_toman": herat,
+            "origin_xauusd": xau,
+            "origin_parity_toman": parity,
+        }
+    }
+
+
+class Workstream1LedgerIntegrityTests(unittest.TestCase):
+    """Audit remediation: settled immutability, synced bubble, origin physics."""
+
+    @staticmethod
+    def _score(db: Path, tick: int, branch_id: str) -> sqlite3.Row | None:
+        conn = sqlite3.connect(str(db))
+        conn.row_factory = sqlite3.Row
+        try:
+            return conn.execute(
+                "SELECT * FROM eval_branch_scores WHERE tick_epoch = ? "
+                "AND horizon = '60m' AND branch_id = ?",
+                (int(tick), str(branch_id)),
+            ).fetchone()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _prediction(db: Path, tick: int, branch_id: str) -> sqlite3.Row:
+        conn = sqlite3.connect(str(db))
+        conn.row_factory = sqlite3.Row
+        try:
+            row = conn.execute(
+                "SELECT * FROM eval_branch_predictions WHERE tick_epoch = ? "
+                "AND horizon = '60m' AND branch_id = ?",
+                (int(tick), str(branch_id)),
+            ).fetchone()
+        finally:
+            conn.close()
+        assert row is not None
+        return row
+
+    def test_settled_score_consistent(self) -> None:
+        tick = _tehran(2026, 12, 16, 10, 0)  # Wednesday 10:00
+        target = tick + 3_600
+        clock = _clock(
+            tick=tick,
+            horizon="60m",
+            origin=tick,
+            target=target,
+            tehran_state="OPEN",
+            herat_state="OPEN",
+            xau_state="OPEN",
+            crosses=False,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ohlcv = root / "ohlcv.sqlite3"
+            db = root / "eval.sqlite3"
+            _create_ohlcv(
+                ohlcv,
+                [
+                    _bar_at_close(
+                        el.ABSHODEH_SERIES, target + 120, ABSHODEH * 1.004
+                    )
+                ],
+            )
+            store = el.EvalLedgerStore(db)
+            store.init_schema()
+            store.record_tick_predictions(
+                tick_epoch=tick,
+                clocks={"60m": clock},
+                branches=[_branch("v2_anchor", "60m", p50=20.0)],
+                origin={
+                    "origin_abshodeh_toman": ABSHODEH,
+                    "origin_herat_toman": HERAT,
+                    "origin_xauusd": XAUUSD,
+                },
+            )
+            store.settle_matured_outcomes(ohlcv, now_epoch=target + 300)
+            actual = el.log_return_bps(ABSHODEH, ABSHODEH * 1.004)
+            assert actual is not None
+            score_before = self._score(db, tick, "v2_anchor")
+            assert score_before is not None
+            self.assertAlmostEqual(
+                float(score_before["native_err_bps"]),
+                abs(20.0 - actual),
+                places=6,
+            )
+            # Re-record the same tick with a different prediction AND a
+            # different origin: settled rows must stay frozen.
+            store.record_tick_predictions(
+                tick_epoch=tick,
+                clocks={"60m": clock},
+                branches=[_branch("v2_anchor", "60m", p50=999.0)],
+                origin={
+                    "origin_abshodeh_toman": ABSHODEH * 1.5,
+                    "origin_herat_toman": HERAT,
+                    "origin_xauusd": XAUUSD,
+                },
+            )
+            prediction = self._prediction(db, tick, "v2_anchor")
+            self.assertAlmostEqual(float(prediction["p50_bps"]), 20.0, places=6)
+            score_after = self._score(db, tick, "v2_anchor")
+            assert score_after is not None
+            self.assertAlmostEqual(
+                float(score_after["native_err_bps"]),
+                abs(float(prediction["p50_bps"]) - actual),
+                places=6,
+            )
+            conn = sqlite3.connect(str(db))
+            conn.row_factory = sqlite3.Row
+            try:
+                tick_row = conn.execute(
+                    "SELECT origin_abshodeh_toman FROM eval_ticks "
+                    "WHERE tick_epoch = ? AND horizon = '60m'",
+                    (tick,),
+                ).fetchone()
+            finally:
+                conn.close()
+            assert tick_row is not None
+            self.assertAlmostEqual(
+                float(tick_row["origin_abshodeh_toman"]), ABSHODEH, places=4
+            )
+
+    def test_bubble_same_instant(self) -> None:
+        tick = _tehran(2026, 12, 16, 10, 0)  # Wednesday 10:00
+        target = tick + 3_600
+        clock = _clock(
+            tick=tick,
+            horizon="60m",
+            origin=tick,
+            target=target,
+            tehran_state="OPEN",
+            herat_state="OPEN",
+            xau_state="OPEN",
+            crosses=False,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ohlcv = root / "ohlcv.sqlite3"
+            db = root / "eval.sqlite3"
+            _create_ohlcv(
+                ohlcv,
+                [
+                    _bar_at_close(
+                        el.ABSHODEH_SERIES, target + 120, ABSHODEH * 1.002
+                    ),
+                    _bar_at_close(el.XAU_SERIES, target + 120, XAUUSD * 1.001),
+                    # Herat's first closed bar after target is 10 minutes later.
+                    _bar_at_close(el.HERAT_SERIES, target + 600, HERAT * 1.003),
+                ],
+            )
+            store = el.EvalLedgerStore(db)
+            store.init_schema()
+            store.record_tick_predictions(
+                tick_epoch=tick,
+                clocks={"60m": clock},
+                branches=[
+                    _branch("quant_core_4a", "60m", p50=15.0),
+                    _branch("v2_anchor", "60m", p50=15.0),
+                    _branch("bubble_base", "60m", p50=5.0),
+                ],
+                origin={
+                    "origin_abshodeh_toman": ABSHODEH,
+                    "origin_herat_toman": HERAT,
+                    "origin_xauusd": XAUUSD,
+                },
+            )
+            store.settle_matured_outcomes(ohlcv, now_epoch=target + 1_200)
+            conn = sqlite3.connect(str(db))
+            conn.row_factory = sqlite3.Row
+            try:
+                row = conn.execute(
+                    "SELECT * FROM eval_outcomes WHERE tick_epoch = ? "
+                    "AND horizon = '60m'",
+                    (tick,),
+                ).fetchone()
+            finally:
+                conn.close()
+            assert row is not None
+            self.assertEqual(row["abshodeh_status"], "SETTLED")
+            self.assertEqual(row["herat_status"], "SETTLED")
+            self.assertEqual(row["xau_status"], "SETTLED")
+            self.assertEqual(int(row["matched_abshodeh_bar_epoch"]), target + 120)
+            self.assertEqual(int(row["matched_herat_bar_epoch"]), target + 600)
+            # Asynchronous leg timestamps can never form a synchronous bubble.
+            self.assertEqual(row["bubble_status"], "NO_DATA")
+            self.assertNotEqual(row["bubble_status"], "SETTLED")
+            # The row still finalises cleanly (no infinite PENDING retries).
+            self.assertEqual(row["status"], "SETTLED")
+            self.assertIsNotNone(self._score(db, tick, "quant_core_4a"))
+            self.assertIsNotNone(self._score(db, tick, "v2_anchor"))
+            self.assertIsNone(self._score(db, tick, "bubble_base"))
+            conn = sqlite3.connect(str(db))
+            try:
+                broken = conn.execute(
+                    "SELECT COUNT(*) FROM eval_outcomes "
+                    "WHERE bubble_status = 'SETTLED' AND ("
+                    "matched_herat_bar_epoch != matched_abshodeh_bar_epoch OR "
+                    "coalesce(matched_xau_bar_epoch, matched_abshodeh_bar_epoch) "
+                    "!= matched_abshodeh_bar_epoch)"
+                ).fetchone()[0]
+                pending = conn.execute(
+                    "SELECT COUNT(*) FROM eval_outcomes WHERE status = 'PENDING'"
+                ).fetchone()[0]
+            finally:
+                conn.close()
+            self.assertEqual(int(broken), 0)
+            self.assertEqual(int(pending), 0)
+            # A later pass must not resurrect PENDING or rewrite the row.
+            result = store.settle_matured_outcomes(ohlcv, now_epoch=target + 3_000)
+            self.assertEqual(result["outcomes_updated"], 0)
+
+    def test_closed_bar_first_origin_and_consistent_parity(self) -> None:
+        tick = _tehran(2026, 12, 16, 10, 0)  # Wednesday 10:00 (all venues open)
+        clocks = {
+            "60m": _clock(
+                tick=tick,
+                horizon="60m",
+                origin=tick,
+                target=tick + 3_600,
+                tehran_state="OPEN",
+                herat_state="OPEN",
+                xau_state="OPEN",
+                crosses=False,
+            )
+        }
+        db_absh = ABSHODEH * 1.01
+        db_herat = HERAT * 1.02
+        db_xau = XAUUSD * 1.03
+        with tempfile.TemporaryDirectory() as tmp:
+            ohlcv = Path(tmp) / "ohlcv.sqlite3"
+            _create_ohlcv(
+                ohlcv,
+                [
+                    _bar_at_close(el.ABSHODEH_SERIES, tick, db_absh),
+                    _bar_at_close(el.HERAT_SERIES, tick, db_herat),
+                    _bar_at_close(el.XAU_SERIES, tick, db_xau),
+                ],
+            )
+            payload = _origin_payload(ABSHODEH, HERAT, XAUUSD, parity=1.0)
+            origin = el.resolve_canonical_origin_snapshot(payload, clocks, ohlcv)
+        self.assertAlmostEqual(origin["origin_abshodeh_toman"], db_absh, places=4)
+        self.assertAlmostEqual(origin["origin_herat_toman"], db_herat, places=4)
+        self.assertAlmostEqual(origin["origin_xauusd"], db_xau, places=6)
+        expected_parity = db_xau * db_herat * el.MESGHAL_PER_OUNCE_FACTOR
+        self.assertAlmostEqual(
+            origin["origin_parity_toman"], expected_parity, places=4
+        )
+        self.assertGreater(abs(origin["origin_parity_toman"] - 1.0), 1.0)
+        self.assertIsNotNone(origin["origin_log_bubble_bps"])
+
+        # No DB at all: payload fallback, but parity is still recomputed.
+        fallback = el.resolve_canonical_origin_snapshot(
+            _origin_payload(ABSHODEH, HERAT, XAUUSD, parity=123.0),
+            clocks,
+            None,
+        )
+        self.assertAlmostEqual(
+            fallback["origin_parity_toman"],
+            XAUUSD * HERAT * el.MESGHAL_PER_OUNCE_FACTOR,
+            places=4,
+        )
+        self.assertAlmostEqual(fallback["origin_abshodeh_toman"], ABSHODEH, places=4)
+
+    def test_stale_herat_bar_never_reused_while_open(self) -> None:
+        # 09:00 Tehran: Herat is open but last printed at 22:00 last night.
+        origin_bar = _tehran(2026, 12, 16, 9, 0)
+        last_night = _tehran(2026, 12, 15, 22, 0)
+        clocks = {
+            "60m": _clock(
+                tick=origin_bar + 240,
+                horizon="60m",
+                origin=origin_bar,
+                target=origin_bar + 3_840,
+                tehran_state="OPEN",
+                herat_state="OPEN",
+                xau_state="OPEN",
+                crosses=False,
+            )
+        }
+        stale_herat = HERAT * 0.9
+        with tempfile.TemporaryDirectory() as tmp:
+            ohlcv = Path(tmp) / "ohlcv.sqlite3"
+            _create_ohlcv(
+                ohlcv,
+                [
+                    _bar_at_close(el.ABSHODEH_SERIES, origin_bar, ABSHODEH),
+                    _bar_at_close(el.HERAT_SERIES, last_night, stale_herat),
+                    _bar_at_close(el.XAU_SERIES, origin_bar, XAUUSD),
+                ],
+            )
+            payload = _origin_payload(
+                ABSHODEH,
+                stale_herat,
+                XAUUSD,
+                parity=XAUUSD * stale_herat * el.MESGHAL_PER_OUNCE_FACTOR,
+            )
+            origin = el.resolve_canonical_origin_snapshot(payload, clocks, ohlcv)
+        self.assertAlmostEqual(origin["origin_abshodeh_toman"], ABSHODEH, places=4)
+        self.assertAlmostEqual(origin["origin_xauusd"], XAUUSD, places=6)
+        # Stale Herat (and therefore parity/bubble) must NOT be reused.
+        self.assertEqual(origin["origin_herat_toman"], 0.0)
+        self.assertEqual(origin["origin_parity_toman"], 0.0)
+        self.assertIsNone(origin["origin_log_bubble_bps"])

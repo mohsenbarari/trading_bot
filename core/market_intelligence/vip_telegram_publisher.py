@@ -100,6 +100,19 @@ DEFAULT_DESK_BUBBLE_JSON = DEFAULT_POD_OUTPUT_DIR / "desk_bubble_latest.json"
 DEFAULT_HTTP_TIMEOUT_SEC = 15
 TELEGRAM_MAX_HTML_CHARS = 3950
 
+#: Dispatch statuses that MUST block any re-send of the same ``dispatch_key``.
+#: ``ERROR`` is a confirmed non-delivery and intentionally does not block, while
+#: ``PENDING_SEND`` / ``AMBIGUOUS_SEND_ERROR`` guard against double-posting a
+#: message whose delivery state is unknown. ``RETRACTED`` is an edit of an
+#: already-delivered message, so it keeps blocking too.
+DISPATCH_BLOCKING_STATUSES: tuple[str, ...] = (
+    "SENT",
+    "EDITED",
+    "RETRACTED",
+    "PENDING_SEND",
+    "AMBIGUOUS_SEND_ERROR",
+)
+
 #: Canonical VIP post types.
 VIP_POST_TYPES: tuple[str, ...] = (
     "MONTHLY_CALENDAR",
@@ -488,16 +501,92 @@ class TelegramDispatchStore:
             conn.close()
 
     def is_dispatched(self, dispatch_key: str) -> bool:
-        """True if ``dispatch_key`` was already delivered (SENT/EDITED/RETRACTED)."""
+        """True if ``dispatch_key`` was already delivered or is in flight.
+
+        ``RETRACTED`` still counts as delivered: a retraction is an *edit* of an
+        already-published message, so re-sending the same key would double-post.
+        ``ERROR`` (a confirmed non-delivery) intentionally does NOT block, while
+        ``PENDING_SEND`` / ``AMBIGUOUS_SEND_ERROR`` prevent any automatic retry
+        from double-posting a message whose delivery state is unknown.
+        """
 
         row = self.get_dispatch(dispatch_key)
         if row is None:
             return False
-        return str(row.get("status") or "").upper() in (
-            "SENT",
-            "EDITED",
-            "RETRACTED",
-        )
+        return str(row.get("status") or "").upper() in DISPATCH_BLOCKING_STATUSES
+
+    def reserve_pending_dispatch(
+        self,
+        *,
+        dispatch_key: str,
+        post_type: str,
+        publisher: str,
+        now_epoch: int,
+        channel_id: str = "",
+        reply_to_message_id: str = "",
+        related_event_id: str = "",
+        related_cluster_id: int | None = None,
+        html_preview: str = "",
+        meta: Mapping[str, Any] | None = None,
+    ) -> bool:
+        """Atomically reserve ``dispatch_key`` with ``status=PENDING_SEND``.
+
+        ``BEGIN IMMEDIATE`` takes the write lock before reading the blocking
+        state, so two concurrent publisher processes can never both send the
+        same alert. Returns ``False`` when a blocking row already exists.
+        """
+
+        conn = self._connect()
+        try:
+            conn.isolation_level = None
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT status, created_epoch FROM telegram_dispatches WHERE dispatch_key = ?",
+                (str(dispatch_key),),
+            ).fetchone()
+            created_epoch = int(now_epoch)
+            if row is not None:
+                status = str(row["status"] or "").upper()
+                if status in DISPATCH_BLOCKING_STATUSES:
+                    conn.execute("ROLLBACK")
+                    return False
+                try:
+                    created_epoch = int(row["created_epoch"] or now_epoch)
+                except (TypeError, ValueError):
+                    created_epoch = int(now_epoch)
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO telegram_dispatches (
+                    dispatch_key, post_type, publisher, channel_id, status,
+                    message_id, reply_to_message_id, related_event_id,
+                    related_cluster_id, content_hash, html_preview, error_text,
+                    created_epoch, sent_epoch, edited_epoch, retracted_epoch, meta_json
+                ) VALUES (?, ?, ?, ?, 'PENDING_SEND', '', ?, ?, ?, ?, ?, '', ?, NULL, NULL, NULL, ?)
+                """,
+                (
+                    str(dispatch_key),
+                    str(post_type),
+                    str(publisher),
+                    str(channel_id or ""),
+                    str(reply_to_message_id or ""),
+                    str(related_event_id or ""),
+                    None if related_cluster_id is None else int(related_cluster_id),
+                    _content_hash(html_preview),
+                    str(html_preview or "")[:4000],
+                    created_epoch,
+                    json.dumps(dict(meta or {}), ensure_ascii=False, default=str),
+                ),
+            )
+            conn.execute("COMMIT")
+            return True
+        except sqlite3.Error:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            return False
+        finally:
+            conn.close()
 
     def record_dispatch(
         self,
@@ -521,7 +610,7 @@ class TelegramDispatchStore:
         existing = self.get_dispatch(dispatch_key)
         if (
             existing is not None
-            and str(existing.get("status") or "").upper() in ("SENT", "EDITED", "RETRACTED")
+            and str(existing.get("status") or "").upper() in DISPATCH_BLOCKING_STATUSES
             and str(status).upper() in ("DRY_RUN", "SUPPRESSED")
         ):
             return
@@ -778,14 +867,52 @@ def _invoke_send(
 # ---------------------------------------------------------------------------
 
 
-def _event_has_verified_schedule(event: Mapping[str, Any]) -> bool:
-    """Calendar gate: must have verified source, timezone, and positive epoch."""
+UNVERIFIED_SCHEDULE_MARKERS: tuple[str, ...] = (
+    "estimated",
+    "approximate",
+    "unverified",
+    "heuristic",
+    "recurring_watch",
+    "synthetic",
+)
 
+
+def _event_has_announced_schedule(event: Mapping[str, Any]) -> bool:
+    """Relaxed calendar gate: official source, timezone, epoch and title.
+
+    Used by the monthly/weekly roadmaps, which may legitimately list an
+    approximate (``is_exact_time=False``) official release such as the PBOC
+    monthly gold reserves as long as it is explicitly labelled ``زمان تقریبی``.
+    """
+
+    if not isinstance(event, Mapping):
+        return False
     source = str(event.get("source") or "").strip()
     tz_name = str(event.get("timezone") or "").strip()
     epoch = int(_f(event.get("event_epoch"), 0.0))
     title = str(event.get("title_fa") or event.get("title_en") or "").strip()
-    return bool(source and tz_name and epoch > 0 and title)
+    if not (source and tz_name and epoch > 0 and title):
+        return False
+    source_lower = source.lower()
+    if any(marker in source_lower for marker in UNVERIFIED_SCHEDULE_MARKERS):
+        return False
+    return True
+
+
+def _event_has_verified_schedule(event: Mapping[str, Any]) -> bool:
+    """Strict calendar gate for any *actionable* VIP alert.
+
+    Approximate/heuristic/recurring watch schedules are NEVER verified: the
+    publisher may only promise an exact release instant when the source says so.
+    """
+
+    if not _event_has_announced_schedule(event):
+        return False
+    if bool(event.get("is_exact_time", False)) is not True:
+        return False
+    if event.get("schedule_confirmed", True) is False:
+        return False
+    return True
 
 
 def _is_end_of_month_window(now_epoch: int) -> tuple[bool, str]:
@@ -1189,6 +1316,7 @@ def evaluate_verified_tech_brief_gate(
     desk_bubble: Mapping[str, Any],
     track_record: Mapping[str, Any],
     priors: Mapping[str, Any] | None = None,
+    now_epoch: int | None = None,
 ) -> tuple[bool, str, str]:
     """4-part quality gate for VIP Verified Technical & Multi-Desk Brief.
 
@@ -1196,6 +1324,14 @@ def evaluate_verified_tech_brief_gate(
     """
 
     resolved = resolve_vip_telegram_priors(priors)
+    tick_4a = (
+        int(_f(brain_4a.get("tick_epoch"), 0.0)) if isinstance(brain_4a, Mapping) else 0
+    )
+    if now_epoch is not None and int(now_epoch) > 0 and tick_4a > 0:
+        age_4a = int(now_epoch) - tick_4a
+        if not (0 <= age_4a <= 2700):
+            return False, "STALE_MASTER_BRAIN_TICK", ""
+
     horizons_4a = brain_4a.get("horizons") if isinstance(brain_4a, Mapping) else {}
     horizons_4b = brain_4b.get("horizons") if isinstance(brain_4b, Mapping) else {}
     if not isinstance(horizons_4a, Mapping) or not horizons_4a:
@@ -1235,11 +1371,72 @@ def evaluate_verified_tech_brief_gate(
     if not chosen_h:
         return False, "NO_ACTIVE_DIRECTIONAL_CALL", ""
 
+    # Gate 1B (mandatory): a real Pass-2 Haiku trap critic must exist for the
+    # exact winning horizon. A missing/empty 4B payload is NEVER a clean audit.
+    if (
+        not isinstance(chosen_4b, Mapping)
+        or not chosen_4b
+        or "trap_risk_score" not in chosen_4b
+    ):
+        return False, "MISSING_4B_CRITIC_VERIFICATION", chosen_h
+    if tick_4a > 0 and int(_f(chosen_4b.get("tick_epoch"), tick_4a)) != tick_4a:
+        return False, "MISMATCHED_4B_TICK_EPOCH", chosen_h
+    agents_4b = brain_4b.get("agents") if isinstance(brain_4b, Mapping) else None
+    if isinstance(agents_4b, Mapping):
+        critic_agent = agents_4b.get("haiku_critic")
+        if (
+            isinstance(critic_agent, Mapping)
+            and str(critic_agent.get("status") or "").upper() != "OK"
+        ):
+            return False, "HAIKU_CRITIC_NOT_OK", chosen_h
+    b_final_chosen = (chosen_4b.get("branches") or {}).get("brain_final_4b")
+    if not isinstance(b_final_chosen, Mapping) or not bool(
+        b_final_chosen.get("available")
+    ):
+        return False, "MISSING_4B_FINAL_BRANCH", chosen_h
+    if str(b_final_chosen.get("decision_state") or "").upper() != chosen_dir:
+        return False, "MISMATCHED_4B_FINAL_DECISION", chosen_h
+
     # Gate 2: High desk alignment (low conflict)
     max_conflict = _f(resolved.get("tech_brief_max_conflict"), 0.25)
     conflict = _f(chosen_4a.get("desk_conflict_score"), 1.0)
     if conflict > max_conflict:
         return False, f"HIGH_DESK_CONFLICT_{conflict:.2f}", chosen_h
+
+    # Gate 2B: every venue actually OPEN for this horizon MUST carry a
+    # tick-aligned desk horizon block; only a truly closed venue is skipped.
+    xau_open = (
+        str(chosen_4a.get("xau_market_state") or "OPEN").upper()
+        != "CLOSED_FULL_HORIZON"
+    )
+    herat_open = (
+        str(chosen_4a.get("herat_market_state") or "OPEN").upper()
+        != "CLOSED_FULL_HORIZON"
+    )
+    tehran_open = (
+        str(chosen_4a.get("tehran_market_state") or "OPEN").upper()
+        != "CLOSED_FULL_HORIZON"
+    )
+    for is_open, desk_obj in (
+        (xau_open, desk_xau),
+        (herat_open, desk_herat),
+        (tehran_open, desk_bubble),
+    ):
+        if not is_open:
+            continue
+        if not isinstance(desk_obj, Mapping) or not desk_obj:
+            return False, "MISSING_OR_STALE_OPEN_DESK", chosen_h
+        desk_horizons = desk_obj.get("horizons")
+        desk_block = (
+            desk_horizons.get(chosen_h)
+            if isinstance(desk_horizons, Mapping)
+            else None
+        )
+        if not isinstance(desk_block, Mapping) or not desk_block:
+            return False, "MISSING_OR_STALE_OPEN_DESK", chosen_h
+        if tick_4a > 0 and desk_obj.get("tick_epoch") is not None:
+            if int(_f(desk_obj.get("tick_epoch"), 0)) != tick_4a:
+                return False, "MISSING_OR_STALE_OPEN_DESK", chosen_h
 
     # Check open desks do not strongly oppose chosen_dir
     want_sign = 1.0 if chosen_dir == "CALL_UP" else -1.0
@@ -1257,14 +1454,13 @@ def evaluate_verified_tech_brief_gate(
         if p50 is not None and p50 * want_sign < -10.0:
             return False, "OPPOSING_OPEN_DESK", chosen_h
 
-    # Gate 3: Passed Haiku trap audit (when 4B active)
+    # Gate 3: Passed Haiku trap audit (mandatory 4B critic verified above)
     max_trap = _f(resolved.get("tech_brief_max_trap_risk"), 0.45)
-    if chosen_4b:
-        trap_risk = _f(chosen_4b.get("trap_risk_score"), 0.0)
-        trap_flags = list(chosen_4b.get("trap_flags") or [])
-        haiku_abstain = bool((chosen_4b.get("meta") or {}).get("haiku_abstain"))
-        if trap_risk >= max_trap or haiku_abstain or len(trap_flags) >= 2:
-            return False, f"FAILED_HAIKU_TRAP_AUDIT_{trap_risk:.2f}", chosen_h
+    trap_risk = _f(chosen_4b.get("trap_risk_score"), 0.0)
+    trap_flags = list(chosen_4b.get("trap_flags") or [])
+    haiku_abstain = bool((chosen_4b.get("meta") or {}).get("haiku_abstain"))
+    if trap_risk >= max_trap or haiku_abstain or len(trap_flags) >= 2:
+        return False, f"FAILED_HAIKU_TRAP_AUDIT_{trap_risk:.2f}", chosen_h
 
     # Gate 4: Proven positive historical track record in eval_ledger
     min_samples = int(_f(resolved.get("tech_brief_min_track_samples"), 20))
@@ -1327,7 +1523,7 @@ def format_monthly_calendar_html(
 ) -> str:
     """End-of-Month VIP macro calendar across all 6 priority economies."""
 
-    valid = [e for e in events if _event_has_verified_schedule(e)]
+    valid = [e for e in events if _event_has_announced_schedule(e)]
     red = [e for e in valid if str(e.get("importance") or "").upper() == "RED_TIER1"]
     orange = [
         e for e in valid if str(e.get("importance") or "").upper() == "ORANGE_TIER2"
@@ -1348,7 +1544,11 @@ def format_monthly_calendar_html(
             imp_icon = "🔴" if str(ev.get("importance") or "").upper() == "RED_TIER1" else "🟠"
             title = html.escape(_event_display_title(ev, max_len=110))
             dt_fa = format_tehran_jalali(int(_f(ev.get("event_epoch"))), include_weekday=False)
-            exact_note = "" if bool(ev.get("is_exact_time")) else " (تقریبی)"
+            exact_note = (
+                ""
+                if bool(ev.get("is_exact_time")) and ev.get("schedule_confirmed", True) is not False
+                else " (زمان تقریبی)"
+            )
             ch = _channels_fa(ev.get("channel_map"))
             lines.append(
                 f"{imp_icon} <b>{title}</b> ({flag})\n"
@@ -1374,7 +1574,7 @@ def format_weekly_roadmap_html(
 ) -> str:
     """Monday 08:30 Tehran Weekly Macro Roadmap."""
 
-    valid = [e for e in events if _event_has_verified_schedule(e)]
+    valid = [e for e in events if _event_has_announced_schedule(e)]
     valid.sort(key=lambda e: int(_f(e.get("event_epoch"), 0.0)))
     red = [e for e in valid if str(e.get("importance") or "").upper() == "RED_TIER1"]
     orange = [
@@ -1393,7 +1593,11 @@ def format_weekly_roadmap_html(
         imp_icon = "🔴" if str(ev.get("importance") or "").upper() == "RED_TIER1" else "🟠"
         title = html.escape(_event_display_title(ev, max_len=110))
         dt_fa = format_tehran_jalali(int(_f(ev.get("event_epoch"))), include_weekday=True)
-        exact_note = "" if bool(ev.get("is_exact_time")) else " (تقریبی)"
+        exact_note = (
+            ""
+            if bool(ev.get("is_exact_time")) and ev.get("schedule_confirmed", True) is not False
+            else " (زمان تقریبی)"
+        )
         unit = str(ev.get("unit") or "")
         fc = _fmt_num(ev.get("forecast"), unit)
         pv = _fmt_num(ev.get("previous"), unit)
@@ -1598,6 +1802,31 @@ def format_release_stage2_html(
     return "\n".join(lines)[:TELEGRAM_MAX_HTML_CHARS]
 
 
+def _committee_agents_ok_count(brain_4b: Mapping[str, Any] | None) -> int:
+    """Count 4B committee agents whose own block reports ``status == "OK"``."""
+
+    agents = brain_4b.get("agents") if isinstance(brain_4b, Mapping) else None
+    if not isinstance(agents, Mapping):
+        return 0
+    ok = 0
+    for block in agents.values():
+        if isinstance(block, Mapping) and str(block.get("status") or "").upper() == "OK":
+            ok += 1
+    return ok
+
+
+def _committee_label_fa(agents_ok: int) -> str:
+    """Honest committee label: never claim an agent that did not actually run."""
+
+    if agents_ok >= 3:
+        return "کمیته ۴B (Luna + Haiku + Gemini)"
+    if agents_ok == 2:
+        return "کمیته ۴B (Luna + Haiku)"
+    if agents_ok == 1:
+        return "کمیته ۴B (تک‌ایجنت)"
+    return "کمیته ۴B"
+
+
 def _format_brain_compact_fa(
     brain_4a: Mapping[str, Any] | None,
     brain_4b: Mapping[str, Any] | None,
@@ -1612,7 +1841,7 @@ def _format_brain_compact_fa(
         bf = (h4b.get("branches") or {}).get("brain_final_4b")
         if isinstance(bf, Mapping) and bool(bf.get("available")):
             branch = bf
-            source_lbl = "کمیته ۳ ایجنت 4B"
+            source_lbl = _committee_label_fa(_committee_agents_ok_count(brain_4b))
     if branch is None and isinstance(h4a, Mapping):
         qb = h4a.get("quant_branch")
         if isinstance(qb, Mapping) and bool(qb.get("available")):
@@ -1711,6 +1940,13 @@ def format_verified_tech_brief_html(
     origin_toman = _fmt_toman(v4a.get("origin_abshodeh_toman") or brain_4a.get("origin_abshodeh_toman"))
     factors = v4a.get("factor_means_bps") or {}
     brain_block = _format_brain_compact_fa(brain_4a, brain_4b, horizon=horizon)
+    agents_ok = _committee_agents_ok_count(brain_4b)
+    committee_line = (
+        f"🧠 <b>{_committee_label_fa(agents_ok)}</b> — "
+        f"{_fa_digits(str(agents_ok))} ایجنت/مدل با وضعیت تأییدشده"
+        if agents_ok > 0
+        else ""
+    )
     bal_acc = _fmt_pct(track_record.get("balanced_directional_acc"))
     samples = _fa_digits(str(int(_f(track_record.get("settled_samples"), 0))))
 
@@ -1720,16 +1956,22 @@ def format_verified_tech_brief_html(
         "",
         f"💰 <b>نقطهٔ مبنای آبشده کاغذی فردایی:</b> <b>{origin_toman}</b>",
         brain_block,
-        "",
-        "🧩 <b>تفکیک سهم میزهای سه‌گانه (bps):</b>",
-        f"• اونس جهانی: <b>{_fmt_bps(factors.get('xau_bps'))}</b> | "
-        f"دلار هرات: <b>{_fmt_bps(factors.get('herat_bps'))}</b> | "
-        f"تغییر حباب: <b>{_fmt_bps(factors.get('delta_bubble_bps'))}</b>",
-        "",
-        f"📊 <b>سابقهٔ اخیر این رژیم:</b> دقت متوازن {bal_acc} روی {samples} نمونهٔ تسویه‌شده",
-        "──────────────",
-        f"🕒 {html.escape(format_tehran_jalali(now_epoch))}",
     ]
+    if committee_line:
+        lines.append(committee_line)
+    lines.extend(
+        [
+            "",
+            "🧩 <b>تفکیک سهم میزهای سه‌گانه (bps):</b>",
+            f"• اونس جهانی: <b>{_fmt_bps(factors.get('xau_bps'))}</b> | "
+            f"دلار هرات: <b>{_fmt_bps(factors.get('herat_bps'))}</b> | "
+            f"تغییر حباب: <b>{_fmt_bps(factors.get('delta_bubble_bps'))}</b>",
+            "",
+            f"📊 <b>سابقهٔ اخیر این رژیم:</b> دقت متوازن {bal_acc} روی {samples} نمونهٔ تسویه‌شده",
+            "──────────────",
+            f"🕒 {html.escape(format_tehran_jalali(now_epoch))}",
+        ]
+    )
     return "\n".join(lines)[:TELEGRAM_MAX_HTML_CHARS]
 
 
@@ -2122,22 +2364,35 @@ def run_vip_telegram_cycle(
     for ev in cal_events:
         if str(ev.get("importance") or "").upper() != "RED_TIER1":
             continue
+        # Strict schedule verification: never alert on approximate/heuristic times.
+        if not _event_has_verified_schedule(ev):
+            continue
         eid = str(ev.get("event_id") or "")
         if not eid:
+            continue
+        ev_epoch = int(_f(ev.get("event_epoch"), 0.0))
+        if ev_epoch <= 0:
             continue
         initial_actual = _opt_float(ev.get("initial_actual"))
         if initial_actual is None:
             continue
-        rel_epoch = int(
-            _f(ev.get("initial_actual_epoch")) or _f(ev.get("event_epoch")) or now_ts
-        )
-        age = max(0, now_ts - rel_epoch)
+        # Strict causality: never flash before the scheduled release instant,
+        # and never before the observation that actually produced the number.
+        if now_ts < ev_epoch:
+            continue
+        actual_ep = int(_f(ev.get("initial_actual_epoch"), 0.0))
+        if actual_ep > 0 and actual_ep > now_ts:
+            continue
+        rel_epoch = max(ev_epoch, actual_ep) if actual_ep > 0 else ev_epoch
+        if now_ts < rel_epoch:
+            continue
+        age = int(now_ts) - rel_epoch
         s1_key = f"vip_release_s1:{eid}"
         s2_key = f"vip_release_s2:{eid}"
 
         # Stage 1: Factual Data Flash
         if not store.is_dispatched(s1_key) and (
-            age <= s1_max_age or "RELEASE_STAGE1" in forced
+            0 <= age <= s1_max_age or "RELEASE_STAGE1" in forced
         ):
             candidates.append(
                 {
@@ -2149,49 +2404,84 @@ def run_vip_telegram_cycle(
                         "event_id": eid,
                         "initial_actual": initial_actual,
                         "stage": 1,
+                        "delayed_feed_observation": bool(age > 180),
                     },
                 }
             )
             continue
 
         # Stage 2: Threaded Tape-Verified Follow-Up (10..45m after release)
+        if store.is_dispatched(s2_key):
+            continue
         s1_disp = store.get_dispatch(s1_key)
+        s1_status = str((s1_disp or {}).get("status") or "").upper()
         s1_msg_id = str((s1_disp or {}).get("message_id") or "").strip()
-        if (
-            not store.is_dispatched(s2_key)
-            and (
-                (s1_disp is not None and s2_min_wait <= age <= s2_max_wait)
-                or "RELEASE_STAGE2" in forced
-            )
+        if not (
+            (s1_disp is not None and s2_min_wait <= age <= s2_max_wait)
+            or "RELEASE_STAGE2" in forced
         ):
-            tape = measure_release_tape_reaction(
-                int(_f(ev.get("event_epoch"), rel_epoch)),
-                channels=ev.get("channel_map") or (),
-                ohlcv_db_path=ohlcv_db_path,
-                now_epoch=now_ts,
-                priors=resolved,
-            )
-            candidates.append(
+            continue
+        s1_valid = s1_disp is not None and (
+            s1_status in ("SENT", "EDITED")
+            or (effective_dry_run and s1_status == "DRY_RUN")
+        )
+        if not s1_valid:
+            suppressed.append(
                 {
-                    "dispatch_key": s2_key,
                     "post_type": "RELEASE_STAGE2",
-                    "related_event_id": eid,
-                    "reply_to_message_id": s1_msg_id,
-                    "html": format_release_stage2_html(
-                        ev,
-                        tape_reaction=tape,
-                        brain_4a=brain_4a,
-                        brain_4b=brain_4b,
-                        now_epoch=now_ts,
-                    ),
-                    "meta": {
-                        "event_id": eid,
-                        "stage": 2,
-                        "reply_to_message_id": s1_msg_id,
-                        "tape_verdict": tape.get("verdict"),
-                    },
+                    "dispatch_key": s2_key,
+                    "reason": f"STAGE2_PARENT_NOT_SENT_{s1_status or 'MISSING'}",
                 }
             )
+            continue
+        if not effective_dry_run and not s1_msg_id:
+            suppressed.append(
+                {
+                    "post_type": "RELEASE_STAGE2",
+                    "dispatch_key": s2_key,
+                    "reason": "STAGE2_MISSING_PARENT_MESSAGE_ID",
+                }
+            )
+            continue
+        tape = measure_release_tape_reaction(
+            ev_epoch,
+            channels=ev.get("channel_map") or (),
+            ohlcv_db_path=ohlcv_db_path,
+            now_epoch=now_ts,
+            priors=resolved,
+        )
+        tape_verdict = str(tape.get("verdict") or "NO_DATA").upper()
+        if tape_verdict in ("NO_DATA", "UNAVAILABLE", ""):
+            suppressed.append(
+                {
+                    "post_type": "RELEASE_STAGE2",
+                    "dispatch_key": s2_key,
+                    "reason": "STAGE2_NO_TAPE_DATA",
+                }
+            )
+            continue
+        candidates.append(
+            {
+                "dispatch_key": s2_key,
+                "post_type": "RELEASE_STAGE2",
+                "related_event_id": eid,
+                "reply_to_message_id": s1_msg_id,
+                "html": format_release_stage2_html(
+                    ev,
+                    tape_reaction=tape,
+                    brain_4a=brain_4a,
+                    brain_4b=brain_4b,
+                    now_epoch=now_ts,
+                ),
+                "meta": {
+                    "event_id": eid,
+                    "stage": 2,
+                    "reply_to_message_id": s1_msg_id,
+                    "tape_verdict": tape.get("verdict"),
+                    "delayed_feed_observation": bool(age > 180),
+                },
+            }
+        )
 
     # ---- 5. Factually Verified Breaking News -------------------------------
     brk_max_age = int(_f(resolved.get("breaking_max_age_sec"), 3 * 3600))
@@ -2306,6 +2596,7 @@ def run_vip_telegram_cycle(
             desk_bubble=desk_bubble,
             track_record=track_30d,
             priors=resolved,
+            now_epoch=now_ts,
         )
         if ok_tech:
             candidates.append(
@@ -2430,6 +2721,27 @@ def run_vip_telegram_cycle(
             )
             continue
 
+        if not store.reserve_pending_dispatch(
+            dispatch_key=dkey,
+            post_type=ptype,
+            publisher="vip_telegram_publisher",
+            now_epoch=now_ts,
+            channel_id=channel_id,
+            reply_to_message_id=reply_to,
+            related_event_id=ev_id,
+            related_cluster_id=cid,
+            html_preview=html_text,
+            meta=meta,
+        ):
+            suppressed.append(
+                {
+                    "post_type": ptype,
+                    "dispatch_key": dkey,
+                    "reason": "ALREADY_DISPATCHED_OR_IN_FLIGHT",
+                }
+            )
+            continue
+
         ok, info = _invoke_send(
             sender,
             bot_token,
@@ -2484,11 +2796,17 @@ def run_vip_telegram_cycle(
         else:
             err_clean = _scrub_secret(info, (bot_token,))
             errors.append(f"{dkey}:{err_clean}")
+            # A timeout / ambiguous network failure may already have posted the
+            # message: record it as AMBIGUOUS_SEND_ERROR so automatic retries can
+            # never double-post. A clear API rejection stays a retryable ERROR.
+            err_lower = str(info).lower()
+            ambiguous = "timeout" in err_lower or "timed out" in err_lower
+            fail_status = "AMBIGUOUS_SEND_ERROR" if ambiguous else "ERROR"
             store.record_dispatch(
                 dispatch_key=dkey,
                 post_type=ptype,
                 publisher="vip_telegram_publisher",
-                status="ERROR",
+                status=fail_status,
                 now_epoch=now_ts,
                 channel_id=channel_id,
                 reply_to_message_id=reply_to,
@@ -2502,7 +2820,7 @@ def run_vip_telegram_cycle(
                 {
                     "dispatch_key": dkey,
                     "post_type": ptype,
-                    "status": "ERROR",
+                    "status": fail_status,
                     "error": err_clean,
                     "meta": meta,
                 }

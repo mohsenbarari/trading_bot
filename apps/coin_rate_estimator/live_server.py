@@ -10706,7 +10706,17 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
       var sum = ser.summary;
       var statTxt = "";
       if (sum) {
-        if (podV3State.mode === "spread_vs_v3" && sum.latest_diff_vs_v3_toman !== null && sum.latest_diff_vs_v3_toman !== undefined) {
+        if (sum.is_factor_component) {
+          // Component desks (XAU / Herat / Bubble) are bps factors, not Abshodeh
+          // price models: never show a fake Abshodeh Toman MAE for them.
+          if (podV3State.mode === "spread_vs_v3" && sum.latest_diff_vs_v3_toman !== null && sum.latest_diff_vs_v3_toman !== undefined) {
+            statTxt = fmtToman(sum.latest_diff_vs_v3_toman, true) + " ت";
+          } else if (sum.mae_bps !== null && sum.mae_bps !== undefined) {
+            statTxt = "MAE بومی " + fmtBps(sum.mae_bps, false) + " bps";
+          } else if (sum.latest_pred_bps !== null && sum.latest_pred_bps !== undefined) {
+            statTxt = "سهم " + fmtBps(sum.latest_pred_bps, true) + " bps";
+          }
+        } else if (podV3State.mode === "spread_vs_v3" && sum.latest_diff_vs_v3_toman !== null && sum.latest_diff_vs_v3_toman !== undefined) {
           statTxt = fmtToman(sum.latest_diff_vs_v3_toman, true) + " ت";
         } else if (sum.price_mae_toman !== null && sum.price_mae_toman !== undefined) {
           statTxt = "MAE " + fmtToman(sum.price_mae_toman, false) + " ت";

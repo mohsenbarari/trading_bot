@@ -1466,7 +1466,9 @@ class HaikuTrapAbstentionTests(unittest.TestCase):
                 trap_risk_score=0.85,
                 abstain_vote=True,
             ),
-            gemini=_shift_payload(5.0),
+            # Gemini's cold-start weight (0.30) is BELOW Haiku's (0.35), so the
+            # arbiter must explicitly clear the trap to override the abstain.
+            gemini=_shift_payload(5.0, clear_trap_abstain=True),
         )
         with tempfile.TemporaryDirectory() as tmp:
             synthesis = _synthesize(
@@ -2012,7 +2014,7 @@ class AuditRegressionTests(unittest.TestCase):
                 trap_risk_score=0.85,
                 abstain_vote=True,
             ),
-            gemini=_shift_payload(6.0, abstain_override=False),
+            gemini=_shift_payload(6.0, abstain_override=False, clear_trap_abstain=True),
         )
         # Case A: Gemini blocked by budget -> final committee honours Haiku trap abstain!
         with tempfile.TemporaryDirectory() as tmp:
@@ -2249,5 +2251,237 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertEqual(
             bc._payload_shift({"horizons": {"60m": {"shift_bps": 9.5}}}, "60m"), 9.5
         )
+
+
+class Workstream2SafetyTests(unittest.TestCase):
+    """V3.1 audit Workstream 2: zero-weight Gemini authority + pre-open guards."""
+
+    def setUp(self) -> None:
+        self.tick = _utc(2026, 12, 15, 10, 0)  # Tuesday 13:30 Tehran, all open
+
+    def _directional_desks(self):
+        xau = _desk_synthesis(
+            state_attr="xau_market_state", branch_id="xau_desk_fused", p50=60.0
+        )
+        herat = _desk_synthesis(
+            state_attr="herat_market_state",
+            branch_id="herat_desk_fused",
+            p50=40.0,
+            shared_drivers=["ME_KINETIC_SHARED"],
+        )
+        brain = mb.synthesize_master_brain_4a(
+            xau_synthesis=xau,
+            herat_synthesis=herat,
+            bubble_synthesis=_bubble_synthesis(),
+            tick_epoch=self.tick,
+            layer1_snapshot={"market_snapshot": {"origin_abshodeh_toman": ORIGIN_TOMAN}},
+            ohlcv_db_path=None,
+            eval_ledger_db_path=None,
+            priors={"mc_paths": 128},
+        )
+        return xau, herat, brain
+
+    def test_zero_weight_gemini_veto_cannot_block_a_call_up(self) -> None:
+        xau, herat, brain = self._directional_desks()
+        caller = _Caller(
+            luna=_shift_payload(8.0),
+            blind=_shift_payload(8.0),
+            critic=_shift_payload(
+                8.0, trap_flags=[], trap_risk_score=0.20, abstain_vote=False
+            ),
+            gemini=_shift_payload(20.0, abstain_override=True),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            synthesis = bc.synthesize_brain_committee_4b(
+                brain_4a_synthesis=brain,
+                xau_synthesis=xau,
+                herat_synthesis=herat,
+                bubble_synthesis=_bubble_synthesis(),
+                tick_epoch=self.tick,
+                eval_ledger_db_path=tmp_path / "missing_ledger.sqlite3",
+                news_db_path=tmp_path / "news.sqlite3",
+                force_escalation=True,
+                trust={
+                    "trust_mode": "CALIBRATED",
+                    "weights": {"luna": 0.0, "haiku": 0.0, "gemini": 0.0},
+                },
+                trust_no_gemini={
+                    "trust_mode": "CALIBRATED",
+                    "weights": {"luna": 0.0, "haiku": 0.0},
+                },
+                openrouter_caller=caller.openrouter,
+                gemini_caller=caller.gemini_caller,
+            )
+        # Gemini was still consulted (counterfactual scoring keeps working) ...
+        self.assertIn("gemini_arbiter", caller.calls)
+        for horizon in HORIZONS:
+            verdict = synthesis.horizons[horizon]
+            final = verdict.branches["brain_final_4b"]
+            no_gemini = verdict.branches["brain_no_gemini_escalated"]
+            self.assertFalse(verdict.meta["gemini_effective"], horizon)
+            self.assertFalse(verdict.meta["gemini_abstain_override"], horizon)
+            self.assertTrue(no_gemini.available, horizon)
+            self.assertEqual(final.decision_state, "CALL_UP", horizon)
+            self.assertEqual(final.decision_state, no_gemini.decision_state, horizon)
+            self.assertEqual(final.p50_bps, no_gemini.p50_bps, horizon)
+            self.assertEqual(final.meta["applied_shift_bps"], 0.0, horizon)
+            self.assertEqual(no_gemini.meta["applied_shift_bps"], 0.0, horizon)
+
+    def test_zero_weight_gemini_bypass_keeps_the_haiku_trap_abstain(self) -> None:
+        xau, herat, brain = self._directional_desks()
+        caller = _Caller(
+            luna=_shift_payload(8.0),
+            blind=_shift_payload(8.0),
+            critic=_shift_payload(
+                8.0,
+                trap_flags=["HERAT_BUBBLE_ABSORPTION"],
+                trap_risk_score=0.90,
+                abstain_vote=True,
+            ),
+            gemini=_shift_payload(20.0, abstain_override=False),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            synthesis = bc.synthesize_brain_committee_4b(
+                brain_4a_synthesis=brain,
+                xau_synthesis=xau,
+                herat_synthesis=herat,
+                bubble_synthesis=_bubble_synthesis(),
+                tick_epoch=self.tick,
+                eval_ledger_db_path=tmp_path / "missing_ledger.sqlite3",
+                news_db_path=tmp_path / "news.sqlite3",
+                force_escalation=True,
+                trust={
+                    "trust_mode": "CALIBRATED",
+                    "weights": {"luna": 0.0, "haiku": 1.0, "gemini": 0.0},
+                },
+                trust_no_gemini={
+                    "trust_mode": "CALIBRATED",
+                    "weights": {"luna": 0.0, "haiku": 1.0},
+                },
+                openrouter_caller=caller.openrouter,
+                gemini_caller=caller.gemini_caller,
+            )
+        self.assertIn("gemini_arbiter", caller.calls)
+        for horizon in HORIZONS:
+            verdict = synthesis.horizons[horizon]
+            final = verdict.branches["brain_final_4b"]
+            no_gemini = verdict.branches["brain_no_gemini_escalated"]
+            self.assertFalse(verdict.meta["gemini_effective"], horizon)
+            self.assertTrue(verdict.meta["haiku_abstain"], horizon)
+            self.assertEqual(final.decision_state, "ABSTAIN", horizon)
+            self.assertEqual(final.decision_state, no_gemini.decision_state, horizon)
+            self.assertEqual(final.p50_bps, no_gemini.p50_bps, horizon)
+            self.assertEqual(final.meta["applied_shift_bps"], 0.0, horizon)
+            self.assertEqual(final.abstain_reason, "COMMITTEE_TRAP_ABSTAIN", horizon)
+
+    def test_pre_open_reopen_gap_never_triggers_high_vol_escalation(self) -> None:
+        tick = _utc(2026, 12, 14, 5, 0)  # Monday 08:30 Tehran, pre-open
+        xau, herat, brain = _brain(tick)
+        for horizon in HORIZONS:
+            self.assertEqual(
+                brain.horizons[horizon].tehran_market_state,
+                "REOPENS_MID_HORIZON",
+                horizon,
+            )
+        escalated, reasons = bc.evaluate_escalation_triggers(
+            brain, [], {}, {}, {}, {}
+        )
+        self.assertFalse(escalated)
+        self.assertNotIn("HIGH_VOL_TEHRAN_ACTIVE", reasons)
+
+        # A direct committee call on the same pre-open synthesis still runs:
+        # the closed-market skip belongs to the cadence wrapper, not here.
+        caller = _Caller(
+            luna=_shift_payload(4.0),
+            blind=_shift_payload(4.0),
+            critic=_shift_payload(
+                4.0, trap_flags=[], trap_risk_score=0.10, abstain_vote=False
+            ),
+            gemini=_shift_payload(5.0),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            synthesis = _synthesize(
+                brain,
+                xau=xau,
+                herat=herat,
+                bubble=_bubble_synthesis(),
+                tick=tick,
+                caller=caller,
+                tmp=Path(tmp),
+            )
+        self.assertEqual(synthesis.committee_mode, "ACTIVE_COMMITTEE")
+        self.assertNotIn("HIGH_VOL_TEHRAN_ACTIVE", synthesis.escalation_reasons)
+
+    def test_unforced_routine_tick_skips_when_no_tehran_horizon_is_open(self) -> None:
+        tick = _utc(2026, 12, 14, 5, 0)  # Monday 08:30 Tehran, pre-open
+        xau, herat, brain = _brain(tick)
+        caller = _Caller(
+            luna=_shift_payload(4.0),
+            blind=_shift_payload(4.0),
+            critic=_shift_payload(
+                4.0, trap_flags=[], trap_risk_score=0.10, abstain_vote=False
+            ),
+            gemini=_shift_payload(5.0),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            synthesis, branches = bc.run_brain_committee_cycle(
+                brain_4a_synthesis=brain,
+                xau_synthesis=xau,
+                herat_synthesis=herat,
+                bubble_synthesis=_bubble_synthesis(),
+                tick_epoch=tick,
+                committee_db_path=tmp_path / "committee.sqlite3",
+                latest_json_path=tmp_path / "latest.json",
+                news_db_path=tmp_path / "news.sqlite3",
+                eval_ledger_db_path=tmp_path / "missing_ledger.sqlite3",
+                openrouter_caller=caller.openrouter,
+                gemini_caller=caller.gemini_caller,
+            )
+            self.assertTrue((tmp_path / "latest.json").exists())
+        self.assertEqual(synthesis.committee_mode, "MARKET_CLOSED_SKIP")
+        self.assertTrue(synthesis.meta["zero_http_calls"])
+        self.assertEqual(caller.calls, [])
+        self.assertEqual(len(branches), 12)
+
+    def test_target_factor_routes_scalar_shift_and_does_not_double_subtract_priced_in(
+        self,
+    ) -> None:
+        xau, herat, brain = self._directional_desks()
+        luna_payload = _shift_payload(
+            15.0,
+            target_factor="HERAT",
+            already_priced_bps=20.0,
+            evidence_tag="IR_FX_SHOCK",
+        )
+        caller = _Caller(
+            luna=luna_payload,
+            blind=_shift_payload(0.0),
+            critic=_shift_payload(
+                0.0, trap_flags=[], trap_risk_score=0.10, abstain_vote=False
+            ),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            synthesis = _synthesize(
+                brain,
+                xau=xau,
+                herat=herat,
+                bubble=_bubble_synthesis(),
+                tick=self.tick,
+                caller=caller,
+                tmp=Path(tmp),
+            )
+        b_luna = synthesis.horizons["60m"].branches["brain_plus_luna"]
+        self.assertEqual(b_luna.meta["factor_attribution"], "FACTOR_CHANNEL")
+        self.assertEqual(b_luna.meta["target_factor"], "HERAT")
+        self.assertEqual(b_luna.meta["factor_shifts_bps"]["HERAT"], 15.0)
+        self.assertEqual(b_luna.meta["already_priced_bps"], 20.0)
+        # Positive +15 bps Herat shift is partially absorbed by Delta B (< 15),
+        # never zeroed and never flipped negative by already_priced_bps.
+        self.assertGreater(b_luna.meta["effective_shift_bps"], 2.0)
+        self.assertLess(b_luna.meta["effective_shift_bps"], 15.0)
+
 
 

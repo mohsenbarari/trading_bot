@@ -935,6 +935,8 @@ class AuctionAndBazaarShieldTests(unittest.TestCase):
                 event_epoch=tick + 900,
                 importance="RED_TIER1",
                 archetype="IR_GOLD_COIN_AUCTION",
+                is_exact_time=True,
+                schedule_confirmed=True,
             )
             self.assertIn("BUBBLE", event["channel_map"])
             _write_macro_calendar(cal_db, [event], tick - 600)
@@ -1042,6 +1044,8 @@ class AuctionAndBazaarShieldTests(unittest.TestCase):
                 event_epoch=tick + 900,
                 importance="RED_TIER1",
                 archetype="IR_GOLD_COIN_AUCTION",
+                is_exact_time=True,
+                schedule_confirmed=True,
             )
             _write_macro_calendar(cal_db, [event], tick - 600)
             both = dbz.synthesize_bubble_desk(
@@ -1067,6 +1071,53 @@ class AuctionAndBazaarShieldTests(unittest.TestCase):
         self.assertAlmostEqual(width / base_width, 1.35, places=2)
         self.assertAlmostEqual(
             float(verdict.offer_session_branch.meta["gate_widen"]), 1.35, places=3
+        )
+
+    def test_unconfirmed_recurring_auction_never_activates(self) -> None:
+        tick = _utc(2026, 12, 15, 10, 0)
+        signals = _bubble_pod_signals(tick) + _regime_signals(
+            tick, bubble_z_288=0.2
+        )
+        baseline = dbz.synthesize_bubble_desk(
+            signals, tick_epoch=tick, clocks=_clocks(tick)
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            cal_db = Path(tmp) / "macro_calendar.sqlite3"
+            # A legacy row that still claims RED_TIER1 + BUBBLE channel, but is
+            # an unconfirmed recurring placeholder with is_exact_time=False.
+            event = build_calendar_event(
+                country="IR",
+                title_en=(
+                    "Iran Center for Gold & Currency Exchange bullion/coin auction"
+                ),
+                event_epoch=tick + 900,
+                importance="RED_TIER1",
+                archetype="IR_GOLD_COIN_AUCTION",
+                source="recurring_watch_ir_auction",
+                is_exact_time=False,
+                schedule_confirmed=False,
+            )
+            self.assertIn("BUBBLE", event["channel_map"])
+            _write_macro_calendar(cal_db, [event], tick - 600)
+            shielded = dbz.synthesize_bubble_desk(
+                signals,
+                tick_epoch=tick,
+                clocks=_clocks(tick),
+                macro_calendar_db_path=cal_db,
+            )
+        verdict = shielded.horizons["60m"]
+        fused = verdict.offer_session_branch
+        base_verdict = baseline.horizons["60m"]
+        self.assertFalse(verdict.iran_auction_active)
+        self.assertEqual(verdict.shield_mode, "CLEAR")
+        self.assertEqual(verdict.fusion_mode, base_verdict.fusion_mode)
+        self.assertNotEqual(verdict.fusion_mode, "SHIELD_ABSTAIN")
+        self.assertNotEqual(fused.decision_state, "ABSTAIN")
+        self.assertEqual(float(fused.meta["auction_adj_bps"]), 0.0)
+        self.assertAlmostEqual(
+            fused.p50_bps,
+            base_verdict.offer_session_branch.p50_bps,
+            places=6,
         )
 
     def test_us_cpi_only_shields_bubble_when_mapped_to_the_channel(self) -> None:

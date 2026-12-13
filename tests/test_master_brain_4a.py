@@ -1029,6 +1029,149 @@ class SafetyAndLedgerWiringTests(unittest.TestCase):
             )
 
 
+class Workstream2SafetyTests(unittest.TestCase):
+    """V3.1 audit Workstream 2: origin/desk safety gates + factor attribution."""
+
+    def setUp(self) -> None:
+        self.tick = _utc(2026, 12, 15, 10, 0)  # Tuesday 13:30 Tehran
+
+    def test_missing_origin_price_emits_unavailable_never_a_zero_band(self) -> None:
+        synthesis = _synthesize(self.tick, layer1={})
+        self.assertEqual(synthesis.origin_abshodeh_toman, 0.0)
+        for horizon, verdict in synthesis.horizons.items():
+            self.assertEqual(verdict.status, "UNAVAILABLE", horizon)
+            self.assertEqual(verdict.fusion_mode, "UNAVAILABLE", horizon)
+            self.assertFalse(verdict.quant_branch.available, horizon)
+            self.assertEqual(verdict.quant_branch.decision_state, "ABSTAIN", horizon)
+            self.assertEqual(
+                verdict.quant_branch.abstain_reason,
+                "ORIGIN_PRICE_UNAVAILABLE",
+                horizon,
+            )
+            self.assertIsNone(verdict.target_p50_toman, horizon)
+            payload = verdict.to_dict()
+            self.assertIsNone(payload["target_p50_toman"])
+            self.assertIsNone(payload["target_p10_toman"])
+            self.assertIsNone(payload["target_p90_toman"])
+
+    def test_origin_prefers_a_fresh_closed_bar_over_the_snapshot(self) -> None:
+        origin_epoch = self.tick - 300
+        with tempfile.TemporaryDirectory() as tmp:
+            ohlcv = Path(tmp) / "ohlcv.sqlite3"
+            _create_ohlcv(
+                ohlcv,
+                [(el.ABSHODEH_SERIES, origin_epoch, ORIGIN_TOMAN * 1.01, 10, 10)],
+            )
+            fresh = mb._resolve_origin_abshodeh_toman(
+                {"market_snapshot": {"origin_abshodeh_toman": 1.0}},
+                ohlcv,
+                origin_epoch,
+            )
+            # A bar older than 1800s while Tehran is open is NOT fresh.
+            stale = mb._resolve_origin_abshodeh_toman(
+                {"market_snapshot": {"origin_abshodeh_toman": ORIGIN_TOMAN}},
+                ohlcv,
+                origin_epoch + 3600,
+            )
+        self.assertAlmostEqual(fresh, ORIGIN_TOMAN * 1.01, places=6)
+        self.assertEqual(stale, ORIGIN_TOMAN)
+
+    def test_missing_open_herat_degrades_with_an_honest_uncertainty_band(self) -> None:
+        xau, _herat, bubble = _default_desks()
+        synthesis = mb.synthesize_master_brain_4a(
+            xau_synthesis=xau,
+            herat_synthesis=None,
+            bubble_synthesis=bubble,
+            tick_epoch=self.tick,
+            layer1_snapshot={"market_snapshot": {"origin_abshodeh_toman": ORIGIN_TOMAN}},
+            ohlcv_db_path=None,
+            eval_ledger_db_path=None,
+        )
+        for horizon, verdict in synthesis.horizons.items():
+            self.assertEqual(verdict.herat_market_state, "OPEN", horizon)
+            self.assertEqual(verdict.status, "DEGRADED", horizon)
+            self.assertEqual(
+                verdict.fusion_mode, "DEGRADED_OPEN_DESK_ABSTAIN", horizon
+            )
+            self.assertEqual(verdict.quant_branch.decision_state, "ABSTAIN", horizon)
+            self.assertEqual(verdict.brain_decision_regime, "BRAIN_ABSTAIN", horizon)
+            self.assertEqual(verdict.meta["missing_open_desks"], ["HERAT"], horizon)
+            self.assertEqual(
+                verdict.quant_branch.abstain_reason,
+                "OPEN_DESK_UNAVAILABLE:HERAT",
+                horizon,
+            )
+            branch = verdict.quant_branch
+            self.assertGreater(branch.p90_bps - branch.p10_bps, 0.0, horizon)
+            self.assertGreater(verdict.meta["factor_sigmas_bps"]["herat"], 0.0, horizon)
+            self.assertEqual(verdict.factor_means_bps["herat_bps"], 0.0, horizon)
+            self.assertEqual(len(verdict.herat_paths_bps), verdict.mc_paths)
+
+    def test_factor_shift_herat_is_partially_absorbed_by_delta_bubble(self) -> None:
+        verdict = _synthesize(self.tick).horizons["60m"]
+        distribution = mb.recompute_distribution_from_factor_shifts(
+            verdict,
+            dherat_bps=20.0,
+            deadband_bps=15.0,
+            origin_abshodeh_toman=verdict.origin_abshodeh_toman,
+        )
+        effective = float(distribution["effective_shift_bps"])
+        self.assertGreater(effective, 0.0)
+        self.assertLess(effective, 20.0)
+        means = distribution["factor_means_bps"]
+        self.assertEqual(means["dherat_bps"], 20.0)
+        self.assertLess(means["delta_bubble_bps"], 0.0)
+        self.assertAlmostEqual(
+            means["abshodeh_bps"],
+            means["xau_bps"] + means["herat_bps"] + means["delta_bubble_bps"],
+            places=2,
+        )
+
+        # A closed Herat venue zeroes its shift (venue clocks stay authoritative).
+        closed_herat = SimpleNamespace(
+            paths_bps=verdict.paths_bps,
+            xau_paths_bps=verdict.xau_paths_bps,
+            herat_paths_bps=verdict.herat_paths_bps,
+            eps_b_draws_bps=verdict.eps_b_draws_bps,
+            bubble_verdict_ref=verdict.bubble_verdict_ref,
+            xau_market_state="OPEN",
+            herat_market_state="CLOSED_FULL_HORIZON",
+            tehran_market_state="OPEN",
+        )
+        zeroed = mb.recompute_distribution_from_factor_shifts(
+            closed_herat,
+            dherat_bps=20.0,
+            deadband_bps=15.0,
+            origin_abshodeh_toman=verdict.origin_abshodeh_toman,
+        )
+        self.assertAlmostEqual(float(zeroed["effective_shift_bps"]), 0.0, places=0)
+        self.assertLess(abs(float(zeroed["effective_shift_bps"])), 0.5)
+        self.assertEqual(zeroed["factor_means_bps"]["dherat_bps"], 0.0)
+        unshifted = mb.recompute_distribution_from_factor_shifts(
+            closed_herat,
+            deadband_bps=15.0,
+            origin_abshodeh_toman=verdict.origin_abshodeh_toman,
+        )
+        self.assertEqual(zeroed["p50_bps"], unshifted["p50_bps"])
+
+        # Dict-only verdicts (no in-memory factor paths) degrade to the flat
+        # shift primitive exactly.
+        dict_verdict = {
+            "paths_bps": tuple(verdict.paths_bps),
+            "xau_market_state": "OPEN",
+            "herat_market_state": "OPEN",
+            "tehran_market_state": "OPEN",
+        }
+        fallback = mb.recompute_distribution_from_factor_shifts(
+            dict_verdict,
+            dherat_bps=20.0,
+            deadband_bps=15.0,
+            origin_abshodeh_toman=verdict.origin_abshodeh_toman,
+        )
+        self.assertAlmostEqual(float(fallback["effective_shift_bps"]), 20.0, places=6)
+        self.assertNotIn("xau_bps", fallback["factor_means_bps"])
+
+
 @unittest.skipUnless(HAVE_NUMPY, "orchestrator script imports numpy pods")
 class OrchestratorBrainWiringTests(unittest.TestCase):
     """``--skip-master-brain-4a`` parsing, publication and fail-open wiring."""

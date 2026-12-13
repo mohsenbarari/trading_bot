@@ -3570,6 +3570,142 @@ class ComplementaryTAServerTests(_ChartsDashboardCase):
             self.assertEqual(result.returncode, 0, f"{name}: {result.stderr}")
 
 
+class PodV3HonestMetricsTests(unittest.TestCase):
+    def test_directional_and_component_metrics_are_honest(self) -> None:
+        from core.market_intelligence.bubble_shadow_dashboard_reader import (
+            load_pod_v3_timeline_block,
+        )
+
+        now_ep = 1796825000
+        with tempfile.TemporaryDirectory() as tmp:
+            v3_db = Path(tmp) / "v3_eval_ledger.sqlite3"
+            origin = 100_000_000.0
+            actual = origin + 200_000.0  # ≈ +19.98 bps
+            conn = sqlite3.connect(v3_db)
+            try:
+                conn.executescript(
+                    """
+                    CREATE TABLE eval_ticks (
+                        tick_epoch INTEGER, horizon TEXT, origin_bar_epoch INTEGER,
+                        target_epoch INTEGER, crosses_overnight INTEGER DEFAULT 0,
+                        origin_abshodeh_toman REAL, market_regime TEXT,
+                        xau_state TEXT, herat_state TEXT, tehran_state TEXT,
+                        PRIMARY KEY (tick_epoch, horizon)
+                    );
+                    CREATE TABLE eval_branch_predictions (
+                        tick_epoch INTEGER, horizon TEXT, branch_id TEXT,
+                        decision_state TEXT, abstain_reason TEXT, p10_bps REAL,
+                        p50_bps REAL, p90_bps REAL, prob_up REAL, prob_range REAL,
+                        prob_down REAL, confidence REAL, meta_json TEXT,
+                        available INTEGER DEFAULT 1,
+                        PRIMARY KEY (tick_epoch, horizon, branch_id)
+                    );
+                    CREATE TABLE eval_outcomes (
+                        tick_epoch INTEGER, horizon TEXT, status TEXT,
+                        abshodeh_status TEXT, actual_abshodeh_toman REAL,
+                        actual_abshodeh_log_bps REAL, abshodeh_event TEXT,
+                        matched_abshodeh_bar_epoch INTEGER,
+                        PRIMARY KEY (tick_epoch, horizon)
+                    );
+                    CREATE TABLE eval_branch_scores (
+                        tick_epoch INTEGER, horizon TEXT, branch_id TEXT,
+                        native_err_bps REAL, native_winkler_80_bps REAL,
+                        native_in_band_80 INTEGER, native_event_brier REAL,
+                        called_hit INTEGER, abstained INTEGER,
+                        PRIMARY KEY (tick_epoch, horizon, branch_id)
+                    );
+                    """
+                )
+                ticks = [
+                    (now_ep - 6200, now_ep - 2600),
+                    (now_ep - 6000, now_ep - 2400),
+                    (now_ep - 5800, now_ep - 2200),
+                ]
+                for t_ep, tgt_ep in ticks:
+                    conn.execute(
+                        "INSERT INTO eval_ticks (tick_epoch, horizon, origin_bar_epoch, "
+                        "target_epoch, crosses_overnight, origin_abshodeh_toman, "
+                        "market_regime, xau_state, herat_state, tehran_state) "
+                        "VALUES (?, '60m', ?, ?, 0, ?, 'CALM_RANGE', 'OPEN', 'OPEN', 'OPEN')",
+                        (t_ep, t_ep, tgt_ep, origin),
+                    )
+                    conn.execute(
+                        "INSERT INTO eval_outcomes (tick_epoch, horizon, status, "
+                        "abshodeh_status, actual_abshodeh_toman, "
+                        "actual_abshodeh_log_bps, abshodeh_event, "
+                        "matched_abshodeh_bar_epoch) "
+                        "VALUES (?, '60m', 'SETTLED', 'SETTLED', ?, 19.98, 'UP', ?)",
+                        (t_ep, actual, tgt_ep),
+                    )
+                def _pred(t_ep: int, bid: str, ds: str, p50: float) -> None:
+                    conn.execute(
+                        "INSERT INTO eval_branch_predictions (tick_epoch, horizon, "
+                        "branch_id, decision_state, abstain_reason, p10_bps, p50_bps, "
+                        "p90_bps, prob_up, prob_range, prob_down, confidence, meta_json, "
+                        "available) VALUES (?, '60m', ?, ?, '', ?, ?, ?, 0.4, 0.4, 0.2, "
+                        "0.6, '{}', 1)",
+                        (t_ep, bid, ds, p50 - 20.0, p50, p50 + 20.0),
+                    )
+
+                t1, t2, t3 = (t[0] for t in ticks)
+                # Non-directional tick: ABSTAIN / CALL_RANGE never score a hit.
+                _pred(t1, "quant_core_4a", "ABSTAIN", 0.0)
+                _pred(t1, "brain_final_4b", "CALL_RANGE", 2.0)
+                _pred(t1, "xau_desk_fused", "CALL_UP", 6.0)
+                _pred(t1, "herat_desk_fused", "CALL_UP", 8.0)
+                _pred(t1, "bubble_with_offer_session", "CALL_RANGE", 4.0)
+                # Directional native calls (+12 bps / -12 bps).
+                _pred(t2, "quant_core_4a", "CALL_UP", 12.0)
+                _pred(t3, "quant_core_4a", "CALL_DOWN", -12.0)
+                # Authoritative deadband-aware called_hit for the CALL_DOWN tick.
+                conn.execute(
+                    "INSERT INTO eval_branch_scores (tick_epoch, horizon, branch_id, "
+                    "native_err_bps, native_winkler_80_bps, native_in_band_80, "
+                    "native_event_brier, called_hit, abstained) "
+                    "VALUES (?, '60m', 'quant_core_4a', -7.98, 55.0, 1, 0.42, 0, 0)",
+                    (t3,),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            doc = load_pod_v3_timeline_block(
+                v3_db, hours=48, now_epoch=now_ep, ohlcv_closes={}
+            )
+            self.assertTrue(doc["available"])
+            h60 = doc["horizons"]["60m"]
+            summary = h60["summary"]
+            scoreboard = h60["scoreboard"]
+
+            # ABSTAIN / CALL_RANGE ticks produce ZERO directional calls.
+            b4b = summary["brain_final_4b"]
+            self.assertEqual(b4b["call_count"], 0)
+            self.assertIsNone(b4b["dir_acc"])
+            self.assertFalse(b4b["is_factor_component"])
+
+            # 2 directional calls (CALL_UP hit, CALL_DOWN miss) -> 50% max.
+            q4a = summary["quant_core_4a"]
+            self.assertEqual(q4a["call_count"], 2)
+            self.assertEqual(q4a["dir_acc"], 0.5)
+            self.assertEqual(scoreboard["v3_call_count"], 2)
+            self.assertEqual(scoreboard["v3_dir_acc"], 0.5)
+            self.assertIsNotNone(q4a["price_mae_toman"])
+            self.assertFalse(q4a["is_factor_component"])
+
+            # Component factor desks never report a fake Abshodeh price MAE.
+            for sid in (
+                "xau_desk_fused",
+                "herat_desk_fused",
+                "bubble_with_offer_session",
+            ):
+                block = summary[sid]
+                self.assertTrue(block["is_factor_component"], sid)
+                self.assertIsNone(block["price_mae_toman"], sid)
+                self.assertIsNone(block["mae_bps"], sid)
+                self.assertIsNone(block["skill_pct"], sid)
+            self.assertIsNone(summary["xau_desk_fused"]["dir_acc"])
+
+
 class P2ShadowDashboardTests(unittest.TestCase):
     """The read-only P2 shadow block renders on the /pod-scenarios page."""
 

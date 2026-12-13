@@ -90,6 +90,27 @@ POD_V3_SERIES_ORDER: tuple[str, ...] = (
     "p2_shadow",
     "unchanged_zero_dist",
 )
+#: Branches whose native target really IS the Abshodeh price (so a Toman/bps
+#: price error is a genuine end-to-end forecast error).
+#: The component desks/decompositions are deliberately excluded: their native
+#: targets are XAU bps, Herat bps and Delta-Bubble bps, not the Abshodeh price.
+ABSHODEH_NATIVE_V3_BRANCHES: frozenset[str] = frozenset(
+    {
+        "quant_core_4a",
+        "brain_final_4b",
+        "brain_plus_haiku",
+        "brain_plus_luna",
+        "brain_no_gemini_escalated",
+        "v2_main_scenario",
+        "p2_shadow",
+        "unchanged_zero_dist",
+    }
+)
+
+#: Deadband (bps) a directional call must clear to count as a hit when the
+#: authoritative ``called_hit`` score row is unavailable.
+POD_V3_DIRECTIONAL_DEADBAND_BPS: dict[str, float] = {"30m": 10.0, "60m": 15.0, "240m": 25.0}
+
 POD_V3_DECISION_LABELS_FA: dict[str, str] = {
     "CALL_UP": "صعودی",
     "CALL_DOWN": "نزولی",
@@ -2344,18 +2365,40 @@ def load_pod_v3_timeline_block(
 
             chg = pred_price_i - origin_i
             diff_v3 = pred_price_i - v3_price_i
-            p_err = (actual_i - pred_price_i) if is_matured and actual_i is not None else None
-            err_bps_abs: float | None = None
-            if is_matured and actual_bps_val is not None:
-                err_bps_abs = abs(actual_bps_val - p50_bps)
-
-            d_hit: int | None = None
-            if is_matured and actual_i is not None:
-                act_chg = actual_i - origin_i
-                if act_chg != 0 and chg != 0:
-                    d_hit = 1 if ((chg > 0 and act_chg > 0) or (chg < 0 and act_chg < 0)) else 0
-
+            is_abshodeh_native = sid in ABSHODEH_NATIVE_V3_BRANCHES
             ds = str(prow[3] or "ABSTAIN")
+            srow = score_index.get((tick_ep, h_str, sid))
+            if is_abshodeh_native:
+                p_err = (
+                    (actual_i - pred_price_i)
+                    if is_matured and actual_i is not None
+                    else None
+                )
+                err_bps_abs: float | None = (
+                    abs(actual_bps_val - p50_bps)
+                    if is_matured and actual_bps_val is not None
+                    else None
+                )
+            else:
+                # Component factor branches (XAU/Herat/Bubble) do NOT predict the
+                # Abshodeh price: any Toman MAE/skill here would be a fake
+                # "Abshodeh drift" attributed to a pure bps factor.
+                p_err = None
+                err_bps_abs = None
+
+            # Directional hit is ONLY meaningful for an actual directional call;
+            # ABSTAIN / CALL_RANGE ticks must never inflate the hit rate.
+            d_hit: int | None = None
+            if is_matured and ds in ("CALL_UP", "CALL_DOWN"):
+                if srow is not None and srow[7] is not None:
+                    d_hit = int(srow[7])
+                elif is_abshodeh_native and actual_bps_val is not None:
+                    deadband = POD_V3_DIRECTIONAL_DEADBAND_BPS.get(h_str, 15.0)
+                    hit = (ds == "CALL_UP" and actual_bps_val > deadband) or (
+                        ds == "CALL_DOWN" and actual_bps_val < -deadband
+                    )
+                    d_hit = 1 if hit else 0
+
             pt: dict[str, Any] = {
                 "origin_epoch": tick_ep,
                 "target_epoch": target_ep,
@@ -2406,7 +2449,6 @@ def load_pod_v3_timeline_block(
                 pt["applied_shift_bps"] = _finite_float(b4b_meta.get("applied_shift_bps"))
                 pt["committee_mode"] = str(b4b_meta.get("committee_mode") or "")
 
-            srow = score_index.get((tick_ep, h_str, sid))
             winkler_v = _finite_float(srow[4]) if srow is not None else None
             in_band_v = (
                 int(srow[5]) if srow is not None and srow[5] is not None else None
@@ -2436,6 +2478,7 @@ def load_pod_v3_timeline_block(
                     "in_bands": [],
                     "briers": [],
                     "hits": [],
+                    "is_native": sid in ABSHODEH_NATIVE_V3_BRANCHES,
                 },
             )
             if is_matured:
@@ -2511,6 +2554,8 @@ def load_pod_v3_timeline_block(
                 "coverage_80": _mean_or_none(acc["in_bands"], 3),
                 "event_brier": _mean_or_none(acc["briers"], 4),
                 "dir_acc": _mean_or_none(acc["hits"], 3),
+                "call_count": int(len(acc["hits"])),
+                "is_factor_component": bool(not acc["is_native"]),
                 "latest_pred_abshodeh_toman": latest["pred_abshodeh_toman"],
                 "latest_pred_change_toman": latest["pred_change_toman"],
                 "latest_diff_vs_v3_toman": latest["diff_vs_v3_toman"],
@@ -2549,6 +2594,7 @@ def load_pod_v3_timeline_block(
                 "v3_coverage_80": _mean_or_none(hb["in_bands"], 3),
                 "v3_mean_brier": _mean_or_none(hb["briers"], 4),
                 "v3_dir_acc": _mean_or_none(hb["hits"], 3),
+                "v3_call_count": int(len(hb["hits"])),
                 "latest_decision_state": hb["latest_decision_state"],
                 "latest_decision_fa": hb["latest_decision_fa"],
                 "latest_abstain_reason": hb["latest_abstain_reason"],

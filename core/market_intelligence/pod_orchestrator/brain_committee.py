@@ -62,6 +62,7 @@ from core.market_intelligence.pod_orchestrator.eval_ledger import (
     log_bubble_bps,
 )
 from core.market_intelligence.pod_orchestrator.master_brain import (
+    recompute_distribution_from_factor_shifts,
     recompute_distribution_from_shifted_paths,
 )
 from core.market_intelligence.llm_router import (
@@ -136,6 +137,7 @@ HARD_LOCK_FUSION_MODES: tuple[str, ...] = (
     "UNAVAILABLE",
     "SHIELD_ABSTAIN",
     "BAZAAR_CLOSURE_ABSTAIN",
+    "DEGRADED_OPEN_DESK_ABSTAIN",
 )
 
 #: Phase 4A fusion modes that are still actively tradable (tilts allowed).
@@ -702,7 +704,8 @@ def _load_trust_records(
         rows = conn.execute(
             f"""
             SELECT s.tick_epoch, s.horizon, s.branch_id, s.native_err_bps,
-                   s.native_winkler_80_bps, s.native_event_brier, s.tehran_date
+                   s.native_winkler_80_bps, s.native_event_brier, s.tehran_date,
+                   p.meta_json
             FROM eval_branch_scores s
             JOIN eval_branch_predictions p
               ON p.tick_epoch = s.tick_epoch
@@ -723,8 +726,26 @@ def _load_trust_records(
 
     grouped: dict[tuple[int, str], dict[str, dict[str, Any]]] = {}
     days: dict[tuple[int, str], str] = {}
+    # Forced zero-shift copy rows (hard safety lock / skipped committee round)
+    # are NOT real agent predictions: they must never dilute the rolling window.
+    filtered: list[tuple[tuple[int, str], sqlite3.Row, bool]] = []
     for row in rows:
         key = (int(_f(row["tick_epoch"])), str(row["horizon"]))
+        meta: dict[str, Any] = {}
+        raw_meta = row["meta_json"]
+        if raw_meta:
+            try:
+                parsed = json.loads(raw_meta)
+            except (TypeError, ValueError):
+                parsed = None
+            if isinstance(parsed, Mapping):
+                meta = dict(parsed)
+        forced_copy = bool(meta.get("hard_safety_lock")) or bool(meta.get("skipped"))
+        filtered.append((key, row, forced_copy))
+    locked_keys = {key for key, _row, forced in filtered if forced}
+    for key, row, _forced in filtered:
+        if key in locked_keys:
+            continue
         grouped.setdefault(key, {})[str(row["branch_id"])] = {
             "native_err_bps": row["native_err_bps"],
             "native_winkler_80_bps": row["native_winkler_80_bps"],
@@ -1240,6 +1261,9 @@ _HAIKU_BLIND_SYSTEM_PROMPT = (
     "  per-horizon cap_bps given in the payload.\n"
     "- 0 <= confidence <= 1; key_drivers_fa / invalidation_fa are concise Persian.\n"
     "- If the evidence is genuinely ambiguous, return 0.0 tilts and say so.\n"
+    "- Optional factor attribution: target_factor (HERAT|XAU|BUBBLE|ABSHODEH),\n"
+    "  factor_shifts_bps and evidence_tag name WHICH desk leg your tilt belongs\n"
+    "  to, so the Bubble Desk can absorb a Herat/XAU shock path-by-path.\n"
     "Return exactly one JSON object and nothing else:\n"
     '{"shift_bps_30m":0.0,"shift_bps_60m":0.0,"shift_bps_240m":0.0,'
     '"confidence":0.0,"key_drivers_fa":"","invalidation_fa":""}'
@@ -1256,6 +1280,9 @@ _LUNA_SYSTEM_PROMPT = (
     "- shift_bps_<h> is an incremental tilt in bps on top of quant_core_4a,\n"
     "  clamped to the cap_bps given per horizon.\n"
     "- Priced-in or already-realized news deserves 0.0, not a second tilt.\n"
+    "- Optional factor attribution: target_factor (HERAT|XAU|BUBBLE|ABSHODEH),\n"
+    "  factor_shifts_bps and evidence_tag name WHICH desk leg your tilt belongs\n"
+    "  to, so the Bubble Desk absorbs a Herat/XAU shock path-by-path.\n"
     "- catalyst_seen=true only for a genuinely fresh, verifiable catalyst.\n"
     "- request_escalation=true only when a Gemini chief arbiter is truly needed.\n"
     "- Persian text keys stay concise and evidence-bound.\n"
@@ -1278,6 +1305,9 @@ _HAIKU_CRITIC_SYSTEM_PROMPT = (
     "- trap_risk_score in [0,1]; abstain_vote=true when the trap risk is high\n"
     "  enough that a committee tilt would be unsafe.\n"
     "- shift_bps_<h> is your bounded tilt, clamped to cap_bps per horizon.\n"
+    "- Optional factor attribution: target_factor (HERAT|XAU|BUBBLE|ABSHODEH),\n"
+    "  factor_shifts_bps and evidence_tag name WHICH desk leg your tilt belongs\n"
+    "  to, so the Bubble Desk absorbs a Herat/XAU shock path-by-path.\n"
     "- critique_fa is a concise Persian explanation.\n"
     "Return exactly one JSON object and nothing else:\n"
     '{"trap_flags":[],"trap_risk_score":0.0,"abstain_vote":false,'
@@ -1293,13 +1323,18 @@ _GEMINI_ARBITER_SYSTEM_PROMPT = (
     "return ONE bounded committee tilt per horizon on top of quant_core_4a.\n"
     "Rules:\n"
     "- shift_bps_<h> is clamped to cap_bps per horizon; never exceed it.\n"
+    "- Optional factor attribution: target_factor (HERAT|XAU|BUBBLE|ABSHODEH),\n"
+    "  factor_shifts_bps and evidence_tag name WHICH desk leg your tilt belongs\n"
+    "  to, so the Bubble Desk absorbs a Herat/XAU shock path-by-path.\n"
     "- abstain_override=true only when the safest answer is no committee tilt.\n"
+    "- clear_trap_abstain=true only when Haiku voted abstain_vote=true AND you\n"
+    "  verify from the evidence that the trap is a false alarm.\n"
     "- trust_preference is one of LUNA, HAIKU, BALANCED.\n"
     "- arbiter_summary_fa: at most two concise Persian sentences.\n"
     "Return exactly one JSON object and nothing else:\n"
     '{"shift_bps_30m":0.0,"shift_bps_60m":0.0,"shift_bps_240m":0.0,'
-    '"abstain_override":false,"trust_preference":"BALANCED",'
-    '"arbiter_summary_fa":""}'
+    '"abstain_override":false,"clear_trap_abstain":false,'
+    '"trust_preference":"BALANCED","arbiter_summary_fa":""}'
 )
 def build_haiku_blind_prompt(
     layer1_snapshot: Any,
@@ -1617,6 +1652,146 @@ def _agent_shifts(
         cap = abs(caps.get(horizon, 0.0))
         shifts[horizon] = _clip(_payload_shift(payload, horizon), -cap, cap)
     return shifts
+
+
+#: Factor channels the LLM may target explicitly (backward-compatible opt-in).
+FACTOR_TARGETS: tuple[str, ...] = ("XAU", "HERAT", "BUBBLE", "ABSHODEH")
+
+
+def _horizon_block(payload: Mapping[str, Any] | None, horizon: str) -> dict[str, Any]:
+    """The nested ``per_horizon``/``horizons`` block for one horizon (or ``{}``)."""
+
+    if not isinstance(payload, Mapping):
+        return {}
+    for container_key in ("per_horizon", "horizons"):
+        nested = payload.get(container_key)
+        if isinstance(nested, Mapping):
+            block = nested.get(str(horizon))
+            if isinstance(block, Mapping):
+                return dict(block)
+    return {}
+
+
+def _coerce_factor_shifts(raw: Any) -> dict[str, float]:
+    """``{FACTOR: bps}`` mapping -> a clean canonical factor shift map."""
+
+    shifts: dict[str, float] = {}
+    if isinstance(raw, Mapping):
+        for factor, value in raw.items():
+            key = str(factor or "").strip().upper()
+            if key in FACTOR_TARGETS:
+                shifts[key] = _f(value)
+    return shifts
+
+
+def _agent_factor_shifts(
+    payload: Mapping[str, Any] | None, resolved: Mapping[str, Any]
+) -> dict[str, dict[str, Any]]:
+    """Opt-in per-horizon factor-channel plans from one agent payload.
+
+    Completely backward compatible: when the payload names neither
+    ``target_factor`` nor ``factor_shifts_bps`` this returns ``{}`` and every
+    caller keeps the exact flat ``recompute_distribution_from_shifted_paths``
+    behaviour. When it does, the plan carries ``target_factor``,
+    ``factor_shifts_bps`` (clamped here to the individual horizon cap) plus the
+    optional ``evidence_tag`` / ``already_priced_bps`` / ``invalidation_fa``
+    audit fields.
+    """
+
+    caps = _prior_map(resolved, "horizon_cap_bps")
+    plans: dict[str, dict[str, Any]] = {}
+    if not isinstance(payload, Mapping):
+        return plans
+    for horizon in POD_HORIZONS:
+        cap = abs(caps.get(horizon, 0.0))
+        sources: list[Mapping[str, Any]] = []
+        if any(
+            key in payload
+            for key in ("target_factor", "factor_shifts_bps", "evidence_tag")
+        ):
+            sources.append(payload)
+        block = _horizon_block(payload, horizon)
+        if block:
+            sources.append(block)
+        factor_shifts: dict[str, float] = {}
+        target_factor = ""
+        evidence_tag = ""
+        already_priced = 0.0
+        invalidation_fa = ""
+        for source in sources:
+            factor = str(source.get("target_factor") or "").strip().upper()
+            if factor in FACTOR_TARGETS and not target_factor:
+                target_factor = factor
+            shifts = _coerce_factor_shifts(source.get("factor_shifts_bps"))
+            if not shifts and source.get("factor_shifts_bps") is not None:
+                # A bare scalar is attributed to the declared target factor.
+                scalar = _opt_float(source.get("factor_shifts_bps"))
+                if scalar is not None and factor in FACTOR_TARGETS:
+                    shifts = {factor: scalar}
+            for factor_key, value in shifts.items():
+                factor_shifts[factor_key] = factor_shifts.get(factor_key, 0.0) + value
+            evidence_tag = evidence_tag or str(source.get("evidence_tag") or "")[:120]
+            invalidation_fa = invalidation_fa or str(
+                source.get("invalidation_fa") or ""
+            )[:200]
+            priced = _opt_float(source.get("already_priced_bps"))
+            if priced is not None:
+                already_priced += float(priced)
+        if not factor_shifts and not target_factor:
+            continue
+        if not factor_shifts:
+            factor_shifts = {target_factor: _payload_shift(payload, horizon)}
+        factor_shifts = {
+            key: _clip(value, -cap, cap) for key, value in factor_shifts.items()
+        }
+        plans[horizon] = {
+            "target_factor": target_factor,
+            "factor_shifts_bps": factor_shifts,
+            "evidence_tag": evidence_tag,
+            "already_priced_bps": round(float(already_priced), 6),
+            "invalidation_fa": invalidation_fa,
+        }
+    return plans
+
+
+def _combine_factor_plans(
+    entries: Sequence[tuple[Mapping[str, Any] | None, float]],
+) -> dict[str, Any] | None:
+    """Weighted union of several agent plans (aggregate-branch attribution)."""
+
+    combined: dict[str, float] = {}
+    target_mass: dict[str, float] = {}
+    evidence_tag = ""
+    invalidation_fa = ""
+    already_priced = 0.0
+    for plan, weight in entries:
+        if not isinstance(plan, Mapping):
+            continue
+        mass = float(weight)
+        if mass <= 0.0:
+            continue
+        for factor, value in dict(plan.get("factor_shifts_bps") or {}).items():
+            key = str(factor).upper()
+            if key in FACTOR_TARGETS:
+                combined[key] = combined.get(key, 0.0) + mass * _f(value)
+        factor = str(plan.get("target_factor") or "").upper()
+        if factor in FACTOR_TARGETS:
+            target_mass[factor] = target_mass.get(factor, 0.0) + mass
+        evidence_tag = evidence_tag or str(plan.get("evidence_tag") or "")
+        invalidation_fa = invalidation_fa or str(plan.get("invalidation_fa") or "")
+        already_priced += mass * _f(plan.get("already_priced_bps"))
+    if not combined:
+        return None
+    target_factor = (
+        max(target_mass, key=lambda item: target_mass[item]) if target_mass else ""
+    )
+    return {
+        "target_factor": target_factor,
+        "factor_shifts_bps": combined,
+        "evidence_tag": evidence_tag,
+        "already_priced_bps": round(float(already_priced), 6),
+        "invalidation_fa": invalidation_fa,
+    }
 
 
 def _classify_call_status(error: Any) -> str:
@@ -2021,17 +2196,25 @@ def evaluate_escalation_triggers(
     )
     if tehran_open_any and equity_tag in ("TECH_SHOCK_WATCH", "RISK_OFF_LIQUIDATION"):
         high_vol = True
-    for horizon in active:
-        if high_vol:
-            break
-        branch = _field(horizons.get(horizon), "quant_branch")
-        p10 = _opt_float(_field(branch, "p10_bps"))
-        p90 = _opt_float(_field(branch, "p90_bps"))
-        if p10 is None or p90 is None:
-            continue
-        if (float(p90) - float(p10)) >= _f(vol_map.get(horizon), 95.0):
-            high_vol = True
-            break
+    # The spread loop is a *Tehran-active* volatility trigger only: a pre-open
+    # (REOPENS_MID_HORIZON) wide reopen-gap band must never escalate Gemini.
+    if tehran_open_any:
+        for horizon in active:
+            if high_vol:
+                break
+            if (
+                str(_field(horizons.get(horizon), "tehran_market_state", "") or "").upper()
+                != "OPEN"
+            ):
+                continue
+            branch = _field(horizons.get(horizon), "quant_branch")
+            p10 = _opt_float(_field(branch, "p10_bps"))
+            p90 = _opt_float(_field(branch, "p90_bps"))
+            if p10 is None or p90 is None:
+                continue
+            if (float(p90) - float(p10)) >= _f(vol_map.get(horizon), 95.0):
+                high_vol = True
+                break
     if high_vol:
         reasons.append("HIGH_VOL_TEHRAN_ACTIVE")
 
@@ -2186,6 +2369,7 @@ def apply_committee_shift_to_horizon(
     abstain_reason_override: str = "",
     priors: Mapping[str, Any] | None = None,
     extra_meta: Mapping[str, Any] | None = None,
+    factor_shift_plan: Mapping[str, Any] | None = None,
 ) -> tuple[BranchPrediction, dict[str, float]]:
     """Apply one bounded shift to the exact Phase 4A paths (safety first).
 
@@ -2207,7 +2391,7 @@ def apply_committee_shift_to_horizon(
         "prob_range": 1.0,
         "prob_down": 0.0,
     }
-    if mode in ("CLOSED_ZERO", "UNAVAILABLE"):
+    if mode in ("CLOSED_ZERO", "UNAVAILABLE", "DEGRADED_OPEN_DESK_ABSTAIN"):
         return (
             _mirror_quant_branch(
                 quant_verdict, branch_id=branch_id, extra_meta=extra_meta
@@ -2253,13 +2437,38 @@ def apply_committee_shift_to_horizon(
     cap = abs(_f(cap_bps))
     applied = _clip(_f(raw_shift_bps), -cap, cap)
     origin = max(_f(_field(quant_verdict, "origin_abshodeh_toman")), 0.0)
-    distribution = recompute_distribution_from_shifted_paths(
-        paths,
-        shift_bps=applied,
-        deadband_bps=abs(_f(deadband_bps)),
-        origin_abshodeh_toman=origin,
-        cap_bps=abs(_f(abshodeh_cap_bps)) or None,
-    )
+    factor_plan = factor_shift_plan if isinstance(factor_shift_plan, Mapping) else {}
+    factor_shifts = _coerce_factor_shifts(factor_plan.get("factor_shifts_bps"))
+    effective_shift: float | None = None
+    if factor_shifts and not abstain_override:
+        # Factor-channel attribution: the incremental remaining tilt lands on
+        # the named desk leg (already_priced_bps is audit disclosure, never
+        # subtracted a second time) and the exact per-path conditional bubble
+        # response absorbs it honestly.
+        factor_shifts = {
+            key: _clip(value, -cap, cap) for key, value in factor_shifts.items()
+        }
+        distribution = recompute_distribution_from_factor_shifts(
+            quant_verdict,
+            dxau_bps=factor_shifts.get("XAU", 0.0),
+            dherat_bps=factor_shifts.get("HERAT", 0.0),
+            dbubble_bps=factor_shifts.get("BUBBLE", 0.0),
+            dabshodeh_bps=factor_shifts.get("ABSHODEH", 0.0),
+            deadband_bps=abs(_f(deadband_bps)),
+            origin_abshodeh_toman=origin,
+            cap_bps=abs(_f(abshodeh_cap_bps)) or None,
+        )
+        effective_shift = _f(distribution.get("effective_shift_bps"))
+        applied = _clip(effective_shift, -cap, cap)
+    else:
+        factor_shifts = {}
+        distribution = recompute_distribution_from_shifted_paths(
+            paths,
+            shift_bps=applied,
+            deadband_bps=abs(_f(deadband_bps)),
+            origin_abshodeh_toman=origin,
+            cap_bps=abs(_f(abshodeh_cap_bps)) or None,
+        )
     p10 = float(distribution["p10_bps"])
     p50 = float(distribution["p50_bps"])
     p90 = float(distribution["p90_bps"])
@@ -2319,6 +2528,26 @@ def apply_committee_shift_to_horizon(
             "llm_authority_bounded": True,
         }
     )
+    if factor_shifts:
+        meta.update(
+            {
+                "factor_attribution": "FACTOR_CHANNEL",
+                "target_factor": str(factor_plan.get("target_factor") or ""),
+                "factor_shifts_bps": {
+                    str(key): round(float(value), 6)
+                    for key, value in factor_shifts.items()
+                },
+                "effective_shift_bps": round(
+                    float(effective_shift if effective_shift is not None else applied), 6
+                ),
+                "evidence_tag": str(factor_plan.get("evidence_tag") or ""),
+                "already_priced_bps": round(
+                    _f(factor_plan.get("already_priced_bps")), 6
+                ),
+                "invalidation_fa": str(factor_plan.get("invalidation_fa") or ""),
+                "factor_means_bps": dict(distribution.get("factor_means_bps") or {}),
+            }
+        )
     meta.update(dict(extra_meta or {}))
     branch = _committee_branch(
         branch_id,
@@ -2846,6 +3075,7 @@ def synthesize_brain_committee_4b(
                     resolved.get("gemini_daily_budget_usd"),
                     DEFAULT_GEMINI_DAILY_BUDGET_USD,
                 ),
+                fail_closed_on_error=True,
             )
             if not bool(budget.get("budget_available", True)):
                 fallback = "GEMINI_DAILY_BUDGET_REACHED"
@@ -2883,10 +3113,17 @@ def synthesize_brain_committee_4b(
             if gemini_call.status != "OK":
                 fallback = "GEMINI_CALL_FAILED"
     gemini_available = gemini_call is not None and gemini_call.status == "OK"
+    # Zero-weight authority invariance: a Gemini arbiter with a calibrated
+    # weight of exactly 0.0 has NO authority (it can never veto a CALL_UP into
+    # an ABSTAIN, and it must never change the final branch beyond the
+    # matched no-Gemini counterfactual). It is still called and logged so the
+    # counterfactual scoring continues to work.
+    gemini_weight = _f(weights_all.get("gemini"))
+    gemini_effective = bool(gemini_available and gemini_weight > 0.0)
     # Without a real Gemini arbitration the committee is a Luna+Haiku body, so
     # the final aggregate must use the no-Gemini priors (never 0.35/0.35 on a
     # quiet tick, which would silently disagree with brain_no_gemini_escalated).
-    active_weights = weights_all if gemini_available else weights_two
+    active_weights = weights_all if gemini_effective else weights_two
     luna_available = luna_call.status == "OK"
     haiku_available = blind_call.status == "OK" or critic_call.status == "OK"
     luna_shifts = _agent_shifts(luna_call.payload, resolved)
@@ -2896,15 +3133,40 @@ def synthesize_brain_committee_4b(
     gemini_shifts = _agent_shifts(
         gemini_call.payload if gemini_call is not None else None, resolved
     )
+    luna_factor_shifts = _agent_factor_shifts(luna_call.payload, resolved)
+    blind_factor_shifts = _agent_factor_shifts(blind_call.payload, resolved)
+    critic_factor_shifts = _agent_factor_shifts(critic_call.payload, resolved)
+    haiku_factor_shifts = (
+        critic_factor_shifts if critic_call.status == "OK" else blind_factor_shifts
+    )
+    gemini_factor_shifts = _agent_factor_shifts(
+        gemini_call.payload if gemini_call is not None else None, resolved
+    )
     haiku_abstain = haiku_available and _haiku_abstains(critic_call.payload, resolved)
     haiku_abstain_no_gemini = haiku_abstain and _f(weights_two.get("haiku")) > 0.0
-    gemini_abstain = gemini_available and _as_bool(
-        _field(gemini_call.payload, "abstain_override")
+    gemini_abstain = bool(
+        gemini_effective and _as_bool(_field(gemini_call.payload, "abstain_override"))
     )
-    # Without Gemini overriding a trusted Haiku trap vote, the final committee
-    # honours Haiku's trap abstention (zeroing shift and abstaining cleanly).
-    final_abstain = gemini_abstain or (
-        (not gemini_available) and haiku_abstain_no_gemini
+    # A trusted, higher-weight Haiku trap abstention can only be overridden by a
+    # Gemini arbiter that is BOTH effective (weight > 0) and explicitly clearing
+    # the trap (``clear_trap_abstain``); a zero-weight Gemini never overrides.
+    haiku_abstain_with_gemini = bool(
+        haiku_abstain
+        and _f(active_weights.get("haiku")) > 0.0
+        and gemini_weight < _f(active_weights.get("haiku"))
+        and not _as_bool(
+            _field(
+                gemini_call.payload if gemini_call is not None else None,
+                "clear_trap_abstain",
+            )
+        )
+    )
+    # Without an effective Gemini override the final committee honours Haiku's
+    # trap abstention (zeroing shift and abstaining cleanly).
+    final_abstain = bool(
+        gemini_abstain
+        or ((not gemini_effective) and haiku_abstain_no_gemini)
+        or (gemini_effective and haiku_abstain_with_gemini)
     )
     final_abstain_reason = (
         "COMMITTEE_ARBITER_ABSTAIN" if gemini_abstain else "COMMITTEE_TRAP_ABSTAIN"
@@ -2951,15 +3213,51 @@ def synthesize_brain_committee_4b(
                 "haiku": _f(active_weights.get("haiku")),
                 "gemini": _f(active_weights.get("gemini")),
             },
+            "gemini_effective": bool(gemini_effective),
             "agent_shifts_bps": {
                 "luna": round(float(luna_shift), 6),
                 "haiku": round(float(haiku_shift), 6),
                 "gemini": round(float(gemini_shift), 6),
             },
+            # Blind and critic reads are logged SEPARATELY so a critic override
+            # never hides what the information-wall blind pass actually said.
+            "haiku_blind_shifts_bps": {
+                str(h): round(float(v), 6) for h, v in blind_shifts.items()
+            },
+            "haiku_critic_shifts_bps": {
+                str(h): round(float(v), 6) for h, v in critic_shifts.items()
+            },
+            "haiku_pass_used": "CRITIC" if critic_call.status == "OK" else "BLIND",
             "trap_risk_score": round(float(trap_risk), 4),
             "model_overlap_flag": bool(blind_audit.get("model_overlap_flag")),
         }
         branches: dict[str, BranchPrediction] = {}
+        luna_factor_plan = luna_factor_shifts.get(horizon)
+        haiku_factor_plan = haiku_factor_shifts.get(horizon)
+        gemini_factor_plan = gemini_factor_shifts.get(horizon)
+        no_gemini_factor_plan = _combine_factor_plans(
+            [
+                (luna_factor_plan, _f(weights_two.get("luna"))),
+                (
+                    haiku_factor_plan,
+                    0.0
+                    if haiku_abstain
+                    else _f(weights_two.get("haiku")),
+                ),
+            ]
+        )
+        final_factor_plan = _combine_factor_plans(
+            [
+                (luna_factor_plan, _f(active_weights.get("luna"))),
+                (
+                    haiku_factor_plan,
+                    0.0
+                    if haiku_abstain
+                    else _f(active_weights.get("haiku")),
+                ),
+                (gemini_factor_plan, _f(active_weights.get("gemini"))),
+            ]
+        )
         if fusion_mode in HARD_LOCK_FUSION_MODES:
             for branch_id in COMMITTEE_BRANCH_IDS:
                 branches[branch_id] = _mirror_quant_branch(
@@ -2977,6 +3275,7 @@ def synthesize_brain_committee_4b(
                     deadband_bps=deadband,
                     abshodeh_cap_bps=absh_cap,
                     priors=resolved,
+                    factor_shift_plan=luna_factor_plan,
                     extra_meta=dict(
                         branch_meta, trust_weight=_f(active_weights.get("luna"))
                     ),
@@ -3001,6 +3300,9 @@ def synthesize_brain_committee_4b(
                     abstain_override=haiku_abstain,
                     abstain_reason_override="COMMITTEE_TRAP_ABSTAIN",
                     priors=resolved,
+                    factor_shift_plan=(
+                        None if haiku_abstain else haiku_factor_plan
+                    ),
                     extra_meta=dict(
                         branch_meta,
                         trust_weight=_f(active_weights.get("haiku")),
@@ -3030,6 +3332,9 @@ def synthesize_brain_committee_4b(
                     abstain_override=haiku_abstain_no_gemini,
                     abstain_reason_override="COMMITTEE_TRAP_ABSTAIN",
                     priors=resolved,
+                    factor_shift_plan=(
+                        None if haiku_abstain_no_gemini else no_gemini_factor_plan
+                    ),
                     extra_meta=dict(branch_meta, counterfactual="NO_GEMINI"),
                 )
             else:
@@ -3054,6 +3359,9 @@ def synthesize_brain_committee_4b(
                 abstain_override=final_abstain,
                 abstain_reason_override=final_abstain_reason,
                 priors=resolved,
+                factor_shift_plan=(
+                    None if final_abstain else final_factor_plan
+                ),
                 extra_meta=dict(
                     branch_meta,
                     committee_aggregate=True,
@@ -3107,6 +3415,15 @@ def synthesize_brain_committee_4b(
                 "collective_shift_cap_bps": round(float(cap), 6),
                 "haiku_abstain": bool(haiku_abstain),
                 "gemini_abstain_override": bool(gemini_abstain),
+                "gemini_effective": bool(gemini_effective),
+                "gemini_weight": float(gemini_weight),
+                "haiku_blind_shifts_bps": {
+                    str(h): round(float(v), 6) for h, v in blind_shifts.items()
+                },
+                "haiku_critic_shifts_bps": {
+                    str(h): round(float(v), 6) for h, v in critic_shifts.items()
+                },
+                "haiku_pass_used": "CRITIC" if critic_call.status == "OK" else "BLIND",
                 "experimental_prior": True,
             },
         )
@@ -3249,7 +3566,15 @@ def run_brain_committee_cycle(
     fallback = ""
     current_catalyst_sig = _hard_catalyst_signature(signals, macro_calendar_ctx)
     try:
-        if not _active_horizons(brain_4a_synthesis):
+        tehran_open_any = any(
+            str(_field(v, "tehran_market_state", "") or "").upper() == "OPEN"
+            for v in (_field(brain_4a_synthesis, "horizons") or {}).values()
+        )
+        if not _active_horizons(brain_4a_synthesis) or (
+            not force and not tehran_open_any and not current_catalyst_sig
+        ):
+            # Nothing tradable (closed / pre-open / all hard-locked) and no
+            # catalyst: a routine tick must never burn an LLM call.
             committee_mode = "MARKET_CLOSED_SKIP"
         else:
             last_active, last_catalyst_sig = store.last_active_round_info()
@@ -3300,6 +3625,7 @@ def run_brain_committee_cycle(
                             resolved.get("gemini_daily_budget_usd"),
                             DEFAULT_GEMINI_DAILY_BUDGET_USD,
                         ),
+                        fail_closed_on_error=True,
                     )
                     if not bool(budget.get("budget_available", True)):
                         allow_gemini = False

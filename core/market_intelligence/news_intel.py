@@ -4831,6 +4831,28 @@ def _lookup_reaction_bar(
     return int(row[0]), close_val
 
 
+def _classify_tape_return(
+    ret_bps: float,
+    *,
+    deadband_bps: float,
+    predicted_sign: float,
+    elapsed_sec: int,
+) -> str:
+    """Canonical tape status for one strictly causal 5-15m return."""
+
+    if abs(ret_bps) < deadband_bps:
+        # The market genuinely did not move: priced-in/flat only once the full
+        # 15m reaction window has elapsed.
+        return (
+            "TAPE_PRICED_IN_FLAT"
+            if elapsed_sec >= TAPE_REACTION_MAX_SEC
+            else "TAPE_PENDING"
+        )
+    if predicted_sign == 0.0:
+        return "TAPE_MOVED_NEUTRAL_DIR"
+    return "TAPE_CONFIRMED" if ret_bps * predicted_sign > 0 else "TAPE_REVERSED"
+
+
 def _evaluate_channel_tape(
     ohlcv_conn: sqlite3.Connection,
     *,
@@ -4907,21 +4929,59 @@ def _evaluate_channel_tape(
                 origin_close = float(origin[1])
                 reaction_close = float(reaction[1])
                 ret_bps = 10000.0 * (reaction_close / origin_close - 1.0)
-                if abs(ret_bps) < deadband_bps:
-                    # The market genuinely did not move: priced-in/flat only once
-                    # the full 15m reaction window has elapsed.
-                    status = (
-                        "TAPE_PRICED_IN_FLAT"
-                        if now - pub_epoch >= TAPE_REACTION_MAX_SEC
-                        else "TAPE_PENDING"
-                    )
-                elif predicted_sign == 0.0:
-                    # Meaningful move with no directional prediction: NEVER flat.
-                    status = "TAPE_MOVED_NEUTRAL_DIR"
-                elif ret_bps * predicted_sign > 0:
-                    status = "TAPE_CONFIRMED"
-                else:
-                    status = "TAPE_REVERSED"
+                status = _classify_tape_return(
+                    ret_bps,
+                    deadband_bps=deadband_bps,
+                    predicted_sign=predicted_sign,
+                    elapsed_sec=now - pub_epoch,
+                )
+
+    # ---- Parallel direct Herat paper tape (USDT_IRT vs HERAT_PAPER_TOMORROW) --
+    # While Herat is open the 24/7 USDT_IRT proxy can diverge from the real
+    # Herat paper market. Observing BOTH tapes on the same cluster exposes a
+    # fake USDT-only move instead of silently confirming it.
+    herat_direct_origin: tuple[int, float] | None = None
+    herat_direct_reaction: tuple[int, float] | None = None
+    herat_direct_ret: float | None = None
+    herat_direct_status: str | None = None
+    if (
+        channel == "HERAT"
+        and symbol == "USDT_IRT"
+        and is_herat_market_open(pub_epoch)
+    ):
+        herat_direct_origin = _lookup_closed_rollup_bar(
+            ohlcv_conn,
+            series_code="HERAT_PAPER_TOMORROW",
+            as_of_epoch=pub_epoch,
+            min_bar_epoch=pub_epoch - 3600,
+        )
+        if herat_direct_origin is not None and now - pub_epoch >= TAPE_REACTION_MIN_SEC:
+            herat_direct_reaction = _lookup_reaction_bar(
+                ohlcv_conn,
+                series_code="HERAT_PAPER_TOMORROW",
+                published_epoch=pub_epoch,
+                now_ts=now,
+            )
+            if herat_direct_reaction is not None:
+                herat_direct_ret = 10000.0 * (
+                    float(herat_direct_reaction[1]) / float(herat_direct_origin[1])
+                    - 1.0
+                )
+                herat_direct_status = _classify_tape_return(
+                    herat_direct_ret,
+                    deadband_bps=deadband_bps,
+                    predicted_sign=predicted_sign,
+                    elapsed_sec=now - pub_epoch,
+                )
+    usdt_herat_diverged = False
+    if ret_bps is not None and herat_direct_ret is not None:
+        usdt_herat_diverged = bool(
+            abs(ret_bps) >= deadband_bps
+            and (
+                abs(herat_direct_ret) < 0.5 * deadband_bps
+                or ret_bps * herat_direct_ret < 0.0
+            )
+        )
 
     return {
         "tape_status": status,
@@ -4930,6 +4990,17 @@ def _evaluate_channel_tape(
         "origin_bar_epoch": int(origin[0]) if origin is not None else None,
         "reaction_bar_epoch": int(reaction[0]) if reaction is not None else None,
         "deadband_bps": deadband_bps,
+        "herat_direct_return_bps": herat_direct_ret,
+        "herat_direct_tape_status": herat_direct_status,
+        "herat_direct_origin_bar_epoch": (
+            int(herat_direct_origin[0]) if herat_direct_origin is not None else None
+        ),
+        "herat_direct_reaction_bar_epoch": (
+            int(herat_direct_reaction[0])
+            if herat_direct_reaction is not None
+            else None
+        ),
+        "usdt_herat_diverged": usdt_herat_diverged,
     }
 
 
@@ -5106,6 +5177,75 @@ def update_cluster_tape_confirmations(
                         channel_specs.append(("HERAT", sign_herat))
 
                 primary_result: dict[str, Any] = {}
+
+                def _record_tape_observation(
+                    channel_key: str,
+                    *,
+                    symbol_value: str,
+                    tape_status: str,
+                    return_bps_value: float | None,
+                    origin_epoch: int | None,
+                    reaction_epoch: int | None,
+                ) -> None:
+                    """Append-only per-channel observation (no tick-to-tick bloat)."""
+
+                    rounded = (
+                        round(float(return_bps_value), 2)
+                        if return_bps_value is not None
+                        else None
+                    )
+                    latest_obs = conn.execute(
+                        """
+                        SELECT tape_status, reaction_bar_epoch, return_bps
+                        FROM news_tape_observations
+                        WHERE cluster_id = ? AND channel = ? AND checked_epoch <= ?
+                        ORDER BY checked_epoch DESC, obs_id DESC
+                        LIMIT 1
+                        """,
+                        (cluster_id, channel_key, now_ts),
+                    ).fetchone()
+                    bps_same = (
+                        latest_obs is not None
+                        and (
+                            (latest_obs["return_bps"] is None and rounded is None)
+                            or (
+                                latest_obs["return_bps"] is not None
+                                and rounded is not None
+                                and abs(float(latest_obs["return_bps"]) - float(rounded))
+                                < 1e-6
+                            )
+                        )
+                    )
+                    unchanged = (
+                        latest_obs is not None
+                        and str(latest_obs["tape_status"] or "").strip().upper()
+                        == tape_status
+                        and latest_obs["reaction_bar_epoch"] == reaction_epoch
+                        and bps_same
+                    )
+                    if unchanged:
+                        return
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO news_tape_observations (
+                            cluster_id, channel, symbol, checked_epoch,
+                            published_epoch, origin_bar_epoch, reaction_bar_epoch,
+                            return_bps, tape_status
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            cluster_id,
+                            channel_key,
+                            str(symbol_value),
+                            now_ts,
+                            pub_epoch,
+                            origin_epoch,
+                            reaction_epoch,
+                            rounded,
+                            tape_status,
+                        ),
+                    )
+
                 for channel, predicted_sign in channel_specs:
                     result = _evaluate_channel_tape(
                         ohlcv_conn,
@@ -5116,64 +5256,30 @@ def update_cluster_tape_confirmations(
                     )
                     if not primary_result:
                         primary_result = result
-                    new_status = str(result["tape_status"])
-                    new_react_bar = result["reaction_bar_epoch"]
-                    rounded_bps = (
-                        round(float(result["return_bps"]), 2)
-                        if result["return_bps"] is not None
-                        else None
-                    )
                     # Append-only without tick bloat: only write a new
                     # observation when this `(cluster_id, channel)` has no prior
                     # row or its status/reaction-bar/return changed.
-                    latest_obs = conn.execute(
-                        """
-                        SELECT tape_status, reaction_bar_epoch, return_bps
-                        FROM news_tape_observations
-                        WHERE cluster_id = ? AND channel = ? AND checked_epoch <= ?
-                        ORDER BY checked_epoch DESC, obs_id DESC
-                        LIMIT 1
-                        """,
-                        (cluster_id, channel, now_ts),
-                    ).fetchone()
-                    bps_same = (
-                        latest_obs is not None
-                        and (
-                            (latest_obs["return_bps"] is None and rounded_bps is None)
-                            or (
-                                latest_obs["return_bps"] is not None
-                                and rounded_bps is not None
-                                and abs(float(latest_obs["return_bps"]) - float(rounded_bps))
-                                < 1e-6
-                            )
-                        )
+                    _record_tape_observation(
+                        channel,
+                        symbol_value=str(result["symbol"]),
+                        tape_status=str(result["tape_status"]),
+                        return_bps_value=result["return_bps"],
+                        origin_epoch=result["origin_bar_epoch"],
+                        reaction_epoch=result["reaction_bar_epoch"],
                     )
-                    unchanged = (
-                        latest_obs is not None
-                        and str(latest_obs["tape_status"] or "").strip().upper()
-                        == new_status
-                        and latest_obs["reaction_bar_epoch"] == new_react_bar
-                        and bps_same
-                    )
-                    if not unchanged:
-                        conn.execute(
-                            """
-                            INSERT OR REPLACE INTO news_tape_observations (
-                                cluster_id, channel, symbol, checked_epoch,
-                                published_epoch, origin_bar_epoch, reaction_bar_epoch,
-                                return_bps, tape_status
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (
-                                cluster_id,
-                                channel,
-                                str(result["symbol"]),
-                                now_ts,
-                                pub_epoch,
-                                result["origin_bar_epoch"],
-                                new_react_bar,
-                                rounded_bps,
-                                new_status,
+                    # Dual-tape: when the direct Herat paper market was also
+                    # observed, log it as its OWN deduplicated HERAT_DIRECT row
+                    # (XAU and HERAT primary rows stay untouched).
+                    direct_status = result.get("herat_direct_tape_status")
+                    if direct_status is not None:
+                        _record_tape_observation(
+                            "HERAT_DIRECT",
+                            symbol_value="HERAT_PAPER_TOMORROW",
+                            tape_status=str(direct_status),
+                            return_bps_value=result.get("herat_direct_return_bps"),
+                            origin_epoch=result.get("herat_direct_origin_bar_epoch"),
+                            reaction_epoch=result.get(
+                                "herat_direct_reaction_bar_epoch"
                             ),
                         )
 

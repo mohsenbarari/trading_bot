@@ -815,8 +815,16 @@ def build_calendar_event(
     previous: object = None,
     actual: object = None,
     unit: object = "",
+    schedule_confirmed: bool | None = None,
+    raw_payload: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build one canonical calendar-event document (JSON-serialisable)."""
+    """Build one canonical calendar-event document (JSON-serialisable).
+
+    ``schedule_confirmed`` records whether the event instant comes from an
+    official confirmed schedule. Unconfirmed recurring placeholders (e.g. the
+    Sun/Tue Iran auction watch) are explicitly marked ``False`` so downstream
+    shields and the bubble desk never treat them as dated/blocking events.
+    """
 
     code = normalize_country(country)
     title = str(title_en or "").strip()
@@ -830,6 +838,14 @@ def build_calendar_event(
     actual_value = _num(actual)
     fields = _tehran_fields(epoch)
     event_id = canonical_event_id(code, arch, title, epoch)
+    if schedule_confirmed is None:
+        confirmed = str(source or "") != "recurring_watch_ir_auction"
+    else:
+        confirmed = bool(schedule_confirmed)
+    payload: dict[str, Any] = (
+        dict(raw_payload) if isinstance(raw_payload, Mapping) else {}
+    )
+    payload.setdefault("schedule_confirmed", bool(confirmed))
     return {
         "event_id": event_id,
         "country": code,
@@ -837,6 +853,8 @@ def build_calendar_event(
         "source": str(source or ""),
         "timezone": ECONOMY_TIMEZONES.get(code, "UTC"),
         "is_exact_time": bool(is_exact_time),
+        "schedule_confirmed": bool(confirmed),
+        "raw_payload": payload,
         "event_epoch": int(epoch or 0),
         "event_time_utc": _utc_iso(epoch),
         "tehran_dt_fa": fields["fa_datetime"],
@@ -977,6 +995,8 @@ def generate_official_recurring_events(
             year += 1
 
     # 2) Iran bullion/coin auctions - Sunday & Tuesday 12:00 Tehran.
+    # These are *unconfirmed recurring placeholders*: no official dated schedule
+    # has verified them, so they are demoted to a non-blocking watch tier.
     first_day = datetime.fromtimestamp(start, TEHRAN_TZ).date()
     last_day = datetime.fromtimestamp(end, TEHRAN_TZ).date()
     day = first_day
@@ -993,11 +1013,13 @@ def generate_official_recurring_events(
                             "bullion/coin auction"
                         ),
                         event_epoch=epoch,
-                        importance="RED_TIER1",
+                        importance="ORANGE_TIER2",
                         archetype="IR_GOLD_COIN_AUCTION",
                         event_category="IR_DOMESTIC_AUCTION",
-                        source="official_schedule_ir_auction",
-                        is_exact_time=True,
+                        source="recurring_watch_ir_auction",
+                        is_exact_time=False,
+                        schedule_confirmed=False,
+                        raw_payload={"recurring": True, "schedule_confirmed": False},
                     )
                 )
         day += timedelta(days=1)
@@ -1652,6 +1674,11 @@ def _compact_event(event: Mapping[str, Any], tick_epoch: int) -> dict[str, Any]:
     epoch = _as_epoch(event.get("event_epoch")) or 0
     channel_map = _event_json_field(event, "channel_map", [])
     scenarios = _event_json_field(event, "pre_event_scenarios", {})
+    actual_epoch = _as_epoch(event.get("initial_actual_epoch"))
+    # A future-dated actual is not causally observable yet: hide it completely
+    # so ``has_actual`` and every downstream shield verdict stay identical to
+    # the ``initial_actual=None`` case.
+    actual_is_future = actual_epoch is not None and actual_epoch > int(tick_epoch)
     return {
         "event_id": str(event.get("event_id") or ""),
         "country": str(event.get("country") or ""),
@@ -1663,7 +1690,9 @@ def _compact_event(event: Mapping[str, Any], tick_epoch: int) -> dict[str, Any]:
         "channel_map": [str(item) for item in channel_map]
         if isinstance(channel_map, (list, tuple))
         else [],
-        "initial_actual": _num(event.get("initial_actual")),
+        "initial_actual": (
+            None if actual_is_future else _num(event.get("initial_actual"))
+        ),
         "forecast": _num(event.get("forecast")),
         "pre_event_scenarios": dict(scenarios) if isinstance(scenarios, Mapping) else {},
     }
@@ -1693,6 +1722,14 @@ def evaluate_horizon_event_shields(
     for event in events or ():
         if str(event.get("importance") or "") != "RED_TIER1":
             continue
+        # Unconfirmed recurring placeholders must never block a horizon: they are
+        # a watch hint (``ORANGE_TIER2`` / ``recurring_watch_*``), not a dated
+        # release. An omitted ``is_exact_time`` is still a valid confirmed event.
+        if (
+            event.get("schedule_confirmed") is False
+            or str(event.get("source") or "") == "recurring_watch_ir_auction"
+        ):
+            continue
         event_channels = _event_json_field(event, "channel_map", [])
         if channel_key is not None and channel_key not in [
             str(item) for item in event_channels
@@ -1718,8 +1755,9 @@ def evaluate_horizon_event_shields(
             if ev_epoch <= 0:
                 continue
             initial_actual = _num(event.get("initial_actual"))
-            has_actual = initial_actual is not None
             actual_epoch = _as_epoch(event.get("initial_actual_epoch"))
+            actual_is_future = actual_epoch is not None and actual_epoch > tick
+            has_actual = (initial_actual is not None) and (not actual_is_future)
             compact = _compact_event(event, tick)
             spans = origin < ev_epoch <= target
             if spans:
@@ -1915,6 +1953,26 @@ def _json_dump(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
 
 
+def _event_richness(event: Mapping[str, Any]) -> int:
+    """Score how much release detail an event carries (actual > forecast > prev)."""
+
+    score = 0
+    for field, weight in (("actual", 4), ("forecast", 2), ("previous", 1)):
+        value = event.get(field)
+        if value is not None and str(value).strip() != "":
+            score += weight
+    return score
+
+
+def _schedule_confirmed_value(event: Mapping[str, Any]) -> bool:
+    """Normalised ``schedule_confirmed`` flag (recurring watches default False)."""
+
+    value = event.get("schedule_confirmed")
+    if value is None:
+        return str(event.get("source") or "") != "recurring_watch_ir_auction"
+    return bool(value)
+
+
 def _surprise_z(
     actual: float | None,
     forecast: float | None,
@@ -1989,6 +2047,11 @@ class MacroCalendarStore:
         previous = _num(event.get("previous"))
         actual = _num(event.get("actual"))
         epoch = _as_epoch(event.get("event_epoch")) or 0
+        # Never record a release actual before the event could have occurred:
+        # a feed revision observed more than 60s before the scheduled instant is
+        # a parse/look-ahead artefact, not a real release.
+        if actual is not None and epoch > 0 and observed < epoch - 60:
+            actual = None
         fields = _tehran_fields(epoch)
         scenarios = event.get("pre_event_scenarios")
         if not isinstance(scenarios, Mapping) or not scenarios:
@@ -2066,16 +2129,15 @@ class MacroCalendarStore:
             )
         forecast = _num(old.get("forecast"))
         forecast_updated = int(old.get("forecast_updated_epoch") or 0)
-        if new.get("forecast") is not None and not _close(
-            new.get("forecast"), old.get("forecast")
-        ):
-            forecast = _num(new.get("forecast"))
-            forecast_updated = observed
         initial = _num(old.get("initial_actual"))
         initial_epoch = old.get("initial_actual_epoch")
         revised = _num(old.get("revised_actual"))
         revised_epoch = old.get("revised_actual_epoch")
         incoming = _num(new.get("_incoming_actual"))
+        # Reject premature pre-event actuals: a release actual observed more than
+        # 60s before the scheduled instant cannot be real (feed look-ahead bug).
+        if incoming is not None and new_epoch > 0 and observed < new_epoch - 60:
+            incoming = None
         newly_released = False
         if incoming is not None:
             if initial is None:
@@ -2086,6 +2148,16 @@ class MacroCalendarStore:
                 if revised is None or abs(incoming - revised) > 1e-9:
                     revised = incoming
                     revised_epoch = observed
+        if initial is not None and old.get("forecast") is not None:
+            # Freeze the pre-release consensus forecast once the release actual
+            # is known: post-release feed revisions must not rewrite consensus.
+            forecast = _num(old.get("forecast"))
+            forecast_updated = int(old.get("forecast_updated_epoch") or 0)
+        elif new.get("forecast") is not None and not _close(
+            new.get("forecast"), old.get("forecast")
+        ):
+            forecast = _num(new.get("forecast"))
+            forecast_updated = observed
         scenarios = new.get("_scenarios") or {}
         if not scenarios:
             try:
@@ -2199,6 +2271,42 @@ class MacroCalendarStore:
                     row.get("country"), row.get("archetype"), row.get("title_en"), epoch
                 )
             inputs.append(row)
+        # Collapse duplicate batch items that describe the same release (same
+        # country/archetype/epoch/title) keeping the richest copy so a forecast-
+        # only duplicate can never clobber a forecast+previous+actual sibling.
+        deduped_inputs: dict[tuple[str, str, int, str], dict[str, Any]] = {}
+        for row in inputs:
+            dedupe_key = (
+                normalize_country(row.get("country")),
+                str(row.get("archetype") or "").strip(),
+                int(_as_epoch(row.get("event_epoch")) or 0),
+                str(row.get("title_en") or "").strip().lower(),
+            )
+            existing_row = deduped_inputs.get(dedupe_key)
+            if existing_row is None:
+                deduped_inputs[dedupe_key] = row
+                continue
+            if _event_richness(row) > _event_richness(existing_row):
+                richest, poorer = row, existing_row
+            else:
+                richest, poorer = existing_row, row
+            merged_row = dict(richest)
+            for field in (
+                "actual",
+                "forecast",
+                "previous",
+                "unit",
+                "title_fa",
+                "channel_map",
+                "pre_event_scenarios",
+                "event_category",
+            ):
+                if merged_row.get(field) in (None, "", [], {}) and poorer.get(
+                    field
+                ) not in (None, "", [], {}):
+                    merged_row[field] = poorer.get(field)
+            deduped_inputs[dedupe_key] = merged_row
+        inputs = list(deduped_inputs.values())
         companions = link_companion_indicators(inputs)
         conn = self._connect()
         inserted = 0
@@ -2251,6 +2359,7 @@ class MacroCalendarStore:
         initial = _num(data.get("initial_actual"))
         revised = _num(data.get("revised_actual"))
         data["actual"] = revised if revised is not None else initial
+        data["schedule_confirmed"] = _schedule_confirmed_value(data)
         return data
 
     def get_events(
@@ -2571,6 +2680,7 @@ def _roadmap_event(event: Mapping[str, Any]) -> dict[str, Any]:
         "event_time_utc": str(event.get("event_time_utc") or ""),
         "tehran_dt_fa": str(event.get("tehran_dt_fa") or ""),
         "is_exact_time": bool(event.get("is_exact_time")),
+        "schedule_confirmed": _schedule_confirmed_value(event),
         "channel_map": [str(item) for item in channel_map]
         if isinstance(channel_map, (list, tuple))
         else [],

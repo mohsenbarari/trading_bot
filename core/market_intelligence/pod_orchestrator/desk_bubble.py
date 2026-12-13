@@ -1165,6 +1165,37 @@ def load_abshodeh_offer_features_from_db(
 # ---------------------------------------------------------------------------
 
 _AUCTION_ARCHETYPE = "IR_GOLD_COIN_AUCTION"
+_UNCONFIRMED_AUCTION_SOURCE = "recurring_watch_ir_auction"
+
+
+def _auction_schedule_confirmed(event: Mapping[str, Any]) -> bool:
+    """True only for a dated/confirmed auction; unconfirmed placeholders are False."""
+
+    if str(event.get("source") or "") == _UNCONFIRMED_AUCTION_SOURCE:
+        return False
+    if not bool(event.get("is_exact_time", True)):
+        return False
+    confirmed = event.get("schedule_confirmed")
+    if confirmed is None:
+        raw = event.get("raw_payload")
+        if raw is None:
+            raw = event.get("raw_payload_json")
+        if isinstance(raw, str) and raw.strip():
+            try:
+                raw = json.loads(raw)
+            except ValueError:
+                raw = None
+        if isinstance(raw, Mapping):
+            confirmed = raw.get("schedule_confirmed")
+    return confirmed is not False
+
+
+def _is_confirmed_auction_event(event: Mapping[str, Any]) -> bool:
+    """Auction gate for ``desk_bubble``: dated and schedule-confirmed."""
+
+    if str(event.get("archetype") or "") != _AUCTION_ARCHETYPE:
+        return False
+    return _auction_schedule_confirmed(event)
 
 
 def _load_red_events(db_path: Path | str | None) -> list[dict[str, Any]]:
@@ -1207,7 +1238,7 @@ def load_bubble_shield_context(
     auction_ids = {
         str(event.get("event_id") or "")
         for event in events
-        if str(event.get("archetype") or "") == _AUCTION_ARCHETYPE
+        if _is_confirmed_auction_event(event)
     }
     auction_ids.discard("")
     shields: dict[str, dict[str, Any]] = {}

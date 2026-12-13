@@ -203,18 +203,52 @@ def _empty_tokens() -> dict[str, Any]:
     return {"prompt_tokens": 0, "candidates_tokens": 0, "thoughts_tokens": 0}
 
 
+def _accounting_error_out(
+    out: dict[str, Any],
+    error: Any,
+    *,
+    budget: float,
+    fail_closed_on_error: bool,
+) -> dict[str, Any]:
+    """Gemini accounting failure stub (fail-open by default, opt-in fail-closed).
+
+    A valid SQLite DB that simply has no ``news_api_usage`` table is NOT an
+    accounting failure: zero calls exist, so the budget stays available.
+    Real corruption/lock errors keep ``spend_usd = 0.0`` but are tagged with
+    ``accounting_error = True`` and can fail closed when the caller demands it.
+    """
+
+    message = " ".join(str(error or "").split())[:220]
+    lowered = message.lower()
+    if "no such table" in lowered and "not a database" not in lowered:
+        out["calls_today"] = 0
+        out["budget_available"] = budget > 0.0
+        return out
+    out["spend_usd"] = 0.0
+    out["accounting_error"] = True
+    out["error"] = message
+    if fail_closed_on_error:
+        out["budget_available"] = False
+        out["remaining_usd"] = 0.0
+    return out
+
+
 def get_gemini_daily_spend_usd(
     db_path: Path | str | None,
     *,
     utc_date: str | None = None,
     daily_budget_usd: float = DEFAULT_GEMINI_DAILY_BUDGET_USD,
+    fail_closed_on_error: bool = False,
 ) -> dict[str, Any]:
     """Today's estimated Gemini (free-credit) spend and remaining soft budget.
 
-    Reads ``news_api_usage`` read-only and sums the per-row
-    :func:`estimate_call_cost_usd` for Gemini model ids only. Every failure
-    (missing path, locked/corrupt DB, absent table) fails open with zero spend
-    and an available budget so a tick is never blocked by accounting.
+    Reads ``news_api_usage`` read-only (``mode=ro`` -> ``immutable=1`` fallback)
+    and sums the per-row :func:`estimate_call_cost_usd` for Gemini model ids
+    only. By default every failure (missing path, locked/corrupt DB, absent
+    table) fails open with zero spend and an available budget so a tick is
+    never blocked by accounting; ``fail_closed_on_error=True`` lets a caller
+    (the Phase 4B committee) treat a corrupt/locked ledger as no budget instead
+    of silently spending against an unverified balance.
     """
 
     try:
@@ -239,31 +273,50 @@ def get_gemini_daily_spend_usd(
     try:
         if not path.exists():
             return out
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-    except (OSError, sqlite3.Error, ValueError):
-        return out
+    except OSError as exc:
+        return _accounting_error_out(
+            out, exc, budget=budget, fail_closed_on_error=fail_closed_on_error
+        )
 
     rows: list[Any] = []
-    try:
-        conn.row_factory = sqlite3.Row
-        rows = conn.execute(
-            """
-            SELECT model_id,
-                   COUNT(*) AS calls,
-                   COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
-                   COALESCE(SUM(candidates_tokens), 0) AS candidates_tokens,
-                   COALESCE(SUM(thoughts_tokens), 0) AS thoughts_tokens
-            FROM news_api_usage
-            WHERE utc_date = ?
-              AND (model_id LIKE 'models/gemini-%' OR LOWER(model_id) LIKE 'google/gemini%')
-            GROUP BY model_id
-            """,
-            (day,),
-        ).fetchall()
-    except (sqlite3.Error, ValueError):
-        return out
-    finally:
-        conn.close()
+    last_error: Any = ""
+    for suffix in ("mode=ro", "immutable=1"):
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(f"file:{path}?{suffix}", uri=True, timeout=10.0)
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                """
+                SELECT model_id,
+                       COUNT(*) AS calls,
+                       COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                       COALESCE(SUM(candidates_tokens), 0) AS candidates_tokens,
+                       COALESCE(SUM(thoughts_tokens), 0) AS thoughts_tokens
+                FROM news_api_usage
+                WHERE utc_date = ?
+                  AND (model_id LIKE 'models/gemini-%' OR LOWER(model_id) LIKE 'google/gemini%')
+                GROUP BY model_id
+                """,
+                (day,),
+            ).fetchall()
+            last_error = ""
+            break
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            rows = []
+            last_error = exc
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+    if last_error:
+        return _accounting_error_out(
+            out,
+            last_error,
+            budget=budget,
+            fail_closed_on_error=fail_closed_on_error,
+        )
 
     spend = 0.0
     calls_today = 0

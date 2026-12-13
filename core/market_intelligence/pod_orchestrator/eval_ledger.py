@@ -997,6 +997,21 @@ def _scenario_target_bps(
     return None
 
 
+def _target_clock_alignment_meta(
+    clock: CanonicalHorizonClock, native_target: Any
+) -> dict[str, Any]:
+    """Canonical/native target-clock alignment metadata for V2/P2 branches."""
+
+    meta: dict[str, Any] = {"canonical_target_epoch": int(clock.target_epoch)}
+    value = _opt_float(native_target)
+    if value is not None and value > 0.0:
+        native_epoch = int(value)
+        meta["native_target_epoch"] = native_epoch
+        meta["target_clock_offset_sec"] = native_epoch - int(clock.target_epoch)
+        meta["clock_aligned"] = native_epoch == int(clock.target_epoch)
+    return meta
+
+
 def _scenario_branch(
     layer1_snapshot: Mapping[str, Any],
     horizon: str,
@@ -1056,6 +1071,17 @@ def _scenario_branch(
     prob_up, prob_range, prob_down = (float(v) for v in probs)
     lo, mid, hi = _ordered_band(p10, p50, p90)
     decision = _decision_from_probs((prob_up, prob_range, prob_down), 0.42)
+    meta: dict[str, Any] = _target_clock_alignment_meta(
+        clock, pack.get("target_epoch")
+    )
+    meta.update(
+        {
+            "scenario_id": "SCENARIO_A_MAIN",
+            "origin_abshodeh_toman": origin,
+            "scenario_count": len(scenarios),
+            "bubble_delta_bps": _safe_float(main.get("expected_bubble_delta_bps")),
+        }
+    )
     return BranchPrediction(
         branch_id="v2_main_scenario",
         horizon=horizon,
@@ -1074,12 +1100,7 @@ def _scenario_branch(
         implied_abshodeh_p10_bps=lo,
         implied_abshodeh_p50_bps=mid,
         implied_abshodeh_p90_bps=hi,
-        meta={
-            "scenario_id": "SCENARIO_A_MAIN",
-            "origin_abshodeh_toman": origin,
-            "scenario_count": len(scenarios),
-            "bubble_delta_bps": _safe_float(main.get("expected_bubble_delta_bps")),
-        },
+        meta=meta,
     )
 
 
@@ -1105,7 +1126,9 @@ def _p2_block(
 
 
 def _p2_branch(
-    p2_synthesis: Mapping[str, Any] | None, horizon: str
+    p2_synthesis: Mapping[str, Any] | None,
+    horizon: str,
+    clock: CanonicalHorizonClock | None = None,
 ) -> BranchPrediction:
     """``p2_shadow``: the non-binding P2 challenger distribution (simple -> log bps)."""
 
@@ -1134,6 +1157,13 @@ def _p2_branch(
     decision = str(block.get("decision_state") or "").upper()
     if decision not in CALL_STATES:
         decision = _decision_from_probs((prob_up, prob_range, prob_down), 0.42)
+    meta: dict[str, Any] = {
+        "source": "p2_shadow",
+        "p2_decision_state": str(block.get("decision_state") or ""),
+        "p2_tick_epoch": block.get("tick_epoch"),
+    }
+    if clock is not None:
+        meta.update(_target_clock_alignment_meta(clock, block.get("target_epoch")))
     return BranchPrediction(
         branch_id="p2_shadow",
         horizon=horizon,
@@ -1152,11 +1182,7 @@ def _p2_branch(
         implied_abshodeh_p10_bps=lo,
         implied_abshodeh_p50_bps=mid,
         implied_abshodeh_p90_bps=hi,
-        meta={
-            "source": "p2_shadow",
-            "p2_decision_state": str(block.get("decision_state") or ""),
-            "p2_tick_epoch": block.get("tick_epoch"),
-        },
+        meta=meta,
     )
 
 
@@ -1209,7 +1235,17 @@ def extract_baseline_branches_from_tick(
             and anchor["status"] == "OK"
             and not _view_expired(anchor, tick_epoch)
         ):
-            _put(_prediction_from_view("v2_anchor", key, anchor, log_convert=True))
+            _put(
+                _prediction_from_view(
+                    "v2_anchor",
+                    key,
+                    anchor,
+                    log_convert=True,
+                    meta_extra=_target_clock_alignment_meta(
+                        clock, (anchor.get("evidence") or {}).get("target_epoch")
+                    ),
+                )
+            )
         else:
             _put(_branch_stub("v2_anchor", key, "SIGNAL_UNAVAILABLE_OR_EXPIRED"))
         # 3) V2 Layer-1 main scenario.
@@ -1223,7 +1259,13 @@ def extract_baseline_branches_from_tick(
         ):
             _put(
                 _prediction_from_view(
-                    "v2_no_news_baseline", key, no_news, log_convert=True
+                    "v2_no_news_baseline",
+                    key,
+                    no_news,
+                    log_convert=True,
+                    meta_extra=_target_clock_alignment_meta(
+                        clock, (no_news.get("evidence") or {}).get("target_epoch")
+                    ),
                 )
             )
         else:
@@ -1235,7 +1277,7 @@ def extract_baseline_branches_from_tick(
                 )
             )
         # 5) Non-binding P2 structural challenger.
-        _put(_p2_branch(p2_synthesis, key))
+        _put(_p2_branch(p2_synthesis, key, clock))
         # 6) XAU pure TA (or the structure pod's own pure-TA evidence).
         pure_view: dict[str, Any] | None = None
         pure_signal = index.get(("structure_global_pure_ta", key))
@@ -1657,8 +1699,32 @@ class EvalLedgerStore:
                     "model_bundle_versions_json": versions_json,
                     "tags_json": tags_json,
                 }
+                # Settled rows are immutable: never rewrite their origin columns
+                # (or any branch prediction) on a later duplicate tick write.
+                existing_outcome = conn.execute(
+                    "SELECT * FROM eval_outcomes WHERE tick_epoch = ? AND horizon = ?",
+                    (tick, key),
+                ).fetchone()
+                settled_assets: set[str] = set()
+                row_settled = False
+                if existing_outcome is not None:
+                    for asset, status_column in _OUTCOME_ASSET_STATUS.items():
+                        if str(existing_outcome[status_column] or "") == "SETTLED":
+                            settled_assets.add(asset)
+                    row_settled = bool(settled_assets) or str(
+                        existing_outcome["status"] or "PENDING"
+                    ) != "PENDING"
+                existing_score_branches = {
+                    str(score_row["branch_id"])
+                    for score_row in conn.execute(
+                        "SELECT branch_id FROM eval_branch_scores "
+                        "WHERE tick_epoch = ? AND horizon = ?",
+                        (tick, key),
+                    ).fetchall()
+                }
+                tick_insert = "INSERT OR IGNORE" if row_settled else "INSERT OR REPLACE"
                 conn.execute(
-                    f"INSERT OR REPLACE INTO eval_ticks ({tick_columns}) "
+                    f"{tick_insert} INTO eval_ticks ({tick_columns}) "
                     f"VALUES ({tick_placeholders})",
                     tuple(tick_row[column] for column in _TICK_COLUMNS),
                 )
@@ -1679,6 +1745,12 @@ class EvalLedgerStore:
                     ),
                 )
                 for prediction in by_horizon.get(key, []):
+                    if (
+                        str(prediction.branch_id) in existing_score_branches
+                        or str(prediction.native_asset) in settled_assets
+                    ):
+                        # Settled prediction/score pair: never desync it.
+                        continue
                     branch_row = {
                         "tick_epoch": tick,
                         "horizon": key,
@@ -1924,6 +1996,35 @@ class EvalLedgerStore:
 
         # ---- Bubble (needs Abshodeh + Herat, and XAU unless fully closed) --
         if old[LOG_BUBBLE_ASSET] == "PENDING":
+            absh_ep = updates.get(
+                "matched_abshodeh_bar_epoch", row["matched_abshodeh_bar_epoch"]
+            )
+            herat_ep = updates.get(
+                "matched_herat_bar_epoch", row["matched_herat_bar_epoch"]
+            )
+            xau_ep = updates.get("matched_xau_bar_epoch", row["matched_xau_bar_epoch"])
+            legs_settled = (
+                new[ABSHODEH_SERIES] == "SETTLED"
+                and new[HERAT_SERIES] == "SETTLED"
+                and (
+                    new[XAU_SERIES] == "SETTLED"
+                    or xau_state == "CLOSED_FULL_HORIZON"
+                )
+            )
+            # A synchronous 3-leg bubble is only valid on the exact same closed
+            # bar instant for every open leg. Mismatched first-post-target bars
+            # (e.g. Abshodeh at ``target`` and Herat at ``target + 600``) are
+            # immutable and can never re-match, so they must never SETTLE.
+            legs_synced = (
+                legs_settled
+                and absh_ep is not None
+                and herat_ep is not None
+                and int(absh_ep) == int(herat_ep)
+                and (
+                    xau_state == "CLOSED_FULL_HORIZON"
+                    or (xau_ep is not None and int(xau_ep) == int(absh_ep))
+                )
+            )
             if (
                 new[ABSHODEH_SERIES] == "MARKET_CLOSED"
                 or new[HERAT_SERIES] == "MARKET_CLOSED"
@@ -1935,14 +2036,7 @@ class EvalLedgerStore:
                 or new[XAU_SERIES] == "NO_DATA"
             ):
                 new[LOG_BUBBLE_ASSET] = "NO_DATA"
-            elif (
-                new[ABSHODEH_SERIES] == "SETTLED"
-                and new[HERAT_SERIES] == "SETTLED"
-                and (
-                    new[XAU_SERIES] == "SETTLED"
-                    or xau_state == "CLOSED_FULL_HORIZON"
-                )
-            ):
+            elif legs_synced:
                 eff_xau = (
                     xau_price if new[XAU_SERIES] == "SETTLED" else origin_xau
                 )
@@ -1963,6 +2057,12 @@ class EvalLedgerStore:
                             ),
                         }
                     )
+            elif legs_settled:
+                # Every open leg settled on a different immutable bar instant:
+                # finalize the row cleanly instead of looping in PENDING.
+                new[LOG_BUBBLE_ASSET] = "NO_DATA"
+            elif now_ts - target > EVAL_NO_DATA_AFTER_SEC:
+                new[LOG_BUBBLE_ASSET] = "NO_DATA"
 
         # ---- Persist only what actually changed ---------------------------
         for asset in assets:
@@ -2746,45 +2846,102 @@ def _first_positive(
     return 0.0
 
 
-def _extract_origin(
+def _series_present(ohlcv_db_path: Path | str | None, series_code: str) -> bool:
+    """True when the OHLCV DB holds at least one 5m bar for ``series_code``."""
+
+    if ohlcv_db_path is None:
+        return False
+    path = Path(ohlcv_db_path)
+    if not path.exists():
+        return False
+    conn = _open_readonly_sqlite(path)
+    if conn is None:
+        return False
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM rollup_bars WHERE timeframe = '5m' "
+            "AND series_code = ? LIMIT 1",
+            (str(series_code),),
+        ).fetchone()
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.close()
+    return row is not None
+
+
+def resolve_canonical_origin_snapshot(
     layer1_snapshot: Mapping[str, Any],
     clocks: Mapping[str, CanonicalHorizonClock],
     ohlcv_db_path: Path | str | None,
 ) -> dict[str, Any]:
-    """Read-only origin market snapshot (layer-1 first, OHLCV bars fallback).
+    """Closed-bar-first origin snapshot shared by the eval tick recorder.
 
-    During Tehran overnight closures when XAUUSD is actively trading, prefer a
-    fresh closed XAUUSD bar at ``origin_bar_epoch`` so overnight XAU forecasts
-    are never anchored to a hours-old Tehran-close snapshot.
+    Closed 5m ``rollup_bars.close`` values at/before the canonical origin bar
+    **always win** over the layer-1 snapshot's ``origin_*`` prices so every
+    origin is a real closed bar. The snapshot values are only a fallback when
+    the DB is absent, has no bar for that series, or (for synthetic tests) the
+    series does not exist at all.
+
+    Crucially, a Herat bar that is stale while Herat/Tehran is open is *not*
+    reused (e.g. a 22:00 print seen at 09:04): the stale payload parity is
+    dropped instead of silently biasing the origin bubble. Whenever ``xau`` and
+    ``herat`` are both positive the parity is recomputed as
+    ``xau * herat * MESGHAL_PER_OUNCE_FACTOR`` (never a stale payload parity).
     """
 
     payload = layer1_snapshot if isinstance(layer1_snapshot, Mapping) else {}
     absh = _first_positive(payload, "origin_abshodeh_toman")
     herat = _first_positive(payload, "origin_herat_toman")
     xau = _first_positive(payload, "origin_xauusd")
-    parity = _first_positive(payload, "origin_parity_toman")
+    origin_bar = 0
     if clocks:
         origin_bar = int(next(iter(clocks.values())).origin_bar_epoch)
-        if not is_tehran_abshodeh_open(origin_bar) and is_global_xau_market_open(
-            origin_bar
-        ):
-            fresh_xau = _latest_close_at(
-                ohlcv_db_path,
-                XAU_SERIES,
-                origin_bar,
-                max_age_sec=_ORIGIN_BAR_MAX_STALENESS_SEC,
+    db_ready = ohlcv_db_path is not None and Path(ohlcv_db_path).exists()
+    if db_ready and origin_bar > 0:
+        tehran_open = is_tehran_abshodeh_open(origin_bar)
+        absh_bar = _latest_close_at(
+            ohlcv_db_path,
+            ABSHODEH_SERIES,
+            origin_bar,
+            max_age_sec=(1_800 if tehran_open else 4 * 86_400),
+        )
+        if absh_bar is not None and absh_bar > 0.0:
+            absh = float(absh_bar)
+        if is_herat_market_open(origin_bar):
+            herat_bar = _latest_close_at(
+                ohlcv_db_path, HERAT_SERIES, origin_bar, max_age_sec=1_800
             )
-            if fresh_xau is not None and fresh_xau > 0.0:
-                xau = fresh_xau
-        if absh <= 0.0:
-            absh = _latest_close_at(ohlcv_db_path, ABSHODEH_SERIES, origin_bar) or 0.0
-        if herat <= 0.0:
-            herat = _latest_close_at(ohlcv_db_path, HERAT_SERIES, origin_bar) or 0.0
-        if xau <= 0.0:
-            xau = _latest_close_at(ohlcv_db_path, XAU_SERIES, origin_bar) or 0.0
-    if (parity <= 0.0) and xau > 0.0 and herat > 0.0:
+            if herat_bar is not None and herat_bar > 0.0:
+                herat = float(herat_bar)
+            elif _series_present(ohlcv_db_path, HERAT_SERIES):
+                # Herat is open but has not printed within 1800s: never reuse
+                # last night's stale price/parity.
+                herat = 0.0
+        else:
+            herat_bar = _latest_close_at(
+                ohlcv_db_path, HERAT_SERIES, origin_bar, max_age_sec=4 * 86_400
+            )
+            if herat_bar is not None and herat_bar > 0.0:
+                herat = float(herat_bar)
+            elif _series_present(ohlcv_db_path, HERAT_SERIES):
+                herat = 0.0
+        xau_bar = _latest_close_at(
+            ohlcv_db_path,
+            XAU_SERIES,
+            origin_bar,
+            max_age_sec=(
+                1_800 if is_global_xau_market_open(origin_bar) else 4 * 86_400
+            ),
+        )
+        if xau_bar is not None and xau_bar > 0.0:
+            xau = float(xau_bar)
+    parity = 0.0
+    bubble: float | None = None
+    if xau > 0.0 and herat > 0.0:
         parity = xau * herat * MESGHAL_PER_OUNCE_FACTOR
-    bubble = log_bubble_bps(absh, xau, herat) if absh and xau and herat else None
+        if absh > 0.0:
+            bubble = log_bubble_bps(absh, xau, herat)
     return {
         "origin_abshodeh_toman": float(absh),
         "origin_herat_toman": float(herat),
@@ -2792,6 +2949,16 @@ def _extract_origin(
         "origin_parity_toman": float(parity),
         "origin_log_bubble_bps": bubble,
     }
+
+
+def _extract_origin(
+    layer1_snapshot: Mapping[str, Any],
+    clocks: Mapping[str, CanonicalHorizonClock],
+    ohlcv_db_path: Path | str | None,
+) -> dict[str, Any]:
+    """Read-only origin snapshot (closed-bar-first, layer-1 fallback)."""
+
+    return resolve_canonical_origin_snapshot(layer1_snapshot, clocks, ohlcv_db_path)
 
 
 # ---------------------------------------------------------------------------

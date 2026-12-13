@@ -379,22 +379,62 @@ def _load_macro_calendar_eval_context(
         if isinstance(block, Mapping)
     }
     cluster_key = shields.get("active_event_cluster_key")
-    upcoming: list[dict[str, Any]] = []
-    for key in ("upcoming_events", "spotlights", "red_tier1"):
+    collected: list[dict[str, Any]] = []
+    for key in (
+        "upcoming_events",
+        "next_red_tier1",
+        "spotlights",
+        "red_tier1",
+        "weekly_roadmap",
+    ):
         candidate = payload.get(key)
-        if isinstance(candidate, list) and candidate:
-            upcoming = [
-                {
-                    "title_fa": str(item.get("title_fa") or item.get("title_en") or ""),
-                    "title_en": str(item.get("title_en") or ""),
-                    "country": str(item.get("country") or ""),
-                    "minutes_to_event": item.get("minutes_to_event"),
-                    "event_epoch": item.get("event_epoch"),
-                }
-                for item in candidate[:6]
-                if isinstance(item, Mapping)
-            ]
-            break
+        if isinstance(candidate, Mapping):
+            # ``next_red_tier1`` is a single event dict (or ``None``), while
+            # ``weekly_roadmap`` nests its events under ``events``/``spotlights``.
+            nested = candidate.get("events")
+            if not isinstance(nested, list):
+                nested = candidate.get("spotlights")
+            if isinstance(nested, list):
+                candidates: list[Any] = list(nested)
+            else:
+                candidates = [candidate]
+        elif isinstance(candidate, list):
+            candidates = candidate
+        else:
+            continue
+        for item in candidates:
+            if isinstance(item, Mapping):
+                collected.append(dict(item))
+    window_lo = now_ts - 1_800
+    window_hi = now_ts + 7 * 86_400
+    deduped_events: dict[Any, dict[str, Any]] = {}
+    for item in collected:
+        ev_epoch = item.get("event_epoch")
+        try:
+            ev_epoch_int = int(ev_epoch) if ev_epoch is not None else None
+        except (TypeError, ValueError):
+            ev_epoch_int = None
+        if ev_epoch_int is None or not (window_lo <= ev_epoch_int <= window_hi):
+            continue
+        minutes = item.get("minutes_to_event")
+        if minutes is None:
+            minutes = round((ev_epoch_int - now_ts) / 60.0, 1)
+        entry = {
+            "title_fa": str(item.get("title_fa") or item.get("title_en") or ""),
+            "title_en": str(item.get("title_en") or ""),
+            "country": str(item.get("country") or ""),
+            "minutes_to_event": minutes,
+            "event_epoch": ev_epoch_int,
+        }
+        dedupe_key = item.get("event_id") or (
+            str(item.get("country") or ""),
+            str(item.get("title_en") or ""),
+            ev_epoch_int,
+        )
+        deduped_events.setdefault(dedupe_key, entry)
+    upcoming = sorted(
+        deduped_events.values(), key=lambda row: int(row["event_epoch"])
+    )[:8]
     return {
         "equity_regime_tag": str(equity.get("equity_regime_tag") or ""),
         "shield_by_horizon": shield_modes,
@@ -406,6 +446,39 @@ def _load_macro_calendar_eval_context(
         "upcoming_macro_events": upcoming,
         "as_of_epoch": as_of_epoch,
     }
+
+
+def _resolve_bubble_bundle_id(bubble_synthesis: Any, signals: Any) -> str:
+    """Bubble bundle id from the desk synthesis (else the live ``bubble_pod``)."""
+
+    for attribute in ("meta", "experimental_priors"):
+        block = getattr(bubble_synthesis, attribute, None)
+        if isinstance(block, Mapping):
+            value = str(block.get("bundle_id") or "")
+            if value:
+                return value
+    for entry in signals or ():
+        data: Any
+        if isinstance(entry, Mapping):
+            data = entry
+        else:
+            to_dict = getattr(entry, "to_dict", None)
+            if not callable(to_dict):
+                continue
+            try:
+                data = to_dict()
+            except Exception:  # noqa: BLE001 - bundle id is never load-bearing
+                continue
+        if not isinstance(data, Mapping):
+            continue
+        if str(data.get("pod_name") or "") != "bubble_pod":
+            continue
+        evidence = data.get("evidence")
+        if isinstance(evidence, Mapping):
+            value = str(evidence.get("bundle_id") or "")
+            if value:
+                return value
+    return ""
 
 
 def _run_tick(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
@@ -821,6 +894,7 @@ def _run_tick(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
     brain_committee_status: dict[str, Any] = {"status": "SKIPPED", "non_binding": True}
     brain_committee_error = ""
     brain_committee_branches: list[Any] = []
+    committee_synthesis: Any = None
     if (
         not bool(getattr(args, "skip_brain_committee", False))
         and brain_synthesis is not None
@@ -912,6 +986,16 @@ def _run_tick(args: argparse.Namespace, output_dir: Path) -> dict[str, Any]:
                 model_bundle_versions={
                     "layer1": str(payload.get("meta_model_version") or ""),
                     "schema_version": str(payload.get("schema_version") or ""),
+                    "bubble_bundle_id": _resolve_bubble_bundle_id(
+                        bubble_synthesis, bus_signals
+                    ),
+                    "v3_4a_schema": str(
+                        getattr(brain_synthesis, "schema_version", "") or ""
+                    ),
+                    "v3_4b_schema": str(
+                        getattr(committee_synthesis, "schema_version", "") or ""
+                    ),
+                    "recorded_wall_epoch": int(time.time()),
                 },
                 tags=eval_tags,
                 event_cluster_key=cal_ctx.get("active_event_cluster_key"),

@@ -715,14 +715,20 @@ class CalendarTechAndTransparencyTests(unittest.TestCase):
         self.assertIn("پایین‌تر از پیش‌بینی", types["PRE_EVENT_BRIEF"])
 
     def test_verified_tech_brief_requires_all_4_gates(self) -> None:
+        tick = _tehran(2026, 12, 15, 10, 0)
         brain_4a = {
+            "tick_epoch": tick,
             "origin_abshodeh_toman": 111_000_000.0,
             "horizons": {
                 "60m": {
+                    "tick_epoch": tick,
                     "fusion_mode": "QUANT_CORE_JOINT_MC",
                     "desk_conflict_score": 0.12,
                     "shield_active": False,
                     "bazaar_closure_alert": False,
+                    "xau_market_state": "OPEN",
+                    "herat_market_state": "OPEN",
+                    "tehran_market_state": "OPEN",
                     "factor_means_bps": {"xau_bps": 12.0, "herat_bps": 18.0, "delta_bubble_bps": -5.0},
                     "quant_branch": {
                         "available": True,
@@ -738,8 +744,14 @@ class CalendarTechAndTransparencyTests(unittest.TestCase):
             },
         }
         brain_4b_clean = {
+            "tick_epoch": tick,
+            "agents": {
+                "luna": {"status": "OK"},
+                "haiku_critic": {"status": "OK"},
+            },
             "horizons": {
                 "60m": {
+                    "tick_epoch": tick,
                     "trap_risk_score": 0.15,
                     "trap_flags": [],
                     "meta": {"haiku_abstain": False},
@@ -764,17 +776,78 @@ class CalendarTechAndTransparencyTests(unittest.TestCase):
             "balanced_directional_acc": 0.64,
             "mae_delta_vs_unchanged": -3.2,
         }
+
+        def _desk(p50: float = 18.0) -> dict:
+            return {
+                "tick_epoch": tick,
+                "horizons": {
+                    "60m": {
+                        "tick_epoch": tick,
+                        "fusion_mode": "FUSED_ALIGNED",
+                        "fused_branch": {
+                            "available": True,
+                            "decision_state": "CALL_UP",
+                            "p50_bps": p50,
+                        },
+                    }
+                },
+            }
+
+        desk_xau = _desk()
+        desk_herat = _desk()
+        desk_bubble = _desk()
+
         # Unproven track record -> BLOCKED
         ok_unproven, r1, _ = vtp.evaluate_verified_tech_brief_gate(
             brain_4a=brain_4a,
             brain_4b=brain_4b_clean,
-            desk_xau={},
-            desk_herat={},
-            desk_bubble={},
+            desk_xau=desk_xau,
+            desk_herat=desk_herat,
+            desk_bubble=desk_bubble,
             track_record={"settled_samples": 4, "distinct_days": 1},
+            now_epoch=tick + 300,
         )
         self.assertFalse(ok_unproven)
         self.assertEqual(r1, "SUPPRESSED_UNPROVEN_TRACK_RECORD")
+
+        # Missing/empty Pass-2 critic payload is NEVER a clean audit
+        ok_nocritic, r_nocritic, _ = vtp.evaluate_verified_tech_brief_gate(
+            brain_4a=brain_4a,
+            brain_4b={},
+            desk_xau=desk_xau,
+            desk_herat=desk_herat,
+            desk_bubble=desk_bubble,
+            track_record=good_track,
+            now_epoch=tick + 300,
+        )
+        self.assertFalse(ok_nocritic)
+        self.assertEqual(r_nocritic, "MISSING_4B_CRITIC_VERIFICATION")
+
+        # Missing open Herat desk while Herat is OPEN -> BLOCKED
+        ok_nodesk, r_nodesk, _ = vtp.evaluate_verified_tech_brief_gate(
+            brain_4a=brain_4a,
+            brain_4b=brain_4b_clean,
+            desk_xau=desk_xau,
+            desk_herat={},
+            desk_bubble=desk_bubble,
+            track_record=good_track,
+            now_epoch=tick + 300,
+        )
+        self.assertFalse(ok_nodesk)
+        self.assertEqual(r_nodesk, "MISSING_OR_STALE_OPEN_DESK")
+
+        # Stale master-brain tick -> BLOCKED
+        ok_stale, r_stale, _ = vtp.evaluate_verified_tech_brief_gate(
+            brain_4a=brain_4a,
+            brain_4b=brain_4b_clean,
+            desk_xau=desk_xau,
+            desk_herat=desk_herat,
+            desk_bubble=desk_bubble,
+            track_record=good_track,
+            now_epoch=tick + 3600,
+        )
+        self.assertFalse(ok_stale)
+        self.assertEqual(r_stale, "STALE_MASTER_BRAIN_TICK")
 
         # High Haiku trap risk -> BLOCKED
         brain_4b_trap = json.loads(json.dumps(brain_4b_clean))
@@ -782,10 +855,11 @@ class CalendarTechAndTransparencyTests(unittest.TestCase):
         ok_trap, r2, _ = vtp.evaluate_verified_tech_brief_gate(
             brain_4a=brain_4a,
             brain_4b=brain_4b_trap,
-            desk_xau={},
-            desk_herat={},
-            desk_bubble={},
+            desk_xau=desk_xau,
+            desk_herat=desk_herat,
+            desk_bubble=desk_bubble,
             track_record=good_track,
+            now_epoch=tick + 300,
         )
         self.assertFalse(ok_trap)
         self.assertIn("FAILED_HAIKU_TRAP_AUDIT", r2)
@@ -794,14 +868,221 @@ class CalendarTechAndTransparencyTests(unittest.TestCase):
         ok_pass, r3, h = vtp.evaluate_verified_tech_brief_gate(
             brain_4a=brain_4a,
             brain_4b=brain_4b_clean,
-            desk_xau={},
-            desk_herat={},
-            desk_bubble={},
+            desk_xau=desk_xau,
+            desk_herat=desk_herat,
+            desk_bubble=desk_bubble,
             track_record=good_track,
+            now_epoch=tick + 300,
         )
         self.assertTrue(ok_pass)
         self.assertEqual(r3, "PASSED_ALL_VIP_TECH_GATES")
         self.assertEqual(h, "60m")
+
+        # Honest committee label: only agents actually reporting OK are claimed.
+        brief_html = vtp.format_verified_tech_brief_html(
+            horizon="60m",
+            brain_4a=brain_4a,
+            brain_4b=brain_4b_clean,
+            track_record=good_track,
+            now_epoch=tick,
+        )
+        self.assertIn("Luna + Haiku", brief_html)
+        self.assertNotIn("Gemini", brief_html)
+
+    def test_event_has_verified_schedule_rejects_approximate(self) -> None:
+        tick = _tehran(2026, 12, 15, 10, 0)
+        good = {
+            "event_epoch": tick,
+            "source": "bls",
+            "timezone": "America/New_York",
+            "title_en": "US CPI YoY",
+            "is_exact_time": True,
+        }
+        self.assertTrue(vtp._event_has_verified_schedule(good))
+        self.assertFalse(
+            vtp._event_has_verified_schedule({**good, "is_exact_time": False})
+        )
+        missing_exact = {k: v for k, v in good.items() if k != "is_exact_time"}
+        self.assertFalse(vtp._event_has_verified_schedule(missing_exact))
+        self.assertFalse(vtp._event_has_verified_schedule({**good, "source": "estimated"}))
+        self.assertFalse(
+            vtp._event_has_verified_schedule(
+                {**good, "source": "recurring_watch_ir_auction"}
+            )
+        )
+        self.assertFalse(
+            vtp._event_has_verified_schedule({**good, "schedule_confirmed": False})
+        )
+
+    def test_release_stage1_causality_and_stage2_parent_tape_gates(self) -> None:
+        release_ts = _tehran(2026, 12, 16, 16, 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            news_db = root / "news.sqlite3"
+            cal_db = root / "cal.sqlite3"
+            ohlcv_db = root / "ohlcv.sqlite3"
+            _seed_news_db(news_db, [])
+            _seed_calendar_db(
+                cal_db,
+                [
+                    {
+                        "country": "US",
+                        "title_en": "US CPI YoY",
+                        "archetype": "US_CPI",
+                        "importance": "RED_TIER1",
+                        "event_epoch": release_ts,
+                        "source": "bls",
+                        "timezone": "America/New_York",
+                        "is_exact_time": True,
+                        "forecast": 2.9,
+                        "previous": 3.0,
+                        "actual": 3.3,
+                        "unit": "%",
+                    }
+                ],
+                observed=release_ts + 90,
+            )
+
+            def _opts(ohlcv: Path) -> dict:
+                return dict(
+                    news_db_path=news_db,
+                    macro_calendar_db_path=cal_db,
+                    macro_calendar_json_path=root / "m.json",
+                    eval_ledger_db_path=root / "e.sqlite3",
+                    ohlcv_db_path=ohlcv,
+                    master_brain_4a_json_path=root / "4a.json",
+                    master_brain_4b_json_path=root / "4b.json",
+                    desk_xau_json_path=root / "dx.json",
+                    desk_herat_json_path=root / "dh.json",
+                    desk_bubble_json_path=root / "db.json",
+                    latest_json_path=root / "vip.json",
+                    env_path=root / "missing.env",
+                    dry_run=True,
+                )
+
+            _seed_ohlcv(
+                ohlcv_db,
+                [
+                    (el.XAU_SERIES, release_ts, 2650.0),
+                    (el.XAU_SERIES, release_ts + 900, 2658.0),
+                ],
+            )
+
+            # 1) No early flash before the scheduled release instant.
+            early = vtp.run_vip_telegram_cycle(
+                now_epoch=release_ts - 120, **_opts(ohlcv_db)
+            )
+            self.assertFalse(
+                any(d["post_type"] == "RELEASE_STAGE1" for d in early["dispatched"])
+            )
+            self.assertFalse(
+                any(d["post_type"] == "RELEASE_STAGE2" for d in early["dispatched"])
+            )
+
+            # 2) Stage 1 fires only once the release + observation really happened.
+            s1 = vtp.run_vip_telegram_cycle(
+                now_epoch=release_ts + 120, **_opts(ohlcv_db)
+            )
+            stage1 = [d for d in s1["dispatched"] if d["post_type"] == "RELEASE_STAGE1"]
+            self.assertEqual(len(stage1), 1)
+            self.assertFalse(
+                any(d["post_type"] == "RELEASE_STAGE2" for d in s1["dispatched"])
+            )
+
+            # 3) Stage 2 must NEVER thread onto a failed (ERROR) parent.
+            store = vtp.TelegramDispatchStore(news_db)
+            store.record_dispatch(
+                dispatch_key=stage1[0]["dispatch_key"],
+                post_type="RELEASE_STAGE1",
+                publisher="vip_telegram_publisher",
+                status="ERROR",
+                now_epoch=release_ts + 120,
+                related_event_id=stage1[0]["related_event_id"],
+                error_text="HTTP_500",
+            )
+            r_error = vtp.run_vip_telegram_cycle(
+                now_epoch=release_ts + 1200, **_opts(ohlcv_db)
+            )
+            self.assertFalse(
+                any(d["post_type"] == "RELEASE_STAGE2" for d in r_error["dispatched"])
+            )
+            self.assertTrue(
+                any(
+                    str(s.get("reason") or "").startswith("STAGE2_PARENT_NOT_SENT")
+                    for s in r_error["suppressed"]
+                )
+            )
+
+            # 4) Stage 2 must NEVER fire without a real tape reaction.
+            store.record_dispatch(
+                dispatch_key=stage1[0]["dispatch_key"],
+                post_type="RELEASE_STAGE1",
+                publisher="vip_telegram_publisher",
+                status="DRY_RUN",
+                now_epoch=release_ts + 120,
+                related_event_id=stage1[0]["related_event_id"],
+            )
+            r_notape = vtp.run_vip_telegram_cycle(
+                now_epoch=release_ts + 1200, **_opts(root / "empty_ohlcv.sqlite3")
+            )
+            self.assertFalse(
+                any(d["post_type"] == "RELEASE_STAGE2" for d in r_notape["dispatched"])
+            )
+            self.assertTrue(
+                any(
+                    s.get("reason") == "STAGE2_NO_TAPE_DATA"
+                    for s in r_notape["suppressed"]
+                )
+            )
+
+    def test_pending_and_ambiguous_dispatch_statuses_block_resend(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = vtp.TelegramDispatchStore(Path(tmp) / "news.sqlite3")
+            store.init_schema()
+            self.assertTrue(
+                store.reserve_pending_dispatch(
+                    dispatch_key="k1",
+                    post_type="RELEASE_STAGE1",
+                    publisher="vip_telegram_publisher",
+                    now_epoch=1000,
+                )
+            )
+            # A second reservation while in flight must be refused.
+            self.assertFalse(
+                store.reserve_pending_dispatch(
+                    dispatch_key="k1",
+                    post_type="RELEASE_STAGE1",
+                    publisher="vip_telegram_publisher",
+                    now_epoch=1001,
+                )
+            )
+            self.assertTrue(store.is_dispatched("k1"))
+            store.record_dispatch(
+                dispatch_key="k1",
+                post_type="RELEASE_STAGE1",
+                publisher="vip_telegram_publisher",
+                status="AMBIGUOUS_SEND_ERROR",
+                now_epoch=1002,
+                error_text="TimeoutError: timed out",
+            )
+            self.assertTrue(store.is_dispatched("k1"))
+            # A confirmed ERROR is retryable.
+            store.record_dispatch(
+                dispatch_key="k2",
+                post_type="RELEASE_STAGE1",
+                publisher="vip_telegram_publisher",
+                status="ERROR",
+                now_epoch=1003,
+            )
+            self.assertFalse(store.is_dispatched("k2"))
+            self.assertTrue(
+                store.reserve_pending_dispatch(
+                    dispatch_key="k2",
+                    post_type="RELEASE_STAGE1",
+                    publisher="vip_telegram_publisher",
+                    now_epoch=1004,
+                )
+            )
 
     def test_honest_weekly_transparency_reports_avoided_traps_and_missed_opportunities(
         self,

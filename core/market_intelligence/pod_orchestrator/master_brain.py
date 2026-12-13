@@ -129,6 +129,12 @@ _SAMPLE_PATHS_IN_JSON = 5
 _SHIELD_ACTIVE = "ACTIVE_ABSTAIN_SHIELD"
 _SHIELD_FUSION = "SHIELD_ABSTAIN"
 
+#: Conservative fallback uncertainty (bps) for an OPEN desk with no input.
+_MISSING_OPEN_SIGMA_BPS: dict[str, dict[str, float]] = {
+    "xau": {"30m": 18.0, "60m": 26.0, "240m": 48.0},
+    "herat": {"30m": 22.0, "60m": 32.0, "240m": 58.0},
+}
+
 
 # ---------------------------------------------------------------------------
 # Small numeric / IO helpers
@@ -402,9 +408,9 @@ class Brain4AHorizonVerdict:
     residual_samples: int
     mc_paths: int
     quant_branch: BranchPrediction
-    target_p10_toman: float
-    target_p50_toman: float
-    target_p90_toman: float
+    target_p10_toman: float | None
+    target_p50_toman: float | None
+    target_p90_toman: float | None
     factor_means_bps: dict[str, float]
     desk_conflict_score: float
     shared_drivers: list[str]
@@ -415,6 +421,11 @@ class Brain4AHorizonVerdict:
     # Full in-memory paths for the Phase 4B deterministic shift primitive.
     # NEVER serialised: ``master_brain_4a_latest.json`` stays tiny and clean.
     paths_bps: tuple[float, ...] = ()
+    # Per-factor in-memory paths for factor-channel attribution (never logged).
+    xau_paths_bps: tuple[float, ...] = ()
+    herat_paths_bps: tuple[float, ...] = ()
+    eps_b_draws_bps: tuple[float, ...] = ()
+    bubble_verdict_ref: Any = None
 
     def to_dict(self) -> dict[str, Any]:
         branch = self.quant_branch
@@ -457,9 +468,15 @@ class Brain4AHorizonVerdict:
                 ),
                 "meta": dict(branch.meta),
             },
-            "target_p10_toman": float(self.target_p10_toman),
-            "target_p50_toman": float(self.target_p50_toman),
-            "target_p90_toman": float(self.target_p90_toman),
+            "target_p10_toman": (
+                None if self.target_p10_toman is None else float(self.target_p10_toman)
+            ),
+            "target_p50_toman": (
+                None if self.target_p50_toman is None else float(self.target_p50_toman)
+            ),
+            "target_p90_toman": (
+                None if self.target_p90_toman is None else float(self.target_p90_toman)
+            ),
             "factor_means_bps": {
                 str(key): float(value) for key, value in self.factor_means_bps.items()
             },
@@ -990,9 +1007,139 @@ def recompute_distribution_from_shifted_paths(
     }
 
 
+def recompute_distribution_from_factor_shifts(
+    quant_verdict: Any,
+    *,
+    dxau_bps: float = 0.0,
+    dherat_bps: float = 0.0,
+    dbubble_bps: float = 0.0,
+    dabshodeh_bps: float = 0.0,
+    deadband_bps: float,
+    origin_abshodeh_toman: float,
+    cap_bps: float | None = None,
+) -> dict[str, Any]:
+    """Factor-channel attribution: shift each desk path, then absorb honestly.
+
+    Unlike the flat Phase 4B :func:`recompute_distribution_from_shifted_paths`,
+    a Herat catalyst is applied to the **Herat** leg only and then re-priced
+    through the exact per-path conditional bubble response
+    (``DeltaB | r_x + r_h``), so the Bubble Desk automatically absorbs it.
+    Venue clocks are authoritative: a closed XAU/HERAT leg is forced to zero and
+    a closed Tehran horizon zeroes every shift. When the in-memory factor paths
+    are absent (dict-only verdicts) the call degrades gracefully to the flat
+    shift primitive, so every existing caller stays bit-for-bit identical.
+    """
+
+    shift_x = _f(dxau_bps)
+    shift_h = _f(dherat_bps)
+    shift_b = _f(dbubble_bps)
+    shift_a = _f(dabshodeh_bps)
+    xau_state = _status_value(quant_verdict, "xau_market_state")
+    herat_state = _status_value(quant_verdict, "herat_market_state")
+    tehran_state = _status_value(quant_verdict, "tehran_market_state")
+    if tehran_state == "CLOSED_FULL_HORIZON":
+        shift_x = shift_h = shift_b = shift_a = 0.0
+    else:
+        if xau_state == "CLOSED_FULL_HORIZON":
+            shift_x = 0.0
+        if herat_state == "CLOSED_FULL_HORIZON":
+            shift_h = 0.0
+
+    paths = tuple(_field(quant_verdict, "paths_bps") or ())
+    x_paths = tuple(_field(quant_verdict, "xau_paths_bps") or ())
+    h_paths = tuple(_field(quant_verdict, "herat_paths_bps") or ())
+    eps_b_draws = tuple(_field(quant_verdict, "eps_b_draws_bps") or ())
+    bubble_verdict = _field(quant_verdict, "bubble_verdict_ref")
+    deadband = abs(_f(deadband_bps))
+    origin = _f(origin_abshodeh_toman)
+    cap = float(cap_bps) if cap_bps is not None else None
+
+    base = recompute_distribution_from_shifted_paths(
+        paths,
+        shift_bps=0.0,
+        deadband_bps=deadband,
+        origin_abshodeh_toman=origin,
+        cap_bps=cap,
+    )
+    n = len(x_paths)
+    factor_paths_available = bool(
+        n > 0
+        and len(h_paths) == n
+        and len(eps_b_draws) == n
+    )
+    if factor_paths_available:
+        rx = [float(value) + shift_x for value in x_paths]
+        rh = [float(value) + shift_h for value in h_paths]
+        if bubble_verdict is not None:
+            delta_means = [
+                float(predict_conditional_delta_bubble(bubble_verdict, rx[i] + rh[i])[0])
+                for i in range(n)
+            ]
+            jensen = statistics.fmean(delta_means) - float(
+                predict_conditional_delta_bubble(
+                    bubble_verdict, statistics.fmean(rx) + statistics.fmean(rh)
+                )[0]
+            )
+            rb = [
+                (delta_means[i] - jensen) + float(eps_b_draws[i]) + shift_b
+                for i in range(n)
+            ]
+        else:
+            rb = [float(eps_b_draws[i]) + shift_b for i in range(n)]
+        shifted_paths = [
+            rx[i] + rh[i] + rb[i] + shift_a for i in range(n)
+        ]
+        distribution = recompute_distribution_from_shifted_paths(
+            shifted_paths,
+            shift_bps=0.0,
+            deadband_bps=deadband,
+            origin_abshodeh_toman=origin,
+            cap_bps=cap,
+        )
+        distribution["factor_means_bps"] = {
+            "xau_bps": round(statistics.fmean(rx), 3),
+            "herat_bps": round(statistics.fmean(rh), 3),
+            "parity_bps": round(statistics.fmean([rx[i] + rh[i] for i in range(n)]), 3),
+            "delta_bubble_bps": round(statistics.fmean(rb), 3),
+            "abshodeh_bps": round(statistics.fmean(shifted_paths), 3),
+            "dxau_bps": round(shift_x, 6),
+            "dherat_bps": round(shift_h, 6),
+            "dbubble_bps": round(shift_b, 6),
+            "dabshodeh_bps": round(shift_a, 6),
+        }
+    else:
+        distribution = recompute_distribution_from_shifted_paths(
+            paths,
+            shift_bps=shift_x + shift_h + shift_b + shift_a,
+            deadband_bps=deadband,
+            origin_abshodeh_toman=origin,
+            cap_bps=cap,
+        )
+        distribution["factor_means_bps"] = {
+            "dxau_bps": round(shift_x, 6),
+            "dherat_bps": round(shift_h, 6),
+            "dbubble_bps": round(shift_b, 6),
+            "dabshodeh_bps": round(shift_a, 6),
+            "applied_shift_bps": float(distribution.get("shift_bps", 0.0)),
+        }
+    distribution["effective_shift_bps"] = round(
+        float(distribution["p50_bps"]) - float(base["p50_bps"]), 6
+    )
+    return distribution
+
+
 # ---------------------------------------------------------------------------
 # Origin Abshodeh resolution, desk conflict and safety helpers
 # ---------------------------------------------------------------------------
+
+
+def _tehran_open_at(epoch: int) -> bool:
+    """True when the Tehran bazaar is open on the 5m bucket at ``epoch``."""
+
+    start = int(epoch) - (int(epoch) % _BAR_SEC)
+    return (
+        classify_horizon_market_state(start, start + _BAR_SEC, "TEHRAN") == "OPEN"
+    )
 
 
 def _resolve_origin_abshodeh_toman(
@@ -1000,39 +1147,52 @@ def _resolve_origin_abshodeh_toman(
     ohlcv_db_path: Path | str | None,
     origin_bar_epoch: int,
 ) -> float:
-    """P0 observed origin Abshodeh price (layer-1 first, closed bar fallback)."""
+    """P0 observed origin Abshodeh price (closed 5m bar first, snapshot fallback).
+
+    The canonical clock's ``origin_bar_epoch`` is the latest **closed** 5m bar
+    *close* epoch (``bar_epoch + 300 <= origin_bar_epoch <= tick_epoch``), so
+    the query filters ``bar_epoch <= origin_bar_epoch - 300`` (never touching an
+    in-progress 5m bar) and requires ``origin_bar_epoch - close_epoch <= 1800s``
+    while Tehran is open (``<= 4 days`` across a closure). The layer-1 snapshot
+    is a last resort used ONLY when there is no DB or no fresh closed bar.
+    """
 
     snapshot = layer1_snapshot if isinstance(layer1_snapshot, Mapping) else {}
     market = snapshot.get("market_snapshot")
+    fallback = 0.0
     if isinstance(market, Mapping):
         value = _opt_float(market.get("origin_abshodeh_toman"))
         if value is not None and value > 0.0:
-            return float(value)
+            fallback = float(value)
+
     conn = _open_readonly_sqlite(ohlcv_db_path)
     if conn is None:
-        return 0.0
-    close = 0.0
+        return fallback
+    origin = int(origin_bar_epoch)
+    fresh_limit = _HERAT_FRESH_MAX_AGE_SEC if _tehran_open_at(origin) else _CARRY_LOOKBACK_SEC
+    row: Any = None
     try:
         row = conn.execute(
             """
-            SELECT close
+            SELECT bar_epoch, close
             FROM rollup_bars
             WHERE timeframe = '5m' AND series_code = ?
               AND bar_epoch <= ?
             ORDER BY bar_epoch DESC
             LIMIT 1
             """,
-            (ABSHODEH_SERIES, int(origin_bar_epoch) - _BAR_SEC),
+            (ABSHODEH_SERIES, origin - _BAR_SEC),
         ).fetchone()
     except sqlite3.Error:
         row = None
     finally:
         conn.close()
     if row is not None:
-        candidate = _f(row[0])
-        if candidate > 0.0:
-            close = candidate
-    return close
+        candidate = _f(row[1])
+        close_epoch = int(_f(row[0])) + _BAR_SEC
+        if candidate > 0.0 and (origin - close_epoch) <= fresh_limit:
+            return float(candidate)
+    return fallback
 
 
 def _desk_conflict_score(
@@ -1290,16 +1450,16 @@ def _unavailable_horizon(
         herat_market_state=str(herat_state),
         tehran_market_state=str(tehran_state),
         crosses_overnight=bool(clock.crosses_overnight),
-        status="DEGRADED",
+        status="UNAVAILABLE",
         fusion_mode="UNAVAILABLE",
         brain_decision_regime="BRAIN_ABSTAIN",
         residual_source="GAUSSIAN_FALLBACK",
         residual_samples=0,
         mc_paths=int(n_paths),
         quant_branch=branch,
-        target_p10_toman=0.0,
-        target_p50_toman=0.0,
-        target_p90_toman=0.0,
+        target_p10_toman=None,
+        target_p50_toman=None,
+        target_p90_toman=None,
         factor_means_bps=zeros,
         desk_conflict_score=0.0,
         shared_drivers=[],
@@ -1345,6 +1505,19 @@ def _synthesize_horizon(
     xau_open = xau_state != "CLOSED_FULL_HORIZON"
     herat_open = herat_state != "CLOSED_FULL_HORIZON"
 
+    # ---- Safety gate 0: no valid origin price -> never synthesise a band ----
+    if origin <= 0.0:
+        return _unavailable_horizon(
+            horizon=key,
+            clock=clock,
+            tick_epoch=tick,
+            n_paths=n_paths,
+            xau_state=xau_state,
+            herat_state=herat_state,
+            tehran_state=tehran_state,
+            reason="ORIGIN_PRICE_UNAVAILABLE",
+        )
+
     bubble_verdict = _horizon_verdict(bubble_synthesis, key)
     herat_verdict = _horizon_verdict(herat_synthesis, key)
     xau_verdict = _horizon_verdict(xau_synthesis, key)
@@ -1387,6 +1560,20 @@ def _synthesize_horizon(
     shared_drivers = [
         str(item) for item in (_field(herat_verdict, "shared_drivers") or [])
     ]
+    # ---- Safety gate 2B: an OPEN desk with no usable structural input ------
+    # A missing open desk must never contribute a ZERO sigma leg (that would
+    # hide the outage inside a falsely narrow band); it contributes a
+    # conservative fallback-uncertainty leg and forces an explicit abstain.
+    bubble_missing = bubble_verdict is None or not offer_available
+    missing_open_desks: list[str] = []
+    if xau_open and not xau_usable:
+        missing_open_desks.append("XAU")
+    if herat_open and not herat_usable:
+        missing_open_desks.append("HERAT")
+    if tehran_state != "CLOSED_FULL_HORIZON" and bubble_missing:
+        missing_open_desks.append("BUBBLE")
+    xau_missing = xau_open and not xau_usable
+    herat_missing = herat_open and not herat_usable
     curve_raw = _field(bubble_verdict, "conditional_response_curve")
     curve = dict(curve_raw) if isinstance(curve_raw, Mapping) else {}
     beta_emp = _clip(
@@ -1465,9 +1652,22 @@ def _synthesize_horizon(
     else:
         emp_sigmas = {"xau": 0.0, "herat": 0.0, "delta_bubble": 0.0}
 
+    # A missing OPEN leg gets a conservative fallback uncertainty instead of a
+    # dishonest 0.0 sigma: the live empirical error sigma when it exists, else
+    # the structural prior for this horizon.
+    missing_xau_sigma = (
+        emp_sigmas["xau"]
+        if emp_sigmas["xau"] > 0.0
+        else _MISSING_OPEN_SIGMA_BPS["xau"].get(key, 26.0)
+    )
+    missing_herat_sigma = (
+        emp_sigmas["herat"]
+        if emp_sigmas["herat"] > 0.0
+        else _MISSING_OPEN_SIGMA_BPS["herat"].get(key, 32.0)
+    )
     target_sigmas = (
-        xau_sigma if xau_usable else 0.0,
-        herat_sigma if herat_usable else 0.0,
+        xau_sigma if xau_usable else (missing_xau_sigma if xau_missing else 0.0),
+        herat_sigma if herat_usable else (missing_herat_sigma if herat_missing else 0.0),
         bubble_sigma,
     )
     rho_xh = 0.0
@@ -1485,7 +1685,14 @@ def _synthesize_horizon(
         rho_xh=rho_xh,
         preserve_empirical_scale=False,
     )
-
+    # A missing open desk carries zero directional information: centre its
+    # residual draws at exactly 0.0 so only its honest uncertainty fan shows.
+    if xau_missing and residuals:
+        mean_draw = statistics.fmean(item[0] for item in residuals)
+        residuals = [(item[0] - mean_draw, item[1], item[2]) for item in residuals]
+    if herat_missing and residuals:
+        mean_draw = statistics.fmean(item[1] for item in residuals)
+        residuals = [(item[0], item[1] - mean_draw, item[2]) for item in residuals]
 
     # ---- Exact path-level identity r_A = r_X + r_H + DeltaB ---------------
     xau_paths: list[float] = []
@@ -1494,10 +1701,15 @@ def _synthesize_horizon(
     raw_delta_means: list[float] = []
     eps_b_draws: list[float] = []
     for eps_x, eps_h, eps_b in residuals:
-        r_x = 0.0 if not xau_usable else xau_mu + float(eps_x)
-        r_h = 0.0 if not herat_usable else herat_mu + float(eps_h)
+        r_x = 0.0 if not (xau_usable or xau_missing) else xau_mu + float(eps_x)
+        r_h = 0.0 if not (herat_usable or herat_missing) else herat_mu + float(eps_h)
         parity = r_x + r_h
-        delta_mean, _ = predict_conditional_delta_bubble(bubble_verdict, parity)
+        if bubble_missing:
+            # No offer/curve authority: zero conditional absorption, the leg is
+            # pure fallback uncertainty (``bubble_sigma``) around a 0 mean.
+            delta_mean = 0.0
+        else:
+            delta_mean, _ = predict_conditional_delta_bubble(bubble_verdict, parity)
         xau_paths.append(r_x)
         herat_paths.append(r_h)
         parity_paths.append(parity)
@@ -1508,9 +1720,12 @@ def _synthesize_horizon(
         (0.0 if not xau_usable else float(xau_mu))
         + (0.0 if not herat_usable else float(herat_mu))
     )
-    target_delta_mean, _ = predict_conditional_delta_bubble(
-        bubble_verdict, expected_parity_mean
-    )
+    if bubble_missing:
+        target_delta_mean = 0.0
+    else:
+        target_delta_mean, _ = predict_conditional_delta_bubble(
+            bubble_verdict, expected_parity_mean
+        )
     jensen_correction = (
         (statistics.fmean(raw_delta_means) - float(target_delta_mean))
         if raw_delta_means
@@ -1567,7 +1782,14 @@ def _synthesize_horizon(
     else:
         fusion_mode = "QUANT_CORE_JOINT_MC"
 
-    if bazaar_alert:
+    if missing_open_desks:
+        # An open desk went missing mid-tick: publish the honest uncertainty fan
+        # but never a directional call on top of an incomplete desk set.
+        fusion_mode = "DEGRADED_OPEN_DESK_ABSTAIN"
+        decision_state = "ABSTAIN"
+        brain_decision_regime = "BRAIN_ABSTAIN"
+        abstain_reason = "OPEN_DESK_UNAVAILABLE:" + ",".join(missing_open_desks)
+    elif bazaar_alert:
         fusion_mode = "BAZAAR_CLOSURE_ABSTAIN"
         decision_state = "ABSTAIN"
         brain_decision_regime = "BRAIN_STALE_OR_CLOSED"
@@ -1718,6 +1940,7 @@ def _synthesize_horizon(
             "xau_component_usable": bool(xau_usable),
             "herat_component_usable": bool(herat_usable),
             "bubble_component_usable": bool(bubble_usable),
+            "missing_open_desks": list(missing_open_desks),
         }
     )
 
@@ -1764,6 +1987,10 @@ def _synthesize_horizon(
         abshodeh_paths_sample=_paths_sample(paths),
         meta=meta,
         paths_bps=tuple(paths),
+        xau_paths_bps=tuple(xau_paths),
+        herat_paths_bps=tuple(herat_paths),
+        eps_b_draws_bps=tuple(eps_b_draws),
+        bubble_verdict_ref=bubble_verdict,
     )
 
 

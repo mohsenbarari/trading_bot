@@ -4819,6 +4819,95 @@ class NewsIntelPhase0AFiveStageTests(unittest.TestCase):
             self.assertEqual(legacy_st, "CONFIRMED_BY_MARKET")
             self.assertEqual(obs_st, "TAPE_CONFIRMED")
 
+    def test_phase0a2_dual_usdt_irt_and_herat_direct_tape_divergence(self) -> None:
+        from datetime import datetime, timezone
+
+        from core.market_intelligence.news_intel import (
+            _evaluate_channel_tape,
+            _open_readonly_sqlite,
+            update_cluster_tape_confirmations,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            news_db = tmp_dir / "news_intel.sqlite3"
+            ohlcv_db = tmp_dir / "ohlcv.sqlite3"
+            NewsIntelStore(news_db)
+            # Wednesday 2026-06-10 14:00 UTC: XAU open, Herat open (17:30 Tehran).
+            now_ts = int(datetime(2026, 6, 10, 14, 0, tzinfo=timezone.utc).timestamp())
+            pub = now_ts - 900
+            _create_mock_ohlcv_db(
+                ohlcv_db,
+                [
+                    ("USDT_IRT", pub - 300, 1_000_000.0),
+                    ("USDT_IRT", pub + 300, 1_001_500.0),  # +15 bps fake-out
+                    ("HERAT_PAPER_TOMORROW", pub - 300, 92_000.0),
+                    # The REAL Herat paper tape never moved: USDT diverged.
+                    ("HERAT_PAPER_TOMORROW", pub + 300, 92_000.0),
+                ],
+            )
+            cid = self._seed_cluster(
+                news_db,
+                domain="IRAN",
+                title="مصوبه جدید بانک مرکزی درباره بازار ارز",
+                body="بخشنامه رسمی بانک مرکزی اجرایی شد.",
+                published_epoch=pub,
+                category="IRAN_FX_POLICY",
+                event_theme="IRAN_CBI_FX_POLICY",
+                xau_direction="NEUTRAL",
+                iran_fx_direction="BULLISH",
+                abshodeh_direction="BULLISH",
+                impact_magnitude=0.80,
+                source_ids=["rss_cbi"],
+                max_reliability=0.90,
+            )
+            conn = _open_readonly_sqlite(ohlcv_db)
+            try:
+                result = _evaluate_channel_tape(
+                    conn,
+                    channel="HERAT",
+                    published_epoch=pub,
+                    now_ts=now_ts,
+                    predicted_sign=1.0,
+                )
+            finally:
+                conn.close()
+            self.assertEqual(result["tape_status"], "TAPE_CONFIRMED")
+            self.assertEqual(result["herat_direct_tape_status"], "TAPE_PRICED_IN_FLAT")
+            self.assertAlmostEqual(float(result["herat_direct_return_bps"]), 0.0, places=6)
+            self.assertTrue(result["usdt_herat_diverged"])
+
+            stats = update_cluster_tape_confirmations(
+                news_db, ohlcv_db_path=ohlcv_db, now_epoch=now_ts
+            )
+            self.assertEqual(stats["checked"], 1)
+            with sqlite3.connect(news_db) as tape_conn:
+                obs = {
+                    (int(row[0]), str(row[1])): (str(row[2]), str(row[3]), row[4])
+                    for row in tape_conn.execute(
+                        "SELECT cluster_id, channel, tape_status, symbol, return_bps "
+                        "FROM news_tape_observations"
+                    ).fetchall()
+                }
+            # Both the USDT_IRT proxy (HERAT) and the direct paper tape are kept.
+            self.assertEqual(obs[(cid, "HERAT")][0], "TAPE_CONFIRMED")
+            self.assertEqual(obs[(cid, "HERAT_DIRECT")][0], "TAPE_PRICED_IN_FLAT")
+            self.assertEqual(obs[(cid, "HERAT_DIRECT")][1], "HERAT_PAPER_TOMORROW")
+
+            # A second identical pass is deduplicated (no observation bloat).
+            update_cluster_tape_confirmations(
+                news_db, ohlcv_db_path=ohlcv_db, now_epoch=now_ts + 180
+            )
+            with sqlite3.connect(news_db) as tape_conn:
+                count = int(
+                    tape_conn.execute(
+                        "SELECT COUNT(*) FROM news_tape_observations "
+                        "WHERE cluster_id = ?",
+                        (cid,),
+                    ).fetchone()[0]
+                )
+            self.assertEqual(count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -179,9 +179,14 @@ class MasterCalendarTests(unittest.TestCase):
             local = datetime.fromtimestamp(auction["event_epoch"], TEHRAN)
             self.assertIn(local.weekday(), (6, 1))
             self.assertEqual((local.hour, local.minute), (12, 0))
-            self.assertTrue(auction["is_exact_time"])
+            # Unconfirmed recurring placeholders are demoted to a watch tier.
+            self.assertFalse(auction["is_exact_time"])
+            self.assertEqual(auction["importance"], "ORANGE_TIER2")
             self.assertEqual(auction["channel_map"], ["BUBBLE", "HERAT"])
-            self.assertEqual(auction["source"], "official_schedule_ir_auction")
+            self.assertEqual(auction["source"], "recurring_watch_ir_auction")
+            self.assertFalse(auction["schedule_confirmed"])
+            self.assertFalse(auction["raw_payload"]["schedule_confirmed"])
+            self.assertTrue(auction["raw_payload"]["recurring"])
             self.assertTrue(auction["tehran_dt_fa"])
 
         iaea = next(e for e in events if e["archetype"] == "IR_IAEA_BOARD")
@@ -422,6 +427,107 @@ class StoreRevisionTests(unittest.TestCase):
             self.assertEqual(revision["observed_epoch"], now + 600)
             store.close()
 
+    def test_premature_actual_rejected_and_forecast_frozen(self) -> None:
+        base = _utc(2026, 1, 15, 13, 30)
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._store(tmp)
+            forecast_only = mc.build_calendar_event(
+                country="US",
+                title_en="CPI y/y",
+                event_epoch=base,
+                importance="High",
+                forecast=3.2,
+                previous=3.1,
+            )
+            store.upsert_events([forecast_only], base - 600)
+            # A "release" observed 120s before the event cannot be real.
+            premature = mc.build_calendar_event(
+                country="US",
+                title_en="CPI y/y",
+                event_epoch=base,
+                importance="High",
+                forecast=3.2,
+                actual=9.9,
+            )
+            store.upsert_events([premature], base - 120)
+            row = store.get_event(forecast_only["event_id"])
+            self.assertIsNone(row["initial_actual"])
+            self.assertEqual(row["forecast"], 3.2)
+
+            # Same rule applies to a brand-new row (no prior merge path).
+            fresh_premature = mc.build_calendar_event(
+                country="US",
+                title_en="PPI m/m",
+                event_epoch=base,
+                importance="High",
+                forecast=0.2,
+                actual=9.9,
+            )
+            store.upsert_events([fresh_premature], base - 120)
+            fresh_row = store.get_event(fresh_premature["event_id"])
+            self.assertIsNone(fresh_row["initial_actual"])
+
+            # A genuine post-release actual is captured...
+            released = mc.build_calendar_event(
+                country="US",
+                title_en="CPI y/y",
+                event_epoch=base,
+                importance="High",
+                forecast=3.2,
+                actual=3.4,
+            )
+            store.upsert_events([released], base + 60)
+            row = store.get_event(forecast_only["event_id"])
+            self.assertEqual(row["initial_actual"], 3.4)
+            frozen_updated_epoch = row["forecast_updated_epoch"]
+
+            # ...and the pre-release consensus forecast is frozen afterwards.
+            revised_forecast = mc.build_calendar_event(
+                country="US",
+                title_en="CPI y/y",
+                event_epoch=base,
+                importance="High",
+                forecast=3.6,
+                actual=3.4,
+            )
+            store.upsert_events([revised_forecast], base + 600)
+            row = store.get_event(forecast_only["event_id"])
+            self.assertEqual(row["forecast"], 3.2)
+            self.assertEqual(row["forecast_updated_epoch"], frozen_updated_epoch)
+            self.assertEqual(row["initial_actual"], 3.4)
+            store.close()
+
+    def test_duplicate_batch_items_keep_the_richest_entry(self) -> None:
+        base = _utc(2026, 1, 15, 13, 30)
+        now = _utc(2026, 1, 15, 13, 32)
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._store(tmp)
+            thin = mc.build_calendar_event(
+                country="US",
+                title_en="CPI y/y",
+                event_epoch=base,
+                importance="High",
+            )
+            thin.pop("event_id", None)
+            # Force a weak duplicate (no forecast/previous/actual).
+            thin["event_id"] = mc.canonical_event_id("US", "US_CPI", "CPI y/y", base)
+            rich = mc.build_calendar_event(
+                country="US",
+                title_en="CPI y/y",
+                event_epoch=base,
+                importance="High",
+                forecast=3.2,
+                previous=3.1,
+                actual=3.4,
+            )
+            stats = store.upsert_events([thin, rich], now)
+            self.assertEqual(stats["inserted"], 1)
+            row = store.get_event(rich["event_id"])
+            self.assertEqual(row["forecast"], 3.2)
+            self.assertEqual(row["previous"], 3.1)
+            self.assertEqual(row["initial_actual"], 3.4)
+            store.close()
+
     def test_same_day_hour_collision_is_disambiguated(self) -> None:
         base = _utc(2026, 1, 15, 9, 0)
         events = [
@@ -577,6 +683,63 @@ class HorizonShieldTests(unittest.TestCase):
             self.assertEqual(block["shield_mode"], "POST_RELEASE_REACTION_WINDOW")
             self.assertFalse(block["enforce_abstain"])
         self.assertFalse(result["any_active_abstain"])
+
+    def test_future_actual_epoch_is_ignored_and_shield_identical(self) -> None:
+        # Inside the delayed-actual window: the shield must fire identically
+        # whether ``initial_actual`` is None or 1.0 when its epoch is in the
+        # future (a future actual has not been observed yet).
+        tick = self.cpi_epoch + 480
+        without_actual = mc.evaluate_horizon_event_shields(
+            [self.cpi], tick_epoch=tick
+        )
+        with_future_actual = dict(self.cpi)
+        with_future_actual["initial_actual"] = 1.0
+        with_future_actual["initial_actual_epoch"] = tick + 900
+        future = mc.evaluate_horizon_event_shields(
+            [with_future_actual], tick_epoch=tick
+        )
+        for horizon in ("30m", "60m", "240m"):
+            base_block = without_actual["horizons"][horizon]
+            future_block = future["horizons"][horizon]
+            self.assertEqual(base_block["shield_mode"], "ACTIVE_ABSTAIN_SHIELD")
+            self.assertEqual(
+                future_block["shield_mode"], base_block["shield_mode"]
+            )
+            self.assertEqual(
+                future_block["abstain_reason"], "DELAYED_ACTUAL_SHIELD_EXTENSION"
+            )
+            self.assertEqual(
+                future_block["abstain_reason"], base_block["abstain_reason"]
+            )
+            compact = future_block["blocking_events"][0]
+            self.assertIsNone(compact["initial_actual"])
+        self.assertTrue(future["any_active_abstain"])
+
+    def test_unconfirmed_recurring_auction_never_blocks_horizons(self) -> None:
+        starter = mc.generate_official_recurring_events(
+            self.cpi_epoch, custom_iran_events_path=None
+        )
+        auction = next(
+            event
+            for event in starter
+            if event["archetype"] == "IR_GOLD_COIN_AUCTION"
+            and event["event_epoch"] > self.cpi_epoch
+        )
+        # A demoted recurring watch is ORANGE_TIER2 -> never considered at all.
+        self.assertEqual(auction["importance"], "ORANGE_TIER2")
+        result = mc.evaluate_horizon_event_shields(
+            [auction], tick_epoch=auction["event_epoch"] - 900, channel="BUBBLE"
+        )
+        self.assertFalse(result["any_active_abstain"])
+        self.assertFalse(result["any_spanning_red"])
+        # A legacy row that still says RED_TIER1 must also be skipped by source.
+        legacy = dict(auction)
+        legacy["importance"] = "RED_TIER1"
+        legacy_result = mc.evaluate_horizon_event_shields(
+            [legacy], tick_epoch=auction["event_epoch"] - 900, channel="BUBBLE"
+        )
+        self.assertFalse(legacy_result["any_active_abstain"])
+        self.assertFalse(legacy_result["any_spanning_red"])
 
     def test_shield_expires_after_max_delay_without_actual(self) -> None:
         result = mc.evaluate_horizon_event_shields(

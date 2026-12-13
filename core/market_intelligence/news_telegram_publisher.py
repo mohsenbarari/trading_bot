@@ -37,6 +37,7 @@ from core.market_intelligence.news_intel import (
     infer_event_theme,
 )
 from core.market_intelligence.vip_telegram_publisher import (
+    DISPATCH_BLOCKING_STATUSES,
     ensure_telegram_dispatches_schema,
 )
 
@@ -699,8 +700,10 @@ def publish_pending_telegram_alerts(
                 dispatch_key = f"news_cluster:{cid}"
                 already_disp = conn.execute(
                     "SELECT status, message_id FROM telegram_dispatches "
-                    "WHERE dispatch_key = ? AND status IN ('SENT', 'EDITED', 'RETRACTED')",
-                    (dispatch_key,),
+                    "WHERE dispatch_key = ? AND status IN ("
+                    + ",".join("?" for _ in DISPATCH_BLOCKING_STATUSES)
+                    + ")",
+                    (dispatch_key, *DISPATCH_BLOCKING_STATUSES),
                 ).fetchone()
                 if already_disp is not None:
                     conn.execute(
@@ -922,8 +925,10 @@ def publish_pending_telegram_alerts(
                     xau_dkey = f"xau_neon:{xau_aid}"
                     xau_already = conn.execute(
                         "SELECT message_id FROM telegram_dispatches "
-                        "WHERE dispatch_key = ? AND status IN ('SENT', 'EDITED', 'RETRACTED')",
-                        (xau_dkey,),
+                        "WHERE dispatch_key = ? AND status IN ("
+                        + ",".join("?" for _ in DISPATCH_BLOCKING_STATUSES)
+                        + ")",
+                        (xau_dkey, *DISPATCH_BLOCKING_STATUSES),
                     ).fetchone()
                     if xau_already is not None:
                         conn.execute(
