@@ -24,13 +24,16 @@ from .pillars_xau import (
     VALIDITY_VALID,
     PillarBundle,
     PillarContribution,
+    _aggregate_news_causes,
     _clip,
     _coerce_xau_bar,
+    _expand_deletion_targets,
     _freeze_str_tuple,
     _mean,
     _require_finite,
     _require_int,
     _resample,
+    _resolve_latest_news_items,
     _std,
     _trim_common_causes,
     _validate_deletion_mode,
@@ -129,6 +132,10 @@ class SrLevel:
     change_point_detected: bool = False
     structural_break_confirmed: bool = False
     sr_states: tuple[str, ...] = ()
+    # ``P1-14``: provenance clocks let the technical pillar reject levels that
+    # were not yet formed/known at the information cutoff.
+    formed_epoch: int | None = None
+    known_epoch: int | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.level_id, str) or not self.level_id:
@@ -168,6 +175,11 @@ class SrLevel:
             if state not in S_R_MULTI_LABELS:
                 raise ValueError(f"unknown S/R label {state!r}")
         object.__setattr__(self, "sr_states", states)
+        for name in ("formed_epoch", "known_epoch"):
+            value = getattr(self, name)
+            if value is None:
+                continue
+            _require_int(value, name, min_value=0)
 
 
 def _coerce_sr_level(level: Any) -> SrLevel:
@@ -188,6 +200,8 @@ def _coerce_sr_level(level: Any) -> SrLevel:
         change_point_detected=level.get("change_point_detected", False),
         structural_break_confirmed=level.get("structural_break_confirmed", False),
         sr_states=level.get("sr_states", ()),
+        formed_epoch=level.get("formed_epoch"),
+        known_epoch=level.get("known_epoch"),
     )
 
 
@@ -221,7 +235,15 @@ class AbshodehTechnicalPillar:
             ),
             key=lambda bar: bar.bar_close_epoch,
         )
-        coerced_levels = tuple(map(_coerce_sr_level, levels))
+        all_levels = tuple(map(_coerce_sr_level, levels))
+        # ``P1-14``: a level formed or known after the cutoff is future data.
+        coerced_levels = tuple(
+            level
+            for level in all_levels
+            if (level.formed_epoch is None or level.formed_epoch <= cutoff_epoch)
+            and (level.known_epoch is None or level.known_epoch <= cutoff_epoch)
+        )
+        future_levels_filtered = len(all_levels) - len(coerced_levels)
         evidence = [
             f"abshodeh_bar:{bar.bar_close_epoch}:{bar.published_epoch}"
             for bar in closed[-4:]
@@ -259,6 +281,7 @@ class AbshodehTechnicalPillar:
                     "emit_mode": emit_mode,
                     "sr_states": tuple(sorted(sr_states)),
                     "levels": level_meta,
+                    "future_levels_filtered": future_levels_filtered,
                 },
             )
             return unavailable.disabled(deletion_mode) if deletion_mode else unavailable
@@ -332,6 +355,7 @@ class AbshodehTechnicalPillar:
                 "missing": "UNKNOWN" if not coerced_levels else "NONE",
                 "sr_states": tuple(sorted(sr_states)),
                 "levels": level_meta,
+                "future_levels_filtered": future_levels_filtered,
                 "model_version": self.MODEL_VERSION,
             },
         )
@@ -353,15 +377,48 @@ class AbshodehPatternsPillar:
         matched_origin_ids: Sequence[str],
         pattern_delta_bps: float = 0.0,
         pattern_sigma_bps: float = 8.0,
+        engine_a_delta_bps: float | None = None,
+        engine_b_delta_bps: float | None = None,
     ) -> OfferEvidenceGroup:
         if not isinstance(engine_a, EngineAOutput):
             raise TypeError("engine_a must be an EngineAOutput")
         if not isinstance(engine_b, EngineBOutput):
             raise TypeError("engine_b must be an EngineBOutput")
+        # ``P1-06``: both engines must describe the exact same information set.
+        if engine_a.cutoff_epoch != engine_b.cutoff_epoch:
+            raise ContractViolation(
+                "ENGINE_CUTOFF_MISMATCH",
+                f"engine_a cutoff {engine_a.cutoff_epoch} != "
+                f"engine_b cutoff {engine_b.cutoff_epoch}",
+            )
+        pattern_delta_bps = _require_finite(
+            pattern_delta_bps, "pattern_delta_bps"
+        )
+        pattern_sigma_bps = _require_finite(
+            pattern_sigma_bps, "pattern_sigma_bps"
+        )
+        if pattern_sigma_bps < 0.0:
+            raise ValueError("pattern_sigma_bps must be >= 0")
+        a_override = (
+            None
+            if engine_a_delta_bps is None
+            else _require_finite(engine_a_delta_bps, "engine_a_delta_bps")
+        )
+        b_override = (
+            None
+            if engine_b_delta_bps is None
+            else _require_finite(engine_b_delta_bps, "engine_b_delta_bps")
+        )
         selected = engine_b.features.selected_rows()
         signed_side = _mean([row[6] for row in selected]) if selected else 0.0
         ofi = engine_a.features.value("ofi_count_60s")
-        engine_score = _clip(signed_side * 6.0 + ofi * 0.25, -12.0, 12.0)
+        engine_a_component = ofi * 0.25 if a_override is None else a_override
+        engine_b_component = (
+            signed_side * 6.0 if b_override is None else b_override
+        )
+        engine_score = _clip(
+            engine_b_component + engine_a_component, -12.0, 12.0
+        )
         group_p50 = _clip(pattern_delta_bps + engine_score, -30.0, 30.0)
         group_sigma = _clip(
             pattern_sigma_bps
@@ -387,6 +444,8 @@ class AbshodehPatternsPillar:
         pattern_delta_bps: float = 0.0,
         pattern_sigma_bps: float = 8.0,
         pattern_evidence_ids: Sequence[str] = (),
+        engine_a_delta_bps: float | None = None,
+        engine_b_delta_bps: float | None = None,
         deletion_mode: str | None = None,
     ) -> PillarContribution:
         _validate_deletion_mode(deletion_mode)
@@ -396,6 +455,8 @@ class AbshodehPatternsPillar:
             matched_origin_ids=matched_origin_ids,
             pattern_delta_bps=pattern_delta_bps,
             pattern_sigma_bps=pattern_sigma_bps,
+            engine_a_delta_bps=engine_a_delta_bps,
+            engine_b_delta_bps=engine_b_delta_bps,
         )
         selected_ids = [
             event_id
@@ -404,6 +465,44 @@ class AbshodehPatternsPillar:
         ]
         evidence = list(selected_ids[-16:])
         evidence.extend(f"pattern:{item}" for item in pattern_evidence_ids)
+        meta = {
+            "group_id": self.GROUP_ID,
+            "engine_a_event_count": engine_a.event_count,
+            "engine_b_event_count": engine_b.event_count,
+            "engine_b_processed_before_truncation": engine_b.event_count,
+            "skipped_burst": tuple(
+                sorted(engine_b.skipped_burst.as_dict().items())
+            ),
+            "matched_origin_ids": tuple(matched_origin_ids),
+            "sub_predictors": {
+                "engine_a_delta_bps": engine_a_delta_bps,
+                "engine_b_delta_bps": engine_b_delta_bps,
+            },
+            "model_version": self.MODEL_VERSION,
+        }
+        # ``P1-06``: no engine events *and* no pattern evidence is UNAVAILABLE,
+        # never a spurious VALID non-zero pattern shift.
+        if (
+            engine_a.event_count == 0
+            and engine_b.event_count == 0
+            and not pattern_evidence_ids
+        ):
+            unavailable = PillarContribution(
+                pillar_id=self.PILLAR_ID,
+                target=TARGET_BUBBLE,
+                delta_bps=0.0,
+                sigma_bps=group.group_sigma_bps,
+                evidence_ids=(),
+                participates_in_directional_vote=True,
+                available=False,
+                validity=VALIDITY_UNAVAILABLE,
+                meta=dict(meta, reason="NO_ENGINE_EVENTS_OR_PATTERN_EVIDENCE"),
+            )
+            return (
+                unavailable.disabled(deletion_mode)
+                if deletion_mode
+                else unavailable
+            )
         contribution = PillarContribution(
             pillar_id=self.PILLAR_ID,
             target=TARGET_BUBBLE,
@@ -413,17 +512,7 @@ class AbshodehPatternsPillar:
             participates_in_directional_vote=True,
             available=True,
             validity=VALIDITY_VALID,
-            meta={
-                "group_id": self.GROUP_ID,
-                "engine_a_event_count": engine_a.event_count,
-                "engine_b_event_count": engine_b.event_count,
-                "engine_b_processed_before_truncation": engine_b.event_count,
-                "skipped_burst": tuple(
-                    sorted(engine_b.skipped_burst.as_dict().items())
-                ),
-                "matched_origin_ids": tuple(matched_origin_ids),
-                "model_version": self.MODEL_VERSION,
-            },
+            meta=meta,
         )
         return contribution.disabled(deletion_mode) if deletion_mode else contribution
 
@@ -543,8 +632,20 @@ class AbshodehNewsPillar:
             if item.effective_epoch <= cutoff_epoch
             and item.observed_epoch <= cutoff_epoch
         ]
+
+        def _is_denied(item: AbshodehNewsItem) -> bool:
+            return item.denied or item.lifecycle_state in (
+                "DENIED",
+                "CANCELLED",
+                "EXPIRED",
+            )
+
+        # ``P1-13``: route the latest revision per item id, then truncate FX.
+        latest_items, _ = _resolve_latest_news_items(
+            as_of_items, is_denied=_is_denied
+        )
         routed, truncated = self.route(
-            as_of_items, fx_pool_weights=fx_pool_weights, top_fx=top_fx
+            latest_items, fx_pool_weights=fx_pool_weights, top_fx=top_fx
         )
         visible = list(routed)
         verified = [
@@ -554,32 +655,27 @@ class AbshodehNewsPillar:
             and not item.denied
             and item.lifecycle_state in VERIFIED_LIFECYCLE
         ]
-        cause_best: dict[str, float] = {}
-        uncaused: list[float] = []
-        causes: set[str] = set()
-        cause_counts: dict[str, int] = {}
-        for item in verified:
-            weighted = _clip(item.direction_bps, -25.0, 25.0) * item.confidence
-            if item.common_cause_ids:
-                for cause in item.common_cause_ids:
-                    causes.add(cause)
-                    cause_counts[cause] = cause_counts.get(cause, 0) + 1
-                    if abs(weighted) > abs(cause_best.get(cause, 0.0)):
-                        cause_best[cause] = weighted
-            else:
-                uncaused.append(weighted)
-        # Domestic items are never dropped by FX truncation.
-        delta = math.fsum(cause_best.values()) + math.fsum(uncaused)
-        delta = _clip(delta, -MAX_ABSHODEH_PILLAR_BPS, MAX_ABSHODEH_PILLAR_BPS)
-        sigma = _clip(_std(list(cause_best.values()) + uncaused) + 9.0, 4.0, 60.0)
-        joined_causes = [
-            cause for cause, count in cause_counts.items() if count > 1
+        # Only verified *domestic* items can move ``bubble_delta``.  FX items
+        # are conditioning only and never double-count into the bubble shift.
+        domestic_verified = [
+            item for item in verified if item.category in DOMESTIC_NEWS_CATEGORIES
         ]
-        if joined_causes:
-            sigma = _clip(
-                sigma * (1.0 + 0.1 * min(2, len(joined_causes))), 4.0, 80.0
+        fx_verified = [item for item in verified if item.category == "FX"]
+        entries = [
+            (
+                _clip(item.direction_bps, -25.0, 25.0) * item.confidence,
+                item.common_cause_ids,
             )
-        if not verified:
+            for item in domestic_verified
+        ]
+        delta, dispersion, causes, joined = _aggregate_news_causes(entries)
+        delta = _clip(delta, -MAX_ABSHODEH_PILLAR_BPS, MAX_ABSHODEH_PILLAR_BPS)
+        sigma = _clip(_std(dispersion) + 9.0, 4.0, 60.0)
+        if joined:
+            sigma = _clip(
+                sigma * (1.0 + 0.1 * min(2, len(joined))), 4.0, 80.0
+            )
+        if not domestic_verified:
             delta = 0.0
         evidence = [f"abshodeh_news:{item.item_id}" for item in visible]
         contribution = PillarContribution(
@@ -588,7 +684,7 @@ class AbshodehNewsPillar:
             delta_bps=delta,
             sigma_bps=sigma,
             evidence_ids=evidence,
-            common_cause_ids=tuple(sorted(causes)),
+            common_cause_ids=causes,
             participates_in_directional_vote=True,
             available=bool(visible),
             validity=VALIDITY_VALID if visible else VALIDITY_UNAVAILABLE,
@@ -614,8 +710,11 @@ class AbshodehNewsPillar:
                     (item.item_id, item.lifecycle_state) for item in visible
                 ),
                 "verified_count": len(verified),
+                "verified_domestic_count": len(domestic_verified),
+                "fx_conditioning_only": True,
+                "fx_verified_count": len(fx_verified),
                 "future_filtered_count": len(items) - len(as_of_items),
-                "joined_causes": tuple(joined_causes),
+                "joined_causes": joined,
                 "model_version": self.MODEL_VERSION,
             },
         )
@@ -684,14 +783,14 @@ class AbshodehTimePillar:
             center -= 1.5
         elif status == STATUS_REOPEN_TRANSITION:
             center += 2.0
-        elif status == STATUS_CLOSED:
-            center = 0.0
+        # ``P1-14``: the regime nudge is applied before the closed/shock lock so
+        # a closed Tehran session always emits exactly zero.
         if bubble_regime == "RICH":
             center -= 1.5
         elif bubble_regime == "CHEAP":
             center += 1.5
         center = _clip(center, -10.0, 10.0)
-        if active_shock:
+        if status == STATUS_CLOSED or active_shock:
             center = 0.0
         delta = 0.0
         if time_mode in ("center_only", "both"):
@@ -755,16 +854,28 @@ def evaluate_abshodeh_pillars(
                 "DESK_TARGET_MISMATCH",
                 f"{contribution.pillar_id!r} is not a {TARGET_BUBBLE} pillar",
             )
-        if contribution.pillar_id in removed:
+    targets = _expand_deletion_targets(contributions, removed, deletion_mode)
+    for contribution in contributions:
+        if contribution.pillar_id in targets:
             processed.append(contribution.disabled(deletion_mode))
         else:
             processed.append(contribution)
     trimmed = _trim_common_causes(processed)
     combined_delta = _clip(math.fsum(trimmed.values()), -60.0, 60.0)
-    combined_sigma = _clip(
-        math.sqrt(math.fsum(item.sigma_bps ** 2 for item in processed)),
-        1.0,
-        120.0,
+    # ``P1-12``: only active contributions contribute structural scale.
+    active_sigmas = [
+        item.sigma_bps
+        for item in processed
+        if item.available and item.validity != VALIDITY_UNAVAILABLE
+    ]
+    combined_sigma = (
+        0.0
+        if not active_sigmas
+        else _clip(
+            math.sqrt(math.fsum(sigma ** 2 for sigma in active_sigmas)),
+            1.0,
+            120.0,
+        )
     )
     return PillarBundle(
         desk="BUBBLE",

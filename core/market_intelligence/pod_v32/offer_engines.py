@@ -289,6 +289,15 @@ def _std(values: Sequence[float]) -> float:
 def _column_clip_bounds(name: str) -> tuple[float, float]:
     """Deterministic, documented clip bounds per column family."""
 
+    # ``P1-01``: signed order-flow imbalance counts must never be clipped to
+    # zero, so the sell-side negative tail (``-8``) survives intact.
+    if name.startswith("ofi_count_"):
+        return (-128.0, 128.0)
+    # ``P1-01``: the arrival-rate acceleration ratio already lives in
+    # ``[-1.0, 3.0]`` inside ``_relational_features``; deceleration (``< 0``)
+    # and high acceleration (``> 1``) must not be truncated to ``[0, 1]``.
+    if name == "arrival_rate_16_vs_64":
+        return (-1.0, 3.0)
     if name.startswith("is_") or name.startswith("last_lot"):
         return (0.0, 1.0)
     if "share" in name or "_rate" in name or "freq" in name or "fraction" in name:
@@ -508,6 +517,13 @@ class OfferEngineEvent:
     causal_age_of_opposing_sec: int | None = None
     inverted_event_share: float = 0.0
     observed_extrema_gap: float | None = None
+    conditional: bool = False
+
+    def __post_init__(self) -> None:
+        # ``P1-02``: conditionality is explicit input, never inferred from the
+        # availability mask or the paper kind.
+        if not isinstance(self.conditional, bool):
+            raise TypeError("conditional must be a bool")
 
 
 _ENGINE_EVENT_ATTRS = (
@@ -534,6 +550,16 @@ _ENGINE_EVENT_ATTRS = (
     "causal_age_of_opposing_sec",
     "inverted_event_share",
     "observed_extrema_gap",
+    "conditional",
+)
+
+# ``P1-04``: Stage 1 relation objects use a different spelling for the same
+# economic field.  Mapping the alias losslessly keeps event ids, knowledge
+# epochs, quantity, submarket, paper kind and conditionality intact.
+_ENGINE_EVENT_ALIASES = (
+    ("reference_availability", "availability"),
+    ("gap_depth", "gap"),
+    ("trigger_side", "side"),
 )
 
 
@@ -543,35 +569,48 @@ def _coerce_engine_event(event: Any) -> OfferEngineEvent:
     values: dict[str, Any] = {}
     if isinstance(event, Mapping):
         for name in _ENGINE_EVENT_ATTRS:
-            if name in event:
+            if name in event and event[name] is not None:
                 values[name] = event[name]
+        for alias, target in _ENGINE_EVENT_ALIASES:
+            if target not in values and alias in event and event[alias] is not None:
+                values[target] = event[alias]
         values.setdefault("occurred_epoch", event.get("occurred_epoch"))
     else:
         values["occurred_epoch"] = getattr(event, "occurred_epoch", None)
         for name in _ENGINE_EVENT_ATTRS[1:]:
             if hasattr(event, name):
-                values[name] = getattr(event, name)
-        # Stage 1 relation events expose ``gap_depth`` instead of ``gap``.
-        if "gap" not in values and hasattr(event, "gap_depth"):
-            values["gap"] = getattr(event, "gap_depth")
-        # Stage 1 relation events expose ``trigger_side`` instead of ``side``.
-        if "side" not in values and hasattr(event, "trigger_side"):
-            values["side"] = getattr(event, "trigger_side")
+                candidate = getattr(event, name)
+                if candidate is not None:
+                    values[name] = candidate
+        for alias, target in _ENGINE_EVENT_ALIASES:
+            if target not in values and hasattr(event, alias):
+                candidate = getattr(event, alias)
+                if candidate is not None:
+                    values[target] = candidate
     if values.get("occurred_epoch") is None:
         raise TypeError("event must expose occurred_epoch")
     occurred = int(values["occurred_epoch"])
     values["occurred_epoch"] = occurred
-    values.setdefault("effective_known_epoch", occurred)
-    values.setdefault("source_sequence", 0)
-    values.setdefault("event_id", "")
+    # ``P1-04``: only coalesce a *missing* or ``None`` effective known epoch to
+    # ``occurred``; a numeric knowledge time must survive untouched.
+    if values.get("effective_known_epoch") is None:
+        values["effective_known_epoch"] = occurred
+    for name, default in (
+        ("source_sequence", 0),
+        ("event_id", ""),
+        ("availability", "NEITHER"),
+        ("submarket", "SPOT"),
+        ("paper_kind", "PAPER_NORMAL"),
+        ("conditional", False),
+    ):
+        if values.get(name) is None:
+            values[name] = default
     values["event_id"] = str(values["event_id"])
     values.setdefault("side", "BUY")
     values["side"] = str(values["side"]).upper()
     values["price_toman"] = float(values.get("price_toman") or 0.0)
-    values["quantity"] = float(values.get("quantity") or 1.0)
-    values.setdefault("submarket", "SPOT")
-    values.setdefault("paper_kind", "PAPER_NORMAL")
-    values.setdefault("availability", "NEITHER")
+    quantity = values.get("quantity")
+    values["quantity"] = 1.0 if quantity is None else float(quantity)
     values.setdefault("repeat_contact_count_at_level", 0)
     values.setdefault("distinct_opposing_updates", 0)
     values.setdefault("inverted_event_share", 0.0)
@@ -726,24 +765,31 @@ def _prepare_engine_a_rows(
                 extrema_gap=event.observed_extrema_gap,
                 spread_change=event.actual_spread_change,
                 burst=same_sec > 1 or dt <= 1,
-                conditional=(
-                    str(event.availability) != "BOTH"
-                    or str(event.paper_kind) in ("PAPER_ODD", "OTHER")
-                ),
+                conditional=bool(event.conditional),
             )
         )
         last_epoch = seconds
     return tuple(rows)
 
 
-def _suffix(rows: Sequence[_EngineARow], seconds: int) -> tuple[_EngineARow, ...]:
+def _suffix(
+    rows: Sequence[_EngineARow],
+    seconds: int,
+    cutoff_epoch: int | None = None,
+) -> tuple[_EngineARow, ...]:
+    """Trailing window anchored at ``cutoff_epoch`` (or the last row).
+
+    ``P1-03``: anchoring at the information cutoff makes windows decay when the
+    feed goes silent instead of pinning a stale tail to the last delivered row.
+    """
+
     if not rows:
         return ()
-    now = rows[-1].epoch
-    start = len(rows)
-    while start > 0 and now - rows[start - 1].epoch <= seconds:
-        start -= 1
-    return tuple(rows[start:])
+    anchor = rows[-1].epoch if cutoff_epoch is None else cutoff_epoch
+    selected = [
+        row for row in rows if 0 <= anchor - row.epoch <= seconds
+    ]
+    return tuple(selected)
 
 
 def _tail(rows: Sequence[_EngineARow], limit: int) -> tuple[_EngineARow, ...]:
@@ -883,10 +929,12 @@ def _submarket_spread_bps(
     )
 
 
-def _base_features(rows: Sequence[_EngineARow]) -> dict[str, float]:
+def _base_features(
+    rows: Sequence[_EngineARow], cutoff_epoch: int
+) -> dict[str, float]:
     last = rows[-1]
-    window60 = _suffix(rows, 60)
-    window300 = _suffix(rows, 300)
+    window60 = _suffix(rows, 60, cutoff_epoch)
+    window300 = _suffix(rows, 300, cutoff_epoch)
     values: dict[str, float] = {
         "dt_prev_s": float(last.dt),
         "same_sec_cluster_size": float(last.same_sec),
@@ -935,15 +983,15 @@ def _base_features(rows: Sequence[_EngineARow]) -> dict[str, float]:
         (60, "60s"),
         (300, "300s"),
     ):
-        values[f"dup_{label}"] = _dup_share(_suffix(rows, seconds), last)
+        values[f"dup_{label}"] = _dup_share(_suffix(rows, seconds, cutoff_epoch), last)
     for seconds, label in ((10, "10s"), (60, "60s"), (300, "300s")):
-        values[f"velocity_{label}"] = _velocity(_suffix(rows, seconds))
+        values[f"velocity_{label}"] = _velocity(_suffix(rows, seconds, cutoff_epoch))
     for seconds, label in ((15, "15s"), (60, "60s"), (300, "300s"), (900, "900s")):
-        count_imb, qty_imb = _ofi_counts(_suffix(rows, seconds))
+        count_imb, qty_imb = _ofi_counts(_suffix(rows, seconds, cutoff_epoch))
         values[f"ofi_count_{label}"] = count_imb
         values[f"ofi_qty_{label}"] = qty_imb
     for seconds, label in ((60, "60s"), (300, "300s")):
-        window = _suffix(rows, seconds)
+        window = _suffix(rows, seconds, cutoff_epoch)
         for bucket in (1, 2, 3):
             values[f"share_lot{bucket}_{label}"] = _bucket_share(window, bucket)
         buys = [row for row in window if row.sign == 1]
@@ -967,7 +1015,7 @@ def _base_features(rows: Sequence[_EngineARow]) -> dict[str, float]:
         _max_consecutive(window300, lambda row: _lot_bucket(row.qty_code) == 3)
     )
     for seconds, label in ((60, "60s"), (300, "300s")):
-        window = _suffix(rows, seconds)
+        window = _suffix(rows, seconds, cutoff_epoch)
         for threshold, tag in ((100, "100k"), (50, "50k"), (10, "10k"), (5, "5k")):
             values[f"share_nonround_{tag}_{label}"] = _nonround_share(
                 window, threshold
@@ -977,7 +1025,7 @@ def _base_features(rows: Sequence[_EngineARow]) -> dict[str, float]:
         )
     spot = _spot_price(rows)
     for seconds, label in ((60, "60s"), (300, "300s"), (900, "900s")):
-        window = _suffix(rows, seconds)
+        window = _suffix(rows, seconds, cutoff_epoch)
         conditional = [row for row in window if row.conditional]
         values[f"cond_count_{label}"] = float(len(conditional))
         values[f"cond_share_{label}"] = _share(window, lambda row: row.conditional)
@@ -989,7 +1037,7 @@ def _base_features(rows: Sequence[_EngineARow]) -> dict[str, float]:
             [(row.price - spot) / max(spot, 1.0) * 1.0e4 for row in conditional]
         )
     for seconds, label in ((300, "300s"), (900, "900s")):
-        window = _suffix(rows, seconds)
+        window = _suffix(rows, seconds, cutoff_epoch)
         for names, tag in (
             (("PHYS_TMR", "PHYSICAL_TOMORROW"), "phys_tmr"),
             (("PN_TDY", "PAPER_TOMORROW_TODAY"), "pn_tdy"),
@@ -1157,11 +1205,13 @@ def _relational_features(rows: Sequence[_EngineARow]) -> dict[str, float]:
     return values
 
 
-def _cross_features(rows: Sequence[_EngineARow]) -> dict[str, float]:
+def _cross_features(
+    rows: Sequence[_EngineARow], cutoff_epoch: int
+) -> dict[str, float]:
     spot = _spot_price(rows)
     values: dict[str, float] = {}
     for seconds, label in ((60, "60s"), (300, "300s"), (900, "900s")):
-        window = _suffix(rows, seconds)
+        window = _suffix(rows, seconds, cutoff_epoch)
         buys = [row for row in window if row.sign == 1]
         sells = [row for row in window if row.sign == -1]
         values[f"buy_above_sell_rate_{label}"] = _share(
@@ -1195,34 +1245,55 @@ def _cross_features(rows: Sequence[_EngineARow]) -> dict[str, float]:
     return values
 
 
-def _spread_features(rows: Sequence[_EngineARow]) -> dict[str, float]:
-    window300 = _suffix(rows, 300)
-    window900 = _suffix(rows, 900)
-    values: dict[str, float] = {
-        "virtual_spread_bps_last": rows[-1].spread_bps,
-        "virtual_spread_mean_300s": _mean(
-            [row.spread_bps for row in window300]
-        ),
+def _spread_features(
+    rows: Sequence[_EngineARow], cutoff_epoch: int
+) -> dict[str, float]:
+    """Virtual spread level, z-score and cutoff-anchored inverted time.
+
+    ``P1-03``: when the feed stalls every window is empty; every branch returns
+    a clean zero instead of raising ``IndexError``.
+    """
+
+    window300 = _suffix(rows, 300, cutoff_epoch)
+    window900 = _suffix(rows, 900, cutoff_epoch)
+    if not window300:
+        virtual_last = 0.0
+        virtual_mean = 0.0
+        inverted_share = 0.0
+    else:
+        virtual_last = window300[-1].spread_bps
+        virtual_mean = _mean([row.spread_bps for row in window300])
+        span_seconds = max(1, cutoff_epoch - window300[0].epoch)
+        inverted_time = math.fsum(
+            float(max(0, curr.epoch - prev.epoch))
+            for prev, curr in zip(window300, window300[1:])
+            if prev.inverted
+        )
+        if window300[-1].inverted:
+            inverted_time += max(0, cutoff_epoch - window300[-1].epoch)
+        inverted_share = min(1.0, max(0.0, inverted_time / float(span_seconds)))
+    if not window900:
+        virtual_z = 0.0
+    else:
+        spreads900 = [row.spread_bps for row in window900]
+        sigma = _std(spreads900)
+        virtual_z = _safe_div(
+            rows[-1].spread_bps - _mean(spreads900), sigma
+        )
+    return {
+        "virtual_spread_bps_last": virtual_last,
+        "virtual_spread_mean_300s": virtual_mean,
+        "virtual_spread_z_900s": virtual_z,
+        "inverted_time_share_300s": inverted_share,
     }
-    spreads900 = [row.spread_bps for row in window900]
-    sigma = _std(spreads900)
-    values["virtual_spread_z_900s"] = _safe_div(
-        rows[-1].spread_bps - _mean(spreads900), sigma
-    )
-    span = max(1, window300[-1].epoch - window300[0].epoch)
-    inverted_time = math.fsum(
-        float(max(0, curr.epoch - prev.epoch))
-        for prev, curr in zip(window300, window300[1:])
-        if prev.inverted
-    )
-    values["inverted_time_share_300s"] = min(1.0, inverted_time / span)
-    return values
 
 
-def _lock_features(rows: Sequence[_EngineARow]) -> dict[str, float]:
+def _lock_features(
+    rows: Sequence[_EngineARow], cutoff_epoch: int
+) -> dict[str, float]:
     values: dict[str, float] = {}
     for seconds, label in ((60, "60s"), (300, "300s"), (900, "900s")):
-        window = _suffix(rows, seconds)
+        window = _suffix(rows, seconds, cutoff_epoch)
         buys = [row for row in window if row.sign == 1]
         sells = [row for row in window if row.sign == -1]
         values[f"buy_eq_sell_rate_{label}"] = _share(buys, lambda row: row.exact_eq)
@@ -1234,7 +1305,7 @@ def _lock_features(rows: Sequence[_EngineARow]) -> dict[str, float]:
             values[f"locked_net_imb_{label}"] = _safe_div(
                 float(lock_buys - lock_sells), float(len(locked))
             )
-    window300 = _suffix(rows, 300)
+    window300 = _suffix(rows, 300, cutoff_epoch)
     values["exact_lock_rate_300s"] = _share(window300, lambda row: row.exact_eq)
     values["repeat_sell_contact_rate_300s"] = _share(
         [row for row in window300 if row.sign == -1],
@@ -1252,10 +1323,12 @@ def _lock_features(rows: Sequence[_EngineARow]) -> dict[str, float]:
     return values
 
 
-def _approach_features(rows: Sequence[_EngineARow]) -> dict[str, float]:
+def _approach_features(
+    rows: Sequence[_EngineARow], cutoff_epoch: int
+) -> dict[str, float]:
     values: dict[str, float] = {}
     for seconds, label in ((60, "60s"), (300, "300s"), (900, "900s")):
-        window = _suffix(rows, seconds)
+        window = _suffix(rows, seconds, cutoff_epoch)
         sells = [row for row in window if row.sign == -1]
         buys = [row for row in window if row.sign == 1]
 
@@ -1294,7 +1367,7 @@ def _approach_features(rows: Sequence[_EngineARow]) -> dict[str, float]:
                 float(sum(row.sign for row in cross_transitions)),
                 float(max(1, len(cross_transitions))),
             )
-    window900 = _suffix(rows, 900)
+    window900 = _suffix(rows, 900, cutoff_epoch)
     values["approach_net_imb_900s"] = _safe_div(
         sum(
             1
@@ -1315,8 +1388,17 @@ def _approach_features(rows: Sequence[_EngineARow]) -> dict[str, float]:
     return values
 
 
-def _interaction_features(rows: Sequence[_EngineARow]) -> dict[str, float]:
-    window300 = _suffix(rows, 300)
+def _interaction_features(
+    rows: Sequence[_EngineARow], cutoff_epoch: int
+) -> dict[str, float]:
+    window300 = _suffix(rows, 300, cutoff_epoch)
+    if not window300:
+        # ``P1-03``: a silent feed yields no interaction evidence at all.
+        return {
+            "net_spread_compression_bps_300s": 0.0,
+            "spread_collapse_asymmetry_300s": 0.0,
+            "crossed_vs_approach_divergence_300s": 0.0,
+        }
     first_spread = window300[0].spread_bps
     last_spread = window300[-1].spread_bps
     compression = first_spread - last_spread
@@ -1354,18 +1436,45 @@ def _interaction_features(rows: Sequence[_EngineARow]) -> dict[str, float]:
     }
 
 
+def _valid_reference_time_fraction_300s(
+    rows: Sequence[_EngineARow], cutoff_epoch: int
+) -> float:
+    """True elapsed fraction of [cutoff-300, cutoff] with a two-sided reference.
+
+    ``P1-03``: a state observed at ``row.epoch`` stays active until the next
+    observation, the cutoff, or 300 seconds after it started, whichever comes
+    first.  Expired rows contribute nothing, so a silent feed returns ``0.0``.
+    """
+
+    if not rows:
+        return 0.0
+    window_start = max(0, cutoff_epoch - 300)
+    covered = 0.0
+    for index, row in enumerate(rows):
+        if row.availability != "BOTH":
+            continue
+        if cutoff_epoch - row.epoch >= 600:
+            # Even with the 300s TTL, the state expired at or before window_start.
+            continue
+        next_epoch = rows[index + 1].epoch if index + 1 < len(rows) else cutoff_epoch
+        start = max(row.epoch, window_start)
+        stop = min(next_epoch, cutoff_epoch, row.epoch + 300)
+        if stop > start:
+            covered += float(stop - start)
+    return _clip(covered / 300.0, 0.0, 1.0)
+
+
 def _engine_a_diagnostics(
     rows: Sequence[_EngineARow], cutoff_epoch: int
 ) -> dict[str, float]:
     last = rows[-1]
-    window300 = _suffix(rows, 300)
-    valid_fraction = _share(
-        window300, lambda row: row.availability == "BOTH"
-    )
+    window300 = _suffix(rows, 300, cutoff_epoch)
     return {
         "exact_eq": 1.0 if last.exact_eq else 0.0,
-        "inverted_event_share_300s": last.inverted_share,
-        "valid_reference_time_fraction_300s": valid_fraction,
+        "inverted_event_share_300s": _share(window300, lambda row: row.inverted),
+        "valid_reference_time_fraction_300s": _valid_reference_time_fraction_300s(
+            rows, cutoff_epoch
+        ),
         "distinct_opposing_updates": float(last.distinct_opp),
         "repeat_contact_count_at_level": float(last.repeat),
         "actual_spread_change": float(last.spread_change or 0.0),
@@ -1376,7 +1485,9 @@ def _engine_a_diagnostics(
     }
 
 
-def _compute_engine_a_values(rows: Sequence[_EngineARow]) -> dict[str, float]:
+def _compute_engine_a_values(
+    rows: Sequence[_EngineARow], cutoff_epoch: int
+) -> dict[str, float]:
     if not rows:
         return {
             name: _column_missing_fill(name) for name in ENGINE_A_COLUMNS
@@ -1384,14 +1495,14 @@ def _compute_engine_a_values(rows: Sequence[_EngineARow]) -> dict[str, float]:
     merged: dict[str, float] = {}
     for block in (
         _base_features,
-        _relational_features,
         _cross_features,
         _spread_features,
         _lock_features,
         _approach_features,
         _interaction_features,
     ):
-        merged.update(block(rows))
+        merged.update(block(rows, cutoff_epoch))
+    merged.update(_relational_features(rows))
     missing = set(ENGINE_A_COLUMNS) - set(merged)
     extra = set(merged) - set(ENGINE_A_COLUMNS)
     if missing or extra:
@@ -1510,7 +1621,7 @@ def extract_engine_a_features(
 
     accepted = _ordered_accepted_events(events, cutoff_epoch)
     rows = _prepare_engine_a_rows(accepted)
-    values_map = _compute_engine_a_values(rows)
+    values_map = _compute_engine_a_values(rows, cutoff_epoch)
     values = tuple(values_map[name] for name in ENGINE_A_COLUMNS)
     if rows:
         diagnostics = dict(_engine_a_diagnostics(rows, cutoff_epoch))
@@ -1660,10 +1771,10 @@ def _skipped_burst_summary(
         max_run = max(max_run, current_run)
     max_gap_delta = 0.0
     for _, row in omitted:
+        # ``P1-05``: a skipped burst without an original gap has no measurable
+        # gap delta; the raw gap alone is *not* a delta.
         if row.gap is not None and row.g0 is not None:
             delta = abs(row.gap - row.g0)
-        elif row.gap is not None:
-            delta = abs(row.gap)
         else:
             delta = 0.0
         max_gap_delta = max(max_gap_delta, delta)

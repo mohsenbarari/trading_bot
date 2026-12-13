@@ -1611,6 +1611,215 @@ class V32Stage1FoundationTests(unittest.TestCase):
                 {"absent": self.tmp_path / "absent.sqlite3"}
             )
 
+    # -- V3.2.1 engineering hardening regressions -------------------------
+    def test_relation_to_engine_preserves_ids_and_masks(self):
+        tracker = orel.OfferRelationTracker()
+        first = tracker.process(
+            orel.OfferRelationQuote(
+                occurred_epoch=100,
+                side="SELL",
+                price_toman=1000.0,
+                effective_known_epoch=95,
+                source_sequence=1,
+                event_id="sell-1",
+                quantity=3.0,
+                submarket="PHYS_TMR",
+                paper_kind="PAPER_ODD",
+                conditional=True,
+            )
+        )
+        self.assertEqual(first.event_id, "sell-1")
+        self.assertEqual(first.effective_known_epoch, 95)
+        self.assertEqual(first.source_sequence, 1)
+        self.assertEqual(first.quantity, 3.0)
+        self.assertEqual(first.submarket, "PHYS_TMR")
+        self.assertEqual(first.paper_kind, "PAPER_ODD")
+        self.assertTrue(first.conditional)
+        second = tracker.process(
+            orel.OfferRelationQuote(
+                occurred_epoch=110,
+                side="BUY",
+                price_toman=1002.0,
+                effective_known_epoch=108,
+                source_sequence=2,
+                event_id="buy-2",
+                quantity=4.0,
+                submarket="PHYS_TMR",
+                paper_kind="PAPER_ODD",
+                conditional=True,
+            )
+        )
+        self.assertEqual(second.opposite_event_id, "sell-1")
+        self.assertIsNone(second.prior_same_event_id)
+        third = tracker.process(
+            orel.OfferRelationQuote(
+                occurred_epoch=120,
+                side="BUY",
+                price_toman=1001.0,
+                effective_known_epoch=118,
+                source_sequence=3,
+                event_id="buy-3",
+                quantity=5.0,
+                submarket="PHYS_TMR",
+                paper_kind="PAPER_ODD",
+                conditional=True,
+            )
+        )
+        self.assertEqual(third.opposite_event_id, "sell-1")
+        self.assertEqual(third.prior_same_event_id, "buy-2")
+        self.assertIsNotNone(third.gap_previous)
+        engine_event = oe._coerce_engine_event(third)
+        self.assertEqual(engine_event.event_id, "buy-3")
+        self.assertEqual(engine_event.effective_known_epoch, 118)
+        self.assertEqual(engine_event.source_sequence, 3)
+        self.assertEqual(engine_event.quantity, 5.0)
+        self.assertEqual(engine_event.submarket, "PHYS_TMR")
+        self.assertEqual(engine_event.paper_kind, "PAPER_ODD")
+        self.assertTrue(engine_event.conditional)
+        self.assertEqual(engine_event.side, "BUY")
+        self.assertIsNotNone(engine_event.gap)
+        self.assertIsNotNone(engine_event.gap_previous)
+        # Mapping aliases are lossless and never overwrite numeric knowledge.
+        mapped = oe._coerce_engine_event(
+            {
+                "occurred_epoch": 200,
+                "reference_availability": "NO_OPPOSING",
+                "gap_depth": -3.0,
+                "trigger_side": "SELL",
+                "effective_known_epoch": 190,
+                "conditional": True,
+            }
+        )
+        self.assertEqual(mapped.availability, "NO_OPPOSING")
+        self.assertEqual(mapped.gap, -3.0)
+        self.assertEqual(mapped.side, "SELL")
+        self.assertEqual(mapped.effective_known_epoch, 190)
+        self.assertTrue(mapped.conditional)
+        invalid = tracker.process(
+            orel.OfferRelationQuote(
+                occurred_epoch=210,
+                side="BUY",
+                price_toman=-1.0,
+                effective_known_epoch=215,
+                source_sequence=9,
+                event_id="bad-1",
+                conditional=True,
+            )
+        )
+        self.assertTrue(invalid.invalid_price)
+        self.assertEqual(invalid.event_id, "bad-1")
+        self.assertEqual(invalid.effective_known_epoch, 215)
+        self.assertEqual(invalid.source_sequence, 9)
+        self.assertTrue(invalid.conditional)
+
+
+
+    def test_pattern_migration_reads_real_lineage_table_and_retired_disposition(self):
+        rule = '{"feature":"x","kind":"feature_threshold"}'
+        lab = self._make_registry(
+            "lineage_lab.sqlite3",
+            [
+                {
+                    "pattern_id": "atomic:60m:lineaged",
+                    "horizon": "60m",
+                    "rule_json": rule,
+                    "lifecycle_state": "ACTIVE",
+                },
+                {
+                    "pattern_id": "atomic:60m:dead",
+                    "horizon": "60m",
+                    "rule_json": rule,
+                    "lifecycle_state": "RETIRED",
+                },
+            ],
+        )
+        final = self._make_registry(
+            "lineage_final.sqlite3",
+            [
+                {
+                    "pattern_id": "atomic:60m:dead",
+                    "horizon": "60m",
+                    "rule_json": rule,
+                    "lifecycle_state": "RETIRED",
+                }
+            ],
+        )
+        connection = sqlite3.connect(str(lab))
+        try:
+            connection.execute(
+                "CREATE TABLE pattern_lineage ("
+                "child_pattern_id TEXT, parent_pattern_id TEXT, relation_type TEXT, role TEXT)"
+            )
+            connection.execute(
+                "INSERT INTO pattern_lineage VALUES "
+                "('atomic:60m:lineaged', 'atomic:60m:parent', 'MOTIF_STEP', NULL)"
+            )
+            connection.commit()
+        finally:
+            connection.close()
+        report = pm.reconcile_pattern_registries({"lab": lab, "final": final})
+        lineaged = [
+            entry
+            for entry in report.entries
+            if entry.key.pattern_id == "atomic:60m:lineaged"
+        ]
+        self.assertEqual(len(lineaged), 1)
+        self.assertEqual(
+            lineaged[0].key.parent_lineage, "MOTIF_STEP:atomic:60m:parent"
+        )
+        self.assertEqual(report.shared_common, 1)
+        dead = [
+            entry
+            for entry in report.entries
+            if entry.key.pattern_id == "atomic:60m:dead"
+        ]
+        self.assertEqual(len(dead), 1)
+        self.assertEqual(dead[0].sources, ("final", "lab"))
+        self.assertEqual(
+            dead[0].disposition, pm.DISPOSITION_RETIRED_WITH_AUDIT_TRAIL
+        )
+        self.assertEqual(report.economic_union_total, 2)
+
+    def test_h0_pattern_usdt_news_overlap(self):
+        cycle = make_cycle()
+        decision = make_decision()
+        model = bl.HeratBaselineH0()
+        components = {
+            "pattern_usdt": bl.HeratComponent(4.0, 2.0, True, True),
+            "news": bl.HeratComponent(1.0, 1.0, True, True),
+        }
+        pattern_news = model.predict(
+            cycle,
+            decision,
+            components,
+            exclude_components=frozenset({"ta"}),
+        )
+        self.assertEqual(
+            pattern_news.telemetry["fusion_mode"], bl.FUSION_SHARED_USDT_TRIMMED
+        )
+        self.assertEqual(
+            pattern_news.telemetry["shared_usdt_branches"],
+            ("pattern_usdt", "news"),
+        )
+        single = model.predict(
+            cycle,
+            decision,
+            components,
+            exclude_components=frozenset({"ta", "news"}),
+        )
+        self.assertEqual(single.telemetry["fusion_mode"], bl.FUSION_SINGLE_BRANCH)
+        self.assertEqual(single.telemetry["shared_usdt_branches"], ("pattern_usdt",))
+        ta_news = model.predict(
+            cycle,
+            decision,
+            {
+                "ta": bl.HeratComponent(5.0, 3.0, True, True),
+                "news": bl.HeratComponent(1.0, 1.0, True, True),
+            },
+            exclude_components=frozenset({"pattern_usdt"}),
+        )
+        self.assertEqual(ta_news.telemetry["fusion_mode"], bl.FUSION_SHARED_USDT_TRIMMED)
+
 
 if __name__ == "__main__":
     unittest.main()

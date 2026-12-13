@@ -1322,6 +1322,474 @@ class V32Stage2PillarsAndOOFTests(unittest.TestCase):
         self.assertEqual(fwd["p_weak"], 0.0)
 
 
+    # -- V3.2.1 engineering hardening regressions -------------------------
+    def test_ofi_sell_pressure_preserves_negative_sign(self):
+        events = []
+        for index in range(10):
+            events.append(
+                oe.OfferEngineEvent(
+                    occurred_epoch=ORIGIN - 30 + index * 2,
+                    effective_known_epoch=ORIGIN - 30 + index * 2,
+                    source_sequence=index,
+                    event_id=f"s{index}",
+                    side="SELL",
+                    price_toman=1000.0 + index,
+                    quantity=1.0,
+                    availability="BOTH",
+                )
+            )
+        for index in range(2):
+            events.append(
+                oe.OfferEngineEvent(
+                    occurred_epoch=ORIGIN - 10 + index * 2,
+                    effective_known_epoch=ORIGIN - 10 + index * 2,
+                    source_sequence=10 + index,
+                    event_id=f"b{index}",
+                    side="BUY",
+                    price_toman=1005.0,
+                    quantity=1.0,
+                    availability="BOTH",
+                )
+            )
+        output = oe.extract_engine_a_features(events, cutoff_epoch=ORIGIN)
+        self.assertEqual(output.features.value("ofi_count_60s"), -8.0)
+        self.assertLess(output.features.value("ofi_count_300s"), 0.0)
+        self.assertEqual(
+            oe.OFFER_FEATURE_MANIFEST_BY_NAME["ofi_count_60s"].clip_bounds,
+            (-128.0, 128.0),
+        )
+        self.assertEqual(
+            oe.OFFER_FEATURE_MANIFEST_BY_NAME[
+                "arrival_rate_16_vs_64"
+            ].clip_bounds,
+            (-1.0, 3.0),
+        )
+
+    def test_missing_opposite_does_not_imply_conditional(self):
+        events = [
+            oe.OfferEngineEvent(
+                occurred_epoch=ORIGIN - 30,
+                effective_known_epoch=ORIGIN - 30,
+                source_sequence=0,
+                event_id="a",
+                side="BUY",
+                price_toman=1000.0,
+                availability="NO_OPPOSING",
+            ),
+            oe.OfferEngineEvent(
+                occurred_epoch=ORIGIN - 20,
+                effective_known_epoch=ORIGIN - 20,
+                source_sequence=1,
+                event_id="b",
+                side="SELL",
+                price_toman=999.0,
+                availability="NEITHER",
+            ),
+        ]
+        output = oe.extract_engine_a_features(events, cutoff_epoch=ORIGIN)
+        self.assertEqual(output.features.value("cond_count_300s"), 0.0)
+        self.assertEqual(output.features.value("cond_share_300s"), 0.0)
+        self.assertEqual(output.features.value("cond_signed_32"), 0.0)
+        explicit = events + [
+            oe.OfferEngineEvent(
+                occurred_epoch=ORIGIN - 10,
+                effective_known_epoch=ORIGIN - 10,
+                source_sequence=2,
+                event_id="c",
+                side="BUY",
+                price_toman=1001.0,
+                availability="NO_OPPOSING",
+                conditional=True,
+            )
+        ]
+        marked = oe.extract_engine_a_features(explicit, cutoff_epoch=ORIGIN)
+        self.assertEqual(marked.features.value("cond_count_300s"), 1.0)
+
+    def test_engine_a_windows_expire_at_cutoff(self):
+        events = [
+            oe.OfferEngineEvent(
+                occurred_epoch=1000,
+                effective_known_epoch=1000,
+                source_sequence=0,
+                event_id="a",
+                side="BUY",
+                price_toman=1000.0,
+                quantity=1.0,
+                availability="BOTH",
+            ),
+            oe.OfferEngineEvent(
+                occurred_epoch=1010,
+                effective_known_epoch=1010,
+                source_sequence=1,
+                event_id="b",
+                side="SELL",
+                price_toman=1000.0,
+                quantity=1.0,
+                availability="BOTH",
+            ),
+            oe.OfferEngineEvent(
+                occurred_epoch=1020,
+                effective_known_epoch=1020,
+                source_sequence=2,
+                event_id="c",
+                side="BUY",
+                price_toman=1002.0,
+                quantity=1.0,
+                availability="BOTH",
+            ),
+        ]
+        stale = oe.extract_engine_a_features(events, cutoff_epoch=2000)
+        for name in (
+            "virtual_spread_bps_last",
+            "virtual_spread_mean_300s",
+            "virtual_spread_z_900s",
+            "inverted_time_share_300s",
+            "net_spread_compression_bps_300s",
+            "spread_collapse_asymmetry_300s",
+            "crossed_vs_approach_divergence_300s",
+        ):
+            self.assertEqual(stale.features.value(name), 0.0, name)
+        self.assertEqual(stale.diagnostics["inverted_event_share_300s"], 0.0)
+        self.assertEqual(
+            stale.diagnostics["valid_reference_time_fraction_300s"], 0.0
+        )
+        recent = oe.extract_engine_a_features(events, cutoff_epoch=1030)
+        self.assertNotEqual(
+            recent.features.value("virtual_spread_mean_300s"), 0.0
+        )
+        self.assertGreater(
+            recent.diagnostics["valid_reference_time_fraction_300s"], 0.0
+        )
+        # Active BOTH state started at t=1020 still covers [cutoff-300, 1020+300] at cutoff=1370.
+        partial_tail = oe.extract_engine_a_features(events, cutoff_epoch=1370)
+        self.assertAlmostEqual(
+            partial_tail.diagnostics["valid_reference_time_fraction_300s"],
+            250.0 / 300.0,
+            places=6,
+        )
+
+
+
+    def test_skipped_burst_missing_g0_has_zero_gap_delta(self):
+        events = []
+        for index in range(140):
+            epoch = ORIGIN - (140 - 1 - index) * 2
+            events.append(
+                oe.OfferEngineEvent(
+                    occurred_epoch=epoch,
+                    effective_known_epoch=epoch,
+                    source_sequence=index,
+                    event_id=f"g{index}",
+                    side="BUY" if index % 2 else "SELL",
+                    price_toman=1000.0 + (index % 5),
+                    quantity=1.0,
+                    gap=5.0,
+                    gap_previous=None,
+                )
+            )
+        missing = oe.extract_engine_b_features(events, cutoff_epoch=ORIGIN)
+        self.assertEqual(missing.event_count, 140)
+        self.assertEqual(
+            missing.skipped_burst.skipped_burst_max_gap_delta, 0.0
+        )
+        self.assertGreater(missing.skipped_burst.skipped_burst_count_5m, 0)
+        with_g0 = []
+        for index in range(140):
+            epoch = ORIGIN - (140 - 1 - index) * 2
+            with_g0.append(
+                oe.OfferEngineEvent(
+                    occurred_epoch=epoch,
+                    effective_known_epoch=epoch,
+                    source_sequence=index,
+                    event_id=f"g{index}",
+                    side="BUY" if index % 2 else "SELL",
+                    price_toman=1000.0 + (index % 5),
+                    quantity=1.0,
+                    gap=5.0,
+                    gap_previous=1.0,
+                )
+            )
+        measured = oe.extract_engine_b_features(with_g0, cutoff_epoch=ORIGIN)
+        self.assertEqual(
+            measured.skipped_burst.skipped_burst_max_gap_delta, 4.0
+        )
+
+    def test_patterns_pillar_empty_engines_unavailable_and_cutoff_mismatch_rejected(self):
+        pillar = pa.AbshodehPatternsPillar()
+        empty_a = oe.extract_engine_a_features([], cutoff_epoch=ORIGIN)
+        empty_b = oe.extract_engine_b_features([], cutoff_epoch=ORIGIN)
+        contribution = pillar.evaluate(
+            engine_a=empty_a,
+            engine_b=empty_b,
+            matched_origin_ids=(),
+            pattern_delta_bps=5.0,
+        )
+        self.assertFalse(contribution.available)
+        self.assertEqual(contribution.validity, px.VALIDITY_UNAVAILABLE)
+        self.assertEqual(contribution.delta_bps, 0.0)
+        mismatch = oe.extract_engine_b_features([], cutoff_epoch=ORIGIN + 1)
+        with self.assertRaises(ContractViolation) as caught:
+            pillar.evaluate(
+                engine_a=empty_a,
+                engine_b=mismatch,
+                matched_origin_ids=(),
+            )
+        self.assertEqual(caught.exception.code, "ENGINE_CUTOFF_MISMATCH")
+        engine_a = oe.extract_engine_a_features(make_events(6), cutoff_epoch=ORIGIN)
+        engine_b = oe.extract_engine_b_features(make_events(6), cutoff_epoch=ORIGIN)
+        group = pillar.build_group(
+            engine_a=engine_a,
+            engine_b=engine_b,
+            matched_origin_ids=("o1",),
+            engine_a_delta_bps=7.0,
+            engine_b_delta_bps=-2.0,
+        )
+        self.assertEqual(group.group_p50_bps, 5.0)
+        evaluated = pillar.evaluate(
+            engine_a=engine_a,
+            engine_b=engine_b,
+            matched_origin_ids=("o1",),
+            engine_a_delta_bps=7.0,
+            engine_b_delta_bps=-2.0,
+        )
+        self.assertEqual(evaluated.delta_bps, 5.0)
+        self.assertEqual(
+            dict(evaluated.meta["sub_predictors"]),
+            {"engine_a_delta_bps": 7.0, "engine_b_delta_bps": -2.0},
+        )
+
+
+    def test_h0_ta_removal_updates_herat_bundle_h0_and_branch_removals(self):
+        contributions = list(self._herat_contributions().values())
+        h0 = {
+            "ta": (5.0, 12.0),
+            "pattern_usdt": (3.0, 10.0),
+            "news": (2.0, 9.0),
+        }
+        full = ph.evaluate_herat_pillars(contributions, h0_components=h0)
+        removed = ph.evaluate_herat_pillars(
+            contributions,
+            h0_components=h0,
+            remove_branches=("ta",),
+            deletion_mode=px.DELETE_FAMILY_AND_DESCENDANTS,
+        )
+        without_ta_h0 = {
+            name: value for name, value in h0.items() if name != "ta"
+        }
+        no_ta = ph.evaluate_herat_pillars(
+            contributions, h0_components=without_ta_h0
+        )
+        self.assertLess(removed.h0_p50_bps, full.h0_p50_bps)
+        self.assertAlmostEqual(
+            removed.h0_p50_bps, no_ta.h0_p50_bps, places=12
+        )
+        self.assertAlmostEqual(
+            removed.branch_removals["ta"],
+            no_ta.branch_removals["ta"],
+            places=12,
+        )
+        self.assertNotEqual(
+            full.branch_removals["ta"], full.combined_p50_bps
+        )
+        self.assertLess(
+            full.branch_removals["ta"], full.combined_p50_bps
+        )
+        self.assertFalse(
+            removed.contribution("herat_technical").available
+        )
+
+    def test_delete_family_removes_sigma_and_transitive_descendants(self):
+        contributions = [
+            px.PillarContribution(
+                pillar_id="p1",
+                target="bubble_delta",
+                delta_bps=10.0,
+                sigma_bps=5.0,
+                evidence_ids=("e1",),
+                downstream_ids=("p2",),
+            ),
+            px.PillarContribution(
+                pillar_id="p2",
+                target="bubble_delta",
+                delta_bps=8.0,
+                sigma_bps=4.0,
+                downstream_ids=("p3",),
+            ),
+            px.PillarContribution(
+                pillar_id="p3",
+                target="bubble_delta",
+                delta_bps=6.0,
+                sigma_bps=3.0,
+            ),
+        ]
+        self.assertEqual(
+            px._expand_deletion_targets(
+                contributions, {"p1"}, px.DELETE_FAMILY_AND_DESCENDANTS
+            ),
+            {"p1", "p2", "p3"},
+        )
+        self.assertEqual(
+            px._expand_deletion_targets(
+                contributions, {"p1"}, px.DISABLE_FINAL_RESIDUAL_ONLY
+            ),
+            {"p1"},
+        )
+        deleted = contributions[0].disabled(
+            px.DELETE_FAMILY_AND_DESCENDANTS
+        )
+        disabled = contributions[0].disabled(
+            px.DISABLE_FINAL_RESIDUAL_ONLY
+        )
+        self.assertEqual(deleted.sigma_bps, 0.0)
+        self.assertEqual(disabled.sigma_bps, 5.0)
+        bundle = pa.evaluate_abshodeh_pillars(
+            contributions,
+            removals=("p1",),
+            deletion_mode=px.DELETE_FAMILY_AND_DESCENDANTS,
+        )
+        for pillar_id in ("p1", "p2", "p3"):
+            self.assertFalse(bundle.contribution(pillar_id).available)
+        self.assertEqual(bundle.combined_sigma_bps, 0.0)
+
+
+    def test_news_common_cause_permutation_invariant_no_double_count_and_denial_cancels(self):
+        duplicate, cause_values, causes, joined = px._aggregate_news_causes(
+            [(10.0, ("C1",)), (10.0, ("C1",))]
+        )
+        self.assertEqual(duplicate, 10.0)
+        self.assertEqual(joined, ("C1",))
+        self.assertEqual(causes, ("C1",))
+        self.assertEqual(
+            px._aggregate_news_causes(
+                [(10.0, ("C1",)), (-10.0, ("C1",))]
+            )[0],
+            0.0,
+        )
+        self.assertEqual(
+            px._aggregate_news_causes(
+                [(-10.0, ("C1",)), (10.0, ("C1",))]
+            )[0],
+            0.0,
+        )
+        self.assertEqual(
+            px._aggregate_news_causes([(7.0, ("C1", "C2"))])[0], 7.0
+        )
+        old = px.XauNewsItem(
+            "n",
+            "NEWS",
+            ORIGIN - 100,
+            ORIGIN - 90,
+            20.0,
+            1.0,
+            ("C",),
+        )
+        denied = px.XauNewsItem(
+            "n",
+            "NEWS",
+            ORIGIN - 100,
+            ORIGIN - 80,
+            20.0,
+            1.0,
+            ("C",),
+            denied=True,
+            lifecycle_state="DENIED",
+        )
+        cancelled = px.XauNewsPillar().evaluate(
+            cutoff_epoch=ORIGIN, news_items=[old, denied]
+        )
+        self.assertEqual(cancelled.delta_bps, 0.0)
+        self.assertEqual(cancelled.meta["denied_count"], 1)
+        self.assertEqual(cancelled.meta["visible_count"], 0)
+        self.assertFalse(cancelled.available)
+        positive = px.XauNewsItem(
+            "a", "NEWS", ORIGIN - 100, ORIGIN - 90, 10.0, 1.0, ("C1",)
+        )
+        negative = px.XauNewsItem(
+            "b", "NEWS", ORIGIN - 100, ORIGIN - 90, -10.0, 1.0, ("C1",)
+        )
+        pillar = px.XauNewsPillar()
+        forward = pillar.evaluate(
+            cutoff_epoch=ORIGIN, news_items=[positive, negative]
+        )
+        reverse = pillar.evaluate(
+            cutoff_epoch=ORIGIN, news_items=[negative, positive]
+        )
+        self.assertEqual(forward.delta_bps, 0.0)
+        self.assertEqual(reverse.delta_bps, 0.0)
+        herat_old = ph.HeratNewsItem(
+            item_id="h",
+            effective_epoch=ORIGIN - 100,
+            observed_epoch=ORIGIN - 90,
+            direction_bps=20.0,
+            confidence=1.0,
+        )
+        herat_denied = ph.HeratNewsItem(
+            item_id="h",
+            effective_epoch=ORIGIN - 100,
+            observed_epoch=ORIGIN - 80,
+            direction_bps=20.0,
+            confidence=1.0,
+            denied=True,
+            lifecycle_state="DENIED",
+        )
+        herat_output = ph.HeratNewsPillar().evaluate(
+            cutoff_epoch=ORIGIN, news_items=[herat_old, herat_denied]
+        )
+        self.assertEqual(herat_output.delta_bps, 0.0)
+        self.assertEqual(herat_output.meta["denied_count"], 1)
+
+    def test_closed_tehran_time_pillar_zero_even_with_rich_regime_and_sr_resample_causality(self):
+        closed = int(
+            datetime(2026, 12, 18, 15, 0, tzinfo=TEHRAN_TZ).timestamp()
+        )
+        timeline = pa.AbshodehTimePillar().evaluate(
+            origin_epoch=closed,
+            time_mode="both",
+            time_of_day_bias_bps=5.0,
+            bubble_regime="RICH",
+        )
+        self.assertEqual(timeline.meta["venue_status"], "CLOSED")
+        self.assertEqual(timeline.meta["center_bps"], 0.0)
+        self.assertEqual(timeline.delta_bps, 0.0)
+        bars = make_abshodeh_bars()
+        future_level = pa.SrLevel(
+            "future-level",
+            100000.0,
+            formed_epoch=ORIGIN + 500,
+            known_epoch=ORIGIN + 500,
+        )
+        causal_level = pa.SrLevel(
+            "causal-level",
+            100000.0,
+            formed_epoch=ORIGIN - 500,
+            known_epoch=ORIGIN - 400,
+            sr_states=("SUPPORT_HOLD",),
+        )
+        technical = pa.AbshodehTechnicalPillar().evaluate(
+            cutoff_epoch=ORIGIN,
+            bars=bars,
+            levels=[future_level, causal_level],
+        )
+        self.assertEqual(technical.meta["future_levels_filtered"], 1)
+        self.assertEqual(technical.meta["missing"], "NONE")
+        self.assertIn("abshodeh_level:causal-level", technical.evidence_ids)
+        self.assertNotIn("abshodeh_level:future-level", technical.evidence_ids)
+        with self.assertRaises(ValueError):
+            pa.SrLevel("bad", 100000.0, formed_epoch=-1)
+
+        def make_bar(epoch: int) -> px.XauBar:
+            return px.XauBar(epoch, 100.0, 101.0, 99.0, 100.0, 900)
+
+        epochs = [900, 1800, 2700, 3600, 4500, 5400, 6300, 8100, 9000, 9900, 10800]
+        resampled = px._resample([make_bar(epoch) for epoch in epochs], 3600)
+        self.assertEqual(
+            [bar.bar_close_epoch for bar in resampled], [3600, 10800]
+        )
+        for bar in resampled:
+            self.assertEqual(bar.bar_seconds, 3600)
+            self.assertEqual(bar.bar_close_epoch % 3600, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
 

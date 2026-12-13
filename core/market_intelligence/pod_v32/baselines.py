@@ -488,6 +488,7 @@ class HeratBaselineH0:
             "consumed_components": consumed,
             "excluded_components": tuple(sorted(excluded)),
             "structural_weights": {},
+            "shared_usdt_branches": (),
         }
         if window.status == STATUS_CLOSED:
             telemetry.update(
@@ -525,9 +526,12 @@ class HeratBaselineH0:
                 support=0,
                 telemetry=telemetry,
             )
-        shared_overlap = any(
-            components[name].uses_shared_usdt for name in consumed
-        ) and {"ta", "pattern_usdt"} <= set(consumed)
+        # ``P1-11``: any two consumed branches that share the USDT impulse must
+        # be trimmed, not just the literal ``ta + pattern_usdt`` pair.
+        shared_usdt_branches = tuple(
+            name for name in consumed if components[name].uses_shared_usdt
+        )
+        shared_overlap = len(shared_usdt_branches) >= 2
         if len(consumed) == 1:
             mode = FUSION_SINGLE_BRANCH
             weights = {consumed[0]: 1.0}
@@ -550,6 +554,7 @@ class HeratBaselineH0:
             sigma_bps=sigma,
             structural_weights={name: weights[name] for name in consumed},
             shared_usdt_overlap=shared_overlap,
+            shared_usdt_branches=shared_usdt_branches,
             status=mode,
         )
         return _emit(

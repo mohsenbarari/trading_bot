@@ -50,7 +50,16 @@ _NEWLY_MINED_STATES = frozenset(
 )
 
 _REQUIRED_COLUMNS = ("pattern_id", "horizon", "rule_json", "lifecycle_state")
-_OPTIONAL_COLUMNS = ("rule_hash", "parent_lineage", "availability_date", "level")
+_OPTIONAL_COLUMNS = (
+    "rule_hash",
+    "parent_lineage",
+    "availability_date",
+    "level",
+    "first_fold_discovered",
+    "folds_validated",
+    "created_at_utc",
+)
+_RETIRED_STATES = frozenset({"RETIRED", "ARCHIVED", "DELETED", "DEPRECATED", "DEAD"})
 
 
 class PatternMigrationError(ValueError):
@@ -155,6 +164,12 @@ class PatternMigrationReport:
 
         return sum(self.by_horizon[bucket] for bucket in HORIZON_BUCKETS)
 
+    @property
+    def economic_union_total(self) -> int:
+        """Distinct economic patterns keyed by (pattern_id, horizon)."""
+
+        return len({(entry.key.pattern_id, entry.key.horizon) for entry in self.entries})
+
     def __post_init__(self) -> None:
         object.__setattr__(
             self,
@@ -254,6 +269,54 @@ def _load_registry(path: Path) -> tuple[dict[PatternMigrationKey, _RegistryRecor
             raise PatternMigrationError(
                 "MISSING_COLUMNS", f"{path} lacks {missing}"
             )
+        # ``P1-07``: optional real lineage table.  When present the parent
+        # relationship is read deterministically instead of guessed.
+        lineage_by_child: dict[str, str] = {}
+        lineage_table = connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' "
+            "AND name = 'pattern_lineage'"
+        ).fetchone()
+        if lineage_table is not None:
+            lineage_columns = {
+                row[1]
+                for row in connection.execute("PRAGMA table_info(pattern_lineage)")
+            }
+            if "child_pattern_id" in lineage_columns and (
+                "parent_pattern_id" in lineage_columns
+            ):
+                role_candidates = [
+                    candidate
+                    for candidate in ("role", "relation_type", "relation", "rel")
+                    if candidate in lineage_columns
+                ]
+                selected_lineage = ["child_pattern_id", "parent_pattern_id"] + role_candidates
+                lineage_rows = connection.execute(
+                    f"SELECT {', '.join(selected_lineage)} FROM pattern_lineage"
+                ).fetchall()
+                ordered_rows: list[tuple[str, str, str]] = []
+                for raw in lineage_rows:
+                    child_val = str(raw[0]).strip() if raw[0] is not None else ""
+                    parent_val = str(raw[1]).strip() if raw[1] is not None else ""
+                    role_val = ""
+                    for extra_val in raw[2:]:
+                        if extra_val is not None and str(extra_val).strip():
+                            role_val = str(extra_val).strip()
+                            break
+                    ordered_rows.append((child_val, parent_val, role_val))
+                ordered_lineage = sorted(ordered_rows)
+                tokens_by_child: dict[str, list[str]] = {}
+                for child, parent, role in ordered_lineage:
+                    if not child or not parent:
+                        continue
+                    token = f"{role}:{parent}" if role else parent
+                    values_for_child = tokens_by_child.setdefault(child, [])
+                    if token not in values_for_child:
+                        values_for_child.append(token)
+                lineage_by_child = {
+                    child: "|".join(sorted(tokens))
+                    for child, tokens in tokens_by_child.items()
+                    if tokens
+                }
         selected = list(_REQUIRED_COLUMNS) + [
             name for name in _OPTIONAL_COLUMNS if name in columns
         ]
@@ -285,16 +348,27 @@ def _load_registry(path: Path) -> tuple[dict[PatternMigrationKey, _RegistryRecor
                 rule_hash = sha256(
                     canonical_json(rule).encode("utf-8")
                 ).hexdigest()
-            parent = (
-                row["parent_lineage"]
-                if "parent_lineage" in columns
-                else None
-            )
-            availability = (
-                row["availability_date"]
-                if "availability_date" in columns
-                else None
-            )
+            parent: Any = None
+            if "parent_lineage" in columns and row["parent_lineage"] not in (None, ""):
+                parent = row["parent_lineage"]
+            else:
+                parent = lineage_by_child.get(pattern_id.strip())
+            availability: Any = None
+            if "availability_date" in columns and row["availability_date"] not in (
+                None,
+                "",
+            ):
+                availability = row["availability_date"]
+            elif "created_at_utc" in columns and row["created_at_utc"] not in (
+                None,
+                "",
+            ):
+                availability = row["created_at_utc"]
+            elif (
+                "first_fold_discovered" in columns
+                and row["first_fold_discovered"] is not None
+            ):
+                availability = f"fold:{row['first_fold_discovered']}"
             level = row["level"] if "level" in columns else None
             key = PatternMigrationKey(
                 pattern_id=pattern_id.strip(),
@@ -416,11 +490,15 @@ def reconcile_pattern_registries(
         rule_family = _rule_family(level, rule)
         is_shared = key in shared
         aliased = len(alias_index[(key.pattern_id, key.horizon)]) > 1
-        if is_shared:
-            disposition = DISPOSITION_ACTIVE_MAPPED
-        elif aliased:
+        # ``P1-07``: a key that is retired in *every* containing source keeps a
+        # retired audit trail even when it is also shared between registries.
+        has_active = any(state in _ACTIVE_STATES for state in states)
+        all_retired = bool(states) and all(
+            state in _RETIRED_STATES for state in states
+        )
+        if aliased and not all_retired:
             disposition = DISPOSITION_MERGED_ALIAS
-        elif any(state in _ACTIVE_STATES for state in states):
+        elif has_active:
             disposition = DISPOSITION_ACTIVE_MAPPED
         else:
             disposition = DISPOSITION_RETIRED_WITH_AUDIT_TRAIL

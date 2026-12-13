@@ -25,13 +25,16 @@ from .pillars_xau import (
     VALIDITY_VALID,
     PillarBundle,
     PillarContribution,
+    _aggregate_news_causes,
     _clip,
     _coerce_xau_bar,
+    _expand_deletion_targets,
     _freeze_str_tuple,
     _mean,
     _require_finite,
     _require_int,
     _resample,
+    _resolve_latest_news_items,
     _std,
     _trim_common_causes,
     _validate_deletion_mode,
@@ -463,6 +466,7 @@ class HeratNewsItem:
     region: str = "IRAN"
     denied: bool = False
     lifecycle_state: str = "ANNOUNCED"
+    revisions: int = 0
 
     def __post_init__(self) -> None:
         if not isinstance(self.item_id, str) or not self.item_id:
@@ -485,6 +489,7 @@ class HeratNewsItem:
             raise ValueError("region must be IRAN, REGIONAL or GLOBAL")
         if not isinstance(self.denied, bool):
             raise TypeError("denied must be a bool")
+        _require_int(self.revisions, "revisions", min_value=0)
 
 
 @dataclass(frozen=True)
@@ -522,6 +527,7 @@ def _coerce_herat_news(item: Any) -> HeratNewsItem:
             region=item.get("region", "IRAN"),
             denied=item.get("denied", False),
             lifecycle_state=item.get("lifecycle_state", "ANNOUNCED"),
+            revisions=item.get("revisions", 0),
         )
     raise TypeError("news items must be HeratNewsItem or mappings")
 
@@ -555,19 +561,24 @@ class HeratNewsPillar:
     ) -> PillarContribution:
         _require_int(cutoff_epoch, "cutoff_epoch", min_value=0)
         _validate_deletion_mode(deletion_mode)
-        denied_count = 0
-        visible: list[HeratNewsItem] = []
+        as_of: list[HeratNewsItem] = []
         for item in map(_coerce_herat_news, news_items):
             if item.effective_epoch > cutoff_epoch or item.observed_epoch > cutoff_epoch:
                 continue
-            if item.denied or item.lifecycle_state in (
+            as_of.append(item)
+
+        def _is_denied(item: HeratNewsItem) -> bool:
+            return item.denied or item.lifecycle_state in (
                 "DENIED",
                 "CANCELLED",
                 "EXPIRED",
-            ):
-                denied_count += 1
-                continue
-            visible.append(item)
+            )
+
+        # ``P1-13``: latest revision per item wins; a denial cancels positives.
+        resolved, denied_count = _resolve_latest_news_items(
+            as_of, is_denied=_is_denied
+        )
+        visible = [item for item in resolved if not _is_denied(item)]
         tape = sorted(
             (
                 response
@@ -594,31 +605,26 @@ class HeratNewsPillar:
             ),
             0.0,
         )
-        cause_best: dict[str, float] = {}
-        uncaused: list[float] = []
-        causes: set[str] = set()
-        for item in visible:
-            weighted = _clip(item.direction_bps, -30.0, 30.0) * item.confidence
-            if item.common_cause_ids:
-                for cause in item.common_cause_ids:
-                    causes.add(cause)
-                    if abs(weighted) > abs(cause_best.get(cause, 0.0)):
-                        cause_best[cause] = weighted
-            else:
-                uncaused.append(weighted)
-        delta = math.fsum(cause_best.values()) + math.fsum(uncaused)
+        entries = [
+            (
+                _clip(item.direction_bps, -30.0, 30.0) * item.confidence,
+                item.common_cause_ids,
+            )
+            for item in visible
+        ]
+        delta, dispersion, causes, _ = _aggregate_news_causes(entries)
         if herat_direct != 0.0 and delta != 0.0:
             if (herat_direct > 0.0) == (delta > 0.0):
                 delta *= 1.15
             else:
                 delta *= 0.75
         delta += _clip(usdt_irt * 0.1, -5.0, 5.0)
-        dispersion = list(cause_best.values()) + uncaused
         sigma = _clip(_std(dispersion) + 9.0, 4.0, 60.0)
         tape_causes: set[str] = set()
         for response in tape:
             tape_causes.update(response.common_cause_ids)
-        protective = sorted(causes & tape_causes)
+        causes_tuple = tuple(causes)
+        protective = sorted(set(causes_tuple) & tape_causes)
         if protective:
             sigma = _clip(
                 sigma * (1.0 + 0.15 * min(2, len(protective))), 4.0, 90.0
@@ -634,7 +640,7 @@ class HeratNewsPillar:
             delta_bps=_clip(delta, -MAX_HERAT_PILLAR_BPS, MAX_HERAT_PILLAR_BPS),
             sigma_bps=sigma,
             evidence_ids=evidence,
-            common_cause_ids=tuple(sorted(causes)),
+            common_cause_ids=causes_tuple,
             participates_in_directional_vote=True,
             available=bool(visible or tape),
             validity=VALIDITY_VALID if visible else VALIDITY_UNAVAILABLE,
@@ -886,6 +892,15 @@ def evaluate_herat_pillars(
         raise ContractViolation(
             "DELETION_MODE_REQUIRED", "removals require an explicit deletion_mode"
         )
+    # ``P1-12``: family deletion also removes every transitive descendant.
+    disabled = _expand_deletion_targets(contributions, disabled, deletion_mode)
+    effective_removed_branches = set(removed_branches)
+    if deletion_mode == DELETE_FAMILY_AND_DESCENDANTS:
+        effective_removed_branches |= {
+            branch
+            for branch, pillar_id in HERAT_BRANCH_TO_PILLAR.items()
+            if pillar_id in disabled
+        }
     processed: list[PillarContribution] = []
     for contribution in contributions:
         if contribution.target != TARGET_HERAT:
@@ -898,19 +913,44 @@ def evaluate_herat_pillars(
         else:
             processed.append(contribution)
     trimmed = _trim_common_causes(processed)
-    h0_p50, h0_sigma = _h0_components(h0_components)
+    # ``P1-11``/``P1-12``: H0 must drop the removed branches before weighting.
+    active_h0 = {
+        branch: component
+        for branch, component in (h0_components or {}).items()
+        if branch not in effective_removed_branches
+    }
+    h0_p50, h0_sigma = _h0_components(active_h0)
     combined_delta = _clip(math.fsum(trimmed.values()), -60.0, 60.0)
-    combined_sigma = _clip(
-        math.sqrt(math.fsum(item.sigma_bps ** 2 for item in processed)),
-        1.0,
-        120.0,
+    active_sigmas = [
+        item.sigma_bps
+        for item in processed
+        if item.available and item.validity != VALIDITY_UNAVAILABLE
+    ]
+    combined_sigma = (
+        0.0
+        if not active_sigmas
+        else _clip(
+            math.sqrt(math.fsum(sigma ** 2 for sigma in active_sigmas)),
+            1.0,
+            120.0,
+        )
     )
     branch_removals: dict[str, float] = {}
     for branch, pillar_id in HERAT_BRANCH_TO_PILLAR.items():
         remaining = math.fsum(
             value for key, value in trimmed.items() if key != pillar_id
         )
-        branch_removals[branch] = _clip(h0_p50 + remaining, -120.0, 120.0)
+        # Removing a branch must remove its H0 leg *and* its residual leg.
+        branch_h0_p50, _ = _h0_components(
+            {
+                key: value
+                for key, value in active_h0.items()
+                if key != branch
+            }
+        )
+        branch_removals[branch] = _clip(
+            branch_h0_p50 + remaining, -120.0, 120.0
+        )
     return HeratPillarBundle(
         contributions={item.pillar_id: item for item in processed},
         h0_p50_bps=h0_p50,

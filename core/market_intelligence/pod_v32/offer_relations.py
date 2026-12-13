@@ -110,6 +110,10 @@ class OfferRelationQuote:
     effective_known_epoch: int
     source_sequence: int = 0
     event_id: str = ""
+    quantity: float = 1.0
+    submarket: str = "SPOT"
+    paper_kind: str = "PAPER_NORMAL"
+    conditional: bool = False
 
     def __post_init__(self) -> None:
         for name in ("occurred_epoch", "effective_known_epoch", "source_sequence"):
@@ -126,6 +130,24 @@ class OfferRelationQuote:
             raise TypeError("price_toman must be numeric")
         if not isinstance(self.event_id, str):
             raise TypeError("event_id must be a string")
+        # ``P1-04``: quantity, submarket, paper kind and conditionality are
+        # carried losslessly through to the engine adapter.
+        if isinstance(self.quantity, bool) or not isinstance(
+            self.quantity, (int, float)
+        ):
+            raise TypeError("quantity must be numeric")
+        quantity = float(self.quantity)
+        if not math.isfinite(quantity):
+            raise ValueError("quantity must be finite")
+        if quantity < 0.0:
+            raise ValueError("quantity must be >= 0")
+        object.__setattr__(self, "quantity", quantity)
+        if not isinstance(self.submarket, str):
+            raise TypeError("submarket must be a string")
+        if not isinstance(self.paper_kind, str):
+            raise TypeError("paper_kind must be a string")
+        if not isinstance(self.conditional, bool):
+            raise TypeError("conditional must be a bool")
 
 
 @dataclass(frozen=True)
@@ -155,6 +177,18 @@ class OfferTransitionEvent:
     extrema_motion: str | None
     observed_extrema_gap: float | None
     invalid_price: bool = False
+    # ``P1-04``: lossless provenance fields appended after ``invalid_price`` so
+    # every existing positional construction stays byte-compatible.
+    event_id: str = ""
+    effective_known_epoch: int | None = None
+    source_sequence: int = 0
+    quantity: float = 1.0
+    submarket: str = "SPOT"
+    paper_kind: str = "PAPER_NORMAL"
+    conditional: bool = False
+    gap_previous: float | None = None
+    opposite_event_id: str | None = None
+    prior_same_event_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -165,21 +199,64 @@ class _QuotePoint:
     event_id: str
 
 
-def _coerce_relation_quote(
-    quote: "OfferRelationQuote | Mapping[str, Any]",
-) -> OfferRelationQuote:
+def _coerce_relation_quote(quote: Any) -> OfferRelationQuote:
+    """Accept the typed quote, a mapping, or any object with the core fields.
+
+    ``P1-04``: ``offer_intake.IntakeApplication`` / ``QuoteDelivery`` expose
+    ``occurred_epoch``, ``side`` and ``price_toman`` but nothing else, so the
+    adapter fills submarket (``market_class`` fallback), quantity, paper kind,
+    conditionality and knowledge/sequence/event metadata with safe defaults.
+    """
+
     if isinstance(quote, OfferRelationQuote):
         return quote
-    if not isinstance(quote, Mapping):
-        raise TypeError("quote must be an OfferRelationQuote or mapping")
-    occurred = quote["occurred_epoch"]
+    if isinstance(quote, Mapping):
+        occurred = quote["occurred_epoch"]
+        return OfferRelationQuote(
+            occurred_epoch=occurred,
+            side=quote["side"],
+            price_toman=quote.get("price_toman", quote.get("price")),
+            effective_known_epoch=quote.get("effective_known_epoch", occurred),
+            source_sequence=quote.get("source_sequence", 0),
+            event_id=str(quote.get("event_id", "")),
+            quantity=quote.get("quantity", 1.0),
+            submarket=quote.get("submarket")
+            or quote.get("market_class")
+            or "SPOT",
+            paper_kind=quote.get("paper_kind") or "PAPER_NORMAL",
+            conditional=(
+                False
+                if quote.get("conditional") is None
+                else quote.get("conditional")
+            ),
+        )
+    occurred = getattr(quote, "occurred_epoch", None)
+    if occurred is None:
+        raise TypeError(
+            "quote must be an OfferRelationQuote, mapping or object with "
+            "occurred_epoch/side/price_toman"
+        )
+    price = getattr(quote, "price_toman", None)
+    if price is None:
+        price = getattr(quote, "price", None)
+    quantity = getattr(quote, "quantity", None)
     return OfferRelationQuote(
         occurred_epoch=occurred,
-        side=quote["side"],
-        price_toman=quote.get("price_toman", quote.get("price")),
-        effective_known_epoch=quote.get("effective_known_epoch", occurred),
-        source_sequence=quote.get("source_sequence", 0),
-        event_id=quote.get("event_id", ""),
+        side=getattr(quote, "side"),
+        price_toman=price,
+        effective_known_epoch=getattr(quote, "effective_known_epoch", occurred)
+        if getattr(quote, "effective_known_epoch", None) is not None
+        else occurred,
+        source_sequence=getattr(quote, "source_sequence", 0) or 0,
+        event_id=str(getattr(quote, "event_id", "") or ""),
+        quantity=quantity if quantity is not None else 1.0,
+        submarket=str(
+            getattr(quote, "submarket", None)
+            or getattr(quote, "market_class", None)
+            or "SPOT"
+        ),
+        paper_kind=str(getattr(quote, "paper_kind", "PAPER_NORMAL") or "PAPER_NORMAL"),
+        conditional=getattr(quote, "conditional", False),
     )
 
 
@@ -225,8 +302,14 @@ class OfferRelationTracker:
             1: deque(),
             -1: deque(),
         }
-        self._history: dict[int, list[tuple[int, float]]] = {1: [], -1: []}
-        self._side_counts: dict[int, int] = {1: 0, -1: 0}
+        # ``P1-04``: every window accumulator is a bounded deque pruned in
+        # ``_expire`` so long-lived trackers cannot grow without limit.
+        self._history: dict[int, deque[tuple[int, float]]] = {
+            1: deque(),
+            -1: deque(),
+        }
+        self._side_epochs: dict[int, deque[int]] = {1: deque(), -1: deque()}
+        self._inverted_window: deque[tuple[int, bool]] = deque()
         self._events = 0
         self._inverted_events = 0
         self._inverted_elapsed = 0
@@ -253,6 +336,18 @@ class OfferRelationTracker:
             point = self._latest[side]
             if point is not None and now - point.occurred_epoch > ttl:
                 self._latest[side] = None
+        # Contact history outlives the reference TTL by ``contact_ttl_seconds``.
+        history_ttl = max(self.config.contact_ttl_seconds, ttl)
+        for side in (1, -1):
+            history = self._history[side]
+            while history and now - history[0][0] > history_ttl:
+                history.popleft()
+            epochs = self._side_epochs[side]
+            while epochs and now - epochs[0] > ttl:
+                epochs.popleft()
+        inverted_ttl = max(300, ttl)
+        while self._inverted_window and now - self._inverted_window[0][0] > inverted_ttl:
+            self._inverted_window.popleft()
 
 
     # -- reference 1: latest fresh quote per side --------------------------
@@ -407,6 +502,13 @@ class OfferRelationTracker:
                 extrema_motion=None,
                 observed_extrema_gap=None,
                 invalid_price=True,
+                event_id=quote.event_id,
+                effective_known_epoch=quote.effective_known_epoch,
+                source_sequence=quote.source_sequence,
+                quantity=quote.quantity,
+                submarket=quote.submarket,
+                paper_kind=quote.paper_kind,
+                conditional=quote.conditional,
             )
         sign = SIDE_SIGN[quote.side]
         if self.config.expiry_before_reference:
@@ -425,7 +527,7 @@ class OfferRelationTracker:
             if now - contact_epoch <= self.config.contact_ttl_seconds
             and abs(contact_price - price) <= self.eps
         )
-        distinct_opposing = self._side_counts[-sign]
+        distinct_opposing = len(self._side_epochs[-sign])
         causal_age = (
             now - opposite.occurred_epoch if opposite is not None else None
         )
@@ -439,6 +541,8 @@ class OfferRelationTracker:
             self._events += 1
             # Raw bid-minus-ask: a positive value means the book is inverted.
             self._inverted_state = spread_after > 0.0
+            # ``P1-04``: the bounded window keeps only evaluated observations.
+            self._inverted_window.append((now, self._inverted_state))
             if self._inverted_state:
                 self._inverted_events += 1
         else:
@@ -469,7 +573,10 @@ class OfferRelationTracker:
             distinct_opposing_updates=distinct_opposing,
             inverted_elapsed_sec=self._inverted_elapsed,
             inverted_event_share=(
-                self._inverted_events / self._events if self._events else 0.0
+                sum(1 for _, inverted in self._inverted_window if inverted)
+                / len(self._inverted_window)
+                if self._inverted_window
+                else 0.0
             ),
             extrema_state_prev=extrema["prev"],
             extrema_state_curr=extrema["curr"],
@@ -477,6 +584,20 @@ class OfferRelationTracker:
             extrema_motion=extrema["motion"],
             observed_extrema_gap=extrema["observed_extrema_gap"],
             invalid_price=False,
+            event_id=quote.event_id,
+            effective_known_epoch=quote.effective_known_epoch,
+            source_sequence=quote.source_sequence,
+            quantity=quote.quantity,
+            submarket=quote.submarket,
+            paper_kind=quote.paper_kind,
+            conditional=quote.conditional,
+            gap_previous=reference["g0"],
+            opposite_event_id=(
+                opposite.event_id if opposite is not None else None
+            ),
+            prior_same_event_id=(
+                prior_same.event_id if prior_same is not None else None
+            ),
         )
         point = _QuotePoint(
             occurred_epoch=now,
@@ -486,7 +607,7 @@ class OfferRelationTracker:
         )
         self._latest[sign] = point
         self._history[sign].append((now, price))
-        self._side_counts[sign] += 1
+        self._side_epochs[sign].append(now)
         queue = self._book[sign]
         while queue and sign * queue[-1].price_toman <= sign * price:
             queue.pop()

@@ -125,6 +125,35 @@ def _capabilities():
     )
 
 
+def _expand_deletion_targets(
+    contributions: Sequence["PillarContribution"],
+    initial: Iterable[str],
+    deletion_mode: str | None,
+) -> set[str]:
+    """Transitive closure of deletion targets under family deletion.
+
+    ``P1-12``: deleting a family must also delete every downstream consumer it
+    feeds.  Other deletion modes return the explicit target set unchanged.
+    """
+
+    targets = {str(item) for item in initial}
+    if deletion_mode != DELETE_FAMILY_AND_DESCENDANTS:
+        return targets
+    by_id = {contribution.pillar_id: contribution for contribution in contributions}
+    changed = True
+    while changed:
+        changed = False
+        for pillar_id in tuple(targets):
+            contribution = by_id.get(pillar_id)
+            if contribution is None:
+                continue
+            for downstream in contribution.downstream_ids:
+                if downstream not in targets:
+                    targets.add(downstream)
+                    changed = True
+    return targets
+
+
 @dataclass(frozen=True)
 class PillarContribution:
     """One typed pillar residual contribution convertible to a ``PodMessage``."""
@@ -218,7 +247,8 @@ class PillarContribution:
                 pillar_id=self.pillar_id,
                 target=self.target,
                 delta_bps=0.0,
-                sigma_bps=self.sigma_bps,
+                # ``P1-12``: family deletion removes the structural scale too.
+                sigma_bps=0.0,
                 evidence_ids=(),
                 common_cause_ids=(),
                 participates_in_directional_vote=self.participates_in_directional_vote,
@@ -446,22 +476,44 @@ def _coerce_xau_bar(bar: Any) -> XauBar:
 
 
 def _resample(bars: Sequence[XauBar], seconds: int) -> tuple[XauBar, ...]:
-    """Resample a closed-bar stream into a coarser timeframe deterministically."""
+    """Resample a closed-bar stream into a coarser timeframe deterministically.
+
+    ``P1-14``: bars are deduplicated by close epoch and grouped by a fixed clock
+    bucket.  A bucket that is missing any expected sub-bar is dropped instead of
+    sliding subsequent hours across the data gap.
+    """
 
     ordered = sorted(bars, key=lambda bar: bar.bar_close_epoch)
     if not ordered:
         return ()
-    if ordered[0].bar_seconds >= seconds:
-        return tuple(ordered)
+    deduped: dict[int, XauBar] = {}
+    for bar in ordered:
+        deduped[bar.bar_close_epoch] = bar
+    ordered = [deduped[stamp] for stamp in sorted(deduped)]
     base = max(1, ordered[0].bar_seconds)
+    if base >= seconds:
+        return tuple(ordered)
     chunk = max(1, seconds // base)
     if chunk == 1:
         return tuple(ordered)
+    buckets: dict[int, list[XauBar]] = {}
+    bucket_order: list[int] = []
+    for bar in ordered:
+        bucket = (
+            (bar.bar_close_epoch - 1) // seconds
+            if bar.bar_close_epoch > 0
+            else 0
+        )
+        if bucket not in buckets:
+            buckets[bucket] = []
+            bucket_order.append(bucket)
+        buckets[bucket].append(bar)
     resampled: list[XauBar] = []
-    for start in range(0, len(ordered), chunk):
-        group = ordered[start : start + chunk]
+    for bucket in bucket_order:
+        group = buckets[bucket]
         if len(group) < chunk:
-            break
+            # Incomplete bucket: drop it, never slide across the gap.
+            continue
         resampled.append(
             XauBar(
                 bar_close_epoch=group[-1].bar_close_epoch,
@@ -596,6 +648,7 @@ class XauNewsItem:
     denied: bool = False
     priced_in: bool = False
     lifecycle_state: str = "ANNOUNCED"
+    revisions: int = 0
 
     def __post_init__(self) -> None:
         if not isinstance(self.item_id, str) or not self.item_id:
@@ -619,6 +672,99 @@ class XauNewsItem:
         for name in ("denied", "priced_in"):
             if not isinstance(getattr(self, name), bool):
                 raise TypeError(f"{name} must be a bool")
+        _require_int(self.revisions, "revisions", min_value=0)
+
+
+def _resolve_latest_news_items(
+    items: Sequence[Any], *, is_denied: Any
+) -> tuple[list[Any], int]:
+    """Keep only the latest revision of every ``item_id`` (input-order free).
+
+    ``P1-13``: revisions, observation/effective clocks and denial status form a
+    deterministic latest-wins tuple, so a newer ``DENIED``/``CANCELLED``/
+    ``EXPIRED`` record for an ``item_id`` cancels every earlier positive record.
+    """
+
+    chosen: dict[str, tuple[tuple[Any, ...], Any]] = {}
+    for item in items:
+        item_id = str(getattr(item, "item_id", "") or "")
+        key = (
+            int(getattr(item, "revisions", 0) or 0),
+            int(getattr(item, "observed_epoch", 0) or 0),
+            int(getattr(item, "effective_epoch", 0) or 0),
+            1 if is_denied(item) else 0,
+            # Final deterministic tie-break keeps exact ties input-order free.
+            str(getattr(item, "direction_bps", 0.0)),
+            str(getattr(item, "confidence", 0.0)),
+            tuple(str(cause) for cause in getattr(item, "common_cause_ids", ())),
+        )
+        current = chosen.get(item_id)
+        if current is None or key > current[0]:
+            chosen[item_id] = (key, item)
+    resolved = [chosen[item_id][1] for item_id in sorted(chosen)]
+    denied_count = sum(1 for item in resolved if is_denied(item))
+    return resolved, denied_count
+
+
+def _aggregate_news_causes(
+    entries: Sequence[tuple[float, tuple[str, ...]]]
+) -> tuple[float, list[float], tuple[str, ...], tuple[str, ...]]:
+    """Union-Find cause clustering that can never double-count one news item.
+
+    ``P1-13``: entries sharing any ``common_cause_id`` form one connected
+    component.  An item carrying ``("C1", "C2")`` is a single cluster of size
+    one, so its weight is counted exactly once.  Each component uses the largest
+    positive plus the most negative weight, making the aggregate fully
+    permutation-invariant:
+    ``[+10, +10] -> 10``, ``[+10, -10] -> 0``, ``[-10, +10] -> 0``.
+    """
+
+    count = len(entries)
+    if count == 0:
+        return 0.0, [], (), ()
+    parent = list(range(count))
+
+    def find(index: int) -> int:
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    def union(left: int, right: int) -> None:
+        left_root = find(left)
+        right_root = find(right)
+        if left_root != right_root:
+            parent[max(left_root, right_root)] = min(left_root, right_root)
+
+    first_with_cause: dict[str, int] = {}
+    all_causes: set[str] = set()
+    cause_counts: dict[str, int] = {}
+    for index, (_, causes) in enumerate(entries):
+        for cause in causes:
+            all_causes.add(cause)
+            cause_counts[cause] = cause_counts.get(cause, 0) + 1
+            if cause in first_with_cause:
+                union(index, first_with_cause[cause])
+            else:
+                first_with_cause[cause] = index
+    components: dict[int, list[int]] = {}
+    for index in range(count):
+        components.setdefault(find(index), []).append(index)
+    comp_values: list[float] = []
+    for root in sorted(components, key=lambda key: min(components[key])):
+        weights = [entries[index][0] for index in components[root]]
+        positive = max((weight for weight in weights if weight > 0.0), default=0.0)
+        negative = min((weight for weight in weights if weight < 0.0), default=0.0)
+        comp_values.append(positive + negative)
+    joined = tuple(
+        sorted(cause for cause, tally in cause_counts.items() if tally > 1)
+    )
+    return (
+        math.fsum(comp_values),
+        comp_values,
+        tuple(sorted(all_causes)),
+        joined,
+    )
 
 
 class XauNewsPillar:
@@ -644,6 +790,7 @@ class XauNewsPillar:
             denied=item.get("denied", False),
             priced_in=item.get("priced_in", False),
             lifecycle_state=item.get("lifecycle_state", "ANNOUNCED"),
+            revisions=item.get("revisions", 0),
         )
 
     def evaluate(
@@ -665,37 +812,41 @@ class XauNewsPillar:
         denied_count = 0
         priced_in_count = 0
         future_count = 0
-        visible: list[XauNewsItem] = []
+        as_of: list[XauNewsItem] = []
         for item in candidates:
             if item.effective_epoch > cutoff_epoch or item.observed_epoch > cutoff_epoch:
                 future_count += 1
                 continue
-            if item.denied or item.lifecycle_state in (
+            as_of.append(item)
+
+        def _is_denied(item: XauNewsItem) -> bool:
+            return item.denied or item.lifecycle_state in (
                 "DENIED",
                 "CANCELLED",
                 "EXPIRED",
-            ):
-                denied_count += 1
+            )
+
+        # ``P1-13``: resolve revisions first so a newer denial cancels earlier
+        # positive records of the same ``item_id``.
+        resolved, denied_count = _resolve_latest_news_items(
+            as_of, is_denied=_is_denied
+        )
+        visible: list[XauNewsItem] = []
+        for item in resolved:
+            if _is_denied(item):
                 continue
             if item.priced_in:
                 priced_in_count += 1
                 continue
             visible.append(item)
-        cause_best: dict[str, float] = {}
-        uncaused: list[float] = []
-        causes: set[str] = set()
-        for item in visible:
-            weighted = _clip(item.direction_bps, -30.0, 30.0) * item.confidence
-            if item.common_cause_ids:
-                for cause in item.common_cause_ids:
-                    causes.add(cause)
-                    previous = cause_best.get(cause, 0.0)
-                    if abs(weighted) > abs(previous):
-                        cause_best[cause] = weighted
-            else:
-                uncaused.append(weighted)
-        delta = math.fsum(cause_best.values()) + math.fsum(uncaused)
-        dispersion = [value for value in cause_best.values()] + uncaused
+        entries = [
+            (
+                _clip(item.direction_bps, -30.0, 30.0) * item.confidence,
+                item.common_cause_ids,
+            )
+            for item in visible
+        ]
+        delta, dispersion, causes, _ = _aggregate_news_causes(entries)
         sigma = _clip(_std(dispersion) + 8.0, 4.0, 60.0)
         evidence = tuple(f"xau_news:{item.source}:{item.item_id}" for item in visible)
         contribution = PillarContribution(
@@ -704,7 +855,7 @@ class XauNewsPillar:
             delta_bps=_clip(delta, -MAX_XAU_PILLAR_BPS, MAX_XAU_PILLAR_BPS),
             sigma_bps=sigma,
             evidence_ids=evidence,
-            common_cause_ids=tuple(sorted(causes)),
+            common_cause_ids=causes,
             participates_in_directional_vote=True,
             available=bool(visible),
             validity=VALIDITY_VALID if visible else VALIDITY_UNAVAILABLE,
@@ -743,16 +894,30 @@ def evaluate_xau_pillars(
                 "DESK_TARGET_MISMATCH",
                 f"{contribution.pillar_id!r} is not a {TARGET_XAU} pillar",
             )
-        if contribution.pillar_id in removed:
+    targets = _expand_deletion_targets(
+        (technical, news), removed, deletion_mode
+    )
+    for contribution in (technical, news):
+        if contribution.pillar_id in targets:
             contributions.append(contribution.disabled(deletion_mode))
         else:
             contributions.append(contribution)
     trimmed = _trim_common_causes(contributions)
     combined_delta = _clip(math.fsum(trimmed.values()), -60.0, 60.0)
-    combined_sigma = _clip(
-        math.sqrt(math.fsum(item.sigma_bps ** 2 for item in contributions)),
-        1.0,
-        120.0,
+    # ``P1-12``: only active contributions contribute structural scale.
+    active_sigmas = [
+        item.sigma_bps
+        for item in contributions
+        if item.available and item.validity != VALIDITY_UNAVAILABLE
+    ]
+    combined_sigma = (
+        0.0
+        if not active_sigmas
+        else _clip(
+            math.sqrt(math.fsum(sigma ** 2 for sigma in active_sigmas)),
+            1.0,
+            120.0,
+        )
     )
     return PillarBundle(
         desk="XAU",
