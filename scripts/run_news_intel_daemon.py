@@ -40,6 +40,10 @@ from core.market_intelligence.news_intel import (  # noqa: E402
 from core.market_intelligence.news_telegram_publisher import (  # noqa: E402
     publish_pending_telegram_alerts,
 )
+from core.market_intelligence.vip_telegram_publisher import (  # noqa: E402
+    DEFAULT_VIP_TELEGRAM_LATEST_JSON,
+    run_vip_telegram_cycle,
+)
 from core.market_intelligence.pod_orchestrator.contracts import (  # noqa: E402
     DEFAULT_SCENARIO_LEDGER_DB,
 )
@@ -133,6 +137,29 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--macro-calendar-json", default=str(DEFAULT_MACRO_CALENDAR_LATEST_JSON)
     )
+    parser.add_argument(
+        "--vip-telegram-dry-run",
+        action="store_true",
+        help="Run the Phase 5 VIP Telegram desk in dry-run preview mode and exit (zero HTTP calls)",
+    )
+    parser.add_argument(
+        "--skip-vip-telegram",
+        action="store_true",
+        help="Skip the Phase 5 VIP Telegram desk inside --tick",
+    )
+    parser.add_argument(
+        "--vip-telegram-live",
+        action="store_true",
+        help="Explicitly allow live Phase 5 VIP Telegram delivery (otherwise respects VIP_TG_LIVE_ENABLED=1, defaulting to dry-run)",
+    )
+    parser.add_argument(
+        "--vip-telegram-force",
+        default="",
+        help="Comma-separated Phase 5 VIP post types to force preview/send",
+    )
+    parser.add_argument(
+        "--vip-telegram-json", default=str(DEFAULT_VIP_TELEGRAM_LATEST_JSON)
+    )
     return parser.parse_args(argv)
 
 
@@ -142,6 +169,25 @@ def main(argv: list[str] | None = None) -> int:
     if args.sniper_only:
         sniper = run_event_clock_sniper_poll(args.macro_calendar_db)
         print(json.dumps(sniper, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.vip_telegram_dry_run:
+        forced_types = [
+            p.strip()
+            for p in str(args.vip_telegram_force or "").split(",")
+            if p.strip()
+        ]
+        vip_preview = run_vip_telegram_cycle(
+            news_db_path=args.news_db,
+            macro_calendar_db_path=args.macro_calendar_db,
+            macro_calendar_json_path=args.macro_calendar_json,
+            ohlcv_db_path=args.ohlcv_db,
+            latest_json_path=args.vip_telegram_json,
+            env_path=args.env_path,
+            dry_run=True,
+            force_post_types=forced_types,
+        )
+        print(json.dumps(vip_preview, ensure_ascii=False, indent=2))
         return 0
 
     if args.summary and not (args.tick or args.scrape_only or args.settle_only):
@@ -236,11 +282,43 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:  # noqa: BLE001 - calendar must never break a run
             macro_cycle = {"status": f"ERROR:{type(exc).__name__}"}
 
+    # ---- Phase 5: Unified VIP Telegram Intelligence Desk -------------------
+    # Safe by default: runs strictly in dry-run preview mode until the owner
+    # sets VIP_TG_LIVE_ENABLED=1 (or passes --vip-telegram-live). Shares the
+    # telegram_dispatches ledger with news_telegram_publisher (zero duplicates).
+    vip_tg_cycle: dict[str, object] = {"status": "SKIPPED"}
+    if not args.skip_vip_telegram and not args.skip_telegram and not args.settle_only:
+        try:
+            forced_types = [
+                p.strip()
+                for p in str(args.vip_telegram_force or "").split(",")
+                if p.strip()
+            ]
+            vip_summary = run_vip_telegram_cycle(
+                news_db_path=args.news_db,
+                macro_calendar_db_path=args.macro_calendar_db,
+                macro_calendar_json_path=args.macro_calendar_json,
+                ohlcv_db_path=args.ohlcv_db,
+                latest_json_path=args.vip_telegram_json,
+                env_path=args.env_path,
+                live=True if args.vip_telegram_live else None,
+                force_post_types=forced_types,
+            )
+            vip_tg_cycle = {
+                "status": vip_summary.get("status"),
+                "dry_run": vip_summary.get("dry_run"),
+                "mode_reason": vip_summary.get("mode_reason"),
+                "counts": vip_summary.get("counts"),
+            }
+        except Exception as exc:  # noqa: BLE001 - VIP desk never breaks daemon
+            vip_tg_cycle = {"status": f"ERROR:{type(exc).__name__}"}
+
     compact = {
         "available": summary.get("available"),
         "last_cycle": summary.get("last_cycle"),
         "xau_strategist_cycle": xau_cycle,
         "telegram_cycle": tg_cycle,
+        "vip_telegram_cycle": vip_tg_cycle,
         "postmortem_cycle": postmortem_cycle,
         "macro_calendar_cycle": macro_cycle,
         "counts": summary.get("counts"),

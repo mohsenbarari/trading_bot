@@ -36,6 +36,9 @@ from core.market_intelligence.news_intel import (
     compute_theme_sensitivity_table,
     infer_event_theme,
 )
+from core.market_intelligence.vip_telegram_publisher import (
+    ensure_telegram_dispatches_schema,
+)
 
 TEHRAN_TZ = timezone(timedelta(hours=3, minutes=30))
 DEFAULT_HTTP_TIMEOUT_SEC = 12
@@ -128,6 +131,9 @@ def classify_telegram_delivery_mode(
     """Return `'SEND_IMMEDIATE'`, `'WAIT_MARKET_CONFIRM'`, or `'SKIP_LOW_IMPACT'`."""
 
     if str(row.get("relevance") or "").upper() != "HIGH":
+        return "SKIP_LOW_IMPACT"
+    ev_status = str(row.get("event_status") or "").strip().upper()
+    if ev_status in ("DENIED", "CANCELLED"):
         return "SKIP_LOW_IMPACT"
     if row.get("canonical_cluster_id") is not None:
         return "SKIP_LOW_IMPACT"
@@ -626,6 +632,7 @@ def publish_pending_telegram_alerts(
     conn = sqlite3.connect(str(path), timeout=30.0)
     conn.row_factory = sqlite3.Row
     try:
+        ensure_telegram_dispatches_schema(conn)
         # 1. HIGH news clusters not yet sent (two-stage habituation + Layer-3 dedup)
         cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(news_clusters)").fetchall()}
         has_dedup_cols = "canonical_cluster_id" in cols and "novelty" in cols and "story_key" in cols
@@ -689,6 +696,20 @@ def publish_pending_telegram_alerts(
                 if sent_news >= MAX_HIGH_NEWS_PER_CYCLE:
                     break
                 cid = int(row["cluster_id"])
+                dispatch_key = f"news_cluster:{cid}"
+                already_disp = conn.execute(
+                    "SELECT status, message_id FROM telegram_dispatches "
+                    "WHERE dispatch_key = ? AND status IN ('SENT', 'EDITED', 'RETRACTED')",
+                    (dispatch_key,),
+                ).fetchone()
+                if already_disp is not None:
+                    conn.execute(
+                        "UPDATE news_clusters SET telegram_sent_epoch = ?, "
+                        "telegram_message_id = ? WHERE cluster_id = ?",
+                        (now_ts, str(already_disp["message_id"] or "SHARED_LEDGER"), cid),
+                    )
+                    suppressed_news += 1
+                    continue
                 row_dict = dict(row)
                 mode = classify_telegram_delivery_mode(row_dict, theme_stats)
                 if mode == "SKIP_LOW_IMPACT":
@@ -814,6 +835,30 @@ def publish_pending_telegram_alerts(
                         """,
                         (now_ts, info, cid),
                     )
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO telegram_dispatches (
+                            dispatch_key, post_type, publisher, channel_id, status,
+                            message_id, reply_to_message_id, related_event_id,
+                            related_cluster_id, content_hash, html_preview, error_text,
+                            created_epoch, sent_epoch, meta_json
+                        ) VALUES (?, 'HIGH_NEWS', 'news_telegram_publisher', ?, 'SENT',
+                                  ?, '', '', ?, '', ?, '', ?, ?, ?)
+                        """,
+                        (
+                            dispatch_key,
+                            channel_id,
+                            str(info),
+                            cid,
+                            msg_html[:4000],
+                            now_ts,
+                            now_ts,
+                            json.dumps(
+                                {"story_key": c_key, "domain": c_domain},
+                                ensure_ascii=False,
+                            ),
+                        ),
+                    )
                     sent_news += 1
                     if row_dict.get("market_confirm_status") == "CONFIRMED_BY_MARKET":
                         confirmed_by_market_news += 1
@@ -873,20 +918,47 @@ def publish_pending_telegram_alerts(
                 )
                 event_due = is_event and elapsed_prev >= XAU_EVENT_TELEGRAM_COOLDOWN_SEC
                 if prev_sent is None or flipped or event_due or routine_due:
-                    xau_html = format_xau_neon_telegram_html(dict(latest_xau))
-                    ok, info = sender(token, channel_id, xau_html)
-                    if ok:
+                    xau_aid = int(latest_xau["analysis_id"])
+                    xau_dkey = f"xau_neon:{xau_aid}"
+                    xau_already = conn.execute(
+                        "SELECT message_id FROM telegram_dispatches "
+                        "WHERE dispatch_key = ? AND status IN ('SENT', 'EDITED', 'RETRACTED')",
+                        (xau_dkey,),
+                    ).fetchone()
+                    if xau_already is not None:
                         conn.execute(
-                            """
-                            UPDATE xau_strategist_analyses
-                            SET telegram_sent_epoch = ?, telegram_message_id = ?
-                            WHERE analysis_id = ?
-                            """,
-                            (now_ts, info, int(latest_xau["analysis_id"])),
+                            "UPDATE xau_strategist_analyses "
+                            "SET telegram_sent_epoch = ?, telegram_message_id = ? "
+                            "WHERE analysis_id = ?",
+                            (now_ts, str(xau_already["message_id"] or "SHARED_LEDGER"), xau_aid),
                         )
-                        sent_xau += 1
                     else:
-                        errors.append(f"xau_{latest_xau['analysis_id']}:{info}")
+                        xau_html = format_xau_neon_telegram_html(dict(latest_xau))
+                        ok, info = sender(token, channel_id, xau_html)
+                        if ok:
+                            conn.execute(
+                                """
+                                UPDATE xau_strategist_analyses
+                                SET telegram_sent_epoch = ?, telegram_message_id = ?
+                                WHERE analysis_id = ?
+                                """,
+                                (now_ts, info, xau_aid),
+                            )
+                            conn.execute(
+                                """
+                                INSERT OR REPLACE INTO telegram_dispatches (
+                                    dispatch_key, post_type, publisher, channel_id, status,
+                                    message_id, reply_to_message_id, related_event_id,
+                                    related_cluster_id, content_hash, html_preview, error_text,
+                                    created_epoch, sent_epoch, meta_json
+                                ) VALUES (?, 'XAU_NEON_BRIEF', 'news_telegram_publisher', ?, 'SENT',
+                                          ?, '', '', NULL, '', ?, '', ?, ?, '{}')
+                                """,
+                                (xau_dkey, channel_id, str(info), xau_html[:4000], now_ts, now_ts),
+                            )
+                            sent_xau += 1
+                        else:
+                            errors.append(f"xau_{latest_xau['analysis_id']}:{info}")
                 elif is_event:
                     conn.execute(
                         """
