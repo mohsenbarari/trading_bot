@@ -571,6 +571,24 @@ class V32Stage1FoundationTests(unittest.TestCase):
             )
         self.assertEqual(refused.exception.code, "REFUSED_PRODUCTION_PATH")
 
+    def test_ledger_allow_production_path_forbidden_and_shadow_root(self):
+        with self.assertRaises(LedgerRejection) as flagged:
+            CandidateOutcomeLedger(
+                Path("/srv/trading-bot/v32_candidate_prod.db"),
+                allow_production_path=True,
+            )
+        self.assertEqual(flagged.exception.code, "ALLOW_PRODUCTION_PATH_FORBIDDEN")
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(LedgerRejection) as outside:
+                CandidateOutcomeLedger(
+                    Path("/srv/trading-bot/v32_candidate_prod.db"),
+                    isolated_shadow_root=tmp,
+                )
+            self.assertEqual(outside.exception.code, "REFUSED_PRODUCTION_PATH")
+        with self.assertRaises(LedgerRejection) as incumbent:
+            CandidateOutcomeLedger(Path("/srv/trading-bot/v3_eval_ledger.sqlite3"))
+        self.assertEqual(incumbent.exception.code, "REFUSED_INCUMBENT_STORE_NAME")
+
     def test_ledger_cycle_and_decision_immutability(self):
         ledger = self._new_ledger()
         decision = self._record_decision(ledger, "d-immutable")

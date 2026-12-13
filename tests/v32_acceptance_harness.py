@@ -60,6 +60,8 @@ from core.market_intelligence.pod_v32.settlement import (  # noqa: E402
     evaluate_settlement,
 )
 from core.market_intelligence.pod_v32 import baselines as v32_baselines  # noqa: E402
+from core.market_intelligence.pod_v32 import clock_calendar as v32_clock  # noqa: E402
+from core.market_intelligence.pod_v32 import ledger as v32_ledger  # noqa: E402
 from core.market_intelligence.pod_v32 import offer_intake as v32_intake  # noqa: E402
 from core.market_intelligence.pod_v32 import offer_relations as v32_relations  # noqa: E402
 from core.market_intelligence.pod_v32 import offer_engines as v32_engines  # noqa: E402
@@ -88,6 +90,8 @@ STAGE4_TEST_CASE_CLASS = "V32Stage4Wave2ChallengersTests"
 MIN_STAGE4_WAVE2_TESTS = 24
 STAGE5_TEST_CASE_CLASS = "V32Stage5ReleaseEvidenceTests"
 MIN_STAGE5_RELEASE_TESTS = 24
+E2E_TEST_CASE_CLASS = "V32EndToEndIntegrationTests"
+MIN_E2E_INTEGRATION_TESTS = 35
 CLI_PATH = Path(__file__).resolve()
 
 STATUS_IMPLEMENTED = "IMPLEMENTED_AND_VERIFIED"
@@ -1266,8 +1270,20 @@ def _check_t4b_blind_pass1_invariant_and_wall() -> None:
     )
     cache = v32_arb.IsolatedCacheStore()
     cache.record(first, "response")
-    cache.record_raw(first.cache_key, first.prompt_bytes + b"x", "poisoned")
-    _expect_contract_code("CACHE_CONTENT_COLLISION", lambda: cache.lookup(first))
+    # ``P2-05``: write-time content collision is blocked (no silent overwrite).
+    _expect_contract_code(
+        "CACHE_CONTENT_COLLISION",
+        lambda: cache.record_raw(first.cache_key, first.prompt_bytes + b"x", "poisoned"),
+    )
+    # Same-bytes different-response is a response conflict.
+    _expect_contract_code(
+        "CACHE_RESPONSE_CONFLICT",
+        lambda: cache.record_raw(first.cache_key, first.prompt_bytes, "different"),
+    )
+    # A seeded store with different bytes is still caught at read time.
+    seeded = v32_arb.IsolatedCacheStore()
+    seeded.record_raw(first.cache_key, first.prompt_bytes + b"x", "poisoned")
+    _expect_contract_code("CACHE_CONTENT_COLLISION", lambda: seeded.lookup(first))
 
 
 def _check_t4b_rejects_dabshodeh_and_missing_factor_flat_fallback() -> None:
@@ -2142,6 +2158,160 @@ def _check_s5_non_regular_bundle_rejected() -> None:
         )
 
 
+def _check_p2_01_historical_tehran_dst_2021() -> None:
+    epoch = int(datetime(2021, 7, 5, 9, 0, tzinfo=TEHRAN_TZ).timestamp())
+    expected = int(datetime(2021, 7, 5, 4, 30, tzinfo=timezone.utc).timestamp())
+    if epoch != expected:
+        raise HarnessFailure(
+            "POISON_NOT_DETECTED",
+            f"2021-07-05 09:00 Asia/Tehran != +04:30 UTC ({epoch} != {expected})",
+        )
+
+
+def _check_p2_02_early_close_1440_rejected() -> None:
+    jdate = v32_clock.gregorian_to_jalali(2026, 12, 15)
+    for bad in (1440, (24, 0)):
+        try:
+            v32_clock.CalendarConfig(tehran_early_closes={jdate: bad})
+        except ValueError:
+            continue
+        raise HarnessFailure(
+            "POISON_NOT_DETECTED", f"early close {bad!r} was accepted"
+        )
+
+
+def _check_p2_03_reopen_0900_bar_availability() -> None:
+    open_0900 = int(datetime(2026, 12, 15, 9, 0, tzinfo=TEHRAN_TZ).timestamp())
+    boundary = v32_clock.boundary_bar_and_trade_status("TEHRAN", open_0900, True)
+    if not (
+        boundary.is_session_open_boundary
+        and boundary.venue_open_at_instant
+        and boundary.new_trade_available
+        and boundary.first_completed_bar_available is False
+        and boundary.last_valid_bar_ending_at_close is False
+    ):
+        raise HarnessFailure(
+            "POISON_NOT_DETECTED", "09:00 Tehran reopen incorrectly reports a bar"
+        )
+    later = v32_clock.boundary_bar_and_trade_status(
+        "TEHRAN", open_0900 + 300, True
+    )
+    if not (
+        later.first_completed_bar_available
+        and later.last_valid_bar_ending_at_close
+        and later.is_session_open_boundary is False
+    ):
+        raise HarnessFailure(
+            "POISON_NOT_DETECTED", "09:05 Tehran must have one completed 5m bar"
+        )
+    window = v32_clock.classify_venue_window(
+        "TEHRAN", open_0900 - 1800, 30
+    )
+    if window.open_leg_required:
+        raise HarnessFailure(
+            "POISON_NOT_DETECTED",
+            "exact 09:00 reopen demanded an open settlement candle",
+        )
+
+
+def _check_p2_05_cache_record_collision_blocked() -> None:
+    request = v32_arb.build_blind_pass1_request(_blind_packet())
+    cache = v32_arb.IsolatedCacheStore()
+    cache.record(request, "response")
+    try:
+        cache.record_raw(request.cache_key, request.prompt_bytes + b"x", "bad")
+    except ContractViolation as exc:
+        if exc.code != "CACHE_CONTENT_COLLISION":
+            raise HarnessFailure("POISON_NOT_DETECTED", exc.code) from exc
+    else:
+        raise HarnessFailure(
+            "POISON_NOT_DETECTED", "cache content collision overwrote on write"
+        )
+    try:
+        cache.record_raw(request.cache_key, request.prompt_bytes, "different")
+    except ContractViolation as exc:
+        if exc.code != "CACHE_RESPONSE_CONFLICT":
+            raise HarnessFailure("POISON_NOT_DETECTED", exc.code) from exc
+    else:
+        raise HarnessFailure(
+            "POISON_NOT_DETECTED", "cache response conflict overwrote on write"
+        )
+    seeded = v32_arb.IsolatedCacheStore()
+    seeded.record_raw(request.cache_key, request.prompt_bytes + b"x", "bad")
+    try:
+        seeded.lookup(request)
+    except ContractViolation as exc:
+        if exc.code != "CACHE_CONTENT_COLLISION":
+            raise HarnessFailure("POISON_NOT_DETECTED", exc.code) from exc
+    else:
+        raise HarnessFailure(
+            "POISON_NOT_DETECTED", "cached read returned colliding bytes"
+        )
+
+
+def _check_p2_08_09_harness_rejects_xfail_and_missing_meta() -> None:
+    class _ExpectedFailureCase(unittest.TestCase):
+        @unittest.expectedFailure
+        def test_expected_failure(self) -> None:  # noqa: D401
+            self.fail("expected failure")
+
+    suite = unittest.TestLoader().loadTestsFromTestCase(_ExpectedFailureCase)
+    try:
+        _run_named_suite(
+            lambda: (suite, suite.countTestCases()), "p2_08_xfail"
+        )
+    except HarnessFailure as exc:
+        if exc.code != "EXPECTED_FAILURE_FORBIDDEN":
+            raise HarnessFailure("POISON_NOT_DETECTED", exc.code) from exc
+    else:
+        raise HarnessFailure(
+            "POISON_NOT_DETECTED", "expected failure was accepted"
+        )
+    try:
+        run_fail_closed_meta_checks(checks=())
+    except HarnessFailure as exc:
+        if exc.code != "MISSING_REQUIRED_META_CHECK":
+            raise HarnessFailure("POISON_NOT_DETECTED", exc.code) from exc
+    else:
+        raise HarnessFailure(
+            "POISON_NOT_DETECTED", "missing required meta-check was accepted"
+        )
+
+
+def _check_p2_11_ledger_production_path_cannot_bypass() -> None:
+    try:
+        v32_ledger.CandidateOutcomeLedger(Path("/srv/trading-bot/v32_prod.db"))
+    except v32_ledger.LedgerRejection as exc:
+        if exc.code != "REFUSED_PRODUCTION_PATH":
+            raise HarnessFailure("POISON_NOT_DETECTED", exc.code) from exc
+    else:
+        raise HarnessFailure(
+            "POISON_NOT_DETECTED", "production ledger path was accepted"
+        )
+    try:
+        v32_ledger.CandidateOutcomeLedger(
+            Path("/srv/trading-bot/v32_prod.db"), allow_production_path=True
+        )
+    except v32_ledger.LedgerRejection as exc:
+        if exc.code != "ALLOW_PRODUCTION_PATH_FORBIDDEN":
+            raise HarnessFailure("POISON_NOT_DETECTED", exc.code) from exc
+    else:
+        raise HarnessFailure(
+            "POISON_NOT_DETECTED", "allow_production_path bypass was accepted"
+        )
+    try:
+        v32_ledger.CandidateOutcomeLedger(
+            Path("/srv/trading-bot/v3_eval_ledger.sqlite3")
+        )
+    except v32_ledger.LedgerRejection as exc:
+        if exc.code != "REFUSED_INCUMBENT_STORE_NAME":
+            raise HarnessFailure("POISON_NOT_DETECTED", exc.code) from exc
+    else:
+        raise HarnessFailure(
+            "POISON_NOT_DETECTED", "incumbent store filename was accepted"
+        )
+
+
 _META_CHECKS: tuple[tuple[str, Callable[[], None]], ...] = (
 
     (
@@ -2265,12 +2435,51 @@ _META_CHECKS: tuple[tuple[str, Callable[[], None]], ...] = (
         "s5_non_regular_bundle_rejected",
         _check_s5_non_regular_bundle_rejected,
     ),
+    ("p2_01_historical_tehran_dst_2021", _check_p2_01_historical_tehran_dst_2021),
+    ("p2_02_early_close_1440_rejected", _check_p2_02_early_close_1440_rejected),
+    (
+        "p2_03_reopen_0900_bar_availability",
+        _check_p2_03_reopen_0900_bar_availability,
+    ),
+    (
+        "p2_05_cache_record_collision_blocked",
+        _check_p2_05_cache_record_collision_blocked,
+    ),
+    (
+        "p2_08_09_harness_rejects_xfail_and_missing_meta",
+        _check_p2_08_09_harness_rejects_xfail_and_missing_meta,
+    ),
+    (
+        "p2_11_ledger_production_path_cannot_bypass",
+        _check_p2_11_ledger_production_path_cannot_bypass,
+    ),
 )
 
+# ``P2-09``: the exact required meta-check IDs, kept in sync with ``_META_CHECKS``.
+REQUIRED_META_CHECK_IDS: tuple[str, ...] = tuple(name for name, _ in _META_CHECKS)
+if len(REQUIRED_META_CHECK_IDS) != 49:
+    raise RuntimeError(
+        f"REQUIRED_META_CHECK_IDS expected 49 ids, got {len(REQUIRED_META_CHECK_IDS)}"
+    )
 
-def run_fail_closed_meta_checks() -> tuple[str, ...]:
+
+def run_fail_closed_meta_checks(
+    checks: Sequence[tuple[str, Callable[[], None]]] = _META_CHECKS,
+) -> tuple[str, ...]:
+    sequence = tuple(checks)
+    names = [name for name, _ in sequence]
+    if len(set(names)) != len(names):
+        raise HarnessFailure(
+            "DUPLICATE_META_CHECK_ID", "meta-check IDs must be unique"
+        )
+    present = set(names)
+    missing = [name for name in REQUIRED_META_CHECK_IDS if name not in present]
+    if missing:
+        raise HarnessFailure(
+            "MISSING_REQUIRED_META_CHECK", f"missing meta-checks: {missing}"
+        )
     executed: list[str] = []
-    for name, check in _META_CHECKS:
+    for name, check in sequence:
         try:
             check()
         except HarnessFailure as exc:
@@ -2380,12 +2589,37 @@ def load_stage5_release_suite() -> tuple[unittest.TestSuite, int]:
     )
 
 
+def load_e2e_integration_suite() -> tuple[unittest.TestSuite, int]:
+    return _load_named_suite(
+        "tests.test_v32_end_to_end_integration",
+        E2E_TEST_CASE_CLASS,
+        MIN_E2E_INTEGRATION_TESTS,
+        small_code="E2E_INTEGRATION_SLICE_TOO_SMALL",
+        label="end-to-end integration suite",
+    )
+
+
 def _run_named_suite(
     loader: Callable[[], tuple[unittest.TestSuite, int]], label: str
 ) -> tuple[int, int]:
-    suite, _ = loader()
+    suite, expected_loaded = loader()
     result = unittest.TestResult()
     suite.run(result)
+    if result.testsRun != expected_loaded:
+        raise HarnessFailure(
+            "TEST_COUNT_MISMATCH",
+            f"{label}: ran {result.testsRun} != loaded {expected_loaded}",
+        )
+    if result.expectedFailures:
+        raise HarnessFailure(
+            "EXPECTED_FAILURE_FORBIDDEN",
+            f"{len(result.expectedFailures)} {label} expected failures",
+        )
+    if result.unexpectedSuccesses:
+        raise HarnessFailure(
+            "UNEXPECTED_SUCCESS_FORBIDDEN",
+            f"{len(result.unexpectedSuccesses)} {label} unexpected successes",
+        )
     if result.skipped:
         raise HarnessFailure(
             "SKIPPED_MANDATORY_CASE",
@@ -2427,6 +2661,10 @@ def run_stage5_release_suite() -> tuple[int, int]:
     return _run_named_suite(load_stage5_release_suite, "stage5_release")
 
 
+def run_e2e_integration_suite() -> tuple[int, int]:
+    return _run_named_suite(load_e2e_integration_suite, "e2e_integration")
+
+
 
 def probe_unknown_flag() -> int:
     process = subprocess.run(
@@ -2464,6 +2702,7 @@ def run_self_test() -> int:
         stage3_count, _ = run_stage3_4a_4b_suite()
         stage4_count, _ = run_stage4_wave2_suite()
         stage5_count, _ = run_stage5_release_suite()
+        e2e_count, _ = run_e2e_integration_suite()
         meta = run_fail_closed_meta_checks()
         probe_unknown_flag()
     except HarnessFailure as exc:
@@ -2482,6 +2721,7 @@ def run_self_test() -> int:
         f"{stage3_count} Stage 3 4A/4B tests, "
         f"{stage4_count} Stage 4 wave2 challenger tests, "
         f"{stage5_count} Stage 5 release evidence tests, "
+        f"{e2e_count} end-to-end integration tests, "
         f"{len(meta)} fail-closed meta-checks, unknown-flag exit 2 verified."
     )
     print(
@@ -2514,6 +2754,7 @@ def run_full_profile(
         (load_stage3_4a_4b_suite, "Stage 3 4A/4B"),
         (load_stage4_wave2_suite, "Stage 4 wave2 challengers"),
         (load_stage5_release_suite, "Stage 5 release evidence"),
+        (load_e2e_integration_suite, "End-to-end integration"),
     ):
         note, ok = _suite_note(loader, label)
         notes.append((note, ok))

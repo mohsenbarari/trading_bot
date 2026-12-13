@@ -406,13 +406,35 @@ class IsolatedCacheStore:
             raise TypeError("request must be a BlindPass1Request")
         if not isinstance(response, str):
             raise TypeError("response must be a string")
-        self._entries[request.cache_key] = (request.prompt_bytes, response)
+        self._store(request.cache_key, request.prompt_bytes, response)
 
     def record_raw(self, cache_key: str, prompt_bytes: bytes, response: str) -> None:
         if not isinstance(cache_key, str) or not cache_key:
             raise ValueError("cache_key must be a non-empty string")
         if not isinstance(prompt_bytes, bytes):
             raise TypeError("prompt_bytes must be bytes")
+        if not isinstance(response, str):
+            raise TypeError("response must be a string")
+        self._store(cache_key, prompt_bytes, response)
+
+    def _store(self, cache_key: str, prompt_bytes: bytes, response: str) -> None:
+        # ``P2-05``: never allow a silent overwrite.  A repeated key must carry
+        # byte-identical prompt bytes AND the byte-identical response, otherwise
+        # the write is a fail-closed contract violation.
+        entry = self._entries.get(cache_key)
+        if entry is not None:
+            stored_bytes, stored_response = entry
+            if stored_bytes != prompt_bytes:
+                raise ContractViolation(
+                    "CACHE_CONTENT_COLLISION",
+                    f"cache key {cache_key[:12]} already holds different prompt bytes",
+                )
+            if stored_response != response:
+                raise ContractViolation(
+                    "CACHE_RESPONSE_CONFLICT",
+                    f"cache key {cache_key[:12]} already holds a different response",
+                )
+            return
         self._entries[cache_key] = (prompt_bytes, response)
 
     def lookup(self, request: BlindPass1Request) -> str | None:

@@ -250,17 +250,34 @@ def build_post60_continuation_innovations(
     if not open_steps:
         # No open continuation step -> the shift is exactly zero.
         return baseline_innovations
-    rate = config.shift_240m_bps / float(len(open_steps))
     channel = _channel_innovations(baseline_innovations, factor)
-    shifted_rows: list[tuple[float, ...]] = []
-    for row in channel:
-        new_row = list(row[:TTM_FROZEN_PREFIX_STEPS])
-        for step in range(TTM_FROZEN_PREFIX_STEPS, STEPS_PER_TRAJECTORY):
-            value = row[step]
-            if open_mask[step]:
-                value = value + rate
-            new_row.append(value)
-        shifted_rows.append(tuple(new_row))
+    # ``P2-12``: the two modes are numerically distinct, not aliases.
+    if config.mode == TTM_MODE_POST60_CONTINUATION:
+        rate = config.shift_240m_bps / float(len(open_steps))
+        applied_steps: tuple[int, ...] = tuple(open_steps)
+        shifted_rows: list[tuple[float, ...]] = []
+        for row in channel:
+            new_row = list(row[:TTM_FROZEN_PREFIX_STEPS])
+            for step in range(TTM_FROZEN_PREFIX_STEPS, STEPS_PER_TRAJECTORY):
+                value = row[step]
+                if open_mask[step]:
+                    value = value + rate
+                new_row.append(value)
+            shifted_rows.append(tuple(new_row))
+        per_step_bps = rate
+    elif config.mode == TTM_MODE_TERMINAL_STANDALONE:
+        # Leave intermediate steps ``0..terminal-1`` bit-for-bit identical to the
+        # baseline and apply the full shift only on the terminal open bar.
+        terminal_step = open_steps[-1]
+        applied_steps = (terminal_step,)
+        shifted_rows = []
+        for row in channel:
+            new_row = list(row)
+            new_row[terminal_step] = row[terminal_step] + config.shift_240m_bps
+            shifted_rows.append(tuple(new_row))
+        per_step_bps = config.shift_240m_bps
+    else:  # pragma: no cover - validate_ttm_request already enforces the mode set
+        raise ValueError(f"unknown TTM mode {config.mode!r}")
     shifted = tuple(shifted_rows)
     payload = {
         "r_x_bps": baseline_innovations.r_x_bps,
@@ -276,8 +293,9 @@ def build_post60_continuation_innovations(
             "ttm_factor": factor,
             "ttm_mode": config.mode,
             "ttm_session_state": config.session_state,
-            "ttm_open_continuation_steps": len(open_steps),
-            "ttm_per_step_bps": rate,
+            "ttm_applied_steps": applied_steps,
+            "ttm_open_continuation_steps": len(applied_steps),
+            "ttm_per_step_bps": per_step_bps,
         }
     )
     return LatentInnovations(
@@ -287,6 +305,10 @@ def build_post60_continuation_innovations(
         generator_mode=baseline_innovations.generator_mode,
         provenance=provenance,
     )
+
+
+# Backwards/forwards friendly alias used by the Wave-2 challenger family.
+build_ttm_innovations = build_post60_continuation_innovations
 
 
 def simulate_ttm_continuation(
@@ -1069,6 +1091,7 @@ __all__ = [
     "assert_ensembles_identical",
     "assert_ttm_prefix_frozen",
     "build_post60_continuation_innovations",
+    "build_ttm_innovations",
     "evaluate_challenger_incremental_lift",
     "run_ttm_four_cell_comparison",
     "simulate_ttm_continuation",

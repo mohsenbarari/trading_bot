@@ -1109,6 +1109,35 @@ class V32Stage0ContractTests(unittest.TestCase):
         self.assertTrue(custom_window.open_leg_required)
         self.assertEqual(custom_window.calendar_version, custom.calendar_version)
 
+    def test_historical_tehran_dst_2021_07_05(self):
+        historical = int(
+            datetime(2021, 7, 5, 9, 0, tzinfo=TEHRAN).timestamp()
+        )
+        self.assertEqual(historical, int(datetime(2021, 7, 5, 4, 30, tzinfo=UTC).timestamp()))
+        post = int(datetime(2026, 7, 5, 9, 0, tzinfo=TEHRAN).timestamp())
+        self.assertEqual(post, int(datetime(2026, 7, 5, 5, 30, tzinfo=UTC).timestamp()))
+
+    def test_early_close_rejects_1440_and_24_0(self):
+        jdate = cc.gregorian_to_jalali(2026, 12, 15)
+        for bad in (1440, (24, 0), (12, 60)):
+            with self.assertRaises(ValueError):
+                cc.CalendarConfig(tehran_early_closes={jdate: bad})
+
+    def test_reopen_0900_first_completed_bar_boundary(self):
+        open_0900 = tehran_epoch(2026, 12, 15, 9, 0)
+        boundary = cc.boundary_bar_and_trade_status("TEHRAN", open_0900, True)
+        self.assertTrue(boundary.is_session_open_boundary)
+        self.assertTrue(boundary.venue_open_at_instant)
+        self.assertFalse(boundary.first_completed_bar_available)
+        self.assertFalse(boundary.last_valid_bar_ending_at_close)
+        later = cc.boundary_bar_and_trade_status("TEHRAN", open_0900 + 300, True)
+        self.assertTrue(later.first_completed_bar_available)
+        self.assertFalse(later.is_session_open_boundary)
+        window = cc.classify_venue_window("TEHRAN", open_0900 - 1800, 30)
+        self.assertEqual(window.status, cc.STATUS_REOPEN_TRANSITION)
+        self.assertFalse(window.open_leg_required)
+        self.assertFalse(window.target_first_bar_completed)
+
     # -- 8. Delivery deduplication, quarantine and revision replay -----------
 
     def test_transport_redelivery_is_deduped_once(self):
@@ -1422,7 +1451,7 @@ class V32Stage0HarnessProfileTests(unittest.TestCase):
 
     def test_poisoned_fixtures_are_rejected_by_meta_checks(self):
         executed = harness.run_fail_closed_meta_checks()
-        self.assertGreaterEqual(len(executed), 11)
+        self.assertGreaterEqual(len(executed), 49)
         for expected in (
             "missing_adapter",
             "skipped_mandatory_case",

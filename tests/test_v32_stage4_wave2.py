@@ -972,6 +972,70 @@ class V32Stage4Wave2ChallengersTests(unittest.TestCase):
         )
         self.assertEqual(shifted.eps_b_bps, base.eps_b_bps)
 
+    def test_p2_12_terminal_standalone_distinct_from_post60_continuation(self):
+        base = make_innovations(3)
+        continuation = ttm.build_post60_continuation_innovations(
+            base,
+            config=make_config(mode=ttm.TTM_MODE_POST60_CONTINUATION),
+            masks=open_masks(),
+        )
+        terminal = ttm.build_post60_continuation_innovations(
+            base,
+            config=make_config(mode=ttm.TTM_MODE_TERMINAL_STANDALONE),
+            masks=open_masks(),
+        )
+        terminal_step = ttm.STEPS_PER_TRAJECTORY - 1
+        for path in range(base.n_paths):
+            for shifted in (continuation, terminal):
+                self.assertEqual(
+                    shifted.eps_b_bps[path][: ttm.TTM_FROZEN_PREFIX_STEPS],
+                    base.eps_b_bps[path][: ttm.TTM_FROZEN_PREFIX_STEPS],
+                )
+            # continuation shifts intermediate steps; terminal leaves 0..46 frozen
+            self.assertNotEqual(
+                continuation.eps_b_bps[path][12], base.eps_b_bps[path][12]
+            )
+            self.assertEqual(
+                terminal.eps_b_bps[path][:terminal_step],
+                base.eps_b_bps[path][:terminal_step],
+            )
+            self.assertAlmostEqual(
+                terminal.eps_b_bps[path][terminal_step],
+                base.eps_b_bps[path][terminal_step] + 30.0,
+                places=9,
+            )
+            self.assertNotEqual(
+                continuation.eps_b_bps[path][terminal_step],
+                terminal.eps_b_bps[path][terminal_step],
+            )
+        self.assertEqual(
+            continuation.provenance["ttm_open_continuation_steps"],
+            ttm.STEPS_PER_TRAJECTORY - ttm.TTM_FROZEN_PREFIX_STEPS,
+        )
+        self.assertEqual(
+            terminal.provenance["ttm_open_continuation_steps"], 1
+        )
+        for mode in (
+            ttm.TTM_MODE_POST60_CONTINUATION,
+            ttm.TTM_MODE_TERMINAL_STANDALONE,
+        ):
+            result = ttm.run_ttm_four_cell_comparison(
+                cycle=make_cycle(),
+                decisions=make_decisions(),
+                origin=make_origin(),
+                masks=open_masks(),
+                curve=make_curve(),
+                baseline_innovations=make_innovations(3),
+                config=make_config(mode=mode),
+            )
+            self.assertTrue(result.prefix_frozen_a_vs_c)
+            self.assertTrue(result.prefix_frozen_b_vs_d)
+            for horizon in (30, 60):
+                self.assertEqual(
+                    dict(result.cell_b.quantiles_bps[horizon]),
+                    dict(result.cell_d.quantiles_bps[horizon]),
+                )
+
     def test_assert_ttm_prefix_frozen_catches_naive_backward_spread(self):
         base = make_innovations(3)
         baseline = ttm.simulate_ttm_continuation(

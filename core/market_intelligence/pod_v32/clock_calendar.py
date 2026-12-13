@@ -15,8 +15,13 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
 from types import MappingProxyType
 from typing import Any
+from zoneinfo import ZoneInfo
 
-TEHRAN_TZ = timezone(timedelta(hours=3, minutes=30))
+# ``P2-01``: an IANA timezone correctly applies the historical ``+04:30`` DST
+# offset (pre-2023) and the post-abolition ``+03:30`` fixed offset (2023+).
+# Never call ``TEHRAN_TZ.utcoffset(None)``: always pass a datetime or rely on a
+# ``datetime(..., tzinfo=TEHRAN_TZ)`` instance.
+TEHRAN_TZ = ZoneInfo("Asia/Tehran")
 UTC_TZ = timezone.utc
 BAR_SECONDS = 300
 
@@ -270,7 +275,10 @@ def _normalize_jalali_dates(
 
 
 def _normalize_early_closes(
-    values: Mapping[tuple[int, int, int], Any], name: str
+    values: Mapping[tuple[int, int, int], Any],
+    name: str,
+    *,
+    open_minutes: int = 0,
 ) -> Mapping[tuple[int, int, int], int]:
     normalized: dict[tuple[int, int, int], int] = {}
     for key, value in dict(values).items():
@@ -280,13 +288,28 @@ def _normalize_early_closes(
         jalali_to_gregorian(jy, jm, jd)
         if isinstance(value, tuple) and len(value) == 2:
             hour, minute = value
+            if (
+                isinstance(hour, bool)
+                or not isinstance(hour, int)
+                or isinstance(minute, bool)
+                or not isinstance(minute, int)
+            ):
+                raise ValueError(f"{name} (hour, minute) must be integers")
+            if not (0 <= hour <= 23) or not (0 <= minute <= 59):
+                raise ValueError(f"{name} (hour, minute) out of range")
         elif not isinstance(value, bool) and isinstance(value, int):
+            # ``P2-02``: a raw minute count must be strictly inside a day.
+            # ``1440`` (and therefore ``(24, 0)``) is explicitly rejected.
+            if not (0 < value < 24 * 60):
+                raise ValueError(f"{name} close must be strictly inside a day")
             hour, minute = divmod(value, 60)
         else:
             raise TypeError(f"{name} values must be (hour, minute) or minutes")
         minutes = int(hour) * 60 + int(minute)
-        if not (0 < minutes <= 24 * 60):
-            raise ValueError(f"{name} close must be within a day")
+        if not (open_minutes < minutes < 24 * 60):
+            raise ValueError(
+                f"{name} close must be after open ({open_minutes}m) and before end of day"
+            )
         normalized[(int(jy), int(jm), int(jd))] = minutes
     return MappingProxyType(dict(sorted(normalized.items())))
 
@@ -320,12 +343,16 @@ class CalendarConfig:
         object.__setattr__(
             self,
             "tehran_early_closes",
-            _normalize_early_closes(self.tehran_early_closes, "tehran_early_closes"),
+            _normalize_early_closes(
+                self.tehran_early_closes, "tehran_early_closes", open_minutes=9 * 60
+            ),
         )
         object.__setattr__(
             self,
             "herat_early_closes",
-            _normalize_early_closes(self.herat_early_closes, "herat_early_closes"),
+            _normalize_early_closes(
+                self.herat_early_closes, "herat_early_closes", open_minutes=8 * 60 + 30
+            ),
         )
         holidays = set()
         for value in self.xau_holidays:
@@ -357,17 +384,23 @@ def _jalali_key(local_dt: datetime) -> tuple[int, int, int]:
 def _session_bounds(
     start: datetime, end_minutes: int, early_close: bool, venue: str
 ) -> VenueSession:
+    # ``P2-02``: a session must end strictly inside the day and strictly after open.
+    if not (0 <= end_minutes < 24 * 60):
+        raise ValueError(f"session end minutes must be within a day, got {end_minutes}")
     end = datetime.combine(
         start.date(),
         time(end_minutes // 60, end_minutes % 60),
         tzinfo=start.tzinfo,
     )
-    return VenueSession(
+    session = VenueSession(
         venue=venue,
         start_epoch=int(start.timestamp()),
         end_epoch=int(end.timestamp()),
         early_close=early_close,
     )
+    if session.end_epoch <= session.start_epoch:
+        raise ValueError("session end_epoch must be strictly after start_epoch")
+    return session
 
 
 def _domestic_session(
@@ -461,6 +494,7 @@ class VenueInstant:
     session_close_epoch: int | None
     early_close: bool
     calendar_version: str
+    first_completed_bar_available: bool = True
 
 
 def classify_venue_instant(
@@ -480,6 +514,7 @@ def classify_venue_instant(
             session_close_epoch=None,
             early_close=False,
             calendar_version=config.calendar_version,
+            first_completed_bar_available=False,
         )
     if epoch < session.start_epoch + BAR_SECONDS:
         status = STATUS_REOPEN_TRANSITION
@@ -497,6 +532,7 @@ def classify_venue_instant(
         session_close_epoch=session.end_epoch,
         early_close=session.early_close,
         calendar_version=config.calendar_version,
+        first_completed_bar_available=bool(epoch >= session.start_epoch + BAR_SECONDS),
     )
 
 
@@ -517,6 +553,8 @@ class VenueWindow:
     origin_session_close_epoch: int | None
     target_session_close_epoch: int | None
     calendar_version: str
+    origin_first_bar_completed: bool = True
+    target_first_bar_completed: bool = True
 
 
 def classify_venue_window(
@@ -569,6 +607,13 @@ def classify_venue_window(
         status = STATUS_CLOSED
         open_leg_required = False
 
+    # ``P2-03``: an exact reopen instant (``09:00`` Tehran / ``08:30`` Herat /
+    # ``22:00`` Sunday XAU) has no completed 5-minute candle yet.  We cannot
+    # demand an open settlement candle before the first bar closes.
+    if target.is_open and not target.first_completed_bar_available:
+        status = STATUS_REOPEN_TRANSITION
+        open_leg_required = False
+
     return VenueWindow(
         venue=venue,
         origin_close_epoch=origin_close_epoch,
@@ -583,6 +628,8 @@ def classify_venue_window(
         origin_session_close_epoch=origin.session_close_epoch,
         target_session_close_epoch=target.session_close_epoch,
         calendar_version=config.calendar_version,
+        origin_first_bar_completed=origin.first_completed_bar_available,
+        target_first_bar_completed=target.first_completed_bar_available,
     )
 
 
@@ -597,6 +644,8 @@ class BoundaryStatus:
     last_valid_bar_ending_at_close: bool
     new_trade_available: bool
     venue_open_at_instant: bool
+    is_session_open_boundary: bool = False
+    first_completed_bar_available: bool = False
 
 
 def boundary_bar_and_trade_status(
@@ -628,6 +677,18 @@ def boundary_bar_and_trade_status(
     is_boundary = bool(
         bar_start_session is not None and bar_start_session.end_epoch == close_epoch
     )
+    # ``P2-03``: an exact session open boundary (e.g. ``09:00`` Tehran) has no
+    # completed bar yet; the first completed 5-minute bar only exists once the
+    # ``[09:00, 09:05)`` candle closes.
+    is_session_open_boundary = bool(
+        session is not None and session.start_epoch == close_epoch
+    )
+    first_completed_bar_available = bool(
+        aligned
+        and bar_start_session is not None
+        and bar_start_session.start_epoch <= bar_start
+        and bar_start_session.end_epoch >= close_epoch
+    )
     return BoundaryStatus(
         venue=venue,
         close_epoch=close_epoch,
@@ -636,6 +697,8 @@ def boundary_bar_and_trade_status(
         last_valid_bar_ending_at_close=last_valid_bar,
         new_trade_available=bool(has_new_trade and session is not None),
         venue_open_at_instant=session is not None,
+        is_session_open_boundary=is_session_open_boundary,
+        first_completed_bar_available=first_completed_bar_available,
     )
 
 

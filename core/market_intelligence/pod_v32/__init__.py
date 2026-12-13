@@ -352,6 +352,17 @@ from .wave2_ttm import (
     simulate_ttm_continuation,
     validate_ttm_request,
 )
+from .offline_pipeline import (
+    ConnectionAuditRecord,
+    OfflineCycleInput,
+    OfflineCycleResult,
+    OfflinePipelineArtifacts,
+    PipelineInterruptedError,
+    build_canonical_offline_cycle_input,
+    fit_offline_pipeline_artifacts,
+    run_offline_ablation,
+    run_offline_cycle,
+)
 from .stage5_release import (
     ALLOWED_BUNDLE_ORIGINS,
     BUNDLE_KIND_LIVE_SOAK,
@@ -800,4 +811,16 @@ __all__ += [
     "run_rollback_route_a_disable_specialists",
     "run_rollback_route_b_full_incumbent_fallback",
     "validate_holdout_integrity",
+]
+
+__all__ += [
+    "ConnectionAuditRecord",
+    "OfflineCycleInput",
+    "OfflineCycleResult",
+    "OfflinePipelineArtifacts",
+    "PipelineInterruptedError",
+    "build_canonical_offline_cycle_input",
+    "fit_offline_pipeline_artifacts",
+    "run_offline_ablation",
+    "run_offline_cycle",
 ]

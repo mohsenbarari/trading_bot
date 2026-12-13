@@ -1363,10 +1363,23 @@ class V32Stage3TrajectoryAndCommitteeTests(unittest.TestCase):
         self.assertIsNone(cache.lookup(request))
         cache.record(request, "response")
         self.assertEqual(cache.lookup(request), "response")
-        cache.record_raw(request.cache_key, request.prompt_bytes + b"x", "bad")
+        # ``P2-05``: a write-time content collision is rejected (no silent overwrite).
         with self.assertRaises(ContractViolation) as ctx:
-            cache.lookup(request)
+            cache.record_raw(request.cache_key, request.prompt_bytes + b"x", "bad")
         self.assertEqual(ctx.exception.code, "CACHE_CONTENT_COLLISION")
+        # A same-bytes different-response write is a response conflict.
+        with self.assertRaises(ContractViolation) as conflict:
+            cache.record_raw(request.cache_key, request.prompt_bytes, "different")
+        self.assertEqual(conflict.exception.code, "CACHE_RESPONSE_CONFLICT")
+        # Identical replay is idempotent, not an error.
+        cache.record(request, "response")
+        self.assertEqual(cache.lookup(request), "response")
+        # A seeded store whose bytes differ is still caught at read time.
+        seeded = arb.IsolatedCacheStore()
+        seeded.record_raw(request.cache_key, request.prompt_bytes + b"x", "bad")
+        with self.assertRaises(ContractViolation) as read_ctx:
+            seeded.lookup(request)
+        self.assertEqual(read_ctx.exception.code, "CACHE_CONTENT_COLLISION")
 
     # 53-62 Proposal validation and factor-only recomposition ----------
     def test_4b_rejects_direct_abshodeh_forms(self):

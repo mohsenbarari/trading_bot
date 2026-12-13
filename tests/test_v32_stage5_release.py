@@ -876,12 +876,25 @@ class V32Stage5ReleaseEvidenceTests(unittest.TestCase):
         )
         self.assertEqual(len(snapshot.latency_samples_ms), 5)
         self.assertTrue(all(value > 0.0 for value in snapshot.latency_samples_ms))
+        self.assertTrue(snapshot.baseline_samples_ms)
+        self.assertTrue(snapshot.candidate_samples_ms)
+        self.assertGreater(snapshot.cold_start_sec, 0.0)
+        self.assertEqual(snapshot.burst_backlog_peak, 2)
+        self.assertEqual(snapshot.backlog_count, 0)
+        self.assertEqual(snapshot.deadline_breach_count, 0)
+        self.assertLess(snapshot.p99_ms, 250.0)
         self.assertEqual(snapshot.latency_scope, release.LATENCY_SCOPE_INCREMENTAL_BUS)
         self.assertGreater(snapshot.peak_rss_mb, 0.0)
         self.assertLess(snapshot.peak_rss_mb, release.DEFAULT_MAX_RSS_MB)
         self.assertGreater(snapshot.p99_ms, 0.0)
         self.assertTrue(verdict.ok, verdict.violations)
         self.assertEqual(verdict.violations, ())
+        strict_snapshot, strict_verdict = release.run_in_memory_v32_latency_benchmark(
+            iterations=5, num_paths=16, cycle_deadline_ms=0.0001
+        )
+        self.assertFalse(strict_verdict.ok)
+        self.assertGreater(strict_snapshot.deadline_breach_count, 0)
+        self.assertIn("DEADLINE_BREACH_DETECTED", strict_verdict.violations)
 
     def test_route_a_specialists_collapse_to_baseline_bit_for_bit(self):
         result = release.run_rollback_route_a_disable_specialists()
@@ -939,6 +952,9 @@ class V32Stage5ReleaseEvidenceTests(unittest.TestCase):
             set(result.mode_digests),
             {"incumbent", "v32_bypass"},
         )
+        for mode in ("incumbent", "v32_bypass"):
+            self.assertIn("prompts", result.mode_digests[mode])
+            self.assertIn("feedback", result.mode_digests[mode])
 
     def test_route_b_fault_injections_fail_closed(self):
         incumbent_write = release.run_rollback_route_b_full_incumbent_fallback(
@@ -1197,7 +1213,7 @@ class V32Stage5ReleaseEvidenceTests(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom):
                 if node.level:
                     module = (node.module or "").split(".")[0]
-                    self.assertIn(module, {"contracts", "baselines", "oof_combiner", "offer_engines", "sim_4a", "arb_4b", "isolation", "clock_calendar"})
+                    self.assertIn(module, {"contracts", "baselines", "oof_combiner", "offer_engines", "sim_4a", "arb_4b", "isolation", "clock_calendar", "offline_pipeline"})
                     continue
                 top_level.add((node.module or "").split(".")[0])
         self.assertFalse(top_level & forbidden, sorted(top_level & forbidden))

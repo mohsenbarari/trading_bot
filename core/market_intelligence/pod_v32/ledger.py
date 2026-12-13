@@ -50,6 +50,22 @@ from .settlement import (
 )
 
 PRODUCTION_ROOTS: tuple[Path, ...] = (Path("/srv/trading-bot"),)
+# ``P2-11``: live incumbent database filenames may never be opened as a candidate
+# ledger, regardless of any caller-supplied override.
+INCUMBENT_PRODUCTION_FILENAMES: frozenset[str] = frozenset(
+    {
+        "v3_eval_ledger.sqlite3",
+        "herat-abshodeh-ohlcv.sqlite3",
+        "news_intel.sqlite3",
+        "pod_orchestrator.sqlite3",
+        "pod_bus.sqlite3",
+        "bubble_lab_tape.sqlite3",
+        "estimator_state.sqlite3",
+        "trading_bot.db",
+    }
+)
+ISOLATED_SHADOW_SUBDIR = "pod_v32_shadow"
+ISOLATED_SHADOW_FILE_PREFIX = "v32_candidate_"
 MIN_EMBARGO_SECONDS = 86400
 _PARITY_TOLERANCE = 1e-6
 _CALENDAR_VENUES = {
@@ -260,14 +276,53 @@ class CandidateOutcomeLedger:
     """Isolated immutable candidate-outcome store on a caller-supplied path."""
 
     def __init__(
-        self, db_path: Path | str, *, allow_production_path: bool = False
+        self,
+        db_path: Path | str,
+        *,
+        allow_production_path: bool = False,
+        isolated_shadow_root: Path | str | None = None,
     ) -> None:
         path = _coerce_path(db_path)
-        if _is_production_path(path) and not allow_production_path:
+        resolved = path.resolve()
+        # 1. Incumbent live DB names are forbidden unconditionally.
+        if path.name.lower() in INCUMBENT_PRODUCTION_FILENAMES:
             raise LedgerRejection(
-                "REFUSED_PRODUCTION_PATH",
-                f"{path} is inside a live production root; sandbox only",
+                "REFUSED_INCUMBENT_STORE_NAME",
+                f"{path.name} is a live incumbent store filename; sandbox only",
             )
+        # 2. ``allow_production_path`` is removed entirely.
+        if allow_production_path:
+            raise LedgerRejection(
+                "ALLOW_PRODUCTION_PATH_FORBIDDEN",
+                "allow_production_path is removed; use explicit isolated_shadow_root",
+            )
+        # 3. Any explicit shadow root or production-rooted path enforces the
+        # isolated ``pod_v32_shadow/v32_candidate_*`` boundary.
+        is_prod = _is_production_path(path)
+        if is_prod or isolated_shadow_root is not None:
+            permitted = False
+            if isolated_shadow_root is not None:
+                shadow_root = (
+                    Path(isolated_shadow_root).expanduser().resolve()
+                    / ISOLATED_SHADOW_SUBDIR
+                )
+                try:
+                    inside = resolved.is_relative_to(shadow_root)
+                except ValueError:
+                    inside = False
+                if inside and path.name.startswith(ISOLATED_SHADOW_FILE_PREFIX):
+                    permitted = True
+            if not permitted:
+                code = (
+                    "REFUSED_PRODUCTION_PATH"
+                    if is_prod
+                    else "REFUSED_SHADOW_PATH"
+                )
+                raise LedgerRejection(
+                    code,
+                    f"{path} must live under isolated_shadow_root/"
+                    f"{ISOLATED_SHADOW_SUBDIR} with {ISOLATED_SHADOW_FILE_PREFIX!r} prefix",
+                )
         if path.exists() and path.is_dir():
             raise LedgerRejection("DB_PATH_IS_DIRECTORY", str(path))
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -631,6 +686,36 @@ class CandidateOutcomeLedger:
                     canonical_json(dict(record.effect_summary)),
                 ),
             )
+
+    # -- resumable idempotency probes --------------------------------------
+    def prediction_exists(self, artifact_id: str) -> bool:
+        """Whether an ``artifact_id`` prediction row is already inserted."""
+
+        row = self._conn.execute(
+            "SELECT 1 FROM predictions WHERE artifact_id = ? LIMIT 1", (artifact_id,)
+        ).fetchone()
+        return row is not None
+
+    def consumption_exists(self, record: ConsumptionRecord) -> bool:
+        """Whether the exact ``(node, artifact, decision, epoch)`` consumption exists."""
+
+        row = self._conn.execute(
+            "SELECT 1 FROM consumptions WHERE consumer_node = ? AND artifact_id = ? "
+            "AND decision_id = ? AND consumed_epoch = ? LIMIT 1",
+            (
+                record.consumer_node,
+                record.artifact_id,
+                record.decision_id,
+                record.consumed_epoch,
+            ),
+        ).fetchone()
+        return row is not None
+
+    def consumption_count(self) -> int:
+        """Total append-only consumption rows recorded so far."""
+
+        row = self._conn.execute("SELECT COUNT(*) FROM consumptions").fetchone()
+        return int(row[0]) if row is not None else 0
 
 
     # -- settlements -------------------------------------------------------

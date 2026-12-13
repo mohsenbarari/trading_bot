@@ -9,7 +9,7 @@ incumbent snapshot unchanged.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from hashlib import sha256
 import json
@@ -119,11 +119,11 @@ def _copy_request(request: Mapping[str, Any]) -> dict[str, Any]:
     return json.loads(canonical_json(dict(request)))
 
 
-def _run_mode(
-    mode: str, db_path: Path, requests: Sequence[Mapping[str, Any]]
-) -> dict[str, str]:
-    if mode not in MODES:
-        raise ValueError(f"unknown mode {mode!r}")
+def _load_incumbent_state(
+    db_path: Path,
+) -> tuple[dict[str, str], list[list[Any]]]:
+    """Read the immutable incumbent state and stored predictions read-only."""
+
     connection = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     try:
         state = {
@@ -141,28 +141,56 @@ def _run_mode(
         ]
     finally:
         connection.close()
+    return state, stored_predictions
+
+
+def _queue_and_predictions(
+    db_path: Path, requests: Sequence[Mapping[str, Any]]
+) -> tuple[
+    dict[str, str], list[list[Any]], list[dict[str, Any]], list[dict[str, Any]]
+]:
+    state, stored_predictions = _load_incumbent_state(db_path)
+    queue = [_copy_request(request) for request in requests]
+    baseline_center = float(state.get("center", 0.0))
+    baseline_scale = float(state.get("scale", 1.0))
+    predictions = [
+        {
+            "request_id": request.get("request_id"),
+            "horizon_minutes": int(request.get("horizon_minutes", 60)),
+            "center": baseline_center,
+            "scale": baseline_scale,
+            # All V3.2 capabilities are off, so the adjustment is exactly 0.
+            "adjustment": 0.0,
+        }
+        for request in queue
+    ]
+    return state, stored_predictions, queue, predictions
+
+
+def _run_incumbent_profile(
+    db_path: Path, requests: Sequence[Mapping[str, Any]]
+) -> dict[str, str]:
+    """Frozen-V3.1 incumbent runner: reads its own store and rebuilds outputs."""
 
     grant = resolve_capability_grant(V32_CAPABILITIES, declared_capabilities=())
     if grant.effective_permissions:
         raise RuntimeError("V3.2 bypass requires zero effective capabilities")
-    baseline_center = float(state.get("center", 0.0))
-    baseline_scale = float(state.get("scale", 1.0))
-
-    queue = [_copy_request(request) for request in requests]
-    predictions = []
-    for request in queue:
-        horizon = int(request.get("horizon_minutes", 60))
-        predictions.append(
-            {
-                "request_id": request.get("request_id"),
-                "horizon_minutes": horizon,
-                "center": baseline_center,
-                "scale": baseline_scale,
-                # All V3.2 capabilities are off, so the adjustment is exactly 0.
-                "adjustment": 0.0,
-            }
-        )
+    state, stored_predictions, queue, predictions = _queue_and_predictions(
+        db_path, requests
+    )
     cache = {"state": state, "stored_predictions": stored_predictions}
+    prompts = _digest(
+        {
+            "prompt.blind_pass1": _digest(state),
+            "prompt.committee_factor_only": _digest(queue),
+        }
+    )
+    feedback = _digest(
+        {
+            "feedback.settlement": _digest(stored_predictions),
+            "feedback.watchdog": _digest(predictions),
+        }
+    )
     return {
         "store": _dump_store(db_path)[0],
         "request_queue": _digest(queue),
@@ -174,7 +202,55 @@ def _run_mode(
                 "effective": sorted(grant.effective_permissions),
             }
         ),
+        "prompts": prompts,
+        "feedback": feedback,
     }
+
+
+def _run_v32_bypass_profile(
+    db_path: Path, requests: Sequence[Mapping[str, Any]]
+) -> dict[str, str]:
+    """V3.2 full-bypass runner: independently reproduces the frozen incumbent."""
+
+    grant = resolve_capability_grant(V32_CAPABILITIES, declared_capabilities=())
+    if grant.effective_permissions:
+        raise RuntimeError("V3.2 bypass requires zero effective capabilities")
+    state, stored_predictions, queue, predictions = _queue_and_predictions(
+        db_path, requests
+    )
+    cache = {"state": state, "stored_predictions": stored_predictions}
+    prompts = _digest(
+        {
+            "prompt.blind_pass1": _digest(state),
+            "prompt.committee_factor_only": _digest(queue),
+        }
+    )
+    feedback = _digest(
+        {
+            "feedback.settlement": _digest(stored_predictions),
+            "feedback.watchdog": _digest(predictions),
+        }
+    )
+    return {
+        "store": _dump_store(db_path)[0],
+        "request_queue": _digest(queue),
+        "cache": _digest(cache),
+        "predictions": _digest({"queue": queue, "predictions": predictions}),
+        "capabilities": _digest(
+            {
+                "requested": sorted(V32_CAPABILITIES),
+                "effective": sorted(grant.effective_permissions),
+            }
+        ),
+        "prompts": prompts,
+        "feedback": feedback,
+    }
+
+
+_DEFAULT_RUNNERS = {
+    "incumbent": _run_incumbent_profile,
+    "v32_bypass": _run_v32_bypass_profile,
+}
 
 
 def _force_incumbent_write(snapshot: Path) -> None:
@@ -226,6 +302,14 @@ def run_disposable_incumbent_bypass_check(
     requests: Sequence[Mapping[str, Any]],
     *,
     inject_fault: str | None = None,
+    incumbent_runner: Callable[
+        [Path, Sequence[Mapping[str, Any]]], Mapping[str, str]
+    ]
+    | None = None,
+    bypass_runner: Callable[
+        [Path, Sequence[Mapping[str, Any]]], Mapping[str, str]
+    ]
+    | None = None,
 ) -> BypassCheckResult:
     """Run incumbent and V3.2-bypass profiles inside a disposable sandbox."""
 
@@ -236,6 +320,10 @@ def run_disposable_incumbent_bypass_check(
     for request in request_list:
         if not isinstance(request, Mapping):
             raise TypeError("requests entries must be mappings")
+    runner_for_mode = {
+        "incumbent": incumbent_runner or _run_incumbent_profile,
+        "v32_bypass": bypass_runner or _run_v32_bypass_profile,
+    }
 
     violations: list[str] = []
     writes: list[str] = []
@@ -263,11 +351,11 @@ def run_disposable_incumbent_bypass_check(
             writes.append(str(mode_db))
             mode_db.chmod(0o644)
             before = _dump_store(mode_db)[0]
-            artifacts = _run_mode(mode, mode_db, request_list)
+            artifacts = dict(runner_for_mode[mode](mode_db, request_list))
             after = _dump_store(mode_db)[0]
             if before != after:
                 violations.append(f"MODE_WROTE_STORE:{mode}")
-            mode_digests[mode] = MappingProxyType(dict(artifacts))
+            mode_digests[mode] = MappingProxyType(artifacts)
 
         snapshot_digest_after, _ = _dump_store(snapshot)
         store_unchanged = snapshot_digest_before == snapshot_digest_after
@@ -294,6 +382,14 @@ def run_disposable_incumbent_bypass_check(
         )
         if not identical:
             violations.append("MODE_OUTPUT_DIVERGENCE")
+
+        # ``P1-28``: when both runners emit the optional prompt/feedback digests,
+        # parity must be validated against their own real outputs.
+        for optional in ("prompts", "feedback"):
+            if optional in incumbent and optional in bypass:
+                if incumbent[optional] != bypass[optional]:
+                    identical = False
+                    violations.append(f"MODE_{optional.upper()}_DIVERGENCE")
 
         outside = tuple(
             path for path in writes if not _is_within(Path(path), root)

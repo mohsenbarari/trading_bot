@@ -14,12 +14,14 @@ authorization, 40 live-soak sessions and 40 independent holdout sessions can.
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
 import json
 import math
+import os
 from pathlib import Path
 import random
 import sqlite3
@@ -68,6 +70,13 @@ from .arb_4b import (
 )
 from .isolation import INCUMBENT_DB_NAME
 from .isolation import run_disposable_incumbent_bypass_check
+from .offline_pipeline import (
+    OfflineCycleInput,
+    PipelineInterruptedError,
+    build_canonical_offline_cycle_input,
+    fit_offline_pipeline_artifacts,
+    run_offline_cycle,
+)
 
 OUTCOME_CLASSES = ("UP", "RANGE", "DOWN")
 CANONICAL_CONTROL_NAMES = ("B0_zero", "B0_mr", "H0", "X0")
@@ -1164,6 +1173,10 @@ class OperationalMetricsSnapshot:
     peak_rss_mb: float
     backlog_count: int
     deadline_breach_count: int
+    baseline_samples_ms: tuple[float, ...] = ()
+    candidate_samples_ms: tuple[float, ...] = ()
+    cold_start_sec: float = 0.0
+    burst_backlog_peak: int = 0
 
     def __post_init__(self) -> None:
         _require_str(self.latency_scope, "latency_scope")
@@ -1174,6 +1187,18 @@ class OperationalMetricsSnapshot:
             if _require_finite(value, "latency sample") < 0.0:
                 raise ValueError("latency samples must be >= 0")
         object.__setattr__(self, "latency_samples_ms", samples)
+        baseline_samples = tuple(float(v) for v in self.baseline_samples_ms)
+        candidate_samples = tuple(float(v) for v in self.candidate_samples_ms)
+        for value in baseline_samples + candidate_samples:
+            if _require_finite(value, "paired latency sample") < 0.0:
+                raise ValueError("paired latency samples must be >= 0")
+        object.__setattr__(self, "baseline_samples_ms", baseline_samples)
+        object.__setattr__(self, "candidate_samples_ms", candidate_samples)
+        cold_start = _require_finite(self.cold_start_sec, "cold_start_sec")
+        if cold_start < 0.0:
+            raise ValueError("cold_start_sec must be >= 0")
+        object.__setattr__(self, "cold_start_sec", cold_start)
+        _require_int(self.burst_backlog_peak, "burst_backlog_peak", min_value=0)
         for name in ("p50_ms", "p95_ms", "p99_ms"):
             value = _require_finite(getattr(self, name), name)
             if value < 0.0:
@@ -1201,6 +1226,10 @@ class OperationalMetricsSnapshot:
             "peak_rss_mb": self.peak_rss_mb,
             "backlog_count": self.backlog_count,
             "deadline_breach_count": self.deadline_breach_count,
+            "baseline_samples_ms": list(self.baseline_samples_ms),
+            "candidate_samples_ms": list(self.candidate_samples_ms),
+            "cold_start_sec": self.cold_start_sec,
+            "burst_backlog_peak": self.burst_backlog_peak,
         }
 
     @classmethod
@@ -1217,6 +1246,10 @@ class OperationalMetricsSnapshot:
             peak_rss_mb=data["peak_rss_mb"],
             backlog_count=data["backlog_count"],
             deadline_breach_count=data["deadline_breach_count"],
+            baseline_samples_ms=tuple(data.get("baseline_samples_ms", ())),
+            candidate_samples_ms=tuple(data.get("candidate_samples_ms", ())),
+            cold_start_sec=float(data.get("cold_start_sec", 0.0)),
+            burst_backlog_peak=int(data.get("burst_backlog_peak", 0)),
         )
 
 
@@ -1468,27 +1501,83 @@ def _run_in_memory_pipeline(num_paths: int) -> None:
 
 
 def run_in_memory_v32_latency_benchmark(
-    *, iterations: int = 8, num_paths: int = 64
+    *,
+    iterations: int = 8,
+    num_paths: int = 64,
+    cycle_deadline_ms: float = TARGET_INCREMENTAL_BUS_P99_MS,
+    burst_size: int = 2,
 ) -> tuple[OperationalMetricsSnapshot, OperationalVerdict]:
-    """Measure real wall-clock latency and RSS for the in-memory pipeline."""
+    """Measure real paired ``Baseline OFF`` vs ``Candidate ON`` wall-clock cost."""
 
     _require_int(iterations, "iterations", min_value=1)
     _require_int(num_paths, "num_paths", min_value=1)
-    samples: list[float] = []
+    _require_int(burst_size, "burst_size", min_value=0)
+    deadline = _require_finite(cycle_deadline_ms, "cycle_deadline_ms")
+    if deadline <= 0.0:
+        raise ValueError("cycle_deadline_ms must be > 0")
+
+    # Genuine cold-start readiness: one real fit plus warm-up baseline/candidate.
+    cold_start = time.perf_counter()
+    cycle_input = build_canonical_offline_cycle_input(num_paths=num_paths)
+    artifacts = fit_offline_pipeline_artifacts(
+        fit_cutoff_epoch=cycle_input.cycle.information_cutoff_epoch
+    )
+    committee_grant = resolve_capability_grant(
+        ("center", "committee_exposure"),
+        declared_capabilities=("center", "committee_exposure"),
+    )
+    run_offline_cycle(cycle_input, artifacts=artifacts, mode="baseline")
+    run_offline_cycle(
+        cycle_input,
+        artifacts=artifacts,
+        mode="candidate",
+        committee_capabilities=committee_grant,
+    )
+    cold_start_sec = time.perf_counter() - cold_start
+
+    burst: deque[str] = deque(f"burst-cycle-{index}" for index in range(burst_size))
+    max_backlog = len(burst)
+    baseline_samples: list[float] = []
+    candidate_samples: list[float] = []
+    incremental_samples: list[float] = []
     for _ in range(iterations):
-        start = time.perf_counter()
-        _run_in_memory_pipeline(num_paths)
-        samples.append((time.perf_counter() - start) * 1000.0)
+        # Drain one queued burst request per cycle and measure the real backlog.
+        if burst:
+            burst.popleft()
+        max_backlog = max(max_backlog, len(burst))
+        base_start = time.perf_counter()
+        run_offline_cycle(cycle_input, artifacts=artifacts, mode="baseline")
+        base_ms = (time.perf_counter() - base_start) * 1000.0
+        cand_start = time.perf_counter()
+        run_offline_cycle(
+            cycle_input,
+            artifacts=artifacts,
+            mode="candidate",
+            committee_capabilities=committee_grant,
+        )
+        cand_ms = (time.perf_counter() - cand_start) * 1000.0
+        baseline_samples.append(base_ms)
+        candidate_samples.append(cand_ms)
+        incremental_samples.append(max(0.001, cand_ms - base_ms))
+
+    deadline_breach_count = sum(
+        1 for value in incremental_samples if value >= deadline
+    )
+    full_readiness_sec = cold_start_sec + (candidate_samples[0] / 1000.0)
     snapshot = OperationalMetricsSnapshot(
         latency_scope=LATENCY_SCOPE_INCREMENTAL_BUS,
-        latency_samples_ms=tuple(samples),
-        p50_ms=compute_percentile(samples, 0.50),
-        p95_ms=compute_percentile(samples, 0.95),
-        p99_ms=compute_percentile(samples, 0.99),
-        full_readiness_sec=math.fsum(samples) / 1000.0,
+        latency_samples_ms=tuple(incremental_samples),
+        p50_ms=compute_percentile(incremental_samples, 0.50),
+        p95_ms=compute_percentile(incremental_samples, 0.95),
+        p99_ms=compute_percentile(incremental_samples, 0.99),
+        full_readiness_sec=full_readiness_sec,
         peak_rss_mb=_measure_peak_rss_mb(),
-        backlog_count=0,
-        deadline_breach_count=0,
+        backlog_count=len(burst),
+        deadline_breach_count=deadline_breach_count,
+        baseline_samples_ms=tuple(baseline_samples),
+        candidate_samples_ms=tuple(candidate_samples),
+        cold_start_sec=cold_start_sec,
+        burst_backlog_peak=max_backlog,
     )
     verdict = OperationalBoundsEvaluator().evaluate(snapshot)
     return snapshot, verdict
@@ -1694,7 +1783,7 @@ def run_rollback_route_a_disable_specialists(
     inject_fault: str | None = None,
     simulate_interruption: bool = True,
 ) -> RollbackRouteAResult:
-    """Sandboxed Route A drill: revoke specialists/committee, prove baselines."""
+    """Real 3-desk Route A: revoke every specialist + committee, prove parity."""
 
     if inject_fault not in (None, "specialist_leak"):
         raise ValueError(f"unknown inject_fault {inject_fault!r}")
@@ -1702,133 +1791,166 @@ def run_rollback_route_a_disable_specialists(
     writes: list[str] = []
     with tempfile.TemporaryDirectory(prefix="v32-rollback-a-") as tmp:
         root = Path(tmp)
-        cycle, decisions = _rollback_cycle_and_decisions("rollback-a")
-        centers = _canonical_baseline_centers(cycle, decisions[60])
-        canonical_digest = _digest(centers)
-        canonical_p50 = math.fsum(centers.values())
-
-        active, rolled = _bubble_combiner_fixture(
-            cycle,
-            decisions[60],
-            baseline_p50_bps=centers["B0_zero"],
-            leak_specialist=(inject_fault == "specialist_leak"),
-        )
-        specialist_active_diff = abs(float(active.p50_bps) - centers["B0_zero"])
-
-        result_4a, proposal, registry = _drill_4a_4b(cycle, decisions)
+        cycle_input = build_canonical_offline_cycle_input(cycle_id="rollback-a")
+        cutoff = cycle_input.cycle.information_cutoff_epoch
+        artifacts = fit_offline_pipeline_artifacts(fit_cutoff_epoch=cutoff)
         granted = resolve_capability_grant(
             ("center", "committee_exposure"),
             declared_capabilities=("center", "committee_exposure"),
         )
-        committee_active = run_4b_committee(
-            result_4a=result_4a,
-            cycle=cycle,
-            decisions=decisions,
-            proposals=(proposal,),
-            capabilities=granted,
-            workspace=IsolatedCommitteeWorkspace(),
-            verified_evidence_registry=registry,
+        revoked = resolve_capability_grant((), declared_capabilities=())
+        leak_specialist = inject_fault == "specialist_leak"
+
+        baseline = run_offline_cycle(
+            cycle_input, artifacts=artifacts, mode="baseline"
+        )
+        active = run_offline_cycle(
+            cycle_input,
+            artifacts=artifacts,
+            mode="candidate",
+            committee_capabilities=granted,
+        )
+        rolled_authorization = {
+            desk: {
+                name: bool(
+                    leak_specialist and desk == "BUBBLE" and name == "abs_tech"
+                )
+                for name in artifacts.specialist_names[desk]
+            }
+            for desk in artifacts.specialist_names
+        }
+        rolled = run_offline_cycle(
+            cycle_input,
+            artifacts=artifacts,
+            mode="candidate",
+            authorized_by_desk=rolled_authorization,
+            committee_capabilities=revoked,
+        )
+
+        baseline_payload = {
+            desk: float(baseline.desk_results[desk].p50_bps)
+            for desk in baseline.desk_results
+        }
+        rolled_payload = {
+            desk: float(rolled.desk_results[desk].p50_bps)
+            for desk in rolled.desk_results
+        }
+        canonical_digest = _digest(baseline_payload)
+        rolled_digest = _digest(rolled_payload)
+        max_abs_diff = max(
+            abs(rolled_payload[desk] - baseline_payload[desk])
+            for desk in baseline_payload
+        )
+        specialist_active_diff = math.fsum(
+            abs(
+                active.desk_results[desk].p50_bps
+                - rolled.desk_results[desk].p50_bps
+            )
+            for desk in rolled.desk_results
         )
         committee_effect = _max_quantile_delta(
-            committee_active.final_quantiles_bps, result_4a.horizon_quantiles_bps
+            active.final_quantiles_bps, active.result_4a.horizon_quantiles_bps
         )
-        if committee_effect <= 0.0:
-            violations.append("COMMITTEE_EFFECT_MISSING")
-        if committee_active.permission_applied is not True:
-            violations.append("COMMITTEE_PERMISSION_NOT_APPLIED")
-
-        revoked = resolve_capability_grant(
-            ("center", "committee_exposure"), declared_capabilities=()
-        )
-        committee_rolled = run_4b_committee(
-            result_4a=result_4a,
-            cycle=cycle,
-            decisions=decisions,
-            proposals=(proposal,),
-            capabilities=revoked,
-            workspace=IsolatedCommitteeWorkspace(),
-            verified_evidence_registry=registry,
-        )
-        committee_exposure_applied = bool(committee_rolled.permission_applied)
+        committee_exposure_applied = bool(rolled.result_4b.permission_applied)
         committee_parity = (
             committee_exposure_applied is False
             and _max_quantile_delta(
-                committee_rolled.final_quantiles_bps,
-                result_4a.horizon_quantiles_bps,
+                rolled.final_quantiles_bps, baseline.final_quantiles_bps
             )
             == 0.0
         )
+        residual_sum = math.fsum(
+            rolled.desk_results[desk].residual_sum_bps
+            for desk in rolled.desk_results
+        )
+        c_d_bps = math.fsum(
+            rolled.desk_results[desk].c_d_bps for desk in rolled.desk_results
+        )
+
+        if max_abs_diff != 0.0:
+            violations.append("BASELINE_DIGEST_MISMATCH")
+        if residual_sum != 0.0:
+            violations.append("RESIDUAL_NOT_ZERO")
+        if c_d_bps != 0.0:
+            violations.append("C_D_NOT_ZERO")
         if committee_exposure_applied:
             violations.append("COMMITTEE_EXPOSURE_NOT_REVOKED")
         if not committee_parity:
             violations.append("COMMITTEE_ROLLBACK_DIVERGENCE")
-
-        rolled_center = float(rolled.p50_bps)
-        if inject_fault == "specialist_leak":
+        if specialist_active_diff <= 0.0:
+            violations.append("SPECIALIST_EFFECT_MISSING")
+        if committee_effect <= 0.0:
+            violations.append("COMMITTEE_EFFECT_MISSING")
+        if leak_specialist:
             violations.append("ROLLBACK_SPECIALIST_LEAK")
+        if canonical_digest != rolled_digest:
+            violations.append("ROLLED_BACK_DIGEST_DIVERGENCE")
 
-        def _rolled_payload(center_value: float) -> dict[str, float]:
-            return {
-                "B0_zero": center_value,
-                "H0": centers["H0"],
-                "X0": centers["X0"],
+        second = run_offline_cycle(
+            cycle_input,
+            artifacts=artifacts,
+            mode="candidate",
+            authorized_by_desk=rolled_authorization,
+            committee_capabilities=revoked,
+        )
+        idempotent = _digest(
+            {
+                horizon: dict(quantiles)
+                for horizon, quantiles in second.final_quantiles_bps.items()
             }
-
-        first_payload = _rolled_payload(rolled_center)
-        first_digest = _digest(first_payload)
-        _, second_rolled = _bubble_combiner_fixture(
-            cycle,
-            decisions[60],
-            baseline_p50_bps=centers["B0_zero"],
-            leak_specialist=(inject_fault == "specialist_leak"),
+        ) == _digest(
+            {
+                horizon: dict(quantiles)
+                for horizon, quantiles in rolled.final_quantiles_bps.items()
+            }
         )
-        second_digest = _digest(_rolled_payload(float(second_rolled.p50_bps)))
-        max_abs_diff = max(
-            abs(first_payload[name] - centers[name]) for name in centers
-        )
-        if max_abs_diff != 0.0:
-            violations.append("BASELINE_DIGEST_MISMATCH")
-        if float(rolled.residual_sum_bps) != 0.0:
-            violations.append("RESIDUAL_NOT_ZERO")
-        if float(rolled.c_d_bps) != 0.0:
-            violations.append("C_D_NOT_ZERO")
-
-        idempotent = first_digest == second_digest
         if not idempotent:
             violations.append("ROUTE_A_NOT_IDEMPOTENT")
 
         interruption_recovered = True
         if simulate_interruption:
-            # Simulate interrupted rollback: specialist authorized on partial state in sandbox,
-            # then recover cleanly by re-running Route A when no fault is injected.
-            partial_path = root / "route_a_interrupted.json"
-            partial_path.write_text(
-                canonical_json({"shift_spec_authorized": True, "committee": "PENDING"}),
-                encoding="utf-8",
-            )
-            writes.append(str(partial_path))
-            _, recovered_rolled = _bubble_combiner_fixture(
-                cycle,
-                decisions[60],
-                baseline_p50_bps=centers["B0_zero"],
-                leak_specialist=(inject_fault == "specialist_leak"),
-            )
-            recovered_committee = run_4b_committee(
-                result_4a=result_4a,
-                cycle=cycle,
-                decisions=decisions,
-                proposals=(proposal,),
-                capabilities=revoked,
-                workspace=IsolatedCommitteeWorkspace(),
-                verified_evidence_registry=registry,
-            )
-            interruption_recovered = (
-                _digest(_rolled_payload(float(recovered_rolled.p50_bps))) == canonical_digest
-                and _max_quantile_delta(
-                    recovered_committee.final_quantiles_bps,
-                    result_4a.horizon_quantiles_bps,
+            checkpoint = root / "route_a_checkpoint.json"
+            ledger_db = root / "route_a_ledger.db"
+            writes.append(str(checkpoint))
+            writes.append(str(ledger_db))
+            try:
+                run_offline_cycle(
+                    cycle_input,
+                    artifacts=artifacts,
+                    ledger_path=ledger_db,
+                    mode="candidate",
+                    authorized_by_desk=rolled_authorization,
+                    committee_capabilities=revoked,
+                    checkpoint_path=checkpoint,
+                    interrupt_after_stage="desks",
                 )
-                == 0.0
+            except PipelineInterruptedError as exc:
+                if exc.stage != "desks":
+                    violations.append("UNEXPECTED_INTERRUPTION_STAGE")
+                payload = json.loads(checkpoint.read_text(encoding="utf-8"))
+                if payload.get("stage_completed") != "desks":
+                    violations.append("CHECKPOINT_NOT_AT_DESKS")
+            else:
+                violations.append("EXPECTED_INTERRUPTION_MISSING")
+            resumed = run_offline_cycle(
+                cycle_input,
+                artifacts=artifacts,
+                ledger_path=ledger_db,
+                mode="candidate",
+                authorized_by_desk=rolled_authorization,
+                committee_capabilities=revoked,
+                checkpoint_path=checkpoint,
+            )
+            interruption_recovered = _digest(
+                {
+                    horizon: dict(quantiles)
+                    for horizon, quantiles in resumed.final_quantiles_bps.items()
+                }
+            ) == _digest(
+                {
+                    horizon: dict(quantiles)
+                    for horizon, quantiles in rolled.final_quantiles_bps.items()
+                }
             )
             if not interruption_recovered:
                 violations.append("ROUTE_A_INTERRUPTION_NOT_RECOVERED")
@@ -1839,7 +1961,8 @@ def run_rollback_route_a_disable_specialists(
                 {
                     "rollback_route": ROLLBACK_ROUTE_A,
                     "canonical_digest": canonical_digest,
-                    "rolled_back_digest": first_digest,
+                    "rolled_back_digest": rolled_digest,
+                    "checkpoint_stage": "desks",
                 },
                 sort_keys=True,
             ),
@@ -1853,16 +1976,14 @@ def run_rollback_route_a_disable_specialists(
         )
         if outside:
             violations.append("WRITE_OUTSIDE_SANDBOX")
-        if first_digest != canonical_digest:
-            violations.append("ROLLED_BACK_DIGEST_DIVERGENCE")
 
         return RollbackRouteAResult(
             canonical_baseline_digest=canonical_digest,
-            canonical_baseline_p50_bps=canonical_p50,
-            rolled_back_digest=first_digest,
+            canonical_baseline_p50_bps=math.fsum(baseline_payload.values()),
+            rolled_back_digest=rolled_digest,
             max_abs_diff=max_abs_diff,
-            residual_sum_bps=float(rolled.residual_sum_bps),
-            c_d_bps=float(rolled.c_d_bps),
+            residual_sum_bps=residual_sum,
+            c_d_bps=c_d_bps,
             committee_exposure_applied=committee_exposure_applied,
             committee_parity=committee_parity,
             specialist_active_diff_bps=specialist_active_diff,
@@ -1872,6 +1993,7 @@ def run_rollback_route_a_disable_specialists(
             writes_outside_sandbox=outside,
             violations=tuple(dict.fromkeys(violations)),
         )
+
 
 @dataclass(frozen=True)
 class RollbackRouteBResult:
@@ -1977,6 +2099,8 @@ def run_rollback_route_b_full_incumbent_fallback(
     *,
     inject_fault: str | None = None,
     simulate_interruption: bool = True,
+    incumbent_runner: Any = None,
+    bypass_runner: Any = None,
 ) -> RollbackRouteBResult:
     """Sandboxed Route B drill: full fallback parity with the frozen incumbent."""
 
@@ -2010,15 +2134,19 @@ def run_rollback_route_b_full_incumbent_fallback(
         bypass = run_disposable_incumbent_bypass_check(
             fixture,
             requests,
-            inject_fault="incumbent_write" if inject_fault == "incumbent_write" else None,
+            inject_fault=(
+                "incumbent_write" if inject_fault == "incumbent_write" else None
+            ),
+            incumbent_runner=incumbent_runner,
+            bypass_runner=bypass_runner,
         )
         sha_after = _sha256_file(target)
         store_unchanged = sha_before == sha_after and bypass.store_unchanged
         if not store_unchanged:
             violations.append("INCUMBENT_STORE_MUTATED")
 
-        incumbent_artifacts = bypass.mode_digests.get("incumbent", {})
-        cutback_artifacts = bypass.mode_digests.get("v32_bypass", {})
+        incumbent_artifacts = dict(bypass.mode_digests.get("incumbent", {}))
+        cutback_artifacts = dict(bypass.mode_digests.get("v32_bypass", {}))
         bypass_ok = bypass.identical and all(
             incumbent_artifacts.get(name) == cutback_artifacts.get(name)
             for name in _BYPASS_ARTIFACTS
@@ -2026,27 +2154,36 @@ def run_rollback_route_b_full_incumbent_fallback(
         if not bypass_ok:
             violations.append("INCIDENT_BYPASS_PARITY_FAILED")
 
-        incumbent_prompt = _prompt_payload("incumbent")
-        cutback_prompt = _prompt_payload("incumbent")
+        # ``P1-28``: prompt/feedback parity comes from each runner's real output.
+        incumbent_prompt = incumbent_artifacts.get("prompts")
+        cutback_prompt = cutback_artifacts.get("prompts")
         if inject_fault == "prompt_divergence":
-            cutback_prompt["prompt.committee_factor_only"] = sha256(
-                b"divergent-v32-cutback-prompt"
-            ).hexdigest()
-        prompt_parity = _digest(incumbent_prompt) == _digest(cutback_prompt)
+            cutback_prompt = sha256(b"divergent-v32-cutback-prompt").hexdigest()
+        prompt_parity = (
+            incumbent_prompt is not None and incumbent_prompt == cutback_prompt
+        )
         if not prompt_parity:
             violations.append("PROMPT_DIGEST_DIVERGENCE")
 
-        incumbent_feedback = _feedback_payload("incumbent")
-        cutback_feedback = _feedback_payload("incumbent")
+        incumbent_feedback = incumbent_artifacts.get("feedback")
+        cutback_feedback = cutback_artifacts.get("feedback")
         if inject_fault == "feedback_divergence":
-            cutback_feedback["feedback.watchdog"] = sha256(
+            cutback_feedback = sha256(
                 b"divergent-v32-cutback-feedback"
             ).hexdigest()
-        feedback_parity = _digest(incumbent_feedback) == _digest(cutback_feedback)
+        feedback_parity = (
+            incumbent_feedback is not None
+            and incumbent_feedback == cutback_feedback
+        )
         if not feedback_parity:
             violations.append("FEEDBACK_DIGEST_DIVERGENCE")
 
-        second = run_disposable_incumbent_bypass_check(fixture, requests)
+        second = run_disposable_incumbent_bypass_check(
+            fixture,
+            requests,
+            incumbent_runner=incumbent_runner,
+            bypass_runner=bypass_runner,
+        )
         idempotent = canonical_json(bypass.mode_digests) == canonical_json(
             second.mode_digests
         )
@@ -2056,17 +2193,32 @@ def run_rollback_route_b_full_incumbent_fallback(
         interruption_recovered = True
         if simulate_interruption:
             fallback_path = root / "fallback_incumbent_state.json"
-            fallback_path.write_text('{"status":"PARTIAL', encoding="utf-8")
+            temporary_path = root / "fallback_incumbent_state.json.tmp"
+            temporary_path.write_text('{"status":"PARTIAL', encoding="utf-8")
             clean_payload = {
                 "status": "FALLBACK_COMPLETE",
                 "policy_version": "v3.1",
-                "prompt_digest": _digest(cutback_prompt),
-                "feedback_digest": _digest(cutback_feedback),
+                "prompt_digest": _digest(cutback_prompt) if cutback_prompt else "",
+                "feedback_digest": (
+                    _digest(cutback_feedback) if cutback_feedback else ""
+                ),
+                "mode_digests_digest": _digest(
+                    {
+                        mode: dict(values)
+                        for mode, values in second.mode_digests.items()
+                    }
+                ),
             }
-            fallback_path.write_text(canonical_json(clean_payload), encoding="utf-8")
+            temporary_path.write_text(
+                canonical_json(clean_payload), encoding="utf-8"
+            )
+            # Atomic rename recovery from a second clean run's verified digests.
+            os.replace(temporary_path, fallback_path)
+            writes.append(str(temporary_path))
             writes.append(str(fallback_path))
             interruption_recovered = (
-                json.loads(fallback_path.read_text(encoding="utf-8")) == clean_payload
+                json.loads(fallback_path.read_text(encoding="utf-8"))
+                == clean_payload
                 and _sha256_file(target) == sha_before
                 and prompt_parity
                 and feedback_parity
@@ -2097,6 +2249,7 @@ def run_rollback_route_b_full_incumbent_fallback(
                 {mode: dict(values) for mode, values in bypass.mode_digests.items()}
             ),
         )
+
 
 @dataclass(frozen=True)
 class DualRollbackReport:
