@@ -460,7 +460,7 @@ def effective_curve_for_drifts(
 ) -> ConditionalBubbleCurve:
     """Zero ``flat_p50_bps`` when explicit BUBBLE desk drifts carry the center."""
 
-    if desk_step_drifts and any(abs(v) > 0.0 for v in desk_step_drifts.get("BUBBLE", ())):
+    if desk_step_drifts is not None:
         return ConditionalBubbleCurve(
             flat_p50_bps=0.0,
             beta_up=curve.beta_up,
@@ -1142,11 +1142,41 @@ def _oof_ablations(oof: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         ablations[f"time_{variant}_w2_w6"] = mae_w2(vals, "realized_delta")
 
     none_score = ablations["time_none_w2_w6"]
+    none_vals = [item["time_none"] for item in oof_with_tp]
+    odd_idx = [i for i in w2_idx if str(oof[i]["fold"]) in {"W3", "W5"}]
+    even_idx = [i for i in w2_idx if str(oof[i]["fold"]) in {"W2", "W4", "W6"}]
+
+    def mae_subset(
+        indices: Sequence[int], vals: Sequence[float], key: str = "realized_delta"
+    ) -> float:
+        if not indices:
+            return float("nan")
+        return float(
+            np.mean([abs(float(vals[i]) - float(oof[i][key])) for i in indices])
+        )
+
+    none_odd = mae_subset(odd_idx, none_vals)
+    none_even = mae_subset(even_idx, none_vals)
     best_variant = "none"
     best_score = none_score
     for variant in ("center_only", "scale_only", "both"):
+        vals = [item[f"time_{variant}"] for item in oof_with_tp]
         score = ablations[f"time_{variant}_w2_w6"]
-        if math.isfinite(score) and score < best_score - 0.05:
+        score_odd = mae_subset(odd_idx, vals)
+        score_even = mae_subset(even_idx, vals)
+        # A variant only earns the center/scale clock when it improves on BOTH
+        # the odd (W3/W5) and even (W2/W4/W6) fold subsets strictly by >= 0.25
+        # bps; otherwise the unconditional ``none`` clock is kept.
+        if (
+            odd_idx
+            and even_idx
+            and math.isfinite(score_odd)
+            and math.isfinite(score_even)
+            and math.isfinite(score)
+            and score_odd < none_odd - 0.25
+            and score_even < none_even - 0.25
+            and score < best_score
+        ):
             best_variant = variant
             best_score = score
     ablations["selected_time_variant"] = best_variant

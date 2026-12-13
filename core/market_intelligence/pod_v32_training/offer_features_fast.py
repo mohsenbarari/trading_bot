@@ -621,6 +621,72 @@ def build_offer_feature_tensors(
     return tensors
 
 
+def extract_single_anchor_offer_features(
+    origin_close_epoch: int,
+    *,
+    offers_tail: str | Path = DEFAULT_OFFERS_TAIL,
+    offers_frame: pd.DataFrame | None = None,
+) -> tuple[OfferFeatureTensors, int]:
+    """Extract live single-anchor Engine A/B tensors from the offer tail cache.
+
+    The slice is exactly ``[anchor - DAY_LOOKBACK_SECONDS, anchor]`` by
+    ``occurred_epoch`` (the same window ``_day_offer_rows`` re-applies), and only
+    offers with ``max(occurred, available) <= anchor`` can move a feature.  The
+    tensors therefore match ``build_offer_feature_tensors`` bit-for-bit on the
+    same window with zero future-offer leakage.
+    """
+
+    epoch = int(origin_close_epoch)
+    window_start = epoch - DAY_LOOKBACK_SECONDS
+
+    def empty() -> tuple[OfferFeatureTensors, int]:
+        return (
+            OfferFeatureTensors(
+                anchor_epochs=np.array([epoch], dtype=np.int64),
+                engine_a=np.zeros((1, ENGINE_A_DIM), dtype=np.float64),
+                engine_b=np.zeros(
+                    (1, ENGINE_B_SEQUENCE_LENGTH, len(ENGINE_B_CHANNELS)),
+                    dtype=np.float32,
+                ),
+                masks=np.zeros(
+                    (1, ENGINE_B_SEQUENCE_LENGTH, len(MASK_NAMES)), dtype=np.float32
+                ),
+                skipped=np.zeros((1, len(SKIPPED_BURST_FIELDS)), dtype=np.float64),
+            ),
+            0,
+        )
+
+    if offers_frame is not None:
+        frame = offers_frame
+    else:
+        path = Path(offers_tail)
+        if not path.exists():
+            return empty()
+        frame = pd.read_parquet(path, columns=list(OFFER_COLUMNS), engine="pyarrow")
+
+    occurred = frame["occurred_epoch"].to_numpy(dtype=np.int64)
+    mask = (occurred >= window_start) & (occurred <= epoch)
+    sliced = frame.loc[mask].drop_duplicates(subset=list(DEDUP_COLUMNS), keep="first")
+    sliced = sliced.sort_values(
+        ["occurred_epoch", "available_epoch", "source_sequence"],
+        kind="mergesort",
+    ).reset_index(drop=True)
+
+    day_rows = _day_offer_rows(sliced, epoch, epoch)
+    processed = _process_day_offers({"rows": day_rows, "anchors": [epoch]})
+    tensors = OfferFeatureTensors(
+        anchor_epochs=np.asarray(processed["anchor_epochs"], dtype=np.int64),
+        engine_a=np.asarray(processed["engine_a"], dtype=np.float64),
+        engine_b=np.asarray(processed["engine_b"], dtype=np.float32),
+        masks=np.asarray(processed["masks"], dtype=np.float32),
+        skipped=np.asarray(processed["skipped"], dtype=np.float64),
+    )
+    offer_count = sum(
+        1 for row in day_rows if max(row["occurred"], row["available"]) <= epoch
+    )
+    return tensors, offer_count
+
+
 def _reference_extract_for_anchor(
     frame: pd.DataFrame, cutoff: int
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:

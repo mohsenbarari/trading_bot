@@ -21,11 +21,17 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from core.market_intelligence.pod_v32.clock_calendar import classify_venue_instant
+from core.market_intelligence.pod_v32.oof_combiner import (
+    ClusterSpec,
+    FrozenDeskCombinerFit,
+    SpecialistSpec,
+)
 from core.market_intelligence.pod_v32_training.brain_4a_and_eval import (
     _v31_quantiles_and_samples,
     build_holdout_record,
     crosscheck_vectorized_engine,
     desk_curves_to_step_drifts,
+    effective_curve_for_drifts,
     run_anchor_4a,
     run_dev_pipeline,
     run_holdout_pipeline,
@@ -38,12 +44,20 @@ from core.market_intelligence.pod_v32.sim_4a import (
     OriginPrices,
     VenueStepMasks,
 )
+from core.market_intelligence.pod_v32_training.bundle_io import (
+    compute_bundle_sha256,
+    load_staging_bundle,
+)
 from core.market_intelligence.pod_v32_training.dataset_builder import (
     FEATURE_BLOCKS,
     AnchorRow,
+    MacroArchive,
+    NewsArchive,
     TrainingDataset,
     assign_fold_ids,
     build_chronological_splits,
+    build_dataset,
+    build_live_anchor_rows,
     candidate_anchor_epochs,
     compute_anchor_label,
     load_ohlcv_grid,
@@ -51,11 +65,14 @@ from core.market_intelligence.pod_v32_training.dataset_builder import (
 from core.market_intelligence.pod_v32_training.desk_models import (
     SequenceHead,
     _TORCH_AVAILABLE,
+    combiner_predict_p50,
 )
 from core.market_intelligence.pod_v32_training.offer_features_fast import (
     DEFAULT_OFFERS_TAIL,
+    OFFER_COLUMNS,
     OfferEngineEvent,
     OfferFeatureTensors,
+    extract_single_anchor_offer_features,
     load_offers_frame,
     submarket_for,
     verify_engine_parity,
@@ -421,6 +438,255 @@ class NoDoubleCountAndEndToEndTests(unittest.TestCase):
             return self._grid.get(code)
 
 
+class StageACombinerAndCurveTests(unittest.TestCase):
+    def test_zero_weight_combiner_collapse_suppresses_intercept(self) -> None:
+        fit = FrozenDeskCombinerFit(
+            desk="BUBBLE",
+            model_version="stage-a-test-v1",
+            fit_cutoff_epoch=1_787_000_000,
+            embargo_seconds=86400,
+            lam=36.0,
+            total_weight_cap=1.0,
+            group_weight_caps={},
+            clusters=(
+                ClusterSpec(
+                    cluster_id="c0",
+                    member_names=("abs_tech",),
+                    representative_vector=(0.0,),
+                    group="core",
+                ),
+            ),
+            weights=(0.0,),
+            weight_bounds=(0.0, 1.0),
+            clip_bounds=(-30.0, 30.0),
+            centering_medians={"abs_tech": 0.0},
+            fallback_masks={},
+            residual_intercept_bps=12.5,
+            residual_sigma_bps=10.0,
+            min_sigma_bps=1.0,
+            training_rows=200,
+            selection_rows=200,
+            specialist_meta={"abs_tech": SpecialistSpec(name="abs_tech")},
+        )
+        origin = 1_787_000_000 + 86400
+        kwargs = dict(
+            origin_epoch=origin,
+            horizon_minutes=60,
+            baseline_p50_bps=7.5,
+            baseline_sigma_bps=10.0,
+            signals={"abs_tech": 100.0},
+        )
+        self.assertEqual(combiner_predict_p50(fit, **kwargs), 7.5)
+        self.assertEqual(
+            combiner_predict_p50(
+                fit, **kwargs, suppress_unconditional_intercept=True
+            ),
+            7.5,
+        )
+        self.assertEqual(
+            combiner_predict_p50(
+                fit, **kwargs, suppress_unconditional_intercept=False
+            ),
+            7.5,
+        )
+
+    def test_effective_curve_zeroes_flat_for_explicit_drifts(self) -> None:
+        curve = ConditionalBubbleCurve(
+            flat_p50_bps=9.0,
+            beta_up=-0.2,
+            beta_down=-0.3,
+            clip_min_bps=-40.0,
+            clip_max_bps=40.0,
+        )
+        zero_drifts = {
+            "BUBBLE": [0.0] * 48,
+            "XAU": [0.0] * 48,
+            "HERAT": [0.0] * 48,
+        }
+        effective = effective_curve_for_drifts(curve, zero_drifts)
+        self.assertEqual(effective.flat_p50_bps, 0.0)
+        self.assertEqual(effective.beta_up, curve.beta_up)
+        self.assertEqual(effective.beta_down, curve.beta_down)
+        self.assertEqual(effective.clip_min_bps, curve.clip_min_bps)
+        self.assertEqual(effective.clip_max_bps, curve.clip_max_bps)
+        # No explicit desk drift mapping always keeps the fitted flat center.
+        self.assertIs(effective_curve_for_drifts(curve, None), curve)
+
+
+class StageAFeatureParityTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.grid = load_ohlcv_grid()
+        cls.anchors = candidate_anchor_epochs(cls.grid)
+
+    def test_build_live_anchor_rows_bit_parity(self) -> None:
+        usable = [
+            anchor
+            for anchor in self.anchors
+            if all(
+                compute_anchor_label(self.grid, anchor, horizon) is not None
+                for horizon in (30, 60, 240)
+            )
+        ]
+        self.assertGreater(len(usable), 30)
+        anchor = usable[25]
+        news = NewsArchive(*(np.zeros(0, dtype=np.float64) for _ in range(7)))
+        macro = MacroArchive(*(np.zeros(0, dtype=np.float64) for _ in range(4)))
+        dataset = build_dataset(
+            grid=self.grid,
+            news=news,
+            macro=macro,
+            end_epoch=anchor,
+            with_splits=False,
+        )
+        historical = {
+            row.horizon_minutes: row
+            for row in dataset.rows
+            if row.origin_close_epoch == anchor
+        }
+        live_rows = build_live_anchor_rows(self.grid, news, macro, anchor)
+        self.assertEqual(len(live_rows), 3)
+        for live_row in live_rows:
+            self.assertIn(live_row.horizon_minutes, historical)
+            hist = historical[live_row.horizon_minutes]
+            for block in FEATURE_BLOCKS:
+                self.assertEqual(live_row.features[block].dtype, np.float32)
+                self.assertTrue(
+                    np.array_equal(
+                        live_row.features[block], hist.features[block]
+                    ),
+                    f"{block} drifted for horizon {live_row.horizon_minutes}",
+                )
+            self.assertEqual(live_row.bubble_regime_bin, hist.bubble_regime_bin)
+            self.assertEqual(live_row.origin_bubble_bps, hist.origin_bubble_bps)
+            self.assertEqual(live_row.origin_parity_toman, hist.origin_parity_toman)
+            self.assertEqual(live_row.origin_abshodeh_toman, hist.origin_abshodeh_toman)
+            self.assertEqual(live_row.origin_herat_toman, hist.origin_herat_toman)
+            self.assertEqual(live_row.origin_xau_usd, hist.origin_xau_usd)
+            self.assertEqual(live_row.is_xau_open_origin, hist.is_xau_open_origin)
+            self.assertEqual(live_row.target_close_epoch, hist.target_close_epoch)
+            self.assertEqual(live_row.label_available_epoch, live_row.target_close_epoch)
+            self.assertEqual(live_row.r_a_bps, 0.0)
+            self.assertEqual(live_row.r_x_bps, 0.0)
+            self.assertEqual(live_row.r_h_bps, 0.0)
+            self.assertEqual(live_row.delta_b_bps, 0.0)
+            self.assertEqual(
+                live_row.target_abshodeh_toman, live_row.origin_abshodeh_toman
+            )
+            self.assertEqual(live_row.target_bubble_bps, live_row.origin_bubble_bps)
+
+    def test_extract_single_anchor_offer_features_parity_and_leakage(self) -> None:
+        import pandas as pd
+
+        from core.market_intelligence.pod_v32_training.offer_features_fast import (
+            build_offer_feature_tensors,
+        )
+
+        epoch = 1787203800
+        records: list[dict[str, object]] = []
+
+        def add(
+            occurred: int,
+            available: int,
+            side: str,
+            price: float,
+            form: str = "PAPER_NORMAL",
+            settlement: str = "TOMORROW",
+        ) -> None:
+            records.append(
+                {
+                    "occurred_epoch": int(occurred),
+                    "available_epoch": int(available),
+                    "persisted_epoch": int(available),
+                    "source_sequence": len(records),
+                    "trade_form": form,
+                    "settlement": settlement,
+                    "side": side,
+                    "raw_price_toman": float(price),
+                    "quantity": 2.0,
+                    "is_ml_spot_eligible": True,
+                    "is_conditional": False,
+                    "quality_state": "ELIGIBLE",
+                }
+            )
+
+        for index in range(60):
+            occurred = epoch - 1700 + index * 25
+            add(
+                occurred,
+                occurred + 5,
+                "BUY" if index % 2 == 0 else "SELL",
+                110_000_000.0 + 1_000.0 * (index % 7),
+            )
+        for index in range(20):
+            occurred = epoch - 1600 + index * 60
+            add(
+                occurred,
+                occurred + 5,
+                "BUY" if index % 2 == 0 else "SELL",
+                111_000_000.0 + 500.0 * (index % 5),
+                form="PHYSICAL",
+            )
+        # Not yet occurred at the anchor.
+        for index in range(10):
+            add(epoch + 30 + index * 30, epoch + 35 + index * 30, "BUY", 112_000_000.0)
+        # Occurred in-window but only became known after the anchor.
+        for index in range(5):
+            add(epoch - 800 + index * 100, epoch + 300, "SELL", 109_000_000.0)
+
+        frame = pd.DataFrame(records, columns=list(OFFER_COLUMNS))
+        frame["is_ml_spot_eligible"] = frame["is_ml_spot_eligible"].astype(bool)
+        frame["is_conditional"] = frame["is_conditional"].astype(bool)
+        frame = frame.sort_values(
+            ["occurred_epoch", "available_epoch", "source_sequence"],
+            kind="mergesort",
+        ).reset_index(drop=True)
+
+        tensors, count = extract_single_anchor_offer_features(
+            epoch, offers_frame=frame
+        )
+        fast = build_offer_feature_tensors(
+            [epoch], frame=frame, workers=1, use_cache=False
+        )
+        self.assertEqual(count, 80)
+        self.assertTrue(np.array_equal(tensors.anchor_epochs, fast.anchor_epochs))
+        self.assertTrue(np.array_equal(tensors.engine_a, fast.engine_a))
+        self.assertTrue(np.array_equal(tensors.engine_b, fast.engine_b))
+        self.assertTrue(np.array_equal(tensors.masks, fast.masks))
+        self.assertTrue(np.array_equal(tensors.skipped, fast.skipped))
+        self.assertTrue(np.all(tensors.engine_b[:, :, [2, 4, 5]] == 0.0))
+
+        future_row = {
+            "occurred_epoch": epoch + 5,
+            "available_epoch": epoch + 10,
+            "persisted_epoch": epoch + 10,
+            "source_sequence": 100_000,
+            "trade_form": "PAPER_NORMAL",
+            "settlement": "TOMORROW",
+            "side": "BUY",
+            "raw_price_toman": 1.0e12,
+            "quantity": 9.0,
+            "is_ml_spot_eligible": True,
+            "is_conditional": False,
+            "quality_state": "ELIGIBLE",
+        }
+        mutated = pd.concat(
+            [frame, pd.DataFrame([future_row], columns=list(OFFER_COLUMNS))],
+            ignore_index=True,
+        )
+        leaked, leaked_count = extract_single_anchor_offer_features(
+            epoch, offers_frame=mutated
+        )
+        self.assertEqual(leaked_count, count)
+        leak_diff = max(
+            float(np.max(np.abs(tensors.engine_a - leaked.engine_a))),
+            float(np.max(np.abs(tensors.engine_b - leaked.engine_b))),
+            float(np.max(np.abs(tensors.masks - leaked.masks))),
+            float(np.max(np.abs(tensors.skipped - leaked.skipped))),
+        )
+        self.assertEqual(leak_diff, 0.0)
+
+
 class StagingGuardTests(unittest.TestCase):
     def test_refuses_live_paths(self) -> None:
         spec = importlib.util.spec_from_file_location(
@@ -445,6 +711,195 @@ class StagingGuardTests(unittest.TestCase):
 
         allowed = Path(tempfile.gettempdir()) / "v32_training_guard_test"
         self.assertEqual(module.validate_staging_dir(allowed), allowed.resolve())
+
+
+class StagingBundleRoundTripTests(unittest.TestCase):
+    @staticmethod
+    def _freeze_safe(obj: object) -> object:
+        from collections.abc import Mapping as _Mapping
+        from dataclasses import fields as _fields, is_dataclass as _is_dataclass
+
+        if isinstance(obj, _Mapping):
+            return {
+                key: StagingBundleRoundTripTests._freeze_safe(value)
+                for key, value in obj.items()
+            }
+        if isinstance(obj, tuple):
+            return tuple(
+                StagingBundleRoundTripTests._freeze_safe(value) for value in obj
+            )
+        if isinstance(obj, list):
+            return [
+                StagingBundleRoundTripTests._freeze_safe(value) for value in obj
+            ]
+        if _is_dataclass(obj) and not isinstance(obj, type):
+            return {
+                field.name: StagingBundleRoundTripTests._freeze_safe(
+                    getattr(obj, field.name)
+                )
+                for field in _fields(obj)
+            }
+        return obj
+
+    def test_load_staging_bundle_roundtrip(self) -> None:
+        import json
+        import pickle
+        import tempfile
+
+        import torch
+
+        from core.market_intelligence.pod_v32_training.desk_models import (
+            predict_desk_centers,
+        )
+
+        dataset = _synthetic_dataset(55, horizon=60)
+        offer = _synthetic_offer(dataset)
+        artifacts = run_dev_pipeline(
+            dataset,
+            offer,
+            horizons=(60,),
+            workers=1,
+            seq_threads=1,
+            grid=None,
+            n_paths=16,
+        )
+        bundle = artifacts["horizons"][60]
+        fb = bundle["final_bundle"]
+        directory = Path(tempfile.mkdtemp(prefix="pod_v32_staging_bundle_"))
+        freeze = self._freeze_safe
+
+        payload: dict[str, object] = {"horizons": {}, "ttm": {}, "splits": {}}
+        torch_payload: dict[str, object] = {
+            "format": "pod-v32-training-engine-b-v2",
+            "sequence_length": 128,
+            "channels": 26,
+            "reserved_zero_indices": [2, 4, 5],
+            "horizons": {},
+        }
+        self._populate_payload(
+            payload, torch_payload, bundle, artifacts["ttm"], freeze
+        )
+        with open(directory / "models.pkl", "wb") as handle:
+            pickle.dump(payload, handle)
+        torch.save(torch_payload, directory / "engine_b_weights.pt")
+        (directory / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "bundle_id": "pod-v32-stage-a-test",
+                    "created_epoch": 1787203800,
+                    "git_commit_sha": "deadbeef",
+                    "ttm_enabled": False,
+                    "splits": {},
+                    "horizons": [60],
+                },
+                indent=2,
+                sort_keys=True,
+            ),
+            encoding="utf-8",
+        )
+        self._verify_roundtrip(
+            directory, dataset, offer, bundle, fb, predict_desk_centers
+        )
+
+    @staticmethod
+    def _populate_payload(payload, torch_payload, bundle, ttm, freeze) -> None:
+        fb = bundle["final_bundle"]
+        payload["horizons"]["60"] = {
+            "lambda": bundle["lambda"],
+            "desk_lambdas": bundle.get("desk_lambdas", {}),
+            "combiners": {
+                desk: freeze(fit) for desk, fit in bundle["combiners"].items()
+            },
+            "combiner_signature": bundle["combiner_fit"].signature(),
+            "calibration_fit": freeze(bundle["calibration_fit"]),
+            "calibration_floor_sigma_bps": bundle.get(
+                "calibration_floor_sigma_bps", 10.0
+            ),
+            "curve": freeze(bundle["curve"]),
+            "time_pillar": bundle["time_pillar"],
+            "selected_time_variant": bundle.get("selected_time_variant", "none"),
+            "dev_ra_empirical_sigma_bps": bundle.get(
+                "dev_ra_empirical_sigma_bps", 35.0
+            ),
+            "final_bundle": {
+                "horizon_minutes": fb.horizon_minutes,
+                "fit_cutoff_epoch": fb.fit_cutoff_epoch,
+                "b0_fit": freeze(fb.b0_fit),
+                "xau_model": fb.xau_model,
+                "herat_tech_model": fb.herat_tech_model,
+                "herat_pattern_model": fb.herat_pattern_model,
+                "abs_model": fb.abs_model,
+                "engine_a_model": fb.engine_a_model,
+                "news_xau_model": fb.news_xau_model,
+                "news_herat_model": fb.news_herat_model,
+                "news_abs_model": fb.news_abs_model,
+                "time_pillar": fb.time_pillar,
+            },
+        }
+        payload["ttm"] = {"train_rows": ttm.train_rows, "model": ttm.model}
+        if fb.seq_head is not None:
+            torch_payload["horizons"]["60"] = {
+                "train_rows": fb.seq_head.train_rows,
+                "state_dict": {
+                    key: value.detach().cpu()
+                    for key, value in fb.seq_head.model.state_dict().items()
+                },
+            }
+
+    def _verify_roundtrip(
+        self, directory, dataset, offer, bundle, fb, predict_desk_centers
+    ) -> None:
+        loaded = load_staging_bundle(directory)
+        self.assertEqual(loaded.bundle_sha256, compute_bundle_sha256(directory))
+        import hashlib
+
+        expected_sha = hashlib.sha256()
+        for name in ("engine_b_weights.pt", "manifest.json", "models.pkl"):
+            expected_sha.update((Path(directory) / name).read_bytes())
+        self.assertEqual(loaded.bundle_sha256, expected_sha.hexdigest())
+        self.assertEqual(loaded.bundle_id, "pod-v32-stage-a-test")
+        self.assertEqual(loaded.git_commit_sha, "deadbeef")
+        self.assertFalse(loaded.ttm_enabled)
+        self.assertIn(60, loaded.horizons)
+        loaded_h = loaded.horizons[60]
+        self.assertEqual(
+            loaded_h.combiner_signature, bundle["combiner_fit"].signature()
+        )
+        self.assertEqual(
+            loaded_h.selected_time_variant, bundle["selected_time_variant"]
+        )
+        self.assertEqual(
+            loaded_h.calibration_fit.global_scale,
+            bundle["calibration_fit"].global_scale,
+        )
+        for key in loaded_h.calibration_fit.group_sessions:
+            self.assertIsInstance(key, tuple)
+            self.assertEqual(len(key), 3)
+            self.assertIsInstance(key[0], int)
+            self.assertIsInstance(key[1], str)
+            self.assertIsInstance(key[2], str)
+        for key in loaded_h.calibration_fit.group_residual_quantiles:
+            self.assertIsInstance(key, tuple)
+        self.assertEqual(len(loaded_h.combiners), 3)
+        self.assertEqual(loaded_h.fold_bundle.fold_name, "FINAL")
+        self.assertIsNotNone(loaded_h.fold_bundle.seq_head)
+
+        holdout_rows = [
+            row
+            for row in dataset.for_horizon(60)
+            if row.tehran_session_id in set(dataset.splits.holdout_sessions)
+        ][:6]
+        self.assertTrue(holdout_rows)
+        live, _ = predict_desk_centers(fb, bundle["combiners"], holdout_rows, offer)
+        reloaded, _ = predict_desk_centers(
+            loaded_h.fold_bundle, loaded_h.combiners, holdout_rows, offer
+        )
+        roundtrip_max_abs_diff = max(
+            abs(float(live_item[key]) - float(reloaded_item[key]))
+            for live_item, reloaded_item in zip(live, reloaded)
+            for key in ("xau_p50", "herat_p50", "bubble_p50", "b0_mr_p50")
+        )
+        self.assertLess(roundtrip_max_abs_diff, 1e-6)
 
 
 if __name__ == "__main__":

@@ -164,7 +164,7 @@ def _read_only(path: str | Path) -> sqlite3.Connection:
     target = Path(path)
     if not target.exists():
         raise FileNotFoundError(f"read-only sqlite archive not found: {target}")
-    return sqlite3.connect(f"file:{target}?mode=ro", uri=True)
+    return sqlite3.connect(f"file:{target}?mode=ro", uri=True, timeout=5.0)
 
 
 @dataclass(frozen=True)
@@ -1061,6 +1061,118 @@ def build_dataset(
     if with_splits:
         return assign_fold_ids(dataset, build_chronological_splits(dataset))
     return dataset
+
+
+def build_live_anchor_rows(
+    grid: OhlcvGrid,
+    news: NewsArchive | None,
+    macro: MacroArchive | None,
+    origin_close_epoch: int,
+    *,
+    horizons: Sequence[int] = HORIZONS,
+) -> list[AnchorRow]:
+    """Build causally eligible, unmatured rows for exactly one live anchor.
+
+    The regime history is rebuilt from ``candidate_anchor_epochs`` up to
+    ``origin_close_epoch - 1`` (never including the live anchor), so
+    ``_regime_bin`` and every feature helper are identical to ``build_dataset``
+    and a live row is bit-for-bit equal to its historical counterpart.  Label
+    fields are unmatured placeholders until settlement overwrites them.
+    """
+
+    epoch = int(origin_close_epoch)
+    abshodeh = grid.get("ABSHODEH_PAPER_TOMORROW")
+    herat = grid.get("HERAT_PAPER_TOMORROW")
+    xau_series = grid.get("XAUUSD")
+    abshodeh_index = abshodeh.exact(epoch)
+    herat_index = herat.exact(epoch)
+    xau_pair = xau_series.value_at_or_before(epoch)
+    if abshodeh_index is None or herat_index is None or xau_pair is None:
+        return []
+    if epoch - int(xau_pair[1]) > XAU_MAX_CARRY_SECONDS:
+        return []
+    origin_abshodeh = float(abshodeh.close[abshodeh_index])
+    origin_herat = float(herat.close[herat_index])
+    origin_xau = float(xau_pair[0])
+    if origin_abshodeh <= 0.0 or origin_herat <= 0.0 or origin_xau <= 0.0:
+        return []
+
+    parity = compute_official_parity_toman(origin_xau, origin_herat)
+    origin_bubble = 10000.0 * math.log(origin_abshodeh / parity)
+
+    history: list[float] = []
+    for prior_epoch in candidate_anchor_epochs(grid, end_epoch=epoch - 1):
+        prior_index = abshodeh.exact(prior_epoch)
+        prior_herat_index = herat.exact(prior_epoch)
+        if prior_index is None or prior_herat_index is None:
+            continue
+        prior_xau = xau_series.value_at_or_before(prior_epoch)
+        if prior_xau is None:
+            continue
+        if int(prior_epoch) - int(prior_xau[1]) > XAU_MAX_CARRY_SECONDS:
+            continue
+        prior_abshodeh = float(abshodeh.close[prior_index])
+        prior_herat = float(herat.close[prior_herat_index])
+        prior_xau_usd = float(prior_xau[0])
+        if prior_abshodeh <= 0.0 or prior_herat <= 0.0 or prior_xau_usd <= 0.0:
+            continue
+        prior_parity = compute_official_parity_toman(prior_xau_usd, prior_herat)
+        history.append(10000.0 * math.log(prior_abshodeh / prior_parity))
+
+    regime = _regime_bin(history, origin_bubble)
+    xau_block, xau_open = _xau_block(grid, epoch)
+    herat_tech, herat_patterns = _herat_blocks(grid, epoch, _CarryCache())
+    abs_values = _abs_block(grid, epoch)
+    news_values = (
+        np.asarray(news.features(epoch), dtype=np.float64)
+        if news is not None
+        else np.zeros(7, dtype=np.float64)
+    )
+    macro_values = (
+        np.asarray(macro.features(epoch), dtype=np.float64)
+        if macro is not None
+        else np.zeros(3, dtype=np.float64)
+    )
+    news_block = np.concatenate([news_values, macro_values])
+    time_block = _time_block(epoch, xau_open, regime)
+    features: dict[str, np.ndarray] = {
+        "xau_tech": xau_block.astype(np.float32),
+        "herat_tech": herat_tech.astype(np.float32),
+        "herat_patterns": herat_patterns.astype(np.float32),
+        "abs_tech": abs_values.astype(np.float32),
+        "news_features": news_block.astype(np.float32),
+        "time_context": time_block.astype(np.float32),
+    }
+    session_id = datetime.fromtimestamp(epoch, TEHRAN_TZ).date().isoformat()
+    rows: list[AnchorRow] = []
+    for horizon in horizons:
+        target = epoch + 60 * int(horizon)
+        rows.append(
+            AnchorRow(
+                anchor_id=f"{epoch}-{int(horizon)}",
+                origin_close_epoch=epoch,
+                target_close_epoch=target,
+                horizon_minutes=int(horizon),
+                tehran_session_id=session_id,
+                label_available_epoch=target,
+                origin_abshodeh_toman=origin_abshodeh,
+                origin_herat_toman=origin_herat,
+                origin_xau_usd=origin_xau,
+                origin_parity_toman=parity,
+                origin_bubble_bps=origin_bubble,
+                target_abshodeh_toman=origin_abshodeh,
+                target_bubble_bps=origin_bubble,
+                r_a_bps=0.0,
+                r_x_bps=0.0,
+                r_h_bps=0.0,
+                delta_b_bps=0.0,
+                is_xau_open_origin=xau_open,
+                is_xau_open_target=xau_open,
+                bubble_regime_bin=regime,
+                features=features,
+            )
+        )
+    return rows
 
 
 HOLDOUT_SESSIONS = 40

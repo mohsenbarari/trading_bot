@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -396,10 +397,27 @@ def main(argv: list[str] | None = None) -> int:
         torch.save(torch_weights, staging_bundle / "engine_b_weights.pt")
     except Exception:  # pragma: no cover - torch always present in the venv
         (staging_bundle / "engine_b_weights.pt").write_bytes(b"")
+    created_epoch = int(time.time())
+    try:
+        git_commit_sha = (
+            subprocess.check_output(
+                ["git", "rev-parse", "HEAD"],
+                cwd=str(ROOT),
+                stderr=subprocess.DEVNULL,
+            )
+            .decode("utf-8")
+            .strip()
+        )
+    except Exception:  # pragma: no cover - non-git staging environments
+        git_commit_sha = ""
+    bundle_id = f"pod-v32-{staging.name}-{created_epoch}"
     _write_json_atomic(
         staging_bundle / "manifest.json",
         {
-            "created_epoch": int(time.time()),
+            "bundle_id": bundle_id,
+            "created_epoch": created_epoch,
+            "git_commit_sha": git_commit_sha,
+            "ttm_enabled": False,
             "elapsed_seconds": time.time() - started,
             "dataset_rows": dataset.n_rows,
             "dataset_sessions": len(dataset.sessions),
@@ -439,37 +457,54 @@ def main(argv: list[str] | None = None) -> int:
             run_anchor_4a,
         )
         from core.market_intelligence.pod_v32_training.desk_models import (
-            SequenceHead,
             predict_desk_centers,
+        )
+        from core.market_intelligence.pod_v32_training.bundle_io import (
+            load_staging_bundle,
         )
         from core.market_intelligence.pod_v32.sim_4a import VenueStepMasks
 
         t_reload = time.perf_counter()
-        with open(staging_bundle / "models.pkl", "rb") as handle:
-            reloaded_pkl = pickle.load(handle)
-        import torch
-
-        reloaded_pt = torch.load(staging_bundle / "engine_b_weights.pt", map_location="cpu", weights_only=False)
+        loaded = load_staging_bundle(staging_bundle)
         reload_ms = (time.perf_counter() - t_reload) * 1000.0
+        assert 60 in loaded.horizons
 
         holdout_rows_60 = [
             row
             for row in dataset.for_horizon(60)
             if row.tehran_session_id in set(plan.holdout_sessions)
         ][:50]
-        sample_seq_head = None
-        if "60" in reloaded_pt.get("horizons", {}):
-            sample_seq_head = SequenceHead(seed=9060, threads=1)
-            sample_seq_head.train_rows = int(reloaded_pt["horizons"]["60"]["train_rows"])
-            sample_seq_head.model.load_state_dict(reloaded_pt["horizons"]["60"]["state_dict"])
+
+        h60_live = artifacts["horizons"][60]
+        live_probe, _ = predict_desk_centers(
+            h60_live["final_bundle"],
+            h60_live["combiners"],
+            holdout_rows_60[:10],
+            full_offer,
+        )
+        loaded_probe, _ = predict_desk_centers(
+            loaded.horizons[60].fold_bundle,
+            loaded.horizons[60].combiners,
+            holdout_rows_60[:10],
+            full_offer,
+        )
+        roundtrip_max_abs_diff = 0.0
+        for live_item, loaded_item in zip(live_probe, loaded_probe):
+            for desk_key in ("xau_p50", "herat_p50", "bubble_p50", "b0_mr_p50"):
+                roundtrip_max_abs_diff = max(
+                    roundtrip_max_abs_diff,
+                    abs(float(live_item[desk_key]) - float(loaded_item[desk_key])),
+                )
+        assert roundtrip_max_abs_diff < 1e-6, (
+            "staging bundle round-trip drift "
+            f"{roundtrip_max_abs_diff} >= 1e-6"
+        )
 
         latencies_ms: list[float] = []
         pool_h = historical_innovation_pool(grid, fit_cutoff_epoch=plan.holdout_start_epoch)
-        assert "60" in reloaded_pkl["horizons"]
-        h60_live = artifacts["horizons"][60]
-        curve60 = h60_live["curve"]
-        combiners60 = h60_live["combiners"]
-        fb60 = h60_live["final_bundle"]
+        curve60 = loaded.horizons[60].curve
+        combiners60 = loaded.horizons[60].combiners
+        fb60 = loaded.horizons[60].fold_bundle
         for row in holdout_rows_60:
             t0 = time.perf_counter()
             enriched, _ = predict_desk_centers(fb60, combiners60, [row], full_offer)
@@ -484,6 +519,11 @@ def main(argv: list[str] | None = None) -> int:
         rss_mb = _resource.getrusage(_resource.RUSAGE_SELF).ru_maxrss / 1024.0
         holdout["staging_benchmark"] = {
             "reload_ms": float(reload_ms),
+            "roundtrip_max_abs_diff": float(roundtrip_max_abs_diff),
+            "bundle_id": loaded.bundle_id,
+            "bundle_sha256": loaded.bundle_sha256,
+            "git_commit_sha": loaded.git_commit_sha,
+            "ttm_enabled": loaded.ttm_enabled,
             "n_bench_anchors": len(latencies_ms),
             "p50_ms": float(_np.percentile(latencies_ms, 50)) if latencies_ms else None,
             "p95_ms": float(_np.percentile(latencies_ms, 95)) if latencies_ms else None,

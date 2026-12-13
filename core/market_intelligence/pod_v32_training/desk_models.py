@@ -392,7 +392,7 @@ def time_pillar_key(row: AnchorRow) -> tuple[str, str, str]:
 class TimePillarModel:
     """Conditional center/scale with hierarchical shrinkage, never directional."""
 
-    def __init__(self, *, shrink_k: float = 5.0, min_scale: float = 1.0) -> None:
+    def __init__(self, *, shrink_k: float = 80.0, min_scale: float = 1.0) -> None:
         self.shrink_k = float(shrink_k)
         self.min_scale = float(min_scale)
         self.center: dict[tuple[str, str, str], float] = {}
@@ -418,7 +418,7 @@ class TimePillarModel:
         for key, values in grouped.items():
             array = np.asarray(values, dtype=np.float64)
             n = len(array)
-            center = (n * float(np.mean(array)) + k * self.global_center) / (n + k)
+            center = (n * float(np.mean(array))) / (n + k)
             variance = float(np.mean((array - self.global_center) ** 2))
             scale = math.sqrt((n * variance + k * self.global_scale**2) / (n + k))
             self.center[key] = center
@@ -1033,7 +1033,20 @@ def combiner_predict_p50(
     baseline_p50_bps: float,
     baseline_sigma_bps: float,
     signals: Mapping[str, float],
+    suppress_unconditional_intercept: bool = True,
 ) -> float:
+    """Combiner p50 with an optional unconditional-intercept suppression.
+
+    A zero-weight fit has no directional evidence: it must never re-introduce
+    the fitted unconditional residual intercept, so the unchanged baseline is
+    returned untouched.  Otherwise the full contract/authorization/cluster
+    path still runs, and the emitted center is the conditional contribution
+    ``baseline + residual_sum`` clipped to the frozen fit bounds instead of
+    ``p50_bps`` (which folds in the unconditional ``residual_intercept_bps``).
+    """
+
+    if sum(abs(float(w)) for w in fit.weights) <= 1e-12:
+        return float(baseline_p50_bps)
     combiner = DeskOOFCombiner(fit.desk)
     cycle, decision = make_contract_pair(origin_epoch, horizon_minutes)
     result = combiner.predict(
@@ -1045,6 +1058,11 @@ def combiner_predict_p50(
         cycle=cycle,
         decision=decision,
     )
+    if suppress_unconditional_intercept:
+        lo, hi = fit.clip_bounds
+        return float(
+            min(max(result.baseline_p50_bps + result.residual_sum_bps, lo), hi)
+        )
     return float(result.p50_bps)
 
 
