@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from hashlib import sha256
 import json
 import math
@@ -27,6 +28,7 @@ import time
 from types import MappingProxyType
 from typing import Any
 
+from .clock_calendar import TEHRAN_TZ
 from .contracts import (
     HORIZONS_MINUTES,
     QUANTILE_KEYS,
@@ -89,8 +91,16 @@ COVERAGE_80_LOWER = 0.72
 COVERAGE_80_UPPER = 0.88
 BUNDLE_KIND_LIVE_SOAK = "LIVE_PRODUCTION_SOAK"
 BUNDLE_KIND_SYNTHETIC = "SYNTHETIC_FIXTURE"
+BUNDLE_ORIGIN_SHADOW_LEDGER = "SHADOW_LEDGER_EXPORT"
+BUNDLE_ORIGIN_TEST_FIXTURE = "TEST_FIXTURE"
+ALLOWED_BUNDLE_ORIGINS = (BUNDLE_ORIGIN_SHADOW_LEDGER, BUNDLE_ORIGIN_TEST_FIXTURE)
+MIN_LATENCY_SAMPLES = 5
 ROLLBACK_ROUTE_A = "ROLLBACK_DISABLE_SPECIALISTS_TO_BASELINES"
 ROLLBACK_ROUTE_B = "ROLLBACK_FULL_FALLBACK_TO_INCUMBENT"
+
+_HEX_DIGITS = frozenset("0123456789abcdef")
+
+
 
 _BOOTSTRAP_METRICS = (
     "abshodeh_mae_toman",
@@ -137,6 +147,44 @@ def _require_bool(value: Any, name: str) -> bool:
     return value
 
 
+@dataclass(frozen=True)
+class PreregisteredReleasePolicy:
+    """Frozen, pre-registered promotion policy (owners may not relax it)."""
+
+    min_abshodeh_mae_improvement_toman: float = 100.0
+    min_energy_improvement_bps: float = 0.05
+    max_abstention_rate: float = DEFAULT_MAX_ABSTENTION_RATE
+    min_active_call_rate: float = 0.40
+    min_holdout_sessions_per_horizon: int = 40
+    min_live_shadow_soak_sessions: int = 40
+    min_bootstrap: int = 400
+    max_incremental_p99_ms: float = TARGET_INCREMENTAL_BUS_P99_MS
+    min_latency_samples: int = MIN_LATENCY_SAMPLES
+
+    def __post_init__(self) -> None:
+        for name in (
+            "min_abshodeh_mae_improvement_toman",
+            "min_energy_improvement_bps",
+            "max_abstention_rate",
+            "min_active_call_rate",
+            "max_incremental_p99_ms",
+        ):
+            value = _require_finite(getattr(self, name), name)
+            if value < 0.0:
+                raise ValueError(f"{name} must be >= 0, got {value}")
+            object.__setattr__(self, name, value)
+        for name in (
+            "min_holdout_sessions_per_horizon",
+            "min_live_shadow_soak_sessions",
+            "min_bootstrap",
+            "min_latency_samples",
+        ):
+            _require_int(getattr(self, name), name, min_value=1)
+
+
+DEFAULT_PREREGISTERED_POLICY = PreregisteredReleasePolicy()
+
+
 def _digest(payload: Any) -> str:
     return sha256(canonical_json(payload).encode("utf-8")).hexdigest()
 
@@ -167,6 +215,75 @@ def _validate_probabilities(probs: Mapping[str, float]) -> Mapping[str, float]:
             f"probabilities sum to {total}, expected 1.0",
         )
     return MappingProxyType(values)
+
+def _require_hex_digest(value: Any, name: str, length: int = 64) -> str:
+    if not isinstance(value, str):
+        raise TypeError(f"{name} must be a hex string")
+    digest = value.lower()
+    if len(digest) != length or any(char not in _HEX_DIGITS for char in digest):
+        raise ValueError(f"{name} must be a {length}-character hex digest")
+    return digest
+
+
+@dataclass(frozen=True)
+class OwnerPromotionApproval:
+    """Detached owner authorization bound to one bundle id and SHA-256."""
+
+    bundle_id: str
+    bundle_sha256: str
+    git_commit_sha: str
+    approved_by: str
+    approved_epoch: int
+    authorized: bool
+
+    def __post_init__(self) -> None:
+        _require_str(self.bundle_id, "bundle_id")
+        object.__setattr__(
+            self, "bundle_sha256", _require_hex_digest(self.bundle_sha256, "bundle_sha256")
+        )
+        _require_str(self.git_commit_sha, "git_commit_sha")
+        _require_str(self.approved_by, "approved_by")
+        _require_int(self.approved_epoch, "approved_epoch", min_value=0)
+        # ``type is bool`` rejects truthy non-bools (``1`` / ``"true"``).
+        _require_bool(self.authorized, "authorized")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "bundle_id": self.bundle_id,
+            "bundle_sha256": self.bundle_sha256,
+            "git_commit_sha": self.git_commit_sha,
+            "approved_by": self.approved_by,
+            "approved_epoch": self.approved_epoch,
+            "authorized": self.authorized,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "OwnerPromotionApproval":
+        if not isinstance(data, Mapping):
+            raise ContractViolation(
+                "INVALID_OWNER_APPROVAL", "owner approval is not a mapping"
+            )
+        required = (
+            "bundle_id",
+            "bundle_sha256",
+            "git_commit_sha",
+            "approved_by",
+            "approved_epoch",
+            "authorized",
+        )
+        missing = [name for name in required if name not in data]
+        if missing:
+            raise ContractViolation(
+                "INVALID_OWNER_APPROVAL", f"missing keys {missing}"
+            )
+        return cls(
+            bundle_id=data["bundle_id"],
+            bundle_sha256=data["bundle_sha256"],
+            git_commit_sha=data["git_commit_sha"],
+            approved_by=data["approved_by"],
+            approved_epoch=data["approved_epoch"],
+            authorized=data["authorized"],
+        )
 
 @dataclass(frozen=True)
 class HoldoutAnchorRecord:
@@ -614,30 +731,37 @@ class HoldoutAuditMetadata:
     def from_dict(cls, data: Mapping[str, Any]) -> "HoldoutAuditMetadata":
         if not isinstance(data, Mapping):
             raise TypeError("metadata payload must be a mapping")
+        # ``P1-24``: every identity list must be PRESENT and a real JSON list.
+        # A string/bytes/dict/omitted value silently emptied the audit before.
+        list_keys = (
+            "used_train_origin_ids",
+            "used_train_session_ids",
+            "used_train_cluster_ids",
+            "used_selection_origin_ids",
+            "used_selection_session_ids",
+            "used_selection_cluster_ids",
+            "used_calibration_origin_ids",
+            "used_calibration_session_ids",
+            "used_calibration_cluster_ids",
+        )
+        values: dict[str, frozenset[str]] = {}
+        for key in list_keys:
+            if key not in data:
+                raise ContractViolation(
+                    "INVALID_EVIDENCE_BUNDLE", f"holdout metadata missing {key}"
+                )
+            raw = data[key]
+            if not isinstance(raw, list):
+                raise ContractViolation(
+                    "INVALID_EVIDENCE_BUNDLE",
+                    f"holdout metadata {key} must be a JSON list, "
+                    f"got {type(raw).__name__}",
+                )
+            values[key] = frozenset(raw)
         return cls(
             training_cutoff_epoch=data["training_cutoff_epoch"],
             holdout_start_epoch=data["holdout_start_epoch"],
-            used_train_origin_ids=frozenset(data.get("used_train_origin_ids", ())),
-            used_train_session_ids=frozenset(data.get("used_train_session_ids", ())),
-            used_train_cluster_ids=frozenset(data.get("used_train_cluster_ids", ())),
-            used_selection_origin_ids=frozenset(
-                data.get("used_selection_origin_ids", ())
-            ),
-            used_selection_session_ids=frozenset(
-                data.get("used_selection_session_ids", ())
-            ),
-            used_selection_cluster_ids=frozenset(
-                data.get("used_selection_cluster_ids", ())
-            ),
-            used_calibration_origin_ids=frozenset(
-                data.get("used_calibration_origin_ids", ())
-            ),
-            used_calibration_session_ids=frozenset(
-                data.get("used_calibration_session_ids", ())
-            ),
-            used_calibration_cluster_ids=frozenset(
-                data.get("used_calibration_cluster_ids", ())
-            ),
+            **values,
         )
 
 
@@ -650,6 +774,7 @@ class HoldoutIntegritySummary:
     earliest_origin_epoch: int
     latest_origin_epoch: int
     embargo_gap_seconds: int
+    calendar_date_count: int = 0
 
 def validate_holdout_integrity(
     anchors: Sequence[HoldoutAnchorRecord], metadata: HoldoutAuditMetadata
@@ -683,6 +808,7 @@ def validate_holdout_integrity(
         | metadata.used_calibration_cluster_ids
     )
     sessions: set[str] = set()
+    calendar_dates: set[str] = set()
     seen_anchor_ids: set[str] = set()
     scheduled = 0
     earliest: int | None = None
@@ -718,6 +844,9 @@ def validate_holdout_integrity(
                 f"event cluster {anchor.event_cluster_id!r} used before the holdout",
             )
         sessions.add(anchor.tehran_session_id)
+        calendar_dates.add(
+            datetime.fromtimestamp(anchor.origin_epoch, TEHRAN_TZ).date().isoformat()
+        )
         if anchor.is_scheduled:
             scheduled += 1
         earliest = (
@@ -730,6 +859,14 @@ def validate_holdout_integrity(
             if latest is None
             else max(latest, anchor.origin_epoch)
         )
+    if len(sessions) > len(calendar_dates):
+        # ``P0-01``: 40 session names crammed into one calendar day (or one
+        # 63-minute window) are not 40 independent sessions.
+        raise ContractViolation(
+            "SESSION_CALENDAR_MISMATCH",
+            f"{len(sessions)} session ids span only {len(calendar_dates)} "
+            "distinct Tehran calendar dates",
+        )
     return HoldoutIntegritySummary(
         independent_session_count=len(sessions),
         total_anchor_count=len(population),
@@ -738,6 +875,7 @@ def validate_holdout_integrity(
         earliest_origin_epoch=earliest if earliest is not None else 0,
         latest_origin_epoch=latest if latest is not None else 0,
         embargo_gap_seconds=gap,
+        calendar_date_count=len(calendar_dates),
     )
 
 
@@ -826,6 +964,7 @@ class PairedBootstrapResult:
     ci_upper: float
     significant_improvement: bool
     seed_hex: str
+    equal_block_point_delta: float = 0.0
 
 
 def _sorted_percentile(ordered: Sequence[float], pct: float) -> float:
@@ -899,9 +1038,36 @@ def blocked_paired_bootstrap_ci(
         matched.append((left, right))
 
     blocks: dict[str, list[tuple[float, float]]] = {}
+    # ``P1-27``: connected-component blocking.  Any two anchors sharing one
+    # session OR one non-empty event cluster belong to the SAME bootstrap block,
+    # so several clusters inside one session merge into one independent block.
+    parents: dict[str, str] = {anchor_id: anchor_id for anchor_id in candidate_map}
+
+    def _find(anchor_id: str) -> str:
+        root = anchor_id
+        while parents[root] != root:
+            root = parents[root]
+        while parents[anchor_id] != root:
+            parents[anchor_id], anchor_id = root, parents[anchor_id]
+        return root
+
+    def _union(left_id: str, right_id: str) -> None:
+        left_root = _find(left_id)
+        right_root = _find(right_id)
+        if left_root != right_root:
+            parents[right_root] = left_root
+
+    session_first: dict[str, str] = {}
+    cluster_first: dict[str, str] = {}
+    for left, _right in matched:
+        session_key = left.tehran_session_id
+        first = session_first.setdefault(session_key, left.anchor_id)
+        _union(first, left.anchor_id)
+        if left.event_cluster_id:
+            first = cluster_first.setdefault(left.event_cluster_id, left.anchor_id)
+            _union(first, left.anchor_id)
     for left, right in matched:
-        key = left.event_cluster_id or left.tehran_session_id
-        blocks.setdefault(key, []).append(
+        blocks.setdefault(_find(left.anchor_id), []).append(
             (
                 _per_anchor_loss(left, metric_name, use_policy),
                 _per_anchor_loss(right, metric_name, use_policy),
@@ -949,6 +1115,11 @@ def blocked_paired_bootstrap_ci(
     deltas.sort()
     ci_lower = _sorted_percentile(deltas, alpha_value / 2.0)
     ci_upper = _sorted_percentile(deltas, 1.0 - alpha_value / 2.0)
+    equal_block_point_delta = math.fsum(
+        block_candidate_sum[key] / block_sizes[key]
+        - block_comparator_sum[key] / block_sizes[key]
+        for key in block_keys
+    ) / len(block_keys)
     return PairedBootstrapResult(
         metric_name=metric_name,
         comparator_name=comparator_name,
@@ -961,6 +1132,7 @@ def blocked_paired_bootstrap_ci(
         ci_upper=ci_upper,
         significant_improvement=point_delta < 0.0 and ci_upper < 0.0,
         seed_hex=seed_hex,
+        equal_block_point_delta=equal_block_point_delta,
     )
 
 def compute_percentile(values: Sequence[float], pct: float) -> float:
@@ -1071,12 +1243,16 @@ class OperationalBoundsEvaluator:
         max_readiness_sec: float = DEFAULT_MAX_READINESS_SEC,
         max_rss_mb: float = DEFAULT_MAX_RSS_MB,
         max_backlog: int = DEFAULT_MAX_BACKLOG,
+        min_latency_samples: int = MIN_LATENCY_SAMPLES,
     ) -> OperationalVerdict:
         if not isinstance(snapshot, OperationalMetricsSnapshot):
             raise TypeError("snapshot must be an OperationalMetricsSnapshot")
+        _require_int(min_latency_samples, "min_latency_samples", min_value=1)
         violations: list[str] = []
         if snapshot.latency_scope != LATENCY_SCOPE_INCREMENTAL_BUS:
             violations.append("AMBIGUOUS_LATENCY_SCOPE")
+        if len(snapshot.latency_samples_ms) < min_latency_samples:
+            violations.append("INSUFFICIENT_LATENCY_SAMPLES")
         actual_p50 = compute_percentile(snapshot.latency_samples_ms, 0.50)
         actual_p95 = compute_percentile(snapshot.latency_samples_ms, 0.95)
         actual_p99 = compute_percentile(snapshot.latency_samples_ms, 0.99)
@@ -1086,10 +1262,13 @@ class OperationalBoundsEvaluator:
             or abs(snapshot.p99_ms - actual_p99) > self.TOLERANCE
         ):
             violations.append("LATENCY_SUMMARY_SAMPLE_MISMATCH")
-        if actual_p99 > max_p99_ms:
+        # Strict bound: a p99 of exactly 250ms is NOT below 250ms.
+        if actual_p99 >= max_p99_ms:
             violations.append("INCREMENTAL_BUS_P99_EXCEEDED")
         if snapshot.full_readiness_sec > max_readiness_sec:
             violations.append("FULL_READINESS_EXCEEDED")
+        if snapshot.peak_rss_mb <= 0.0:
+            violations.append("INVALID_RSS_MEASUREMENT")
         if snapshot.peak_rss_mb > max_rss_mb:
             violations.append("RSS_BOUND_EXCEEDED")
         if snapshot.backlog_count > max_backlog:
@@ -1972,6 +2151,9 @@ class LiveEvidenceBundle:
     min_energy_improvement_bps: float = 0.05
     max_abstention_rate: float = DEFAULT_MAX_ABSTENTION_RATE
     n_bootstrap: int = 400
+    bundle_origin: str = BUNDLE_ORIGIN_SHADOW_LEDGER
+    git_commit_sha: str = ""
+    ledger_digest_sha256: str = ""
 
     def __post_init__(self) -> None:
         _require_str(self.bundle_id, "bundle_id")
@@ -2039,6 +2221,15 @@ class LiveEvidenceBundle:
             raise ValueError("max_abstention_rate must be within [0, 1]")
         object.__setattr__(self, "max_abstention_rate", abstention)
         _require_int(self.n_bootstrap, "n_bootstrap", min_value=50)
+        if self.bundle_origin not in ALLOWED_BUNDLE_ORIGINS:
+            raise ContractViolation(
+                "UNKNOWN_BUNDLE_ORIGIN",
+                f"{self.bundle_origin!r} not in {ALLOWED_BUNDLE_ORIGINS}",
+            )
+        _require_str(self.git_commit_sha, "git_commit_sha", allow_empty=True)
+        _require_str(
+            self.ledger_digest_sha256, "ledger_digest_sha256", allow_empty=True
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -2062,6 +2253,9 @@ class LiveEvidenceBundle:
             "min_energy_improvement_bps": self.min_energy_improvement_bps,
             "max_abstention_rate": self.max_abstention_rate,
             "n_bootstrap": self.n_bootstrap,
+            "bundle_origin": self.bundle_origin,
+            "git_commit_sha": self.git_commit_sha,
+            "ledger_digest_sha256": self.ledger_digest_sha256,
         }
 
     @classmethod
@@ -2089,6 +2283,16 @@ class LiveEvidenceBundle:
             raise ContractViolation(
                 "INVALID_EVIDENCE_BUNDLE", "candidate_anchors is not a list"
             )
+        for provenance_key in (
+            "bundle_origin",
+            "git_commit_sha",
+            "ledger_digest_sha256",
+        ):
+            if provenance_key not in data:
+                raise ContractViolation(
+                    "INVALID_EVIDENCE_BUNDLE",
+                    f"{provenance_key} is missing from the evidence bundle",
+                )
         comparators = {
             name: tuple(HoldoutAnchorRecord.from_dict(anchor) for anchor in records)
             for name, records in comparator_raw.items()
@@ -2123,6 +2327,9 @@ class LiveEvidenceBundle:
                 "max_abstention_rate", DEFAULT_MAX_ABSTENTION_RATE
             ),
             n_bootstrap=data.get("n_bootstrap", 400),
+            bundle_origin=data["bundle_origin"],
+            git_commit_sha=data["git_commit_sha"],
+            ledger_digest_sha256=data["ledger_digest_sha256"],
         )
 
 
@@ -2151,6 +2358,7 @@ def _bootstrap_summary(result: PairedBootstrapResult) -> dict[str, Any]:
         "candidate_mean": result.candidate_mean,
         "comparator_mean": result.comparator_mean,
         "point_delta": result.point_delta,
+        "equal_block_point_delta": result.equal_block_point_delta,
         "ci_lower": result.ci_lower,
         "ci_upper": result.ci_upper,
         "significant_improvement": result.significant_improvement,
@@ -2158,9 +2366,33 @@ def _bootstrap_summary(result: PairedBootstrapResult) -> dict[str, Any]:
     }
 
 
+def _metric_summary(bundle: HorizonMetricBundle | None) -> dict[str, Any] | None:
+    if bundle is None:
+        return None
+    return {
+        "abshodeh_mae_toman": bundle.abshodeh_mae_toman,
+        "energy_score_bps": bundle.energy_score_bps,
+        "coverage_80": bundle.coverage_80,
+        "width_80_bps": bundle.width_80_bps,
+        "winkler_80_bps": bundle.winkler_80_bps,
+        "brier_3class": bundle.brier_3class,
+        "ece": bundle.ece,
+        "abstention_rate": bundle.abstention_rate,
+        "anchor_count": bundle.anchor_count,
+    }
+
+
+def _tehran_calendar_dates(anchors: Sequence[HoldoutAnchorRecord]) -> set[str]:
+    return {
+        datetime.fromtimestamp(anchor.origin_epoch, TEHRAN_TZ).date().isoformat()
+        for anchor in anchors
+    }
+
+
 def _evaluate_horizon_gate(
     bundle: LiveEvidenceBundle,
     horizon: int,
+    policy: PreregisteredReleasePolicy,
     violations: list[str],
     summary: dict[str, Any],
 ) -> None:
@@ -2175,6 +2407,7 @@ def _evaluate_horizon_gate(
         violations.append(f"MISSING_HORIZON_RECORDS:{horizon}")
         summary["horizons"][str(horizon)] = {"status": exc.code}
         return
+    calendar_dates = _tehran_calendar_dates(candidates)
     entry: dict[str, Any] = {
         "total_anchor_count": disclosure.total_anchor_count,
         "active_anchor_count": disclosure.active_anchor_count,
@@ -2184,14 +2417,63 @@ def _evaluate_horizon_gate(
         "raw_coverage_80": disclosure.raw_unmasked_forecast.coverage_80,
         "winkler_80_bps": disclosure.deployed_policy_with_fallback.winkler_80_bps,
         "ece": disclosure.deployed_policy_with_fallback.ece,
+        "calendar_date_count": len(calendar_dates),
+        "raw": _metric_summary(disclosure.raw_unmasked_forecast),
+        "policy": _metric_summary(disclosure.deployed_policy_with_fallback),
+        "active": _metric_summary(disclosure.active_call_coverage),
         "comparators": {},
     }
     summary["horizons"][str(horizon)] = entry
-    if disclosure.abstention_rate > bundle.max_abstention_rate:
+    # ``P1-26``: real per-horizon support across BOTH session ids and distinct
+    # Tehran calendar dates.
+    horizon_sessions = {anchor.tehran_session_id for anchor in candidates}
+    if (
+        len(horizon_sessions) < policy.min_holdout_sessions_per_horizon
+        or len(calendar_dates) < policy.min_holdout_sessions_per_horizon
+    ):
+        violations.append(f"INSUFFICIENT_HORIZON_SESSIONS:{horizon}")
+    if disclosure.active_anchor_count <= 0:
+        violations.append(f"ZERO_ACTIVE_CALLS_FORBIDDEN:{horizon}")
+    if disclosure.active_call_rate < policy.min_active_call_rate:
+        violations.append(f"ACTIVE_CALL_RATE_TOO_LOW:{horizon}")
+    if disclosure.abstention_rate > policy.max_abstention_rate:
         violations.append(f"ABSTENTION_RATE_EXCEEDED:{horizon}")
     coverage = disclosure.deployed_policy_with_fallback.coverage_80
     if not COVERAGE_80_LOWER <= coverage <= COVERAGE_80_UPPER:
         violations.append(f"COVERAGE_80_OUT_OF_BOUNDS:{horizon}")
+    # A raw unmasked forecast cannot hide behind abstention: it may never be
+    # materially worse than the canonical baseline / frozen incumbent.
+    baseline_maes: list[float] = []
+    baseline_energies: list[float] = []
+    for baseline_name in ("B0_zero", FROZEN_INCUMBENT_NAME):
+        baseline_records = tuple(
+            anchor
+            for anchor in bundle.comparator_anchors_by_name.get(baseline_name, ())
+            if anchor.horizon_minutes == horizon
+        )
+        if baseline_records:
+            baseline_maes.append(
+                compute_abshodeh_mae_toman(baseline_records, use_policy=True)
+            )
+            baseline_energies.append(
+                math.fsum(
+                    anchor.policy_energy_score_bps for anchor in baseline_records
+                )
+                / len(baseline_records)
+            )
+    if (
+        (
+            baseline_maes
+            and disclosure.raw_unmasked_forecast.abshodeh_mae_toman
+            > max(baseline_maes)
+        )
+        or (
+            baseline_energies
+            and disclosure.raw_unmasked_forecast.energy_score_bps
+            > max(baseline_energies)
+        )
+    ):
+        violations.append(f"RAW_FORECAST_OUTLIER:{horizon}")
     for slice_support in evaluate_regime_slice_support(candidates):
         summary["slices"]["regime"].append(
             {
@@ -2238,26 +2520,66 @@ def _evaluate_horizon_gate(
             "mae": _bootstrap_summary(mae_ci),
             "energy": _bootstrap_summary(energy_ci),
         }
+        # Score against the frozen pre-registered policy, never the bundle's
+        # (potentially relaxed) values.
         if not (
-            mae_ci.point_delta <= -bundle.min_abshodeh_mae_improvement_toman
+            mae_ci.point_delta <= -policy.min_abshodeh_mae_improvement_toman
             and mae_ci.ci_upper < 0.0
         ):
             violations.append(f"MAE_TOMAN_NOT_BEATEN:{horizon}:{comparator}")
         if not (
-            energy_ci.point_delta <= -bundle.min_energy_improvement_bps
+            energy_ci.point_delta <= -policy.min_energy_improvement_bps
             and energy_ci.ci_upper < 0.0
         ):
             violations.append(f"ENERGY_SCORE_NOT_BEATEN:{horizon}:{comparator}")
 
-def evaluate_release_gate(bundle: LiveEvidenceBundle) -> ReleaseGateVerdict:
+def _owner_approval_authorized(
+    bundle: LiveEvidenceBundle,
+    owner_approval: OwnerPromotionApproval | None,
+    bundle_sha256: str | None,
+) -> bool:
+    if owner_approval is None:
+        return False
+    if owner_approval.authorized is not True:
+        return False
+    if owner_approval.bundle_id != bundle.bundle_id:
+        return False
+    if not owner_approval.git_commit_sha:
+        return False
+    if (
+        bundle.git_commit_sha
+        and owner_approval.git_commit_sha != bundle.git_commit_sha
+    ):
+        return False
+    if bundle_sha256 is not None and owner_approval.bundle_sha256 != bundle_sha256:
+        return False
+    return True
+
+
+def evaluate_release_gate(
+    bundle: LiveEvidenceBundle,
+    *,
+    policy: PreregisteredReleasePolicy = DEFAULT_PREREGISTERED_POLICY,
+    owner_approval: OwnerPromotionApproval | None = None,
+    bundle_sha256: str | None = None,
+) -> ReleaseGateVerdict:
     """Fail-closed live release gate collecting *every* violation code."""
 
     if not isinstance(bundle, LiveEvidenceBundle):
         raise TypeError("bundle must be a LiveEvidenceBundle")
+    if not isinstance(policy, PreregisteredReleasePolicy):
+        raise TypeError("policy must be a PreregisteredReleasePolicy")
+    if owner_approval is not None and not isinstance(
+        owner_approval, OwnerPromotionApproval
+    ):
+        raise TypeError("owner_approval must be an OwnerPromotionApproval or None")
+    if bundle_sha256 is not None:
+        _require_hex_digest(bundle_sha256, "bundle_sha256")
     violations: list[str] = []
     summary: dict[str, Any] = {
         "bundle_id": bundle.bundle_id,
         "bundle_kind": bundle.bundle_kind,
+        "bundle_origin": bundle.bundle_origin,
         "horizons": {},
         "slices": {
             "scheduled_anchor_count": 0,
@@ -2267,9 +2589,23 @@ def evaluate_release_gate(bundle: LiveEvidenceBundle) -> ReleaseGateVerdict:
     }
     if not bundle.is_live_shadow_soak or bundle.bundle_kind != BUNDLE_KIND_LIVE_SOAK:
         violations.append("SYNTHETIC_EVIDENCE_FORBIDDEN_FOR_RELEASE")
+    # ``P2-07``: provenance must be a real shadow-ledger export, not a fixture.
+    if bundle.bundle_origin != BUNDLE_ORIGIN_SHADOW_LEDGER:
+        violations.append("SYNTHETIC_EVIDENCE_FORBIDDEN_FOR_RELEASE")
+    if not bundle.git_commit_sha or not bundle.ledger_digest_sha256:
+        violations.append("UNVERIFIED_BUNDLE_PROVENANCE")
+    # ``P1-25``: the bundle may not relax any pre-registered threshold.
+    if (
+        bundle.max_abstention_rate > policy.max_abstention_rate
+        or bundle.min_abshodeh_mae_improvement_toman
+        < policy.min_abshodeh_mae_improvement_toman
+        or bundle.min_energy_improvement_bps < policy.min_energy_improvement_bps
+        or bundle.n_bootstrap < policy.min_bootstrap
+    ):
+        violations.append("PREREGISTERED_POLICY_OVERRIDE_FORBIDDEN")
     if not bundle.owner_promotion_authorized:
         violations.append("OWNER_PROMOTION_NOT_AUTHORIZED")
-    if bundle.live_shadow_soak_sessions < MIN_LIVE_SHADOW_SOAK_SESSIONS:
+    if bundle.live_shadow_soak_sessions < policy.min_live_shadow_soak_sessions:
         violations.append("INSUFFICIENT_LIVE_SOAK_SESSIONS")
 
     integrity = None
@@ -2282,12 +2618,16 @@ def evaluate_release_gate(bundle: LiveEvidenceBundle) -> ReleaseGateVerdict:
     if integrity is not None:
         summary["integrity"] = {
             "independent_session_count": integrity.independent_session_count,
+            "calendar_date_count": integrity.calendar_date_count,
             "total_anchor_count": integrity.total_anchor_count,
             "scheduled_anchor_count": integrity.scheduled_anchor_count,
             "conditional_anchor_count": integrity.conditional_anchor_count,
             "embargo_gap_seconds": integrity.embargo_gap_seconds,
         }
-        if integrity.independent_session_count < MIN_HOLDOUT_INDEPENDENT_SESSIONS:
+        if (
+            integrity.independent_session_count
+            < policy.min_holdout_sessions_per_horizon
+        ):
             violations.append("INSUFFICIENT_HOLDOUT_SESSIONS")
         summary["slices"]["scheduled_anchor_count"] = integrity.scheduled_anchor_count
         summary["slices"]["conditional_anchor_count"] = (
@@ -2310,9 +2650,13 @@ def evaluate_release_gate(bundle: LiveEvidenceBundle) -> ReleaseGateVerdict:
             else None
         )
     for horizon in HORIZONS_MINUTES:
-        _evaluate_horizon_gate(bundle, horizon, violations, summary)
+        _evaluate_horizon_gate(bundle, horizon, policy, violations, summary)
 
-    operational = OperationalBoundsEvaluator().evaluate(bundle.operational_snapshot)
+    operational = OperationalBoundsEvaluator().evaluate(
+        bundle.operational_snapshot,
+        max_p99_ms=policy.max_incremental_p99_ms,
+        min_latency_samples=policy.min_latency_samples,
+    )
     summary["operational"] = {
         "ok": operational.ok,
         "violations": list(operational.violations),
@@ -2343,6 +2687,10 @@ def evaluate_release_gate(bundle: LiveEvidenceBundle) -> ReleaseGateVerdict:
         "live_drill_ok": drill_ok,
     }
 
+    # ``P1-25``: detached owner authorization bound to this exact bundle.
+    if not _owner_approval_authorized(bundle, owner_approval, bundle_sha256):
+        violations.append("OWNER_PROMOTION_NOT_AUTHORIZED")
+
     unique = tuple(dict.fromkeys(violations))
     passed = len(unique) == 0
     return ReleaseGateVerdict(
@@ -2362,15 +2710,43 @@ def _blocked_verdict(code: str, detail: str) -> ReleaseGateVerdict:
     )
 
 
-def evaluate_release_gate_from_path(path: Path) -> ReleaseGateVerdict:
-    """Load a JSON bundle and evaluate; never raises an unhandled traceback."""
+def _load_owner_approval_file(path: Path) -> OwnerPromotionApproval:
+    approval_path = Path(path)
+    if not approval_path.exists() and not approval_path.is_symlink():
+        raise ContractViolation(
+            "EVIDENCE_OWNER_APPROVAL_NOT_FOUND", str(approval_path)
+        )
+    if approval_path.is_symlink() or not approval_path.is_file():
+        raise ContractViolation("NON_REGULAR_OWNER_APPROVAL", str(approval_path))
+    try:
+        text = approval_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ContractViolation("INVALID_OWNER_APPROVAL", str(exc)) from exc
+    try:
+        data = json.loads(text)
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise ContractViolation("INVALID_OWNER_APPROVAL", str(exc)) from exc
+    return OwnerPromotionApproval.from_dict(data)
+
+
+def evaluate_release_gate_from_path(
+    path: Path,
+    *,
+    owner_approval_path: Path | str | None = None,
+    policy: PreregisteredReleasePolicy = DEFAULT_PREREGISTERED_POLICY,
+) -> ReleaseGateVerdict:
+    """Load a JSON bundle + detached approval; never raises an unhandled traceback."""
 
     bundle_path = Path(path)
-    try:
-        text = bundle_path.read_text(encoding="utf-8")
-    except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+    if not bundle_path.exists() and not bundle_path.is_symlink():
         return _blocked_verdict("EVIDENCE_BUNDLE_NOT_FOUND", str(bundle_path))
-    except OSError as exc:
+    # ``P2-06``: reject FIFOs and symlinks (e.g. ``/dev/stdin``) outright.
+    if bundle_path.is_symlink() or not bundle_path.is_file():
+        return _blocked_verdict("NON_REGULAR_EVIDENCE_BUNDLE", str(bundle_path))
+    try:
+        raw_bytes = bundle_path.read_bytes()
+        text = raw_bytes.decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
         return _blocked_verdict("INVALID_EVIDENCE_BUNDLE", str(exc))
     try:
         data = json.loads(text)
@@ -2384,8 +2760,24 @@ def evaluate_release_gate_from_path(path: Path) -> ReleaseGateVerdict:
         return _blocked_verdict(
             "INVALID_EVIDENCE_BUNDLE", f"{type(exc).__name__}: {exc}"
         )
+    bundle_sha256 = sha256(raw_bytes).hexdigest()
+    owner_approval: OwnerPromotionApproval | None = None
+    if owner_approval_path is not None:
+        try:
+            owner_approval = _load_owner_approval_file(Path(owner_approval_path))
+        except ContractViolation as exc:
+            return _blocked_verdict(exc.code, exc.detail)
+        except Exception as exc:  # noqa: BLE001 - approval parsing stays closed
+            return _blocked_verdict(
+                "INVALID_OWNER_APPROVAL", f"{type(exc).__name__}: {exc}"
+            )
     try:
-        verdict = evaluate_release_gate(bundle)
+        verdict = evaluate_release_gate(
+            bundle,
+            policy=policy,
+            owner_approval=owner_approval,
+            bundle_sha256=bundle_sha256,
+        )
     except Exception as exc:  # noqa: BLE001 - never crash the release CLI
         return _blocked_verdict(
             "RELEASE_GATE_ERROR", f"{type(exc).__name__}: {exc}"

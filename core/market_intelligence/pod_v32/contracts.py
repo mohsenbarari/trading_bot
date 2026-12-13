@@ -8,7 +8,7 @@ after creation.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from hashlib import sha256
 import json
@@ -41,6 +41,12 @@ CAPABILITY_NAMES = (
     "decision_policy",
     "committee_exposure",
 )
+# Capabilities that can move a numeric distribution.  Policy-only messages
+# (``WATCHDOG`` / ``CONTEXT``) must never carry any of them.
+NUMERIC_CAPABILITIES = frozenset(
+    {"center", "scale", "conditional_slope", "committee_exposure"}
+)
+POLICY_ONLY_OUTPUT_KINDS = frozenset({"WATCHDOG", "CONTEXT"})
 HORIZONS_MINUTES = (30, 60, 240)
 QUANTILE_KEYS = ("P10", "P25", "P50", "P75", "P90")
 VALID_VALIDITY = "VALID"
@@ -75,6 +81,15 @@ def _require_bool(value: Any, name: str) -> bool:
     return value
 
 
+def _require_finite(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number")
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"{name} must be finite")
+    return number
+
+
 def _freeze_str_tuple(values: Any, name: str) -> tuple[str, ...]:
     if isinstance(values, (str, bytes)) or not isinstance(values, Iterable):
         raise TypeError(f"{name} must be an iterable of strings")
@@ -83,6 +98,28 @@ def _freeze_str_tuple(values: Any, name: str) -> tuple[str, ...]:
         if not isinstance(item, str) or not item:
             raise ValueError(f"{name} entries must be non-empty strings")
     return frozen
+
+
+def _deep_freeze(value: Any) -> Any:
+    """Recursively freeze mappings and sequences into immutable containers.
+
+    ``P2-04``: a consumption ``effect_summary`` must never retain a mutable
+    inner ``list``/``dict``/``set`` that a downstream consumer could rewrite.
+    """
+
+    if isinstance(value, Mapping):
+        return MappingProxyType(
+            {_deep_freeze(key): _deep_freeze(item) for key, item in value.items()}
+        )
+    if isinstance(value, (list, tuple)):
+        return tuple(_deep_freeze(item) for item in value)
+    if isinstance(value, (set, frozenset)):
+        items = [_deep_freeze(item) for item in value]
+        try:
+            return tuple(sorted(items))
+        except TypeError:
+            return tuple(items)
+    return value
 
 
 def _json_default(value: Any) -> Any:
@@ -388,11 +425,11 @@ def resolve_capability_grant(
         or policy_stale
     ):
         effective = frozenset()
-    if legacy_allowlist_version is not None:
+    if adapter_id is not None:
         allowlist = legacy_allowlist or {}
         if (
-            not legacy_allowlist_current
-            or adapter_id is None
+            legacy_allowlist_version is None
+            or not legacy_allowlist_current
             or adapter_id not in allowlist
         ):
             effective = frozenset()
@@ -432,6 +469,7 @@ class PodMessage:
     parent_ids: tuple[str, ...] = ()
     evidence_ids: tuple[str, ...] = ()
     common_cause_ids: tuple[str, ...] = ()
+    delta_bps: float | None = None
 
     def __post_init__(self) -> None:
         _require_str(self.artifact_id, "artifact_id")
@@ -459,6 +497,22 @@ class PodMessage:
         if self.target not in ALLOWED_TARGETS:
             raise ContractViolation(
                 "UNKNOWN_TARGET", f"{self.target!r} not in {ALLOWED_TARGETS}"
+            )
+        if self.authority_key.output_kind != self.output_kind:
+            raise ContractViolation(
+                "AUTHORITY_KIND_MISMATCH",
+                f"authority kind {self.authority_key.output_kind!r} != "
+                f"output_kind {self.output_kind!r}",
+            )
+        if self.authority_key.target != self.target:
+            raise ContractViolation(
+                "AUTHORITY_TARGET_MISMATCH",
+                f"authority target {self.authority_key.target!r} != "
+                f"target {self.target!r}",
+            )
+        if self.delta_bps is not None:
+            object.__setattr__(
+                self, "delta_bps", _require_finite(self.delta_bps, "delta_bps")
             )
         _require_bool(self.predicts_abshodeh_return, "predicts_abshodeh_return")
         if self.target in COMPONENT_TARGETS and self.predicts_abshodeh_return:
@@ -492,6 +546,27 @@ class PodMessage:
             "common_cause_ids",
             _freeze_str_tuple(self.common_cause_ids, "common_cause_ids"),
         )
+        if self.artifact_id in self.parent_ids:
+            raise ContractViolation(
+                "SELF_PARENT_FORBIDDEN",
+                f"{self.artifact_id!r} cannot be its own parent",
+            )
+        effective = frozenset(self.capabilities.effective_permissions)
+        if self.output_kind in POLICY_ONLY_OUTPUT_KINDS and (
+            effective & NUMERIC_CAPABILITIES
+        ):
+            raise ContractViolation(
+                "NON_NUMERIC_MESSAGE_CAPABILITY",
+                f"{self.output_kind} must not carry numeric authority "
+                f"{sorted(effective & NUMERIC_CAPABILITIES)}",
+            )
+        if self.output_kind in POLICY_ONLY_OUTPUT_KINDS and (
+            self.quantiles_bps is not None or self.delta_bps is not None
+        ):
+            raise ContractViolation(
+                "NON_NUMERIC_MESSAGE_PAYLOAD",
+                f"{self.output_kind} must not carry numeric quantiles or delta_bps",
+            )
         object.__setattr__(
             self, "quantiles_bps", validate_quantiles(self.quantiles_bps)
         )
@@ -521,6 +596,7 @@ class DecisionManifest:
                 "cycle.information_cutoff_epoch",
             )
         frozen: dict[int, DecisionSpec] = {}
+        seen_decision_ids: set[str] = set()
         for horizon, decision in dict(self.decisions).items():
             if isinstance(horizon, bool) or not isinstance(horizon, int):
                 raise ValueError("decision horizons must be integers")
@@ -535,6 +611,12 @@ class DecisionManifest:
                     "DECISION_HORIZON_MISMATCH",
                     f"key {horizon} != spec horizon {decision.horizon_minutes}",
                 )
+            if decision.decision_id in seen_decision_ids:
+                raise ContractViolation(
+                    "DUPLICATE_DECISION_ID",
+                    f"decision_id {decision.decision_id!r} reused across horizons",
+                )
+            seen_decision_ids.add(decision.decision_id)
             decision.validate_against_cycle(self.cycle)
             frozen[horizon] = decision
         if not frozen:
@@ -591,9 +673,7 @@ class ConsumptionRecord:
         object.__setattr__(self, "consumed_capabilities", capabilities)
         if not isinstance(self.effect_summary, Mapping):
             raise TypeError("effect_summary must be a mapping")
-        object.__setattr__(
-            self, "effect_summary", MappingProxyType(dict(self.effect_summary))
-        )
+        object.__setattr__(self, "effect_summary", _deep_freeze(self.effect_summary))
 
 
 def validate_message_for_decision(
@@ -603,6 +683,9 @@ def validate_message_for_decision(
     *,
     consumed_epoch: int,
     consumer_node: str = "validation",
+    expected_target: str | None = None,
+    expected_output_kinds: Sequence[str] | None = None,
+    require_numeric_capability: bool = False,
 ) -> ConsumptionRecord:
     """Strict identity, temporal-chain, payload and capability validation.
 
@@ -687,6 +770,33 @@ def validate_message_for_decision(
             f"factor target {message.target!r} cannot predict abshodeh_total",
         )
     validate_quantiles(message.quantiles_bps)
+    if message.authority_key.horizon != str(decision.horizon_minutes):
+        raise ContractViolation(
+            "AUTHORITY_HORIZON_MISMATCH",
+            f"authority horizon {message.authority_key.horizon!r} != "
+            f"decision horizon {decision.horizon_minutes}",
+        )
+    if (
+        message.quantiles_bps is not None
+        or message.delta_bps is not None
+        or message.output_kind in ("FULL_DISTRIBUTION", "RESIDUAL_SHIFT", "SCALE", "SLOPE")
+    ) and message.units != "bps":
+        raise ContractViolation(
+            "INVALID_UNITS", f"numeric payload requires units 'bps', got {message.units!r}"
+        )
+    if expected_target is not None and message.target != expected_target:
+        raise ContractViolation(
+            "TARGET_MISMATCH",
+            f"message target {message.target!r} != expected {expected_target!r}",
+        )
+    if expected_output_kinds is not None and message.output_kind not in tuple(
+        expected_output_kinds
+    ):
+        raise ContractViolation(
+            "OUTPUT_KIND_MISMATCH",
+            f"message output_kind {message.output_kind!r} not in "
+            f"{tuple(expected_output_kinds)}",
+        )
 
     grant = message.capabilities
     effective = frozenset(grant.effective_permissions)
@@ -695,6 +805,18 @@ def validate_message_for_decision(
         raise ContractViolation(
             "NO_EFFECTIVE_CAPABILITY",
             "requested and effective capability intersection must be non-empty",
+        )
+    numeric = effective & NUMERIC_CAPABILITIES
+    if numeric and message.support <= 0:
+        raise ContractViolation(
+            "ZERO_SUPPORT_NUMERIC_AUTHORITY",
+            f"support {message.support} cannot carry numeric authority "
+            f"{sorted(numeric)}",
+        )
+    if require_numeric_capability and not numeric:
+        raise ContractViolation(
+            "NUMERIC_CAPABILITY_REQUIRED",
+            "message must carry a numeric capability for this consumer",
         )
 
     return ConsumptionRecord(

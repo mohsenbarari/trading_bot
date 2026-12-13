@@ -375,9 +375,19 @@ class V32Stage4Wave2ChallengersTests(unittest.TestCase):
             usdt_return=points_return(20.0),
             herat_return=points_return(5.0),
             abshodeh_return=points_return(2.0),
+            xau_closed=True,
             b0_mr_center_bps=-1.5,
         )
         self.assertAlmostEqual(without_xau.delta_bps, 3.0, places=9)
+        # An open XAU venue with a *missing* XAU leg can never be filled with 0.0.
+        open_without_xau = head.evaluate(
+            usdt_return=points_return(20.0),
+            herat_return=points_return(5.0),
+            abshodeh_return=points_return(2.0),
+        )
+        self.assertEqual(open_without_xau.delta_bps, 0.0)
+        self.assertTrue(open_without_xau.baseline_preserved)
+        self.assertEqual(open_without_xau.missing_reason, leadlag.MISSING_XAU_LEG)
         self.assertEqual(with_xau.target, leadlag.CATCHUP_TARGET)
         self.assertEqual(with_xau.benchmark_bps["B0_mr"], -1.5)
         self.assertEqual(with_xau.benchmark_bps["B0_zero"], 0.0)
@@ -423,6 +433,77 @@ class V32Stage4Wave2ChallengersTests(unittest.TestCase):
                 delta_bps=1.0,
             )
         self.assertEqual(ctx.exception.code, "TARGET_ASSERTION")
+
+    def test_residual_shift_messages_carry_exact_and_distinct_delta(self):
+        cycle = make_cycle()
+        decision = make_decisions()[60]
+        up = leadlag.build_residual_shift_message(
+            cycle=cycle,
+            decision=decision,
+            artifact_id="w2-up",
+            target=leadlag.LEADLAG_TARGET,
+            variant="replacement",
+            delta_bps=50.0,
+            support=3,
+        )
+        down = leadlag.build_residual_shift_message(
+            cycle=cycle,
+            decision=decision,
+            artifact_id="w2-down",
+            target=leadlag.LEADLAG_TARGET,
+            variant="replacement",
+            delta_bps=-50.0,
+            support=3,
+        )
+        self.assertEqual(up.delta_bps, 50.0)
+        self.assertEqual(down.delta_bps, -50.0)
+        self.assertNotEqual(up, down)
+
+    def test_parity_catchup_rejects_unsynchronized_and_missing_xau(self):
+        unsynchronized = leadlag.compute_parity_catchup_5m(
+            xau_return=points_return(10.0, t_end=48600),
+            herat_return=points_return(5.0),
+            abshodeh_return=points_return(2.0),
+        )
+        self.assertTrue(unsynchronized.is_missing)
+        self.assertEqual(
+            unsynchronized.missing_reason, leadlag.UNSYNCHRONIZED_LEADLAG_ENDPOINTS
+        )
+        missing_xau = leadlag.compute_parity_catchup_5m(
+            herat_return=points_return(5.0),
+            abshodeh_return=points_return(2.0),
+        )
+        self.assertTrue(missing_xau.is_missing)
+        self.assertEqual(missing_xau.missing_reason, leadlag.MISSING_XAU_LEG)
+        head = leadlag.ParityCatchup5mHead(
+            mode=leadlag.CATCHUP_MODE_ACTIVE, capabilities=caps("center")
+        )
+        # A missing USDT leg can never disable an otherwise valid parity catch-up.
+        usdt_missing = head.evaluate(
+            usdt_return=missing_return(leadlag.MISSING_END_ENDPOINT),
+            xau_return=points_return(10.0),
+            herat_return=points_return(5.0),
+            abshodeh_return=points_return(2.0),
+        )
+        self.assertTrue(usdt_missing.enabled)
+        self.assertAlmostEqual(usdt_missing.delta_bps, 13.0, places=9)
+
+    def test_reopen_jump_filter_excludes_normal_and_closed_closed_gaps(self):
+        normal = leadlag.classify_gap_event("HERAT_FX", 48600, 48900)
+        self.assertEqual(normal.classification, leadlag.GAP_NORMAL)
+        closed_closed = leadlag.classify_gap_event("HERAT_FX", 0, 300)
+        self.assertFalse(closed_closed.eligible_for_reopen_jump)
+        self.assertIsNone(closed_closed.prev_session_start_epoch)
+        self.assertIsNone(closed_closed.curr_session_start_epoch)
+        samples = [
+            leadlag.ReopenJumpSample("HERAT_FX", 48600, 48900, 5.0, normal),
+            leadlag.ReopenJumpSample("HERAT_FX", 0, 300, 5.0, closed_closed),
+        ]
+        selection = leadlag.filter_reopen_jump_samples(samples)
+        self.assertEqual(selection.included, ())
+        reasons = {sample.exclusion_reason for sample in selection.excluded}
+        self.assertIn(leadlag.GAP_NORMAL, reasons)
+        self.assertIn(leadlag.GAP_MID_SESSION_OUTAGE, reasons)
 
     # ------------------------------------------------------------------
     # Soft-shrinkage memory

@@ -23,6 +23,7 @@ from core.market_intelligence.pod_v32.contracts import (
     PARITY_FACTOR,
     AuthorityKey,
     CapabilityGrant,
+    ConsumptionRecord,
     ContractViolation,
     CycleSnapshot,
     DecisionManifest,
@@ -128,6 +129,17 @@ def make_message(**overrides) -> PodMessage:
         common_cause_ids=(),
     )
     base.update(overrides)
+    # When ``output_kind``/``target`` are overridden without an explicit
+    # ``authority_key`` the authority key must inherit those exact values,
+    # otherwise every override would trip AUTHORITY_*_MISMATCH.
+    if "authority_key" not in overrides:
+        inherited = {
+            name: overrides[name]
+            for name in ("output_kind", "target")
+            if name in overrides
+        }
+        if inherited:
+            base["authority_key"] = make_authority_key(**inherited)
     return PodMessage(**base)
 
 
@@ -556,6 +568,200 @@ class V32Stage0ContractTests(unittest.TestCase):
                 consumed_epoch=ORIGIN + 150,
             ),
         )
+
+    # -- 4b. Package 1 capability and identity hardening ---------------------
+
+    def test_pod_message_rejects_authority_identity_mismatch_and_self_parent(self):
+        base = dict(
+            artifact_id="artifact-1",
+            cycle_id="cycle-1",
+            decision_id="dec-60",
+            authority_key=make_authority_key(),
+            emitted_epoch=ORIGIN + 10,
+            first_readable_epoch=ORIGIN + 20,
+            expiry_epoch=TARGET + 600,
+            model_available=True,
+            units="bps",
+            validity="VALID",
+            support=12,
+            predicts_abshodeh_return=False,
+            capabilities=resolve_capability_grant(
+                ("center",), declared_capabilities=("center",)
+            ),
+        )
+        self.assert_contract_code(
+            "AUTHORITY_KIND_MISMATCH",
+            lambda: PodMessage(**base, output_kind="RESIDUAL_SHIFT", target="xau_ret"),
+        )
+        self.assert_contract_code(
+            "AUTHORITY_TARGET_MISMATCH",
+            lambda: PodMessage(**base, output_kind="FACT", target="herat_ret"),
+        )
+        self.assert_contract_code(
+            "SELF_PARENT_FORBIDDEN",
+            lambda: make_message(parent_ids=("artifact-1",)),
+        )
+
+    def test_policy_only_messages_cannot_carry_numeric_capability(self):
+        for kind in ("WATCHDOG", "CONTEXT"):
+            self.assert_contract_code(
+                "NON_NUMERIC_MESSAGE_CAPABILITY",
+                lambda kind=kind: make_message(
+                    output_kind=kind, target="bubble_delta"
+                ),
+            )
+        policy = make_message(
+            output_kind="WATCHDOG",
+            target="bubble_delta",
+            capabilities=resolve_capability_grant(
+                ("decision_policy",), declared_capabilities=("decision_policy",)
+            ),
+        )
+        self.assertEqual(
+            policy.capabilities.effective_permissions, frozenset({"decision_policy"})
+        )
+        self.assertIsNone(policy.delta_bps)
+
+    def test_adapter_requires_present_current_allowlist(self):
+        collapsed = resolve_capability_grant(
+            ("center",), declared_capabilities=("center",), adapter_id="legacy-adapter"
+        )
+        self.assertEqual(collapsed.effective_permissions, frozenset())
+        unknown_adapter = resolve_capability_grant(
+            ("center",),
+            declared_capabilities=("center",),
+            legacy_allowlist_version="allowlist-v1",
+            legacy_allowlist={"other-adapter": ("center",)},
+            adapter_id="legacy-adapter",
+        )
+        self.assertEqual(unknown_adapter.effective_permissions, frozenset())
+        granted = resolve_capability_grant(
+            ("center",),
+            declared_capabilities=("center",),
+            legacy_allowlist_version="allowlist-v1",
+            legacy_allowlist={"legacy-adapter": ("center",)},
+            adapter_id="legacy-adapter",
+        )
+        self.assertEqual(granted.effective_permissions, frozenset({"center"}))
+
+    def test_duplicate_decision_id_across_horizons_rejected(self):
+        cycle = make_cycle()
+        decisions = {
+            30: DecisionSpec(
+                decision_id="dup-id",
+                cycle_id=cycle.cycle_id,
+                horizon_minutes=30,
+                origin_close_epoch=ORIGIN,
+                target_close_epoch=ORIGIN + 1800,
+                decision_deadline_epoch=DEADLINE,
+            ),
+            60: make_decision(decision_id="dup-id", cycle_id=cycle.cycle_id),
+        }
+        self.assert_contract_code(
+            "DUPLICATE_DECISION_ID",
+            lambda: DecisionManifest(
+                cycle=cycle,
+                decisions=decisions,
+                raw_latest_first_readable_epoch=cycle.information_cutoff_epoch,
+            ),
+        )
+
+    def test_validate_message_expected_target_kinds_and_units(self):
+        cycle = make_cycle()
+        decision = make_decision()
+        message = make_message()
+        self.assert_contract_code(
+            "TARGET_MISMATCH",
+            lambda: validate_message_for_decision(
+                message,
+                decision,
+                cycle,
+                consumed_epoch=ORIGIN + 200,
+                expected_target="herat_ret",
+            ),
+        )
+        self.assert_contract_code(
+            "OUTPUT_KIND_MISMATCH",
+            lambda: validate_message_for_decision(
+                message,
+                decision,
+                cycle,
+                consumed_epoch=ORIGIN + 200,
+                expected_output_kinds=("FULL_DISTRIBUTION", "RESIDUAL_SHIFT"),
+            ),
+        )
+        policy_message = make_message(
+            output_kind="WATCHDOG",
+            target="bubble_delta",
+            capabilities=resolve_capability_grant(
+                ("decision_policy",), declared_capabilities=("decision_policy",)
+            ),
+        )
+        self.assert_contract_code(
+            "NUMERIC_CAPABILITY_REQUIRED",
+            lambda: validate_message_for_decision(
+                policy_message,
+                decision,
+                cycle,
+                consumed_epoch=ORIGIN + 200,
+                require_numeric_capability=True,
+            ),
+        )
+        invalid_units = make_message(
+            units="toman",
+            quantiles_bps={
+                "P10": -10.0,
+                "P25": -5.0,
+                "P50": 0.0,
+                "P75": 5.0,
+                "P90": 10.0,
+            },
+        )
+        self.assert_contract_code(
+            "INVALID_UNITS",
+            lambda: validate_message_for_decision(
+                invalid_units, decision, cycle, consumed_epoch=ORIGIN + 200
+            ),
+        )
+        self.assert_contract_code(
+            "ZERO_SUPPORT_NUMERIC_AUTHORITY",
+            lambda: validate_message_for_decision(
+                make_message(support=0), decision, cycle, consumed_epoch=ORIGIN + 200
+            ),
+        )
+        self.assert_contract_code(
+            "AUTHORITY_HORIZON_MISMATCH",
+            lambda: validate_message_for_decision(
+                make_message(authority_key=make_authority_key(horizon="30")),
+                decision,
+                cycle,
+                consumed_epoch=ORIGIN + 200,
+            ),
+        )
+
+    def test_consumption_effect_summary_is_deeply_immutable(self):
+        record = ConsumptionRecord(
+            consumer_node="consumer",
+            artifact_id="artifact-1",
+            cycle_id="cycle-1",
+            decision_id="dec-60",
+            consumed_epoch=ORIGIN,
+            consumed_capabilities=frozenset({"center"}),
+            effect_summary={
+                "nested": {"values": [1.0, 2.0], "labels": {"a": "b"}},
+                "set_like": {"beta", "alpha"},
+            },
+        )
+        nested = record.effect_summary["nested"]
+        self.assertIsInstance(nested["values"], tuple)
+        self.assertEqual(nested["values"], (1.0, 2.0))
+        self.assertIsInstance(record.effect_summary["set_like"], tuple)
+        with self.assertRaises(TypeError):
+            record.effect_summary["nested"] = {}  # type: ignore[index]
+        with self.assertRaises(TypeError):
+            nested["values"] = ()  # type: ignore[index]
+        with self.assertRaises(TypeError):
+            nested["labels"]["a"] = "c"  # type: ignore[index]
 
     # -- 5. Knowledge-time provenance ---------------------------------------
 
@@ -1127,6 +1333,40 @@ class V32Stage0ContractTests(unittest.TestCase):
             result.incumbent_store_sha256_before,
             result.incumbent_store_sha256_after,
         )
+
+    def test_policy_only_messages_reject_numeric_quantiles_or_delta(self):
+        for kind in ("WATCHDOG", "CONTEXT"):
+            self.assert_contract_code(
+                "NON_NUMERIC_MESSAGE_PAYLOAD",
+                lambda kind=kind: make_message(
+                    output_kind=kind,
+                    target="bubble_delta",
+                    capabilities=resolve_capability_grant(
+                        ("decision_policy",),
+                        declared_capabilities=("decision_policy",),
+                    ),
+                    delta_bps=50.0,
+                    quantiles_bps=None,
+                ),
+            )
+            self.assert_contract_code(
+                "NON_NUMERIC_MESSAGE_PAYLOAD",
+                lambda kind=kind: make_message(
+                    output_kind=kind,
+                    target="bubble_delta",
+                    capabilities=resolve_capability_grant(
+                        ("decision_policy",),
+                        declared_capabilities=("decision_policy",),
+                    ),
+                    quantiles_bps={
+                        "P10": -5.0,
+                        "P25": -2.0,
+                        "P50": 0.0,
+                        "P75": 2.0,
+                        "P90": 5.0,
+                    },
+                ),
+            )
 
 class V32Stage0HarnessProfileTests(unittest.TestCase):
     """Non-recursive harness CLI/API evidence.

@@ -269,7 +269,14 @@ def evaluate_settlement(
 
     for venue in SETTLEMENT_VENUES:
         is_open = venue in open_set
-        selected = _select_candidate(grouped[venue], target_close_epoch)
+        # ``P0-06``: a revision that only becomes available after ``now_epoch``
+        # cannot retroactively change an earlier settlement snapshot.
+        visible_candidates = [
+            candidate
+            for candidate in grouped[venue]
+            if now_epoch is None or candidate.available_epoch <= now_epoch
+        ]
+        selected = _select_candidate(visible_candidates, target_close_epoch)
         if not is_open:
             legs[venue] = SettledLeg(
                 venue=venue,

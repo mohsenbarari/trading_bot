@@ -51,6 +51,10 @@ from .contracts import (
 STEPS_PER_TRAJECTORY = 48
 STEP_SECONDS = 300
 HORIZON_STEP_INDEX: Mapping[int, int] = MappingProxyType({30: 6, 60: 12, 240: 48})
+_DESK_TO_TARGET: Mapping[str, str] = MappingProxyType(
+    {"XAU": "xau_ret", "HERAT": "herat_ret", "BUBBLE": "bubble_delta"}
+)
+_FACTOR_MESSAGE_OUTPUT_KINDS = ("FULL_DISTRIBUTION", "FACT", "RESIDUAL_SHIFT")
 
 GENERATOR_HISTORICAL_BLOCK = "HISTORICAL_BLOCK"
 GENERATOR_GAUSSIAN_FALLBACK = "GAUSSIAN_FALLBACK"
@@ -1963,6 +1967,9 @@ def run_4a_trajectory_cycle(
                     cycle,
                     consumed_epoch=consumed_epoch,
                     consumer_node=f"{consumer_node_prefix}_{venue.lower()}",
+                    expected_target=_DESK_TO_TARGET[venue],
+                    expected_output_kinds=_FACTOR_MESSAGE_OUTPUT_KINDS,
+                    require_numeric_capability=True,
                 )
             except (ContractViolation, ValueError, TypeError) as exc:
                 code = getattr(exc, "code", type(exc).__name__)

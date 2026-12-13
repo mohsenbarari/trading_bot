@@ -18,6 +18,7 @@ import tempfile
 import unittest
 
 from core.market_intelligence.pod_v32 import baselines as bl
+from core.market_intelligence.pod_v32 import offer_engines as oe
 from core.market_intelligence.pod_v32 import offer_intake as oi
 from core.market_intelligence.pod_v32 import offer_relations as orel
 from core.market_intelligence.pod_v32 import pattern_migration as pm
@@ -42,6 +43,7 @@ from core.market_intelligence.pod_v32.ledger import (
     LedgerRejection,
 )
 from core.market_intelligence.pod_v32.settlement import ClosedBarCandidate
+from core.market_intelligence.pod_v32.settlement import evaluate_settlement
 
 ORIGIN = int(datetime(2026, 12, 15, 10, 0, tzinfo=TEHRAN_TZ).timestamp())  # Tue
 TARGET = ORIGIN + 3600
@@ -507,7 +509,7 @@ class V32Stage1FoundationTests(unittest.TestCase):
             origin_herat_toman=HERAT_TOMAN,
             origin_xauusd=XAUUSD,
             origin_parity_toman=PARITY,
-            origin_bubble_bps=20.0,
+            origin_bubble_bps=10000.0 * math.log(100_000_000.0 / PARITY),
             tehran_session_id=session,
             event_cluster_id=cluster,
         )
@@ -527,7 +529,10 @@ class V32Stage1FoundationTests(unittest.TestCase):
             "c-d-immutable", cutoff=decision.origin_close_epoch - 600
         )
         with self.assertRaises(LedgerConflict):
+            ledger.record_cycle(cycle, decision.origin_close_epoch - 900)
+        with self.assertRaises(LedgerRejection) as future_raw:
             ledger.record_cycle(cycle, decision.origin_close_epoch - 500)
+        self.assertEqual(future_raw.exception.code, "FUTURE_RAW_LEAK")
         other = make_decision("d-other", "missing-cycle")
         with self.assertRaises(LedgerRejection) as unknown:
             ledger.record_decision(
@@ -562,6 +567,143 @@ class V32Stage1FoundationTests(unittest.TestCase):
                 event_cluster_id="e",
             )
         self.assertEqual(parity.exception.code, "PARITY_MISMATCH")
+
+    def test_ledger_rejects_non_causal_decision_bubble_and_origin(self):
+        ledger = self._new_ledger()
+        cycle = make_cycle("c-noncausal", cutoff=ORIGIN + 100, origin=ORIGIN)
+        ledger.record_cycle(cycle, ORIGIN + 100)
+        decision = make_decision("d-noncausal", "c-noncausal")
+        with self.assertRaises(LedgerRejection) as non_causal:
+            ledger.record_decision(
+                decision,
+                origin_abshodeh_toman=100_000_000.0,
+                origin_herat_toman=HERAT_TOMAN,
+                origin_xauusd=XAUUSD,
+                origin_parity_toman=PARITY,
+                origin_bubble_bps=10000.0 * math.log(100_000_000.0 / PARITY),
+                tehran_session_id="s",
+                event_cluster_id="e",
+            )
+        self.assertEqual(non_causal.exception.code, "NON_CAUSAL_DECISION")
+        bubble_cycle = make_cycle("c-bubble", cutoff=ORIGIN - 600, origin=ORIGIN)
+        ledger.record_cycle(bubble_cycle, ORIGIN - 600)
+        bubble_decision = make_decision("d-bubble", "c-bubble")
+        with self.assertRaises(LedgerRejection) as bubble:
+            ledger.record_decision(
+                bubble_decision,
+                origin_abshodeh_toman=100_000_000.0,
+                origin_herat_toman=HERAT_TOMAN,
+                origin_xauusd=XAUUSD,
+                origin_parity_toman=PARITY,
+                origin_bubble_bps=0.0,
+                tehran_session_id="s",
+                event_cluster_id="e",
+            )
+        self.assertEqual(bubble.exception.code, "BUBBLE_MISMATCH")
+        with self.assertRaises(LedgerRejection) as zero_origin:
+            ledger.record_decision(
+                make_decision("d-zero", "c-bubble"),
+                origin_abshodeh_toman=0.0,
+                origin_herat_toman=HERAT_TOMAN,
+                origin_xauusd=XAUUSD,
+                origin_parity_toman=PARITY,
+                origin_bubble_bps=0.0,
+                tehran_session_id="s",
+                event_cluster_id="e",
+            )
+        self.assertEqual(zero_origin.exception.code, "INVALID_ORIGIN_PRICE")
+
+    def test_ledger_prediction_rejects_non_causal_cycle_and_chain(self):
+        ledger = self._new_ledger()
+        decision = self._record_decision(ledger, "d-causal")
+
+        def _message(
+            *,
+            artifact_id: str,
+            cycle_id: str,
+            emitted_epoch: int,
+            first_readable_epoch: int,
+        ) -> PodMessage:
+            target = "xau_ret"
+            return PodMessage(
+                artifact_id=artifact_id,
+                cycle_id=cycle_id,
+                decision_id=decision.decision_id,
+                authority_key=bl.AuthorityKey(
+                    source="XAU",
+                    variant="x0",
+                    model_version="x0",
+                    feature_version="stage1",
+                    output_kind="FULL_DISTRIBUTION",
+                    target=target,
+                    horizon=str(decision.horizon_minutes),
+                    three_venue_state="x",
+                    availability_mask="111",
+                    policy_version="p",
+                ),
+                emitted_epoch=emitted_epoch,
+                first_readable_epoch=first_readable_epoch,
+                expiry_epoch=decision.decision_deadline_epoch,
+                model_available=True,
+                units="bps",
+                validity="VALID",
+                support=3,
+                output_kind="FULL_DISTRIBUTION",
+                target=target,
+                predicts_abshodeh_return=False,
+                capabilities=bl._capabilities(),
+                quantiles_bps={
+                    "P10": -10.0,
+                    "P25": -5.0,
+                    "P50": 0.0,
+                    "P75": 5.0,
+                    "P90": 10.0,
+                },
+            )
+
+        with self.assertRaises(LedgerRejection) as wrong_cycle:
+            ledger.record_prediction(
+                _message(
+                    artifact_id="art-cycle",
+                    cycle_id="some-other-cycle",
+                    emitted_epoch=decision.origin_close_epoch,
+                    first_readable_epoch=decision.origin_close_epoch,
+                )
+            )
+        self.assertEqual(wrong_cycle.exception.code, "CYCLE_MISMATCH")
+        with self.assertRaises(LedgerRejection) as non_causal:
+            ledger.record_prediction(
+                _message(
+                    artifact_id="art-chain",
+                    cycle_id=decision.cycle_id,
+                    emitted_epoch=decision.origin_close_epoch - 100,
+                    first_readable_epoch=decision.origin_close_epoch - 100,
+                )
+            )
+        self.assertEqual(non_causal.exception.code, "NON_CAUSAL_PREDICTION")
+        valid = _message(
+            artifact_id="art-valid",
+            cycle_id=decision.cycle_id,
+            emitted_epoch=decision.origin_close_epoch,
+            first_readable_epoch=decision.origin_close_epoch,
+        )
+        ledger.record_prediction(valid)
+        with self.assertRaises(LedgerConflict):
+            ledger.record_prediction(valid)
+
+    def test_ledger_missing_settlement_is_repairable(self):
+        ledger = self._new_ledger()
+        decision = self._record_decision(ledger, "d-missing")
+        missing = ledger.record_settlement(decision.decision_id, candidates=())
+        self.assertEqual(missing.settlement_status, "MISSING")
+        repaired = ledger.record_settlement(
+            decision.decision_id, candidates=settlement_candidates(decision, 0)
+        )
+        self.assertEqual(repaired.settlement_status, "EXACT")
+        again = ledger.record_settlement(
+            decision.decision_id, candidates=settlement_candidates(decision, 300)
+        )
+        self.assertEqual(again.settlement_status, "EXACT")
 
 
     def test_ledger_settlement_early_delayed_and_unsynchronized(self):
@@ -969,6 +1111,159 @@ class V32Stage1FoundationTests(unittest.TestCase):
             ),
             [("S", "r", 2)],
         )
+
+    def test_offer_intake_retry_timing_is_not_a_conflict(self):
+        intake = oi.OfferIntake()
+        intake.ingest(
+            self._quote(
+                "same-rev", occurred_epoch=100, effective_known_epoch=100
+            )
+        )
+        outcome = intake.ingest(
+            self._quote(
+                "same-rev",
+                delivery_id="del-same-rev-late-transport",
+                occurred_epoch=100,
+                effective_known_epoch=120,
+                source_sequence=7,
+            )
+        )
+        self.assertFalse(outcome.quarantined)
+        self.assertTrue(outcome.duplicate)
+        self.assertEqual(intake.reconcile_counts(2000)["QUARANTINE"], 0)
+        self.assertEqual(
+            [offer.revision_seq for offer in intake.as_of(2000).offers], [1]
+        )
+
+    def test_offer_intake_late_conflict_never_rewrites_earlier_snapshot(self):
+        intake = oi.OfferIntake()
+        intake.ingest(
+            self._quote(
+                "econ", price_toman=100.0, occurred_epoch=100, effective_known_epoch=100
+            )
+        )
+        snapshot = intake.as_of(102)
+        self.assertEqual([offer.event_id for offer in snapshot.offers], ["econ"])
+        self.assertEqual(snapshot.disposition_counts["PRIMARY"], 1)
+        intake.ingest(
+            self._quote(
+                "econ",
+                delivery_id="del-econ-conflict",
+                price_toman=101.0,
+                occurred_epoch=100,
+                effective_known_epoch=120,
+            )
+        )
+        # The conflict is only knowable at t=120; t=102 must stay PRIMARY.
+        self.assertEqual([offer.event_id for offer in intake.as_of(102).offers], ["econ"])
+        self.assertEqual(intake.reconcile_counts(102)["PRIMARY"], 1)
+        self.assertEqual(intake.as_of(120).offers, ())
+        after = intake.as_of(130)
+        self.assertEqual(after.offers, ())
+        self.assertEqual(after.disposition_counts["QUARANTINE"], 2)
+        self.assertEqual(
+            sum(after.disposition_counts.values()), after.total_received
+        )
+
+    def test_offer_intake_latest_non_primary_revision_supersedes(self):
+        intake = oi.OfferIntake()
+        intake.ingest(self._quote("rev", price_toman=100.0, occurred_epoch=100))
+        self.assertEqual(
+            [(offer.revision_seq, offer.price_toman) for offer in intake.as_of(1000).offers],
+            [(1, 100.0)],
+        )
+        intake.ingest(
+            self._quote(
+                "rev",
+                revision_seq=2,
+                delivery_id="del-rev-2",
+                price_toman=120.0,
+                occurred_epoch=200,
+                effective_known_epoch=200,
+                conditional=True,
+            )
+        )
+        # rev=2 is CONDITIONAL, so rev=1 must be dropped rather than left active.
+        self.assertEqual(intake.as_of(1000).offers, ())
+        self.assertEqual(intake.as_of(1000).disposition_counts["CONDITIONAL"], 1)
+
+    def test_offer_intake_out_of_order_future_conflict_stays_pending_before_known(self):
+        intake = oi.OfferIntake()
+        intake.ingest(
+            self._quote(
+                "ooo",
+                delivery_id="del-first-future",
+                price_toman=100.0,
+                occurred_epoch=100,
+                effective_known_epoch=120,
+            )
+        )
+        intake.ingest(
+            self._quote(
+                "ooo",
+                delivery_id="del-second-earlier",
+                price_toman=999.0,
+                occurred_epoch=100,
+                effective_known_epoch=101,
+            )
+        )
+        counts_110 = intake.reconcile_counts(110)
+        self.assertEqual(counts_110["PENDING"], 1)
+        self.assertEqual(counts_110["QUARANTINE"], 1)
+        self.assertEqual(sum(counts_110.values()), 2)
+        counts_125 = intake.reconcile_counts(125)
+        self.assertEqual(counts_125["QUARANTINE"], 2)
+        self.assertEqual(intake.as_of(125).offers, ())
+
+    def _engine_event(
+        self, event_id: str, occurred: int, known: int, price: float
+    ) -> oe.OfferEngineEvent:
+        return oe.OfferEngineEvent(
+            occurred_epoch=occurred,
+            effective_known_epoch=known,
+            source_sequence=hash(event_id) % 997,
+            event_id=event_id,
+            side="BUY",
+            price_toman=price,
+            quantity=1.0,
+        )
+
+    def test_offer_engines_ignore_future_known_offers(self):
+        cutoff = 1000
+        events = [
+            self._engine_event("known", 900, 900, 100.0),
+            self._engine_event("future-known", 900, 2000, 101.0),
+            self._engine_event("future-occurred", 1100, 1100, 102.0),
+        ]
+        engine_a = oe.extract_engine_a_features(events, cutoff_epoch=cutoff)
+        engine_b = oe.extract_engine_b_features(events, cutoff_epoch=cutoff)
+        self.assertEqual(engine_a.event_count, 1)
+        self.assertEqual(engine_a.last_event_id, "known")
+        self.assertEqual(engine_b.event_count, 1)
+
+    def test_settlement_future_revision_cannot_change_earlier_snapshot(self):
+        candidates = [
+            ClosedBarCandidate("ABSHODEH", TARGET, 100.0, TARGET),
+            ClosedBarCandidate("ABSHODEH", TARGET, 101.0, TARGET + 900, revision=1),
+        ]
+        unpinned = evaluate_settlement(
+            origin_close_epoch=ORIGIN,
+            horizon_minutes=60,
+            target_close_epoch=TARGET,
+            candidates=candidates,
+            open_venues=("ABSHODEH",),
+        )
+        self.assertEqual(unpinned.settlement_status, "REVISED")
+        pinned = evaluate_settlement(
+            origin_close_epoch=ORIGIN,
+            horizon_minutes=60,
+            target_close_epoch=TARGET,
+            candidates=candidates,
+            open_venues=("ABSHODEH",),
+            now_epoch=TARGET + 300,
+        )
+        self.assertEqual(pinned.settlement_status, "EXACT")
+        self.assertFalse(pinned.leg("ABSHODEH").revision)
 
 
     # -- 9. dual-reference offer relations --------------------------------

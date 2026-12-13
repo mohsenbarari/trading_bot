@@ -161,6 +161,9 @@ class QuoteDelivery:
         return (self.source, self.event_id, self.revision_seq, self.delivery_id)
 
     def payload(self) -> dict[str, Any]:
+        # ``P0-04``: payload identity is strictly *economic*.  Transport timing
+        # (``effective_known_epoch``/``source_sequence``) may differ between two
+        # deliveries of the same revision without making them conflicting.
         return _json_safe(
             {
                 "message_type": self.message_type,
@@ -171,8 +174,6 @@ class QuoteDelivery:
                 "paper_kind": self.paper_kind,
                 "conditional": self.conditional,
                 "occurred_epoch": self.occurred_epoch,
-                "effective_known_epoch": self.effective_known_epoch,
-                "source_sequence": self.source_sequence,
             }
         )
 
@@ -300,6 +301,18 @@ class OfferIntake:
         self._deliveries: list[RecordedDelivery] = []
         self._delivery_keys: set[tuple[str, str, int, str]] = set()
         self._quarantined_economic_keys: set[tuple[str, str, int]] = set()
+        # ``P0-04``: earliest effective-known epoch at which an economic key was
+        # quarantined (both conflicting deliveries must be known by that epoch).
+        self._first_known_by_key: dict[tuple[str, str, int], int] = {}
+        self._quarantine_effective_epoch: dict[tuple[str, str, int], int] = {}
+
+    def _quarantined_as_of(
+        self, economic_key: tuple[str, str, int], cutoff_epoch: int | None
+    ) -> bool:
+        epoch = self._quarantine_effective_epoch.get(economic_key)
+        if epoch is None:
+            return False
+        return cutoff_epoch is None or epoch <= cutoff_epoch
 
     @property
     def total_received(self) -> int:
@@ -332,6 +345,13 @@ class OfferIntake:
             disposition = "QUARANTINE"
             quarantine = True
             self._quarantined_economic_keys.add(outcome.economic_key)
+            first_known = self._first_known_by_key.get(
+                outcome.economic_key, quote.effective_known_epoch
+            )
+            conflict_known = max(first_known, quote.effective_known_epoch)
+            previous = self._quarantine_effective_epoch.get(outcome.economic_key)
+            if previous is None or conflict_known < previous:
+                self._quarantine_effective_epoch[outcome.economic_key] = conflict_known
         elif seen_before or outcome.disposition in (
             "REDELIVERY_DEDUPED",
             "STALE_REVISION_REJECTED",
@@ -340,6 +360,9 @@ class OfferIntake:
             duplicate = True
         else:
             disposition = self._classify(quote)
+            self._first_known_by_key.setdefault(
+                outcome.economic_key, quote.effective_known_epoch
+            )
         self._deliveries.append(
             RecordedDelivery(delivery=quote, transport_disposition=disposition)
         )
@@ -384,29 +407,37 @@ class OfferIntake:
             _require_int(as_of_cutoff_epoch, "as_of_cutoff_epoch", min_value=0)
         counts = {name: 0 for name in DISPOSITIONS}
         for record in self._deliveries:
-            disposition = record.transport_disposition
-            if disposition is not None:
-                counts[disposition] += 1
-            elif record.delivery.economic_key in self._quarantined_economic_keys:
-                counts["QUARANTINE"] += 1
-            elif (
+            if (
                 as_of_cutoff_epoch is not None
                 and record.delivery.effective_known_epoch > as_of_cutoff_epoch
             ):
                 counts["PENDING"] += 1
+                continue
+            disposition = record.transport_disposition
+            if disposition is None:
+                if self._quarantined_as_of(
+                    record.delivery.economic_key, as_of_cutoff_epoch
+                ):
+                    counts["QUARANTINE"] += 1
+                else:
+                    counts["PRIMARY"] += 1
             else:
-                counts["PRIMARY"] += 1
+                counts[disposition] += 1
         validate_disposition_accounting(self.total_received, counts)
         return MappingProxyType(counts)
 
     def _physical_moves(
-        self, records: Sequence[RecordedDelivery]
+        self,
+        records: Sequence[RecordedDelivery],
+        cutoff_epoch: int | None = None,
     ) -> tuple[tuple[int, float], ...]:
         latest_secondary: dict[tuple[str, str], RecordedDelivery] = {}
         for record in records:
             if (
                 record.transport_disposition != "SECONDARY"
-                or record.delivery.economic_key in self._quarantined_economic_keys
+                or self._quarantined_as_of(
+                    record.delivery.economic_key, cutoff_epoch
+                )
             ):
                 continue
             quote = record.delivery
@@ -451,15 +482,19 @@ class OfferIntake:
             for record in self._deliveries
             if record.delivery.effective_known_epoch <= cutoff_epoch
         )
-        primary = tuple(
+        # ``P0-04``: duplicates and *as-of-known* quarantines never participate;
+        # revision supersession is decided across ALL remaining revisions before
+        # only the latest ``PRIMARY`` revision is retained.
+        eligible = tuple(
             record
             for record in known
-            if record.transport_disposition is None
-            and record.delivery.economic_key
-            not in self._quarantined_economic_keys
+            if record.transport_disposition != "DUPLICATE"
+            and not self._quarantined_as_of(
+                record.delivery.economic_key, cutoff_epoch
+            )
         )
         latest: dict[tuple[str, str], RecordedDelivery] = {}
-        for record in primary:
+        for record in eligible:
             key = (record.delivery.source, record.delivery.event_id)
             current = latest.get(key)
             if (
@@ -469,7 +504,11 @@ class OfferIntake:
             ):
                 latest[key] = record
         ordered = sorted(
-            latest.values(),
+            (
+                record
+                for record in latest.values()
+                if record.transport_disposition is None
+            ),
             key=lambda item: (
                 item.delivery.occurred_epoch,
                 item.delivery.effective_known_epoch,
@@ -477,7 +516,7 @@ class OfferIntake:
                 item.delivery.event_id,
             ),
         )
-        physical_moves = self._physical_moves(known)
+        physical_moves = self._physical_moves(known, cutoff_epoch)
         last_primary_price: dict[str, float] = {}
         applications: list[IntakeApplication] = []
         for cursor, record in enumerate(ordered, start=1):

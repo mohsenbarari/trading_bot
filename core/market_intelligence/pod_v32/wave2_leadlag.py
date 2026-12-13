@@ -51,6 +51,8 @@ MISSING_END_ENDPOINT = "MISSING_END_ENDPOINT"
 MISSING_STALE_END_ENDPOINT = "STALE_END_ENDPOINT"
 MISSING_START_ENDPOINT = "MISSING_START_ENDPOINT"
 MISSING_STALE_START_ENDPOINT = "STALE_START_ENDPOINT_OUTAGE"
+MISSING_XAU_LEG = "MISSING_XAU_LEG"
+UNSYNCHRONIZED_LEADLAG_ENDPOINTS = "UNSYNCHRONIZED_LEADLAG_ENDPOINTS"
 CATCHUP_LEG_MISSING_PREFIX = "CATCHUP_LEG_MISSING:"
 
 GAP_NORMAL = "NORMAL"
@@ -351,13 +353,20 @@ def compute_parity_catchup_5m(
     herat_return: DualEndpointReturn,
     abshodeh_return: DualEndpointReturn,
     xau_return: DualEndpointReturn | None = None,
+    xau_closed: bool = False,
 ) -> CatchupResult:
     """True ``5m`` parity catch-up: ``(XAU + HERAT) - ABSHODEH`` (never USDT as XAU)."""
 
     for leg in (xau_return, herat_return, abshodeh_return):
         if leg is not None and not isinstance(leg, DualEndpointReturn):
             raise TypeError("legs must be DualEndpointReturn instances")
-    legs = (xau_return, herat_return, abshodeh_return) if xau_return is not None else (herat_return, abshodeh_return)
+    if not isinstance(xau_closed, bool):
+        raise TypeError("xau_closed must be a bool")
+    legs = (
+        (xau_return, herat_return, abshodeh_return)
+        if xau_return is not None
+        else (herat_return, abshodeh_return)
+    )
     for leg in legs:
         if leg.is_missing:
             return CatchupResult(
@@ -367,6 +376,35 @@ def compute_parity_catchup_5m(
                 parity_move_bps=None,
                 abshodeh_move_bps=None,
             )
+    if xau_return is None and not xau_closed:
+        # ``P1-19``: never silently fill a missing XAU leg with ``0.0`` while the
+        # market is open; the caller must prove the venue is closed.
+        return CatchupResult(
+            catchup_bps=None,
+            is_missing=True,
+            missing_reason=MISSING_XAU_LEG,
+            parity_move_bps=None,
+            abshodeh_move_bps=None,
+        )
+    # Every active leg must share the exact same synchronized endpoint pair.
+    end_epochs = {leg.t_end for leg in legs}
+    if len(end_epochs) > 1:
+        return CatchupResult(
+            catchup_bps=None,
+            is_missing=True,
+            missing_reason=UNSYNCHRONIZED_LEADLAG_ENDPOINTS,
+            parity_move_bps=None,
+            abshodeh_move_bps=None,
+        )
+    start_epochs = {leg.t_start for leg in legs if leg.t_start is not None}
+    if len(start_epochs) > 1:
+        return CatchupResult(
+            catchup_bps=None,
+            is_missing=True,
+            missing_reason=UNSYNCHRONIZED_LEADLAG_ENDPOINTS,
+            parity_move_bps=None,
+            abshodeh_move_bps=None,
+        )
     xau_bps = 0.0 if xau_return is None else float(xau_return.return_bps)
     parity_move = xau_bps + float(herat_return.return_bps)
     abshodeh_move = float(abshodeh_return.return_bps)
@@ -427,7 +465,11 @@ def classify_gap_event(
     curr_session = session_for_epoch(venue, t_curr, config)
     prev_start = None if prev_session is None else prev_session.start_epoch
     curr_start = None if curr_session is None else curr_session.start_epoch
-    if gap <= expected_step_sec:
+    if prev_session is None and curr_session is None:
+        # ``P1-19``: two closed-market timestamps are never a reopen sample.
+        classification = GAP_MID_SESSION_OUTAGE
+        eligible = False
+    elif gap <= expected_step_sec:
         classification = GAP_NORMAL
         eligible = True
     elif (
@@ -480,8 +522,16 @@ class ReopenJumpSample:
     def exclusion_reason(self) -> str | None:
         if self.gap_event is None:
             return "MISSING_GAP_CLASSIFICATION"
-        if not self.gap_event.eligible_for_reopen_jump:
+        # A normal intraday 300s bar is never a reopen-jump observation.
+        if self.gap_event.classification == GAP_NORMAL:
+            return GAP_NORMAL
+        if (
+            self.gap_event.prev_session_start_epoch is None
+            and self.gap_event.curr_session_start_epoch is None
+        ):
             return GAP_MID_SESSION_OUTAGE
+        if not self.gap_event.eligible_for_reopen_jump:
+            return self.gap_event.classification
         if self.jump_bps is None:
             return "MISSING_RETURN_DURING_OUTAGE"
         return None
@@ -685,6 +735,7 @@ class ParityCatchup5mHead:
         herat_return: DualEndpointReturn,
         abshodeh_return: DualEndpointReturn,
         xau_return: DualEndpointReturn | None = None,
+        xau_closed: bool = False,
         b0_mr_center_bps: float = 0.0,
     ) -> LeadLagHeadResult:
         for name, leg in (
@@ -696,6 +747,8 @@ class ParityCatchup5mHead:
                 raise TypeError(f"{name} must be a DualEndpointReturn")
         if xau_return is not None and not isinstance(xau_return, DualEndpointReturn):
             raise TypeError("xau_return must be a DualEndpointReturn")
+        if not isinstance(xau_closed, bool):
+            raise TypeError("xau_closed must be a bool")
         b0_mr = _require_finite(b0_mr_center_bps, "b0_mr_center_bps")
         if self.mode == CATCHUP_MODE_DISABLED or not self.has_center:
             return LeadLagHeadResult(
@@ -709,26 +762,14 @@ class ParityCatchup5mHead:
                 benchmark_bps={"B0_mr": b0_mr, "B0_zero": 0.0},
                 missing_reason=None,
             )
-        if usdt_return.is_missing:
-            return LeadLagHeadResult(
-                head="parity_catchup_5m",
-                target=CATCHUP_TARGET,
-                mode=self.mode,
-                enabled=True,
-                delta_bps=0.0,
-                h0_center_bps=0.0,
-                baseline_preserved=True,
-                benchmark_bps={
-                    CATCHUP_MODE_ACTIVE: 0.0,
-                    "B0_mr": b0_mr,
-                    "B0_zero": 0.0,
-                },
-                missing_reason=f"{CATCHUP_LEG_MISSING_PREFIX}{usdt_return.missing_reason}",
-            )
+        # ``P1-19``: USDT is never an XAU substitute.  The parity catch-up only
+        # needs XAU + Herat + Abshodeh, so a missing USDT leg on its own cannot
+        # disable an otherwise valid parity estimate.
         catchup = compute_parity_catchup_5m(
             herat_return=herat_return,
             abshodeh_return=abshodeh_return,
             xau_return=xau_return,
+            xau_closed=xau_closed,
         )
         if catchup.is_missing:
             return LeadLagHeadResult(
@@ -787,6 +828,7 @@ def build_residual_shift_message(
         )
     _require_finite(delta_bps, "delta_bps")
     _require_int(support, "support", min_value=0)
+    decision.validate_against_cycle(cycle)
     if capabilities is None:
         capabilities = resolve_capability_grant(
             (CENTER_CAPABILITY,), declared_capabilities=(CENTER_CAPABILITY,)
@@ -823,6 +865,7 @@ def build_residual_shift_message(
         capabilities=capabilities,
         quantiles_bps=None,
         evidence_ids=tuple(evidence_ids),
+        delta_bps=float(delta_bps),
     )
 
 
@@ -853,6 +896,8 @@ __all__ = [
     "MISSING_STALE_END_ENDPOINT",
     "MISSING_STALE_START_ENDPOINT",
     "MISSING_START_ENDPOINT",
+    "MISSING_XAU_LEG",
+    "UNSYNCHRONIZED_LEADLAG_ENDPOINTS",
     "ParityCatchup5mHead",
     "ReopenJumpSample",
     "ReopenJumpSelection",

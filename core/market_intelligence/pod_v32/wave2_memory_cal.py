@@ -49,6 +49,9 @@ STATUS_DISABLED = "DISABLED"
 
 MEMORY_REQUIRED_PERMISSION = "center"
 SCALE_REQUIRED_PERMISSION = "scale"
+# ``CONTEXT``/``WATCHDOG`` are policy-only: they must never carry a numeric
+# capability that could replace or shift a factor distribution.
+POLICY_ONLY_PERMISSION = "decision_policy"
 
 MIN_CALIBRATION_EMBARGO_SECONDS = 86400
 STAGE1_MIN_SESSIONS = 40
@@ -1051,8 +1054,8 @@ def _stage4_message(
         target=target,
         predicts_abshodeh_return=False,
         capabilities=resolve_capability_grant(
-            (MEMORY_REQUIRED_PERMISSION,),
-            declared_capabilities=(MEMORY_REQUIRED_PERMISSION,),
+            (POLICY_ONLY_PERMISSION,),
+            declared_capabilities=(POLICY_ONLY_PERMISSION,),
         ),
         quantiles_bps=None,
     )
@@ -1126,6 +1129,7 @@ __all__ = [
     "FrozenCalibrationFit",
     "MEMORY_CHANNELS",
     "MEMORY_REQUIRED_PERMISSION",
+    "POLICY_ONLY_PERMISSION",
     "MIN_CALIBRATION_EMBARGO_SECONDS",
     "MemoryDecision",
     "PairedSettledOutcome",

@@ -24,6 +24,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -1955,7 +1956,10 @@ def _s5_bundle(anchors, *, comparators=None, **overrides):
         operational_snapshot=_s5_operational(),
         rollback_route_a_passed=True,
         rollback_route_b_passed=True,
-        n_bootstrap=60,
+        n_bootstrap=400,
+        bundle_origin=v32_release.BUNDLE_ORIGIN_SHADOW_LEDGER,
+        git_commit_sha="a" * 40,
+        ledger_digest_sha256="b" * 64,
     )
     values.update(overrides)
     return v32_release.LiveEvidenceBundle(**values)
@@ -2103,6 +2107,41 @@ def _check_s5_rollback_route_b_full_fallback_to_incumbent() -> None:
         )
 
 
+def _check_s5_session_calendar_cram_rejected() -> None:
+    anchors = [
+        _s5_anchor(
+            f"cram-{index}",
+            session=f"sess-{index:03d}",
+            origin=_S5_HOLDOUT_START + 60 + index * 60,
+        )
+        for index in range(40)
+    ]
+    _expect_contract_code(
+        "SESSION_CALENDAR_MISMATCH",
+        lambda: v32_release.validate_holdout_integrity(anchors, _s5_metadata()),
+    )
+
+
+def _check_s5_holdout_metadata_non_list_rejected() -> None:
+    payload = _s5_metadata().to_dict()
+    payload["used_train_origin_ids"] = "train-origin"
+    _expect_contract_code(
+        "INVALID_EVIDENCE_BUNDLE",
+        lambda: v32_release.HoldoutAuditMetadata.from_dict(payload),
+    )
+
+
+def _check_s5_non_regular_bundle_rejected() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        alias = Path(tmp) / "stdin-alias.json"
+        alias.symlink_to("/dev/stdin")
+        verdict = v32_release.evaluate_release_gate_from_path(alias)
+    if verdict.violations != ("NON_REGULAR_EVIDENCE_BUNDLE",):
+        raise HarnessFailure(
+            "POISON_NOT_DETECTED", f"non-regular bundle verdict {verdict.violations}"
+        )
+
+
 _META_CHECKS: tuple[tuple[str, Callable[[], None]], ...] = (
 
     (
@@ -2213,6 +2252,18 @@ _META_CHECKS: tuple[tuple[str, Callable[[], None]], ...] = (
     (
         "s5_rollback_route_b_full_fallback_to_incumbent",
         _check_s5_rollback_route_b_full_fallback_to_incumbent,
+    ),
+    (
+        "s5_session_calendar_cram_rejected",
+        _check_s5_session_calendar_cram_rejected,
+    ),
+    (
+        "s5_holdout_metadata_non_list_rejected",
+        _check_s5_holdout_metadata_non_list_rejected,
+    ),
+    (
+        "s5_non_regular_bundle_rejected",
+        _check_s5_non_regular_bundle_rejected,
     ),
 )
 
@@ -2451,7 +2502,9 @@ def _suite_note(
         return f"{label}: FAILED ({exc.code}: {exc.detail})", False
 
 
-def run_full_profile(evidence_bundle: str | None = None) -> int:
+def run_full_profile(
+    evidence_bundle: str | None = None, owner_approval: str | None = None
+) -> int:
     notes: list[tuple[str, bool]] = []
     all_suites_ok = True
     for loader, label in (
@@ -2485,17 +2538,22 @@ def run_full_profile(evidence_bundle: str | None = None) -> int:
     for note, _ in notes:
         print(note)
     environment_ok = all_suites_ok and meta_ok
-    if evidence_bundle is None:
+    if evidence_bundle is None or owner_approval is None:
         print("OUTSTANDING Stage 5 live release adapters:")
         for adapter in OUTSTANDING_ADAPTERS:
             print(f"  - {adapter}")
+        if evidence_bundle is not None and owner_approval is None:
+            print("  - detached_owner_promotion_approval")
         print(
             f"\nRELEASE PROFILE BLOCKED: {len(OUTSTANDING_ADAPTERS)} live "
             "release adapters OUTSTANDING. Exit 1."
         )
         return 1
-    verdict = v32_release.evaluate_release_gate_from_path(Path(evidence_bundle))
+    verdict = v32_release.evaluate_release_gate_from_path(
+        Path(evidence_bundle), owner_approval_path=Path(owner_approval)
+    )
     print(f"\nEvidence bundle: {evidence_bundle}")
+    print(f"Owner approval: {owner_approval}")
     if environment_ok and verdict.passed:
         print("RELEASE PROFILE PASSED")
         return 0
@@ -2523,6 +2581,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="path to a JSON live evidence bundle for the full release gate",
     )
+    parser.add_argument(
+        "--owner-approval",
+        default=None,
+        help="path to a detached JSON OwnerPromotionApproval for the release gate",
+    )
     return parser
 
 
@@ -2533,7 +2596,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--profile is required (choices: self-test, full)")
     if args.profile == "self-test":
         return run_self_test()
-    return run_full_profile(evidence_bundle=args.evidence_bundle)
+    return run_full_profile(
+        evidence_bundle=args.evidence_bundle, owner_approval=args.owner_approval
+    )
 
 
 if __name__ == "__main__":

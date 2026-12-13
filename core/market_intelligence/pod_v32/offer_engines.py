@@ -595,6 +595,10 @@ def _ordered_accepted_events(
         event = _coerce_engine_event(raw)
         if event.occurred_epoch > cutoff_epoch:
             continue
+        # ``P0-03``: an offer that only *became known* after the cutoff is a
+        # future offer and must never enter Engine A or Engine B.
+        if event.effective_known_epoch > cutoff_epoch:
+            continue
         if event.invalid_price:
             # Invalid deliveries are rejected at intake, never modelled.
             continue

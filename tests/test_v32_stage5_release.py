@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import math
 import os
@@ -150,7 +151,9 @@ def build_anchors(
                         horizon=horizon,
                         session=f"sess-{sess:03d}",
                         cluster=f"{cluster_prefix}-{horizon}-{sess:03d}-{index}",
-                        origin=HOLDOUT_START + 60 + sess * 60 + horizon * 7,
+                        # ``P0-01``: each session must land on its own distinct
+                        # Tehran calendar date, never 40 names inside 63 minutes.
+                        origin=HOLDOUT_START + sess * 86400 + 60,
                         active=(ordinal % abstain_every != 0),
                         inside=(ordinal % outside_every != 0),
                         pred_error=pred_error,
@@ -253,10 +256,32 @@ def valid_bundle(**overrides) -> release.LiveEvidenceBundle:
         operational_snapshot=operational_snapshot(),
         rollback_route_a_passed=True,
         rollback_route_b_passed=True,
-        n_bootstrap=60,
+        n_bootstrap=400,
+        bundle_origin=release.BUNDLE_ORIGIN_SHADOW_LEDGER,
+        git_commit_sha="a" * 40,
+        ledger_digest_sha256="b" * 64,
     )
     kwargs.update(overrides)
     return release.LiveEvidenceBundle(**kwargs)
+
+
+def owner_approval_for(
+    bundle: release.LiveEvidenceBundle,
+    *,
+    bundle_sha256: str = "c" * 64,
+    authorized: bool = True,
+    **overrides,
+) -> release.OwnerPromotionApproval:
+    values = dict(
+        bundle_id=bundle.bundle_id,
+        bundle_sha256=bundle_sha256,
+        git_commit_sha=bundle.git_commit_sha,
+        approved_by="owner",
+        approved_epoch=HOLDOUT_START + 40 * 86400,
+        authorized=authorized,
+    )
+    values.update(overrides)
+    return release.OwnerPromotionApproval(**values)
 
 class V32Stage5ReleaseEvidenceTests(unittest.TestCase):
     """Pre-registered metric, holdout, bootstrap, operational and gate evidence."""
@@ -640,18 +665,63 @@ class V32Stage5ReleaseEvidenceTests(unittest.TestCase):
                 comparator_name="H0",
             )
         self.assertEqual(raised.exception.code, "INSUFFICIENT_BOOTSTRAP_BLOCKS")
-        # Distinct clusters inside one session are still distinct blocks.
+        # Distinct clusters inside one shared session merge into ONE block.
         clustered = [
             make_anchor("c1", session="same-session", cluster="event-1"),
             make_anchor("c2", session="same-session", cluster="event-2"),
         ]
+        with self.assertRaises(release.ContractViolation) as merged:
+            release.blocked_paired_bootstrap_ci(
+                clustered,
+                clustered,
+                metric_name="abshodeh_mae_toman",
+                comparator_name="H0",
+            )
+        self.assertEqual(merged.exception.code, "INSUFFICIENT_BOOTSTRAP_BLOCKS")
+        # Two independent sessions with distinct clusters stay two blocks.
+        independent = [
+            make_anchor("d1", session="sess-a", cluster="event-a"),
+            make_anchor("d2", session="sess-b", cluster="event-b"),
+        ]
         result = release.blocked_paired_bootstrap_ci(
-            clustered,
-            clustered,
+            independent,
+            independent,
             metric_name="abshodeh_mae_toman",
             comparator_name="H0",
         )
         self.assertEqual(result.block_count, 2)
+
+    def test_bootstrap_block_union_find_merges_session_and_cluster_graph(self):
+        # s1 links A-B (session), c2 links B-C (cluster), s2 links C-D (session).
+        anchors = [
+            make_anchor("A", session="s1", cluster="c1"),
+            make_anchor("B", session="s1", cluster="c2"),
+            make_anchor("C", session="s2", cluster="c2"),
+            make_anchor("D", session="s2", cluster="c3"),
+        ]
+        with self.assertRaises(release.ContractViolation) as merged:
+            release.blocked_paired_bootstrap_ci(
+                anchors,
+                anchors,
+                metric_name="abshodeh_mae_toman",
+                comparator_name="H0",
+            )
+        self.assertEqual(merged.exception.code, "INSUFFICIENT_BOOTSTRAP_BLOCKS")
+        # Removing the cross-session cluster edge yields two independent blocks.
+        split = [
+            make_anchor("A", session="s1", cluster="c1"),
+            make_anchor("B", session="s1", cluster="c9"),
+            make_anchor("C", session="s2", cluster="c2"),
+            make_anchor("D", session="s2", cluster="c3"),
+        ]
+        result = release.blocked_paired_bootstrap_ci(
+            split,
+            split,
+            metric_name="abshodeh_mae_toman",
+            comparator_name="H0",
+        )
+        self.assertEqual(result.block_count, 2)
+        self.assertAlmostEqual(result.equal_block_point_delta, 0.0)
 
     def test_bootstrap_block_resampling_honest_vs_naive_bars(self):
         candidate = []
@@ -802,9 +872,9 @@ class V32Stage5ReleaseEvidenceTests(unittest.TestCase):
 
     def test_in_memory_latency_benchmark_is_real(self):
         snapshot, verdict = release.run_in_memory_v32_latency_benchmark(
-            iterations=4, num_paths=32
+            iterations=5, num_paths=32
         )
-        self.assertEqual(len(snapshot.latency_samples_ms), 4)
+        self.assertEqual(len(snapshot.latency_samples_ms), 5)
         self.assertTrue(all(value > 0.0 for value in snapshot.latency_samples_ms))
         self.assertEqual(snapshot.latency_scope, release.LATENCY_SCOPE_INCREMENTAL_BUS)
         self.assertGreater(snapshot.peak_rss_mb, 0.0)
@@ -915,7 +985,10 @@ class V32Stage5ReleaseEvidenceTests(unittest.TestCase):
         )
 
     def test_release_gate_valid_live_bundle_promotion_eligible(self):
-        verdict = release.evaluate_release_gate(self.shared_bundle)
+        verdict = release.evaluate_release_gate(
+            self.shared_bundle,
+            owner_approval=owner_approval_for(self.shared_bundle),
+        )
         self.assertTrue(verdict.passed, verdict.violations)
         self.assertEqual(verdict.status, "PROMOTION_ELIGIBLE")
         self.assertEqual(verdict.violations, ())
@@ -925,8 +998,13 @@ class V32Stage5ReleaseEvidenceTests(unittest.TestCase):
         self.assertEqual(
             verdict.summary["integrity"]["independent_session_count"], 40
         )
+        self.assertEqual(verdict.summary["integrity"]["calendar_date_count"], 40)
         for horizon in ("30", "60", "240"):
-            comparators = verdict.summary["horizons"][horizon]["comparators"]
+            entry = verdict.summary["horizons"][horizon]
+            for view in ("raw", "policy", "active"):
+                self.assertIn(view, entry)
+                self.assertIn("abshodeh_mae_toman", entry[view])
+            comparators = entry["comparators"]
             self.assertEqual(
                 set(comparators), set(release.REQUIRED_COMPARATOR_NAMES)
             )
@@ -964,7 +1042,11 @@ class V32Stage5ReleaseEvidenceTests(unittest.TestCase):
         restored = release.LiveEvidenceBundle.from_dict(
             json.loads(json.dumps(payload))
         )
-        self.assertTrue(release.evaluate_release_gate(restored).passed)
+        self.assertTrue(
+            release.evaluate_release_gate(
+                restored, owner_approval=owner_approval_for(restored)
+            ).passed
+        )
 
     def test_release_gate_requires_owner_authorization(self):
         payload = self.shared_bundle.to_dict()
@@ -1050,12 +1132,47 @@ class V32Stage5ReleaseEvidenceTests(unittest.TestCase):
             self.assertFalse(verdict.passed)
             self.assertEqual(verdict.violations, ("INVALID_BOOLEAN_FLAG",))
             valid = root / "valid.json"
-            valid.write_text(
-                json.dumps(self.shared_bundle.to_dict()), encoding="utf-8"
+            valid_payload = self.shared_bundle.to_dict()
+            valid.write_text(json.dumps(valid_payload), encoding="utf-8")
+            bundle_sha256 = hashlib.sha256(valid.read_bytes()).hexdigest()
+            approval = root / "owner_approval.json"
+            approval.write_text(
+                json.dumps(
+                    owner_approval_for(
+                        self.shared_bundle, bundle_sha256=bundle_sha256
+                    ).to_dict()
+                ),
+                encoding="utf-8",
             )
             verdict = release.evaluate_release_gate_from_path(valid)
+            self.assertFalse(verdict.passed)
+            self.assertIn("OWNER_PROMOTION_NOT_AUTHORIZED", verdict.violations)
+            verdict = release.evaluate_release_gate_from_path(
+                valid, owner_approval_path=approval
+            )
             self.assertTrue(verdict.passed, verdict.violations)
             self.assertEqual(verdict.status, "PROMOTION_ELIGIBLE")
+            # A symlink (e.g. /dev/stdin-style alias) is never a regular bundle.
+            alias = root / "alias.json"
+            alias.symlink_to(valid)
+            verdict = release.evaluate_release_gate_from_path(alias)
+            self.assertFalse(verdict.passed)
+            self.assertEqual(verdict.violations, ("NON_REGULAR_EVIDENCE_BUNDLE",))
+            # The detached approval must match the exact bundle bytes.
+            wrong_approval = root / "wrong_owner_approval.json"
+            wrong_approval.write_text(
+                json.dumps(
+                    owner_approval_for(
+                        self.shared_bundle, bundle_sha256="e" * 64
+                    ).to_dict()
+                ),
+                encoding="utf-8",
+            )
+            verdict = release.evaluate_release_gate_from_path(
+                valid, owner_approval_path=wrong_approval
+            )
+            self.assertFalse(verdict.passed)
+            self.assertIn("OWNER_PROMOTION_NOT_AUTHORIZED", verdict.violations)
 
     def test_stage5_module_is_pure_stdlib_with_no_incumbent_imports(self):
         source = MODULE_PATH.read_text(encoding="utf-8")
@@ -1080,7 +1197,7 @@ class V32Stage5ReleaseEvidenceTests(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom):
                 if node.level:
                     module = (node.module or "").split(".")[0]
-                    self.assertIn(module, {"contracts", "baselines", "oof_combiner", "offer_engines", "sim_4a", "arb_4b", "isolation"})
+                    self.assertIn(module, {"contracts", "baselines", "oof_combiner", "offer_engines", "sim_4a", "arb_4b", "isolation", "clock_calendar"})
                     continue
                 top_level.add((node.module or "").split(".")[0])
         self.assertFalse(top_level & forbidden, sorted(top_level & forbidden))
@@ -1137,6 +1254,235 @@ class V32Stage5ReleaseEvidenceTests(unittest.TestCase):
         self.assertIn("FEEDBACK_DIGEST_DIVERGENCE", result.violations)
         self.assertFalse(result.interruption_recovered)
 
+    def test_holdout_sessions_must_span_distinct_calendar_dates(self):
+        anchors = [
+            make_anchor(
+                f"cram-{index}",
+                horizon=60,
+                session=f"sess-{index:03d}",
+                origin=HOLDOUT_START + 60 + index * 60,
+            )
+            for index in range(40)
+        ]
+        with self.assertRaises(release.ContractViolation) as raised:
+            release.validate_holdout_integrity(anchors, holdout_metadata())
+        self.assertEqual(raised.exception.code, "SESSION_CALENDAR_MISMATCH")
+        spread = build_anchors(horizons=(60,), sessions=40, per_session=1)
+        summary = release.validate_holdout_integrity(spread, holdout_metadata())
+        self.assertEqual(summary.calendar_date_count, 40)
+
+    def test_holdout_metadata_from_dict_requires_present_json_lists(self):
+        payload = holdout_metadata().to_dict()
+        for key in (
+            "used_train_origin_ids",
+            "used_selection_session_ids",
+            "used_calibration_cluster_ids",
+        ):
+            omitted = dict(payload)
+            omitted.pop(key)
+            with self.assertRaises(release.ContractViolation) as raised:
+                release.HoldoutAuditMetadata.from_dict(omitted)
+            self.assertEqual(raised.exception.code, "INVALID_EVIDENCE_BUNDLE")
+            for poisoned in ("train-origin-1", {"a": 1}, b"train-origin-1"):
+                broken = dict(payload)
+                broken[key] = poisoned
+                with self.assertRaises(release.ContractViolation) as raised:
+                    release.HoldoutAuditMetadata.from_dict(broken)
+                self.assertEqual(raised.exception.code, "INVALID_EVIDENCE_BUNDLE")
+        restored = release.HoldoutAuditMetadata.from_dict(
+            json.loads(json.dumps(payload))
+        )
+        self.assertEqual(restored, holdout_metadata())
+
+    def test_release_gate_preregistered_policy_cannot_be_relaxed(self):
+        for overrides in (
+            {"max_abstention_rate": 0.95},
+            {"min_abshodeh_mae_improvement_toman": 1.0},
+            {"min_energy_improvement_bps": 0.0001},
+            {"n_bootstrap": 100},
+        ):
+            bundle = valid_bundle(**overrides)
+            verdict = release.evaluate_release_gate(
+                bundle, owner_approval=owner_approval_for(bundle)
+            )
+            self.assertFalse(verdict.passed)
+            self.assertIn(
+                "PREREGISTERED_POLICY_OVERRIDE_FORBIDDEN", verdict.violations
+            )
+
+    def test_release_gate_requires_matching_detached_owner_approval(self):
+        bundle = valid_bundle()
+        base = owner_approval_for(bundle)
+        self.assertTrue(
+            release.evaluate_release_gate(bundle, owner_approval=base).passed
+        )
+        for approval in (
+            None,
+            owner_approval_for(bundle, authorized=False),
+            owner_approval_for(bundle, bundle_id="other-bundle"),
+            owner_approval_for(bundle, git_commit_sha="b" * 40),
+            owner_approval_for(bundle, bundle_sha256="f" * 64),
+        ):
+            verdict = release.evaluate_release_gate(
+                bundle, owner_approval=approval, bundle_sha256="c" * 64
+            )
+            self.assertFalse(verdict.passed)
+            self.assertIn("OWNER_PROMOTION_NOT_AUTHORIZED", verdict.violations)
+        with self.assertRaises(TypeError):
+            owner_approval_for(bundle, authorized=1)
+
+    def test_release_gate_rejects_zero_active_calls_and_calendar_cram(self):
+        idle = build_anchors(
+            horizons=(60,), sessions=40, per_session=1, abstain_every=1
+        )
+        bundle = valid_bundle(
+            candidate_anchors=tuple(idle),
+            comparator_anchors_by_name=comparators_for(idle),
+        )
+        verdict = release.evaluate_release_gate(
+            bundle, owner_approval=owner_approval_for(bundle)
+        )
+        self.assertIn("ZERO_ACTIVE_CALLS_FORBIDDEN:60", verdict.violations)
+        self.assertIn("ACTIVE_CALL_RATE_TOO_LOW:60", verdict.violations)
+        crammed = [
+            make_anchor(
+                f"cram2-{index}",
+                horizon=60,
+                session=f"sess-{index:03d}",
+                origin=HOLDOUT_START + 60 + index * 60,
+            )
+            for index in range(40)
+        ]
+        bundle = valid_bundle(
+            candidate_anchors=tuple(crammed),
+            comparator_anchors_by_name=comparators_for(crammed),
+        )
+        verdict = release.evaluate_release_gate(
+            bundle, owner_approval=owner_approval_for(bundle)
+        )
+        self.assertIn("SESSION_CALENDAR_MISMATCH", verdict.violations)
+        self.assertIn("INSUFFICIENT_HORIZON_SESSIONS:60", verdict.violations)
+
+    def test_release_gate_rejects_missing_provenance(self):
+        fixture_origin = valid_bundle(
+            bundle_origin=release.BUNDLE_ORIGIN_TEST_FIXTURE
+        )
+        verdict = release.evaluate_release_gate(
+            fixture_origin, owner_approval=owner_approval_for(fixture_origin)
+        )
+        self.assertIn("SYNTHETIC_EVIDENCE_FORBIDDEN_FOR_RELEASE", verdict.violations)
+        unverified = valid_bundle(git_commit_sha="", ledger_digest_sha256="")
+        verdict = release.evaluate_release_gate(
+            unverified,
+            owner_approval=owner_approval_for(
+                unverified, git_commit_sha="a" * 40
+            ),
+        )
+        self.assertIn("UNVERIFIED_BUNDLE_PROVENANCE", verdict.violations)
+
+    def test_operational_rejects_short_latency_zero_rss_and_equal_p99(self):
+        evaluator = release.OperationalBoundsEvaluator()
+        short = operational_snapshot(samples=(10.0, 20.0, 30.0, 40.0))
+        self.assertIn(
+            "INSUFFICIENT_LATENCY_SAMPLES", evaluator.evaluate(short).violations
+        )
+        zero_rss = operational_snapshot(rss=0.0)
+        self.assertIn(
+            "INVALID_RSS_MEASUREMENT", evaluator.evaluate(zero_rss).violations
+        )
+        boundary = operational_snapshot(samples=(250.0,) * 5)
+        verdict = evaluator.evaluate(boundary)
+        self.assertIn("INCREMENTAL_BUS_P99_EXCEEDED", verdict.violations)
+
+    def test_release_gate_horizon_summary_exposes_all_three_views(self):
+        bundle = valid_bundle()
+        verdict = release.evaluate_release_gate(
+            bundle, owner_approval=owner_approval_for(bundle)
+        )
+        for horizon in ("30", "60", "240"):
+            entry = verdict.summary["horizons"][horizon]
+            for view in ("raw", "policy", "active"):
+                self.assertIsNotNone(entry[view])
+                for key in (
+                    "abshodeh_mae_toman",
+                    "energy_score_bps",
+                    "coverage_80",
+                    "width_80_bps",
+                    "winkler_80_bps",
+                    "brier_3class",
+                    "ece",
+                    "abstention_rate",
+                    "anchor_count",
+                ):
+                    self.assertIn(key, entry[view])
+            self.assertGreaterEqual(entry["calendar_date_count"], 40)
+            self.assertGreaterEqual(entry["active_call_rate"], 0.40)
+
+    def test_release_gate_from_path_rejects_non_regular_and_bad_utf8(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fifo = root / "bundle.fifo"
+            if hasattr(os, "mkfifo"):
+                os.mkfifo(fifo)
+                verdict = release.evaluate_release_gate_from_path(fifo)
+                self.assertFalse(verdict.passed)
+                self.assertEqual(
+                    verdict.violations, ("NON_REGULAR_EVIDENCE_BUNDLE",)
+                )
+            device_alias = root / "stdin-alias.json"
+            device_alias.symlink_to("/dev/stdin")
+            verdict = release.evaluate_release_gate_from_path(device_alias)
+            self.assertFalse(verdict.passed)
+            self.assertEqual(verdict.violations, ("NON_REGULAR_EVIDENCE_BUNDLE",))
+            bad_utf8 = root / "bad-utf8.json"
+            bad_utf8.write_bytes(b"\xff\xfe{not utf8}")
+            verdict = release.evaluate_release_gate_from_path(bad_utf8)
+            self.assertFalse(verdict.passed)
+            self.assertEqual(verdict.violations, ("INVALID_EVIDENCE_BUNDLE",))
+            missing_approval = release.evaluate_release_gate_from_path(
+                bad_utf8, owner_approval_path=root / "missing-approval.json"
+            )
+            self.assertEqual(missing_approval.violations, ("INVALID_EVIDENCE_BUNDLE",))
+
+    def test_release_gate_raw_forecast_outlier_is_blocked(self):
+        anchors = build_anchors()
+        poisoned = tuple(
+            release.HoldoutAnchorRecord(
+                **{
+                    **anchor.to_dict(),
+                    "raw_quantiles_bps": dict(anchor.raw_quantiles_bps),
+                    "raw_probs": dict(anchor.raw_probs),
+                    "raw_pred_toman": 1e12,
+                }
+            )
+            for anchor in anchors
+        )
+        bundle = valid_bundle(candidate_anchors=poisoned)
+        verdict = release.evaluate_release_gate(
+            bundle, owner_approval=owner_approval_for(bundle)
+        )
+        self.assertIn("RAW_FORECAST_OUTLIER:30", verdict.violations)
+
+    def test_release_gate_rejects_raw_energy_outlier(self):
+        anchors = build_anchors()
+        poisoned = tuple(
+            release.HoldoutAnchorRecord(
+                **{
+                    **anchor.to_dict(),
+                    "raw_quantiles_bps": dict(anchor.raw_quantiles_bps),
+                    "raw_probs": dict(anchor.raw_probs),
+                    "raw_energy_score_bps": 1e9,
+                }
+            )
+            for anchor in anchors
+        )
+        bundle = valid_bundle(candidate_anchors=poisoned)
+        verdict = release.evaluate_release_gate(
+            bundle, owner_approval=owner_approval_for(bundle)
+        )
+        self.assertFalse(verdict.passed)
+        self.assertIn("RAW_FORECAST_OUTLIER:30", verdict.violations)
+
 HARNESS_PATH = REPO_ROOT / "tests" / "v32_acceptance_harness.py"
 
 
@@ -1159,12 +1505,18 @@ class V32Stage5HarnessProfileTests(unittest.TestCase):
         cls._tmp = tempfile.TemporaryDirectory()
         root = Path(cls._tmp.name)
         anchors = build_anchors()
+        bundle = valid_bundle(
+            candidate_anchors=tuple(anchors),
+            comparator_anchors_by_name=comparators_for(anchors),
+        )
         cls.valid_path = root / "valid_live_bundle.json"
-        cls.valid_path.write_text(
+        cls.valid_path.write_text(json.dumps(bundle.to_dict()), encoding="utf-8")
+        cls.bundle_sha256 = hashlib.sha256(cls.valid_path.read_bytes()).hexdigest()
+        cls.owner_approval_path = root / "owner_approval.json"
+        cls.owner_approval_path.write_text(
             json.dumps(
-                valid_bundle(
-                    candidate_anchors=tuple(anchors),
-                    comparator_anchors_by_name=comparators_for(anchors),
+                owner_approval_for(
+                    bundle, bundle_sha256=cls.bundle_sha256
                 ).to_dict()
             ),
             encoding="utf-8",
@@ -1204,14 +1556,32 @@ class V32Stage5HarnessProfileTests(unittest.TestCase):
 
     def test_full_profile_valid_live_bundle_exits_zero(self):
         process = self.run_harness(
-            "--profile", "full", "--evidence-bundle", str(self.valid_path)
+            "--profile",
+            "full",
+            "--evidence-bundle",
+            str(self.valid_path),
+            "--owner-approval",
+            str(self.owner_approval_path),
         )
         self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
         self.assertIn("RELEASE PROFILE PASSED", process.stdout)
 
+    def test_full_profile_without_owner_approval_exits_one(self):
+        process = self.run_harness(
+            "--profile", "full", "--evidence-bundle", str(self.valid_path)
+        )
+        self.assertEqual(process.returncode, 1, process.stdout + process.stderr)
+        self.assertIn("RELEASE PROFILE BLOCKED", process.stdout)
+        self.assertIn("detached_owner_promotion_approval", process.stdout)
+
     def test_full_profile_synthetic_bundle_exits_one(self):
         process = self.run_harness(
-            "--profile", "full", "--evidence-bundle", str(self.synthetic_path)
+            "--profile",
+            "full",
+            "--evidence-bundle",
+            str(self.synthetic_path),
+            "--owner-approval",
+            str(self.owner_approval_path),
         )
         self.assertEqual(process.returncode, 1, process.stdout + process.stderr)
         self.assertIn("RELEASE PROFILE BLOCKED", process.stdout)
@@ -1221,7 +1591,12 @@ class V32Stage5HarnessProfileTests(unittest.TestCase):
 
     def test_full_profile_nonexistent_bundle_exits_one(self):
         process = self.run_harness(
-            "--profile", "full", "--evidence-bundle", str(self.missing_path)
+            "--profile",
+            "full",
+            "--evidence-bundle",
+            str(self.missing_path),
+            "--owner-approval",
+            str(self.owner_approval_path),
         )
         self.assertEqual(process.returncode, 1, process.stdout + process.stderr)
         self.assertIn("EVIDENCE_BUNDLE_NOT_FOUND", process.stdout)

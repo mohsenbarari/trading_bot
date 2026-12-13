@@ -25,6 +25,9 @@ from typing import Any
 
 from .clock_calendar import classify_venue_window
 from .contracts import (
+    ALLOWED_TARGETS,
+    OUTPUT_KINDS,
+    NUMERIC_CAPABILITIES,
     ConsumptionRecord,
     CycleSnapshot,
     DecisionSpec,
@@ -36,6 +39,7 @@ from .contracts import (
 from .settlement import (
     SETTLEMENT_VENUES,
     STATUS_EARLY,
+    STATUS_MISSING,
     STATUS_PENDING,
     STATUS_TARGET_MISMATCH,
     STATUS_UNSYNCHRONIZED,
@@ -297,6 +301,12 @@ class CandidateOutcomeLedger:
             raw_latest_first_readable_epoch, int
         ):
             raise TypeError("raw_latest_first_readable_epoch must be an int")
+        if raw_latest_first_readable_epoch > cycle.information_cutoff_epoch:
+            raise LedgerRejection(
+                "FUTURE_RAW_LEAK",
+                f"raw latest readable {raw_latest_first_readable_epoch} > "
+                f"cutoff {cycle.information_cutoff_epoch}",
+            )
         revisions_json = canonical_json(dict(cycle.source_revisions))
         row = self._conn.execute(
             "SELECT * FROM cycles WHERE cycle_id = ?", (cycle.cycle_id,)
@@ -350,12 +360,18 @@ class CandidateOutcomeLedger:
         if not isinstance(decision, DecisionSpec):
             raise TypeError("decision must be a DecisionSpec")
         cycle_row = self._conn.execute(
-            "SELECT cycle_id FROM cycles WHERE cycle_id = ?",
+            "SELECT cycle_id, information_cutoff_epoch FROM cycles WHERE cycle_id = ?",
             (decision.cycle_id,),
         ).fetchone()
         if cycle_row is None:
             raise LedgerRejection(
                 "UNKNOWN_CYCLE", f"{decision.cycle_id} not recorded"
+            )
+        if decision.origin_close_epoch < int(cycle_row["information_cutoff_epoch"]):
+            raise LedgerRejection(
+                "NON_CAUSAL_DECISION",
+                f"origin {decision.origin_close_epoch} < cycle cutoff "
+                f"{cycle_row['information_cutoff_epoch']}",
             )
         expected_parity = compute_official_parity_toman(
             origin_xauusd, origin_herat_toman
@@ -381,6 +397,23 @@ class CandidateOutcomeLedger:
                 raise TypeError(f"{name} must be numeric")
             if not math.isfinite(float(value)):
                 raise ValueError(f"{name} must be finite")
+        for name, value in (
+            ("origin_abshodeh_toman", origin_abshodeh_toman),
+            ("origin_herat_toman", origin_herat_toman),
+            ("origin_xauusd", origin_xauusd),
+        ):
+            if float(value) <= 0.0:
+                raise LedgerRejection(
+                    "INVALID_ORIGIN_PRICE", f"{name} must be > 0, got {value}"
+                )
+        expected_bubble = 10000.0 * math.log(
+            float(origin_abshodeh_toman) / expected_parity
+        )
+        if abs(float(origin_bubble_bps) - expected_bubble) > 1e-2:
+            raise LedgerRejection(
+                "BUBBLE_MISMATCH",
+                f"stored {origin_bubble_bps} != recomputed {expected_bubble}",
+            )
         for name, value in (
             ("tehran_session_id", tehran_session_id),
             ("event_cluster_id", event_cluster_id),
@@ -456,13 +489,60 @@ class CandidateOutcomeLedger:
                     f"factor target {message.target!r} cannot predict total",
                 )
         decision_row = self._conn.execute(
-            "SELECT decision_id FROM decisions WHERE decision_id = ?",
+            "SELECT * FROM decisions WHERE decision_id = ?",
             (message.decision_id,),
         ).fetchone()
         if decision_row is None:
             raise LedgerRejection(
                 "UNKNOWN_DECISION",
                 f"{message.decision_id} must be recorded before predictions",
+            )
+        cycle_row = self._conn.execute(
+            "SELECT * FROM cycles WHERE cycle_id = ?",
+            (decision_row["cycle_id"],),
+        ).fetchone()
+        if cycle_row is None:
+            raise LedgerRejection(
+                "UNKNOWN_CYCLE",
+                f"{decision_row['cycle_id']} must be recorded before predictions",
+            )
+        if message.cycle_id != decision_row["cycle_id"]:
+            raise LedgerRejection(
+                "CYCLE_MISMATCH",
+                f"message cycle {message.cycle_id!r} != decision cycle "
+                f"{decision_row['cycle_id']!r}",
+            )
+        if not (
+            int(cycle_row["information_cutoff_epoch"])
+            <= int(decision_row["origin_close_epoch"])
+            <= message.emitted_epoch
+            <= message.first_readable_epoch
+            <= int(decision_row["decision_deadline_epoch"])
+            < int(decision_row["target_close_epoch"])
+        ):
+            raise LedgerRejection(
+                "NON_CAUSAL_PREDICTION",
+                "require cycle cutoff <= origin <= emitted <= first_readable "
+                "<= deadline < target",
+            )
+        if message.target not in ALLOWED_TARGETS:
+            raise LedgerRejection(
+                "INVALID_TARGET", f"{message.target!r} is not an allowed target"
+            )
+        if message.output_kind not in OUTPUT_KINDS:
+            raise LedgerRejection(
+                "INVALID_OUTPUT_KIND",
+                f"{message.output_kind!r} is not an output kind",
+            )
+        if message.units != "bps":
+            raise LedgerRejection(
+                "INVALID_UNITS", f"prediction units must be 'bps', got {message.units!r}"
+            )
+        effective = frozenset(message.capabilities.effective_permissions)
+        if (effective & NUMERIC_CAPABILITIES) and message.support <= 0:
+            raise LedgerRejection(
+                "ZERO_SUPPORT_NUMERIC_AUTHORITY",
+                f"{message.artifact_id} has zero support with numeric authority",
             )
         authority_fields = (
             "source",
@@ -670,7 +750,10 @@ class CandidateOutcomeLedger:
         existing = self._conn.execute(
             "SELECT * FROM settlements WHERE decision_id = ?", (decision_id,)
         ).fetchone()
-        if existing is not None and existing["settlement_status"] != STATUS_PENDING:
+        if existing is not None and existing["settlement_status"] not in (
+            STATUS_PENDING,
+            STATUS_MISSING,
+        ):
             stored_payload = json.loads(existing["payload_json"])
             self._log_revisions(decision_id, candidates, stamp, stored_payload)
             return _settlement_from_payload(stored_payload)
