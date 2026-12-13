@@ -24,6 +24,7 @@ from core.market_intelligence.pod_v32 import offer_relations as orel
 from core.market_intelligence.pod_v32 import pattern_migration as pm
 from core.market_intelligence.pod_v32.clock_calendar import TEHRAN_TZ, UTC_TZ
 from core.market_intelligence.pod_v32.contracts import (
+    ContractViolation,
     CycleSnapshot,
     DecisionSpec,
     PodMessage,
@@ -223,10 +224,10 @@ class V32Stage1FoundationTests(unittest.TestCase):
         self.assert_valid_message(b0, target="bubble_delta", decision=decision)
         mr_records = [
             bl.BubbleMrRecord(
-                ORIGIN - 10000, ORIGIN - 9000, -8.0, 20.0, "session-a"
+                ORIGIN - 120000, ORIGIN - 110000, -8.0, 20.0, "session-a"
             ),
             bl.BubbleMrRecord(
-                ORIGIN - 5000, ORIGIN - 4000, -4.0, 10.0, "session-b"
+                ORIGIN - 100000, ORIGIN - 95000, -4.0, 10.0, "session-b"
             ),
         ]
         model = bl.BubbleBaselineMeanReversion()
@@ -402,10 +403,10 @@ class V32Stage1FoundationTests(unittest.TestCase):
         decision = make_decision()
         records = [
             bl.BubbleMrRecord(
-                ORIGIN - 10000, ORIGIN - 9000, -10.0, 10.0, "session-a"
+                ORIGIN - 120000, ORIGIN - 110000, -10.0, 10.0, "session-a"
             ),
             bl.BubbleMrRecord(
-                ORIGIN - 5000, ORIGIN - 4000, -20.0, 20.0, "session-b"
+                ORIGIN - 100000, ORIGIN - 95000, -20.0, 20.0, "session-b"
             ),
         ]
         model = bl.BubbleBaselineMeanReversion()
@@ -437,10 +438,10 @@ class V32Stage1FoundationTests(unittest.TestCase):
         model = bl.BubbleBaselineMeanReversion(cap_bps=45.0)
         records = [
             bl.BubbleMrRecord(
-                ORIGIN - 10000, ORIGIN - 9000, -10.0, 10.0
+                ORIGIN - 120000, ORIGIN - 110000, -10.0, 10.0
             ),
             bl.BubbleMrRecord(
-                ORIGIN - 5000, ORIGIN - 4000, -20.0, 20.0
+                ORIGIN - 100000, ORIGIN - 95000, -20.0, 20.0
             ),
         ]
         fit = model.fit(records, fit_cutoff_epoch=CUTOFF)
@@ -453,8 +454,8 @@ class V32Stage1FoundationTests(unittest.TestCase):
         self.assertEqual(clipped.message.quantiles_bps["P50"], -45.0)
         # Negative covariance must clamp to k = 0, never a positive feedback loop.
         anti = [
-            bl.BubbleMrRecord(ORIGIN - 10000, ORIGIN - 9000, 10.0, 10.0),
-            bl.BubbleMrRecord(ORIGIN - 5000, ORIGIN - 4000, 20.0, 20.0),
+            bl.BubbleMrRecord(ORIGIN - 120000, ORIGIN - 110000, 10.0, 10.0),
+            bl.BubbleMrRecord(ORIGIN - 100000, ORIGIN - 95000, 20.0, 20.0),
         ]
         anti_fit = model.fit(anti, fit_cutoff_epoch=CUTOFF)
         self.assertEqual(anti_fit.k, 0.0)
@@ -479,6 +480,54 @@ class V32Stage1FoundationTests(unittest.TestCase):
         self.assertEqual(fit.n_rows, 1)
         self.assertEqual(fit.k, 0.0)
         self.assertEqual(fit.sigma_bps, 4.0)
+
+    def test_b0_mr_default_24h_embargo_requires_origin_and_blocks_future_fit(self):
+        cycle = make_cycle()
+        decision = make_decision()
+        model = bl.BubbleBaselineMeanReversion()
+        # ``P1-10``: a 3-tuple / origin-less mapping cannot fit mean reversion.
+        with self.assertRaisesRegex(ValueError, "origin_bubble_bps is required"):
+            model.fit(
+                [(ORIGIN - 120000, ORIGIN - 110000, -8.0)],
+                fit_cutoff_epoch=CUTOFF,
+            )
+        with self.assertRaisesRegex(ValueError, "origin_bubble_bps is required"):
+            model.fit(
+                [
+                    {
+                        "target_close_epoch": ORIGIN - 120000,
+                        "label_available_epoch": ORIGIN - 110000,
+                        "realized_delta_bps": -8.0,
+                    }
+                ],
+                fit_cutoff_epoch=CUTOFF,
+            )
+        # The default embargo is 24h, so a fresh in-window label is purged.
+        recent = [
+            bl.BubbleMrRecord(ORIGIN - 2000, ORIGIN - 1000, -10.0, 10.0)
+        ]
+        purged = model.fit(recent, fit_cutoff_epoch=CUTOFF)
+        self.assertEqual(purged.embargo_seconds, 86400)
+        self.assertEqual(purged.n_rows, 0)
+        causal = [
+            bl.BubbleMrRecord(
+                ORIGIN - 120000, ORIGIN - 110000, -10.0, 10.0, "session-a"
+            ),
+            bl.BubbleMrRecord(
+                ORIGIN - 100000, ORIGIN - 95000, -20.0, 20.0, "session-b"
+            ),
+        ]
+        fit = model.fit(causal, fit_cutoff_epoch=CUTOFF)
+        self.assertEqual(fit.eq_center_bps, 15.0)
+        self.assertEqual(fit.n_rows, 2)
+        output = model.predict(fit, cycle, decision, origin_bubble_bps=25.0)
+        self.assertAlmostEqual(output.message.quantiles_bps["P50"], -10.0, places=12)
+        # A fit frozen after the cycle cutoff is a future leak at predict time.
+        future_fit = model.fit(causal, fit_cutoff_epoch=ORIGIN)
+        self.assertGreater(future_fit.fit_cutoff_epoch, cycle.information_cutoff_epoch)
+        with self.assertRaises(ContractViolation) as caught:
+            model.predict(future_fit, cycle, decision, origin_bubble_bps=25.0)
+        self.assertEqual(caught.exception.code, "FUTURE_FIT_CUTOFF")
 
 
     # -- 7. CandidateOutcomeLedger ----------------------------------------

@@ -233,10 +233,12 @@ def committee_capabilities():
     )
 
 
-def blind_packet(headlines=(), cycle_id: str = CYCLE_ID) -> arb.BlindObservationPacket:
+def blind_packet(
+    headlines=(), cycle_id: str = CYCLE_ID, as_of_epoch: int = ORIGIN - 600
+) -> arb.BlindObservationPacket:
     return arb.BlindObservationPacket(
         cycle_id=cycle_id,
-        as_of_epoch=ORIGIN,
+        as_of_epoch=as_of_epoch,
         xau_spot=2400.0,
         herat_toman=300000.0,
         abshodeh_toman=400000.0,
@@ -373,7 +375,7 @@ class V32Stage3TrajectoryAndCommitteeTests(unittest.TestCase):
         ensemble = sim.simulate_trajectory_ensemble(
             make_origin(),
             open_masks(),
-            make_curve(flat_p50_bps=1.0),
+            make_curve(flat_p50_bps=0.0),
             constant_innovations(4, r_h={10: 10.0}),
             cycle_id=CYCLE_ID,
         )
@@ -779,6 +781,343 @@ class V32Stage3TrajectoryAndCommitteeTests(unittest.TestCase):
         self.assertEqual(summary.active_call_coverage, 0.5)
         self.assertLess(summary.raw_forecast_score, summary.deployed_fallback_score)
 
+    def test_4a_consumes_desk_message_p50_and_applies_curve_flat_p50(self):
+        decisions = make_decisions()
+        base_messages = make_messages(decisions)
+        desk_messages = {}
+        for key, message in base_messages.items():
+            venue, _ = key
+            if venue == "BUBBLE":
+                desk_messages[key] = message
+                continue
+            desk_messages[key] = dataclasses.replace(
+                message,
+                quantiles_bps={
+                    "P10": 190.0,
+                    "P25": 195.0,
+                    "P50": 200.0,
+                    "P75": 205.0,
+                    "P90": 210.0,
+                },
+                evidence_ids=(f"ev-{venue.lower()}",),
+                common_cause_ids=("cc-desk",),
+            )
+        without_desk = run_4a(messages=base_messages)
+        with_desk = run_4a(messages=desk_messages)
+        self.assertGreater(
+            with_desk.quantiles(60)["P50"],
+            without_desk.quantiles(60)["P50"] + 100.0,
+        )
+        self.assertIn("cc-desk", with_desk.applied_common_cause_ids)
+        message60 = with_desk.message(60)
+        self.assertIn("stage3-XAU-60", message60.parent_ids)
+        self.assertIn("stage3-HERAT-60", message60.parent_ids)
+        self.assertIn("ev-xau", message60.evidence_ids)
+        self.assertIn("ev-herat", message60.evidence_ids)
+        # The conditional flat curve now genuinely applies to open Tehran steps.
+        flat = run_4a(curve=make_curve(flat_p50_bps=120.0))
+        self.assertAlmostEqual(
+            flat.quantiles(240)["P50"] - without_desk.quantiles(240)["P50"],
+            120.0,
+            places=9,
+        )
+
+    def test_4a_singular_psd_cholesky_and_consumption_consistent_timestamps_and_abstain_message(
+        self,
+    ):
+        grid = sim.SharedLatentGrid(CYCLE_ID, ORIGIN, 4, "singular-psd")
+        # A valid rank-deficient covariance must factor with zeroed pivots.
+        innovations = sim.gaussian_fallback(
+            grid,
+            ((4.0, 4.0, 0.0), (4.0, 4.0, 0.0), (0.0, 0.0, 1.0)),
+        )
+        self.assertEqual(len(innovations.r_x_bps), 4)
+        # A truly inconsistent singular matrix still fails closed.
+        with self.assertRaises(ContractViolation) as caught:
+            sim._cholesky(((0.0, 1.0), (1.0, 0.0)))
+        self.assertEqual(caught.exception.code, "COVARIANCE_NOT_PSD")
+        # Messages first readable later than the origin gate 4A emission.
+        decisions = make_decisions()
+        delayed = {
+            key: dataclasses.replace(
+                message, emitted_epoch=ORIGIN, first_readable_epoch=ORIGIN + 100
+            )
+            for key, message in make_messages(decisions).items()
+        }
+        result = run_4a(messages=delayed)
+        self.assertIsNone(result.abstain_reason)
+        for horizon, message in result.messages.items():
+            self.assertEqual(message.emitted_epoch, ORIGIN + 100)
+            self.assertEqual(message.first_readable_epoch, ORIGIN + 100)
+            validate_message_for_decision(
+                message,
+                self.decisions[horizon],
+                self.cycle,
+                consumed_epoch=ORIGIN + 100,
+            )
+        # An abstained 4A emits a distinct policy-only variant, not a numeric one.
+        abstained = run_4a(shield_active=True)
+        message = abstained.message(60)
+        self.assertEqual(
+            message.authority_key.variant, f"abstain:{sim.LOCK_SHIELD_ABSTAIN}"
+        )
+        self.assertEqual(message.output_kind, "FULL_DISTRIBUTION")
+        self.assertEqual(
+            frozenset(message.capabilities.effective_permissions),
+            frozenset({"decision_policy"}),
+        )
+        self.assertEqual(set(message.quantiles_bps.values()), {0.0})
+
+    def test_4a_matched_abstention_separates_raw_deployed_policy_and_fallback_views(
+        self,
+    ):
+        realized = [1.0] * 48
+        fallback = [[50.0] * 48]
+        perfect = (tuple(realized),)
+        anchors = [
+            sim.MatchedAnchor("active", perfect, abstained=False),
+            sim.MatchedAnchor(
+                "abstained", (tuple([50.0] * 48),), abstained=True
+            ),
+        ]
+        summary = sim.summarize_matched_abstention_scores(
+            anchors, realized, fallback
+        )
+        # ``P1-17``: the three views stay analytically distinct.
+        self.assertEqual(summary.active_only_score, 0.0)
+        self.assertGreater(
+            summary.deployed_policy_score, summary.active_only_score
+        )
+        self.assertGreater(
+            summary.deployed_fallback_score, summary.deployed_policy_score
+        )
+        self.assertEqual(
+            summary.raw_forecast_score, summary.deployed_policy_score
+        )
+        self.assertEqual(summary.active_call_coverage, 0.5)
+        # A per-anchor realized path overrides the shared realized curve.
+        override = sim.MatchedAnchor(
+            "override",
+            (tuple([50.0] * 48),),
+            abstained=True,
+            realized_returns_bps=tuple([50.0] * 48),
+        )
+        isolated = sim.summarize_matched_abstention_scores(
+            [override], realized, fallback
+        )
+        self.assertEqual(isolated.deployed_policy_score, 0.0)
+
+    def test_4b_preserves_4a_shift_and_locks_direct_recompose_on_abstain_and_post_cal_cap(
+        self,
+    ):
+        pillar = sim.PillarInput(
+            "pillar-xau", "XAU", "XAU", delta_bps=10.0
+        )
+        result_4a = run_4a(pillar_inputs=[pillar])
+        self.assertEqual(result_4a.ensemble.factor_shift.xau_total_bps, 10.0)
+        recomposed = arb.recompose_4b_factor_only(
+            result_4a,
+            make_proposal(proposal_id="add-xau", shifts={"XAU": 2.0}),
+            cycle=self.cycle,
+            decisions=self.decisions,
+            verified_evidence_registry=registry(),
+        )
+        # ``P0-07``: the 4B shift composes with the 4A factor shift.
+        self.assertEqual(recomposed.alpha, 1.0)
+        self.assertEqual(
+            recomposed.ensemble.factor_shift.xau_total_bps, 12.0
+        )
+        # ``P0-08``: direct recomposition can never revive an abstained cycle.
+        abstained = run_4a(shield_active=True)
+        locked = arb.recompose_4b_factor_only(
+            abstained,
+            make_proposal(proposal_id="locked", shifts={"XAU": 2.0}),
+            cycle=self.cycle,
+            decisions=self.decisions,
+            verified_evidence_registry=registry(),
+        )
+        self.assertTrue(locked.preserved_4a)
+        self.assertEqual(locked.fallback_reason, sim.LOCK_SHIELD_ABSTAIN)
+        for horizon in HORIZONS:
+            self.assertEqual(
+                dict(locked.horizon_quantiles_bps[horizon]),
+                dict(abstained.quantiles(horizon)),
+            )
+
+        class _CapBreachingCalibrator:
+            def apply(self, quantiles_bps):
+                center = float(quantiles_bps["P50"]) + 1000.0
+                return sim.validate_quantiles(
+                    {
+                        "P10": center - 5.0,
+                        "P25": center - 2.0,
+                        "P50": center,
+                        "P75": center + 2.0,
+                        "P90": center + 5.0,
+                    }
+                )
+
+        with self.assertRaises(ContractViolation) as caught:
+            arb.recompose_4b_factor_only(
+                result_4a,
+                make_proposal(proposal_id="cal-breach", shifts={"XAU": 2.0}),
+                cycle=self.cycle,
+                decisions=self.decisions,
+                verified_evidence_registry=registry(),
+                calibrator=_CapBreachingCalibrator(),
+            )
+        self.assertEqual(
+            caught.exception.code, "POST_CALIBRATION_CAP_BREACH"
+        )
+
+    def test_4b_closes_all_committee_authorization_evidence_trust_idempotency_and_blind_bypasses(
+        self,
+    ):
+        # ``P0-08``: committee exposure without numeric ``center`` is inert.
+        committee_only = resolve_capability_grant(
+            ("committee_exposure",), declared_capabilities=("committee_exposure",)
+        )
+        preserved = arb.run_4b_committee(
+            result_4a=self.result_4a,
+            cycle=self.cycle,
+            decisions=self.decisions,
+            proposals=[make_proposal(proposal_id="no-center")],
+            capabilities=committee_only,
+            verified_evidence_registry=registry(),
+        )
+        self.assertFalse(preserved.permission_applied)
+        self.assertEqual(
+            preserved.rejected_proposals[0].code, "CENTER_CAPABILITY_MISSING"
+        )
+        for horizon in HORIZONS:
+            self.assertEqual(
+                dict(preserved.quantiles(horizon)),
+                dict(self.result_4a.quantiles(horizon)),
+            )
+        # A response emitted after the consumption is a premature read.
+        with self.assertRaises(ContractViolation) as premature:
+            arb.validate_4b_proposal(
+                make_proposal(emitted=ORIGIN + 10, consumed=ORIGIN),
+                cycle=self.cycle,
+                decisions=self.decisions,
+                verified_evidence_registry=registry(),
+            )
+        self.assertEqual(premature.exception.code, "PREMATURE_READ")
+        # A single-factor proposal cannot smuggle another factor's shift.
+        with self.assertRaises(ContractViolation) as mismatch:
+            arb.validate_4b_proposal(
+                make_proposal(shifts={"HERAT": 5.0}),
+                cycle=self.cycle,
+                decisions=self.decisions,
+                verified_evidence_registry=registry(),
+            )
+        self.assertEqual(mismatch.exception.code, "FACTOR_TARGET_MISMATCH")
+        # Evidence without an observed_epoch proof is not evidence.
+        with self.assertRaises(ContractViolation) as unproven:
+            arb.validate_4b_proposal(
+                make_proposal(),
+                cycle=self.cycle,
+                decisions=self.decisions,
+                verified_evidence_registry={"ev-good": {}},
+            )
+        self.assertEqual(
+            unproven.exception.code, "UNVERIFIED_INCREMENTAL_EVIDENCE"
+        )
+        # Incremental evidence can fund exactly one accepted proposal.
+        duplicate_ws = arb.IsolatedCommitteeWorkspace(max_calls=4)
+        duplicated = arb.run_4b_committee(
+            result_4a=self.result_4a,
+            cycle=self.cycle,
+            decisions=self.decisions,
+            proposals=[
+                make_proposal(proposal_id="dup-1"),
+                make_proposal(proposal_id="dup-2"),
+            ],
+            capabilities=committee_capabilities(),
+            verified_evidence_registry=registry(),
+            workspace=duplicate_ws,
+        )
+        self.assertEqual(duplicate_ws.call_count, 2)
+        self.assertIn(
+            "DUPLICATE_INCREMENTAL_EVIDENCE",
+            [item.code for item in duplicated.rejected_proposals],
+        )
+        cross_call_dup = arb.run_4b_committee(
+            result_4a=self.result_4a,
+            cycle=self.cycle,
+            decisions=self.decisions,
+            proposals=[make_proposal(proposal_id="dup-3")],
+            capabilities=committee_capabilities(),
+            verified_evidence_registry=registry(),
+            workspace=duplicate_ws,
+        )
+        self.assertEqual(
+            [item.code for item in cross_call_dup.rejected_proposals],
+            ["DUPLICATE_INCREMENTAL_EVIDENCE"],
+        )
+        # Trust caps only ever tighten, including already-set weights.
+        trust_ws = arb.IsolatedCommitteeWorkspace()
+        trust_ws.register_trust("node", 0.8)
+        self.assertEqual(trust_ws.set_weight("node", 0.9), 0.8)
+        trust_ws.register_trust("node", 0.2)
+        self.assertEqual(trust_ws.trust_weight("node"), 0.2)
+        # Re-running on the same workspace is idempotent and charges once.
+        idem_ws = arb.IsolatedCommitteeWorkspace(max_calls=4)
+        proposal = make_proposal(proposal_id="idem", shifts={"XAU": 5.0})
+        first = arb.run_4b_committee(
+            result_4a=self.result_4a,
+            cycle=self.cycle,
+            decisions=self.decisions,
+            proposals=[proposal],
+            capabilities=committee_capabilities(),
+            verified_evidence_registry=registry(),
+            workspace=idem_ws,
+        )
+        second = arb.run_4b_committee(
+            result_4a=self.result_4a,
+            cycle=self.cycle,
+            decisions=self.decisions,
+            proposals=[proposal],
+            capabilities=committee_capabilities(),
+            verified_evidence_registry=registry(),
+            workspace=idem_ws,
+        )
+        self.assertEqual(idem_ws.call_count, 1)
+        for horizon in HORIZONS:
+            self.assertEqual(
+                dict(second.quantiles(horizon)), dict(first.quantiles(horizon))
+            )
+        # A duplicate occurrence within one call list is collapsed.
+        dup_occ_ws = arb.IsolatedCommitteeWorkspace(max_calls=4)
+        collapsed = arb.run_4b_committee(
+            result_4a=self.result_4a,
+            cycle=self.cycle,
+            decisions=self.decisions,
+            proposals=[proposal, proposal],
+            capabilities=committee_capabilities(),
+            verified_evidence_registry=registry(),
+            workspace=dup_occ_ws,
+        )
+        self.assertEqual(dup_occ_ws.call_count, 1)
+        self.assertEqual(collapsed.rejected_proposals, ())
+        # Blind pass-1 enforces a venue-state enum and a causal packet stamp.
+        with self.assertRaises(ContractViolation) as bad_state:
+            dataclasses.replace(
+                blind_packet(),
+                venue_states={"XAU": "BOGUS", "HERAT": "OPEN", "BUBBLE": "OPEN"},
+            )
+        self.assertEqual(bad_state.exception.code, "BLIND_INVALID_VENUE_STATE")
+        with self.assertRaises(ContractViolation) as future_packet:
+            arb.run_4b_committee(
+                result_4a=self.result_4a,
+                cycle=self.cycle,
+                decisions=self.decisions,
+                capabilities=committee_capabilities(),
+                verified_evidence_registry=registry(),
+                blind_packets=[blind_packet(as_of_epoch=ORIGIN)],
+            )
+        self.assertEqual(future_packet.exception.code, "BLIND_FUTURE_PACKET")
+
     # 37-40 Ex-ante conflict gate ---------------------------------------
     def test_conflict_gate_exact_arithmetic_and_abstain(self):
         curve = make_curve()
@@ -987,8 +1326,8 @@ class V32Stage3TrajectoryAndCommitteeTests(unittest.TestCase):
 
     # 48-52 Blind pass-1 wall -------------------------------------------
     def test_blind_pass1_is_canonical_and_stable(self):
-        early = arb.BlindHeadline("h1", "wire", "Gold steadies", ORIGIN - 60)
-        late = arb.BlindHeadline("h2", "wire", "Herat opens", ORIGIN - 30)
+        early = arb.BlindHeadline("h1", "wire", "Gold steadies", ORIGIN - 660)
+        late = arb.BlindHeadline("h2", "wire", "Herat opens", ORIGIN - 630)
         first = arb.build_blind_pass1_request(blind_packet((early, late)))
         second = arb.build_blind_pass1_request(blind_packet((late, early)))
         self.assertEqual(first.prompt_bytes, second.prompt_bytes)
@@ -1006,7 +1345,9 @@ class V32Stage3TrajectoryAndCommitteeTests(unittest.TestCase):
     def test_blind_wall_rejects_leaked_quantile_tokens(self):
         leaked = arb.BlindHeadline("h", "wire", "p50_bps 42", ORIGIN - 10)
         with self.assertRaises(ContractViolation) as ctx:
-            arb.build_blind_pass1_request(blind_packet((leaked,)))
+            arb.build_blind_pass1_request(
+                blind_packet((leaked,), as_of_epoch=ORIGIN)
+            )
         self.assertEqual(ctx.exception.code, "BLIND_WALL_BREACH")
 
     def test_blind_packet_mapping_rejects_upstream_fields(self):
@@ -1560,7 +1901,7 @@ class V32Stage3TrajectoryAndCommitteeTests(unittest.TestCase):
             result_4a=result_4a,
             cycle=self.cycle,
             decisions=self.decisions,
-            proposals=[make_proposal(shifts={"HERAT": 5.0})],
+            proposals=[make_proposal(target="HERAT", shifts={"HERAT": 5.0})],
             capabilities=committee_capabilities(),
             verified_evidence_registry=registry(),
         )

@@ -1155,7 +1155,7 @@ class V32Stage4Wave2ChallengersTests(unittest.TestCase):
             capabilities=caps("center"),
         )
         fast_bad = paired_rows(6, sessions=3, lift=-10.0, start=10000, channel="fast")
-        slow_good = paired_rows(6, sessions=3, lift=8.0, start=10000, channel="slow")
+        slow_good = paired_rows(6, sessions=3, lift=8.0, start=12000, channel="slow")
         all_rows = fast_bad + slow_good
         fast_dec = engine.evaluate(all_rows, cutoff_epoch=20000, channel="fast")
         slow_dec = engine.evaluate(all_rows, cutoff_epoch=20000, channel="slow")
@@ -1246,6 +1246,245 @@ class V32Stage4Wave2ChallengersTests(unittest.TestCase):
         self.assertEqual(result.delta_bps, 0.0)
         self.assertTrue(result.baseline_preserved)
         self.assertIn(leadlag.MISSING_STALE_START_ENDPOINT, result.missing_reason)
+
+    def test_memory_deduplicates_outcomes_and_global_pause_blocks_per_channel(self):
+        engine = memory.CanonicalMemoryEngine(
+            min_pairs=3,
+            min_sessions=2,
+            degrade_threshold=-1.0,
+            recovery_min_pairs=10,
+            capabilities=caps("center"),
+        )
+        rows = paired_rows(4, sessions=2, lift=5.0, start=10000)
+        # ``P1-20``: an identical duplicate collapses to a single observation.
+        collapsed = memory.CanonicalMemoryEngine._eligible_outcomes(
+            rows + rows[:1], 20000, strict=True
+        )
+        self.assertEqual(len(collapsed), 4)
+        # A conflicting duplicate of the same outcome id is a fatal conflict.
+        conflicting = rows + [
+            memory.PairedSettledOutcome(
+                "o10000-0",
+                "fast",
+                10000,
+                10300,
+                10400,
+                "EXACT",
+                True,
+                "s-other",
+                "c0",
+                20.0,
+                10.0,
+                1.0,
+            )
+        ]
+        with self.assertRaises(ContractViolation) as caught:
+            memory.CanonicalMemoryEngine._eligible_outcomes(
+                conflicting, 20000, strict=True
+            )
+        self.assertEqual(caught.exception.code, "CONFLICTING_MEMORY_OUTCOME")
+        self.assertEqual(
+            len(
+                memory.CanonicalMemoryEngine._eligible_outcomes(
+                    conflicting, 20000, strict=False
+                )
+            ),
+            4,
+        )
+        # A global pause blocks a per-channel evaluation and is not cleared by it.
+        engine.force_pause(15000)
+        post = paired_rows(3, sessions=2, lift=5.0, start=16000)
+        decision = engine.evaluate(post, cutoff_epoch=30000, channel="fast")
+        self.assertEqual(decision.status, memory.STATUS_PAUSED)
+        self.assertFalse(decision.enabled)
+        self.assertEqual(engine.paused_at_epoch, 15000)
+
+    def test_calibration_stage2_preserves_independent_left_and_right_tail_floors(
+        self,
+    ):
+        calibrator = memory.StagedSessionCalibrator(
+            capabilities=caps("scale"), floor_sigma_bps=1.0
+        )
+        rows = [
+            memory.CalibrationRow(
+                f"row-{index}",
+                30,
+                "OPEN",
+                "CALM",
+                f"session-{index}",
+                100000,
+                100000,
+                0.0,
+                0.0,
+            )
+            for index in range(120)
+        ]
+        fit = calibrator.fit(rows, fit_cutoff_epoch=500000)
+        asymmetric = {
+            "P10": -60.0,
+            "P25": -10.0,
+            "P50": 0.0,
+            "P75": 10.0,
+            "P90": 10.0,
+        }
+        # A relative-only fit would symmetrise the tails; the independent
+        # floors must preserve each side of the asymmetric input exactly.
+        stage1 = calibrator.calibrate(
+            {
+                "P10": -1.0,
+                "P25": -0.5,
+                "P50": 0.0,
+                "P75": 0.5,
+                "P90": 1.0,
+            },
+            fit=fit,
+            horizon_minutes=30,
+            venue_state="OPEN",
+            regime="CALM",
+            origin_epoch=600000,
+        )
+        self.assertEqual(stage1.stage, memory.CALIBRATION_STAGE_2)
+        self.assertEqual(stage1.quantiles_bps["P50"], 0.0)
+        self.assertLessEqual(stage1.quantiles_bps["P10"], -1.0)
+        self.assertGreaterEqual(stage1.quantiles_bps["P90"], 1.0)
+        stage_result = calibrator.calibrate(
+            asymmetric,
+            fit=fit,
+            horizon_minutes=30,
+            venue_state="OPEN",
+            regime="CALM",
+            origin_epoch=600000,
+        )
+        self.assertEqual(stage_result.quantiles_bps["P10"], -60.0)
+        self.assertEqual(stage_result.quantiles_bps["P90"], 10.0)
+        self.assertLessEqual(stage_result.quantiles_bps["P25"], 0.0)
+        self.assertGreaterEqual(stage_result.quantiles_bps["P75"], 0.0)
+        # A fit frozen after the requested origin is rejected.
+        with self.assertRaises(ContractViolation) as caught:
+            calibrator.calibrate(
+                asymmetric,
+                fit=fit,
+                horizon_minutes=30,
+                venue_state="OPEN",
+                regime="CALM",
+                origin_epoch=100000,
+            )
+        self.assertEqual(caught.exception.code, "FUTURE_CALIBRATION_FIT")
+
+    def test_ttm_cell_d_canonical_single_result_matches_committee_under_asymmetric_cap(
+        self,
+    ):
+        decisions = make_decisions()
+        proposal = arb.FactorShiftProposal(
+            proposal_id="ttm-cap",
+            cycle_id=CYCLE_ID,
+            decision_id=decisions[60].decision_id,
+            emitted_epoch=ORIGIN,
+            consumed_epoch=ORIGIN,
+            target_factor="XAU",
+            factor_shifts_bps={"XAU": 100.0},
+            incremental_evidence_ids=("ev-w2",),
+        )
+        result = ttm.run_ttm_four_cell_comparison(
+            cycle=make_cycle(),
+            decisions=decisions,
+            origin=make_origin(),
+            masks=open_masks(),
+            curve=make_curve(),
+            baseline_innovations=make_innovations(4),
+            config=make_config(),
+            capabilities=caps("committee_exposure", "center"),
+            verified_evidence_registry={"ev-w2": ORIGIN - 1000},
+            proposals=[proposal],
+        )
+        # ``P1-22``: every cell's committee agrees with its canonical result.
+        for cell in (result.cell_b, result.cell_d):
+            self.assertIsNotNone(cell.committee)
+            for horizon in HORIZONS:
+                self.assertEqual(
+                    dict(cell.committee.final_quantiles_bps[horizon]),
+                    dict(cell.quantiles_bps[horizon]),
+                )
+        for horizon in (30, 60):
+            self.assertEqual(
+                dict(result.cell_d.quantiles_bps[horizon]),
+                dict(result.cell_b.quantiles_bps[horizon]),
+            )
+        # The 240m horizon stays within the asymmetric late-only cap of C.
+        p50_c_240 = result.cell_c.quantiles_bps[240]["P50"]
+        self.assertLessEqual(
+            abs(result.cell_d.quantiles_bps[240]["P50"] - p50_c_240),
+            45.0 + 1e-9,
+        )
+
+    def test_incremental_lift_rejects_unregistered_baseline_duplicate_ids_and_negative_loss(
+        self,
+    ):
+        candidate = [
+            ttm.HorizonScoreSample(
+                "s1",
+                8.0,
+                6.0,
+                0.9,
+                4.0,
+                origin_epoch=ORIGIN,
+                horizon_minutes=30,
+                capability_tag="center",
+            )
+        ]
+        control = [
+            ttm.HorizonScoreSample(
+                "s1",
+                9.0,
+                7.0,
+                1.0,
+                5.0,
+                origin_epoch=ORIGIN,
+                horizon_minutes=30,
+                capability_tag="no_center",
+            )
+        ]
+        accepted = ttm.evaluate_challenger_incremental_lift(candidate, control)
+        self.assertEqual(accepted.n_pairs, 1)
+        with self.assertRaises(ContractViolation) as unregistered:
+            ttm.evaluate_challenger_incremental_lift(
+                candidate, control, baseline="UNREGISTERED_BENCHMARK"
+            )
+        self.assertEqual(
+            unregistered.exception.code, "INVALID_LIFT_BENCHMARK"
+        )
+        with self.assertRaises(ContractViolation) as duplicated:
+            ttm.evaluate_challenger_incremental_lift(
+                candidate + candidate, control + control
+            )
+        self.assertEqual(duplicated.exception.code, "DUPLICATE_SAMPLE_ID")
+        with self.assertRaises(ValueError):
+            ttm.HorizonScoreSample("neg", -1.0, 6.0, 0.9, 4.0)
+        same_capability = [
+            ttm.HorizonScoreSample(
+                "s1",
+                8.0,
+                6.0,
+                0.9,
+                4.0,
+                capability_tag="center",
+            )
+        ]
+        same_capability_control = [
+            ttm.HorizonScoreSample(
+                "s1",
+                9.0,
+                7.0,
+                1.0,
+                5.0,
+                capability_tag="center",
+            )
+        ]
+        with self.assertRaises(ContractViolation) as no_ablation:
+            ttm.evaluate_challenger_incremental_lift(
+                same_capability, same_capability_control
+            )
+        self.assertEqual(no_ablation.exception.code, "INVALID_LIFT_BENCHMARK")
 
     def test_stage4_pure_stdlib_ast_check(self):
         import ast

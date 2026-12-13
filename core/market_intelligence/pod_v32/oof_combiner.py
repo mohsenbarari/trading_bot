@@ -141,6 +141,10 @@ class SpecialistTrainingRow:
     baseline_p50_bps: float
     realized_delta_bps: float
     specialist_signals: Mapping[str, float]
+    fold_id: str | None = None
+    producer_model_version: str | None = None
+    train_end_epoch: int | None = None
+    model_available_epoch: int | None = None
 
     def __post_init__(self) -> None:
         _require_int(self.target_close_epoch, "target_close_epoch", min_value=0)
@@ -149,6 +153,14 @@ class SpecialistTrainingRow:
             raise ValueError(
                 "label_available_epoch cannot precede target_close_epoch"
             )
+        for name in ("fold_id", "producer_model_version"):
+            value = getattr(self, name)
+            if value is not None and (not isinstance(value, str) or not value):
+                raise ValueError(f"{name} must be None or a non-empty string")
+        for name in ("train_end_epoch", "model_available_epoch"):
+            value = getattr(self, name)
+            if value is not None:
+                _require_int(value, name, min_value=0)
         object.__setattr__(
             self,
             "baseline_p50_bps",
@@ -218,6 +230,7 @@ class FrozenDeskCombinerFit:
     training_rows: int
     selection_rows: int
     specialist_meta: Mapping[str, SpecialistSpec]
+    artifact_available_epoch: int | None = None
 
     def __post_init__(self) -> None:
         if self.desk not in DESKS:
@@ -276,6 +289,12 @@ class FrozenDeskCombinerFit:
             raise ValueError("sigma values must be >= 0")
         if self.training_rows < 0 or self.selection_rows < 0:
             raise ValueError("row counts must be >= 0")
+        if self.artifact_available_epoch is not None:
+            _require_int(
+                self.artifact_available_epoch,
+                "artifact_available_epoch",
+                min_value=0,
+            )
 
     def signature(self) -> str:
         return canonical_json(
@@ -461,6 +480,10 @@ def _coerce_row(row: Any) -> SpecialistTrainingRow:
             baseline_p50_bps=row.get("baseline_p50_bps", 0.0),
             realized_delta_bps=row["realized_delta_bps"],
             specialist_signals=row["specialist_signals"],
+            fold_id=row.get("fold_id"),
+            producer_model_version=row.get("producer_model_version"),
+            train_end_epoch=row.get("train_end_epoch"),
+            model_available_epoch=row.get("model_available_epoch"),
         )
     if isinstance(row, (tuple, list)) and len(row) == 5:
         return SpecialistTrainingRow(
@@ -498,6 +521,7 @@ def _cluster_names(
     vectors: Mapping[str, tuple[float, ...]],
     specs: Mapping[str, SpecialistSpec],
     clone_tol_bps: float,
+    clone_corr_threshold: float = 0.995,
 ) -> list[tuple[str, ...]]:
     union = _UnionFind(names)
     for index, left in enumerate(names):
@@ -524,7 +548,34 @@ def _cluster_names(
                 )
                 <= clone_tol_bps
             )
-            if lineage_equal or vector_close:
+            # ``P1-08``: a positively correlated affine clone is the same signal
+            # even when its level differs.  Zero-variance constants are excluded
+            # from the Pearson path so ``(1, 1)`` and ``(2, 2)`` stay distinct.
+            positively_correlated = False
+            left_vector = vectors[left]
+            right_vector = vectors[right]
+            if (
+                not lineage_equal
+                and not vector_close
+                and len(left_vector) >= 2
+                and len(left_vector) == len(right_vector)
+            ):
+                left_mean = _mean(left_vector)
+                right_mean = _mean(right_vector)
+                left_var = math.fsum(
+                    (value - left_mean) ** 2 for value in left_vector
+                ) / len(left_vector)
+                right_var = math.fsum(
+                    (value - right_mean) ** 2 for value in right_vector
+                ) / len(right_vector)
+                if left_var > 1e-12 and right_var > 1e-12:
+                    covariance = math.fsum(
+                        (a - left_mean) * (b - right_mean)
+                        for a, b in zip(left_vector, right_vector)
+                    ) / len(left_vector)
+                    correlation = covariance / math.sqrt(left_var * right_var)
+                    positively_correlated = correlation >= clone_corr_threshold
+            if lineage_equal or vector_close or positively_correlated:
                 union.union(left, right)
     groups: dict[str, list[str]] = {}
     for name in names:
@@ -541,42 +592,58 @@ def _solve_cluster_weights(
     total_cap: float,
     groups: Sequence[str],
     group_caps: Mapping[str, float],
-    iterations: int = 500,
+    iterations: int = 4000,
 ) -> list[float]:
+    """Order-invariant simultaneous projected gradient descent.
+
+    Every coordinate is updated from the *previous* shared weights vector, so
+    renaming or reordering clusters cannot change the optimum.  A fixed step
+    ``1 / (sum(rep_sq) + lam)`` is guaranteed stable for the ridge objective.
+    """
+
     count = len(representatives)
     if count == 0 or not targets:
         return [0.0] * count
     rep_sq = [math.fsum(value * value for value in rep) for rep in representatives]
+    step = 1.0 / (math.fsum(rep_sq) + lam)
     weights = [0.0] * count
+    target_count = len(targets)
     for _ in range(iterations):
+        prediction = [
+            math.fsum(
+                weights[index] * representatives[index][row]
+                for index in range(count)
+            )
+            for row in range(target_count)
+        ]
+        updated: list[float] = []
         for index in range(count):
-            residual = [
-                target
-                - math.fsum(
-                    weights[other] * representatives[other][row]
-                    for other in range(count)
-                    if other != index
+            rep = representatives[index]
+            gradient = (
+                math.fsum(
+                    rep[row] * (prediction[row] - targets[row])
+                    for row in range(target_count)
                 )
-                for row, target in enumerate(targets)
-            ]
-            numerator = math.fsum(
-                representatives[index][row] * residual[row]
-                for row in range(len(targets))
+                + lam * weights[index]
             )
-            weights[index] = _clip(
-                numerator / (rep_sq[index] + lam), 0.0, upper
-            )
+            updated.append(_clip(weights[index] - step * gradient, 0.0, upper))
         for group, cap in group_caps.items():
             members = [i for i, name in enumerate(groups) if name == group]
-            group_total = math.fsum(weights[i] for i in members)
+            group_total = math.fsum(updated[i] for i in members)
             if group_total > cap and group_total > 0.0:
                 factor = cap / group_total
                 for i in members:
-                    weights[i] *= factor
-        total = math.fsum(weights)
+                    updated[i] *= factor
+        total = math.fsum(updated)
         if total > total_cap and total > 0.0:
             factor = total_cap / total
-            weights = [weight * factor for weight in weights]
+            updated = [weight * factor for weight in updated]
+        max_delta = max(
+            abs(updated[index] - weights[index]) for index in range(count)
+        )
+        weights = updated
+        if max_delta < 1e-13:
+            break
     return weights
 
 
@@ -643,6 +710,7 @@ class DeskOOFCombiner:
         group_weight_caps: Mapping[str, float] | None = None,
         clone_tol_bps: float = 1e-12,
         selection_rows: int | None = None,
+        artifact_available_epoch: int | None = None,
     ) -> FrozenDeskCombinerFit:
         _require_int(fit_cutoff_epoch, "fit_cutoff_epoch", min_value=0)
         _require_int(embargo_seconds, "embargo_seconds", min_value=0)
@@ -678,6 +746,14 @@ class DeskOOFCombiner:
             for row in coerced
             if row.target_close_epoch <= fit_cutoff_epoch - embargo_seconds
             and row.label_available_epoch <= fit_cutoff_epoch - embargo_seconds
+            and (
+                row.model_available_epoch is None
+                or row.model_available_epoch <= fit_cutoff_epoch - embargo_seconds
+            )
+            and (
+                row.train_end_epoch is None
+                or row.train_end_epoch <= row.target_close_epoch
+            )
         ]
         usable.sort(
             key=lambda row: (
@@ -712,14 +788,29 @@ class DeskOOFCombiner:
             fallback.setdefault(name, False)
 
         clusters: list[ClusterSpec] = []
+        provisional: list[
+            tuple[
+                tuple[float, ...],
+                str,
+                tuple[str, ...],
+                tuple[tuple[tuple[str, ...], tuple[str, ...]], ...],
+            ]
+        ] = []
         for members in _cluster_names(names, vectors, spec_map, tolerance):
             representative = tuple(
                 _mean([vectors[member][row] for member in members])
                 for row in range(len(usable))
             )
-            group = (
-                spec_map[members[0]].group if members[0] in spec_map else "core"
-            )
+            if any(member in spec_map for member in members):
+                # ``P1-08``: pick the tightest capped group deterministically
+                # instead of alphabetically favouring the first member.
+                group = min(
+                    (caps.get(spec_map[member].group, upper), spec_map[member].group)
+                    for member in members
+                    if member in spec_map
+                )[1]
+            else:
+                group = "core"
             lineage = tuple(
                 sorted(
                     {
@@ -732,6 +823,11 @@ class DeskOOFCombiner:
                     }
                 )
             )
+            provisional.append((representative, group, members, lineage))
+        # ``P1-08``: a canonical sort makes cluster order (and therefore the
+        # solved weights) independent of the member names.
+        provisional.sort(key=lambda item: (item[0], item[1]))
+        for representative, group, members, lineage in provisional:
             clusters.append(
                 ClusterSpec(
                     cluster_id=f"cluster_{len(clusters):02d}",
@@ -789,6 +885,7 @@ class DeskOOFCombiner:
                 len(usable) if selection_rows is None else max(0, selection_rows)
             ),
             specialist_meta=spec_map,
+            artifact_available_epoch=artifact_available_epoch,
         )
 
     def predict(
@@ -818,6 +915,22 @@ class DeskOOFCombiner:
         ):
             raise TypeError("cycle and decision are required contract objects")
         decision.validate_against_cycle(cycle)
+        # ``P1-10``: evaluating a fit frozen after the cycle cutoff peeks ahead.
+        if fit.fit_cutoff_epoch > cycle.information_cutoff_epoch:
+            raise ContractViolation(
+                "FUTURE_FIT_CUTOFF",
+                f"fit cutoff {fit.fit_cutoff_epoch} > cycle cutoff "
+                f"{cycle.information_cutoff_epoch}",
+            )
+        if (
+            fit.artifact_available_epoch is not None
+            and fit.artifact_available_epoch > cycle.information_cutoff_epoch
+        ):
+            raise ContractViolation(
+                "FUTURE_FIT_CUTOFF",
+                f"artifact available {fit.artifact_available_epoch} > cycle cutoff "
+                f"{cycle.information_cutoff_epoch}",
+            )
         _require_int(origin_epoch, "origin_epoch", min_value=0)
         baseline = _require_finite(baseline_p50_bps, "baseline_p50_bps")
         baseline_sigma = _require_finite(
@@ -846,9 +959,12 @@ class DeskOOFCombiner:
                 signals[str(name)] = _require_finite(
                     value, f"specialist_signals[{name}]"
                 )
-        authorized_map = {
-            str(name): bool(flag) for name, flag in (authorized or {}).items()
-        }
+        authorized_map: dict[str, bool] = {}
+        for name, flag in (authorized or {}).items():
+            # ``P1-09``: string/int truthiness must never authorize authority.
+            if not isinstance(flag, bool):
+                raise TypeError(f"authorized[{name!r}] must be a bool")
+            authorized_map[str(name)] = flag
         all_names = sorted(
             set(fit.centering_medians)
             | set(fit.specialist_meta)
@@ -865,6 +981,7 @@ class DeskOOFCombiner:
             for cluster in fit.clusters
             for member in cluster.member_names
         }
+        known_fitted = set(member_cluster)
         cluster_removed: set[str] = set()
         if deletion_mode == DELETE_FAMILY_AND_DESCENDANTS:
             # Clones share the same family evidence: deleting any member deletes
@@ -877,7 +994,13 @@ class DeskOOFCombiner:
         disabled_residual: set[str] = set()
         for name in all_names:
             value = signals.get(name)
-            allowed = authorized_map.get(name, True)
+            if authorized is None:
+                # No explicit map: only genuinely fitted specialists may carry
+                # authority; an unknown injected name like ``alien`` is inert.
+                allowed = name in known_fitted
+            else:
+                # Deny by default: omission revokes authority.
+                allowed = authorized_map.get(name, False)
             if deletion_mode == DELETE_FAMILY_AND_DESCENDANTS and (
                 name in family or member_cluster.get(name) in cluster_removed
             ):
@@ -938,30 +1061,36 @@ class DeskOOFCombiner:
             fit.specialist_meta.get(name, _default_spec(name))
             for name in all_names
         ]
+        # ``P1-09``: authority covers any authorized fitted numeric specialist
+        # (including a time specialist); the directional vote stays non-time.
         authority_count = sum(
             1
             for spec in voting_specs
-            if not spec.is_time
-            and spec.participates_in_directional_vote
-            and is_authorized.get(spec.name, True)
+            if spec.name in known_fitted
+            and is_authorized.get(spec.name, False)
             and effective.get(spec.name) is not None
+            and spec.name not in disabled_residual
         )
         zero_authority = authority_count == 0
         if zero_authority:
+            # Restore the exact baseline: no residual intercept, no scale
+            # inflation and no fitted sigma may survive zero authority.
             residual_sum = 0.0
             c_d = 0.0
+            p50 = baseline
+            sigma = baseline_sigma
         else:
             c_d = fit.residual_intercept_bps
-        p50 = _clip(baseline + residual_sum + c_d, *fit.clip_bounds)
-        sigma = _clip(
-            max(
-                baseline_sigma,
-                fit.residual_sigma_bps,
-                baseline_sigma * scale,
-            ),
-            fit.min_sigma_bps,
-            120.0,
-        )
+            p50 = _clip(baseline + residual_sum + c_d, *fit.clip_bounds)
+            sigma = _clip(
+                max(
+                    baseline_sigma,
+                    fit.residual_sigma_bps,
+                    baseline_sigma * scale,
+                ),
+                fit.min_sigma_bps,
+                120.0,
+            )
         voting_contributions = []
         for cluster, contribution in zip(fit.clusters, cluster_contributions.values()):
             if cluster.cluster_id in availability_fallbacks:
@@ -1003,7 +1132,9 @@ class DeskOOFCombiner:
             0.95,
         )
         shift = p50 - baseline
-        if (sigma > 45.0 and abs(shift) < 8.0) or (
+        if zero_authority:
+            routing = ROUTING_ABSTAIN
+        elif (sigma > 45.0 and abs(shift) < 8.0) or (
             agreement < 0.5 and abs(shift) < 3.0
         ):
             routing = ROUTING_ABSTAIN

@@ -306,6 +306,7 @@ class CanonicalMemoryEngine:
         strict: bool,
     ) -> tuple[PairedSettledOutcome, ...]:
         eligible: list[PairedSettledOutcome] = []
+        unique: dict[str, PairedSettledOutcome] = {}
         for row in tuple(outcomes):
             if not isinstance(row, PairedSettledOutcome):
                 raise TypeError("outcomes must be PairedSettledOutcome instances")
@@ -315,16 +316,31 @@ class CanonicalMemoryEngine:
                 and row.target_close_epoch <= cutoff_epoch
                 and row.label_available_epoch <= cutoff_epoch
             )
-            if ok:
-                eligible.append(row)
-            elif strict:
-                raise ContractViolation(
-                    "UNSETTLED_OR_FUTURE_MEMORY_INPUT",
-                    f"{row.outcome_id}: status={row.settlement_status} "
-                    f"exact_eligible={row.exact_eligible} "
-                    f"target={row.target_close_epoch} label={row.label_available_epoch} "
-                    f"cutoff={cutoff_epoch}",
-                )
+            if not ok:
+                if strict:
+                    raise ContractViolation(
+                        "UNSETTLED_OR_FUTURE_MEMORY_INPUT",
+                        f"{row.outcome_id}: status={row.settlement_status} "
+                        f"exact_eligible={row.exact_eligible} "
+                        f"target={row.target_close_epoch} label={row.label_available_epoch} "
+                        f"cutoff={cutoff_epoch}",
+                    )
+                continue
+            # ``P1-20``: one outcome id is one observation.  An identical
+            # duplicate collapses; a conflicting duplicate is a data integrity
+            # failure (or dropped when the caller explicitly asks for leniency).
+            existing = unique.get(row.outcome_id)
+            if existing is not None:
+                if existing == row:
+                    continue
+                if strict:
+                    raise ContractViolation(
+                        "CONFLICTING_MEMORY_OUTCOME",
+                        f"outcome {row.outcome_id!r} has conflicting duplicate rows",
+                    )
+                continue
+            unique[row.outcome_id] = row
+            eligible.append(row)
         return tuple(eligible)
 
     def evaluate(
@@ -384,7 +400,17 @@ class CanonicalMemoryEngine:
         active_pause = (
             paused_at_epoch
             if paused_at_epoch is not None
-            else self._paused_at_by_channel.get(channel_label)
+            else max(
+                (
+                    value
+                    for value in (
+                        self._paused_at_by_channel.get("all"),
+                        self._paused_at_by_channel.get(channel_label),
+                    )
+                    if value is not None
+                ),
+                default=None,
+            )
         )
         if active_pause is not None:
             post = tuple(
@@ -395,7 +421,14 @@ class CanonicalMemoryEngine:
             )
             post_pairs = len(post)
             post_lift = _mean([row.paired_improvement for row in post]) if post else 0.0
-            if post_pairs >= self.recovery_min_pairs and post_lift > 0.0:
+            post_sessions = len({row.tehran_session_id for row in post})
+            if (
+                post_pairs >= self.recovery_min_pairs
+                and post_lift > 0.0
+                and post_sessions >= min(self.min_sessions, 2)
+            ):
+                # A single-channel evaluation must never clear the global
+                # ``all`` pause; only the channel's own pause is released.
                 self._paused_at_by_channel.pop(channel_label, None)
                 return MemoryDecision(
                     channel=channel_label,
@@ -601,9 +634,21 @@ class StagedSessionCalibrator:
         residuals: list[float] = []
         sessions: set[str] = set()
         eligible_rows = 0
+        unique_rows: dict[str, CalibrationRow] = {}
         for row in tuple(rows):
             if not isinstance(row, CalibrationRow):
                 raise TypeError("rows must be CalibrationRow instances")
+            # ``P1-21``: one ``row_id`` is one OOF observation.
+            existing = unique_rows.get(row.row_id)
+            if existing is not None:
+                if existing == row:
+                    continue
+                raise ContractViolation(
+                    "CONFLICTING_CALIBRATION_ROW",
+                    f"row {row.row_id!r} has conflicting duplicate rows",
+                )
+            unique_rows[row.row_id] = row
+        for row in unique_rows.values():
             if (
                 row.target_close_epoch > cutoff
                 or row.label_available_epoch > cutoff
@@ -650,6 +695,7 @@ class StagedSessionCalibrator:
         horizon_minutes: int,
         venue_state: str,
         regime: str,
+        origin_epoch: int | None = None,
     ) -> CalibrationResult:
         validated = validate_quantiles(quantiles_bps)
         if validated is None:
@@ -660,6 +706,14 @@ class StagedSessionCalibrator:
         for name, value in (("venue_state", venue_state), ("regime", regime)):
             if not isinstance(value, str) or not value:
                 raise ValueError(f"{name} must be a non-empty string")
+        if origin_epoch is not None:
+            _require_int(origin_epoch, "origin_epoch", min_value=0)
+            # ``P1-21``: a calibration fit may never postdate the origin.
+            if fit.fit_cutoff_epoch > origin_epoch:
+                raise ContractViolation(
+                    "FUTURE_CALIBRATION_FIT",
+                    f"fit cutoff {fit.fit_cutoff_epoch} > origin {origin_epoch}",
+                )
         identity = MappingProxyType(dict(validated))
         if not self.is_authorized:
             return CalibrationResult(
@@ -681,11 +735,16 @@ class StagedSessionCalibrator:
                 enabled=True,
             )
         center = float(validated["P50"])
-        input_floor = max(
-            fit.floor_sigma_bps,
-            center - float(validated["P10"]),
-            float(validated["P90"]) - center,
+        # ``P1-21``: the left and right protective tails are independent; a
+        # symmetric floor could let one side shrink after the other is fixed.
+        left_90_floor = max(
+            fit.floor_sigma_bps, center - float(validated["P10"])
         )
+        right_90_floor = max(
+            fit.floor_sigma_bps, float(validated["P90"]) - center
+        )
+        left_25_floor = max(0.0, center - float(validated["P25"]))
+        right_75_floor = max(0.0, float(validated["P75"]) - center)
         if sessions < STAGE2_MIN_SESSIONS:
             scale = max(1.0, fit.global_scale)
             scaled = {
@@ -697,7 +756,12 @@ class StagedSessionCalibrator:
                 session_count=sessions,
                 scale=scale,
                 quantiles_bps=_enforce_floor_and_order(
-                    scaled, center, input_floor
+                    scaled,
+                    center,
+                    left_90_floor,
+                    right_90_floor,
+                    left_25_floor,
+                    right_75_floor,
                 ),
                 enabled=True,
             )
@@ -714,47 +778,47 @@ class StagedSessionCalibrator:
             session_count=sessions,
             scale=scale,
             quantiles_bps=_enforce_floor_and_order(
-                recalibrated, center, input_floor
+                recalibrated,
+                center,
+                left_90_floor,
+                right_90_floor,
+                left_25_floor,
+                right_75_floor,
             ),
             enabled=True,
         )
 
 
 def _enforce_floor_and_order(
-    values: Mapping[str, float], center: float, floor_sigma_bps: float
+    values: Mapping[str, float],
+    center: float,
+    left_90_floor: float,
+    right_90_floor: float,
+    left_25_floor: float = 0.0,
+    right_75_floor: float = 0.0,
 ) -> Mapping[str, float]:
-    """Preserve ``P50``, never shrink below the floor, keep strict ordering."""
+    """Preserve ``P50`` and each protective tail floor independently.
 
-    outer_half = max(center - float(values["P10"]), float(values["P90"]) - center)
-    if outer_half < floor_sigma_bps:
-        if outer_half <= 0.0:
-            values = {
-                "P10": center - floor_sigma_bps,
-                "P25": center - 0.5 * floor_sigma_bps,
-                "P50": center,
-                "P75": center + 0.5 * floor_sigma_bps,
-                "P90": center + floor_sigma_bps,
-            }
-        else:
-            multiplier = floor_sigma_bps / outer_half
-            values = {
-                key: center + multiplier * (float(values[key]) - center)
-                for key in QUANTILE_KEYS
-            }
-    ordered: dict[str, float] = {}
-    previous = -math.inf
-    for key in QUANTILE_KEYS:
-        current = max(float(values[key]), previous)
-        ordered[key] = current
-        previous = current
-    ordered["P50"] = center
-    # Re-sort around the pinned median so ordering survives the pin exactly.
-    lower = sorted(value for key, value in ordered.items() if key in ("P10", "P25"))
-    upper = sorted(value for key, value in ordered.items() if key in ("P75", "P90"))
-    lower = [min(value, center) for value in lower]
-    upper = [max(value, center) for value in upper]
-    ordered["P10"], ordered["P25"] = lower[0], lower[1]
-    ordered["P75"], ordered["P90"] = upper[0], upper[1]
+    ``P10 <= center - left_90_floor`` and ``P90 >= center + right_90_floor``
+    are enforced separately so a widening on one side never hides a collapsed
+    tail on the other; interior quantiles keep ``P10 <= P25 <= P50 <= P75 <=
+    P90`` exactly.
+    """
+
+    p10 = min(float(values["P10"]), center - left_90_floor)
+    p25 = min(float(values["P25"]), center, center - left_25_floor)
+    p75 = max(float(values["P75"]), center, center + right_75_floor)
+    p90 = max(float(values["P90"]), center + right_90_floor)
+    # Keep strict ordering even when the pinned median and a floor collide.
+    p10 = min(p10, p25)
+    p90 = max(p90, p75)
+    ordered = {
+        "P10": p10,
+        "P25": p25,
+        "P50": center,
+        "P75": p75,
+        "P90": p90,
+    }
     return validate_quantiles(ordered) or {}
 
 

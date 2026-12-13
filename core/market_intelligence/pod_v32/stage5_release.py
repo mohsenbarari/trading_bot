@@ -1409,7 +1409,7 @@ def _run_in_memory_pipeline(num_paths: int) -> None:
     combiner = DeskOOFCombiner("BUBBLE")
     fit = combiner.fit(
         rows,
-        fit_cutoff_epoch=_BENCH_ORIGIN_EPOCH,
+        fit_cutoff_epoch=_BENCH_ORIGIN_EPOCH - 600,
         specialists=(SpecialistSpec("eng"),),
     )
     combiner.predict(
@@ -1612,7 +1612,7 @@ def _bubble_combiner_fixture(
     combiner = DeskOOFCombiner("BUBBLE", min_sigma_bps=0.0)
     fit = combiner.fit(
         rows,
-        fit_cutoff_epoch=_BENCH_ORIGIN_EPOCH,
+        fit_cutoff_epoch=_BENCH_ORIGIN_EPOCH - 600,
         specialists=(SpecialistSpec("shift_spec"),),
     )
     signals = {"shift_spec": 9.0}

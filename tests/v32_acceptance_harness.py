@@ -667,10 +667,10 @@ def _check_b0_mr_future_label_leak_blocked() -> None:
     model = v32_baselines.BubbleBaselineMeanReversion()
     records = [
         v32_baselines.BubbleMrRecord(
-            _ORIGIN - 10000, _ORIGIN - 9000, -10.0, 10.0, "session-a"
+            _ORIGIN - 120000, _ORIGIN - 110000, -10.0, 10.0, "session-a"
         ),
         v32_baselines.BubbleMrRecord(
-            _ORIGIN - 5000, _ORIGIN - 4000, -20.0, 20.0, "session-b"
+            _ORIGIN - 100000, _ORIGIN - 95000, -20.0, 20.0, "session-b"
         ),
     ]
     fit_before = model.fit(records, fit_cutoff_epoch=_ORIGIN - 600)
@@ -823,7 +823,7 @@ def _oof_rows(names):
 def _oof_fit(names):
     return v32_oof.DeskOOFCombiner("BUBBLE").fit(
         _oof_rows(names),
-        fit_cutoff_epoch=_ORIGIN + v32_oof.MIN_EMBARGO_SECONDS,
+        fit_cutoff_epoch=_ORIGIN - 600,
         specialists=[
             v32_oof.SpecialistSpec(name, group="abshodeh_offer_patterns")
             for name in names

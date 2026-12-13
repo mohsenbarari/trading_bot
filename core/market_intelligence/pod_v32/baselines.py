@@ -22,6 +22,7 @@ from .clock_calendar import (
 )
 from .contracts import (
     AuthorityKey,
+    ContractViolation,
     DecisionSpec,
     CycleSnapshot,
     PodMessage,
@@ -620,6 +621,13 @@ def _coerce_bubble_row(
     if isinstance(row, SettledBubbleRow):
         return row
     if isinstance(row, Mapping):
+        # ``P1-10``: B0_mr cannot fit mean reversion without a real origin level.
+        if (
+            require_origin
+            and row.get("origin_bubble_bps") is None
+            and row.get("origin_bps") is None
+        ):
+            raise ValueError("origin_bubble_bps is required")
         origin = row.get(
             "origin_bubble_bps", row.get("origin_bps", 0.0)
         )
@@ -631,6 +639,8 @@ def _coerce_bubble_row(
             tehran_session_id=row.get("tehran_session_id"),
         )
     if isinstance(row, (tuple, list)) and len(row) in (3, 4, 5):
+        if require_origin and len(row) == 3:
+            raise ValueError("origin_bubble_bps is required")
         target, label, realized = row[:3]
         origin = row[3] if len(row) >= 4 else 0.0
         session = row[4] if len(row) == 5 else None
@@ -767,7 +777,7 @@ class BubbleBaselineMeanReversion:
         records: Sequence[BubbleMrRecord],
         *,
         fit_cutoff_epoch: int,
-        embargo_seconds: int = 0,
+        embargo_seconds: int = 86400,
     ) -> FrozenB0MrFit:
         """Fit only on rows fully settled at ``fit_cutoff - embargo``."""
 
@@ -777,7 +787,9 @@ class BubbleBaselineMeanReversion:
         usable = sorted(
             (
                 row
-                for row in (_coerce_bubble_row(item) for item in records)
+                for row in (
+                    _coerce_bubble_row(item, require_origin=True) for item in records
+                )
                 if row.target_close_epoch <= effective_cutoff
                 and row.label_available_epoch <= effective_cutoff
             ),
@@ -834,6 +846,13 @@ class BubbleBaselineMeanReversion:
     ) -> BaselineOutput:
         if not isinstance(fit, FrozenB0MrFit):
             raise TypeError("fit must be a FrozenB0MrFit")
+        # ``P1-10``: a fit frozen after the cycle cutoff is a future leak.
+        if fit.fit_cutoff_epoch > cycle.information_cutoff_epoch:
+            raise ContractViolation(
+                "FUTURE_FIT_CUTOFF",
+                f"fit cutoff {fit.fit_cutoff_epoch} > cycle cutoff "
+                f"{cycle.information_cutoff_epoch}",
+            )
         origin = _require_finite(origin_bubble_bps, "origin_bubble_bps")
         cap = self.cap_bps if cap_bps is None else _require_finite(cap_bps, "cap_bps")
         if cap <= 0.0:

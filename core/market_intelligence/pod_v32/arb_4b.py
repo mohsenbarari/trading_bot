@@ -56,6 +56,10 @@ PASSIVE_FAMILY_ID = "p2_shadow_price_anchor"
 PASSIVE_FAMILY_MEMBERS = ("p2_shadow", "price_anchor")
 COMMITTEE_CAPABILITY = "committee_exposure"
 BLIND_PROMPT_VERSION = "v32-blind-1"
+# ``P1-18``: the only venue states a blind pass-1 packet may carry.
+ALLOWED_BLIND_VENUE_STATES = frozenset(
+    {"OPEN", "CLOSED", "EARLY_CLOSE", "REOPEN_TRANSITION", "PRE_OPEN", "UNKNOWN"}
+)
 
 BLIND_FORBIDDEN_TOKENS: tuple[str, ...] = (
     "quant_core_4a",
@@ -251,6 +255,12 @@ class BlindObservationPacket:
                 )
             if not isinstance(state, str) or not state:
                 raise ValueError("venue state must be a non-empty string")
+            if state not in ALLOWED_BLIND_VENUE_STATES:
+                raise ContractViolation(
+                    "BLIND_INVALID_VENUE_STATE",
+                    f"venue {venue!r} state {state!r} is not in "
+                    f"{sorted(ALLOWED_BLIND_VENUE_STATES)}",
+                )
         object.__setattr__(
             self, "venue_states", MappingProxyType(dict(sorted(states.items())))
         )
@@ -445,7 +455,11 @@ class FactorShiftProposal:
         _require_int(self.emitted_epoch, "emitted_epoch", min_value=0)
         _require_int(self.consumed_epoch, "consumed_epoch", min_value=0)
         target = self.target_factor.upper()
-        if target not in _FACTOR_KEYS and target not in _DIRECT_ABSHODEH_TOKENS:
+        if (
+            target not in _FACTOR_KEYS
+            and target not in _DIRECT_ABSHODEH_TOKENS
+            and target != "MULTI"
+        ):
             raise ContractViolation(
                 "UNKNOWN_FACTOR_TARGET", f"target_factor {target!r} is not a factor"
             )
@@ -514,7 +528,13 @@ class Validated4BProposal:
     is_nonzero: bool
 
 
-def _evidence_observed_epoch(entry: Any) -> int | None:
+def _evidence_observed_epoch(entry: Any) -> int:
+    """Fail-closed proof that incremental evidence was observed in time."""
+
+    if entry is None:
+        raise ContractViolation(
+            "UNVERIFIED_INCREMENTAL_EVIDENCE", "evidence entry is missing"
+        )
     if isinstance(entry, bool):
         raise ContractViolation(
             "UNVERIFIED_INCREMENTAL_EVIDENCE", "evidence entry is a bool"
@@ -523,11 +543,14 @@ def _evidence_observed_epoch(entry: Any) -> int | None:
         return entry
     if isinstance(entry, Mapping):
         value = entry.get("observed_epoch")
-        return (
-            None if value is None else _require_int(value, "observed_epoch", min_value=0)
+    else:
+        value = getattr(entry, "observed_epoch", None)
+    if value is None:
+        raise ContractViolation(
+            "UNVERIFIED_INCREMENTAL_EVIDENCE",
+            "evidence entry has no observed_epoch proof",
         )
-    value = getattr(entry, "observed_epoch", None)
-    return None if value is None else _require_int(value, "observed_epoch", min_value=0)
+    return _require_int(value, "observed_epoch", min_value=0)
 
 
 def validate_4b_proposal(
@@ -572,6 +595,11 @@ def validate_4b_proposal(
             "PREMATURE_READ",
             f"consumed {proposal.consumed_epoch} < origin {decision.origin_close_epoch}",
         )
+    if proposal.consumed_epoch < proposal.emitted_epoch:
+        raise ContractViolation(
+            "PREMATURE_READ",
+            f"consumed {proposal.consumed_epoch} < emitted {proposal.emitted_epoch}",
+        )
     if proposal.directs_abshodeh():
         raise ContractViolation(
             "DIRECT_ABSHODEH_SHIFT_FORBIDDEN",
@@ -582,6 +610,14 @@ def validate_4b_proposal(
             raise ContractViolation(
                 "UNKNOWN_FACTOR_TARGET", f"factor key {key!r} is not allowlisted"
             )
+    if proposal.target_factor != "MULTI":
+        for key, value in proposal.factor_shifts_bps.items():
+            if abs(value) > 0.0 and key != proposal.target_factor:
+                raise ContractViolation(
+                    "FACTOR_TARGET_MISMATCH",
+                    f"shift key {key!r} does not match target "
+                    f"{proposal.target_factor!r}",
+                )
     shifts = proposal.normalized_shifts()
     is_nonzero = any(abs(value) > 0.0 for value in shifts.values())
     if is_nonzero:
@@ -599,7 +635,7 @@ def validate_4b_proposal(
             observed = _evidence_observed_epoch(
                 verified_evidence_registry[evidence_id]
             )
-            if observed is not None and observed > cycle.information_cutoff_epoch:
+            if observed > cycle.information_cutoff_epoch:
                 raise ContractViolation(
                     "UNVERIFIED_INCREMENTAL_EVIDENCE",
                     f"evidence {evidence_id!r} observed {observed} > cutoff "
@@ -679,15 +715,24 @@ def _simulate_with_shift(
         raise ContractViolation(
             "MISSING_FACTOR_PATHS", "4A result has no retained factor paths"
         )
+    # ``P0-07``: the explicit 4B shift is additive on top of the factor shift
+    # the consumed 4A ensemble already carried.
+    base = ensemble.factor_shift
+    combined = FactorShift(
+        xau_total_bps=base.xau_total_bps + shift.xau_total_bps,
+        herat_total_bps=base.herat_total_bps + shift.herat_total_bps,
+        bubble_total_bps=base.bubble_total_bps + shift.bubble_total_bps,
+    )
     return simulate_trajectory_ensemble(
         result_4a.origin,
         ensemble.masks,
         ensemble.curve,
         innovations,
         cycle_id=result_4a.cycle_id,
-        factor_shift=shift,
+        factor_shift=combined,
         barrier_upper_bps=ensemble.barrier_upper_bps,
         barrier_lower_bps=ensemble.barrier_lower_bps,
+        desk_step_drifts=ensemble.desk_step_drifts,
     )
 
 
@@ -761,6 +806,14 @@ def recompose_4b_factor_only(
         validated.common_cause_id is not None
         and validated.common_cause_id in result_4a.applied_common_cause_ids
     )
+    # ``P0-08``: direct recomposition may never resurrect a locked abstention.
+    if result_4a.is_abstained:
+        return _preserved_recomposition(
+            result_4a,
+            proposal,
+            reason=result_4a.abstain_reason or LOCK_CONFLICT_ABSTAIN,
+            already_applied=already_applied,
+        )
     if not result_4a.has_factor_paths:
         return _preserved_recomposition(
             result_4a,
@@ -842,6 +895,21 @@ def recompose_4b_factor_only(
                     for key in QUANTILE_KEYS
                 }
             horizon_quantiles[horizon] = calibrated.apply(raw_q)
+        # ``P0-08``: a calibrator must never push the median past the
+        # collective horizon cap relative to the consumed 4A median.
+        if (
+            enforce_collective_caps
+            and abs(
+                horizon_quantiles[horizon]["P50"] - p50_4a[horizon]
+            )
+            > COLLECTIVE_CAPS_BPS[horizon] + 1e-9
+        ):
+            raise ContractViolation(
+                "POST_CALIBRATION_CAP_BREACH",
+                f"{horizon}m median drift "
+                f"{abs(horizon_quantiles[horizon]['P50'] - p50_4a[horizon])} "
+                f"> cap {COLLECTIVE_CAPS_BPS[horizon]}",
+            )
     p50_after = {horizon: horizon_quantiles[horizon]["P50"] for horizon in horizons}
     cap_violations = {
         horizon: abs(p50_after[horizon] - p50_4a[horizon]) for horizon in horizons
@@ -898,6 +966,12 @@ class IsolatedCommitteeWorkspace:
         self._trust_caps: dict[str, float] = {}
         self._trust_weights: dict[str, float] = {}
         self._prompt_registry: dict[str, bytes] = {}
+        # ``P0-08``: accepted proposals survive a repeated committee invocation
+        # on the same workspace (idempotent replay without double charging).
+        self._accepted_proposals: dict[
+            tuple[str, str], tuple[FactorShiftProposal, Validated4BProposal]
+        ] = {}
+        self._consumed_evidence: dict[str, set[str]] = {}
         self.cache_store = IsolatedCacheStore()
 
     @property
@@ -965,7 +1039,36 @@ class IsolatedCommitteeWorkspace:
         value = _require_finite(cap, "trust cap")
         if not 0.0 <= value <= 1.0:
             raise ValueError("trust cap must be within [0, 1]")
-        self._trust_caps.setdefault(node, value)
+        # ``P0-08``: a tighter later cap overwrites a looser earlier one and
+        # clamps any already-set weight so trust can only decay.
+        self._trust_caps[node] = value
+        if node in self._trust_weights:
+            self._trust_weights[node] = min(self._trust_weights[node], value)
+
+    def remember_accepted(
+        self,
+        cycle_id: str,
+        proposal: "FactorShiftProposal",
+        validated: "Validated4BProposal",
+    ) -> None:
+        self._accepted_proposals[(cycle_id, proposal.proposal_id)] = (
+            proposal,
+            validated,
+        )
+
+    def accepted_proposal(
+        self, cycle_id: str, proposal_id: str
+    ) -> tuple["FactorShiftProposal", "Validated4BProposal"] | None:
+        return self._accepted_proposals.get((cycle_id, proposal_id))
+
+    def record_consumed_evidence(
+        self, cycle_id: str, evidence_ids: Iterable[str]
+    ) -> None:
+        bucket = self._consumed_evidence.setdefault(cycle_id, set())
+        bucket.update(evidence_ids)
+
+    def consumed_evidence(self, cycle_id: str) -> frozenset[str]:
+        return frozenset(self._consumed_evidence.get(cycle_id, ()))
 
     def set_weight(self, node: str, weight: float) -> float:
         if not isinstance(node, str) or not node:
@@ -1103,7 +1206,7 @@ def _aggregate_proposals(
         decision_id=decision_id,
         emitted_epoch=emitted,
         consumed_epoch=consumed,
-        target_factor="XAU",
+        target_factor="MULTI",
         factor_shifts_bps=totals,
         incremental_evidence_ids=tuple(sorted(evidence)) if nonzero else (),
         branch="catalyst" if branch != BRANCH_CRITIC else "critic",
@@ -1162,12 +1265,15 @@ def _build_committee_message(
     quantiles: Mapping[str, float],
     common_cause_ids: Sequence[str],
     masks: VenueStepMasks | None = None,
+    emitted_epoch: int | None = None,
+    parent_ids: Sequence[str] = (),
 ) -> PodMessage:
     from .contracts import AuthorityKey
 
     tehran_open = masks.tehran_open[0] if masks is not None else True
     herat_open = masks.herat_open[0] if masks is not None else True
     xau_open = masks.xau_open[0] if masks is not None else True
+    emitted = decision.origin_close_epoch if emitted_epoch is None else emitted_epoch
     venue_token = lambda open_: "OPEN" if open_ else "CLOSED"
     authority = AuthorityKey(
         source="POD_4B",
@@ -1190,8 +1296,8 @@ def _build_committee_message(
         cycle_id=cycle.cycle_id,
         decision_id=decision.decision_id,
         authority_key=authority,
-        emitted_epoch=decision.origin_close_epoch,
-        first_readable_epoch=decision.origin_close_epoch,
+        emitted_epoch=emitted,
+        first_readable_epoch=emitted,
         expiry_epoch=decision.target_close_epoch,
         model_available=True,
         units="bps",
@@ -1204,6 +1310,7 @@ def _build_committee_message(
             ("center",), declared_capabilities=("center",)
         ),
         quantiles_bps=dict(quantiles),
+        parent_ids=tuple(parent_ids),
         common_cause_ids=tuple(common_cause_ids),
     )
 
@@ -1296,6 +1403,23 @@ def run_4b_committee(
             blind_requests=(),
         )
 
+    # ``P0-08``: committee exposure alone can never move a numeric distribution.
+    if not capabilities.has("center"):
+        rejected = tuple(
+            ProposalRejection(item.proposal_id, "CENTER_CAPABILITY_MISSING")
+            for item in proposals
+        )
+        return _preserved_committee(
+            result_4a,
+            cycle,
+            workspace,
+            permission_applied=False,
+            rejected=rejected,
+            lock_events=(),
+            passive=None,
+            blind_requests=(),
+        )
+
     guard = PassiveFamilyGuard(tuple(sorted(capabilities.effective_permissions)))
     passive = (
         guard.observe(passive_family_forecasts)
@@ -1331,6 +1455,14 @@ def run_4b_committee(
                 "WRONG_CYCLE_REPLAY",
                 f"blind packet cycle {packet.cycle_id!r} != {cycle.cycle_id!r}",
             )
+        # ``P1-18``: a blind packet stamped after the information cutoff is a
+        # direct future leak into pass-1.
+        if packet.as_of_epoch > cycle.information_cutoff_epoch:
+            raise ContractViolation(
+                "BLIND_FUTURE_PACKET",
+                f"packet as_of {packet.as_of_epoch} > cutoff "
+                f"{cycle.information_cutoff_epoch}",
+            )
         request = build_blind_pass1_request(packet)
         workspace.register_prompt(request)
         blind_requests.append(request)
@@ -1362,7 +1494,10 @@ def run_4b_committee(
                 message,
                 decision,
                 cycle,
-                consumed_epoch=decision.origin_close_epoch,
+                # ``P0-08``: validation must follow the real readability time.
+                consumed_epoch=max(
+                    decision.origin_close_epoch, message.first_readable_epoch
+                ),
                 consumer_node=f"{consumer_node}_input",
             )
         )
@@ -1371,37 +1506,31 @@ def run_4b_committee(
     rejected: list[ProposalRejection] = []
     already_applied: set[str] = set()
     applied_causes: set[str] = set(result_4a.applied_common_cause_ids)
-    for proposal in proposals:
-        if not isinstance(proposal, FactorShiftProposal):
-            raise TypeError("proposals must be FactorShiftProposal instances")
-        if not workspace.register_retry(f"proposal:{proposal.proposal_id}"):
-            continue
-        workspace.charge_call()
-        try:
-            validated = validate_4b_proposal(
-                proposal,
-                cycle=cycle,
-                decisions=decision_map,
-                verified_evidence_registry=verified_evidence_registry,
-            )
-        except ContractViolation as exc:
-            rejected.append(
-                ProposalRejection(proposal.proposal_id, exc.code, exc.detail)
-            )
-            continue
+    used_evidence: set[str] = set()
+    seen_in_call: set[str] = set()
+
+    def _with_live_trust(
+        proposal: FactorShiftProposal, raw: Validated4BProposal
+    ) -> Validated4BProposal:
+        # ``P0-08``: re-evaluate the live workspace weight on every replay so a
+        # decayed-trust node can never keep a stale committee multiplier.
         trust_mult = workspace.effective_weight_for(
             proposal.proposal_id, proposal.branch
         )
-        effective_weight = validated.committee_weight * trust_mult
-        validated = Validated4BProposal(
-            proposal_id=validated.proposal_id,
-            shifts_bps=validated.shifts_bps,
-            incremental_evidence_ids=validated.incremental_evidence_ids,
-            common_cause_id=validated.common_cause_id,
-            branch=validated.branch,
+        effective_weight = raw.committee_weight * trust_mult
+        return Validated4BProposal(
+            proposal_id=raw.proposal_id,
+            shifts_bps=raw.shifts_bps,
+            incremental_evidence_ids=raw.incremental_evidence_ids,
+            common_cause_id=raw.common_cause_id,
+            branch=raw.branch,
             committee_weight=effective_weight,
-            is_nonzero=validated.is_nonzero and effective_weight > 0.0,
+            is_nonzero=raw.is_nonzero and effective_weight > 0.0,
         )
+
+    def _record_acceptance(
+        proposal: FactorShiftProposal, validated: Validated4BProposal
+    ) -> None:
         validated_pairs.append((proposal, validated))
         if validated.common_cause_id is not None:
             if validated.common_cause_id in result_4a.applied_common_cause_ids:
@@ -1422,6 +1551,64 @@ def run_4b_committee(
                 },
             )
         )
+
+    for proposal in proposals:
+        if not isinstance(proposal, FactorShiftProposal):
+            raise TypeError("proposals must be FactorShiftProposal instances")
+        if proposal.proposal_id in seen_in_call:
+            # Duplicate occurrence inside one call: keep only the first.
+            continue
+        seen_in_call.add(proposal.proposal_id)
+        if not workspace.register_retry(
+            f"proposal:{cycle.cycle_id}:{proposal.proposal_id}"
+        ):
+            stored = workspace.accepted_proposal(cycle.cycle_id, proposal.proposal_id)
+            if stored is None:
+                continue
+            stored_proposal, raw_validated = stored
+            used_evidence.update(raw_validated.incremental_evidence_ids)
+            _record_acceptance(
+                stored_proposal, _with_live_trust(stored_proposal, raw_validated)
+            )
+            continue
+        workspace.charge_call()
+        try:
+            raw_validated = validate_4b_proposal(
+                proposal,
+                cycle=cycle,
+                decisions=decision_map,
+                verified_evidence_registry=verified_evidence_registry,
+            )
+        except ContractViolation as exc:
+            rejected.append(
+                ProposalRejection(proposal.proposal_id, exc.code, exc.detail)
+            )
+            continue
+        validated = _with_live_trust(proposal, raw_validated)
+        if validated.is_nonzero:
+            # ``P0-08``: incremental evidence may fund exactly one accepted
+            # proposal per cycle (including across separate committee calls); a
+            # later proposal reusing only consumed evidence is rejected.
+            prior_consumed = workspace.consumed_evidence(cycle.cycle_id)
+            fresh = [
+                evidence_id
+                for evidence_id in validated.incremental_evidence_ids
+                if evidence_id not in used_evidence
+                and evidence_id not in prior_consumed
+            ]
+            if not fresh:
+                rejected.append(
+                    ProposalRejection(
+                        proposal.proposal_id, "DUPLICATE_INCREMENTAL_EVIDENCE"
+                    )
+                )
+                continue
+            used_evidence.update(validated.incremental_evidence_ids)
+            workspace.record_consumed_evidence(
+                cycle.cycle_id, validated.incremental_evidence_ids
+            )
+        workspace.remember_accepted(cycle.cycle_id, proposal, raw_validated)
+        _record_acceptance(proposal, validated)
 
     decision_list = sorted(decision_map)
     anchor_decision = decision_map[decision_list[0]]
@@ -1500,21 +1687,42 @@ def run_4b_committee(
 
     messages: dict[int, PodMessage] = {}
     ensemble_masks = result_4a.ensemble.masks if result_4a.ensemble is not None else None
+    input_readables = [
+        message.first_readable_epoch for message in result_4a.messages.values()
+    ]
+    proposal_consumed = [
+        proposal.consumed_epoch for proposal, _ in validated_pairs
+    ]
     for horizon in sorted(final_quantiles):
         decision = decision_map[horizon]
+        # ``P0-08``: the 4B message may not be readable before any input it
+        # actually consumed, and never after the decision deadline.
+        emitted = min(
+            decision.decision_deadline_epoch,
+            max([decision.origin_close_epoch, *input_readables, *proposal_consumed]),
+        )
+        parent = (
+            (result_4a.messages[horizon].artifact_id,)
+            if horizon in result_4a.messages
+            else ()
+        )
         message = _build_committee_message(
             cycle=cycle,
             decision=decision,
             quantiles=final_quantiles[horizon],
             common_cause_ids=tuple(sorted(applied_causes)),
             masks=ensemble_masks,
+            emitted_epoch=emitted,
+            parent_ids=parent,
         )
         consumption.append(
             validate_message_for_decision(
                 message,
                 decision,
                 cycle,
-                consumed_epoch=decision.origin_close_epoch,
+                consumed_epoch=max(
+                    decision.origin_close_epoch, message.first_readable_epoch
+                ),
                 consumer_node=f"{consumer_node}_selfcheck",
             )
         )

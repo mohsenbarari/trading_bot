@@ -872,7 +872,7 @@ class V32Stage2PillarsAndOOFTests(unittest.TestCase):
         combiner = oc.DeskOOFCombiner("BUBBLE")
         fit = combiner.fit(
             make_training_rows(names),
-            fit_cutoff_epoch=ORIGIN + EMBARGO,
+            fit_cutoff_epoch=CUTOFF,
             specialists=[oc.SpecialistSpec(name, group=group) for name in names],
         )
         return combiner, fit
@@ -942,6 +942,215 @@ class V32Stage2PillarsAndOOFTests(unittest.TestCase):
         self.assertEqual(result.routing, oc.ROUTING_ABSTAIN)
         self.assertFalse(result.message.predicts_abshodeh_return)
         self.assertEqual(result.message.quantiles_bps["P50"], 10.0)
+
+    def test_oof_multi_signal_clone_and_correlated_clone_invariance(self):
+        base_rows = [
+            oc.SpecialistTrainingRow(500000, 500100, 0.0, 2.0, {"b": 3.0, "z": 4.0}),
+            oc.SpecialistTrainingRow(600000, 600100, 0.0, -1.0, {"b": -2.0, "z": 1.0}),
+            oc.SpecialistTrainingRow(700000, 700100, 0.0, 3.0, {"b": 5.0, "z": -6.0}),
+        ]
+        clone_rows = [
+            oc.SpecialistTrainingRow(
+                500000, 500100, 0.0, 2.0, {"b": 3.0, "z": 4.0, "a": 4.0}
+            ),
+            oc.SpecialistTrainingRow(
+                600000, 600100, 0.0, -1.0, {"b": -2.0, "z": 1.0, "a": 1.0}
+            ),
+            oc.SpecialistTrainingRow(
+                700000, 700100, 0.0, 3.0, {"b": 5.0, "z": -6.0, "a": -6.0}
+            ),
+        ]
+        correlated_rows = [
+            oc.SpecialistTrainingRow(
+                500000, 500100, 0.0, 2.0, {"b": 3.0, "z": 4.0, "c": 6.0}
+            ),
+            oc.SpecialistTrainingRow(
+                600000, 600100, 0.0, -1.0, {"b": -2.0, "z": 1.0, "c": 1.5}
+            ),
+            oc.SpecialistTrainingRow(
+                700000, 700100, 0.0, 3.0, {"b": 5.0, "z": -6.0, "c": -9.0}
+            ),
+        ]
+        specs = [
+            oc.SpecialistSpec("b", group="abshodeh_offer_patterns"),
+            oc.SpecialistSpec("z", group="framing_news"),
+            oc.SpecialistSpec("a", group="framing_news"),
+            oc.SpecialistSpec("c", group="framing_news"),
+        ]
+        combiner = oc.DeskOOFCombiner("BUBBLE")
+        fit_bz = combiner.fit(
+            base_rows,
+            fit_cutoff_epoch=CUTOFF,
+            specialists=[spec for spec in specs if spec.name in ("b", "z")],
+        )
+        fit_bza = combiner.fit(
+            clone_rows,
+            fit_cutoff_epoch=CUTOFF,
+            specialists=[spec for spec in specs if spec.name in ("b", "z", "a")],
+        )
+        fit_with_correlated = combiner.fit(
+            correlated_rows,
+            fit_cutoff_epoch=CUTOFF,
+            specialists=[spec for spec in specs if spec.name in ("b", "z", "c")],
+        )
+        # ``P1-08``: an exact clone joins the cluster and changes nothing.
+        self.assertEqual(
+            fit_bza.cluster_for("a").cluster_id,
+            fit_bza.cluster_for("z").cluster_id,
+        )
+        # ...and a perfectly correlated affine clone (a=1.5·z) joins too.
+        self.assertEqual(
+            fit_with_correlated.cluster_for("c").cluster_id,
+            fit_with_correlated.cluster_for("z").cluster_id,
+        )
+        without_clone = combiner.predict(
+            fit_bz,
+            origin_epoch=ORIGIN,
+            baseline_p50_bps=10.0,
+            baseline_sigma_bps=12.0,
+            specialist_signals={"b": 1.0, "z": 2.0},
+            cycle=make_cycle(),
+            decision=make_decision(),
+        )
+        with_clone = combiner.predict(
+            fit_bza,
+            origin_epoch=ORIGIN,
+            baseline_p50_bps=10.0,
+            baseline_sigma_bps=12.0,
+            specialist_signals={"b": 1.0, "z": 2.0, "a": 2.0},
+            cycle=make_cycle(),
+            decision=make_decision(),
+        )
+        same_fit_clone = combiner.predict(
+            fit_bza,
+            origin_epoch=ORIGIN,
+            baseline_p50_bps=10.0,
+            baseline_sigma_bps=12.0,
+            specialist_signals={"b": 1.0, "z": 2.0},
+            cycle=make_cycle(),
+            decision=make_decision(),
+        )
+        for other in (with_clone, same_fit_clone):
+            self.assertEqual(other.p50_bps, without_clone.p50_bps)
+            self.assertEqual(other.sigma_bps, without_clone.sigma_bps)
+            self.assertEqual(other.confidence, without_clone.confidence)
+            self.assertEqual(other.routing, without_clone.routing)
+        # Distinct zero-variance constants must stay in separate clusters.
+        constant_fit = combiner.fit(
+            [
+                oc.SpecialistTrainingRow(500000, 500100, 0.0, 3.0, {"p": 1.0, "q": 2.0}),
+                oc.SpecialistTrainingRow(600000, 600100, 0.0, 3.0, {"p": 1.0, "q": 2.0}),
+            ],
+            fit_cutoff_epoch=CUTOFF,
+            specialists=[
+                oc.SpecialistSpec("p", group="g_p"),
+                oc.SpecialistSpec("q", group="g_q"),
+            ],
+        )
+        self.assertEqual(len(constant_fit.clusters), 2)
+
+    def test_oof_strict_bool_deny_by_default_unknown_ignored_and_full_baseline_restore(self):
+        rows = [
+            oc.SpecialistTrainingRow(500000, 500100, 0.0, 4.0, {"solo": 4.0}),
+            oc.SpecialistTrainingRow(600000, 600100, 0.0, 2.0, {"solo": 2.0}),
+        ]
+        combiner = oc.DeskOOFCombiner("BUBBLE")
+        fit = combiner.fit(
+            rows,
+            fit_cutoff_epoch=CUTOFF,
+            specialists=[oc.SpecialistSpec("solo", group="solo_group")],
+        )
+        common = dict(
+            origin_epoch=ORIGIN,
+            baseline_p50_bps=10.0,
+            baseline_sigma_bps=1.0,
+            cycle=make_cycle(),
+            decision=make_decision(),
+        )
+        # ``P1-09``: authorization is a real bool, never a truthy string.
+        with self.assertRaises(TypeError):
+            combiner.predict(
+                fit,
+                specialist_signals={"solo": 4.0},
+                authorized={"solo": "false"},
+                **common,
+            )
+        # An unknown injected name never gains authority, and its value is inert.
+        baseline = combiner.predict(fit, specialist_signals={"solo": 4.0}, **common)
+        alien = combiner.predict(
+            fit,
+            specialist_signals={"solo": 4.0, "alien": 999.0},
+            **common,
+        )
+        self.assertEqual(alien.authority_count, 1)
+        self.assertEqual(alien.p50_bps, baseline.p50_bps)
+        self.assertEqual(alien.sigma_bps, baseline.sigma_bps)
+        # Explicit authorization is deny-by-default: an empty map restores the
+        # exact baseline median, sigma, scale and routing.
+        restored = combiner.predict(
+            fit,
+            specialist_signals={"solo": 4.0},
+            authorized={},
+            **common,
+        )
+        self.assertEqual(restored.p50_bps, 10.0)
+        self.assertEqual(restored.sigma_bps, 1.0)
+        self.assertEqual(restored.residual_sum_bps, 0.0)
+        self.assertEqual(restored.c_d_bps, 0.0)
+        self.assertEqual(restored.authority_count, 0)
+        self.assertEqual(restored.routing, oc.ROUTING_ABSTAIN)
+        self.assertEqual(restored.message.quantiles_bps["P50"], 10.0)
+        self.assertEqual(
+            restored.message.quantiles_bps["P90"],
+            10.0 + 1.2815515655446004 * 1.0,
+        )
+        disabled = combiner.predict(
+            fit,
+            specialist_signals={"solo": 4.0},
+            removals=("solo",),
+            deletion_mode=oc.DISABLE_FINAL_RESIDUAL_ONLY,
+            **common,
+        )
+        self.assertEqual(disabled.p50_bps, 10.0)
+        self.assertEqual(disabled.sigma_bps, 1.0)
+        self.assertEqual(disabled.authority_count, 0)
+        # A fit frozen after the cycle cutoff cannot be evaluated.
+        future_fit = combiner.fit(
+            rows,
+            fit_cutoff_epoch=ORIGIN,
+            specialists=[oc.SpecialistSpec("solo", group="solo_group")],
+        )
+        with self.assertRaises(ContractViolation) as caught:
+            combiner.predict(
+                future_fit, specialist_signals={"solo": 4.0}, **common
+            )
+        self.assertEqual(caught.exception.code, "FUTURE_FIT_CUTOFF")
+        # Rows whose model arrived after the target (or whose training ended
+        # after the target) are not trainable.
+        leaky = [
+            oc.SpecialistTrainingRow(
+                500000,
+                500100,
+                0.0,
+                4.0,
+                {"solo": 4.0},
+                model_available_epoch=CUTOFF,
+            ),
+            oc.SpecialistTrainingRow(
+                600000,
+                600100,
+                0.0,
+                2.0,
+                {"solo": 2.0},
+                train_end_epoch=600101,
+            ),
+        ]
+        leaky_fit = combiner.fit(
+            leaky,
+            fit_cutoff_epoch=CUTOFF,
+            specialists=[oc.SpecialistSpec("solo", group="solo_group")],
+        )
+        self.assertEqual(leaky_fit.training_rows, 0)
 
     def test_oof_embargo_enforced(self):
         combiner = oc.DeskOOFCombiner("BUBBLE")
@@ -1082,7 +1291,7 @@ class V32Stage2PillarsAndOOFTests(unittest.TestCase):
         combiner = oc.DeskOOFCombiner("BUBBLE")
         fit = combiner.fit(
             rows,
-            fit_cutoff_epoch=ORIGIN + EMBARGO,
+            fit_cutoff_epoch=CUTOFF,
             specialists=[oc.SpecialistSpec("clock", is_time=True, participates_in_directional_vote=False)],
         )
         result = combiner.predict(
@@ -1160,7 +1369,7 @@ class V32Stage2PillarsAndOOFTests(unittest.TestCase):
         combiner = oc.DeskOOFCombiner("BUBBLE")
         fit = combiner.fit(
             rows,
-            fit_cutoff_epoch=ORIGIN + EMBARGO,
+            fit_cutoff_epoch=CUTOFF,
             specialists=[
                 oc.SpecialistSpec("bull", group="g_bull"),
                 oc.SpecialistSpec("missing_spec", group="g_miss"),

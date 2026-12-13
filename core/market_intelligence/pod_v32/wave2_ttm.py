@@ -20,12 +20,14 @@ TTM entirely so ``A == C`` and ``B == D`` bit-for-bit across all 48 steps.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
+import dataclasses
 from dataclasses import dataclass
 import math
 from types import MappingProxyType
 from typing import Any
 
 from .arb_4b import (
+    BRANCH_FINAL,
     Committee4BResult,
     FactorShiftProposal,
     recompose_4b_factor_only,
@@ -78,6 +80,10 @@ TTM_LOCAL_FACTOR_CHANNELS = ("BUBBLE", "HERAT", "XAU")
 PREFIX_FORBIDDEN_REASON = "TTM_PREFIX_LEAKAGE"
 FORBIDDEN_LIFT_BENCHMARK = "LEGACY_VS_ZERO_CHANGE"
 MATCHED_LIFT_BASELINE = "MATCHED_NO_CAPABILITY"
+# ``P1-23``: only a real matched ablation may be reported as incremental lift.
+ALLOWED_LIFT_BASELINES = frozenset(
+    {MATCHED_LIFT_BASELINE, "CELL_A_VS_CELL_C", "CELL_B_VS_CELL_D"}
+)
 POLICY_VERSION = "policy-v32-stage4"
 
 _STEP_GRID_FIELDS = (
@@ -468,6 +474,17 @@ class TtmCellResult:
         object.__setattr__(
             self, "quantiles_bps", MappingProxyType(dict(sorted(frozen.items())))
         )
+        if self.committee is not None:
+            # ``P1-22``: one cell has one canonical result; the attached
+            # committee must agree at every horizon or the cell is invalid.
+            for horizon, values in self.quantiles_bps.items():
+                committee_values = self.committee.final_quantiles_bps.get(horizon)
+                if committee_values is None or dict(committee_values) != dict(values):
+                    raise ContractViolation(
+                        "CELL_COMMITTEE_MISMATCH",
+                        f"cell {self.name!r} horizon {horizon}m committee quantiles "
+                        "diverge from the canonical cell result",
+                    )
 
 
 @dataclass(frozen=True)
@@ -613,8 +630,31 @@ def run_ttm_four_cell_comparison(
 
     has_committee = capabilities.has("committee_exposure")
     active_proposals = tuple(proposals) if has_committee else ()
+    # ``P1-22``: run the base committee first, then fold only the accepted
+    # proposals into the canonical cell B so B and its committee cannot diverge.
+    committee_b_raw = run_4b_committee(
+        result_4a=result_a,
+        cycle=cycle,
+        decisions=decisions,
+        proposals=active_proposals,
+        capabilities=capabilities,
+        verified_evidence_registry=registry,
+    )
+    rejected_ids = {
+        item.proposal_id for item in committee_b_raw.rejected_proposals
+    }
+    accepted_proposals: list[FactorShiftProposal] = []
+    seen_proposal_ids: set[str] = set()
+    for proposal in active_proposals:
+        if (
+            proposal.proposal_id in rejected_ids
+            or proposal.proposal_id in seen_proposal_ids
+        ):
+            continue
+        seen_proposal_ids.add(proposal.proposal_id)
+        accepted_proposals.append(proposal)
     totals, evidence = _aggregate_4b_shift(
-        active_proposals, cycle=cycle, decisions=decisions, registry=registry
+        accepted_proposals, cycle=cycle, decisions=decisions, registry=registry
     )
     nonzero = any(abs(value) > 0.0 for value in totals.values())
     anchor = decisions[sorted(decisions)[0]]
@@ -624,7 +664,7 @@ def run_ttm_four_cell_comparison(
         decision_id=anchor.decision_id,
         emitted_epoch=anchor.origin_close_epoch,
         consumed_epoch=anchor.origin_close_epoch,
-        target_factor="XAU",
+        target_factor="MULTI",
         factor_shifts_bps=dict(totals) if nonzero else {},
         incremental_evidence_ids=evidence if nonzero else (),
         branch="catalyst",
@@ -707,24 +747,57 @@ def run_ttm_four_cell_comparison(
             for key in QUANTILE_KEYS
         }
 
-    d_quantiles = {
-        horizon: (
-            dict(result_c.horizon_quantiles_bps[horizon])
-            if result_c.is_abstained
-            else _widen(d_ensemble.horizon(horizon).quantiles_bps)
-        )
-        for horizon in sorted(decisions)
+    exact_b = {
+        horizon: dict(values)
+        for horizon, values in recomposed_b.horizon_quantiles_bps.items()
     }
+    d_quantiles: dict[int, Mapping[str, float]] = {}
+    for horizon in sorted(decisions):
+        if horizon in (30, 60):
+            # ``P1-22``: the frozen prefix makes D's short horizons identical
+            # to the canonical cell B, never a re-derived approximation.
+            d_quantiles[horizon] = dict(exact_b[horizon])
+        elif result_c.is_abstained:
+            d_quantiles[horizon] = dict(
+                result_c.horizon_quantiles_bps[horizon]
+            )
+        else:
+            d_quantiles[horizon] = _widen(
+                d_ensemble.horizon(horizon).quantiles_bps
+            )
 
-    committee_b = run_4b_committee(
-        result_4a=result_a,
-        cycle=cycle,
-        decisions=decisions,
-        proposals=active_proposals,
-        capabilities=capabilities,
-        verified_evidence_registry=registry,
-    )
-    committee_d = run_4b_committee(
+    def _committee_with_quantiles(
+        committee: Committee4BResult,
+        quantiles: Mapping[int, Mapping[str, float]],
+    ) -> Committee4BResult:
+        frozen_quantiles = MappingProxyType(
+            {h: MappingProxyType(dict(q)) for h, q in sorted(quantiles.items())}
+        )
+        return dataclasses.replace(
+            committee,
+            final_quantiles_bps=frozen_quantiles,
+            branches=MappingProxyType(
+                {**dict(committee.branches), BRANCH_FINAL: frozen_quantiles}
+            ),
+            messages=MappingProxyType(
+                {
+                    h: dataclasses.replace(
+                        message,
+                        quantiles_bps=MappingProxyType(dict(quantiles[h])),
+                    )
+                    for h, message in sorted(committee.messages.items())
+                }
+            ),
+        )
+
+    committee_b = committee_b_raw
+    if any(
+        dict(committee_b_raw.final_quantiles_bps.get(horizon, {}))
+        != dict(exact_b[horizon])
+        for horizon in exact_b
+    ):
+        committee_b = _committee_with_quantiles(committee_b_raw, exact_b)
+    committee_d_raw = run_4b_committee(
         result_4a=result_c,
         cycle=cycle,
         decisions=decisions,
@@ -732,6 +805,7 @@ def run_ttm_four_cell_comparison(
         capabilities=capabilities,
         verified_evidence_registry=registry,
     )
+    committee_d = _committee_with_quantiles(committee_d_raw, d_quantiles)
 
     def cell(
         name: str,
@@ -815,14 +889,31 @@ class HorizonScoreSample:
     bps_mae: float
     energy_score: float
     winkler: float
+    origin_epoch: int | None = None
+    horizon_minutes: int | None = None
+    model_version: str | None = None
+    capability_tag: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.sample_id, str) or not self.sample_id:
             raise ValueError("sample_id must be a non-empty string")
-        for name in ("toman_mae", "bps_mae", "energy_score", "winkler"):
-            object.__setattr__(
-                self, name, _require_finite(getattr(self, name), name)
-            )
+        # ``P1-23``: a loss can never be negative; a sign flip must fail closed.
+        for name in ("toman_mae", "bps_mae", "winkler"):
+            value = _require_finite(getattr(self, name), name)
+            if value < 0.0:
+                raise ValueError(f"{name} must be >= 0")
+            object.__setattr__(self, name, value)
+        object.__setattr__(
+            self, "energy_score", _require_finite(self.energy_score, "energy_score")
+        )
+        for name in ("origin_epoch", "horizon_minutes"):
+            value = getattr(self, name)
+            if value is not None:
+                _require_int(value, name, min_value=0)
+        for name in ("model_version", "capability_tag"):
+            value = getattr(self, name)
+            if value is not None and (not isinstance(value, str) or not value):
+                raise ValueError(f"{name} must be None or a non-empty string")
 
 
 @dataclass(frozen=True)
@@ -861,10 +952,17 @@ def evaluate_challenger_incremental_lift(
 
     if not isinstance(baseline, str) or not baseline:
         raise ValueError("baseline must be a non-empty string")
-    if baseline.strip().upper() == FORBIDDEN_LIFT_BENCHMARK:
+    normalized_baseline = baseline.strip().upper()
+    if normalized_baseline == FORBIDDEN_LIFT_BENCHMARK:
         raise ContractViolation(
             "INVALID_LIFT_BENCHMARK",
             "legacy-vs-zero-change is not a matched capability ablation",
+        )
+    if normalized_baseline not in ALLOWED_LIFT_BASELINES:
+        raise ContractViolation(
+            "INVALID_LIFT_BENCHMARK",
+            f"{baseline!r} is not a registered matched lift baseline "
+            f"{sorted(ALLOWED_LIFT_BASELINES)}",
         )
     candidate_rows = tuple(candidate)
     if not candidate_rows:
@@ -881,9 +979,17 @@ def evaluate_challenger_incremental_lift(
             "INVALID_LIFT_BENCHMARK",
             f"unpaired sample counts {len(candidate_rows)}!={len(control_rows)}",
         )
-    for row in candidate_rows + control_rows:
-        if not isinstance(row, HorizonScoreSample):
-            raise TypeError("samples must be HorizonScoreSample instances")
+    for rows, label in ((candidate_rows, "candidate"), (control_rows, "control")):
+        seen_ids: set[str] = set()
+        for row in rows:
+            if not isinstance(row, HorizonScoreSample):
+                raise TypeError("samples must be HorizonScoreSample instances")
+            if row.sample_id in seen_ids:
+                raise ContractViolation(
+                    "DUPLICATE_SAMPLE_ID",
+                    f"{label} sample id {row.sample_id!r} is duplicated",
+                )
+            seen_ids.add(row.sample_id)
     toman: list[float] = []
     bps: list[float] = []
     energy: list[float] = []
@@ -893,6 +999,36 @@ def evaluate_challenger_incremental_lift(
             raise ContractViolation(
                 "INVALID_LIFT_BENCHMARK",
                 f"unpaired sample ids {cand.sample_id!r}!={ctrl.sample_id!r}",
+            )
+        if (
+            cand.origin_epoch is not None
+            and ctrl.origin_epoch is not None
+            and cand.origin_epoch != ctrl.origin_epoch
+        ):
+            raise ContractViolation(
+                "INVALID_LIFT_BENCHMARK",
+                f"sample {cand.sample_id!r} origin mismatch "
+                f"{cand.origin_epoch}!={ctrl.origin_epoch}",
+            )
+        if (
+            cand.horizon_minutes is not None
+            and ctrl.horizon_minutes is not None
+            and cand.horizon_minutes != ctrl.horizon_minutes
+        ):
+            raise ContractViolation(
+                "INVALID_LIFT_BENCHMARK",
+                f"sample {cand.sample_id!r} horizon mismatch "
+                f"{cand.horizon_minutes}!={ctrl.horizon_minutes}",
+            )
+        if (
+            cand.capability_tag is not None
+            and ctrl.capability_tag is not None
+            and cand.capability_tag == ctrl.capability_tag
+        ):
+            raise ContractViolation(
+                "INVALID_LIFT_BENCHMARK",
+                f"sample {cand.sample_id!r} pairs identical capability "
+                f"{cand.capability_tag!r} (not an ablation)",
             )
         toman.append(cand.toman_mae - ctrl.toman_mae)
         bps.append(cand.bps_mae - ctrl.bps_mae)

@@ -224,13 +224,19 @@ def _cholesky(matrix: Sequence[Sequence[float]]) -> tuple[tuple[float, ...], ...
     """Lower-triangular Cholesky factor or ``COVARIANCE_NOT_PSD``."""
 
     size = len(matrix)
+    scale = max(
+        1.0,
+        max((abs(value) for row in matrix for value in row), default=0.0),
+    )
     lower: list[list[float]] = [[0.0] * size for _ in range(size)]
     for row in range(size):
         for col in range(row + 1):
             total = math.fsum(lower[row][k] * lower[col][k] for k in range(col))
             if row == col:
                 diag = _require_finite(matrix[row][col], "covariance diagonal") - total
-                if diag < -1e-12:
+                # ``P1-15``: a numerically singular (but valid) PSD diagonal is
+                # zeroed after scaling, never rejected for floating-point noise.
+                if diag < -1e-9 * scale:
                     raise ContractViolation(
                         "COVARIANCE_NOT_PSD",
                         f"negative pivot {diag} at index {row}",
@@ -238,11 +244,16 @@ def _cholesky(matrix: Sequence[Sequence[float]]) -> tuple[tuple[float, ...], ...
                 lower[row][col] = math.sqrt(max(diag, 0.0))
             else:
                 pivot = lower[col][col]
-                if pivot <= 0.0:
-                    raise ContractViolation(
-                        "COVARIANCE_NOT_PSD", f"zero pivot at index {col}"
-                    )
-                lower[row][col] = (matrix[row][col] - total) / pivot
+                remainder = matrix[row][col] - total
+                if pivot <= 1e-12 * math.sqrt(scale):
+                    if abs(remainder) > 1e-9 * scale:
+                        raise ContractViolation(
+                            "COVARIANCE_NOT_PSD",
+                            f"inconsistent singular row {row} at column {col}",
+                        )
+                    lower[row][col] = 0.0
+                else:
+                    lower[row][col] = remainder / pivot
     return tuple(tuple(row) for row in lower)
 
 
@@ -832,10 +843,46 @@ def _require_positive_or_zero(value: Any, name: str) -> float:
     return result
 
 
+DESK_DRIFT_VENUES: tuple[str, ...] = ("XAU", "HERAT", "BUBBLE")
+
+
+def _freeze_desk_step_drifts(
+    values: Mapping[str, Sequence[float]] | None,
+    *,
+    name: str = "desk_step_drifts",
+) -> Mapping[str, tuple[float, ...]]:
+    """Validate the 48-step per-desk drift mapping (``P0-02``).
+
+    ``None`` or an empty mapping resolves to the canonical zero curve so the
+    physics is unchanged unless a real desk message is consumed.
+    """
+
+    if values is None or (isinstance(values, Mapping) and not values):
+        return MappingProxyType(
+            {venue: (0.0,) * STEPS_PER_TRAJECTORY for venue in DESK_DRIFT_VENUES}
+        )
+    if not isinstance(values, Mapping):
+        raise TypeError(f"{name} must be a mapping")
+    unknown = sorted(set(values) - set(DESK_DRIFT_VENUES))
+    if unknown:
+        raise ValueError(f"{name} has unknown venues {unknown}")
+    missing = sorted(set(DESK_DRIFT_VENUES) - set(values))
+    if missing:
+        raise ValueError(f"{name} is missing venues {missing}")
+    frozen: dict[str, tuple[float, ...]] = {}
+    for venue in DESK_DRIFT_VENUES:
+        row = tuple(_require_finite(value, f"{name}[{venue}]") for value in values[venue])
+        if len(row) != STEPS_PER_TRAJECTORY:
+            raise ValueError(
+                f"{name}[{venue}] must have {STEPS_PER_TRAJECTORY} entries"
+            )
+        frozen[venue] = row
+    return MappingProxyType(frozen)
+
+
 @dataclass(frozen=True)
 class TrajectoryEnsemble:
     """Immutable coherent 48-step ensemble with dual price reconstruction."""
-
     cycle_id: str
     origin: OriginPrices
     masks: VenueStepMasks
@@ -868,6 +915,14 @@ class TrajectoryEnsemble:
     generator_mode: str
     generator_metadata: Mapping[str, Any]
     factor_shift: FactorShift = FactorShift()
+    desk_step_drifts: Mapping[str, tuple[float, ...]] = MappingProxyType({})
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "desk_step_drifts",
+            _freeze_desk_step_drifts(self.desk_step_drifts),
+        )
 
     @property
     def n_paths(self) -> int:
@@ -904,6 +959,7 @@ def simulate_trajectory_ensemble(
     barrier_lower_bps: float = -50.0,
     missing_step_flags: Sequence[bool] = (),
     generator_metadata: Mapping[str, Any] | None = None,
+    desk_step_drifts: Mapping[str, Sequence[float]] | None = None,
 ) -> TrajectoryEnsemble:
     """Simulate the coherent 48-step three-factor ensemble."""
 
@@ -933,6 +989,18 @@ def simulate_trajectory_ensemble(
     rate_x = shift.xau_total_bps / float(STEPS_PER_TRAJECTORY)
     rate_h = shift.herat_total_bps / float(STEPS_PER_TRAJECTORY)
     rate_b = shift.bubble_total_bps / float(STEPS_PER_TRAJECTORY)
+    drift = _freeze_desk_step_drifts(desk_step_drifts)
+    drift_x = drift["XAU"]
+    drift_h = drift["HERAT"]
+    drift_b = drift["BUBBLE"]
+    # ``P0-02``: the conditional flat curve is spread only across open Tehran
+    # steps so a closed venue never receives an unconditional bubble drift.
+    open_tehran_count = sum(1 for flag in masks.tehran_open if flag)
+    flat_step = (
+        curve.flat_p50_bps / float(open_tehran_count)
+        if open_tehran_count > 0
+        else 0.0
+    )
 
     jumps_x = set(masks.reopen_steps("XAU"))
     jumps_h = set(masks.reopen_steps("HERAT"))
@@ -949,13 +1017,13 @@ def simulate_trajectory_ensemble(
         row_p: list[float] = []
         running = 0.0
         for step in range(STEPS_PER_TRAJECTORY):
-            raw_x = innovations.r_x_bps[path][step] + rate_x
-            raw_h = innovations.r_h_bps[path][step] + rate_h
+            raw_x = innovations.r_x_bps[path][step] + rate_x + drift_x[step]
+            raw_h = innovations.r_h_bps[path][step] + rate_h + drift_h[step]
             if not masks.xau_open[step] and step not in jumps_x:
                 raw_x = 0.0
             if not masks.herat_open[step] and step not in jumps_h:
                 raw_h = 0.0
-            raw_e = innovations.eps_b_bps[path][step] + rate_b
+            raw_e = innovations.eps_b_bps[path][step] + rate_b + drift_b[step]
             row_x.append(raw_x)
             row_h.append(raw_h)
             row_e.append(raw_e)
@@ -1020,7 +1088,7 @@ def simulate_trajectory_ensemble(
                 absorption = curve.absorption_only(
                     r_par[path][step]
                 ) - curve.absorption_only(prev_par)
-                db = absorption + eps_b[path][step] - jensen[step]
+                db = flat_step + absorption + eps_b[path][step] - jensen[step]
             else:
                 db = -(rx + rh)
             ra = rx + rh + db
@@ -1132,6 +1200,7 @@ def simulate_trajectory_ensemble(
         generator_mode=innovations.generator_mode,
         generator_metadata=MappingProxyType(metadata),
         factor_shift=shift,
+        desk_step_drifts=drift,
     )
 
 
@@ -1495,6 +1564,7 @@ class MatchedAnchor:
     anchor_id: str
     paths: tuple[tuple[float, ...], ...] | None
     abstained: bool = False
+    realized_returns_bps: tuple[float, ...] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.anchor_id, str) or not self.anchor_id:
@@ -1503,6 +1573,17 @@ class MatchedAnchor:
             raise TypeError("abstained must be a bool")
         if self.paths is not None:
             object.__setattr__(self, "paths", _validate_paths(self.paths, "anchor paths"))
+        if self.realized_returns_bps is not None:
+            realized = tuple(
+                _require_finite(value, "realized_returns_bps")
+                for value in self.realized_returns_bps
+            )
+            if len(realized) != STEPS_PER_TRAJECTORY:
+                raise ValueError(
+                    "realized_returns_bps must have "
+                    f"{STEPS_PER_TRAJECTORY} entries"
+                )
+            object.__setattr__(self, "realized_returns_bps", realized)
 
 
 @dataclass(frozen=True)
@@ -1513,6 +1594,8 @@ class MatchedAbstentionSummary:
     n_total: int
     n_active: int
     n_abstained: int
+    deployed_policy_score: float = 0.0
+    active_only_score: float | None = None
 
 
 def summarize_matched_abstention_scores(
@@ -1531,35 +1614,50 @@ def summarize_matched_abstention_scores(
     fallback = _validate_paths(fallback_paths, "fallback_paths")
     raw_scores: list[float] = []
     fallback_scores: list[float] = []
+    deployed_policy_scores: list[float] = []
+    active_scores: list[float] = []
     n_active = 0
     n_abstained = 0
     for anchor in anchors:
         if not isinstance(anchor, MatchedAnchor):
             raise TypeError("anchors must be MatchedAnchor instances")
-        score = score_trajectory_paths(
+        # ``P1-17``: each anchor may own its realized return path.
+        anchor_realized = (
+            anchor.realized_returns_bps
+            if anchor.realized_returns_bps is not None
+            else realized_returns_bps
+        )
+        fb_score = score_trajectory_paths(
             fallback,
-            realized_returns_bps,
+            anchor_realized,
             barrier_upper_bps=barrier_upper_bps,
             barrier_lower_bps=barrier_lower_bps,
         ).energy_score
-        fallback_scores.append(score)
+        fallback_scores.append(fb_score)
+        path_score = (
+            score_trajectory_paths(
+                anchor.paths,
+                anchor_realized,
+                barrier_upper_bps=barrier_upper_bps,
+                barrier_lower_bps=barrier_lower_bps,
+            ).energy_score
+            if anchor.paths is not None
+            else None
+        )
+        # The raw 3-view comparison always keeps the anchor's own path score
+        # (even for abstained anchors) so the views never collapse into one.
+        raw_scores.append(path_score if path_score is not None else fb_score)
         if anchor.abstained:
             n_abstained += 1
-            raw_scores.append(score)
+            deployed_policy_scores.append(fb_score)
             continue
-        if anchor.paths is None:
+        if path_score is None:
             raise ContractViolation(
                 "MISSING_ACTIVE_PATHS", f"active anchor {anchor.anchor_id} has no paths"
             )
         n_active += 1
-        raw_scores.append(
-            score_trajectory_paths(
-                anchor.paths,
-                realized_returns_bps,
-                barrier_upper_bps=barrier_upper_bps,
-                barrier_lower_bps=barrier_lower_bps,
-            ).energy_score
-        )
+        deployed_policy_scores.append(path_score)
+        active_scores.append(path_score)
     return MatchedAbstentionSummary(
         raw_forecast_score=_mean(raw_scores),
         deployed_fallback_score=_mean(fallback_scores),
@@ -1567,6 +1665,10 @@ def summarize_matched_abstention_scores(
         n_total=len(anchors),
         n_active=n_active,
         n_abstained=n_abstained,
+        deployed_policy_score=_mean(deployed_policy_scores),
+        active_only_score=(
+            _mean(active_scores) if active_scores else None
+        ),
     )
 
 
@@ -1825,6 +1927,11 @@ def _build_horizon_message(
     common_cause_ids: Sequence[str],
     abstained: bool,
     masks: VenueStepMasks | None = None,
+    emitted_epoch: int | None = None,
+    first_readable_epoch: int | None = None,
+    parent_ids: Sequence[str] = (),
+    evidence_ids: Sequence[str] = (),
+    abstain_reason: str | None = None,
 ) -> PodMessage:
     from .contracts import AuthorityKey
 
@@ -1832,9 +1939,24 @@ def _build_horizon_message(
     herat_open = masks.herat_open[0] if masks is not None else True
     xau_open = masks.xau_open[0] if masks is not None else True
     availability_mask = f"{int(xau_open)}{int(herat_open)}{int(tehran_open)}"
+    emitted = decision.origin_close_epoch if emitted_epoch is None else emitted_epoch
+    first_readable = emitted if first_readable_epoch is None else first_readable_epoch
+    # ``P1-16``: abstention is a distinct, policy-only variant.  ``PodMessage``
+    # only admits numeric kinds for a derived total, so the payload stays
+    # ``FULL_DISTRIBUTION`` (zero quantiles) while authority is policy-only.
+    if abstained:
+        variant = f"abstain:{abstain_reason or 'ABSTAIN'}"
+        capabilities = resolve_capability_grant(
+            ("decision_policy",), declared_capabilities=("decision_policy",)
+        )
+    else:
+        variant = "trajectory"
+        capabilities = resolve_capability_grant(
+            ("center",), declared_capabilities=("center",)
+        )
     authority = AuthorityKey(
         source="POD_4A",
-        variant="trajectory",
+        variant=variant,
         model_version="4a-coherent-48step",
         feature_version="stage3",
         output_kind="FULL_DISTRIBUTION",
@@ -1853,8 +1975,8 @@ def _build_horizon_message(
         cycle_id=cycle.cycle_id,
         decision_id=decision.decision_id,
         authority_key=authority,
-        emitted_epoch=decision.origin_close_epoch,
-        first_readable_epoch=decision.origin_close_epoch,
+        emitted_epoch=emitted,
+        first_readable_epoch=first_readable,
         expiry_epoch=decision.target_close_epoch,
         model_available=True,
         units="bps",
@@ -1863,12 +1985,10 @@ def _build_horizon_message(
         output_kind="FULL_DISTRIBUTION",
         target=TOTAL_TARGET,
         predicts_abshodeh_return=True,
-        capabilities=resolve_capability_grant(
-            ("center",), declared_capabilities=("center",)
-        ),
+        capabilities=capabilities,
         quantiles_bps=dict(quantiles),
-        parent_ids=(),
-        evidence_ids=(),
+        parent_ids=tuple(parent_ids),
+        evidence_ids=tuple(evidence_ids),
         common_cause_ids=tuple(common_cause_ids),
     )
 
@@ -1937,6 +2057,7 @@ def run_4a_trajectory_cycle(
     events: list[SafetyEvent] = []
     missing_steps: set[int] = set()
     degraded = False
+    horizon_records: dict[int, list[tuple[str, PodMessage, ConsumptionRecord]]] = {}
     for horizon in sorted(decision_map):
         decision = decision_map[horizon]
         index = HORIZON_STEP_INDEX[horizon]
@@ -1945,7 +2066,20 @@ def run_4a_trajectory_cycle(
             required.append("XAU")
         if any(masks.herat_open[:index]):
             required.append("HERAT")
-        consumed_epoch = consumed_map.get(horizon, decision.decision_deadline_epoch)
+        if horizon in consumed_map:
+            consumed_epoch = _require_int(
+                consumed_map[horizon], "consumed_epoch", min_value=0
+            )
+        else:
+            # ``P1-16``: consumption must follow the actual message readability.
+            readable = [decision.origin_close_epoch]
+            for venue in required:
+                candidate = (messages or {}).get((venue, horizon))
+                if candidate is not None:
+                    readable.append(candidate.first_readable_epoch)
+            consumed_epoch = min(
+                decision.decision_deadline_epoch, max(readable)
+            )
         for venue in required:
             message = (messages or {}).get((venue, horizon))
             if message is None:
@@ -1985,6 +2119,7 @@ def run_4a_trajectory_cycle(
                 )
                 continue
             consumption.append(record)
+            horizon_records.setdefault(horizon, []).append((venue, message, record))
 
     ledger: list[PillarLedgerEntry] = []
     applied_causes: dict[str, float] = {}
@@ -2045,6 +2180,64 @@ def run_4a_trajectory_cycle(
     if abstain_reason is not None:
         widening_factor = 1.0
 
+    # ``P0-02``: only validated desk messages that actually grant numeric
+    # ``center`` authority may shape the factor drift.  A ``FACT`` message with
+    # no quantiles, or an abstained 4A, contributes exactly zero.
+    desk_curves: dict[str, dict[int, float]] = {
+        venue: {} for venue in DESK_DRIFT_VENUES
+    }
+    consumed_causes: set[str] = set()
+    desk_parents: dict[int, set[str]] = {}
+    desk_evidence: dict[int, set[str]] = {}
+    if abstain_reason is None:
+        for horizon in sorted(horizon_records):
+            for venue, message, record in horizon_records[horizon]:
+                desk_parents.setdefault(horizon, set()).add(message.artifact_id)
+                desk_evidence.setdefault(horizon, set()).update(message.evidence_ids)
+                consumed_causes.update(message.common_cause_ids)
+                if (
+                    "center" in record.consumed_capabilities
+                    and message.quantiles_bps is not None
+                ):
+                    desk_curves[venue][horizon] = float(
+                        message.quantiles_bps["P50"]
+                    )
+
+    def _curve_to_step_drifts(
+        curve_map: Mapping[int, float], open_mask: Sequence[bool]
+    ) -> tuple[float, ...]:
+        drifts = [0.0] * STEPS_PER_TRAJECTORY
+        previous_end = 0
+        previous_target = 0.0
+        for horizon in sorted(curve_map):
+            end = HORIZON_STEP_INDEX[horizon]
+            target = curve_map[horizon]
+            open_steps = [
+                step for step in range(previous_end, end) if open_mask[step]
+            ]
+            if open_steps:
+                increment = (target - previous_target) / float(len(open_steps))
+                for step in open_steps:
+                    drifts[step] = increment
+            previous_end = end
+            previous_target = target
+        return tuple(drifts)
+
+    if abstain_reason is None:
+        desk_drifts: Mapping[str, tuple[float, ...]] | None = MappingProxyType(
+            {
+                "XAU": _curve_to_step_drifts(desk_curves["XAU"], masks.xau_open),
+                "HERAT": _curve_to_step_drifts(
+                    desk_curves["HERAT"], masks.herat_open
+                ),
+                "BUBBLE": _curve_to_step_drifts(
+                    desk_curves["BUBBLE"], masks.tehran_open
+                ),
+            }
+        )
+    else:
+        desk_drifts = None
+
     if abstain_reason is None:
         shift = FactorShift(
             xau_total_bps=aggregates["XAU"],
@@ -2065,13 +2258,27 @@ def run_4a_trajectory_cycle(
         missing_step_flags=tuple(
             step in missing_steps for step in range(STEPS_PER_TRAJECTORY)
         ),
+        desk_step_drifts=desk_drifts,
     )
     validate_trajectory_ensemble(ensemble)
 
     horizon_quantiles: dict[int, Mapping[str, float]] = {}
     messages_out: dict[int, PodMessage] = {}
+    shared_causes = tuple(sorted(set(applied_causes) | consumed_causes))
+    horizon_meta: dict[int, tuple[int, tuple[str, ...], tuple[str, ...]]] = {}
     for horizon in sorted(decision_map):
         decision = decision_map[horizon]
+        records = horizon_records.get(horizon, ())
+        # ``P1-16``: emission is gated on the latest actually consumed input.
+        readable = [decision.origin_close_epoch] + [
+            record.consumed_epoch for _, _, record in records
+        ]
+        emitted = min(decision.decision_deadline_epoch, max(readable))
+        horizon_meta[horizon] = (
+            emitted,
+            tuple(sorted(desk_parents.get(horizon, set()))),
+            tuple(sorted(desk_evidence.get(horizon, set()))),
+        )
         if abstain_reason is None:
             base = ensemble.horizon(horizon).quantiles_bps
             if widening_factor == 1.0:
@@ -2086,13 +2293,19 @@ def run_4a_trajectory_cycle(
             requested = {key: 0.0 for key in QUANTILE_KEYS}
         quantiles = validate_quantiles(requested) or {}
         horizon_quantiles[horizon] = quantiles
+        emitted, parents, evidence = horizon_meta[horizon]
         messages_out[horizon] = _build_horizon_message(
             cycle=cycle,
             decision=decision,
             quantiles=quantiles,
-            common_cause_ids=tuple(sorted(applied_causes)),
+            common_cause_ids=shared_causes,
             abstained=abstain_reason is not None,
             masks=masks,
+            emitted_epoch=emitted,
+            first_readable_epoch=emitted,
+            parent_ids=parents,
+            evidence_ids=evidence,
+            abstain_reason=abstain_reason,
         )
 
     if reopen_gap_floor_bps is not None:
@@ -2114,13 +2327,19 @@ def run_4a_trajectory_cycle(
                     flat = validate_quantiles({key: 0.0 for key in QUANTILE_KEYS}) or {}
                     for horizon in sorted(decision_map):
                         horizon_quantiles[horizon] = flat
+                        emitted, parents, evidence = horizon_meta[horizon]
                         messages_out[horizon] = _build_horizon_message(
                             cycle=cycle,
                             decision=decision_map[horizon],
                             quantiles=flat,
-                            common_cause_ids=tuple(sorted(applied_causes)),
+                            common_cause_ids=shared_causes,
                             abstained=True,
                             masks=masks,
+                            emitted_epoch=emitted,
+                            first_readable_epoch=emitted,
+                            parent_ids=parents,
+                            evidence_ids=evidence,
+                            abstain_reason=abstain_reason,
                         )
 
     return Trajectory4AResult(
@@ -2133,7 +2352,9 @@ def run_4a_trajectory_cycle(
         messages=MappingProxyType(dict(sorted(messages_out.items()))),
         consumption_records=tuple(consumption),
         pillar_ledger=tuple(ledger),
-        applied_common_cause_ids=tuple(sorted(applied_causes)),
+        applied_common_cause_ids=tuple(
+            sorted(set(applied_causes) | consumed_causes)
+        ),
         common_cause_sigma_multipliers=MappingProxyType(
             dict(sorted(applied_causes.items()))
         ),
