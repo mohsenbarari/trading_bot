@@ -9524,24 +9524,270 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     }
   }
 
-  function drawFutureZoneAndTag(ctx, pad, plotW, plotH, coords, yKey, tagText, tagColor) {
-    if (!coords || !coords.length) return;
-    var lastMatured = -1;
-    for (var m = coords.length - 1; m >= 0; m--) {
-      if (coords[m].pt && coords[m].pt.status === "matured") {
-        lastMatured = m;
-        break;
+  function getDocNowEpoch() {
+    var ep = Number(state.doc && state.doc.now_epoch);
+    if (isFinite(ep) && ep > 0) return ep;
+    var tape = (state.doc && state.doc.actual_price_tape) || [];
+    if (tape.length) {
+      var tailEp = Number(tape[tape.length - 1].epoch);
+      if (isFinite(tailEp) && tailEp > 0) return tailEp;
+    }
+    return Math.floor(Date.now() / 1000);
+  }
+
+  function getActualTapeInRange(minEp, maxEp) {
+    var raw = (state.doc && state.doc.actual_price_tape) || [];
+    var out = [];
+    for (var i = 0; i < raw.length; i++) {
+      var p = raw[i];
+      if (!p) continue;
+      var ep = Number(p.epoch);
+      var px = Number(p.price_toman);
+      if (!isFinite(ep) || !isFinite(px) || px <= 0) continue;
+      if (minEp !== null && minEp !== undefined && ep < minEp) continue;
+      if (maxEp !== null && maxEp !== undefined && ep > maxEp) continue;
+      out.push({
+        epoch: ep,
+        price_toman: px,
+        time: p.time || "",
+        date_jalali: p.date_jalali || "",
+        jalali_dt: p.jalali_dt || "",
+        is_live: Boolean(p.is_live)
+      });
+    }
+    return out;
+  }
+
+  function lookupTapePriceForPastSlot(targetEp, nowEp) {
+    var t = Number(targetEp);
+    if (!isFinite(t) || t > nowEp) return null;
+    var raw = (state.doc && state.doc.actual_price_tape) || [];
+    var bestPost = null;
+    var bestPre = null;
+    for (var i = 0; i < raw.length; i++) {
+      var p = raw[i];
+      if (!p) continue;
+      var ep = Number(p.epoch);
+      var px = Number(p.price_toman);
+      if (!isFinite(ep) || !isFinite(px) || px <= 0) continue;
+      if (!p.is_live && ep >= t && ep <= t + 600) {
+        if (!bestPost || ep < bestPost.epoch) bestPost = { epoch: ep, price_toman: px, time: p.time || "", is_live: false };
+      } else if (ep <= t && (t - ep) <= 300) {
+        if (!bestPre || ep > bestPre.epoch) bestPre = { epoch: ep, price_toman: px, time: p.time || "", is_live: Boolean(p.is_live) };
       }
     }
-    var firstPending = -1;
-    for (var i = lastMatured + 1; i < coords.length; i++) {
-      if (coords[i].pt && coords[i].pt.status === "pending") {
-        firstPending = i;
-        break;
+    if (bestPost) return bestPost;
+    if (bestPre) return bestPre;
+    var live = state.doc && state.doc.live_abshodeh;
+    if (live && isFinite(Number(live.epoch)) && isFinite(Number(live.price_toman)) && Number(live.price_toman) > 0 && Math.abs(nowEp - t) <= 300) {
+      return { epoch: Number(live.epoch), price_toman: Number(live.price_toman), time: live.time || "", is_live: Boolean(live.is_live) };
+    }
+    return null;
+  }
+
+  function buildScaleItemsWithTape(slots, tapePts) {
+    var seen = {};
+    var items = [];
+    for (var i = 0; i < (slots ? slots.length : 0); i++) {
+      var sl = slots[i];
+      var ep = Number(sl.target_epoch);
+      if (!isFinite(ep) || seen[ep]) continue;
+      seen[ep] = true;
+      items.push({ target_epoch: ep, target_time: sl.target_time || "", target_date_jalali: sl.target_date_jalali || "" });
+    }
+    for (var j = 0; j < (tapePts ? tapePts.length : 0); j++) {
+      var tp = tapePts[j];
+      var tep = Number(tp.epoch);
+      if (!isFinite(tep) || seen[tep]) continue;
+      seen[tep] = true;
+      items.push({ target_epoch: tep, target_time: tp.time || "", target_date_jalali: tp.date_jalali || "" });
+    }
+    items.sort(function (a, b) { return a.target_epoch - b.target_epoch; });
+    return items;
+  }
+
+  function isSlotGapBefore(list, idx, getEpFn) {
+    if (idx <= 0 || !list || idx >= list.length) return false;
+    var cur = Number(getEpFn(list[idx]));
+    var prev = Number(getEpFn(list[idx - 1]));
+    return isFinite(cur) && isFinite(prev) && (cur - prev) > GAP_THRESHOLD_SEC;
+  }
+
+  function buildLivePriceBadgeHtml() {
+    var live = state.doc && state.doc.live_abshodeh;
+    if (!live || !isFinite(Number(live.price_toman)) || Number(live.price_toman) <= 0) return "";
+    var lbl = live.is_live ? "قیمت لحظه‌ای آبشده" : "آخرین کلوز ۵د";
+    var timeTxt = live.time ? (" (" + toFa(live.time) + ")") : "";
+    return "<span class='bs-badge' style='border-color:rgba(34,211,238,0.45);color:#22d3ee'>" + lbl + ": " + fmtToman(live.price_toman, false) + " ت" + timeTxt + "</span>";
+  }
+
+  function appendHudActualOrLiveChips(chips, sl, mode, actVal, nowEp, isHover) {
+    if (actVal !== null && actVal !== undefined && isFinite(actVal)) {
+      var actLbl = (mode === "spread_vs_meta" || mode === "spread_vs_v3") ? "واقعی − مبنا" : "واقعی";
+      chips.push("<span class='bs-hud-chip'><i class='bs-pill-dot' style='background:#22d3ee'></i> " + actLbl + ": <strong class='bs-cyan'>" + fmtToman(actVal, mode !== "price") + " ت</strong></span>");
+    } else if (mode === "price" && sl.target_epoch <= nowEp) {
+      var tMatch = lookupTapePriceForPastSlot(sl.target_epoch, nowEp);
+      if (tMatch) {
+        var tLbl = tMatch.is_live ? "لحظه‌ای (" + toFa(tMatch.time) + ")" : "واقعی (کندل ۵د)";
+        chips.push("<span class='bs-hud-chip'><i class='bs-pill-dot' style='background:#22d3ee'></i> " + tLbl + ": <strong class='bs-cyan'>" + fmtToman(tMatch.price_toman, false) + " ت</strong></span>");
+      } else if (sl.origin_abshodeh_toman) {
+        chips.push("<span class='bs-hud-chip bs-amber'>مبنای ثبت: " + fmtToman(sl.origin_abshodeh_toman, false) + " ت</span>");
+      }
+    } else if (sl.origin_abshodeh_toman) {
+      chips.push("<span class='bs-hud-chip bs-amber'>مبنای ثبت: " + fmtToman(sl.origin_abshodeh_toman, false) + " ت (در انتظار تا " + toFa(sl.target_time || "—") + ")</span>");
+    }
+    if (!isHover && mode === "price") {
+      var live = state.doc && state.doc.live_abshodeh;
+      if (live && isFinite(Number(live.price_toman)) && Number(live.price_toman) > 0) {
+        var liveLbl = live.is_live ? ("لحظه‌ای" + (live.time ? " " + toFa(live.time) : "")) : ("کلوز ۵د" + (live.time ? " " + toFa(live.time) : ""));
+        chips.push("<span class='bs-hud-chip'><i class='bs-pill-dot' style='background:#22d3ee'></i> " + liveLbl + ": <strong class='bs-cyan'>" + fmtToman(live.price_toman, false) + " ت</strong></span>");
       }
     }
-    if (firstPending >= 0) {
-      var xStart = Math.max(pad.left, coords[firstPending].x - 4);
+  }
+
+  function drawLiveTipDot(ctx, x, y, isLive) {
+    if (isLive) {
+      ctx.save();
+      ctx.fillStyle = "rgba(34, 211, 238, 0.28)";
+      ctx.beginPath();
+      ctx.arc(x, y, 7.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = "#22d3ee";
+      ctx.beginPath();
+      ctx.arc(x, y, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = "#f8fafc";
+      ctx.beginPath();
+      ctx.arc(x, y, 1.8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    } else {
+      ctx.save();
+      ctx.fillStyle = "#22d3ee";
+      ctx.beginPath();
+      ctx.arc(x, y, 4.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  function drawActualTapeOverlay(ctx, pad, plotW, plotH, tapePts, xOf, yOf, maxPlotEpoch, avoidTagY) {
+    if (!tapePts || !tapePts.length) return;
+    ctx.save();
+    ctx.strokeStyle = "#06b6d4";
+    ctx.lineWidth = 2.6;
+    ctx.beginPath();
+    var aStart = false;
+    for (var i = 0; i < tapePts.length; i++) {
+      var px = Number(tapePts[i].price_toman);
+      var ep = Number(tapePts[i].epoch);
+      if (!isFinite(px) || !isFinite(ep)) { aStart = false; continue; }
+      var x = xOf(ep);
+      var y = yOf(px);
+      if (!aStart || isSlotGapBefore(tapePts, i, function (item) { return item.epoch; })) {
+        ctx.moveTo(x, y);
+        aStart = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+    }
+    ctx.stroke();
+
+    var closedR = tapePts.length > 90 ? 1.8 : 2.5;
+    for (var j = 0; j < tapePts.length - 1; j++) {
+      ctx.fillStyle = "#22d3ee";
+      ctx.beginPath();
+      ctx.arc(xOf(tapePts[j].epoch), yOf(tapePts[j].price_toman), closedR, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    var last = tapePts[tapePts.length - 1];
+    var lx = xOf(last.epoch);
+    var ly = yOf(last.price_toman);
+    if (isFinite(maxPlotEpoch) && last.epoch < maxPlotEpoch - 60) {
+      ctx.save();
+      ctx.setLineDash([3, 3]);
+      ctx.strokeStyle = "rgba(34, 211, 238, 0.35)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(lx, pad.top);
+      ctx.lineTo(lx, pad.top + plotH);
+      ctx.stroke();
+      ctx.restore();
+    }
+    drawLiveTipDot(ctx, lx, ly, Boolean(last.is_live));
+
+    var yy = Math.max(pad.top + 9, Math.min(pad.top + plotH - 9, ly));
+    if (avoidTagY !== null && avoidTagY !== undefined && isFinite(avoidTagY) && Math.abs(yy - avoidTagY) < 20) {
+      var upTry = yy - 20;
+      var dnTry = yy + 20;
+      if (ly <= avoidTagY && upTry >= pad.top + 9) yy = upTry;
+      else if (dnTry <= pad.top + plotH - 9) yy = dnTry;
+      else if (upTry >= pad.top + 9) yy = upTry;
+    }
+    var boxX = pad.left + plotW + 3;
+    var boxW = Math.max(66, pad.right - 6);
+    ctx.fillStyle = "#22d3ee";
+    ctx.fillRect(boxX, yy - 9, boxW, 18);
+    ctx.fillStyle = "#06111f";
+    ctx.font = "bold 10px Vazirmatn, system-ui, sans-serif";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillText(fmtToman(last.price_toman, false) + " ت", boxX + 4, yy);
+    ctx.restore();
+  }
+
+  function drawFallbackSlotActualLine(ctx, coords, yOf, hoverIdx) {
+    ctx.save();
+    ctx.strokeStyle = "#06b6d4";
+    ctx.lineWidth = 2.7;
+    ctx.beginPath();
+    var aStart = false;
+    for (var ai = 0; ai < coords.length; ai++) {
+      var aRaw = coords[ai].slot.actual_abshodeh_toman;
+      if (aRaw === null || aRaw === undefined || !isFinite(aRaw)) { aStart = false; continue; }
+      var aY = yOf(aRaw);
+      if (!aStart || isSlotGapBefore(coords, ai, function (c) { return c.slot.target_epoch; })) { ctx.moveTo(coords[ai].x, aY); aStart = true; }
+      else ctx.lineTo(coords[ai].x, aY);
+    }
+    ctx.stroke();
+    for (var ad = 0; ad < coords.length; ad++) {
+      var adRaw = coords[ad].slot.actual_abshodeh_toman;
+      if (adRaw === null || adRaw === undefined || !isFinite(adRaw)) continue;
+      ctx.fillStyle = "#22d3ee";
+      ctx.beginPath();
+      ctx.arc(coords[ad].x, yOf(adRaw), ad === hoverIdx ? 5.8 : 3.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function drawFutureZoneAndTag(ctx, pad, plotW, plotH, coords, yKey, tagText, tagColor, nowEpoch, xOfFn) {
+    if (!coords || !coords.length) return null;
+    var xStart = -1;
+    if (nowEpoch && typeof xOfFn === "function") {
+      var lastCoord = coords[coords.length - 1];
+      var lastEp = Number(lastCoord && lastCoord.pt && lastCoord.pt.target_epoch);
+      if (isFinite(lastEp) && lastEp > nowEpoch) {
+        xStart = Math.max(pad.left, Math.min(pad.left + plotW - 8, xOfFn(nowEpoch)));
+      }
+    } else {
+      var lastMatured = -1;
+      for (var m = coords.length - 1; m >= 0; m--) {
+        if (coords[m].pt && coords[m].pt.status === "matured") {
+          lastMatured = m;
+          break;
+        }
+      }
+      var firstPending = -1;
+      for (var i = lastMatured + 1; i < coords.length; i++) {
+        if (coords[i].pt && coords[i].pt.status === "pending") {
+          firstPending = i;
+          break;
+        }
+      }
+      if (firstPending >= 0) xStart = Math.max(pad.left, coords[firstPending].x - 4);
+    }
+    if (xStart >= 0) {
       var zoneW = Math.max(8, (pad.left + plotW) - xStart);
       ctx.save();
       ctx.fillStyle = "rgba(16, 185, 129, 0.06)";
@@ -9560,10 +9806,12 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
       ctx.fillText("پیشِ رو ←", Math.min(pad.left + plotW - 56, xStart + 6), pad.top + 3);
       ctx.restore();
     }
+    var drawnY = null;
     var last = coords[coords.length - 1];
     var yVal = last ? last[yKey] : null;
     if (yVal !== null && yVal !== undefined && isFinite(yVal) && tagText) {
       var yy = Math.max(pad.top + 9, Math.min(pad.top + plotH - 9, yVal));
+      drawnY = yy;
       var boxX = pad.left + plotW + 3;
       var boxW = Math.max(66, pad.right - 6);
       ctx.save();
@@ -9576,6 +9824,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
       ctx.fillText(tagText, boxX + 4, yy);
       ctx.restore();
     }
+    return drawnY;
   }
 
   function drawUnifiedSeriesChart(ctx, width, height, emptyEl, mode) {
@@ -9642,6 +9891,10 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
           yVals.push(vS - Number(ptS.sigma_toman));
         }
       }
+    }
+    var liveJoint = (mode === "joint_price" && state.doc && state.doc.live_abshodeh && state.doc.live_abshodeh.is_live) ? state.doc.live_abshodeh : null;
+    if (liveJoint && isFinite(Number(liveJoint.price_toman)) && Number(liveJoint.price_toman) > 0) {
+      yVals.push(Number(liveJoint.price_toman));
     }
     if (yVals.length === 0 || (mode === "joint_delta" && yVals.length === 1)) {
       for (var fi = 0; fi < slots.length; fi++) {
@@ -9829,6 +10082,9 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
       ctx.lineWidth = 2.7;
       ctx.beginPath();
       var actStarted = false;
+      var lastActX = null;
+      var lastActY = null;
+      var lastActEp = null;
       for (var ai = 0; ai < coords.length; ai++) {
         var aRaw = (mode === "bubble") ? coords[ai].slot.actual_bubble_toman : coords[ai].slot.actual_abshodeh_toman;
         if (aRaw === null || aRaw === undefined || !isFinite(aRaw)) {
@@ -9836,11 +10092,23 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
           continue;
         }
         var aY = yOf(aRaw);
+        lastActX = coords[ai].x;
+        lastActY = aY;
+        lastActEp = Number(coords[ai].slot.target_epoch);
         if (!actStarted || ts.isGapBefore(ai)) {
           ctx.moveTo(coords[ai].x, aY);
           actStarted = true;
         } else {
           ctx.lineTo(coords[ai].x, aY);
+        }
+      }
+      if (liveJoint && isFinite(Number(liveJoint.epoch)) && isFinite(Number(liveJoint.price_toman)) && Number(liveJoint.price_toman) > 0) {
+        var ljEp = Number(liveJoint.epoch);
+        var ljX = xOf(ljEp);
+        var ljY = yOf(Number(liveJoint.price_toman));
+        if (lastActX !== null && (!isFinite(lastActEp) || (ljEp >= lastActEp && (ljEp - lastActEp) <= GAP_THRESHOLD_SEC))) {
+          if (!actStarted) ctx.moveTo(lastActX, lastActY);
+          ctx.lineTo(ljX, ljY);
         }
       }
       ctx.stroke();
@@ -9851,6 +10119,9 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
         ctx.beginPath();
         ctx.arc(coords[ad].x, yOf(adRaw), ad === state.hoverIdx ? 5.8 : 3.5, 0, Math.PI * 2);
         ctx.fill();
+      }
+      if (liveJoint && isFinite(Number(liveJoint.epoch)) && isFinite(Number(liveJoint.price_toman)) && Number(liveJoint.price_toman) > 0) {
+        drawLiveTipDot(ctx, xOf(Number(liveJoint.epoch)), yOf(Number(liveJoint.price_toman)), true);
       }
       ctx.restore();
     }
@@ -9880,7 +10151,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
         yTag: vTop !== null ? yOf(vTop) : tagY
       };
     });
-    drawFutureZoneAndTag(ctx, pad, plotW, plotH, taggedCoords, "yTag", tagTxt, tagClr);
+    drawFutureZoneAndTag(ctx, pad, plotW, plotH, taggedCoords, "yTag", tagTxt, tagClr, getDocNowEpoch(), xOf);
     return true;
   }
 
@@ -10059,6 +10330,8 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     }
     var sb = hBlock.scoreboard;
     var badges = [];
+    var liveBadge = buildLivePriceBadgeHtml();
+    if (liveBadge) badges.push(liveBadge);
     if (sb.latest_conflict_fa) badges.push("<span class='bs-badge bs-badge-iso'>وضعیت تعارض: " + esc(sb.latest_conflict_fa) + "</span>");
     badges.push("<span class='bs-badge'>تیک‌های ثبت‌شده (" + esc(podState.horizon) + "): " + toFa(sb.total_ticks || 0) + " (" + toFa(sb.matured_count || 0) + " تسویه)</span>");
     if (sb.meta_mae_toman !== null && sb.meta_mae_toman !== undefined) {
@@ -10082,7 +10355,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     }
     if (podState.mode === "price") {
       host.innerHTML = ""
-        + "<span><i class='bs-dot bs-dot-act'></i>قیمت واقعی آبشده (کلوز کندل ۵د)</span>"
+        + "<span><i class='bs-dot bs-dot-act'></i>قیمت واقعی آبشده (کلوز کندل ۵د + لحظه‌ای)</span>"
         + "<span><i class='bs-dot bs-dot-band'></i>باند P10..P90 متا V2 (آینده)</span>"
         + "<span><i class='bs-dot bs-dot-joint'></i>پادهای فعال: " + toFa(visCnt) + " از " + toFa(list.length) + "</span>";
     } else if (podState.mode === "delta") {
@@ -10201,12 +10474,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
       "<span class='bs-hud-badge'>" + prefixTxt + " · " + toFa(sl.target_jalali || "") + (sl.crosses_overnight ? " (شبانه)" : "") + esc(cTag) + "</span>"
     ];
     var actVal = (mode === "price") ? sl.actual_abshodeh_toman : ((mode === "delta") ? sl.actual_delta_toman : sl.actual_vs_meta_toman);
-    if (actVal !== null && actVal !== undefined && isFinite(actVal)) {
-      var actLbl = (mode === "spread_vs_meta") ? "واقعی − متا" : "واقعی";
-      chips.push("<span class='bs-hud-chip'><i class='bs-pill-dot' style='background:#22d3ee'></i> " + actLbl + ": <strong class='bs-cyan'>" + fmtToman(actVal, mode !== "price") + " ت</strong></span>");
-    } else if (sl.origin_abshodeh_toman) {
-      chips.push("<span class='bs-hud-chip bs-amber'>مبنای ثبت: " + fmtToman(sl.origin_abshodeh_toman, false) + " ت (در انتظار تا " + toFa(sl.target_time || "—") + ")</span>");
-    }
+    appendHudActualOrLiveChips(chips, sl, mode, actVal, getDocNowEpoch(), isHover);
     var shown = 0;
     for (var i = 0; i < list.length; i++) {
       var ser = list[i];
@@ -10291,6 +10559,13 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
       }
     }
 
+    var nowEp = getDocNowEpoch();
+    var liveObj = state.doc && state.doc.live_abshodeh;
+    var liveEp = (liveObj && isFinite(Number(liveObj.epoch))) ? Number(liveObj.epoch) : nowEp;
+    var tapePts = (mode === "price")
+      ? getActualTapeInRange(Math.min(Number(slots[0].target_epoch), liveEp - 7200), Math.max(liveEp, nowEp))
+      : [];
+
     var yVals = (mode === "price") ? [] : [0];
     for (var yi = 0; yi < slots.length; yi++) {
       var slY = slots[yi];
@@ -10307,6 +10582,9 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
         yVals.push(Number(slY.metaPt.p90_toman));
       }
     }
+    for (var tiTape = 0; tiTape < tapePts.length; tiTape++) {
+      yVals.push(tapePts[tiTape].price_toman);
+    }
     if (!yVals.length) yVals.push(0);
 
     var minY = Math.min.apply(null, yVals);
@@ -10317,11 +10595,12 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     minY -= spanY * padFrac;
     maxY += spanY * padFrac;
 
-    var ts = makeCompressedTimeScale(slots, pad.left, plotW);
+    var scaleItems = buildScaleItemsWithTape(slots, tapePts);
+    var ts = makeCompressedTimeScale(scaleItems, pad.left, plotW);
     function xOf(t) { return ts.xOf(t); }
     function yOf(v) { return pad.top + (1 - (v - minY) / (maxY - minY)) * plotH; }
 
-    drawChartAxes(ctx, pad, plotW, plotH, minY, maxY, xOf, slots, function (val) {
+    drawChartAxes(ctx, pad, plotW, plotH, minY, maxY, xOf, scaleItems, function (val) {
       return fmtToman(val, mode !== "price") + " ت";
     }, ts);
 
@@ -10375,7 +10654,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
           if (grpBuf.length) { bandGroups.push(grpBuf); grpBuf = []; }
           continue;
         }
-        if (grpBuf.length && ts.isGapBefore(bp)) { bandGroups.push(grpBuf); grpBuf = []; }
+        if (grpBuf.length && isSlotGapBefore(coords, bp, function (c) { return c.slot.target_epoch; })) { bandGroups.push(grpBuf); grpBuf = []; }
         grpBuf.push({ x: coords[bp].x, lo: Number(mPtB.p10_toman), hi: Number(mPtB.p90_toman) });
       }
       if (grpBuf.length) bandGroups.push(grpBuf);
@@ -10432,7 +10711,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
         var val = getPodSeriesVal(ser.id, coords[ii].slot.byPod[ser.id], mode);
         if (val === null) { started = false; continue; }
         var yy = yOf(val);
-        if (!started || ts.isGapBefore(ii)) { ctx.moveTo(coords[ii].x, yy); started = true; }
+        if (!started || isSlotGapBefore(coords, ii, function (c) { return c.slot.target_epoch; })) { ctx.moveTo(coords[ii].x, yy); started = true; }
         else ctx.lineTo(coords[ii].x, yy);
       }
       ctx.stroke();
@@ -10447,31 +10726,6 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
           ctx.arc(coords[di].x, yOf(dVal), di === podState.hoverIdx ? (rBase + 2.2) : rBase, 0, Math.PI * 2);
           ctx.fill();
         }
-      }
-      ctx.restore();
-    }
-
-    if (mode === "price") {
-      ctx.save();
-      ctx.strokeStyle = "#06b6d4";
-      ctx.lineWidth = 2.7;
-      ctx.beginPath();
-      var aStart = false;
-      for (var ai = 0; ai < coords.length; ai++) {
-        var aRaw = coords[ai].slot.actual_abshodeh_toman;
-        if (aRaw === null || aRaw === undefined || !isFinite(aRaw)) { aStart = false; continue; }
-        var aY = yOf(aRaw);
-        if (!aStart || ts.isGapBefore(ai)) { ctx.moveTo(coords[ai].x, aY); aStart = true; }
-        else ctx.lineTo(coords[ai].x, aY);
-      }
-      ctx.stroke();
-      for (var ad = 0; ad < coords.length; ad++) {
-        var adRaw = coords[ad].slot.actual_abshodeh_toman;
-        if (adRaw === null || adRaw === undefined || !isFinite(adRaw)) continue;
-        ctx.fillStyle = "#22d3ee";
-        ctx.beginPath();
-        ctx.arc(coords[ad].x, yOf(adRaw), ad === podState.hoverIdx ? 5.8 : 3.5, 0, Math.PI * 2);
-        ctx.fill();
       }
       ctx.restore();
     }
@@ -10495,7 +10749,14 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
       var vt = tagSer ? getPodSeriesVal(tagSer.id, c.slot.byPod[tagSer.id], mode) : null;
       return { x: c.x, pt: c.pt, yTag: vt !== null ? yOf(vt) : tagY };
     });
-    drawFutureZoneAndTag(ctx, pad, plotW, plotH, taggedCoords, "yTag", tagTxt, tagClr);
+    var drawnForecastTagY = drawFutureZoneAndTag(ctx, pad, plotW, plotH, taggedCoords, "yTag", tagTxt, tagClr, nowEp, xOf);
+    if (mode === "price") {
+      if (tapePts.length) {
+        drawActualTapeOverlay(ctx, pad, plotW, plotH, tapePts, xOf, yOf, Number(coords[coords.length - 1].slot.target_epoch), drawnForecastTagY);
+      } else {
+        drawFallbackSlotActualLine(ctx, coords, yOf, podState.hoverIdx);
+      }
+    }
 
     if (podState.hoverIdx >= 0 && podState.hoverIdx < coords.length) {
       var pch = coords[podState.hoverIdx];
@@ -10641,6 +10902,8 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     }
     var sb = hBlock.scoreboard;
     var badges = [];
+    var liveV3Badge = buildLivePriceBadgeHtml();
+    if (liveV3Badge) badges.push(liveV3Badge);
     if (sb.latest_decision_fa) {
       var decCls = sb.latest_decision_state === "CALL_UP" ? "bs-badge-up"
         : (sb.latest_decision_state === "CALL_DOWN" ? "bs-badge-down" : "bs-badge-iso");
@@ -10675,7 +10938,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     }
     if (podV3State.mode === "price") {
       host.innerHTML = ""
-        + "<span><i class='bs-dot bs-dot-act'></i>قیمت واقعی آبشده (کلوز کندل ۵د)</span>"
+        + "<span><i class='bs-dot bs-dot-act'></i>قیمت واقعی آبشده (کلوز کندل ۵د + لحظه‌ای)</span>"
         + "<span><i class='bs-dot bs-dot-v3-band'></i>باند P10..P90 هسته V3.1</span>"
         + "<span><i class='bs-dot bs-dot-v3'></i>شاخه‌های فعال: " + toFa(visCnt) + " از " + toFa(list.length) + "</span>";
     } else if (podV3State.mode === "delta") {
@@ -10810,12 +11073,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
       "<span class='bs-hud-badge'>" + prefixTxt + " · " + toFa(sl.target_jalali || "") + (sl.crosses_overnight ? " (شبانه)" : "") + esc(dTag) + "</span>"
     ];
     var actVal = (mode === "price") ? sl.actual_abshodeh_toman : ((mode === "delta") ? sl.actual_delta_toman : sl.actual_vs_v3_toman);
-    if (actVal !== null && actVal !== undefined && isFinite(actVal)) {
-      var actLbl = (mode === "spread_vs_v3") ? "واقعی − V3.1" : "واقعی";
-      chips.push("<span class='bs-hud-chip'><i class='bs-pill-dot' style='background:#22d3ee'></i> " + actLbl + ": <strong class='bs-cyan'>" + fmtToman(actVal, mode !== "price") + " ت</strong></span>");
-    } else if (sl.origin_abshodeh_toman) {
-      chips.push("<span class='bs-hud-chip bs-amber'>مبنای ثبت: " + fmtToman(sl.origin_abshodeh_toman, false) + " ت (در انتظار تا " + toFa(sl.target_time || "—") + ")</span>");
-    }
+    appendHudActualOrLiveChips(chips, sl, mode, actVal, getDocNowEpoch(), isHover);
     if (v3Pt && v3Pt.p10_toman && v3Pt.p90_toman && mode === "price") {
       chips.push("<span class='bs-hud-chip'>باند ۸۰٪ V3.1: <strong>" + fmtToman(v3Pt.p10_toman, false) + " تا " + fmtToman(v3Pt.p90_toman, false) + " ت</strong></span>");
     }
@@ -10902,6 +11160,13 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     var plotW = Math.max(80, width - pad.left - pad.right);
     var plotH = Math.max(80, height - pad.top - pad.bottom);
 
+    var nowEp = getDocNowEpoch();
+    var liveObj = state.doc && state.doc.live_abshodeh;
+    var liveEp = (liveObj && isFinite(Number(liveObj.epoch))) ? Number(liveObj.epoch) : nowEp;
+    var tapePts = (mode === "price")
+      ? getActualTapeInRange(Math.min(Number(slots[0].target_epoch), liveEp - 7200), Math.max(liveEp, nowEp))
+      : [];
+
     var yVals = (mode === "price") ? [] : [0];
     for (var yi = 0; yi < slots.length; yi++) {
       var slY = slots[yi];
@@ -10918,6 +11183,9 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
         yVals.push(Number(slY.v3Pt.p90_toman));
       }
     }
+    for (var tiTape = 0; tiTape < tapePts.length; tiTape++) {
+      yVals.push(tapePts[tiTape].price_toman);
+    }
     if (!yVals.length) yVals.push(0);
 
     var minY = Math.min.apply(null, yVals);
@@ -10928,11 +11196,12 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     minY -= spanY * padFrac;
     maxY += spanY * padFrac;
 
-    var ts = makeCompressedTimeScale(slots, pad.left, plotW);
+    var scaleItems = buildScaleItemsWithTape(slots, tapePts);
+    var ts = makeCompressedTimeScale(scaleItems, pad.left, plotW);
     function xOf(t) { return ts.xOf(t); }
     function yOf(v) { return pad.top + (1 - (v - minY) / (maxY - minY)) * plotH; }
 
-    drawChartAxes(ctx, pad, plotW, plotH, minY, maxY, xOf, slots, function (val) {
+    drawChartAxes(ctx, pad, plotW, plotH, minY, maxY, xOf, scaleItems, function (val) {
       return fmtToman(val, mode !== "price") + " ت";
     }, ts);
 
@@ -10986,7 +11255,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
           if (grpBuf.length) { bandGroups.push(grpBuf); grpBuf = []; }
           continue;
         }
-        if (grpBuf.length && ts.isGapBefore(bp)) { bandGroups.push(grpBuf); grpBuf = []; }
+        if (grpBuf.length && isSlotGapBefore(coords, bp, function (c) { return c.slot.target_epoch; })) { bandGroups.push(grpBuf); grpBuf = []; }
         grpBuf.push({ x: coords[bp].x, lo: Number(v3PtB.p10_toman), hi: Number(v3PtB.p90_toman) });
       }
       if (grpBuf.length) bandGroups.push(grpBuf);
@@ -11064,7 +11333,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
         var val = getPodV3SeriesVal(coords[ii].slot.byBranch[ser.id], mode);
         if (val === null) { started = false; continue; }
         var yy = yOf(val);
-        if (!started || ts.isGapBefore(ii)) { ctx.moveTo(coords[ii].x, yy); started = true; }
+        if (!started || isSlotGapBefore(coords, ii, function (c) { return c.slot.target_epoch; })) { ctx.moveTo(coords[ii].x, yy); started = true; }
         else ctx.lineTo(coords[ii].x, yy);
       }
       ctx.stroke();
@@ -11084,31 +11353,6 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
             ctx.stroke();
           }
         }
-      }
-      ctx.restore();
-    }
-
-    if (mode === "price") {
-      ctx.save();
-      ctx.strokeStyle = "#06b6d4";
-      ctx.lineWidth = 2.7;
-      ctx.beginPath();
-      var aStart = false;
-      for (var ai = 0; ai < coords.length; ai++) {
-        var aRaw = coords[ai].slot.actual_abshodeh_toman;
-        if (aRaw === null || aRaw === undefined || !isFinite(aRaw)) { aStart = false; continue; }
-        var aY = yOf(aRaw);
-        if (!aStart || ts.isGapBefore(ai)) { ctx.moveTo(coords[ai].x, aY); aStart = true; }
-        else ctx.lineTo(coords[ai].x, aY);
-      }
-      ctx.stroke();
-      for (var ad = 0; ad < coords.length; ad++) {
-        var adRaw = coords[ad].slot.actual_abshodeh_toman;
-        if (adRaw === null || adRaw === undefined || !isFinite(adRaw)) continue;
-        ctx.fillStyle = "#22d3ee";
-        ctx.beginPath();
-        ctx.arc(coords[ad].x, yOf(adRaw), ad === podV3State.hoverIdx ? 5.8 : 3.5, 0, Math.PI * 2);
-        ctx.fill();
       }
       ctx.restore();
     }
@@ -11138,7 +11382,14 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
       var vt = tagSer ? getPodV3SeriesVal(c.slot.byBranch[tagSer.id], mode) : null;
       return { x: c.x, pt: c.pt, yTag: vt !== null ? yOf(vt) : tagY };
     });
-    drawFutureZoneAndTag(ctx, pad, plotW, plotH, taggedCoords, "yTag", tagTxt, tagClr);
+    var drawnForecastV3TagY = drawFutureZoneAndTag(ctx, pad, plotW, plotH, taggedCoords, "yTag", tagTxt, tagClr, nowEp, xOf);
+    if (mode === "price") {
+      if (tapePts.length) {
+        drawActualTapeOverlay(ctx, pad, plotW, plotH, tapePts, xOf, yOf, Number(coords[coords.length - 1].slot.target_epoch), drawnForecastV3TagY);
+      } else {
+        drawFallbackSlotActualLine(ctx, coords, yOf, podV3State.hoverIdx);
+      }
+    }
 
     if (podV3State.hoverIdx >= 0 && podV3State.hoverIdx < coords.length) {
       var pch = coords[podV3State.hoverIdx];

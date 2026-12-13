@@ -3761,10 +3761,170 @@ class P2ShadowDashboardTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
 
-if __name__ == "__main__":
-    unittest.main()
+class ActualTapeAndLiveQuoteTests(unittest.TestCase):
+    """Continuous 5m actual tape + live quote fallback and test-DB isolation."""
 
+    def test_live_quote_waterfall_and_continuous_tape(self) -> None:
+        from datetime import datetime, timezone
+        from core.market_intelligence.bubble_shadow_dashboard_reader import (
+            _build_actual_price_tape,
+            _load_live_abshodeh_quote,
+            build_bubble_shadow_timeline_document,
+        )
 
+        base = 1796824800  # multiple of 300
+        now_ep = base + 420  # 2 minutes into (base+300 .. base+600)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ohlcv = root / "herat-abshodeh-ohlcv.sqlite3"
+            conn = sqlite3.connect(ohlcv)
+            try:
+                conn.execute(
+                    "CREATE TABLE rollup_bars (timeframe TEXT, series_code TEXT, bar_epoch INTEGER, close REAL)"
+                )
+                # Closed 5m bars: base-300 -> close at base, base -> close at base+300
+                conn.execute(
+                    "INSERT INTO rollup_bars VALUES ('5m', 'ABSHODEH_PAPER_TOMORROW', ?, ?)",
+                    (base - 300, 111_800_000.0),
+                )
+                conn.execute(
+                    "INSERT INTO rollup_bars VALUES ('5m', 'ABSHODEH_PAPER_TOMORROW', ?, ?)",
+                    (base, 111_900_000.0),
+                )
+                # In-progress 5m bar starting at base+300 (closes base+600 > now_ep)
+                conn.execute(
+                    "INSERT INTO rollup_bars VALUES ('5m', 'ABSHODEH_PAPER_TOMORROW', ?, ?)",
+                    (base + 300, 112_020_000.0),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            snap = root / "latest-estimator-snapshot.json"
+            occ_iso = datetime.fromtimestamp(now_ep - 8, tz=timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            )
+            snap.write_text(
+                json.dumps(
+                    {
+                        "inputs": [
+                            {
+                                "component": "MELTED_PAPER_TOMORROW",
+                                "freshness": "FRESH",
+                                "point_value": "112150000",
+                                "age_seconds": 8.0,
+                                "occurred_at_utc": occ_iso,
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            closes = {base: 111_800_000, base + 300: 111_900_000}
+
+            # 1. Live snapshot wins when FRESH
+            live_q = _load_live_abshodeh_quote(snap, ohlcv, closes, now_epoch=now_ep)
+            self.assertIsNotNone(live_q)
+            assert live_q is not None
+            self.assertEqual(live_q["source"], "estimator_live_snapshot")
+            self.assertTrue(live_q["is_live"])
+            self.assertEqual(live_q["price_toman"], 112_150_000)
+
+            tape = _build_actual_price_tape(
+                closes, live_q, min_epoch=base - 600, max_epoch=now_ep
+            )
+            self.assertEqual(len(tape), 3)
+            self.assertFalse(tape[0]["is_live"])
+            self.assertFalse(tape[1]["is_live"])
+            self.assertTrue(tape[-1]["is_live"])
+            self.assertEqual(tape[-1]["price_toman"], 112_150_000)
+
+            # 2. Stale/missing snapshot falls back to in-progress 5m bar
+            snap.write_text(
+                json.dumps(
+                    {
+                        "inputs": [
+                            {
+                                "component": "MELTED_PAPER_TOMORROW",
+                                "freshness": "STALE",
+                                "point_value": "110000000",
+                                "age_seconds": 5000.0,
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            prog_q = _load_live_abshodeh_quote(snap, ohlcv, closes, now_epoch=now_ep)
+            assert prog_q is not None
+            self.assertEqual(prog_q["source"], "ohlcv_5m_in_progress")
+            self.assertTrue(prog_q["is_live"])
+            self.assertEqual(prog_q["price_toman"], 112_020_000)
+
+            # 3. Missing snapshot + missing in-progress bar falls back to latest closed 5m close
+            closed_q = _load_live_abshodeh_quote(
+                None, root / "missing-ohlcv.sqlite3", closes, now_epoch=now_ep
+            )
+            assert closed_q is not None
+            self.assertEqual(closed_q["source"], "ohlcv_5m_closed")
+            self.assertFalse(closed_q["is_live"])
+            self.assertEqual(closed_q["price_toman"], 111_900_000)
+
+            # 4. Isolated temp-DB directory (no OHLCV or snapshot) must NOT read live prod DBs
+            iso_dir = root / "isolated"
+            iso_dir.mkdir(parents=True, exist_ok=True)
+            doc_iso = build_bubble_shadow_timeline_document(
+                ledger_path=iso_dir / "missing_shadow.sqlite3",
+                pod_v3_eval_ledger_path=iso_dir / "missing_v3.sqlite3",
+                pod_scenario_ledger_path=iso_dir / "missing_v2.sqlite3",
+                now_epoch=now_ep,
+            )
+            self.assertEqual(doc_iso["now_epoch"], now_ep)
+            self.assertEqual(doc_iso["actual_price_tape"], [])
+            self.assertIsNone(doc_iso["live_abshodeh"])
+
+            # Even when root has ohlcv, primary_snapshot_path omitted isolates from live prod snapshot
+            missing_ledger = root / "missing_shadow.sqlite3"
+            doc_no_prod_snap = build_bubble_shadow_timeline_document(
+                ledger_path=missing_ledger,
+                pod_v3_eval_ledger_path=root / "missing_v3.sqlite3",
+                pod_scenario_ledger_path=root / "missing_v2.sqlite3",
+                now_epoch=now_ep,
+            )
+            self.assertEqual(
+                doc_no_prod_snap["live_abshodeh"]["source"], "ohlcv_5m_in_progress"
+            )
+            self.assertEqual(len(doc_no_prod_snap["actual_price_tape"]), 3)
+
+            # With explicit primary_snapshot_path & ohlcv_db_path, returns continuous tape
+            snap.write_text(
+                json.dumps(
+                    {
+                        "inputs": [
+                            {
+                                "component": "MELTED_PAPER_TOMORROW",
+                                "freshness": "FRESH",
+                                "point_value": "112150000",
+                                "age_seconds": 8.0,
+                                "occurred_at_utc": occ_iso,
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            doc_full = build_bubble_shadow_timeline_document(
+                ledger_path=missing_ledger,
+                pod_v3_eval_ledger_path=root / "missing_v3.sqlite3",
+                pod_scenario_ledger_path=root / "missing_v2.sqlite3",
+                ohlcv_db_path=ohlcv,
+                primary_snapshot_path=snap,
+                now_epoch=now_ep,
+            )
+            self.assertTrue(doc_full["live_abshodeh"]["is_live"])
+            self.assertEqual(doc_full["live_abshodeh"]["price_toman"], 112_150_000)
+            self.assertEqual(len(doc_full["actual_price_tape"]), 3)
 
 
 if __name__ == "__main__":

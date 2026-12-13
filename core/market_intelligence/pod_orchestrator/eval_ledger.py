@@ -1860,7 +1860,7 @@ class EvalLedgerStore:
                 ORDER BY o.target_epoch ASC
                 LIMIT 400
                 """,
-                (now_ts - EVAL_BAR_SHIFT_5M_SEC,),
+                (now_ts,),
             ).fetchall()
             if not pending:
                 return result

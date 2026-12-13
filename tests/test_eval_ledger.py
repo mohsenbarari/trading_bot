@@ -1764,3 +1764,58 @@ class Workstream1LedgerIntegrityTests(unittest.TestCase):
         self.assertEqual(origin["origin_herat_toman"], 0.0)
         self.assertEqual(origin["origin_parity_toman"], 0.0)
         self.assertIsNone(origin["origin_log_bubble_bps"])
+
+    def test_settle_matured_outcomes_settles_at_exact_target_close_epoch(self) -> None:
+        tick = _tehran(2026, 12, 16, 10, 0)
+        target = tick + 3600  # close epoch of a 5m bar (10:55 -> 11:00)
+        clock = _clock(
+            tick=tick,
+            horizon="60m",
+            origin=tick,
+            target=target,
+            tehran_state="OPEN",
+            herat_state="OPEN",
+            xau_state="OPEN",
+            crosses=False,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "eval.sqlite3"
+            ohlcv = Path(tmp) / "ohlcv.sqlite3"
+            # One closed bar closing exactly at target, plus one STILL-OPEN bar
+            # starting at target (closing at target + 300 > now_epoch=target).
+            _create_ohlcv(
+                ohlcv,
+                [
+                    _bar_at_close(el.ABSHODEH_SERIES, target, ABSHODEH * 1.003),
+                    _bar_at_close(el.ABSHODEH_SERIES, target + 300, ABSHODEH * 1.050),
+                ],
+            )
+            store = el.EvalLedgerStore(db)
+            store.init_schema()
+            store.record_tick_predictions(
+                tick_epoch=tick,
+                clocks={"60m": clock},
+                branches=[_branch("v2_anchor", "60m", p50=15.0)],
+                origin={
+                    "origin_abshodeh_toman": ABSHODEH,
+                    "origin_herat_toman": HERAT,
+                    "origin_xauusd": XAUUSD,
+                },
+            )
+            res = store.settle_matured_outcomes(ohlcv, now_epoch=target)
+            self.assertGreaterEqual(res["outcomes_updated"], 1)
+            conn = sqlite3.connect(str(db))
+            conn.row_factory = sqlite3.Row
+            try:
+                row = conn.execute(
+                    "SELECT * FROM eval_outcomes WHERE tick_epoch = ? AND horizon = '60m'",
+                    (tick,),
+                ).fetchone()
+            finally:
+                conn.close()
+            assert row is not None
+            self.assertEqual(row["abshodeh_status"], "SETTLED")
+            self.assertEqual(row["matched_abshodeh_bar_epoch"], target)
+            self.assertAlmostEqual(
+                float(row["actual_abshodeh_toman"]), ABSHODEH * 1.003, places=4
+            )

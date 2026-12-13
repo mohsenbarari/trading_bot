@@ -35,6 +35,9 @@ DEFAULT_POD_V3_EVAL_LEDGER_PATH = DEFAULT_POD_ORCHESTRATOR_DIR / "v3_eval_ledger
 DEFAULT_OHLCV_DB_PATH = Path(
     "/srv/trading-bot/production-data/market-pipeline/snapshots/herat-abshodeh-ohlcv.sqlite3"
 )
+DEFAULT_PRIMARY_SNAPSHOT_PATH = Path(
+    "/srv/trading-bot/production-data/market-pipeline/snapshots/latest-estimator-snapshot.json"
+)
 
 POD_STALE_PENDING_CUTOFF_SEC = 2700
 POD_TIMELINE_HORIZONS: tuple[str, ...] = ("30m", "60m", "240m")
@@ -319,6 +322,182 @@ def _resolve_ohlcv_db_path(
         candidate = Path(ledger_path).parent / "herat-abshodeh-ohlcv.sqlite3"
         return candidate if candidate.exists() else None
     return DEFAULT_OHLCV_DB_PATH
+
+
+def _resolve_primary_snapshot_path(
+    primary_snapshot_path: Path | None, *, ledger_path: Path | None = None
+) -> Path | None:
+    """Resolve the live estimator snapshot path, isolating temp-DB tests."""
+
+    if primary_snapshot_path is not None:
+        return Path(primary_snapshot_path)
+    if ledger_path is not None:
+        return None
+    env_val = os.environ.get("COIN_RATE_ESTIMATOR_PRIMARY_SNAPSHOT", "").strip()
+    if env_val:
+        return Path(env_val)
+    return DEFAULT_PRIMARY_SNAPSHOT_PATH
+
+
+def _load_live_abshodeh_quote(
+    primary_snapshot_path: Path | None,
+    ohlcv_db_path: Path | None,
+    ohlcv_closes: Mapping[int, int],
+    *,
+    now_epoch: int,
+) -> dict[str, Any] | None:
+    """Resolve real-time melted gold quote: live snapshot -> in-progress bar -> closed bar."""
+
+    now_ep = int(now_epoch)
+    if primary_snapshot_path is not None and Path(primary_snapshot_path).exists():
+        snap = _safe_read_json(Path(primary_snapshot_path))
+        inputs = snap.get("inputs") if isinstance(snap, Mapping) else None
+        if isinstance(inputs, list):
+            for item in inputs:
+                if not isinstance(item, Mapping):
+                    continue
+                if str(item.get("component") or "").strip().upper() != "MELTED_PAPER_TOMORROW":
+                    continue
+                if str(item.get("freshness") or "").strip().upper() != "FRESH":
+                    continue
+                val_f = _finite_float(item.get("point_value"))
+                if val_f is None or val_f <= 0.0:
+                    continue
+                age_val = _finite_float(item.get("age_seconds"))
+                if age_val is not None and age_val > 900.0:
+                    continue
+                quote_ep = now_ep
+                occ_raw = str(item.get("occurred_at_utc") or "").strip()
+                if occ_raw:
+                    try:
+                        occ_dt = datetime.fromisoformat(occ_raw.replace("Z", "+00:00"))
+                        if occ_dt.tzinfo is None:
+                            occ_dt = occ_dt.replace(tzinfo=timezone.utc)
+                        quote_ep = int(occ_dt.timestamp())
+                    except ValueError:
+                        quote_ep = now_ep
+                if abs(now_ep - quote_ep) > 900:
+                    continue
+                ts = _format_tehran_ts(quote_ep)
+                return {
+                    "price_toman": int(round(val_f)),
+                    "epoch": int(quote_ep),
+                    "time": ts["time"],
+                    "date_jalali": ts["date_jalali"],
+                    "jalali_dt": ts["jalali_dt"],
+                    "source": "estimator_live_snapshot",
+                    "age_sec": max(0, now_ep - int(quote_ep)),
+                    "is_live": True,
+                }
+
+    if ohlcv_db_path is not None and Path(ohlcv_db_path).exists():
+        try:
+            conn = _open_readonly_sqlite(
+                Path(ohlcv_db_path), "SELECT 1 FROM rollup_bars LIMIT 1"
+            )
+        except (OSError, sqlite3.Error):
+            conn = None
+        if conn is not None:
+            row = None
+            try:
+                row = conn.execute(
+                    """
+                    SELECT bar_epoch, close FROM rollup_bars
+                    WHERE timeframe = '5m' AND series_code = 'ABSHODEH_PAPER_TOMORROW'
+                      AND bar_epoch <= ? AND bar_epoch + 300 > ?
+                    ORDER BY bar_epoch DESC
+                    LIMIT 1
+                    """,
+                    (now_ep, now_ep),
+                ).fetchone()
+            except (OSError, sqlite3.Error):
+                row = None
+            finally:
+                conn.close()
+            if row is not None:
+                bar_ep_f = _finite_float(row[0])
+                close_f = _finite_float(row[1])
+                if bar_ep_f is not None and close_f is not None and close_f > 0.0:
+                    ts = _format_tehran_ts(now_ep)
+                    return {
+                        "price_toman": int(round(close_f)),
+                        "epoch": now_ep,
+                        "time": ts["time"],
+                        "date_jalali": ts["date_jalali"],
+                        "jalali_dt": ts["jalali_dt"],
+                        "source": "ohlcv_5m_in_progress",
+                        "age_sec": max(0, now_ep - int(bar_ep_f)),
+                        "is_live": True,
+                    }
+
+    if ohlcv_closes:
+        max_ep = max(ohlcv_closes)
+        ts = _format_tehran_ts(max_ep)
+        return {
+            "price_toman": int(ohlcv_closes[max_ep]),
+            "epoch": int(max_ep),
+            "time": ts["time"],
+            "date_jalali": ts["date_jalali"],
+            "jalali_dt": ts["jalali_dt"],
+            "source": "ohlcv_5m_closed",
+            "age_sec": max(0, now_ep - int(max_ep)),
+            "is_live": False,
+        }
+    return None
+
+
+def _build_actual_price_tape(
+    ohlcv_closes: Mapping[int, int],
+    live_quote: Mapping[str, Any] | None,
+    *,
+    min_epoch: int,
+    max_epoch: int,
+) -> list[dict[str, Any]]:
+    """Build a continuous sorted tape of finalized 5m closes plus live tip."""
+
+    tape: list[dict[str, Any]] = []
+    lo = int(min_epoch)
+    hi = int(max_epoch)
+    for ep in sorted(ohlcv_closes):
+        if ep < lo or ep > hi:
+            continue
+        px = ohlcv_closes.get(ep)
+        if px is None or px <= 0:
+            continue
+        ts = _format_tehran_ts(int(ep))
+        tape.append(
+            {
+                "epoch": int(ep),
+                "time": ts["time"],
+                "date_jalali": ts["date_jalali"],
+                "jalali_dt": ts["jalali_dt"],
+                "price_toman": int(px),
+                "is_live": False,
+            }
+        )
+    if isinstance(live_quote, Mapping) and bool(live_quote.get("is_live")):
+        live_px = live_quote.get("price_toman")
+        live_ep = live_quote.get("epoch")
+        if (
+            live_px is not None
+            and live_ep is not None
+            and int(live_px) > 0
+            and int(live_ep) >= lo
+        ):
+            live_ep_i = int(live_ep)
+            point = {
+                "epoch": live_ep_i,
+                "time": str(live_quote.get("time") or ""),
+                "date_jalali": str(live_quote.get("date_jalali") or ""),
+                "jalali_dt": str(live_quote.get("jalali_dt") or ""),
+                "price_toman": int(live_px),
+                "is_live": True,
+            }
+            if not tape or live_ep_i > int(tape[-1]["epoch"]):
+                tape.append(point)
+            elif live_ep_i == int(tape[-1]["epoch"]):
+                tape[-1] = point
+    return tape
 
 
 def _load_closed_5m_abshodeh_closes(
@@ -694,6 +873,7 @@ def build_bubble_shadow_timeline_document(
     pod_scenario_ledger_path: Path | None = None,
     pod_v3_eval_ledger_path: Path | None = None,
     ohlcv_db_path: Path | None = None,
+    primary_snapshot_path: Path | None = None,
 ) -> dict[str, Any]:
     """Build the 48-hour (or configurable 6-168h) Bubble Shadow timeline JSON payload."""
 
@@ -708,10 +888,29 @@ def build_bubble_shadow_timeline_document(
     resolved_lvp = live_vs_prod_path or (resolved_ledger.parent / "live_vs_prod_report.json")
     now_ep = int(now_epoch) if now_epoch is not None else int(time.time())
     cutoff_ep = now_ep - hours * 3600
+    isolation_ledger = ledger_path or pod_scenario_ledger_path or pod_v3_eval_ledger_path
+    resolved_ohlcv_db = _resolve_ohlcv_db_path(
+        ohlcv_db_path, ledger_path=isolation_ledger
+    )
     ohlcv_closes = _load_closed_5m_abshodeh_closes(
-        _resolve_ohlcv_db_path(ohlcv_db_path, ledger_path=ledger_path),
+        resolved_ohlcv_db,
         min_close_epoch=cutoff_ep - 86_400,
         max_close_epoch=now_ep,
+    )
+    resolved_primary_snap = _resolve_primary_snapshot_path(
+        primary_snapshot_path, ledger_path=isolation_ledger
+    )
+    live_abshodeh = _load_live_abshodeh_quote(
+        resolved_primary_snap,
+        resolved_ohlcv_db,
+        ohlcv_closes,
+        now_epoch=now_ep,
+    )
+    actual_price_tape = _build_actual_price_tape(
+        ohlcv_closes,
+        live_abshodeh,
+        min_epoch=cutoff_ep - 3_600,
+        max_epoch=now_ep,
     )
     complementary_ta = load_complementary_ta_block(
         ta_snapshot_path,
@@ -740,6 +939,9 @@ def build_bubble_shadow_timeline_document(
         return {
             "available": False,
             "error": "دفتر ثبت مدل Shadow هنوز ایجاد نشده است.",
+            "now_epoch": now_ep,
+            "live_abshodeh": live_abshodeh,
+            "actual_price_tape": actual_price_tape,
             "horizon": horizon,
             "model": model,
             "hours": hours,
@@ -1181,6 +1383,9 @@ def build_bubble_shadow_timeline_document(
     return {
         "available": True,
         "generated_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "now_epoch": now_ep,
+        "live_abshodeh": live_abshodeh,
+        "actual_price_tape": actual_price_tape,
         "horizon": horizon,
         "model": model,
         "hours": hours,
