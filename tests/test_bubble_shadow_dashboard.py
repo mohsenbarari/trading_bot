@@ -2685,6 +2685,275 @@ class ComplementaryTABlockTests(unittest.TestCase):
             )
             self.assertEqual(empty["complementary_ta"], {"available": False})
 
+    def test_all_three_charts_unify_actual_abshodeh_to_closed_5m_ohlcv_and_keep_pending_45m(self) -> None:
+        from core.market_intelligence.bubble_shadow_dashboard_reader import (
+            _load_closed_5m_abshodeh_closes,
+        )
+
+        now_ep = 1796825000
+        tgt_ep = now_ep - 1800
+        origin = 110_000_000.0
+        closed_px = 111_500_000
+        unclosed_px = 119_000_000
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shadow_db = root / "shadow_ledger.sqlite3"
+            ta_snapshot = root / "ta_shadow_latest_snapshot.json"
+            ta_ledger = root / "ta_shadow_ledger.sqlite3"
+            scenario_db = root / "scenario_ledger.sqlite3"
+            v3_db = root / "v3_eval_ledger.sqlite3"
+            ohlcv_db = root / "herat-abshodeh-ohlcv.sqlite3"
+
+            _create_shadow_db(shadow_db, now_epoch=now_ep)
+            _write_ta_snapshot(ta_snapshot, now_epoch=now_ep)
+            _create_ta_joint_ledger(ta_ledger, now_epoch=now_ep)
+
+            # Chart 1 deliberately-stale ledger actual vs a divergent target bar price.
+            conn = sqlite3.connect(shadow_db)
+            try:
+                conn.execute(
+                    "UPDATE shadow_predictions SET abshodeh_price_toman = ? "
+                    "WHERE bar_end_epoch = ? AND horizon = '30m' "
+                    "AND model = 'regime_ensemble_v2'",
+                    (111_370_000.0, tgt_ep),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+            conn = sqlite3.connect(ta_ledger)
+            try:
+                conn.execute(
+                    "UPDATE joint_shadow_predictions SET actual_abshodeh_toman = ? "
+                    "WHERE horizon = '60m'",
+                    (111_370_000.0,),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            # Chart 2: a partial (stale) settlement value in the scenario ledger.
+            conn = sqlite3.connect(scenario_db)
+            try:
+                conn.executescript(
+                    """
+                    CREATE TABLE scenario_forecasts (
+                        tick_epoch INTEGER NOT NULL, horizon TEXT NOT NULL, minutes INTEGER NOT NULL,
+                        target_epoch INTEGER NOT NULL, crosses_overnight INTEGER NOT NULL,
+                        origin_abshodeh_toman REAL NOT NULL, origin_parity_toman REAL NOT NULL,
+                        origin_herat_toman REAL NOT NULL, origin_xauusd REAL NOT NULL,
+                        start_bubble_bps REAL NOT NULL, anchor_price_toman REAL NOT NULL,
+                        bubble_only_price_toman REAL NOT NULL, dollar_implied_price_toman REAL NOT NULL,
+                        divergence_gap_toman REAL NOT NULL, conflict_state TEXT NOT NULL,
+                        conflict_score REAL NOT NULL, consensus_direction TEXT NOT NULL,
+                        main_scenario_id TEXT NOT NULL, main_target_toman REAL NOT NULL,
+                        main_p10_toman REAL NOT NULL, main_p90_toman REAL NOT NULL,
+                        prob_main REAL NOT NULL, prob_alt REAL NOT NULL, prob_risk REAL NOT NULL,
+                        alt_target_toman REAL NOT NULL, risk_target_toman REAL NOT NULL,
+                        ai_mode TEXT NOT NULL, ai_verified INTEGER NOT NULL,
+                        scenarios_json TEXT NOT NULL, ai_narrative_json TEXT NOT NULL,
+                        matured_at_utc TEXT, matched_bar_epoch INTEGER,
+                        actual_abshodeh_toman REAL, actual_herat_toman REAL,
+                        actual_xauusd REAL, actual_ret_bps REAL, winning_scenario_id TEXT,
+                        main_hit INTEGER, top2_hit INTEGER, in_main_band INTEGER,
+                        scenario_brier REAL, anchor_abs_err_toman REAL, zero_abs_err_toman REAL,
+                        PRIMARY KEY (tick_epoch, horizon)
+                    )
+                    """
+                )
+                conn.execute(
+                    "INSERT INTO scenario_forecasts VALUES (" + ",".join(["?"] * 43) + ")",
+                    (
+                        now_ep - 3600, "60m", 60, tgt_ep, 0, origin, origin, origin * 0.99, 2650.0,
+                        0.0, 100_100_000.0, 100_150_000.0, 99_950_000.0, 200_000.0,
+                        "DIVERGENCE_BUBBLE_UP_DOLLAR_DOWN", 0.5, "UP", "SCENARIO_A_MAIN",
+                        100_120_000.0, 99_700_000.0, 100_500_000.0, 0.50, 0.30, 0.20,
+                        99_950_000.0, 100_150_000.0, "GPU_AI_VERIFIED", 1, "[]", "{}",
+                        "2026-12-12T12:00:00Z", tgt_ep, 111_360_000.0, origin * 0.99,
+                        2651.0, 17.98, "SCENARIO_A_MAIN", 1, 1, 1, 0.25, 80_000.0, 180_000.0,
+                    ),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+
+            # Chart 3: one matured V3 tick plus a 20-minute-old pending tick.
+            conn = sqlite3.connect(v3_db)
+            try:
+                conn.executescript(
+                    """
+                    CREATE TABLE eval_ticks (
+                        tick_epoch INTEGER NOT NULL, horizon TEXT NOT NULL,
+                        origin_bar_epoch INTEGER NOT NULL, target_epoch INTEGER NOT NULL,
+                        crosses_overnight INTEGER DEFAULT 0,
+                        origin_abshodeh_toman REAL, market_regime TEXT,
+                        xau_state TEXT, herat_state TEXT, tehran_state TEXT,
+                        PRIMARY KEY (tick_epoch, horizon)
+                    );
+                    CREATE TABLE eval_outcomes (
+                        tick_epoch INTEGER NOT NULL, horizon TEXT NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'PENDING',
+                        abshodeh_status TEXT DEFAULT 'PENDING',
+                        matched_abshodeh_bar_epoch INTEGER,
+                        actual_abshodeh_toman REAL,
+                        actual_abshodeh_log_bps REAL,
+                        abshodeh_event TEXT,
+                        PRIMARY KEY (tick_epoch, horizon)
+                    );
+                    CREATE TABLE eval_branch_predictions (
+                        tick_epoch INTEGER NOT NULL, horizon TEXT NOT NULL,
+                        branch_id TEXT NOT NULL, decision_state TEXT,
+                        abstain_reason TEXT, p10_bps REAL, p50_bps REAL, p90_bps REAL,
+                        prob_up REAL, prob_range REAL, prob_down REAL, confidence REAL,
+                        meta_json TEXT, available INTEGER DEFAULT 1,
+                        PRIMARY KEY (tick_epoch, horizon, branch_id)
+                    );
+                    """
+                )
+
+                def _ins_v3_tick(t_ep: int, bar_ep: int, target: int) -> None:
+                    conn.execute(
+                        "INSERT INTO eval_ticks (tick_epoch, horizon, origin_bar_epoch, "
+                        "target_epoch, crosses_overnight, origin_abshodeh_toman, "
+                        "market_regime, xau_state, herat_state, tehran_state) "
+                        "VALUES (?, '60m', ?, ?, 0, ?, 'CALM_RANGE', 'OPEN', 'OPEN', 'OPEN')",
+                        (t_ep, bar_ep, target, origin),
+                    )
+                    conn.execute(
+                        "INSERT INTO eval_branch_predictions (tick_epoch, horizon, "
+                        "branch_id, decision_state, abstain_reason, p10_bps, p50_bps, "
+                        "p90_bps, prob_up, prob_range, prob_down, confidence, "
+                        "meta_json, available) "
+                        "VALUES (?, '60m', 'quant_core_4a', 'CALL_UP', '', -10.0, "
+                        "12.0, 40.0, 0.55, 0.30, 0.15, 0.62, '{}', 1)",
+                        (t_ep,),
+                    )
+
+                matured_tick = now_ep - 3600
+                _ins_v3_tick(matured_tick, now_ep - 3600, tgt_ep)
+                conn.execute(
+                    "INSERT INTO eval_outcomes (tick_epoch, horizon, status, "
+                    "abshodeh_status, matched_abshodeh_bar_epoch, actual_abshodeh_toman) "
+                    "VALUES (?, '60m', 'SETTLED', 'SETTLED', ?, ?)",
+                    (matured_tick, tgt_ep, float(closed_px)),
+                )
+                pending_tick = now_ep - 600
+                _ins_v3_tick(pending_tick, now_ep - 600, now_ep - 1200)
+                conn.execute(
+                    "INSERT INTO eval_outcomes (tick_epoch, horizon, status, "
+                    "abshodeh_status, matched_abshodeh_bar_epoch, actual_abshodeh_toman) "
+                    "VALUES (?, '60m', 'PENDING', 'PENDING', NULL, NULL)",
+                    (pending_tick,),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+
+            # Finalized closed 5m bar + a future/unclosed in-progress bar.
+            conn = sqlite3.connect(ohlcv_db)
+            try:
+                conn.executescript(
+                    """
+                    CREATE TABLE rollup_bars (
+                        timeframe TEXT NOT NULL, series_code TEXT NOT NULL,
+                        bar_epoch INTEGER NOT NULL, open REAL NOT NULL, high REAL NOT NULL,
+                        low REAL NOT NULL, close REAL NOT NULL, tick_count INTEGER NOT NULL,
+                        PRIMARY KEY (timeframe, series_code, bar_epoch)
+                    )
+                    """
+                )
+                conn.executemany(
+                    "INSERT INTO rollup_bars VALUES ('5m', ?, ?, ?, ?, ?, ?, 5)",
+                    [
+                        (
+                            "ABSHODEH_PAPER_TOMORROW",
+                            tgt_ep - 300,
+                            float(closed_px),
+                            float(closed_px),
+                            float(closed_px),
+                            float(closed_px),
+                        ),
+                        (
+                            "ABSHODEH_PAPER_TOMORROW",
+                            now_ep - 60,
+                            float(unclosed_px),
+                            float(unclosed_px),
+                            float(unclosed_px),
+                            float(unclosed_px),
+                        ),
+                    ],
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            closes = _load_closed_5m_abshodeh_closes(
+                ohlcv_db, min_close_epoch=now_ep - 86_400, max_close_epoch=now_ep
+            )
+            self.assertEqual(closes.get(tgt_ep), closed_px)
+            self.assertNotIn(now_ep + 240, closes)
+
+            doc = build_bubble_shadow_timeline_document(
+                {"horizon": ["30m"], "hours": ["48"]},
+                ohlcv_db_path=ohlcv_db,
+                now_epoch=now_ep,
+                ledger_path=shadow_db,
+                ta_snapshot_path=ta_snapshot,
+                ta_ledger_path=ta_ledger,
+                pod_signal_bus_path=root / "signal_bus.sqlite3",
+                pod_scenario_ledger_path=scenario_db,
+                pod_v3_eval_ledger_path=v3_db,
+            )
+
+            chart1_points = [p for p in doc["points"] if p["status"] == "matured"]
+            self.assertEqual(len(chart1_points), 1)
+            self.assertEqual(chart1_points[0]["target_abshodeh_toman"], closed_px)
+            chart1_mm = [
+                p
+                for p in doc["multi_model_series"]["regime_ensemble_v2"]
+                if p["status"] == "matured"
+            ]
+            self.assertEqual(chart1_mm[0]["target_abshodeh_toman"], closed_px)
+            joint_rows = doc["complementary_ta"]["joint_series_by_horizon"]["60m"]
+            self.assertTrue(joint_rows)
+            self.assertEqual(joint_rows[0]["actual_abshodeh_toman"], closed_px)
+
+            chart2_rows = doc["pod_models"]["horizons"]["60m"]["series"]["pod_v2_meta"]
+            chart2_matured = [p for p in chart2_rows if p["status"] == "matured"]
+            self.assertEqual(len(chart2_matured), 1)
+            self.assertEqual(chart2_matured[0]["actual_abshodeh_toman"], closed_px)
+            self.assertEqual(chart2_matured[0]["matched_bar_epoch"], tgt_ep)
+
+            chart3_rows = doc["pod_v3_models"]["horizons"]["60m"]["series"]["quant_core_4a"]
+            chart3_matured = [p for p in chart3_rows if p["status"] == "matured"]
+            self.assertEqual(len(chart3_matured), 1)
+            self.assertEqual(chart3_matured[0]["actual_abshodeh_toman"], closed_px)
+            chart3_pending = [p for p in chart3_rows if p["status"] == "pending"]
+            self.assertTrue(
+                any(p["target_epoch"] == now_ep - 1200 for p in chart3_pending)
+            )
+
+            all_actuals = (
+                [p["target_abshodeh_toman"] for p in chart1_points]
+                + [p["target_abshodeh_toman"] for p in chart1_mm]
+                + [p["actual_abshodeh_toman"] for p in joint_rows]
+                + [p["actual_abshodeh_toman"] for p in chart2_rows]
+                + [p["actual_abshodeh_toman"] for p in chart3_rows]
+            )
+            self.assertNotIn(unclosed_px, all_actuals)
+            self.assertEqual(
+                {
+                    chart1_points[0]["target_abshodeh_toman"],
+                    chart1_mm[0]["target_abshodeh_toman"],
+                    joint_rows[0]["actual_abshodeh_toman"],
+                    chart2_matured[0]["actual_abshodeh_toman"],
+                    chart3_matured[0]["actual_abshodeh_toman"],
+                },
+                {closed_px},
+            )
+
+
     def test_ta_sr_overlay_series_mapping_and_fail_open(self) -> None:
         now_ep = 1796625000
         with tempfile.TemporaryDirectory() as tmp:

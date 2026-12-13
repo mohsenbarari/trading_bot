@@ -650,14 +650,24 @@ class ScenarioLedgerStore:
             window_lo = int(min(targets)) - 6 * 3600
             window_hi = int(max(targets)) + 6 * 3600
             absh_ep, absh_px = _read_5m_closes(
-                connection, "ABSHODEH_PAPER_TOMORROW", window_lo, window_hi
+                connection,
+                "ABSHODEH_PAPER_TOMORROW",
+                window_lo,
+                window_hi,
+                max_close_epoch=now,
             )
             herat_ep, herat_px = _read_5m_closes(
-                connection, "HERAT_PAPER_TOMORROW", window_lo, window_hi
+                connection,
+                "HERAT_PAPER_TOMORROW",
+                window_lo,
+                window_hi,
+                max_close_epoch=now,
             )
-            xau_ep, xau_px = _read_5m_closes(connection, "XAUUSD", window_lo, window_hi)
+            xau_ep, xau_px = _read_5m_closes(
+                connection, "XAUUSD", window_lo, window_hi, max_close_epoch=now
+            )
             latest_close = _latest_close_epoch(
-                connection, "ABSHODEH_PAPER_TOMORROW"
+                connection, "ABSHODEH_PAPER_TOMORROW", max_close_epoch=now
             )
         finally:
             connection.close()
@@ -836,10 +846,25 @@ def _forecast_values(
 
 
 def _read_5m_closes(
-    connection: sqlite3.Connection, series_code: str, min_epoch: int, max_epoch: int
+    connection: sqlite3.Connection,
+    series_code: str,
+    min_epoch: int,
+    max_epoch: int,
+    *,
+    max_close_epoch: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Read 5m bars and shift bucket-start epochs to exact bar-close epochs."""
+    """Read 5m bars and shift bucket-start epochs to exact bar-close epochs.
 
+    ``max_close_epoch`` clamps the feed to already-closed bars: an in-progress
+    5m bucket (``bar_epoch + BAR_SHIFT_SECONDS_5M > max_close_epoch``) is never
+    read, so a partial bar can never settle a matured scenario.
+    """
+
+    query_max_epoch = int(max_epoch)
+    if max_close_epoch is not None:
+        query_max_epoch = min(
+            query_max_epoch, int(max_close_epoch) - BAR_SHIFT_SECONDS_5M
+        )
     rows = connection.execute(
         """
         SELECT bar_epoch, close FROM rollup_bars
@@ -847,7 +872,7 @@ def _read_5m_closes(
           AND bar_epoch >= ? AND bar_epoch <= ?
         ORDER BY bar_epoch ASC
         """,
-        (str(series_code), int(min_epoch), int(max_epoch)),
+        (str(series_code), int(min_epoch), query_max_epoch),
     ).fetchall()
     if not rows:
         return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.float64)
@@ -856,17 +881,29 @@ def _read_5m_closes(
     )
     closes = np.asarray([_safe_float(row[1]) for row in rows], dtype=np.float64)
     valid = np.isfinite(closes) & (closes > 0.0)
+    if max_close_epoch is not None:
+        valid &= close_epochs <= int(max_close_epoch)
     return close_epochs[valid], closes[valid]
 
 
 def _latest_close_epoch(
-    connection: sqlite3.Connection, series_code: str
+    connection: sqlite3.Connection,
+    series_code: str,
+    *,
+    max_close_epoch: int | None = None,
 ) -> int:
-    row = connection.execute(
-        "SELECT MAX(bar_epoch) AS bar_epoch FROM rollup_bars "
-        "WHERE timeframe = '5m' AND series_code = ?",
-        (str(series_code),),
-    ).fetchone()
+    if max_close_epoch is not None:
+        row = connection.execute(
+            "SELECT MAX(bar_epoch) AS bar_epoch FROM rollup_bars "
+            "WHERE timeframe = '5m' AND series_code = ? AND bar_epoch <= ?",
+            (str(series_code), int(max_close_epoch) - BAR_SHIFT_SECONDS_5M),
+        ).fetchone()
+    else:
+        row = connection.execute(
+            "SELECT MAX(bar_epoch) AS bar_epoch FROM rollup_bars "
+            "WHERE timeframe = '5m' AND series_code = ?",
+            (str(series_code),),
+        ).fetchone()
     if row is None or row["bar_epoch"] is None:
         return 0
     return int(row["bar_epoch"]) + BAR_SHIFT_SECONDS_5M
@@ -906,11 +943,16 @@ def _match_close_index(
     if ep.size == 0:
         return None
     target = int(target_epoch)
+    if now_epoch is not None and int(now_epoch) < target:
+        return None
     if int(latest_close_epoch) < target:
         return None
     diffs = ep - target
     tolerance = int(tolerance_seconds)
-    post = np.flatnonzero((diffs >= 0) & (diffs <= tolerance))
+    if now_epoch is not None:
+        post = np.flatnonzero((diffs >= 0) & (diffs <= tolerance) & (ep <= int(now_epoch)))
+    else:
+        post = np.flatnonzero((diffs >= 0) & (diffs <= tolerance))
     if post.size == 0:
         return None
     earliest = post[int(np.argmin(diffs[post]))]

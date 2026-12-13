@@ -5158,7 +5158,7 @@ def render_bubble_shadow_panel(
         '        </div>'
         '      </div>'
         '      <div class="bs-legend" id="bs-chart-legend">'
-        '        <span><i class="bs-dot bs-dot-act"></i>قیمت واقعی آبشده همان زمان</span>'
+        '        <span><i class="bs-dot bs-dot-act"></i>قیمت واقعی آبشده (کلوز کندل ۵د)</span>'
         '      </div>'
         '      <span class="bs-chart-note" id="bs-chart-note">روی نمودار حرکت کنید تا مقدار همه مدل‌ها و قیمت واقعی در هر ساعت مقایسه شود.</span>'
         '    </div>'
@@ -5212,7 +5212,7 @@ def render_bubble_shadow_panel(
         '        </div>'
         '      </div>'
         '      <div class="bs-legend" id="bs-pod-chart-legend">'
-        '        <span><i class="bs-dot bs-dot-act"></i>قیمت واقعی آبشده همان زمان</span>'
+        '        <span><i class="bs-dot bs-dot-act"></i>قیمت واقعی آبشده (کلوز کندل ۵د)</span>'
         '      </div>'
         '      <span class="bs-chart-note" id="bs-pod-chart-note">برای تشخیص اختلاف دقیق بین پادها از نمای «اختلاف هر پاد با متا V2» استفاده کنید.</span>'
         '    </div>'
@@ -5267,7 +5267,7 @@ def render_bubble_shadow_panel(
         '        </div>'
         '      </div>'
         '      <div class="bs-legend" id="bs-pod-v3-chart-legend">'
-        '        <span><i class="bs-dot bs-dot-act"></i>قیمت واقعی آبشده همان زمان</span>'
+        '        <span><i class="bs-dot bs-dot-act"></i>قیمت واقعی آبشده (کلوز کندل ۵د)</span>'
         '      </div>'
         '      <span class="bs-chart-note" id="bs-pod-v3-chart-note">باند بنفش = بازه اطمینان P10..P90 هسته کوانت V3.1 · با کلیدهای پیش‌تنظیم زیر می‌توانید V3.1 را با V2 و P2 مقایسه کنید.</span>'
         '    </div>'
@@ -9376,7 +9376,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     }
     if (state.chartMode === "joint_price") {
       host.innerHTML = ""
-        + "<span><i class='bs-dot bs-dot-act'></i>قیمت واقعی آبشده همان زمان</span>"
+        + "<span><i class='bs-dot bs-dot-act'></i>قیمت واقعی آبشده (کلوز کندل ۵د)</span>"
         + "<span><i class='bs-dot bs-dot-joint'></i>مدل‌های فعال روی نمودار: " + toFa(visCnt) + " از " + toFa(list.length) + "</span>";
     } else if (state.chartMode === "joint_delta") {
       host.innerHTML = ""
@@ -10082,7 +10082,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     }
     if (podState.mode === "price") {
       host.innerHTML = ""
-        + "<span><i class='bs-dot bs-dot-act'></i>قیمت واقعی آبشده همان زمان</span>"
+        + "<span><i class='bs-dot bs-dot-act'></i>قیمت واقعی آبشده (کلوز کندل ۵د)</span>"
         + "<span><i class='bs-dot bs-dot-band'></i>باند P10..P90 متا V2 (آینده)</span>"
         + "<span><i class='bs-dot bs-dot-joint'></i>پادهای فعال: " + toFa(visCnt) + " از " + toFa(list.length) + "</span>";
     } else if (podState.mode === "delta") {
@@ -10675,7 +10675,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     }
     if (podV3State.mode === "price") {
       host.innerHTML = ""
-        + "<span><i class='bs-dot bs-dot-act'></i>قیمت واقعی آبشده همان زمان</span>"
+        + "<span><i class='bs-dot bs-dot-act'></i>قیمت واقعی آبشده (کلوز کندل ۵د)</span>"
         + "<span><i class='bs-dot bs-dot-v3-band'></i>باند P10..P90 هسته V3.1</span>"
         + "<span><i class='bs-dot bs-dot-v3'></i>شاخه‌های فعال: " + toFa(visCnt) + " از " + toFa(list.length) + "</span>";
     } else if (podV3State.mode === "delta") {

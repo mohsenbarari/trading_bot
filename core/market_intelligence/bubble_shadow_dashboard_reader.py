@@ -32,7 +32,11 @@ DEFAULT_POD_ORCHESTRATOR_DIR = Path(
 DEFAULT_POD_SIGNAL_BUS_PATH = DEFAULT_POD_ORCHESTRATOR_DIR / "signal_bus.sqlite3"
 DEFAULT_POD_SCENARIO_LEDGER_PATH = DEFAULT_POD_ORCHESTRATOR_DIR / "scenario_ledger.sqlite3"
 DEFAULT_POD_V3_EVAL_LEDGER_PATH = DEFAULT_POD_ORCHESTRATOR_DIR / "v3_eval_ledger.sqlite3"
+DEFAULT_OHLCV_DB_PATH = Path(
+    "/srv/trading-bot/production-data/market-pipeline/snapshots/herat-abshodeh-ohlcv.sqlite3"
+)
 
+POD_STALE_PENDING_CUTOFF_SEC = 2700
 POD_TIMELINE_HORIZONS: tuple[str, ...] = ("30m", "60m", "240m")
 POD_PREDICTIVE_NAMES: tuple[str, ...] = (
     "pod_v2_no_news_baseline",
@@ -279,6 +283,87 @@ def _resolve_pod_v3_eval_ledger_path(eval_ledger_path: Path | None) -> Path:
     return DEFAULT_POD_V3_EVAL_LEDGER_PATH
 
 
+def _resolve_ohlcv_db_path(
+    ohlcv_db_path: Path | None, *, ledger_path: Path | None = None
+) -> Path | None:
+    """Resolve the closed 5m OHLCV store, isolating temp-DB unit tests."""
+
+    if ohlcv_db_path is not None:
+        return Path(ohlcv_db_path)
+    for env_key in ("POD_OHLCV_DB_PATH", "MARKET_OHLCV_DB_PATH"):
+        env_val = os.environ.get(env_key, "").strip()
+        if env_val:
+            return Path(env_val)
+    if ledger_path is not None:
+        candidate = Path(ledger_path).parent / "herat-abshodeh-ohlcv.sqlite3"
+        return candidate if candidate.exists() else None
+    return DEFAULT_OHLCV_DB_PATH
+
+
+def _load_closed_5m_abshodeh_closes(
+    ohlcv_db_path: Path | None, *, min_close_epoch: int, max_close_epoch: int
+) -> dict[int, int]:
+    """Map already-closed 5m Abshodeh bar close epochs to integer Toman closes."""
+
+    if ohlcv_db_path is None or not Path(ohlcv_db_path).exists():
+        return {}
+    try:
+        conn = _open_readonly_sqlite(
+            Path(ohlcv_db_path), "SELECT 1 FROM rollup_bars LIMIT 1"
+        )
+    except (OSError, sqlite3.Error):
+        return {}
+    try:
+        rows = conn.execute(
+            """
+            SELECT bar_epoch, close FROM rollup_bars
+            WHERE timeframe = '5m' AND series_code = 'ABSHODEH_PAPER_TOMORROW'
+              AND bar_epoch >= ? AND bar_epoch <= ?
+            ORDER BY bar_epoch ASC
+            """,
+            (int(min_close_epoch) - 300, int(max_close_epoch) - 300),
+        ).fetchall()
+    except (OSError, sqlite3.Error):
+        return {}
+    finally:
+        conn.close()
+    closes: dict[int, int] = {}
+    for bar_ep, close_v in rows:
+        if close_v is None:
+            continue
+        try:
+            close_f = float(close_v)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(close_f) or close_f <= 0.0:
+            continue
+        close_epoch = int(bar_ep) + 300
+        if close_epoch > int(max_close_epoch):
+            continue
+        closes[close_epoch] = int(round(close_f))
+    return closes
+
+
+def _lookup_closed_ohlcv_price(
+    ohlcv_closes: Mapping[int, int] | None,
+    primary_epoch: int | None,
+    fallback_epoch: int | None = None,
+) -> int | None:
+    """Resolve a finalized closed 5m Abshodeh price by primary then fallback epoch."""
+
+    if not ohlcv_closes:
+        return None
+    if primary_epoch is not None:
+        val = ohlcv_closes.get(int(primary_epoch))
+        if val is not None:
+            return int(val)
+    if fallback_epoch is not None:
+        val = ohlcv_closes.get(int(fallback_epoch))
+        if val is not None:
+            return int(val)
+    return None
+
+
 
 def _first_param(query: Mapping[str, Sequence[str]] | None, key: str) -> str:
     if not query or key not in query:
@@ -373,10 +458,13 @@ def _build_multi_model_payload(
     bar_prices: Mapping[int, tuple[float, float, float]],
     complementary_ta: Mapping[str, Any],
     horizon: str,
+    *,
+    ohlcv_closes: Mapping[int, int] | None = None,
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, dict[str, Any]]]:
     """Assemble compact multi-model series and per-model summary stats."""
 
     ts_cache: dict[int, dict[str, str]] = {}
+    closed_closes: Mapping[int, int] = ohlcv_closes or {}
 
     def _ts(ep: int) -> dict[str, str]:
         cached = ts_cache.get(ep)
@@ -456,6 +544,13 @@ def _build_multi_model_payload(
                 if t_lookup is not None
                 else int(round(target_par_f + act_bub_toman))
             )
+            closed_px = _lookup_closed_ohlcv_price(
+                closed_closes,
+                int(matched_ep) if matched_ep is not None else None,
+                target_ep_i,
+            )
+            if closed_px is not None:
+                target_absh_toman = closed_px
             err_toman = act_bub_toman - pred_bub_toman
             price_err_toman = target_absh_toman - pred_absh_toman
             acc["errs_toman"].append(abs(float(err_toman)))
@@ -577,6 +672,7 @@ def build_bubble_shadow_timeline_document(
     pod_signal_bus_path: Path | None = None,
     pod_scenario_ledger_path: Path | None = None,
     pod_v3_eval_ledger_path: Path | None = None,
+    ohlcv_db_path: Path | None = None,
 ) -> dict[str, Any]:
     """Build the 48-hour (or configurable 6-168h) Bubble Shadow timeline JSON payload."""
 
@@ -590,19 +686,33 @@ def build_bubble_shadow_timeline_document(
     resolved_meta = meta_path or (resolved_ledger.parent / "shadow_bundle_meta.json")
     resolved_lvp = live_vs_prod_path or (resolved_ledger.parent / "live_vs_prod_report.json")
     now_ep = int(now_epoch) if now_epoch is not None else int(time.time())
+    cutoff_ep = now_ep - hours * 3600
+    ohlcv_closes = _load_closed_5m_abshodeh_closes(
+        _resolve_ohlcv_db_path(ohlcv_db_path, ledger_path=ledger_path),
+        min_close_epoch=cutoff_ep - 86_400,
+        max_close_epoch=now_ep,
+    )
     complementary_ta = load_complementary_ta_block(
-        ta_snapshot_path, ta_ledger_path, hours=hours, now_epoch=now_ep
+        ta_snapshot_path,
+        ta_ledger_path,
+        hours=hours,
+        now_epoch=now_ep,
+        ohlcv_closes=ohlcv_closes,
     )
     pod_models = load_pod_timeline_block(
         pod_signal_bus_path,
         pod_scenario_ledger_path,
         hours=hours,
         now_epoch=now_ep,
+        ohlcv_db_path=ohlcv_db_path,
+        ohlcv_closes=ohlcv_closes,
     )
     pod_v3_models = load_pod_v3_timeline_block(
         pod_v3_eval_ledger_path,
         hours=hours,
         now_epoch=now_ep,
+        ohlcv_db_path=ohlcv_db_path,
+        ohlcv_closes=ohlcv_closes,
     )
 
     if not resolved_ledger.exists():
@@ -624,7 +734,6 @@ def build_bubble_shadow_timeline_document(
             "pod_v3_models": pod_v3_models,
         }
 
-    cutoff_ep = now_ep - hours * 3600
     conn = _open_readonly_sqlite(resolved_ledger)
     try:
         rows = conn.execute(
@@ -826,6 +935,13 @@ def build_bubble_shadow_timeline_document(
                 if t_lookup is not None
                 else int(round(target_par_f + act_bub_toman))
             )
+            closed_px = _lookup_closed_ohlcv_price(
+                ohlcv_closes,
+                int(matched_ep) if matched_ep is not None else None,
+                target_ep_i,
+            )
+            if closed_px is not None:
+                target_absh_toman = closed_px
             err_toman = act_bub_toman - pred_bub_toman
             abs_err_toman = abs(err_toman)
             if abs_err_bps is not None and math.isfinite(float(abs_err_bps)):
@@ -1038,7 +1154,7 @@ def build_bubble_shadow_timeline_document(
     )
 
     multi_model_series, multi_model_summary = _build_multi_model_payload(
-        multi_rows, bar_prices, complementary_ta, horizon
+        multi_rows, bar_prices, complementary_ta, horizon, ohlcv_closes=ohlcv_closes
     )
 
     return {
@@ -1193,6 +1309,7 @@ def load_complementary_ta_block(
     *,
     hours: int = 48,
     now_epoch: int | None = None,
+    ohlcv_closes: Mapping[int, int] | None = None,
 ) -> dict[str, Any]:
     """Read-only complementary TA block for Tab 4 (always pure stdlib, fail-open)."""
 
@@ -1252,7 +1369,9 @@ def load_complementary_ta_block(
                     (cutoff,),
                 ).fetchall()
                 for row in recent:
-                    all_joint_points.append(_format_joint_point_row(row))
+                    all_joint_points.append(
+                        _format_joint_point_row(row, ohlcv_closes=ohlcv_closes)
+                    )
                 settled = conn.execute(
                     """
                     SELECT horizon, crosses_overnight, bubble_err_toman,
@@ -1344,7 +1463,9 @@ def load_complementary_ta_block(
     }
 
 
-def _format_joint_point_row(row: Sequence[Any]) -> dict[str, Any]:
+def _format_joint_point_row(
+    row: Sequence[Any], *, ohlcv_closes: Mapping[int, int] | None = None
+) -> dict[str, Any]:
     origin_ep = int(row[0])
     target_ep = int(row[3])
     origin_ts = _format_tehran_ts(origin_ep)
@@ -1353,6 +1474,15 @@ def _format_joint_point_row(row: Sequence[Any]) -> dict[str, Any]:
     origin_absh_f = float(row[5])
     bubble_pred_f = float(row[9])
     joint_pred_f = float(row[14])
+    actual_absh_i = int(round(float(row[21]))) if row[21] is not None else None
+    if matured and ohlcv_closes:
+        closed_px = _lookup_closed_ohlcv_price(
+            ohlcv_closes,
+            int(row[20]) if row[20] is not None else None,
+            target_ep,
+        )
+        if closed_px is not None:
+            actual_absh_i = closed_px
     return {
         "origin_epoch": origin_ep,
         "target_epoch": target_ep,
@@ -1387,9 +1517,7 @@ def _format_joint_point_row(row: Sequence[Any]) -> dict[str, Any]:
         "combination_tag": str(row[18]),
         "matured_at_utc": row[19],
         "matched_target_epoch": int(row[20]) if row[20] is not None else None,
-        "actual_abshodeh_toman": int(round(float(row[21])))
-        if row[21] is not None
-        else None,
+        "actual_abshodeh_toman": actual_absh_i,
         "bubble_err_toman": float(row[22]) if row[22] is not None else None,
         "joint_err_toman": float(row[23]) if row[23] is not None else None,
         "zero_err_toman": float(row[24]) if row[24] is not None else None,
@@ -1482,6 +1610,8 @@ def load_pod_timeline_block(
     *,
     hours: int = 48,
     now_epoch: int | None = None,
+    ohlcv_db_path: Path | None = None,
+    ohlcv_closes: Mapping[int, int] | None = None,
 ) -> dict[str, Any]:
     """Read-only Pod V2 multi-horizon timeline + per-pod diff vs Meta (pure stdlib)."""
 
@@ -1501,6 +1631,12 @@ def load_pod_timeline_block(
     bus_path = _resolve_pod_signal_bus_path(signal_bus_path)
     if not ledger_path.exists():
         return empty
+    if ohlcv_closes is None:
+        ohlcv_closes = _load_closed_5m_abshodeh_closes(
+            _resolve_ohlcv_db_path(ohlcv_db_path, ledger_path=scenario_ledger_path),
+            min_close_epoch=cutoff_ep - 86_400,
+            max_close_epoch=now_ep,
+        )
 
     scenario_rows: list[Any] = []
     try:
@@ -1519,7 +1655,7 @@ def load_pod_timeline_block(
                    main_target_toman, main_p10_toman, main_p90_toman,
                    conflict_state, consensus_direction,
                    prob_main, prob_alt, prob_risk,
-                   matured_at_utc, actual_abshodeh_toman,
+                   matured_at_utc, actual_abshodeh_toman, matched_bar_epoch,
                    scenario_brier, main_hit, anchor_abs_err_toman, zero_abs_err_toman,
                    winning_scenario_id
             FROM scenario_forecasts
@@ -1626,6 +1762,7 @@ def load_pod_timeline_block(
             prob_r_raw,
             matured_utc,
             actual_raw,
+            matched_bar_raw,
             brier_raw,
             main_hit_raw,
             anchor_err_raw,
@@ -1656,7 +1793,7 @@ def load_pod_timeline_block(
         is_closed = (not is_matured) and (
             str(winning_raw or "").upper() == "MARKET_CLOSED"
             or matured_utc is not None
-            or target_ep <= now_ep - 900
+            or target_ep <= now_ep - POD_STALE_PENDING_CUTOFF_SEC
         )
         hb = horizon_board[h_str]
         if is_closed:
@@ -1664,6 +1801,11 @@ def load_pod_timeline_block(
             continue
         status = "matured" if is_matured else "pending"
         actual_i = int(round(float(actual_raw))) if is_matured else None
+        matched_bar_i = int(matched_bar_raw) if matched_bar_raw is not None else None
+        if is_matured and matched_bar_i is not None and ohlcv_closes:
+            closed_px = ohlcv_closes.get(matched_bar_i)
+            if closed_px is not None and matched_bar_i <= now_ep:
+                actual_i = int(closed_px)
         zero_err = (
             abs(float(zero_err_raw))
             if is_matured and zero_err_raw is not None and math.isfinite(float(zero_err_raw))
@@ -1711,6 +1853,7 @@ def load_pod_timeline_block(
             pt: dict[str, Any] = {
                 "origin_epoch": tick_ep,
                 "target_epoch": target_ep,
+                "matched_bar_epoch": matched_bar_i,
                 "crosses_overnight": bool(ov_raw),
                 "status": status,
                 "origin_time": orig_ts["time"],
@@ -1908,6 +2051,8 @@ def load_pod_v3_timeline_block(
     *,
     hours: int = 48,
     now_epoch: int | None = None,
+    ohlcv_db_path: Path | None = None,
+    ohlcv_closes: Mapping[int, int] | None = None,
 ) -> dict[str, Any]:
     """Read-only Pod V3.1 multi-horizon timeline from ``v3_eval_ledger.sqlite3`` (pure stdlib)."""
 
@@ -1926,6 +2071,12 @@ def load_pod_v3_timeline_block(
     resolved_path = _resolve_pod_v3_eval_ledger_path(eval_ledger_path)
     if not resolved_path.exists():
         return empty
+    if ohlcv_closes is None:
+        ohlcv_closes = _load_closed_5m_abshodeh_closes(
+            _resolve_ohlcv_db_path(ohlcv_db_path, ledger_path=eval_ledger_path),
+            min_close_epoch=cutoff_ep - 86_400,
+            max_close_epoch=now_ep,
+        )
 
     try:
         conn = _open_readonly_sqlite(resolved_path, "SELECT 1 FROM eval_ticks LIMIT 1")
@@ -1942,7 +2093,8 @@ def load_pod_v3_timeline_block(
                    t.crosses_overnight, t.origin_abshodeh_toman, t.market_regime,
                    t.xau_state, t.herat_state, t.tehran_state,
                    o.status, o.abshodeh_status, o.actual_abshodeh_toman,
-                   o.actual_abshodeh_log_bps, o.abshodeh_event
+                   o.actual_abshodeh_log_bps, o.abshodeh_event,
+                   o.matched_abshodeh_bar_epoch
             FROM eval_ticks t
             LEFT JOIN eval_outcomes o
               ON t.tick_epoch = o.tick_epoch AND t.horizon = o.horizon
@@ -2084,6 +2236,7 @@ def load_pod_v3_timeline_block(
             actual_raw,
             _actual_bps_raw,
             _actual_event_raw,
+            matched_abshodeh_raw,
         ) = row
         h_str = str(h_raw)
         tick_ep = int(t_ep_raw)
@@ -2104,7 +2257,7 @@ def load_pod_v3_timeline_block(
         is_closed = (not is_matured) and (
             abshodeh_status == "MARKET_CLOSED"
             or overall_status == "MARKET_CLOSED"
-            or target_ep <= now_ep - 900
+            or target_ep <= now_ep - POD_STALE_PENDING_CUTOFF_SEC
         )
         hb = horizon_board[h_str]
         if is_closed:
@@ -2113,6 +2266,14 @@ def load_pod_v3_timeline_block(
 
         status = "matured" if is_matured else "pending"
         actual_i = int(round(float(actual_f))) if is_matured and actual_f is not None else None
+        if is_matured and ohlcv_closes:
+            closed_px = _lookup_closed_ohlcv_price(
+                ohlcv_closes,
+                int(matched_abshodeh_raw) if matched_abshodeh_raw is not None else None,
+                target_ep,
+            )
+            if closed_px is not None:
+                actual_i = closed_px
         actual_bps_val = (
             _pod_bps_from_price(origin_f, float(actual_f))
             if is_matured and actual_f is not None

@@ -1484,6 +1484,67 @@ class PostTargetSettlementTests(unittest.TestCase):
             finally:
                 ledger.close()
 
+    def test_settlement_ignores_unclosed_in_progress_5m_bar(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tick = int(time.time()) - 7_200
+            tick -= tick % 300
+            target = tick + 3_600
+            ledger = ScenarioLedgerStore(tmp_path / "scenario_ledger.sqlite3")
+            try:
+                self.assertEqual(ledger.record_tick(tick, [self._pack(tick, target)]), 1)
+                db = tmp_path / "ohlcv.sqlite3"
+                _write_ohlcv_db(
+                    db,
+                    {
+                        "ABSHODEH_PAPER_TOMORROW": [
+                            (target - 420, 99.0),
+                            (target - 120, 111.0),
+                        ],
+                        "HERAT_PAPER_TOMORROW": [
+                            (target - 420, 300_000.0),
+                            (target - 120, 300_000.0),
+                        ],
+                        "XAUUSD": [
+                            (target - 420, 3_700.0),
+                            (target - 120, 3_700.0),
+                        ],
+                    },
+                )
+
+                # The bar at target-120 is still in progress at target+2, so the
+                # mid-bar price must never settle the forecast.
+                self.assertEqual(
+                    ledger.settle_matured_scenarios(db, now_epoch=target + 2), 0
+                )
+                row = ledger.read_forecast(tick, "60m")
+                self.assertIsNotNone(row)
+                self.assertIsNone(row["matured_at_utc"])
+
+                # Once that same bar closes at target+180 it settles on its
+                # finalized close, not the mid-bar price.
+                connection = sqlite3.connect(str(db))
+                try:
+                    connection.execute(
+                        "UPDATE rollup_bars SET close = ? "
+                        "WHERE timeframe = '5m' "
+                        "AND series_code = 'ABSHODEH_PAPER_TOMORROW' "
+                        "AND bar_epoch = ?",
+                        (115.0, target - 120),
+                    )
+                    connection.commit()
+                finally:
+                    connection.close()
+                self.assertEqual(
+                    ledger.settle_matured_scenarios(db, now_epoch=target + 180), 1
+                )
+                settled = ledger.read_forecast(tick, "60m")
+                self.assertIsNotNone(settled)
+                self.assertEqual(settled["matched_bar_epoch"], target + 180)
+                self.assertAlmostEqual(settled["actual_abshodeh_toman"], 115.0)
+            finally:
+                ledger.close()
+
     def _pack(self, tick_epoch: int, target_epoch: int) -> pc.HorizonScenarioPack:
         return SettlementTests._pack(self, tick_epoch, target_epoch)
 
