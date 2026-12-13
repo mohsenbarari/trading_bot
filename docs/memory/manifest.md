@@ -17,12 +17,14 @@ Load:
 - decisions.md
 - constraints.md
 - do-not-use.md
+- rules/adversarial-engineering.md
 
 ### Implementation / execution / debugging
 Load:
 - decisions.md
 - constraints.md
 - do-not-use.md
+- rules/adversarial-engineering.md
 Load if present:
 - preferences.md
 
@@ -54,7 +56,7 @@ Load if present:
 Discover optional memory without loading it. Entries here are not default loads.
 
 ### Enabled rules
-- None enabled.
+- `rules/adversarial-engineering.md` — mandatory standalone zero-loss planning, pre-flight counterexample probing, schema-first checks, post-edit break-testing, and V3.2 technical invariants.
 
 ### Enabled profiles
 - None enabled.

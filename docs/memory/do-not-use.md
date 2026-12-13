@@ -22,3 +22,5 @@ Tombstones are newest first.
 - Do not present developer-only login shortcuts as end-user product features.
 - Do not replace `api/`, `bot/`, or `models/` wholesale with `src/`; the Clean Architecture migration is deliberately incremental.
 - Do not infer chat albums from adjacent media; use `album_id` and `album_index` metadata.
+- Never supersede a plan from memory dropping prior business pillars, accept pre-target `abs()` settlement lags, assume cumulative variance monotonicity, rely on bounded Ridge against cloned signals, or mask offer retreats under window extrema.
+- Never trust Cline or self-edits on happy-path tests alone; always break-test boundaries (quarantined inputs, expiry gaps, future-label leaks, wrong-cycle replays).

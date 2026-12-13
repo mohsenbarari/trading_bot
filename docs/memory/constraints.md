@@ -23,3 +23,5 @@
   state, timing and side effects. Fixes need separate approval; unknown parity blocks.
 - Desk fusion applies the venue market clock before any number, never zeroes
   variance across a Sunday reopen, and applies the pre-event shield prior exactly once.
+- Planning/review must pass `rules/adversarial-engineering.md` (zero-loss carry-forward, pre-flight counterexamples, schema checks, break-testing).
+- V3.2 invariants: signed `lag = matched_close - target_close`, separate `latest`/`extrema` refs, pre-fit clone dedup, locked steps `1..12` vs TTM, factor-only `4B`.
