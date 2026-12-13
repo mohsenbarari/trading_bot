@@ -2956,6 +2956,296 @@ class ComplementaryTAServerTests(_ChartsDashboardCase):
             self.assertGreater(rt_pt["pred_abshodeh_toman"], 100_140_000)
             self.assertEqual(rt_pt["diff_vs_meta_toman"], rt_pt["pred_abshodeh_toman"] - 100_050_000)
 
+    def test_bubble_panel_includes_separate_pod_v3_chart(self) -> None:
+        page = self.live_server.render_page(
+            self.state,
+            page="bubble_shadow",
+            charts_path="/estimate/charts",
+            charts_data_path="/estimate/charts/data.json",
+            bubble_shadow_path="/estimate/bubble-shadow",
+            bubble_shadow_data_path="/estimate/bubble-shadow/data.json",
+        ).decode("utf-8")
+        self.assertIn('id="bs-pod-v3-chart-panel"', page)
+        self.assertIn('id="bs-pod-v3-timeline-canvas"', page)
+        self.assertIn('id="bs-pod-v3-horizon-btns"', page)
+        self.assertIn('id="bs-pod-v3-mode-btns"', page)
+        self.assertIn('data-bs-pod-v3-mode="spread_vs_v3"', page)
+        self.assertIn('data-bs-pod-v3-preset="vs_v2_p2"', page)
+        self.assertIn('id="bs-pod-v3-model-pills"', page)
+        self.assertIn('id="bs-pod-v3-hud"', page)
+        self.assertLess(
+            page.index('id="bs-timeline-canvas"'),
+            page.index('id="bs-pod-chart-panel"'),
+        )
+        self.assertLess(
+            page.index('id="bs-pod-chart-panel"'),
+            page.index('id="bs-pod-v3-chart-panel"'),
+        )
+        script = self.live_server.BUBBLE_SHADOW_JS
+        self.assertIn("function drawPodV3Chart(", script)
+        self.assertIn("function renderPodV3Hud(", script)
+        self.assertIn("spread_vs_v3", script)
+
+    def test_pod_v3_timeline_block_reads_eval_ledger_and_computes_metrics(self) -> None:
+        from core.market_intelligence.bubble_shadow_dashboard_reader import (
+            load_pod_v3_timeline_block,
+        )
+
+        now_ep = 1796825000
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "shadow_ledger.sqlite3"
+            v3_db = root / "v3_eval_ledger.sqlite3"
+            _create_shadow_db(db_path, now_epoch=now_ep)
+
+            empty = load_pod_v3_timeline_block(
+                root / "missing_v3_eval_ledger.sqlite3",
+                hours=48,
+                now_epoch=now_ep,
+            )
+            self.assertFalse(empty["available"])
+            self.assertEqual(empty["horizons"], {})
+
+            conn = sqlite3.connect(v3_db)
+            try:
+                conn.executescript(
+                    """
+                    CREATE TABLE eval_ticks (
+                        tick_epoch INTEGER NOT NULL,
+                        horizon TEXT NOT NULL,
+                        schema_version TEXT NOT NULL,
+                        recorded_utc TEXT,
+                        origin_bar_epoch INTEGER NOT NULL,
+                        target_epoch INTEGER NOT NULL,
+                        tehran_date TEXT,
+                        event_cluster_key TEXT,
+                        market_regime TEXT,
+                        xau_state TEXT,
+                        herat_state TEXT,
+                        tehran_state TEXT,
+                        crosses_overnight INTEGER DEFAULT 0,
+                        origin_abshodeh_toman REAL,
+                        origin_herat_toman REAL,
+                        origin_xauusd REAL,
+                        origin_parity_toman REAL,
+                        origin_log_bubble_bps REAL,
+                        model_bundle_versions_json TEXT,
+                        tags_json TEXT,
+                        PRIMARY KEY (tick_epoch, horizon)
+                    );
+                    CREATE TABLE eval_branch_predictions (
+                        tick_epoch INTEGER NOT NULL,
+                        horizon TEXT NOT NULL,
+                        branch_id TEXT NOT NULL,
+                        desk_group TEXT,
+                        native_asset TEXT,
+                        available INTEGER DEFAULT 1,
+                        decision_state TEXT,
+                        abstain_reason TEXT,
+                        p10_bps REAL,
+                        p50_bps REAL,
+                        p90_bps REAL,
+                        prob_up REAL,
+                        prob_range REAL,
+                        prob_down REAL,
+                        confidence REAL,
+                        implied_abshodeh_p10_bps REAL,
+                        implied_abshodeh_p50_bps REAL,
+                        implied_abshodeh_p90_bps REAL,
+                        meta_json TEXT,
+                        PRIMARY KEY (tick_epoch, horizon, branch_id)
+                    );
+                    CREATE TABLE eval_outcomes (
+                        tick_epoch INTEGER NOT NULL,
+                        horizon TEXT NOT NULL,
+                        origin_bar_epoch INTEGER,
+                        target_epoch INTEGER NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'PENDING',
+                        settled_epoch INTEGER,
+                        abshodeh_status TEXT DEFAULT 'PENDING',
+                        herat_status TEXT DEFAULT 'PENDING',
+                        xau_status TEXT DEFAULT 'PENDING',
+                        bubble_status TEXT DEFAULT 'PENDING',
+                        matched_abshodeh_bar_epoch INTEGER,
+                        actual_abshodeh_toman REAL,
+                        actual_abshodeh_log_bps REAL,
+                        abshodeh_event TEXT,
+                        matched_herat_bar_epoch INTEGER,
+                        actual_herat_toman REAL,
+                        actual_herat_log_bps REAL,
+                        herat_event TEXT,
+                        matched_xau_bar_epoch INTEGER,
+                        actual_xauusd REAL,
+                        actual_xau_log_bps REAL,
+                        xau_event TEXT,
+                        actual_log_bubble_bps REAL,
+                        actual_delta_log_bubble_bps REAL,
+                        bubble_event TEXT,
+                        PRIMARY KEY (tick_epoch, horizon)
+                    );
+                    CREATE TABLE eval_branch_scores (
+                        tick_epoch INTEGER NOT NULL,
+                        horizon TEXT NOT NULL,
+                        branch_id TEXT NOT NULL,
+                        desk_group TEXT,
+                        native_asset TEXT,
+                        tehran_date TEXT,
+                        event_cluster_key TEXT,
+                        settled_epoch INTEGER,
+                        native_actual_bps REAL,
+                        native_err_bps REAL,
+                        native_winkler_80_bps REAL,
+                        native_in_band_80 INTEGER,
+                        native_event_brier REAL,
+                        native_actual_event TEXT,
+                        decision_state TEXT,
+                        called_hit INTEGER,
+                        abstained INTEGER,
+                        abshodeh_err_bps REAL,
+                        abshodeh_err_delta_vs_unchanged_bps REAL,
+                        PRIMARY KEY (tick_epoch, horizon, branch_id)
+                    );
+                    """
+                )
+                origin = 100_000_000.0
+                tick_closed = now_ep - 10_800
+                tick_pre4a = now_ep - 7_200
+                tick_matured_old = now_ep - 4_200
+                tick_matured_dup = now_ep - 4_140  # same bar as tick_matured_old -> wins dedup
+                bar_matured = now_ep - 4_200
+                tick_pending = now_ep - 300
+                bar_pending = now_ep - 300
+
+                def _ins_tick(t_ep: int, bar_ep: int, ov: int = 0) -> None:
+                    conn.execute(
+                        "INSERT INTO eval_ticks VALUES (" + ",".join(["?"] * 20) + ")",
+                        (
+                            t_ep, "60m", "v3_eval_ledger_v1", "2026-12-12T10:00:00Z",
+                            bar_ep, bar_ep + 3600, "1405/09/21", "CLUSTER:TEST",
+                            "CALM_RANGE", "OPEN", "OPEN", "OPEN", ov,
+                            origin, origin * 0.99, 2650.0, origin, 0.0, "{}", "{}",
+                        ),
+                    )
+
+                _ins_tick(tick_closed, tick_closed, 1)
+                _ins_tick(tick_pre4a, tick_pre4a, 0)
+                _ins_tick(tick_matured_old, bar_matured, 0)
+                _ins_tick(tick_matured_dup, bar_matured, 0)
+                _ins_tick(tick_pending, bar_pending, 0)
+
+                def _ins_out(t_ep: int, bar_ep: int, status: str, abs_status: str, actual: float | None) -> None:
+                    conn.execute(
+                        "INSERT INTO eval_outcomes VALUES (" + ",".join(["?"] * 25) + ")",
+                        (
+                            t_ep, "60m", bar_ep, bar_ep + 3600, status,
+                            bar_ep + 3600 if actual else None, abs_status,
+                            "MARKET_CLOSED" if abs_status == "SETTLED" and status == "PENDING" else abs_status,
+                            "MARKET_CLOSED", abs_status,
+                            bar_ep + 3600 if actual else None, actual,
+                            18.0 if actual else None, "UP" if actual else None,
+                            None, None, None, None, None, None, None, None, None, None, None,
+                        ),
+                    )
+
+                _ins_out(tick_closed, tick_closed, "MARKET_CLOSED", "MARKET_CLOSED", None)
+                _ins_out(tick_pre4a, tick_pre4a, "PENDING", "SETTLED", origin + 100_000.0)
+                _ins_out(tick_matured_old, bar_matured, "PENDING", "SETTLED", origin + 200_000.0)
+                # Weekend/XAU-closed behavior: overall status=PENDING while abshodeh_status=SETTLED
+                _ins_out(tick_matured_dup, bar_matured, "PENDING", "SETTLED", origin + 200_000.0)
+                _ins_out(tick_pending, bar_pending, "PENDING", "PENDING", None)
+
+                def _ins_pred(
+                    t_ep: int, bid: str, avail: int, ds: str, reason: str,
+                    p10: float | None, p50: float | None, p90: float | None,
+                    meta: dict | None = None,
+                ) -> None:
+                    conn.execute(
+                        "INSERT INTO eval_branch_predictions VALUES (" + ",".join(["?"] * 19) + ")",
+                        (
+                            t_ep, "60m", bid, "BRAIN", "ABSHODEH_PAPER_TOMORROW",
+                            avail, ds, reason, p10, p50, p90,
+                            0.55 if ds == "CALL_UP" else 0.30,
+                            0.30 if ds == "CALL_UP" else 0.45,
+                            0.15 if ds == "CALL_UP" else 0.25,
+                            0.62, None, None, None, json.dumps(meta or {}),
+                        ),
+                    )
+
+                # Pre-4A tick has only v2_main_scenario -> must be filtered out from V3 chart
+                _ins_pred(tick_pre4a, "v2_main_scenario", 1, "CALL_RANGE", "", -20.0, 2.0, 22.0)
+                # Closed tick has quant_core_4a -> counted as closed_count=1
+                _ins_pred(tick_closed, "quant_core_4a", 1, "ABSTAIN", "CLOSED", -30.0, 0.0, 30.0)
+                # Older duplicate on matured bar -> deduplicated out
+                _ins_pred(tick_matured_old, "quant_core_4a", 1, "ABSTAIN", "NO_EDGE", -25.0, 4.0, 35.0)
+                # Winning deduplicated matured tick: +12 bps vs actual +200k (~+20 bps)
+                q4a_meta = {
+                    "factor_means_bps": {"xau_bps": 2.0, "herat_bps": 6.0, "delta_bubble_bps": 4.0},
+                    "desk_conflict_score": 0.12,
+                    "abstain_mean_damped": False,
+                    "fusion_mode": "QUANT_CORE_JOINT_MC",
+                    "residual_source": "EMPIRICAL_V3",
+                }
+                _ins_pred(tick_matured_dup, "quant_core_4a", 1, "CALL_UP", "", -15.0, 12.0, 40.0, q4a_meta)
+                _ins_pred(tick_matured_dup, "brain_final_4b", 0, "ABSTAIN", "COMMITTEE_COOLDOWN", None, None, None)
+                _ins_pred(tick_matured_dup, "v2_main_scenario", 1, "CALL_RANGE", "", -40.0, 2.0, 42.0)
+                # Latest pending tick: quant_core_4a + active brain_final_4b + 3 desks + V2 + P2
+                _ins_pred(tick_pending, "quant_core_4a", 1, "CALL_UP", "", -10.0, 18.0, 48.0, q4a_meta)
+                _ins_pred(tick_pending, "brain_final_4b", 1, "CALL_UP", "", -8.0, 20.0, 50.0, {"applied_shift_bps": 2.0, "committee_mode": "3AGENT_V3"})
+                _ins_pred(tick_pending, "xau_desk_fused", 1, "CALL_UP", "", -12.0, 6.0, 24.0)
+                _ins_pred(tick_pending, "herat_desk_fused", 1, "CALL_UP", "", -14.0, 8.0, 30.0)
+                _ins_pred(tick_pending, "bubble_with_offer_session", 1, "CALL_UP", "", -18.0, 4.0, 26.0)
+                _ins_pred(tick_pending, "v2_main_scenario", 1, "CALL_RANGE", "", -45.0, -3.0, 39.0)
+                _ins_pred(tick_pending, "p2_shadow", 1, "CALL_UP", "", -12.0, 14.0, 40.0)
+
+                conn.execute(
+                    "INSERT INTO eval_branch_scores VALUES (" + ",".join(["?"] * 19) + ")",
+                    (
+                        tick_matured_dup, "60m", "quant_core_4a", "BRAIN", "ABSHODEH_PAPER_TOMORROW",
+                        "1405/09/21", "CLUSTER:TEST", bar_matured + 3600,
+                        19.98, 7.98, 55.0, 1, 0.42, "UP", "CALL_UP", 1, 0, 7.98, -12.0,
+                    ),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            doc = build_bubble_shadow_timeline_document(
+                {"horizon": ["60m"], "hours": ["48"]},
+                ledger_path=db_path,
+                now_epoch=now_ep,
+                pod_v3_eval_ledger_path=v3_db,
+            )
+            pv3 = doc["pod_v3_models"]
+            self.assertTrue(pv3["available"])
+            h60 = pv3["horizons"]["60m"]
+            sb = h60["scoreboard"]
+            self.assertEqual(sb["total_ticks"], 2)
+            self.assertEqual(sb["matured_count"], 1)
+            self.assertEqual(sb["pending_count"], 1)
+            self.assertEqual(sb["closed_count"], 1)
+            self.assertEqual(sb["v3_winkler_80_bps"], 55.0)
+            self.assertEqual(sb["v3_coverage_80"], 1.0)
+            self.assertEqual(sb["v3_mean_brier"], 0.42)
+            self.assertEqual(sb["latest_decision_state"], "CALL_UP")
+            self.assertEqual(sb["latest_factor_herat_bps"], 6.0)
+
+            q_pts = h60["series"]["quant_core_4a"]
+            self.assertEqual(len(q_pts), 2)
+            self.assertEqual(q_pts[0]["origin_epoch"], tick_matured_dup)
+            self.assertEqual(q_pts[0]["status"], "matured")
+            self.assertEqual(q_pts[1]["status"], "pending")
+            self.assertLess(q_pts[1]["p10_toman"], q_pts[1]["pred_abshodeh_toman"])
+            self.assertGreater(q_pts[1]["p90_toman"], q_pts[1]["pred_abshodeh_toman"])
+            self.assertEqual(q_pts[1]["factor_xau_bps"], 2.0)
+
+            b4b_pts = h60["series"]["brain_final_4b"]
+            self.assertEqual(len(b4b_pts), 1)
+            self.assertEqual(b4b_pts[0]["applied_shift_bps"], 2.0)
+            self.assertEqual(
+                b4b_pts[0]["diff_vs_v3_toman"],
+                b4b_pts[0]["pred_abshodeh_toman"] - q_pts[1]["pred_abshodeh_toman"],
+            )
+
     def test_charts_ta_sr_route_and_toggle(self) -> None:
         page = self.live_server.render_page(
             self.state,

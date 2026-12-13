@@ -31,6 +31,7 @@ DEFAULT_POD_ORCHESTRATOR_DIR = Path(
 )
 DEFAULT_POD_SIGNAL_BUS_PATH = DEFAULT_POD_ORCHESTRATOR_DIR / "signal_bus.sqlite3"
 DEFAULT_POD_SCENARIO_LEDGER_PATH = DEFAULT_POD_ORCHESTRATOR_DIR / "scenario_ledger.sqlite3"
+DEFAULT_POD_V3_EVAL_LEDGER_PATH = DEFAULT_POD_ORCHESTRATOR_DIR / "v3_eval_ledger.sqlite3"
 
 POD_TIMELINE_HORIZONS: tuple[str, ...] = ("30m", "60m", "240m")
 POD_PREDICTIVE_NAMES: tuple[str, ...] = (
@@ -71,6 +72,25 @@ POD_CONFLICT_LABELS_FA: dict[str, str] = {
     "DIVERGENCE_BUBBLE_UP_DOLLAR_DOWN": "واگرایی: حباب بالا / دلار پایین",
     "DIVERGENCE_BUBBLE_DOWN_DOLLAR_UP": "واگرایی: حباب پایین / دلار بالا",
     "NEUTRAL_RANGE": "رنج خنثی",
+}
+POD_V3_SERIES_ORDER: tuple[str, ...] = (
+    "quant_core_4a",
+    "brain_final_4b",
+    "brain_plus_haiku",
+    "brain_plus_luna",
+    "brain_no_gemini_escalated",
+    "xau_desk_fused",
+    "herat_desk_fused",
+    "bubble_with_offer_session",
+    "v2_main_scenario",
+    "p2_shadow",
+    "unchanged_zero_dist",
+)
+POD_V3_DECISION_LABELS_FA: dict[str, str] = {
+    "CALL_UP": "صعودی",
+    "CALL_DOWN": "نزولی",
+    "CALL_RANGE": "رنج قطعی",
+    "ABSTAIN": "خودداری (سکوت)",
 }
 
 ALLOWED_HORIZONS: tuple[str, ...] = (
@@ -245,6 +265,18 @@ def _resolve_pod_scenario_ledger_path(scenario_ledger_path: Path | None) -> Path
     if dir_val:
         return Path(dir_val) / "scenario_ledger.sqlite3"
     return DEFAULT_POD_SCENARIO_LEDGER_PATH
+
+
+def _resolve_pod_v3_eval_ledger_path(eval_ledger_path: Path | None) -> Path:
+    if eval_ledger_path is not None:
+        return Path(eval_ledger_path)
+    env_val = os.environ.get("POD_V3_EVAL_LEDGER_PATH", "").strip()
+    if env_val:
+        return Path(env_val)
+    dir_val = os.environ.get("POD_ORCHESTRATOR_DIR", "").strip()
+    if dir_val:
+        return Path(dir_val) / "v3_eval_ledger.sqlite3"
+    return DEFAULT_POD_V3_EVAL_LEDGER_PATH
 
 
 
@@ -544,6 +576,7 @@ def build_bubble_shadow_timeline_document(
     ta_ledger_path: Path | None = None,
     pod_signal_bus_path: Path | None = None,
     pod_scenario_ledger_path: Path | None = None,
+    pod_v3_eval_ledger_path: Path | None = None,
 ) -> dict[str, Any]:
     """Build the 48-hour (or configurable 6-168h) Bubble Shadow timeline JSON payload."""
 
@@ -566,6 +599,11 @@ def build_bubble_shadow_timeline_document(
         hours=hours,
         now_epoch=now_ep,
     )
+    pod_v3_models = load_pod_v3_timeline_block(
+        pod_v3_eval_ledger_path,
+        hours=hours,
+        now_epoch=now_ep,
+    )
 
     if not resolved_ledger.exists():
         return {
@@ -583,6 +621,7 @@ def build_bubble_shadow_timeline_document(
             "summary": {},
             "complementary_ta": complementary_ta,
             "pod_models": pod_models,
+            "pod_v3_models": pod_v3_models,
         }
 
     cutoff_ep = now_ep - hours * 3600
@@ -1019,6 +1058,7 @@ def build_bubble_shadow_timeline_document(
         "promotion_readiness": promo,
         "complementary_ta": complementary_ta,
         "pod_models": pod_models,
+        "pod_v3_models": pod_v3_models,
         "distinct_tehran_days": int(lvp.get("distinct_tehran_days") or 0),
         "summary": {
             "total_points": len(points),
@@ -1831,6 +1871,548 @@ def load_pod_timeline_block(
         "window_hours": window_hours,
         "allowed_horizons": list(POD_TIMELINE_HORIZONS),
         "series_order": list(POD_SERIES_ORDER),
+        "horizons": horizons_out,
+    }
+
+
+def _finite_float(value: Any) -> float | None:
+    """Return finite float or None (rejects bool/None/NaN/Inf)."""
+
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _safe_json_obj(raw: Any) -> dict[str, Any]:
+    if not raw or not isinstance(raw, str):
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except (TypeError, ValueError):
+        return {}
+
+
+def _mean_or_none(values: Sequence[float], digits: int) -> float | None:
+    if not values:
+        return None
+    return round(sum(values) / len(values), digits)
+
+
+def load_pod_v3_timeline_block(
+    eval_ledger_path: Path | None = None,
+    *,
+    hours: int = 48,
+    now_epoch: int | None = None,
+) -> dict[str, Any]:
+    """Read-only Pod V3.1 multi-horizon timeline from ``v3_eval_ledger.sqlite3`` (pure stdlib)."""
+
+    now_ep = int(now_epoch) if now_epoch is not None else int(time.time())
+    window_hours = max(6, min(168, int(hours)))
+    cutoff_ep = now_ep - window_hours * 3600
+
+    empty: dict[str, Any] = {
+        "available": False,
+        "window_hours": window_hours,
+        "allowed_horizons": list(POD_TIMELINE_HORIZONS),
+        "series_order": list(POD_V3_SERIES_ORDER),
+        "horizons": {},
+    }
+
+    resolved_path = _resolve_pod_v3_eval_ledger_path(eval_ledger_path)
+    if not resolved_path.exists():
+        return empty
+
+    try:
+        conn = _open_readonly_sqlite(resolved_path, "SELECT 1 FROM eval_ticks LIMIT 1")
+    except (OSError, sqlite3.Error):
+        return empty
+
+    tick_rows: list[Any] = []
+    pred_index: dict[tuple[int, str, str], tuple[Any, ...]] = {}
+    score_index: dict[tuple[int, str, str], tuple[Any, ...]] = {}
+    try:
+        tick_rows = conn.execute(
+            """
+            SELECT t.tick_epoch, t.horizon, t.origin_bar_epoch, t.target_epoch,
+                   t.crosses_overnight, t.origin_abshodeh_toman, t.market_regime,
+                   t.xau_state, t.herat_state, t.tehran_state,
+                   o.status, o.abshodeh_status, o.actual_abshodeh_toman,
+                   o.actual_abshodeh_log_bps, o.abshodeh_event
+            FROM eval_ticks t
+            LEFT JOIN eval_outcomes o
+              ON t.tick_epoch = o.tick_epoch AND t.horizon = o.horizon
+            WHERE t.horizon IN ('30m', '60m', '240m')
+              AND t.tick_epoch >= ?
+            ORDER BY t.target_epoch ASC, t.tick_epoch ASC
+            LIMIT 1600
+            """,
+            (cutoff_ep,),
+        ).fetchall()
+        if not tick_rows:
+            return empty
+        min_tick = min(int(r[0]) for r in tick_rows)
+        placeholders = ",".join("?" for _ in POD_V3_SERIES_ORDER)
+        pred_rows = conn.execute(
+            f"""
+            SELECT tick_epoch, horizon, branch_id, decision_state, abstain_reason,
+                   p10_bps, p50_bps, p90_bps, prob_up, prob_range, prob_down,
+                   confidence, meta_json
+            FROM eval_branch_predictions
+            WHERE tick_epoch >= ?
+              AND horizon IN ('30m', '60m', '240m')
+              AND branch_id IN ({placeholders})
+              AND available = 1
+              AND p50_bps IS NOT NULL
+            """,
+            (min_tick, *POD_V3_SERIES_ORDER),
+        ).fetchall()
+        for prow in pred_rows:
+            pred_index[(int(prow[0]), str(prow[1]), str(prow[2]))] = prow
+        try:
+            score_rows = conn.execute(
+                f"""
+                SELECT tick_epoch, horizon, branch_id, native_err_bps,
+                       native_winkler_80_bps, native_in_band_80,
+                       native_event_brier, called_hit, abstained
+                FROM eval_branch_scores
+                WHERE tick_epoch >= ?
+                  AND horizon IN ('30m', '60m', '240m')
+                  AND branch_id IN ({placeholders})
+                """,
+                (min_tick, *POD_V3_SERIES_ORDER),
+            ).fetchall()
+            for srow in score_rows:
+                score_index[(int(srow[0]), str(srow[1]), str(srow[2]))] = srow
+        except sqlite3.Error:
+            score_index = {}
+    except sqlite3.Error:
+        return empty
+    finally:
+        conn.close()
+
+    # Keep only ticks where calibrated quant_core_4a is available, and deduplicate
+    # multiple ticks within the same 5-minute (origin_bar_epoch, target_epoch) bar.
+    deduped: dict[tuple[str, int, int], tuple[Any, ...]] = {}
+    for row in tick_rows:
+        t_ep = int(row[0])
+        h_str = str(row[1])
+        if h_str not in POD_TIMELINE_HORIZONS:
+            continue
+        origin_f = _finite_float(row[5])
+        if origin_f is None or origin_f <= 0.0:
+            continue
+        q4a_row = pred_index.get((t_ep, h_str, "quant_core_4a"))
+        if q4a_row is None or _finite_float(q4a_row[6]) is None:
+            continue
+        bar_key = (h_str, int(row[2]), int(row[3]))
+        prev = deduped.get(bar_key)
+        if prev is None or t_ep >= int(prev[0]):
+            deduped[bar_key] = row
+
+    if not deduped:
+        return empty
+
+    surviving = sorted(deduped.values(), key=lambda r: (int(r[3]), int(r[0])))
+    ts_cache: dict[int, dict[str, str]] = {}
+
+    def _ts(ep: int) -> dict[str, str]:
+        cached = ts_cache.get(ep)
+        if cached is None:
+            cached = _format_tehran_ts(ep)
+            ts_cache[ep] = cached
+        return cached
+
+    horizon_series: dict[str, dict[str, list[dict[str, Any]]]] = {
+        h: {} for h in POD_TIMELINE_HORIZONS
+    }
+    horizon_stats: dict[str, dict[str, dict[str, Any]]] = {
+        h: {} for h in POD_TIMELINE_HORIZONS
+    }
+    horizon_board: dict[str, dict[str, Any]] = {
+        h: {
+            "total_ticks": 0,
+            "matured_count": 0,
+            "pending_count": 0,
+            "closed_count": 0,
+            "v3_errs": [],
+            "v3_errs_bps": [],
+            "zero_errs": [],
+            "v2_errs": [],
+            "winklers": [],
+            "in_bands": [],
+            "briers": [],
+            "hits": [],
+            "latest_tick_epoch": 0,
+            "latest_tick_jalali": "",
+            "latest_decision_state": "",
+            "latest_decision_fa": "",
+            "latest_abstain_reason": "",
+            "latest_prob_up": None,
+            "latest_prob_range": None,
+            "latest_prob_down": None,
+            "latest_desk_conflict_score": None,
+            "latest_abstain_mean_damped": None,
+            "latest_factor_xau_bps": None,
+            "latest_factor_herat_bps": None,
+            "latest_factor_delta_bubble_bps": None,
+            "latest_xau_state": "",
+            "latest_herat_state": "",
+            "latest_tehran_state": "",
+        }
+        for h in POD_TIMELINE_HORIZONS
+    }
+
+    for row in surviving:
+        (
+            t_ep_raw,
+            h_raw,
+            _orig_bar_raw,
+            tgt_ep_raw,
+            ov_raw,
+            origin_raw,
+            _regime_raw,
+            xau_state_raw,
+            herat_state_raw,
+            tehran_state_raw,
+            overall_status_raw,
+            abshodeh_status_raw,
+            actual_raw,
+            _actual_bps_raw,
+            _actual_event_raw,
+        ) = row
+        h_str = str(h_raw)
+        tick_ep = int(t_ep_raw)
+        target_ep = int(tgt_ep_raw)
+        origin_f = float(origin_raw)
+        origin_i = int(round(origin_f))
+        orig_ts = _ts(tick_ep)
+        tgt_ts = _ts(target_ep)
+
+        overall_status = str(overall_status_raw or "PENDING").upper()
+        abshodeh_status = str(abshodeh_status_raw or "PENDING").upper()
+        actual_f = _finite_float(actual_raw)
+        is_matured = bool(
+            (abshodeh_status == "SETTLED" or overall_status == "SETTLED")
+            and actual_f is not None
+            and actual_f > 0.0
+        )
+        is_closed = (not is_matured) and (
+            abshodeh_status == "MARKET_CLOSED"
+            or overall_status == "MARKET_CLOSED"
+            or target_ep <= now_ep - 900
+        )
+        hb = horizon_board[h_str]
+        if is_closed:
+            hb["closed_count"] += 1
+            continue
+
+        status = "matured" if is_matured else "pending"
+        actual_i = int(round(float(actual_f))) if is_matured and actual_f is not None else None
+        actual_bps_val = (
+            _pod_bps_from_price(origin_f, float(actual_f))
+            if is_matured and actual_f is not None
+            else None
+        )
+        zero_err = (
+            abs(float(actual_i - origin_i))
+            if is_matured and actual_i is not None
+            else None
+        )
+
+        q4a_row = pred_index[(tick_ep, h_str, "quant_core_4a")]
+        q4a_p50_bps = float(q4a_row[6])
+        v3_price_i = _pod_toman_from_bps(origin_f, q4a_p50_bps)
+        q4a_meta = _safe_json_obj(q4a_row[12])
+        factors = q4a_meta.get("factor_means_bps")
+        factor_map = factors if isinstance(factors, Mapping) else {}
+        factor_xau = _finite_float(factor_map.get("xau_bps"))
+        factor_herat = _finite_float(factor_map.get("herat_bps"))
+        factor_bubble = _finite_float(factor_map.get("delta_bubble_bps"))
+        desk_conflict = _finite_float(q4a_meta.get("desk_conflict_score"))
+        abstain_damped = (
+            bool(q4a_meta.get("abstain_mean_damped"))
+            if q4a_meta.get("abstain_mean_damped") is not None
+            else None
+        )
+        fusion_mode = str(q4a_meta.get("fusion_mode") or "")
+        residual_source = str(q4a_meta.get("residual_source") or "")
+
+        hb["total_ticks"] += 1
+        if is_matured:
+            hb["matured_count"] += 1
+        else:
+            hb["pending_count"] += 1
+
+        q4a_ds = str(q4a_row[3] or "ABSTAIN")
+        q4a_ds_fa = POD_V3_DECISION_LABELS_FA.get(q4a_ds, q4a_ds)
+        if tick_ep >= hb["latest_tick_epoch"]:
+            hb["latest_tick_epoch"] = tick_ep
+            hb["latest_tick_jalali"] = orig_ts["jalali_dt"]
+            hb["latest_decision_state"] = q4a_ds
+            hb["latest_decision_fa"] = q4a_ds_fa
+            hb["latest_abstain_reason"] = str(q4a_row[4] or "")
+            hb["latest_prob_up"] = _finite_float(q4a_row[8])
+            hb["latest_prob_range"] = _finite_float(q4a_row[9])
+            hb["latest_prob_down"] = _finite_float(q4a_row[10])
+            hb["latest_desk_conflict_score"] = desk_conflict
+            hb["latest_abstain_mean_damped"] = abstain_damped
+            hb["latest_factor_xau_bps"] = factor_xau
+            hb["latest_factor_herat_bps"] = factor_herat
+            hb["latest_factor_delta_bubble_bps"] = factor_bubble
+            hb["latest_xau_state"] = str(xau_state_raw or "")
+            hb["latest_herat_state"] = str(herat_state_raw or "")
+            hb["latest_tehran_state"] = str(tehran_state_raw or "")
+
+        for sid in POD_V3_SERIES_ORDER:
+            prow = pred_index.get((tick_ep, h_str, sid))
+            if prow is None:
+                continue
+            p50_bps = _finite_float(prow[6])
+            if p50_bps is None:
+                continue
+            pred_price_i = _pod_toman_from_bps(origin_f, p50_bps)
+            p10_bps = _finite_float(prow[5])
+            p90_bps = _finite_float(prow[7])
+            p10_tom = _pod_toman_from_bps(origin_f, p10_bps) if p10_bps is not None else None
+            p90_tom = _pod_toman_from_bps(origin_f, p90_bps) if p90_bps is not None else None
+
+            chg = pred_price_i - origin_i
+            diff_v3 = pred_price_i - v3_price_i
+            p_err = (actual_i - pred_price_i) if is_matured and actual_i is not None else None
+            err_bps_abs: float | None = None
+            if is_matured and actual_bps_val is not None:
+                err_bps_abs = abs(actual_bps_val - p50_bps)
+
+            d_hit: int | None = None
+            if is_matured and actual_i is not None:
+                act_chg = actual_i - origin_i
+                if act_chg != 0 and chg != 0:
+                    d_hit = 1 if ((chg > 0 and act_chg > 0) or (chg < 0 and act_chg < 0)) else 0
+
+            ds = str(prow[3] or "ABSTAIN")
+            pt: dict[str, Any] = {
+                "origin_epoch": tick_ep,
+                "target_epoch": target_ep,
+                "crosses_overnight": bool(ov_raw),
+                "status": status,
+                "origin_time": orig_ts["time"],
+                "origin_jalali": orig_ts["jalali_dt"],
+                "target_time": tgt_ts["time"],
+                "target_date_jalali": tgt_ts["date_jalali"],
+                "target_jalali": tgt_ts["jalali_dt"],
+                "origin_abshodeh_toman": origin_i,
+                "pred_abshodeh_toman": pred_price_i,
+                "pred_change_toman": chg,
+                "diff_vs_v3_toman": diff_v3,
+                "pred_bps": round(p50_bps, 2),
+                "p10_bps": round(p10_bps, 2) if p10_bps is not None else None,
+                "p90_bps": round(p90_bps, 2) if p90_bps is not None else None,
+                "p10_toman": p10_tom,
+                "p90_toman": p90_tom,
+                "decision_state": ds,
+                "decision_fa": POD_V3_DECISION_LABELS_FA.get(ds, ds),
+                "abstain_reason": str(prow[4] or ""),
+                "prob_up": _finite_float(prow[8]),
+                "prob_range": _finite_float(prow[9]),
+                "prob_down": _finite_float(prow[10]),
+                "confidence": _finite_float(prow[11]),
+                "actual_abshodeh_toman": actual_i,
+                "price_error_toman": p_err,
+                "dir_hit": d_hit,
+            }
+            if sid == "quant_core_4a":
+                pt.update(
+                    {
+                        "factor_xau_bps": factor_xau,
+                        "factor_herat_bps": factor_herat,
+                        "factor_delta_bubble_bps": factor_bubble,
+                        "desk_conflict_score": desk_conflict,
+                        "abstain_mean_damped": abstain_damped,
+                        "fusion_mode": fusion_mode,
+                        "residual_source": residual_source,
+                        "xau_state": str(xau_state_raw or ""),
+                        "herat_state": str(herat_state_raw or ""),
+                        "tehran_state": str(tehran_state_raw or ""),
+                    }
+                )
+            elif sid == "brain_final_4b":
+                b4b_meta = _safe_json_obj(prow[12])
+                pt["applied_shift_bps"] = _finite_float(b4b_meta.get("applied_shift_bps"))
+                pt["committee_mode"] = str(b4b_meta.get("committee_mode") or "")
+
+            srow = score_index.get((tick_ep, h_str, sid))
+            winkler_v = _finite_float(srow[4]) if srow is not None else None
+            in_band_v = (
+                int(srow[5]) if srow is not None and srow[5] is not None else None
+            )
+            brier_v = _finite_float(srow[6]) if srow is not None else None
+            if is_matured and srow is not None:
+                if _finite_float(srow[3]) is not None:
+                    err_bps_abs = abs(float(srow[3]))
+                pt["winkler_80_bps"] = round(winkler_v, 2) if winkler_v is not None else None
+                pt["in_band_80"] = in_band_v
+                pt["event_brier"] = round(brier_v, 4) if brier_v is not None else None
+                pt["called_hit"] = (
+                    int(srow[7]) if srow[7] is not None else None
+                )
+                pt["abstained"] = int(srow[8]) if srow[8] is not None else None
+
+            horizon_series[h_str].setdefault(sid, []).append(pt)
+            acc = horizon_stats[h_str].setdefault(
+                sid,
+                {
+                    "matured": 0,
+                    "pending": 0,
+                    "errs": [],
+                    "zero_errs": [],
+                    "errs_bps": [],
+                    "winklers": [],
+                    "in_bands": [],
+                    "briers": [],
+                    "hits": [],
+                },
+            )
+            if is_matured:
+                acc["matured"] += 1
+                if p_err is not None:
+                    acc["errs"].append(abs(float(p_err)))
+                if zero_err is not None:
+                    acc["zero_errs"].append(float(zero_err))
+                if err_bps_abs is not None:
+                    acc["errs_bps"].append(err_bps_abs)
+                if winkler_v is not None:
+                    acc["winklers"].append(winkler_v)
+                if in_band_v is not None:
+                    acc["in_bands"].append(float(in_band_v))
+                if brier_v is not None:
+                    acc["briers"].append(brier_v)
+                if d_hit is not None:
+                    acc["hits"].append(float(d_hit))
+                if sid == "quant_core_4a":
+                    if p_err is not None:
+                        hb["v3_errs"].append(abs(float(p_err)))
+                    if zero_err is not None:
+                        hb["zero_errs"].append(float(zero_err))
+                    if err_bps_abs is not None:
+                        hb["v3_errs_bps"].append(err_bps_abs)
+                    if winkler_v is not None:
+                        hb["winklers"].append(winkler_v)
+                    if in_band_v is not None:
+                        hb["in_bands"].append(float(in_band_v))
+                    if brier_v is not None:
+                        hb["briers"].append(brier_v)
+                    if d_hit is not None:
+                        hb["hits"].append(float(d_hit))
+                elif sid == "v2_main_scenario" and p_err is not None:
+                    hb["v2_errs"].append(abs(float(p_err)))
+            else:
+                acc["pending"] += 1
+
+    horizons_out: dict[str, Any] = {}
+    any_data = False
+    for h_str in POD_TIMELINE_HORIZONS:
+        raw_series = horizon_series[h_str]
+        if not raw_series:
+            continue
+        any_data = True
+        ordered_ser: dict[str, list[dict[str, Any]]] = {}
+        ordered_sum: dict[str, dict[str, Any]] = {}
+        for sid in POD_V3_SERIES_ORDER:
+            pts = raw_series.get(sid)
+            if not pts:
+                continue
+            ordered_ser[sid] = pts
+            acc = horizon_stats[h_str][sid]
+            errs = acc["errs"]
+            z_errs = acc["zero_errs"]
+            n_sk = min(len(errs), len(z_errs))
+            sum_z = sum(z_errs[:n_sk]) if n_sk else 0.0
+            latest = max(
+                pts, key=lambda p: (int(p["origin_epoch"]), int(p["target_epoch"]))
+            )
+            ordered_sum[sid] = {
+                "total_points": len(pts),
+                "matured_count": int(acc["matured"]),
+                "pending_count": int(acc["pending"]),
+                "price_mae_toman": int(round(sum(errs) / len(errs))) if errs else None,
+                "mae_bps": _mean_or_none(acc["errs_bps"], 2),
+                "skill_pct": (
+                    round(100.0 * (1.0 - sum(errs[:n_sk]) / sum_z), 2)
+                    if n_sk and sum_z > 0.0
+                    else None
+                ),
+                "winkler_80_bps": _mean_or_none(acc["winklers"], 2),
+                "coverage_80": _mean_or_none(acc["in_bands"], 3),
+                "event_brier": _mean_or_none(acc["briers"], 4),
+                "dir_acc": _mean_or_none(acc["hits"], 3),
+                "latest_pred_abshodeh_toman": latest["pred_abshodeh_toman"],
+                "latest_pred_change_toman": latest["pred_change_toman"],
+                "latest_diff_vs_v3_toman": latest["diff_vs_v3_toman"],
+                "latest_pred_bps": latest["pred_bps"],
+                "latest_decision_state": latest["decision_state"],
+                "latest_decision_fa": latest["decision_fa"],
+                "latest_target_time": latest["target_time"],
+                "latest_target_epoch": latest["target_epoch"],
+            }
+        hb = horizon_board[h_str]
+        n_v3 = len(hb["v3_errs"])
+        n_z = min(n_v3, len(hb["zero_errs"]))
+        sum_z_v3 = sum(hb["zero_errs"][:n_z]) if n_z else 0.0
+        horizons_out[h_str] = {
+            "series": ordered_ser,
+            "summary": ordered_sum,
+            "scoreboard": {
+                "total_ticks": int(hb["total_ticks"]),
+                "matured_count": int(hb["matured_count"]),
+                "pending_count": int(hb["pending_count"]),
+                "closed_count": int(hb["closed_count"]),
+                "v3_mae_toman": int(round(sum(hb["v3_errs"]) / n_v3)) if n_v3 else None,
+                "v3_mae_bps": _mean_or_none(hb["v3_errs_bps"], 2),
+                "zero_mae_toman": int(round(sum_z_v3 / n_z)) if n_z else None,
+                "v2_mae_toman": (
+                    int(round(sum(hb["v2_errs"]) / len(hb["v2_errs"])))
+                    if hb["v2_errs"]
+                    else None
+                ),
+                "v3_skill_pct": (
+                    round(100.0 * (1.0 - sum(hb["v3_errs"][:n_z]) / sum_z_v3), 2)
+                    if n_z and sum_z_v3 > 0.0
+                    else None
+                ),
+                "v3_winkler_80_bps": _mean_or_none(hb["winklers"], 2),
+                "v3_coverage_80": _mean_or_none(hb["in_bands"], 3),
+                "v3_mean_brier": _mean_or_none(hb["briers"], 4),
+                "v3_dir_acc": _mean_or_none(hb["hits"], 3),
+                "latest_decision_state": hb["latest_decision_state"],
+                "latest_decision_fa": hb["latest_decision_fa"],
+                "latest_abstain_reason": hb["latest_abstain_reason"],
+                "latest_prob_up": hb["latest_prob_up"],
+                "latest_prob_range": hb["latest_prob_range"],
+                "latest_prob_down": hb["latest_prob_down"],
+                "latest_desk_conflict_score": hb["latest_desk_conflict_score"],
+                "latest_abstain_mean_damped": hb["latest_abstain_mean_damped"],
+                "latest_factor_xau_bps": hb["latest_factor_xau_bps"],
+                "latest_factor_herat_bps": hb["latest_factor_herat_bps"],
+                "latest_factor_delta_bubble_bps": hb["latest_factor_delta_bubble_bps"],
+                "latest_xau_state": hb["latest_xau_state"],
+                "latest_herat_state": hb["latest_herat_state"],
+                "latest_tehran_state": hb["latest_tehran_state"],
+                "latest_tick_jalali": hb["latest_tick_jalali"],
+            },
+        }
+
+    if not any_data:
+        return empty
+    return {
+        "available": True,
+        "window_hours": window_hours,
+        "allowed_horizons": list(POD_TIMELINE_HORIZONS),
+        "series_order": list(POD_V3_SERIES_ORDER),
         "horizons": horizons_out,
     }
 
