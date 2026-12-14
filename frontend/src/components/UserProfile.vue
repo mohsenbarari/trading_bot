@@ -46,6 +46,7 @@ type UserProfileUser = {
   max_sessions?: number | null;
   max_accountants?: number | null;
   max_customers?: number | null;
+  can_use_storefront?: boolean | null;
   trading_restricted_until?: string | null;
   trading_restricted_until_jalali?: string | null;
   max_daily_trades?: number | null;
@@ -385,6 +386,7 @@ const editMaxSessions = ref(props.user?.is_accountant ? 1 : (props.user?.max_ses
 const editMaxAccountants = ref(props.user?.max_accountants ?? 3);
 const editMaxCustomers = ref(props.user?.max_customers ?? 5);
 const canBlockUsers = ref(props.user?.can_block_users ?? true);
+const canUseStorefront = ref(props.user?.can_use_storefront ?? true);
 const editMaxBlockedUsers = ref(props.user?.max_blocked_users ?? 10);
 const accountStatus = ref(props.user?.account_status ?? 'active');
 const isTerminatingSessions = computed(() => isActionBusy('terminate-sessions'));
@@ -403,6 +405,12 @@ const userDisplayName = computed(() => {
 const canEditRole = computed(() => (
   effectiveViewerRole.value !== MIDDLE_MANAGER_ROLE
   && canPerformSensitiveAdminActions.value
+));
+const canEditStorefrontCapability = computed(() => (
+  effectiveViewerRole.value === SUPER_ADMIN_ROLE
+  && canPerformSensitiveAdminActions.value
+  && !props.user?.is_accountant
+  && !props.user?.is_customer
 ));
 const hasFixedSingleSessionLimit = computed(() => (
   props.user?.is_accountant === true
@@ -452,6 +460,13 @@ watch(
   () => props.user?.can_block_users,
   (value) => {
     canBlockUsers.value = value ?? true;
+  }
+);
+
+watch(
+  () => props.user?.can_use_storefront,
+  (value) => {
+    canUseStorefront.value = value ?? true;
   }
 );
 
@@ -945,6 +960,24 @@ async function toggleBlockCapability() {
   }
 }
 
+async function toggleStorefrontCapability() {
+  if (!canEditStorefrontCapability.value || isUserMutationBusy.value) return;
+  const nextValue = !canUseStorefront.value;
+  quotaFeedback.value = null;
+  const result = await runUserUpdate({
+    action: 'storefront-capability',
+    body: { can_use_storefront: nextValue },
+    expected: { can_use_storefront: nextValue },
+    fallbackError: 'ذخیره دسترسی وب‌اپ اختصاصی ناموفق بود.',
+  });
+  if (result.outcome === 'success') {
+    canUseStorefront.value = nextValue;
+    setQuotaSuccess(`دسترسی وب‌اپ اختصاصی ${nextValue ? 'فعال' : 'غیرفعال'} شد.`);
+  } else if (result.outcome === 'error') {
+    setQuotaError(result.error, 'ذخیره دسترسی وب‌اپ اختصاصی ناموفق بود.');
+  }
+}
+
 async function saveMaxBlockedUsers() {
   if (!canPerformSensitiveAdminActions.value || isUserMutationBusy.value) return;
   const normalizedValue = Number.isFinite(editMaxBlockedUsers.value)
@@ -1311,6 +1344,22 @@ async function confirmPendingAction() {
               @click="toggleBlockCapability"
             >
               {{ canBlockUsers ? 'فعال' : 'غیرفعال' }}
+            </AppButton>
+          </div>
+        </div>
+        <div v-if="canEditStorefrontCapability" class="detail-item owner-limit-row">
+          <span class="label">وب‌اپ اختصاصی</span>
+          <div class="inline-edit">
+            <AppButton
+              type="button"
+              class="inline-control toggle-storefront-capability-btn"
+              :class="{ 'is-disabled': !canUseStorefront }"
+              variant="secondary"
+              size="sm"
+              :disabled="isUserMutationBusy"
+              @click="toggleStorefrontCapability"
+            >
+              {{ canUseStorefront ? 'فعال' : 'غیرفعال' }}
             </AppButton>
           </div>
         </div>

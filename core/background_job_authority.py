@@ -27,6 +27,7 @@ JOB_TELEGRAM_DELIVERY_QUEUE = "telegram_delivery_queue"
 JOB_TELEGRAM_REGISTRATION_RECONCILIATION = "telegram_registration_reconciliation"
 JOB_OTP_SMS_FALLBACK = "otp_sms_fallback"
 JOB_CHANGE_LOG_RETENTION = "change_log_retention"
+JOB_BROKER_ORDER_EXPIRY = "broker_order_expiry"
 
 REQUIRED_BACKGROUND_JOBS: frozenset[str] = frozenset(
     {
@@ -44,6 +45,7 @@ REQUIRED_BACKGROUND_JOBS: frozenset[str] = frozenset(
         JOB_TELEGRAM_DELIVERY_QUEUE,
         JOB_TELEGRAM_REGISTRATION_RECONCILIATION,
         JOB_OTP_SMS_FALLBACK,
+        JOB_BROKER_ORDER_EXPIRY,
     }
 )
 
@@ -377,6 +379,25 @@ BACKGROUND_JOB_AUTHORITY: dict[str, BackgroundJobAuthorityEntry] = {
         outage_behavior="local database housekeeping only; never mutates business tables",
         sync_outbox_behavior="internal bookkeeping table only; no sync outbox rows emitted",
         local_runtime=True,
+    ),
+    JOB_BROKER_ORDER_EXPIRY: BackgroundJobAuthorityEntry(
+        job_name=JOB_BROKER_ORDER_EXPIRY,
+        mutated_tables=("broker_orders",),
+        allowed_servers=(SERVER_IRAN,),
+        authority_rule=(
+            "iran-only broker storefront runtime; expire only PENDING broker_orders whose "
+            "expires_at has passed, in bounded skip-locked batches"
+        ),
+        outage_behavior=(
+            "keep expired pending orders visible until the worker resumes; customers and brokers "
+            "still cannot approve an order past expires_at because the decision path re-checks expiry"
+        ),
+        sync_outbox_behavior=(
+            "broker_orders is no-sync multi-tenant domain data replicated to standby only via "
+            "encrypted pg_dump snapshots; never emitted to legacy change_log sync"
+        ),
+        local_runtime=True,
+        side_effects=("broker storefront realtime expiry events",),
     ),
 }
 

@@ -16,6 +16,7 @@ from api.routers import (
 )
 from api.routers import accountants
 from api.routers import customers
+from api.routers import broker_console
 from core.config import settings
 from core.deployment_surface import allowed_cors_origins
 from core.redis import init_redis, close_redis, get_redis_client
@@ -27,6 +28,7 @@ from core.background_job_authority import (
     filter_allowed_background_job_factories,
 )
 from core.change_log_retention import change_log_retention_loop
+from core.broker_order_expiry import broker_order_expiry_loop
 from core.connectivity import connectivity_monitor_loop
 from core.market_schedule_loop import market_schedule_loop
 from core.offer_expiry import offer_expiry_loop
@@ -238,6 +240,7 @@ def _background_job_factories():
         ("session_expiry", session_expiry_loop),
         ("user_account_status", user_account_status_loop),
         ("trade_webapp_delivery", webapp_trade_delivery_loop),
+        ("broker_order_expiry", broker_order_expiry_loop),
     ]
     telegram_runtime = configured_telegram_delivery_runtime()
     if telegram_runtime.legacy_workers_enabled:
@@ -553,6 +556,7 @@ api_router.include_router(chat.router, prefix="/chat", tags=["Chat"])
 api_router.include_router(blocks.router, prefix="/blocks", tags=["Blocks"])
 api_router.include_router(sync.router, prefix="/sync", tags=["Sync"])
 api_router.include_router(sessions.router, prefix="/sessions", tags=["Sessions"])
+api_router.include_router(broker_console.router, prefix="/broker-console", tags=["Broker Console"])
 
 app.include_router(api_router)
 

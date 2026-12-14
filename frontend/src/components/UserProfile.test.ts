@@ -1139,4 +1139,78 @@ describe('UserProfile.vue authoritative admin actions', () => {
     expect(wrapper.get('.edit-section [role="alert"]').text()).toContain('اجازه تغییر این تنظیم حساس را ندارید')
     expect(wrapper.find('.ui-confirm-dialog').exists()).toBe(false)
   })
+
+  it('lets a super admin toggle the dedicated storefront capability with the exact contract', async () => {
+    const user = makeUser({ can_use_storefront: true })
+    routeRequestMock
+      .mockResolvedValueOnce(makeResponse({ ...user, can_use_storefront: true }))
+      .mockResolvedValueOnce(makeResponse({ ...user, can_use_storefront: false }))
+      .mockResolvedValueOnce(makeResponse({ ...user, can_use_storefront: true }))
+    const wrapper = await mountProfile(user, {
+      viewerUserId: 99,
+      viewerRole: 'مدیر ارشد',
+    })
+
+    expect(wrapper.get('.toggle-storefront-capability-btn').text()).toContain('فعال')
+
+    await wrapper.get('.toggle-storefront-capability-btn').trigger('click')
+    await flushPromises()
+    expect(user.can_use_storefront).toBe(true)
+    expect(wrapper.get('.toggle-storefront-capability-btn').text()).toContain('فعال')
+    expectMutationCall(
+      1,
+      '/api/users/12',
+      'PUT',
+      { can_use_storefront: false },
+      'ذخیره دسترسی وب‌اپ اختصاصی ناموفق بود.',
+    )
+
+    await wrapper.get('.toggle-storefront-capability-btn').trigger('click')
+    await flushPromises()
+    expect(user.can_use_storefront).toBe(false)
+    expect(wrapper.get('.toggle-storefront-capability-btn').text()).toContain('غیرفعال')
+    expectMutationCall(
+      2,
+      '/api/users/12',
+      'PUT',
+      { can_use_storefront: false },
+      'ذخیره دسترسی وب‌اپ اختصاصی ناموفق بود.',
+    )
+
+    await wrapper.get('.toggle-storefront-capability-btn').trigger('click')
+    await flushPromises()
+    expect(user.can_use_storefront).toBe(true)
+    expect(wrapper.get('.toggle-storefront-capability-btn').text()).toContain('فعال')
+    expectMutationCall(
+      3,
+      '/api/users/12',
+      'PUT',
+      { can_use_storefront: true },
+      'ذخیره دسترسی وب‌اپ اختصاصی ناموفق بود.',
+    )
+  })
+
+  it('never renders the storefront capability toggle for a middle-manager viewer', async () => {
+    const wrapper = await mountProfile(makeUser({ can_use_storefront: true }), {
+      viewerUserId: 99,
+      viewerRole: 'مدیر میانی',
+    })
+
+    expect(wrapper.find('.sessions-config-box').exists()).toBe(true)
+    expect(wrapper.find('.toggle-storefront-capability-btn').exists()).toBe(false)
+  })
+
+  it('never renders the storefront capability toggle for accountant or customer targets', async () => {
+    const accountantWrapper = await mountProfile(makeUser({ is_accountant: true }), {
+      viewerUserId: 99,
+      viewerRole: 'مدیر ارشد',
+    })
+    expect(accountantWrapper.find('.toggle-storefront-capability-btn').exists()).toBe(false)
+
+    const customerWrapper = await mountProfile(makeUser({ is_customer: true }), {
+      viewerUserId: 99,
+      viewerRole: 'مدیر ارشد',
+    })
+    expect(customerWrapper.find('.toggle-storefront-capability-btn').exists()).toBe(false)
+  })
 })

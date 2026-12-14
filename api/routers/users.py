@@ -345,6 +345,7 @@ def _audit_user_summary(user: User) -> dict:
         "max_blocked_users": getattr(user, "max_blocked_users", None),
         "max_accountants": getattr(user, "max_accountants", None),
         "max_customers": getattr(user, "max_customers", None),
+        "can_use_storefront": getattr(user, "can_use_storefront", None),
     }
 
 
@@ -520,6 +521,15 @@ async def update_user(
     # --- 4e. Customer Capacity ---
     if 'max_customers' in update_data and update_data['max_customers'] is not None:
         user.max_customers = max(0, update_data['max_customers'])
+
+    # --- 4f. Dedicated Storefront Capability (SUPER_ADMIN only) ---
+    if 'can_use_storefront' in update_data and update_data['can_use_storefront'] is not None:
+        if actor is not None and _role_value(actor.role) != UserRole.SUPER_ADMIN.value:
+            raise HTTPException(
+                status_code=403,
+                detail="فقط مدیر ارشد می‌تواند دسترسی وب‌اپ اختصاصی کاربر را تغییر دهد",
+            )
+        user.can_use_storefront = bool(update_data['can_use_storefront'])
 
     await sync_mandatory_channel_for_user_state_change(
         db,
