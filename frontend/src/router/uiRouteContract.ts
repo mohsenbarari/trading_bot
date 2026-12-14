@@ -129,6 +129,15 @@ export const uiRouteContract = [
     v2Scope: UI_V2_SCOPE.SECTION,
   },
   {
+    path: '/operations/storefront',
+    name: 'operations-storefront',
+    testId: 'route-operations-storefront',
+    shellClass: UI_ROUTE_SHELL.STANDARD_AUTHENTICATED,
+    protection: UI_ROUTE_PROTECTION.NONE,
+    protectedInteriors: [],
+    v2Scope: UI_V2_SCOPE.ROUTE,
+  },
+  {
     path: '/account',
     name: 'account',
     testId: 'route-account',

@@ -467,6 +467,7 @@ const REQUIRED_STAGE4_SCOPE_ROUTES = new Map([
       '/setup-password',
       '/login',
       '/operations',
+      '/operations/storefront',
       '/account',
       '/account/security',
       '/account/storage',
@@ -507,6 +508,7 @@ const REQUIRED_STANDARD_AUTHENTICATED_ROUTES = [
   '/operations/customers/:relationId',
   '/operations/accountants',
   '/operations/accountants/:relationId',
+  '/operations/storefront',
   '/account',
   '/account/security',
   '/account/storage',
@@ -1833,7 +1835,7 @@ export function checkRoutePolicy({ manifest, routerSource, activationSources = [
       violation(
         'runtime-route-registry-mutation',
         sourcePath,
-        'Stage 4 requires the exact static 30-route registry; addRoute/removeRoute/clearRoutes are forbidden',
+        'Stage 4 requires the exact static 31-route registry; addRoute/removeRoute/clearRoutes are forbidden',
       ),
     )
   }
@@ -1874,12 +1876,12 @@ export function checkRoutePolicy({ manifest, routerSource, activationSources = [
       ),
     )
   }
-  if (routes.length !== 30) {
+  if (routes.length !== 31) {
     findings.push(
       violation(
         'route-contract-count',
         'src/design-system-v2/scope-manifest.json',
-        `Expected exactly 30 product routes, found ${routes.length}`,
+        `Expected exactly 31 product routes, found ${routes.length}`,
       ),
     )
   }

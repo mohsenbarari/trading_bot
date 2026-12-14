@@ -25,11 +25,11 @@ function readContract() {
 }
 
 describe('UIUX unification v3 inventory', () => {
-  it('independently confirms the live 30/10/16/4 and 23/3/4 contract', () => {
+  it('independently confirms the live 31/11/16/4 and 24/3/4 contract', () => {
     const contract = readContract()
-    expect(contract.paths).toHaveLength(30)
-    expect(contract.scopes).toEqual({ route: 10, section: 16, off: 4 })
-    expect(contract.protections).toEqual({ none: 23, mixed: 3, full: 4 })
+    expect(contract.paths).toHaveLength(31)
+    expect(contract.scopes).toEqual({ route: 11, section: 16, off: 4 })
+    expect(contract.protections).toEqual({ none: 24, mixed: 3, full: 4 })
     expect(contract.paths.filter((_, index) => {
       const text = readFileSync(path.join(REPO, 'frontend/src/router/uiRouteContract.ts'), 'utf8')
       const scopes = [...text.matchAll(/v2Scope: UI_V2_SCOPE\.([A-Z]+)/g)].map((item) => item[1])

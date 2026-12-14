@@ -21,6 +21,8 @@ export interface CurrentUserSummary {
   customer_owner_user_id?: number | null
   customer_owner_account_name?: string | null
   customer_management_name?: string | null
+  /** SUPER_ADMIN capability toggle for the broker storefront (*.talahub.net). */
+  can_use_storefront?: boolean
   telegram_linked?: boolean
   can_connect_telegram?: boolean
   telegram_link_denial_reason?: string | null
@@ -105,6 +107,8 @@ function normalizeCurrentUserSummary(raw: unknown): CurrentUserSummary | null {
           : null,
     customer_owner_account_name: typeof user.customer_owner_account_name === 'string' ? user.customer_owner_account_name : null,
     customer_management_name: typeof user.customer_management_name === 'string' ? user.customer_management_name : null,
+    can_use_storefront:
+      typeof user.can_use_storefront === 'boolean' ? user.can_use_storefront : undefined,
     telegram_linked: user.telegram_linked === true,
     can_connect_telegram: user.can_connect_telegram === true,
     telegram_link_denial_reason:
@@ -127,6 +131,25 @@ export function canEditOfferOvertimePreference(user: CurrentUserSummary | null |
   if (user.is_accountant === true) return false
   if (user.customer_tier === 'tier2') return false
   return true
+}
+
+/**
+ * Roles the backend accepts as storefront owners
+ * (`ALLOWED_STOREFRONT_OWNER_ROLES` in `core/services/broker_storefront_service.py`).
+ */
+const ALLOWED_STOREFRONT_ROLES = new Set(['عادی', 'پلیس', 'مدیر میانی', 'مدیر ارشد'])
+
+/**
+ * Mirror of `check_user_storefront_eligibility`: authoritative identity only,
+ * active accounts, never accountants/platform customers, and the SUPER_ADMIN
+ * capability flag may only narrow eligibility (`false`), never broaden it.
+ */
+export function canAccessBrokerStorefront(user: CurrentUserSummary | null | undefined): boolean {
+  if (!isAuthoritativeCurrentUserSummary(user)) return false
+  if (user.account_status === 'inactive') return false
+  if (user.is_customer === true || user.is_accountant === true) return false
+  if (user.can_use_storefront === false) return false
+  return ALLOWED_STOREFRONT_ROLES.has(user.role.trim())
 }
 
 export function readCachedCurrentUserSummary(): CurrentUserSummary | null {

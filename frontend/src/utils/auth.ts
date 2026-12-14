@@ -407,8 +407,12 @@ export async function apiFetch(url: string, options: ApiFetchOptions = {}) {
   while (true) {
     const token = localStorage.getItem('auth_token')
 
+    // Multipart uploads must let the browser generate the boundary; forcing
+    // `application/json` here would break every FormData endpoint that flows
+    // through the authenticated fetch wrapper (storefront logo, chat receipts).
+    const isFormData = typeof FormData !== 'undefined' && requestOptions.body instanceof FormData
     const headers: Record<string, string> = {
-      'content-type': 'application/json',
+      ...(isFormData ? {} : { 'content-type': 'application/json' }),
       ...normalizeRequestHeaders(requestOptions.headers),
     }
 

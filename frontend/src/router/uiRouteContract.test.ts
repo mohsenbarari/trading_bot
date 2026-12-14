@@ -21,6 +21,7 @@ const expectedRoutes = [
   ['/operations/customers/:relationId', 'operations-customers-detail'],
   ['/operations/accountants', 'operations-accountants'],
   ['/operations/accountants/:relationId', 'operations-accountants-detail'],
+  ['/operations/storefront', 'operations-storefront'],
   ['/account', 'account'],
   ['/account/security', 'account-security'],
   ['/account/storage', 'account-storage'],
@@ -45,8 +46,8 @@ const expectedRoutes = [
 ] as const
 
 describe('UI route contract', () => {
-  it('covers the exact 30 production routes with the recovery catch-all last', () => {
-    expect(uiRouteContract).toHaveLength(30)
+  it('covers the exact 31 production routes with the recovery catch-all last', () => {
+    expect(uiRouteContract).toHaveLength(31)
     expect(uiRouteContract.map(({ path, name }) => [path, name])).toEqual(expectedRoutes)
     expect(uiRouteContract.at(-1)).toMatchObject({
       path: '/:pathMatch(.*)*',
@@ -64,8 +65,8 @@ describe('UI route contract', () => {
     }
 
     expect(uiRouteContract.every(({ testId }) => /^route-[a-z0-9-]+$/.test(testId))).toBe(true)
-    expect(uiRouteContractByPath.size).toBe(30)
-    expect(uiRouteContractByName.size).toBe(30)
+    expect(uiRouteContractByPath.size).toBe(31)
+    expect(uiRouteContractByName.size).toBe(31)
     expect(getUiRouteContract('/admin/system')?.name).toBe('admin-system')
     expect(getUiRouteContract('/missing')).toBeUndefined()
     expect(getUiRouteContract('/i/ABC123')).toBeUndefined()
@@ -96,7 +97,7 @@ describe('UI route contract', () => {
     })
   })
 
-  it('locks Stage 4 activation to 10 route, 16 section, and 4 off routes', () => {
+  it('locks Stage 4 activation to 11 route, 16 section, and 4 off routes', () => {
     expect(
       Object.fromEntries(
         Object.values(UI_V2_SCOPE).map((scope) => [
@@ -104,7 +105,7 @@ describe('UI route contract', () => {
           uiRouteContract.filter(({ v2Scope }) => v2Scope === scope).length,
         ]),
       ),
-    ).toEqual({ off: 4, section: 16, route: 10 })
+    ).toEqual({ off: 4, section: 16, route: 11 })
 
     expect(
       uiRouteContract
@@ -114,6 +115,7 @@ describe('UI route contract', () => {
       '/setup-password',
       '/login',
       '/operations',
+      '/operations/storefront',
       '/account',
       '/account/security',
       '/account/storage',
@@ -139,7 +141,7 @@ describe('UI route contract', () => {
     ).toEqual({
       public: 3,
       'focused-authenticated': 1,
-      'standard-authenticated': 21,
+      'standard-authenticated': 22,
       'protected-legacy': 4,
       'system-recovery': 1,
     })

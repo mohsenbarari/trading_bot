@@ -9,6 +9,7 @@ import {
   MessageSquarePlus,
   Package,
   Settings,
+  Store,
   UserPlus,
   Users,
 } from 'lucide-vue-next'
@@ -25,6 +26,7 @@ import {
 } from '../components/ui'
 import { canAccessAdminSection, type AdminSectionKey } from '../utils/adminAccess'
 import {
+  canAccessBrokerStorefront,
   currentUserSummary,
   isAuthoritativeCurrentUserSummary,
   loadCurrentUserSummary,
@@ -74,21 +76,32 @@ const canUseOwnerRelations = computed(() => (
 ))
 
 const ownerActions = computed<OperationAction[]>(() => {
-  if (!canUseOwnerRelations.value) return []
-  return [
-    {
-      key: 'customers',
-      title: 'مشتریان',
-      icon: Users,
-      action: () => router.push({ name: 'operations-customers' }),
-    },
-    {
-      key: 'accountants',
-      title: 'حسابداران',
-      icon: BriefcaseBusiness,
-      action: () => router.push({ name: 'operations-accountants' }),
-    },
-  ]
+  const actions: OperationAction[] = []
+  if (canUseOwnerRelations.value) {
+    actions.push(
+      {
+        key: 'customers',
+        title: 'مشتریان',
+        icon: Users,
+        action: () => router.push({ name: 'operations-customers' }),
+      },
+      {
+        key: 'accountants',
+        title: 'حسابداران',
+        icon: BriefcaseBusiness,
+        action: () => router.push({ name: 'operations-accountants' }),
+      },
+    )
+  }
+  if (canAccessBrokerStorefront(user.value)) {
+    actions.push({
+      key: 'storefront',
+      title: 'وب‌اپ شخصی من',
+      icon: Store,
+      action: () => router.push({ name: 'operations-storefront' }),
+    })
+  }
+  return actions
 })
 
 const adminActions = computed<OperationAction[]>(() => {

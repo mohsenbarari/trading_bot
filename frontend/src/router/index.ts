@@ -103,6 +103,16 @@ const router = createRouter({
       ),
     },
     {
+      path: '/operations/storefront',
+      name: 'operations-storefront',
+      component: () => import('../views/BrokerStorefrontView.vue'),
+      meta: routeMeta(
+        'operations-storefront',
+        { requiresAuth: true, requiresOwnerAccess: true },
+        2,
+      ),
+    },
+    {
       path: '/account',
       name: 'account',
       component: () => import('../views/AccountHubView.vue'),

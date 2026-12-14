@@ -558,3 +558,46 @@ describe('currentUser utils', () => {
     expect(readCachedCurrentUserSummary()).toBeNull()
   })
 })
+
+describe('canAccessBrokerStorefront', () => {
+  beforeEach(() => {
+    vi.resetModules()
+    localStorage.clear()
+  })
+
+  it('allows every backend storefront owner role on an active account', async () => {
+    const { canAccessBrokerStorefront } = await import('./currentUser')
+
+    for (const role of ['عادی', 'پلیس', 'مدیر میانی', 'مدیر ارشد']) {
+      expect(canAccessBrokerStorefront(authoritativeUser({ role }))).toBe(true)
+    }
+  })
+
+  it('rejects non-authoritative, inactive, customer, accountant, disabled and disallowed roles', async () => {
+    const { canAccessBrokerStorefront } = await import('./currentUser')
+
+    expect(canAccessBrokerStorefront(null)).toBe(false)
+    expect(canAccessBrokerStorefront({ role: 'عادی' })).toBe(false)
+    expect(canAccessBrokerStorefront(authoritativeUser({ account_status: 'inactive' }))).toBe(false)
+    expect(canAccessBrokerStorefront(authoritativeUser({ is_customer: true }))).toBe(false)
+    expect(canAccessBrokerStorefront(authoritativeUser({ is_accountant: true }))).toBe(false)
+    expect(canAccessBrokerStorefront(authoritativeUser({ can_use_storefront: false }))).toBe(false)
+    expect(canAccessBrokerStorefront(authoritativeUser({ role: 'تماشا' }))).toBe(false)
+  })
+
+  it('normalizes and persists the can_use_storefront capability flag', async () => {
+    const { cacheCurrentUserSummary, readCachedCurrentUserSummary } = await import('./currentUser')
+
+    cacheCurrentUserSummary({
+      ...authoritativeUser(),
+      can_use_storefront: false,
+    })
+    expect(readCachedCurrentUserSummary()?.can_use_storefront).toBe(false)
+
+    cacheCurrentUserSummary({
+      ...authoritativeUser(),
+      can_use_storefront: 'yes',
+    })
+    expect(readCachedCurrentUserSummary()?.can_use_storefront).toBeUndefined()
+  })
+})

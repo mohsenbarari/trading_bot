@@ -131,7 +131,7 @@ findings.sort(
 )
 
 if (!findings.length) {
-  console.log(`PASS UIUX v2 scope guard (${styleFiles.length} V2 CSS files, 30 product routes)`)
+  console.log(`PASS UIUX v2 scope guard (${styleFiles.length} V2 CSS files, 31 product routes)`)
 } else {
   console.error(`FAIL UIUX v2 scope guard: ${findings.length} findings`)
   for (const finding of findings) {

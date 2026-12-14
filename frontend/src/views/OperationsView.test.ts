@@ -32,6 +32,17 @@ vi.mock('../utils/currentUser', () => ({
         typeof value.is_accountant === 'boolean' &&
         typeof value.is_customer === 'boolean',
     ),
+  // Mirrors utils/currentUser.canAccessBrokerStorefront so the view test
+  // exercises real eligibility (role allow-list + capability toggle).
+  canAccessBrokerStorefront: (value: Record<string, unknown> | null | undefined) => {
+    if (!value || typeof value.role !== 'string' || !value.role.trim()) return false
+    if (value.account_status !== 'active' && value.account_status !== 'inactive') return false
+    if (typeof value.is_accountant !== 'boolean' || typeof value.is_customer !== 'boolean') return false
+    if (value.account_status === 'inactive') return false
+    if (value.is_customer === true || value.is_accountant === true) return false
+    if (value.can_use_storefront === false) return false
+    return new Set(['عادی', 'پلیس', 'مدیر میانی', 'مدیر ارشد']).has(value.role.trim())
+  },
 }))
 
 const operationsViewSource = readFileSync(
@@ -97,6 +108,7 @@ describe('OperationsView.vue', () => {
     expect(actionTitles(wrapper)).toEqual([
       'مشتریان',
       'حسابداران',
+      'وب‌اپ شخصی من',
       'ارسال دعوت‌نامه',
       'ساخت کانال',
       'مدیریت کاربران',
@@ -124,7 +136,7 @@ describe('OperationsView.vue', () => {
     })
   })
 
-  it('renders only the two truthful relation destinations for a normal owner', async () => {
+  it('renders the truthful relation and storefront destinations for a normal owner', async () => {
     setIdentity({
       id: 2,
       role: 'عادی',
@@ -135,7 +147,7 @@ describe('OperationsView.vue', () => {
 
     const wrapper = await mountView()
 
-    expect(actionTitles(wrapper)).toEqual(['مشتریان', 'حسابداران'])
+    expect(actionTitles(wrapper)).toEqual(['مشتریان', 'حسابداران', 'وب‌اپ شخصی من'])
     expect(wrapper.findAll('.ui-inset-group')).toHaveLength(1)
     expect(wrapper.text()).not.toMatch(/مدیریت کاربران|دسترسی مدیریتی|مسیر فعال|ابزار فعال/)
   })
@@ -154,6 +166,7 @@ describe('OperationsView.vue', () => {
     expect(actionTitles(wrapper)).toEqual([
       'مشتریان',
       'حسابداران',
+      'وب‌اپ شخصی من',
       'ارسال دعوت‌نامه',
       'مدیریت کاربران',
     ])
@@ -352,6 +365,56 @@ describe('OperationsView.vue', () => {
 
     expect(wrapper.get('.operations-identity-stale').text()).toContain('اقدام‌های ذخیره‌شده قبلی')
     expect(findAction(wrapper, 'تنظیمات سیستم')?.exists()).toBe(true)
+  })
+
+  it('keeps relation tiles and hides the storefront tile when the capability is disabled', async () => {
+    setIdentity({
+      id: 25,
+      role: 'عادی',
+      account_status: 'active',
+      is_customer: false,
+      is_accountant: false,
+      can_use_storefront: false,
+    })
+
+    const wrapper = await mountView()
+
+    expect(actionTitles(wrapper)).toEqual(['مشتریان', 'حسابداران'])
+    expect(wrapper.text()).not.toContain('وب‌اپ شخصی من')
+    expect(wrapper.findAll('.ui-inset-group')).toHaveLength(1)
+  })
+
+  it('keeps relation tiles and hides the storefront tile for a disallowed role', async () => {
+    setIdentity({
+      id: 26,
+      role: 'تماشا',
+      account_status: 'active',
+      is_customer: false,
+      is_accountant: false,
+    })
+
+    const wrapper = await mountView()
+
+    expect(actionTitles(wrapper)).toEqual(['مشتریان', 'حسابداران'])
+    expect(wrapper.text()).not.toContain('وب‌اپ شخصی من')
+    expect(findAction(wrapper, 'مشتریان')?.exists()).toBe(true)
+    expect(findAction(wrapper, 'حسابداران')?.exists()).toBe(true)
+  })
+
+  it('opens the broker storefront console from the owner group', async () => {
+    setIdentity({
+      id: 27,
+      role: 'عادی',
+      account_status: 'active',
+      is_customer: false,
+      is_accountant: false,
+      can_use_storefront: true,
+    })
+
+    const wrapper = await mountView()
+
+    await findAction(wrapper, 'وب‌اپ شخصی من')!.trigger('click')
+    expect(operationsViewMocks.routerPushMock).toHaveBeenCalledWith({ name: 'operations-storefront' })
   })
 
   it('owns no duplicate bottom navigation clearance', () => {

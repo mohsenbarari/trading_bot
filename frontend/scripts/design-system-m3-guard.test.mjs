@@ -60,7 +60,7 @@ function expectMutationToFail(sources, mutate, expectedCode) {
 describe('unified Material Design 3 guard', () => {
   const sources = currentSources()
 
-  it('accepts the Stage 1 M3 foundation, theme bootstrap and 30-route registry', () => {
+  it('accepts the Stage 1 M3 foundation, theme bootstrap and 31-route registry', () => {
     expect(collectM3GuardFindings(sources)).toEqual([])
     expect(assertDesignSystemM3Contract(sources)).toEqual({
       colorRoles: 33,
@@ -316,9 +316,9 @@ describe('unified Material Design 3 guard', () => {
     )
   })
 
-  it('keeps all 30 routes registered in the contract and the router', () => {
-    expect(parseRouteContractEntries(sources.uiRouteContract)).toHaveLength(30)
-    expect(parseRouterRoutePairs(sources.routerIndex)).toHaveLength(30)
+  it('keeps all 31 routes registered in the contract and the router', () => {
+    expect(parseRouteContractEntries(sources.uiRouteContract)).toHaveLength(31)
+    expect(parseRouterRoutePairs(sources.routerIndex)).toHaveLength(31)
     expect(checkRouteRegistry(sources.uiRouteContract, sources.routerIndex)).toEqual([])
 
     const shortenedContract = sources.uiRouteContract.replace(

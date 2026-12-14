@@ -330,7 +330,7 @@ export const M3_EXPECTED_LIGHT_PRIMARY = '#8c5a00'
 export const M3_EXPECTED_DARK_PRIMARY = '#f8bd48'
 export const M3_EXPECTED_LIGHT_SURFACE = '#fcf9f4'
 export const M3_EXPECTED_DARK_SURFACE = '#15130e'
-export const M3_EXPECTED_ROUTE_COUNT = 30
+export const M3_EXPECTED_ROUTE_COUNT = 31
 
 const DARK_MEDIA_QUERY = /^\(prefers-color-scheme:\s*dark\)$/i
 const DARK_MEDIA_ROOT = ":root:not([data-theme='light'])"

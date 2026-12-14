@@ -1166,3 +1166,51 @@ describe('auth utils', () => {
     expect(next).toHaveBeenLastCalledWith()
   })
 })
+
+describe('apiFetch multipart contract', () => {
+  let fetchMock: FetchMock
+
+  beforeEach(() => {
+    vi.resetModules()
+    localStorage.clear()
+    fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  })
+
+  it('omits content-type: application/json for FormData bodies', async () => {
+    localStorage.setItem('auth_token', 'token-123')
+    fetchMock.mockResolvedValue(makeJsonResponse({ ok: true }))
+    const { apiFetch } = await import(authModulePath)
+    const body = new FormData()
+    body.append('file', new File(['logo'], 'logo.png', { type: 'image/png' }))
+
+    await apiFetch('/api/broker-console/storefront/logo', { method: 'POST', body })
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const init = fetchMock.mock.calls[0]![1] as RequestInit
+    const headers = init.headers as Record<string, string>
+    expect(headers['content-type']).toBeUndefined()
+    expect(headers.authorization).toBe('Bearer token-123')
+    expect(init.body).toBe(body)
+  })
+
+  it('keeps the JSON content-type for non-FormData bodies', async () => {
+    localStorage.setItem('auth_token', 'token-123')
+    fetchMock.mockResolvedValue(makeJsonResponse({ ok: true }))
+    const { apiFetch } = await import(authModulePath)
+
+    await apiFetch('/api/broker-console/storefront', {
+      method: 'PATCH',
+      body: JSON.stringify({ is_trading_open: true }),
+    })
+
+    const init = fetchMock.mock.calls[0]![1] as RequestInit
+    const headers = init.headers as Record<string, string>
+    expect(headers['content-type']).toBe('application/json')
+  })
+})

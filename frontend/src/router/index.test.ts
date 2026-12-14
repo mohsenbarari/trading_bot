@@ -156,7 +156,7 @@ describe('router/index.ts', () => {
     const routes = options.routes
     const routeByName = new Map(routes.map((route) => [route.name, route]))
 
-    expect(routes).toHaveLength(30)
+    expect(routes).toHaveLength(31)
     expect(routes.at(-1)).toMatchObject({
       path: '/:pathMatch(.*)*',
       name: 'system-recovery',
@@ -195,6 +195,7 @@ describe('router/index.ts', () => {
       'setup-password',
       'operations-customers',
       'operations-accountants',
+      'operations-storefront',
       'account-security',
       'account-storage',
       'account-notifications',
