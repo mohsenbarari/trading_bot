@@ -53,6 +53,7 @@ audit_trail/
 app_logs/
 uploads/
 frontend/
+storefront_frontend/
 map_data/
 tmp/
 tests/

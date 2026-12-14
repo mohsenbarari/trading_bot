@@ -160,3 +160,65 @@ python3 /srv/trading-bot/app/scripts/iran_standby_snapshot.py pull-release-s3 \
 4. Sync final `uploads/` delta and start `docker-compose.finland.yml` + Market compose files with production `.env` on `65.109.214.203`.
 5. Update DNS to `65.109.214.203` and verify WebApp + Bot healthchecks.
 6. **Instant Rollback Window**: Power off `65.109.216.187` and `65.109.220.59` (do **not** delete for **3–5 days**) so rollback is a single power-on + DNS revert if needed.
+
+---
+
+## 6. Storefront Wildcard Domain (`*.talahub.net`) SSL & DNS Failover
+
+Phase 6 Stage A adds the standalone customer storefront (broker subdomains) as an
+additional public surface. All artifacts below are repository tooling; apply them
+only through the normal authorized release path.
+
+### Continuous Tenant Data Replication
+- `broker_*` PostgreSQL tables and `uploads/broker_storefront/*` ride the existing
+  Arvan Object Storage snapshot pipeline (`iran_standby_snapshot.py` pack/push-s3
+  every 10 minutes, `sync_iran_standby_from_s3.sh` pull/restore). No extra
+  Finland -> Iran connection is introduced.
+- `storefront_dist/` is versioned with the release: `deploy.sh` builds it
+  (`build_storefront_frontend`), fingerprints it into the release image
+  signature, copies it into both images (`/app/storefront_dist/`), and rsyncs it
+  to Iran.
+
+### Wildcard Certificate Issuance (DNS-01 via ArvanCloud)
+1. Create `/srv/trading-bot/secrets/arvan_dns.env` (`0600`, root-only) with
+   `ARVAN_DNS_API_KEY`, `ARVAN_DNS_DOMAIN=talahub.net` and the default
+   `ARVAN_DNS_API_BASE` (optionally pinned explicitly).
+2. Issue/renew on each site with the repository hook wrappers:
+   ```bash
+   certbot certonly --non-interactive --agree-tos --manual \
+     --preferred-challenges dns \
+     --manual-auth-hook /srv/trading-bot/app/scripts/certbot_arvan_auth_hook.sh \
+     --manual-cleanup-hook /srv/trading-bot/app/scripts/certbot_arvan_cleanup_hook.sh \
+     -d talahub.net -d '*.talahub.net'
+   ```
+   The hooks create/delete `_acme-challenge` TXT records with `cloud: false`
+   (DNS-Only) and track every `record_id` in `/run/certbot-arvan/state.json`
+   (`0700` dir / `0600` file, flock-protected) so simultaneous apex + wildcard
+   challenges never delete each other.
+
+### Iran Standby Storefront Vhost
+Render the Iran template (TLS terminated locally on 443):
+```bash
+python3 /srv/trading-bot/app/scripts/render_storefront_nginx.py --mode iran \
+  --domain talahub.net \
+  --root /srv/trading-bot/app/storefront_dist \
+  --ssl-dir /etc/letsencrypt/live/talahub.net \
+  --upstream trading_bot_api \
+  --output /etc/nginx/sites-available/storefront-iran.conf
+```
+Finland Primary uses `--mode finland` with the same inputs; the rendered vhost
+listens on `127.0.0.1:8443 ssl proxy_protocol` behind the public SNI mux. Print
+the matching `stream` map with `--print-sni-snippet` (apex plus one-label
+wildcard -> `127.0.0.1:8443`).
+
+### DNS Failover During Outage Cutover
+Keep both `@` and `*` A records DNS-Only (`cloud: false`) and flip them to the
+active site during cutover:
+```bash
+python3 /srv/trading-bot/app/scripts/arvan_dns.py ensure-a \
+  --ip <ACTIVE_SITE_IP> --names @,* --ttl 120
+```
+`ensure-a` is idempotent (reports `unchanged` when IP, TTL and `cloud: false`
+already match), updates/deduplicates stale records in place, and supports
+`--dry-run` to preview swaps. Run it from the site that becomes active; no live
+DNS change happens until the operator executes it explicitly.

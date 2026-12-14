@@ -41,6 +41,7 @@ RUN pip install --no-cache-dir --no-index --only-binary=:all: --find-links=/tmp/
     && python -m pip check \
     && rm -rf /tmp/wheelhouse/
 ARG FRONTEND_DIST_DIR=mini_app_dist
+ARG STOREFRONT_DIST_DIR=storefront_dist
 COPY api/ ./api/
 COPY bot/ ./bot/
 COPY core/ ./core/
@@ -81,6 +82,7 @@ RUN python -I -B scripts/remove_runtime_pip.py --image-build \
     && python -I -B scripts/verify_psycopg2_runtime.py --final-runtime
 
 COPY ${FRONTEND_DIST_DIR}/ /app/mini_app_dist/
+COPY ${STOREFRONT_DIST_DIR}/ /app/storefront_dist/
 
 # Mount ancestors belong to the immutable image, never its writable runtime layer.
 RUN --network=none test "$(id -u):$(id -g)" = "0:0" \

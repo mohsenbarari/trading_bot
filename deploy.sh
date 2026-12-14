@@ -15,6 +15,9 @@ FRONTEND_DIR="$PROJECT_DIR/frontend"
 DIST_DIR="$PROJECT_DIR/mini_app_dist"
 DEPLOY_STATE_DIR="$PROJECT_DIR/tmp/deploy-state"
 FRONTEND_SIGNATURE_FILE="$DEPLOY_STATE_DIR/frontend-build.signature"
+STOREFRONT_FRONTEND_DIR="$PROJECT_DIR/storefront_frontend"
+STOREFRONT_DIST_DIR="$PROJECT_DIR/storefront_dist"
+STOREFRONT_SIGNATURE_FILE="$DEPLOY_STATE_DIR/storefront-build.signature"
 FOREIGN_IMAGE_SIGNATURE_FILE="$DEPLOY_STATE_DIR/foreign-image.signature"
 PIP_BOOTSTRAP_REQUIREMENTS="$PROJECT_DIR/deploy/production/pip-bootstrap-requirements.txt"
 TIMEZONE_SCRIPT="$PROJECT_DIR/scripts/ensure_host_timezone.sh"
@@ -585,6 +588,26 @@ frontend_build_signature() {
     } | hash_release_inputs
 }
 
+storefront_build_signature() {
+    {
+        printf 'node=%s\n' "$(node -p 'process.versions.node' 2>/dev/null || true)"
+        printf 'npm=%s\n' "$(npm --version 2>/dev/null || true)"
+        env | LC_ALL=C sort | grep -E '^(VITE_|BASE_URL=|NODE_ENV=)' || true
+        local rel
+        for rel in \
+            storefront_frontend/package.json \
+            storefront_frontend/package-lock.json \
+            storefront_frontend/vite.config.ts \
+            storefront_frontend/tsconfig.json \
+            storefront_frontend/index.html \
+            storefront_frontend/public \
+            storefront_frontend/src
+        do
+            hash_file_or_dir "$rel"
+        done
+    } | hash_release_inputs
+}
+
 foreign_image_signature() {
     {
         printf 'docker_image=%s\n' "trading_bot_base"
@@ -611,7 +634,8 @@ foreign_image_signature() {
             seed_fake_data.py \
             trading_settings.json \
             scripts \
-            mini_app_dist
+            mini_app_dist \
+            storefront_dist
         do
             hash_file_or_dir "$rel"
         done
@@ -682,6 +706,32 @@ build_frontend() {
     chmod -R 755 "$DIST_DIR"
     echo "$frontend_signature" > "$FRONTEND_SIGNATURE_FILE"
     echo "✅ Frontend build successful!"
+    cd "$PROJECT_DIR"
+}
+
+build_storefront_frontend() {
+    print_header "📦 Building Storefront Frontend"
+    mkdir -p "$DEPLOY_STATE_DIR"
+    local storefront_signature
+    storefront_signature="$(storefront_build_signature)"
+    if [ "$DEPLOY_FORCE_REBUILD" != "1" ] && [ -f "$STOREFRONT_SIGNATURE_FILE" ] && [ "$(cat "$STOREFRONT_SIGNATURE_FILE")" = "$storefront_signature" ] && [ -f "$STOREFRONT_DIST_DIR/index.html" ]; then
+        echo "✅ Storefront build inputs unchanged. Skipping npm install/build."
+        chmod -R 755 "$STOREFRONT_DIST_DIR"
+        cd "$PROJECT_DIR"
+        return 0
+    fi
+    # Do not start a login shell: its profile can replace the scoped, verified
+    # Node PATH inherited from the official release controller.
+    run_with_local_resource_guard "Storefront frontend build" bash -c 'cd -- "$1" && (npm ci --silent || npm ci --legacy-peer-deps --silent) && NODE_OPTIONS="--max-old-space-size=1024" npm run build' storefront-build "$STOREFRONT_FRONTEND_DIR"
+
+    if [ ! -d "$STOREFRONT_DIST_DIR" ]; then
+        echo "❌ Storefront build directory ($STOREFRONT_DIST_DIR) not found!"
+        exit 1
+    fi
+
+    chmod -R 755 "$STOREFRONT_DIST_DIR"
+    echo "$storefront_signature" > "$STOREFRONT_SIGNATURE_FILE"
+    echo "✅ Storefront build successful!"
     cd "$PROJECT_DIR"
 }
 
@@ -785,6 +835,8 @@ deploy_iran() {
         --exclude '.git' \
         --exclude 'frontend' \
         --exclude 'mini_app_dist' \
+        --exclude 'storefront_frontend' \
+        --exclude 'storefront_dist' \
         --exclude '__pycache__' \
         --exclude '*.pyc' \
         --exclude '.env' \
@@ -797,6 +849,12 @@ deploy_iran() {
     rsync -avz --delete \
         -e "ssh -o StrictHostKeyChecking=accept-new -p $IRAN_SSH_PORT" \
         "$DIST_DIR/" "$IRAN_USER@$IRAN_HOST:$IRAN_PROJECT_DIR/mini_app_dist/"
+
+    # 2c-bis. Upload built storefront tenant assets
+    echo "📤 Uploading storefront assets..."
+    rsync -avz --delete \
+        -e "ssh -o StrictHostKeyChecking=accept-new -p $IRAN_SSH_PORT" \
+        "$STOREFRONT_DIST_DIR/" "$IRAN_USER@$IRAN_HOST:$IRAN_PROJECT_DIR/storefront_dist/"
 
     # 2d. Rebuild Docker containers on Iran
     echo "🐳 Building Docker image on Iran explicitly..."
@@ -956,21 +1014,25 @@ run_post_full_deploy_sync_recovery() {
 case "$TARGET" in
     frontend)
         build_frontend
+        build_storefront_frontend
         deploy_iran  # frontend only goes to Iran
         ;;
     iran)
         prepare_pip_packages
         build_frontend
+        build_storefront_frontend
         deploy_iran
         ;;
     foreign)
         prepare_pip_packages
         build_frontend
+        build_storefront_frontend
         deploy_foreign
         ;;
     all)
         prepare_pip_packages
         build_frontend
+        build_storefront_frontend
         deploy_iran
         deploy_foreign
         run_post_full_deploy_sync_recovery
