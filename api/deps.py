@@ -89,6 +89,14 @@ async def get_current_user(
         payload = jwt.decode(
             token, settings.jwt_secret_key, algorithms=[settings.jwt_algorithm]
         )
+        # Defense in depth: storefront customer tokens are signed with a derived
+        # secret and must never authenticate inside the main application.
+        if payload.get("scope") == "storefront_customer":
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Could not validate credentials",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
         token_data = payload.get("sub")
         session_id = payload.get("sid")
         
@@ -121,7 +129,14 @@ async def get_current_user(
     # However, user.id is usually small int, telegram_id is huge int.
     # Let's try both lookups to be safe and compatible during migration.
     
-    user_id_or_telegram_id = int(token_data)
+    try:
+        user_id_or_telegram_id = int(token_data)
+    except (TypeError, ValueError):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Could not validate credentials",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
     
     # 1. Try by ID (primary key) - Preferred for new system
     stmt = select(User).where(User.id == user_id_or_telegram_id)

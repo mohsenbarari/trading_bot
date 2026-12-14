@@ -17,6 +17,12 @@ from api.routers import (
 from api.routers import accountants
 from api.routers import customers
 from api.routers import broker_console
+from api.routers import storefront
+from core.services.broker_storefront_auth import (
+    StorefrontHostKind,
+    classify_storefront_host,
+)
+from core.services.broker_storefront_pwa import storefront_host_response
 from core.config import settings
 from core.deployment_surface import allowed_cors_origins
 from core.redis import init_redis, close_redis, get_redis_client
@@ -103,6 +109,9 @@ PRODUCTION_TEST_ISOLATION_PUBLIC_EXACT_PATHS = {
 PRODUCTION_TEST_ISOLATION_PUBLIC_PREFIXES = (
     "/api/invitations/lookup/",
     "/api/invitations/validate/",
+    "/api/storefront/public",
+    "/api/storefront/auth",
+    "/api/storefront/manifest.webmanifest",
 )
 PRODUCTION_TEST_ISOLATION_INTERNAL_PREFIXES = (
     "/api/sync",
@@ -557,6 +566,7 @@ api_router.include_router(blocks.router, prefix="/blocks", tags=["Blocks"])
 api_router.include_router(sync.router, prefix="/sync", tags=["Sync"])
 api_router.include_router(sessions.router, prefix="/sessions", tags=["Sessions"])
 api_router.include_router(broker_console.router, prefix="/broker-console", tags=["Broker Console"])
+api_router.include_router(storefront.router, prefix="/storefront", tags=["Storefront"])
 
 app.include_router(api_router)
 
@@ -609,18 +619,52 @@ async def get_metrics(request: Request):
 # -------------------------------------------------------
 # مسیر بیلد شده Frontend (dist)
 static_dir = Path("mini_app_dist")
+storefront_static_dir = Path("storefront_dist")
 
-if static_dir.exists():
-    
-    # Catch-all for SPA (Vue Router)
-    @app.get("/{full_path:path}")
-    async def serve_frontend(full_path: str):
-        return frontend_static_response(static_dir, full_path)
-else:
+if not static_dir.exists():
     logger.warning("⚠️ Frontend build directory not found. Run 'npm run build' first.")
 
+
+# Catch-all for SPA (Vue Router) and multi-tenant storefront hosts
+@app.get("/{full_path:path}")
+async def serve_frontend(full_path: str, request: Request = None):
+    # Multi-tenant storefront hosts (*.talahub.net) get their own shell;
+    # every non-storefront host keeps the original behaviour exactly.
+    if request is not None:
+        host = request.headers.get("host")
+        host_kind, _host_subdomain = classify_storefront_host(host)
+        if host_kind is not StorefrontHostKind.NOT_STOREFRONT:
+            dist_dir = storefront_static_dir if storefront_static_dir.exists() else None
+            async with AsyncSessionLocal() as db:
+                storefront_response = await storefront_host_response(
+                    db,
+                    host=host,
+                    full_path=full_path,
+                    storefront_dist_dir=dist_dir,
+                )
+            if storefront_response is not None:
+                return storefront_response
+    if static_dir.exists():
+        return frontend_static_response(static_dir, full_path)
+    return JSONResponse({"detail": "Not Found"}, status_code=404)
+
+
 @app.get("/")
-async def root():
+async def root(request: Request = None):
+    if request is not None:
+        host = request.headers.get("host")
+        host_kind, _host_subdomain = classify_storefront_host(host)
+        if host_kind is not StorefrontHostKind.NOT_STOREFRONT:
+            dist_dir = storefront_static_dir if storefront_static_dir.exists() else None
+            async with AsyncSessionLocal() as db:
+                storefront_response = await storefront_host_response(
+                    db,
+                    host=host,
+                    full_path="",
+                    storefront_dist_dir=dist_dir,
+                )
+            if storefront_response is not None:
+                return storefront_response
     if static_dir.exists():
         return frontend_static_response(static_dir, "")
     return {"message": "Trading Bot API is running 🚀"}
