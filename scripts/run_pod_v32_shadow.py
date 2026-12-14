@@ -29,6 +29,8 @@ from core.market_intelligence.pod_v32_training.shadow_runner import (  # noqa: E
     DEFAULT_BUNDLE_DIR,
     DEFAULT_SHADOW_DIR,
     DEFAULT_V31_LEDGER_DB,
+    RUN_MODE_PROSPECTIVE,
+    RUN_MODE_REPLAY,
     ShadowLedgerStore,
     build_soak_status,
     export_live_evidence_bundle,
@@ -80,6 +82,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--offers-tail", default=str(DEFAULT_OFFERS_TAIL))
     parser.add_argument("--v31-ledger-db", default=DEFAULT_V31_LEDGER_DB)
     parser.add_argument("--n-paths", type=int, default=128)
+    parser.add_argument(
+        "--run-mode",
+        choices=(RUN_MODE_PROSPECTIVE, RUN_MODE_REPLAY),
+        default=None,
+        help=(
+            "PROSPECTIVE: live paper tick; REPLAY: historical backfill. "
+            "Default auto-classifies before the shortest 30m target."
+        ),
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -127,6 +138,7 @@ def main(argv: list[str] | None = None) -> int:
             n_paths=args.n_paths,
             dry_run=args.dry_run,
             settle_only=args.settle_only,
+            run_mode=args.run_mode,
         )
     except (ValueError, OSError) as error:
         print(f"ERROR: {error}", file=sys.stderr)

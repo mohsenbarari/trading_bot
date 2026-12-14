@@ -9160,12 +9160,12 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     "Unchanged"
   ];
   var POD_V32_SERIES_META = {
-    "V3.2": { color: "#14b8a6", dash: [], width: 3.1, label: "Pod V3.2 (مدل اصلی)" },
+    "V3.2": { color: "#14b8a6", dash: [], width: 3.1, label: "Pod V3.2 (سایه آزمایشی)" },
     "V3.1": { color: "#a855f7", dash: [6, 3], width: 2.2, label: "Pod V3.1 (مبنا)" },
-    "B0_zero": { color: "#f59e0b", dash: [4, 3], width: 1.9, label: "B0_zero (بی‌حرکت)" },
+    "B0_zero": { color: "#f59e0b", dash: [4, 3], width: 1.9, label: "B0_zero (حباب بدون تغییر)" },
     "B0_mr": { color: "#38bdf8", dash: [4, 3], width: 1.9, label: "B0_mr (بازگشت به میانگین)" },
-    "H0": { color: "#84cc16", dash: [5, 3], width: 1.8, label: "H0 (فقط هرات + حباب)" },
-    "X0": { color: "#eab308", dash: [5, 3], width: 1.8, label: "X0 (فقط اونس + حباب)" },
+    "H0": { color: "#84cc16", dash: [5, 3], width: 1.8, label: "H0 (اونس + حباب، بدون هرات)" },
+    "X0": { color: "#eab308", dash: [5, 3], width: 1.8, label: "X0 (هرات + حباب، بدون اونس)" },
     "Unchanged": { color: "#94a3b8", dash: [2, 4], width: 1.7, label: "بی‌تغییر (بیس‌لاین صفر)" }
   };
   var POD_V32_VS_BASELINES_IDS = {
@@ -11657,6 +11657,17 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
       }
     });
     if (acrossTxt.length) badges.push("<span class='bs-badge'>نشست‌ها · " + acrossTxt.join(" · ") + "</span>");
+    var pairedMap = soak.fully_paired_prospective_sessions_by_horizon || {};
+    var pairedTxt = [];
+    ["30", "60", "240"].forEach(function (h) {
+      if (pairedMap[h] !== undefined && pairedMap[h] !== null) {
+        pairedTxt.push(esc(h) + "د: " + toFa(pairedMap[h]));
+      }
+    });
+    if (pairedTxt.length) badges.push("<span class='bs-badge'>جفت‌شده با V3.1 · " + pairedTxt.join(" · ") + "</span>");
+    if (soak.mixed_bundle_hashes) {
+      badges.push("<span class='bs-badge bs-badge-iso'>هشدار: سوک شامل چند نسخه مدل است</span>");
+    }
     var marketStatus = soak.last_market_status || "";
     if (marketStatus) {
       var mcls = (marketStatus === "OPEN") ? "bs-badge-up" : "bs-badge-iso";
@@ -11921,7 +11932,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
           var targetSessions = Number(soak.target_soak_sessions || 40);
           var settledSessions = Number(soak.min_independent_sessions_settled || 0);
           var waitHint = (soak.last_market_status === "MARKET_CLOSED")
-            ? "بازار تهران اکنون بسته است؛ با بازگشایی بازار (۰۹:۱۵ تهران) نخستین چرخه روی نمودار ثبت می‌شود."
+            ? "بازار تهران اکنون بسته است؛ با بازگشایی بازار (۰۹:۱۵ تهران / اولین تایمر ۰۹:۲۲) نخستین چرخه روی نمودار ثبت می‌شود."
             : "نخستین چرخه باز (OPEN) سوک به‌زودی روی این افق ثبت می‌شود.";
           emptyEl.textContent = "در حال گرم‌کردن سوک V3.2: " + toFa(settledSessions) + "/" + toFa(targetSessions)
             + " نشست مستقل · TTM " + (soak.ttm_enabled ? "روشن" : "خاموش")

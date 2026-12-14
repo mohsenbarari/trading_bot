@@ -38,6 +38,7 @@ from core.market_intelligence.pod_v32_training.brain_4a_and_eval import (
     sample_historical_innovations,
     simulate_trajectory_vectorized,
     verify_future_label_invariance,
+    verify_missing_horizon_label_invariance,
 )
 from core.market_intelligence.pod_v32.sim_4a import (
     ConditionalBubbleCurve,
@@ -900,6 +901,227 @@ class StagingBundleRoundTripTests(unittest.TestCase):
             for key in ("xau_p50", "herat_p50", "bubble_p50", "b0_mr_p50")
         )
         self.assertLess(roundtrip_max_abs_diff, 1e-6)
+
+
+class OfferAnchorCausalityRegressionTests(unittest.TestCase):
+    """``P0-01``/``P0-02``/``P0-04``/``P1-01``/``P1-04``/``P1-05`` regressions."""
+
+    EPOCH = 1787203800
+
+    @staticmethod
+    def _record(
+        occurred: int,
+        available: int,
+        sequence: int,
+        side: str,
+        price: float,
+        *,
+        form: str = "PAPER_NORMAL",
+        settlement: str = "TOMORROW",
+        persisted: int | None = None,
+        eligible: bool = True,
+    ) -> dict[str, object]:
+        return {
+            "occurred_epoch": np.int64(occurred),
+            "available_epoch": np.int64(available),
+            "persisted_epoch": np.int64(available if persisted is None else persisted),
+            "source_sequence": np.int64(sequence),
+            "trade_form": form,
+            "settlement": settlement,
+            "side": side,
+            "raw_price_toman": np.float64(price),
+            "quantity": np.float64(2.0),
+            "is_ml_spot_eligible": eligible,
+            "is_conditional": False,
+            "quality_state": "ELIGIBLE",
+        }
+
+    @staticmethod
+    def _frame(records: list[dict[str, object]]):
+        import pandas as pd
+
+        frame = pd.DataFrame(records, columns=list(OFFER_COLUMNS))
+        frame["is_ml_spot_eligible"] = frame["is_ml_spot_eligible"].astype(bool)
+        frame["is_conditional"] = frame["is_conditional"].astype(bool)
+        frame["persisted_epoch"] = frame["persisted_epoch"].astype("int64")
+        return frame.sort_values(
+            ["occurred_epoch", "available_epoch", "persisted_epoch", "source_sequence"],
+            kind="mergesort",
+        ).reset_index(drop=True)
+
+    def _primary_records(self, count: int = 30) -> list[dict[str, object]]:
+        return [
+            self._record(
+                self.EPOCH - 1700 + index * 40,
+                self.EPOCH - 1695 + index * 40,
+                index,
+                "BUY" if index % 2 else "SELL",
+                110_000_000.0 + 2_000.0 * index,
+            )
+            for index in range(count)
+        ]
+
+    def test_future_persisted_and_ineligible_offers_never_leak(self) -> None:
+        epoch = self.EPOCH
+        baseline, baseline_count = extract_single_anchor_offer_features(
+            epoch, offers_frame=self._frame(self._primary_records())
+        )
+
+        # ``P0-01``: occurred/available in the past but persisted after the
+        # anchor must stay completely invisible.
+        persisted_frame = self._frame(
+            self._primary_records()
+            + [
+                self._record(
+                    epoch - 20,
+                    epoch - 19,
+                    500,
+                    "BUY",
+                    1.0e12,
+                    persisted=epoch + 900,
+                )
+            ]
+        )
+        leaked, leaked_count = extract_single_anchor_offer_features(
+            epoch, offers_frame=persisted_frame
+        )
+        self.assertEqual(leaked_count, baseline_count)
+        leak_diff = max(
+            float(np.max(np.abs(baseline.engine_a - leaked.engine_a))),
+            float(np.max(np.abs(baseline.engine_b - leaked.engine_b))),
+            float(np.max(np.abs(baseline.masks - leaked.masks))),
+            float(np.max(np.abs(baseline.skipped - leaked.skipped))),
+        )
+        self.assertEqual(leak_diff, 0.0)
+
+        # ``P0-01``: a non-ML-spot-eligible offer is auxiliary only; it can never
+        # enter the primary Engine B sequence.
+        ineligible_frame = self._frame(
+            self._primary_records()
+            + [
+                self._record(
+                    epoch - 700,
+                    epoch - 690,
+                    501,
+                    "BUY",
+                    120_000_000.0,
+                    eligible=False,
+                )
+            ]
+        )
+        auxiliary, _ = extract_single_anchor_offer_features(
+            epoch, offers_frame=ineligible_frame
+        )
+        self.assertTrue(np.array_equal(baseline.engine_b, auxiliary.engine_b))
+        self.assertTrue(np.array_equal(baseline.masks, auxiliary.masks))
+        self.assertTrue(np.array_equal(baseline.skipped, auxiliary.skipped))
+        # Engine A still receives the auxiliary stream on purpose.
+        self.assertFalse(np.array_equal(baseline.engine_a, auxiliary.engine_a))
+
+    def test_engine_b_stays_primary_submarket_only_above_400_secondary(self) -> None:
+        epoch = self.EPOCH
+        primary, primary_count = extract_single_anchor_offer_features(
+            epoch, offers_frame=self._frame(self._primary_records())
+        )
+        # ``P0-02`` / ``P1-01``: 420 SECONDARY/CASH offers arrive inside the
+        # last 420 seconds, i.e. closer to the anchor than every primary offer.
+        noisy = self._primary_records()
+        for index in range(420):
+            occurred = epoch - 420 + index
+            noisy.append(
+                self._record(
+                    occurred,
+                    occurred + 1,
+                    1000 + index,
+                    "BUY" if index % 2 else "SELL",
+                    111_000_000.0 + 500.0 * (index % 11),
+                    form="PHYSICAL" if index % 2 else "PAPER_NORMAL",
+                    settlement="TOMORROW" if index % 2 else "TODAY",
+                )
+            )
+        mixed, mixed_count = extract_single_anchor_offer_features(
+            epoch, offers_frame=self._frame(noisy)
+        )
+        self.assertEqual(mixed_count, primary_count + 420)
+        # The trailing 128-token Engine B sequence must remain primary-only.
+        self.assertTrue(np.array_equal(primary.engine_b, mixed.engine_b))
+        self.assertTrue(np.array_equal(primary.masks, mixed.masks))
+        self.assertTrue(np.array_equal(primary.skipped, mixed.skipped))
+        # Engine A intentionally still models the auxiliary submarkets.
+        self.assertFalse(np.array_equal(primary.engine_a, mixed.engine_a))
+
+    def test_carry_cache_never_peeks_before_the_first_bar(self) -> None:
+        # ``P1-04``: freshness bounds are explicit contract constants.
+        from core.market_intelligence.pod_v32_training.dataset_builder import (
+            LABEL_PUBLICATION_LAG_SECONDS,
+            XAU_OPEN_MAX_AGE_SECONDS,
+            OhlcvSeries,
+            _CarryCache,
+        )
+
+        self.assertEqual(XAU_OPEN_MAX_AGE_SECONDS, 1800)
+        self.assertEqual(LABEL_PUBLICATION_LAG_SECONDS, 60)
+
+        def series(code: str, epochs: list[int]) -> OhlcvSeries:
+            stamps = np.asarray(epochs, dtype=np.int64)
+            closes = np.asarray([100.0 + i for i in range(len(epochs))])
+            zeros = np.zeros(len(epochs), dtype=np.float64)
+            return OhlcvSeries(
+                code=code,
+                close_epochs=stamps,
+                close=closes,
+                high=zeros,
+                low=zeros,
+                buy_count=np.zeros(len(epochs), dtype=np.int64),
+                sell_count=np.zeros(len(epochs), dtype=np.int64),
+            )
+
+        paper = series("ABSHODEH_PAPER_TOMORROW", [300, 600, 900, 1500, 1800, 2100])
+        other = series("ABSHODEH_PHYSICAL_TOMORROW", [1200, 1500, 1800, 2100])
+        cache = _CarryCache()
+        stamps, carry = cache._build(paper, other)
+        self.assertTrue(np.array_equal(stamps, paper.close_epochs))
+        # ``P0-04``: no bar at-or-before 300/600/900 exists, so the old clipped
+        # position produced a *negative* age future peek instead of NaN.
+        self.assertTrue(np.all(np.isnan(carry[:3])))
+        self.assertTrue(np.all(np.isfinite(carry[3:])))
+        self.assertEqual(float(cache.median_at(paper, other, 900)), 0.0)
+
+    def test_missing_horizon_labels_never_move_a_forecast(self) -> None:
+        # ``P0-05``: desk centres are ex-ante, so 30m/60m 4A p50s must be
+        # bit-identical whether {30}, {30, 60} or {30, 60, 240} labels survive.
+        parts = [_synthetic_dataset(52, horizon=horizon) for horizon in (30, 60, 240)]
+        rows = sorted(
+            (row for part in parts for row in part.rows),
+            key=lambda row: (row.origin_close_epoch, row.horizon_minutes),
+        )
+        combined = TrainingDataset(
+            rows=tuple(rows),
+            sessions=parts[0].sessions,
+            feature_names=FEATURE_BLOCKS,
+        )
+        dataset = assign_fold_ids(combined, build_chronological_splits(combined))
+        offer = _synthetic_offer(dataset)
+        artifacts = run_dev_pipeline(
+            dataset,
+            offer,
+            horizons=(30, 60, 240),
+            workers=1,
+            seq_threads=1,
+            grid=None,
+            n_paths=8,
+        )
+        report = verify_missing_horizon_label_invariance(
+            dataset,
+            offer,
+            load_ohlcv_grid(),
+            artifacts=artifacts,
+            workers=1,
+            n_paths=8,
+        )
+        self.assertEqual(report["max_abs_p50_diff_bps"], 0.0)
+        self.assertEqual(report["evaluated_horizons"], 3.0)
+        self.assertGreater(report["evaluated_origins"], 0.0)
 
 
 if __name__ == "__main__":

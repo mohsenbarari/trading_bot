@@ -2920,6 +2920,21 @@ def _normalize_pod_v32_soak_status(raw: Mapping[str, Any] | None) -> dict[str, A
         if isinstance(sessions_raw, Mapping)
         else {}
     )
+    paired_sessions_raw = data.get("fully_paired_prospective_sessions_by_horizon")
+    paired_sessions = (
+        {
+            str(k): int(_finite_float(v) or 0)
+            for k, v in paired_sessions_raw.items()
+            if str(k) in POD_TIMELINE_HORIZONS
+        }
+        if isinstance(paired_sessions_raw, Mapping)
+        else {}
+    )
+    min_paired_sessions = (
+        min(paired_sessions.get(h, 0) for h in POD_TIMELINE_HORIZONS)
+        if paired_sessions
+        else 0
+    )
     return {
         "bundle_id": str(data.get("bundle_id") or ""),
         "bundle_sha256": str(data.get("bundle_sha256") or ""),
@@ -2940,6 +2955,11 @@ def _normalize_pod_v32_soak_status(raw: Mapping[str, Any] | None) -> dict[str, A
             else ""
         ),
         "open_cycles_logged": int(_finite_float(data.get("open_cycles_logged")) or 0),
+        "prospective_cycle_count": int(
+            _finite_float(data.get("prospective_cycle_count")) or 0
+        ),
+        "replay_cycle_count": int(_finite_float(data.get("replay_cycle_count")) or 0),
+        "mixed_bundle_hashes": bool(data.get("mixed_bundle_hashes")),
         "settled_exact_count": int(_finite_float(data.get("settled_exact_count")) or 0),
         "settled_late_excluded_count": int(
             _finite_float(data.get("settled_late_excluded_count")) or 0
@@ -2952,6 +2972,8 @@ def _normalize_pod_v32_soak_status(raw: Mapping[str, Any] | None) -> dict[str, A
         "min_independent_sessions_settled": int(
             _finite_float(data.get("min_independent_sessions_settled")) or 0
         ),
+        "fully_paired_prospective_sessions_by_horizon": paired_sessions,
+        "min_paired_sessions_settled": int(min_paired_sessions),
         "target_soak_sessions": int(
             _finite_float(data.get("target_soak_sessions")) or 40
         ),
@@ -3181,6 +3203,8 @@ def load_pod_v32_timeline_block(
             signed_lag_sec = _pod_v32_int_or_none(outcome[9]) if outcome else None
 
             actual_i: int | None = None
+            ohlcv_actual_i: int | None = None
+            actual_revision_i: int | None = None
             if (
                 outcome_status == "EXACT"
                 and actual_raw is not None
@@ -3188,6 +3212,8 @@ def load_pod_v32_timeline_block(
             ):
                 status = "matured"
                 settlement_status = "EXACT"
+                # Keep ledger settlement price authoritative so MAE and skill
+                # stay 100% consistent with shadow_scores Energy/Winkler metrics.
                 actual_i = int(round(actual_raw))
                 if ohlcv_closes:
                     closed_px = _lookup_closed_ohlcv_price(
@@ -3196,7 +3222,8 @@ def load_pod_v32_timeline_block(
                         target_ep,
                     )
                     if closed_px is not None:
-                        actual_i = closed_px
+                        ohlcv_actual_i = closed_px
+                        actual_revision_i = closed_px - actual_i
                 horizon_counts[h_str]["matured"] += 1
             elif outcome_status in ("LATE_EXCLUDED", "MISSING"):
                 status = "excluded"
@@ -3300,6 +3327,12 @@ def load_pod_v32_timeline_block(
                     ),
                     "policy_pred_toman": policy_pred_tom,
                     "actual_abshodeh_toman": (actual_i if is_matured else None),
+                    "ohlcv_actual_abshodeh_toman": (
+                        ohlcv_actual_i if is_matured else None
+                    ),
+                    "actual_price_revision_toman": (
+                        actual_revision_i if is_matured else None
+                    ),
                     "price_error_toman": p_err,
                     "energy_score_bps": (
                         round(energy_v, 2)

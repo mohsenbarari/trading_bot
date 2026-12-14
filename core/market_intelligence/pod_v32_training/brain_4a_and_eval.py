@@ -780,18 +780,38 @@ from core.market_intelligence.pod_v32.stage5_release import (
     validate_holdout_integrity,
 )
 
-OUTCOME_THRESHOLD_BPS = 5.0
+# ``P0-07``: canonical horizon-specific deadbands matching ``eval_ledger.py``.
+# A single 5bps band mislabels 240m moves as directional and inflates UP/DOWN
+# probabilities for every horizon; the ledger uses 10/15/25bps for 30/60/240m.
+EVENT_DEADBAND_BPS: Mapping[int, float] = {30: 10.0, 60: 15.0, 240: 25.0}
+OUTCOME_THRESHOLD_BPS = 15.0  # backwards-compatible fallback default for 60m
+
+
+def event_deadband_bps(horizon_minutes: int | None = None) -> float:
+    """Canonical event deadband in bps for a horizon (60m when unspecified)."""
+
+    if horizon_minutes is None:
+        return float(OUTCOME_THRESHOLD_BPS)
+    return float(
+        EVENT_DEADBAND_BPS.get(int(horizon_minutes), OUTCOME_THRESHOLD_BPS)
+    )
 
 
 def _normal_cdf(value: float) -> float:
     return 0.5 * (1.0 + math.erf(value / math.sqrt(2.0)))
 
 
-def quantiles_to_props(quantiles: Mapping[str, float], sigma_bps: float) -> dict[str, float]:
+def quantiles_to_props(
+    quantiles: Mapping[str, float],
+    sigma_bps: float,
+    *,
+    horizon_minutes: int = 60,
+) -> dict[str, float]:
     center = float(quantiles["P50"])
     sigma = max(float(sigma_bps), 1e-6)
-    p_up = 1.0 - _normal_cdf((OUTCOME_THRESHOLD_BPS - center) / sigma)
-    p_down = _normal_cdf((-OUTCOME_THRESHOLD_BPS - center) / sigma)
+    deadband = event_deadband_bps(horizon_minutes)
+    p_up = 1.0 - _normal_cdf((deadband - center) / sigma)
+    p_down = _normal_cdf((-deadband - center) / sigma)
     p_range = max(0.0, 1.0 - p_up - p_down)
     total = p_up + p_down + p_range
     if total <= 0.0:
@@ -803,10 +823,13 @@ def quantiles_to_props(quantiles: Mapping[str, float], sigma_bps: float) -> dict
     }
 
 
-def realized_class(return_bps: float) -> str:
-    if return_bps > OUTCOME_THRESHOLD_BPS:
+def realized_class(
+    return_bps: float, *, horizon_minutes: int = 60
+) -> str:
+    deadband = event_deadband_bps(horizon_minutes)
+    if return_bps > deadband:
         return "UP"
-    if return_bps < -OUTCOME_THRESHOLD_BPS:
+    if return_bps < -deadband:
         return "DOWN"
     return "RANGE"
 
@@ -836,15 +859,19 @@ def build_holdout_record(
         is_scheduled=True,
         realized_abshodeh_toman=row.origin_abshodeh_toman * math.exp(realized / 10000.0),
         realized_return_bps=realized,
-        realized_class=realized_class(realized),
+        realized_class=realized_class(realized, horizon_minutes=horizon_minutes),
         raw_pred_toman=raw_pred,
         raw_quantiles_bps=dict(raw_quantiles),
-        raw_probs=quantiles_to_props(raw_quantiles, raw_sigma_bps),
+        raw_probs=quantiles_to_props(
+            raw_quantiles, raw_sigma_bps, horizon_minutes=horizon_minutes
+        ),
         raw_energy_score_bps=energy_score_bps(raw_samples, realized),
         policy_active_call=bool(policy_active),
         policy_pred_toman=policy_pred,
         policy_quantiles_bps=dict(policy_quantiles),
-        policy_probs=quantiles_to_props(policy_quantiles, policy_sigma_bps),
+        policy_probs=quantiles_to_props(
+            policy_quantiles, policy_sigma_bps, horizon_minutes=horizon_minutes
+        ),
         policy_energy_score_bps=energy_score_bps(raw_samples, realized),
     )
 
@@ -967,7 +994,7 @@ def build_comparator_records(
         p50 = float(quantiles["P50"])
         pred_toman = row.origin_abshodeh_toman * math.exp(p50 / 10000.0)
         es = energy_score_bps(samples, realized)
-        probs = quantiles_to_props(quantiles, sigma)
+        probs = quantiles_to_props(quantiles, sigma, horizon_minutes=h)
         records.append(
             HoldoutAnchorRecord(
                 anchor_id=row.anchor_id,
@@ -979,7 +1006,7 @@ def build_comparator_records(
                 is_scheduled=True,
                 realized_abshodeh_toman=row.origin_abshodeh_toman * math.exp(realized / 10000.0),
                 realized_return_bps=realized,
-                realized_class=realized_class(realized),
+                realized_class=realized_class(realized, horizon_minutes=h),
                 raw_pred_toman=pred_toman,
                 raw_quantiles_bps=quantiles,
                 raw_probs=probs,
@@ -1380,20 +1407,100 @@ def run_dev_pipeline(
 
     dev_4a_records_by_h: dict[int, list[HoldoutAnchorRecord]] = {int(h): [] for h in horizons}
     dev_ra_sigmas_by_h: dict[int, list[float]] = {int(h): [] for h in horizons}
+
+    # ``P0-05``: the 4A forecast must be ex-ante independent of which future
+    # labels survived.  Canonical horizons and the canonical representative
+    # horizon are fixed up-front; missing label horizons are predicted ex-ante
+    # from the fold's already-fitted (<= fold cutoff) bundle + combiner.
+    from dataclasses import replace as dataclass_replace
+
+    from .desk_models import fit_desk_combiner, fit_fold_bundle, predict_desk_centers
+
+    canonical_horizons = tuple(sorted(int(h) for h in horizons))
+    canonical_rep_h = max(canonical_horizons)
+    folds_by_name = {fold.name: fold for fold in plan.folds}
+    fold_horizon_predictors: dict[tuple[str, int], tuple[Any, dict[str, Any]]] = {}
+
+    def _fold_horizon_predictor(
+        fold_name: str, horizon_minutes: int
+    ) -> tuple[Any, dict[str, Any]]:
+        key = (str(fold_name), int(horizon_minutes))
+        if key not in fold_horizon_predictors:
+            fold = folds_by_name[str(fold_name)]
+            bundle = fit_fold_bundle(
+                dataset,
+                fold,
+                int(horizon_minutes),
+                offer,
+                workers=workers,
+                seq_threads=seq_threads,
+            )
+            lambdas = artifacts["horizons"][int(horizon_minutes)].get(
+                "desk_lambdas", {}
+            )
+            combiners = {
+                desk: fit_desk_combiner(
+                    desk,
+                    dev_oof_by_horizon[int(horizon_minutes)],
+                    fit_cutoff_epoch=int(fold.fit_cutoff_epoch),
+                    lam=float(lambdas.get(desk, 36.0)),
+                )
+                for desk in ("XAU", "HERAT", "BUBBLE")
+            }
+            fold_horizon_predictors[key] = (bundle, combiners)
+        return fold_horizon_predictors[key]
+
+    def _ex_ante_desk_centers(
+        anchor_row: AnchorRow, fold_name: str, horizon_minutes: int
+    ) -> dict[str, float] | None:
+        try:
+            bundle, combiners = _fold_horizon_predictor(fold_name, horizon_minutes)
+            anchor = dataclass_replace(
+                anchor_row,
+                anchor_id=f"{int(anchor_row.origin_close_epoch)}-{int(horizon_minutes)}",
+                horizon_minutes=int(horizon_minutes),
+                target_close_epoch=int(anchor_row.origin_close_epoch)
+                + 60 * int(horizon_minutes),
+            )
+            enriched, _ = predict_desk_centers(bundle, combiners, [anchor], offer)
+        except (KeyError, ValueError):
+            return None
+        item = enriched[0]
+        return {
+            "XAU": float(item["xau_p50"]),
+            "HERAT": float(item["herat_p50"]),
+            "BUBBLE": float(item["bubble_p50"]),
+        }
+
     for origin_ep, hmap in sorted(oof_by_origin.items()):
         any_rec = next(iter(hmap.values()))
         fold_name = str(any_rec["fold"])
         pool = fold_pools[fold_name]
-        rep_h = max(hmap)
-        rep_row = hmap[rep_h]["row"]
+        # Stable representative row: the shortest canonical horizon (always the
+        # first label to survive) so the simulation inputs never depend on which
+        # longer-horizon labels exist.
+        base_horizon = min(canonical_horizons)
+        rep_row = (hmap.get(base_horizon) or hmap[min(hmap)])["row"]
         masks = VenueStepMasks.from_calendar(origin_ep)
-        desk_curves = {
-            "XAU": {hh: float(r["oof_xau_p50"]) for hh, r in hmap.items()},
-            "HERAT": {hh: float(r["oof_herat_p50"]) for hh, r in hmap.items()},
-            "BUBBLE": {hh: float(r["oof_bubble_p50"]) for hh, r in hmap.items()},
+        desk_curves: dict[str, dict[int, float]] = {
+            "XAU": {},
+            "HERAT": {},
+            "BUBBLE": {},
         }
+        for hh in canonical_horizons:
+            rec = hmap.get(hh)
+            if rec is not None:
+                desk_curves["XAU"][hh] = float(rec["oof_xau_p50"])
+                desk_curves["HERAT"][hh] = float(rec["oof_herat_p50"])
+                desk_curves["BUBBLE"][hh] = float(rec["oof_bubble_p50"])
+                continue
+            predicted = _ex_ante_desk_centers(rep_row, fold_name, hh)
+            for desk in ("XAU", "HERAT", "BUBBLE"):
+                desk_curves[desk][hh] = (
+                    0.0 if predicted is None else float(predicted[desk])
+                )
         drifts = desk_curves_to_step_drifts(desk_curves, masks)
-        curve = fold_curves[(fold_name, rep_h)]
+        curve = fold_curves[(fold_name, canonical_rep_h)]
         sim = run_anchor_4a(
             rep_row,
             curve,
@@ -1490,13 +1597,14 @@ def _slice_key(row: AnchorRow, plan: Any | None = None) -> dict[str, str]:
 
 
 def _v31_worker(payload: Mapping[str, Any]) -> dict[str, Any]:
-    """Isolated read-only V3.1 cycle worker for one unique holdout origin tick."""
+    """Isolated read-only V3.1 cycle worker for one unique holdout origin tick.
 
-    import json as _json
-    from pathlib import Path as _Path
-    from core.market_intelligence.pod_orchestrator.contracts import (
-        PodSignal,
-    )
+    ``P0-06``: the frozen comparator must run strictly on archived closed 5m
+    OHLCV + macro calendar.  No V3.2 specialist prediction (``ta_xau`` /
+    ``ta_herat`` / ``ta_bubble``) and no synthetic TA snapshot JSON is injected,
+    so the V3.1 baseline can never inherit current-stage signal lift.
+    """
+
     from core.market_intelligence.pod_orchestrator.desk_xau import synthesize_xau_desk
     from core.market_intelligence.pod_orchestrator.desk_herat import synthesize_herat_desk
     from core.market_intelligence.pod_orchestrator.desk_bubble import synthesize_bubble_desk
@@ -1505,117 +1613,24 @@ def _v31_worker(payload: Mapping[str, Any]) -> dict[str, Any]:
     tick = int(payload["tick"])
     ohlcv_db = payload["ohlcv_db"]
     macro_db = payload["macro_db"]
-    snap_dir = _Path(payload["snap_dir"])
-    xau_by_h = payload["xau_by_h"]
-    herat_by_h = payload["herat_by_h"]
-    bubble_by_h = payload["bubble_by_h"]
-    origin_ab = float(payload["origin_ab"])
-    regime_code = str(payload["regime"])
-    orig_bubble = float(payload["origin_bubble"])
 
-    signals: list[PodSignal] = []
-    for h_int in (30, 60, 240):
-        h_str = f"{h_int}m"
-        if h_int in xau_by_h:
-            xp = float(xau_by_h[h_int])
-            xsig = 15.0 if h_int == 30 else (22.0 if h_int == 60 else 42.0)
-            signals.append(
-                PodSignal(
-                    schema_version="pod_bus_v1",
-                    tick_epoch=tick,
-                    pod_name="structure_global_pure_ta",
-                    horizon=h_str,
-                    status="OK",
-                    direction="UP" if xp > 2 else ("DOWN" if xp < -2 else "NEUTRAL"),
-                    strength=0.5,
-                    confidence=0.55,
-                    pred_bps=xp,
-                    pred_toman=origin_ab,
-                    p10_bps=xp - 1.2816 * xsig,
-                    p50_bps=xp,
-                    p90_bps=xp + 1.2816 * xsig,
-                    regime=regime_code,
-                    source_bar_epoch=tick - 300,
-                    freshness_sec=0,
-                    latency_ms=1,
-                    evidence={"source": "v31_frozen_dev_xau_ta"},
-                )
-            )
-        if h_int in bubble_by_h:
-            bp = float(bubble_by_h[h_int])
-            bsig = 14.0 if h_int == 30 else (18.0 if h_int == 60 else 30.0)
-            signals.append(
-                PodSignal(
-                    schema_version="pod_bus_v1",
-                    tick_epoch=tick,
-                    pod_name="bubble_pod",
-                    horizon=h_str,
-                    status="OK",
-                    direction="UP" if bp > 2 else ("DOWN" if bp < -2 else "NEUTRAL"),
-                    strength=0.5,
-                    confidence=0.58,
-                    pred_bps=bp,
-                    pred_toman=origin_ab,
-                    p10_bps=bp - 1.2816 * bsig,
-                    p50_bps=bp,
-                    p90_bps=bp + 1.2816 * bsig,
-                    regime=regime_code,
-                    source_bar_epoch=tick - 300,
-                    freshness_sec=0,
-                    latency_ms=1,
-                    evidence={
-                        "sigma_bps": bsig,
-                        "start_bubble_bps": orig_bubble,
-                        "bundle_id": "v31_frozen_dev_bubble_ta",
-                    },
-                )
-            )
-
-    h60 = float(herat_by_h.get(60, 0.0))
-    h240 = float(herat_by_h.get(240, 0.0))
-    ta_snap_path = snap_dir / f"ta_{tick}.json"
-    ta_snap_path.write_text(
-        _json.dumps(
-            {
-                "generated_at_epoch": tick,
-                "assets": {
-                    "HERAT_PAPER_TOMORROW|15m": {
-                        "timestamp": tick,
-                        "forecasts": {
-                            "H4": {
-                                "ret_p10_bps": h60 - 1.2816 * 18.0,
-                                "ret_p50_bps": h60,
-                                "ret_p90_bps": h60 + 1.2816 * 18.0,
-                            },
-                            "H16": {
-                                "ret_p10_bps": h240 - 1.2816 * 35.0,
-                                "ret_p50_bps": h240,
-                                "ret_p90_bps": h240 + 1.2816 * 35.0,
-                            },
-                        },
-                    }
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
     try:
         xau = synthesize_xau_desk(
-            signals,
+            [],
             tick_epoch=tick,
             ohlcv_db_path=ohlcv_db,
             macro_calendar_db_path=macro_db or None,
         )
         herat = synthesize_herat_desk(
-            signals,
+            [],
             tick_epoch=tick,
             ohlcv_db_path=ohlcv_db,
-            ta_snapshot_path=ta_snap_path,
+            ta_snapshot_path=None,
             macro_calendar_db_path=macro_db or None,
             xau_synthesis=xau,
         )
         bubble = synthesize_bubble_desk(
-            signals,
+            [],
             tick_epoch=tick,
             ohlcv_db_path=ohlcv_db,
             macro_calendar_db_path=macro_db or None,
@@ -1691,74 +1706,37 @@ def build_frozen_v31_comparator(
     workers: int = 1,
     limit: int | None = None,
 ) -> dict[str, Any]:
-    """Run frozen ``pod_orchestrator`` 4A on holdout anchors and return HoldoutAnchorRecords."""
+    """Run frozen ``pod_orchestrator`` 4A on holdout anchors and return HoldoutAnchorRecords.
 
-    import tempfile
+    ``artifacts`` is accepted for backwards compatibility only and is ignored
+    (deprecated): injecting V3.2 specialist TA predictions or a synthetic TA
+    snapshot would make the "frozen V3.1" comparator a renamed V3.2, not a
+    genuinely independent baseline.
+    """
+
+    del artifacts  # deprecated: the frozen V3.1 baseline never reads V3.2 artifacts
     from concurrent.futures import ProcessPoolExecutor
-    from .desk_models import _block_matrix, b0_mr_p50
 
     target_rows = list(rows if limit is None else rows[: int(limit)])
-    rows_by_h: dict[int, list[AnchorRow]] = {}
-    for row in target_rows:
-        rows_by_h.setdefault(int(row.horizon_minutes), []).append(row)
-
-    ta_xau: dict[tuple[int, int], float] = {}
-    ta_herat: dict[tuple[int, int], float] = {}
-    ta_bubble: dict[tuple[int, int], float] = {}
-    if artifacts is not None:
-        for h_int, h_rows in rows_by_h.items():
-            art = artifacts["horizons"].get(h_int)
-            if art is None or "final_bundle" not in art:
-                continue
-            bundle = art["final_bundle"]
-            xp = bundle.xau_model.predict(_block_matrix(h_rows, "xau_tech"))
-            hp = bundle.herat_tech_model.predict(_block_matrix(h_rows, "herat_tech"))
-            ap = bundle.abs_model.predict(_block_matrix(h_rows, "abs_tech"))
-            for idx, row in enumerate(h_rows):
-                k = (int(row.origin_close_epoch), h_int)
-                ta_xau[k] = float(xp[idx]) if row.is_xau_open_origin else 0.0
-                ta_herat[k] = float(hp[idx])
-                ta_bubble[k] = float(ap[idx])
 
     by_origin: dict[int, AnchorRow] = {}
     for row in target_rows:
         by_origin.setdefault(int(row.origin_close_epoch), row)
 
-    with tempfile.TemporaryDirectory(prefix="v31_cmp_") as tmpdir:
-        payloads = []
-        for tick, rep_row in sorted(by_origin.items()):
-            payloads.append(
-                {
-                    "tick": tick,
-                    "ohlcv_db": str(ohlcv_db),
-                    "macro_db": str(macro_db or ""),
-                    "snap_dir": tmpdir,
-                    "origin_ab": rep_row.origin_abshodeh_toman,
-                    "origin_bubble": rep_row.origin_bubble_bps,
-                    "regime": rep_row.bubble_regime_bin,
-                    "xau_by_h": {
-                        h_int: ta_xau.get((tick, h_int), 0.0)
-                        for h_int in (30, 60, 240)
-                        if (tick, h_int) in ta_xau
-                    },
-                    "herat_by_h": {
-                        h_int: ta_herat.get((tick, h_int), 0.0)
-                        for h_int in (30, 60, 240)
-                        if (tick, h_int) in ta_herat
-                    },
-                    "bubble_by_h": {
-                        h_int: ta_bubble.get((tick, h_int), 0.0)
-                        for h_int in (30, 60, 240)
-                        if (tick, h_int) in ta_bubble
-                    },
-                }
-            )
-        worker_count = max(1, min(int(workers), max(1, len(payloads))))
-        if worker_count == 1:
-            results = [_v31_worker(p) for p in payloads]
-        else:
-            with ProcessPoolExecutor(max_workers=worker_count) as pool:
-                results = list(pool.map(_v31_worker, payloads, chunksize=8))
+    payloads = [
+        {
+            "tick": tick,
+            "ohlcv_db": str(ohlcv_db),
+            "macro_db": str(macro_db or ""),
+        }
+        for tick in sorted(by_origin)
+    ]
+    worker_count = max(1, min(int(workers), max(1, len(payloads))))
+    if worker_count == 1:
+        results = [_v31_worker(p) for p in payloads]
+    else:
+        with ProcessPoolExecutor(max_workers=worker_count) as pool:
+            results = list(pool.map(_v31_worker, payloads, chunksize=8))
 
     res_by_tick = {int(item["tick"]): item for item in results}
     records: list[HoldoutAnchorRecord] = []
@@ -1803,7 +1781,7 @@ def build_frozen_v31_comparator(
                 is_scheduled=True,
                 realized_abshodeh_toman=row.origin_abshodeh_toman * math.exp(realized / 10000.0),
                 realized_return_bps=realized,
-                realized_class=realized_class(realized),
+                realized_class=realized_class(realized, horizon_minutes=h_int),
                 raw_pred_toman=pred_toman,
                 raw_quantiles_bps=q_map,
                 raw_probs=probs,
@@ -1906,43 +1884,9 @@ def run_holdout_pipeline(
     holdout_sessions = set(plan.holdout_sessions)
     pool = historical_innovation_pool(grid, fit_cutoff_epoch=plan.holdout_start_epoch)
 
-    rows_by_h: dict[int, list[AnchorRow]] = {}
-    preds_by_key: dict[tuple[int, int], dict[str, Any]] = {}
-    fallbacks_by_h: dict[str, dict[str, int]] = {}
-    native_desk_mae: dict[str, Any] = {}
-
-    for h, h_art in sorted(artifacts["horizons"].items()):
-        h_int = int(h)
-        h_rows = [
-            row
-            for row in dataset.for_horizon(h_int)
-            if row.tehran_session_id in holdout_sessions
-        ]
-        rows_by_h[h_int] = h_rows
-        if not h_rows:
-            continue
-        bundle = h_art["final_bundle"]
-        combiners = h_art["combiners"]
-        tp = h_art["time_pillar"]
-        tp_variant = str(h_art.get("selected_time_variant", "none"))
-        enriched, fb = predict_desk_centers(bundle, combiners, h_rows, offer)
-        fallbacks_by_h[str(h_int)] = fb
-        for item in enriched:
-            row = item["row"]
-            bubble_adj, _ = tp.apply(item["time_key"], item["bubble_p50"], 10.0, tp_variant)
-            item["bubble_p50_tp"] = float(bubble_adj)
-            preds_by_key[(int(row.origin_close_epoch), h_int)] = item
-        native_desk_mae[str(h_int)] = {
-            "n_rows": len(enriched),
-            "xau_mae_bps": float(np.mean([abs(it["xau_p50"] - it["row"].r_x_bps) for it in enriched])),
-            "x0_zero_mae_bps": float(np.mean([abs(it["row"].r_x_bps) for it in enriched])),
-            "herat_mae_bps": float(np.mean([abs(it["herat_p50"] - it["row"].r_h_bps) for it in enriched])),
-            "h0_zero_mae_bps": float(np.mean([abs(it["row"].r_h_bps) for it in enriched])),
-            "bubble_mae_bps": float(np.mean([abs(it["bubble_p50_tp"] - it["row"].delta_b_bps) for it in enriched])),
-            "b0_mr_mae_bps": float(np.mean([abs(it["b0_mr_p50"] - it["row"].delta_b_bps) for it in enriched])),
-            "abs_unchanged_mae_bps": float(np.mean([abs(it["row"].delta_b_bps) for it in enriched])),
-            "time_variant": tp_variant,
-        }
+    canonical_horizons = tuple(sorted(int(h) for h in artifacts["horizons"]))
+    canonical_rep_h = max(canonical_horizons)
+    from dataclasses import replace as dataclass_replace
 
     all_holdout_rows = [
         row
@@ -1952,6 +1896,77 @@ def run_holdout_pipeline(
     rows_by_origin: dict[int, dict[int, AnchorRow]] = {}
     for row in all_holdout_rows:
         rows_by_origin.setdefault(int(row.origin_close_epoch), {})[int(row.horizon_minutes)] = row
+
+    # ``P0-05``: desk centres are ex-ante quantities.  Every origin contributes
+    # ONE stable representative anchor row (the shortest canonical horizon that
+    # exists) that is re-stamped to every canonical horizon and scored through
+    # the frozen per-horizon bundle.  Which future labels survived in ``hmap``
+    # can therefore never change a forecast.
+    bases_horizon = min(canonical_horizons)
+    representative_rows: dict[int, AnchorRow] = {}
+    for origin_ep, hmap in sorted(rows_by_origin.items()):
+        representative_rows[origin_ep] = hmap.get(bases_horizon) or hmap[min(hmap)]
+
+    preds_by_key: dict[tuple[int, int], dict[str, Any]] = {}
+    fallbacks_by_h: dict[str, dict[str, int]] = {}
+    native_desk_mae: dict[str, Any] = {}
+    for hh in canonical_horizons:
+        h_art = artifacts["horizons"][hh]
+        synthetic_rows = [
+            dataclass_replace(
+                rep,
+                anchor_id=f"{origin_ep}-{hh}",
+                horizon_minutes=int(hh),
+                target_close_epoch=int(origin_ep) + 60 * int(hh),
+            )
+            for origin_ep, rep in sorted(representative_rows.items())
+        ]
+        enriched, fb = predict_desk_centers(
+            h_art["final_bundle"], h_art["combiners"], synthetic_rows, offer
+        )
+        fallbacks_by_h[str(hh)] = dict(fb)
+        tp = h_art["time_pillar"]
+        tp_variant = str(h_art.get("selected_time_variant", "none"))
+        for item in enriched:
+            bubble_adj, _ = tp.apply(
+                item["time_key"], item["bubble_p50"], 10.0, tp_variant
+            )
+            item["bubble_p50_tp"] = float(bubble_adj)
+            preds_by_key[(int(item["row"].origin_close_epoch), hh)] = item
+        labeled: list[tuple[AnchorRow, dict[str, Any]]] = [
+            (rows_by_origin[origin_ep][hh], preds_by_key[(origin_ep, hh)])
+            for origin_ep in sorted(rows_by_origin)
+            if hh in rows_by_origin[origin_ep]
+            and (origin_ep, hh) in preds_by_key
+        ]
+        if labeled:
+            native_desk_mae[str(hh)] = {
+                "n_rows": len(labeled),
+                "xau_mae_bps": float(
+                    np.mean([abs(item["xau_p50"] - row.r_x_bps) for row, item in labeled])
+                ),
+                "x0_zero_mae_bps": float(
+                    np.mean([abs(row.r_x_bps) for row, _ in labeled])
+                ),
+                "herat_mae_bps": float(
+                    np.mean([abs(item["herat_p50"] - row.r_h_bps) for row, item in labeled])
+                ),
+                "h0_zero_mae_bps": float(
+                    np.mean([abs(row.r_h_bps) for row, _ in labeled])
+                ),
+                "bubble_mae_bps": float(
+                    np.mean(
+                        [abs(item["bubble_p50_tp"] - row.delta_b_bps) for row, item in labeled]
+                    )
+                ),
+                "b0_mr_mae_bps": float(
+                    np.mean([abs(item["b0_mr_p50"] - row.delta_b_bps) for row, item in labeled])
+                ),
+                "abs_unchanged_mae_bps": float(
+                    np.mean([abs(row.delta_b_bps) for row, _ in labeled])
+                ),
+                "time_variant": tp_variant,
+            }
 
     h_group_lookup = {
         s: gname for gname, slist in plan.holdout_groups.items() for s in slist
@@ -1976,6 +1991,7 @@ def run_holdout_pipeline(
     ttm_cand_intraday: list[HoldoutAnchorRecord] = []
     ttm_stats = {"evaluated": 0, "intraday": 0, "overnight": 0, "prefix_frozen_ok": 0, "overnight_identical_ok": 0, "errors": 0}
     calibration_stages: dict[str, int] = {}
+    canonical_p50_by_origin: dict[int, dict[int, float]] = {}
     max_identity_err = 0.0
     max_recon_err = 0.0
     details_count = 0
@@ -1984,15 +2000,30 @@ def run_holdout_pipeline(
     ttm_model = artifacts.get("ttm")
 
     for origin_ep, hmap in sorted(rows_by_origin.items()):
-        rep_h = max(hmap)
-        rep_row = hmap[rep_h]
+        rep_row = hmap.get(min(canonical_horizons)) or hmap[min(hmap)]
         masks = VenueStepMasks.from_calendar(origin_ep)
-        rep_curve = artifacts["horizons"][rep_h]["curve"]
+        rep_curve = artifacts["horizons"][canonical_rep_h]["curve"]
 
-        xau_curve = {hh: preds_by_key[(origin_ep, hh)]["xau_p50"] for hh in hmap if (origin_ep, hh) in preds_by_key}
-        herat_curve = {hh: preds_by_key[(origin_ep, hh)]["herat_p50"] for hh in hmap if (origin_ep, hh) in preds_by_key}
-        bubble_curve = {hh: preds_by_key[(origin_ep, hh)]["bubble_p50_tp"] for hh in hmap if (origin_ep, hh) in preds_by_key}
-        b0mr_curve = {hh: preds_by_key[(origin_ep, hh)]["b0_mr_p50"] for hh in hmap if (origin_ep, hh) in preds_by_key}
+        xau_curve = {
+            hh: preds_by_key[(origin_ep, hh)]["xau_p50"]
+            for hh in canonical_horizons
+            if (origin_ep, hh) in preds_by_key
+        }
+        herat_curve = {
+            hh: preds_by_key[(origin_ep, hh)]["herat_p50"]
+            for hh in canonical_horizons
+            if (origin_ep, hh) in preds_by_key
+        }
+        bubble_curve = {
+            hh: preds_by_key[(origin_ep, hh)]["bubble_p50_tp"]
+            for hh in canonical_horizons
+            if (origin_ep, hh) in preds_by_key
+        }
+        b0mr_curve = {
+            hh: preds_by_key[(origin_ep, hh)]["b0_mr_p50"]
+            for hh in canonical_horizons
+            if (origin_ep, hh) in preds_by_key
+        }
 
         full_drifts = desk_curves_to_step_drifts(
             {"XAU": xau_curve, "HERAT": herat_curve, "BUBBLE": bubble_curve}, masks
@@ -2007,6 +2038,9 @@ def run_holdout_pipeline(
         )
         max_identity_err = max(max_identity_err, float(sim["max_identity_err"]))
         max_recon_err = max(max_recon_err, float(sim["max_recon_err"]))
+        canonical_p50_by_origin[origin_ep] = {
+            hh: float(sim["quantiles"][hh]["P50"]) for hh in canonical_horizons
+        }
 
         cf_specs = {
             "X0": (desk_curves_to_step_drifts({"XAU": {}, "HERAT": herat_curve, "BUBBLE": bubble_curve}, masks), rep_curve),
@@ -2200,6 +2234,10 @@ def run_holdout_pipeline(
             "combiner_fallbacks": fallbacks_by_h,
             "calibration_stages": calibration_stages,
         },
+        "canonical_4a_p50_by_origin": {
+            str(origin): {str(h): value for h, value in values.items()}
+            for origin, values in sorted(canonical_p50_by_origin.items())
+        },
         "n_paths": int(n_paths),
     }
 
@@ -2295,4 +2333,122 @@ def verify_future_label_invariance(
         "mutated_rows": float(
             sum(1 for row in dataset.rows if row.target_close_epoch > cutoff)
         ),
+    }
+
+
+def verify_missing_horizon_label_invariance(
+    dataset: Any,
+    offer_features: Any,
+    grid: Any,
+    *,
+    artifacts: Mapping[str, Any] | None = None,
+    workers: int = 1,
+    n_paths: int = 32,
+) -> dict[str, float]:
+    """``P1-05``: label availability at other horizons may never move a forecast.
+
+    Several holdout origins are re-simulated with the dataset keeping ``{30}``,
+    ``{30, 60}`` and ``{30, 60, 240}`` future labels.  Because desk centres are
+    predicted ex-ante across all canonical horizons, the 30m and 60m 4A p50s
+    must be bit-identical in every variant (``0.0`` diff).
+    """
+
+    from dataclasses import replace as dataclass_replace
+
+    plan = dataset.splits
+    if plan is None:
+        raise ValueError("dataset must carry chronological splits")
+    canonical_horizons = (30, 60, 240)
+    if artifacts is None:
+        artifacts = run_dev_pipeline(
+            dataset,
+            offer_features,
+            horizons=canonical_horizons,
+            workers=workers,
+            grid=grid,
+            n_paths=n_paths,
+        )
+    holdout_sessions = set(plan.holdout_sessions)
+    rows_by_origin: dict[int, dict[int, AnchorRow]] = {}
+    for row in dataset.rows:
+        if row.tehran_session_id not in holdout_sessions:
+            continue
+        rows_by_origin.setdefault(int(row.origin_close_epoch), {})[
+            int(row.horizon_minutes)
+        ] = row
+    complete = [
+        origin
+        for origin, hmap in sorted(rows_by_origin.items())
+        if all(h in hmap for h in canonical_horizons)
+    ]
+    chosen = (complete or sorted(rows_by_origin))[:4]
+    if not chosen:
+        raise ValueError("dataset carries no holdout origins to audit")
+    chosen_sessions: set[str] = set()
+    for origin in chosen:
+        for row in rows_by_origin[origin].values():
+            chosen_sessions.add(row.tehran_session_id)
+    sliced_plan = dataclass_replace(
+        plan,
+        holdout_sessions=tuple(
+            session for session in plan.holdout_sessions if session in chosen_sessions
+        ),
+        holdout_groups={
+            key: [session for session in value if session in chosen_sessions]
+            for key, value in plan.holdout_groups.items()
+        },
+    )
+    sliced_rows = tuple(
+        row for row in dataset.rows if int(row.origin_close_epoch) in set(chosen)
+    )
+    sliced = dataclass_replace(
+        dataset,
+        rows=sliced_rows,
+        sessions=tuple(sorted({row.tehran_session_id for row in sliced_rows})),
+        splits=sliced_plan,
+    )
+    keep_cutoff = int(plan.training_cutoff_epoch)
+
+    def _keep_only(keep: tuple[int, ...]) -> Any:
+        keep_set = {int(value) for value in keep}
+        masked_rows = tuple(
+            row
+            for row in sliced.rows
+            if int(row.horizon_minutes) in keep_set
+            or int(row.target_close_epoch) <= keep_cutoff
+        )
+        return dataclass_replace(sliced, rows=masked_rows)
+
+    variants: dict[tuple[int, ...], dict[int, dict[int, float]]] = {}
+    for keep in ((30,), (30, 60), canonical_horizons):
+        result = run_holdout_pipeline(
+            _keep_only(keep),
+            offer_features,
+            artifacts,
+            grid,
+            n_paths=n_paths,
+            workers=workers,
+        )
+        variants[keep] = {
+            int(origin): {int(h): float(value) for h, value in values.items()}
+            for origin, values in result["canonical_4a_p50_by_origin"].items()
+        }
+    full = variants[canonical_horizons]
+    common = sorted(
+        set(full) & set(variants[(30,)]) & set(variants[(30, 60)])
+    )
+    diffs = {30: 0.0, 60: 0.0}
+    for origin in common:
+        for horizon, keep in ((30, (30,)), (60, (30, 60))):
+            reference = full[origin][horizon]
+            variant_value = variants[keep].get(origin, {}).get(horizon)
+            if variant_value is None:
+                continue
+            diffs[horizon] = max(diffs[horizon], abs(float(variant_value) - reference))
+    return {
+        "max_abs_p50_diff_30m": float(diffs[30]),
+        "max_abs_p50_diff_60m": float(diffs[60]),
+        "max_abs_p50_diff_bps": float(max(diffs[30], diffs[60])),
+        "evaluated_origins": float(len(common)),
+        "evaluated_horizons": float(len(canonical_horizons)),
     }

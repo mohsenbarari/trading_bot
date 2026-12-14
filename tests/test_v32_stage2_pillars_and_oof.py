@@ -1998,6 +1998,80 @@ class V32Stage2PillarsAndOOFTests(unittest.TestCase):
             self.assertEqual(bar.bar_seconds, 3600)
             self.assertEqual(bar.bar_close_epoch % 3600, 0)
 
+    # -- P0-03 / P0-07 regressions ---------------------------------------
+
+    @staticmethod
+    def _price_events(side: str, price: float, count: int = 64):
+        return [
+            oe.OfferEngineEvent(
+                occurred_epoch=ORIGIN - (count - 1 - index),
+                effective_known_epoch=ORIGIN - (count - 1 - index),
+                source_sequence=index,
+                event_id=f"p{index}",
+                side=side,
+                price_toman=price,
+                quantity=5.0,
+                submarket="TOMORROW",
+                paper_kind="PAPER_NORMAL",
+                gap=0.0,
+                gap_previous=0.0,
+                state_current="OPEN",
+                state_previous="OPEN",
+                motion="ADVANCE",
+                availability="BOTH",
+            )
+            for index in range(count)
+        ]
+
+    def test_toman_thousands_digit_roundness_never_collapses_multiples_of_100(self):
+        # ``P0-03``: 109,553,000 vs 109,550,000 differ only in the 1,000-Toman /
+        # 10,000-Toman digits.  The old ``price % 100`` tail collapsed both to
+        # 0; the coded thousand-digit features must keep them distinct.
+        rounded = oe.extract_engine_a_features(
+            self._price_events("SELL", 109_550_000.0), cutoff_epoch=ORIGIN
+        )
+        coded = oe.extract_engine_a_features(
+            self._price_events("SELL", 109_553_000.0), cutoff_epoch=ORIGIN
+        )
+        nonround_idx = oe.ENGINE_A_COLUMNS.index("share_nonround_10k_60s")
+        coded_idx = oe.ENGINE_A_COLUMNS.index("coded_10k_signed_64")
+        self.assertEqual(rounded.values[nonround_idx], 0.0)
+        self.assertEqual(coded.values[nonround_idx], 1.0)
+        self.assertEqual(rounded.values[coded_idx], 0.0)
+        self.assertEqual(coded.values[coded_idx], -1.0)
+        self.assertNotEqual(rounded.values, coded.values)
+
+        # Engine B channels 11-14 read the same thousand-digit bucket.
+        expectations = {
+            ("BUY", 109_553_000.0): (1.0, 0.0, 1.0, 0.0),
+            ("BUY", 109_550_000.0): (0.0, 0.0, 0.0, 0.0),
+            ("SELL", 109_583_000.0): (1.0, 1.0, 0.0, 0.0),
+            ("BUY", 109_555_000.0): (1.0, 0.0, 1.0, 1.0),
+        }
+        for (side, price), expected in expectations.items():
+            output = oe.extract_engine_b_features(
+                self._price_events(side, price, count=1), cutoff_epoch=ORIGIN
+            )
+            row = output.matrix[-1]
+            self.assertEqual(
+                tuple(round(float(row[index]), 6) for index in range(11, 15)),
+                expected,
+                msg=f"Engine B ch11-14 drifted for {side} @ {price}",
+            )
+
+    def test_event_deadband_bps_is_horizon_specific(self):
+        # ``P0-07``: a single 5bps band mislabels 240m moves; the ledger uses
+        # 10/15/25bps for 30/60/240m.
+        from core.market_intelligence.pod_v32_training import brain_4a_and_eval as brain
+
+        self.assertEqual(
+            dict(brain.EVENT_DEADBAND_BPS), {30: 10.0, 60: 15.0, 240: 25.0}
+        )
+        self.assertEqual(
+            [brain.event_deadband_bps(h) for h in (30, 60, 240)],
+            [10.0, 15.0, 25.0],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

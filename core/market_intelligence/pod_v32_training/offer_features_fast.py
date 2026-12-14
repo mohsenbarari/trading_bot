@@ -4,8 +4,9 @@ Every value is produced by the real ``pod_v32.offer_relations.OfferRelationTrack
 and ``pod_v32.offer_engines`` functions; nothing here re-implements the engines.
 Offers and 15m anchors are grouped by Tehran calendar date because the venue is
 closed ``22:00..09:00`` (11h >> the 900s window), so a per-day slice is exact.
-At every anchor only offers with ``max(occurred, available) <= cutoff`` enter
-the tracker or engines, so a future-known offer cannot move a single feature.
+At every anchor only offers with ``max(occurred, available, persisted) <= cutoff``
+enter the tracker or engines, so a future-known offer cannot move a single
+feature.
 """
 
 from __future__ import annotations
@@ -74,6 +75,7 @@ DEDUP_COLUMNS: tuple[str, ...] = (
     "side",
     "raw_price_toman",
     "quantity",
+    "is_ml_spot_eligible",
     "is_conditional",
     "quality_state",
 )
@@ -91,8 +93,18 @@ PRIMARY_FORM = "PAPER_NORMAL"
 PRIMARY_SETTLEMENT = "TOMORROW"
 
 WINDOW_LOOKBACK_SECONDS = 900
+# Legacy constant kept for backwards-compatible imports; ``P1-01`` removed the
+# premature Engine B truncation so every primary offer in the 15m window is
+# seen by ``extract_engine_b_features``.
 TRAILING_EVENT_LIMIT = 400
 DAY_LOOKBACK_SECONDS = 1800
+
+OFFER_SORT_COLUMNS: tuple[str, ...] = (
+    "occurred_epoch",
+    "available_epoch",
+    "persisted_epoch",
+    "source_sequence",
+)
 
 ENGINE_A_DIM = len(ENGINE_A_COLUMNS)
 assert ENGINE_A_DIM == 158
@@ -144,7 +156,7 @@ def load_offers_frame(
     combined = pd.concat(frames, ignore_index=True)
     combined = combined.drop_duplicates(subset=list(DEDUP_COLUMNS), keep="first")
     combined = combined.sort_values(
-        ["occurred_epoch", "available_epoch", "source_sequence"],
+        list(OFFER_SORT_COLUMNS),
         kind="mergesort",
     ).reset_index(drop=True)
     return combined
@@ -239,6 +251,30 @@ def _aux_engine_event(
     )
 
 
+def _effective_known_epoch(
+    occurred: Any, available: Any, persisted: Any
+) -> int:
+    """``max(occurred, available, persisted)`` with a safe persisted fallback.
+
+    ``P0-01``: an offer is only *knowable* once all three clocks have passed, so
+    a record with ``occurred``/``available`` in the past but a future
+    ``persisted_epoch`` must stay invisible until persistence happens.
+    """
+
+    occurred_epoch = int(occurred)
+    available_epoch = int(available)
+    known = max(occurred_epoch, available_epoch)
+    if persisted is None:
+        return known
+    try:
+        persisted_value = float(persisted)
+    except (TypeError, ValueError):
+        return known
+    if not math.isfinite(persisted_value):
+        return known
+    return max(known, int(persisted_value))
+
+
 def _day_offer_rows(
     frame: pd.DataFrame, day_start: int, day_end: int
 ) -> list[dict[str, Any]]:
@@ -262,15 +298,23 @@ def _day_offer_rows(
         price = float(record.raw_price_toman)
         if not math.isfinite(price) or price <= 0.0:
             continue
+        known_ep = _effective_known_epoch(
+            record.occurred_epoch,
+            record.available_epoch,
+            getattr(record, "persisted_epoch", record.available_epoch),
+        )
         primary = (
             form == PRIMARY_FORM
             and settlement == PRIMARY_SETTLEMENT
+            and bool(record.is_ml_spot_eligible)
             and not bool(record.is_conditional)
         )
         rows.append(
             {
                 "occurred": int(record.occurred_epoch),
-                "available": int(record.available_epoch),
+                # ``P0-01``: every downstream cutoff/sort check must inspect the
+                # *effective known* epoch (max of occurred/available/persisted).
+                "available": known_ep,
                 "sequence": int(record.source_sequence),
                 "side": side,
                 "price": price,
@@ -309,11 +353,17 @@ def _extract_at_cutoff(
     primary_events: Sequence[OfferEngineEvent],
     aux_events: Sequence[OfferEngineEvent],
 ) -> dict[str, Any]:
+    # Engine A still sees the merged primary + auxiliary submarket stream.
     merged = list(primary_events) + list(aux_events)
     engine_a = extract_engine_a_features(merged, cutoff_epoch=int(cutoff))
+    # ``P0-02`` / ``P1-01``: Engine B is strictly the primary (spot) 128-token
+    # sequence -- auxiliary submarkets must never dilute it -- and the premature
+    # ``[:400]`` cap is gone so ``extract_engine_b_features`` sees every primary
+    # offer inside the 15m window and computes an exact
+    # ``skipped_burst_count_5m`` even above 400 events.
     b_events = [
         event
-        for event in merged
+        for event in primary_events
         if int(cutoff) - WINDOW_LOOKBACK_SECONDS <= event.occurred_epoch <= int(cutoff)
     ]
     b_events.sort(
@@ -324,8 +374,6 @@ def _extract_at_cutoff(
             event.event_id,
         )
     )
-    if len(b_events) > TRAILING_EVENT_LIMIT:
-        b_events = b_events[-TRAILING_EVENT_LIMIT:]
     engine_b = extract_engine_b_features(b_events, cutoff_epoch=int(cutoff))
     matrix = np.asarray(engine_b.matrix, dtype=np.float64)
     masks = np.asarray(
@@ -511,7 +559,7 @@ def _cache_digest(
     anchors: np.ndarray,
 ) -> str:
     digest = hashlib.sha256()
-    digest.update(b"pod-v32-training-offer-features-v2")
+    digest.update(b"pod-v32-training-offer-features-v3")
     for path in (Path(offers_base), Path(offers_tail)):
         stat = path.stat()
         digest.update(str(path).encode("utf-8"))
@@ -668,7 +716,7 @@ def extract_single_anchor_offer_features(
     mask = (occurred >= window_start) & (occurred <= epoch)
     sliced = frame.loc[mask].drop_duplicates(subset=list(DEDUP_COLUMNS), keep="first")
     sliced = sliced.sort_values(
-        ["occurred_epoch", "available_epoch", "source_sequence"],
+        list(OFFER_SORT_COLUMNS),
         kind="mergesort",
     ).reset_index(drop=True)
 
@@ -682,7 +730,7 @@ def extract_single_anchor_offer_features(
         skipped=np.asarray(processed["skipped"], dtype=np.float64),
     )
     offer_count = sum(
-        1 for row in day_rows if max(row["occurred"], row["available"]) <= epoch
+        1 for row in day_rows if int(row["available"]) <= epoch
     )
     return tensors, offer_count
 
@@ -715,7 +763,7 @@ def _reference_extract_for_anchor(
             event_id=row["event_id"],
         )
         for row in primary
-        if max(row["occurred"], row["available"]) <= int(cutoff)
+        if int(row["available"]) <= int(cutoff)
     ]
     tracker = OfferRelationTracker()
     transitions = tracker.process_batch(quotes)
@@ -737,7 +785,7 @@ def _reference_extract_for_anchor(
             event_id=row["event_id"],
         )
         for row in aux
-        if max(row["occurred"], row["available"]) <= int(cutoff)
+        if int(row["available"]) <= int(cutoff)
     ]
     extracted = _extract_at_cutoff(int(cutoff), primary_events, aux_events)
     return (
@@ -826,6 +874,41 @@ def verify_engine_parity(
     report["future_max_abs_diff"] = future_diff
     if future_diff != 0.0:
         raise AssertionError(f"future offer leaked into features: {future_diff} != 0.0")
+
+    # ``P0-01``: a *past* occurred/available but *future*-persisted offer must
+    # also never leak -- the effective known epoch is
+    # ``max(occurred, available, persisted)``.
+    persisted_row = {
+        "occurred_epoch": np.int64(last_anchor - 20),
+        "available_epoch": np.int64(last_anchor - 19),
+        "persisted_epoch": np.int64(last_anchor + future_offset_seconds),
+        "source_sequence": np.int64(int(offers_df["source_sequence"].max()) + 2),
+        "trade_form": "PAPER_NORMAL",
+        "settlement": "TOMORROW",
+        "side": "BUY",
+        "raw_price_toman": np.float64(1.0e12),
+        "quantity": np.float64(10.0),
+        "is_ml_spot_eligible": True,
+        "is_conditional": False,
+        "quality_state": "ELIGIBLE",
+    }
+    persisted_mutated = pd.concat(
+        [offers_df, pd.DataFrame([persisted_row])], ignore_index=True
+    )
+    fast_persisted = build_offer_feature_tensors(
+        anchors, frame=persisted_mutated, workers=1, use_cache=False
+    )
+    persisted_diff = max(
+        float(np.max(np.abs(fast.engine_a - fast_persisted.engine_a))),
+        float(np.max(np.abs(fast.engine_b - fast_persisted.engine_b))),
+        float(np.max(np.abs(fast.masks - fast_persisted.masks))),
+        float(np.max(np.abs(fast.skipped - fast_persisted.skipped))),
+    )
+    report["persisted_future_max_abs_diff"] = persisted_diff
+    if persisted_diff != 0.0:
+        raise AssertionError(
+            f"future-persisted offer leaked into features: {persisted_diff} != 0.0"
+        )
     return report
 
 

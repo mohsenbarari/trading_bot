@@ -52,6 +52,8 @@ BAR_SECONDS = 300
 ANCHOR_SECONDS = 900
 HORIZONS: tuple[int, ...] = (30, 60, 240)
 XAU_MAX_CARRY_SECONDS = 3 * 86400
+XAU_OPEN_MAX_AGE_SECONDS = 1800
+LABEL_PUBLICATION_LAG_SECONDS = 60
 
 SERIES_CODES: tuple[str, ...] = (
     "ABSHODEH_PAPER_TOMORROW",
@@ -329,6 +331,22 @@ def _is_london_ny_overlap(epoch: int) -> bool:
     return 12 <= utc_hour < 16
 
 
+def _is_xau_fresh_at_epoch(epoch: int, bar_epoch: int) -> bool:
+    """``P1-04``: XAU carry freshness depends on whether the venue is open.
+
+    While XAU is trading a bar older than ``XAU_OPEN_MAX_AGE_SECONDS`` is stale
+    and must not be used; while it is closed (weekend/holiday) the multi-day
+    carry window applies instead.
+    """
+
+    age = int(epoch) - int(bar_epoch)
+    if age < 0:
+        return False
+    if classify_venue_instant("XAU", int(epoch)).is_open:
+        return age <= XAU_OPEN_MAX_AGE_SECONDS
+    return age <= XAU_MAX_CARRY_SECONDS
+
+
 def _jalali_weekday(epoch: int) -> int:
     moment = datetime.fromtimestamp(int(epoch), TEHRAN_TZ)
     # Persian week starts on Saturday; ``date.weekday()`` is Monday == 0.
@@ -536,7 +554,10 @@ def _xau_block(grid: OhlcvGrid, epoch: int) -> tuple[np.ndarray, bool]:
         return values, instant.is_open
     carry_age = max(0, int(epoch) - int(series.close_epochs[index]))
     values[names.index("xau_carry_age_sec_log")] = math.log1p(carry_age)
-    if not instant.is_open or carry_age > XAU_MAX_CARRY_SECONDS:
+    if not instant.is_open:
+        return values, instant.is_open
+    # ``P1-04``: an *open* XAU venue must never be fed a stale carry price.
+    if carry_age > XAU_OPEN_MAX_AGE_SECONDS:
         return values, instant.is_open
     values[names.index("xau_r5_bps")] = _return_bps(series, index, 5)
     values[names.index("xau_r15_bps")] = _return_bps(series, index, 15)
@@ -628,13 +649,18 @@ def _herat_blocks(
             (15, "usdt_herat_catchup_15m_bps"),
             (60, "usdt_herat_catchup_60m_bps"),
         ):
-            usdt_back = usdt.last_at_or_before(int(epoch) - minutes * 60)
-            herat_back = series.last_at_or_before(int(epoch) - minutes * 60)
+            # ``P1-04``: anchor the lookback at ``epoch - minutes`` and only
+            # accept a bar that is at or before it and within 1800s of it.  The
+            # previous check compared the *recent* bar age to 1800s, which
+            # forced the 60m catch-up to 0.0 for an exact 5m grid.
+            target_back = int(epoch) - minutes * 60
+            usdt_back = usdt.last_at_or_before(target_back)
+            herat_back = series.last_at_or_before(target_back)
             if usdt_back is None or herat_back is None:
                 continue
-            if int(epoch) - int(usdt.close_epochs[usdt_back]) > 1800:
+            if not 0 <= target_back - int(usdt.close_epochs[usdt_back]) <= 1800:
                 continue
-            if int(epoch) - int(series.close_epochs[herat_back]) > 1800:
+            if not 0 <= target_back - int(series.close_epochs[herat_back]) <= 1800:
                 continue
             if usdt.close[usdt_back] <= 0.0 or series.close[herat_back] <= 0.0:
                 continue
@@ -648,7 +674,78 @@ def _herat_blocks(
     return tech, patterns
 
 
-def _abs_block(grid: OhlcvGrid, epoch: int) -> np.ndarray:
+class _BubbleSeriesCache:
+    """``P1-03``: true causal bubble series aligned on closed Abshodeh 5m bars.
+
+    At every closed ``ABSHODEH_PAPER_TOMORROW`` bar ``t`` the latest
+    ``HERAT_PAPER_TOMORROW`` bar at or before ``t`` (within 1800s) and the latest
+    ``XAUUSD`` bar at or before ``t`` (fresh per :func:`_is_xau_fresh_at_epoch`)
+    define the official parity; ``bubble_bps = 10000 * ln(abs_close / parity)``.
+    Bars that cannot be priced causally stay ``np.nan`` and are skipped.
+    """
+
+    def __init__(self) -> None:
+        self._signature: tuple[tuple[int, int, int], ...] | None = None
+        self._cache: tuple[np.ndarray, np.ndarray] | None = None
+
+    @staticmethod
+    def _grid_signature(grid: OhlcvGrid) -> tuple[tuple[int, int, int], ...]:
+        signature: list[tuple[int, int, int]] = []
+        for code in (
+            "ABSHODEH_PAPER_TOMORROW",
+            "HERAT_PAPER_TOMORROW",
+            "XAUUSD",
+        ):
+            epochs = grid.get(code).close_epochs
+            signature.append(
+                (
+                    int(len(epochs)),
+                    int(epochs[0]) if len(epochs) else 0,
+                    int(epochs[-1]) if len(epochs) else 0,
+                )
+            )
+        return tuple(signature)
+
+    def series(self, grid: OhlcvGrid) -> tuple[np.ndarray, np.ndarray]:
+        signature = self._grid_signature(grid)
+        if self._signature == signature and self._cache is not None:
+            return self._cache
+        abshodeh = grid.get("ABSHODEH_PAPER_TOMORROW")
+        herat = grid.get("HERAT_PAPER_TOMORROW")
+        xau = grid.get("XAUUSD")
+        epochs = np.asarray(abshodeh.close_epochs, dtype=np.int64)
+        bubble = np.full(len(epochs), np.nan, dtype=np.float64)
+        for index in range(len(epochs)):
+            stamp = int(epochs[index])
+            abs_close = float(abshodeh.close[index])
+            if abs_close <= 0.0:
+                continue
+            herat_index = herat.last_at_or_before(stamp)
+            if herat_index is None:
+                continue
+            if not 0 <= stamp - int(herat.close_epochs[herat_index]) <= 1800:
+                continue
+            xau_index = xau.last_at_or_before(stamp)
+            if xau_index is None:
+                continue
+            if not _is_xau_fresh_at_epoch(stamp, int(xau.close_epochs[xau_index])):
+                continue
+            herat_close = float(herat.close[herat_index])
+            xau_close = float(xau.close[xau_index])
+            if herat_close <= 0.0 or xau_close <= 0.0:
+                continue
+            parity = compute_official_parity_toman(xau_close, herat_close)
+            if not math.isfinite(parity) or parity <= 0.0:
+                continue
+            bubble[index] = 10000.0 * math.log(abs_close / parity)
+        self._signature = signature
+        self._cache = (epochs, bubble)
+        return self._cache
+
+
+def _abs_block(
+    grid: OhlcvGrid, epoch: int, bubble_cache: _BubbleSeriesCache | None = None
+) -> np.ndarray:
     names = FEATURE_BLOCKS["abs_tech"]
     values = np.zeros(len(names), dtype=np.float64)
     series = grid.get("ABSHODEH_PAPER_TOMORROW")
@@ -660,31 +757,54 @@ def _abs_block(grid: OhlcvGrid, epoch: int) -> np.ndarray:
     values[names.index("abs_r30_bps")] = _return_bps(series, index, 30)
     values[names.index("abs_r60_bps")] = _return_bps(series, index, 60)
     values[names.index("abs_r240_bps")] = _return_bps(series, index, 240)
-    log_bubble = np.log(np.clip(series.close, 1e-9, None))
+    cache = bubble_cache if bubble_cache is not None else _BubbleSeriesCache()
+    bubble_epochs, bubble_bps = cache.series(grid)
+    current_epoch = int(series.close_epochs[index])
+    stop = int(np.searchsorted(bubble_epochs, current_epoch, side="right"))
+    current_bubble = float(bubble_bps[stop - 1]) if stop > 0 else float("nan")
     for bars, name in ((288, "abs_bubble_z_288"), (1440, "abs_bubble_z_1440")):
-        start = max(0, index - bars + 1)
-        window = log_bubble[start : index + 1]
-        if len(window) < 12:
+        start = max(0, stop - bars)
+        window = bubble_bps[start:stop]
+        finite = window[np.isfinite(window)]
+        if len(finite) < 12 or not math.isfinite(current_bubble):
             continue
-        mean = float(np.mean(window))
-        sigma = float(np.std(window, ddof=0))
+        mean = float(np.mean(finite))
+        sigma = float(np.std(finite, ddof=0))
         if sigma > 1e-12:
-            values[names.index(name)] = (log_bubble[index] - mean) / sigma
-    back15 = series.last_at_or_before(int(epoch) - 900)
-    back60 = series.last_at_or_before(int(epoch) - 3600)
-    if back15 is not None and series.close[back15] > 0.0:
-        values[names.index("abs_bubble_vel_15m")] = 10000.0 * math.log(
-            float(series.close[index]) / float(series.close[back15])
-        )
-    if back60 is not None and series.close[back60] > 0.0:
-        values[names.index("abs_bubble_vel_60m")] = 10000.0 * math.log(
-            float(series.close[index]) / float(series.close[back60])
-        )
+            values[names.index(name)] = (current_bubble - mean) / sigma
+
+    def _bubble_back(seconds: int) -> float:
+        target = int(epoch) - int(seconds)
+        position = int(np.searchsorted(bubble_epochs, target, side="right")) - 1
+        if position < 0 or position >= stop:
+            return float("nan")
+        value = float(bubble_bps[position])
+        if not math.isfinite(value):
+            return float("nan")
+        if target - int(bubble_epochs[position]) > int(seconds):
+            return float("nan")
+        return value
+
+    for seconds, name in ((900, "abs_bubble_vel_15m"), (3600, "abs_bubble_vel_60m")):
+        back = _bubble_back(seconds)
+        if math.isfinite(current_bubble) and math.isfinite(back):
+            values[names.index(name)] = current_bubble - back
     values[names.index("abs_rsi14")] = _rsi(series, index)
     values[names.index("abs_pos_60m")] = _range_position(series, index, 12)
     values[names.index("abs_pos_240m")] = _range_position(series, index, 48)
-    values[names.index("abs_bubble_vol_60m")] = _realized_vol(series, index, 12)
-    values[names.index("abs_bubble_vol_240m")] = _realized_vol(series, index, 48)
+    for bars, name in (
+        (12, "abs_bubble_vol_60m"),
+        (48, "abs_bubble_vol_240m"),
+    ):
+        start = max(0, stop - bars)
+        window = bubble_bps[start:stop]
+        if len(window) < 2:
+            continue
+        diffs = np.diff(window)
+        diffs = diffs[np.isfinite(diffs)]
+        if len(diffs) < 3:
+            continue
+        values[names.index(name)] = float(np.std(diffs, ddof=0))
     for code, name in (
         ("ABSHODEH_PHYSICAL_TOMORROW", "abs_spread_phys_tmr_bps"),
         ("ABSHODEH_SWIM_TOMORROW", "abs_spread_swim_bps"),
@@ -736,17 +856,25 @@ class _CarryCache:
             empty = np.zeros(0, dtype=np.float64)
             self._series[key] = (series_a.close_epochs, empty)
             return self._series[key]
-        right = int(np.searchsorted(series_b.close_epochs, series_a.close_epochs[-1], side="right"))
-        del right
-        positions = np.searchsorted(
-            series_b.close_epochs, series_a.close_epochs, side="right"
-        ) - 1
-        positions = np.clip(positions, 0, len(series_b.close_epochs) - 1)
-        age = series_a.close_epochs - series_b.close_epochs[positions]
+        # ``P0-04``: never clip a missing prior bar onto bar 0.  A ``-1`` search
+        # position means "no bar at or before this instant" and must be invalid.
+        raw_pos = (
+            np.searchsorted(series_b.close_epochs, series_a.close_epochs, side="right")
+            - 1
+        )
+        has_prior = raw_pos >= 0
+        safe_pos = np.where(has_prior, raw_pos, 0)
+        age = series_a.close_epochs - series_b.close_epochs[safe_pos]
         price_a = series_a.close
-        price_b = series_b.close[positions]
+        price_b = series_b.close[safe_pos]
         carry = np.full(len(series_a.close_epochs), np.nan, dtype=np.float64)
-        valid = (age <= 1800) & (price_a > 0.0) & (price_b > 0.0)
+        valid = (
+            has_prior
+            & (age >= 0)
+            & (age <= 1800)
+            & (price_a > 0.0)
+            & (price_b > 0.0)
+        )
         carry[valid] = 10000.0 * np.log(price_a[valid] / price_b[valid])
         self._series[key] = (series_a.close_epochs, carry)
         return self._series[key]
@@ -950,7 +1078,10 @@ def candidate_anchor_epochs(
             continue
         if herat.exact(epoch) is None:
             continue
-        if xau.value_at_or_before(epoch) is None:
+        xau_pair = xau.value_at_or_before(epoch)
+        if xau_pair is None:
+            continue
+        if not _is_xau_fresh_at_epoch(epoch, int(xau_pair[1])):
             continue
         anchors.append(epoch)
     return anchors
@@ -976,6 +1107,7 @@ def build_dataset(
     macro = macro or load_macro_archive(macro_db)
     anchors = candidate_anchor_epochs(grid, start_epoch=start_epoch, end_epoch=end_epoch)
     carry = _CarryCache()
+    bubble = _BubbleSeriesCache()
     abshodeh = grid.get("ABSHODEH_PAPER_TOMORROW")
     herat = grid.get("HERAT_PAPER_TOMORROW")
     rows: list[AnchorRow] = []
@@ -990,8 +1122,8 @@ def build_dataset(
         xau_pair = grid.get("XAUUSD").value_at_or_before(epoch)
         if xau_pair is None:
             continue
-        if int(epoch) - int(xau_pair[1]) > XAU_MAX_CARRY_SECONDS:
-            # Weekend carry is allowed, a stale weeks-old XAU price is not.
+        if not _is_xau_fresh_at_epoch(epoch, int(xau_pair[1])):
+            # Weekend carry is allowed, a stale open-market XAU price is not.
             continue
         origin_xau = xau_pair[0]
         if origin_abshodeh <= 0.0 or origin_herat <= 0.0 or origin_xau <= 0.0:
@@ -1002,7 +1134,7 @@ def build_dataset(
         history.append(origin_bubble)
         xau_block, xau_open = _xau_block(grid, epoch)
         herat_tech, herat_patterns = _herat_blocks(grid, epoch, carry)
-        abs_values = _abs_block(grid, epoch)
+        abs_values = _abs_block(grid, epoch, bubble)
         news_values = np.asarray(news.features(epoch), dtype=np.float64)
         macro_values = np.asarray(macro.features(epoch), dtype=np.float64)
         news_block = np.concatenate([news_values, macro_values])
@@ -1027,7 +1159,9 @@ def build_dataset(
                     target_close_epoch=label.target_close_epoch,
                     horizon_minutes=int(horizon),
                     tehran_session_id=session_id,
-                    label_available_epoch=label.target_close_epoch,
+                    label_available_epoch=(
+                        int(label.target_close_epoch) + LABEL_PUBLICATION_LAG_SECONDS
+                    ),
                     origin_abshodeh_toman=origin_abshodeh,
                     origin_herat_toman=origin_herat,
                     origin_xau_usd=origin_xau,
@@ -1089,7 +1223,7 @@ def build_live_anchor_rows(
     xau_pair = xau_series.value_at_or_before(epoch)
     if abshodeh_index is None or herat_index is None or xau_pair is None:
         return []
-    if epoch - int(xau_pair[1]) > XAU_MAX_CARRY_SECONDS:
+    if not _is_xau_fresh_at_epoch(epoch, int(xau_pair[1])):
         return []
     origin_abshodeh = float(abshodeh.close[abshodeh_index])
     origin_herat = float(herat.close[herat_index])
@@ -1109,7 +1243,7 @@ def build_live_anchor_rows(
         prior_xau = xau_series.value_at_or_before(prior_epoch)
         if prior_xau is None:
             continue
-        if int(prior_epoch) - int(prior_xau[1]) > XAU_MAX_CARRY_SECONDS:
+        if not _is_xau_fresh_at_epoch(prior_epoch, int(prior_xau[1])):
             continue
         prior_abshodeh = float(abshodeh.close[prior_index])
         prior_herat = float(herat.close[prior_herat_index])
@@ -1122,7 +1256,7 @@ def build_live_anchor_rows(
     regime = _regime_bin(history, origin_bubble)
     xau_block, xau_open = _xau_block(grid, epoch)
     herat_tech, herat_patterns = _herat_blocks(grid, epoch, _CarryCache())
-    abs_values = _abs_block(grid, epoch)
+    abs_values = _abs_block(grid, epoch, _BubbleSeriesCache())
     news_values = (
         np.asarray(news.features(epoch), dtype=np.float64)
         if news is not None

@@ -2284,6 +2284,221 @@ def _strict_flag(data: Mapping[str, Any], name: str, *, default: bool | None = N
     return value
 
 
+# ---------------------------------------------------------------------------
+# ``P0-11``: read-only prospective shadow-ledger digest / integrity verifier
+# ---------------------------------------------------------------------------
+LEDGER_EVENT_DEADBAND_BPS: Mapping[int, float] = {30: 10.0, 60: 15.0, 240: 25.0}
+LEDGER_VIOLATION_NOT_FOUND = "LEDGER_NOT_FOUND"
+LEDGER_VIOLATION_UNREADABLE = "LEDGER_UNREADABLE"
+LEDGER_VIOLATION_DIGEST_MISMATCH = "LEDGER_DIGEST_MISMATCH"
+LEDGER_VIOLATION_MISSING_PREDICTIONS = "MISSING_PREDICTIONS"
+LEDGER_VIOLATION_MISSING_CYCLE = "MISSING_CYCLE"
+LEDGER_VIOLATION_MIXED_BUNDLE_HASH = "MIXED_BUNDLE_HASH"
+LEDGER_VIOLATION_REALIZED_MISMATCH = "REALIZED_MISMATCH"
+LEDGER_VIOLATION_NON_PROSPECTIVE = "NON_PROSPECTIVE_SOAK_ANCHOR"
+LEDGER_VIOLATION_ANCHOR_MISMATCH = "LEDGER_ANCHOR_MISMATCH"
+LEDGER_VIOLATION_CODES: tuple[str, ...] = (
+    LEDGER_VIOLATION_NOT_FOUND,
+    LEDGER_VIOLATION_UNREADABLE,
+    LEDGER_VIOLATION_DIGEST_MISMATCH,
+    LEDGER_VIOLATION_MISSING_PREDICTIONS,
+    LEDGER_VIOLATION_MISSING_CYCLE,
+    LEDGER_VIOLATION_MIXED_BUNDLE_HASH,
+    LEDGER_VIOLATION_REALIZED_MISMATCH,
+    LEDGER_VIOLATION_NON_PROSPECTIVE,
+    LEDGER_VIOLATION_ANCHOR_MISMATCH,
+)
+
+LEDGER_PREDICTIONS_QUERY = (
+    "SELECT p.*, o.realized_r_a_bps AS o_realized_r_a_bps, "
+    "o.actual_abshodeh_toman AS o_actual_abshodeh_toman, "
+    "o.realized_class AS o_realized_class "
+    "FROM shadow_predictions AS p "
+    "JOIN shadow_outcomes AS o "
+    "ON o.origin_close_epoch = p.origin_close_epoch "
+    "AND o.horizon_minutes = p.horizon_minutes "
+    "WHERE o.status = 'EXACT' "
+    "ORDER BY p.origin_close_epoch, p.horizon_minutes, p.model_name"
+)
+LEDGER_OUTCOMES_QUERY = (
+    "SELECT * FROM shadow_outcomes WHERE status = 'EXACT' "
+    "ORDER BY origin_close_epoch, horizon_minutes"
+)
+
+
+def _open_read_only_ledger(path: Path) -> sqlite3.Connection:
+    """Open strictly read-only (``mode=ro`` -> ``immutable=1`` fallback)."""
+
+    last_error: Exception | None = None
+    for suffix in ("mode=ro", "mode=ro&immutable=1"):
+        try:
+            connection = sqlite3.connect(
+                f"file:{path}?{suffix}", uri=True, timeout=5.0
+            )
+            connection.execute("SELECT name FROM sqlite_master LIMIT 1").fetchall()
+            return connection
+        except sqlite3.Error as exc:  # pragma: no cover - fallback path
+            last_error = exc
+    raise last_error if last_error is not None else sqlite3.Error("unreadable ledger")
+
+
+def _ledger_realized_class(return_bps: float, horizon_minutes: int) -> str:
+    deadband = float(LEDGER_EVENT_DEADBAND_BPS.get(int(horizon_minutes), 15.0))
+    if return_bps > deadband:
+        return "UP"
+    if return_bps < -deadband:
+        return "DOWN"
+    return "RANGE"
+
+
+def _ledger_value_matches(left: Any, right: Any, tolerance: float = 1e-6) -> bool:
+    try:
+        return abs(float(left) - float(right)) <= tolerance
+    except (TypeError, ValueError):
+        return False
+
+
+def verify_ledger_digest(
+    ledger_path: Path | str,
+    *,
+    expected_digest: str | None = None,
+    bundle: "LiveEvidenceBundle | None" = None,
+) -> tuple[str, ...]:
+    """Recompute the shadow-ledger digest strictly read-only (pure stdlib).
+
+    The canonical JSON matches ``shadow_runner.export_live_evidence_bundle``
+    byte-for-byte (same two queries, same sort keys, same separators).  Every
+    EXACT settled row must resolve to a cycle, at least one prediction and a
+    self-consistent realized identity/class; prospective cycles may not mix
+    bundle hashes.  Returns the ordered, de-duplicated violation codes.
+    """
+
+    violations: list[str] = []
+    path = Path(ledger_path)
+    if not path.exists() and not path.is_symlink():
+        return (LEDGER_VIOLATION_NOT_FOUND,)
+    if path.is_symlink() or not path.is_file():
+        return (LEDGER_VIOLATION_UNREADABLE,)
+    try:
+        connection = _open_read_only_ledger(path)
+    except (sqlite3.Error, OSError):
+        return (LEDGER_VIOLATION_UNREADABLE,)
+    try:
+        connection.row_factory = sqlite3.Row
+        predictions = [
+            dict(row) for row in connection.execute(LEDGER_PREDICTIONS_QUERY)
+        ]
+        outcomes = [dict(row) for row in connection.execute(LEDGER_OUTCOMES_QUERY)]
+        cycles = [
+            dict(row) for row in connection.execute("SELECT * FROM shadow_cycles")
+        ]
+    except (sqlite3.Error, OSError):
+        return (LEDGER_VIOLATION_UNREADABLE,)
+    finally:
+        connection.close()
+    canonical = json.dumps(
+        {
+            "predictions": sorted(
+                predictions,
+                key=lambda row: (
+                    int(row["origin_close_epoch"]),
+                    int(row["horizon_minutes"]),
+                    str(row["model_name"]),
+                ),
+            ),
+            "outcomes": sorted(
+                outcomes,
+                key=lambda row: (
+                    int(row["origin_close_epoch"]),
+                    int(row["horizon_minutes"]),
+                ),
+            ),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    digest = sha256(canonical.encode("utf-8")).hexdigest()
+    if expected_digest and str(expected_digest).strip():
+        if str(expected_digest).strip().lower() != digest:
+            violations.append(LEDGER_VIOLATION_DIGEST_MISMATCH)
+    cycles_by_origin = {int(cycle["origin_close_epoch"]): cycle for cycle in cycles}
+    prospective_hashes = {
+        str(cycle.get("bundle_sha256"))
+        for cycle in cycles
+        if str(cycle.get("run_mode") or "PROSPECTIVE") == "PROSPECTIVE"
+    }
+    if len(prospective_hashes) > 1:
+        violations.append(LEDGER_VIOLATION_MIXED_BUNDLE_HASH)
+    predicted_keys = {
+        (int(row["origin_close_epoch"]), int(row["horizon_minutes"]))
+        for row in predictions
+    }
+    outcome_by_key: dict[tuple[int, int], dict[str, Any]] = {}
+    for outcome in outcomes:
+        origin = int(outcome["origin_close_epoch"])
+        horizon = int(outcome["horizon_minutes"])
+        outcome_by_key[(origin, horizon)] = outcome
+        cycle = cycles_by_origin.get(origin)
+        if cycle is None:
+            violations.append(LEDGER_VIOLATION_MISSING_CYCLE)
+        elif str(cycle.get("run_mode") or "PROSPECTIVE") == "PROSPECTIVE":
+            try:
+                if int(cycle.get("recorded_wall_epoch") or 0) >= int(
+                    outcome.get("target_close_epoch") or 0
+                ):
+                    violations.append(LEDGER_VIOLATION_NON_PROSPECTIVE)
+            except (TypeError, ValueError):
+                violations.append(LEDGER_VIOLATION_NON_PROSPECTIVE)
+        if (origin, horizon) not in predicted_keys:
+            violations.append(LEDGER_VIOLATION_MISSING_PREDICTIONS)
+        r_a = outcome.get("realized_r_a_bps")
+        identity_ok = _ledger_value_matches(
+            r_a,
+            float(outcome.get("realized_r_x_bps") or 0.0)
+            + float(outcome.get("realized_r_h_bps") or 0.0)
+            + float(outcome.get("realized_delta_b_bps") or 0.0),
+        )
+        class_ok = False
+        try:
+            class_ok = str(outcome.get("realized_class")) == _ledger_realized_class(
+                float(r_a), horizon
+            )
+        except (TypeError, ValueError):
+            class_ok = False
+        if not identity_ok or not class_ok:
+            violations.append(LEDGER_VIOLATION_REALIZED_MISMATCH)
+    if bundle is not None:
+        for anchor in bundle.candidate_anchors:
+            origin = int(anchor.origin_epoch)
+            horizon = int(anchor.horizon_minutes)
+            cycle = cycles_by_origin.get(origin)
+            outcome = outcome_by_key.get((origin, horizon))
+            if cycle is None or outcome is None:
+                violations.append(LEDGER_VIOLATION_ANCHOR_MISMATCH)
+                continue
+            if str(cycle.get("run_mode") or "PROSPECTIVE") != "PROSPECTIVE":
+                violations.append(LEDGER_VIOLATION_NON_PROSPECTIVE)
+            elif int(cycle.get("recorded_wall_epoch") or 0) >= int(
+                outcome.get("target_close_epoch") or 0
+            ):
+                violations.append(LEDGER_VIOLATION_NON_PROSPECTIVE)
+            price_ok = _ledger_value_matches(
+                outcome.get("actual_abshodeh_toman"),
+                anchor.realized_abshodeh_toman,
+                tolerance=1.0,
+            )
+            ret_ok = _ledger_value_matches(
+                outcome.get("realized_r_a_bps"),
+                anchor.realized_return_bps,
+                tolerance=1e-4,
+            )
+            cls_ok = str(outcome.get("realized_class")) == str(anchor.realized_class)
+            if not (price_ok and ret_ok and cls_ok):
+                violations.append(LEDGER_VIOLATION_ANCHOR_MISMATCH)
+    return tuple(dict.fromkeys(violations))
+
+
 @dataclass(frozen=True)
 class LiveEvidenceBundle:
     """Complete holdout + live-soak release bundle (strict JSON parsing)."""
@@ -2715,6 +2930,8 @@ def evaluate_release_gate(
     policy: PreregisteredReleasePolicy = DEFAULT_PREREGISTERED_POLICY,
     owner_approval: OwnerPromotionApproval | None = None,
     bundle_sha256: str | None = None,
+    ledger_path: Path | str | None = None,
+    verify_ledger: bool = True,
 ) -> ReleaseGateVerdict:
     """Fail-closed live release gate collecting *every* violation code."""
 
@@ -2742,6 +2959,22 @@ def evaluate_release_gate(
     }
     if not bundle.is_live_shadow_soak or bundle.bundle_kind != BUNDLE_KIND_LIVE_SOAK:
         violations.append("SYNTHETIC_EVIDENCE_FORBIDDEN_FOR_RELEASE")
+    # ``P0-11``: when a real ledger is supplied, recompute its digest strictly
+    # read-only and fail closed on any integrity violation.  Unit/synthetic
+    # bundles that pass no ``ledger_path`` keep their previous behavior.
+    if ledger_path is not None:
+        ledger_violations = verify_ledger_digest(
+            ledger_path,
+            expected_digest=bundle.ledger_digest_sha256 or None,
+            bundle=bundle,
+        )
+        summary["ledger"] = {
+            "ledger_path": str(ledger_path),
+            "verified": bool(verify_ledger),
+            "violations": list(ledger_violations),
+        }
+        if verify_ledger:
+            violations.extend(ledger_violations)
     # ``P2-07``: provenance must be a real shadow-ledger export, not a fixture.
     if bundle.bundle_origin != BUNDLE_ORIGIN_SHADOW_LEDGER:
         violations.append("SYNTHETIC_EVIDENCE_FORBIDDEN_FOR_RELEASE")
@@ -2887,6 +3120,8 @@ def evaluate_release_gate_from_path(
     *,
     owner_approval_path: Path | str | None = None,
     policy: PreregisteredReleasePolicy = DEFAULT_PREREGISTERED_POLICY,
+    ledger_path: Path | str | None = None,
+    verify_ledger: bool = True,
 ) -> ReleaseGateVerdict:
     """Load a JSON bundle + detached approval; never raises an unhandled traceback."""
 
@@ -2930,6 +3165,8 @@ def evaluate_release_gate_from_path(
             policy=policy,
             owner_approval=owner_approval,
             bundle_sha256=bundle_sha256,
+            ledger_path=ledger_path,
+            verify_ledger=verify_ledger,
         )
     except Exception as exc:  # noqa: BLE001 - never crash the release CLI
         return _blocked_verdict(

@@ -135,6 +135,10 @@ HORIZONS: tuple[int, ...] = (30, 60, 240)
 LATENCY_TARGET_P99_MS = 250.0
 MODEL_V32 = "V3.2"
 MODEL_UNCHANGED = "Unchanged"
+RUN_MODE_PROSPECTIVE = "PROSPECTIVE"
+RUN_MODE_REPLAY = "REPLAY"
+RUN_MODES: tuple[str, ...] = (RUN_MODE_PROSPECTIVE, RUN_MODE_REPLAY)
+PROSPECTIVE_MAX_SECONDS = 30 * 60
 COMPARATOR_MODEL_NAMES: tuple[str, ...] = (
     "B0_zero",
     "B0_mr",
@@ -284,12 +288,73 @@ def _empty_offer_tensors(anchor_epoch: int) -> OfferFeatureTensors:
 # Read-only V3.1 live comparator lookup
 # ---------------------------------------------------------------------------
 _V31_HORIZON_LABELS: Mapping[str, int] = {"30m": 30, "60m": 60, "240m": 240}
+V31_MATCH_TOLERANCE_SECONDS = 600
+
+
+def _coerce_optional_float(value: Any) -> float | None:
+    if value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _strict_v31_horizon_match(row: Sequence[Any]) -> dict[str, Any] | None:
+    """Validate one ``(tick, horizon, p10, p50, p90, probs, state)`` row."""
+
+    horizon = _V31_HORIZON_LABELS.get(str(row[1]))
+    if horizon is None:
+        return None
+    p10 = _coerce_optional_float(row[2])
+    p50 = _coerce_optional_float(row[3])
+    p90 = _coerce_optional_float(row[4])
+    if p10 is None or p50 is None or p90 is None:
+        return None
+    if not p10 <= p50 <= p90:
+        return None
+    decision_state = str(row[8] or "").strip()
+    abstain_reason = str(row[9] or "").strip()
+    if decision_state.upper().startswith("ABSTAIN") and not abstain_reason:
+        return None
+    probs = {
+        "prob_up": _coerce_optional_float(row[5]),
+        "prob_range": _coerce_optional_float(row[6]),
+        "prob_down": _coerce_optional_float(row[7]),
+    }
+    if any(value is None for value in probs.values()):
+        probs = {"prob_up": None, "prob_range": None, "prob_down": None}
+    return {
+        "horizon": horizon,
+        "p10_bps": p10,
+        "p50_bps": p50,
+        "p90_bps": p90,
+        "prob_up": probs["prob_up"],
+        "prob_range": probs["prob_range"],
+        "prob_down": probs["prob_down"],
+        "decision_state": decision_state,
+        "abstain_reason": abstain_reason,
+    }
 
 
 def _load_v31_live_match(
-    v31_db: str | Path, origin_close_epoch: int
+    v31_db: str | Path,
+    origin_close_epoch: int,
+    *,
+    origin_abshodeh_toman: float | None = None,
 ) -> dict[int, dict[str, Any]]:
-    """Read-only nearest-tick V3.1 ``quant_core_4a`` predictions, or ``{}``."""
+    """Read-only strictly paired V3.1 ``quant_core_4a`` predictions, or ``{}``.
+
+    ``P0-08``: the join is on real ``eval_ticks`` + ``eval_branch_predictions``
+    rows only.  When ``origin_bar_epoch`` / ``target_epoch`` /
+    ``origin_abshodeh_toman`` exist in ``eval_ticks`` (production schema),
+    every horizon match must agree on exact ``origin_bar_epoch``,
+    ``p.horizon = t.horizon``, ``target_epoch == origin + horizon * 60``, and
+    ``origin_abshodeh_toman`` (1 bps tolerance).  Per horizon the quantiles
+    must be finite and monotone (``p10 <= p50 <= p90``) and an ``ABSTAIN``
+    state must carry an ``abstain_reason``; otherwise that horizon is dropped.
+    """
 
     origin = int(origin_close_epoch)
     try:
@@ -297,47 +362,97 @@ def _load_v31_live_match(
     except (FileNotFoundError, sqlite3.Error, OSError):
         return {}
     try:
-        row = connection.execute(
-            "SELECT tick_epoch FROM eval_ticks "
-            "ORDER BY abs(tick_epoch - ?) ASC LIMIT 1",
-            (origin,),
-        ).fetchone()
-        if row is None or row[0] is None:
-            return {}
-        tick_epoch = int(row[0])
-        if abs(tick_epoch - origin) > 600:
-            return {}
-        predictions = connection.execute(
-            "SELECT horizon, p10_bps, p50_bps, p90_bps, prob_up, prob_range, "
-            "prob_down, decision_state, abstain_reason "
-            "FROM eval_branch_predictions "
-            "WHERE tick_epoch = ? AND branch_id = 'quant_core_4a' "
-            "AND horizon IN ('30m', '60m', '240m')",
-            (tick_epoch,),
-        ).fetchall()
+        tick_cols = {
+            str(col[1])
+            for col in connection.execute("PRAGMA table_info(eval_ticks)").fetchall()
+        }
+        has_origin_bar = "origin_bar_epoch" in tick_cols
+        has_tick_horizon = "horizon" in tick_cols
+        has_target_epoch = "target_epoch" in tick_cols
+        has_origin_px = "origin_abshodeh_toman" in tick_cols
+        horizon_join = "AND p.horizon = t.horizon " if has_tick_horizon else ""
+        if has_origin_bar:
+            time_where = (
+                "AND t.origin_bar_epoch = ? "
+                "AND t.tick_epoch >= ? AND t.tick_epoch <= ? "
+            )
+            params: tuple[Any, ...] = (
+                origin,
+                origin - V31_MATCH_TOLERANCE_SECONDS,
+                origin + 900,
+                origin,
+            )
+        else:
+            time_where = "AND t.tick_epoch > ? AND t.tick_epoch <= ? "
+            params = (
+                origin - V31_MATCH_TOLERANCE_SECONDS,
+                origin,
+                origin,
+            )
+        query = (
+            "SELECT t.tick_epoch, p.horizon, p.p10_bps, p.p50_bps, p.p90_bps, "
+            "p.prob_up, p.prob_range, p.prob_down, p.decision_state, "
+            "p.abstain_reason, "
+            f"{'t.target_epoch' if has_target_epoch else 'NULL'}, "
+            f"{'t.origin_abshodeh_toman' if has_origin_px else 'NULL'} "
+            "FROM eval_ticks AS t "
+            "JOIN eval_branch_predictions AS p "
+            f"ON p.tick_epoch = t.tick_epoch {horizon_join}"
+            "WHERE p.branch_id = 'quant_core_4a' "
+            "AND p.horizon IN ('30m', '60m', '240m') "
+            + time_where
+            + "ORDER BY abs(t.tick_epoch - ?) ASC, t.tick_epoch DESC, p.horizon ASC"
+        )
+        rows = connection.execute(query, params).fetchall()
     except (sqlite3.Error, OSError):
         return {}
     finally:
         connection.close()
+    px_tol = (
+        max(1.0, 0.0001 * abs(float(origin_abshodeh_toman)))
+        if origin_abshodeh_toman is not None
+        else None
+    )
     matches: dict[int, dict[str, Any]] = {}
-    for prediction in predictions:
-        horizon = _V31_HORIZON_LABELS.get(str(prediction[0]))
-        if horizon is None:
+    for row in rows:
+        match = _strict_v31_horizon_match(row)
+        if match is None:
             continue
-        p10, p50, p90 = prediction[1], prediction[2], prediction[3]
-        if p10 is None or p50 is None or p90 is None:
+        horizon = int(match["horizon"])
+        if has_target_epoch and row[10] is not None:
+            if int(row[10]) != origin + horizon * 60:
+                continue
+        if px_tol is not None and origin_abshodeh_toman is not None and row[11] is not None:
+            tick_px = _coerce_optional_float(row[11])
+            if tick_px is None or abs(tick_px - float(origin_abshodeh_toman)) > px_tol:
+                continue
+        if horizon in matches:
             continue
-        matches[horizon] = {
-            "p10_bps": float(p10),
-            "p50_bps": float(p50),
-            "p90_bps": float(p90),
-            "prob_up": None if prediction[4] is None else float(prediction[4]),
-            "prob_range": None if prediction[5] is None else float(prediction[5]),
-            "prob_down": None if prediction[6] is None else float(prediction[6]),
-            "decision_state": str(prediction[7]) if prediction[7] is not None else "",
-            "abstain_reason": str(prediction[8]) if prediction[8] is not None else "",
-        }
+        matches[horizon] = match
     return matches
+
+
+def classify_run_mode(origin_close_epoch: int, now_epoch: int) -> str:
+    """``PROSPECTIVE`` only when ``origin <= now < origin + 30m``."""
+
+    origin_ep = int(origin_close_epoch)
+    now_ep = int(now_epoch)
+    if origin_ep <= now_ep < origin_ep + PROSPECTIVE_MAX_SECONDS:
+        return RUN_MODE_PROSPECTIVE
+    return RUN_MODE_REPLAY
+
+
+def normalize_run_mode(
+    run_mode: str | None, *, origin_close_epoch: int, now_epoch: int
+) -> str:
+    """Explicit override wins; otherwise auto-classify prospective vs replay."""
+
+    if run_mode is None:
+        return classify_run_mode(origin_close_epoch, now_epoch)
+    value = str(run_mode).strip().upper()
+    if value not in RUN_MODES:
+        raise ValueError(f"run_mode must be one of {RUN_MODES}: {run_mode!r}")
+    return value
 
 
 # ---------------------------------------------------------------------------
@@ -348,6 +463,7 @@ _CYCLE_COLUMNS: tuple[str, ...] = (
     "recorded_wall_epoch",
     "tehran_session_id",
     "market_status",
+    "run_mode",
     "bundle_id",
     "bundle_sha256",
     "git_commit_sha",
@@ -450,6 +566,7 @@ CREATE TABLE IF NOT EXISTS shadow_cycles (
     recorded_wall_epoch INTEGER NOT NULL,
     tehran_session_id TEXT NOT NULL,
     market_status TEXT NOT NULL,
+    run_mode TEXT NOT NULL DEFAULT 'PROSPECTIVE',
     bundle_id TEXT NOT NULL,
     bundle_sha256 TEXT NOT NULL,
     git_commit_sha TEXT NOT NULL,
@@ -577,8 +694,28 @@ class ShadowLedgerStore:
             self._conn.execute(_CREATE_PREDICTIONS)
             self._conn.execute(_CREATE_OUTCOMES)
             self._conn.execute(_CREATE_SCORES)
+            self._migrate_cycle_columns()
             self._conn.commit()
         self._conn.row_factory = sqlite3.Row
+
+    def _migrate_cycle_columns(self) -> None:
+        """Idempotently add ``run_mode`` to pre-existing ``shadow_cycles`` tables.
+
+        ``P0-09``: replayed historical cycles must never be counted as a
+        prospective live soak.  Ledgers written before the column existed are
+        migrated in place with the ``PROSPECTIVE`` default so their semantics
+        stay explicit and queryable instead of silently ambiguous.
+        """
+
+        existing = {
+            str(row[1])
+            for row in self._conn.execute("PRAGMA table_info(shadow_cycles)").fetchall()
+        }
+        if "run_mode" not in existing:
+            self._conn.execute(
+                "ALTER TABLE shadow_cycles ADD COLUMN run_mode TEXT NOT NULL "
+                "DEFAULT 'PROSPECTIVE'"
+            )
 
     def close(self) -> None:
         try:
@@ -693,13 +830,16 @@ class ShadowLedgerStore:
         if self.read_only:  # pragma: no cover - guarded by the runner
             raise RuntimeError("shadow ledger is read-only")
         origin = int(cycle["origin_close_epoch"])
+        cycle_payload = dict(cycle)
+        if cycle_payload.get("run_mode") is None:
+            cycle_payload["run_mode"] = RUN_MODE_PROSPECTIVE
         with self._conn:
             if self.has_cycle(origin):
                 return False
             self._conn.execute(
                 f"INSERT INTO shadow_cycles ({', '.join(_CYCLE_COLUMNS)}) "
                 f"VALUES ({', '.join('?' for _ in _CYCLE_COLUMNS)})",
-                _ordered(cycle, _CYCLE_COLUMNS),
+                _ordered(cycle_payload, _CYCLE_COLUMNS),
             )
             self._conn.executemany(
                 f"INSERT INTO shadow_predictions ({', '.join(_PREDICTION_COLUMNS)}) "
@@ -840,7 +980,7 @@ def _score_predictions(
     tehran_session_id: str,
 ) -> list[dict[str, Any]]:
     realized = float(realized_bps)
-    outcome_class = _realized_class(realized)
+    outcome_class = _realized_class(realized, horizon_minutes=horizon_minutes)
     scores: list[dict[str, Any]] = []
     for prediction in store.fetch_predictions(origin_close_epoch, horizon_minutes):
         raw_quantiles = _quantile_map(prediction, "raw_")
@@ -957,7 +1097,7 @@ def _resolve_exact_settlement(
         "realized_r_x_bps": float(r_x),
         "realized_r_h_bps": float(r_h),
         "realized_delta_b_bps": float(delta_b),
-        "realized_class": _realized_class(r_a),
+        "realized_class": _realized_class(r_a, horizon_minutes=horizon),
     }
     scores = _score_predictions(
         pending["_store"],
@@ -1062,6 +1202,31 @@ def _desk_centers(
     return centers, fallbacks
 
 
+def _normalized_native_probs(
+    probs: Mapping[str, Any] | None,
+) -> dict[str, float] | None:
+    """Normalize a native UP/RANGE/DOWN triple, or ``None`` when unusable."""
+
+    if not probs:
+        return None
+    values: dict[str, float] = {}
+    for label in ("UP", "RANGE", "DOWN"):
+        raw = probs.get(label)
+        if raw is None:
+            return None
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(value) or value < 0.0:
+            return None
+        values[label] = value
+    total = values["UP"] + values["RANGE"] + values["DOWN"]
+    if total <= 0.0:
+        return None
+    return {label: value / total for label, value in values.items()}
+
+
 def _assemble_prediction(
     *,
     origin: int,
@@ -1080,11 +1245,23 @@ def _assemble_prediction(
     origin_abshodeh_toman: float,
     policy_active_call: bool = True,
     extra_meta: Mapping[str, Any] | None = None,
+    native_probs: Mapping[str, float] | None = None,
 ) -> dict[str, Any]:
     raw_sigma = max(float(raw_sigma_bps), 1.0)
     policy_sigma = max(float(policy_sigma_bps), 1.0)
-    raw_probs = quantiles_to_props(raw_quantiles, raw_sigma)
-    policy_probs = quantiles_to_props(policy_quantiles, policy_sigma)
+    # ``P0-08``: a native model probability triple is preserved verbatim
+    # (normalized only) instead of being replaced by a Gaussian deadband guess.
+    native = _normalized_native_probs(native_probs)
+    if native is not None:
+        raw_probs = dict(native)
+        policy_probs = dict(native)
+    else:
+        raw_probs = quantiles_to_props(
+            raw_quantiles, raw_sigma, horizon_minutes=int(horizon)
+        )
+        policy_probs = quantiles_to_props(
+            policy_quantiles, policy_sigma, horizon_minutes=int(horizon)
+        )
     raw_p50 = float(raw_quantiles["P50"])
     policy_p50 = float(policy_quantiles["P50"])
     meta_payload = {"source": str(model_name)}
@@ -1144,6 +1321,7 @@ def run_shadow_tick(
     n_paths: int = 128,
     dry_run: bool = False,
     settle_only: bool = False,
+    run_mode: str | None = None,
     loaded_bundle: LoadedStagingBundle | None = None,
 ) -> dict[str, Any]:
     """Run exactly one causal live shadow tick (or settle/refresh status only)."""
@@ -1184,6 +1362,11 @@ def run_shadow_tick(
             if origin_epoch is not None
             else (effective_now // ANCHOR_SECONDS) * ANCHOR_SECONDS
         )
+        # ``P0-09``: prospective vs replay is decided before the shortest 30m
+        # target closes, never by whichever wall clock the export happens at.
+        effective_run_mode = normalize_run_mode(
+            run_mode, origin_close_epoch=anchor_epoch, now_epoch=effective_now
+        )
         tehran_instant = classify_venue_instant("TEHRAN", anchor_epoch)
         if not tehran_instant.is_open or not tehran_instant.first_completed_bar_available:
             if store is not None:
@@ -1193,10 +1376,12 @@ def run_shadow_tick(
                     last_market_status="MARKET_CLOSED",
                     bundle=loaded_bundle,
                     notes=notes,
+                    run_mode=effective_run_mode,
                 )
             return {
                 "market_status": "MARKET_CLOSED",
                 "origin_close_epoch": anchor_epoch,
+                "run_mode": effective_run_mode,
                 "settlement": settlement,
             }
         if store is not None and store.has_cycle(anchor_epoch):
@@ -1206,11 +1391,13 @@ def run_shadow_tick(
                 last_market_status="ALREADY_RECORDED",
                 bundle=loaded_bundle,
                 notes=notes,
+                run_mode=effective_run_mode,
             )
             _refresh_latest_json(shadow_path, status, settlement)
             return {
                 "market_status": "ALREADY_RECORDED",
                 "origin_close_epoch": anchor_epoch,
+                "run_mode": effective_run_mode,
                 "settlement": settlement,
             }
 
@@ -1235,10 +1422,12 @@ def run_shadow_tick(
                     last_market_status="ORIGIN_BARS_MISSING",
                     bundle=loaded_bundle,
                     notes=notes,
+                    run_mode=effective_run_mode,
                 )
             return {
                 "market_status": "ORIGIN_BARS_MISSING",
                 "origin_close_epoch": anchor_epoch,
+                "run_mode": effective_run_mode,
                 "settlement": settlement,
             }
 
@@ -1263,10 +1452,12 @@ def run_shadow_tick(
                         last_market_status="BUNDLE_UNAVAILABLE",
                         bundle=None,
                         notes=notes,
+                        run_mode=effective_run_mode,
                     )
                 return {
                     "market_status": "BUNDLE_UNAVAILABLE",
                     "origin_close_epoch": anchor_epoch,
+                    "run_mode": effective_run_mode,
                     "settlement": settlement,
                 }
         rows = [row for row in rows if int(row.horizon_minutes) in bundle.horizons]
@@ -1278,10 +1469,12 @@ def run_shadow_tick(
                     last_market_status="HORIZONS_MISSING",
                     bundle=bundle,
                     notes=notes,
+                    run_mode=effective_run_mode,
                 )
             return {
                 "market_status": "HORIZONS_MISSING",
                 "origin_close_epoch": anchor_epoch,
+                "run_mode": effective_run_mode,
                 "settlement": settlement,
             }
         asserted_bundle = bundle
@@ -1390,7 +1583,13 @@ def run_shadow_tick(
                 "comparator physics budget exceeded: "
                 f"identity={max_identity_err} recon={max_recon_err}"
             )
-        v31_match = _load_v31_live_match(v31_ledger_db, anchor_epoch)
+        v31_match = _load_v31_live_match(
+            v31_ledger_db,
+            anchor_epoch,
+            origin_abshodeh_toman=float(rep_row.origin_abshodeh_toman),
+        )
+        if not v31_match:
+            notes.append("v31_unmatched")
         predictions: list[dict[str, Any]] = []
         prediction_view: dict[int, dict[str, dict[str, Any]]] = {}
         origin_abshodeh = float(rep_row.origin_abshodeh_toman)
@@ -1414,6 +1613,7 @@ def run_shadow_tick(
                 *,
                 policy_active: bool = True,
                 extra_meta: Mapping[str, Any] | None = None,
+                native_probs: Mapping[str, float] | None = None,
             ):
                 predictions.append(
                     _assemble_prediction(
@@ -1433,6 +1633,7 @@ def run_shadow_tick(
                         origin_abshodeh_toman=origin_abshodeh,
                         policy_active_call=policy_active,
                         extra_meta=extra_meta,
+                        native_probs=native_probs,
                     )
                 )
                 view[model_name] = {
@@ -1511,6 +1712,11 @@ def run_shadow_tick(
                         "decision_state": str(match.get("decision_state", "")),
                         "abstain_reason": str(match.get("abstain_reason", "")),
                     },
+                    native_probs={
+                        "UP": match.get("prob_up"),
+                        "RANGE": match.get("prob_range"),
+                        "DOWN": match.get("prob_down"),
+                    },
                 )
             prediction_view[horizon] = view
 
@@ -1543,6 +1749,7 @@ def run_shadow_tick(
             "recorded_wall_epoch": effective_now,
             "tehran_session_id": str(rep_row.tehran_session_id),
             "market_status": "OPEN",
+            "run_mode": effective_run_mode,
             "bundle_id": str(asserted_bundle.bundle_id),
             "bundle_sha256": str(asserted_bundle.bundle_sha256),
             "git_commit_sha": str(asserted_bundle.git_commit_sha),
@@ -1572,11 +1779,13 @@ def run_shadow_tick(
                 last_market_status="ALREADY_RECORDED",
                 bundle=asserted_bundle,
                 notes=notes,
+                run_mode=effective_run_mode,
             )
             _refresh_latest_json(shadow_path, status, settlement)
             return {
                 "market_status": "ALREADY_RECORDED",
                 "origin_close_epoch": anchor_epoch,
+                "run_mode": effective_run_mode,
                 "settlement": settlement,
             }
         if store is not None:
@@ -1586,11 +1795,13 @@ def run_shadow_tick(
                 last_market_status="OPEN",
                 notes=notes,
             )
+            status["last_run_mode"] = effective_run_mode
             latest = {
                 "origin_close_epoch": anchor_epoch,
                 "recorded_wall_epoch": effective_now,
                 "tehran_session_id": str(rep_row.tehran_session_id),
                 "market_status": "OPEN",
+                "run_mode": effective_run_mode,
                 "bundle": {
                     "bundle_id": str(asserted_bundle.bundle_id),
                     "bundle_sha256": str(asserted_bundle.bundle_sha256),
@@ -1617,12 +1828,15 @@ def run_shadow_tick(
                 "last_market_status": "DRY_RUN",
                 "market_status": "DRY_RUN",
                 "origin_close_epoch": anchor_epoch,
+                "run_mode": effective_run_mode,
+                "last_run_mode": effective_run_mode,
                 "target_soak_sessions": TARGET_SOAK_SESSIONS,
                 "ttm_enabled": False,
             }
         return {
             "market_status": "OPEN",
             "origin_close_epoch": anchor_epoch,
+            "run_mode": effective_run_mode,
             "recorded_wall_epoch": effective_now,
             "settlement": settlement,
             "predictions": prediction_view,
@@ -1672,9 +1886,63 @@ def build_soak_status(
         status_counts[str(outcome["status"])] = (
             status_counts.get(str(outcome["status"]), 0) + 1
         )
+    # ``P0-10``: soak counters are prospective-only.  Replayed historical ticks
+    # are tracked separately and can never inflate readiness.
+    cycle_by_origin: dict[int, dict[str, Any]] = {}
+    replay_origins: set[int] = set()
+    for cycle in cycles:
+        origin = int(cycle["origin_close_epoch"])
+        mode = str(cycle.get("run_mode") or RUN_MODE_PROSPECTIVE)
+        if mode == RUN_MODE_REPLAY:
+            replay_origins.add(origin)
+            continue
+        cycle_by_origin[origin] = cycle
+    prospective_cycle_count = len(cycle_by_origin)
+    replay_cycle_count = len(replay_origins)
+    prospective_bundle_hashes = sorted(
+        {str(cycle["bundle_sha256"]) for cycle in cycle_by_origin.values()}
+    )
+    mixed_bundle_hashes = bool(
+        len(prospective_bundle_hashes) > 1
+        or (
+            bundle is not None
+            and any(
+                hash_val != bundle.bundle_sha256
+                for hash_val in prospective_bundle_hashes
+            )
+        )
+    )
+    prospective_sessions = {
+        str(cycle["tehran_session_id"])
+        for origin, cycle in cycle_by_origin.items()
+        if bundle is None
+        or (
+            str(cycle["bundle_sha256"]) == bundle.bundle_sha256
+            and str(cycle["bundle_id"]) == bundle.bundle_id
+        )
+    }
+    exact_outcomes = [item for item in outcomes if item["status"] == "EXACT"]
+    settled_prospective_sessions: set[str] = set()
+    soak_origins: set[int] = set()
+    for outcome in exact_outcomes:
+        origin = int(outcome["origin_close_epoch"])
+        cycle = cycle_by_origin.get(origin)
+        if cycle is None:
+            continue
+        if bundle is not None and (
+            str(cycle["bundle_sha256"]) != bundle.bundle_sha256
+            or str(cycle["bundle_id"]) != bundle.bundle_id
+        ):
+            continue
+        # The prediction must exist strictly before THIS horizon's target.
+        if int(cycle["recorded_wall_epoch"]) >= int(outcome["target_close_epoch"]):
+            continue
+        soak_origins.add(origin)
+        settled_prospective_sessions.add(str(cycle["tehran_session_id"]))
     sessions_by_horizon: dict[str, set[str]] = {}
-    for outcome in outcomes:
-        if outcome["status"] != "EXACT":
+    for outcome in exact_outcomes:
+        origin = int(outcome["origin_close_epoch"])
+        if origin not in soak_origins:
             continue
         horizon = str(int(outcome["horizon_minutes"]))
         sessions_by_horizon.setdefault(horizon, set()).add(
@@ -1687,6 +1955,53 @@ def build_soak_status(
     min_independent = (
         min(independent_sessions.values()) if independent_sessions else 0
     )
+    score_lookup = {
+        (
+            int(score["origin_close_epoch"]),
+            int(score["horizon_minutes"]),
+            str(score["model_name"]),
+        )
+        for score in scores
+    }
+    models_by_origin_horizon: dict[tuple[int, int], set[str]] = {}
+    for outcome in exact_outcomes:
+        origin = int(outcome["origin_close_epoch"])
+        if origin not in soak_origins:
+            continue
+        horizon = int(outcome["horizon_minutes"])
+        models_by_origin_horizon[(origin, horizon)] = {
+            str(prediction["model_name"])
+            for prediction in store.fetch_predictions(origin, horizon)
+        }
+    complete_valid_prospective_anchor_count = 0
+    fully_paired_by_horizon: dict[str, int] = {str(h): 0 for h in (30, 60, 240)}
+    fully_paired_sessions_by_horizon: dict[str, set[str]] = {
+        str(h): set() for h in (30, 60, 240)
+    }
+    for outcome in exact_outcomes:
+        origin = int(outcome["origin_close_epoch"])
+        horizon = int(outcome["horizon_minutes"])
+        if origin not in soak_origins:
+            continue
+        models = models_by_origin_horizon.get((origin, horizon), set())
+        if MODEL_V32 not in models:
+            continue
+        complete_valid_prospective_anchor_count += 1
+        fully_paired = all(
+            name in models and (origin, horizon, name) in score_lookup
+            for name in COMPARATOR_MODEL_NAMES
+        )
+        if fully_paired:
+            key = str(horizon)
+            fully_paired_by_horizon[key] = fully_paired_by_horizon.get(key, 0) + 1
+            fully_paired_sessions_by_horizon.setdefault(key, set()).add(
+                str(outcome["tehran_session_id"])
+            )
+    fully_paired_sessions = {
+        horizon: len(sessions)
+        for horizon, sessions in sorted(fully_paired_sessions_by_horizon.items())
+    }
+    fully_paired_anchor_count = int(sum(fully_paired_by_horizon.values()))
     latencies = [float(cycle["incremental_inference_ms"]) for cycle in cycles]
     percentiles = {
         "p50_ms": compute_percentile(latencies, 0.5) if latencies else None,
@@ -1740,8 +2055,13 @@ def build_soak_status(
     )
     ready = bool(
         comparators_present
+        and not mixed_bundle_hashes
         and all(
             independent_sessions.get(str(horizon), 0) >= int(target_sessions)
+            for horizon in (30, 60, 240)
+        )
+        and all(
+            fully_paired_sessions.get(str(horizon), 0) >= int(target_sessions)
             for horizon in (30, 60, 240)
         )
     )
@@ -1755,6 +2075,23 @@ def build_soak_status(
         "min_independent_sessions_settled": int(min_independent),
         "target_soak_sessions": int(target_sessions),
         "open_cycles_logged": int(len(cycles)),
+        "prospective_cycle_count": int(prospective_cycle_count),
+        "replay_cycle_count": int(replay_cycle_count),
+        "prospective_bundle_hashes": prospective_bundle_hashes,
+        "mixed_bundle_hashes": mixed_bundle_hashes,
+        "prospective_session_count": int(len(prospective_sessions)),
+        "prospective_sessions_settled": sorted(settled_prospective_sessions),
+        "settled_prospective_session_count": int(len(settled_prospective_sessions)),
+        "complete_valid_prospective_anchor_count": int(
+            complete_valid_prospective_anchor_count
+        ),
+        "fully_paired_prospective_anchor_count": int(fully_paired_anchor_count),
+        "fully_paired_prospective_anchor_count_by_horizon": {
+            str(key): int(value) for key, value in sorted(fully_paired_by_horizon.items())
+        },
+        "fully_paired_prospective_sessions_by_horizon": {
+            str(key): int(value) for key, value in sorted(fully_paired_sessions.items())
+        },
         "settled_exact_count": int(status_counts.get("EXACT", 0)),
         "settled_late_excluded_count": int(status_counts.get("LATE_EXCLUDED", 0)),
         "settled_missing_count": int(status_counts.get("MISSING", 0)),
@@ -1787,10 +2124,13 @@ def _write_status_file(
     last_market_status: str,
     bundle: LoadedStagingBundle | None = None,
     notes: Sequence[str] | None = None,
+    run_mode: str | None = None,
 ) -> dict[str, Any]:
     status = build_soak_status(
         store, bundle, last_market_status=last_market_status, notes=notes
     )
+    if run_mode is not None:
+        status["last_run_mode"] = str(run_mode)
     _write_json_atomic(shadow_path / "v32_shadow_soak_status.json", status)
     return status
 
@@ -1907,22 +2247,57 @@ def export_live_evidence_bundle(
     finally:
         store.close()
     grouped: dict[tuple[int, int], dict[str, dict[str, Any]]] = {}
+    prospective_cycles_by_origin: dict[int, dict[str, Any]] = {}
+    bundle_hashes: set[str] = set()
+    for cycle in cycles:
+        if str(cycle.get("run_mode") or RUN_MODE_PROSPECTIVE) != RUN_MODE_PROSPECTIVE:
+            continue
+        prospective_cycles_by_origin[int(cycle["origin_close_epoch"])] = cycle
+        bundle_hashes.add(str(cycle["bundle_sha256"]))
+        if (
+            str(cycle["bundle_sha256"]) != bundle.bundle_sha256
+            or str(cycle["bundle_id"]) != bundle.bundle_id
+        ):
+            raise ValueError(
+                "prospective cycles do not match the staged bundle "
+                f"{bundle.bundle_id}/{bundle.bundle_sha256}"
+            )
+    if not prospective_cycles_by_origin:
+        raise ValueError(
+            "no PROSPECTIVE shadow cycles exist; replayed history can never be "
+            "exported as live soak evidence"
+        )
+    if len(bundle_hashes) > 1:
+        raise ValueError(
+            "mixed bundle hashes across prospective cycles: "
+            f"{sorted(bundle_hashes)}"
+        )
     for prediction in exact_predictions:
         key = (
             int(prediction["origin_close_epoch"]),
             int(prediction["horizon_minutes"]),
         )
+        cycle = prospective_cycles_by_origin.get(key[0])
+        if cycle is None:
+            continue
+        if int(cycle["recorded_wall_epoch"]) >= int(prediction["target_close_epoch"]):
+            continue
         grouped.setdefault(key, {})[str(prediction["model_name"])] = prediction
     complete = [
         key
         for key, models in sorted(grouped.items())
         if MODEL_V32 in models
         and all(name in models for name in COMPARATOR_MODEL_NAMES)
+        and all(
+            (key[0], key[1], name) in score_lookup
+            for name in (MODEL_V32, *COMPARATOR_MODEL_NAMES)
+        )
     ]
     if not complete:
         raise ValueError(
-            "no EXACT settled anchor carries V3.2 plus all five comparators "
-            f"{COMPARATOR_MODEL_NAMES}; refusing to export incomplete evidence"
+            "no complete valid PROSPECTIVE EXACT anchor carries V3.2 plus all "
+            f"five scored comparators {COMPARATOR_MODEL_NAMES}; refusing to "
+            "export incomplete evidence"
         )
     candidates: list[HoldoutAnchorRecord] = []
     comparators: dict[str, list[HoldoutAnchorRecord]] = {

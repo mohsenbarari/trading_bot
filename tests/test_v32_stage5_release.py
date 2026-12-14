@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import random
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -1617,6 +1618,289 @@ class V32Stage5HarnessProfileTests(unittest.TestCase):
         self.assertEqual(process.returncode, 1, process.stdout + process.stderr)
         self.assertIn("EVIDENCE_BUNDLE_NOT_FOUND", process.stdout)
         self.assertIn("RELEASE PROFILE BLOCKED", process.stdout)
+
+
+class V32Stage5LedgerDigestTests(unittest.TestCase):
+    """``P0-11`` read-only ledger digest + release-gate integration."""
+
+    @staticmethod
+    def _ledger_anchors(sessions: int = 2) -> list[release.HoldoutAnchorRecord]:
+        anchors = []
+        for horizon in (30, 60, 240):
+            for session in range(sessions):
+                anchors.append(
+                    make_anchor(
+                        anchor_id=f"ledger-{horizon}-{session:03d}",
+                        horizon=horizon,
+                        session=f"sess-{session:03d}",
+                        cluster=f"ledger-cluster-{horizon}-{session:03d}",
+                        origin=HOLDOUT_START + session * 86400 + 60,
+                        realized_return_bps=40.0,
+                        realized_class="UP",
+                    )
+                )
+        return anchors
+
+    def _bundle(self, anchors, **overrides) -> release.LiveEvidenceBundle:
+        return valid_bundle(
+            candidate_anchors=tuple(anchors),
+            comparator_anchors_by_name=comparators_for(anchors),
+            **overrides,
+        )
+
+    @staticmethod
+    def _write_ledger(
+        path: Path,
+        anchors,
+        *,
+        run_modes: dict[int, str] | None = None,
+        bundle_hashes: dict[int, str] | None = None,
+        recorded_wall: dict[int, int] | None = None,
+        actual_shift: dict[int, float] | None = None,
+    ) -> Path:
+        from core.market_intelligence.pod_v32_training.shadow_runner import (
+            ShadowLedgerStore,
+        )
+
+        run_modes = run_modes or {}
+        bundle_hashes = bundle_hashes or {}
+        recorded_wall = recorded_wall or {}
+        actual_shift = actual_shift or {}
+        store = ShadowLedgerStore(path)
+        seen_origins: set[int] = set()
+        for anchor in anchors:
+            origin = int(anchor.origin_epoch)
+            horizon = int(anchor.horizon_minutes)
+            target = origin + horizon * 60
+            if origin not in seen_origins:
+                seen_origins.add(origin)
+                store._conn.execute(
+                    "INSERT INTO shadow_cycles VALUES (" + ",".join(["?"] * 23) + ")",
+                    (
+                        origin,
+                        recorded_wall.get(origin, origin),
+                        str(anchor.tehran_session_id),
+                        "OPEN",
+                        run_modes.get(origin, "PROSPECTIVE"),
+                        "bundle-live-valid",
+                        bundle_hashes.get(origin, "a" * 64),
+                        "a" * 40,
+                        float(anchor.realized_abshodeh_toman),
+                        float(anchor.realized_abshodeh_toman),
+                        4400.0,
+                        float(anchor.realized_abshodeh_toman),
+                        10.0,
+                        1,
+                        "CALM_RANGE",
+                        12,
+                        8.0,
+                        22.0,
+                        210.0,
+                        0.0,
+                        0.0,
+                        0,
+                        "{}",
+                    ),
+                )
+            store._conn.execute(
+                "INSERT INTO shadow_outcomes (origin_close_epoch, horizon_minutes, "
+                "target_close_epoch, tehran_session_id, status, settled_wall_epoch, "
+                "actual_abshodeh_toman, realized_r_a_bps, realized_r_x_bps, "
+                "realized_r_h_bps, realized_delta_b_bps, realized_class) "
+                "VALUES (?, ?, ?, ?, 'EXACT', ?, ?, 40.0, 20.0, 15.0, 5.0, 'UP')",
+                (
+                    origin,
+                    horizon,
+                    target,
+                    str(anchor.tehran_session_id),
+                    target,
+                    float(anchor.realized_abshodeh_toman)
+                    + float(actual_shift.get(origin, 0.0)),
+                ),
+            )
+            store._conn.execute(
+                "INSERT INTO shadow_predictions VALUES (?, ?, 'V3.2', ?, ?, "
+                "'XAU_OPEN', 1, -25.0, -8.0, 0.0, 6.0, 20.0, 12.0, ?, "
+                "0.55, 0.30, 0.15, -25.0, -8.0, 0.0, 6.0, 20.0, 12.0, ?, "
+                "0.55, 0.30, 0.15, 'stage1', 0.0, 0.0, 0.0, '[]', '{}')",
+                (
+                    origin,
+                    horizon,
+                    target,
+                    str(anchor.tehran_session_id),
+                    float(anchor.realized_abshodeh_toman),
+                    float(anchor.realized_abshodeh_toman),
+                ),
+            )
+        store._conn.commit()
+        store.close()
+        return path
+
+    @staticmethod
+    def _expected_digest(path: Path) -> str:
+        connection = sqlite3.connect(str(path))
+        try:
+            connection.row_factory = sqlite3.Row
+            predictions = [
+                dict(row) for row in connection.execute(release.LEDGER_PREDICTIONS_QUERY)
+            ]
+            outcomes = [
+                dict(row) for row in connection.execute(release.LEDGER_OUTCOMES_QUERY)
+            ]
+        finally:
+            connection.close()
+        canonical = json.dumps(
+            {
+                "predictions": sorted(
+                    predictions,
+                    key=lambda row: (
+                        int(row["origin_close_epoch"]),
+                        int(row["horizon_minutes"]),
+                        str(row["model_name"]),
+                    ),
+                ),
+                "outcomes": sorted(
+                    outcomes,
+                    key=lambda row: (
+                        int(row["origin_close_epoch"]),
+                        int(row["horizon_minutes"]),
+                    ),
+                ),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        )
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    def test_verify_ledger_digest_clean_and_mismatch(self) -> None:
+        anchors = self._ledger_anchors()
+        bundle = self._bundle(anchors)
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = self._write_ledger(Path(directory) / "ledger.sqlite3", anchors)
+            digest = self._expected_digest(ledger)
+            self.assertEqual(
+                release.verify_ledger_digest(
+                    ledger, expected_digest=digest, bundle=bundle
+                ),
+                (),
+            )
+            self.assertEqual(
+                release.verify_ledger_digest(
+                    ledger, expected_digest="0" * 64, bundle=bundle
+                ),
+                (release.LEDGER_VIOLATION_DIGEST_MISMATCH,),
+            )
+            self.assertEqual(
+                release.verify_ledger_digest(Path(directory) / "missing.sqlite3"),
+                (release.LEDGER_VIOLATION_NOT_FOUND,),
+            )
+
+    def test_verify_ledger_digest_detects_non_prospective_anchors(self) -> None:
+        anchors = self._ledger_anchors()
+        bundle = self._bundle(anchors)
+        replay_origin = int(anchors[0].origin_epoch)
+        late_origin = int(anchors[0].origin_epoch) + 86400
+        with tempfile.TemporaryDirectory() as directory:
+            replay = self._write_ledger(
+                Path(directory) / "replay.sqlite3",
+                anchors,
+                run_modes={replay_origin: "REPLAY"},
+            )
+            # A replayed historical cycle can never anchor live-soak evidence.
+            self.assertEqual(
+                release.verify_ledger_digest(replay, bundle=bundle),
+                (release.LEDGER_VIOLATION_NON_PROSPECTIVE,),
+            )
+            late = self._write_ledger(
+                Path(directory) / "late.sqlite3",
+                anchors,
+                recorded_wall={
+                    late_origin: late_origin + 240 * 60 + 60,
+                },
+            )
+            # A prospective cycle recorded at/after its target is a backfill.
+            self.assertEqual(
+                release.verify_ledger_digest(late, bundle=bundle),
+                (release.LEDGER_VIOLATION_NON_PROSPECTIVE,),
+            )
+
+    def test_verify_ledger_digest_detects_mixed_hashes_and_anchor_mismatch(self) -> None:
+        anchors = self._ledger_anchors()
+        bundle = self._bundle(anchors)
+        first_origin = int(anchors[0].origin_epoch)
+        second_origin = first_origin + 86400
+        with tempfile.TemporaryDirectory() as directory:
+            mixed = self._write_ledger(
+                Path(directory) / "mixed.sqlite3",
+                anchors,
+                bundle_hashes={second_origin: "b" * 64},
+            )
+            self.assertEqual(
+                release.verify_ledger_digest(mixed, bundle=bundle),
+                (release.LEDGER_VIOLATION_MIXED_BUNDLE_HASH,),
+            )
+            shifted = self._write_ledger(
+                Path(directory) / "shifted.sqlite3",
+                anchors,
+                actual_shift={first_origin: 5.0},
+            )
+            self.assertEqual(
+                release.verify_ledger_digest(shifted, bundle=bundle),
+                (release.LEDGER_VIOLATION_ANCHOR_MISMATCH,),
+            )
+
+    def test_release_gate_surfaces_ledger_violations(self) -> None:
+        anchors = self._ledger_anchors(sessions=3)
+        origins = sorted({int(anchor.origin_epoch) for anchor in anchors})
+        replay_origin, shifted_origin, other_hash_origin = origins
+        # The default bundle digest is ``"b" * 64``, which cannot match the
+        # recomputed ledger digest, so the gate must report the mismatch.
+        bundle = self._bundle(anchors)
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = self._write_ledger(
+                Path(directory) / "gate_ledger.sqlite3",
+                anchors,
+                run_modes={replay_origin: "REPLAY"},
+                bundle_hashes={
+                    shifted_origin: "b" * 64,
+                    other_hash_origin: "c" * 64,
+                },
+                actual_shift={shifted_origin: 5.0},
+            )
+            verdict = release.evaluate_release_gate(
+                bundle,
+                owner_approval=owner_approval_for(bundle),
+                ledger_path=ledger,
+            )
+            ledger_summary = verdict.summary["ledger"]
+            self.assertTrue(ledger_summary["verified"])
+            self.assertEqual(ledger_summary["ledger_path"], str(ledger))
+            for code in (
+                release.LEDGER_VIOLATION_DIGEST_MISMATCH,
+                release.LEDGER_VIOLATION_NON_PROSPECTIVE,
+                release.LEDGER_VIOLATION_MIXED_BUNDLE_HASH,
+                release.LEDGER_VIOLATION_ANCHOR_MISMATCH,
+            ):
+                self.assertIn(code, ledger_summary["violations"])
+                self.assertIn(code, verdict.violations)
+            self.assertFalse(verdict.passed)
+
+    def test_release_gate_can_record_ledger_without_failing_on_it(self) -> None:
+        anchors = self._ledger_anchors()
+        bundle = self._bundle(anchors)
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = self._write_ledger(Path(directory) / "ledger.sqlite3", anchors)
+            verdict = release.evaluate_release_gate(
+                bundle,
+                owner_approval=owner_approval_for(bundle),
+                ledger_path=ledger,
+                verify_ledger=False,
+            )
+            self.assertFalse(verdict.summary["ledger"]["verified"])
+            self.assertNotIn(
+                release.LEDGER_VIOLATION_DIGEST_MISMATCH, verdict.violations
+            )
 
 
 if __name__ == "__main__":

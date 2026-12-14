@@ -1036,5 +1036,231 @@ class ExportEvidenceTests(unittest.TestCase):
             self.assertIn("OWNER_PROMOTION_NOT_AUTHORIZED", verdict.violations)
 
 
+class ProspectiveIntegrityRegressionTests(unittest.TestCase):
+    """``P0-08``/``P0-09``/``P0-10`` regressions."""
+
+    ORIGIN = 1796825000
+
+    @staticmethod
+    def _build_v31_production_ledger(
+        path: Path,
+        *,
+        origin: int,
+        origin_px: float,
+        target_shift: int = 0,
+    ) -> Path:
+        connection = sqlite3.connect(str(path))
+        connection.execute(
+            "CREATE TABLE eval_ticks (tick_epoch INTEGER NOT NULL, "
+            "origin_bar_epoch INTEGER NOT NULL, horizon TEXT NOT NULL, "
+            "target_epoch INTEGER NOT NULL, origin_abshodeh_toman REAL NOT NULL)"
+        )
+        connection.execute(
+            "CREATE TABLE eval_branch_predictions (tick_epoch INTEGER, "
+            "branch_id TEXT, horizon TEXT, p10_bps REAL, p50_bps REAL, "
+            "p90_bps REAL, prob_up REAL, prob_range REAL, prob_down REAL, "
+            "decision_state TEXT, abstain_reason TEXT)"
+        )
+        levels = {
+            "30m": (-20.0, 3.0, 26.0),
+            "60m": (-35.0, 7.0, 50.0),
+            "240m": (-80.0, 12.0, 110.0),
+        }
+        probs = {
+            "30m": (0.61, 0.27, 0.12),
+            "60m": (0.52, 0.33, 0.15),
+            "240m": (0.44, 0.31, 0.25),
+        }
+        tick_epoch = int(origin) + 272
+        for horizon, label_minutes in (("30m", 30), ("60m", 60), ("240m", 240)):
+            connection.execute(
+                "INSERT INTO eval_ticks VALUES (?, ?, ?, ?, ?)",
+                (
+                    tick_epoch,
+                    int(origin),
+                    horizon,
+                    int(origin) + label_minutes * 60 + int(target_shift),
+                    float(origin_px),
+                ),
+            )
+            p10, p50, p90 = levels[horizon]
+            up, mid, down = probs[horizon]
+            connection.execute(
+                "INSERT INTO eval_branch_predictions VALUES "
+                "(?, 'quant_core_4a', ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', '')",
+                (tick_epoch, horizon, p10, p50, p90, up, mid, down),
+            )
+        connection.commit()
+        connection.close()
+        return path
+
+    def test_v31_live_match_requires_production_schema_identity(self) -> None:
+        from core.market_intelligence.pod_v32_training.shadow_runner import (
+            _load_v31_live_match,
+        )
+
+        origin_px = 110_000_000.0
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ledger = self._build_v31_production_ledger(
+                root / "v31_full.sqlite3", origin=self.ORIGIN, origin_px=origin_px
+            )
+            # ``P0-08``: tick_epoch == origin_bar_epoch + 272 still pairs by the
+            # authoritative origin bar, not by the tick clock.
+            matches = _load_v31_live_match(
+                ledger, self.ORIGIN, origin_abshodeh_toman=origin_px
+            )
+            self.assertEqual(sorted(matches), [30, 60, 240])
+            self.assertEqual(matches[30]["prob_up"], 0.61)
+            self.assertEqual(matches[30]["prob_range"], 0.27)
+            self.assertEqual(matches[30]["prob_down"], 0.12)
+            self.assertEqual(matches[60]["p50_bps"], 7.0)
+            self.assertEqual(matches[240]["p50_bps"], 12.0)
+
+            wrong_px = self._build_v31_production_ledger(
+                root / "v31_wrong_px.sqlite3",
+                origin=self.ORIGIN,
+                origin_px=origin_px + 50_000.0,
+            )
+            self.assertEqual(
+                _load_v31_live_match(
+                    wrong_px, self.ORIGIN, origin_abshodeh_toman=origin_px
+                ),
+                {},
+            )
+            wrong_target = self._build_v31_production_ledger(
+                root / "v31_wrong_target.sqlite3",
+                origin=self.ORIGIN,
+                origin_px=origin_px,
+                target_shift=60,
+            )
+            self.assertEqual(
+                _load_v31_live_match(
+                    wrong_target, self.ORIGIN, origin_abshodeh_toman=origin_px
+                ),
+                {},
+            )
+
+    def test_classify_run_mode_rejects_future_and_stale_origins(self) -> None:
+        from core.market_intelligence.pod_v32_training.shadow_runner import (
+            classify_run_mode,
+        )
+
+        origin = self.ORIGIN
+        self.assertEqual(classify_run_mode(origin, origin), "PROSPECTIVE")
+        self.assertEqual(classify_run_mode(origin, origin + 1799), "PROSPECTIVE")
+        self.assertEqual(classify_run_mode(origin, origin + 1800), "REPLAY")
+        self.assertEqual(classify_run_mode(origin, origin - 1), "REPLAY")
+        # ``P0-09``: a forged future origin must never look prospective.
+        self.assertEqual(classify_run_mode(origin + 3600, origin), "REPLAY")
+
+    @staticmethod
+    def _soak_store(root: Path, *, mixed: bool):
+        from core.market_intelligence.pod_v32_training.shadow_runner import (
+            COMPARATOR_MODEL_NAMES,
+            ShadowLedgerStore,
+        )
+
+        store = ShadowLedgerStore(root / "v32_shadow_ledger.sqlite3")
+        models = ("V3.2", *COMPARATOR_MODEL_NAMES)
+        cycles = (
+            (ProspectiveIntegrityRegressionTests.ORIGIN, "S-A", "PROSPECTIVE", "sha-a"),
+            (ProspectiveIntegrityRegressionTests.ORIGIN + 86400, "S-B", "PROSPECTIVE", "sha-b" if mixed else "sha-a"),
+            # Replayed history must never inflate prospective readiness.
+            (ProspectiveIntegrityRegressionTests.ORIGIN + 2 * 86400, "S-REPLAY", "REPLAY", "sha-a"),
+        )
+        for origin, session, run_mode, bundle_sha in cycles:
+            store._conn.execute(
+                "INSERT INTO shadow_cycles VALUES (" + ",".join(["?"] * 23) + ")",
+                (
+                    origin,
+                    origin,
+                    session,
+                    "OPEN",
+                    run_mode,
+                    "bundle-v32",
+                    bundle_sha,
+                    "git-sha",
+                    110_000_000.0,
+                    110_000_000.0,
+                    4400.0,
+                    110_000_000.0,
+                    10.0,
+                    1,
+                    "CALM_RANGE",
+                    12,
+                    8.0,
+                    22.0,
+                    210.0,
+                    0.0,
+                    0.0,
+                    0,
+                    "{}",
+                ),
+            )
+            for horizon in (30, 60, 240):
+                target = origin + horizon * 60
+                store._conn.execute(
+                    "INSERT INTO shadow_outcomes (origin_close_epoch, horizon_minutes, "
+                    "target_close_epoch, tehran_session_id, status, settled_wall_epoch, "
+                    "actual_abshodeh_toman, realized_r_a_bps, realized_r_x_bps, "
+                    "realized_r_h_bps, realized_delta_b_bps, realized_class) "
+                    "VALUES (?, ?, ?, ?, 'EXACT', ?, ?, ?, ?, ?, ?, 'UP')",
+                    (origin, horizon, target, session, target, 110_000_000.0, 20.0, 10.0, 5.0, 5.0),
+                )
+                for model in models:
+                    store._conn.execute(
+                        "INSERT INTO shadow_predictions VALUES (?, ?, ?, ?, ?, 'XAU_OPEN', 1, "
+                        "-25.0, -8.0, 0.0, 6.0, 20.0, 12.0, 110_000_000.0, "
+                        "0.55, 0.30, 0.15, -25.0, -8.0, 0.0, 6.0, 20.0, 12.0, "
+                        "110_000_000.0, 0.55, 0.30, 0.15, 'stage1', 0.0, 0.0, 0.0, "
+                        "'[]', '{}')",
+                        (origin, horizon, model, target, session),
+                    )
+                    store._conn.execute(
+                        "INSERT INTO shadow_scores VALUES (?, ?, ?, ?, ?, 100.0, 100.0, "
+                        "40.0, 40.0, 25.0, 25.0, 1, 1, 0.1, 0.1)",
+                        (origin, horizon, model, session, target),
+                    )
+        store._conn.commit()
+        return store
+
+    def test_build_soak_status_ignores_replay_and_blocks_mixed_hashes(self) -> None:
+        from core.market_intelligence.pod_v32_training.shadow_runner import (
+            build_soak_status,
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            unmixed = self._soak_store(Path(directory) / "unmixed", mixed=False)
+            try:
+                status = build_soak_status(unmixed, target_sessions=2)
+            finally:
+                unmixed.close()
+            self.assertEqual(status["prospective_cycle_count"], 2)
+            self.assertEqual(status["replay_cycle_count"], 1)
+            self.assertEqual(
+                status["independent_sessions_settled"], {"30": 2, "60": 2, "240": 2}
+            )
+            self.assertEqual(status["min_independent_sessions_settled"], 2)
+            self.assertEqual(
+                status["fully_paired_prospective_sessions_by_horizon"],
+                {"30": 2, "60": 2, "240": 2},
+            )
+            self.assertEqual(status["fully_paired_prospective_anchor_count"], 6)
+            self.assertFalse(status["mixed_bundle_hashes"])
+            self.assertTrue(status["ready_for_release_gate"])
+
+            mixed = self._soak_store(Path(directory) / "mixed", mixed=True)
+            try:
+                mixed_status = build_soak_status(mixed, target_sessions=2)
+            finally:
+                mixed.close()
+            self.assertEqual(mixed_status["prospective_bundle_hashes"], ["sha-a", "sha-b"])
+            self.assertTrue(mixed_status["mixed_bundle_hashes"])
+            self.assertFalse(mixed_status["ready_for_release_gate"])
+            # Replay cycles can never change the prospective session counts.
+            self.assertEqual(mixed_status["min_independent_sessions_settled"], 2)
+
+
 if __name__ == "__main__":
     unittest.main()

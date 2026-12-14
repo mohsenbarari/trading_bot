@@ -2743,7 +2743,9 @@ def _suite_note(
 
 
 def run_full_profile(
-    evidence_bundle: str | None = None, owner_approval: str | None = None
+    evidence_bundle: str | None = None,
+    owner_approval: str | None = None,
+    ledger_path: str | None = None,
 ) -> int:
     notes: list[tuple[str, bool]] = []
     all_suites_ok = True
@@ -2791,7 +2793,9 @@ def run_full_profile(
         )
         return 1
     verdict = v32_release.evaluate_release_gate_from_path(
-        Path(evidence_bundle), owner_approval_path=Path(owner_approval)
+        Path(evidence_bundle),
+        owner_approval_path=Path(owner_approval),
+        ledger_path=Path(ledger_path) if ledger_path is not None else None,
     )
     print(f"\nEvidence bundle: {evidence_bundle}")
     print(f"Owner approval: {owner_approval}")
@@ -2827,6 +2831,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="path to a detached JSON OwnerPromotionApproval for the release gate",
     )
+    parser.add_argument(
+        "--ledger-path",
+        default=None,
+        help=(
+            "path to the read-only shadow ledger whose digest/integrity is "
+            "recomputed by the release gate (P0-11)"
+        ),
+    )
     return parser
 
 
@@ -2838,7 +2850,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.profile == "self-test":
         return run_self_test()
     return run_full_profile(
-        evidence_bundle=args.evidence_bundle, owner_approval=args.owner_approval
+        evidence_bundle=args.evidence_bundle,
+        owner_approval=args.owner_approval,
+        ledger_path=args.ledger_path,
     )
 
 

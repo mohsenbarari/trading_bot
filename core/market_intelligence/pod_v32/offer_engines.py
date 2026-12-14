@@ -730,7 +730,12 @@ def _prepare_engine_a_rows(
         else:
             spread_bps = 0.0
             inverted = False
-        ending = int(round(price)) % 10
+        # ``P0-03``: parity with ``bubble_lab_tape.digit_bucket`` -- the coded
+        # ending is the Toman *thousands* digit ``0..9`` of the rounded price,
+        # never the raw Toman unit digit.
+        rounded_price = int(round(price))
+        digit_bucket = (rounded_price % 100_000) // 1_000
+        ending = digit_bucket % 10
         rows.append(
             _EngineARow(
                 epoch=seconds,
@@ -911,7 +916,10 @@ def _bucket_share(rows: Sequence[_EngineARow], bucket: int) -> float:
 
 
 def _nonround_share(rows: Sequence[_EngineARow], threshold: int) -> float:
-    return _share(rows, lambda row: row.qty_code % threshold != 0)
+    # ``P0-03``: ``threshold`` is expressed in *thousands of Toman* (100/50/10/5
+    # -> 100k/50k/10k/5k) and rewarded against the rounded price, not the qty.
+    step = int(threshold) * 1_000
+    return _share(rows, lambda row: (int(round(row.price)) % step) != 0)
 
 
 def _submarket_share(rows: Sequence[_EngineARow], names: tuple[str, ...]) -> float:
@@ -1155,10 +1163,16 @@ def _relational_features(rows: Sequence[_EngineARow]) -> dict[str, float]:
         ]
     )
     values["coded_10k_signed_64"] = _mean(
-        [row.sign * (1.0 if row.qty_code % 10 == 0 else 0.0) for row in tail64]
+        [
+            row.sign * (1.0 if int(round(row.price)) % 10_000 != 0 else 0.0)
+            for row in tail64
+        ]
     )
     values["coded_100k_signed_64"] = _mean(
-        [row.sign * (1.0 if row.qty_code % 100 == 0 else 0.0) for row in tail64]
+        [
+            row.sign * (1.0 if int(round(row.price)) % 100_000 != 0 else 0.0)
+            for row in tail64
+        ]
     )
     values["dup5s_signed_32"] = _mean(
         [row.sign * (1.0 if row.dt <= 5 else 0.0) for row in tail32]
@@ -1685,7 +1699,9 @@ def _engine_b_channel_row(
     )
     gap = row.gap if row.gap is not None else 0.0
     g0 = row.g0 if row.g0 is not None else gap
-    price_tail = int(round(row.price)) % 100
+    # ``P0-03``: exact parity with ``bubble_lab_tape.digit_bucket``.
+    rounded_price = int(round(row.price))
+    digit_bucket = (rounded_price % 100_000) // 1_000
     return (
         _clip(math.log1p(max(0, dt)) / _LOG_INTERARRIVAL_SCALE, 0.0, 1.0),
         _clip(
@@ -1702,10 +1718,12 @@ def _engine_b_channel_row(
         if row.submarket in ("TOMMORROW", "TOMORROW") and row.paper_kind == "PAPER_NORMAL"
         else 0.0,
         1.0 if (row.burst and index > 0) else 0.0,
-        1.0 if row.ending % 2 == 1 else 0.0,
-        1.0 if (row.sign == -1 and 80 <= price_tail <= 90) else 0.0,
-        1.0 if (row.sign == 1 and 30 <= price_tail <= 60) else 0.0,
-        1.0 if row.qty_code % 5 != 0 else 0.0,
+        1.0 if (rounded_price % 50_000) != 0 else 0.0,
+        1.0 if (row.sign == -1 and 80 <= digit_bucket < 100) else 0.0,
+        1.0
+        if (row.sign == 1 and 30 <= digit_bucket < 70 and digit_bucket != 50)
+        else 0.0,
+        1.0 if (rounded_price % 10_000) == 5_000 else 0.0,
         1.0 if row.state_curr == "CROSS" else 0.0,
         1.0 if log_return_bps > 5.0 else 0.0,
         1.0 if log_return_bps < -5.0 else 0.0,

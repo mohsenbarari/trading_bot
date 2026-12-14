@@ -304,16 +304,77 @@ def main(argv: list[str] | None = None) -> int:
 
     leakage: dict[str, object] = {"purging": purging}
     if args.verify_leakage or args.full_run:
-        sample_anchors = dev_anchors[: min(8, len(dev_anchors))]
+        # ``P1-05``: up to two balanced anchors from EACH Dev fold W1..W6.
+        anchors_by_session: dict[str, set[int]] = {}
+        for row in dataset.rows:
+            if row.tehran_session_id in dev_sessions:
+                anchors_by_session.setdefault(row.tehran_session_id, set()).add(
+                    int(row.origin_close_epoch)
+                )
+        sample_anchors: list[int] = []
+        for fold in plan.folds:
+            picked = 0
+            for session in fold.val_sessions:
+                for anchor in sorted(anchors_by_session.get(session, ())):
+                    if anchor in sample_anchors:
+                        continue
+                    sample_anchors.append(anchor)
+                    picked += 1
+                    if picked >= 2:
+                        break
+                if picked >= 2:
+                    break
+        sample_anchors = sample_anchors[:12]
+        from core.market_intelligence.pod_v32_training.brain_4a_and_eval import (
+            verify_missing_horizon_label_invariance,
+        )
         from core.market_intelligence.pod_v32_training.offer_features_fast import (
             load_offers_frame,
         )
 
         frame = load_offers_frame()
+        leakage["sample_anchors"] = sample_anchors
         leakage["offer_engine_parity"] = verify_engine_parity(frame, sample_anchors)
-        leakage["future_label_invariance"] = verify_future_label_invariance(
-            dataset, dev_offer, workers=args.workers
+        holdout_anchors = sorted(
+            {
+                row.origin_close_epoch
+                for row in dataset.rows
+                if row.tehran_session_id in set(plan.holdout_sessions)
+            }
         )
+        leakage_offer = build_offer_feature_tensors(
+            sorted(set(dev_anchors) | set(holdout_anchors)),
+            workers=args.workers,
+            staging_dir=staging,
+        )
+        future_label_by_horizon = {
+            str(horizon): verify_future_label_invariance(
+                dataset,
+                leakage_offer,
+                workers=args.workers,
+                horizon_minutes=horizon,
+            )
+            for horizon in (30, 60, 240)
+        }
+        leakage["future_label_invariance_by_horizon"] = future_label_by_horizon
+        leakage["future_label_invariance"] = {
+            "max_abs_pred_diff": max(
+                float(report["max_abs_pred_diff"])
+                for report in future_label_by_horizon.values()
+            ),
+            "by_horizon": future_label_by_horizon,
+        }
+        missing_horizon = verify_missing_horizon_label_invariance(
+            dataset,
+            leakage_offer,
+            grid,
+            artifacts=artifacts,
+            workers=args.workers,
+            n_paths=args.n_paths,
+        )
+        assert float(missing_horizon["max_abs_p50_diff_30m"]) == 0.0, missing_horizon
+        assert float(missing_horizon["max_abs_p50_diff_60m"]) == 0.0, missing_horizon
+        leakage["missing_horizon_label_invariance"] = missing_horizon
     _write_json_atomic(staging / "leakage_audit.json", leakage)
 
     staging_bundle = staging / "staging_bundle"

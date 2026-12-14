@@ -4416,11 +4416,19 @@ class PodV32TimelineTests(unittest.TestCase):
             self.assertEqual(statuses[c_d], ("pending", "PENDING"))
 
             matured = [p for p in v32_pts if p["status"] == "matured"][0]
-            # OHLCV 0-Toman parity overrides the (stale) ledger actual.
-            self.assertEqual(matured["actual_abshodeh_toman"], closed_px)
+            # The ledger settlement price stays authoritative; the OHLCV close is
+            # exposed only as a signed revision so MAE/skill remain 100%
+            # consistent with the shadow_scores Energy/Winkler metrics.
+            ledger_settlement = int(round(origin * 1.0018))
+            self.assertEqual(matured["actual_abshodeh_toman"], ledger_settlement)
+            self.assertEqual(matured["ohlcv_actual_abshodeh_toman"], closed_px)
+            self.assertEqual(
+                matured["actual_price_revision_toman"],
+                closed_px - ledger_settlement,
+            )
             self.assertEqual(
                 matured["price_error_toman"],
-                closed_px - matured["pred_abshodeh_toman"],
+                ledger_settlement - matured["pred_abshodeh_toman"],
             )
             self.assertEqual(matured["xau_p50_bps"], 2.0)
             self.assertEqual(matured["herat_p50_bps"], 6.0)
@@ -4456,16 +4464,18 @@ class PodV32TimelineTests(unittest.TestCase):
             self.assertEqual(sb["missing_count"], 1)
             self.assertEqual(sb["distinct_sessions_in_window"], 4)
             # MAE / Winkler / Coverage / Energy reflect the single EXACT row only.
-            self.assertEqual(
-                sb["v32_mae_toman"],
-                int(round(abs(closed_px - matured["pred_abshodeh_toman"]))),
-            )
+            raw_v32_err = abs(ledger_settlement - matured["pred_abshodeh_toman"])
+            raw_unchanged_err = abs(ledger_settlement - origin)
+            self.assertEqual(sb["v32_mae_toman"], int(round(raw_v32_err)))
             self.assertEqual(sb["v32_energy_score_bps"], 40.0)
             self.assertEqual(sb["v32_winkler_80_bps"], 25.0)
             self.assertEqual(sb["v32_coverage_80"], 1.0)
             self.assertEqual(sb["v32_brier_3class"], 0.1)
-            self.assertEqual(sb["unchanged_mae_toman"], int(round(closed_px - origin)))
-            self.assertEqual(sb["v32_skill_vs_unchanged_pct"], 66.7)
+            self.assertEqual(sb["unchanged_mae_toman"], int(round(raw_unchanged_err)))
+            self.assertEqual(
+                sb["v32_skill_vs_unchanged_pct"],
+                round(100.0 * (1.0 - raw_v32_err / raw_unchanged_err), 2),
+            )
 
             # ---- build_bubble_shadow_timeline_document integration. ----
             shadow_db = root / "shadow_ledger.sqlite3"
@@ -4489,6 +4499,69 @@ class PodV32TimelineTests(unittest.TestCase):
             self.assertIn("points", doc)
             self.assertIn("pod_models", doc)
             self.assertIn("pod_v3_models", doc)
+
+    def test_pod_v32_series_meta_labels_and_preopen_copy_match_contract(self) -> None:
+        source = (
+            Path(__file__).resolve().parents[1]
+            / "apps"
+            / "coin_rate_estimator"
+            / "live_server.py"
+        ).read_text(encoding="utf-8")
+        for label in (
+            'label: "Pod V3.2 (سایه آزمایشی)"',
+            'label: "B0_zero (حباب بدون تغییر)"',
+            'label: "H0 (اونس + حباب، بدون هرات)"',
+            'label: "X0 (هرات + حباب، بدون اونس)"',
+        ):
+            self.assertIn(label, source)
+        # Pre-open copy must name both the Tehran open and the first timer.
+        self.assertIn("۰۹:۱۵ تهران / اولین تایمر ۰۹:۲۲", source)
+
+    def test_pod_v32_soak_status_normalizes_paired_and_cycle_counters(self) -> None:
+        from core.market_intelligence.bubble_shadow_dashboard_reader import (
+            load_pod_v32_timeline_block,
+        )
+
+        now_ep = 1796825000
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ledger = root / "v32_shadow_ledger.sqlite3"
+            self._create_v32_schema(ledger)
+            soak_path = root / "v32_shadow_soak_status.json"
+            soak_path.write_text(
+                json.dumps(
+                    {
+                        "bundle_id": "bundle-v32",
+                        "bundle_sha256": "sha",
+                        "mixed_bundle_hashes": True,
+                        "prospective_cycle_count": 9,
+                        "replay_cycle_count": 4,
+                        "fully_paired_prospective_sessions_by_horizon": {
+                            "30m": 5,
+                            "60m": 4,
+                            "240m": 2,
+                            "999m": 99,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            block = load_pod_v32_timeline_block(
+                ledger,
+                soak_status_path=soak_path,
+                hours=48,
+                now_epoch=now_ep,
+            )
+            soak = block["soak_status"]
+            self.assertEqual(
+                soak["fully_paired_prospective_sessions_by_horizon"],
+                {"30m": 5, "60m": 4, "240m": 2},
+            )
+            # The strictest horizon (240m -> 2) gates the paired-session counter.
+            self.assertEqual(soak["min_paired_sessions_settled"], 2)
+            self.assertEqual(soak["prospective_cycle_count"], 9)
+            self.assertEqual(soak["replay_cycle_count"], 4)
+            self.assertTrue(soak["mixed_bundle_hashes"])
 
 if __name__ == "__main__":
     unittest.main()
