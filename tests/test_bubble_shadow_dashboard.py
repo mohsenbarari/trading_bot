@@ -3255,6 +3255,79 @@ class ComplementaryTAServerTests(_ChartsDashboardCase):
         self.assertIn("function renderPodV3Hud(", script)
         self.assertIn("spread_vs_v3", script)
 
+    def test_bubble_shadow_page_renders_independent_pod_v32_chart_panel(self) -> None:
+        page = self.live_server.render_page(
+            self.state,
+            page="bubble_shadow",
+            charts_path="/estimate/charts",
+            charts_data_path="/estimate/charts/data.json",
+            bubble_shadow_path="/estimate/bubble-shadow",
+            bubble_shadow_data_path="/estimate/bubble-shadow/data.json",
+        ).decode("utf-8")
+        # All V3.2 DOM identifiers must exist.
+        self.assertIn('id="bs-pod-v32-chart-panel"', page)
+        self.assertIn('id="bs-pod-v32-timeline-canvas"', page)
+        self.assertIn('id="bs-pod-v32-summary-badges"', page)
+        self.assertIn('id="bs-pod-v32-horizon-btns"', page)
+        self.assertIn('id="bs-pod-v32-mode-btns"', page)
+        self.assertIn('id="bs-pod-v32-chart-legend"', page)
+        self.assertIn('id="bs-pod-v32-chart-note"', page)
+        self.assertIn('id="bs-pod-v32-fade-mode-btns"', page)
+        self.assertIn('id="bs-pod-v32-preset-btns"', page)
+        self.assertIn('id="bs-pod-v32-model-pills"', page)
+        self.assertIn('id="bs-pod-v32-hud"', page)
+        self.assertIn('id="bs-pod-v32-canvas-wrap"', page)
+        self.assertIn('id="bs-pod-v32-empty"', page)
+        # Control wiring attributes.
+        self.assertIn('data-bs-pod-v32-horizon="30m"', page)
+        self.assertIn('data-bs-pod-v32-horizon="60m"', page)
+        self.assertIn('data-bs-pod-v32-horizon="240m"', page)
+        self.assertIn('data-bs-pod-v32-mode="price"', page)
+        self.assertIn('data-bs-pod-v32-mode="delta"', page)
+        self.assertIn('data-bs-pod-v32-mode="spread_vs_v32"', page)
+        self.assertIn('data-bs-pod-v32-fade="hide"', page)
+        self.assertIn('data-bs-pod-v32-fade="ghost"', page)
+        self.assertIn('data-bs-pod-v32-preset="v32_vs_baselines"', page)
+        self.assertIn('data-bs-pod-v32-preset="ablations"', page)
+        self.assertIn('data-bs-pod-v32-preset="only_v32"', page)
+        self.assertIn('data-bs-pod-v32-preset="all"', page)
+        # Placement: directly after #bs-pod-v3-chart-panel, before the grid-two tables.
+        self.assertLess(
+            page.index('id="bs-pod-v3-chart-panel"'),
+            page.index('id="bs-pod-v32-chart-panel"'),
+        )
+        self.assertLess(
+            page.index('id="bs-pod-v32-chart-panel"'),
+            page.index('class="bs-grid-two"'),
+        )
+        # Charts 1-3 must remain present and untouched.
+        self.assertIn('id="bs-timeline-canvas"', page)
+        self.assertIn('id="bs-pod-chart-panel"', page)
+        self.assertIn('id="bs-pod-v3-chart-panel"', page)
+        # V3.2 JS functions and preset wiring.
+        script = self.live_server.BUBBLE_SHADOW_JS
+        for fn in (
+            "function getPodV32Block(",
+            "function getPodV32HorizonBlock(",
+            "function getAvailablePodV32Series(",
+            "function getPodV32SeriesVal(",
+            "function buildPodV32Timeline(",
+            "function renderPodV32SummaryBadges(",
+            "function renderPodV32Legend(",
+            "function renderPodV32Pills(",
+            "function syncPodV32ControlButtons(",
+            "function renderPodV32Hud(",
+            "function drawPodV32Chart(",
+            "function renderPodV32ChartPanel(",
+        ):
+            self.assertIn(fn, script)
+        self.assertIn("POD_V32_SERIES_ORDER", script)
+        self.assertIn("POD_V32_SERIES_META", script)
+        self.assertIn("spread_vs_v32", script)
+        self.assertIn("renderPodV32ChartPanel();", script)
+        self.assertIn("drawPodV32Chart();", script)
+
+
     def test_pod_v3_timeline_block_reads_eval_ledger_and_computes_metrics(self) -> None:
         from core.market_intelligence.bubble_shadow_dashboard_reader import (
             load_pod_v3_timeline_block,
@@ -3926,6 +3999,496 @@ class ActualTapeAndLiveQuoteTests(unittest.TestCase):
             self.assertEqual(doc_full["live_abshodeh"]["price_toman"], 112_150_000)
             self.assertEqual(len(doc_full["actual_price_tape"]), 3)
 
+
+
+class PodV32TimelineTests(unittest.TestCase):
+    """Independent Pod V3.2 shadow-soak timeline block (Chart 4)."""
+
+    _MODELS = ("V3.2", "V3.1", "B0_zero", "B0_mr", "H0", "X0", "Unchanged")
+
+    @staticmethod
+    def _create_v32_schema(db_path: Path) -> None:
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS shadow_cycles (
+                    origin_close_epoch INTEGER PRIMARY KEY,
+                    recorded_wall_epoch INTEGER NOT NULL,
+                    tehran_session_id TEXT NOT NULL,
+                    market_status TEXT NOT NULL,
+                    bundle_id TEXT NOT NULL,
+                    bundle_sha256 TEXT NOT NULL,
+                    git_commit_sha TEXT NOT NULL,
+                    origin_abshodeh_toman REAL NOT NULL,
+                    origin_herat_toman REAL NOT NULL,
+                    origin_xau_usd REAL NOT NULL,
+                    origin_parity_toman REAL NOT NULL,
+                    origin_bubble_bps REAL NOT NULL,
+                    is_xau_open_origin INTEGER NOT NULL,
+                    bubble_regime_bin TEXT NOT NULL,
+                    offer_count_window INTEGER NOT NULL,
+                    incremental_inference_ms REAL NOT NULL,
+                    total_tick_ms REAL NOT NULL,
+                    rss_mb REAL NOT NULL,
+                    max_identity_err REAL NOT NULL,
+                    max_recon_err REAL NOT NULL,
+                    ttm_enabled INTEGER NOT NULL DEFAULT 0,
+                    notes_json TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS shadow_predictions (
+                    origin_close_epoch INTEGER NOT NULL,
+                    horizon_minutes INTEGER NOT NULL,
+                    model_name TEXT NOT NULL,
+                    target_close_epoch INTEGER NOT NULL,
+                    tehran_session_id TEXT NOT NULL,
+                    venue_regime TEXT NOT NULL,
+                    policy_active_call INTEGER NOT NULL,
+                    raw_p10_bps REAL NOT NULL,
+                    raw_p25_bps REAL NOT NULL,
+                    raw_p50_bps REAL NOT NULL,
+                    raw_p75_bps REAL NOT NULL,
+                    raw_p90_bps REAL NOT NULL,
+                    raw_sigma_bps REAL NOT NULL,
+                    raw_pred_toman REAL NOT NULL,
+                    raw_prob_up REAL NOT NULL,
+                    raw_prob_range REAL NOT NULL,
+                    raw_prob_down REAL NOT NULL,
+                    policy_p10_bps REAL NOT NULL,
+                    policy_p25_bps REAL NOT NULL,
+                    policy_p50_bps REAL NOT NULL,
+                    policy_p75_bps REAL NOT NULL,
+                    policy_p90_bps REAL NOT NULL,
+                    policy_sigma_bps REAL NOT NULL,
+                    policy_pred_toman REAL NOT NULL,
+                    policy_prob_up REAL NOT NULL,
+                    policy_prob_range REAL NOT NULL,
+                    policy_prob_down REAL NOT NULL,
+                    calibration_stage TEXT NOT NULL,
+                    xau_p50_bps REAL NOT NULL,
+                    herat_p50_bps REAL NOT NULL,
+                    bubble_p50_bps REAL NOT NULL,
+                    samples_json TEXT NOT NULL,
+                    meta_json TEXT NOT NULL,
+                    PRIMARY KEY (origin_close_epoch, horizon_minutes, model_name)
+                );
+                CREATE TABLE IF NOT EXISTS shadow_outcomes (
+                    origin_close_epoch INTEGER NOT NULL,
+                    horizon_minutes INTEGER NOT NULL,
+                    target_close_epoch INTEGER NOT NULL,
+                    tehran_session_id TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    settled_wall_epoch INTEGER,
+                    matched_abshodeh_close_epoch INTEGER,
+                    matched_herat_close_epoch INTEGER,
+                    matched_xau_close_epoch INTEGER,
+                    signed_lag_sec INTEGER,
+                    actual_abshodeh_toman REAL,
+                    actual_herat_toman REAL,
+                    actual_xau_usd REAL,
+                    actual_bubble_bps REAL,
+                    realized_r_a_bps REAL,
+                    realized_r_x_bps REAL,
+                    realized_r_h_bps REAL,
+                    realized_delta_b_bps REAL,
+                    realized_class TEXT,
+                    PRIMARY KEY (origin_close_epoch, horizon_minutes)
+                );
+                CREATE TABLE IF NOT EXISTS shadow_scores (
+                    origin_close_epoch INTEGER NOT NULL,
+                    horizon_minutes INTEGER NOT NULL,
+                    model_name TEXT NOT NULL,
+                    tehran_session_id TEXT NOT NULL,
+                    settled_wall_epoch INTEGER NOT NULL,
+                    abs_err_toman_raw REAL NOT NULL,
+                    abs_err_toman_policy REAL NOT NULL,
+                    energy_score_raw_bps REAL NOT NULL,
+                    energy_score_policy_bps REAL NOT NULL,
+                    winkler_80_raw_bps REAL NOT NULL,
+                    winkler_80_policy_bps REAL NOT NULL,
+                    in_band_80_raw INTEGER NOT NULL,
+                    in_band_80_policy INTEGER NOT NULL,
+                    brier_3class_raw REAL NOT NULL,
+                    brier_3class_policy REAL NOT NULL,
+                    PRIMARY KEY (origin_close_epoch, horizon_minutes, model_name)
+                );
+                """
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+    def test_pod_v32_timeline_block_handles_missing_empty_and_populated_shadow_ledger(
+        self,
+    ) -> None:
+        from core.market_intelligence.bubble_shadow_dashboard_reader import (
+            POD_V32_SERIES_ORDER,
+            load_pod_v32_timeline_block,
+        )
+
+        now_ep = 1796825000
+        origin = 100_000_000.0
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # ---- Missing ledger + soak => unavailable, empty horizons. ----
+            missing = load_pod_v32_timeline_block(
+                root / "missing_v32_ledger.sqlite3",
+                soak_status_path=root / "missing_v32_soak.json",
+                hours=48,
+                now_epoch=now_ep,
+            )
+            self.assertFalse(missing["available"])
+            self.assertFalse(missing["has_points"])
+            self.assertEqual(missing["horizons"], {})
+            self.assertEqual(missing["soak_status"], {})
+            self.assertEqual(list(missing["series_order"]), list(POD_V32_SERIES_ORDER))
+
+            # ---- Empty ledger + soak telemetry => available, no points. ----
+            empty_db = root / "empty_v32_ledger.sqlite3"
+            self._create_v32_schema(empty_db)
+            soak_path = root / "v32_shadow_soak_status.json"
+            soak_path.write_text(
+                json.dumps(
+                    {
+                        "bundle_id": "bundle-v32",
+                        "bundle_sha256": "sha",
+                        "git_commit_sha": "git",
+                        "last_market_status": "OPEN",
+                        "last_origin_close_epoch": now_ep - 600,
+                        "generated_wall_epoch": now_ep - 120,
+                        "open_cycles_logged": 7,
+                        "settled_exact_count": 0,
+                        "settled_late_excluded_count": 1,
+                        "settled_missing_count": 0,
+                        "pending_count": 7,
+                        "independent_sessions_settled": {"30": 3, "60": 3, "240": 2},
+                        "min_independent_sessions_settled": 3,
+                        "ready_for_release_gate": False,
+                        "p50_ms": 12.5,
+                        "p95_ms": 30.0,
+                        "p99_ms": 40.0,
+                        "max_rss_mb": 210.5,
+                        "max_identity_err": 0.0,
+                        "max_recon_err": 0.0,
+                        "ttm_enabled": False,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            empty = load_pod_v32_timeline_block(
+                empty_db,
+                soak_status_path=soak_path,
+                hours=48,
+                now_epoch=now_ep,
+            )
+            self.assertTrue(empty["available"])
+            self.assertFalse(empty["has_points"])
+            self.assertEqual(empty["horizons"], {})
+            self.assertEqual(empty["soak_status"]["target_soak_sessions"], 40)
+            self.assertEqual(empty["soak_status"]["min_independent_sessions_settled"], 3)
+            self.assertEqual(empty["soak_status"]["last_market_status"], "OPEN")
+            self.assertTrue(empty["soak_status"]["generated_jalali"])
+            self.assertTrue(empty["soak_status"]["last_origin_jalali"])
+            self.assertEqual(empty["soak_status"]["p99_ms"], 40.0)
+            self.assertFalse(empty["soak_status"]["ttm_enabled"])
+
+
+            # ---- Populated ledger: EXACT / PENDING / LATE_EXCLUDED / MISSING. ----
+            db = root / "v32_shadow_ledger.sqlite3"
+            ohlcv_db = root / "herat-abshodeh-ohlcv.sqlite3"
+            self._create_v32_schema(db)
+
+            tgt_a = now_ep - 600
+            c_a = now_ep - 4200
+            c_b = now_ep - 8000
+            c_c = now_ep - 10000
+            c_d = now_ep - 300
+            closed_px = 100_150_000
+
+            conn = sqlite3.connect(ohlcv_db)
+            try:
+                conn.executescript(
+                    """
+                    CREATE TABLE rollup_bars (
+                        timeframe TEXT NOT NULL, series_code TEXT NOT NULL,
+                        bar_epoch INTEGER NOT NULL, open REAL NOT NULL, high REAL NOT NULL,
+                        low REAL NOT NULL, close REAL NOT NULL, tick_count INTEGER NOT NULL,
+                        PRIMARY KEY (timeframe, series_code, bar_epoch)
+                    )
+                    """
+                )
+                conn.execute(
+                    "INSERT INTO rollup_bars VALUES ('5m', 'ABSHODEH_PAPER_TOMORROW', ?, ?, ?, ?, ?, 5)",
+                    (
+                        tgt_a - 300,
+                        float(closed_px),
+                        float(closed_px),
+                        float(closed_px),
+                        float(closed_px),
+                    ),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            conn = sqlite3.connect(db)
+            try:
+                def _ins_cycle(c_ep: int, session: str) -> None:
+                    conn.execute(
+                        "INSERT INTO shadow_cycles VALUES ("
+                        + ",".join(["?"] * 22)
+                        + ")",
+                        (
+                            c_ep,
+                            now_ep,
+                            session,
+                            "OPEN",
+                            "bundle-v32",
+                            "bundle-sha",
+                            "git-sha",
+                            origin,
+                            origin * 0.99,
+                            2650.0,
+                            origin,
+                            4.0,
+                            1,
+                            "CALM_RANGE",
+                            12,
+                            8.0,
+                            22.0,
+                            210.0,
+                            0.0,
+                            0.0,
+                            0,
+                            "{}",
+                        ),
+                    )
+
+                def _ins_preds(c_ep: int, session: str, p50_overrides: dict) -> None:
+                    target = c_ep + 3600
+                    for model in self._MODELS:
+                        p50 = float(p50_overrides.get(model, 0.0))
+                        conn.execute(
+                            "INSERT INTO shadow_predictions VALUES ("
+                            + ",".join(["?"] * 33)
+                            + ")",
+                            (
+                                c_ep,
+                                60,
+                                model,
+                                target,
+                                session,
+                                "XAU_OPEN",
+                                1,
+                                -25.0,
+                                -8.0,
+                                p50,
+                                p50 + 6.0,
+                                p50 + 20.0,
+                                12.0,
+                                origin * math.exp(p50 / 10000.0),
+                                0.55,
+                                0.30,
+                                0.15,
+                                -25.0,
+                                -8.0,
+                                p50,
+                                p50 + 6.0,
+                                p50 + 20.0,
+                                12.0,
+                                origin * math.exp(p50 / 10000.0),
+                                0.55,
+                                0.30,
+                                0.15,
+                                "stage1",
+                                2.0,
+                                6.0,
+                                4.0,
+                                "[]",
+                                "{}",
+                            ),
+                        )
+
+                def _ins_outcome(
+                    c_ep: int, status: str, matched: int | None, actual: float | None
+                ) -> None:
+                    conn.execute(
+                        "INSERT INTO shadow_outcomes VALUES ("
+                        + ",".join(["?"] * 19)
+                        + ")",
+                        (
+                            c_ep,
+                            60,
+                            c_ep + 3600,
+                            "S",
+                            status,
+                            c_ep + 3600 if status == "EXACT" else None,
+                            matched,
+                            None,
+                            None,
+                            0 if status == "EXACT" else None,
+                            actual,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            "UP" if status == "EXACT" else None,
+                        ),
+                    )
+
+
+                def _ins_scores(c_ep: int, session: str) -> None:
+                    for model in self._MODELS:
+                        conn.execute(
+                            "INSERT INTO shadow_scores VALUES ("
+                            + ",".join(["?"] * 15)
+                            + ")",
+                            (
+                                c_ep,
+                                60,
+                                model,
+                                session,
+                                c_ep + 3600,
+                                100.0,
+                                100.0,
+                                40.0,
+                                40.0,
+                                25.0,
+                                25.0,
+                                1,
+                                1,
+                                0.1,
+                                0.1,
+                            ),
+                        )
+
+                _ins_cycle(c_a, "S1")
+                _ins_cycle(c_b, "S2")
+                _ins_cycle(c_c, "S3")
+                _ins_cycle(c_d, "S4")
+
+                _ins_preds(
+                    c_a,
+                    "S1",
+                    {"V3.2": 10.0, "V3.1": 8.0, "B0_zero": 0.0, "Unchanged": 0.0},
+                )
+                _ins_preds(c_b, "S2", {"V3.2": 20.0})
+                _ins_preds(c_c, "S3", {"V3.2": 25.0})
+                _ins_preds(c_d, "S4", {"V3.2": 15.0})
+
+                _ins_outcome(c_a, "EXACT", tgt_a, origin * 1.0018)
+                _ins_outcome(c_b, "LATE_EXCLUDED", None, origin * 1.0030)
+                _ins_outcome(c_c, "MISSING", None, None)
+                _ins_outcome(c_d, "PENDING", None, None)
+
+                _ins_scores(c_a, "S1")
+                conn.commit()
+            finally:
+                conn.close()
+
+
+            block = load_pod_v32_timeline_block(
+                db,
+                soak_status_path=soak_path,
+                hours=48,
+                now_epoch=now_ep,
+                ohlcv_db_path=ohlcv_db,
+            )
+            self.assertTrue(block["available"])
+            self.assertTrue(block["has_points"])
+            self.assertEqual(list(block["series_order"]), list(POD_V32_SERIES_ORDER))
+            h60 = block["horizons"]["60m"]
+
+            v32_pts = h60["series"]["V3.2"]
+            self.assertEqual(len(v32_pts), 4)
+            statuses = {
+                p["origin_epoch"]: (p["status"], p["settlement_status"])
+                for p in v32_pts
+            }
+            self.assertEqual(statuses[c_a], ("matured", "EXACT"))
+            self.assertEqual(statuses[c_b], ("excluded", "LATE_EXCLUDED"))
+            self.assertEqual(statuses[c_c], ("excluded", "MISSING"))
+            self.assertEqual(statuses[c_d], ("pending", "PENDING"))
+
+            matured = [p for p in v32_pts if p["status"] == "matured"][0]
+            # OHLCV 0-Toman parity overrides the (stale) ledger actual.
+            self.assertEqual(matured["actual_abshodeh_toman"], closed_px)
+            self.assertEqual(
+                matured["price_error_toman"],
+                closed_px - matured["pred_abshodeh_toman"],
+            )
+            self.assertEqual(matured["xau_p50_bps"], 2.0)
+            self.assertEqual(matured["herat_p50_bps"], 6.0)
+            self.assertEqual(matured["bubble_p50_bps"], 4.0)
+            self.assertEqual(matured["calibration_stage"], "stage1")
+            self.assertEqual(matured["venue_regime"], "XAU_OPEN")
+            self.assertEqual(matured["tehran_session_id"], "S1")
+            self.assertEqual(matured["offer_count_window"], 12)
+            self.assertEqual(matured["incremental_inference_ms"], 8.0)
+            self.assertEqual(matured["bundle_id"], "bundle-v32")
+            self.assertFalse(matured["ttm_enabled"])
+            self.assertEqual(matured["signed_lag_sec"], 0)
+            self.assertLess(matured["p10_toman"], matured["pred_abshodeh_toman"])
+            self.assertGreater(matured["p90_toman"], matured["pred_abshodeh_toman"])
+
+            # Excluded rows carry predictions but no realized metrics whatsoever.
+            for c_ep, expected in ((c_b, "LATE_EXCLUDED"), (c_c, "MISSING")):
+                pt = [p for p in v32_pts if p["origin_epoch"] == c_ep][0]
+                self.assertEqual(pt["settlement_status"], expected)
+                self.assertIsNone(pt["actual_abshodeh_toman"])
+                self.assertIsNone(pt["price_error_toman"])
+                self.assertIsNone(pt["energy_score_bps"])
+                self.assertIsNone(pt["winkler_80_bps"])
+                self.assertIsNone(pt["in_band_80"])
+                self.assertIsNone(pt["brier_3class"])
+
+            sb = h60["scoreboard"]
+            self.assertEqual(sb["exact_count"], 1)
+            self.assertEqual(sb["matured_count"], 1)
+            self.assertEqual(sb["pending_count"], 1)
+            self.assertEqual(sb["excluded_count"], 2)
+            self.assertEqual(sb["late_excluded_count"], 1)
+            self.assertEqual(sb["missing_count"], 1)
+            self.assertEqual(sb["distinct_sessions_in_window"], 4)
+            # MAE / Winkler / Coverage / Energy reflect the single EXACT row only.
+            self.assertEqual(
+                sb["v32_mae_toman"],
+                int(round(abs(closed_px - matured["pred_abshodeh_toman"]))),
+            )
+            self.assertEqual(sb["v32_energy_score_bps"], 40.0)
+            self.assertEqual(sb["v32_winkler_80_bps"], 25.0)
+            self.assertEqual(sb["v32_coverage_80"], 1.0)
+            self.assertEqual(sb["v32_brier_3class"], 0.1)
+            self.assertEqual(sb["unchanged_mae_toman"], int(round(closed_px - origin)))
+            self.assertEqual(sb["v32_skill_vs_unchanged_pct"], 66.7)
+
+            # ---- build_bubble_shadow_timeline_document integration. ----
+            shadow_db = root / "shadow_ledger.sqlite3"
+            _create_shadow_db(shadow_db, now_epoch=now_ep)
+            doc = build_bubble_shadow_timeline_document(
+                {"horizon": ["60m"], "hours": ["48"]},
+                ledger_path=shadow_db,
+                now_epoch=now_ep,
+                ohlcv_db_path=ohlcv_db,
+                pod_v32_shadow_ledger_path=db,
+                pod_v32_soak_status_path=soak_path,
+            )
+            self.assertIn("pod_v32_models", doc)
+            p32 = doc["pod_v32_models"]
+            self.assertTrue(p32["has_points"])
+            self.assertEqual(len(p32["horizons"]["60m"]["series"]["V3.2"]), 4)
+            self.assertEqual(
+                p32["soak_status"]["min_independent_sessions_settled"], 3
+            )
+            # Charts 1-3 keys remain present and independent.
+            self.assertIn("points", doc)
+            self.assertIn("pod_models", doc)
+            self.assertIn("pod_v3_models", doc)
 
 if __name__ == "__main__":
     unittest.main()

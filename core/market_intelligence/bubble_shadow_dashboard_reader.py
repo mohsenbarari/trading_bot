@@ -32,6 +32,15 @@ DEFAULT_POD_ORCHESTRATOR_DIR = Path(
 DEFAULT_POD_SIGNAL_BUS_PATH = DEFAULT_POD_ORCHESTRATOR_DIR / "signal_bus.sqlite3"
 DEFAULT_POD_SCENARIO_LEDGER_PATH = DEFAULT_POD_ORCHESTRATOR_DIR / "scenario_ledger.sqlite3"
 DEFAULT_POD_V3_EVAL_LEDGER_PATH = DEFAULT_POD_ORCHESTRATOR_DIR / "v3_eval_ledger.sqlite3"
+DEFAULT_POD_V32_SHADOW_DIR = Path(
+    "/srv/trading-bot/market-data/research-models/pod-v32-shadow"
+)
+DEFAULT_POD_V32_SHADOW_LEDGER_PATH = (
+    DEFAULT_POD_V32_SHADOW_DIR / "v32_shadow_ledger.sqlite3"
+)
+DEFAULT_POD_V32_SOAK_STATUS_PATH = (
+    DEFAULT_POD_V32_SHADOW_DIR / "v32_shadow_soak_status.json"
+)
 DEFAULT_OHLCV_DB_PATH = Path(
     "/srv/trading-bot/production-data/market-pipeline/snapshots/herat-abshodeh-ohlcv.sqlite3"
 )
@@ -93,6 +102,17 @@ POD_V3_SERIES_ORDER: tuple[str, ...] = (
     "p2_shadow",
     "unchanged_zero_dist",
 )
+
+POD_V32_SERIES_ORDER: tuple[str, ...] = (
+    "V3.2",
+    "V3.1",
+    "B0_zero",
+    "B0_mr",
+    "H0",
+    "X0",
+    "Unchanged",
+)
+POD_V32_HORIZON_MINUTES: dict[int, str] = {30: "30m", 60: "60m", 240: "240m"}
 #: Branches whose native target really IS the Abshodeh price (so a Toman/bps
 #: price error is a genuine end-to-end forecast error).
 #: The component desks/decompositions are deliberately excluded: their native
@@ -305,6 +325,31 @@ def _resolve_pod_v3_eval_ledger_path(eval_ledger_path: Path | None) -> Path:
     if dir_val:
         return Path(dir_val) / "v3_eval_ledger.sqlite3"
     return DEFAULT_POD_V3_EVAL_LEDGER_PATH
+
+
+def _resolve_pod_v32_shadow_ledger_path(shadow_ledger_path: Path | None) -> Path:
+    if shadow_ledger_path is not None:
+        return Path(shadow_ledger_path)
+    env_val = os.environ.get("POD_V32_SHADOW_LEDGER_PATH", "").strip()
+    if env_val:
+        return Path(env_val)
+    dir_val = os.environ.get("POD_V32_SHADOW_DIR", "").strip()
+    if dir_val:
+        return Path(dir_val) / "v32_shadow_ledger.sqlite3"
+    return DEFAULT_POD_V32_SHADOW_LEDGER_PATH
+
+
+def _resolve_pod_v32_soak_status_path(
+    soak_status_path: Path | None, resolved_ledger: Path
+) -> Path:
+    if soak_status_path is not None:
+        return Path(soak_status_path)
+    env_val = os.environ.get("POD_V32_SOAK_STATUS_PATH", "").strip()
+    if env_val:
+        return Path(env_val)
+    if resolved_ledger == DEFAULT_POD_V32_SHADOW_LEDGER_PATH:
+        return DEFAULT_POD_V32_SOAK_STATUS_PATH
+    return resolved_ledger.parent / "v32_shadow_soak_status.json"
 
 
 def _resolve_ohlcv_db_path(
@@ -872,6 +917,8 @@ def build_bubble_shadow_timeline_document(
     pod_signal_bus_path: Path | None = None,
     pod_scenario_ledger_path: Path | None = None,
     pod_v3_eval_ledger_path: Path | None = None,
+    pod_v32_shadow_ledger_path: Path | None = None,
+    pod_v32_soak_status_path: Path | None = None,
     ohlcv_db_path: Path | None = None,
     primary_snapshot_path: Path | None = None,
 ) -> dict[str, Any]:
@@ -888,7 +935,12 @@ def build_bubble_shadow_timeline_document(
     resolved_lvp = live_vs_prod_path or (resolved_ledger.parent / "live_vs_prod_report.json")
     now_ep = int(now_epoch) if now_epoch is not None else int(time.time())
     cutoff_ep = now_ep - hours * 3600
-    isolation_ledger = ledger_path or pod_scenario_ledger_path or pod_v3_eval_ledger_path
+    isolation_ledger = (
+        ledger_path
+        or pod_scenario_ledger_path
+        or pod_v3_eval_ledger_path
+        or pod_v32_shadow_ledger_path
+    )
     resolved_ohlcv_db = _resolve_ohlcv_db_path(
         ohlcv_db_path, ledger_path=isolation_ledger
     )
@@ -934,6 +986,14 @@ def build_bubble_shadow_timeline_document(
         ohlcv_db_path=ohlcv_db_path,
         ohlcv_closes=ohlcv_closes,
     )
+    pod_v32_models = load_pod_v32_timeline_block(
+        pod_v32_shadow_ledger_path,
+        soak_status_path=pod_v32_soak_status_path,
+        hours=hours,
+        now_epoch=now_ep,
+        ohlcv_db_path=ohlcv_db_path,
+        ohlcv_closes=ohlcv_closes,
+    )
 
     if not resolved_ledger.exists():
         return {
@@ -955,6 +1015,7 @@ def build_bubble_shadow_timeline_document(
             "complementary_ta": complementary_ta,
             "pod_models": pod_models,
             "pod_v3_models": pod_v3_models,
+            "pod_v32_models": pod_v32_models,
         }
 
     conn = _open_readonly_sqlite(resolved_ledger)
@@ -1401,6 +1462,7 @@ def build_bubble_shadow_timeline_document(
         "complementary_ta": complementary_ta,
         "pod_models": pod_models,
         "pod_v3_models": pod_v3_models,
+        "pod_v32_models": pod_v32_models,
         "distinct_tehran_days": int(lvp.get("distinct_tehran_days") or 0),
         "summary": {
             "total_points": len(points),
@@ -2827,4 +2889,622 @@ def load_pod_v3_timeline_block(
         "series_order": list(POD_V3_SERIES_ORDER),
         "horizons": horizons_out,
     }
+
+
+def _pod_v32_row_p50_bps(row: Sequence[Any], origin_f: float) -> float | None:
+    """Resolve a prediction's P50 bps from ``raw_p50_bps`` or ``raw_pred_toman``."""
+
+    p50_bps = _finite_float(row[8])
+    if p50_bps is not None:
+        return p50_bps
+    raw_pred_toman = _finite_float(row[11])
+    if raw_pred_toman is not None and raw_pred_toman > 0.0 and origin_f > 0.0:
+        return _pod_bps_from_price(origin_f, raw_pred_toman)
+    return None
+
+
+def _pod_v32_int_or_none(value: Any) -> int | None:
+    num = _finite_float(value)
+    return int(round(num)) if num is not None else None
+
+
+def _normalize_pod_v32_soak_status(raw: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Normalize the on-disk ``v32_shadow_soak_status.json`` for the dashboard."""
+
+    data = raw if isinstance(raw, Mapping) else {}
+    last_origin_ep = _pod_v32_int_or_none(data.get("last_origin_close_epoch"))
+    generated_ep = _pod_v32_int_or_none(data.get("generated_wall_epoch"))
+    sessions_raw = data.get("independent_sessions_settled")
+    sessions = (
+        {str(k): int(v) for k, v in sessions_raw.items()}
+        if isinstance(sessions_raw, Mapping)
+        else {}
+    )
+    return {
+        "bundle_id": str(data.get("bundle_id") or ""),
+        "bundle_sha256": str(data.get("bundle_sha256") or ""),
+        "git_commit_sha": str(data.get("git_commit_sha") or ""),
+        "last_market_status": str(
+            data.get("last_market_status") or data.get("market_status") or ""
+        ),
+        "last_origin_close_epoch": last_origin_ep,
+        "last_origin_jalali": (
+            _format_tehran_ts(last_origin_ep)["jalali_dt"]
+            if last_origin_ep is not None
+            else ""
+        ),
+        "generated_wall_epoch": generated_ep,
+        "generated_jalali": (
+            _format_tehran_ts(generated_ep)["jalali_dt"]
+            if generated_ep is not None
+            else ""
+        ),
+        "open_cycles_logged": int(_finite_float(data.get("open_cycles_logged")) or 0),
+        "settled_exact_count": int(_finite_float(data.get("settled_exact_count")) or 0),
+        "settled_late_excluded_count": int(
+            _finite_float(data.get("settled_late_excluded_count")) or 0
+        ),
+        "settled_missing_count": int(
+            _finite_float(data.get("settled_missing_count")) or 0
+        ),
+        "pending_count": int(_finite_float(data.get("pending_count")) or 0),
+        "independent_sessions_settled": sessions,
+        "min_independent_sessions_settled": int(
+            _finite_float(data.get("min_independent_sessions_settled")) or 0
+        ),
+        "target_soak_sessions": int(
+            _finite_float(data.get("target_soak_sessions")) or 40
+        ),
+        "ready_for_release_gate": bool(data.get("ready_for_release_gate")),
+        "p50_ms": _finite_float(data.get("p50_ms")),
+        "p95_ms": _finite_float(data.get("p95_ms")),
+        "p99_ms": _finite_float(data.get("p99_ms")),
+        "max_rss_mb": _finite_float(data.get("max_rss_mb")) or 0.0,
+        "max_identity_err": _finite_float(data.get("max_identity_err")) or 0.0,
+        "max_recon_err": _finite_float(data.get("max_recon_err")) or 0.0,
+        "ttm_enabled": bool(data.get("ttm_enabled")),
+    }
+
+def load_pod_v32_timeline_block(
+    shadow_ledger_path: Path | None = None,
+    *,
+    soak_status_path: Path | None = None,
+    hours: int = 48,
+    now_epoch: int | None = None,
+    ohlcv_db_path: Path | None = None,
+    ohlcv_closes: Mapping[int, int] | None = None,
+) -> dict[str, Any]:
+    """Read-only Pod V3.2 isolated shadow-soak timeline (pure stdlib).
+
+    Only ``EXACT`` settlements mature: ``LATE_EXCLUDED`` / ``MISSING`` outcomes
+    are surfaced as ``excluded`` and are deliberately kept out of every
+    MAE / Energy / Winkler / Coverage / Brier metric.
+    """
+
+    now_ep = int(now_epoch) if now_epoch is not None else int(time.time())
+    window_hours = max(6, min(168, int(hours)))
+    cutoff_ep = now_ep - window_hours * 3600
+
+    resolved_ledger = _resolve_pod_v32_shadow_ledger_path(shadow_ledger_path)
+    resolved_soak = _resolve_pod_v32_soak_status_path(soak_status_path, resolved_ledger)
+    soak_status = _normalize_pod_v32_soak_status(_safe_read_json(resolved_soak))
+    ledger_exists = resolved_ledger.exists()
+    soak_exists = resolved_soak.exists()
+
+    def _base(available: bool) -> dict[str, Any]:
+        return {
+            "available": available,
+            "has_points": False,
+            "window_hours": window_hours,
+            "allowed_horizons": list(POD_TIMELINE_HORIZONS),
+            "series_order": list(POD_V32_SERIES_ORDER),
+            "soak_status": soak_status if (soak_exists or ledger_exists) else {},
+            "horizons": {},
+        }
+
+    if not ledger_exists and not soak_exists:
+        return _base(False)
+    if not ledger_exists:
+        # Soak telemetry exists but the ledger was not created yet: show pre-open
+        # soak progress instead of treating it as an error.
+        return _base(True)
+
+    if ohlcv_closes is None:
+        ohlcv_closes = _load_closed_5m_abshodeh_closes(
+            _resolve_ohlcv_db_path(ohlcv_db_path, ledger_path=shadow_ledger_path),
+            min_close_epoch=cutoff_ep - 86_400,
+            max_close_epoch=now_ep,
+        )
+
+    try:
+        conn = _open_readonly_sqlite(
+            resolved_ledger, "SELECT 1 FROM shadow_cycles LIMIT 1"
+        )
+    except (OSError, sqlite3.Error):
+        return _base(True)
+
+    try:
+        cycle_rows = conn.execute(
+            """
+            SELECT origin_close_epoch, recorded_wall_epoch, tehran_session_id,
+                   market_status, bundle_id, bundle_sha256, git_commit_sha,
+                   origin_abshodeh_toman, origin_herat_toman, origin_xau_usd,
+                   origin_parity_toman, origin_bubble_bps, is_xau_open_origin,
+                   bubble_regime_bin, offer_count_window, incremental_inference_ms,
+                   total_tick_ms, rss_mb, max_identity_err, max_recon_err,
+                   ttm_enabled, notes_json
+            FROM shadow_cycles
+            WHERE origin_close_epoch >= ? AND market_status = 'OPEN'
+            ORDER BY origin_close_epoch DESC
+            LIMIT 1600
+            """,
+            (cutoff_ep,),
+        ).fetchall()
+
+        pred_rows = conn.execute(
+            """
+            SELECT origin_close_epoch, horizon_minutes, model_name,
+                   target_close_epoch, tehran_session_id, venue_regime,
+                   policy_active_call, raw_p10_bps, raw_p50_bps, raw_p90_bps,
+                   raw_sigma_bps, raw_pred_toman, raw_prob_up, raw_prob_range,
+                   raw_prob_down, policy_p50_bps, policy_pred_toman,
+                   calibration_stage, xau_p50_bps, herat_p50_bps, bubble_p50_bps,
+                   meta_json
+            FROM shadow_predictions
+            WHERE origin_close_epoch >= ? AND horizon_minutes IN (30, 60, 240)
+            """,
+            (cutoff_ep,),
+        ).fetchall()
+
+        outcome_rows = conn.execute(
+            """
+            SELECT origin_close_epoch, horizon_minutes, target_close_epoch,
+                   tehran_session_id, status, settled_wall_epoch,
+                   matched_abshodeh_close_epoch, matched_herat_close_epoch,
+                   matched_xau_close_epoch, signed_lag_sec, actual_abshodeh_toman
+            FROM shadow_outcomes
+            WHERE origin_close_epoch >= ? AND horizon_minutes IN (30, 60, 240)
+            """,
+            (cutoff_ep,),
+        ).fetchall()
+
+        try:
+            score_rows = conn.execute(
+                """
+                SELECT origin_close_epoch, horizon_minutes, model_name,
+                       energy_score_raw_bps, winkler_80_raw_bps, in_band_80_raw,
+                       brier_3class_raw
+                FROM shadow_scores
+                WHERE origin_close_epoch >= ? AND horizon_minutes IN (30, 60, 240)
+                """,
+                (cutoff_ep,),
+            ).fetchall()
+        except sqlite3.Error:
+            score_rows = []
+    except sqlite3.Error:
+        return _base(True)
+    finally:
+        conn.close()
+
+    if not cycle_rows:
+        return _base(True)
+
+    cycle_index: dict[int, tuple[Any, ...]] = {}
+    for crow in cycle_rows:
+        cycle_index[int(crow[0])] = crow
+
+    pred_index: dict[tuple[int, int], dict[str, tuple[Any, ...]]] = {}
+    for prow in pred_rows:
+        orig_ep = int(prow[0])
+        if orig_ep not in cycle_index:
+            continue
+        h_min = int(prow[1])
+        if h_min not in POD_V32_HORIZON_MINUTES:
+            continue
+        pred_index.setdefault((orig_ep, h_min), {})[str(prow[2])] = prow
+
+    outcome_index: dict[tuple[int, int], tuple[Any, ...]] = {}
+    for orow in outcome_rows:
+        outcome_index[(int(orow[0]), int(orow[1]))] = orow
+
+    score_index: dict[tuple[int, int, str], tuple[Any, ...]] = {}
+    for srow in score_rows:
+        score_index[(int(srow[0]), int(srow[1]), str(srow[2]))] = srow
+
+    ts_cache: dict[int, dict[str, str]] = {}
+
+    def _ts(ep: int) -> dict[str, str]:
+        cached = ts_cache.get(ep)
+        if cached is None:
+            cached = _format_tehran_ts(ep)
+            ts_cache[ep] = cached
+        return cached
+
+
+    horizon_series: dict[str, dict[str, list[dict[str, Any]]]] = {
+        h: {} for h in POD_TIMELINE_HORIZONS
+    }
+    horizon_stats: dict[str, dict[str, dict[str, Any]]] = {
+        h: {} for h in POD_TIMELINE_HORIZONS
+    }
+    horizon_sessions: dict[str, set[str]] = {h: set() for h in POD_TIMELINE_HORIZONS}
+    horizon_counts: dict[str, dict[str, int]] = {
+        h: {
+            "matured": 0,
+            "pending": 0,
+            "excluded": 0,
+            "late_excluded": 0,
+            "missing": 0,
+        }
+        for h in POD_TIMELINE_HORIZONS
+    }
+    slot_errors: dict[tuple[int, int], dict[str, float]] = {}
+    cycles_considered = 0
+
+    for c_ep in sorted(cycle_index):
+        cycle = cycle_index[c_ep]
+        origin_f = _finite_float(cycle[7])
+        if origin_f is None or origin_f <= 0.0:
+            continue
+        origin_i = int(round(origin_f))
+        orig_ts = _ts(c_ep)
+        session_id = str(cycle[2] or "")
+        offer_count_window = _pod_v32_int_or_none(cycle[14])
+        incremental_inference_ms = _finite_float(cycle[15])
+        bundle_id = str(cycle[4] or "")
+        ttm_enabled = bool(cycle[20])
+        cycles_considered += 1
+
+        for h_min, h_str in POD_V32_HORIZON_MINUTES.items():
+            preds = pred_index.get((c_ep, h_min))
+            if not preds:
+                continue
+            v32_row = preds.get("V3.2")
+            if v32_row is None:
+                continue
+            v32_p50_bps = _pod_v32_row_p50_bps(v32_row, origin_f)
+            if v32_p50_bps is None:
+                continue
+
+            target_ep = int(v32_row[3])
+            tgt_ts = _ts(target_ep)
+            v32_price_i = _pod_toman_from_bps(origin_f, v32_p50_bps)
+
+            outcome = outcome_index.get((c_ep, h_min))
+            outcome_status = (
+                str(outcome[4] or "PENDING").upper()
+                if outcome is not None
+                else "PENDING"
+            )
+            actual_raw = _finite_float(outcome[10]) if outcome is not None else None
+            matched_abshodeh_raw = outcome[6] if outcome is not None else None
+            signed_lag_sec = _pod_v32_int_or_none(outcome[9]) if outcome else None
+
+            actual_i: int | None = None
+            if (
+                outcome_status == "EXACT"
+                and actual_raw is not None
+                and actual_raw > 0.0
+            ):
+                status = "matured"
+                settlement_status = "EXACT"
+                actual_i = int(round(actual_raw))
+                if ohlcv_closes:
+                    closed_px = _lookup_closed_ohlcv_price(
+                        ohlcv_closes,
+                        _pod_v32_int_or_none(matched_abshodeh_raw),
+                        target_ep,
+                    )
+                    if closed_px is not None:
+                        actual_i = closed_px
+                horizon_counts[h_str]["matured"] += 1
+            elif outcome_status in ("LATE_EXCLUDED", "MISSING"):
+                status = "excluded"
+                settlement_status = outcome_status
+                horizon_counts[h_str]["excluded"] += 1
+                if outcome_status == "LATE_EXCLUDED":
+                    horizon_counts[h_str]["late_excluded"] += 1
+                else:
+                    horizon_counts[h_str]["missing"] += 1
+            else:
+                status = "pending"
+                settlement_status = "PENDING"
+                horizon_counts[h_str]["pending"] += 1
+
+            actual_bps_val = (
+                _pod_bps_from_price(origin_f, float(actual_i))
+                if status == "matured" and actual_i is not None
+                else None
+            )
+            if session_id:
+                horizon_sessions[h_str].add(session_id)
+            is_matured = status == "matured"
+
+
+            for sid in POD_V32_SERIES_ORDER:
+                prow = preds.get(sid)
+                if prow is None:
+                    continue
+                p50_bps = _pod_v32_row_p50_bps(prow, origin_f)
+                if p50_bps is None:
+                    continue
+                pred_price_i = _pod_toman_from_bps(origin_f, p50_bps)
+                p10_bps = _finite_float(prow[7])
+                p90_bps = _finite_float(prow[9])
+                sigma_bps = _finite_float(prow[10])
+                p10_tom = (
+                    _pod_toman_from_bps(origin_f, p10_bps)
+                    if p10_bps is not None
+                    else None
+                )
+                p90_tom = (
+                    _pod_toman_from_bps(origin_f, p90_bps)
+                    if p90_bps is not None
+                    else None
+                )
+                policy_pred_raw = _finite_float(prow[16])
+                policy_pred_tom = (
+                    int(round(policy_pred_raw))
+                    if policy_pred_raw is not None
+                    else None
+                )
+                chg = pred_price_i - origin_i
+                diff_v32 = pred_price_i - v32_price_i
+                p_err = (
+                    actual_i - pred_price_i
+                    if is_matured and actual_i is not None
+                    else None
+                )
+                err_bps_abs: float | None = (
+                    abs(actual_bps_val - p50_bps)
+                    if is_matured and actual_bps_val is not None
+                    else None
+                )
+                srow = score_index.get((c_ep, h_min, sid))
+                energy_v = _finite_float(srow[3]) if srow is not None else None
+                winkler_v = _finite_float(srow[4]) if srow is not None else None
+                in_band_v = (
+                    int(srow[5])
+                    if srow is not None and srow[5] is not None
+                    else None
+                )
+                brier_v = _finite_float(srow[6]) if srow is not None else None
+
+                pt: dict[str, Any] = {
+                    "origin_epoch": c_ep,
+                    "target_epoch": target_ep,
+                    "status": status,
+                    "settlement_status": settlement_status,
+                    "origin_time": orig_ts["time"],
+                    "origin_jalali": orig_ts["jalali_dt"],
+                    "target_time": tgt_ts["time"],
+                    "target_date_jalali": tgt_ts["date_jalali"],
+                    "target_jalali": tgt_ts["jalali_dt"],
+                    "origin_abshodeh_toman": origin_i,
+                    "pred_abshodeh_toman": pred_price_i,
+                    "pred_change_toman": chg,
+                    "diff_vs_v32_toman": diff_v32,
+                    "pred_bps": round(p50_bps, 2),
+                    "p10_bps": round(p10_bps, 2) if p10_bps is not None else None,
+                    "p90_bps": round(p90_bps, 2) if p90_bps is not None else None,
+                    "p10_toman": p10_tom,
+                    "p90_toman": p90_tom,
+                    "sigma_bps": (
+                        round(sigma_bps, 2) if sigma_bps is not None else None
+                    ),
+                    "prob_up": _finite_float(prow[12]),
+                    "prob_range": _finite_float(prow[13]),
+                    "prob_down": _finite_float(prow[14]),
+                    "policy_active_call": (
+                        int(prow[6]) if prow[6] is not None else None
+                    ),
+                    "policy_pred_toman": policy_pred_tom,
+                    "actual_abshodeh_toman": (actual_i if is_matured else None),
+                    "price_error_toman": p_err,
+                    "energy_score_bps": (
+                        round(energy_v, 2)
+                        if is_matured and energy_v is not None
+                        else None
+                    ),
+                    "winkler_80_bps": (
+                        round(winkler_v, 2)
+                        if is_matured and winkler_v is not None
+                        else None
+                    ),
+                    "in_band_80": in_band_v if is_matured else None,
+                    "brier_3class": (
+                        round(brier_v, 4)
+                        if is_matured and brier_v is not None
+                        else None
+                    ),
+                }
+
+
+                if sid == "V3.2":
+                    pt.update(
+                        {
+                            "xau_p50_bps": _finite_float(prow[18]),
+                            "herat_p50_bps": _finite_float(prow[19]),
+                            "bubble_p50_bps": _finite_float(prow[20]),
+                            "calibration_stage": str(prow[17] or ""),
+                            "venue_regime": str(prow[5] or ""),
+                            "tehran_session_id": str(prow[4] or session_id),
+                            "offer_count_window": offer_count_window,
+                            "incremental_inference_ms": incremental_inference_ms,
+                            "bundle_id": bundle_id,
+                            "ttm_enabled": ttm_enabled,
+                            "signed_lag_sec": signed_lag_sec,
+                        }
+                    )
+
+                horizon_series[h_str].setdefault(sid, []).append(pt)
+                acc = horizon_stats[h_str].setdefault(
+                    sid,
+                    {
+                        "matured": 0,
+                        "pending": 0,
+                        "excluded": 0,
+                        "errs": [],
+                        "errs_bps": [],
+                        "energies": [],
+                        "winklers": [],
+                        "in_bands": [],
+                        "briers": [],
+                    },
+                )
+                if is_matured:
+                    acc["matured"] += 1
+                    if p_err is not None:
+                        acc["errs"].append(abs(float(p_err)))
+                        slot_errors.setdefault((c_ep, h_min), {})[sid] = abs(
+                            float(p_err)
+                        )
+                    if err_bps_abs is not None:
+                        acc["errs_bps"].append(err_bps_abs)
+                    if energy_v is not None:
+                        acc["energies"].append(energy_v)
+                    if winkler_v is not None:
+                        acc["winklers"].append(winkler_v)
+                    if in_band_v is not None:
+                        acc["in_bands"].append(float(in_band_v))
+                    if brier_v is not None:
+                        acc["briers"].append(brier_v)
+                elif status == "excluded":
+                    acc["excluded"] += 1
+                else:
+                    acc["pending"] += 1
+
+    # Sort each series by (target_epoch, origin_epoch).
+    for h_str in POD_TIMELINE_HORIZONS:
+        for sid, pts in horizon_series[h_str].items():
+            pts.sort(key=lambda p: (int(p["target_epoch"]), int(p["origin_epoch"])))
+
+
+    # Skill vs. the frozen Unchanged baseline, computed only over paired matured
+    # slots so a missing comparator can never fabricate a skill number.
+    def _skill_vs_unchanged(h_str: str) -> float | None:
+        h_min = next(
+            (m for m, h in POD_V32_HORIZON_MINUTES.items() if h == h_str), None
+        )
+        if h_min is None:
+            return None
+        v32_errs: list[float] = []
+        unch_errs: list[float] = []
+        for slot, errs in slot_errors.items():
+            if slot[1] != h_min:
+                continue
+            if "V3.2" in errs and "Unchanged" in errs:
+                v32_errs.append(errs["V3.2"])
+                unch_errs.append(errs["Unchanged"])
+        total_unch = sum(unch_errs)
+        if not v32_errs or total_unch <= 0.0:
+            return None
+        return round(100.0 * (1.0 - sum(v32_errs) / total_unch), 2)
+
+    horizons_out: dict[str, Any] = {}
+    any_data = False
+    for h_str in POD_TIMELINE_HORIZONS:
+        raw_series = horizon_series[h_str]
+        if not raw_series.get("V3.2"):
+            continue
+        any_data = True
+        ordered_ser: dict[str, list[dict[str, Any]]] = {}
+        ordered_sum: dict[str, dict[str, Any]] = {}
+        for sid in POD_V32_SERIES_ORDER:
+            pts = raw_series.get(sid)
+            if not pts:
+                continue
+            ordered_ser[sid] = pts
+            acc = horizon_stats[h_str][sid]
+            latest = max(
+                pts, key=lambda p: (int(p["target_epoch"]), int(p["origin_epoch"]))
+            )
+            ordered_sum[sid] = {
+                "total_points": len(pts),
+                "matured_count": int(acc["matured"]),
+                "pending_count": int(acc["pending"]),
+                "excluded_count": int(acc["excluded"]),
+                "price_mae_toman": (
+                    int(round(sum(acc["errs"]) / len(acc["errs"])))
+                    if acc["errs"]
+                    else None
+                ),
+                "mae_bps": _mean_or_none(acc["errs_bps"], 2),
+                "energy_score_bps": _mean_or_none(acc["energies"], 2),
+                "winkler_80_bps": _mean_or_none(acc["winklers"], 2),
+                "coverage_80": _mean_or_none(acc["in_bands"], 3),
+                "brier_3class": _mean_or_none(acc["briers"], 4),
+                "latest_status": latest["status"],
+                "latest_settlement_status": latest["settlement_status"],
+                "latest_pred_abshodeh_toman": latest["pred_abshodeh_toman"],
+                "latest_pred_change_toman": latest["pred_change_toman"],
+                "latest_diff_vs_v32_toman": latest["diff_vs_v32_toman"],
+                "latest_pred_bps": latest["pred_bps"],
+                "latest_target_time": latest["target_time"],
+                "latest_target_epoch": latest["target_epoch"],
+                "latest_origin_jalali": latest["origin_jalali"],
+            }
+
+        v32_sum = ordered_sum.get("V3.2", {})
+        latest_v32 = ordered_ser["V3.2"][-1]
+        hb = horizon_counts[h_str]
+        horizons_out[h_str] = {
+            "series": ordered_ser,
+            "summary": ordered_sum,
+            "scoreboard": {
+                "total_points": int(ordered_sum["V3.2"]["total_points"]),
+                "total_cycles": int(cycles_considered),
+                "matured_count": int(hb["matured"]),
+                "pending_count": int(hb["pending"]),
+                "excluded_count": int(hb["excluded"]),
+                "exact_count": int(hb["matured"]),
+                "late_excluded_count": int(hb["late_excluded"]),
+                "missing_count": int(hb["missing"]),
+                "distinct_sessions_in_window": len(horizon_sessions[h_str]),
+                "v32_mae_toman": v32_sum.get("price_mae_toman"),
+                "v32_mae_bps": v32_sum.get("mae_bps"),
+                "unchanged_mae_toman": ordered_sum.get("Unchanged", {}).get(
+                    "price_mae_toman"
+                ),
+                "b0_zero_mae_toman": ordered_sum.get("B0_zero", {}).get(
+                    "price_mae_toman"
+                ),
+                "b0_mr_mae_toman": ordered_sum.get("B0_mr", {}).get(
+                    "price_mae_toman"
+                ),
+                "h0_mae_toman": ordered_sum.get("H0", {}).get("price_mae_toman"),
+                "x0_mae_toman": ordered_sum.get("X0", {}).get("price_mae_toman"),
+                "v31_mae_toman": ordered_sum.get("V3.1", {}).get("price_mae_toman"),
+                "v32_skill_vs_unchanged_pct": _skill_vs_unchanged(h_str),
+                "v32_energy_score_bps": v32_sum.get("energy_score_bps"),
+                "v32_winkler_80_bps": v32_sum.get("winkler_80_bps"),
+                "v32_coverage_80": v32_sum.get("coverage_80"),
+                "v32_brier_3class": v32_sum.get("brier_3class"),
+                "latest_status": latest_v32["status"],
+                "latest_settlement_status": latest_v32["settlement_status"],
+                "latest_origin_epoch": latest_v32["origin_epoch"],
+                "latest_origin_jalali": latest_v32["origin_jalali"],
+                "latest_target_epoch": latest_v32["target_epoch"],
+                "latest_target_time": latest_v32["target_time"],
+                "latest_pred_abshodeh_toman": latest_v32["pred_abshodeh_toman"],
+                "latest_pred_bps": latest_v32["pred_bps"],
+                "latest_calibration_stage": latest_v32.get("calibration_stage", ""),
+                "latest_venue_regime": latest_v32.get("venue_regime", ""),
+                "latest_bundle_id": latest_v32.get("bundle_id", ""),
+                "latest_inference_ms": latest_v32.get("incremental_inference_ms"),
+                "latest_offer_count": latest_v32.get("offer_count_window"),
+                "latest_ttm_enabled": latest_v32.get("ttm_enabled"),
+                "latest_xau_p50_bps": latest_v32.get("xau_p50_bps"),
+                "latest_herat_p50_bps": latest_v32.get("herat_p50_bps"),
+                "latest_bubble_p50_bps": latest_v32.get("bubble_p50_bps"),
+            },
+        }
+
+    if not any_data:
+        return _base(True)
+    result = _base(True)
+    result["has_points"] = True
+    result["horizons"] = horizons_out
+    return result
+
 
