@@ -112,6 +112,9 @@ docs/architecture/*
 **/.env*.local
 # Environments
 frontend/node_modules/
+# Standalone customer storefront app (Phase 5).
+storefront_frontend/node_modules/
+storefront_dist/
 .idea/
 # Cursor: only shared project rules/skills are tracked.
 # Local IDE state such as .cursor/settings.json stays untracked.

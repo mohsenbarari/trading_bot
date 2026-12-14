@@ -302,68 +302,123 @@ def render_storefront_html_shell(
     return _append_to_head(document, "\n".join(staged))
 
 
-def render_storefront_not_found_html(subdomain: str | None = None) -> str:
-    safe_subdomain = html.escape(str(subdomain or ""), quote=True)
-    suffix = f'<p class="muted">{safe_subdomain}</p>' if safe_subdomain else ""
+_STATUS_PAGE_STYLE = (
+    "*{box-sizing:border-box}"
+    "html,body{margin:0;padding:0}"
+    "body{font-family:'Vazirmatn','Segoe UI',Tahoma,sans-serif;background:#FCF9F4;"
+    "color:#1F1B16;min-height:100vh;display:flex;align-items:center;"
+    "justify-content:center;padding:24px;line-height:1.9}"
+    "main.sf-card{background:#FFFFFF;border:1px solid #E5DDD0;border-radius:24px;"
+    "box-shadow:0 12px 32px rgba(31,27,22,.08);max-width:26rem;width:100%;"
+    "padding:32px 24px;text-align:center}"
+    ".sf-emblem{width:64px;height:64px;margin:0 auto 18px;display:block}"
+    "h1{font-size:1.25rem;font-weight:700;margin:0 0 10px;color:#1F1B16}"
+    "p{margin:0;color:#6C6255;font-size:.95rem}"
+    "p+p{margin-top:10px}"
+    ".muted{color:#8C5A00;font-weight:500;word-break:break-all;"
+    "background:#F4EFE6;border-radius:12px;padding:8px 12px;display:inline-block;"
+    "margin-top:16px;font-size:.9rem}"
+    "@media (max-width:420px){body{padding:16px}"
+    "main.sf-card{padding:24px 18px;border-radius:20px}}"
+)
+
+
+def _status_document(
+    *,
+    title: str,
+    heading: str,
+    paragraphs: list[str],
+    accent_line: str | None,
+    icon_svg: str,
+) -> str:
+    body_parts = [f"<h1>{heading}</h1>"]
+    body_parts.extend(f"<p>{paragraph}</p>" for paragraph in paragraphs)
+    if accent_line:
+        body_parts.append(f'<p class="muted">{accent_line}</p>')
     return (
         "<!doctype html>\n"
         '<html lang="fa" dir="rtl">\n'
         "<head>\n"
         '<meta charset="utf-8">\n'
-        '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
-        "<title>وب‌اپ یافت نشد</title>\n"
-        "<style>body{font-family:sans-serif;background:#FCF9F4;color:#2b2b2b;"
-        "display:flex;min-height:100vh;align-items:center;justify-content:center;"
-        "margin:0;text-align:center}main{max-width:32rem;padding:2rem}"
-        ".muted{color:#8C5A00;word-break:break-all}</style>\n"
+        '<meta name="viewport" content="width=device-width, initial-scale=1.0">\n'
+        f"<title>{title}</title>\n"
+        "<style>" + _STATUS_PAGE_STYLE + "</style>\n"
         "</head>\n"
-        "<body><main><h1>وب‌اپ مورد نظر یافت نشد</h1>"
-        "<p>آدرسی که وارد کرده‌اید وجود ندارد یا حذف شده است.</p>"
-        f"{suffix}</main></body>\n"
+        '<body><main class="sf-card">'
+        + icon_svg
+        + "".join(body_parts)
+        + "</main></body>\n"
         "</html>"
+    )
+
+
+_NOT_FOUND_ICON = (
+    '<svg class="sf-emblem" viewBox="0 0 64 64" fill="none" '
+    'xmlns="http://www.w3.org/2000/svg" aria-hidden="true">'
+    '<rect x="2" y="2" width="60" height="60" rx="18" fill="#F4EFE6"/>'
+    '<circle cx="32" cy="32" r="15" stroke="#8C5A00" stroke-width="3"/>'
+    '<path d="M32 24v9" stroke="#8C5A00" stroke-width="3" '
+    'stroke-linecap="round"/>'
+    '<circle cx="32" cy="40" r="1.8" fill="#8C5A00"/>'
+    "</svg>"
+)
+
+_SUSPENDED_ICON = (
+    '<svg class="sf-emblem" viewBox="0 0 64 64" fill="none" '
+    'xmlns="http://www.w3.org/2000/svg" aria-hidden="true">'
+    '<rect x="2" y="2" width="60" height="60" rx="18" fill="#F4EFE6"/>'
+    '<path d="M20 26h24v18a3 3 0 0 1-3 3H23a3 3 0 0 1-3-3V26Z" '
+    'stroke="#8C5A00" stroke-width="3"/>'
+    '<path d="M26 26v-4a6 6 0 0 1 12 0v4" stroke="#8C5A00" stroke-width="3"/>'
+    "</svg>"
+)
+
+_APEX_ICON = (
+    '<svg class="sf-emblem" viewBox="0 0 64 64" fill="none" '
+    'xmlns="http://www.w3.org/2000/svg" aria-hidden="true">'
+    '<rect x="2" y="2" width="60" height="60" rx="18" fill="#F4EFE6"/>'
+    '<path d="M32 14 48 40H16L32 14Z" fill="#8C5A00" fill-opacity=".18" '
+    'stroke="#8C5A00" stroke-width="3" stroke-linejoin="round"/>'
+    '<path d="M20 47h24" stroke="#8C5A00" stroke-width="3" '
+    'stroke-linecap="round"/>'
+    "</svg>"
+)
+
+
+def render_storefront_not_found_html(subdomain: str | None = None) -> str:
+    safe_subdomain = html.escape(str(subdomain or ""), quote=True)
+    return _status_document(
+        title="وب‌اپ یافت نشد",
+        heading="وب‌اپ مورد نظر یافت نشد",
+        paragraphs=["آدرسی که وارد کرده‌اید وجود ندارد یا حذف شده است."],
+        accent_line=safe_subdomain or None,
+        icon_svg=_NOT_FOUND_ICON,
     )
 
 
 def render_storefront_suspended_html(brand_name: str | None = None) -> str:
     safe_brand = html.escape(str(brand_name or ""), quote=True)
-    suffix = f'<p class="muted">{safe_brand}</p>' if safe_brand else ""
-    return (
-        "<!doctype html>\n"
-        '<html lang="fa" dir="rtl">\n'
-        "<head>\n"
-        '<meta charset="utf-8">\n'
-        '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
-        "<title>وب‌اپ موقتاً غیرفعال است</title>\n"
-        "<style>body{font-family:sans-serif;background:#FCF9F4;color:#2b2b2b;"
-        "display:flex;min-height:100vh;align-items:center;justify-content:center;"
-        "margin:0;text-align:center}main{max-width:32rem;padding:2rem}"
-        ".muted{color:#8C5A00}</style>\n"
-        "</head>\n"
-        "<body><main><h1>وب‌اپ موقتاً غیرفعال است</h1>"
-        "<p>این مجموعه در حال حاضر در دسترس نیست؛ لطفاً بعداً تلاش کنید.</p>"
-        f"{suffix}</main></body>\n"
-        "</html>"
+    return _status_document(
+        title="وب‌اپ موقتاً غیرفعال است",
+        heading="وب‌اپ موقتاً غیرفعال است",
+        paragraphs=[
+            "این مجموعه در حال حاضر در دسترس نیست؛ لطفاً بعداً تلاش کنید."
+        ],
+        accent_line=safe_brand or None,
+        icon_svg=_SUSPENDED_ICON,
     )
 
 
 def render_storefront_apex_landing_html(base_domain: str) -> str:
     safe_domain = html.escape(str(base_domain or ""), quote=True)
-    return (
-        "<!doctype html>\n"
-        '<html lang="fa" dir="rtl">\n'
-        "<head>\n"
-        '<meta charset="utf-8">\n'
-        '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
-        "<title>تالاهاب</title>\n"
-        "<style>body{font-family:sans-serif;background:#FCF9F4;color:#2b2b2b;"
-        "display:flex;min-height:100vh;align-items:center;justify-content:center;"
-        "margin:0;text-align:center}main{max-width:32rem;padding:2rem}"
-        ".muted{color:#8C5A00}</style>\n"
-        "</head>\n"
-        "<body><main><h1>تالاهاب</h1>"
-        "<p>وب‌اپ اختصاصی هر مجموعه را با نشانی زیرمجموعهٔ آن باز کنید.</p>"
-        f'<p class="muted">{safe_domain}</p></main></body>\n'
-        "</html>"
+    return _status_document(
+        title="تالاهاب",
+        heading="تالاهاب",
+        paragraphs=[
+            "وب‌اپ اختصاصی هر مجموعه را با نشانی زیرمجموعهٔ آن باز کنید."
+        ],
+        accent_line=safe_domain or None,
+        icon_svg=_APEX_ICON,
     )
 
 

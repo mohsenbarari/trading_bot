@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="تالاهاب">
+  <rect width="64" height="64" rx="16" fill="#FCF9F4"/>
+  <path d="M32 10 54 40H10L32 10Z" fill="#8C5A00" fill-opacity="0.16"/>
+  <path d="M32 10 54 40H10L32 10Z" fill="none" stroke="#8C5A00" stroke-width="3.5" stroke-linejoin="round"/>
+  <path d="M20 48h24" stroke="#8C5A00" stroke-width="3.5" stroke-linecap="round"/>
+  <circle cx="32" cy="27" r="3" fill="#8C5A00"/>
+</svg>
