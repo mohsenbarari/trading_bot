@@ -7,6 +7,7 @@
 """
 import math
 import os
+import re
 from typing import Literal
 
 from pydantic import Field, SecretStr, field_validator, model_validator
@@ -293,6 +294,28 @@ class Settings(BaseSettings):
     smsir_customer_invitation_template_id: str | None = "903643"
     invitation_registration_session_ttl_seconds: int = 600
     staging_log_otp_codes: bool = False
+
+    # Multi-tenant broker storefront settings
+    storefront_base_domain: str = "talahub.net"
+    storefront_default_order_timeout_seconds: int = Field(default=60, ge=15, le=600)
+    storefront_max_customers_default: int = Field(default=100, ge=1, le=100000)
+
+    @field_validator("storefront_base_domain", mode="before")
+    @classmethod
+    def _normalize_storefront_base_domain(cls, value):
+        if value is None or isinstance(value, bool) or not isinstance(value, str):
+            raise ValueError("storefront_base_domain must be a non-empty domain string")
+        cleaned = value.strip().lower()
+        for prefix in ("https://", "http://"):
+            if cleaned.startswith(prefix):
+                cleaned = cleaned[len(prefix):]
+        cleaned = cleaned.split("/", 1)[0].split(":", 1)[0].rstrip(".").strip()
+        if not cleaned or ".." in cleaned or not re.fullmatch(
+            r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+",
+            cleaned,
+        ):
+            raise ValueError("storefront_base_domain must be a valid ASCII hostname")
+        return cleaned
 
     @field_validator("smsir_line_number", mode="before")
     @classmethod

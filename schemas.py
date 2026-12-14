@@ -133,6 +133,7 @@ class UserRead(UserBase):
     max_sessions: int = 1
     max_accountants: int = 3
     max_customers: int = 5
+    can_use_storefront: bool = True
     
     @computed_field
     def created_at_jalali(self) -> str | None:
@@ -221,6 +222,7 @@ class UserUpdate(BaseModel):
     max_sessions: Optional[int] = None
     max_accountants: Optional[int] = None
     max_customers: Optional[int] = None
+    can_use_storefront: Optional[bool] = None
 
 
 class UserAvatarUpdate(BaseModel):
