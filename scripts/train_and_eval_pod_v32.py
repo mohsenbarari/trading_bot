@@ -267,13 +267,33 @@ def main(argv: list[str] | None = None) -> int:
     }
     for horizon, bundle in artifacts["horizons"].items():
         oof = bundle["oof"]
+        fb = bundle["final_bundle"]
+        combiners = bundle.get("combiners", {})
         errors = [abs(item["p50"] - item["realized_delta"]) for item in oof]
         baseline_errors = [
             abs(item["baseline_p50"] - item["realized_delta"]) for item in oof
         ]
+        offer_cov = (
+            float(sum(1 for item in oof if item.get("has_offers"))) / float(len(oof))
+            if oof
+            else 0.0
+        )
+
+        def _cluster_weights(fit: Any) -> dict[str, float]:
+            if fit is None:
+                return {}
+            return {
+                str(cluster.cluster_id): float(weight)
+                for cluster, weight in zip(fit.clusters, fit.weights)
+            }
+
         dev_summary["horizons"][str(horizon)] = {
             "oof_rows": len(oof),
             "oof_sessions": bundle["oof_sessions"],
+            "offer_coverage_dev": offer_cov,
+            "pattern_miner_rules": int(
+                getattr(fb.pattern_miner_model, "newly_mined_count", 0)
+            ),
             "oof_mae_bps": float(sum(errors) / len(errors)) if errors else None,
             "b0_mae_bps": (
                 float(sum(baseline_errors) / len(baseline_errors))
@@ -283,7 +303,15 @@ def main(argv: list[str] | None = None) -> int:
             "lambda": bundle["lambda"],
             "desk_lambdas": bundle.get("desk_lambdas", {}),
             "desk_lambda_mae": bundle.get("desk_lambda_mae", {}),
+            "combiner_weights": {
+                desk: _cluster_weights(combiners.get(desk))
+                for desk in ("XAU", "HERAT", "BUBBLE")
+            },
             "selected_time_variant": bundle.get("selected_time_variant", "none"),
+            "raw_selected_time_variant": bundle.get(
+                "raw_selected_time_variant",
+                bundle.get("selected_time_variant", "none"),
+            ),
             "calibration": {
                 "n_rows": bundle["calibration_fit"].n_rows,
                 "n_sessions": bundle["calibration_fit"].n_sessions,
@@ -436,6 +464,8 @@ def main(argv: list[str] | None = None) -> int:
                 "herat_pattern_model": fb.herat_pattern_model,
                 "abs_model": fb.abs_model,
                 "engine_a_model": fb.engine_a_model,
+                "pattern_miner_model": fb.pattern_miner_model,
+                "cross_pod_model": fb.cross_pod_model,
                 "news_xau_model": fb.news_xau_model,
                 "news_herat_model": fb.news_herat_model,
                 "news_abs_model": fb.news_abs_model,

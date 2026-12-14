@@ -140,6 +140,7 @@ def build_anchors(
     energy: float = 0.01,
     cluster_prefix: str = "cluster",
     regime: str = REGIME,
+    realized_return_bps: float = 0.0,
 ) -> list[release.HoldoutAnchorRecord]:
     anchors: list[release.HoldoutAnchorRecord] = []
     for horizon in horizons:
@@ -155,6 +156,7 @@ def build_anchors(
                         # ``P0-01``: each session must land on its own distinct
                         # Tehran calendar date, never 40 names inside 63 minutes.
                         origin=HOLDOUT_START + sess * 86400 + 60,
+                        realized_return_bps=realized_return_bps,
                         active=(ordinal % abstain_every != 0),
                         inside=(ordinal % outside_every != 0),
                         pred_error=pred_error,
@@ -1517,14 +1519,160 @@ def _harness_env() -> dict[str, str]:
 class V32Stage5HarnessProfileTests(unittest.TestCase):
     """CLI-level fail-closed profile checks (subprocesses of the harness)."""
 
+    @staticmethod
+    def _build_matching_ledger(
+        path: Path, bundle: release.LiveEvidenceBundle
+    ) -> str:
+        from core.market_intelligence.pod_v32_training.shadow_runner import (
+            ShadowLedgerStore,
+        )
+
+        store = ShadowLedgerStore(path)
+        all_anchors = [("V3.2", anchor) for anchor in bundle.candidate_anchors]
+        for comp_name in release.REQUIRED_COMPARATOR_NAMES:
+            for anchor in bundle.comparator_anchors_by_name[comp_name]:
+                all_anchors.append((comp_name, anchor))
+
+        seen_origins: set[int] = set()
+        seen_outcomes: set[tuple[int, int]] = set()
+        for model_name, anchor in all_anchors:
+            origin = int(anchor.origin_epoch)
+            horizon = int(anchor.horizon_minutes)
+            target = origin + horizon * 60
+            if origin not in seen_origins:
+                seen_origins.add(origin)
+                store._conn.execute(
+                    "INSERT INTO shadow_cycles VALUES (" + ",".join(["?"] * 23) + ")",
+                    (
+                        origin,
+                        origin,
+                        str(anchor.tehran_session_id),
+                        "OPEN",
+                        "PROSPECTIVE",
+                        str(bundle.bundle_id),
+                        "a" * 64,
+                        str(bundle.git_commit_sha),
+                        float(anchor.realized_abshodeh_toman),
+                        float(anchor.realized_abshodeh_toman),
+                        4400.0,
+                        float(anchor.realized_abshodeh_toman),
+                        10.0,
+                        1,
+                        "CALM_RANGE",
+                        12,
+                        8.0,
+                        22.0,
+                        210.0,
+                        0.0,
+                        0.0,
+                        0,
+                        "{}",
+                    ),
+                )
+            if (origin, horizon) not in seen_outcomes:
+                seen_outcomes.add((origin, horizon))
+                r_a = float(anchor.realized_return_bps)
+                store._conn.execute(
+                    "INSERT INTO shadow_outcomes (origin_close_epoch, horizon_minutes, "
+                    "target_close_epoch, tehran_session_id, status, settled_wall_epoch, "
+                    "actual_abshodeh_toman, realized_r_a_bps, realized_r_x_bps, "
+                    "realized_r_h_bps, realized_delta_b_bps, realized_class) "
+                    "VALUES (?, ?, ?, ?, 'EXACT', ?, ?, ?, ?, 0.0, 0.0, ?)",
+                    (
+                        origin,
+                        horizon,
+                        target,
+                        str(anchor.tehran_session_id),
+                        target,
+                        float(anchor.realized_abshodeh_toman),
+                        r_a,
+                        r_a,
+                        str(anchor.realized_class),
+                    ),
+                )
+            rq = anchor.raw_quantiles_bps
+            pq = anchor.policy_quantiles_bps
+            rp = anchor.raw_probs
+            pp = anchor.policy_probs
+            store._conn.execute(
+                "INSERT INTO shadow_predictions VALUES (?, ?, ?, ?, ?, ?, ?, "
+                "?, ?, ?, ?, ?, 12.0, ?, ?, ?, ?, "
+                "?, ?, ?, ?, ?, 12.0, ?, ?, ?, ?, "
+                "'stage1', 0.0, 0.0, 0.0, '[]', '{}')",
+                (
+                    origin,
+                    horizon,
+                    model_name,
+                    target,
+                    str(anchor.tehran_session_id),
+                    str(anchor.venue_regime),
+                    1 if anchor.policy_active_call else 0,
+                    float(rq["P10"]),
+                    float(rq["P25"]),
+                    float(rq["P50"]),
+                    float(rq["P75"]),
+                    float(rq["P90"]),
+                    float(anchor.raw_pred_toman),
+                    float(rp["UP"]),
+                    float(rp["RANGE"]),
+                    float(rp["DOWN"]),
+                    float(pq["P10"]),
+                    float(pq["P25"]),
+                    float(pq["P50"]),
+                    float(pq["P75"]),
+                    float(pq["P90"]),
+                    float(anchor.policy_pred_toman),
+                    float(pp["UP"]),
+                    float(pp["RANGE"]),
+                    float(pp["DOWN"]),
+                ),
+            )
+            store._conn.execute(
+                "INSERT INTO shadow_scores (origin_close_epoch, horizon_minutes, "
+                "model_name, tehran_session_id, settled_wall_epoch, "
+                "abs_err_toman_raw, abs_err_toman_policy, energy_score_raw_bps, "
+                "energy_score_policy_bps, winkler_80_raw_bps, winkler_80_policy_bps, "
+                "in_band_80_raw, in_band_80_policy, brier_3class_raw, brier_3class_policy) "
+                "VALUES (?, ?, ?, ?, ?, 0.0, 0.0, ?, ?, 0.0, 0.0, 1, 1, 0.1, 0.1)",
+                (
+                    origin,
+                    horizon,
+                    model_name,
+                    str(anchor.tehran_session_id),
+                    target,
+                    float(anchor.raw_energy_score_bps),
+                    float(anchor.policy_energy_score_bps),
+                ),
+            )
+        store._conn.commit()
+        store.close()
+        connection = sqlite3.connect(str(path))
+        try:
+            connection.row_factory = sqlite3.Row
+            preds = [
+                dict(row) for row in connection.execute(release.LEDGER_PREDICTIONS_QUERY)
+            ]
+            outs = [dict(row) for row in connection.execute(release.LEDGER_OUTCOMES_QUERY)]
+            scs = [dict(row) for row in connection.execute(release.LEDGER_SCORES_QUERY)]
+        finally:
+            connection.close()
+        return release.canonical_ledger_digest(preds, outs, scs)
+
     @classmethod
     def setUpClass(cls):
         cls._tmp = tempfile.TemporaryDirectory()
         root = Path(cls._tmp.name)
-        anchors = build_anchors()
+        anchors = build_anchors(per_session=1, realized_return_bps=40.0)
+        base_bundle = valid_bundle(
+            candidate_anchors=tuple(anchors),
+            comparator_anchors_by_name=comparators_for(anchors),
+        )
+        cls.ledger_path = root / "valid_ledger.sqlite3"
+        digest = cls._build_matching_ledger(cls.ledger_path, base_bundle)
         bundle = valid_bundle(
             candidate_anchors=tuple(anchors),
             comparator_anchors_by_name=comparators_for(anchors),
+            ledger_digest_sha256=digest,
         )
         cls.valid_path = root / "valid_live_bundle.json"
         cls.valid_path.write_text(json.dumps(bundle.to_dict()), encoding="utf-8")
@@ -1579,9 +1727,24 @@ class V32Stage5HarnessProfileTests(unittest.TestCase):
             str(self.valid_path),
             "--owner-approval",
             str(self.owner_approval_path),
+            "--ledger-path",
+            str(self.ledger_path),
         )
         self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
         self.assertIn("RELEASE PROFILE PASSED", process.stdout)
+
+    def test_full_profile_without_ledger_path_exits_one(self):
+        process = self.run_harness(
+            "--profile",
+            "full",
+            "--evidence-bundle",
+            str(self.valid_path),
+            "--owner-approval",
+            str(self.owner_approval_path),
+        )
+        self.assertEqual(process.returncode, 1, process.stdout + process.stderr)
+        self.assertIn("RELEASE PROFILE BLOCKED", process.stdout)
+        self.assertIn("shadow_ledger_integrity", process.stdout)
 
     def test_full_profile_without_owner_approval_exits_one(self):
         process = self.run_harness(
@@ -1599,6 +1762,8 @@ class V32Stage5HarnessProfileTests(unittest.TestCase):
             str(self.synthetic_path),
             "--owner-approval",
             str(self.owner_approval_path),
+            "--ledger-path",
+            str(self.ledger_path),
         )
         self.assertEqual(process.returncode, 1, process.stdout + process.stderr)
         self.assertIn("RELEASE PROFILE BLOCKED", process.stdout)
@@ -1614,6 +1779,8 @@ class V32Stage5HarnessProfileTests(unittest.TestCase):
             str(self.missing_path),
             "--owner-approval",
             str(self.owner_approval_path),
+            "--ledger-path",
+            str(self.ledger_path),
         )
         self.assertEqual(process.returncode, 1, process.stdout + process.stderr)
         self.assertIn("EVIDENCE_BUNDLE_NOT_FOUND", process.stdout)
@@ -1657,6 +1824,11 @@ class V32Stage5LedgerDigestTests(unittest.TestCase):
         bundle_hashes: dict[int, str] | None = None,
         recorded_wall: dict[int, int] | None = None,
         actual_shift: dict[int, float] | None = None,
+        energy_override: tuple[int, int, str, float] | None = None,
+        pred_toman_shift: tuple[int, int, str, float] | None = None,
+        prob_up_override: tuple[int, int, str, float] | None = None,
+        active_override: tuple[int, int, str, int] | None = None,
+        drop_comparator: str | None = None,
     ) -> Path:
         from core.market_intelligence.pod_v32_training.shadow_runner import (
             ShadowLedgerStore,
@@ -1666,9 +1838,20 @@ class V32Stage5LedgerDigestTests(unittest.TestCase):
         bundle_hashes = bundle_hashes or {}
         recorded_wall = recorded_wall or {}
         actual_shift = actual_shift or {}
+        comparators = comparators_for(anchors)
+        rows_to_insert: list[tuple[str, release.HoldoutAnchorRecord]] = [
+            ("V3.2", anchor) for anchor in anchors
+        ]
+        for comp_name in release.REQUIRED_COMPARATOR_NAMES:
+            if comp_name == drop_comparator:
+                continue
+            for comp_anchor in comparators[comp_name]:
+                rows_to_insert.append((comp_name, comp_anchor))
+
         store = ShadowLedgerStore(path)
         seen_origins: set[int] = set()
-        for anchor in anchors:
+        seen_outcomes: set[tuple[int, int]] = set()
+        for model_name, anchor in rows_to_insert:
             origin = int(anchor.origin_epoch)
             horizon = int(anchor.horizon_minutes)
             target = origin + horizon * 60
@@ -1702,34 +1885,104 @@ class V32Stage5LedgerDigestTests(unittest.TestCase):
                         "{}",
                     ),
                 )
+            if (origin, horizon) not in seen_outcomes:
+                seen_outcomes.add((origin, horizon))
+                r_a = float(anchor.realized_return_bps)
+                store._conn.execute(
+                    "INSERT INTO shadow_outcomes (origin_close_epoch, horizon_minutes, "
+                    "target_close_epoch, tehran_session_id, status, settled_wall_epoch, "
+                    "actual_abshodeh_toman, realized_r_a_bps, realized_r_x_bps, "
+                    "realized_r_h_bps, realized_delta_b_bps, realized_class) "
+                    "VALUES (?, ?, ?, ?, 'EXACT', ?, ?, ?, ?, 0.0, 0.0, ?)",
+                    (
+                        origin,
+                        horizon,
+                        target,
+                        str(anchor.tehran_session_id),
+                        target,
+                        float(anchor.realized_abshodeh_toman)
+                        + float(actual_shift.get(origin, 0.0)),
+                        r_a,
+                        r_a,
+                        str(anchor.realized_class),
+                    ),
+                )
+            rq = anchor.raw_quantiles_bps
+            pq = anchor.policy_quantiles_bps
+            rp = dict(anchor.raw_probs)
+            pp = anchor.policy_probs
+            raw_pred_toman = float(anchor.raw_pred_toman)
+            active_flag = 1 if anchor.policy_active_call else 0
+            raw_energy = float(anchor.raw_energy_score_bps)
+            if (
+                pred_toman_shift is not None
+                and pred_toman_shift[:3] == (origin, horizon, model_name)
+            ):
+                raw_pred_toman += float(pred_toman_shift[3])
+            if (
+                prob_up_override is not None
+                and prob_up_override[:3] == (origin, horizon, model_name)
+            ):
+                rp["UP"] = float(prob_up_override[3])
+            if (
+                active_override is not None
+                and active_override[:3] == (origin, horizon, model_name)
+            ):
+                active_flag = int(active_override[3])
+            if (
+                energy_override is not None
+                and energy_override[:3] == (origin, horizon, model_name)
+            ):
+                raw_energy = float(energy_override[3])
+
             store._conn.execute(
-                "INSERT INTO shadow_outcomes (origin_close_epoch, horizon_minutes, "
-                "target_close_epoch, tehran_session_id, status, settled_wall_epoch, "
-                "actual_abshodeh_toman, realized_r_a_bps, realized_r_x_bps, "
-                "realized_r_h_bps, realized_delta_b_bps, realized_class) "
-                "VALUES (?, ?, ?, ?, 'EXACT', ?, ?, 40.0, 20.0, 15.0, 5.0, 'UP')",
+                "INSERT INTO shadow_predictions VALUES (?, ?, ?, ?, ?, ?, ?, "
+                "?, ?, ?, ?, ?, 12.0, ?, ?, ?, ?, "
+                "?, ?, ?, ?, ?, 12.0, ?, ?, ?, ?, "
+                "'stage1', 0.0, 0.0, 0.0, '[]', '{}')",
                 (
                     origin,
                     horizon,
+                    model_name,
                     target,
                     str(anchor.tehran_session_id),
-                    target,
-                    float(anchor.realized_abshodeh_toman)
-                    + float(actual_shift.get(origin, 0.0)),
+                    str(anchor.venue_regime),
+                    active_flag,
+                    float(rq["P10"]),
+                    float(rq["P25"]),
+                    float(rq["P50"]),
+                    float(rq["P75"]),
+                    float(rq["P90"]),
+                    raw_pred_toman,
+                    float(rp["UP"]),
+                    float(rp["RANGE"]),
+                    float(rp["DOWN"]),
+                    float(pq["P10"]),
+                    float(pq["P25"]),
+                    float(pq["P50"]),
+                    float(pq["P75"]),
+                    float(pq["P90"]),
+                    float(anchor.policy_pred_toman),
+                    float(pp["UP"]),
+                    float(pp["RANGE"]),
+                    float(pp["DOWN"]),
                 ),
             )
             store._conn.execute(
-                "INSERT INTO shadow_predictions VALUES (?, ?, 'V3.2', ?, ?, "
-                "'XAU_OPEN', 1, -25.0, -8.0, 0.0, 6.0, 20.0, 12.0, ?, "
-                "0.55, 0.30, 0.15, -25.0, -8.0, 0.0, 6.0, 20.0, 12.0, ?, "
-                "0.55, 0.30, 0.15, 'stage1', 0.0, 0.0, 0.0, '[]', '{}')",
+                "INSERT INTO shadow_scores (origin_close_epoch, horizon_minutes, "
+                "model_name, tehran_session_id, settled_wall_epoch, "
+                "abs_err_toman_raw, abs_err_toman_policy, energy_score_raw_bps, "
+                "energy_score_policy_bps, winkler_80_raw_bps, winkler_80_policy_bps, "
+                "in_band_80_raw, in_band_80_policy, brier_3class_raw, brier_3class_policy) "
+                "VALUES (?, ?, ?, ?, ?, 0.0, 0.0, ?, ?, 0.0, 0.0, 1, 1, 0.1, 0.1)",
                 (
                     origin,
                     horizon,
-                    target,
+                    model_name,
                     str(anchor.tehran_session_id),
-                    float(anchor.realized_abshodeh_toman),
-                    float(anchor.realized_abshodeh_toman),
+                    target,
+                    raw_energy,
+                    float(anchor.policy_energy_score_bps),
                 ),
             )
         store._conn.commit()
@@ -1747,31 +2000,12 @@ class V32Stage5LedgerDigestTests(unittest.TestCase):
             outcomes = [
                 dict(row) for row in connection.execute(release.LEDGER_OUTCOMES_QUERY)
             ]
+            scores = [
+                dict(row) for row in connection.execute(release.LEDGER_SCORES_QUERY)
+            ]
         finally:
             connection.close()
-        canonical = json.dumps(
-            {
-                "predictions": sorted(
-                    predictions,
-                    key=lambda row: (
-                        int(row["origin_close_epoch"]),
-                        int(row["horizon_minutes"]),
-                        str(row["model_name"]),
-                    ),
-                ),
-                "outcomes": sorted(
-                    outcomes,
-                    key=lambda row: (
-                        int(row["origin_close_epoch"]),
-                        int(row["horizon_minutes"]),
-                    ),
-                ),
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-            default=str,
-        )
-        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        return release.canonical_ledger_digest(predictions, outcomes, scores)
 
     def test_verify_ledger_digest_clean_and_mismatch(self) -> None:
         anchors = self._ledger_anchors()
@@ -1900,6 +2134,106 @@ class V32Stage5LedgerDigestTests(unittest.TestCase):
             self.assertFalse(verdict.summary["ledger"]["verified"])
             self.assertNotIn(
                 release.LEDGER_VIOLATION_DIGEST_MISMATCH, verdict.violations
+            )
+
+    def test_verify_ledger_detects_score_pred_prob_active_and_comparator_tampering(self) -> None:
+        anchors = self._ledger_anchors()
+        origin = int(anchors[0].origin_epoch)
+        horizon = int(anchors[0].horizon_minutes)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            clean = self._write_ledger(root / "clean.sqlite3", anchors)
+            clean_digest = self._expected_digest(clean)
+            bundle = self._bundle(anchors, ledger_digest_sha256=clean_digest)
+
+            energy_tamper = self._write_ledger(
+                root / "energy_tamper.sqlite3",
+                anchors,
+                energy_override=(origin, horizon, "V3.2", 999.0),
+            )
+            self.assertEqual(
+                set(
+                    release.verify_ledger_digest(
+                        energy_tamper, expected_digest=clean_digest, bundle=bundle
+                    )
+                ),
+                {
+                    release.LEDGER_VIOLATION_DIGEST_MISMATCH,
+                    release.LEDGER_VIOLATION_PREDICTION_MISMATCH,
+                },
+            )
+
+            toman_tamper = self._write_ledger(
+                root / "toman_tamper.sqlite3",
+                anchors,
+                pred_toman_shift=(origin, horizon, "B0_zero", 10_000_000.0),
+            )
+            self.assertIn(
+                release.LEDGER_VIOLATION_PREDICTION_MISMATCH,
+                release.verify_ledger_digest(
+                    toman_tamper, expected_digest=clean_digest, bundle=bundle
+                ),
+            )
+
+            prob_tamper = self._write_ledger(
+                root / "prob_tamper.sqlite3",
+                anchors,
+                prob_up_override=(origin, horizon, "V3.2", 0.01),
+            )
+            self.assertIn(
+                release.LEDGER_VIOLATION_PREDICTION_MISMATCH,
+                release.verify_ledger_digest(prob_tamper, bundle=bundle),
+            )
+
+            active_tamper = self._write_ledger(
+                root / "active_tamper.sqlite3",
+                anchors,
+                active_override=(origin, horizon, "V3.2", 0),
+            )
+            self.assertIn(
+                release.LEDGER_VIOLATION_PREDICTION_MISMATCH,
+                release.verify_ledger_digest(active_tamper, bundle=bundle),
+            )
+
+            missing_comp = self._write_ledger(
+                root / "missing_comp.sqlite3",
+                anchors,
+                drop_comparator="X0",
+            )
+            self.assertIn(
+                release.LEDGER_VIOLATION_MISSING_COMPARATOR,
+                release.verify_ledger_digest(missing_comp, bundle=bundle),
+            )
+
+            pre_origin = self._write_ledger(
+                root / "pre_origin.sqlite3",
+                anchors,
+                recorded_wall={origin: origin - 10},
+            )
+            self.assertIn(
+                release.LEDGER_VIOLATION_NON_PROSPECTIVE,
+                release.verify_ledger_digest(pre_origin, bundle=bundle),
+            )
+
+            verdict_missing = release.evaluate_release_gate(
+                bundle,
+                owner_approval=owner_approval_for(bundle),
+                ledger_path=None,
+                require_ledger=True,
+            )
+            self.assertIn(release.LEDGER_VIOLATION_REQUIRED, verdict_missing.violations)
+
+            verdict_enforced = release.evaluate_release_gate(
+                bundle,
+                owner_approval=owner_approval_for(bundle),
+                ledger_path=energy_tamper,
+                verify_ledger=False,
+                require_ledger=True,
+            )
+            self.assertTrue(verdict_enforced.summary["ledger"]["verified"])
+            self.assertIn(
+                release.LEDGER_VIOLATION_PREDICTION_MISMATCH,
+                verdict_enforced.violations,
             )
 
 

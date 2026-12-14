@@ -20,6 +20,7 @@ from core.market_intelligence.pod_v32.baselines import (
     BubbleMrRecord,
     FrozenB0MrFit,
 )
+from core.market_intelligence.pod_v32.offer_engines import ENGINE_A_COLUMNS
 from core.market_intelligence.pod_v32.oof_combiner import (
     DeskOOFCombiner,
     FrozenDeskCombinerFit,
@@ -27,7 +28,7 @@ from core.market_intelligence.pod_v32.oof_combiner import (
     SpecialistTrainingRow,
 )
 
-from .dataset_builder import AnchorRow
+from .dataset_builder import FEATURE_BLOCKS, AnchorRow
 
 ENGINE_B_RESERVED_ZERO = (2, 4, 5)
 ENGINE_B_CHANNELS = 26
@@ -463,6 +464,372 @@ class FoldBundle:
     seq_head: Any = None
     time_pillar: TimePillarModel | None = None
     feature_names: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    pattern_miner_model: Any = None
+    cross_pod_model: Any = None
+
+
+_CROSS_ENGINE_A_COLS: tuple[str, ...] = (
+    "ofi_count_60s",
+    "ofi_qty_60s",
+    "ofi_qty_300s",
+    "ofi_qty_900s",
+    "buy_price_chase_32",
+    "sell_undercut_pressure_32",
+    "buy_absorption_32",
+    "sell_absorption_32",
+    "virtual_spread_bps_last",
+    "inverted_time_share_300s",
+    "share_nonround_10k_300s",
+    "rare_ending_freq_300s",
+    "cond_share_300s",
+    "spread_phys_tmr_vs_spot_bps",
+    "spread_pn_tdy_vs_spot_bps",
+    "crossed_net_imb_300s",
+    "locked_net_imb_300s",
+    "approach_net_imb_300s",
+    "net_spread_compression_bps_300s",
+)
+
+_CROSS_MARKET_SPECS: tuple[tuple[str, str], ...] = (
+    ("xau_tech", "xau_r5_bps"),
+    ("xau_tech", "xau_r15_bps"),
+    ("xau_tech", "xau_r60_bps"),
+    ("xau_tech", "xau_is_open"),
+    ("xau_tech", "xau_london_ny_overlap"),
+    ("herat_tech", "herat_r5_bps"),
+    ("herat_tech", "herat_r15_bps"),
+    ("herat_tech", "herat_r60_bps"),
+    ("herat_tech", "herat_post_gap_bps"),
+    ("herat_tech", "herat_minutes_since_open"),
+    ("herat_patterns", "herat_trades_imb_15m"),
+    ("herat_patterns", "herat_carry_tmr_cash_excess_bps"),
+    ("herat_patterns", "usdt_herat_catchup_15m_bps"),
+    ("herat_patterns", "usdt_herat_basis_bps"),
+    ("abs_tech", "abs_r15_bps"),
+    ("abs_tech", "abs_r60_bps"),
+    ("abs_tech", "abs_bubble_z_288"),
+    ("abs_tech", "abs_bubble_vel_15m"),
+    ("abs_tech", "abs_bubble_vel_60m"),
+    ("abs_tech", "abs_rollup_imb_15m"),
+    ("time_context", "tehran_hour"),
+    ("time_context", "jalali_weekday"),
+    ("time_context", "bubble_regime_low"),
+    ("time_context", "bubble_regime_high"),
+)
+
+_CROSS_INTERACTION_NAMES: tuple[str, ...] = (
+    "herat_r15_x_ofi300",
+    "xau_r15_x_ofi300",
+    "parity_push_x_net_abs",
+    "bubble_x_sell_undercut",
+    "bubble_x_inverted_share",
+    "chase_imb_x_abs_bubble",
+    "bub_vel15_x_approach",
+    "usdt_catchup_x_crossed",
+)
+
+CROSS_POD_FEATURE_NAMES: tuple[str, ...] = (
+    _CROSS_ENGINE_A_COLS
+    + ("origin_bubble_bps",)
+    + tuple(col for _, col in _CROSS_MARKET_SPECS)
+    + _CROSS_INTERACTION_NAMES
+)
+
+_ENGINE_A_INDEX_MAP: dict[str, int] = {
+    name: index for index, name in enumerate(ENGINE_A_COLUMNS)
+}
+_BLOCK_INDEX_MAP: dict[str, dict[str, int]] = {
+    block: {col: idx for idx, col in enumerate(cols)}
+    for block, cols in FEATURE_BLOCKS.items()
+}
+
+
+def _has_primary_offers(offer: Any, idx: np.ndarray) -> np.ndarray:
+    """Return True where at least one primary Engine B offer token is active."""
+
+    if len(idx) == 0:
+        return np.zeros(0, dtype=bool)
+    return np.asarray(offer.masks[idx, :, 0].sum(axis=1) > 0.0, dtype=bool)
+
+
+def _cross_pod_feature_matrix(
+    rows: Sequence[AnchorRow], offer: Any, offer_index: np.ndarray
+) -> tuple[np.ndarray, tuple[str, ...]]:
+    """Build causal cross-pod feature matrix joining Engine A + market/time + products."""
+
+    if not rows:
+        return (
+            np.zeros((0, len(CROSS_POD_FEATURE_NAMES)), dtype=np.float64),
+            CROSS_POD_FEATURE_NAMES,
+        )
+    ea_mat = offer.engine_a[offer_index].astype(np.float64)
+    ea_indices = [_ENGINE_A_INDEX_MAP[col] for col in _CROSS_ENGINE_A_COLS]
+    ea_part = ea_mat[:, ea_indices]
+
+    origin_bub = np.asarray(
+        [float(row.origin_bubble_bps) for row in rows], dtype=np.float64
+    ).reshape(-1, 1)
+
+    market_cols: list[np.ndarray] = []
+    market_by_name: dict[str, np.ndarray] = {"origin_bubble_bps": origin_bub[:, 0]}
+    block_arrays: dict[str, np.ndarray] = {}
+    for block, col in _CROSS_MARKET_SPECS:
+        if block not in block_arrays:
+            block_arrays[block] = _block_matrix(rows, block)
+        arr = block_arrays[block][:, _BLOCK_INDEX_MAP[block][col]]
+        market_cols.append(arr.reshape(-1, 1))
+        market_by_name[col] = arr
+    market_part = np.hstack([origin_bub, *market_cols])
+
+    ea_by_name = {
+        col: ea_mat[:, _ENGINE_A_INDEX_MAP[col]] for col in _CROSS_ENGINE_A_COLS
+    }
+    interactions = np.column_stack(
+        [
+            market_by_name["herat_r15_bps"] * ea_by_name["ofi_qty_300s"],
+            market_by_name["xau_r15_bps"] * ea_by_name["ofi_qty_300s"],
+            (market_by_name["xau_r15_bps"] + market_by_name["herat_r15_bps"])
+            * (ea_by_name["buy_absorption_32"] - ea_by_name["sell_absorption_32"]),
+            market_by_name["origin_bubble_bps"]
+            * ea_by_name["sell_undercut_pressure_32"],
+            market_by_name["origin_bubble_bps"]
+            * ea_by_name["inverted_time_share_300s"],
+            (
+                ea_by_name["buy_price_chase_32"]
+                - ea_by_name["sell_undercut_pressure_32"]
+            )
+            * np.abs(market_by_name["origin_bubble_bps"]),
+            market_by_name["abs_bubble_vel_15m"] * ea_by_name["approach_net_imb_300s"],
+            market_by_name["usdt_herat_catchup_15m_bps"]
+            * ea_by_name["crossed_net_imb_300s"],
+        ]
+    )
+    combined = np.hstack([ea_part, market_part, interactions])
+    combined = np.nan_to_num(combined, nan=0.0, posinf=0.0, neginf=0.0)
+    return combined.astype(np.float64), CROSS_POD_FEATURE_NAMES
+
+
+_MINER_OFFER_COLS: tuple[str, ...] = (
+    "ofi_qty_300s",
+    "buy_price_chase_32",
+    "sell_undercut_pressure_32",
+    "inverted_time_share_300s",
+    "crossed_net_imb_300s",
+    "locked_net_imb_300s",
+    "approach_net_imb_300s",
+    "buy_absorption_32",
+    "sell_absorption_32",
+    "cond_share_300s",
+)
+_MINER_CONTEXT_COLS: tuple[str, ...] = (
+    "origin_bubble_bps",
+    "abs_bubble_z_288",
+    "herat_r15_bps",
+    "xau_r15_bps",
+    "xau_is_open",
+    "tehran_hour",
+    "bubble_regime_low",
+    "bubble_regime_high",
+)
+_MINER_BINARY_COLS: frozenset[str] = frozenset(
+    {"xau_is_open", "bubble_regime_low", "bubble_regime_high"}
+)
+
+
+def _eval_miner_conditions(
+    X: np.ndarray, conditions: tuple[tuple[int, str, float], ...]
+) -> np.ndarray:
+    hit = np.ones(len(X), dtype=bool)
+    for col_idx, op, threshold in conditions:
+        if op == ">=":
+            hit &= X[:, int(col_idx)] >= float(threshold)
+        elif op == "<=":
+            hit &= X[:, int(col_idx)] <= float(threshold)
+        else:
+            hit &= X[:, int(col_idx)] < float(threshold)
+    return hit
+
+
+class CausalPatternMiner:
+    """In-fold causal pattern miner over offer + cross-pod market regimes."""
+
+    def __init__(
+        self,
+        *,
+        min_support: int = 25,
+        max_support_frac: float = 0.45,
+        fdr_alpha: float = 0.15,
+        max_rules: int = 16,
+        jaccard_cap: float = 0.65,
+        shrink_k: float = 40.0,
+        clip_bps: float = 35.0,
+    ) -> None:
+        self.min_support = int(min_support)
+        self.max_support_frac = float(max_support_frac)
+        self.fdr_alpha = float(fdr_alpha)
+        self.max_rules = int(max_rules)
+        self.jaccard_cap = float(jaccard_cap)
+        self.shrink_k = float(shrink_k)
+        self.clip_bps = float(clip_bps)
+        self.rules: tuple[tuple[Any, ...], ...] = ()
+        self.newly_mined_count = 0
+        self.tested_count = 0
+        self.train_rows = 0
+
+    def fit(
+        self,
+        X: np.ndarray,
+        y: np.ndarray,
+        feature_names: Sequence[str],
+        active_mask: np.ndarray | None = None,
+    ) -> "CausalPatternMiner":
+        X_arr = np.asarray(X, dtype=np.float64)
+        y_arr = np.asarray(y, dtype=np.float64)
+        if active_mask is not None:
+            mask = np.asarray(active_mask, dtype=bool)
+            X_arr = X_arr[mask]
+            y_arr = y_arr[mask]
+        n_active = int(len(X_arr))
+        self.train_rows = n_active
+        if n_active < 40 or X_arr.shape[1] == 0:
+            self.rules = ()
+            self.newly_mined_count = 0
+            self.tested_count = 0
+            return self
+
+        names = tuple(str(n) for n in feature_names)
+        name_to_idx = {n: i for i, n in enumerate(names)}
+        max_support = max(self.min_support, int(self.max_support_frac * n_active))
+
+        # Precompute atomic predicates strictly on inner-train quantiles.
+        atomic_defs: list[tuple[str, tuple[tuple[int, str, float], ...], np.ndarray]] = []
+        predicates_by_name: dict[str, list[tuple[str, tuple[tuple[int, str, float], ...], np.ndarray]]] = {}
+        for j, col_name in enumerate(names):
+            col = X_arr[:, j]
+            if col_name in _MINER_BINARY_COLS:
+                hi_hit = col >= 0.5
+                lo_hit = col < 0.5
+                cands = [
+                    (f"{col_name}_on", ((j, ">=", 0.5),), hi_hit),
+                    (f"{col_name}_off", ((j, "<", 0.5),), lo_hit),
+                ]
+            else:
+                q15, q85 = np.quantile(col, [0.15, 0.85])
+                if float(q85) <= float(q15):
+                    continue
+                cands = [
+                    (f"{col_name}_hi", ((j, ">=", float(q85)),), col >= float(q85)),
+                    (f"{col_name}_lo", ((j, "<=", float(q15)),), col <= float(q15)),
+                ]
+            predicates_by_name[col_name] = cands
+            for label, conds, hit in cands:
+                atomic_defs.append((label, conds, hit))
+
+        all_candidates: list[tuple[str, tuple[tuple[int, str, float], ...], np.ndarray]] = list(
+            atomic_defs
+        )
+        for offer_col in _MINER_OFFER_COLS:
+            if offer_col not in name_to_idx or offer_col not in predicates_by_name:
+                continue
+            for ctx_col in _MINER_CONTEXT_COLS:
+                if ctx_col not in name_to_idx or ctx_col not in predicates_by_name:
+                    continue
+                for o_lbl, o_cond, o_hit in predicates_by_name[offer_col]:
+                    for c_lbl, c_cond, c_hit in predicates_by_name[ctx_col]:
+                        all_candidates.append(
+                            (f"{o_lbl}__AND__{c_lbl}", o_cond + c_cond, o_hit & c_hit)
+                        )
+
+        global_mean = float(np.mean(y_arr))
+        scored: list[tuple[float, float, int, float, str, tuple[tuple[int, str, float], ...], np.ndarray]] = []
+        for label, conds, hit in all_candidates:
+            n_hit = int(np.sum(hit))
+            if n_hit < self.min_support or n_hit > max_support:
+                continue
+            n_miss = n_active - n_hit
+            if n_miss < 2:
+                continue
+            y_hit = y_arr[hit]
+            y_miss = y_arr[~hit]
+            diff = float(np.mean(y_hit) - global_mean)
+            var_hit = float(np.var(y_hit, ddof=1))
+            var_miss = float(np.var(y_miss, ddof=1))
+            se = math.sqrt(max(var_hit / n_hit + var_miss / n_miss, 0.0))
+            if se <= 1e-9:
+                continue
+            t_stat = diff / se
+            p_val = math.erfc(abs(t_stat) / math.sqrt(2.0))
+            scored.append((p_val, t_stat, n_hit, diff, label, conds, hit))
+
+        m = len(scored)
+        self.tested_count = m
+        if m == 0:
+            self.rules = ()
+            self.newly_mined_count = 0
+            return self
+
+        scored.sort(key=lambda item: (item[0], -abs(item[1]), item[4]))
+        q_vals = [1.0] * m
+        running_min = 1.0
+        for rank in range(m - 1, -1, -1):
+            p_val = scored[rank][0]
+            bh = min(1.0, p_val * float(m) / float(rank + 1))
+            running_min = min(running_min, bh)
+            q_vals[rank] = running_min
+
+        survivors = [
+            (q_vals[i], *scored[i])
+            for i in range(m)
+            if q_vals[i] <= self.fdr_alpha
+        ]
+        survivors.sort(
+            key=lambda item: (abs(item[2]), -item[0], item[3], item[5]),
+            reverse=True,
+        )
+
+        kept_rules: list[tuple[Any, ...]] = []
+        kept_masks: list[np.ndarray] = []
+        for q_val, _p_val, t_stat, n_hit, diff, label, conds, hit in survivors:
+            duplicate = False
+            for existing_mask in kept_masks:
+                inter = int(np.sum(hit & existing_mask))
+                union = int(np.sum(hit | existing_mask))
+                if union > 0 and (inter / float(union)) > self.jaccard_cap:
+                    duplicate = True
+                    break
+            if duplicate:
+                continue
+            effect_bps = (float(n_hit) / (float(n_hit) + self.shrink_k)) * float(diff)
+            kept_rules.append(
+                (conds, float(effect_bps), int(n_hit), float(t_stat), float(q_val), str(label))
+            )
+            kept_masks.append(hit)
+            if len(kept_rules) >= self.max_rules:
+                break
+
+        self.rules = tuple(kept_rules)
+        self.newly_mined_count = len(self.rules)
+        return self
+
+    def predict(
+        self, X: np.ndarray, active_mask: np.ndarray | None = None
+    ) -> np.ndarray:
+        X_arr = np.asarray(X, dtype=np.float64)
+        n = len(X_arr)
+        if n == 0 or not self.rules:
+            return np.zeros(n, dtype=np.float64)
+        sums = np.zeros(n, dtype=np.float64)
+        counts = np.zeros(n, dtype=np.float64)
+        for conds, effect_bps, _support, _t_stat, _q_val, _label in self.rules:
+            hit = _eval_miner_conditions(X_arr, conds)
+            if bool(np.any(hit)):
+                sums[hit] += float(effect_bps)
+                counts[hit] += 1.0
+        out = np.where(counts > 0.0, sums / np.maximum(counts, 1.0), 0.0)
+        out = np.clip(out, -self.clip_bps, self.clip_bps)
+        if active_mask is not None:
+            out = np.where(np.asarray(active_mask, dtype=bool), out, 0.0)
+        return out.astype(np.float64)
 
 
 def _block_matrix(rows: Sequence[AnchorRow], block: str) -> np.ndarray:
@@ -598,18 +965,56 @@ def fit_fold_bundle(
     abs_model = fit_specialist("abs_tech", "abs_tech", bubble_target)
 
     train_offer_index = _offer_indices(offer, train)
+    has_offers = _has_primary_offers(offer, train_offer_index)
     engine_a_model = SpecialistRegressor("abs_engine_a", workers=workers)
     engine_a_train = offer.engine_a[train_offer_index].astype(np.float64)
     tr_mask = np.asarray([row.tehran_session_id in inner_tr_set for row in train])
     es_mask = np.asarray([row.tehran_session_id in inner_es_set for row in train])
     if not bool(tr_mask.any()):
         tr_mask = np.ones(len(train), dtype=bool)
-    engine_a_model.fit(
-        engine_a_train[tr_mask],
-        bubble_target[tr_mask],
-        X_es=engine_a_train[es_mask] if bool(es_mask.any()) else engine_a_train[tr_mask],
-        y_es=bubble_target[es_mask] if bool(es_mask.any()) else bubble_target[tr_mask],
+    tr_offer_mask = tr_mask & has_offers
+    es_offer_mask = es_mask & has_offers
+    if int(tr_offer_mask.sum()) >= 5:
+        es_use_mask = es_offer_mask if bool(es_offer_mask.any()) else tr_offer_mask
+        engine_a_model.fit(
+            engine_a_train[tr_offer_mask],
+            bubble_target[tr_offer_mask],
+            X_es=engine_a_train[es_use_mask],
+            y_es=bubble_target[es_use_mask],
+        )
+    else:
+        engine_a_model.fit(np.zeros((0, 0)), np.zeros(0))
+
+    X_cross, cross_names = _cross_pod_feature_matrix(
+        train, offer, train_offer_index
     )
+    pattern_miner_model = CausalPatternMiner().fit(
+        X_cross[tr_offer_mask],
+        bubble_target[tr_offer_mask],
+        cross_names,
+    )
+    cross_pod_model = SpecialistRegressor(
+        "abs_cross_pod_cond",
+        workers=workers,
+        params={
+            "max_depth": 2,
+            "num_leaves": 4,
+            "min_child_samples": 100,
+            "reg_alpha": 8.0,
+            "reg_lambda": 50.0,
+            "n_estimators": 150,
+        },
+    )
+    if int(tr_offer_mask.sum()) >= 5:
+        es_use_mask = es_offer_mask if bool(es_offer_mask.any()) else tr_offer_mask
+        cross_pod_model.fit(
+            X_cross[tr_offer_mask],
+            bubble_target[tr_offer_mask],
+            X_es=X_cross[es_use_mask],
+            y_es=bubble_target[es_use_mask],
+        )
+    else:
+        cross_pod_model.fit(np.zeros((0, 0)), np.zeros(0))
 
     # News residual branches only learn where a non-zero news archive exists.
     def fit_news(
@@ -635,23 +1040,21 @@ def fit_fold_bundle(
     news_abs = fit_news("abs_news", bubble_target)
 
     seq_head = None
-    if _TORCH_AVAILABLE:
+    if _TORCH_AVAILABLE and bool(tr_offer_mask.any()):
         train_seq_index = train_offer_index
-        tr_mask_all = np.asarray([row.tehran_session_id in inner_tr_set for row in train])
-        es_mask_all = np.asarray([row.tehran_session_id in inner_es_set for row in train])
-        if bool(tr_mask_all.any()):
-            head = SequenceHead(seed=seed, threads=seq_threads)
-            head.fit(
-                offer.engine_b[train_seq_index[tr_mask_all]],
-                offer.masks[train_seq_index[tr_mask_all]],
-                offer.skipped[train_seq_index[tr_mask_all]],
-                bubble_target[tr_mask_all],
-                offer.engine_b[train_seq_index[es_mask_all]],
-                offer.masks[train_seq_index[es_mask_all]],
-                offer.skipped[train_seq_index[es_mask_all]],
-                bubble_target[es_mask_all],
-            )
-            seq_head = head
+        es_seq_mask = es_offer_mask if bool(es_offer_mask.any()) else tr_offer_mask
+        head = SequenceHead(seed=seed, threads=seq_threads)
+        head.fit(
+            offer.engine_b[train_seq_index[tr_offer_mask]],
+            offer.masks[train_seq_index[tr_offer_mask]],
+            offer.skipped[train_seq_index[tr_offer_mask]],
+            bubble_target[tr_offer_mask],
+            offer.engine_b[train_seq_index[es_seq_mask]],
+            offer.masks[train_seq_index[es_seq_mask]],
+            offer.skipped[train_seq_index[es_seq_mask]],
+            bubble_target[es_seq_mask],
+        )
+        seq_head = head
 
     time_records = [
         (time_pillar_key(row), row.delta_b_bps)
@@ -675,6 +1078,8 @@ def fit_fold_bundle(
         seq_head=seq_head,
         time_pillar=time_pillar,
         feature_names={},
+        pattern_miner_model=pattern_miner_model,
+        cross_pod_model=cross_pod_model,
     )
 
 
@@ -686,7 +1091,10 @@ def predict_fold(
     if not rows:
         return []
     offer_index = _offer_indices(offer, rows)
+    has_offers_bool = _has_primary_offers(offer, offer_index)
+    has_offers = has_offers_bool.astype(np.float64)
     xau_open = np.asarray([row.is_xau_open_origin for row in rows])
+    X_cross, _ = _cross_pod_feature_matrix(rows, offer, offer_index)
     signals = {
         "xau_tech": bundle.xau_model.predict(_block_matrix(rows, "xau_tech")) * xau_open,
         "herat_tech": bundle.herat_tech_model.predict(_block_matrix(rows, "herat_tech")),
@@ -697,27 +1105,48 @@ def predict_fold(
         "abs_tech": bundle.abs_model.predict(_block_matrix(rows, "abs_tech")),
         "abs_engine_a": bundle.engine_a_model.predict(
             offer.engine_a[offer_index].astype(np.float64)
+        )
+        * has_offers,
+        "abs_pattern_miner": (
+            bundle.pattern_miner_model.predict(X_cross, active_mask=has_offers_bool)
+            if bundle.pattern_miner_model is not None
+            else np.zeros(len(rows), dtype=np.float64)
+        ),
+        "abs_cross_pod_cond": (
+            bundle.cross_pod_model.predict(X_cross) * has_offers
+            if bundle.cross_pod_model is not None
+            else np.zeros(len(rows), dtype=np.float64)
         ),
         "xau_news": bundle.news_xau_model.predict(_block_matrix(rows, "news_features")) * xau_open,
         "herat_news": bundle.news_herat_model.predict(_block_matrix(rows, "news_features")),
         "abs_news": bundle.news_abs_model.predict(_block_matrix(rows, "news_features")),
     }
     if bundle.seq_head is not None:
-        signals["abs_engine_b"] = bundle.seq_head.predict(
-            offer.engine_b[offer_index], offer.masks[offer_index], offer.skipped[offer_index]
+        signals["abs_engine_b"] = (
+            bundle.seq_head.predict(
+                offer.engine_b[offer_index],
+                offer.masks[offer_index],
+                offer.skipped[offer_index],
+            )
+            * has_offers
         )
+    else:
+        signals["abs_engine_b"] = np.zeros(len(rows), dtype=np.float64)
     results: list[dict[str, Any]] = []
     for position, row in enumerate(rows):
         baseline = b0_mr_p50(bundle.b0_fit, row.origin_bubble_bps)
         bubble_signals = (
             float(signals["abs_tech"][position])
             + float(signals["abs_engine_a"][position])
-            + float(signals.get("abs_engine_b", np.zeros(len(rows)))[position])
+            + float(signals["abs_engine_b"][position])
+            + float(signals["abs_pattern_miner"][position])
+            + float(signals["abs_cross_pod_cond"][position])
             + float(signals["abs_news"][position])
         )
         results.append(
             {
                 "row": row,
+                "has_offers": bool(has_offers_bool[position]),
                 "baseline_p50": baseline,
                 "baseline_sigma": bundle.b0_fit.sigma_bps,
                 "p50": bubble_signals,
@@ -728,7 +1157,15 @@ def predict_fold(
 
 
 DESK_SIGNALS: Mapping[str, tuple[str, ...]] = {
-    "BUBBLE": ("abs_b0_mr", "abs_tech", "abs_engine_a", "abs_engine_b", "abs_news"),
+    "BUBBLE": (
+        "abs_b0_mr",
+        "abs_tech",
+        "abs_engine_a",
+        "abs_engine_b",
+        "abs_pattern_miner",
+        "abs_cross_pod_cond",
+        "abs_news",
+    ),
     "XAU": ("xau_tech", "xau_news"),
     "HERAT": ("herat_tech", "herat_patterns", "herat_news"),
 }
@@ -743,12 +1180,17 @@ DESK_GROUP_CAPS: Mapping[str, Mapping[str, float]] = {
 def desk_specs(desk: str) -> tuple[SpecialistSpec, ...]:
     specs: list[SpecialistSpec] = []
     for name in DESK_SIGNALS[desk]:
-        if name in ("abs_engine_a", "abs_engine_b"):
+        if name in (
+            "abs_engine_a",
+            "abs_engine_b",
+            "abs_pattern_miner",
+            "abs_cross_pod_cond",
+        ):
             specs.append(
                 SpecialistSpec(
                     name=name,
                     group="patterns",
-                    evidence_ids=("offers",),
+                    evidence_ids=("offers", name),
                     common_cause_ids=("offer_flow",),
                 )
             )
@@ -824,6 +1266,7 @@ def run_dev_oof(
                     "origin_bubble": row.origin_bubble_bps,
                     "baseline_p50": prediction["baseline_p50"],
                     "baseline_sigma": prediction["baseline_sigma"],
+                    "has_offers": bool(prediction.get("has_offers", False)),
                     "signals": prediction["signals"],
                     "p50": prediction["p50"],
                     "time_key": key,
@@ -1073,16 +1516,25 @@ def tune_combiner_lambda_on_dev(
     lambdas: Sequence[float] = (18.0, 36.0, 72.0, 144.0),
     embargo_seconds: int = 86400,
 ) -> dict[str, Any]:
-    """Choose lambda strictly inside Dev OOF using per-fold future-tight fits."""
+    """Nested walk-forward Dev OOF lambda selector (strictly causal per fold).
 
-    folds = sorted({str(record["fold"]) for record in oof_rows})
+    Each fold ``k`` receives a fit whose lambda is chosen using ONLY earlier
+    folds ``< k`` so mutating fold ``k + 1`` labels changes fold ``k`` by ``0.0``.
+    ``best_lambda`` aggregates all Dev folds solely for the frozen post-Dev holdout
+    combiner.
+    """
+
     fold_origins: dict[str, int] = {}
     for record in oof_rows:
         fold = str(record["fold"])
         origin = int(record["origin_close_epoch"])
         fold_origins[fold] = min(origin, fold_origins.get(fold, origin))
-    scores: dict[float, list[float]] = {float(lam): [] for lam in lambdas}
-    fits: dict[float, dict[str, FrozenDeskCombinerFit]] = {float(lam): {} for lam in lambdas}
+    folds = sorted(fold_origins, key=lambda f: (fold_origins[f], f))
+    ordered_lambdas = tuple(float(lam) for lam in lambdas)
+    fold_mae: dict[float, dict[str, float]] = {lam: {} for lam in ordered_lambdas}
+    fits: dict[float, dict[str, FrozenDeskCombinerFit]] = {
+        lam: {} for lam in ordered_lambdas
+    }
     for fold in folds:
         val_start = fold_origins[fold]
         fit_cutoff = val_start - int(embargo_seconds)
@@ -1094,7 +1546,10 @@ def tune_combiner_lambda_on_dev(
         ]
         if not training_records:
             continue
-        for lam in scores:
+        fold_rows = [
+            record for record in oof_rows if str(record["fold"]) == fold
+        ]
+        for lam in ordered_lambdas:
             try:
                 fit = fit_desk_combiner(
                     desk, training_records, fit_cutoff_epoch=fit_cutoff, lam=lam
@@ -1102,9 +1557,6 @@ def tune_combiner_lambda_on_dev(
             except Exception:
                 continue
             fits[lam][fold] = fit
-            fold_rows = [
-                record for record in oof_rows if str(record["fold"]) == fold
-            ]
             errors: list[float] = []
             for record in fold_rows:
                 baseline, realized = _desk_baseline_and_realized(desk, record)
@@ -1121,10 +1573,32 @@ def tune_combiner_lambda_on_dev(
                     continue
                 errors.append(abs(prediction - realized))
             if errors:
-                scores[lam].append(float(np.mean(errors)))
+                fold_mae[lam][fold] = float(np.mean(errors))
+
+    nested_fits: dict[str, FrozenDeskCombinerFit] = {}
+    default_lam = ordered_lambdas[min(2, len(ordered_lambdas) - 1)] if ordered_lambdas else 36.0
+    for idx, fold in enumerate(folds):
+        prior_folds = folds[:idx]
+        chosen_lam = default_lam
+        if prior_folds:
+            prior_scores = {
+                lam: float(np.mean([fold_mae[lam][pf] for pf in prior_folds]))
+                for lam in ordered_lambdas
+                if all(pf in fold_mae[lam] for pf in prior_folds)
+            }
+            if prior_scores:
+                chosen_lam = min(prior_scores, key=lambda lam: (prior_scores[lam], lam))
+        if fold in fits.get(chosen_lam, {}):
+            nested_fits[fold] = fits[chosen_lam][fold]
+        else:
+            for lam in ordered_lambdas:
+                if fold in fits.get(lam, {}):
+                    nested_fits[fold] = fits[lam][fold]
+                    break
+
     summary = {
-        lam: (float(np.mean(values)) if values else float("inf"))
-        for lam, values in scores.items()
+        lam: (float(np.mean(list(vals.values()))) if vals else float("inf"))
+        for lam, vals in fold_mae.items()
     }
     best = min(summary, key=lambda lam: (summary[lam], lam))
-    return {"best_lambda": best, "mae_by_lambda": summary, "fits": fits[best]}
+    return {"best_lambda": best, "mae_by_lambda": summary, "fits": nested_fits}

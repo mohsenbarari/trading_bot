@@ -831,6 +831,8 @@ class StagingBundleRoundTripTests(unittest.TestCase):
                 "herat_pattern_model": fb.herat_pattern_model,
                 "abs_model": fb.abs_model,
                 "engine_a_model": fb.engine_a_model,
+                "pattern_miner_model": fb.pattern_miner_model,
+                "cross_pod_model": fb.cross_pod_model,
                 "news_xau_model": fb.news_xau_model,
                 "news_herat_model": fb.news_herat_model,
                 "news_abs_model": fb.news_abs_model,
@@ -920,6 +922,7 @@ class OfferAnchorCausalityRegressionTests(unittest.TestCase):
         settlement: str = "TOMORROW",
         persisted: int | None = None,
         eligible: bool = True,
+        conditional: bool = False,
     ) -> dict[str, object]:
         return {
             "occurred_epoch": np.int64(occurred),
@@ -932,7 +935,7 @@ class OfferAnchorCausalityRegressionTests(unittest.TestCase):
             "raw_price_toman": np.float64(price),
             "quantity": np.float64(2.0),
             "is_ml_spot_eligible": eligible,
-            "is_conditional": False,
+            "is_conditional": conditional,
             "quality_state": "ELIGIBLE",
         }
 
@@ -994,8 +997,7 @@ class OfferAnchorCausalityRegressionTests(unittest.TestCase):
         )
         self.assertEqual(leak_diff, 0.0)
 
-        # ``P0-01``: a non-ML-spot-eligible offer is auxiliary only; it can never
-        # enter the primary Engine B sequence.
+        # Non-conditional, non-ML-spot-eligible offers are completely filtered out.
         ineligible_frame = self._frame(
             self._primary_records()
             + [
@@ -1006,17 +1008,50 @@ class OfferAnchorCausalityRegressionTests(unittest.TestCase):
                     "BUY",
                     120_000_000.0,
                     eligible=False,
+                    conditional=False,
+                )
+            ]
+        )
+        dropped_aux, _ = extract_single_anchor_offer_features(
+            epoch, offers_frame=ineligible_frame
+        )
+        self.assertTrue(np.array_equal(baseline.engine_b, dropped_aux.engine_b))
+        self.assertTrue(np.array_equal(baseline.masks, dropped_aux.masks))
+        self.assertTrue(np.array_equal(baseline.skipped, dropped_aux.skipped))
+        self.assertTrue(np.array_equal(baseline.engine_a, dropped_aux.engine_a))
+
+        # Auxiliary conditional / secondary-submarket offers stay excluded from
+        # Engine B and primary spot virtual_spread_bps_last while feeding Engine A.
+        from core.market_intelligence.pod_v32.offer_engines import ENGINE_A_COLUMNS
+
+        aux_frame = self._frame(
+            self._primary_records()
+            + [
+                self._record(
+                    epoch - 200,
+                    epoch - 190,
+                    502,
+                    "BUY",
+                    125_000_000.0,
+                    form="PHYSICAL",
+                    settlement="TOMORROW",
+                    eligible=False,
+                    conditional=True,
                 )
             ]
         )
         auxiliary, _ = extract_single_anchor_offer_features(
-            epoch, offers_frame=ineligible_frame
+            epoch, offers_frame=aux_frame
         )
         self.assertTrue(np.array_equal(baseline.engine_b, auxiliary.engine_b))
         self.assertTrue(np.array_equal(baseline.masks, auxiliary.masks))
         self.assertTrue(np.array_equal(baseline.skipped, auxiliary.skipped))
-        # Engine A still receives the auxiliary stream on purpose.
         self.assertFalse(np.array_equal(baseline.engine_a, auxiliary.engine_a))
+        vspread_idx = ENGINE_A_COLUMNS.index("virtual_spread_bps_last")
+        self.assertEqual(
+            float(baseline.engine_a[0, vspread_idx]),
+            float(auxiliary.engine_a[0, vspread_idx]),
+        )
 
     def test_engine_b_stays_primary_submarket_only_above_400_secondary(self) -> None:
         epoch = self.EPOCH
@@ -1122,6 +1157,273 @@ class OfferAnchorCausalityRegressionTests(unittest.TestCase):
         self.assertEqual(report["max_abs_p50_diff_bps"], 0.0)
         self.assertEqual(report["evaluated_horizons"], 3.0)
         self.assertGreater(report["evaluated_origins"], 0.0)
+
+
+class CodexV325AuditRegressionTests(unittest.TestCase):
+    """Comprehensive Step 4 regressions for V3.2.5."""
+
+    EPOCH = 1796832000
+
+    @staticmethod
+    def _build_frame(rows: list[dict[str, object]]):
+        import pandas as pd
+
+        cols = list(OFFER_COLUMNS)
+        if any("fact_id" in row for row in rows):
+            cols = cols + ["fact_id"]
+        frame = pd.DataFrame(rows, columns=cols)
+        frame["is_ml_spot_eligible"] = frame["is_ml_spot_eligible"].astype(bool)
+        frame["is_conditional"] = frame["is_conditional"].astype(bool)
+        return frame
+
+    @staticmethod
+    def _offer_row(
+        occurred: float,
+        known: float,
+        seq: int,
+        side: str,
+        price: float,
+        *,
+        fact_id: str | None = None,
+    ) -> dict[str, object]:
+        row: dict[str, object] = {
+            "occurred_epoch": float(occurred),
+            "available_epoch": float(known),
+            "persisted_epoch": float(known),
+            "source_sequence": int(seq),
+            "trade_form": "PAPER_NORMAL",
+            "settlement": "TOMORROW",
+            "side": side,
+            "raw_price_toman": float(price),
+            "quantity": 2.0,
+            "is_ml_spot_eligible": True,
+            "is_conditional": False,
+            "quality_state": "ELIGIBLE",
+        }
+        if fact_id is not None:
+            row["fact_id"] = fact_id
+        return row
+
+    def test_subsecond_offer_and_order_reversed_fact_dedup_and_train_live_parity(self) -> None:
+        epoch = self.EPOCH
+        base_rows = [
+            self._offer_row(
+                epoch - 1600 + i * 50,
+                epoch - 1595 + i * 50,
+                i,
+                "BUY" if i % 2 == 0 else "SELL",
+                110_000_000.0 + 1000.0 * i,
+                fact_id=f"f-{i}",
+            )
+            for i in range(25)
+        ]
+        # +0.9s sub-second offer occurred in the past but becomes known after epoch.
+        subsec_rows = base_rows + [
+            self._offer_row(
+                epoch - 5.0,
+                epoch + 0.9,
+                999,
+                "BUY",
+                125_000_000.0,
+                fact_id="f-subsec",
+            )
+        ]
+        t_base, c_base = extract_single_anchor_offer_features(
+            epoch, offers_frame=self._build_frame(base_rows)
+        )
+        t_sub, c_sub = extract_single_anchor_offer_features(
+            epoch, offers_frame=self._build_frame(subsec_rows)
+        )
+        self.assertEqual(c_base, c_sub)
+        self.assertEqual(float(np.max(np.abs(t_base.engine_a - t_sub.engine_a))), 0.0)
+        self.assertEqual(float(np.max(np.abs(t_base.engine_b - t_sub.engine_b))), 0.0)
+
+        # Duplicate fact_id and reversed input order give bit-identical features.
+        dup_rows = list(reversed(base_rows)) + [
+            {**base_rows[5], "available_epoch": float(epoch - 1), "persisted_epoch": float(epoch - 1)},
+        ]
+        t_dup, c_dup = extract_single_anchor_offer_features(
+            epoch, offers_frame=self._build_frame(dup_rows)
+        )
+        self.assertEqual(c_base, c_dup)
+        self.assertEqual(float(np.max(np.abs(t_base.engine_a - t_dup.engine_a))), 0.0)
+        self.assertEqual(float(np.max(np.abs(t_base.engine_b - t_dup.engine_b))), 0.0)
+
+        # Train (_process_day_offers) == Live (extract_single_anchor_offer_features) exact 0.0 diff.
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        from core.market_intelligence.pod_v32_training.offer_features_fast import (
+            _day_offer_rows,
+            _process_day_offers,
+        )
+
+        tehran_day = datetime.fromtimestamp(epoch, ZoneInfo("Asia/Tehran")).date().isoformat()
+        day_start = epoch - 3600
+        day_end = epoch + 3600
+        day_rows = _day_offer_rows(self._build_frame(base_rows), day_start, day_end)
+        batch = _process_day_offers(
+            {
+                "anchors": [epoch],
+                "rows": day_rows,
+            }
+        )
+        self.assertEqual(
+            float(np.max(np.abs(t_base.engine_a[0] - batch["engine_a"][0]))), 0.0
+        )
+        self.assertEqual(
+            float(np.max(np.abs(t_base.engine_b[0] - batch["engine_b"][0]))), 0.0
+        )
+
+    def test_nested_walk_forward_oof_lambda_isolation(self) -> None:
+        from dataclasses import replace as dc_replace
+        from core.market_intelligence.pod_v32_training.desk_models import (
+            predict_fold,
+            run_dev_oof,
+            tune_combiner_lambda_on_dev,
+        )
+
+        dataset = _synthetic_dataset(108, horizon=60)
+        offer = _synthetic_offer(dataset)
+        oof = run_dev_oof(dataset, offer, 60, workers=1, seq_threads=1)
+        base_tune = tune_combiner_lambda_on_dev("BUBBLE", oof)
+        fold_names = sorted(
+            {str(r["fold"]) for r in oof},
+            key=lambda f: min(int(r["origin_close_epoch"]) for r in oof if str(r["fold"]) == f),
+        )
+        self.assertGreaterEqual(len(fold_names), 4)
+        f2, f3 = fold_names[1], fold_names[2]
+        mutated_oof = [
+            {**rec, "realized_delta": float(rec["realized_delta"]) + 900.0}
+            if str(rec["fold"]) == f3
+            else rec
+            for rec in oof
+        ]
+        mut_tune = tune_combiner_lambda_on_dev("BUBBLE", mutated_oof)
+        self.assertEqual(base_tune["fits"][f2].lam, mut_tune["fits"][f2].lam)
+        self.assertEqual(base_tune["fits"][f2].weights, mut_tune["fits"][f2].weights)
+
+    def test_macro_initial_zero_and_return_bps_max_gap(self) -> None:
+        import sqlite3
+        import tempfile
+        from core.market_intelligence.pod_v32_training.dataset_builder import (
+            OhlcvSeries,
+            _return_bps,
+            load_macro_archive,
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / "macro.sqlite3"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                "CREATE TABLE macro_calendar_events ("
+                "event_epoch INTEGER, initial_surprise_z REAL, surprise_z REAL, "
+                "initial_actual_epoch INTEGER, forecast_updated_epoch INTEGER)"
+            )
+            conn.execute(
+                "INSERT INTO macro_calendar_events VALUES (?, 0.0, 3.5, ?, ?)",
+                (1796800000, 1796800010, 1796790000),
+            )
+            conn.commit()
+            conn.close()
+            macro = load_macro_archive(db_path)
+            surprise, upcoming, just_rel = macro.features(1796800300)
+            self.assertEqual(surprise, 0.0)
+            self.assertEqual(just_rel, 1.0)
+            self.assertEqual(upcoming, 0.0)
+
+        # 48,900s overnight gap exceeds 1800s max_gap for a 15m return.
+        series = OhlcvSeries(
+            code="ABSHODEH_PAPER_TOMORROW",
+            close_epochs=np.asarray([1_000_000, 1_048_900], dtype=np.int64),
+            close=np.asarray([100_000_000.0, 120_000_000.0], dtype=np.float64),
+            high=np.asarray([100_000_000.0, 120_000_000.0], dtype=np.float64),
+            low=np.asarray([100_000_000.0, 120_000_000.0], dtype=np.float64),
+            buy_count=np.asarray([1, 1], dtype=np.int64),
+            sell_count=np.asarray([1, 1], dtype=np.int64),
+        )
+        self.assertEqual(_return_bps(series, 1, 15), 0.0)
+
+    def test_causal_pattern_miner_cross_pod_outage_gating_time_guard_and_pathwise(self) -> None:
+        from dataclasses import replace as dc_replace
+        from core.market_intelligence.pod_v32.oof_combiner import FrozenDeskCombinerFit
+        from core.market_intelligence.pod_v32_training.brain_4a_and_eval import (
+            compute_pathwise_metrics,
+            effective_time_variant_for_combiner,
+        )
+        from core.market_intelligence.pod_v32_training.desk_models import (
+            CausalPatternMiner,
+            fit_fold_bundle,
+            predict_fold,
+        )
+
+        # 1) CausalPatternMiner + cross_pod_cond + outage zeroing
+        dataset = _synthetic_dataset(60, horizon=60)
+        offer = _synthetic_offer(dataset)
+        fold = dataset.splits.folds[0]
+        # Force strong pattern in synthetic offer so CausalPatternMiner can mine on >= 40 rows
+        # (use FINAL-like fold on 24 warmup + dev rows if W1 is smaller)
+        bundle = fit_fold_bundle(dataset, fold, 60, offer, workers=1, seq_threads=1, seed=7)
+        val_rows = [
+            r for r in dataset.for_horizon(60) if r.tehran_session_id in set(fold.val_sessions)
+        ]
+        preds_active = predict_fold(bundle, val_rows, offer)
+        self.assertTrue(all(p["has_offers"] for p in preds_active))
+        self.assertIn("abs_pattern_miner", preds_active[0]["signals"])
+        self.assertIn("abs_cross_pod_cond", preds_active[0]["signals"])
+
+        zero_masks = np.zeros_like(offer.masks)
+        outage_offer = dc_replace(offer, masks=zero_masks)
+        preds_outage = predict_fold(bundle, val_rows, outage_offer)
+        for p in preds_outage:
+            self.assertFalse(p["has_offers"])
+            for k in ("abs_engine_a", "abs_engine_b", "abs_pattern_miner", "abs_cross_pod_cond"):
+                self.assertEqual(p["signals"][k], 0.0)
+
+        rng = np.random.default_rng(19)
+        X = rng.normal(size=(120, 4))
+        y = np.where(X[:, 0] >= np.quantile(X[:, 0], 0.85), 25.0, 0.0) + rng.normal(0.0, 1.0, 120)
+        miner = CausalPatternMiner(min_support=15).fit(X, y, ("f0", "f1", "f2", "f3"))
+        self.assertGreater(miner.newly_mined_count, 0)
+        out_inactive = miner.predict(X, active_mask=np.zeros(120, dtype=bool))
+        self.assertTrue(np.all(out_inactive == 0.0))
+
+        # 2) TimePillar guard on zero-weight combiner
+        zero_fit = FrozenDeskCombinerFit(
+            desk="BUBBLE",
+            model_version="v1",
+            fit_cutoff_epoch=1,
+            embargo_seconds=86400,
+            lam=36.0,
+            total_weight_cap=1.0,
+            group_weight_caps={},
+            clusters=(),
+            weights=(),
+            weight_bounds=(0.0, 1.0),
+            clip_bounds=(-250.0, 250.0),
+            centering_medians={},
+            fallback_masks={},
+            residual_intercept_bps=0.0,
+            residual_sigma_bps=10.0,
+            min_sigma_bps=6.0,
+            training_rows=10,
+            selection_rows=10,
+            specialist_meta={},
+        )
+        self.assertEqual(effective_time_variant_for_combiner("center_only", zero_fit), "none")
+        self.assertEqual(effective_time_variant_for_combiner("both", zero_fit), "scale_only")
+
+        # 3) 48-step pathwise scoring
+        sim_paths = np.zeros((32, 48), dtype=np.float64)
+        sim_paths[:, 5] = 20.0
+        sim_paths[:, 47] = -5.0
+        real_path = np.zeros(48, dtype=np.float64)
+        real_path[5] = 20.0
+        real_path[10] = 35.0
+        real_path[47] = -10.0
+        pw = compute_pathwise_metrics([sim_paths], [real_path])
+        self.assertEqual(pw["n_anchors"], 1)
+        self.assertEqual(pw["reversal_brier"], 0.0)
+        self.assertGreater(pw["path_energy_score_bps"], 0.0)
 
 
 if __name__ == "__main__":

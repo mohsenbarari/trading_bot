@@ -258,6 +258,8 @@ def reconstruct_fold_bundle(
         seq_head=reconstruct_sequence_head(horizon_minutes, torch_payload),
         time_pillar=payload.get("time_pillar"),
         feature_names={},
+        pattern_miner_model=payload.get("pattern_miner_model"),
+        cross_pod_model=payload.get("cross_pod_model"),
     )
 
 

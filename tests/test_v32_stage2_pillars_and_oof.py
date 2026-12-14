@@ -2072,6 +2072,163 @@ class V32Stage2PillarsAndOOFTests(unittest.TestCase):
             [10.0, 15.0, 25.0],
         )
 
+    def test_oof_combiner_clone_invariance_without_blind_lineage_collapse(self):
+        import random
+        from core.market_intelligence.pod_v32 import oof_combiner as oc
+
+        rng = random.Random(42)
+        rows_single = []
+        rows_cloned = []
+        for idx in range(40):
+            base_epoch = CUTOFF - EMBARGO - 1000 - (40 - idx) * 900
+            a_val = (idx % 7 - 3) * 4.0
+            b_val = ((idx * 3) % 5 - 2) * 3.5 + rng.uniform(-1.0, 1.0)
+            target = 0.4 * a_val + 0.6 * b_val
+            sigs_single = {"sig_a": a_val, "sig_b": b_val}
+            sigs_cloned = {
+                "sig_a": a_val,
+                "sig_b": b_val,
+                **{f"sig_a_clone_{k}": a_val for k in range(6)},
+            }
+            for lst, sigs in ((rows_single, sigs_single), (rows_cloned, sigs_cloned)):
+                lst.append(
+                    oc.SpecialistTrainingRow(
+                        target_close_epoch=base_epoch,
+                        label_available_epoch=base_epoch,
+                        baseline_p50_bps=0.0,
+                        realized_delta_bps=target,
+                        specialist_signals=sigs,
+                        fold_id="W1" if idx < 20 else "W2",
+                    )
+                )
+        specs_single = (
+            oc.SpecialistSpec(
+                name="sig_a",
+                group="patterns",
+                evidence_ids=("offers", "a"),
+                common_cause_ids=("offer_flow",),
+            ),
+            oc.SpecialistSpec(
+                name="sig_b",
+                group="patterns",
+                evidence_ids=("offers", "b"),
+                common_cause_ids=("offer_flow",),
+            ),
+        )
+        specs_cloned = specs_single + tuple(
+            oc.SpecialistSpec(
+                name=f"sig_a_clone_{k}",
+                group="patterns",
+                evidence_ids=("offers", "a"),
+                common_cause_ids=("offer_flow",),
+            )
+            for k in range(6)
+        )
+        comb = oc.DeskOOFCombiner("BUBBLE")
+        fit_1x = comb.fit(
+            rows_single,
+            fit_cutoff_epoch=CUTOFF,
+            specialists=specs_single,
+            embargo_seconds=EMBARGO,
+        )
+        fit_7x = comb.fit(
+            rows_cloned,
+            fit_cutoff_epoch=CUTOFF,
+            specialists=specs_cloned,
+            embargo_seconds=EMBARGO,
+        )
+        # Distinct vectors sharing evidence_ids=("offers",) remain separate clusters.
+        self.assertEqual(len(fit_1x.clusters), 2)
+        self.assertEqual(len(fit_7x.clusters), 2)
+        res_1x = comb.predict(
+            fit_1x,
+            origin_epoch=ORIGIN,
+            baseline_p50_bps=0.0,
+            baseline_sigma_bps=10.0,
+            specialist_signals={"sig_a": 5.0, "sig_b": -3.0},
+            cycle=make_cycle(),
+            decision=make_decision(),
+        )
+        res_7x = comb.predict(
+            fit_7x,
+            origin_epoch=ORIGIN,
+            baseline_p50_bps=0.0,
+            baseline_sigma_bps=10.0,
+            specialist_signals={
+                "sig_a": 5.0,
+                "sig_b": -3.0,
+                **{f"sig_a_clone_{k}": 5.0 for k in range(6)},
+            },
+            cycle=make_cycle(),
+            decision=make_decision(),
+        )
+        self.assertAlmostEqual(res_1x.p50_bps, res_7x.p50_bps, places=10)
+
+    def test_engine_b_cutoff_age_and_time_weighted_inversion(self):
+        # ch1 = log1p(cutoff_epoch - row.epoch) / _LOG_AGE_SCALE -> older rows have larger ch1
+        events = [
+            oe.OfferEngineEvent(
+                occurred_epoch=ORIGIN - offset,
+                effective_known_epoch=ORIGIN - offset,
+                source_sequence=idx,
+                event_id=f"ev-{idx}",
+                side="BUY" if idx == 0 else "SELL",
+                price_toman=110_050_000.0 if idx == 0 else 110_000_000.0,
+                quantity=2.0,
+                submarket="TOMORROW",
+                paper_kind="PAPER_NORMAL",
+                gap=50_000.0,
+                gap_previous=0.0,
+                state_current="CROSS",
+                state_previous="OPEN",
+                motion="ADVANCE",
+                availability="BOTH",
+            )
+            for idx, offset in enumerate((840, 120, 2, 0))
+        ]
+        out = oe.extract_engine_b_features(events, cutoff_epoch=ORIGIN)
+        ch1 = [float(out.matrix[-4 + i][1]) for i in range(4)]
+        self.assertGreater(ch1[0], ch1[1])
+        self.assertGreater(ch1[1], ch1[2])
+        self.assertEqual(ch1[3], 0.0)
+
+        # ch25 = causal time-weighted inverted fraction over last <= 300s
+        def _inv_frac(inv_duration_sec: int) -> float:
+            start = ORIGIN - 300
+            ev_list = [
+                oe.OfferEngineEvent(
+                    occurred_epoch=start,
+                    effective_known_epoch=start,
+                    source_sequence=1,
+                    event_id="b1",
+                    side="BUY",
+                    price_toman=110_100_000.0,
+                    quantity=2.0,
+                    submarket="TOMORROW",
+                    paper_kind="PAPER_NORMAL",
+                    availability="BOTH",
+                ),
+                oe.OfferEngineEvent(
+                    occurred_epoch=ORIGIN - inv_duration_sec,
+                    effective_known_epoch=ORIGIN - inv_duration_sec,
+                    source_sequence=2,
+                    event_id="s1",
+                    side="SELL",
+                    price_toman=110_000_000.0,
+                    quantity=2.0,
+                    submarket="TOMORROW",
+                    paper_kind="PAPER_NORMAL",
+                    availability="BOTH",
+                ),
+            ]
+            res = oe.extract_engine_b_features(ev_list, cutoff_epoch=ORIGIN)
+            return float(res.matrix[-1][25])
+
+        f5, f80, f240 = _inv_frac(5), _inv_frac(80), _inv_frac(240)
+        self.assertLess(f5, f80)
+        self.assertLess(f80, f240)
+        self.assertGreater(f240, 0.70)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2781,12 +2781,14 @@ def run_full_profile(
     for note, _ in notes:
         print(note)
     environment_ok = all_suites_ok and meta_ok
-    if evidence_bundle is None or owner_approval is None:
+    if evidence_bundle is None or owner_approval is None or ledger_path is None:
         print("OUTSTANDING Stage 5 live release adapters:")
         for adapter in OUTSTANDING_ADAPTERS:
             print(f"  - {adapter}")
         if evidence_bundle is not None and owner_approval is None:
             print("  - detached_owner_promotion_approval")
+        if evidence_bundle is not None and ledger_path is None:
+            print("  - shadow_ledger_integrity")
         print(
             f"\nRELEASE PROFILE BLOCKED: {len(OUTSTANDING_ADAPTERS)} live "
             "release adapters OUTSTANDING. Exit 1."
@@ -2795,7 +2797,8 @@ def run_full_profile(
     verdict = v32_release.evaluate_release_gate_from_path(
         Path(evidence_bundle),
         owner_approval_path=Path(owner_approval),
-        ledger_path=Path(ledger_path) if ledger_path is not None else None,
+        ledger_path=Path(ledger_path),
+        require_ledger=True,
     )
     print(f"\nEvidence bundle: {evidence_bundle}")
     print(f"Owner approval: {owner_approval}")

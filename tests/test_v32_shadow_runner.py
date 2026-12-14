@@ -1261,6 +1261,167 @@ class ProspectiveIntegrityRegressionTests(unittest.TestCase):
             # Replay cycles can never change the prospective session counts.
             self.assertEqual(mixed_status["min_independent_sessions_settled"], 2)
 
+    def test_v325_prospective_spoof_per_horizon_soak_scores_v31_and_attribution(self) -> None:
+        from core.market_intelligence.pod_v32_training.shadow_runner import (
+            COMPARATOR_MODEL_NAMES,
+            ShadowLedgerStore,
+            _load_v31_live_match,
+            build_soak_status,
+            normalize_run_mode,
+        )
+
+        origin = self.ORIGIN
+        with self.assertRaises(ValueError):
+            normalize_run_mode("PROSPECTIVE", origin_close_epoch=origin, now_epoch=origin + 3600)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # Per-horizon soak at recorded_wall = origin + 1900 excludes 30m (1800)
+            # while counting 60m (3600) and 240m (14400); missing V3.2 score blocks ready.
+            store = ShadowLedgerStore(root / "horizon_soak.sqlite3")
+            models = ("V3.2", *COMPARATOR_MODEL_NAMES)
+            store._conn.execute(
+                "INSERT INTO shadow_cycles VALUES (" + ",".join(["?"] * 23) + ")",
+                (
+                    origin,
+                    origin + 1900,
+                    "S-H",
+                    "OPEN",
+                    "PROSPECTIVE",
+                    "bundle-v32",
+                    "sha-h",
+                    "git-sha",
+                    110_000_000.0,
+                    110_000_000.0,
+                    4400.0,
+                    110_000_000.0,
+                    10.0,
+                    1,
+                    "CALM_RANGE",
+                    12,
+                    8.0,
+                    22.0,
+                    210.0,
+                    0.0,
+                    0.0,
+                    0,
+                    "{}",
+                ),
+            )
+            for horizon in (30, 60, 240):
+                target = origin + horizon * 60
+                store._conn.execute(
+                    "INSERT INTO shadow_outcomes (origin_close_epoch, horizon_minutes, "
+                    "target_close_epoch, tehran_session_id, status, settled_wall_epoch, "
+                    "actual_abshodeh_toman, realized_r_a_bps, realized_r_x_bps, "
+                    "realized_r_h_bps, realized_delta_b_bps, realized_class) "
+                    "VALUES (?, ?, ?, 'S-H', 'EXACT', ?, 110000000.0, 20.0, 10.0, 5.0, 5.0, 'UP')",
+                    (origin, horizon, target, target),
+                )
+                for model in models:
+                    store._conn.execute(
+                        "INSERT INTO shadow_predictions VALUES (?, ?, ?, ?, 'S-H', 'XAU_OPEN', 1, "
+                        "-25.0, -8.0, 0.0, 6.0, 20.0, 12.0, 110_000_000.0, "
+                        "0.55, 0.30, 0.15, -25.0, -8.0, 0.0, 6.0, 20.0, 12.0, "
+                        "110_000_000.0, 0.55, 0.30, 0.15, 'stage1', 0.0, 0.0, 0.0, "
+                        "'[]', '{}')",
+                        (origin, horizon, model, target),
+                    )
+                    if model == "V3.2" and horizon == 240:
+                        continue
+                    store._conn.execute(
+                        "INSERT INTO shadow_scores VALUES (?, ?, ?, 'S-H', ?, 100.0, 100.0, "
+                        "40.0, 40.0, 25.0, 25.0, 1, 1, 0.1, 0.1)",
+                        (origin, horizon, model, target),
+                    )
+            store._conn.commit()
+            try:
+                st = build_soak_status(store, target_sessions=1)
+            finally:
+                store.close()
+            self.assertNotIn("30", st["independent_sessions_settled"])
+            self.assertEqual(st["independent_sessions_settled"].get("60"), 1)
+            self.assertNotIn("240", st["independent_sessions_settled"])
+            self.assertFalse(st["ready_for_release_gate"])
+            self.assertTrue(st["pod_memory_diagnostics"]["advisory_only"])
+
+            # Strict V3.1 schema: reject available=0, empty decision_state, future tick_epoch
+            v31_path = root / "v31_strict.sqlite3"
+            conn = sqlite3.connect(str(v31_path))
+            conn.execute(
+                "CREATE TABLE eval_ticks (tick_epoch INTEGER NOT NULL, "
+                "origin_bar_epoch INTEGER NOT NULL, horizon TEXT NOT NULL, "
+                "target_epoch INTEGER NOT NULL, origin_abshodeh_toman REAL NOT NULL)"
+            )
+            conn.execute(
+                "CREATE TABLE eval_branch_predictions (tick_epoch INTEGER, "
+                "branch_id TEXT, horizon TEXT, p10_bps REAL, p50_bps REAL, "
+                "p90_bps REAL, prob_up REAL, prob_range REAL, prob_down REAL, "
+                "decision_state TEXT, abstain_reason TEXT, available INTEGER)"
+            )
+            tick_ep = origin + 100
+            for h_lbl, mins, avail, dstate in (
+                ("30m", 30, 0, "ACTIVE"),
+                ("60m", 60, 1, ""),
+                ("240m", 240, 1, "ACTIVE"),
+            ):
+                conn.execute(
+                    "INSERT INTO eval_ticks VALUES (?, ?, ?, ?, ?)",
+                    (tick_ep, origin, h_lbl, origin + mins * 60, 110_000_000.0),
+                )
+                conn.execute(
+                    "INSERT INTO eval_branch_predictions VALUES "
+                    "(?, 'quant_core_4a', ?, -20.0, 0.0, 20.0, 0.3, 0.4, 0.3, ?, '', ?)",
+                    (tick_ep, h_lbl, dstate, avail),
+                )
+            conn.commit()
+            conn.close()
+            # max_wall_epoch before tick_ep rejects even 240m; after tick_ep allows only 240m
+            self.assertEqual(
+                _load_v31_live_match(
+                    v31_path, origin, origin_abshodeh_toman=110_000_000.0, max_wall_epoch=origin + 50
+                ),
+                {},
+            )
+            matched = _load_v31_live_match(
+                v31_path, origin, origin_abshodeh_toman=110_000_000.0, max_wall_epoch=origin + 200
+            )
+            self.assertEqual(sorted(matched), [240])
+
+            # run_shadow_tick writes attribution_toman into meta_json and v32_shadow_latest.json
+            paths = _prepare_paths(root)
+            shadow_attr = root / "shadow_attr"
+            res = run_shadow_tick(
+                bundle_dir=_staging_bundle_dir(),
+                shadow_dir=shadow_attr,
+                ohlcv_db=paths["grid"],
+                news_db=paths["news"],
+                macro_db=paths["macro"],
+                offers_tail=paths["offers"],
+                v31_ledger_db=paths["v31"],
+                now_epoch=LIVE_ORIGIN,
+                origin_epoch=LIVE_ORIGIN,
+            )
+            self.assertIn("attribution_toman_by_horizon", res)
+            latest_doc = json.loads((shadow_attr / "v32_shadow_latest.json").read_text(encoding="utf-8"))
+            self.assertIn("attribution_toman_by_horizon", latest_doc)
+            check_store = ShadowLedgerStore(shadow_attr / "v32_shadow_ledger.sqlite3")
+            try:
+                v32_preds = [
+                    p
+                    for p in check_store.fetch_predictions(LIVE_ORIGIN, 60)
+                    if p["model_name"] == "V3.2"
+                ]
+            finally:
+                check_store.close()
+            self.assertEqual(len(v32_preds), 1)
+            meta = json.loads(v32_preds[0]["meta_json"])
+            self.assertIn("attribution_toman", meta)
+            self.assertEqual(
+                set(meta["attribution_toman"]),
+                {"xau_toman", "herat_toman", "bubble_toman", "offers_toman"},
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

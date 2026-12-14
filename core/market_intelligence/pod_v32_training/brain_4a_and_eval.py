@@ -410,9 +410,11 @@ def historical_innovation_pool(grid: Any, *, fit_cutoff_epoch: int, days: int = 
             current = float(item.close[index])
             if previous > 0.0 and current > 0.0:
                 ret = 10000.0 * math.log(current / previous)
-                fallback_mapping[epoch] = ret
-                if epoch - prev_epoch == STEP_SECONDS:
+                gap = epoch - prev_epoch
+                if gap == STEP_SECONDS:
                     mapping[epoch] = ret
+                if 0 < gap <= 1800:
+                    fallback_mapping[epoch] = ret
         maps[name] = mapping if len(mapping) >= 100 else fallback_mapping
     common = sorted(set(maps["r_x"]) & set(maps["r_h"]) & set(maps["r_a"]))
     r_x = np.asarray([maps["r_x"][epoch] for epoch in common], dtype=np.float64)
@@ -543,6 +545,7 @@ def run_anchor_4a(
             horizon: ensemble.cumulative_r_a_bps[:, index - 1].copy()
             for horizon, index in HORIZON_STEP_INDEX.items()
         },
+        "ra_paths_48": ensemble.cumulative_r_a_bps.copy(),
     }
     if crosscheck:
         result["crosscheck"] = crosscheck_vectorized_engine(
@@ -1295,6 +1298,124 @@ def _attach_causal_oof_combiners(
         record["oof_bubble_p50"] = float(bubble_p50)
 
 
+def effective_time_variant_for_combiner(
+    variant: str, bubble_combiner: Any | None
+) -> str:
+    """Block TimePillar center shift when the Bubble combiner has zero weight."""
+
+    v = str(variant or "none")
+    total_w = (
+        sum(abs(float(w)) for w in bubble_combiner.weights)
+        if bubble_combiner is not None
+        else 0.0
+    )
+    if total_w <= 1e-12:
+        if v == "center_only":
+            return "none"
+        if v == "both":
+            return "scale_only"
+    return v
+
+
+def realized_48_step_path_bps(
+    grid: Any, origin_epoch: int, origin_abshodeh_toman: float
+) -> np.ndarray | None:
+    """Build realized 48-step 5m path (bps vs origin) from closed Abshodeh bars."""
+
+    if grid is None or origin_abshodeh_toman <= 0.0:
+        return None
+    try:
+        series = grid.get("ABSHODEH_PAPER_TOMORROW")
+    except KeyError:
+        return None
+    target_48 = int(origin_epoch) + STEPS_PER_TRAJECTORY * 300
+    if series.exact(target_48) is None:
+        return None
+    left = int(np.searchsorted(series.close_epochs, int(origin_epoch), side="right"))
+    right = int(np.searchsorted(series.close_epochs, target_48, side="right"))
+    if (right - left) < 6:
+        return None
+    path = np.zeros(STEPS_PER_TRAJECTORY, dtype=np.float64)
+    for step in range(STEPS_PER_TRAJECTORY):
+        t_k = int(origin_epoch) + 300 * (step + 1)
+        pos = series.last_at_or_before(t_k)
+        if pos is None:
+            return None
+        px = float(series.close[pos])
+        if px <= 0.0 or not math.isfinite(px):
+            return None
+        path[step] = 1.0e4 * math.log(px / float(origin_abshodeh_toman))
+    return path
+
+
+def compute_pathwise_metrics(
+    paths_list: Sequence[np.ndarray], realized_list: Sequence[np.ndarray]
+) -> dict[str, Any]:
+    """48-step pathwise Energy Score, MFE/MAE excursions, peak step & reversal Brier."""
+
+    n = min(len(paths_list), len(realized_list))
+    if n == 0:
+        return {
+            "n_anchors": 0,
+            "path_energy_score_bps": None,
+            "mfe_mae_bps": None,
+            "mae_excursion_mae_bps": None,
+            "peak_step_mae": None,
+            "reversal_brier": None,
+        }
+    inv_sqrt_steps = 1.0 / math.sqrt(float(STEPS_PER_TRAJECTORY))
+    es_vals: list[float] = []
+    mfe_errs: list[float] = []
+    mae_exc_errs: list[float] = []
+    peak_errs: list[float] = []
+    rev_briers: list[float] = []
+    for idx in range(n):
+        X = np.asarray(paths_list[idx], dtype=np.float64)
+        y = np.asarray(realized_list[idx], dtype=np.float64)
+        if X.ndim != 2 or X.shape[0] == 0 or X.shape[1] != y.shape[0]:
+            continue
+        term1 = float(np.mean(np.linalg.norm(X - y[None, :], axis=1)))
+        m = X.shape[0]
+        if m > 1:
+            if m > 128:
+                X_sub = X[:128]
+            else:
+                X_sub = X
+            diffs = X_sub[:, None, :] - X_sub[None, :, :]
+            pair_norms = np.linalg.norm(diffs, axis=2)
+            tri_sum = float(np.sum(pair_norms))
+            k = X_sub.shape[0]
+            term2 = tri_sum / float(k * (k - 1))
+        else:
+            term2 = 0.0
+        es_vals.append((term1 - 0.5 * term2) * inv_sqrt_steps)
+        mfe_pred = float(np.median(np.max(X, axis=1)))
+        mfe_true = float(np.max(y))
+        mfe_errs.append(abs(mfe_pred - mfe_true))
+        mae_pred = float(np.median(np.min(X, axis=1)))
+        mae_true = float(np.min(y))
+        mae_exc_errs.append(abs(mae_pred - mae_true))
+        peak_pred = float(np.median(np.argmax(np.abs(X), axis=1)))
+        peak_true = float(np.argmax(np.abs(y)))
+        peak_errs.append(abs(peak_pred - peak_true))
+        y_rev = 1.0 if (abs(float(y[5])) >= 10.0 and (float(y[47]) - float(y[5])) * float(y[5]) < 0.0) else 0.0
+        x_rev = np.where(
+            (np.abs(X[:, 5]) >= 10.0) & (((X[:, 47] - X[:, 5]) * X[:, 5]) < 0.0),
+            1.0,
+            0.0,
+        )
+        p_rev = float(np.mean(x_rev))
+        rev_briers.append((p_rev - y_rev) ** 2)
+    return {
+        "n_anchors": len(es_vals),
+        "path_energy_score_bps": float(np.mean(es_vals)) if es_vals else None,
+        "mfe_mae_bps": float(np.mean(mfe_errs)) if mfe_errs else None,
+        "mae_excursion_mae_bps": float(np.mean(mae_exc_errs)) if mae_exc_errs else None,
+        "peak_step_mae": float(np.mean(peak_errs)) if peak_errs else None,
+        "reversal_brier": float(np.mean(rev_briers)) if rev_briers else None,
+    }
+
+
 def run_dev_pipeline(
     dataset: Any,
     offer: Any,
@@ -1343,7 +1464,10 @@ def run_dev_pipeline(
             for desk in ("XAU", "HERAT", "BUBBLE")
         }
         ablations = _oof_ablations(oof)
-        selected_time_variant = str(ablations.get("selected_time_variant", "none"))
+        raw_selected_time_variant = str(ablations.get("selected_time_variant", "none"))
+        selected_time_variant = effective_time_variant_for_combiner(
+            raw_selected_time_variant, final_combiners["BUBBLE"]
+        )
         final_time_pillar = TimePillarModel().fit(
             [
                 (
@@ -1375,6 +1499,7 @@ def run_dev_pipeline(
             "combiners": final_combiners,
             "final_bundle": final_bundle,
             "time_pillar": final_time_pillar,
+            "raw_selected_time_variant": raw_selected_time_variant,
             "selected_time_variant": selected_time_variant,
             "curve": curve,
             "oof_sessions": len({record["session"] for record in oof}),
@@ -1583,7 +1708,7 @@ def _slice_key(row: AnchorRow, plan: Any | None = None) -> dict[str, str]:
             "13-17" if 13 <= moment_hour < 17 else
             "17-22" if 17 <= moment_hour < 22 else "OFF"
         ),
-        "xau_state": "Weekday_XAU_Open" if row.is_xau_open_origin else "Saturday_XAU_Closed",
+        "xau_state": "Weekday_XAU_Open" if row.is_xau_open_origin else "XAU_Closed_Weekend",
         "regime": row.bubble_regime_bin,
         "holdout_parity": (
             "ODD" if row.tehran_session_id in odd_sessions else
@@ -1876,13 +2001,17 @@ def run_holdout_pipeline(
 ) -> dict[str, Any]:
     """Evaluate untouched 40-session holdout with coherent 3-desk -> 4A paths."""
 
-    from .desk_models import fit_b0_mr, predict_desk_centers
+    from .desk_models import (
+        DESK_SIGNALS,
+        combiner_predict_p50,
+        fit_b0_mr,
+        predict_desk_centers,
+    )
 
     plan = dataset.splits
     if plan is None:
         raise ValueError("dataset must carry chronological splits")
     holdout_sessions = set(plan.holdout_sessions)
-    pool = historical_innovation_pool(grid, fit_cutoff_epoch=plan.holdout_start_epoch)
 
     canonical_horizons = tuple(sorted(int(h) for h in artifacts["horizons"]))
     canonical_rep_h = max(canonical_horizons)
@@ -1904,12 +2033,35 @@ def run_holdout_pipeline(
     # can therefore never change a forecast.
     bases_horizon = min(canonical_horizons)
     representative_rows: dict[int, AnchorRow] = {}
+    session_first_origin: dict[str, int] = {}
     for origin_ep, hmap in sorted(rows_by_origin.items()):
-        representative_rows[origin_ep] = hmap.get(bases_horizon) or hmap[min(hmap)]
+        rep = hmap.get(bases_horizon) or hmap[min(hmap)]
+        representative_rows[origin_ep] = rep
+        sid = str(rep.tehran_session_id)
+        if sid not in session_first_origin or origin_ep < session_first_origin[sid]:
+            session_first_origin[sid] = origin_ep
+
+    session_pools: dict[str, dict[str, np.ndarray]] = {
+        sid: historical_innovation_pool(grid, fit_cutoff_epoch=first_ep)
+        for sid, first_ep in session_first_origin.items()
+    }
+    fallback_pool = historical_innovation_pool(grid, fit_cutoff_epoch=plan.holdout_start_epoch)
 
     preds_by_key: dict[tuple[int, int], dict[str, Any]] = {}
     fallbacks_by_h: dict[str, dict[str, int]] = {}
     native_desk_mae: dict[str, Any] = {}
+    offer_family_masks: dict[str, tuple[str, ...]] = {
+        "no_engine_a": ("abs_engine_a",),
+        "no_engine_b": ("abs_engine_b",),
+        "no_pattern_miner": ("abs_pattern_miner",),
+        "no_cross_pod_cond": ("abs_cross_pod_cond",),
+        "no_offers_all": (
+            "abs_engine_a",
+            "abs_engine_b",
+            "abs_pattern_miner",
+            "abs_cross_pod_cond",
+        ),
+    }
     for hh in canonical_horizons:
         h_art = artifacts["horizons"][hh]
         synthetic_rows = [
@@ -1926,12 +2078,58 @@ def run_holdout_pipeline(
         )
         fallbacks_by_h[str(hh)] = dict(fb)
         tp = h_art["time_pillar"]
-        tp_variant = str(h_art.get("selected_time_variant", "none"))
+        bubble_combiner = h_art["combiners"].get("BUBBLE")
+        raw_tp_variant = str(
+            h_art.get(
+                "raw_selected_time_variant",
+                h_art.get("selected_time_variant", "none"),
+            )
+        )
+        tp_variant = effective_time_variant_for_combiner(
+            str(h_art.get("selected_time_variant", "none")),
+            bubble_combiner,
+        )
         for item in enriched:
             bubble_adj, _ = tp.apply(
                 item["time_key"], item["bubble_p50"], 10.0, tp_variant
             )
             item["bubble_p50_tp"] = float(bubble_adj)
+            raw_time_only_shift = 0.0
+            if tp is not None and raw_tp_variant in ("center_only", "both"):
+                raw_time_only_shift, _ = tp.apply(
+                    item["time_key"], 0.0, 10.0, raw_tp_variant
+                )
+            item["raw_time_zero_p50"] = float(raw_time_only_shift)
+            masked_bubbles: dict[str, float] = {}
+            sigs = item["signals"]
+            origin_i = int(item["row"].origin_close_epoch)
+            for mname, drop_cols in offer_family_masks.items():
+                if (
+                    bubble_combiner is None
+                    or bubble_combiner.training_rows <= 0
+                    or sum(abs(float(w)) for w in bubble_combiner.weights) <= 1e-12
+                ):
+                    masked_bubbles[mname] = float(bubble_adj)
+                    continue
+                filtered_sigs = {
+                    k: (0.0 if k in drop_cols else float(sigs[k]))
+                    for k in DESK_SIGNALS["BUBBLE"]
+                    if k in sigs
+                }
+                try:
+                    base_b = combiner_predict_p50(
+                        bubble_combiner,
+                        origin_epoch=origin_i,
+                        horizon_minutes=hh,
+                        baseline_p50_bps=0.0,
+                        baseline_sigma_bps=max(float(bubble_combiner.residual_sigma_bps), 1.0),
+                        signals=filtered_sigs,
+                    )
+                except Exception:
+                    base_b = float(item["bubble_p50"])
+                adj_b, _ = tp.apply(item["time_key"], base_b, 10.0, tp_variant)
+                masked_bubbles[mname] = float(adj_b)
+            item["masked_bubble_p50_tp"] = masked_bubbles
             preds_by_key[(int(item["row"].origin_close_epoch), hh)] = item
         labeled: list[tuple[AnchorRow, dict[str, Any]]] = [
             (rows_by_origin[origin_ep][hh], preds_by_key[(origin_ep, hh)])
@@ -1985,6 +2183,18 @@ def run_holdout_pipeline(
         "B0_mr": {},
         "B0_mr_plus_XH": {},
     }
+    ctrl_240m_records: dict[str, list[HoldoutAnchorRecord]] = {
+        "A_B0_zero": [],
+        "B_plus_absorption": [],
+        "C_plus_time": [],
+        "D_full_v32": [],
+    }
+    offer_ablation_records: dict[str, list[HoldoutAnchorRecord]] = {
+        mname: [] for mname in offer_family_masks
+    }
+    pathwise_v32_paths: list[np.ndarray] = []
+    pathwise_b0_paths: list[np.ndarray] = []
+    pathwise_realized: list[np.ndarray] = []
     ttm_base_records: list[HoldoutAnchorRecord] = []
     ttm_cand_records: list[HoldoutAnchorRecord] = []
     ttm_base_intraday: list[HoldoutAnchorRecord] = []
@@ -2001,6 +2211,7 @@ def run_holdout_pipeline(
 
     for origin_ep, hmap in sorted(rows_by_origin.items()):
         rep_row = hmap.get(min(canonical_horizons)) or hmap[min(hmap)]
+        pool = session_pools.get(rep_row.tehran_session_id, fallback_pool)
         masks = VenueStepMasks.from_calendar(origin_ep)
         rep_curve = artifacts["horizons"][canonical_rep_h]["curve"]
 
@@ -2021,6 +2232,11 @@ def run_holdout_pipeline(
         }
         b0mr_curve = {
             hh: preds_by_key[(origin_ep, hh)]["b0_mr_p50"]
+            for hh in canonical_horizons
+            if (origin_ep, hh) in preds_by_key
+        }
+        time_zero_curve = {
+            hh: preds_by_key[(origin_ep, hh)]["raw_time_zero_p50"]
             for hh in canonical_horizons
             if (origin_ep, hh) in preds_by_key
         }
@@ -2048,6 +2264,8 @@ def run_holdout_pipeline(
             "B0_zero": (desk_curves_to_step_drifts({"XAU": xau_curve, "HERAT": herat_curve, "BUBBLE": {}}, masks), zero_curve),
             "B0_mr": (desk_curves_to_step_drifts({"XAU": {}, "HERAT": {}, "BUBBLE": b0mr_curve}, masks), rep_curve),
             "B0_mr_plus_XH": (desk_curves_to_step_drifts({"XAU": xau_curve, "HERAT": herat_curve, "BUBBLE": b0mr_curve}, masks), rep_curve),
+            "B_plus_absorption": (desk_curves_to_step_drifts({"XAU": xau_curve, "HERAT": herat_curve, "BUBBLE": {}}, masks), rep_curve),
+            "C_plus_time": (desk_curves_to_step_drifts({"XAU": xau_curve, "HERAT": herat_curve, "BUBBLE": time_zero_curve}, masks), rep_curve),
         }
         cf_sims = {
             cf_name: run_anchor_4a(
@@ -2055,6 +2273,40 @@ def run_holdout_pipeline(
             )
             for cf_name, (cf_drifts, cf_curve) in cf_specs.items()
         }
+        offer_sims: dict[str, dict[str, Any]] = {}
+        for mname in offer_family_masks:
+            m_curve = {
+                hh: preds_by_key[(origin_ep, hh)]["masked_bubble_p50_tp"][mname]
+                for hh in canonical_horizons
+                if (origin_ep, hh) in preds_by_key
+            }
+            if all(
+                abs(m_curve.get(hh, 0.0) - bubble_curve.get(hh, 0.0)) <= 1e-12
+                for hh in canonical_horizons
+            ):
+                offer_sims[mname] = sim
+            else:
+                m_drifts = desk_curves_to_step_drifts(
+                    {"XAU": xau_curve, "HERAT": herat_curve, "BUBBLE": m_curve},
+                    masks,
+                )
+                offer_sims[mname] = run_anchor_4a(
+                    rep_row,
+                    rep_curve,
+                    pool,
+                    n_paths=n_paths,
+                    seed=7919,
+                    desk_step_drifts=m_drifts,
+                )
+
+        if 240 in hmap:
+            r_path = realized_48_step_path_bps(
+                grid, origin_ep, float(rep_row.origin_abshodeh_toman)
+            )
+            if r_path is not None:
+                pathwise_v32_paths.append(sim["ra_paths_48"])
+                pathwise_b0_paths.append(cf_sims["B0_zero"]["ra_paths_48"])
+                pathwise_realized.append(r_path)
 
         for hh, row in sorted(hmap.items()):
             h_art = artifacts["horizons"][hh]
@@ -2072,26 +2324,74 @@ def run_holdout_pipeline(
                 origin_epoch=origin_ep,
             )
             calibration_stages[stage] = calibration_stages.get(stage, 0) + 1
-            raw_records.append(
-                build_holdout_record(
-                    row,
-                    horizon_minutes=hh,
-                    raw_quantiles=quantiles,
-                    raw_sigma_bps=sigma,
-                    raw_samples=samples,
-                    policy_quantiles=calibrated_quantiles,
-                    policy_sigma_bps=sigma,
-                    policy_active=True,
-                    realized_bps=row.r_a_bps,
-                )
+            rec_v32 = build_holdout_record(
+                row,
+                horizon_minutes=hh,
+                raw_quantiles=quantiles,
+                raw_sigma_bps=sigma,
+                raw_samples=samples,
+                policy_quantiles=calibrated_quantiles,
+                policy_sigma_bps=sigma,
+                policy_active=True,
+                realized_bps=row.r_a_bps,
             )
+            raw_records.append(rec_v32)
             details_count += 1
-            for cf_name, cf_res in cf_sims.items():
+            for cf_name in ("X0", "H0", "B0_zero", "B0_mr", "B0_mr_plus_XH"):
+                cf_res = cf_sims[cf_name]
                 ablation_maps[cf_name][(origin_ep, hh)] = {
                     "quantiles": dict(cf_res["quantiles"][hh]),
                     "sigma": float(cf_res["sigma_bps"][hh]),
                     "samples": cf_res["samples"][hh],
                 }
+            for mname, m_sim in offer_sims.items():
+                mq = dict(m_sim["quantiles"][hh])
+                ms = max(float(m_sim["sigma_bps"][hh]), 1.0)
+                mcal, _ = calibrate_quantiles(
+                    h_art["calibrator"],
+                    h_art["calibration_fit"],
+                    mq,
+                    horizon_minutes=hh,
+                    venue_state=venue_state,
+                    regime=row.bubble_regime_bin,
+                    origin_epoch=origin_ep,
+                )
+                offer_ablation_records[mname].append(
+                    build_holdout_record(
+                        row,
+                        horizon_minutes=hh,
+                        raw_quantiles=mq,
+                        raw_sigma_bps=ms,
+                        raw_samples=m_sim["samples"][hh],
+                        policy_quantiles=mcal,
+                        policy_sigma_bps=ms,
+                        policy_active=True,
+                        realized_bps=row.r_a_bps,
+                    )
+                )
+            if hh == 240:
+                ctrl_240m_records["D_full_v32"].append(rec_v32)
+                for ctrl_name, cf_key in (
+                    ("A_B0_zero", "B0_zero"),
+                    ("B_plus_absorption", "B_plus_absorption"),
+                    ("C_plus_time", "C_plus_time"),
+                ):
+                    csim = cf_sims[cf_key]
+                    cq = dict(csim["quantiles"][240])
+                    csig = max(float(csim["sigma_bps"][240]), 1.0)
+                    ctrl_240m_records[ctrl_name].append(
+                        build_holdout_record(
+                            row,
+                            horizon_minutes=240,
+                            raw_quantiles=cq,
+                            raw_sigma_bps=csig,
+                            raw_samples=csim["samples"][240],
+                            policy_quantiles=cq,
+                            policy_sigma_bps=csig,
+                            policy_active=True,
+                            realized_bps=row.r_a_bps,
+                        )
+                    )
 
         if 240 in hmap and ttm_model is not None:
             row_240 = hmap[240]
@@ -2218,6 +2518,62 @@ def run_holdout_pipeline(
             ).get("Base_240m_intraday"),
         }
 
+    ablations_240m: dict[str, Any] = {}
+    base_a_metrics = (
+        compute_horizon_metrics(ctrl_240m_records["A_B0_zero"], use_policy=True).__dict__
+        if ctrl_240m_records["A_B0_zero"]
+        else None
+    )
+    for cname, recs in ctrl_240m_records.items():
+        if not recs:
+            ablations_240m[cname] = None
+            continue
+        m = compute_horizon_metrics(recs, use_policy=True).__dict__
+        if base_a_metrics is not None:
+            m["delta_mae_vs_A"] = float(m["abshodeh_mae_toman"] - base_a_metrics["abshodeh_mae_toman"])
+            m["delta_es_vs_A"] = float(m["energy_score_bps"] - base_a_metrics["energy_score_bps"])
+        ablations_240m[cname] = m
+
+    offer_family_ablations: dict[str, Any] = {}
+    v32_all_metrics = compute_horizon_metrics(raw_records, use_policy=True).__dict__ if raw_records else None
+    v32_by_h = {
+        str(hh): compute_horizon_metrics(
+            [r for r in raw_records if r.horizon_minutes == hh], use_policy=True
+        ).__dict__
+        for hh in sorted({r.horizon_minutes for r in raw_records})
+    }
+    for mname, recs in offer_ablation_records.items():
+        if not recs:
+            continue
+        all_m = compute_horizon_metrics(recs, use_policy=True).__dict__
+        if v32_all_metrics is not None:
+            all_m["delta_mae_vs_v32"] = float(all_m["abshodeh_mae_toman"] - v32_all_metrics["abshodeh_mae_toman"])
+            all_m["delta_es_vs_v32"] = float(all_m["energy_score_bps"] - v32_all_metrics["energy_score_bps"])
+        by_h_m: dict[str, Any] = {}
+        for hh in sorted({r.horizon_minutes for r in recs}):
+            hm = compute_horizon_metrics([r for r in recs if r.horizon_minutes == hh], use_policy=True).__dict__
+            ref_h = v32_by_h.get(str(hh))
+            if ref_h is not None:
+                hm["delta_mae_vs_v32"] = float(hm["abshodeh_mae_toman"] - ref_h["abshodeh_mae_toman"])
+                hm["delta_es_vs_v32"] = float(hm["energy_score_bps"] - ref_h["energy_score_bps"])
+            by_h_m[str(hh)] = hm
+        offer_family_ablations[mname] = {"all": all_m, "by_horizon": by_h_m}
+
+    bubble_combiner_weights: dict[str, dict[str, dict[str, float]]] = {}
+    for hh, h_art in sorted(artifacts["horizons"].items()):
+        bubble_combiner_weights[str(hh)] = {}
+        for desk_name, fit in h_art.get("combiners", {}).items():
+            bubble_combiner_weights[str(hh)][desk_name] = {
+                str(cluster.cluster_id): float(weight)
+                for cluster, weight in zip(fit.clusters, fit.weights)
+            }
+
+    pathwise_metrics = {
+        "n_anchors": len(pathwise_realized),
+        "V3.2": compute_pathwise_metrics(pathwise_v32_paths, pathwise_realized),
+        "B0_zero": compute_pathwise_metrics(pathwise_b0_paths, pathwise_realized),
+    }
+
     return {
         "evaluation": evaluation,
         "slices": slices,
@@ -2225,6 +2581,10 @@ def run_holdout_pipeline(
         "comparator_metrics": comparator_metrics,
         "comparators": {name: len(value) for name, value in comparators.items()},
         "bootstrap": bootstrap,
+        "ablations_240m": ablations_240m,
+        "offer_family_ablations": offer_family_ablations,
+        "bubble_combiner_weights": bubble_combiner_weights,
+        "pathwise_metrics": pathwise_metrics,
         "v31": v31_summary,
         "ttm": ttm_eval,
         "physics_checks": {

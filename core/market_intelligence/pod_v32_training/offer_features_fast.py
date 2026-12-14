@@ -66,9 +66,10 @@ OFFER_COLUMNS: tuple[str, ...] = (
     "quality_state",
 )
 
+OPTIONAL_OFFER_COLUMNS: tuple[str, ...] = ("fact_id",)
+
 DEDUP_COLUMNS: tuple[str, ...] = (
     "occurred_epoch",
-    "available_epoch",
     "source_sequence",
     "trade_form",
     "settlement",
@@ -138,23 +139,31 @@ def _event_id(
     )
 
 
+def _read_offers_parquet(path: Path) -> pd.DataFrame:
+    import pyarrow.parquet as pq
+
+    schema_names = set(pq.read_schema(path).names)
+    missing = set(OFFER_COLUMNS) - schema_names
+    if missing:
+        raise ValueError(f"{path} missing offer columns {sorted(missing)}")
+    cols = list(OFFER_COLUMNS) + [
+        col for col in OPTIONAL_OFFER_COLUMNS if col in schema_names
+    ]
+    return pd.read_parquet(path, columns=cols, engine="pyarrow")
+
+
 def load_offers_frame(
     offers_base: str | Path = DEFAULT_OFFERS_BASE,
     offers_tail: str | Path = DEFAULT_OFFERS_TAIL,
 ) -> pd.DataFrame:
-    """Load and de-duplicate both read-only offer parquets, chronologically."""
+    """Load both read-only offer parquets chronologically (no pre-cutoff dedup)."""
 
     frames: list[pd.DataFrame] = []
     for path in (Path(offers_base), Path(offers_tail)):
         if not path.exists():
             raise FileNotFoundError(f"offer parquet not found: {path}")
-        frame = pd.read_parquet(path, columns=list(OFFER_COLUMNS), engine="pyarrow")
-        missing = set(OFFER_COLUMNS) - set(frame.columns)
-        if missing:
-            raise ValueError(f"{path} missing offer columns {sorted(missing)}")
-        frames.append(frame)
+        frames.append(_read_offers_parquet(path))
     combined = pd.concat(frames, ignore_index=True)
-    combined = combined.drop_duplicates(subset=list(DEDUP_COLUMNS), keep="first")
     combined = combined.sort_values(
         list(OFFER_SORT_COLUMNS),
         kind="mergesort",
@@ -251,41 +260,40 @@ def _aux_engine_event(
     )
 
 
-def _effective_known_epoch(
+def _effective_known_float(
     occurred: Any, available: Any, persisted: Any
-) -> int:
-    """``max(occurred, available, persisted)`` with a safe persisted fallback.
+) -> float:
+    """Exact float64 ``max(occurred, available, persisted)`` for sub-second parity."""
 
-    ``P0-01``: an offer is only *knowable* once all three clocks have passed, so
-    a record with ``occurred``/``available`` in the past but a future
-    ``persisted_epoch`` must stay invisible until persistence happens.
-    """
-
-    occurred_epoch = int(occurred)
-    available_epoch = int(available)
-    known = max(occurred_epoch, available_epoch)
-    if persisted is None:
-        return known
-    try:
-        persisted_value = float(persisted)
-    except (TypeError, ValueError):
-        return known
-    if not math.isfinite(persisted_value):
-        return known
-    return max(known, int(persisted_value))
+    vals: list[float] = []
+    for raw in (occurred, available, persisted):
+        if raw is None:
+            continue
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(val):
+            vals.append(val)
+    return max(vals) if vals else 0.0
 
 
 def _day_offer_rows(
     frame: pd.DataFrame, day_start: int, day_end: int
 ) -> list[dict[str, Any]]:
-    """Slice one Tehran day plus a 1800s lookback; return chronological rows."""
+    """Slice one Tehran day plus a 1800s lookback; preserve sub-second clocks."""
 
-    lo = int(day_start) - DAY_LOOKBACK_SECONDS
-    hi = int(day_end)
-    occurred = frame["occurred_epoch"].to_numpy(dtype=np.int64)
-    left = int(np.searchsorted(occurred, lo, side="left"))
-    right = int(np.searchsorted(occurred, hi, side="right"))
+    lo = float(int(day_start) - DAY_LOOKBACK_SECONDS)
+    hi = float(int(day_end))
+    occurred_arr = frame["occurred_epoch"].to_numpy(dtype=np.float64)
+    if len(occurred_arr) > 1 and np.any(np.diff(occurred_arr) < 0.0):
+        order = np.argsort(occurred_arr, kind="mergesort")
+        frame = frame.iloc[order]
+        occurred_arr = occurred_arr[order]
+    left = int(np.searchsorted(occurred_arr, lo, side="left"))
+    right = int(np.searchsorted(occurred_arr, hi, side="right"))
     sliced = frame.iloc[left:right]
+    has_fact_id = "fact_id" in sliced.columns
     rows: list[dict[str, Any]] = []
     for record in sliced.itertuples(index=False):
         form = str(record.trade_form)
@@ -295,41 +303,56 @@ def _day_offer_rows(
             continue
         if str(record.quality_state) != "ELIGIBLE":
             continue
+        eligible = bool(record.is_ml_spot_eligible)
+        conditional = bool(record.is_conditional)
+        # Ineligible non-conditional offers never pollute Engine A or B.
+        if not eligible and not conditional:
+            continue
         price = float(record.raw_price_toman)
         if not math.isfinite(price) or price <= 0.0:
             continue
-        known_ep = _effective_known_epoch(
-            record.occurred_epoch,
+        occurred_f = float(record.occurred_epoch)
+        known_f = _effective_known_float(
+            occurred_f,
             record.available_epoch,
             getattr(record, "persisted_epoch", record.available_epoch),
+        )
+        occurred_int = int(math.floor(occurred_f))
+        known_int = int(math.ceil(known_f))
+        fact_raw = getattr(record, "fact_id", "") if has_fact_id else ""
+        fact_id = "" if fact_raw is None else str(fact_raw).strip()
+        if fact_id.lower() in ("none", "nan"):
+            fact_id = ""
+        qty = (
+            float(record.quantity)
+            if math.isfinite(float(record.quantity))
+            else 1.0
         )
         primary = (
             form == PRIMARY_FORM
             and settlement == PRIMARY_SETTLEMENT
-            and bool(record.is_ml_spot_eligible)
-            and not bool(record.is_conditional)
+            and eligible
+            and not conditional
         )
         rows.append(
             {
-                "occurred": int(record.occurred_epoch),
-                # ``P0-01``: every downstream cutoff/sort check must inspect the
-                # *effective known* epoch (max of occurred/available/persisted).
-                "available": known_ep,
+                "occurred": occurred_int,
+                "available": known_int,
+                "occurred_f": occurred_f,
+                "known_f": known_f,
                 "sequence": int(record.source_sequence),
                 "side": side,
                 "price": price,
-                "quantity": (
-                    float(record.quantity)
-                    if math.isfinite(float(record.quantity))
-                    else 1.0
-                ),
+                "quantity": qty,
                 "form": form,
                 "settlement": settlement,
-                "conditional": bool(record.is_conditional),
+                "eligible": eligible,
+                "conditional": conditional,
                 "primary": bool(primary),
+                "fact_id": fact_id,
                 "event_id": _event_id(
-                    int(record.occurred_epoch),
-                    int(record.available_epoch),
+                    occurred_int,
+                    known_int,
                     int(record.source_sequence),
                     side,
                     form,
@@ -339,13 +362,115 @@ def _day_offer_rows(
         )
     rows.sort(
         key=lambda row: (
-            row["occurred"],
-            row["available"],
+            row["occurred_f"],
+            row["known_f"],
             row["sequence"],
             row["event_id"],
         )
     )
     return rows
+
+
+def _visible_dedup_rows_for_cutoff(
+    rows: Sequence[Mapping[str, Any]], cutoff: int
+) -> list[Mapping[str, Any]]:
+    """Filter strictly ``known_f <= cutoff`` first, then dedup order-invariantly."""
+
+    hi = float(cutoff)
+    lo = float(int(cutoff) - DAY_LOOKBACK_SECONDS)
+    visible = [
+        row
+        for row in rows
+        if lo <= float(row["occurred_f"]) <= hi and float(row["known_f"]) <= hi
+    ]
+    visible.sort(
+        key=lambda row: (
+            float(row["known_f"]),
+            float(row["occurred_f"]),
+            int(row["sequence"]),
+            str(row["event_id"]),
+        )
+    )
+    seen: set[Any] = set()
+    deduped: list[Mapping[str, Any]] = []
+    for row in visible:
+        fact_id = str(row.get("fact_id") or "")
+        key: Any = (
+            ("fact", fact_id)
+            if fact_id
+            else (
+                "econ",
+                float(row["occurred_f"]),
+                int(row["sequence"]),
+                str(row["form"]),
+                str(row["settlement"]),
+                str(row["side"]),
+                float(row["price"]),
+                float(row["quantity"]),
+                bool(row["eligible"]),
+                bool(row["conditional"]),
+            )
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(row)
+    deduped.sort(
+        key=lambda row: (
+            float(row["occurred_f"]),
+            float(row["known_f"]),
+            int(row["sequence"]),
+            str(row["event_id"]),
+        )
+    )
+    return deduped
+
+
+def _extract_window_at_cutoff(
+    rows: Sequence[Mapping[str, Any]], cutoff: int
+) -> tuple[dict[str, Any], int]:
+    """Unified historical + live extraction over ``[cutoff - 1800, cutoff]``."""
+
+    visible = _visible_dedup_rows_for_cutoff(rows, int(cutoff))
+    primary_rows = [row for row in visible if row["primary"]]
+    aux_rows = [row for row in visible if not row["primary"]]
+    tracker = OfferRelationTracker()
+    quotes = [
+        _to_offer_quote(
+            occurred=int(row["occurred"]),
+            available=int(row["available"]),
+            sequence=int(row["sequence"]),
+            side=str(row["side"]),
+            price=float(row["price"]),
+            quantity=float(row["quantity"]),
+            trade_form=str(row["form"]),
+            settlement=str(row["settlement"]),
+            conditional=bool(row["conditional"]),
+            event_id=str(row["event_id"]),
+        )
+        for row in primary_rows
+    ]
+    transitions = tracker.process_batch(quotes)
+    primary_events = [
+        _to_engine_event(index, transition)
+        for index, transition in enumerate(transitions)
+    ]
+    aux_events = [
+        _aux_engine_event(
+            occurred=int(row["occurred"]),
+            available=int(row["available"]),
+            sequence=int(row["sequence"]),
+            side=str(row["side"]),
+            price=float(row["price"]),
+            quantity=float(row["quantity"]),
+            trade_form=str(row["form"]),
+            settlement=str(row["settlement"]),
+            conditional=bool(row["conditional"]),
+            event_id=str(row["event_id"]),
+        )
+        for row in aux_rows
+    ]
+    return _extract_at_cutoff(int(cutoff), primary_events, aux_events), len(visible)
 
 
 def _extract_at_cutoff(
@@ -391,19 +516,11 @@ def _extract_at_cutoff(
 
 
 def _process_day_offers(payload: Mapping[str, Any]) -> dict[str, Any]:
-    """Worker: one Tehran day -> exact Engine A/B tensors at its anchors."""
+    """Worker: one Tehran day -> exact Engine A/B tensors using the unified cutoff path."""
 
     rows = list(payload["rows"])
     anchors = sorted(int(epoch) for epoch in payload["anchors"])
-    primary_rows = [row for row in rows if row["primary"]]
-    aux_rows = [row for row in rows if not row["primary"]]
-
-    tracker = OfferRelationTracker()
-    primary_events: list[OfferEngineEvent] = []
-    added_primary = [False] * len(primary_rows)
-    max_added_primary = -1
-    primary_occurred = [int(row["occurred"]) for row in primary_rows]
-    aux_occurred = [int(row["occurred"]) for row in aux_rows]
+    occurred_arr = np.asarray([float(row["occurred_f"]) for row in rows], dtype=np.float64)
 
     anchors_out = np.asarray(anchors, dtype=np.int64)
     matrix_a = np.zeros((len(anchors), ENGINE_A_DIM), dtype=np.float64)
@@ -419,77 +536,9 @@ def _process_day_offers(payload: Mapping[str, Any]) -> dict[str, Any]:
     )
 
     for position, cutoff in enumerate(anchors):
-        limit_p = bisect.bisect_right(primary_occurred, cutoff)
-        newly_ready = [
-            idx
-            for idx in range(limit_p)
-            if not added_primary[idx] and int(primary_rows[idx]["available"]) <= cutoff
-        ]
-        if newly_ready:
-            if newly_ready[0] < max_added_primary:
-                for idx in newly_ready:
-                    added_primary[idx] = True
-                tracker = OfferRelationTracker()
-                primary_events = []
-                for idx in range(limit_p):
-                    if not added_primary[idx]:
-                        continue
-                    row = primary_rows[idx]
-                    transition = tracker.process(
-                        _to_offer_quote(
-                            occurred=row["occurred"],
-                            available=row["available"],
-                            sequence=row["sequence"],
-                            side=row["side"],
-                            price=row["price"],
-                            quantity=row["quantity"],
-                            trade_form=row["form"],
-                            settlement=row["settlement"],
-                            conditional=row["conditional"],
-                            event_id=row["event_id"],
-                        )
-                    )
-                    primary_events.append(_to_engine_event(len(primary_events), transition))
-                max_added_primary = max(max_added_primary, newly_ready[-1])
-            else:
-                for idx in newly_ready:
-                    row = primary_rows[idx]
-                    transition = tracker.process(
-                        _to_offer_quote(
-                            occurred=row["occurred"],
-                            available=row["available"],
-                            sequence=row["sequence"],
-                            side=row["side"],
-                            price=row["price"],
-                            quantity=row["quantity"],
-                            trade_form=row["form"],
-                            settlement=row["settlement"],
-                            conditional=row["conditional"],
-                            event_id=row["event_id"],
-                        )
-                    )
-                    primary_events.append(_to_engine_event(len(primary_events), transition))
-                    added_primary[idx] = True
-                max_added_primary = newly_ready[-1]
-
-        limit_a = bisect.bisect_right(aux_occurred, cutoff)
-        aux_events = [
-            _aux_engine_event(
-                occurred=row["occurred"],
-                available=row["available"],
-                sequence=row["sequence"],
-                side=row["side"],
-                price=row["price"],
-                quantity=row["quantity"],
-                trade_form=row["form"],
-                settlement=row["settlement"],
-                conditional=row["conditional"],
-                event_id=row["event_id"],
-            )
-            for row in aux_rows[:limit_a]
-            if int(row["available"]) <= cutoff
-        ]
-        extracted = _extract_at_cutoff(cutoff, primary_events, aux_events)
+        lo_idx = int(np.searchsorted(occurred_arr, float(cutoff - DAY_LOOKBACK_SECONDS), side="left"))
+        hi_idx = int(np.searchsorted(occurred_arr, float(cutoff), side="right"))
+        extracted, _ = _extract_window_at_cutoff(rows[lo_idx:hi_idx], cutoff)
         matrix_a[position] = extracted["engine_a"]
         matrix_b[position] = extracted["engine_b"]
         matrix_mask[position] = extracted["masks"]
@@ -559,7 +608,7 @@ def _cache_digest(
     anchors: np.ndarray,
 ) -> str:
     digest = hashlib.sha256()
-    digest.update(b"pod-v32-training-offer-features-v3")
+    digest.update(b"pod-v32-training-offer-features-v4")
     for path in (Path(offers_base), Path(offers_tail)):
         stat = path.stat()
         digest.update(str(path).encode("utf-8"))
@@ -710,84 +759,38 @@ def extract_single_anchor_offer_features(
         path = Path(offers_tail)
         if not path.exists():
             return empty()
-        frame = pd.read_parquet(path, columns=list(OFFER_COLUMNS), engine="pyarrow")
+        frame = _read_offers_parquet(path)
 
-    occurred = frame["occurred_epoch"].to_numpy(dtype=np.int64)
-    mask = (occurred >= window_start) & (occurred <= epoch)
-    sliced = frame.loc[mask].drop_duplicates(subset=list(DEDUP_COLUMNS), keep="first")
-    sliced = sliced.sort_values(
+    occurred = frame["occurred_epoch"].to_numpy(dtype=np.float64)
+    mask = (occurred >= float(window_start)) & (occurred <= float(epoch))
+    sliced = frame.loc[mask].sort_values(
         list(OFFER_SORT_COLUMNS),
         kind="mergesort",
     ).reset_index(drop=True)
 
     day_rows = _day_offer_rows(sliced, epoch, epoch)
-    processed = _process_day_offers({"rows": day_rows, "anchors": [epoch]})
+    extracted, offer_count = _extract_window_at_cutoff(day_rows, epoch)
     tensors = OfferFeatureTensors(
-        anchor_epochs=np.asarray(processed["anchor_epochs"], dtype=np.int64),
-        engine_a=np.asarray(processed["engine_a"], dtype=np.float64),
-        engine_b=np.asarray(processed["engine_b"], dtype=np.float32),
-        masks=np.asarray(processed["masks"], dtype=np.float32),
-        skipped=np.asarray(processed["skipped"], dtype=np.float64),
+        anchor_epochs=np.asarray([epoch], dtype=np.int64),
+        engine_a=np.asarray(extracted["engine_a"], dtype=np.float64).reshape(1, -1),
+        engine_b=np.asarray(extracted["engine_b"], dtype=np.float32).reshape(
+            1, ENGINE_B_SEQUENCE_LENGTH, len(ENGINE_B_CHANNELS)
+        ),
+        masks=np.asarray(extracted["masks"], dtype=np.float32).reshape(
+            1, ENGINE_B_SEQUENCE_LENGTH, len(MASK_NAMES)
+        ),
+        skipped=np.asarray(extracted["skipped"], dtype=np.float64).reshape(1, -1),
     )
-    offer_count = sum(
-        1 for row in day_rows if int(row["available"]) <= epoch
-    )
-    return tensors, offer_count
+    return tensors, int(offer_count)
 
 
 def _reference_extract_for_anchor(
     frame: pd.DataFrame, cutoff: int
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Standalone reference path: fresh tracker over the full day prefix."""
+    """Standalone reference path using exact unified window slicing."""
 
-    day_start = int(
-        datetime.fromisoformat(tehran_date_of(cutoff) + "T00:00:00")
-        .replace(tzinfo=TEHRAN_TZ)
-        .timestamp()
-    )
-    rows = _day_offer_rows(frame, day_start, day_start + 86400)
-    primary = [row for row in rows if row["primary"]]
-    aux = [row for row in rows if not row["primary"]]
-
-    quotes = [
-        _to_offer_quote(
-            occurred=row["occurred"],
-            available=row["available"],
-            sequence=row["sequence"],
-            side=row["side"],
-            price=row["price"],
-            quantity=row["quantity"],
-            trade_form=row["form"],
-            settlement=row["settlement"],
-            conditional=row["conditional"],
-            event_id=row["event_id"],
-        )
-        for row in primary
-        if int(row["available"]) <= int(cutoff)
-    ]
-    tracker = OfferRelationTracker()
-    transitions = tracker.process_batch(quotes)
-    primary_events = [
-        _to_engine_event(index, transition)
-        for index, transition in enumerate(transitions)
-    ]
-    aux_events = [
-        _aux_engine_event(
-            occurred=row["occurred"],
-            available=row["available"],
-            sequence=row["sequence"],
-            side=row["side"],
-            price=row["price"],
-            quantity=row["quantity"],
-            trade_form=row["form"],
-            settlement=row["settlement"],
-            conditional=row["conditional"],
-            event_id=row["event_id"],
-        )
-        for row in aux
-        if int(row["available"]) <= int(cutoff)
-    ]
-    extracted = _extract_at_cutoff(int(cutoff), primary_events, aux_events)
+    rows = _day_offer_rows(frame, int(cutoff), int(cutoff))
+    extracted, _ = _extract_window_at_cutoff(rows, int(cutoff))
     return (
         extracted["engine_a"],
         extracted["engine_b"],

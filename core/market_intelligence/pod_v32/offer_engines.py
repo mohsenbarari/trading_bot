@@ -720,12 +720,19 @@ def _prepare_engine_a_rows(
         dt = 0 if last_epoch is None else max(0, seconds - last_epoch)
         second_counts[seconds] = second_counts.get(seconds, 0) + 1
         same_sec = second_counts[seconds]
-        if sign == 1:
-            last_buy = price
-        else:
-            last_sell = price
+        is_primary_spot = (
+            event.paper_kind == "PAPER_NORMAL"
+            and event.submarket in ("SPOT", "TOMMORROW", "TOMORROW")
+            and not event.conditional
+        )
+        if is_primary_spot:
+            if sign == 1:
+                last_buy = price
+            else:
+                last_sell = price
         if last_buy is not None and last_sell is not None:
-            spread_bps = (last_buy - last_sell) / price * 1.0e4
+            ref_px = max(last_buy, last_sell, 1.0)
+            spread_bps = (last_buy - last_sell) / ref_px * 1.0e4
             inverted = spread_bps > 0.0
         else:
             spread_bps = 0.0
@@ -1259,6 +1266,14 @@ def _cross_features(
     return values
 
 
+def _is_primary_spot_row(row: _EngineARow) -> bool:
+    return (
+        row.paper_kind == "PAPER_NORMAL"
+        and row.submarket in ("SPOT", "TOMMORROW", "TOMORROW")
+        and not row.conditional
+    )
+
+
 def _spread_features(
     rows: Sequence[_EngineARow], cutoff_epoch: int
 ) -> dict[str, float]:
@@ -1268,8 +1283,9 @@ def _spread_features(
     a clean zero instead of raising ``IndexError``.
     """
 
-    window300 = _suffix(rows, 300, cutoff_epoch)
-    window900 = _suffix(rows, 900, cutoff_epoch)
+    spot_rows = [row for row in rows if _is_primary_spot_row(row)]
+    window300 = _suffix(spot_rows, 300, cutoff_epoch)
+    window900 = _suffix(spot_rows, 900, cutoff_epoch)
     if not window300:
         virtual_last = 0.0
         virtual_mean = 0.0
@@ -1286,13 +1302,13 @@ def _spread_features(
         if window300[-1].inverted:
             inverted_time += max(0, cutoff_epoch - window300[-1].epoch)
         inverted_share = min(1.0, max(0.0, inverted_time / float(span_seconds)))
-    if not window900:
+    if not window900 or not spot_rows:
         virtual_z = 0.0
     else:
         spreads900 = [row.spread_bps for row in window900]
         sigma = _std(spreads900)
         virtual_z = _safe_div(
-            rows[-1].spread_bps - _mean(spreads900), sigma
+            spot_rows[-1].spread_bps - _mean(spreads900), sigma
         )
     return {
         "virtual_spread_bps_last": virtual_last,
@@ -1686,8 +1702,40 @@ class SkippedBurstSummary:
         return cls(0, 0.0, 0, 0.0, 0.0, 0, True)
 
 
+def _causal_inverted_time_share(
+    rows: Sequence[_EngineARow], index: int, cutoff_epoch: int
+) -> float:
+    """Causal time-weighted fraction of the last <=300s spent inverted."""
+
+    row = rows[index]
+    is_final = index == len(rows) - 1
+    ref_epoch = max(row.epoch, cutoff_epoch) if is_final else row.epoch
+    window_start = ref_epoch - 300
+    in_win = [
+        item for item in rows[: index + 1] if window_start <= item.epoch <= ref_epoch
+    ]
+    if not in_win:
+        return 0.0
+    span_start = in_win[0].epoch
+    prior = [item for item in rows[: index + 1] if item.epoch < window_start]
+    if prior and prior[-1].inverted:
+        span_start = window_start
+    span = max(1, ref_epoch - span_start)
+    inv_time = 0.0
+    if prior and prior[-1].inverted:
+        inv_time += float(max(0, in_win[0].epoch - window_start))
+    for prev, curr in zip(in_win, in_win[1:]):
+        if prev.inverted:
+            inv_time += float(max(0, curr.epoch - prev.epoch))
+    if is_final and row.inverted:
+        inv_time += float(max(0, cutoff_epoch - row.epoch))
+    elif not is_final and span <= 1 and row.inverted:
+        return 1.0
+    return _clip(inv_time / float(span), 0.0, 1.0)
+
+
 def _engine_b_channel_row(
-    rows: Sequence[_EngineARow], index: int, session_start: int
+    rows: Sequence[_EngineARow], index: int, cutoff_epoch: int
 ) -> tuple[float, ...]:
     row = rows[index]
     previous_price = rows[index - 1].price if index > 0 else row.price
@@ -1702,10 +1750,11 @@ def _engine_b_channel_row(
     # ``P0-03``: exact parity with ``bubble_lab_tape.digit_bucket``.
     rounded_price = int(round(row.price))
     digit_bucket = (rounded_price % 100_000) // 1_000
+    inverted_time_frac = _causal_inverted_time_share(rows, index, cutoff_epoch)
     return (
         _clip(math.log1p(max(0, dt)) / _LOG_INTERARRIVAL_SCALE, 0.0, 1.0),
         _clip(
-            math.log1p(max(0, row.epoch - session_start)) / _LOG_AGE_SCALE, 0.0, 1.0
+            math.log1p(max(0, cutoff_epoch - row.epoch)) / _LOG_AGE_SCALE, 0.0, 1.0
         ),
         0.0,  # reserved_zero_02
         _clip(log_return_bps / 25.0, -25.0, 25.0),
@@ -1746,7 +1795,7 @@ def _engine_b_channel_row(
             25.0,
         ),
         1.0 if row.repeat >= 2 else 0.0,
-        _clip(row.inverted_share, 0.0, 1.0),
+        inverted_time_frac,
     )
 
 
@@ -1945,8 +1994,6 @@ def extract_engine_b_features(
     tail = min(ENGINE_B_SEQUENCE_LENGTH, count)
     selected_start = count - tail
     padding = ENGINE_B_SEQUENCE_LENGTH - tail
-    session_start = rows[0].epoch if rows else 0
-
     matrix_rows: list[tuple[float, ...]] = [(0.0,) * 26 for _ in range(padding)]
     mask_rows: dict[str, list[bool]] = {
         name: [False] * padding for name in MASK_NAMES
@@ -1955,7 +2002,7 @@ def extract_engine_b_features(
     identifiers = [_event_identifier(row, index) for index, row in enumerate(rows)]
     for offset in range(tail):
         index = selected_start + offset
-        channels = list(_engine_b_channel_row(rows, index, session_start))
+        channels = list(_engine_b_channel_row(rows, index, cutoff_epoch))
         if pure_mode:
             for reserved in ENGINE_B_RESERVED_ZERO_INDICES:
                 channels[reserved] = 0.0

@@ -253,9 +253,13 @@ def load_ohlcv_grid(path: str | Path = DEFAULT_OHLCV_DB) -> OhlcvGrid:
 # Causal numeric helpers (operate on already-closed arrays)
 # ---------------------------------------------------------------------------
 def _return_bps(series: OhlcvSeries, index: int, minutes: int) -> float:
-    target = int(series.close_epochs[index]) - minutes * 60
+    close_ep = int(series.close_epochs[index])
+    target = close_ep - minutes * 60
     position = int(np.searchsorted(series.close_epochs, target, side="right")) - 1
     if position < 0:
+        return 0.0
+    max_gap_seconds = max(int(minutes) * 60 + 900, 1800)
+    if close_ep - int(series.close_epochs[position]) > max_gap_seconds:
         return 0.0
     start = float(series.close[position])
     end = float(series.close[index])
@@ -470,8 +474,9 @@ def load_macro_archive(path: str | Path = DEFAULT_MACRO_DB) -> MacroArchive:
     forecast_updated: list[float] = []
     for row in rows:
         event_epoch.append(float(row[0] or 0.0))
-        initial_z = float(row[1] or 0.0)
-        surprise.append(initial_z if initial_z != 0.0 else float(row[2] or 0.0))
+        # Exact causal release: zero initial surprise is genuine 0.0, never fall
+        # back to post-revision surprise_z which leaks future macro edits.
+        surprise.append(float(row[1]) if row[1] is not None else 0.0)
         actual_epoch.append(float(row[3] or 0.0))
         forecast_updated.append(float(row[4] or 0.0))
     return MacroArchive(

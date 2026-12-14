@@ -2297,6 +2297,9 @@ LEDGER_VIOLATION_MIXED_BUNDLE_HASH = "MIXED_BUNDLE_HASH"
 LEDGER_VIOLATION_REALIZED_MISMATCH = "REALIZED_MISMATCH"
 LEDGER_VIOLATION_NON_PROSPECTIVE = "NON_PROSPECTIVE_SOAK_ANCHOR"
 LEDGER_VIOLATION_ANCHOR_MISMATCH = "LEDGER_ANCHOR_MISMATCH"
+LEDGER_VIOLATION_REQUIRED = "LEDGER_PATH_REQUIRED"
+LEDGER_VIOLATION_PREDICTION_MISMATCH = "LEDGER_PREDICTION_MISMATCH"
+LEDGER_VIOLATION_MISSING_COMPARATOR = "LEDGER_MISSING_COMPARATOR"
 LEDGER_VIOLATION_CODES: tuple[str, ...] = (
     LEDGER_VIOLATION_NOT_FOUND,
     LEDGER_VIOLATION_UNREADABLE,
@@ -2307,6 +2310,9 @@ LEDGER_VIOLATION_CODES: tuple[str, ...] = (
     LEDGER_VIOLATION_REALIZED_MISMATCH,
     LEDGER_VIOLATION_NON_PROSPECTIVE,
     LEDGER_VIOLATION_ANCHOR_MISMATCH,
+    LEDGER_VIOLATION_REQUIRED,
+    LEDGER_VIOLATION_PREDICTION_MISMATCH,
+    LEDGER_VIOLATION_MISSING_COMPARATOR,
 )
 
 LEDGER_PREDICTIONS_QUERY = (
@@ -2324,6 +2330,55 @@ LEDGER_OUTCOMES_QUERY = (
     "SELECT * FROM shadow_outcomes WHERE status = 'EXACT' "
     "ORDER BY origin_close_epoch, horizon_minutes"
 )
+LEDGER_SCORES_QUERY = (
+    "SELECT s.* "
+    "FROM shadow_scores AS s "
+    "JOIN shadow_outcomes AS o "
+    "ON o.origin_close_epoch = s.origin_close_epoch "
+    "AND o.horizon_minutes = s.horizon_minutes "
+    "WHERE o.status = 'EXACT' "
+    "ORDER BY s.origin_close_epoch, s.horizon_minutes, s.model_name"
+)
+
+
+def canonical_ledger_digest(
+    predictions: Sequence[Mapping[str, Any]],
+    outcomes: Sequence[Mapping[str, Any]],
+    scores: Sequence[Mapping[str, Any]],
+) -> str:
+    """Canonical SHA-256 over settled EXACT predictions, outcomes, and scores."""
+
+    canonical = json.dumps(
+        {
+            "predictions": sorted(
+                (dict(row) for row in predictions),
+                key=lambda row: (
+                    int(row["origin_close_epoch"]),
+                    int(row["horizon_minutes"]),
+                    str(row["model_name"]),
+                ),
+            ),
+            "outcomes": sorted(
+                (dict(row) for row in outcomes),
+                key=lambda row: (
+                    int(row["origin_close_epoch"]),
+                    int(row["horizon_minutes"]),
+                ),
+            ),
+            "scores": sorted(
+                (dict(row) for row in scores),
+                key=lambda row: (
+                    int(row["origin_close_epoch"]),
+                    int(row["horizon_minutes"]),
+                    str(row["model_name"]),
+                ),
+            ),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    return sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _open_read_only_ledger(path: Path) -> sqlite3.Connection:
@@ -2389,6 +2444,7 @@ def verify_ledger_digest(
             dict(row) for row in connection.execute(LEDGER_PREDICTIONS_QUERY)
         ]
         outcomes = [dict(row) for row in connection.execute(LEDGER_OUTCOMES_QUERY)]
+        scores = [dict(row) for row in connection.execute(LEDGER_SCORES_QUERY)]
         cycles = [
             dict(row) for row in connection.execute("SELECT * FROM shadow_cycles")
         ]
@@ -2396,29 +2452,7 @@ def verify_ledger_digest(
         return (LEDGER_VIOLATION_UNREADABLE,)
     finally:
         connection.close()
-    canonical = json.dumps(
-        {
-            "predictions": sorted(
-                predictions,
-                key=lambda row: (
-                    int(row["origin_close_epoch"]),
-                    int(row["horizon_minutes"]),
-                    str(row["model_name"]),
-                ),
-            ),
-            "outcomes": sorted(
-                outcomes,
-                key=lambda row: (
-                    int(row["origin_close_epoch"]),
-                    int(row["horizon_minutes"]),
-                ),
-            ),
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-        default=str,
-    )
-    digest = sha256(canonical.encode("utf-8")).hexdigest()
+    digest = canonical_ledger_digest(predictions, outcomes, scores)
     if expected_digest and str(expected_digest).strip():
         if str(expected_digest).strip().lower() != digest:
             violations.append(LEDGER_VIOLATION_DIGEST_MISMATCH)
@@ -2434,6 +2468,22 @@ def verify_ledger_digest(
         (int(row["origin_close_epoch"]), int(row["horizon_minutes"]))
         for row in predictions
     }
+    pred_by_key = {
+        (
+            int(row["origin_close_epoch"]),
+            int(row["horizon_minutes"]),
+            str(row["model_name"]),
+        ): row
+        for row in predictions
+    }
+    score_by_key = {
+        (
+            int(row["origin_close_epoch"]),
+            int(row["horizon_minutes"]),
+            str(row["model_name"]),
+        ): row
+        for row in scores
+    }
     outcome_by_key: dict[tuple[int, int], dict[str, Any]] = {}
     for outcome in outcomes:
         origin = int(outcome["origin_close_epoch"])
@@ -2444,7 +2494,8 @@ def verify_ledger_digest(
             violations.append(LEDGER_VIOLATION_MISSING_CYCLE)
         elif str(cycle.get("run_mode") or "PROSPECTIVE") == "PROSPECTIVE":
             try:
-                if int(cycle.get("recorded_wall_epoch") or 0) >= int(
+                recorded_wall = int(cycle.get("recorded_wall_epoch") or 0)
+                if recorded_wall < origin or recorded_wall >= int(
                     outcome.get("target_close_epoch") or 0
                 ):
                     violations.append(LEDGER_VIOLATION_NON_PROSPECTIVE)
@@ -2469,20 +2520,41 @@ def verify_ledger_digest(
         if not identity_ok or not class_ok:
             violations.append(LEDGER_VIOLATION_REALIZED_MISMATCH)
     if bundle is not None:
-        for anchor in bundle.candidate_anchors:
+        seen_candidate_keys: set[tuple[int, int]] = set()
+        comparator_lookup: dict[str, dict[tuple[int, int], HoldoutAnchorRecord]] = {}
+        for comp_name in REQUIRED_COMPARATOR_NAMES:
+            cmap: dict[tuple[int, int], HoldoutAnchorRecord] = {}
+            for rec in bundle.comparator_anchors_by_name.get(comp_name, ()):
+                ckey = (int(rec.origin_epoch), int(rec.horizon_minutes))
+                if ckey in cmap:
+                    violations.append(LEDGER_VIOLATION_ANCHOR_MISMATCH)
+                cmap[ckey] = rec
+            comparator_lookup[comp_name] = cmap
+
+        def _check_model_record(
+            anchor: HoldoutAnchorRecord,
+            model_name: str,
+        ) -> None:
             origin = int(anchor.origin_epoch)
             horizon = int(anchor.horizon_minutes)
             cycle = cycles_by_origin.get(origin)
             outcome = outcome_by_key.get((origin, horizon))
+            pred = pred_by_key.get((origin, horizon, model_name))
+            score = score_by_key.get((origin, horizon, model_name))
             if cycle is None or outcome is None:
                 violations.append(LEDGER_VIOLATION_ANCHOR_MISMATCH)
-                continue
+                return
             if str(cycle.get("run_mode") or "PROSPECTIVE") != "PROSPECTIVE":
                 violations.append(LEDGER_VIOLATION_NON_PROSPECTIVE)
-            elif int(cycle.get("recorded_wall_epoch") or 0) >= int(
-                outcome.get("target_close_epoch") or 0
-            ):
-                violations.append(LEDGER_VIOLATION_NON_PROSPECTIVE)
+            else:
+                try:
+                    recorded_wall = int(cycle.get("recorded_wall_epoch") or 0)
+                    if recorded_wall < origin or recorded_wall >= int(
+                        outcome.get("target_close_epoch") or 0
+                    ):
+                        violations.append(LEDGER_VIOLATION_NON_PROSPECTIVE)
+                except (TypeError, ValueError):
+                    violations.append(LEDGER_VIOLATION_NON_PROSPECTIVE)
             price_ok = _ledger_value_matches(
                 outcome.get("actual_abshodeh_toman"),
                 anchor.realized_abshodeh_toman,
@@ -2496,6 +2568,88 @@ def verify_ledger_digest(
             cls_ok = str(outcome.get("realized_class")) == str(anchor.realized_class)
             if not (price_ok and ret_ok and cls_ok):
                 violations.append(LEDGER_VIOLATION_ANCHOR_MISMATCH)
+            if pred is None or score is None:
+                if model_name == "V3.2":
+                    violations.append(LEDGER_VIOLATION_ANCHOR_MISMATCH)
+                else:
+                    violations.append(LEDGER_VIOLATION_MISSING_COMPARATOR)
+                return
+            pred_checks = [
+                _ledger_value_matches(
+                    pred.get("raw_pred_toman"), anchor.raw_pred_toman, tolerance=1.0
+                ),
+                _ledger_value_matches(
+                    pred.get("policy_pred_toman"),
+                    anchor.policy_pred_toman,
+                    tolerance=1.0,
+                ),
+                _ledger_value_matches(
+                    score.get("energy_score_raw_bps"),
+                    anchor.raw_energy_score_bps,
+                    tolerance=1e-4,
+                ),
+                _ledger_value_matches(
+                    score.get("energy_score_policy_bps"),
+                    anchor.policy_energy_score_bps,
+                    tolerance=1e-4,
+                ),
+                bool(pred.get("policy_active_call")) == bool(anchor.policy_active_call),
+            ]
+            for prob_key, prob_col in (
+                ("UP", "prob_up"),
+                ("RANGE", "prob_range"),
+                ("DOWN", "prob_down"),
+            ):
+                pred_checks.append(
+                    _ledger_value_matches(
+                        pred.get(f"raw_{prob_col}"),
+                        anchor.raw_probs[prob_key],
+                        tolerance=1e-4,
+                    )
+                )
+                pred_checks.append(
+                    _ledger_value_matches(
+                        pred.get(f"policy_{prob_col}"),
+                        anchor.policy_probs[prob_key],
+                        tolerance=1e-4,
+                    )
+                )
+            for qk, col in (
+                ("P10", "p10_bps"),
+                ("P25", "p25_bps"),
+                ("P50", "p50_bps"),
+                ("P75", "p75_bps"),
+                ("P90", "p90_bps"),
+            ):
+                pred_checks.append(
+                    _ledger_value_matches(
+                        pred.get(f"raw_{col}"),
+                        anchor.raw_quantiles_bps[qk],
+                        tolerance=1e-4,
+                    )
+                )
+                pred_checks.append(
+                    _ledger_value_matches(
+                        pred.get(f"policy_{col}"),
+                        anchor.policy_quantiles_bps[qk],
+                        tolerance=1e-4,
+                    )
+                )
+            if not all(pred_checks):
+                violations.append(LEDGER_VIOLATION_PREDICTION_MISMATCH)
+
+        for anchor in bundle.candidate_anchors:
+            key = (int(anchor.origin_epoch), int(anchor.horizon_minutes))
+            if key in seen_candidate_keys:
+                violations.append(LEDGER_VIOLATION_ANCHOR_MISMATCH)
+            seen_candidate_keys.add(key)
+            _check_model_record(anchor, "V3.2")
+            for comp_name in REQUIRED_COMPARATOR_NAMES:
+                comp_rec = comparator_lookup[comp_name].get(key)
+                if comp_rec is None:
+                    violations.append(LEDGER_VIOLATION_MISSING_COMPARATOR)
+                else:
+                    _check_model_record(comp_rec, comp_name)
     return tuple(dict.fromkeys(violations))
 
 
@@ -2932,6 +3086,7 @@ def evaluate_release_gate(
     bundle_sha256: str | None = None,
     ledger_path: Path | str | None = None,
     verify_ledger: bool = True,
+    require_ledger: bool = False,
 ) -> ReleaseGateVerdict:
     """Fail-closed live release gate collecting *every* violation code."""
 
@@ -2962,6 +3117,7 @@ def evaluate_release_gate(
     # ``P0-11``: when a real ledger is supplied, recompute its digest strictly
     # read-only and fail closed on any integrity violation.  Unit/synthetic
     # bundles that pass no ``ledger_path`` keep their previous behavior.
+    effective_verify = bool(verify_ledger or require_ledger)
     if ledger_path is not None:
         ledger_violations = verify_ledger_digest(
             ledger_path,
@@ -2970,11 +3126,18 @@ def evaluate_release_gate(
         )
         summary["ledger"] = {
             "ledger_path": str(ledger_path),
-            "verified": bool(verify_ledger),
+            "verified": effective_verify,
             "violations": list(ledger_violations),
         }
-        if verify_ledger:
+        if effective_verify:
             violations.extend(ledger_violations)
+    elif require_ledger:
+        violations.append(LEDGER_VIOLATION_REQUIRED)
+        summary["ledger"] = {
+            "ledger_path": None,
+            "verified": False,
+            "violations": [LEDGER_VIOLATION_REQUIRED],
+        }
     # ``P2-07``: provenance must be a real shadow-ledger export, not a fixture.
     if bundle.bundle_origin != BUNDLE_ORIGIN_SHADOW_LEDGER:
         violations.append("SYNTHETIC_EVIDENCE_FORBIDDEN_FOR_RELEASE")
@@ -3122,6 +3285,7 @@ def evaluate_release_gate_from_path(
     policy: PreregisteredReleasePolicy = DEFAULT_PREREGISTERED_POLICY,
     ledger_path: Path | str | None = None,
     verify_ledger: bool = True,
+    require_ledger: bool = False,
 ) -> ReleaseGateVerdict:
     """Load a JSON bundle + detached approval; never raises an unhandled traceback."""
 
@@ -3167,6 +3331,7 @@ def evaluate_release_gate_from_path(
             bundle_sha256=bundle_sha256,
             ledger_path=ledger_path,
             verify_ledger=verify_ledger,
+            require_ledger=require_ledger,
         )
     except Exception as exc:  # noqa: BLE001 - never crash the release CLI
         return _blocked_verdict(

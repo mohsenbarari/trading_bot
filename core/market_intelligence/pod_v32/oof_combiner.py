@@ -575,7 +575,7 @@ def _cluster_names(
                     ) / len(left_vector)
                     correlation = covariance / math.sqrt(left_var * right_var)
                     positively_correlated = correlation >= clone_corr_threshold
-            if lineage_equal or vector_close or positively_correlated:
+            if vector_close or positively_correlated:
                 union.union(left, right)
     groups: dict[str, list[str]] = {}
     for name in names:
@@ -592,6 +592,7 @@ def _solve_cluster_weights(
     total_cap: float,
     groups: Sequence[str],
     group_caps: Mapping[str, float],
+    lineage_keys: Sequence[tuple[str, ...]] = (),
     iterations: int = 4000,
 ) -> list[float]:
     """Order-invariant simultaneous projected gradient descent.
@@ -608,6 +609,16 @@ def _solve_cluster_weights(
     step = 1.0 / (math.fsum(rep_sq) + lam)
     weights = [0.0] * count
     target_count = len(targets)
+    lineage_buckets: dict[str, tuple[list[int], float]] = {}
+    for idx, keys in enumerate(lineage_keys):
+        for lkey in keys:
+            if not lkey:
+                continue
+            bucket = lineage_buckets.setdefault(lkey, ([], upper))
+            bucket[0].append(idx)
+            gcap = group_caps.get(groups[idx], upper)
+            if gcap < bucket[1]:
+                lineage_buckets[lkey] = (bucket[0], gcap)
     for _ in range(iterations):
         prediction = [
             math.fsum(
@@ -632,6 +643,14 @@ def _solve_cluster_weights(
             group_total = math.fsum(updated[i] for i in members)
             if group_total > cap and group_total > 0.0:
                 factor = cap / group_total
+                for i in members:
+                    updated[i] *= factor
+        for members, lcap in lineage_buckets.values():
+            if len(members) <= 1:
+                continue
+            lineage_total = math.fsum(updated[i] for i in members)
+            if lineage_total > lcap and lineage_total > 0.0:
+                factor = lcap / lineage_total
                 for i in members:
                     updated[i] *= factor
         total = math.fsum(updated)
@@ -837,6 +856,17 @@ class DeskOOFCombiner:
                     lineage=lineage,
                 )
             )
+        cluster_lineage_keys = [
+            tuple(
+                sorted(
+                    {
+                        *(spec_map[m].evidence_ids for m in cluster.member_names if m in spec_map),
+                        *(spec_map[m].common_cause_ids for m in cluster.member_names if m in spec_map),
+                    }
+                )
+            )
+            for cluster in clusters
+        ]
         weights = _solve_cluster_weights(
             [cluster.representative_vector for cluster in clusters],
             targets,
@@ -845,6 +875,7 @@ class DeskOOFCombiner:
             total_cap=upper,
             groups=[cluster.group for cluster in clusters],
             group_caps=caps,
+            lineage_keys=cluster_lineage_keys,
         )
         residuals = [
             target

@@ -25,7 +25,10 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 
 from core.market_intelligence.pod_v32.clock_calendar import classify_venue_instant
-from core.market_intelligence.pod_v32.contracts import compute_official_parity_toman
+from core.market_intelligence.pod_v32.contracts import (
+    compute_official_parity_toman,
+    resolve_capability_grant,
+)
 from core.market_intelligence.pod_v32.sim_4a import (
     ConditionalBubbleCurve,
     VenueStepMasks,
@@ -39,9 +42,14 @@ from core.market_intelligence.pod_v32.stage5_release import (
     HoldoutAuditMetadata,
     LiveEvidenceBundle,
     OperationalMetricsSnapshot,
+    canonical_ledger_digest,
     compute_brier_3class,
     compute_percentile,
     compute_winkler_80_bps,
+)
+from core.market_intelligence.pod_v32.wave2_memory_cal import (
+    CanonicalMemoryEngine,
+    PairedSettledOutcome,
 )
 
 from .brain_4a_and_eval import (
@@ -50,12 +58,14 @@ from .brain_4a_and_eval import (
     _v31_quantiles_and_samples,
     calibrate_quantiles,
     desk_curves_to_step_drifts,
+    effective_time_variant_for_combiner,
     energy_score_bps,
     historical_innovation_pool,
     quantiles_to_props,
     realized_class,
     run_anchor_4a,
 )
+from .desk_models import DESK_SIGNALS, combiner_predict_p50
 from .bundle_io import LoadedStagingBundle, load_staging_bundle
 from .dataset_builder import (
     DEFAULT_MACRO_DB,
@@ -315,6 +325,8 @@ def _strict_v31_horizon_match(row: Sequence[Any]) -> dict[str, Any] | None:
     if not p10 <= p50 <= p90:
         return None
     decision_state = str(row[8] or "").strip()
+    if not decision_state:
+        return None
     abstain_reason = str(row[9] or "").strip()
     if decision_state.upper().startswith("ABSTAIN") and not abstain_reason:
         return None
@@ -343,17 +355,18 @@ def _load_v31_live_match(
     origin_close_epoch: int,
     *,
     origin_abshodeh_toman: float | None = None,
+    max_wall_epoch: int | None = None,
 ) -> dict[int, dict[str, Any]]:
     """Read-only strictly paired V3.1 ``quant_core_4a`` predictions, or ``{}``.
 
     ``P0-08``: the join is on real ``eval_ticks`` + ``eval_branch_predictions``
     rows only.  When ``origin_bar_epoch`` / ``target_epoch`` /
-    ``origin_abshodeh_toman`` exist in ``eval_ticks`` (production schema),
-    every horizon match must agree on exact ``origin_bar_epoch``,
-    ``p.horizon = t.horizon``, ``target_epoch == origin + horizon * 60``, and
-    ``origin_abshodeh_toman`` (1 bps tolerance).  Per horizon the quantiles
-    must be finite and monotone (``p10 <= p50 <= p90``) and an ``ABSTAIN``
-    state must carry an ``abstain_reason``; otherwise that horizon is dropped.
+    ``origin_abshodeh_toman`` / ``available`` exist in the schema, every horizon
+    match must agree on exact ``origin_bar_epoch``, ``p.horizon = t.horizon``,
+    ``p.available = 1``, ``target_epoch == origin + horizon * 60``, non-empty
+    ``decision_state``, ``tick_epoch <= max_wall_epoch`` (and
+    ``recorded_wall_epoch <= max_wall_epoch`` if recorded), and
+    ``origin_abshodeh_toman`` (1 bps tolerance).
     """
 
     origin = int(origin_close_epoch)
@@ -366,11 +379,20 @@ def _load_v31_live_match(
             str(col[1])
             for col in connection.execute("PRAGMA table_info(eval_ticks)").fetchall()
         }
+        pred_cols = {
+            str(col[1])
+            for col in connection.execute(
+                "PRAGMA table_info(eval_branch_predictions)"
+            ).fetchall()
+        }
         has_origin_bar = "origin_bar_epoch" in tick_cols
         has_tick_horizon = "horizon" in tick_cols
         has_target_epoch = "target_epoch" in tick_cols
         has_origin_px = "origin_abshodeh_toman" in tick_cols
+        has_versions_json = "model_bundle_versions_json" in tick_cols
+        has_available = "available" in pred_cols
         horizon_join = "AND p.horizon = t.horizon " if has_tick_horizon else ""
+        avail_where = "AND p.available = 1 " if has_available else ""
         if has_origin_bar:
             time_where = (
                 "AND t.origin_bar_epoch = ? "
@@ -394,12 +416,14 @@ def _load_v31_live_match(
             "p.prob_up, p.prob_range, p.prob_down, p.decision_state, "
             "p.abstain_reason, "
             f"{'t.target_epoch' if has_target_epoch else 'NULL'}, "
-            f"{'t.origin_abshodeh_toman' if has_origin_px else 'NULL'} "
+            f"{'t.origin_abshodeh_toman' if has_origin_px else 'NULL'}, "
+            f"{'t.model_bundle_versions_json' if has_versions_json else 'NULL'} "
             "FROM eval_ticks AS t "
             "JOIN eval_branch_predictions AS p "
             f"ON p.tick_epoch = t.tick_epoch {horizon_join}"
             "WHERE p.branch_id = 'quant_core_4a' "
             "AND p.horizon IN ('30m', '60m', '240m') "
+            + avail_where
             + time_where
             + "ORDER BY abs(t.tick_epoch - ?) ASC, t.tick_epoch DESC, p.horizon ASC"
         )
@@ -415,6 +439,19 @@ def _load_v31_live_match(
     )
     matches: dict[int, dict[str, Any]] = {}
     for row in rows:
+        if max_wall_epoch is not None and int(row[0]) > int(max_wall_epoch):
+            continue
+        if max_wall_epoch is not None and row[12]:
+            try:
+                versions = json.loads(str(row[12]))
+            except (ValueError, TypeError):
+                versions = None
+            if isinstance(versions, Mapping) and versions.get("recorded_wall_epoch") is not None:
+                try:
+                    if int(versions["recorded_wall_epoch"]) > int(max_wall_epoch):
+                        continue
+                except (TypeError, ValueError):
+                    continue
         match = _strict_v31_horizon_match(row)
         if match is None:
             continue
@@ -445,13 +482,18 @@ def classify_run_mode(origin_close_epoch: int, now_epoch: int) -> str:
 def normalize_run_mode(
     run_mode: str | None, *, origin_close_epoch: int, now_epoch: int
 ) -> str:
-    """Explicit override wins; otherwise auto-classify prospective vs replay."""
+    """Validate requested mode; never allow forcing ``PROSPECTIVE`` causally invalid."""
 
+    classified = classify_run_mode(origin_close_epoch, now_epoch)
     if run_mode is None:
-        return classify_run_mode(origin_close_epoch, now_epoch)
+        return classified
     value = str(run_mode).strip().upper()
     if value not in RUN_MODES:
         raise ValueError(f"run_mode must be one of {RUN_MODES}: {run_mode!r}")
+    if value == RUN_MODE_PROSPECTIVE and classified != RUN_MODE_PROSPECTIVE:
+        raise ValueError(
+            "cannot force PROSPECTIVE when wall time is outside [origin, origin + 30m)"
+        )
     return value
 
 
@@ -1167,6 +1209,14 @@ def settle_matured_outcomes(
 # ---------------------------------------------------------------------------
 # Prediction assembly
 # ---------------------------------------------------------------------------
+_OFFER_SIGNAL_KEYS: tuple[str, ...] = (
+    "abs_engine_a",
+    "abs_engine_b",
+    "abs_pattern_miner",
+    "abs_cross_pod_cond",
+)
+
+
 def _desk_centers(
     bundle: LoadedStagingBundle,
     rows: Sequence[Any],
@@ -1186,16 +1236,49 @@ def _desk_centers(
             offers,
         )
         item = enriched[0]
-        bubble = float(item["bubble_p50"])
-        variant = str(horizon_bundle.selected_time_variant)
-        if variant != "none" and horizon_bundle.time_pillar is not None:
+        bubble_combiner = horizon_bundle.combiners.get("BUBBLE")
+        guarded_variant = effective_time_variant_for_combiner(
+            str(horizon_bundle.selected_time_variant), bubble_combiner
+        )
+        bubble_raw = float(item["bubble_p50"])
+        bubble = bubble_raw
+        if guarded_variant != "none" and horizon_bundle.time_pillar is not None:
             bubble, _ = horizon_bundle.time_pillar.apply(
-                item["time_key"], bubble, 10.0, variant
+                item["time_key"], bubble_raw, 10.0, guarded_variant
             )
+        no_offers_bubble = bubble
+        if (
+            bubble_combiner is not None
+            and bubble_combiner.training_rows > 0
+            and sum(abs(float(w)) for w in bubble_combiner.weights) > 1e-12
+        ):
+            sigs = item.get("signals", {})
+            masked_sigs = {
+                k: (0.0 if k in _OFFER_SIGNAL_KEYS else float(sigs[k]))
+                for k in DESK_SIGNALS["BUBBLE"]
+                if k in sigs
+            }
+            try:
+                no_off_raw = combiner_predict_p50(
+                    bubble_combiner,
+                    origin_epoch=int(item["row"].origin_close_epoch),
+                    horizon_minutes=horizon,
+                    baseline_p50_bps=0.0,
+                    baseline_sigma_bps=max(float(bubble_combiner.residual_sigma_bps), 1.0),
+                    signals=masked_sigs,
+                )
+            except Exception:
+                no_off_raw = bubble_raw
+            no_offers_bubble = float(no_off_raw)
+            if guarded_variant != "none" and horizon_bundle.time_pillar is not None:
+                no_offers_bubble, _ = horizon_bundle.time_pillar.apply(
+                    item["time_key"], no_offers_bubble, 10.0, guarded_variant
+                )
         centers[horizon] = {
             "xau": float(item["xau_p50"]),
             "herat": float(item["herat_p50"]),
             "bubble": float(bubble),
+            "no_offers_bubble": float(no_offers_bubble),
             "b0_mr": float(item["b0_mr_p50"]),
         }
         fallbacks[str(horizon)] = dict(fb)
@@ -1485,6 +1568,10 @@ def run_shadow_tick(
         xau_curve = {h: centers[h]["xau"] for h in horizons}
         herat_curve = {h: centers[h]["herat"] for h in horizons}
         bubble_curve = {h: centers[h]["bubble"] for h in horizons}
+        no_offers_curve = {
+            h: centers[h].get("no_offers_bubble", centers[h]["bubble"])
+            for h in horizons
+        }
         b0mr_curve = {h: centers[h]["b0_mr"] for h in horizons}
         drifts = desk_curves_to_step_drifts(
             {"XAU": xau_curve, "HERAT": herat_curve, "BUBBLE": bubble_curve}, masks
@@ -1578,6 +1665,31 @@ def run_shadow_tick(
         for cf_result in cf_sims.values():
             max_identity_err = max(max_identity_err, float(cf_result["max_identity_err"]))
             max_recon_err = max(max_recon_err, float(cf_result["max_recon_err"]))
+        if any(
+            abs(float(no_offers_curve[h]) - float(bubble_curve[h])) > 1e-9
+            for h in horizons
+        ):
+            no_offers_sim = run_anchor_4a(
+                rep_row,
+                rep_curve,
+                pool,
+                n_paths=int(n_paths),
+                seed=SEED,
+                desk_step_drifts=desk_curves_to_step_drifts(
+                    {
+                        "XAU": xau_curve,
+                        "HERAT": herat_curve,
+                        "BUBBLE": no_offers_curve,
+                    },
+                    masks,
+                ),
+            )
+            max_identity_err = max(
+                max_identity_err, float(no_offers_sim["max_identity_err"])
+            )
+            max_recon_err = max(max_recon_err, float(no_offers_sim["max_recon_err"]))
+        else:
+            no_offers_sim = sim
         if max_identity_err >= 1e-8 or max_recon_err >= 1e-8:
             raise AssertionError(
                 "comparator physics budget exceeded: "
@@ -1587,11 +1699,13 @@ def run_shadow_tick(
             v31_ledger_db,
             anchor_epoch,
             origin_abshodeh_toman=float(rep_row.origin_abshodeh_toman),
+            max_wall_epoch=effective_now,
         )
         if not v31_match:
             notes.append("v31_unmatched")
         predictions: list[dict[str, Any]] = []
         prediction_view: dict[int, dict[str, dict[str, Any]]] = {}
+        attribution_toman_by_horizon: dict[int, dict[str, float]] = {}
         origin_abshodeh = float(rep_row.origin_abshodeh_toman)
         for horizon in horizons:
             row = rows_by_horizon[horizon]
@@ -1649,6 +1763,29 @@ def run_shadow_tick(
                     "policy_active_call": bool(policy_active),
                 }
 
+            v32_toman = origin_abshodeh * math.exp(
+                float(v32["raw_quantiles"]["P50"]) / 10000.0
+            )
+            x0_toman = origin_abshodeh * math.exp(
+                float(cf_sims["X0"]["quantiles"][horizon]["P50"]) / 10000.0
+            )
+            h0_toman = origin_abshodeh * math.exp(
+                float(cf_sims["H0"]["quantiles"][horizon]["P50"]) / 10000.0
+            )
+            b0_zero_toman = origin_abshodeh * math.exp(
+                float(cf_sims["B0_zero"]["quantiles"][horizon]["P50"]) / 10000.0
+            )
+            no_offers_toman = origin_abshodeh * math.exp(
+                float(no_offers_sim["quantiles"][horizon]["P50"]) / 10000.0
+            )
+            attribution_toman = {
+                "xau_toman": float(v32_toman - x0_toman),
+                "herat_toman": float(v32_toman - h0_toman),
+                "bubble_toman": float(v32_toman - b0_zero_toman),
+                "offers_toman": float(v32_toman - no_offers_toman),
+            }
+            attribution_toman_by_horizon[horizon] = attribution_toman
+
             add(
                 MODEL_V32,
                 v32["raw_quantiles"],
@@ -1657,6 +1794,7 @@ def run_shadow_tick(
                 v32["policy_sigma"],
                 v32["stage"],
                 v32["samples"],
+                extra_meta={"attribution_toman": attribution_toman},
             )
             for comparator_name in ("B0_zero", "B0_mr", "H0", "X0"):
                 cf = cf_sims[comparator_name]
@@ -1817,6 +1955,10 @@ def run_shadow_tick(
                     str(horizon): dict(values)
                     for horizon, values in sorted(centers.items())
                 },
+                "attribution_toman_by_horizon": {
+                    str(horizon): dict(values)
+                    for horizon, values in sorted(attribution_toman_by_horizon.items())
+                },
                 "scoreboard_by_horizon": status.get("scoreboard_by_horizon", {}),
             }
             _write_json_atomic(shadow_path / "v32_shadow_latest.json", latest)
@@ -1841,6 +1983,7 @@ def run_shadow_tick(
             "settlement": settlement,
             "predictions": prediction_view,
             "desk_centers": centers,
+            "attribution_toman_by_horizon": attribution_toman_by_horizon,
             "offer_count": int(offer_count),
             "max_identity_err": float(max_identity_err),
             "max_recon_err": float(max_recon_err),
@@ -1868,6 +2011,114 @@ _STATUS_FIELDS = (
 )
 
 
+def _valid_prospective_horizon_keys(
+    cycles: Sequence[Mapping[str, Any]],
+    outcomes: Sequence[Mapping[str, Any]],
+    models_by_origin_horizon: Mapping[tuple[int, int], set[str]],
+    score_lookup: set[tuple[int, int, str]],
+    *,
+    bundle: LoadedStagingBundle | None = None,
+) -> dict[str, Any]:
+    """Single canonical validator shared across Status, Export, and Gate.
+
+    Unit of validity is strictly ``(bundle_sha256, origin_close_epoch,
+    horizon_minutes, model_name)`` so an expired 30m target can never ride on a
+    valid 60m horizon of the same cycle, and missing V3.2 scores never count.
+    """
+
+    cycle_by_origin: dict[int, dict[str, Any]] = {}
+    replay_origins: set[int] = set()
+    for cycle in cycles:
+        origin = int(cycle["origin_close_epoch"])
+        mode = str(cycle.get("run_mode") or RUN_MODE_PROSPECTIVE)
+        if mode == RUN_MODE_REPLAY:
+            replay_origins.add(origin)
+            continue
+        cycle_by_origin[origin] = dict(cycle)
+
+    prospective_bundle_hashes = sorted(
+        {str(cycle["bundle_sha256"]) for cycle in cycle_by_origin.values()}
+    )
+    mixed_bundle_hashes = bool(
+        len(prospective_bundle_hashes) > 1
+        or (
+            bundle is not None
+            and any(
+                hash_val != bundle.bundle_sha256
+                for hash_val in prospective_bundle_hashes
+            )
+        )
+    )
+    prospective_sessions = {
+        str(cycle["tehran_session_id"])
+        for cycle in cycle_by_origin.values()
+        if bundle is None
+        or (
+            str(cycle["bundle_sha256"]) == bundle.bundle_sha256
+            and str(cycle["bundle_id"]) == bundle.bundle_id
+        )
+    }
+
+    exact_outcomes = [item for item in outcomes if item["status"] == "EXACT"]
+    valid_horizon_keys: set[tuple[int, int]] = set()
+    complete_keys: set[tuple[int, int]] = set()
+    fully_paired_keys: set[tuple[int, int]] = set()
+    settled_prospective_sessions: set[str] = set()
+    sessions_by_horizon: dict[str, set[str]] = {}
+    fully_paired_by_horizon: dict[str, int] = {str(h): 0 for h in HORIZONS}
+    fully_paired_sessions_by_horizon: dict[str, set[str]] = {
+        str(h): set() for h in HORIZONS
+    }
+
+    for outcome in exact_outcomes:
+        origin = int(outcome["origin_close_epoch"])
+        horizon = int(outcome["horizon_minutes"])
+        key = (origin, horizon)
+        cycle = cycle_by_origin.get(origin)
+        if cycle is None:
+            continue
+        if bundle is not None and (
+            str(cycle["bundle_sha256"]) != bundle.bundle_sha256
+            or str(cycle["bundle_id"]) != bundle.bundle_id
+        ):
+            continue
+        recorded_wall = int(cycle["recorded_wall_epoch"])
+        if recorded_wall < origin or recorded_wall >= int(outcome["target_close_epoch"]):
+            continue
+        valid_horizon_keys.add(key)
+        models = models_by_origin_horizon.get(key, set())
+        if MODEL_V32 not in models or (origin, horizon, MODEL_V32) not in score_lookup:
+            continue
+        complete_keys.add(key)
+        session_id = str(outcome["tehran_session_id"])
+        settled_prospective_sessions.add(session_id)
+        h_str = str(horizon)
+        sessions_by_horizon.setdefault(h_str, set()).add(session_id)
+        if all(
+            name in models and (origin, horizon, name) in score_lookup
+            for name in COMPARATOR_MODEL_NAMES
+        ):
+            fully_paired_keys.add(key)
+            fully_paired_by_horizon[h_str] = fully_paired_by_horizon.get(h_str, 0) + 1
+            fully_paired_sessions_by_horizon.setdefault(h_str, set()).add(session_id)
+
+    return {
+        "cycle_by_origin": cycle_by_origin,
+        "prospective_cycle_count": len(cycle_by_origin),
+        "replay_cycle_count": len(replay_origins),
+        "prospective_bundle_hashes": prospective_bundle_hashes,
+        "mixed_bundle_hashes": mixed_bundle_hashes,
+        "prospective_sessions": prospective_sessions,
+        "valid_horizon_keys": valid_horizon_keys,
+        "complete_keys": complete_keys,
+        "fully_paired_keys": fully_paired_keys,
+        "settled_prospective_sessions": settled_prospective_sessions,
+        "sessions_by_horizon": sessions_by_horizon,
+        "fully_paired_by_horizon": fully_paired_by_horizon,
+        "fully_paired_sessions_by_horizon": fully_paired_sessions_by_horizon,
+    }
+
+
 def build_soak_status(
     store: ShadowLedgerStore,
     bundle: LoadedStagingBundle | None = None,
@@ -1886,75 +2137,7 @@ def build_soak_status(
         status_counts[str(outcome["status"])] = (
             status_counts.get(str(outcome["status"]), 0) + 1
         )
-    # ``P0-10``: soak counters are prospective-only.  Replayed historical ticks
-    # are tracked separately and can never inflate readiness.
-    cycle_by_origin: dict[int, dict[str, Any]] = {}
-    replay_origins: set[int] = set()
-    for cycle in cycles:
-        origin = int(cycle["origin_close_epoch"])
-        mode = str(cycle.get("run_mode") or RUN_MODE_PROSPECTIVE)
-        if mode == RUN_MODE_REPLAY:
-            replay_origins.add(origin)
-            continue
-        cycle_by_origin[origin] = cycle
-    prospective_cycle_count = len(cycle_by_origin)
-    replay_cycle_count = len(replay_origins)
-    prospective_bundle_hashes = sorted(
-        {str(cycle["bundle_sha256"]) for cycle in cycle_by_origin.values()}
-    )
-    mixed_bundle_hashes = bool(
-        len(prospective_bundle_hashes) > 1
-        or (
-            bundle is not None
-            and any(
-                hash_val != bundle.bundle_sha256
-                for hash_val in prospective_bundle_hashes
-            )
-        )
-    )
-    prospective_sessions = {
-        str(cycle["tehran_session_id"])
-        for origin, cycle in cycle_by_origin.items()
-        if bundle is None
-        or (
-            str(cycle["bundle_sha256"]) == bundle.bundle_sha256
-            and str(cycle["bundle_id"]) == bundle.bundle_id
-        )
-    }
     exact_outcomes = [item for item in outcomes if item["status"] == "EXACT"]
-    settled_prospective_sessions: set[str] = set()
-    soak_origins: set[int] = set()
-    for outcome in exact_outcomes:
-        origin = int(outcome["origin_close_epoch"])
-        cycle = cycle_by_origin.get(origin)
-        if cycle is None:
-            continue
-        if bundle is not None and (
-            str(cycle["bundle_sha256"]) != bundle.bundle_sha256
-            or str(cycle["bundle_id"]) != bundle.bundle_id
-        ):
-            continue
-        # The prediction must exist strictly before THIS horizon's target.
-        if int(cycle["recorded_wall_epoch"]) >= int(outcome["target_close_epoch"]):
-            continue
-        soak_origins.add(origin)
-        settled_prospective_sessions.add(str(cycle["tehran_session_id"]))
-    sessions_by_horizon: dict[str, set[str]] = {}
-    for outcome in exact_outcomes:
-        origin = int(outcome["origin_close_epoch"])
-        if origin not in soak_origins:
-            continue
-        horizon = str(int(outcome["horizon_minutes"]))
-        sessions_by_horizon.setdefault(horizon, set()).add(
-            str(outcome["tehran_session_id"])
-        )
-    independent_sessions = {
-        horizon: len(sessions)
-        for horizon, sessions in sorted(sessions_by_horizon.items())
-    }
-    min_independent = (
-        min(independent_sessions.values()) if independent_sessions else 0
-    )
     score_lookup = {
         (
             int(score["origin_close_epoch"]),
@@ -1966,42 +2149,42 @@ def build_soak_status(
     models_by_origin_horizon: dict[tuple[int, int], set[str]] = {}
     for outcome in exact_outcomes:
         origin = int(outcome["origin_close_epoch"])
-        if origin not in soak_origins:
-            continue
         horizon = int(outcome["horizon_minutes"])
         models_by_origin_horizon[(origin, horizon)] = {
             str(prediction["model_name"])
             for prediction in store.fetch_predictions(origin, horizon)
         }
-    complete_valid_prospective_anchor_count = 0
-    fully_paired_by_horizon: dict[str, int] = {str(h): 0 for h in (30, 60, 240)}
-    fully_paired_sessions_by_horizon: dict[str, set[str]] = {
-        str(h): set() for h in (30, 60, 240)
+    validated = _valid_prospective_horizon_keys(
+        cycles,
+        outcomes,
+        models_by_origin_horizon,
+        score_lookup,
+        bundle=bundle,
+    )
+    prospective_cycle_count = int(validated["prospective_cycle_count"])
+    replay_cycle_count = int(validated["replay_cycle_count"])
+    prospective_bundle_hashes = list(validated["prospective_bundle_hashes"])
+    mixed_bundle_hashes = bool(validated["mixed_bundle_hashes"])
+    prospective_sessions = validated["prospective_sessions"]
+    settled_prospective_sessions = validated["settled_prospective_sessions"]
+    sessions_by_horizon = validated["sessions_by_horizon"]
+    independent_sessions = {
+        horizon: len(sessions)
+        for horizon, sessions in sorted(sessions_by_horizon.items())
     }
-    for outcome in exact_outcomes:
-        origin = int(outcome["origin_close_epoch"])
-        horizon = int(outcome["horizon_minutes"])
-        if origin not in soak_origins:
-            continue
-        models = models_by_origin_horizon.get((origin, horizon), set())
-        if MODEL_V32 not in models:
-            continue
-        complete_valid_prospective_anchor_count += 1
-        fully_paired = all(
-            name in models and (origin, horizon, name) in score_lookup
-            for name in COMPARATOR_MODEL_NAMES
-        )
-        if fully_paired:
-            key = str(horizon)
-            fully_paired_by_horizon[key] = fully_paired_by_horizon.get(key, 0) + 1
-            fully_paired_sessions_by_horizon.setdefault(key, set()).add(
-                str(outcome["tehran_session_id"])
-            )
+    min_independent = (
+        min(independent_sessions.values()) if independent_sessions else 0
+    )
+    complete_valid_prospective_anchor_count = len(validated["complete_keys"])
+    fully_paired_by_horizon = dict(validated["fully_paired_by_horizon"])
     fully_paired_sessions = {
         horizon: len(sessions)
-        for horizon, sessions in sorted(fully_paired_sessions_by_horizon.items())
+        for horizon, sessions in sorted(
+            validated["fully_paired_sessions_by_horizon"].items()
+        )
     }
-    fully_paired_anchor_count = int(sum(fully_paired_by_horizon.values()))
+    fully_paired_anchor_count = len(validated["fully_paired_keys"])
+    valid_complete_keys = validated["complete_keys"]
     latencies = [float(cycle["incremental_inference_ms"]) for cycle in cycles]
     percentiles = {
         "p50_ms": compute_percentile(latencies, 0.5) if latencies else None,
@@ -2010,6 +2193,11 @@ def build_soak_status(
     }
     buckets: dict[str, dict[str, dict[str, float]]] = {}
     for score in scores:
+        if (
+            int(score["origin_close_epoch"]),
+            int(score["horizon_minutes"]),
+        ) not in valid_complete_keys:
+            continue
         horizon = str(int(score["horizon_minutes"]))
         model = str(score["model_name"])
         bucket = buckets.setdefault(horizon, {}).setdefault(
@@ -2051,7 +2239,7 @@ def build_soak_status(
     comparators_present = all(
         name in scoreboard.get(str(horizon), {})
         for horizon in (30, 60, 240)
-        for name in COMPARATOR_MODEL_NAMES
+        for name in (MODEL_V32, *COMPARATOR_MODEL_NAMES)
     )
     ready = bool(
         comparators_present
@@ -2065,6 +2253,92 @@ def build_soak_status(
             for horizon in (30, 60, 240)
         )
     )
+    score_by_key = {
+        (
+            int(score["origin_close_epoch"]),
+            int(score["horizon_minutes"]),
+            str(score["model_name"]),
+        ): score
+        for score in scores
+    }
+    outcome_by_key = {
+        (int(outcome["origin_close_epoch"]), int(outcome["horizon_minutes"])): outcome
+        for outcome in exact_outcomes
+    }
+    mem_engine = CanonicalMemoryEngine(
+        min_pairs=20,
+        min_sessions=10,
+        capabilities=resolve_capability_grant((), declared_capabilities=()),
+    )
+    now_wall = int(time.time())
+    mem_by_horizon: dict[str, Any] = {}
+    for horizon in (30, 60, 240):
+        h_str = str(horizon)
+        paired_outcomes: list[PairedSettledOutcome] = []
+        for origin, o_horizon in sorted(valid_complete_keys):
+            if int(o_horizon) != horizon:
+                continue
+            v32_sc = score_by_key.get((origin, horizon, MODEL_V32))
+            b0_sc = score_by_key.get((origin, horizon, "B0_zero"))
+            out_row = outcome_by_key.get((origin, horizon))
+            if v32_sc is None or b0_sc is None or out_row is None:
+                continue
+            target_ep = int(out_row["target_close_epoch"])
+            settled_ep = int(out_row.get("settled_wall_epoch") or target_ep)
+            session_id = str(out_row["tehran_session_id"])
+            paired_outcomes.append(
+                PairedSettledOutcome(
+                    outcome_id=f"{origin}-{horizon}",
+                    channel="slow",
+                    origin_close_epoch=origin,
+                    target_close_epoch=target_ep,
+                    label_available_epoch=max(target_ep, settled_ep),
+                    settlement_status="EXACT",
+                    exact_eligible=True,
+                    tehran_session_id=session_id,
+                    event_cluster_id=f"session:{session_id}",
+                    candidate_loss=float(v32_sc["energy_score_policy_bps"]),
+                    control_loss=float(b0_sc["energy_score_policy_bps"]),
+                    raw_signal_bps=0.0,
+                )
+            )
+        decision = mem_engine.evaluate(
+            paired_outcomes,
+            cutoff_epoch=max(now_wall, max((p.label_available_epoch for p in paired_outcomes), default=0)),
+            channel="slow",
+            strict=False,
+        )
+        sb_h = scoreboard.get(h_str, {})
+        b0_mae = (
+            float(sb_h.get("B0_zero", {}).get("abs_err_toman_policy", 0.0))
+            if "B0_zero" in sb_h
+            else 0.0
+        )
+        models_diag: dict[str, Any] = {}
+        for mname, mstats in sorted(sb_h.items()):
+            mae_t = float(mstats.get("abs_err_toman_policy", 0.0))
+            skill_pct = (
+                100.0 * (1.0 - mae_t / b0_mae) if b0_mae > 0.0 else None
+            )
+            models_diag[mname] = {
+                "count": int(mstats.get("count", 0)),
+                "mae_toman": mae_t,
+                "energy_score_bps": float(mstats.get("energy_score_policy_bps", 0.0)),
+                "skill_vs_b0_zero_pct": skill_pct,
+            }
+        mem_by_horizon[h_str] = {
+            "status": str(decision.status),
+            "n_pairs": int(decision.n_pairs),
+            "independent_sessions": int(decision.independent_sessions),
+            "reliability_weight": float(decision.reliability_weight),
+            "mean_es_lift_bps": float(decision.mean_lift),
+            "models": models_diag,
+        }
+    pod_memory_diagnostics = {
+        "advisory_only": True,
+        "by_horizon": mem_by_horizon,
+    }
+
     return {
         "generated_wall_epoch": int(time.time()),
         "last_market_status": str(last_market_status),
@@ -2108,6 +2382,7 @@ def build_soak_status(
             (float(c["max_recon_err"]) for c in cycles), default=0.0
         ),
         "scoreboard_by_horizon": scoreboard,
+        "pod_memory_diagnostics": pod_memory_diagnostics,
         "ready_for_release_gate": bool(ready),
         "bundle_id": bundle_id,
         "bundle_sha256": bundle_sha256,
@@ -2241,58 +2516,38 @@ def export_live_evidence_bundle(
     store = ShadowLedgerStore(ledger, read_only=True)
     try:
         exact_predictions = _fetch_exact_predictions(store)
+        exact_scores = store.fetch_scores("EXACT")
         score_lookup = _score_lookup(store)
         cycles = store.fetch_cycles()
         exact_outcomes = store.fetch_outcomes("EXACT")
     finally:
         store.close()
     grouped: dict[tuple[int, int], dict[str, dict[str, Any]]] = {}
-    prospective_cycles_by_origin: dict[int, dict[str, Any]] = {}
-    bundle_hashes: set[str] = set()
-    for cycle in cycles:
-        if str(cycle.get("run_mode") or RUN_MODE_PROSPECTIVE) != RUN_MODE_PROSPECTIVE:
-            continue
-        prospective_cycles_by_origin[int(cycle["origin_close_epoch"])] = cycle
-        bundle_hashes.add(str(cycle["bundle_sha256"]))
-        if (
-            str(cycle["bundle_sha256"]) != bundle.bundle_sha256
-            or str(cycle["bundle_id"]) != bundle.bundle_id
-        ):
-            raise ValueError(
-                "prospective cycles do not match the staged bundle "
-                f"{bundle.bundle_id}/{bundle.bundle_sha256}"
-            )
-    if not prospective_cycles_by_origin:
-        raise ValueError(
-            "no PROSPECTIVE shadow cycles exist; replayed history can never be "
-            "exported as live soak evidence"
-        )
-    if len(bundle_hashes) > 1:
-        raise ValueError(
-            "mixed bundle hashes across prospective cycles: "
-            f"{sorted(bundle_hashes)}"
-        )
     for prediction in exact_predictions:
         key = (
             int(prediction["origin_close_epoch"]),
             int(prediction["horizon_minutes"]),
         )
-        cycle = prospective_cycles_by_origin.get(key[0])
-        if cycle is None:
-            continue
-        if int(cycle["recorded_wall_epoch"]) >= int(prediction["target_close_epoch"]):
-            continue
         grouped.setdefault(key, {})[str(prediction["model_name"])] = prediction
-    complete = [
-        key
-        for key, models in sorted(grouped.items())
-        if MODEL_V32 in models
-        and all(name in models for name in COMPARATOR_MODEL_NAMES)
-        and all(
-            (key[0], key[1], name) in score_lookup
-            for name in (MODEL_V32, *COMPARATOR_MODEL_NAMES)
+    models_by_key = {key: set(models) for key, models in grouped.items()}
+    validated = _valid_prospective_horizon_keys(
+        cycles,
+        exact_outcomes,
+        models_by_key,
+        set(score_lookup),
+        bundle=bundle,
+    )
+    if not validated["prospective_cycle_count"]:
+        raise ValueError(
+            "no PROSPECTIVE shadow cycles exist; replayed history can never be "
+            "exported as live soak evidence"
         )
-    ]
+    if validated["mixed_bundle_hashes"]:
+        raise ValueError(
+            "mixed or mismatched bundle hashes across prospective cycles: "
+            f"{validated['prospective_bundle_hashes']}"
+        )
+    complete = sorted(validated["fully_paired_keys"])
     if not complete:
         raise ValueError(
             "no complete valid PROSPECTIVE EXACT anchor carries V3.2 plus all "
@@ -2370,29 +2625,9 @@ def export_live_evidence_bundle(
             1 for value in latencies if value > LATENCY_TARGET_P99_MS
         ),
     )
-    canonical = json.dumps(
-        {
-            "predictions": sorted(
-                exact_predictions,
-                key=lambda row: (
-                    int(row["origin_close_epoch"]),
-                    int(row["horizon_minutes"]),
-                    str(row["model_name"]),
-                ),
-            ),
-            "outcomes": sorted(
-                exact_outcomes,
-                key=lambda row: (
-                    int(row["origin_close_epoch"]),
-                    int(row["horizon_minutes"]),
-                ),
-            ),
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-        default=str,
+    ledger_digest = canonical_ledger_digest(
+        exact_predictions, exact_outcomes, exact_scores
     )
-    ledger_digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     payload = {
         "bundle_id": f"{bundle.bundle_id}-live-soak",
         "bundle_kind": BUNDLE_KIND_LIVE_SOAK,
