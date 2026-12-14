@@ -64,9 +64,13 @@ from core.market_intelligence.pod_v32_training.dataset_builder import (
     load_ohlcv_grid,
 )
 from core.market_intelligence.pod_v32_training.desk_models import (
+    CausalPatternMiner,
     SequenceHead,
+    TimePillarModel,
     _TORCH_AVAILABLE,
     combiner_predict_p50,
+    gate_desk_combiner_on_dev_oof,
+    tune_combiner_lambda_on_dev,
 )
 from core.market_intelligence.pod_v32_training.offer_features_fast import (
     DEFAULT_OFFERS_TAIL,
@@ -1424,6 +1428,143 @@ class CodexV325AuditRegressionTests(unittest.TestCase):
         self.assertEqual(pw["n_anchors"], 1)
         self.assertEqual(pw["reversal_brier"], 0.0)
         self.assertGreater(pw["path_energy_score_bps"], 0.0)
+
+    def test_time_pillar_centers_around_global_mean_before_shrinkage(self) -> None:
+        base_records = [
+            (("WEEKDAY", "9", "0"), 3.0) for _ in range(10)
+        ] + [
+            (("WEEKDAY", "10", "0"), -1.0) for _ in range(30)
+        ]
+        shifted_records = [(key, val + 20.0) for key, val in base_records]
+        tp_base = TimePillarModel(shrink_k=80.0, min_scale=1.0).fit(base_records)
+        tp_shifted = TimePillarModel(shrink_k=80.0, min_scale=1.0).fit(shifted_records)
+        self.assertAlmostEqual(tp_base.global_center, 0.0, places=9)
+        self.assertAlmostEqual(tp_shifted.global_center, 20.0, places=9)
+        for key in tp_base.center:
+            self.assertAlmostEqual(tp_base.center[key], tp_shifted.center[key], places=9)
+
+    def test_causal_pattern_miner_domain_isolation_sessions_and_inner_es_gate(self) -> None:
+        n = 120
+        sessions_12 = [f"2026-09-{(i // 10) + 1:02d}" for i in range(n)]
+        sessions_4 = [f"2026-09-{(i // 30) + 1:02d}" for i in range(n)]
+        # Non-offer column perfectly tracks y, while offer column is noisy/uncorrelated.
+        y_non_offer = np.array([15.0 if i % 3 == 0 else -5.0 for i in range(n)], dtype=np.float64)
+        X_domain = np.column_stack(
+            [
+                y_non_offer / 10.0,
+                np.sin(np.arange(n, dtype=np.float64)),
+            ]
+        )
+        miner_dom = CausalPatternMiner(min_support=20, min_sessions=8)
+        miner_dom.fit(
+            X_domain,
+            y_non_offer,
+            ("abs_bubble_z_288", "ofi_count_300s"),
+            session_ids=sessions_12,
+        )
+        self.assertEqual(miner_dom.newly_mined_count, 0)
+
+        # Predictive offer feature: rejected with only 4 sessions, accepted with 12 + consistent ES.
+        rng = np.random.default_rng(11)
+        x_sig = np.where((np.arange(n) % 4) == 0, 2.0, -0.5)
+        y_sig = np.where(x_sig > 0.5, 18.0, -2.0) + rng.normal(0.0, 0.5, size=n)
+        X_offer = np.column_stack([x_sig * 0.0, x_sig])
+        miner_few_sess = CausalPatternMiner(min_support=20, min_sessions=8)
+        miner_few_sess.fit(
+            X_offer,
+            y_sig,
+            ("abs_bubble_z_288", "ofi_count_300s"),
+            session_ids=sessions_4,
+        )
+        self.assertEqual(miner_few_sess.newly_mined_count, 0)
+
+        # Opposing inner_es labels force whole-miner rejection.
+        X_es = np.column_stack([np.zeros(40), np.where((np.arange(40) % 4) == 0, 2.0, -0.5)])
+        y_es_bad = np.where(X_es[:, 1] > 0.5, -25.0, 5.0)
+        miner_bad_es = CausalPatternMiner(min_support=20, min_sessions=8)
+        miner_bad_es.fit(
+            X_offer,
+            y_sig,
+            ("abs_bubble_z_288", "ofi_count_300s"),
+            session_ids=sessions_12,
+            X_es=X_es,
+            y_es=y_es_bad,
+        )
+        self.assertEqual(miner_bad_es.newly_mined_count, 0)
+
+        # Consistent half-splits and consistent inner_es accept the offer rule cleanly.
+        y_es_good = np.where(X_es[:, 1] > 0.5, 18.0, -2.0)
+        miner_good = CausalPatternMiner(min_support=20, min_sessions=8)
+        miner_good.fit(
+            X_offer,
+            y_sig,
+            ("abs_bubble_z_288", "ofi_count_300s"),
+            session_ids=sessions_12,
+            X_es=X_es,
+            y_es=y_es_good,
+        )
+        self.assertGreaterEqual(miner_good.newly_mined_count, 1)
+        for rule in miner_good.rules:
+            self.assertNotIn("abs_bubble_z_288", str(rule))
+
+    def test_gate_desk_combiner_on_dev_oof_zeroes_losing_desk_and_keeps_predictive(self) -> None:
+        from core.market_intelligence.pod_v32.oof_combiner import (
+            DeskOOFCombiner,
+            SpecialistTrainingRow,
+        )
+
+        rows_fit = [
+            SpecialistTrainingRow(500000, 500100, 0.0, 4.0, {"s1": 4.0}),
+            SpecialistTrainingRow(600000, 600100, 0.0, -2.0, {"s1": -2.0}),
+        ]
+        herat_fit = DeskOOFCombiner("HERAT").fit(
+            rows_fit,
+            fit_cutoff_epoch=700000 + 86400,
+            specialists=[SpecialistSpec("s1", group="herat_tech")],
+        )
+        bubble_fit = DeskOOFCombiner("BUBBLE").fit(
+            rows_fit,
+            fit_cutoff_epoch=700000 + 86400,
+            specialists=[SpecialistSpec("s1", group="bubble_tech")],
+        )
+        oof_rows = []
+        for idx in range(24):
+            fold = f"W{(idx // 6) + 2}"
+            session = f"2026-09-{(idx // 2) + 1:02d}"
+            target = 10.0 if (idx % 2 == 0) else -10.0
+            oof_rows.append(
+                {
+                    "fold": fold,
+                    "session": session,
+                    "realized_rh": target,
+                    "oof_herat_p50": -target,
+                    "realized_delta": target,
+                    "oof_bubble_p50": target,
+                }
+            )
+        gated_herat, herat_summary = gate_desk_combiner_on_dev_oof(
+            "HERAT", herat_fit, oof_rows, evaluated_folds=("W2", "W3", "W4", "W5")
+        )
+        self.assertFalse(herat_summary["passed"])
+        self.assertEqual(herat_summary["alpha"], 0.0)
+        self.assertTrue(all(w == 0.0 for w in gated_herat.weights))
+
+        gated_bubble, bubble_summary = gate_desk_combiner_on_dev_oof(
+            "BUBBLE", bubble_fit, oof_rows, evaluated_folds=("W2", "W3", "W4", "W5")
+        )
+        self.assertTrue(bubble_summary["passed"])
+        self.assertGreater(bubble_summary["alpha"], 0.0)
+        self.assertGreater(bubble_summary["overall_lift_bps"], 0.02)
+        self.assertTrue(any(w > 0.0 for w in gated_bubble.weights))
+
+    def test_tune_combiner_lambda_on_dev_logarithmic_default_grid(self) -> None:
+        import inspect
+
+        sig = inspect.signature(tune_combiner_lambda_on_dev)
+        default_lambdas = tuple(sig.parameters["lambdas"].default)
+        self.assertGreaterEqual(len(default_lambdas), 6)
+        self.assertGreaterEqual(max(default_lambdas), 1_000_000.0)
+        self.assertLessEqual(min(default_lambdas), 50.0)
 
 
 if __name__ == "__main__":

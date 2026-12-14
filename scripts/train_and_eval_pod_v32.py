@@ -307,6 +307,7 @@ def main(argv: list[str] | None = None) -> int:
                 desk: _cluster_weights(combiners.get(desk))
                 for desk in ("XAU", "HERAT", "BUBBLE")
             },
+            "desk_authority_gate": bundle.get("desk_authority_gate", {}),
             "selected_time_variant": bundle.get("selected_time_variant", "none"),
             "raw_selected_time_variant": bundle.get(
                 "raw_selected_time_variant",

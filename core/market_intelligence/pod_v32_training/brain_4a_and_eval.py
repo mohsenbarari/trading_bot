@@ -1132,6 +1132,14 @@ def _oof_ablations(oof: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             ],
             "realized_delta",
         ),
+        "abs_pattern_miner_only": mae_vs(
+            [float(record["signals"].get("abs_pattern_miner", 0.0)) for record in oof],
+            "realized_delta",
+        ),
+        "abs_cross_pod_cond_only": mae_vs(
+            [float(record["signals"].get("abs_cross_pod_cond", 0.0)) for record in oof],
+            "realized_delta",
+        ),
         "all_desks_additive": mae_vs([float(record["p50"]) for record in oof], "realized_delta"),
         "bubble_combiner_oof": mae_vs(
             [float(record.get("oof_bubble_p50", record["p50"])) for record in oof],
@@ -1187,6 +1195,9 @@ def _oof_ablations(oof: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
 
     none_odd = mae_subset(odd_idx, none_vals)
     none_even = mae_subset(even_idx, none_vals)
+    w2_folds: dict[str, list[int]] = {}
+    for i in w2_idx:
+        w2_folds.setdefault(str(oof[i]["fold"]), []).append(i)
     best_variant = "none"
     best_score = none_score
     for variant in ("center_only", "scale_only", "both"):
@@ -1194,17 +1205,23 @@ def _oof_ablations(oof: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         score = ablations[f"time_{variant}_w2_w6"]
         score_odd = mae_subset(odd_idx, vals)
         score_even = mae_subset(even_idx, vals)
-        # A variant only earns the center/scale clock when it improves on BOTH
-        # the odd (W3/W5) and even (W2/W4/W6) fold subsets strictly by >= 0.25
-        # bps; otherwise the unconditional ``none`` clock is kept.
+        improved_folds = sum(
+            1
+            for fidxs in w2_folds.values()
+            if mae_subset(fidxs, vals) < mae_subset(fidxs, none_vals)
+        )
+        req_folds = math.ceil(0.8 * len(w2_folds)) if w2_folds else 1
+        # A variant only earns center/scale when it improves BOTH odd & even
+        # subsets by >= 0.50 bps AND beats none on >= 80% of individual folds.
         if (
             odd_idx
             and even_idx
             and math.isfinite(score_odd)
             and math.isfinite(score_even)
             and math.isfinite(score)
-            and score_odd < none_odd - 0.25
-            and score_even < none_even - 0.25
+            and score_odd < none_odd - 0.50
+            and score_even < none_even - 0.50
+            and improved_folds >= req_folds
             and score < best_score
         ):
             best_variant = variant
@@ -1432,6 +1449,7 @@ def run_dev_pipeline(
         TimePillarModel,
         fit_desk_combiner,
         fit_final_bundle,
+        gate_desk_combiner_on_dev_oof,
         run_dev_oof,
         tune_combiner_lambda_on_dev,
     )
@@ -1454,15 +1472,23 @@ def run_dev_pipeline(
         fits_by_desk = {desk: tuning["fits"] for desk, tuning in tuning_by_desk.items()}
         _attach_causal_oof_combiners(oof, fits_by_desk=fits_by_desk)
 
-        final_combiners = {
-            desk: fit_desk_combiner(
+        final_combiners = {}
+        desk_authority_gate: dict[str, dict[str, Any]] = {}
+        for desk in ("XAU", "HERAT", "BUBBLE"):
+            raw_fit = fit_desk_combiner(
                 desk,
                 oof,
                 fit_cutoff_epoch=plan.holdout_start_epoch,
                 lam=float(tuning_by_desk[desk]["best_lambda"]),
             )
-            for desk in ("XAU", "HERAT", "BUBBLE")
-        }
+            gated_fit, gate_info = gate_desk_combiner_on_dev_oof(
+                desk,
+                raw_fit,
+                oof,
+                evaluated_folds=fits_by_desk[desk].keys(),
+            )
+            final_combiners[desk] = gated_fit
+            desk_authority_gate[desk] = gate_info
         ablations = _oof_ablations(oof)
         raw_selected_time_variant = str(ablations.get("selected_time_variant", "none"))
         selected_time_variant = effective_time_variant_for_combiner(
@@ -1497,6 +1523,7 @@ def run_dev_pipeline(
             },
             "combiner_fit": final_combiners["BUBBLE"],
             "combiners": final_combiners,
+            "desk_authority_gate": desk_authority_gate,
             "final_bundle": final_bundle,
             "time_pillar": final_time_pillar,
             "raw_selected_time_variant": raw_selected_time_variant,

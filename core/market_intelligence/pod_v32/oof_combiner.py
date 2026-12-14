@@ -860,8 +860,14 @@ class DeskOOFCombiner:
             tuple(
                 sorted(
                     {
-                        *(spec_map[m].evidence_ids for m in cluster.member_names if m in spec_map),
-                        *(spec_map[m].common_cause_ids for m in cluster.member_names if m in spec_map),
+                        str(key)
+                        for m in cluster.member_names
+                        if m in spec_map
+                        for key in (
+                            *spec_map[m].evidence_ids,
+                            *spec_map[m].common_cause_ids,
+                        )
+                        if key
                     }
                 )
             )

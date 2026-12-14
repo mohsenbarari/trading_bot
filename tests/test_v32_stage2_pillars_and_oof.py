@@ -2229,6 +2229,56 @@ class V32Stage2PillarsAndOOFTests(unittest.TestCase):
         self.assertLess(f80, f240)
         self.assertGreater(f240, 0.70)
 
+    def test_oof_combiner_flattens_shared_lineage_keys_across_groups(self):
+        rows = [
+            oc.SpecialistTrainingRow(
+                500000,
+                500100,
+                0.0,
+                5.0,
+                {"sig_off_core": 4.0, "sig_off_pat": 1.0},
+            ),
+            oc.SpecialistTrainingRow(
+                600000,
+                600100,
+                0.0,
+                1.0,
+                {"sig_off_core": -2.0, "sig_off_pat": 3.0},
+            ),
+            oc.SpecialistTrainingRow(
+                700000,
+                700100,
+                0.0,
+                -3.0,
+                {"sig_off_core": 1.0, "sig_off_pat": -4.0},
+            ),
+        ]
+        combiner = oc.DeskOOFCombiner("BUBBLE")
+        fit = combiner.fit(
+            rows,
+            fit_cutoff_epoch=ORIGIN + EMBARGO,
+            specialists=[
+                oc.SpecialistSpec(
+                    "sig_off_core",
+                    group="core",
+                    evidence_ids=("offers", "core"),
+                    common_cause_ids=(),
+                ),
+                oc.SpecialistSpec(
+                    "sig_off_pat",
+                    group="patterns",
+                    evidence_ids=("offers", "pat"),
+                    common_cause_ids=(),
+                ),
+            ],
+            group_weight_caps={"patterns": 0.45},
+            total_weight_cap=1.0,
+            lam=1.0,
+        )
+        self.assertEqual(len(fit.clusters), 2)
+        self.assertLessEqual(fit.weights[0] + fit.weights[1], 0.45 + 1e-9)
+        self.assertGreater(fit.weights[0] + fit.weights[1], 0.30)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,7 +10,7 @@ statistics and pools with a mask/opposing additive attention head.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Iterable, Mapping, Sequence
 
 import numpy as np
@@ -419,7 +419,8 @@ class TimePillarModel:
         for key, values in grouped.items():
             array = np.asarray(values, dtype=np.float64)
             n = len(array)
-            center = (n * float(np.mean(array))) / (n + k)
+            centered_mean = float(np.mean(array)) - self.global_center
+            center = (n * centered_mean) / (n + k)
             variance = float(np.mean((array - self.global_center) ** 2))
             scale = math.sqrt((n * variance + k * self.global_scale**2) / (n + k))
             self.center[key] = center
@@ -609,18 +610,8 @@ def _cross_pod_feature_matrix(
     return combined.astype(np.float64), CROSS_POD_FEATURE_NAMES
 
 
-_MINER_OFFER_COLS: tuple[str, ...] = (
-    "ofi_qty_300s",
-    "buy_price_chase_32",
-    "sell_undercut_pressure_32",
-    "inverted_time_share_300s",
-    "crossed_net_imb_300s",
-    "locked_net_imb_300s",
-    "approach_net_imb_300s",
-    "buy_absorption_32",
-    "sell_absorption_32",
-    "cond_share_300s",
-)
+_MINER_OFFER_COLS: tuple[str, ...] = tuple(_CROSS_ENGINE_A_COLS)
+_MINER_OFFER_COLS_SET: frozenset[str] = frozenset(_MINER_OFFER_COLS)
 _MINER_CONTEXT_COLS: tuple[str, ...] = (
     "origin_bubble_bps",
     "abs_bubble_z_288",
@@ -657,14 +648,16 @@ class CausalPatternMiner:
         self,
         *,
         min_support: int = 25,
+        min_sessions: int = 8,
         max_support_frac: float = 0.45,
-        fdr_alpha: float = 0.15,
-        max_rules: int = 16,
+        fdr_alpha: float = 0.10,
+        max_rules: int = 12,
         jaccard_cap: float = 0.65,
-        shrink_k: float = 40.0,
-        clip_bps: float = 35.0,
+        shrink_k: float = 15.0,
+        clip_bps: float = 20.0,
     ) -> None:
         self.min_support = int(min_support)
+        self.min_sessions = int(min_sessions)
         self.max_support_frac = float(max_support_frac)
         self.fdr_alpha = float(fdr_alpha)
         self.max_rules = int(max_rules)
@@ -682,13 +675,22 @@ class CausalPatternMiner:
         y: np.ndarray,
         feature_names: Sequence[str],
         active_mask: np.ndarray | None = None,
+        *,
+        session_ids: Sequence[str] | None = None,
+        X_es: np.ndarray | None = None,
+        y_es: np.ndarray | None = None,
     ) -> "CausalPatternMiner":
         X_arr = np.asarray(X, dtype=np.float64)
         y_arr = np.asarray(y, dtype=np.float64)
+        sess_list: list[str] | None = (
+            [str(s) for s in session_ids] if session_ids is not None else None
+        )
         if active_mask is not None:
             mask = np.asarray(active_mask, dtype=bool)
             X_arr = X_arr[mask]
             y_arr = y_arr[mask]
+            if sess_list is not None and len(sess_list) == len(mask):
+                sess_list = [s for s, keep in zip(sess_list, mask) if keep]
         n_active = int(len(X_arr))
         self.train_rows = n_active
         if n_active < 40 or X_arr.shape[1] == 0:
@@ -696,10 +698,16 @@ class CausalPatternMiner:
             self.newly_mined_count = 0
             self.tested_count = 0
             return self
+        sess_arr = (
+            np.asarray(sess_list, dtype=object)
+            if sess_list is not None and len(sess_list) == n_active
+            else None
+        )
 
         names = tuple(str(n) for n in feature_names)
         name_to_idx = {n: i for i, n in enumerate(names)}
         max_support = max(self.min_support, int(self.max_support_frac * n_active))
+        offer_domain_present = any(name in _MINER_OFFER_COLS_SET for name in names)
 
         # Precompute atomic predicates strictly on inner-train quantiles.
         atomic_defs: list[tuple[str, tuple[tuple[int, str, float], ...], np.ndarray]] = []
@@ -722,8 +730,11 @@ class CausalPatternMiner:
                     (f"{col_name}_lo", ((j, "<=", float(q15)),), col <= float(q15)),
                 ]
             predicates_by_name[col_name] = cands
-            for label, conds, hit in cands:
-                atomic_defs.append((label, conds, hit))
+            # When offer features are present, non-offer market/technical columns
+            # may NEVER stand alone as atomic "offer pattern" rules.
+            if (not offer_domain_present) or (col_name in _MINER_OFFER_COLS_SET):
+                for label, conds, hit in cands:
+                    atomic_defs.append((label, conds, hit))
 
         all_candidates: list[tuple[str, tuple[tuple[int, str, float], ...], np.ndarray]] = list(
             atomic_defs
@@ -749,17 +760,48 @@ class CausalPatternMiner:
             n_miss = n_active - n_hit
             if n_miss < 2:
                 continue
-            y_hit = y_arr[hit]
-            y_miss = y_arr[~hit]
-            diff = float(np.mean(y_hit) - global_mean)
-            var_hit = float(np.var(y_hit, ddof=1))
-            var_miss = float(np.var(y_miss, ddof=1))
-            se = math.sqrt(max(var_hit / n_hit + var_miss / n_miss, 0.0))
-            if se <= 1e-9:
-                continue
-            t_stat = diff / se
-            p_val = math.erfc(abs(t_stat) / math.sqrt(2.0))
-            scored.append((p_val, t_stat, n_hit, diff, label, conds, hit))
+            if sess_arr is not None:
+                ordered_sess = list(dict.fromkeys(sess_arr[hit].tolist()))
+                n_sess = len(ordered_sess)
+                if n_sess < self.min_sessions:
+                    continue
+                sess_effects = np.asarray(
+                    [
+                        float(np.mean(y_arr[hit & (sess_arr == s)]) - global_mean)
+                        for s in ordered_sess
+                    ],
+                    dtype=np.float64,
+                )
+                half = n_sess // 2
+                if half < 1:
+                    continue
+                first_half = float(np.mean(sess_effects[:half]))
+                second_half = float(np.mean(sess_effects[half:]))
+                if first_half * second_half <= 0.0:
+                    continue
+                mean_eff = float(np.mean(sess_effects))
+                se = float(np.std(sess_effects, ddof=1)) / math.sqrt(float(n_sess))
+                if se <= 1e-9:
+                    continue
+                t_stat = mean_eff / se
+                p_val = math.erfc(abs(t_stat) / math.sqrt(2.0))
+                shrunk_eff = (
+                    float(n_sess) / (float(n_sess) + self.shrink_k)
+                ) * mean_eff
+                scored.append((p_val, t_stat, n_hit, shrunk_eff, label, conds, hit))
+            else:
+                y_hit = y_arr[hit]
+                y_miss = y_arr[~hit]
+                diff = float(np.mean(y_hit) - global_mean)
+                var_hit = float(np.var(y_hit, ddof=1))
+                var_miss = float(np.var(y_miss, ddof=1))
+                se = math.sqrt(max(var_hit / n_hit + var_miss / n_miss, 0.0))
+                if se <= 1e-9:
+                    continue
+                t_stat = diff / se
+                p_val = math.erfc(abs(t_stat) / math.sqrt(2.0))
+                shrunk_eff = (float(n_hit) / (float(n_hit) + 40.0)) * diff
+                scored.append((p_val, t_stat, n_hit, shrunk_eff, label, conds, hit))
 
         m = len(scored)
         self.tested_count = m
@@ -789,7 +831,7 @@ class CausalPatternMiner:
 
         kept_rules: list[tuple[Any, ...]] = []
         kept_masks: list[np.ndarray] = []
-        for q_val, _p_val, t_stat, n_hit, diff, label, conds, hit in survivors:
+        for q_val, _p_val, t_stat, n_hit, shrunk_eff, label, conds, hit in survivors:
             duplicate = False
             for existing_mask in kept_masks:
                 inter = int(np.sum(hit & existing_mask))
@@ -799,15 +841,35 @@ class CausalPatternMiner:
                     break
             if duplicate:
                 continue
-            effect_bps = (float(n_hit) / (float(n_hit) + self.shrink_k)) * float(diff)
             kept_rules.append(
-                (conds, float(effect_bps), int(n_hit), float(t_stat), float(q_val), str(label))
+                (conds, float(shrunk_eff), int(n_hit), float(t_stat), float(q_val), str(label))
             )
             kept_masks.append(hit)
             if len(kept_rules) >= self.max_rules:
                 break
 
-        self.rules = tuple(kept_rules)
+        # Inner-ES out-of-sample sign & MAE validation gate
+        if X_es is not None and y_es is not None and len(X_es) >= 20 and kept_rules:
+            X_es_arr = np.asarray(X_es, dtype=np.float64)
+            y_es_arr = np.asarray(y_es, dtype=np.float64)
+            validated: list[tuple[Any, ...]] = []
+            for rule in kept_rules:
+                conds, effect_bps = rule[0], float(rule[1])
+                es_hit = _eval_miner_conditions(X_es_arr, conds)
+                if int(np.sum(es_hit)) >= 3:
+                    if float(np.mean(y_es_arr[es_hit])) * effect_bps <= 0.0:
+                        continue
+                validated.append(rule)
+            kept_rules = validated
+            self.rules = tuple(kept_rules)
+            if self.rules:
+                pred_es = self.predict(X_es_arr)
+                mae_zero = float(np.mean(np.abs(y_es_arr)))
+                mae_miner = float(np.mean(np.abs(pred_es - y_es_arr)))
+                if mae_miner >= mae_zero:
+                    self.rules = ()
+        else:
+            self.rules = tuple(kept_rules)
         self.newly_mined_count = len(self.rules)
         return self
 
@@ -988,10 +1050,18 @@ def fit_fold_bundle(
     X_cross, cross_names = _cross_pod_feature_matrix(
         train, offer, train_offer_index
     )
+    es_miner_mask = es_offer_mask if bool(es_offer_mask.any()) else None
     pattern_miner_model = CausalPatternMiner().fit(
         X_cross[tr_offer_mask],
         bubble_target[tr_offer_mask],
         cross_names,
+        session_ids=[
+            row.tehran_session_id
+            for row, keep in zip(train, tr_offer_mask)
+            if bool(keep)
+        ],
+        X_es=X_cross[es_miner_mask] if es_miner_mask is not None else None,
+        y_es=bubble_target[es_miner_mask] if es_miner_mask is not None else None,
     )
     cross_pod_model = SpecialistRegressor(
         "abs_cross_pod_cond",
@@ -1513,7 +1583,15 @@ def tune_combiner_lambda_on_dev(
     desk: str,
     oof_rows: Sequence[Mapping[str, Any]],
     *,
-    lambdas: Sequence[float] = (18.0, 36.0, 72.0, 144.0),
+    lambdas: Sequence[float] = (
+        36.0,
+        250.0,
+        1_500.0,
+        10_000.0,
+        60_000.0,
+        350_000.0,
+        2_000_000.0,
+    ),
     embargo_seconds: int = 86400,
 ) -> dict[str, Any]:
     """Nested walk-forward Dev OOF lambda selector (strictly causal per fold).
@@ -1576,7 +1654,15 @@ def tune_combiner_lambda_on_dev(
                 fold_mae[lam][fold] = float(np.mean(errors))
 
     nested_fits: dict[str, FrozenDeskCombinerFit] = {}
-    default_lam = ordered_lambdas[min(2, len(ordered_lambdas) - 1)] if ordered_lambdas else 36.0
+    default_lam = (
+        10_000.0
+        if 10_000.0 in ordered_lambdas
+        else (
+            ordered_lambdas[len(ordered_lambdas) // 2]
+            if ordered_lambdas
+            else 10_000.0
+        )
+    )
     for idx, fold in enumerate(folds):
         prior_folds = folds[:idx]
         chosen_lam = default_lam
@@ -1602,3 +1688,97 @@ def tune_combiner_lambda_on_dev(
     }
     best = min(summary, key=lambda lam: (summary[lam], lam))
     return {"best_lambda": best, "mae_by_lambda": summary, "fits": nested_fits}
+
+
+def gate_desk_combiner_on_dev_oof(
+    desk: str,
+    final_fit: FrozenDeskCombinerFit,
+    oof_rows: Sequence[Mapping[str, Any]],
+    *,
+    evaluated_folds: Iterable[str],
+    min_lift_bps: float = 0.02,
+) -> tuple[FrozenDeskCombinerFit, dict[str, Any]]:
+    """Master Brain Dev-OOF Desk Authority & Shrinkage Gate (no holdout peek)."""
+
+    fold_set = {str(f) for f in evaluated_folds}
+    pred_key = {"XAU": "oof_xau_p50", "HERAT": "oof_herat_p50", "BUBBLE": "oof_bubble_p50"}[
+        desk
+    ]
+    real_key = {"XAU": "realized_rx", "HERAT": "realized_rh", "BUBBLE": "realized_delta"}[
+        desk
+    ]
+    selected = [
+        rec
+        for rec in oof_rows
+        if str(rec.get("fold")) in fold_set
+        and (desk != "XAU" or bool(rec.get("xau_open", True)))
+    ]
+    if not selected or sum(abs(float(w)) for w in final_fit.weights) <= 1e-12:
+        zero_fit = replace(
+            final_fit, weights=tuple(0.0 for _ in final_fit.weights)
+        )
+        return zero_fit, {
+            "passed": False,
+            "alpha": 0.0,
+            "reason": "no_active_weights",
+            "n_rows": len(selected),
+        }
+
+    preds = np.asarray([float(rec.get(pred_key, 0.0)) for rec in selected], dtype=np.float64)
+    reals = np.asarray([float(rec[real_key]) for rec in selected], dtype=np.float64)
+    mae_zero = float(np.mean(np.abs(reals)))
+    mae_raw = float(np.mean(np.abs(preds - reals)))
+
+    alphas = (0.15, 0.30, 0.50, 0.70, 0.85, 1.0)
+    alpha_maes = {
+        a: float(np.mean(np.abs(a * preds - reals))) for a in alphas
+    }
+    best_alpha = min(alphas, key=lambda a: (alpha_maes[a], a))
+    mae_best = alpha_maes[best_alpha]
+    overall_lift = mae_zero - mae_best
+
+    by_sess: dict[str, list[int]] = {}
+    by_fold: dict[str, list[int]] = {}
+    for idx, rec in enumerate(selected):
+        by_sess.setdefault(str(rec["session"]), []).append(idx)
+        by_fold.setdefault(str(rec["fold"]), []).append(idx)
+
+    sess_lifts = [
+        float(np.mean(np.abs(reals[idxs])) - np.mean(np.abs(best_alpha * preds[idxs] - reals[idxs])))
+        for idxs in by_sess.values()
+        if idxs
+    ]
+    mean_sess_lift = float(np.mean(sess_lifts)) if sess_lifts else 0.0
+    improved_folds = sum(
+        1
+        for idxs in by_fold.values()
+        if idxs
+        and float(np.mean(np.abs(best_alpha * preds[idxs] - reals[idxs])))
+        < float(np.mean(np.abs(reals[idxs])))
+    )
+    total_folds = len(by_fold)
+    required_folds = math.ceil(total_folds / 2) if total_folds > 0 else 1
+
+    passed = bool(
+        overall_lift >= float(min_lift_bps)
+        and mean_sess_lift > 0.0
+        and improved_folds >= required_folds
+    )
+    summary = {
+        "passed": passed,
+        "alpha": float(best_alpha if passed else 0.0),
+        "best_alpha_candidate": float(best_alpha),
+        "mae_zero_bps": mae_zero,
+        "mae_raw_bps": mae_raw,
+        "mae_best_bps": mae_best,
+        "overall_lift_bps": overall_lift,
+        "mean_session_lift_bps": mean_sess_lift,
+        "improved_folds": int(improved_folds),
+        "total_folds": int(total_folds),
+        "n_rows": len(selected),
+    }
+    scale = float(best_alpha) if passed else 0.0
+    gated_fit = replace(
+        final_fit, weights=tuple(float(w) * scale for w in final_fit.weights)
+    )
+    return gated_fit, summary
