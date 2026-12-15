@@ -3067,6 +3067,22 @@ class LlmRouterHelperTests(unittest.TestCase):
             self.assertIsNone(err)
             self.assertIn("temperature", captured[-1])
 
+            # Explicit ``reasoning_effort="none"`` maps cleanly to disabled reasoning.
+            for disabled_model in (
+                llm_router.OPENROUTER_DEEPSEEK_MODEL_ID,
+                GPT_LUNA_MODEL_ID,
+            ):
+                _decoded, _tokens, err = llm_router.call_openrouter_json(
+                    system_prompt="s",
+                    user_content="u",
+                    api_key="test-openrouter-key",
+                    model_id=disabled_model,
+                    reasoning_effort="none",
+                )
+                self.assertIsNone(err)
+                self.assertEqual(captured[-1]["reasoning"], {"enabled": False})
+                self.assertIn("temperature", captured[-1])
+
     def test_gemini_daily_spend_usd_reads_usage_and_fails_open(self) -> None:
         self.assertTrue(llm_router.get_gemini_daily_spend_usd(None)["budget_available"])
         self.assertEqual(

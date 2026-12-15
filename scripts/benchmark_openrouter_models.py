@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
-"""Read-only equal-scenario OpenRouter benchmark across all 5 LLM sections.
+"""Read-only equal-scenario OpenRouter 4-arm benchmark across all 5 LLM sections.
 
-Compares ``deepseek/deepseek-v4.1-flash-1214``, ``openai/gpt-6-luna``, and
-``anthropic/claude-haiku-5.5`` on identical live production snapshots without
-writing a single row to any production SQLite database.
+Compares:
+1. ``deepseek/deepseek-v4.1-flash-1214`` with ``reasoning_effort="low"``
+2. ``deepseek/deepseek-v4.1-flash-1214`` with ``reasoning_effort="none"`` (disabled)
+3. ``openai/gpt-6-luna`` with ``reasoning_effort="low"``
+4. ``anthropic/claude-haiku-5.5`` with ``reasoning_effort="low"``
 
+Strictly read-only against production SQLite stores and JSON snapshots.
 Pure Python stdlib (imports under ``/usr/bin/python3``).
 """
 
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -18,11 +22,18 @@ import sqlite3
 import sys
 import time
 from typing import Any, Mapping
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from core.market_intelligence import (  # noqa: E402
+    llm_router,
+    news_intel,
+    shadow_bubble_herat_predictor,
+    xau_cloud_strategist,
+)
 from core.market_intelligence.llm_router import (  # noqa: E402
     DEFAULT_NEWS_ENV_PATH,
     OPENROUTER_CLAUDE_HAIKU_MODEL_ID,
@@ -51,10 +62,11 @@ from core.market_intelligence.xau_cloud_strategist import (  # noqa: E402
     _call_xau_second_opinion,
 )
 
-BENCHMARK_MODELS: tuple[str, ...] = (
-    OPENROUTER_DEEPSEEK_MODEL_ID,
-    OPENROUTER_GPT_LUNA_MODEL_ID,
-    OPENROUTER_CLAUDE_HAIKU_MODEL_ID,
+BENCHMARK_ARMS: tuple[tuple[str, str, str], ...] = (
+    ("deepseek-v4.1-flash-1214 [reasoning=low]", OPENROUTER_DEEPSEEK_MODEL_ID, "low"),
+    ("deepseek-v4.1-flash-1214 [reasoning=off]", OPENROUTER_DEEPSEEK_MODEL_ID, "none"),
+    ("openai/gpt-6-luna [reasoning=low]", OPENROUTER_GPT_LUNA_MODEL_ID, "low"),
+    ("anthropic/claude-haiku-5.5 [reasoning=low]", OPENROUTER_CLAUDE_HAIKU_MODEL_ID, "low"),
 )
 DEFAULT_BENCH_DIR = DEFAULT_POD_OUTPUT_DIR / "benchmarks"
 
@@ -175,7 +187,7 @@ def _load_latest_xau_case(news_db_path: Path) -> tuple[dict[str, Any], dict[str,
 
 
 def _bench_news_tier1(
-    *, model_id: str, api_key: str, clusters: list[dict[str, Any]]
+    *, arm_label: str, model_id: str, api_key: str, clusters: list[dict[str, Any]]
 ) -> dict[str, Any]:
     started = time.monotonic()
     items, tokens, err = _call_deepseek_news_batch(
@@ -218,6 +230,7 @@ def _bench_news_tier1(
     n_total = len(clusters)
     passed = err is None and matched == n_total
     return {
+        "arm_label": arm_label,
         "section": "news_tier1",
         "model_id": model_id,
         "passed": passed,
@@ -234,7 +247,7 @@ def _bench_news_tier1(
 
 
 def _bench_layer2(
-    *, model_id: str, api_key: str, scenarios_latest: Mapping[str, Any]
+    *, arm_label: str, model_id: str, api_key: str, scenarios_latest: Mapping[str, Any]
 ) -> dict[str, Any]:
     ai_prompt_payload = scenarios_latest.get("ai_prompt_payload") or {}
     started = time.monotonic()
@@ -247,9 +260,11 @@ def _bench_layer2(
         timeout_sec=60,
     )
     latency_ms = int((time.monotonic() - started) * 1000)
-    usage = res.get("cloud_usage") or {}
+    usage = res.get("usage") or {}
     tok_info, _cost = _tokens_and_cost(model_id, usage)
+    narrative = res.get("narrative") if isinstance(res.get("narrative"), Mapping) else {}
     return {
+        "arm_label": arm_label,
         "section": "central_layer2",
         "model_id": model_id,
         "passed": bool(res.get("ai_verified")),
@@ -258,16 +273,18 @@ def _bench_layer2(
         "error": res.get("cloud_error"),
         "latency_ms": latency_ms,
         **tok_info,
-        "headline_fa": str(res.get("headline_fa") or "")[:140],
-        "conflict_diagnosis_fa": str(res.get("conflict_diagnosis_fa") or "")[:140],
+        "headline_fa": str(narrative.get("headline_fa") or res.get("headline_fa") or "")[:140],
+        "conflict_diagnosis_fa": str(
+            narrative.get("conflict_diagnosis_fa") or res.get("conflict_diagnosis_fa") or ""
+        )[:140],
     }
 
 
 def _bench_shadow_challenger(
     *,
+    arm_label: str,
     model_id: str,
     api_key: str,
-    scenarios_latest: Mapping[str, Any],
     market: Mapping[str, Any],
     blind: bool,
 ) -> dict[str, Any]:
@@ -284,6 +301,7 @@ def _bench_shadow_challenger(
     elif err is None:
         err = "invalid_json_payload"
     return {
+        "arm_label": arm_label,
         "section": section,
         "model_id": model_id,
         "passed": bool(err is None and ok),
@@ -306,6 +324,7 @@ def _bench_shadow_challenger(
 
 def _bench_xau_second_opinion(
     *,
+    arm_label: str,
     model_id: str,
     api_key: str,
     context_payload: Mapping[str, Any],
@@ -324,6 +343,7 @@ def _bench_xau_second_opinion(
     ok = err is None and isinstance(verdict, Mapping)
     v = dict(verdict) if isinstance(verdict, Mapping) else {}
     return {
+        "arm_label": arm_label,
         "section": "xau_second_opinion",
         "model_id": model_id,
         "passed": ok,
@@ -342,6 +362,7 @@ def _bench_xau_second_opinion(
 
 def _bench_brain_committee_role(
     *,
+    arm_label: str,
     role_label: str,
     system_prompt: str,
     user_content: str,
@@ -349,6 +370,7 @@ def _bench_brain_committee_role(
     model_id: str,
     api_key: str,
     priors: Mapping[str, Any],
+    reasoning_effort: str,
 ) -> dict[str, Any]:
     started = time.monotonic()
     decoded, tokens, err = call_openrouter_json(
@@ -359,7 +381,7 @@ def _bench_brain_committee_role(
         temperature=0.15,
         max_tokens=2400,
         timeout_sec=60,
-        reasoning_effort="low",
+        reasoning_effort=reasoning_effort,
     )
     latency_ms = int((time.monotonic() - started) * 1000)
     tok_info, _cost = _tokens_and_cost(model_id, tokens)
@@ -376,6 +398,7 @@ def _bench_brain_committee_role(
     )
     d = dict(decoded) if isinstance(decoded, Mapping) else {}
     return {
+        "arm_label": arm_label,
         "section": role_label,
         "model_id": model_id,
         "passed": bool(ok and not missing),
@@ -394,32 +417,31 @@ def _bench_brain_committee_role(
 
 def _format_markdown(report: Mapping[str, Any]) -> str:
     lines = [
-        "# OpenRouter Equal-Scenario Benchmark (`deepseek/deepseek-v4.1-flash-1214` vs `gpt-6-luna` vs `claude-haiku-5.5`)",
+        "# OpenRouter Equal-Scenario 4-Arm Benchmark",
         "",
         f"- **Generated UTC:** `{report['generated_utc']}`",
-        f"- **Models:** `{', '.join(report['models'])}`",
         "",
-        "## Model Rollup",
+        "## Arm Rollup",
         "",
-        "| Model | Sections Passed | Total Latency (ms) | Prompt Tokens | Completion Tokens | Reasoning Tokens | Total Cost (USD) |",
+        "| Arm | Sections Passed | Total Latency (ms) | Prompt Tokens | Completion Tokens | Reasoning Tokens | Total Cost (USD) |",
         "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
-    for m, s in report["summary_by_model"].items():
+    for arm_label, s in report["summary_by_arm"].items():
         lines.append(
-            f"| `{m}` | {s['sections_passed']}/{s['sections_total']} | "
+            f"| `{arm_label}` | {s['sections_passed']}/{s['sections_total']} | "
             f"{s['total_latency_ms']} | {s['prompt_tokens']} | {s['candidates_tokens']} | "
             f"{s['thoughts_tokens']} | ${s['total_cost_usd']:.6f} |"
         )
     lines.extend(["", "## Per-Section Results", ""])
     lines.extend(
         [
-            "| Section | Model | Pass | Latency (ms) | Tokens (P/C/R) | Cost (USD) | Details |",
+            "| Section | Arm | Pass | Latency (ms) | Tokens (P/C/R) | Cost (USD) | Details |",
             "| :--- | :--- | :---: | :---: | :---: | :---: | :--- |",
         ]
     )
     for row in report["results"]:
         sec = row["section"]
-        m = row["model_id"]
+        arm = row["arm_label"]
         ok = "PASS" if row["passed"] else f"FAIL ({row.get('error') or row.get('rejection_reasons') or row.get('missing_keys')})"
         tok = f"{row['prompt_tokens']}/{row['candidates_tokens']}/{row['thoughts_tokens']}"
         detail_parts = []
@@ -440,9 +462,17 @@ def _format_markdown(report: Mapping[str, Any]) -> str:
         else:
             detail_parts.append(f"shifts={row.get('clamped_shifts_bps')}")
         lines.append(
-            f"| `{sec}` | `{m}` | {ok} | {row['latency_ms']} | {tok} | ${row['cost_usd']:.6f} | {'; '.join(detail_parts)} |"
+            f"| `{sec}` | `{arm}` | {ok} | {row['latency_ms']} | {tok} | ${row['cost_usd']:.6f} | {'; '.join(detail_parts)} |"
         )
     return "\n".join(lines) + "\n"
+
+
+def _make_reasoning_wrapper(effort: str):
+    def _wrapped(**kwargs):
+        patched = dict(kwargs)
+        patched["reasoning_effort"] = effort
+        return call_openrouter_json(**patched)
+    return _wrapped
 
 
 def run_benchmark(
@@ -464,13 +494,16 @@ def run_benchmark(
     desk_herat = _read_json(pod_dir / "desk_herat_latest.json")
     desk_bubble = _read_json(pod_dir / "desk_bubble_latest.json")
 
+    tick_epoch = int(master_4a.get("tick_epoch") or scenarios_latest.get("tick_epoch") or time.time())
     news_clusters = _load_news_clusters_readonly(news_db_path, limit=6)
     xau_ctx, xau_neon = _load_latest_xau_case(news_db_path)
+    shadow_market = build_market_context(
+        scenarios_latest,
+        as_of_epoch=int(scenarios_latest.get("tick_epoch") or tick_epoch),
+    )
 
     signals = pod_bus_latest.get("signals") or {}
     priors = brain_committee.resolve_brain_committee_priors(None)
-    tick_epoch = int(master_4a.get("tick_epoch") or scenarios_latest.get("tick_epoch") or time.time())
-    shadow_market = build_market_context(scenarios_latest, as_of_epoch=tick_epoch)
     macro_ctx = {
         "equity_regime_tag": desk_xau.get("equity_regime_tag") or "",
         "shield_by_horizon": macro_latest.get("horizon_shields") or {},
@@ -512,93 +545,106 @@ def run_benchmark(
     )
 
     results: list[dict[str, Any]] = []
-    for model_id in BENCHMARK_MODELS:
-        results.append(
-            _bench_news_tier1(model_id=model_id, api_key=api_key, clusters=news_clusters)
-        )
-        results.append(
-            _bench_layer2(model_id=model_id, api_key=api_key, scenarios_latest=scenarios_latest)
-        )
-        results.append(
-            _bench_shadow_challenger(
-                model_id=model_id,
-                api_key=api_key,
-                scenarios_latest=scenarios_latest,
-                market=shadow_market,
-                blind=False,
+    for arm_label, model_id, effort in BENCHMARK_ARMS:
+        wrapper = _make_reasoning_wrapper(effort)
+        with ExitStack() as stack:
+            for mod in (llm_router, news_intel, central_layer2, shadow_bubble_herat_predictor, xau_cloud_strategist):
+                stack.enter_context(mock.patch.object(mod, "call_openrouter_json", wrapper))
+            results.append(
+                _bench_news_tier1(arm_label=arm_label, model_id=model_id, api_key=api_key, clusters=news_clusters)
             )
-        )
-        results.append(
-            _bench_shadow_challenger(
-                model_id=model_id,
-                api_key=api_key,
-                scenarios_latest=scenarios_latest,
-                market=shadow_market,
-                blind=True,
+            results.append(
+                _bench_layer2(arm_label=arm_label, model_id=model_id, api_key=api_key, scenarios_latest=scenarios_latest)
             )
-        )
-        results.append(
-            _bench_xau_second_opinion(
-                model_id=model_id,
-                api_key=api_key,
-                context_payload=xau_ctx,
-                neon_verdict=xau_neon,
+            results.append(
+                _bench_shadow_challenger(
+                    arm_label=arm_label,
+                    model_id=model_id,
+                    api_key=api_key,
+                    market=shadow_market,
+                    blind=False,
+                )
             )
-        )
-        results.append(
-            _bench_brain_committee_role(
-                role_label="brain_4b_blind",
-                system_prompt=blind_sys,
-                user_content=blind_user,
-                required_keys=("shift_bps_30m", "shift_bps_60m", "shift_bps_240m", "confidence", "key_drivers_fa", "invalidation_fa"),
-                model_id=model_id,
-                api_key=api_key,
-                priors=priors,
+            results.append(
+                _bench_shadow_challenger(
+                    arm_label=arm_label,
+                    model_id=model_id,
+                    api_key=api_key,
+                    market=shadow_market,
+                    blind=True,
+                )
             )
-        )
-        results.append(
-            _bench_brain_committee_role(
-                role_label="brain_4b_luna",
-                system_prompt=luna_sys,
-                user_content=luna_user,
-                required_keys=("shift_bps_30m", "shift_bps_60m", "shift_bps_240m", "confidence", "catalyst_seen", "catalyst_summary_fa", "request_escalation"),
-                model_id=model_id,
-                api_key=api_key,
-                priors=priors,
+            results.append(
+                _bench_xau_second_opinion(
+                    arm_label=arm_label,
+                    model_id=model_id,
+                    api_key=api_key,
+                    context_payload=xau_ctx,
+                    neon_verdict=xau_neon,
+                )
             )
-        )
-        results.append(
-            _bench_brain_committee_role(
-                role_label="brain_4b_critic",
-                system_prompt=critic_sys,
-                user_content=critic_user,
-                required_keys=("trap_flags", "trap_risk_score", "abstain_vote", "shift_bps_30m", "shift_bps_60m", "shift_bps_240m", "critique_fa"),
-                model_id=model_id,
-                api_key=api_key,
-                priors=priors,
+            results.append(
+                _bench_brain_committee_role(
+                    arm_label=arm_label,
+                    role_label="brain_4b_blind",
+                    system_prompt=blind_sys,
+                    user_content=blind_user,
+                    required_keys=("shift_bps_30m", "shift_bps_60m", "shift_bps_240m", "confidence", "key_drivers_fa", "invalidation_fa"),
+                    model_id=model_id,
+                    api_key=api_key,
+                    priors=priors,
+                    reasoning_effort=effort,
+                )
             )
-        )
+            results.append(
+                _bench_brain_committee_role(
+                    arm_label=arm_label,
+                    role_label="brain_4b_luna",
+                    system_prompt=luna_sys,
+                    user_content=luna_user,
+                    required_keys=("shift_bps_30m", "shift_bps_60m", "shift_bps_240m", "confidence", "catalyst_seen", "catalyst_summary_fa", "request_escalation"),
+                    model_id=model_id,
+                    api_key=api_key,
+                    priors=priors,
+                    reasoning_effort=effort,
+                )
+            )
+            results.append(
+                _bench_brain_committee_role(
+                    arm_label=arm_label,
+                    role_label="brain_4b_critic",
+                    system_prompt=critic_sys,
+                    user_content=critic_user,
+                    required_keys=("trap_flags", "trap_risk_score", "abstain_vote", "shift_bps_30m", "shift_bps_60m", "shift_bps_240m", "critique_fa"),
+                    model_id=model_id,
+                    api_key=api_key,
+                    priors=priors,
+                    reasoning_effort=effort,
+                )
+            )
 
-    summary_by_model: dict[str, dict[str, Any]] = {}
-    for model_id in BENCHMARK_MODELS:
-        m_rows = [r for r in results if r["model_id"] == model_id]
-        summary_by_model[model_id] = {
-            "sections_passed": sum(1 for r in m_rows if r["passed"]),
-            "sections_total": len(m_rows),
-            "total_latency_ms": sum(int(r["latency_ms"]) for r in m_rows),
-            "prompt_tokens": sum(int(r["prompt_tokens"]) for r in m_rows),
-            "candidates_tokens": sum(int(r["candidates_tokens"]) for r in m_rows),
-            "thoughts_tokens": sum(int(r["thoughts_tokens"]) for r in m_rows),
-            "total_cost_usd": round(sum(float(r["cost_usd"]) for r in m_rows), 6),
+    summary_by_arm: dict[str, dict[str, Any]] = {}
+    for arm_label, model_id, effort in BENCHMARK_ARMS:
+        a_rows = [r for r in results if r["arm_label"] == arm_label]
+        summary_by_arm[arm_label] = {
+            "model_id": model_id,
+            "reasoning_effort": effort,
+            "sections_passed": sum(1 for r in a_rows if r["passed"]),
+            "sections_total": len(a_rows),
+            "total_latency_ms": sum(int(r["latency_ms"]) for r in a_rows),
+            "prompt_tokens": sum(int(r["prompt_tokens"]) for r in a_rows),
+            "candidates_tokens": sum(int(r["candidates_tokens"]) for r in a_rows),
+            "thoughts_tokens": sum(int(r["thoughts_tokens"]) for r in a_rows),
+            "total_cost_usd": round(sum(float(r["cost_usd"]) for r in a_rows), 6),
         }
 
     report = {
         "generated_utc": datetime.now(tz=timezone.utc).replace(microsecond=0).isoformat(),
-        "models": list(BENCHMARK_MODELS),
+        "arms": [a[0] for a in BENCHMARK_ARMS],
         "blind_wall_verified": bool(blind_audit.get("blind_wall_verified")),
         "tick_epoch": tick_epoch,
         "news_cluster_ids": [int(c["cluster_id"]) for c in news_clusters],
-        "summary_by_model": summary_by_model,
+        "summary_by_arm": summary_by_arm,
         "results": results,
     }
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -608,12 +654,12 @@ def run_benchmark(
     md_path.write_text(_format_markdown(report), encoding="utf-8")
     print(f"WROTE {json_path}")
     print(f"WROTE {md_path}")
-    print(json.dumps(summary_by_model, indent=2))
+    print(json.dumps(summary_by_arm, indent=2))
     return report
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Read-only equal-scenario OpenRouter benchmark")
+    parser = argparse.ArgumentParser(description="Read-only equal-scenario OpenRouter 4-arm benchmark")
     parser.add_argument("--pod-dir", type=Path, default=DEFAULT_POD_OUTPUT_DIR)
     parser.add_argument("--news-db", type=Path, default=DEFAULT_NEWS_DB)
     parser.add_argument("--env-path", type=Path, default=DEFAULT_NEWS_ENV_PATH)

@@ -386,11 +386,17 @@ def call_openrouter_json(
         "max_tokens": int(max_tokens),
         "response_format": {"type": "json_object"},
     }
+    reasoning_enabled = False
     if reasoning_effort:
-        payload["reasoning"] = {"effort": str(reasoning_effort)}
+        effort_norm = str(reasoning_effort).strip().lower()
+        if effort_norm in ("none", "off", "disabled"):
+            payload["reasoning"] = {"enabled": False}
+        else:
+            payload["reasoning"] = {"effort": effort_norm}
+            reasoning_enabled = True
     # Reasoning-first model families reject `temperature` alongside `reasoning`.
     if not (
-        reasoning_effort
+        reasoning_enabled
         and resolved_model.startswith(OPENROUTER_NO_TEMPERATURE_PREFIXES)
     ):
         payload["temperature"] = float(temperature)
