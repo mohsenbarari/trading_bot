@@ -138,6 +138,10 @@ from core.market_intelligence.pod_dashboard_reader import (  # noqa: E402
 from core.market_intelligence.pod_dashboard_html import (  # noqa: E402
     render_pod_scenarios_page,
 )
+from core.market_intelligence.offer_buckets_live_view import (  # noqa: E402
+    load_offer_buckets_live_payload,
+    render_offer_buckets_live_page,
+)
 from core.market_intelligence.herat_gold_chart_engine import (  # noqa: E402
     ABSHODEH_PAPER_TOMORROW as CHART_ABSHODEH_DEFAULT_SERIES,
     CHART_SERIES_SPECS as CHART_SERIES_SPECS,
@@ -18478,6 +18482,10 @@ def handler_factory(
     herat_ta_v2_path = ("" if normalized == "/" else normalized) + "/herat-ta-v2-10d"
     pod_scenarios_path = ("" if normalized == "/" else normalized) + "/pod-scenarios"
     pod_scenarios_data_path = pod_scenarios_path + "/data.json"
+    offer_buckets_live_path = (
+        "" if normalized == "/" else normalized
+    ) + "/offer-buckets-live"
+    offer_buckets_live_data_path = offer_buckets_live_path + "/data.json"
     parse_offer_path = manual_path + "/parse-text"
     session_store = SessionStore(RUNTIME_ROOT / "web_sessions.sqlite3")
     condition_review_service = ConditionReviewService(
@@ -18824,6 +18832,83 @@ def handler_factory(
                     pod_scenarios_data_path,
                     payload,
                     home_url=bubble_shadow_path,
+                ).encode("utf-8")
+                self._headers(
+                    HTTPStatus.OK,
+                    "text/html; charset=utf-8",
+                    len(body),
+                    extra_headers={"Cache-Control": "no-store"},
+                )
+                self.wfile.write(body)
+                return
+            if path == offer_buckets_live_data_path:
+                query = parse_qs(urlsplit(self.path).query)
+                try:
+                    win_min = int(query.get("window_min", ["15"])[0])
+                except (TypeError, ValueError):
+                    win_min = 15
+                try:
+                    lim = int(query.get("limit", ["150"])[0])
+                except (TypeError, ValueError):
+                    lim = 150
+                bkt = query.get("bucket", ["ALL"])[0]
+                sd = query.get("side", ["ALL"])[0]
+                try:
+                    payload = load_offer_buckets_live_payload(
+                        window_minutes=win_min,
+                        bucket=bkt,
+                        side=sd,
+                        limit=lim,
+                    )
+                    body = json.dumps(
+                        payload, ensure_ascii=False, separators=(",", ":")
+                    ).encode("utf-8")
+                    status = HTTPStatus.OK
+                except (OSError, sqlite3.Error, ValueError):
+                    body = json.dumps(
+                        {
+                            "available": False,
+                            "reason_fa": "دادهٔ سبدهای آفر در دسترس نیست.",
+                        },
+                        ensure_ascii=False,
+                    ).encode("utf-8")
+                    status = HTTPStatus.SERVICE_UNAVAILABLE
+                self._headers(
+                    status,
+                    "application/json; charset=utf-8",
+                    len(body),
+                    extra_headers={"Cache-Control": "no-store"},
+                )
+                self.wfile.write(body)
+                return
+            if path == offer_buckets_live_path:
+                query = parse_qs(urlsplit(self.path).query)
+                try:
+                    win_min = int(query.get("window_min", ["15"])[0])
+                except (TypeError, ValueError):
+                    win_min = 15
+                try:
+                    lim = int(query.get("limit", ["150"])[0])
+                except (TypeError, ValueError):
+                    lim = 150
+                bkt = query.get("bucket", ["ALL"])[0]
+                sd = query.get("side", ["ALL"])[0]
+                try:
+                    payload = load_offer_buckets_live_payload(
+                        window_minutes=win_min,
+                        bucket=bkt,
+                        side=sd,
+                        limit=lim,
+                    )
+                except (OSError, sqlite3.Error, ValueError):
+                    payload = {
+                        "available": False,
+                        "reason_fa": "دادهٔ سبدهای آفر در دسترس نیست.",
+                    }
+                body = render_offer_buckets_live_page(
+                    offer_buckets_live_data_path,
+                    payload,
+                    home_url=pod_scenarios_path,
                 ).encode("utf-8")
                 self._headers(
                     HTTPStatus.OK,
@@ -19188,6 +19273,7 @@ def handler_factory(
                 "/offer-rent-time-v3-gpu-10d",
                 "/herat-ta-v2-10d",
                 "/pod-scenarios",
+                "/offer-buckets-live",
             ):
                 # Short tab links without the private dashboard prefix (already
                 # authenticated above) land on the real prefixed tab.
