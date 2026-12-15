@@ -445,6 +445,16 @@ POD_SCENARIOS_JS = r"""
   var DIRECTION_LABELS = { UP: "صعودی", DOWN: "نزولی", FLAT: "خنثی", RANGE: "رنج" };
   var DIRECTION_ARROWS = { UP: "▲", DOWN: "▼", FLAT: "◆", RANGE: "≈" };
   var SHADOW_ROLE_LABELS = { claude_haiku: "Claude Haiku 5.5", gpt_luna: "GPT-6 Luna", deepseek_v41_flash: "DeepSeek V4.1 Flash (1214)", claude_haiku_blind: "Claude Haiku 5.5 (کور / مستقل)", deepseek_v41_flash_blind: "DeepSeek V4.1 Flash 1214 (کور / مستقل)" };
+  function secondOpinionModelLabel(modelId) {
+    var raw = String(modelId || "").trim();
+    var m = raw.toLowerCase();
+    if (!m) { return "Claude Haiku 5.5"; }
+    if (m.indexOf("deepseek-v4.1-flash-1214") !== -1) { return "DeepSeek V4.1 Flash (1214)"; }
+    if (m.indexOf("deepseek") !== -1) { return "DeepSeek V4.1 Flash"; }
+    if (m.indexOf("gpt-6-luna") !== -1) { return "GPT-6 Luna"; }
+    if (m.indexOf("claude-haiku") !== -1) { return "Claude Haiku 5.5"; }
+    return raw;
+  }
   var SHADOW_HORIZON_LABELS = [["60m", "۶۰ دقیقه"], ["240m", "۲۴۰ دقیقه"]];
   var SHADOW_AGREEMENT_LABELS = { AGREE: "هم‌سو", PARTIAL: "نیمه‌هم‌سو", CONFLICT: "متعارض" };
   var ROLE_LABELS = { main: "اصلی", alt: "جایگزین", risk: "ریسک/ابطال" };
@@ -580,9 +590,14 @@ POD_SCENARIOS_JS = r"""
     var aiMeta = document.getElementById("pod-ai-meta-pill");
     var regimePill = document.getElementById("pod-regime-pill");
     var metaPill = document.getElementById("pod-meta-pill");
+    var deepseekPill = document.getElementById("pod-deepseek-pill");
     var gptLunaPill = document.getElementById("pod-gpt-luna-pill");
     var claudeHaikuPill = document.getElementById("pod-claude-haiku-pill");
     var backend = String(payload.ai_backend || "");
+    if (deepseekPill) {
+      deepseekPill.hidden = backend !== "cloud_deepseek";
+      deepseekPill.textContent = "DeepSeek V4.1 Flash ۲۴/۷";
+    }
     if (gptLunaPill) {
       gptLunaPill.hidden = backend !== "cloud_gpt_luna";
       gptLunaPill.textContent = "GPT-6 Luna ۲۴/۷";
@@ -1385,7 +1400,7 @@ POD_SCENARIOS_JS = r"""
         var agree = String(second.agreement_state || "PARTIAL").toUpperCase();
         var agreeClass = agree === "AGREE" ? "pod-hit-yes" : (agree === "CONFLICT" ? "pod-hit-no" : "pod-hit-none");
         html += '<div class="pod-panel-sub" style="margin-top:6px">'
-          + "داور مستقل ثانویه (Claude Haiku 5.5): " + '<span class="' + agreeClass + '">' + esc(agree) + "</span>"
+          + "داور مستقل ثانویه (" + esc(secondOpinionModelLabel(second.model_id)) + "): " + '<span class="' + agreeClass + '">' + esc(agree) + "</span>"
           + " · سوگیری ۶۰د: " + esc(second.second_bias_60m || MISSING)
           + " · سوگیری ۲۴۰د: " + esc(second.second_bias_240m || MISSING)
           + " · اطمینان: " + faPct(second.second_confidence, 0)
@@ -1948,6 +1963,8 @@ def render_pod_scenarios_page(
         '    <div class="pod-header-meta">\n'
         '      <span class="pod-pill pod-pill-cpu" id="pod-ai-badge">'
         "حالت پایدار CPU ۲۴/۷</span>\n"
+        '      <span class="pod-pill pod-pill-gpu" id="pod-deepseek-pill" hidden>'
+        "DeepSeek V4.1 Flash ۲۴/۷</span>\n"
         '      <span class="pod-pill pod-pill-gpu" id="pod-gpt-luna-pill" hidden>'
         "GPT-6 Luna ۲۴/۷</span>\n"
         '      <span class="pod-pill pod-pill-gpu" id="pod-claude-haiku-pill" hidden>'

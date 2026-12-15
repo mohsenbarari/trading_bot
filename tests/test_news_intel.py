@@ -2425,6 +2425,187 @@ class NewsIntelPhase4FHardeningTests(unittest.TestCase):
             self.assertEqual(score_60m["hits"], 1)
             self.assertEqual(score_60m["hit_pct"], 100.0)
 
+    def test_xau_second_opinion_defaults_to_deepseek_reasoning_off(self) -> None:
+        from unittest import mock
+
+        from core.market_intelligence import xau_cloud_strategist as xau_mod
+
+        calls: list[tuple[str, str]] = []
+
+        def fake_openrouter(
+            *,
+            system_prompt,
+            user_content,
+            api_key,
+            model_id,
+            temperature,
+            max_tokens,
+            timeout_sec,
+            reasoning_effort="low",
+        ):
+            calls.append((model_id, reasoning_effort))
+            return (
+                {
+                    "second_bias_60m": "NEUTRAL",
+                    "second_bias_240m": "NEUTRAL",
+                    "second_expected_move_bps_60m": 0.0,
+                    "second_expected_move_bps_240m": 0.0,
+                    "agreement_state": "AGREE",
+                    "second_confidence": 0.65,
+                    "conflict_note_fa": "هم‌سویی داده‌ها.",
+                    "key_risk_fa": "ریسک نوسان داده کلان.",
+                },
+                {"prompt_tokens": 500, "candidates_tokens": 90, "thoughts_tokens": 0},
+                None,
+            )
+
+        with mock.patch.object(xau_mod, "call_openrouter_json", side_effect=fake_openrouter):
+            verdict_ds, _tokens_ds, err_ds = xau_mod._call_xau_second_opinion(
+                {"spot_xau_usd": 3780.0},
+                {"bias_60m": "NEUTRAL", "bias_240m": "NEUTRAL"},
+                api_key="test-openrouter-key",
+            )
+            verdict_hk, _tokens_hk, err_hk = xau_mod._call_xau_second_opinion(
+                {"spot_xau_usd": 3780.0},
+                {"bias_60m": "NEUTRAL", "bias_240m": "NEUTRAL"},
+                api_key="test-openrouter-key",
+                model_id=xau_mod.OPENROUTER_CLAUDE_HAIKU_MODEL_ID,
+            )
+
+        self.assertIsNone(err_ds)
+        self.assertIsNone(err_hk)
+        self.assertEqual(verdict_ds["model_id"], "deepseek/deepseek-v4.1-flash-1214")
+        self.assertEqual(verdict_hk["model_id"], "anthropic/claude-haiku-5.5")
+        self.assertEqual(
+            calls,
+            [
+                ("deepseek/deepseek-v4.1-flash-1214", "none"),
+                ("anthropic/claude-haiku-5.5", "low"),
+            ],
+        )
+
+    def test_xau_second_opinion_falls_back_to_haiku_when_deepseek_errors(self) -> None:
+        from datetime import datetime, timezone
+        from unittest import mock
+
+        from core.market_intelligence import xau_cloud_strategist as xau_mod
+
+        t0 = int(datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc).timestamp())
+        calls: list[tuple[str, str]] = []
+
+        def fake_openrouter(
+            *,
+            system_prompt,
+            user_content,
+            api_key,
+            model_id,
+            temperature,
+            max_tokens,
+            timeout_sec,
+            reasoning_effort="low",
+        ):
+            calls.append((model_id, reasoning_effort))
+            if "deepseek" in model_id:
+                return None, {"prompt_tokens": 450}, "http_502: upstream error"
+            return (
+                {
+                    "second_bias_60m": "BEARISH",
+                    "second_bias_240m": "BEARISH",
+                    "second_expected_move_bps_60m": -10.0,
+                    "second_expected_move_bps_240m": -20.0,
+                    "agreement_state": "CONFLICT",
+                    "second_confidence": 0.72,
+                    "conflict_note_fa": "تعارض با روند فنی.",
+                    "key_risk_fa": "ریسک اصلاح دلار.",
+                },
+                {"prompt_tokens": 520, "candidates_tokens": 110, "thoughts_tokens": 40},
+                None,
+            )
+
+        def fake_neon(ctx, *, api_key, thinking_level="medium", timeout_sec=75):
+            return (
+                {
+                    "bias_60m": "BULLISH",
+                    "bias_240m": "BULLISH",
+                    "bias_24h": "BULLISH",
+                    "expected_move_bps_60m": 15.0,
+                    "expected_move_bps_240m": 25.0,
+                    "expected_move_bps_24h": 40.0,
+                    "prob_up": 0.65,
+                    "prob_down": 0.15,
+                    "prob_range": 0.20,
+                    "confidence": 0.78,
+                    "volatility_risk": 0.55,
+                    "shock_band_multiplier": 1.1,
+                    "priced_in_verdict": "FRESH_CATALYST",
+                    "key_support_usd": 3760.0,
+                    "key_resistance_usd": 3820.0,
+                    "invalidation_usd": 3740.0,
+                    "headline_fa": "تیتر صعودی",
+                    "reasoning_fa": "دلیل صعودی",
+                },
+                {"prompt_tokens": 800, "candidates_tokens": 180, "thoughts_tokens": 200},
+                None,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            news_db = tmp_dir / "news_intel.sqlite3"
+            env_file = tmp_dir / "env"
+            env_file.write_text("GEMINI_API_KEY=dummy\n", encoding="utf-8")
+
+            with mock.patch.object(xau_mod, "call_openrouter_json", side_effect=fake_openrouter):
+                dash = xau_mod.run_xau_strategist_cycle(
+                    db_path=news_db,
+                    latest_json_path=tmp_dir / "xau.json",
+                    env_path=env_file,
+                    ohlcv_db_path=tmp_dir / "missing_ohlcv.sqlite3",
+                    ta_snapshot_path=tmp_dir / "missing_ta.json",
+                    sidecar_path=tmp_dir / "missing_cal.json",
+                    now_epoch=t0,
+                    force=True,
+                    openrouter_api_key="test-openrouter-key",
+                    tv_fn=lambda: {
+                        "status": "OK",
+                        "tickers": {"OANDA:XAUUSD": {"close": 3780.0}},
+                        "derived": {"tokenized_vs_spot_gap_bps": 10.0},
+                    },
+                    paxg_fn=lambda: {"status": "OK", "mark_price": 3781.0},
+                    okx_fn=lambda: {"status": "OK", "last": 3782.0},
+                    cot_fn=lambda db, now_epoch: {"status": "FRESH", "mm_net_pct_oi": 20.0},
+                    call_fn=fake_neon,
+                )
+
+            self.assertEqual(dash["last_cycle"]["second_opinion"], "OK:CONFLICT")
+            self.assertEqual(
+                calls,
+                [
+                    ("deepseek/deepseek-v4.1-flash-1214", "none"),
+                    ("anthropic/claude-haiku-5.5", "low"),
+                ],
+            )
+            conn = sqlite3.connect(str(news_db))
+            conn.row_factory = sqlite3.Row
+            try:
+                opinions = conn.execute("SELECT model_id, agreement_state FROM xau_second_opinions").fetchall()
+                usage_rows = conn.execute(
+                    "SELECT model_id, status FROM news_api_usage ORDER BY rowid ASC"
+                ).fetchall()
+            finally:
+                conn.close()
+
+            self.assertEqual(len(opinions), 1)
+            self.assertEqual(str(opinions[0]["model_id"]), "anthropic/claude-haiku-5.5")
+            self.assertEqual(str(opinions[0]["agreement_state"]), "CONFLICT")
+            self.assertEqual(
+                [(str(r["model_id"]), str(r["status"])) for r in usage_rows],
+                [
+                    (xau_mod.XAU_NEON_MODEL_ID, "OK"),
+                    ("deepseek/deepseek-v4.1-flash-1214", "ERROR"),
+                    ("anthropic/claude-haiku-5.5", "OK"),
+                ],
+            )
+
     def test_xau_horizon_aware_no_effect_deadbands(self) -> None:
         from core.market_intelligence.xau_cloud_strategist import (
             XAU_OUTCOME_NO_EFFECT_BPS_BY_HORIZON,

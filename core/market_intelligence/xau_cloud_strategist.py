@@ -17,8 +17,10 @@ powering the Phase-4B `xau_cloud_news_pod`:
    routine runs deferred once the Gemini free-credit daily budget is spent).
 4. Point-in-Time causal market impact tracking (`60m` / `4h` / `24h`) and pod
    snapshot builder (`build_xau_cloud_pod_snapshot`).
-5. `anthropic/claude-haiku-5.5` second-opinion auditor stored beside the Neon
-   verdict with its own causal outcome ledger and agreement dampening.
+5. `deepseek/deepseek-v4.1-flash-1214` (`reasoning_effort="none"`, backed up
+   fail-open by `anthropic/claude-haiku-5.5`) second-opinion auditor stored
+   beside the Neon verdict with its own causal outcome ledger and agreement
+   dampening.
 """
 
 from __future__ import annotations
@@ -37,6 +39,7 @@ import urllib.request
 from core.market_intelligence.llm_router import (
     DEFAULT_GEMINI_DAILY_BUDGET_USD,
     OPENROUTER_CLAUDE_HAIKU_MODEL_ID,
+    OPENROUTER_DEEPSEEK_MODEL_ID,
     call_openrouter_json,
     get_gemini_daily_spend_usd,
     load_openrouter_api_key,
@@ -1196,6 +1199,9 @@ XAU_SECOND_OPINION_HORIZONS: tuple[tuple[int, str], ...] = (
 )
 XAU_SECOND_OPINION_SYMBOL = "XAUUSD"
 XAU_SECOND_OPINION_TIMEOUT_SEC = 45
+XAU_SECOND_OPINION_MODEL_ID = OPENROUTER_DEEPSEEK_MODEL_ID
+XAU_SECOND_OPINION_REASONING_EFFORT = "none"
+XAU_SECOND_OPINION_FALLBACK_MODEL_ID = OPENROUTER_CLAUDE_HAIKU_MODEL_ID
 XAU_AGREEMENT_STATES: tuple[str, ...] = ("AGREE", "PARTIAL", "CONFLICT")
 XAU_BIAS_STATES: tuple[str, ...] = ("BULLISH", "BEARISH", "NEUTRAL")
 XAU_SECOND_OPINION_CONFLICT_CONF_FACTOR = 0.80
@@ -1223,19 +1229,29 @@ def _derive_agreement_state(second_bias_240m: str, neon_bias_240m: str) -> str:
     return "PARTIAL"
 
 
+def _default_xau_second_opinion_reasoning_effort(model_id: str) -> str:
+    """Use non-reasoning mode for DeepSeek (fast/zero thinking overflow), else ``low``."""
+
+    if "deepseek" in str(model_id or "").strip().lower():
+        return XAU_SECOND_OPINION_REASONING_EFFORT
+    return "low"
+
+
 def _call_xau_second_opinion(
     context_payload: Mapping[str, Any],
     neon_verdict: Mapping[str, Any],
     *,
     api_key: str,
-    model_id: str = OPENROUTER_CLAUDE_HAIKU_MODEL_ID,
+    model_id: str = XAU_SECOND_OPINION_MODEL_ID,
     timeout_sec: int = XAU_SECOND_OPINION_TIMEOUT_SEC,
+    reasoning_effort: str | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any], str | None]:
-    """Independent `claude-haiku-5.5` audit of one Neon XAU verdict.
+    """Independent OpenRouter second-opinion audit of one Neon XAU verdict.
 
-    The auditor never overwrites Neon numbers; it only returns its own bias,
-    expected move, confidence and agreement label so the pod can dampen a
-    genuinely conflicting verdict. Fully fail-open.
+    Defaults to ``deepseek/deepseek-v4.1-flash-1214`` with
+    ``reasoning_effort="none"``. The auditor never overwrites Neon numbers; it
+    only returns its own bias, expected move, confidence and agreement label so
+    the pod can dampen a genuinely conflicting verdict. Fully fail-open.
     """
 
     if not api_key:
@@ -1291,15 +1307,21 @@ def _call_xau_second_opinion(
         },
     }
 
+    resolved_model = str(model_id or XAU_SECOND_OPINION_MODEL_ID)
+    effective_effort = (
+        str(reasoning_effort).strip().lower()
+        if reasoning_effort is not None
+        else _default_xau_second_opinion_reasoning_effort(resolved_model)
+    )
     decoded, tokens, err = call_openrouter_json(
         system_prompt=system_prompt,
         user_content=json.dumps(auditor_payload, ensure_ascii=False),
         api_key=api_key,
-        model_id=str(model_id or OPENROUTER_CLAUDE_HAIKU_MODEL_ID),
+        model_id=resolved_model,
         temperature=0.10,
         max_tokens=2048,
         timeout_sec=max(int(timeout_sec or XAU_SECOND_OPINION_TIMEOUT_SEC), 20),
-        reasoning_effort="low",
+        reasoning_effort=effective_effort,
     )
     if err is not None:
         return None, tokens, err
@@ -1315,7 +1337,7 @@ def _call_xau_second_opinion(
         )
 
     verdict: dict[str, Any] = {
-        "model_id": str(model_id or OPENROUTER_CLAUDE_HAIKU_MODEL_ID),
+        "model_id": resolved_model,
         "second_bias_60m": bias_60m,
         "second_bias_240m": bias_240m,
         "second_expected_move_bps_60m": round(
@@ -1477,7 +1499,7 @@ def _record_xau_second_opinion(
             (
                 int(analysis_id),
                 int(now_ts),
-                str(verdict.get("model_id") or OPENROUTER_CLAUDE_HAIKU_MODEL_ID),
+                str(verdict.get("model_id") or XAU_SECOND_OPINION_MODEL_ID),
                 pred_by_h["60m"],
                 pred_by_h["4h"],
                 verdict.get("second_expected_move_bps_60m"),
@@ -1587,9 +1609,10 @@ def run_xau_strategist_cycle(
 ) -> dict[str, Any]:
     """Run XAU strategist check, call `gemini-4-neon` if due, and settle outcomes.
 
-    ``second_opinion_fn`` audits the fresh Neon verdict with
-    ``anthropic/claude-haiku-5.5`` when an OpenRouter key is available; that step
-    is fail-open and never blocks or rewrites the Neon numbers.
+    ``second_opinion_fn`` audits the fresh Neon verdict (defaulting to
+    ``deepseek/deepseek-v4.1-flash-1214`` with ``reasoning_effort="none"`` and
+    failing open to ``anthropic/claude-haiku-5.5``) when an OpenRouter key is
+    available; that step never blocks or rewrites the Neon numbers.
     """
 
     now_ts = int(now_epoch if now_epoch is not None else time.time())
@@ -1826,9 +1849,50 @@ def run_xau_strategist_cycle(
                     error_text=str(second_err or "empty_output")[:200],
                     model_id=str(
                         (second_verdict or {}).get("model_id")
-                        or OPENROUTER_CLAUDE_HAIKU_MODEL_ID
+                        or XAU_SECOND_OPINION_MODEL_ID
                     ),
                 )
+                if (
+                    second_verdict is None
+                    and second_opinion_fn is _call_xau_second_opinion
+                    and XAU_SECOND_OPINION_FALLBACK_MODEL_ID
+                    != XAU_SECOND_OPINION_MODEL_ID
+                ):
+                    try:
+                        t_fb = time.monotonic()
+                        fb_verdict, fb_tokens, fb_err = _call_xau_second_opinion(
+                            context_payload,
+                            decoded,
+                            api_key=second_key,
+                            model_id=XAU_SECOND_OPINION_FALLBACK_MODEL_ID,
+                            reasoning_effort="low",
+                        )
+                        fb_latency_ms = int((time.monotonic() - t_fb) * 1000)
+                    except Exception as exc:  # noqa: BLE001 - auditor is always fail-open
+                        fb_verdict, fb_tokens, fb_err = (
+                            None,
+                            {},
+                            f"{type(exc).__name__}: {str(exc)[:160]}",
+                        )
+                        fb_latency_ms = 0
+                    store.record_api_usage(
+                        now_epoch=now_ts,
+                        cluster_count=1,
+                        prompt_tokens=int(fb_tokens.get("prompt_tokens", 0)),
+                        candidates_tokens=int(fb_tokens.get("candidates_tokens", 0)),
+                        thoughts_tokens=int(fb_tokens.get("thoughts_tokens", 0)),
+                        latency_ms=fb_latency_ms,
+                        status="ERROR" if (fb_err or fb_verdict is None) else "OK",
+                        error_text=str(fb_err or "empty_output")[:200],
+                        model_id=str(
+                            (fb_verdict or {}).get("model_id")
+                            or XAU_SECOND_OPINION_FALLBACK_MODEL_ID
+                        ),
+                    )
+                    if fb_verdict is not None:
+                        second_verdict = fb_verdict
+                        second_latency_ms = fb_latency_ms
+                        second_err = None
                 if second_verdict is not None:
                     try:
                         _record_xau_second_opinion(

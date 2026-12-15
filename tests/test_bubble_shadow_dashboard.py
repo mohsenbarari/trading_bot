@@ -1802,6 +1802,8 @@ class PodScenariosDashboardTests(_ChartsDashboardCase):
                 "/estimate/pod-scenarios/data.json", payload
             )
             self.assertIn("هوش مصنوعی کلود تاییدشده (DeepSeek)", page)
+            self.assertIn("DeepSeek V4.1 Flash ۲۴/۷", page)
+            self.assertIn("pod-deepseek-pill", page)
             self.assertIn("هوش مصنوعی کلود تاییدشده (Gemini)", page)
             self.assertIn("هوش مصنوعی کلود تاییدشده (GPT-6 Luna)", page)
             self.assertIn("هوش مصنوعی کلود تاییدشده (Claude Haiku)", page)
@@ -1992,6 +1994,7 @@ class PodScenariosDashboardTests(_ChartsDashboardCase):
                         "invalidation_usd": 3600.0,
                     },
                     "second_opinion": {
+                        "model_id": "deepseek/deepseek-v4.1-flash-1214",
                         "agreement_state": "CONFLICT",
                         "second_bias_60m": "BEARISH",
                         "second_bias_240m": "BEARISH",
@@ -2019,7 +2022,9 @@ class PodScenariosDashboardTests(_ChartsDashboardCase):
             )
 
         self.assertIn("pod-xau-neon-panel", page)
-        self.assertIn("داور مستقل ثانویه (Claude Haiku 5.5)", page)
+        self.assertIn("داور مستقل ثانویه (", page)
+        self.assertIn("secondOpinionModelLabel", page)
+        self.assertIn("DeepSeek V4.1 Flash (1214)", page)
         self.assertIn("CONFLICT", page)
         self.assertIn("یادداشت تعارض", page)
         self.assertIn("تعارض روایت خبری با ساختار فنی", page)
