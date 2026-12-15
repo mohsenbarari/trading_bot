@@ -2026,10 +2026,11 @@ class PodScenariosDashboardTests(_ChartsDashboardCase):
 
         self.assertIn("pod-shadow-bubble-panel", page)
         self.assertIn(
-            "⚖️ رقابت سایهٔ حباب و هرات (Claude Haiku vs GPT-6 Luna vs لایه ۱)", page
+            "⚖️ رقابت سایهٔ حباب و هرات (Claude Haiku vs GPT-6 Luna vs DeepSeek V4.1 Flash vs لایه ۱)", page
         )
         self.assertIn("Claude Haiku 5.5", page)
         self.assertIn("GPT-6 Luna", page)
+        self.assertIn("DeepSeek V4.1 Flash (1214)", page)
         self.assertIn("بهتر از لایه ۱", page)
         self.assertIn("گیج بودجهٔ اعتبار رایگان Gemini 4", page)
 
@@ -3817,6 +3818,8 @@ class P2ShadowDashboardTests(unittest.TestCase):
             )
             self.assertIn("pod-p2-shadow-panel", page)
             self.assertIn("claude_haiku_blind", page)
+            self.assertIn("deepseek_v41_flash", page)
+            self.assertIn("deepseek_v41_flash_blind", page)
 
         node = shutil.which("node")
         if not node:

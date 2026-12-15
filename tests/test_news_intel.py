@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from core.market_intelligence import llm_router
+from core.market_intelligence import llm_router, news_intel as ni
 from core.market_intelligence.news_intel import (
     CALENDAR_SOURCE,
     NewsIntelStore,
@@ -3742,6 +3742,42 @@ class HybridNewsEscalationTests(unittest.TestCase):
                 round(gemini_est * 30.0, 2),
                 places=2,
             )
+
+    def test_deepseek_v41_flash_1214_pricing_and_legacy_role_mapping(self) -> None:
+        self.assertEqual(
+            llm_router.OPENROUTER_DEEPSEEK_MODEL_ID,
+            "deepseek/deepseek-v4.1-flash-1214",
+        )
+        self.assertEqual(
+            llm_router.OPENROUTER_DEEPSEEK_LEGACY_MODEL_ID,
+            "deepseek/deepseek-v4.1-flash-1017",
+        )
+        self.assertAlmostEqual(
+            llm_router.estimate_call_cost_usd(
+                llm_router.OPENROUTER_DEEPSEEK_MODEL_ID,
+                prompt_tokens=1_000_000,
+                candidates_tokens=1_000_000,
+            ),
+            0.18,
+            places=6,
+        )
+        self.assertAlmostEqual(
+            llm_router.estimate_call_cost_usd(
+                llm_router.OPENROUTER_DEEPSEEK_LEGACY_MODEL_ID,
+                prompt_tokens=1_000_000,
+                candidates_tokens=1_000_000,
+            ),
+            0.295,
+            places=6,
+        )
+        self.assertEqual(
+            ni.HYBRID_AI_ROLE_BY_MODEL[llm_router.OPENROUTER_DEEPSEEK_MODEL_ID],
+            "deepseek",
+        )
+        self.assertEqual(
+            ni.HYBRID_AI_ROLE_BY_MODEL[llm_router.OPENROUTER_DEEPSEEK_LEGACY_MODEL_ID],
+            "deepseek",
+        )
 
 
 class NewsIntelPhase0AFiveStageTests(unittest.TestCase):

@@ -444,7 +444,7 @@ POD_SCENARIOS_JS = r"""
   var HORIZON_LABELS = { "30m": "۳۰ دقیقه", "60m": "۱ ساعت", "240m": "۴ ساعت" };
   var DIRECTION_LABELS = { UP: "صعودی", DOWN: "نزولی", FLAT: "خنثی", RANGE: "رنج" };
   var DIRECTION_ARROWS = { UP: "▲", DOWN: "▼", FLAT: "◆", RANGE: "≈" };
-  var SHADOW_ROLE_LABELS = { claude_haiku: "Claude Haiku 5.5", gpt_luna: "GPT-6 Luna", claude_haiku_blind: "Claude Haiku 5.5 (کور / مستقل)" };
+  var SHADOW_ROLE_LABELS = { claude_haiku: "Claude Haiku 5.5", gpt_luna: "GPT-6 Luna", deepseek_v41_flash: "DeepSeek V4.1 Flash (1214)", claude_haiku_blind: "Claude Haiku 5.5 (کور / مستقل)", deepseek_v41_flash_blind: "DeepSeek V4.1 Flash 1214 (کور / مستقل)" };
   var SHADOW_HORIZON_LABELS = [["60m", "۶۰ دقیقه"], ["240m", "۲۴۰ دقیقه"]];
   var SHADOW_AGREEMENT_LABELS = { AGREE: "هم‌سو", PARTIAL: "نیمه‌هم‌سو", CONFLICT: "متعارض" };
   var ROLE_LABELS = { main: "اصلی", alt: "جایگزین", risk: "ریسک/ابطال" };
@@ -1500,7 +1500,7 @@ POD_SCENARIOS_JS = r"""
     var latest = shadow.latest_by_role || {};
     var cycle = shadow.last_cycle || {};
     var mkt = cycle.market || {};
-    var html = '<h2 class="pod-section-title">⚖️ رقابت سایهٔ حباب و هرات (Claude Haiku vs GPT-6 Luna vs لایه ۱)</h2>';
+    var html = '<h2 class="pod-section-title">⚖️ رقابت سایهٔ حباب و هرات (Claude Haiku vs GPT-6 Luna vs DeepSeek V4.1 Flash vs لایه ۱)</h2>';
     html += '<section class="pod-panel" id="pod-shadow-bubble-panel">';
     html += '<p class="pod-panel-sub">حالت چلنجر غیرالزام‌آور: هیچ عددی از لایه ۱ بازنویسی نمی‌شود؛ فقط پیش‌بینی موازی ۶۰ و ۲۴۰ دقیقه‌ای حباب، دلار هرات و آبشده با اعتبارسنجی دقیق پاریتی ثبت و بعداً روی کندل بستهٔ ۵ دقیقه تسویه می‌شود.</p>';
     html += renderMetricGrid([
@@ -1517,8 +1517,12 @@ POD_SCENARIOS_JS = r"""
     html += '<div class="pod-score-grid" style="margin-bottom:12px">';
     html += renderShadowChallengerCard("claude_haiku", latest.claude_haiku);
     html += renderShadowChallengerCard("gpt_luna", latest.gpt_luna);
+    html += renderShadowChallengerCard("deepseek_v41_flash", latest.deepseek_v41_flash);
     if (latest.claude_haiku_blind) {
       html += renderShadowChallengerCard("claude_haiku_blind", latest.claude_haiku_blind);
+    }
+    if (latest.deepseek_v41_flash_blind) {
+      html += renderShadowChallengerCard("deepseek_v41_flash_blind", latest.deepseek_v41_flash_blind);
     }
     html += "</div>";
     html += renderShadowScorecard(shadow.scorecard || []);

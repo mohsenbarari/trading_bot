@@ -424,10 +424,14 @@ class ShadowSettlementTests(unittest.TestCase):
                     role: block["status"]
                     for role, block in dash["last_cycle"]["challengers"].items()
                 },
-                {"claude_haiku": "VERIFIED", "gpt_luna": "VERIFIED"},
+                {
+                    "claude_haiku": "VERIFIED",
+                    "gpt_luna": "VERIFIED",
+                    "deepseek_v41_flash": "VERIFIED",
+                },
             )
             predictions = _prediction_rows(db)
-            self.assertEqual(len(predictions), 2)
+            self.assertEqual(len(predictions), 3)
             self.assertAlmostEqual(
                 float(predictions[0]["abshodeh_origin"]), ABSHODEH, places=2
             )
@@ -451,7 +455,7 @@ class ShadowSettlementTests(unittest.TestCase):
                 settle_shadow_bubble_outcomes(
                     db, ohlcv_db_path=ohlcv, now_epoch=t0 + 15_000
                 ),
-                4,
+                6,
             )
 
             origin_bubble = bubble_bps_from_prices(
@@ -470,7 +474,7 @@ class ShadowSettlementTests(unittest.TestCase):
                     3,
                 )
                 self.assertGreater(expected_bubble, 0.0)
-                self.assertEqual(len(by_horizon[label]), 2)
+                self.assertEqual(len(by_horizon[label]), 3)
                 for row in by_horizon[label]:
                     self.assertEqual(str(row["status"]), "SETTLED")
                     self.assertAlmostEqual(
@@ -530,10 +534,10 @@ class ShadowSettlementTests(unittest.TestCase):
                 settle_shadow_bubble_outcomes(
                     db, ohlcv_db_path=ohlcv, now_epoch=t0 + 15_000
                 ),
-                4,
+                6,
             )
             rows = _outcome_rows(db)
-            self.assertEqual(len(rows), 4)
+            self.assertEqual(len(rows), 6)
             for row in rows:
                 self.assertEqual(str(row["status"]), "MARKET_CLOSED")
                 self.assertIsNotNone(row["settled_epoch"])
@@ -584,8 +588,8 @@ class ShadowSettlementTests(unittest.TestCase):
             )
             self.assertTrue(first["last_cycle"]["due"])
             self.assertEqual(first["last_cycle"]["trigger_reason"], "SCHEDULED")
-            self.assertEqual(len(calls), 2)
-            self.assertEqual(len(_prediction_rows(db)), 2)
+            self.assertEqual(len(calls), 3)
+            self.assertEqual(len(_prediction_rows(db)), 3)
 
             cooled = run_shadow_bubble_herat_cycle(
                 _scenarios_payload(open_epoch), now_epoch=open_epoch + 60, **kwargs
@@ -594,8 +598,8 @@ class ShadowSettlementTests(unittest.TestCase):
             self.assertTrue(
                 str(cooled["last_cycle"]["trigger_reason"]).startswith("COOLDOWN:")
             )
-            self.assertEqual(len(calls), 2)
-            self.assertEqual(len(_prediction_rows(db)), 2)
+            self.assertEqual(len(calls), 3)
+            self.assertEqual(len(_prediction_rows(db)), 3)
 
             forced = run_shadow_bubble_herat_cycle(
                 _scenarios_payload(open_epoch),
@@ -604,15 +608,15 @@ class ShadowSettlementTests(unittest.TestCase):
                 **kwargs,
             )
             self.assertEqual(forced["last_cycle"]["trigger_reason"], "FORCED")
-            self.assertEqual(len(calls), 4)
-            self.assertEqual(len(_prediction_rows(db)), 4)
+            self.assertEqual(len(calls), 6)
+            self.assertEqual(len(_prediction_rows(db)), 6)
 
             later = run_shadow_bubble_herat_cycle(
                 _scenarios_payload(open_epoch), now_epoch=open_epoch + 7_200, **kwargs
             )
             self.assertTrue(later["last_cycle"]["due"])
             self.assertEqual(later["last_cycle"]["trigger_reason"], "SCHEDULED")
-            self.assertEqual(len(_prediction_rows(db)), 6)
+            self.assertEqual(len(_prediction_rows(db)), 9)
 
     def test_missing_api_key_skips_without_rows(self) -> None:
         open_epoch = _utc_epoch(2026, 12, 16, 8, 0)
@@ -699,6 +703,7 @@ class ShadowScorecardTests(unittest.TestCase):
             for model_id in (
                 "anthropic/claude-haiku-5.5",
                 "openai/gpt-6-luna",
+                "deepseek/deepseek-v4.1-flash-1214",
             ):
                 self.assertEqual(
                     store.get_budget_status(now_epoch=t0, model_id=model_id)[
@@ -711,14 +716,14 @@ class ShadowScorecardTests(unittest.TestCase):
                 settle_shadow_bubble_outcomes(
                     db, ohlcv_db_path=ohlcv, now_epoch=t0 + 15_000
                 ),
-                4,
+                6,
             )
             summary = build_shadow_bubble_dashboard_summary(
                 db, as_of_epoch=t0 + 15_000
             )
             self.assertTrue(summary["available"])
             self.assertIsNotNone(summary["last_run_utc"])
-            for role in ("claude_haiku", "gpt_luna"):
+            for role in ("claude_haiku", "gpt_luna", "deepseek_v41_flash"):
                 latest = summary["latest_by_role"][role]
                 self.assertEqual(latest["status"], "VERIFIED")
             self.assertAlmostEqual(
@@ -729,7 +734,11 @@ class ShadowScorecardTests(unittest.TestCase):
                 float(summary["latest_by_role"]["gpt_luna"]["bubble_delta_bps_60m"]),
                 -100.0,
             )
-            self.assertEqual(len(summary["recent_history"]), 2)
+            self.assertAlmostEqual(
+                float(summary["latest_by_role"]["deepseek_v41_flash"]["bubble_delta_bps_60m"]),
+                -100.0,
+            )
+            self.assertEqual(len(summary["recent_history"]), 3)
 
             scorecard = {
                 (row["role"], row["horizon_label"]): row
@@ -742,6 +751,8 @@ class ShadowScorecardTests(unittest.TestCase):
                     ("claude_haiku", "240m"),
                     ("gpt_luna", "60m"),
                     ("gpt_luna", "240m"),
+                    ("deepseek_v41_flash", "60m"),
+                    ("deepseek_v41_flash", "240m"),
                 },
             )
             for row in scorecard.values():
@@ -1015,7 +1026,7 @@ class ShadowCycleGuardTests(unittest.TestCase):
                 },
                 {"SKIPPED_DAILY_CAP"},
             )
-            self.assertEqual(len(_prediction_rows(db)), 2)
+            self.assertEqual(len(_prediction_rows(db)), 3)
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1043,7 +1054,7 @@ class ShadowCycleGuardTests(unittest.TestCase):
                 {"REJECTED_PARITY"},
             )
             rows = _prediction_rows(db)
-            self.assertEqual(len(rows), 2)
+            self.assertEqual(len(rows), 3)
             for row in rows:
                 self.assertEqual(str(row["status"]), "REJECTED_PARITY")
                 self.assertIn("parity_mismatch_60m", str(row["error_text"]))
@@ -1101,20 +1112,26 @@ class BlindChallengerTests(unittest.TestCase):
                 daily_cap=2,
                 **kwargs,
             )
-            self.assertEqual(len(calls), 3)
+            self.assertEqual(len(calls), 5)
             self.assertEqual(
                 set(first["last_cycle"]["challengers"].keys()),
-                {"claude_haiku", "gpt_luna", "claude_haiku_blind"},
+                {
+                    "claude_haiku",
+                    "gpt_luna",
+                    "deepseek_v41_flash",
+                    "claude_haiku_blind",
+                    "deepseek_v41_flash_blind",
+                },
             )
             blind_calls = [
                 call
                 for call in calls
                 if "BLIND INDEPENDENT MODE" in str(call.get("system_prompt"))
             ]
-            self.assertEqual(len(blind_calls), 1)
+            self.assertEqual(len(blind_calls), 2)
             self.assertEqual(
-                blind_calls[0]["model_id"],
-                dict(BLIND_SHADOW_CHALLENGER_MODELS)["claude_haiku_blind"],
+                {c["model_id"] for c in blind_calls},
+                set(dict(BLIND_SHADOW_CHALLENGER_MODELS).values()),
             )
             for call in calls:
                 payload = json.loads(call["user_content"])
@@ -1128,14 +1145,21 @@ class BlindChallengerTests(unittest.TestCase):
                         "layer1_baseline_abshodeh_delta_toman", payload
                     )
             self.assertIsNotNone(first["latest_by_role"]["claude_haiku_blind"])
-            self.assertIn(
-                "claude_haiku_blind",
-                {row["role"] for row in first["scorecard"]},
-            )
+            self.assertIsNotNone(first["latest_by_role"]["deepseek_v41_flash_blind"])
+            score_roles = {row["role"] for row in first["scorecard"]}
+            self.assertIn("claude_haiku_blind", score_roles)
+            self.assertIn("deepseek_v41_flash_blind", score_roles)
             self.assertIn(
                 {
                     "role": "claude_haiku_blind",
                     "model_id": "anthropic/claude-haiku-5.5",
+                },
+                first["challengers"],
+            )
+            self.assertIn(
+                {
+                    "role": "deepseek_v41_flash_blind",
+                    "model_id": "deepseek/deepseek-v4.1-flash-1214",
                 },
                 first["challengers"],
             )
@@ -1149,7 +1173,7 @@ class BlindChallengerTests(unittest.TestCase):
                 daily_cap=2,
                 **kwargs,
             )
-            self.assertEqual(len(calls), 6)
+            self.assertEqual(len(calls), 10)
             self.assertEqual(
                 {
                     block["status"]
@@ -1157,7 +1181,7 @@ class BlindChallengerTests(unittest.TestCase):
                 },
                 {"VERIFIED"},
             )
-            self.assertEqual(len(_prediction_rows(db)), 6)
+            self.assertEqual(len(_prediction_rows(db)), 10)
 
             capped = run_shadow_bubble_herat_cycle(
                 _scenarios_payload(open_epoch),
@@ -1167,7 +1191,7 @@ class BlindChallengerTests(unittest.TestCase):
                 daily_cap=3,
                 **kwargs,
             )
-            self.assertEqual(len(calls), 9)
+            self.assertEqual(len(calls), 15)
             self.assertEqual(
                 {
                     block["status"]
@@ -1200,6 +1224,7 @@ class BlindChallengerDailyCapTests(unittest.TestCase):
             )
             utc_day = "2026-12-16"
             model_id = dict(BLIND_SHADOW_CHALLENGER_MODELS)["claude_haiku_blind"]
+            ds_model_id = dict(BLIND_SHADOW_CHALLENGER_MODELS)["deepseek_v41_flash_blind"]
             conn = sqlite3.connect(str(db))
             conn.row_factory = sqlite3.Row
             try:
@@ -1210,12 +1235,27 @@ class BlindChallengerDailyCapTests(unittest.TestCase):
                     role="claude_haiku_blind",
                 )
                 by_model = _calls_today(conn, model_id=model_id, utc_date=utc_day)
+                ds_by_role = _calls_today(
+                    conn,
+                    model_id=ds_model_id,
+                    utc_date=utc_day,
+                    role="deepseek_v41_flash_blind",
+                )
+                ds_by_model = _calls_today(conn, model_id=ds_model_id, utc_date=utc_day)
             finally:
                 conn.close()
             self.assertEqual(by_role, 1)
             self.assertEqual(by_model, 2)
-            self.assertEqual(SHADOW_CHALLENGER_ROLES, ("claude_haiku", "gpt_luna"))
-            self.assertEqual(BLIND_SHADOW_CHALLENGER_ROLES, ("claude_haiku_blind",))
-            self.assertEqual(len(SHADOW_CHALLENGER_MODELS), 2)
+            self.assertEqual(ds_by_role, 1)
+            self.assertEqual(ds_by_model, 2)
+            self.assertEqual(
+                SHADOW_CHALLENGER_ROLES,
+                ("claude_haiku", "gpt_luna", "deepseek_v41_flash"),
+            )
+            self.assertEqual(
+                BLIND_SHADOW_CHALLENGER_ROLES,
+                ("claude_haiku_blind", "deepseek_v41_flash_blind"),
+            )
+            self.assertEqual(len(SHADOW_CHALLENGER_MODELS), 3)
 
 

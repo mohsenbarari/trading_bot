@@ -41,6 +41,7 @@ from core.market_intelligence.llm_router import (
     DEFAULT_OPENROUTER_MODEL_ID,
     GEMINI_NEON_MODEL_ID,
     OPENROUTER_CLAUDE_HAIKU_MODEL_ID,
+    OPENROUTER_DEEPSEEK_LEGACY_MODEL_ID,
     OPENROUTER_DEEPSEEK_MODEL_ID,
     OPENROUTER_GPT_LUNA_MODEL_ID,
     call_openrouter_json,
@@ -5949,6 +5950,7 @@ HYBRID_AI_ROLE_BY_MODEL: dict[str, str] = {
     OPENROUTER_GPT_LUNA_MODEL_ID: "gpt_luna",
     OPENROUTER_CLAUDE_HAIKU_MODEL_ID: "claude_haiku",
     OPENROUTER_DEEPSEEK_MODEL_ID: "deepseek",
+    OPENROUTER_DEEPSEEK_LEGACY_MODEL_ID: "deepseek",
     GEMINI_MODEL_ID: "gemini_hydrogen",
     GEMINI_NEON_MODEL_ID: "gemini_neon",
 }

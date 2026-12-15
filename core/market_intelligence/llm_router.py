@@ -33,7 +33,8 @@ import urllib.request
 OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"
 OPENROUTER_GPT_LUNA_MODEL_ID = "openai/gpt-6-luna"
 OPENROUTER_CLAUDE_HAIKU_MODEL_ID = "anthropic/claude-haiku-5.5"
-OPENROUTER_DEEPSEEK_MODEL_ID = "deepseek/deepseek-v4.1-flash-1017"
+OPENROUTER_DEEPSEEK_LEGACY_MODEL_ID = "deepseek/deepseek-v4.1-flash-1017"
+OPENROUTER_DEEPSEEK_MODEL_ID = "deepseek/deepseek-v4.1-flash-1214"
 DEFAULT_OPENROUTER_MODEL_ID = OPENROUTER_GPT_LUNA_MODEL_ID
 
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
@@ -61,6 +62,11 @@ MODEL_PRICING_PER_1M_USD: dict[str, dict[str, Any]] = {
         "reasoning_included": True,
     },
     OPENROUTER_DEEPSEEK_MODEL_ID: {
+        "input": 0.08,
+        "output": 0.10,
+        "reasoning_included": True,
+    },
+    OPENROUTER_DEEPSEEK_LEGACY_MODEL_ID: {
         "input": 0.045,
         "output": 0.25,
         "reasoning_included": True,
