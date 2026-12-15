@@ -77,6 +77,12 @@ INGRESS_POLICY: dict[str, object] = {
             "quarantine_floor_toman": 560_000,
             "model_mad_floor_toman": 45_000,
         },
+        "PHYSICAL_TODAY": {
+            "expected_spread_bps": -70.6532,
+            "anomaly_floor_toman": 650_000,
+            "quarantine_floor_toman": 850_000,
+            "model_mad_floor_toman": 206_331,
+        },
     },
 }
 
@@ -147,6 +153,10 @@ def _paper_buy(value: int) -> str:
 
 def _physical(value: int) -> str:
     return f"{_toman(value)} فروش 5 تا بی حواله"
+
+
+def _physical_today(value: int) -> str:
+    return f"{_toman(value)} فروش 5 تا نقد حاضر"
 
 
 def _public_observation(
@@ -872,6 +882,562 @@ class ChartDespikerTests(MarketStoreTestCase):
         self.assertTrue(prices)
         self.assertNotIn(115_300_000.0, prices)
         self.assertLessEqual(max(prices), float(PAPER_TOMAN))
+
+
+
+
+class CrossMarketPairingAndSiblingGuardRegressionTests(MarketStoreTestCase):
+    """Bugs 1-3 and the sibling-bypass security regression."""
+
+    def _seed_private(
+        self,
+        key: str,
+        moment: datetime,
+        price: int,
+        *,
+        form: str = "PAPER_NORMAL",
+        settlement: str = "TOMORROW",
+    ) -> None:
+        self.seed(
+            _private_observation(
+                key,
+                moment,
+                price=price,
+                trade_form=form,
+                settlement=settlement,
+            )
+        )
+
+    def _ingest_price(
+        self,
+        key: str,
+        moment: datetime,
+        price: int,
+        *,
+        side: str = "SELL",
+        ingress_policy: dict | None = None,
+    ) -> None:
+        """Store a quote whose raw price the text parser cannot render."""
+
+        from core.market_intelligence.private_gold import (
+            apply_causal_private_gold_sanity,
+        )
+
+        item = _private_observation(key, moment, price=price, side=side)
+        sanitized = apply_causal_private_gold_sanity(
+            self.connection,
+            [item],
+            ingress_policy=ingress_policy,
+        )
+        upsert_observation(self.connection, sanitized[0])
+        self.connection.commit()
+
+    def _offer_at(self, moment: datetime, *, form: str = "PAPER_NORMAL"):
+        row = self.connection.execute(
+            """
+            SELECT price_num, quality_state, attributes_json, side
+            FROM market_observations
+            WHERE source_code = ? AND event_type = 'OFFER' AND event_time_utc = ?
+              AND trade_form = ?
+            """,
+            (PRIVATE_GOLD_SOURCE_CODE, _iso(moment), form),
+        ).fetchone()
+        self.assertIsNotNone(row, f"missing {form} offer at {_iso(moment)}")
+        return row
+
+    def test_minute_medians_and_paired_spread_pair_matching_minutes(self) -> None:
+        from core.market_intelligence.private_gold import _minute_medians, _paired_spread
+
+        own = _minute_medians(
+            [
+                ("2026-12-15T08:00:05Z", 114_500_000.0),
+                ("2026-12-15T08:00:50Z", 114_600_000.0),
+                ("2026-12-15T08:01:05Z", 114_500_000.0),
+                ("2026-12-15T08:02:05Z", 114_500_000.0),
+            ]
+        )
+        self.assertEqual(own["2026-12-15T08:00"], 114_550_000.0)
+        source = _minute_medians(
+            [
+                ("2026-12-15T08:00:40Z", 115_000_000.0),
+                ("2026-12-15T08:01:40Z", 115_000_000.0),
+                ("2026-12-15T08:02:40Z", 115_000_000.0),
+                # Hours away: must never be subtracted from an 08:00 quote.
+                ("2026-12-15T05:00:00Z", 110_000_000.0),
+            ]
+        )
+        self.assertEqual(_paired_spread(own, source), -500_000.0)
+        ratio = _paired_spread(own, source, ratio=True)
+        self.assertIsNotNone(ratio)
+        self.assertAlmostEqual(float(ratio), 114_500_000.0 / 115_000_000.0, places=4)
+
+    def test_thin_book_rally_against_busy_sibling_is_never_rewritten(self) -> None:
+        base = datetime(2026, 12, 15, 5, 0, tzinfo=UTC)
+        moment = base + timedelta(hours=4)
+
+        def physical_price(elapsed_minutes: int) -> int:
+            if elapsed_minutes >= 230:
+                return 114_500_000
+            return 110_500_000 + int(4_000_000 * elapsed_minutes / 230)
+
+        # Thin PHYSICAL/TOMORROW book: one quote every five minutes, stopping
+        # five minutes before the genuine quote under test.
+        for index, elapsed in enumerate(range(0, 236, 5)):
+            self._seed_private(
+                f"thin-physical-{index}",
+                base + timedelta(minutes=elapsed),
+                physical_price(elapsed),
+                form="PHYSICAL",
+            )
+        # Busy PAPER_NORMAL/TOMORROW: 2-second cadence fills any LIMIT 400
+        # query inside ~13 minutes of this 25-minute tail.
+        busy: list[MarketObservation] = []
+        for index in range(750):
+            when = moment - timedelta(seconds=2 * (749 - index))
+            elapsed = max(0, int((when - base).total_seconds() // 60))
+            busy.append(
+                _private_observation(
+                    f"busy-paper-{index}",
+                    when,
+                    price=physical_price(elapsed) + 500_000,
+                )
+            )
+        for index, elapsed in enumerate(range(0, 216, 15)):
+            when = base + timedelta(minutes=elapsed)
+            busy.append(
+                _private_observation(
+                    f"early-paper-{index}",
+                    when,
+                    price=physical_price(elapsed) + 500_000,
+                )
+            )
+        self.seed(*busy)
+        self.ingest(
+            "thin-genuine",
+            moment,
+            _physical(114_500_000),
+            ingress_policy=INGRESS_POLICY,
+        )
+        row = self._offer_at(moment, form="PHYSICAL")
+        attributes = json.loads(row["attributes_json"])
+        self.assertEqual(row["quality_state"], "ELIGIBLE")
+        self.assertEqual(row["price_num"], 114_500_000.0)
+        self.assertNotIn("price_sanity_action", attributes)
+
+    def test_truncated_sibling_queries_still_detect_a_real_rally(self) -> None:
+        base = datetime(2026, 12, 15, 6, 0, tzinfo=UTC)
+        moment = base + timedelta(minutes=30)
+        # Thin PHYSICAL/TODAY book: three pre-rally quotes only.
+        for index in range(3):
+            self._seed_private(
+                f"quiet-phys-today-{index}",
+                base + timedelta(minutes=2 * index),
+                109_500_000,
+                form="PHYSICAL",
+                settlement="TODAY",
+            )
+        # Liquid PAPER_NORMAL/TOMORROW: an older pre-rally baseline, then a
+        # 450-quote burst inside the last 150 seconds that alone fills LIMIT 400.
+        sibling: list[MarketObservation] = []
+        for index, elapsed in enumerate(range(6, 20, 2)):
+            sibling.append(
+                _private_observation(
+                    f"relay-paper-old-{index}",
+                    base + timedelta(minutes=elapsed),
+                    price=110_000_000,
+                )
+            )
+        for index in range(450):
+            sibling.append(
+                _private_observation(
+                    f"relay-paper-burst-{index}",
+                    moment - timedelta(seconds=120),
+                    price=112_000_000,
+                )
+            )
+        self.seed(*sibling)
+        self.ingest("phys-today-rally", moment, _physical_today(111_500_000))
+        row = self._offer_at(moment, form="PHYSICAL")
+        attributes = json.loads(row["attributes_json"])
+        self.assertEqual(row["quality_state"], "ELIGIBLE")
+        self.assertEqual(row["price_num"], 111_500_000.0)
+        self.assertNotIn("price_sanity_action", attributes)
+
+    def test_six_minute_smooth_rally_adapts_inside_three_minutes(self) -> None:
+        base = datetime(2026, 12, 15, 7, 0, tzinfo=UTC)
+        for index in range(9):
+            self._seed_private(
+                f"smooth-pre-{index}",
+                base - timedelta(seconds=30 * (9 - index)),
+                114_000_000,
+            )
+        for index in range(19):
+            moment = base + timedelta(seconds=20 * index)
+            price = 114_000_000 + 100_000 * index
+            self.ingest(f"smooth-rally-{index}", moment, _paper_sell(price))
+            row = self._offer_at(moment)
+            self.assertEqual(row["quality_state"], "ELIGIBLE", f"step {index}")
+            self.assertEqual(row["price_num"], float(price), f"step {index}")
+            self.assertNotIn(
+                "price_sanity_action",
+                json.loads(row["attributes_json"]),
+                f"step {index}",
+            )
+
+    def test_six_minute_smooth_drop_adapts_inside_three_minutes(self) -> None:
+        base = datetime(2026, 12, 15, 7, 0, tzinfo=UTC)
+        for index in range(9):
+            when = base - timedelta(seconds=30 * (9 - index))
+            self._seed_private(f"drop-paper-pre-{index}", when, 114_000_000)
+            self._seed_private(
+                f"drop-phys-pre-{index}",
+                when,
+                113_500_000,
+                form="PHYSICAL",
+                settlement="TODAY",
+            )
+        for index in range(19):
+            moment = base + timedelta(seconds=20 * index)
+            self._seed_private(
+                f"drop-paper-{index}",
+                moment,
+                114_000_000 - 100_000 * index,
+            )
+        for index in range(19):
+            moment = base + timedelta(seconds=20 * index)
+            price = 113_500_000 - 100_000 * index
+            self.ingest(f"drop-phys-{index}", moment, _physical_today(price))
+            row = self._offer_at(moment, form="PHYSICAL")
+            self.assertEqual(row["quality_state"], "ELIGIBLE", f"step {index}")
+            self.assertEqual(row["price_num"], float(price), f"step {index}")
+            self.assertNotIn(
+                "price_sanity_action",
+                json.loads(row["attributes_json"]),
+                f"step {index}",
+            )
+
+    def test_scale_spike_and_copycat_wave_after_real_rally_are_caught(self) -> None:
+        base = datetime(2026, 12, 15, 7, 0, tzinfo=UTC)
+        moment = base + timedelta(minutes=61)  # 08:01Z
+        seeded: list[MarketObservation] = []
+        # Own PAPER_NORMAL/TOMORROW book: steady 106.925M for eight minutes.
+        for index in range(8):
+            seeded.append(
+                _private_observation(
+                    f"own-quiet-{index}",
+                    moment - timedelta(seconds=660 - 60 * index),
+                    price=106_925_000,
+                )
+            )
+        # A sibling really rallied +600k just before 07:58Z.
+        for index in range(6):
+            seeded.append(
+                _private_observation(
+                    f"sib-today-old-{index}",
+                    moment - timedelta(seconds=660 - 60 * index),
+                    price=106_400_000,
+                    trade_form="PAPER_NORMAL",
+                    settlement="TODAY",
+                )
+            )
+        for index, offset in enumerate((-150, -90, -30)):
+            seeded.append(
+                _private_observation(
+                    f"sib-today-rally-{index}",
+                    moment + timedelta(seconds=offset),
+                    price=107_000_000,
+                    trade_form="PAPER_NORMAL",
+                    settlement="TODAY",
+                )
+            )
+        # PHYSICAL/TOMORROW did NOT jump anywhere near 07:59Z -> 08:01Z.
+        for index, offset in enumerate((-660, -360, -90, -30)):
+            seeded.append(
+                _private_observation(
+                    f"sib-phys-tmr-{index}",
+                    moment + timedelta(seconds=offset),
+                    price=106_400_000,
+                    trade_form="PHYSICAL",
+                )
+            )
+        for index, offset in enumerate((-660, -360, -90, -30)):
+            seeded.append(
+                _public_observation(
+                    f"sib-aggregate-{index}",
+                    moment + timedelta(seconds=offset),
+                    price=106_925_000,
+                )
+            )
+        self.seed(*seeded)
+        attempts = (
+            (
+                "times10",
+                moment,
+                1_069_250_000,
+                "CORRECTED_SCALE_ZERO",
+                None,
+            ),
+            (
+                "plus5m",
+                moment + timedelta(seconds=20),
+                111_925_000,
+                "CORRECTED_MILLION_OFFSET",
+                5_000_000,
+            ),
+        )
+        for key, when, price, _action, _offset in attempts:
+            if price >= 1_000_000_000:
+                # The text parser cannot express a decade-scaled billion-Toman
+                # quote, so feed the raw observation straight into the guard.
+                self._ingest_price(key, when, price, ingress_policy=INGRESS_POLICY)
+            else:
+                self.ingest(
+                    key, when, _paper_sell(price), ingress_policy=INGRESS_POLICY
+                )
+        for index in range(12):
+            when = moment + timedelta(seconds=60 + 20 * index)
+            text = (
+                _paper_sell(107_925_000)
+                if index % 2 == 0
+                else _paper_buy(107_925_000)
+            )
+            self.ingest(f"copycat-{index}", when, text, ingress_policy=INGRESS_POLICY)
+        for key, when, _price, action, offset in attempts:
+            row = self._offer_at(when)
+            attributes = json.loads(row["attributes_json"])
+            self.assertEqual(row["quality_state"], "ELIGIBLE", key)
+            self.assertEqual(attributes.get("price_sanity_action"), action, key)
+            self.assertEqual(row["price_num"], 106_925_000.0, key)
+            if offset is not None:
+                self.assertEqual(attributes.get("price_offset_toman"), offset, key)
+        for index in range(12):
+            when = moment + timedelta(seconds=60 + 20 * index)
+            row = self._offer_at(when)
+            attributes = json.loads(row["attributes_json"])
+            self.assertEqual(row["quality_state"], "ELIGIBLE", f"copycat-{index}")
+            self.assertEqual(
+                attributes.get("price_sanity_action"),
+                "CORRECTED_MILLION_OFFSET",
+                f"copycat-{index}",
+            )
+            self.assertEqual(
+                attributes.get("quoted_headline_price_toman"), 107_925_000
+            )
+            self.assertEqual(attributes.get("price_offset_toman"), 1_000_000)
+            self.assertEqual(row["price_num"], 106_925_000.0)
+
+    def test_wide_spread_physical_today_rally_confirmed_by_paper_tomorrow(self) -> None:
+        base = datetime(2026, 12, 15, 8, 0, tzinfo=UTC)
+        moment = base + timedelta(minutes=10)
+        # PHYSICAL/TODAY sits -750k below PAPER_NORMAL/TOMORROW over quiet minutes.
+        for index, elapsed in enumerate((0, 2, 4, 6)):
+            quiet = base + timedelta(minutes=elapsed)
+            self._seed_private(
+                f"wide-own-{index}",
+                quiet,
+                113_250_000,
+                form="PHYSICAL",
+                settlement="TODAY",
+            )
+        # PAPER_NORMAL/TOMORROW holds 114M then rallies +1M to 115M in the last
+        # 120 seconds.  PHYSICAL/TOMORROW and the public aggregate lag flat.
+        for index, elapsed in enumerate((0, 2, 4)):
+            quiet = base + timedelta(minutes=elapsed)
+            self._seed_private(f"wide-paper-old-{index}", quiet, 114_000_000)
+            self._seed_private(
+                f"wide-phys-old-{index}", quiet, 114_000_000, form="PHYSICAL"
+            )
+            self.seed(
+                _public_observation(f"wide-agg-old-{index}", quiet, price=114_000_000)
+            )
+        for index, offset in enumerate((-100, -40)):
+            self._seed_private(
+                f"wide-paper-rally-{index}",
+                moment + timedelta(seconds=offset),
+                115_000_000,
+            )
+        for index, offset in enumerate((0, 60, 120)):
+            when = moment - timedelta(seconds=180 - offset)
+            self._seed_private(
+                f"wide-phys-flat-{index}", when, 114_000_000, form="PHYSICAL"
+            )
+            self.seed(
+                _public_observation(f"wide-agg-flat-{index}", when, price=114_000_000)
+            )
+        # The new PHYSICAL/TODAY quote is a genuine +1M rally to 114.25M.
+        self.ingest(
+            "wide-physical-today-rally",
+            moment,
+            _physical_today(114_250_000),
+            ingress_policy=INGRESS_POLICY,
+        )
+        row = self._offer_at(moment, form="PHYSICAL")
+        attributes = json.loads(row["attributes_json"])
+        self.assertEqual(row["quality_state"], "ELIGIBLE")
+        self.assertEqual(row["price_num"], 114_250_000.0)
+        self.assertNotIn("price_sanity_action", attributes)
+
+    def test_stale_one_million_rally_does_not_excuse_second_million_copycat_wave(
+        self,
+    ) -> None:
+        t = datetime(2026, 12, 15, 22, 0, tzinfo=UTC)
+        # Over [t - 15m, t - 6m) both PAPER_NORMAL books sit at 106M, while the
+        # physical and public feeds sit just below.
+        for index, elapsed in enumerate((14, 12)):
+            moment = t - timedelta(minutes=elapsed)
+            self._seed_private(f"stale-own-pre-{index}", moment, 106_000_000)
+            self._seed_private(
+                f"stale-sib-today-pre-{index}",
+                moment,
+                106_000_000,
+                settlement="TODAY",
+            )
+            self._seed_private(
+                f"stale-phys-tom-pre-{index}",
+                moment,
+                105_500_000,
+                form="PHYSICAL",
+            )
+            self.seed(
+                _public_observation(
+                    f"stale-agg-pre-{index}", moment, price=106_000_000
+                )
+            )
+        # At t - 4m the whole market genuinely rallies +1M and then stays flat.
+        rally = t - timedelta(minutes=4)
+        self._seed_private("stale-own-rally", rally, 107_000_000)
+        self._seed_private(
+            "stale-sib-today-rally", rally, 107_000_000, settlement="TODAY"
+        )
+        self._seed_private(
+            "stale-phys-tom-rally", rally, 106_500_000, form="PHYSICAL"
+        )
+        self.seed(_public_observation("stale-agg-rally", rally, price=107_000_000))
+        for index, elapsed in enumerate((3, 2, 1)):
+            moment = t - timedelta(minutes=elapsed)
+            self._seed_private(f"stale-own-post-{index}", moment, 107_000_000)
+            self._seed_private(
+                f"stale-sib-today-post-{index}",
+                moment,
+                107_000_000,
+                settlement="TODAY",
+            )
+            self._seed_private(
+                f"stale-phys-tom-post-{index}",
+                moment,
+                106_500_000,
+                form="PHYSICAL",
+            )
+            self.seed(
+                _public_observation(
+                    f"stale-agg-post-{index}", moment, price=107_000_000
+                )
+            )
+        # Fresh own quotes keep the already-priced 107M as the same-book anchor.
+        for index, seconds in enumerate((170, 140, 110, 80, 50)):
+            self._seed_private(
+                f"stale-own-fresh-{index}",
+                t - timedelta(seconds=seconds),
+                107_000_000,
+            )
+        # Six copycat quotes one million above the already-priced 107M level.
+        for index in range(6):
+            self.ingest(
+                f"stale-copycat-{index}",
+                t + timedelta(seconds=10 * index),
+                _paper_sell(108_000_000),
+                ingress_policy=INGRESS_POLICY,
+            )
+        for index in range(6):
+            moment = t + timedelta(seconds=10 * index)
+            row = self.offer_row(moment)
+            attributes = self.attributes(moment)
+            self.assertEqual(row["quality_state"], "ELIGIBLE", f"copycat-{index}")
+            self.assertEqual(
+                attributes.get("price_sanity_action"),
+                "CORRECTED_MILLION_OFFSET",
+                f"copycat-{index}",
+            )
+            self.assertEqual(row["price_num"], 107_000_000.0, f"copycat-{index}")
+            self.assertEqual(attributes.get("price_offset_toman"), 1_000_000)
+
+    def test_physical_today_basis_widening_inside_policy_band_never_rewrites_clean_quotes(
+        self,
+    ) -> None:
+        t = datetime(2026, 12, 15, 7, 14, tzinfo=UTC)
+        # Quiet aligned baseline: PHYSICAL/TODAY sits 1.5M below PAPER_NORMAL/TOMORROW.
+        for index, offset in enumerate((12, 10, 8, 6)):
+            moment = t - timedelta(minutes=offset)
+            self._seed_private(
+                f"basis-phys-base-{index}",
+                moment,
+                105_000_000,
+                form="PHYSICAL",
+                settlement="TODAY",
+            )
+            self._seed_private(f"basis-paper-base-{index}", moment, 106_500_000)
+            self.seed(
+                _public_observation(
+                    f"basis-agg-base-{index}", moment, price=106_500_000
+                )
+            )
+        # PHYSICAL/TODAY smoothly widens -500k..-700k to 104.5M -> 104.3M while paper/agg stay ~106.6M.
+        for index, (seconds, price) in enumerate(
+            ((240, 104_700_000), (150, 104_500_000), (90, 104_500_000), (40, 104_500_000))
+        ):
+            moment = t - timedelta(seconds=seconds)
+            self._seed_private(
+                f"basis-phys-drift-{index}",
+                moment,
+                price,
+                form="PHYSICAL",
+                settlement="TODAY",
+            )
+            self._seed_private(f"basis-paper-drift-{index}", moment, 106_600_000)
+            self.seed(
+                _public_observation(
+                    f"basis-agg-drift-{index}", moment, price=106_600_000
+                )
+            )
+        self.ingest(
+            "basis-phys-target",
+            t,
+            _physical_today(104_300_000),
+            ingress_policy=INGRESS_POLICY,
+        )
+        row = self._offer_at(t, form="PHYSICAL")
+        attributes = json.loads(row["attributes_json"])
+        self.assertEqual(row["quality_state"], "ELIGIBLE")
+        self.assertEqual(row["price_num"], 104_300_000.0)
+        self.assertNotIn("price_sanity_action", attributes)
+
+    def test_non_reverse_book_pools_fresh_opposite_side_when_own_side_empty(
+        self,
+    ) -> None:
+        t = datetime(2026, 12, 15, 7, 13, 19, tzinfo=UTC)
+        # Paper sits much higher (~106.7M), while PHYSICAL/TODAY has 6 fresh SELL
+        # quotes at 104.6M and zero BUY quotes yet.
+        for index, seconds in enumerate((150, 120, 95, 70, 45, 20)):
+            moment = t - timedelta(seconds=seconds)
+            self._seed_private(
+                f"pool-sell-{index}",
+                moment,
+                104_600_000,
+                form="PHYSICAL",
+                settlement="TODAY",
+            )
+            self._seed_private(f"pool-paper-{index}", moment, 106_700_000)
+        self.ingest(
+            "pool-buy-first",
+            t,
+            "104,300,000 خرید 5 تا نقد حاضر",
+            ingress_policy=INGRESS_POLICY,
+        )
+        row = self._offer_at(t, form="PHYSICAL")
+        attributes = json.loads(row["attributes_json"])
+        self.assertEqual(row["quality_state"], "ELIGIBLE")
+        self.assertEqual(row["price_num"], 104_300_000.0)
+        self.assertNotIn("price_sanity_action", attributes)
 
 
 def _quote(epoch: float, series: str, price: float) -> ExternalQuoteTick:
