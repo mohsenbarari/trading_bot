@@ -602,8 +602,8 @@ class PureStdlibAuditTests(unittest.TestCase):
         self.assertEqual(priors["luna_daily_cap"], 28)
         self.assertEqual(priors["haiku_pass1_daily_cap"], 28)
         self.assertEqual(priors["haiku_pass2_daily_cap"], 28)
-        self.assertEqual(priors["gemini_arbiter_daily_cap"], 10)
-        self.assertEqual(priors["gemini_daily_budget_usd"], 1.15)
+        self.assertEqual(priors["gemini_arbiter_daily_cap"], 24)
+        self.assertEqual(priors["gemini_daily_budget_usd"], 1.65)
         self.assertEqual(priors["gemini_max_output_tokens"], 1536)
         self.assertEqual(priors["gemini_thinking_level"], "low")
         self.assertEqual(priors["trust_window_ticks"], 60)
@@ -1259,7 +1259,7 @@ class ZeroFloorTrustWeightTests(unittest.TestCase):
 
 
 class GeminiEscalationTests(unittest.TestCase):
-    """Selective escalation, the shared $1.15 budget, and zero selection bias."""
+    """Selective escalation, the shared $1.65 budget, and zero selection bias."""
 
     def setUp(self) -> None:
         self.tick = _utc(2026, 12, 15, 10, 0)
@@ -1369,7 +1369,7 @@ class GeminiEscalationTests(unittest.TestCase):
             NewsIntelStore(tmp_path / "news.sqlite3").record_api_usage(
                 now_epoch=self.tick,
                 cluster_count=1,
-                prompt_tokens=800_000,
+                prompt_tokens=1_200_000,
                 status="OK",
                 model_id="models/gemini-4-hydrogen",
             )
@@ -1421,7 +1421,7 @@ class GeminiEscalationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             store = bc.BrainCommitteeStore(tmp_path / "committee.sqlite3")
-            for _ in range(10):
+            for _ in range(24):
                 store.record_agent_call(
                     tick_epoch=self.tick,
                     agent_role="gemini_arbiter",
@@ -1447,7 +1447,7 @@ class GeminiEscalationTests(unittest.TestCase):
             )
         self.assertEqual(synthesis.gemini_fallback_reason, "GEMINI_DAILY_CAP_REACHED")
         self.assertNotIn("gemini_arbiter", caller.calls)
-        self.assertEqual(stored_calls, 10)
+        self.assertEqual(stored_calls, 24)
 
 
 

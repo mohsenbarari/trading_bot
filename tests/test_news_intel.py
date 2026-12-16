@@ -3147,7 +3147,7 @@ class LlmRouterHelperTests(unittest.TestCase):
             llm_router.DEFAULT_OPENROUTER_MODEL_ID,
             llm_router.OPENROUTER_GPT_LUNA_MODEL_ID,
         )
-        self.assertAlmostEqual(llm_router.DEFAULT_GEMINI_DAILY_BUDGET_USD, 1.15)
+        self.assertAlmostEqual(llm_router.DEFAULT_GEMINI_DAILY_BUDGET_USD, 1.65)
 
     def test_openrouter_reasoning_tokens_are_not_double_counted(self) -> None:
         # OpenRouter `completion_tokens` already include `reasoning_tokens`.
@@ -3291,7 +3291,7 @@ class LlmRouterHelperTests(unittest.TestCase):
             self.assertEqual(spend["calls_today"], 1)
             self.assertFalse(spend["budget_available"])
             self.assertEqual(spend["remaining_usd"], 0.0)
-            self.assertAlmostEqual(spend["daily_budget_usd"], 1.15)
+            self.assertAlmostEqual(spend["daily_budget_usd"], 1.65)
             self.assertIn(GEMINI_HYDROGEN_MODEL, spend["by_model"])
             self.assertNotIn(GPT_LUNA_MODEL_ID, spend["by_model"])
             self.assertTrue(
@@ -3725,7 +3725,7 @@ class HybridNewsEscalationTests(unittest.TestCase):
                 gemini_call_fn=fake_gemini,
             )
             self.assertFalse(result["gemini_budget"]["budget_available"])
-            self.assertGreater(result["gemini_budget"]["spend_today_usd"], 1.15)
+            self.assertGreater(result["gemini_budget"]["spend_today_usd"], 1.65)
             self.assertEqual(gemini_seen, [])
             self.assertEqual(result["gemini_calls"], 0)
             self.assertEqual(result["escalated"], 0)
@@ -3924,7 +3924,7 @@ class HybridNewsEscalationTests(unittest.TestCase):
             )
             budget_block = hybrid["gemini_budget"]
             self.assertAlmostEqual(budget_block["spend_today_usd"], gemini_est, places=6)
-            self.assertAlmostEqual(budget_block["daily_budget_usd"], 1.15, places=6)
+            self.assertAlmostEqual(budget_block["daily_budget_usd"], 1.65, places=6)
             self.assertGreater(budget_block["remaining_usd"], 1.0)
             self.assertTrue(budget_block["budget_available"])
             self.assertAlmostEqual(

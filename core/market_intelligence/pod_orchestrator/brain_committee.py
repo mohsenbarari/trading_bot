@@ -177,7 +177,7 @@ BRAIN_COMMITTEE_DEFAULT_PRIORS: dict[str, Any] = {
     "luna_daily_cap": 28,
     "haiku_pass1_daily_cap": 28,
     "haiku_pass2_daily_cap": 28,
-    "gemini_arbiter_daily_cap": 10,
+    "gemini_arbiter_daily_cap": 24,
     "gemini_daily_budget_usd": DEFAULT_GEMINI_DAILY_BUDGET_USD,
     "openrouter_timeout_sec": 45,
     "gemini_timeout_sec": 45,

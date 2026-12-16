@@ -41,8 +41,9 @@ GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
 GEMINI_HYDROGEN_MODEL_ID = "models/gemini-4-hydrogen"
 GEMINI_NEON_MODEL_ID = "models/gemini-4-neon"
 
-# ~$34.5/month inside the user's $45/month free Gemini credit envelope.
-DEFAULT_GEMINI_DAILY_BUDGET_USD = 1.15
+# ~$49.5/month ceiling (~$4.5/month above the $45 free Gemini credit envelope
+# so afternoon V3.1 arbiter & shock escalations are not cut off early).
+DEFAULT_GEMINI_DAILY_BUDGET_USD = 1.65
 
 DEFAULT_NEWS_ENV_PATH = Path(
     "/srv/trading-bot/market-data/research-models/pod-orchestrator/.news_ai.env"

@@ -931,7 +931,7 @@ class WeeklyPostMortemTests(unittest.TestCase):
             NewsIntelStore(news_db).record_api_usage(
                 now_epoch=t0,
                 cluster_count=1,
-                prompt_tokens=1_000_000,
+                prompt_tokens=1_200_000,
                 candidates_tokens=0,
                 thoughts_tokens=0,
                 latency_ms=10,

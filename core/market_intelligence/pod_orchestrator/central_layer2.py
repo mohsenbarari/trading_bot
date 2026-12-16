@@ -20,9 +20,11 @@ Phase 3A adds a 24/7 cloud-first path: OpenRouter is the primary analyst, Gemini
 Hydrogen escalates on divergence/volatility-shock ticks, and the local GPU stays
 available as the hybrid fallback.
 
-Phase 3B makes the cheap `openai/gpt-6-luna` the Tier-1 OpenRouter default, adds
-`anthropic/claude-haiku-5.5` as an alternate verified analyst, and gates
-premium Gemini escalation behind the free-credit daily budget governor.
+Phase 3B makes ``anthropic/claude-haiku-5.5`` (``reasoning_effort="low"``) the
+primary Tier-1 OpenRouter analyst (near-zero numeric hallucination rejections
+and rich Persian commentary) with automatic fail-open backup to
+``openai/gpt-6-luna``, and gates premium Gemini escalation behind the daily
+budget governor.
 """
 
 from __future__ import annotations
@@ -69,8 +71,10 @@ AI_MODES: tuple[str, ...] = VERIFIED_AI_MODES + (
 )
 DISABLED_AI_MODE = "CPU_ONLY_DISABLED"
 
-# Phase 3B model roles: cheap Tier-1 analyst + independent second opinion.
-LAYER2_TIER1_OPENROUTER_MODEL_ID = OPENROUTER_GPT_LUNA_MODEL_ID
+# Phase 3B quality-first model roles: Claude Haiku 5.5 Tier-1 analyst
+# + GPT-6 Luna fail-open backup + independent second opinion.
+LAYER2_TIER1_OPENROUTER_MODEL_ID = OPENROUTER_CLAUDE_HAIKU_MODEL_ID
+LAYER2_FALLBACK_OPENROUTER_MODEL_ID = OPENROUTER_GPT_LUNA_MODEL_ID
 LAYER2_SECOND_OPINION_MODEL_ID = OPENROUTER_CLAUDE_HAIKU_MODEL_ID
 
 DEFAULT_GPU_MODEL_ID = "Qwen/Qwen3-4B-Instruct-2507"
@@ -1226,8 +1230,9 @@ def build_layer2_prompts(
         "سطح تازه‌ای که در دادهٔ بالا نیست نساز."
     )
     lines.append(
-        "- مدل‌های خلاصه‌گو (مانند openai/gpt-6-luna) هم باید هر ۱۱ فیلد را با "
-        "جملهٔ کامل فارسی پر کنند؛ جملهٔ ناقص، تک‌کلمه‌ای یا انگلیسی مجاز نیست."
+        "- مدل‌های تحلیلی و خلاصه‌گو (مانند anthropic/claude-haiku-5.5 و "
+        "openai/gpt-6-luna) هم باید هر ۱۱ فیلد را با جملهٔ کامل فارسی پر کنند؛ "
+        "جملهٔ ناقص، تک‌کلمه‌ای یا انگلیسی مجاز نیست."
     )
     lines.append(
         'حالا فقط آبجکت JSON خروجی را با {"headline_fa": شروع کن و برگردان؛ '
@@ -1421,7 +1426,7 @@ def request_cloud_ai_analysis(
     resolved_model = str(
         model_id
         or (
-            DEFAULT_OPENROUTER_MODEL_ID
+            LAYER2_TIER1_OPENROUTER_MODEL_ID
             if provider_name == "openrouter"
             else GEMINI_HYDROGEN_MODEL_ID
         )
@@ -1523,7 +1528,8 @@ def request_hybrid_layer2_analysis(
     mode: str = "hybrid",
     openrouter_api_key: str = "",
     gemini_api_key: str = "",
-    openrouter_model_id: str = DEFAULT_OPENROUTER_MODEL_ID,
+    openrouter_model_id: str = LAYER2_TIER1_OPENROUTER_MODEL_ID,
+    fallback_openrouter_model_id: str | None = LAYER2_FALLBACK_OPENROUTER_MODEL_ID,
     gemini_model_id: str = GEMINI_HYDROGEN_MODEL_ID,
     timeout_sec: int = DEFAULT_CLOUD_TIMEOUT_SEC,
     gemini_escalation_enabled: bool = True,
@@ -1534,15 +1540,16 @@ def request_hybrid_layer2_analysis(
     news_db_path: Path | str | None = None,
     daily_gemini_budget_usd: float = DEFAULT_GEMINI_DAILY_BUDGET_USD,
 ) -> dict[str, Any]:
-    """Cloud-first Layer 2 (Tier-1 OpenRouter → Gemini escalation → local GPU).
+    """Cloud-first Layer 2 (Claude Haiku 5.5 → GPT-6 Luna backup → Gemini → GPU).
 
     ``mode`` is one of ``hybrid``, ``cloud-only`` or ``gpu-only``. Every step is
     fail-open and the returned dict always carries ``ai_mode``/``ai_verified`` so
     :func:`apply_layer2_to_scenarios` can keep Layer-1 numbers untouched.
 
-    When ``news_db_path`` is given, the Gemini free-credit daily budget governs
-    the premium escalation: an exhausted budget disables Gemini so the cheap
-    Tier-1 OpenRouter analyst (``openai/gpt-6-luna``) carries the tick.
+    When ``news_db_path`` is given, the Gemini daily budget governs premium
+    escalation: an exhausted budget disables Gemini so the Tier-1 OpenRouter
+    analyst (``anthropic/claude-haiku-5.5``, backed up by ``openai/gpt-6-luna``)
+    carries the tick.
     """
 
     mode_norm = str(mode or "hybrid").strip().lower()
@@ -1658,6 +1665,12 @@ def request_hybrid_layer2_analysis(
         if bool(primary.get("ai_verified")):
             return _final(primary)
         _consume(primary)
+        backup_model = str(fallback_openrouter_model_id or "").strip()
+        if backup_model and backup_model != str(openrouter_model_id or "").strip():
+            backup = _call_cloud("openrouter", openrouter_api_key, backup_model)
+            if bool(backup.get("ai_verified")):
+                return _final(backup)
+            _consume(backup)
 
     if gemini_escalation_enabled and not gemini_tried and gemini_api_key:
         gemini_tried = True
@@ -1738,7 +1751,7 @@ def record_layer2_cloud_usage(
                 model_id = (
                     GEMINI_HYDROGEN_MODEL_ID
                     if provider == "gemini"
-                    else DEFAULT_OPENROUTER_MODEL_ID
+                    else LAYER2_TIER1_OPENROUTER_MODEL_ID
                 )
             tokens = _cloud_usage_tokens(attempt.get("usage"))
             mode = str(attempt.get("ai_mode") or "")
