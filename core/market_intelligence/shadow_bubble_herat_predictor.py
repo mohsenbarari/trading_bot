@@ -3,11 +3,11 @@
 Pure Python stdlib module (imports identically under system ``/usr/bin/python3``
 without ``numpy``/``pandas``/``requests``/``httpx``).
 
-Cheap OpenRouter challengers (``anthropic/claude-haiku-5.5``, ``openai/gpt-6-luna``,
-and ``deepseek/deepseek-v4.1-flash-1214`` via OpenRouter, plus blind pass-1
-counterparts) predict the next 60m / 240m move of the Tehran Abshodeh bubble
-(bps), the Herat dollar (Toman) and the resulting Abshodeh price delta, and are
-graded against the deterministic Layer-1 ``SCENARIO_A_MAIN`` baseline.
+Two cheap challenger models (``anthropic/claude-haiku-5.5`` and
+``openai/gpt-6-luna`` via OpenRouter) predict the next 60m / 240m move of the
+Tehran Abshodeh bubble (bps), the Herat dollar (Toman) and the resulting
+Abshodeh price delta, and are graded against the deterministic Layer-1
+``SCENARIO_A_MAIN`` baseline.
 
 Strict invariants:
 - Shadow/challenger mode only: nothing here writes, damps or rewrites a
@@ -33,7 +33,6 @@ from typing import Any, Callable, Mapping, Sequence
 
 from core.market_intelligence.llm_router import (
     OPENROUTER_CLAUDE_HAIKU_MODEL_ID,
-    OPENROUTER_DEEPSEEK_MODEL_ID,
     OPENROUTER_GPT_LUNA_MODEL_ID,
     call_openrouter_json,
     estimate_call_cost_usd,
@@ -62,17 +61,15 @@ DEFAULT_SHADOW_BUBBLE_LATEST_JSON = (
 
 #: One challenger round per 30 minutes while the Tehran bazaar is open.
 SHADOW_BUBBLE_INTERVAL_SEC = 1800
-#: Hard per-role daily spend guard (3 anchored + 2 blind x 32 calls/day max).
+#: Hard per-model daily spend guard (2 anchored + 1 blind x 32 calls/day max).
 SHADOW_BUBBLE_DAILY_CAP_PER_MODEL = 32
 SHADOW_CHALLENGER_MODELS: tuple[tuple[str, str], ...] = (
     ("claude_haiku", OPENROUTER_CLAUDE_HAIKU_MODEL_ID),
     ("gpt_luna", OPENROUTER_GPT_LUNA_MODEL_ID),
-    ("deepseek_v41_flash", OPENROUTER_DEEPSEEK_MODEL_ID),
 )
 #: Blind independent challengers: same router/model, no Layer-1 anchor shown.
 BLIND_SHADOW_CHALLENGER_MODELS: tuple[tuple[str, str], ...] = (
     ("claude_haiku_blind", OPENROUTER_CLAUDE_HAIKU_MODEL_ID),
-    ("deepseek_v41_flash_blind", OPENROUTER_DEEPSEEK_MODEL_ID),
 )
 BLIND_SHADOW_CHALLENGER_ROLES: tuple[str, ...] = tuple(
     role for role, _model in BLIND_SHADOW_CHALLENGER_MODELS

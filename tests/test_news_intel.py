@@ -2425,7 +2425,7 @@ class NewsIntelPhase4FHardeningTests(unittest.TestCase):
             self.assertEqual(score_60m["hits"], 1)
             self.assertEqual(score_60m["hit_pct"], 100.0)
 
-    def test_xau_second_opinion_defaults_to_deepseek_reasoning_off(self) -> None:
+    def test_xau_second_opinion_defaults_to_claude_haiku_low_effort(self) -> None:
         from unittest import mock
 
         from core.market_intelligence import xau_cloud_strategist as xau_mod
@@ -2460,31 +2460,33 @@ class NewsIntelPhase4FHardeningTests(unittest.TestCase):
             )
 
         with mock.patch.object(xau_mod, "call_openrouter_json", side_effect=fake_openrouter):
-            verdict_ds, _tokens_ds, err_ds = xau_mod._call_xau_second_opinion(
+            verdict_default, _tokens_d, err_d = xau_mod._call_xau_second_opinion(
                 {"spot_xau_usd": 3780.0},
                 {"bias_60m": "NEUTRAL", "bias_240m": "NEUTRAL"},
                 api_key="test-openrouter-key",
             )
-            verdict_hk, _tokens_hk, err_hk = xau_mod._call_xau_second_opinion(
+            verdict_luna, _tokens_l, err_l = xau_mod._call_xau_second_opinion(
                 {"spot_xau_usd": 3780.0},
                 {"bias_60m": "NEUTRAL", "bias_240m": "NEUTRAL"},
                 api_key="test-openrouter-key",
-                model_id=xau_mod.OPENROUTER_CLAUDE_HAIKU_MODEL_ID,
+                model_id=xau_mod.llm_router.OPENROUTER_GPT_LUNA_MODEL_ID
+                if hasattr(xau_mod, "llm_router")
+                else "openai/gpt-6-luna",
             )
 
-        self.assertIsNone(err_ds)
-        self.assertIsNone(err_hk)
-        self.assertEqual(verdict_ds["model_id"], "deepseek/deepseek-v4.1-flash-1214")
-        self.assertEqual(verdict_hk["model_id"], "anthropic/claude-haiku-5.5")
+        self.assertIsNone(err_d)
+        self.assertIsNone(err_l)
+        self.assertEqual(verdict_default["model_id"], "anthropic/claude-haiku-5.5")
+        self.assertEqual(verdict_luna["model_id"], "openai/gpt-6-luna")
         self.assertEqual(
             calls,
             [
-                ("deepseek/deepseek-v4.1-flash-1214", "none"),
                 ("anthropic/claude-haiku-5.5", "low"),
+                ("openai/gpt-6-luna", "low"),
             ],
         )
 
-    def test_xau_second_opinion_falls_back_to_haiku_when_deepseek_errors(self) -> None:
+    def test_xau_second_opinion_records_single_haiku_call(self) -> None:
         from datetime import datetime, timezone
         from unittest import mock
 
@@ -2505,8 +2507,6 @@ class NewsIntelPhase4FHardeningTests(unittest.TestCase):
             reasoning_effort="low",
         ):
             calls.append((model_id, reasoning_effort))
-            if "deepseek" in model_id:
-                return None, {"prompt_tokens": 450}, "http_502: upstream error"
             return (
                 {
                     "second_bias_60m": "BEARISH",
@@ -2577,13 +2577,7 @@ class NewsIntelPhase4FHardeningTests(unittest.TestCase):
                 )
 
             self.assertEqual(dash["last_cycle"]["second_opinion"], "OK:CONFLICT")
-            self.assertEqual(
-                calls,
-                [
-                    ("deepseek/deepseek-v4.1-flash-1214", "none"),
-                    ("anthropic/claude-haiku-5.5", "low"),
-                ],
-            )
+            self.assertEqual(calls, [("anthropic/claude-haiku-5.5", "low")])
             conn = sqlite3.connect(str(news_db))
             conn.row_factory = sqlite3.Row
             try:
@@ -2601,7 +2595,6 @@ class NewsIntelPhase4FHardeningTests(unittest.TestCase):
                 [(str(r["model_id"]), str(r["status"])) for r in usage_rows],
                 [
                     (xau_mod.XAU_NEON_MODEL_ID, "OK"),
-                    ("deepseek/deepseek-v4.1-flash-1214", "ERROR"),
                     ("anthropic/claude-haiku-5.5", "OK"),
                 ],
             )

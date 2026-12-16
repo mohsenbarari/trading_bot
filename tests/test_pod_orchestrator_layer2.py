@@ -954,8 +954,8 @@ class CloudLayer2Tests(unittest.TestCase):
             call_fn=fake_call,
         )
         self.assertTrue(result["ai_verified"], result["rejection_reasons"])
-        self.assertEqual(result["ai_mode"], "CLOUD_DEEPSEEK_VERIFIED")
-        self.assertEqual(result["ai_model"], "deepseek/deepseek-v4.1-flash-1214")
+        self.assertEqual(result["ai_mode"], "CLOUD_GPT_LUNA_VERIFIED")
+        self.assertEqual(result["ai_model"], "openai/gpt-6-luna")
         self.assertEqual(result["provider"], "openrouter")
         self.assertEqual(result["peak_vram_mib"], 0.0)
         self.assertGreaterEqual(result["gpu_latency_ms"], 0.0)
@@ -1047,22 +1047,22 @@ class CloudLayer2Tests(unittest.TestCase):
                 snapshot,
                 provider="openrouter",
                 api_key="test-key",
-                model_id=layer2.OPENROUTER_GPT_LUNA_MODEL_ID,
+                model_id=layer2.OPENROUTER_CLAUDE_HAIKU_MODEL_ID,
             )
             layer2.request_cloud_ai_analysis(
                 snapshot["ai_prompt_payload"],
                 snapshot,
                 provider="openrouter",
                 api_key="test-key",
-                reasoning_effort="low",
+                reasoning_effort="medium",
             )
 
         self.assertEqual(
             efforts_seen,
             [
-                ("deepseek/deepseek-v4.1-flash-1214", "none"),
                 ("openai/gpt-6-luna", "low"),
-                ("deepseek/deepseek-v4.1-flash-1214", "low"),
+                ("anthropic/claude-haiku-5.5", "low"),
+                ("openai/gpt-6-luna", "medium"),
             ],
         )
 
@@ -1148,7 +1148,7 @@ class CloudLayer2Tests(unittest.TestCase):
         self.assertEqual(result["rejection_reasons"], ["gemini: missing api key"])
 
 class HybridLayer2Tests(unittest.TestCase):
-    def test_routine_tick_uses_deepseek_only(self) -> None:
+    def test_routine_tick_uses_gpt_luna_only(self) -> None:
         snapshot = _routine_snapshot()
         models_called: list[str] = []
 
@@ -1172,9 +1172,9 @@ class HybridLayer2Tests(unittest.TestCase):
             gpu_call_fn=gpu_must_not_run,
         )
         self.assertTrue(result["ai_verified"], result["rejection_reasons"])
-        self.assertEqual(result["ai_mode"], "CLOUD_DEEPSEEK_VERIFIED")
+        self.assertEqual(result["ai_mode"], "CLOUD_GPT_LUNA_VERIFIED")
         self.assertEqual(result["provider"], "openrouter")
-        self.assertEqual(models_called, ["deepseek/deepseek-v4.1-flash-1214"])
+        self.assertEqual(models_called, ["openai/gpt-6-luna"])
         self.assertEqual(len(result["cloud_usages"]), 1)
         self.assertEqual(result["cloud_usages"][0]["provider"], "openrouter")
         self.assertEqual(result["usage"]["prompt_tokens"], 950)
@@ -1364,8 +1364,8 @@ class HybridLayer2Tests(unittest.TestCase):
                 news_db_path=news_db,
             )
             self.assertTrue(result["ai_verified"], result["rejection_reasons"])
-            self.assertEqual(result["ai_mode"], "CLOUD_DEEPSEEK_VERIFIED")
-            self.assertEqual(models_called, ["deepseek/deepseek-v4.1-flash-1214"])
+            self.assertEqual(result["ai_mode"], "CLOUD_GPT_LUNA_VERIFIED")
+            self.assertEqual(models_called, ["openai/gpt-6-luna"])
             self.assertFalse(result["gemini_escalation_enabled"])
             self.assertFalse(result["gemini_budget"]["budget_available"])
 
@@ -1437,57 +1437,18 @@ class HybridLayer2FallbackTests(unittest.TestCase):
         self.assertEqual(result["ai_mode"], "GPU_AI_VERIFIED")
         self.assertEqual(len(gpu_calls), 1)
         self.assertEqual(gpu_calls[0]["ssh_host"], "local-gpu")
-        # OpenRouter primary (DeepSeek) + backup (GPT-6 Luna) + Gemini fallback were tried.
+        # OpenRouter primary plus the Gemini secondary fallback were both tried.
         self.assertEqual(
             [attempt["provider"] for attempt in result["cloud_usages"]],
-            ["openrouter", "openrouter", "gemini"],
+            ["openrouter", "gemini"],
         )
         self.assertEqual(
             [attempt["model_id"] for attempt in result["cloud_usages"]],
             [
-                "deepseek/deepseek-v4.1-flash-1214",
                 "openai/gpt-6-luna",
                 "models/gemini-4-hydrogen",
             ],
         )
-
-    def test_primary_deepseek_rejection_rescued_by_gpt_luna_backup(self) -> None:
-        snapshot = _routine_snapshot()
-        models_called: list[str] = []
-
-        def fake_cloud(*, system_prompt, user_content, api_key, model_id):
-            models_called.append(model_id)
-            if "deepseek" in model_id:
-                bad = _valid_narrative()
-                bad["headline_fa"] = "قیمت آبشده اکنون ۱۵۰,۰۰۰,۰۰۰ تومان است."
-                return bad, {"prompt_tokens": 900, "candidates_tokens": 250}, None
-            return (
-                _valid_narrative(),
-                {"prompt_tokens": 950, "candidates_tokens": 270, "thoughts_tokens": 80},
-                None,
-            )
-
-        def gpu_must_not_run(*_args, **_kwargs):
-            raise AssertionError("rescued cloud tick must not call the GPU")
-
-        result = layer2.request_hybrid_layer2_analysis(
-            snapshot["ai_prompt_payload"],
-            snapshot,
-            openrouter_api_key="test-openrouter-key",
-            gemini_api_key="test-gemini-key",
-            cloud_call_fn=fake_cloud,
-            gpu_call_fn=gpu_must_not_run,
-        )
-        self.assertTrue(result["ai_verified"], result["rejection_reasons"])
-        self.assertEqual(result["ai_mode"], "CLOUD_GPT_LUNA_VERIFIED")
-        self.assertEqual(result["ai_model"], "openai/gpt-6-luna")
-        self.assertEqual(
-            models_called,
-            ["deepseek/deepseek-v4.1-flash-1214", "openai/gpt-6-luna"],
-        )
-        self.assertEqual(len(result["cloud_usages"]), 2)
-        self.assertEqual(result["cloud_usages"][0]["ai_mode"], "CPU_FALLBACK_REJECTED")
-        self.assertTrue(result["cloud_usages"][1]["ai_verified"])
 
     def test_cloud_only_mode_never_touches_gpu(self) -> None:
         snapshot = _routine_snapshot()
@@ -1531,7 +1492,7 @@ class HybridLayer2FallbackTests(unittest.TestCase):
             enable_local_gpu_fallback=False,
         )
         enriched = layer2.apply_layer2_to_scenarios(snapshot, result)
-        self.assertEqual(enriched["ai_mode"], "CLOUD_DEEPSEEK_VERIFIED")
+        self.assertEqual(enriched["ai_mode"], "CLOUD_GPT_LUNA_VERIFIED")
         self.assertEqual(enriched["ai_verified"], 1)
         self.assertEqual(_numeric_fingerprint(enriched), before)
         cpu_headline = layer2.build_cpu_narrative_fields(snapshot)["headline_fa"]
