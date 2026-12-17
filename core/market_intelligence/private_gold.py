@@ -349,40 +349,30 @@ def filter_comparable_private_gold_physical_rows(
     blanket permission for arbitrary conditional prices.
     """
 
-    ordered = sorted(
-        rows,
-        key=lambda row: (
-            _row_datetime(row, "event_time_utc") or datetime.min.replace(tzinfo=timezone.utc),
-            int(row["id"]),
-        ),
-    )
-    accepted: list[sqlite3.Row] = []
-    normal_reference: list[sqlite3.Row] = []
-    for row in ordered:
+    parsed_rows: list[tuple[datetime, int, datetime, float, bool, sqlite3.Row]] = []
+    for row in rows:
         price = _row_price(row)
         event_time = _row_datetime(row, "event_time_utc")
         available_at = _row_datetime(row, "available_at_utc")
         if price is None or event_time is None or available_at is None:
             continue
-        if not bool(row["is_conditional"]):
-            accepted.append(row)
-            normal_reference.append(row)
+        parsed_rows.append(
+            (event_time, int(row["id"]), available_at, price, bool(row["is_conditional"]), row)
+        )
+    parsed_rows.sort(key=lambda item: (item[0], item[1]))
+    accepted: list[tuple[datetime, int, sqlite3.Row]] = []
+    normal_reference: list[tuple[datetime, datetime, float]] = []
+    for event_time, row_id, available_at, price, is_conditional, row in parsed_rows:
+        if not is_conditional:
+            accepted.append((event_time, row_id, row))
+            normal_reference.append((event_time, available_at, price))
             continue
-        references = [
-            item
-            for item in normal_reference
-            if (
-                (reference_time := _row_datetime(item, "event_time_utc")) is not None
-                and (reference_available := _row_datetime(item, "available_at_utc")) is not None
-                and reference_time <= event_time
-                and reference_available <= available_at
-                and (event_time - reference_time).total_seconds()
-                <= PRIVATE_GOLD_CONDITIONAL_REFERENCE_SECONDS
-            )
-        ]
-        reference_prices = [
-            candidate for item in references if (candidate := _row_price(item)) is not None
-        ]
+        reference_prices: list[float] = []
+        for ref_event_time, ref_available_at, ref_price in reversed(normal_reference):
+            if (event_time - ref_event_time).total_seconds() > PRIVATE_GOLD_CONDITIONAL_REFERENCE_SECONDS:
+                break
+            if ref_event_time <= event_time and ref_available_at <= available_at:
+                reference_prices.append(ref_price)
         if len(reference_prices) < PRIVATE_GOLD_CONDITIONAL_MIN_REFERENCE_COUNT:
             continue
         center = float(median(reference_prices))
@@ -397,15 +387,9 @@ def filter_comparable_private_gold_physical_rows(
             ),
         )
         if abs(price - center) / center <= tolerance:
-            accepted.append(row)
-    return sorted(
-        accepted,
-        key=lambda row: (
-            _row_datetime(row, "event_time_utc") or datetime.min.replace(tzinfo=timezone.utc),
-            int(row["id"]),
-        ),
-        reverse=True,
-    )
+            accepted.append((event_time, row_id, row))
+    accepted.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [item[2] for item in accepted]
 
 
 def _trade_time_and_quantity(

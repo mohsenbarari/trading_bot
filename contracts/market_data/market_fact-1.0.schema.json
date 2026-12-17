@@ -66,7 +66,9 @@
         "settlement": {
           "enum": [
             "CASH",
-            "TOMORROW"
+            "TODAY",
+            "TOMORROW",
+            "DAY_AFTER_TOMORROW"
           ],
           "title": "Settlement",
           "type": "string"
@@ -335,6 +337,7 @@
             "CASH",
             "TODAY",
             "TOMORROW",
+            "DAY_AFTER_TOMORROW",
             "SPOT",
             "UNKNOWN"
           ],
@@ -449,6 +452,7 @@
             "CASH",
             "TODAY",
             "TOMORROW",
+            "DAY_AFTER_TOMORROW",
             "SPOT",
             "UNKNOWN"
           ],

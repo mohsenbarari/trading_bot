@@ -771,7 +771,7 @@ class Stage10SnapshotTests(unittest.TestCase):
                 primary,
             )
 
-    def test_receiver_accepts_v8_then_v9_for_receiver_first_rollout(self):
+    def test_receiver_accepts_v8_v9_and_v10_for_receiver_first_rollout(self):
         previous = self._publish(feed_mode="PRIVATE_PRIMARY")
         previous["model_version"] = "coin-rate-engine-v8"
         previous["snapshot_id"] = estimator_snapshot_id(previous)
@@ -780,12 +780,17 @@ class Stage10SnapshotTests(unittest.TestCase):
         activate_private_prediction_authority(
             self.prediction_ledger, EstimatorSnapshotV2.model_validate(previous)
         )
+        v9_snapshot = self._publish("2026-08-26T05:00:10Z", feed_mode="PRIVATE_PRIMARY")
+        v9_snapshot["model_version"] = "coin-rate-engine-v9"
+        v9_snapshot["snapshot_id"] = estimator_snapshot_id(v9_snapshot)
+        status, response = self._apply_web(v9_snapshot, allow_private_primary=True)
+        self.assertEqual((status, response["status"]), (200, "ACK"))
         current = self._publish("2026-08-26T05:00:11Z", feed_mode="PRIVATE_PRIMARY")
-        self.assertEqual(current["model_version"], "coin-rate-engine-v9")
+        self.assertEqual(current["model_version"], "coin-rate-engine-v10")
         status, response = self._apply_web(current, allow_private_primary=True)
         self.assertEqual((status, response["status"]), (200, "ACK"))
         published = json.loads((self.web_root / "latest-private-primary.json").read_text())
-        self.assertEqual(published["snapshot"]["model_version"], "coin-rate-engine-v9")
+        self.assertEqual(published["snapshot"]["model_version"], "coin-rate-engine-v10")
         with sqlite3.connect(self.prediction_ledger) as ledger:
             self.assertEqual(ledger.execute(
                 "SELECT active_epoch FROM coin_estimate_prediction_authority"
@@ -798,7 +803,7 @@ class Stage10SnapshotTests(unittest.TestCase):
         with sqlite3.connect(self.prediction_ledger) as ledger:
             self.assertEqual(ledger.execute(
                 "SELECT active_epoch FROM coin_estimate_prediction_authority"
-            ).fetchone()[0], "PRIVATE_PRIMARY:coin-rate-engine-v9")
+            ).fetchone()[0], "PRIVATE_PRIMARY:coin-rate-engine-v10")
 
     def test_receiver_rejects_future_and_incompatible_model_before_effects(self):
         future = self._publish()

@@ -290,6 +290,26 @@ class MarketPrivatePipelineContractTests(unittest.TestCase):
         legacy["rates"][0]["unit"] = "TOMAN_PER_COIN"
         EstimatorSnapshotV1.model_validate(legacy)
 
+    def test_coin_offer_payload_supports_four_level_settlement_and_estimator_stays_two_level(self):
+        base_fact = fixture("market_fact.json")
+        for term in ("CASH", "TODAY", "TOMORROW", "DAY_AFTER_TOMORROW"):
+            mutated = copy.deepcopy(base_fact)
+            mutated["payload"]["settlement"] = term
+            mutated["payload_hash"] = content_hash(mutated["payload"])
+            validated = MarketFactV1.model_validate(mutated)
+            self.assertEqual(validated.payload.settlement, term)
+
+        invalid_fact = copy.deepcopy(base_fact)
+        invalid_fact["payload"]["settlement"] = "NEXT_YEAR"
+        invalid_fact["payload_hash"] = content_hash(invalid_fact["payload"])
+        with self.assertRaises(ValidationError):
+            MarketFactV1.model_validate(invalid_fact)
+
+        snap = estimator_snapshot_fixture()
+        snap["rates"][0]["settlement"] = "TODAY"
+        with self.assertRaises(ValidationError):
+            EstimatorSnapshotV2.model_validate(snap)
+
 
 if __name__ == "__main__":
     unittest.main()

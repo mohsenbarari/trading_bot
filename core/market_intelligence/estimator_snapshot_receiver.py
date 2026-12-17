@@ -17,7 +17,10 @@ from typing import Callable, Mapping, Sequence
 from pydantic import ValidationError
 
 from .coin_prediction_anchors import PREDICTION_AUTHORITY_BASELINE_EPOCH
-from .coin_rate_engine import COIN_RATE_ENGINE_VERSION
+from .coin_rate_engine import (
+    COIN_RATE_ENGINE_VERSION,
+    SUPPORTED_COIN_RATE_ENGINE_VERSIONS,
+)
 from .private_pipeline_contracts import (
     EstimatorSnapshotV1,
     EstimatorSnapshotV2,
@@ -27,11 +30,8 @@ from .private_pipeline_contracts import (
 
 
 SNAPSHOT_RECEIVER_SCHEMA = "estimator_snapshot_receiver/1.0"
-# The V2 wire contract is unchanged by the v9 source-selection correction.
-# Deploy the reader first and retain v8 support for an exact producer rollback.
-SUPPORTED_COIN_RATE_ENGINE_VERSIONS = frozenset(
-    {"coin-rate-engine-v8", COIN_RATE_ENGINE_VERSION}
-)
+# The V2 wire contract is unchanged across v8/v9/v10 model upgrades.
+# Deploy the reader first and retain prior support for exact rolling rollout.
 DEFAULT_STALE_AFTER_SECONDS = 30
 MAXIMUM_RECEIVE_AGE_SECONDS = 60
 PREDICTION_LEDGER_RETENTION = timedelta(hours=24)

@@ -27,16 +27,16 @@ class CoinRateEngineTests(unittest.TestCase):
         self.connection.close()
         self.tempdir.cleanup()
 
-    def add(self, key: str, *, instrument: str, price: int, unit: str, at: str, settlement: str, form: str, event_type: str = "QUOTE", is_conditional: bool = False, source_code: str = "TEST_RATE") -> None:
+    def add(self, key: str, *, instrument: str, price: int, unit: str, at: str, settlement: str, form: str, event_type: str = "QUOTE", is_conditional: bool = False, source_code: str = "TEST_RATE", side: str = "MID", attributes: dict[str, object] | None = None) -> None:
         event_key = derive_event_key("rate-engine", key)
         upsert_observation(
             self.connection,
             MarketObservation(
                 event_key=event_key, source_code=source_code, source_family="MANUAL_REVIEW",
                 event_time_utc=at, available_at_utc=at, instrument=instrument, market_label="TEST_RATE",
-                settlement_term=settlement, trade_form=form, event_type=event_type, side="MID",
+                settlement_term=settlement, trade_form=form, event_type=event_type, side=side,
                 price=Decimal(price), price_unit=unit, quantity=None, quantity_unit=None,
-                is_conditional=is_conditional,
+                is_conditional=is_conditional, attributes=attributes or {},
             ),
         )
         self.connection.execute(
@@ -618,10 +618,152 @@ class CoinRateEngineTests(unittest.TestCase):
         self.add("herat-now", instrument="USD_HERAT", price=102_000, unit="TOMAN_PER_USD", at="2026-08-04T10:09:30Z", settlement="TOMORROW", form="PAPER_NORMAL")
         self.connection.commit()
         imam = self.rate("IMAM", "TOMORROW")
-        self.assertEqual(imam.estimated_project_price, 189_700)
+        self.assertEqual(imam.estimated_project_price, 188_750)
         self.assertEqual(imam.herat_source, "HERAT_PAPER_TOMORROW")
         self.assertIn("HERAT_BASIS_BRIDGE", imam.method)
         self.assertGreater(imam.herat_basis_relative, 0.01)
+
+    def test_private_paper_minute_survives_lag_up_to_300s_while_raw_paper_expires_at_180s(self) -> None:
+        self.add("pm", instrument="MELTED_GOLD_PRIVATE", price=81_000_000, unit="TOMAN_PER_MESGHAL_750", at="2026-08-04T10:05:30Z", settlement="TOMORROW", form="PAPER_NORMAL", source_code="PRIVATE_GOLD_PAPER_MINUTE")
+        self.add("imam", instrument="COIN_IMAM", price=186_900, unit="PROJECT_THOUSAND_TOMAN", at="2026-08-04T10:05:40Z", settlement="TOMORROW", form="PHYSICAL", event_type="TRADE")
+        self.connection.commit()
+        # 270s after 10:05:30Z -> still valid for PRIVATE_GOLD_PAPER_MINUTE (<300s)
+        valid = self.rate_at("IMAM", "TOMORROW", at="2026-08-04T10:10:00Z")
+        self.assertEqual((valid.status, valid.underlying_source), ("ESTIMATED", "PRIVATE_PAPER_TOMORROW"))
+        # 301s after 10:05:30Z -> expires
+        expired = self.rate_at("IMAM", "TOMORROW", at="2026-08-04T10:10:31Z")
+        self.assertEqual((expired.status, expired.reason), ("NO_DATA", "NO_FRESH_MELTED"))
+
+        # Raw non-minute PAPER_NORMAL still expires at 181s
+        self.add("raw-paper", instrument="MELTED_GOLD_PRIVATE", price=81_000_000, unit="TOMAN_PER_MESGHAL_750", at="2026-08-05T10:06:59Z", settlement="TOMORROW", form="PAPER_NORMAL", source_code="PRIVATE_GOLD_CHANNEL")
+        self.connection.commit()
+        raw_expired = self.rate_at("BAHAR", "TOMORROW", at="2026-08-05T10:10:00Z")
+        self.assertEqual((raw_expired.status, raw_expired.reason), ("NO_DATA", "NO_FRESH_MELTED"))
+
+    def test_four_level_settlement_routes_today_to_cash_and_isolates_day_after_tomorrow(self) -> None:
+        self.add("g-today", instrument="MELTED_GOLD_PRIVATE", price=80_000_000, unit="TOMAN_PER_MESGHAL_750", at="2026-08-04T10:09:00Z", settlement="TODAY", form="PHYSICAL")
+        self.add("g-tom", instrument="MELTED_GOLD_PRIVATE", price=80_000_000, unit="TOMAN_PER_MESGHAL_750", at="2026-08-04T10:09:00Z", settlement="TOMORROW", form="PHYSICAL")
+        self.add("imam-today", instrument="COIN_IMAM", price=185_000, unit="PROJECT_THOUSAND_TOMAN", at="2026-08-04T10:09:10Z", settlement="TODAY", form="PHYSICAL", event_type="TRADE", source_code="GROUP_2")
+        self.add("imam-dat", instrument="COIN_IMAM", price=195_000, unit="PROJECT_THOUSAND_TOMAN", at="2026-08-04T10:09:20Z", settlement="DAY_AFTER_TOMORROW", form="PHYSICAL", event_type="TRADE", source_code="GROUP_2")
+        self.connection.commit()
+
+        cash = self.rate("IMAM", "CASH")
+        tom = self.rate("IMAM", "TOMORROW")
+        self.assertEqual((cash.status, cash.estimated_project_price), ("ESTIMATED", 185_000))
+        self.assertEqual((tom.status, tom.reason), ("NO_DATA", "NO_SAFE_SAME_COMMODITY_ANCHOR"))
+
+    def test_cross_settlement_tomorrow_to_cash_bridges_missing_and_stale_cash_only(self) -> None:
+        # Build 4 causal TOMORROW/CASH IMAM pairs + fresh TOMORROW trade + gold
+        for idx, day in enumerate(("01", "02", "03", "04"), start=1):
+            ts_c = f"2026-08-{day}T10:01:00Z"
+            ts_t = f"2026-08-{day}T10:02:00Z"
+            self.add(f"g-t-{idx}", instrument="MELTED_GOLD_PRIVATE", price=80_000_000, unit="TOMAN_PER_MESGHAL_750", at=ts_c, settlement="TODAY", form="PHYSICAL")
+            self.add(f"g-m-{idx}", instrument="MELTED_GOLD_PRIVATE", price=80_400_000, unit="TOMAN_PER_MESGHAL_750", at=ts_t, settlement="TOMORROW", form="PHYSICAL")
+            self.add(f"i-c-{idx}", instrument="COIN_IMAM", price=185_000, unit="PROJECT_THOUSAND_TOMAN", at=ts_c, settlement="CASH", form="PHYSICAL", event_type="TRADE")
+            if idx < 4:
+                self.add(f"i-t-{idx}", instrument="COIN_IMAM", price=186_850, unit="PROJECT_THOUSAND_TOMAN", at=ts_t, settlement="TOMORROW", form="PHYSICAL", event_type="TRADE")
+        # At day 04 10:05 only TOMORROW trades at 188,850 while gold is unchanged -> CASH anchor from 10:01 (4m) is still fresh!
+        self.add("g-t-now", instrument="MELTED_GOLD_PRIVATE", price=80_000_000, unit="TOMAN_PER_MESGHAL_750", at="2026-08-04T10:04:30Z", settlement="TODAY", form="PHYSICAL")
+        self.add("g-m-now", instrument="MELTED_GOLD_PRIVATE", price=80_400_000, unit="TOMAN_PER_MESGHAL_750", at="2026-08-04T10:04:30Z", settlement="TOMORROW", form="PHYSICAL")
+        self.add("i-t-now", instrument="COIN_IMAM", price=188_850, unit="PROJECT_THOUSAND_TOMAN", at="2026-08-04T10:04:40Z", settlement="TOMORROW", form="PHYSICAL", event_type="TRADE")
+        self.connection.commit()
+
+        # When CASH anchor is 4m old (< 15m), CASH stays anchored at 185,000 without TOMORROW leakage
+        fresh_cash = self.rate_at("IMAM", "CASH", at="2026-08-04T10:05:00Z")
+        self.assertEqual(fresh_cash.estimated_project_price, 185_000)
+
+        # At day 04 10:25 CASH anchor from 10:01 is 24m old (> 15m) -> blends smoothly toward TOMORROW - 1% carry
+        self.add("g-t-later", instrument="MELTED_GOLD_PRIVATE", price=80_000_000, unit="TOMAN_PER_MESGHAL_750", at="2026-08-04T10:24:30Z", settlement="TODAY", form="PHYSICAL")
+        self.add("g-m-later", instrument="MELTED_GOLD_PRIVATE", price=80_400_000, unit="TOMAN_PER_MESGHAL_750", at="2026-08-04T10:24:30Z", settlement="TOMORROW", form="PHYSICAL")
+        self.add("i-t-later", instrument="COIN_IMAM", price=190_000, unit="PROJECT_THOUSAND_TOMAN", at="2026-08-04T10:24:40Z", settlement="TOMORROW", form="PHYSICAL", event_type="TRADE")
+        self.connection.commit()
+        stale_cash = self.rate_at("IMAM", "CASH", at="2026-08-04T10:25:00Z")
+        self.assertGreater(stale_cash.estimated_project_price, 185_200)
+        self.assertLess(stale_cash.estimated_project_price, 188_500)
+
+    def test_post_trade_one_sided_crossing_shifts_and_passive_bid_does_not(self) -> None:
+        self.add("gold", instrument="MELTED_GOLD_PRIVATE", price=80_000_000, unit="TOMAN_PER_MESGHAL_750", at="2026-08-04T10:08:00Z", settlement="TOMORROW", form="PHYSICAL")
+        self.add("trade", instrument="COIN_IMAM", price=187_000, unit="PROJECT_THOUSAND_TOMAN", at="2026-08-04T10:08:10Z", settlement="TOMORROW", form="PHYSICAL", event_type="TRADE", source_code="GROUP_2")
+        self.add("higher-bid", instrument="COIN_IMAM", price=188_000, unit="PROJECT_THOUSAND_TOMAN", at="2026-08-04T10:09:10Z", settlement="TOMORROW", form="PHYSICAL", event_type="OFFER", side="BUY", source_code="GROUP_2")
+        self.connection.commit()
+        shifted = self.rate("IMAM", "TOMORROW")
+        self.assertGreater(shifted.estimated_project_price, 187_200)
+
+        # Passive bid BELOW the last trade must NOT drag the trade down
+        self.add("gold-2", instrument="MELTED_GOLD_PRIVATE", price=80_000_000, unit="TOMAN_PER_MESGHAL_750", at="2026-08-05T10:08:00Z", settlement="TOMORROW", form="PHYSICAL")
+        self.add("trade-2", instrument="COIN_IMAM", price=187_000, unit="PROJECT_THOUSAND_TOMAN", at="2026-08-05T10:08:10Z", settlement="TOMORROW", form="PHYSICAL", event_type="TRADE", source_code="GROUP_2")
+        self.add("passive-bid", instrument="COIN_IMAM", price=186_200, unit="PROJECT_THOUSAND_TOMAN", at="2026-08-05T10:09:10Z", settlement="TOMORROW", form="PHYSICAL", event_type="OFFER", side="BUY", source_code="GROUP_2")
+        self.connection.commit()
+        unshifted = self.rate_at("IMAM", "TOMORROW", at="2026-08-05T10:10:00Z")
+        self.assertEqual(unshifted.estimated_project_price, 187_000)
+
+    def test_low_severity_conditional_fallback_only_when_unconditional_stale_and_blocks_high_severity(self) -> None:
+        self.add("gold", instrument="MELTED_GOLD_PRIVATE", price=80_000_000, unit="TOMAN_PER_MESGHAL_750", at="2026-08-04T10:09:00Z", settlement="TOMORROW", form="PHYSICAL")
+        self.add(
+            "high-sev-offer",
+            instrument="COIN_IMAM",
+            price=180_000,
+            unit="PROJECT_THOUSAND_TOMAN",
+            at="2026-08-04T10:09:30Z",
+            settlement="TOMORROW",
+            form="PHYSICAL",
+            event_type="OFFER",
+            is_conditional=True,
+            source_code="GROUP_2",
+            attributes={"condition_severity_score": 80, "quality_reason_codes": ["CONDITIONAL_MARKET_FACT", "CONDITION_SEVERITY_HIGH"]},
+        )
+        self.add(
+            "untagged-cond-offer",
+            instrument="COIN_IMAM",
+            price=181_000,
+            unit="PROJECT_THOUSAND_TOMAN",
+            at="2026-08-04T10:09:35Z",
+            settlement="TOMORROW",
+            form="PHYSICAL",
+            event_type="OFFER",
+            is_conditional=True,
+            source_code="GROUP_2",
+        )
+        self.connection.commit()
+        abstained = self.rate("IMAM", "TOMORROW")
+        self.assertEqual((abstained.status, abstained.reason), ("NO_DATA", "NO_SAFE_SAME_COMMODITY_ANCHOR"))
+
+        self.add(
+            "low-sev-offer",
+            instrument="COIN_IMAM",
+            price=187_500,
+            unit="PROJECT_THOUSAND_TOMAN",
+            at="2026-08-04T10:09:40Z",
+            settlement="TOMORROW",
+            form="PHYSICAL",
+            event_type="OFFER",
+            is_conditional=True,
+            source_code="GROUP_2",
+            attributes={"condition_severity_score": 25, "quality_reason_codes": ["CONDITIONAL_MARKET_FACT", "CONDITION_SEVERITY_LOW"]},
+        )
+        self.connection.commit()
+        recovered = self.rate("IMAM", "TOMORROW")
+        self.assertEqual((recovered.status, recovered.estimated_project_price), ("ESTIMATED", 187_500))
+
+    def test_one_gram_outlier_shrinkage_and_wider_band_vs_imam(self) -> None:
+        self.add("gold-early", instrument="MELTED_GOLD_PRIVATE", price=80_000_000, unit="TOMAN_PER_MESGHAL_750", at="2026-08-04T05:59:00Z", settlement="TOMORROW", form="PHYSICAL")
+        self.add("gold-6", instrument="MELTED_GOLD_PRIVATE", price=80_000_000, unit="TOMAN_PER_MESGHAL_750", at="2026-08-04T06:59:00Z", settlement="TOMORROW", form="PHYSICAL")
+        self.add("gold-7", instrument="MELTED_GOLD_PRIVATE", price=80_000_000, unit="TOMAN_PER_MESGHAL_750", at="2026-08-04T07:59:00Z", settlement="TOMORROW", form="PHYSICAL")
+        self.add("gold", instrument="MELTED_GOLD_PRIVATE", price=80_000_000, unit="TOMAN_PER_MESGHAL_750", at="2026-08-04T10:09:00Z", settlement="TOMORROW", form="PHYSICAL")
+        self.add("imam", instrument="COIN_IMAM", price=187_000, unit="PROJECT_THOUSAND_TOMAN", at="2026-08-04T10:09:10Z", settlement="TOMORROW", form="PHYSICAL", event_type="TRADE", source_code="GROUP_2")
+        self.add("g1", instrument="COIN_ONE_GRAM", price=34_500, unit="PROJECT_THOUSAND_TOMAN", at="2026-08-04T06:00:00Z", settlement="TOMORROW", form="PHYSICAL", event_type="OFFER", side="SELL", source_code="GROUP_2")
+        self.add("g2", instrument="COIN_ONE_GRAM", price=34_000, unit="PROJECT_THOUSAND_TOMAN", at="2026-08-04T07:00:00Z", settlement="TOMORROW", form="PHYSICAL", event_type="OFFER", side="BUY", source_code="GROUP_2")
+        self.add("g3", instrument="COIN_ONE_GRAM", price=34_400, unit="PROJECT_THOUSAND_TOMAN", at="2026-08-04T08:00:00Z", settlement="TOMORROW", form="PHYSICAL", event_type="OFFER", side="SELL", source_code="GROUP_2")
+        self.add("g4-lowball", instrument="COIN_ONE_GRAM", price=25_000, unit="PROJECT_THOUSAND_TOMAN", at="2026-08-04T10:09:20Z", settlement="TOMORROW", form="PHYSICAL", event_type="OFFER", side="BUY", source_code="GROUP_2")
+        self.connection.commit()
+
+        imam = self.rate("IMAM", "TOMORROW")
+        one_gram = self.rate("ONE_GRAM", "TOMORROW")
+        self.assertGreater(one_gram.estimated_project_price, 33_500)
+        imam_rel_w = (imam.upper_project_price - imam.lower_project_price) / imam.estimated_project_price
+        one_gram_rel_w = (one_gram.upper_project_price - one_gram.lower_project_price) / one_gram.estimated_project_price
+        self.assertLess(imam_rel_w, 0.012)
+        self.assertGreater(one_gram_rel_w, 0.05)
 
     def test_herat_bridge_never_mixes_anchor_and_current_forms(self) -> None:
         self.add("gold-old", instrument="MELTED_GOLD_PRIVATE", price=80_300_000, unit="TOMAN_PER_MESGHAL_750", at="2026-08-04T10:00:00Z", settlement="TOMORROW", form="PAPER_NORMAL")

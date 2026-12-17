@@ -18,7 +18,10 @@ from pathlib import Path
 import stat
 from typing import Any, Callable, Mapping
 
-from .coin_rate_engine import COIN_RATE_ENGINE_VERSION
+from .coin_rate_engine import (
+    COIN_RATE_ENGINE_VERSION,
+    SUPPORTED_COIN_RATE_ENGINE_VERSIONS,
+)
 from .market_contracts import MARKET_STORE_CONTRACT_VERSION, normalize_utc
 from .market_snapshot import (
     AtomicMarketSnapshotProvider,
@@ -410,7 +413,7 @@ class ProductSnapshotReader:
             or document.get("snapshot_version") != snapshot.snapshot_version
         ):
             raise ProductSnapshotUnavailable("PRIVATE_WEB_VIEW_IDENTITY_MISMATCH")
-        if snapshot.model_version != COIN_RATE_ENGINE_VERSION:
+        if snapshot.model_version not in SUPPORTED_COIN_RATE_ENGINE_VERSIONS:
             raise ProductSnapshotUnavailable("PRIVATE_SNAPSHOT_MODEL_VERSION_INVALID")
         if snapshot.status == "FAILURE":
             raise ProductSnapshotUnavailable("PRIVATE_SNAPSHOT_FAILURE")

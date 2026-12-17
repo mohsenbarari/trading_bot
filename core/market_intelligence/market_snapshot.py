@@ -23,6 +23,7 @@ from typing import Any, Iterable, Mapping, Sequence
 from .coin_rate_engine import (
     COIN_RATE_ENGINE_VERSION,
     COIN_SPECS,
+    SUPPORTED_COIN_RATE_ENGINE_VERSIONS,
     _TRADE_PREFERENCE_MAX_LAG_SECONDS as HIGH_CONFIDENCE_ANCHOR_MAX_AGE_SECONDS,
     build_coin_rate_estimates,
 )
@@ -733,7 +734,7 @@ def validate_market_snapshot(snapshot: Mapping[str, Any]) -> None:
 def _validate_coin_rates(rates: Mapping[str, Any]) -> None:
     """Reject malformed estimates before an atomic artifact can expose them."""
 
-    if str(rates.get("engine_version") or "") != COIN_RATE_ENGINE_VERSION:
+    if str(rates.get("engine_version") or "") not in SUPPORTED_COIN_RATE_ENGINE_VERSIONS:
         raise MarketSnapshotError("snapshot_rate_engine_version_invalid")
     items = rates.get("items")
     if not isinstance(items, list) or len(items) != len(COIN_SPECS) * 2:

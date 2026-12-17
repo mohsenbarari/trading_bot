@@ -339,6 +339,30 @@ class PrivateGoldMinuteAggregationTests(unittest.TestCase):
                 available_at_utc="2026-08-04T10:00:30Z",
             )
 
+    def test_comparable_physical_filter_handles_unsorted_future_availability_and_outliers(self) -> None:
+        import sqlite3
+        from core.market_intelligence.private_gold import filter_comparable_private_gold_physical_rows
+
+        con = sqlite3.connect(":memory:")
+        con.row_factory = sqlite3.Row
+        con.execute(
+            "CREATE TABLE r (id INTEGER PRIMARY KEY, event_time_utc TEXT, available_at_utc TEXT, price_num REAL, is_conditional INTEGER)"
+        )
+        rows_data = [
+            (10, "2026-08-04T10:00:20Z", "2026-08-04T10:00:20Z", 80_220_000.0, 1),  # comparable
+            (11, "2026-08-04T10:00:25Z", "2026-08-04T10:00:25Z", 84_000_000.0, 1),  # outlier rejected
+            (12, "2026-08-04T10:00:15Z", "2026-08-04T10:00:15Z", 80_210_000.0, 1),  # normal references arrive later in input order!
+            (1, "2026-08-04T10:00:00Z", "2026-08-04T10:00:00Z", 80_200_000.0, 0),
+            (2, "2026-08-04T10:00:05Z", "2026-08-04T10:00:05Z", 80_205_000.0, 0),
+            (3, "2026-08-04T10:00:10Z", "2026-08-04T10:05:00Z", 80_205_000.0, 0),  # future availability relative to cond!
+            (99, "bad-ts", "2026-08-04T10:00:00Z", 80_200_000.0, 0),
+        ]
+        con.executemany("INSERT INTO r VALUES (?,?,?,?,?)", rows_data)
+        raw_rows = con.execute("SELECT * FROM r ORDER BY id DESC").fetchall()
+        filtered = filter_comparable_private_gold_physical_rows(raw_rows)
+        self.assertEqual([int(row["id"]) for row in filtered], [10, 12, 3, 2, 1])
+        con.close()
+
 
 if __name__ == "__main__":
     unittest.main()

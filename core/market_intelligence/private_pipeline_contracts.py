@@ -61,7 +61,7 @@ HIGH_CONFIDENCE_ANCHOR_MAX_AGE_SECONDS = 5 * 60
 
 QualityState = Literal["ELIGIBLE", "REVIEW", "REJECTED", "AUDIT_ONLY"]
 Side = Literal["BUY", "SELL", "MID", "UNKNOWN"]
-Settlement = Literal["CASH", "TODAY", "TOMORROW", "SPOT", "UNKNOWN"]
+Settlement = Literal["CASH", "TODAY", "TOMORROW", "DAY_AFTER_TOMORROW", "SPOT", "UNKNOWN"]
 TradeForm = Literal[
     "PHYSICAL",
     "PAPER_NORMAL",
@@ -259,7 +259,7 @@ class CoinOfferPayload(QuantityFields):
     group_code: Literal[1, 2]
     instrument: Code
     side: Literal["BUY", "SELL"]
-    settlement: Literal["CASH", "TOMORROW"]
+    settlement: Literal["CASH", "TODAY", "TOMORROW", "DAY_AFTER_TOMORROW"]
     trade_form: TradeForm
     offered_price_value: DecimalText
     price_unit: Literal["PROJECT_THOUSAND_TOMAN", "TOMAN_PER_COIN"]

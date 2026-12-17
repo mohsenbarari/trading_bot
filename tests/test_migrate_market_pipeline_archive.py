@@ -76,8 +76,8 @@ class MigrateMarketPipelineArchiveTests(unittest.TestCase):
         )
         migration_outputs = iter(
             (
-                '{"status":"applied","version":3,"table_count":28}',
-                '{"status":"already_current","version":3,"table_count":28}',
+                '{"status":"applied","version":4,"table_count":28}',
+                '{"status":"already_current","version":4,"table_count":28}',
             )
         )
 
@@ -86,7 +86,7 @@ class MigrateMarketPipelineArchiveTests(unittest.TestCase):
                 return next(migration_outputs)
             sql = arguments[-1]
             if "string_agg" in sql:
-                return "1,2,3"
+                return "1,2,3,4"
             if "information_schema.tables" in sql:
                 return "28"
             if "market_facts" in sql:
@@ -201,8 +201,8 @@ class MigrateMarketPipelineArchiveTests(unittest.TestCase):
 
         migration_outputs = iter(
             (
-                '{"status":"applied","version":3,"table_count":28}',
-                '{"status":"already_current","version":3,"table_count":28}',
+                '{"status":"applied","version":4,"table_count":28}',
+                '{"status":"already_current","version":4,"table_count":28}',
             )
         )
 
@@ -212,7 +212,7 @@ class MigrateMarketPipelineArchiveTests(unittest.TestCase):
                 return next(migration_outputs)
             sql = arguments[-1]
             if "string_agg" in sql:
-                return "1,2,3"
+                return "1,2,3,4"
             if "information_schema.tables" in sql:
                 return "28"
             if "market_facts" in sql:
@@ -275,7 +275,7 @@ class MigrateMarketPipelineArchiveTests(unittest.TestCase):
     def test_invalid_second_pass_is_rejected(self) -> None:
         with self.assertRaisesRegex(migration.MigrationError, "contract_invalid"):
             migration._migration_result(
-                '{"status":"applied","version":3,"table_count":28}', second=True
+                '{"status":"applied","version":4,"table_count":28}', second=True
             )
 
     def test_complete_remote_receipt_recovers_after_journal_lag(self) -> None:
@@ -287,7 +287,7 @@ class MigrateMarketPipelineArchiveTests(unittest.TestCase):
         migration._atomic_json(self.journal, journal)
 
         def query(_container: str, _user: str, _database: str, sql: str) -> str:
-            return "1,2,3" if "string_agg" in sql else "9"
+            return "1,2,3,4" if "string_agg" in sql else "9"
 
         with (
             mock.patch.object(migration.backup, "validate_release_env", return_value=_values()),

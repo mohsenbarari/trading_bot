@@ -14,7 +14,11 @@ from core.pack_commodities import (
     PACK_COMMODITY_NAME_BY_CODE,
 )
 
-from .coin_rate_engine import COIN_RATE_ENGINE_VERSION, COIN_SPECS
+from .coin_rate_engine import (
+    COIN_RATE_ENGINE_VERSION,
+    COIN_SPECS,
+    SUPPORTED_COIN_RATE_ENGINE_VERSIONS,
+)
 from .market_contracts import normalize_utc
 from .market_snapshot import AtomicMarketSnapshotProvider, MarketSnapshotUnavailable, validate_market_snapshot
 from .product_snapshot_reader import (
@@ -153,7 +157,10 @@ def infer_coin_commodity(
     except Exception:
         return _abstain(settlement, "SNAPSHOT_INVALID")
     rates = snapshot.get("rates")
-    if not isinstance(rates, Mapping) or str(rates.get("engine_version") or "") != COIN_RATE_ENGINE_VERSION:
+    if (
+        not isinstance(rates, Mapping)
+        or str(rates.get("engine_version") or "") not in SUPPORTED_COIN_RATE_ENGINE_VERSIONS
+    ):
         return _abstain(settlement, "SNAPSHOT_NOT_RATE_READY", snapshot)
     now = _utc(now_utc, name="coin_inference_now_utc")
     generated = _utc(str(snapshot.get("generated_at_utc") or ""), name="coin_inference_snapshot_generated_at_utc")

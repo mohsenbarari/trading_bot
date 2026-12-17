@@ -704,6 +704,16 @@ def _reason_codes(row: sqlite3.Row, attributes: Mapping[str, Any]) -> tuple[str,
             values.append(token)
     if bool(row["is_conditional"]):
         values.append("CONDITIONAL_MARKET_FACT")
+        severity_raw = attributes.get("condition_severity_score")
+        if isinstance(severity_raw, (int, float)) and not isinstance(severity_raw, bool):
+            severity = int(severity_raw)
+            if severity > 0:
+                if severity <= 30:
+                    values.append("CONDITION_SEVERITY_LOW")
+                elif severity <= 65:
+                    values.append("CONDITION_SEVERITY_MEDIUM")
+                else:
+                    values.append("CONDITION_SEVERITY_HIGH")
     return tuple(dict.fromkeys(values))
 
 
