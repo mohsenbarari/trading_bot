@@ -77,6 +77,7 @@ const saveError = ref<string | null>(null)
 const saveNotice = ref<string | null>(null)
 
 const logoPreviewUrl = ref<string | null>(null)
+const pendingLogoPreviewUrl = ref<string | null>(null)
 const logoBusy = ref(false)
 const logoError = ref<string | null>(null)
 const logoNotice = ref<string | null>(null)
@@ -85,6 +86,10 @@ const pendingLogoName = ref('')
 const confirmRemoveLogo = ref(false)
 const logoFileInputRef = ref<HTMLInputElement | null>(null)
 let logoController: AbortController | null = null
+
+const effectiveLogoPreviewUrl = computed(
+  () => pendingLogoPreviewUrl.value || logoPreviewUrl.value,
+)
 
 const isEdit = computed(() => props.mode === 'edit')
 const subdomainLocked = computed(() => isEdit.value && Boolean(props.storefront?.subdomain_locked))
@@ -198,6 +203,13 @@ function revokeLogoPreview() {
   }
 }
 
+function revokePendingLogoPreview() {
+  if (pendingLogoPreviewUrl.value) {
+    URL.revokeObjectURL(pendingLogoPreviewUrl.value)
+    pendingLogoPreviewUrl.value = null
+  }
+}
+
 async function loadLogoPreview() {
   logoController?.abort()
   logoController = null
@@ -251,6 +263,7 @@ function handleLogoFileChange(event: Event) {
   const file = input.files?.[0] ?? null
   pendingLogoFile.value = null
   pendingLogoName.value = ''
+  revokePendingLogoPreview()
   if (!file) return
   if (!LOGO_TYPES.includes(file.type)) {
     logoError.value = 'فقط تصویر PNG، JPEG یا WebP مجاز است.'
@@ -264,6 +277,9 @@ function handleLogoFileChange(event: Event) {
   }
   pendingLogoFile.value = file
   pendingLogoName.value = file.name
+  if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+    pendingLogoPreviewUrl.value = URL.createObjectURL(file)
+  }
 }
 
 async function submitLogoUpload() {
@@ -276,6 +292,7 @@ async function submitLogoUpload() {
     const updated = await uploadStorefrontLogo(file)
     pendingLogoFile.value = null
     pendingLogoName.value = ''
+    revokePendingLogoPreview()
     clearLogoInput()
     logoNotice.value = 'لوگو با موفقیت به‌روزرسانی شد.'
     emit('saved', updated)
@@ -295,6 +312,9 @@ async function confirmLogoRemoval() {
   try {
     const updated = await deleteStorefrontLogo()
     revokeLogoPreview()
+    revokePendingLogoPreview()
+    pendingLogoFile.value = null
+    pendingLogoName.value = ''
     clearLogoInput()
     logoNotice.value = 'لوگو حذف شد.'
     confirmRemoveLogo.value = false
@@ -374,6 +394,7 @@ onBeforeUnmount(() => {
   logoController?.abort()
   logoController = null
   revokeLogoPreview()
+  revokePendingLogoPreview()
 })
 </script>
 
@@ -484,17 +505,36 @@ onBeforeUnmount(() => {
     <AppSectionCard
       v-if="isEdit"
       title="لوگوی وب‌اپ"
-      description="تصویر مربعی یا افقی؛ حداکثر ۵ مگابایت (PNG، JPEG یا WebP)."
+      description="با هر ابعادی (مربعی، افقی یا عمودی) به‌صورت خودکار و بدون برش به آیکون استاندارد اپ تبدیل می‌شود؛ حداکثر ۵ مگابایت (PNG، JPEG یا WebP)."
     >
       <div class="branding-panel__logo">
         <div class="branding-panel__logo-preview">
           <img
-            v-if="logoPreviewUrl"
-            :src="logoPreviewUrl"
+            v-if="effectiveLogoPreviewUrl"
+            :src="effectiveLogoPreviewUrl"
             alt="لوگوی فعلی وب‌اپ"
             data-testid="logo-preview"
           />
           <ImagePlus v-else :size="28" aria-hidden="true" data-testid="logo-placeholder" />
+        </div>
+        <div
+          v-if="effectiveLogoPreviewUrl"
+          class="branding-panel__icon-masks"
+          aria-hidden="true"
+          data-testid="logo-mask-previews"
+        >
+          <div class="branding-panel__mask-item">
+            <span class="branding-panel__mask-frame branding-panel__mask-frame--squircle">
+              <img :src="effectiveLogoPreviewUrl" alt="" />
+            </span>
+            <span>آیفون / وب</span>
+          </div>
+          <div class="branding-panel__mask-item">
+            <span class="branding-panel__mask-frame branding-panel__mask-frame--circle">
+              <img :src="effectiveLogoPreviewUrl" alt="" />
+            </span>
+            <span>اندروید</span>
+          </div>
         </div>
         <div class="branding-panel__logo-actions">
           <label class="branding-panel__file-label">
@@ -720,6 +760,46 @@ onBeforeUnmount(() => {
 }
 
 .branding-panel__logo-preview img {
+  inline-size: 100%;
+  block-size: 100%;
+  object-fit: contain;
+}
+
+.branding-panel__icon-masks {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+}
+
+.branding-panel__mask-item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.25rem;
+  color: var(--md-sys-color-on-surface-variant);
+  font-size: var(--md-sys-typescale-body-small-size);
+}
+
+.branding-panel__mask-frame {
+  display: inline-flex;
+  inline-size: 48px;
+  block-size: 48px;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background: var(--md-sys-color-surface-container-high);
+}
+
+.branding-panel__mask-frame--squircle {
+  border-radius: var(--md-sys-shape-corner-medium);
+}
+
+.branding-panel__mask-frame--circle {
+  border-radius: var(--md-sys-shape-corner-full);
+}
+
+.branding-panel__mask-frame img {
   inline-size: 100%;
   block-size: 100%;
   object-fit: contain;

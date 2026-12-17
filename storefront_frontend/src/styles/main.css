@@ -128,7 +128,7 @@ a {
   width: 42px;
   height: 42px;
   border-radius: 12px;
-  background: var(--sf-primary-soft);
+  background: var(--sf-surface);
   border: 1px solid var(--sf-primary-border);
   display: grid;
   place-items: center;
@@ -139,13 +139,24 @@ a {
 .sf-brand__logo img {
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
 }
 
 .sf-brand__monogram {
   font-weight: 700;
   color: var(--sf-primary);
   font-size: 1.1rem;
+}
+
+.sf-brand__logo--hero {
+  width: 72px;
+  height: 72px;
+  border-radius: 20px;
+  box-shadow: 0 8px 20px rgba(31, 27, 22, 0.08);
+}
+
+.sf-brand__logo--hero .sf-brand__monogram {
+  font-size: 1.65rem;
 }
 
 .sf-brand__name {
@@ -862,7 +873,7 @@ a {
   width: 48px;
   height: 48px;
   border-radius: 14px;
-  object-fit: cover;
+  object-fit: contain;
   flex: none;
   background: var(--sf-surface);
   border: 1px solid var(--sf-primary-border);

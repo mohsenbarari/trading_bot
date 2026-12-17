@@ -301,7 +301,11 @@ describe('App boot states', () => {
   })
 
   it('renders the OTP login view with tenant branding when no session exists', async () => {
-    api.getPublicBootstrap.mockResolvedValue(publicInfo)
+    api.getPublicBootstrap.mockResolvedValue({
+      ...publicInfo,
+      logo_url: '/api/storefront/public/logo?v=3',
+      icon_192_url: '/api/storefront/public/icon-192.png?v=3',
+    })
 
     wrapper = mount(App)
     await flushPromises()
@@ -310,6 +314,11 @@ describe('App boot states', () => {
     expect(wrapper.text()).toContain('خوش آمدید')
     expect(wrapper.text()).toContain('ارسال کد ورود')
     expect(wrapper.find('.sf-bottom-nav').exists()).toBe(false)
+    const heroLogo = wrapper.find('.sf-card .sf-brand__logo--hero img')
+    expect(heroLogo.exists()).toBe(true)
+    await heroLogo.trigger('error')
+    await flushPromises()
+    expect(wrapper.get('.sf-card .sf-brand__logo--hero').text()).toBe('ط')
   })
 })
 

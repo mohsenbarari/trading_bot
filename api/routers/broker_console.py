@@ -568,7 +568,11 @@ async def upload_storefront_logo(
         )
 
     try:
-        new_paths = save_storefront_logo_images(int(storefront.id), raw_bytes)
+        new_paths = save_storefront_logo_images(
+            int(storefront.id),
+            raw_bytes,
+            primary_color=getattr(storefront, "primary_color", None),
+        )
     except BrokerStorefrontError as exc:
         await db.rollback()
         _raise_http_for_storefront_error(exc)

@@ -257,11 +257,82 @@ class BrokerStorefrontMediaSecurityTests(unittest.TestCase):
                             self.assertNotIn("exif", rendered.info)
 
                     with Image.open(logo_path) as logo:
-                        self.assertLessEqual(max(logo.size), 512)
+                        self.assertEqual(logo.size, (512, 512))
                     with Image.open(icon_192_path) as icon_192:
                         self.assertEqual(icon_192.size, (192, 192))
                     with Image.open(icon_512_path) as icon_512:
                         self.assertEqual(icon_512.size, (512, 512))
+
+    def test_universal_logo_formats_wide_tall_transparent_and_gradient(self):
+        from PIL import ImageDraw
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "uploads"
+
+            # 1. Wide horizontal 800x200 on solid white background
+            wide = Image.new("RGB", (800, 200), (255, 255, 255))
+            ImageDraw.Draw(wide).rectangle((180, 40, 620, 160), fill=(140, 90, 0))
+            buf = io.BytesIO()
+            wide.save(buf, format="PNG")
+            wide_paths = save_storefront_logo_images(5, buf.getvalue(), upload_root=root)
+            with Image.open(absolute_uploaded_path(root, wide_paths.icon_192_file_path)) as icon:
+                self.assertEqual(icon.size, (192, 192))
+                self.assertEqual(icon.getpixel((0, 0)), (255, 255, 255, 255))
+                self.assertEqual(icon.getpixel((96, 96))[:3], (140, 90, 0))
+
+            # 2. Tall vertical 200x800 gradient/textured image -> opaque corners, zero alpha=0
+            tall = Image.new("RGB", (200, 800))
+            for y in range(800):
+                for x in range(200):
+                    tall.putpixel((x, y), ((x + y) % 200 + 20, (y * 255) // 800, 90))
+            buf = io.BytesIO()
+            tall.save(buf, format="PNG")
+            tall_paths = save_storefront_logo_images(5, buf.getvalue(), upload_root=root)
+            with Image.open(absolute_uploaded_path(root, tall_paths.icon_512_file_path)) as icon:
+                self.assertEqual(icon.size, (512, 512))
+                self.assertEqual(icon.getpixel((0, 0))[3], 255)
+                self.assertEqual(icon.getpixel((511, 511))[3], 255)
+
+            # 3. Transparent PNG with large invisible margin + light emblem + dark primary_color
+            light_cutout = Image.new("RGBA", (400, 400), (0, 0, 0, 0))
+            ImageDraw.Draw(light_cutout).ellipse((150, 150, 250, 250), fill=(250, 250, 250, 255))
+            buf = io.BytesIO()
+            light_cutout.save(buf, format="PNG")
+            light_paths = save_storefront_logo_images(
+                5, buf.getvalue(), upload_root=root, primary_color="#6A1B9A"
+            )
+            with Image.open(absolute_uploaded_path(root, light_paths.icon_192_file_path)) as icon:
+                self.assertEqual(icon.size, (192, 192))
+                self.assertEqual(icon.getpixel((0, 0)), (106, 27, 154, 255))
+                self.assertEqual(icon.getpixel((96, 96)), (250, 250, 250, 255))
+
+            # 4. Transparent dark emblem defaults to warm ivory opaque canvas
+            dark_cutout = Image.new("RGBA", (300, 300), (0, 0, 0, 0))
+            ImageDraw.Draw(dark_cutout).ellipse((100, 100, 200, 200), fill=(25, 25, 25, 255))
+            buf = io.BytesIO()
+            dark_cutout.save(buf, format="PNG")
+            dark_paths = save_storefront_logo_images(5, buf.getvalue(), upload_root=root)
+            with Image.open(absolute_uploaded_path(root, dark_paths.icon_192_file_path)) as icon:
+                self.assertEqual(icon.size, (192, 192))
+                self.assertEqual(icon.getpixel((0, 0)), (252, 249, 244, 255))
+
+            # 5. Edge cases: fully transparent PNG + extreme panoramic 1000x40
+            empty_alpha = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+            buf = io.BytesIO()
+            empty_alpha.save(buf, format="PNG")
+            empty_paths = save_storefront_logo_images(5, buf.getvalue(), upload_root=root)
+            with Image.open(absolute_uploaded_path(root, empty_paths.icon_192_file_path)) as icon:
+                self.assertEqual(icon.size, (192, 192))
+                self.assertEqual(icon.getpixel((0, 0))[3], 255)
+
+            banner = Image.new("RGB", (1000, 40), (18, 45, 72))
+            ImageDraw.Draw(banner).rectangle((200, 8, 800, 32), fill=(240, 195, 70))
+            buf = io.BytesIO()
+            banner.save(buf, format="PNG")
+            banner_paths = save_storefront_logo_images(5, buf.getvalue(), upload_root=root)
+            with Image.open(absolute_uploaded_path(root, banner_paths.icon_192_file_path)) as icon:
+                self.assertEqual(icon.size, (192, 192))
+                self.assertEqual(icon.getpixel((0, 0))[3], 255)
 
     def test_markup_and_fake_or_corrupt_payloads_are_rejected(self):
         rejected = [

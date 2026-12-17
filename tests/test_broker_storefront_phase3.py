@@ -1620,8 +1620,33 @@ class PWAManifestAndShellTests(unittest.TestCase):
         )
         self.assertEqual(manifest["start_url"], "/")
         self.assertEqual(
-            [icon["src"] for icon in manifest["icons"]],
-            ["/pwa-192x192.png", "/pwa-512x512.png"],
+            manifest["icons"],
+            [
+                {
+                    "src": "/pwa-192x192.png",
+                    "sizes": "192x192",
+                    "type": "image/png",
+                    "purpose": "any",
+                },
+                {
+                    "src": "/pwa-512x512.png",
+                    "sizes": "512x512",
+                    "type": "image/png",
+                    "purpose": "any",
+                },
+                {
+                    "src": "/pwa-192x192.png",
+                    "sizes": "192x192",
+                    "type": "image/png",
+                    "purpose": "maskable",
+                },
+                {
+                    "src": "/pwa-512x512.png",
+                    "sizes": "512x512",
+                    "type": "image/png",
+                    "purpose": "maskable",
+                },
+            ],
         )
 
     def test_manifest_versions_custom_icons(self):
@@ -1633,10 +1658,12 @@ class PWAManifestAndShellTests(unittest.TestCase):
             )
         )
         self.assertEqual(
-            [icon["src"] for icon in manifest["icons"]],
+            [(icon["src"], icon["purpose"]) for icon in manifest["icons"]],
             [
-                "/api/storefront/public/icon-192.png?v=3",
-                "/api/storefront/public/icon-512.png?v=3",
+                ("/api/storefront/public/icon-192.png?v=3", "any"),
+                ("/api/storefront/public/icon-512.png?v=3", "any"),
+                ("/api/storefront/public/icon-192.png?v=3", "maskable"),
+                ("/api/storefront/public/icon-512.png?v=3", "maskable"),
             ],
         )
         self.assertEqual(manifest["theme_color"], "#8C5A00")
@@ -1698,6 +1725,7 @@ class PWAManifestAndShellTests(unittest.TestCase):
             '<!doctype html><html lang="fa" dir="rtl"><head>'
             "<title>Old</title>"
             '<meta name="description" content="old">'
+            '<link rel="icon" type="image/svg+xml" href="/favicon.svg">'
             '<link rel="manifest" href="/old.webmanifest">'
             '<link rel="apple-touch-icon" href="/old-icon.png">'
             '<script id="storefront-bootstrap" type="application/json">{}</script>'
@@ -1709,7 +1737,24 @@ class PWAManifestAndShellTests(unittest.TestCase):
         self.assertEqual(document.count('name="description"'), 1)
         self.assertEqual(document.count('id="storefront-bootstrap"'), 1)
         self.assertIn('href="/pwa-192x192.png"', document)
+        self.assertIn('href="/favicon.svg"', document)
         self.assertIn("خوش آمدید", document)
+
+        custom_storefront = make_storefront(
+            icon_192_file_path="uploads/storefront/logos/5/i192.png",
+            version_id=7,
+        )
+        custom_document = pwa.render_storefront_html_shell(template, custom_storefront)
+        self.assertEqual(custom_document.count('rel="icon"'), 1)
+        self.assertIn(
+            '<link rel="icon" href="/api/storefront/public/icon-192.png?v=7">',
+            custom_document,
+        )
+        self.assertIn(
+            '<link rel="apple-touch-icon" href="/api/storefront/public/icon-192.png?v=7">',
+            custom_document,
+        )
+        self.assertNotIn("/favicon.svg", custom_document)
 
     def test_public_payload_order_serializer_and_me_include_complete_fields(self):
         storefront = make_storefront(

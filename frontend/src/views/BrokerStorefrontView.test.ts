@@ -1196,5 +1196,20 @@ describe('BrokerStorefrontView.vue', () => {
     await flushPromises()
     expect(wrapper.find('[data-testid="storefront-summary"]').exists()).toBe(true)
   })
+
+  it('shows instant local and adaptive mask previews when choosing a logo file', async () => {
+    const wrapper = await mountView()
+    await selectTab(wrapper, 'برند و تنظیمات')
+
+    const input = wrapper.get('[data-testid="logo-file"]').element as HTMLInputElement
+    const file = new File(['png-bytes'], 'brand.png', { type: 'image/png' })
+    Object.defineProperty(input, 'files', { configurable: true, value: [file] })
+    await wrapper.get('[data-testid="logo-file"]').trigger('change')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="logo-preview"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="logo-mask-previews"]').exists()).toBe(true)
+    expect(URL.createObjectURL).toHaveBeenCalledWith(file)
+  })
 })
 

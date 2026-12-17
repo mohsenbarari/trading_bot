@@ -18,9 +18,12 @@ import stat as stat_module
 import threading
 import uuid
 
-from PIL import Image, ImageOps, UnidentifiedImageError
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageOps, UnidentifiedImageError
 
-from core.services.broker_storefront_service import BrokerStorefrontError
+from core.services.broker_storefront_service import (
+    BrokerStorefrontError,
+    normalize_and_validate_hex_color,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -172,11 +175,160 @@ def _atomic_save(image: Image.Image, target: Path, *, image_format: str, **save_
             logger.warning("Failed to clean up temporary storefront media file", exc_info=True)
 
 
+def _hex_to_rgb(hex_color: str | None) -> tuple[int, int, int] | None:
+    if not hex_color:
+        return None
+    try:
+        normalized = normalize_and_validate_hex_color(hex_color)
+    except BrokerStorefrontError:
+        return None
+    return (
+        int(normalized[1:3], 16),
+        int(normalized[3:5], 16),
+        int(normalized[5:7], 16),
+    )
+
+
+def _luminance(r: float, g: float, b: float) -> float:
+    return 0.299 * r + 0.587 * g + 0.114 * b
+
+
+def _trim_transparent_margins(image: Image.Image) -> Image.Image:
+    alpha = image.getchannel("A")
+    mask = alpha.point(lambda a: 255 if a > 8 else 0)
+    bbox = mask.getbbox()
+    if bbox is None or bbox == (0, 0, image.width, image.height):
+        return image
+    cropped = image.crop(bbox)
+    return cropped if cropped.width > 0 and cropped.height > 0 else image
+
+
+def _sample_border_pixels(image: Image.Image) -> tuple[float, tuple[int, int, int] | None, int]:
+    w, h = image.size
+    border_pixels: list[tuple[int, int, int, int]] = []
+    border_pixels.extend(image.crop((0, 0, w, 1)).getdata())
+    if h > 1:
+        border_pixels.extend(image.crop((0, h - 1, w, h)).getdata())
+    if h > 2:
+        border_pixels.extend(image.crop((0, 1, 1, h - 1)).getdata())
+        if w > 1:
+            border_pixels.extend(image.crop((w - 1, 1, w, h - 1)).getdata())
+
+    total = len(border_pixels)
+    if total == 0:
+        return 1.0, None, 255
+
+    transparent_count = sum(1 for _r, _g, _b, a in border_pixels if a < 245)
+    transparent_ratio = transparent_count / total
+
+    opaque = [(r, g, b) for r, g, b, a in border_pixels if a >= 245]
+    if not opaque:
+        return transparent_ratio, None, 255
+
+    n = len(opaque)
+    rs = sorted(p[0] for p in opaque)
+    gs = sorted(p[1] for p in opaque)
+    bs = sorted(p[2] for p in opaque)
+    median_rgb = (rs[n // 2], gs[n // 2], bs[n // 2])
+    p10 = int(0.1 * (n - 1))
+    p90 = int(0.9 * (n - 1))
+    max_spread = max(rs[p90] - rs[p10], gs[p90] - gs[p10], bs[p90] - bs[p10])
+    return transparent_ratio, median_rgb, max_spread
+
+
+def _average_opaque_luminance(image: Image.Image) -> float:
+    thumb = image.copy()
+    thumb.thumbnail((128, 128), Image.Resampling.BILINEAR)
+    lums = [_luminance(r, g, b) for r, g, b, a in thumb.getdata() if a >= 64]
+    if not lums:
+        return 128.0
+    return sum(lums) / len(lums)
+
+
+def _compose_square_canvas(
+    subject: Image.Image,
+    edge: int,
+    *,
+    safe_ratio: float,
+    primary_color: str | None,
+    full_bleed_square_ok: bool,
+) -> Image.Image:
+    aspect = subject.width / max(1, subject.height)
+    is_near_square = 0.88 <= aspect <= 1.14
+    inner = max(1, round(edge * safe_ratio))
+    transparent_ratio, border_rgb, max_spread = _sample_border_pixels(subject)
+
+    if transparent_ratio >= 0.15 or border_rgb is None:
+        if _average_opaque_luminance(subject) > 185.0:
+            brand_rgb = _hex_to_rgb(primary_color)
+            if brand_rgb is not None and _luminance(*brand_rgb) <= 150.0:
+                bg = (*brand_rgb, 255)
+            else:
+                bg = (29, 27, 22, 255)
+        else:
+            bg = (252, 249, 244, 255)
+        canvas = Image.new("RGBA", (edge, edge), bg)
+        fitted = ImageOps.contain(subject, (inner, inner), Image.Resampling.LANCZOS)
+        ox = (edge - fitted.width) // 2
+        oy = (edge - fitted.height) // 2
+        canvas.alpha_composite(fitted, dest=(ox, oy))
+        return _fresh_rgba(canvas)
+
+    flat = Image.new("RGBA", subject.size, (*border_rgb, 255))
+    flat.alpha_composite(subject)
+
+    if max_spread <= 24:
+        if full_bleed_square_ok and is_near_square:
+            return _fresh_rgba(
+                ImageOps.fit(flat, (edge, edge), method=Image.Resampling.LANCZOS)
+            )
+        canvas = Image.new("RGBA", (edge, edge), (*border_rgb, 255))
+        fitted = ImageOps.contain(flat, (inner, inner), Image.Resampling.LANCZOS)
+        ox = (edge - fitted.width) // 2
+        oy = (edge - fitted.height) // 2
+        canvas.alpha_composite(fitted, dest=(ox, oy))
+        return _fresh_rgba(canvas)
+
+    if full_bleed_square_ok and is_near_square:
+        return _fresh_rgba(
+            ImageOps.fit(flat, (edge, edge), method=Image.Resampling.LANCZOS)
+        )
+
+    backdrop_rgb = ImageOps.fit(
+        flat.convert("RGB"), (edge, edge), method=Image.Resampling.LANCZOS
+    ).filter(ImageFilter.GaussianBlur(radius=max(6, edge // 14)))
+    backdrop_rgb = ImageEnhance.Brightness(backdrop_rgb).enhance(0.92)
+    canvas = backdrop_rgb.convert("RGBA")
+
+    fitted = ImageOps.contain(flat, (inner, inner), Image.Resampling.LANCZOS)
+    w = max(1, fitted.width)
+    h = max(1, fitted.height)
+    mask = Image.new("L", (w, h), 0)
+    if is_near_square:
+        feather = max(4, min(w, h) // 14)
+        inset = min(feather, max(0, (w - 2) // 2), max(0, (h - 2) // 2))
+        ImageDraw.Draw(mask).rectangle(
+            (inset, inset, max(inset, w - 1 - inset), max(inset, h - 1 - inset)),
+            fill=255,
+        )
+        mask = mask.filter(ImageFilter.GaussianBlur(radius=max(2, feather // 2)))
+    else:
+        radius = max(4, min(w, h) // 7)
+        ImageDraw.Draw(mask).rounded_rectangle(
+            (0, 0, w - 1, h - 1), radius=radius, fill=255
+        )
+    fitted_masked = fitted.copy()
+    fitted_masked.putalpha(mask)
+    canvas.alpha_composite(fitted_masked, dest=((edge - w) // 2, (edge - h) // 2))
+    return _fresh_rgba(canvas)
+
+
 def save_storefront_logo_images(
     storefront_id: int,
     raw_bytes: bytes,
     *,
     upload_root: Path | None = None,
+    primary_color: str | None = None,
 ) -> StorefrontLogoPaths:
     """Validate, re-encode and persist logo + icon renditions for a storefront."""
 
@@ -194,25 +346,27 @@ def save_storefront_logo_images(
         detail=_INVALID_LOGO_DETAIL,
     )
 
-    base = _fresh_rgba(ImageOps.exif_transpose(image))
-    logo_image = _fresh_rgba(
-        ImageOps.contain(base, (_LOGO_EDGE_PX, _LOGO_EDGE_PX), Image.Resampling.LANCZOS)
+    subject = _trim_transparent_margins(_fresh_rgba(ImageOps.exif_transpose(image)))
+    logo_image = _compose_square_canvas(
+        subject,
+        _LOGO_EDGE_PX,
+        safe_ratio=0.86,
+        primary_color=primary_color,
+        full_bleed_square_ok=True,
     )
-    icon_192_image = _fresh_rgba(
-        ImageOps.pad(
-            base,
-            (_ICON_192_PX, _ICON_192_PX),
-            method=Image.Resampling.LANCZOS,
-            color=(0, 0, 0, 0),
-        )
+    icon_192_image = _compose_square_canvas(
+        subject,
+        _ICON_192_PX,
+        safe_ratio=0.76,
+        primary_color=primary_color,
+        full_bleed_square_ok=False,
     )
-    icon_512_image = _fresh_rgba(
-        ImageOps.pad(
-            base,
-            (_ICON_512_PX, _ICON_512_PX),
-            method=Image.Resampling.LANCZOS,
-            color=(0, 0, 0, 0),
-        )
+    icon_512_image = _compose_square_canvas(
+        subject,
+        _ICON_512_PX,
+        safe_ratio=0.76,
+        primary_color=primary_color,
+        full_bleed_square_ok=False,
     )
 
     root = _resolve_upload_root(upload_root)

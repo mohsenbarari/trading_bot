@@ -117,7 +117,7 @@ onBeforeUnmount(stopCooldown)
     <div
       style="display: flex; flex-direction: column; align-items: center; text-align: center; gap: 8px"
     >
-      <BrandMark :brand-name="storefront.brand_name" :logo-url="storefront.logo_url" />
+      <BrandMark :brand-name="storefront.brand_name" :logo-url="storefront.logo_url" size="lg" />
       <h1 style="margin: 0; font-size: 1.2rem">{{ storefront.brand_name }}</h1>
       <p v-if="storefront.welcome_note" class="sf-muted" style="margin: 0; font-size: 0.88rem">
         {{ storefront.welcome_note }}

@@ -64,6 +64,7 @@ def _icon_entry(
     field_name: str,
     size: int,
     fallback: str,
+    purpose: str = "any",
 ) -> dict:
     if getattr(storefront, field_name, None):
         src = f"/api/storefront/public/icon-{size}.png?v={_version_id(storefront)}"
@@ -73,7 +74,7 @@ def _icon_entry(
         "src": src,
         "sizes": f"{size}x{size}",
         "type": "image/png",
-        "purpose": "any",
+        "purpose": purpose,
     }
 
 
@@ -104,12 +105,28 @@ def build_storefront_manifest(storefront: BrokerStorefront) -> dict:
                 field_name="icon_192_file_path",
                 size=192,
                 fallback="/pwa-192x192.png",
+                purpose="any",
             ),
             _icon_entry(
                 storefront,
                 field_name="icon_512_file_path",
                 size=512,
                 fallback="/pwa-512x512.png",
+                purpose="any",
+            ),
+            _icon_entry(
+                storefront,
+                field_name="icon_192_file_path",
+                size=192,
+                fallback="/pwa-192x192.png",
+                purpose="maskable",
+            ),
+            _icon_entry(
+                storefront,
+                field_name="icon_512_file_path",
+                size=512,
+                fallback="/pwa-512x512.png",
+                purpose="maskable",
             ),
         ],
     }
@@ -276,15 +293,19 @@ def render_storefront_html_shell(
             staged.append(pending)
 
     version_id = _version_id(storefront)
+    has_custom_icon_192 = bool(getattr(storefront, "icon_192_file_path", None))
     icon_192_href = (
         f"/api/storefront/public/icon-192.png?v={version_id}"
-        if getattr(storefront, "icon_192_file_path", None)
+        if has_custom_icon_192
         else "/pwa-192x192.png"
     )
-    for rel, href in (
+    links: list[tuple[str, str]] = [
         ("manifest", "/manifest.webmanifest"),
         ("apple-touch-icon", icon_192_href),
-    ):
+    ]
+    if has_custom_icon_192:
+        links.append(("icon", icon_192_href))
+    for rel, href in links:
         document, pending_link = _apply_link(document, rel, href)
         if pending_link:
             staged.append(pending_link)
