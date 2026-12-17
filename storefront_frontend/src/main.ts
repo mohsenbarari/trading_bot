@@ -1,5 +1,5 @@
 import { createApp } from 'vue'
-import 'vazirmatn/Vazirmatn-font-face.css'
+import 'vazirmatn/Vazirmatn-Variable-font-face.css'
 import './styles/main.css'
 import App from './App.vue'
 import { registerStorefrontServiceWorker, useStorefrontPwaInstall } from './utils/pwaInstall'

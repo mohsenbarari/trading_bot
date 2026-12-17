@@ -1171,5 +1171,30 @@ describe('BrokerStorefrontView.vue', () => {
     expect(wrapper.find('[data-testid="commodities-panel"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="commodity-form"]').exists()).toBe(false)
   })
+
+  it('starts dashboard queries in parallel while getBrokerStorefront is in flight when has_storefront is true', async () => {
+    let resolveStorefront!: (value: BrokerStorefront) => void
+    mocks.storefrontGet.mockImplementation(
+      () =>
+        new Promise<BrokerStorefront>((resolve) => {
+          resolveStorefront = resolve
+        }),
+    )
+
+    const wrapper = mount(BrokerStorefrontView, {
+      global: { stubs: { teleport: true } },
+    })
+    await flushPromises()
+
+    expect(mocks.eligibility).toHaveBeenCalledTimes(1)
+    expect(mocks.storefrontGet).toHaveBeenCalledTimes(1)
+    expect(mocks.ordersGet).toHaveBeenCalledTimes(1)
+    expect(mocks.threads).toHaveBeenCalledTimes(1)
+    expect(mocks.commoditiesGet).toHaveBeenCalledTimes(1)
+
+    resolveStorefront(makeStorefront())
+    await flushPromises()
+    expect(wrapper.find('[data-testid="storefront-summary"]').exists()).toBe(true)
+  })
 })
 

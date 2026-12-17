@@ -224,6 +224,9 @@ async function bootstrap() {
   loading.value = true
   bootstrapError.value = null
   ineligible.value = false
+  let dashboardController: AbortController | null = null
+  const onAbort = () => dashboardController?.abort()
+  controller.signal.addEventListener('abort', onAbort, { once: true })
   try {
     const result = await getBrokerEligibility(controller.signal)
     if (controller.signal.aborted) return
@@ -233,17 +236,33 @@ async function bootstrap() {
       storefront.value = null
       return
     }
+    let dashboardPromise: Promise<void> | null = null
+    if (result.has_storefront) {
+      dashboardController = new AbortController()
+      dashboardPromise = loadStorefrontDashboard(dashboardController.signal)
+    }
     const existing = await getBrokerStorefront(controller.signal)
     if (controller.signal.aborted) return
     storefront.value = existing
     if (existing) {
-      await loadStorefrontDashboard(controller.signal)
+      loading.value = false
+      if (dashboardPromise) {
+        await dashboardPromise
+      } else {
+        await loadStorefrontDashboard(controller.signal)
+      }
+    } else {
+      dashboardController?.abort()
+      orders.value = []
+      ordersError.value = null
     }
   } catch (caught) {
+    dashboardController?.abort()
     if (controller.signal.aborted) return
     if (isAbortError(caught)) return
     bootstrapError.value = errorText(caught, 'دریافت اطلاعات وب‌اپ ممکن نشد.')
   } finally {
+    controller.signal.removeEventListener('abort', onAbort)
     if (!controller.signal.aborted) loading.value = false
   }
 }

@@ -55,6 +55,7 @@ const PAGE_SIZE = 50
 const FALLBACK_POLL_MS = 20_000
 
 const injectedBootstrap = readInjectedBootstrap()
+let usedInitialInjectedBootstrap = Boolean(injectedBootstrap)
 const bootstrapState = ref<BootstrapState>(injectedBootstrap ? 'ready' : 'loading')
 const bootError = ref('')
 const storefront = ref<StorefrontPublicInfo | null>(
@@ -65,7 +66,7 @@ if (injectedBootstrap) {
 }
 
 const customer = ref<StorefrontCustomer | null>(null)
-const sessionChecked = ref(false)
+const sessionChecked = ref(Boolean(injectedBootstrap) && !hasSession())
 const sessionNotice = ref('')
 const prices = ref<PriceBoardResponse | null>(null)
 const orders = ref<StorefrontOrder[]>([])
@@ -173,12 +174,13 @@ async function loadPrices(signal?: AbortSignal): Promise<void> {
   errors.prices = ''
   try {
     const board = await getPrices(signal)
+    if (signal?.aborted) return
     prices.value = board
     syncStorefrontTradingOpen(board.is_trading_open)
   } catch (error) {
     if (!signal?.aborted) errors.prices = describeError(error)
   } finally {
-    loading.prices = false
+    if (!signal?.aborted) loading.prices = false
   }
 }
 
@@ -191,6 +193,7 @@ async function loadOrders(reset = true, signal?: AbortSignal): Promise<void> {
       { status: ordersStatus.value || undefined, limit: PAGE_SIZE, offset },
       signal,
     )
+    if (signal?.aborted) return
     if (reset) {
       orders.value = page
     } else {
@@ -201,7 +204,7 @@ async function loadOrders(reset = true, signal?: AbortSignal): Promise<void> {
   } catch (error) {
     if (!signal?.aborted) errors.orders = describeError(error)
   } finally {
-    loading.orders = false
+    if (!signal?.aborted) loading.orders = false
   }
 }
 
@@ -276,12 +279,24 @@ async function restoreSession(): Promise<void> {
     sessionChecked.value = true
     return
   }
+  const companionController = new AbortController()
+  const companionRefresh = Promise.allSettled([
+    loadPrices(companionController.signal),
+    loadOrders(true, companionController.signal),
+  ])
   try {
     customer.value = await getMe()
     sessionChecked.value = true
-    await refreshAll()
     connectRealtime()
+    await companionRefresh
   } catch (error) {
+    companionController.abort()
+    loading.prices = false
+    loading.orders = false
+    errors.prices = ''
+    errors.orders = ''
+    prices.value = null
+    orders.value = []
     if (
       error instanceof StorefrontApiError &&
       (error.status === 401 || error.status === 403)
@@ -297,6 +312,13 @@ async function restoreSession(): Promise<void> {
 }
 
 async function boot(): Promise<void> {
+  if (usedInitialInjectedBootstrap) {
+    usedInitialInjectedBootstrap = false
+    bootError.value = ''
+    bootstrapState.value = 'ready'
+    await restoreSession()
+    return
+  }
   if (bootstrapState.value !== 'ready') {
     bootstrapState.value = 'loading'
   }

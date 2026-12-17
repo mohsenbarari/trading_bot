@@ -403,7 +403,49 @@ describe('App authenticated lifecycle', () => {
 
     wrapper = mount(App)
     expect(wrapper.text()).toContain('طلای علی')
+    expect(wrapper.text()).toContain('ارسال کد ورود')
+    expect(wrapper.text()).not.toContain('در حال برقراری نشست')
     expect(wrapper.text()).not.toContain('اتصال برقرار نشد')
+    await flushPromises()
+    expect(api.getPublicBootstrap).not.toHaveBeenCalled()
+  })
+
+  it('runs getMe, prices, and orders in parallel on injected bootstrap and clears state on 401', async () => {
+    api.hasSession.mockReturnValue(true)
+    api.readInjectedBootstrap.mockReturnValue({
+      storefront: publicInfo,
+      base_url: publicInfo.full_url,
+    })
+    let resolvePrices!: (value: typeof board) => void
+    let rejectMe!: (err: unknown) => void
+    api.getPrices.mockImplementation(
+      () =>
+        new Promise<typeof board>((resolve) => {
+          resolvePrices = resolve
+        }),
+    )
+    api.getMe.mockImplementation(
+      () =>
+        new Promise((_, reject) => {
+          rejectMe = reject
+        }),
+    )
+
+    wrapper = mount(App)
+    await flushPromises()
+
+    expect(api.getPublicBootstrap).not.toHaveBeenCalled()
+    expect(api.getMe).toHaveBeenCalledTimes(1)
+    expect(api.getPrices).toHaveBeenCalledTimes(1)
+    expect(api.getOrders).toHaveBeenCalledTimes(1)
+
+    rejectMe(new StorefrontApiError(401, 'نشست نامعتبر است.', 'invalid_storefront_token'))
+    await flushPromises()
+    resolvePrices(board)
+    await flushPromises()
+
+    expect(api.clearSessionTokens).toHaveBeenCalled()
+    expect(wrapper.text()).toContain('ارسال کد ورود')
   })
 
   it('handles partial broker_storefront:order_expired WS payloads in history', async () => {
