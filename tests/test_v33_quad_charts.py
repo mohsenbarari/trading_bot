@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 from datetime import datetime, timedelta, timezone
 from email.message import Message
+import gzip
 from http import HTTPStatus
 import io
 import json
@@ -845,6 +846,27 @@ class QuadChartsPanelTests(_FixtureCase):
             any(point["actual_at_target"] is not None for point in settled)
         )
 
+    def test_decimation_long_window_and_payload_cache_invalidation(self) -> None:
+        pts = [{"t": idx, "v": float(idx)} for idx in range(1200)]
+        sampled = chart_series._decimate_series(pts, 480)
+        self.assertEqual(len(sampled), 480)
+        self.assertEqual(sampled[0]["t"], 0)
+        self.assertEqual(sampled[-1]["t"], 1199)
+        self.assertEqual([p["t"] for p in sampled], sorted(p["t"] for p in sampled))
+        short = pts[:100]
+        self.assertIs(chart_series._decimate_series(short, 480), short)
+
+        kwargs = self.kwargs(horizon="60m", hours=168, bubble_unit="toman")
+        first = chart_series.build_v33_quad_charts_payload(**kwargs)
+        second = chart_series.build_v33_quad_charts_payload(**kwargs)
+        self.assertIs(first, second)
+
+        json_path = Path(kwargs["latest_json_path"])
+        json_path.write_text(json.dumps(_snapshot_fixture()), encoding="utf-8")
+        third = chart_series.build_v33_quad_charts_payload(**kwargs)
+        self.assertIsNot(first, third)
+        json.dumps(third, allow_nan=False)
+
     def test_clamping_is_applied_to_all_selected_inputs(self) -> None:
         payload = self._payload(horizon="999m", hours=1, bubble_unit="invalid")
         self.assertEqual(
@@ -1150,6 +1172,11 @@ class QuadChartsUiRenderingTests(unittest.TestCase):
             'cache: "no-store"',
             "bubble_unit",
             "PointerEvent",
+            "AbortController",
+            "requestSeq",
+            "sliceWindowCharts",
+            "getPreparedPanel",
+            "CACHE_TTL_MS",
             "setInterval",
             "60000",
             "__v33QuadChartsBoot",
@@ -1401,4 +1428,29 @@ class QuadChartsHandlerQueryTests(_LiveServerHandlerCase):
         )
         anonymous_html = self._get("/estimate/bubble-shadow", token=None)
         anonymous_html._redirect.assert_called_once_with("/estimate/login")
+
+    def test_quad_chart_json_routes_compress_with_gzip(self) -> None:
+        large_payload = {
+            "available": True,
+            "v33_quad_charts": {
+                "selected": {"horizon": "60m", "hours": 168, "bubble_unit": "toman"},
+                "panels": {"herat_usd": {"actual_series": [{"t": i, "v": 290000.0} for i in range(60)]}},
+            },
+        }
+        for route, target_attr in (
+            ("/estimate/bubble-shadow/data.json?horizon=60m&hours=168", "build_v33_bubble_shadow_json"),
+            ("/estimate/pod-scenarios/data.json?horizon=60m&hours=168", "build_v33_pod_scenarios_json"),
+        ):
+            with mock.patch.object(self.live_server, target_attr, return_value=large_payload):
+                instance = self.handler()
+                instance.path = route
+                instance.headers["Accept-Encoding"] = "gzip, deflate"
+                instance.do_GET()
+            self.assertEqual(instance._headers.call_args.args[0], HTTPStatus.OK)
+            extra = instance._headers.call_args.kwargs.get("extra_headers") or {}
+            self.assertEqual(extra.get("Content-Encoding"), "gzip")
+            self.assertEqual(extra.get("Vary"), "Accept-Encoding")
+            self.assertEqual(extra.get("Cache-Control"), "no-store")
+            decoded = json.loads(gzip.decompress(instance.wfile.getvalue()).decode("utf-8"))
+            self.assertEqual(decoded, large_payload)
 

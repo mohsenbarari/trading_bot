@@ -12342,6 +12342,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
   }
 
   async function loadTimeline() {
+    if (document.getElementById("v33-quad-charts-section") && !document.getElementById("bs-chart-canvas")) return;
     var studio = document.getElementById("bubble-shadow-studio");
     if (!studio) return;
     var base = studio.getAttribute("data-bubble-shadow-data-path") || "/bubble-shadow/data.json";
@@ -12799,6 +12800,7 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
   }
 
   function boot() {
+    if (document.getElementById("v33-quad-charts-section") && !document.getElementById("bs-chart-canvas")) return;
     if (!state.booted) {
       state.booted = true;
       syncHorizonButtons(state.horizon);
@@ -18297,11 +18299,21 @@ def handler_factory(
                 body = json.dumps(
                     payload, ensure_ascii=False, separators=(",", ":")
                 ).encode("utf-8")
+                extra_headers: dict[str, str] = {
+                    "Cache-Control": "no-store",
+                    "Vary": "Accept-Encoding",
+                }
+                accepts_gzip = "gzip" in str(
+                    self.headers.get("Accept-Encoding") or ""
+                ).lower()
+                if accepts_gzip and len(body) >= 512:
+                    body = gzip.compress(body, compresslevel=4)
+                    extra_headers["Content-Encoding"] = "gzip"
                 self._headers(
                     HTTPStatus.OK,
                     "application/json; charset=utf-8",
                     len(body),
-                    extra_headers={"Cache-Control": "no-store"},
+                    extra_headers=extra_headers,
                 )
                 self.wfile.write(body)
                 return
@@ -18318,11 +18330,21 @@ def handler_factory(
                 body = json.dumps(
                     payload, ensure_ascii=False, separators=(",", ":")
                 ).encode("utf-8")
+                extra_headers = {
+                    "Cache-Control": "no-store",
+                    "Vary": "Accept-Encoding",
+                }
+                accepts_gzip = "gzip" in str(
+                    self.headers.get("Accept-Encoding") or ""
+                ).lower()
+                if accepts_gzip and len(body) >= 512:
+                    body = gzip.compress(body, compresslevel=4)
+                    extra_headers["Content-Encoding"] = "gzip"
                 self._headers(
                     HTTPStatus.OK,
                     "application/json; charset=utf-8",
                     len(body),
-                    extra_headers={"Cache-Control": "no-store"},
+                    extra_headers=extra_headers,
                 )
                 self.wfile.write(body)
                 return

@@ -19,8 +19,10 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 import json
 import math
+import os
 from pathlib import Path
 import sqlite3
+import threading
 from typing import Any
 
 from .contracts import (
@@ -2029,22 +2031,72 @@ def _build_abshodeh_bubble_panel(
 # ---------------------------------------------------------------------------
 
 
+_PAYLOAD_CACHE_MAX_ENTRIES = 32
+_PAYLOAD_CACHE_LOCK = threading.Lock()
+_PAYLOAD_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
+
+
+def _stat_pair(path: str) -> tuple[int, int]:
+    try:
+        st = os.stat(path)
+        return (int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return (0, 0)
+
+
+def _file_sig(path: Path | str) -> tuple[str, int, int, int, int]:
+    raw = str(path)
+    mtime_ns, size = _stat_pair(raw)
+    wal_mtime_ns, wal_size = _stat_pair(raw + "-wal")
+    return (raw, mtime_ns, size, wal_mtime_ns, wal_size)
+
+
+def _decimate_series(
+    points: list[dict[str, Any]], max_points: int
+) -> list[dict[str, Any]]:
+    n = len(points)
+    if n <= max_points or max_points < 2:
+        return points
+    if max_points == 2:
+        return [points[0], points[-1]]
+    span = n - 1
+    denom = max_points - 1
+    selected: list[dict[str, Any]] = [points[0]]
+    last_idx = 0
+    for step in range(1, max_points - 1):
+        idx = (step * span) // denom
+        if idx <= last_idx:
+            idx = last_idx + 1
+        if idx >= span:
+            break
+        selected.append(points[idx])
+        last_idx = idx
+    if last_idx < span:
+        selected.append(points[-1])
+    return selected
+
+
 def _sanitize(value: Any) -> Any:
+    t = type(value)
+    if value is None or t is int or t is str or t is bool:
+        return value
+    if t is float:
+        return round(value, 5) if math.isfinite(value) else None
+    if t is dict:
+        return {str(key): _sanitize(item) for key, item in value.items()}
+    if t is list or t is tuple:
+        return [_sanitize(item) for item in value]
     if isinstance(value, Mapping):
         return {str(key): _sanitize(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
         return [_sanitize(item) for item in value]
-    if isinstance(value, bool) or value is None or isinstance(value, (int, str)):
-        return value
-    if isinstance(value, float):
-        return value if math.isfinite(value) else None
     if isinstance(value, (set, frozenset)):
         return [_sanitize(item) for item in sorted(value, key=str)]
     try:
         numeric = float(value)
     except (TypeError, ValueError):
         return str(value)
-    return numeric if math.isfinite(numeric) else None
+    return round(numeric, 5) if math.isfinite(numeric) else None
 
 
 def build_v33_quad_charts_payload(
@@ -2071,6 +2123,24 @@ def build_v33_quad_charts_payload(
     horizon_min = HORIZON_MINUTES[horizon_key]
     hours_window = _clamp_hours(hours)
     bubble_unit_key = _clamp_bubble_unit(bubble_unit)
+
+    cache_key: tuple[Any, ...] | None = None
+    if snapshot is None:
+        cache_key = (
+            horizon_key,
+            hours_window,
+            bubble_unit_key,
+            _file_sig(latest_json_path),
+            _file_sig(master_db_path),
+            _file_sig(herat_db_path),
+            _file_sig(xau_db_path),
+            _file_sig(abshodeh_db_path),
+            _file_sig(ohlcv_db_path),
+        )
+        with _PAYLOAD_CACHE_LOCK:
+            cached = _PAYLOAD_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
 
     if snapshot is None:
         resolved_snapshot: dict[str, Any] = _load_snapshot_file(latest_json_path)
@@ -2148,6 +2218,21 @@ def build_v33_quad_charts_payload(
         anchor_epoch=anchor_epoch,
         bubble_unit=bubble_unit_key,
     )
+    panels_map = {
+        "herat_usd": herat_panel,
+        "xau_ounce": xau_panel,
+        "abshodeh_bubble": bubble_panel,
+        "master_price": master_panel,
+    }
+    if hours_window > 48:
+        for panel_dict in panels_map.values():
+            actual = panel_dict.get("actual_series")
+            if isinstance(actual, list):
+                panel_dict["actual_series"] = _decimate_series(actual, 480)
+            history = panel_dict.get("predicted_history")
+            if isinstance(history, list):
+                panel_dict["predicted_history"] = _decimate_series(history, 220)
+
     payload = {
         "schema_version": SCHEMA_VERSION,
         "available": True,
@@ -2163,14 +2248,15 @@ def build_v33_quad_charts_payload(
             "now_epoch": int(anchor_epoch),
             "max_epoch": max_epoch,
         },
-        "panels": {
-            "herat_usd": herat_panel,
-            "xau_ounce": xau_panel,
-            "abshodeh_bubble": bubble_panel,
-            "master_price": master_panel,
-        },
+        "panels": panels_map,
     }
-    return _sanitize(payload)
+    sanitized = _sanitize(payload)
+    if cache_key is not None:
+        with _PAYLOAD_CACHE_LOCK:
+            if len(_PAYLOAD_CACHE) >= _PAYLOAD_CACHE_MAX_ENTRIES and cache_key not in _PAYLOAD_CACHE:
+                _PAYLOAD_CACHE.pop(next(iter(_PAYLOAD_CACHE)))
+            _PAYLOAD_CACHE[cache_key] = sanitized
+    return sanitized
 
 
 
