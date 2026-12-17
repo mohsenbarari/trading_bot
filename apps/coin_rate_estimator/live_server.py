@@ -139,6 +139,8 @@ from core.market_intelligence.herat_gold_chart_engine import (  # noqa: E402
 )
 from core.market_intelligence.v33_brain.dashboard_reader import (  # noqa: E402
     V33_DASHBOARD_CSS,
+    V33_QUAD_CHARTS_CSS,
+    V33_QUAD_CHARTS_JS,
     build_v33_bubble_shadow_json,
     build_v33_pod_scenarios_json,
     render_v33_bubble_shadow_panel,
@@ -4168,8 +4170,8 @@ V33_GOLD_VIEW_CSS = """
 .mg-root h2 { margin: 0; font-size: 1.05rem; }
 .mg-root p { margin: 0; color: var(--text-sub, #94a3b8); line-height: 1.9; }
 """
-V33_GOLD_VIEW_CSS += V33_DASHBOARD_CSS
-V33_GOLD_VIEW_JS = ""
+V33_GOLD_VIEW_CSS += V33_DASHBOARD_CSS + "\n" + V33_QUAD_CHARTS_CSS
+V33_GOLD_VIEW_JS = V33_QUAD_CHARTS_JS
 
 
 def render_v33_gold_transition_panel() -> str:
@@ -5105,6 +5107,34 @@ def _chart_query_value(params: object, name: str, default: str = "") -> str:
         value = values if values is not None else default
     text = str(value or "").strip()
     return text or default
+
+
+V33_QUAD_QUERY_HORIZONS = ("30m", "60m", "120m", "240m")
+V33_QUAD_QUERY_UNITS = ("toman", "bps")
+
+
+def _v33_quad_chart_query_params(params: object) -> dict[str, object]:
+    """Defensively parse the 4-panel V3.3 chart query parameters."""
+
+    horizon = _chart_query_value(params, "horizon", "60m").lower()
+    if horizon not in V33_QUAD_QUERY_HORIZONS:
+        horizon = "60m"
+    bubble_unit = _chart_query_value(params, "bubble_unit", "toman").lower()
+    if bubble_unit not in V33_QUAD_QUERY_UNITS:
+        bubble_unit = "toman"
+    hours = 48
+    raw_hours = _chart_query_value(params, "hours", "48")
+    try:
+        parsed_hours = float(raw_hours)
+    except (TypeError, ValueError):
+        parsed_hours = None
+    if parsed_hours is not None and math.isfinite(parsed_hours):
+        hours = int(parsed_hours)
+        if hours < 6:
+            hours = 6
+        elif hours > 168:
+            hours = 168
+    return {"horizon": horizon, "hours": hours, "bubble_unit": bubble_unit}
 
 
 def normalize_chart_query_params(params: object = None) -> dict[str, str]:
@@ -8589,6 +8619,9 @@ function activateWorkspaceTab(name, href) {
   document.body.classList.toggle("workspace-charts-active", target === "charts");
   if (href && window.history && typeof window.history.replaceState === "function") {
     window.history.replaceState(null, "", href);
+  }
+  if (target === "bubble-shadow" && typeof window.__v33QuadChartsBoot === "function") {
+    window.setTimeout(function () { window.__v33QuadChartsBoot(); }, 0);
   }
 }
 
@@ -12794,6 +12827,9 @@ BUBBLE_SHADOW_JS = r"""/* Read-only 48h Bubble Shadow Timeline studio. */
     var panel = document.getElementById("workspace-panel-bubble-shadow");
     if (panel) panel.hidden = false;
     boot();
+    if (typeof window.__v33QuadChartsBoot === "function") {
+      window.__v33QuadChartsBoot();
+    }
   });
 
   window.addEventListener("hashchange", maybeBoot);
@@ -18250,7 +18286,14 @@ def handler_factory(
                 self.wfile.write(body)
                 return
             if path == bubble_shadow_data_path:
-                payload = build_v33_bubble_shadow_json()
+                quad_query = _v33_quad_chart_query_params(
+                    parse_qs(urlsplit(self.path).query)
+                )
+                payload = build_v33_bubble_shadow_json(
+                    horizon=str(quad_query["horizon"]),
+                    hours=int(quad_query["hours"]),
+                    bubble_unit=str(quad_query["bubble_unit"]),
+                )
                 body = json.dumps(
                     payload, ensure_ascii=False, separators=(",", ":")
                 ).encode("utf-8")
@@ -18263,8 +18306,14 @@ def handler_factory(
                 self.wfile.write(body)
                 return
             if path == pod_scenarios_data_path:
+                quad_query = _v33_quad_chart_query_params(
+                    parse_qs(urlsplit(self.path).query)
+                )
                 payload = build_v33_pod_scenarios_json(
                     home_url=bubble_shadow_path,
+                    horizon=str(quad_query["horizon"]),
+                    hours=int(quad_query["hours"]),
+                    bubble_unit=str(quad_query["bubble_unit"]),
                 )
                 body = json.dumps(
                     payload, ensure_ascii=False, separators=(",", ":")

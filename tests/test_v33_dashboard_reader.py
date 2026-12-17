@@ -694,8 +694,17 @@ class BubbleShadowAndPodPageTests(unittest.TestCase):
         # Persian digits & live numbers.
         self.assertIn("۱۰۸,۹۰۰,۰۰۰", page)
         self.assertIn("۳۴,۷۲۸", page)
-        self.assertEqual(page.count("<script>"), 1)
-        self.assertEqual(page.count("</script>"), 1)
+        self.assertEqual(page.count("<script>"), 2)
+        self.assertEqual(page.count("</script>"), 2)
+        self.assertIn("window.__v33QuadChartsBoot", page)
+        self.assertIn('id="v33-quad-charts-section"', page)
+        for canvas_id in (
+            "v33-chart-master",
+            "v33-chart-herat",
+            "v33-chart-xau",
+            "v33-chart-abshodeh-bubble",
+        ):
+            self.assertIn(f'<canvas id="{canvas_id}"', page)
         self.assertNotIn("http://", page)
         self.assertNotIn("https://", page)
         for marker in self.SECRET_MARKERS:
@@ -714,7 +723,16 @@ class BubbleShadowAndPodPageTests(unittest.TestCase):
         self.assertIn(
             "هوش مصنوعی آب‌شده — در حال اتصال به مغز مرکزی V3.3", page
         )
-        self.assertEqual(page.count("</script>"), 1)
+        self.assertEqual(page.count("</script>"), 2)
+        self.assertIn('id="v33-quad-charts-section"', page)
+        self.assertIn("window.__v33QuadChartsBoot", page)
+        for canvas_id in (
+            "v33-chart-master",
+            "v33-chart-herat",
+            "v33-chart-xau",
+            "v33-chart-abshodeh-bubble",
+        ):
+            self.assertIn(f'<canvas id="{canvas_id}"', page)
 
 
 class JsonPayloadTests(_TempRepoCase):
@@ -935,6 +953,163 @@ class LiveServerIntegrationTests(_TempRepoCase):
         self.assertNotIn("http://", page)
         self.assertNotIn("https://", page)
         self.assertEqual(page.count("<script>"), page.count("</script>"))
+
+
+class QuadChartsEmbeddingTests(unittest.TestCase):
+    SECRET_MARKERS = ("llm_usage", "spend_usd", "openai/", "model_id")
+    CANVAS_IDS = (
+        "v33-chart-master",
+        "v33-chart-herat",
+        "v33-chart-xau",
+        "v33-chart-abshodeh-bubble",
+    )
+
+    def _snapshot(self, **kwargs) -> dict:
+        kwargs.setdefault(
+            "generated_at", datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc)
+        )
+        return _snapshot_fixture(**kwargs)
+
+    def test_bubble_shadow_panel_embeds_quad_charts_section(self) -> None:
+        panel = reader.render_v33_bubble_shadow_panel(
+            self._snapshot(),
+            bubble_shadow_path="/estimate/bubble-shadow",
+            bubble_shadow_data_path="/estimate/bubble-shadow/data.json",
+            autostart=True,
+        )
+        self.assertIn('id="v33-quad-charts-section"', panel)
+        self.assertIn('id="v33-quad-charts-grid"', panel)
+        self.assertIn(
+            'data-v33-quad-data-path="/estimate/bubble-shadow/data.json"', panel
+        )
+        self.assertIn('data-v33-quad-autostart="1"', panel)
+        self.assertIn('data-v33-quad-horizon="60m"', panel)
+        self.assertIn('data-v33-quad-hours="48"', panel)
+        self.assertIn('data-v33-quad-bubble-unit="toman"', panel)
+        for canvas_id in self.CANVAS_IDS:
+            self.assertIn(f'<canvas id="{canvas_id}"', panel)
+        self.assertIn("بدون قیمت", panel)
+        # Pure HTML fragment: the existing refresh script stays the only script.
+        self.assertEqual(panel.count("<script>"), 1)
+
+        fallback = reader.render_v33_bubble_shadow_panel(
+            {"available": False},
+            bubble_shadow_data_path="/bubble-shadow/data.json",
+            autostart=False,
+        )
+        self.assertIn('id="v33-quad-charts-section"', fallback)
+        self.assertIn('data-v33-quad-autostart="0"', fallback)
+        for canvas_id in self.CANVAS_IDS:
+            self.assertIn(f'<canvas id="{canvas_id}"', fallback)
+
+    def test_gold_panel_and_fallback_carry_quad_charts_cta(self) -> None:
+        live = reader.render_v33_gold_intelligence_panel(self._snapshot())
+        fallback = reader.render_v33_gold_intelligence_panel({"available": False})
+        for chunk in (live, fallback):
+            self.assertIn(
+                '<a class="mg-v33-charts-cta" href="#bubble-shadow">', chunk
+            )
+            self.assertIn(
+                "مشاهده نمودار ۴ بخشی عملکرد و پیش‌بینی V3.3 ↗", chunk
+            )
+
+    def test_pod_page_and_fallback_embed_quad_css_js_and_canvases(self) -> None:
+        pages = (
+            reader.render_v33_pod_scenarios_page(
+                self._snapshot(), home_url="/estimate/bubble-shadow"
+            ).decode("utf-8"),
+            reader.render_v33_pod_scenarios_page(
+                {"available": False}, home_url="/estimate/bubble-shadow"
+            ).decode("utf-8"),
+        )
+        for page in pages:
+            self.assertIn('id="v33-quad-charts-section"', page)
+            self.assertIn('id="v33-quad-charts-grid"', page)
+            self.assertIn(
+                'data-v33-quad-data-path="/estimate/pod-scenarios/data.json"',
+                page,
+            )
+            self.assertIn('data-v33-quad-autostart="1"', page)
+            for canvas_id in self.CANVAS_IDS:
+                self.assertIn(f'<canvas id="{canvas_id}"', page)
+            self.assertIn("بدون قیمت", page)
+            # Quad chart CSS is embedded in the standalone page.
+            self.assertIn("grid-template-columns: repeat(2, minmax(0, 1fr))", page)
+            self.assertIn("@media (max-width: 900px)", page)
+            self.assertIn("min-height: 290px", page)
+            # Quad chart JS is embedded in the standalone page.
+            self.assertIn("window.__v33QuadChartsBoot", page)
+            self.assertIn("devicePixelRatio", page)
+            self.assertIn("shared_time_range", page)
+            self.assertEqual(page.count("<script>"), 2)
+            self.assertEqual(page.count("</script>"), 2)
+            self.assertNotIn("http://", page)
+            self.assertNotIn("https://", page)
+            for marker in self.SECRET_MARKERS:
+                self.assertNotIn(marker, page)
+
+
+class QuadChartsLivePageTests(unittest.TestCase):
+    CANVAS_IDS = QuadChartsEmbeddingTests.CANVAS_IDS
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.live_server = _load_live_server()
+
+    def test_render_page_embeds_quad_charts_assets_and_tab_boot(self) -> None:
+        state = {
+            "service_status": "RUNNING",
+            "generated_at_utc": "2026-12-04T10:00:00Z",
+            "settlements": {},
+        }
+        page = self.live_server.render_page(
+            state,
+            page="bubble_shadow",
+            home_path="/estimate",
+            gold_intel_path="/estimate/gold-intelligence",
+            charts_path="/estimate/charts",
+            charts_data_path="/estimate/charts/data.json",
+            bubble_shadow_path="/estimate/bubble-shadow",
+            bubble_shadow_data_path="/estimate/bubble-shadow/data.json",
+        ).decode("utf-8")
+        self.assertIn('id="v33-quad-charts-section"', page)
+        self.assertIn('id="v33-quad-charts-grid"', page)
+        for canvas_id in self.CANVAS_IDS:
+            self.assertIn(f'<canvas id="{canvas_id}"', page)
+        self.assertIn(
+            'data-v33-quad-data-path="/estimate/bubble-shadow/data.json"', page
+        )
+        self.assertIn('data-v33-quad-autostart="1"', page)
+        self.assertIn("grid-template-columns: repeat(2, minmax(0, 1fr))", page)
+        self.assertIn("min-height: 290px", page)
+        self.assertIn("window.__v33QuadChartsBoot", page)
+        self.assertIn("__v33QuadChartsBoot", page)
+        self.assertIn("mg-v33-charts-cta", page)
+        self.assertNotIn("http://", page)
+        self.assertNotIn("https://", page)
+        self.assertEqual(page.count("<script>"), page.count("</script>"))
+
+    def test_live_server_query_parsing_is_defensive(self) -> None:
+        parse = self.live_server._v33_quad_chart_query_params
+        self.assertEqual(
+            parse({"horizon": ["120m"], "hours": ["72"], "bubble_unit": ["bps"]}),
+            {"horizon": "120m", "hours": 72, "bubble_unit": "bps"},
+        )
+        self.assertEqual(
+            parse({"horizon": ["bad"], "hours": ["oops"], "bubble_unit": ["<x>"]}),
+            {"horizon": "60m", "hours": 48, "bubble_unit": "toman"},
+        )
+        self.assertEqual(
+            parse(
+                {"horizon": ["999m"], "hours": ["999"], "bubble_unit": ["BPS"]}
+            ),
+            {"horizon": "60m", "hours": 168, "bubble_unit": "bps"},
+        )
+        self.assertEqual(parse({"hours": ["1"]})["hours"], 6)
+        self.assertEqual(
+            parse(None),
+            {"horizon": "60m", "hours": 48, "bubble_unit": "toman"},
+        )
 
 
 if __name__ == "__main__":

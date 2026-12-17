@@ -23,20 +23,28 @@ from pathlib import Path
 import sqlite3
 from typing import Any
 
+from .chart_series import build_v33_quad_charts_payload
 from .contracts import (
+    DEFAULT_ABSHODEH_DESK_DB,
+    DEFAULT_HERAT_DESK_DB,
     DEFAULT_MASTER_BRAIN_DB,
+    DEFAULT_OHLCV_DB,
     DEFAULT_V33_LATEST_JSON,
+    DEFAULT_XAU_DESK_DB,
     TEHRAN_TZ,
 )
 
 __all__ = [
     "V33_DASHBOARD_CSS",
+    "V33_QUAD_CHARTS_CSS",
+    "V33_QUAD_CHARTS_JS",
     "build_v33_bubble_shadow_json",
     "build_v33_pod_scenarios_json",
     "load_v33_master_snapshot",
     "render_v33_bubble_shadow_panel",
     "render_v33_gold_intelligence_panel",
     "render_v33_pod_scenarios_page",
+    "render_v33_quad_charts_section",
     "render_v33_workspace_pills",
 ]
 
@@ -96,6 +104,55 @@ XAU_WEEKEND_BADGE_FA = "تعطیل آخر هفته"
 SNAPSHOT_STALE_AFTER_SECONDS = 1800.0
 NO_DATA_TOKEN = "—"
 FA_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
+
+# Workstream E2: 4-panel V3.3 quad charts (pure stdlib HTML/CSS/canvas UI).
+V33_QUAD_HORIZON_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("30m", "۳۰ دقیقه"),
+    ("60m", "۶۰ دقیقه"),
+    ("120m", "۱۲۰ دقیقه"),
+    ("240m", "۲۴۰ دقیقه"),
+)
+V33_QUAD_HOURS_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("12", "۱۲ ساعت"),
+    ("24", "۲۴ ساعت"),
+    ("48", "۴۸ ساعت"),
+    ("72", "۷۲ ساعت"),
+    ("168", "۷ روز"),
+)
+V33_QUAD_BUBBLE_UNIT_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("toman", "تومان"),
+    ("bps", "bps"),
+)
+V33_QUAD_PANEL_SPECS: tuple[tuple[str, str, str, str, str], ...] = (
+    (
+        "master_price",
+        "v33-chart-master",
+        "پنل ۱",
+        "۱) مغز مرکزی V3.3 — قیمت و جهت کلی آبشده (تومان)",
+        "اسپات آب‌شده و پیش‌بینی ترکیبی M2 + گیت جهت‌دار C4/C8",
+    ),
+    (
+        "herat_usd",
+        "v33-chart-herat",
+        "پنل ۲",
+        "۲) میز دلار هرات — نرخ و جهت دلار هرات (تومان)",
+        "اسپات دلار هرات و پیش‌بینی عددی میز",
+    ),
+    (
+        "xau_ounce",
+        "v33-chart-xau",
+        "پنل ۳",
+        "۳) میز اونس جهانی — نرخ و جهت XAUUSD ($)",
+        "اونس جهانی طلا و بازه‌های تعطیل آخر هفته",
+    ),
+    (
+        "abshodeh_bubble",
+        "v33-chart-abshodeh-bubble",
+        "پنل ۴",
+        "۴) میز حباب آبشده — مقدار و جهت خالص حباب (بدون قیمت)",
+        "فقط حباب خالص (اختلاف آب‌شده با برابری)؛ رشد حباب ▲ / تخلیه حباب ▼ / صبر ⏸ · بدون قیمت",
+    ),
+)
 
 # ---------------------------------------------------------------------------
 # Small formatting helpers
@@ -618,6 +675,8 @@ def _render_gold_fallback() -> str:
         '<div class="mg-transition-grid">'
         f'<h2 id="mg-title">{FALLBACK_HEADING_FA}</h2>'
         f'<p>{FALLBACK_BODY_FA}</p>'
+        '<a class="mg-v33-charts-cta" href="#bubble-shadow">'
+        "مشاهده نمودار ۴ بخشی عملکرد و پیش‌بینی V3.3 ↗</a>"
         "</div>"
         "</section>"
     )
@@ -869,6 +928,8 @@ def render_v33_gold_intelligence_panel(
         f"<span class='mg-badge mg-badge-live'>زمان تهران: {generated_tehran}</span>"
         f"<span class='mg-badge'>سن: {age_text}</span>"
         f"<span class='mg-badge'>فاز بازار: {session_phase}</span>"
+        '<a class="mg-v33-charts-cta" href="#bubble-shadow">'
+        "مشاهده نمودار ۴ بخشی عملکرد و پیش‌بینی V3.3 ↗</a>"
         "</div>"
         "</header>"
         f"{spot_cards}"
@@ -1006,6 +1067,174 @@ V33_BUBBLE_REFRESH_SCRIPT = (
 )
 
 
+def _normalize_quad_defaults(
+    default_horizon: Any, default_hours: Any, default_bubble_unit: Any
+) -> tuple[str, int, str]:
+    horizon = str(default_horizon or "").strip().lower()
+    if horizon not in {value for value, _ in V33_QUAD_HORIZON_OPTIONS}:
+        horizon = "60m"
+    try:
+        hours = int(default_hours)
+    except (TypeError, ValueError):
+        hours = 48
+    if hours < 6:
+        hours = 6
+    elif hours > 168:
+        hours = 168
+    bubble_unit = str(default_bubble_unit or "").strip().lower()
+    if bubble_unit not in {value for value, _ in V33_QUAD_BUBBLE_UNIT_OPTIONS}:
+        bubble_unit = "toman"
+    return horizon, hours, bubble_unit
+
+
+def _quad_button(attribute: str, value: str, label: str, *, active: bool) -> str:
+    classes = "v33-quad-btn is-active" if active else "v33-quad-btn"
+    pressed = "true" if active else "false"
+    safe_value = html.escape(str(value), quote=True)
+    return (
+        f'<button type="button" class="{classes}" {attribute}="{safe_value}" '
+        f'aria-pressed="{pressed}">{label}</button>'
+    )
+
+
+def _render_quad_chart_card(
+    key: str, canvas_id: str, kicker: str, title: str, subtitle: str
+) -> str:
+    safe_key = html.escape(key, quote=True)
+    safe_canvas = html.escape(canvas_id, quote=True)
+    return (
+        f'<article class="v33-quad-card" data-v33-quad-card="{safe_key}">'
+        '<header class="v33-quad-card-head"><div>'
+        f'<span class="v33-quad-card-kicker">{kicker}</span>'
+        f'<h4 class="v33-quad-card-title">{title}</h4>'
+        f'<span class="v33-quad-card-sub">{subtitle}</span>'
+        "</div>"
+        f'<span class="v33-quad-badge" data-v33-quad-badge="{safe_key}" '
+        f'id="v33-quad-badge-{safe_key}">در حال بارگذاری…</span>'
+        "</header>"
+        f'<div class="v33-quad-hud" data-v33-quad-hud="{safe_key}">'
+        '<span class="v33-quad-hud-item"><span>واقعی</span>'
+        '<strong data-v33-hud="actual">—</strong></span>'
+        '<span class="v33-quad-hud-item"><span>پیش‌بینی</span>'
+        '<strong data-v33-hud="pred">—</strong></span>'
+        '<span class="v33-quad-hud-item"><span>خطا</span>'
+        '<strong data-v33-hud="err">—</strong></span>'
+        '<span class="v33-quad-hud-item"><span>دقت جهت</span>'
+        '<strong data-v33-hud="hit">—</strong></span>'
+        "</div>"
+        '<div class="v33-quad-canvas-wrap">'
+        f'<canvas id="{safe_canvas}" class="v33-quad-canvas" '
+        f'data-v33-quad-canvas="{safe_key}" dir="ltr" role="img" '
+        f'aria-label="{html.escape(title, quote=True)}"></canvas>'
+        "</div>"
+        "</article>"
+    )
+
+
+def render_v33_quad_charts_section(
+    *,
+    data_path: str = "/bubble-shadow/data.json",
+    autostart: bool = True,
+    default_horizon: str = "60m",
+    default_hours: int = 48,
+    default_bubble_unit: str = "toman",
+) -> str:
+    """Render the synchronized 2x2 HiDPI HTML5 canvas V3.3 chart studio.
+
+    The returned fragment is pure HTML (zero inline scripts) so page shells
+    can inject ``V33_QUAD_CHARTS_JS`` once; CSS lives in
+    ``V33_QUAD_CHARTS_CSS``.  Panel 4 is strictly pure Abshodeh Bubble.
+    """
+
+    horizon, hours, bubble_unit = _normalize_quad_defaults(
+        default_horizon, default_hours, default_bubble_unit
+    )
+    safe_path = html.escape(str(data_path or "/bubble-shadow/data.json"), quote=True)
+    autostart_attr = "1" if autostart else "0"
+
+    horizon_buttons = "".join(
+        _quad_button("data-v33-quad-horizon", value, label, active=value == horizon)
+        for value, label in V33_QUAD_HORIZON_OPTIONS
+    )
+    hours_buttons = "".join(
+        _quad_button(
+            "data-v33-quad-hours", value, label, active=value == str(hours)
+        )
+        for value, label in V33_QUAD_HOURS_OPTIONS
+    )
+    unit_buttons = "".join(
+        _quad_button(
+            "data-v33-quad-bubble-unit",
+            value,
+            label,
+            active=value == bubble_unit,
+        )
+        for value, label in V33_QUAD_BUBBLE_UNIT_OPTIONS
+    )
+    cards_html = "".join(
+        _render_quad_chart_card(key, canvas_id, kicker, title, subtitle)
+        for key, canvas_id, kicker, title, subtitle in V33_QUAD_PANEL_SPECS
+    )
+    header = (
+        '<header class="v33-quad-head">'
+        "<div>"
+        '<span class="v33-quad-kicker">استودیوی نمودار عملکرد و پیش‌بینی V3.3 · ۴ پنل همگام</span>'
+        '<h3 class="v33-quad-title">نمودار ۴ بخشی عملکرد و پیش‌بینی V3.3</h3>'
+        "</div>"
+        '<div class="v33-quad-head-actions">'
+        '<span class="v33-quad-status" id="v33-quad-status">'
+        "به‌روزرسانی خودکار ۶۰ ثانیه‌ای</span>"
+        '<button type="button" class="v33-quad-btn v33-quad-refresh" '
+        'id="v33-quad-refresh-btn">بروزرسانی</button>'
+        "</div>"
+        "</header>"
+    )
+    toolbar = (
+        '<div class="v33-quad-toolbar" id="v33-quad-toolbar" role="toolbar" '
+        'aria-label="کنترل نمودارهای V3.3">'
+        '<div class="v33-quad-group" role="group" aria-label="افق پیش‌بینی">'
+        '<span class="v33-quad-group-label">افق پیش‌بینی</span>'
+        f"{horizon_buttons}</div>"
+        '<div class="v33-quad-group" role="group" aria-label="بازه زمانی">'
+        '<span class="v33-quad-group-label">بازه زمانی</span>'
+        f"{hours_buttons}</div>"
+        '<div class="v33-quad-group" role="group" '
+        'aria-label="واحد حباب آب‌شده (پنل ۴)">'
+        '<span class="v33-quad-group-label">واحد حباب آب‌شده (پنل ۴)</span>'
+        f"{unit_buttons}</div>"
+        '<div class="v33-quad-group v33-quad-toggles">'
+        '<label class="v33-quad-toggle">'
+        '<input type="checkbox" id="v33-quad-ci-toggle" checked> '
+        "بازه اطمینان ۸۰٪</label>"
+        '<label class="v33-quad-toggle">'
+        '<input type="checkbox" id="v33-quad-dir-toggle" checked> '
+        "نشانگرهای جهت</label>"
+        "</div>"
+        "</div>"
+    )
+    footer = (
+        '<div class="v33-quad-foot">'
+        "نشانگر زندهٔ هر پنل: صعودی ↑ / نزولی ↓ / صبر ⏸ / تعطیل آخر هفته. "
+        "هر ۴ پنل روی یک محور زمان مشترک همگام هستند؛ خط‌چین عمودی «الان» "
+        "مرز دادهٔ واقعی و ناحیهٔ پیش‌بینی است. پنل ۴ فقط حباب خالص آب‌شده "
+        "(بدون قیمت) را با خط تعادل صفر نشان می‌دهد."
+        "</div>"
+    )
+    return (
+        '<section id="v33-quad-charts-section" class="v33-quad-charts" '
+        'aria-label="نمودار ۴ بخشی عملکرد و پیش‌بینی V3.3" '
+        f'data-v33-quad-data-path="{safe_path}" '
+        f'data-v33-quad-autostart="{autostart_attr}" '
+        f'data-v33-quad-horizon="{horizon}" '
+        f'data-v33-quad-hours="{hours}" '
+        f'data-v33-quad-bubble-unit="{bubble_unit}">'
+        f"{header}{toolbar}"
+        f'<div class="v33-quad-grid" id="v33-quad-charts-grid">{cards_html}</div>'
+        f"{footer}"
+        "</section>"
+    )
+
+
 def render_v33_bubble_shadow_panel(
     snapshot: Mapping[str, Any] | None = None,
     *,
@@ -1032,6 +1261,10 @@ def render_v33_bubble_shadow_panel(
         f' href="{html.escape(pod_path, quote=True)}"'
         ' target="_blank" rel="noopener">اتاق فرمان پادها و سناریوها ↗</a>'
     )
+    quad_section = render_v33_quad_charts_section(
+        data_path=bubble_shadow_data_path,
+        autostart=autostart,
+    )
     if not _snapshot_available(resolved):
         return (
             opening
@@ -1041,7 +1274,9 @@ def render_v33_bubble_shadow_panel(
             f'<p>{FALLBACK_BODY_FA}</p>'
             '</div><div class="bs-banner-meta">'
             + pod_link
-            + "</div></div></section>"
+            + "</div></div>"
+            + quad_section
+            + "</section>"
         )
 
     generated_tehran = _tehran_timestamp(resolved)
@@ -1129,6 +1364,7 @@ def render_v33_bubble_shadow_panel(
         + banner
         + spots
         + refresh_hook
+        + quad_section
         + breakdown
         + desks_html
         + score_section
@@ -1230,6 +1466,10 @@ def render_v33_pod_scenarios_page(
     data_url = pod_base + "/data.json"
     safe_home = html.escape(str(home_url or "/bubble-shadow"), quote=True)
     safe_data = html.escape(data_url, quote=True)
+    quad_section = render_v33_quad_charts_section(
+        data_path=data_url,
+        autostart=True,
+    )
     if _snapshot_available(resolved):
         generated_tehran = _tehran_timestamp(resolved)
         age_minutes = resolved.get("age_minutes")
@@ -1298,7 +1538,7 @@ def render_v33_pod_scenarios_page(
         '<meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
         "<title>اتاق فرمان پادها و سناریوها — مغز مرکزی V3.3</title>"
-        f"<style>{V33_POD_PAGE_CSS}</style>"
+        f"<style>{V33_POD_PAGE_CSS}{V33_QUAD_CHARTS_CSS}</style>"
         "</head>"
         "<body>"
         '<div class="pod-shell" id="pod-scenarios-root"'
@@ -1317,9 +1557,10 @@ def render_v33_pod_scenarios_page(
         "بازگشت به تایم‌لاین حباب ↗</a>"
         "</div>"
         "</header>"
-        f'<main id="pod-body">{body_html}</main>'
+        f'<main id="pod-body">{quad_section}{body_html}</main>'
         "</div>"
         f"{V33_POD_SCENARIOS_SCRIPT}"
+        f"<script>{V33_QUAD_CHARTS_JS}</script>"
         "</body></html>"
     )
     return page.encode("utf-8")
@@ -1400,30 +1641,70 @@ def _unavailable_json_payload(reason_fa: str) -> dict[str, Any]:
 def build_v33_bubble_shadow_json(
     snapshot: Mapping[str, Any] | None = None,
     *,
+    horizon: str = "60m",
+    hours: int = 48,
+    bubble_unit: str = "toman",
     latest_json_path: Path | str = DEFAULT_V33_LATEST_JSON,
     master_db_path: Path | str = DEFAULT_MASTER_BRAIN_DB,
+    herat_db_path: Path | str = DEFAULT_HERAT_DESK_DB,
+    xau_db_path: Path | str = DEFAULT_XAU_DESK_DB,
+    abshodeh_db_path: Path | str = DEFAULT_ABSHODEH_DESK_DB,
+    ohlcv_db_path: Path | str = DEFAULT_OHLCV_DB,
 ) -> dict[str, Any]:
     """Clean JSON payload for ``/bubble-shadow/data.json``."""
 
     resolved = _resolve_snapshot(snapshot, latest_json_path, master_db_path)
     if not _snapshot_available(resolved):
-        return _unavailable_json_payload(
+        payload = _unavailable_json_payload(
             "دادهٔ تایم‌لاین حباب مغز مرکزی V3.3 در دسترس نیست."
         )
-    return _base_json_payload(resolved)
+    else:
+        payload = _base_json_payload(resolved)
+    payload["v33_quad_charts"] = build_v33_quad_charts_payload(
+        horizon=horizon,
+        hours=hours,
+        bubble_unit=bubble_unit,
+        latest_json_path=latest_json_path,
+        master_db_path=master_db_path,
+        herat_db_path=herat_db_path,
+        xau_db_path=xau_db_path,
+        abshodeh_db_path=abshodeh_db_path,
+        ohlcv_db_path=ohlcv_db_path,
+        snapshot=resolved,
+    )
+    return payload
 
 
 def build_v33_pod_scenarios_json(
     snapshot: Mapping[str, Any] | None = None,
     *,
     home_url: str = "/bubble-shadow",
+    horizon: str = "60m",
+    hours: int = 48,
+    bubble_unit: str = "toman",
     latest_json_path: Path | str = DEFAULT_V33_LATEST_JSON,
     master_db_path: Path | str = DEFAULT_MASTER_BRAIN_DB,
+    herat_db_path: Path | str = DEFAULT_HERAT_DESK_DB,
+    xau_db_path: Path | str = DEFAULT_XAU_DESK_DB,
+    abshodeh_db_path: Path | str = DEFAULT_ABSHODEH_DESK_DB,
+    ohlcv_db_path: Path | str = DEFAULT_OHLCV_DB,
 ) -> dict[str, Any]:
     """Clean JSON payload for ``/pod-scenarios/data.json``."""
 
     resolved = _resolve_snapshot(snapshot, latest_json_path, master_db_path)
     pod_base = _derive_pod_scenarios_base(home_url)
+    quad_charts = build_v33_quad_charts_payload(
+        horizon=horizon,
+        hours=hours,
+        bubble_unit=bubble_unit,
+        latest_json_path=latest_json_path,
+        master_db_path=master_db_path,
+        herat_db_path=herat_db_path,
+        xau_db_path=xau_db_path,
+        abshodeh_db_path=abshodeh_db_path,
+        ohlcv_db_path=ohlcv_db_path,
+        snapshot=resolved,
+    )
     if not _snapshot_available(resolved):
         payload = _unavailable_json_payload(
             "دادهٔ اتاق فرمان پادها و سناریوهای V3.3 در دسترس نیست."
@@ -1443,6 +1724,7 @@ def build_v33_pod_scenarios_json(
                 "pods": {},
                 "horizon_keys": [],
                 "desk_keys": [],
+                "v33_quad_charts": quad_charts,
             }
         )
         return payload
@@ -1473,6 +1755,7 @@ def build_v33_pod_scenarios_json(
             },
             "horizon_keys": list(horizons.keys()),
             "desk_keys": list(desks.keys()),
+            "v33_quad_charts": quad_charts,
         }
     )
     return payload
@@ -1612,6 +1895,126 @@ V33_DASHBOARD_CSS = """
 .bs-v33-conf { color: #94a3b8; }
 """
 
+V33_QUAD_CHARTS_CSS = """
+.v33-quad-charts {
+  display: grid; gap: 12px; direction: rtl; margin: 14px 0;
+  padding: 16px 18px; border-radius: 18px;
+  background: #101a30; border: 1px solid rgba(56, 189, 248, 0.28);
+  color: #f8fafc;
+}
+.v33-quad-head {
+  display: flex; flex-wrap: wrap; justify-content: space-between;
+  align-items: center; gap: 10px;
+}
+.v33-quad-kicker {
+  display: block; font-size: 11px; font-weight: 700; color: #7dd3fc;
+}
+.v33-quad-title { margin: 2px 0 0; font-size: 15px; }
+.v33-quad-head-actions {
+  display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+}
+.v33-quad-status { font-size: 11px; color: #94a3b8; }
+.v33-quad-btn {
+  font-family: inherit; font-size: 12px; padding: 5px 11px;
+  border-radius: 999px; border: 1px solid rgba(148, 163, 184, 0.35);
+  background: rgba(15, 23, 42, 0.75); color: #e2e8f0; cursor: pointer;
+}
+.v33-quad-btn:hover { border-color: rgba(56, 189, 248, 0.65); }
+.v33-quad-btn.is-active {
+  border-color: rgba(56, 189, 248, 0.75);
+  background: rgba(56, 189, 248, 0.18); color: #e0f2fe; font-weight: 700;
+}
+.v33-quad-refresh {
+  border-color: rgba(245, 158, 11, 0.5);
+  background: rgba(245, 158, 11, 0.16); color: #fde68a;
+}
+.v33-quad-toolbar {
+  display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center;
+  padding: 10px 12px; border-radius: 14px;
+  background: rgba(11, 19, 41, 0.65);
+  border: 1px solid rgba(148, 163, 184, 0.18);
+}
+.v33-quad-group {
+  display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+}
+.v33-quad-group-label { font-size: 11px; color: #94a3b8; }
+.v33-quad-toggle {
+  display: inline-flex; align-items: center; gap: 5px;
+  font-size: 12px; color: #cbd5e1; cursor: pointer;
+}
+.v33-quad-grid,
+#v33-quad-charts-grid {
+  display: grid; gap: 12px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+@media (max-width: 900px) {
+  .v33-quad-grid,
+  #v33-quad-charts-grid { grid-template-columns: 1fr; }
+}
+.v33-quad-card {
+  display: grid; gap: 8px; padding: 12px 14px; border-radius: 16px;
+  background: #141f36; border: 1px solid rgba(148, 163, 184, 0.22);
+  min-width: 0;
+}
+.v33-quad-charts.is-crosshair .v33-quad-card {
+  border-color: rgba(56, 189, 248, 0.45);
+}
+.v33-quad-card-head {
+  display: flex; flex-wrap: wrap; justify-content: space-between;
+  align-items: flex-start; gap: 8px;
+}
+.v33-quad-card-kicker { display: block; font-size: 10px; color: #94a3b8; }
+.v33-quad-card-title { margin: 2px 0 0; font-size: 13px; color: #f8fafc; }
+.v33-quad-card-sub { display: block; font-size: 10px; color: #94a3b8; }
+.v33-quad-badge {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 800;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: rgba(15, 23, 42, 0.75); color: #cbd5e1; white-space: nowrap;
+}
+.v33-quad-badge.is-up {
+  color: #34d399; border-color: rgba(52, 211, 153, 0.5);
+  background: rgba(16, 185, 129, 0.12);
+}
+.v33-quad-badge.is-down {
+  color: #fb7185; border-color: rgba(251, 113, 133, 0.5);
+  background: rgba(244, 63, 94, 0.12);
+}
+.v33-quad-badge.is-abstain {
+  color: #fcd34d; border-color: rgba(252, 211, 77, 0.5);
+  background: rgba(245, 158, 11, 0.12);
+}
+.v33-quad-badge.is-closed {
+  color: #fca5a5; border-color: rgba(244, 63, 94, 0.45);
+  background: rgba(244, 63, 94, 0.14);
+}
+.v33-quad-hud {
+  display: flex; flex-wrap: wrap; gap: 4px 12px;
+  font-size: 11px; color: #94a3b8;
+}
+.v33-quad-hud-item { display: inline-flex; align-items: center; gap: 4px; }
+.v33-quad-hud strong { color: #f8fafc; font-weight: 700; }
+.v33-quad-canvas-wrap {
+  position: relative; min-height: 290px; border-radius: 12px;
+  overflow: hidden; background: #0b1426;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+}
+.v33-quad-canvas {
+  display: block; width: 100%; height: 290px; touch-action: pan-y;
+}
+.v33-quad-foot { font-size: 11px; color: #94a3b8; }
+.mg-v33-charts-cta {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 4px 10px; border-radius: 999px; font-size: 11px;
+  font-weight: 700; color: #7dd3fc; text-decoration: none;
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  background: rgba(56, 189, 248, 0.12);
+}
+.mg-v33-charts-cta:hover { border-color: rgba(56, 189, 248, 0.8); }
+"""
+
+
+
 V33_POD_PAGE_CSS = (
     V33_DASHBOARD_CSS
     + """
@@ -1677,4 +2080,1275 @@ a { color:#f59e0b; text-decoration:none; }
 
 
 
+
+V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas chart studio. */
+(function () {
+  "use strict";
+
+  if (window.__v33QuadChartsBoot && window.__v33QuadChartsBoot.__v33Boot) {
+    return;
+  }
+
+  var SECTION_ID = "v33-quad-charts-section";
+  var GRID_ID = "v33-quad-charts-grid";
+  var REFRESH_MS = 60000;
+  var PANELS = [
+    { key: "master_price", canvasId: "v33-chart-master" },
+    { key: "herat_usd", canvasId: "v33-chart-herat" },
+    { key: "xau_ounce", canvasId: "v33-chart-xau" },
+    { key: "abshodeh_bubble", canvasId: "v33-chart-abshodeh-bubble" }
+  ];
+  var FA_DIGITS = ["۰", "۱", "۲", "۳", "۴", "۵", "۶", "۷", "۸", "۹"];
+  var COLORS = {
+    bg: "#0b1426",
+    grid: "rgba(148, 163, 184, 0.13)",
+    axis: "#94a3b8",
+    muted: "#94a3b8",
+    actual: "#38bdf8",
+    pred: "#f59e0b",
+    forecast: "#fbbf24",
+    forecastDot: "#fde68a",
+    glow: "rgba(245, 158, 11, 0.85)",
+    bandFill: "rgba(245, 158, 11, 0.13)",
+    bandStroke: "rgba(245, 158, 11, 0.28)",
+    weekendFill: "rgba(244, 63, 94, 0.10)",
+    closed: "#fca5a5",
+    forecastFill: "rgba(245, 158, 11, 0.06)",
+    nowLine: "rgba(245, 158, 11, 0.55)",
+    nowText: "#fcd34d",
+    zeroLine: "rgba(226, 232, 240, 0.55)",
+    zeroText: "#cbd5e1",
+    up: "#34d399",
+    down: "#fb7185",
+    flat: "#fcd34d",
+    crosshair: "rgba(226, 232, 240, 0.65)",
+    crosshairText: "#e2e8f0"
+  };
+  var state = {
+    booted: false,
+    loading: false,
+    pendingReload: false,
+    timer: null,
+    horizon: "60m",
+    hours: 48,
+    bubbleUnit: "toman",
+    showBand: true,
+    showMarkers: true,
+    charts: null,
+    range: null,
+    hoverEpoch: null,
+    rafPending: false,
+    windowBound: false,
+    canvasBound: {},
+    resizeObserver: null
+  };
+
+  function sectionEl() {
+    return document.getElementById(SECTION_ID);
+  }
+
+  function numeric(value) {
+    if (typeof value === "number") {
+      return isFinite(value) ? value : null;
+    }
+    if (value === null || value === undefined || value === "") return null;
+    var parsed = Number(value);
+    return isFinite(parsed) ? parsed : null;
+  }
+
+  function faDigits(text) {
+    return String(text).replace(/[0-9]/g, function (digit) {
+      return FA_DIGITS[Number(digit)];
+    });
+  }
+
+  function faNum(value, decimals) {
+    var n = numeric(value);
+    if (n === null) return "—";
+    var digits = decimals === undefined ? 0 : Math.max(0, decimals);
+    var parts = Math.abs(n).toFixed(digits).split(".");
+    parts[0] = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+    return (n < 0 ? "-" : "") + faDigits(parts.join("."));
+  }
+
+  function faSigned(value, decimals) {
+    var n = numeric(value);
+    if (n === null) return "—";
+    var body = faNum(Math.abs(n), decimals);
+    if (n > 0) return "+" + body;
+    if (n < 0) return "-" + body;
+    return body;
+  }
+
+  function faPercent(value) {
+    var n = numeric(value);
+    if (n === null) return "—";
+    var pct = Math.abs(n) <= 1.5 ? n * 100 : n;
+    return faNum(pct, 1) + "٪";
+  }
+
+
+  function pad2(value) {
+    return (value < 10 ? "0" : "") + value;
+  }
+
+  function tehranParts(epoch) {
+    var moment = new Date((Number(epoch) + 12600) * 1000);
+    return {
+      month: moment.getUTCMonth() + 1,
+      day: moment.getUTCDate(),
+      hour: moment.getUTCHours(),
+      minute: moment.getUTCMinutes()
+    };
+  }
+
+  function fmtTime(epoch, withDate) {
+    var p = tehranParts(epoch);
+    var clock = faDigits(pad2(p.hour) + ":" + pad2(p.minute));
+    if (!withDate) return clock;
+    return faDigits(pad2(p.month) + "/" + pad2(p.day)) + " " + clock;
+  }
+
+  function unitOf(panel) {
+    return panel && panel.unit ? String(panel.unit) : "";
+  }
+
+  function fmtValue(panel, value, signed) {
+    var n = numeric(value);
+    if (n === null) return "—";
+    var unit = unitOf(panel);
+    if (unit === "bps") return (signed ? faSigned(n, 1) : faNum(n, 1)) + " bps";
+    if (unit === "دلار") return (signed ? faSigned(n, 2) : faNum(n, 2)) + " $";
+    return (signed ? faSigned(n, 0) : faNum(n, 0)) + " تومان";
+  }
+
+  function fmtAxis(panel, value) {
+    var n = numeric(value);
+    if (n === null) return "—";
+    var unit = unitOf(panel);
+    if (unit === "bps") return faNum(n, 1);
+    if (unit === "دلار") return faNum(n, 2);
+    var abs = Math.abs(n);
+    if (abs >= 1e9) return faNum(n / 1e9, 2) + " میلیارد";
+    if (abs >= 1e6) return faNum(n / 1e6, 2) + " م";
+    return faNum(n, 0);
+  }
+
+  function niceTicks(minimum, maximum, count) {
+    if (!isFinite(minimum) || !isFinite(maximum) || maximum <= minimum) {
+      return [];
+    }
+    var span = maximum - minimum;
+    var step = span / Math.max(2, count);
+    var magnitude = Math.pow(10, Math.floor(Math.log(step) / Math.LN10));
+    var error = step / magnitude;
+    if (error >= 7.5) step = magnitude * 10;
+    else if (error >= 3.5) step = magnitude * 5;
+    else if (error >= 1.5) step = magnitude * 2;
+    var ticks = [];
+    var start = Math.ceil(minimum / step) * step;
+    for (var value = start; value <= maximum + step * 0.5; value += step) {
+      ticks.push(Math.round(value * 1e6) / 1e6);
+      if (ticks.length > 14) break;
+    }
+    return ticks;
+  }
+
+  function prepareCanvas(canvas) {
+    var rect = canvas.getBoundingClientRect();
+    if (!rect || rect.width < 10 || rect.height < 10) return null;
+    var cssWidth = Math.max(220, Math.round(rect.width));
+    var cssHeight = Math.max(220, Math.round(rect.height));
+    var ratio = Math.max(1, window.devicePixelRatio || 1);
+    var pixelWidth = Math.round(cssWidth * ratio);
+    var pixelHeight = Math.round(cssHeight * ratio);
+    if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+      canvas.width = pixelWidth;
+      canvas.height = pixelHeight;
+    }
+    var ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+    return { ctx: ctx, width: cssWidth, height: cssHeight };
+  }
+
+  function geometry(width, height) {
+    var plotL = 14;
+    var plotR = Math.max(plotL + 40, width - 66);
+    var plotT = 14;
+    var plotB = Math.max(plotT + 40, height - 28);
+    return {
+      plotL: plotL, plotR: plotR, plotT: plotT, plotB: plotB,
+      plotW: plotR - plotL, plotH: plotB - plotT
+    };
+  }
+
+  function xOf(epoch, range, geo) {
+    if (!range || range.max <= range.min) return geo.plotL;
+    var ratio = (Number(epoch) - range.min) / (range.max - range.min);
+    if (!isFinite(ratio)) ratio = 0;
+    ratio = Math.max(0, Math.min(1, ratio));
+    return geo.plotL + ratio * geo.plotW;
+  }
+
+  function yOf(value, bounds, geo) {
+    var ratio = (Number(value) - bounds.min) / (bounds.max - bounds.min);
+    if (!isFinite(ratio)) ratio = 0;
+    ratio = Math.max(0, Math.min(1, ratio));
+    return geo.plotB - ratio * geo.plotH;
+  }
+
+
+  function resolveRange(charts) {
+    var shared = charts && charts.shared_time_range ? charts.shared_time_range : null;
+    var min = shared ? numeric(shared.min_epoch) : null;
+    var max = shared ? numeric(shared.max_epoch) : null;
+    var now = shared ? numeric(shared.now_epoch) : null;
+    if (min !== null && max !== null && max > min) {
+      return { min: min, max: max, now: now !== null ? now : max };
+    }
+    var lo = Infinity;
+    var hi = -Infinity;
+    var latest = null;
+    var panels = charts && charts.panels ? charts.panels : {};
+    Object.keys(panels).forEach(function (key) {
+      var panel = panels[key] || {};
+      var series = panel.actual_series || [];
+      for (var i = 0; i < series.length; i++) {
+        var t = numeric(series[i] && series[i].t);
+        if (t !== null) {
+          if (t < lo) lo = t;
+          if (t > hi) hi = t;
+          if (latest === null || t > latest) latest = t;
+        }
+      }
+      var hist = panel.predicted_history || [];
+      for (var j = 0; j < hist.length; j++) {
+        var ht = numeric(hist[j] && hist[j].t);
+        if (ht !== null) {
+          if (ht < lo) lo = ht;
+          if (ht > hi) hi = ht;
+        }
+      }
+      var fc = panel.forward_forecast || [];
+      for (var k = 0; k < fc.length; k++) {
+        var ft = numeric(fc[k] && fc[k].t);
+        if (ft !== null) {
+          if (ft < lo) lo = ft;
+          if (ft > hi) hi = ft;
+        }
+      }
+    });
+    if (!isFinite(lo) || !isFinite(hi) || hi <= lo) return null;
+    return { min: lo, max: hi, now: latest !== null ? latest : hi };
+  }
+
+  function computeBounds(panel, includeBand) {
+    var lo = Infinity;
+    var hi = -Infinity;
+    function take(value) {
+      if (value === null || value === undefined) return;
+      var n = numeric(value);
+      if (n === null) return;
+      if (n < lo) lo = n;
+      if (n > hi) hi = n;
+    }
+    var actual = Array.isArray(panel.actual_series) ? panel.actual_series : [];
+    var i;
+    for (i = 0; i < actual.length; i++) take(actual[i] && actual[i].v);
+    var hist = Array.isArray(panel.predicted_history) ? panel.predicted_history : [];
+    for (i = 0; i < hist.length; i++) {
+      var hp = hist[i] || {};
+      take(hp.pred);
+      if (includeBand) {
+        take(hp.q10);
+        take(hp.q90);
+      }
+    }
+    var fc = Array.isArray(panel.forward_forecast) ? panel.forward_forecast : [];
+    for (i = 0; i < fc.length; i++) {
+      var fp = fc[i] || {};
+      take(fp.pred);
+      if (includeBand) {
+        take(fp.q10);
+        take(fp.q90);
+      }
+    }
+    take(panel.zero_line);
+    if (!isFinite(lo) || !isFinite(hi)) return null;
+    if (lo === hi) {
+      var pad = Math.abs(lo) * 0.02 || 1;
+      lo -= pad;
+      hi += pad;
+    }
+    var margin = (hi - lo) * 0.08;
+    return { min: lo - margin, max: hi + margin };
+  }
+
+  function nearestByT(points, epoch) {
+    if (!Array.isArray(points) || !points.length) return null;
+    var best = null;
+    var bestDistance = Infinity;
+    var target = numeric(epoch);
+    if (target === null) return null;
+    for (var i = 0; i < points.length; i++) {
+      var point = points[i];
+      var t = point ? numeric(point.t) : null;
+      if (t === null) continue;
+      var distance = Math.abs(t - target);
+      if (distance < bestDistance) {
+        bestDistance = distance;
+        best = point;
+      }
+    }
+    return best;
+  }
+
+  function nearestPredictionPoint(panel, epoch) {
+    var points = [];
+    var hist = Array.isArray(panel.predicted_history) ? panel.predicted_history : [];
+    var i;
+    for (i = 0; i < hist.length; i++) {
+      var hp = hist[i] || {};
+      if (numeric(hp.t) !== null && numeric(hp.pred) !== null) {
+        points.push({ t: numeric(hp.t), pred: numeric(hp.pred) });
+      }
+    }
+    var fc = Array.isArray(panel.forward_forecast) ? panel.forward_forecast : [];
+    for (i = 0; i < fc.length; i++) {
+      var fp = fc[i] || {};
+      if (numeric(fp.t) !== null && numeric(fp.pred) !== null) {
+        points.push({ t: numeric(fp.t), pred: numeric(fp.pred) });
+      }
+    }
+    return nearestByT(points, epoch);
+  }
+
+  function latestActual(panel) {
+    var series = Array.isArray(panel.actual_series) ? panel.actual_series : [];
+    var best = null;
+    var bestT = -Infinity;
+    for (var i = 0; i < series.length; i++) {
+      var t = numeric(series[i] && series[i].t);
+      var v = numeric(series[i] && series[i].v);
+      if (t !== null && v !== null && t >= bestT) {
+        bestT = t;
+        best = { t: t, v: v };
+      }
+    }
+    return best ? best.v : null;
+  }
+
+  function latestPrediction(panel) {
+    var fc = Array.isArray(panel.forward_forecast) ? panel.forward_forecast : [];
+    if (fc.length) {
+      var value = numeric(fc[fc.length - 1].pred);
+      if (value !== null) return value;
+    }
+    var hist = Array.isArray(panel.predicted_history) ? panel.predicted_history : [];
+    if (hist.length) return numeric(hist[hist.length - 1].pred);
+    return null;
+  }
+
+
+  function drawPanel(panel, spec, canvas, range) {
+    var prepared = prepareCanvas(canvas);
+    if (!prepared) return;
+    var ctx = prepared.ctx;
+    var width = prepared.width;
+    var height = prepared.height;
+    ctx.clearRect(0, 0, width, height);
+    ctx.fillStyle = COLORS.bg;
+    ctx.fillRect(0, 0, width, height);
+    var geo = geometry(width, height);
+    var bounds = panel ? computeBounds(panel, state.showBand) : null;
+    if (!panel || !bounds || !range) {
+      ctx.fillStyle = COLORS.muted;
+      ctx.font = "12px Tahoma, sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText("دادهٔ کافی برای این پنل در دسترس نیست", width / 2, height / 2);
+      return;
+    }
+    var i;
+
+    /* Weekend closure bands (Panel 3 XAU). */
+    var bands = Array.isArray(panel.weekend_bands) ? panel.weekend_bands : [];
+    for (i = 0; i < bands.length; i++) {
+      var band = bands[i] || {};
+      var bandStart = numeric(band.start !== undefined ? band.start : band.start_epoch);
+      var bandEnd = numeric(band.end !== undefined ? band.end : band.end_epoch);
+      if (bandStart === null || bandEnd === null || bandEnd <= bandStart) continue;
+      var clampedStart = Math.max(bandStart, range.min);
+      var clampedEnd = Math.min(bandEnd, range.max);
+      if (clampedEnd <= clampedStart) continue;
+      var bx0 = xOf(clampedStart, range, geo);
+      var bx1 = xOf(clampedEnd, range, geo);
+      ctx.fillStyle = COLORS.weekendFill;
+      ctx.fillRect(bx0, geo.plotT, Math.max(1, bx1 - bx0), geo.plotH);
+      if (bx1 - bx0 > 34) {
+        ctx.fillStyle = COLORS.closed;
+        ctx.font = "10px Tahoma, sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "top";
+        ctx.fillText("تعطیل", (bx0 + bx1) / 2, geo.plotT + 4);
+      }
+    }
+
+    /* Forward forecast zone (x > now) and vertical dashed "now" line. */
+    var nowEpoch = numeric(range.now);
+    if (nowEpoch !== null && nowEpoch > range.min && nowEpoch < range.max) {
+      var nowX = xOf(nowEpoch, range, geo);
+      ctx.fillStyle = COLORS.forecastFill;
+      ctx.fillRect(nowX, geo.plotT, Math.max(0, geo.plotR - nowX), geo.plotH);
+      ctx.save();
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = COLORS.nowLine;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(nowX, geo.plotT);
+      ctx.lineTo(nowX, geo.plotB);
+      ctx.stroke();
+      ctx.restore();
+      ctx.fillStyle = COLORS.nowText;
+      ctx.font = "10px Tahoma, sans-serif";
+      ctx.textAlign = nowX > geo.plotR - 30 ? "right" : "left";
+      ctx.textBaseline = "top";
+      ctx.fillText(
+        "الان",
+        nowX + (nowX > geo.plotR - 30 ? -4 : 4),
+        geo.plotT + 4
+      );
+    }
+
+    /* Gridlines + Persian axis labels. */
+    ctx.save();
+    ctx.strokeStyle = COLORS.grid;
+    ctx.lineWidth = 1;
+    ctx.font = "10px Tahoma, sans-serif";
+    var yTicks = niceTicks(bounds.min, bounds.max, 4);
+    for (i = 0; i < yTicks.length; i++) {
+      var yv = yTicks[i];
+      var yy = yOf(yv, bounds, geo);
+      ctx.beginPath();
+      ctx.moveTo(geo.plotL, yy);
+      ctx.lineTo(geo.plotR, yy);
+      ctx.stroke();
+      ctx.fillStyle = COLORS.axis;
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText(fmtAxis(panel, yv), geo.plotR + 6, yy);
+    }
+    var xTicks = niceTicks(range.min, range.max, 5);
+    var withDate = range.max - range.min > 36 * 3600;
+    for (i = 0; i < xTicks.length; i++) {
+      var xv = xTicks[i];
+      var xx = xOf(xv, range, geo);
+      if (xx < geo.plotL - 1 || xx > geo.plotR + 1) continue;
+      ctx.beginPath();
+      ctx.moveTo(xx, geo.plotT);
+      ctx.lineTo(xx, geo.plotB);
+      ctx.stroke();
+      ctx.fillStyle = COLORS.axis;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "top";
+      var labelX = Math.min(Math.max(xx, geo.plotL + 28), geo.plotR - 28);
+      ctx.fillText(fmtTime(xv, withDate), labelX, geo.plotB + 6);
+    }
+    ctx.strokeStyle = "rgba(148, 163, 184, 0.2)";
+    ctx.strokeRect(geo.plotL, geo.plotT, geo.plotW, geo.plotH);
+    ctx.restore();
+
+    /* Panel 4 horizontal zero equilibrium line. */
+    var zeroLine = numeric(panel.zero_line);
+    if (zeroLine !== null) {
+      var zeroY = yOf(zeroLine, bounds, geo);
+      ctx.save();
+      ctx.setLineDash([6, 5]);
+      ctx.strokeStyle = COLORS.zeroLine;
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(geo.plotL, zeroY);
+      ctx.lineTo(geo.plotR, zeroY);
+      ctx.stroke();
+      ctx.restore();
+      ctx.fillStyle = COLORS.zeroText;
+      ctx.font = "10px Tahoma, sans-serif";
+      ctx.textAlign = "right";
+      ctx.textBaseline = "bottom";
+      ctx.fillText("خط تعادل صفر حباب", geo.plotR - 4, zeroY - 3);
+    }
+
+
+    var hist = Array.isArray(panel.predicted_history) ? panel.predicted_history : [];
+    var fc = Array.isArray(panel.forward_forecast) ? panel.forward_forecast : [];
+
+    /* q10..q90 uncertainty band across history + forward forecast. */
+    if (state.showBand) {
+      var bandPoints = [];
+      for (i = 0; i < hist.length; i++) {
+        var hbp = hist[i] || {};
+        var hbt = numeric(hbp.t);
+        var hb10 = numeric(hbp.q10);
+        var hb90 = numeric(hbp.q90);
+        if (hbt !== null && hb10 !== null && hb90 !== null) {
+          bandPoints.push({ t: hbt, q10: hb10, q90: hb90 });
+        }
+      }
+      for (i = 0; i < fc.length; i++) {
+        var fbp = fc[i] || {};
+        var fbt = numeric(fbp.t);
+        var fb10 = numeric(fbp.q10);
+        var fb90 = numeric(fbp.q90);
+        if (fbt !== null && fb10 !== null && fb90 !== null) {
+          bandPoints.push({ t: fbt, q10: fb10, q90: fb90 });
+        }
+      }
+      bandPoints.sort(function (left, right) { return left.t - right.t; });
+      if (bandPoints.length >= 2) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(
+          xOf(bandPoints[0].t, range, geo),
+          yOf(bandPoints[0].q90, bounds, geo)
+        );
+        for (i = 1; i < bandPoints.length; i++) {
+          ctx.lineTo(
+            xOf(bandPoints[i].t, range, geo),
+            yOf(bandPoints[i].q90, bounds, geo)
+          );
+        }
+        for (i = bandPoints.length - 1; i >= 0; i--) {
+          ctx.lineTo(
+            xOf(bandPoints[i].t, range, geo),
+            yOf(bandPoints[i].q10, bounds, geo)
+          );
+        }
+        ctx.closePath();
+        ctx.fillStyle = COLORS.bandFill;
+        ctx.fill();
+        ctx.strokeStyle = COLORS.bandStroke;
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    /* Actual line (crisp solid cyan). */
+    var actualSeries = Array.isArray(panel.actual_series) ? panel.actual_series : [];
+    var actualPoints = [];
+    for (i = 0; i < actualSeries.length; i++) {
+      var ap = actualSeries[i] || {};
+      var at = numeric(ap.t);
+      var av = numeric(ap.v);
+      if (at !== null && av !== null) actualPoints.push({ t: at, v: av });
+    }
+    actualPoints.sort(function (left, right) { return left.t - right.t; });
+    if (actualPoints.length) {
+      ctx.save();
+      ctx.strokeStyle = COLORS.actual;
+      ctx.lineWidth = 2;
+      ctx.lineJoin = "round";
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      for (i = 0; i < actualPoints.length; i++) {
+        var ax = xOf(actualPoints[i].t, range, geo);
+        var ay = yOf(actualPoints[i].v, bounds, geo);
+        if (i === 0) ctx.moveTo(ax, ay); else ctx.lineTo(ax, ay);
+      }
+      ctx.stroke();
+      if (actualPoints.length === 1) {
+        ctx.fillStyle = COLORS.actual;
+        ctx.beginPath();
+        ctx.arc(
+          xOf(actualPoints[0].t, range, geo),
+          yOf(actualPoints[0].v, bounds, geo),
+          2.5, 0, Math.PI * 2
+        );
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    /* Historical predictions plotted at target_epoch (dashed amber). */
+    var histPoints = [];
+    for (i = 0; i < hist.length; i++) {
+      var hp = hist[i] || {};
+      var ht = numeric(hp.t);
+      var hv = numeric(hp.pred);
+      if (ht !== null && hv !== null) {
+        histPoints.push({ t: ht, v: hv });
+      }
+    }
+    histPoints.sort(function (left, right) { return left.t - right.t; });
+    if (histPoints.length) {
+      ctx.save();
+      ctx.strokeStyle = COLORS.pred;
+      ctx.lineWidth = 1.6;
+      ctx.setLineDash([5, 4]);
+      ctx.beginPath();
+      for (i = 0; i < histPoints.length; i++) {
+        var hpx = xOf(histPoints[i].t, range, geo);
+        var hpy = yOf(histPoints[i].v, bounds, geo);
+        if (i === 0) ctx.moveTo(hpx, hpy); else ctx.lineTo(hpx, hpy);
+      }
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = COLORS.pred;
+      for (i = 0; i < histPoints.length; i++) {
+        ctx.beginPath();
+        ctx.arc(
+          xOf(histPoints[i].t, range, geo),
+          yOf(histPoints[i].v, bounds, geo),
+          2.1, 0, Math.PI * 2
+        );
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+
+    /* Forward 4-horizon trajectory glowing from latest actual to targets. */
+    var fcPoints = [];
+    for (i = 0; i < fc.length; i++) {
+      var fp = fc[i] || {};
+      var ft = numeric(fp.t);
+      var fv = numeric(fp.pred);
+      if (ft !== null && fv !== null) {
+        fcPoints.push({
+          t: ft, v: fv,
+          q10: numeric(fp.q10), q90: numeric(fp.q90),
+          dir: fp.dir, origin: numeric(fp.origin_t)
+        });
+      }
+    }
+    fcPoints.sort(function (left, right) { return left.t - right.t; });
+    if (fcPoints.length) {
+      var pathPoints = [];
+      if (actualPoints.length) {
+        var lastActual = actualPoints[actualPoints.length - 1];
+        pathPoints.push({ t: lastActual.t, v: lastActual.v });
+      } else {
+        var originT = fcPoints[0].origin !== null ? fcPoints[0].origin : fcPoints[0].t;
+        pathPoints.push({ t: originT, v: fcPoints[0].v });
+      }
+      for (i = 0; i < fcPoints.length; i++) {
+        pathPoints.push({ t: fcPoints[i].t, v: fcPoints[i].v });
+      }
+      if (state.showBand) {
+        ctx.save();
+        ctx.strokeStyle = COLORS.bandStroke;
+        ctx.lineWidth = 1;
+        for (i = 0; i < fcPoints.length; i++) {
+          if (fcPoints[i].q10 === null || fcPoints[i].q90 === null) continue;
+          var whiskerX = xOf(fcPoints[i].t, range, geo);
+          ctx.beginPath();
+          ctx.moveTo(whiskerX, yOf(fcPoints[i].q10, bounds, geo));
+          ctx.lineTo(whiskerX, yOf(fcPoints[i].q90, bounds, geo));
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+      ctx.save();
+      ctx.shadowColor = COLORS.glow;
+      ctx.shadowBlur = 10;
+      ctx.strokeStyle = COLORS.forecast;
+      ctx.lineWidth = 2.4;
+      ctx.lineJoin = "round";
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      for (i = 0; i < pathPoints.length; i++) {
+        var fx = xOf(pathPoints[i].t, range, geo);
+        var fy = yOf(pathPoints[i].v, bounds, geo);
+        if (i === 0) ctx.moveTo(fx, fy); else ctx.lineTo(fx, fy);
+      }
+      ctx.stroke();
+      ctx.restore();
+      ctx.save();
+      ctx.fillStyle = COLORS.forecastDot;
+      ctx.strokeStyle = COLORS.forecast;
+      ctx.lineWidth = 1.2;
+      for (i = 0; i < fcPoints.length; i++) {
+        ctx.beginPath();
+        ctx.arc(
+          xOf(fcPoints[i].t, range, geo),
+          yOf(fcPoints[i].v, bounds, geo),
+          3.2, 0, Math.PI * 2
+        );
+        ctx.fill();
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    /* Directional markers (UP ▲ / DOWN ▼ / ABSTAIN ⏸). */
+    if (state.showMarkers) {
+      ctx.save();
+      ctx.font = "11px Tahoma, sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "alphabetic";
+      var markerColor = { UP: COLORS.up, DOWN: COLORS.down, ABSTAIN: COLORS.flat };
+      var markerGlyph = { UP: "▲", DOWN: "▼", ABSTAIN: "⏸" };
+      var drawMarker = function (pointT, pointV, direction) {
+        var code = direction === "UP" || direction === "DOWN" ? direction : "ABSTAIN";
+        var mx = xOf(pointT, range, geo);
+        var my = yOf(pointV, bounds, geo);
+        var offset = code === "UP" ? -9 : (code === "DOWN" ? 14 : -9);
+        ctx.fillStyle = markerColor[code];
+        ctx.fillText(markerGlyph[code], mx, my + offset);
+      };
+      for (i = 0; i < hist.length; i++) {
+        var hmark = hist[i] || {};
+        var mt = numeric(hmark.t);
+        var mv = numeric(hmark.pred);
+        if (mt !== null && mv !== null) drawMarker(mt, mv, hmark.dir);
+      }
+      for (i = 0; i < fc.length; i++) {
+        var fmark = fc[i] || {};
+        var fmt = numeric(fmark.t);
+        var fmv = numeric(fmark.pred);
+        if (fmt !== null && fmv !== null) drawMarker(fmt, fmv, fmark.dir);
+      }
+      ctx.restore();
+    }
+
+
+    /* Synchronized crosshair (shared hover epoch across all four canvases). */
+    var hoverEpoch = numeric(state.hoverEpoch);
+    if (hoverEpoch !== null && hoverEpoch >= range.min && hoverEpoch <= range.max) {
+      var crossX = xOf(hoverEpoch, range, geo);
+      ctx.save();
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = COLORS.crosshair;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(crossX, geo.plotT);
+      ctx.lineTo(crossX, geo.plotB);
+      ctx.stroke();
+      ctx.restore();
+      var nearest = nearestByT(actualPoints, hoverEpoch);
+      if (nearest && Math.abs(nearest.t - hoverEpoch) <= (range.max - range.min) * 0.08) {
+        ctx.save();
+        ctx.fillStyle = COLORS.actual;
+        ctx.strokeStyle = COLORS.bg;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc(
+          xOf(nearest.t, range, geo),
+          yOf(nearest.v, bounds, geo),
+          3.4, 0, Math.PI * 2
+        );
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      }
+      ctx.save();
+      ctx.font = "10px Tahoma, sans-serif";
+      ctx.fillStyle = COLORS.crosshairText;
+      ctx.textBaseline = "top";
+      var hoverLabel = fmtTime(hoverEpoch, range.max - range.min > 36 * 3600);
+      if (crossX > geo.plotR - 70) {
+        ctx.textAlign = "right";
+        ctx.fillText(hoverLabel, crossX - 4, geo.plotT + 2);
+      } else {
+        ctx.textAlign = "left";
+        ctx.fillText(hoverLabel, crossX + 4, geo.plotT + 2);
+      }
+      ctx.restore();
+    }
+  }
+
+  function renderPlaceholder(message) {
+    PANELS.forEach(function (spec) {
+      var canvas = document.getElementById(spec.canvasId);
+      if (!canvas) return;
+      var prepared = prepareCanvas(canvas);
+      if (!prepared) return;
+      prepared.ctx.clearRect(0, 0, prepared.width, prepared.height);
+      prepared.ctx.fillStyle = COLORS.bg;
+      prepared.ctx.fillRect(0, 0, prepared.width, prepared.height);
+      prepared.ctx.fillStyle = COLORS.muted;
+      prepared.ctx.font = "12px Tahoma, sans-serif";
+      prepared.ctx.textAlign = "center";
+      prepared.ctx.textBaseline = "middle";
+      prepared.ctx.fillText(message, prepared.width / 2, prepared.height / 2);
+    });
+  }
+
+  function renderAll() {
+    var charts = state.charts;
+    if (!charts || !charts.panels || typeof charts.panels !== "object") {
+      renderPlaceholder("در حال بارگذاری نمودارهای V3.3…");
+      updateHuds();
+      return;
+    }
+    var range = resolveRange(charts);
+    state.range = range;
+    if (!range) {
+      renderPlaceholder("بازهٔ زمانی در دسترس نیست");
+      updateHuds();
+      return;
+    }
+    PANELS.forEach(function (spec) {
+      var canvas = document.getElementById(spec.canvasId);
+      if (!canvas) return;
+      var panel = charts.panels[spec.key] || null;
+      drawPanel(panel, spec, canvas, range);
+    });
+    updateHuds();
+  }
+
+  function requestRender() {
+    if (state.rafPending) return;
+    state.rafPending = true;
+    var raf = window.requestAnimationFrame || function (callback) {
+      return window.setTimeout(callback, 16);
+    };
+    raf(function () {
+      state.rafPending = false;
+      renderAll();
+    });
+  }
+
+
+  function setHud(key, field, text) {
+    var root = document.querySelector('[data-v33-quad-hud="' + key + '"]');
+    if (!root) return;
+    var node = root.querySelector('[data-v33-hud="' + field + '"]');
+    if (node) node.textContent = text;
+  }
+
+  function updateHuds() {
+    var charts = state.charts;
+    var hoverEpoch = numeric(state.hoverEpoch);
+    PANELS.forEach(function (spec) {
+      var panel = charts && charts.panels && charts.panels[spec.key]
+        ? charts.panels[spec.key]
+        : null;
+      var badge = document.querySelector('[data-v33-quad-badge="' + spec.key + '"]');
+      if (!panel) {
+        if (badge) {
+          badge.textContent = "داده‌ای نیست";
+          badge.className = "v33-quad-badge";
+        }
+        setHud(spec.key, "actual", "—");
+        setHud(spec.key, "pred", "—");
+        setHud(spec.key, "err", "—");
+        setHud(spec.key, "hit", "—");
+        return;
+      }
+      var metrics = panel.metrics && typeof panel.metrics === "object"
+        ? panel.metrics
+        : {};
+      var direction = metrics.latest_dir;
+      if (spec.key === "xau_ounce" && metrics.is_weekend_closed) {
+        if (badge) {
+          badge.textContent = "تعطیل آخر هفته";
+          badge.className = "v33-quad-badge is-closed";
+        }
+      } else if (direction === "UP") {
+        if (badge) {
+          badge.textContent = "صعودی ↑";
+          badge.className = "v33-quad-badge is-up";
+        }
+      } else if (direction === "DOWN") {
+        if (badge) {
+          badge.textContent = "نزولی ↓";
+          badge.className = "v33-quad-badge is-down";
+        }
+      } else if (direction === "ABSTAIN") {
+        if (badge) {
+          badge.textContent = "صبر ⏸";
+          badge.className = "v33-quad-badge is-abstain";
+        }
+      } else if (badge) {
+        badge.textContent = "در انتظار داده";
+        badge.className = "v33-quad-badge";
+      }
+      var actualValue = numeric(metrics.latest_actual);
+      var predValue = numeric(metrics.latest_pred);
+      var errValue = numeric(metrics.mae_unit);
+      var hitValue = numeric(metrics.dir_hit_rate);
+      if (actualValue === null) actualValue = latestActual(panel);
+      if (predValue === null) predValue = latestPrediction(panel);
+      var hovering = hoverEpoch !== null;
+      if (hovering) {
+        var series = Array.isArray(panel.actual_series) ? panel.actual_series : [];
+        var actualPoints = [];
+        for (var i = 0; i < series.length; i++) {
+          var ap = series[i] || {};
+          var t = numeric(ap.t);
+          var v = numeric(ap.v);
+          if (t !== null && v !== null) actualPoints.push({ t: t, v: v });
+        }
+        var nearestActual = nearestByT(actualPoints, hoverEpoch);
+        var nearestPred = nearestPredictionPoint(panel, hoverEpoch);
+        if (nearestActual) actualValue = nearestActual.v;
+        if (nearestPred) predValue = numeric(nearestPred.pred);
+        if (actualValue !== null && predValue !== null) {
+          errValue = actualValue - predValue;
+        }
+      }
+      setHud(spec.key, "actual", fmtValue(panel, actualValue, false));
+      setHud(spec.key, "pred", fmtValue(panel, predValue, false));
+      setHud(spec.key, "err", errValue === null
+        ? "—"
+        : fmtValue(panel, errValue, hovering));
+      setHud(spec.key, "hit", hitValue === null ? "—" : faPercent(hitValue));
+    });
+  }
+
+
+  function syncToolbar() {
+    var sec = sectionEl();
+    if (!sec) return;
+    var setGroup = function (attribute, activeValue) {
+      var nodes = sec.querySelectorAll("[" + attribute + "]");
+      for (var i = 0; i < nodes.length; i++) {
+        var node = nodes[i];
+        var active = node.getAttribute(attribute) === activeValue;
+        node.classList.toggle("is-active", active);
+        node.setAttribute("aria-pressed", active ? "true" : "false");
+      }
+    };
+    setGroup("data-v33-quad-horizon", state.horizon);
+    setGroup("data-v33-quad-hours", String(state.hours));
+    setGroup("data-v33-quad-bubble-unit", state.bubbleUnit);
+    var bandToggle = document.getElementById("v33-quad-ci-toggle");
+    if (bandToggle) bandToggle.checked = !!state.showBand;
+    var dirToggle = document.getElementById("v33-quad-dir-toggle");
+    if (dirToggle) dirToggle.checked = !!state.showMarkers;
+  }
+
+  function readConfig(sec) {
+    var horizon = sec.getAttribute("data-v33-quad-horizon");
+    if (["30m", "60m", "120m", "240m"].indexOf(horizon) !== -1) {
+      state.horizon = horizon;
+    }
+    var hours = parseInt(sec.getAttribute("data-v33-quad-hours") || "", 10);
+    if (isFinite(hours) && hours > 0) state.hours = hours;
+    var unit = sec.getAttribute("data-v33-quad-bubble-unit");
+    if (unit === "toman" || unit === "bps") state.bubbleUnit = unit;
+  }
+
+  function applySelected(selected) {
+    if (!selected || typeof selected !== "object") return;
+    if (selected.horizon && ["30m", "60m", "120m", "240m"].indexOf(String(selected.horizon)) !== -1) {
+      state.horizon = String(selected.horizon);
+    }
+    var hours = numeric(selected.hours);
+    if (hours !== null && hours > 0) state.hours = Math.round(hours);
+    var unit = String(selected.bubble_unit || "");
+    if (unit === "toman" || unit === "bps") state.bubbleUnit = unit;
+  }
+
+  function setStatus(text) {
+    var node = document.getElementById("v33-quad-status");
+    if (node) node.textContent = text;
+  }
+
+  function updateLastUpdated() {
+    var nowEpoch = Math.floor(Date.now() / 1000);
+    setStatus(
+      "به‌روزرسانی خودکار ۶۰ ثانیه‌ای · آخرین دریافت: " + fmtTime(nowEpoch, false)
+    );
+  }
+
+  function buildUrl(sec) {
+    var base = sec.getAttribute("data-v33-quad-data-path") || "/bubble-shadow/data.json";
+    return base
+      + "?horizon=" + encodeURIComponent(state.horizon)
+      + "&hours=" + encodeURIComponent(String(state.hours))
+      + "&bubble_unit=" + encodeURIComponent(state.bubbleUnit);
+  }
+
+  function load() {
+    var sec = sectionEl();
+    if (!sec) return;
+    if (state.loading) {
+      state.pendingReload = true;
+      return;
+    }
+    if (typeof window.fetch !== "function") return;
+    state.loading = true;
+    state.pendingReload = false;
+    setStatus("در حال به‌روزرسانی نمودارهای V3.3…");
+    var finish = function (doc) {
+      state.loading = false;
+      if (doc && typeof doc === "object") {
+        var charts = doc.v33_quad_charts && typeof doc.v33_quad_charts === "object"
+          ? doc.v33_quad_charts
+          : doc;
+        if (charts && charts.panels && typeof charts.panels === "object") {
+          state.charts = charts;
+          applySelected(charts.selected);
+          syncToolbar();
+          updateLastUpdated();
+          renderAll();
+        } else {
+          setStatus("دادهٔ نمودارهای V3.3 در دسترس نیست");
+          renderAll();
+        }
+      } else {
+        setStatus("دادهٔ نمودارهای V3.3 در دسترس نیست");
+        renderAll();
+      }
+      if (state.pendingReload) {
+        state.pendingReload = false;
+        load();
+      }
+    };
+    window.fetch(buildUrl(sec), { cache: "no-store", credentials: "same-origin" })
+      .then(function (response) {
+        return response && response.ok ? response.json() : null;
+      })
+      .then(function (doc) { finish(doc); })
+      .catch(function () {
+        state.loading = false;
+        setStatus("خطا در دریافت نمودارهای V3.3");
+        if (state.pendingReload) {
+          state.pendingReload = false;
+          load();
+        }
+      });
+  }
+
+
+  function isActuallyVisible(element) {
+    if (!element) return false;
+    var node = element;
+    while (node && node.nodeType === 1) {
+      if (node.hidden) return false;
+      if (node.style && node.style.display === "none") return false;
+      node = node.parentElement;
+    }
+    if (typeof window.getComputedStyle === "function") {
+      try {
+        var computed = window.getComputedStyle(element);
+        if (computed && (computed.display === "none" || computed.visibility === "hidden")) {
+          return false;
+        }
+      } catch (_error) {}
+    }
+    return true;
+  }
+
+  function bindSection(sec) {
+    if (sec.__v33QuadSectionBound) return;
+    sec.__v33QuadSectionBound = true;
+    sec.addEventListener("click", function (event) {
+      var target = event.target instanceof Element ? event.target : null;
+      if (!target) return;
+      var horizonBtn = target.closest("button[data-v33-quad-horizon]");
+      if (horizonBtn) {
+        var nextHorizon = horizonBtn.getAttribute("data-v33-quad-horizon");
+        if (nextHorizon && nextHorizon !== state.horizon) {
+          state.horizon = nextHorizon;
+          syncToolbar();
+          load();
+        }
+        return;
+      }
+      var hoursBtn = target.closest("button[data-v33-quad-hours]");
+      if (hoursBtn) {
+        var nextHours = parseInt(hoursBtn.getAttribute("data-v33-quad-hours") || "", 10);
+        if (isFinite(nextHours) && nextHours !== state.hours) {
+          state.hours = nextHours;
+          syncToolbar();
+          load();
+        }
+        return;
+      }
+      var unitBtn = target.closest("button[data-v33-quad-bubble-unit]");
+      if (unitBtn) {
+        var nextUnit = unitBtn.getAttribute("data-v33-quad-bubble-unit");
+        if ((nextUnit === "toman" || nextUnit === "bps") && nextUnit !== state.bubbleUnit) {
+          state.bubbleUnit = nextUnit;
+          syncToolbar();
+          load();
+        }
+        return;
+      }
+      if (target.closest("#v33-quad-refresh-btn")) {
+        load();
+      }
+    });
+    var bandToggle = document.getElementById("v33-quad-ci-toggle");
+    if (bandToggle) {
+      bandToggle.addEventListener("change", function () {
+        state.showBand = !!bandToggle.checked;
+        renderAll();
+      });
+    }
+    var dirToggle = document.getElementById("v33-quad-dir-toggle");
+    if (dirToggle) {
+      dirToggle.addEventListener("change", function () {
+        state.showMarkers = !!dirToggle.checked;
+        renderAll();
+      });
+    }
+  }
+
+
+  function bindCanvasEvents() {
+    PANELS.forEach(function (spec) {
+      var canvas = document.getElementById(spec.canvasId);
+      if (!canvas || state.canvasBound[spec.key]) return;
+      state.canvasBound[spec.key] = true;
+      var moveFromClientX = function (clientX) {
+        var range = state.range;
+        if (!range || range.max <= range.min) return;
+        var rect = canvas.getBoundingClientRect();
+        if (!rect || rect.width < 10) return;
+        var geo = geometry(rect.width, rect.height);
+        var x = clientX - rect.left;
+        var fraction = (x - geo.plotL) / Math.max(1, geo.plotW);
+        fraction = Math.max(0, Math.min(1, fraction));
+        state.hoverEpoch = range.min + fraction * (range.max - range.min);
+        var sec = sectionEl();
+        if (sec) sec.classList.add("is-crosshair");
+        requestRender();
+      };
+      var clearHover = function () {
+        if (state.hoverEpoch === null) return;
+        state.hoverEpoch = null;
+        var sec = sectionEl();
+        if (sec) sec.classList.remove("is-crosshair");
+        requestRender();
+      };
+      if (typeof window.PointerEvent !== "undefined") {
+        canvas.addEventListener("pointermove", function (event) {
+          moveFromClientX(event.clientX);
+        });
+        canvas.addEventListener("pointerdown", function (event) {
+          moveFromClientX(event.clientX);
+        });
+        canvas.addEventListener("pointerleave", clearHover);
+        canvas.addEventListener("pointercancel", clearHover);
+      } else {
+        canvas.addEventListener("mousemove", function (event) {
+          moveFromClientX(event.clientX);
+        });
+        canvas.addEventListener("mouseleave", clearHover);
+        canvas.addEventListener("touchstart", function (event) {
+          if (event.touches && event.touches.length) {
+            moveFromClientX(event.touches[0].clientX);
+          }
+        }, { passive: true });
+        canvas.addEventListener("touchmove", function (event) {
+          if (event.touches && event.touches.length) {
+            moveFromClientX(event.touches[0].clientX);
+          }
+        }, { passive: true });
+        canvas.addEventListener("touchend", clearHover);
+      }
+    });
+  }
+
+
+  function bindWindow() {
+    if (state.windowBound) return;
+    state.windowBound = true;
+    window.addEventListener("resize", requestRender);
+    if (typeof window.ResizeObserver === "function") {
+      try {
+        var grid = document.getElementById(GRID_ID);
+        if (grid) {
+          state.resizeObserver = new window.ResizeObserver(function () {
+            requestRender();
+          });
+          state.resizeObserver.observe(grid);
+        }
+      } catch (_error) {}
+    }
+    document.addEventListener("click", function (event) {
+      var target = event.target instanceof Element ? event.target : null;
+      if (!target) return;
+      var tab = target.closest('[data-workspace-tab="bubble-shadow"]');
+      if (tab) {
+        window.setTimeout(function () {
+          boot();
+          requestRender();
+        }, 0);
+        return;
+      }
+      var cta = target.closest(".mg-v33-charts-cta");
+      if (!cta) return;
+      event.preventDefault();
+      var tabEl = document.querySelector('[data-workspace-tab="bubble-shadow"]');
+      if (tabEl) {
+        if (!tabEl.classList.contains("is-active")) {
+          try {
+            tabEl.click();
+          } catch (_error) {}
+        }
+      } else {
+        var panel = document.getElementById("workspace-panel-bubble-shadow");
+        if (panel) panel.hidden = false;
+        try {
+          if (window.location.hash !== "#bubble-shadow") {
+            window.location.hash = "#bubble-shadow";
+          }
+        } catch (_error) {}
+      }
+      window.setTimeout(function () {
+        boot();
+        requestRender();
+      }, 0);
+    });
+    window.addEventListener("hashchange", function () {
+      if (window.location.hash !== "#bubble-shadow") return;
+      var panel = document.getElementById("workspace-panel-bubble-shadow");
+      if (panel) panel.hidden = false;
+      window.setTimeout(function () {
+        boot();
+        requestRender();
+      }, 0);
+    });
+  }
+
+
+  function boot() {
+    var sec = sectionEl();
+    if (!sec) return;
+    if (state.booted && state.loading) return;
+    if (!state.booted) {
+      state.booted = true;
+      readConfig(sec);
+      syncToolbar();
+      bindSection(sec);
+      bindCanvasEvents();
+      bindWindow();
+      if (!state.timer) {
+        state.timer = window.setInterval(function () {
+          if (state.booted && isActuallyVisible(sec)) load();
+        }, REFRESH_MS);
+      }
+      requestRender();
+    }
+    load();
+  }
+
+  function maybeBoot() {
+    var sec = sectionEl();
+    if (!sec) return;
+    var autostart = sec.getAttribute("data-v33-quad-autostart") === "1";
+    var byHash = window.location.hash === "#bubble-shadow";
+    if (autostart || byHash || isActuallyVisible(sec)) {
+      boot();
+      return;
+    }
+    bindWindow();
+  }
+
+  boot.__v33Boot = true;
+  window.__v33QuadChartsBoot = boot;
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", maybeBoot);
+  } else {
+    maybeBoot();
+  }
+})();
+"""
 
