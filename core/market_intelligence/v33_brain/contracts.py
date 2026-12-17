@@ -28,6 +28,24 @@ DEFAULT_MACRO_CALENDAR_DB = V33_DATA_DIR / "macro_calendar.sqlite3"
 DEFAULT_MACRO_CALENDAR_LATEST_JSON = V33_DATA_DIR / "macro_calendar_latest.json"
 DEFAULT_VIP_TELEGRAM_LATEST_JSON = V33_DATA_DIR / "vip_telegram_latest.json"
 
+# V3.3 production desk / master storage paths and shared constants.
+DEFAULT_HERAT_DESK_DB = V33_DATA_DIR / "herat_v33_desk.sqlite3"
+DEFAULT_XAU_DESK_DB = V33_DATA_DIR / "xau_v33_desk.sqlite3"
+DEFAULT_ABSHODEH_DESK_DB = V33_DATA_DIR / "abshodeh_v33_desk.sqlite3"
+DEFAULT_MASTER_BRAIN_DB = V33_DATA_DIR / "master_v33_brain.sqlite3"
+DEFAULT_V33_MODELS_DIR = V33_DATA_DIR / "models"
+DEFAULT_V33_CACHE_DIR = V33_DATA_DIR / "cache"
+DEFAULT_V33_LATEST_JSON = V33_DATA_DIR / "v33_master_latest.json"
+DEFAULT_MARKET_STORE_DB = Path(
+    "/srv/trading-bot/market-data/market-store/market-store.sqlite"
+)
+
+DESK_KEYS = ("HERAT", "XAU", "ABSHODEH")
+TTL_BY_HORIZON_SEC = {30: 900, 60: 1800, 120: 2700, 240: 3600}
+FLAT_DEADBAND_BPS = 15.0
+V33_LLM_MODEL_ID = "openai/gpt-6-luna"
+V33_FORBIDDEN_LLM_SUBSTRINGS = ("deepseek",)
+
 BLIND_CUTOFF_EPOCH = 1796947200  # 2026-12-11 00:00:00 UTC
 PURGE_SEC = 14400
 

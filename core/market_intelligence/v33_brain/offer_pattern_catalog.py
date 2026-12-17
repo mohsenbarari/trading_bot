@@ -218,6 +218,7 @@ _build_patterns()
 assert len(PATTERNS) == PATTERN_COUNT, f"expected 59 patterns, got {len(PATTERNS)}"
 PATTERN_BY_ID = {p["id"]: p for p in PATTERNS}
 PATTERN_INDEX = {p["id"]: p["index"] for p in PATTERNS}
+PATTERN_NAMES: tuple[str, ...] = tuple(p["id"] for p in PATTERNS)
 
 # ---------------------------------------------------------------------------
 # Hot scanner core (pure Python locals, no per-offer allocations)

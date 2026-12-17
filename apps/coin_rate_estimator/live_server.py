@@ -137,6 +137,15 @@ from core.market_intelligence.herat_gold_chart_engine import (  # noqa: E402
     query_chart_data as query_herat_gold_chart_data,
     resolve_calibration_ledger_path,
 )
+from core.market_intelligence.v33_brain.dashboard_reader import (  # noqa: E402
+    V33_DASHBOARD_CSS,
+    build_v33_bubble_shadow_json,
+    build_v33_pod_scenarios_json,
+    render_v33_bubble_shadow_panel,
+    render_v33_gold_intelligence_panel,
+    render_v33_pod_scenarios_page,
+    render_v33_workspace_pills,
+)
 from core.market_intelligence.macro_event_intelligence import (  # noqa: E402
     GOLD_SIGNAL_LABELS_FA as MACRO_GOLD_SIGNAL_LABELS_FA,
     IMPORTANCE_LABELS_FA as MACRO_IMPORTANCE_LABELS_FA,
@@ -4159,6 +4168,7 @@ V33_GOLD_VIEW_CSS = """
 .mg-root h2 { margin: 0; font-size: 1.05rem; }
 .mg-root p { margin: 0; color: var(--text-sub, #94a3b8); line-height: 1.9; }
 """
+V33_GOLD_VIEW_CSS += V33_DASHBOARD_CSS
 V33_GOLD_VIEW_JS = ""
 
 
@@ -4190,9 +4200,26 @@ def render_v33_pod_scenarios_status_page(*, home_url: str = "/bubble-shadow") ->
 
 
 def render_private_gold_intelligence_panel(intel: object) -> str:
-    """Compatibility wrapper: the V3.3 transition status panel."""
+    """Render the live V3.3 Master Brain panel (legacy intel shows fallback)."""
 
-    return render_v33_gold_transition_panel()
+    if isinstance(intel, Mapping):
+        schema_version = str(intel.get("schema_version") or "")
+        if (
+            "master_horizons" in intel
+            or "desks" in intel
+            or schema_version.startswith("v33_master_latest")
+        ):
+            return render_v33_gold_intelligence_panel(intel)
+        if (
+            "available" in intel
+            and "schema_version" not in intel
+            and "fair_value" not in intel
+        ):
+            return render_v33_gold_intelligence_panel(intel)
+        if intel:
+            # Legacy V2 sidecar payload: keep the clean V3.3 transition panel.
+            return render_v33_gold_intelligence_panel({"available": False})
+    return render_v33_gold_intelligence_panel()
 
 
 MACRO_BIAS_CLASS = {
@@ -5033,14 +5060,10 @@ BUBBLE_SHADOW_WORKSPACE_META_FA = (
 
 def _render_workspace_bubble_shadow_pills(
     ledger_path: Path | None = None,
+    snapshot: Mapping[str, Any] | None = None,
 ) -> str:
-    # V3.3 migration: the legacy bubble-shadow ledger reader was retired; the
-    # tab keeps its static status pill without touching legacy databases.
-    return (
-        "<span class='workspace-tab-pills'>"
-        "<span class='workspace-pill'>V3.3 در حال اتصال</span>"
-        "</span>"
-    )
+    # V3.3: read the live master snapshot through the pure-stdlib reader.
+    return render_v33_workspace_pills(snapshot)
 
 
 def _derive_pod_scenarios_path(bubble_shadow_path: str) -> str:
@@ -5058,27 +5081,15 @@ def render_bubble_shadow_panel(
     bubble_shadow_path: str = "/bubble-shadow",
     bubble_shadow_data_path: str = "/bubble-shadow/data.json",
     autostart: bool = False,
+    snapshot: Mapping[str, Any] | None = None,
 ) -> str:
-    """Render the V3.3 transition shell for the Bubble Shadow workspace tab."""
+    """Render the live V3.3 Bubble Shadow workspace tab."""
 
-    resolved_pod_scenarios_path = _derive_pod_scenarios_path(bubble_shadow_path)
-    return (
-        f'<section id="bubble-shadow-studio" class="bs-shell"'
-        f' data-bubble-shadow-path="{html.escape(bubble_shadow_path)}"'
-        f' data-bubble-shadow-data-path="{html.escape(bubble_shadow_data_path)}"'
-        f' data-bubble-shadow-autostart="{"1" if autostart else "0"}"'
-        ' aria-label="وضعیت انتقال آزمایشگاه حباب به V3.3">'
-        '  <div class="bs-banner surface-panel">'
-        '    <div>'
-        '      <span class="section-kicker">آزمایشگاه حباب · انتقال به مغز مرکزی V3.3</span>'
-        '      <h2 id="bs-timeline-heading">هوش مصنوعی آب‌شده — در حال اتصال به مغز مرکزی V3.3</h2>'
-        '      <p>مدل‌های قدیمی و موازی حذف شدند؛ ساختار یکپارچهٔ ۳ میز هرات، آب‌شده و اونس V3.3 به‌عنوان مدل اصلی جایگزین می‌شود.</p>'
-        '    </div>'
-        '    <div class="bs-banner-meta">'
-        f'      <a class="bs-btn bs-btn-v2-link" id="bs-pod-scenarios-link" href="{html.escape(resolved_pod_scenarios_path)}" target="_blank" rel="noopener">اتاق فرمان پادها و سناریوها ↗</a>'
-        '    </div>'
-        '  </div>'
-        '</section>'
+    return render_v33_bubble_shadow_panel(
+        snapshot,
+        bubble_shadow_path=bubble_shadow_path,
+        bubble_shadow_data_path=bubble_shadow_data_path,
+        autostart=autostart,
     )
 
 
@@ -5688,8 +5699,8 @@ def render_unified_gold_command_center(
     gold_intel = state.get("private_gold_intelligence")
     macro_intel = state.get("macro_event_intelligence")
     # V3.3 migration: the legacy melted-gold forecast center was retired; the
-    # forecast zone shows the lightweight RTL V3.3 transition status panel.
-    center_html = render_v33_gold_transition_panel()
+    # forecast zone renders the live V3.3 Master Brain panel (fail-open fallback).
+    center_html = render_v33_gold_intelligence_panel()
     markets_html = render_global_markets_panel(macro_intel)
     macro_html = render_macro_event_intelligence_panel(macro_intel)
     if not (center_html or markets_html or macro_html):
@@ -18239,12 +18250,7 @@ def handler_factory(
                 self.wfile.write(body)
                 return
             if path == bubble_shadow_data_path:
-                payload = {
-                    "available": False,
-                    "status": "MIGRATED_TO_V33",
-                    "support_zones": [],
-                    "resistance_zones": [],
-                }
+                payload = build_v33_bubble_shadow_json()
                 body = json.dumps(
                     payload, ensure_ascii=False, separators=(",", ":")
                 ).encode("utf-8")
@@ -18257,12 +18263,9 @@ def handler_factory(
                 self.wfile.write(body)
                 return
             if path == pod_scenarios_data_path:
-                payload = {
-                    "available": False,
-                    "status": "MIGRATED_TO_V33",
-                    "support_zones": [],
-                    "resistance_zones": [],
-                }
+                payload = build_v33_pod_scenarios_json(
+                    home_url=bubble_shadow_path,
+                )
                 body = json.dumps(
                     payload, ensure_ascii=False, separators=(",", ":")
                 ).encode("utf-8")
@@ -18275,7 +18278,7 @@ def handler_factory(
                 self.wfile.write(body)
                 return
             if path == pod_scenarios_path:
-                body = render_v33_pod_scenarios_status_page(
+                body = render_v33_pod_scenarios_page(
                     home_url=bubble_shadow_path,
                 )
                 self._headers(

@@ -1,0 +1,2577 @@
+"""Shared production runtime primitives for the V3.3 Specialist Desks.
+
+Pure NumPy implementation with optional (guarded) ``sklearn``, ``torch``,
+``lightgbm``, ``numba`` and ``scipy``.  Works identically under the system
+Python, ``/root/tb-test-venv/bin/python`` and the bubble-lab venv.
+
+All models serialize to plain Python dicts/lists/NumPy arrays via
+``to_state()`` / ``from_state()`` (no closures, lambdas or custom pickle hooks).
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Mapping, Sequence
+import sqlite3
+
+import numpy as np
+
+from . import contracts
+from .clock_calendar import (
+    VENUE_GLOBAL_XAU,
+    gregorian_to_jalali,
+    is_venue_open_at,
+)
+from .. import llm_router
+
+# Optional dependencies (all guarded: may be absent in production/test venv)
+try:
+    from numba import njit as _numba_njit
+except ImportError:  # pragma: no cover
+    _numba_njit = None
+
+
+def njit(*args: Any, **kwargs: Any) -> Any:
+    """No-op ``numba.njit`` decorator when numba is unavailable."""
+
+    if _numba_njit is not None:
+        return _numba_njit(*args, **kwargs)
+    if len(args) == 1 and callable(args[0]) and not kwargs:
+        return args[0]
+
+    def _decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+        return fn
+
+    return _decorator
+
+
+def _import_torch() -> Any | None:
+    try:
+        import torch  # type: ignore
+        try:
+            torch.set_num_threads(max(1, min(2, int(os.cpu_count() or 1))))
+        except Exception:
+            pass
+        return torch
+    except Exception:
+        return None
+
+
+def _import_lightgbm() -> Any | None:
+    try:
+        import lightgbm as lgb  # type: ignore
+        return lgb
+    except Exception:
+        return None
+
+
+def _import_sklearn_linear() -> tuple[Any, Any] | tuple[None, None]:
+    try:
+        from sklearn.linear_model import HuberRegressor, Ridge  # type: ignore
+        return HuberRegressor, Ridge
+    except Exception:
+        return None, None
+
+
+MIN_SIGMA_BPS = 5.0
+DEFAULT_FLAT_THRESH_BPS = 5.0
+DEADBAND_BPS = 15.0
+CLAMP_VOL_MULT = 2.0
+MAX_LLM_ADJ_MULT = 1.25
+DEFAULT_LLM_DAILY_BUDGET_USD = 2.0
+CONFORMAL_SHRINK_W = 40.0
+
+
+def safe_float(value: Any, default: float = 0.0) -> float:
+    try:
+        if value is None or isinstance(value, bool):
+            return float(default)
+        f = float(value)
+        return f if math.isfinite(f) else float(default)
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def safe_int(value: Any, default: int = 0) -> int:
+    try:
+        if value is None or isinstance(value, bool):
+            return int(default)
+        return int(float(value))
+    except (TypeError, ValueError):
+        return int(default)
+
+
+def clip(value: float, lo: float, hi: float) -> float:
+    return float(min(hi, max(lo, value)))
+
+
+def safe_div(a: Any, b: Any, fill: float = 0.0) -> Any:
+    a_arr = np.asarray(a, dtype=np.float64)
+    b_arr = np.asarray(b, dtype=np.float64)
+    out = np.full(np.broadcast(a_arr, b_arr).shape, float(fill), dtype=np.float64)
+    ok = np.isfinite(a_arr) & np.isfinite(b_arr) & (np.abs(b_arr) > 1e-12)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        vals = a_arr / b_arr
+    out = np.where(ok, vals, out)
+    out = np.where(np.isfinite(out), out, float(fill))
+    return float(out) if out.ndim == 0 else out
+
+
+def san_finite_array(arr: Any, fill: float = 0.0) -> np.ndarray:
+    a = np.asarray(arr, dtype=np.float64)
+    return np.nan_to_num(a, nan=float(fill), posinf=float(fill), neginf=float(fill))
+
+
+def sanitize_json(obj: Any) -> Any:
+    """Recursively convert numpy / non-finite values into JSON-safe objects."""
+
+    if isinstance(obj, Mapping):
+        return {str(k): sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple, set, frozenset)):
+        return [sanitize_json(v) for v in obj]
+    if isinstance(obj, np.ndarray):
+        return sanitize_json(obj.tolist())
+    if isinstance(obj, np.integer):
+        return int(obj)
+    if isinstance(obj, np.bool_):
+        return bool(obj)
+    if isinstance(obj, (np.floating, float)):
+        v = float(obj)
+        return v if math.isfinite(v) else None
+    if isinstance(obj, Path):
+        return str(obj)
+    return obj
+
+
+def canonical_json_safe(payload: Any) -> str:
+    return json.dumps(sanitize_json(payload), ensure_ascii=False, sort_keys=True)
+
+
+def split_tag_for_epoch(epoch: int) -> str:
+    return "MAIN" if int(epoch) < int(contracts.BLIND_CUTOFF_EPOCH) else "BLIND"
+
+
+def ttl_for_horizon(horizon_min: int) -> int:
+    return int(contracts.TTL_BY_HORIZON_SEC.get(int(horizon_min), 900))
+
+
+def tehran_parts(epoch: int) -> dict[str, Any]:
+    dt = datetime.fromtimestamp(int(epoch), tz=contracts.TEHRAN_TZ)
+    jy, jm, jd = gregorian_to_jalali(dt.year, dt.month, dt.day)
+    jalali_weekday = (dt.weekday() + 2) % 7  # Sat=0 .. Fri=6
+    minute_of_day = dt.hour * 60 + dt.minute
+    return {
+        "dt": dt,
+        "date": dt.strftime("%Y-%m-%d"),
+        "hour": dt.hour,
+        "minute": dt.minute,
+        "minute_of_day": minute_of_day,
+        "jalali_weekday": int(jalali_weekday),
+        "jalali_date": f"{jy:04d}-{jm:02d}-{jd:02d}",
+    }
+
+
+def utc_parts(epoch: int) -> dict[str, Any]:
+    dt = datetime.fromtimestamp(int(epoch), tz=timezone.utc)
+    return {
+        "dt": dt,
+        "date": dt.strftime("%Y-%m-%d"),
+        "hour": dt.hour,
+        "minute": dt.minute,
+        "weekday": dt.weekday(),  # Mon=0 .. Sun=6
+        "minute_of_day": dt.hour * 60 + dt.minute,
+    }
+
+
+def is_xau_market_open(epoch: int) -> bool:
+    """Strict global XAU market-open check anchored on ``clock_calendar``.
+
+    The venue calendar defines the weekly Sun 22:00 -> Fri 22:00 UTC session.
+    The production desk additionally treats the 21:00..21:59 UTC maintenance
+    window as closed (matching the verified desk schema and settlement).
+    """
+
+    T = int(epoch)
+    if not is_venue_open_at(VENUE_GLOBAL_XAU, T):
+        return False
+    hr = (T % 86400) // 3600
+    if hr == 21:
+        return False
+    return True
+
+
+def is_xau_weekend_closed(epoch: int) -> bool:
+    return not is_xau_market_open(int(epoch))
+
+
+# ---------------------------------------------------------------------------
+# EWMA / rolling helpers
+# ---------------------------------------------------------------------------
+def ema_series(values: np.ndarray, span: int) -> np.ndarray:
+    x = np.asarray(values, dtype=np.float64)
+    n = len(x)
+    if n == 0:
+        return x.copy()
+    alpha = 2.0 / (float(max(1, span)) + 1.0)
+    out = np.empty(n, dtype=np.float64)
+    out[0] = x[0] if np.isfinite(x[0]) else 0.0
+    for i in range(1, n):
+        v = x[i] if np.isfinite(x[i]) else out[i - 1]
+        out[i] = alpha * v + (1.0 - alpha) * out[i - 1]
+    return out
+
+
+def rolling_mean(values: np.ndarray, window: int) -> np.ndarray:
+    x = np.asarray(values, dtype=np.float64)
+    n = len(x)
+    w = max(1, int(window))
+    out = np.zeros(n, dtype=np.float64)
+    if n == 0:
+        return out
+    cs = np.concatenate([[0.0], np.cumsum(np.where(np.isfinite(x), x, 0.0))])
+    cnt = np.concatenate([[0], np.cumsum(np.isfinite(x).astype(np.int64))])
+    idx = np.arange(n)
+    lo = np.maximum(0, idx - w + 1)
+    sm = cs[idx + 1] - cs[lo]
+    cn = cnt[idx + 1] - cnt[lo]
+    return np.where(cn > 0, sm / np.maximum(cn, 1), 0.0)
+
+
+def rolling_std(values: np.ndarray, window: int) -> np.ndarray:
+    x = np.asarray(values, dtype=np.float64)
+    n = len(x)
+    w = max(1, int(window))
+    out = np.zeros(n, dtype=np.float64)
+    if n == 0:
+        return out
+    xf = np.where(np.isfinite(x), x, 0.0)
+    cs = np.concatenate([[0.0], np.cumsum(xf)])
+    cs2 = np.concatenate([[0.0], np.cumsum(xf * xf)])
+    idx = np.arange(n)
+    lo = np.maximum(0, idx - w + 1)
+    cnt = (idx - lo + 1).astype(np.float64)
+    mean = (cs[idx + 1] - cs[lo]) / cnt
+    var = np.maximum((cs2[idx + 1] - cs2[lo]) / cnt - mean * mean, 0.0)
+    return np.sqrt(var)
+
+
+def rolling_min(values: np.ndarray, window: int) -> np.ndarray:
+    x = np.asarray(values, dtype=np.float64)
+    n = len(x)
+    w = max(1, int(window))
+    out = np.empty(n, dtype=np.float64)
+    for i in range(n):
+        seg = x[max(0, i - w + 1):i + 1]
+        out[i] = float(np.nanmin(seg)) if len(seg) else 0.0
+    return np.where(np.isfinite(out), out, 0.0)
+
+
+def rolling_max(values: np.ndarray, window: int) -> np.ndarray:
+    x = np.asarray(values, dtype=np.float64)
+    n = len(x)
+    w = max(1, int(window))
+    out = np.empty(n, dtype=np.float64)
+    for i in range(n):
+        seg = x[max(0, i - w + 1):i + 1]
+        out[i] = float(np.nanmax(seg)) if len(seg) else 0.0
+    return np.where(np.isfinite(out), out, 0.0)
+
+
+def rsi_from_returns(returns_bps: np.ndarray, period: int = 14) -> np.ndarray:
+    r = np.asarray(returns_bps, dtype=np.float64)
+    n = len(r)
+    out = np.full(n, 50.0, dtype=np.float64)
+    if n == 0:
+        return out
+    alpha = 1.0 / max(1, int(period))
+    up = np.maximum(r, 0.0)
+    dn = np.maximum(-r, 0.0)
+    eu = float(up[0])
+    ed = float(dn[0])
+    for i in range(1, n):
+        eu = alpha * float(up[i]) + (1.0 - alpha) * eu
+        ed = alpha * float(dn[i]) + (1.0 - alpha) * ed
+        rs = eu / ed if ed > 1e-12 else 1e6
+        out[i] = 100.0 - 100.0 / (1.0 + rs)
+    return np.clip(out, 0.0, 100.0)
+
+
+# ---------------------------------------------------------------------------
+# Live-data normalisation (strictly causal filters)
+# ---------------------------------------------------------------------------
+def _array_from_any(value: Any, dtype: Any = np.float64) -> np.ndarray:
+    if value is None:
+        return np.asarray([], dtype=dtype)
+    if isinstance(value, np.ndarray):
+        return value.astype(dtype, copy=False)
+    if isinstance(value, (list, tuple)):
+        return np.asarray(value, dtype=dtype)
+    return np.asarray([value], dtype=dtype)
+
+
+def _fit_len(arr: np.ndarray, n: int, fallback: np.ndarray, dtype: Any) -> np.ndarray:
+    if len(arr) == n:
+        return arr.astype(dtype, copy=False)
+    if len(arr) > n:
+        return arr[:n].astype(dtype, copy=False)
+    out = fallback.astype(dtype, copy=True)
+    if len(arr) > 0:
+        out[:len(arr)] = arr.astype(dtype, copy=False)
+    return out
+
+
+def empty_bar_series() -> dict[str, np.ndarray]:
+    return {
+        "bar_epoch": np.asarray([], dtype=np.int64),
+        "open": np.asarray([], dtype=np.float64),
+        "high": np.asarray([], dtype=np.float64),
+        "low": np.asarray([], dtype=np.float64),
+        "close": np.asarray([], dtype=np.float64),
+        "tick_count": np.asarray([], dtype=np.int64),
+        "trade_count": np.asarray([], dtype=np.int64),
+        "buy_count": np.asarray([], dtype=np.int64),
+        "sell_count": np.asarray([], dtype=np.int64),
+    }
+
+
+def normalize_bar_series(raw: Any) -> dict[str, np.ndarray]:
+    """Accept lab/live bar containers and return a canonical sorted dict."""
+
+    if raw is None:
+        raw = {}
+    epochs = np.asarray([], dtype=np.int64)
+    close = np.asarray([], dtype=np.float64)
+    open_ = high = low = np.asarray([], dtype=np.float64)
+    tick = trade = buy = sell = np.asarray([], dtype=np.int64)
+    if isinstance(raw, Mapping):
+        lower = {str(k).lower(): v for k, v in raw.items()}
+        for ek in ("bar_epoch", "bar_epochs", "epoch", "epochs", "close_epochs", "t"):
+            if ek in lower:
+                epochs = _array_from_any(lower[ek], np.int64)
+                break
+        for pk in ("close", "close_prices", "price", "prices", "mid"):
+            if pk in lower:
+                close = _array_from_any(lower[pk], np.float64)
+                break
+        if len(epochs) == 0 and raw and all(str(k).lstrip("-").isdigit() for k in raw):
+            items = sorted((int(k), float(v)) for k, v in raw.items())
+            epochs = np.asarray([i[0] for i in items], dtype=np.int64)
+            close = np.asarray([i[1] for i in items], dtype=np.float64)
+        open_ = _array_from_any(lower.get("open"), np.float64)
+        high = _array_from_any(lower.get("high"), np.float64)
+        low = _array_from_any(lower.get("low"), np.float64)
+        tick = _array_from_any(lower.get("tick_count", lower.get("ticks")), np.int64)
+        trade = _array_from_any(lower.get("trade_count", lower.get("trades")), np.int64)
+        buy = _array_from_any(lower.get("buy_count"), np.int64)
+        sell = _array_from_any(lower.get("sell_count"), np.int64)
+    elif isinstance(raw, (tuple, list)) and len(raw) == 2:
+        epochs = _array_from_any(raw[0], np.int64)
+        close = _array_from_any(raw[1], np.float64)
+    else:
+        return empty_bar_series()
+
+    n = min(len(epochs), len(close))
+    epochs = epochs[:n].astype(np.int64)
+    close = close[:n].astype(np.float64)
+    if n == 0:
+        return empty_bar_series()
+    open_ = _fit_len(open_, n, close, np.float64)
+    high = _fit_len(high, n, close, np.float64)
+    low = _fit_len(low, n, close, np.float64)
+    tick = _fit_len(tick, n, np.zeros(n), np.int64)
+    trade = _fit_len(trade, n, np.zeros(n), np.int64)
+    buy = _fit_len(buy, n, np.zeros(n), np.int64)
+    sell = _fit_len(sell, n, np.zeros(n), np.int64)
+    ok = np.isfinite(close) & (close > 0) & (epochs >= 0)
+    epochs, close = epochs[ok], close[ok]
+    open_, high, low = open_[ok], high[ok], low[ok]
+    tick, trade, buy, sell = tick[ok], trade[ok], buy[ok], sell[ok]
+    order = np.argsort(epochs, kind="stable")
+    epochs = epochs[order]; close = close[order]
+    open_ = open_[order]; high = high[order]; low = low[order]
+    tick = tick[order]; trade = trade[order]; buy = buy[order]; sell = sell[order]
+    if len(epochs) > 1:
+        keep = np.ones(len(epochs), dtype=bool)
+        keep[:-1] = epochs[:-1] != epochs[1:]
+        epochs, close = epochs[keep], close[keep]
+        open_, high, low = open_[keep], high[keep], low[keep]
+        tick, trade, buy, sell = tick[keep], trade[keep], buy[keep], sell[keep]
+    return {
+        "bar_epoch": epochs.astype(np.int64), "open": open_, "high": high,
+        "low": low, "close": close, "tick_count": tick.astype(np.int64),
+        "trade_count": trade.astype(np.int64), "buy_count": buy.astype(np.int64),
+        "sell_count": sell.astype(np.int64),
+    }
+
+
+def normalize_bars_collection(live_data: Any, default_code: str | None = None) -> dict[str, dict[str, np.ndarray]]:
+    if live_data is None:
+        return {}
+    container: Any = live_data
+    if isinstance(live_data, Mapping):
+        for key in ("bars", "minute_bars", "ohlcv", "series"):
+            if key in live_data and isinstance(live_data[key], Mapping):
+                container = live_data[key]
+                break
+    if not isinstance(container, Mapping):
+        return {default_code: normalize_bar_series(container)} if default_code else {}
+    lower_keys = {str(k).lower() for k in container.keys()}
+    if ("bar_epoch" in lower_keys or "epochs" in lower_keys or "epoch" in lower_keys) and any(
+        k in lower_keys for k in ("close", "close_prices", "price")
+    ):
+        return {default_code: normalize_bar_series(container)} if default_code else {}
+    out: dict[str, dict[str, np.ndarray]] = {}
+    for code, raw in container.items():
+        if str(code) in (
+            "offers", "news", "macro", "intermarket", "spot_price_toman",
+            "spot_price_usd", "spot", "origin_epoch", "paxg", "ticks",
+        ):
+            continue
+        series = normalize_bar_series(raw)
+        if len(series["bar_epoch"]) > 0 or code == default_code:
+            out[str(code)] = series
+    return out
+
+
+def filter_bars_causal(bars: Mapping[str, np.ndarray] | None, T: int, bar_seconds: int = 60) -> dict[str, np.ndarray]:
+    """Keep only completed bars: ``bar_epoch + bar_seconds <= T``."""
+
+    if not bars or len(bars.get("bar_epoch", [])) == 0:
+        return empty_bar_series()
+    ep = np.asarray(bars["bar_epoch"], dtype=np.int64)
+    idx = int(np.searchsorted(ep, int(T) - int(bar_seconds), side="right"))
+    if idx <= 0:
+        return empty_bar_series()
+    return {k: np.asarray(v[:idx]) for k, v in bars.items()}
+
+
+def resample_bars(bars: Mapping[str, np.ndarray], tf_sec: int) -> dict[str, np.ndarray]:
+    """Aggregate minute bars into causal time buckets (deterministic)."""
+
+    ep = np.asarray(bars.get("bar_epoch", []), dtype=np.int64)
+    tf = max(60, int(tf_sec))
+    if len(ep) == 0:
+        return {
+            "bucket": np.asarray([], dtype=np.int64),
+            "start_epoch": np.asarray([], dtype=np.int64),
+            "end_epoch": np.asarray([], dtype=np.int64),
+            "open": np.asarray([], dtype=np.float64),
+            "high": np.asarray([], dtype=np.float64),
+            "low": np.asarray([], dtype=np.float64),
+            "close": np.asarray([], dtype=np.float64),
+            "tick_count": np.asarray([], dtype=np.int64),
+        }
+    b = (ep // tf).astype(np.int64)
+    uniq, first_idx = np.unique(b, return_index=True)
+    o = np.asarray(bars["open"], dtype=np.float64)
+    h = np.asarray(bars["high"], dtype=np.float64)
+    l = np.asarray(bars["low"], dtype=np.float64)
+    c = np.asarray(bars["close"], dtype=np.float64)
+    tc = np.asarray(bars.get("tick_count", np.zeros(len(ep))), dtype=np.int64)
+    # sorted buckets => contiguous segments; vectorised group boundaries
+    boundaries = np.concatenate([[0], np.where(b[1:] != b[:-1])[0] + 1, [len(b)]])
+    starts, ends = boundaries[:-1], boundaries[1:]
+    last_idx = ends - 1
+    start = (uniq * tf).astype(np.int64)
+    return {
+        "bucket": uniq,
+        "start_epoch": start,
+        "end_epoch": (start + tf).astype(np.int64),
+        "open": o[first_idx],
+        "high": np.asarray([np.nanmax(h[a:e]) for a, e in zip(starts, ends)], dtype=np.float64),
+        "low": np.asarray([np.nanmin(l[a:e]) for a, e in zip(starts, ends)], dtype=np.float64),
+        "close": c[last_idx],
+        "tick_count": np.asarray([int(np.nansum(tc[a:e])) for a, e in zip(starts, ends)], dtype=np.int64),
+    }
+
+
+def latest_bar_at(bars: Mapping[str, np.ndarray] | None, T: int, bar_seconds: int = 60) -> tuple[int | None, float | None, int | None]:
+    if not bars or len(bars.get("bar_epoch", [])) == 0:
+        return None, None, None
+    ep = np.asarray(bars["bar_epoch"], dtype=np.int64)
+    idx = int(np.searchsorted(ep, int(T) - int(bar_seconds), side="right")) - 1
+    if idx < 0:
+        return None, None, None
+    return int(ep[idx]), float(bars["close"][idx]), int(T) - (int(ep[idx]) + int(bar_seconds))
+
+
+def _parse_side_array(values: Any) -> np.ndarray:
+    arr = np.asarray(values)
+    if arr.ndim == 0:
+        arr = arr.reshape(1)
+    out = np.zeros(len(arr), dtype=np.int8)
+    for i, v in enumerate(arr.tolist()):
+        if isinstance(v, str):
+            s = v.strip().upper()
+            out[i] = 1 if s in ("1", "BUY", "BID", "+1") else (-1 if s in ("-1", "SELL", "ASK") else 0)
+        else:
+            try:
+                f = float(v)
+                out[i] = 1 if f > 0 else (-1 if f < 0 else 0)
+            except (TypeError, ValueError):
+                out[i] = 0
+    return out
+
+
+
+
+
+def _empty_offer_stream() -> dict[str, np.ndarray]:
+    return {
+        "epoch_s": np.asarray([], dtype=np.int64),
+        "available_epoch_s": np.asarray([], dtype=np.int64),
+        "seq": np.asarray([], dtype=np.int64),
+        "submarket_id": np.asarray([], dtype=np.int8),
+        "tab_id": np.asarray([], dtype=np.int8),
+        "side": np.asarray([], dtype=np.int8),
+        "price_toman": np.asarray([], dtype=np.float64),
+        "price_usd": np.asarray([], dtype=np.float64),
+        "price": np.asarray([], dtype=np.float64),
+        "qty": np.asarray([], dtype=np.float64),
+    }
+
+
+def normalize_offer_stream(raw: Any, source_code: str | None = None) -> dict[str, np.ndarray]:
+    if not isinstance(raw, Mapping):
+        return _empty_offer_stream()
+    lower = {str(k).lower(): v for k, v in raw.items()}
+    ep = None
+    for k in ("epoch_s", "epoch", "event_epoch", "bar_epoch", "timestamp"):
+        if k in lower:
+            ep = _array_from_any(lower[k], np.int64)
+            break
+    if ep is None or len(ep) == 0:
+        return _empty_offer_stream()
+    n = len(ep)
+    avail = _array_from_any(
+        lower.get("available_epoch_s", lower.get("available_epoch", lower.get("available_at_epoch", ep))),
+        np.int64,
+    )
+    if len(avail) != n:
+        avail = ep.copy()
+    seq = _array_from_any(lower.get("seq", lower.get("source_sequence", lower.get("id"))), np.int64)
+    if len(seq) != n:
+        seq = np.arange(n, dtype=np.int64)
+    side = _parse_side_array(lower.get("side", np.ones(n, dtype=np.int8)))
+    if len(side) != n:
+        side = np.ones(n, dtype=np.int8)
+    price = _array_from_any(lower.get("price", lower.get("price_toman", lower.get("price_usd"))), np.float64)
+    if len(price) != n:
+        price = np.zeros(n, dtype=np.float64)
+    price_toman = _array_from_any(lower.get("price_toman", price), np.float64)
+    if len(price_toman) != n:
+        price_toman = price.copy()
+    price_usd = _array_from_any(lower.get("price_usd", price), np.float64)
+    if len(price_usd) != n:
+        price_usd = price.copy()
+    sub = _array_from_any(lower.get("submarket_id", lower.get("submarket", lower.get("sub"))), np.int64)
+    if len(sub) != n:
+        sub = np.zeros(n, dtype=np.int64)
+    tab = _array_from_any(lower.get("tab_id", lower.get("tab")), np.int64)
+    if len(tab) != n:
+        tab = np.where(sub == 0, 0, np.where(sub == 1, 1, np.where(np.isin(sub, (2, 3)), 2, 3))).astype(np.int64)
+    qty = _array_from_any(lower.get("qty", lower.get("quantity")), np.float64)
+    if len(qty) != n:
+        qty = np.ones(n, dtype=np.float64)
+    ok = np.isfinite(ep) & (ep >= 0) & np.isfinite(price) & (price > 0)
+    if not np.any(ok):
+        return _empty_offer_stream()
+    ep = ep[ok].astype(np.int64)
+    avail = avail[ok].astype(np.int64)
+    seq = seq[ok].astype(np.int64)
+    side = side[ok].astype(np.int8)
+    price = price[ok].astype(np.float64)
+    price_toman = price_toman[ok].astype(np.float64)
+    price_usd = price_usd[ok].astype(np.float64)
+    sub = sub[ok].astype(np.int8)
+    tab = tab[ok].astype(np.int8)
+    qty = qty[ok].astype(np.float64)
+    order = np.lexsort((seq, ep))
+    ep, avail, seq, side = ep[order], avail[order], seq[order], side[order]
+    price, price_toman, price_usd = price[order], price_toman[order], price_usd[order]
+    sub, tab, qty = sub[order], tab[order], qty[order]
+    if source_code:
+        code = source_code.upper()
+        if code in ("USD_HERAT", "WALLEX_PUBLIC_API", "USDT_IRT", "USDT"):
+            price_toman = np.where(price_toman > 0, price_toman, price)
+            price = price_toman
+        elif code in ("BINANCE_PAXG_PUBLIC_API", "PAXG_USD_PROXY", "XAUUSD", "PAXG"):
+            price_usd = np.where(price_usd > 0, price_usd, price)
+            price = price_usd
+    return {
+        "epoch_s": ep, "available_epoch_s": avail, "seq": seq,
+        "submarket_id": sub, "tab_id": tab, "side": side,
+        "price_toman": price_toman, "price_usd": price_usd,
+        "price": price, "qty": qty,
+    }
+
+
+def normalize_offers_collection(live_data: Any) -> dict[str, dict[str, np.ndarray]]:
+    if not isinstance(live_data, Mapping):
+        return {}
+    raw = None
+    for key in ("offers", "offer_streams", "streams"):
+        if key in live_data and isinstance(live_data[key], Mapping):
+            raw = live_data[key]
+            break
+    if raw is None:
+        known = (
+            "USD_HERAT", "PRIVATE_GOLD_CHANNEL", "WALLEX_PUBLIC_API",
+            "USDT_IRT", "BINANCE_PAXG_PUBLIC_API", "PAXG_USD_PROXY", "XAUUSD",
+        )
+        raw = {k: v for k, v in live_data.items() if k in known}
+    if not isinstance(raw, Mapping):
+        return {}
+    out: dict[str, dict[str, np.ndarray]] = {}
+    for code, stream in raw.items():
+        if not isinstance(stream, Mapping):
+            continue
+        norm = normalize_offer_stream(stream, source_code=str(code))
+        if len(norm["epoch_s"]) > 0:
+            out[str(code)] = norm
+    return out
+
+
+def filter_offers_causal(stream: Mapping[str, np.ndarray] | None, T: int) -> dict[str, np.ndarray]:
+    if not stream or len(stream.get("epoch_s", [])) == 0:
+        return _empty_offer_stream()
+    ep = np.asarray(stream["epoch_s"], dtype=np.int64)
+    idx_hi = int(np.searchsorted(ep, int(T), side="right"))
+    if idx_hi <= 0:
+        return _empty_offer_stream()
+    avail = np.asarray(stream.get("available_epoch_s", ep), dtype=np.int64)
+    mask = avail[:idx_hi] <= int(T)
+    sel = np.where(mask)[0]
+    if len(sel) == 0:
+        return _empty_offer_stream()
+    return {k: np.asarray(v[sel]) for k, v in stream.items()}
+
+
+
+def normalize_news_items(news: Any) -> list[dict[str, Any]]:
+    if news is None:
+        return []
+    items: list[Any] = []
+    if isinstance(news, Mapping):
+        for key in ("raw_items", "items", "news", "clusters"):
+            if key in news and isinstance(news[key], Sequence):
+                items = list(news[key])
+                break
+    elif isinstance(news, Sequence) and not isinstance(news, (str, bytes)):
+        items = list(news)
+    out: list[dict[str, Any]] = []
+    for idx, raw in enumerate(items):
+        if not isinstance(raw, Mapping):
+            continue
+        pub = safe_int(raw.get(
+            "published_epoch",
+            raw.get("pub_epoch", raw.get("first_seen_epoch", raw.get("analyzed_epoch", 0))),
+        ))
+        if pub <= 0:
+            avail0 = safe_int(raw.get("available_epoch", raw.get("fetched_epoch", 0)))
+            if avail0 > 180:
+                pub = avail0 - 180
+            else:
+                continue
+        available = pub + 180
+        if raw.get("available_epoch") is not None:
+            available = max(available, safe_int(raw.get("available_epoch")))
+        title = str(raw.get("title_norm") or raw.get("title") or raw.get("title_fa") or raw.get("title_text") or "")
+        body = str(raw.get("body") or raw.get("summary") or raw.get("description") or "")
+        rec = dict(raw)
+        rec.update({
+            "raw_id": raw.get("raw_id", idx + 1),
+            "published_epoch": pub,
+            "available_epoch": available,
+            "effective_pub_epoch": available,
+            "title": title,
+            "body": body,
+            "domain": str(raw.get("domain") or "IRAN").upper(),
+            "source_id": str(raw.get("source_id") or ""),
+            "cluster_id": raw.get("cluster_id", idx + 1),
+        })
+        out.append(rec)
+    out.sort(key=lambda r: (int(r["published_epoch"]), safe_int(r.get("raw_id"))))
+    return out
+
+
+def normalize_macro_events(macro: Any) -> list[dict[str, Any]]:
+    if macro is None:
+        return []
+    events: Sequence[Any] = ()
+    if isinstance(macro, Mapping):
+        if "events" in macro and isinstance(macro["events"], Sequence):
+            events = macro["events"]
+        else:
+            return []
+    elif isinstance(macro, Sequence) and not isinstance(macro, (str, bytes)):
+        events = macro
+    out: list[dict[str, Any]] = []
+    for idx, raw in enumerate(events):
+        if not isinstance(raw, Mapping):
+            continue
+        ep = safe_int(raw.get("event_epoch", raw.get("scheduled_epoch", raw.get("epoch", 0))))
+        if ep <= 0:
+            continue
+        rec = dict(raw)
+        rec.update({
+            "event_id": str(raw.get("event_id") or f"ev_{idx}"),
+            "event_epoch": ep,
+            "event_category": str(raw.get("event_category") or raw.get("category") or ""),
+            "importance": str(raw.get("importance") or ""),
+            "archetype": str(raw.get("archetype") or ""),
+            "title_en": str(raw.get("title_en") or raw.get("title") or ""),
+            "country": str(raw.get("country") or ""),
+        })
+        out.append(rec)
+    out.sort(key=lambda r: int(r["event_epoch"]))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Prediction / result dataclasses (exact db_store column names)
+# ---------------------------------------------------------------------------
+def _norm_cdf(x: float) -> float:
+    return 0.5 * (1.0 + math.erf(float(x) / math.sqrt(2.0)))
+
+
+def probabilities_from_prediction(
+    pred_bps: float, sigma_bps: float, *,
+    deadband_bps: float = DEFAULT_FLAT_THRESH_BPS,
+    q10: float | None = None, q50: float | None = None, q90: float | None = None,
+) -> tuple[float, float, float]:
+    """Return (p_up, p_down, p_flat) summing to exactly 1.0."""
+
+    p = safe_float(pred_bps, 0.0)
+    sig = max(MIN_SIGMA_BPS, safe_float(sigma_bps, MIN_SIGMA_BPS))
+    db = max(0.0, safe_float(deadband_bps, DEFAULT_FLAT_THRESH_BPS))
+    z_hi = (db - p) / sig
+    z_lo = (-db - p) / sig
+    p_flat = max(0.0, _norm_cdf(z_hi) - _norm_cdf(z_lo))
+    p_up = max(0.0, 1.0 - _norm_cdf(z_hi))
+    p_down = max(0.0, _norm_cdf(z_lo))
+    total = p_up + p_down + p_flat
+    if not math.isfinite(total) or total <= 1e-12:
+        return 0.0, 0.0, 1.0
+    return round(p_up / total, 6), round(p_down / total, 6), round(p_flat / total, 6)
+
+
+def direction_label(pred_bps: float, deadband_bps: float = DEFAULT_FLAT_THRESH_BPS) -> str:
+    p = safe_float(pred_bps, 0.0)
+    if p >= deadband_bps:
+        return "UP"
+    if p <= -deadband_bps:
+        return "DOWN"
+    return "FLAT"
+
+
+def quantiles_from_pred(pred_bps: float, sigma_bps: float, *,
+                        q10: float | None = None, q50: float | None = None,
+                        q90: float | None = None, z: float = 1.2816) -> tuple[float, float, float, float]:
+    p = safe_float(pred_bps, 0.0)
+    sig = max(MIN_SIGMA_BPS, safe_float(sigma_bps, MIN_SIGMA_BPS))
+    a = p - z * sig if q10 is None else safe_float(q10, p - z * sig)
+    b = p if q50 is None else safe_float(q50, p)
+    c = p + z * sig if q90 is None else safe_float(q90, p + z * sig)
+    if a > b:
+        a = b
+    if c < b:
+        c = b
+    sig_out = max(MIN_SIGMA_BPS, (c - a) / 2.5631)
+    return float(a), float(b), float(c), float(sig_out)
+
+
+def confidence_from_pred(pred_bps: float, sigma_bps: float) -> float:
+    p = abs(safe_float(pred_bps, 0.0))
+    s = max(MIN_SIGMA_BPS, safe_float(sigma_bps, MIN_SIGMA_BPS))
+    return float(clip(1.0 - math.exp(-p / s), 0.0, 1.0))
+
+
+
+@dataclass
+class HorizonPrediction:
+    """One horizon prediction matching ``db_store`` signal table columns."""
+
+    origin_epoch: int
+    split_tag: str
+    spot_price: float
+    horizon_min: int
+    ttl_sec: int
+    expires_epoch: int
+    model_name: str
+    direction: str
+    pred_return_bps: float
+    pred_delta: float
+    q10_bps: float
+    q50_bps: float
+    q90_bps: float
+    sigma_bps: float
+    confidence: float
+    p_up: float = 0.0
+    p_down: float = 0.0
+    p_flat: float = 1.0
+    regime_tag: str = ""
+    payload: dict[str, Any] = field(default_factory=dict)
+    is_weekend_closed: int = 0
+
+    def to_row(self, desk_key: str) -> dict[str, Any]:
+        key = str(desk_key).strip().upper()
+        price_col = "spot_price_usd" if key == "XAU" else "spot_price_toman"
+        delta_col = "pred_delta_usd" if key == "XAU" else "pred_delta_toman"
+        payload = dict(self.payload)
+        payload.setdefault("p_up", float(self.p_up))
+        payload.setdefault("p_down", float(self.p_down))
+        payload.setdefault("p_flat", float(self.p_flat))
+        if key == "XAU":
+            payload.setdefault("is_weekend_closed", int(self.is_weekend_closed))
+        return {
+            "origin_epoch": int(self.origin_epoch),
+            "split_tag": str(self.split_tag),
+            price_col: float(self.spot_price),
+            "horizon_min": int(self.horizon_min),
+            "ttl_sec": int(self.ttl_sec),
+            "expires_epoch": int(self.expires_epoch),
+            "model_name": str(self.model_name),
+            "direction": str(self.direction),
+            "pred_return_bps": float(self.pred_return_bps),
+            delta_col: float(self.pred_delta),
+            "q10_bps": float(self.q10_bps),
+            "q50_bps": float(self.q50_bps),
+            "q90_bps": float(self.q90_bps),
+            "sigma_bps": float(self.sigma_bps),
+            "confidence": float(self.confidence),
+            "regime_tag": str(self.regime_tag or ""),
+            "payload_json": canonical_json_safe(payload),
+        }
+
+    def to_compact(self) -> dict[str, Any]:
+        return {
+            "horizon_min": int(self.horizon_min),
+            "model_name": self.model_name,
+            "direction": self.direction,
+            "pred_return_bps": round(float(self.pred_return_bps), 4),
+            "q10_bps": round(float(self.q10_bps), 4),
+            "q50_bps": round(float(self.q50_bps), 4),
+            "q90_bps": round(float(self.q90_bps), 4),
+            "sigma_bps": round(float(self.sigma_bps), 4),
+            "confidence": round(float(self.confidence), 4),
+            "p_up": float(self.p_up),
+            "p_down": float(self.p_down),
+            "p_flat": float(self.p_flat),
+            "is_weekend_closed": int(self.is_weekend_closed),
+        }
+
+
+@dataclass
+class DeskTickResult:
+    desk_key: str
+    origin_epoch: int
+    split_tag: str
+    spot_price: float
+    is_weekend_closed: int = 0
+    pod_signals: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    desk_brain_signals: list[dict[str, Any]] = field(default_factory=list)
+    predictions: dict[int, HorizonPrediction] = field(default_factory=dict)
+    relay_summary: dict[str, Any] = field(default_factory=dict)
+    meta: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        tables = dict(self.pod_signals)
+        tables["desk_brain_signals"] = list(self.desk_brain_signals)
+        pod_aliases = {
+            "pod1": tables.get("pod1_tech_signals", []),
+            "pod2": tables.get("pod2_pattern_signals", []),
+            "pod3": tables.get("pod3_news_signals", []),
+            "pod4": tables.get("pod4_time_signals", []),
+            "desk_brain": list(self.desk_brain_signals),
+        }
+        relay_map = dict(self.relay_summary)
+        relay_rows = [dict(info) for info in relay_map.values() if isinstance(info, Mapping)]
+        return {
+            "desk_key": self.desk_key,
+            "origin_epoch": int(self.origin_epoch),
+            "split_tag": self.split_tag,
+            "spot_price": float(self.spot_price),
+            "is_weekend_closed": int(self.is_weekend_closed),
+            "pod_signals": pod_aliases,
+            "pod_tables": {k: v for k, v in tables.items() if k != "desk_brain_signals"},
+            "desk_brain_signals": list(self.desk_brain_signals),
+            "tables": tables,
+            "predictions": {str(h): p.to_compact() for h, p in self.predictions.items()},
+            "prediction_objects": self.predictions,
+            "relay_summary": relay_map,
+            "relay_rows": relay_rows,
+            "meta": self.meta,
+            "signals": [r for rows in tables.values() for r in rows],
+        }
+
+
+
+def make_horizon_prediction(
+    *, desk_key: str, origin_epoch: int, spot_price: float, horizon_min: int,
+    model_name: str, pred_bps: float, sigma_bps: float,
+    q10_bps: float | None = None, q50_bps: float | None = None, q90_bps: float | None = None,
+    payload: Mapping[str, Any] | None = None, regime_tag: str = "",
+    is_weekend_closed: int = 0, confidence: float | None = None,
+    deadband_bps: float = DEFAULT_FLAT_THRESH_BPS,
+    force_zero: bool = False,
+) -> HorizonPrediction:
+    T = int(origin_epoch)
+    h = int(horizon_min)
+    ttl = ttl_for_horizon(h)
+    expires = T + ttl
+    if force_zero or int(is_weekend_closed):
+        p = a = b = c = sig = 0.0
+        direction = "FLAT"
+        p_up = p_down = 0.0
+        p_flat = 1.0
+        conf = 0.0
+    else:
+        p = safe_float(pred_bps, 0.0)
+        sig_in = max(MIN_SIGMA_BPS, safe_float(sigma_bps, MIN_SIGMA_BPS))
+        a, b, c, sig = quantiles_from_pred(p, sig_in, q10=q10_bps, q50=q50_bps, q90=q90_bps)
+        p = float(clip(b, a, c))
+        direction = direction_label(p, deadband_bps)
+        p_up, p_down, p_flat = probabilities_from_prediction(
+            p, sig, deadband_bps=deadband_bps, q10=a, q50=b, q90=c
+        )
+        conf = confidence_from_pred(p, sig) if confidence is None else float(clip(confidence, 0.0, 1.0))
+    step = safe_float(spot_price, 0.0)
+    delta = step * p / 1e4 if step > 0 else 0.0
+    return HorizonPrediction(
+        origin_epoch=T, split_tag=split_tag_for_epoch(T), spot_price=step,
+        horizon_min=h, ttl_sec=ttl, expires_epoch=expires,
+        model_name=str(model_name), direction=direction,
+        pred_return_bps=float(p), pred_delta=float(delta),
+        q10_bps=float(a), q50_bps=float(b), q90_bps=float(c),
+        sigma_bps=float(sig), confidence=float(conf),
+        p_up=float(p_up), p_down=float(p_down), p_flat=float(p_flat),
+        regime_tag=str(regime_tag or ""), payload=dict(payload or {}),
+        is_weekend_closed=int(is_weekend_closed),
+    )
+
+
+def compact_relay_summary(
+    *, desk_key: str, origin_epoch: int, split_tag: str, horizon_min: int,
+    tier: str, desk_model_name: str, expires_epoch: int, ttl_sec: int,
+    pred_bps: float, sigma_bps: float, direction: str, confidence: float,
+    q10_bps: float = 0.0, q50_bps: float = 0.0, q90_bps: float = 0.0,
+    is_weekend_closed: int = 0, news_active: int = 0, macro_active: int = 0,
+) -> dict[str, Any]:
+    age = max(0, int(origin_epoch) - int(origin_epoch))
+    denom = max(1, int(ttl_sec))
+    return {
+        "master_origin_epoch": int(origin_epoch),
+        "split_tag": split_tag,
+        "horizon_min": int(horizon_min),
+        "desk_key": str(desk_key).upper(),
+        "tier": str(tier),
+        "desk_model_name": str(desk_model_name),
+        "desk_origin_epoch": int(origin_epoch),
+        "desk_expires_epoch": int(expires_epoch),
+        "ttl_sec": int(ttl_sec),
+        "age_sec": age,
+        "remaining_frac": 1.0,
+        "is_fresh": 1,
+        "is_weekend_closed": int(is_weekend_closed),
+        "pred_simple_bps": float(pred_bps),
+        "pred_log_bps": float(pred_bps),
+        "q10_log_bps": float(q10_bps),
+        "q50_log_bps": float(q50_bps),
+        "q90_log_bps": float(q90_bps),
+        "sigma_bps": float(sigma_bps),
+        "confidence": float(confidence),
+        "direction": str(direction),
+        "news_active": int(news_active),
+        "macro_active": int(macro_active),
+        "payload_json": canonical_json_safe({
+            "desk_key": str(desk_key).upper(),
+            "model_name": desk_model_name,
+            "is_weekend_closed": int(is_weekend_closed),
+        }),
+    }
+
+
+
+# ---------------------------------------------------------------------------
+# B0 Huber combiner + vol-stratified conformal bands
+# ---------------------------------------------------------------------------
+class B0HuberCombiner:
+    """Regularized Huber combiner on standardized features (pure numpy fallback)."""
+
+    def __init__(self, alpha: float = 200.0, epsilon: float = 1.35) -> None:
+        self.alpha = float(alpha)
+        self.epsilon = float(epsilon)
+        self.mean: np.ndarray | None = None
+        self.std: np.ndarray | None = None
+        self.coef_: np.ndarray | None = None
+        self.y_mean: float = 0.0
+        self.kind = "unfitted"
+
+    def fit(self, X: np.ndarray, y: np.ndarray) -> "B0HuberCombiner":
+        X = np.asarray(X, dtype=np.float64)
+        y = np.asarray(y, dtype=np.float64)
+        if X.ndim == 1:
+            X = X.reshape(-1, 1)
+        ok = np.isfinite(y) & np.all(np.isfinite(X), axis=1)
+        X, y = X[ok], y[ok]
+        d = X.shape[1] if X.ndim == 2 else 0
+        if len(y) < 5 or d == 0:
+            self.mean = np.zeros(max(d, 0))
+            self.std = np.ones(max(d, 0))
+            self.coef_ = np.zeros(max(d, 0))
+            self.y_mean = float(np.mean(y)) if len(y) else 0.0
+            self.kind = "zero"
+            return self
+        self.mean = X.mean(axis=0)
+        s = X.std(axis=0)
+        self.std = np.where(s > 1e-9, s, 1.0)
+        Xs = (X - self.mean) / self.std
+        self.y_mean = float(np.mean(y))
+        yc = y - self.y_mean
+        Huber, Ridge = _import_sklearn_linear()
+        if Huber is not None:
+            try:
+                m = Huber(alpha=self.alpha, epsilon=self.epsilon, max_iter=1000)
+                m.fit(Xs, yc)
+                self.coef_ = np.asarray(m.coef_, dtype=np.float64).copy()
+                self.kind = "huber"
+                return self
+            except Exception:
+                pass
+        if Ridge is not None:
+            try:
+                m = Ridge(alpha=self.alpha, fit_intercept=True)
+                m.fit(Xs, yc)
+                self.coef_ = np.asarray(m.coef_, dtype=np.float64).copy()
+                self.kind = "ridge"
+                return self
+            except Exception:
+                pass
+        w = np.zeros(d, dtype=np.float64)
+        A_reg = np.eye(d) * max(self.alpha, 1e-6)
+        for _ in range(40):
+            resid = yc - Xs @ w
+            abs_r = np.abs(resid)
+            weights = np.where(abs_r <= self.epsilon, 1.0, self.epsilon / np.maximum(abs_r, 1e-9))
+            Xw = Xs * weights[:, None]
+            try:
+                w_new = np.linalg.solve(Xs.T @ Xw + A_reg, Xw.T @ yc)
+            except np.linalg.LinAlgError:
+                w_new = np.linalg.lstsq(Xs.T @ Xw + A_reg, Xw.T @ yc, rcond=None)[0]
+            if np.max(np.abs(w_new - w)) < 1e-7:
+                w = w_new
+                break
+            w = w_new
+        self.coef_ = np.asarray(w, dtype=np.float64)
+        self.kind = "numpy_huber"
+        return self
+
+    def predict(self, X: np.ndarray) -> np.ndarray:
+        X = np.asarray(X, dtype=np.float64)
+        if X.ndim == 1:
+            X = X.reshape(1, -1)
+        if self.coef_ is None or self.mean is None or self.std is None:
+            return np.zeros(len(X), dtype=np.float64)
+        Xs = (X - self.mean) / self.std
+        return self.y_mean + Xs @ self.coef_
+
+    def to_state(self) -> dict[str, Any]:
+        return {
+            "alpha": self.alpha, "epsilon": self.epsilon,
+            "mean": None if self.mean is None else self.mean.tolist(),
+            "std": None if self.std is None else self.std.tolist(),
+            "coef": None if self.coef_ is None else self.coef_.tolist(),
+            "y_mean": self.y_mean, "kind": self.kind,
+        }
+
+    @classmethod
+    def from_state(cls, state: Mapping[str, Any]) -> "B0HuberCombiner":
+        obj = cls(alpha=safe_float(state.get("alpha"), 200.0),
+                  epsilon=safe_float(state.get("epsilon"), 1.35))
+        obj.mean = None if state.get("mean") is None else np.asarray(state["mean"], dtype=np.float64)
+        obj.std = None if state.get("std") is None else np.asarray(state["std"], dtype=np.float64)
+        obj.coef_ = None if state.get("coef") is None else np.asarray(state["coef"], dtype=np.float64)
+        obj.y_mean = safe_float(state.get("y_mean"), 0.0)
+        obj.kind = str(state.get("kind") or "unfitted")
+        return obj
+
+
+
+def vol_stratified_conformal(
+    train_resid: np.ndarray, train_vol: np.ndarray, train_vol_mult: np.ndarray,
+    test_mid: np.ndarray, test_vol: np.ndarray, test_vol_mult: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Vol-stratified conformal q10/q50/q90 bands around ``test_mid``."""
+
+    tr_resid = np.asarray(train_resid, dtype=np.float64)
+    tr_vol = np.asarray(train_vol, dtype=np.float64)
+    tr_vm = np.asarray(train_vol_mult, dtype=np.float64)
+    test_mid = np.atleast_1d(np.asarray(test_mid, dtype=np.float64))
+    test_vol = np.atleast_1d(np.asarray(test_vol, dtype=np.float64))
+    test_vol_mult = np.atleast_1d(np.asarray(test_vol_mult, dtype=np.float64))
+    n_te = len(test_mid)
+    ok = np.isfinite(tr_resid) & np.isfinite(tr_vol)
+    r_pool = tr_resid[ok]
+    if len(r_pool) >= 10:
+        gq10 = float(np.quantile(r_pool, 0.10))
+        gq90 = float(np.quantile(r_pool, 0.90))
+        gmed = float(np.median(r_pool))
+    else:
+        gq10, gq90, gmed = -30.0, 30.0, 0.0
+    if int(ok.sum()) >= 40:
+        qs = np.quantile(tr_vol[ok], np.linspace(0.0, 1.0, 5))
+        edges = np.unique(np.round(qs, 3))
+    else:
+        edges = np.asarray([-1e18, 1e18], dtype=np.float64)
+    if len(edges) < 3:
+        bounds = [(-1e18, 1e18)]
+    else:
+        bounds = [(edges[i], edges[i + 1]) for i in range(len(edges) - 1)]
+        bounds[0] = (-1e18, bounds[0][1])
+        bounds[-1] = (bounds[-1][0], 1e18)
+    strata: list[dict[str, float]] = []
+    for k, (lo, hi) in enumerate(bounds):
+        m = ok & (tr_vol >= lo) if k == len(bounds) - 1 else ok & (tr_vol >= lo) & (tr_vol < hi)
+        n_s = int(m.sum())
+        if n_s >= 10:
+            rr = tr_resid[m]
+            e10, e90, emed = float(np.quantile(rr, 0.10)), float(np.quantile(rr, 0.90)), float(np.median(rr))
+            q10s = (n_s * e10 + CONFORMAL_SHRINK_W * gq10) / (n_s + CONFORMAL_SHRINK_W)
+            q90s = (n_s * e90 + CONFORMAL_SHRINK_W * gq90) / (n_s + CONFORMAL_SHRINK_W)
+            meds = (n_s * emed + CONFORMAL_SHRINK_W * gmed) / (n_s + CONFORMAL_SHRINK_W)
+        else:
+            q10s, q90s, meds = gq10, gq90, gmed
+        strata.append({"lo": float(lo), "hi": float(hi), "q10": q10s, "q90": q90s, "med": meds})
+    scale = float(np.sqrt(np.mean(np.square(tr_vm)))) if len(tr_vm) else 1.0
+    scale = scale if scale > 1e-6 else 1.0
+    q10_out = np.empty(n_te, dtype=np.float64)
+    q50_out = np.empty(n_te, dtype=np.float64)
+    q90_out = np.empty(n_te, dtype=np.float64)
+    for j in range(n_te):
+        v = float(test_vol[j]) if j < len(test_vol) else 0.0
+        st = strata[-1]
+        for s in strata:
+            if s["lo"] <= v < s["hi"]:
+                st = s
+                break
+        vm = float(test_vol_mult[j]) if j < len(test_vol_mult) else 1.0
+        cm = clip(vm / scale, 0.4, 2.0)
+        mid = float(test_mid[j])
+        q10_out[j] = mid + cm * st["q10"]
+        q90_out[j] = mid + cm * st["q90"]
+        q50_out[j] = mid + cm * st["med"]
+    q50_out = np.clip(q50_out, q10_out, q90_out)
+    q10_out = np.minimum(q10_out, q50_out)
+    q90_out = np.maximum(q90_out, q50_out)
+    sigma = np.maximum(MIN_SIGMA_BPS, (q90_out - q10_out) / 2.5631)
+    return q10_out, q50_out, q90_out, sigma
+
+
+
+class TabularRidgeModel:
+    """Pure-NumPy winsorized ridge (serializable plain state)."""
+
+    def __init__(self, alpha: float = 60.0, fit_intercept: bool = True,
+                 clip_scale: float = 3.5, zero_row_preserve: bool = False) -> None:
+        self.alpha = float(alpha)
+        self.fit_intercept = bool(fit_intercept)
+        self.clip_scale = float(clip_scale)
+        self.zero_row_preserve = bool(zero_row_preserve)
+        self.scale: np.ndarray | None = None
+        self.coef: np.ndarray | None = None
+        self.intercept: float = 0.0
+        self.pred_clip: float = 100.0
+        self.n_features: int = 0
+
+    def fit(self, X: np.ndarray, y: np.ndarray) -> "TabularRidgeModel":
+        X = np.asarray(X, dtype=np.float64)
+        y = np.asarray(y, dtype=np.float64)
+        if X.ndim == 1:
+            X = X.reshape(1, -1)
+        if X.ndim != 2 or X.shape[0] == 0:
+            self.scale = np.ones(X.shape[1] if X.ndim == 2 else 0)
+            self.coef = np.zeros_like(self.scale)
+            self.n_features = len(self.scale)
+            return self
+        ok = np.isfinite(y) & np.all(np.isfinite(X), axis=1)
+        X, y = X[ok], y[ok]
+        self.n_features = X.shape[1]
+        if len(y) < 2:
+            self.scale = np.ones(self.n_features)
+            self.coef = np.zeros(self.n_features)
+            self.intercept = 0.0
+            return self
+        s = np.sqrt(np.mean(X ** 2, axis=0)) if not self.fit_intercept else X.std(axis=0)
+        self.scale = np.where(s > 1e-6, s, 1.0)
+        Xs = np.clip(X / self.scale, -self.clip_scale, self.clip_scale)
+        if self.fit_intercept:
+            self.intercept = float(np.mean(y))
+            yc = y - self.intercept
+        else:
+            self.intercept = 0.0
+            yc = y
+        d = Xs.shape[1]
+        A = Xs.T @ Xs + np.eye(d) * max(self.alpha, 1e-9)
+        b = Xs.T @ yc
+        try:
+            coef = np.linalg.solve(A, b)
+        except np.linalg.LinAlgError:
+            coef = np.linalg.lstsq(A, b, rcond=None)[0]
+        self.coef = np.asarray(coef, dtype=np.float64)
+        y_sd = float(np.std(y)) if len(y) > 2 else 20.0
+        self.pred_clip = max(20.0, 3.0 * (y_sd if y_sd > 1e-6 else 20.0))
+        return self
+
+    def predict(self, X: np.ndarray) -> np.ndarray:
+        X = np.asarray(X, dtype=np.float64)
+        if X.ndim == 1:
+            X = X.reshape(1, -1)
+        if self.coef is None or self.scale is None:
+            return np.zeros(len(X), dtype=np.float64)
+        Xs = np.clip(X / self.scale, -self.clip_scale, self.clip_scale)
+        raw = self.intercept + Xs @ self.coef
+        out = np.clip(raw, -self.pred_clip, self.pred_clip)
+        if self.zero_row_preserve:
+            zero_row = np.all(np.abs(X) <= 1e-9, axis=1)
+            out = np.where(zero_row, 0.0, out)
+        return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
+
+    def to_state(self) -> dict[str, Any]:
+        return {
+            "alpha": self.alpha, "fit_intercept": self.fit_intercept,
+            "clip_scale": self.clip_scale, "zero_row_preserve": self.zero_row_preserve,
+            "scale": None if self.scale is None else self.scale.tolist(),
+            "coef": None if self.coef is None else self.coef.tolist(),
+            "intercept": self.intercept, "pred_clip": self.pred_clip,
+            "n_features": self.n_features,
+        }
+
+    @classmethod
+    def from_state(cls, state: Mapping[str, Any]) -> "TabularRidgeModel":
+        obj = cls(
+            alpha=safe_float(state.get("alpha"), 60.0),
+            fit_intercept=bool(state.get("fit_intercept", True)),
+            clip_scale=safe_float(state.get("clip_scale"), 3.5),
+            zero_row_preserve=bool(state.get("zero_row_preserve", False)),
+        )
+        obj.scale = None if state.get("scale") is None else np.asarray(state["scale"], dtype=np.float64)
+        obj.coef = None if state.get("coef") is None else np.asarray(state["coef"], dtype=np.float64)
+        obj.intercept = safe_float(state.get("intercept"), 0.0)
+        obj.pred_clip = safe_float(state.get("pred_clip"), 100.0)
+        obj.n_features = safe_int(state.get("n_features"), 0)
+        return obj
+
+
+
+def stability_top_k(Z: np.ndarray, y: np.ndarray, k: int = 24) -> np.ndarray:
+    """Sign-consistent half-split correlation pruning (pure numpy)."""
+
+    Z = np.asarray(Z, dtype=np.float64)
+    y = np.asarray(y, dtype=np.float64)
+    d = Z.shape[1] if Z.ndim == 2 else 0
+    if d == 0:
+        return np.zeros(0, dtype=np.int64)
+    ok = np.isfinite(y) & np.all(np.isfinite(Z), axis=1)
+    Z, y = Z[ok], y[ok]
+    n = len(y)
+    if n < 10:
+        return np.arange(min(k, d), dtype=np.int64)
+    mid = n // 2
+    def _corr(Xa: np.ndarray, ya: np.ndarray) -> np.ndarray:
+        if len(ya) < 3:
+            return np.zeros(d, dtype=np.float64)
+        yc = ya - ya.mean()
+        ys = yc.std()
+        if ys < 1e-12:
+            return np.zeros(d, dtype=np.float64)
+        Xc = Xa - Xa.mean(axis=0)
+        xs = Xc.std(axis=0)
+        xs = np.where(xs > 1e-12, xs, 1.0)
+        c = (Xc * yc[:, None]).mean(axis=0) / (xs * ys)
+        return np.where(np.isfinite(c), c, 0.0)
+    c1 = _corr(Z[:mid], y[:mid])
+    c2 = _corr(Z[mid:], y[mid:])
+    same = (c1 * c2) > 0.0
+    score = np.where(same, np.minimum(np.abs(c1), np.abs(c2)), 0.0)
+    order = np.argsort(-score, kind="stable")
+    return order[:min(k, d)].astype(np.int64)
+
+
+class PrunedVolNormLGBM:
+    """Volatility-normalized, stability-pruned LightGBM with numpy ridge fallback."""
+
+    def __init__(self, top_k: int = 24, alpha: float = 30.0, n_estimators: int = 80,
+                 max_depth: int = 3, learning_rate: float = 0.05, seed: int = 42,
+                 backend: str = "auto", clip_z: float = 4.5, vol_floor: float = 8.0) -> None:
+        self.top_k = int(top_k)
+        self.alpha = float(alpha)
+        self.n_estimators = int(n_estimators)
+        self.max_depth = int(max_depth)
+        self.learning_rate = float(learning_rate)
+        self.seed = int(seed)
+        self.backend = str(backend)
+        self.clip_z = float(clip_z)
+        self.vol_floor = float(vol_floor)
+        self.median: np.ndarray | None = None
+        self.iqr: np.ndarray | None = None
+        self.selected: np.ndarray | None = None
+        self.model_str: str | None = None
+        self.coef: np.ndarray | None = None
+        self.intercept: float = 0.0
+        self.n_features: int = 0
+        self._booster: Any = None
+
+    def _transform(self, X: np.ndarray) -> np.ndarray:
+        X = np.asarray(X, dtype=np.float64)
+        if X.ndim == 1:
+            X = X.reshape(1, -1)
+        Xi = np.where(np.isfinite(X), X, self.median if self.median is not None else 0.0)
+        Z = (Xi - self.median) / self.iqr
+        return np.clip(Z, -3.5, 3.5)
+
+
+
+    def fit(self, X: np.ndarray, y: np.ndarray, vol: np.ndarray | None = None,
+            feature_names: Sequence[str] | None = None) -> "PrunedVolNormLGBM":
+        X = np.asarray(X, dtype=np.float64)
+        y = np.asarray(y, dtype=np.float64)
+        if X.ndim == 1:
+            X = X.reshape(-1, 1)
+        if X.ndim != 2 or X.shape[0] == 0:
+            self.median = np.zeros(0); self.iqr = np.ones(0)
+            self.selected = np.zeros(0, dtype=np.int64)
+            self.coef = np.zeros(0); self.n_features = 0
+            return self
+        self.n_features = X.shape[1]
+        if vol is not None:
+            v = np.maximum(np.asarray(vol, dtype=np.float64), self.vol_floor)
+            z = np.clip(y / v, -8.0, 8.0)
+        else:
+            z = y.copy()
+        ok = np.isfinite(z) & np.all(np.isfinite(X), axis=1)
+        Xf, zf = X[ok], z[ok]
+        if len(zf) == 0:
+            self.median = np.zeros(self.n_features); self.iqr = np.ones(self.n_features)
+            self.selected = np.arange(min(self.top_k, self.n_features), dtype=np.int64)
+            self.coef = np.zeros(len(self.selected)); self.intercept = 0.0
+            return self
+        med = np.median(Xf, axis=0)
+        q75 = np.percentile(Xf, 75.0, axis=0)
+        q25 = np.percentile(Xf, 25.0, axis=0)
+        scale = q75 - q25
+        sd = np.std(Xf, axis=0)
+        scale = np.where(scale > 1e-9, scale, np.where(sd > 1e-9, sd, 1.0))
+        self.median = np.where(np.isfinite(med), med, 0.0)
+        self.iqr = np.where(np.isfinite(scale) & (scale > 1e-9), scale, 1.0)
+        Zf = self._transform(Xf)
+        self.selected = stability_top_k(Zf, zf, self.top_k)
+        Xs = Xf[:, self.selected]
+        zclip_hi = float(np.quantile(zf, 0.995)) if len(zf) > 20 else 8.0
+        zclip_lo = float(np.quantile(zf, 0.005)) if len(zf) > 20 else -8.0
+        zw = np.clip(zf, zclip_lo, zclip_hi)
+        self.model_str = None
+        self.coef = None
+        lgb = _import_lightgbm() if self.backend != "ridge" else None
+        trained = False
+        if lgb is not None and len(zw) >= 16:
+            try:
+                min_child = max(10, min(40, len(zw) // 5))
+                model = lgb.LGBMRegressor(
+                    objective="huber", n_estimators=min(self.n_estimators, 120),
+                    max_depth=self.max_depth, num_leaves=7,
+                    min_child_samples=min_child, colsample_bytree=0.8,
+                    subsample=0.8, subsample_freq=1, learning_rate=self.learning_rate,
+                    reg_alpha=5.0, reg_lambda=20.0, verbose=-1, n_jobs=1,
+                    random_state=self.seed,
+                )
+                model.fit(Xs, zw)
+                self.model_str = model.booster_.model_to_string()
+                self._booster = None
+                trained = True
+            except Exception:
+                trained = False
+        if not trained:
+            Zsel = Zf[:, self.selected]
+            d = Zsel.shape[1]
+            A = Zsel.T @ Zsel + np.eye(d) * max(self.alpha, 1e-6)
+            b = Zsel.T @ zw
+            try:
+                coef = np.linalg.solve(A, b)
+            except np.linalg.LinAlgError:
+                coef = np.linalg.lstsq(A, b, rcond=None)[0]
+            self.coef = np.asarray(coef, dtype=np.float64)
+            self.intercept = float(np.mean(zw)) if len(zw) else 0.0
+        return self
+
+
+
+    def predict_z(self, X: np.ndarray) -> np.ndarray:
+        X = np.asarray(X, dtype=np.float64)
+        if X.ndim == 1:
+            X = X.reshape(1, -1)
+        if self.median is None or self.selected is None or len(self.selected) == 0:
+            return np.zeros(len(X), dtype=np.float64)
+        Z = self._transform(X)[:, self.selected]
+        if self.model_str is not None:
+            try:
+                if self._booster is None:
+                    lgb = _import_lightgbm()
+                    if lgb is None:
+                        raise RuntimeError("lightgbm unavailable at predict")
+                    self._booster = lgb.Booster(model_str=self.model_str)
+                raw = np.asarray(self._booster.predict(Z), dtype=np.float64)
+            except Exception:
+                raw = np.zeros(len(X), dtype=np.float64)
+        else:
+            raw = np.full(len(X), self.intercept, dtype=np.float64)
+            if self.coef is not None:
+                raw = raw + Z @ self.coef
+        return np.nan_to_num(np.clip(raw, -self.clip_z, self.clip_z), nan=0.0)
+
+    def predict_bps(self, X: np.ndarray, vol: np.ndarray | float) -> np.ndarray:
+        z = self.predict_z(X)
+        v = np.maximum(np.asarray(vol, dtype=np.float64), self.vol_floor)
+        if v.ndim == 0:
+            v = np.full(len(z), float(v))
+        return z * v
+
+    def to_state(self) -> dict[str, Any]:
+        return {
+            "top_k": self.top_k, "alpha": self.alpha,
+            "n_estimators": self.n_estimators, "max_depth": self.max_depth,
+            "learning_rate": self.learning_rate, "seed": self.seed,
+            "backend": self.backend, "clip_z": self.clip_z, "vol_floor": self.vol_floor,
+            "median": None if self.median is None else self.median.tolist(),
+            "iqr": None if self.iqr is None else self.iqr.tolist(),
+            "selected": None if self.selected is None else self.selected.tolist(),
+            "model_str": self.model_str,
+            "coef": None if self.coef is None else self.coef.tolist(),
+            "intercept": self.intercept, "n_features": self.n_features,
+        }
+
+    @classmethod
+    def from_state(cls, state: Mapping[str, Any]) -> "PrunedVolNormLGBM":
+        obj = cls(
+            top_k=safe_int(state.get("top_k"), 24),
+            alpha=safe_float(state.get("alpha"), 30.0),
+            n_estimators=safe_int(state.get("n_estimators"), 80),
+            max_depth=safe_int(state.get("max_depth"), 3),
+            learning_rate=safe_float(state.get("learning_rate"), 0.05),
+            seed=safe_int(state.get("seed"), 42),
+            backend=str(state.get("backend") or "auto"),
+            clip_z=safe_float(state.get("clip_z"), 4.5),
+            vol_floor=safe_float(state.get("vol_floor"), 8.0),
+        )
+        obj.median = None if state.get("median") is None else np.asarray(state["median"], dtype=np.float64)
+        obj.iqr = None if state.get("iqr") is None else np.asarray(state["iqr"], dtype=np.float64)
+        obj.selected = None if state.get("selected") is None else np.asarray(state["selected"], dtype=np.int64)
+        obj.model_str = state.get("model_str")
+        obj.coef = None if state.get("coef") is None else np.asarray(state["coef"], dtype=np.float64)
+        obj.intercept = safe_float(state.get("intercept"), 0.0)
+        obj.n_features = safe_int(state.get("n_features"), 0)
+        return obj
+
+
+
+# ---------------------------------------------------------------------------
+# Compact CPU PyTorch sequence regressor (TCN / GRU-Attention) + ridge fallback
+# ---------------------------------------------------------------------------
+class PyTorchSequenceRegressor:
+    """TCN or GRU+Attention regressor predicting monotone quantile triplets.
+
+    ``predict_quantiles(X_seq, X_tab)`` returns ``(N, K, 3)`` ordered as
+    ``[q10, q50, q90]`` in original target bps units.  Serializes via plain
+    dict/list state (``state_dict`` buffers converted to nested lists).
+    """
+
+    def __init__(self, backend: str = "tcn", seq_channels: int = 8, tab_dim: int = 0,
+                 n_targets: int = 1, seq_len: int = 64, hidden: int = 24,
+                 epochs: int = 5, batch_size: int = 128, lr: float = 1.5e-3,
+                 weight_decay: float = 1e-2, seed: int = 42, min_torch_rows: int = 24,
+                 dropout: float = 0.1) -> None:
+        self.backend = str(backend)
+        self.seq_channels = int(seq_channels)
+        self.tab_dim = int(tab_dim)
+        self.n_targets = int(n_targets)
+        self.seq_len = int(seq_len)
+        self.hidden = int(hidden)
+        self.epochs = int(epochs)
+        self.batch_size = int(batch_size)
+        self.lr = float(lr)
+        self.weight_decay = float(weight_decay)
+        self.seed = int(seed)
+        self.min_torch_rows = int(min_torch_rows)
+        self.dropout = float(dropout)
+        self.mode = "unfitted"
+        self.seq_mean: np.ndarray | None = None
+        self.seq_std: np.ndarray | None = None
+        self.tab_mean: np.ndarray | None = None
+        self.tab_std: np.ndarray | None = None
+        self.y_mean: np.ndarray | None = None
+        self.y_scale: np.ndarray | None = None
+        self.state_dict_list: dict[str, Any] | None = None
+        self.ridge_states: list[dict[str, Any]] = []
+        self.resid_q10: list[float] = []
+        self.resid_q90: list[float] = []
+        self._torch_model: Any = None
+
+    def _fallback_features(self, X_seq: np.ndarray, X_tab: np.ndarray) -> np.ndarray:
+        seq = np.asarray(X_seq, dtype=np.float64)
+        tab = np.asarray(X_tab, dtype=np.float64)
+        if tab.ndim == 1:
+            tab = tab.reshape(len(seq), -1)
+        if seq.ndim != 3:
+            seq = seq.reshape(len(tab) if tab.size else 1, 1, -1)
+        last = seq[:, -1, :]
+        mean = seq.mean(axis=1)
+        std = seq.std(axis=1)
+        return np.concatenate([tab, last, mean, std], axis=1)
+
+    def _standardize_seq(self, X_seq: np.ndarray) -> np.ndarray:
+        seq = np.asarray(X_seq, dtype=np.float64)
+        if self.seq_mean is not None and self.seq_std is not None:
+            seq = (seq - self.seq_mean[None, None, :]) / self.seq_std[None, None, :]
+        return np.clip(np.nan_to_num(seq, nan=0.0, posinf=0.0, neginf=0.0), -5.0, 5.0).astype(np.float32)
+
+    def _standardize_tab(self, X_tab: np.ndarray) -> np.ndarray:
+        tab = np.asarray(X_tab, dtype=np.float64)
+        if self.tab_mean is not None and self.tab_std is not None and tab.size:
+            tab = (tab - self.tab_mean[None, :]) / self.tab_std[None, :]
+        return np.clip(np.nan_to_num(tab, nan=0.0, posinf=0.0, neginf=0.0), -5.0, 5.0).astype(np.float32)
+
+    def fit(self, X_seq: np.ndarray, X_tab: np.ndarray | None, Y: np.ndarray) -> "PyTorchSequenceRegressor":
+        X_seq = np.asarray(X_seq, dtype=np.float64)
+        if X_seq.ndim != 3:
+            raise ValueError("X_seq must have shape (N, L, C)")
+        n, L, C = X_seq.shape
+        if X_tab is None:
+            X_tab_arr = np.zeros((n, 0), dtype=np.float64)
+        else:
+            X_tab_arr = np.asarray(X_tab, dtype=np.float64)
+            if X_tab_arr.ndim == 1:
+                X_tab_arr = X_tab_arr.reshape(n, -1)
+        Y_arr = np.asarray(Y, dtype=np.float64)
+        if Y_arr.ndim == 1:
+            Y_arr = Y_arr.reshape(n, 1)
+        if Y_arr.ndim != 2 or Y_arr.shape[0] != n:
+            Y_arr = Y_arr.reshape(n, -1) if Y_arr.size else np.full((n, 1), np.nan)
+        self.seq_channels = C
+        self.tab_dim = int(X_tab_arr.shape[1])
+        self.seq_len = L
+        self.n_targets = int(Y_arr.shape[1])
+        if n == 0:
+            self.mode = "zero"
+            self.seq_mean = np.zeros(C); self.seq_std = np.ones(C)
+            self.tab_mean = np.zeros(self.tab_dim); self.tab_std = np.ones(self.tab_dim)
+            self.y_mean = np.zeros(self.n_targets); self.y_scale = np.ones(self.n_targets)
+            self.ridge_states = []
+            self.resid_q10 = [-30.0] * self.n_targets
+            self.resid_q90 = [30.0] * self.n_targets
+            return self
+        self.seq_mean = np.nanmean(X_seq, axis=(0, 1))
+        self.seq_mean = np.where(np.isfinite(self.seq_mean), self.seq_mean, 0.0)
+        sq = np.nanstd(X_seq, axis=(0, 1))
+        self.seq_std = np.where(np.isfinite(sq) & (sq > 1e-6), sq, 1.0)
+        if self.tab_dim:
+            tm = np.nanmean(X_tab_arr, axis=0)
+            ts = np.nanstd(X_tab_arr, axis=0)
+            self.tab_mean = np.where(np.isfinite(tm), tm, 0.0)
+            self.tab_std = np.where(np.isfinite(ts) & (ts > 1e-6), ts, 1.0)
+        else:
+            self.tab_mean = np.zeros(0); self.tab_std = np.ones(0)
+        ym = np.zeros(self.n_targets)
+        ys = np.ones(self.n_targets)
+        for k in range(self.n_targets):
+            col = Y_arr[:, k]
+            fin = col[np.isfinite(col)]
+            if len(fin):
+                ym[k] = float(np.mean(fin))
+                sd = float(np.std(fin))
+                ys[k] = sd if sd > 1e-6 else 1.0
+        self.y_mean = ym
+        self.y_scale = ys
+
+
+
+        torch = _import_torch()
+        finite_counts = np.sum(np.isfinite(Y_arr), axis=0)
+        use_torch = (
+            torch is not None and self.backend in ("tcn", "gru", "gru_attn", "gru_attention")
+            and n >= self.min_torch_rows and L >= 4 and int(np.sum(finite_counts > 0)) > 0
+        )
+        if not use_torch:
+            self._fit_ridge_fallback(X_seq, X_tab_arr, Y_arr)
+            return self
+        try:
+            self._fit_torch(torch, X_seq, X_tab_arr, Y_arr)
+            return self
+        except Exception:
+            self._fit_ridge_fallback(X_seq, X_tab_arr, Y_arr)
+            return self
+
+    def _fit_ridge_fallback(self, X_seq: np.ndarray, X_tab: np.ndarray, Y: np.ndarray) -> None:
+        F = self._fallback_features(X_seq, X_tab)
+        self.ridge_states = []
+        self.resid_q10 = []
+        self.resid_q90 = []
+        for k in range(self.n_targets):
+            col = Y[:, k]
+            ok = np.isfinite(col)
+            if int(ok.sum()) < 2:
+                m = TabularRidgeModel(alpha=50.0).fit(F[:1], np.zeros(1))
+                self.ridge_states.append(m.to_state())
+                self.resid_q10.append(-30.0); self.resid_q90.append(30.0)
+                continue
+            m = TabularRidgeModel(alpha=50.0).fit(F[ok], col[ok])
+            pred = m.predict(F[ok])
+            resid = col[ok] - pred
+            self.ridge_states.append(m.to_state())
+            if len(resid) >= 5:
+                self.resid_q10.append(float(np.quantile(resid, 0.10)))
+                self.resid_q90.append(float(np.quantile(resid, 0.90)))
+            else:
+                sd = max(float(np.std(resid)) if len(resid) else 15.0, MIN_SIGMA_BPS)
+                self.resid_q10.append(-1.2816 * sd); self.resid_q90.append(1.2816 * sd)
+        self.mode = "ridge_fallback"
+        self.state_dict_list = None
+
+
+
+    @staticmethod
+    def _build_torch_model(torch: Any, cfg: Mapping[str, Any]) -> Any:
+        import torch.nn as nn
+        import torch.nn.functional as F
+
+        backend = str(cfg.get("backend") or "tcn")
+        n_ch = int(cfg["seq_channels"])
+        tab_dim = int(cfg["tab_dim"])
+        n_t = int(cfg["n_targets"])
+        hidden = int(cfg["hidden"])
+        drop = float(cfg.get("dropout", 0.1))
+
+        class CausalConv(nn.Module):
+            def __init__(self, in_ch: int, out_ch: int, k: int, dil: int) -> None:
+                super().__init__()
+                self.pad = (k - 1) * dil
+                self.conv = nn.Conv1d(in_ch, out_ch, k, dilation=dil)
+
+            def forward(self, x: Any) -> Any:
+                return self.conv(F.pad(x, (self.pad, 0)))
+
+        class TCNBlock(nn.Module):
+            def __init__(self, ch: int, dil: int) -> None:
+                super().__init__()
+                self.c1 = CausalConv(ch, ch, 3, dil)
+                self.n1 = nn.LayerNorm(ch)
+                self.c2 = CausalConv(ch, ch, 3, dil)
+                self.n2 = nn.LayerNorm(ch)
+                self.drop = nn.Dropout(drop)
+
+            def forward(self, x: Any) -> Any:
+                h = self.c1(x)
+                h = F.gelu(self.n1(h.transpose(1, 2)).transpose(1, 2))
+                h = self.drop(h)
+                h = self.c2(h)
+                h = F.gelu(self.n2(h.transpose(1, 2)).transpose(1, 2))
+                return x + self.drop(h)
+
+        def monotone(raw: Any) -> Any:
+            r = raw.view(-1, n_t, 3)
+            q50 = r[:, :, 1]
+            d10 = F.softplus(r[:, :, 0]) + 0.05
+            d90 = F.softplus(r[:, :, 2]) + 0.05
+            return torch.stack([q50 - d10, q50, q50 + d90], dim=2)
+
+        if backend == "tcn":
+            class MultiScaleTCN(nn.Module):
+                def __init__(self) -> None:
+                    super().__init__()
+                    ch = max(12, min(24, hidden))
+                    self.in_proj = nn.Conv1d(n_ch, ch, 1)
+                    self.branch1 = nn.ModuleList([TCNBlock(ch, d) for d in (1, 2)])
+                    self.branch2 = nn.ModuleList([TCNBlock(ch, d) for d in (1, 3)])
+                    self.head_seq = nn.Sequential(nn.Linear(ch * 4, 48), nn.GELU(), nn.Dropout(drop))
+                    tab_h = 24 if tab_dim > 0 else 0
+                    self.head_tab = nn.Sequential(nn.Linear(tab_dim, 24), nn.GELU()) if tab_dim > 0 else None
+                    self.head_out = nn.Linear(48 + tab_h, n_t * 3)
+
+                def forward(self, x_seq: Any, x_tab: Any) -> Any:
+                    h = self.in_proj(x_seq.transpose(1, 2))
+                    h1 = h
+                    for blk in self.branch1:
+                        h1 = blk(h1)
+                    h2 = h
+                    for blk in self.branch2:
+                        h2 = blk(h2)
+                    rep = torch.cat([h1[:, :, -1], h1.mean(dim=2), h2[:, :, -1], h2.mean(dim=2)], dim=1)
+                    seq = self.head_seq(rep)
+                    if self.head_tab is not None:
+                        seq = torch.cat([seq, self.head_tab(x_tab)], dim=1)
+                    return monotone(self.head_out(seq))
+            return MultiScaleTCN()
+
+        class GRUAttn(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                hid = max(16, min(32, hidden))
+                self.gru = nn.GRU(n_ch, hid, num_layers=1, batch_first=True)
+                self.attn = nn.Sequential(nn.Linear(hid, hid), nn.Tanh(), nn.Linear(hid, 1))
+                self.head_seq = nn.Sequential(nn.Linear(hid * 2, 48), nn.GELU(), nn.Dropout(drop))
+                tab_h = 24 if tab_dim > 0 else 0
+                self.head_tab = nn.Sequential(nn.Linear(tab_dim, 24), nn.GELU()) if tab_dim > 0 else None
+                self.head_out = nn.Linear(48 + tab_h, n_t * 3)
+
+            def forward(self, x_seq: Any, x_tab: Any) -> Any:
+                h, _ = self.gru(x_seq)
+                last = h[:, -1, :]
+                w = torch.softmax(self.attn(h), dim=1)
+                pooled = torch.sum(h * w, dim=1)
+                seq = self.head_seq(torch.cat([last, pooled], dim=1))
+                if self.head_tab is not None:
+                    seq = torch.cat([seq, self.head_tab(x_tab)], dim=1)
+                return monotone(self.head_out(seq))
+        return GRUAttn()
+
+
+
+    def _fit_torch(self, torch: Any, X_seq: np.ndarray, X_tab: np.ndarray, Y: np.ndarray) -> None:
+        import copy
+        import torch.nn.functional as F
+
+        n = len(X_seq)
+        torch.manual_seed(self.seed)
+        np.random.seed(self.seed)
+        S = torch.from_numpy(self._standardize_seq(X_seq))
+        Ttab = torch.from_numpy(self._standardize_tab(X_tab)) if self.tab_dim else torch.zeros((n, 0))
+        # Normalised target: invalid entries filled with 0 and masked out
+        Yn = np.zeros_like(Y, dtype=np.float64)
+        Yz = np.zeros_like(Y, dtype=np.float64)
+        M = np.isfinite(Y).astype(np.float64)
+        for k in range(self.n_targets):
+            ok = np.isfinite(Y[:, k])
+            if np.any(ok):
+                zw = np.clip(Y[ok, k], np.percentile(Y[ok, k], 1.0), np.percentile(Y[ok, k], 99.0))
+                Yn[ok, k] = (zw - self.y_mean[k]) / self.y_scale[k]
+        Yt = torch.from_numpy(Yn.astype(np.float32))
+        Mt = torch.from_numpy(M.astype(np.float32))
+        n_val = max(4, int(round(0.15 * n))) if n >= 40 else 0
+        n_fit = max(1, n - n_val)
+        cfg = {
+            "backend": self.backend, "seq_channels": self.seq_channels,
+            "tab_dim": self.tab_dim, "n_targets": self.n_targets,
+            "hidden": self.hidden, "dropout": self.dropout,
+        }
+        model = self._build_torch_model(torch, cfg)
+        opt = torch.optim.AdamW(model.parameters(), lr=self.lr, weight_decay=self.weight_decay)
+
+        def loss_fn(pred: Any, y: Any, mask: Any) -> Any:
+            q10, q50, q90 = pred[:, :, 0], pred[:, :, 1], pred[:, :, 2]
+            def pin(q: Any, a: float) -> Any:
+                d = y - q
+                return torch.where(d >= 0, a * d, (a - 1.0) * d)
+            pin_l = (pin(q10, 0.1) + pin(q50, 0.5) + pin(q90, 0.9)) / 3.0
+            hub = F.huber_loss(q50, y, delta=1.5, reduction="none")
+            elem = pin_l + 0.35 * hub
+            return (elem * mask).sum() / mask.sum().clamp(min=1.0)
+
+        rng = np.random.default_rng(self.seed)
+        best_state = copy.deepcopy(model.state_dict())
+        best_loss = float("inf")
+        for _epoch in range(max(1, self.epochs)):
+            model.train()
+            perm = rng.permutation(n_fit)
+            for b0 in range(0, n_fit, max(16, self.batch_size)):
+                idx = perm[b0:b0 + max(16, self.batch_size)]
+                if len(idx) == 0:
+                    continue
+                opt.zero_grad()
+                out = model(S[idx], Ttab[idx])
+                loss = loss_fn(out, Yt[idx], Mt[idx])
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+                opt.step()
+            model.eval()
+            with torch.no_grad():
+                if n_val > 0:
+                    vout = model(S[n_fit:], Ttab[n_fit:])
+                    vloss = float(loss_fn(vout, Yt[n_fit:], Mt[n_fit:]).item())
+                else:
+                    vout = model(S, Ttab)
+                    vloss = float(loss_fn(vout, Yt, Mt).item())
+            if np.isfinite(vloss) and vloss < best_loss:
+                best_loss = vloss
+                best_state = copy.deepcopy(model.state_dict())
+        model.load_state_dict(best_state)
+        model.eval()
+        self._torch_model = model
+        self.state_dict_list = {
+            k: v.detach().cpu().numpy().astype(np.float32).tolist()
+            for k, v in model.state_dict().items()
+        }
+        self.mode = "torch"
+        self.ridge_states = []
+        self.resid_q10 = []
+        self.resid_q90 = []
+
+    def _ensure_torch_model(self) -> Any:
+        if self.mode != "torch" or self.state_dict_list is None:
+            return None
+        if self._torch_model is not None:
+            return self._torch_model
+        torch = _import_torch()
+        if torch is None:
+            return None
+        cfg = {
+            "backend": self.backend, "seq_channels": self.seq_channels,
+            "tab_dim": self.tab_dim, "n_targets": self.n_targets,
+            "hidden": self.hidden, "dropout": self.dropout,
+        }
+        model = self._build_torch_model(torch, cfg)
+        sd = {}
+        for k, v in self.state_dict_list.items():
+            arr = np.asarray(v, dtype=np.float32)
+            sd[k] = torch.from_numpy(arr)
+        model.load_state_dict(sd)
+        model.eval()
+        self._torch_model = model
+        return model
+
+
+
+    def predict_quantiles(self, X_seq: np.ndarray, X_tab: np.ndarray | None = None) -> np.ndarray:
+        X_seq = np.asarray(X_seq, dtype=np.float64)
+        if X_seq.ndim == 2:
+            X_seq = X_seq.reshape(1, *X_seq.shape)
+        n = len(X_seq)
+        if X_tab is None:
+            X_tab_arr = np.zeros((n, max(0, self.tab_dim)), dtype=np.float64)
+        else:
+            X_tab_arr = np.asarray(X_tab, dtype=np.float64)
+            if X_tab_arr.ndim == 1:
+                X_tab_arr = X_tab_arr.reshape(1, -1)
+            if len(X_tab_arr) == 1 and n > 1:
+                X_tab_arr = np.repeat(X_tab_arr, n, axis=0)
+        K = max(1, self.n_targets)
+        if self.mode == "torch":
+            model = self._ensure_torch_model()
+            torch = _import_torch()
+            if model is None or torch is None:
+                return self._zero_quantiles(n, K)
+            S = torch.from_numpy(self._standardize_seq(X_seq))
+            Tt = torch.from_numpy(self._standardize_tab(X_tab_arr)) if self.tab_dim else torch.zeros((n, 0))
+            with torch.no_grad():
+                out = model(S, Tt).numpy().astype(np.float64)
+            y_mean = np.asarray(self.y_mean, dtype=np.float64)
+            y_scale = np.asarray(self.y_scale, dtype=np.float64)
+            q10 = out[:, :, 0] * y_scale[None, :] + y_mean[None, :]
+            q50 = out[:, :, 1] * y_scale[None, :] + y_mean[None, :]
+            q90 = out[:, :, 2] * y_scale[None, :] + y_mean[None, :]
+            q10 = np.minimum(q10, q50)
+            q90 = np.maximum(q90, q50)
+            return np.stack([q10, q50, q90], axis=2)
+        if self.mode == "ridge_fallback" and len(self.ridge_states) == K:
+            F = self._fallback_features(X_seq, X_tab_arr)
+            out = np.zeros((n, K, 3), dtype=np.float64)
+            for k in range(K):
+                m = TabularRidgeModel.from_state(self.ridge_states[k])
+                p = m.predict(F)
+                a = min(self.resid_q10[k] if k < len(self.resid_q10) else -30.0, 0.0)
+                b = max(self.resid_q90[k] if k < len(self.resid_q90) else 30.0, 0.0)
+                out[:, k, 0] = p + a
+                out[:, k, 1] = p
+                out[:, k, 2] = p + b
+            return out
+        return self._zero_quantiles(n, K)
+
+    @staticmethod
+    def _zero_quantiles(n: int, K: int) -> np.ndarray:
+        out = np.zeros((n, K, 3), dtype=np.float64)
+        out[:, :, 0] = -30.0
+        out[:, :, 2] = 30.0
+        return out
+
+    def to_state(self) -> dict[str, Any]:
+        return {
+            "backend": self.backend, "seq_channels": self.seq_channels,
+            "tab_dim": self.tab_dim, "n_targets": self.n_targets,
+            "seq_len": self.seq_len, "hidden": self.hidden, "epochs": self.epochs,
+            "batch_size": self.batch_size, "lr": self.lr,
+            "weight_decay": self.weight_decay, "seed": self.seed,
+            "min_torch_rows": self.min_torch_rows, "dropout": self.dropout,
+            "mode": self.mode,
+            "seq_mean": None if self.seq_mean is None else self.seq_mean.tolist(),
+            "seq_std": None if self.seq_std is None else self.seq_std.tolist(),
+            "tab_mean": None if self.tab_mean is None else self.tab_mean.tolist(),
+            "tab_std": None if self.tab_std is None else self.tab_std.tolist(),
+            "y_mean": None if self.y_mean is None else self.y_mean.tolist(),
+            "y_scale": None if self.y_scale is None else self.y_scale.tolist(),
+            "state_dict_list": self.state_dict_list,
+            "ridge_states": [dict(s) for s in self.ridge_states],
+            "resid_q10": list(self.resid_q10), "resid_q90": list(self.resid_q90),
+        }
+
+    @classmethod
+    def from_state(cls, state: Mapping[str, Any]) -> "PyTorchSequenceRegressor":
+        obj = cls(
+            backend=str(state.get("backend") or "tcn"),
+            seq_channels=safe_int(state.get("seq_channels"), 8),
+            tab_dim=safe_int(state.get("tab_dim"), 0),
+            n_targets=safe_int(state.get("n_targets"), 1),
+            seq_len=safe_int(state.get("seq_len"), 64),
+            hidden=safe_int(state.get("hidden"), 24),
+            epochs=safe_int(state.get("epochs"), 5),
+            batch_size=safe_int(state.get("batch_size"), 128),
+            lr=safe_float(state.get("lr"), 1.5e-3),
+            weight_decay=safe_float(state.get("weight_decay"), 1e-2),
+            seed=safe_int(state.get("seed"), 42),
+            min_torch_rows=safe_int(state.get("min_torch_rows"), 24),
+            dropout=safe_float(state.get("dropout"), 0.1),
+        )
+        obj.mode = str(state.get("mode") or "unfitted")
+        for name in ("seq_mean", "seq_std", "tab_mean", "tab_std", "y_mean", "y_scale"):
+            val = state.get(name)
+            setattr(obj, name, None if val is None else np.asarray(val, dtype=np.float64))
+        obj.state_dict_list = state.get("state_dict_list")
+        obj.ridge_states = [dict(s) for s in (state.get("ridge_states") or [])]
+        obj.resid_q10 = [safe_float(v) for v in (state.get("resid_q10") or [])]
+        obj.resid_q90 = [safe_float(v) for v in (state.get("resid_q90") or [])]
+        obj._torch_model = None
+        return obj
+
+
+
+# ---------------------------------------------------------------------------
+# Strictly causal trailing Pod scorecard (target_epoch < T only)
+# ---------------------------------------------------------------------------
+_POD_TABLES = {
+    "pod1": "pod1_tech_signals",
+    "pod2": "pod2_pattern_signals",
+    "pod3": "pod3_news_signals",
+    "pod4": "pod4_time_signals",
+}
+
+
+class CausalPodScorecard:
+    """Reads pod1..pod4 + settled_outcomes strictly with ``target_epoch < T``."""
+
+    def __init__(self, desk_key: str, desk_db_path: Path | str | None = None,
+                 desk_conn: sqlite3.Connection | None = None, *,
+                 half_life_sec: float = 86400.0, mae_window: int = 50,
+                 dir_window: int = 200, dir_min_pred_bps: float = 10.0) -> None:
+        self.desk_key = str(desk_key).strip().upper()
+        self.desk_db_path = Path(desk_db_path) if desk_db_path is not None else None
+        self.desk_conn = desk_conn
+        self.half_life_sec = max(1.0, float(half_life_sec))
+        self.mae_window = int(mae_window)
+        self.dir_window = int(dir_window)
+        self.dir_min_pred_bps = float(dir_min_pred_bps)
+
+    def _target_expr(self) -> tuple[str, str]:
+        if self.desk_key == "ABSHODEH":
+            return "actual_bubble_delta_bps", "is_bubble_valid"
+        return "actual_return_bps", "is_valid"
+
+    def _load_conn(self, conn: sqlite3.Connection | None = None) -> tuple[sqlite3.Connection | None, bool]:
+        if conn is not None:
+            return conn, False
+        if self.desk_conn is not None:
+            return self.desk_conn, False
+        if self.desk_db_path is not None and self.desk_db_path.exists():
+            try:
+                c = sqlite3.connect(f"file:{self.desk_db_path.resolve()}?mode=ro", uri=True)
+                c.row_factory = sqlite3.Row
+                return c, True
+            except sqlite3.Error:
+                return None, False
+        return None, False
+
+    @staticmethod
+    def _empty_score() -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for pod in _POD_TABLES:
+            out[pod] = {
+                str(h): {
+                    "n_settled_le_T": 0, "mae_50_bps": None,
+                    "dir_hit_rate_10bps": None, "n_dir": 0,
+                    "max_target_epoch_used": None, "causal_ok": True,
+                }
+                for h in contracts.HORIZONS_MINUTES
+            }
+        out["_causal_ok_all"] = True
+        return out
+
+
+
+    def score_at(self, T: int, conn: sqlite3.Connection | None = None) -> dict[str, Any]:
+        T_int = int(T)
+        tgt_col, valid_col = self._target_expr()
+        out: dict[str, Any] = {pod: {} for pod in _POD_TABLES}
+        any_violation = False
+        c, own = self._load_conn(conn)
+        if c is None:
+            return self._empty_score()
+        try:
+            settled_rows = c.execute(
+                f"SELECT origin_epoch, horizon_min, target_epoch, {tgt_col} AS actual, "
+                f"{valid_col} AS valid FROM settled_outcomes "
+                "WHERE target_epoch IS NOT NULL AND target_epoch < ? "
+                "ORDER BY target_epoch ASC",
+                (T_int,),
+            ).fetchall()
+            settled: dict[tuple[int, int], tuple[int, float]] = {}
+            for r in settled_rows:
+                try:
+                    if int(r["valid"] or 0) != 1:
+                        continue
+                    actual = r["actual"]
+                    if actual is None or not math.isfinite(float(actual)):
+                        continue
+                    tgt = int(r["target_epoch"])
+                    if tgt < T_int:
+                        settled[(int(r["origin_epoch"]), int(r["horizon_min"]))] = (tgt, float(actual))
+                except (KeyError, TypeError, ValueError):
+                    continue
+            if not settled:
+                return self._empty_score()
+            for pod, table in _POD_TABLES.items():
+                try:
+                    sig_rows = c.execute(
+                        f"SELECT origin_epoch, horizon_min, pred_return_bps FROM {table} "
+                        "WHERE horizon_min IN (30,60,120,240) AND origin_epoch <= ? "
+                        "ORDER BY origin_epoch ASC",
+                        (T_int,),
+                    ).fetchall()
+                except sqlite3.Error:
+                    sig_rows = []
+                latest: dict[tuple[int, int], float] = {}
+                for r in sig_rows:
+                    try:
+                        pred = float(r[2])
+                        if math.isfinite(pred):
+                            latest[(int(r[0]), int(r[1]))] = pred
+                    except (TypeError, ValueError):
+                        continue
+                for h in contracts.HORIZONS_MINUTES:
+                    pairs: list[tuple[int, float, float]] = []
+                    for (origin, hh), pred in latest.items():
+                        if hh != int(h):
+                            continue
+                        s = settled.get((origin, hh))
+                        if s is not None:
+                            pairs.append((s[0], pred, s[1]))
+                    pairs.sort(key=lambda x: x[0])
+                    rec = {
+                        "n_settled_le_T": int(len(pairs)),
+                        "mae_50_bps": None, "dir_hit_rate_10bps": None,
+                        "n_dir": 0, "max_target_epoch_used": None, "causal_ok": True,
+                    }
+                    if pairs:
+                        max_tgt = max(p[0] for p in pairs)
+                        rec["max_target_epoch_used"] = int(max_tgt)
+                        if max_tgt >= T_int:
+                            rec["causal_ok"] = False
+                            any_violation = True
+                    pairs_mae = pairs[-self.mae_window:] if self.mae_window > 0 else pairs
+                    if pairs_mae:
+                        tgts = np.asarray([p[0] for p in pairs_mae], dtype=np.float64)
+                        preds = np.asarray([p[1] for p in pairs_mae], dtype=np.float64)
+                        acts = np.asarray([p[2] for p in pairs_mae], dtype=np.float64)
+                        decay = np.exp(-np.maximum(T_int - tgts, 0.0) / self.half_life_sec)
+                        w = np.maximum(decay, 1e-9)
+                        rec["mae_50_bps"] = float(np.sum(w * np.abs(preds - acts)) / np.sum(w))
+                    dir_pairs = pairs[-self.dir_window:] if self.dir_window > 0 else pairs
+                    if dir_pairs:
+                        preds = np.asarray([p[1] for p in dir_pairs], dtype=np.float64)
+                        acts = np.asarray([p[2] for p in dir_pairs], dtype=np.float64)
+                        mask = np.abs(preds) >= self.dir_min_pred_bps
+                        rec["n_dir"] = int(mask.sum())
+                        if mask.any():
+                            rec["dir_hit_rate_10bps"] = float(
+                                np.mean(np.sign(preds[mask]) == np.sign(acts[mask]))
+                            )
+                    out[pod][str(h)] = rec
+        finally:
+            if own:
+                try:
+                    c.close()
+                except sqlite3.Error:
+                    pass
+        out["_causal_ok_all"] = bool(not any_violation)
+        return out
+
+    def weight_vectors(self, T: int, conn: sqlite3.Connection | None = None) -> dict[str, Any]:
+        sc = self.score_at(T, conn=conn)
+        pods = list(_POD_TABLES.keys())
+        mae_w: dict[int, np.ndarray] = {}
+        hit_w: dict[int, np.ndarray] = {}
+        for h in contracts.HORIZONS_MINUTES:
+            inv = np.zeros(len(pods), dtype=np.float64)
+            hit = np.zeros(len(pods), dtype=np.float64)
+            for k, pod in enumerate(pods):
+                rec = sc.get(pod, {}).get(str(h), {})
+                mae = rec.get("mae_50_bps")
+                if mae is not None and float(mae) > 1e-6:
+                    inv[k] = 1.0 / max(float(mae), 1.0)
+                hr = rec.get("dir_hit_rate_10bps")
+                if hr is not None:
+                    hit[k] = max(0.0, float(hr) - 0.5)
+            inv = inv / inv.sum() if inv.sum() > 1e-9 else np.full(len(pods), 1.0 / len(pods))
+            hit = hit / hit.sum() if hit.sum() > 1e-9 else np.zeros(len(pods))
+            mae_w[int(h)] = inv
+            hit_w[int(h)] = hit
+        return {"mae_w": mae_w, "hit_w": hit_w, "score": sc}
+
+
+
+# ---------------------------------------------------------------------------
+# Desk Head LLM (openai/gpt-6-luna ONLY; fail-open to deterministic B0)
+# ---------------------------------------------------------------------------
+_LLM_SPEND_MEMORY: dict[str, float] = {}
+_LLM_CALLS_MEMORY: dict[str, int] = {}
+
+
+def _meta_table_exists(conn: sqlite3.Connection) -> bool:
+    try:
+        row = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='v33_runtime_meta'"
+        ).fetchone()
+        return row is not None
+    except sqlite3.Error:
+        return False
+
+
+def _meta_read(conn: sqlite3.Connection, key: str) -> str | None:
+    if conn is None or not _meta_table_exists(conn):
+        return None
+    try:
+        row = conn.execute("SELECT value FROM v33_runtime_meta WHERE key = ?", (key,)).fetchone()
+        return None if row is None else str(row[0])
+    except sqlite3.Error:
+        return None
+
+
+def _meta_write(conn: sqlite3.Connection, key: str, value: str, epoch: int) -> None:
+    if conn is None or not _meta_table_exists(conn):
+        return
+    try:
+        conn.execute(
+            "INSERT INTO v33_runtime_meta (key, value, updated_epoch) VALUES (?,?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_epoch=excluded.updated_epoch",
+            (key, str(value), int(epoch)),
+        )
+        conn.commit()
+    except sqlite3.Error:
+        try:
+            conn.rollback()
+        except sqlite3.Error:
+            pass
+
+
+def _open_runtime_conn(runtime_conn: sqlite3.Connection | None,
+                       runtime_db_path: Path | str | None) -> tuple[sqlite3.Connection | None, bool]:
+    if runtime_conn is not None:
+        return runtime_conn, False
+    if runtime_db_path is not None:
+        try:
+            p = Path(runtime_db_path)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            c = sqlite3.connect(str(p))
+            c.execute(
+                "CREATE TABLE IF NOT EXISTS v33_runtime_meta ("
+                "key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_epoch INTEGER NOT NULL DEFAULT 0)"
+            )
+            c.commit()
+            return c, True
+        except sqlite3.Error:
+            return None, False
+    return None, False
+
+
+def _get_llm_spend(runtime_conn: sqlite3.Connection | None, day: str) -> float:
+    if runtime_conn is not None:
+        val = _meta_read(runtime_conn, f"llm_spend_usd:{day}")
+        if val is not None:
+            return safe_float(val, 0.0)
+    return safe_float(_LLM_SPEND_MEMORY.get(day, 0.0), 0.0)
+
+
+def _record_llm_spend(runtime_conn: sqlite3.Connection | None, day: str,
+                      cost_usd: float, epoch: int) -> float:
+    cost = max(0.0, safe_float(cost_usd, 0.0))
+    prev = _get_llm_spend(runtime_conn, day)
+    total = round(prev + cost, 6)
+    _LLM_SPEND_MEMORY[day] = total
+    if runtime_conn is not None:
+        _meta_write(runtime_conn, f"llm_spend_usd:{day}", f"{total:.6f}", epoch)
+        calls = safe_int(_meta_read(runtime_conn, f"llm_calls:{day}"), 0) + 1
+        _meta_write(runtime_conn, f"llm_calls:{day}", str(calls), epoch)
+    else:
+        _LLM_CALLS_MEMORY[day] = int(_LLM_CALLS_MEMORY.get(day, 0)) + 1
+    return total
+
+
+def validate_llm_model_id(model_id: str | None = None) -> str:
+    """Enforce the single allowed production model id (never deepseek)."""
+
+    resolved = str(model_id if model_id is not None else contracts.V33_LLM_MODEL_ID).strip()
+    lowered = resolved.lower()
+    for sub in contracts.V33_FORBIDDEN_LLM_SUBSTRINGS:
+        if str(sub).lower() in lowered:
+            raise ValueError(f"forbidden LLM model id rejected: {resolved!r}")
+    if resolved != contracts.V33_LLM_MODEL_ID:
+        raise ValueError(
+            f"LLM model id must be {contracts.V33_LLM_MODEL_ID!r}, got {resolved!r}"
+        )
+    return resolved
+
+
+def _normalize_b0_map(b0_predictions: Any) -> dict[str, dict[str, float]]:
+    out: dict[str, dict[str, float]] = {}
+    src = b0_predictions
+    if isinstance(src, Mapping) and "predictions" in src and isinstance(src["predictions"], Mapping):
+        src = src["predictions"]
+    if not isinstance(src, Mapping):
+        src = {}
+    for h in contracts.HORIZONS_MINUTES:
+        item = src.get(h, src.get(str(h)))
+        if item is None:
+            continue
+        if isinstance(item, Mapping):
+            pred = safe_float(item.get("pred_bps", item.get("pred_return_bps", item.get("q50_bps"))), 0.0)
+            sigma = max(MIN_SIGMA_BPS, safe_float(item.get("sigma_bps"), MIN_SIGMA_BPS))
+            q10 = safe_float(item.get("q10_bps"), pred - 1.2816 * sigma)
+            q50 = safe_float(item.get("q50_bps", item.get("pred_bps", pred)), pred)
+            q90 = safe_float(item.get("q90_bps"), pred + 1.2816 * sigma)
+            if q10 > q50:
+                q10 = q50
+            if q90 < q50:
+                q90 = q50
+            out[str(h)] = {
+                "pred_bps": pred, "sigma_bps": sigma,
+                "q10_bps": q10, "q50_bps": q50, "q90_bps": q90,
+                "max_abs_bps": max(MIN_SIGMA_BPS, safe_float(item.get("max_abs_bps"), CLAMP_VOL_MULT * sigma)),
+            }
+        else:
+            try:
+                pred = safe_float(getattr(item, "pred_return_bps", 0.0), 0.0)
+                sigma = max(MIN_SIGMA_BPS, safe_float(getattr(item, "sigma_bps", MIN_SIGMA_BPS), MIN_SIGMA_BPS))
+                q10 = safe_float(getattr(item, "q10_bps", pred - 1.2816 * sigma), pred - 1.2816 * sigma)
+                q50 = safe_float(getattr(item, "q50_bps", pred), pred)
+                q90 = safe_float(getattr(item, "q90_bps", pred + 1.2816 * sigma), pred + 1.2816 * sigma)
+                out[str(h)] = {
+                    "pred_bps": pred, "sigma_bps": sigma,
+                    "q10_bps": min(q10, q50), "q50_bps": q50, "q90_bps": max(q90, q50),
+                    "max_abs_bps": CLAMP_VOL_MULT * sigma,
+                }
+            except Exception:
+                continue
+    return out
+
+
+
+def _fallback_b0_predictions(b0_map: Mapping[str, Mapping[str, float]], *,
+                             used: bool = False, error: str | None = None,
+                             llm_calls: int = 0, reason: str = "",
+                             spend_today: float = 0.0,
+                             budget_exceeded: bool = False,
+                             weekend: bool = False) -> dict[str, Any]:
+    preds: dict[str, dict[str, Any]] = {}
+    for h, item in b0_map.items():
+        preds[str(h)] = {
+            "pred_bps": float(item["pred_bps"]),
+            "q10_bps": float(item["q10_bps"]),
+            "q50_bps": float(item["q50_bps"]),
+            "q90_bps": float(item["q90_bps"]),
+            "sigma_bps": float(item["sigma_bps"]),
+            "max_abs_bps": float(item["max_abs_bps"]),
+            "adj_bps": 0.0, "veto_neutral": False,
+            "clamp_activated": False, "confidence_mult": 1.0,
+        }
+    return {
+        "used": bool(used), "tier": "DESK_HEAD_LIVE" if used else "B0_NUMERIC",
+        "model_id": contracts.V33_LLM_MODEL_ID, "llm_calls": int(llm_calls),
+        "error": error, "reason_fa": str(reason or ""), "confidence_mult": 1.0,
+        "clamp_activated": False, "predictions": preds,
+        "spend_usd_today": float(spend_today),
+        "budget_exceeded": bool(budget_exceeded),
+        "is_weekend_closed": 1 if weekend else 0,
+    }
+
+
+def clamp_adjustment_bps(adj_bps: Any, b0_sigma: Any) -> tuple[float, bool]:
+    sig = max(MIN_SIGMA_BPS, safe_float(b0_sigma, MIN_SIGMA_BPS))
+    try:
+        if adj_bps is None or isinstance(adj_bps, bool):
+            return 0.0, True
+        raw = float(adj_bps)
+        if not math.isfinite(raw):
+            return 0.0, True
+    except (TypeError, ValueError):
+        return 0.0, True
+    lim = MAX_LLM_ADJ_MULT * sig
+    clamped = clip(raw, -lim, lim)
+    return float(clamped), bool(abs(clamped - raw) > 1e-9)
+
+
+def _apply_llm_response(obj: Mapping[str, Any], b0_map: Mapping[str, Mapping[str, float]]) -> dict[str, Any] | None:
+    if not isinstance(obj, Mapping):
+        return None
+    adj_raw = obj.get("adjustments")
+    fc_raw = obj.get("forecasts")
+    if not isinstance(adj_raw, Mapping) and not isinstance(fc_raw, Mapping):
+        return None
+    cm = clip(safe_float(obj.get("confidence_mult"), 1.0), 0.5, 2.0)
+    reason = str(obj.get("reason_fa") or "")[:600]
+    preds: dict[str, dict[str, Any]] = {}
+    clamp_any = False
+    for h, item in b0_map.items():
+        b = dict(item)
+        adj = 0.0
+        veto = False
+        found = False
+        if isinstance(adj_raw, Mapping):
+            src_item = adj_raw.get(str(h), adj_raw.get(int(h) if str(h).isdigit() else h))
+            if isinstance(src_item, Mapping):
+                adj = src_item.get("adj_bps", 0.0)
+                veto = bool(src_item.get("veto_neutral", False))
+                found = True
+        if not found and isinstance(fc_raw, Mapping):
+            src_item = fc_raw.get(str(h), fc_raw.get(int(h) if str(h).isdigit() else h))
+            if isinstance(src_item, Mapping):
+                target = src_item.get("pred_bps")
+                if target is not None:
+                    adj = safe_float(target, b["pred_bps"]) - b["pred_bps"]
+                    found = True
+        if not found:
+            preds[str(h)] = {
+                **b, "adj_bps": 0.0, "veto_neutral": False,
+                "clamp_activated": False, "confidence_mult": cm,
+            }
+            continue
+        adj_c, adj_clamped = clamp_adjustment_bps(adj, b["sigma_bps"])
+        clamp_any = clamp_any or adj_clamped
+        lim = max(MIN_SIGMA_BPS, safe_float(b.get("max_abs_bps"), CLAMP_VOL_MULT * b["sigma_bps"]))
+        if veto:
+            final = 0.0
+        else:
+            raw_final = b["pred_bps"] + adj_c
+            final = clip(raw_final, -lim, lim) if math.isfinite(raw_final) else 0.0
+            if abs(final - raw_final) > 1e-9:
+                clamp_any = True
+        if veto:
+            q10 = q50 = q90 = 0.0
+            sig = 0.0
+        else:
+            q10 = final + (b["q10_bps"] - b["pred_bps"]) * cm
+            q90 = final + (b["q90_bps"] - b["pred_bps"]) * cm
+            q50 = final
+            if q10 > q50:
+                q10 = q50
+            if q90 < q50:
+                q90 = q50
+            sig = max(MIN_SIGMA_BPS, (q90 - q10) / 2.5631)
+        preds[str(h)] = {
+            "pred_bps": float(final), "q10_bps": float(q10), "q50_bps": float(q50),
+            "q90_bps": float(q90), "sigma_bps": float(sig),
+            "max_abs_bps": float(lim), "adj_bps": float(adj_c),
+            "veto_neutral": bool(veto), "clamp_activated": bool(adj_clamped),
+            "confidence_mult": float(cm),
+        }
+    return {
+        "predictions": preds, "confidence_mult": cm, "reason_fa": reason,
+        "clamp_activated": bool(clamp_any),
+    }
+
+
+
+def call_desk_head_llm(
+    desk_key: str, origin_epoch: int, b0_predictions: Any,
+    dossier: Mapping[str, Any] | None = None, *,
+    use_llm: bool = False, api_key: str | None = None,
+    env_path: Path | str | None = None, model_id: str | None = None,
+    daily_budget_usd: float = DEFAULT_LLM_DAILY_BUDGET_USD,
+    runtime_conn: sqlite3.Connection | None = None,
+    runtime_db_path: Path | str | None = None,
+    http_call: Callable[..., Any] | None = None,
+    max_tokens: int = 1200, timeout_sec: int = 30, utc_date: str | None = None,
+) -> dict[str, Any]:
+    """One gated Desk Head LLM adjustment (openai/gpt-6-luna), fail-open to B0."""
+
+    resolved_model = validate_llm_model_id(model_id)
+    T = int(origin_epoch)
+    b0_map = _normalize_b0_map(b0_predictions)
+    is_xau = str(desk_key).strip().upper() == "XAU"
+    weekend = bool(is_xau and is_xau_weekend_closed(T))
+    day = str(utc_date or datetime.now(timezone.utc).strftime("%Y-%m-%d"))
+    conn, own_conn = _open_runtime_conn(runtime_conn, runtime_db_path)
+    try:
+        spend = _get_llm_spend(conn, day)
+        if weekend:
+            return _fallback_b0_predictions(
+                b0_map, used=False, error="xau_weekend_closed", llm_calls=0,
+                spend_today=spend, weekend=True,
+            )
+        if not use_llm:
+            return _fallback_b0_predictions(
+                b0_map, used=False, error=None, llm_calls=0, spend_today=spend,
+            )
+        budget = max(0.0, safe_float(daily_budget_usd, DEFAULT_LLM_DAILY_BUDGET_USD))
+        if spend >= budget:
+            return _fallback_b0_predictions(
+                b0_map, used=False, error="daily_budget_exceeded", llm_calls=0,
+                spend_today=spend, budget_exceeded=True,
+            )
+        key = str(api_key or "").strip()
+        if not key:
+            try:
+                key = str(llm_router.load_openrouter_api_key(env_path) or "").strip()
+            except Exception:
+                key = ""
+        if not key:
+            return _fallback_b0_predictions(
+                b0_map, used=False, error="missing_api_key", llm_calls=0, spend_today=spend,
+            )
+        system_prompt = (
+            "You are the V3.3 Desk Head risk reviewer. Never invent prices. "
+            "Return ONLY JSON with adjustments per horizon (adj_bps, veto_neutral), "
+            "confidence_mult (0.5..2.0) and reason_fa. Adjust the deterministic B0 "
+            "anchor by at most +/-1.25*sigma_bps; final is clamped to +/-2*sigma_bps."
+        )
+        user_obj = {
+            "desk_key": str(desk_key).upper(), "origin_epoch": T, "model_id": resolved_model,
+            "b0_anchor": {h: {k: round(float(v), 4) for k, v in item.items()} for h, item in b0_map.items()},
+            "dossier": sanitize_json(dict(dossier or {})),
+            "output_schema": {
+                "adjustments": {str(h): {"adj_bps": "float", "veto_neutral": "bool"} for h in contracts.HORIZONS_MINUTES},
+                "confidence_mult": "float 0.5..2.0", "reason_fa": "short Persian explanation",
+            },
+        }
+        user_content = json.dumps(user_obj, ensure_ascii=False, separators=(",", ":"))
+        caller = http_call if http_call is not None else llm_router.call_openrouter_json
+        try:
+            result = caller(
+                system_prompt=system_prompt, user_content=user_content, api_key=key,
+                model_id=resolved_model, temperature=0.1,
+                max_tokens=int(max_tokens), timeout_sec=int(timeout_sec),
+            )
+        except Exception as exc:
+            return _fallback_b0_predictions(
+                b0_map, used=False, error=f"llm_call_exception: {type(exc).__name__}",
+                llm_calls=1, spend_today=spend,
+            )
+
+
+        obj: Any = None
+        tokens: Mapping[str, Any] = {}
+        err: str | None = None
+        if isinstance(result, tuple) and len(result) >= 3:
+            obj, tokens, err = result[0], result[1], result[2]
+        elif isinstance(result, Mapping):
+            obj = result
+        else:
+            err = "invalid_llm_return"
+        if not isinstance(tokens, Mapping):
+            tokens = {}
+        cost = 0.0
+        billed = tokens.get("billed_cost_usd")
+        if isinstance(billed, (int, float)) and not isinstance(billed, bool) and math.isfinite(float(billed)):
+            cost = float(billed)
+        else:
+            try:
+                cost = float(llm_router.estimate_call_cost_usd(
+                    resolved_model,
+                    prompt_tokens=safe_int(tokens.get("prompt_tokens"), 0),
+                    candidates_tokens=safe_int(tokens.get("candidates_tokens"), 0),
+                    thoughts_tokens=safe_int(tokens.get("thoughts_tokens"), 0),
+                ))
+            except Exception:
+                cost = 0.0
+        spend_after = _record_llm_spend(conn, day, cost, T)
+        if err or not isinstance(obj, Mapping):
+            return _fallback_b0_predictions(
+                b0_map, used=False, error=str(err or "invalid_llm_response")[:220],
+                llm_calls=1, spend_today=spend_after,
+            )
+        parsed = _apply_llm_response(obj, b0_map)
+        if parsed is None:
+            return _fallback_b0_predictions(
+                b0_map, used=False, error="invalid_llm_response", llm_calls=1,
+                spend_today=spend_after,
+            )
+        return {
+            "used": True, "tier": "DESK_HEAD_LIVE", "model_id": resolved_model,
+            "llm_calls": 1, "error": None, "reason_fa": parsed["reason_fa"],
+            "confidence_mult": float(parsed["confidence_mult"]),
+            "clamp_activated": bool(parsed["clamp_activated"]),
+            "predictions": parsed["predictions"],
+            "spend_usd_today": float(spend_after),
+            "budget_exceeded": False, "is_weekend_closed": 0,
+        }
+    finally:
+        if own_conn and conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# Fast causality helper used by tests
+# ---------------------------------------------------------------------------
+def _to_comparable(obj: Any) -> Any:
+    if isinstance(obj, Mapping):
+        return {str(k): _to_comparable(v) for k, v in obj.items()}
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
+    if isinstance(obj, np.generic):
+        return obj.item()
+    if isinstance(obj, (list, tuple)):
+        return [_to_comparable(v) for v in obj]
+    if isinstance(obj, HorizonPrediction):
+        return _to_comparable(obj.to_row("HERAT"))
+    if isinstance(obj, DeskTickResult):
+        return _to_comparable(obj.to_dict())
+    if hasattr(obj, "__dict__") and not isinstance(obj, (str, bytes, int, float, bool, type(None))):
+        return _to_comparable(vars(obj))
+    return obj
+
+
+def max_nested_diff(a: Any, b: Any) -> float:
+    """Maximum absolute numeric difference between two nested structures."""
+
+    a = _to_comparable(a)
+    b = _to_comparable(b)
+    if isinstance(a, Mapping) and isinstance(b, Mapping):
+        if set(a.keys()) != set(b.keys()):
+            return math.inf
+        return max([max_nested_diff(a[k], b[k]) for k in a] or [0.0])
+    if isinstance(a, list) and isinstance(b, list):
+        if len(a) != len(b):
+            return math.inf
+        return max([max_nested_diff(x, y) for x, y in zip(a, b)] or [0.0])
+    if (isinstance(a, (int, float)) and not isinstance(a, bool)
+            and isinstance(b, (int, float)) and not isinstance(b, bool)):
+        fa, fb = float(a), float(b)
+        if math.isnan(fa) and math.isnan(fb):
+            return 0.0
+        if not (math.isfinite(fa) and math.isfinite(fb)):
+            return 0.0 if fa == fb else math.inf
+        return abs(fa - fb)
+    if a == b:
+        return 0.0
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return abs(float(a) - float(b))
+    return math.inf
+
+
+def zero_future_diff_check(before: Any, after: Any, *, atol: float = 0.0) -> bool:
+    """True iff every nested numeric/string value is identical (0.0 diff)."""
+
+    return bool(max_nested_diff(before, after) <= float(atol))
+
