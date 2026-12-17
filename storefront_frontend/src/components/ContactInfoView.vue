@@ -1,25 +1,17 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref } from 'vue'
-import { Copy, Download, LogOut, MapPin, Phone, ShieldCheck } from 'lucide-vue-next'
+import { Copy, LogOut, MapPin, Phone, ShieldCheck } from 'lucide-vue-next'
+import StorefrontPwaInstallCard from './StorefrontPwaInstallCard.vue'
 import { formatPercent, formatQuantity, normalizeAsciiDigits, toPersianDigits } from '../utils/format'
 import { approvalModeDescription, approvalModeLabel } from '../utils/labels'
 import type { StorefrontCustomer, StorefrontPublicInfo } from '../services/storefrontApi'
 
-const props = withDefaults(
-  defineProps<{
-    storefront: StorefrontPublicInfo
-    customer: StorefrontCustomer
-    installAvailable?: boolean
-    installDismissed?: boolean
-  }>(),
-  { installAvailable: false, installDismissed: false },
-)
-
-const emit = defineEmits<{
-  (event: 'logout'): void
-  (event: 'install'): void
-  (event: 'dismiss-install'): void
+const props = defineProps<{
+  storefront: StorefrontPublicInfo
+  customer: StorefrontCustomer
 }>()
+
+const emit = defineEmits<{ (event: 'logout'): void }>()
 
 const copied = ref(false)
 const copyError = ref('')
@@ -28,17 +20,6 @@ let copyTimer: ReturnType<typeof setTimeout> | null = null
 const phoneHref = computed(() => {
   const digits = normalizeAsciiDigits(props.storefront.contact_phone ?? '').replace(/[^\d+]/g, '')
   return digits.length >= 4 ? `tel:${digits}` : null
-})
-
-const isIosSafari = computed(() => {
-  if (typeof navigator === 'undefined') return false
-  const ua = navigator.userAgent
-  const isIos = /iPad|iPhone|iPod/.test(ua)
-  const isStandalone =
-    typeof window !== 'undefined' &&
-    (window.matchMedia?.('(display-mode: standalone)').matches ||
-      (window.navigator as unknown as { standalone?: boolean }).standalone === true)
-  return isIos && !isStandalone
 })
 
 const effectiveCommission = computed(
@@ -152,28 +133,11 @@ onBeforeUnmount(() => {
       </p>
     </div>
 
-    <div v-if="installAvailable && !installDismissed" class="sf-card">
-      <div class="sf-commodity-name">نصب وب‌اپ روی دستگاه</div>
-      <p class="sf-muted" style="font-size: 0.84rem; margin: 6px 0 12px">
-        برای دسترسی سریع‌تر، وب‌اپ این مجموعه را روی صفحهٔ اصلی دستگاه نصب کنید.
-      </p>
-      <div style="display: flex; gap: 8px; flex-wrap: wrap">
-        <button type="button" class="sf-btn sf-btn--primary" @click="emit('install')">
-          <Download :size="16" />
-          نصب وب‌اپ
-        </button>
-        <button type="button" class="sf-btn sf-btn--ghost" @click="emit('dismiss-install')">
-          بعداً
-        </button>
-      </div>
-    </div>
-
-    <div v-else-if="isIosSafari" class="sf-card">
-      <div class="sf-commodity-name">نصب روی آیفون / آیپد</div>
-      <p class="sf-muted" style="font-size: 0.84rem; margin: 6px 0 0">
-        در سافاری روی دکمهٔ اشتراک‌گذاری بزنید و گزینهٔ «Add to Home Screen» را انتخاب کنید.
-      </p>
-    </div>
+    <StorefrontPwaInstallCard
+      :storefront="storefront"
+      placement="contact"
+      :dismissible="false"
+    />
 
     <div class="sf-card">
       <button type="button" class="sf-btn sf-btn--block" @click="emit('logout')">

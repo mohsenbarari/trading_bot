@@ -736,6 +736,19 @@ class RenderStorefrontNginxTests(unittest.TestCase):
                 self.assertIn("location @storefront_stale_js_chunk {", rendered)
                 self.assertIn("return 410;", rendered)
                 self.assertIn("pwa-[^/]+\\.png", rendered)
+                self.assertIn("location = /sw.js {", rendered)
+                sw_block = rendered.split("location = /sw.js {", 1)[1].split("}", 1)[0]
+                self.assertIn("try_files $uri =404;", sw_block)
+                self.assertIn("default_type application/javascript;", sw_block)
+                self.assertIn(
+                    'add_header Cache-Control "no-cache, must-revalidate" always;',
+                    sw_block,
+                )
+                self.assertIn('add_header Service-Worker-Allowed "/" always;', sw_block)
+                self.assertIn('add_header X-Static-Delivery "nginx" always;', sw_block)
+                self.assertIn(
+                    'add_header X-Content-Type-Options "nosniff" always;', sw_block
+                )
                 for marker in (
                     "location ~ ^/assets/.*\\.js$ {",
                     "location /assets/ {",

@@ -9,7 +9,9 @@ import OrderSheetModal from './components/OrderSheetModal.vue'
 import OrdersHistoryView from './components/OrdersHistoryView.vue'
 import ChatReceiptView from './components/ChatReceiptView.vue'
 import ContactInfoView from './components/ContactInfoView.vue'
+import StorefrontPwaInstallCard from './components/StorefrontPwaInstallCard.vue'
 import { applyStorefrontTheme } from './utils/theme'
+import { useStorefrontPwaInstall } from './utils/pwaInstall'
 import {
   bootstrapToPublicInfo,
   clearSessionTokens,
@@ -44,11 +46,6 @@ import {
   type StorefrontWsEvent,
   type StorefrontWsState,
 } from './services/storefrontWs'
-
-interface BeforeInstallPromptEvent extends Event {
-  prompt: () => Promise<void>
-  userChoice?: Promise<{ outcome: string }>
-}
 
 type BootstrapState = 'loading' | 'ready' | 'apex' | 'not_found' | 'suspended' | 'error'
 type TabKey = 'prices' | 'orders' | 'chat' | 'contact'
@@ -89,8 +86,7 @@ const sheetSide = ref<OrderSide>('buy')
 const logoutDialog = ref(false)
 const wsState = ref<StorefrontWsState>('idle')
 const sheetRef = ref<InstanceType<typeof OrderSheetModal> | null>(null)
-const installPrompt = ref<BeforeInstallPromptEvent | null>(null)
-const installDismissed = ref(false)
+const { refreshPromptEligibility } = useStorefrontPwaInstall()
 
 let wsClient: StorefrontWsClient | null = null
 let fallbackPollTimer: ReturnType<typeof setInterval> | null = null
@@ -565,32 +561,16 @@ async function confirmLogout(): Promise<void> {
   disconnectRealtime()
 }
 
-function handleBeforeInstall(event: Event): void {
-  event.preventDefault()
-  installPrompt.value = event as BeforeInstallPromptEvent
-  installDismissed.value = false
-}
-
-async function promptInstall(): Promise<void> {
-  const promptEvent = installPrompt.value
-  if (!promptEvent) return
-  try {
-    await promptEvent.prompt()
-    await promptEvent.userChoice
-  } catch {
-    // Keep button hidden if prompt already used or dismissed by browser.
-  }
-  installPrompt.value = null
-}
-
 function handleVisibilityChange(): void {
-  if (document.visibilityState === 'visible' && customer.value && bootstrapState.value === 'ready') {
-    void loadPrices()
+  if (document.visibilityState === 'visible') {
+    refreshPromptEligibility()
+    if (customer.value && bootstrapState.value === 'ready') {
+      void loadPrices()
+    }
   }
 }
 
 onMounted(() => {
-  window.addEventListener('beforeinstallprompt', handleBeforeInstall)
   document.addEventListener('visibilitychange', handleVisibilityChange)
   fallbackPollTimer = setInterval(() => {
     if (customer.value && bootstrapState.value === 'ready' && wsState.value !== 'open') {
@@ -601,7 +581,6 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
-  window.removeEventListener('beforeinstallprompt', handleBeforeInstall)
   document.removeEventListener('visibilitychange', handleVisibilityChange)
   if (fallbackPollTimer !== null) {
     clearInterval(fallbackPollTimer)
@@ -674,8 +653,18 @@ onBeforeUnmount(() => {
           :storefront="storefront"
           @authenticated="handleAuthenticated"
         />
+        <StorefrontPwaInstallCard
+          v-if="storefront"
+          :storefront="storefront"
+          placement="login"
+        />
       </template>
       <template v-else>
+        <StorefrontPwaInstallCard
+          v-if="storefront && activeTab !== 'contact'"
+          :storefront="storefront"
+          placement="banner"
+        />
         <PricesBoardView
           v-if="activeTab === 'prices'"
           :prices="prices"
@@ -713,10 +702,6 @@ onBeforeUnmount(() => {
           v-else-if="activeTab === 'contact' && storefront"
           :storefront="storefront"
           :customer="customer"
-          :install-available="Boolean(installPrompt)"
-          :install-dismissed="installDismissed"
-          @install="promptInstall"
-          @dismiss-install="installDismissed = true"
           @logout="requestLogout"
         />
       </template>

@@ -1613,6 +1613,11 @@ class PWAManifestAndShellTests(unittest.TestCase):
         self.assertEqual(manifest["dir"], "rtl")
         self.assertEqual(manifest["theme_color"], "#8C5A00")
         self.assertEqual(manifest["background_color"], "#FCF9F4")
+        self.assertEqual(manifest["display_override"], ["standalone", "minimal-ui"])
+        self.assertIs(manifest["prefer_related_applications"], False)
+        self.assertEqual(
+            manifest["launch_handler"], {"client_mode": ["focus-existing", "auto"]}
+        )
         self.assertEqual(manifest["start_url"], "/")
         self.assertEqual(
             [icon["src"] for icon in manifest["icons"]],
@@ -1842,6 +1847,43 @@ class StorefrontHostResponseTests(unittest.TestCase):
             )
             self.assertIsInstance(stale, Response)
             self.assertEqual(stale.status_code, 410)
+
+    def test_sw_file_response_headers_and_inactive_states(self):
+        storefront = make_storefront()
+        storefront.owner_user = make_owner()
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = Path(tmp)
+            (dist / "sw.js").write_text(
+                "self.addEventListener('install', () => self.skipWaiting());",
+                encoding="utf-8",
+            )
+            response = self.response(
+                FakeAsyncDB([FakeExecuteResult(scalar_one_value=storefront)]),
+                "ali-gold.talahub.net",
+                "sw.js",
+                dist=dist,
+            )
+            self.assertIsInstance(response, FileResponse)
+            self.assertEqual(response.media_type, "application/javascript")
+            self.assertEqual(response.headers["cache-control"], "no-cache, must-revalidate")
+            self.assertEqual(response.headers["service-worker-allowed"], "/")
+            self.assertEqual(response.headers["referrer-policy"], "no-referrer")
+
+        suspended = make_storefront(is_active=False)
+        suspended.owner_user = make_owner()
+        suspended_response = self.response(
+            FakeAsyncDB([FakeExecuteResult(scalar_one_value=suspended)]),
+            "ali-gold.talahub.net",
+            "sw.js",
+        )
+        self.assertEqual(suspended_response.status_code, 503)
+
+        unknown_response = self.response(
+            FakeAsyncDB([FakeExecuteResult(scalar_one_value=None)]),
+            "nobody.talahub.net",
+            "sw.js",
+        )
+        self.assertEqual(unknown_response.status_code, 404)
 
     def test_unsafe_traversal_paths_return_404_even_without_dist_dir(self):
         for unsafe_path in ("../etc/passwd", "assets\\evil.js", "bad\x00file", "C:/secret"):

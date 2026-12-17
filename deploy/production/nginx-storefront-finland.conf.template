@@ -105,6 +105,16 @@ server {
         add_header X-Content-Type-Options "nosniff" always;
     }
 
+    location = /sw.js {
+        try_files $uri =404;
+        access_log off;
+        default_type application/javascript;
+        add_header Cache-Control "no-cache, must-revalidate" always;
+        add_header Service-Worker-Allowed "/" always;
+        add_header X-Static-Delivery "nginx" always;
+        add_header X-Content-Type-Options "nosniff" always;
+    }
+
     location @storefront_stale_js_chunk {
         internal;
         default_type application/javascript;

@@ -28,6 +28,12 @@ from models.broker_storefront import BrokerStorefront
 
 
 STOREFRONT_MANIFEST_PATH = "manifest.webmanifest"
+STOREFRONT_SW_PATH = "sw.js"
+STOREFRONT_SW_HEADERS = {
+    "Cache-Control": "no-cache, must-revalidate",
+    "Service-Worker-Allowed": "/",
+    "Referrer-Policy": "no-referrer",
+}
 STOREFRONT_DOCUMENT_HEADERS = {
     "Cache-Control": "no-store, no-cache, must-revalidate",
     "Referrer-Policy": "no-referrer",
@@ -86,6 +92,9 @@ def build_storefront_manifest(storefront: BrokerStorefront) -> dict:
         "theme_color": _safe_color(storefront),
         "background_color": "#FCF9F4",
         "display": "standalone",
+        "display_override": ["standalone", "minimal-ui"],
+        "prefer_related_applications": False,
+        "launch_handler": {"client_mode": ["focus-existing", "auto"]},
         "start_url": "/",
         "scope": "/",
         "orientation": "portrait",
@@ -498,6 +507,18 @@ async def storefront_host_response(
     template_html: str | None = None
     dist_dir = Path(storefront_dist_dir) if storefront_dist_dir is not None else None
     if dist_dir is not None:
+        if clean_path == STOREFRONT_SW_PATH:
+            sw_path = _contained_frontend_path(dist_dir, clean_path)
+            if sw_path is not None:
+                try:
+                    if sw_path.is_file():
+                        return FileResponse(
+                            sw_path,
+                            media_type="application/javascript",
+                            headers=STOREFRONT_SW_HEADERS,
+                        )
+                except (OSError, ValueError):
+                    pass
         if clean_path:
             file_path = _contained_frontend_path(dist_dir, clean_path)
             if file_path is not None:
@@ -531,6 +552,8 @@ async def storefront_host_response(
 __all__ = [
     "STOREFRONT_DOCUMENT_HEADERS",
     "STOREFRONT_MANIFEST_PATH",
+    "STOREFRONT_SW_HEADERS",
+    "STOREFRONT_SW_PATH",
     "build_storefront_manifest",
     "render_storefront_apex_landing_html",
     "render_storefront_html_shell",
