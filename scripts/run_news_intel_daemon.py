@@ -170,28 +170,9 @@ def main(argv: list[str] | None = None) -> int:
         # Default action runs full cycle when invoked without flags
         pass
 
-    summary = run_news_intel_cycle(
-        db_path=args.news_db,
-        latest_json_path=args.latest_json,
-        env_path=args.env_path,
-        ohlcv_db_path=args.ohlcv_db,
-        sidecar_path=args.sidecar_path,
-        scrape=scrape,
-        analyze=analyze,
-        settle=settle,
-        daily_call_cap=int(args.daily_cap),
-        max_calls_per_cycle=int(args.max_calls),
-    )
-    tg_cycle: dict[str, object] = {"status": "SKIPPED"}
-
-    if analyze and not args.skip_telegram:
-        tg_cycle = publish_pending_telegram_alerts(
-            args.news_db, env_path=args.env_path, ohlcv_db_path=args.ohlcv_db
-        )
-
     # ---- Phase 0B: 35-day macro calendar / equity watch / event clock -------
-    # Fail-open and strictly isolated: writes only macro_calendar.sqlite3 and
-    # macro_calendar_latest.json. Smart cadence skips redundant 35-day pulls.
+    # Run BEFORE news scraping so approaching Tier-1 calendar events feed
+    # directly into this tick's dynamic news radar & LLM scenario context.
     macro_cycle: dict[str, object] = {"status": "SKIPPED"}
     if not args.skip_macro_calendar and not args.settle_only:
         try:
@@ -206,6 +187,26 @@ def main(argv: list[str] | None = None) -> int:
             )
         except Exception as exc:  # noqa: BLE001 - calendar must never break a run
             macro_cycle = {"status": f"ERROR:{type(exc).__name__}"}
+
+    summary = run_news_intel_cycle(
+        db_path=args.news_db,
+        latest_json_path=args.latest_json,
+        env_path=args.env_path,
+        ohlcv_db_path=args.ohlcv_db,
+        sidecar_path=args.sidecar_path,
+        macro_calendar_db_path=args.macro_calendar_db,
+        scrape=scrape,
+        analyze=analyze,
+        settle=settle,
+        daily_call_cap=int(args.daily_cap),
+        max_calls_per_cycle=int(args.max_calls),
+    )
+    tg_cycle: dict[str, object] = {"status": "SKIPPED"}
+
+    if analyze and not args.skip_telegram:
+        tg_cycle = publish_pending_telegram_alerts(
+            args.news_db, env_path=args.env_path, ohlcv_db_path=args.ohlcv_db
+        )
 
     # ---- Phase 5: Unified VIP Telegram Intelligence Desk -------------------
     # Safe by default: runs strictly in dry-run preview mode until the owner

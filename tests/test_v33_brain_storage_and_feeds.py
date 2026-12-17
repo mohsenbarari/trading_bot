@@ -1689,3 +1689,55 @@ def test_live_feeds_yahoo_cache_fail_open(tmp_path, monkeypatch):
         cache_dir=tmp_path / "offline", refresh=True
     ) == {}
 
+
+def test_load_recent_macro_upcoming_masks_future_actuals(tmp_path):
+    macro_db = tmp_path / "macro.sqlite3"
+    E = 1_780_000_000
+    conn = sqlite3.connect(str(macro_db))
+    conn.execute(
+        "CREATE TABLE macro_calendar_events("
+        "event_id TEXT PRIMARY KEY, country TEXT, title_en TEXT, importance TEXT, "
+        "event_epoch INTEGER, initial_actual REAL, initial_actual_epoch INTEGER, "
+        "revised_actual REAL, revised_actual_epoch INTEGER, "
+        "surprise_abs REAL, surprise_z REAL, initial_surprise_z REAL, "
+        "forecast REAL, previous REAL)"
+    )
+    conn.execute(
+        "INSERT INTO macro_calendar_events VALUES "
+        "('past', 'US', 'US CPI', 'RED_TIER1', ?, 3.1, ?, 3.2, ?, 0.2, 2.0, 1.5, 2.9, 2.8)",
+        (E - 600, E - 500, E + 1200),
+    )
+    conn.execute(
+        "INSERT INTO macro_calendar_events VALUES "
+        "('upcoming', 'JP', 'BOJ Policy Rate', 'RED_TIER1', ?, 1.75, ?, 1.75, ?, 0.25, 3.0, 3.0, 1.5, 1.25)",
+        (E + 7200, E + 7210, E + 7220),
+    )
+    conn.commit()
+    conn.close()
+
+    # Default include_upcoming_sec=0 excludes future event & strips future revision.
+    m0 = live_feeds.load_recent_macro(E - 3600, until_epoch=E, macro_db=macro_db)
+    assert [e["event_id"] for e in m0["events"]] == ["past"]
+    assert m0["events"][0]["revised_actual"] is None
+    assert m0["events"][0]["surprise_z"] == pytest.approx(1.5)
+
+    # include_upcoming_sec=72*3600 exposes schedule metadata while masking ALL future actuals.
+    m1 = live_feeds.load_recent_macro(
+        E - 3600, until_epoch=E, macro_db=macro_db, include_upcoming_sec=72 * 3600
+    )
+    assert [e["event_id"] for e in m1["events"]] == ["past", "upcoming"]
+    up = m1["events"][1]
+    assert up["forecast"] == pytest.approx(1.5)
+    assert up["previous"] == pytest.approx(1.25)
+    for col in (
+        "initial_actual",
+        "initial_actual_epoch",
+        "revised_actual",
+        "revised_actual_epoch",
+        "surprise_abs",
+        "surprise_z",
+        "initial_surprise_z",
+    ):
+        assert up[col] is None
+
+

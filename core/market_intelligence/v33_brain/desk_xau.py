@@ -527,19 +527,26 @@ def _xau_pod2_features(
 _XAU_RELEVANT = (
     "gold", "xau", "dollar", "dxy", "fed", "fomc", "inflation", "rate", "yield",
     "treasury", "silver", "oil", "sanction", "war", "attack", "tariff", "risk",
-    "central bank", "pBoC", "metal", "طلا", "دلار", "ارز", "تحریم", "تورم",
+    "central bank", "pboc", "metal", "boj", "bank of japan", "ueda", "yen",
+    "jpy", "japan", "jgb", "carry trade", "intervention", "ecb", "lagarde",
+    "boe", "bank of england", "bailey", "cpi", "pce", "nfp", "payroll", "gdp",
+    "pmi", "طلا", "دلار", "ارز", "تحریم", "تورم", "ژاپن", "اوئدا",
+    "فدرال رزرو", "نرخ بهره", "بانک مرکزی",
 )
 _XAU_YELLOW = ("celebrity", "movie", "football", "sport", "weather", "film", "video")
 _XAU_L4_WORDS = ("war", "attack", "invasion", "sanction", "terror", "strike", "crisis",
                  "جنگ", "حمله", "تحریم")
-_XAU_L3_WORDS = ("fed", "fomc", "rate cut", "rate hike", "inflation", "cpi", "payroll",
-                 "central bank", "stimulus", "qe", "hawkish", "dovish")
-_XAU_L2_WORDS = ("dollar", "dxy", "yield", "treasury", "equity", "stock", "silver", "oil", "risk-off")
+_XAU_L3_WORDS = ("fed", "fomc", "rate cut", "rate hike", "policy rate", "rate decision",
+                 "inflation", "cpi", "pce", "payroll", "nfp", "gdp", "central bank",
+                 "boj", "bank of japan", "ueda", "ecb", "boe", "bank of england",
+                 "pboc", "stimulus", "qe", "hawkish", "dovish", "intervention")
+_XAU_L2_WORDS = ("dollar", "dxy", "yield", "treasury", "equity", "stock", "silver", "oil",
+                 "risk-off", "yen", "jpy", "jgb", "carry trade", "pmi", "tankan")
 _XAU_BULL_WORDS = ("gold up", "gold rally", "safe haven", "safe-haven", "weaker dollar",
                    "dollar falls", "rate cut", "dovish", "stimulus", "inflation", "war",
-                   "attack", "sanction", "crisis")
+                   "attack", "sanction", "crisis", "intervention", "carry trade")
 _XAU_BEAR_WORDS = ("gold down", "gold slump", "stronger dollar", "dollar rises", "rate hike",
-                   "hawkish", "yield surge", "risk-on", "peace", "ceasefire")
+                   "hawkish", "yield surge", "risk-on", "peace", "ceasefire", "boj hike")
 _XAU_DENIAL = ("denies", "denied", "false", "rumor", "retraction", "تکذیب", "انکار")
 
 
@@ -598,6 +605,7 @@ def _gate_xau_news_item(rec: Mapping[str, Any]) -> dict[str, Any]:
         "effective_pub_epoch": int(effective), "expiry_epoch": int(effective + ttl),
         "cluster_id": rec.get("cluster_id", rec.get("raw_id", 0)),
         "raw_id": rec.get("raw_id", 0), "published_epoch": pub,
+        "title": title[:160],
     }
 
 
@@ -649,14 +657,59 @@ def _xau_macro_state_at(events: Sequence[Mapping[str, Any]], T: int) -> dict[str
     active_after = 0
     z_sum = 0.0
     impulse = 0.0
+    upcoming_by_key: dict[tuple[str, int], tuple[tuple[int, int, int], int, dict[str, Any]]] = {}
     for raw in events:
         ep = safe_int(raw.get("event_epoch", 0))
         if ep <= 0:
             continue
+        imp_str = str(raw.get("importance") or "").upper()
         imp_w = _xau_macro_importance_weight(raw)
-        if ep - 2700 <= T_int < ep:
+        title_en = str(raw.get("title_en") or "")
+        title_low = title_en.lower()
+        is_key_cb_or_red = imp_str == "RED_TIER1" or any(
+            k in title_low for k in ("rate", "boj", "fomc", "ecb", "boe", "pboc", "cpi", "inflation", "payroll", "nfp")
+        )
+        delta_ep = ep - T_int
+        if 0 < delta_ep <= 2700:
             pre_shield = 1
             pre_strength = max(pre_strength, imp_w)
+        elif is_key_cb_or_red and 2700 < delta_ep <= 21600:
+            pre_strength = max(pre_strength, 0.65 * imp_w)
+        elif is_key_cb_or_red and 21600 < delta_ep <= 86400:
+            pre_strength = max(pre_strength, 0.35 * imp_w)
+        elif is_key_cb_or_red and 86400 < delta_ep <= 259200:
+            pre_strength = max(pre_strength, 0.15 * imp_w)
+
+        if 0 < delta_ep <= 259200 and is_key_cb_or_red:
+            country = str(raw.get("country") or "")
+            ukey = (country, int(ep) // 3600)
+            stage = (
+                "CRITICAL_1H" if delta_ep <= 3600 else
+                "IMMINENT_6H" if delta_ep <= 21600 else
+                "BUILDUP_24H" if delta_ep <= 86400 else
+                "WATCH_72H"
+            )
+            prio = (
+                0 if imp_str == "RED_TIER1" else 1,
+                0 if raw.get("forecast") is not None else 1,
+                delta_ep,
+            )
+            prev_entry = upcoming_by_key.get(ukey)
+            if prev_entry is None or prio < prev_entry[0]:
+                upcoming_by_key[ukey] = (
+                    prio,
+                    delta_ep,
+                    {
+                        "country": country,
+                        "title_en": title_en,
+                        "importance": imp_str,
+                        "hours_to_event": round(delta_ep / 3600.0, 1),
+                        "stage": stage,
+                        "forecast": raw.get("forecast"),
+                        "previous": raw.get("previous"),
+                    },
+                )
+
         ia_ep = raw.get("initial_actual_epoch")
         z = raw.get("initial_surprise_z")
         if ia_ep is None or z is None:
@@ -673,12 +726,16 @@ def _xau_macro_state_at(events: Sequence[Mapping[str, Any]], T: int) -> dict[str
             zf = safe_float(z, 0.0)
             z_sum += zf * decay * imp_w
             impulse += _xau_macro_surprise_sign(raw) * zf * decay * imp_w * 12.0
+    upcoming_events = [
+        v for _, _, v in sorted(upcoming_by_key.values(), key=lambda x: x[1])[:5]
+    ]
     return {
         "pre_event_shield": int(pre_shield),
         "pre_event_shield_strength": float(pre_strength),
         "macro_active_count": int(active_after),
         "macro_initial_surprise_z": float(clip(z_sum, -50.0, 50.0)),
         "macro_impulse_bps": float(clip(impulse, -80.0, 80.0)),
+        "upcoming_events": upcoming_events,
     }
 
 
@@ -730,12 +787,38 @@ def _xau_news_state_at(
     ]
     vec = np.asarray(feats, dtype=np.float64)
     vec = np.where(np.isfinite(vec), vec, 0.0)
+    top_active: list[dict[str, Any]] = []
+    seen_titles: set[str] = set()
+    seen_clusters: set[int] = set()
+    for r in sorted(active, key=lambda item: int(item.get("effective_pub_epoch", 0)), reverse=True):
+        title_str = str(r.get("title") or "").strip()[:140]
+        if not title_str:
+            continue
+        title_norm = " ".join(title_str.lower().split())
+        cid = safe_int(r.get("cluster_id"), 0)
+        if title_norm in seen_titles:
+            continue
+        if cid > 0 and cid in seen_clusters:
+            continue
+        seen_titles.add(title_norm)
+        if cid > 0:
+            seen_clusters.add(cid)
+        top_active.append(
+            {
+                "title": title_str,
+                "tier": str(r.get("tier") or ""),
+                "direction_sign": round(safe_float(r.get("direction_sign"), 0.0), 3),
+            }
+        )
+        if len(top_active) >= 6:
+            break
     return {
         "feature_vector": vec, "active_count": len(active), "tier_dir": tier_dir,
         "tier_abs": tier_abs, "corroboration": corrob, "novelty": novelty,
         "tape_bps_signed": tape, "macro": macro,
         "macro_active_count": macro["macro_active_count"],
         "macro_impulse_bps": macro["macro_impulse_bps"],
+        "top_active_news": top_active,
     }
 
 
@@ -1058,7 +1141,12 @@ def _xau_resolve_fit_macro(macro: Any, macro_db: Path | str | None, since: int |
         try:
             p = Path(macro_db)
             if p.exists():
-                loaded = live_feeds.load_recent_macro(int(since or 0), until_epoch=until, macro_db=p)
+                loaded = live_feeds.load_recent_macro(
+                    int(since or 0),
+                    until_epoch=until,
+                    macro_db=p,
+                    include_upcoming_sec=72 * 3600,
+                )
                 return normalize_macro_events(loaded)
         except Exception:
             pass
@@ -1702,7 +1790,8 @@ def _xau_run_pod3(f: Mapping[str, Any], state: Mapping[str, Any],
                         "novelty": int(news_state["novelty"]),
                         "macro_active_count": int(news_state.get("macro_active_count", 0)),
                         "macro_impulse_bps": round(safe_float(news_state.get("macro_impulse_bps"), 0.0), 4),
-                        "pre_event_shield": int(macro_st.get("pre_event_shield", 0))},
+                        "pre_event_shield": int(macro_st.get("pre_event_shield", 0)),
+                        "upcoming_events": list(macro_st.get("upcoming_events") or [])},
         })
     return pod3_vals
 
@@ -1952,6 +2041,8 @@ def _predict_xau(
         },
         "news_active": int(news_state.get("active_count", 0)),
         "macro_active": int(news_state.get("macro_active_count", 0)),
+        "upcoming_macro_radar": list(((news_state.get("macro") or {}).get("upcoming_events") or [])),
+        "top_active_news": list(news_state.get("top_active_news") or []),
     }
     llm_out = call_desk_head_llm(
         DESK_KEY, T_int, b0_numeric, dossier,

@@ -1205,6 +1205,85 @@ class GeminiAuditPhase0BRegressionTests(unittest.TestCase):
         watch = mc.evaluate_us_equity_watch(partial_markets, now_epoch=base)
         self.assertEqual(watch["equity_regime_tag"], "PHASE1_MARGIN_CALL_LIQUIDATION")
 
+    def test_boj_red_classification_and_approaching_macro_radar(self) -> None:
+        self.assertEqual(
+            mc.classify_event_importance("JP", "BOJ Policy Rate", "medium"),
+            "RED_TIER1",
+        )
+        self.assertEqual(
+            mc.classify_event_importance("JP", "BOJ Press Conference", "medium"),
+            "RED_TIER1",
+        )
+        self.assertEqual(
+            mc.classify_event_importance("JP", "Interest Rate", "medium"),
+            "RED_TIER1",
+        )
+        self.assertEqual(
+            mc.classify_event_importance("UK", "Bank Rate", "medium"),
+            "RED_TIER1",
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "macro_radar.sqlite3"
+            store = mc.MacroCalendarStore(db_path)
+            now = 1_800_000_000
+            events = [
+                mc.build_calendar_event(
+                    country="JP",
+                    title_en="National Core CPI",
+                    event_epoch=now + 1800,
+                    importance="high",
+                    forecast=2.6,
+                    previous=2.2,
+                ),
+                mc.build_calendar_event(
+                    country="JP",
+                    title_en="Core Inflation Rate YoY",
+                    event_epoch=now + 1800,
+                    importance="medium",
+                    forecast=2.6,
+                    previous=2.2,
+                ),
+                mc.build_calendar_event(
+                    country="JP",
+                    title_en="BOJ Policy Rate",
+                    event_epoch=now + 5 * 3600,
+                    importance="medium",
+                    forecast=1.5,
+                    previous=1.25,
+                ),
+                mc.build_calendar_event(
+                    country="JP",
+                    title_en="BOJ Press Conference",
+                    event_epoch=now + 8 * 3600,
+                    importance="medium",
+                ),
+                mc.build_calendar_event(
+                    country="US",
+                    title_en="FOMC Rate Decision",
+                    event_epoch=now + 36 * 3600,
+                    importance="high",
+                    forecast=4.25,
+                    previous=4.50,
+                ),
+            ]
+            store.upsert_events(events, now)
+            store.close()
+
+            radar = mc.load_approaching_macro_radar(db_path, now_epoch=now)
+            keys = [item["radar_key"] for item in radar]
+            self.assertEqual(len(keys), len(set(keys)))
+            by_key = {item["radar_key"]: item for item in radar}
+            self.assertIn("jp_cpi", by_key)
+            self.assertIn("jp_rate", by_key)
+            self.assertIn("us_rate", by_key)
+            self.assertEqual(by_key["jp_cpi"]["stage"], "CRITICAL_1H")
+            self.assertEqual(by_key["jp_cpi"]["refresh_interval_sec"], 180)
+            self.assertEqual(by_key["jp_rate"]["stage"], "IMMINENT_6H")
+            self.assertEqual(by_key["jp_rate"]["importance"], "RED_TIER1")
+            self.assertEqual(by_key["us_rate"]["stage"], "WATCH_72H")
+            self.assertIn("Bank of Japan", by_key["jp_rate"]["query_en"])
+
 
 if __name__ == "__main__":
     unittest.main()

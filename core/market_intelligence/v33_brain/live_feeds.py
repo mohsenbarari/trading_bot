@@ -611,15 +611,45 @@ def load_recent_news(
     }
 
 
+def _mask_future_macro_event(ev: Mapping[str, Any], until_epoch: int) -> dict[str, Any]:
+    out = dict(ev)
+    ep = int(out.get("event_epoch") or 0)
+    ia_ep_raw = out.get("initial_actual_epoch")
+    ia_ep = int(ia_ep_raw) if ia_ep_raw is not None else None
+    if ep > until_epoch or (ia_ep is not None and ia_ep > until_epoch):
+        for field in (
+            "initial_actual",
+            "initial_actual_epoch",
+            "revised_actual",
+            "revised_actual_epoch",
+            "surprise_abs",
+            "surprise_z",
+            "initial_surprise_z",
+        ):
+            if field in out:
+                out[field] = None
+        return out
+    ra_ep_raw = out.get("revised_actual_epoch")
+    if ra_ep_raw is not None and int(ra_ep_raw) > until_epoch:
+        out["revised_actual"] = None
+        out["revised_actual_epoch"] = None
+        if "initial_surprise_z" in out and "surprise_z" in out:
+            out["surprise_z"] = out.get("initial_surprise_z")
+    return out
+
+
 def load_recent_macro(
     since_epoch: int,
     until_epoch: int | None = None,
     macro_db: Path | str = DEFAULT_MACRO_CALENDAR_DB,
+    *,
+    include_upcoming_sec: int = 0,
 ) -> dict[str, Any]:
     """Load macro events, US equity watch snapshots, and meta key/values."""
 
     since = int(since_epoch)
     until = None if until_epoch is None else int(until_epoch)
+    horizon_sec = max(0, int(include_upcoming_sec))
     conn = _open_ro(macro_db)
     try:
         tables = _existing_tables(conn)
@@ -632,9 +662,11 @@ def load_recent_macro(
             params: list[Any] = [since]
             if until is not None:
                 sql += " AND event_epoch <= ?"
-                params.append(until)
+                params.append(until + horizon_sec)
             sql += " ORDER BY event_epoch ASC, event_id ASC"
             events = _query_dicts(conn, sql, params)
+            if until is not None:
+                events = [_mask_future_macro_event(ev, until) for ev in events]
 
         if "us_equity_watch_snapshots" in tables:
             sql = "SELECT * FROM us_equity_watch_snapshots WHERE ts_epoch >= ?"

@@ -247,7 +247,12 @@ def load_live_data(
     macro: dict[str, Any] = {"events": [], "us_equity_watch": [], "meta": {}}
     if macro_db is not None and Path(macro_db).exists():
         try:
-            macro = live_feeds.load_recent_macro(since, until_epoch=T, macro_db=macro_db)
+            macro = live_feeds.load_recent_macro(
+                since,
+                until_epoch=T,
+                macro_db=macro_db,
+                include_upcoming_sec=72 * 3600,
+            )
         except Exception as exc:
             warnings.append(f"macro_load_failed: {type(exc).__name__}")
 

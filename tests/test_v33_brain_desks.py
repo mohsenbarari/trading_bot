@@ -443,3 +443,54 @@ def test_state_pickle_roundtrip_predictions_identical(world, desk_key, eng_key):
     assert desk_common.max_nested_diff(res0["predictions"], res2["predictions"]) == 0.0
     assert desk_common.max_nested_diff(res0["desk_brain_signals"], res2["desk_brain_signals"]) == 0.0
     assert desk_common.max_nested_diff(res0["tables"], res2["tables"]) == 0.0
+
+
+def test_xau_pod3_keeps_boj_news_and_escalates_upcoming_macro():
+    from core.market_intelligence.v33_brain import desk_xau
+
+    T = 1_800_000_000
+    gated = desk_xau._gate_xau_news_item(
+        {
+            "title": "BOJ Policy Rate hike to 1.50% signals more yen moves",
+            "body": "Bank of Japan Governor Ueda cited inflation.",
+            "published_epoch": T - 600,
+        }
+    )
+    assert gated["kept"] is True
+    assert gated["tier"] == desk_xau.NEWS_TIER_L3
+    assert "BOJ Policy Rate" in gated["title"]
+
+    st_2h = desk_xau._xau_macro_state_at(
+        [
+            {
+                "country": "JP",
+                "title_en": "BOJ Policy Rate",
+                "importance": "RED_TIER1",
+                "event_epoch": T + 2 * 3600,
+                "forecast": 1.5,
+                "previous": 1.25,
+            }
+        ],
+        T,
+    )
+    assert st_2h["pre_event_shield"] == 0
+    assert st_2h["pre_event_shield_strength"] == pytest.approx(0.65)
+    assert len(st_2h["upcoming_events"]) == 1
+    assert st_2h["upcoming_events"][0]["stage"] == "IMMINENT_6H"
+
+    st_20m = desk_xau._xau_macro_state_at(
+        [
+            {
+                "country": "JP",
+                "title_en": "BOJ Policy Rate",
+                "importance": "RED_TIER1",
+                "event_epoch": T + 1200,
+                "forecast": 1.5,
+                "previous": 1.25,
+            }
+        ],
+        T,
+    )
+    assert st_20m["pre_event_shield"] == 1
+    assert st_20m["pre_event_shield_strength"] == pytest.approx(1.0)
+

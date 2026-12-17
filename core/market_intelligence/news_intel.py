@@ -33,6 +33,7 @@ import sqlite3
 import time
 from typing import Any, Mapping, Sequence
 import urllib.error
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 
@@ -50,7 +51,11 @@ from core.market_intelligence.llm_router import (
     load_gemini_api_key as load_gemini_api_key_shared,
     load_openrouter_api_key,
 )
+from core.market_intelligence.macro_calendar_engine import (
+    load_approaching_macro_radar,
+)
 from core.market_intelligence.v33_brain.contracts import (
+    DEFAULT_MACRO_CALENDAR_DB,
     DEFAULT_NEWS_DB,
     DEFAULT_NEWS_ENV_PATH,
     DEFAULT_NEWS_LATEST_JSON,
@@ -346,6 +351,28 @@ NEWS_SOURCES: tuple[NewsSourceSpec, ...] = (
         min_relevance=0.15,
     ),
     NewsSourceSpec(
+        source_id="rss_boj",
+        domain="GLOBAL",
+        source_type="rss",
+        tier=1,
+        reliability=0.97,
+        url="https://www.boj.or.jp/en/rss/whatsnew.xml",
+        title_fa="بانک مرکزی ژاپن (BoJ)",
+        language="en",
+        min_relevance=0.15,
+    ),
+    NewsSourceSpec(
+        source_id="rss_boe",
+        domain="GLOBAL",
+        source_type="rss",
+        tier=1,
+        reliability=0.96,
+        url="https://www.bankofengland.co.uk/rss/news",
+        title_fa="بانک مرکزی انگلیس (BoE)",
+        language="en",
+        min_relevance=0.15,
+    ),
+    NewsSourceSpec(
         source_id="rss_forexlive",
         domain="GLOBAL",
         source_type="rss",
@@ -386,6 +413,17 @@ NEWS_SOURCES: tuple[NewsSourceSpec, ...] = (
         reliability=0.83,
         url="https://news.google.com/rss/search?q=gold+XAUUSD+OR+Fed+OR+CPI+OR+NFP+when:1d&hl=en-US&gl=US&ceid=US:en",
         title_fa="Google News طلا و فدرال رزرو",
+        language="en",
+        min_relevance=0.22,
+    ),
+    NewsSourceSpec(
+        source_id="rss_gnews_global_macro",
+        domain="GLOBAL",
+        source_type="rss",
+        tier=2,
+        reliability=0.83,
+        url="https://news.google.com/rss/search?q=(BOJ+OR+%22Bank+of+Japan%22+OR+Ueda+OR+ECB+OR+%22Bank+of+England%22+OR+PBOC)+(%22interest+rate%22+OR+inflation+OR+yen+OR+gold+OR+intervention)+when:1d&hl=en-US&gl=US&ceid=US:en",
+        title_fa="Google News بانک‌های مرکزی و کلان جهانی",
         language="en",
         min_relevance=0.22,
     ),
@@ -451,6 +489,10 @@ _NOISE_PATTERNS_EN = (
     "robbery",
     "lottery",
 )
+_NOISE_PATTERNS_EN_RE: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (pat, re.compile(r"\b" + re.escape(pat) + r"\b"))
+    for pat in _NOISE_PATTERNS_EN
+)
 
 _GNEWS_TRUSTED_PUBLISHERS: tuple[str, ...] = (
     "reuters",
@@ -467,11 +509,20 @@ _GNEWS_TRUSTED_PUBLISHERS: tuple[str, ...] = (
     "al arabiya",
     "fxstreet",
     "forexlive",
+    "investinglive",
     "kitco",
     "marketwatch",
+    "yahoo finance",
     "tradingview",
     "investing.com",
+    "trading economics",
+    "nikkei",
+    "nikkei asia",
+    "japan times",
+    "kyodo",
+    "nhk",
     "barron",
+    "morningstar",
     "economist",
     "axios",
     "politico",
@@ -598,8 +649,33 @@ _HIGH_PRIORITY_GLOBAL_EN: dict[str, float] = {
     "yield": 0.34,
     "dollar": 0.30,
     "dxy": 0.42,
-    "ecb": 0.42,
-    "lagarde": 0.40,
+    "ecb": 0.45,
+    "lagarde": 0.42,
+    "boj": 0.55,
+    "bank of japan": 0.55,
+    "ueda": 0.50,
+    "yen": 0.34,
+    "jpy": 0.34,
+    "japan": 0.28,
+    "jgb": 0.42,
+    "carry trade": 0.45,
+    "intervention": 0.42,
+    "boe": 0.45,
+    "bank of england": 0.45,
+    "bailey": 0.40,
+    "pboc": 0.48,
+    "china": 0.25,
+    "yuan": 0.30,
+    "gold reserves": 0.48,
+    "central bank": 0.42,
+    "policy rate": 0.48,
+    "rate decision": 0.50,
+    "bond yield": 0.40,
+    "gdp": 0.36,
+    "pmi": 0.30,
+    "jobless claims": 0.36,
+    "retail sales": 0.34,
+    "ppi": 0.36,
     "tariff": 0.40,
     "recession": 0.40,
     "iran": 0.42,
@@ -1177,7 +1253,19 @@ _US_MACRO_TITLE_CUES: tuple[str, ...] = (
     "ecb",
     "boj",
     "boe",
+    "pboc",
     "federal reserve",
+    "bank of japan",
+    "bank of england",
+    "ueda",
+    "bailey",
+    "japan",
+    "yen",
+    "jpy",
+    "jgb",
+    "carry trade",
+    "policy rate",
+    "gold reserves",
     "rate decision",
     "nonfarm",
     "payrolls",
@@ -1914,6 +2002,7 @@ def build_regime_memory_for_prompt(
     *,
     now_epoch: int,
     override_path: Path | str = DEFAULT_REGIME_OVERRIDES_PATH,
+    radar_events: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     """Build compact causal market-sensitivity context for Gemini prompts."""
 
@@ -1941,7 +2030,7 @@ def build_regime_memory_for_prompt(
         for row in table.values()
         if not row["is_habituated"] and row["market_sensitivity"] >= 0.70
     ]
-    return {
+    out: dict[str, Any] = {
         "habituated_themes": habituated,
         "high_sensitivity_themes": sensitive[:8],
         "regime_note": str(
@@ -1949,6 +2038,21 @@ def build_regime_memory_for_prompt(
             or "Ongoing regional escalation regime: market prices have habituated to routine Houthi strikes, Hormuz tanker incidents, and verbal US-Iran threats unless a threshold-breaking REGIME_SHIFT occurs."
         ),
     }
+    if radar_events:
+        out["upcoming_macro_radar"] = [
+            {
+                "country": str(ev.get("country") or ""),
+                "theme": str(ev.get("theme") or ""),
+                "title_en": str(ev.get("title_en") or ""),
+                "importance": str(ev.get("importance") or ""),
+                "stage": str(ev.get("stage") or ""),
+                "hours_to_event": ev.get("hours_to_event"),
+                "forecast": ev.get("forecast"),
+                "previous": ev.get("previous"),
+            }
+            for ev in radar_events
+        ]
+    return out
 
 
 def _should_merge_clusters(
@@ -2295,10 +2399,110 @@ def extract_calendar_candidates(
     return candidates
 
 
+_SPECIFIC_CB_TOKENS: tuple[str, ...] = (
+    "boj",
+    "bank of japan",
+    "ueda",
+    "fomc",
+    "powell",
+    "federal reserve",
+    "ecb",
+    "lagarde",
+    "boe",
+    "bank of england",
+    "bailey",
+    "pboc",
+    "jgb",
+    "carry trade",
+)
+
+
+def _match_radar_event(
+    text_norm: str, radar_events: Sequence[Mapping[str, Any]]
+) -> Mapping[str, Any] | None:
+    best: Mapping[str, Any] | None = None
+    best_boost = -1.0
+    for ev in radar_events:
+        entities = tuple(str(x).lower() for x in (ev.get("entity_keywords") or ()) if x)
+        topics = tuple(str(x).lower() for x in (ev.get("topic_keywords") or ()) if x)
+        if not entities:
+            continue
+        ent_hit = any(tok in text_norm for tok in entities)
+        if not ent_hit:
+            continue
+        specific_hit = any(tok in text_norm for tok in entities if tok in _SPECIFIC_CB_TOKENS)
+        topic_hit = any(tok in text_norm for tok in topics) if topics else False
+        if not (specific_hit or topic_hit):
+            continue
+        boost = float(ev.get("relevance_boost") or 0.0)
+        if boost > best_boost:
+            best_boost = boost
+            best = ev
+    return best
+
+
+def build_dynamic_radar_sources(
+    radar_events: Sequence[Mapping[str, Any]],
+    store: "NewsIntelStore",
+    *,
+    now_epoch: int,
+    max_queries: int = 4,
+) -> list[tuple[NewsSourceSpec, dict[str, Any]]]:
+    """Build throttled Google News RSS radar probes for approaching macro events."""
+
+    candidates: list[tuple[NewsSourceSpec, dict[str, Any]]] = []
+    seen_keys: set[str] = set()
+    last_fetched: dict[str, int] = {}
+    try:
+        with store._connect() as conn:
+            for row in conn.execute(
+                """
+                SELECT source_id, MAX(fetched_epoch) AS last_ts
+                FROM news_raw_items
+                WHERE source_id LIKE 'rss_gnews_radar_%'
+                GROUP BY source_id
+                """
+            ).fetchall():
+                if row["last_ts"] is not None:
+                    last_fetched[str(row["source_id"])] = int(row["last_ts"])
+    except sqlite3.Error:
+        last_fetched = {}
+
+    for ev in radar_events:
+        query = str(ev.get("query_en") or "").strip()
+        if not query:
+            continue
+        radar_key = re.sub(r"[^a-z0-9_]+", "_", str(ev.get("radar_key") or "macro").lower()).strip("_")
+        if not radar_key or radar_key in seen_keys:
+            continue
+        source_id = f"rss_gnews_radar_{radar_key}"
+        interval = max(120, int(ev.get("refresh_interval_sec") or 900))
+        if now_epoch - last_fetched.get(source_id, 0) < interval:
+            continue
+        seen_keys.add(radar_key)
+        encoded = urllib.parse.quote_plus(f"{query} when:2d")
+        spec = NewsSourceSpec(
+            source_id=source_id,
+            domain="GLOBAL",
+            source_type="rss",
+            tier=2,
+            reliability=0.84,
+            url=f"https://news.google.com/rss/search?q={encoded}&hl=en-US&gl=US&ceid=US:en",
+            title_fa=f"رادار تقویم {ev.get('country', '')}: {ev.get('theme', '')}",
+            language="en",
+            min_relevance=0.20,
+        )
+        candidates.append((spec, dict(ev)))
+        if len(candidates) >= max(0, int(max_queries)):
+            break
+    return candidates
+
+
 def score_relevance_and_filter(
     candidate: RawNewsCandidate,
     *,
     min_threshold: float | None = None,
+    radar_events: Sequence[Mapping[str, Any]] = (),
 ) -> tuple[float, bool, bool, str]:
     """Deterministic CPU filter returning `(score, keep, is_bazaar_policy, reason)`."""
 
@@ -2322,8 +2526,8 @@ def score_relevance_and_filter(
     for bad in _NOISE_PATTERNS_FA:
         if bad in text_norm:
             return 0.05, False, False, f"noise_fa:{bad}"
-    for bad in _NOISE_PATTERNS_EN:
-        if bad in text_norm:
+    for bad, bad_re in _NOISE_PATTERNS_EN_RE:
+        if bad_re.search(text_norm):
             return 0.05, False, False, f"noise_en:{bad}"
 
     score = 0.0
@@ -2344,6 +2548,16 @@ def score_relevance_and_filter(
             score += w
             hits.append(kw)
 
+    matched_radar = _match_radar_event(text_norm, radar_events) if radar_events else None
+    if matched_radar is not None:
+        score += float(matched_radar.get("relevance_boost") or 0.0)
+        tag = f"radar:{matched_radar.get('stage')}:{matched_radar.get('country')}:{matched_radar.get('theme')}"
+        hits.insert(0, tag)
+        if isinstance(candidate.raw_meta, dict):
+            candidate.raw_meta["radar_event_id"] = str(matched_radar.get("event_id") or "")
+            candidate.raw_meta["radar_stage"] = str(matched_radar.get("stage") or "")
+            candidate.raw_meta["radar_hours_to_event"] = matched_radar.get("hours_to_event")
+
     bazaar_policy = any(trig in text_norm for trig in _BAZAAR_POLICY_TRIGGERS_FA)
     if bazaar_policy and (
         "طلا" in text_norm
@@ -2357,7 +2571,7 @@ def score_relevance_and_filter(
     if (
         not bazaar_policy
         and candidate.source_type != "calendar"
-        and candidate.source_id not in ("rss_fed", "rss_ecb", "rss_cbi")
+        and candidate.source_id not in ("rss_fed", "rss_ecb", "rss_boj", "rss_boe", "rss_cbi")
     ):
         for pat in _PRICE_RECAP_PATTERNS_FA:
             if pat in text_norm:
@@ -2732,6 +2946,7 @@ class NewsIntelStore:
         now_epoch: int,
         dedup_window_sec: int = DEFAULT_DEDUP_WINDOW_SEC,
         scrape_max_age_sec: int = DEFAULT_SCRAPE_MAX_AGE_SEC,
+        radar_events: Sequence[Mapping[str, Any]] = (),
     ) -> dict[str, int]:
         """Filter, insert raw items, and deduplicate kept items into clusters."""
 
@@ -2802,7 +3017,9 @@ class NewsIntelStore:
                 if exists is not None:
                     continue
 
-                rel_score, keep, is_bazaar, reason = score_relevance_and_filter(cand)
+                rel_score, keep, is_bazaar, reason = score_relevance_and_filter(
+                    cand, radar_events=radar_events
+                )
                 eff_domain = _resolve_effective_domain(cand, is_bazaar)
                 filter_status = "KEPT" if keep else "FILTERED_NOISE"
                 cluster_id: int | None = None
@@ -3751,9 +3968,11 @@ def _build_news_batch_prompt_payload(
 
     system_prompt = (
         "You are a quantitative financial & geopolitical risk analyst covering "
-        "(1) Global XAUUSD Spot Gold / Fed / USD macro and (2) Iran FX (Herat/Tether USD/IRR) "
-        "and Tehran Abshodeh Gold Bazaar (including physical market closures, CBI policy, "
-        "sanctions/talks, and Middle East escalation).\n"
+        "(1) Global XAUUSD Spot Gold and major macro/central banks — US (Fed/FOMC/CPI/PCE/NFP/Yields/DXY), "
+        "Japan (BoJ/Ueda/Yen/JPY/JGB yields/Carry Trade/FX intervention), Eurozone (ECB/Lagarde), "
+        "UK (BoE/Bailey), China (PBOC/Gold Reserves/Yuan/Stimulus), and unscheduled geopolitical shocks; and "
+        "(2) Iran FX (Herat/Tether USD/IRR) and Tehran Abshodeh Gold Bazaar (including physical market closures, "
+        "CBI policy, sanctions/talks, and Middle East escalation).\n"
         "Classify each news item conservatively for short-term market impact AND deduplicate "
         "stories against `recent_stories` and earlier items in `news_items`.\n"
         "Strict Filtering & Telegram Worthiness Rules:\n"
@@ -3766,12 +3985,20 @@ def _build_news_batch_prompt_payload(
         "daily local price tables, or vague analyst commentary: set `novelty='PRICE_RECAP_ONLY'`, "
         "`duplicate_of_cluster_id` (matching cluster_id or 0), `relevance='LOW'` or `'NOISE'`, `telegram_worthy=false`.\n"
         "- Reserve `relevance='HIGH'` AND `telegram_worthy=true` STRICTLY for truly market-moving Tier-1 catalysts:\n"
-        "  * Global: Actual Central Bank rate decisions/surprises/Chair press-conference pivots (`FOMC`, `ECB`), "
-        "Tier-1 US macro releases (`CPI`, `PCE`, `NFP`, `GDP`), verified kinetic strikes/ceasefires/Hormuz shipping disruptions, major sovereign/tariff shocks.\n"
+        "  * Global: Actual Central Bank rate decisions/surprises/Chair/Governor press-conference pivots (`FOMC`, `ECB`, `BoJ`, `BoE`, `PBOC`), "
+        "Tier-1 macro releases (`CPI`, `PCE`, `NFP`, `GDP`), verified kinetic strikes/ceasefires/Hormuz shipping disruptions, major sovereign/tariff shocks.\n"
         "  * Iran: Tehran Gold Bazaar physical closures/halts/union circulars, Central Bank of Iran (`CBI`) FX/gold/coin auction decrees, "
         "verified major sanctions/oil blockades/nuclear breakthroughs or military strikes involving Iran.\n"
-        "- Mark `telegram_worthy=false` (and `relevance='MEDIUM'` or `'LOW'`) for pre-event previews ('در آستانه تصمیم', 'markets await'), "
+        "- Mark `telegram_worthy=false` for routine pre-event previews ('در آستانه تصمیم', 'markets await'), "
         "routine political rhetoric/verbal threats without concrete action, third-party damage estimates, and all rehashes/recaps.\n"
+        "- Calendar Anticipation & Pre-Event Scenario Rule (CRITICAL FOR UPCOMING EVENTS):\n"
+        "  * Inspect `market_regime_memory.upcoming_macro_radar` (`WATCH_72H`, `BUILDUP_24H`, `IMMINENT_6H`, `CRITICAL_1H`).\n"
+        "  * When an article discusses consensus odds, hawkish/dovish leaks, rate expectations, yen/JGB carry-trade risk, "
+        "or FX intervention warnings ahead of an approaching Tier-1 event (such as BoJ or FOMC), treat it as actionable "
+        "for XAU prediction scenarios rather than discarding it: set `relevance='MEDIUM'` (or `'HIGH'` for credible central-bank leaks "
+        "or intervention alerts), keep `telegram_worthy=false` for routine previews, set `action_ladder='L2_SIGNAL_TALKS'`, "
+        "assign a realistic directional `xau_direction` + `impact_magnitude` + `prob_up/prob_down/prob_range`, and outline the "
+        "upside/downside outcome scenarios in `why_important_fa` and `gemini_analysis_fa`.\n"
         "- Use `novelty='MATERIAL_UPDATE'` ONLY for a genuinely new market-moving twist (e.g. Chair dovish presser shifting direction after hike).\n"
         "- Tehran gold market closure/holiday or supply restriction raises uncertainty and often "
         "adds local premium or widens spreads (reflect in abshodeh_direction and volatility_risk).\n"
@@ -3929,6 +4156,7 @@ def analyze_pending_clusters_with_gemini(
     min_batch_wait_sec: int = DEFAULT_BATCH_MAX_WAIT_SEC,
     expire_stale: bool = True,
     pending_max_age_sec: int = DEFAULT_PENDING_MAX_AGE_SEC,
+    radar_events: Sequence[Mapping[str, Any]] = (),
     call_fn=_call_gemini_batch,
 ) -> dict[str, Any]:
     """Analyze pending clusters with Gemini 4 Hydrogen within strict budget & batching."""
@@ -4003,7 +4231,7 @@ def analyze_pending_clusters_with_gemini(
             )
         if accepts_regime:
             call_kwargs["regime_memory"] = build_regime_memory_for_prompt(
-                store, now_epoch=now_epoch
+                store, now_epoch=now_epoch, radar_events=radar_events
             )
         items, tokens, err = call_fn(pending, **call_kwargs)
         latency_ms = int((time.monotonic() - t0) * 1000)
@@ -4319,6 +4547,7 @@ def analyze_pending_clusters_hybrid(
     pending_max_age_sec: int = DEFAULT_PENDING_MAX_AGE_SEC,
     tier1_model_id: str = OPENROUTER_TIER1_MODEL_ID,
     gemini_daily_budget_usd: float = DEFAULT_GEMINI_DAILY_BUDGET_USD,
+    radar_events: Sequence[Mapping[str, Any]] = (),
     deepseek_call_fn=_call_deepseek_news_batch,
     gemini_call_fn=_call_gemini_batch,
 ) -> dict[str, Any]:
@@ -4427,7 +4656,9 @@ def analyze_pending_clusters_hybrid(
         if recent_stories is None:
             recent_stories = store.fetch_recent_canonical_stories(now_epoch=now_epoch)
         if regime_memory is None:
-            regime_memory = build_regime_memory_for_prompt(store, now_epoch=now_epoch)
+            regime_memory = build_regime_memory_for_prompt(
+                store, now_epoch=now_epoch, radar_events=radar_events
+            )
 
         deepseek_budget = store.get_budget_status(
             now_epoch=now_epoch, model_id=summary["tier1_model_id"]
@@ -6420,6 +6651,7 @@ def run_news_intel_cycle(
     env_path: Path | str = DEFAULT_NEWS_ENV_PATH,
     ohlcv_db_path: Path | str = DEFAULT_OHLCV_DB,
     sidecar_path: Path | str = DEFAULT_MACRO_SIDECAR,
+    macro_calendar_db_path: Path | str = DEFAULT_MACRO_CALENDAR_DB,
     sources: Sequence[NewsSourceSpec] = NEWS_SOURCES,
     scrape: bool = True,
     analyze: bool = True,
@@ -6434,6 +6666,14 @@ def run_news_intel_cycle(
     now_ts = int(now_epoch if now_epoch is not None else time.time())
     store = NewsIntelStore(db_path)
 
+    radar_events: list[dict[str, Any]] = []
+    try:
+        radar_events = load_approaching_macro_radar(
+            macro_calendar_db_path, now_epoch=now_ts
+        )
+    except Exception:  # noqa: BLE001 - fail-open radar lookup
+        radar_events = []
+
     all_candidates: list[RawNewsCandidate] = []
     source_health: list[dict[str, Any]] = []
 
@@ -6445,6 +6685,22 @@ def run_news_intel_cycle(
                     "source_id": src.source_id,
                     "title_fa": src.title_fa,
                     "domain": src.domain,
+                    "status": "ERROR" if err else "OK",
+                    "fetched": len(cands),
+                    "error": err or "",
+                }
+            )
+            all_candidates.extend(cands)
+
+        for radar_src, _radar_ev in build_dynamic_radar_sources(
+            radar_events, store, now_epoch=now_ts
+        ):
+            cands, err = fetch_source_candidates(radar_src, now_epoch=now_ts)
+            source_health.append(
+                {
+                    "source_id": radar_src.source_id,
+                    "title_fa": radar_src.title_fa,
+                    "domain": radar_src.domain,
                     "status": "ERROR" if err else "OK",
                     "fetched": len(cands),
                     "error": err or "",
@@ -6465,7 +6721,9 @@ def run_news_intel_cycle(
         )
         all_candidates.extend(cal_cands)
 
-    ingest_stats = store.ingest_candidates(all_candidates, now_epoch=now_ts)
+    ingest_stats = store.ingest_candidates(
+        all_candidates, now_epoch=now_ts, radar_events=radar_events
+    )
 
     ai_stats: dict[str, Any] = {"calls": 0, "analyzed": 0, "status": "SKIPPED"}
     if analyze:
@@ -6479,6 +6737,7 @@ def run_news_intel_cycle(
                 gemini_api_key=gemini_api_key,
                 daily_call_cap=daily_call_cap,
                 max_calls_per_cycle=max_calls_per_cycle,
+                radar_events=radar_events,
             )
         else:
             ai_stats = analyze_pending_clusters_with_gemini(
@@ -6487,6 +6746,7 @@ def run_news_intel_cycle(
                 api_key=gemini_api_key,
                 daily_call_cap=daily_call_cap,
                 max_calls_per_cycle=max_calls_per_cycle,
+                radar_events=radar_events,
             )
 
     settled_count = 0
@@ -6533,6 +6793,19 @@ def run_news_intel_cycle(
     )
 
     summary = build_news_dashboard_summary(db_path, as_of_epoch=now_ts)
+    summary["active_macro_radar"] = [
+        {
+            "radar_key": str(ev.get("radar_key") or ""),
+            "country": str(ev.get("country") or ""),
+            "theme": str(ev.get("theme") or ""),
+            "title_en": str(ev.get("title_en") or ""),
+            "importance": str(ev.get("importance") or ""),
+            "stage": str(ev.get("stage") or ""),
+            "hours_to_event": ev.get("hours_to_event"),
+            "refresh_interval_sec": ev.get("refresh_interval_sec"),
+        }
+        for ev in radar_events
+    ]
     summary["last_cycle"] = {
         "status": run_status,
         "duration_ms": duration_ms,

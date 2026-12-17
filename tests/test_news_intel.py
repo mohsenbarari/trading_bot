@@ -2948,6 +2948,102 @@ class NewsIntelPhase0AFiveStageTests(unittest.TestCase):
                 )
             self.assertEqual(count, 2)
 
+    def test_nfl_word_boundary_and_boj_radar_scoring_and_prompt(self) -> None:
+        now_ts = 1_800_000_000
+        # 1) Whole-word NFL still dropped; 'inflation' MUST NEVER be blocked by 'nfl'.
+        nfl_cand = RawNewsCandidate(
+            source_id="rss_forexlive",
+            external_id="nfl-1",
+            domain="GLOBAL",
+            source_type="rss",
+            tier=1,
+            reliability=0.88,
+            language="en",
+            url="https://example.com/nfl",
+            title="NFL playoffs ratings hit high",
+            body="Football game viewership rises.",
+            published_epoch=now_ts,
+        )
+        _, keep_nfl, _, reason_nfl = score_relevance_and_filter(nfl_cand)
+        self.assertFalse(keep_nfl)
+        self.assertEqual(reason_nfl, "noise_en:nfl")
+
+        infl_cand = RawNewsCandidate(
+            source_id="rss_forexlive",
+            external_id="infl-1",
+            domain="GLOBAL",
+            source_type="rss",
+            tier=1,
+            reliability=0.88,
+            language="en",
+            url="https://example.com/boj-cpi",
+            title="Japan inflation accelerates ahead of BOJ rate hike",
+            body="Bank of Japan expected to raise policy rate to 1.50% as yen rallies.",
+            published_epoch=now_ts,
+        )
+        score_infl, keep_infl, _, reason_infl = score_relevance_and_filter(infl_cand)
+        self.assertTrue(keep_infl, msg=f"Unexpected drop: {reason_infl}")
+        self.assertNotIn("noise_en", reason_infl)
+        self.assertGreaterEqual(score_infl, 0.70)
+
+        # 2) Multi-economy global sources exist in NEWS_SOURCES.
+        source_ids = {s.source_id for s in ni.NEWS_SOURCES}
+        self.assertTrue({"rss_boj", "rss_boe", "rss_gnews_global_macro"} <= source_ids)
+
+        # 3) Radar boost promotes generic Japan rate headline & tags metadata, and appears in prompt.
+        radar = [
+            {
+                "radar_key": "jp_rate",
+                "country": "JP",
+                "theme": "RATE",
+                "event_id": "ev-jp-rate",
+                "title_en": "BOJ Policy Rate",
+                "importance": "RED_TIER1",
+                "stage": "IMMINENT_6H",
+                "hours_to_event": 5.0,
+                "relevance_boost": 0.35,
+                "refresh_interval_sec": 300,
+                "forecast": 1.5,
+                "previous": 1.25,
+                "query_en": '("Bank of Japan" OR BOJ) rate',
+                "entity_keywords": ("boj", "bank of japan", "ueda", "japan", "yen"),
+                "topic_keywords": ("rate", "hike", "policy", "yen"),
+            }
+        ]
+        generic_jp = RawNewsCandidate(
+            source_id="rss_aljazeera",
+            external_id="jp-2",
+            domain="GLOBAL",
+            source_type="rss",
+            tier=2,
+            reliability=0.85,
+            language="en",
+            url="https://example.com/jp",
+            title="Tokyo prepares contingency ahead of Ueda briefing",
+            body="Officials track BOJ policy outlook closely.",
+            published_epoch=now_ts,
+            raw_meta={},
+        )
+        score_r, keep_r, _, reason_r = score_relevance_and_filter(
+            generic_jp, radar_events=radar
+        )
+        self.assertTrue(keep_r)
+        self.assertIn("radar:IMMINENT_6H:JP:RATE", reason_r)
+        self.assertEqual(generic_jp.raw_meta.get("radar_event_id"), "ev-jp-rate")
+        self.assertGreaterEqual(score_r, 0.80)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = NewsIntelStore(Path(tmpdir) / "news.sqlite3")
+            mem = ni.build_regime_memory_for_prompt(
+                store, now_epoch=now_ts, radar_events=radar
+            )
+            self.assertIn("upcoming_macro_radar", mem)
+            sys_p, usr_p = ni._build_news_batch_prompt_payload(
+                [], regime_memory=mem
+            )
+            self.assertIn("Calendar Anticipation", sys_p)
+            self.assertIn("BOJ Policy Rate", usr_p)
+
 
 if __name__ == "__main__":
     unittest.main()

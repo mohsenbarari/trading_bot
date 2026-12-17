@@ -353,6 +353,9 @@ _RED_TITLE_PATTERNS: dict[str, tuple[str, ...]] = {
         "fed chair",
         "powell",
         "interest rate decision",
+        "interest rate",
+        "policy rate",
+        "monetary policy",
         "non farm payroll",
         "nonfarm payroll",
         "nfp",
@@ -371,11 +374,15 @@ _RED_TITLE_PATTERNS: dict[str, tuple[str, ...]] = {
     "EU": (
         "ecb interest rate",
         "ecb rate decision",
+        "ecb rate",
         "deposit facility",
         "ecb press conference",
         "ecb monetary policy",
         "main refinancing",
         "interest rate decision",
+        "interest rate",
+        "policy rate",
+        "monetary policy",
         "inflation rate",
         "cpi",
         "hicp",
@@ -386,8 +393,13 @@ _RED_TITLE_PATTERNS: dict[str, tuple[str, ...]] = {
     "UK": (
         "boe interest rate",
         "boe rate decision",
-        "bank of england",
+        "boe policy rate",
+        "bank of england rate",
+        "bank rate",
         "interest rate decision",
+        "interest rate",
+        "policy rate",
+        "monetary policy",
         "inflation rate",
         "cpi",
         "gdp",
@@ -396,8 +408,13 @@ _RED_TITLE_PATTERNS: dict[str, tuple[str, ...]] = {
     "JP": (
         "boj interest rate",
         "boj rate decision",
-        "bank of japan",
+        "boj policy rate",
+        "boj press conference",
+        "bank of japan rate",
         "interest rate decision",
+        "interest rate",
+        "policy rate",
+        "monetary policy",
         "core cpi",
         "tokyo cpi",
         "national cpi",
@@ -410,6 +427,8 @@ _RED_TITLE_PATTERNS: dict[str, tuple[str, ...]] = {
         "pboc lpr",
         "lpr",
         "loan prime",
+        "interest rate",
+        "policy rate",
         "gdp",
         "gross domestic product",
     ),
@@ -2892,6 +2911,194 @@ def _write_json_atomic(path: Path | str, payload: Mapping[str, Any]) -> Path:
             except OSError:
                 pass
     return target
+
+
+_RADAR_ENTITY_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "US": ("fed", "fomc", "powell", "federal reserve", "u.s.", "us ", "america", "treasury", "dollar"),
+    "JP": ("boj", "bank of japan", "ueda", "japan", "japanese", "yen", "jpy", "jgb", "tokyo"),
+    "EU": ("ecb", "lagarde", "eurozone", "euro area", "european central bank", "euro"),
+    "UK": ("boe", "bank of england", "bailey", "uk ", "britain", "british", "sterling", "mpc"),
+    "CN": ("pboc", "china", "chinese", "yuan", "cny", "beijing"),
+    "IR": ("iran", "tehran", "cbi", "ایران", "تهران", "بانک مرکزی"),
+}
+
+_RADAR_TOPIC_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "RATE": ("rate", "hike", "cut", "policy", "hawkish", "dovish", "yield", "press conference", "intervention", "carry trade", "نرخ بهره"),
+    "CPI": ("cpi", "inflation", "pce", "price index", "core", "تورم"),
+    "JOBS": ("payroll", "nfp", "unemployment", "jobs", "claims", "wage", "اشتغال"),
+    "GDP": ("gdp", "gross domestic product", "growth", "تولید ناخالص"),
+    "PMI": ("pmi", "ism", "manufacturing", "services", "tankan", "شاخص مدیران"),
+    "GOLD_RESERVES": ("gold reserves", "pboc gold", "ذخایر طلا"),
+    "MACRO": ("central bank", "rate", "inflation", "gdp", "policy", "treasury", "gold"),
+}
+
+_RADAR_QUERY_BY_PAIR: dict[tuple[str, str], str] = {
+    ("JP", "RATE"): '("Bank of Japan" OR BOJ OR Ueda) ("rate" OR "hike" OR "yen" OR "gold")',
+    ("JP", "CPI"): '(Japan OR Tokyo) (CPI OR inflation) (BOJ OR yen)',
+    ("US", "RATE"): '("Federal Reserve" OR FOMC OR Powell) ("rate" OR "gold" OR "dollar")',
+    ("US", "CPI"): '(US OR America) (CPI OR PCE OR inflation) (Fed OR gold)',
+    ("US", "JOBS"): '(US OR payrolls OR NFP OR unemployment) (Fed OR gold)',
+    ("EU", "RATE"): '(ECB OR Lagarde) ("rate" OR "inflation" OR "euro" OR "gold")',
+    ("UK", "RATE"): '("Bank of England" OR BOE OR Bailey) ("rate" OR "inflation" OR "pound")',
+    ("CN", "GOLD_RESERVES"): '(PBOC OR China) ("gold reserves" OR "LPR" OR "rate" OR "yuan" OR "stimulus")',
+    ("CN", "RATE"): '(PBOC OR China) ("gold reserves" OR "LPR" OR "rate" OR "yuan" OR "stimulus")',
+}
+
+_RADAR_COUNTRY_TOKEN: dict[str, str] = {
+    "US": '(US OR "Federal Reserve")',
+    "JP": '(Japan OR BOJ)',
+    "EU": '(Eurozone OR ECB)',
+    "UK": '(UK OR "Bank of England")',
+    "CN": '(China OR PBOC)',
+}
+
+_RADAR_THEME_TOKEN: dict[str, str] = {
+    "RATE": '("rate" OR "policy")',
+    "CPI": '(CPI OR inflation)',
+    "JOBS": '(payrolls OR NFP OR unemployment)',
+    "GDP": 'GDP',
+    "PMI": '(PMI OR ISM OR Tankan)',
+    "GOLD_RESERVES": '"gold reserves"',
+    "MACRO": '(inflation OR rate OR gold)',
+}
+
+
+def _classify_radar_theme(country: str, title_en: object, archetype: object) -> str:
+    code = normalize_country(country)
+    arch = str(archetype or "").strip().upper()
+    padded = f" {_title_key(title_en)} "
+    if code == "CN" and ("GOLD_RESERVES" in arch or "gold reserves" in padded):
+        return "GOLD_RESERVES"
+    if (
+        "interest rate" in padded
+        or "policy rate" in padded
+        or "boj" in padded
+        or "fomc" in padded
+        or "bank rate" in padded
+        or "lpr" in padded
+        or "press conference" in padded
+        or "monetary policy" in padded
+        or arch in {"US_FOMC", "CN_LPR"}
+    ):
+        return "RATE"
+    if "cpi" in padded or "inflation" in padded or "pce" in padded or "hicp" in padded or arch in {"US_CPI", "US_PCE"}:
+        return "CPI"
+    if "payroll" in padded or " nfp " in padded or "unemployment" in padded or "claims" in padded or "earnings" in padded or arch in {"US_NFP", "US_UNRATE", "US_AHE"}:
+        return "JOBS"
+    if " gdp " in padded or "gross domestic product" in padded:
+        return "GDP"
+    if " pmi " in padded or " ism " in padded or "tankan" in padded or arch in {"US_ISM_MFG", "US_ISM_SVC"}:
+        return "PMI"
+    return "MACRO"
+
+
+def _radar_stage(delta_sec: int) -> tuple[str, int, float, int]:
+    if delta_sec <= 3600:
+        return "CRITICAL_1H", 4, 0.45, 180
+    if delta_sec <= 6 * 3600:
+        return "IMMINENT_6H", 3, 0.35, 300
+    if delta_sec <= 24 * 3600:
+        return "BUILDUP_24H", 2, 0.25, 900
+    return "WATCH_72H", 1, 0.15, 1800
+
+
+def load_approaching_macro_radar(
+    db_path: Path | str = DEFAULT_MACRO_CALENDAR_DB,
+    *,
+    now_epoch: int | None = None,
+    horizon_hours: float = 72.0,
+    post_event_hours: float = 2.0,
+    max_items: int = 6,
+) -> list[dict[str, Any]]:
+    """Return deduplicated approaching macro events with escalating anticipation stages."""
+
+    path = Path(db_path)
+    if not path.exists():
+        return []
+    now = int(now_epoch if now_epoch is not None else _epoch_now())
+    lo = now - int(max(0.0, float(post_event_hours)) * 3600)
+    hi = now + int(max(0.0, float(horizon_hours)) * 3600)
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
+        conn.row_factory = sqlite3.Row
+    except sqlite3.Error:
+        return []
+    try:
+        rows = conn.execute(
+            """
+            SELECT event_id, country, title_en, title_fa, archetype, event_category,
+                   importance, event_epoch, event_time_utc, forecast, previous,
+                   initial_actual, initial_actual_epoch
+            FROM macro_calendar_events
+            WHERE event_epoch BETWEEN ? AND ?
+              AND importance IN ('RED_TIER1', 'ORANGE_TIER2')
+            ORDER BY event_epoch ASC, event_id ASC
+            """,
+            (lo, hi),
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+
+    by_pair: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in rows:
+        country = normalize_country(row["country"])
+        if country not in PRIORITY_ECONOMIES:
+            continue
+        imp = str(row["importance"] or "").upper()
+        theme = _classify_radar_theme(country, row["title_en"], row["archetype"])
+        if imp != "RED_TIER1" and theme not in {"RATE", "CPI", "GOLD_RESERVES"}:
+            continue
+        ev_epoch = int(row["event_epoch"])
+        delta_sec = ev_epoch - now
+        stage, stage_rank, boost, refresh_sec = _radar_stage(delta_sec)
+        pair = (country, theme)
+        imp_rank = 0 if imp == "RED_TIER1" else 1
+        sort_key = (-stage_rank, imp_rank, abs(delta_sec), ev_epoch)
+        existing = by_pair.get(pair)
+        if existing is not None and existing["_sort_key"] <= sort_key:
+            continue
+        if country == "IR":
+            query_en = ""
+        else:
+            query_en = _RADAR_QUERY_BY_PAIR.get(pair) or (
+                f"{_RADAR_COUNTRY_TOKEN.get(country, country)} "
+                f"{_RADAR_THEME_TOKEN.get(theme, 'gold')}"
+            )
+        ia_ep = row["initial_actual_epoch"]
+        initial_actual = (
+            _num(row["initial_actual"])
+            if ia_ep is not None and int(ia_ep) <= now
+            else None
+        )
+        by_pair[pair] = {
+            "_sort_key": sort_key,
+            "radar_key": f"{country.lower()}_{theme.lower()}",
+            "country": country,
+            "theme": theme,
+            "event_id": str(row["event_id"]),
+            "title_en": str(row["title_en"] or ""),
+            "title_fa": str(row["title_fa"] or ""),
+            "importance": imp,
+            "event_epoch": ev_epoch,
+            "event_time_utc": str(row["event_time_utc"] or ""),
+            "hours_to_event": round(delta_sec / 3600.0, 1),
+            "stage": stage,
+            "relevance_boost": boost,
+            "refresh_interval_sec": refresh_sec,
+            "forecast": _num(row["forecast"]),
+            "previous": _num(row["previous"]),
+            "initial_actual": initial_actual,
+            "query_en": query_en,
+            "entity_keywords": _RADAR_ENTITY_KEYWORDS.get(country, ()),
+            "topic_keywords": _RADAR_TOPIC_KEYWORDS.get(theme, _RADAR_TOPIC_KEYWORDS["MACRO"]),
+        }
+
+    ranked = sorted(by_pair.values(), key=lambda item: item["_sort_key"])
+    for item in ranked:
+        item.pop("_sort_key", None)
+    return ranked[: max(0, int(max_items))]
 
 
 def run_macro_calendar_cycle(
