@@ -2,7 +2,7 @@
 """Headless CLI orchestrator bridge from Gemini (Architect/Reviewer) to Cline.
 
 Invokes Cline CLI in structured JSON mode with the configured model
-(default: ``cline-pass/deepseek-v4.1-flash-1017``), records the full JSONL event
+(default: ``cline-pass/deepseek-v4.1-flash-1214``), records the full JSONL event
 trace, and produces a compact machine-readable completion report including git
 status/diff summary for Phase 3 Gemini code review.
 """
@@ -20,7 +20,7 @@ from typing import Any
 
 
 DEFAULT_PROVIDER = "cline-pass"
-DEFAULT_MODEL = "cline-pass/deepseek-v4.1-flash-1017"
+DEFAULT_MODEL = "cline-pass/deepseek-v4.1-flash-1214"
 
 
 def run_cline_headless(
