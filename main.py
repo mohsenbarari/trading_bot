@@ -35,6 +35,9 @@ from core.background_job_authority import (
 )
 from core.change_log_retention import change_log_retention_loop
 from core.broker_order_expiry import broker_order_expiry_loop
+from core.services.broker_storefront_pricing import (
+    broker_storefront_pricing_refresh_loop,
+)
 from core.connectivity import connectivity_monitor_loop
 from core.market_schedule_loop import market_schedule_loop
 from core.offer_expiry import offer_expiry_loop
@@ -250,6 +253,7 @@ def _background_job_factories():
         ("user_account_status", user_account_status_loop),
         ("trade_webapp_delivery", webapp_trade_delivery_loop),
         ("broker_order_expiry", broker_order_expiry_loop),
+        ("broker_storefront_pricing_refresh", broker_storefront_pricing_refresh_loop),
     ]
     telegram_runtime = configured_telegram_delivery_runtime()
     if telegram_runtime.legacy_workers_enabled:

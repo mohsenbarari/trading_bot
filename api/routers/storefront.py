@@ -50,13 +50,17 @@ from core.services.broker_storefront_auth import (
 )
 from core.services.broker_storefront_customer_ops import (
     build_storefront_price_board,
-    effective_commission_rate,
     get_customer_receipt_message,
     list_customer_chat_messages,
     list_customer_orders,
     place_customer_order,
     sanitize_customer_chat_text,
     send_customer_chat_message,
+)
+from core.services.broker_storefront_schedule import (
+    build_settlement_calendar,
+    evaluate_storefront_trading_status,
+    resolve_customer_messages,
 )
 from core.services.broker_storefront_media import (
     MAX_RECEIPT_UPLOAD_BYTES,
@@ -126,6 +130,7 @@ class OrderCreateBody(BaseModel):
     expected_price_toman: int | None = None
     idempotency_key: str | None = None
     customer_note: str | None = None
+    settlement_type: str = "cash"
 
 
 # ---------------------------------------------------------------- utilities
@@ -177,11 +182,6 @@ def _serialize_customer(customer: BrokerCustomer) -> dict:
         "storefront_id": int(customer.storefront_id),
         "full_name": customer.full_name,
         "mobile_number": customer.normalized_mobile_number or customer.mobile_number,
-        "commission_rate": (
-            float(customer.commission_rate)
-            if customer.commission_rate is not None
-            else None
-        ),
         "min_trade_quantity": (
             float(customer.min_trade_quantity)
             if customer.min_trade_quantity is not None
@@ -216,9 +216,9 @@ def _serialize_order(order: BrokerOrder) -> dict:
         "commodity_name_snapshot": order.commodity_name_snapshot,
         "side": _enum_value(order.side),
         "quantity": float(order.quantity),
-        "base_reference_price_toman": int(order.base_reference_price_toman),
         "quoted_price_toman": int(order.quoted_price_toman),
-        "commission_rate_snapshot": float(order.commission_rate_snapshot),
+        "settlement_type": str(getattr(order, "settlement_type", "cash") or "cash"),
+        "settlement_label_snapshot": getattr(order, "settlement_label_snapshot", None),
         "total_amount_toman": int(order.total_amount_toman),
         "status": _enum_value(order.status),
         "customer_note": order.customer_note,
@@ -259,6 +259,9 @@ def _serialize_message(message: BrokerChatMessage) -> dict:
 
 def _storefront_public_payload(storefront: BrokerStorefront) -> dict:
     version_id = int(getattr(storefront, "version_id", 1) or 1)
+    trading_status = evaluate_storefront_trading_status(storefront)
+    settlement_calendar = build_settlement_calendar(storefront)
+    messages = resolve_customer_messages(storefront)
     return {
         "id": int(storefront.id),
         "subdomain": storefront.subdomain,
@@ -268,7 +271,11 @@ def _storefront_public_payload(storefront: BrokerStorefront) -> dict:
         "contact_phone": storefront.contact_phone,
         "contact_address": storefront.contact_address,
         "welcome_note": storefront.welcome_note,
-        "is_trading_open": bool(storefront.is_trading_open),
+        "is_trading_open": trading_status["is_open"],
+        "trading_status": trading_status,
+        "settlement_calendar": settlement_calendar,
+        "market_header_message": messages["market_header_message"],
+        "entry_notice": messages["entry_notice"],
         "order_approval_mode": _enum_value(storefront.order_approval_mode),
         "order_timeout_seconds": int(
             getattr(storefront, "order_timeout_seconds", 60) or 60
@@ -566,11 +573,11 @@ async def me(
     storefront: BrokerStorefront = Depends(get_active_storefront),
 ):
     customer, _claims = current
+    messages = resolve_customer_messages(storefront, customer)
     return {
         **_serialize_customer(customer),
-        "effective_commission_rate": float(
-            effective_commission_rate(storefront, customer)
-        ),
+        "market_header_message": messages["market_header_message"],
+        "entry_notice": messages["entry_notice"],
     }
 
 
@@ -612,6 +619,7 @@ async def create_order(
             expected_price_toman=body.expected_price_toman,
             idempotency_key=body.idempotency_key,
             customer_note=body.customer_note,
+            settlement_type=body.settlement_type,
         )
         if not created:
             return JSONResponse(_serialize_order(order), status_code=200)

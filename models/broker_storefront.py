@@ -63,6 +63,12 @@ class BrokerChatSenderRole(str, enum.Enum):
     BROKER = "broker"
 
 
+class StorefrontSettlementType(str, enum.Enum):
+    CASH = "cash"
+    TOMORROW = "tomorrow"
+    DAY_AFTER = "day_after"
+
+
 class BrokerStorefront(Base):
     """Per-broker storefront configuration and branding bound to a unique subdomain."""
 
@@ -143,6 +149,42 @@ class BrokerStorefront(Base):
         default=Decimal("0.00"),
         server_default=sa_text("0.00"),
     )
+    trading_schedule_enabled = Column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=sa_text("false"),
+    )
+    trading_days = Column(
+        String(64),
+        nullable=False,
+        default="sat,sun,mon,tue,wed,thu",
+        server_default=sa_text("'sat,sun,mon,tue,wed,thu'"),
+    )
+    trading_open_time = Column(
+        String(5),
+        nullable=True,
+        default="10:00",
+        server_default=sa_text("'10:00'"),
+    )
+    trading_close_time = Column(
+        String(5),
+        nullable=True,
+        default="20:00",
+        server_default=sa_text("'20:00'"),
+    )
+    cash_cutoff_time = Column(
+        String(5),
+        nullable=True,
+        default="15:00",
+        server_default=sa_text("'15:00'"),
+    )
+    tomorrow_weekday_override = Column(String(32), nullable=True)
+    tomorrow_date_override = Column(String(32), nullable=True)
+    day_after_weekday_override = Column(String(32), nullable=True)
+    day_after_date_override = Column(String(32), nullable=True)
+    market_header_message = Column(String(500), nullable=True)
+    entry_notice_message = Column(String(1000), nullable=True)
     version_id = Column(
         Integer,
         nullable=False,
@@ -329,6 +371,8 @@ class BrokerCustomer(Base):
     )
     trading_restricted_until = Column(DateTime(timezone=True), nullable=True)
     notes = Column(String(300), nullable=True)
+    custom_market_header_message = Column(String(500), nullable=True)
+    custom_entry_notice_message = Column(String(1000), nullable=True)
     last_login_at = Column(DateTime(timezone=True), nullable=True)
     deleted_at = Column(DateTime(timezone=True), nullable=True, index=True)
 
@@ -429,6 +473,13 @@ class BrokerOrder(Base):
         default=Decimal("0.00"),
         server_default=sa_text("0.00"),
     )
+    settlement_type = Column(
+        String(16),
+        nullable=False,
+        default="cash",
+        server_default=sa_text("'cash'"),
+    )
+    settlement_label_snapshot = Column(String(120), nullable=True)
     total_amount_toman = Column(BigInteger, nullable=False)
     status = Column(
         Enum(

@@ -10,6 +10,7 @@ import type {
   OrderSide,
   PriceBoardItem,
   PriceBoardResponse,
+  PriceBoardSettlementRow,
   StorefrontCustomer,
 } from '../services/storefrontApi'
 
@@ -22,10 +23,22 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (event: 'refresh'): void
-  (event: 'select', item: PriceBoardItem, side: OrderSide): void
+  (event: 'select', item: PriceBoardItem, row: PriceBoardSettlementRow, side: OrderSide): void
 }>()
 
-const isTradingOpen = computed(() => Boolean(props.prices?.is_trading_open))
+const isTradingOpen = computed(
+  () => Boolean(props.prices?.trading_status?.is_open ?? props.prices?.is_trading_open),
+)
+const closedReason = computed(() => {
+  if (isTradingOpen.value) return ''
+  return props.prices?.trading_status?.reason_label_fa ?? ''
+})
+const marketHeaderMessage = computed(() => {
+  const raw = props.prices?.market_header_message
+  if (typeof raw !== 'string') return ''
+  const trimmed = raw.trim()
+  return trimmed.length > 0 ? trimmed : ''
+})
 
 const restrictionLabel = computed(() => {
   const raw = props.customer?.trading_restricted_until
@@ -39,27 +52,53 @@ const lastUpdated = computed(() => formatDateTime(props.prices?.generated_at ?? 
 
 const items = computed(() => props.prices?.items ?? [])
 
-function priceFor(item: PriceBoardItem, side: OrderSide): number | null {
-  return side === 'buy' ? item.buy_price_toman : item.sell_price_toman
+function boardRows(item: PriceBoardItem): PriceBoardSettlementRow[] {
+  if (Array.isArray(item.rows) && item.rows.length > 0) return item.rows
+  return [
+    {
+      settlement_type: 'cash',
+      title: 'نقد',
+      weekday: null,
+      jalali_date: null,
+      label: 'نقد',
+      buy_price_toman: item.buy_price_toman,
+      sell_price_toman: item.sell_price_toman,
+      buy_available: item.buy_available,
+      sell_available: item.sell_available,
+      pricing_source: item.pricing_source,
+    },
+  ]
 }
 
-function hasSidePrice(item: PriceBoardItem, side: OrderSide): boolean {
-  return side === 'buy' ? item.buy_available : item.sell_available
-}
-
-function isAvailable(item: PriceBoardItem, side: OrderSide): boolean {
+function isRowSideAvailable(row: PriceBoardSettlementRow, side: OrderSide): boolean {
   if (!isTradingOpen.value || Boolean(restrictionLabel.value)) return false
-  return hasSidePrice(item, side)
+  return side === 'buy' ? row.buy_available : row.sell_available
 }
 
-function select(item: PriceBoardItem, side: OrderSide): void {
-  if (!isAvailable(item, side)) return
-  emit('select', item, side)
+function rowSidePrice(row: PriceBoardSettlementRow, side: OrderSide): number | null {
+  return side === 'buy' ? row.buy_price_toman : row.sell_price_toman
+}
+
+function selectRow(
+  item: PriceBoardItem,
+  row: PriceBoardSettlementRow,
+  side: OrderSide,
+): void {
+  if (!isRowSideAvailable(row, side)) return
+  emit('select', item, row, side)
 }
 </script>
 
 <template>
   <section dir="rtl" lang="fa">
+    <div
+      v-if="marketHeaderMessage"
+      class="sf-market-header"
+      data-testid="market-header-banner"
+    >
+      {{ marketHeaderMessage }}
+    </div>
+
     <div class="sf-card">
       <div class="sf-card-head">
         <div>
@@ -69,6 +108,7 @@ function select(item: PriceBoardItem, side: OrderSide): void {
           </div>
           <div class="sf-muted" style="font-size: 0.8rem">
             آخرین به‌روزرسانی: {{ lastUpdated }}
+            <span class="sf-refresh-cue"> · به‌روزرسانی هر ۱ دقیقه</span>
           </div>
         </div>
         <div style="display: flex; align-items: center; gap: 8px">
@@ -85,6 +125,16 @@ function select(item: PriceBoardItem, side: OrderSide): void {
             <RefreshCw :size="16" :class="{ 'sf-spin-icon': loading }" />
           </button>
         </div>
+      </div>
+
+      <div
+        v-if="closedReason"
+        class="sf-banner sf-banner--warning"
+        role="status"
+        data-testid="trading-closed-reason"
+        style="margin-top: 14px"
+      >
+        {{ closedReason }}
       </div>
 
       <div
@@ -135,31 +185,56 @@ function select(item: PriceBoardItem, side: OrderSide): void {
           </span>
         </div>
 
-        <div class="sf-price-row">
-          <button
-            type="button"
-            class="sf-btn sf-btn--buy"
-            :disabled="!isAvailable(item, 'buy')"
-            :aria-label="`خرید از بنکدار ${item.display_name}`"
-            @click="select(item, 'buy')"
+        <div class="sf-board-grid">
+          <div class="sf-board-head">
+            <span>تسویه</span>
+            <span class="sf-board-head__buy">بخرید</span>
+            <span class="sf-board-head__sell">بفروشید</span>
+          </div>
+          <div
+            v-for="row in boardRows(item)"
+            :key="row.settlement_type"
+            class="sf-board-row"
+            :data-settlement="row.settlement_type"
           >
-            <span class="sf-btn__label">خرید از بنکدار</span>
-            <span class="sf-btn__value tabular-nums sf-price">
-              {{ hasSidePrice(item, 'buy') ? formatToman(priceFor(item, 'buy')) : 'قیمت لحظه‌ای در دسترس نیست' }}
-            </span>
-          </button>
-          <button
-            type="button"
-            class="sf-btn sf-btn--sell"
-            :disabled="!isAvailable(item, 'sell')"
-            :aria-label="`فروش به بنکدار ${item.display_name}`"
-            @click="select(item, 'sell')"
-          >
-            <span class="sf-btn__label">فروش به بنکدار</span>
-            <span class="sf-btn__value tabular-nums sf-price">
-              {{ hasSidePrice(item, 'sell') ? formatToman(priceFor(item, 'sell')) : 'قیمت لحظه‌ای در دسترس نیست' }}
-            </span>
-          </button>
+            <div class="sf-board-settlement">
+              <span class="sf-board-settlement__title">{{ row.title }}</span>
+              <span
+                v-if="row.weekday || row.jalali_date"
+                class="sf-board-settlement__date"
+              >
+                {{ row.weekday }} {{ row.jalali_date }}
+              </span>
+            </div>
+            <button
+              type="button"
+              class="sf-price-cell sf-price-cell--buy tabular-nums"
+              :disabled="!isRowSideAvailable(row, 'buy')"
+              :data-testid="`price-buy-${item.commodity_id}-${row.settlement_type}`"
+              :aria-label="`خرید ${item.display_name} با تسویه ${row.title}`"
+              @click="selectRow(item, row, 'buy')"
+            >
+              {{
+                rowSidePrice(row, 'buy') !== null
+                  ? formatToman(rowSidePrice(row, 'buy'))
+                  : 'ناموجود'
+              }}
+            </button>
+            <button
+              type="button"
+              class="sf-price-cell sf-price-cell--sell tabular-nums"
+              :disabled="!isRowSideAvailable(row, 'sell')"
+              :data-testid="`price-sell-${item.commodity_id}-${row.settlement_type}`"
+              :aria-label="`فروش ${item.display_name} با تسویه ${row.title}`"
+              @click="selectRow(item, row, 'sell')"
+            >
+              {{
+                rowSidePrice(row, 'sell') !== null
+                  ? formatToman(rowSidePrice(row, 'sell'))
+                  : 'ناموجود'
+              }}
+            </button>
+          </div>
         </div>
 
         <p

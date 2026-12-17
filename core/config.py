@@ -73,6 +73,7 @@ class Settings(BaseSettings):
     # promotes eligible cells.  This must never default to automatic choice.
     coin_intelligence_inference_auto_selection_enabled: bool = False
     coin_intelligence_inference_snapshot_path: str | None = None
+    storefront_estimator_quotes_path: str | None = None
     # Product authority remains on the legacy Snapshot unless an explicit,
     # separately deployed cutover selects PRIVATE_SHADOW or PRIVATE_PRIMARY.
     product_estimator_snapshot_mode: Literal[

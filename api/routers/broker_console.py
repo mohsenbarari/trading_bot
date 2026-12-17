@@ -38,6 +38,10 @@ from core.services.broker_storefront_ops import (
     update_broker_customer,
     upsert_storefront_commodity,
 )
+from core.services.broker_storefront_schedule import (
+    build_settlement_calendar,
+    evaluate_storefront_trading_status,
+)
 from core.services.broker_storefront_service import (
     SUBDOMAIN_LOCKED_WITH_CUSTOMERS_MESSAGE,
     BrokerStorefrontError,
@@ -106,6 +110,20 @@ class StorefrontResponse(BaseModel):
     order_approval_mode: str
     order_timeout_seconds: int
     default_commission_rate: float
+    trading_schedule_enabled: bool = False
+    trading_days: str = "sat,sun,mon,tue,wed,thu"
+    trading_open_time: str | None = None
+    trading_close_time: str | None = None
+    cash_cutoff_time: str | None = None
+    tomorrow_weekday_override: str | None = None
+    tomorrow_date_override: str | None = None
+    day_after_weekday_override: str | None = None
+    day_after_date_override: str | None = None
+    market_header_message: str | None = None
+    entry_notice_message: str | None = None
+    effective_trading_open: bool = False
+    trading_status: dict = Field(default_factory=dict)
+    settlement_calendar: dict = Field(default_factory=dict)
     version_id: int
     has_logo: bool
     logo_url: str | None = None
@@ -134,6 +152,17 @@ class StorefrontUpdateRequest(BaseModel):
     order_approval_mode: str | None = None
     order_timeout_seconds: int | None = None
     default_commission_rate: Decimal | None = None
+    trading_schedule_enabled: bool | None = None
+    trading_days: str | None = None
+    trading_open_time: str | None = None
+    trading_close_time: str | None = None
+    cash_cutoff_time: str | None = None
+    tomorrow_weekday_override: str | None = None
+    tomorrow_date_override: str | None = None
+    day_after_weekday_override: str | None = None
+    day_after_date_override: str | None = None
+    market_header_message: str | None = None
+    entry_notice_message: str | None = None
 
 
 class CommodityUpsertRequest(BaseModel):
@@ -181,6 +210,8 @@ class CustomerCreateRequest(BaseModel):
     max_trade_quantity: Decimal | None = None
     max_daily_trades: int | None = None
     notes: str | None = None
+    custom_market_header_message: str | None = None
+    custom_entry_notice_message: str | None = None
 
 
 class CustomerUpdateRequest(BaseModel):
@@ -192,6 +223,8 @@ class CustomerUpdateRequest(BaseModel):
     is_active: bool | None = None
     trading_restricted_until: datetime | None = None
     notes: str | None = None
+    custom_market_header_message: str | None = None
+    custom_entry_notice_message: str | None = None
 
 
 class CustomerResponse(BaseModel):
@@ -207,6 +240,8 @@ class CustomerResponse(BaseModel):
     is_active: bool
     trading_restricted_until: datetime | None = None
     notes: str | None = None
+    custom_market_header_message: str | None = None
+    custom_entry_notice_message: str | None = None
     created_at: datetime | None = None
 
 
@@ -231,6 +266,8 @@ class OrderResponse(BaseModel):
     base_reference_price_toman: int
     quoted_price_toman: int
     commission_rate_snapshot: float
+    settlement_type: str = "cash"
+    settlement_label_snapshot: str | None = None
     total_amount_toman: int
     status: str
     customer_note: str | None = None
@@ -301,6 +338,22 @@ def _raise_http_for_storefront_error(exc: BrokerStorefrontError) -> None:
     )
 
 
+def _publish_board_updated(storefront_id: int) -> None:
+    try:
+        publish_storefront_realtime_event(
+            int(storefront_id),
+            None,
+            "broker_storefront:board_updated",
+            {},
+        )
+    except Exception:
+        logger.debug(
+            "Failed to publish storefront board_updated event",
+            exc_info=True,
+            extra={"storefront_id": storefront_id},
+        )
+
+
 async def _require_owned_storefront(db: AsyncSession, user: User):
     storefront = await get_storefront_by_owner(db, int(user.id))
     if storefront is None:
@@ -331,6 +384,8 @@ async def _storefront_payload(db: AsyncSession, storefront) -> dict:
     active_customer_count = await count_active_storefront_customers(db, storefront.id)
     subdomain_locked = active_customer_count > 0
     has_logo = bool(getattr(storefront, "logo_file_path", None))
+    trading_status = evaluate_storefront_trading_status(storefront)
+    settlement_calendar = build_settlement_calendar(storefront)
     return {
         "id": int(storefront.id),
         "subdomain": storefront.subdomain,
@@ -342,9 +397,34 @@ async def _storefront_payload(db: AsyncSession, storefront) -> dict:
         "welcome_note": storefront.welcome_note,
         "is_active": bool(storefront.is_active),
         "is_trading_open": bool(storefront.is_trading_open),
+        "effective_trading_open": trading_status["is_open"],
+        "trading_status": trading_status,
+        "settlement_calendar": settlement_calendar,
         "order_approval_mode": _enum_value(storefront.order_approval_mode),
         "order_timeout_seconds": int(storefront.order_timeout_seconds),
         "default_commission_rate": float(storefront.default_commission_rate or 0),
+        "trading_schedule_enabled": bool(
+            getattr(storefront, "trading_schedule_enabled", False)
+        ),
+        "trading_days": str(
+            getattr(storefront, "trading_days", "sat,sun,mon,tue,wed,thu")
+            or "sat,sun,mon,tue,wed,thu"
+        ),
+        "trading_open_time": getattr(storefront, "trading_open_time", None),
+        "trading_close_time": getattr(storefront, "trading_close_time", None),
+        "cash_cutoff_time": getattr(storefront, "cash_cutoff_time", None),
+        "tomorrow_weekday_override": getattr(
+            storefront, "tomorrow_weekday_override", None
+        ),
+        "tomorrow_date_override": getattr(storefront, "tomorrow_date_override", None),
+        "day_after_weekday_override": getattr(
+            storefront, "day_after_weekday_override", None
+        ),
+        "day_after_date_override": getattr(
+            storefront, "day_after_date_override", None
+        ),
+        "market_header_message": getattr(storefront, "market_header_message", None),
+        "entry_notice_message": getattr(storefront, "entry_notice_message", None),
         "version_id": int(storefront.version_id or 1),
         "has_logo": has_logo,
         "logo_url": LOGO_URL if has_logo else None,
@@ -389,6 +469,12 @@ def _serialize_customer(customer) -> dict:
         "is_active": bool(customer.is_active),
         "trading_restricted_until": customer.trading_restricted_until,
         "notes": customer.notes,
+        "custom_market_header_message": getattr(
+            customer, "custom_market_header_message", None
+        ),
+        "custom_entry_notice_message": getattr(
+            customer, "custom_entry_notice_message", None
+        ),
         "created_at": getattr(customer, "created_at", None),
     }
 
@@ -409,6 +495,8 @@ def _serialize_order(order) -> dict:
         "base_reference_price_toman": int(order.base_reference_price_toman),
         "quoted_price_toman": int(order.quoted_price_toman),
         "commission_rate_snapshot": float(order.commission_rate_snapshot or 0),
+        "settlement_type": str(getattr(order, "settlement_type", "cash") or "cash"),
+        "settlement_label_snapshot": getattr(order, "settlement_label_snapshot", None),
         "total_amount_toman": int(order.total_amount_toman),
         "status": _enum_value(order.status),
         "customer_note": order.customer_note,
@@ -536,6 +624,7 @@ async def patch_storefront(
     except BrokerStorefrontError as exc:
         await db.rollback()
         _raise_http_for_storefront_error(exc)
+    _publish_board_updated(int(updated.id))
     return await _storefront_payload(db, updated)
 
 
@@ -695,6 +784,7 @@ async def put_storefront_commodity(
     except BrokerStorefrontError as exc:
         await db.rollback()
         _raise_http_for_storefront_error(exc)
+    _publish_board_updated(int(storefront.id))
     return _serialize_commodity(row)
 
 
@@ -716,6 +806,7 @@ async def remove_storefront_commodity(
     except BrokerStorefrontError as exc:
         await db.rollback()
         _raise_http_for_storefront_error(exc)
+    _publish_board_updated(int(storefront.id))
     return {"deleted": True}
 
 
@@ -781,6 +872,7 @@ async def patch_storefront_customer(
     except BrokerStorefrontError as exc:
         await db.rollback()
         _raise_http_for_storefront_error(exc)
+    _publish_board_updated(int(storefront.id))
     return _serialize_customer(customer)
 
 

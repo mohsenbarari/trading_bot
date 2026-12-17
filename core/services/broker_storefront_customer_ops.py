@@ -22,6 +22,17 @@ from core.market_intelligence.coin_inference import CANONICAL_COMMODITY_NAMES
 from core.market_intelligence.product_snapshot_reader import (
     product_snapshot_reader_from_settings,
 )
+from core.services.broker_storefront_pricing import (
+    compute_market_maker_base_quote,
+    get_cached_storefront_estimator_quotes,
+)
+from core.services.broker_storefront_schedule import (
+    build_settlement_calendar,
+    evaluate_storefront_trading_status,
+    is_cash_settlement_visible,
+    normalize_settlement_type,
+    resolve_customer_messages,
+)
 from core.services.broker_storefront_service import (
     BrokerStorefrontError,
     _normalize_order_side,
@@ -200,6 +211,18 @@ def _fresh_estimator_prices(
         ):
             return None
 
+        anchor_age_raw = item.get("anchor_age_seconds")
+        if anchor_age_raw is not None:
+            if isinstance(anchor_age_raw, bool) or not isinstance(
+                anchor_age_raw, (int, float)
+            ):
+                return None
+            anchor_age = float(anchor_age_raw)
+            if not math.isfinite(anchor_age) or anchor_age < 0:
+                return None
+            if anchor_age > 2700:
+                return None
+
         lower = item.get("lower_project_price")
         upper = item.get("upper_project_price")
         if (
@@ -352,6 +375,220 @@ async def load_live_market_reference_prices(
     return prices
 
 
+def _snapshot_item_to_estimator_point(item: dict) -> dict | None:
+    anchor_raw = item.get("anchor_age_seconds")
+    anchor_age: float | None = None
+    if anchor_raw is not None:
+        if isinstance(anchor_raw, bool) or not isinstance(anchor_raw, (int, float)):
+            return None
+        anchor_age = float(anchor_raw)
+        if not math.isfinite(anchor_age) or anchor_age < 0 or anchor_age > 2700:
+            return None
+
+    def _to_toman(key: str) -> int | None:
+        raw = item.get(key)
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
+            return None
+        return raw * PROJECT_PRICE_UNIT_TOMAN
+
+    return {
+        "status": str(item.get("status") or "NO_DATA"),
+        "estimated_toman": _to_toman("estimated_project_price"),
+        "lower_toman": _to_toman("lower_project_price"),
+        "upper_toman": _to_toman("upper_project_price"),
+        "anchor_age_seconds": anchor_age,
+        "underlying_age_seconds": item.get("underlying_age_seconds"),
+        "confidence": str(item.get("confidence") or "NONE"),
+        "method": str(item.get("method") or "NO_DATA"),
+    }
+
+
+async def load_live_market_reference_matrix(
+    db: AsyncSession,
+    commodities: list[tuple[int, str]],
+    now: datetime | None = None,
+) -> dict[int, dict[str, dict]]:
+    """Resolve per-(commodity, settlement) wholesale reference quotes."""
+
+    current_time = _to_utc(now)
+    commodity_pairs: list[tuple[int, str]] = []
+    seen: set[int] = set()
+    for item in commodities or []:
+        try:
+            commodity_id = int(item[0])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if commodity_id in seen:
+            continue
+        seen.add(commodity_id)
+        commodity_pairs.append(
+            (commodity_id, str(item[1] if len(item) > 1 else ""))
+        )
+
+    settlement_keys = ("cash", "tomorrow", "day_after")
+    matrix: dict[int, dict[str, dict]] = {}
+    for commodity_id, _name in commodity_pairs:
+        matrix[commodity_id] = {
+            key: {
+                "buy_base_toman": None,
+                "sell_base_toman": None,
+                "source": "unavailable",
+                "regime": "unavailable",
+            }
+            for key in settlement_keys
+        }
+    if not commodity_pairs:
+        return matrix
+
+    commodity_ids = [commodity_id for commodity_id, _name in commodity_pairs]
+    stmt = select(
+        Offer.commodity_id,
+        Offer.offer_type,
+        Offer.price,
+        Offer.settlement_type,
+    ).where(
+        Offer.status == OfferStatus.ACTIVE,
+        Offer.settlement_type.in_([SettlementType.CASH, SettlementType.TOMORROW]),
+        Offer.expired_at.is_(None),
+        Offer.exclude_from_competitive_price.is_(False),
+        Offer.commodity_id.in_(commodity_ids),
+    )
+    rows = (await db.execute(stmt)).all()
+    offer_best: dict[int, dict[str, dict[str, int]]] = {}
+    for row in rows:
+        try:
+            row_len = len(row)
+            commodity_id = int(row[0])
+            offer_type = row[1]
+            price_value = int(row[2])
+            settlement_raw = row[3] if row_len >= 4 else None
+        except (TypeError, ValueError, IndexError):
+            continue
+        if price_value <= 0:
+            continue
+        settlement_key = "cash"
+        if settlement_raw is not None:
+            normalized_settlement = str(
+                getattr(settlement_raw, "value", settlement_raw)
+            ).strip().lower()
+            if normalized_settlement == SettlementType.TOMORROW.value:
+                settlement_key = "tomorrow"
+            elif normalized_settlement == SettlementType.CASH.value:
+                settlement_key = "cash"
+            else:
+                continue
+        normalized_type = str(getattr(offer_type, "value", offer_type)).lower()
+        bucket = offer_best.setdefault(commodity_id, {}).setdefault(
+            settlement_key, {}
+        )
+        if normalized_type == OfferType.SELL.value:
+            existing = bucket.get("sell")
+            if existing is None or price_value < existing:
+                bucket["sell"] = price_value
+        elif normalized_type == OfferType.BUY.value:
+            existing = bucket.get("buy")
+            if existing is None or price_value > existing:
+                bucket["buy"] = price_value
+
+    feed_index: dict[tuple[str, str], dict] = {}
+    try:
+        document = get_cached_storefront_estimator_quotes(now=current_time)
+    except Exception:
+        document = {}
+    for item in document.get("items") or []:
+        if not isinstance(item, dict):
+            continue
+        code = str(item.get("commodity_code") or "").strip().upper()
+        term = str(item.get("settlement_term") or "").strip().upper()
+        if code and term:
+            feed_index[(code, term)] = item
+
+    legacy_snapshot_points: dict[tuple[str, str], dict] | None = None
+
+    def _legacy_point(code: str, term: str) -> dict | None:
+        nonlocal legacy_snapshot_points
+        if legacy_snapshot_points is None:
+            legacy_snapshot_points = {}
+            snapshot = _load_estimator_snapshot(current_time)
+            if isinstance(snapshot, dict):
+                for raw_item in _snapshot_rate_items(snapshot):
+                    item_code = str(raw_item.get("commodity_code") or "").upper()
+                    item_term = str(raw_item.get("settlement_term") or "").upper()
+                    point = _snapshot_item_to_estimator_point(raw_item)
+                    if item_code and item_term and point is not None:
+                        legacy_snapshot_points[(item_code, item_term)] = point
+        return legacy_snapshot_points.get((code, term))
+
+    code_by_name = {
+        _normalize_commodity_name(name): code
+        for code, name in CANONICAL_COMMODITY_NAMES.items()
+    }
+    term_by_key = {
+        "cash": "CASH",
+        "tomorrow": "TOMORROW",
+        "day_after": "DAY_AFTER_TOMORROW",
+    }
+    offer_key_by_term = {
+        "cash": "cash",
+        "tomorrow": "tomorrow",
+        "day_after": None,
+    }
+
+    for commodity_id, name in commodity_pairs:
+        entry_map = matrix[commodity_id]
+        code = code_by_name.get(_normalize_commodity_name(name))
+        for settlement_key in settlement_keys:
+            term = term_by_key[settlement_key]
+            feed_item = feed_index.get((code, term)) if code is not None else None
+            if feed_item is not None:
+                entry_map[settlement_key] = compute_market_maker_base_quote(
+                    commodity_code=code,
+                    buy_offer=feed_item.get("buy_offer"),
+                    sell_offer=feed_item.get("sell_offer"),
+                    latest_trade=feed_item.get("latest_trade"),
+                    estimator_point=feed_item.get("estimator"),
+                    now_utc=current_time,
+                )
+                continue
+
+            offer_key = offer_key_by_term[settlement_key]
+            if offer_key is not None:
+                offer_bucket = offer_best.get(commodity_id, {}).get(offer_key) or {}
+                direct_buy = (
+                    offer_bucket["sell"] * PROJECT_PRICE_UNIT_TOMAN
+                    if "sell" in offer_bucket
+                    else None
+                )
+                direct_sell = (
+                    offer_bucket["buy"] * PROJECT_PRICE_UNIT_TOMAN
+                    if "buy" in offer_bucket
+                    else None
+                )
+                if direct_buy is not None or direct_sell is not None:
+                    entry_map[settlement_key] = {
+                        "buy_base_toman": direct_buy,
+                        "sell_base_toman": direct_sell,
+                        "source": "market_offers",
+                        "regime": "direct_offers",
+                    }
+                    continue
+
+            if code is None:
+                continue
+            estimator_point = _legacy_point(code, term)
+            entry_map[settlement_key] = compute_market_maker_base_quote(
+                commodity_code=code,
+                buy_offer=None,
+                sell_offer=None,
+                latest_trade=None,
+                estimator_point=estimator_point,
+                now_utc=current_time,
+            )
+
+    return matrix
+
+
+
 # ----------------------------------------------------------- pricing board
 
 
@@ -480,10 +717,35 @@ async def build_storefront_price_board(
             (int(cfg.commodity_id), str(getattr(commodity, "name", "") or ""))
         )
 
-    reference_prices = await load_live_market_reference_prices(
+    reference_matrix = await load_live_market_reference_matrix(
         db, commodity_pairs, now=current_time
     )
     effective_commission = _effective_commission_rate(storefront, customer)
+    trading_status = evaluate_storefront_trading_status(storefront, now=current_time)
+    calendar = build_settlement_calendar(storefront, now=current_time)
+    messages = resolve_customer_messages(storefront, customer=customer, now=current_time)
+
+    settlement_rows_spec: list[tuple[str, str, str | None, str | None, str]] = []
+    if calendar.get("cash_visible"):
+        settlement_rows_spec.append(("cash", "نقد", None, None, "نقد"))
+    settlement_rows_spec.append(
+        (
+            "tomorrow",
+            "فردا",
+            calendar["effective_tomorrow"]["weekday"],
+            calendar["effective_tomorrow"]["jalali_date"],
+            calendar["effective_tomorrow"]["label"],
+        )
+    )
+    settlement_rows_spec.append(
+        (
+            "day_after",
+            "پس‌فردا",
+            calendar["effective_day_after"]["weekday"],
+            calendar["effective_day_after"]["jalali_date"],
+            calendar["effective_day_after"]["label"],
+        )
+    )
 
     items: list[dict] = []
     for cfg in configs:
@@ -492,38 +754,8 @@ async def build_storefront_price_board(
         display_name = getattr(cfg, "display_name", None) or getattr(
             commodity, "name", ""
         )
-        reference = reference_prices.get(commodity_id)
+        matrix_entry = reference_matrix.get(commodity_id) or {}
         mode = str(getattr(cfg.pricing_mode, "value", cfg.pricing_mode)).lower()
-
-        buy_quote = _compute_quoted_price(
-            cfg=cfg,
-            side=BrokerOrderSide.BUY.value,
-            commission_rate=effective_commission,
-            reference=reference,
-        )
-        sell_quote = _compute_quoted_price(
-            cfg=cfg,
-            side=BrokerOrderSide.SELL.value,
-            commission_rate=effective_commission,
-            reference=reference,
-        )
-
-        buy_price = buy_quote[1] if buy_quote else None
-        sell_price = sell_quote[1] if sell_quote else None
-
-        if buy_price is not None or sell_price is not None:
-            if mode == StorefrontPricingMode.MANUAL.value:
-                pricing_source = "manual"
-            else:
-                pricing_source = str((reference or {}).get("source", "unavailable"))
-        else:
-            pricing_source = "unavailable"
-
-        if buy_price is not None and sell_price is not None and buy_price < sell_price:
-            # Never expose a loss-making (inverted) two-sided quote.
-            buy_price = None
-            sell_price = None
-            pricing_source = "unavailable"
 
         effective_min, effective_max = _effective_quantity_bounds(cfg, customer)
         bounds_valid = not (
@@ -531,36 +763,111 @@ async def build_storefront_price_board(
             and effective_max is not None
             and effective_min > effective_max
         )
-        if not bounds_valid:
-            buy_price = None
-            sell_price = None
-            pricing_source = "unavailable"
 
-        if pricing_source not in {"manual", "market_offers", "estimator"}:
-            pricing_source = "unavailable"
+        rows: list[dict] = []
+        for (
+            settlement_key,
+            title,
+            weekday,
+            jalali_date,
+            label,
+        ) in settlement_rows_spec:
+            reference = matrix_entry.get(settlement_key)
+            buy_quote = _compute_quoted_price(
+                cfg=cfg,
+                side=BrokerOrderSide.BUY.value,
+                commission_rate=effective_commission,
+                reference=reference,
+            )
+            sell_quote = _compute_quoted_price(
+                cfg=cfg,
+                side=BrokerOrderSide.SELL.value,
+                commission_rate=effective_commission,
+                reference=reference,
+            )
+            buy_price = buy_quote[1] if buy_quote else None
+            sell_price = sell_quote[1] if sell_quote else None
 
+            if buy_price is not None or sell_price is not None:
+                if mode == StorefrontPricingMode.MANUAL.value:
+                    pricing_source = "manual"
+                else:
+                    pricing_source = str(
+                        (reference or {}).get("source", "unavailable")
+                    )
+            else:
+                pricing_source = "unavailable"
+
+            if buy_price is not None and sell_price is not None and buy_price < sell_price:
+                # Never expose a loss-making (inverted) two-sided quote.
+                buy_price = None
+                sell_price = None
+                pricing_source = "unavailable"
+
+            if not bounds_valid:
+                buy_price = None
+                sell_price = None
+                pricing_source = "unavailable"
+
+            if pricing_source not in {"manual", "market_offers", "estimator"}:
+                pricing_source = "unavailable"
+                pricing_regime = "unavailable"
+            elif pricing_source == "manual":
+                pricing_regime = "manual"
+            else:
+                pricing_regime = str((reference or {}).get("regime") or "unavailable")
+
+            rows.append(
+                {
+                    "settlement_type": settlement_key,
+                    "title": title,
+                    "weekday": weekday,
+                    "jalali_date": jalali_date,
+                    "label": label,
+                    "buy_price_toman": buy_price,
+                    "sell_price_toman": sell_price,
+                    "buy_available": buy_price is not None and bounds_valid,
+                    "sell_available": sell_price is not None and bounds_valid,
+                    "pricing_source": pricing_source,
+                    "pricing_regime": pricing_regime,
+                }
+            )
+
+        primary_row = rows[0] if rows else {
+            "buy_price_toman": None,
+            "sell_price_toman": None,
+            "buy_available": False,
+            "sell_available": False,
+            "pricing_source": "unavailable",
+        }
         items.append(
             {
                 "commodity_id": commodity_id,
                 "display_name": display_name,
                 "commodity_name": getattr(commodity, "name", display_name),
-                "buy_price_toman": buy_price,
-                "sell_price_toman": sell_price,
-                "buy_available": buy_price is not None and bounds_valid,
-                "sell_available": sell_price is not None and bounds_valid,
-                "pricing_source": pricing_source,
+                "buy_price_toman": primary_row["buy_price_toman"],
+                "sell_price_toman": primary_row["sell_price_toman"],
+                "buy_available": primary_row["buy_available"],
+                "sell_available": primary_row["sell_available"],
+                "pricing_source": primary_row["pricing_source"],
                 "min_quantity": (
                     float(effective_min) if effective_min is not None else None
                 ),
                 "max_quantity": (
                     float(effective_max) if effective_max is not None else None
                 ),
+                "rows": rows,
             }
         )
 
     return {
-        "is_trading_open": bool(storefront.is_trading_open),
+        "is_trading_open": trading_status["is_open"],
+        "trading_status": trading_status,
         "generated_at": current_time,
+        "refresh_interval_seconds": 60,
+        "market_header_message": messages["market_header_message"],
+        "entry_notice": messages["entry_notice"],
+        "settlement_calendar": calendar,
         "items": items,
     }
 
@@ -679,16 +986,29 @@ async def place_customer_order(
     expected_price_toman: int | None = None,
     idempotency_key: str | None = None,
     customer_note: str | None = None,
+    settlement_type: str = "cash",
     now: datetime | None = None,
 ) -> tuple[BrokerOrder, bool]:
     """Place one customer order with an authoritative server-side quote."""
 
     current_time = _to_utc(now)
 
-    if not bool(storefront.is_active) or not bool(storefront.is_trading_open):
+    trading_status = evaluate_storefront_trading_status(storefront, now=current_time)
+    if not trading_status["is_open"]:
         raise _error(
             "storefront_trading_closed",
-            "معاملات این مجموعه در حال حاضر بسته است.",
+            trading_status["reason_label_fa"]
+            or "معاملات این مجموعه در حال حاضر بسته است.",
+            409,
+        )
+
+    normalized_settlement = normalize_settlement_type(settlement_type)
+    if normalized_settlement == "cash" and not is_cash_settlement_visible(
+        storefront, now=current_time
+    ):
+        raise _error(
+            "cash_settlement_closed",
+            "مهلت ثبت سفارش نقدی امروز به پایان رسیده است.",
             409,
         )
 
@@ -789,12 +1109,14 @@ async def place_customer_order(
     mode = str(getattr(cfg.pricing_mode, "value", cfg.pricing_mode)).lower()
     if mode != StorefrontPricingMode.MANUAL.value:
         commodity = getattr(cfg, "commodity", None)
-        references = await load_live_market_reference_prices(
+        reference_matrix = await load_live_market_reference_matrix(
             db,
             [(normalized_commodity_id, str(getattr(commodity, "name", "") or ""))],
             now=current_time,
         )
-        reference = references.get(normalized_commodity_id)
+        reference = (reference_matrix.get(normalized_commodity_id) or {}).get(
+            normalized_settlement
+        )
 
     effective_commission = _effective_commission_rate(storefront, customer)
     buy_quote = _compute_quoted_price(
@@ -869,6 +1191,13 @@ async def place_customer_order(
         or getattr(commodity, "name", "")
         or f"کالا {normalized_commodity_id}"
     )
+    settlement_calendar = build_settlement_calendar(storefront, now=current_time)
+    if normalized_settlement == "cash":
+        settlement_label_snapshot = "نقد"
+    elif normalized_settlement == "tomorrow":
+        settlement_label_snapshot = settlement_calendar["effective_tomorrow"]["label"]
+    else:
+        settlement_label_snapshot = settlement_calendar["effective_day_after"]["label"]
 
     order = BrokerOrder(
         order_public_id=generate_broker_order_public_id(),
@@ -883,6 +1212,8 @@ async def place_customer_order(
         commission_rate_snapshot=Decimal(effective_commission).quantize(
             Decimal("0.01")
         ),
+        settlement_type=normalized_settlement,
+        settlement_label_snapshot=str(settlement_label_snapshot)[:120],
         total_amount_toman=int(total_amount_toman),
         status=status,
         idempotency_key=normalized_key,
@@ -1121,6 +1452,7 @@ __all__ = [
     "get_customer_receipt_message",
     "list_customer_chat_messages",
     "list_customer_orders",
+    "load_live_market_reference_matrix",
     "load_live_market_reference_prices",
     "place_customer_order",
     "sanitize_customer_chat_text",

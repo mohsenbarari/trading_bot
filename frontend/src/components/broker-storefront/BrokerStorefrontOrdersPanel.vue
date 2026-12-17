@@ -157,6 +157,13 @@ function sideLabel(order: BrokerOrder): string {
   return order.side === 'buy' ? 'خرید از شما' : 'فروش به شما'
 }
 
+function settlementLabel(order: BrokerOrder): string {
+  if (order.settlement_label_snapshot) return order.settlement_label_snapshot
+  if (order.settlement_type === 'tomorrow') return 'فردا'
+  if (order.settlement_type === 'day_after') return 'پس‌فردا'
+  return 'نقد'
+}
+
 function setActionError(orderId: number, message: string | null) {
   const next = { ...actionErrors.value }
   if (message) next[orderId] = message
@@ -351,6 +358,9 @@ function handleSoundToggle() {
             <span v-if="order.customer_mobile" dir="ltr">{{ order.customer_mobile }}</span>
           </div>
           <div class="broker-orders__badges">
+            <AppStatusBadge tone="neutral" data-testid="order-settlement-badge">
+              {{ settlementLabel(order) }}
+            </AppStatusBadge>
             <AppStatusBadge :tone="order.side === 'buy' ? 'success' : 'danger'">
               {{ sideLabel(order) }}
             </AppStatusBadge>

@@ -10,6 +10,7 @@ import OrdersHistoryView from './components/OrdersHistoryView.vue'
 import ChatReceiptView from './components/ChatReceiptView.vue'
 import ContactInfoView from './components/ContactInfoView.vue'
 import StorefrontPwaInstallCard from './components/StorefrontPwaInstallCard.vue'
+import StorefrontEntryNoticeModal from './components/StorefrontEntryNoticeModal.vue'
 import { applyStorefrontTheme } from './utils/theme'
 import { useStorefrontPwaInstall } from './utils/pwaInstall'
 import {
@@ -31,6 +32,8 @@ import {
   type OrderSide,
   type PriceBoardItem,
   type PriceBoardResponse,
+  type PriceBoardSettlementRow,
+  type SettlementType,
   type StorefrontChatMessage,
   type StorefrontCustomer,
   type StorefrontOrder,
@@ -52,7 +55,7 @@ type TabKey = 'prices' | 'orders' | 'chat' | 'contact'
 type StatusKind = 'apex' | 'not_found' | 'suspended' | 'error'
 
 const PAGE_SIZE = 50
-const FALLBACK_POLL_MS = 20_000
+const FALLBACK_POLL_MS = 60_000
 
 const injectedBootstrap = readInjectedBootstrap()
 let usedInitialInjectedBootstrap = Boolean(injectedBootstrap)
@@ -84,6 +87,9 @@ const sheetOpen = ref(false)
 const sheetCommodityId = ref<number | null>(null)
 const sheetFallbackItem = ref<PriceBoardItem | null>(null)
 const sheetSide = ref<OrderSide>('buy')
+const sheetSettlementType = ref<SettlementType>('cash')
+const sheetSettlementLabel = ref('نقد')
+const acceptedNoticeHash = ref<string | null>(null)
 const logoutDialog = ref(false)
 const wsState = ref<StorefrontWsState>('idle')
 const sheetRef = ref<InstanceType<typeof OrderSheetModal> | null>(null)
@@ -132,6 +138,24 @@ const relatedOrder = computed<StorefrontOrder | null>(() => {
   if (relatedOrderId.value === null) return null
   return orders.value.find((order) => order.id === relatedOrderId.value) ?? null
 })
+const activeEntryNotice = computed(
+  () => prices.value?.entry_notice ?? customer.value?.entry_notice ?? storefront.value?.entry_notice ?? null,
+)
+const entryNoticeAccepted = computed(
+  () =>
+    Boolean(
+      activeEntryNotice.value &&
+        acceptedNoticeHash.value === activeEntryNotice.value.notice_version_hash,
+    ),
+)
+const blockingEntryNoticeOpen = computed(
+  () => Boolean(customer.value && activeEntryNotice.value && !entryNoticeAccepted.value),
+)
+const entryNoticeGateClosed = computed(
+  () =>
+    Boolean(customer.value) &&
+    (blockingEntryNoticeOpen.value || (!activeEntryNotice.value && loading.prices)),
+)
 
 function looksLikeApexHost(): boolean {
   if (typeof window === 'undefined') return false
@@ -153,6 +177,7 @@ function handleStorefrontUnavailable(): void {
 function handleSessionExpired(reason?: string): void {
   sessionNotice.value = reason || 'نشست شما منقضی شده است؛ لطفاً دوباره وارد شوید.'
   customer.value = null
+  acceptedNoticeHash.value = null
   sessionChecked.value = true
   unreadChat.value = false
   chatLoaded.value = false
@@ -307,6 +332,7 @@ async function restoreSession(): Promise<void> {
       clearSessionTokens()
     }
     customer.value = null
+    acceptedNoticeHash.value = null
     sessionChecked.value = true
   }
 }
@@ -352,6 +378,7 @@ async function boot(): Promise<void> {
 }
 
 async function handleAuthenticated(auth: AuthTokenResponse): Promise<void> {
+  acceptedNoticeHash.value = null
   customer.value = auth.customer
   sessionChecked.value = true
   sessionNotice.value = ''
@@ -500,11 +527,23 @@ function handleWsEvent(event: StorefrontWsEvent): void {
   }
 }
 
-function openSheet(item: PriceBoardItem, side: OrderSide): void {
+function openSheet(
+  item: PriceBoardItem,
+  row: PriceBoardSettlementRow,
+  side: OrderSide,
+): void {
   sheetCommodityId.value = item.commodity_id
   sheetFallbackItem.value = item
   sheetSide.value = side
+  sheetSettlementType.value = row.settlement_type
+  sheetSettlementLabel.value = row.title || 'نقد'
   sheetOpen.value = true
+}
+
+function confirmEntryNotice(): void {
+  if (activeEntryNotice.value) {
+    acceptedNoticeHash.value = activeEntryNotice.value.notice_version_hash
+  }
 }
 
 function closeSheet(): void {
@@ -571,6 +610,7 @@ async function confirmLogout(): Promise<void> {
   logoutDialog.value = false
   await apiLogout()
   customer.value = null
+  acceptedNoticeHash.value = null
   sessionChecked.value = true
   sessionNotice.value = ''
   unreadChat.value = false
@@ -688,7 +728,7 @@ onBeforeUnmount(() => {
           placement="banner"
         />
         <PricesBoardView
-          v-if="activeTab === 'prices'"
+          v-if="activeTab === 'prices' && !entryNoticeGateClosed"
           :prices="prices"
           :customer="customer"
           :loading="loading.prices"
@@ -775,11 +815,21 @@ onBeforeUnmount(() => {
       </div>
     </nav>
 
+    <StorefrontEntryNoticeModal
+      v-if="customer && activeEntryNotice"
+      :open="blockingEntryNoticeOpen"
+      :brand-name="brandName"
+      :entry-notice="activeEntryNotice"
+      @confirm="confirmEntryNotice"
+    />
+
     <OrderSheetModal
       ref="sheetRef"
       :open="sheetOpen"
       :item="sheetItem"
       :side="sheetSide"
+      :settlement-type="sheetSettlementType"
+      :settlement-label="sheetSettlementLabel"
       :customer="customer"
       :is-trading-open="isTradingOpen"
       @close="closeSheet"

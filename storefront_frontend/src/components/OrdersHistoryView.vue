@@ -4,7 +4,6 @@ import { MessageSquare, RefreshCw } from 'lucide-vue-next'
 import {
   formatCountdown,
   formatDateTime,
-  formatPercent,
   formatQuantity,
   formatToman,
   type CountdownResult,
@@ -44,6 +43,13 @@ function statusPillClass(status: string): string {
   if (tone === 'warning') return 'sf-pill--warning'
   if (tone === 'danger') return 'sf-pill--sell'
   return 'sf-pill--closed'
+}
+
+function settlementLabel(order: StorefrontOrder): string {
+  if (order.settlement_label_snapshot) return order.settlement_label_snapshot
+  if (order.settlement_type === 'tomorrow') return 'فردا'
+  if (order.settlement_type === 'day_after') return 'پس‌فردا'
+  return 'نقد'
 }
 
 const countdownByOrderId = computed(() => {
@@ -119,10 +125,13 @@ onBeforeUnmount(() => {
     <div v-else class="sf-list" style="margin-top: 14px">
       <article v-for="order in orders" :key="order.id" class="sf-card">
         <div class="sf-order-head">
-          <div style="display: flex; align-items: center; gap: 8px">
+          <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
             <span class="sf-order-id" dir="ltr">{{ order.order_public_id }}</span>
             <span class="sf-pill" :class="order.side === 'buy' ? 'sf-pill--buy' : 'sf-pill--sell'">
               {{ sideLabel(order.side) }}
+            </span>
+            <span class="sf-pill sf-pill--warning" data-testid="order-settlement-pill">
+              {{ settlementLabel(order) }}
             </span>
           </div>
           <span class="sf-pill" :class="statusPillClass(order.status)">
@@ -142,10 +151,6 @@ onBeforeUnmount(() => {
           <div>
             <dt>قیمت واحد</dt>
             <dd class="tabular-nums">{{ formatToman(order.quoted_price_toman) }}</dd>
-          </div>
-          <div>
-            <dt>کمیسیون</dt>
-            <dd class="tabular-nums">{{ formatPercent(order.commission_rate_snapshot) }}</dd>
           </div>
           <div>
             <dt>مبلغ کل</dt>

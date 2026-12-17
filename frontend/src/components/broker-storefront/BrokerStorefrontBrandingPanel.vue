@@ -22,6 +22,7 @@ import {
   type StorefrontOrderApprovalMode,
   type StorefrontUpdatePayload,
 } from '../../services/brokerStorefrontApi'
+import { normalizeAsciiDigits } from '../../utils/digits'
 
 const props = defineProps<{
   mode: 'create' | 'edit'
@@ -51,6 +52,62 @@ const APPROVAL_OPTIONS = [
   { value: 'auto_approve', label: 'تأیید خودکار سفارش‌ها' },
 ]
 
+const WEEKDAY_DAYS = [
+  { token: 'sat', label: 'شنبه' },
+  { token: 'sun', label: 'یکشنبه' },
+  { token: 'mon', label: 'دوشنبه' },
+  { token: 'tue', label: 'سه‌شنبه' },
+  { token: 'wed', label: 'چهارشنبه' },
+  { token: 'thu', label: 'پنج‌شنبه' },
+  { token: 'fri', label: 'جمعه' },
+] as const
+
+const DEFAULT_TRADING_DAYS = 'sat,sun,mon,tue,wed,thu'
+
+const WEEKDAY_SELECT_OPTIONS = [
+  { value: '', label: 'پیش‌فرض سیستم' },
+  ...WEEKDAY_DAYS.map((day) => ({ value: day.label, label: day.label })),
+]
+const WEEKDAY_TOKENS = WEEKDAY_DAYS.map((day) => day.token)
+
+function normalizeTradingDayTokens(rawValue: string | null | undefined): string[] {
+  const selected = new Set(
+    (rawValue || DEFAULT_TRADING_DAYS)
+      .split(',')
+      .map((token) => token.trim().toLowerCase())
+      .filter((token): token is (typeof WEEKDAY_TOKENS)[number] =>
+        (WEEKDAY_TOKENS as readonly string[]).includes(token),
+      ),
+  )
+  if (!selected.size) selected.add('sat')
+  return WEEKDAY_TOKENS.filter((token) => selected.has(token))
+}
+
+function parseHhmm(value: string): string | null {
+  const cleaned = normalizeAsciiDigits(value).trim()
+  const match = /^(\d{1,2}):(\d{2})$/.exec(cleaned)
+  if (!match) return null
+  const hour = Number(match[1])
+  const minute = Number(match[2])
+  if (!Number.isInteger(hour) || !Number.isInteger(minute)) return null
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return null
+  return `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`
+}
+
+function normalizeJalaliDate(value: string): string | null {
+  const cleaned = normalizeAsciiDigits(value).trim()
+  if (!cleaned) return null
+  const match = /^(\d{4})[/-](\d{2})[/-](\d{2})$/.exec(cleaned)
+  if (!match) return null
+  const year = Number(match[1])
+  const month = Number(match[2])
+  const day = Number(match[3])
+  if (year < 1300 || year > 1500 || month < 1 || month > 12 || day < 1 || day > 31) {
+    return null
+  }
+  return `${match[1]}/${match[2]}/${match[3]}`
+}
+
 const subdomain = ref(props.storefront?.subdomain ?? '')
 const brandName = ref(props.storefront?.brand_name ?? '')
 const primaryColor = ref(props.storefront?.primary_color || '#8C5A00')
@@ -63,6 +120,17 @@ const orderApprovalMode = ref<StorefrontOrderApprovalMode>(
 )
 const orderTimeoutSeconds = ref(String(props.storefront?.order_timeout_seconds ?? 60))
 const defaultCommissionRate = ref(String(props.storefront?.default_commission_rate ?? 0))
+const scheduleEnabled = ref(Boolean(props.storefront?.trading_schedule_enabled))
+const tradingDays = ref<string[]>(normalizeTradingDayTokens(props.storefront?.trading_days))
+const tradingOpenTime = ref(props.storefront?.trading_open_time ?? '')
+const tradingCloseTime = ref(props.storefront?.trading_close_time ?? '')
+const cashCutoffTime = ref(props.storefront?.cash_cutoff_time ?? '')
+const tomorrowWeekdayOverride = ref(props.storefront?.tomorrow_weekday_override ?? '')
+const tomorrowDateOverride = ref(props.storefront?.tomorrow_date_override ?? '')
+const dayAfterWeekdayOverride = ref(props.storefront?.day_after_weekday_override ?? '')
+const dayAfterDateOverride = ref(props.storefront?.day_after_date_override ?? '')
+const marketHeaderMessage = ref(props.storefront?.market_header_message ?? '')
+const entryNoticeMessage = ref(props.storefront?.entry_notice_message ?? '')
 
 const availability = ref({
   valid: props.mode === 'edit',
@@ -123,6 +191,65 @@ const commissionError = computed(() => {
   return null
 })
 
+const tradingDaysError = computed(() =>
+  tradingDays.value.length === 0 ? 'حداقل یک روز مجاز معامله باید انتخاب شود.' : null,
+)
+
+const tradingHoursError = computed(() => {
+  if (!scheduleEnabled.value) return null
+  if (!tradingOpenTime.value.trim() || !tradingCloseTime.value.trim()) {
+    return 'در صورت فعال بودن زمان‌بندی، ساعت شروع و پایان معاملات الزامی است.'
+  }
+  const open = parseHhmm(tradingOpenTime.value)
+  const close = parseHhmm(tradingCloseTime.value)
+  if (!open || !close) return 'ساعت باید در قالب HH:MM باشد (مثلاً 09:00).'
+  if (open >= close) return 'ساعت شروع معاملات باید قبل از ساعت پایان باشد.'
+  return null
+})
+
+const cashCutoffError = computed(() => {
+  const value = cashCutoffTime.value.trim()
+  if (!value) return null
+  return parseHhmm(value) ? null : 'ساعت باید در قالب HH:MM باشد (مثلاً 15:00).'
+})
+
+const tomorrowDateError = computed(() => {
+  const value = tomorrowDateOverride.value.trim()
+  if (!value) return null
+  return normalizeJalaliDate(value) ? null : 'تاریخ باید در قالب YYYY/MM/DD باشد (مثلاً 1405/09/27).'
+})
+
+const dayAfterDateError = computed(() => {
+  const value = dayAfterDateOverride.value.trim()
+  if (!value) return null
+  return normalizeJalaliDate(value) ? null : 'تاریخ باید در قالب YYYY/MM/DD باشد (مثلاً 1405/09/28).'
+})
+
+const suggestedTomorrowLabel = computed(
+  () => props.storefront?.settlement_calendar?.suggested_tomorrow?.label ?? '',
+)
+const suggestedDayAfterLabel = computed(
+  () => props.storefront?.settlement_calendar?.suggested_day_after?.label ?? '',
+)
+
+function toggleTradingDay(token: string) {
+  const current = tradingDays.value
+  if (current.includes(token)) {
+    if (current.length <= 1) return
+    tradingDays.value = current.filter((item) => item !== token)
+    return
+  }
+  const selected = new Set([...current, token])
+  tradingDays.value = WEEKDAY_TOKENS.filter((item) => selected.has(item))
+}
+
+function resetSettlementOverrides() {
+  tomorrowWeekdayOverride.value = ''
+  tomorrowDateOverride.value = ''
+  dayAfterWeekdayOverride.value = ''
+  dayAfterDateOverride.value = ''
+}
+
 const subdomainChanged = computed(() => {
   const current = props.storefront?.subdomain?.trim().toLowerCase() ?? ''
   return subdomain.value.trim().toLowerCase() !== current
@@ -155,6 +282,17 @@ function syncFromStorefront(storefront: BrokerStorefront | null | undefined) {
   orderApprovalMode.value = storefront.order_approval_mode
   orderTimeoutSeconds.value = String(storefront.order_timeout_seconds)
   defaultCommissionRate.value = String(storefront.default_commission_rate)
+  scheduleEnabled.value = Boolean(storefront.trading_schedule_enabled)
+  tradingDays.value = normalizeTradingDayTokens(storefront.trading_days)
+  tradingOpenTime.value = storefront.trading_open_time ?? ''
+  tradingCloseTime.value = storefront.trading_close_time ?? ''
+  cashCutoffTime.value = storefront.cash_cutoff_time ?? ''
+  tomorrowWeekdayOverride.value = storefront.tomorrow_weekday_override ?? ''
+  tomorrowDateOverride.value = storefront.tomorrow_date_override ?? ''
+  dayAfterWeekdayOverride.value = storefront.day_after_weekday_override ?? ''
+  dayAfterDateOverride.value = storefront.day_after_date_override ?? ''
+  marketHeaderMessage.value = storefront.market_header_message ?? ''
+  entryNoticeMessage.value = storefront.entry_notice_message ?? ''
 }
 
 watch(
@@ -341,6 +479,17 @@ function buildUpdatePayload(): StorefrontUpdatePayload {
   payload.order_approval_mode = orderApprovalMode.value
   payload.order_timeout_seconds = Number(orderTimeoutSeconds.value) || 60
   payload.default_commission_rate = Number(defaultCommissionRate.value) || 0
+  payload.trading_schedule_enabled = scheduleEnabled.value
+  payload.trading_days = tradingDays.value.join(',')
+  payload.trading_open_time = parseHhmm(tradingOpenTime.value)
+  payload.trading_close_time = parseHhmm(tradingCloseTime.value)
+  payload.cash_cutoff_time = parseHhmm(cashCutoffTime.value)
+  payload.tomorrow_weekday_override = tomorrowWeekdayOverride.value || null
+  payload.tomorrow_date_override = normalizeJalaliDate(tomorrowDateOverride.value)
+  payload.day_after_weekday_override = dayAfterWeekdayOverride.value || null
+  payload.day_after_date_override = normalizeJalaliDate(dayAfterDateOverride.value)
+  payload.market_header_message = marketHeaderMessage.value.trim() || null
+  payload.entry_notice_message = entryNoticeMessage.value.trim() || null
   return payload
 }
 
@@ -360,6 +509,26 @@ async function handleSubmit() {
   }
   if (commissionError.value) {
     saveError.value = commissionError.value
+    return
+  }
+  if (tradingDaysError.value) {
+    saveError.value = tradingDaysError.value
+    return
+  }
+  if (tradingHoursError.value) {
+    saveError.value = tradingHoursError.value
+    return
+  }
+  if (cashCutoffError.value) {
+    saveError.value = cashCutoffError.value
+    return
+  }
+  if (tomorrowDateError.value) {
+    saveError.value = tomorrowDateError.value
+    return
+  }
+  if (dayAfterDateError.value) {
+    saveError.value = dayAfterDateError.value
     return
   }
   if (!subdomainReady.value) {
@@ -635,6 +804,210 @@ onBeforeUnmount(() => {
       </div>
     </AppSectionCard>
 
+    <AppSectionCard
+      v-if="isEdit"
+      title="زمان‌بندی و ساعت کار معاملات"
+      description="روزها و ساعت‌های مجاز ثبت سفارش را به وقت تهران تعیین کنید."
+    >
+      <div class="branding-panel__fields">
+        <AppSwitch
+          :model-value="scheduleEnabled"
+          label="اعمال خودکار روزها و ساعات معامله"
+          description="وقتی فعال باشد، پذیرش سفارش فقط در روزها و ساعت‌های انتخاب‌شده باز است."
+          data-testid="trading-schedule-enabled"
+          @update:model-value="scheduleEnabled = $event"
+        />
+
+        <AppFormField
+          label="روزهای مجاز معامله"
+          hint="حداقل یک روز را انتخاب کنید."
+          :error="tradingDaysError ?? undefined"
+        >
+          <div class="branding-panel__days" role="group" aria-label="روزهای مجاز معامله">
+            <button
+              v-for="day in WEEKDAY_DAYS"
+              :key="day.token"
+              type="button"
+              class="branding-panel__day"
+              :class="{ 'is-active': tradingDays.includes(day.token) }"
+              :aria-pressed="tradingDays.includes(day.token)"
+              :data-testid="`trading-day-${day.token}`"
+              @click="toggleTradingDay(day.token)"
+            >
+              {{ day.label }}
+            </button>
+          </div>
+        </AppFormField>
+
+        <div class="branding-panel__time-row">
+          <AppFormField label="ساعت شروع معاملات" hint="قالب ۲۴ ساعته HH:MM، مثال: 09:00">
+            <AppInput
+              dir="ltr"
+              inputmode="numeric"
+              maxlength="5"
+              placeholder="09:00"
+              data-testid="trading-open-time"
+              :invalid="Boolean(scheduleEnabled && tradingHoursError)"
+              :model-value="tradingOpenTime"
+              @update:model-value="tradingOpenTime = String($event)"
+            />
+          </AppFormField>
+          <AppFormField label="ساعت پایان معاملات" hint="قالب ۲۴ ساعته HH:MM، مثال: 17:00">
+            <AppInput
+              dir="ltr"
+              inputmode="numeric"
+              maxlength="5"
+              placeholder="17:00"
+              data-testid="trading-close-time"
+              :invalid="Boolean(scheduleEnabled && tradingHoursError)"
+              :model-value="tradingCloseTime"
+              @update:model-value="tradingCloseTime = String($event)"
+            />
+          </AppFormField>
+        </div>
+        <p
+          v-if="scheduleEnabled && tradingHoursError"
+          class="branding-panel__error"
+          role="alert"
+          data-testid="trading-hours-error"
+        >
+          {{ tradingHoursError }}
+        </p>
+      </div>
+    </AppSectionCard>
+
+    <AppSectionCard
+      v-if="isEdit"
+      title="ساعت معامله نقدی و تقویم تسویه (فردا / پس‌فردا)"
+      description="محدودیت ردیف نقد و تاریخ‌های تسویه فعال را تنظیم کنید."
+    >
+      <div class="branding-panel__fields">
+        <AppFormField
+          label="ساعت پایان ردیف نقد"
+          hint="پس از این ساعت به وقت تهران، ردیف «نقد» از تابلوی مشتریان حذف می‌شود. خالی بگذارید تا محدودیتی اعمال نشود."
+          :error="cashCutoffError ?? undefined"
+        >
+          <AppInput
+            dir="ltr"
+            inputmode="numeric"
+            maxlength="5"
+            placeholder="15:00"
+            data-testid="cash-cutoff-time"
+            :invalid="Boolean(cashCutoffError)"
+            :model-value="cashCutoffTime"
+            @update:model-value="cashCutoffTime = String($event)"
+          />
+        </AppFormField>
+
+        <div class="branding-panel__suggestion" data-testid="settlement-suggestion">
+          <div class="branding-panel__suggestion-copy">
+            <strong>پیشنهاد خودکار سیستم</strong>
+            <span>فردا: {{ suggestedTomorrowLabel || '—' }}</span>
+            <span>پس‌فردا: {{ suggestedDayAfterLabel || '—' }}</span>
+          </div>
+          <AppButton
+            type="button"
+            size="sm"
+            variant="tonal"
+            data-testid="reset-settlement-overrides"
+            @click="resetSettlementOverrides"
+          >
+            اعمال پیشنهاد خودکار سیستم
+          </AppButton>
+        </div>
+
+        <div class="branding-panel__settlement-grid">
+          <div class="branding-panel__settlement-col">
+            <h4>فردا</h4>
+            <AppFormField label="روز هفته فردا">
+              <AppSelect
+                :model-value="tomorrowWeekdayOverride"
+                :options="WEEKDAY_SELECT_OPTIONS"
+                data-testid="tomorrow-weekday-override"
+                @update:model-value="tomorrowWeekdayOverride = String($event)"
+              />
+            </AppFormField>
+            <AppFormField
+              label="تاریخ فردا (شمسی)"
+              hint="در صورت خالی بودن، تاریخ پیشنهادی سیستم اعمال می‌شود."
+              :error="tomorrowDateError ?? undefined"
+            >
+              <AppInput
+                dir="ltr"
+                maxlength="10"
+                placeholder="1405/09/27"
+                data-testid="tomorrow-date-override"
+                :invalid="Boolean(tomorrowDateError)"
+                :model-value="tomorrowDateOverride"
+                @update:model-value="tomorrowDateOverride = String($event)"
+              />
+            </AppFormField>
+          </div>
+
+          <div class="branding-panel__settlement-col">
+            <h4>پس‌فردا</h4>
+            <AppFormField label="روز هفته پس‌فردا">
+              <AppSelect
+                :model-value="dayAfterWeekdayOverride"
+                :options="WEEKDAY_SELECT_OPTIONS"
+                data-testid="day-after-weekday-override"
+                @update:model-value="dayAfterWeekdayOverride = String($event)"
+              />
+            </AppFormField>
+            <AppFormField
+              label="تاریخ پس‌فردا (شمسی)"
+              hint="در صورت خالی بودن، تاریخ پیشنهادی سیستم اعمال می‌شود."
+              :error="dayAfterDateError ?? undefined"
+            >
+              <AppInput
+                dir="ltr"
+                maxlength="10"
+                placeholder="1405/09/28"
+                data-testid="day-after-date-override"
+                :invalid="Boolean(dayAfterDateError)"
+                :model-value="dayAfterDateOverride"
+                @update:model-value="dayAfterDateOverride = String($event)"
+              />
+            </AppFormField>
+          </div>
+        </div>
+      </div>
+    </AppSectionCard>
+
+    <AppSectionCard
+      v-if="isEdit"
+      title="پیام هدر بازار و پنجره اطلاعیه ورود"
+      description="این پیام‌ها برای همه مشتریان پیش‌فرض هستند و می‌توانید در تب «مشتریان» برای هر مشتری پیام اختصاصی تعیین کنید."
+    >
+      <div class="branding-panel__fields">
+        <AppFormField
+          label="پیام سربرگ صفحه بازار"
+          hint="اختیاری؛ حداکثر ۵۰۰ کاراکتر؛ در بالای صفحه بازار همه مشتریان نمایش داده می‌شود."
+        >
+          <AppTextarea
+            rows="3"
+            maxlength="500"
+            data-testid="market-header-message"
+            :model-value="marketHeaderMessage"
+            @update:model-value="marketHeaderMessage = String($event)"
+          />
+        </AppFormField>
+
+        <AppFormField
+          label="متن پنجره ورود مشتریان"
+          hint="اختیاری؛ حداکثر ۱۰۰۰ کاراکتر؛ همراه با تاریخ‌های فردا و پس‌فردا نمایش داده می‌شود و تا تأیید مشتری، مشاهده بازار را مسدود می‌کند."
+        >
+          <AppTextarea
+            rows="4"
+            maxlength="1000"
+            data-testid="entry-notice-message"
+            :model-value="entryNoticeMessage"
+            @update:model-value="entryNoticeMessage = String($event)"
+          />
+        </AppFormField>
+      </div>
+    </AppSectionCard>
+
     <p v-if="saveError" class="branding-panel__error" role="alert" data-testid="branding-error">
       {{ saveError }}
     </p>
@@ -679,6 +1052,89 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: 1rem;
+}
+
+.branding-panel__days {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.branding-panel__day {
+  min-block-size: 40px;
+  padding: 0.35rem 0.75rem;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--md-sys-color-surface-container-lowest);
+  color: var(--md-sys-color-on-surface-variant);
+  font-family: inherit;
+  font-size: var(--md-sys-typescale-label-medium-size);
+  font-weight: 600;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+}
+
+.branding-panel__day.is-active {
+  border-color: transparent;
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
+  font-weight: 700;
+}
+
+.branding-panel__day:focus-visible {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: 2px;
+}
+
+.branding-panel__time-row,
+.branding-panel__settlement-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 0.75rem;
+}
+
+.branding-panel__settlement-col {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 0.75rem;
+  padding: 0.75rem;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-medium);
+  background: var(--md-sys-color-surface-container-lowest);
+}
+
+.branding-panel__settlement-col h4 {
+  margin: 0;
+  color: var(--md-sys-color-on-surface);
+  font-size: var(--md-sys-typescale-title-small-size);
+}
+
+.branding-panel__suggestion {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  padding: 0.7rem 0.8rem;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-medium);
+  background: var(--md-sys-color-surface-container-lowest);
+}
+
+.branding-panel__suggestion-copy {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 0.2rem;
+  color: var(--md-sys-color-on-surface-variant);
+  font-size: var(--md-sys-typescale-body-small-size);
+}
+
+.branding-panel__suggestion-copy strong {
+  color: var(--md-sys-color-on-surface);
+  font-size: var(--md-sys-typescale-label-large-size);
 }
 
 .branding-panel__color-row {

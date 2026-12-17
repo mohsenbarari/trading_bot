@@ -28,6 +28,7 @@ JOB_TELEGRAM_REGISTRATION_RECONCILIATION = "telegram_registration_reconciliation
 JOB_OTP_SMS_FALLBACK = "otp_sms_fallback"
 JOB_CHANGE_LOG_RETENTION = "change_log_retention"
 JOB_BROKER_ORDER_EXPIRY = "broker_order_expiry"
+JOB_BROKER_STOREFRONT_PRICING_REFRESH = "broker_storefront_pricing_refresh"
 
 REQUIRED_BACKGROUND_JOBS: frozenset[str] = frozenset(
     {
@@ -46,6 +47,7 @@ REQUIRED_BACKGROUND_JOBS: frozenset[str] = frozenset(
         JOB_TELEGRAM_REGISTRATION_RECONCILIATION,
         JOB_OTP_SMS_FALLBACK,
         JOB_BROKER_ORDER_EXPIRY,
+        JOB_BROKER_STOREFRONT_PRICING_REFRESH,
     }
 )
 
@@ -398,6 +400,27 @@ BACKGROUND_JOB_AUTHORITY: dict[str, BackgroundJobAuthorityEntry] = {
         ),
         local_runtime=True,
         side_effects=("broker storefront realtime expiry events",),
+    ),
+    JOB_BROKER_STOREFRONT_PRICING_REFRESH: BackgroundJobAuthorityEntry(
+        job_name=JOB_BROKER_STOREFRONT_PRICING_REFRESH,
+        mutated_tables=(),
+        allowed_servers=(SERVER_IRAN,),
+        authority_rule=(
+            "iran-only broker storefront pricing refresher; loads the fresh "
+            "storefront quotes sidecar into Redis/in-memory cache and broadcasts "
+            "board updates under a distributed lock"
+        ),
+        outage_behavior=(
+            "keep the last in-memory/Redis quotes snapshot; storefront endpoints "
+            "fail closed to fresh coin-rates fallback or unavailable pricing"
+        ),
+        sync_outbox_behavior=(
+            "no-sync runtime cache and realtime broadcast state only; never emits "
+            "product-data outbox rows"
+        ),
+        local_runtime=True,
+        external_state=("redis:storefront:estimator_quotes:v1",),
+        side_effects=("broker storefront realtime board_updated broadcasts",),
     ),
 }
 

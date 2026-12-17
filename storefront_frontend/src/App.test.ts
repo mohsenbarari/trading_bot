@@ -76,6 +76,64 @@ import {
   __resetStorefrontPwaInstallForTests,
 } from './utils/pwaInstall'
 
+const entryNoticeFixture = {
+  message: 'امروز معاملات نقدی تا ساعت ۱۲ ادامه دارد.',
+  tomorrow: { weekday: 'شنبه', jalali_date: '1405/09/28', label: 'فردا — شنبه 1405/09/28' },
+  day_after: { weekday: 'یکشنبه', jalali_date: '1405/09/29', label: 'پس‌فردا — یکشنبه 1405/09/29' },
+  cash_cutoff_time: '12:00',
+  cash_visible: true,
+  notice_version_hash: 'hash-v1',
+}
+
+const tradingStatusFixture = {
+  is_open: true,
+  manual_is_open: true,
+  schedule_enabled: false,
+  trading_days: ['sat', 'sun', 'mon', 'tue', 'wed', 'thu'],
+  trading_open_time: null,
+  trading_close_time: null,
+  reason_code: null,
+  reason_label_fa: 'معاملات باز است.',
+}
+
+const settlementCalendarFixture = {
+  cash_visible: true,
+  cash_cutoff_time: '12:00',
+  effective_tomorrow: {
+    weekday: 'شنبه',
+    jalali_date: '1405/09/28',
+    label: 'فردا — شنبه 1405/09/28',
+  },
+  effective_day_after: {
+    weekday: 'یکشنبه',
+    jalali_date: '1405/09/29',
+    label: 'پس‌فردا — یکشنبه 1405/09/29',
+  },
+}
+
+function boardRow(
+  settlementType: 'cash' | 'tomorrow' | 'day_after',
+  title: string,
+  buyPrice: number,
+  sellPrice: number,
+  weekday: string | null = null,
+  jalaliDate: string | null = null,
+) {
+  return {
+    settlement_type: settlementType,
+    title,
+    weekday,
+    jalali_date: jalaliDate,
+    label: weekday ? `${title} — ${weekday} ${jalaliDate}` : title,
+    buy_price_toman: buyPrice,
+    sell_price_toman: sellPrice,
+    buy_available: true,
+    sell_available: true,
+    pricing_source: 'market_offers',
+    pricing_regime: 'normal',
+  }
+}
+
 const publicInfo = {
   id: 1,
   subdomain: 'ali-gold',
@@ -86,6 +144,10 @@ const publicInfo = {
   contact_address: 'تهران، خیابان ولیعصر',
   welcome_note: 'خوش آمدید',
   is_trading_open: true,
+  trading_status: tradingStatusFixture,
+  settlement_calendar: settlementCalendarFixture,
+  market_header_message: null,
+  entry_notice: entryNoticeFixture,
   order_approval_mode: 'manual_approval',
   order_timeout_seconds: 60,
   version_id: 3,
@@ -101,18 +163,23 @@ const customerFixture = {
   storefront_id: 1,
   full_name: 'مشتری نمونه',
   mobile_number: '09120000007',
-  commission_rate: 0.5,
-  effective_commission_rate: 0.5,
   min_trade_quantity: 1,
   max_trade_quantity: 10,
   max_daily_trades: 5,
   is_active: true,
   trading_restricted_until: null,
   last_login_at: null,
+  market_header_message: null,
+  entry_notice: entryNoticeFixture,
 }
 
 const board = {
   is_trading_open: true,
+  trading_status: tradingStatusFixture,
+  settlement_calendar: settlementCalendarFixture,
+  refresh_interval_seconds: 60,
+  market_header_message: null,
+  entry_notice: entryNoticeFixture,
   generated_at: '2026-12-14T12:00:00+00:00',
   items: [
     {
@@ -126,6 +193,11 @@ const board = {
       pricing_source: 'market_offers',
       min_quantity: 1,
       max_quantity: 5,
+      rows: [
+        boardRow('cash', 'نقد', 10_000_000, 9_900_000),
+        boardRow('tomorrow', 'فردا', 10_100_000, 10_000_000, 'شنبه', '1405/09/28'),
+        boardRow('day_after', 'پس‌فردا', 10_200_000, 10_100_000, 'یکشنبه', '1405/09/29'),
+      ],
     },
   ],
 }
@@ -147,6 +219,14 @@ const chatMessage = {
 
 const originalLocation = window.location
 let wrapper: VueWrapper | null = null
+
+async function confirmEntryNotice(target: VueWrapper): Promise<void> {
+  const button = target.find('[data-testid="entry-notice-confirm"]')
+  if (button.exists()) {
+    await button.trigger('click')
+    await flushPromises()
+  }
+}
 
 function setHostname(hostname: string): void {
   Object.defineProperty(window, 'location', {
@@ -333,9 +413,11 @@ describe('App authenticated lifecycle', () => {
   it('restores the session, loads the price board and connects realtime', async () => {
     wrapper = mount(App)
     await flushPromises()
+    await confirmEntryNotice(wrapper)
 
     expect(wrapper.text()).toContain('طلای ۱۸ عیار')
-    expect(wrapper.text()).toContain('خرید از بنکدار')
+    expect(wrapper.text()).toContain('بخرید')
+    expect(wrapper.text()).toContain('بفروشید')
     expect(wrapper.text()).toContain('میز معاملات باز است')
     expect(api.getPrices).toHaveBeenCalled()
     expect(ws.instances).toHaveLength(1)
@@ -345,6 +427,7 @@ describe('App authenticated lifecycle', () => {
   it('navigates between tabs and flags unread chat messages when off the chat tab', async () => {
     wrapper = mount(App)
     await flushPromises()
+    await confirmEntryNotice(wrapper)
 
     expect(api.getChatMessages).not.toHaveBeenCalled()
 
@@ -467,9 +550,9 @@ describe('App authenticated lifecycle', () => {
         commodity_name_snapshot: 'طلای ۱۸ عیار',
         side: 'buy',
         quantity: 1,
-        base_reference_price_toman: 10_000_000,
         quoted_price_toman: 10_000_000,
-        commission_rate_snapshot: 0.5,
+        settlement_type: 'cash',
+        settlement_label_snapshot: 'نقد',
         total_amount_toman: 10_000_000,
         status: 'pending',
         customer_note: null,
@@ -482,6 +565,7 @@ describe('App authenticated lifecycle', () => {
     ])
     wrapper = mount(App)
     await flushPromises()
+    await confirmEntryNotice(wrapper)
 
     await wrapper.findAll('.sf-nav-item')[1].trigger('click')
     await flushPromises()
@@ -503,7 +587,17 @@ describe('App authenticated lifecycle', () => {
   it('supports order price_changed requotes with idempotency key regeneration', async () => {
     const updatedBoard = {
       ...board,
-      items: [{ ...board.items[0], buy_price_toman: 10_200_000 }],
+      items: [
+        {
+          ...board.items[0],
+          buy_price_toman: 10_200_000,
+          rows: board.items[0].rows.map((row) =>
+            row.settlement_type === 'cash'
+              ? { ...row, buy_price_toman: 10_200_000 }
+              : row,
+          ),
+        },
+      ],
     }
     api.createOrder
       .mockRejectedValueOnce(new StorefrontApiError(409, 'قیمت تغییر کرده است', 'price_changed'))
@@ -515,9 +609,9 @@ describe('App authenticated lifecycle', () => {
         commodity_name_snapshot: 'طلای ۱۸ عیار',
         side: 'buy',
         quantity: 1,
-        base_reference_price_toman: 10_200_000,
         quoted_price_toman: 10_200_000,
-        commission_rate_snapshot: 0.5,
+        settlement_type: 'cash',
+        settlement_label_snapshot: 'نقد',
         total_amount_toman: 10_200_000,
         status: 'pending',
         customer_note: null,
@@ -530,8 +624,9 @@ describe('App authenticated lifecycle', () => {
 
     wrapper = mount(App)
     await flushPromises()
+    await confirmEntryNotice(wrapper)
 
-    await wrapper.find('.sf-btn--buy').trigger('click')
+    await wrapper.find('[data-testid="price-buy-9-cash"]').trigger('click')
     await flushPromises()
 
     api.getPrices.mockResolvedValueOnce(updatedBoard)
@@ -573,6 +668,7 @@ describe('App authenticated lifecycle', () => {
 
     wrapper = mount(App)
     await flushPromises()
+    await confirmEntryNotice(wrapper)
 
     const promptEvent = Object.assign(new Event('beforeinstallprompt'), {
       prompt: vi.fn().mockResolvedValue(undefined),
@@ -593,6 +689,306 @@ describe('App authenticated lifecycle', () => {
     await flushPromises()
 
     expect(revokeSpy).toHaveBeenCalledWith('blob:late-receipt')
+  })
+})
+
+describe('Entry notice gate and settlement board', () => {
+  beforeEach(() => {
+    api.getPublicBootstrap.mockResolvedValue(publicInfo)
+    api.hasSession.mockReturnValue(true)
+    api.getAccessToken.mockReturnValue('access-token')
+    api.getMe.mockResolvedValue(customerFixture)
+  })
+
+  it('blocks the price board behind the entry notice until confirmed and ignores backdrop/Escape', async () => {
+    const customNotice = {
+      ...entryNoticeFixture,
+      message: 'سطر اول اطلاعیه\n<b>خبر مهم</b>',
+    }
+    api.getPrices.mockResolvedValue({ ...board, entry_notice: customNotice })
+
+    wrapper = mount(App)
+    await flushPromises()
+
+    const modal = wrapper.find('[data-testid="entry-notice-modal"]')
+    expect(modal.exists()).toBe(true)
+    expect(modal.attributes('role')).toBe('alertdialog')
+    expect(modal.attributes('aria-modal')).toBe('true')
+    expect(wrapper.find('.sf-board-grid').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="price-buy-9-cash"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('طلای ۱۸ عیار')
+
+    expect(wrapper.get('[data-testid="entry-notice-tomorrow"]').text()).toContain('شنبه')
+    expect(wrapper.get('[data-testid="entry-notice-tomorrow"]').text()).toContain('1405/09/28')
+    expect(wrapper.get('[data-testid="entry-notice-day-after"]').text()).toContain('یکشنبه')
+    expect(wrapper.get('[data-testid="entry-notice-day-after"]').text()).toContain('1405/09/29')
+    expect(wrapper.text()).toContain('مهلت ثبت سفارش نقدی: تا ساعت 12:00')
+
+    const messageEl = wrapper.get('[data-testid="entry-notice-message"]')
+    expect(messageEl.text()).toContain('<b>خبر مهم</b>')
+    expect(messageEl.html()).toContain('&lt;b&gt;خبر مهم&lt;/b&gt;')
+
+    await modal.trigger('click')
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="entry-notice-modal"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="price-buy-9-cash"]').exists()).toBe(false)
+
+    await wrapper.get('[data-testid="entry-notice-confirm"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="entry-notice-modal"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="price-buy-9-cash"]').exists()).toBe(true)
+  })
+
+  it('re-blocks the board when notice_version_hash changes live', async () => {
+    wrapper = mount(App)
+    await flushPromises()
+    await confirmEntryNotice(wrapper)
+    expect(wrapper.find('[data-testid="entry-notice-modal"]').exists()).toBe(false)
+
+    const nextNotice = {
+      ...entryNoticeFixture,
+      message: 'اطلاعیه ویرایش‌شده توسط مدیر',
+      notice_version_hash: 'hash-v2',
+    }
+    api.getPrices.mockResolvedValue({ ...board, entry_notice: nextNotice })
+    ws.instances[0].options.onEvent({
+      event: 'broker_storefront:board_updated',
+      data: {},
+    })
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="entry-notice-modal"]').exists()).toBe(true)
+    expect(wrapper.find('.sf-board-grid').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="entry-notice-message"]').text()).toContain(
+      'اطلاعیه ویرایش‌شده توسط مدیر',
+    )
+
+    await confirmEntryNotice(wrapper)
+    expect(wrapper.find('[data-testid="entry-notice-modal"]').exists()).toBe(false)
+    expect(wrapper.find('.sf-board-grid').exists()).toBe(true)
+  })
+
+  it('renders a custom market_header_message as a plain-text announcement banner', async () => {
+    api.getPrices.mockResolvedValue({
+      ...board,
+      market_header_message: 'خط اول پیام\nخط دوم <b>خام</b>',
+    })
+
+    wrapper = mount(App)
+    await flushPromises()
+    await confirmEntryNotice(wrapper)
+
+    const banner = wrapper.get('[data-testid="market-header-banner"]')
+    expect(banner.text()).toContain('خط اول پیام')
+    expect(banner.text()).toContain('<b>خام</b>')
+    expect(banner.html()).toContain('&lt;b&gt;خام&lt;/b&gt;')
+  })
+
+
+  it('renders the 2-column buy/sell and 3-row cash/tomorrow/day-after settlement board', async () => {
+    wrapper = mount(App)
+    await flushPromises()
+    await confirmEntryNotice(wrapper)
+
+    const headers = wrapper
+      .get('.sf-board-head')
+      .findAll('span')
+      .map((node) => node.text())
+    expect(headers).toEqual(['تسویه', 'بخرید', 'بفروشید'])
+    expect(wrapper.findAll('.sf-board-row')).toHaveLength(3)
+    expect(
+      wrapper.findAll('.sf-board-settlement__title').map((node) => node.text()),
+    ).toEqual(['نقد', 'فردا', 'پس‌فردا'])
+    expect(wrapper.text()).toContain('شنبه 1405/09/28')
+    expect(wrapper.text()).toContain('یکشنبه 1405/09/29')
+    expect(wrapper.get('[data-testid="price-buy-9-cash"]').text()).toContain('تومان')
+    expect(wrapper.get('[data-testid="price-sell-9-tomorrow"]').text()).toContain('تومان')
+    expect(wrapper.text()).toContain('به‌روزرسانی هر ۱ دقیقه')
+  })
+
+  it('omits the cash row when backend rows exclude cash', async () => {
+    api.getPrices.mockResolvedValue({
+      ...board,
+      items: [
+        {
+          ...board.items[0],
+          rows: board.items[0].rows.filter((row) => row.settlement_type !== 'cash'),
+        },
+      ],
+    })
+
+    wrapper = mount(App)
+    await flushPromises()
+    await confirmEntryNotice(wrapper)
+
+    expect(wrapper.find('[data-testid="price-buy-9-cash"]').exists()).toBe(false)
+    expect(wrapper.findAll('.sf-board-row')).toHaveLength(2)
+    expect(
+      wrapper.findAll('.sf-board-settlement__title').map((node) => node.text()),
+    ).toEqual(['فردا', 'پس‌فردا'])
+  })
+
+  it('submits the tapped settlement row type and label', async () => {
+    api.createOrder.mockResolvedValue({
+      id: 111,
+      order_public_id: 'ORD-111',
+      storefront_id: 1,
+      commodity_id: 9,
+      commodity_name_snapshot: 'طلای ۱۸ عیار',
+      side: 'buy',
+      quantity: 2,
+      quoted_price_toman: 10_200_000,
+      settlement_type: 'day_after',
+      settlement_label_snapshot: 'پس‌فردا — یکشنبه 1405/09/29',
+      total_amount_toman: 20_400_000,
+      status: 'pending',
+      customer_note: null,
+      rejection_reason: null,
+      expires_at: new Date(Date.now() + 60_000).toISOString(),
+      decided_at: null,
+      created_at: new Date().toISOString(),
+      version_id: 1,
+    })
+
+    wrapper = mount(App)
+    await flushPromises()
+    await confirmEntryNotice(wrapper)
+
+    await wrapper.get('[data-testid="price-buy-9-day_after"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="sheet-settlement-pill"]').text()).toContain('پس‌فردا')
+    expect(wrapper.get('.sf-modal .sf-bounds').text()).toContain('تسویه: پس‌فردا')
+
+    await wrapper.get('#sf-order-quantity').setValue('2')
+    await wrapper.get('.sf-modal form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(api.createOrder).toHaveBeenCalledWith(
+      expect.objectContaining({
+        commodity_id: 9,
+        side: 'buy',
+        settlement_type: 'day_after',
+        quantity: 2,
+        expected_price_toman: 10_200_000,
+      }),
+    )
+    expect(wrapper.text()).toContain('پس‌فردا — یکشنبه 1405/09/29')
+  })
+
+  it('refreshes the matching settlement row price on 409 price_changed', async () => {
+    api.createOrder
+      .mockRejectedValueOnce(new StorefrontApiError(409, 'قیمت تغییر کرده است', 'price_changed'))
+      .mockResolvedValueOnce({
+        id: 112,
+        order_public_id: 'ORD-112',
+        storefront_id: 1,
+        commodity_id: 9,
+        commodity_name_snapshot: 'طلای ۱۸ عیار',
+        side: 'buy',
+        quantity: 1,
+        quoted_price_toman: 10_300_000,
+        settlement_type: 'day_after',
+        settlement_label_snapshot: 'پس‌فردا — یکشنبه 1405/09/29',
+        total_amount_toman: 10_300_000,
+        status: 'pending',
+        customer_note: null,
+        rejection_reason: null,
+        expires_at: new Date(Date.now() + 60_000).toISOString(),
+        decided_at: null,
+        created_at: new Date().toISOString(),
+        version_id: 1,
+      })
+
+    wrapper = mount(App)
+    await flushPromises()
+    await confirmEntryNotice(wrapper)
+
+    await wrapper.get('[data-testid="price-buy-9-day_after"]').trigger('click')
+    await flushPromises()
+
+    const updatedBoard = {
+      ...board,
+      items: [
+        {
+          ...board.items[0],
+          rows: board.items[0].rows.map((row) =>
+            row.settlement_type === 'day_after'
+              ? { ...row, buy_price_toman: 10_300_000 }
+              : row,
+          ),
+        },
+      ],
+    }
+    api.getPrices.mockResolvedValueOnce(updatedBoard)
+    await wrapper.get('#sf-order-quantity').setValue('1')
+    await wrapper.get('.sf-modal form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(api.createOrder).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).toContain('قیمت تغییر کرده است')
+
+    const confirmButton = wrapper
+      .findAll('.sf-modal button')
+      .find((button) => button.text().includes('تأیید قیمت جدید'))
+    expect(confirmButton).toBeTruthy()
+    await confirmButton!.trigger('click')
+    await flushPromises()
+
+    expect(api.createOrder).toHaveBeenCalledTimes(2)
+    const secondPayload = api.createOrder.mock.calls[1][0]
+    expect(secondPayload.settlement_type).toBe('day_after')
+    expect(secondPayload.expected_price_toman).toBe(10_300_000)
+    expect(wrapper.text()).toContain('ORD-112')
+  })
+
+  it('never shows the word commission across prices, order sheet, orders and contact tabs', async () => {
+    api.getOrders.mockResolvedValue([
+      {
+        id: 121,
+        order_public_id: 'ORD-121',
+        storefront_id: 1,
+        commodity_id: 9,
+        commodity_name_snapshot: 'طلای ۱۸ عیار',
+        side: 'sell',
+        quantity: 2,
+        quoted_price_toman: 10_100_000,
+        settlement_type: 'day_after',
+        settlement_label_snapshot: null,
+        total_amount_toman: 20_200_000,
+        status: 'approved',
+        customer_note: null,
+        rejection_reason: null,
+        expires_at: null,
+        decided_at: null,
+        created_at: new Date().toISOString(),
+        version_id: 1,
+      },
+    ])
+
+    wrapper = mount(App)
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('کمیسیون')
+
+    await confirmEntryNotice(wrapper)
+    expect(wrapper.text()).not.toContain('کمیسیون')
+
+    await wrapper.get('[data-testid="price-buy-9-tomorrow"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.sf-modal').text()).not.toContain('کمیسیون')
+
+    await wrapper.get('.sf-modal .sf-icon-btn').trigger('click')
+    await flushPromises()
+
+    await wrapper.findAll('.sf-nav-item')[1].trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('کمیسیون')
+    expect(wrapper.get('[data-testid="order-settlement-pill"]').text()).toBe('پس‌فردا')
+
+    await wrapper.findAll('.sf-nav-item')[3].trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('کمیسیون')
   })
 })
 
@@ -704,6 +1100,7 @@ describe('PWA install prompt UX', () => {
     api.getMe.mockResolvedValue(customerFixture)
     wrapper = mount(App)
     await flushPromises()
+    await confirmEntryNotice(wrapper)
 
     expect(wrapper.find('.sf-pwa-card--banner').exists()).toBe(true)
     await wrapper.get('[data-testid="sf-pwa-dismiss"]').trigger('click')

@@ -18,6 +18,11 @@ from core.services.broker_storefront_auth import (
     classify_storefront_host,
     resolve_storefront_for_host,
 )
+from core.services.broker_storefront_schedule import (
+    build_settlement_calendar,
+    evaluate_storefront_trading_status,
+    resolve_customer_messages,
+)
 from core.services.broker_storefront_service import (
     DEFAULT_BRAND_PRIMARY_COLOR,
     BrokerStorefrontError,
@@ -208,6 +213,9 @@ def _bootstrap_payload(storefront: BrokerStorefront) -> dict:
     has_logo = bool(getattr(storefront, "logo_file_path", None))
     has_icon_192 = bool(getattr(storefront, "icon_192_file_path", None))
     has_icon_512 = bool(getattr(storefront, "icon_512_file_path", None))
+    trading_status = evaluate_storefront_trading_status(storefront)
+    settlement_calendar = build_settlement_calendar(storefront)
+    messages = resolve_customer_messages(storefront)
     return {
         "storefront": {
             "id": int(getattr(storefront, "id", 0) or 0),
@@ -217,7 +225,11 @@ def _bootstrap_payload(storefront: BrokerStorefront) -> dict:
             "welcome_note": getattr(storefront, "welcome_note", None),
             "contact_phone": getattr(storefront, "contact_phone", None),
             "contact_address": getattr(storefront, "contact_address", None),
-            "is_trading_open": bool(getattr(storefront, "is_trading_open", False)),
+            "is_trading_open": trading_status["is_open"],
+            "trading_status": trading_status,
+            "settlement_calendar": settlement_calendar,
+            "market_header_message": messages["market_header_message"],
+            "entry_notice": messages["entry_notice"],
             "order_approval_mode": str(
                 getattr(
                     getattr(storefront, "order_approval_mode", ""),

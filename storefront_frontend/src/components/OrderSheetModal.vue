@@ -3,7 +3,6 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { CheckCircle2, Clock3, X } from 'lucide-vue-next'
 import {
   formatCountdown,
-  formatPercent,
   formatQuantity,
   formatToman,
   hasExcessQuantityDecimals,
@@ -20,17 +19,26 @@ import {
   type OrderSide,
   type PriceBoardItem,
   type PriceBoardResponse,
+  type SettlementType,
   type StorefrontCustomer,
   type StorefrontOrder,
 } from '../services/storefrontApi'
 
-const props = defineProps<{
-  open: boolean
-  item: PriceBoardItem | null
-  side: OrderSide
-  customer: StorefrontCustomer | null
-  isTradingOpen: boolean
-}>()
+const props = withDefaults(
+  defineProps<{
+    open: boolean
+    item: PriceBoardItem | null
+    side: OrderSide
+    customer: StorefrontCustomer | null
+    isTradingOpen: boolean
+    settlementType?: SettlementType
+    settlementLabel?: string
+  }>(),
+  {
+    settlementType: 'cash',
+    settlementLabel: 'نقد',
+  },
+)
 
 const emit = defineEmits<{
   (event: 'close'): void
@@ -53,18 +61,25 @@ let clockTimer: ReturnType<typeof setInterval> | null = null
 
 const commodityName = computed(() => props.item?.display_name ?? '')
 const quantity = computed(() => parseQuantityInput(quantityInput.value))
+const settlementRow = computed(() => {
+  const rows = props.item?.rows
+  if (!Array.isArray(rows) || rows.length === 0) return null
+  return rows.find((row) => row.settlement_type === props.settlementType) ?? null
+})
 const quotedUnitPrice = computed<number | null>(() => {
   if (!props.item) return null
   if (confirmedPrice.value !== null) return confirmedPrice.value
+  if (settlementRow.value) {
+    return props.side === 'buy'
+      ? settlementRow.value.buy_price_toman
+      : settlementRow.value.sell_price_toman
+  }
   return props.side === 'buy' ? props.item.buy_price_toman : props.item.sell_price_toman
 })
 const totalAmount = computed(() => {
   if (quantity.value === null || quotedUnitPrice.value === null) return null
   return Math.round(quotedUnitPrice.value * quantity.value)
 })
-const commissionRate = computed(
-  () => props.customer?.effective_commission_rate ?? props.customer?.commission_rate ?? null,
-)
 const noteInvalid = computed(
   () => noteInput.value.trim().length > 0 && !isValidCustomerNote(noteInput.value),
 )
@@ -124,7 +139,7 @@ function resetState(): void {
 }
 
 watch(
-  [() => props.open, () => props.item?.commodity_id, () => props.side],
+  [() => props.open, () => props.item?.commodity_id, () => props.side, () => props.settlementType],
   ([open]) => {
     if (open) resetState()
   },
@@ -142,6 +157,7 @@ function intentSignature(): string {
   return [
     props.item?.commodity_id ?? 0,
     props.side,
+    props.settlementType,
     quantity.value ?? '',
     noteInput.value.trim(),
     confirmedPrice.value ?? quotedUnitPrice.value ?? '',
@@ -153,9 +169,18 @@ async function refreshLiveQuote(): Promise<void> {
     emit('prices-updated', board)
     const match = board.items.find((entry) => entry.commodity_id === props.item?.commodity_id)
     if (match) {
+      const row = Array.isArray(match.rows)
+        ? match.rows.find((entry) => entry.settlement_type === props.settlementType)
+        : undefined
       conflict.value = {
         message: conflict.value?.message ?? 'قیمت لحظه‌ای به‌روزرسانی شد.',
-        newPrice: props.side === 'buy' ? match.buy_price_toman : match.sell_price_toman,
+        newPrice: row
+          ? props.side === 'buy'
+            ? row.buy_price_toman
+            : row.sell_price_toman
+          : props.side === 'buy'
+            ? match.buy_price_toman
+            : match.sell_price_toman,
       }
     }
   } catch {
@@ -185,6 +210,7 @@ async function submit(): Promise<void> {
     const order = await createOrder({
       commodity_id: props.item.commodity_id,
       side: props.side,
+      settlement_type: props.settlementType,
       quantity: quantity.value,
       expected_price_toman: expected === null ? undefined : Math.round(expected),
       idempotency_key: idempotencyKey.value,
@@ -290,6 +316,9 @@ defineExpose({ applyOrderUpdate, applyOrderExpired })
           <span class="sf-pill" :class="side === 'buy' ? 'sf-pill--buy' : 'sf-pill--sell'">
             {{ sideLabel(side) }}
           </span>
+          <span class="sf-pill sf-pill--warning" data-testid="sheet-settlement-pill">
+            تسویه: {{ settlementLabel }}
+          </span>
         </div>
         <button type="button" class="sf-icon-btn" aria-label="بستن" @click="close">
           <X :size="18" />
@@ -356,6 +385,10 @@ defineExpose({ applyOrderUpdate, applyOrderExpired })
             <span class="sf-muted">قیمت واحد</span>
             <span class="tabular-nums">{{ formatToman(result.quoted_price_toman) }}</span>
           </div>
+          <div class="sf-summary__row">
+            <span class="sf-muted">تسویه</span>
+            <span>{{ result.settlement_label_snapshot || settlementLabel }}</span>
+          </div>
           <div class="sf-summary__row sf-summary__total">
             <span>مبلغ کل</span>
             <span class="tabular-nums">{{ formatToman(result.total_amount_toman) }}</span>
@@ -391,11 +424,9 @@ defineExpose({ applyOrderUpdate, applyOrderExpired })
         </div>
 
         <div class="sf-bounds">
+          <span>تسویه: {{ settlementLabel }}</span>
           <span v-if="quotedUnitPrice !== null">
             قیمت واحد: <strong class="tabular-nums">{{ formatToman(quotedUnitPrice) }}</strong>
-          </span>
-          <span v-if="commissionRate !== null">
-            کمیسیون مؤثر: <strong class="tabular-nums">{{ formatPercent(commissionRate) }}</strong>
           </span>
           <span v-if="item && item.min_quantity !== null">
             حداقل: {{ formatQuantity(item.min_quantity) }}

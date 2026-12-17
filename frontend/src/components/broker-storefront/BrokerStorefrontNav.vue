@@ -40,11 +40,11 @@ const allItems = computed<StorefrontNavItem[]>(() => [
   { key: 'overview', label: 'پیشخوان', icon: LayoutDashboard, badge: 0 },
   {
     key: 'orders',
-    label: 'سفارش‌ها',
+    label: 'سفارش',
     icon: ClipboardList,
     badge: Math.max(0, props.pendingOrdersCount),
   },
-  { key: 'customers', label: 'مشتریان', icon: Users, badge: 0 },
+  { key: 'customers', label: 'مشتری', icon: Users, badge: 0 },
   { key: 'commodities', label: 'کالاها', icon: Coins, badge: 0 },
   {
     key: 'chat',
@@ -164,7 +164,7 @@ onBeforeUnmount(() => {
       @click="handleTabClick(item)"
       @keydown="handleKeydown($event, index)"
     >
-      <component :is="item.icon" :size="20" aria-hidden="true" />
+      <component :is="item.icon" :size="18" aria-hidden="true" />
       <span class="broker-nav__label">{{ item.label }}</span>
       <span
         v-if="item.badge > 0"
@@ -181,21 +181,25 @@ onBeforeUnmount(() => {
 .broker-nav {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 0.25rem;
+  gap: 0.2rem;
   min-inline-size: 0;
   inline-size: 100%;
+  padding: 0.25rem;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-sys-color-surface-container-low);
 }
 
 .broker-nav__item {
   position: relative;
   display: flex;
   min-inline-size: 0;
-  min-block-size: 48px;
+  min-block-size: 46px;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 0.2rem;
-  padding: 0.35rem 0.2rem;
+  gap: 0.15rem;
+  padding: 0.3rem 0.15rem;
   overflow: hidden;
   border: 0;
   border-radius: var(--md-sys-shape-corner-medium);
@@ -203,7 +207,7 @@ onBeforeUnmount(() => {
   color: var(--md-sys-color-on-surface-variant);
   font-family: inherit;
   font-size: var(--md-sys-typescale-label-medium-size);
-  line-height: 1.3;
+  line-height: 1.25;
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
   touch-action: manipulation;
@@ -231,20 +235,20 @@ onBeforeUnmount(() => {
 
 .broker-nav__badge {
   position: absolute;
-  inset-block-start: 0.25rem;
-  inset-inline-end: 0.25rem;
+  inset-block-start: 0.15rem;
+  inset-inline-end: 0.15rem;
   display: inline-flex;
-  min-inline-size: 1.25rem;
-  min-block-size: 1.25rem;
+  min-inline-size: 1.1rem;
+  min-block-size: 1.1rem;
   align-items: center;
   justify-content: center;
-  padding: 0 0.3rem;
+  padding: 0 0.25rem;
   border-radius: var(--md-sys-shape-corner-full);
   background: var(--md-sys-color-error);
   color: var(--md-sys-color-on-error);
-  font-size: 12px;
+  font-size: var(--md-sys-typescale-label-small-size);
   font-weight: 700;
-  line-height: 1.25rem;
+  line-height: 1;
 }
 
 @media (min-width: 960px) {
@@ -259,6 +263,7 @@ onBeforeUnmount(() => {
   }
 
   .broker-nav__item {
+    min-block-size: 48px;
     flex-direction: row;
     justify-content: flex-start;
     gap: 0.65rem;

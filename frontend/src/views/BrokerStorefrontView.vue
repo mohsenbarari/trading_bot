@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { Copy, ExternalLink, Globe2, Settings, Store, UserPlus, Users } from 'lucide-vue-next'
+import { Copy, Settings, Store, UserPlus } from 'lucide-vue-next'
 import {
   AppBackButton,
   AppButton,
@@ -9,8 +9,6 @@ import {
   AppErrorState,
   AppLoadingState,
   AppPage,
-  AppStatusBadge,
-  AppSwitch,
   AppTopBar,
 } from '../components/ui'
 import BrokerCustomerInviteDialog from '../components/broker-storefront/BrokerCustomerInviteDialog.vue'
@@ -545,7 +543,7 @@ onBeforeUnmount(() => {
 
 <template>
   <AppPage wide class="broker-storefront-page">
-    <AppTopBar title="وب‌اپ شخصی من" :subtitle="pageSubtitle">
+    <AppTopBar title="وب‌اپ شخصی من" :subtitle="storefront ? undefined : pageSubtitle">
       <template #leading>
         <AppBackButton @click="goBack" />
       </template>
@@ -596,53 +594,59 @@ onBeforeUnmount(() => {
 
     <template v-else>
       <section class="broker-storefront-summary" data-testid="storefront-summary">
-        <div class="broker-storefront-summary__top">
-          <div class="broker-storefront-summary__logo">
-            <img
-              v-if="logoUrl"
-              :src="logoUrl"
-              alt="لوگوی وب‌اپ"
-              data-testid="storefront-logo"
-            />
-            <Store v-else :size="26" data-testid="storefront-logo" aria-hidden="true" />
-          </div>
-
-          <div class="broker-storefront-summary__identity">
-            <div class="broker-storefront-summary__title-row">
-              <h2>{{ storefront.brand_name }}</h2>
-              <AppStatusBadge :tone="storefront.is_active ? 'success' : 'neutral'">
-                {{ storefront.is_active ? 'فعال' : 'غیرفعال' }}
-              </AppStatusBadge>
-              <AppStatusBadge tone="info" data-testid="storefront-customer-count">
-                <Users :size="14" aria-hidden="true" />
-                {{ toPersianNumber(storefront.active_customer_count) }} مشتری
-              </AppStatusBadge>
+        <div class="broker-storefront-summary__row">
+          <div class="broker-storefront-summary__identity-wrap">
+            <div class="broker-storefront-summary__logo">
+              <img
+                v-if="logoUrl"
+                :src="logoUrl"
+                alt="لوگوی وب‌اپ"
+                data-testid="storefront-logo"
+              />
+              <Store v-else :size="20" data-testid="storefront-logo" aria-hidden="true" />
             </div>
 
-            <a
-              class="broker-storefront-summary__url"
-              :href="storefront.full_url"
-              target="_blank"
-              rel="noopener noreferrer"
-              dir="ltr"
-              data-testid="storefront-url"
-            >
-              <Globe2 :size="16" aria-hidden="true" />
-              {{ storefront.full_url }}
-            </a>
+            <div class="broker-storefront-summary__identity">
+              <h2 class="broker-storefront-summary__brand">{{ storefront.brand_name }}</h2>
+              <div class="broker-storefront-summary__meta">
+                <a
+                  class="broker-storefront-summary__url"
+                  :href="storefront.full_url"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  dir="ltr"
+                  data-testid="storefront-url"
+                >
+                  {{ storefront.subdomain }}.{{ baseDomain }}
+                </a>
+                <span class="broker-storefront-summary__customers" data-testid="storefront-customer-count">
+                  {{ toPersianNumber(storefront.active_customer_count) }} مشتری
+                </span>
+              </div>
+            </div>
           </div>
 
-          <div
-            class="broker-storefront-summary__trading"
-            :class="storefront.is_trading_open ? 'is-open' : 'is-closed'"
-          >
-            <AppSwitch
-              :model-value="storefront.is_trading_open"
-              label="معاملات باز"
+          <div class="broker-storefront-summary__trading" data-testid="trading-open-summary">
+            <button
+              type="button"
+              role="switch"
+              class="broker-trading-pill"
+              :class="storefront.effective_trading_open ? 'is-open' : 'is-closed'"
+              :aria-checked="String(storefront.is_trading_open)"
               :disabled="tradingBusy"
-              data-testid="trading-open-summary"
-              @update:model-value="setTradingOpen"
-            />
+              @click="setTradingOpen(!storefront.is_trading_open)"
+            >
+              <span class="broker-trading-pill__dot" aria-hidden="true"></span>
+              <span class="broker-trading-pill__text">
+                {{ storefront.is_trading_open ? 'معاملات باز' : 'معاملات بسته' }}
+              </span>
+              <span
+                v-if="storefront.is_trading_open && !storefront.effective_trading_open"
+                class="broker-trading-pill__note"
+              >
+                خارج از برنامه
+              </span>
+            </button>
             <p v-if="tradingError" class="broker-storefront-summary__error" role="alert">
               {{ tradingError }}
             </p>
@@ -652,6 +656,7 @@ onBeforeUnmount(() => {
         <div class="broker-storefront-summary__quick" data-testid="storefront-quick-actions">
           <AppButton
             type="button"
+            class="broker-storefront-summary__action"
             data-testid="quick-invite-customer"
             @click="openInviteCreate"
           >
@@ -660,26 +665,18 @@ onBeforeUnmount(() => {
           </AppButton>
           <AppButton
             type="button"
-            variant="secondary"
+            variant="tonal"
+            class="broker-storefront-summary__action"
             data-testid="storefront-copy"
             @click="copyStorefrontLink"
           >
             <template #icon><Copy :size="16" /></template>
             {{ copied ? 'کپی شد' : 'کپی لینک' }}
           </AppButton>
-          <a
-            class="broker-storefront-summary__open"
-            :href="storefront.full_url"
-            target="_blank"
-            rel="noopener noreferrer"
-            data-testid="storefront-open"
-          >
-            بازکردن وب‌اپ
-            <ExternalLink :size="14" aria-hidden="true" />
-          </a>
           <AppButton
             type="button"
             :variant="activeTab === 'branding' ? 'tonal' : 'outlined'"
+            class="broker-storefront-summary__action"
             data-testid="quick-open-settings"
             @click="handleNavSelect('branding')"
           >
@@ -783,7 +780,7 @@ onBeforeUnmount(() => {
   min-width: 0;
   min-height: 100%;
   flex-direction: column;
-  gap: 1rem;
+  gap: 0.65rem;
 }
 
 .broker-storefront-onboarding {
@@ -810,25 +807,34 @@ onBeforeUnmount(() => {
   display: flex;
   min-inline-size: 0;
   flex-direction: column;
-  gap: 0.75rem;
-  padding: 0.85rem 0.9rem;
+  gap: 0.55rem;
+  padding: 0.65rem 0.75rem;
   border: 1px solid var(--md-sys-color-outline-variant);
   border-radius: var(--md-sys-shape-corner-large);
-  background: var(--md-sys-color-surface-container-low);
+  background: var(--md-sys-color-surface-container-lowest);
 }
 
-.broker-storefront-summary__top {
+.broker-storefront-summary__row {
   display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  gap: 0.75rem;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
   min-inline-size: 0;
+}
+
+.broker-storefront-summary__identity-wrap {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 0.6rem;
 }
 
 .broker-storefront-summary__logo {
   display: inline-flex;
-  inline-size: 48px;
-  block-size: 48px;
+  inline-size: 38px;
+  block-size: 38px;
   flex: 0 0 auto;
   align-items: center;
   justify-content: center;
@@ -846,81 +852,142 @@ onBeforeUnmount(() => {
 
 .broker-storefront-summary__identity {
   display: flex;
-  flex: 1 1 220px;
   min-width: 0;
+  flex: 1 1 auto;
   flex-direction: column;
-  gap: 0.35rem;
+  gap: 0.1rem;
 }
 
-.broker-storefront-summary__title-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.5rem;
-}
-
-.broker-storefront-summary__title-row h2 {
+.broker-storefront-summary__brand {
   margin: 0;
-  font-size: var(--md-sys-typescale-title-large-size);
+  font-size: var(--md-sys-typescale-title-small-size);
+  font-weight: 700;
+  line-height: var(--md-sys-typescale-title-small-line);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.broker-storefront-summary__meta {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 0.35rem;
 }
 
 .broker-storefront-summary__url {
-  display: inline-flex;
-  min-block-size: 44px;
-  align-items: center;
-  gap: 0.35rem;
+  display: inline-block;
+  min-block-size: auto;
+  min-width: 0;
+  padding: 0;
+  overflow: hidden;
   color: var(--md-sys-color-primary);
-  font-size: var(--md-sys-typescale-body-medium-size);
-  overflow-wrap: anywhere;
+  font-size: var(--md-sys-typescale-body-small-size);
+  line-height: var(--md-sys-typescale-body-small-line);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.broker-storefront-summary__customers {
+  flex: 0 0 auto;
+  color: var(--md-sys-color-on-surface-variant);
+  font-size: var(--md-sys-typescale-body-small-size);
+  line-height: var(--md-sys-typescale-body-small-line);
+  white-space: nowrap;
 }
 
 .broker-storefront-summary__trading {
   display: flex;
-  flex: 0 1 220px;
+  flex: 0 0 auto;
   flex-direction: column;
-  gap: 0.3rem;
-  padding: 0.35rem 0.75rem;
-  border: 1px solid var(--md-sys-color-outline-variant);
-  border-radius: var(--md-sys-shape-corner-medium);
-  background: var(--md-sys-color-surface-container-lowest);
+  align-items: flex-end;
+  gap: 0.25rem;
 }
 
-.broker-storefront-summary__trading.is-open {
+.broker-trading-pill {
+  display: inline-flex;
+  min-block-size: 34px;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.25rem 0.65rem;
+  border: 1px solid transparent;
+  border-radius: var(--md-sys-shape-corner-full);
+  font-family: inherit;
+  font-size: var(--md-sys-typescale-label-medium-size);
+  font-weight: 700;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+}
+
+.broker-trading-pill:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.broker-trading-pill:focus-visible {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: 2px;
+}
+
+.broker-trading-pill.is-open {
   border-color: var(--md-ext-market-open-border);
   background: var(--md-ext-market-open-bg);
   color: var(--md-ext-market-open-text);
 }
 
-.broker-storefront-summary__trading.is-closed {
+.broker-trading-pill.is-closed {
   border-color: var(--md-ext-market-closed-border);
   background: var(--md-ext-market-closed-bg);
   color: var(--md-ext-market-closed-text);
 }
 
-.broker-storefront-summary__trading :deep(.ui-switch__label) {
-  color: inherit;
-  font-size: var(--md-sys-typescale-body-medium-size);
+.broker-trading-pill__dot {
+  inline-size: 7px;
+  block-size: 7px;
+  flex: 0 0 auto;
+  border-radius: var(--md-sys-shape-corner-full);
+  background: currentColor;
+}
+
+.broker-trading-pill__note {
+  font-size: var(--md-sys-typescale-label-small-size);
   font-weight: 600;
+  opacity: 0.85;
 }
 
 .broker-storefront-summary__quick {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.5rem;
-  padding-block-start: 0.65rem;
-  border-block-start: 1px solid var(--md-sys-color-outline-variant);
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) auto auto;
+  align-items: stretch;
+  gap: 0.4rem;
+  padding-top: 0;
+  border-top: 0;
 }
 
-.broker-storefront-summary__open {
-  display: inline-flex;
-  min-block-size: 48px;
-  align-items: center;
-  gap: 0.35rem;
-  padding-inline: 0.35rem;
-  color: var(--md-sys-color-primary);
-  font-size: var(--md-sys-typescale-label-large-size);
-  text-decoration: none;
+.broker-storefront-summary__action {
+  min-inline-size: 0;
+}
+
+.broker-storefront-summary__quick :deep(.ui-button) {
+  min-block-size: 36px;
+  min-height: 36px;
+  padding: 0.25rem 0.65rem;
+  border-radius: var(--md-sys-shape-corner-medium);
+  font-size: var(--md-sys-typescale-label-medium-size);
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.broker-storefront-summary__quick :deep(.ui-button__label) {
+  white-space: nowrap;
+  overflow-wrap: normal;
+}
+
+.broker-storefront-summary__quick :deep(.ui-button__icon) {
+  flex: 0 0 auto;
 }
 
 .broker-storefront-summary__error {
@@ -942,8 +1009,8 @@ onBeforeUnmount(() => {
 
 @media (min-width: 960px) {
   .broker-storefront-summary__logo {
-    inline-size: 56px;
-    block-size: 56px;
+    inline-size: 42px;
+    block-size: 42px;
   }
 
   .broker-storefront-shell {

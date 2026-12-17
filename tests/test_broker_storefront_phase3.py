@@ -1792,13 +1792,19 @@ class PWAManifestAndShellTests(unittest.TestCase):
         )
         serialized = storefront_router._serialize_order(order)
         self.assertEqual(serialized["created_at"], NOW.isoformat())
+        self.assertNotIn("commission_rate_snapshot", serialized)
+        self.assertNotIn("base_reference_price_toman", serialized)
+        self.assertEqual(serialized["settlement_type"], "cash")
 
         customer = make_customer(commission_rate=Decimal("1.50"))
         claims = SimpleNamespace(customer_id=7)
         me_payload = _run(
             storefront_router.me(current=(customer, claims), storefront=storefront)
         )
-        self.assertEqual(me_payload["effective_commission_rate"], 1.5)
+        self.assertNotIn("effective_commission_rate", me_payload)
+        self.assertNotIn("commission_rate", me_payload)
+        self.assertIn("market_header_message", me_payload)
+        self.assertIn("entry_notice", me_payload)
 
 
 class StorefrontHostResponseTests(unittest.TestCase):

@@ -49,6 +49,38 @@ export interface SubdomainCheckResult {
 
 export type StorefrontOrderApprovalMode = 'manual_approval' | 'auto_approve'
 
+export interface TradingStatusSummary {
+  is_open: boolean
+  manual_is_open: boolean
+  schedule_enabled: boolean
+  trading_days: string[]
+  trading_open_time: string | null
+  trading_close_time: string | null
+  reason_code: string | null
+  reason_label_fa: string
+}
+
+export interface SettlementDayInfo {
+  weekday: string
+  jalali_date: string
+  label: string
+}
+
+export interface SettlementCalendarSummary {
+  cash_visible: boolean
+  cash_cutoff_time: string | null
+  suggested_tomorrow: SettlementDayInfo
+  suggested_day_after: SettlementDayInfo
+  effective_tomorrow: SettlementDayInfo
+  effective_day_after: SettlementDayInfo
+  overrides?: {
+    tomorrow_weekday: string | null
+    tomorrow_date: string | null
+    day_after_weekday: string | null
+    day_after_date: string | null
+  }
+}
+
 export interface BrokerStorefront {
   id: number
   subdomain: string
@@ -63,6 +95,20 @@ export interface BrokerStorefront {
   order_approval_mode: StorefrontOrderApprovalMode
   order_timeout_seconds: number
   default_commission_rate: number
+  trading_schedule_enabled: boolean
+  trading_days: string
+  trading_open_time: string | null
+  trading_close_time: string | null
+  cash_cutoff_time: string | null
+  tomorrow_weekday_override: string | null
+  tomorrow_date_override: string | null
+  day_after_weekday_override: string | null
+  day_after_date_override: string | null
+  market_header_message: string | null
+  entry_notice_message: string | null
+  effective_trading_open: boolean
+  trading_status: TradingStatusSummary
+  settlement_calendar: SettlementCalendarSummary
   version_id: number
   has_logo: boolean
   logo_url: string | null
@@ -91,6 +137,17 @@ export interface StorefrontUpdatePayload {
   order_approval_mode?: StorefrontOrderApprovalMode
   order_timeout_seconds?: number
   default_commission_rate?: number
+  trading_schedule_enabled?: boolean
+  trading_days?: string
+  trading_open_time?: string | null
+  trading_close_time?: string | null
+  cash_cutoff_time?: string | null
+  tomorrow_weekday_override?: string | null
+  tomorrow_date_override?: string | null
+  day_after_weekday_override?: string | null
+  day_after_date_override?: string | null
+  market_header_message?: string | null
+  entry_notice_message?: string | null
 }
 
 export interface CommodityCatalogItem {
@@ -146,6 +203,8 @@ export interface BrokerCustomer {
   is_active: boolean
   trading_restricted_until: string | null
   notes: string | null
+  custom_market_header_message?: string | null
+  custom_entry_notice_message?: string | null
   created_at: string | null
 }
 
@@ -157,6 +216,8 @@ export interface CustomerCreatePayload {
   max_trade_quantity?: number | null
   max_daily_trades?: number | null
   notes?: string | null
+  custom_market_header_message?: string | null
+  custom_entry_notice_message?: string | null
 }
 
 export interface CustomerUpdatePayload {
@@ -168,6 +229,8 @@ export interface CustomerUpdatePayload {
   is_active?: boolean
   trading_restricted_until?: string | null
   notes?: string | null
+  custom_market_header_message?: string | null
+  custom_entry_notice_message?: string | null
 }
 
 export interface CustomerDeleteResult {
@@ -194,6 +257,8 @@ export interface BrokerOrder {
   base_reference_price_toman: number
   quoted_price_toman: number
   commission_rate_snapshot: number
+  settlement_type?: 'cash' | 'tomorrow' | 'day_after'
+  settlement_label_snapshot?: string | null
   total_amount_toman: number
   status: BrokerOrderStatus
   customer_note: string | null

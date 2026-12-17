@@ -65,6 +65,8 @@ const formMinQuantity = ref('')
 const formMaxQuantity = ref('')
 const formDailyTrades = ref('')
 const formNotes = ref('')
+const formCustomHeader = ref('')
+const formCustomNotice = ref('')
 const formIsActive = ref(true)
 const formError = ref<string | null>(null)
 const saving = ref(false)
@@ -102,6 +104,12 @@ const formErrorText = computed(() => {
     if (!Number.isInteger(daily) || daily < 0) {
       return 'سقف معاملات روزانه باید عدد صحیح نامنفی باشد.'
     }
+  }
+  if (formCustomHeader.value.trim().length > 500) {
+    return 'پیام هدر اختصاصی حداکثر ۵۰۰ کاراکتر است.'
+  }
+  if (formCustomNotice.value.trim().length > 1000) {
+    return 'متن پنجره ورود اختصاصی حداکثر ۱۰۰۰ کاراکتر است.'
   }
   return null
 })
@@ -202,6 +210,8 @@ function resetForm() {
   formMaxQuantity.value = ''
   formDailyTrades.value = ''
   formNotes.value = ''
+  formCustomHeader.value = ''
+  formCustomNotice.value = ''
   formIsActive.value = true
   formError.value = null
 }
@@ -224,6 +234,8 @@ function openEdit(customer: BrokerCustomer) {
   formDailyTrades.value =
     customer.max_daily_trades === null ? '' : String(customer.max_daily_trades)
   formNotes.value = customer.notes ?? ''
+  formCustomHeader.value = customer.custom_market_header_message ?? ''
+  formCustomNotice.value = customer.custom_entry_notice_message ?? ''
   formIsActive.value = customer.is_active
   formError.value = null
   editorOpen.value = true
@@ -252,6 +264,8 @@ async function submitCustomer() {
         max_trade_quantity: parseOptionalNumber(formMaxQuantity.value),
         max_daily_trades: formDailyTrades.value.trim() ? Number(formDailyTrades.value) : null,
         notes: formNotes.value.trim() || null,
+        custom_market_header_message: formCustomHeader.value.trim() || null,
+        custom_entry_notice_message: formCustomNotice.value.trim() || null,
         is_active: formIsActive.value,
       })
       customers.value = customers.value.map((customer) =>
@@ -267,6 +281,8 @@ async function submitCustomer() {
         max_trade_quantity: parseOptionalNumber(formMaxQuantity.value),
         max_daily_trades: formDailyTrades.value.trim() ? Number(formDailyTrades.value) : null,
         notes: formNotes.value.trim() || null,
+        custom_market_header_message: formCustomHeader.value.trim() || null,
+        custom_entry_notice_message: formCustomNotice.value.trim() || null,
       })
       customers.value = [created, ...customers.value]
       listNotice.value = 'مشتری جدید افزوده شد.'
@@ -382,9 +398,18 @@ async function confirmDelete() {
             <strong>{{ customer.full_name }}</strong>
             <span dir="ltr">{{ customer.normalized_mobile_number }}</span>
           </div>
-          <AppStatusBadge :tone="customer.is_active ? 'success' : 'neutral'">
-            {{ customer.is_active ? 'فعال' : 'غیرفعال' }}
-          </AppStatusBadge>
+          <div class="broker-customers__badges">
+            <AppStatusBadge
+              v-if="customer.custom_market_header_message || customer.custom_entry_notice_message"
+              tone="info"
+              data-testid="customer-custom-message-badge"
+            >
+              پیام اختصاصی
+            </AppStatusBadge>
+            <AppStatusBadge :tone="customer.is_active ? 'success' : 'neutral'">
+              {{ customer.is_active ? 'فعال' : 'غیرفعال' }}
+            </AppStatusBadge>
+          </div>
         </div>
 
         <dl class="broker-customers__meta">
@@ -539,6 +564,28 @@ async function confirmDelete() {
         <AppFormField label="یادداشت">
           <AppTextarea v-model="formNotes" rows="2" maxlength="500" data-testid="customer-notes" />
         </AppFormField>
+        <AppFormField
+          label="پیام هدر اختصاصی (اختیاری)"
+          hint="خالی بگذارید تا پیام پیش‌فرض وب‌اپ برای این مشتری نمایش داده شود."
+        >
+          <AppTextarea
+            v-model="formCustomHeader"
+            rows="2"
+            maxlength="500"
+            data-testid="customer-custom-header"
+          />
+        </AppFormField>
+        <AppFormField
+          label="متن پنجره ورود اختصاصی (اختیاری)"
+          hint="خالی بگذارید تا متن پیش‌فرض وب‌اپ برای این مشتری نمایش داده شود."
+        >
+          <AppTextarea
+            v-model="formCustomNotice"
+            rows="3"
+            maxlength="1000"
+            data-testid="customer-custom-notice"
+          />
+        </AppFormField>
         <AppSwitch
           v-if="isEditing"
           v-model="formIsActive"
@@ -651,6 +698,13 @@ async function confirmDelete() {
 .broker-customers__identity span {
   color: var(--md-sys-color-on-surface-variant);
   font-size: var(--md-sys-typescale-body-small-size);
+}
+
+.broker-customers__badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
 }
 
 .broker-customers__meta {

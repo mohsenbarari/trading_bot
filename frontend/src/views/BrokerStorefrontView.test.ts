@@ -98,6 +98,38 @@ vi.mock('../utils/audio', () => ({
 enableAutoUnmount(afterEach)
 
 function makeStorefront(overrides: Partial<BrokerStorefront> = {}): BrokerStorefront {
+  const isTradingOpen = overrides.is_trading_open ?? true
+  const effectiveTradingOpen = overrides.effective_trading_open ?? isTradingOpen
+  const defaultCalendar = {
+    cash_visible: true,
+    cash_cutoff_time: null,
+    suggested_tomorrow: {
+      weekday: 'چهارشنبه',
+      jalali_date: '1405/09/27',
+      label: 'فردا — چهارشنبه 1405/09/27',
+    },
+    suggested_day_after: {
+      weekday: 'پنج‌شنبه',
+      jalali_date: '1405/09/28',
+      label: 'پس‌فردا — پنج‌شنبه 1405/09/28',
+    },
+    effective_tomorrow: {
+      weekday: 'چهارشنبه',
+      jalali_date: '1405/09/27',
+      label: 'فردا — چهارشنبه 1405/09/27',
+    },
+    effective_day_after: {
+      weekday: 'پنج‌شنبه',
+      jalali_date: '1405/09/28',
+      label: 'پس‌فردا — پنج‌شنبه 1405/09/28',
+    },
+    overrides: {
+      tomorrow_weekday: null,
+      tomorrow_date: null,
+      day_after_weekday: null,
+      day_after_date: null,
+    },
+  }
   return {
     id: 1,
     subdomain: 'gold-shop',
@@ -108,10 +140,39 @@ function makeStorefront(overrides: Partial<BrokerStorefront> = {}): BrokerStoref
     contact_address: null,
     welcome_note: null,
     is_active: true,
-    is_trading_open: true,
+    is_trading_open: isTradingOpen,
     order_approval_mode: 'manual_approval',
     order_timeout_seconds: 120,
     default_commission_rate: 0,
+    trading_schedule_enabled: false,
+    trading_days: 'sat,sun,mon,tue,wed,thu',
+    trading_open_time: null,
+    trading_close_time: null,
+    cash_cutoff_time: null,
+    tomorrow_weekday_override: null,
+    tomorrow_date_override: null,
+    day_after_weekday_override: null,
+    day_after_date_override: null,
+    market_header_message: null,
+    entry_notice_message: null,
+    effective_trading_open: effectiveTradingOpen,
+    trading_status: {
+      is_open: effectiveTradingOpen,
+      manual_is_open: isTradingOpen,
+      schedule_enabled: Boolean(overrides.trading_schedule_enabled),
+      trading_days: ['sat', 'sun', 'mon', 'tue', 'wed', 'thu'],
+      trading_open_time: overrides.trading_open_time ?? null,
+      trading_close_time: overrides.trading_close_time ?? null,
+      reason_code: effectiveTradingOpen ? null : 'manual_closed',
+      reason_label_fa: effectiveTradingOpen
+        ? 'معاملات باز است.'
+        : 'معاملات به صورت دستی بسته شده است.',
+      ...(overrides.trading_status ?? {}),
+    },
+    settlement_calendar: {
+      ...defaultCalendar,
+      ...(overrides.settlement_calendar ?? {}),
+    },
     version_id: 1,
     has_logo: false,
     logo_url: null,
@@ -137,6 +198,8 @@ function makeOrder(overrides: Partial<BrokerOrder> = {}): BrokerOrder {
     base_reference_price_toman: 5000000,
     quoted_price_toman: 5010000,
     commission_rate_snapshot: 0.5,
+    settlement_type: 'cash',
+    settlement_label_snapshot: null,
     total_amount_toman: 7515000,
     status: 'pending',
     customer_note: null,
@@ -164,6 +227,8 @@ function makeCustomer(overrides: Partial<BrokerCustomer> = {}): BrokerCustomer {
     is_active: true,
     trading_restricted_until: null,
     notes: null,
+    custom_market_header_message: null,
+    custom_entry_notice_message: null,
     created_at: new Date().toISOString(),
     ...overrides,
   }
@@ -213,6 +278,12 @@ async function selectTab(wrapper: ReturnType<typeof mount>, label: string) {
   const nav = wrapper.find('[data-testid="storefront-tabs"]')
   expect(nav.exists()).toBe(true)
   let tab = nav.findAll('[role="tab"]').find((node) => node.text().includes(label))
+  if (!tab && label.includes('مشتری')) {
+    tab = nav.find('[data-testid="storefront-nav-customers"]')
+  }
+  if (!tab && label.includes('سفارش')) {
+    tab = nav.find('[data-testid="storefront-nav-orders"]')
+  }
   if (!tab && label.includes('فیش')) {
     tab = nav.find('[data-testid="storefront-nav-chat"]')
   }
@@ -806,7 +877,7 @@ describe('BrokerStorefrontView.vue', () => {
 
     expect(overviewWrapper.find('[data-testid="storefront-overview"]').exists()).toBe(true)
     expect(overviewWrapper.get('[data-testid="storefront-checklist"]').text()).toContain(
-      '۲ از ۴ انجام شده',
+      'چک‌لیست شروع سریع (۲ از ۴)',
     )
     expect(overviewWrapper.find('[data-testid="orders-panel"]').exists()).toBe(false)
 
@@ -825,7 +896,7 @@ describe('BrokerStorefrontView.vue', () => {
 
     const wrapper = await mountView()
     const checklist = wrapper.get('[data-testid="storefront-checklist"]')
-    expect(checklist.text()).toContain('۱ از ۴ انجام شده')
+    expect(checklist.text()).toContain('چک‌لیست شروع سریع (۱ از ۴)')
 
     await wrapper.get('[data-testid="checklist-invite-customer"]').trigger('click')
     await flushPromises()
@@ -1210,6 +1281,344 @@ describe('BrokerStorefrontView.vue', () => {
     expect(wrapper.find('[data-testid="logo-preview"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="logo-mask-previews"]').exists()).toBe(true)
     expect(URL.createObjectURL).toHaveBeenCalledWith(file)
+  })
+
+  it('renders the compact Plan-3 summary bar with pill trading switch and three quick actions', async () => {
+    mocks.storefrontGet.mockResolvedValue(makeStorefront({ active_customer_count: 1 }))
+    const wrapper = await mountView()
+
+    expect(wrapper.get('[data-testid="storefront-summary"]').text()).toContain('طلای من')
+    expect(wrapper.get('[data-testid="storefront-url"]').text()).toBe('gold-shop.talahub.net')
+    expect(wrapper.get('[data-testid="storefront-customer-count"]').text()).toContain('۱')
+    expect(wrapper.find('[data-testid="storefront-open"]').exists()).toBe(false)
+
+    const pill = wrapper.get('[data-testid="trading-open-summary"] button')
+    expect(pill.classes()).toContain('broker-trading-pill')
+    expect(pill.classes()).toContain('is-open')
+    expect(pill.attributes('aria-checked')).toBe('true')
+    expect(pill.text()).toContain('معاملات باز')
+
+    const quick = wrapper.get('[data-testid="storefront-quick-actions"]')
+    expect(quick.findAll('button')).toHaveLength(3)
+    expect(quick.text()).toContain('دعوت مشتری')
+    expect(quick.text()).toContain('کپی لینک')
+    expect(quick.text()).toContain('تنظیمات')
+  })
+
+  it('marks the trading pill closed when the active schedule blocks trading', async () => {
+    mocks.storefrontGet.mockResolvedValue(
+      makeStorefront({
+        is_trading_open: true,
+        effective_trading_open: false,
+        trading_schedule_enabled: true,
+        trading_open_time: '09:00',
+        trading_close_time: '17:00',
+        trading_status: {
+          is_open: false,
+          manual_is_open: true,
+          schedule_enabled: true,
+          trading_days: ['sat', 'sun', 'mon', 'tue', 'wed', 'thu'],
+          trading_open_time: '09:00',
+          trading_close_time: '17:00',
+          reason_code: 'outside_trading_hours',
+          reason_label_fa: 'معاملات فقط در بازه 09:00 تا 17:00 باز است.',
+        },
+      }),
+    )
+    const wrapper = await mountView()
+
+    const pill = wrapper.get('[data-testid="trading-open-summary"] button')
+    expect(pill.classes()).toContain('is-closed')
+    expect(pill.text()).toContain('خارج از برنامه')
+    expect(wrapper.get('[data-testid="storefront-overview"]').text()).toContain(
+      'معاملات فقط در بازه 09:00 تا 17:00 باز است.',
+    )
+  })
+
+  it('renders the Plan-3 compact checklist with inline actions and KPI cards', async () => {
+    mocks.storefrontGet.mockResolvedValue(
+      makeStorefront({
+        is_trading_open: false,
+        effective_trading_open: false,
+        active_customer_count: 0,
+        trading_schedule_enabled: true,
+        trading_open_time: '09:00',
+        trading_close_time: '17:00',
+        cash_cutoff_time: '15:00',
+      }),
+    )
+    const wrapper = await mountView()
+
+    const checklist = wrapper.get('[data-testid="storefront-checklist"]')
+    expect(checklist.text()).toContain('چک‌لیست شروع سریع (۱ از ۴)')
+    expect(checklist.text()).toContain('۲۵')
+    expect(checklist.get('[data-testid="checklist-add-commodity"]').text()).toContain(
+      'افزودن کالا ←',
+    )
+    expect(checklist.get('[data-testid="checklist-invite-customer"]').text()).toContain(
+      '+ دعوت مشتری ←',
+    )
+    expect(checklist.get('[data-testid="checklist-open-trading"]').text()).toContain(
+      'باز کردن ←',
+    )
+
+    for (const testId of [
+      'overview-kpi-orders',
+      'overview-kpi-customers',
+      'overview-kpi-commodities',
+      'overview-kpi-chat',
+    ]) {
+      expect(wrapper.find(`[data-testid="${testId}"]`).exists()).toBe(true)
+    }
+
+    const identity = wrapper.get('.broker-overview__identity')
+    expect(identity.text()).toContain('09:00 تا 17:00')
+    expect(identity.text()).toContain('تسویه فردا')
+    expect(identity.text()).toContain('فردا — چهارشنبه 1405/09/27')
+    expect(identity.text()).toContain('تسویه پس‌فردا')
+    expect(identity.text()).toContain('15:00')
+  })
+
+  it('renders order settlement snapshot badges with fallback labels', async () => {
+    mocks.ordersGet.mockResolvedValue([
+      makeOrder({
+        id: 21,
+        order_public_id: 'ORD-21',
+        settlement_type: 'tomorrow',
+        settlement_label_snapshot: null,
+      }),
+      makeOrder({
+        id: 22,
+        order_public_id: 'ORD-22',
+        status: 'approved',
+        settlement_type: 'day_after',
+        settlement_label_snapshot: 'پس‌فردا — جمعه 1405/09/28',
+      }),
+      makeOrder({
+        id: 23,
+        order_public_id: 'ORD-23',
+        status: 'approved',
+        settlement_type: 'cash',
+        settlement_label_snapshot: null,
+      }),
+    ])
+    const wrapper = await mountView()
+
+    expect(wrapper.find('[data-testid="orders-panel"]').exists()).toBe(true)
+    const badges = wrapper.findAll('[data-testid="order-settlement-badge"]')
+    expect(badges).toHaveLength(3)
+    expect(badges.some((badge) => badge.text().trim() === 'فردا')).toBe(true)
+    expect(
+      badges.some((badge) => badge.text().includes('پس‌فردا — جمعه 1405/09/28')),
+    ).toBe(true)
+    expect(badges.some((badge) => badge.text().trim() === 'نقد')).toBe(true)
+  })
+
+  it('saves trading schedule, cash cutoff, settlement overrides and header/entry messages', async () => {
+    mocks.storefrontUpdate.mockResolvedValue(
+      makeStorefront({
+        trading_schedule_enabled: true,
+        trading_days: 'sat,sun,mon,tue,wed,thu,fri',
+        trading_open_time: '09:00',
+        trading_close_time: '17:00',
+        cash_cutoff_time: '15:00',
+        tomorrow_weekday_override: 'پنج‌شنبه',
+        tomorrow_date_override: '1405/09/27',
+        day_after_weekday_override: 'جمعه',
+        day_after_date_override: '1405/09/28',
+        market_header_message: 'پیام جدید بازار',
+        entry_notice_message: 'لطفا اطلاعیه ورود را تایید کنید.',
+      }),
+    )
+    const wrapper = await mountView()
+    await selectTab(wrapper, 'برند و تنظیمات')
+
+    await wrapper.get('[data-testid="trading-schedule-enabled"] button').trigger('click')
+    await wrapper.get('[data-testid="trading-open-time"]').setValue('09:00')
+    await wrapper.get('[data-testid="trading-close-time"]').setValue('17:00')
+    await wrapper.get('[data-testid="trading-day-fri"]').trigger('click')
+    await wrapper.get('[data-testid="cash-cutoff-time"]').setValue('15:00')
+
+    const suggestion = wrapper.get('[data-testid="settlement-suggestion"]')
+    expect(suggestion.text()).toContain('فردا — چهارشنبه 1405/09/27')
+    expect(suggestion.text()).toContain('پس‌فردا — پنج‌شنبه 1405/09/28')
+
+    await wrapper.get('[data-testid="tomorrow-weekday-override"]').setValue('پنج‌شنبه')
+    await wrapper.get('[data-testid="tomorrow-date-override"]').setValue('1405/09/27')
+    await wrapper.get('[data-testid="day-after-weekday-override"]').setValue('جمعه')
+    await wrapper.get('[data-testid="day-after-date-override"]').setValue('1405/09/28')
+    await wrapper.get('[data-testid="market-header-message"]').setValue('پیام جدید بازار')
+    await wrapper
+      .get('[data-testid="entry-notice-message"]')
+      .setValue('لطفا اطلاعیه ورود را تایید کنید.')
+    await wrapper.get('[data-testid="branding-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(mocks.storefrontUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        trading_schedule_enabled: true,
+        trading_days: 'sat,sun,mon,tue,wed,thu,fri',
+        trading_open_time: '09:00',
+        trading_close_time: '17:00',
+        cash_cutoff_time: '15:00',
+        tomorrow_weekday_override: 'پنج‌شنبه',
+        tomorrow_date_override: '1405/09/27',
+        day_after_weekday_override: 'جمعه',
+        day_after_date_override: '1405/09/28',
+        market_header_message: 'پیام جدید بازار',
+        entry_notice_message: 'لطفا اطلاعیه ورود را تایید کنید.',
+      }),
+    )
+  })
+
+  it('validates schedule hours, cash cutoff and Jalali dates, and resets overrides to system suggestion', async () => {
+    mocks.storefrontUpdate.mockResolvedValue(makeStorefront())
+    mocks.storefrontGet.mockResolvedValue(
+      makeStorefront({
+        trading_schedule_enabled: true,
+        trading_open_time: '18:00',
+        trading_close_time: '09:00',
+        cash_cutoff_time: '25:99',
+        tomorrow_weekday_override: 'پنج‌شنبه',
+        tomorrow_date_override: '1405/09/27',
+        day_after_weekday_override: 'جمعه',
+        day_after_date_override: '1405/09/28',
+      }),
+    )
+    const wrapper = await mountView()
+    await selectTab(wrapper, 'برند و تنظیمات')
+
+    expect(wrapper.get('[data-testid="trading-hours-error"]').text()).toContain(
+      'ساعت شروع معاملات باید قبل از ساعت پایان باشد.',
+    )
+    expect(wrapper.text()).toContain('ساعت باید در قالب HH:MM باشد')
+    await wrapper.get('[data-testid="branding-submit"]').trigger('click')
+    await flushPromises()
+    expect(mocks.storefrontUpdate).not.toHaveBeenCalled()
+
+    await wrapper.get('[data-testid="trading-open-time"]').setValue('09:00')
+    await wrapper.get('[data-testid="trading-close-time"]').setValue('17:00')
+    await wrapper.get('[data-testid="cash-cutoff-time"]').setValue('')
+    expect(wrapper.find('[data-testid="trading-hours-error"]').exists()).toBe(false)
+
+    await wrapper.get('[data-testid="tomorrow-date-override"]').setValue('bad-date')
+    expect(wrapper.text()).toContain('تاریخ باید در قالب YYYY/MM/DD باشد')
+    await wrapper.get('[data-testid="tomorrow-date-override"]').setValue('1405/09/27')
+
+    await wrapper.get('[data-testid="reset-settlement-overrides"]').trigger('click')
+    expect(
+      (wrapper.get('[data-testid="tomorrow-weekday-override"]').element as HTMLSelectElement)
+        .value,
+    ).toBe('')
+    expect(
+      (wrapper.get('[data-testid="tomorrow-date-override"]').element as HTMLInputElement).value,
+    ).toBe('')
+    expect(
+      (wrapper.get('[data-testid="day-after-weekday-override"]').element as HTMLSelectElement)
+        .value,
+    ).toBe('')
+    expect(
+      (wrapper.get('[data-testid="day-after-date-override"]').element as HTMLInputElement)
+        .value,
+    ).toBe('')
+
+    await wrapper.get('[data-testid="branding-submit"]').trigger('click')
+    await flushPromises()
+    expect(mocks.storefrontUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        trading_schedule_enabled: true,
+        trading_open_time: '09:00',
+        trading_close_time: '17:00',
+        cash_cutoff_time: null,
+        tomorrow_weekday_override: null,
+        tomorrow_date_override: null,
+        day_after_weekday_override: null,
+        day_after_date_override: null,
+      }),
+    )
+  })
+
+  it('creates and edits per-customer custom header and entry notice messages', async () => {
+    const existing = makeCustomer({
+      id: 5,
+      full_name: 'مریم',
+      mobile_number: '09125556677',
+      normalized_mobile_number: '09125556677',
+      custom_market_header_message: 'هدر اختصاصی مریم',
+      custom_entry_notice_message: 'اطلاعیه اختصاصی مریم',
+    })
+    mocks.customersGet.mockResolvedValue([existing])
+    mocks.customerUpdate.mockResolvedValue({
+      ...existing,
+      custom_market_header_message: 'هدر جدید',
+      custom_entry_notice_message: 'اطلاعیه جدید',
+    })
+    mocks.customerCreate.mockResolvedValue(
+      makeCustomer({ id: 6, full_name: 'زهرا', normalized_mobile_number: '09127778899' }),
+    )
+    const wrapper = await mountView()
+    await selectTab(wrapper, 'مشتریان')
+
+    expect(wrapper.get('[data-testid="customer-custom-message-badge"]').text()).toContain(
+      'پیام اختصاصی',
+    )
+    await wrapper.get('[data-testid="customer-edit"]').trigger('click')
+    await flushPromises()
+
+    const headerField = wrapper.get('[data-testid="customer-custom-header"]')
+    const noticeField = wrapper.get('[data-testid="customer-custom-notice"]')
+    expect((headerField.element as HTMLTextAreaElement).value).toBe('هدر اختصاصی مریم')
+    expect((noticeField.element as HTMLTextAreaElement).value).toBe('اطلاعیه اختصاصی مریم')
+    await headerField.setValue('هدر جدید')
+    await noticeField.setValue('اطلاعیه جدید')
+    await wrapper.get('[data-testid="customer-save"]').trigger('click')
+    await flushPromises()
+    expect(mocks.customerUpdate).toHaveBeenCalledWith(
+      5,
+      expect.objectContaining({
+        custom_market_header_message: 'هدر جدید',
+        custom_entry_notice_message: 'اطلاعیه جدید',
+      }),
+    )
+
+    await wrapper.get('[data-testid="add-customer"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="customer-name"]').setValue('زهرا')
+    await wrapper.get('[data-testid="customer-mobile"]').setValue('09127778899')
+    await wrapper.get('[data-testid="customer-custom-header"]').setValue('هدر زهرا')
+    await wrapper.get('[data-testid="customer-custom-notice"]').setValue('اطلاعیه زهرا')
+    await wrapper.get('[data-testid="customer-save"]').trigger('click')
+    await flushPromises()
+    expect(mocks.customerCreate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        full_name: 'زهرا',
+        custom_market_header_message: 'هدر زهرا',
+        custom_entry_notice_message: 'اطلاعیه زهرا',
+      }),
+    )
+  })
+
+  it('collects optional custom messages in the invite dialog advanced section', async () => {
+    mocks.customerCreate.mockResolvedValue(
+      makeCustomer({ id: 7, full_name: 'نگار', normalized_mobile_number: '09124445566' }),
+    )
+    const wrapper = await mountView()
+
+    await wrapper.get('[data-testid="quick-invite-customer"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="invite-customer-name"]').setValue('نگار')
+    await wrapper.get('[data-testid="invite-customer-mobile"]').setValue('09124445566')
+    await wrapper.get('[data-testid="invite-custom-header"]').setValue('هدر نگار')
+    await wrapper.get('[data-testid="invite-custom-notice"]').setValue('اطلاعیه نگار')
+    await wrapper.get('[data-testid="invite-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(mocks.customerCreate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        custom_market_header_message: 'هدر نگار',
+        custom_entry_notice_message: 'اطلاعیه نگار',
+      }),
+    )
   })
 })
 

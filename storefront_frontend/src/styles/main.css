@@ -1030,6 +1030,249 @@ a {
   color: var(--sf-text);
 }
 
+.sf-refresh-cue {
+  color: var(--sf-text-muted);
+}
+
+.sf-market-header {
+  margin-bottom: 14px;
+  padding: 14px 16px;
+  border-radius: var(--sf-radius-md);
+  border: 1px solid var(--sf-primary-border);
+  border-inline-start: 4px solid var(--sf-primary);
+  background: linear-gradient(180deg, var(--sf-surface) 0%, var(--sf-primary-soft) 100%);
+  color: var(--sf-text);
+  font-size: 0.9rem;
+  font-weight: 600;
+  line-height: 1.9;
+  white-space: pre-line;
+  word-break: break-word;
+  box-shadow: var(--sf-shadow-card);
+}
+
+.sf-entry-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  background: rgba(20, 16, 11, 0.72);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.sf-entry-modal__card {
+  width: 100%;
+  max-width: 460px;
+  max-height: calc(100dvh - 32px);
+  overflow-y: auto;
+  background: var(--sf-surface);
+  border: 2px solid var(--sf-primary);
+  border-radius: var(--sf-radius-lg);
+  box-shadow: 0 24px 60px rgba(15, 13, 10, 0.4);
+  padding: 20px 18px;
+}
+
+.sf-entry-modal__brand {
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--sf-primary);
+}
+
+.sf-entry-modal__title {
+  margin: 4px 0 14px;
+  font-size: 1.15rem;
+  font-weight: 800;
+  color: var(--sf-text);
+  line-height: 1.7;
+}
+
+.sf-entry-dates {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.sf-entry-date-card {
+  min-width: 0;
+  border-radius: var(--sf-radius-md);
+  border: 1px solid var(--sf-primary-border);
+  background: var(--sf-primary-soft);
+  padding: 12px 10px;
+  text-align: center;
+}
+
+.sf-entry-date-card__label {
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--sf-primary);
+  margin-bottom: 4px;
+}
+
+.sf-entry-date-card__weekday {
+  font-size: 1rem;
+  font-weight: 800;
+  color: var(--sf-text);
+  line-height: 1.6;
+}
+
+.sf-entry-date-card__date {
+  font-size: 0.9rem;
+  font-weight: 700;
+  color: var(--sf-text);
+  direction: ltr;
+  line-height: 1.6;
+}
+
+.sf-entry-modal__cutoff {
+  margin: 12px 0 0;
+  padding: 8px 12px;
+  border-radius: var(--sf-radius-sm);
+  background: var(--sf-warning-soft);
+  border: 1px solid var(--sf-primary-border);
+  color: var(--sf-warning);
+  font-size: 0.82rem;
+  font-weight: 600;
+}
+
+.sf-entry-modal__message {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: var(--sf-radius-md);
+  border: 1px solid var(--sf-border);
+  background: var(--sf-surface-variant);
+  color: var(--sf-text);
+  font-size: 0.86rem;
+  line-height: 1.9;
+  white-space: pre-line;
+  word-break: break-word;
+}
+
+.sf-entry-modal__card .sf-btn {
+  margin-top: 16px;
+  min-height: 46px;
+  font-weight: 700;
+}
+
+.sf-board-grid {
+  margin-top: 12px;
+  border: 1px solid var(--sf-border);
+  border-radius: var(--sf-radius-md);
+  overflow: hidden;
+  background: var(--sf-surface);
+}
+
+.sf-board-head,
+.sf-board-row {
+  display: grid;
+  grid-template-columns: minmax(84px, 0.95fr) minmax(0, 1fr) minmax(0, 1fr);
+  gap: 6px;
+  align-items: stretch;
+  padding: 8px 10px;
+}
+
+.sf-board-head {
+  background: var(--sf-surface-variant);
+  border-bottom: 1px solid var(--sf-border);
+  font-size: 0.76rem;
+  font-weight: 700;
+  color: var(--sf-text-muted);
+  text-align: center;
+}
+
+.sf-board-head > span:first-child {
+  text-align: start;
+}
+
+.sf-board-head__buy {
+  color: var(--sf-buy);
+}
+
+.sf-board-head__sell {
+  color: var(--sf-sell);
+}
+
+.sf-board-row + .sf-board-row {
+  border-top: 1px solid var(--sf-border);
+}
+
+.sf-board-settlement {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+}
+
+.sf-board-settlement__title {
+  font-weight: 800;
+  font-size: 0.9rem;
+  color: var(--sf-text);
+  line-height: 1.5;
+}
+
+.sf-board-settlement__date {
+  font-size: 0.68rem;
+  color: var(--sf-text-muted);
+  line-height: 1.6;
+  word-break: break-word;
+}
+
+.sf-price-cell {
+  min-width: 0;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 8px 6px;
+  border-radius: var(--sf-radius-sm);
+  border: 1px solid transparent;
+  font-size: 0.82rem;
+  font-weight: 700;
+  line-height: 1.6;
+  word-break: break-word;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.sf-price-cell--buy {
+  background: var(--sf-buy-soft);
+  border-color: rgba(27, 122, 67, 0.28);
+  color: var(--sf-buy);
+}
+
+.sf-price-cell--buy:hover:not(:disabled) {
+  border-color: var(--sf-buy);
+}
+
+.sf-price-cell--sell {
+  background: var(--sf-sell-soft);
+  border-color: rgba(179, 38, 30, 0.28);
+  color: var(--sf-sell);
+}
+
+.sf-price-cell--sell:hover:not(:disabled) {
+  border-color: var(--sf-sell);
+}
+
+@media (max-width: 400px) {
+  .sf-board-head,
+  .sf-board-row {
+    grid-template-columns: minmax(64px, 0.9fr) minmax(0, 1fr) minmax(0, 1fr);
+    gap: 5px;
+    padding: 7px 7px;
+  }
+
+  .sf-price-cell {
+    font-size: 0.74rem;
+    padding: 7px 4px;
+  }
+
+  .sf-entry-modal__card {
+    padding: 16px 14px;
+  }
+}
+
 @media (min-width: 640px) {
   .sf-pwa-card__actions .sf-pwa-card__btn {
     flex: 0 0 auto;

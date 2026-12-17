@@ -5,6 +5,55 @@
  * browser `Host` header, never by hardcoded domains.
  */
 
+export type SettlementType = 'cash' | 'tomorrow' | 'day_after'
+
+export interface SettlementDayInfo {
+  weekday: string
+  jalali_date: string
+  label: string
+}
+
+export interface SettlementCalendarInfo {
+  cash_visible: boolean
+  cash_cutoff_time: string | null
+  effective_tomorrow: SettlementDayInfo
+  effective_day_after: SettlementDayInfo
+}
+
+export interface TradingStatusInfo {
+  is_open: boolean
+  manual_is_open: boolean
+  schedule_enabled: boolean
+  trading_days: string[]
+  trading_open_time: string | null
+  trading_close_time: string | null
+  reason_code: string | null
+  reason_label_fa: string
+}
+
+export interface EntryNoticeInfo {
+  message: string | null
+  tomorrow: SettlementDayInfo
+  day_after: SettlementDayInfo
+  cash_cutoff_time: string | null
+  cash_visible: boolean
+  notice_version_hash: string
+}
+
+export interface PriceBoardSettlementRow {
+  settlement_type: SettlementType
+  title: string
+  weekday: string | null
+  jalali_date: string | null
+  label: string
+  buy_price_toman: number | null
+  sell_price_toman: number | null
+  buy_available: boolean
+  sell_available: boolean
+  pricing_source: string
+  pricing_regime?: string
+}
+
 export interface StorefrontPublicInfo {
   id: number
   subdomain: string
@@ -15,6 +64,10 @@ export interface StorefrontPublicInfo {
   contact_address: string | null
   welcome_note: string | null
   is_trading_open: boolean
+  trading_status?: TradingStatusInfo
+  settlement_calendar?: SettlementCalendarInfo
+  market_header_message?: string | null
+  entry_notice?: EntryNoticeInfo | null
   order_approval_mode: string
   order_timeout_seconds: number
   version_id: number
@@ -34,6 +87,10 @@ export interface StorefrontBootstrapStorefront {
   contact_phone: string | null
   contact_address: string | null
   is_trading_open: boolean
+  trading_status?: TradingStatusInfo
+  settlement_calendar?: SettlementCalendarInfo
+  market_header_message?: string | null
+  entry_notice?: EntryNoticeInfo | null
   order_approval_mode: string
   order_timeout_seconds: number
   version_id: number
@@ -53,14 +110,14 @@ export interface StorefrontCustomer {
   storefront_id: number
   full_name: string
   mobile_number: string
-  commission_rate: number | null
-  effective_commission_rate?: number
   min_trade_quantity: number | null
   max_trade_quantity: number | null
   max_daily_trades: number | null
   is_active: boolean
   trading_restricted_until: string | null
   last_login_at: string | null
+  market_header_message?: string | null
+  entry_notice?: EntryNoticeInfo | null
 }
 
 export interface OtpRequestResult {
@@ -90,12 +147,18 @@ export interface PriceBoardItem {
   pricing_source: string
   min_quantity: number | null
   max_quantity: number | null
+  rows?: PriceBoardSettlementRow[]
 }
 
 export interface PriceBoardResponse {
   is_trading_open: boolean
   generated_at: string
   items: PriceBoardItem[]
+  trading_status?: TradingStatusInfo
+  refresh_interval_seconds?: number
+  market_header_message?: string | null
+  entry_notice?: EntryNoticeInfo | null
+  settlement_calendar?: SettlementCalendarInfo
 }
 
 export interface StorefrontOrder {
@@ -106,9 +169,9 @@ export interface StorefrontOrder {
   commodity_name_snapshot: string
   side: string
   quantity: number
-  base_reference_price_toman: number
   quoted_price_toman: number
-  commission_rate_snapshot: number
+  settlement_type?: SettlementType
+  settlement_label_snapshot?: string | null
   total_amount_toman: number
   status: string
   customer_note: string | null
@@ -122,6 +185,7 @@ export interface StorefrontOrder {
 export interface OrderCreateInput {
   commodity_id: number
   side: OrderSide
+  settlement_type?: SettlementType
   quantity: number
   expected_price_toman?: number
   idempotency_key?: string
@@ -241,6 +305,54 @@ function asBoolean(value: unknown, fallback = false): boolean {
   return typeof value === 'boolean' ? value : fallback
 }
 
+function normalizeSettlementDayInfo(raw: unknown): SettlementDayInfo {
+  const record = isRecord(raw) ? raw : {}
+  return {
+    weekday: asString(record.weekday),
+    jalali_date: asString(record.jalali_date),
+    label: asString(record.label),
+  }
+}
+
+function normalizeSettlementCalendar(raw: unknown): SettlementCalendarInfo | undefined {
+  if (!isRecord(raw)) return undefined
+  return {
+    cash_visible: asBoolean(raw.cash_visible, true),
+    cash_cutoff_time: asNullableString(raw.cash_cutoff_time),
+    effective_tomorrow: normalizeSettlementDayInfo(raw.effective_tomorrow),
+    effective_day_after: normalizeSettlementDayInfo(raw.effective_day_after),
+  }
+}
+
+function normalizeTradingStatus(raw: unknown): TradingStatusInfo | undefined {
+  if (!isRecord(raw)) return undefined
+  const tradingDays = Array.isArray(raw.trading_days)
+    ? raw.trading_days.filter((day): day is string => typeof day === 'string')
+    : []
+  return {
+    is_open: asBoolean(raw.is_open),
+    manual_is_open: asBoolean(raw.manual_is_open),
+    schedule_enabled: asBoolean(raw.schedule_enabled),
+    trading_days: tradingDays,
+    trading_open_time: asNullableString(raw.trading_open_time),
+    trading_close_time: asNullableString(raw.trading_close_time),
+    reason_code: asNullableString(raw.reason_code),
+    reason_label_fa: asString(raw.reason_label_fa),
+  }
+}
+
+function normalizeEntryNotice(raw: unknown): EntryNoticeInfo | null {
+  if (!isRecord(raw)) return null
+  return {
+    message: asNullableString(raw.message),
+    tomorrow: normalizeSettlementDayInfo(raw.tomorrow),
+    day_after: normalizeSettlementDayInfo(raw.day_after),
+    cash_cutoff_time: asNullableString(raw.cash_cutoff_time),
+    cash_visible: asBoolean(raw.cash_visible, true),
+    notice_version_hash: asString(raw.notice_version_hash),
+  }
+}
+
 function normalizeBootstrapStorefront(
   raw: Record<string, unknown>,
 ): StorefrontBootstrapStorefront {
@@ -253,6 +365,10 @@ function normalizeBootstrapStorefront(
     contact_phone: asNullableString(raw.contact_phone),
     contact_address: asNullableString(raw.contact_address),
     is_trading_open: asBoolean(raw.is_trading_open),
+    trading_status: normalizeTradingStatus(raw.trading_status),
+    settlement_calendar: normalizeSettlementCalendar(raw.settlement_calendar),
+    market_header_message: asNullableString(raw.market_header_message),
+    entry_notice: normalizeEntryNotice(raw.entry_notice),
     order_approval_mode: asString(raw.order_approval_mode, 'manual_approval'),
     order_timeout_seconds: asNumber(raw.order_timeout_seconds, 60),
     version_id: asNumber(raw.version_id, 1),

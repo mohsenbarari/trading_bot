@@ -14,6 +14,13 @@ from core.config import settings
 from core.enums import UserAccountStatus
 from core.registration_identity import normalize_persian_numerals
 from core.services.accountant_relation_service import is_user_accountant
+from core.services.broker_storefront_schedule import (
+    normalize_hhmm_time,
+    normalize_jalali_date_override,
+    normalize_persian_weekday_override,
+    normalize_trading_days,
+    validate_trading_hours,
+)
 from core.services.customer_relation_service import is_user_customer
 from core.utils import utc_now
 from models.broker_storefront import (
@@ -764,6 +771,17 @@ async def update_broker_storefront(
     order_approval_mode: object = _UNSET,
     order_timeout_seconds: object = _UNSET,
     default_commission_rate: object = _UNSET,
+    trading_schedule_enabled: object = _UNSET,
+    trading_days: object = _UNSET,
+    trading_open_time: object = _UNSET,
+    trading_close_time: object = _UNSET,
+    cash_cutoff_time: object = _UNSET,
+    tomorrow_weekday_override: object = _UNSET,
+    tomorrow_date_override: object = _UNSET,
+    day_after_weekday_override: object = _UNSET,
+    day_after_date_override: object = _UNSET,
+    market_header_message: object = _UNSET,
+    entry_notice_message: object = _UNSET,
 ) -> BrokerStorefront:
     stmt = (
         select(BrokerStorefront)
@@ -864,6 +882,78 @@ async def update_broker_storefront(
             normalized_default_rate if normalized_default_rate is not None else Decimal("0.00")
         )
 
+    if trading_schedule_enabled is not _UNSET:
+        if not isinstance(trading_schedule_enabled, bool):
+            raise BrokerStorefrontError(
+                code="invalid_trading_schedule_flag",
+                detail="وضعیت زمان‌بندی معاملات نامعتبر است.",
+            )
+        storefront.trading_schedule_enabled = trading_schedule_enabled
+    if trading_days is not _UNSET:
+        storefront.trading_days = normalize_trading_days(trading_days)
+    if trading_open_time is not _UNSET:
+        storefront.trading_open_time = normalize_hhmm_time(
+            trading_open_time,
+            field_label="ساعت شروع معاملات",
+            allow_none=True,
+        )
+    if trading_close_time is not _UNSET:
+        storefront.trading_close_time = normalize_hhmm_time(
+            trading_close_time,
+            field_label="ساعت پایان معاملات",
+            allow_none=True,
+        )
+    if (
+        trading_schedule_enabled is not _UNSET
+        or trading_open_time is not _UNSET
+        or trading_close_time is not _UNSET
+    ):
+        validate_trading_hours(
+            getattr(storefront, "trading_open_time", None),
+            getattr(storefront, "trading_close_time", None),
+            schedule_enabled=bool(
+                getattr(storefront, "trading_schedule_enabled", False)
+            ),
+        )
+    if cash_cutoff_time is not _UNSET:
+        storefront.cash_cutoff_time = normalize_hhmm_time(
+            cash_cutoff_time,
+            field_label="ساعت پایان ثبت سفارش نقدی",
+            allow_none=True,
+        )
+    if tomorrow_weekday_override is not _UNSET:
+        storefront.tomorrow_weekday_override = normalize_persian_weekday_override(
+            tomorrow_weekday_override,
+            field_label="روز هفته فردا",
+        )
+    if tomorrow_date_override is not _UNSET:
+        storefront.tomorrow_date_override = normalize_jalali_date_override(
+            tomorrow_date_override,
+            field_label="تاریخ فردا",
+        )
+    if day_after_weekday_override is not _UNSET:
+        storefront.day_after_weekday_override = normalize_persian_weekday_override(
+            day_after_weekday_override,
+            field_label="روز هفته پس‌فردا",
+        )
+    if day_after_date_override is not _UNSET:
+        storefront.day_after_date_override = normalize_jalali_date_override(
+            day_after_date_override,
+            field_label="تاریخ پس‌فردا",
+        )
+    if market_header_message is not _UNSET:
+        storefront.market_header_message = _normalize_optional_text(
+            market_header_message,
+            field_label="پیام سربرگ بازار",
+            max_length=500,
+        )
+    if entry_notice_message is not _UNSET:
+        storefront.entry_notice_message = _normalize_optional_text(
+            entry_notice_message,
+            field_label="پیام اطلاع‌رسانی ورود",
+            max_length=1000,
+        )
+
     storefront.version_id = max(int(getattr(storefront, "version_id", 1) or 1), 1) + 1
     await db.flush()
     return storefront
@@ -881,6 +971,8 @@ async def create_broker_customer(
     max_trade_quantity: object = None,
     max_daily_trades: object = None,
     notes: object = None,
+    custom_market_header_message: object = None,
+    custom_entry_notice_message: object = None,
 ) -> BrokerCustomer:
     # Lock the parent storefront row so concurrent subdomain updates serialize against customer creation.
     sf_stmt = (
@@ -933,6 +1025,16 @@ async def create_broker_customer(
             )
 
     cleaned_notes = _normalize_optional_text(notes, field_label="یادداشت", max_length=300)
+    cleaned_custom_header = _normalize_optional_text(
+        custom_market_header_message,
+        field_label="پیام سربرگ بازار مشتری",
+        max_length=500,
+    )
+    cleaned_custom_notice = _normalize_optional_text(
+        custom_entry_notice_message,
+        field_label="پیام اطلاع‌رسانی ورود مشتری",
+        max_length=1000,
+    )
 
     dup_stmt = select(BrokerCustomer.id).where(
         BrokerCustomer.storefront_id == storefront.id,
@@ -953,6 +1055,8 @@ async def create_broker_customer(
         max_daily_trades=normalized_daily_trades,
         is_active=True,
         notes=cleaned_notes,
+        custom_market_header_message=cleaned_custom_header,
+        custom_entry_notice_message=cleaned_custom_notice,
     )
     db.add(customer)
     await db.flush()

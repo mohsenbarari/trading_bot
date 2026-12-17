@@ -30,11 +30,29 @@ def storefront_events_channel(storefront_id: int) -> str:
     return STOREFRONT_EVENT_CHANNEL_TEMPLATE.format(storefront_id=int(storefront_id))
 
 
+_CUSTOMER_HIDDEN_REALTIME_FIELDS = (
+    "commission_rate_snapshot",
+    "base_reference_price_toman",
+)
+
+
+def _customer_safe_realtime_payload(payload: dict) -> dict:
+    if not isinstance(payload, dict):
+        return payload
+    return {
+        key: value
+        for key, value in payload.items()
+        if key not in _CUSTOMER_HIDDEN_REALTIME_FIELDS
+        and "commission" not in str(key).lower()
+    }
+
+
 async def _publish_storefront_realtime_event_async(
     storefront_id: int,
     owner_user_id: int | None,
     event_type: str,
     payload: dict,
+    customer_payload: dict | None = None,
 ) -> None:
     if owner_user_id is not None:
         try:
@@ -50,8 +68,13 @@ async def _publish_storefront_realtime_event_async(
             )
 
     try:
+        channel_payload = (
+            customer_payload
+            if customer_payload is not None
+            else _customer_safe_realtime_payload(payload)
+        )
         envelope = json.dumps(
-            {"event": event_type, "data": payload},
+            {"event": event_type, "data": channel_payload},
             ensure_ascii=False,
             default=str,
         )
@@ -74,6 +97,7 @@ def publish_storefront_realtime_event(
     owner_user_id: int | None,
     event_type: str,
     payload: dict,
+    customer_payload: dict | None = None,
 ) -> None:
     """Best-effort realtime fanout: broker user channel plus storefront channel."""
 
@@ -82,12 +106,21 @@ def publish_storefront_realtime_event(
     except RuntimeError:
         loop = None
 
-    coroutine = _publish_storefront_realtime_event_async(
-        storefront_id,
-        owner_user_id,
-        event_type,
-        payload,
-    )
+    if customer_payload is not None:
+        coroutine = _publish_storefront_realtime_event_async(
+            storefront_id,
+            owner_user_id,
+            event_type,
+            payload,
+            customer_payload,
+        )
+    else:
+        coroutine = _publish_storefront_realtime_event_async(
+            storefront_id,
+            owner_user_id,
+            event_type,
+            payload,
+        )
     try:
         if loop is not None and loop.is_running():
             task = loop.create_task(coroutine)

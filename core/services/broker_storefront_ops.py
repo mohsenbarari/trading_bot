@@ -407,6 +407,8 @@ async def update_broker_customer(
     is_active: object = _UNSET,
     trading_restricted_until: object = _UNSET,
     notes: object = _UNSET,
+    custom_market_header_message: object = _UNSET,
+    custom_entry_notice_message: object = _UNSET,
 ) -> BrokerCustomer:
     await _lock_owned_storefront(db, storefront_id=storefront_id, owner_user_id=owner_user_id)
     customer = await _lock_storefront_customer(
@@ -462,6 +464,19 @@ async def update_broker_customer(
 
     if notes is not _UNSET:
         customer.notes = _normalize_optional_text(notes, field_label="یادداشت", max_length=300)
+
+    if custom_market_header_message is not _UNSET:
+        customer.custom_market_header_message = _normalize_optional_text(
+            custom_market_header_message,
+            field_label="پیام سربرگ بازار مشتری",
+            max_length=500,
+        )
+    if custom_entry_notice_message is not _UNSET:
+        customer.custom_entry_notice_message = _normalize_optional_text(
+            custom_entry_notice_message,
+            field_label="پیام اطلاع‌رسانی ورود مشتری",
+            max_length=1000,
+        )
 
     await db.flush()
     return customer

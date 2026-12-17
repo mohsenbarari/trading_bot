@@ -871,6 +871,41 @@ def _relay_remote(
         raise
 
 
+def _publish_storefront_quotes_sidecar(
+    market_store_path: Path,
+    snapshot_path: Path,
+) -> str | None:
+    """Best-effort storefront sidecar publish; never breaks coin-rates relay."""
+
+    try:
+        import sqlite3
+
+        from core.market_intelligence.storefront_estimator_feed import (
+            STOREFRONT_QUOTES_FILENAME,
+            build_storefront_estimator_feed,
+            publish_storefront_estimator_feed_atomically,
+        )
+
+        connection = sqlite3.connect(
+            f"file:{market_store_path}?mode=ro",
+            uri=True,
+            timeout=5,
+        )
+        try:
+            connection.row_factory = sqlite3.Row
+            payload = build_storefront_estimator_feed(
+                connection, as_of_utc=_utc_now()
+            )
+        finally:
+            connection.close()
+        return publish_storefront_estimator_feed_atomically(
+            snapshot_path.parent / STOREFRONT_QUOTES_FILENAME,
+            payload,
+        )
+    except Exception:
+        return None
+
+
 def _publish_and_relay(args: argparse.Namespace) -> int:
     source_root = _root(args.source_root, field="source")
     store = _file_inside(source_root, args.market_store, field="market_store")
@@ -1055,6 +1090,7 @@ def _publish_and_relay(args: argparse.Namespace) -> int:
         finally:
             candidate.unlink(missing_ok=True)
             watermark.unlink(missing_ok=True)
+    _publish_storefront_quotes_sidecar(store, snapshot_path)
     rates = snapshot["rates"]
     safe_no_data = safe_no_data_snapshot_assessment(snapshot)
     _emit(

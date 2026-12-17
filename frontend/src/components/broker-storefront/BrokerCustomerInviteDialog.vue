@@ -48,6 +48,8 @@ const minQuantity = ref('')
 const maxQuantity = ref('')
 const dailyTrades = ref('')
 const notes = ref('')
+const customHeader = ref('')
+const customNotice = ref('')
 const formError = ref<string | null>(null)
 const saving = ref(false)
 
@@ -116,6 +118,12 @@ const formErrorText = computed(() => {
   if (notes.value.trim().length > 300) {
     return 'یادداشت حداکثر ۳۰۰ کاراکتر است.'
   }
+  if (customHeader.value.trim().length > 500) {
+    return 'پیام هدر اختصاصی حداکثر ۵۰۰ کاراکتر است.'
+  }
+  if (customNotice.value.trim().length > 1000) {
+    return 'متن پنجره ورود اختصاصی حداکثر ۱۰۰۰ کاراکتر است.'
+  }
   return null
 })
 
@@ -145,6 +153,8 @@ function resetForm() {
   maxQuantity.value = ''
   dailyTrades.value = ''
   notes.value = ''
+  customHeader.value = ''
+  customNotice.value = ''
   formError.value = null
 }
 
@@ -195,6 +205,8 @@ async function submitCreate() {
         ? Number(normalizeAsciiDigits(dailyTrades.value).trim())
         : null,
       notes: notes.value.trim() || null,
+      custom_market_header_message: customHeader.value.trim() || null,
+      custom_entry_notice_message: customNotice.value.trim() || null,
     })
     activeCustomer.value = created
     justCreatedState.value = true
@@ -291,7 +303,7 @@ onBeforeUnmount(() => {
       </AppFormField>
 
       <details class="broker-invite__advanced">
-        <summary>تنظیمات اختیاری کارمزد و سقف معامله</summary>
+        <summary>تنظیمات اختیاری کارمزد، سقف معامله و پیام‌ها</summary>
         <div class="broker-invite__advanced-body">
           <AppFormField
             label="کارمزد اختصاصی (درصد)"
@@ -345,6 +357,28 @@ onBeforeUnmount(() => {
               rows="2"
               maxlength="300"
               data-testid="invite-customer-notes"
+            />
+          </AppFormField>
+          <AppFormField
+            label="پیام هدر اختصاصی (اختیاری)"
+            hint="خالی بگذارید تا پیام پیش‌فرض وب‌اپ نمایش داده شود."
+          >
+            <AppTextarea
+              v-model="customHeader"
+              rows="2"
+              maxlength="500"
+              data-testid="invite-custom-header"
+            />
+          </AppFormField>
+          <AppFormField
+            label="متن پنجره ورود اختصاصی (اختیاری)"
+            hint="خالی بگذارید تا متن پیش‌فرض وب‌اپ نمایش داده شود."
+          >
+            <AppTextarea
+              v-model="customNotice"
+              rows="2"
+              maxlength="1000"
+              data-testid="invite-custom-notice"
             />
           </AppFormField>
         </div>

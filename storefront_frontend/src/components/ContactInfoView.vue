@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, ref } from 'vue'
 import { Copy, LogOut, MapPin, Phone, ShieldCheck } from 'lucide-vue-next'
 import StorefrontPwaInstallCard from './StorefrontPwaInstallCard.vue'
-import { formatPercent, formatQuantity, normalizeAsciiDigits, toPersianDigits } from '../utils/format'
+import { formatQuantity, normalizeAsciiDigits, toPersianDigits } from '../utils/format'
 import { approvalModeDescription, approvalModeLabel } from '../utils/labels'
 import type { StorefrontCustomer, StorefrontPublicInfo } from '../services/storefrontApi'
 
@@ -21,10 +21,6 @@ const phoneHref = computed(() => {
   const digits = normalizeAsciiDigits(props.storefront.contact_phone ?? '').replace(/[^\d+]/g, '')
   return digits.length >= 4 ? `tel:${digits}` : null
 })
-
-const effectiveCommission = computed(
-  () => props.customer.effective_commission_rate ?? props.customer.commission_rate,
-)
 
 async function copyPhone(): Promise<void> {
   const phone = props.storefront.contact_phone
@@ -107,10 +103,6 @@ onBeforeUnmount(() => {
         <div>
           <dt>موبایل</dt>
           <dd class="tabular-nums" dir="ltr">{{ customer.mobile_number }}</dd>
-        </div>
-        <div>
-          <dt>کمیسیون مؤثر</dt>
-          <dd class="tabular-nums">{{ formatPercent(effectiveCommission) }}</dd>
         </div>
         <div>
           <dt>حداقل معامله</dt>
