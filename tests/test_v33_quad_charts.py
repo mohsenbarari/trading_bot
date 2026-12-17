@@ -1177,6 +1177,12 @@ class QuadChartsUiRenderingTests(unittest.TestCase):
             "sliceWindowCharts",
             "getPreparedPanel",
             "CACHE_TTL_MS",
+            "gregorianToJalali",
+            "tehranClockTicks",
+            "xLayout",
+            "epochOfX",
+            "JALALI_MONTHS",
+            "منطقهٔ پیش‌بینی آینده",
             "setInterval",
             "60000",
             "__v33QuadChartsBoot",
@@ -1209,6 +1215,43 @@ class QuadChartsUiRenderingTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(completed.returncode, 0, completed.stderr)
+        # Also verify JS Shamsi conversion executes accurately on known dates.
+        eval_code = (
+            "const m = require('fs').readFileSync(process.argv[1],'utf8')"
+            ".match(/function gregorianToJalali[\\s\\S]*?\\n  \\}/);"
+            "const fn = new Function(m[0] + '; return gregorianToJalali;')();"
+            "console.log(JSON.stringify(["
+            "fn(2026,12,17),"
+            "fn(2025,3,21),"
+            "fn(2025,3,20)"
+            "]));"
+        )
+        ev = subprocess.run(
+            ["node", "-e", eval_code, str(path)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(ev.returncode, 0, ev.stderr)
+        self.assertEqual(
+            json.loads(ev.stdout),
+            [[1405, 9, 26], [1404, 1, 1], [1403, 12, 30]],
+        )
+
+    def test_shamsi_dates_and_legend_in_ui_and_timestamps(self) -> None:
+        self.assertEqual(reader._gregorian_to_jalali(2026, 12, 17), (1405, 9, 26))
+        self.assertEqual(reader._gregorian_to_jalali(2025, 3, 21), (1404, 1, 1))
+        self.assertEqual(reader._gregorian_to_jalali(2025, 3, 20), (1403, 12, 30))
+        self.assertEqual(
+            reader._tehran_timestamp({"generated_at_utc": "2026-12-17T10:00:00Z"}),
+            "۱۴۰۵/۰۹/۲۶ ۱۳:۳۰",
+        )
+        section = reader.render_v33_quad_charts_section()
+        self.assertIn("v33-quad-legend", section)
+        self.assertIn("ساعت رسمی تهران (شمسی · UTC+۳:۳۰)", section)
+        self.assertIn('data-v33-hud="delta"', section)
+        self.assertIn('data-v33-hud="band"', section)
 
     def test_rendering_quad_charts_section_stays_stdlib_only(self) -> None:
         code = (

@@ -501,6 +501,7 @@ class GoldPanelRenderingTests(unittest.TestCase):
         self.assertIn("تعداد تسویه‌شده", panel)
         self.assertIn("۳۴,۷۲۸", panel)
         self.assertIn("زمان تهران:", panel)
+        self.assertIn("۱۴۰۵/۰۹/۲۶ ۱۳:۳۰", panel)
         self.assertIn("۱۳:۳۰", panel)
         self.assertIn("سن:", panel)
         self.assertIn("دقیقه", panel)

@@ -243,14 +243,70 @@ def _age_seconds(generated_at_utc: Any, now_utc: datetime | None = None) -> floa
     return max(0.0, delta)
 
 
+_JALALI_MONTHS_FA: tuple[str, ...] = (
+    "فروردین",
+    "اردیبهشت",
+    "خرداد",
+    "تیر",
+    "مرداد",
+    "شهریور",
+    "مهر",
+    "آبان",
+    "آذر",
+    "دی",
+    "بهمن",
+    "اسفند",
+)
+
+
+def _gregorian_to_jalali(gy: int, gm: int, gd: int) -> tuple[int, int, int]:
+    """Pure-stdlib exact Gregorian-to-Shamsi (Jalali) date conversion."""
+
+    g_d_m = (0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334)
+    gy2 = gy + 1 if gm > 2 else gy
+    days = (
+        355666
+        + (365 * gy)
+        + ((gy2 + 3) // 4)
+        - ((gy2 + 99) // 100)
+        + ((gy2 + 399) // 400)
+        + gd
+        + g_d_m[gm - 1]
+    )
+    jy = -1595 + (33 * (days // 12053))
+    days %= 12053
+    jy += 4 * (days // 1461)
+    days %= 1461
+    if days > 365:
+        jy += (days - 1) // 365
+        days = (days - 1) % 365
+    if days < 186:
+        jm = 1 + (days // 31)
+        jd = 1 + (days % 31)
+    else:
+        jm = 7 + ((days - 186) // 30)
+        jd = 1 + ((days - 186) % 30)
+    return (jy, jm, jd)
+
+
+def _format_shamsi_dt(dt_local: datetime) -> str:
+    jy, jm, jd = _gregorian_to_jalali(dt_local.year, dt_local.month, dt_local.day)
+    return f"{jy:04d}/{jm:02d}/{jd:02d} {dt_local.hour:02d}:{dt_local.minute:02d}".translate(
+        FA_DIGITS
+    )
+
+
 def _tehran_timestamp(snapshot: Mapping[str, Any]) -> str:
     parsed = _parse_utc(snapshot.get("generated_at_utc"))
     if parsed is not None:
-        local = parsed.astimezone(TEHRAN_TZ)
-        return local.strftime("%Y-%m-%d %H:%M").translate(FA_DIGITS)
+        return _format_shamsi_dt(parsed.astimezone(TEHRAN_TZ))
     origin_tehran = str(snapshot.get("origin_tehran") or "").strip()
     if origin_tehran:
-        return origin_tehran[:16].translate(FA_DIGITS)
+        try:
+            local = datetime.fromisoformat(origin_tehran[:16].replace(" ", "T"))
+            return _format_shamsi_dt(local)
+        except ValueError:
+            return origin_tehran[:16].translate(FA_DIGITS)
     return NO_DATA_TOKEN
 
 
@@ -1117,7 +1173,11 @@ def _render_quad_chart_card(
         '<span class="v33-quad-hud-item"><span>واقعی</span>'
         '<strong data-v33-hud="actual">—</strong></span>'
         '<span class="v33-quad-hud-item"><span>پیش‌بینی</span>'
-        '<strong data-v33-hud="pred">—</strong></span>'
+        '(<span class="v33-quad-hud-h" data-v33-hud="horizon">۶۰د</span>)'
+        '<strong data-v33-hud="pred">—</strong>'
+        '<span class="v33-quad-delta" data-v33-hud="delta"></span></span>'
+        '<span class="v33-quad-hud-item"><span>بازه ۸۰٪</span>'
+        '<strong data-v33-hud="band">—</strong></span>'
         '<span class="v33-quad-hud-item"><span>خطا</span>'
         '<strong data-v33-hud="err">—</strong></span>'
         '<span class="v33-quad-hud-item"><span>دقت جهت</span>'
@@ -1216,6 +1276,19 @@ def render_v33_quad_charts_section(
         "</div>"
         "</div>"
     )
+    legend = (
+        '<div class="v33-quad-legend" aria-label="راهنمای خطوط چارت">'
+        '<span class="v33-legend-item"><i class="v33-swatch v33-sw-actual"></i>'
+        "خط پیوسته: قیمت / حباب واقعی</span>"
+        '<span class="v33-legend-item"><i class="v33-swatch v33-sw-hist"></i>'
+        "خط‌چین بنفش: پیش‌بینی گذشته (روی ساعت هدف)</span>"
+        '<span class="v33-legend-item"><i class="v33-swatch v33-sw-fc"></i>'
+        "خط طلایی درخشان: مسیر پیش‌بینی آینده (+۳۰د تا +۴س)</span>"
+        '<span class="v33-legend-item"><i class="v33-swatch v33-sw-band"></i>'
+        "سایه طلایی: بازه اطمینان ۸۰٪</span>"
+        '<span class="v33-legend-clock">🕒 ساعت رسمی تهران (شمسی · UTC+۳:۳۰)</span>'
+        "</div>"
+    )
     footer = (
         '<div class="v33-quad-foot">'
         "نشانگر زندهٔ هر پنل: صعودی ↑ / نزولی ↓ / صبر ⏸ / تعطیل آخر هفته. "
@@ -1232,7 +1305,7 @@ def render_v33_quad_charts_section(
         f'data-v33-quad-horizon="{horizon}" '
         f'data-v33-quad-hours="{hours}" '
         f'data-v33-quad-bubble-unit="{bubble_unit}">'
-        f"{header}{toolbar}"
+        f"{header}{toolbar}{legend}"
         f'<div class="v33-quad-grid" id="v33-quad-charts-grid">{cards_html}</div>'
         f"{footer}"
         "</section>"
@@ -1906,16 +1979,18 @@ V33_QUAD_CHARTS_CSS = """
 body.v33-quad-fs-open { overflow: hidden; }
 .v33-quad-charts {
   display: flex; flex-direction: column; gap: 6px; direction: rtl; margin: 10px 0;
-  padding: 10px 12px; width: 100%; height: calc(100vh - 24px); min-height: 760px;
-  border-radius: 16px; background: #101a30;
-  border: 1px solid rgba(56, 189, 248, 0.28); color: #f8fafc;
+  padding: 10px 12px; width: 100%; height: calc(100vh - 24px); min-height: 780px;
+  border-radius: 16px;
+  background: linear-gradient(180deg, #0c1426 0%, #070d1b 100%);
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  box-shadow: 0 18px 48px rgba(2, 6, 23, 0.55); color: #f8fafc;
 }
 .v33-quad-charts:fullscreen,
 .v33-quad-charts:-webkit-full-screen,
 .v33-quad-charts.is-v33-fullscreen {
   position: fixed; inset: 0; width: 100vw; height: 100vh;
   max-width: none; min-height: 0; margin: 0; border-radius: 0;
-  z-index: 9999; padding: 8px 10px; background: #091020; border: 0;
+  z-index: 9999; padding: 8px 10px; background: #070d1b; border: 0;
 }
 .v33-quad-head {
   display: flex; flex-wrap: wrap; justify-content: space-between;
@@ -1932,12 +2007,13 @@ body.v33-quad-fs-open { overflow: hidden; }
 .v33-quad-btn {
   font-family: inherit; font-size: 11px; padding: 4px 10px;
   border-radius: 999px; border: 1px solid rgba(148, 163, 184, 0.35);
-  background: rgba(15, 23, 42, 0.75); color: #e2e8f0; cursor: pointer;
+  background: rgba(15, 23, 42, 0.8); color: #e2e8f0; cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
 }
 .v33-quad-btn:hover { border-color: rgba(56, 189, 248, 0.65); }
 .v33-quad-btn.is-active {
-  border-color: rgba(56, 189, 248, 0.75);
-  background: rgba(56, 189, 248, 0.18); color: #e0f2fe; font-weight: 700;
+  border-color: rgba(56, 189, 248, 0.82);
+  background: rgba(56, 189, 248, 0.20); color: #e0f2fe; font-weight: 700;
 }
 .v33-quad-fullscreen {
   border-color: rgba(56, 189, 248, 0.55);
@@ -1954,7 +2030,7 @@ body.v33-quad-fs-open { overflow: hidden; }
 .v33-quad-toolbar {
   display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center;
   padding: 6px 10px; border-radius: 12px; flex: 0 0 auto;
-  background: rgba(11, 19, 41, 0.65);
+  background: rgba(11, 19, 41, 0.72);
   border: 1px solid rgba(148, 163, 184, 0.18);
 }
 .v33-quad-group {
@@ -1965,39 +2041,58 @@ body.v33-quad-fs-open { overflow: hidden; }
   display: inline-flex; align-items: center; gap: 4px;
   font-size: 11px; color: #cbd5e1; cursor: pointer;
 }
+.v33-quad-legend {
+  display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center;
+  padding: 4px 10px; border-radius: 10px; flex: 0 0 auto;
+  background: rgba(15, 23, 42, 0.55);
+  border: 1px solid rgba(148, 163, 184, 0.14);
+  font-size: 10.5px; color: #cbd5e1;
+}
+.v33-legend-item { display: inline-flex; align-items: center; gap: 6px; }
+.v33-legend-clock { margin-inline-start: auto; color: #7dd3fc; font-weight: 700; }
+.v33-swatch { display: inline-block; width: 16px; height: 3px; border-radius: 2px; }
+.v33-sw-actual { background: linear-gradient(90deg, #10b981, #38bdf8); height: 3px; }
+.v33-sw-hist { border-top: 2px dashed #c084fc; height: 0; }
+.v33-sw-fc { background: #fbbf24; box-shadow: 0 0 6px #f59e0b; height: 3px; }
+.v33-sw-band { background: rgba(245, 158, 11, 0.28); border: 1px solid rgba(245, 158, 11, 0.55); height: 9px; }
 .v33-quad-grid,
 #v33-quad-charts-grid {
   display: flex; flex-direction: column; gap: 0; flex: 1 1 auto; min-height: 0;
-  border-radius: 14px; overflow: hidden; background: #0b1426;
+  border-radius: 14px; overflow: hidden; background: #070d1b;
   border: 1px solid rgba(56, 189, 248, 0.34);
 }
 .v33-quad-charts.is-crosshair #v33-quad-charts-grid {
-  border-color: rgba(56, 189, 248, 0.62);
+  border-color: rgba(56, 189, 248, 0.65);
 }
 .v33-quad-card {
   display: flex; flex-direction: column; flex: 1 1 0; min-height: 145px;
   padding: 0; gap: 0; border-radius: 0; border: 0;
-  border-bottom: 1px solid rgba(148, 163, 184, 0.24);
-  background: #0b1426; min-width: 0;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.20);
+  background: #070d1b; min-width: 0;
 }
 .v33-quad-card[data-v33-quad-card="master_price"] {
-  flex: 1.28 1 0; min-height: 180px; border-bottom: 0;
+  flex: 1.32 1 0; min-height: 185px; border-bottom: 0;
 }
 .v33-quad-pane-bar {
   display: flex; flex-wrap: wrap; align-items: center;
   justify-content: space-between; gap: 4px 12px; flex: 0 0 auto;
-  padding: 4px 10px; background: rgba(15, 23, 42, 0.82);
+  padding: 4px 10px; background: rgba(13, 21, 38, 0.92);
   border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+  border-inline-start: 3px solid #38bdf8;
 }
+.v33-quad-card[data-v33-quad-card="herat_usd"] .v33-quad-pane-bar { border-inline-start-color: #10b981; }
+.v33-quad-card[data-v33-quad-card="xau_ounce"] .v33-quad-pane-bar { border-inline-start-color: #f59e0b; }
+.v33-quad-card[data-v33-quad-card="abshodeh_bubble"] .v33-quad-pane-bar { border-inline-start-color: #a78bfa; }
+.v33-quad-card[data-v33-quad-card="master_price"] .v33-quad-pane-bar { border-inline-start-color: #38bdf8; }
 .v33-quad-card-head {
   display: flex; flex-wrap: wrap; justify-content: flex-start;
   align-items: center; gap: 8px;
 }
 .v33-quad-card-kicker {
-  display: inline-block; font-size: 10px; color: #7dd3fc; margin-inline-end: 6px;
+  display: inline-block; font-size: 10px; color: #7dd3fc; margin-inline-end: 6px; font-weight: 700;
 }
 .v33-quad-card-title {
-  display: inline-block; margin: 0; font-size: 12px; color: #f8fafc;
+  display: inline-block; margin: 0; font-size: 12px; color: #f8fafc; font-weight: 700;
 }
 .v33-quad-card-sub {
   display: inline-block; font-size: 10px; color: #94a3b8; margin-inline-start: 6px;
@@ -2010,15 +2105,15 @@ body.v33-quad-fs-open { overflow: hidden; }
 }
 .v33-quad-badge.is-up {
   color: #34d399; border-color: rgba(52, 211, 153, 0.5);
-  background: rgba(16, 185, 129, 0.12);
+  background: rgba(16, 185, 129, 0.14);
 }
 .v33-quad-badge.is-down {
   color: #fb7185; border-color: rgba(251, 113, 133, 0.5);
-  background: rgba(244, 63, 94, 0.12);
+  background: rgba(244, 63, 94, 0.14);
 }
 .v33-quad-badge.is-abstain {
   color: #fcd34d; border-color: rgba(252, 211, 77, 0.5);
-  background: rgba(245, 158, 11, 0.12);
+  background: rgba(245, 158, 11, 0.14);
 }
 .v33-quad-badge.is-closed {
   color: #fca5a5; border-color: rgba(244, 63, 94, 0.45);
@@ -2030,9 +2125,14 @@ body.v33-quad-fs-open { overflow: hidden; }
 }
 .v33-quad-hud-item { display: inline-flex; align-items: center; gap: 4px; }
 .v33-quad-hud strong { color: #f8fafc; font-weight: 700; }
+.v33-quad-hud-h { font-size: 10px; color: #fbbf24; }
+.v33-quad-delta { font-size: 10px; font-weight: 700; padding: 0 4px; border-radius: 4px; }
+.v33-quad-delta.is-pos { color: #34d399; background: rgba(16, 185, 129, 0.12); }
+.v33-quad-delta.is-neg { color: #fb7185; background: rgba(244, 63, 94, 0.12); }
+.v33-quad-delta.is-flat { color: #94a3b8; }
 .v33-quad-canvas-wrap {
   position: relative; flex: 1 1 auto; min-height: 110px;
-  border-radius: 0; border: 0; overflow: hidden; background: #0b1426;
+  border-radius: 0; border: 0; overflow: hidden; background: #070d1b;
 }
 .v33-quad-canvas {
   display: block; width: 100%; height: 100%; touch-action: pan-y;
@@ -2044,9 +2144,10 @@ body.v33-quad-fs-open { overflow: hidden; }
     flex: 0 0 auto; min-height: 0;
   }
   .v33-quad-charts:not(.is-v33-fullscreen) .v33-quad-canvas-wrap {
-    min-height: 185px; height: 185px;
+    min-height: 195px; height: 195px;
   }
   .v33-quad-card-sub { display: none; }
+  .v33-legend-clock { margin-inline-start: 0; }
 }
 .mg-v33-charts-cta {
   display: inline-flex; align-items: center; gap: 4px;
@@ -2145,30 +2246,62 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
     { key: "master_price", canvasId: "v33-chart-master", isTop: false, isBottom: true }
   ];
   var FA_DIGITS = ["۰", "۱", "۲", "۳", "۴", "۵", "۶", "۷", "۸", "۹"];
+  var JALALI_MONTHS = [
+    "فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور",
+    "مهر", "آبان", "آذر", "دی", "بهمن", "اسفند"
+  ];
+  var JALALI_WEEKDAYS = [
+    "یکشنبه", "دوشنبه", "سه‌شنبه", "چهارشنبه", "پنجشنبه", "جمعه", "شنبه"
+  ];
+  var TEHRAN_OFFSET_SEC = 12600;
+  var PANEL_THEMES = {
+    herat_usd: {
+      line: "#10b981",
+      fillTop: "rgba(16, 185, 129, 0.24)",
+      fillBot: "rgba(16, 185, 129, 0.01)"
+    },
+    xau_ounce: {
+      line: "#f59e0b",
+      fillTop: "rgba(245, 158, 11, 0.22)",
+      fillBot: "rgba(245, 158, 11, 0.01)"
+    },
+    abshodeh_bubble: {
+      line: "#a78bfa",
+      fillTop: "rgba(16, 185, 129, 0.24)",
+      fillBot: "rgba(244, 63, 94, 0.24)"
+    },
+    master_price: {
+      line: "#38bdf8",
+      fillTop: "rgba(56, 189, 248, 0.24)",
+      fillBot: "rgba(56, 189, 248, 0.01)"
+    }
+  };
   var COLORS = {
-    bg: "#0b1426",
-    grid: "rgba(148, 163, 184, 0.13)",
+    bg: "#070d1b",
+    grid: "rgba(148, 163, 184, 0.11)",
     axis: "#94a3b8",
+    axisDay: "#e2e8f0",
     muted: "#94a3b8",
     actual: "#38bdf8",
-    pred: "#f59e0b",
+    pred: "#c084fc",
     forecast: "#fbbf24",
     forecastDot: "#fde68a",
     glow: "rgba(245, 158, 11, 0.85)",
-    bandFill: "rgba(245, 158, 11, 0.13)",
-    bandStroke: "rgba(245, 158, 11, 0.28)",
+    bandFill: "rgba(245, 158, 11, 0.14)",
+    bandStroke: "rgba(245, 158, 11, 0.34)",
     weekendFill: "rgba(244, 63, 94, 0.10)",
     closed: "#fca5a5",
-    forecastFill: "rgba(245, 158, 11, 0.06)",
-    nowLine: "rgba(245, 158, 11, 0.55)",
+    forecastFill: "rgba(245, 158, 11, 0.055)",
+    nowLine: "rgba(245, 158, 11, 0.72)",
     nowText: "#fcd34d",
-    zeroLine: "rgba(226, 232, 240, 0.55)",
-    zeroText: "#cbd5e1",
+    zeroLine: "rgba(226, 232, 240, 0.65)",
+    zeroText: "#e2e8f0",
     up: "#34d399",
     down: "#fb7185",
     flat: "#fcd34d",
-    crosshair: "rgba(226, 232, 240, 0.65)",
-    crosshairText: "#e2e8f0"
+    crosshair: "rgba(226, 232, 240, 0.72)",
+    crosshairText: "#e2e8f0",
+    pillInk: "#070d1b"
   };
   var state = {
     booted: false,
@@ -2182,6 +2315,7 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
     charts: null,
     range: null,
     hoverEpoch: null,
+    hoverPanelKey: null,
     rafPending: false,
     windowBound: false,
     canvasBound: {},
@@ -2240,21 +2374,76 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
     return (value < 10 ? "0" : "") + value;
   }
 
+  function gregorianToJalali(gy, gm, gd) {
+    var gdm = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+    var gy2 = gm > 2 ? gy + 1 : gy;
+    var days = 355666 + (365 * gy)
+      + Math.floor((gy2 + 3) / 4)
+      - Math.floor((gy2 + 99) / 100)
+      + Math.floor((gy2 + 399) / 400)
+      + gd + gdm[gm - 1];
+    var jy = -1595 + (33 * Math.floor(days / 12053));
+    days %= 12053;
+    jy += 4 * Math.floor(days / 1461);
+    days %= 1461;
+    if (days > 365) {
+      jy += Math.floor((days - 1) / 365);
+      days = (days - 1) % 365;
+    }
+    var jm;
+    var jd;
+    if (days < 186) {
+      jm = 1 + Math.floor(days / 31);
+      jd = 1 + (days % 31);
+    } else {
+      jm = 7 + Math.floor((days - 186) / 30);
+      jd = 1 + ((days - 186) % 30);
+    }
+    return [jy, jm, jd];
+  }
+
   function tehranParts(epoch) {
-    var moment = new Date((Number(epoch) + 12600) * 1000);
+    var moment = new Date((Number(epoch) + TEHRAN_OFFSET_SEC) * 1000);
+    var gy = moment.getUTCFullYear();
+    var gm = moment.getUTCMonth() + 1;
+    var gd = moment.getUTCDate();
+    var jal = gregorianToJalali(gy, gm, gd);
     return {
-      month: moment.getUTCMonth() + 1,
-      day: moment.getUTCDate(),
+      gy: gy,
+      gm: gm,
+      gd: gd,
+      jy: jal[0],
+      jm: jal[1],
+      jd: jal[2],
+      monthName: JALALI_MONTHS[jal[1] - 1] || "",
+      weekdayName: JALALI_WEEKDAYS[moment.getUTCDay()] || "",
       hour: moment.getUTCHours(),
       minute: moment.getUTCMinutes()
     };
   }
 
-  function fmtTime(epoch, withDate) {
+  function fmtTehranClock(epoch) {
     var p = tehranParts(epoch);
-    var clock = faDigits(pad2(p.hour) + ":" + pad2(p.minute));
-    if (!withDate) return clock;
-    return faDigits(pad2(p.month) + "/" + pad2(p.day)) + " " + clock;
+    return faDigits(pad2(p.hour) + ":" + pad2(p.minute));
+  }
+
+  function fmtShamsiShort(epoch) {
+    var p = tehranParts(epoch);
+    return faDigits(String(p.jd)) + " " + p.monthName;
+  }
+
+  function fmtShamsiDateTime(epoch) {
+    return fmtShamsiShort(epoch) + " " + fmtTehranClock(epoch);
+  }
+
+  function fmtShamsiFull(epoch) {
+    var p = tehranParts(epoch);
+    return p.weekdayName + " " + faDigits(String(p.jd)) + " " + p.monthName
+      + " " + faDigits(String(p.jy)) + " · " + fmtTehranClock(epoch);
+  }
+
+  function fmtTime(epoch, withDate) {
+    return withDate ? fmtShamsiDateTime(epoch) : fmtTehranClock(epoch);
   }
 
   function unitOf(panel) {
@@ -2270,6 +2459,20 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
     return (signed ? faSigned(n, 0) : faNum(n, 0)) + " تومان";
   }
 
+  function fmtCompact(panel, value, signed) {
+    var n = numeric(value);
+    if (n === null) return "—";
+    var unit = unitOf(panel);
+    if (unit === "bps") return (signed ? faSigned(n, 1) : faNum(n, 1)) + " bps";
+    if (unit === "دلار") return (signed ? faSigned(n, 2) : faNum(n, 2)) + " $";
+    var abs = Math.abs(n);
+    var prefix = signed ? (n > 0 ? "+" : (n < 0 ? "-" : "")) : (n < 0 ? "-" : "");
+    if (abs >= 1e9) return prefix + faNum(abs / 1e9, 2) + " م‌د";
+    if (abs >= 1e6) return prefix + faNum(abs / 1e6, 2) + " م";
+    if (abs >= 1000) return prefix + faNum(Math.round(abs / 1000), 0) + " هز";
+    return prefix + faNum(abs, 0);
+  }
+
   function fmtAxis(panel, value) {
     var n = numeric(value);
     if (n === null) return "—";
@@ -2277,9 +2480,41 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
     if (unit === "bps") return faNum(n, 1);
     if (unit === "دلار") return faNum(n, 2);
     var abs = Math.abs(n);
-    if (abs >= 1e9) return faNum(n / 1e9, 2) + " میلیارد";
+    if (abs >= 1e9) return faNum(n / 1e9, 2) + " م‌د";
     if (abs >= 1e6) return faNum(n / 1e6, 2) + " م";
+    if (abs >= 10000) return faNum(Math.round(n / 1000), 0) + " هزار";
     return faNum(n, 0);
+  }
+
+  function horizonShortFa(h) {
+    if (h === "30m" || h === 30) return "۳۰د";
+    if (h === "60m" || h === 60) return "۱س";
+    if (h === "120m" || h === 120) return "۲س";
+    if (h === "240m" || h === 240) return "۴س";
+    return String(h || "");
+  }
+
+  function tehranClockTicks(minEpoch, nowEpoch) {
+    if (!isFinite(minEpoch) || !isFinite(nowEpoch) || nowEpoch <= minEpoch) {
+      return [];
+    }
+    var span = nowEpoch - minEpoch;
+    var step;
+    if (span <= 16 * 3600) step = 2 * 3600;
+    else if (span <= 30 * 3600) step = 4 * 3600;
+    else if (span <= 56 * 3600) step = 6 * 3600;
+    else if (span <= 84 * 3600) step = 12 * 3600;
+    else step = 24 * 3600;
+    var startLocal = Math.ceil((minEpoch + TEHRAN_OFFSET_SEC) / step) * step;
+    var firstEpoch = startLocal - TEHRAN_OFFSET_SEC;
+    var ticks = [];
+    for (var ep = firstEpoch; ep < nowEpoch - span * 0.035; ep += step) {
+      if (ep >= minEpoch + span * 0.025) {
+        ticks.push(ep);
+        if (ticks.length > 16) break;
+      }
+    }
+    return ticks;
   }
 
   function niceTicks(minimum, maximum, count) {
@@ -2321,22 +2556,67 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
   }
 
   function geometry(width, height, isBottom) {
-    var plotL = 12;
-    var plotR = Math.max(plotL + 40, width - 78);
+    var plotL = 10;
+    var plotR = Math.max(plotL + 60, width - 92);
     var plotT = 8;
-    var plotB = Math.max(plotT + 36, height - (isBottom ? 26 : 6));
+    var plotB = Math.max(plotT + 36, height - (isBottom ? 28 : 6));
     return {
       plotL: plotL, plotR: plotR, plotT: plotT, plotB: plotB,
-      plotW: plotR - plotL, plotH: plotB - plotT
+      plotW: plotR - plotL, plotH: plotB - plotT, width: width
+    };
+  }
+
+  function xLayout(range, geo) {
+    if (!range || range.max <= range.min) {
+      return { nowX: geo.plotR, histW: geo.plotW, fcW: 0, hasFc: false };
+    }
+    var now = numeric(range.now);
+    if (now === null || now <= range.min || now >= range.max) {
+      return { nowX: geo.plotR, histW: geo.plotW, fcW: 0, hasFc: false };
+    }
+    var fcW = Math.min(geo.plotW * 0.32, Math.max(120, Math.round(geo.plotW * 0.21)));
+    var histW = Math.max(40, geo.plotW - fcW);
+    return {
+      nowX: geo.plotL + histW,
+      histW: histW,
+      fcW: geo.plotW - histW,
+      hasFc: true
     };
   }
 
   function xOf(epoch, range, geo) {
     if (!range || range.max <= range.min) return geo.plotL;
-    var ratio = (Number(epoch) - range.min) / (range.max - range.min);
-    if (!isFinite(ratio)) ratio = 0;
-    ratio = Math.max(0, Math.min(1, ratio));
-    return geo.plotL + ratio * geo.plotW;
+    var val = Number(epoch);
+    var lay = xLayout(range, geo);
+    if (!lay.hasFc) {
+      var ratio = (val - range.min) / (range.max - range.min);
+      if (!isFinite(ratio)) ratio = 0;
+      return geo.plotL + Math.max(0, Math.min(1, ratio)) * geo.plotW;
+    }
+    if (val <= range.now) {
+      var rH = (val - range.min) / Math.max(1, range.now - range.min);
+      if (!isFinite(rH)) rH = 0;
+      return geo.plotL + Math.max(0, Math.min(1, rH)) * lay.histW;
+    }
+    var rF = (val - range.now) / Math.max(1, range.max - range.now);
+    if (!isFinite(rF)) rF = 0;
+    return lay.nowX + Math.max(0, Math.min(1, rF)) * lay.fcW;
+  }
+
+  function epochOfX(x, range, geo) {
+    if (!range || range.max <= range.min) return null;
+    var clampedX = Math.max(geo.plotL, Math.min(geo.plotR, x));
+    var lay = xLayout(range, geo);
+    if (!lay.hasFc) {
+      var f = (clampedX - geo.plotL) / Math.max(1, geo.plotW);
+      return range.min + f * (range.max - range.min);
+    }
+    if (clampedX <= lay.nowX) {
+      var fH = (clampedX - geo.plotL) / Math.max(1, lay.histW);
+      return range.min + fH * (range.now - range.min);
+    }
+    var fF = (clampedX - lay.nowX) / Math.max(1, lay.fcW);
+    return range.now + fF * (range.max - range.now);
   }
 
   function yOf(value, bounds, geo) {
@@ -2447,8 +2727,9 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
 
     var fc = Array.isArray(panel.forward_forecast) ? panel.forward_forecast : [];
     var fcPoints = [];
+    var fp = null;
     for (i = 0; i < fc.length; i++) {
-      var fp = fc[i] || {};
+      fp = fc[i] || {};
       var ft = numeric(fp.t);
       var fv = numeric(fp.pred);
       var fq10 = numeric(fp.q10);
@@ -2456,8 +2737,11 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
       if (ft !== null && fv !== null) {
         fcPoints.push({
           t: ft, v: fv,
+          h_min: numeric(fp.h_min),
+          h_label: fp.h_label || "",
           q10: fq10, q90: fq90,
-          dir: fp.dir, origin: numeric(fp.origin_t)
+          dir: fp.dir, conf: numeric(fp.conf),
+          origin: numeric(fp.origin_t)
         });
         predPoints.push({ t: ft, pred: fv });
         take(fv);
@@ -2556,6 +2840,37 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
     return dA <= dB ? candA : candB;
   }
 
+  function drawAxisPill(ctx, x, y, width, text, bgColor, textColor) {
+    var h = 16;
+    var halfH = h / 2;
+    ctx.save();
+    ctx.fillStyle = bgColor;
+    ctx.beginPath();
+    ctx.roundRect ? ctx.roundRect(x, y - halfH, width, h, 4) : ctx.rect(x, y - halfH, width, h);
+    ctx.fill();
+    ctx.fillStyle = textColor;
+    ctx.font = "bold 10px Tahoma, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(text, x + width / 2, y + 0.5);
+    ctx.restore();
+  }
+
+  function activeForecastPoint(prep, horizonStr) {
+    if (!prep || !prep.fcPoints || !prep.fcPoints.length) return null;
+    var targetMin = parseInt(String(horizonStr || "60m"), 10);
+    for (var i = 0; i < prep.fcPoints.length; i++) {
+      if (prep.fcPoints[i].h_min === targetMin) return prep.fcPoints[i];
+    }
+    return prep.fcPoints[0];
+  }
+
+  function dirFaLabel(dir) {
+    if (dir === "UP") return "صعودی ↑";
+    if (dir === "DOWN") return "نزولی ↓";
+    return "صبر ⏸";
+  }
+
   function drawPanel(panel, spec, canvas, range) {
     var preparedCanvas = prepareCanvas(canvas);
     if (!preparedCanvas) return;
@@ -2564,6 +2879,11 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
     var height = preparedCanvas.height;
     var isBottom = !!(spec && spec.isBottom);
     var isTop = !!(spec && spec.isTop);
+    var theme = PANEL_THEMES[spec.key] || {
+      line: COLORS.actual,
+      fillTop: "rgba(56, 189, 248, 0.22)",
+      fillBot: "rgba(56, 189, 248, 0.01)"
+    };
     ctx.clearRect(0, 0, width, height);
     ctx.fillStyle = COLORS.bg;
     ctx.fillRect(0, 0, width, height);
@@ -2579,6 +2899,8 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
       return;
     }
     var i;
+    var lay = xLayout(range, geo);
+    var nowEpoch = numeric(range.now);
 
     /* Weekend closure bands (Panel 2 XAU). */
     var bands = Array.isArray(panel.weekend_bands) ? panel.weekend_bands : [];
@@ -2603,35 +2925,26 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
       }
     }
 
-    /* Forward forecast zone (x > now) and vertical dashed "now" line. */
-    var nowEpoch = numeric(range.now);
-    if (nowEpoch !== null && nowEpoch > range.min && nowEpoch < range.max) {
-      var nowX = xOf(nowEpoch, range, geo);
+    /* Forward forecast corridor (right side from "now") and vertical dashed "now" line. */
+    var bandPoints = prep.bandPoints;
+    var actualPoints = prep.actualPoints;
+    var histPoints = prep.histPoints;
+    var fcPoints = prep.fcPoints;
+    var pathPoints = prep.pathPoints;
+
+    if (lay.hasFc) {
       ctx.fillStyle = COLORS.forecastFill;
-      ctx.fillRect(nowX, geo.plotT, Math.max(0, geo.plotR - nowX), geo.plotH);
-      ctx.save();
-      ctx.setLineDash([4, 4]);
-      ctx.strokeStyle = COLORS.nowLine;
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(nowX, geo.plotT);
-      ctx.lineTo(nowX, geo.plotB);
-      ctx.stroke();
-      ctx.restore();
+      ctx.fillRect(lay.nowX, geo.plotT, Math.max(0, geo.plotR - lay.nowX), geo.plotH);
       if (isTop) {
         ctx.fillStyle = COLORS.nowText;
-        ctx.font = "10px Tahoma, sans-serif";
-        ctx.textAlign = nowX > geo.plotR - 30 ? "right" : "left";
+        ctx.font = "bold 10px Tahoma, sans-serif";
+        ctx.textAlign = "center";
         ctx.textBaseline = "top";
-        ctx.fillText(
-          "الان",
-          nowX + (nowX > geo.plotR - 30 ? -4 : 4),
-          geo.plotT + 3
-        );
+        ctx.fillText("منطقهٔ پیش‌بینی آینده", lay.nowX + lay.fcW / 2, geo.plotT + 3);
       }
     }
 
-    /* Gridlines + Persian axis labels (shared X-axis labels on bottom pane). */
+    /* Gridlines + Tehran clock & Shamsi calendar axis labels. */
     ctx.save();
     ctx.strokeStyle = COLORS.grid;
     ctx.lineWidth = 1;
@@ -2649,25 +2962,58 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
       ctx.textBaseline = "middle";
       ctx.fillText(fmtAxis(panel, yv), geo.plotR + 6, yy);
     }
-    var xTicks = niceTicks(range.min, range.max, 6);
-    var withDate = range.max - range.min > 36 * 3600;
+    var xTicks = tehranClockTicks(range.min, nowEpoch !== null ? nowEpoch : range.max);
+    var lastDayKey = "";
     for (i = 0; i < xTicks.length; i++) {
       var xv = xTicks[i];
       var xx = xOf(xv, range, geo);
-      if (xx < geo.plotL - 1 || xx > geo.plotR + 1) continue;
+      if (xx < geo.plotL - 1 || xx > lay.nowX - 4) continue;
+      var tp = tehranParts(xv);
+      var dayKey = tp.jy + "-" + tp.jm + "-" + tp.jd;
+      var isMidnight = tp.hour === 0 && tp.minute === 0;
+      var showDay = isMidnight || dayKey !== lastDayKey;
+      lastDayKey = dayKey;
+      ctx.strokeStyle = showDay ? "rgba(148, 163, 184, 0.20)" : COLORS.grid;
       ctx.beginPath();
       ctx.moveTo(xx, geo.plotT);
       ctx.lineTo(xx, geo.plotB);
       ctx.stroke();
       if (isBottom) {
-        ctx.fillStyle = COLORS.axis;
+        var label = showDay ? fmtShamsiShort(xv) : fmtTehranClock(xv);
+        ctx.fillStyle = showDay ? COLORS.axisDay : COLORS.axis;
+        ctx.font = showDay ? "bold 10px Tahoma, sans-serif" : "10px Tahoma, sans-serif";
         ctx.textAlign = "center";
         ctx.textBaseline = "top";
-        var labelX = Math.min(Math.max(xx, geo.plotL + 28), geo.plotR - 28);
-        ctx.fillText(fmtTime(xv, withDate), labelX, geo.plotB + 6);
+        var labelX = Math.min(Math.max(xx, geo.plotL + 26), lay.nowX - 24);
+        ctx.fillText(label, labelX, geo.plotB + 6);
       }
     }
-    ctx.strokeStyle = "rgba(148, 163, 184, 0.24)";
+
+    /* Forward horizon vertical guides (+30d / +1s / +2s / +4s). */
+    var lastFcLblX = -Infinity;
+    for (i = 0; i < fcPoints.length; i++) {
+      var fcp = fcPoints[i];
+      var fcx = xOf(fcp.t, range, geo);
+      ctx.save();
+      ctx.setLineDash([2, 4]);
+      ctx.strokeStyle = "rgba(251, 191, 36, 0.20)";
+      ctx.beginPath();
+      ctx.moveTo(fcx, geo.plotT);
+      ctx.lineTo(fcx, geo.plotB);
+      ctx.stroke();
+      ctx.restore();
+      if (isBottom && Math.abs(fcx - lastFcLblX) >= 24) {
+        lastFcLblX = fcx;
+        ctx.fillStyle = COLORS.nowText;
+        ctx.font = "bold 9.5px Tahoma, sans-serif";
+        ctx.textAlign = Math.abs(fcx - geo.plotR) < 16 ? "right" : "center";
+        ctx.textBaseline = "top";
+        ctx.fillText("+" + horizonShortFa(fcp.h_min), fcx, geo.plotB + 6);
+      }
+    }
+
+    /* Clean L-axis divider (continuous Y gutter + bottom shared timeline). */
+    ctx.strokeStyle = "rgba(148, 163, 184, 0.26)";
     ctx.beginPath();
     ctx.moveTo(geo.plotR, geo.plotT);
     ctx.lineTo(geo.plotR, geo.plotB);
@@ -2678,14 +3024,40 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
     ctx.stroke();
     ctx.restore();
 
-    /* Panel 4 horizontal zero equilibrium line. */
+    /* "Now" boundary dashed vertical line & Tehran clock pill. */
+    if (lay.hasFc && nowEpoch !== null) {
+      ctx.save();
+      ctx.setLineDash([4, 3]);
+      ctx.strokeStyle = COLORS.nowLine;
+      ctx.lineWidth = 1.3;
+      ctx.beginPath();
+      ctx.moveTo(lay.nowX, geo.plotT);
+      ctx.lineTo(lay.nowX, geo.plotB);
+      ctx.stroke();
+      ctx.restore();
+      if (isTop) {
+        drawAxisPill(ctx, lay.nowX - 30, geo.plotT + 10, 60, "الان " + fmtTehranClock(nowEpoch), "#f59e0b", COLORS.pillInk);
+      }
+      if (isBottom) {
+        ctx.save();
+        ctx.fillStyle = COLORS.nowText;
+        ctx.font = "bold 10px Tahoma, sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "top";
+        ctx.fillText("الان", lay.nowX, geo.plotB + 6);
+        ctx.restore();
+      }
+    }
+
+    /* Panel 3 horizontal zero equilibrium line (Abshodeh Bubble). */
     var zeroLine = numeric(panel.zero_line);
+    var zeroY = null;
     if (zeroLine !== null) {
-      var zeroY = yOf(zeroLine, bounds, geo);
+      zeroY = yOf(zeroLine, bounds, geo);
       ctx.save();
       ctx.setLineDash([6, 5]);
       ctx.strokeStyle = COLORS.zeroLine;
-      ctx.lineWidth = 1.2;
+      ctx.lineWidth = 1.3;
       ctx.beginPath();
       ctx.moveTo(geo.plotL, zeroY);
       ctx.lineTo(geo.plotR, zeroY);
@@ -2695,50 +3067,123 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
       ctx.font = "10px Tahoma, sans-serif";
       ctx.textAlign = "right";
       ctx.textBaseline = "bottom";
-      ctx.fillText("خط تعادل صفر حباب", geo.plotR - 4, zeroY - 3);
+      ctx.fillText("خط تعادل صفر حباب", geo.plotR - 6, zeroY - 3);
     }
 
-
-    var bandPoints = prep.bandPoints;
-    var actualPoints = prep.actualPoints;
-    var histPoints = prep.histPoints;
-    var fcPoints = prep.fcPoints;
-    var pathPoints = prep.pathPoints;
-
-    /* q10..q90 uncertainty band across history + forward forecast. */
-    if (state.showBand && bandPoints.length >= 2) {
-      ctx.save();
-      ctx.beginPath();
-      ctx.moveTo(
-        xOf(bandPoints[0].t, range, geo),
-        yOf(bandPoints[0].q90, bounds, geo)
-      );
-      for (i = 1; i < bandPoints.length; i++) {
-        ctx.lineTo(
-          xOf(bandPoints[i].t, range, geo),
-          yOf(bandPoints[i].q90, bounds, geo)
-        );
+    /* q10..q90 uncertainty band (history + smooth forward fan from live spot). */
+    if (state.showBand) {
+      var histBandPts = [];
+      for (i = 0; i < bandPoints.length; i++) {
+        if (nowEpoch === null || bandPoints[i].t <= nowEpoch) histBandPts.push(bandPoints[i]);
       }
-      for (i = bandPoints.length - 1; i >= 0; i--) {
-        ctx.lineTo(
-          xOf(bandPoints[i].t, range, geo),
-          yOf(bandPoints[i].q10, bounds, geo)
-        );
+      if (histBandPts.length >= 2) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(xOf(histBandPts[0].t, range, geo), yOf(histBandPts[0].q90, bounds, geo));
+        for (i = 1; i < histBandPts.length; i++) {
+          ctx.lineTo(xOf(histBandPts[i].t, range, geo), yOf(histBandPts[i].q90, bounds, geo));
+        }
+        for (i = histBandPts.length - 1; i >= 0; i--) {
+          ctx.lineTo(xOf(histBandPts[i].t, range, geo), yOf(histBandPts[i].q10, bounds, geo));
+        }
+        ctx.closePath();
+        ctx.fillStyle = "rgba(192, 132, 252, 0.08)";
+        ctx.fill();
+        ctx.restore();
       }
-      ctx.closePath();
-      ctx.fillStyle = COLORS.bandFill;
-      ctx.fill();
-      ctx.strokeStyle = COLORS.bandStroke;
-      ctx.lineWidth = 1;
-      ctx.stroke();
-      ctx.restore();
+      if (fcPoints.length) {
+        var fcBand = [];
+        if (actualPoints.length) {
+          var spotAnchor = actualPoints[actualPoints.length - 1];
+          fcBand.push({ t: spotAnchor.t, q10: spotAnchor.v, q90: spotAnchor.v });
+        }
+        for (i = 0; i < fcPoints.length; i++) {
+          if (fcPoints[i].q10 !== null && fcPoints[i].q90 !== null) {
+            fcBand.push({ t: fcPoints[i].t, q10: fcPoints[i].q10, q90: fcPoints[i].q90 });
+          }
+        }
+        if (fcBand.length >= 2) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.moveTo(xOf(fcBand[0].t, range, geo), yOf(fcBand[0].q90, bounds, geo));
+          for (i = 1; i < fcBand.length; i++) {
+            ctx.lineTo(xOf(fcBand[i].t, range, geo), yOf(fcBand[i].q90, bounds, geo));
+          }
+          for (i = fcBand.length - 1; i >= 0; i--) {
+            ctx.lineTo(xOf(fcBand[i].t, range, geo), yOf(fcBand[i].q10, bounds, geo));
+          }
+          ctx.closePath();
+          ctx.fillStyle = COLORS.bandFill;
+          ctx.fill();
+          ctx.strokeStyle = COLORS.bandStroke;
+          ctx.lineWidth = 1;
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
     }
 
-    /* Actual line (crisp solid cyan). */
+    /* Actual area gradient + crisp line. */
     if (actualPoints.length) {
+      if (actualPoints.length >= 2) {
+        if (zeroY !== null) {
+          /* Bipolar fill for Abshodeh Bubble around zero line. */
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(geo.plotL, geo.plotT, geo.plotW, Math.max(0, zeroY - geo.plotT));
+          ctx.clip();
+          ctx.beginPath();
+          ctx.moveTo(xOf(actualPoints[0].t, range, geo), zeroY);
+          for (i = 0; i < actualPoints.length; i++) {
+            ctx.lineTo(xOf(actualPoints[i].t, range, geo), yOf(actualPoints[i].v, bounds, geo));
+          }
+          ctx.lineTo(xOf(actualPoints[actualPoints.length - 1].t, range, geo), zeroY);
+          ctx.closePath();
+          var gPos = ctx.createLinearGradient(0, geo.plotT, 0, zeroY);
+          gPos.addColorStop(0, "rgba(16, 185, 129, 0.32)");
+          gPos.addColorStop(1, "rgba(16, 185, 129, 0.03)");
+          ctx.fillStyle = gPos;
+          ctx.fill();
+          ctx.restore();
+
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(geo.plotL, zeroY, geo.plotW, Math.max(0, geo.plotB - zeroY));
+          ctx.clip();
+          ctx.beginPath();
+          ctx.moveTo(xOf(actualPoints[0].t, range, geo), zeroY);
+          for (i = 0; i < actualPoints.length; i++) {
+            ctx.lineTo(xOf(actualPoints[i].t, range, geo), yOf(actualPoints[i].v, bounds, geo));
+          }
+          ctx.lineTo(xOf(actualPoints[actualPoints.length - 1].t, range, geo), zeroY);
+          ctx.closePath();
+          var gNeg = ctx.createLinearGradient(0, zeroY, 0, geo.plotB);
+          gNeg.addColorStop(0, "rgba(244, 63, 94, 0.03)");
+          gNeg.addColorStop(1, "rgba(244, 63, 94, 0.32)");
+          ctx.fillStyle = gNeg;
+          ctx.fill();
+          ctx.restore();
+        } else {
+          ctx.save();
+          ctx.beginPath();
+          ctx.moveTo(xOf(actualPoints[0].t, range, geo), geo.plotB);
+          for (i = 0; i < actualPoints.length; i++) {
+            ctx.lineTo(xOf(actualPoints[i].t, range, geo), yOf(actualPoints[i].v, bounds, geo));
+          }
+          ctx.lineTo(xOf(actualPoints[actualPoints.length - 1].t, range, geo), geo.plotB);
+          ctx.closePath();
+          var grad = ctx.createLinearGradient(0, geo.plotT, 0, geo.plotB);
+          grad.addColorStop(0, theme.fillTop);
+          grad.addColorStop(1, theme.fillBot);
+          ctx.fillStyle = grad;
+          ctx.fill();
+          ctx.restore();
+        }
+      }
+
       ctx.save();
-      ctx.strokeStyle = COLORS.actual;
-      ctx.lineWidth = 2;
+      ctx.strokeStyle = theme.line;
+      ctx.lineWidth = 2.1;
       ctx.lineJoin = "round";
       ctx.lineCap = "round";
       ctx.beginPath();
@@ -2748,25 +3193,26 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
         if (i === 0) ctx.moveTo(ax, ay); else ctx.lineTo(ax, ay);
       }
       ctx.stroke();
-      if (actualPoints.length === 1) {
-        ctx.fillStyle = COLORS.actual;
-        ctx.beginPath();
-        ctx.arc(
-          xOf(actualPoints[0].t, range, geo),
-          yOf(actualPoints[0].v, bounds, geo),
-          2.5, 0, Math.PI * 2
-        );
-        ctx.fill();
-      }
+      var liveSpotPt = actualPoints[actualPoints.length - 1];
+      var liveSpotX = xOf(liveSpotPt.t, range, geo);
+      var liveSpotY = yOf(liveSpotPt.v, bounds, geo);
+      ctx.fillStyle = theme.line;
+      ctx.strokeStyle = COLORS.bg;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(liveSpotX, liveSpotY, 3.6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
       ctx.restore();
     }
 
-    /* Historical predictions plotted at target_epoch (dashed amber). */
+    /* Historical predictions plotted at target_epoch (clean dashed violet, zero dot clutter). */
     if (histPoints.length) {
       ctx.save();
       ctx.strokeStyle = COLORS.pred;
-      ctx.lineWidth = 1.6;
-      ctx.setLineDash([5, 4]);
+      ctx.lineWidth = 1.45;
+      ctx.globalAlpha = 0.85;
+      ctx.setLineDash([4, 4]);
       ctx.beginPath();
       for (i = 0; i < histPoints.length; i++) {
         var hpx = xOf(histPoints[i].t, range, geo);
@@ -2774,41 +3220,17 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
         if (i === 0) ctx.moveTo(hpx, hpy); else ctx.lineTo(hpx, hpy);
       }
       ctx.stroke();
-      ctx.setLineDash([]);
-      ctx.fillStyle = COLORS.pred;
-      var lastDotX = -Infinity;
-      for (i = 0; i < histPoints.length; i++) {
-        var dotX = xOf(histPoints[i].t, range, geo);
-        if (i < histPoints.length - 1 && Math.abs(dotX - lastDotX) < 6) continue;
-        lastDotX = dotX;
-        ctx.beginPath();
-        ctx.arc(dotX, yOf(histPoints[i].v, bounds, geo), 2.1, 0, Math.PI * 2);
-        ctx.fill();
-      }
       ctx.restore();
     }
 
-    /* Forward 4-horizon trajectory glowing from latest actual to targets. */
+    /* Forward 4-horizon trajectory + highlighted selected horizon + Y-axis pills. */
+    var selectedFc = activeForecastPoint(prep, state.horizon);
     if (fcPoints.length) {
-      if (state.showBand) {
-        ctx.save();
-        ctx.strokeStyle = COLORS.bandStroke;
-        ctx.lineWidth = 1;
-        for (i = 0; i < fcPoints.length; i++) {
-          if (fcPoints[i].q10 === null || fcPoints[i].q90 === null) continue;
-          var whiskerX = xOf(fcPoints[i].t, range, geo);
-          ctx.beginPath();
-          ctx.moveTo(whiskerX, yOf(fcPoints[i].q10, bounds, geo));
-          ctx.lineTo(whiskerX, yOf(fcPoints[i].q90, bounds, geo));
-          ctx.stroke();
-        }
-        ctx.restore();
-      }
       ctx.save();
       ctx.shadowColor = COLORS.glow;
       ctx.shadowBlur = 10;
       ctx.strokeStyle = COLORS.forecast;
-      ctx.lineWidth = 2.4;
+      ctx.lineWidth = 2.6;
       ctx.lineJoin = "round";
       ctx.lineCap = "round";
       ctx.beginPath();
@@ -2819,24 +3241,46 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
       }
       ctx.stroke();
       ctx.restore();
-      ctx.save();
-      ctx.fillStyle = COLORS.forecastDot;
-      ctx.strokeStyle = COLORS.forecast;
-      ctx.lineWidth = 1.2;
+
       for (i = 0; i < fcPoints.length; i++) {
+        var nodePt = fcPoints[i];
+        var nx = xOf(nodePt.t, range, geo);
+        var ny = yOf(nodePt.v, bounds, geo);
+        var nodeColor = nodePt.dir === "UP"
+          ? COLORS.up
+          : (nodePt.dir === "DOWN" ? COLORS.down : COLORS.forecastDot);
+        var isSel = selectedFc && nodePt.t === selectedFc.t;
+        if (isSel) {
+          ctx.save();
+          ctx.setLineDash([3, 3]);
+          ctx.strokeStyle = "rgba(251, 191, 36, 0.50)";
+          ctx.beginPath();
+          ctx.moveTo(nx, ny);
+          ctx.lineTo(geo.plotR, ny);
+          ctx.stroke();
+          ctx.restore();
+
+          ctx.save();
+          ctx.strokeStyle = COLORS.forecast;
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.arc(nx, ny, 7, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.restore();
+        }
+        ctx.save();
+        ctx.fillStyle = nodeColor;
+        ctx.strokeStyle = COLORS.bg;
+        ctx.lineWidth = 1.5;
         ctx.beginPath();
-        ctx.arc(
-          xOf(fcPoints[i].t, range, geo),
-          yOf(fcPoints[i].v, bounds, geo),
-          3.2, 0, Math.PI * 2
-        );
+        ctx.arc(nx, ny, isSel ? 4.4 : 3.2, 0, Math.PI * 2);
         ctx.fill();
         ctx.stroke();
+        ctx.restore();
       }
-      ctx.restore();
     }
 
-    /* Directional markers (UP ▲ / DOWN ▼ / ABSTAIN ⏸) with min-pixel declutter. */
+    /* Directional markers: sparse in history (>= 46px), all 4 on forward trajectory. */
     if (state.showMarkers) {
       ctx.save();
       ctx.font = "11px Tahoma, sans-serif";
@@ -2847,7 +3291,7 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
       var drawMarker = function (mx, pointV, direction) {
         var code = direction === "UP" || direction === "DOWN" ? direction : "ABSTAIN";
         var my = yOf(pointV, bounds, geo);
-        var offset = code === "UP" ? -9 : (code === "DOWN" ? 14 : -9);
+        var offset = code === "UP" ? -10 : (code === "DOWN" ? 15 : -10);
         ctx.fillStyle = markerColor[code];
         ctx.fillText(markerGlyph[code], mx, my + offset);
       };
@@ -2855,7 +3299,7 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
       for (i = 0; i < histPoints.length; i++) {
         var hm = histPoints[i];
         var hmx = xOf(hm.t, range, geo);
-        if (i < histPoints.length - 1 && Math.abs(hmx - lastMarkerX) < 14) continue;
+        if (i < histPoints.length - 1 && Math.abs(hmx - lastMarkerX) < 46) continue;
         lastMarkerX = hmx;
         drawMarker(hmx, hm.v, hm.dir);
       }
@@ -2866,8 +3310,26 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
       ctx.restore();
     }
 
+    /* TradingView-style Y-axis price pills for Live Spot & Selected Forecast Target. */
+    var pillX = geo.plotR + 4;
+    var pillW = Math.max(54, width - pillX - 4);
+    var spotPillY = null;
+    if (actualPoints.length) {
+      var lastAct = actualPoints[actualPoints.length - 1];
+      spotPillY = Math.max(geo.plotT + 9, Math.min(geo.plotB - 9, yOf(lastAct.v, bounds, geo)));
+      drawAxisPill(ctx, pillX, spotPillY, pillW, fmtCompact(panel, lastAct.v, false), theme.line, COLORS.pillInk);
+    }
+    if (selectedFc) {
+      var fcPillY = Math.max(geo.plotT + 9, Math.min(geo.plotB - 9, yOf(selectedFc.v, bounds, geo)));
+      if (spotPillY !== null && Math.abs(fcPillY - spotPillY) < 18) {
+        fcPillY = fcPillY >= spotPillY
+          ? Math.min(geo.plotB - 9, spotPillY + 18)
+          : Math.max(geo.plotT + 9, spotPillY - 18);
+      }
+      drawAxisPill(ctx, pillX, fcPillY, pillW, fmtCompact(panel, selectedFc.v, false), "#f59e0b", COLORS.pillInk);
+    }
 
-    /* Synchronized crosshair (shared hover epoch across all four canvases). */
+    /* Synchronized crosshair + floating detail card on hovered pane. */
     var hoverEpoch = numeric(state.hoverEpoch);
     if (hoverEpoch !== null && hoverEpoch >= range.min && hoverEpoch <= range.max) {
       var crossX = xOf(hoverEpoch, range, geo);
@@ -2880,37 +3342,73 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
       ctx.lineTo(crossX, geo.plotB);
       ctx.stroke();
       ctx.restore();
-      var nearest = nearestByT(actualPoints, hoverEpoch);
-      if (nearest && Math.abs(nearest.t - hoverEpoch) <= (range.max - range.min) * 0.08) {
+      var inFcZone = nowEpoch !== null && hoverEpoch > nowEpoch && fcPoints.length;
+      var snapTarget = inFcZone
+        ? nearestByT(fcPoints, hoverEpoch)
+        : nearestByT(actualPoints, hoverEpoch);
+      if (snapTarget) {
         ctx.save();
-        ctx.fillStyle = COLORS.actual;
+        ctx.fillStyle = inFcZone ? COLORS.forecast : theme.line;
         ctx.strokeStyle = COLORS.bg;
-        ctx.lineWidth = 1.5;
+        ctx.lineWidth = 1.6;
         ctx.beginPath();
-        ctx.arc(
-          xOf(nearest.t, range, geo),
-          yOf(nearest.v, bounds, geo),
-          3.4, 0, Math.PI * 2
-        );
+        ctx.arc(xOf(snapTarget.t, range, geo), yOf(snapTarget.v, bounds, geo), 3.8, 0, Math.PI * 2);
         ctx.fill();
         ctx.stroke();
         ctx.restore();
       }
       if (isTop || isBottom) {
-        ctx.save();
-        ctx.font = "10px Tahoma, sans-serif";
-        ctx.textBaseline = "top";
-        var hoverLabel = fmtTime(hoverEpoch, range.max - range.min > 36 * 3600);
-        var labelY = isTop ? (geo.plotT + 2) : (geo.plotB + 6);
-        var alignRight = crossX > geo.plotR - 70;
+        var hoverTimeText = fmtShamsiDateTime(hoverEpoch);
+        var lblW = 94;
+        var pillLeft = Math.max(geo.plotL, Math.min(geo.plotR - lblW, crossX - lblW / 2));
         if (isBottom) {
-          ctx.fillStyle = COLORS.bg;
-          var pillX = alignRight ? Math.max(geo.plotL, crossX - 66) : Math.min(geo.plotR - 62, crossX + 2);
-          ctx.fillRect(pillX, geo.plotB + 3, 64, 16);
+          drawAxisPill(ctx, pillLeft, geo.plotB + 12, lblW, hoverTimeText, "#1e293b", "#f8fafc");
+        } else {
+          drawAxisPill(ctx, pillLeft, geo.plotT + 10, lblW, hoverTimeText, "#1e293b", "#f8fafc");
         }
-        ctx.fillStyle = COLORS.crosshairText;
-        ctx.textAlign = alignRight ? "right" : "left";
-        ctx.fillText(hoverLabel, alignRight ? (crossX - 4) : (crossX + 4), labelY);
+      }
+      if (spec.key === state.hoverPanelKey) {
+        var lines = [];
+        if (inFcZone && snapTarget) {
+          var liveVal = prep.latestActual;
+          var diff = liveVal !== null ? (snapTarget.v - liveVal) : null;
+          lines.push("افق +" + horizonShortFa(snapTarget.h_min) + " · " + fmtShamsiDateTime(snapTarget.t));
+          lines.push("هدف: " + fmtValue(panel, snapTarget.v, false) + (diff !== null ? " (" + fmtCompact(panel, diff, true) + ")" : ""));
+          lines.push("بازه ۸۰٪: " + fmtCompact(panel, snapTarget.q10, false) + " تا " + fmtCompact(panel, snapTarget.q90, false) + " · " + dirFaLabel(snapTarget.dir));
+        } else {
+          var nAct = nearestByT(actualPoints, hoverEpoch);
+          var nPred = nearestByT(prep.predPoints, hoverEpoch);
+          var aVal = nAct ? nAct.v : null;
+          var pVal = nPred ? nPred.pred : null;
+          lines.push(fmtShamsiFull(hoverEpoch));
+          lines.push("واقعی: " + fmtValue(panel, aVal, false));
+          lines.push("پیش‌بینی: " + fmtValue(panel, pVal, false) + (aVal !== null && pVal !== null ? " | خطا: " + fmtCompact(panel, aVal - pVal, true) : ""));
+        }
+        ctx.save();
+        ctx.font = "10.5px Tahoma, sans-serif";
+        var maxTw = 0;
+        for (i = 0; i < lines.length; i++) {
+          var tw = ctx.measureText(lines[i]).width;
+          if (tw > maxTw) maxTw = tw;
+        }
+        var boxW = Math.min(geo.plotW - 16, Math.max(150, Math.round(maxTw + 18)));
+        var boxH = lines.length * 16 + 10;
+        var boxX = crossX > geo.plotL + geo.plotW * 0.55 ? geo.plotL + 8 : Math.max(geo.plotL + 8, geo.plotR - boxW - 8);
+        var boxY = geo.plotT + (isTop ? 22 : 6);
+        ctx.fillStyle = "rgba(15, 23, 42, 0.92)";
+        ctx.strokeStyle = "rgba(56, 189, 248, 0.45)";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.roundRect ? ctx.roundRect(boxX, boxY, boxW, boxH, 8) : ctx.rect(boxX, boxY, boxW, boxH);
+        ctx.fill();
+        ctx.stroke();
+        ctx.textAlign = "right";
+        ctx.textBaseline = "top";
+        for (i = 0; i < lines.length; i++) {
+          ctx.fillStyle = i === 0 ? "#7dd3fc" : "#f8fafc";
+          ctx.font = i === 0 ? "bold 10.5px Tahoma, sans-serif" : "10.5px Tahoma, sans-serif";
+          ctx.fillText(lines[i], boxX + boxW - 9, boxY + 6 + i * 16);
+        }
         ctx.restore();
       }
     }
@@ -3029,19 +3527,52 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
       var errValue = numeric(metrics.mae_unit);
       var hitValue = numeric(metrics.dir_hit_rate);
       if (actualValue === null && prep) actualValue = prep.latestActual;
-      if (predValue === null && prep) predValue = prep.latestPred;
+      var selFc = activeForecastPoint(prep, state.horizon);
+      if (selFc) predValue = selFc.v;
+      else if (predValue === null && prep) predValue = prep.latestPred;
+      var horizonLabel = horizonShortFa(state.horizon);
+      var bandText = selFc && selFc.q10 !== null && selFc.q90 !== null
+        ? fmtCompact(panel, selFc.q10, false) + " تا " + fmtCompact(panel, selFc.q90, false)
+        : "—";
       var hovering = hoverEpoch !== null;
+      var deltaValue = actualValue !== null && predValue !== null ? (predValue - actualValue) : null;
       if (hovering && prep) {
-        var nearestActual = nearestByT(prep.actualPoints, hoverEpoch);
-        var nearestPred = nearestByT(prep.predPoints, hoverEpoch);
-        if (nearestActual) actualValue = nearestActual.v;
-        if (nearestPred) predValue = nearestPred.pred;
-        if (actualValue !== null && predValue !== null) {
-          errValue = actualValue - predValue;
+        var nowEp = state.range && numeric(state.range.now);
+        if (nowEp !== null && hoverEpoch > nowEp && prep.fcPoints.length) {
+          var hFc = nearestByT(prep.fcPoints, hoverEpoch);
+          if (hFc) {
+            predValue = hFc.v;
+            horizonLabel = "+" + horizonShortFa(hFc.h_min);
+            deltaValue = actualValue !== null ? (predValue - actualValue) : null;
+            bandText = hFc.q10 !== null && hFc.q90 !== null
+              ? fmtCompact(panel, hFc.q10, false) + " تا " + fmtCompact(panel, hFc.q90, false)
+              : "—";
+          }
+        } else {
+          var nearestActual = nearestByT(prep.actualPoints, hoverEpoch);
+          var nearestPred = nearestByT(prep.predPoints, hoverEpoch);
+          if (nearestActual) actualValue = nearestActual.v;
+          if (nearestPred) predValue = nearestPred.pred;
+          if (actualValue !== null && predValue !== null) {
+            errValue = actualValue - predValue;
+            deltaValue = predValue - actualValue;
+          }
         }
       }
+      setHud(spec.key, "horizon", horizonLabel);
       setHud(spec.key, "actual", fmtValue(panel, actualValue, false));
       setHud(spec.key, "pred", fmtValue(panel, predValue, false));
+      var deltaNode = document.querySelector('[data-v33-quad-hud="' + spec.key + '"] [data-v33-hud="delta"]');
+      if (deltaNode) {
+        if (deltaValue === null) {
+          deltaNode.textContent = "";
+          deltaNode.className = "v33-quad-delta is-flat";
+        } else {
+          deltaNode.textContent = fmtCompact(panel, deltaValue, true);
+          deltaNode.className = "v33-quad-delta " + (deltaValue > 0 ? "is-pos" : (deltaValue < 0 ? "is-neg" : "is-flat"));
+        }
+      }
+      setHud(spec.key, "band", bandText);
       setHud(spec.key, "err", errValue === null
         ? "—"
         : fmtValue(panel, errValue, hovering));
@@ -3438,9 +3969,10 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
         if (!rect || rect.width < 10) return;
         var geo = geometry(rect.width, rect.height, !!spec.isBottom);
         var x = clientX - rect.left;
-        var fraction = (x - geo.plotL) / Math.max(1, geo.plotW);
-        fraction = Math.max(0, Math.min(1, fraction));
-        state.hoverEpoch = range.min + fraction * (range.max - range.min);
+        var nextEpoch = epochOfX(x, range, geo);
+        if (nextEpoch === null) return;
+        state.hoverEpoch = nextEpoch;
+        state.hoverPanelKey = spec.key;
         var sec = sectionEl();
         if (sec) sec.classList.add("is-crosshair");
         requestRender();
@@ -3448,6 +3980,7 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
       var clearHover = function () {
         if (state.hoverEpoch === null) return;
         state.hoverEpoch = null;
+        state.hoverPanelKey = null;
         var sec = sectionEl();
         if (sec) sec.classList.remove("is-crosshair");
         requestRender();
