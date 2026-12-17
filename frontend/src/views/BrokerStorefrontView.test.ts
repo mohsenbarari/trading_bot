@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import BrokerStorefrontView from './BrokerStorefrontView.vue'
+import BrokerStorefrontNav from '../components/broker-storefront/BrokerStorefrontNav.vue'
 import { BrokerConsoleApiError } from '../services/brokerStorefrontApi'
 import type {
   BrokerChatMessage,
@@ -209,7 +210,20 @@ async function mountView() {
 }
 
 async function selectTab(wrapper: ReturnType<typeof mount>, label: string) {
-  const tab = wrapper.findAll('.ui-tabs__tab').find((node) => node.text().includes(label))
+  const nav = wrapper.find('[data-testid="storefront-tabs"]')
+  expect(nav.exists()).toBe(true)
+  let tab = nav.findAll('[role="tab"]').find((node) => node.text().includes(label))
+  if (!tab && label.includes('فیش')) {
+    tab = nav.find('[data-testid="storefront-nav-chat"]')
+  }
+  if (!tab && label.includes('برند')) {
+    const settingsBtn = wrapper.find('[data-testid="quick-open-settings"]')
+    if (settingsBtn.exists()) {
+      await settingsBtn.trigger('click')
+      await flushPromises()
+      return
+    }
+  }
   expect(tab, `tab ${label}`).toBeTruthy()
   await tab!.trigger('click')
   await flushPromises()
@@ -397,6 +411,7 @@ describe('BrokerStorefrontView.vue', () => {
   it('updates live orders from WebSocket events and only plays sound when enabled', async () => {
     mocks.ordersGet.mockResolvedValue([])
     const wrapper = await mountView()
+    await selectTab(wrapper, 'سفارش‌ها')
 
     mocks.wsListeners['broker_storefront:order_created']!(
       makeOrder({ id: 11, order_public_id: 'ORD-11' }),
@@ -578,7 +593,9 @@ describe('BrokerStorefrontView.vue', () => {
     mocks.media.mockResolvedValue('blob:rcpt-1')
 
     const wrapper = await mountView()
-    expect(wrapper.get('.ui-tabs').text()).toContain('فیش و چت (۲)')
+    const chatNav = wrapper.get('[data-testid="storefront-nav-chat"]')
+    expect(chatNav.text()).toContain('چت')
+    expect(chatNav.text()).toContain('۲')
 
     await selectTab(wrapper, 'فیش و چت')
     await wrapper.get('[data-testid="chat-thread"]').trigger('click')
@@ -782,6 +799,377 @@ describe('BrokerStorefrontView.vue', () => {
     await flushPromises()
 
     expect(mocks.unlockAudio).toHaveBeenCalledTimes(1)
+  })
+
+  it('lands on overview with the setup checklist when no pending orders exist, and on orders when they do', async () => {
+    const overviewWrapper = await mountView()
+
+    expect(overviewWrapper.find('[data-testid="storefront-overview"]').exists()).toBe(true)
+    expect(overviewWrapper.get('[data-testid="storefront-checklist"]').text()).toContain(
+      '۲ از ۴ انجام شده',
+    )
+    expect(overviewWrapper.find('[data-testid="orders-panel"]').exists()).toBe(false)
+
+    mocks.ordersGet.mockResolvedValue([makeOrder()])
+    const ordersWrapper = await mountView()
+
+    expect(ordersWrapper.find('[data-testid="orders-panel"]').exists()).toBe(true)
+    expect(ordersWrapper.find('[data-testid="storefront-checklist"]').exists()).toBe(false)
+  })
+
+  it('walks the overview checklist CTAs: invite opens create, trading opens, and commodity jumps into auto-create', async () => {
+    mocks.catalog.mockResolvedValue([{ id: 1, name: 'طلای ۱۸ عیار' }])
+    mocks.commoditiesGet.mockResolvedValue([])
+    mocks.storefrontGet.mockResolvedValue(makeStorefront({ is_trading_open: false }))
+    mocks.storefrontUpdate.mockResolvedValue(makeStorefront({ is_trading_open: true }))
+
+    const wrapper = await mountView()
+    const checklist = wrapper.get('[data-testid="storefront-checklist"]')
+    expect(checklist.text()).toContain('۱ از ۴ انجام شده')
+
+    await wrapper.get('[data-testid="checklist-invite-customer"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="invite-customer-name"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="invite-cancel"]').trigger('click')
+    await flushPromises()
+
+    await wrapper.get('[data-testid="checklist-open-trading"]').trigger('click')
+    await flushPromises()
+    expect(mocks.storefrontUpdate).toHaveBeenCalledWith({ is_trading_open: true })
+
+    await wrapper.get('[data-testid="checklist-add-commodity"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="commodities-panel"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="commodity-form"]').exists()).toBe(true)
+  })
+
+  it('navigates from overview KPI cards and opens pending orders filtered to pending', async () => {
+    mocks.ordersGet.mockResolvedValue([makeOrder()])
+    mocks.commoditiesGet.mockResolvedValue([
+      {
+        id: 1,
+        storefront_id: 1,
+        commodity_id: 1,
+        commodity_name: 'طلای ۱۸ عیار',
+        display_name: null,
+        display_order: 0,
+        is_enabled: true,
+        pricing_mode: 'auto_market',
+        spread_type: 'fixed_toman',
+        buy_spread_value: 0,
+        sell_spread_value: 0,
+        manual_buy_price_toman: null,
+        manual_sell_price_toman: null,
+        min_quantity: null,
+        max_quantity: null,
+      },
+    ])
+    const wrapper = await mountView()
+
+    // Pending orders exist, so the smart landing tab is orders first.
+    expect(wrapper.find('[data-testid="orders-panel"]').exists()).toBe(true)
+    await selectTab(wrapper, 'پیشخوان')
+    expect(wrapper.get('[data-testid="overview-kpi-orders"]').classes()).toContain(
+      'broker-overview__kpi--alert',
+    )
+    expect(wrapper.get('[data-testid="overview-kpi-orders"]').text()).toContain('۱')
+    expect(wrapper.get('[data-testid="overview-kpi-commodities"]').text()).toContain('۱ از ۱')
+    expect(wrapper.get('[data-testid="overview-kpi-chat"]').classes()).not.toContain(
+      'broker-overview__kpi--info',
+    )
+
+    await wrapper.get('[data-testid="overview-kpi-orders"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="orders-panel"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="orders-filter-chips"]').text()).toContain('در انتظار (۱)')
+    expect(wrapper.get('.ui-filter-chip.is-active').text()).toContain('در انتظار')
+
+    await selectTab(wrapper, 'پیشخوان')
+    await wrapper.get('[data-testid="overview-kpi-customers"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="customers-panel"]').exists()).toBe(true)
+
+    await selectTab(wrapper, 'پیشخوان')
+    await wrapper.get('[data-testid="overview-kpi-commodities"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="commodities-panel"]').exists()).toBe(true)
+
+    await selectTab(wrapper, 'پیشخوان')
+    await wrapper.get('[data-testid="overview-kpi-chat"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="chat-panel"]').exists()).toBe(true)
+  })
+
+  it('creates a customer from the quick invite button, transitions to share, copies the Persian invite and refreshes the storefront', async () => {
+    mocks.storefrontGet
+      .mockResolvedValueOnce(makeStorefront({ active_customer_count: 0 }))
+      .mockResolvedValue(makeStorefront({ active_customer_count: 1 }))
+    mocks.customerCreate.mockResolvedValue(
+      makeCustomer({
+        id: 9,
+        full_name: 'سارا',
+        mobile_number: '09123334444',
+        normalized_mobile_number: '09123334444',
+      }),
+    )
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    const originalClipboard = navigator.clipboard
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    })
+
+    try {
+      const wrapper = await mountView()
+
+      await wrapper.get('[data-testid="quick-invite-customer"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.find('[data-testid="invite-customer-name"]').exists()).toBe(true)
+
+      await wrapper.get('[data-testid="invite-customer-name"]').setValue('سارا')
+      await wrapper.get('[data-testid="invite-customer-mobile"]').setValue('۰۹۱۲۳۳۳۴۴۴۴')
+      await wrapper.get('[data-testid="invite-submit"]').trigger('click')
+      await flushPromises()
+
+      expect(mocks.customerCreate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          full_name: 'سارا',
+          mobile_number: '09123334444',
+        }),
+      )
+      expect(wrapper.find('[data-testid="invite-share-step"]').exists()).toBe(true)
+      const shareStep = wrapper.get('[data-testid="invite-share-step"]')
+      expect(shareStep.text()).toContain('مشتری جدید اضافه شد')
+      expect(shareStep.text()).toContain('سارا')
+      expect(shareStep.text()).toContain('طلای من')
+      expect(shareStep.text()).toContain('https://gold-shop.talahub.net')
+      expect(mocks.storefrontGet).toHaveBeenCalledTimes(2)
+      expect(wrapper.get('[data-testid="storefront-customer-count"]').text()).toContain('۱')
+
+      await wrapper.get('[data-testid="invite-copy-message"]').trigger('click')
+      await flushPromises()
+      expect(writeText).toHaveBeenCalledTimes(1)
+      const copiedText = writeText.mock.calls[0]![0] as string
+      expect(copiedText).toContain('سلام سارا عزیز،')
+      expect(copiedText).toContain('دسترسی شما به وب‌اپ اختصاصی «طلای من» فعال شد.')
+      expect(copiedText).toContain('https://gold-shop.talahub.net')
+      expect(wrapper.get('[data-testid="invite-copy-message"]').text()).toContain('کپی شد')
+    } finally {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: originalClipboard,
+      })
+    }
+  })
+
+  it('opens a direct share sheet from a customer card invite link', async () => {
+    mocks.customersGet.mockResolvedValue([
+      makeCustomer({
+        id: 7,
+        full_name: 'حسین',
+        mobile_number: '09127777777',
+        normalized_mobile_number: '09127777777',
+      }),
+    ])
+
+    const wrapper = await mountView()
+    await selectTab(wrapper, 'مشتریان')
+    await wrapper.get('[data-testid="customer-share-invite"]').trigger('click')
+    await flushPromises()
+
+    const shareStep = wrapper.get('[data-testid="invite-share-step"]')
+    expect(shareStep.text()).toContain('آماده ارسال برای مشتری')
+    expect(shareStep.text()).not.toContain('مشتری جدید اضافه شد')
+    expect(shareStep.text()).toContain('حسین')
+    expect(shareStep.text()).toContain('09127777777')
+    expect(shareStep.text()).toContain('سلام حسین عزیز،')
+    expect(mocks.customerCreate).not.toHaveBeenCalled()
+  })
+
+  it('renders filter chips instead of nested tabs in orders and offers setup actions when new', async () => {
+    const wrapper = await mountView()
+    await selectTab(wrapper, 'سفارش‌ها')
+
+    const panel = wrapper.get('[data-testid="orders-panel"]')
+    expect(panel.find('.ui-tabs').exists()).toBe(false)
+    expect(panel.find('.ui-filter-chips').exists()).toBe(true)
+    expect(panel.findAll('.ui-filter-chip')).toHaveLength(5)
+    expect(wrapper.get('[data-testid="orders-empty"]').text()).toContain('سفارشی با این وضعیت وجود ندارد')
+    expect(wrapper.find('[data-testid="orders-empty-invite"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="orders-empty-add-commodity"]').exists()).toBe(true)
+
+    await wrapper.get('[data-testid="orders-empty-invite"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="invite-customer-name"]').exists()).toBe(true)
+
+    mocks.ordersGet.mockResolvedValue([makeOrder()])
+    const pendingWrapper = await mountView()
+    const chips = pendingWrapper.get('[data-testid="orders-filter-chips"]')
+    expect(chips.text()).toContain('در انتظار (۱)')
+    expect(pendingWrapper.find('[data-testid="orders-panel"] .ui-tabs').exists()).toBe(false)
+  })
+
+  it('moves focus and emits selection through the storefront nav mobile and desktop keyboard contracts', async () => {
+    const mobileWrapper = mount(BrokerStorefrontNav, {
+      attachTo: document.body,
+      props: {
+        modelValue: 'branding',
+        pendingOrdersCount: 1,
+        chatUnreadCount: 2,
+      },
+    })
+    await flushPromises()
+
+    const mobileOverview = mobileWrapper.get('[data-testid="storefront-nav-overview"]')
+    expect(mobileWrapper.find('[data-testid="storefront-nav-branding"]').exists()).toBe(false)
+    expect(mobileOverview.attributes('tabindex')).toBe('0')
+
+    await mobileOverview.trigger('keydown', { key: 'End' })
+    await flushPromises()
+    expect(mobileWrapper.emitted('update:modelValue')?.at(-1)).toEqual(['chat'])
+    expect(document.activeElement).toBe(
+      mobileWrapper.get('[data-testid="storefront-nav-chat"]').element,
+    )
+    expect(
+      mobileWrapper.get('[data-testid="storefront-nav-chat"]').attributes('aria-label'),
+    ).toBe('فیش و چت')
+    mobileWrapper.unmount()
+
+    const originalMatchMedia = window.matchMedia
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      value: vi.fn().mockImplementation((query: string) => ({
+        matches: query.includes('min-width: 960px'),
+        media: query,
+        onchange: null,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    })
+
+    try {
+      const wrapper = mount(BrokerStorefrontNav, {
+        attachTo: document.body,
+        props: {
+          modelValue: 'overview',
+          pendingOrdersCount: 1,
+          chatUnreadCount: 2,
+        },
+      })
+      await flushPromises()
+
+      const overview = wrapper.get('[data-testid="storefront-nav-overview"]')
+      expect(overview.attributes('role')).toBe('tab')
+      expect(overview.attributes('aria-selected')).toBe('true')
+      expect(overview.attributes('tabindex')).toBe('0')
+      expect(wrapper.get('[data-testid="storefront-nav-orders"]').text()).toContain('۱')
+
+      await overview.trigger('keydown', { key: 'ArrowLeft' })
+      await flushPromises()
+      expect(wrapper.emitted('update:modelValue')?.at(-1)).toEqual(['orders'])
+      expect(document.activeElement).toBe(
+        wrapper.get('[data-testid="storefront-nav-orders"]').element,
+      )
+
+      await wrapper.get('[data-testid="storefront-nav-orders"]').trigger('keydown', { key: 'End' })
+      await flushPromises()
+      expect(wrapper.emitted('update:modelValue')?.at(-1)).toEqual(['branding'])
+      expect(document.activeElement).toBe(
+        wrapper.get('[data-testid="storefront-nav-branding"]').element,
+      )
+
+      await wrapper
+        .get('[data-testid="storefront-nav-branding"]')
+        .trigger('keydown', { key: 'Home' })
+      await flushPromises()
+      expect(wrapper.emitted('update:modelValue')?.at(-1)).toEqual(['overview'])
+      expect(document.activeElement).toBe(overview.element)
+
+      await overview.trigger('keydown', { key: 'ArrowRight' })
+      await flushPromises()
+      expect(wrapper.emitted('update:modelValue')?.at(-1)).toEqual(['branding'])
+
+      await overview.trigger('keydown', { key: 'ArrowDown' })
+      await flushPromises()
+      expect(wrapper.emitted('update:modelValue')?.at(-1)).toEqual(['orders'])
+
+      wrapper.unmount()
+    } finally {
+      Object.defineProperty(window, 'matchMedia', {
+        configurable: true,
+        value: originalMatchMedia,
+      })
+    }
+  })
+
+  it('validates notes length, surfaces clipboard fallback errors, and isolates dashboard partial failures', async () => {
+    mocks.ordersGet.mockResolvedValue([makeOrder()])
+    mocks.threads.mockRejectedValue(new Error('chat temporarily unavailable'))
+    mocks.commoditiesGet.mockRejectedValue(new Error('commodities unavailable'))
+    mocks.customersGet.mockResolvedValue([
+      makeCustomer({
+        id: 7,
+        full_name: 'حسین',
+        mobile_number: '09127777777',
+        normalized_mobile_number: '09127777777',
+      }),
+    ])
+
+    const writeText = vi.fn().mockRejectedValue(new Error('clipboard blocked'))
+    const originalClipboard = navigator.clipboard
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    })
+
+    try {
+      const wrapper = await mountView()
+      // Orders still loaded and resolved landing tab despite chat/commodities errors.
+      expect(wrapper.find('[data-testid="orders-panel"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="orders-error"]').exists()).toBe(false)
+
+      await wrapper.get('[data-testid="quick-invite-customer"]').trigger('click')
+      await flushPromises()
+      const notesField = wrapper.get('[data-testid="invite-customer-notes"]')
+      expect(notesField.attributes('maxlength')).toBe('300')
+      await wrapper.get('[data-testid="invite-customer-name"]').setValue('نگار')
+      await wrapper.get('[data-testid="invite-customer-mobile"]').setValue('09124445566')
+      await notesField.setValue('ا'.repeat(301))
+      await wrapper.get('[data-testid="invite-submit"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.get('[data-testid="invite-form-error"]').text()).toContain('۳۰۰ کاراکتر')
+      expect(mocks.customerCreate).not.toHaveBeenCalled()
+      await wrapper.get('[data-testid="invite-cancel"]').trigger('click')
+      await flushPromises()
+
+      await selectTab(wrapper, 'مشتریان')
+      await wrapper.get('[data-testid="customer-share-invite"]').trigger('click')
+      await flushPromises()
+      await wrapper.get('[data-testid="invite-copy-message"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.get('[data-testid="invite-share-step"]').text()).toContain(
+        'کپی خودکار ممکن نشد',
+      )
+    } finally {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: originalClipboard,
+      })
+    }
+  })
+
+  it('consumes autoOpenCreate cleanly when commodity catalog is exhausted', async () => {
+    mocks.catalog.mockResolvedValue([])
+    mocks.commoditiesGet.mockResolvedValue([])
+    const wrapper = await mountView()
+
+    await wrapper.get('[data-testid="checklist-add-commodity"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="commodities-panel"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="commodity-form"]').exists()).toBe(false)
   })
 })
 

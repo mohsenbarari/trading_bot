@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Layers, Pencil, Plus, Trash2 } from 'lucide-vue-next'
 import {
   AppButton,
@@ -25,6 +25,20 @@ import {
   type StorefrontPricingMode,
   type StorefrontSpreadType,
 } from '../../services/brokerStorefrontApi'
+
+const props = withDefaults(
+  defineProps<{
+    autoOpenCreate?: boolean
+  }>(),
+  {
+    autoOpenCreate: false,
+  },
+)
+
+const emit = defineEmits<{
+  'commodities-changed': [counts: { total: number; enabled: number }]
+  'auto-open-handled': []
+}>()
 
 const commodities = ref<BrokerStorefrontCommodity[]>([])
 const catalog = ref<CommodityCatalogItem[]>([])
@@ -70,6 +84,45 @@ const configuredIds = computed(() => new Set(commodities.value.map((row) => row.
 
 const availableCatalog = computed(() =>
   catalog.value.filter((item) => !configuredIds.value.has(item.id)),
+)
+
+const autoOpenConsumed = ref(false)
+const hasLoaded = ref(false)
+
+function emitCommodityCounts() {
+  emit('commodities-changed', {
+    total: commodities.value.length,
+    enabled: commodities.value.filter((row) => row.is_enabled).length,
+  })
+}
+
+function maybeAutoOpenCreate() {
+  if (!props.autoOpenCreate) {
+    autoOpenConsumed.value = false
+    return
+  }
+  if (autoOpenConsumed.value) return
+  if (!hasLoaded.value || loading.value) return
+  autoOpenConsumed.value = true
+  if (!error.value && availableCatalog.value.length > 0) {
+    openCreate()
+  }
+  emit('auto-open-handled')
+}
+
+watch(
+  () =>
+    [
+      props.autoOpenCreate,
+      hasLoaded.value,
+      loading.value,
+      error.value,
+      availableCatalog.value.length,
+    ] as const,
+  () => {
+    maybeAutoOpenCreate()
+  },
+  { immediate: true },
 )
 
 const commodityOptions = computed(() => {
@@ -170,6 +223,7 @@ async function loadCommodities() {
     if (controller.signal.aborted) return
     commodities.value = rows
     catalog.value = catalogItems
+    emitCommodityCounts()
   } catch (caught) {
     if (controller.signal.aborted) return
     if (caught instanceof Error && caught.name === 'AbortError') return
@@ -177,7 +231,10 @@ async function loadCommodities() {
       caught instanceof Error && caught.message ? caught.message : 'دریافت کالاها ممکن نشد.'
   } finally {
     if (loadController === controller) loadController = null
-    if (!controller.signal.aborted) loading.value = false
+    if (!controller.signal.aborted) {
+      loading.value = false
+      hasLoaded.value = true
+    }
   }
 }
 
@@ -268,6 +325,7 @@ async function toggleEnabled(row: BrokerStorefrontCommodity) {
     commodities.value = commodities.value.map((item) =>
       item.commodity_id === updated.commodity_id ? updated : item,
     )
+    emitCommodityCounts()
   } catch (caught) {
     actionError.value =
       caught instanceof Error && caught.message ? caught.message : 'تغییر وضعیت کالا ممکن نشد.'
@@ -317,6 +375,7 @@ async function submitCommodity() {
           item.commodity_id === saved.commodity_id ? saved : item,
         )
       : [...commodities.value, saved]
+    emitCommodityCounts()
     editorOpen.value = false
   } catch (caught) {
     formError.value =
@@ -342,6 +401,7 @@ async function confirmDelete() {
     commodities.value = commodities.value.filter(
       (item) => item.commodity_id !== row.commodity_id,
     )
+    emitCommodityCounts()
     confirmDeleteOpen.value = false
     pendingDelete.value = null
   } catch (caught) {

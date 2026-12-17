@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { Copy, ExternalLink, Globe2, Store, Users } from 'lucide-vue-next'
+import { Copy, ExternalLink, Globe2, Settings, Store, UserPlus, Users } from 'lucide-vue-next'
 import {
   AppBackButton,
   AppButton,
@@ -11,14 +11,16 @@ import {
   AppPage,
   AppStatusBadge,
   AppSwitch,
-  AppTabs,
   AppTopBar,
 } from '../components/ui'
+import BrokerCustomerInviteDialog from '../components/broker-storefront/BrokerCustomerInviteDialog.vue'
 import BrokerStorefrontBrandingPanel from '../components/broker-storefront/BrokerStorefrontBrandingPanel.vue'
 import BrokerStorefrontChatPanel from '../components/broker-storefront/BrokerStorefrontChatPanel.vue'
 import BrokerStorefrontCommoditiesPanel from '../components/broker-storefront/BrokerStorefrontCommoditiesPanel.vue'
 import BrokerStorefrontCustomersPanel from '../components/broker-storefront/BrokerStorefrontCustomersPanel.vue'
+import BrokerStorefrontNav from '../components/broker-storefront/BrokerStorefrontNav.vue'
 import BrokerStorefrontOrdersPanel from '../components/broker-storefront/BrokerStorefrontOrdersPanel.vue'
+import BrokerStorefrontOverviewPanel from '../components/broker-storefront/BrokerStorefrontOverviewPanel.vue'
 import { useSafeBack } from '../composables/useSafeBack'
 import { useWebSocket } from '../composables/useWebSocket'
 import {
@@ -27,8 +29,10 @@ import {
   getBrokerEligibility,
   getBrokerOrders,
   getBrokerStorefront,
+  getStorefrontCommodities,
   updateBrokerStorefront,
   type BrokerChatMessage,
+  type BrokerCustomer,
   type BrokerEligibility,
   type BrokerOrder,
   type BrokerStorefront,
@@ -46,13 +50,18 @@ const loading = ref(true)
 const bootstrapError = ref<string | null>(null)
 const ineligible = ref(false)
 
-const activeTab = ref('orders')
+const activeTab = ref('overview')
 const orders = ref<BrokerOrder[]>([])
 const ordersLoading = ref(false)
 const ordersError = ref<string | null>(null)
 const activeFilter = ref('all')
 const soundEnabled = ref(true)
 const audioPrimed = ref(false)
+const commoditiesTotal = ref(0)
+const commoditiesEnabled = ref(0)
+const customersRefreshVersion = ref(0)
+const autoOpenCommodityCreate = ref(false)
+let landingTabResolved = false
 
 const chatUnreadCount = ref(0)
 const chatTargetCustomer = ref<{ id: number; full_name: string; mobile_number: string } | null>(null)
@@ -63,6 +72,11 @@ const logoUrl = ref<string | null>(null)
 const tradingBusy = ref(false)
 const tradingError = ref<string | null>(null)
 const copied = ref(false)
+
+const inviteOpen = ref(false)
+const inviteMode = ref<'create' | 'share'>('create')
+const inviteCustomer = ref<BrokerCustomer | null>(null)
+const inviteJustCreated = ref(false)
 
 let bootstrapController: AbortController | null = null
 let ordersController: AbortController | null = null
@@ -78,21 +92,6 @@ const pendingCount = computed(
 function toPersianNumber(value: number): string {
   return value.toLocaleString('fa-IR')
 }
-
-const tabOptions = computed(() => [
-  {
-    key: 'orders',
-    label: pendingCount.value > 0 ? `سفارش‌ها (${toPersianNumber(pendingCount.value)})` : 'سفارش‌ها',
-  },
-  { key: 'commodities', label: 'کالاها' },
-  { key: 'customers', label: 'مشتریان' },
-  {
-    key: 'chat',
-    label:
-      chatUnreadCount.value > 0 ? `فیش و چت (${toPersianNumber(chatUnreadCount.value)})` : 'فیش و چت',
-  },
-  { key: 'branding', label: 'برند و تنظیمات' },
-])
 
 const pageSubtitle = computed(() =>
   storefront.value
@@ -158,6 +157,17 @@ async function refreshChatUnread() {
   }
 }
 
+async function refreshCommoditiesSummary() {
+  if (!storefront.value) return
+  try {
+    const rows = await getStorefrontCommodities()
+    commoditiesTotal.value = rows.length
+    commoditiesEnabled.value = rows.filter((row) => row.is_enabled).length
+  } catch {
+    // Commodity summary is advisory; the commodities panel owns its own errors.
+  }
+}
+
 async function refreshStorefront() {
   if (!storefront.value) return
   try {
@@ -172,20 +182,36 @@ async function loadStorefrontDashboard(signal: AbortSignal) {
   ordersLoading.value = true
   ordersError.value = null
   try {
-    const [orderRows, threads] = await Promise.all([
+    const [ordersResult, threadsResult, commoditiesResult] = await Promise.allSettled([
       getBrokerOrders({ limit: 50 }, signal),
       getBrokerChatThreads(signal),
+      getStorefrontCommodities(signal),
     ])
     if (signal.aborted) return
-    orders.value = orderRows
-    chatUnreadCount.value = threads.reduce(
-      (sum, thread) => sum + Math.max(0, thread.unread_count),
-      0,
-    )
-  } catch (caught) {
-    if (signal.aborted) return
-    if (isAbortError(caught)) return
-    ordersError.value = errorText(caught, 'دریافت اطلاعات وب‌اپ ممکن نشد.')
+
+    if (threadsResult.status === 'fulfilled') {
+      chatUnreadCount.value = threadsResult.value.reduce(
+        (sum, thread) => sum + Math.max(0, thread.unread_count),
+        0,
+      )
+    }
+
+    if (commoditiesResult.status === 'fulfilled') {
+      commoditiesTotal.value = commoditiesResult.value.length
+      commoditiesEnabled.value = commoditiesResult.value.filter((row) => row.is_enabled).length
+    }
+
+    if (ordersResult.status === 'fulfilled') {
+      orders.value = ordersResult.value
+      if (!landingTabResolved) {
+        landingTabResolved = true
+        activeTab.value = ordersResult.value.some((order) => order.status === 'pending')
+          ? 'orders'
+          : 'overview'
+      }
+    } else if (!isAbortError(ordersResult.reason)) {
+      ordersError.value = errorText(ordersResult.reason, 'دریافت اطلاعات وب‌اپ ممکن نشد.')
+    }
   } finally {
     if (!signal.aborted) ordersLoading.value = false
   }
@@ -303,10 +329,70 @@ function handleStorefrontSaved(saved: BrokerStorefront) {
   const wasOnboarding = !storefront.value
   storefront.value = saved
   if (wasOnboarding) {
-    activeTab.value = 'orders'
+    landingTabResolved = true
+    activeTab.value = 'overview'
+    autoOpenCommodityCreate.value = false
     void refreshOrders()
     void refreshChatUnread()
+    void refreshCommoditiesSummary()
   }
+}
+
+function handleOverviewNavigate(
+  tab: string,
+  options?: { filter?: string; openCreate?: boolean },
+) {
+  if (tab === 'orders' && options?.filter) {
+    activeFilter.value = options.filter
+  }
+  autoOpenCommodityCreate.value = tab === 'commodities' && Boolean(options?.openCreate)
+  activeTab.value = tab
+}
+
+function handleNavSelect(tab: string) {
+  if (tab !== 'commodities') autoOpenCommodityCreate.value = false
+  activeTab.value = tab
+}
+
+function openInviteCreate() {
+  inviteMode.value = 'create'
+  inviteCustomer.value = null
+  inviteJustCreated.value = false
+  inviteOpen.value = true
+}
+
+function openInviteShare(customer: BrokerCustomer, justCreated = false) {
+  inviteMode.value = 'share'
+  inviteCustomer.value = customer
+  inviteJustCreated.value = justCreated
+  inviteOpen.value = true
+}
+
+function handleInviteCreated() {
+  void refreshStorefront()
+  customersRefreshVersion.value += 1
+}
+
+function handleCustomerInvited(customer: BrokerCustomer) {
+  openInviteShare(customer, true)
+}
+
+function handleShareInvite(customer: BrokerCustomer) {
+  openInviteShare(customer, false)
+}
+
+function handleCommoditiesChanged(counts: { total: number; enabled: number }) {
+  commoditiesTotal.value = counts.total
+  commoditiesEnabled.value = counts.enabled
+}
+
+function openCommodityCreateFromOrders() {
+  autoOpenCommodityCreate.value = true
+  activeTab.value = 'commodities'
+}
+
+function handleAutoOpenHandled() {
+  autoOpenCommodityCreate.value = false
 }
 
 function handleCustomersChanged() {
@@ -333,6 +419,7 @@ function primeAudio() {
 function handleOpenChat(customer: { id: number; full_name: string; mobile_number: string }) {
   chatTargetCustomer.value = customer
   activeChatCustomerId.value = customer.id
+  autoOpenCommodityCreate.value = false
   activeTab.value = 'chat'
 }
 
@@ -398,6 +485,7 @@ function handleReconnect() {
   void refreshStorefront()
   void refreshOrders()
   void refreshChatUnread()
+  void refreshCommoditiesSummary()
 }
 
 function handleOrderUpdatedFromPanel(order: BrokerOrder) {
@@ -489,123 +577,182 @@ onBeforeUnmount(() => {
 
     <template v-else>
       <section class="broker-storefront-summary" data-testid="storefront-summary">
-        <div class="broker-storefront-summary__logo">
-          <img
-            v-if="logoUrl"
-            :src="logoUrl"
-            alt="لوگوی وب‌اپ"
-            data-testid="storefront-logo"
-          />
-          <Store v-else :size="30" aria-hidden="true" />
-        </div>
-
-        <div class="broker-storefront-summary__identity">
-          <div class="broker-storefront-summary__title-row">
-            <h2>{{ storefront.brand_name }}</h2>
-            <AppStatusBadge :tone="storefront.is_active ? 'success' : 'neutral'">
-              {{ storefront.is_active ? 'فعال' : 'غیرفعال' }}
-            </AppStatusBadge>
-            <AppStatusBadge tone="info" data-testid="storefront-customer-count">
-              <Users :size="14" aria-hidden="true" />
-              {{ toPersianNumber(storefront.active_customer_count) }} مشتری
-            </AppStatusBadge>
+        <div class="broker-storefront-summary__top">
+          <div class="broker-storefront-summary__logo">
+            <img
+              v-if="logoUrl"
+              :src="logoUrl"
+              alt="لوگوی وب‌اپ"
+              data-testid="storefront-logo"
+            />
+            <Store v-else :size="26" data-testid="storefront-logo" aria-hidden="true" />
           </div>
 
-          <a
-            class="broker-storefront-summary__url"
-            :href="storefront.full_url"
-            target="_blank"
-            rel="noopener noreferrer"
-            dir="ltr"
-            data-testid="storefront-url"
-          >
-            <Globe2 :size="16" aria-hidden="true" />
-            {{ storefront.full_url }}
-          </a>
+          <div class="broker-storefront-summary__identity">
+            <div class="broker-storefront-summary__title-row">
+              <h2>{{ storefront.brand_name }}</h2>
+              <AppStatusBadge :tone="storefront.is_active ? 'success' : 'neutral'">
+                {{ storefront.is_active ? 'فعال' : 'غیرفعال' }}
+              </AppStatusBadge>
+              <AppStatusBadge tone="info" data-testid="storefront-customer-count">
+                <Users :size="14" aria-hidden="true" />
+                {{ toPersianNumber(storefront.active_customer_count) }} مشتری
+              </AppStatusBadge>
+            </div>
 
-          <div class="broker-storefront-summary__actions">
-            <AppButton
-              type="button"
-              size="sm"
-              variant="secondary"
-              data-testid="storefront-copy"
-              @click="copyStorefrontLink"
-            >
-              <template #icon><Copy :size="16" /></template>
-              {{ copied ? 'کپی شد' : 'کپی لینک' }}
-            </AppButton>
             <a
-              class="broker-storefront-summary__open"
+              class="broker-storefront-summary__url"
               :href="storefront.full_url"
               target="_blank"
               rel="noopener noreferrer"
-              data-testid="storefront-open"
+              dir="ltr"
+              data-testid="storefront-url"
             >
-              بازکردن وب‌اپ
-              <ExternalLink :size="14" aria-hidden="true" />
+              <Globe2 :size="16" aria-hidden="true" />
+              {{ storefront.full_url }}
             </a>
+          </div>
+
+          <div
+            class="broker-storefront-summary__trading"
+            :class="storefront.is_trading_open ? 'is-open' : 'is-closed'"
+          >
+            <AppSwitch
+              :model-value="storefront.is_trading_open"
+              label="معاملات باز"
+              :disabled="tradingBusy"
+              data-testid="trading-open-summary"
+              @update:model-value="setTradingOpen"
+            />
+            <p v-if="tradingError" class="broker-storefront-summary__error" role="alert">
+              {{ tradingError }}
+            </p>
           </div>
         </div>
 
-        <div class="broker-storefront-summary__trading">
-          <AppSwitch
-            :model-value="storefront.is_trading_open"
-            label="معاملات باز"
-            :disabled="tradingBusy"
-            data-testid="trading-open-summary"
-            @update:model-value="setTradingOpen"
-          />
-          <p v-if="tradingError" class="broker-storefront-summary__error" role="alert">
-            {{ tradingError }}
-          </p>
+        <div class="broker-storefront-summary__quick" data-testid="storefront-quick-actions">
+          <AppButton
+            type="button"
+            data-testid="quick-invite-customer"
+            @click="openInviteCreate"
+          >
+            <template #icon><UserPlus :size="16" /></template>
+            دعوت مشتری
+          </AppButton>
+          <AppButton
+            type="button"
+            variant="secondary"
+            data-testid="storefront-copy"
+            @click="copyStorefrontLink"
+          >
+            <template #icon><Copy :size="16" /></template>
+            {{ copied ? 'کپی شد' : 'کپی لینک' }}
+          </AppButton>
+          <a
+            class="broker-storefront-summary__open"
+            :href="storefront.full_url"
+            target="_blank"
+            rel="noopener noreferrer"
+            data-testid="storefront-open"
+          >
+            بازکردن وب‌اپ
+            <ExternalLink :size="14" aria-hidden="true" />
+          </a>
+          <AppButton
+            type="button"
+            :variant="activeTab === 'branding' ? 'tonal' : 'outlined'"
+            data-testid="quick-open-settings"
+            @click="handleNavSelect('branding')"
+          >
+            <template #icon><Settings :size="16" /></template>
+            تنظیمات
+          </AppButton>
         </div>
       </section>
 
-      <AppTabs
-        v-model="activeTab"
-        :options="tabOptions"
-        label="بخش‌های وب‌اپ اختصاصی"
-        data-testid="storefront-tabs"
-      />
+      <div class="broker-storefront-shell">
+        <BrokerStorefrontNav
+          class="broker-storefront-shell__nav"
+          :model-value="activeTab"
+          :pending-orders-count="pendingCount"
+          :chat-unread-count="chatUnreadCount"
+          @update:model-value="handleNavSelect"
+        />
 
-      <div class="broker-storefront-panel">
-        <BrokerStorefrontOrdersPanel
-          v-if="activeTab === 'orders'"
-          :orders="orders"
-          :loading="ordersLoading"
-          :error="ordersError"
-          :sound-enabled="soundEnabled"
-          :active-filter="activeFilter"
-          @refresh="refreshOrders"
-          @filter-change="activeFilter = $event"
-          @toggle-sound="soundEnabled = !soundEnabled"
-          @order-updated="handleOrderUpdatedFromPanel"
-        />
-        <BrokerStorefrontCommoditiesPanel v-else-if="activeTab === 'commodities'" />
-        <BrokerStorefrontCustomersPanel
-          v-else-if="activeTab === 'customers'"
-          @customers-changed="handleCustomersChanged"
-          @subdomain-lock-updated="handleSubdomainLockUpdated"
-          @open-chat="handleOpenChat"
-        />
-        <BrokerStorefrontChatPanel
-          v-else-if="activeTab === 'chat'"
-          :initial-customer-id="chatTargetCustomer?.id ?? null"
-          :initial-customer-name="chatTargetCustomer?.full_name ?? null"
-          :initial-customer-mobile="chatTargetCustomer?.mobile_number ?? null"
-          :incoming-message="latestIncomingChatMessage"
-          @unread-changed="handleChatUnreadChanged"
-          @opened-customer-handled="handleOpenedCustomerHandled"
-          @active-customer-change="handleActiveChatCustomerChange"
-        />
-        <BrokerStorefrontBrandingPanel
-          v-else
-          mode="edit"
-          :base-domain="baseDomain"
-          :storefront="storefront"
-          @saved="handleStorefrontSaved"
-        />
+        <div class="broker-storefront-panel">
+          <BrokerStorefrontOverviewPanel
+            v-if="activeTab === 'overview'"
+            :storefront="storefront"
+            :base-domain="baseDomain"
+            :pending-orders-count="pendingCount"
+            :commodities-total="commoditiesTotal"
+            :commodities-enabled="commoditiesEnabled"
+            :chat-unread-count="chatUnreadCount"
+            :trading-busy="tradingBusy"
+            @navigate="handleOverviewNavigate"
+            @open-invite="openInviteCreate"
+            @toggle-trading="setTradingOpen"
+            @copy-link="copyStorefrontLink"
+          />
+          <BrokerStorefrontOrdersPanel
+            v-else-if="activeTab === 'orders'"
+            :orders="orders"
+            :loading="ordersLoading"
+            :error="ordersError"
+            :sound-enabled="soundEnabled"
+            :active-filter="activeFilter"
+            :customers-count="storefront.active_customer_count"
+            :commodities-count="commoditiesTotal"
+            @refresh="refreshOrders"
+            @filter-change="activeFilter = $event"
+            @toggle-sound="soundEnabled = !soundEnabled"
+            @order-updated="handleOrderUpdatedFromPanel"
+            @open-invite="openInviteCreate"
+            @open-commodities="openCommodityCreateFromOrders"
+          />
+          <BrokerStorefrontCommoditiesPanel
+            v-else-if="activeTab === 'commodities'"
+            :auto-open-create="autoOpenCommodityCreate"
+            @commodities-changed="handleCommoditiesChanged"
+            @auto-open-handled="handleAutoOpenHandled"
+          />
+          <BrokerStorefrontCustomersPanel
+            v-else-if="activeTab === 'customers'"
+            :refresh-version="customersRefreshVersion"
+            @customers-changed="handleCustomersChanged"
+            @subdomain-lock-updated="handleSubdomainLockUpdated"
+            @open-chat="handleOpenChat"
+            @customer-invited="handleCustomerInvited"
+            @share-invite="handleShareInvite"
+          />
+          <BrokerStorefrontChatPanel
+            v-else-if="activeTab === 'chat'"
+            :initial-customer-id="chatTargetCustomer?.id ?? null"
+            :initial-customer-name="chatTargetCustomer?.full_name ?? null"
+            :initial-customer-mobile="chatTargetCustomer?.mobile_number ?? null"
+            :incoming-message="latestIncomingChatMessage"
+            @unread-changed="handleChatUnreadChanged"
+            @opened-customer-handled="handleOpenedCustomerHandled"
+            @active-customer-change="handleActiveChatCustomerChange"
+          />
+          <BrokerStorefrontBrandingPanel
+            v-else-if="activeTab === 'branding'"
+            mode="edit"
+            :base-domain="baseDomain"
+            :storefront="storefront"
+            @saved="handleStorefrontSaved"
+          />
+        </div>
       </div>
+
+      <BrokerCustomerInviteDialog
+        v-model:open="inviteOpen"
+        :mode="inviteMode"
+        :storefront="storefront"
+        :customer="inviteCustomer"
+        :just-created="inviteJustCreated"
+        @created="handleInviteCreated"
+      />
     </template>
   </AppPage>
 </template>
@@ -642,19 +789,27 @@ onBeforeUnmount(() => {
 
 .broker-storefront-summary {
   display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  gap: 1rem;
-  padding: 1rem;
+  min-inline-size: 0;
+  flex-direction: column;
+  gap: 0.75rem;
+  padding: 0.85rem 0.9rem;
   border: 1px solid var(--md-sys-color-outline-variant);
   border-radius: var(--md-sys-shape-corner-large);
   background: var(--md-sys-color-surface-container-low);
 }
 
+.broker-storefront-summary__top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 0.75rem;
+  min-inline-size: 0;
+}
+
 .broker-storefront-summary__logo {
   display: inline-flex;
-  inline-size: 72px;
-  block-size: 72px;
+  inline-size: 48px;
+  block-size: 48px;
   flex: 0 0 auto;
   align-items: center;
   justify-content: center;
@@ -672,10 +827,10 @@ onBeforeUnmount(() => {
 
 .broker-storefront-summary__identity {
   display: flex;
-  flex: 1 1 260px;
+  flex: 1 1 220px;
   min-width: 0;
   flex-direction: column;
-  gap: 0.5rem;
+  gap: 0.35rem;
 }
 
 .broker-storefront-summary__title-row {
@@ -692,6 +847,7 @@ onBeforeUnmount(() => {
 
 .broker-storefront-summary__url {
   display: inline-flex;
+  min-block-size: 44px;
   align-items: center;
   gap: 0.35rem;
   color: var(--md-sys-color-primary);
@@ -699,27 +855,53 @@ onBeforeUnmount(() => {
   overflow-wrap: anywhere;
 }
 
-.broker-storefront-summary__actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.75rem;
-}
-
-.broker-storefront-summary__open {
-  display: inline-flex;
-  min-height: 48px;
-  align-items: center;
-  gap: 0.35rem;
-  color: var(--md-sys-color-primary);
-  font-size: var(--md-sys-typescale-label-large-size);
-}
-
 .broker-storefront-summary__trading {
   display: flex;
   flex: 0 1 220px;
   flex-direction: column;
-  gap: 0.4rem;
+  gap: 0.3rem;
+  padding: 0.35rem 0.75rem;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-medium);
+  background: var(--md-sys-color-surface-container-lowest);
+}
+
+.broker-storefront-summary__trading.is-open {
+  border-color: var(--md-ext-market-open-border);
+  background: var(--md-ext-market-open-bg);
+  color: var(--md-ext-market-open-text);
+}
+
+.broker-storefront-summary__trading.is-closed {
+  border-color: var(--md-ext-market-closed-border);
+  background: var(--md-ext-market-closed-bg);
+  color: var(--md-ext-market-closed-text);
+}
+
+.broker-storefront-summary__trading :deep(.ui-switch__label) {
+  color: inherit;
+  font-size: var(--md-sys-typescale-body-medium-size);
+  font-weight: 600;
+}
+
+.broker-storefront-summary__quick {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  padding-block-start: 0.65rem;
+  border-block-start: 1px solid var(--md-sys-color-outline-variant);
+}
+
+.broker-storefront-summary__open {
+  display: inline-flex;
+  min-block-size: 48px;
+  align-items: center;
+  gap: 0.35rem;
+  padding-inline: 0.35rem;
+  color: var(--md-sys-color-primary);
+  font-size: var(--md-sys-typescale-label-large-size);
+  text-decoration: none;
 }
 
 .broker-storefront-summary__error {
@@ -728,8 +910,29 @@ onBeforeUnmount(() => {
   font-size: var(--md-sys-typescale-body-small-size);
 }
 
+.broker-storefront-shell {
+  display: flex;
+  min-inline-size: 0;
+  flex-direction: column;
+  gap: 0.85rem;
+}
+
 .broker-storefront-panel {
   min-width: 0;
+}
+
+@media (min-width: 960px) {
+  .broker-storefront-summary__logo {
+    inline-size: 56px;
+    block-size: 56px;
+  }
+
+  .broker-storefront-shell {
+    display: grid;
+    grid-template-columns: 220px minmax(0, 1fr);
+    align-items: start;
+    gap: 1rem;
+  }
 }
 </style>
 

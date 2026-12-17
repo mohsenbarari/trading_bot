@@ -5,11 +5,11 @@ import {
   AppButton,
   AppEmptyState,
   AppErrorState,
+  AppFilterChips,
   AppFormField,
   AppLoadingState,
   AppResponsiveDialog,
   AppStatusBadge,
-  AppTabs,
   AppTextarea,
 } from '../ui'
 import {
@@ -27,6 +27,8 @@ const props = defineProps<{
   error: string | null
   soundEnabled: boolean
   activeFilter: string
+  customersCount?: number
+  commoditiesCount?: number
 }>()
 
 const emit = defineEmits<{
@@ -34,6 +36,8 @@ const emit = defineEmits<{
   'filter-change': [filter: string]
   'toggle-sound': []
   'order-updated': [order: BrokerOrder]
+  'open-invite': []
+  'open-commodities': []
 }>()
 
 const FILTER_OPTIONS = [
@@ -80,6 +84,20 @@ onBeforeUnmount(() => {
 
 const pendingCount = computed(
   () => props.orders.filter((order) => order.status === 'pending').length,
+)
+
+const filterOptions = computed(() =>
+  FILTER_OPTIONS.map((option) => ({
+    key: option.key,
+    label:
+      option.key === 'pending' && pendingCount.value > 0
+        ? `در انتظار (${pendingCount.value.toLocaleString('fa-IR')})`
+        : option.label,
+  })),
+)
+
+const showEmptySetupActions = computed(
+  () => props.customersCount === 0 || props.commoditiesCount === 0,
 )
 
 const filteredOrders = computed(() => {
@@ -249,10 +267,11 @@ function handleSoundToggle() {
     </p>
 
     <header class="broker-orders__toolbar">
-      <AppTabs
+      <AppFilterChips
         :model-value="activeFilter"
-        :options="[...FILTER_OPTIONS]"
+        :options="filterOptions"
         label="فیلتر سفارش‌ها"
+        data-testid="orders-filter-chips"
         @update:model-value="handleFilterChange"
       />
       <div class="broker-orders__toolbar-actions">
@@ -295,7 +314,27 @@ function handleSoundToggle() {
       message="با ثبت سفارش مشتریان، سفارش‌های در انتظار در همین بخش نمایش داده می‌شوند."
       tone="info"
       data-testid="orders-empty"
-    />
+    >
+      <template v-if="showEmptySetupActions" #actions>
+        <AppButton
+          v-if="customersCount === 0"
+          type="button"
+          data-testid="orders-empty-invite"
+          @click="emit('open-invite')"
+        >
+          دعوت مشتری
+        </AppButton>
+        <AppButton
+          v-if="commoditiesCount === 0"
+          type="button"
+          variant="secondary"
+          data-testid="orders-empty-add-commodity"
+          @click="emit('open-commodities')"
+        >
+          افزودن کالا
+        </AppButton>
+      </template>
+    </AppEmptyState>
 
     <ul v-else class="broker-orders__list" data-testid="orders-list">
       <li

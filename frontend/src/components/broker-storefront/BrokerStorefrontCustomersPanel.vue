@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { MessageCircle, Pencil, Plus, Trash2, UserPlus } from 'lucide-vue-next'
+import { MessageCircle, Pencil, Plus, Share2, Trash2, UserPlus } from 'lucide-vue-next'
 import {
   AppButton,
   AppConfirmDialog,
@@ -25,10 +25,21 @@ import {
 } from '../../services/brokerStorefrontApi'
 import { normalizeAsciiDigits } from '../../utils/digits'
 
+const props = withDefaults(
+  defineProps<{
+    refreshVersion?: number
+  }>(),
+  {
+    refreshVersion: 0,
+  },
+)
+
 const emit = defineEmits<{
   'customers-changed': [payload: { delta: number }]
   'subdomain-lock-updated': [payload: CustomerDeleteResult]
   'open-chat': [customer: { id: number; full_name: string; mobile_number: string }]
+  'customer-invited': [customer: BrokerCustomer]
+  'share-invite': [customer: BrokerCustomer]
 }>()
 
 const SEARCH_DEBOUNCE_MS = 250
@@ -166,6 +177,12 @@ watch(search, scheduleSearch)
 watch(includeInactive, () => {
   void loadCustomers()
 })
+watch(
+  () => props.refreshVersion,
+  () => {
+    void loadCustomers()
+  },
+)
 
 onMounted(() => {
   void loadCustomers()
@@ -254,6 +271,7 @@ async function submitCustomer() {
       customers.value = [created, ...customers.value]
       listNotice.value = 'مشتری جدید افزوده شد.'
       emit('customers-changed', { delta: 1 })
+      emit('customer-invited', created)
     }
     editorOpen.value = false
   } catch (caught) {
@@ -400,6 +418,16 @@ async function confirmDelete() {
           >
             <template #icon><MessageCircle :size="16" /></template>
             گفتگو
+          </AppButton>
+          <AppButton
+            type="button"
+            size="sm"
+            variant="secondary"
+            data-testid="customer-share-invite"
+            @click="emit('share-invite', customer)"
+          >
+            <template #icon><Share2 :size="16" /></template>
+            لینک دعوت
           </AppButton>
           <AppButton
             type="button"

@@ -41,6 +41,7 @@ const identityBusy = ref(false)
 interface OperationAction {
   key: string
   title: string
+  description?: string
   icon: Component
   action: () => void
 }
@@ -82,12 +83,14 @@ const ownerActions = computed<OperationAction[]>(() => {
       {
         key: 'customers',
         title: 'مشتریان',
+        description: 'مشتریان و کارمزدهای بازار اصلی',
         icon: Users,
         action: () => router.push({ name: 'operations-customers' }),
       },
       {
         key: 'accountants',
         title: 'حسابداران',
+        description: 'گزارش‌گیری و دسترسی حسابداری',
         icon: BriefcaseBusiness,
         action: () => router.push({ name: 'operations-accountants' }),
       },
@@ -97,6 +100,7 @@ const ownerActions = computed<OperationAction[]>(() => {
     actions.push({
       key: 'storefront',
       title: 'وب‌اپ شخصی من',
+      description: 'مدیریت ساب‌دامنه، دعوت مشتریان اختصاصی و سفارش‌ها',
       icon: Store,
       action: () => router.push({ name: 'operations-storefront' }),
     })
@@ -185,6 +189,7 @@ onMounted(refreshIdentity)
           class="operations-action-tile operations-action-tile--relations"
           interactive
           :title="action.title"
+          :description="action.description"
           @select="action.action"
         >
           <template #leading>
@@ -207,6 +212,7 @@ onMounted(refreshIdentity)
           class="operations-action-tile operations-action-tile--admin"
           interactive
           :title="action.title"
+          :description="action.description"
           @select="action.action"
         >
           <template #leading>

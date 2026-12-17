@@ -417,6 +417,53 @@ describe('OperationsView.vue', () => {
     expect(operationsViewMocks.routerPushMock).toHaveBeenCalledWith({ name: 'operations-storefront' })
   })
 
+  it('explains the owner relation destinations while keeping the storefront invite scope', async () => {
+    setIdentity({
+      id: 28,
+      role: 'عادی',
+      account_status: 'active',
+      is_customer: false,
+      is_accountant: false,
+      can_use_storefront: true,
+    })
+
+    const wrapper = await mountView()
+
+    expect(wrapper.text()).toContain('مشتریان و کارمزدهای بازار اصلی')
+    expect(wrapper.text()).toContain('گزارش‌گیری و دسترسی حسابداری')
+    expect(wrapper.text()).toContain('مدیریت ساب‌دامنه، دعوت مشتریان اختصاصی و سفارش‌ها')
+  })
+
+  it('hides the storefront description when the capability is disabled or the role is disallowed', async () => {
+    setIdentity({
+      id: 29,
+      role: 'عادی',
+      account_status: 'active',
+      is_customer: false,
+      is_accountant: false,
+      can_use_storefront: false,
+    })
+    let wrapper = await mountView()
+
+    expect(wrapper.text()).toContain('مشتریان و کارمزدهای بازار اصلی')
+    expect(wrapper.text()).toContain('گزارش‌گیری و دسترسی حسابداری')
+    expect(wrapper.text()).not.toContain('وب‌اپ شخصی من')
+    expect(wrapper.text()).not.toContain('مدیریت ساب‌دامنه، دعوت مشتریان اختصاصی و سفارش‌ها')
+    wrapper.unmount()
+
+    setIdentity({
+      id: 30,
+      role: 'تماشا',
+      account_status: 'active',
+      is_customer: false,
+      is_accountant: false,
+    })
+    wrapper = await mountView()
+
+    expect(wrapper.text()).not.toContain('وب‌اپ شخصی من')
+    expect(wrapper.text()).not.toContain('مدیریت ساب‌دامنه، دعوت مشتریان اختصاصی و سفارش‌ها')
+  })
+
   it('owns no duplicate bottom navigation clearance', () => {
     expect(operationsViewSource).not.toMatch(/ds-bottom-nav-height/)
     expect(operationsViewSource).not.toMatch(/padding-bottom:\s*calc\(/)
