@@ -1030,6 +1030,94 @@ class ShadowLegacyBridgeTests(unittest.TestCase):
         estimated = [item for item in estimates if item.status == "ESTIMATED"]
         self.assertGreaterEqual(len(estimated), 1)
 
+    def test_day_after_tomorrow_and_condition_severity_project_safely(self) -> None:
+        fresh = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(seconds=30)
+        day_after_key = derive_event_key("day-after-v11", 1)
+        low_sev_key = derive_event_key("low-sev-v11", 1)
+        self.seed_shadow(
+            [
+                MarketObservation(
+                    event_key=day_after_key,
+                    source_code="GROUP_1",
+                    source_family="GROUP",
+                    event_time_utc=fresh,
+                    available_at_utc=fresh,
+                    instrument="COIN_IMAM",
+                    market_label="GROUP_COIN_IMAM",
+                    settlement_term="DAY_AFTER_TOMORROW",
+                    trade_form="PHYSICAL",
+                    event_type="OFFER",
+                    side="BUY",
+                    price=Decimal("254000"),
+                    price_unit="PROJECT_THOUSAND_TOMAN",
+                    currency="TOMAN",
+                    quantity=Decimal("5"),
+                    quantity_unit="COIN_COUNT",
+                    parser_version="coin-group-rules-v11-owner-calibrated",
+                    quality_state="ELIGIBLE",
+                    quality_policy_version="coin-group-first-pass-v1",
+                    attributes={"group_number": 1, "resolution_reason": "EXPLICIT"},
+                ),
+                MarketObservation(
+                    event_key=low_sev_key,
+                    source_code="GROUP_2",
+                    source_family="GROUP",
+                    event_time_utc=fresh,
+                    available_at_utc=fresh,
+                    instrument="COIN_IMAM",
+                    market_label="GROUP_COIN_IMAM",
+                    settlement_term="TOMORROW",
+                    trade_form="PHYSICAL",
+                    event_type="OFFER",
+                    side="SELL",
+                    price=Decimal("252500"),
+                    price_unit="PROJECT_THOUSAND_TOMAN",
+                    currency="TOMAN",
+                    quantity=Decimal("5"),
+                    quantity_unit="COIN_COUNT",
+                    parser_version="coin-group-rules-v11-owner-calibrated",
+                    quality_state="ELIGIBLE",
+                    quality_policy_version="coin-group-first-pass-v1",
+                    is_conditional=True,
+                    attributes={
+                        "group_number": 2,
+                        "resolution_reason": "EXPLICIT",
+                        "condition_severity_score": 20,
+                        "quality_reason_codes": ["CONDITIONAL_MARKET_FACT", "CONDITION_SEVERITY_LOW"],
+                    },
+                ),
+            ]
+        )
+        _conversation(self.conversation)
+        self.project(sources=MARKET_BRIDGE_SOURCES)
+        legacy = sqlite3.connect(self.legacy)
+        attrs_raw = legacy.execute(
+            "SELECT attributes_json FROM market_observations WHERE event_key=?",
+            (low_sev_key,),
+        ).fetchone()[0]
+        legacy.close()
+        self.assertEqual(json.loads(attrs_raw)["condition_severity_score"], 20)
+
+        counts = project_groups(self.legacy, self.conversation)
+        self.assertEqual(counts["audit_only_offers"], 2)
+        conv = sqlite3.connect(self.conversation)
+        rows = conv.execute(
+            """
+            SELECT o.settlement, q.realtime_eligible, q.training_eligible, q.exclusion_reason
+            FROM offers o
+            JOIN offer_market_quality q ON q.offer_id = o.id
+            ORDER BY o.settlement
+            """
+        ).fetchall()
+        conv.close()
+        self.assertEqual(
+            rows,
+            [
+                ("DAY_AFTER_TOMORROW", 0, 0, "DAY_AFTER_TOMORROW_SETTLEMENT_EXCLUDED"),
+                ("TOMORROW", 0, 0, "CONDITIONAL_GROUP_FACT"),
+            ],
+        )
+
     def test_product_mode_must_stay_legacy(self) -> None:
         self.seed_shadow([_private_offer(key=derive_event_key("mode", 1), when=self.when)])
         _conversation(self.conversation)

@@ -77,6 +77,7 @@ _ATTRIBUTE_ALLOWLIST = frozenset(
         "adapter_disposition",
         "commodity_resolution",
         "condition_class",
+        "condition_severity_score",
         "conditional_reason",
         "confirmation_kind",
         "delivery_sequence",
