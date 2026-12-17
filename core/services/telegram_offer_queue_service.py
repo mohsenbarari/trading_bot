@@ -291,12 +291,16 @@ def offer_publication_freshness_deadline(
     *,
     offer_expiry_minutes: int,
 ) -> datetime:
-    from core.offer_lifecycle import publication_freshness_deadline_at, read_overtime_minutes_snapshot
+    from core.offer_lifecycle import (
+        effective_normal_lifetime_minutes,
+        publication_freshness_deadline_at,
+        read_overtime_minutes_snapshot,
+    )
 
     created_at = getattr(offer, "created_at", None)
     if not isinstance(created_at, datetime):
         raise TelegramOfferQueueError("telegram_offer_queue_created_at_invalid")
-    expiry_minutes = int(offer_expiry_minutes)
+    expiry_minutes = effective_normal_lifetime_minutes(offer, offer_expiry_minutes)
     if expiry_minutes <= 0:
         raise TelegramOfferQueueError("telegram_offer_queue_expiry_invalid")
     try:

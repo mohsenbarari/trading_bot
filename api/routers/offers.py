@@ -2472,6 +2472,7 @@ async def get_market_offer_history(
         Offer.created_at,
         Offer.overtime_minutes_snapshot,
         expiry_minutes,
+        normal_override_column=Offer.normal_lifetime_minutes_override,
     )
     # Reconstruct a datetime-ish ordering key: created_at + total minutes.
     # SQLAlchemy's timedelta addition only accepts a constant, so epoch is the
@@ -2695,6 +2696,7 @@ async def get_my_offers(
                     Offer.created_at,
                     Offer.overtime_minutes_snapshot,
                     expiry_minutes,
+                    normal_override_column=Offer.normal_lifetime_minutes_override,
                 )
                 recent_active_created_after = cutoff_time - timedelta(minutes=expiry_minutes + 10)
                 expired_conditions.append(

@@ -97,6 +97,13 @@ from core.services.offer_overtime_request_service import (
 )
 from core.services.telegram_offer_channel_service import apply_offer_channel_state
 from core.services.user_account_status_service import is_user_trade_blocked
+from core.services import shieldtrade_bridge_client as shieldtrade_bridge_client
+from core.services.shieldtrade_bridge_client import (
+    check_offer_available,
+    is_bridged_offer,
+    release_on_commit_failure,
+    reserve_and_mark_traded,
+)
 from core import telegram_gateway
 from models.user import User, UserRole
 from models.customer_relation import CustomerRelation, CustomerRelationStatus, CustomerTier
@@ -146,6 +153,24 @@ TRADE_OFFER_EXECUTION_LOCK_NAMESPACE = 362_515
 TRADE_TRANSIENT_SQLSTATES = frozenset({"40P01", "40001"})
 TRADE_TRANSIENT_RETRY_ATTEMPTS = 3
 TRADE_TRANSIENT_RETRY_BASE_DELAY_SECONDS = 0.05
+SHIELDTRADE_BRIDGE_UNAVAILABLE_DETAIL = "این لفظ در گروه معامله یا بسته شده است."
+SHIELDTRADE_BRIDGE_RESERVATION_LOST_DETAIL = "این لفظ هم‌اکنون در گروه معامله یا بسته شده است."
+
+_BRIDGE_CLIENT_ORIGINALS = {
+    "check_offer_available": check_offer_available,
+    "is_bridged_offer": is_bridged_offer,
+    "release_on_commit_failure": release_on_commit_failure,
+    "reserve_and_mark_traded": reserve_and_mark_traded,
+}
+
+
+def _resolve_bridge_client_callable(name: str):
+    """Honor patches on either this module or the bridge client module."""
+    local = globals().get(name)
+    original = _BRIDGE_CLIENT_ORIGINALS.get(name)
+    if local is not None and original is not None and local is not original:
+        return local
+    return getattr(shieldtrade_bridge_client, name, local)
 
 
 router = APIRouter(
@@ -2993,7 +3018,11 @@ async def _finalize_overtime_trade_side_effects(
     if not approving_overtime or ledger is None or offer is None:
         return
 
-    from core.offer_lifecycle import OfferLifecyclePhase, project_offer_lifecycle
+    from core.offer_lifecycle import (
+        OfferLifecyclePhase,
+        effective_normal_lifetime_minutes,
+        project_offer_lifecycle,
+    )
     from core.services.offer_expiry_service import (
         OfferExpiryCommand,
         OfferExpiryReason,
@@ -3007,7 +3036,10 @@ async def _finalize_overtime_trade_side_effects(
 
     stamp = _normalize_naive_utc(now) or datetime.utcnow()
     ts = await get_trading_settings_async()
-    normal_minutes = int(getattr(ts, "offer_expiry_minutes", 0) or 0)
+    normal_minutes = effective_normal_lifetime_minutes(
+        offer,
+        int(getattr(ts, "offer_expiry_minutes", 0) or 0),
+    )
 
     # Partial approval in the final tail expires the leftover quantity immediately.
     if getattr(offer, "status", None) == OfferStatus.ACTIVE:
@@ -3128,6 +3160,7 @@ async def _classify_trade_request_intake(
 ):
     """Classify intake from the trusted receipt time via the shared projection."""
     from core.offer_lifecycle import (
+        effective_normal_lifetime_minutes,
         OfferRequestIntakePhase,
         classify_request_intake_phase,
         compute_lifecycle_deadlines,
@@ -3137,13 +3170,14 @@ async def _classify_trade_request_intake(
 
     ts = await get_trading_settings_async()
     normal_minutes = int(getattr(ts, "offer_expiry_minutes", 0) or 0)
-    if normal_minutes <= 0 or not getattr(offer, "created_at", None):
+    effective_normal_minutes = effective_normal_lifetime_minutes(offer, normal_minutes)
+    if effective_normal_minutes <= 0 or not getattr(offer, "created_at", None):
         return OfferRequestIntakePhase.AUTOMATIC, None
 
     overtime = read_overtime_minutes_snapshot(offer)
     normal_deadline, final_deadline = compute_lifecycle_deadlines(
         offer.created_at,
-        normal_lifetime_minutes=normal_minutes,
+        normal_lifetime_minutes=effective_normal_minutes,
         overtime_minutes_snapshot=overtime,
     )
     receipt = _normalize_naive_utc(edge_received_at) or datetime.utcnow()
@@ -3411,8 +3445,34 @@ async def _create_overtime_request_for_trade(
             },
         )
 
+    if _resolve_bridge_client_callable("is_bridged_offer")(offer):
+        bridge_decision = await _resolve_bridge_client_callable("check_offer_available")(
+            offer.external_source_key
+        )
+        if not bool(getattr(bridge_decision, "allowed", False)):
+            await _commit_rejected_offer_request_ledger(
+                db,
+                None,
+                result_status=OfferRequestStatus.REJECTED_CONFLICT,
+                public_failure_code="shieldtrade_bridge_unavailable",
+                public_failure_message=SHIELDTRADE_BRIDGE_UNAVAILABLE_DETAIL,
+                internal_failure_code=str(
+                    getattr(bridge_decision, "reason", "")
+                    or "shieldtrade_bridge_unavailable"
+                ),
+            )
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=SHIELDTRADE_BRIDGE_UNAVAILABLE_DETAIL,
+            )
+
     ts = await get_trading_settings_async()
-    normal_minutes = int(normal_lifetime_minutes or getattr(ts, "offer_expiry_minutes", 0) or 0)
+    from core.offer_lifecycle import effective_normal_lifetime_minutes
+
+    normal_minutes = effective_normal_lifetime_minutes(
+        offer,
+        int(normal_lifetime_minutes or getattr(ts, "offer_expiry_minutes", 0) or 0),
+    )
     responder_customer_relation = await get_active_customer_relation_for_customer(db, owner_user.id)
     snapshot = customer_relation_snapshot(responder_customer_relation)
     try:
@@ -4174,119 +4234,165 @@ async def _execute_trade_authoritatively(
                 existing_response_kwargs["offer_notes"] = existing_offer_notes
             return trade_to_response(existing_trade_obj, **existing_response_kwargs)
     mark_trade_phase("checked_idempotency")
-    
-    trade_number_count = max(1, len(trade_execution_nodes) - 1) if uses_customer_trade_chain else 1
-    allocated_trade_numbers = await _allocate_trade_numbers(db, trade_number_count)
-    mark_trade_phase("allocated_trade_number")
-    
-    # نوع معامله از دید پاسخ‌دهنده
-    responder_trade_type = TradeType.BUY if offer.offer_type == OfferType.SELL else TradeType.SELL
 
-    created_chain_trades: list[Trade] = []
-    response_trade_record: Trade
-    response_trade_number: int
+    bridge_decision = None
+    if _resolve_bridge_client_callable("is_bridged_offer")(offer):
+        bridge_decision = await _resolve_bridge_client_callable("reserve_and_mark_traded")(
+            offer.external_source_key,
+            trade_idempotency_key=trade_data.idempotency_key,
+            buyer_user_id=int(owner_user.id),
+        )
+        if not bool(getattr(bridge_decision, "allowed", False)):
+            await _commit_rejected_offer_request_ledger(
+                db,
+                offer_request_ledger,
+                result_status=OfferRequestStatus.REJECTED_CONFLICT,
+                public_failure_code="shieldtrade_bridge_unavailable",
+                public_failure_message=SHIELDTRADE_BRIDGE_RESERVATION_LOST_DETAIL,
+                internal_failure_code=str(
+                    getattr(bridge_decision, "reason", "")
+                    or "shieldtrade_bridge_reservation_denied"
+                ),
+            )
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=SHIELDTRADE_BRIDGE_RESERVATION_LOST_DETAIL,
+            )
 
-    if uses_customer_trade_chain:
-        final_leg_index = len(trade_execution_nodes) - 2
-        for leg_index, (offer_node, responder_node) in enumerate(
-            zip(trade_execution_nodes, trade_execution_nodes[1:])
-        ):
-            leg_offer_user = offer_node["user"]
-            leg_responder_user = responder_node["user"]
-            leg_trade = Trade(
-                trade_number=allocated_trade_numbers[leg_index],
-                offer_id=offer.id if leg_index == 0 else None,
-                offer_user_id=int(offer_node["user_id"]),
-                offer_user_mobile=getattr(leg_offer_user, "mobile_number", None),
-                responder_user_id=int(responder_node["user_id"]),
-                responder_user_mobile=getattr(leg_responder_user, "mobile_number", None),
+    try:
+        trade_number_count = max(1, len(trade_execution_nodes) - 1) if uses_customer_trade_chain else 1
+        allocated_trade_numbers = await _allocate_trade_numbers(db, trade_number_count)
+        mark_trade_phase("allocated_trade_number")
+
+        # نوع معامله از دید پاسخ‌دهنده
+        responder_trade_type = TradeType.BUY if offer.offer_type == OfferType.SELL else TradeType.SELL
+
+        created_chain_trades: list[Trade] = []
+        response_trade_record: Trade
+        response_trade_number: int
+
+        if uses_customer_trade_chain:
+            final_leg_index = len(trade_execution_nodes) - 2
+            for leg_index, (offer_node, responder_node) in enumerate(
+                zip(trade_execution_nodes, trade_execution_nodes[1:])
+            ):
+                leg_offer_user = offer_node["user"]
+                leg_responder_user = responder_node["user"]
+                leg_trade = Trade(
+                    trade_number=allocated_trade_numbers[leg_index],
+                    offer_id=offer.id if leg_index == 0 else None,
+                    offer_user_id=int(offer_node["user_id"]),
+                    offer_user_mobile=getattr(leg_offer_user, "mobile_number", None),
+                    responder_user_id=int(responder_node["user_id"]),
+                    responder_user_mobile=getattr(leg_responder_user, "mobile_number", None),
+                    actor_user_id=actor_user.id,
+                    commodity_id=offer.commodity_id,
+                    trade_type=responder_trade_type,
+                    settlement_type=getattr(offer, "settlement_type", SettlementType.CASH),
+                    quantity=trade_quantity,
+                    price=executed_trade_price if leg_index == final_leg_index and is_tier2_customer_responder else offer.price,
+                    status=TradeStatus.COMPLETED,
+                    idempotency_key=trade_data.idempotency_key if leg_index == final_leg_index else None,
+                )
+                db.add(leg_trade)
+                created_chain_trades.append(leg_trade)
+
+            response_trade_record = created_chain_trades[-1]
+        else:
+            response_trade_record = Trade(
+                trade_number=allocated_trade_numbers[0],
+                offer_id=offer.id,
+                offer_user_id=offer.user_id,
+                offer_user_mobile=offer.user.mobile_number if offer.user else None,
+                responder_user_id=owner_user.id,
+                responder_user_mobile=owner_user.mobile_number,
                 actor_user_id=actor_user.id,
                 commodity_id=offer.commodity_id,
                 trade_type=responder_trade_type,
                 settlement_type=getattr(offer, "settlement_type", SettlementType.CASH),
                 quantity=trade_quantity,
-                price=executed_trade_price if leg_index == final_leg_index and is_tier2_customer_responder else offer.price,
+                price=executed_trade_price,
                 status=TradeStatus.COMPLETED,
-                idempotency_key=trade_data.idempotency_key if leg_index == final_leg_index else None,
+                idempotency_key=trade_data.idempotency_key,
             )
-            db.add(leg_trade)
-            created_chain_trades.append(leg_trade)
+            db.add(response_trade_record)
 
-        response_trade_record = created_chain_trades[-1]
-    else:
-        response_trade_record = Trade(
-            trade_number=allocated_trade_numbers[0],
-            offer_id=offer.id,
-            offer_user_id=offer.user_id,
-            offer_user_mobile=offer.user.mobile_number if offer.user else None,
-            responder_user_id=owner_user.id,
-            responder_user_mobile=owner_user.mobile_number,
-            actor_user_id=actor_user.id,
-            commodity_id=offer.commodity_id,
-            trade_type=responder_trade_type,
-            settlement_type=getattr(offer, "settlement_type", SettlementType.CASH),
-            quantity=trade_quantity,
-            price=executed_trade_price,
-            status=TradeStatus.COMPLETED,
-            idempotency_key=trade_data.idempotency_key,
+        response_trade_number = response_trade_record.trade_number
+
+        try:
+            lot_sizes_modified = _apply_offer_trade_mutation(offer, trade_quantity)
+        except TradeAtomicityError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=str(exc),
+            ) from exc
+        if lot_sizes_modified:
+            from sqlalchemy.orm.attributes import flag_modified
+            flag_modified(offer, "lot_sizes")  # اجبار SQLAlchemy برای تشخیص تغییر
+
+        await _flush_trade_request_state(db)
+        _finalize_successful_trade_ledger(
+            offer_request_ledger,
+            offer=offer,
+            resulting_trade_id=getattr(response_trade_record, "id", None),
+            approving_overtime=approving_overtime,
+            overtime_decided_by_user_id=overtime_decided_by_user_id,
         )
-        db.add(response_trade_record)
+        await _finalize_overtime_trade_side_effects(
+            db,
+            ledger=offer_request_ledger,
+            offer=offer,
+            approving_overtime=approving_overtime,
+        )
+        _apply_trade_counter_increment(owner_user, trade_quantity)
+        mark_trade_phase("flushed_trade_state")
 
-    response_trade_number = response_trade_record.trade_number
-    
-    try:
-        lot_sizes_modified = _apply_offer_trade_mutation(offer, trade_quantity)
-    except TradeAtomicityError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=str(exc),
-        ) from exc
-    if lot_sizes_modified:
-        from sqlalchemy.orm.attributes import flag_modified
-        flag_modified(offer, "lot_sizes")  # اجبار SQLAlchemy برای تشخیص تغییر
+        delivery_trade_contexts: list[tuple[Trade, object, object]]
+        if uses_customer_trade_chain:
+            delivery_trade_contexts = [
+                (
+                    trade,
+                    trade_execution_nodes[index]["user"],
+                    trade_execution_nodes[index + 1]["user"],
+                )
+                for index, trade in enumerate(created_chain_trades)
+            ]
+        else:
+            delivery_trade_contexts = [(response_trade_record, offer.user, owner_user)]
 
-    await _flush_trade_request_state(db)
-    _finalize_successful_trade_ledger(
-        offer_request_ledger,
-        offer=offer,
-        resulting_trade_id=getattr(response_trade_record, "id", None),
-        approving_overtime=approving_overtime,
-        overtime_decided_by_user_id=overtime_decided_by_user_id,
-    )
-    await _finalize_overtime_trade_side_effects(
-        db,
-        ledger=offer_request_ledger,
-        offer=offer,
-        approving_overtime=approving_overtime,
-    )
-    _apply_trade_counter_increment(owner_user, trade_quantity)
-    mark_trade_phase("flushed_trade_state")
+        for delivery_trade, delivery_offer_user, delivery_responder_user in delivery_trade_contexts:
+            # The audience builder is read-only. Bind already-loaded relationships
+            # so it can construct the exact durable payload before the Trade commit.
+            _bind_trade_delivery_source_context(delivery_trade, offer)
+            delivery_trade.offer_user = delivery_offer_user
+            delivery_trade.responder_user = delivery_responder_user
+            delivery_trade.commodity = offer.commodity
+            await persist_trade_completion_delivery_intents(db, delivery_trade)
+        mark_trade_phase("persisted_delivery_intents")
 
-    delivery_trade_contexts: list[tuple[Trade, object, object]]
-    if uses_customer_trade_chain:
-        delivery_trade_contexts = [
-            (
-                trade,
-                trade_execution_nodes[index]["user"],
-                trade_execution_nodes[index + 1]["user"],
-            )
-            for index, trade in enumerate(created_chain_trades)
-        ]
-    else:
-        delivery_trade_contexts = [(response_trade_record, offer.user, owner_user)]
-
-    for delivery_trade, delivery_offer_user, delivery_responder_user in delivery_trade_contexts:
-        # The audience builder is read-only. Bind already-loaded relationships
-        # so it can construct the exact durable payload before the Trade commit.
-        _bind_trade_delivery_source_context(delivery_trade, offer)
-        delivery_trade.offer_user = delivery_offer_user
-        delivery_trade.responder_user = delivery_responder_user
-        delivery_trade.commodity = offer.commodity
-        await persist_trade_completion_delivery_intents(db, delivery_trade)
-    mark_trade_phase("persisted_delivery_intents")
-    
-    # Commit با محافظت Optimistic Locking
-    await _commit_trade_execution(db)
+        # Commit با محافظت Optimistic Locking
+        await _commit_trade_execution(db)
+    except Exception:
+        if bridge_decision is not None and bool(getattr(bridge_decision, "allowed", False)):
+            rollback = getattr(db, "rollback", None)
+            if callable(rollback):
+                try:
+                    rollback_result = rollback()
+                    if hasattr(rollback_result, "__await__"):
+                        await rollback_result
+                except Exception:
+                    pass
+            try:
+                await _resolve_bridge_client_callable("release_on_commit_failure")(
+                    offer.external_source_key,
+                    reply_message_id=getattr(bridge_decision, "reply_message_id", None),
+                )
+            except Exception as release_exc:
+                logger.warning(
+                    "ShieldTrade bridge release after commit failure also failed: %s",
+                    release_exc,
+                )
+        raise
     mark_trade_phase("committed")
     
     # بارگذاری روابط معامله

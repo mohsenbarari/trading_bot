@@ -18,6 +18,7 @@ from api.routers import accountants
 from api.routers import customers
 from api.routers import broker_console
 from api.routers import storefront
+from api.routers import shieldtrade_bridge
 from core.services.broker_storefront_auth import (
     StorefrontHostKind,
     classify_storefront_host,
@@ -88,6 +89,7 @@ FOREIGN_INTERNAL_API_PREFIXES = (
     "/api/sessions/internal",
     "/api/trades/internal",
     "/api/offers/internal",
+    "/api/internal/shieldtrade-bridge",
     "/api/auth/internal/telegram-otp",
 )
 FOREIGN_LOOPBACK_INTERNAL_PATHS = {"/api/config"}
@@ -121,6 +123,7 @@ PRODUCTION_TEST_ISOLATION_INTERNAL_PREFIXES = (
     "/api/sessions/internal",
     "/api/trades/internal",
     "/api/offers/internal",
+    "/api/internal/shieldtrade-bridge",
     "/api/invitations/internal",
     "/api/auth/internal/telegram-registration",
     "/api/auth/internal/telegram-link",
@@ -571,6 +574,7 @@ api_router.include_router(sync.router, prefix="/sync", tags=["Sync"])
 api_router.include_router(sessions.router, prefix="/sessions", tags=["Sessions"])
 api_router.include_router(broker_console.router, prefix="/broker-console", tags=["Broker Console"])
 api_router.include_router(storefront.router, prefix="/storefront", tags=["Storefront"])
+api_router.include_router(shieldtrade_bridge.router, include_in_schema=False)
 
 app.include_router(api_router)
 

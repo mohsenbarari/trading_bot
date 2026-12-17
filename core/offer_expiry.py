@@ -15,7 +15,7 @@ import time
 from datetime import timedelta
 from types import SimpleNamespace
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import selectinload
 from sqlalchemy.orm.exc import StaleDataError
 
@@ -166,9 +166,8 @@ async def expire_stale_offers() -> int:
     ts = await get_trading_settings_async()
     expiry_minutes = ts.offer_expiry_minutes
     
-    if expiry_minutes <= 0:
-        return 0
-    
+    # Even when the global lifetime is disabled, per-offer overrides (for
+    # example ShieldTrade group offers with 2m + 3m) still need expiry sweeps.
     now = utc_now_naive()
     
     async with AsyncSessionLocal() as session:
@@ -292,19 +291,27 @@ async def _offer_ids_with_final_tail_requests(session, offer_ids: list[int]) -> 
 
 async def _load_local_stale_active_offers(session, *, now, normal_lifetime_minutes: int):
     """Load home-server offers whose final lifetime has ended, minus final-tail holds."""
-    from core.offer_lifecycle import project_offer_lifecycle
+    from core.offer_lifecycle import (
+        effective_normal_lifetime_minutes,
+        project_offer_lifecycle,
+    )
 
     # Wide net: anything past the normal-only cutoff may be terminal, or still
-    # inside overtime. Exact eligibility comes from the shared projection.
-    earliest_possible_cutoff = now - timedelta(minutes=normal_lifetime_minutes)
+    # inside overtime. Per-offer overrides are always candidates because their
+    # effective normal lifetime may differ from the global setting.
+    conditions = [
+        Offer.status == OfferStatus.ACTIVE,
+        home_server_local_clause(Offer.home_server, active_server=current_server()),
+    ]
+    candidate_conditions = [Offer.normal_lifetime_minutes_override.isnot(None)]
+    if normal_lifetime_minutes > 0:
+        earliest_possible_cutoff = now - timedelta(minutes=normal_lifetime_minutes)
+        candidate_conditions.append(Offer.created_at <= earliest_possible_cutoff)
+    conditions.append(or_(*candidate_conditions))
     stmt = (
         select(Offer)
         .options(selectinload(Offer.commodity))
-        .where(
-            Offer.status == OfferStatus.ACTIVE,
-            home_server_local_clause(Offer.home_server, active_server=current_server()),
-            Offer.created_at <= earliest_possible_cutoff,
-        )
+        .where(*conditions)
     )
     result = await session.execute(stmt)
     candidates = list(result.scalars().all())
@@ -319,7 +326,10 @@ async def _load_local_stale_active_offers(session, *, now, normal_lifetime_minut
     for offer in candidates:
         projection = project_offer_lifecycle(
             offer,
-            normal_lifetime_minutes=normal_lifetime_minutes,
+            normal_lifetime_minutes=effective_normal_lifetime_minutes(
+                offer,
+                normal_lifetime_minutes,
+            ),
             as_of=now,
             has_final_tail_request=int(getattr(offer, "id", 0) or 0) in tail_ids,
         )
@@ -344,19 +354,26 @@ async def apply_remote_stale_channel_state(
     if current_server() != "foreign":
         return 0
 
-    from core.offer_lifecycle import project_offer_lifecycle
+    from core.offer_lifecycle import (
+        effective_normal_lifetime_minutes,
+        project_offer_lifecycle,
+    )
 
-    earliest_possible_cutoff = now - timedelta(minutes=normal_lifetime_minutes)
+    conditions = [
+        Offer.status == OfferStatus.ACTIVE,
+        Offer.home_server.isnot(None),
+        home_server_remote_clause(Offer.home_server, active_server=current_server()),
+        Offer.channel_message_id.isnot(None),
+    ]
+    candidate_conditions = [Offer.normal_lifetime_minutes_override.isnot(None)]
+    if normal_lifetime_minutes > 0:
+        earliest_possible_cutoff = now - timedelta(minutes=normal_lifetime_minutes)
+        candidate_conditions.append(Offer.created_at <= earliest_possible_cutoff)
+    conditions.append(or_(*candidate_conditions))
     stmt = (
         select(Offer)
         .options(selectinload(Offer.commodity))
-        .where(
-            Offer.status == OfferStatus.ACTIVE,
-            Offer.home_server.isnot(None),
-            home_server_remote_clause(Offer.home_server, active_server=current_server()),
-            Offer.channel_message_id.isnot(None),
-            Offer.created_at <= earliest_possible_cutoff,
-        )
+        .where(*conditions)
         .limit(100)
     )
     result = await session.execute(stmt)
@@ -368,7 +385,10 @@ async def apply_remote_stale_channel_state(
             continue
         projection = project_offer_lifecycle(
             offer,
-            normal_lifetime_minutes=normal_lifetime_minutes,
+            normal_lifetime_minutes=effective_normal_lifetime_minutes(
+                offer,
+                normal_lifetime_minutes,
+            ),
             as_of=now,
             has_final_tail_request=False,
         )
@@ -403,17 +423,22 @@ async def apply_remote_stale_channel_state(
 
 async def get_next_expiry_delay_seconds() -> float:
     """Return a low-cost deadline-aware sleep interval for the expiry loop."""
-    from core.offer_lifecycle import compute_lifecycle_deadlines
+    from core.offer_lifecycle import (
+        compute_lifecycle_deadlines,
+        effective_normal_lifetime_minutes,
+    )
     from core.trading_settings import get_trading_settings_async
 
     ts = await get_trading_settings_async()
     expiry_minutes = ts.offer_expiry_minutes
-    if expiry_minutes <= 0:
-        return CHECK_INTERVAL
 
     async with AsyncSessionLocal() as session:
         result = await session.execute(
-            select(Offer.created_at, Offer.overtime_minutes_snapshot).where(
+            select(
+                Offer.created_at,
+                Offer.overtime_minutes_snapshot,
+                Offer.normal_lifetime_minutes_override,
+            ).where(
                 Offer.status == OfferStatus.ACTIVE,
                 home_server_local_clause(Offer.home_server, active_server=current_server()),
             )
@@ -425,10 +450,18 @@ async def get_next_expiry_delay_seconds() -> float:
 
     now = utc_now_naive()
     soonest_final = None
-    for created_at, overtime_snapshot in rows:
+    for row in rows:
+        if len(row) == 2:
+            created_at, overtime_snapshot = row
+            normal_override = None
+        else:
+            created_at, overtime_snapshot, normal_override = row
         _normal_deadline, final_deadline = compute_lifecycle_deadlines(
             created_at,
-            normal_lifetime_minutes=expiry_minutes,
+            normal_lifetime_minutes=effective_normal_lifetime_minutes(
+                SimpleNamespace(normal_lifetime_minutes_override=normal_override),
+                expiry_minutes,
+            ),
             overtime_minutes_snapshot=int(overtime_snapshot or 0),
         )
         if final_deadline is None:

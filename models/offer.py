@@ -104,6 +104,16 @@ class Offer(Base):
     
     # آیدی پیام در کانال
     channel_message_id = Column(BigInteger, nullable=True)
+
+    # ===== ShieldTrade ⇄ trading_bot bridge provenance =====
+    # These columns are NULL for native WebApp/Telegram offers. Bridged group
+    # offers carry their source identity and a per-offer normal lifetime
+    # override (for example 2m normal + 3m overtime from the group rule).
+    external_source = Column(String(32), nullable=True, index=True)
+    external_source_key = Column(String(96), nullable=True, unique=True, index=True)
+    external_chat_id = Column(BigInteger, nullable=True)
+    external_message_id = Column(BigInteger, nullable=True)
+    normal_lifetime_minutes_override = Column(Integer, nullable=True)
     
     # آیدی لفظ جدید (اگر این لفظ تکرار شده باشد)
     republished_offer_id = Column(Integer, nullable=True)

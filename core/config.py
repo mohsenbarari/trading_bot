@@ -39,6 +39,9 @@ class Settings(BaseSettings):
     trade_forward_grace_seconds: int = 3
     trade_forward_verify_tls: bool = False
     trade_forward_ca_bundle: str | None = None
+    # ShieldTrade ⇄ trading_bot Unix-socket bridge (stdlib client + internal API).
+    shieldtrade_bridge_token: str = ""
+    shieldtrade_bridge_socket_path: str = "/app/runtime/shieldtrade-bridge/bridge.sock"
     trade_contention_gate_ttl_seconds: float = 2.5
     trade_contention_gate_max_inflight: int = 3
     offer_expiry_command_receipts_enabled: bool = False

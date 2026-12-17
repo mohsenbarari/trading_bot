@@ -90,6 +90,14 @@ def read_normal_lifetime_minutes(settings_or_minutes: Any) -> int:
         return 0
 
 
+def effective_normal_lifetime_minutes(offer: Any, default_normal_lifetime_minutes: Any) -> int:
+    """Per-offer normal lifetime override (positive int) wins over global setting."""
+    raw = getattr(offer, "normal_lifetime_minutes_override", None)
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+        return int(raw)
+    return read_normal_lifetime_minutes(default_normal_lifetime_minutes)
+
+
 def compute_lifecycle_deadlines(
     created_at: datetime | None,
     *,
@@ -139,7 +147,7 @@ def project_offer_lifecycle(
     Request intake must call ``classify_request_intake_phase`` with the trusted
     receipt time instead of using this display phase.
     """
-    normal_minutes = read_normal_lifetime_minutes(normal_lifetime_minutes)
+    normal_minutes = effective_normal_lifetime_minutes(offer, normal_lifetime_minutes)
     overtime = read_overtime_minutes_snapshot(offer)
     normal_deadline, final_deadline = compute_lifecycle_deadlines(
         getattr(offer, "created_at", None),
@@ -256,10 +264,22 @@ def stale_final_cutoff_time(
     return _as_naive_utc(now) - timedelta(minutes=total)
 
 
-def offer_lifetime_end_epoch_sql(created_at_column, overtime_column, normal_lifetime_minutes: int):
+def offer_lifetime_end_epoch_sql(
+    created_at_column,
+    overtime_column,
+    normal_lifetime_minutes: int,
+    normal_override_column=None,
+):
     """SQL: epoch seconds when the offer's final public lifetime ends."""
+    if normal_override_column is not None:
+        normal_minutes_expr = func.coalesce(
+            normal_override_column,
+            int(normal_lifetime_minutes),
+        )
+    else:
+        normal_minutes_expr = int(normal_lifetime_minutes)
     total_seconds = (
-        int(normal_lifetime_minutes) + func.coalesce(overtime_column, 0)
+        normal_minutes_expr + func.coalesce(overtime_column, 0)
     ) * 60
     return func.extract("epoch", created_at_column) + total_seconds
 

@@ -313,7 +313,11 @@ def project_offer_channel_lifecycle(
     An ACTIVE offer past the final deadline is treated as final-tail: expiry
     would otherwise have terminalized it already.
     """
-    from core.offer_lifecycle import compute_lifecycle_deadlines, project_offer_lifecycle
+    from core.offer_lifecycle import (
+        compute_lifecycle_deadlines,
+        effective_normal_lifetime_minutes,
+        project_offer_lifecycle,
+    )
 
     now = (
         as_of
@@ -322,9 +326,13 @@ def project_offer_channel_lifecycle(
     )
     if now.tzinfo is not None and now.utcoffset() is not None:
         now = now.astimezone(timezone.utc).replace(tzinfo=None)
+    effective_normal_minutes = effective_normal_lifetime_minutes(
+        offer,
+        int(normal_lifetime_minutes or 0),
+    )
     _normal_deadline, final_deadline = compute_lifecycle_deadlines(
         getattr(offer, "created_at", None),
-        normal_lifetime_minutes=int(normal_lifetime_minutes or 0),
+        normal_lifetime_minutes=effective_normal_minutes,
         overtime_minutes_snapshot=int(getattr(offer, "overtime_minutes_snapshot", 0) or 0),
     )
     status = _status_value(getattr(offer, "status", None))
@@ -335,7 +343,7 @@ def project_offer_channel_lifecycle(
     )
     return project_offer_lifecycle(
         offer,
-        normal_lifetime_minutes=int(normal_lifetime_minutes or 0),
+        normal_lifetime_minutes=effective_normal_minutes,
         as_of=now,
         has_final_tail_request=has_final_tail,
     )

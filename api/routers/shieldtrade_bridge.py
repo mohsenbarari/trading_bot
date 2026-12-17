@@ -1,0 +1,592 @@
+"""Internal ShieldTrade ⇄ trading_bot bridge endpoints.
+
+Only loopback callers with the configured bearer token may access these routes.
+They create bridged group offers with a fixed group-rule lifetime (normal 2m +
+overtime 3m by default) and close them when the group side ends the offer.
+"""
+from __future__ import annotations
+
+import hmac
+import logging
+from typing import Literal, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, Field
+from sqlalchemy import or_, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+
+from core.config import settings
+from core.db import get_db
+from core.enums import UserRole
+from core.offer_identity import build_offer_public_link
+from core.offer_lifecycle import project_offer_lifecycle
+from core.offer_settlement import settlement_type_value
+from core.offer_source import OfferSourceSurface
+from core.services.market_transition_service import evaluate_current_market_schedule
+from core.services.offer_creation_service import (
+    OfferCreationAdmissionError,
+    OfferCreationCommand,
+    OfferCreationQuotaPolicy,
+    OfferCreationValidationError,
+    create_authoritative_offer_with_outcome,
+)
+from core.services.offer_expiry_service import (
+    OfferAlreadyInactiveError,
+    OfferExpiryCommand,
+    OfferExpirySourceSurface,
+    expire_offer_authoritatively,
+)
+from core.services.telegram_offer_publication_service import (
+    get_or_create_telegram_publication_state,
+    initial_telegram_publication_publisher_identity,
+)
+from core.services.user_account_status_service import is_user_trade_blocked
+from core.telegram_delivery_runtime_policy import (
+    TelegramDeliveryRuntimeMode,
+    configured_telegram_delivery_producer_mode,
+)
+from core.trading_settings import get_trading_settings_async
+from core.utils import check_user_limits, to_jalali_str, utc_now_naive
+from models.commodity import Commodity, CommodityAlias
+from models.offer import Offer, OfferStatus, OfferType
+from models.user import User
+
+
+logger = logging.getLogger(__name__)
+
+BRIDGE_GROUP_SOURCE = "shieldtrade_group"
+BRIDGE_CLOSED_DETAIL = "این لفظ در گروه معامله یا بسته شده است."
+BRIDGE_CLOSED_DETAIL_FINAL = "این لفظ هم‌اکنون در گروه معامله یا بسته شده است."
+
+COMMODITY_CODE_MAP = {
+    "IMAM": "امام",
+    "BAHAR": "بهار",
+    "HALF_BAHAR": "نیم بهار",
+    "QUARTER_BAHAR": "ربع بهار",
+    "HALF_LOW_DATE": "نیم تاریخ پایین",
+    "QUARTER_LOW_DATE": "ربع تاریخ پایین",
+    "ONE_GRAM": "یک گرمی",
+}
+
+_EXCLUDED_ROLES = [UserRole.WATCH]
+for _role_name in ("ACCOUNTANT", "CUSTOMER"):
+    _role = getattr(UserRole, _role_name, None)
+    if _role is not None and _role not in _EXCLUDED_ROLES:
+        _EXCLUDED_ROLES.append(_role)
+
+
+class ShieldTradeOfferCreateRequest(BaseModel):
+    external_source_key: str = Field(min_length=1, max_length=96)
+    chat_id: int = Field(lt=0)
+    message_id: int = Field(gt=0)
+    telegram_user_id: int = Field(gt=0)
+    side: Literal["buy", "sell"]
+    commodity_code: str = Field(min_length=1, max_length=64)
+    quantity: int = Field(gt=0)
+    price: int = Field(gt=0)
+    settlement_type: Literal["cash", "tomorrow"]
+    normal_lifetime_minutes: int = Field(default=2, ge=1, le=15)
+    overtime_minutes: int = Field(default=3, ge=0, le=10)
+    notes: Optional[str] = Field(default=None, max_length=200)
+
+
+class ShieldTradeOfferCloseRequest(BaseModel):
+    external_source_key: str = Field(min_length=1, max_length=96)
+    reason: Literal[
+        "group_traded",
+        "group_cancelled",
+        "group_expired",
+        "bridge_disabled",
+    ]
+
+
+async def require_shieldtrade_bridge_auth(request: Request) -> None:
+    configured_token = str(getattr(settings, "shieldtrade_bridge_token", "") or "")
+    if not configured_token:
+        raise HTTPException(
+            status_code=401,
+            detail="shieldtrade_bridge_not_configured",
+        )
+    authorization = request.headers.get("authorization") or ""
+    scheme, _, supplied_token = authorization.partition(" ")
+    supplied_token = supplied_token.strip()
+    if (
+        scheme.lower() != "bearer"
+        or not supplied_token
+        or not hmac.compare_digest(supplied_token, configured_token)
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="shieldtrade_bridge_unauthorized",
+        )
+
+    client = getattr(request, "client", None)
+    client_host = getattr(client, "host", None) if client is not None else None
+    if client_host not in {"127.0.0.1", "::1", "testclient"}:
+        raise HTTPException(
+            status_code=403,
+            detail="shieldtrade_bridge_loopback_required",
+        )
+    if any(str(name).lower() == "x-forwarded-for" for name in request.headers.keys()):
+        raise HTTPException(
+            status_code=403,
+            detail="shieldtrade_bridge_proxy_forbidden",
+        )
+
+
+router = APIRouter(
+    prefix="/internal/shieldtrade-bridge",
+    tags=["ShieldTrade Bridge"],
+    dependencies=[Depends(require_shieldtrade_bridge_auth)],
+)
+
+
+async def _safe_rollback_async(db: AsyncSession) -> None:
+    rollback = getattr(db, "rollback", None)
+    if callable(rollback):
+        try:
+            result = rollback()
+            if hasattr(result, "__await__"):
+                await result
+        except Exception:
+            pass
+
+
+async def _load_eligible_bridge_user(
+    db: AsyncSession,
+    *,
+    telegram_user_id: int,
+    quantity: int,
+) -> tuple[User | None, str | None]:
+    result = await db.execute(
+        select(User).where(
+            User.telegram_id == telegram_user_id,
+            User.deleted_at.is_(None),
+            User.role.notin_(_EXCLUDED_ROLES),
+        )
+    )
+    user = result.scalar_one_or_none()
+    if user is None:
+        return None, "user_not_eligible"
+    if is_user_trade_blocked(user):
+        return None, "user_not_eligible"
+    restricted_until = getattr(user, "trading_restricted_until", None)
+    if restricted_until is not None:
+        now = utc_now_naive()
+        compare_now = now
+        if getattr(restricted_until, "tzinfo", None) is not None:
+            compare_now = now.replace(tzinfo=restricted_until.tzinfo)
+        try:
+            is_restricted = restricted_until > compare_now
+        except TypeError:
+            is_restricted = restricted_until > now
+        if is_restricted:
+            return None, "user_not_eligible"
+    allowed, _error_message = check_user_limits(user, "offer", quantity)
+    if not allowed:
+        return None, "user_limit_exceeded"
+    return user, None
+
+
+async def _resolve_bridge_commodity(
+    db: AsyncSession,
+    commodity_code: str,
+) -> Commodity | None:
+    mapped_name = COMMODITY_CODE_MAP.get(commodity_code)
+    if not mapped_name:
+        return None
+    result = await db.execute(select(Commodity).where(Commodity.name == mapped_name))
+    commodity = result.scalar_one_or_none()
+    if commodity is not None:
+        return commodity
+    alias_result = await db.execute(
+        select(CommodityAlias)
+        .options(selectinload(CommodityAlias.commodity))
+        .where(
+            or_(
+                CommodityAlias.alias == mapped_name,
+                CommodityAlias.alias == commodity_code,
+            )
+        )
+        .limit(1)
+    )
+    alias_row = alias_result.scalar_one_or_none()
+    if alias_row is None:
+        return None
+    return getattr(alias_row, "commodity", None)
+
+
+async def _load_existing_bridge_offer(
+    db: AsyncSession,
+    *,
+    idempotency_key: str,
+    external_source_key: str,
+) -> Offer | None:
+    result = await db.execute(
+        select(Offer)
+        .where(
+            or_(
+                Offer.idempotency_key == idempotency_key,
+                Offer.external_source_key == external_source_key,
+            )
+        )
+        .limit(1)
+    )
+    return result.scalar_one_or_none()
+
+
+async def _publish_offer_event_safely(
+    event_type: str,
+    payload: dict,
+    *,
+    reason: str,
+) -> None:
+    try:
+        from .realtime import publish_event
+
+        await publish_event(event_type, payload)
+    except Exception as exc:
+        logger.warning(
+            "ShieldTrade bridge realtime publish failed",
+            extra={
+                "event": "shieldtrade_bridge.realtime_publish_failed",
+                "offer_id": payload.get("id"),
+                "reason": reason,
+                "error_class": type(exc).__name__,
+            },
+        )
+
+
+def _enum_value(value):
+    return getattr(value, "value", value)
+
+
+def _bridge_lifecycle_fields(offer: Offer, ts) -> dict:
+    default = {
+        "expires_at_ts": None,
+        "normal_deadline_ts": None,
+        "final_deadline_ts": None,
+        "lifecycle_phase": None,
+        "overtime_minutes_snapshot": int(
+            getattr(offer, "overtime_minutes_snapshot", 0) or 0
+        ),
+        "timer_total_seconds": None,
+        "accepts_new_public_interaction": None,
+        "accepts_automatic_trade": None,
+        "accepts_overtime_request": None,
+        "overtime_trade_committed": bool(
+            getattr(offer, "overtime_trade_committed", False)
+        ),
+    }
+    try:
+        projection = project_offer_lifecycle(
+            offer,
+            normal_lifetime_minutes=int(
+                getattr(ts, "offer_expiry_minutes", 0) or 0
+            ),
+        )
+    except Exception:
+        return default
+    return {
+        "expires_at_ts": projection.expires_at_ts,
+        "normal_deadline_ts": projection.normal_deadline_ts,
+        "final_deadline_ts": projection.final_deadline_ts,
+        "lifecycle_phase": projection.phase.value,
+        "overtime_minutes_snapshot": projection.overtime_minutes_snapshot,
+        "timer_total_seconds": projection.timer_total_seconds,
+        "accepts_new_public_interaction": projection.accepts_new_public_interaction,
+        "accepts_automatic_trade": projection.accepts_automatic_trade,
+        "accepts_overtime_request": projection.accepts_overtime_request,
+        "overtime_trade_committed": default["overtime_trade_committed"],
+    }
+
+
+@router.post("/offers")
+async def create_shieldtrade_offer(
+    req: ShieldTradeOfferCreateRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    user, ineligible_reason = await _load_eligible_bridge_user(
+        db,
+        telegram_user_id=req.telegram_user_id,
+        quantity=req.quantity,
+    )
+    if user is None:
+        return {"accepted": False, "reason": ineligible_reason or "user_not_eligible"}
+
+    commodity = await _resolve_bridge_commodity(db, req.commodity_code)
+    if commodity is None:
+        return {"accepted": False, "reason": "commodity_not_mapped"}
+
+    market_evaluation = await evaluate_current_market_schedule(db)
+    if not bool(getattr(market_evaluation, "is_open", False)):
+        return {"accepted": False, "reason": "market_closed"}
+
+    idempotency_key = f"stb:{req.external_source_key}"
+    existing = await _load_existing_bridge_offer(
+        db,
+        idempotency_key=idempotency_key,
+        external_source_key=req.external_source_key,
+    )
+    if existing is not None:
+        return {
+            "accepted": True,
+            "offer_id": getattr(existing, "id", None),
+            "offer_public_id": getattr(existing, "offer_public_id", None),
+            "replay": True,
+        }
+
+    ts = await get_trading_settings_async()
+    queue_owns_telegram_delivery = (
+        configured_telegram_delivery_producer_mode()
+        == TelegramDeliveryRuntimeMode.QUEUE_V1
+    )
+    command = OfferCreationCommand(
+        source_surface=OfferSourceSurface.WEBAPP,
+        owner_user_id=int(user.id),
+        actor_user_id=int(user.id),
+        offer_type=OfferType.BUY if req.side == "buy" else OfferType.SELL,
+        commodity_id=int(commodity.id),
+        commodity_name=getattr(commodity, "name", None),
+        settlement_type=req.settlement_type,
+        quantity=int(req.quantity),
+        price=int(req.price),
+        is_wholesale=True,
+        notes=req.notes,
+        idempotency_key=idempotency_key,
+        normal_lifetime_minutes_override=int(req.normal_lifetime_minutes),
+        overtime_minutes_snapshot_override=int(req.overtime_minutes),
+        external_source=BRIDGE_GROUP_SOURCE,
+        external_source_key=req.external_source_key,
+        external_chat_id=int(req.chat_id),
+        external_message_id=int(req.message_id),
+    )
+    try:
+        outcome = await create_authoritative_offer_with_outcome(
+            db,
+            command,
+            validate_market=True,
+            enforce_market_admission=True,
+            quota_policy=OfferCreationQuotaPolicy(
+                max_active_offers=ts.max_active_offers,
+                enforce_user_limits=True,
+            ),
+            commit=not queue_owns_telegram_delivery,
+            refresh=not queue_owns_telegram_delivery,
+        )
+        new_offer = outcome.offer
+        if not outcome.created:
+            return {
+                "accepted": True,
+                "offer_id": getattr(new_offer, "id", None),
+                "offer_public_id": getattr(new_offer, "offer_public_id", None),
+                "replay": True,
+            }
+        if queue_owns_telegram_delivery:
+            await db.flush()
+            await get_or_create_telegram_publication_state(
+                db,
+                new_offer,
+                publisher_bot_identity=initial_telegram_publication_publisher_identity(
+                    multi_publisher_enabled=bool(
+                        getattr(settings, "telegram_multi_publisher_enabled", False)
+                    ),
+                    b2b_dispatch_enabled=bool(
+                        getattr(settings, "telegram_b2b_dispatch_enabled", False)
+                    ),
+                ),
+            )
+            await db.commit()
+    except OfferCreationValidationError as exc:
+        await _safe_rollback_async(db)
+        return {
+            "accepted": False,
+            "reason": "validation_rejected",
+            "detail": str(exc),
+        }
+    except OfferCreationAdmissionError as exc:
+        await _safe_rollback_async(db)
+        return {
+            "accepted": False,
+            "reason": "validation_rejected",
+            "detail": getattr(exc, "detail", None) or str(exc),
+        }
+    except IntegrityError:
+        await _safe_rollback_async(db)
+        replay = None
+        try:
+            replay = await _load_existing_bridge_offer(
+                db,
+                idempotency_key=idempotency_key,
+                external_source_key=req.external_source_key,
+            )
+        except Exception:
+            replay = None
+        if replay is not None:
+            return {
+                "accepted": True,
+                "offer_id": getattr(replay, "id", None),
+                "offer_public_id": getattr(replay, "offer_public_id", None),
+                "replay": True,
+            }
+        return {
+            "accepted": False,
+            "reason": "validation_rejected",
+            "detail": "offer_conflict",
+        }
+
+    try:
+        from core.offer_priority_sync import dispatch_offer_priority_sync_once
+
+        await dispatch_offer_priority_sync_once(
+            db,
+            offer_public_id=getattr(new_offer, "offer_public_id", None),
+        )
+    except Exception as exc:
+        logger.warning(
+            "ShieldTrade bridge priority sync dispatch failed",
+            extra={
+                "event": "shieldtrade_bridge.priority_sync_failed",
+                "offer_id": getattr(new_offer, "id", None),
+                "error_class": type(exc).__name__,
+            },
+        )
+
+    commodity_obj = getattr(new_offer, "commodity", None) or commodity
+    lifecycle_fields = _bridge_lifecycle_fields(new_offer, ts)
+    remaining_quantity = getattr(new_offer, "remaining_quantity", None)
+    if remaining_quantity is None:
+        remaining_quantity = getattr(new_offer, "quantity", req.quantity)
+    await _publish_offer_event_safely(
+        "offer:created",
+        {
+            "id": getattr(new_offer, "id", None),
+            "offer_public_id": getattr(new_offer, "offer_public_id", None),
+            "public_link": build_offer_public_link(
+                getattr(new_offer, "offer_public_id", None)
+            ),
+            "user_id": None,
+            "offer_type": _enum_value(getattr(new_offer, "offer_type", None)),
+            "settlement_type": settlement_type_value(
+                getattr(new_offer, "settlement_type", None)
+            ),
+            "commodity_id": getattr(new_offer, "commodity_id", None),
+            "commodity_name": getattr(commodity_obj, "name", None) or "نامشخص",
+            "quantity": int(getattr(new_offer, "quantity", req.quantity) or 0),
+            "remaining_quantity": int(remaining_quantity or 0),
+            "price": int(getattr(new_offer, "price", req.price) or 0),
+            "status": _enum_value(getattr(new_offer, "status", None)),
+            "created_at": to_jalali_str(getattr(new_offer, "created_at", None)) or "",
+            "user_account_name": "",
+            "is_own_offer": False,
+            "notes": getattr(new_offer, "notes", None),
+            "is_wholesale": bool(getattr(new_offer, "is_wholesale", True)),
+            "lot_sizes": getattr(new_offer, "lot_sizes", None),
+            "original_lot_sizes": getattr(new_offer, "original_lot_sizes", None),
+            **lifecycle_fields,
+        },
+        reason="shieldtrade_bridge_create",
+    )
+
+    try:
+        from core.web_push import schedule_market_offer_web_push
+
+        schedule_market_offer_web_push(getattr(new_offer, "id", None))
+    except Exception as exc:
+        logger.warning(
+            "ShieldTrade bridge web push schedule failed",
+            extra={
+                "event": "shieldtrade_bridge.web_push_schedule_failed",
+                "offer_id": getattr(new_offer, "id", None),
+                "error_class": type(exc).__name__,
+            },
+        )
+
+    return {
+        "accepted": True,
+        "offer_id": getattr(new_offer, "id", None),
+        "offer_public_id": getattr(new_offer, "offer_public_id", None),
+        "replay": False,
+    }
+
+
+@router.post("/offers/close")
+async def close_shieldtrade_offer(
+    req: ShieldTradeOfferCloseRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    result = await db.execute(
+        select(Offer)
+        .where(Offer.external_source_key == req.external_source_key)
+        .with_for_update()
+    )
+    offer = result.scalar_one_or_none()
+    if offer is None:
+        return {"closed": False, "reason": "not_found"}
+    status_value = _enum_value(getattr(offer, "status", None))
+    if status_value != OfferStatus.ACTIVE.value:
+        return {
+            "closed": False,
+            "reason": "already_inactive",
+            "status": status_value,
+        }
+
+    try:
+        await expire_offer_authoritatively(
+            db,
+            offer,
+            OfferExpiryCommand(
+                reason=req.reason[:32],
+                source_surface=OfferExpirySourceSurface.SYSTEM,
+            ),
+            commit=False,
+        )
+        await db.commit()
+    except OfferAlreadyInactiveError:
+        await _safe_rollback_async(db)
+        current_status = _enum_value(getattr(offer, "status", None))
+        return {
+            "closed": False,
+            "reason": "already_inactive",
+            "status": current_status,
+        }
+
+    await _publish_offer_event_safely(
+        "offer:expired",
+        {
+            "id": getattr(offer, "id", None),
+            "offer_public_id": getattr(offer, "offer_public_id", None),
+            "status": _enum_value(getattr(offer, "status", None)),
+            "overtime_trade_committed": bool(
+                getattr(offer, "overtime_trade_committed", False)
+            ),
+            "overtime_minutes_snapshot": int(
+                getattr(offer, "overtime_minutes_snapshot", 0) or 0
+            ),
+            "lifecycle_phase": "expired",
+        },
+        reason=f"shieldtrade_bridge_close:{req.reason}",
+    )
+
+    try:
+        from api.routers.trades import _update_channel_buttons_async
+
+        remaining_quantity = getattr(offer, "remaining_quantity", None)
+        if remaining_quantity is None:
+            remaining_quantity = getattr(offer, "quantity", 0) or 0
+        await _update_channel_buttons_async(
+            getattr(offer, "id", None),
+            int(remaining_quantity or 0),
+            getattr(offer, "status", None),
+            getattr(offer, "lot_sizes", None),
+        )
+    except Exception as exc:
+        logger.debug(
+            "ShieldTrade bridge channel buttons update failed: %s",
+            exc,
+        )
+
+    return {"closed": True, "offer_id": getattr(offer, "id", None)}
+

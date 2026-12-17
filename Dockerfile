@@ -88,4 +88,4 @@ COPY ${STOREFRONT_DIST_DIR}/ /app/storefront_dist/
 RUN --network=none test "$(id -u):$(id -g)" = "0:0" \
     && test ! -e /app/runtime && test ! -L /app/runtime \
     && install -d -m 0755 -o 0 -g 0 /app/runtime \
-        /app/runtime/coin-inference /app/runtime/product-estimator
+        /app/runtime/coin-inference /app/runtime/product-estimator /app/runtime/shieldtrade-bridge

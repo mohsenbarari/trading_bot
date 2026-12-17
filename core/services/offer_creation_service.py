@@ -84,6 +84,13 @@ class OfferCreationCommand:
     republished_from_offer_public_id: str | None = None
     idempotency_fingerprint_version: int | None = None
     idempotency_fingerprint: str | None = None
+    # ShieldTrade group-rule lifetime overrides and bridge provenance.
+    normal_lifetime_minutes_override: int | None = None
+    overtime_minutes_snapshot_override: int | None = None
+    external_source: str | None = None
+    external_source_key: str | None = None
+    external_chat_id: int | None = None
+    external_message_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -350,6 +357,16 @@ def build_authoritative_offer(command: OfferCreationCommand) -> Offer:
             if command.republished_from_offer_public_id
             else None
         ),
+        normal_lifetime_minutes_override=command.normal_lifetime_minutes_override,
+        overtime_minutes_snapshot=(
+            max(0, min(10, int(command.overtime_minutes_snapshot_override)))
+            if command.overtime_minutes_snapshot_override is not None
+            else 0
+        ),
+        external_source=command.external_source,
+        external_source_key=command.external_source_key,
+        external_chat_id=command.external_chat_id,
+        external_message_id=command.external_message_id,
     )
 
 
@@ -520,7 +537,14 @@ async def create_authoritative_offer_with_outcome(
             )
 
     offer = build_authoritative_offer(command)
-    if locked_owner is not None:
+    if command.overtime_minutes_snapshot_override is not None:
+        # Group-rule bridge offers pin their own overtime (for example 3m)
+        # instead of inheriting the owner's saved preference.
+        offer.overtime_minutes_snapshot = max(
+            0,
+            min(10, int(command.overtime_minutes_snapshot_override)),
+        )
+    elif locked_owner is not None:
         # Freeze the owner's persisted preference onto the offer. Reading the
         # locked row rather than the command keeps a caller from injecting a
         # value the owner never saved, and makes a republished offer take the

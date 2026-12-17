@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.offer_lifecycle import (
     compute_lifecycle_deadlines,
+    effective_normal_lifetime_minutes,
     read_normal_lifetime_minutes,
     read_overtime_minutes_snapshot,
 )
@@ -227,7 +228,10 @@ async def validate_overtime_owner_approval_delivery_freshness(
     normal_minutes = read_normal_lifetime_minutes(settings)
     _normal, final = compute_lifecycle_deadlines(
         getattr(offer, "created_at", None),
-        normal_lifetime_minutes=normal_minutes,
+        normal_lifetime_minutes=effective_normal_lifetime_minutes(
+            offer,
+            normal_minutes,
+        ),
         overtime_minutes_snapshot=read_overtime_minutes_snapshot(offer),
     )
     final_aware = _normalize_datetime(final)

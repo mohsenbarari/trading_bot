@@ -361,6 +361,7 @@ async def is_first_active_market_offer(db: AsyncSession, offer_id: int) -> bool:
             Offer.created_at,
             Offer.overtime_minutes_snapshot,
             expiry_minutes,
+            normal_override_column=Offer.normal_lifetime_minutes_override,
         )
         # Live iff final deadline is still strictly in the future.
         live_offer_filters.append(live_end_epoch > now_epoch)

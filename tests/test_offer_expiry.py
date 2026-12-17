@@ -117,11 +117,24 @@ class OfferExpiryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_expire_stale_offers_returns_zero_when_disabled(self):
         settings_obj = SimpleNamespace(offer_expiry_minutes=0)
+        session = SimpleNamespace(execute=AsyncMock(return_value=scalars_result([])))
 
-        with patch("core.trading_settings.get_trading_settings_async", AsyncMock(return_value=settings_obj)):
+        class SessionManager:
+            async def __aenter__(self):
+                return session
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        with patch("core.trading_settings.get_trading_settings_async", AsyncMock(return_value=settings_obj)), \
+             patch("core.offer_expiry.AsyncSessionLocal", return_value=SessionManager()), \
+             patch("core.offer_expiry.current_server", return_value="foreign"), \
+             patch("core.offer_expiry.apply_remote_stale_channel_state", AsyncMock(return_value=0)), \
+             patch("core.offer_expiry._sweep_overdue_overtime_decisions", AsyncMock()):
             count = await offer_expiry.expire_stale_offers()
 
         self.assertEqual(count, 0)
+        session.execute.assert_awaited_once()
 
     async def test_expire_stale_offers_returns_zero_when_no_stale_offers_found(self):
         settings_obj = SimpleNamespace(offer_expiry_minutes=15)

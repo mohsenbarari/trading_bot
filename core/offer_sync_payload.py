@@ -37,6 +37,13 @@ def build_offer_sync_payload(offer: Any) -> dict[str, Any]:
         "expire_source_surface": getattr(offer, "expire_source_surface", None),
         "expire_source_server": getattr(offer, "expire_source_server", None),
         "notes": offer.notes,
+        "external_source": getattr(offer, "external_source", None),
+        "external_source_key": getattr(offer, "external_source_key", None),
+        "normal_lifetime_minutes_override": getattr(
+            offer,
+            "normal_lifetime_minutes_override",
+            None,
+        ),
         "status": _enum_value(offer.status) if getattr(offer, "status", None) else None,
         "channel_message_id": offer.channel_message_id,
         "republished_offer_id": offer.republished_offer_id,

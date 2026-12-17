@@ -23,6 +23,7 @@ from core.offer_lifecycle import (
     OfferRequestIntakePhase,
     classify_request_intake_phase,
     compute_lifecycle_deadlines,
+    effective_normal_lifetime_minutes,
     project_offer_lifecycle,
     read_overtime_minutes_snapshot,
 )
@@ -410,7 +411,10 @@ def _classify_intake_for_offer(
     overtime = read_overtime_minutes_snapshot(offer)
     normal_deadline, final_deadline = compute_lifecycle_deadlines(
         getattr(offer, "created_at", None),
-        normal_lifetime_minutes=normal_lifetime_minutes,
+        normal_lifetime_minutes=effective_normal_lifetime_minutes(
+            offer,
+            normal_lifetime_minutes,
+        ),
         overtime_minutes_snapshot=overtime,
     )
     return classify_request_intake_phase(

@@ -15,7 +15,11 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from core.offer_lifecycle import compute_lifecycle_deadlines, read_overtime_minutes_snapshot
+from core.offer_lifecycle import (
+    compute_lifecycle_deadlines,
+    effective_normal_lifetime_minutes,
+    read_overtime_minutes_snapshot,
+)
 from core.overtime_observability import emit_overtime_signal, log_overtime_event
 from core.server_routing import (
     current_server,
@@ -242,7 +246,10 @@ async def collect_overtime_reconciliation_findings(
             elif lifetime > 0:
                 _normal, final = compute_lifecycle_deadlines(
                     getattr(offer, "created_at", None),
-                    normal_lifetime_minutes=lifetime,
+                    normal_lifetime_minutes=effective_normal_lifetime_minutes(
+                        offer,
+                        lifetime,
+                    ),
                     overtime_minutes_snapshot=read_overtime_minutes_snapshot(offer),
                 )
                 final_aware = _normalized_time(final)

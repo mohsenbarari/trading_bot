@@ -11,6 +11,7 @@ from typing import Any, Mapping
 
 from core.offer_lifecycle import (
     compute_lifecycle_deadlines,
+    effective_normal_lifetime_minutes,
     read_overtime_minutes_snapshot,
 )
 from core.offer_request_identity import is_offer_request_public_id_shape
@@ -206,7 +207,10 @@ def overtime_owner_approval_delivery_deadline(
     """Finite delivery deadline = offer final public lifetime end (aware UTC)."""
     _normal, final = compute_lifecycle_deadlines(
         getattr(offer, "created_at", None),
-        normal_lifetime_minutes=int(normal_lifetime_minutes),
+        normal_lifetime_minutes=effective_normal_lifetime_minutes(
+            offer,
+            int(normal_lifetime_minutes),
+        ),
         overtime_minutes_snapshot=read_overtime_minutes_snapshot(offer),
     )
     if final is None:

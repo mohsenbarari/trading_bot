@@ -247,7 +247,10 @@ class WebPushHelpersTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("offers.status = 'ACTIVE'", compiled)
         self.assertIn("offers.id !=", compiled)
         self.assertIn("EXTRACT(epoch FROM offers.created_at)", compiled)
-        self.assertIn("(2 + coalesce(offers.overtime_minutes_snapshot, 0)) * 60", compiled)
+        self.assertIn(
+            "(coalesce(offers.normal_lifetime_minutes_override, 2) + coalesce(offers.overtime_minutes_snapshot, 0)) * 60",
+            compiled,
+        )
 
     async def test_market_offer_push_logs_skip_when_offer_is_not_first_live_offer(self):
         offer = SimpleNamespace(
