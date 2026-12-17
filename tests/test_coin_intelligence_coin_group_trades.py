@@ -152,36 +152,57 @@ class CoinGroupTradeTests(unittest.TestCase):
             message(3, BUYER_ONE, "ب 10", reply=2, at_second=3),
             message(4, OWNER, "ب", reply=3, at_second=4),
         ]
+        # SELL at 177,100 + `300` -> 176,300 per side-aware 3-digit rollover R12
         trades = link_coin_group_trades(rows, [offer_record(price=177_100, quantity=20)])
         self.assertEqual(
             [(item.price_project_thousand_toman, item.quantity) for item in trades],
-            [(177_300, 10)],
+            [(176_300, 10)],
         )
 
     def test_bare_price_tails_are_not_misclassified_as_quantities(self) -> None:
         cases = (
-            (215_300, 20, "100 ب", 215_100, 20),
-            (217_000, 10, "100 ب", 217_100, 10),
-            (54_900, 9, "55", 55_000, 9),
+            (215_300, "SELL", 20, "100 ب", 215_100, 20),
+            (217_000, "SELL", 10, "100 ب", 216_100, 10),
+            (217_000, "BUY", 10, "100 ب", 217_100, 10),
+            (252_500, "SELL", 10, "900 برکت", 251_900, 10),
+            (252_500, "BUY", 10, "900 برکت", 252_900, 10),
+            (54_900, "SELL", 9, "55", 54_000 if False else 55_000, 9),
         )
-        for root_price, root_quantity, reply, final_price, final_quantity in cases:
-            with self.subTest(reply=reply, root_price=root_price):
+        for root_price, side, root_quantity, reply, final_price, final_quantity in cases:
+            with self.subTest(reply=reply, root_price=root_price, side=side):
                 rows = [
                     message(1, OWNER, "root", at_second=0),
                     message(2, BUYER_ONE, reply, reply=1, at_second=2),
                     message(3, OWNER, "برکت", reply=2, at_second=4),
                 ]
                 commodity = "QUARTER_BAHAR" if root_price < 100_000 else "IMAM"
-                trades = link_coin_group_trades(
-                    rows,
-                    [
-                        offer_record(
-                            price=root_price,
-                            quantity=root_quantity,
-                            commodity=commodity,
-                        )
-                    ],
+                base_offer = offer_record(
+                    price=root_price,
+                    quantity=root_quantity,
+                    commodity=commodity,
                 )
+                amended_record = CoinGroupOfferRecord(
+                    base_offer.group_number,
+                    base_offer.message_id,
+                    base_offer.offerer_digest,
+                    base_offer.offer_event_time_utc,
+                    base_offer.offer_available_at_utc,
+                    ResolvedCoinGroupOffer(
+                        offer_index=0,
+                        commodity_code=commodity,
+                        price_project_thousand_toman=root_price,
+                        quantity=root_quantity,
+                        side=side,
+                        settlement_term="TOMORROW",
+                        trade_form="PHYSICAL",
+                        is_conditional=False,
+                        quality_state="ELIGIBLE",
+                        resolution_reason="test",
+                        anchor_count=2,
+                        relative_distance=0.001,
+                    ),
+                )
+                trades = link_coin_group_trades(rows, [amended_record])
                 self.assertEqual(
                     [(item.price_project_thousand_toman, item.quantity) for item in trades],
                     [(final_price, final_quantity)],
@@ -530,6 +551,58 @@ class CoinGroupTradeTests(unittest.TestCase):
         self.assertEqual(
             evidence["price"],
             ["EXACT_REPLY_BRANCH_LAST_AGREED_TERM"],
+        )
+
+    def test_owner_rules_pv_self_close_branch_scope_third_party_and_500m_limit(self) -> None:
+        # R04: Self-close via «مع» or «تمام» without public reply -> ELIGIBLE PV trade
+        self_close_rows = [
+            message(1, OWNER, "۵ تا ۲۵۱۷۰۰ ف", at_second=0),
+            message(2, OWNER, "مع", reply=1, at_second=5),
+        ]
+        self_trades = link_coin_group_trades(self_close_rows, [offer_record(price=251_700, quantity=5)])
+        self.assertEqual(len(self_trades), 1)
+        self.assertEqual((self_trades[0].quantity, self_trades[0].quality_state, self_trades[0].confirmation_kind), (5, "ELIGIBLE", "OWNER_PV_SELF_CLOSE_TRADE"))
+
+        # R03: «خص» is PV transfer, NOT trade confirmation
+        khas_rows = [
+            message(1, OWNER, "۵ تا خ ۲۴۹", at_second=0),
+            message(2, BUYER_ONE, "ب", reply=1, at_second=2),
+            message(3, OWNER, "خص", reply=2, at_second=4),
+        ]
+        self.assertEqual(link_coin_group_trades(khas_rows, [offer_record(price=249_000, quantity=5)]), [])
+
+        # R05 & R10: Third-party S1<->S2 trade + branch-scoped S0 rejection to S2 never voids S0<->S1
+        branch_rows = [
+            message(1, OWNER, "۱۰تا ف ۲۵۱۰۰۰", at_second=0),
+            message(2, BUYER_ONE, "ب", reply=1, at_second=2),
+            message(3, BUYER_TWO, "ب", reply=1, at_second=3),
+            message(4, OWNER, "ب", reply=2, at_second=4),
+            message(5, OWNER, "تمام عذر", reply=3, at_second=6),
+            message(6, BUYER_TWO, "۱۶ تا بشه؟", reply=4, at_second=7),
+        ]
+        branch_trades = link_coin_group_trades(branch_rows, [offer_record(price=251_000, quantity=10)])
+        self.assertEqual([(t.quantity, t.quality_state) for t in branch_trades], [(10, "ELIGIBLE")])
+
+        third_party_rows = [
+            message(1, OWNER, "۱۰تا ف ۲۵۱۰۰۰", at_second=0),
+            message(2, BUYER_ONE, "۵ تا ۹۰۰ ف", reply=1, at_second=2),
+            message(3, BUYER_TWO, "۵ تا ۹۰۰ ب", reply=2, at_second=4),
+            message(4, BUYER_ONE, "برکت", reply=3, at_second=6),
+        ]
+        tp_trades = link_coin_group_trades(third_party_rows, [offer_record(price=251_000, quantity=10)])
+        self.assertEqual(len(tp_trades), 1)
+        self.assertEqual((tp_trades[0].quantity, tp_trades[0].quality_state, tp_trades[0].confirmation_kind), (5, "ELIGIBLE", "THIRD_PARTY_RECIPROCAL_CONFIRMATION"))
+
+        # R16: «حساب ۵۰۰ میلیونی برکت» keeps offer qty 7 and sets low severity 25
+        limit_rows = [
+            message(1, OWNER, "۷ تا ۲۵۳ ف پنج شنبه", at_second=0),
+            message(2, BUYER_ONE, "حساب ۵۰۰ میلیونی برکت", reply=1, at_second=2),
+            message(3, OWNER, "ب", reply=2, at_second=4),
+        ]
+        lim_trades = link_coin_group_trades(limit_rows, [offer_record(price=253_000, quantity=7)])
+        self.assertEqual(
+            [(t.quantity, t.price_project_thousand_toman, t.is_conditional, t.condition_severity_score, t.quality_state) for t in lim_trades],
+            [(7, 253_000, True, 25, "ELIGIBLE")],
         )
 
 

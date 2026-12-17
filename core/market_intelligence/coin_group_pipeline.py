@@ -31,6 +31,7 @@ from .coin_group_staging import StagedCoinGroupMessage, list_current_staged_coin
 from .coin_group_trades import (
     CoinGroupOfferRecord,
     LinkedCoinGroupTrade,
+    _negotiated_price_result,
     coin_group_trade_observations,
     link_coin_group_trades,
 )
@@ -45,8 +46,17 @@ from .market_contracts import MarketObservation, derive_event_key, normalize_utc
 from .market_store import upsert_observation
 
 
-COIN_GROUP_PIPELINE_VERSION = "coin-group-pipeline-v7-field-evidence"
+COIN_GROUP_PIPELINE_VERSION = "coin-group-pipeline-v8-owner-lifecycle"
 PROVISIONAL_BOOTSTRAP_WINDOW_SECONDS = 30 * 60
+_SELF_CANCEL_RE = re.compile(
+    r"کنسل|لغو|منتفی|(?<![آ-ی])نشد(?![آ-ی])|اشتباه\s*شد|نه\s*اشتباه"
+)
+_SELF_TYPO_RETRACT_RE = re.compile(r"اشتباه\s*شد|نه\s*اشتباه")
+_SELF_TRADE_OR_REJECT_RE = re.compile(
+    r"کنسل|لغو|منتفی|نشد|عذر|اشتباه|برکت|(?<![آ-ی])(?:مع|تمام|شد)(?![آ-ی])|"
+    r"معامله|فروختم|خریدم|برداشتم"
+)
+_NOISE_SELF_REPLY_RE = re.compile(r"^[\s.،,:؛0۰…]+$")
 PROVISIONAL_MINIMUM_MESSAGES = 3
 PROVISIONAL_MINIMUM_SENDERS = 2
 PROVISIONAL_MINIMUM_NONCONDITIONAL_MESSAGES = 1
@@ -789,6 +799,55 @@ def _stamp(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
+def _pure_self_reply_chain(
+    root: StagedCoinGroupMessage,
+    *,
+    children_by_key: Mapping[tuple[int, int], tuple[StagedCoinGroupMessage, ...]],
+) -> list[StagedCoinGroupMessage]:
+    """Return chronological direct self-replies from the offerer (<= 600s, no 3rd-party hop)."""
+
+    if root.sender_digest is None:
+        return []
+    out: list[StagedCoinGroupMessage] = []
+    queue = list(children_by_key.get((root.group_number, root.message_id), ()))
+    seen: set[int] = set()
+    root_stamp = _stamp(root.event_time_utc)
+    while queue:
+        child = queue.pop(0)
+        if child.message_id in seen or child.sender_digest != root.sender_digest:
+            continue
+        seen.add(child.message_id)
+        dt_sec = (_stamp(child.event_time_utc) - root_stamp).total_seconds()
+        if 0 <= dt_sec <= 7200:
+            out.append(child)
+            queue.extend(children_by_key.get((child.group_number, child.message_id), ()))
+    return sorted(out, key=lambda item: (item.event_time_utc, item.message_id))
+
+
+def _has_offerer_typo_retraction(
+    root: StagedCoinGroupMessage,
+    *,
+    children_by_key: Mapping[tuple[int, int], tuple[StagedCoinGroupMessage, ...]],
+) -> bool:
+    """Detect «نه اشتباه شد» posted by the offerer anywhere in the root's subtree."""
+
+    if root.sender_digest is None:
+        return False
+    queue = list(children_by_key.get((root.group_number, root.message_id), ()))
+    seen: set[int] = set()
+    while queue:
+        node = queue.pop(0)
+        if node.message_id in seen:
+            continue
+        seen.add(node.message_id)
+        if node.sender_digest == root.sender_digest and _SELF_TYPO_RETRACT_RE.search(
+            normalize_coin_group_text(node.text)
+        ):
+            return True
+        queue.extend(children_by_key.get((node.group_number, node.message_id), ()))
+    return False
+
+
 def _coherent_provisional_anchors(
     claims: Iterable[_ExplicitClaim],
     *,
@@ -977,6 +1036,16 @@ def process_coin_group_staging(
     else:
         pattern_calibrations = []
         anchor_index = CoinPriceAnchorIndex(())
+    messages = sorted(
+        messages,
+        key=lambda item: (item.event_time_utc, item.message_id),
+    )
+    children_map: dict[tuple[int, int], list[StagedCoinGroupMessage]] = {}
+    for msg in messages:
+        if msg.reply_to_message_id is not None:
+            children_map.setdefault((msg.group_number, msg.reply_to_message_id), []).append(msg)
+    children_by_key = {k: tuple(v) for k, v in children_map.items()}
+    consumed_completion_keys: set[tuple[int, int]] = set()
     all_resolved: dict[tuple[int, int], list] = {}
     explicit_claims: list[_ExplicitClaim] = []
     active_event_keys: set[bytes] = set()
@@ -986,34 +1055,122 @@ def process_coin_group_staging(
     applied_feedback_keys: set[bytes] = set()
     for message in messages:
         source = _source(message)
+        if (message.group_number, message.message_id) in consumed_completion_keys:
+            all_resolved[(message.group_number, message.message_id)] = []
+            continue
         trade_form, settlement = coin_group_dimensions(
-            normalize_coin_group_text(source.text)
+            normalize_coin_group_text(source.text),
+            published_at_utc=source.published_at_utc,
+        )
+        price_context = anchor_index.reference_prices(
+            settlement_term=settlement,
+            trade_form=trade_form,
+            source_event_time_utc=normalize_utc(
+                source.published_at_utc,
+                field_name="coin_group_parser_context_event_time_utc",
+            ),
+            source_available_at_utc=normalize_utc(
+                source.available_at_utc,
+                field_name="coin_group_parser_context_available_at_utc",
+            ),
         )
         parsed = parse_coin_group_offers(
             source,
-            price_context=anchor_index.reference_prices(
-                settlement_term=settlement,
-                trade_form=trade_form,
-                source_event_time_utc=normalize_utc(
-                    source.published_at_utc,
-                    field_name="coin_group_parser_context_event_time_utc",
-                ),
-                source_available_at_utc=normalize_utc(
-                    source.available_at_utc,
-                    field_name="coin_group_parser_context_available_at_utc",
-                ),
-            ),
+            price_context=price_context,
         )
+        self_chain = _pure_self_reply_chain(message, children_by_key=children_by_key)
+        effective_source = source
+        if not parsed and self_chain:
+            # Rule R12 / multi-part post completion (`۱۰ تا ف نقدی...` + `۲۴۴،۲۰۰`)
+            for child in self_chain:
+                child_norm = normalize_coin_group_text(child.text)
+                if _NOISE_SELF_REPLY_RE.fullmatch(child_norm) or _SELF_TRADE_OR_REJECT_RE.search(child_norm):
+                    continue
+                if (_stamp(child.event_time_utc) - _stamp(message.event_time_utc)).total_seconds() > 120:
+                    continue
+                combined_source = replace(source, text=f"{source.text}\n{child.text}")
+                tf2, st2 = coin_group_dimensions(
+                    normalize_coin_group_text(combined_source.text),
+                    published_at_utc=source.published_at_utc,
+                )
+                ctx2 = anchor_index.reference_prices(
+                    settlement_term=st2,
+                    trade_form=tf2,
+                    source_event_time_utc=normalize_utc(
+                        source.published_at_utc,
+                        field_name="coin_group_parser_context_event_time_utc",
+                    ),
+                    source_available_at_utc=normalize_utc(
+                        source.available_at_utc,
+                        field_name="coin_group_parser_context_available_at_utc",
+                    ),
+                )
+                combined_parsed = parse_coin_group_offers(combined_source, price_context=ctx2)
+                if combined_parsed:
+                    parsed = combined_parsed
+                    effective_source = combined_source
+                    consumed_completion_keys.add((child.group_number, child.message_id))
+                    break
         provisional_anchors = _coherent_provisional_anchors(
             explicit_claims,
-            source=source,
+            source=effective_source,
         )
         resolver_output = resolve_coin_group_offers(
-            source,
+            effective_source,
             anchors=anchor_index,
             parsed_offers=parsed,
             supplemental_anchors=provisional_anchors,
         )
+        self_cancelled = any(
+            _SELF_CANCEL_RE.search(normalize_coin_group_text(ch.text))
+            for ch in self_chain
+        ) or _has_offerer_typo_retraction(message, children_by_key=children_by_key)
+        if self_cancelled and resolver_output:
+            resolver_output = [
+                replace(
+                    item,
+                    quality_state="IGNORED",
+                    resolution_reason="OFFERER_SELF_CANCELLED",
+                )
+                for item in resolver_output
+            ]
+        elif len(parsed) == 1 and len(resolver_output) == 1 and self_chain:
+            # Apply pure offerer self-price amendment (`R12`: `254700` -> `254200`, `76` -> `67`,
+            # `235100` -> `253100`) and re-run resolution so typo-corrected offers become ELIGIBLE.
+            item0 = resolver_output[0]
+            updated_price = item0.price_project_thousand_toman
+            for ch in self_chain:
+                if (ch.group_number, ch.message_id) in consumed_completion_keys:
+                    continue
+                ch_norm = normalize_coin_group_text(ch.text)
+                if not ch_norm or _NOISE_SELF_REPLY_RE.fullmatch(ch_norm) or _SELF_TRADE_OR_REJECT_RE.search(ch_norm):
+                    continue
+                new_p, p_seen, _safe = _negotiated_price_result(
+                    ch_norm,
+                    offer_price=updated_price,
+                    quantity_spans=(),
+                    commodity_code=item0.commodity_code,
+                    offer_side=item0.side,
+                )
+                if p_seen and new_p is not None and new_p != updated_price:
+                    if abs(new_p - updated_price) / max(1, updated_price) <= 0.75:
+                        updated_price = new_p
+            if updated_price != item0.price_project_thousand_toman:
+                amended_parsed = [
+                    replace(parsed[0], price_project_thousand_toman=updated_price)
+                ]
+                resolver_output = [
+                    replace(
+                        re_item,
+                        resolution_reason="OFFERER_SELF_PRICE_AMENDED:" + re_item.resolution_reason,
+                    )
+                    for re_item in resolve_coin_group_offers(
+                        effective_source,
+                        anchors=anchor_index,
+                        parsed_offers=amended_parsed,
+                        supplemental_anchors=provisional_anchors,
+                    )
+                ]
         resolved = []
         offer_reviews: dict[int, CoinGroupParserFeedback] = {}
         offer_pattern_calibrations: dict[int, _ParserPatternCalibration] = {}
@@ -1021,13 +1178,13 @@ def process_coin_group_staging(
         for item in resolver_output:
             offer_index = int(item.offer_index)
             syntax_fingerprint = _syntax_fingerprint(
-                source.text,
+                effective_source.text,
                 event_type="OFFER",
                 offer_index=offer_index,
             )
             offer_syntax_fingerprints[offer_index] = syntax_fingerprint
             reviewed, review = _reviewed_offer(
-                source,
+                effective_source,
                 item,
                 feedback,
                 as_of_utc=as_of,
@@ -1063,7 +1220,7 @@ def process_coin_group_staging(
             resolved.append(reviewed)
         all_resolved[(message.group_number, message.message_id)] = resolved
         observations = resolved_coin_group_observations(
-            source,
+            effective_source,
             anchors=(),
             resolution_available_at_utc=as_of,
             resolved_offers=resolved,

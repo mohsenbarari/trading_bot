@@ -35,7 +35,7 @@ AMBIGUOUS_FIELDS = frozenset(
     }
 )
 _SIDES = frozenset({"BUY", "SELL"})
-_SETTLEMENTS = frozenset({"CASH", "TODAY", "TOMORROW"})
+_SETTLEMENTS = frozenset({"CASH", "TODAY", "TOMORROW", "DAY_AFTER_TOMORROW"})
 _TRADE_FORMS = frozenset(
     {"PHYSICAL", "PAPER_NORMAL", "PAPER_REVERSE", "PAPER_SWIM"}
 )
@@ -61,7 +61,7 @@ CREATE TABLE IF NOT EXISTS coin_group_parser_feedback(
     side TEXT NOT NULL CHECK(side IN ('BUY','SELL')),
     price_project_thousand_toman INTEGER NOT NULL CHECK(price_project_thousand_toman>0),
     quantity INTEGER NOT NULL CHECK(quantity BETWEEN 1 AND 100),
-    settlement_term TEXT NOT NULL CHECK(settlement_term IN ('CASH','TODAY','TOMORROW')),
+    settlement_term TEXT NOT NULL CHECK(settlement_term IN ('CASH','TODAY','TOMORROW','DAY_AFTER_TOMORROW')),
     trade_form TEXT NOT NULL CHECK(
         trade_form IN ('PHYSICAL','PAPER_NORMAL','PAPER_REVERSE','PAPER_SWIM')
     ),

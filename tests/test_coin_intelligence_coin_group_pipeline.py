@@ -389,6 +389,37 @@ class CoinGroupPipelineTests(unittest.TestCase):
         self.assertEqual(row["quality_state"], "ELIGIBLE")
         self.assertIn('"anchor_count":0', row["attributes_json"])
 
+    def test_offerer_self_amendment_self_cancel_and_typo_retraction_lifecycle(self) -> None:
+        self._anchor(1, 70_800, "2026-08-04T09:50:00Z", commodity="QUARTER_BAHAR")
+        self._anchor(2, 70_900, "2026-08-04T09:55:00Z", commodity="QUARTER_BAHAR")
+        self._anchor(3, 253_400, "2026-08-04T09:50:00Z", commodity="IMAM")
+        self._anchor(4, 253_500, "2026-08-04T09:55:00Z", commodity="IMAM")
+        self.market.commit()
+
+        # Self price amendment (`76ف\n48تا` -> `67`)
+        self._stage(10, "ربع 403و 404 76ف\n48تا", sender="offerer-a", at="2026-08-04T10:00:00Z")
+        self._stage(11, "67", sender="offerer-a", reply=10, at="2026-08-04T10:00:04Z")
+
+        # Self cancel (`نشد`) -> IGNORED, 0 eligible
+        self._stage(20, "۱۰ تا امام ف ۲۵۴،۷۰۰", sender="offerer-b", at="2026-08-04T10:01:00Z")
+        self._stage(21, "نشد", sender="offerer-b", reply=20, at="2026-08-04T10:02:00Z")
+
+        # Typo retraction (`نه اشتباه شد`) -> IGNORED, 0 trades emitted
+        self._stage(30, "۱۵ تا امام ف تا یک فیش ۲۲۹،۸۰۰", sender="offerer-c", at="2026-08-04T10:03:00Z")
+        self._stage(31, "۲۴۹۰۰۰ب", sender="buyer", reply=30, at="2026-08-04T10:03:10Z")
+        self._stage(32, "برکت", sender="offerer-c", reply=31, at="2026-08-04T10:03:20Z")
+        self._stage(33, "نه اشتباه شد", sender="offerer-c", reply=32, at="2026-08-04T10:03:30Z")
+        self.staging.commit()
+
+        report = process_coin_group_staging(self.staging, self.market, as_of_utc="2026-08-04T10:05:00Z")
+        rows = self.market.execute(
+            "SELECT event_type, instrument, price_num, quality_state FROM market_observations WHERE source_code='GROUP_1' ORDER BY event_time_utc, id"
+        ).fetchall()
+        eligible = [(r["event_type"], r["instrument"], r["price_num"]) for r in rows if r["quality_state"] == "ELIGIBLE"]
+        self.assertEqual(report.eligible_offers, 1)
+        self.assertEqual(report.eligible_trades, 0)
+        self.assertEqual(eligible, [("OFFER", "COIN_QUARTER_BAHAR", 67_000.0)])
+
 
 if __name__ == "__main__":
     unittest.main()

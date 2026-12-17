@@ -37,7 +37,7 @@ SOURCE_FAMILIES = frozenset(
     }
 )
 SETTLEMENT_TERMS = frozenset(
-    {"CASH", "TODAY", "TOMORROW", "SPOT", "UNKNOWN"}
+    {"CASH", "TODAY", "TOMORROW", "DAY_AFTER_TOMORROW", "SPOT", "UNKNOWN"}
 )
 TRADE_FORMS = frozenset(
     {

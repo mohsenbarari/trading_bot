@@ -9,16 +9,23 @@ unnamed or price-conflicting offer becomes model-eligible.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal
 import re
 from statistics import median
 from typing import Iterable, Mapping, Sequence
+from zoneinfo import ZoneInfo
 
+from .coin_offer_conditions import (
+    condition_exclusion_spans,
+    is_takht_single_account,
+    score_offer_condition_severity,
+)
 from .market_contracts import MarketObservation, derive_event_key, normalize_utc
 
 
-COIN_GROUP_PARSER_VERSION = "coin-group-rules-v10-reviewed-fallbacks"
+COIN_GROUP_PARSER_VERSION = "coin-group-rules-v11-owner-calibrated"
+_TEHRAN_TZ = ZoneInfo("Asia/Tehran")
 _DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 _ARABIC_LETTERS = str.maketrans({"ي": "ی", "ى": "ی", "ك": "ک"})
 # Dot and slash are genuine thousands separators when they are attached to
@@ -30,19 +37,56 @@ _NUMBER = re.compile(
     r"\d{2,3}[٬،,./]\d{4,5}|\d{2,9})(?!\d)"
 )
 _SMALL_NUMBER = re.compile(r"(?<!\d)(\d{1,3})(?!\d)")
-_QUANTITY = re.compile(r"(?<!\d)(\d{1,3})\s*(?:د?تا|عدد|دونه|دانه)")
-_SIDE = re.compile(r"خرید|فروش|(?<![آ-ی])([خف]+)(?![آ-ی])")
+_QUANTITY = re.compile(
+    r"(?<!\d)(\d{1,3})\s*(?:د?تا|عدد|دونه|دانه|ت(?=[خف]|\s+(?:ربع|ریع|رب|نیم|امام|بهار|گرمی|\d)))"
+)
+_SIDE = re.compile(r"خرید(?!ارم)|فروش(?!نده)|(?<![آ-ی])([خف]+)(?![آ-ی])")
 _YEAR_TOKEN = re.compile(r"(?<!\d)(?:403|404|1403|1404)(?!\d)")
 _LOW_DATE_FLOOR_TOKEN = re.compile(r"بالا(?:ی)?\s*(80)(?!\d)")
-_THURSDAY = re.compile(r"پنج\s*شنبه|پنجشنبه|کشیک")
-_CONDITIONAL = re.compile(
-    r"فیش|شرط|مهلت|واریز|تسویه|چک|حساب|شب\s*ح(?:ساب)?|ش\s*ح(?:ساب)?|"
-    r"تا\s*\d{1,2}(?::\d{2})?\s*(?:شب|ظهر|عصر)|توضیحات\s*[:：]"
+_IGNORE_BAHAM_OR_SWAP = re.compile(
+    r"(?<![آ-ی])(?:با\s*هم|باهم)(?![آ-ی])|یا\s*تعویض\s*با|تعویض\s*(?:با|سال)|"
+    r"می\s*دم.*می\s*گیرم|می\s*گیرم.*می\s*دم|تفاوت\s*سال"
+)
+_IGNORE_PAST_REPORT_OR_INQUIRY = re.compile(
+    r"(?<![آ-ی])(?:دادم|فروختم|خریدم|برداشتم|معامله\s*شد|مع\s*شد)(?![آ-ی])|"
+    r"(?:فروشنده|خریدار)\s*قیمت|فروشنده\s*[؟?]|کی\s*داره"
 )
 _NON_OFFER = re.compile(
     r"نحوه\s+گذاشتن|مثال|لینک\s+ارسالی|بات\s+تلگرامی|شروع\s+معاملات|"
     r"آماده\s*بکار|عضو\s+شدند"
 )
+_WEEKDAY_RE = re.compile(
+    r"(?<![آ-ی])(پنج\s*شنبه|پنجشنبه|چهار\s*شنبه|چهارشنبه|"
+    r"سه\s*شنبه|دو\s*شنبه|دوشنبه|یک\s*شنبه|یکشنبه|جمعه|شنبه)(?![آ-ی])"
+)
+_WEEKDAY_TOKEN_TO_PY = {
+    "دوشنبه": 0,
+    "سهشنبه": 1,
+    "چهارشنبه": 2,
+    "پنجشنبه": 3,
+    "جمعه": 4,
+    "شنبه": 5,
+    "یکشنبه": 6,
+}
+# Owner calendar rules R02 & R15: Thu is semi-holiday, Fri is closed.
+_CALENDAR_SETTLEMENT_MAP: dict[tuple[int, int], str] = {
+    (5, 6): "TOMORROW",            # Sat -> Sun
+    (5, 0): "DAY_AFTER_TOMORROW",  # Sat -> Mon
+    (6, 0): "TOMORROW",            # Sun -> Mon
+    (6, 1): "DAY_AFTER_TOMORROW",  # Sun -> Tue
+    (0, 1): "TOMORROW",            # Mon -> Tue
+    (0, 2): "DAY_AFTER_TOMORROW",  # Mon -> Wed
+    (1, 2): "TOMORROW",            # Tue -> Wed
+    (1, 3): "DAY_AFTER_TOMORROW",  # Tue -> Thu
+    (1, 5): "DAY_AFTER_TOMORROW",  # Tue -> Shanbe (R15)
+    (2, 3): "TOMORROW",            # Wed -> Thu
+    (2, 5): "TOMORROW",            # Wed -> Shanbe (R02)
+    (2, 6): "DAY_AFTER_TOMORROW",  # Wed -> Yekshanbe (R02)
+    (3, 5): "TOMORROW",            # Thu -> Shanbe (R02)
+    (3, 6): "DAY_AFTER_TOMORROW",  # Thu -> Yekshanbe (R02)
+    (4, 5): "TOMORROW",            # Fri -> Shanbe (R02)
+    (4, 6): "DAY_AFTER_TOMORROW",  # Fri -> Yekshanbe (R02)
+}
 
 # These are deliberately broad family-level safety envelopes, not live market
 # ranges.  Exact scale and unnamed commodity resolution use strictly-prior,
@@ -89,11 +133,12 @@ _WORD_QUANTITY = re.compile(
     + "|".join((*_PERSIAN_TENS, *_PERSIAN_UNITS))
     + r")(?:\s+و\s+(?:"
     + "|".join(_PERSIAN_UNITS)
-    + r"))?|صد)\s*(?:د?تا|عدد|دونه|دانه)(?![آ-ی])"
+    + r"))?|صد)\s*(?:د?تا|تت|عدد|دونه|دانه)(?![آ-ی])"
 )
 _QUANTITY_ALIASES = re.compile(
     r"(?<![آ-ی])(?:ی\s*دونه|یه\s*دونه|یک\s*دونه|دونه|دانه|یکی)(?![آ-ی])|"
-    r"(?<![آ-ی])بیستا(?![آ-ی])|(?<![آ-ی])ا\s*عدد(?![آ-ی])"
+    r"(?<![آ-ی])بیستا(?![آ-ی])|(?<![آ-ی])ا\s*عدد(?![آ-ی])|"
+    r"(?<=\s)یک(?=\s*$)"
 )
 
 
@@ -121,6 +166,7 @@ class ParsedCoinGroupOffer:
     is_conditional: bool
     quality_state: str
     resolution_reason: str
+    condition_severity_score: int = 0
 
 
 def _text(value: str) -> str:
@@ -141,23 +187,23 @@ def _text(value: str) -> str:
 
 
 def _commodity(text: str) -> str | None:
-    if re.search(r"(?:یک\s*گرمی|گرمی|مرکزی)", text):
+    if re.search(r"(?:یک\s*گرمی|گرمی|(?<!بانک\s)مرکزی)", text):
         return "ONE_GRAM"
     low_date = bool(
         re.search(
-            r"تاریخ\s*(?:پایین|پاین|پایبن)|ت\s*\.?\s*پ|"
-            r"(?<![آ-ی])(?:پایین|پاین|پایبن|پ)(?![آ-ی])|"
+            r"تاریخ\s*(?:پایین|پاین|پایبن)|(?<![آ-ی])ت\s*\.?\s*پ(?![آ-ی])|"
+            r"(?:(?<![آ-ی])|(?<=تا))(?<!خیلی\s)(?:پایین|پاین|پایبن)(?![آ-ی])|"
+            r"(?<![آ-ی])پ(?![آ-ی])|"
             # Traders also describe old-date quarter/half coins by the
-            # accepted mint-year floor, most commonly `ربع بالا 80`.
-            # Restrict the alias to the literal year marker so an unrelated
-            # adjective such as `قیمت بالا` cannot change the commodity.
-            r"(?<![آ-ی])بالا(?:ی)?\s*80(?!\d)",
+            # accepted mint-year floor, most commonly `ربع بالا 80` or `ربع زیر 62500`.
+            r"(?<![آ-ی])بالا(?:ی)?\s*80(?!\d)|"
+            r"(?:ربع|ریع|(?<![آ-ی])رب|نیم)\s*زیر\s*\d+",
             text,
         )
     )
-    if re.search(r"(?:ربع|(?<![آ-ی])رب)(?![آ-ی])", text):
+    if re.search(r"(?:ربع|ریع|(?<![آ-ی])رب)(?![آ-ی])", text):
         return "QUARTER_LOW_DATE" if low_date else "QUARTER_BAHAR"
-    if re.search(r"نیم(?![آ-ی])", text):
+    if re.search(r"نیم(?![آ-ی])(?!\s*(?:ساعت|ساعته|روز|درصد))", text):
         return "HALF_LOW_DATE" if low_date else "HALF_BAHAR"
     if low_date:
         return "BAHAR"
@@ -170,7 +216,7 @@ def _commodity(text: str) -> str | None:
 
 def _side(text: str) -> str | None:
     compact_historical = re.search(
-        r"(?:^|\s)([خف])ن(?:ف)?(?=\s|\d|$)", text
+        r"(?:^|\s|\d|تا|عدد|دونه)([خف])ن(?:ف)?(?=\s|\d|[.،,:؛]|$)", text
     )
     if compact_historical is not None:
         return "BUY" if compact_historical.group(1) == "خ" else "SELL"
@@ -178,13 +224,21 @@ def _side(text: str) -> str | None:
     if match is not None:
         marker = match.group()
         return "BUY" if marker.startswith("خ") else "SELL"
-    # Current group shorthand is frequently glued to a price or `تا`, e.g.
-    # `189ف`, `188600خ 10`, or `2تاف94500`.
-    attached = re.search(r"(?:^|\s|\d|تا)([خف])(?=\s|\d|$)", text)
-    if attached is None:
-        return None
-    marker = attached.group(1)
-    return "BUY" if marker.startswith("خ") else "SELL"
+    # Current group shorthand is frequently glued to a price, unit, or end punctuation.
+    attached = re.search(r"(?:^|\s|\d|تا|عدد|دونه)([خف])(?=\s|\d|[.،,:؛]|$)", text)
+    if attached is not None:
+        marker = attached.group(1)
+        return "BUY" if marker.startswith("خ") else "SELL"
+    # Verbal intent fallbacks (Owner Rules allow میخرم / میدم with bank-transfer guards).
+    if re.search(r"می\s*خرم|می\s*خوام|میخوام|خریدارم", text):
+        return "BUY"
+    if re.search(
+        r"می\s*فروشم|فروشنده\s*ام(?!\s*[؟?])|"
+        r"(?<!حساب\s)(?<!شرکت\s)(?<!فیش\s)(?<!چک\s)(?<!شماره\s)(?<![آ-ی])می\s*دم(?![آ-ی])",
+        text,
+    ):
+        return "SELL"
+    return None
 
 
 def _word_quantity(text: str) -> tuple[int | None, list[tuple[int, int]]]:
@@ -199,16 +253,34 @@ def _word_quantity(text: str) -> tuple[int | None, list[tuple[int, int]]]:
     return (value if 1 <= value <= 100 else None), [match.span(1)]
 
 
-def _explicit_quantity(text: str) -> tuple[int | None, list[tuple[int, int]]]:
-    match = _QUANTITY.search(text)
-    if match is not None:
+def _explicit_quantity(
+    text: str,
+    excluded_spans: Iterable[tuple[int, int]] = (),
+) -> tuple[int | None, list[tuple[int, int]]]:
+    for match in _QUANTITY.finditer(text):
+        if _spans_overlap(match.span(1), excluded_spans):
+            continue
         quantity = int(match.group(1))
-        return (quantity if 1 <= quantity <= 100 else None), [match.span(1)]
+        if 1 <= quantity <= 100:
+            return quantity, [match.span(1)]
+    glued_match = re.search(r"(?<!\d)(\d{1,3})(?=[خف](?:\s|\d|[.،,:؛]|$)|کشیک)", text)
+    if glued_match is not None and not _spans_overlap(glued_match.span(1), excluded_spans):
+        # Do not treat standalone `<price>ف` (like `76ف`) as a quantity when no
+        # other non-excluded number exists to serve as the offer price.
+        is_keshik_glued = text[glued_match.end(1) :].startswith("کشیک")
+        other_non_excluded = [
+            m
+            for m in _NUMBER.finditer(text)
+            if not _spans_overlap(m.span(1), (*excluded_spans, glued_match.span(1)))
+        ]
+        quantity = int(glued_match.group(1))
+        if 1 <= quantity <= 100 and (is_keshik_glued or len(other_non_excluded) >= 1):
+            return quantity, [glued_match.span(1)]
     word_value, word_spans = _word_quantity(text)
-    if word_value is not None:
+    if word_value is not None and not any(_spans_overlap(sp, excluded_spans) for sp in word_spans):
         return word_value, word_spans
     alias = _QUANTITY_ALIASES.search(text)
-    if alias is None:
+    if alias is None or _spans_overlap(alias.span(), excluded_spans):
         return None, []
     return (20 if "بیست" in alias.group() else 1), [alias.span()]
 
@@ -342,6 +414,19 @@ def _price(
                     low, high = _PRICE_BOUNDS[code]
                     if low <= value <= high:
                         candidates.append((value, 0.70, match.span(1)))
+        if len(digits) == 5 and (commodity is None or commodity == "IMAM"):
+            imam_center = context_centers.get("IMAM")
+            if imam_center is not None and imam_center >= 150_000:
+                other_near = any(
+                    abs(raw - oc) / oc <= _CONTEXTUAL_PRICE_MAXIMUM_RELATIVE_DISTANCE
+                    for ocode, oc in context_centers.items()
+                    if ocode != "IMAM" and oc > 0
+                )
+                if not other_near:
+                    restored = int(imam_center // 100_000) * 100_000 + raw
+                    low, high = _PRICE_BOUNDS["IMAM"]
+                    if low <= restored <= high and abs(restored - imam_center) / imam_center <= 0.05:
+                        candidates.append((restored, 0.72, match.span(1)))
         if len(digits) not in {3, 4} or raw % 50:
             continue
         for code, center in context_centers.items():
@@ -403,38 +488,74 @@ def _bare_quantity(
     return int(match.group(1)), [match.span(1)]
 
 
+def _tehran_weekday(value: datetime | str | None) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    elif isinstance(value, datetime):
+        parsed = value
+    else:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(_TEHRAN_TZ).weekday()
+
+
 def coin_group_settlement_markers(text: str) -> tuple[bool, bool]:
-    """Return explicit cash/future markers for old and current group syntax."""
+    """Return explicit cash/tomorrow markers for old and current group syntax."""
 
     normalized = _text(text)
     explicit_tomorrow = bool(
-        re.search(r"فردا|فردایی", normalized)
+        re.search(r"فردا|فردایی|اولین\s*روز\s*کاری", normalized)
         or re.search(
-            r"(?:^|\s)[خف]\s*(?:ن\s*)?ف(?=\s|\d|$)", normalized
+            r"(?:^|\s|\d|تا|عدد|دونه)[خف]\s*(?:ن\s*)?ف(?=\s|\d|[.،,:؛]|$)",
+            normalized,
         )
     )
     explicit_cash = bool(
         re.search(
-            r"نقدی|نقد|(?<![آ-ی])نق(?![آ-ی])|امروز|حاضر|(?:^|\s)ن(?=\s|\d|$)",
+            r"نقدی|نقد|نفد|(?<![آ-ی])نق(?![آ-ی])|حاضر|(?:^|\s)ن(?=\s|\d|[.،,:؛]|$)",
             normalized,
         )
-        or re.search(r"[خف]\s*ن(?=\s|\d|$)", normalized)
+        or re.search(r"[خف]\s*ن(?=\s|\d|[.،,:؛]|$)", normalized)
     )
     return explicit_cash, explicit_tomorrow
 
 
-def resolve_coin_group_settlement(text: str) -> str:
-    """Resolve the private-group book; marker-less offers default tomorrow."""
+def resolve_coin_group_settlement(
+    text: str,
+    *,
+    published_at_utc: datetime | str | None = None,
+) -> str:
+    """Resolve 4-level settlement (CASH / TODAY / TOMORROW / DAY_AFTER_TOMORROW)."""
 
     normalized = _text(text)
+    if re.search(r"پس\s*فردا|پسفردا", normalized):
+        return "DAY_AFTER_TOMORROW"
+
     explicit_cash, explicit_tomorrow = coin_group_settlement_markers(normalized)
+    weekday_match = _WEEKDAY_RE.search(normalized)
+    if weekday_match is not None:
+        token = weekday_match.group(1).replace(" ", "")
+        target_wd = _WEEKDAY_TOKEN_TO_PY.get(token)
+        post_wd = _tehran_weekday(published_at_utc)
+        if target_wd is not None and post_wd is not None:
+            if target_wd == post_wd:
+                return "CASH" if explicit_cash else "TODAY"
+            mapped = _CALENDAR_SETTLEMENT_MAP.get((post_wd, target_wd))
+            if mapped is not None:
+                return mapped
+            delta = (target_wd - post_wd) % 7
+            return "TOMORROW" if delta <= 1 else "DAY_AFTER_TOMORROW"
+        return "TOMORROW"
+
     if explicit_tomorrow:
         return "TOMORROW"
     if explicit_cash:
         return "CASH"
-    # This feed historically omits a settlement marker for the dominant
-    # tomorrow book.  Cash must be explicit (`ن`, `نق`, or a cash word); using
-    # the side marker itself as cash mixed Imam-tomorrow into Bahar-cash.
+    if re.search(r"امروز|حساب\s*(?:همین\s*)?الان", normalized):
+        return "TODAY"
     return "TOMORROW"
 
 
@@ -445,7 +566,7 @@ def coin_group_settlement_conflict_reason(text: str, settlement: str) -> str | N
     if not normalized:
         return None
     label = str(settlement or "").strip().upper()
-    if label not in {"CASH", "TOMORROW"}:
+    if label not in {"CASH", "TODAY", "TOMORROW", "DAY_AFTER_TOMORROW"}:
         return None
     resolved = resolve_coin_group_settlement(normalized)
     if resolved == label:
@@ -457,39 +578,49 @@ def coin_group_settlement_conflict_reason(text: str, settlement: str) -> str | N
     )
 
 
-def _dimensions(text: str) -> tuple[str, str]:
+def _dimensions(
+    text: str,
+    *,
+    published_at_utc: datetime | str | None = None,
+) -> tuple[str, str]:
     paper = bool(re.search(r"کاغذی|حواله|غیررسمی", text))
-    settlement = resolve_coin_group_settlement(text)
-    tomorrow = settlement == "TOMORROW"
+    settlement = resolve_coin_group_settlement(text, published_at_utc=published_at_utc)
     if paper:
+        paper_settlement = "TOMORROW" if settlement in {"TOMORROW", "DAY_AFTER_TOMORROW"} else "TODAY"
         if "معکوس" in text:
-            return "PAPER_REVERSE", "TOMORROW" if tomorrow else "TODAY"
+            return "PAPER_REVERSE", paper_settlement
         if "شنا" in text:
-            return "PAPER_SWIM", "TOMORROW" if tomorrow else "TODAY"
-        return "PAPER_NORMAL", "TOMORROW" if tomorrow else "TODAY"
+            return "PAPER_SWIM", paper_settlement
+        return "PAPER_NORMAL", paper_settlement
     return "PHYSICAL", settlement
 
 
 def coin_group_offer_field_evidence(
     text: str,
     parsed: ParsedCoinGroupOffer,
+    *,
+    published_at_utc: datetime | str | None = None,
 ) -> dict[str, tuple[str, ...]]:
-    """Return redacted, field-level provenance for one parsed offer.
+    """Return redacted, field-level provenance for one parsed offer."""
 
-    Evidence names describe the deterministic rule that supplied a field;
-    they never contain the private message text, numeric token, sender, or
-    Telegram identity.  Commodity resolution may be refined by the causal
-    resolver before projection.
-    """
-
-    explicit_cash, explicit_tomorrow = coin_group_settlement_markers(text)
-    settlement_evidence = (
-        "EXPLICIT_TOMORROW_MARKER"
-        if explicit_tomorrow
-        else "EXPLICIT_CASH_MARKER"
-        if explicit_cash
-        else "DEFAULT_TOMORROW_BOOK"
-    )
+    normalized = _text(text)
+    explicit_cash, explicit_tomorrow = coin_group_settlement_markers(normalized)
+    has_day_after = parsed.settlement_term == "DAY_AFTER_TOMORROW"
+    has_weekday = _WEEKDAY_RE.search(normalized) is not None
+    if has_day_after:
+        settlement_evidence = (
+            "WEEKDAY_CALENDAR_DAY_AFTER_TOMORROW"
+            if has_weekday
+            else "EXPLICIT_DAY_AFTER_TOMORROW_MARKER"
+        )
+    elif parsed.settlement_term == "TODAY":
+        settlement_evidence = "EXPLICIT_TODAY_MARKER"
+    elif explicit_tomorrow or (parsed.settlement_term == "TOMORROW" and has_weekday):
+        settlement_evidence = "WEEKDAY_CALENDAR_TOMORROW" if has_weekday else "EXPLICIT_TOMORROW_MARKER"
+    elif explicit_cash:
+        settlement_evidence = "EXPLICIT_CASH_MARKER"
+    else:
+        settlement_evidence = "DEFAULT_TOMORROW_BOOK"
     return {
         "event_type": ("COMPLETE_OFFER_GRAMMAR",),
         "instrument": (
@@ -502,7 +633,11 @@ def coin_group_offer_field_evidence(
         "quantity": ("MESSAGE_QUANTITY_GRAMMAR",),
         "settlement": (settlement_evidence,),
         "trade_form": ("MESSAGE_FORM_GRAMMAR",),
-        "conditional": ("MESSAGE_CONDITION_GRAMMAR",),
+        "conditional": (
+            f"CONDITION_SEVERITY_{parsed.condition_severity_score}"
+            if parsed.is_conditional
+            else "MESSAGE_CONDITION_GRAMMAR",
+        ),
     }
 
 
@@ -535,9 +670,16 @@ def _can_collapse_offer_lines(lines: Sequence[str]) -> bool:
     if len(normalized) < 2:
         return False
     side_lines = sum(_side(line) is not None for line in normalized)
-    quantity_lines = sum(_explicit_quantity(line)[0] is not None for line in normalized)
+    quantity_lines = sum(
+        _explicit_quantity(
+            line,
+            [m.span() for m in _YEAR_TOKEN.finditer(line)],
+        )[0]
+        is not None
+        for line in normalized
+    )
     commodity_lines = sum(_commodity(line) is not None for line in normalized)
-    return side_lines == 1 and quantity_lines == 1 and commodity_lines <= 1
+    return side_lines == 1 and quantity_lines <= 1 and commodity_lines <= 1
 
 
 def parse_coin_group_offers(
@@ -545,24 +687,31 @@ def parse_coin_group_offers(
     *,
     price_context: Mapping[str, Sequence[int]] | None = None,
 ) -> list[ParsedCoinGroupOffer]:
-    """Parse only self-contained offer lines; unrelated text yields no fact."""
+    """Parse only self-contained offer lines; unrelated text or Owner-ignored forms yield no fact."""
 
     if int(source.group_number) not in {1, 2}:
         raise ValueError("coin_group_number_unsupported")
     whole = _text(source.text)
-    if not whole or _NON_OFFER.search(whole):
+    if (
+        not whole
+        or _NON_OFFER.search(whole)
+        or is_takht_single_account(whole)
+        or _IGNORE_BAHAM_OR_SWAP.search(whole)
+        or _IGNORE_PAST_REPORT_OR_INQUIRY.search(whole)
+    ):
         return []
     lines = [item for item in str(source.text).splitlines() if _text(item)] or [whole]
     batches = [[segment for line in lines for segment in _offer_segments(line)]]
     if _can_collapse_offer_lines(lines):
-        # Some clients split one offer across visual lines (instrument/quantity
-        # then price/side).  Preserve the established per-line interpretation
-        # first and only collapse the message when it produced no offer at all.
         batches.append(_offer_segments(whole))
     for segments in batches:
         results: list[ParsedCoinGroupOffer] = []
         for text in segments:
-            if _THURSDAY.search(text):
+            if (
+                is_takht_single_account(text)
+                or _IGNORE_BAHAM_OR_SWAP.search(text)
+                or _IGNORE_PAST_REPORT_OR_INQUIRY.search(text)
+            ):
                 continue
             commodity = _commodity(text)
             side = _side(text)
@@ -570,39 +719,54 @@ def parse_coin_group_offers(
             year_spans.extend(
                 match.span(1) for match in _LOW_DATE_FLOOR_TOKEN.finditer(text)
             )
-            quantity, quantity_spans = _explicit_quantity(text)
+            cond_spans = list(condition_exclusion_spans(text))
+            quantity, quantity_spans = _explicit_quantity(
+                text,
+                (*year_spans, *cond_spans),
+            )
             remaining_numbers = [
                 match
                 for match in _NUMBER.finditer(text)
-                if not _spans_overlap(match.span(1), (*quantity_spans, *year_spans))
+                if not _spans_overlap(match.span(1), (*quantity_spans, *year_spans, *cond_spans))
             ]
             if commodity is not None and len(remaining_numbers) >= 2:
-                # `86` is a prevalent mint-year annotation.  Treat it as metadata
-                # only beside an explicit commodity and another price token, so a
-                # genuine shorthand quote of 86 is not discarded.
                 year_spans.extend(
                     match.span(1)
                     for match in remaining_numbers
                     if re.sub(r"\D", "", match.group(1)) == "86"
                 )
+            # Exclude short 2-3 digit account/card numbers glued after a bank name ONLY when
+            # another genuine multi-digit price token exists (`ملتی ۱۲۳`, not `ملت 247`).
+            has_full_price = any(
+                len(re.sub(r"\D", "", m.group(1))) >= 5 or bool(re.search(r"[٬،,./]", m.group(1)))
+                for m in remaining_numbers
+            )
+            if has_full_price:
+                for bm in re.finditer(r"(?:ملتی|ملت|ملی|تجارت|سامان|صادرات)\s*(\d{2,4})(?!\d|[٬،,./])", text):
+                    cond_spans.append(bm.span(1))
             price, price_spans = _price(
                 text,
-                (*quantity_spans, *year_spans),
+                (*quantity_spans, *year_spans, *cond_spans),
                 commodity,
                 price_context,
             )
             if quantity is None and price is not None:
                 quantity, quantity_spans = _bare_quantity(
                     text,
-                    (*year_spans, *price_spans),
+                    (*year_spans, *price_spans, *cond_spans),
                 )
             if side is None or quantity is None or price is None:
                 continue
-            trade_form, settlement = _dimensions(text)
-            # A syntactically complete explicit offer is usable immediately.  The
-            # resolver may still reject an explicit commodity when authoritative,
-            # strictly-prior evidence proves a real price-book conflict, but a
-            # missing market anchor is not itself ambiguity in a parsed message.
+            trade_form, settlement = _dimensions(
+                text,
+                published_at_utc=source.published_at_utc,
+            )
+            is_conditional, severity_score, _cond_tags = score_offer_condition_severity(
+                text,
+                event_time_utc=source.published_at_utc,
+                settlement_term=settlement,
+                trade_form=trade_form,
+            )
             quality_state = "ELIGIBLE" if commodity is not None else "PENDING_REVIEW"
             reason = (
                 "UNNAMED_COMMODITY_REQUIRES_POINT_IN_TIME_PRICE_RESOLUTION"
@@ -617,12 +781,39 @@ def parse_coin_group_offers(
                     side=side,
                     settlement_term=settlement,
                     trade_form=trade_form,
-                    is_conditional=bool(_CONDITIONAL.search(text)),
+                    is_conditional=is_conditional,
                     quality_state=quality_state,
                     resolution_reason=reason,
+                    condition_severity_score=severity_score,
                 )
             )
         if results:
+            # Owner Rule R14: two-sided buy+sell offers in one post must be ignored.
+            if len(results) >= 2 and {item.side for item in results} == {"BUY", "SELL"}:
+                return []
+            if len(results) == 1 and len(lines) > 1:
+                only = results[0]
+                is_cond_w, sev_w, _ = score_offer_condition_severity(
+                    whole,
+                    event_time_utc=source.published_at_utc,
+                    settlement_term=only.settlement_term,
+                    trade_form=only.trade_form,
+                )
+                if sev_w > only.condition_severity_score or (is_cond_w and not only.is_conditional):
+                    results = [
+                        ParsedCoinGroupOffer(
+                            commodity_code=only.commodity_code,
+                            price_project_thousand_toman=only.price_project_thousand_toman,
+                            quantity=only.quantity,
+                            side=only.side,
+                            settlement_term=only.settlement_term,
+                            trade_form=only.trade_form,
+                            is_conditional=only.is_conditional or is_cond_w,
+                            quality_state=only.quality_state,
+                            resolution_reason=only.resolution_reason,
+                            condition_severity_score=max(only.condition_severity_score, sev_w),
+                        )
+                    ]
             return results
     return []
 
@@ -669,9 +860,11 @@ def coin_group_offer_observations(source: CoinGroupMessageInput) -> list[MarketO
                     "group_number": int(source.group_number),
                     "commodity_resolution": "EXPLICIT" if parsed.commodity_code else "UNRESOLVED",
                     "resolution_reason": parsed.resolution_reason,
+                    "condition_severity_score": parsed.condition_severity_score,
                     "field_evidence": coin_group_offer_field_evidence(
                         source.text,
                         parsed,
+                        published_at_utc=source.published_at_utc,
                     ),
                 },
             )

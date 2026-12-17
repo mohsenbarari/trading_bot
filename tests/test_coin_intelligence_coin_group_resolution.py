@@ -262,3 +262,19 @@ class CoinGroupResolutionTests(unittest.TestCase):
         assert (observation.quality_state, observation.available_at_utc) == ("ELIGIBLE", "2026-08-04T10:12:00Z")
         assert "private-message" not in observation.attributes_json
         assert "raw" not in observation.attributes_json
+
+    def test_owner_midpoint_unnamed_offer_is_ignored_while_clear_price_is_eligible(self) -> None:
+        anchors = (
+            anchor("BAHAR", 242_350, "2026-08-04T10:08:00Z"),
+            anchor("BAHAR", 242_400, "2026-08-04T10:09:00Z"),
+            anchor("IMAM", 249_500, "2026-08-04T10:08:30Z"),
+            anchor("IMAM", 249_600, "2026-08-04T10:09:30Z"),
+        )
+        # 245,500 is in the ambiguous 245-246 midpoint -> IGNORED per R01
+        midpoint = resolve_coin_group_offers(source("۱۰ تا ۲۴۵۵۰۰ ف فردا"), anchors=anchors)[0]
+        assert midpoint.quality_state == "IGNORED"
+        assert "MIDPOINT_AMBIGUOUS" in midpoint.resolution_reason
+
+        # 240,000 is clearly Bahar -> ELIGIBLE COIN_BAHAR
+        clear_bahar = resolve_coin_group_offers(source("۱۰ تا ۲۴۰۰۰۰ ف فردا"), anchors=anchors)[0]
+        assert (clear_bahar.commodity_code, clear_bahar.quality_state) == ("BAHAR", "ELIGIBLE")

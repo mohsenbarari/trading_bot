@@ -5,8 +5,10 @@ import unittest
 
 from core.market_intelligence.coin_offer_conditions import (
     extract_offer_conditions,
+    is_takht_single_account,
     market_session_phase,
     masked_condition_model_text,
+    score_offer_condition_severity,
 )
 
 
@@ -283,6 +285,21 @@ class CoinOfferConditionTests(unittest.TestCase):
             market_session_phase(datetime(2026, 8, 20, 8, 0, tzinfo=timezone.utc)),
             "OFF_DAY",
         )
+
+    def test_owner_condition_severity_tiers_and_takht_helper(self) -> None:
+        self.assertEqual(score_offer_condition_severity("۲۰ تا امام ۲۵۳۰۰۰ ف یجا")[1], 0)
+        self.assertEqual(score_offer_condition_severity("۳۰ تا نیم ۱۳۲۷۰۰ ف شب ح")[1], 25)
+        self.assertEqual(score_offer_condition_severity("۷ تا ۲۵۳ ف حساب ۵۰۰ میلیونی")[1], 25)
+        self.assertEqual(score_offer_condition_severity("30 تا کشیک ف 254400")[1], 45)
+        self.assertEqual(score_offer_condition_severity("۵۰ عدد ربع بشرط تسویه")[1], 45)
+        self.assertEqual(score_offer_condition_severity("۵ تا ربع ۷۰۵۰۰ کشیک حساب شب")[1], 60)
+        self.assertEqual(score_offer_condition_severity("۱۵ نقد فیش زود ۲۵۶ فروش")[1], 80)
+        self.assertEqual(score_offer_condition_severity("۱۰ تا ف نقدی ملت ۲۴۷")[1], 85)
+        self.assertEqual(score_offer_condition_severity("۲۰ تا ربع ۶۹۶۰۰ خ تا ۱۱فیش واریز")[1], 85)
+        self.assertTrue(is_takht_single_account("۱۱ تا نیم ۱۳۰ تخت ف"))
+        self.assertTrue(is_takht_single_account("۱۰ تا ربع خ تکح ۶۹"))
+        self.assertTrue(is_takht_single_account("۱۰ ملت ۲۴۷ ف تک حساب"))
+        self.assertFalse(is_takht_single_account("۲۰ تا ربع ۷۰ ف کشیک"))
 
 
 if __name__ == "__main__":

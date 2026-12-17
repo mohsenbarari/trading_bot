@@ -16,7 +16,7 @@ from typing import Iterable
 from zoneinfo import ZoneInfo
 
 
-CONDITION_TAXONOMY_VERSION = "coin-offer-condition-taxonomy-v2"
+CONDITION_TAXONOMY_VERSION = "coin-offer-condition-taxonomy-v3-owner-severity"
 DEFAULT_MARKET_OPEN_MINUTE = 10 * 60
 DEFAULT_MARKET_CLOSE_MINUTE = 15 * 60
 
@@ -71,6 +71,48 @@ _BANK_NAMES = r"ملت|ملی|سامان|تجارت|صادرات|پاسارگا�
 _PHRASE_GAP = r"[\s.،,:؛]*"
 _SINGLE_ACCOUNT_PATTERN = r"تک\s*(?:حساب|خساب|ح(?!\S)|فیش|ملت)"
 _SINGLE_ACCOUNT_RE = re.compile(_SINGLE_ACCOUNT_PATTERN)
+_TAKHT_SINGLE_ACCOUNT_RE = re.compile(
+    rf"(?<![آ-ی])(?:تخت|تحت|تکح)(?![آ-ی])|{_SINGLE_ACCOUNT_PATTERN}"
+)
+_KESHIK_RE = re.compile(r"کشیک")
+_SAME_BANK_RE = re.compile(
+    r"سرمایه\s*(?:به|ب)\s*سرمایه|"
+    r"(?<![آ-ی])(?:ملت(?:ی)?|(?<!کد\s)ملی|تجارت(?:ی)?|سامان|صادرات|پاسارگاد|پارسیان|رفاه|آینده)(?![آ-ی])|"
+    r"(?:با|فقط|حساب|(?<![آ-ی])ح)\s*(?:ملت(?:ی)?|ملی|تجارت(?:ی)?|سامان|صادرات|پاسارگاد|پارسیان|رفاه|آینده)"
+)
+_EARLY_DEADLINE_KEYWORD_RE = re.compile(
+    r"(?:فیش|پول|واریز|تسویه|حساب)\s*(?:خیلی\s*)?(?:زود|رود|فوری|سریع|الان|همین\s*الان|درشت)|"
+    r"(?:تا\s*)?(?:نیم|یک|یه|دو|سه|چهار|\d+)\s*ساعته|"
+    r"(?<![آ-ی])(?:زود|فوری|همین\s*الان|لحظه(?:ای)?|آنی|ساتنا|پایا|تک\s*فیش)(?![آ-ی])|"
+    r"حساب\s*(?:همین\s*)?الان"
+)
+_REVERSE_CLOCK_DEADLINE_RE = re.compile(
+    r"تا\s*(?:راس\s*|ساعت\s*)?(?P<hour>[01]?\d|2[0-3])(?::(?P<minute>[0-5]\d))?\s*"
+    r"(?P<daypart>صبح|ظهر|عصر|شب)?\s*(?:فیش|پول|واریز|تسویه|حساب)"
+)
+_BESHARTE_SETTLEMENT_RE = re.compile(
+    r"(?:به\s*شرط|بشرط|شرط)\s*(?:تسویه|واریز|بانکی)"
+)
+_LOW_BANK_LIMIT_OR_MULTI_ACCOUNT_RE = re.compile(
+    r"(?:با\s*)?(?:حساب|خساب|(?<![آ-ی])ح)\s*500(?:\s*(?:میلیونی|تومنی|تمنی))?|"
+    r"500\s*میلیونی|پونصدی|"
+    r"(?:با\s*)?(?:دو|سه|چند|چنتا|دوتا|2|3)\s*(?:تا\s*)?(?:حساب|خساب)"
+)
+_EXCLUSION_NUMERIC_CLAUSE_RES: tuple[re.Pattern[str], ...] = (
+    _DEADLINE_RE,
+    _RELATIVE_DEADLINE_RE,
+    _REVERSE_CLOCK_DEADLINE_RE,
+    re.compile(
+        r"(?:با\s*)?(?:حساب|خساب|(?<![آ-ی])ح)\s*\d{1,4}(?:\s*(?:میلیونی|تومنی|تمنی))?(?!\d|[٬،,./])|"
+        r"\d{1,4}\s*(?:میلیونی|تومنی|تمنی)|"
+        r"تا\s*(?:ساعت\s*)?\d{1,2}(?::\d{2})?(?!\d|[٬،,./])\s*(?:صبح|ظهر|عصر|شب|فیش|پول|واریز|حساب)|"
+        r"تا\s+ساعت\s*\d{1,2}(?::\d{2})?(?!\d|[٬،,./])"
+    ),
+    re.compile(r"(?:با\s+|حداکثر\s*)(?:\d+|2|3)\s*(?:تا\s*)?(?:حساب|خساب|فیش)"),
+)
+_BARE_DAYPART_DEADLINE_RE = re.compile(
+    r"تا\s*(?P<hour>[01]?\d|2[0-3])(?::(?P<minute>[0-5]\d))?(?!\d|[٬،,./])\s*(?P<daypart>صبح|ظهر|عصر|شب)"
+)
 _NIGHT_ACCOUNT_PATTERN = (
     r"(?:شب\s*(?:ح(?:ساب)?|خساب)|"
     r"(?<!\S)(?:ش\s*ح(?:ساب)?|شح|ح\s*شب|ح\s*ش)(?!\S)|"
@@ -186,6 +228,8 @@ class OfferConditionAxes:
     condition_text: str
     offer_core_text: str
     condition_spans: tuple[tuple[int, int], ...]
+    condition_severity_score: int = 0
+    is_pricing_conditional: bool = False
 
     def to_dict(self, *, include_text: bool = False) -> dict[str, object]:
         payload = asdict(self)
@@ -200,6 +244,107 @@ def normalize_offer_text(value: str) -> str:
     normalized = str(value or "").translate(_DIGITS).translate(_ARABIC_LETTERS)
     normalized = normalized.replace("\u200c", " ").replace("\u200f", " ")
     return _MODEL_SPACE_RE.sub(" ", normalized).strip()
+
+
+def is_takht_single_account(text: str) -> bool:
+    """Return True when text contains «تخت / تحت / تکح / تک‌حساب» (Owner Rule R13)."""
+
+    normalized = normalize_offer_text(text)
+    if not normalized:
+        return False
+    return bool(_TAKHT_SINGLE_ACCOUNT_RE.search(normalized))
+
+
+def condition_exclusion_spans(text: str) -> tuple[tuple[int, int], ...]:
+    """Return spans in normalized text whose digits belong to conditions, not prices/qty."""
+
+    normalized = normalize_offer_text(text)
+    if not normalized:
+        return ()
+    spans: list[tuple[int, int]] = []
+    for pattern in _EXCLUSION_NUMERIC_CLAUSE_RES:
+        spans.extend(match.span() for match in pattern.finditer(normalized))
+    return _merge_spans(spans)
+
+
+def score_offer_condition_severity(
+    text: str,
+    *,
+    event_time_utc: datetime | str | None = None,
+    settlement_term: str = "TOMORROW",
+    trade_form: str = "PHYSICAL",
+) -> tuple[bool, int, tuple[str, ...]]:
+    """Score pricing-relevant condition severity on a 0..100 scale (Owner Rules R07/R08/R11/R16)."""
+
+    normalized = normalize_offer_text(text)
+    if not normalized:
+        return False, 0, ()
+
+    tags: list[str] = []
+    score = 0
+
+    has_same_bank = bool(_SAME_BANK_RE.search(normalized))
+    if has_same_bank:
+        tags.append("SAME_BANK")
+        score = max(score, 85)
+
+    has_early_kw = bool(_EARLY_DEADLINE_KEYWORD_RE.search(normalized))
+    if has_early_kw:
+        tags.append("EARLY_RECEIPT_KEYWORD")
+        score = max(score, 85 if has_same_bank else 80)
+
+    deadline_minutes: list[int] = []
+    for m in _DEADLINE_RE.finditer(normalized):
+        dm = _canonical_deadline_minute(m)
+        if dm is not None:
+            deadline_minutes.append(dm)
+    for m in _REVERSE_CLOCK_DEADLINE_RE.finditer(normalized):
+        hr = int(m.group("hour"))
+        mn = int(m.group("minute") or 0)
+        dp = str(m.group("daypart") or "")
+        if dp in {"ظهر", "عصر", "شب"} and hr < 12:
+            hr += 12
+        elif not dp and 1 <= hr <= 7:
+            hr += 12
+        if hr <= 23:
+            deadline_minutes.append(hr * 60 + mn)
+    for m in _BARE_DAYPART_DEADLINE_RE.finditer(normalized):
+        dm = _canonical_deadline_minute(m)
+        if dm is not None:
+            deadline_minutes.append(dm)
+    if any(dm < 18 * 60 for dm in deadline_minutes) or _RELATIVE_DEADLINE_RE.search(normalized):
+        tags.append("EARLY_CLOCK_DEADLINE")
+        score = max(score, 85)
+    elif deadline_minutes:
+        tags.append("EVENING_CLOCK_DEADLINE")
+        score = max(score, 25)
+
+    has_keshik = bool(_KESHIK_RE.search(normalized))
+    has_night_account = bool(_NIGHT_ACCOUNT_RE.search(normalized))
+    if has_keshik and has_night_account:
+        tags.extend(("KESHIK", "NIGHT_ACCOUNT"))
+        score = max(score, 60)
+    else:
+        if has_keshik:
+            tags.append("KESHIK")
+            score = max(score, 45)
+        if has_night_account:
+            tags.append("NIGHT_ACCOUNT")
+            score = max(score, 25)
+
+    if _BESHARTE_SETTLEMENT_RE.search(normalized):
+        tags.append("BESHARTE_SETTLEMENT")
+        score = max(score, 45)
+    elif re.search(r"(?<![آ-ی])(?:به\s*شرط|بشرط|شرط|مشروط)(?![آ-ی])", normalized):
+        tags.append("EXPLICIT_CONDITION")
+        score = max(score, 45)
+
+    if _LOW_BANK_LIMIT_OR_MULTI_ACCOUNT_RE.search(normalized):
+        tags.append("BANK_LIMIT_OR_MULTI_ACCOUNT")
+        score = max(score, 25)
+
+    # Note: pure QUANTITY_EXECUTION (`یجا`, `یکجا`, `یه جا`) keeps severity 0 per R08.
+    return score > 0, score, tuple(dict.fromkeys(tags))
 
 
 def masked_condition_model_text(value: str) -> str:
@@ -314,13 +459,14 @@ def market_session_phase(
 
 
 def _canonical_deadline_minute(match: re.Match[str]) -> int | None:
-    hour_text = match.group("hour")
-    hour_word = str(match.group("hour_word") or "")
+    groups = match.groupdict()
+    hour_text = groups.get("hour")
+    hour_word = str(groups.get("hour_word") or "")
     hour = int(hour_text) if hour_text is not None else _HOUR_WORDS.get(hour_word)
     if hour is None:
         return None
-    minute = int(match.group("minute") or 0)
-    daypart = str(match.group("daypart") or "")
+    minute = int(groups.get("minute") or 0)
+    daypart = str(groups.get("daypart") or "")
     if hour > 23:
         return None
     if daypart in {"ظهر", "عصر", "شب"} and hour < 12:
@@ -430,6 +576,12 @@ def extract_offer_conditions(
         if has_condition
         else "NO_EXPLICIT_CONDITION"
     )
+    is_pricing_cond, severity_score, _tags = score_offer_condition_severity(
+        normalized,
+        event_time_utc=event_time_utc,
+        settlement_term=settlement,
+        trade_form=form,
+    )
     return OfferConditionAxes(
         taxonomy_version=CONDITION_TAXONOMY_VERSION,
         has_condition=has_condition,
@@ -445,6 +597,8 @@ def extract_offer_conditions(
         condition_text=_condition_text(normalized, merged_spans),
         offer_core_text=_strip_spans(normalized, merged_spans),
         condition_spans=merged_spans,
+        condition_severity_score=severity_score,
+        is_pricing_conditional=is_pricing_cond,
     )
 
 
@@ -454,9 +608,12 @@ __all__ = [
     "DEFAULT_MARKET_CLOSE_MINUTE",
     "DEFAULT_MARKET_OPEN_MINUTE",
     "OfferConditionAxes",
+    "condition_exclusion_spans",
     "extract_offer_conditions",
+    "is_takht_single_account",
     "market_session_phase",
     "masked_condition_model_text",
     "normalize_offer_text",
+    "score_offer_condition_severity",
     "semantic_condition_alias_spans",
 ]

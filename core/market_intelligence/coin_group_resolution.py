@@ -26,13 +26,17 @@ from .coin_groups import (
 from .market_contracts import MarketObservation, MarketStoreContractError, derive_event_key, normalize_utc
 
 
-COIN_GROUP_RESOLUTION_VERSION = "coin-group-context-v7-near-time-range"
+COIN_GROUP_RESOLUTION_VERSION = "coin-group-context-v8-owner-midpoint-and-4level"
 MINIMUM_ANCHOR_COUNT = 2
-MAXIMUM_RELATIVE_DISTANCE = 0.015
-MINIMUM_RUNNER_UP_MARGIN = 0.005
+MAXIMUM_RELATIVE_DISTANCE = 0.025
+MINIMUM_RUNNER_UP_MARGIN = 0.009
 MAXIMUM_ANCHOR_AGE_SECONDS = 2 * 60 * 60
 PREFERRED_ANCHOR_AGE_SECONDS = 5 * 60
 _NormalizedAnchor = tuple[str, int, str, str, str, str, str]
+_SETTLEMENT_ANCHOR_FALLBACKS: dict[str, tuple[str, ...]] = {
+    "DAY_AFTER_TOMORROW": ("DAY_AFTER_TOMORROW", "TOMORROW"),
+    "TODAY": ("TODAY", "CASH"),
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +70,7 @@ class ResolvedCoinGroupOffer:
     anchor_count: int
     relative_distance: float | None
     authoritative_anchor_count: int = 0
+    condition_severity_score: int = 0
 
 
 def _strict_timestamp(value: datetime | str, *, name: str) -> str:
@@ -90,7 +95,7 @@ def _normalize_anchor_uncached(
         return None
     settlement = str(anchor.settlement_term or "").upper()
     trade_form = str(anchor.trade_form or "").upper()
-    if settlement not in {"CASH", "TODAY", "TOMORROW"} or trade_form not in {
+    if settlement not in {"CASH", "TODAY", "TOMORROW", "DAY_AFTER_TOMORROW"} or trade_form not in {
         "PHYSICAL", "PAPER_NORMAL", "PAPER_REVERSE", "PAPER_SWIM"
     }:
         return None
@@ -194,25 +199,32 @@ class CoinPriceAnchorIndex:
 
         source_stamp = _anchor_event_stamp(source_event_time_utc)
         grouped: dict[str, list[tuple[int, datetime]]] = {}
-        for normalized in self.matching(
-            settlement_term=settlement_term,
-            trade_form=trade_form,
-            source_event_stamp=source_stamp,
-        ):
-            (
-                code,
-                price,
-                event_time,
-                available_at,
-                _settlement,
-                _form,
-                _kind,
-            ) = normalized
-            if available_at > source_available_at_utc:
-                continue
-            grouped.setdefault(code, []).append(
-                (price, _anchor_event_stamp(event_time))
-            )
+        settlement_books = _SETTLEMENT_ANCHOR_FALLBACKS.get(
+            settlement_term,
+            (settlement_term,),
+        )
+        for book_term in settlement_books:
+            for normalized in self.matching(
+                settlement_term=book_term,
+                trade_form=trade_form,
+                source_event_stamp=source_stamp,
+            ):
+                (
+                    code,
+                    price,
+                    event_time,
+                    available_at,
+                    _settlement,
+                    _form,
+                    _kind,
+                ) = normalized
+                if available_at > source_available_at_utc:
+                    continue
+                grouped.setdefault(code, []).append(
+                    (price, _anchor_event_stamp(event_time))
+                )
+            if grouped:
+                break
         result: dict[str, tuple[int, ...]] = {}
         preferred_lower = source_stamp - timedelta(
             seconds=PREFERRED_ANCHOR_AGE_SECONDS
@@ -241,18 +253,28 @@ def _candidate_centers(
     source_stamp = datetime.fromisoformat(
         source_event_time_utc.replace("Z", "+00:00")
     )
+    settlement_books = _SETTLEMENT_ANCHOR_FALLBACKS.get(
+        parsed.settlement_term,
+        (parsed.settlement_term,),
+    )
     if isinstance(anchors, CoinPriceAnchorIndex):
-        normalized_anchors: Iterable[_NormalizedAnchor | None] = anchors.matching(
-            settlement_term=parsed.settlement_term,
-            trade_form=parsed.trade_form,
-            source_event_stamp=source_stamp,
-        )
+        collected: list[_NormalizedAnchor] = []
+        for book_term in settlement_books:
+            collected.extend(
+                anchors.matching(
+                    settlement_term=book_term,
+                    trade_form=parsed.trade_form,
+                    source_event_stamp=source_stamp,
+                )
+            )
+        normalized_anchors: Iterable[_NormalizedAnchor | None] = collected
     else:
         normalized_anchors = (_normalized_anchor(anchor) for anchor in anchors)
     combined_anchors = (
         *normalized_anchors,
         *(_normalized_anchor(anchor) for anchor in supplemental_anchors),
     )
+    grouped_by_book: dict[str, dict[str, list[tuple[int, str, datetime]]]] = {}
     for normalized in combined_anchors:
         if normalized is None:
             continue
@@ -265,17 +287,21 @@ def _candidate_centers(
             form,
             evidence_kind,
         ) = normalized
-        # Both publication and availability must be earlier.  A source event
-        # that exists in the future cannot rewrite a historical label, and a
-        # delayed fact cannot leak into the offer's contemporaneous decision.
         if event_time >= source_event_time_utc or available_at > source_available_at_utc:
             continue
         anchor_stamp = _anchor_event_stamp(event_time)
         if (source_stamp - anchor_stamp).total_seconds() > MAXIMUM_ANCHOR_AGE_SECONDS:
             continue
-        if settlement != parsed.settlement_term or form != parsed.trade_form:
+        if settlement not in settlement_books or form != parsed.trade_form:
             continue
-        grouped.setdefault(code, []).append((price, evidence_kind, anchor_stamp))
+        grouped_by_book.setdefault(settlement, {}).setdefault(code, []).append(
+            (price, evidence_kind, anchor_stamp)
+        )
+    grouped = {}
+    for book_term in settlement_books:
+        if book_term in grouped_by_book:
+            grouped = grouped_by_book[book_term]
+            break
     candidates: list[tuple[str, float, int, float, int, bool, bool]] = []
     preferred_lower = source_stamp - timedelta(
         seconds=PREFERRED_ANCHOR_AGE_SECONDS
@@ -347,10 +373,22 @@ def _resolve_one(
         if low <= parsed.price_project_thousand_toman <= high
     }
     covered_codes = {candidate[0] for candidate in candidates}
+    # Normal-date sibling anchors cover denomination family separation; unanchored
+    # `*_LOW_DATE` bounds should not block a clean normal-date match when its
+    # own denomination already covers the family.
+    effective_plausible = {
+        code
+        for code in plausible_codes
+        if not (
+            code.endswith("_LOW_DATE")
+            and code not in covered_codes
+            and code.replace("_LOW_DATE", "_BAHAR") in covered_codes
+        )
+    }
     overlap_coverage_complete = bool(
         parsed.commodity_code is not None
-        or len(plausible_codes) <= 1
-        or plausible_codes.issubset(covered_codes)
+        or len(effective_plausible) <= 1
+        or effective_plausible.issubset(covered_codes)
         or bool(winner and winner[5])
     )
     decisive = bool(
@@ -398,6 +436,7 @@ def _resolve_one(
                     anchor_count=anchor_count,
                     relative_distance=round(distance, 6),
                     authoritative_anchor_count=authoritative_count,
+                    condition_severity_score=parsed.condition_severity_score,
                 )
             if claimed == winner_code:
                 reason = (
@@ -427,6 +466,7 @@ def _resolve_one(
                 anchor_count=anchor_count,
                 relative_distance=round(distance, 6),
                 authoritative_anchor_count=authoritative_count,
+                condition_severity_score=parsed.condition_severity_score,
             )
         # The parser already established commodity, side, price, quantity,
         # settlement and form.  No fresh price context means "no conflict",
@@ -445,10 +485,21 @@ def _resolve_one(
             anchor_count=winner[2] if winner else 0,
             relative_distance=round(winner[3], 6) if winner else None,
             authoritative_anchor_count=winner[4] if winner else 0,
+            condition_severity_score=parsed.condition_severity_score,
         )
     if not decisive:
+        # Owner Rule R01: unnamed offer near the midpoint between two reference coins must be IGNORED.
+        midpoint_ambiguous = bool(
+            winner is not None
+            and runner_up is not None
+            and overlap_coverage_complete
+            and winner[3] <= MAXIMUM_RELATIVE_DISTANCE
+            and (runner_up[3] - winner[3]) < MINIMUM_RUNNER_UP_MARGIN
+        )
         reason = (
-            "OVERLAPPING_COMMODITY_BOOKS_REQUIRE_STRICTLY_PRIOR_ANCHOR_COVERAGE"
+            "UNNAMED_COMMODITY_MIDPOINT_AMBIGUOUS_IGNORED"
+            if midpoint_ambiguous
+            else "OVERLAPPING_COMMODITY_BOOKS_REQUIRE_STRICTLY_PRIOR_ANCHOR_COVERAGE"
             if winner and not overlap_coverage_complete
             else "INSUFFICIENT_OR_AMBIGUOUS_STRICTLY_PRIOR_SAME_BOOK_ANCHORS"
         )
@@ -461,11 +512,12 @@ def _resolve_one(
             settlement_term=parsed.settlement_term,
             trade_form=parsed.trade_form,
             is_conditional=parsed.is_conditional,
-            quality_state="PENDING_REVIEW",
+            quality_state="IGNORED" if midpoint_ambiguous else "PENDING_REVIEW",
             resolution_reason=reason,
             anchor_count=winner[2] if winner else 0,
             relative_distance=round(winner[3], 6) if winner else None,
             authoritative_anchor_count=winner[4] if winner else 0,
+            condition_severity_score=parsed.condition_severity_score,
         )
     assert winner is not None
     (
@@ -502,6 +554,7 @@ def _resolve_one(
         anchor_count=anchor_count,
         relative_distance=round(distance, 6),
         authoritative_anchor_count=authoritative_count,
+        condition_severity_score=parsed.condition_severity_score,
     )
 
 
@@ -582,7 +635,9 @@ def resolved_coin_group_observations(
                 is_conditional=resolved.is_conditional,
                 quality_state=resolved.quality_state,
                 resolution_reason=resolved.resolution_reason,
+                condition_severity_score=resolved.condition_severity_score,
             ),
+            published_at_utc=source.published_at_utc,
         )
         reason = resolved.resolution_reason
         instrument_evidence = (
@@ -634,6 +689,7 @@ def resolved_coin_group_observations(
                     "anchor_count": resolved.anchor_count,
                     "authoritative_anchor_count": resolved.authoritative_anchor_count,
                     "relative_distance": resolved.relative_distance,
+                    "condition_severity_score": resolved.condition_severity_score,
                     "field_evidence": field_evidence,
                 },
             )

@@ -20,33 +20,44 @@ from .coin_groups import (
     _price_candidates,
     _text as _normalize_group_text,
     coin_group_settlement_markers,
+    resolve_coin_group_settlement,
+)
+from .coin_offer_conditions import (
+    condition_exclusion_spans,
+    is_takht_single_account,
+    score_offer_condition_severity,
 )
 from .market_contracts import MarketObservation, derive_event_key, normalize_utc
 
 
-COIN_GROUP_TRADE_LINKER_VERSION = "coin-group-trade-link-v7-field-evidence"
+COIN_GROUP_TRADE_LINKER_VERSION = "coin-group-trade-link-v8-owner-calibrated"
 MAX_REPLY_DEPTH = 12
 MAX_REPLY_AGE_SECONDS = 2 * 60 * 60
 MAX_NEGOTIATED_PRICE_RELATIVE_DELTA = 0.05
 _NUMBER = re.compile(
     r"(?<!\d)(\d[٬،,./]\d{2}[٬،,./]\d{3}|"
     r"\d{1,3}(?:[٬،,./]\d{3})+|\d{2,3}[٬،,./]\d{1,2}|"
-    r"\d{2,3}[٬،,./]\d{4,5}|\d{2,7})(?!\d)"
+    r"\d{2,3}[٬،,./]\d{4,5}|\d{2,9})(?!\d)"
 )
 _SMALL_NUMBER = re.compile(r"(?<!\d)(\d{1,3})(?!\d)")
 _CANCEL = re.compile(
-    r"کنسل|لغو|منتفی|پاس|حذف|نشد|ندارم|اشتباه|عذر|بی\s*خیال|"
-    r"قبول\s*نیست|نمی\s*(?:خوام|خواهم)"
+    r"کنسل|لغو|منتفی|پاس|حذف|نشد|ندارم|اشتباه|عذر|بی\s*خیال|شرمنده|"
+    r"خیر\s*ندار[ه]?|ضرر(?:ه|یه)|بالا\s*خریدم|پایین\s*فروختم|"
+    r"قبول\s*نیست|نمی\s*(?:خوام|خواهم)|(?<![آ-ی])نه(?![آ-ی])|^\s*ن\s*[.،,:؛]*\s*$"
 )
+_PV_KHAS = re.compile(r"(?<![آ-ی])(?:خص|خصوصی|پی\s*وی)(?![آ-ی])")
 _EXPLICIT_TRADE = re.compile(
     r"معامله|مع\s+با|مع\s+شد|انجام\s*شد|قطعی\s*شد|جوش\s*خورد|"
     r"خریدم|فروختم|برداشتم|مال\s+من|خرید(?:ه)?\s*شد|"
-    r"فروخته\s*شد|فروش\s*(?:انجام\s*)?شد|(?<![آ-ی])مع(?![آ-ی])"
+    r"فروخته\s*شد|فروش\s*(?:انجام\s*)?شد|دادن\s*بهم|(?<![آ-ی])مع(?![آ-ی])"
 )
+_SELF_CLOSE = re.compile(r"(?<![آ-ی])تمام(?![آ-ی])")
 _CUMULATIVE = re.compile(r"کلا|کلن|جمعا|مجموعا|مجموع")
 _ACCEPT = re.compile(
-    r"برکت|^چشم\s+ب(?:\s|$)|^(?:ب|بله|اوکی(?:ه)?|ت[اأ]یید|قبول(?:ه)?|"
-    r"موافق(?:م)?|حله|شد|بزن(?:ید)?|بده|بردار|باش(?:ه)?|تمام)(?:\s|$)"
+    r"برکت|خدا\s*برکت|الله\s*برکت|الله\s*ب(?=\s|[.،,:؛]|$)|مبارک|مال\s*شما|نوشتم|"
+    r"^چشم\s+ب(?:\s|$)|"
+    r"(?<![آ-ی])(?:بله|اوکی(?:ه)?|ت[اأ]یید|قبول(?:ه)?|"
+    r"موافق(?:م)?|حله|شد|بزن(?:ید)?|بده|بردار|باش(?:ه)?|تمام|ب)(?![آ-ی])"
 )
 _BUY_MARKER = re.compile(
     r"(?<![آ-ی])(?:ب|خ)(?![آ-ی])|خریدم|برداشتم|مال\s+من"
@@ -90,6 +101,7 @@ class LinkedCoinGroupTrade:
     is_aggregate: bool
     quantity_was_negotiated: bool
     resolution_reason: str
+    condition_severity_score: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,8 +123,12 @@ def _signal(text: str) -> str:
         return "QUESTION"
     if _EXPLICIT_TRADE.search(normalized):
         return "EXPLICIT_TRADE"
+    if _SELF_CLOSE.search(normalized) and not re.search(r"برکت|ب\b", normalized):
+        return "SELF_CLOSE"
     if _ACCEPT.search(normalized):
         return "ACCEPT"
+    if _PV_KHAS.search(normalized):
+        return "PV_NEGOTIATION"
     if _BUY_MARKER.search(normalized):
         return "BUY_REQUEST"
     if _SELL_MARKER.search(normalized):
@@ -124,8 +140,10 @@ def _quantity_and_spans(
     text: str,
     *,
     offer_price: int,
+    extra_excluded_spans: Iterable[tuple[int, int]] = (),
 ) -> tuple[int | None, list[tuple[int, int]]]:
-    explicit, spans = _explicit_quantity(text)
+    excluded = tuple(extra_excluded_spans)
+    explicit, spans = _explicit_quantity(text, excluded)
     if explicit is not None:
         return explicit, spans
     # Negotiation replies commonly omit «تا» (``ب ۱۰``, ``۹ب``, or a bare
@@ -135,12 +153,13 @@ def _quantity_and_spans(
     candidates = [
         item
         for item in _SMALL_NUMBER.finditer(text)
-        if 1 <= int(re.sub(r"\D", "", item.group(1))) <= 100
+        if not _overlap(item.span(1), excluded)
+        and 1 <= int(re.sub(r"\D", "", item.group(1))) <= 100
     ]
     other_price_shaped_number = bool(
         len(candidates) == 1
         and any(
-            not _overlap(match.span(1), [candidates[0].span(1)])
+            not _overlap(match.span(1), [*excluded, candidates[0].span(1)])
             and len(re.sub(r"\D", "", match.group(1))) >= 3
             for match in _NUMBER.finditer(text)
         )
@@ -148,6 +167,8 @@ def _quantity_and_spans(
     if len(candidates) == 1 and (
         _PARTICIPATION_MARKER.search(text)
         or _ACCEPT.search(text)
+        or _EXPLICIT_TRADE.search(text)
+        or _SELF_CLOSE.search(text)
         or "؟" in text
         or "?" in text
         or re.fullmatch(r"\s*\d{1,3}\s*", text)
@@ -157,8 +178,7 @@ def _quantity_and_spans(
         value = int(re.sub(r"\D", "", candidate.group(1)))
         digits = len(re.sub(r"\D", "", candidate.group(1)))
         # In coin bargaining, bare three-digit multiples and two-digit values
-        # near the root quote are price/tail shorthands.  Quantity 100 remains
-        # available only when explicitly marked with «تا/عدد/دونه».
+        # near the root quote are price/tail shorthands.
         price_shorthand = bool(
             digits == 3
             or digits == 2
@@ -174,20 +194,28 @@ def _overlap(span: tuple[int, int], spans: Iterable[tuple[int, int]]) -> bool:
     return any(span[0] < end and span[1] > start for start, end in spans)
 
 
+def _rollover_3digit_price(offer_price: int, offer_side: str, tail: int) -> int:
+    """Apply Owner Rule R12 side-aware 3-digit shorthand rollover."""
+
+    base = (offer_price // 1000) * 1000
+    candidate = base + tail
+    side = str(offer_side or "").upper()
+    if side == "SELL":
+        return candidate if candidate <= offer_price else base - 1000 + tail
+    if side == "BUY":
+        return candidate if candidate >= offer_price else base + 1000 + tail
+    return min((base - 1000 + tail, candidate, base + 1000 + tail), key=lambda v: (abs(v - offer_price), v))
+
+
 def _negotiated_price_result(
     text: str,
     *,
     offer_price: int,
     quantity_spans: Iterable[tuple[int, int]],
     commodity_code: str | None,
+    offer_side: str = "SELL",
 ) -> tuple[int | None, bool, bool]:
-    """Return price, whether a price-like number existed, and safety status.
-
-    Exact project-thousand values, full-Toman values, redundant-zero prices,
-    and contextual tails share the offer parser's normalization policy.  A
-    plausible but unusually distant negotiated value is retained for audit and
-    gated from the model instead of silently falling back to the root price.
-    """
+    """Return price, whether a price-like number existed, and safety status."""
 
     excluded = tuple(quantity_spans)
     numeric_seen = False
@@ -206,14 +234,18 @@ def _negotiated_price_result(
         digits = re.sub(r"\D", "", match.group(1))
         raw = int(digits)
         values: list[int] = []
-        if len(digits) == 3 and raw % 50 == 0:
-            base = (offer_price // 1000) * 1000
-            values.extend((base - 1000 + raw, base + raw, base + 1000 + raw))
+        if len(digits) == 3 and (raw % 50 == 0 or raw % 10 == 0):
+            values.append(_rollover_3digit_price(offer_price, offer_side, raw))
         elif len(digits) == 4 and raw % 50 == 0:
             base = (offer_price // 10_000) * 10_000
             values.extend((base - 10_000 + raw, base + raw, base + 10_000 + raw))
+        elif len(digits) == 5 and offer_price >= 150_000:
+            # Rule R18 / short 5-digit reply (`48300` under `248500`, `54200` under `254500`)
+            restored = (offer_price // 100_000) * 100_000 + raw
+            if abs(restored - offer_price) / offer_price <= MAX_NEGOTIATED_PRICE_RELATIVE_DELTA:
+                values.append(restored)
         candidates.update(value for value in values if value > 0)
-    low, high = _PRICE_BOUNDS.get(commodity_code or "", (20_000, 260_000))
+    low, high = _PRICE_BOUNDS.get(commodity_code or "", (20_000, 350_000))
     plausible = sorted(
         {value for value in candidates if low <= value <= high},
         key=lambda item: (abs(item - offer_price), item),
@@ -236,12 +268,14 @@ def _negotiated_price(
     offer_price: int,
     quantity_spans: Iterable[tuple[int, int]],
     commodity_code: str | None = None,
+    offer_side: str = "SELL",
 ) -> int | None:
     winner, _seen, _safe = _negotiated_price_result(
         text,
         offer_price=offer_price,
         quantity_spans=quantity_spans,
         commodity_code=commodity_code,
+        offer_side=offer_side,
     )
     return winner
 
@@ -335,27 +369,42 @@ def _trade_from_confirmation(
     messages: Mapping[tuple[int, int], StagedCoinGroupMessage],
 ) -> tuple[LinkedCoinGroupTrade, frozenset[bytes]] | None:
     offer = root.offer
+    if offer.quality_state == "IGNORED":
+        return None
     if root.offerer_digest is None or message.sender_digest is None:
-        # We may retain a source row with an unknown display name, but without
-        # a stable transient identity we cannot safely assert a reciprocal
-        # confirmation or counterparty declaration.
         return None
     if not 0 <= _age_seconds(message.event_time_utc, root.offer_event_time_utc) <= MAX_REPLY_AGE_SECONDS:
         return None
     signal = _signal(message.text)
-    if signal in {"REJECT", "QUESTION", "NEGOTIATION"}:
+    if signal in {"REJECT", "QUESTION", "NEGOTIATION", "PV_NEGOTIATION"}:
         return None
     branch = _branch_from_root(message, root=root, messages=messages)
     if len(branch) < 2:
         return None
     parent = branch[-2]
-    owner_confirmation = message.sender_digest is not None and message.sender_digest == root.offerer_digest
+    owner_confirmation = message.sender_digest == root.offerer_digest
     direct_to_root = parent.message_id == root.message_id
     counterparty_digest: bytes | None = None
-    if owner_confirmation:
+    participants: set[bytes] = set()
+    pure_self_chain = all(
+        item.sender_digest == root.offerer_digest for item in branch[1:]
+    )
+
+    if owner_confirmation and pure_self_chain:
+        # Owner Rule R04: Offerer closing in PV via «مع» or «تمام» on own offer.
+        # Keep cumulative «کلاً X تا خریدم» on the explicit aggregate trade kind.
+        if signal not in {"EXPLICIT_TRADE", "SELF_CLOSE"}:
+            return None
+        participants = {root.offerer_digest}
+        kind = (
+            "OWNER_EXPLICIT_AGGREGATE_REPLY_TRADE"
+            if direct_to_root and _CUMULATIVE.search(_text(message.text))
+            else "OWNER_PV_SELF_CLOSE_TRADE"
+        )
+    elif owner_confirmation:
         if direct_to_root and signal != "EXPLICIT_TRADE":
             return None
-        if not direct_to_root and signal not in {"ACCEPT", "EXPLICIT_TRADE"}:
+        if not direct_to_root and signal not in {"ACCEPT", "EXPLICIT_TRADE", "SELF_CLOSE"}:
             return None
         for branch_message in reversed(branch[1:-1]):
             if (
@@ -366,12 +415,48 @@ def _trade_from_confirmation(
                 break
         if not direct_to_root and counterparty_digest is None:
             return None
-        kind = "OWNER_EXPLICIT_AGGREGATE_REPLY_TRADE" if direct_to_root else "RECIPROCAL_OFFERER_CONFIRMATION"
+        participants = {root.offerer_digest}
+        if counterparty_digest is not None:
+            participants.add(counterparty_digest)
+        kind = (
+            "OWNER_EXPLICIT_AGGREGATE_REPLY_TRADE"
+            if direct_to_root
+            else "RECIPROCAL_OFFERER_CONFIRMATION"
+        )
+    elif (
+        not direct_to_root
+        and parent.sender_digest is not None
+        and parent.sender_digest not in {root.offerer_digest, message.sender_digest}
+        and signal in {"ACCEPT", "EXPLICIT_TRADE", "SELF_CLOSE"}
+    ):
+        # Owner Rule R05: two non-offerer participants confirming an independent trade
+        # under an existing thread (`S1↔S2` or `S2↔S3`).
+        sender_a = message.sender_digest
+        sender_b = parent.sender_digest
+        parent_sig = _signal(parent.text)
+        parent_norm = _text(parent.text)
+        p_cond_spans = condition_exclusion_spans(parent_norm)
+        p_qty, p_qspans = _quantity_and_spans(
+            parent_norm,
+            offer_price=offer.price_project_thousand_toman,
+            extra_excluded_spans=p_cond_spans,
+        )
+        p_price, p_pseen, _ = _negotiated_price_result(
+            parent_norm,
+            offer_price=offer.price_project_thousand_toman,
+            quantity_spans=(*p_qspans, *p_cond_spans),
+            commodity_code=offer.commodity_code,
+            offer_side=offer.side,
+        )
+        if not (
+            parent_sig in {"ACCEPT", "EXPLICIT_TRADE", "BUY_REQUEST", "SELL_REQUEST", "SELF_CLOSE"}
+            or p_qty is not None
+            or p_pseen
+        ):
+            return None
+        participants = {sender_a, sender_b}
+        kind = "THIRD_PARTY_RECIPROCAL_CONFIRMATION"
     else:
-        # A counterparty's direct «خریدم/برداشتم/معامله شد» reply is recorded
-        # as a lower-confidence declaration.  A later bare acceptance is valid
-        # only when that same counterparty already participated in this exact
-        # branch and replies to an owner counter-offer.
         counterparty_digest = message.sender_digest
         prior_counterparty_turn = any(
             item.sender_digest == counterparty_digest for item in branch[1:-1]
@@ -380,23 +465,23 @@ def _trade_from_confirmation(
             if signal != "EXPLICIT_TRADE":
                 return None
         elif not (
-            signal in {"ACCEPT", "EXPLICIT_TRADE"}
+            signal in {"ACCEPT", "EXPLICIT_TRADE", "SELF_CLOSE"}
             and parent.sender_digest == root.offerer_digest
             and prior_counterparty_turn
         ):
             return None
+        participants = {root.offerer_digest, counterparty_digest}
         kind = (
             "COUNTERPARTY_EXPLICIT_REPLY_TRADE"
             if signal == "EXPLICIT_TRADE"
             else "RECIPROCAL_COUNTERPARTY_CONFIRMATION"
         )
 
-    participants = {root.offerer_digest}
-    if counterparty_digest is not None:
-        participants.add(counterparty_digest)
     evidence = [
         item for item in branch[1:] if item.sender_digest in participants
     ]
+    if any(is_takht_single_account(item.text) for item in evidence):
+        return None
     last_reject_index = max(
         (index for index, item in enumerate(evidence) if _signal(item.text) == "REJECT"),
         default=-1,
@@ -409,11 +494,14 @@ def _trade_from_confirmation(
     settlement = offer.settlement_term
     settlement_changed = False
     post_reject_has_terms = False
+    max_severity = offer.condition_severity_score
     for evidence_message in active_evidence:
         normalized = _text(evidence_message.text)
+        cond_spans = condition_exclusion_spans(normalized)
         candidate_quantity, spans = _quantity_and_spans(
             normalized,
             offer_price=offer.price_project_thousand_toman,
+            extra_excluded_spans=cond_spans,
         )
         if candidate_quantity is not None:
             quantity = candidate_quantity
@@ -421,25 +509,38 @@ def _trade_from_confirmation(
         candidate_price, price_seen, candidate_price_is_safe = _negotiated_price_result(
             normalized,
             offer_price=offer.price_project_thousand_toman,
-            quantity_spans=spans,
+            quantity_spans=(*spans, *cond_spans),
             commodity_code=offer.commodity_code,
+            offer_side=offer.side,
         )
         if price_seen:
             post_reject_has_terms = True
             price = candidate_price
             price_is_ambiguous = candidate_price is None
             price_is_safe = candidate_price_is_safe
+        _c_flag, msg_sev, _c_tags = score_offer_condition_severity(
+            normalized,
+            event_time_utc=evidence_message.event_time_utc,
+            settlement_term=settlement,
+            trade_form=offer.trade_form,
+        )
+        if msg_sev > max_severity:
+            max_severity = msg_sev
         explicit_cash, explicit_tomorrow = coin_group_settlement_markers(normalized)
+        has_explicit_calendar = bool(
+            re.search(r"پس\s*فردا|پسفردا|پنج\s*شنبه|پنجشنبه|شنبه|یک\s*شنبه|یکشنبه|دو\s*شنبه|دوشنبه|سه\s*شنبه|امروز", normalized)
+        )
         if explicit_cash and explicit_tomorrow:
             return None
-        if explicit_cash or explicit_tomorrow:
+        if explicit_cash or explicit_tomorrow or has_explicit_calendar:
             post_reject_has_terms = True
-            candidate_settlement = "CASH" if explicit_cash else "TOMORROW"
+            candidate_settlement = resolve_coin_group_settlement(
+                normalized,
+                published_at_utc=evidence_message.event_time_utc,
+            )
             settlement_changed = candidate_settlement != offer.settlement_term
             settlement = candidate_settlement
     if last_reject_index >= 0 and not post_reject_has_terms:
-        # A bare acceptance cannot revive terms that a participant already
-        # cancelled.  A new explicit quantity/price/book proposal is required.
         return None
     if price_is_ambiguous:
         return None
@@ -453,6 +554,8 @@ def _trade_from_confirmation(
     is_aggregate = kind == "OWNER_EXPLICIT_AGGREGATE_REPLY_TRADE" and bool(
         _CUMULATIVE.search(_text(message.text))
     )
+    if kind == "OWNER_PV_SELF_CLOSE_TRADE" and _CUMULATIVE.search(_text(message.text)):
+        is_aggregate = True
     if offer.quality_state == "REJECTED":
         quality = "REJECTED"
         resolution_reason = "ROOT_OFFER_REJECTED:" + offer.resolution_reason
@@ -470,7 +573,7 @@ def _trade_from_confirmation(
         gates.append("COUNTERPARTY_DECLARATION_REQUIRES_OFFERER_CONFIRMATION")
     if not price_is_safe:
         gates.append("NEGOTIATED_PRICE_OUTSIDE_SAFE_RELATIVE_DELTA")
-    if settlement_changed:
+    if settlement_changed and settlement in {"CASH", "TOMORROW"}:
         gates.append("NEGOTIATED_SETTLEMENT_REQUIRES_SAME_BOOK_VALIDATION")
     if quality != "REJECTED" and gates:
         quality = "PENDING_REVIEW"
@@ -488,13 +591,29 @@ def _trade_from_confirmation(
         trade_form=offer.trade_form,
         event_time_utc=message.event_time_utc,
         available_at_utc=message.available_at_utc,
-        is_conditional=offer.is_conditional,
+        is_conditional=offer.is_conditional or max_severity > 0,
         quality_state=quality,
         confirmation_kind=kind,
         is_aggregate=is_aggregate,
         quantity_was_negotiated=quantity_was_negotiated,
         resolution_reason=resolution_reason,
+        condition_severity_score=max_severity,
     ), frozenset(participants)
+
+
+def _is_excess_quantity_inquiry(text: str, *, confirmed_qty: int) -> bool:
+    """Return True if message asks to add/increase beyond the already-confirmed trade."""
+
+    normalized = _text(text)
+    if not normalized:
+        return False
+    if re.search(r"بازم|دیگه|همچنان", normalized) and ("؟" in normalized or "?" in normalized):
+        return True
+    if re.search(r"بشه|میشه", normalized):
+        qty, _ = _quantity_and_spans(normalized, offer_price=200_000)
+        if qty is not None and qty > confirmed_qty:
+            return True
+    return False
 
 
 def _has_later_participant_rejection(
@@ -502,7 +621,7 @@ def _has_later_participant_rejection(
     *,
     children: Mapping[tuple[int, int], tuple[StagedCoinGroupMessage, ...]],
 ) -> bool:
-    """A participant cancellation after confirmation gates the prior fill."""
+    """Owner Rule R10: reject/cancel checks stay strictly inside participant branch."""
 
     trade = candidate.trade
     pending = list(children.get((trade.group_number, trade.confirmation_message_id), ()))
@@ -512,13 +631,18 @@ def _has_later_participant_rejection(
         if message.message_id in seen:
             continue
         seen.add(message.message_id)
+        if message.sender_digest not in candidate.participant_digests:
+            # Stop immediately on 3rd-party messages so S0 rejecting S2/S3
+            # NEVER invalidates an already confirmed S0<->S1 trade!
+            continue
+        if _is_excess_quantity_inquiry(message.text, confirmed_qty=trade.quantity):
+            # A participant refusing an extra bump (`۱۶ تا بشه؟` -> `ندارم`)
+            # does NOT cancel the already-confirmed quantity.
+            continue
         age = _age_seconds(message.event_time_utc, trade.event_time_utc)
         if age < 0 or age > MAX_REPLY_AGE_SECONDS:
             continue
-        if (
-            message.sender_digest in candidate.participant_digests
-            and _signal(message.text) == "REJECT"
-        ):
+        if _signal(message.text) == "REJECT":
             return True
         pending.extend(children.get((message.group_number, message.message_id), ()))
     return False
@@ -570,6 +694,7 @@ def _trade_from_sibling_confirmation(
             offer_price=root.offer.price_project_thousand_toman,
             quantity_spans=spans,
             commodity_code=root.offer.commodity_code,
+            offer_side=root.offer.side,
         )
         if signal in {
             "ACCEPT",
@@ -651,8 +776,10 @@ def link_coin_group_trades(
         "OWNER_EXPLICIT_AGGREGATE_REPLY_TRADE": 3,
         "RECIPROCAL_OFFERER_CONFIRMATION": 3,
         "SIBLING_RECIPROCAL_OFFERER_CONFIRMATION": 3,
+        "THIRD_PARTY_RECIPROCAL_CONFIRMATION": 3,
         "COUNTERPARTY_EXPLICIT_REPLY_TRADE": 2,
         "RECIPROCAL_COUNTERPARTY_CONFIRMATION": 2,
+        "OWNER_PV_SELF_CLOSE_TRADE": 1,
     }
     selected: list[_TradeCandidate] = []
     for candidate in candidates:
@@ -688,13 +815,19 @@ def link_coin_group_trades(
 
     filled: dict[tuple[int, int], int] = {}
     trades: list[LinkedCoinGroupTrade] = []
-    for candidate in sorted(
-        selected,
-        key=lambda item: (
-            item.trade.event_time_utc,
-            item.trade.confirmation_message_id,
-        ),
-    ):
+    # Process confirmed reciprocal counterparty trades BEFORE PV self-close (`OWNER_PV_SELF_CLOSE_TRADE`)
+    # and BEFORE unconfirmed counterparty-only claims (`COUNTERPARTY_EXPLICIT_REPLY_TRADE`).
+    def _fill_order(item: _TradeCandidate) -> tuple[int, str, int]:
+        kind = item.trade.confirmation_kind
+        tier = (
+            2 if kind == "COUNTERPARTY_EXPLICIT_REPLY_TRADE"
+            else 1 if kind == "OWNER_PV_SELF_CLOSE_TRADE"
+            else 0
+        )
+        return (tier, item.trade.event_time_utc, item.trade.confirmation_message_id)
+
+    ordered_selected = sorted(selected, key=_fill_order)
+    for candidate in ordered_selected:
         trade = candidate.trade
         if _has_later_participant_rejection(
             candidate,
@@ -710,18 +843,40 @@ def link_coin_group_trades(
                     "PARTICIPANT_REJECTION_AFTER_CONFIRMATION",
                 ),
             )
+        if trade.confirmation_kind == "THIRD_PARTY_RECIPROCAL_CONFIRMATION":
+            trades.append(trade)
+            continue
         root_key = (trade.group_number, trade.root_offer_message_id)
         root = offer_by_key[root_key]
-        if not trade.is_aggregate:
+        if trade.confirmation_kind == "OWNER_PV_SELF_CLOSE_TRADE":
             already_filled = filled.get(root_key, 0)
             remaining = root.offer.quantity - already_filled
-            # A reciprocal branch can explicitly amend the root quantity.  A
-            # seller advertising 10 and then accepting a counterparty's
-            # explicit request for 15 has agreed a 15-unit fill; it is not an
-            # overfill merely because the negotiated final quantity exceeds
-            # the original advert.  This exception is deliberately limited to
-            # the first fill.  Independent later branches still cannot consume
-            # more than the unamended root remainder.
+            if remaining <= 0:
+                continue
+            if not trade.quantity_was_negotiated and trade.quantity > remaining:
+                trade = replace(trade, quantity=remaining)
+            elif trade.quantity > remaining:
+                trades.append(
+                    replace(
+                        trade,
+                        quality_state=(
+                            "REJECTED"
+                            if trade.quality_state == "REJECTED"
+                            else "PENDING_REVIEW"
+                        ),
+                        resolution_reason=_append_gate_reason(
+                            trade.resolution_reason,
+                            "NON_AGGREGATE_FILL_EXCEEDS_REMAINING_ROOT_QUANTITY",
+                        ),
+                    )
+                )
+                continue
+            filled[root_key] = already_filled + trade.quantity
+            trades.append(trade)
+            continue
+        if not trade.is_aggregate and trade.confirmation_kind != "COUNTERPARTY_EXPLICIT_REPLY_TRADE":
+            already_filled = filled.get(root_key, 0)
+            remaining = root.offer.quantity - already_filled
             explicit_first_fill_amendment = (
                 already_filled == 0
                 and trade.quantity_was_negotiated
@@ -748,7 +903,8 @@ def link_coin_group_trades(
                     )
                 )
                 continue
-            filled[root_key] = already_filled + trade.quantity
+            if trade.quality_state == "ELIGIBLE":
+                filled[root_key] = already_filled + trade.quantity
         trades.append(trade)
     return trades
 
@@ -807,6 +963,7 @@ def coin_group_trade_observations(
                     "confirmation_kind": trade.confirmation_kind,
                     "is_aggregate": trade.is_aggregate,
                     "quantity_was_negotiated": trade.quantity_was_negotiated,
+                    "condition_severity_score": trade.condition_severity_score,
                     "root_offer_event_key": derive_event_key(
                         "coin-group-offer-v1",
                         trade.group_number,

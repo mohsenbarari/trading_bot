@@ -94,16 +94,16 @@ class CoinGroupParserTests(unittest.TestCase):
             "SETTLEMENT_LABEL_TOMORROW_BUT_TEXT_CASH",
         )
 
-    def test_mint_year_is_metadata_but_thursday_cashier_offers_are_ignored(self) -> None:
+    def test_mint_year_is_metadata_and_thursday_uses_calendar_settlement(self) -> None:
         dated = parse_coin_group_offers(
             self.source("امام 1404 فروش 186,900 / 5 تا")
         )
         self.assertEqual(len(dated), 1)
         self.assertEqual(dated[0].price_project_thousand_toman, 186_900)
-        self.assertEqual(
-            parse_coin_group_offers(self.source("امام فروش 186,900 / 5 تا پنجشنبه")),
-            [],
-        )
+        # 2026-08-04 is Tuesday in Tehran; Thursday is DAY_AFTER_TOMORROW per calendar rules.
+        thursday = parse_coin_group_offers(self.source("امام فروش 186,900 / 5 تا پنجشنبه"))
+        self.assertEqual(len(thursday), 1)
+        self.assertEqual(thursday[0].settlement_term, "DAY_AFTER_TOMORROW")
         mixed = parse_coin_group_offers(
             self.source("امام 1404 فروش 186,900 / 5 تا\nنیم بهار فروش 94,500 / 5 تا")
         )
@@ -244,12 +244,18 @@ class CoinGroupParserTests(unittest.TestCase):
                     expected,
                 )
 
-        parsed = parse_coin_group_offers(
-            self.source("امام 20 تا 211 خ 20 تا 212500 ف")
+        # Two-sided buy+sell offers in one post must be ignored per Owner Rule R14.
+        self.assertEqual(
+            parse_coin_group_offers(self.source("امام 20 تا 211 خ 20 تا 212500 ف")),
+            [],
+        )
+        # Same-side multi-offer remains valid.
+        same_side_multi = parse_coin_group_offers(
+            self.source("امام 20 تا 212 خ 10 تا 211500 خ")
         )
         self.assertEqual(
-            [(item.side, item.quantity, item.price_project_thousand_toman) for item in parsed],
-            [("BUY", 20, 211_000), ("SELL", 20, 212_500)],
+            [(item.side, item.quantity, item.price_project_thousand_toman) for item in same_side_multi],
+            [("BUY", 20, 212_000), ("BUY", 10, 211_500)],
         )
         malformed = parse_coin_group_offers(
             self.source("9 تا 217.500 ف 3 تا امام 403 و 404 2.15.500 ف")
@@ -357,6 +363,59 @@ class CoinGroupParserTests(unittest.TestCase):
         self.assertEqual(len(parsed), 1)
         self.assertEqual((parsed[0].trade_form, parsed[0].settlement_term), ("PAPER_REVERSE", "TOMORROW"))
         self.assertEqual(parse_coin_group_offers(self.source("شروع معاملات امروز ساعت 10")), [])
+
+    def test_owner_rules_calendar_ignores_low_date_and_truncated_imam(self) -> None:
+        # R02 & R15: 4-level calendar (CASH / TODAY / TOMORROW / DAY_AFTER_TOMORROW)
+        tuesday_utc = "2026-12-15T08:00:00Z"   # Tue in Tehran
+        wednesday_utc = "2026-12-16T08:00:00Z" # Wed in Tehran
+        sunday_utc = "2026-12-13T08:00:00Z"    # Sun in Tehran
+        calendar_cases = [
+            ("۱۰ تا ۲۵۵ ف شنبه", tuesday_utc, "DAY_AFTER_TOMORROW"),
+            ("۳۰ تا ۲۵۳۳۰۰ خ پنجشنبه", wednesday_utc, "TOMORROW"),
+            ("۱۰ تا ۲۵۴ ف شنبه", wednesday_utc, "TOMORROW"),
+            ("۵ تا ۲۵۴ ف یکشنبه", wednesday_utc, "DAY_AFTER_TOMORROW"),
+            ("۵ تا ۲۵۴ ف یکشنبه", sunday_utc, "TODAY"),
+            ("۵ تا ۲۵۴ ف سه شنبه", sunday_utc, "DAY_AFTER_TOMORROW"),
+            ("۵ تا ۲۵۴ ف پس فردا", sunday_utc, "DAY_AFTER_TOMORROW"),
+        ]
+        for text, ts, expected_term in calendar_cases:
+            with self.subTest(text=text, ts=ts):
+                parsed = parse_coin_group_offers(self.source(text, published_at_utc=ts, available_at_utc=ts))
+                self.assertEqual(len(parsed), 1)
+                self.assertEqual(parsed[0].settlement_term, expected_term)
+
+        # R06/R09/R13/R14/R17: Owner ignore rules & low-date tokens
+        for ignored_text in (
+            "۱۰ تا ف ملت ۲۴۸ تک حساب",
+            "۱۱ تا نیم ۱۳۰ تخت ف",
+            "۴۰تانقدی ۲۴۴ف\n۴۰تا۲۴۶۲۰۰ خ\nباهم",
+            "48تا ربع 403و4 ف 67 | یا تعویض با 3",
+            "۸۶ میدم ۴۰۳ و ۴۰۴ میگیرم 10 تا ف",
+            "۲۵۱/۱۰۰ دادم ۱۰ تا فردا",
+            "۸۰ نیم فروشنده قیمت",
+        ):
+            with self.subTest(ignored_text=ignored_text):
+                self.assertEqual(parse_coin_group_offers(self.source(ignored_text)), [])
+
+        # R06/R07/R08/R11: Same-bank, half-hour guard against نیم ساعته, low-date, condition severity
+        semi_hour = parse_coin_group_offers(self.source("۲۰تانقدی فقط ملت به ملت ۲۵۲ف فیش نیم ساعته"))
+        self.assertEqual(len(semi_hour), 1)
+        self.assertIsNone(semi_hour[0].commodity_code)
+        self.assertEqual((semi_hour[0].is_conditional, semi_hour[0].condition_severity_score), (True, 85))
+
+        quarter_low = parse_coin_group_offers(self.source("۲۰ تا ربع زیر ۶۲۵۰۰ ف"))
+        self.assertEqual((quarter_low[0].commodity_code, quarter_low[0].price_project_thousand_toman), ("QUARTER_LOW_DATE", 62_500))
+
+        paeen = parse_coin_group_offers(self.source("4تاپایین 246500ف پنجشنبه", published_at_utc=wednesday_utc, available_at_utc=wednesday_utc))
+        self.assertEqual((paeen[0].commodity_code, paeen[0].settlement_term, paeen[0].is_conditional), ("BAHAR", "TOMORROW", False))
+
+        # R18: Truncated 5-digit Imam restore (`53000` -> `253000`)
+        restored = parse_coin_group_offers(
+            self.source("۵۰ تا ف ن ۵۳۰۰۰"),
+            price_context={"IMAM": (253_400, 253_500), "QUARTER_BAHAR": (70_800,)},
+        )
+        self.assertEqual(len(restored), 1)
+        self.assertEqual(restored[0].price_project_thousand_toman, 253_000)
 
 
 class CoinGroupObservationTests(unittest.TestCase):
