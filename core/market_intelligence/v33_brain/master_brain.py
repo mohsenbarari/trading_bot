@@ -1423,6 +1423,7 @@ def _relays_map_from_rows(
 ) -> dict[tuple[int, int], dict[str, dict[str, Any]]]:
     out: dict[tuple[int, int], dict[str, dict[str, Any]]] = {}
     xc_map = xau_closed_by_origin or {}
+    tier_by_origin_h_desk: dict[tuple[int, int, str], int] = {}
     for raw in relay_rows:
         if isinstance(raw, sqlite3.Row):
             row = {k: raw[k] for k in raw.keys()}
@@ -1431,7 +1432,7 @@ def _relays_map_from_rows(
         else:
             continue
         tier = str(row.get("tier") or "B0_NUMERIC")
-        if tier != "B0_NUMERIC":
+        if tier not in ("B0_NUMERIC", "DESK_HEAD_LIVE"):
             continue
         desk = str(row.get("desk_key") or "").strip().upper()
         if desk not in DESKS:
@@ -1440,6 +1441,11 @@ def _relays_map_from_rows(
         h = safe_int(row.get("horizon_min"), -1)
         if origin < 0 or h not in contracts.HORIZONS_MINUTES:
             continue
+        prio = 1 if tier == "DESK_HEAD_LIVE" else 0
+        tkey = (origin, h, desk)
+        if prio < tier_by_origin_h_desk.get(tkey, -1):
+            continue
+        tier_by_origin_h_desk[tkey] = prio
         xc = int(xc_map.get(origin, safe_int(row.get("is_weekend_closed"), 0)))
         info = _normalize_relay_info(row, xau_closed=xc if desk == "XAU" else 0)
         out.setdefault((origin, h), {})[desk] = info
@@ -2058,6 +2064,7 @@ def _build_relay_rows_from_desk_results(
     for desk in DESKS:
         res = desk_results.get(desk) or {}
         meta = res.get("meta") if isinstance(res.get("meta"), Mapping) else {}
+        llm_meta = meta.get("llm") if isinstance(meta.get("llm"), Mapping) else {}
         news_active = safe_int(meta.get("news_active"), 0)
         macro_active = safe_int(meta.get("macro_active"), 0)
         for h in contracts.HORIZONS_MINUTES:
@@ -2078,6 +2085,9 @@ def _build_relay_rows_from_desk_results(
             if pred is None:
                 rows.append(_empty_relay_row(base, desk, h_i))
                 continue
+            pred_model_name = str(pred.get("model_name") or "B0_Pure_Numeric") or "B0_Pure_Numeric"
+            if bool(llm_meta.get("used")) and "COMBO" in pred_model_name.upper():
+                base["tier"] = "DESK_HEAD_LIVE"
             desk_origin = safe_int(pred.get("origin_epoch"), T_i)
             if desk_origin <= 0:
                 desk_origin = T_i
@@ -3492,7 +3502,9 @@ def _build_desks_snapshot(desk_results: Mapping[str, Any]) -> dict[str, Any]:
                     cb_row = raw
                 elif b0_row is None:
                     b0_row = raw
-            if b0_row is not None:
+            if cb_row is not None and desk == "XAU" and bool(llm.get("used")):
+                verdict[str(h_i)] = _desk_row_compact(cb_row)
+            elif b0_row is not None:
                 verdict[str(h_i)] = _desk_row_compact(b0_row)
             elif isinstance(res.get("predictions"), Mapping):
                 p = res["predictions"].get(str(h_i)) or res["predictions"].get(h_i)
@@ -3545,6 +3557,7 @@ def _build_desks_snapshot(desk_results: Mapping[str, Any]) -> dict[str, Any]:
             "llm_calls": safe_int(llm.get("llm_calls"), 0),
             "llm_error": llm.get("error"),
             "spend_usd_today": safe_float(llm.get("spend_usd_today"), 0.0),
+            "reason_fa": str(llm.get("reason_fa") or ""),
             "verdict": verdict,
             "combo_b": combo_b,
             "health": (

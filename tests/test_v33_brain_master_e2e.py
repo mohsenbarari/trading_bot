@@ -1231,6 +1231,59 @@ def test_master_causality_deepseek_rejection_and_fail_open(
         assert not bool((fail_h.get("combo_b") or {}).get("active"))
 
 
+def test_xau_ai_direct_authority_propagates_to_master_brain_and_relays(trained_base, tmp_path, monkeypatch):
+    env = _clone_env(trained_base, tmp_path)
+    T = int(trained_base["T_live"])
+    base_res = _run_cycle(env, origin_epoch=T, use_llm=False)
+
+    def _desk_and_master_llm(**kwargs):
+        uc = str(kwargs.get("user_content") or "")
+        if '"desk_key":"XAU"' in uc:
+            return (
+                {
+                    "adjustments": {
+                        "30": {"adj_bps": 12.0, "veto_neutral": False},
+                        "60": {"adj_bps": 18.0, "veto_neutral": False},
+                        "120": {"adj_bps": 20.0, "veto_neutral": False},
+                        "240": {"adj_bps": 22.0, "veto_neutral": False},
+                    },
+                    "confidence_mult": 1.2,
+                    "reason_fa": "تعدیل مستقیم صعودی میز اونس بر اساس تحلیل هوشمند اخبار.",
+                },
+                {"prompt_tokens": 400, "candidates_tokens": 90, "billed_cost_usd": 0.0002},
+                None,
+            )
+        raise RuntimeError("only XAU LLM mocked here")
+
+    monkeypatch.setattr(llm_router, "call_openrouter_json", _desk_and_master_llm)
+    monkeypatch.setattr(llm_router, "load_openrouter_api_key", lambda *a, **k: "fake-key")
+
+    ai_res = _run_cycle(env, origin_epoch=T, use_llm=True)
+    xau_snap = ai_res["snapshot"]["desks"]["XAU"]
+    assert xau_snap["desk_head"]["used_llm"] is True
+    assert xau_snap["desk_head"]["tier"] == "DESK_HEAD_LIVE"
+    assert "هوشمند اخبار" in xau_snap["desk_head"]["reason_fa"]
+    assert xau_snap["desk_head"]["verdict"]["60"]["model_name"] == "XAU_DESK_COMBO_B"
+    assert float(xau_snap["desk_head"]["verdict"]["60"]["pred_bps"]) != pytest.approx(
+        float(base_res["snapshot"]["desks"]["XAU"]["desk_head"]["verdict"]["60"]["pred_bps"])
+    )
+
+    conn = db_store.open_ro(env["master_db"])
+    try:
+        xau_relay = conn.execute(
+            "SELECT tier, desk_model_name, pred_simple_bps FROM desk_relay_signals "
+            "WHERE master_origin_epoch = ? AND desk_key = 'XAU' AND horizon_min = 60 "
+            "AND tier = 'DESK_HEAD_LIVE'",
+            (T,),
+        ).fetchone()
+        assert xau_relay is not None
+        assert xau_relay["tier"] == "DESK_HEAD_LIVE"
+        assert xau_relay["desk_model_name"] == "XAU_DESK_COMBO_B"
+    finally:
+        conn.close()
+
+
+
 
 
 

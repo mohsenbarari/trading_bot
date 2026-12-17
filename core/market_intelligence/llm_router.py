@@ -45,7 +45,8 @@ GEMINI_NEON_MODEL_ID = "models/gemini-4-neon"
 # so afternoon V3.1 arbiter & shock escalations are not cut off early).
 DEFAULT_GEMINI_DAILY_BUDGET_USD = 1.65
 
-DEFAULT_NEWS_ENV_PATH = Path(
+DEFAULT_NEWS_ENV_PATH = Path("/srv/trading-bot/market-data/v33-brain/.news_ai.env")
+LEGACY_NEWS_ENV_PATH = Path(
     "/srv/trading-bot/market-data/research-models/pod-orchestrator/.news_ai.env"
 )
 
@@ -117,6 +118,8 @@ def load_env_secret(key_name: str, env_path: Path | str | None = None) -> str:
         return env_val
     path = Path(env_path) if env_path is not None else DEFAULT_NEWS_ENV_PATH
     try:
+        if not path.exists() and env_path is None and LEGACY_NEWS_ENV_PATH.exists():
+            path = LEGACY_NEWS_ENV_PATH
         if not path.exists():
             return ""
         raw = path.read_text(encoding="utf-8")

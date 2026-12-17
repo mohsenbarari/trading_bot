@@ -3044,6 +3044,221 @@ class NewsIntelPhase0AFiveStageTests(unittest.TestCase):
             self.assertIn("Calendar Anticipation", sys_p)
             self.assertIn("BOJ Policy Rate", usr_p)
 
+    def test_global_exchange_sources_gating_and_telegram_dispatch(self) -> None:
+        from pathlib import Path
+        import tempfile
+        import core.market_intelligence.llm_router as lr
+        import core.market_intelligence.news_intel as ni
+        from core.market_intelligence.news_intel import (
+            NewsIntelStore,
+            RawNewsCandidate,
+            score_relevance_and_filter,
+        )
+        from core.market_intelligence.news_telegram_publisher import (
+            classify_telegram_delivery_mode,
+            format_high_news_telegram_html,
+            publish_pending_telegram_alerts,
+        )
+
+        # 1) llm_router points at the canonical v33-brain .news_ai.env path
+        self.assertEqual(
+            str(lr.DEFAULT_NEWS_ENV_PATH),
+            "/srv/trading-bot/market-data/v33-brain/.news_ai.env",
+        )
+
+        # 2) Verified central-bank, equity, metals & energy feeds are present
+        src_ids = {s.source_id for s in ni.NEWS_SOURCES}
+        expected = {
+            "rss_snb",
+            "rss_boc",
+            "rss_eia_press",
+            "rss_eia_energy",
+            "rss_wsj_markets",
+            "rss_ft_markets",
+            "rss_mw_marketpulse",
+            "rss_investing_commodities",
+            "rss_investing_economy",
+            "rss_bbc_business",
+            "rss_gnews_equities",
+            "rss_gnews_metals",
+            "rss_gnews_energy",
+        }
+        self.assertTrue(expected <= src_ids, msg=f"Missing: {sorted(expected - src_ids)}")
+
+        now_ts = 1_800_000_000
+        # 3) Untrusted publisher on Google News equities/metals/energy MUST be rejected
+        untrusted = RawNewsCandidate(
+            source_id="rss_gnews_equities",
+            external_id="bad-blog-1",
+            domain="GLOBAL",
+            source_type="rss",
+            tier=2,
+            reliability=0.84,
+            language="en",
+            url="https://example.com/blog",
+            title="S&P 500 crashes 5% - UnknownRandomBlog",
+            body="Stocks tumble sharply.",
+            published_epoch=now_ts,
+            raw_meta={"gnews_publisher": "UnknownRandomBlog"},
+        )
+        _, keep_bad, _, reason_bad = score_relevance_and_filter(untrusted)
+        self.assertFalse(keep_bad)
+        self.assertIn("untrusted_gnews_publisher", reason_bad)
+
+        # 4) Trusted Reuters/Bloomberg items on equities, metals & energy are kept & themed
+        trusted_eq = RawNewsCandidate(
+            source_id="rss_gnews_equities",
+            external_id="eq-1",
+            domain="GLOBAL",
+            source_type="rss",
+            tier=2,
+            reliability=0.84,
+            language="en",
+            url="https://example.com/reuters-eq",
+            title="Nasdaq and S&P 500 suffer broad selloff as VIX jumps - Reuters",
+            body="Global equities tumbled on yield surge.",
+            published_epoch=now_ts,
+            raw_meta={"gnews_publisher": "Reuters"},
+        )
+        sc_eq, keep_eq, _, _ = score_relevance_and_filter(trusted_eq)
+        self.assertTrue(keep_eq)
+        self.assertGreaterEqual(sc_eq, 0.5)
+        self.assertEqual(
+            ni.infer_event_theme(trusted_eq.title, trusted_eq.body, "EQUITY_MARKETS"),
+            "GLOBAL_EQUITY_RISK",
+        )
+        self.assertEqual(
+            ni.infer_event_theme(
+                "COMEX raises gold futures margin requirements",
+                "Silver and copper also drop on LME.",
+                "METALS_EXCHANGE",
+            ),
+            "GLOBAL_METALS_EXCHANGE",
+        )
+        self.assertEqual(
+            ni.infer_event_theme(
+                "Brent crude surges after OPEC+ surprise output cut",
+                "EIA inventories fell sharply.",
+                "ENERGY_COMMODITIES",
+            ),
+            "GLOBAL_ENERGY_SHOCK",
+        )
+
+        # 5) Telegram delivery accepts credible AI-analyzed exchange/macro news + renders clean HTML
+        row_ok = {
+            "relevance": "HIGH",
+            "canonical_cluster_id": None,
+            "novelty": "NEW_CATALYST",
+            "category": "METALS_EXCHANGE",
+            "event_status": "OCCURRED",
+            "impact_magnitude": 0.72,
+            "confidence": 0.78,
+            "market_surprise_score": 0.65,
+            "telegram_worthy": 1,
+            "source_ids_json": '["rss_gnews_metals"]',
+            "gnews_publisher": "Bloomberg",
+            "canonical_title": "COMEX hikes gold & silver futures margins - Bloomberg",
+        }
+        self.assertEqual(classify_telegram_delivery_mode(row_ok), "SEND_IMMEDIATE")
+        # MEDIUM + explicit telegram_worthy=1 or REGIME_SHIFT with 0.65 on exchange catalyst is also delivered
+        self.assertEqual(
+            classify_telegram_delivery_mode({**row_ok, "relevance": "MEDIUM"}),
+            "SEND_IMMEDIATE",
+        )
+        self.assertEqual(
+            classify_telegram_delivery_mode(
+                {
+                    **row_ok,
+                    "category": "EQUITY_MARKETS",
+                    "escalation_level": "REGIME_SHIFT",
+                    "impact_magnitude": 0.65,
+                    "confidence": 0.80,
+                    "market_surprise_score": 0.65,
+                }
+            ),
+            "SEND_IMMEDIATE",
+        )
+        # Denied or explicit telegram_worthy=0 still suppressed
+        self.assertEqual(
+            classify_telegram_delivery_mode({**row_ok, "telegram_worthy": 0}),
+            "SKIP_LOW_IMPACT",
+        )
+
+        html_card = format_high_news_telegram_html(
+            {
+                **row_ok,
+                "published_epoch": now_ts,
+                "headline_fa": "افزایش مارجین معاملات طلا و نقره در بورس کومکس",
+                "news_detail_fa": "بورس فلزات کومکس الزامات مارجین قراردادهای طلا و نقره را افزایش داد.",
+                "why_important_fa": "افزایش مارجین می‌تواند نوسان اونس جهانی را تشدید کند.",
+                "gemini_analysis_fa": "احتمال نوسان کوتاه‌مدت در اونس وجود دارد.",
+                "xau_direction": "BEARISH",
+                "iran_fx_direction": "NEUTRAL",
+                "abshodeh_direction": "NEUTRAL",
+                "prob_up": 0.2,
+                "prob_down": 0.6,
+                "prob_range": 0.2,
+            }
+        )
+        self.assertIn("بورس فلزات جهانی", html_card)
+        self.assertIn("خبرگزاری Bloomberg", html_card)
+        self.assertNotIn("rss_gnews_", html_card)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            ndb = tdir / "news.sqlite3"
+            env_p = tdir / "tg.env"
+            env_p.write_text("NEWS_TG_BOT_TOKEN=1:tok\nNEWS_TG_CHANNEL_ID=-1009\n", encoding="utf-8")
+            st = NewsIntelStore(ndb)
+            st.ingest_candidates([trusted_eq], now_epoch=now_ts + 10)
+            pending = st.fetch_pending_clusters(now_epoch=now_ts + 10, limit=5)
+            self.assertEqual(len(pending), 1)
+            cid = pending[0]["cluster_id"]
+            st.save_analyses(
+                [
+                    {
+                        "cluster_id": cid,
+                        "relevance": "HIGH",
+                        "story_key": "nasdaq_sp500_vix_selloff_2026",
+                        "novelty": "NEW_CATALYST",
+                        "duplicate_of_cluster_id": 0,
+                        "category": "EQUITY_MARKETS",
+                        "horizon": "INTRADAY",
+                        "xau_direction": "BULLISH",
+                        "iran_fx_direction": "NEUTRAL",
+                        "abshodeh_direction": "NEUTRAL",
+                        "impact_magnitude": 0.74,
+                        "volatility_risk": 0.70,
+                        "confidence": 0.80,
+                        "prob_up": 0.65,
+                        "prob_down": 0.15,
+                        "prob_range": 0.20,
+                        "bazaar_status_note_fa": "عادی",
+                        "summary_fa": "ریزش سنگین بورس آمریکا تقاضای پناهگاه امن طلا را تقویت کرد.",
+                        "headline_fa": "فروش سنگین در بورس نزدک و S&P 500 هم‌زمان با جهش شاخص ترس (VIX)",
+                        "news_detail_fa": "شاخص‌های بورس آمریکا در معاملات امروز با فشار فروش سنگین مواجه شدند.",
+                        "why_important_fa": "فرار سرمایه از بورس سهام معمولاً تقاضای پناهگاه امن طلا را بالا می‌برد.",
+                        "gemini_analysis_fa": "در صورت تداوم افت سهام، سناریوی صعودی اونس جهانی تقویت می‌شود.",
+                        "telegram_worthy": True,
+                        "event_theme": "GLOBAL_EQUITY_RISK",
+                        "escalation_level": "REGIME_SHIFT",
+                        "market_surprise_score": 0.72,
+                    }
+                ],
+                now_epoch=now_ts + 20,
+            )
+            sent: list[str] = []
+            pub = publish_pending_telegram_alerts(
+                ndb,
+                env_path=env_p,
+                now_epoch=now_ts + 30,
+                send_fn=lambda tok, ch, txt: (sent.append(txt) or True, "777"),
+            )
+            self.assertEqual(pub["sent_news"], 1)
+            self.assertEqual(len(sent), 1)
+            self.assertIn("خبرگزاری Reuters", sent[0])
+            self.assertNotIn("rss_gnews_", sent[0])
+
 
 if __name__ == "__main__":
     unittest.main()

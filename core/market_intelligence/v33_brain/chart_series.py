@@ -66,6 +66,7 @@ MASTER_MODEL_M2 = "M2_Causal_Cov_Identity"
 MASTER_MODEL_DIRECTIONAL = "MASTER_C4_C8_SELECTIVE"
 HERAT_MODEL_PREFERRED = "HERAT_DESK_BRAIN_B0"
 XAU_MODEL_PREFERRED = "XAU_DESK_BRAIN_B0"
+XAU_MODEL_AI_LIVE = "XAU_DESK_COMBO_B"
 ABSHODEH_MODEL_PREFERRED = "ABSHODEH_DESK_BRAIN_B0"
 DESK_MODEL_FALLBACK = "B0_Pure_Numeric"
 
@@ -1016,26 +1017,48 @@ def _desk_forecast_db(
     delta_column: str,
     preferred_model: str,
     fallback_model: str = DESK_MODEL_FALLBACK,
+    ai_live_model: str | None = None,
 ) -> dict[int, dict[str, Any]]:
     entries: dict[int, dict[str, Any]] = {}
     for h_min in HORIZONS_MINUTES:
-        rows = _query(
-            db_path,
-            f"SELECT origin_epoch, {spot_column}, horizon_min, model_name, "
-            f"direction, pred_return_bps, {delta_column}, q10_bps, q90_bps, "
-            "confidence FROM desk_brain_signals "
-            "WHERE model_name IN (?, ?) AND horizon_min = ? "
-            "AND origin_epoch <= ? "
-            "ORDER BY origin_epoch DESC, "
-            "CASE model_name WHEN ? THEN 0 ELSE 1 END LIMIT 4",
-            (
-                preferred_model,
-                fallback_model,
-                h_min,
-                int(anchor_epoch),
-                preferred_model,
-            ),
-        )
+        if ai_live_model:
+            rows = _query(
+                db_path,
+                f"SELECT origin_epoch, {spot_column}, horizon_min, model_name, "
+                f"direction, pred_return_bps, {delta_column}, q10_bps, q90_bps, "
+                "confidence FROM desk_brain_signals "
+                "WHERE model_name IN (?, ?, ?) AND horizon_min = ? "
+                "AND origin_epoch <= ? "
+                "ORDER BY origin_epoch DESC, "
+                "CASE model_name WHEN ? THEN 0 WHEN ? THEN 1 ELSE 2 END LIMIT 6",
+                (
+                    ai_live_model,
+                    preferred_model,
+                    fallback_model,
+                    h_min,
+                    int(anchor_epoch),
+                    ai_live_model,
+                    preferred_model,
+                ),
+            )
+        else:
+            rows = _query(
+                db_path,
+                f"SELECT origin_epoch, {spot_column}, horizon_min, model_name, "
+                f"direction, pred_return_bps, {delta_column}, q10_bps, q90_bps, "
+                "confidence FROM desk_brain_signals "
+                "WHERE model_name IN (?, ?) AND horizon_min = ? "
+                "AND origin_epoch <= ? "
+                "ORDER BY origin_epoch DESC, "
+                "CASE model_name WHEN ? THEN 0 ELSE 1 END LIMIT 4",
+                (
+                    preferred_model,
+                    fallback_model,
+                    h_min,
+                    int(anchor_epoch),
+                    preferred_model,
+                ),
+            )
         if not rows:
             continue
         (
@@ -1516,24 +1539,46 @@ def _load_desk_history_sources(
     preferred_model: str,
     fallback_model: str,
     settled_target_column: str,
+    ai_live_model: str | None = None,
 ) -> tuple[list[tuple[Any, ...]], dict[int, dict[str, float | None]]]:
-    signals = _query(
-        db_path,
-        f"SELECT origin_epoch, {spot_column}, horizon_min, model_name, "
-        f"direction, pred_return_bps, {delta_column}, q10_bps, q90_bps, "
-        "confidence FROM desk_brain_signals "
-        "WHERE horizon_min = ? AND origin_epoch BETWEEN ? AND ? "
-        "AND model_name IN (?, ?) "
-        "ORDER BY origin_epoch ASC, CASE model_name WHEN ? THEN 0 ELSE 1 END",
-        (
-            horizon_min,
-            start_epoch,
-            anchor_epoch,
-            preferred_model,
-            fallback_model,
-            preferred_model,
-        ),
-    )
+    if ai_live_model:
+        signals = _query(
+            db_path,
+            f"SELECT origin_epoch, {spot_column}, horizon_min, model_name, "
+            f"direction, pred_return_bps, {delta_column}, q10_bps, q90_bps, "
+            "confidence FROM desk_brain_signals "
+            "WHERE horizon_min = ? AND origin_epoch BETWEEN ? AND ? "
+            "AND model_name IN (?, ?, ?) "
+            "ORDER BY origin_epoch ASC, CASE model_name WHEN ? THEN 0 WHEN ? THEN 1 ELSE 2 END",
+            (
+                horizon_min,
+                start_epoch,
+                anchor_epoch,
+                ai_live_model,
+                preferred_model,
+                fallback_model,
+                ai_live_model,
+                preferred_model,
+            ),
+        )
+    else:
+        signals = _query(
+            db_path,
+            f"SELECT origin_epoch, {spot_column}, horizon_min, model_name, "
+            f"direction, pred_return_bps, {delta_column}, q10_bps, q90_bps, "
+            "confidence FROM desk_brain_signals "
+            "WHERE horizon_min = ? AND origin_epoch BETWEEN ? AND ? "
+            "AND model_name IN (?, ?) "
+            "ORDER BY origin_epoch ASC, CASE model_name WHEN ? THEN 0 ELSE 1 END",
+            (
+                horizon_min,
+                start_epoch,
+                anchor_epoch,
+                preferred_model,
+                fallback_model,
+                preferred_model,
+            ),
+        )
     settled_rows = _query(
         db_path,
         f"SELECT origin_epoch, {settled_target_column}, actual_return_bps, "
@@ -1688,6 +1733,7 @@ def _build_desk_price_panel(
     )
     bars = _load_ohlcv_5m(ohlcv_db_path, ohlcv_series, start_epoch, anchor_epoch)
     panel["actual_series"] = _price_points(_merge_price_series(grid_map, bars))
+    ai_live_model = XAU_MODEL_AI_LIVE if is_xau else None
     signal_rows, settled_map = _load_desk_history_sources(
         db_path,
         horizon_min,
@@ -1701,6 +1747,7 @@ def _build_desk_price_panel(
         preferred_model=preferred_model,
         fallback_model=fallback_model,
         settled_target_column=settled_target_column,
+        ai_live_model=ai_live_model,
     )
     history, stats = _build_desk_history_points(
         signal_rows, settled_map, grid_map, horizon_min, anchor_epoch
@@ -1714,6 +1761,7 @@ def _build_desk_price_panel(
         delta_column=delta_column,
         preferred_model=preferred_model,
         fallback_model=fallback_model,
+        ai_live_model=ai_live_model,
     )
     spot_fallback = (
         snapshot.get(snapshot_spot_keys[0]) if snapshot_spot_keys else None

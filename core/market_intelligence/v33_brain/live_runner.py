@@ -782,6 +782,9 @@ def run_live_cycle(
             desk_lives["HERAT"],
             conns["HERAT"],
             use_llm=effective_use_llm,
+            api_key=llm_api_key,
+            model_id=llm_model_id,
+            daily_budget_usd=daily_budget_usd,
         )
         xau_res = xau_engine.predict_origin(
             T,
@@ -789,6 +792,9 @@ def run_live_cycle(
             desk_lives["XAU"],
             conns["XAU"],
             use_llm=xau_use_llm,
+            api_key=llm_api_key,
+            model_id=llm_model_id,
+            daily_budget_usd=daily_budget_usd,
         )
         abs_res = abs_engine.predict_origin(
             T,
@@ -796,6 +802,9 @@ def run_live_cycle(
             desk_lives["ABSHODEH"],
             conns["ABSHODEH"],
             use_llm=effective_use_llm,
+            api_key=llm_api_key,
+            model_id=llm_model_id,
+            daily_budget_usd=daily_budget_usd,
         )
         desk_results = {
             "HERAT": herat_res,

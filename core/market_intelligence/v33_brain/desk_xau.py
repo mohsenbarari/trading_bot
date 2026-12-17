@@ -526,12 +526,16 @@ def _xau_pod2_features(
 # ---------------------------------------------------------------------------
 _XAU_RELEVANT = (
     "gold", "xau", "dollar", "dxy", "fed", "fomc", "inflation", "rate", "yield",
-    "treasury", "silver", "oil", "sanction", "war", "attack", "tariff", "risk",
-    "central bank", "pboc", "metal", "boj", "bank of japan", "ueda", "yen",
-    "jpy", "japan", "jgb", "carry trade", "intervention", "ecb", "lagarde",
-    "boe", "bank of england", "bailey", "cpi", "pce", "nfp", "payroll", "gdp",
-    "pmi", "طلا", "دلار", "ارز", "تحریم", "تورم", "ژاپن", "اوئدا",
-    "فدرال رزرو", "نرخ بهره", "بانک مرکزی",
+    "treasury", "silver", "copper", "platinum", "bullion", "comex", "lbma", "lme",
+    "shanghai gold", "sge", "shfe", "gold etf", "gld", "oil", "brent", "wti",
+    "crude", "opec", "eia", "natural gas", "lng", "sanction", "war", "attack",
+    "tariff", "risk", "central bank", "pboc", "metal", "boj", "bank of japan",
+    "ueda", "yen", "jpy", "japan", "jgb", "carry trade", "intervention", "ecb",
+    "lagarde", "boe", "bank of england", "bailey", "snb", "boc", "rba",
+    "cpi", "pce", "nfp", "payroll", "gdp", "pmi", "s&p 500", "nasdaq",
+    "dow jones", "nikkei", "dax", "ftse", "hang seng", "csi 300", "wall street",
+    "selloff", "sell-off", "vix", "طلا", "دلار", "ارز", "تحریم", "تورم", "ژاپن",
+    "اوئدا", "فدرال رزرو", "نرخ بهره", "بانک مرکزی", "نفت", "بورس",
 )
 _XAU_YELLOW = ("celebrity", "movie", "football", "sport", "weather", "film", "video")
 _XAU_L4_WORDS = ("war", "attack", "invasion", "sanction", "terror", "strike", "crisis",
@@ -539,15 +543,31 @@ _XAU_L4_WORDS = ("war", "attack", "invasion", "sanction", "terror", "strike", "c
 _XAU_L3_WORDS = ("fed", "fomc", "rate cut", "rate hike", "policy rate", "rate decision",
                  "inflation", "cpi", "pce", "payroll", "nfp", "gdp", "central bank",
                  "boj", "bank of japan", "ueda", "ecb", "boe", "bank of england",
-                 "pboc", "stimulus", "qe", "hawkish", "dovish", "intervention")
-_XAU_L2_WORDS = ("dollar", "dxy", "yield", "treasury", "equity", "stock", "silver", "oil",
-                 "risk-off", "yen", "jpy", "jgb", "carry trade", "pmi", "tankan")
+                 "pboc", "snb", "stimulus", "qe", "hawkish", "dovish", "intervention",
+                 "comex", "lbma", "lme", "shanghai gold exchange", "opec+", "brent", "wti")
+_XAU_L2_WORDS = ("dollar", "dxy", "yield", "treasury", "equity", "stock", "silver",
+                 "copper", "oil", "crude", "eia", "natural gas", "risk-off", "yen",
+                 "jpy", "jgb", "carry trade", "pmi", "tankan", "s&p 500", "nasdaq",
+                 "nikkei", "dax", "ftse", "hang seng", "vix", "selloff")
 _XAU_BULL_WORDS = ("gold up", "gold rally", "safe haven", "safe-haven", "weaker dollar",
                    "dollar falls", "rate cut", "dovish", "stimulus", "inflation", "war",
-                   "attack", "sanction", "crisis", "intervention", "carry trade")
+                   "attack", "sanction", "crisis", "intervention", "carry trade", "selloff",
+                   "oil surge", "opec cut")
 _XAU_BEAR_WORDS = ("gold down", "gold slump", "stronger dollar", "dollar rises", "rate hike",
                    "hawkish", "yield surge", "risk-on", "peace", "ceasefire", "boj hike")
 _XAU_DENIAL = ("denies", "denied", "false", "rumor", "retraction", "تکذیب", "انکار")
+
+
+def _strip_future_ai_fields(rec: Mapping[str, Any], T_cut: int | None) -> dict[str, Any]:
+    out = dict(rec)
+    if T_cut is None:
+        return out
+    ai_ep = safe_int(out.get("ai_analyzed_epoch"), 0)
+    if ai_ep > int(T_cut):
+        for k in list(out.keys()):
+            if str(k).startswith("ai_"):
+                out.pop(k, None)
+    return out
 
 
 def _gate_xau_news_item(rec: Mapping[str, Any]) -> dict[str, Any]:
@@ -559,24 +579,34 @@ def _gate_xau_news_item(rec: Mapping[str, Any]) -> dict[str, Any]:
     effective = pub + NEWS_LATENCY_SEC
     if rec.get("available_epoch") is not None:
         effective = max(effective, safe_int(rec.get("available_epoch")))
+    ai_ep = safe_int(rec.get("ai_analyzed_epoch"), 0)
+    ai_rel = str(rec.get("ai_relevance") or "").upper()
+    ai_cat = str(rec.get("ai_category") or "").upper()
+    domain = str(rec.get("domain") or "GLOBAL").upper()
     explicit_kept = rec.get("is_kept")
     explicit_tier = str(rec.get("severity_tier") or rec.get("tier") or "")
     has_rel = any(k.lower() in low for k in _XAU_RELEVANT)
-    yellow = any(k in low for k in _XAU_YELLOW) and not has_rel
+    ai_global_keep = (
+        ai_ep > 0
+        and ai_rel in ("HIGH", "MEDIUM")
+        and ai_cat not in ("IRAN_FX_POLICY", "IRAN_GOLD_BAZAAR")
+        and (domain == "GLOBAL" or ai_cat in ("FED_MACRO", "EQUITY_MARKETS", "METALS_EXCHANGE", "ENERGY_COMMODITIES", "GOLD_FLOW"))
+    )
+    yellow = any(k in low for k in _XAU_YELLOW) and not has_rel and not ai_global_keep
     if explicit_kept is not None:
         kept = bool(safe_int(explicit_kept, 0) == 1)
         tier = explicit_tier if explicit_tier in NEWS_TIERS else (NEWS_TIER_L2 if kept else "L0_DROP")
         drop_reason = None if kept else "EXPLICIT_DROP"
     else:
-        kept = bool(text) and has_rel and not yellow
+        kept = bool(text) and (has_rel or ai_global_keep) and not yellow
         drop_reason = None if kept else ("DROP_YELLOW" if yellow else "DROP_IRRELEVANT")
         if not kept:
             tier = "L0_DROP"
         elif any(w in low for w in _XAU_L4_WORDS):
             tier = NEWS_TIER_L4
-        elif any(w in low for w in _XAU_L3_WORDS):
+        elif any(w in low for w in _XAU_L3_WORDS) or (ai_ep > 0 and ai_rel == "HIGH"):
             tier = NEWS_TIER_L3
-        elif any(w in low for w in _XAU_L2_WORDS):
+        elif any(w in low for w in _XAU_L2_WORDS) or (ai_ep > 0 and ai_rel == "MEDIUM"):
             tier = NEWS_TIER_L2
         else:
             tier = NEWS_TIER_L1
@@ -599,20 +629,39 @@ def _gate_xau_news_item(rec: Mapping[str, Any]) -> dict[str, Any]:
     ttl = int(rec.get("ttl_sec", NEWS_TTL.get(tier, 3600)))
     if ttl <= 0:
         ttl = NEWS_TTL.get(tier, 3600)
-    return {
+    out_item = {
         "kept": True, "drop_reason": None, "tier": tier, "weight": weight,
         "ttl_sec": ttl, "direction_sign": float(dsign), "is_denial": bool(denial),
         "effective_pub_epoch": int(effective), "expiry_epoch": int(effective + ttl),
         "cluster_id": rec.get("cluster_id", rec.get("raw_id", 0)),
         "raw_id": rec.get("raw_id", 0), "published_epoch": pub,
         "title": title[:160],
+        "source_id": str(rec.get("source_id") or ""),
+        "domain": domain,
     }
+    if ai_ep > 0:
+        out_item.update({
+            "ai_analyzed_epoch": ai_ep,
+            "ai_relevance": ai_rel,
+            "ai_category": ai_cat,
+            "ai_xau_direction": str(rec.get("ai_xau_direction") or "").upper(),
+            "ai_impact_magnitude": safe_float(rec.get("ai_impact_magnitude"), 0.0),
+            "ai_confidence": safe_float(rec.get("ai_confidence"), 0.0),
+            "ai_prob_up": safe_float(rec.get("ai_prob_up"), 0.0),
+            "ai_prob_down": safe_float(rec.get("ai_prob_down"), 0.0),
+            "ai_action_ladder": str(rec.get("ai_action_ladder") or "").upper(),
+            "ai_event_status": str(rec.get("ai_event_status") or "").upper(),
+            "ai_headline_fa": str(rec.get("ai_headline_fa") or "")[:180],
+            "ai_why_important_fa": str(rec.get("ai_why_important_fa") or "")[:280],
+            "ai_analysis_fa": str(rec.get("ai_analysis_fa") or "")[:360],
+        })
+    return out_item
 
 
 def _prepare_xau_news(news: Any, T_cut: int | None = None) -> list[dict[str, Any]]:
-    items = normalize_news_items(news)
+    items = normalize_news_items(news, max_analyzed_epoch=T_cut)
     if T_cut is not None:
-        items = [r for r in items if int(r["effective_pub_epoch"]) <= int(T_cut)]
+        items = [_strip_future_ai_fields(r, T_cut) for r in items if int(r["effective_pub_epoch"]) <= int(T_cut)]
     kept = []
     for rec in items:
         g = _gate_xau_news_item(rec)
@@ -765,6 +814,24 @@ def _xau_news_state_at(
         if age <= 1800:
             novelty = 1
         sign = safe_float(r.get("direction_sign"), 0.0)
+        ai_ep = safe_int(r.get("ai_analyzed_epoch"), 0)
+        if 0 < ai_ep <= T_int:
+            ai_ev = str(r.get("ai_event_status") or "").upper()
+            ai_rel = str(r.get("ai_relevance") or "").upper()
+            if ai_ev in ("DENIED", "CANCELLED") or ai_rel == "NOISE":
+                mult = 0.0
+            else:
+                ai_dir = str(r.get("ai_xau_direction") or "").upper()
+                ai_mag = float(clip(safe_float(r.get("ai_impact_magnitude"), 0.5), 0.0, 1.0))
+                ai_conf = float(clip(safe_float(r.get("ai_confidence"), 0.6), 0.0, 1.0))
+                if ai_dir == "BULLISH":
+                    sign = max(0.4, ai_mag * max(0.5, ai_conf))
+                elif ai_dir == "BEARISH":
+                    sign = -max(0.4, ai_mag * max(0.5, ai_conf))
+                elif ai_dir in ("NEUTRAL", "UNCERTAIN"):
+                    p_up = safe_float(r.get("ai_prob_up"), 0.0)
+                    p_dn = safe_float(r.get("ai_prob_down"), 0.0)
+                    sign = float(clip((p_up - p_dn) * max(0.5, ai_conf), -1.0, 1.0))
         b = safe_float(r.get("weight"), 0.0) * decay * boost * mult
         tier = str(r["tier"])
         tier_dir[tier] = tier_dir.get(tier, 0.0) + b * sign
@@ -812,6 +879,55 @@ def _xau_news_state_at(
         )
         if len(top_active) >= 6:
             break
+    ai_analyzed_news: list[dict[str, Any]] = []
+    seen_ai_titles: set[str] = set()
+    seen_ai_clusters: set[int] = set()
+    ai_candidates = []
+    for r in active:
+        ai_ep = safe_int(r.get("ai_analyzed_epoch"), 0)
+        ai_rel = str(r.get("ai_relevance") or "").upper()
+        ai_ev = str(r.get("ai_event_status") or "").upper()
+        if not (0 < ai_ep <= T_int) or ai_rel not in ("HIGH", "MEDIUM"):
+            continue
+        if ai_ev in ("DENIED", "CANCELLED"):
+            continue
+        rel_rank = 2 if ai_rel == "HIGH" else 1
+        ai_candidates.append((
+            rel_rank,
+            safe_float(r.get("ai_impact_magnitude"), 0.0),
+            int(r.get("effective_pub_epoch", 0)),
+            r,
+        ))
+    ai_candidates.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    for _, _, _, r in ai_candidates:
+        title_str = str(r.get("title") or "").strip()[:140]
+        if not title_str:
+            continue
+        title_norm = " ".join(title_str.lower().split())
+        cid = safe_int(r.get("cluster_id"), 0)
+        if title_norm in seen_ai_titles:
+            continue
+        if cid > 0 and cid in seen_ai_clusters:
+            continue
+        seen_ai_titles.add(title_norm)
+        if cid > 0:
+            seen_ai_clusters.add(cid)
+        ai_analyzed_news.append({
+            "headline_fa": str(r.get("ai_headline_fa") or "")[:160],
+            "title": title_str,
+            "category": str(r.get("ai_category") or ""),
+            "relevance": str(r.get("ai_relevance") or ""),
+            "xau_direction": str(r.get("ai_xau_direction") or "NEUTRAL"),
+            "impact_magnitude": round(safe_float(r.get("ai_impact_magnitude"), 0.0), 3),
+            "confidence": round(safe_float(r.get("ai_confidence"), 0.0), 3),
+            "prob_up": round(safe_float(r.get("ai_prob_up"), 0.0), 3),
+            "prob_down": round(safe_float(r.get("ai_prob_down"), 0.0), 3),
+            "action_ladder": str(r.get("ai_action_ladder") or ""),
+            "why_important_fa": str(r.get("ai_why_important_fa") or "")[:240],
+            "analysis_fa": str(r.get("ai_analysis_fa") or "")[:320],
+        })
+        if len(ai_analyzed_news) >= 6:
+            break
     return {
         "feature_vector": vec, "active_count": len(active), "tier_dir": tier_dir,
         "tier_abs": tier_abs, "corroboration": corrob, "novelty": novelty,
@@ -819,6 +935,7 @@ def _xau_news_state_at(
         "macro_active_count": macro["macro_active_count"],
         "macro_impulse_bps": macro["macro_impulse_bps"],
         "top_active_news": top_active,
+        "ai_analyzed_news": ai_analyzed_news,
     }
 
 
@@ -1579,7 +1696,9 @@ def _xau_resolve_origins_from_db(desk_db: Path | str | None) -> tuple[list[int],
         return [], []
 
 
-def _xau_normalize_live(live_data: Mapping[str, Any] | None) -> dict[str, Any]:
+def _xau_normalize_live(
+    live_data: Mapping[str, Any] | None, *, T_cut: int | None = None
+) -> dict[str, Any]:
     ld = live_data or {}
     bars_coll = normalize_bars_collection(ld, default_code=XAU_SERIES)
     offers_coll = normalize_offers_collection(ld)
@@ -1588,7 +1707,11 @@ def _xau_normalize_live(live_data: Mapping[str, Any] | None) -> dict[str, Any]:
         if key in ld:
             raw_news = ld.get(key)
             break
-    news_items = normalize_news_items(raw_news) if raw_news is not None else []
+    news_items = (
+        normalize_news_items(raw_news, max_analyzed_epoch=T_cut)
+        if raw_news is not None
+        else []
+    )
     raw_macro = None
     for key in ("macro", "macro_events", "macro_calendar"):
         if key in ld:
@@ -1608,7 +1731,7 @@ def _xau_normalize_live(live_data: Mapping[str, Any] | None) -> dict[str, Any]:
 
 def _xau_compute_features(T: int, state: Mapping[str, Any], live_data: Mapping[str, Any] | None) -> dict[str, Any]:
     T_int = int(T)
-    norm = _xau_normalize_live(live_data)
+    norm = _xau_normalize_live(live_data, T_cut=T_int)
     bars_coll = norm["bars"]
     bars_main = filter_bars_causal(bars_coll.get(XAU_SERIES), T_int)
     ld = live_data or {}
@@ -2029,6 +2152,11 @@ def _predict_xau(
         }
 
     # LLM desk head (gated; fail-open to deterministic B0)
+    pay2_first = (
+        pod2_vals[0].get("payload")
+        if pod2_vals and isinstance(pod2_vals[0].get("payload"), Mapping)
+        else {}
+    )
     dossier = {
         "clock": {k: sanitize_json(v) for k, v in clock.items()},
         "pod_anchor": {
@@ -2039,15 +2167,39 @@ def _predict_xau(
                 "pod4": round(pod4_vals[hi]["pred_bps"], 3),
             } for hi, h in enumerate(horizons)
         },
+        "intermarket_snapshot": {
+            "paxg_basis_bps": safe_float(pay2_first.get("paxg_basis_bps"), 0.0),
+            "dxy_z": safe_float(pay2_first.get("dxy_z"), 0.0),
+            "us10y_z": safe_float(pay2_first.get("us10y_z"), 0.0),
+            "vix_level": safe_float(pay2_first.get("vix_level"), 0.0),
+        },
         "news_active": int(news_state.get("active_count", 0)),
         "macro_active": int(news_state.get("macro_active_count", 0)),
+        "pre_event_shield_strength": round(
+            safe_float(((news_state.get("macro") or {}).get("pre_event_shield_strength")), 0.0), 3
+        ),
         "upcoming_macro_radar": list(((news_state.get("macro") or {}).get("upcoming_events") or [])),
+        "ai_analyzed_news": list(news_state.get("ai_analyzed_news") or []),
         "top_active_news": list(news_state.get("top_active_news") or []),
     }
+    xau_prompt_extra = (
+        "For XAUUSD, actively synthesize `dossier.ai_analyzed_news` (major central banks US/JP/EU/UK/CN/CH/CA, "
+        "global equities, COMEX/LBMA/LME/SGE metals, WTI/Brent/OPEC/EIA energy), "
+        "`dossier.upcoming_macro_radar`, and `dossier.intermarket_snapshot` (`dxy_z`, `us10y_z`, `vix_level`) "
+        "against `b0_anchor`; apply decisive bounded `adj_bps` when credible AI-analyzed catalysts clearly shift risk, "
+        "or explain briefly in `reason_fa` why B0 stands."
+    )
+    llm_call_kwargs: dict[str, Any] = {
+        "use_llm": bool(use_llm),
+        "runtime_conn": desk_conn,
+        "runtime_db_path": runtime_db_path,
+        "system_prompt_extra": xau_prompt_extra,
+    }
+    for opt_key in ("api_key", "env_path", "model_id", "daily_budget_usd", "http_call", "utc_date"):
+        if opt_key in kwargs and kwargs[opt_key] is not None:
+            llm_call_kwargs[opt_key] = kwargs[opt_key]
     llm_out = call_desk_head_llm(
-        DESK_KEY, T_int, b0_numeric, dossier,
-        use_llm=bool(use_llm), runtime_conn=desk_conn,
-        runtime_db_path=runtime_db_path,
+        DESK_KEY, T_int, b0_numeric, dossier, **llm_call_kwargs
     )
     desk_rows = list(b0_rows)
     combo_preds: dict[int, HorizonPrediction] = {}
@@ -2077,6 +2229,11 @@ def _predict_xau(
             combo_preds[h] = hp2
             desk_rows.append(hp2.to_row(DESK_KEY))
 
+    ai_active = bool(llm_out.get("used")) and len(combo_preds) == len(horizons)
+    active_preds = combo_preds if ai_active else b0_predictions
+    active_tier = "DESK_HEAD_LIVE" if ai_active else "B0_NUMERIC"
+    active_model_name = BRAIN_COMBO_B_MODEL if ai_active else BRAIN_B0_MODEL
+
     def _mk_pod(vals: list[dict[str, Any]], model_name: str):
         return _xau_make_rows(vals, model_name, horizons, T_int, spot)[1]
 
@@ -2087,10 +2244,10 @@ def _predict_xau(
         "pod4_time_signals": _mk_pod(pod4_vals, POD4_MODEL),
     }
     relay: dict[str, dict[str, Any]] = {}
-    for h, hp in b0_predictions.items():
+    for h, hp in active_preds.items():
         relay[str(h)] = compact_relay_summary(
             desk_key=DESK_KEY, origin_epoch=T_int, split_tag=split, horizon_min=h,
-            tier="B0_NUMERIC", desk_model_name=BRAIN_B0_MODEL,
+            tier=active_tier, desk_model_name=active_model_name,
             expires_epoch=hp.expires_epoch, ttl_sec=hp.ttl_sec,
             pred_bps=hp.pred_return_bps, sigma_bps=hp.sigma_bps,
             direction=hp.direction, confidence=hp.confidence,
@@ -2101,16 +2258,20 @@ def _predict_xau(
     result = DeskTickResult(
         desk_key=DESK_KEY, origin_epoch=T_int, split_tag=split, spot_price=spot,
         is_weekend_closed=0, pod_signals=pod_tables,
-        desk_brain_signals=desk_rows, predictions=b0_predictions,
+        desk_brain_signals=desk_rows, predictions=active_preds,
         relay_summary=relay,
         meta={
             "llm": {
                 "used": bool(llm_out.get("used")),
                 "tier": llm_out.get("tier"),
+                "model_id": llm_out.get("model_id"),
                 "error": llm_out.get("error"),
                 "llm_calls": int(llm_out.get("llm_calls", 0)),
                 "spend_usd_today": safe_float(llm_out.get("spend_usd_today")),
                 "budget_exceeded": bool(llm_out.get("budget_exceeded")),
+                "clamp_activated": bool(llm_out.get("clamp_activated")),
+                "confidence_mult": safe_float(llm_out.get("confidence_mult"), 1.0),
+                "reason_fa": str(llm_out.get("reason_fa") or ""),
             },
             "combo_b_rows": int(len(combo_preds)),
             "clock": {k: sanitize_json(v) for k, v in clock.items()},

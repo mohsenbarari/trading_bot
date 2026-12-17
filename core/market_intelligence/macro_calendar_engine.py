@@ -58,6 +58,8 @@ DEFAULT_CUSTOM_IRAN_EVENTS_PATH = Path(
 )
 
 PRIORITY_ECONOMIES: tuple[str, ...] = ("US", "CN", "EU", "JP", "UK", "IR")
+RADAR_EXTRA_ECONOMIES: tuple[str, ...] = ("CH", "CA", "AU")
+RADAR_ECONOMIES: tuple[str, ...] = PRIORITY_ECONOMIES + RADAR_EXTRA_ECONOMIES
 
 COUNTRY_NORMALIZATION: dict[str, str] = {
     "US": "US",
@@ -75,6 +77,12 @@ COUNTRY_NORMALIZATION: dict[str, str] = {
     "GB": "UK",
     "GBR": "UK",
     "UK": "UK",
+    "CH": "CH",
+    "CHE": "CH",
+    "CA": "CA",
+    "CAN": "CA",
+    "AU": "AU",
+    "AUS": "AU",
     "IR": "IR",
     "IRN": "IR",
 }
@@ -85,6 +93,9 @@ ECONOMY_TIMEZONES: dict[str, str] = {
     "EU": "Europe/Frankfurt",
     "JP": "Asia/Tokyo",
     "UK": "Europe/London",
+    "CH": "Europe/Zurich",
+    "CA": "America/Toronto",
+    "AU": "Australia/Sydney",
     "IR": "Asia/Tehran",
 }
 
@@ -2914,11 +2925,14 @@ def _write_json_atomic(path: Path | str, payload: Mapping[str, Any]) -> Path:
 
 
 _RADAR_ENTITY_KEYWORDS: dict[str, tuple[str, ...]] = {
-    "US": ("fed", "fomc", "powell", "federal reserve", "u.s.", "us ", "america", "treasury", "dollar"),
+    "US": ("fed", "fomc", "powell", "federal reserve", "u.s.", "us ", "america", "treasury", "dollar", "eia"),
     "JP": ("boj", "bank of japan", "ueda", "japan", "japanese", "yen", "jpy", "jgb", "tokyo"),
     "EU": ("ecb", "lagarde", "eurozone", "euro area", "european central bank", "euro"),
     "UK": ("boe", "bank of england", "bailey", "uk ", "britain", "british", "sterling", "mpc"),
     "CN": ("pboc", "china", "chinese", "yuan", "cny", "beijing"),
+    "CH": ("snb", "swiss national bank", "switzerland", "swiss", "chf", "franc"),
+    "CA": ("boc", "bank of canada", "canada", "canadian", "cad", "loonie"),
+    "AU": ("rba", "reserve bank of australia", "australia", "australian", "aud"),
     "IR": ("iran", "tehran", "cbi", "ایران", "تهران", "بانک مرکزی"),
 }
 
@@ -2929,6 +2943,7 @@ _RADAR_TOPIC_KEYWORDS: dict[str, tuple[str, ...]] = {
     "GDP": ("gdp", "gross domestic product", "growth", "تولید ناخالص"),
     "PMI": ("pmi", "ism", "manufacturing", "services", "tankan", "شاخص مدیران"),
     "GOLD_RESERVES": ("gold reserves", "pboc gold", "ذخایر طلا"),
+    "ENERGY": ("crude oil", "inventories", "eia", "opec", "brent", "wti", "natural gas"),
     "MACRO": ("central bank", "rate", "inflation", "gdp", "policy", "treasury", "gold"),
 }
 
@@ -2938,8 +2953,12 @@ _RADAR_QUERY_BY_PAIR: dict[tuple[str, str], str] = {
     ("US", "RATE"): '("Federal Reserve" OR FOMC OR Powell) ("rate" OR "gold" OR "dollar")',
     ("US", "CPI"): '(US OR America) (CPI OR PCE OR inflation) (Fed OR gold)',
     ("US", "JOBS"): '(US OR payrolls OR NFP OR unemployment) (Fed OR gold)',
+    ("US", "ENERGY"): '(EIA OR OPEC OR "crude oil inventories") (WTI OR Brent OR oil OR inflation)',
     ("EU", "RATE"): '(ECB OR Lagarde) ("rate" OR "inflation" OR "euro" OR "gold")',
     ("UK", "RATE"): '("Bank of England" OR BOE OR Bailey) ("rate" OR "inflation" OR "pound")',
+    ("CH", "RATE"): '(SNB OR "Swiss National Bank") ("rate" OR "franc" OR "gold")',
+    ("CA", "RATE"): '("Bank of Canada" OR BOC) ("rate" OR "inflation" OR "oil")',
+    ("AU", "RATE"): '(RBA OR "Reserve Bank of Australia") ("rate" OR "inflation" OR "gold")',
     ("CN", "GOLD_RESERVES"): '(PBOC OR China) ("gold reserves" OR "LPR" OR "rate" OR "yuan" OR "stimulus")',
     ("CN", "RATE"): '(PBOC OR China) ("gold reserves" OR "LPR" OR "rate" OR "yuan" OR "stimulus")',
 }
@@ -2950,6 +2969,9 @@ _RADAR_COUNTRY_TOKEN: dict[str, str] = {
     "EU": '(Eurozone OR ECB)',
     "UK": '(UK OR "Bank of England")',
     "CN": '(China OR PBOC)',
+    "CH": '(Switzerland OR SNB)',
+    "CA": '(Canada OR "Bank of Canada")',
+    "AU": '(Australia OR RBA)',
 }
 
 _RADAR_THEME_TOKEN: dict[str, str] = {
@@ -2959,6 +2981,7 @@ _RADAR_THEME_TOKEN: dict[str, str] = {
     "GDP": 'GDP',
     "PMI": '(PMI OR ISM OR Tankan)',
     "GOLD_RESERVES": '"gold reserves"',
+    "ENERGY": '(EIA OR OPEC OR "crude oil")',
     "MACRO": '(inflation OR rate OR gold)',
 }
 
@@ -2970,10 +2993,20 @@ def _classify_radar_theme(country: str, title_en: object, archetype: object) -> 
     if code == "CN" and ("GOLD_RESERVES" in arch or "gold reserves" in padded):
         return "GOLD_RESERVES"
     if (
+        "crude oil inventories" in padded
+        or "eia crude" in padded
+        or "opec" in padded
+        or "natural gas storage" in padded
+    ):
+        return "ENERGY"
+    if (
         "interest rate" in padded
         or "policy rate" in padded
         or "boj" in padded
         or "fomc" in padded
+        or "snb" in padded
+        or "rba" in padded
+        or "boc" in padded
         or "bank rate" in padded
         or "lpr" in padded
         or "press conference" in padded
@@ -3044,11 +3077,11 @@ def load_approaching_macro_radar(
     by_pair: dict[tuple[str, str], dict[str, Any]] = {}
     for row in rows:
         country = normalize_country(row["country"])
-        if country not in PRIORITY_ECONOMIES:
+        if country not in RADAR_ECONOMIES:
             continue
         imp = str(row["importance"] or "").upper()
         theme = _classify_radar_theme(country, row["title_en"], row["archetype"])
-        if imp != "RED_TIER1" and theme not in {"RATE", "CPI", "GOLD_RESERVES"}:
+        if imp != "RED_TIER1" and theme not in {"RATE", "CPI", "GOLD_RESERVES", "ENERGY"}:
             continue
         ev_epoch = int(row["event_epoch"])
         delta_sec = ev_epoch - now

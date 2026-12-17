@@ -78,7 +78,10 @@ _PREVIEW_CHATTER_PATTERNS: tuple[str, ...] = (
     "await ",
 )
 _CATEGORY_WHY_FALLBACK_FA = {
-    "FED_MACRO": "سیاست پولی و نرخ بهره آمریکا مستقیماً بازده اوراق خزانه، شاخص دلار (DXY) و جذابیت نگهداری اونس جهانی طلا را تغییر می‌دهد.",
+    "FED_MACRO": "سیاست پولی، نرخ بهره و تصمیمات بانک‌های مرکزی بزرگ (فدرال رزرو، BoJ، ECB، BoE، PBOC، SNB و BoC) مستقیماً بازده اوراق، دلار و جذابیت اونس جهانی طلا را تغییر می‌دهد.",
+    "EQUITY_MARKETS": "شوک‌ها و جابه‌جایی‌های سنگین در بورس‌های بزرگ سهام جهانی (S&P 500، Nasdaq، Nikkei، DAX، FTSE و شاخص‌های چین) اشتهای ریسک و جریان نقدینگی به پناهگاه امن طلا را تغییر می‌دهد.",
+    "METALS_EXCHANGE": "تحولات بورس فلزات جهانی (COMEX، LBMA، LME و بورس طلای شانگهای)، جریان ETFها و ذخایر بانک‌های مرکزی مستقیماً عرضه، تقاضا و مومنتوم طلا را جهت‌دهی می‌کند.",
+    "ENERGY_COMMODITIES": "نوسانات بورس انرژی، نفت خام (Brent/WTI)، گاز طبیعی و تصمیمات OPEC+/EIA مستقیماً از مسیر انتظارات تورمی و ریسک ژئوپلیتیکی بر نرخ بهره و قیمت طلا اثر می‌گذارد.",
     "GEOPOLITICS": "تشدید یا کاهش تنش‌های ژئوپلیتیکی و ریسک تنگه هرمز مستقیماً تقاضای پناهگاه امن اونس جهانی و انتظارات ریسک دلار تهران/هرات را جابه‌جا می‌کند.",
     "GOLD_FLOW": "جریان نقدینگی ETFها، بانک‌های مرکزی و قراردادهای طلا جهت مومنتوم میان‌مدت اونس جهانی را شکل می‌دهد.",
     "IRAN_FX_POLICY": "تصمیمات ارزی و مداخله بانک مرکزی مستقیماً عرضه ارز، انتظارات تورمی و نرخ دلار هرات/تتر را تحت تاثیر قرار می‌دهد.",
@@ -111,8 +114,10 @@ def _format_sources_fa(
             continue
         if sid_str == CALENDAR_SOURCE.source_id:
             label = CALENDAR_SOURCE.title_fa
-        elif sid_str in ("rss_gnews_gold", "rss_gnews_iran") and pub_hint:
+        elif sid_str.startswith("rss_gnews_") and pub_hint:
             label = f"خبرگزاری {pub_hint}"
+        elif sid_str.startswith("rss_gnews_radar_"):
+            label = "رادار تقویم و خبر جهانی"
         elif sid_str in SOURCE_BY_ID:
             label = SOURCE_BY_ID[sid_str].title_fa
         else:
@@ -131,7 +136,19 @@ def classify_telegram_delivery_mode(
 ) -> str:
     """Return `'SEND_IMMEDIATE'`, `'WAIT_MARKET_CONFIRM'`, or `'SKIP_LOW_IMPACT'`."""
 
-    if str(row.get("relevance") or "").upper() != "HIGH":
+    rel_str = str(row.get("relevance") or "").upper()
+    raw_tg = row.get("telegram_worthy")
+    tg_flag_true = "telegram_worthy" in row and raw_tg is not None and int(raw_tg or 0) == 1
+    tg_flag_false = "telegram_worthy" in row and raw_tg is not None and int(raw_tg or 0) == 0
+    if tg_flag_false:
+        return "SKIP_LOW_IMPACT"
+    cat_upper = str(row.get("category") or "OTHER").strip().upper()
+    global_exchange_medium = (
+        rel_str == "MEDIUM"
+        and tg_flag_true
+        and cat_upper in ("FED_MACRO", "EQUITY_MARKETS", "METALS_EXCHANGE", "ENERGY_COMMODITIES", "GOLD_FLOW", "GEOPOLITICS")
+    )
+    if rel_str != "HIGH" and not global_exchange_medium:
         return "SKIP_LOW_IMPACT"
     ev_status = str(row.get("event_status") or "").strip().upper()
     if ev_status in ("DENIED", "CANCELLED"):
@@ -154,9 +171,6 @@ def classify_telegram_delivery_mode(
     if is_bazaar and imp >= 0.55:
         return "SEND_IMMEDIATE"
 
-    raw_tg = row.get("telegram_worthy")
-    tg_flag_false = "telegram_worthy" in row and raw_tg is not None and int(raw_tg or 0) == 0
-
     raw_theme = str(row.get("event_theme") or "").strip().upper()
     if raw_theme in EVENT_THEMES and raw_theme != "OTHER_THEME":
         theme = raw_theme
@@ -175,8 +189,17 @@ def classify_telegram_delivery_mode(
         else imp
     )
 
+    is_global_pillar = cat_upper in (
+        "FED_MACRO",
+        "EQUITY_MARKETS",
+        "METALS_EXCHANGE",
+        "ENERGY_COMMODITIES",
+        "GOLD_FLOW",
+    )
     if esc in ("REGIME_SHIFT", "DE_ESCALATION_SHIFT"):
-        if not tg_flag_false and imp >= 0.70 and conf >= 0.70:
+        min_imp = 0.60 if is_global_pillar else 0.70
+        min_conf = 0.62 if is_global_pillar else 0.70
+        if not tg_flag_false and imp >= min_imp and conf >= min_conf:
             return "SEND_IMMEDIATE"
         return "SKIP_LOW_IMPACT"
 
@@ -185,7 +208,10 @@ def classify_telegram_delivery_mode(
             return "WAIT_MARKET_CONFIRM"
         return "SKIP_LOW_IMPACT"
 
-    if not tg_flag_false and imp >= 0.70 and conf >= 0.70 and surp >= 0.60:
+    if is_global_pillar:
+        if not tg_flag_false and imp >= 0.60 and conf >= 0.62 and surp >= 0.45:
+            return "SEND_IMMEDIATE"
+    elif not tg_flag_false and imp >= 0.70 and conf >= 0.70 and surp >= 0.60:
         return "SEND_IMMEDIATE"
     return "SKIP_LOW_IMPACT"
 
@@ -302,7 +328,10 @@ _DIR_LABEL_FA = {
     "UNCERTAIN": "⚠️ نامطمئن",
 }
 _CATEGORY_LABEL_FA = {
-    "FED_MACRO": "فدرال رزرو و ماکرو",
+    "FED_MACRO": "بانک‌های مرکزی و اقتصاد کلان جهانی",
+    "EQUITY_MARKETS": "بورس سهام و بازار سرمایه جهانی",
+    "METALS_EXCHANGE": "بورس فلزات جهانی (طلا، نقره، مس)",
+    "ENERGY_COMMODITIES": "بورس انرژی، نفت و گاز",
     "GEOPOLITICS": "ژئوپلیتیک و تنش منطقه‌ای",
     "GOLD_FLOW": "جریان طلا",
     "IRAN_FX_POLICY": "سیاست ارزی و بانک مرکزی",
@@ -651,7 +680,7 @@ def publish_pending_telegram_alerts(
                 SELECT c.*, a.*
                 FROM news_clusters c
                 JOIN news_analyses a ON a.cluster_id = c.cluster_id
-                WHERE a.relevance = 'HIGH'
+                WHERE (a.relevance = 'HIGH' OR a.telegram_worthy = 1)
                   AND c.telegram_sent_epoch IS NULL
                   AND c.published_epoch >= ?
                   {dedup_where}

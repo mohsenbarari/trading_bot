@@ -494,3 +494,127 @@ def test_xau_pod3_keeps_boj_news_and_escalates_upcoming_macro():
     assert st_20m["pre_event_shield"] == 1
     assert st_20m["pre_event_shield_strength"] == pytest.approx(1.0)
 
+
+def test_xau_ai_news_causality_and_direct_desk_head_override(world, monkeypatch):
+    from core.market_intelligence import llm_router
+    from core.market_intelligence.v33_brain import desk_common, desk_xau
+
+    T = int(world["data"]["T"])
+    state = world["states"]["XAU"]
+    eng = world["engines"]["xau"]
+    base_live = dict(world["data"]["live"])
+
+    # 1) Causal news analysis (<= T) is attached & drives Pod 3 and dossier,
+    #    while any future analysis (analyzed_epoch > T) yields ZERO leakage diff.
+    past_news = {
+        "raw_items": [
+            {
+                "raw_id": 1001,
+                "cluster_id": 9001,
+                "source_id": "rss_gnews_metals",
+                "domain": "GLOBAL",
+                "title": "London Metal Exchange halts nickel as COMEX bullion margins jump",
+                "body": "Major metals exchange disruption lifts safe-haven demand.",
+                "published_epoch": T - 900,
+                "available_epoch": T - 700,
+            }
+        ],
+        "analyses": [
+            {
+                "analysis_id": 5001,
+                "cluster_id": 9001,
+                "analyzed_epoch": T - 600,
+                "model_id": "models/gemini-4-hydrogen",
+                "relevance": "HIGH",
+                "category": "METALS_EXCHANGE",
+                "xau_direction": "BULLISH",
+                "impact_magnitude": 0.85,
+                "confidence": 0.85,
+                "prob_up": 0.72,
+                "prob_down": 0.10,
+                "prob_range": 0.18,
+                "action_ladder": "L3_POLICY_ACTION",
+                "event_status": "OCCURRED",
+                "headline_fa": "جهش تقاضای پناهگاه امن در بورس فلزات کومکس",
+                "why_important_fa": "تنش در بورس فلزات تقاضای طلا را بالا می‌برد.",
+                "gemini_analysis_fa": "احتمال حرکت صعودی اونس بالا است.",
+            }
+        ],
+    }
+    future_mutated_news = {
+        "raw_items": past_news["raw_items"] + [
+            {
+                "raw_id": 1002,
+                "cluster_id": 9002,
+                "source_id": "rss_wsj_markets",
+                "domain": "GLOBAL",
+                "title": "S&P 500 plunges 4% after future leak",
+                "body": "Future shock.",
+                "published_epoch": T + 120,
+                "available_epoch": T + 300,
+            }
+        ],
+        "analyses": past_news["analyses"] + [
+            {
+                "analysis_id": 5002,
+                "cluster_id": 9001,
+                "analyzed_epoch": T + 60,  # strictly future analysis for same cluster!
+                "model_id": "models/gemini-4-hydrogen",
+                "relevance": "NOISE",
+                "category": "METALS_EXCHANGE",
+                "xau_direction": "BEARISH",
+                "impact_magnitude": 0.99,
+                "confidence": 0.99,
+                "event_status": "DENIED",
+            }
+        ],
+    }
+    live_past = {**base_live, "news": past_news}
+    live_future = {**base_live, "news": future_mutated_news}
+
+    res_past = eng.predict_origin(T, state, live_past, use_llm=False)
+    res_future = eng.predict_origin(T, state, live_future, use_llm=False)
+    assert desk_common.max_nested_diff(res_past["predictions"], res_future["predictions"]) == 0.0
+    assert desk_common.max_nested_diff(res_past["tables"], res_future["tables"]) == 0.0
+
+    prep = desk_xau._prepare_xau_news(past_news, T_cut=T)
+    nst = desk_xau._xau_news_state_at(prep, T)
+    assert len(nst["ai_analyzed_news"]) == 1
+    assert nst["ai_analyzed_news"][0]["category"] == "METALS_EXCHANGE"
+
+    # 2) Direct LLM Desk Head adjustment promotes XAU_DESK_COMBO_B into active XAU verdict & relay
+    captured: list[str] = []
+
+    def _ok_llm(**kwargs):
+        captured.append(str(kwargs.get("user_content") or ""))
+        return (
+            {
+                "adjustments": {
+                    "30": {"adj_bps": 6.0, "veto_neutral": False},
+                    "60": {"adj_bps": 10.0, "veto_neutral": False},
+                    "120": {"adj_bps": 12.0, "veto_neutral": False},
+                    "240": {"adj_bps": 14.0, "veto_neutral": False},
+                },
+                "confidence_mult": 1.25,
+                "reason_fa": "تایید صعودی اونس بر اساس تحلیل مستقیم خبر بورس فلزات کومکس.",
+            },
+            {"prompt_tokens": 500, "candidates_tokens": 120, "billed_cost_usd": 0.0002},
+            None,
+        )
+
+    monkeypatch.setattr(llm_router, "call_openrouter_json", _ok_llm)
+    res_ai = eng.predict_origin(T, state, live_past, use_llm=True, api_key="fake-key")
+    assert len(captured) == 1
+    assert "ai_analyzed_news" in captured[0]
+    assert "COMEX bullion margins" in captured[0]
+    assert res_ai["meta"]["llm"]["used"] is True
+    assert res_ai["meta"]["llm"]["tier"] == "DESK_HEAD_LIVE"
+    assert "کومکس" in res_ai["meta"]["llm"]["reason_fa"]
+    assert res_ai["relay_summary"]["60"]["tier"] == "DESK_HEAD_LIVE"
+    assert res_ai["relay_summary"]["60"]["desk_model_name"] == desk_xau.BRAIN_COMBO_B_MODEL
+    assert res_ai["predictions"]["60"]["model_name"] == desk_xau.BRAIN_COMBO_B_MODEL
+    assert float(res_ai["predictions"]["60"]["pred_return_bps"]) != pytest.approx(
+        float(res_past["predictions"]["60"]["pred_return_bps"])
+    )
+
+

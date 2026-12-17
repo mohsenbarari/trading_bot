@@ -653,11 +653,30 @@ def filter_offers_causal(stream: Mapping[str, np.ndarray] | None, T: int) -> dic
 
 
 
-def normalize_news_items(news: Any) -> list[dict[str, Any]]:
+def normalize_news_items(
+    news: Any, *, max_analyzed_epoch: int | None = None
+) -> list[dict[str, Any]]:
     if news is None:
         return []
     items: list[Any] = []
+    analyses_by_cid: dict[int, Mapping[str, Any]] = {}
     if isinstance(news, Mapping):
+        raw_analyses = news.get("analyses")
+        if isinstance(raw_analyses, Sequence) and not isinstance(raw_analyses, (str, bytes)):
+            best_key_by_cid: dict[int, tuple[int, int]] = {}
+            for arow in raw_analyses:
+                if not isinstance(arow, Mapping):
+                    continue
+                an_ep = safe_int(arow.get("analyzed_epoch"), 0)
+                if max_analyzed_epoch is not None and an_ep > int(max_analyzed_epoch):
+                    continue
+                cid = safe_int(arow.get("cluster_id"), 0)
+                if cid <= 0:
+                    continue
+                ak = (an_ep, safe_int(arow.get("analysis_id"), 0))
+                if cid not in best_key_by_cid or ak >= best_key_by_cid[cid]:
+                    best_key_by_cid[cid] = ak
+                    analyses_by_cid[cid] = arow
         for key in ("raw_items", "items", "news", "clusters"):
             if key in news and isinstance(news[key], Sequence):
                 items = list(news[key])
@@ -681,8 +700,10 @@ def normalize_news_items(news: Any) -> list[dict[str, Any]]:
         available = pub + 180
         if raw.get("available_epoch") is not None:
             available = max(available, safe_int(raw.get("available_epoch")))
-        title = str(raw.get("title_norm") or raw.get("title") or raw.get("title_fa") or raw.get("title_text") or "")
-        body = str(raw.get("body") or raw.get("summary") or raw.get("description") or "")
+        title = str(raw.get("title_norm") or raw.get("title") or raw.get("title_fa") or raw.get("title_text") or raw.get("canonical_title") or "")
+        body = str(raw.get("body") or raw.get("summary") or raw.get("description") or raw.get("canonical_body") or "")
+        cid_val = raw.get("cluster_id", idx + 1)
+        cid_int = safe_int(cid_val, 0)
         rec = dict(raw)
         rec.update({
             "raw_id": raw.get("raw_id", idx + 1),
@@ -693,8 +714,30 @@ def normalize_news_items(news: Any) -> list[dict[str, Any]]:
             "body": body,
             "domain": str(raw.get("domain") or "IRAN").upper(),
             "source_id": str(raw.get("source_id") or ""),
-            "cluster_id": raw.get("cluster_id", idx + 1),
+            "cluster_id": cid_val,
         })
+        ai = analyses_by_cid.get(cid_int) if cid_int > 0 else None
+        if ai is not None:
+            rec.update({
+                "ai_analyzed_epoch": safe_int(ai.get("analyzed_epoch"), 0),
+                "ai_model_id": str(ai.get("model_id") or ""),
+                "ai_relevance": str(ai.get("relevance") or "").upper(),
+                "ai_category": str(ai.get("category") or "").upper(),
+                "ai_xau_direction": str(ai.get("xau_direction") or "").upper(),
+                "ai_iran_fx_direction": str(ai.get("iran_fx_direction") or "").upper(),
+                "ai_impact_magnitude": safe_float(ai.get("impact_magnitude"), 0.0),
+                "ai_volatility_risk": safe_float(ai.get("volatility_risk"), 0.0),
+                "ai_confidence": safe_float(ai.get("confidence"), 0.0),
+                "ai_prob_up": safe_float(ai.get("prob_up"), 0.0),
+                "ai_prob_down": safe_float(ai.get("prob_down"), 0.0),
+                "ai_prob_range": safe_float(ai.get("prob_range"), 0.0),
+                "ai_action_ladder": str(ai.get("action_ladder") or "").upper(),
+                "ai_event_status": str(ai.get("event_status") or "").upper(),
+                "ai_market_surprise_score": safe_float(ai.get("market_surprise_score"), 0.0),
+                "ai_headline_fa": str(ai.get("headline_fa") or ""),
+                "ai_why_important_fa": str(ai.get("why_important_fa") or ""),
+                "ai_analysis_fa": str(ai.get("gemini_analysis_fa") or ai.get("summary_fa") or ""),
+            })
         out.append(rec)
     out.sort(key=lambda r: (int(r["published_epoch"]), safe_int(r.get("raw_id"))))
     return out
@@ -2400,6 +2443,7 @@ def call_desk_head_llm(
     runtime_db_path: Path | str | None = None,
     http_call: Callable[..., Any] | None = None,
     max_tokens: int = 1200, timeout_sec: int = 30, utc_date: str | None = None,
+    system_prompt_extra: str = "",
 ) -> dict[str, Any]:
     """One gated Desk Head LLM adjustment (openai/gpt-6-luna), fail-open to B0."""
 
@@ -2443,6 +2487,8 @@ def call_desk_head_llm(
             "confidence_mult (0.5..2.0) and reason_fa. Adjust the deterministic B0 "
             "anchor by at most +/-1.25*sigma_bps; final is clamped to +/-2*sigma_bps."
         )
+        if str(system_prompt_extra or "").strip():
+            system_prompt = f"{system_prompt} {str(system_prompt_extra).strip()}"
         user_obj = {
             "desk_key": str(desk_key).upper(), "origin_epoch": T, "model_id": resolved_model,
             "b0_anchor": {h: {k: round(float(v), 4) for k, v in item.items()} for h, item in b0_map.items()},

@@ -636,8 +636,10 @@ def _safe_desk(desk_key: str, desk: Mapping[str, Any] | None) -> dict[str, Any]:
         "is_weekend_closed": bool(desk.get("is_weekend_closed")),
         "split_tag": desk.get("split_tag"),
         "desk_head": {
+            "used_llm": bool(head.get("used_llm")),
             "tier": head.get("tier"),
             "health": head.get("health"),
+            "reason_fa": head.get("reason_fa") or "",
             "verdict": {
                 horizon_min: _safe_verdict(
                     _horizon_entry(verdicts, horizon_min + "m")

@@ -74,6 +74,10 @@ DEFAULT_MACRO_SIDECAR = Path(
 EVENT_THEMES: tuple[str, ...] = (
     "FED_RATE_POLICY",
     "US_MACRO_DATA",
+    "GLOBAL_CB_POLICY",
+    "GLOBAL_EQUITY_RISK",
+    "GLOBAL_METALS_EXCHANGE",
+    "GLOBAL_ENERGY_SHOCK",
     "GOLD_FLOW_POSITIONING",
     "TEHRAN_GOLD_BAZAAR",
     "IRAN_CBI_FX_POLICY",
@@ -91,6 +95,10 @@ EVENT_THEMES: tuple[str, ...] = (
 EVENT_THEME_LABELS_FA: dict[str, str] = {
     "FED_RATE_POLICY": "سیاست پولی و نرخ بهره (فد / ECB)",
     "US_MACRO_DATA": "آمارهای کلان و تورم آمریکا",
+    "GLOBAL_CB_POLICY": "بانک‌های مرکزی بزرگ (BoJ / BoE / SNB / BoC / PBOC)",
+    "GLOBAL_EQUITY_RISK": "بورس سهام و بازار سرمایه جهانی",
+    "GLOBAL_METALS_EXCHANGE": "بورس فلزات جهانی (COMEX / LBMA / LME / SGE)",
+    "GLOBAL_ENERGY_SHOCK": "بورس انرژی، نفت و گاز (Brent / WTI / OPEC+ / EIA)",
     "GOLD_FLOW_POSITIONING": "جریان نقدینگی و ETF طلا",
     "TEHRAN_GOLD_BAZAAR": "بازار فیزیکی طلای تهران و اتحادیه",
     "IRAN_CBI_FX_POLICY": "سیاست ارزی و سکه بانک مرکزی",
@@ -113,6 +121,10 @@ DEFAULT_HABITUATED_THEMES: dict[str, tuple[float, float, bool]] = {
     "TEHRAN_GOLD_BAZAAR": (0.20, 1.10, False),
     "FED_RATE_POLICY": (0.20, 1.10, False),
     "US_MACRO_DATA": (0.25, 1.05, False),
+    "GLOBAL_CB_POLICY": (0.25, 1.05, False),
+    "GLOBAL_EQUITY_RISK": (0.35, 0.95, False),
+    "GLOBAL_METALS_EXCHANGE": (0.25, 1.05, False),
+    "GLOBAL_ENERGY_SHOCK": (0.30, 1.00, False),
     "DIRECT_MILITARY_ESCALATION": (0.20, 1.15, False),
     "DIPLOMACY_CEASEFIRE_TALKS": (0.30, 1.00, False),
     "IRAN_CBI_FX_POLICY": (0.35, 0.95, False),
@@ -126,6 +138,10 @@ DEFAULT_HABITUATED_THEMES: dict[str, tuple[float, float, bool]] = {
 THEME_PRIMARY_SYMBOL_THRESHOLDS_BPS: dict[str, dict[str, float]] = {
     "FED_RATE_POLICY": {"XAUUSD": 25.0},
     "US_MACRO_DATA": {"XAUUSD": 25.0},
+    "GLOBAL_CB_POLICY": {"XAUUSD": 25.0},
+    "GLOBAL_EQUITY_RISK": {"XAUUSD": 25.0},
+    "GLOBAL_METALS_EXCHANGE": {"XAUUSD": 25.0},
+    "GLOBAL_ENERGY_SHOCK": {"XAUUSD": 25.0},
     "GOLD_FLOW_POSITIONING": {"XAUUSD": 25.0},
     "GLOBAL_TRADE_TARIFFS_RISK": {"XAUUSD": 25.0},
     "TEHRAN_GOLD_BAZAAR": {"ABSHODEH_PAPER_TOMORROW": 30.0, "USDT_IRT": 30.0},
@@ -373,6 +389,116 @@ NEWS_SOURCES: tuple[NewsSourceSpec, ...] = (
         min_relevance=0.15,
     ),
     NewsSourceSpec(
+        source_id="rss_snb",
+        domain="GLOBAL",
+        source_type="rss",
+        tier=1,
+        reliability=0.96,
+        url="https://www.snb.ch/public/en/rss/pressrel",
+        title_fa="بانک مرکزی سوئیس (SNB)",
+        language="en",
+        min_relevance=0.15,
+    ),
+    NewsSourceSpec(
+        source_id="rss_boc",
+        domain="GLOBAL",
+        source_type="rss",
+        tier=1,
+        reliability=0.95,
+        url="https://www.bankofcanada.ca/feed/",
+        title_fa="بانک مرکزی کانادا (BoC)",
+        language="en",
+        min_relevance=0.15,
+    ),
+    NewsSourceSpec(
+        source_id="rss_eia_press",
+        domain="GLOBAL",
+        source_type="rss",
+        tier=1,
+        reliability=0.96,
+        url="https://www.eia.gov/rss/press_rss.xml",
+        title_fa="اداره اطلاعات انرژی آمریکا (EIA)",
+        language="en",
+        min_relevance=0.15,
+    ),
+    NewsSourceSpec(
+        source_id="rss_eia_energy",
+        domain="GLOBAL",
+        source_type="rss",
+        tier=1,
+        reliability=0.93,
+        url="https://www.eia.gov/rss/todayinenergy.xml",
+        title_fa="گزارش بازار انرژی EIA",
+        language="en",
+        min_relevance=0.18,
+    ),
+    NewsSourceSpec(
+        source_id="rss_wsj_markets",
+        domain="GLOBAL",
+        source_type="rss",
+        tier=1,
+        reliability=0.93,
+        url="https://feeds.content.dowjones.io/public/rss/RSSMarketsMain",
+        title_fa="وال‌استریت ژورنال (بازارهای جهانی)",
+        language="en",
+        min_relevance=0.22,
+    ),
+    NewsSourceSpec(
+        source_id="rss_ft_markets",
+        domain="GLOBAL",
+        source_type="rss",
+        tier=1,
+        reliability=0.93,
+        url="https://www.ft.com/markets?format=rss",
+        title_fa="فایننشال تایمز (بازارهای جهانی)",
+        language="en",
+        min_relevance=0.22,
+    ),
+    NewsSourceSpec(
+        source_id="rss_mw_marketpulse",
+        domain="GLOBAL",
+        source_type="rss",
+        tier=1,
+        reliability=0.90,
+        url="https://feeds.content.dowjones.io/public/rss/mw_marketpulse",
+        title_fa="مارکت‌واچ / داوجونز (فوری بازار)",
+        language="en",
+        min_relevance=0.22,
+    ),
+    NewsSourceSpec(
+        source_id="rss_investing_commodities",
+        domain="GLOBAL",
+        source_type="rss",
+        tier=1,
+        reliability=0.87,
+        url="https://www.investing.com/rss/news_11.rss",
+        title_fa="Investing.com (بورس فلزات و انرژی)",
+        language="en",
+        min_relevance=0.22,
+    ),
+    NewsSourceSpec(
+        source_id="rss_investing_economy",
+        domain="GLOBAL",
+        source_type="rss",
+        tier=2,
+        reliability=0.85,
+        url="https://www.investing.com/rss/news_14.rss",
+        title_fa="Investing.com (اقتصاد کلان و شاخص‌ها)",
+        language="en",
+        min_relevance=0.24,
+    ),
+    NewsSourceSpec(
+        source_id="rss_bbc_business",
+        domain="GLOBAL",
+        source_type="rss",
+        tier=1,
+        reliability=0.90,
+        url="https://feeds.bbci.co.uk/news/business/rss.xml",
+        title_fa="BBC اقتصاد و بازارهای جهانی",
+        language="en",
+        min_relevance=0.26,
+    ),
+    NewsSourceSpec(
         source_id="rss_forexlive",
         domain="GLOBAL",
         source_type="rss",
@@ -422,8 +548,41 @@ NEWS_SOURCES: tuple[NewsSourceSpec, ...] = (
         source_type="rss",
         tier=2,
         reliability=0.83,
-        url="https://news.google.com/rss/search?q=(BOJ+OR+%22Bank+of+Japan%22+OR+Ueda+OR+ECB+OR+%22Bank+of+England%22+OR+PBOC)+(%22interest+rate%22+OR+inflation+OR+yen+OR+gold+OR+intervention)+when:1d&hl=en-US&gl=US&ceid=US:en",
+        url="https://news.google.com/rss/search?q=(BOJ+OR+%22Bank+of+Japan%22+OR+Ueda+OR+ECB+OR+%22Bank+of+England%22+OR+PBOC+OR+SNB)+(%22interest+rate%22+OR+inflation+OR+yen+OR+gold+OR+intervention)+when:1d&hl=en-US&gl=US&ceid=US:en",
         title_fa="Google News بانک‌های مرکزی و کلان جهانی",
+        language="en",
+        min_relevance=0.22,
+    ),
+    NewsSourceSpec(
+        source_id="rss_gnews_equities",
+        domain="GLOBAL",
+        source_type="rss",
+        tier=2,
+        reliability=0.84,
+        url="https://news.google.com/rss/search?q=(%22S%26P+500%22+OR+Nasdaq+OR+%22Dow+Jones%22+OR+%22Nikkei+225%22+OR+%22FTSE+100%22+OR+DAX+OR+%22Hang+Seng%22+OR+%22CSI+300%22)+(stocks+OR+selloff+OR+rally+OR+crash+OR+yields+OR+VIX)+when:1d&hl=en-US&gl=US&ceid=US:en",
+        title_fa="Google News بورس سهام جهانی",
+        language="en",
+        min_relevance=0.22,
+    ),
+    NewsSourceSpec(
+        source_id="rss_gnews_metals",
+        domain="GLOBAL",
+        source_type="rss",
+        tier=2,
+        reliability=0.84,
+        url="https://news.google.com/rss/search?q=(COMEX+OR+LBMA+OR+LME+OR+%22Shanghai+Gold+Exchange%22+OR+SHFE+OR+bullion+OR+silver+OR+copper)+(gold+OR+metals+OR+futures+OR+ETF+OR+reserves+OR+margin)+when:1d&hl=en-US&gl=US&ceid=US:en",
+        title_fa="Google News بورس فلزات جهانی",
+        language="en",
+        min_relevance=0.22,
+    ),
+    NewsSourceSpec(
+        source_id="rss_gnews_energy",
+        domain="GLOBAL",
+        source_type="rss",
+        tier=2,
+        reliability=0.84,
+        url="https://news.google.com/rss/search?q=(%22Brent+crude%22+OR+%22WTI+crude%22+OR+%22OPEC%2B%22+OR+%22natural+gas%22+OR+EIA+OR+NYMEX)+(oil+OR+energy+OR+prices+OR+supply+OR+inventories+OR+Hormuz)+when:1d&hl=en-US&gl=US&ceid=US:en",
+        title_fa="Google News بورس انرژی و نفت",
         language="en",
         min_relevance=0.22,
     ),
@@ -543,6 +702,17 @@ _GNEWS_TRUSTED_PUBLISHERS: tuple[str, ...] = (
     "world gold council",
     "comex",
     "cme",
+    "dow jones",
+    "barron's",
+    "s&p global",
+    "platts",
+    "argus",
+    "eia",
+    "iea",
+    "opec",
+    "lme",
+    "lbma",
+    "shanghai gold",
 )
 
 _PRICE_RECAP_PATTERNS_FA: tuple[str, ...] = (
@@ -678,6 +848,60 @@ _HIGH_PRIORITY_GLOBAL_EN: dict[str, float] = {
     "ppi": 0.36,
     "tariff": 0.40,
     "recession": 0.40,
+    "snb": 0.44,
+    "swiss national bank": 0.44,
+    "bank of canada": 0.42,
+    "rba": 0.40,
+    "eurozone": 0.28,
+    "tokyo cpi": 0.40,
+    "tankan": 0.36,
+    "china stimulus": 0.44,
+    "s&p 500": 0.40,
+    "nasdaq": 0.38,
+    "dow jones": 0.36,
+    "nikkei": 0.38,
+    "nikkei 225": 0.40,
+    "topix": 0.34,
+    "ftse": 0.34,
+    "dax": 0.34,
+    "euro stoxx": 0.34,
+    "hang seng": 0.34,
+    "csi 300": 0.34,
+    "shanghai composite": 0.34,
+    "wall street": 0.32,
+    "equities": 0.30,
+    "selloff": 0.42,
+    "sell-off": 0.42,
+    "vix": 0.38,
+    "circuit breaker": 0.48,
+    "comex": 0.45,
+    "lbma": 0.45,
+    "lme": 0.45,
+    "london metal exchange": 0.45,
+    "shanghai gold exchange": 0.48,
+    "sge": 0.36,
+    "shfe": 0.40,
+    "silver": 0.34,
+    "copper": 0.36,
+    "platinum": 0.30,
+    "precious metals": 0.40,
+    "base metals": 0.36,
+    "gold futures": 0.44,
+    "gold etf": 0.42,
+    "gld": 0.34,
+    "brent": 0.42,
+    "wti": 0.42,
+    "crude oil": 0.40,
+    "nymex": 0.40,
+    "opec+": 0.44,
+    "eia": 0.42,
+    "iea": 0.40,
+    "natural gas": 0.36,
+    "lng": 0.34,
+    "oil prices": 0.36,
+    "oil supply": 0.40,
+    "oil inventories": 0.40,
+    "energy crisis": 0.44,
     "iran": 0.42,
     "sanctions": 0.42,
     "israel": 0.38,
@@ -688,8 +912,8 @@ _HIGH_PRIORITY_GLOBAL_EN: dict[str, float] = {
     "strike": 0.35,
     "hormuz": 0.42,
     "tanker": 0.32,
-    "opec": 0.35,
-    "crude": 0.30,
+    "opec": 0.38,
+    "crude": 0.34,
 }
 
 _BAZAAR_POLICY_TRIGGERS_FA = (
@@ -948,6 +1172,73 @@ def infer_event_theme(title: str, body: str = "", category: str = "OTHER") -> st
         return "US_IRAN_VERBAL_THREATS"
     if any(k in txt for k in ("tariff", "تعرفه", "trade war")):
         return "GLOBAL_TRADE_TARIFFS_RISK"
+    if cat == "METALS_EXCHANGE" or any(
+        k in txt
+        for k in (
+            "comex",
+            "lbma",
+            "lme",
+            "london metal exchange",
+            "shanghai gold exchange",
+            "shfe",
+            "bullion",
+            "silver",
+            "copper",
+            "gold futures",
+        )
+    ):
+        return "GLOBAL_METALS_EXCHANGE"
+    if cat == "ENERGY_COMMODITIES" or any(
+        k in txt
+        for k in (
+            "brent",
+            "wti",
+            "crude oil",
+            "opec",
+            "eia",
+            "iea",
+            "nymex",
+            "natural gas",
+            "oil inventories",
+        )
+    ):
+        return "GLOBAL_ENERGY_SHOCK"
+    if cat == "EQUITY_MARKETS" or any(
+        k in txt
+        for k in (
+            "s&p 500",
+            "nasdaq",
+            "dow jones",
+            "nikkei",
+            "topix",
+            "ftse",
+            "dax",
+            "hang seng",
+            "csi 300",
+            "vix",
+            "selloff",
+            "sell-off",
+            "stock market",
+            "equities",
+        )
+    ):
+        return "GLOBAL_EQUITY_RISK"
+    if any(
+        k in txt
+        for k in (
+            "boj",
+            "bank of japan",
+            "ueda",
+            "boe",
+            "bank of england",
+            "bailey",
+            "pboc",
+            "snb",
+            "bank of canada",
+            "rba",
+        )
+    ):
+        return "GLOBAL_CB_POLICY"
     if cat == "GOLD_FLOW":
         return "GOLD_FLOW_POSITIONING"
     if cat == "FED_MACRO":
@@ -1254,9 +1545,13 @@ _US_MACRO_TITLE_CUES: tuple[str, ...] = (
     "boj",
     "boe",
     "pboc",
+    "snb",
+    "rba",
     "federal reserve",
     "bank of japan",
     "bank of england",
+    "swiss national bank",
+    "bank of canada",
     "ueda",
     "bailey",
     "japan",
@@ -1269,6 +1564,19 @@ _US_MACRO_TITLE_CUES: tuple[str, ...] = (
     "rate decision",
     "nonfarm",
     "payrolls",
+    "comex",
+    "lbma",
+    "lme",
+    "shanghai gold",
+    "brent",
+    "wti",
+    "opec",
+    "s&p 500",
+    "nasdaq",
+    "nikkei",
+    "ftse",
+    "dax",
+    "hang seng",
 )
 
 _IRAN_CONTAMINATION_CUES: tuple[str, ...] = (
@@ -1622,11 +1930,23 @@ def compute_channel_transmission_weights(
     macro_title = any(k in txt for k in _US_MACRO_TITLE_CUES)
     contaminated = any(k in txt for k in _IRAN_CONTAMINATION_CUES)
     if (
-        cat in ("FED_MACRO", "US_MACRO")
-        or theme in ("FED_RATE_POLICY", "US_MACRO_DATA")
+        cat in ("FED_MACRO", "US_MACRO", "EQUITY_MARKETS", "METALS_EXCHANGE")
+        or theme
+        in (
+            "FED_RATE_POLICY",
+            "US_MACRO_DATA",
+            "GLOBAL_CB_POLICY",
+            "GLOBAL_EQUITY_RISK",
+            "GLOBAL_METALS_EXCHANGE",
+        )
         or macro_title
     ) and not contaminated:
-        # Pure global macro must not leak into the Herat FX channel.
+        # Pure global macro / exchange catalysts must not leak into the Herat FX channel.
+        return (1.0, 0.0)
+
+    if cat == "ENERGY_COMMODITIES" or theme == "GLOBAL_ENERGY_SHOCK":
+        if mideast_kinetic or any(k in txt for k in ("hormuz", "iran", "opec", "هرمز", "ایران")):
+            return (1.0, 0.25)
         return (1.0, 0.0)
 
     if theme == "GLOBAL_TRADE_TARIFFS_RISK" or any(
@@ -2571,7 +2891,16 @@ def score_relevance_and_filter(
     if (
         not bazaar_policy
         and candidate.source_type != "calendar"
-        and candidate.source_id not in ("rss_fed", "rss_ecb", "rss_boj", "rss_boe", "rss_cbi")
+        and candidate.source_id not in (
+            "rss_fed",
+            "rss_ecb",
+            "rss_boj",
+            "rss_boe",
+            "rss_snb",
+            "rss_boc",
+            "rss_eia_press",
+            "rss_cbi",
+        )
     ):
         for pat in _PRICE_RECAP_PATTERNS_FA:
             if pat in text_norm:
@@ -3833,6 +4162,9 @@ def _gemini_response_schema() -> dict[str, Any]:
                             "type": "STRING",
                             "enum": [
                                 "FED_MACRO",
+                                "EQUITY_MARKETS",
+                                "METALS_EXCHANGE",
+                                "ENERGY_COMMODITIES",
                                 "GEOPOLITICS",
                                 "GOLD_FLOW",
                                 "IRAN_FX_POLICY",
@@ -3968,29 +4300,32 @@ def _build_news_batch_prompt_payload(
 
     system_prompt = (
         "You are a quantitative financial & geopolitical risk analyst covering "
-        "(1) Global XAUUSD Spot Gold and major macro/central banks — US (Fed/FOMC/CPI/PCE/NFP/Yields/DXY), "
-        "Japan (BoJ/Ueda/Yen/JPY/JGB yields/Carry Trade/FX intervention), Eurozone (ECB/Lagarde), "
-        "UK (BoE/Bailey), China (PBOC/Gold Reserves/Yuan/Stimulus), and unscheduled geopolitical shocks; and "
+        "(1) Global XAUUSD Spot Gold and all major market-moving economies and exchanges:\n"
+        "  - Major Economies & Central Banks: US (Fed/FOMC/CPI/PCE/NFP/Yields/DXY), Japan (BoJ/Ueda/Yen/JGB/Carry Trade/Intervention), "
+        "Eurozone (ECB/Lagarde/Bunds), UK (BoE/Bailey), China (PBOC/Gold Reserves/Yuan/Stimulus), Switzerland (SNB), Canada (BoC), Australia (RBA);\n"
+        "  - Capital / Equity Exchanges (`EQUITY_MARKETS`): S&P 500, Nasdaq, Dow Jones, Nikkei 225, DAX, FTSE 100, Hang Seng, CSI 300, VIX spikes, cross-asset risk-on/risk-off;\n"
+        "  - Metals Exchanges (`METALS_EXCHANGE`): COMEX, LBMA, LME (copper/industrial metals), Shanghai Gold Exchange (SGE/SHFE), bullion ETF flows (GLD), silver, platinum, vault/margin shocks;\n"
+        "  - Energy Exchanges (`ENERGY_COMMODITIES`): Brent, WTI, NYMEX, Natural Gas/LNG, OPEC+, EIA/IEA inventories & supply shocks (direct inflation/yields channel into Gold);\n"
+        "  - Unscheduled geopolitical shocks; AND\n"
         "(2) Iran FX (Herat/Tether USD/IRR) and Tehran Abshodeh Gold Bazaar (including physical market closures, "
         "CBI policy, sanctions/talks, and Middle East escalation).\n"
         "Classify each news item conservatively for short-term market impact AND deduplicate "
         "stories against `recent_stories` and earlier items in `news_items`.\n"
         "Strict Filtering & Telegram Worthiness Rules:\n"
-        "- Assign a concise snake_case `story_key` (e.g. `fed_dec_2026_hike_25bps`, `hormuz_tanker_fire`) "
+        "- Assign a concise snake_case `story_key` (e.g. `fed_dec_2026_hike_25bps`, `boj_dec_2026_rate_decision`, `hormuz_tanker_fire`) "
         "identifying the core underlying real-world event.\n"
         "- If an item reports the SAME event/announcement already in `recent_stories` or earlier in `news_items` "
         "(including translations between English & Persian or a different media outlet): set "
         "`novelty='DUPLICATE_REHASH'`, `duplicate_of_cluster_id=<existing cluster_id>`, `relevance='LOW'`, `telegram_worthy=false`.\n"
-        "- If an item only summarizes market price moves after a known event (e.g. 'Gold slips/jumps after Fed'), "
-        "daily local price tables, or vague analyst commentary: set `novelty='PRICE_RECAP_ONLY'`, "
-        "`duplicate_of_cluster_id` (matching cluster_id or 0), `relevance='LOW'` or `'NOISE'`, `telegram_worthy=false`.\n"
-        "- Reserve `relevance='HIGH'` AND `telegram_worthy=true` STRICTLY for truly market-moving Tier-1 catalysts:\n"
-        "  * Global: Actual Central Bank rate decisions/surprises/Chair/Governor press-conference pivots (`FOMC`, `ECB`, `BoJ`, `BoE`, `PBOC`), "
-        "Tier-1 macro releases (`CPI`, `PCE`, `NFP`, `GDP`), verified kinetic strikes/ceasefires/Hormuz shipping disruptions, major sovereign/tariff shocks.\n"
-        "  * Iran: Tehran Gold Bazaar physical closures/halts/union circulars, Central Bank of Iran (`CBI`) FX/gold/coin auction decrees, "
-        "verified major sanctions/oil blockades/nuclear breakthroughs or military strikes involving Iran.\n"
-        "- Mark `telegram_worthy=false` for routine pre-event previews ('در آستانه تصمیم', 'markets await'), "
-        "routine political rhetoric/verbal threats without concrete action, third-party damage estimates, and all rehashes/recaps.\n"
+        "- If an item only summarizes minor daily stock ticks, single-company micro noise, or vague analyst chatter: "
+        "set `novelty='PRICE_RECAP_ONLY'`, `duplicate_of_cluster_id` (matching cluster_id or 0), `relevance='LOW'` or `'NOISE'`, `telegram_worthy=false`.\n"
+        "- Reserve `relevance='HIGH'` AND `telegram_worthy=true` for genuinely market-moving Tier-1 catalysts across the 4 global pillars & Iran:\n"
+        "  * Global Central Banks & Macro (`FED_MACRO`): Actual Central Bank rate decisions/surprises/Chair-Governor press-conference pivots/credible intervention or policy leaks (`FOMC`, `ECB`, `BoJ`, `BoE`, `PBOC`, `SNB`, `BoC`), and Tier-1 macro releases/surprises (`CPI`, `PCE`, `NFP`, `GDP`).\n"
+        "  * Global Capital Exchanges (`EQUITY_MARKETS`): Broad index regime shocks (S&P/Nasdaq/Nikkei/DAX/FTSE/Hang Seng/CSI 300 >= ~1.5% index move, sovereign bond/yield shocks, VIX/circuit-breaker/liquidity stress).\n"
+        "  * Global Metals Exchanges (`METALS_EXCHANGE`): COMEX/LBMA/LME/Shanghai Gold Exchange margin/vault/supply shocks, major silver/copper/gold breakout catalysts, large central-bank/ETF bullion flows.\n"
+        "  * Global Energy Exchanges (`ENERGY_COMMODITIES`): Major Brent/WTI/natural-gas shocks, OPEC+ quota surprises, EIA inventory shocks, refinery/Hormuz/pipeline supply disruptions affecting inflation & Gold.\n"
+        "  * Geopolitics & Iran: Verified kinetic strikes/ceasefires/Hormuz disruptions, major tariff/sovereign shocks, Tehran Gold Bazaar closures, CBI FX/gold decrees.\n"
+        "- Mark `telegram_worthy=false` for routine pre-event previews ('در آستانه تصمیم', 'markets await'), single-company earnings fluff, routine rhetoric without concrete impact, and all rehashes/recaps.\n"
         "- Calendar Anticipation & Pre-Event Scenario Rule (CRITICAL FOR UPCOMING EVENTS):\n"
         "  * Inspect `market_regime_memory.upcoming_macro_radar` (`WATCH_72H`, `BUILDUP_24H`, `IMMINENT_6H`, `CRITICAL_1H`).\n"
         "  * When an article discusses consensus odds, hawkish/dovish leaks, rate expectations, yen/JGB carry-trade risk, "
@@ -4384,6 +4719,13 @@ def should_escalate_cluster_to_gemini(
     ):
         return True
     if _safe_float(tier1_item.get("impact_magnitude"), 0.0) >= 0.65:
+        return True
+    cat = str(tier1_item.get("category") or "").strip().upper()
+    if (
+        cat in ("FED_MACRO", "EQUITY_MARKETS", "METALS_EXCHANGE", "ENERGY_COMMODITIES")
+        and relevance in ("HIGH", "MEDIUM")
+        and _safe_float(tier1_item.get("impact_magnitude"), 0.0) >= 0.55
+    ):
         return True
     return (
         relevance == "MEDIUM"
