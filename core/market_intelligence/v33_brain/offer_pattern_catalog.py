@@ -1,0 +1,719 @@
+#!/usr/bin/env python3
+"""Unified offer-by-offer pattern attribution catalog & chronological scanner.
+
+Pure computational module (no I/O). Defines all 59 causal patterns across
+three families and provides two entry points:
+
+    scan_offer_stream_bins(...)   -> dense per-bin pattern counts + PN_TOM track
+    scan_offer_stream_events(...) -> sparse (offer_idx, epoch_s, pattern_idx)
+
+The scanner walks the unified chronological offer stream ONE OFFER AT A TIME in
+(occurred_epoch_s, source_sequence) order. No pattern ever looks at a future
+offer, so appending mutated future offers leaves all earlier events bit-for-bit
+identical.
+"""
+from __future__ import annotations
+
+from collections import deque
+
+import numpy as np
+
+PATTERN_COUNT = 59
+
+# Submarket ids -------------------------------------------------------------
+PN_TOM, PN_TOD, PH_TOM, PH_TOD, SWIM, REV, OTHER = range(7)
+SUBMARKET_NAMES = {
+    0: "PN_TOM", 1: "PN_TOD", 2: "PH_TOM", 3: "PH_TOD",
+    4: "SWIM", 5: "REV", 6: "OTHER",
+}
+SUBMARKET_NAMES_FA = {
+    0: "کاغذی فردا", 1: "کاغذی روز", 2: "نقدی فردا", 3: "نقدی روز",
+    4: "شنا فردا", 5: "معکوس فردا", 6: "سایر",
+}
+# Settlement group: TOMORROW for 0,2,4,5 ; TODAY for 1,3
+IS_TOMORROW = (True, False, True, False, True, True, False)
+
+_FAMILY_FA = {
+    "MICRO": "ریزساختار و هجوم سفارش",
+    "SEQUENCE": "ترتیب و توالی کانال یکپارچه",
+    "SPREAD": "اسپردهای جفتی و وارونگی",
+}
+
+# 15 unordered cross-submarket pairs (A, B); signed spread S = price_A - price_B
+PAIRS = (
+    (0, 1, "PN_TOM_PN_TOD", "اختلاف فردایی با روز کاغذی"),
+    (2, 3, "PH_TOM_PH_TOD", "اختلاف فردایی با روز نقدی"),
+    (0, 2, "PN_TOM_PH_TOM", "اختلاف کاغذ و نقد فردایی"),
+    (1, 3, "PN_TOD_PH_TOD", "اختلاف کاغذ و نقد روز"),
+    (0, 3, "PN_TOM_PH_TOD", "اختلاف کاغذ فردا و نقد امروز"),
+    (1, 2, "PN_TOD_PH_TOM", "اختلاف کاغذ روز با نقد فردا"),
+    (4, 0, "SWIM_PN_TOM", "اختلاف شنا با کاغذ فردا"),
+    (4, 1, "SWIM_PN_TOD", "اختلاف شنا با کاغذ روز"),
+    (4, 2, "SWIM_PH_TOM", "اختلاف شنا با نقد فردا"),
+    (4, 3, "SWIM_PH_TOD", "اختلاف شنا با نقد امروز"),
+    (4, 5, "SWIM_REV", "اختلاف شنا با معکوس"),
+    (5, 0, "REV_PN_TOM", "اختلاف معکوس با کاغذ فردا"),
+    (5, 1, "REV_PN_TOD", "اختلاف معکوس با کاغذ روز"),
+    (5, 2, "REV_PH_TOM", "اختلاف معکوس با نقد فردا"),
+    (5, 3, "REV_PH_TOD", "اختلاف معکوس با نقد امروز"),
+)
+
+# Pattern index offsets for spread pairs/inversions
+SPREAD_BASE = 26          # pair i -> WIDEN 26+2i, COMPRESS 27+2i
+INVERSION_BASE = 56       # 56,57,58
+
+# pair list touching each submarket (each pair index appears exactly twice)
+PAIRS_BY_SUB = (
+    (0, 2, 4, 6, 11),      # sub 0
+    (0, 3, 5, 7, 12),      # sub 1
+    (1, 2, 5, 8, 13),      # sub 2
+    (1, 3, 4, 9, 14),      # sub 3
+    (6, 7, 8, 9, 10),      # sub 4
+    (10, 11, 12, 13, 14),  # sub 5
+)
+PAIR_A = tuple(p[0] for p in PAIRS)
+PAIR_B = tuple(p[1] for p in PAIRS)
+
+
+# ---------------------------------------------------------------------------
+# Pattern catalog (59 descriptors)
+# ---------------------------------------------------------------------------
+_RAW_A = [
+    ("BUY_ABOVE_SELL_BY_BUYER", "خرید بالاتر از فروش موجود (خریدار)", "خرید بالاتر",
+     "خریدار سفارش خرید خود را بالاتر از آخرین فروش موجود ثبت کرده؛ نشانه فشار خرید.", 1,
+     "BUY_ABOVE_SELL_BY_SELLER"),
+    ("BUY_ABOVE_SELL_BY_SELLER", "فروش پایین‌تر از خرید موجود (فروشنده)", "فروش پایین‌تر",
+     "فروشنده سفارش فروش خود را پایین‌تر از آخرین خرید موجود ثبت کرده؛ نشانه فشار فروش.", -1,
+     "BUY_ABOVE_SELL_BY_BUYER"),
+    ("BUY_ABOVE_SELL_UNIFIED_NEXT", "خرید بلافاصله بالاتر از فروش قبلی", "خرید پشت‌سرهم بالاتر",
+     "در دو سفارش پشت‌سرهم کانال یکپارچه، سفارش دوم خرید و بالاتر از فروش قبلی است.", 1,
+     "SELL_BELOW_BUY_UNIFIED_NEXT"),
+    ("SELL_BELOW_BUY_UNIFIED_NEXT", "فروش بلافاصله پایین‌تر از خرید قبلی", "فروش پشت‌سرهم پایین‌تر",
+     "در دو سفارش پشت‌سرهم کانال یکپارچه، سفارش دوم فروش و پایین‌تر از خرید قبلی است.", -1,
+     "BUY_ABOVE_SELL_UNIFIED_NEXT"),
+    ("BUY_EQUALS_SELL_BY_BUYER", "خرید برابر با فروش موجود (خریدار)", "خرید برابر",
+     "خریدار سفارش خرید را تقریباً برابر آخرین فروش موجود ثبت کرده؛ تلاقی خرید و فروش.", 0,
+     "BUY_EQUALS_SELL_BY_SELLER"),
+    ("BUY_EQUALS_SELL_BY_SELLER", "فروش برابر با خرید موجود (فروشنده)", "فروش برابر",
+     "فروشنده سفارش فروش را تقریباً برابر آخرین خرید موجود ثبت کرده؛ تلاقی خرید و فروش.", 0,
+     "BUY_EQUALS_SELL_BY_BUYER"),
+    ("BUYER_ADVANCING_TO_SELLER", "خریدار به سمت فروشنده جلو می‌آید", "خریدار جلو می‌آید",
+     "خریدار نسبت به خرید قبلی خود قیمت را بالا برده و به آخرین فروش نزدیک‌تر شده است.", 1,
+     "SELLER_ADVANCING_TO_BUYER"),
+    ("SELLER_ADVANCING_TO_BUYER", "فروشنده به سمت خریدار جلو می‌آید", "فروشنده جلو می‌آید",
+     "فروشنده نسبت به فروش قبلی خود قیمت را پایین آورده و به آخرین خرید نزدیک‌تر شده است.", -1,
+     "BUYER_ADVANCING_TO_SELLER"),
+    ("OFFER_BURST_BUY", "هجوم سفارش‌های خرید", "هجوم خرید",
+     "در ۱۵ ثانیه اخیر دست‌کم ۵ سفارش ثبت شده و دست‌کم ۷۵٪ آن‌ها خرید است.", 1,
+     "OFFER_BURST_SELL"),
+    ("OFFER_BURST_SELL", "هجوم سفارش‌های فروش", "هجوم فروش",
+     "در ۱۵ ثانیه اخیر دست‌کم ۵ سفارش ثبت شده و دست‌کم ۷۵٪ آن‌ها فروش است.", -1,
+     "OFFER_BURST_BUY"),
+    ("OFFER_BURST_TWOSIDED", "هجوم دوطرفه سفارش", "هجوم دوطرفه",
+     "در ۱۵ ثانیه اخیر دست‌کم ۸ سفارش ثبت شده و سهم خرید و فروش هر دو دست‌کم ۳۰٪ است.", 0, None),
+    ("OFFER_BURST_SAME_PRICE_BUY", "هجوم خریدهای هم‌قیمت", "خرید هم‌قیمت",
+     "چهار سفارش خرید پشت‌سرهم در کمتر از ۶۰ ثانیه و با اختلاف قیمت کمتر از ۲۰ هزار تومان.", 1,
+     "OFFER_BURST_SAME_PRICE_SELL"),
+    ("OFFER_BURST_SAME_PRICE_SELL", "هجوم فروش‌های هم‌قیمت", "فروش هم‌قیمت",
+     "چهار سفارش فروش پشت‌سرهم در کمتر از ۶۰ ثانیه و با اختلاف قیمت کمتر از ۲۰ هزار تومان.", -1,
+     "OFFER_BURST_SAME_PRICE_BUY"),
+]
+
+_RAW_B = [
+    ("BUY_STREAK_UP", "رشته خریدهای پیاپی صعودی", "رشته خرید صعودی",
+     "دست‌کم سه سفارش خرید پیاپی که قیمت‌ها در هر قدم بالاتر یا مساوی و در مجموع صعودی است.", 1,
+     "SELL_STREAK_DOWN"),
+    ("SELL_STREAK_DOWN", "رشته فروش‌های پیاپی نزولی", "رشته فروش نزولی",
+     "دست‌کم سه سفارش فروش پیاپی که قیمت‌ها در هر قدم پایین‌تر یا مساوی و در مجموع نزولی است.", -1,
+     "BUY_STREAK_UP"),
+    ("BUY_DOMINANCE_SEQ", "غلبه پیاپی خرید", "غلبه خرید",
+     "پنج سفارش خرید پیاپی بدون وقفه (فاصله هر گام حداکثر ۶۰ ثانیه).", 1,
+     "SELL_DOMINANCE_SEQ"),
+    ("SELL_DOMINANCE_SEQ", "غلبه پیاپی فروش", "غلبه فروش",
+     "پنج سفارش فروش پیاپی بدون وقفه (فاصله هر گام حداکثر ۶۰ ثانیه).", -1,
+     "BUY_DOMINANCE_SEQ"),
+    ("LEAD_SWIM_TO_PN_UP", "سبقت صعودی شنا از کاغذ فردا", "سبقت صعودی شنا",
+     "قیمت شنا جهش صعودی بزرگ زده و در ۶۰ ثانیه بعد سفارشی روی کاغذ فردا ثبت شده است.", 1,
+     "LEAD_SWIM_TO_PN_DOWN"),
+    ("LEAD_SWIM_TO_PN_DOWN", "سبقت نزولی شنا از کاغذ فردا", "سبقت نزولی شنا",
+     "قیمت شنا جهش نزولی بزرگ زده و در ۶۰ ثانیه بعد سفارشی روی کاغذ فردا ثبت شده است.", -1,
+     "LEAD_SWIM_TO_PN_UP"),
+    ("LEAD_PHYSICAL_TO_PAPER_UP", "سبقت صعودی نقدی از کاغذ فردا", "سبقت صعودی نقدی",
+     "قیمت بازار نقدی جهش صعودی بزرگ زده و در ۶۰ ثانیه بعد سفارشی روی کاغذ فردا ثبت شده است.", 1,
+     "LEAD_PHYSICAL_TO_PAPER_DOWN"),
+    ("LEAD_PHYSICAL_TO_PAPER_DOWN", "سبقت نزولی نقدی از کاغذ فردا", "سبقت نزولی نقدی",
+     "قیمت بازار نقدی جهش نزولی بزرگ زده و در ۶۰ ثانیه بعد سفارشی روی کاغذ فردا ثبت شده است.", -1,
+     "LEAD_PHYSICAL_TO_PAPER_UP"),
+    ("LEAD_TODAY_TO_TOMORROW_UP", "سبقت صعودی روز از فردا", "سبقت صعودی امروز",
+     "قیمت بازار امروز جهش صعودی بزرگ زده و در ۶۰ ثانیه بعد سفارشی روی کاغذ فردا ثبت شده است.", 1,
+     "LEAD_TODAY_TO_TOMORROW_DOWN"),
+    ("LEAD_TODAY_TO_TOMORROW_DOWN", "سبقت نزولی روز از فردا", "سبقت نزولی امروز",
+     "قیمت بازار امروز جهش نزولی بزرگ زده و در ۶۰ ثانیه بعد سفارشی روی کاغذ فردا ثبت شده است.", -1,
+     "LEAD_TODAY_TO_TOMORROW_UP"),
+    ("LEAD_REVERSE_TO_PAPER_UP", "سبقت صعودی معکوس از کاغذ فردا", "سبقت صعودی معکوس",
+     "قیمت معکوس (هم‌جنس) جهش صعودی بزرگ زده و در ۶۰ ثانیه بعد سفارشی روی کاغذ فردا ثبت شده است.", 1,
+     "LEAD_REVERSE_TO_PAPER_DOWN"),
+    ("LEAD_REVERSE_TO_PAPER_DOWN", "سبقت نزولی معکوس از کاغذ فردا", "سبقت نزولی معکوس",
+     "قیمت معکوس (هم‌جنس) جهش نزولی بزرگ زده و در ۶۰ ثانیه بعد سفارشی روی کاغذ فردا ثبت شده است.", -1,
+     "LEAD_REVERSE_TO_PAPER_UP"),
+    ("SIDE_FLIP_CHOP_BURST", "هجوم نوسان خرید و فروش", "نوسان پرتلاطم",
+     "در ۶۰ ثانیه اخیر دست‌کم ۷ سفارش با دست‌کم ۶ بار جابه‌جایی پیاپی بین خرید و فروش.", 0, None),
+]
+
+def _mk(pid, idx, family, title_fa, short_fa, desc_fa, expected_sign, partner):
+    return {
+        "id": pid,
+        "index": idx,
+        "family": family,
+        "family_fa": _FAMILY_FA[family],
+        "title_fa": title_fa,
+        "short_fa": short_fa,
+        "desc_fa": desc_fa,
+        "expected_sign": int(expected_sign),
+        "symmetric_partner": partner,
+    }
+
+
+PATTERNS = []
+
+
+def _build_patterns():
+    idx = 0
+    for (pid, title, short, desc, sign, partner) in _RAW_A:
+        PATTERNS.append(_mk(pid, idx, "MICRO", title, short, desc, sign, partner))
+        idx += 1
+    for (pid, title, short, desc, sign, partner) in _RAW_B:
+        PATTERNS.append(_mk(pid, idx, "SEQUENCE", title, short, desc, sign, partner))
+        idx += 1
+    # 15 pairwise spreads -> WIDEN / COMPRESS
+    for (a, b, name, fa) in PAIRS:
+        wid = 26 + 2 * PAIRS.index((a, b, name, fa))
+        cmp_ = wid + 1
+        PATTERNS.append(_mk(
+            f"SPREAD_{name}_WIDEN", wid, "SPREAD",
+            f"بازشدن اسپرد {fa}", "بازشدن اسپرد",
+            f"اختلاف قیمت {SUBMARKET_NAMES_FA[a]} و {SUBMARKET_NAMES_FA[b]} "
+            f"به‌طور غیرعادی بزرگ‌تر از میانگین اخیر شد.", 1,
+            f"SPREAD_{name}_COMPRESS"))
+        PATTERNS.append(_mk(
+            f"SPREAD_{name}_COMPRESS", cmp_, "SPREAD",
+            f"بسته‌شدن اسپرد {fa}", "بسته‌شدن اسپرد",
+            f"اختلاف قیمت {SUBMARKET_NAMES_FA[a]} و {SUBMARKET_NAMES_FA[b]} "
+            f"به‌طور غیرعادی کوچک‌تر از میانگین اخیر شد.", -1,
+            f"SPREAD_{name}_WIDEN"))
+    # 3 named level inversions
+    inv = [
+        ("INVERSION_PH_TOM_GE_PN_TOM", "نقد فردا گران‌تر یا مساوی کاغذ فردا", "وارونگی نقد فردا",
+         "قیمت نقدی فردا مساوی یا گران‌تر از کاغذی فردا شده؛ ساختار بازار به‌هم‌ریخته است.", 1, None),
+        ("INVERSION_PN_TOD_GE_PN_TOM", "کاغذ روز گران‌تر یا مساوی کاغذ فردا", "وارونگی کاغذ روز",
+         "قیمت کاغذی روز مساوی یا گران‌تر از کاغذی فردا شده؛ ساختار زمانی به‌هم‌ریخته است.", -1, None),
+        ("INVERSION_SWIM_LE_PN_TOM", "شنا ارزان‌تر یا مساوی کاغذ فردا", "وارونگی شنا",
+         "قیمت شنا مساوی یا ارزان‌تر از کاغذی فردا شده؛ موقعیت شنا نسبت به فردا غیرعادی است.", 1, None),
+    ]
+    for k, (pid, title, short, desc, sign, partner) in enumerate(inv):
+        PATTERNS.append(_mk(pid, 56 + k, "SPREAD", title, short, desc, sign, partner))
+
+
+_build_patterns()
+assert len(PATTERNS) == PATTERN_COUNT, f"expected 59 patterns, got {len(PATTERNS)}"
+PATTERN_BY_ID = {p["id"]: p for p in PATTERNS}
+PATTERN_INDEX = {p["id"]: p["index"] for p in PATTERNS}
+
+# ---------------------------------------------------------------------------
+# Hot scanner core (pure Python locals, no per-offer allocations)
+# ---------------------------------------------------------------------------
+_NEG = -10**12
+
+
+def _scan_core(epoch_s, submarket_id, side, price_toman,
+               want_bins, want_events, bin_seconds):
+    t_list = np.asarray(epoch_s, dtype=np.int64).tolist()
+    s_list = np.asarray(submarket_id, dtype=np.int64).tolist()
+    sd_list = np.asarray(side, dtype=np.int64).tolist()
+    p_list = np.asarray(price_toman, dtype=np.float64).tolist()
+    n = len(t_list)
+
+    # ---- bins setup ------------------------------------------------------
+    counts = None
+    bin_epochs = None
+    pn_price = pn_ep = pn_cnt = None
+    cur_bi = -1
+    cc = [0] * PATTERN_COUNT
+    cur_pn = 0
+    run_pn_px = float("nan")
+    run_pn_ep = -1
+    bs = 300
+    bin_offset = 0
+    if want_bins:
+        bs = int(bin_seconds)
+        if n:
+            min_bin = int(min(t_list)) // bs
+            bin_offset = min_bin
+            max_bin = int(max(t_list)) // bs
+            n_bins = max_bin - min_bin + 1
+            bin_epochs = (np.arange(min_bin, max_bin + 1, dtype=np.int64) * bs)
+            counts = np.zeros((n_bins, PATTERN_COUNT), dtype=np.int32)
+            pn_price = np.full(n_bins, np.nan, dtype=np.float64)
+            pn_ep = np.full(n_bins, -1, dtype=np.int64)
+            pn_cnt = np.zeros(n_bins, dtype=np.int32)
+        else:
+            bin_epochs = np.empty(0, dtype=np.int64)
+            counts = np.zeros((0, PATTERN_COUNT), dtype=np.int32)
+            pn_price = np.empty(0, dtype=np.float64)
+            pn_ep = np.empty(0, dtype=np.int64)
+            pn_cnt = np.empty(0, dtype=np.int32)
+
+    ev_i = []
+    ev_t = []
+    ev_p = []
+
+    def emit(pat, i, t):
+        cc[pat] += 1
+        if want_events:
+            ev_i.append(i)
+            ev_t.append(t)
+            ev_p.append(pat)
+
+    # ---- family A state (per submarket 0..6 x side) ----------------------
+    last_ep = [_NEG] * 14
+    last_px = [0.0] * 14
+    prev_ep = [_NEG] * 14
+    prev_px = [0.0] * 14
+
+    # latest any-side quote per submarket 0..5
+    sub_ep = [_NEG] * 6
+    sub_px = [0.0] * 6
+    # REV separate per-side
+    rev_b_ep = _NEG
+    rev_b_px = 0.0
+    rev_s_ep = _NEG
+    rev_s_px = 0.0
+
+    # lead pending step timestamps
+    pend_swim_up = pend_swim_dn = _NEG
+    pend_ph_up = pend_ph_dn = _NEG
+    pend_td_up = pend_td_dn = _NEG
+    pend_rev_up = pend_rev_dn = _NEG
+
+    # cooldowns
+    lf = [_NEG] * PATTERN_COUNT
+
+    # rolling windows
+    w15_t = deque()
+    w15_s = deque()
+    w15_buy = 0
+    w15_sell = 0
+    w60_t = deque()
+    w60_s = deque()
+    w60_flips = 0
+    # same-price consecutive run
+    rp_side = 0
+    rp_t = deque()
+    rp_p = deque()
+    # streak / dominance run
+    st_side = 0
+    st_len = 0
+    st_last_t = _NEG
+    st_t = deque()
+    st_p = deque()
+
+    # spread pair state
+    sp_n = [0] * 15
+    sp_mean = [0.0] * 15
+    sp_dev = [0.0] * 15
+    sp_cool = [_NEG] * 15
+
+    prev_valid = False
+    prev_t = _NEG
+    prev_s = 0
+    prev_sd = 0
+    prev_p = 0.0
+
+    is_tom = IS_TOMORROW
+    pairs_by_sub = PAIRS_BY_SUB
+    pair_a = PAIR_A
+    pair_b = PAIR_B
+
+    for i in range(n):
+        t = t_list[i]
+        s = s_list[i]
+        sd = sd_list[i]
+        p = p_list[i]
+        bidx = 1 if sd == 1 else 0
+
+        # ---- bin transition (before processing this offer) --------------
+        if want_bins:
+            bi = t // bs - bin_offset
+            if bi != cur_bi:
+                if cur_bi >= 0:
+                    counts[cur_bi] = cc
+                    pn_cnt[cur_bi] = cur_pn
+                    pn_price[cur_bi] = run_pn_px
+                    pn_ep[cur_bi] = run_pn_ep
+                    fill0 = cur_bi + 1
+                else:
+                    fill0 = 0
+                for l in range(fill0, bi):
+                    pn_cnt[l] = 0
+                    pn_price[l] = run_pn_px
+                    pn_ep[l] = run_pn_ep
+                cur_bi = bi
+                cc = [0] * PATTERN_COUNT
+                cur_pn = 0
+
+        # ---- Family A : microstructure (submarkets 0..4) ----------------
+        if s <= 4:
+            own_idx = s * 2 + bidx
+            opp_idx = s * 2 + (1 - bidx)
+            own_ep = last_ep[own_idx]
+            own_px = last_px[own_idx]
+            opp_ep = last_ep[opp_idx]
+            opp_px = last_px[opp_idx]
+            if t - opp_ep <= 300:
+                if sd == 1:  # incoming BUY
+                    if p > opp_px:
+                        emit(0, i, t)
+                    if -10000.0 <= p - opp_px <= 10000.0:
+                        emit(4, i, t)
+                    if t - own_ep <= 300 and own_px < p <= opp_px:
+                        emit(6, i, t)
+                else:  # incoming SELL
+                    if opp_px > p:
+                        emit(1, i, t)
+                    if -10000.0 <= opp_px - p <= 10000.0:
+                        emit(5, i, t)
+                    if t - own_ep <= 300 and opp_px <= p < own_px:
+                        emit(7, i, t)
+
+        # ---- unified back-to-back (2,3) --------------------------------
+        if (prev_valid and prev_s <= 4 and s <= 4
+                and t - prev_t <= 60 and is_tom[prev_s] == is_tom[s]):
+            if prev_sd == -1 and sd == 1 and p > prev_p:
+                emit(2, i, t)
+            elif prev_sd == 1 and sd == -1 and p < prev_p:
+                emit(3, i, t)
+
+        # ---- lead-lag step detection (uses PRIOR quote) ----------------
+        if s == 4:  # SWIM any-side <=300
+            if t - sub_ep[4] <= 300:
+                d = p - sub_px[4]
+                if d >= 50000.0:
+                    pend_swim_up = t
+                elif d <= -50000.0:
+                    pend_swim_dn = t
+        elif s == 2 or s == 3:  # PHYSICAL any-side <=300
+            if t - sub_ep[s] <= 300:
+                d = p - sub_px[s]
+                if d >= 50000.0:
+                    pend_ph_up = t
+                elif d <= -50000.0:
+                    pend_ph_dn = t
+        if s == 1 or s == 3:  # TODAY any-side <=300
+            if t - sub_ep[s] <= 300:
+                d = p - sub_px[s]
+                if d >= 50000.0:
+                    pend_td_up = t
+                elif d <= -50000.0:
+                    pend_td_dn = t
+        if s == 5:  # REV same-side <=600
+            if sd == 1:
+                rep = rev_b_ep
+                rpx = rev_b_px
+            else:
+                rep = rev_s_ep
+                rpx = rev_s_px
+            if t - rep <= 600:
+                d = p - rpx
+                if d >= 50000.0:
+                    pend_rev_up = t
+                elif d <= -50000.0:
+                    pend_rev_dn = t
+
+        # ---- lead-lag trigger on PN_TOM arrival (s == 0) ---------------
+        if s == 0:
+            if t - pend_swim_up <= 60:
+                emit(17, i, t)
+                pend_swim_up = _NEG
+            if t - pend_swim_dn <= 60:
+                emit(18, i, t)
+                pend_swim_dn = _NEG
+            if t - pend_ph_up <= 60:
+                emit(19, i, t)
+                pend_ph_up = _NEG
+            if t - pend_ph_dn <= 60:
+                emit(20, i, t)
+                pend_ph_dn = _NEG
+            if t - pend_td_up <= 60:
+                emit(21, i, t)
+                pend_td_up = _NEG
+            if t - pend_td_dn <= 60:
+                emit(22, i, t)
+                pend_td_dn = _NEG
+            if t - pend_rev_up <= 60:
+                emit(23, i, t)
+                pend_rev_up = _NEG
+            if t - pend_rev_dn <= 60:
+                emit(24, i, t)
+                pend_rev_dn = _NEG
+
+
+        # ---- state updates: family A last/prev -------------------------
+        uidx = s * 2 + bidx
+        prev_ep[uidx] = last_ep[uidx]
+        prev_px[uidx] = last_px[uidx]
+        last_ep[uidx] = t
+        last_px[uidx] = p
+
+        # ---- latest quotes per submarket / REV sides -------------------
+        if s <= 4:
+            sub_ep[s] = t
+            sub_px[s] = p
+        elif s == 5:
+            if sd == 1:
+                rev_b_ep = t
+                rev_b_px = p
+            else:
+                rev_s_ep = t
+                rev_s_px = p
+
+        # ---- Family B : streaks & dominance (13..16, s in 0..5) -------
+        if s <= 5:
+            if sd == st_side and t - st_last_t <= 60:
+                st_len += 1
+            else:
+                st_side = sd
+                st_len = 1
+                st_t.clear()
+                st_p.clear()
+            st_last_t = t
+            st_t.append(t)
+            st_p.append(p)
+            if len(st_t) > 5:
+                st_t.popleft()
+                st_p.popleft()
+            if sd == 1:
+                if st_len >= 3 and len(st_p) >= 3:
+                    a3 = st_p[-3]
+                    b3 = st_p[-2]
+                    c3 = st_p[-1]
+                    if b3 >= a3 and c3 >= b3 and c3 > a3:
+                        if t - lf[13] >= 15:
+                            lf[13] = t
+                            emit(13, i, t)
+                if st_len >= 5 and t - lf[15] >= 15:
+                    lf[15] = t
+                    emit(15, i, t)
+            else:
+                if st_len >= 3 and len(st_p) >= 3:
+                    a3 = st_p[-3]
+                    b3 = st_p[-2]
+                    c3 = st_p[-1]
+                    if b3 <= a3 and c3 <= b3 and c3 < a3:
+                        if t - lf[14] >= 15:
+                            lf[14] = t
+                            emit(14, i, t)
+                if st_len >= 5 and t - lf[16] >= 15:
+                    lf[16] = t
+                    emit(16, i, t)
+
+        # ---- Family B : side-flip chop burst (25) ---------------------
+        if w60_s and w60_s[-1] != sd:
+            w60_flips += 1
+        w60_t.append(t)
+        w60_s.append(sd)
+        while w60_t and t - w60_t[0] > 60:
+            w60_t.popleft()
+            old_s = w60_s.popleft()
+            if w60_s and w60_s[0] != old_s:
+                w60_flips -= 1
+        if len(w60_t) >= 7 and w60_flips >= 6 and t - lf[25] >= 60:
+            lf[25] = t
+            emit(25, i, t)
+
+        # ---- Family A : 15s rolling bursts (8,9,10) -------------------
+        w15_t.append(t)
+        w15_s.append(sd)
+        if sd == 1:
+            w15_buy += 1
+        else:
+            w15_sell += 1
+        while w15_t and t - w15_t[0] > 15:
+            w15_t.popleft()
+            old_s = w15_s.popleft()
+            if old_s == 1:
+                w15_buy -= 1
+            else:
+                w15_sell -= 1
+        wlen = len(w15_t)
+        if wlen >= 5:
+            if w15_buy * 4 >= wlen * 3 and t - lf[8] >= 15:
+                lf[8] = t
+                emit(8, i, t)
+            if w15_sell * 4 >= wlen * 3 and t - lf[9] >= 15:
+                lf[9] = t
+                emit(9, i, t)
+            if (wlen >= 8 and w15_buy * 10 >= wlen * 3
+                    and w15_sell * 10 >= wlen * 3 and t - lf[10] >= 15):
+                lf[10] = t
+                emit(10, i, t)
+
+        # ---- Family A : same-price consecutive bursts (11,12) ---------
+        if sd == rp_side:
+            rp_t.append(t)
+            rp_p.append(p)
+            if len(rp_t) > 4:
+                rp_t.popleft()
+                rp_p.popleft()
+        else:
+            rp_side = sd
+            rp_t.clear()
+            rp_p.clear()
+            rp_t.append(t)
+            rp_p.append(p)
+        if len(rp_t) == 4 and t - rp_t[0] <= 60:
+            mx = max(rp_p)
+            mn = min(rp_p)
+            if mx - mn <= 20000.0:
+                if sd == 1:
+                    if t - lf[11] >= 30:
+                        lf[11] = t
+                        emit(11, i, t)
+                else:
+                    if t - lf[12] >= 30:
+                        lf[12] = t
+                        emit(12, i, t)
+
+
+        # ---- Family C : 15 pairwise spreads (26..55) ------------------
+        if s <= 5:
+            for pi in pairs_by_sub[s]:
+                A = pair_a[pi]
+                B = pair_b[pi]
+                if A < 5:
+                    if t - sub_ep[A] > 600:
+                        continue
+                    pa = sub_px[A]
+                else:
+                    if t - rev_b_ep > 600 or t - rev_s_ep > 600:
+                        continue
+                    pa = 0.5 * (rev_b_px + rev_s_px)
+                if B < 5:
+                    if t - sub_ep[B] > 600:
+                        continue
+                    pb = sub_px[B]
+                else:
+                    if t - rev_b_ep > 600 or t - rev_s_ep > 600:
+                        continue
+                    pb = 0.5 * (rev_b_px + rev_s_px)
+                S = pa - pb
+                n_i = sp_n[pi]
+                if n_i >= 30:
+                    dev = sp_dev[pi]
+                    mean = sp_mean[pi]
+                    thr = 120000.0
+                    d2 = 1.75 * (dev if dev > 80000.0 else 80000.0)
+                    if d2 > thr:
+                        thr = d2
+                    diff = S - mean
+                    if diff >= thr:
+                        if t - sp_cool[pi] >= 60:
+                            sp_cool[pi] = t
+                            emit(26 + 2 * pi, i, t)
+                    elif diff <= -thr:
+                        if t - sp_cool[pi] >= 60:
+                            sp_cool[pi] = t
+                            emit(27 + 2 * pi, i, t)
+                if n_i < 30:
+                    new_n = n_i + 1
+                    old_mean = sp_mean[pi]
+                    sp_mean[pi] = old_mean + (S - old_mean) / new_n
+                    sp_dev[pi] = sp_dev[pi] + (abs(S - old_mean) - sp_dev[pi]) / new_n
+                    sp_n[pi] = new_n
+                else:
+                    old_mean = sp_mean[pi]
+                    ud = S - old_mean
+                    if ud > 2000000.0:
+                        ud = 2000000.0
+                    elif ud < -2000000.0:
+                        ud = -2000000.0
+                    sp_mean[pi] = old_mean + 0.01 * ud
+                    sp_dev[pi] = sp_dev[pi] + 0.01 * (abs(ud) - sp_dev[pi])
+                    sp_n[pi] = n_i + 1
+
+        # ---- Family C : 3 level inversions (56,57,58) -----------------
+        if s == 0 or s == 2:
+            if (t - sub_ep[2] <= 600 and t - sub_ep[0] <= 600
+                    and sub_px[2] >= sub_px[0] and t - lf[56] >= 60):
+                lf[56] = t
+                emit(56, i, t)
+        if s == 0 or s == 1:
+            if (t - sub_ep[1] <= 600 and t - sub_ep[0] <= 600
+                    and sub_px[1] >= sub_px[0] and t - lf[57] >= 60):
+                lf[57] = t
+                emit(57, i, t)
+        if s == 0 or s == 4:
+            if (t - sub_ep[4] <= 600 and t - sub_ep[0] <= 600
+                    and sub_px[4] <= sub_px[0] and t - lf[58] >= 60):
+                lf[58] = t
+                emit(58, i, t)
+
+        # ---- previous offer tracking -----------------------------------
+        prev_valid = True
+        prev_t = t
+        prev_s = s
+        prev_sd = sd
+        prev_p = p
+
+        # ---- PN_TOM tracking for bins ----------------------------------
+        if want_bins and s == 0:
+            run_pn_px = p
+            run_pn_ep = t
+            cur_pn += 1
+
+    # ---- finalize last bin ---------------------------------------------
+    if want_bins and cur_bi >= 0:
+        counts[cur_bi] = cc
+        pn_cnt[cur_bi] = cur_pn
+        pn_price[cur_bi] = run_pn_px
+        pn_ep[cur_bi] = run_pn_ep
+
+    events = None
+    if want_events:
+        if ev_i:
+            events = np.empty((len(ev_i), 3), dtype=np.int64)
+            events[:, 0] = ev_i
+            events[:, 1] = ev_t
+            events[:, 2] = ev_p
+        else:
+            events = np.empty((0, 3), dtype=np.int64)
+
+    return bin_epochs, counts, pn_price, pn_ep, pn_cnt, events
+
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+def scan_offer_stream_bins(epoch_s, seq, submarket_id, side, price_toman,
+                           bin_seconds=300):
+    """Single-pass causal scan -> per-bin pattern counts + PN_TOM track.
+
+    Returns
+    -------
+    (bin_epochs, pattern_counts_matrix, pn_tom_last_price,
+     pn_tom_last_epoch, pn_tom_count)
+    """
+    be, cnt, pnp, pne, pnc, _ = _scan_core(
+        epoch_s, submarket_id, side, price_toman,
+        want_bins=True, want_events=False, bin_seconds=bin_seconds)
+    return be, cnt, pnp, pne, pnc
+
+
+def scan_offer_stream_events(epoch_s, seq, submarket_id, side, price_toman):
+    """Single-pass causal scan -> sparse events array (m, 3).
+
+    Columns: (offer_idx, epoch_s, pattern_idx).
+    """
+    _, _, _, _, _, ev = _scan_core(
+        epoch_s, submarket_id, side, price_toman,
+        want_bins=False, want_events=True, bin_seconds=300)
+    return ev

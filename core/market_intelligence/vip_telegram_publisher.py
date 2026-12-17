@@ -68,20 +68,43 @@ from core.market_intelligence.news_intel import (
     classify_event_status,
     is_cluster_factually_verified,
 )
-from core.market_intelligence.pod_orchestrator.contracts import (
+from core.market_intelligence.v33_brain.contracts import (
     DEFAULT_POD_OUTPUT_DIR,
     TEHRAN_TZ,
     epoch_to_utc_iso,
     utc_now_iso,
 )
-from core.market_intelligence.pod_orchestrator.eval_ledger import (
-    ABSHODEH_SERIES,
-    DEFAULT_V3_EVAL_LEDGER_DB,
-    EVAL_DEADBAND_BPS,
-    HERAT_SERIES,
-    XAU_SERIES,
-    log_return_bps,
-)
+
+# V3.3 migration: the legacy ``pod_orchestrator.eval_ledger`` module was
+# retired.  The VIP publisher keeps its own canonical series names, dead-bands,
+# log-return helper and a default ledger path under the v3.3 data directory
+# (which does not exist yet, so ``compute_eval_track_record`` reports
+# ``available: False`` without failing any news/macro/market cycle).
+ABSHODEH_SERIES = "ABSHODEH_PAPER_TOMORROW"
+HERAT_SERIES = "HERAT_PAPER_TOMORROW"
+XAU_SERIES = "XAUUSD"
+EVAL_DEADBAND_BPS: dict[str, dict[str, float]] = {
+    ABSHODEH_SERIES: {"30m": 10.0, "60m": 15.0, "120m": 20.0, "240m": 25.0},
+    HERAT_SERIES: {"30m": 10.0, "60m": 15.0, "120m": 20.0, "240m": 25.0},
+    XAU_SERIES: {"30m": 8.0, "60m": 12.0, "240m": 25.0},
+}
+DEFAULT_V3_EVAL_LEDGER_DB = DEFAULT_POD_OUTPUT_DIR / "v33_eval_ledger.sqlite3"
+
+
+def log_return_bps(origin_price: float, target_price: float) -> float | None:
+    """Exact log return in bps, ``None`` when either price is not finite/positive."""
+
+    try:
+        origin = float(origin_price)
+        target = float(target_price)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(origin) and math.isfinite(target)):
+        return None
+    if origin <= 0.0 or target <= 0.0:
+        return None
+    return 10_000.0 * math.log(target / origin)
+
 
 VIP_TELEGRAM_SCHEMA_VERSION = "v3_vip_telegram_v1"
 DEFAULT_VIP_TELEGRAM_LATEST_JSON = (
@@ -2198,7 +2221,7 @@ def run_vip_telegram_cycle(
     news_db_path: Path | str = DEFAULT_NEWS_DB,
     macro_calendar_db_path: Path | str = DEFAULT_MACRO_CALENDAR_DB,
     macro_calendar_json_path: Path | str = DEFAULT_MACRO_CALENDAR_LATEST_JSON,
-    eval_ledger_db_path: Path | str = DEFAULT_V3_EVAL_LEDGER_DB,
+    eval_ledger_db_path: Path | str | None = DEFAULT_V3_EVAL_LEDGER_DB,
     ohlcv_db_path: Path | str = DEFAULT_OHLCV_DB,
     master_brain_4a_json_path: Path | str = DEFAULT_MASTER_BRAIN_4A_JSON,
     master_brain_4b_json_path: Path | str = DEFAULT_MASTER_BRAIN_4B_JSON,

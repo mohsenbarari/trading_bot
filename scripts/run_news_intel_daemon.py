@@ -20,8 +20,6 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from core.market_intelligence.macro_calendar_engine import (  # noqa: E402
-    DEFAULT_MACRO_CALENDAR_DB,
-    DEFAULT_MACRO_CALENDAR_LATEST_JSON,
     run_event_clock_sniper_poll,
     run_macro_calendar_cycle,
 )
@@ -29,37 +27,23 @@ from core.market_intelligence.news_intel import (  # noqa: E402
     DEFAULT_DAILY_CALL_CAP,
     DEFAULT_MACRO_SIDECAR,
     DEFAULT_MAX_CALLS_PER_CYCLE,
-    DEFAULT_NEWS_DB,
-    DEFAULT_NEWS_ENV_PATH,
-    DEFAULT_NEWS_LATEST_JSON,
     DEFAULT_OHLCV_DB,
-    _atomic_write_json,
     build_news_dashboard_summary,
     run_news_intel_cycle,
 )
 from core.market_intelligence.news_telegram_publisher import (  # noqa: E402
     publish_pending_telegram_alerts,
 )
-from core.market_intelligence.vip_telegram_publisher import (  # noqa: E402
+from core.market_intelligence.v33_brain.contracts import (  # noqa: E402
+    DEFAULT_MACRO_CALENDAR_DB,
+    DEFAULT_MACRO_CALENDAR_LATEST_JSON,
+    DEFAULT_NEWS_DB,
+    DEFAULT_NEWS_ENV_PATH,
+    DEFAULT_NEWS_LATEST_JSON,
     DEFAULT_VIP_TELEGRAM_LATEST_JSON,
+)
+from core.market_intelligence.vip_telegram_publisher import (  # noqa: E402
     run_vip_telegram_cycle,
-)
-from core.market_intelligence.pod_orchestrator.contracts import (  # noqa: E402
-    DEFAULT_SCENARIO_LEDGER_DB,
-)
-from core.market_intelligence.shadow_bubble_herat_predictor import (  # noqa: E402
-    DEFAULT_SHADOW_BUBBLE_DB,
-)
-from core.market_intelligence.weekly_post_mortem import (  # noqa: E402
-    DEFAULT_POSTMORTEM_LATEST_JSON,
-    run_weekly_post_mortem_cycle,
-)
-from core.market_intelligence.xau_cloud_strategist import (  # noqa: E402
-    DEFAULT_TA_SHADOW_SNAPSHOT,
-    DEFAULT_XAU_LATEST_JSON,
-    XAU_NEON_DAILY_CAP,
-    run_xau_strategist_cycle,
-    settle_xau_strategist_outcomes,
 )
 
 
@@ -94,28 +78,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--sidecar-path", default=str(DEFAULT_MACRO_SIDECAR))
     parser.add_argument("--daily-cap", type=int, default=DEFAULT_DAILY_CALL_CAP)
     parser.add_argument("--max-calls", type=int, default=DEFAULT_MAX_CALLS_PER_CYCLE)
-    parser.add_argument("--xau-latest-json", default=str(DEFAULT_XAU_LATEST_JSON))
-    parser.add_argument("--ta-snapshot", default=str(DEFAULT_TA_SHADOW_SNAPSHOT))
-    parser.add_argument("--xau-daily-cap", type=int, default=XAU_NEON_DAILY_CAP)
-    parser.add_argument("--force-xau-neon", action="store_true", help="Force Gemini 4 Neon XAU strategist run now")
-    parser.add_argument("--skip-xau-neon", action="store_true", help="Skip Gemini 4 Neon XAU strategist run")
     parser.add_argument("--skip-telegram", action="store_true", help="Skip Telegram channel publishing")
-    parser.add_argument(
-        "--run-postmortem",
-        action="store_true",
-        help="Force the gemini-4-hydrogen weekly post-mortem now",
-    )
-    parser.add_argument(
-        "--skip-postmortem",
-        action="store_true",
-        help="Skip the weekly post-mortem run",
-    )
-    parser.add_argument(
-        "--postmortem-latest-json",
-        default=str(DEFAULT_POSTMORTEM_LATEST_JSON),
-    )
-    parser.add_argument("--scenario-db", default=str(DEFAULT_SCENARIO_LEDGER_DB))
-    parser.add_argument("--shadow-db", default=str(DEFAULT_SHADOW_BUBBLE_DB))
     parser.add_argument(
         "--skip-macro-calendar",
         action="store_true",
@@ -219,50 +182,12 @@ def main(argv: list[str] | None = None) -> int:
         daily_call_cap=int(args.daily_cap),
         max_calls_per_cycle=int(args.max_calls),
     )
-    xau_cycle: dict[str, object] = {"status": "SKIPPED"}
     tg_cycle: dict[str, object] = {"status": "SKIPPED"}
-    if analyze and not args.skip_xau_neon:
-        xau_dash = run_xau_strategist_cycle(
-            db_path=args.news_db,
-            latest_json_path=args.xau_latest_json,
-            env_path=args.env_path,
-            ohlcv_db_path=args.ohlcv_db,
-            ta_snapshot_path=args.ta_snapshot,
-            sidecar_path=args.sidecar_path,
-            force=bool(args.force_xau_neon),
-            daily_cap=int(args.xau_daily_cap),
-        )
-        xau_cycle = dict(xau_dash.get("last_cycle") or {})
-        summary = build_news_dashboard_summary(args.news_db)
-        _atomic_write_json(args.latest_json, summary)
-    elif settle:
-        settled_xau = settle_xau_strategist_outcomes(
-            args.news_db, ohlcv_db_path=args.ohlcv_db
-        )
-        xau_cycle = {"status": "SETTLE_ONLY", "settled": settled_xau}
 
     if analyze and not args.skip_telegram:
         tg_cycle = publish_pending_telegram_alerts(
             args.news_db, env_path=args.env_path, ohlcv_db_path=args.ohlcv_db
         )
-
-    # ---- Phase 3B: weekly post-mortem (`models/gemini-4-hydrogen`) ---------
-    # Runs at the very end, never on `--scrape-only`/`--settle-only`, and always
-    # fail-open: a missing key, spent budget or HTTP error degrades the report.
-    postmortem_cycle: dict[str, object] = {"status": "SKIPPED"}
-    if not args.skip_postmortem and not (args.scrape_only or args.settle_only):
-        try:
-            postmortem_summary = run_weekly_post_mortem_cycle(
-                news_db_path=args.news_db,
-                scenario_db_path=args.scenario_db,
-                shadow_db_path=args.shadow_db,
-                latest_json_path=args.postmortem_latest_json,
-                env_path=args.env_path,
-                force=bool(args.run_postmortem),
-            )
-            postmortem_cycle = dict(postmortem_summary.get("last_cycle") or {})
-        except Exception as exc:  # noqa: BLE001 - post-mortem must never break a run
-            postmortem_cycle = {"status": f"ERROR:{type(exc).__name__}"}
 
     # ---- Phase 0B: 35-day macro calendar / equity watch / event clock -------
     # Fail-open and strictly isolated: writes only macro_calendar.sqlite3 and
@@ -316,10 +241,8 @@ def main(argv: list[str] | None = None) -> int:
     compact = {
         "available": summary.get("available"),
         "last_cycle": summary.get("last_cycle"),
-        "xau_strategist_cycle": xau_cycle,
         "telegram_cycle": tg_cycle,
         "vip_telegram_cycle": vip_tg_cycle,
-        "postmortem_cycle": postmortem_cycle,
         "macro_calendar_cycle": macro_cycle,
         "counts": summary.get("counts"),
         "budget": summary.get("budget"),

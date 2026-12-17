@@ -18,7 +18,6 @@ from typing import Callable, Mapping
 from .coin_rate_engine import COIN_RATE_ENGINE_VERSION
 from .market_snapshot import build_market_snapshot
 from .market_store import connect_market_store_read_only, verify_market_store_read_only
-from .private_gold_live_intelligence import LivePrivateGoldIntelligencePublisher
 from .private_market_transport import (
     SNAPSHOT_PATH,
     MarketTransportError,
@@ -806,25 +805,14 @@ def run_coin_estimator_service(
             "/var/lib/market-data/snapshots/latest-estimator-snapshot.json",
         )
     )
-    private_gold_publisher: LivePrivateGoldIntelligencePublisher | None = None
+    # Legacy V2 private-gold sidecar was retired in the V3.3 migration; the
+    # health document keeps an explicit MIGRATED_TO_V33 status with the same
+    # JSON schema so downstream readers never error.
     private_gold_status: dict[str, object] = {
         "enabled": False,
-        "status": "NOT_STARTED",
-        "reason": None,
+        "status": "MIGRATED_TO_V33",
+        "reason": "legacy_v2_removed",
     }
-    try:
-        private_gold_publisher = (
-            LivePrivateGoldIntelligencePublisher.from_environment(
-                state_directory=state_directory,
-                snapshot_output_path=snapshot_output_path,
-            )
-        )
-    except Exception as exc:  # noqa: BLE001 - the sidecar is strictly optional
-        private_gold_status = {
-            "enabled": False,
-            "status": "INIT_FAILED",
-            "reason": type(exc).__name__,
-        }
     while not stop.is_set():
         cycle_started = time.monotonic()
         output_path = snapshot_output_path
@@ -849,17 +837,6 @@ def run_coin_estimator_service(
                     feed_mode=feed_mode,
                     run_compaction=do_compact,
                 )
-        if private_gold_publisher is not None:
-            # Bounded to one refresh every 60s and completely fail-open: a
-            # sidecar problem must never raise or delay snapshot publication.
-            try:
-                private_gold_status = private_gold_publisher.refresh()
-            except Exception as exc:  # noqa: BLE001 - never propagate
-                private_gold_status = {
-                    "enabled": True,
-                    "status": "ERROR",
-                    "reason": type(exc).__name__,
-                }
         atomic_json_write(
             state_directory / "health.json",
             {

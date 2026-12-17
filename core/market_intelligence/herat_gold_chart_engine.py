@@ -34,14 +34,10 @@ from typing import Any, Callable, Mapping, Sequence
 from core.market_intelligence.macro_event_intelligence import tehran_datetime_fields
 
 
-try:  # The factor module is stdlib-only; the fallback keeps this module standalone.
-    from core.market_intelligence.private_gold_factor_features import (
-        MESGHAL_705_FINE_GRAMS as _MESGHAL_FINE_GRAMS,
-        TROY_OUNCE_GRAMS as _TROY_OUNCE_GRAMS,
-    )
-except ImportError:  # pragma: no cover - defensive, the import above always works
-    _TROY_OUNCE_GRAMS = 31.1034768
-    _MESGHAL_FINE_GRAMS = 4.6083 * 0.705
+from core.market_intelligence.v33_brain.contracts import (
+    MESGHAL_705_FINE_GRAMS as _MESGHAL_FINE_GRAMS,
+    TROY_OUNCE_GRAMS as _TROY_OUNCE_GRAMS,
+)
 
 
 logger = logging.getLogger(__name__)

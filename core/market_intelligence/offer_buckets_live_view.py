@@ -2,9 +2,9 @@
 
 Reads ``PRIVATE_GOLD_CHANNEL`` melted-gold observations strictly read-only from
 ``market.sqlite3`` over a bounded indexed window, classifies every row through
-``pod_v32.offer_intake.OfferIntake`` (plus upstream quality gates), tracks live
+``v33_brain.offer_intake.OfferIntake`` (plus upstream quality gates), tracks live
 3x3 buyer-vs-seller relations on ``PRIMARY`` offers with
-``pod_v32.offer_relations.OfferRelationTracker``, and renders a self-contained
+``v33_brain.offer_relations.OfferRelationTracker``, and renders a self-contained
 plain-Persian RTL live HTML dashboard.
 """
 
@@ -22,12 +22,12 @@ import time
 from typing import Any, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
-from core.market_intelligence.pod_v32.offer_intake import (
+from core.market_intelligence.v33_brain.offer_intake import (
     DISPOSITIONS,
     OfferIntake,
     QuoteDelivery,
 )
-from core.market_intelligence.pod_v32.offer_relations import (
+from core.market_intelligence.v33_brain.offer_relations import (
     OfferRelationQuote,
     OfferRelationTracker,
 )

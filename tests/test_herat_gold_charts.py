@@ -1818,55 +1818,6 @@ class _ChartsDashboardCase(ChartEngineTestCase):
 class DashboardChartsTabRenderingTests(_ChartsDashboardCase):
     """Tab 3 markup, visibility states, and the inline studio assets."""
 
-    def test_gold_page_displays_the_saved_research_forecasts(self) -> None:
-        report_path = self.path(self.live_server.PRIVATE_GOLD_RESEARCH_REPORT_FILENAME)
-        document = {
-            "schema_version": "private-gold-research-report-v1",
-            "target": {
-                "instrument": "PRIVATE_MELTED_GOLD",
-                "price_unit": "TOMAN_PER_MESGHAL_750",
-                "market_inputs": ["offers", "quotes"],
-            },
-            "provenance": {
-                "synthetic_controlled_data": False,
-                "raw_export": "private-source-file.jsonl",
-            },
-            "predictions": [
-                {"lane": lane, "horizon": "15m", "origin_epoch": int(self.now.timestamp()),
-                 "status": status, "forecast_model": "persistence", "predicted_price_toman": 96_300_000}
-                for lane, status in (
-                    ("market", "OK"), ("news", "NO_NEWS_SUPPLIED"), ("combined", "MARKET_FALLBACK"),
-                )
-            ],
-        }
-        report_path.write_text(json.dumps(document), encoding="utf-8")
-        handler = self.handler()
-        handler.path = "/estimate/gold-intelligence"
-        handler.do_GET()
-        page = handler.wfile.getvalue().decode("utf-8")
-        research = page.split('id="private-gold-research"')[1].split("</section>")[0]
-        self.assertIn("آزمون پژوهشی سه‌مسیره", research)
-        self.assertIn("این بخش پیش‌بینی زنده نیست", research)
-        self.assertIn("آرشیو خبری در دسترس نیست", research)
-        self.assertIn("جایگزین بازار", research)
-        self.assertIn("مبنای قیمت ثابت", research)
-        self.assertEqual(research.count("۹۶,۳۰۰,۰۰۰"), 2)
-        self.assertNotIn("private-source-file.jsonl", page)
-
-        document["provenance"]["synthetic_controlled_data"] = True
-        report_path.write_text(json.dumps(document), encoding="utf-8")
-        handler = self.handler()
-        handler.path = "/estimate/gold-intelligence"
-        handler.do_GET()
-        page = handler.wfile.getvalue().decode("utf-8")
-        self.assertNotIn('id="private-gold-research"', page)
-        self.assertIn("پیش‌بینی قیمت آب‌شده · کاغذ فردا", page)
-
-        document["provenance"]["synthetic_controlled_data"] = False
-        del document["target"]["market_inputs"]
-        report_path.write_text(json.dumps(document), encoding="utf-8")
-        self.assertIsNone(self.live_server.load_research_display(report_path))
-
     def test_unprefixed_tab_links_redirect_to_the_private_prefix(self) -> None:
         for short, full in (
             ("/gold-intelligence", "/estimate/gold-intelligence"),

@@ -1136,45 +1136,26 @@ class DashboardMacroRenderingTests(_WorkspaceTempDir):
         self.assertNotIn("macro_event_intelligence", self._overlay())
 
 
-    def test_gold_center_renders_calibration_and_driver_impacts(self) -> None:
+    def test_gold_center_renders_v33_transition_panel(self) -> None:
         self._write_sidecars()
         projected = self._overlay()
         panel = self.live_server.render_private_gold_intelligence_panel(
             projected["private_gold_intelligence"]
         )
         self.assertIn('id="melted-gold-center"', panel)
-        self.assertIn("پیش‌بینی قیمت آب‌شده · کاغذ فردا", panel)
-        self.assertIn("خودتنظیمی مدل: کالیبره و پایدار", panel)
-        self.assertIn("mg-chip-ok", panel)
-        self.assertIn("آخرین قیمت کانال · کاغذ فردا", panel)
-        self.assertIn("۵۰,۱۰۵,۰۰۰", panel)
-        self.assertIn("۵۰,۲۳۵,۰۰۰", panel)
-        self.assertIn("پایین‌تر از ارزش منصفانه است", panel)
-        for label in (
-            "۱۵ دقیقهٔ آینده",
-            "۲ ساعت آینده",
-            "۲۴ ساعت آینده",
-            "۷ روز آینده",
-        ):
-            self.assertIn(label, panel)
-        # Section 6 replaces the retired calibration chips, in Toman.
-        self.assertIn("اعتبار مدل", panel)
-        self.assertIn("<td>۲۴</td>", panel)
-        self.assertIn("<td>۱۸</td>", panel)
-        self.assertIn("<td>۶</td>", panel)
-        self.assertIn("≈ ۶۳,۰۰۰ تومان", panel)
-        self.assertIn("+۶,۰۰۰", panel)
-        self.assertNotIn("کالیبراسیون آنلاین خودکار", panel)
-        self.assertNotIn(" bps", panel)
-        # Driver impacts carry the Toman value and the tone classes.
-        self.assertIn("شکاف تتر به دلار هرات", panel)
-        self.assertIn("+۳۹,۰۰۰", panel)
-        self.assertIn("-۲۴,۰۰۰", panel)
-        self.assertIn("mg-drv-up", panel)
-        self.assertIn("mg-drv-down", panel)
-        self.assertIn("minmax(230px, 1fr)", self.live_server.render_page(
+        self.assertIn("هوش مصنوعی آب‌شده — در حال اتصال به مغز مرکزی V3.3", panel)
+        self.assertIn(
+            "مدل‌های قدیمی و موازی حذف شدند؛ ساختار یکپارچهٔ ۳ میز هرات، آب‌شده و اونس "
+            "V3.3 به‌عنوان مدل اصلی جایگزین می‌شود.",
+            panel,
+        )
+        self.assertNotIn("mg-drv-up", panel)
+        self.assertNotIn("mg-drv-down", panel)
+        page = self.live_server.render_page(
             projected, estimate_fragment=False
-        ).decode("utf-8"))
+        ).decode("utf-8")
+        self.assertIn("minmax(230px, 1fr)", page)
+        self.assertIn('id="melted-gold-center"', page)
 
     def test_macro_panel_renders_both_steps_calendar_and_news(self) -> None:
         self._write_sidecars()

@@ -113,31 +113,10 @@ from core.market_intelligence.market_contracts import derive_event_key  # noqa: 
 from core.market_intelligence.private_pipeline_contracts import (  # noqa: E402
     EstimatorSnapshotV2,
 )
-from core.market_intelligence.private_gold_live_intelligence import (  # noqa: E402
-    SIDECAR_FILENAME as PRIVATE_GOLD_INTELLIGENCE_SIDECAR_FILENAME,
-)
-from core.market_intelligence.melted_gold_dashboard_view import (  # noqa: E402
-    MELTED_GOLD_VIEW_CSS,
-    MELTED_GOLD_VIEW_JS,
-    render_melted_gold_forecast_center,
-)
-from core.market_intelligence.private_gold_research_display import (  # noqa: E402
-    BUBBLE_REPORT_FILENAME as PRIVATE_GOLD_BUBBLE_REPORT_FILENAME,
-    REPORT_FILENAME as PRIVATE_GOLD_RESEARCH_REPORT_FILENAME,
-    load_bubble_display,
-    load_research_display,
-)
-from core.market_intelligence.bubble_shadow_dashboard_reader import (  # noqa: E402
-    build_bubble_shadow_timeline_document,
-    load_bubble_shadow_tab_pills,
-    load_ta_sr_overlay_for_series,
-)
-from core.market_intelligence.pod_dashboard_reader import (  # noqa: E402
-    load_pod_scenarios_payload,
-)
-from core.market_intelligence.pod_dashboard_html import (  # noqa: E402
-    render_pod_scenarios_page,
-)
+# V3.3 migration: the legacy private-gold/melted-gold/bubble-shadow/pod
+# dashboard modules were retired.  Only the operator sidecar loader below
+# survives so the existing snapshot overlay keeps its additive panel data.
+PRIVATE_GOLD_INTELLIGENCE_SIDECAR_FILENAME = "latest-private-gold-intelligence.json"
 from core.market_intelligence.offer_buckets_live_view import (  # noqa: E402
     load_offer_buckets_live_payload,
     render_offer_buckets_live_page,
@@ -1461,12 +1440,6 @@ class StateStore:
                 current,
                 snapshot_path=self._primary_snapshot_path,
             )
-        research = load_research_display(RUNTIME_ROOT / PRIVATE_GOLD_RESEARCH_REPORT_FILENAME)
-        if research is not None:
-            current["private_gold_research"] = research
-        bubble = load_bubble_display(RUNTIME_ROOT / PRIVATE_GOLD_BUBBLE_REPORT_FILENAME)
-        if bubble is not None:
-            current["private_gold_bubble_research"] = bubble
         return current
 
 
@@ -4156,10 +4129,70 @@ def _gold_intel_signed(value: object, *, decimals: int = 1) -> str:
     return body
 
 
-def render_private_gold_intelligence_panel(intel: object) -> str:
-    """Compatibility wrapper: the Stage 6 melted-gold forecast center."""
+V33_GOLD_TRANSITION_PANEL_HTML = (
+    '<section id="melted-gold-center" class="mg-root" aria-labelledby="mg-title">'
+    '<div class="mg-transition-grid">'
+    "<h2 id='mg-title'>هوش مصنوعی آب‌شده — در حال اتصال به مغز مرکزی V3.3</h2>"
+    "<p>مدل‌های قدیمی و موازی حذف شدند؛ ساختار یکپارچهٔ ۳ میز هرات، آب‌شده و اونس V3.3 "
+    "به‌عنوان مدل اصلی جایگزین می‌شود.</p>"
+    "</div>"
+    "</section>"
+)
 
-    return render_melted_gold_forecast_center(intel, None)
+# Local styles for the V3.3 transition panel; scoped to ``.mg-root`` so the
+# legacy melted-gold styling can be retired with its module.
+V33_GOLD_VIEW_CSS = """
+.mg-root {
+  display: block;
+  margin: 0 0 18px;
+  padding: 20px;
+  border: 1px solid var(--border-gold, rgba(245, 158, 11, 0.35));
+  border-radius: 18px;
+  background: var(--bg-card, #141f36);
+  color: var(--text-main, #f8fafc);
+}
+.mg-root .mg-transition-grid {
+  display: grid;
+  gap: 10px;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+}
+.mg-root h2 { margin: 0; font-size: 1.05rem; }
+.mg-root p { margin: 0; color: var(--text-sub, #94a3b8); line-height: 1.9; }
+"""
+V33_GOLD_VIEW_JS = ""
+
+
+def render_v33_gold_transition_panel() -> str:
+    """Lightweight RTL Persian V3.3 transition status panel."""
+
+    return V33_GOLD_TRANSITION_PANEL_HTML
+
+
+def render_v33_pod_scenarios_status_page(*, home_url: str = "/bubble-shadow") -> bytes:
+    """Standalone RTL HTML page for the retired pod-scenarios route."""
+
+    return (
+        "<!doctype html><html lang=\"fa\" dir=\"rtl\"><head><meta charset=\"utf-8\">"
+        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+        "<title>اتاق فرمان پادها و سناریوها — انتقال به V3.3</title>"
+        "<style>body{margin:0;background:#0b1329;color:#f8fafc;"
+        "font-family:Vazirmatn,Tahoma,sans-serif;line-height:2}"
+        ".wrap{width:min(960px,94%);margin:40px auto}"
+        "section{padding:20px;border:1px solid rgba(245,158,11,.35);"
+        "border-radius:18px;background:#141f36}"
+        "a{color:#f59e0b;text-decoration:none}</style></head><body><main class=\"wrap\">"
+        f"<p><a href=\"{html.escape(home_url)}\">بازگشت به تایم‌لاین حباب</a></p>"
+        "<section><h2>هوش مصنوعی آب‌شده — در حال اتصال به مغز مرکزی V3.3</h2>"
+        "<p>مدل‌های قدیمی و موازی حذف شدند؛ ساختار یکپارچهٔ ۳ میز هرات، آب‌شده و اونس "
+        "V3.3 به‌عنوان مدل اصلی جایگزین می‌شود.</p></section>"
+        "</main></body></html>"
+    ).encode("utf-8")
+
+
+def render_private_gold_intelligence_panel(intel: object) -> str:
+    """Compatibility wrapper: the V3.3 transition status panel."""
+
+    return render_v33_gold_transition_panel()
 
 
 MACRO_BIAS_CLASS = {
@@ -5001,49 +5034,13 @@ BUBBLE_SHADOW_WORKSPACE_META_FA = (
 def _render_workspace_bubble_shadow_pills(
     ledger_path: Path | None = None,
 ) -> str:
-    summary = load_bubble_shadow_tab_pills(ledger_path)
-    if not summary or not summary.get("available"):
-        return (
-            "<span class='workspace-tab-pills'>"
-            "<span class='workspace-pill'>آزمایشگاهی · خواندنی</span>"
-            "</span>"
-        )
-    pills = [
-        "<span class='workspace-pill'>حباب ۳۰د بعدی: "
-        f"{_gold_intel_toman(summary.get('pred_bubble_toman'))} تومان</span>",
-        f"<span class='workspace-pill'>۴۸ ساعته: {int(summary.get('matured_48h') or 0)} تسویه</span>",
-    ]
-    return f"<span class='workspace-tab-pills'>{''.join(pills)}</span>"
-
-
-def _derive_offer_rent_time_v2_path(bubble_shadow_path: str) -> str:
-    """Derive the prefix-preserving /offer-rent-time-v2-10d link from bubble_shadow_path."""
-
-    cleaned = (bubble_shadow_path or "").rstrip("/")
-    if cleaned.endswith("/bubble-shadow"):
-        prefix = cleaned[: -len("/bubble-shadow")]
-        return (prefix or "") + "/offer-rent-time-v2-10d"
-    return "/offer-rent-time-v2-10d"
-
-
-def _derive_offer_rent_time_v3_gpu_path(bubble_shadow_path: str) -> str:
-    """Derive the prefix-preserving /offer-rent-time-v3-gpu-10d link from bubble_shadow_path."""
-
-    cleaned = (bubble_shadow_path or "").rstrip("/")
-    if cleaned.endswith("/bubble-shadow"):
-        prefix = cleaned[: -len("/bubble-shadow")]
-        return (prefix or "") + "/offer-rent-time-v3-gpu-10d"
-    return "/offer-rent-time-v3-gpu-10d"
-
-
-def _derive_herat_ta_v2_path(bubble_shadow_path: str) -> str:
-    """Derive the prefix-preserving /herat-ta-v2-10d link from bubble_shadow_path."""
-
-    cleaned = (bubble_shadow_path or "").rstrip("/")
-    if cleaned.endswith("/bubble-shadow"):
-        prefix = cleaned[: -len("/bubble-shadow")]
-        return (prefix or "") + "/herat-ta-v2-10d"
-    return "/herat-ta-v2-10d"
+    # V3.3 migration: the legacy bubble-shadow ledger reader was retired; the
+    # tab keeps its static status pill without touching legacy databases.
+    return (
+        "<span class='workspace-tab-pills'>"
+        "<span class='workspace-pill'>V3.3 در حال اتصال</span>"
+        "</span>"
+    )
 
 
 def _derive_pod_scenarios_path(bubble_shadow_path: str) -> str:
@@ -5060,381 +5057,27 @@ def render_bubble_shadow_panel(
     *,
     bubble_shadow_path: str = "/bubble-shadow",
     bubble_shadow_data_path: str = "/bubble-shadow/data.json",
-    offer_rent_time_v2_path: str | None = None,
-    offer_rent_time_v3_gpu_path: str | None = None,
-    herat_ta_v2_path: str | None = None,
     autostart: bool = False,
 ) -> str:
-    """Render the HTML shell for the read-only 48h Bubble Shadow timeline tab."""
+    """Render the V3.3 transition shell for the Bubble Shadow workspace tab."""
 
-    resolved_v2_path = offer_rent_time_v2_path or _derive_offer_rent_time_v2_path(
-        bubble_shadow_path
-    )
-    resolved_v3_gpu_path = (
-        offer_rent_time_v3_gpu_path
-        or _derive_offer_rent_time_v3_gpu_path(bubble_shadow_path)
-    )
-    resolved_herat_ta_v2_path = (
-        herat_ta_v2_path or _derive_herat_ta_v2_path(bubble_shadow_path)
-    )
     resolved_pod_scenarios_path = _derive_pod_scenarios_path(bubble_shadow_path)
     return (
         f'<section id="bubble-shadow-studio" class="bs-shell"'
         f' data-bubble-shadow-path="{html.escape(bubble_shadow_path)}"'
         f' data-bubble-shadow-data-path="{html.escape(bubble_shadow_data_path)}"'
         f' data-bubble-shadow-autostart="{"1" if autostart else "0"}"'
-        ' aria-label="تایم‌لاین ۴۸ ساعته پیش‌بینی حباب Shadow">'
+        ' aria-label="وضعیت انتقال آزمایشگاه حباب به V3.3">'
         '  <div class="bs-banner surface-panel">'
         '    <div>'
-        '      <span class="section-kicker">آزمایشگاه حباب Phase 2C · ۱۰۰٪ خواندنی (بدون اثر بر ربات تولید)</span>'
-        '      <h2 id="bs-timeline-heading">تایم‌لاین ۲ روزه (۴۸ ساعت): مقایسه هم‌زمان تمام مدل‌ها در کنار قیمت واقعی</h2>'
+        '      <span class="section-kicker">آزمایشگاه حباب · انتقال به مغز مرکزی V3.3</span>'
+        '      <h2 id="bs-timeline-heading">هوش مصنوعی آب‌شده — در حال اتصال به مغز مرکزی V3.3</h2>'
+        '      <p>مدل‌های قدیمی و موازی حذف شدند؛ ساختار یکپارچهٔ ۳ میز هرات، آب‌شده و اونس V3.3 به‌عنوان مدل اصلی جایگزین می‌شود.</p>'
         '    </div>'
         '    <div class="bs-banner-meta">'
-        '      <span class="bs-badge bs-badge-iso" id="bs-bundle-pill">باندل فعال: در حال بارگذاری...</span>'
-        '      <span class="bs-badge" id="bs-promo-pill">وضعیت: پایش زنده</span>'
-        '      <span class="bs-badge" id="bs-sync-pill">آخرین تیک: —</span>'
-        f'      <a class="bs-btn bs-btn-v2-link" id="bs-v2-10d-link" href="{html.escape(resolved_v2_path)}" target="_blank" rel="noopener">مقایسه ۱۰روزه همه ۲۲ مدل (با RentTime V2) ↗</a>'
-        f'      <a class="bs-btn bs-btn-v2-link" id="bs-v3-gpu-10d-link" href="{html.escape(resolved_v3_gpu_path)}" target="_blank" rel="noopener">مقایسه GPU در برابر CPU (۱۰روزه) ↗</a>'
-        f'      <a class="bs-btn bs-btn-v2-link" id="bs-herat-ta-v2-10d-link" href="{html.escape(resolved_herat_ta_v2_path)}" target="_blank" rel="noopener">الگوهای هرات + تکنیکال V2 (۱۰روزه) ↗</a>'
         f'      <a class="bs-btn bs-btn-v2-link" id="bs-pod-scenarios-link" href="{html.escape(resolved_pod_scenarios_path)}" target="_blank" rel="noopener">اتاق فرمان پادها و سناریوها ↗</a>'
         '    </div>'
         '  </div>'
-        '  <section class="bs-comp-panel surface-panel" id="bs-complementary-panel" hidden>'
-        '    <div class="bs-comp-head">'
-        '      <div>'
-        '        <span class="section-kicker">خروجی نهایی ترکیبی (پیشنهادی)</span>'
-        '        <h3>موتور مکمل Shadow · ترکیب حباب با تحلیل تکنیکال هرات و اونس</h3>'
-        '        <p class="bs-comp-subtitle">جمع‌بندی نهایی قیمت هدف آب‌شده از هر دو موتور سایه (فقط-خواندنی؛ افق‌های ۶۰ دقیقه و ۴ ساعت)</p>'
-        '      </div>'
-        '      <span class="bs-badge bs-badge-iso" id="bs-comp-updated">در حال بارگذاری...</span>'
-        '    </div>'
-        '    <div class="bs-comp-joint-cards" id="bs-comp-joint-cards"></div>'
-        '    <div class="bs-comp-scoreboard" id="bs-comp-scoreboard"></div>'
-        '  </section>'
-        '  <div class="bs-toolbar surface-panel">'
-        '    <div class="bs-tool-group">'
-        '      <span class="bs-tool-label">افق پیش‌بینی:</span>'
-        '      <div class="bs-btn-row" id="bs-horizon-btns">'
-        '        <button type="button" class="bs-btn" data-bs-horizon="30m">۳۰ دقیقه</button>'
-        '        <button type="button" class="bs-btn" data-bs-horizon="45m">۴۵ دقیقه</button>'
-        '        <button type="button" class="bs-btn is-active" data-bs-horizon="60m">۶۰ دقیقه <i class="bs-horizon-joint" title="دارای خروجی ترکیبی"></i></button>'
-        '        <button type="button" class="bs-btn" data-bs-horizon="90m">۹۰ دقیقه</button>'
-        '        <button type="button" class="bs-btn" data-bs-horizon="120m">۲ ساعت</button>'
-        '        <button type="button" class="bs-btn" data-bs-horizon="240m">۴ ساعت <i class="bs-horizon-joint" title="دارای خروجی ترکیبی"></i></button>'
-        '        <button type="button" class="bs-btn" data-bs-horizon="300m">۵ ساعت</button>'
-        '      </div>'
-        '    </div>'
-        '    <div class="bs-tool-group">'
-        '      <span class="bs-tool-label">بازه تایم‌لاین:</span>'
-        '      <div class="bs-btn-row" id="bs-hours-btns">'
-        '        <button type="button" class="bs-btn" data-bs-hours="24">۲۴ ساعت</button>'
-        '        <button type="button" class="bs-btn is-active" data-bs-hours="48">۴۸ ساعت (۲ روز)</button>'
-        '        <button type="button" class="bs-btn" data-bs-hours="168">۷ روز</button>'
-        '      </div>'
-        '    </div>'
-        '    <div class="bs-tool-group bs-tool-right">'
-        '      <label class="bs-tool-label" for="bs-model-select">مدل اصلی جدول/کارت:</label>'
-        '      <select id="bs-model-select" class="bs-select">'
-        '        <option value="regime_ensemble_v2" selected>مدل ترکیبی نهایی (Phase 2C)</option>'
-        '        <option value="offer_seq_hybrid">شبکه عصبی توالی آفرها (Offer-Seq)</option>'
-        '        <option value="lgbm_spreads_plus_patterns">LightGBM + الگوها</option>'
-        '        <option value="lgbm_quote_spreads">LightGBM اسپرد و آفر</option>'
-        '        <option value="granite_ttm_finetuned">Granite TTM شبانه</option>'
-        '        <option value="past_state">تعادل گذشته (past_state)</option>'
-        '      </select>'
-        '      <button type="button" class="bs-btn bs-btn-refresh" id="bs-refresh-btn">به‌روزرسانی</button>'
-        '    </div>'
-        '  </div>'
-        '  <div class="bs-kpis" id="bs-kpis">'
-        '    <div class="bs-kpi"><span class="bs-kpi-lbl">حباب فعلی بازار</span><strong class="bs-kpi-val" id="bs-kpi-now">—</strong><small class="bs-kpi-sub" id="bs-kpi-now-sub">—</small></div>'
-        '    <div class="bs-kpi"><span class="bs-kpi-lbl">حباب پیش‌بینی‌شده (n تومان)</span><strong class="bs-kpi-val" id="bs-kpi-pred">—</strong><small class="bs-kpi-sub" id="bs-kpi-pred-sub">—</small></div>'
-        '    <div class="bs-kpi"><span class="bs-kpi-lbl">میانگین خطای ۴۸ ساعته (MAE)</span><strong class="bs-kpi-val" id="bs-kpi-mae">—</strong><small class="bs-kpi-sub" id="bs-kpi-mae-sub">—</small></div>'
-        '    <div class="bs-kpi"><span class="bs-kpi-lbl">پوشش و تسویه تایم‌لاین</span><strong class="bs-kpi-val" id="bs-kpi-cov">—</strong><small class="bs-kpi-sub" id="bs-kpi-cov-sub">—</small></div>'
-        '  </div>'
-        '  <div class="bs-chart-panel surface-panel">'
-        '    <div class="bs-chart-head">'
-        '      <div class="bs-chart-mode-row">'
-        '        <span class="bs-tool-label">نمای نمودار:</span>'
-        '        <div class="bs-btn-row" id="bs-chart-mode-btns">'
-        '          <button type="button" class="bs-btn is-active" data-bs-chart-mode="joint_price">قیمت آبشده (همه مدل‌ها + واقعی)</button>'
-        '          <button type="button" class="bs-btn" data-bs-chart-mode="joint_delta">تغییر مورد انتظار (تومان نسبت به لحظه ثبت)</button>'
-        '          <button type="button" class="bs-btn" data-bs-chart-mode="bubble">حباب (پیش‌بینی n در برابر واقعی x)</button>'
-        '        </div>'
-        '      </div>'
-        '      <div class="bs-legend" id="bs-chart-legend">'
-        '        <span><i class="bs-dot bs-dot-act"></i>قیمت واقعی آبشده (کلوز کندل ۵د)</span>'
-        '      </div>'
-        '      <span class="bs-chart-note" id="bs-chart-note">روی نمودار حرکت کنید تا مقدار همه مدل‌ها و قیمت واقعی در هر ساعت مقایسه شود.</span>'
-        '    </div>'
-        '    <div class="bs-series-controls" id="bs-series-controls">'
-        '      <div class="bs-series-toolbar">'
-        '        <span class="bs-tool-label">مدل‌های روی نمودار (کلیک = محو / روشن بدون حذف):</span>'
-        '        <div class="bs-series-toolbar-actions">'
-        '          <div class="bs-btn-row" id="bs-fade-mode-btns">'
-        '            <button type="button" class="bs-btn is-active" data-bs-fade-mode="hide">محو کامل (۰٪)</button>'
-        '            <button type="button" class="bs-btn" data-bs-fade-mode="ghost">شبح کم‌رنگ (۱۵٪)</button>'
-        '          </div>'
-        '          <div class="bs-btn-row" id="bs-series-preset-btns">'
-        '            <button type="button" class="bs-btn is-active" data-bs-series-preset="all">نمایش همه</button>'
-        '            <button type="button" class="bs-btn" data-bs-series-preset="only_primary">فقط مدل اصلی</button>'
-        '            <button type="button" class="bs-btn" data-bs-series-preset="only_actual">محو همه (به‌جز واقعی)</button>'
-        '          </div>'
-        '        </div>'
-        '      </div>'
-        '      <div class="bs-model-pills" id="bs-model-pills" role="group" aria-label="محو یا نمایش هر مدل روی نمودار"></div>'
-        '    </div>'
-        '    <div class="bs-hud bs-hud-bar" id="bs-hud"></div>'
-        '    <div class="bs-canvas-wrap" id="bs-canvas-wrap">'
-        '      <canvas id="bs-timeline-canvas" aria-label="نمودار تایم‌لاین پیش‌بینی ترکیبی و حباب"></canvas>'
-        '      <div class="bs-empty" id="bs-empty" hidden>در حال دریافت داده‌های تایم‌لاین...</div>'
-        '    </div>'
-        '    <div class="bs-upcoming-strip" id="bs-upcoming-strip" hidden></div>'
-        '  </div>'
-        '  <section class="bs-chart-panel bs-pod-chart-panel surface-panel" id="bs-pod-chart-panel">'
-        '    <div class="bs-pod-panel-top">'
-        '      <div>'
-        '        <span class="section-kicker">معماری مایکروسرویسی پادها (V2) · نمودار مقایسه مجزا</span>'
-        '        <h3>نمودار مقایسه مدل‌های پاد و متا-روتر V2 در کنار قیمت واقعی</h3>'
-        '      </div>'
-        '      <div class="bs-pod-summary-badges" id="bs-pod-summary-badges">'
-        '        <span class="bs-badge">در حال بارگذاری داده پادها...</span>'
-        '      </div>'
-        '    </div>'
-        '    <div class="bs-chart-head">'
-        '      <div class="bs-chart-mode-row">'
-        '        <span class="bs-tool-label">افق پاد:</span>'
-        '        <div class="bs-btn-row" id="bs-pod-horizon-btns">'
-        '          <button type="button" class="bs-btn" data-bs-pod-horizon="30m">۳۰ دقیقه</button>'
-        '          <button type="button" class="bs-btn is-active" data-bs-pod-horizon="60m">۶۰ دقیقه</button>'
-        '          <button type="button" class="bs-btn" data-bs-pod-horizon="240m">۴ ساعت</button>'
-        '        </div>'
-        '        <span class="bs-tool-label" style="margin-inline-start:6px;">نمای نمودار پادها:</span>'
-        '        <div class="bs-btn-row" id="bs-pod-mode-btns">'
-        '          <button type="button" class="bs-btn is-active" data-bs-pod-mode="price">قیمت آبشده (پادها + متا V2 + واقعی)</button>'
-        '          <button type="button" class="bs-btn" data-bs-pod-mode="delta">تغییر مورد انتظار (تومان)</button>'
-        '          <button type="button" class="bs-btn" data-bs-pod-mode="spread_vs_meta">اختلاف هر پاد با متا V2 (تشخیص واگرایی)</button>'
-        '        </div>'
-        '      </div>'
-        '      <div class="bs-legend" id="bs-pod-chart-legend">'
-        '        <span><i class="bs-dot bs-dot-act"></i>قیمت واقعی آبشده (کلوز کندل ۵د)</span>'
-        '      </div>'
-        '      <span class="bs-chart-note" id="bs-pod-chart-note">برای تشخیص اختلاف دقیق بین پادها از نمای «اختلاف هر پاد با متا V2» استفاده کنید.</span>'
-        '    </div>'
-        '    <div class="bs-series-controls" id="bs-pod-series-controls">'
-        '      <div class="bs-series-toolbar">'
-        '        <span class="bs-tool-label">پادهای روی نمودار (کلیک = محو / روشن):</span>'
-        '        <div class="bs-series-toolbar-actions">'
-        '          <div class="bs-btn-row" id="bs-pod-fade-mode-btns">'
-        '            <button type="button" class="bs-btn is-active" data-bs-pod-fade="hide">محو کامل (۰٪)</button>'
-        '            <button type="button" class="bs-btn" data-bs-pod-fade="ghost">شبح کم‌رنگ (۱۵٪)</button>'
-        '          </div>'
-        '          <div class="bs-btn-row" id="bs-pod-preset-btns">'
-        '            <button type="button" class="bs-btn is-active" data-bs-pod-preset="specialists">متا V2 + ۷ پاد تخصصی</button>'
-        '            <button type="button" class="bs-btn" data-bs-pod-preset="ab_news">مقایسه با/بدون اخبار</button>'
-        '            <button type="button" class="bs-btn" data-bs-pod-preset="paths">مسیر حباب و دلار</button>'
-        '            <button type="button" class="bs-btn" data-bs-pod-preset="all">نمایش همه</button>'
-        '            <button type="button" class="bs-btn" data-bs-pod-preset="only_meta">فقط متا V2</button>'
-        '          </div>'
-        '        </div>'
-        '      </div>'
-        '      <div class="bs-model-pills" id="bs-pod-model-pills" role="group" aria-label="محو یا نمایش هر پاد روی نمودار"></div>'
-        '    </div>'
-        '    <div class="bs-hud bs-hud-bar" id="bs-pod-hud"></div>'
-        '    <div class="bs-canvas-wrap" id="bs-pod-canvas-wrap">'
-        '      <canvas id="bs-pod-timeline-canvas" aria-label="نمودار تایم‌لاین مقایسه مدل‌های پاد"></canvas>'
-        '      <div class="bs-empty" id="bs-pod-empty" hidden>هنوز داده‌ای از سرویس پادها ثبت نشده است.</div>'
-        '    </div>'
-        '  </section>'
-        '  <section class="bs-chart-panel bs-pod-v3-chart-panel surface-panel" id="bs-pod-v3-chart-panel">'
-        '    <div class="bs-pod-panel-top">'
-        '      <div>'
-        '        <span class="section-kicker">معماری پادها V3.1 (سه میز تخصصی + مغز مرکزی کالیبره‌شده) · نمودار مقایسه مجزا</span>'
-        '        <h3>نمودار مقایسه معماری V3.1 (هسته کوانت ۴A، کمیته ۴B و ۳ میز) در کنار قیمت واقعی</h3>'
-        '      </div>'
-        '      <div class="bs-pod-v3-summary-badges" id="bs-pod-v3-summary-badges">'
-        '        <span class="bs-badge">در حال بارگذاری داده V3.1...</span>'
-        '      </div>'
-        '    </div>'
-        '    <div class="bs-chart-head">'
-        '      <div class="bs-chart-mode-row">'
-        '        <span class="bs-tool-label">افق V3.1:</span>'
-        '        <div class="bs-btn-row" id="bs-pod-v3-horizon-btns">'
-        '          <button type="button" class="bs-btn" data-bs-pod-v3-horizon="30m">۳۰ دقیقه</button>'
-        '          <button type="button" class="bs-btn is-active" data-bs-pod-v3-horizon="60m">۶۰ دقیقه</button>'
-        '          <button type="button" class="bs-btn" data-bs-pod-v3-horizon="240m">۴ ساعت</button>'
-        '        </div>'
-        '        <span class="bs-tool-label" style="margin-inline-start:6px;">نمای نمودار V3.1:</span>'
-        '        <div class="bs-btn-row" id="bs-pod-v3-mode-btns">'
-        '          <button type="button" class="bs-btn is-active" data-bs-pod-v3-mode="price">قیمت آبشده (V3.1 + باند ۸۰٪ + واقعی)</button>'
-        '          <button type="button" class="bs-btn" data-bs-pod-v3-mode="delta">تغییر مورد انتظار (تومان)</button>'
-        '          <button type="button" class="bs-btn" data-bs-pod-v3-mode="spread_vs_v3">اختلاف با هسته V3.1 (مقایسه با V2 و میزها)</button>'
-        '        </div>'
-        '      </div>'
-        '      <div class="bs-legend" id="bs-pod-v3-chart-legend">'
-        '        <span><i class="bs-dot bs-dot-act"></i>قیمت واقعی آبشده (کلوز کندل ۵د)</span>'
-        '      </div>'
-        '      <span class="bs-chart-note" id="bs-pod-v3-chart-note">باند بنفش = بازه اطمینان P10..P90 هسته کوانت V3.1 · با کلیدهای پیش‌تنظیم زیر می‌توانید V3.1 را با V2 و P2 مقایسه کنید.</span>'
-        '    </div>'
-        '    <div class="bs-series-controls" id="bs-pod-v3-series-controls">'
-        '      <div class="bs-series-toolbar">'
-        '        <span class="bs-tool-label">اجزای روی نمودار V3.1 (کلیک = محو / روشن):</span>'
-        '        <div class="bs-series-toolbar-actions">'
-        '          <div class="bs-btn-row" id="bs-pod-v3-fade-mode-btns">'
-        '            <button type="button" class="bs-btn is-active" data-bs-pod-v3-fade="hide">محو کامل (۰٪)</button>'
-        '            <button type="button" class="bs-btn" data-bs-pod-v3-fade="ghost">شبح کم‌رنگ (۱۵٪)</button>'
-        '          </div>'
-        '          <div class="bs-btn-row" id="bs-pod-v3-preset-btns">'
-        '            <button type="button" class="bs-btn is-active" data-bs-pod-v3-preset="core_desks">هسته V3.1 + ۳ میز</button>'
-        '            <button type="button" class="bs-btn" data-bs-pod-v3-preset="vs_v2_p2">مقایسه V3.1 با V2 و P2</button>'
-        '            <button type="button" class="bs-btn" data-bs-pod-v3-preset="committee_4b">کمیته ۴B (۳ ایجنت)</button>'
-        '            <button type="button" class="bs-btn" data-bs-pod-v3-preset="only_v3">فقط هسته V3.1</button>'
-        '            <button type="button" class="bs-btn" data-bs-pod-v3-preset="all">نمایش همه</button>'
-        '          </div>'
-        '        </div>'
-        '      </div>'
-        '      <div class="bs-model-pills" id="bs-pod-v3-model-pills" role="group" aria-label="محو یا نمایش اجزای V3.1 روی نمودار"></div>'
-        '    </div>'
-        '    <div class="bs-hud bs-hud-bar" id="bs-pod-v3-hud"></div>'
-        '    <div class="bs-canvas-wrap" id="bs-pod-v3-canvas-wrap">'
-        '      <canvas id="bs-pod-v3-timeline-canvas" aria-label="نمودار تایم‌لاین معماری پادها V3.1"></canvas>'
-        '      <div class="bs-empty" id="bs-pod-v3-empty" hidden>هنوز داده‌ای از معماری V3.1 ثبت نشده است.</div>'
-        '    </div>'
-        '  </section>'
-        '  <section class="bs-chart-panel bs-pod-v32-chart-panel surface-panel" id="bs-pod-v32-chart-panel">'
-        '    <div class="bs-pod-panel-top">'
-        '      <div>'
-        '        <span class="section-kicker">سوک ایزوله Pod V3.2 (شادو رانر مستقل) · نمودار مقایسه مجزا</span>'
-        '        <h3>نمودار تایم‌لاین Pod V3.2 در برابر V3.1 و بیس‌لاین‌ها (بدون تماس با چارت‌های ۱ تا ۳)</h3>'
-        '      </div>'
-        '      <div class="bs-pod-v32-summary-badges" id="bs-pod-v32-summary-badges">'
-        '        <span class="bs-badge">در حال بارگذاری داده V3.2...</span>'
-        '      </div>'
-        '    </div>'
-        '    <div class="bs-chart-head">'
-        '      <div class="bs-chart-mode-row">'
-        '        <span class="bs-tool-label">افق V3.2:</span>'
-        '        <div class="bs-btn-row" id="bs-pod-v32-horizon-btns">'
-        '          <button type="button" class="bs-btn" data-bs-pod-v32-horizon="30m">۳۰ دقیقه</button>'
-        '          <button type="button" class="bs-btn is-active" data-bs-pod-v32-horizon="60m">۶۰ دقیقه</button>'
-        '          <button type="button" class="bs-btn" data-bs-pod-v32-horizon="240m">۴ ساعت</button>'
-        '        </div>'
-        '        <span class="bs-tool-label" style="margin-inline-start:6px;">نمای نمودار V3.2:</span>'
-        '        <div class="bs-btn-row" id="bs-pod-v32-mode-btns">'
-        '          <button type="button" class="bs-btn is-active" data-bs-pod-v32-mode="price">قیمت آبشده (V3.2 + باند ۸۰٪ + واقعی)</button>'
-        '          <button type="button" class="bs-btn" data-bs-pod-v32-mode="delta">تغییر مورد انتظار (تومان)</button>'
-        '          <button type="button" class="bs-btn" data-bs-pod-v32-mode="spread_vs_v32">اختلاف با V3.2 (مقایسه با V3.1 و بیس‌لاین‌ها)</button>'
-        '        </div>'
-        '      </div>'
-        '      <div class="bs-legend" id="bs-pod-v32-chart-legend">'
-        '        <span><i class="bs-dot bs-dot-act"></i>قیمت واقعی آبشده (کلوز کندل ۵د)</span>'
-        '      </div>'
-        '      <span class="bs-chart-note" id="bs-pod-v32-chart-note">باند سبزآبی = بازه اطمینان P10..P90 مدل V3.2 · تنها تسویه EXACT وارد متریک می‌شود.</span>'
-        '    </div>'
-        '    <div class="bs-series-controls" id="bs-pod-v32-series-controls">'
-        '      <div class="bs-series-toolbar">'
-        '        <span class="bs-tool-label">اجزای روی نمودار V3.2 (کلیک = محو / روشن):</span>'
-        '        <div class="bs-series-toolbar-actions">'
-        '          <div class="bs-btn-row" id="bs-pod-v32-fade-mode-btns">'
-        '            <button type="button" class="bs-btn is-active" data-bs-pod-v32-fade="hide">محو کامل (۰٪)</button>'
-        '            <button type="button" class="bs-btn" data-bs-pod-v32-fade="ghost">شبح کم‌رنگ (۱۵٪)</button>'
-        '          </div>'
-        '          <div class="bs-btn-row" id="bs-pod-v32-preset-btns">'
-        '            <button type="button" class="bs-btn is-active" data-bs-pod-v32-preset="v32_vs_baselines">V3.2 + V3.1 + بیس‌لاین‌ها</button>'
-        '            <button type="button" class="bs-btn" data-bs-pod-v32-preset="ablations">حذف تدریجی (Ablations)</button>'
-        '            <button type="button" class="bs-btn" data-bs-pod-v32-preset="only_v32">فقط V3.2</button>'
-        '            <button type="button" class="bs-btn" data-bs-pod-v32-preset="all">نمایش همه</button>'
-        '          </div>'
-        '        </div>'
-        '      </div>'
-        '      <div class="bs-model-pills" id="bs-pod-v32-model-pills" role="group" aria-label="محو یا نمایش اجزای V3.2 روی نمودار"></div>'
-        '    </div>'
-        '    <div class="bs-hud bs-hud-bar" id="bs-pod-v32-hud"></div>'
-        '    <div class="bs-canvas-wrap" id="bs-pod-v32-canvas-wrap">'
-        '      <canvas id="bs-pod-v32-timeline-canvas" aria-label="نمودار تایم‌لاین سوک Pod V3.2"></canvas>'
-        '      <div class="bs-empty" id="bs-pod-v32-empty" hidden>هنوز داده‌ای از سوک Pod V3.2 ثبت نشده است.</div>'
-        '    </div>'
-        '  </section>'
-        '  <div class="bs-grid-two">'
-        '    <div class="bs-table-panel surface-panel">'
-        '      <div class="bs-table-head">'
-        '        <div>'
-        '          <span class="section-kicker">جدول ساعتی تایم‌لاین</span>'
-        '          <h3>گزارش نقطه به نقطه ۴۸ ساعته (جدیدترین در بالا)</h3>'
-        '        </div>'
-        '        <div class="bs-btn-row" id="bs-filter-btns">'
-        '          <button type="button" class="bs-btn is-active" data-bs-filter="all">همه</button>'
-        '          <button type="button" class="bs-btn" data-bs-filter="matured">تسویه‌شده</button>'
-        '          <button type="button" class="bs-btn" data-bs-filter="pending">در انتظار</button>'
-        '        </div>'
-        '      </div>'
-        '      <div class="table-wrap bs-scroll-table">'
-        '        <table>'
-        '          <thead>'
-        '            <tr>'
-        '              <th>ساعت هدف (تحقق)</th>'
-        '              <th>ثبت پیش‌بینی</th>'
-        '              <th>قیمت آبشده همان زمان</th>'
-        '              <th>حباب پیش‌بینی‌شده (n تومان)</th>'
-        '              <th>حباب واقعی همان زمان (x تومان)</th>'
-        '              <th>اختلاف (واقعیت − پیش‌بینی)</th>'
-        '              <th>وضعیت / جهت</th>'
-        '            </tr>'
-        '          </thead>'
-        '          <tbody id="bs-timeline-tbody"></tbody>'
-        '        </table>'
-        '      </div>'
-        '    </div>'
-        '    <div class="bs-horizons-panel surface-panel">'
-        '      <div class="bs-table-head">'
-        '        <div>'
-        '          <span class="section-kicker">چشم‌انداز چندافقی لحظه جاری</span>'
-        '          <h3>پیش‌بینی ۷ افق زنده (۳۰ دقیقه تا ۵ ساعت)</h3>'
-        '        </div>'
-        '      </div>'
-        '      <div class="table-wrap">'
-        '        <table>'
-        '          <thead>'
-        '            <tr>'
-        '              <th>افق</th>'
-        '              <th>ساعت هدف</th>'
-        '              <th>حباب پیش‌بینی (n تومان)</th>'
-        '              <th>تغییر مورد انتظار</th>'
-        '              <th>توالی آفرها (Offer-Seq)</th>'
-        '              <th>احتمال جهت</th>'
-        '            </tr>'
-        '          </thead>'
-        '          <tbody id="bs-horizons-tbody"></tbody>'
-        '        </table>'
-        '      </div>'
-        '    </div>'
-        '  </div>'
-        '  <section class="bs-comp-panel bs-comp-details surface-panel" id="bs-comp-details-panel" hidden>'
-        '    <div class="bs-comp-head">'
-        '      <div>'
-        '        <span class="section-kicker">جزئیات موتور مکمل</span>'
-        '        <h3>تحلیل تکنیکال سه‌دارایی و تاریخچه پیش‌بینی‌های ترکیبی</h3>'
-        '      </div>'
-        '    </div>'
-        '    <div class="bs-comp-asset-cards" id="bs-comp-asset-cards"></div>'
-        '    <div class="table-wrap bs-scroll-table">'
-        '      <table>'
-        '        <thead>'
-        '          <tr>'
-        '            <th>ثبت پیش‌بینی</th>'
-        '            <th>افق</th>'
-        '            <th>ساعت هدف</th>'
-        '            <th>حباب‌تنها (تومان)</th>'
-        '            <th>پیش‌بینی ترکیبی (تومان)</th>'
-        '            <th>قیمت واقعی (تومان)</th>'
-        '            <th>هم‌سویی</th>'
-        '            <th>گیت ریسک</th>'
-        '            <th>وضعیت / مقایسه خطا</th>'
-        '          </tr>'
-        '        </thead>'
-        '        <tbody id="bs-joint-tbody"></tbody>'
-        '      </table>'
-        '    </div>'
-        '  </section>'
         '</section>'
     )
 
@@ -6044,12 +5687,9 @@ def render_unified_gold_command_center(
 
     gold_intel = state.get("private_gold_intelligence")
     macro_intel = state.get("macro_event_intelligence")
-    center_html = render_melted_gold_forecast_center(
-        gold_intel,
-        state.get("private_gold_research"),
-        charts_path=charts_path,
-        bubble_research=state.get("private_gold_bubble_research"),
-    )
+    # V3.3 migration: the legacy melted-gold forecast center was retired; the
+    # forecast zone shows the lightweight RTL V3.3 transition status panel.
+    center_html = render_v33_gold_transition_panel()
     markets_html = render_global_markets_panel(macro_intel)
     macro_html = render_macro_event_intelligence_panel(macro_intel)
     if not (center_html or markets_html or macro_html):
@@ -15750,9 +15390,6 @@ def render_page(
     charts_data_path: str = "/charts/data.json",
     bubble_shadow_path: str = "/bubble-shadow",
     bubble_shadow_data_path: str = "/bubble-shadow/data.json",
-    offer_rent_time_v2_path: str | None = None,
-    offer_rent_time_v3_gpu_path: str | None = None,
-    herat_ta_v2_path: str | None = None,
 ) -> bytes:
     generated = fa_datetime(state.get("generated_at_utc"))
     window_start = fa_datetime(state.get("window_start_utc"))
@@ -15955,9 +15592,6 @@ def render_page(
         bubble_shadow_panel_html = render_bubble_shadow_panel(
             bubble_shadow_path=bubble_shadow_path,
             bubble_shadow_data_path=bubble_shadow_data_path,
-            offer_rent_time_v2_path=offer_rent_time_v2_path,
-            offer_rent_time_v3_gpu_path=offer_rent_time_v3_gpu_path,
-            herat_ta_v2_path=herat_ta_v2_path,
             autostart=bubble_shadow_active,
         )
         activity_html = (
@@ -17148,7 +16782,7 @@ footer code {{
 {HERAT_GOLD_CHARTS_CSS}
 {BUBBLE_SHADOW_CSS}
 {INTEL_TERMINAL_CSS}
-{MELTED_GOLD_VIEW_CSS}
+{V33_GOLD_VIEW_CSS}
 {ESTIMATOR_DASHBOARD_POLISH_CSS}
 </style>
 </head>
@@ -17223,7 +16857,7 @@ async function refreshActivityView() {{
   }} catch (_) {{}}
 }}
 {GOLD_COMMAND_CENTER_JS}
-{MELTED_GOLD_VIEW_JS}
+{V33_GOLD_VIEW_JS}
 {HERAT_GOLD_CHARTS_JS}
 {BUBBLE_SHADOW_JS}
 {refresh_script}
@@ -18290,149 +17924,6 @@ def health_response(state: dict[str, Any]) -> tuple[HTTPStatus, dict[str, Any]]:
     return status, payload
 
 
-DEFAULT_OFFER_RENT_TIME_CHART_PATH = Path(
-    "/srv/trading-bot/market-data/research-models/bubble-pattern-lab/"
-    "offer-rent-time-10d/offer_rent_time_10d_chart.html"
-)
-
-
-def load_offer_rent_time_chart(
-    chart_path: Path | None = None,
-) -> tuple[int, bytes]:
-    """Read the generated offline offer-rent-time dashboard (read-only).
-
-    Returns ``(status_code, body)`` so the authenticated GET route can serve the
-    pre-generated self-contained HTML chart, or a clean ``503`` note when the
-    offline research run has not produced it yet.
-    """
-
-    path = Path(chart_path) if chart_path is not None else DEFAULT_OFFER_RENT_TIME_CHART_PATH
-    try:
-        body = path.read_bytes()
-    except OSError:
-        note = (
-            "<!DOCTYPE html><html lang=\"fa\" dir=\"rtl\"><head><meta charset=\"utf-8\">"
-            "<title>نمودار رانت و زمان تهران</title></head>"
-            "<body style=\"background:#070b14;color:#e8eefc;font-family:Tahoma,sans-serif;"
-            "padding:32px;line-height:2\">"
-            "<h2>نمودار ۱۰ روزهٔ رانت و زمان تهران هنوز تولید نشده است</h2>"
-            "<p>این صفحه فقط نمودار آفلاین پژوهش را سرو می‌کند. برای ساخت آن اسکریپت "
-            "<code>scripts/run_offer_rent_time_10d.py</code> را اجرا کنید.</p>"
-            f"<p style=\"color:#8d9ab8\">مسیر مورد انتظار: {html.escape(str(path))}</p>"
-            "</body></html>"
-        )
-        return int(HTTPStatus.SERVICE_UNAVAILABLE), note.encode("utf-8")
-    return int(HTTPStatus.OK), body
-
-
-DEFAULT_OFFER_RENT_TIME_V2_CHART_PATH = Path(
-    "/srv/trading-bot/market-data/research-models/bubble-pattern-lab/"
-    "offer-rent-time-v2-10d/offer_rent_time_v2_10d_chart.html"
-)
-
-
-def load_offer_rent_time_v2_chart(
-    chart_path: Path | None = None,
-) -> tuple[int, bytes]:
-    """Read the generated offline RentTime V2 dashboard (read-only).
-
-    Returns ``(status_code, body)`` so the authenticated GET route can serve the
-    pre-generated self-contained HTML chart, or a clean ``503`` note when the
-    offline research run has not produced it yet.
-    """
-
-    path = (
-        Path(chart_path)
-        if chart_path is not None
-        else DEFAULT_OFFER_RENT_TIME_V2_CHART_PATH
-    )
-    try:
-        body = path.read_bytes()
-    except OSError:
-        note = (
-            "<!DOCTYPE html><html lang=\"fa\" dir=\"rtl\"><head><meta charset=\"utf-8\">"
-            "<title>نمودار رانت و زمان تهران V2</title></head>"
-            "<body style=\"background:#070b14;color:#e8eefc;font-family:Tahoma,sans-serif;"
-            "padding:32px;line-height:2\">"
-            "<h2>نمودار ۱۰ روزهٔ رانت‌وزمان V2 هنوز تولید نشده است</h2>"
-            "<p>این صفحه فقط نمودار آفلاین پژوهش را سرو می‌کند. برای ساخت آن اسکریپت "
-            "<code>scripts/run_offer_rent_time_v2_10d.py</code> را اجرا کنید.</p>"
-            f"<p style=\"color:#8d9ab8\">مسیر مورد انتظار: {html.escape(str(path))}</p>"
-            "</body></html>"
-        )
-        return int(HTTPStatus.SERVICE_UNAVAILABLE), note.encode("utf-8")
-    return int(HTTPStatus.OK), body
-
-
-DEFAULT_OFFER_RENT_TIME_V3_GPU_CHART_PATH = Path(
-    "/srv/trading-bot/market-data/research-models/bubble-pattern-lab/"
-    "offer-rent-time-v3-gpu-10d/offer_rent_time_v3_gpu_10d_chart.html"
-)
-
-
-def load_offer_rent_time_v3_gpu_chart(
-    chart_path: Path | None = None,
-) -> tuple[int, bytes]:
-    """Read the generated offline RentTime V3 GPU-vs-CPU dashboard (read-only).
-
-    Returns ``(status_code, body)`` so the authenticated GET route can serve the
-    pre-generated self-contained HTML chart, or a clean ``503`` note when the
-    offline research run has not produced it yet.
-    """
-
-    path = (
-        Path(chart_path)
-        if chart_path is not None
-        else DEFAULT_OFFER_RENT_TIME_V3_GPU_CHART_PATH
-    )
-    try:
-        body = path.read_bytes()
-    except OSError:
-        note = (
-            "<!DOCTYPE html><html lang=\"fa\" dir=\"rtl\"><head><meta charset=\"utf-8\">"
-            "<title>نمودار مقایسه GPU در برابر CPU (RentTime V3)</title></head>"
-            "<body style=\"background:#070b14;color:#e8eefc;font-family:Tahoma,sans-serif;"
-            "padding:32px;line-height:2\">"
-            "<h2>نمودار ۱۰ روزهٔ مقایسه GPU در برابر CPU هنوز تولید نشده است</h2>"
-            "<p>این صفحه فقط نمودار آفلاین پژوهش را سرو می‌کند. برای ساخت آن اسکریپت "
-            "<code>scripts/run_offer_rent_time_v3_gpu_10d.py</code> را اجرا کنید.</p>"
-            f"<p style=\"color:#8d9ab8\">مسیر مورد انتظار: {html.escape(str(path))}</p>"
-            "</body></html>"
-        )
-        return int(HTTPStatus.SERVICE_UNAVAILABLE), note.encode("utf-8")
-    return int(HTTPStatus.OK), body
-
-
-DEFAULT_HERAT_TA_V2_CHART_PATH = Path(
-    "/srv/trading-bot/market-data/research-models/herat-pattern-ta-v2-10d/"
-    "herat_ta_v2_10d_chart.html"
-)
-
-
-def load_herat_ta_v2_chart(
-    chart_path: Path | None = None,
-) -> tuple[int, bytes]:
-    """Read the generated offline Herat Pattern + TA V2 dashboard (read-only)."""
-
-    path = Path(chart_path) if chart_path is not None else DEFAULT_HERAT_TA_V2_CHART_PATH
-    try:
-        body = path.read_bytes()
-    except OSError:
-        note = (
-            "<!DOCTYPE html><html lang=\"fa\" dir=\"rtl\"><head><meta charset=\"utf-8\">"
-            "<title>الگوهای صعود/نزول دلار هرات + تکنیکال V2</title></head>"
-            "<body style=\"background:#070b14;color:#e8eefc;font-family:Tahoma,sans-serif;"
-            "padding:32px;line-height:2\">"
-            "<h2>نمودار ۱۰ روزهٔ الگوهای هرات و تکنیکال V2 هنوز تولید نشده است</h2>"
-            "<p>این صفحه فقط نمودار آفلاین پژوهش را سرو می‌کند. برای ساخت آن اسکریپت "
-            "<code>scripts/run_herat_pattern_ta_v2_10d.py</code> را اجرا کنید.</p>"
-            f"<p style=\"color:#8d9ab8\">مسیر مورد انتظار: {html.escape(str(path))}</p>"
-            "</body></html>"
-        )
-        return int(HTTPStatus.SERVICE_UNAVAILABLE), note.encode("utf-8")
-    return int(HTTPStatus.OK), body
-
-
 def handler_factory(
     route: str,
     state_store: StateStore,
@@ -18472,14 +17963,6 @@ def handler_factory(
     charts_ta_sr_path = charts_path + "/ta-sr.json"
     bubble_shadow_path = ("" if normalized == "/" else normalized) + "/bubble-shadow"
     bubble_shadow_data_path = bubble_shadow_path + "/data.json"
-    offer_rent_time_path = ("" if normalized == "/" else normalized) + "/offer-rent-time-10d"
-    offer_rent_time_v2_path = (
-        "" if normalized == "/" else normalized
-    ) + "/offer-rent-time-v2-10d"
-    offer_rent_time_v3_gpu_path = (
-        "" if normalized == "/" else normalized
-    ) + "/offer-rent-time-v3-gpu-10d"
-    herat_ta_v2_path = ("" if normalized == "/" else normalized) + "/herat-ta-v2-10d"
     pod_scenarios_path = ("" if normalized == "/" else normalized) + "/pod-scenarios"
     pod_scenarios_data_path = pod_scenarios_path + "/data.json"
     offer_buckets_live_path = (
@@ -18670,9 +18153,6 @@ def handler_factory(
                     charts_data_path=charts_data_path,
                     bubble_shadow_path=bubble_shadow_path,
                     bubble_shadow_data_path=bubble_shadow_data_path,
-                    offer_rent_time_v2_path=offer_rent_time_v2_path,
-                    offer_rent_time_v3_gpu_path=offer_rent_time_v3_gpu_path,
-                    herat_ta_v2_path=herat_ta_v2_path,
                 )
                 self._headers(HTTPStatus.OK, "text/html; charset=utf-8", len(body))
                 self.wfile.write(body)
@@ -18700,9 +18180,6 @@ def handler_factory(
                     charts_data_path=charts_data_path,
                     bubble_shadow_path=bubble_shadow_path,
                     bubble_shadow_data_path=bubble_shadow_data_path,
-                    offer_rent_time_v2_path=offer_rent_time_v2_path,
-                    offer_rent_time_v3_gpu_path=offer_rent_time_v3_gpu_path,
-                    herat_ta_v2_path=herat_ta_v2_path,
                 )
                 self._headers(HTTPStatus.OK, "text/html; charset=utf-8", len(body))
                 self.wfile.write(body)
@@ -18730,9 +18207,6 @@ def handler_factory(
                     charts_data_path=charts_data_path,
                     bubble_shadow_path=bubble_shadow_path,
                     bubble_shadow_data_path=bubble_shadow_data_path,
-                    offer_rent_time_v2_path=offer_rent_time_v2_path,
-                    offer_rent_time_v3_gpu_path=offer_rent_time_v3_gpu_path,
-                    herat_ta_v2_path=herat_ta_v2_path,
                 )
                 self._headers(HTTPStatus.OK, "text/html; charset=utf-8", len(body))
                 self.wfile.write(body)
@@ -18760,60 +18234,40 @@ def handler_factory(
                     charts_data_path=charts_data_path,
                     bubble_shadow_path=bubble_shadow_path,
                     bubble_shadow_data_path=bubble_shadow_data_path,
-                    offer_rent_time_v2_path=offer_rent_time_v2_path,
-                    offer_rent_time_v3_gpu_path=offer_rent_time_v3_gpu_path,
-                    herat_ta_v2_path=herat_ta_v2_path,
                 )
                 self._headers(HTTPStatus.OK, "text/html; charset=utf-8", len(body))
                 self.wfile.write(body)
                 return
             if path == bubble_shadow_data_path:
-                query = parse_qs(urlsplit(self.path).query)
-                try:
-                    payload = build_bubble_shadow_timeline_document(query)
-                    body = json.dumps(
-                        payload, ensure_ascii=False, separators=(",", ":")
-                    ).encode("utf-8")
-                    status = HTTPStatus.OK
-                except (OSError, sqlite3.Error, ValueError):
-                    body = json.dumps(
-                        {"available": False, "error": "دادهٔ تایم‌لاین Shadow در دسترس نیست."},
-                        ensure_ascii=False,
-                    ).encode("utf-8")
-                    status = HTTPStatus.SERVICE_UNAVAILABLE
-                extra_headers: dict[str, str] = {"Vary": "Accept-Encoding"}
-                accepts_gzip = "gzip" in str(
-                    self.headers.get("Accept-Encoding") or ""
-                ).lower()
-                if status == HTTPStatus.OK and accepts_gzip and len(body) >= 512:
-                    body = gzip.compress(body, compresslevel=5)
-                    extra_headers["Content-Encoding"] = "gzip"
+                payload = {
+                    "available": False,
+                    "status": "MIGRATED_TO_V33",
+                    "support_zones": [],
+                    "resistance_zones": [],
+                }
+                body = json.dumps(
+                    payload, ensure_ascii=False, separators=(",", ":")
+                ).encode("utf-8")
                 self._headers(
-                    status,
+                    HTTPStatus.OK,
                     "application/json; charset=utf-8",
                     len(body),
-                    extra_headers=extra_headers,
+                    extra_headers={"Cache-Control": "no-store"},
                 )
                 self.wfile.write(body)
                 return
             if path == pod_scenarios_data_path:
-                try:
-                    payload = load_pod_scenarios_payload()
-                    body = json.dumps(
-                        payload, ensure_ascii=False, separators=(",", ":")
-                    ).encode("utf-8")
-                    status = HTTPStatus.OK
-                except (OSError, sqlite3.Error, ValueError):
-                    body = json.dumps(
-                        {
-                            "available": False,
-                            "reason_fa": "دادهٔ اتاق فرمان پادها در دسترس نیست.",
-                        },
-                        ensure_ascii=False,
-                    ).encode("utf-8")
-                    status = HTTPStatus.SERVICE_UNAVAILABLE
+                payload = {
+                    "available": False,
+                    "status": "MIGRATED_TO_V33",
+                    "support_zones": [],
+                    "resistance_zones": [],
+                }
+                body = json.dumps(
+                    payload, ensure_ascii=False, separators=(",", ":")
+                ).encode("utf-8")
                 self._headers(
-                    status,
+                    HTTPStatus.OK,
                     "application/json; charset=utf-8",
                     len(body),
                     extra_headers={"Cache-Control": "no-store"},
@@ -18821,18 +18275,9 @@ def handler_factory(
                 self.wfile.write(body)
                 return
             if path == pod_scenarios_path:
-                try:
-                    payload = load_pod_scenarios_payload()
-                except (OSError, sqlite3.Error, ValueError):
-                    payload = {
-                        "available": False,
-                        "reason_fa": "دادهٔ اتاق فرمان پادها در دسترس نیست.",
-                    }
-                body = render_pod_scenarios_page(
-                    pod_scenarios_data_path,
-                    payload,
+                body = render_v33_pod_scenarios_status_page(
                     home_url=bubble_shadow_path,
-                ).encode("utf-8")
+                )
                 self._headers(
                     HTTPStatus.OK,
                     "text/html; charset=utf-8",
@@ -18953,73 +18398,21 @@ def handler_factory(
                 )
                 self.wfile.write(body)
                 return
-            if path == offer_rent_time_path:
-                # Read-only view of the offline 10-day coded-rent + Tehran-time
-                # dashboard produced by scripts/run_offer_rent_time_10d.py.
-                status, body = load_offer_rent_time_chart()
-                self._headers(
-                    status,
-                    "text/html; charset=utf-8",
-                    len(body),
-                    extra_headers={"Cache-Control": "no-store"},
-                )
-                self.wfile.write(body)
-                return
-            if path == offer_rent_time_v2_path:
-                # Read-only view of the offline 10-day RentTime V2 dashboard
-                # produced by scripts/run_offer_rent_time_v2_10d.py.
-                status, body = load_offer_rent_time_v2_chart()
-                self._headers(
-                    status,
-                    "text/html; charset=utf-8",
-                    len(body),
-                    extra_headers={"Cache-Control": "no-store"},
-                )
-                self.wfile.write(body)
-                return
-            if path == offer_rent_time_v3_gpu_path:
-                # Read-only view of the offline 10-day RentTime V3 GPU-vs-CPU dashboard
-                # produced by scripts/run_offer_rent_time_v3_gpu_10d.py.
-                status, body = load_offer_rent_time_v3_gpu_chart()
-                self._headers(
-                    status,
-                    "text/html; charset=utf-8",
-                    len(body),
-                    extra_headers={"Cache-Control": "no-store"},
-                )
-                self.wfile.write(body)
-                return
-            if path == herat_ta_v2_path:
-                # Read-only view of the offline 10-day Herat Pattern + TA V2 dashboard
-                # produced by scripts/run_herat_pattern_ta_v2_10d.py.
-                status, body = load_herat_ta_v2_chart()
-                self._headers(
-                    status,
-                    "text/html; charset=utf-8",
-                    len(body),
-                    extra_headers={"Cache-Control": "no-store"},
-                )
-                self.wfile.write(body)
-                return
             if path == charts_ta_sr_path:
                 query = parse_qs(urlsplit(self.path).query)
                 series = query.get("series", ["ABSHODEH_PAPER_TOMORROW"])[0]
-                try:
-                    payload = load_ta_sr_overlay_for_series(series)
-                    status = HTTPStatus.OK
-                except (OSError, sqlite3.Error, ValueError):
-                    payload = {
-                        "available": False,
-                        "series_code": series,
-                        "support_zones": [],
-                        "resistance_zones": [],
-                    }
-                    status = HTTPStatus.SERVICE_UNAVAILABLE
+                payload = {
+                    "available": False,
+                    "status": "MIGRATED_TO_V33",
+                    "series_code": series,
+                    "support_zones": [],
+                    "resistance_zones": [],
+                }
                 body = json.dumps(
                     payload, ensure_ascii=False, separators=(",", ":")
                 ).encode("utf-8")
                 self._headers(
-                    status,
+                    HTTPStatus.OK,
                     "application/json; charset=utf-8",
                     len(body),
                     extra_headers={"Cache-Control": "no-store"},

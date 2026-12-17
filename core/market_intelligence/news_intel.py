@@ -50,19 +50,18 @@ from core.market_intelligence.llm_router import (
     load_gemini_api_key as load_gemini_api_key_shared,
     load_openrouter_api_key,
 )
+from core.market_intelligence.v33_brain.contracts import (
+    DEFAULT_NEWS_DB,
+    DEFAULT_NEWS_ENV_PATH,
+    DEFAULT_NEWS_LATEST_JSON,
+    DEFAULT_POD_OUTPUT_DIR,
+    DEFAULT_REGIME_OVERRIDES_PATH,
+)
 
 POD_HORIZONS: tuple[str, ...] = ("30m", "60m", "240m")
-DEFAULT_POD_OUTPUT_DIR = Path(
-    "/srv/trading-bot/market-data/research-models/pod-orchestrator"
-)
 DEFAULT_OHLCV_DB = Path(
     "/srv/trading-bot/production-data/market-pipeline/snapshots/herat-abshodeh-ohlcv.sqlite3"
 )
-
-DEFAULT_NEWS_DB = DEFAULT_POD_OUTPUT_DIR / "news_intel.sqlite3"
-DEFAULT_NEWS_LATEST_JSON = DEFAULT_POD_OUTPUT_DIR / "news_intel_latest.json"
-DEFAULT_NEWS_ENV_PATH = DEFAULT_POD_OUTPUT_DIR / ".news_ai.env"
-DEFAULT_REGIME_OVERRIDES_PATH = DEFAULT_POD_OUTPUT_DIR / "news_regime_overrides.json"
 DEFAULT_MACRO_SIDECAR = Path(
     "/srv/trading-bot/production-data/market-pipeline/snapshots/latest-macro-event-intelligence.json"
 )
@@ -6367,14 +6366,9 @@ def build_news_dashboard_summary(
     finally:
         conn.close()
 
-    try:
-        from core.market_intelligence.xau_cloud_strategist import (
-            build_xau_strategist_dashboard_summary,
-        )
-
-        xau_strat = build_xau_strategist_dashboard_summary(path, as_of_epoch=now_ts)
-    except Exception:
-        xau_strat = {"available": False}
+    # Legacy XAU cloud strategist was removed in the V3.3 migration; the
+    # dashboard summary keeps the same key with an explicit unavailable state.
+    xau_strat: dict[str, Any] = {"available": False, "status": "MIGRATED_TO_V33"}
 
     return {
         "available": True,

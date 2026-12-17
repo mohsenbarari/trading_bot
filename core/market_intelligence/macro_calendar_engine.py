@@ -39,7 +39,7 @@ import urllib.parse
 import urllib.request
 
 from core.market_intelligence import macro_event_intelligence as macro_events
-from core.market_intelligence.pod_orchestrator.contracts import (
+from core.market_intelligence.v33_brain.contracts import (
     DEFAULT_POD_OUTPUT_DIR,
     HORIZON_SECONDS,
     TEHRAN_TZ,

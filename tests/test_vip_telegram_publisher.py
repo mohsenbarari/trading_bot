@@ -16,7 +16,6 @@ from core.market_intelligence import macro_calendar_engine as mce
 from core.market_intelligence import news_intel as ni
 from core.market_intelligence import news_telegram_publisher as ntp
 from core.market_intelligence import vip_telegram_publisher as vtp
-from core.market_intelligence.pod_orchestrator import eval_ledger as el
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MODULE_PATH = (
@@ -24,6 +23,58 @@ MODULE_PATH = (
 )
 DAEMON_SCRIPT = REPO_ROOT / "scripts" / "run_news_intel_daemon.py"
 TEHRAN_TZ = timezone(timedelta(hours=3, minutes=30))
+
+# V3.3 migration: the legacy ``pod_orchestrator.eval_ledger`` module was
+# retired.  Tests seed the eval ledger with a local, minimal SQLite schema
+# instead of importing any legacy forecasting module.
+ABSHODEH_SERIES = "ABSHODEH_PAPER_TOMORROW"
+XAU_SERIES = "XAUUSD"
+EVAL_LEDGER_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS eval_branch_predictions (
+    tick_epoch INTEGER NOT NULL,
+    horizon TEXT NOT NULL,
+    branch_id TEXT NOT NULL,
+    desk_group TEXT,
+    native_asset TEXT,
+    available INTEGER DEFAULT 1,
+    decision_state TEXT,
+    abstain_reason TEXT,
+    p10_bps REAL,
+    p50_bps REAL,
+    p90_bps REAL,
+    prob_up REAL,
+    prob_range REAL,
+    prob_down REAL,
+    confidence REAL,
+    implied_abshodeh_p10_bps REAL,
+    implied_abshodeh_p50_bps REAL,
+    implied_abshodeh_p90_bps REAL,
+    meta_json TEXT,
+    PRIMARY KEY (tick_epoch, horizon, branch_id)
+);
+CREATE TABLE IF NOT EXISTS eval_branch_scores (
+    tick_epoch INTEGER NOT NULL,
+    horizon TEXT NOT NULL,
+    branch_id TEXT NOT NULL,
+    desk_group TEXT,
+    native_asset TEXT,
+    tehran_date TEXT,
+    event_cluster_key TEXT,
+    settled_epoch INTEGER,
+    native_actual_bps REAL,
+    native_err_bps REAL,
+    native_winkler_80_bps REAL,
+    native_in_band_80 INTEGER,
+    native_event_brier REAL,
+    native_actual_event TEXT,
+    decision_state TEXT,
+    called_hit INTEGER,
+    abstained INTEGER,
+    abshodeh_err_bps REAL,
+    abshodeh_err_delta_vs_unchanged_bps REAL,
+    PRIMARY KEY (tick_epoch, horizon, branch_id)
+);
+"""
 
 
 def _tehran(year: int, month: int, day: int, hour: int, minute: int = 0) -> int:
@@ -138,7 +189,12 @@ def _seed_ohlcv(path: Path, bars: list[tuple[str, int, float]]) -> None:
 
 
 def _seed_eval_ledger(path: Path, *, now_epoch: int, rows: list[dict]) -> None:
-    el.EvalLedgerStore(path).init_schema()
+    schema_conn = sqlite3.connect(str(path))
+    try:
+        schema_conn.executescript(EVAL_LEDGER_SCHEMA_SQL)
+        schema_conn.commit()
+    finally:
+        schema_conn.close()
     conn = sqlite3.connect(str(path))
     try:
         for idx, r in enumerate(rows):
@@ -156,7 +212,7 @@ def _seed_eval_ledger(path: Path, *, now_epoch: int, rows: list[dict]) -> None:
                 "(tick_epoch, horizon, branch_id, desk_group, native_asset, "
                 "available, decision_state, abstain_reason, p10_bps, p50_bps, p90_bps) "
                 "VALUES (?, ?, ?, 'BRAIN', ?, 1, ?, ?, ?, ?, ?)",
-                (tick, h, bid, el.ABSHODEH_SERIES, dec, str(r.get("abstain_reason") or ""), p50 - 20.0, p50, p50 + 20.0),
+                (tick, h, bid, ABSHODEH_SERIES, dec, str(r.get("abstain_reason") or ""), p50 - 20.0, p50, p50 + 20.0),
             )
             conn.execute(
                 "INSERT OR REPLACE INTO eval_branch_scores "
@@ -164,7 +220,7 @@ def _seed_eval_ledger(path: Path, *, now_epoch: int, rows: list[dict]) -> None:
                 "tehran_date, settled_epoch, native_actual_bps, native_err_bps, "
                 "native_winkler_80_bps, native_in_band_80, native_event_brier) "
                 "VALUES (?, ?, ?, 'BRAIN', ?, ?, ?, ?, ?, 40.0, ?, 0.15)",
-                (tick, h, bid, el.ABSHODEH_SERIES, day, tick + 3600, actual, err, int(cov)),
+                (tick, h, bid, ABSHODEH_SERIES, day, tick + 3600, actual, err, int(cov)),
             )
             # Also seed unchanged_zero_dist baseline
             conn.execute(
@@ -172,7 +228,7 @@ def _seed_eval_ledger(path: Path, *, now_epoch: int, rows: list[dict]) -> None:
                 "(tick_epoch, horizon, branch_id, desk_group, native_asset, "
                 "available, decision_state, p10_bps, p50_bps, p90_bps) "
                 "VALUES (?, ?, 'unchanged_zero_dist', 'BRAIN', ?, 1, 'CALL_RANGE', -25.0, 0.0, 25.0)",
-                (tick, h, el.ABSHODEH_SERIES),
+                (tick, h, ABSHODEH_SERIES),
             )
             conn.execute(
                 "INSERT OR REPLACE INTO eval_branch_scores "
@@ -180,7 +236,7 @@ def _seed_eval_ledger(path: Path, *, now_epoch: int, rows: list[dict]) -> None:
                 "tehran_date, settled_epoch, native_actual_bps, native_err_bps, "
                 "native_winkler_80_bps, native_in_band_80, native_event_brier) "
                 "VALUES (?, ?, 'unchanged_zero_dist', 'BRAIN', ?, ?, ?, ?, ?, 60.0, 1, 0.30)",
-                (tick, h, el.ABSHODEH_SERIES, day, tick + 3600, actual, actual),
+                (tick, h, ABSHODEH_SERIES, day, tick + 3600, actual, actual),
             )
         conn.commit()
     finally:
@@ -492,8 +548,8 @@ class TwoStageReleaseAndRetractionTests(unittest.TestCase):
             _seed_ohlcv(
                 ohlcv_db,
                 [
-                    (el.XAU_SERIES, release_ts, 2650.0),
-                    (el.XAU_SERIES, release_ts + 900, 2658.0),  # +30 bps move
+                    (XAU_SERIES, release_ts, 2650.0),
+                    (XAU_SERIES, release_ts + 900, 2658.0),  # +30 bps move
                 ],
             )
             b4a_json.write_text(
@@ -963,8 +1019,8 @@ class CalendarTechAndTransparencyTests(unittest.TestCase):
             _seed_ohlcv(
                 ohlcv_db,
                 [
-                    (el.XAU_SERIES, release_ts, 2650.0),
-                    (el.XAU_SERIES, release_ts + 900, 2658.0),
+                    (XAU_SERIES, release_ts, 2650.0),
+                    (XAU_SERIES, release_ts + 900, 2658.0),
                 ],
             )
 
