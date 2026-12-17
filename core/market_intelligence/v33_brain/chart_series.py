@@ -5,11 +5,11 @@ and ``v33_brain.clock_calendar`` modules.  Never imports numpy/pandas/torch/
 lightgbm/scipy.  Every SQLite read is strictly read-only (``file:...?mode=ro``
 with ``uri=True`` + ``PRAGMA query_only = ON``).
 
-Panel 4 (``abshodeh_bubble``) is strictly pure bubble: only
+Panel 3 (``abshodeh_bubble``) is strictly pure bubble: only
 ``bubble_toman = abshodeh - parity`` and
 ``bubble_level_bps = 10000 * ln(abshodeh / parity)``.  The ~100M Toman
 Abshodeh spot price is never selected from ``abshodeh_v33_desk.decision_grid``
-and never appears on Panel 4.
+and never appears on Panel 3.
 """
 
 from __future__ import annotations
@@ -1394,7 +1394,7 @@ def _build_master_panel(
 ) -> dict[str, Any]:
     panel = _base_panel(
         "master_price",
-        "قیمت آب‌شده — مغز مرکزی V3.3",
+        "نمودار کلی قیمت آب‌شده — مغز مرکزی V3.3 (پنل ۴)",
         "اسپات آب‌شده و پیش‌بینی ترکیبی M2 + گیت جهت‌دار C4/C8",
         "تومان",
     )
@@ -1897,7 +1897,7 @@ def _build_abshodeh_bubble_panel(
     unit_label = "bps" if unit_key == "bps" else "تومان"
     panel = _base_panel(
         "abshodeh_bubble",
-        "حباب خالص آب‌شده — پنل ۴",
+        "حباب خالص آب‌شده — پنل ۳",
         "فقط حباب خالص (اختلاف آب‌شده با برابری)؛ بدون قیمت اسپات آب‌شده",
         unit_label,
         is_pure_bubble=True,
@@ -2100,7 +2100,7 @@ def build_v33_quad_charts_payload(
     )
     herat_panel = _build_desk_price_panel(
         panel_key="herat_usd",
-        title_fa="دلار هرات — پنل ۲",
+        title_fa="دلار هرات — پنل ۱ (بالا)",
         subtitle_fa="میز دلار هرات (تومان) و پیش‌بینی عددی",
         unit="تومان",
         desk_key="HERAT",
@@ -2120,7 +2120,7 @@ def build_v33_quad_charts_payload(
     )
     xau_panel = _build_desk_price_panel(
         panel_key="xau_ounce",
-        title_fa="اونس جهانی طلا — پنل ۳",
+        title_fa="اونس جهانی طلا — پنل ۲",
         subtitle_fa="میز اونس جهانی (دلار) و بازه‌های تعطیل آخر هفته",
         unit="دلار",
         desk_key="XAU",
@@ -2164,10 +2164,10 @@ def build_v33_quad_charts_payload(
             "max_epoch": max_epoch,
         },
         "panels": {
-            "master_price": master_panel,
             "herat_usd": herat_panel,
             "xau_ounce": xau_panel,
             "abshodeh_bubble": bubble_panel,
+            "master_price": master_panel,
         },
     }
     return _sanitize(payload)

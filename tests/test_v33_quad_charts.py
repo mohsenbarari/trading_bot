@@ -633,7 +633,7 @@ class QuadChartsPanelTests(_FixtureCase):
         self.assertEqual(payload["schema_version"], "v33_quad_charts/v1")
         self.assertEqual(
             list(payload["panels"]),
-            ["master_price", "herat_usd", "xau_ounce", "abshodeh_bubble"],
+            ["herat_usd", "xau_ounce", "abshodeh_bubble", "master_price"],
         )
         self.assertEqual(
             payload["selected"],
@@ -916,7 +916,7 @@ class FailOpenAndEmbeddingTests(_FixtureCase):
         self.assertTrue(payload["available"])
         self.assertEqual(
             list(payload["panels"]),
-            ["master_price", "herat_usd", "xau_ounce", "abshodeh_bubble"],
+            ["herat_usd", "xau_ounce", "abshodeh_bubble", "master_price"],
         )
         for panel in payload["panels"].values():
             self.assertEqual(panel["actual_series"], [])
@@ -949,7 +949,7 @@ class FailOpenAndEmbeddingTests(_FixtureCase):
         )
         self.assertEqual(
             list(charts["panels"]),
-            ["master_price", "herat_usd", "xau_ounce", "abshodeh_bubble"],
+            ["herat_usd", "xau_ounce", "abshodeh_bubble", "master_price"],
         )
         self.assertEqual(charts["panels"]["abshodeh_bubble"]["unit"], "bps")
         for number in _iter_numbers(charts["panels"]["abshodeh_bubble"]):
@@ -979,10 +979,10 @@ class FailOpenAndEmbeddingTests(_FixtureCase):
 
 class QuadChartsUiRenderingTests(unittest.TestCase):
     CANVAS_IDS = (
-        "v33-chart-master",
         "v33-chart-herat",
         "v33-chart-xau",
         "v33-chart-abshodeh-bubble",
+        "v33-chart-master",
     )
 
     def test_exports_and_section_markup(self) -> None:
@@ -997,18 +997,20 @@ class QuadChartsUiRenderingTests(unittest.TestCase):
         self.assertNotIn("<script", section)
         self.assertIn('id="v33-quad-charts-section"', section)
         self.assertIn('id="v33-quad-charts-grid"', section)
+        self.assertIn('id="v33-quad-fullscreen-btn"', section)
+        self.assertIn("تمام‌صفحه ⛶", section)
         self.assertIn('data-v33-quad-data-path="/bubble-shadow/data.json"', section)
         self.assertIn('data-v33-quad-autostart="1"', section)
         self.assertIn('data-v33-quad-horizon="60m"', section)
         self.assertIn('data-v33-quad-hours="48"', section)
         self.assertIn('data-v33-quad-bubble-unit="toman"', section)
-        for canvas_id in self.CANVAS_IDS:
-            self.assertIn(f'<canvas id="{canvas_id}"', section)
+        positions = [section.index(f'id="{canvas_id}"') for canvas_id in self.CANVAS_IDS]
+        self.assertEqual(positions, sorted(positions))
         for heading in (
-            "۱) مغز مرکزی V3.3 — قیمت و جهت کلی آبشده (تومان)",
-            "۲) میز دلار هرات — نرخ و جهت دلار هرات (تومان)",
-            "۳) میز اونس جهانی — نرخ و جهت XAUUSD ($)",
-            "۴) میز حباب آبشده — مقدار و جهت خالص حباب (بدون قیمت)",
+            "۱) میز دلار هرات — نرخ و جهت دلار هرات (تومان)",
+            "۲) میز اونس جهانی — نرخ و جهت XAUUSD ($)",
+            "۳) میز حباب آبشده — مقدار و جهت خالص حباب (بدون قیمت)",
+            "۴) نمودار کلی — مغز مرکزی V3.3 (قیمت و جهت کلی آبشده · تومان)",
         ):
             self.assertIn(heading, section)
         for attribute, values in (
@@ -1021,7 +1023,7 @@ class QuadChartsUiRenderingTests(unittest.TestCase):
         for label in (
             "افق پیش‌بینی",
             "بازه زمانی",
-            "واحد حباب آب‌شده (پنل ۴)",
+            "واحد حباب آب‌شده (پنل ۳)",
             "۳۰ دقیقه",
             "۶۰ دقیقه",
             "۱۲۰ دقیقه",
@@ -1034,6 +1036,7 @@ class QuadChartsUiRenderingTests(unittest.TestCase):
             "بازه اطمینان ۸۰٪",
             "نشانگرهای جهت",
             "بروزرسانی",
+            "تمام‌صفحه ⛶",
             "به‌روزرسانی خودکار ۶۰ ثانیه‌ای",
             "واقعی",
             "پیش‌بینی",
@@ -1053,14 +1056,14 @@ class QuadChartsUiRenderingTests(unittest.TestCase):
             'class="v33-quad-btn is-active" data-v33-quad-bubble-unit="toman"',
             section,
         )
-        card4 = section.split('data-v33-quad-card="abshodeh_bubble"')[1].split(
+        card3 = section.split('data-v33-quad-card="abshodeh_bubble"')[1].split(
             "</article>"
         )[0]
-        self.assertIn("بدون قیمت", card4)
-        self.assertIn("رشد حباب ▲", card4)
-        self.assertIn("تخلیه حباب ▼", card4)
-        self.assertIn('id="v33-chart-abshodeh-bubble"', card4)
-        self.assertNotIn('id="v33-chart-master"', card4)
+        self.assertIn("بدون قیمت", card3)
+        self.assertIn("رشد حباب ▲", card3)
+        self.assertIn("تخلیه حباب ▼", card3)
+        self.assertIn('id="v33-chart-abshodeh-bubble"', card3)
+        self.assertNotIn('id="v33-chart-master"', card3)
         for badge_label in ("صعودی ↑", "نزولی ↓", "صبر ⏸", "تعطیل آخر هفته"):
             self.assertIn(badge_label, section)
 
@@ -1105,9 +1108,14 @@ class QuadChartsUiRenderingTests(unittest.TestCase):
         for token in (
             ".v33-quad-grid",
             "#v33-quad-charts-grid",
-            "grid-template-columns: repeat(2, minmax(0, 1fr))",
+            "flex-direction: column",
+            "gap: 0",
+            ".v33-quad-pane-bar",
+            ".v33-quad-fullscreen",
+            ".is-v33-fullscreen",
+            "100vh",
             "@media (max-width: 900px)",
-            "min-height: 290px",
+            "min-height: 110px",
             ".mg-v33-charts-cta",
             ".v33-quad-badge.is-up",
             ".v33-quad-badge.is-down",
@@ -1115,10 +1123,13 @@ class QuadChartsUiRenderingTests(unittest.TestCase):
             ".v33-quad-badge.is-closed",
         ):
             self.assertIn(token, css)
+        self.assertNotIn("repeat(2, minmax(0, 1fr))", css)
         lowered_css = css.lower()
         for bad in ("@import", "url(http", "cdn"):
             self.assertNotIn(bad, lowered_css)
         js = reader.V33_QUAD_CHARTS_JS
+        js_positions = [js.index(canvas_id) for canvas_id in self.CANVAS_IDS]
+        self.assertEqual(js_positions, sorted(js_positions))
         for token in (
             "devicePixelRatio",
             "requestAnimationFrame",
@@ -1126,6 +1137,10 @@ class QuadChartsUiRenderingTests(unittest.TestCase):
             "v33_quad_charts",
             "data-v33-quad-data-path",
             "v33-chart-abshodeh-bubble",
+            "v33-quad-fullscreen-btn",
+            "requestFullscreen",
+            "fullscreenchange",
+            "is-v33-fullscreen",
             "weekend_bands",
             "q10",
             "q90",

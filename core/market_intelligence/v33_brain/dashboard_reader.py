@@ -125,32 +125,32 @@ V33_QUAD_BUBBLE_UNIT_OPTIONS: tuple[tuple[str, str], ...] = (
 )
 V33_QUAD_PANEL_SPECS: tuple[tuple[str, str, str, str, str], ...] = (
     (
-        "master_price",
-        "v33-chart-master",
-        "پنل ۱",
-        "۱) مغز مرکزی V3.3 — قیمت و جهت کلی آبشده (تومان)",
-        "اسپات آب‌شده و پیش‌بینی ترکیبی M2 + گیت جهت‌دار C4/C8",
-    ),
-    (
         "herat_usd",
         "v33-chart-herat",
-        "پنل ۲",
-        "۲) میز دلار هرات — نرخ و جهت دلار هرات (تومان)",
+        "پنل ۱ · بالا",
+        "۱) میز دلار هرات — نرخ و جهت دلار هرات (تومان)",
         "اسپات دلار هرات و پیش‌بینی عددی میز",
     ),
     (
         "xau_ounce",
         "v33-chart-xau",
-        "پنل ۳",
-        "۳) میز اونس جهانی — نرخ و جهت XAUUSD ($)",
+        "پنل ۲",
+        "۲) میز اونس جهانی — نرخ و جهت XAUUSD ($)",
         "اونس جهانی طلا و بازه‌های تعطیل آخر هفته",
     ),
     (
         "abshodeh_bubble",
         "v33-chart-abshodeh-bubble",
-        "پنل ۴",
-        "۴) میز حباب آبشده — مقدار و جهت خالص حباب (بدون قیمت)",
+        "پنل ۳",
+        "۳) میز حباب آبشده — مقدار و جهت خالص حباب (بدون قیمت)",
         "فقط حباب خالص (اختلاف آب‌شده با برابری)؛ رشد حباب ▲ / تخلیه حباب ▼ / صبر ⏸ · بدون قیمت",
+    ),
+    (
+        "master_price",
+        "v33-chart-master",
+        "پنل ۴ · پایین (نمودار کلی)",
+        "۴) نمودار کلی — مغز مرکزی V3.3 (قیمت و جهت کلی آبشده · تومان)",
+        "اسپات آب‌شده و پیش‌بینی ترکیبی M2 + گیت جهت‌دار C4/C8",
     ),
 )
 
@@ -1104,6 +1104,7 @@ def _render_quad_chart_card(
     safe_canvas = html.escape(canvas_id, quote=True)
     return (
         f'<article class="v33-quad-card" data-v33-quad-card="{safe_key}">'
+        '<div class="v33-quad-pane-bar">'
         '<header class="v33-quad-card-head"><div>'
         f'<span class="v33-quad-card-kicker">{kicker}</span>'
         f'<h4 class="v33-quad-card-title">{title}</h4>'
@@ -1122,6 +1123,7 @@ def _render_quad_chart_card(
         '<span class="v33-quad-hud-item"><span>دقت جهت</span>'
         '<strong data-v33-hud="hit">—</strong></span>'
         "</div>"
+        "</div>"
         '<div class="v33-quad-canvas-wrap">'
         f'<canvas id="{safe_canvas}" class="v33-quad-canvas" '
         f'data-v33-quad-canvas="{safe_key}" dir="ltr" role="img" '
@@ -1139,11 +1141,11 @@ def render_v33_quad_charts_section(
     default_hours: int = 48,
     default_bubble_unit: str = "toman",
 ) -> str:
-    """Render the synchronized 2x2 HiDPI HTML5 canvas V3.3 chart studio.
+    """Render the unified full-screen stacked HiDPI HTML5 canvas V3.3 chart studio.
 
     The returned fragment is pure HTML (zero inline scripts) so page shells
     can inject ``V33_QUAD_CHARTS_JS`` once; CSS lives in
-    ``V33_QUAD_CHARTS_CSS``.  Panel 4 is strictly pure Abshodeh Bubble.
+    ``V33_QUAD_CHARTS_CSS``.  Panel 3 is strictly pure Abshodeh Bubble.
     """
 
     horizon, hours, bubble_unit = _normalize_quad_defaults(
@@ -1178,12 +1180,14 @@ def render_v33_quad_charts_section(
     header = (
         '<header class="v33-quad-head">'
         "<div>"
-        '<span class="v33-quad-kicker">استودیوی نمودار عملکرد و پیش‌بینی V3.3 · ۴ پنل همگام</span>'
-        '<h3 class="v33-quad-title">نمودار ۴ بخشی عملکرد و پیش‌بینی V3.3</h3>'
+        '<span class="v33-quad-kicker">چارت یکپارچه ۴ لایه همگام V3.3 · هرات / اونس / حباب / کلی</span>'
+        '<h3 class="v33-quad-title">چارت تمام‌صفحه عملکرد و پیش‌بینی V3.3</h3>'
         "</div>"
         '<div class="v33-quad-head-actions">'
         '<span class="v33-quad-status" id="v33-quad-status">'
         "به‌روزرسانی خودکار ۶۰ ثانیه‌ای</span>"
+        '<button type="button" class="v33-quad-btn v33-quad-fullscreen" '
+        'id="v33-quad-fullscreen-btn" aria-pressed="false">تمام‌صفحه ⛶</button>'
         '<button type="button" class="v33-quad-btn v33-quad-refresh" '
         'id="v33-quad-refresh-btn">بروزرسانی</button>'
         "</div>"
@@ -1199,8 +1203,8 @@ def render_v33_quad_charts_section(
         '<span class="v33-quad-group-label">بازه زمانی</span>'
         f"{hours_buttons}</div>"
         '<div class="v33-quad-group" role="group" '
-        'aria-label="واحد حباب آب‌شده (پنل ۴)">'
-        '<span class="v33-quad-group-label">واحد حباب آب‌شده (پنل ۴)</span>'
+        'aria-label="واحد حباب آب‌شده (پنل ۳)">'
+        '<span class="v33-quad-group-label">واحد حباب آب‌شده (پنل ۳)</span>'
         f"{unit_buttons}</div>"
         '<div class="v33-quad-group v33-quad-toggles">'
         '<label class="v33-quad-toggle">'
@@ -1215,14 +1219,14 @@ def render_v33_quad_charts_section(
     footer = (
         '<div class="v33-quad-foot">'
         "نشانگر زندهٔ هر پنل: صعودی ↑ / نزولی ↓ / صبر ⏸ / تعطیل آخر هفته. "
-        "هر ۴ پنل روی یک محور زمان مشترک همگام هستند؛ خط‌چین عمودی «الان» "
-        "مرز دادهٔ واقعی و ناحیهٔ پیش‌بینی است. پنل ۴ فقط حباب خالص آب‌شده "
-        "(بدون قیمت) را با خط تعادل صفر نشان می‌دهد."
+        "ترتیب یکپارچه از بالا به پایین: ۱) دلار هرات ← ۲) اونس جهانی ← "
+        "۳) حباب خالص آب‌شده (بدون قیمت، با خط تعادل صفر) ← ۴) نمودار کلی مغز مرکزی V3.3. "
+        "خط‌چین عمودی «الان» مرز دادهٔ واقعی و ناحیهٔ پیش‌بینی است."
         "</div>"
     )
     return (
         '<section id="v33-quad-charts-section" class="v33-quad-charts" '
-        'aria-label="نمودار ۴ بخشی عملکرد و پیش‌بینی V3.3" '
+        'aria-label="چارت تمام‌صفحه عملکرد و پیش‌بینی V3.3" '
         f'data-v33-quad-data-path="{safe_path}" '
         f'data-v33-quad-autostart="{autostart_attr}" '
         f'data-v33-quad-horizon="{horizon}" '
@@ -1896,26 +1900,37 @@ V33_DASHBOARD_CSS = """
 """
 
 V33_QUAD_CHARTS_CSS = """
+.wrap:has(#workspace-panel-bubble-shadow:not([hidden])) {
+  width: min(100vw - 16px, 2400px); margin: 8px auto 24px;
+}
+body.v33-quad-fs-open { overflow: hidden; }
 .v33-quad-charts {
-  display: grid; gap: 12px; direction: rtl; margin: 14px 0;
-  padding: 16px 18px; border-radius: 18px;
-  background: #101a30; border: 1px solid rgba(56, 189, 248, 0.28);
-  color: #f8fafc;
+  display: flex; flex-direction: column; gap: 6px; direction: rtl; margin: 10px 0;
+  padding: 10px 12px; width: 100%; height: calc(100vh - 24px); min-height: 760px;
+  border-radius: 16px; background: #101a30;
+  border: 1px solid rgba(56, 189, 248, 0.28); color: #f8fafc;
+}
+.v33-quad-charts:fullscreen,
+.v33-quad-charts:-webkit-full-screen,
+.v33-quad-charts.is-v33-fullscreen {
+  position: fixed; inset: 0; width: 100vw; height: 100vh;
+  max-width: none; min-height: 0; margin: 0; border-radius: 0;
+  z-index: 9999; padding: 8px 10px; background: #091020; border: 0;
 }
 .v33-quad-head {
   display: flex; flex-wrap: wrap; justify-content: space-between;
-  align-items: center; gap: 10px;
+  align-items: center; gap: 8px; flex: 0 0 auto;
 }
 .v33-quad-kicker {
   display: block; font-size: 11px; font-weight: 700; color: #7dd3fc;
 }
-.v33-quad-title { margin: 2px 0 0; font-size: 15px; }
+.v33-quad-title { margin: 1px 0 0; font-size: 14px; }
 .v33-quad-head-actions {
   display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
 }
 .v33-quad-status { font-size: 11px; color: #94a3b8; }
 .v33-quad-btn {
-  font-family: inherit; font-size: 12px; padding: 5px 11px;
+  font-family: inherit; font-size: 11px; padding: 4px 10px;
   border-radius: 999px; border: 1px solid rgba(148, 163, 184, 0.35);
   background: rgba(15, 23, 42, 0.75); color: #e2e8f0; cursor: pointer;
 }
@@ -1924,51 +1939,72 @@ V33_QUAD_CHARTS_CSS = """
   border-color: rgba(56, 189, 248, 0.75);
   background: rgba(56, 189, 248, 0.18); color: #e0f2fe; font-weight: 700;
 }
+.v33-quad-fullscreen {
+  border-color: rgba(56, 189, 248, 0.55);
+  background: rgba(56, 189, 248, 0.16); color: #bae6fd; font-weight: 700;
+}
+.v33-quad-fullscreen.is-active {
+  border-color: rgba(251, 113, 133, 0.65);
+  background: rgba(244, 63, 94, 0.18); color: #fecdd3;
+}
 .v33-quad-refresh {
   border-color: rgba(245, 158, 11, 0.5);
   background: rgba(245, 158, 11, 0.16); color: #fde68a;
 }
 .v33-quad-toolbar {
-  display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center;
-  padding: 10px 12px; border-radius: 14px;
+  display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center;
+  padding: 6px 10px; border-radius: 12px; flex: 0 0 auto;
   background: rgba(11, 19, 41, 0.65);
   border: 1px solid rgba(148, 163, 184, 0.18);
 }
 .v33-quad-group {
-  display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+  display: flex; flex-wrap: wrap; gap: 5px; align-items: center;
 }
 .v33-quad-group-label { font-size: 11px; color: #94a3b8; }
 .v33-quad-toggle {
-  display: inline-flex; align-items: center; gap: 5px;
-  font-size: 12px; color: #cbd5e1; cursor: pointer;
+  display: inline-flex; align-items: center; gap: 4px;
+  font-size: 11px; color: #cbd5e1; cursor: pointer;
 }
 .v33-quad-grid,
 #v33-quad-charts-grid {
-  display: grid; gap: 12px;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  display: flex; flex-direction: column; gap: 0; flex: 1 1 auto; min-height: 0;
+  border-radius: 14px; overflow: hidden; background: #0b1426;
+  border: 1px solid rgba(56, 189, 248, 0.34);
 }
-@media (max-width: 900px) {
-  .v33-quad-grid,
-  #v33-quad-charts-grid { grid-template-columns: 1fr; }
+.v33-quad-charts.is-crosshair #v33-quad-charts-grid {
+  border-color: rgba(56, 189, 248, 0.62);
 }
 .v33-quad-card {
-  display: grid; gap: 8px; padding: 12px 14px; border-radius: 16px;
-  background: #141f36; border: 1px solid rgba(148, 163, 184, 0.22);
-  min-width: 0;
+  display: flex; flex-direction: column; flex: 1 1 0; min-height: 145px;
+  padding: 0; gap: 0; border-radius: 0; border: 0;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.24);
+  background: #0b1426; min-width: 0;
 }
-.v33-quad-charts.is-crosshair .v33-quad-card {
-  border-color: rgba(56, 189, 248, 0.45);
+.v33-quad-card[data-v33-quad-card="master_price"] {
+  flex: 1.28 1 0; min-height: 180px; border-bottom: 0;
+}
+.v33-quad-pane-bar {
+  display: flex; flex-wrap: wrap; align-items: center;
+  justify-content: space-between; gap: 4px 12px; flex: 0 0 auto;
+  padding: 4px 10px; background: rgba(15, 23, 42, 0.82);
+  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
 }
 .v33-quad-card-head {
-  display: flex; flex-wrap: wrap; justify-content: space-between;
-  align-items: flex-start; gap: 8px;
+  display: flex; flex-wrap: wrap; justify-content: flex-start;
+  align-items: center; gap: 8px;
 }
-.v33-quad-card-kicker { display: block; font-size: 10px; color: #94a3b8; }
-.v33-quad-card-title { margin: 2px 0 0; font-size: 13px; color: #f8fafc; }
-.v33-quad-card-sub { display: block; font-size: 10px; color: #94a3b8; }
+.v33-quad-card-kicker {
+  display: inline-block; font-size: 10px; color: #7dd3fc; margin-inline-end: 6px;
+}
+.v33-quad-card-title {
+  display: inline-block; margin: 0; font-size: 12px; color: #f8fafc;
+}
+.v33-quad-card-sub {
+  display: inline-block; font-size: 10px; color: #94a3b8; margin-inline-start: 6px;
+}
 .v33-quad-badge {
   display: inline-flex; align-items: center; gap: 4px;
-  padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 800;
+  padding: 2px 8px; border-radius: 999px; font-size: 10px; font-weight: 800;
   border: 1px solid rgba(148, 163, 184, 0.35);
   background: rgba(15, 23, 42, 0.75); color: #cbd5e1; white-space: nowrap;
 }
@@ -1995,14 +2031,23 @@ V33_QUAD_CHARTS_CSS = """
 .v33-quad-hud-item { display: inline-flex; align-items: center; gap: 4px; }
 .v33-quad-hud strong { color: #f8fafc; font-weight: 700; }
 .v33-quad-canvas-wrap {
-  position: relative; min-height: 290px; border-radius: 12px;
-  overflow: hidden; background: #0b1426;
-  border: 1px solid rgba(148, 163, 184, 0.16);
+  position: relative; flex: 1 1 auto; min-height: 110px;
+  border-radius: 0; border: 0; overflow: hidden; background: #0b1426;
 }
 .v33-quad-canvas {
-  display: block; width: 100%; height: 290px; touch-action: pan-y;
+  display: block; width: 100%; height: 100%; touch-action: pan-y;
 }
-.v33-quad-foot { font-size: 11px; color: #94a3b8; }
+.v33-quad-foot { font-size: 11px; color: #94a3b8; flex: 0 0 auto; }
+@media (max-width: 900px) {
+  .v33-quad-charts:not(.is-v33-fullscreen) { height: auto; min-height: 0; }
+  .v33-quad-charts:not(.is-v33-fullscreen) .v33-quad-card {
+    flex: 0 0 auto; min-height: 0;
+  }
+  .v33-quad-charts:not(.is-v33-fullscreen) .v33-quad-canvas-wrap {
+    min-height: 185px; height: 185px;
+  }
+  .v33-quad-card-sub { display: none; }
+}
 .mg-v33-charts-cta {
   display: inline-flex; align-items: center; gap: 4px;
   padding: 4px 10px; border-radius: 999px; font-size: 11px;
@@ -2021,7 +2066,7 @@ V33_POD_PAGE_CSS = (
 body { margin:0; background:#0b1329; color:#f8fafc;
   font-family:Vazirmatn,Tahoma,sans-serif; line-height:1.9; }
 a { color:#f59e0b; text-decoration:none; }
-.pod-shell { width:min(1180px, 95%); margin:24px auto 48px; display:grid; gap:16px; }
+.pod-shell { width:min(100vw - 16px, 2400px); margin:12px auto 32px; display:grid; gap:16px; }
 .pod-head { display:flex; flex-wrap:wrap; justify-content:space-between;
   align-items:flex-start; gap:12px; padding:18px 20px; border-radius:18px;
   background:#141f36; border:1px solid rgba(245,158,11,.35); }
@@ -2093,10 +2138,10 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
   var GRID_ID = "v33-quad-charts-grid";
   var REFRESH_MS = 60000;
   var PANELS = [
-    { key: "master_price", canvasId: "v33-chart-master" },
-    { key: "herat_usd", canvasId: "v33-chart-herat" },
-    { key: "xau_ounce", canvasId: "v33-chart-xau" },
-    { key: "abshodeh_bubble", canvasId: "v33-chart-abshodeh-bubble" }
+    { key: "herat_usd", canvasId: "v33-chart-herat", isTop: true, isBottom: false },
+    { key: "xau_ounce", canvasId: "v33-chart-xau", isTop: false, isBottom: false },
+    { key: "abshodeh_bubble", canvasId: "v33-chart-abshodeh-bubble", isTop: false, isBottom: false },
+    { key: "master_price", canvasId: "v33-chart-master", isTop: false, isBottom: true }
   ];
   var FA_DIGITS = ["۰", "۱", "۲", "۳", "۴", "۵", "۶", "۷", "۸", "۹"];
   var COLORS = {
@@ -2258,7 +2303,7 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
     var rect = canvas.getBoundingClientRect();
     if (!rect || rect.width < 10 || rect.height < 10) return null;
     var cssWidth = Math.max(220, Math.round(rect.width));
-    var cssHeight = Math.max(220, Math.round(rect.height));
+    var cssHeight = Math.max(96, Math.round(rect.height));
     var ratio = Math.max(1, window.devicePixelRatio || 1);
     var pixelWidth = Math.round(cssWidth * ratio);
     var pixelHeight = Math.round(cssHeight * ratio);
@@ -2272,11 +2317,11 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
     return { ctx: ctx, width: cssWidth, height: cssHeight };
   }
 
-  function geometry(width, height) {
-    var plotL = 14;
-    var plotR = Math.max(plotL + 40, width - 66);
-    var plotT = 14;
-    var plotB = Math.max(plotT + 40, height - 28);
+  function geometry(width, height, isBottom) {
+    var plotL = 12;
+    var plotR = Math.max(plotL + 40, width - 78);
+    var plotT = 8;
+    var plotB = Math.max(plotT + 36, height - (isBottom ? 26 : 6));
     return {
       plotL: plotL, plotR: plotR, plotT: plotT, plotB: plotB,
       plotW: plotR - plotL, plotH: plotB - plotT
@@ -2457,10 +2502,12 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
     var ctx = prepared.ctx;
     var width = prepared.width;
     var height = prepared.height;
+    var isBottom = !!(spec && spec.isBottom);
+    var isTop = !!(spec && spec.isTop);
     ctx.clearRect(0, 0, width, height);
     ctx.fillStyle = COLORS.bg;
     ctx.fillRect(0, 0, width, height);
-    var geo = geometry(width, height);
+    var geo = geometry(width, height, isBottom);
     var bounds = panel ? computeBounds(panel, state.showBand) : null;
     if (!panel || !bounds || !range) {
       ctx.fillStyle = COLORS.muted;
@@ -2472,7 +2519,7 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
     }
     var i;
 
-    /* Weekend closure bands (Panel 3 XAU). */
+    /* Weekend closure bands (Panel 2 XAU). */
     var bands = Array.isArray(panel.weekend_bands) ? panel.weekend_bands : [];
     for (i = 0; i < bands.length; i++) {
       var band = bands[i] || {};
@@ -2510,18 +2557,20 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
       ctx.lineTo(nowX, geo.plotB);
       ctx.stroke();
       ctx.restore();
-      ctx.fillStyle = COLORS.nowText;
-      ctx.font = "10px Tahoma, sans-serif";
-      ctx.textAlign = nowX > geo.plotR - 30 ? "right" : "left";
-      ctx.textBaseline = "top";
-      ctx.fillText(
-        "الان",
-        nowX + (nowX > geo.plotR - 30 ? -4 : 4),
-        geo.plotT + 4
-      );
+      if (isTop) {
+        ctx.fillStyle = COLORS.nowText;
+        ctx.font = "10px Tahoma, sans-serif";
+        ctx.textAlign = nowX > geo.plotR - 30 ? "right" : "left";
+        ctx.textBaseline = "top";
+        ctx.fillText(
+          "الان",
+          nowX + (nowX > geo.plotR - 30 ? -4 : 4),
+          geo.plotT + 3
+        );
+      }
     }
 
-    /* Gridlines + Persian axis labels. */
+    /* Gridlines + Persian axis labels (shared X-axis labels on bottom pane). */
     ctx.save();
     ctx.strokeStyle = COLORS.grid;
     ctx.lineWidth = 1;
@@ -2539,7 +2588,7 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
       ctx.textBaseline = "middle";
       ctx.fillText(fmtAxis(panel, yv), geo.plotR + 6, yy);
     }
-    var xTicks = niceTicks(range.min, range.max, 5);
+    var xTicks = niceTicks(range.min, range.max, 6);
     var withDate = range.max - range.min > 36 * 3600;
     for (i = 0; i < xTicks.length; i++) {
       var xv = xTicks[i];
@@ -2549,14 +2598,23 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
       ctx.moveTo(xx, geo.plotT);
       ctx.lineTo(xx, geo.plotB);
       ctx.stroke();
-      ctx.fillStyle = COLORS.axis;
-      ctx.textAlign = "center";
-      ctx.textBaseline = "top";
-      var labelX = Math.min(Math.max(xx, geo.plotL + 28), geo.plotR - 28);
-      ctx.fillText(fmtTime(xv, withDate), labelX, geo.plotB + 6);
+      if (isBottom) {
+        ctx.fillStyle = COLORS.axis;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "top";
+        var labelX = Math.min(Math.max(xx, geo.plotL + 28), geo.plotR - 28);
+        ctx.fillText(fmtTime(xv, withDate), labelX, geo.plotB + 6);
+      }
     }
-    ctx.strokeStyle = "rgba(148, 163, 184, 0.2)";
-    ctx.strokeRect(geo.plotL, geo.plotT, geo.plotW, geo.plotH);
+    ctx.strokeStyle = "rgba(148, 163, 184, 0.24)";
+    ctx.beginPath();
+    ctx.moveTo(geo.plotR, geo.plotT);
+    ctx.lineTo(geo.plotR, geo.plotB);
+    if (isBottom) {
+      ctx.moveTo(geo.plotL, geo.plotB);
+      ctx.lineTo(geo.plotR, geo.plotB);
+    }
+    ctx.stroke();
     ctx.restore();
 
     /* Panel 4 horizontal zero equilibrium line. */
@@ -2842,19 +2900,23 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
         ctx.stroke();
         ctx.restore();
       }
-      ctx.save();
-      ctx.font = "10px Tahoma, sans-serif";
-      ctx.fillStyle = COLORS.crosshairText;
-      ctx.textBaseline = "top";
-      var hoverLabel = fmtTime(hoverEpoch, range.max - range.min > 36 * 3600);
-      if (crossX > geo.plotR - 70) {
-        ctx.textAlign = "right";
-        ctx.fillText(hoverLabel, crossX - 4, geo.plotT + 2);
-      } else {
-        ctx.textAlign = "left";
-        ctx.fillText(hoverLabel, crossX + 4, geo.plotT + 2);
+      if (isTop || isBottom) {
+        ctx.save();
+        ctx.font = "10px Tahoma, sans-serif";
+        ctx.textBaseline = "top";
+        var hoverLabel = fmtTime(hoverEpoch, range.max - range.min > 36 * 3600);
+        var labelY = isTop ? (geo.plotT + 2) : (geo.plotB + 6);
+        var alignRight = crossX > geo.plotR - 70;
+        if (isBottom) {
+          ctx.fillStyle = COLORS.bg;
+          var pillX = alignRight ? Math.max(geo.plotL, crossX - 66) : Math.min(geo.plotR - 62, crossX + 2);
+          ctx.fillRect(pillX, geo.plotB + 3, 64, 16);
+        }
+        ctx.fillStyle = COLORS.crosshairText;
+        ctx.textAlign = alignRight ? "right" : "left";
+        ctx.fillText(hoverLabel, alignRight ? (crossX - 4) : (crossX + 4), labelY);
+        ctx.restore();
       }
-      ctx.restore();
     }
   }
 
@@ -3133,12 +3195,73 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
     return true;
   }
 
+  function nativeFullscreenEl() {
+    return document.fullscreenElement || document.webkitFullscreenElement || null;
+  }
+
+  function isFullscreen(sec) {
+    if (!sec) return false;
+    return nativeFullscreenEl() === sec || sec.classList.contains("is-v33-fullscreen");
+  }
+
+  function syncFullscreenUi(sec) {
+    var active = isFullscreen(sec);
+    if (sec) sec.classList.toggle("is-v33-fullscreen", active);
+    if (document.body) document.body.classList.toggle("v33-quad-fs-open", active);
+    var btn = document.getElementById("v33-quad-fullscreen-btn");
+    if (btn) {
+      btn.textContent = active ? "خروج از تمام‌صفحه ✕" : "تمام‌صفحه ⛶";
+      btn.setAttribute("aria-pressed", active ? "true" : "false");
+      btn.classList.toggle("is-active", active);
+    }
+  }
+
+  function toggleFullscreen(sec) {
+    if (!sec) return;
+    var active = isFullscreen(sec);
+    if (active) {
+      sec.classList.remove("is-v33-fullscreen");
+      if (document.body) document.body.classList.remove("v33-quad-fs-open");
+      try {
+        if (nativeFullscreenEl() === sec) {
+          var exitFn = document.exitFullscreen || document.webkitExitFullscreen;
+          if (typeof exitFn === "function") {
+            var exitRes = exitFn.call(document);
+            if (exitRes && typeof exitRes.catch === "function") {
+              exitRes.catch(function () {});
+            }
+          }
+        }
+      } catch (_error) {}
+    } else {
+      sec.classList.add("is-v33-fullscreen");
+      if (document.body) document.body.classList.add("v33-quad-fs-open");
+      try {
+        var reqFn = sec.requestFullscreen || sec.webkitRequestFullscreen;
+        if (typeof reqFn === "function") {
+          var reqRes = reqFn.call(sec);
+          if (reqRes && typeof reqRes.catch === "function") {
+            reqRes.catch(function () {});
+          }
+        }
+      } catch (_error) {}
+    }
+    syncFullscreenUi(sec);
+    requestRender();
+    window.setTimeout(requestRender, 60);
+  }
+
   function bindSection(sec) {
     if (sec.__v33QuadSectionBound) return;
     sec.__v33QuadSectionBound = true;
+    syncFullscreenUi(sec);
     sec.addEventListener("click", function (event) {
       var target = event.target instanceof Element ? event.target : null;
       if (!target) return;
+      if (target.closest("#v33-quad-fullscreen-btn")) {
+        toggleFullscreen(sec);
+        return;
+      }
       var horizonBtn = target.closest("button[data-v33-quad-horizon]");
       if (horizonBtn) {
         var nextHorizon = horizonBtn.getAttribute("data-v33-quad-horizon");
@@ -3200,7 +3323,7 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
         if (!range || range.max <= range.min) return;
         var rect = canvas.getBoundingClientRect();
         if (!rect || rect.width < 10) return;
-        var geo = geometry(rect.width, rect.height);
+        var geo = geometry(rect.width, rect.height, !!spec.isBottom);
         var x = clientX - rect.left;
         var fraction = (x - geo.plotL) / Math.max(1, geo.plotW);
         fraction = Math.max(0, Math.min(1, fraction));
@@ -3250,14 +3373,40 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
     if (state.windowBound) return;
     state.windowBound = true;
     window.addEventListener("resize", requestRender);
+    var onFullscreenChange = function () {
+      var sec = sectionEl();
+      if (!sec) return;
+      if (nativeFullscreenEl() === sec) {
+        sec.classList.add("is-v33-fullscreen");
+      } else {
+        sec.classList.remove("is-v33-fullscreen");
+      }
+      syncFullscreenUi(sec);
+      requestRender();
+      window.setTimeout(requestRender, 60);
+    };
+    document.addEventListener("fullscreenchange", onFullscreenChange);
+    document.addEventListener("webkitfullscreenchange", onFullscreenChange);
+    document.addEventListener("keydown", function (event) {
+      if (event.key !== "Escape") return;
+      var sec = sectionEl();
+      if (!sec || nativeFullscreenEl()) return;
+      if (sec.classList.contains("is-v33-fullscreen")) {
+        sec.classList.remove("is-v33-fullscreen");
+        syncFullscreenUi(sec);
+        requestRender();
+      }
+    });
     if (typeof window.ResizeObserver === "function") {
       try {
         var grid = document.getElementById(GRID_ID);
-        if (grid) {
+        var secNode = sectionEl();
+        if (grid || secNode) {
           state.resizeObserver = new window.ResizeObserver(function () {
             requestRender();
           });
-          state.resizeObserver.observe(grid);
+          if (grid) state.resizeObserver.observe(grid);
+          if (secNode) state.resizeObserver.observe(secNode);
         }
       } catch (_error) {}
     }

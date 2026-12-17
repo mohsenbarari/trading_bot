@@ -958,10 +958,10 @@ class LiveServerIntegrationTests(_TempRepoCase):
 class QuadChartsEmbeddingTests(unittest.TestCase):
     SECRET_MARKERS = ("llm_usage", "spend_usd", "openai/", "model_id")
     CANVAS_IDS = (
-        "v33-chart-master",
         "v33-chart-herat",
         "v33-chart-xau",
         "v33-chart-abshodeh-bubble",
+        "v33-chart-master",
     )
 
     def _snapshot(self, **kwargs) -> dict:
@@ -988,6 +988,9 @@ class QuadChartsEmbeddingTests(unittest.TestCase):
         self.assertIn('data-v33-quad-bubble-unit="toman"', panel)
         for canvas_id in self.CANVAS_IDS:
             self.assertIn(f'<canvas id="{canvas_id}"', panel)
+        positions = [panel.index(f'id="{canvas_id}"') for canvas_id in self.CANVAS_IDS]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn('id="v33-quad-fullscreen-btn"', panel)
         self.assertIn("بدون قیمت", panel)
         # Pure HTML fragment: the existing refresh script stays the only script.
         self.assertEqual(panel.count("<script>"), 1)
@@ -1032,11 +1035,19 @@ class QuadChartsEmbeddingTests(unittest.TestCase):
             self.assertIn('data-v33-quad-autostart="1"', page)
             for canvas_id in self.CANVAS_IDS:
                 self.assertIn(f'<canvas id="{canvas_id}"', page)
+            positions = [
+                page.index(f'<canvas id="{canvas_id}"')
+                for canvas_id in self.CANVAS_IDS
+            ]
+            self.assertEqual(positions, sorted(positions))
             self.assertIn("بدون قیمت", page)
-            # Quad chart CSS is embedded in the standalone page.
-            self.assertIn("grid-template-columns: repeat(2, minmax(0, 1fr))", page)
+            # Unified full-screen stacked chart CSS is embedded in the standalone page.
+            self.assertIn("flex-direction: column", page)
+            self.assertIn(".is-v33-fullscreen", page)
             self.assertIn("@media (max-width: 900px)", page)
-            self.assertIn("min-height: 290px", page)
+            self.assertIn("min-height: 110px", page)
+            self.assertNotIn("repeat(2, minmax(0, 1fr))", page)
+            self.assertIn('id="v33-quad-fullscreen-btn"', page)
             # Quad chart JS is embedded in the standalone page.
             self.assertIn("window.__v33QuadChartsBoot", page)
             self.assertIn("devicePixelRatio", page)
@@ -1076,12 +1087,21 @@ class QuadChartsLivePageTests(unittest.TestCase):
         self.assertIn('id="v33-quad-charts-grid"', page)
         for canvas_id in self.CANVAS_IDS:
             self.assertIn(f'<canvas id="{canvas_id}"', page)
+        positions = [
+            page.index(f'<canvas id="{canvas_id}"') for canvas_id in self.CANVAS_IDS
+        ]
+        self.assertEqual(positions, sorted(positions))
         self.assertIn(
             'data-v33-quad-data-path="/estimate/bubble-shadow/data.json"', page
         )
         self.assertIn('data-v33-quad-autostart="1"', page)
-        self.assertIn("grid-template-columns: repeat(2, minmax(0, 1fr))", page)
-        self.assertIn("min-height: 290px", page)
+        self.assertIn("flex-direction: column", page)
+        self.assertIn(".is-v33-fullscreen", page)
+        self.assertIn("min-height: 110px", page)
+        grid_css = page.split("#v33-quad-charts-grid {")[1].split("}")[0]
+        self.assertIn("flex-direction: column", grid_css)
+        self.assertNotIn("repeat(2, minmax(0, 1fr))", grid_css)
+        self.assertIn('id="v33-quad-fullscreen-btn"', page)
         self.assertIn("window.__v33QuadChartsBoot", page)
         self.assertIn("__v33QuadChartsBoot", page)
         self.assertIn("mg-v33-charts-cta", page)
