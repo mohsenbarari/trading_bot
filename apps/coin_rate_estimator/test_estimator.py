@@ -2775,5 +2775,137 @@ class EstimatorTests(unittest.TestCase):
         self.assertNotIn("term_structure_cap", settlements["CASH"]["rates"][0])
 
 
+    def test_day_after_tomorrow_settlement_renders_audit_status_not_pending_review(self) -> None:
+        from live_server import (
+            query_model_event_audit,
+            render_live_rows,
+            render_model_event_audit,
+        )
+
+        event_time = (
+            datetime.now(timezone.utc)
+            .replace(microsecond=0)
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+        live_html = render_live_rows(
+            [
+                {
+                    "event_time_utc": event_time,
+                    "commodity": "امام",
+                    "side": "BUY",
+                    "price": 253_500,
+                    "quantity": 10,
+                    "settlement": "DAY_AFTER_TOMORROW",
+                    "model_eligible": 0,
+                    "exclusion_reason": "DAY_AFTER_TOMORROW_SETTLEMENT_EXCLUDED",
+                }
+            ],
+            kind="offer",
+        )
+        self.assertIn("پس‌فردایی", live_html)
+        self.assertIn("پس‌فردایی؛ فقط گزارش", live_html)
+        self.assertNotIn("نیازمند بررسی", live_html)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            db_path = root / "conversation.sqlite3"
+            calibration_db = root / "missing-calibration.sqlite3"
+            feedback_db = root / "feedback.sqlite3"
+            relevance_day_after = (
+                '{"source_event_time_utc":"'
+                + event_time
+                + '","canonical_settlement_term":"DAY_AFTER_TOMORROW"}'
+            )
+            relevance_unknown = '{"source_event_time_utc":"' + event_time + '"}'
+            connection = sqlite3.connect(db_path)
+            connection.executescript(
+                """
+                CREATE TABLE canonical_group_projection(
+                    event_key BLOB PRIMARY KEY,event_type TEXT,row_id INTEGER,
+                    message_id INTEGER,projected_at_utc TEXT,projection_version TEXT
+                );
+                CREATE TABLE messages(
+                    import_id INTEGER,message_id INTEGER,event_time_utc TEXT,
+                    source_html_file TEXT,relevance_json TEXT,
+                    PRIMARY KEY(import_id,message_id)
+                );
+                CREATE TABLE offers(
+                    id INTEGER PRIMARY KEY,import_id INTEGER,message_id INTEGER,
+                    commodity TEXT,side TEXT,price INTEGER,quantity INTEGER,
+                    settlement TEXT
+                );
+                CREATE TABLE confirmed_trades(
+                    id INTEGER PRIMARY KEY,import_id INTEGER,
+                    confirmation_message_id INTEGER,event_time_utc TEXT,
+                    commodity TEXT,side TEXT,price INTEGER,quantity INTEGER,
+                    settlement TEXT,context_json TEXT
+                );
+                CREATE TABLE offer_market_quality(
+                    offer_id INTEGER PRIMARY KEY,realtime_eligible INTEGER,
+                    exclusion_reason TEXT
+                );
+                CREATE TABLE trade_market_quality(
+                    trade_id INTEGER PRIMARY KEY,realtime_eligible INTEGER,
+                    exclusion_reason TEXT
+                );
+                """
+            )
+            connection.execute(
+                "INSERT INTO canonical_group_projection VALUES(?,?,?,?,?,?)",
+                (b"k1", "OFFER", 1, 1, event_time, "test"),
+            )
+            connection.execute(
+                "INSERT INTO messages VALUES(?,?,?,?,?)",
+                (-1, 1, event_time, "group_2", relevance_day_after),
+            )
+            connection.execute(
+                "INSERT INTO offers VALUES(?,?,?,?,?,?,?,?)",
+                (1, -1, 1, "امام", "BUY", 253_500, 10, "DAY_AFTER_TOMORROW"),
+            )
+            connection.execute(
+                "INSERT INTO offer_market_quality VALUES(?,?,?)",
+                (1, 0, "DAY_AFTER_TOMORROW_SETTLEMENT_EXCLUDED"),
+            )
+            connection.execute(
+                "INSERT INTO canonical_group_projection VALUES(?,?,?,?,?,?)",
+                (b"k2", "OFFER", 2, 2, event_time, "test"),
+            )
+            connection.execute(
+                "INSERT INTO messages VALUES(?,?,?,?,?)",
+                (-1, 2, event_time, "group_2", relevance_unknown),
+            )
+            connection.execute(
+                "INSERT INTO offers VALUES(?,?,?,?,?,?,?,?)",
+                (2, -1, 2, "نامشخص", "SELL", 254_000, 5, "TOMORROW"),
+            )
+            connection.execute(
+                "INSERT INTO offer_market_quality VALUES(?,?,?)",
+                (2, 0, "CANONICAL_QUALITY_NOT_ELIGIBLE"),
+            )
+            connection.commit()
+            connection.close()
+
+            audit = query_model_event_audit(
+                db_path,
+                calibration_db,
+                feedback_db=feedback_db,
+                range_type="today",
+            )
+            by_price = {event["price_toman"]: event for event in audit["events"]}
+            self.assertEqual(
+                by_price[253_500_000]["status"],
+                "AUDIT_ONLY_SETTLEMENT",
+            )
+            self.assertEqual(
+                by_price[254_000_000]["status"],
+                "PENDING_REVIEW",
+            )
+            rendered = render_model_event_audit(audit)
+            self.assertIn("پس‌فردایی؛ فقط گزارش", rendered)
+            self.assertIn("خرید · پس‌فردایی", rendered)
+            self.assertIn("نیازمند بررسی", rendered)
+
+
 if __name__ == "__main__":
     unittest.main()

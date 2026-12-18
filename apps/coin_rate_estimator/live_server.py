@@ -1580,6 +1580,12 @@ CONFIDENCE_FA = {
 }
 
 SETTLEMENT_FA = {"CASH": "نقدی", "TOMORROW": "فردایی"}
+OFFER_SETTLEMENT_FA = {
+    "CASH": "نقدی",
+    "TODAY": "امروزی",
+    "TOMORROW": "فردایی",
+    "DAY_AFTER_TOMORROW": "پس‌فردایی",
+}
 
 
 def render_rate_rows(rates: list[dict[str, Any]]) -> str:
@@ -1808,6 +1814,8 @@ def render_live_rows(items: list[dict[str, Any]], *, kind: str) -> str:
             status = "<small class='fact-status audit'>دیررس؛ فقط گزارش</small>"
         elif reason == "CONDITIONAL_GROUP_FACT":
             status = "<small class='fact-status audit'>شرطی؛ فقط گزارش</small>"
+        elif reason == "DAY_AFTER_TOMORROW_SETTLEMENT_EXCLUDED":
+            status = "<small class='fact-status audit'>پس‌فردایی؛ فقط گزارش</small>"
         else:
             status = "<small class='fact-status review'>نیازمند بررسی</small>"
         rows.append(
@@ -1815,7 +1823,7 @@ def render_live_rows(items: list[dict[str, Any]], *, kind: str) -> str:
             f"<time>{fa_datetime(item.get('event_time_utc'))}</time> "
             f"<strong>{html.escape(str(item.get('commodity') or '—'))}</strong> "
             f"{side.get(str(item.get('side')), '—')} {fa_number(item.get('price'))}{quantity}"
-            f" <small>{SETTLEMENT_FA.get(str(item.get('settlement')), '—')}</small>"
+            f" <small>{OFFER_SETTLEMENT_FA.get(str(item.get('settlement')), '—')}</small>"
             f" {status}"
             "</li>"
         )
@@ -2302,6 +2310,7 @@ _FEEDBACK_SETTLEMENT_LABELS = {
     "CASH": "نقدی",
     "TODAY": "امروزی کاغذی",
     "TOMORROW": "فردایی",
+    "DAY_AFTER_TOMORROW": "پس‌فردایی",
 }
 _PARSER_FEEDBACK_ERROR_FA = {
     "parser_feedback_event_not_found": "این رویداد دیگر در دفتر canonical موجود نیست.",
@@ -2686,6 +2695,8 @@ def query_model_event_audit(
             status = "AUDIT_ONLY_LATE"
         elif reason == "CONDITIONAL_GROUP_FACT":
             status = "AUDIT_ONLY_CONDITIONAL"
+        elif reason == "DAY_AFTER_TOMORROW_SETTLEMENT_EXCLUDED":
+            status = "AUDIT_ONLY_SETTLEMENT"
         else:
             status = "PENDING_REVIEW"
         events.append(
@@ -2923,6 +2934,7 @@ _EVENT_AUDIT_STATUS_FA = {
     "MODEL_INPUT": "ورودی واقعی مدل",
     "AUDIT_ONLY_LATE": "دیررس؛ فقط گزارش",
     "AUDIT_ONLY_CONDITIONAL": "شرطی؛ فقط گزارش",
+    "AUDIT_ONLY_SETTLEMENT": "پس‌فردایی؛ فقط گزارش",
     "PENDING_REVIEW": "نیازمند بررسی",
 }
 
@@ -3134,7 +3146,7 @@ def render_model_event_audit(audit: dict[str, Any]) -> str:
               <label>سمت<select id='feedback-side' required><option value='BUY'>خرید</option><option value='SELL'>فروش</option></select></label>
               <label>فی کامل (تومان)<input id='feedback-price' type='number' min='1000' step='1000' required></label>
               <label>تعداد<input id='feedback-quantity' type='number' min='1' max='100' required></label>
-              <label>تسویه<select id='feedback-settlement' required><option value='CASH'>نقدی</option><option value='TODAY'>امروزی کاغذی</option><option value='TOMORROW'>فردایی</option></select></label>
+              <label>تسویه<select id='feedback-settlement' required><option value='CASH'>نقدی</option><option value='TODAY'>امروزی کاغذی</option><option value='TOMORROW'>فردایی</option><option value='DAY_AFTER_TOMORROW'>پس‌فردایی</option></select></label>
               <label>نوع بازار<select id='feedback-trade-form' required><option value='PHYSICAL'>فیزیکی</option><option value='PAPER_NORMAL'>کاغذی عادی</option><option value='PAPER_REVERSE'>کاغذی معکوس</option><option value='PAPER_SWIM'>کاغذی شنا</option></select></label>
               <label class='feedback-toggle'><input id='feedback-conditional' type='checkbox'> آفر/معامله شرطی است</label>
             </div>
@@ -3204,7 +3216,7 @@ def query_user_details(
                     "side": "خرید" if d.get("side") == "BUY" else "فروش",
                     "price": fa_number(d.get("price")),
                     "quantity": fa_number(q),
-                    "settlement": SETTLEMENT_FA.get(str(d.get("settlement")), "—"),
+                    "settlement": OFFER_SETTLEMENT_FA.get(str(d.get("settlement")), "—"),
                     "text": html.escape(str(d.get("offer_text") or "")),
                 })
         else:
@@ -3235,7 +3247,7 @@ def query_user_details(
                     "side": "خرید" if d.get("side") == "BUY" else "فروش",
                     "price": fa_number(d.get("price")),
                     "quantity": fa_number(q),
-                    "settlement": SETTLEMENT_FA.get(str(d.get("settlement")), "—"),
+                    "settlement": OFFER_SETTLEMENT_FA.get(str(d.get("settlement")), "—"),
                 })
 
         conn.close()
@@ -17579,7 +17591,8 @@ td {{
   border: 1px solid rgba(16,185,129,.35);
 }}
 .event-status.audit_only_late,
-.event-status.audit_only_conditional {{
+.event-status.audit_only_conditional,
+.event-status.audit_only_settlement {{
   color: #fcd34d;
   background: rgba(245,158,11,.12);
   border: 1px solid rgba(245,158,11,.32);

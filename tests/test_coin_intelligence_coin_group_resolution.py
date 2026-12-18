@@ -278,3 +278,54 @@ class CoinGroupResolutionTests(unittest.TestCase):
         # 240,000 is clearly Bahar -> ELIGIBLE COIN_BAHAR
         clear_bahar = resolve_coin_group_offers(source("۱۰ تا ۲۴۰۰۰۰ ف فردا"), anchors=anchors)[0]
         assert (clear_bahar.commodity_code, clear_bahar.quality_state) == ("BAHAR", "ELIGIBLE")
+
+    def test_day_after_tomorrow_per_commodity_fallback_ignores_under_quorum_single_anchor(self) -> None:
+        # 1 explicit DAY_AFTER_TOMORROW IMAM anchor (< MINIMUM_ANCHOR_COUNT) must not mask TOMORROW MODEL_SNAPSHOT anchors
+        anchors = (
+            CoinPriceAnchor("IMAM", 253_800, "2026-08-04T10:05:00Z", "2026-08-04T10:05:05Z", "DAY_AFTER_TOMORROW", "PHYSICAL", evidence_kind="GROUP_DERIVED"),
+            CoinPriceAnchor("IMAM", 251_700, "2026-08-04T10:07:00Z", "2026-08-04T10:07:05Z", "TOMORROW", "PHYSICAL", evidence_kind="MODEL_SNAPSHOT"),
+            CoinPriceAnchor("IMAM", 251_900, "2026-08-04T10:08:00Z", "2026-08-04T10:08:05Z", "TOMORROW", "PHYSICAL", evidence_kind="MODEL_SNAPSHOT"),
+            CoinPriceAnchor("BAHAR", 244_000, "2026-08-04T10:07:00Z", "2026-08-04T10:07:05Z", "TOMORROW", "PHYSICAL", evidence_kind="MODEL_SNAPSHOT"),
+            CoinPriceAnchor("BAHAR", 244_100, "2026-08-04T10:08:00Z", "2026-08-04T10:08:05Z", "TOMORROW", "PHYSICAL", evidence_kind="MODEL_SNAPSHOT"),
+        )
+        msg = source("۱۰ تا ۲۵۳۵۰۰ خ پس فردا")
+        index = CoinPriceAnchorIndex(anchors)
+        refs = index.reference_prices(
+            settlement_term="DAY_AFTER_TOMORROW",
+            trade_form="PHYSICAL",
+            source_event_time_utc=msg.published_at_utc,
+            source_available_at_utc=msg.available_at_utc,
+        )
+        assert "IMAM" in refs and len(refs["IMAM"]) >= 2
+        assert "BAHAR" in refs and len(refs["BAHAR"]) >= 2
+        res_iter = resolve_coin_group_offers(msg, anchors=anchors)[0]
+        res_idx = resolve_coin_group_offers(msg, anchors=index)[0]
+        for res in (res_iter, res_idx):
+            assert (res.commodity_code, res.settlement_term, res.quality_state) == (
+                "IMAM",
+                "DAY_AFTER_TOMORROW",
+                "ELIGIBLE",
+            )
+
+    def test_day_after_tomorrow_uses_quorum_imam_center_plus_tomorrow_bahar_coverage(self) -> None:
+        # 2 DAY_AFTER_TOMORROW IMAM anchors + 0 DAY_AFTER_TOMORROW BAHAR anchors should combine with TOMORROW BAHAR anchors
+        anchors = (
+            CoinPriceAnchor("IMAM", 253_400, "2026-08-04T10:05:00Z", "2026-08-04T10:05:05Z", "DAY_AFTER_TOMORROW", "PHYSICAL", evidence_kind="GROUP_DERIVED"),
+            CoinPriceAnchor("IMAM", 253_600, "2026-08-04T10:06:00Z", "2026-08-04T10:06:05Z", "DAY_AFTER_TOMORROW", "PHYSICAL", evidence_kind="GROUP_DERIVED"),
+            CoinPriceAnchor("IMAM", 251_700, "2026-08-04T10:07:00Z", "2026-08-04T10:07:05Z", "TOMORROW", "PHYSICAL", evidence_kind="MODEL_SNAPSHOT"),
+            CoinPriceAnchor("IMAM", 251_900, "2026-08-04T10:08:00Z", "2026-08-04T10:08:05Z", "TOMORROW", "PHYSICAL", evidence_kind="MODEL_SNAPSHOT"),
+            CoinPriceAnchor("BAHAR", 244_000, "2026-08-04T10:07:00Z", "2026-08-04T10:07:05Z", "TOMORROW", "PHYSICAL", evidence_kind="MODEL_SNAPSHOT"),
+            CoinPriceAnchor("BAHAR", 244_100, "2026-08-04T10:08:00Z", "2026-08-04T10:08:05Z", "TOMORROW", "PHYSICAL", evidence_kind="MODEL_SNAPSHOT"),
+        )
+        msg = source("۱۰ تا ۲۵۳۵۰۰ خ پس فردا")
+        index = CoinPriceAnchorIndex(anchors)
+        for res in (
+            resolve_coin_group_offers(msg, anchors=anchors)[0],
+            resolve_coin_group_offers(msg, anchors=index)[0],
+        ):
+            assert (res.commodity_code, res.settlement_term, res.quality_state) == (
+                "IMAM",
+                "DAY_AFTER_TOMORROW",
+                "ELIGIBLE",
+            )
+            assert res.relative_distance == 0.0

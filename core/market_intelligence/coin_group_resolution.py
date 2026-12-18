@@ -198,12 +198,13 @@ class CoinPriceAnchorIndex:
         """Return causal, preferably near-time prices for parser scale choice."""
 
         source_stamp = _anchor_event_stamp(source_event_time_utc)
-        grouped: dict[str, list[tuple[int, datetime]]] = {}
+        grouped_by_book: dict[str, dict[str, list[tuple[int, datetime]]]] = {}
         settlement_books = _SETTLEMENT_ANCHOR_FALLBACKS.get(
             settlement_term,
             (settlement_term,),
         )
         for book_term in settlement_books:
+            book_map = grouped_by_book.setdefault(book_term, {})
             for normalized in self.matching(
                 settlement_term=book_term,
                 trade_form=trade_form,
@@ -220,11 +221,31 @@ class CoinPriceAnchorIndex:
                 ) = normalized
                 if available_at > source_available_at_utc:
                     continue
-                grouped.setdefault(code, []).append(
+                book_map.setdefault(code, []).append(
                     (price, _anchor_event_stamp(event_time))
                 )
-            if grouped:
-                break
+        grouped: dict[str, list[tuple[int, datetime]]] = {}
+        all_codes = {
+            code
+            for book_term in settlement_books
+            for code in grouped_by_book.get(book_term, ())
+        }
+        for code in sorted(all_codes):
+            chosen_values: list[tuple[int, datetime]] | None = None
+            first_nonempty: list[tuple[int, datetime]] | None = None
+            for book_term in settlement_books:
+                vals = grouped_by_book.get(book_term, {}).get(code)
+                if not vals:
+                    continue
+                if first_nonempty is None:
+                    first_nonempty = vals
+                if len(vals) >= MINIMUM_ANCHOR_COUNT:
+                    chosen_values = vals
+                    break
+            if chosen_values is None:
+                chosen_values = first_nonempty
+            if chosen_values:
+                grouped[code] = chosen_values
         result: dict[str, tuple[int, ...]] = {}
         preferred_lower = source_stamp - timedelta(
             seconds=PREFERRED_ANCHOR_AGE_SECONDS
@@ -297,11 +318,31 @@ def _candidate_centers(
         grouped_by_book.setdefault(settlement, {}).setdefault(code, []).append(
             (price, evidence_kind, anchor_stamp)
         )
-    grouped = {}
-    for book_term in settlement_books:
-        if book_term in grouped_by_book:
-            grouped = grouped_by_book[book_term]
-            break
+    grouped: dict[str, list[tuple[int, str, datetime]]] = {}
+    all_codes = {
+        code
+        for book_term in settlement_books
+        for code in grouped_by_book.get(book_term, ())
+    }
+    for code in sorted(all_codes):
+        chosen_ev: list[tuple[int, str, datetime]] | None = None
+        first_nonempty_ev: list[tuple[int, str, datetime]] | None = None
+        for book_term in settlement_books:
+            ev_list = grouped_by_book.get(book_term, {}).get(code)
+            if not ev_list:
+                continue
+            if first_nonempty_ev is None:
+                first_nonempty_ev = ev_list
+            has_quorum = len(ev_list) >= MINIMUM_ANCHOR_COUNT or any(
+                kind == "HUMAN_REVIEWED" for _, kind, _stamp_value in ev_list
+            )
+            if has_quorum:
+                chosen_ev = ev_list
+                break
+        if chosen_ev is None:
+            chosen_ev = first_nonempty_ev
+        if chosen_ev:
+            grouped[code] = chosen_ev
     candidates: list[tuple[str, float, int, float, int, bool, bool]] = []
     preferred_lower = source_stamp - timedelta(
         seconds=PREFERRED_ANCHOR_AGE_SECONDS
