@@ -27,6 +27,7 @@ from core.market_intelligence.product_snapshot_reader import (
     product_snapshot_reader_from_settings,
 )
 from core.market_intelligence.storefront_estimator_feed import (
+    STOREFRONT_ESTIMATOR_COMMODITY_CODES,
     STOREFRONT_QUOTES_FILENAME,
     STOREFRONT_QUOTES_MAX_SNAPSHOT_AGE_SECONDS,
     STOREFRONT_QUOTES_SCHEMA_VERSION,
@@ -141,19 +142,17 @@ def _fresh_estimator_point(
     if underlying_age is None or underlying_age > float(max_underlying_age_seconds):
         return None
 
-    anchor_age: float | None = None
-    if "anchor_age_seconds" in point and point.get("anchor_age_seconds") is not None:
-        anchor_age = _finite_age(point.get("anchor_age_seconds"))
-        if anchor_age is None or anchor_age > float(max_signal_age_seconds):
-            return None
-        today_local = now_utc.astimezone(TEHRAN_TZ).date()
-        anchor_date = (
-            (now_utc - timedelta(seconds=anchor_age))
-            .astimezone(TEHRAN_TZ)
-            .date()
-        )
-        if anchor_date != today_local:
-            return None
+    anchor_age = _finite_age(point.get("anchor_age_seconds"))
+    if anchor_age is None or anchor_age > float(max_signal_age_seconds):
+        return None
+    today_local = now_utc.astimezone(TEHRAN_TZ).date()
+    anchor_date = (
+        (now_utc - timedelta(seconds=anchor_age))
+        .astimezone(TEHRAN_TZ)
+        .date()
+    )
+    if anchor_date != today_local:
+        return None
     return {
         "lower": lower,
         "upper": upper,
@@ -373,17 +372,41 @@ def _feed_items_from_rate_snapshot(snapshot: Mapping[str, Any]) -> list[dict]:
             "DAY_AFTER_TOMORROW",
         }:
             continue
-        anchor_raw = item.get("anchor_age_seconds")
-        anchor_age: float | None = None
-        if anchor_raw is not None:
-            anchor_age = _finite_age(anchor_raw)
-            if (
-                anchor_age is None
-                or anchor_age > STOREFRONT_SIGNAL_MAX_AGE_SECONDS
-            ):
-                # Strict rejection: hours-old or days-old anchors never drive
-                # storefront pricing.
-                continue
+        if code not in STOREFRONT_ESTIMATOR_COMMODITY_CODES:
+            continue
+        anchor_age = _finite_age(item.get("anchor_age_seconds"))
+        stale_anchor = (
+            anchor_age is None
+            or anchor_age > STOREFRONT_SIGNAL_MAX_AGE_SECONDS
+        )
+        if stale_anchor:
+            estimator = {
+                "status": "STALE_ANCHOR",
+                "estimated_toman": None,
+                "lower_toman": None,
+                "upper_toman": None,
+                "anchor_age_seconds": anchor_age,
+                "underlying_age_seconds": item.get("underlying_age_seconds"),
+                "confidence": "NONE",
+                "method": "STALE_ANCHOR",
+            }
+        else:
+            estimator = {
+                "status": str(item.get("status") or "NO_DATA"),
+                "estimated_toman": _project_price_to_toman(
+                    item.get("estimated_project_price")
+                ),
+                "lower_toman": _project_price_to_toman(
+                    item.get("lower_project_price")
+                ),
+                "upper_toman": _project_price_to_toman(
+                    item.get("upper_project_price")
+                ),
+                "anchor_age_seconds": anchor_age,
+                "underlying_age_seconds": item.get("underlying_age_seconds"),
+                "confidence": str(item.get("confidence") or "NONE"),
+                "method": str(item.get("method") or "NO_DATA"),
+            }
         output.append(
             {
                 "commodity_code": code,
@@ -391,22 +414,7 @@ def _feed_items_from_rate_snapshot(snapshot: Mapping[str, Any]) -> list[dict]:
                 "buy_offer": None,
                 "sell_offer": None,
                 "latest_trade": None,
-                "estimator": {
-                    "status": str(item.get("status") or "NO_DATA"),
-                    "estimated_toman": _project_price_to_toman(
-                        item.get("estimated_project_price")
-                    ),
-                    "lower_toman": _project_price_to_toman(
-                        item.get("lower_project_price")
-                    ),
-                    "upper_toman": _project_price_to_toman(
-                        item.get("upper_project_price")
-                    ),
-                    "anchor_age_seconds": anchor_age,
-                    "underlying_age_seconds": item.get("underlying_age_seconds"),
-                    "confidence": str(item.get("confidence") or "NONE"),
-                    "method": str(item.get("method") or "NO_DATA"),
-                },
+                "estimator": estimator,
             }
         )
     return output

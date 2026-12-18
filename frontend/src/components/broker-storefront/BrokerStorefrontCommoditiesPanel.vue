@@ -18,7 +18,9 @@ import {
   deleteStorefrontCommodity,
   getCommodityCatalog,
   getStorefrontCommodities,
+  syncEstimatorStorefrontCommodities,
   upsertStorefrontCommodity,
+  type BrokerCommodityLiveRow,
   type BrokerStorefrontCommodity,
   type CommodityCatalogItem,
   type CommodityUpsertPayload,
@@ -46,6 +48,7 @@ const loading = ref(false)
 const error = ref<string | null>(null)
 const actionError = ref<string | null>(null)
 const togglingCommodityId = ref<number | null>(null)
+const syncing = ref(false)
 let loadController: AbortController | null = null
 
 const editorOpen = ref(false)
@@ -207,6 +210,35 @@ function quantitySummary(row: BrokerStorefrontCommodity): string {
   if (row.min_quantity !== null) parts.push(`حداقل ${formatSpacing(row.min_quantity)}`)
   if (row.max_quantity !== null) parts.push(`حداکثر ${formatSpacing(row.max_quantity)}`)
   return parts.join(' · ')
+}
+
+function liveRowLabel(row: BrokerCommodityLiveRow): string {
+  if (row.settlement_type === 'cash') return 'نقد'
+  if (row.settlement_type === 'tomorrow') return 'فردا'
+  if (row.settlement_type === 'day_after') return 'پس‌فردا'
+  return row.title
+}
+
+function hasLivePrice(row: BrokerCommodityLiveRow): boolean {
+  return row.buy_price_toman !== null || row.sell_price_toman !== null
+}
+
+async function syncEstimator() {
+  if (syncing.value) return
+  syncing.value = true
+  actionError.value = null
+  try {
+    const rows = await syncEstimatorStorefrontCommodities()
+    commodities.value = rows
+    emitCommodityCounts()
+  } catch (caught) {
+    actionError.value =
+      caught instanceof Error && caught.message
+        ? caught.message
+        : 'همگام‌سازی با مدل تخمین ممکن نشد.'
+  } finally {
+    syncing.value = false
+  }
 }
 
 async function loadCommodities() {
@@ -418,17 +450,29 @@ async function confirmDelete() {
   <section class="broker-commodities" data-testid="commodities-panel">
     <header class="broker-commodities__toolbar">
       <p class="broker-commodities__hint">
-        کالاهای فعال و نرخ خرید/فروش آن‌ها در وب‌اپ مشتریان نمایش داده می‌شود.
+        کالاهای فعال و نرخ خرید/فروش آن‌ها در وب‌اپ مشتریان نمایش داده می‌شود. کالاهای مجاز وب‌اپ اختصاصی با مدل تخمین (امام، بهار، نیم بهار، ربع بهار و یک گرمی) همگام می‌شوند.
       </p>
-      <AppButton
-        type="button"
-        :disabled="!availableCatalog.length"
-        data-testid="add-commodity"
-        @click="openCreate"
-      >
-        <template #icon><Plus :size="18" /></template>
-        افزودن کالا
-      </AppButton>
+      <div class="broker-commodities__toolbar-actions">
+        <AppButton
+          type="button"
+          variant="secondary"
+          :loading="syncing"
+          :disabled="syncing"
+          data-testid="sync-estimator-commodities"
+          @click="syncEstimator"
+        >
+          همگام‌سازی با مدل تخمین
+        </AppButton>
+        <AppButton
+          type="button"
+          :disabled="!availableCatalog.length"
+          data-testid="add-commodity"
+          @click="openCreate"
+        >
+          <template #icon><Plus :size="18" /></template>
+          افزودن کالا
+        </AppButton>
+      </div>
     </header>
 
     <p v-if="actionError" class="broker-commodities__error" role="alert" data-testid="commodities-action-error">
@@ -449,6 +493,15 @@ async function confirmDelete() {
       data-testid="commodities-empty"
     >
       <template #actions>
+        <AppButton
+          type="button"
+          variant="secondary"
+          :loading="syncing"
+          :disabled="syncing"
+          @click="syncEstimator"
+        >
+          همگام‌سازی با مدل تخمین
+        </AppButton>
         <AppButton type="button" :disabled="!availableCatalog.length" @click="openCreate">
           افزودن کالا
         </AppButton>
@@ -495,6 +548,26 @@ async function confirmDelete() {
             <dd>{{ row.display_order.toLocaleString('fa-IR') }}</dd>
           </div>
         </dl>
+
+        <div
+          v-if="row.live_rows && row.live_rows.length"
+          class="broker-commodities__live"
+          data-testid="commodity-live-rows"
+        >
+          <div
+            v-for="live in row.live_rows"
+            :key="live.settlement_type"
+            class="broker-commodities__live-row"
+          >
+            <span class="broker-commodities__live-title">{{ liveRowLabel(live) }}</span>
+            <span v-if="hasLivePrice(live)" class="broker-commodities__live-prices">
+              خرید {{ formatToman(live.buy_price_toman) }} · فروش {{ formatToman(live.sell_price_toman) }}
+            </span>
+            <span v-else class="broker-commodities__live-unavailable">
+              ناموجود (لنگر بیش از ۲۰ دقیقه)
+            </span>
+          </div>
+        </div>
 
         <div class="broker-commodities__actions">
           <AppButton
@@ -712,6 +785,12 @@ async function confirmDelete() {
   font-size: var(--md-sys-typescale-body-medium-size);
 }
 
+.broker-commodities__toolbar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
 .broker-commodities__list {
   display: flex;
   flex-direction: column;
@@ -786,6 +865,34 @@ async function confirmDelete() {
   display: flex;
   flex-wrap: wrap;
   gap: 0.5rem;
+}
+
+.broker-commodities__live {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  padding: 0.5rem 0.65rem;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-sys-color-surface-container-low);
+}
+
+.broker-commodities__live-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.25rem 0.75rem;
+  font-size: var(--md-sys-typescale-body-small-size);
+  color: var(--md-sys-color-on-surface);
+}
+
+.broker-commodities__live-title {
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.broker-commodities__live-unavailable {
+  color: var(--md-sys-color-error);
 }
 
 .broker-commodities__form {

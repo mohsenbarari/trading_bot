@@ -22,6 +22,11 @@ from core.market_intelligence.coin_inference import CANONICAL_COMMODITY_NAMES
 from core.market_intelligence.product_snapshot_reader import (
     product_snapshot_reader_from_settings,
 )
+from core.market_intelligence.storefront_estimator_feed import (
+    STOREFRONT_ESTIMATOR_COMMODITY_CODES,
+    STOREFRONT_SIGNAL_MAX_AGE_SECONDS,
+)
+from core.market_intelligence.v33_brain.clock_calendar import TEHRAN_TZ
 from core.services.broker_storefront_pricing import (
     compute_market_maker_base_quote,
     get_cached_storefront_estimator_quotes,
@@ -182,6 +187,9 @@ def _fresh_estimator_prices(
 ) -> tuple[int, int] | None:
     """Return (buy_base_toman, sell_base_toman) from a fresh CASH estimate."""
 
+    normalized_code = str(commodity_code or "").strip().upper()
+    if normalized_code not in STOREFRONT_ESTIMATOR_COMMODITY_CODES:
+        return None
     generated_at = _parse_snapshot_time(snapshot)
     if generated_at is None:
         return None
@@ -192,7 +200,7 @@ def _fresh_estimator_prices(
     for item in _snapshot_rate_items(snapshot):
         if str(item.get("status")) != "ESTIMATED":
             continue
-        if str(item.get("commodity_code")) != commodity_code:
+        if str(item.get("commodity_code")) != normalized_code:
             continue
         if str(item.get("settlement_term") or "").upper() != "CASH":
             continue
@@ -212,16 +220,26 @@ def _fresh_estimator_prices(
             return None
 
         anchor_age_raw = item.get("anchor_age_seconds")
-        if anchor_age_raw is not None:
-            if isinstance(anchor_age_raw, bool) or not isinstance(
-                anchor_age_raw, (int, float)
-            ):
-                return None
-            anchor_age = float(anchor_age_raw)
-            if not math.isfinite(anchor_age) or anchor_age < 0:
-                return None
-            if anchor_age > 2700:
-                return None
+        if anchor_age_raw is None:
+            return None
+        if isinstance(anchor_age_raw, bool) or not isinstance(
+            anchor_age_raw, (int, float)
+        ):
+            return None
+        anchor_age = float(anchor_age_raw)
+        if (
+            not math.isfinite(anchor_age)
+            or anchor_age < 0
+            or anchor_age > STOREFRONT_SIGNAL_MAX_AGE_SECONDS
+        ):
+            return None
+        if (
+            (current_time - timedelta(seconds=anchor_age))
+            .astimezone(TEHRAN_TZ)
+            .date()
+            != current_time.astimezone(TEHRAN_TZ).date()
+        ):
+            return None
 
         lower = item.get("lower_project_price")
         upper = item.get("upper_project_price")
@@ -339,6 +357,7 @@ async def load_live_market_reference_prices(
             code_by_name = {
                 _normalize_commodity_name(name): code
                 for code, name in CANONICAL_COMMODITY_NAMES.items()
+                if code in STOREFRONT_ESTIMATOR_COMMODITY_CODES
             }
             max_age = _estimator_max_age_seconds()
             for commodity_id, name in commodity_pairs:
@@ -377,13 +396,17 @@ async def load_live_market_reference_prices(
 
 def _snapshot_item_to_estimator_point(item: dict) -> dict | None:
     anchor_raw = item.get("anchor_age_seconds")
-    anchor_age: float | None = None
-    if anchor_raw is not None:
-        if isinstance(anchor_raw, bool) or not isinstance(anchor_raw, (int, float)):
-            return None
-        anchor_age = float(anchor_raw)
-        if not math.isfinite(anchor_age) or anchor_age < 0 or anchor_age > 2700:
-            return None
+    if anchor_raw is None:
+        return None
+    if isinstance(anchor_raw, bool) or not isinstance(anchor_raw, (int, float)):
+        return None
+    anchor_age = float(anchor_raw)
+    if (
+        not math.isfinite(anchor_age)
+        or anchor_age < 0
+        or anchor_age > STOREFRONT_SIGNAL_MAX_AGE_SECONDS
+    ):
+        return None
 
     def _to_toman(key: str) -> int | None:
         raw = item.get(key)
@@ -522,6 +545,7 @@ async def load_live_market_reference_matrix(
     code_by_name = {
         _normalize_commodity_name(name): code
         for code, name in CANONICAL_COMMODITY_NAMES.items()
+        if code in STOREFRONT_ESTIMATOR_COMMODITY_CODES
     }
     term_by_key = {
         "cash": "CASH",
@@ -870,6 +894,128 @@ async def build_storefront_price_board(
         "settlement_calendar": calendar,
         "items": items,
     }
+
+
+def _live_row_from_quote(
+    *,
+    cfg: BrokerStorefrontCommodity,
+    settlement_key: str,
+    title: str,
+    label: str | None,
+    reference: dict | None,
+) -> dict:
+    mode = str(getattr(cfg.pricing_mode, "value", cfg.pricing_mode)).lower()
+    buy_quote = _compute_quoted_price(
+        cfg=cfg,
+        side=BrokerOrderSide.BUY.value,
+        commission_rate=Decimal("0.00"),
+        reference=reference,
+    )
+    sell_quote = _compute_quoted_price(
+        cfg=cfg,
+        side=BrokerOrderSide.SELL.value,
+        commission_rate=Decimal("0.00"),
+        reference=reference,
+    )
+    buy_price = buy_quote[1] if buy_quote else None
+    sell_price = sell_quote[1] if sell_quote else None
+
+    if buy_price is not None or sell_price is not None:
+        if mode == StorefrontPricingMode.MANUAL.value:
+            pricing_source = "manual"
+        else:
+            pricing_source = str((reference or {}).get("source", "unavailable"))
+    else:
+        pricing_source = "unavailable"
+
+    if buy_price is not None and sell_price is not None and buy_price < sell_price:
+        # Never expose a loss-making (inverted) two-sided quote.
+        buy_price = None
+        sell_price = None
+        pricing_source = "unavailable"
+
+    if pricing_source not in {"manual", "market_offers", "estimator"}:
+        pricing_source = "unavailable"
+        pricing_regime = "unavailable"
+    elif pricing_source == "manual":
+        pricing_regime = "manual"
+    else:
+        pricing_regime = str((reference or {}).get("regime") or "unavailable")
+
+    return {
+        "settlement_type": settlement_key,
+        "title": title,
+        "label": label,
+        "buy_price_toman": buy_price,
+        "sell_price_toman": sell_price,
+        "buy_available": buy_price is not None,
+        "sell_available": sell_price is not None,
+        "pricing_source": pricing_source,
+        "pricing_regime": pricing_regime,
+    }
+
+
+async def build_console_commodity_live_rows(
+    db: AsyncSession,
+    *,
+    storefront: BrokerStorefront,
+    configs: list[BrokerStorefrontCommodity],
+    now: datetime | None = None,
+) -> dict[int, list[dict]]:
+    """Return per-commodity live rows for the broker console cards."""
+
+    current_time = _to_utc(now)
+    config_list = list(configs or [])
+    commodity_pairs: list[tuple[int, str]] = []
+    for cfg in config_list:
+        commodity = getattr(cfg, "commodity", None)
+        commodity_pairs.append(
+            (
+                int(cfg.commodity_id),
+                str(getattr(commodity, "name", "") or ""),
+            )
+        )
+
+    reference_matrix = await load_live_market_reference_matrix(
+        db, commodity_pairs, now=current_time
+    )
+    calendar = build_settlement_calendar(storefront, now=current_time)
+
+    settlement_rows_spec: list[tuple[str, str, str | None]] = []
+    if calendar.get("cash_visible"):
+        settlement_rows_spec.append(("cash", "نقد", "نقد"))
+    settlement_rows_spec.append(
+        (
+            "tomorrow",
+            "فردا",
+            calendar["effective_tomorrow"]["label"],
+        )
+    )
+    settlement_rows_spec.append(
+        (
+            "day_after",
+            "پس‌فردا",
+            calendar["effective_day_after"]["label"],
+        )
+    )
+
+    live_rows: dict[int, list[dict]] = {}
+    for cfg in config_list:
+        commodity_id = int(cfg.commodity_id)
+        matrix_entry = reference_matrix.get(commodity_id) or {}
+        rows: list[dict] = []
+        for settlement_key, title, label in settlement_rows_spec:
+            rows.append(
+                _live_row_from_quote(
+                    cfg=cfg,
+                    settlement_key=settlement_key,
+                    title=title,
+                    label=label,
+                    reference=matrix_entry.get(settlement_key),
+                )
+            )
+        live_rows[commodity_id] = rows
+    return live_rows
 
 
 # --------------------------------------------------------- customer orders
@@ -1447,6 +1593,7 @@ __all__ = [
     "PROJECT_PRICE_UNIT_TOMAN",
     "STOREFRONT_MAX_CHAT_TEXT_LENGTH",
     "STOREFRONT_MAX_CUSTOMER_NOTE_LENGTH",
+    "build_console_commodity_live_rows",
     "build_storefront_price_board",
     "effective_commission_rate",
     "get_customer_receipt_message",

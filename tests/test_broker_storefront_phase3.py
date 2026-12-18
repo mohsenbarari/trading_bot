@@ -17,6 +17,7 @@ from fastapi import HTTPException
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Response
 
 from api import deps
+from api.routers import broker_console
 from api.routers import storefront as storefront_router
 from core.config import settings
 from core.enums import UserAccountStatus
@@ -844,16 +845,26 @@ class OTPFlowTests(unittest.TestCase):
 
 
 class PricingEngineTests(unittest.TestCase):
-    def snapshot(self, *, generated_at=None, lower=9_000, upper=10_000, underlying_age=10):
+    def snapshot(
+        self,
+        *,
+        generated_at=None,
+        lower=9_000,
+        upper=10_000,
+        underlying_age=10,
+        anchor_age=60,
+        commodity_code="IMAM",
+    ):
         return {
             "generated_at_utc": (generated_at or NOW).isoformat(),
             "rates": {
                 "items": [
                     {
                         "status": "ESTIMATED",
-                        "commodity_code": "IMAM",
+                        "commodity_code": commodity_code,
                         "settlement_term": "CASH",
                         "underlying_age_seconds": underlying_age,
+                        "anchor_age_seconds": anchor_age,
                         "lower_project_price": lower,
                         "upper_project_price": upper,
                     }
@@ -909,6 +920,7 @@ class PricingEngineTests(unittest.TestCase):
                         "commodity_code": "HALF_BAHAR",
                         "settlement_term": "CASH",
                         "underlying_age_seconds": 5,
+                        "anchor_age_seconds": 60,
                         "lower_project_price": 4_000,
                         "upper_project_price": 4_200,
                     }
@@ -923,6 +935,67 @@ class PricingEngineTests(unittest.TestCase):
         self.assertEqual(prices[15]["buy_base_toman"], 4_200_000)
         self.assertEqual(prices[15]["sell_base_toman"], 4_000_000)
         self.assertEqual(prices[15]["source"], "estimator")
+
+    def test_estimator_requires_fresh_same_day_anchor_and_supported_codes(self):
+        for snapshot in (
+            self.snapshot(anchor_age=None),
+            self.snapshot(anchor_age=1201),
+            self.snapshot(anchor_age=-1),
+            self.snapshot(anchor_age=float("nan")),
+        ):
+            with self.subTest(snapshot=snapshot):
+                db = FakeAsyncDB([FakeExecuteResult(rows=[])])
+                with patch.object(ops, "_load_estimator_snapshot", return_value=snapshot):
+                    prices = _run(
+                        ops.load_live_market_reference_prices(
+                            db, [(9, "امام")], now=NOW
+                        )
+                    )
+                self.assertEqual(prices[9]["source"], "unavailable")
+                self.assertIsNone(prices[9]["buy_base_toman"])
+
+        boundary_db = FakeAsyncDB([FakeExecuteResult(rows=[])])
+        with patch.object(
+            ops, "_load_estimator_snapshot", return_value=self.snapshot(anchor_age=1200)
+        ):
+            boundary = _run(
+                ops.load_live_market_reference_prices(
+                    boundary_db, [(9, "امام")], now=NOW
+                )
+            )
+        self.assertEqual(boundary[9]["source"], "estimator")
+
+        # Previous Tehran day anchor is rejected even within 1200 seconds.
+        previous_day_now = datetime(2026, 12, 16, 20, 40, tzinfo=timezone.utc)
+        previous_day_db = FakeAsyncDB([FakeExecuteResult(rows=[])])
+        with patch.object(
+            ops,
+            "_load_estimator_snapshot",
+            return_value={
+                **self.snapshot(anchor_age=1200),
+                "generated_at_utc": previous_day_now.isoformat(),
+            },
+        ):
+            previous_day = _run(
+                ops.load_live_market_reference_prices(
+                    previous_day_db, [(9, "امام")], now=previous_day_now
+                )
+            )
+        self.assertEqual(previous_day[9]["source"], "unavailable")
+
+        # Low-date variants are excluded from storefront fallback pricing.
+        low_date_db = FakeAsyncDB([FakeExecuteResult(rows=[])])
+        with patch.object(
+            ops,
+            "_load_estimator_snapshot",
+            return_value=self.snapshot(commodity_code="HALF_LOW_DATE"),
+        ):
+            low_date = _run(
+                ops.load_live_market_reference_prices(
+                    low_date_db, [(20, "نیم تاریخ پایین")], now=NOW
+                )
+            )
+        self.assertEqual(low_date[20]["source"], "unavailable")
 
     def test_one_sided_manual_quote_keeps_manual_pricing_source(self):
         cfg = make_cfg(
@@ -2222,6 +2295,70 @@ class MainWiringTests(unittest.TestCase):
                     and node.func.id == "classify_storefront_host"
                 ]
                 self.assertEqual(len(calls), 1)
+
+
+class ConsoleCommoditySyncTests(unittest.TestCase):
+    def test_sync_storefront_estimator_commodities_returns_live_rows(self):
+        storefront = make_storefront()
+        row = make_cfg(
+            id=11,
+            commodity_id=9,
+            display_order=0,
+            pricing_mode=StorefrontPricingMode.AUTO_MARKET,
+        )
+        live_rows = {
+            9: [
+                {
+                    "settlement_type": "cash",
+                    "title": "نقد",
+                    "label": "نقد",
+                    "buy_price_toman": 10_000_000,
+                    "sell_price_toman": 9_500_000,
+                    "buy_available": True,
+                    "sell_available": True,
+                    "pricing_source": "market_offers",
+                    "pricing_regime": "full_signal",
+                }
+            ]
+        }
+        db = FakeAsyncDB([])
+        with patch.object(
+            broker_console,
+            "get_storefront_by_owner",
+            AsyncMock(return_value=storefront),
+        ), patch.object(
+            broker_console,
+            "lock_owned_storefront",
+            AsyncMock(return_value=storefront),
+        ), patch.object(
+            broker_console,
+            "ensure_default_storefront_commodities",
+            AsyncMock(return_value=[row]),
+        ) as ensure_mock, patch.object(
+            broker_console,
+            "build_console_commodity_live_rows",
+            AsyncMock(return_value=live_rows),
+        ) as live_mock, patch.object(
+            broker_console, "_publish_board_updated"
+        ) as publish_mock:
+            result = _run(
+                broker_console.sync_storefront_estimator_commodities(
+                    current_user=SimpleNamespace(id=10),
+                    db=db,
+                )
+            )
+        ensure_mock.assert_awaited_once_with(db, storefront_id=5)
+        live_mock.assert_awaited_once_with(
+            db, storefront=storefront, configs=[row]
+        )
+        publish_mock.assert_called_once_with(5)
+        self.assertEqual(db.commit_count, 1)
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["commodity_id"], 9)
+        self.assertEqual(result[0]["live_rows"], live_rows[9])
+        serialized = json.dumps(result, ensure_ascii=False, default=str).lower()
+        self.assertNotIn("commission", serialized)
+        self.assertNotIn("base_reference_price_toman", serialized)
 
 
 if __name__ == "__main__":

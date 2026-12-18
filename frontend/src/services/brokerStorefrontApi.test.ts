@@ -28,6 +28,7 @@ import {
   getStorefrontCommodities,
   rejectBrokerOrder,
   sendBrokerChatMessage,
+  syncEstimatorStorefrontCommodities,
   updateBrokerCustomer,
   updateBrokerStorefront,
   uploadStorefrontLogo,
@@ -259,6 +260,15 @@ describe('brokerStorefrontApi', () => {
 
     await deleteStorefrontCommodity(7)
     expect(lastCall()).toEqual(['/api/broker-console/commodities/7', { method: 'DELETE' }])
+  })
+
+  it('syncs estimator storefront commodities with a POST request', async () => {
+    apiFetchMock.mockResolvedValue(jsonResponse([]))
+    await syncEstimatorStorefrontCommodities()
+    expect(lastCall()).toEqual([
+      '/api/broker-console/commodities/sync-estimator',
+      { method: 'POST' },
+    ])
   })
 
   it('builds the customer query and payloads', async () => {

@@ -14,6 +14,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from api.deps import get_current_user
 from core.config import settings
 from core.db import get_db
+from core.services.broker_storefront_customer_ops import (
+    build_console_commodity_live_rows,
+)
 from core.services.broker_storefront_media import (
     MAX_LOGO_UPLOAD_BYTES,
     MAX_RECEIPT_UPLOAD_BYTES,
@@ -25,13 +28,14 @@ from core.services.broker_storefront_media import (
 from core.services.broker_storefront_ops import (
     decide_broker_order,
     delete_storefront_commodity,
+    ensure_default_storefront_commodities,
     ensure_storefront_customer_exists,
     get_storefront_receipt_message,
     list_broker_chat_messages,
     list_broker_chat_threads,
     list_broker_customers,
     list_broker_orders,
-    list_platform_commodities,
+    list_storefront_catalog_commodities,
     list_storefront_commodities,
     lock_owned_storefront,
     send_broker_chat_reply,
@@ -179,6 +183,18 @@ class CommodityUpsertRequest(BaseModel):
     max_quantity: Decimal | None = None
 
 
+class CommodityLiveRowResponse(BaseModel):
+    settlement_type: str
+    title: str
+    label: str | None = None
+    buy_price_toman: int | None = None
+    sell_price_toman: int | None = None
+    buy_available: bool = False
+    sell_available: bool = False
+    pricing_source: str = "unavailable"
+    pricing_regime: str = "unavailable"
+
+
 class CommodityResponse(BaseModel):
     id: int
     storefront_id: int
@@ -195,6 +211,7 @@ class CommodityResponse(BaseModel):
     manual_sell_price_toman: int | None = None
     min_quantity: float | None = None
     max_quantity: float | None = None
+    live_rows: list[CommodityLiveRowResponse] = Field(default_factory=list)
 
 
 class CommodityCatalogItemResponse(BaseModel):
@@ -434,7 +451,7 @@ async def _storefront_payload(db: AsyncSession, storefront) -> dict:
     }
 
 
-def _serialize_commodity(row) -> dict:
+def _serialize_commodity(row, live_rows: list[dict] | None = None) -> dict:
     commodity = row.__dict__.get("commodity") if hasattr(row, "__dict__") else getattr(row, "commodity", None)
     return {
         "id": int(row.id),
@@ -452,6 +469,7 @@ def _serialize_commodity(row) -> dict:
         "manual_sell_price_toman": row.manual_sell_price_toman,
         "min_quantity": _decimal_to_float(row.min_quantity),
         "max_quantity": _decimal_to_float(row.max_quantity),
+        "live_rows": list(live_rows or []),
     }
 
 
@@ -597,6 +615,9 @@ async def create_storefront(
             contact_phone=payload.contact_phone,
             contact_address=payload.contact_address,
             welcome_note=payload.welcome_note,
+        )
+        await ensure_default_storefront_commodities(
+            db, storefront_id=int(storefront.id)
         )
         await db.commit()
     except BrokerStorefrontError as exc:
@@ -750,7 +771,7 @@ async def get_commodity_catalog(
     current_user: User = Depends(get_eligible_broker_user),
     db: AsyncSession = Depends(get_db),
 ):
-    commodities = await list_platform_commodities(db)
+    commodities = await list_storefront_catalog_commodities(db)
     return [{"id": int(commodity.id), "name": commodity.name} for commodity in commodities]
 
 
@@ -761,7 +782,46 @@ async def get_storefront_commodities(
 ):
     storefront = await _require_owned_storefront(db, current_user)
     rows = await list_storefront_commodities(db, storefront_id=int(storefront.id))
-    return [_serialize_commodity(row) for row in rows]
+    live_rows_by_commodity = await build_console_commodity_live_rows(
+        db, storefront=storefront, configs=rows
+    )
+    return [
+        _serialize_commodity(
+            row, live_rows_by_commodity.get(int(row.commodity_id))
+        )
+        for row in rows
+    ]
+
+
+@router.post("/commodities/sync-estimator", response_model=list[CommodityResponse])
+async def sync_storefront_estimator_commodities(
+    current_user: User = Depends(get_eligible_broker_user),
+    db: AsyncSession = Depends(get_db),
+):
+    storefront = await _require_owned_storefront(db, current_user)
+    try:
+        storefront = await lock_owned_storefront(
+            db,
+            storefront_id=int(storefront.id),
+            owner_user_id=int(current_user.id),
+        )
+        rows = await ensure_default_storefront_commodities(
+            db, storefront_id=int(storefront.id)
+        )
+        await db.commit()
+    except BrokerStorefrontError as exc:
+        await db.rollback()
+        _raise_http_for_storefront_error(exc)
+    live_rows_by_commodity = await build_console_commodity_live_rows(
+        db, storefront=storefront, configs=rows
+    )
+    _publish_board_updated(int(storefront.id))
+    return [
+        _serialize_commodity(
+            row, live_rows_by_commodity.get(int(row.commodity_id))
+        )
+        for row in rows
+    ]
 
 
 @router.put("/commodities/{commodity_id}", response_model=CommodityResponse)
@@ -784,8 +844,13 @@ async def put_storefront_commodity(
     except BrokerStorefrontError as exc:
         await db.rollback()
         _raise_http_for_storefront_error(exc)
+    live_rows_by_commodity = await build_console_commodity_live_rows(
+        db, storefront=storefront, configs=[row]
+    )
     _publish_board_updated(int(storefront.id))
-    return _serialize_commodity(row)
+    return _serialize_commodity(
+        row, live_rows_by_commodity.get(int(row.commodity_id))
+    )
 
 
 @router.delete("/commodities/{commodity_id}", response_model=DeletedResponse)

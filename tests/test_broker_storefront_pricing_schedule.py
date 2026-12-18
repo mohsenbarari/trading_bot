@@ -19,13 +19,13 @@ from unittest.mock import AsyncMock, patch
 from api.routers import storefront as storefront_router
 from core import broker_order_expiry
 from core.market_intelligence import storefront_estimator_feed as feed
-from core.market_intelligence.coin_rate_engine import COIN_SPECS
 from core.market_intelligence.market_store import initialize_market_store
 from core.market_intelligence.v33_brain.clock_calendar import (
     TEHRAN_TZ,
     gregorian_to_jalali,
 )
 from core.services import broker_storefront_customer_ops as ops
+from core.services import broker_storefront_ops as storefront_ops
 from core.services import broker_storefront_pricing as pricing
 from core.services import broker_storefront_pwa as pwa
 from core.services import broker_storefront_schedule as schedule
@@ -666,7 +666,8 @@ class PricingEngineTests(unittest.TestCase):
     def test_freshness_gate_rejects_stale_and_previous_day_inputs(self):
         for estimator_point in (
             _estimator(anchor_age=7200),
-            _estimator(anchor_age=2701),
+            _estimator(anchor_age=1201),
+            _estimator(anchor_age=None),
             _estimator(underlying_age=181),
             _estimator(status="ABSTAIN"),
         ):
@@ -676,6 +677,9 @@ class PricingEngineTests(unittest.TestCase):
                 self.assertIsNone(result["buy_base_toman"])
                 self.assertIsNone(result["sell_base_toman"])
 
+        fresh_boundary = _quote(estimator_point=_estimator(anchor_age=1200))
+        self.assertEqual(fresh_boundary["regime"], "estimator_fallback")
+
         previous_day_now = datetime(2026, 12, 16, 20, 40, tzinfo=timezone.utc)
         previous_day_anchor = _quote(
             estimator_point=_estimator(anchor_age=1200),
@@ -684,14 +688,14 @@ class PricingEngineTests(unittest.TestCase):
         self.assertEqual(previous_day_anchor["regime"], "unavailable")
 
         stale_signal = _quote(
-            buy_offer=_signal(9_500_000, age=2701),
+            buy_offer=_signal(9_500_000, age=1201),
             sell_offer=_signal(9_600_000, age=10),
         )
         # Only the sell offer survives; one-sided cautious quote is produced.
         self.assertEqual(stale_signal["regime"], "sell_offer_only")
 
         all_stale = _quote(
-            buy_offer=_signal(9_500_000, age=2701),
+            buy_offer=_signal(9_500_000, age=1201),
             sell_offer=_signal(9_600_000, age=10, same_day=False),
             latest_trade=_signal(9_560_000, age=-1),
         )
@@ -978,7 +982,11 @@ class FeedBuilderTests(unittest.TestCase):
         document = self._build_feed()
         self.assertEqual(document["schema_version"], 1)
         self.assertEqual(document["generated_at_utc"], "2026-12-17T12:00:00Z")
-        self.assertEqual(len(document["items"]), len(COIN_SPECS) * 3)
+        self.assertEqual(len(document["items"]), 15)
+        feed_codes = {item["commodity_code"] for item in document["items"]}
+        self.assertEqual(feed_codes, set(feed.STOREFRONT_ESTIMATOR_COMMODITY_CODES))
+        self.assertNotIn("HALF_LOW_DATE", feed_codes)
+        self.assertNotIn("QUARTER_LOW_DATE", feed_codes)
         index = {
             (item["commodity_code"], item["settlement_term"]): item
             for item in document["items"]
@@ -1196,6 +1204,255 @@ class FeedBuilderTests(unittest.TestCase):
         self.assertEqual(rows["tomorrow"]["pricing_source"], "unavailable")
         self.assertEqual(rows["tomorrow"]["pricing_regime"], "unavailable")
         self.assertIsNone(rows["tomorrow"]["buy_price_toman"])
+
+
+class FeedSnapshotFallbackTests(unittest.TestCase):
+    def _snapshot_item(self, code, term, *, anchor_age=60, status="ESTIMATED"):
+        return {
+            "commodity_code": code,
+            "settlement_term": term,
+            "status": status,
+            "estimated_project_price": 9_700,
+            "lower_project_price": 9_400,
+            "upper_project_price": 9_900,
+            "anchor_age_seconds": anchor_age,
+            "underlying_age_seconds": 20,
+            "confidence": "HIGH",
+            "method": "TEST",
+        }
+
+    def test_rate_snapshot_filters_excluded_codes_and_keeps_stale_anchor_items(self):
+        snapshot = {
+            "rates": {
+                "items": [
+                    self._snapshot_item("IMAM", "CASH"),
+                    self._snapshot_item("BAHAR", "TOMORROW", anchor_age=1201),
+                    self._snapshot_item("BAHAR", "CASH", anchor_age=None),
+                    self._snapshot_item("HALF_LOW_DATE", "CASH"),
+                    self._snapshot_item("QUARTER_LOW_DATE", "CASH"),
+                ]
+            }
+        }
+        items = pricing._feed_items_from_rate_snapshot(snapshot)
+        self.assertEqual(len(items), 3)
+        self.assertEqual({item["commodity_code"] for item in items}, {"IMAM", "BAHAR"})
+        by_key = {
+            (item["commodity_code"], item["settlement_term"]): item
+            for item in items
+        }
+        fresh = by_key[("IMAM", "CASH")]["estimator"]
+        self.assertEqual(fresh["status"], "ESTIMATED")
+        self.assertEqual(fresh["lower_toman"], 9_400_000)
+        stale = by_key[("BAHAR", "TOMORROW")]["estimator"]
+        self.assertEqual(stale["status"], "STALE_ANCHOR")
+        self.assertIsNone(stale["estimated_toman"])
+        self.assertIsNone(stale["lower_toman"])
+        self.assertIsNone(stale["upper_toman"])
+        self.assertEqual(stale["anchor_age_seconds"], 1201.0)
+        missing = by_key[("BAHAR", "CASH")]["estimator"]
+        self.assertEqual(missing["status"], "STALE_ANCHOR")
+        self.assertIsNone(missing["anchor_age_seconds"])
+
+    def test_stale_anchor_sidecar_item_fails_closed_instead_of_main_db_offers(self):
+        cfg = make_cfg(pricing_mode=StorefrontPricingMode.AUTO_MARKET)
+        db = FakeAsyncDB(
+            [
+                FakeExecuteResult(values=[cfg]),
+                FakeExecuteResult(rows=[(9, "sell", 11_000), (9, "buy", 10_500)]),
+            ]
+        )
+        stale_document = {
+            "schema_version": 1,
+            "generated_at_utc": pricing.iso_z(NOW_UTC),
+            "items": [
+                {
+                    "commodity_code": "IMAM",
+                    "settlement_term": "CASH",
+                    "buy_offer": None,
+                    "sell_offer": None,
+                    "latest_trade": None,
+                    "estimator": {
+                        "status": "STALE_ANCHOR",
+                        "estimated_toman": None,
+                        "lower_toman": None,
+                        "upper_toman": None,
+                        "anchor_age_seconds": 1201.0,
+                        "underlying_age_seconds": 20,
+                        "confidence": "NONE",
+                        "method": "STALE_ANCHOR",
+                    },
+                }
+            ],
+        }
+        with patch.object(
+            ops,
+            "get_cached_storefront_estimator_quotes",
+            return_value=stale_document,
+        ):
+            board = _run(
+                ops.build_storefront_price_board(
+                    db,
+                    storefront=make_storefront(),
+                    now=NOW_UTC,
+                )
+            )
+        rows = {row["settlement_type"]: row for row in board["items"][0]["rows"]}
+        self.assertEqual(rows["cash"]["pricing_source"], "unavailable")
+        self.assertEqual(rows["cash"]["pricing_regime"], "unavailable")
+        self.assertIsNone(rows["cash"]["buy_price_toman"])
+        self.assertIsNone(rows["cash"]["sell_price_toman"])
+
+
+class StorefrontCommodityCatalogTests(unittest.TestCase):
+    def test_catalog_commodities_are_filtered_and_ordered_canonically(self):
+        catalog = [
+            SimpleNamespace(id=1, name="یک گرمی"),
+            SimpleNamespace(id=2, name="ربع بهار"),
+            SimpleNamespace(id=3, name="نيم بهار"),
+            SimpleNamespace(id=4, name="بهار"),
+            SimpleNamespace(id=5, name="امام"),
+            SimpleNamespace(id=6, name="نیم تاریخ پایین"),
+            SimpleNamespace(id=7, name="ربع تاریخ پایین"),
+        ]
+        db = FakeAsyncDB([FakeExecuteResult(values=catalog)])
+        ordered = _run(storefront_ops.list_storefront_catalog_commodities(db))
+        self.assertEqual([int(c.id) for c in ordered], [5, 4, 3, 2, 1])
+
+    def test_ensure_default_storefront_commodities_creates_only_missing_rows(self):
+        catalog = [
+            SimpleNamespace(id=5, name="امام"),
+            SimpleNamespace(id=4, name="بهار"),
+            SimpleNamespace(id=3, name="نیم بهار"),
+        ]
+        existing = make_cfg(
+            id=11,
+            commodity_id=5,
+            display_order=0,
+            is_enabled=False,
+            buy_spread_value=Decimal("99.00"),
+            commodity=SimpleNamespace(id=5, name="امام"),
+        )
+        db = FakeAsyncDB(
+            [
+                FakeExecuteResult(values=catalog),
+                FakeExecuteResult(values=[existing]),
+            ]
+        )
+        rows = _run(
+            storefront_ops.ensure_default_storefront_commodities(db, storefront_id=5)
+        )
+        self.assertEqual([int(r.commodity_id) for r in rows], [5, 4, 3])
+        self.assertEqual(len(db.added), 2)
+        self.assertEqual(db.flush_count, 1)
+        added_by_commodity = {int(r.commodity_id): r for r in db.added}
+        self.assertEqual(added_by_commodity[4].display_order, 1)
+        self.assertEqual(added_by_commodity[3].display_order, 2)
+        for row in db.added:
+            self.assertEqual(int(row.storefront_id), 5)
+            self.assertTrue(row.is_enabled)
+            self.assertIsNone(row.display_name)
+            self.assertEqual(row.pricing_mode, StorefrontPricingMode.AUTO_MARKET)
+            self.assertEqual(row.spread_type, StorefrontSpreadType.FIXED_TOMAN)
+            self.assertEqual(row.buy_spread_value, Decimal("0.00"))
+            self.assertEqual(row.sell_spread_value, Decimal("0.00"))
+            self.assertIsNotNone(row.commodity)
+        # Existing rows are never overwritten or re-enabled.
+        self.assertFalse(existing.is_enabled)
+        self.assertEqual(existing.buy_spread_value, Decimal("99.00"))
+
+    def test_upsert_rejects_excluded_low_date_commodities(self):
+        for raw_name in ("نیم تاریخ پایین", "ربع تاریخ پایین"):
+            with self.subTest(raw_name=raw_name):
+                commodity = SimpleNamespace(id=20, name=raw_name)
+                db = FakeAsyncDB(
+                    [FakeExecuteResult(scalar_one_value=make_storefront())],
+                    get_result=commodity,
+                )
+                with self.assertRaises(BrokerStorefrontError) as ctx:
+                    _run(
+                        storefront_ops.upsert_storefront_commodity(
+                            db,
+                            storefront_id=5,
+                            owner_user_id=10,
+                            commodity_id=20,
+                        )
+                    )
+                self.assertEqual(
+                    ctx.exception.code, "unsupported_storefront_commodity"
+                )
+                self.assertEqual(ctx.exception.status_code, 400)
+                self.assertEqual(db.flush_count, 0)
+
+    def test_build_console_commodity_live_rows_uses_public_reference_prices(self):
+        cfg = make_cfg(
+            pricing_mode=StorefrontPricingMode.AUTO_MARKET,
+            commodity=SimpleNamespace(id=9, name="امام"),
+        )
+        db = FakeAsyncDB([FakeExecuteResult(rows=[])])
+        sidecar_doc = {
+            "schema_version": 1,
+            "generated_at_utc": pricing.iso_z(NOW_UTC),
+            "items": [
+                {
+                    "commodity_code": "IMAM",
+                    "settlement_term": "CASH",
+                    "buy_offer": _signal(9_800_000, age=10),
+                    "sell_offer": _signal(9_900_000, age=10),
+                    "latest_trade": _signal(9_850_000, age=5),
+                    "estimator": None,
+                },
+                {
+                    "commodity_code": "IMAM",
+                    "settlement_term": "TOMORROW",
+                    "buy_offer": _signal(9_800_000, age=7200),
+                    "sell_offer": _signal(9_900_000, age=7200),
+                    "latest_trade": None,
+                    "estimator": _estimator(anchor_age=7200),
+                },
+            ],
+        }
+        with patch.object(
+            ops,
+            "get_cached_storefront_estimator_quotes",
+            return_value=sidecar_doc,
+        ):
+            live_rows = _run(
+                ops.build_console_commodity_live_rows(
+                    db,
+                    storefront=make_storefront(),
+                    configs=[cfg],
+                    now=NOW_UTC,
+                )
+            )
+        rows = {row["settlement_type"]: row for row in live_rows[9]}
+        self.assertEqual(set(rows), {"cash", "tomorrow", "day_after"})
+        self.assertEqual(rows["cash"]["title"], "نقد")
+        self.assertEqual(rows["cash"]["pricing_source"], "market_offers")
+        self.assertTrue(rows["cash"]["buy_available"])
+        self.assertTrue(rows["cash"]["sell_available"])
+        self.assertIsNotNone(rows["cash"]["buy_price_toman"])
+        self.assertIsNotNone(rows["cash"]["sell_price_toman"])
+        self.assertEqual(rows["tomorrow"]["pricing_source"], "unavailable")
+        self.assertIsNone(rows["tomorrow"]["buy_price_toman"])
+        self.assertFalse(rows["tomorrow"]["buy_available"])
+        self.assertEqual(rows["day_after"]["title"], "پس‌فردا")
+        for row in rows.values():
+            self.assertEqual(
+                set(row),
+                {
+                    "settlement_type",
+                    "title",
+                    "label",
+                    "buy_price_toman",
+                    "sell_price_toman",
+                    "buy_available",
+                    "sell_available",
+                    "pricing_source",
+                    "pricing_regime",
+                },
+            )
+            self.assertNotIn("commission", json.dumps(row, ensure_ascii=False).lower())
+            self.assertNotIn("base_reference_price_toman", row)
 
 
 if __name__ == "__main__":

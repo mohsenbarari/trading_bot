@@ -23,6 +23,7 @@ const mocks = vi.hoisted(() => ({
   commoditiesGet: vi.fn(),
   commodityUpsert: vi.fn(),
   commodityDelete: vi.fn(),
+  commoditiesSync: vi.fn(),
   customersGet: vi.fn(),
   customerCreate: vi.fn(),
   customerUpdate: vi.fn(),
@@ -57,6 +58,7 @@ vi.mock('../services/brokerStorefrontApi', async (importOriginal) => {
     getStorefrontCommodities: mocks.commoditiesGet,
     upsertStorefrontCommodity: mocks.commodityUpsert,
     deleteStorefrontCommodity: mocks.commodityDelete,
+    syncEstimatorStorefrontCommodities: mocks.commoditiesSync,
     getBrokerCustomers: mocks.customersGet,
     createBrokerCustomer: mocks.customerCreate,
     updateBrokerCustomer: mocks.customerUpdate,
@@ -322,6 +324,7 @@ describe('BrokerStorefrontView.vue', () => {
     mocks.threads.mockResolvedValue([])
     mocks.catalog.mockResolvedValue([])
     mocks.commoditiesGet.mockResolvedValue([])
+    mocks.commoditiesSync.mockResolvedValue([])
     mocks.customersGet.mockResolvedValue([])
     mocks.media.mockResolvedValue('blob:media')
 
@@ -651,6 +654,70 @@ describe('BrokerStorefrontView.vue', () => {
 
     expect(mocks.commodityDelete).toHaveBeenCalledWith(1)
     expect(wrapper.find('[data-testid="commodity-card"]').exists()).toBe(false)
+  })
+
+  it('displays estimator live rows and syncs storefront commodities with the estimator model', async () => {
+    const baseRow = {
+      id: 100,
+      storefront_id: 1,
+      commodity_id: 1,
+      commodity_name: 'امام',
+      display_name: null,
+      display_order: 0,
+      is_enabled: true,
+      pricing_mode: 'auto_market' as const,
+      spread_type: 'fixed_toman' as const,
+      buy_spread_value: 0,
+      sell_spread_value: 0,
+      manual_buy_price_toman: null,
+      manual_sell_price_toman: null,
+      min_quantity: null,
+      max_quantity: null,
+      live_rows: [
+        {
+          settlement_type: 'cash',
+          title: 'نقد',
+          label: 'نقد',
+          buy_price_toman: 10_000_000,
+          sell_price_toman: 9_500_000,
+          buy_available: true,
+          sell_available: true,
+          pricing_source: 'market_offers',
+          pricing_regime: 'full_signal',
+        },
+        {
+          settlement_type: 'tomorrow',
+          title: 'فردا',
+          label: 'فردا — سه‌شنبه 1405/10/01',
+          buy_price_toman: null,
+          sell_price_toman: null,
+          buy_available: false,
+          sell_available: false,
+          pricing_source: 'unavailable',
+          pricing_regime: 'unavailable',
+        },
+      ],
+    }
+    mocks.commoditiesGet.mockResolvedValue([baseRow])
+    mocks.commoditiesSync.mockResolvedValue([
+      { ...baseRow, id: 101, commodity_id: 2, commodity_name: 'بهار', display_order: 1 },
+    ])
+
+    const wrapper = await mountView()
+    await selectTab(wrapper, 'کالاها')
+
+    const liveStrip = wrapper.get('[data-testid="commodity-live-rows"]')
+    expect(liveStrip.text()).toContain('نقد')
+    expect(liveStrip.text()).toContain('فردا')
+    expect(liveStrip.text()).toContain('خرید')
+    expect(liveStrip.text()).toContain('فروش')
+    expect(liveStrip.text()).toContain('ناموجود (لنگر بیش از ۲۰ دقیقه)')
+
+    await wrapper.get('[data-testid="sync-estimator-commodities"]').trigger('click')
+    await flushPromises()
+
+    expect(mocks.commoditiesSync).toHaveBeenCalledTimes(1)
+    expect(wrapper.get('[data-testid="commodity-card"]').text()).toContain('بهار')
   })
 
   it('opens chat threads, loads authenticated receipts, sends replies and revokes object URLs', async () => {

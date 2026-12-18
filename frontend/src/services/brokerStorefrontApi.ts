@@ -158,6 +158,18 @@ export interface CommodityCatalogItem {
 export type StorefrontPricingMode = 'auto_market' | 'manual'
 export type StorefrontSpreadType = 'fixed_toman' | 'percent'
 
+export interface BrokerCommodityLiveRow {
+  settlement_type: string
+  title: string
+  label: string | null
+  buy_price_toman: number | null
+  sell_price_toman: number | null
+  buy_available: boolean
+  sell_available: boolean
+  pricing_source: string
+  pricing_regime: string
+}
+
 export interface BrokerStorefrontCommodity {
   id: number
   storefront_id: number
@@ -174,6 +186,7 @@ export interface BrokerStorefrontCommodity {
   manual_sell_price_toman: number | null
   min_quantity: number | null
   max_quantity: number | null
+  live_rows?: BrokerCommodityLiveRow[]
 }
 
 export interface CommodityUpsertPayload {
@@ -459,6 +472,13 @@ export function upsertStorefrontCommodity(
       method: 'PUT',
       body: JSON.stringify(payload),
     },
+  )
+}
+
+export function syncEstimatorStorefrontCommodities(): Promise<BrokerStorefrontCommodity[]> {
+  return requestJson<BrokerStorefrontCommodity[]>(
+    `${BROKER_CONSOLE_BASE}/commodities/sync-estimator`,
+    { method: 'POST' },
   )
 }
 

@@ -27,7 +27,17 @@ from core.market_intelligence.v33_brain.clock_calendar import TEHRAN_TZ
 STOREFRONT_QUOTES_SCHEMA_VERSION = 1
 STOREFRONT_QUOTES_FILENAME = "storefront-market-quotes.json"
 STOREFRONT_SETTLEMENT_TERMS = ("CASH", "TOMORROW", "DAY_AFTER_TOMORROW")
-STOREFRONT_SIGNAL_MAX_AGE_SECONDS = 2700
+STOREFRONT_ESTIMATOR_COMMODITY_CODES: tuple[str, ...] = (
+    "IMAM",
+    "BAHAR",
+    "HALF_BAHAR",
+    "QUARTER_BAHAR",
+    "ONE_GRAM",
+)
+STOREFRONT_EXCLUDED_COMMODITY_CODES: frozenset[str] = frozenset(
+    {"HALF_LOW_DATE", "QUARTER_LOW_DATE"}
+)
+STOREFRONT_SIGNAL_MAX_AGE_SECONDS = 1200
 STOREFRONT_UNDERLYING_MAX_AGE_SECONDS = 180
 STOREFRONT_QUOTES_MAX_SNAPSHOT_AGE_SECONDS = 180
 
@@ -193,7 +203,7 @@ def build_storefront_estimator_feed(
         ] = estimate
 
     items: list[dict] = []
-    for code in sorted(COIN_SPECS):
+    for code in STOREFRONT_ESTIMATOR_COMMODITY_CODES:
         for term in STOREFRONT_SETTLEMENT_TERMS:
             estimator = estimate_by_key.get((code, term))
             estimator_payload = (
@@ -278,6 +288,8 @@ def publish_storefront_estimator_feed_atomically(
 
 
 __all__ = [
+    "STOREFRONT_ESTIMATOR_COMMODITY_CODES",
+    "STOREFRONT_EXCLUDED_COMMODITY_CODES",
     "STOREFRONT_QUOTES_FILENAME",
     "STOREFRONT_QUOTES_MAX_SNAPSHOT_AGE_SECONDS",
     "STOREFRONT_QUOTES_SCHEMA_VERSION",

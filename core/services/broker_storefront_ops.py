@@ -13,6 +13,11 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload, selectinload
 
+from core.market_intelligence.coin_inference import CANONICAL_COMMODITY_NAMES
+from core.market_intelligence.storefront_estimator_feed import (
+    STOREFRONT_ESTIMATOR_COMMODITY_CODES,
+    STOREFRONT_EXCLUDED_COMMODITY_CODES,
+)
 from core.services.broker_storefront_media import StoredReceiptFile
 from core.services.broker_storefront_service import (
     BrokerStorefrontError,
@@ -212,6 +217,79 @@ async def list_platform_commodities(db: AsyncSession) -> list[Commodity]:
     return list((await db.execute(stmt)).scalars().all())
 
 
+def _normalize_commodity_name(name: str | None) -> str:
+    return " ".join(
+        str(name or "")
+        .replace("ي", "ی")
+        .replace("ك", "ک")
+        .replace("\u200c", " ")
+        .split()
+    )
+
+
+async def list_storefront_catalog_commodities(db: AsyncSession) -> list[Commodity]:
+    """Return the estimator catalogue commodities in canonical display order."""
+
+    commodities = await list_platform_commodities(db)
+    by_name: dict[str, Commodity] = {}
+    for commodity in commodities:
+        normalized = _normalize_commodity_name(getattr(commodity, "name", None))
+        if normalized and normalized not in by_name:
+            by_name[normalized] = commodity
+    ordered: list[Commodity] = []
+    for code in STOREFRONT_ESTIMATOR_COMMODITY_CODES:
+        canonical_name = CANONICAL_COMMODITY_NAMES.get(code)
+        if canonical_name is None:
+            continue
+        commodity = by_name.get(_normalize_commodity_name(canonical_name))
+        if commodity is not None:
+            ordered.append(commodity)
+    return ordered
+
+
+async def ensure_default_storefront_commodities(
+    db: AsyncSession,
+    *,
+    storefront_id: int,
+) -> list[BrokerStorefrontCommodity]:
+    """Seed missing estimator commodities without touching existing rows."""
+
+    catalog = await list_storefront_catalog_commodities(db)
+    existing = await list_storefront_commodities(
+        db, storefront_id=int(storefront_id)
+    )
+    existing_ids = {int(row.commodity_id) for row in existing}
+    added_rows: list[BrokerStorefrontCommodity] = []
+    for idx, commodity in enumerate(catalog):
+        commodity_id = int(commodity.id)
+        if commodity_id in existing_ids:
+            continue
+        row = BrokerStorefrontCommodity(
+            storefront_id=int(storefront_id),
+            commodity_id=commodity_id,
+            display_name=None,
+            display_order=idx,
+            is_enabled=True,
+            pricing_mode=StorefrontPricingMode.AUTO_MARKET,
+            spread_type=StorefrontSpreadType.FIXED_TOMAN,
+            buy_spread_value=Decimal("0.00"),
+            sell_spread_value=Decimal("0.00"),
+        )
+        row.commodity = commodity
+        db.add(row)
+        added_rows.append(row)
+        existing_ids.add(commodity_id)
+    if added_rows:
+        await db.flush()
+    return sorted(
+        [*existing, *added_rows],
+        key=lambda r: (
+            int(getattr(r, "display_order", 0) or 0),
+            int(getattr(r, "id", 0) or 0),
+        ),
+    )
+
+
 async def list_storefront_commodities(
     db: AsyncSession,
     *,
@@ -256,6 +334,17 @@ async def upsert_storefront_commodity(
     commodity = await db.get(Commodity, int(commodity_id))
     if commodity is None:
         raise _error("commodity_not_found", "کالای انتخاب‌شده یافت نشد.", 404)
+    excluded_names = {
+        _normalize_commodity_name(CANONICAL_COMMODITY_NAMES[code])
+        for code in STOREFRONT_EXCLUDED_COMMODITY_CODES
+        if code in CANONICAL_COMMODITY_NAMES
+    }
+    if _normalize_commodity_name(getattr(commodity, "name", None)) in excluded_names:
+        raise _error(
+            "unsupported_storefront_commodity",
+            "این کالا در لیست کالاهای مجاز وب‌اپ اختصاصی نیست.",
+            400,
+        )
 
     cleaned_display_name = _require_no_control_chars(
         _normalize_optional_text(
