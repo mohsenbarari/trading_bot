@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
 import json
@@ -13,7 +13,7 @@ import re
 import sqlite3
 import threading
 import time
-from typing import Callable, Mapping
+from typing import Any, Callable, Mapping
 
 from .coin_rate_engine import COIN_RATE_ENGINE_VERSION
 from .market_snapshot import build_market_snapshot
@@ -781,6 +781,156 @@ def _apply_co_located_snapshot_sink(
     )
 
 
+EXTENDED_ESTIMATOR_RATES_FILENAME = "extended-estimator-rates.json"
+EXTENDED_ESTIMATOR_RATES_SCHEMA = "extended_estimator_rates/v1"
+
+
+def publish_extended_estimator_rates_sidecar(
+    *,
+    market_store_path: Path | str,
+    output_path: Path | str,
+    as_of_utc: datetime,
+    snapshot_version: int,
+    feed_mode: str,
+) -> dict[str, Any]:
+    """Publish the non-binding DAY_AFTER_TOMORROW companion rates sidecar."""
+
+    from .coin_rate_engine import COIN_RATE_ENGINE_VERSION, build_coin_rate_estimates
+    from .private_pipeline_foundation import atomic_json_write
+
+    as_of = _utc(as_of_utc)
+    as_of_iso = as_of.isoformat().replace("+00:00", "Z")
+    market = connect_market_store_read_only(market_store_path)
+    try:
+        verify_market_store_read_only(market)
+        market.execute("BEGIN")
+        estimates = build_coin_rate_estimates(
+            market,
+            as_of_utc=as_of,
+            settlements=("DAY_AFTER_TOMORROW",),
+        )
+        regime = "UNKNOWN"
+        rates_payload: list[dict[str, Any]] = []
+        representative_source: str | None = None
+        representative_age: float | None = None
+        for est in estimates:
+            regime = str(est.market_regime or "UNKNOWN")
+            if representative_source is None and est.status == "ESTIMATED" and est.underlying_source:
+                representative_source = str(est.underlying_source)
+                representative_age = (
+                    float(est.underlying_age_seconds)
+                    if est.underlying_age_seconds is not None
+                    else None
+                )
+            rates_payload.append(
+                {
+                    "instrument": "COIN_" + str(est.commodity_code),
+                    "commodity_code": str(est.commodity_code),
+                    "settlement": str(est.settlement_term),
+                    "status": str(est.status),
+                    "value": (
+                        str(est.estimated_project_price)
+                        if est.estimated_project_price is not None
+                        else None
+                    ),
+                    "estimated_project_price": est.estimated_project_price,
+                    "lower_bound": (
+                        str(est.lower_project_price)
+                        if est.lower_project_price is not None
+                        else None
+                    ),
+                    "upper_bound": (
+                        str(est.upper_project_price)
+                        if est.upper_project_price is not None
+                        else None
+                    ),
+                    "confidence": str(est.confidence),
+                    "method": _code(est.method, fallback="UNKNOWN_METHOD"),
+                    "reason_code": (
+                        _code(est.reason, fallback="NO_DATA_REASON_UNAVAILABLE")
+                        if est.status == "NO_DATA"
+                        else None
+                    ),
+                    "underlying_source": (
+                        _code(est.underlying_source, fallback="UNKNOWN_SOURCE")
+                        if est.underlying_source is not None
+                        else None
+                    ),
+                    "underlying_age_seconds": est.underlying_age_seconds,
+                    "anchor_age_seconds": est.anchor_age_seconds,
+                    "market_regime": _estimator_market_regime(est.market_regime),
+                }
+            )
+        melted_row = market.execute(
+            """
+            SELECT event_time_utc, available_at_utc, price_num, source_code, settlement_term, trade_form
+            FROM market_observations
+            WHERE instrument = 'MELTED_GOLD_PRIVATE'
+              AND settlement_term = 'DAY_AFTER_TOMORROW'
+              AND trade_form = 'PHYSICAL'
+              AND quality_state = 'ELIGIBLE'
+              AND is_conditional = 0
+              AND price_unit = 'TOMAN_PER_MESGHAL_750'
+              AND event_time_utc <= ?
+              AND available_at_utc <= ?
+            ORDER BY event_time_utc DESC, id DESC
+            LIMIT 1
+            """,
+            (as_of_iso, as_of_iso),
+        ).fetchone()
+        melted_count = int(
+            market.execute(
+                """
+                SELECT COUNT(*)
+                FROM market_observations
+                WHERE instrument = 'MELTED_GOLD_PRIVATE'
+                  AND settlement_term = 'DAY_AFTER_TOMORROW'
+                  AND trade_form = 'PHYSICAL'
+                  AND quality_state = 'ELIGIBLE'
+                  AND is_conditional = 0
+                  AND price_unit = 'TOMAN_PER_MESGHAL_750'
+                  AND event_time_utc <= ?
+                  AND available_at_utc <= ?
+                  AND event_time_utc >= ?
+                """,
+                (
+                    as_of_iso,
+                    as_of_iso,
+                    (as_of - timedelta(minutes=15)).isoformat().replace("+00:00", "Z"),
+                ),
+            ).fetchone()[0]
+        )
+        market.rollback()
+    finally:
+        market.close()
+
+    melted_point_price: float | None = None
+    melted_event_utc: str | None = None
+    if melted_row is not None:
+        melted_point_price = float(melted_row["price_num"])
+        melted_event_utc = str(melted_row["event_time_utc"])
+
+    payload: dict[str, Any] = {
+        "schema_version": EXTENDED_ESTIMATOR_RATES_SCHEMA,
+        "generated_at_utc": _precise_utc(as_of).isoformat().replace("+00:00", "Z"),
+        "snapshot_version": int(snapshot_version),
+        "feed_mode": str(feed_mode).upper(),
+        "model_version": COIN_RATE_ENGINE_VERSION,
+        "settlements": ["DAY_AFTER_TOMORROW"],
+        "market_regime": _estimator_market_regime(regime),
+        "rates": rates_payload,
+        "melted_input": {
+            "point_price": melted_point_price,
+            "latest_event_utc": melted_event_utc,
+            "sample_count": melted_count,
+            "underlying_source": representative_source,
+            "underlying_age_seconds": representative_age,
+        },
+    }
+    atomic_json_write(Path(output_path), payload)
+    return payload
+
+
 def run_coin_estimator_service(
     *, role: str, mode: str, release_sha: str, state_directory: Path, stop: threading.Event
 ) -> int:
@@ -837,6 +987,43 @@ def run_coin_estimator_service(
                     feed_mode=feed_mode,
                     run_compaction=do_compact,
                 )
+            try:
+                published_doc = json.loads(output_path.read_text(encoding="utf-8"))
+                sidecar_as_of = datetime.fromisoformat(
+                    str(published_doc["generated_at_utc"]).replace("Z", "+00:00")
+                )
+                extended_payload = publish_extended_estimator_rates_sidecar(
+                    market_store_path=os.environ.get(
+                        "MARKET_PIPELINE_PRIVATE_MARKET_STORE_PATH",
+                        "/var/lib/market-data/market-store/market-store.sqlite",
+                    ),
+                    output_path=output_path.parent / EXTENDED_ESTIMATOR_RATES_FILENAME,
+                    as_of_utc=sidecar_as_of,
+                    snapshot_version=int(latest.snapshot_version),
+                    feed_mode=feed_mode,
+                )
+                if co_located_sink and feed_mode == "PRIVATE_PRIMARY":
+                    from .estimator_snapshot_receiver import (
+                        update_extended_prediction_ledger,
+                    )
+
+                    calibration_root = Path(
+                        os.environ.get(
+                            "MARKET_PIPELINE_CALIBRATION_ROOT",
+                            "/var/lib/market-data/calibration/coin-groups",
+                        )
+                    )
+                    update_extended_prediction_ledger(
+                        calibration_root / "prediction-ledger.sqlite3",
+                        generated_at_utc=str(extended_payload["generated_at_utc"]),
+                        created_at_utc=_stamp(),
+                        snapshot_version=int(latest.snapshot_version),
+                        model_version=str(extended_payload["model_version"]),
+                        feed_mode=feed_mode,
+                        rates=extended_payload["rates"],
+                    )
+            except Exception:  # noqa: BLE001 - companion sidecar is strictly fail-open
+                pass
         atomic_json_write(
             state_directory / "health.json",
             {
@@ -983,12 +1170,15 @@ def run_estimator_snapshot_sender_service(
 
 
 __all__ = [
+    "EXTENDED_ESTIMATOR_RATES_FILENAME",
+    "EXTENDED_ESTIMATOR_RATES_SCHEMA",
     "ESTIMATOR_RUNTIME_SCHEMA",
     "SNAPSHOT_SENDER_SCHEMA",
     "EstimatorSnapshotRuntimeError",
     "build_estimator_snapshot",
     "initialize_estimator_state",
     "publish_estimator_snapshot",
+    "publish_extended_estimator_rates_sidecar",
     "run_coin_estimator_service",
     "run_estimator_snapshot_sender_service",
     "send_latest_snapshot",

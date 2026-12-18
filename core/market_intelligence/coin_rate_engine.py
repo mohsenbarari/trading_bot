@@ -60,6 +60,7 @@ COIN_SPECS: dict[str, tuple[float, bool]] = {
     "ONE_GRAM": (2.253 / 8.130, False),
 }
 _SETTLEMENTS = ("CASH", "TOMORROW")
+EXTENDED_SETTLEMENTS = ("CASH", "TOMORROW", "DAY_AFTER_TOMORROW")
 _MAX_ANCHOR_AGE_SECONDS = 7 * 86_400
 _MAX_LOW_DATE_ANCHOR_AGE_SECONDS = 2 * 60 * 60
 _PRIVATE_PAPER_MINUTE_MAX_AGE_SECONDS = 300
@@ -68,7 +69,7 @@ _PRIVATE_PAPER_MINUTE_MAX_AGE_SECONDS = 300
 # seven-day retention window masks a much newer offer and transfers an obsolete
 # premium into today's book.
 _TRADE_PREFERENCE_MAX_LAG_SECONDS = 5 * 60
-_HERAT_CORRECTION_WEIGHT = {"CASH": 0.12, "TOMORROW": 0.12}
+_HERAT_CORRECTION_WEIGHT = {"CASH": 0.12, "TOMORROW": 0.12, "DAY_AFTER_TOMORROW": 0.12}
 _HERAT_BASIS_MAX_ABS = 0.015
 _CLUSTER_CONSENSUS_WINDOW_SECONDS = 30 * 60
 _CLUSTER_EXTENDED_WINDOW_SECONDS = 2 * 60 * 60
@@ -80,18 +81,25 @@ _RECENT_TRADE_HALF_LIFE_SECONDS = 120.0
 _ONE_SIDED_HALF_SPREAD_REL = 0.0007
 _ONE_SIDED_HALF_SPREAD_REL_BY_BOOK: dict[tuple[str, str], float] = {
     ("IMAM", "TOMORROW"): 0.0005,
+    ("IMAM", "DAY_AFTER_TOMORROW"): 0.0005,
     ("IMAM", "CASH"): 0.0007,
     ("BAHAR", "TOMORROW"): 0.0007,
+    ("BAHAR", "DAY_AFTER_TOMORROW"): 0.0007,
     ("BAHAR", "CASH"): 0.0009,
     ("HALF_BAHAR", "TOMORROW"): 0.0007,
+    ("HALF_BAHAR", "DAY_AFTER_TOMORROW"): 0.0007,
     ("HALF_BAHAR", "CASH"): 0.0009,
     ("QUARTER_BAHAR", "TOMORROW"): 0.0008,
+    ("QUARTER_BAHAR", "DAY_AFTER_TOMORROW"): 0.0008,
     ("QUARTER_BAHAR", "CASH"): 0.0010,
     ("HALF_LOW_DATE", "TOMORROW"): 0.0007,
+    ("HALF_LOW_DATE", "DAY_AFTER_TOMORROW"): 0.0007,
     ("HALF_LOW_DATE", "CASH"): 0.0009,
     ("QUARTER_LOW_DATE", "TOMORROW"): 0.0007,
+    ("QUARTER_LOW_DATE", "DAY_AFTER_TOMORROW"): 0.0007,
     ("QUARTER_LOW_DATE", "CASH"): 0.0009,
     ("ONE_GRAM", "TOMORROW"): 0.0140,
+    ("ONE_GRAM", "DAY_AFTER_TOMORROW"): 0.0140,
     ("ONE_GRAM", "CASH"): 0.0160,
 }
 _CROSS_COIN_BETA: dict[str, float] = {
@@ -372,6 +380,81 @@ def _melted_point(
             # it as a fallback so every derived rate is LOW_PAPER_FALLBACK.
             ("MELTED_GOLD_AGGREGATE", ("UNKNOWN",), ("PAPER_NORMAL",), "PUBLIC_PAPER_UNSPECIFIED_CASH_BRIDGE", True, 180),
         )
+    elif settlement == "DAY_AFTER_TOMORROW":
+        preferred_base_dat = _source_without_after_close_hold(preferred_source_kind)
+        if preferred_base_dat in (None, "PRIVATE_PHYSICAL_DAY_AFTER_TOMORROW", "PUBLIC_PHYSICAL_DAY_AFTER_TOMORROW"):
+            private_dat_trades = _rows(
+                connection,
+                as_of=as_of,
+                instrument="MELTED_GOLD_PRIVATE",
+                settlement_terms=("DAY_AFTER_TOMORROW",),
+                trade_forms=("PHYSICAL",),
+                price_unit="TOMAN_PER_MESGHAL_750",
+                event_types=("TRADE",),
+                source_codes=("PRIVATE_GOLD_CHANNEL",),
+                earliest_event_utc=as_of - timedelta(seconds=_TRADE_PREFERENCE_MAX_LAG_SECONDS + 3600),
+                include_comparable_conditional=False,
+                knowledge_as_of=knowledge_as_of,
+                limit=16,
+            )
+            native_trade_pt = _robust_project_point(
+                private_dat_trades,
+                as_of=as_of,
+                source_kind="PRIVATE_PHYSICAL_DAY_AFTER_TOMORROW",
+                fallback=False,
+                maximum_age=_TRADE_PREFERENCE_MAX_LAG_SECONDS,
+            )
+            if native_trade_pt.value_project is not None:
+                return native_trade_pt
+            private_dat_offers = _rows(
+                connection,
+                as_of=as_of,
+                instrument="MELTED_GOLD_PRIVATE",
+                settlement_terms=("DAY_AFTER_TOMORROW",),
+                trade_forms=("PHYSICAL",),
+                price_unit="TOMAN_PER_MESGHAL_750",
+                earliest_event_utc=as_of - timedelta(seconds=900 + 3660),
+                include_comparable_conditional=True,
+                knowledge_as_of=knowledge_as_of,
+                limit=80,
+            )
+            native_offer_pt = _robust_project_point(
+                private_dat_offers,
+                as_of=as_of,
+                source_kind="PRIVATE_PHYSICAL_DAY_AFTER_TOMORROW",
+                fallback=False,
+                maximum_age=900,
+            )
+            if native_offer_pt.value_project is not None:
+                return native_offer_pt
+            public_dat_rows = _rows(
+                connection,
+                as_of=as_of,
+                instrument="MELTED_GOLD_FLOW",
+                settlement_terms=("DAY_AFTER_TOMORROW",),
+                trade_forms=("PHYSICAL",),
+                price_unit="TOMAN_PER_MESGHAL_750",
+                source_codes=("MELTED_FLOW",),
+                earliest_event_utc=as_of - timedelta(seconds=900 + 3660),
+                include_comparable_conditional=False,
+                knowledge_as_of=knowledge_as_of,
+                limit=80,
+            )
+            public_dat_pt = _robust_project_point(
+                public_dat_rows,
+                as_of=as_of,
+                source_kind="PUBLIC_PHYSICAL_DAY_AFTER_TOMORROW",
+                fallback=False,
+                maximum_age=900,
+            )
+            if public_dat_pt.value_project is not None:
+                return public_dat_pt
+        policies = (
+            ("MELTED_GOLD_PRIVATE", ("TOMORROW",), ("PHYSICAL",), "PRIVATE_PHYSICAL_TOMORROW_DAY_AFTER_BRIDGE", True, 900),
+            ("MELTED_GOLD_PRIVATE", ("TOMORROW",), ("PAPER_NORMAL",), "PRIVATE_PAPER_TOMORROW_DAY_AFTER_BRIDGE", True, 180),
+            ("MELTED_GOLD_FLOW", ("TOMORROW",), ("PAPER_NORMAL",), "PUBLIC_PAPER_TOMORROW_DAY_AFTER_BRIDGE", True, 180),
+            ("MELTED_GOLD_AGGREGATE", ("UNKNOWN",), ("PAPER_NORMAL",), "PUBLIC_PAPER_UNSPECIFIED_DAY_AFTER_BRIDGE", True, 180),
+        )
     else:
         policies = (
             ("MELTED_GOLD_PRIVATE", ("TOMORROW",), ("PHYSICAL",), "PRIVATE_PHYSICAL_TOMORROW", False, 900),
@@ -564,7 +647,12 @@ def _coin_anchor_rows(
     knowledge_as_of: datetime | None = None,
     limit: int = 250,
 ) -> list[tuple[sqlite3.Row, datetime]]:
-    target_settlements = ("CASH", "TODAY") if settlement == "CASH" else ("TOMORROW",)
+    if settlement == "CASH":
+        target_settlements = ("CASH", "TODAY")
+    elif settlement == "DAY_AFTER_TOMORROW":
+        target_settlements = ("DAY_AFTER_TOMORROW",)
+    else:
+        target_settlements = ("TOMORROW",)
     rows = _rows(
         connection,
         as_of=as_of,
@@ -1046,7 +1134,7 @@ def _tolerance(
     )
     cash_stale_extra = (
         0.0025
-        if settlement_term == "CASH"
+        if settlement_term in {"CASH", "DAY_AFTER_TOMORROW"}
         and (anchor_age is None or anchor_age > _CROSS_SETTLEMENT_MIN_STALE_SECONDS)
         else 0.0
     )
@@ -1192,6 +1280,156 @@ def _causal_coin_carry_rel(
     return weight * coin_carry + (1.0 - weight) * base_carry
 
 
+def _causal_melted_day_after_carry_rel(
+    connection: sqlite3.Connection,
+    *,
+    as_of: datetime,
+    fallback_carry: float | None = None,
+    knowledge_as_of: datetime | None = None,
+) -> float | None:
+    """Return causal median DAY_AFTER_TOMORROW/TOMORROW melted carry spread."""
+
+    earliest = as_of - timedelta(hours=72)
+    rows = connection.execute(
+        """
+        SELECT settlement_term, trade_form,
+               substr(event_time_utc, 1, 15) AS bucket_10m, price_num
+        FROM market_observations
+        WHERE instrument = 'MELTED_GOLD_PRIVATE'
+          AND settlement_term IN ('TOMORROW', 'DAY_AFTER_TOMORROW')
+          AND trade_form IN ('PHYSICAL', 'PAPER_NORMAL')
+          AND quality_state = 'ELIGIBLE'
+          AND is_conditional = 0
+          AND price_unit = 'TOMAN_PER_MESGHAL_750'
+          AND event_time_utc <= ?
+          AND available_at_utc <= ?
+          AND (CASE WHEN instr(inserted_at_utc, '.')=0
+                    THEN replace(inserted_at_utc, 'Z', '.000000Z')
+                    ELSE inserted_at_utc END) <= ?
+          AND event_time_utc >= ?
+        ORDER BY event_time_utc DESC
+        LIMIT 1600
+        """,
+        (
+            _iso(as_of),
+            _iso(as_of),
+            _iso(knowledge_as_of or as_of).replace("Z", ".000000Z"),
+            _iso(earliest),
+        ),
+    ).fetchall()
+    grouped: dict[str, dict[str, list[float]]] = {}
+    for row in rows:
+        canonical = _canonical_mesghal_toman(float(row["price_num"]))
+        if canonical is None:
+            continue
+        term = str(row["settlement_term"])
+        form = str(row["trade_form"])
+        if term == "DAY_AFTER_TOMORROW" and form != "PHYSICAL":
+            continue
+        slot = f"{form}:{term}"
+        grouped.setdefault(str(row["bucket_10m"]), {}).setdefault(slot, []).append(canonical)
+    phys_spreads: list[float] = []
+    paper_spreads: list[float] = []
+    for bucket in grouped.values():
+        dat_vals = bucket.get("PHYSICAL:DAY_AFTER_TOMORROW")
+        if not dat_vals:
+            continue
+        dat_mid = float(median(dat_vals))
+        tom_phys = bucket.get("PHYSICAL:TOMORROW")
+        if tom_phys:
+            tom_mid = float(median(tom_phys))
+            if tom_mid > 0:
+                phys_spreads.append(dat_mid / tom_mid - 1.0)
+        tom_paper = bucket.get("PAPER_NORMAL:TOMORROW")
+        if tom_paper:
+            paper_mid = float(median(tom_paper))
+            if paper_mid > 0:
+                paper_spreads.append(dat_mid / paper_mid - 1.0)
+    if len(phys_spreads) >= 3:
+        return max(0.0, min(0.015, float(median(phys_spreads))))
+    if len(paper_spreads) >= 3:
+        return max(0.0, min(0.015, float(median(paper_spreads))))
+    if fallback_carry is not None:
+        return max(0.0, min(0.015, float(fallback_carry)))
+    return None
+
+
+def _causal_coin_day_after_carry_rel(
+    connection: sqlite3.Connection,
+    *,
+    as_of: datetime,
+    code: str,
+    melted_dat_carry: float | None,
+    cash_tom_carry: float | None,
+    knowledge_as_of: datetime | None = None,
+) -> float | None:
+    """Return causal median DAY_AFTER_TOMORROW/TOMORROW coin carry spread."""
+
+    earliest = as_of - timedelta(hours=96)
+    as_of_iso = _iso(as_of)
+    known_iso = _iso(knowledge_as_of or as_of).replace("Z", ".000000Z")
+    earliest_iso = _iso(earliest)
+
+    def _paired_spreads(instrument: str) -> list[float]:
+        rows = connection.execute(
+            """
+            SELECT settlement_term, substr(event_time_utc, 1, 15) AS bucket_10m, price_num
+            FROM market_observations
+            WHERE instrument = ?
+              AND settlement_term IN ('TOMORROW', 'DAY_AFTER_TOMORROW')
+              AND trade_form = 'PHYSICAL'
+              AND event_type IN ('TRADE', 'OFFER')
+              AND quality_state = 'ELIGIBLE'
+              AND is_conditional = 0
+              AND price_unit = 'PROJECT_THOUSAND_TOMAN'
+              AND event_time_utc <= ?
+              AND available_at_utc <= ?
+              AND (CASE WHEN instr(inserted_at_utc, '.')=0
+                        THEN replace(inserted_at_utc, 'Z', '.000000Z')
+                        ELSE inserted_at_utc END) <= ?
+              AND event_time_utc >= ?
+            ORDER BY event_time_utc DESC
+            LIMIT 600
+            """,
+            (instrument, as_of_iso, as_of_iso, known_iso, earliest_iso),
+        ).fetchall()
+        grouped: dict[str, dict[str, list[float]]] = {}
+        for row in rows:
+            px = float(row["price_num"])
+            if px <= 0:
+                continue
+            st = str(row["settlement_term"])
+            grouped.setdefault(
+                str(row["bucket_10m"]), {"TOMORROW": [], "DAY_AFTER_TOMORROW": []}
+            )[st].append(px)
+        out: list[float] = []
+        for pair in grouped.values():
+            if pair["TOMORROW"] and pair["DAY_AFTER_TOMORROW"]:
+                tom_mid = float(median(pair["TOMORROW"]))
+                dat_mid = float(median(pair["DAY_AFTER_TOMORROW"]))
+                if tom_mid > 0:
+                    out.append(dat_mid / tom_mid - 1.0)
+        return out
+
+    imam_spreads = _paired_spreads("COIN_IMAM")
+    if len(imam_spreads) >= 3:
+        base_carry = max(0.0, min(0.025, float(median(imam_spreads))))
+    elif melted_dat_carry is not None:
+        base_carry = max(0.0, min(0.025, float(melted_dat_carry)))
+    elif cash_tom_carry is not None:
+        base_carry = max(0.0, min(0.025, 0.5 * float(cash_tom_carry)))
+    else:
+        return None
+    if code == "IMAM":
+        return base_carry
+    coin_spreads = _paired_spreads("COIN_" + code)
+    if len(coin_spreads) < 3:
+        return base_carry
+    coin_carry = max(0.0, min(0.025, float(median(coin_spreads))))
+    weight = min(0.75, len(coin_spreads) / (len(coin_spreads) + 4.0))
+    return weight * coin_carry + (1.0 - weight) * base_carry
+
+
 def _imam_relative_premium_at(
     cache: _EngineQueryCache,
     *,
@@ -1203,7 +1441,12 @@ def _imam_relative_premium_at(
     """Return IMAM's observed relative premium near ``target_time`` if fresh."""
 
     imam_coeff = COIN_SPECS["IMAM"][0]
-    target_settlements = ("CASH", "TODAY") if settlement == "CASH" else ("TOMORROW",)
+    if settlement == "CASH":
+        target_settlements = ("CASH", "TODAY")
+    elif settlement == "DAY_AFTER_TOMORROW":
+        target_settlements = ("DAY_AFTER_TOMORROW",)
+    else:
+        target_settlements = ("TOMORROW",)
     rows = _rows(
         cache.connection,
         as_of=target_time,
@@ -1254,21 +1497,57 @@ def _imam_relative_premium_at(
     return imam_mid / imam_intrinsic_then - 1.0
 
 
-def build_coin_rate_estimates(connection: sqlite3.Connection, *, as_of_utc: datetime | str) -> list[CoinRateEstimate]:
+def _is_native_day_after_source(source_kind: str | None) -> bool:
+    base = _source_without_after_close_hold(source_kind)
+    return bool(base and "DAY_AFTER_TOMORROW" in base and "BRIDGE" not in base)
+
+
+def build_coin_rate_estimates(
+    connection: sqlite3.Connection,
+    *,
+    as_of_utc: datetime | str,
+    settlements: Iterable[str] = _SETTLEMENTS,
+) -> list[CoinRateEstimate]:
     """Build ranges from facts known at ``as_of``; no write or network side effect."""
+
+    requested_settlements = tuple(str(item).strip().upper() for item in settlements)
+    if not requested_settlements or any(
+        item not in EXTENDED_SETTLEMENTS for item in requested_settlements
+    ):
+        raise ValueError("coin_rate_settlement_invalid")
 
     as_of = _utc(as_of_utc, name="coin_rate_as_of_utc")
     cache = _EngineQueryCache(connection, as_of)
     output: list[CoinRateEstimate] = []
     evaluation_order = ("IMAM", *(c for c in COIN_SPECS if c != "IMAM"))
     melted_carry = _causal_melted_carry_rel(connection, as_of=as_of)
+    melted_dat_carry = (
+        _causal_melted_day_after_carry_rel(
+            connection,
+            as_of=as_of,
+            fallback_carry=melted_carry,
+        )
+        if "DAY_AFTER_TOMORROW" in requested_settlements
+        else None
+    )
+    cash_tom_imam_carry = (
+        _causal_coin_carry_rel(connection, as_of=as_of, code="IMAM")
+        if "DAY_AFTER_TOMORROW" in requested_settlements
+        else None
+    )
     all_settlement_results: dict[str, dict[str, CoinRateEstimate]] = {}
     all_raw_estimates: dict[str, dict[str, tuple[float | None, float | None]]] = {}
 
+    eval_settlements: list[str] = ["TOMORROW"]
+    if "CASH" in requested_settlements:
+        eval_settlements.append("CASH")
+    if "DAY_AFTER_TOMORROW" in requested_settlements:
+        eval_settlements.append("DAY_AFTER_TOMORROW")
+
     try:
-        # Evaluate TOMORROW before CASH so stale/missing CASH cells can bridge
-        # cleanly via causal TOMORROW - carry, while preserving canonical output order.
-        for settlement in ("TOMORROW", "CASH"):
+        # Evaluate TOMORROW before CASH and DAY_AFTER_TOMORROW so stale/missing
+        # cells can bridge cleanly via causal carry, while preserving output order.
+        for settlement in eval_settlements:
             regime_payload = product_market_regime(
                 detect_canonical_market_regime(connection, as_of, settlement)
             )
@@ -1309,17 +1588,24 @@ def build_coin_rate_estimates(connection: sqlite3.Connection, *, as_of_utc: date
                     continue
 
                 intrinsic = current.value_project * coefficient
-                effective_low_intrinsic = (
-                    intrinsic * (1.0 - melted_carry)
-                    if (
-                        low_date
-                        and settlement == "CASH"
-                        and melted_carry is not None
-                        and current.source_kind is not None
-                        and "TOMORROW_CASH_BRIDGE" in current.source_kind
-                    )
-                    else intrinsic
-                )
+                if (
+                    low_date
+                    and settlement == "CASH"
+                    and melted_carry is not None
+                    and current.source_kind is not None
+                    and "TOMORROW_CASH_BRIDGE" in current.source_kind
+                ):
+                    effective_low_intrinsic = intrinsic * (1.0 - melted_carry)
+                elif (
+                    low_date
+                    and settlement == "DAY_AFTER_TOMORROW"
+                    and melted_dat_carry is not None
+                    and current.source_kind is not None
+                    and "DAY_AFTER_BRIDGE" in current.source_kind
+                ):
+                    effective_low_intrinsic = intrinsic * (1.0 + melted_dat_carry)
+                else:
+                    effective_low_intrinsic = intrinsic
                 estimate: float | None = None
                 method = ""
                 anchor_age: float | None = None
@@ -1341,6 +1627,7 @@ def build_coin_rate_estimates(connection: sqlite3.Connection, *, as_of_utc: date
                 cur_is_tomorrow = bool(
                     current.source_kind and "TOMORROW" in current.source_kind
                 )
+                cur_is_dat = _is_native_day_after_source(current.source_kind)
                 for row, anchor_time in _coin_anchor_rows(
                     connection,
                     as_of=as_of,
@@ -1379,17 +1666,28 @@ def build_coin_rate_estimates(connection: sqlite3.Connection, *, as_of_utc: date
                         continue
 
                     effective_anchor_melted = anchor_melted.value_project
-                    am_is_tomorrow = bool(
-                        anchor_melted.source_kind and "TOMORROW" in anchor_melted.source_kind
-                    )
-                    if cur_is_tomorrow != am_is_tomorrow and melted_carry is not None:
-                        basis_factor = (
-                            (1.0 - melted_carry)
-                            if (cur_is_tomorrow and not am_is_tomorrow)
-                            else (1.0 + melted_carry)
+                    if settlement == "DAY_AFTER_TOMORROW":
+                        am_is_dat = _is_native_day_after_source(anchor_melted.source_kind)
+                        if cur_is_dat != am_is_dat and melted_dat_carry is not None:
+                            basis_factor = (
+                                (1.0 - melted_dat_carry)
+                                if (cur_is_dat and not am_is_dat)
+                                else (1.0 + melted_dat_carry)
+                            )
+                            if basis_factor > 0:
+                                effective_anchor_melted = anchor_melted.value_project / basis_factor
+                    else:
+                        am_is_tomorrow = bool(
+                            anchor_melted.source_kind and "TOMORROW" in anchor_melted.source_kind
                         )
-                        if basis_factor > 0:
-                            effective_anchor_melted = anchor_melted.value_project / basis_factor
+                        if cur_is_tomorrow != am_is_tomorrow and melted_carry is not None:
+                            basis_factor = (
+                                (1.0 - melted_carry)
+                                if (cur_is_tomorrow and not am_is_tomorrow)
+                                else (1.0 + melted_carry)
+                            )
+                            if basis_factor > 0:
+                                effective_anchor_melted = anchor_melted.value_project / basis_factor
 
                     anchor_price = float(row["price_num"])
                     old_intrinsic = effective_anchor_melted * coefficient
@@ -1494,18 +1792,38 @@ def build_coin_rate_estimates(connection: sqlite3.Connection, *, as_of_utc: date
                             )
                             estimate += intrinsic * rel_adj
 
-                if settlement == "CASH":
+                if settlement in {"CASH", "DAY_AFTER_TOMORROW"}:
                     tom_est, tom_age = all_raw_estimates.get("TOMORROW", {}).get(code, (None, None))
                     if tom_est is not None and (
                         tom_age is None or tom_age < (anchor_age if anchor_age is not None else 1e9)
                     ):
-                        coin_carry = _causal_coin_carry_rel(connection, as_of=as_of, code=code)
-                        if coin_carry is not None:
-                            xset_est = tom_est * (1.0 - coin_carry)
+                        if settlement == "CASH":
+                            coin_carry = _causal_coin_carry_rel(connection, as_of=as_of, code=code)
+                            xset_est = (
+                                tom_est * (1.0 - coin_carry)
+                                if coin_carry is not None
+                                else None
+                            )
+                            xset_method = "CROSS_SETTLEMENT_TOMORROW_TO_CASH_CARRY_BRIDGE"
+                        else:
+                            coin_carry = _causal_coin_day_after_carry_rel(
+                                connection,
+                                as_of=as_of,
+                                code=code,
+                                melted_dat_carry=melted_dat_carry,
+                                cash_tom_carry=cash_tom_imam_carry,
+                            )
+                            xset_est = (
+                                tom_est * (1.0 + coin_carry)
+                                if coin_carry is not None
+                                else None
+                            )
+                            xset_method = "CROSS_SETTLEMENT_TOMORROW_TO_DAY_AFTER_CARRY_BRIDGE"
+                        if xset_est is not None:
                             if estimate is None and not low_date:
                                 estimate = xset_est
                                 anchor_age = tom_age
-                                method = "CROSS_SETTLEMENT_TOMORROW_TO_CASH_CARRY_BRIDGE"
+                                method = xset_method
                             elif estimate is None and low_date:
                                 if tom_age is not None and tom_age <= _MAX_LOW_DATE_ANCHOR_AGE_SECONDS:
                                     estimate = 0.50 * effective_low_intrinsic + 0.50 * xset_est
@@ -1597,7 +1915,7 @@ def build_coin_rate_estimates(connection: sqlite3.Connection, *, as_of_utc: date
             all_settlement_results[settlement] = settlement_results
             all_raw_estimates[settlement] = raw_estimates
 
-        for settlement in _SETTLEMENTS:
+        for settlement in requested_settlements:
             settlement_results = all_settlement_results[settlement]
             for code in COIN_SPECS:
                 output.append(settlement_results[code])

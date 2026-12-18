@@ -8,9 +8,11 @@ opaque event key before the result reaches the Market Store.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 import re
 
+from ..private_gold import classify_physical_melted_description
 from .sources import source_for_code
 
 
@@ -38,6 +40,7 @@ class ParsedPublicEvent:
     quantity: Decimal | None = None
     quantity_unit: str | None = None
     parse_confidence: float = 1.0
+    is_conditional: bool = False
     attributes: dict[str, str | bool] | None = None
 
 
@@ -177,12 +180,62 @@ def _parse_melted_aggregate(text: str) -> list[ParsedPublicEvent]:
     return events
 
 
-def _parse_melted_flow(text: str) -> list[ParsedPublicEvent]:
+_FLOW_DESC_PREFIX_RE = re.compile(r"^(?:شرح|توضیحات?|شرایط?)\s*❗️?\s*[:：]\s*")
+
+
+def _parse_melted_flow(
+    text: str,
+    *,
+    published_at_utc: datetime | str | None = None,
+) -> list[ParsedPublicEvent]:
     normalized = normalize_text(text)
-    first_line = normalized.splitlines()[0] if normalized else ""
+    lines = normalized.splitlines()
+    first_line = lines[0] if lines else ""
     price = _largest_price(first_line)
     if price is None:
         return []
+    event_type, side = _event_type_and_side(first_line)
+    if event_type == "QUOTE":
+        return []
+    is_physical_today = bool(
+        re.search(r"نقدی\s*حاضر|حاضر.{0,12}(?:بدون|بی)\s*حواله", first_line)
+    )
+    is_physical_tomorrow = bool(re.search(r"(?:بدون|بی)\s*حواله", first_line))
+    if is_physical_today or is_physical_tomorrow:
+        if Decimal("30000") <= price <= Decimal("250000"):
+            price *= Decimal("1000")
+        if not (Decimal("30000000") <= price <= Decimal("250000000")):
+            return []
+        raw_desc = "\n".join(lines[1:]).strip()
+        desc = _FLOW_DESC_PREFIX_RE.sub("", raw_desc).strip()
+        classified = classify_physical_melted_description(
+            "TODAY" if is_physical_today else "TOMORROW",
+            desc,
+            published_at_utc=published_at_utc,
+            headline=first_line,
+        )
+        if classified is None:
+            return []
+        resolved_settlement, cond_class, cond_reason = classified
+        return [
+            ParsedPublicEvent(
+                instrument="MELTED_GOLD_FLOW",
+                market_label="MELTED_PHYSICAL_FLOW",
+                settlement_term=resolved_settlement,
+                trade_form="PHYSICAL",
+                event_type=event_type,
+                side=side,
+                price=_as_toman(price),
+                price_unit="TOMAN_PER_MESGHAL_750",
+                currency="TOMAN",
+                parse_confidence=0.98 if event_type == "TRADE" else 0.99,
+                is_conditional=cond_class in {"CONFIRMED", "AMBIGUOUS"},
+                attributes={
+                    "condition_class": cond_class,
+                    "conditional_reason": cond_reason or "NONE",
+                },
+            )
+        ]
     if "امروز" in first_line:
         settlement = "TODAY"
     elif re.search(r"(?:با\s*حواله|باحواله|فردا|فردایی)", first_line):
@@ -190,9 +243,6 @@ def _parse_melted_flow(text: str) -> list[ParsedPublicEvent]:
         # conventionally tomorrow, never physical cash.
         settlement = "TOMORROW"
     else:
-        return []
-    event_type, side = _event_type_and_side(first_line)
-    if event_type == "QUOTE":
         return []
     return [
         ParsedPublicEvent(
@@ -276,7 +326,12 @@ def _parse_xauusd(text: str) -> list[ParsedPublicEvent]:
     ]
 
 
-def parse_public_message(source_code: str, text: str) -> list[ParsedPublicEvent]:
+def parse_public_message(
+    source_code: str,
+    text: str,
+    *,
+    published_at_utc: datetime | str | None = None,
+) -> list[ParsedPublicEvent]:
     """Parse an allowlisted source into canonical, raw-text-free event fields."""
 
     source = source_for_code(source_code)
@@ -285,7 +340,7 @@ def parse_public_message(source_code: str, text: str) -> list[ParsedPublicEvent]
     if source.code == "MELTED_AGGREGATE":
         return _parse_melted_aggregate(text)
     if source.code == "MELTED_FLOW":
-        return _parse_melted_flow(text)
+        return _parse_melted_flow(text, published_at_utc=published_at_utc)
     if source.code == "USD_HERAT":
         return _parse_usd_herat(text)
     if source.code == "XAUUSD":

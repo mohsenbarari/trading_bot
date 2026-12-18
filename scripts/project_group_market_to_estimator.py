@@ -266,8 +266,6 @@ def _model_exclusion_reason(row: sqlite3.Row) -> str | None:
         return "CANONICAL_QUALITY_NOT_ELIGIBLE"
     if bool(row["is_conditional"]):
         return "CONDITIONAL_GROUP_FACT"
-    if str(row["settlement_term"] or "").strip().upper() == "DAY_AFTER_TOMORROW":
-        return "DAY_AFTER_TOMORROW_SETTLEMENT_EXCLUDED"
     event_time = datetime.fromisoformat(
         str(row["event_time_utc"]).replace("Z", "+00:00")
     )

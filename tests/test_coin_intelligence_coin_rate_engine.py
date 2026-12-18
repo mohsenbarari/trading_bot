@@ -777,6 +777,117 @@ class CoinRateEngineTests(unittest.TestCase):
         self.assertNotIn("HERAT_BASIS_BRIDGE", imam.method)
         self.assertIsNone(imam.herat_source)
 
+    def test_day_after_tomorrow_independent_book_and_default_14_rate_invariance(self) -> None:
+        # Native DAY_AFTER_TOMORROW melted + IMAM offer, plus TOMORROW pairs for HALF_BAHAR fallback carry
+        for idx, offset in enumerate(("09:10:00Z", "09:20:00Z", "09:30:00Z")):
+            at_utc = f"2026-08-04T{offset}"
+            self.add(f"m-tom-{idx}", instrument="MELTED_GOLD_PRIVATE", price=80_000_000, unit="TOMAN_PER_MESGHAL_750", at=at_utc, settlement="TOMORROW", form="PHYSICAL")
+            self.add(f"m-dat-{idx}", instrument="MELTED_GOLD_PRIVATE", price=80_200_000, unit="TOMAN_PER_MESGHAL_750", at=at_utc, settlement="DAY_AFTER_TOMORROW", form="PHYSICAL")
+            self.add(f"c-tom-{idx}", instrument="COIN_IMAM", price=186_000, unit="PROJECT_THOUSAND_TOMAN", at=at_utc, settlement="TOMORROW", form="PHYSICAL", event_type="OFFER")
+            self.add(f"c-dat-{idx}", instrument="COIN_IMAM", price=186_500, unit="PROJECT_THOUSAND_TOMAN", at=at_utc, settlement="DAY_AFTER_TOMORROW", form="PHYSICAL", event_type="OFFER")
+
+        self.add("m-dat-old", instrument="MELTED_GOLD_PRIVATE", price=80_200_000, unit="TOMAN_PER_MESGHAL_750", at="2026-08-04T10:00:00Z", settlement="DAY_AFTER_TOMORROW", form="PHYSICAL")
+        self.add("c-dat-anchor", instrument="COIN_IMAM", price=186_500, unit="PROJECT_THOUSAND_TOMAN", at="2026-08-04T10:01:00Z", settlement="DAY_AFTER_TOMORROW", form="PHYSICAL", event_type="TRADE")
+        self.add("m-tom-now", instrument="MELTED_GOLD_PRIVATE", price=81_000_000, unit="TOMAN_PER_MESGHAL_750", at="2026-08-04T10:09:00Z", settlement="TOMORROW", form="PHYSICAL")
+        self.add("m-dat-now", instrument="MELTED_GOLD_PRIVATE", price=81_200_000, unit="TOMAN_PER_MESGHAL_750", at="2026-08-04T10:09:30Z", settlement="DAY_AFTER_TOMORROW", form="PHYSICAL")
+        self.add("c-tom-now", instrument="COIN_IMAM", price=188_200, unit="PROJECT_THOUSAND_TOMAN", at="2026-08-04T10:09:10Z", settlement="TOMORROW", form="PHYSICAL", event_type="TRADE")
+        self.add("hb-tom-now", instrument="COIN_HALF_BAHAR", price=98_000, unit="PROJECT_THOUSAND_TOMAN", at="2026-08-04T10:09:10Z", settlement="TOMORROW", form="PHYSICAL", event_type="TRADE")
+        self.connection.commit()
+
+        from core.market_intelligence.coin_rate_engine import EXTENDED_SETTLEMENTS
+
+        default_rates = build_coin_rate_estimates(self.connection, as_of_utc="2026-08-04T10:10:00Z")
+        self.assertEqual(len(default_rates), 14)
+        self.assertEqual({r.settlement_term for r in default_rates}, {"CASH", "TOMORROW"})
+
+        ext_rates = build_coin_rate_estimates(
+            self.connection,
+            as_of_utc="2026-08-04T10:10:00Z",
+            settlements=EXTENDED_SETTLEMENTS,
+        )
+        self.assertEqual(len(ext_rates), 21)
+        by_key = {(r.commodity_code, r.settlement_term): r for r in ext_rates}
+        dat_imam = by_key[("IMAM", "DAY_AFTER_TOMORROW")]
+        tom_half = by_key[("HALF_BAHAR", "TOMORROW")]
+        dat_half = by_key[("HALF_BAHAR", "DAY_AFTER_TOMORROW")]
+        dat_bahar = by_key[("BAHAR", "DAY_AFTER_TOMORROW")]
+        tom_bahar = by_key[("BAHAR", "TOMORROW")]
+
+        self.assertEqual(dat_imam.status, "ESTIMATED")
+        self.assertEqual(dat_imam.underlying_source, "PRIVATE_PHYSICAL_DAY_AFTER_TOMORROW")
+        self.assertEqual(dat_imam.method, "SAME_SETTLEMENT_COIN_ANCHOR_TRANSFER")
+        self.assertGreater(dat_imam.estimated_project_price, by_key[("IMAM", "TOMORROW")].estimated_project_price)
+
+        self.assertEqual(dat_half.method, "CROSS_SETTLEMENT_TOMORROW_TO_DAY_AFTER_CARRY_BRIDGE")
+        self.assertGreater(dat_half.estimated_project_price, tom_half.estimated_project_price)
+        self.assertGreater(dat_bahar.estimated_project_price, tom_bahar.estimated_project_price)
+
+    def test_storefront_feed_sidecar_and_extended_prediction_ledger_record_day_after_tomorrow(self) -> None:
+        for idx, offset in enumerate(("09:10:00Z", "09:20:00Z", "09:30:00Z")):
+            at_utc = f"2026-08-04T{offset}"
+            self.add(f"sf-m-tom-{idx}", instrument="MELTED_GOLD_PRIVATE", price=80_000_000, unit="TOMAN_PER_MESGHAL_750", at=at_utc, settlement="TOMORROW", form="PHYSICAL")
+            self.add(f"sf-m-dat-{idx}", instrument="MELTED_GOLD_PRIVATE", price=80_250_000, unit="TOMAN_PER_MESGHAL_750", at=at_utc, settlement="DAY_AFTER_TOMORROW", form="PHYSICAL")
+            self.add(f"sf-c-tom-{idx}", instrument="COIN_IMAM", price=186_000, unit="PROJECT_THOUSAND_TOMAN", at=at_utc, settlement="TOMORROW", form="PHYSICAL", event_type="OFFER")
+            self.add(f"sf-c-dat-{idx}", instrument="COIN_IMAM", price=186_600, unit="PROJECT_THOUSAND_TOMAN", at=at_utc, settlement="DAY_AFTER_TOMORROW", form="PHYSICAL", event_type="OFFER")
+
+        self.add("sf-m-tom-now", instrument="MELTED_GOLD_PRIVATE", price=81_000_000, unit="TOMAN_PER_MESGHAL_750", at="2026-08-04T10:09:00Z", settlement="TOMORROW", form="PHYSICAL")
+        self.add("sf-m-dat-now", instrument="MELTED_GOLD_PRIVATE", price=81_250_000, unit="TOMAN_PER_MESGHAL_750", at="2026-08-04T10:09:30Z", settlement="DAY_AFTER_TOMORROW", form="PHYSICAL")
+        self.add("sf-c-dat-trade", instrument="COIN_IMAM", price=188_900, unit="PROJECT_THOUSAND_TOMAN", at="2026-08-04T10:09:10Z", settlement="DAY_AFTER_TOMORROW", form="PHYSICAL", event_type="TRADE")
+        self.add("sf-c-tom-trade", instrument="COIN_IMAM", price=188_200, unit="PROJECT_THOUSAND_TOMAN", at="2026-08-04T10:09:10Z", settlement="TOMORROW", form="PHYSICAL", event_type="TRADE")
+        self.connection.commit()
+
+        from core.market_intelligence.estimator_snapshot_receiver import update_extended_prediction_ledger
+        from core.market_intelligence.estimator_snapshot_runtime import (
+            EXTENDED_ESTIMATOR_RATES_SCHEMA,
+            publish_extended_estimator_rates_sidecar,
+        )
+        from core.market_intelligence.storefront_estimator_feed import build_storefront_estimator_feed
+        import json
+        import sqlite3
+
+        as_of = datetime(2026, 8, 4, 10, 10, tzinfo=timezone.utc)
+        feed = build_storefront_estimator_feed(self.connection, as_of_utc=as_of)
+        dat_imam_item = next(
+            item
+            for item in feed["items"]
+            if item["commodity_code"] == "IMAM" and item["settlement_term"] == "DAY_AFTER_TOMORROW"
+        )
+        self.assertEqual(dat_imam_item["estimator"]["status"], "ESTIMATED")
+        self.assertIsNotNone(dat_imam_item["estimator"]["estimated_toman"])
+
+        market_path = Path(self.tempdir.name) / "market.sqlite3"
+        sidecar_path = Path(self.tempdir.name) / "extended-estimator-rates.json"
+        payload = publish_extended_estimator_rates_sidecar(
+            market_store_path=market_path,
+            output_path=sidecar_path,
+            as_of_utc=as_of,
+            snapshot_version=77,
+            feed_mode="PRIVATE_PRIMARY",
+        )
+        self.assertEqual(payload["schema_version"], EXTENDED_ESTIMATOR_RATES_SCHEMA)
+        self.assertEqual(len(payload["rates"]), 7)
+        self.assertEqual(json.loads(sidecar_path.read_text(encoding="utf-8"))["snapshot_version"], 77)
+        self.assertEqual(payload["melted_input"]["sample_count"], 1)
+
+        ledger_path = Path(self.tempdir.name) / "prediction-ledger.sqlite3"
+        recorded = update_extended_prediction_ledger(
+            ledger_path,
+            generated_at_utc=str(payload["generated_at_utc"]),
+            created_at_utc="2026-08-04T10:10:01Z",
+            snapshot_version=77,
+            model_version=str(payload["model_version"]),
+            feed_mode="PRIVATE_PRIMARY",
+            rates=payload["rates"],
+        )
+        self.assertGreaterEqual(recorded, 1)
+        ledger_conn = sqlite3.connect(ledger_path)
+        ledger_rows = ledger_conn.execute(
+            "SELECT id, model_id, commodity, settlement, authority_epoch FROM coin_estimate_predictions ORDER BY id"
+        ).fetchall()
+        ledger_conn.close()
+        self.assertEqual(len(ledger_rows), recorded)
+        self.assertTrue(all(row[0] % 2 == 1 and row[1] == "MAIN_ONLINE" and row[3] == "DAY_AFTER_TOMORROW" for row in ledger_rows))
+
 
 if __name__ == "__main__":
     unittest.main()

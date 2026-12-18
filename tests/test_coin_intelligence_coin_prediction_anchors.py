@@ -283,3 +283,24 @@ def test_model_range_cannot_reject_an_explicit_commodity() -> None:
 
     assert (result.commodity_code, result.quality_state) == ("BAHAR", "ELIGIBLE")
     assert "NONAUTHORITATIVE" in result.resolution_reason
+
+
+def test_day_after_tomorrow_model_predictions_load_causally() -> None:
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "predictions.sqlite3"
+        connection = _ledger(path)
+        connection.execute(
+            "INSERT INTO coin_estimate_predictions VALUES(?,?,?,?,?,?,?)",
+            (1, "2026-08-16T10:09:00Z", "2026-08-16T10:09:01Z", "MAIN_ONLINE", "امام", "DAY_AFTER_TOMORROW", 189_000_000),
+        )
+        connection.commit()
+        connection.close()
+
+        loaded = load_coin_prediction_anchors(
+            path,
+            earliest_event_time_utc="2026-08-16T10:10:00Z",
+            as_of_utc="2026-08-16T10:11:00Z",
+        )
+        assert len(loaded.anchors) == 1
+        assert loaded.anchors[0].settlement_term == "DAY_AFTER_TOMORROW"
+        assert loaded.anchors[0].price_project_thousand_toman == 189_000

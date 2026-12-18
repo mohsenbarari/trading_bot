@@ -178,7 +178,11 @@ def build_storefront_estimator_feed(
     as_of = _utc(as_of_utc)
     today_tehran = as_of.astimezone(TEHRAN_TZ).date().isoformat()
 
-    estimates = build_coin_rate_estimates(connection, as_of_utc=as_of)
+    estimates = build_coin_rate_estimates(
+        connection,
+        as_of_utc=as_of,
+        settlements=STOREFRONT_SETTLEMENT_TERMS,
+    )
     estimate_by_key: dict[tuple[str, str], object] = {}
     for estimate in estimates:
         estimate_by_key[

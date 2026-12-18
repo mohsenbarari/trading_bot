@@ -220,19 +220,27 @@ def _private_melted_component(
     end: datetime,
     settlement: str,
 ) -> dict[str, Any] | None:
-    term = "TODAY" if settlement == "CASH" else "TOMORROW"
-    policies = [
-        (term, ("PAPER_NORMAL",), ("QUOTE",), ("PRIVATE_GOLD_PAPER_MINUTE",), 2.40, "PRIVATE_MINUTE"),
-        (term, ("PAPER_NORMAL",), ("OFFER", "TRADE"), ("PRIVATE_GOLD_CHANNEL",), 2.20, "PRIVATE_RAW"),
-        (term, ("PHYSICAL",), ("OFFER", "TRADE"), ("PRIVATE_GOLD_CHANNEL",), 1.90, "PRIVATE_PHYSICAL"),
-    ]
-    if settlement == "CASH":
-        policies.extend(
-            [
-                ("TOMORROW", ("PAPER_NORMAL",), ("QUOTE",), ("PRIVATE_GOLD_PAPER_MINUTE",), 1.55, "PRIVATE_TOMORROW_CASH_BRIDGE"),
-                ("TOMORROW", ("PAPER_NORMAL",), ("OFFER", "TRADE"), ("PRIVATE_GOLD_CHANNEL",), 1.40, "PRIVATE_RAW_TOMORROW_CASH_BRIDGE"),
-            ]
-        )
+    if settlement == "DAY_AFTER_TOMORROW":
+        policies = [
+            ("DAY_AFTER_TOMORROW", ("PHYSICAL",), ("OFFER", "TRADE"), ("PRIVATE_GOLD_CHANNEL",), 2.10, "PRIVATE_PHYSICAL_DAY_AFTER"),
+            ("TOMORROW", ("PAPER_NORMAL",), ("QUOTE",), ("PRIVATE_GOLD_PAPER_MINUTE",), 1.65, "PRIVATE_TOMORROW_DAY_AFTER_BRIDGE"),
+            ("TOMORROW", ("PAPER_NORMAL",), ("OFFER", "TRADE"), ("PRIVATE_GOLD_CHANNEL",), 1.50, "PRIVATE_RAW_TOMORROW_DAY_AFTER_BRIDGE"),
+            ("TOMORROW", ("PHYSICAL",), ("OFFER", "TRADE"), ("PRIVATE_GOLD_CHANNEL",), 1.40, "PRIVATE_PHYSICAL_TOMORROW_DAY_AFTER_BRIDGE"),
+        ]
+    else:
+        term = "TODAY" if settlement == "CASH" else "TOMORROW"
+        policies = [
+            (term, ("PAPER_NORMAL",), ("QUOTE",), ("PRIVATE_GOLD_PAPER_MINUTE",), 2.40, "PRIVATE_MINUTE"),
+            (term, ("PAPER_NORMAL",), ("OFFER", "TRADE"), ("PRIVATE_GOLD_CHANNEL",), 2.20, "PRIVATE_RAW"),
+            (term, ("PHYSICAL",), ("OFFER", "TRADE"), ("PRIVATE_GOLD_CHANNEL",), 1.90, "PRIVATE_PHYSICAL"),
+        ]
+        if settlement == "CASH":
+            policies.extend(
+                [
+                    ("TOMORROW", ("PAPER_NORMAL",), ("QUOTE",), ("PRIVATE_GOLD_PAPER_MINUTE",), 1.55, "PRIVATE_TOMORROW_CASH_BRIDGE"),
+                    ("TOMORROW", ("PAPER_NORMAL",), ("OFFER", "TRADE"), ("PRIVATE_GOLD_CHANNEL",), 1.40, "PRIVATE_RAW_TOMORROW_CASH_BRIDGE"),
+                ]
+            )
     for selected_term, forms, events, sources, weight, role in policies:
         rows = _read_rows(
             connection,
@@ -334,35 +342,40 @@ def _coin_market_component(
     end: datetime,
     settlement: str,
 ) -> dict[str, Any] | None:
-    rows = _read_rows(
-        connection,
-        start=start,
-        end=end,
-        instruments=_COIN_INSTRUMENTS,
-        settlements=(settlement,),
-        trade_forms=("PHYSICAL",),
-        event_types=("OFFER", "TRADE"),
-        source_codes=("GROUP_1", "GROUP_2"),
-    )
-    by_instrument: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for row in rows:
-        by_instrument[str(row["instrument"])].append(row)
+    search_terms = ("DAY_AFTER_TOMORROW", "TOMORROW") if settlement == "DAY_AFTER_TOMORROW" else (settlement,)
     members: list[dict[str, Any]] = []
-    for instrument, instrument_rows in sorted(by_instrument.items()):
-        member = _component(
-            instrument_rows,
-            name=instrument,
-            base_weight=1.0,
-            direction_threshold_percent=0.10,
-            volatility_threshold_percent=0.18,
-            target_minutes=4,
-            minimum_minutes=2,
-            maximum_staleness_seconds=240,
+    for target_settlement in search_terms:
+        rows = _read_rows(
+            connection,
+            start=start,
             end=end,
-            source_role="COIN_BOOK_MEMBER",
+            instruments=_COIN_INSTRUMENTS,
+            settlements=(target_settlement,),
+            trade_forms=("PHYSICAL",),
+            event_types=("OFFER", "TRADE"),
+            source_codes=("GROUP_1", "GROUP_2"),
         )
-        if member is not None:
-            members.append(member)
+        by_instrument: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for row in rows:
+            by_instrument[str(row["instrument"])].append(row)
+        members = []
+        for instrument, instrument_rows in sorted(by_instrument.items()):
+            member = _component(
+                instrument_rows,
+                name=instrument,
+                base_weight=1.0,
+                direction_threshold_percent=0.10,
+                volatility_threshold_percent=0.18,
+                target_minutes=4,
+                minimum_minutes=2,
+                maximum_staleness_seconds=240,
+                end=end,
+                source_role="COIN_BOOK_MEMBER",
+            )
+            if member is not None:
+                members.append(member)
+        if members:
+            break
     if not members:
         return None
     member_weights = [min(2.0, math.sqrt(max(1, int(row["event_count"])))) for row in members]
@@ -418,7 +431,7 @@ def detect_canonical_market_regime(
 
     end = end.astimezone(timezone.utc).replace(microsecond=0)
     settlement = str(settlement).upper()
-    if settlement not in {"CASH", "TOMORROW"}:
+    if settlement not in {"CASH", "TOMORROW", "DAY_AFTER_TOMORROW"}:
         raise ValueError("market_regime_settlement_invalid")
     start = end - timedelta(seconds=max(180, int(window_seconds)))
     components = [

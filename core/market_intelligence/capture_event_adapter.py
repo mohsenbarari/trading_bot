@@ -1863,7 +1863,11 @@ def _public_keys(row: sqlite3.Row) -> tuple[bytes, ...]:
     code = str(row["source_id"])
     if bool(row["is_forwarded"]) or should_ignore_public_message(code, str(row["message_text"]), is_forwarded=bool(row["is_forwarded"])):
         return ()
-    parsed = parse_public_message(code, str(row["message_text"]))
+    parsed = parse_public_message(
+        code,
+        str(row["message_text"]),
+        published_at_utc=str(row["event_time_utc"]),
+    )
     compact = source_for_code(code).compact_latest_per_minute
     return tuple(
         derive_event_key(

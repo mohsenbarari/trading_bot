@@ -203,7 +203,7 @@ def load_coin_prediction_anchors(
     for row in rows:
         code = _COMMODITY_CODES.get(str(row["commodity"] or "").strip())
         settlement = str(row["settlement"] or "").strip().upper()
-        if code is None or settlement not in {"CASH", "TOMORROW"}:
+        if code is None or settlement not in {"CASH", "TOMORROW", "DAY_AFTER_TOMORROW"}:
             rejected += 1
             continue
         price = _project_price(row["estimated_price_toman"], commodity_code=code)

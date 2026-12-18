@@ -329,6 +329,84 @@ class PrimarySnapshotDashboardTests(unittest.TestCase):
             ):
                 self.assertEqual(store.get()["service_status"], "RUNNING")
 
+    def test_extended_day_after_tomorrow_sidecar_renders_third_column_and_gracefully_skips_when_absent(self) -> None:
+        now = datetime(2026, 12, 18, 9, 0, tzinfo=timezone.utc)
+        from live_server import render_combined_rate_rows
+
+        with tempfile.TemporaryDirectory() as directory:
+            snap_path = Path(directory) / "latest-estimator-snapshot.json"
+            snap_path.write_text("{}", encoding="utf-8")
+            with patch(
+                "live_server.EstimatorSnapshotV2.model_validate",
+                return_value=snapshot(now),
+            ):
+                projected_absent = overlay_primary_snapshot_rates(
+                    {"settlements": {}},
+                    snapshot_path=snap_path,
+                    now_utc=now,
+                )
+            self.assertNotIn("DAY_AFTER_TOMORROW", projected_absent["settlements"])
+
+            ext_path = Path(directory) / "extended-estimator-rates.json"
+            ext_doc = {
+                "schema_version": "extended_estimator_rates/v1",
+                "generated_at_utc": now.isoformat().replace("+00:00", "Z"),
+                "snapshot_version": 42,
+                "feed_mode": "PRIVATE_PRIMARY",
+                "model_version": "coin-rate-engine-v10",
+                "settlements": ["DAY_AFTER_TOMORROW"],
+                "market_regime": "RANGE",
+                "rates": [
+                    {
+                        "instrument": instrument,
+                        "commodity_code": instrument.removeprefix("COIN_"),
+                        "settlement": "DAY_AFTER_TOMORROW",
+                        "status": "ESTIMATED",
+                        "value": str(250_000 + idx),
+                        "lower_bound": str(249_000 + idx),
+                        "upper_bound": str(251_000 + idx),
+                        "confidence": "MEDIUM",
+                        "method": "CROSS_SETTLEMENT_TOMORROW_TO_DAY_AFTER_CARRY_BRIDGE",
+                        "reason_code": None,
+                        "underlying_source": "PRIVATE_PHYSICAL_DAY_AFTER_TOMORROW",
+                        "underlying_age_seconds": 12.0,
+                        "anchor_age_seconds": 45.0,
+                        "market_regime": "RANGE",
+                    }
+                    for idx, instrument in enumerate(INSTRUMENTS, start=1)
+                ],
+                "melted_input": {
+                    "point_price": 108_250_000.0,
+                    "latest_event_utc": now.isoformat().replace("+00:00", "Z"),
+                    "sample_count": 3,
+                    "underlying_source": "PRIVATE_PHYSICAL_DAY_AFTER_TOMORROW",
+                    "underlying_age_seconds": 12.0,
+                },
+            }
+            ext_path.write_text(json.dumps(ext_doc), encoding="utf-8")
+            with patch(
+                "live_server.EstimatorSnapshotV2.model_validate",
+                return_value=snapshot(now),
+            ):
+                projected_dat = overlay_primary_snapshot_rates(
+                    {"settlements": {}},
+                    snapshot_path=snap_path,
+                    now_utc=now,
+                )
+            self.assertIn("DAY_AFTER_TOMORROW", projected_dat["settlements"])
+            self.assertEqual(
+                projected_dat["settlements"]["DAY_AFTER_TOMORROW"]["rates"][0]["estimated_project_price"],
+                250_001,
+            )
+            from live_server import render_combined_rate_rows
+
+            table_html = render_combined_rate_rows(projected_dat["settlements"], include_day_after=True)
+            self.assertIn("rate-cell day-after", table_html)
+            self.assertIn("۲۵۰,۰۰۱", table_html)
+            card_html = render_input_cards(projected_dat["settlements"])
+            self.assertIn("پس‌فردایی", card_html)
+            self.assertIn("۱۰۸,۲۵۰,۰۰۰", card_html)
+
 
 if __name__ == "__main__":
     unittest.main()

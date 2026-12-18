@@ -166,6 +166,80 @@ class PrivateGoldParserTests(unittest.TestCase):
 
         self.assertEqual([item.event_type for item in observations], ["OFFER"])
 
+    def test_physical_3level_settlements_calendar_and_conditions(self) -> None:
+        # Arabic chars + typos + shorthand پسفردا / پس / مال روز / حاضر / swaps / conditions
+        tue = "2026-12-15T10:00:00Z"  # Tue 13:30 Tehran
+        wed = "2026-12-16T10:00:00Z"  # Wed 13:30 Tehran
+        thu = "2026-12-17T10:00:00Z"  # Thu 13:30 Tehran
+        fri = "2026-12-18T10:00:00Z"  # Fri 13:30 Tehran
+
+        # Shorthand پس & پسفردا
+        pas_short = parse_private_gold_offer(
+            self.source("108,250,000 فروش بی حواله فردا 1 تا\nتوضیحات ❗️ : ۵۰۰ گ پس", published_at_utc=fri)
+        )
+        assert pas_short is not None
+        self.assertEqual((pas_short.trade_form, pas_short.settlement_term, pas_short.is_conditional), ("PHYSICAL", "DAY_AFTER_TOMORROW", False))
+
+        pas_joined = parse_private_gold_offer(
+            self.source("108,450,000 خرید بی حواله فردا 1 تا\nتوضیحات ❗️ : ۵۰۰ گرم پسفردا", published_at_utc=fri)
+        )
+        assert pas_joined is not None
+        self.assertEqual((pas_joined.trade_form, pas_joined.settlement_term, pas_joined.is_conditional), ("PHYSICAL", "DAY_AFTER_TOMORROW", False))
+
+        # Iran weekday resolution + Arabic/typo normalization
+        tue_sat = parse_private_gold_offer(
+            self.source("108,200,000 خرید بی حواله فردا 1 تا\nتوضیحات ❗️ : 700گ شمبه", published_at_utc=tue)
+        )
+        assert tue_sat is not None
+        self.assertEqual((tue_sat.settlement_term, tue_sat.is_conditional), ("DAY_AFTER_TOMORROW", False))
+
+        wed_sat = parse_private_gold_offer(
+            self.source("109,200,000 فروش بی حواله فردا 1 تا\nتوضیحات ❗️ : 500 گرم شنیه", published_at_utc=wed)
+        )
+        assert wed_sat is not None
+        self.assertEqual((wed_sat.settlement_term, wed_sat.is_conditional), ("TOMORROW", False))
+
+        wed_sun = parse_private_gold_offer(
+            self.source("109,400,000 خرید بی حواله فردا 1 تا\nتوضیحات ❗️ : ۵۰۰ گرم يكشنبه", published_at_utc=wed)
+        )
+        assert wed_sun is not None
+        self.assertEqual((wed_sun.settlement_term, wed_sun.is_conditional), ("DAY_AFTER_TOMORROW", False))
+
+        wed_thu = parse_private_gold_offer(
+            self.source("109,150,000 فروش بی حواله فردا 1 تا\nتوضیحات ❗️ : پنجشنبه", published_at_utc=wed)
+        )
+        assert wed_thu is not None
+        self.assertEqual((wed_thu.settlement_term, wed_thu.is_conditional, wed_thu.conditional_reason), ("TOMORROW", True, "HALF_HOLIDAY_THURSDAY_SETTLEMENT"))
+
+        # حاضر and مال روز inside بی حواله -> TODAY
+        thu_hazer = parse_private_gold_offer(
+            self.source("108,600,000 خرید بی حواله فردا 1 تا\nتوضیحات ❗️ : ۴۰۰گ حاضر", published_at_utc=thu)
+        )
+        mal_rooz = parse_private_gold_offer(
+            self.source("108,650,000 خرید بی حواله فردا 1 تا\nتوضیحات ❗️ : مال روز ۲ك", published_at_utc=wed)
+        )
+        assert thu_hazer is not None and mal_rooz is not None
+        self.assertEqual((thu_hazer.settlement_term, thu_hazer.is_conditional), ("TODAY", False))
+        self.assertEqual((mal_rooz.settlement_term, mal_rooz.is_conditional), ("TODAY", False))
+
+        # Swaps / خط / اختلافی -> ignored (None)
+        for swap_text in (
+            "108,500,000 خرید بی حواله فردا 2 تا\nتوضیحات ❗️ : حواله میدم نقدی میگیرم ۳۵۰ خط میگیرم",
+            "108,700,000 خرید بی حواله فردا 1 تا\nتوضیحات ❗️ : مال روز احتلافی",
+        ):
+            self.assertIsNone(parse_private_gold_offer(self.source(swap_text, published_at_utc=fri)))
+
+        # Condition classifications: شب حساب (AMBIGUOUS), ملت به ملت (CONFIRMED SAME_BANK_CONDITION)
+        shab = parse_private_gold_offer(
+            self.source("108,000,000 فروش بی حواله فردا 1 تا\nتوضیحات ❗️ : ۲۵۰گرم شب حساب", published_at_utc=fri)
+        )
+        bank = parse_private_gold_offer(
+            self.source("106,800,000 خرید نقد حاضر 1 تا\nتوضیحات ❗️ : 3ملیارد ملت ب ملت", published_at_utc=tue)
+        )
+        assert shab is not None and bank is not None
+        self.assertEqual((shab.is_conditional, shab.condition_class, shab.conditional_reason), (True, "AMBIGUOUS", "NIGHT_ACCOUNT_CONDITION"))
+        self.assertEqual((bank.is_conditional, bank.condition_class, bank.conditional_reason), (True, "CONFIRMED", "SAME_BANK_CONDITION"))
+
 
 class PrivateGoldMinuteAggregationTests(unittest.TestCase):
     def setUp(self) -> None:

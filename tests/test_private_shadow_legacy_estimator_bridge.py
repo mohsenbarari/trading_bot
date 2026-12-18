@@ -1099,7 +1099,7 @@ class ShadowLegacyBridgeTests(unittest.TestCase):
         self.assertEqual(json.loads(attrs_raw)["condition_severity_score"], 20)
 
         counts = project_groups(self.legacy, self.conversation)
-        self.assertEqual(counts["audit_only_offers"], 2)
+        self.assertEqual(counts["audit_only_offers"], 1)
         conv = sqlite3.connect(self.conversation)
         rows = conv.execute(
             """
@@ -1113,7 +1113,7 @@ class ShadowLegacyBridgeTests(unittest.TestCase):
         self.assertEqual(
             rows,
             [
-                ("DAY_AFTER_TOMORROW", 0, 0, "DAY_AFTER_TOMORROW_SETTLEMENT_EXCLUDED"),
+                ("DAY_AFTER_TOMORROW", 1, 1, None),
                 ("TOMORROW", 0, 0, "CONDITIONAL_GROUP_FACT"),
             ],
         )

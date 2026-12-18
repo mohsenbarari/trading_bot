@@ -287,6 +287,101 @@ def update_prediction_ledger(
         ledger.close()
 
 
+def update_extended_prediction_ledger(
+    path: Path | str,
+    *,
+    generated_at_utc: str,
+    created_at_utc: str,
+    snapshot_version: int,
+    model_version: str,
+    feed_mode: str,
+    rates: Sequence[Mapping[str, Any]],
+) -> int:
+    """Record DAY_AFTER_TOMORROW MAIN_ONLINE predictions in prediction ledger."""
+
+    if str(feed_mode).upper() != "PRIVATE_PRIMARY":
+        return 0
+    authority_epoch = f"PRIVATE_PRIMARY:{model_version}"
+    rows: list[tuple[object, ...]] = []
+    for index, rate in enumerate(rates):
+        if str(rate.get("status") or "").upper() != "ESTIMATED":
+            continue
+        settlement = str(rate.get("settlement") or rate.get("settlement_term") or "").upper()
+        if settlement != "DAY_AFTER_TOMORROW":
+            continue
+        instrument = str(rate.get("instrument") or "")
+        if not instrument and rate.get("commodity_code"):
+            instrument = "COIN_" + str(rate.get("commodity_code"))
+        commodity = _PREDICTION_COMMODITY.get(instrument)
+        if commodity is None:
+            continue
+        price_val = rate.get("value")
+        if price_val is None:
+            price_val = rate.get("estimated_project_price")
+        if price_val is None:
+            continue
+        rows.append(
+            (
+                (int(snapshot_version) * 1000 + 200 + index) * 2 + 1,
+                generated_at_utc,
+                created_at_utc,
+                "MAIN_ONLINE",
+                commodity,
+                settlement,
+                _prediction_price(price_val),
+                authority_epoch,
+            )
+        )
+    if not rows:
+        return 0
+    destination = Path(path)
+    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ledger = sqlite3.connect(destination, timeout=30)
+    try:
+        ledger.execute("PRAGMA journal_mode=WAL")
+        ledger.execute("PRAGMA synchronous=FULL")
+        ledger.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS coin_estimate_predictions(
+              id INTEGER PRIMARY KEY,
+              prediction_time_utc TEXT NOT NULL,
+              created_at_utc TEXT NOT NULL,
+              model_id TEXT NOT NULL,
+              commodity TEXT NOT NULL,
+              settlement TEXT NOT NULL,
+              estimated_price_toman INTEGER NOT NULL,
+              authority_epoch TEXT
+            );
+            CREATE INDEX IF NOT EXISTS coin_estimate_predictions_causal_idx
+            ON coin_estimate_predictions(model_id,prediction_time_utc,created_at_utc);
+            """
+        )
+        _ensure_prediction_authority_schema(ledger)
+        with ledger:
+            ledger.executemany(
+                "INSERT OR IGNORE INTO coin_estimate_predictions("
+                "id,prediction_time_utc,created_at_utc,model_id,commodity,"
+                "settlement,estimated_price_toman,authority_epoch) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                rows,
+            )
+            for row in rows:
+                observed = ledger.execute(
+                    "SELECT prediction_time_utc,created_at_utc,model_id,commodity,"
+                    "settlement,estimated_price_toman,authority_epoch "
+                    "FROM coin_estimate_predictions WHERE id=?",
+                    (row[0],),
+                ).fetchone()
+                if observed is None or tuple(observed) != tuple(row[1:]):
+                    raise EstimatorSnapshotReceiverError(
+                        "prediction_ledger_id_collision"
+                    )
+        os.chmod(destination, 0o600)
+        return len(rows)
+    finally:
+        ledger.close()
+
+
 def _ensure_prediction_authority_schema(ledger: sqlite3.Connection) -> None:
     columns = {
         str(row[1])
@@ -2011,6 +2106,7 @@ __all__ = [
     "inspect_snapshot_publication_reconciliation_recovery",
     "reconcile_snapshot_publication_outbox",
     "retire_superseded_snapshot_reservations",
+    "update_extended_prediction_ledger",
     "update_prediction_ledger",
     "read_web_snapshot_view",
     "read_published_web_snapshot_view",

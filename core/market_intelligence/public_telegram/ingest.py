@@ -272,7 +272,11 @@ def ingest_public_message(
         )
         return PublicIngestResult(source.code, event_count=0, ignored=True)
 
-    parsed_events = parse_public_message(source.code, message.text)
+    parsed_events = parse_public_message(
+        source.code,
+        message.text,
+        published_at_utc=event_time_utc,
+    )
     compact_replaced = False
     compact_older_message_ignored = False
     stored = 0
@@ -353,6 +357,7 @@ def ingest_public_message(
                 parser_version=parser_version,
                 quality_state="ELIGIBLE",
                 quality_policy_version="public-market-v1",
+                is_conditional=parsed.is_conditional,
                 attributes=parsed.attributes or {},
             ),
         )
@@ -421,7 +426,13 @@ def ingest_xau_messages_batch(
             is_forwarded=message.is_forwarded,
         ):
             continue
-        for index, parsed in enumerate(parse_public_message(source.code, message.text)):
+        for index, parsed in enumerate(
+            parse_public_message(
+                source.code,
+                message.text,
+                published_at_utc=event_time_utc,
+            )
+        ):
             event_key = _event_key(
                 source_code=source.code,
                 message_id=message.message_id,
@@ -478,6 +489,7 @@ def ingest_xau_messages_batch(
                 parser_version=PARSER_VERSION,
                 quality_state="ELIGIBLE",
                 quality_policy_version="public-market-v1",
+                is_conditional=parsed.is_conditional,
                 attributes=parsed.attributes or {},
             )
         )

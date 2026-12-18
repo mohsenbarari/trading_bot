@@ -98,6 +98,44 @@ class PublicTelegramParserTests(unittest.TestCase):
             ("SPOT", "NOT_APPLICABLE", "QUOTE", "MID"),
         )
 
+    def test_melted_flow_physical_offers_scale_prices_and_resolve_3level_settlement(self) -> None:
+        fri = "2026-12-18T10:00:00Z"
+        wed = "2026-12-16T10:00:00Z"
+        dat_offer = parse_public_message(
+            "MELTED_FLOW",
+            "108,250🔵خرید⏳نقدی‌فردا❌بدون‌حواله 1کیلو\nشرح: ۵۰۰گرم پسفردا",
+            published_at_utc=fri,
+        )[0]
+        self.assertEqual(
+            (dat_offer.instrument, dat_offer.trade_form, dat_offer.settlement_term, str(dat_offer.price), dat_offer.is_conditional),
+            ("MELTED_GOLD_FLOW", "PHYSICAL", "DAY_AFTER_TOMORROW", "108250000", False),
+        )
+        sat_clean = parse_public_message(
+            "MELTED_FLOW",
+            "108,120🔴فروش⏳نقدی‌فردا❌بدون‌حواله 2کیلو\nشرح: شنبه",
+            published_at_utc=wed,
+        )[0]
+        self.assertEqual(
+            (sat_clean.trade_form, sat_clean.settlement_term, sat_clean.is_conditional),
+            ("PHYSICAL", "TOMORROW", False),
+        )
+        shab_cond = parse_public_message(
+            "MELTED_FLOW",
+            "108,000🔴فروش⏳نقدی‌فردا❌بدون‌حواله 1کیلو\nشرح: ۲۵۰گرم شب حساب",
+            published_at_utc=fri,
+        )[0]
+        self.assertEqual((shab_cond.trade_form, shab_cond.settlement_term, shab_cond.is_conditional), ("PHYSICAL", "TOMORROW", True))
+
+        cash_today = parse_public_message(
+            "MELTED_FLOW",
+            "108,600🔴فروش💳نقدی☀️حاضر❌بدون‌حواله 1کیلو\nشرح: ۱۰میلیارد",
+            published_at_utc=wed,
+        )[0]
+        self.assertEqual(
+            (cash_today.trade_form, cash_today.settlement_term, str(cash_today.price), cash_today.is_conditional),
+            ("PHYSICAL", "TODAY", "108600000", False),
+        )
+
 
 class PublicTelegramIngestionTests(unittest.TestCase):
     def setUp(self) -> None:

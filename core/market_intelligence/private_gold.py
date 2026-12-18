@@ -21,13 +21,14 @@ import re
 import sqlite3
 from statistics import median
 from typing import Any, Callable, Iterable, Mapping, Sequence
+from zoneinfo import ZoneInfo
 
 from . import private_gold_scrubber
 from .market_contracts import MarketObservation, derive_event_key, normalize_utc
 from .market_store import upsert_observation
 
 
-PRIVATE_GOLD_PARSER_VERSION = "private-gold-rules-v3-description-safe-price"
+PRIVATE_GOLD_PARSER_VERSION = "private-gold-rules-v4-physical-3level-calendar"
 PRIVATE_GOLD_SOURCE_CODE = "PRIVATE_GOLD_CHANNEL"
 PRIVATE_GOLD_MINUTE_SOURCE_CODE = "PRIVATE_GOLD_PAPER_MINUTE"
 PRIVATE_GOLD_TRADE_WEIGHT = Decimal("3")
@@ -71,6 +72,101 @@ _DESCRIPTION_CONDITIONAL_MARKERS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"|شنبه|جمعه|هفته\s*(?:بعد|آینده)"
         ),
     ),
+)
+_TEHRAN_TZ = ZoneInfo("Asia/Tehran")
+_PHYSICAL_SWAP_RE = re.compile(
+    r"اختلافی|احتلافی"
+    r"|(?:^|[\s\d:،,./\-])خط(?:$|[\s:،,./\-])"
+    r"|(?:میدم|می\s*دم|بدم).{0,36}(?:میگیرم|می\s*گیرم|بگیرم)"
+    r"|(?:میگیرم|می\s*گیرم|بگیرم).{0,36}(?:میدم|می\s*دم|بدم)"
+    r"|(?:^|[\s:،,./\-])یر(?:$|[\s:،,./\-])"
+)
+_PHYSICAL_TODAY_NOTE_RE = re.compile(
+    r"حاضر\w*|مال\s*روز|(?:^|[\s:،,./\-])(?:امروز|نقدی)(?:$|[\s:،,./\-])"
+)
+_PHYSICAL_PASFARDA_RE = re.compile(
+    r"پس\s*فردا|پسفردا|(?:^|[\s:،,./\-گم])(?:پ\s*ف|پس)(?=$|[\s:،,./\-])"
+)
+_PHYSICAL_FUTURE_WEEK_RE = re.compile(r"هفته\s*(?:بعد|آینده)")
+_PHYSICAL_WEEKDAY_PATTERNS: tuple[tuple[re.Pattern[str], int], ...] = (
+    (re.compile(r"یک\s*شنبه"), 6),
+    (re.compile(r"دو\s*شنبه"), 0),
+    (re.compile(r"سه\s*شنبه"), 1),
+    (re.compile(r"چهار\s*شنبه"), 2),
+    (re.compile(r"پنج\s*شنبه"), 3),
+    (re.compile(r"جمعه"), 4),
+    (re.compile(r"(?:شنبه|شمبه|شنیه)"), 5),
+)
+_PHYSICAL_TOMORROW_WEEKDAY = frozenset(
+    {(5, 6), (6, 0), (0, 1), (1, 2), (2, 5), (3, 5), (4, 5)}
+)
+_PHYSICAL_DAY_AFTER_WEEKDAY = frozenset(
+    {(5, 0), (6, 1), (0, 2), (1, 3), (1, 5), (2, 6), (3, 6), (4, 6)}
+)
+_PHYSICAL_CONDITION_RULES: tuple[tuple[str, str, re.Pattern[str]], ...] = (
+    (
+        "CONFIRMED",
+        "ONE_PAYMENT_SLIP",
+        re.compile(r"یک\s*فقره|تک\s*فقره|تک\s*فیش|تکفیش"),
+    ),
+    (
+        "CONFIRMED",
+        "PAYMENT_DEADLINE",
+        re.compile(
+            r"(?:فیش|واریز|تسویه|چک).{0,32}(?:تا\s*(?:ساعت|[0-2]?\d\s*[:.]?\s*[0-5]\d)|مهلت)"
+            r"|(?:تا\s*(?:ساعت|[0-2]?\d\s*[:.]?\s*[0-5]\d)|مهلت).{0,32}(?:فیش|واریز|تسویه|چک)"
+            r"|(?:فیش|واریز|تسویه|چک|پول)\s*(?:زود|فوری|قبل|تا\s*\d)"
+            r"|تا\s*\d+(?:\s*[:.]\s*\d+)?\s*(?:صبح|ظهر|عصر)?\s*(?:فیش|پول|تسویه)"
+        ),
+    ),
+    (
+        "CONFIRMED",
+        "REQUIRED_PAYMENT",
+        re.compile(
+            r"(?:فقط|حتما|حتماً|باید|مشروط(?:\s+به)?|به\s*شرط|در\s*صورت).{0,32}(?:فیش|واریز|تسویه|چک)"
+            r"|(?:فیش|واریز|تسویه|چک).{0,32}(?:فقط|حتما|حتماً|باید|الزامی)"
+        ),
+    ),
+    ("CONFIRMED", "EXCHANGE_CONDITION", re.compile(r"تعویض")),
+    ("CONFIRMED", "EXPLICIT_CONDITION", re.compile(r"شرط|مشروط|الزامی")),
+    ("CONFIRMED", "KESHIK_CONDITION", re.compile(r"کشیک")),
+    (
+        "CONFIRMED",
+        "SAME_BANK_CONDITION",
+        re.compile(
+            r"(?:^|[\s:،,./\-])(?:ملت|ملتی|ملی|صادرات|تجارت|رفاه|سپه|سامان"
+            r"|پاسارگاد|پارسیان|آینده|بلو|مهر|کشاورزی|مسکن|سینا|شهر)(?:$|[\s:،,./\-]|به)"
+        ),
+    ),
+    (
+        "CONFIRMED",
+        "PAYMENT_RAIL_CONDITION",
+        re.compile(r"پایا|ساتنا|سانتا|(?:^|[\s:،,./\-])چک(?:$|[\s:،,./\-])"),
+    ),
+    (
+        "CONFIRMED",
+        "SINGLE_ACCOUNT_CONDITION",
+        re.compile(r"تک\s*حساب|تکحساب|تک\s*ح(?=$|[\s:،,./\-])"),
+    ),
+    (
+        "CONFIRMED",
+        "CORPORATE_PAYMENT_CONDITION",
+        re.compile(r"از\s*شرکت|واریز\s*شرکت|شرکتی|شرکت"),
+    ),
+    (
+        "CONFIRMED",
+        "IMMEDIATE_ACCOUNT_CONDITION",
+        re.compile(r"(?:حساب|شماره|(?:^|[\s:،,./\-])ح)\s*(?:فوری|اماده|آماده|درشت)"),
+    ),
+    (
+        "AMBIGUOUS",
+        "NIGHT_ACCOUNT_CONDITION",
+        re.compile(
+            r"شب\s*حساب|شبحساب|شب\s*ح(?=$|[\s:،,./\-])|ش\s*ح(?=$|[\s:،,./\-])"
+            r"|شب\s*تا\s*\d|تا\s*\d+\s*شب|قبل\s*\d+\s*شب|حساب\s*تا\s*\d|تا\s*\d+\s*حساب"
+        ),
+    ),
+    ("AMBIGUOUS", "AMBIGUOUS_PAYMENT_NOTE", _AMBIGUOUS_PAYMENT_NOTE),
 )
 _PRICE_SANITY_ATTRIBUTE_KEYS: tuple[str, ...] = (
     "price_sanity_action",
@@ -195,7 +291,17 @@ class ParsedPrivateGoldOffer:
 
 
 def _normalized_text(value: str) -> str:
-    return str(value or "").translate(_DIGITS).replace("\u200c", " ").replace("\u200f", " ")
+    return (
+        str(value or "")
+        .translate(_DIGITS)
+        .replace("ي", "ی")
+        .replace("ك", "ک")
+        .replace("ة", "ه")
+        .replace("ـ", "")
+        .replace("\u200c", " ")
+        .replace("\u200f", " ")
+        .replace("\u200e", " ")
+    )
 
 
 def _strict_utc(value: datetime | str | None, *, field_name: str) -> str | None:
@@ -284,6 +390,111 @@ def _paper_variant(text: str) -> str:
     if "شنا" in text:
         return "SWIM"
     return "NORMAL"
+
+
+def _tehran_weekday(published_at_utc: datetime | str | None) -> int | None:
+    if published_at_utc is None:
+        return None
+    if isinstance(published_at_utc, datetime):
+        dt = (
+            published_at_utc.replace(tzinfo=timezone.utc)
+            if published_at_utc.tzinfo is None
+            else published_at_utc.astimezone(timezone.utc)
+        )
+    else:
+        try:
+            normalized = normalize_utc(
+                published_at_utc, field_name="private_gold_published_at_utc"
+            )
+            dt = datetime.fromisoformat(normalized.replace("Z", "+00:00"))
+        except (TypeError, ValueError):
+            return None
+    return dt.astimezone(_TEHRAN_TZ).weekday()
+
+
+def _extract_physical_weekday(text: str) -> int | None:
+    for pattern, weekday in _PHYSICAL_WEEKDAY_PATTERNS:
+        if pattern.search(text):
+            return weekday
+    return None
+
+
+def classify_physical_melted_description(
+    header_settlement: str,
+    description: str,
+    *,
+    published_at_utc: datetime | str | None = None,
+    headline: str = "",
+) -> tuple[str, str, str | None] | None:
+    """Resolve physical 3-level settlement + empirically calibrated conditions.
+
+    Returns ``None`` when the description describes a swap / roll / difference
+    ("خط", "اختلافی", "میدم ... میگیرم") rather than an outright spot/forward
+    offer.  Otherwise returns ``(settlement_term, condition_class, reason)``.
+    """
+
+    desc = _normalized_text(description).strip()
+    head = _normalized_text(headline).strip()
+    if desc and _PHYSICAL_SWAP_RE.search(desc):
+        return None
+
+    tehran_wd = _tehran_weekday(published_at_utc)
+    target_wd = _extract_physical_weekday(desc) if desc else None
+    forced_condition: tuple[str, str] | None = None
+
+    base = str(header_settlement or "TOMORROW").upper()
+    if base == "TODAY":
+        settlement = "TODAY"
+        if desc and (
+            _PHYSICAL_PASFARDA_RE.search(desc)
+            or re.search(r"فردا", desc)
+            or _PHYSICAL_FUTURE_WEEK_RE.search(desc)
+            or (
+                target_wd is not None
+                and (tehran_wd is None or target_wd != tehran_wd)
+            )
+        ):
+            forced_condition = ("CONFIRMED", "DEFERRED_SETTLEMENT_NOTE")
+    else:
+        settlement = "TOMORROW"
+        if desc and _PHYSICAL_TODAY_NOTE_RE.search(desc):
+            settlement = "TODAY"
+        elif desc and _PHYSICAL_PASFARDA_RE.search(desc):
+            settlement = "DAY_AFTER_TOMORROW"
+        elif not desc and head and re.search(r"پس\s*فردا|پسفردا", head):
+            settlement = "DAY_AFTER_TOMORROW"
+        elif desc and _PHYSICAL_FUTURE_WEEK_RE.search(desc):
+            forced_condition = ("CONFIRMED", "DEFERRED_SETTLEMENT_NOTE")
+        elif target_wd is not None:
+            if tehran_wd is None or target_wd == 4:
+                forced_condition = ("CONFIRMED", "DEFERRED_SETTLEMENT_NOTE")
+            elif tehran_wd == 2 and target_wd == 3:
+                # Owner rule: Wednesday "پنجشنبه" settlement is conditional,
+                # separate from clean Wednesday -> Saturday TOMORROW.
+                forced_condition = ("CONFIRMED", "HALF_HOLIDAY_THURSDAY_SETTLEMENT")
+            elif target_wd == tehran_wd:
+                settlement = "TODAY"
+            elif (tehran_wd, target_wd) in _PHYSICAL_TOMORROW_WEEKDAY:
+                settlement = "TOMORROW"
+            elif (tehran_wd, target_wd) in _PHYSICAL_DAY_AFTER_WEEKDAY:
+                settlement = "DAY_AFTER_TOMORROW"
+            else:
+                forced_condition = ("CONFIRMED", "DEFERRED_SETTLEMENT_NOTE")
+
+    has_description = bool(desc)
+    full_text = f"{head}\n{desc}".strip() if head else desc
+    # Evaluate strict payment/deadline/swap/explicit rules in canonical order;
+    # keep headline-level explicit markers gated as well.
+    for cond_class, reason, marker in _PHYSICAL_CONDITION_RULES[:5]:
+        if marker.search(full_text):
+            return settlement, cond_class, reason
+    if forced_condition is not None:
+        return settlement, forced_condition[0], forced_condition[1]
+    if desc:
+        for cond_class, reason, marker in _PHYSICAL_CONDITION_RULES[5:]:
+            if marker.search(desc):
+                return settlement, cond_class, reason
+    return settlement, ("NON_CONDITIONAL_NOTE" if has_description else "NONE"), None
 
 
 def _condition_classification(text: str) -> tuple[str, str | None, bool]:
@@ -436,7 +647,22 @@ def parse_private_gold_offer(source: PrivateGoldOfferInput) -> ParsedPrivateGold
     if dimensions is None or price_toman is None or quantity is None or side is None:
         return None
     trade_form, settlement_term, paper_variant = dimensions
-    condition_class, conditional_reason, has_description = _condition_classification(text)
+    description = _DESCRIPTION.search(text)
+    desc_text = description.group(1).strip() if description is not None else ""
+    if trade_form == "PHYSICAL":
+        headline = text[: description.start()] if description is not None else text
+        physical = classify_physical_melted_description(
+            settlement_term,
+            desc_text,
+            published_at_utc=source.published_at_utc,
+            headline=headline,
+        )
+        if physical is None:
+            return None
+        settlement_term, condition_class, conditional_reason = physical
+        has_description = bool(desc_text)
+    else:
+        condition_class, conditional_reason, has_description = _condition_classification(text)
     trade_time, trade_quantity = _trade_time_and_quantity(source, quantity=quantity)
     return ParsedPrivateGoldOffer(
         price_toman=price_toman,

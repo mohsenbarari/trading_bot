@@ -223,6 +223,12 @@ _PRIMARY_MELTED_COMPONENT_BY_SOURCE = {
     "PRIVATE_PAPER_TOMORROW": "PRIVATE_GOLD_PAPER_NORMAL_TOMORROW",
     "PUBLIC_PAPER_TOMORROW": "MELTED_PAPER_TOMORROW",
     "PUBLIC_PAPER_UNSPECIFIED_TOMORROW_BRIDGE": "MELTED_PAPER_UNSPECIFIED",
+    "PRIVATE_PHYSICAL_DAY_AFTER_TOMORROW": "PRIVATE_GOLD_PHYSICAL_DAY_AFTER_TOMORROW",
+    "PUBLIC_PHYSICAL_DAY_AFTER_TOMORROW": "MELTED_PHYSICAL_DAY_AFTER_TOMORROW",
+    "PRIVATE_PHYSICAL_TOMORROW_DAY_AFTER_BRIDGE": "PRIVATE_GOLD_PHYSICAL_TOMORROW",
+    "PRIVATE_PAPER_TOMORROW_DAY_AFTER_BRIDGE": "PRIVATE_GOLD_PAPER_NORMAL_TOMORROW",
+    "PUBLIC_PAPER_TOMORROW_DAY_AFTER_BRIDGE": "MELTED_PAPER_TOMORROW",
+    "PUBLIC_PAPER_UNSPECIFIED_DAY_AFTER_BRIDGE": "MELTED_PAPER_UNSPECIFIED",
 }
 _PRIMARY_MELTED_SOURCE_LABELS = {
     "PRIVATE_PHYSICAL_TODAY": "کانال خصوصی آب‌شده · فیزیکی امروز",
@@ -244,7 +250,15 @@ _PRIMARY_MELTED_SOURCE_LABELS = {
     "PUBLIC_PAPER_UNSPECIFIED_TOMORROW_BRIDGE": (
         "آب‌شدهٔ تجمیعی · پل فردایی"
     ),
+    "PRIVATE_PHYSICAL_DAY_AFTER_TOMORROW": "کانال خصوصی آب‌شده · فیزیکی پس‌فردایی",
+    "PUBLIC_PHYSICAL_DAY_AFTER_TOMORROW": "جریان آب‌شده · فیزیکی پس‌فردایی",
+    "PRIVATE_PHYSICAL_TOMORROW_DAY_AFTER_BRIDGE": "کانال خصوصی آب‌شده · فیزیکی فردایی؛ پل پس‌فردایی",
+    "PRIVATE_PAPER_TOMORROW_DAY_AFTER_BRIDGE": "کانال خصوصی آب‌شده · کاغذی فردایی؛ پل پس‌فردایی",
+    "PUBLIC_PAPER_TOMORROW_DAY_AFTER_BRIDGE": "جریان آب‌شده · کاغذی فردایی؛ پل پس‌فردایی",
+    "PUBLIC_PAPER_UNSPECIFIED_DAY_AFTER_BRIDGE": "آب‌شدهٔ تجمیعی · پل پس‌فردایی",
 }
+_EXTENDED_RATES_SIDECAR_FILENAME = "extended-estimator-rates.json"
+_EXTENDED_RATES_SCHEMA = "extended_estimator_rates/v1"
 DEFAULT_SHADOW_MODEL = Path(
     os.environ.get(
         "COIN_RATE_ESTIMATOR_SHADOW_MODEL",
@@ -1306,6 +1320,38 @@ def _load_macro_event_intelligence_sidecar(
         return None
 
 
+def _load_extended_estimator_rates_sidecar(
+    path: Path,
+    *,
+    now_utc: datetime | None = None,
+) -> dict[str, Any] | None:
+    """Read the companion DAY_AFTER_TOMORROW sidecar, failing open on anything."""
+
+    try:
+        document = json.loads(Path(path).read_text(encoding="utf-8"))
+        if not isinstance(document, dict):
+            return None
+        if document.get("schema_version") != _EXTENDED_RATES_SCHEMA:
+            return None
+        if str(document.get("feed_mode") or "").upper() != "PRIVATE_PRIMARY":
+            return None
+        generated = datetime.fromisoformat(
+            str(document.get("generated_at_utc") or "").replace("Z", "+00:00")
+        )
+        if generated.tzinfo is None:
+            return None
+        observed_at = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        age_seconds = (observed_at - generated.astimezone(timezone.utc)).total_seconds()
+        if age_seconds < -5.0 or age_seconds > _PRIMARY_SNAPSHOT_MAX_AGE_SECONDS:
+            return None
+        rates = document.get("rates")
+        if not isinstance(rates, list):
+            return None
+        return document
+    except Exception:  # noqa: BLE001 - the sidecar is strictly additive
+        return None
+
+
 def overlay_primary_snapshot_rates(
     state: dict[str, Any],
     *,
@@ -1423,6 +1469,113 @@ def overlay_primary_snapshot_rates(
     )
     if macro_intelligence is not None:
         projected["macro_event_intelligence"] = macro_intelligence
+    extended_rates_doc = _load_extended_estimator_rates_sidecar(
+        snapshot_path.parent / _EXTENDED_RATES_SIDECAR_FILENAME,
+        now_utc=observed_at,
+    )
+    if extended_rates_doc is not None:
+        dat_rates: list[dict[str, Any]] = []
+        for item in extended_rates_doc.get("rates") or ():
+            if not isinstance(item, dict):
+                continue
+            instrument = str(item.get("instrument") or "")
+            identity = _PRIMARY_RATE_NAMES.get(instrument)
+            if identity is None or str(item.get("settlement") or "").upper() != "DAY_AFTER_TOMORROW":
+                continue
+            commodity_id, commodity_name = identity
+            anchor_age = _primary_numeric(item.get("anchor_age_seconds"))
+            unsafe_stale_low_date = (
+                instrument in _PRIMARY_LOW_DATE_INSTRUMENTS
+                and anchor_age is not None
+                and float(anchor_age) > _PRIMARY_LOW_DATE_ANCHOR_MAX_AGE_SECONDS
+            )
+            raw_val = _primary_numeric(item.get("value") if item.get("value") is not None else item.get("estimated_project_price"))
+            raw_low = _primary_numeric(item.get("lower_bound"))
+            raw_high = _primary_numeric(item.get("upper_bound"))
+            estimated = (
+                str(item.get("status") or "").upper() == "ESTIMATED"
+                and raw_val is not None
+                and not unsafe_stale_low_date
+            )
+            val_int = int(raw_val) if estimated and raw_val is not None else None
+            low_int = int(raw_low) if estimated and raw_low is not None else None
+            high_int = int(raw_high) if estimated and raw_high is not None else None
+            dat_rates.append(
+                {
+                    "commodity_id": commodity_id,
+                    "commodity_name": commodity_name,
+                    "status": "ESTIMATED" if estimated else "NO_DATA",
+                    "estimated_project_price": val_int,
+                    "estimated_price_toman": val_int * 1_000 if val_int is not None else None,
+                    "tolerance": {
+                        "lower_project_price": low_int,
+                        "upper_project_price": high_int,
+                        "lower_price_toman": low_int * 1_000 if low_int is not None else None,
+                        "upper_price_toman": high_int * 1_000 if high_int is not None else None,
+                    },
+                    "confidence": str(item.get("confidence") or "NONE"),
+                    "method": str(item.get("method") or item.get("reason_code") or "PRIVATE_PRIMARY"),
+                    "reason": str(item.get("reason_code") or "") or None,
+                    "market_regime": str(item.get("market_regime") or "UNKNOWN"),
+                }
+            )
+        if len(dat_rates) == len(_PRIMARY_RATE_NAMES):
+            dat_book = settlements.setdefault("DAY_AFTER_TOMORROW", {})
+            dat_book["rates"] = dat_rates
+            dat_regimes = {str(r.get("market_regime")) for r in dat_rates}
+            dat_regime = dat_regimes.pop() if len(dat_regimes) == 1 else str(extended_rates_doc.get("market_regime") or "UNKNOWN")
+            dat_book["market_regime"] = dat_regime
+            tom_inputs = dict((settlements.get("TOMORROW") or {}).get("inputs") or {})
+            melted_meta = extended_rates_doc.get("melted_input")
+            melted_meta = melted_meta if isinstance(melted_meta, dict) else {}
+            underlying_src = str(melted_meta.get("underlying_source") or "")
+            dat_point = _primary_numeric(melted_meta.get("point_price"))
+            tom_melted = tom_inputs.get("melted_gold")
+            tom_melted = dict(tom_melted) if isinstance(tom_melted, dict) else {}
+            if dat_point is not None:
+                dat_melted = {
+                    "status": "OBSERVED",
+                    "primary_freshness": "FRESH",
+                    "point_price": dat_point,
+                    "latest_price": dat_point,
+                    "average_price": dat_point,
+                    "llm_value": dat_point,
+                    "sample_count": int(melted_meta.get("sample_count") or 0),
+                    "latest_event_utc": _primary_timestamp(melted_meta.get("latest_event_utc")),
+                    "last_event_utc": _primary_timestamp(melted_meta.get("latest_event_utc")),
+                    "anchor_age_seconds": _primary_numeric(melted_meta.get("underlying_age_seconds")),
+                    "selection": underlying_src or "PRIVATE_PHYSICAL_DAY_AFTER_TOMORROW",
+                    "price_source": _PRIMARY_MELTED_SOURCE_LABELS.get(
+                        underlying_src, underlying_src or "PRIVATE_PRIMARY"
+                    ),
+                    "display_label": "آب‌شدهٔ انتخاب‌شده",
+                    "primary_component": _PRIMARY_MELTED_COMPONENT_BY_SOURCE.get(
+                        underlying_src, "PRIVATE_GOLD_PHYSICAL_DAY_AFTER_TOMORROW"
+                    ),
+                    "source_codes": ["PRIVATE_GOLD_CHANNEL"],
+                    "fallback": "BRIDGE" in underlying_src,
+                }
+            else:
+                dat_melted = {
+                    **tom_melted,
+                    "selection": underlying_src or tom_melted.get("selection") or "PRIVATE_PRIMARY",
+                    "price_source": _PRIMARY_MELTED_SOURCE_LABELS.get(
+                        underlying_src,
+                        str(tom_melted.get("price_source") or underlying_src or "PRIVATE_PRIMARY"),
+                    ),
+                    "fallback": True,
+                }
+            dat_book["inputs"] = {
+                **tom_inputs,
+                "melted_gold": dat_melted,
+                "market_regime": {
+                    "status": "OBSERVED" if dat_regime != "UNKNOWN" else "NO_DATA",
+                    "regime": dat_regime,
+                    "direction_score": None,
+                    "confidence": None,
+                    "selection": "PRIVATE_PRIMARY_RATE_REGIME_V1",
+                },
+            }
     return projected
 
 
@@ -1631,11 +1784,16 @@ def render_rate_rows(rates: list[dict[str, Any]]) -> str:
     return "".join(rows)
 
 
-def render_combined_rate_rows(settlements: dict[str, dict[str, Any]]) -> str:
-    """Pivot estimates: commodities are rows, cash/tomorrow are columns."""
+def render_combined_rate_rows(
+    settlements: dict[str, dict[str, Any]],
+    *,
+    include_day_after: bool = False,
+) -> str:
+    """Pivot estimates: commodities are rows, settlement books are columns."""
+    book_terms = ("CASH", "TOMORROW", "DAY_AFTER_TOMORROW") if include_day_after else ("CASH", "TOMORROW")
     by_commodity: dict[str, dict[str, dict[str, Any]]] = {}
     ordered_names: list[str] = []
-    for settlement in ("CASH", "TOMORROW"):
+    for settlement in book_terms:
         for rate in settlements.get(settlement, {}).get("rates", []):
             name = str(rate.get("commodity_name") or "—")
             if name not in by_commodity:
@@ -1660,14 +1818,23 @@ def render_combined_rate_rows(settlements: dict[str, dict[str, Any]]) -> str:
             f"{reopen_badge}"
         )
 
-    return "".join(
-        "<tr>"
-        f"<td><strong>{html.escape(name)}</strong></td>"
-        f"<td class='rate-cell cash'>{cell(by_commodity[name].get('CASH'))}</td>"
-        f"<td class='rate-cell tomorrow'>{cell(by_commodity[name].get('TOMORROW'))}</td>"
-        "</tr>"
-        for name in ordered_names
-    ) or f"<tr><td colspan='3' class='missing'>{NO_DATA_TOKEN}</td></tr>"
+    colspan = 4 if include_day_after else 3
+    rows_html: list[str] = []
+    for name in ordered_names:
+        dat_cell = (
+            f"<td class='rate-cell day-after'>{cell(by_commodity[name].get('DAY_AFTER_TOMORROW'))}</td>"
+            if include_day_after
+            else ""
+        )
+        rows_html.append(
+            "<tr>"
+            f"<td><strong>{html.escape(name)}</strong></td>"
+            f"<td class='rate-cell cash'>{cell(by_commodity[name].get('CASH'))}</td>"
+            f"<td class='rate-cell tomorrow'>{cell(by_commodity[name].get('TOMORROW'))}</td>"
+            f"{dat_cell}"
+            "</tr>"
+        )
+    return "".join(rows_html) or f"<tr><td colspan='{colspan}' class='missing'>{NO_DATA_TOKEN}</td></tr>"
 
 
 def read_melted_minute_averages(
@@ -3705,14 +3872,20 @@ def render_input_cards(settlements: dict[str, dict[str, Any]]) -> str:
         cash = cash if isinstance(cash, dict) else {}
         tomorrow = _settlement_inputs(settlements, "TOMORROW").get(key)
         tomorrow = tomorrow if isinstance(tomorrow, dict) else {}
+        day_after_raw = _settlement_inputs(settlements, "DAY_AFTER_TOMORROW").get(key)
+        day_after = day_after_raw if isinstance(day_after_raw, dict) else {}
+        show_day_after_melted = key == "melted_gold" and "DAY_AFTER_TOMORROW" in settlements
         values = {
             "CASH": _input_active_value(cash),
             "TOMORROW": _input_active_value(tomorrow),
+            "DAY_AFTER_TOMORROW": _input_active_value(day_after) if show_day_after_melted else None,
         }
         statuses = {
             str(cash.get("status") or "NO_DATA").upper(),
             str(tomorrow.get("status") or "NO_DATA").upper(),
         }
+        if show_day_after_melted:
+            statuses.add(str(day_after.get("status") or "NO_DATA").upper())
         estimated = "ESTIMATED" in statuses
         observed = bool(statuses & {"OBSERVED", "ESTIMATED"})
         css = "estimated" if estimated else ("observed" if observed else "no-data")
@@ -3724,10 +3897,16 @@ def render_input_cards(settlements: dict[str, dict[str, Any]]) -> str:
         source_detail = ""
         if key == "melted_gold":
             label = "آب‌شدهٔ انتخاب‌شده"
+            dat_source_line = (
+                f"<br>پس‌فردایی: {html.escape(_input_source_text(key, day_after))}"
+                if show_day_after_melted
+                else ""
+            )
             source_detail = (
                 "<small class='input-source'>"
                 f"نقدی: {html.escape(_input_source_text(key, cash))}<br>"
                 f"فردایی: {html.escape(_input_source_text(key, tomorrow))}"
+                f"{dat_source_line}"
                 "</small>"
             )
         elif key == "private_gold_paper":
@@ -3753,6 +3932,12 @@ def render_input_cards(settlements: dict[str, dict[str, Any]]) -> str:
             detail = "مرجع کانال · میانگین وزنی دقیقه‌ای · تومان به‌ازای مثقال"
         elif key == "melted_gold":
             detail = "آخرین مشاهدهٔ منبع انتخاب‌شده · تومان به‌ازای مثقال"
+        dat_value_line = (
+            f"<br><span class='settlement-value'>پس‌فردایی</span> "
+            f"{_input_value_text(key, values['DAY_AFTER_TOMORROW'])}"
+            if show_day_after_melted
+            else ""
+        )
         cards.append(
             f"<article class='input-card {css}' data-source='{html.escape(key)}'>"
             f"<div class='input-card-head'><span class='input-icon' aria-hidden='true'>"
@@ -3760,7 +3945,8 @@ def render_input_cards(settlements: dict[str, dict[str, Any]]) -> str:
             f"<strong><span class='settlement-value'>نقدی</span> "
             f"{_input_value_text(key, values['CASH'])}<br>"
             f"<span class='settlement-value'>فردایی</span> "
-            f"{_input_value_text(key, values['TOMORROW'])}</strong>"
+            f"{_input_value_text(key, values['TOMORROW'])}"
+            f"{dat_value_line}</strong>"
             f"{source_detail}"
             f"<small>{html.escape(detail)}</small></article>"
         )
@@ -3779,8 +3965,15 @@ def render_model_input_audit(
         "order_flow": "جریان سفارش",
         "market_regime": "رژیم بازار",
     }
+    has_dat = "DAY_AFTER_TOMORROW" in settlements
+    audit_terms = (
+        ("CASH", "TOMORROW", "DAY_AFTER_TOMORROW")
+        if has_dat
+        else ("CASH", "TOMORROW")
+    )
     tables: list[str] = []
-    for settlement, settlement_label in SETTLEMENT_FA.items():
+    for settlement in audit_terms:
+        settlement_label = OFFER_SETTLEMENT_FA.get(settlement, settlement)
         inputs = _settlement_inputs(settlements, settlement)
         rows: list[str] = []
         for key, label in labels.items():
@@ -3862,12 +4055,13 @@ def render_model_input_audit(
             "<th>میانگین/سیگنال</th><th>منبع و مسیر انتخاب</th><th>زمان داده</th></tr></thead>"
             f"<tbody>{''.join(rows)}</tbody></table></div></article>"
         )
+    audit_badge = "نقدی، فردایی و پس‌فردایی جدا" if has_dat else "نقدی و فردایی جدا"
     return f"""
     <div class="model-input-audit" role="region" aria-labelledby="model-input-audit-title">
       <div class="section-head">
         <div><span class="section-kicker">اتصال مستقیم به snapshot مدل</span>
         <h3 id="model-input-audit-title">دفتر دقیق ورودی‌های تخمین</h3></div>
-        <span class="badge">نقدی و فردایی جدا</span>
+        <span class="badge">{audit_badge}</span>
       </div>
       <p>مقدار فعال دقیقاً با قرارداد مدل انتخاب می‌شود: آخرین رویداد واقعی؛ و فقط اگر نقطه‌ای وجود نداشته باشد، برآورد یا میانگین معتبر همان ورودی.</p>
       <div class="model-input-books">{''.join(tables)}</div>
@@ -3899,8 +4093,14 @@ def _render_group_anchor(anchor: object, *, historical: bool = False) -> str:
 def render_group_model_input_audit(
     settlements: dict[str, dict[str, Any]],
 ) -> str:
+    group_terms = (
+        ("CASH", "TOMORROW", "DAY_AFTER_TOMORROW")
+        if "DAY_AFTER_TOMORROW" in settlements
+        else ("CASH", "TOMORROW")
+    )
     books: list[str] = []
-    for settlement, settlement_label in SETTLEMENT_FA.items():
+    for settlement in group_terms:
+        settlement_label = OFFER_SETTLEMENT_FA.get(settlement, settlement)
         payload = settlements.get(settlement)
         payload = payload if isinstance(payload, dict) else {}
         rates = payload.get("rates")
@@ -5790,7 +5990,7 @@ def render_manual_effect(state: dict[str, Any]) -> str:
             items.append(f"<li class='missing'>{NO_DATA_TOKEN}</li>")
         cards.append(
             "<div class='effect-card'>"
-            f"<h3>{SETTLEMENT_FA.get(settlement, settlement)}</h3>"
+            f"<h3>{OFFER_SETTLEMENT_FA.get(settlement, settlement)}</h3>"
             f"<ul>{''.join(items)}</ul></div>"
         )
     return "".join(cards) or f"<p class='missing'>{NO_DATA_TOKEN}</p>"
@@ -15474,7 +15674,7 @@ def render_page(
             <span class="section-kicker">خروجی مدل اصلی</span>
             <h2>لیست نرخ سکه و مسکوکات</h2>
           </div>
-          <span class='badge'>برآورد نقدی و فردایی</span>
+          <span class='badge'>برآورد نقدی، فردایی و پس‌فردایی</span>
         </div>
         <div class='table-wrap'>
           <table>
@@ -15483,9 +15683,10 @@ def render_page(
                 <th>نوع کالا</th>
                 <th>نرخ نقدی (تومان)</th>
                 <th>نرخ فردایی (تومان)</th>
+                <th>نرخ پس‌فردایی (تومان)</th>
               </tr>
             </thead>
-            <tbody>{render_combined_rate_rows(settlements)}</tbody>
+            <tbody>{render_combined_rate_rows(settlements, include_day_after=True)}</tbody>
           </table>
         </div>
       </section>
