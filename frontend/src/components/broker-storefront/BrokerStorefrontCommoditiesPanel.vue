@@ -27,18 +27,27 @@ import {
   type StorefrontPricingMode,
   type StorefrontSpreadType,
 } from '../../services/brokerStorefrontApi'
+import { normalizeAsciiDigits } from '../../utils/digits'
+
+const MAX_COMMISSION_TOMAN = 500_000_000
 
 const props = withDefaults(
   defineProps<{
     autoOpenCreate?: boolean
+    defaultCommissionsToman?: Record<string, number>
+    commodities?: BrokerStorefrontCommodity[]
   }>(),
   {
     autoOpenCreate: false,
+    defaultCommissionsToman: () => ({}),
+    commodities: () => [],
   },
 )
 
 const emit = defineEmits<{
   'commodities-changed': [counts: { total: number; enabled: number }]
+  'commodities-loaded': [rows: BrokerStorefrontCommodity[]]
+  'storefront-dirty': []
   'auto-open-handled': []
 }>()
 
@@ -65,6 +74,7 @@ const formManualBuy = ref('')
 const formManualSell = ref('')
 const formMinQuantity = ref('')
 const formMaxQuantity = ref('')
+const formDefaultCommission = ref('')
 const formError = ref<string | null>(null)
 const saving = ref(false)
 
@@ -97,6 +107,30 @@ function emitCommodityCounts() {
     total: commodities.value.length,
     enabled: commodities.value.filter((row) => row.is_enabled).length,
   })
+  emit('commodities-loaded', [...commodities.value])
+}
+
+function parseOptionalCommissionToman(
+  rawValue: string,
+): { value: number | null; error: string | null } {
+  const cleaned = normalizeAsciiDigits(rawValue).replace(/[,،_٬\s]/g, '').trim()
+  if (!cleaned) return { value: null, error: null }
+  if (!/^\d+$/.test(cleaned)) {
+    return { value: null, error: 'کارمزد پیش‌فرض این سکه باید عدد صحیح نامنفی به تومان باشد.' }
+  }
+  const parsed = Number(cleaned)
+  if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > MAX_COMMISSION_TOMAN) {
+    return { value: null, error: 'کارمزد پیش‌فرض این سکه باید بین ۰ تا ۵۰۰٬۰۰۰٬۰۰۰ تومان باشد.' }
+  }
+  return { value: parsed, error: null }
+}
+
+function defaultCommissionFor(row: BrokerStorefrontCommodity): number {
+  return (
+    row.default_commission_toman ??
+    props.defaultCommissionsToman?.[String(row.commodity_id)] ??
+    0
+  )
 }
 
 function maybeAutoOpenCreate() {
@@ -178,6 +212,8 @@ const formValidationError = computed(() => {
   if (min !== null && max !== null && min > max) {
     return 'حداقل مقدار نباید بیشتر از حداکثر مقدار باشد.'
   }
+  const commission = parseOptionalCommissionToman(formDefaultCommission.value)
+  if (commission.error) return commission.error
   return null
 })
 
@@ -292,6 +328,7 @@ function resetForm() {
   formManualSell.value = ''
   formMinQuantity.value = ''
   formMaxQuantity.value = ''
+  formDefaultCommission.value = ''
   formError.value = null
 }
 
@@ -316,6 +353,13 @@ function openEdit(row: BrokerStorefrontCommodity) {
     row.manual_sell_price_toman === null ? '' : String(row.manual_sell_price_toman)
   formMinQuantity.value = row.min_quantity === null ? '' : String(row.min_quantity)
   formMaxQuantity.value = row.max_quantity === null ? '' : String(row.max_quantity)
+  const rowDefaultCommission =
+    row.default_commission_toman ??
+    props.defaultCommissionsToman?.[String(row.commodity_id)]
+  formDefaultCommission.value =
+    rowDefaultCommission === undefined || rowDefaultCommission === null
+      ? ''
+      : String(rowDefaultCommission)
   formError.value = null
   editorOpen.value = true
 }
@@ -341,6 +385,10 @@ function rowToUpsertPayload(
     manual_sell_price_toman: row.manual_sell_price_toman,
     min_quantity: row.min_quantity,
     max_quantity: row.max_quantity,
+    default_commission_toman:
+      row.default_commission_toman ??
+      props.defaultCommissionsToman?.[String(row.commodity_id)] ??
+      0,
     ...overrides,
   }
 }
@@ -358,6 +406,7 @@ async function toggleEnabled(row: BrokerStorefrontCommodity) {
       item.commodity_id === updated.commodity_id ? updated : item,
     )
     emitCommodityCounts()
+    emit('storefront-dirty')
   } catch (caught) {
     actionError.value =
       caught instanceof Error && caught.message ? caught.message : 'تغییر وضعیت کالا ممکن نشد.'
@@ -368,7 +417,7 @@ async function toggleEnabled(row: BrokerStorefrontCommodity) {
 
 function buildUpsertPayload(): CommodityUpsertPayload {
   const isManual = formPricingMode.value === 'manual'
-  return {
+  const payload: CommodityUpsertPayload = {
     display_name: formDisplayName.value.trim() || null,
     display_order: Number(formDisplayOrder.value) || 0,
     is_enabled: formEnabled.value,
@@ -381,6 +430,11 @@ function buildUpsertPayload(): CommodityUpsertPayload {
     min_quantity: parseOptionalNumber(formMinQuantity.value),
     max_quantity: parseOptionalNumber(formMaxQuantity.value),
   }
+  const parsedCommission = parseOptionalCommissionToman(formDefaultCommission.value)
+  if (isEditing.value || parsedCommission.value !== null) {
+    payload.default_commission_toman = parsedCommission.value
+  }
+  return payload
 }
 
 async function submitCommodity() {
@@ -408,6 +462,7 @@ async function submitCommodity() {
         )
       : [...commodities.value, saved]
     emitCommodityCounts()
+    emit('storefront-dirty')
     editorOpen.value = false
   } catch (caught) {
     formError.value =
@@ -546,6 +601,12 @@ async function confirmDelete() {
           <div>
             <dt>ترتیب نمایش</dt>
             <dd>{{ row.display_order.toLocaleString('fa-IR') }}</dd>
+          </div>
+          <div>
+            <dt>کارمزد</dt>
+            <dd data-testid="commodity-default-commission-value">
+              کارمزد پیش‌فرض: {{ defaultCommissionFor(row).toLocaleString('fa-IR') }} تومان
+            </dd>
           </div>
         </dl>
 
@@ -726,6 +787,19 @@ async function confirmDelete() {
             />
           </AppFormField>
         </div>
+
+        <AppFormField
+          label="کارمزد پیش‌فرض این سکه (تومان)"
+          hint="مبلغ ثابت به تومان؛ خالی بگذارید تا مقدار پیش‌فرض مجموعه برای این سکه اعمال شود."
+        >
+          <AppInput
+            v-model="formDefaultCommission"
+            dir="ltr"
+            inputmode="numeric"
+            placeholder="۰"
+            data-testid="commodity-default-commission"
+          />
+        </AppFormField>
       </div>
 
       <p

@@ -122,6 +122,15 @@ function formatPercent(value: number): string {
   return `${value.toLocaleString('fa-IR', { maximumFractionDigits: 2 })}٪`
 }
 
+function commissionLabel(order: BrokerOrder): string {
+  const toman = order.commission_amount_toman_snapshot ?? 0
+  const rate = order.commission_rate_snapshot ?? 0
+  if (toman > 0 || rate === 0) {
+    return `${toman.toLocaleString('fa-IR')} تومان`
+  }
+  return formatPercent(rate)
+}
+
 function formatDateTime(value: string | null): string {
   if (!value) return ''
   const date = new Date(value)
@@ -390,7 +399,7 @@ function handleSoundToggle() {
             </div>
             <div>
               <dt>کارمزد</dt>
-              <dd>{{ formatPercent(order.commission_rate_snapshot) }}</dd>
+              <dd data-testid="order-commission">{{ commissionLabel(order) }}</dd>
             </div>
             <div v-if="formatDateTime(order.created_at)">
               <dt>ثبت سفارش</dt>

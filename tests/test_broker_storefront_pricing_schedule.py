@@ -29,7 +29,15 @@ from core.services import broker_storefront_ops as storefront_ops
 from core.services import broker_storefront_pricing as pricing
 from core.services import broker_storefront_pwa as pwa
 from core.services import broker_storefront_schedule as schedule
-from core.services.broker_storefront_service import BrokerStorefrontError
+from core.services.broker_storefront_service import (
+    BrokerCustomerValidationError,
+    BrokerStorefrontError,
+    MAX_COMMISSION_TOMAN,
+    StorefrontPricingError,
+    calculate_storefront_quote_price_toman,
+    normalize_commission_toman_value,
+    normalize_commodity_commissions_toman,
+)
 from models.broker_storefront import StorefrontPricingMode, StorefrontSpreadType
 
 
@@ -724,6 +732,9 @@ class ZeroCommissionExposureTests(unittest.TestCase):
         "commission",
         "commission_rate",
         "commission_rate_snapshot",
+        "commission_amount_toman_snapshot",
+        "default_commissions_toman",
+        "commodity_commissions_toman",
         "effective_commission_rate",
         "base_reference_price_toman",
     }
@@ -762,8 +773,12 @@ class ZeroCommissionExposureTests(unittest.TestCase):
         storefront = make_storefront(
             market_header_message="سربرگ",
             entry_notice_message="اطلاعیه",
+            default_commissions_toman={"9": 100000},
         )
-        customer = make_customer(commission_rate=Decimal("2.00"))
+        customer = make_customer(
+            commission_rate=Decimal("2.00"),
+            commodity_commissions_toman={"9": 100000},
+        )
         serialized_customer = storefront_router._serialize_customer(customer)
         self.assertNotIn("commission_rate", serialized_customer)
         _assert_no_keys_recursive(self, serialized_customer, self.FORBIDDEN_KEYS)
@@ -779,6 +794,7 @@ class ZeroCommissionExposureTests(unittest.TestCase):
             base_reference_price_toman=10_000_000,
             quoted_price_toman=10_000_000,
             commission_rate_snapshot=Decimal("2.00"),
+            commission_amount_toman_snapshot=100000,
             settlement_type="tomorrow",
             settlement_label_snapshot="فردا — شنبه 1405/10/01",
             total_amount_toman=10_000_000,
@@ -826,6 +842,9 @@ class ZeroCommissionExposureTests(unittest.TestCase):
             "broker_customer_id": 7,
             "base_reference_price_toman": 10_000_000,
             "commission_rate_snapshot": 2.0,
+            "commission_amount_toman_snapshot": 100000,
+            "default_commissions_toman": {"9": 100000},
+            "commodity_commissions_toman": {"9": 100000},
             "quoted_price_toman": 10_200_000,
             "settlement_type": "cash",
         }
@@ -848,8 +867,293 @@ class ZeroCommissionExposureTests(unittest.TestCase):
         event = json.loads(envelope)
         self.assertEqual(event["event"], "broker_storefront:order_updated")
         self.assertNotIn("commission_rate_snapshot", event["data"])
+        self.assertNotIn("commission_amount_toman_snapshot", event["data"])
+        self.assertNotIn("default_commissions_toman", event["data"])
+        self.assertNotIn("commodity_commissions_toman", event["data"])
         self.assertNotIn("base_reference_price_toman", event["data"])
         self.assertEqual(event["data"]["quoted_price_toman"], 10_200_000)
+
+
+
+class PerCoinTomanCommissionTests(unittest.TestCase):
+    def test_quote_price_math_with_toman_commission(self):
+        self.assertEqual(
+            calculate_storefront_quote_price_toman(
+                base_price_toman=10_000_000,
+                side="buy",
+                commission_toman=100_000,
+            ),
+            10_100_000,
+        )
+        self.assertEqual(
+            calculate_storefront_quote_price_toman(
+                base_price_toman=10_000_000,
+                side="sell",
+                commission_toman=100_000,
+            ),
+            9_900_000,
+        )
+        self.assertEqual(
+            calculate_storefront_quote_price_toman(
+                base_price_toman=10_000_000,
+                side="buy",
+                spread_value=Decimal("100000"),
+                commission_toman="100_000",
+            ),
+            10_200_000,
+        )
+        # BUY rounds UP and SELL rounds DOWN to the 1,000 Toman unit.
+        self.assertEqual(
+            calculate_storefront_quote_price_toman(
+                base_price_toman=10_000_500,
+                side="buy",
+                commission_toman=100_000,
+            ),
+            10_101_000,
+        )
+        self.assertEqual(
+            calculate_storefront_quote_price_toman(
+                base_price_toman=10_000_500,
+                side="sell",
+                commission_toman=100_000,
+            ),
+            9_900_000,
+        )
+        # Percent and fixed Toman commission combine.
+        self.assertEqual(
+            calculate_storefront_quote_price_toman(
+                base_price_toman=10_000_000,
+                side="buy",
+                commission_rate=Decimal("1.00"),
+                commission_toman=50_000,
+            ),
+            10_150_000,
+        )
+        self.assertEqual(
+            calculate_storefront_quote_price_toman(
+                base_price_toman=10_000_000,
+                side="sell",
+                commission_rate=Decimal("1.00"),
+                commission_toman=50_000,
+            ),
+            9_850_000,
+        )
+
+        for bad_commission in (-1, True, "1.5", MAX_COMMISSION_TOMAN + 1):
+            with self.subTest(bad_commission=bad_commission):
+                with self.assertRaises(StorefrontPricingError):
+                    calculate_storefront_quote_price_toman(
+                        base_price_toman=10_000_000,
+                        side="buy",
+                        commission_toman=bad_commission,
+                    )
+
+    def test_normalize_commission_toman_validation(self):
+        self.assertIsNone(normalize_commission_toman_value(None))
+        self.assertEqual(normalize_commission_toman_value(None, allow_none=False), 0)
+        self.assertIsNone(normalize_commission_toman_value("   "))
+        self.assertEqual(normalize_commission_toman_value("0"), 0)
+        self.assertEqual(normalize_commission_toman_value("۱۰۰٬۰۰۰"), 100000)
+        self.assertEqual(normalize_commission_toman_value("1,000_000"), 1000000)
+        self.assertEqual(
+            normalize_commission_toman_value(MAX_COMMISSION_TOMAN), MAX_COMMISSION_TOMAN
+        )
+
+        cases = [
+            (-1, "commission_toman_out_of_range"),
+            (MAX_COMMISSION_TOMAN + 1, "commission_toman_out_of_range"),
+            ("1.5", "invalid_commission_toman"),
+            (True, "invalid_commission_toman"),
+            ("abc", "invalid_commission_toman"),
+        ]
+        for raw, expected_code in cases:
+            with self.subTest(raw=raw):
+                with self.assertRaises(BrokerCustomerValidationError) as ctx:
+                    normalize_commission_toman_value(raw)
+                self.assertEqual(ctx.exception.code, expected_code)
+
+        self.assertEqual(normalize_commodity_commissions_toman(None), {})
+        self.assertEqual(
+            normalize_commodity_commissions_toman(
+                {"9": 100000, "10": 0, "11": None, "۱۲": "50_000"}
+            ),
+            {"9": 100000, "10": 0, "12": 50000},
+        )
+        for bad_map in (["9"], "bad", {"9": -1}, {"9": "1.5"}, {True: 1}, {"0": 1}, {"abc": 1}):
+            with self.subTest(bad_map=bad_map):
+                with self.assertRaises(BrokerCustomerValidationError):
+                    normalize_commodity_commissions_toman(bad_map)
+
+
+
+    def test_board_per_coin_toman_commission_and_explicit_zero_override(self):
+        storefront = make_storefront(
+            default_commissions_toman={"9": 100000, "10": 250000}
+        )
+        cfg_imam = make_cfg(
+            commodity_id=9,
+            pricing_mode=StorefrontPricingMode.MANUAL,
+            manual_buy_price_toman=10_000_000,
+            manual_sell_price_toman=9_000_000,
+            commodity=SimpleNamespace(id=9, name="امام"),
+        )
+        cfg_bahar = make_cfg(
+            id=12,
+            commodity_id=10,
+            pricing_mode=StorefrontPricingMode.MANUAL,
+            manual_buy_price_toman=20_000_000,
+            manual_sell_price_toman=18_000_000,
+            commodity=SimpleNamespace(id=10, name="بهار"),
+        )
+
+        board_default = _run(
+            ops.build_storefront_price_board(
+                FakeAsyncDB(
+                    [
+                        FakeExecuteResult(values=[cfg_imam, cfg_bahar]),
+                        FakeExecuteResult(rows=[]),
+                    ]
+                ),
+                storefront=storefront,
+                customer=make_customer(),
+                now=TEHRAN_NOON,
+            )
+        )
+        items = {item["commodity_id"]: item for item in board_default["items"]}
+        self.assertEqual(items[9]["buy_price_toman"], 10_100_000)
+        self.assertEqual(items[9]["sell_price_toman"], 8_900_000)
+        self.assertEqual(items[10]["buy_price_toman"], 20_250_000)
+        self.assertEqual(items[10]["sell_price_toman"], 17_750_000)
+        _assert_no_keys_recursive(
+            self, board_default, ZeroCommissionExposureTests.FORBIDDEN_KEYS
+        )
+        self.assertNotIn(
+            "commission",
+            json.dumps(board_default, ensure_ascii=False, default=str),
+        )
+
+        customer_override = make_customer(commodity_commissions_toman={"9": 0})
+        self.assertEqual(
+            ops._effective_commission_for_commodity(storefront, customer_override, 9),
+            (0, Decimal("0.00")),
+        )
+        self.assertEqual(
+            ops._effective_commission_for_commodity(storefront, make_customer(), 9),
+            (100000, Decimal("0.00")),
+        )
+        self.assertEqual(
+            ops._effective_commission_for_commodity(
+                storefront,
+                make_customer(commission_rate=Decimal("2.00")),
+                11,
+            ),
+            (0, Decimal("2.00")),
+        )
+
+        board_override = _run(
+            ops.build_storefront_price_board(
+                FakeAsyncDB(
+                    [
+                        FakeExecuteResult(values=[cfg_imam, cfg_bahar]),
+                        FakeExecuteResult(rows=[]),
+                    ]
+                ),
+                storefront=storefront,
+                customer=customer_override,
+                now=TEHRAN_NOON,
+            )
+        )
+        items_override = {
+            item["commodity_id"]: item for item in board_override["items"]
+        }
+        self.assertEqual(items_override[9]["buy_price_toman"], 10_000_000)
+        self.assertEqual(items_override[9]["sell_price_toman"], 9_000_000)
+        self.assertEqual(items_override[10]["buy_price_toman"], 20_250_000)
+        self.assertEqual(items_override[10]["sell_price_toman"], 17_750_000)
+
+
+
+    def test_place_customer_order_persists_commission_amount_toman_snapshot(self):
+        storefront = make_storefront(
+            default_commissions_toman={"9": 100000},
+            is_trading_open=True,
+        )
+        cfg = make_cfg(
+            commodity_id=9,
+            pricing_mode=StorefrontPricingMode.MANUAL,
+            manual_buy_price_toman=10_000_000,
+            manual_sell_price_toman=9_000_000,
+            commodity=SimpleNamespace(id=9, name="امام"),
+        )
+        locked_customer = make_customer()
+        order, created = _run(
+            ops.place_customer_order(
+                FakeAsyncDB(
+                    [
+                        FakeExecuteResult(scalar_one_value=locked_customer),
+                        FakeExecuteResult(scalar_one_value=cfg),
+                    ]
+                ),
+                storefront=storefront,
+                customer=make_customer(),
+                commodity_id=9,
+                side="buy",
+                quantity="1.000",
+                settlement_type="tomorrow",
+                now=TEHRAN_NOON,
+            )
+        )
+        self.assertTrue(created)
+        self.assertEqual(order.quoted_price_toman, 10_100_000)
+        self.assertEqual(order.commission_amount_toman_snapshot, 100000)
+        self.assertEqual(order.commission_rate_snapshot, Decimal("0.00"))
+
+        override_customer = make_customer(
+            commodity_commissions_toman={"9": 250000},
+            commission_rate=Decimal("1.50"),
+        )
+        override_order, _ = _run(
+            ops.place_customer_order(
+                FakeAsyncDB(
+                    [
+                        FakeExecuteResult(scalar_one_value=override_customer),
+                        FakeExecuteResult(scalar_one_value=cfg),
+                    ]
+                ),
+                storefront=storefront,
+                customer=override_customer,
+                commodity_id=9,
+                side="sell",
+                quantity="1.000",
+                settlement_type="tomorrow",
+                now=TEHRAN_NOON,
+            )
+        )
+        self.assertEqual(override_order.quoted_price_toman, 8_750_000)
+        self.assertEqual(override_order.commission_amount_toman_snapshot, 250000)
+        self.assertEqual(override_order.commission_rate_snapshot, Decimal("0.00"))
+
+        legacy_customer = make_customer(commission_rate=Decimal("2.00"))
+        legacy_order, _ = _run(
+            ops.place_customer_order(
+                FakeAsyncDB(
+                    [
+                        FakeExecuteResult(scalar_one_value=legacy_customer),
+                        FakeExecuteResult(scalar_one_value=cfg),
+                    ]
+                ),
+                storefront=make_storefront(is_trading_open=True),
+                customer=legacy_customer,
+                commodity_id=9,
+                side="buy",
+                quantity="1.000",
+                settlement_type="tomorrow",
+                now=TEHRAN_NOON,
+            )
+        )
+        self.assertEqual(legacy_order.commission_amount_toman_snapshot, 0)
+        self.assertEqual(legacy_order.commission_rate_snapshot, Decimal("2.00"))
+        self.assertEqual(legacy_order.quoted_price_toman, 10_200_000)
 
 
 

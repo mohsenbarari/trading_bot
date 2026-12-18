@@ -32,6 +32,7 @@ def storefront_events_channel(storefront_id: int) -> str:
 
 _CUSTOMER_HIDDEN_REALTIME_FIELDS = (
     "commission_rate_snapshot",
+    "commission_amount_toman_snapshot",
     "base_reference_price_toman",
 )
 

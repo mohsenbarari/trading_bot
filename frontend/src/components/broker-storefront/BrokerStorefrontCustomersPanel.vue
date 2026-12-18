@@ -21,16 +21,23 @@ import {
   getBrokerCustomers,
   updateBrokerCustomer,
   type BrokerCustomer,
+  type BrokerStorefrontCommodity,
   type CustomerDeleteResult,
 } from '../../services/brokerStorefrontApi'
 import { normalizeAsciiDigits } from '../../utils/digits'
 
+const MAX_COMMISSION_TOMAN = 500_000_000
+
 const props = withDefaults(
   defineProps<{
     refreshVersion?: number
+    commodities?: BrokerStorefrontCommodity[]
+    defaultCommissionsToman?: Record<string, number>
   }>(),
   {
     refreshVersion: 0,
+    commodities: () => [],
+    defaultCommissionsToman: () => ({}),
   },
 )
 
@@ -60,7 +67,7 @@ const editorOpen = ref(false)
 const editingCustomer = ref<BrokerCustomer | null>(null)
 const formFullName = ref('')
 const formMobile = ref('')
-const formCommission = ref('')
+const formCommodityCommissions = ref<Record<string, string>>({})
 const formMinQuantity = ref('')
 const formMaxQuantity = ref('')
 const formDailyTrades = ref('')
@@ -79,14 +86,93 @@ const deleteError = ref<string | null>(null)
 const isEditing = computed(() => Boolean(editingCustomer.value))
 const dialogTitle = computed(() => (isEditing.value ? 'ویرایش مشتری' : 'افزودن مشتری'))
 
+const sortedCommodities = computed(() =>
+  [...(props.commodities ?? [])].sort(
+    (left, right) =>
+      left.display_order - right.display_order || left.id - right.id,
+  ),
+)
+
+function parseOptionalCommissionToman(
+  rawValue: string,
+): { value: number | null; error: string | null } {
+  const cleaned = normalizeAsciiDigits(rawValue).replace(/[,،_٬\s]/g, '').trim()
+  if (!cleaned) return { value: null, error: null }
+  if (!/^\d+$/.test(cleaned)) {
+    return { value: null, error: 'کارمزد اختصاصی باید عدد صحیح نامنفی به تومان باشد.' }
+  }
+  const parsed = Number(cleaned)
+  if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > MAX_COMMISSION_TOMAN) {
+    return { value: null, error: 'کارمزد اختصاصی باید بین ۰ تا ۵۰۰٬۰۰۰٬۰۰۰ تومان باشد.' }
+  }
+  return { value: parsed, error: null }
+}
+
+function setCommodityCommission(commodityId: number, value: string) {
+  formCommodityCommissions.value = {
+    ...formCommodityCommissions.value,
+    [String(commodityId)]: value,
+  }
+}
+
+function initFormCommissions(customer: BrokerCustomer | null) {
+  const map = customer?.commodity_commissions_toman ?? {}
+  const next: Record<string, string> = {}
+  for (const [key, value] of Object.entries(map)) {
+    next[key] = value === null || value === undefined ? '' : String(value)
+  }
+  for (const coin of sortedCommodities.value) {
+    const key = String(coin.commodity_id)
+    if (!(key in next)) next[key] = ''
+  }
+  formCommodityCommissions.value = next
+}
+
+function buildCommodityCommissionsPayload(): Record<string, number> {
+  const result: Record<string, number> = {}
+  for (const [key, raw] of Object.entries(formCommodityCommissions.value)) {
+    const parsed = parseOptionalCommissionToman(raw)
+    if (parsed.value !== null) result[key] = parsed.value
+  }
+  return result
+}
+
+function defaultCommissionForCoin(coin: BrokerStorefrontCommodity): number {
+  return props.defaultCommissionsToman?.[String(coin.commodity_id)] ?? 0
+}
+
+function hasCommodityCommissions(customer: BrokerCustomer): boolean {
+  const map = customer.commodity_commissions_toman ?? {}
+  return Object.keys(map).length > 0
+}
+
+function commodityLabel(commodityId: string): string {
+  const coin = sortedCommodities.value.find(
+    (item) => String(item.commodity_id) === String(commodityId),
+  )
+  return coin?.display_name || coin?.commodity_name || `کالا #${commodityId}`
+}
+
+function customerCommissionsSummary(customer: BrokerCustomer): string {
+  const map = customer.commodity_commissions_toman ?? {}
+  return Object.entries(map)
+    .map(
+      ([commodityId, amount]) =>
+        `${commodityLabel(commodityId)}: ${Number(amount).toLocaleString('fa-IR')} تومان`,
+    )
+    .join(' · ')
+}
+
 const formErrorText = computed(() => {
   if (!formFullName.value.trim()) return 'نام کامل مشتری الزامی است.'
   if (!isEditing.value && !normalizeMobile(formMobile.value)) {
     return 'شماره موبایل مشتری الزامی است.'
   }
-  const commission = parseOptionalNumber(formCommission.value)
-  if (commission !== null && (!Number.isFinite(commission) || commission < 0 || commission > 25)) {
-    return 'کارمزد اختصاصی باید بین ۰ تا ۲۵ درصد باشد.'
+  for (const coin of sortedCommodities.value) {
+    const parsed = parseOptionalCommissionToman(
+      formCommodityCommissions.value[String(coin.commodity_id)] ?? '',
+    )
+    if (parsed.error) return parsed.error
   }
   const min = parseOptionalNumber(formMinQuantity.value)
   const max = parseOptionalNumber(formMaxQuantity.value)
@@ -205,7 +291,7 @@ onBeforeUnmount(() => {
 function resetForm() {
   formFullName.value = ''
   formMobile.value = ''
-  formCommission.value = ''
+  formCommodityCommissions.value = {}
   formMinQuantity.value = ''
   formMaxQuantity.value = ''
   formDailyTrades.value = ''
@@ -226,7 +312,7 @@ function openEdit(customer: BrokerCustomer) {
   editingCustomer.value = customer
   formFullName.value = customer.full_name
   formMobile.value = customer.normalized_mobile_number
-  formCommission.value = customer.commission_rate === null ? '' : String(customer.commission_rate)
+  initFormCommissions(customer)
   formMinQuantity.value =
     customer.min_trade_quantity === null ? '' : String(customer.min_trade_quantity)
   formMaxQuantity.value =
@@ -259,7 +345,8 @@ async function submitCustomer() {
     if (isEditing.value && editingCustomer.value) {
       const updated = await updateBrokerCustomer(editingCustomer.value.id, {
         full_name: formFullName.value.trim(),
-        commission_rate: parseOptionalNumber(formCommission.value),
+        commission_rate: null,
+        commodity_commissions_toman: buildCommodityCommissionsPayload(),
         min_trade_quantity: parseOptionalNumber(formMinQuantity.value),
         max_trade_quantity: parseOptionalNumber(formMaxQuantity.value),
         max_daily_trades: formDailyTrades.value.trim() ? Number(formDailyTrades.value) : null,
@@ -276,7 +363,8 @@ async function submitCustomer() {
       const created = await createBrokerCustomer({
         full_name: formFullName.value.trim(),
         mobile_number: normalizeMobile(formMobile.value),
-        commission_rate: parseOptionalNumber(formCommission.value),
+        commission_rate: null,
+        commodity_commissions_toman: buildCommodityCommissionsPayload(),
         min_trade_quantity: parseOptionalNumber(formMinQuantity.value),
         max_trade_quantity: parseOptionalNumber(formMaxQuantity.value),
         max_daily_trades: formDailyTrades.value.trim() ? Number(formDailyTrades.value) : null,
@@ -415,12 +503,14 @@ async function confirmDelete() {
         <dl class="broker-customers__meta">
           <div>
             <dt>کارمزد اختصاصی</dt>
-            <dd>
-              {{
-                customer.commission_rate === null
-                  ? 'پیش‌فرض مجموعه'
-                  : formatPercent(customer.commission_rate)
-              }}
+            <dd data-testid="customer-commission-summary">
+              <span v-if="hasCommodityCommissions(customer)">
+                {{ customerCommissionsSummary(customer) }}
+              </span>
+              <span v-else-if="customer.commission_rate !== null">
+                {{ formatPercent(customer.commission_rate) }}
+              </span>
+              <span v-else>پیش‌فرض مجموعه</span>
             </dd>
           </div>
           <div v-if="customerLimitsSummary(customer)">
@@ -515,20 +605,34 @@ async function confirmDelete() {
             data-testid="customer-mobile"
           />
         </AppFormField>
-        <AppFormField
-          label="کارمزد اختصاصی (درصد)"
-          hint="خالی بگذارید تا کارمزد پیش‌فرض مجموعه اعمال شود."
-        >
-          <AppInput
-            v-model="formCommission"
-            type="number"
-            min="0"
-            max="25"
-            step="0.05"
-            dir="ltr"
-            data-testid="customer-commission"
-          />
-        </AppFormField>
+        <div class="broker-customers__commission" data-testid="customer-commission-section">
+          <h4>کارمزد اختصاصی هر سکه (تومان)</h4>
+          <p class="broker-customers__commission-hint">
+            خالی = پیش‌فرض سکه؛ برای کارمزد صفر عدد ۰ وارد کنید
+          </p>
+          <p
+            v-if="!sortedCommodities.length"
+            class="broker-customers__commission-empty"
+          >
+            ابتدا از تب کالاها، کالاها را همگام‌سازی کنید
+          </p>
+          <div v-else class="broker-customers__commission-grid">
+            <AppFormField
+              v-for="coin in sortedCommodities"
+              :key="coin.commodity_id"
+              :label="coin.display_name || coin.commodity_name || `کالا #${coin.commodity_id}`"
+            >
+              <AppInput
+                dir="ltr"
+                inputmode="numeric"
+                :placeholder="`پیش‌فرض: ${defaultCommissionForCoin(coin).toLocaleString('fa-IR')} تومان`"
+                :model-value="formCommodityCommissions[String(coin.commodity_id)] ?? ''"
+                :data-testid="`customer-commission-${coin.commodity_id}`"
+                @update:model-value="setCommodityCommission(coin.commodity_id, String($event))"
+              />
+            </AppFormField>
+          </div>
+        </div>
         <div class="broker-customers__form-row">
           <AppFormField label="حداقل مقدار معامله">
             <AppInput
@@ -741,6 +845,31 @@ async function confirmDelete() {
   display: flex;
   flex-direction: column;
   gap: 0.9rem;
+}
+
+.broker-customers__commission {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.broker-customers__commission h4 {
+  margin: 0;
+  color: var(--md-sys-color-on-surface);
+  font-size: var(--md-sys-typescale-title-small-size);
+}
+
+.broker-customers__commission-hint,
+.broker-customers__commission-empty {
+  margin: 0;
+  color: var(--md-sys-color-on-surface-variant);
+  font-size: var(--md-sys-typescale-body-small-size);
+}
+
+.broker-customers__commission-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 0.75rem;
 }
 
 .broker-customers__form-row {

@@ -26,6 +26,8 @@ from core.services.broker_storefront_service import (
     _normalize_optional_text,
     _normalize_spread_type,
     normalize_commission_rate,
+    normalize_commodity_commissions_toman,
+    normalize_commission_toman_value,
     normalize_trade_quantity,
     validate_quantity_bounds,
 )
@@ -324,10 +326,13 @@ async def upsert_storefront_commodity(
     manual_sell_price_toman: object = None,
     min_quantity: object = None,
     max_quantity: object = None,
+    default_commission_toman: object = _UNSET,
 ) -> BrokerStorefrontCommodity:
     """Create or update one storefront commodity configuration atomically."""
 
-    await _lock_owned_storefront(db, storefront_id=storefront_id, owner_user_id=owner_user_id)
+    storefront = await _lock_owned_storefront(
+        db, storefront_id=storefront_id, owner_user_id=owner_user_id
+    )
 
     if isinstance(commodity_id, bool) or not isinstance(commodity_id, int) or commodity_id <= 0:
         raise _error("invalid_commodity_id", "شناسه کالا نامعتبر است.")
@@ -407,6 +412,25 @@ async def upsert_storefront_commodity(
         allow_none=True,
     )
     validate_quantity_bounds(normalized_min_quantity, normalized_max_quantity)
+
+    if default_commission_toman is not _UNSET:
+        normalized_default_commission = normalize_commission_toman_value(
+            default_commission_toman,
+            field_label="کمیسیون پیش‌فرض کالا",
+            allow_none=True,
+        )
+        updated_default_map = dict(
+            getattr(storefront, "default_commissions_toman", None) or {}
+        )
+        commodity_key = str(int(commodity_id))
+        if normalized_default_commission is None:
+            updated_default_map.pop(commodity_key, None)
+        else:
+            updated_default_map[commodity_key] = int(normalized_default_commission)
+        storefront.default_commissions_toman = updated_default_map
+        storefront.version_id = (
+            max(int(getattr(storefront, "version_id", 1) or 1), 1) + 1
+        )
 
     stmt = select(BrokerStorefrontCommodity).where(
         BrokerStorefrontCommodity.storefront_id == int(storefront_id),
@@ -490,6 +514,7 @@ async def update_broker_customer(
     customer_id: int,
     full_name: object = _UNSET,
     commission_rate: object = _UNSET,
+    commodity_commissions_toman: object = _UNSET,
     min_trade_quantity: object = _UNSET,
     max_trade_quantity: object = _UNSET,
     max_daily_trades: object = _UNSET,
@@ -518,6 +543,11 @@ async def update_broker_customer(
 
     if commission_rate is not _UNSET:
         customer.commission_rate = normalize_commission_rate(commission_rate, allow_none=True)
+
+    if commodity_commissions_toman is not _UNSET:
+        customer.commodity_commissions_toman = normalize_commodity_commissions_toman(
+            commodity_commissions_toman
+        )
 
     new_min = (
         normalize_trade_quantity(min_trade_quantity, field_name="حداقل مقدار معامله", allow_none=True)
@@ -867,7 +897,7 @@ async def send_broker_chat_reply(
         db,
         storefront_id=storefront_id,
         customer_id=customer_id,
-        lock=mark_read_by_broker,
+        lock=True,
     )
 
     normalized_order_id: int | None = None

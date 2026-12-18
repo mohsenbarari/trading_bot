@@ -731,6 +731,223 @@ class BrokerStorefrontOpsAtomicityTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(db.flush_count, 1)
 
 
+    async def test_upsert_commodity_updates_storefront_default_commission_toman_fresh_dict(self):
+        storefront = make_storefront(default_commissions_toman={"3": 50000}, version_id=4)
+        original_map = storefront.default_commissions_toman
+        commodity = SimpleNamespace(id=9, name="سکه امامی")
+        db = FakeAsyncDB(
+            [
+                FakeExecuteResult(scalar_one_value=storefront),
+                FakeExecuteResult(scalar_one_value=None),
+            ],
+            get_result=commodity,
+        )
+        row = await ops.upsert_storefront_commodity(
+            db,
+            storefront_id=5,
+            owner_user_id=10,
+            commodity_id=9,
+            default_commission_toman="۱۲۰٬۰۰۰",
+        )
+        self.assertIsInstance(row, BrokerStorefrontCommodity)
+        self.assertIsNot(storefront.default_commissions_toman, original_map)
+        self.assertEqual(storefront.default_commissions_toman, {"3": 50000, "9": 120000})
+        self.assertEqual(original_map, {"3": 50000})
+        self.assertEqual(storefront.version_id, 5)
+
+        clear_storefront = make_storefront(default_commissions_toman={"3": 50000}, version_id=2)
+        clear_original = clear_storefront.default_commissions_toman
+        clear_db = FakeAsyncDB(
+            [
+                FakeExecuteResult(scalar_one_value=clear_storefront),
+                FakeExecuteResult(scalar_one_value=None),
+            ],
+            get_result=SimpleNamespace(id=3, name="بهار"),
+        )
+        await ops.upsert_storefront_commodity(
+            clear_db,
+            storefront_id=5,
+            owner_user_id=10,
+            commodity_id=3,
+            default_commission_toman=None,
+        )
+        self.assertIsNot(clear_storefront.default_commissions_toman, clear_original)
+        self.assertEqual(clear_storefront.default_commissions_toman, {})
+        self.assertEqual(clear_original, {"3": 50000})
+        self.assertEqual(clear_storefront.version_id, 3)
+
+    async def test_update_customer_normalizes_commodity_commissions_toman(self):
+        customer = make_customer(commodity_commissions_toman={"9": 1000})
+        db = FakeAsyncDB(
+            [
+                FakeExecuteResult(scalar_one_value=make_storefront()),
+                FakeExecuteResult(scalar_one_value=customer),
+            ]
+        )
+        updated = await ops.update_broker_customer(
+            db,
+            storefront_id=5,
+            owner_user_id=10,
+            customer_id=7,
+            commodity_commissions_toman={"9": "100000", "10": 0, "11": ""},
+        )
+        self.assertEqual(updated.commodity_commissions_toman, {"9": 100000, "10": 0})
+
+        db_empty = FakeAsyncDB(
+            [
+                FakeExecuteResult(scalar_one_value=make_storefront()),
+                FakeExecuteResult(scalar_one_value=customer),
+            ]
+        )
+        cleared = await ops.update_broker_customer(
+            db_empty,
+            storefront_id=5,
+            owner_user_id=10,
+            customer_id=7,
+            commodity_commissions_toman=None,
+        )
+        self.assertEqual(cleared.commodity_commissions_toman, {})
+
+
+
+class BrokerStorefrontChatReplyTests(unittest.IsolatedAsyncioTestCase):
+    def _reply_db(self, *, customer=True, order_id_value=_MISSING):
+        results = [
+            FakeExecuteResult(scalar_one_value=make_storefront()),
+            FakeExecuteResult(
+                scalar_one_value=make_customer() if customer else None
+            ),
+        ]
+        if order_id_value is not _MISSING:
+            results.append(FakeExecuteResult(scalar_one_value=order_id_value))
+        return FakeAsyncDB(results)
+
+    async def test_send_reply_persists_text_message_with_broker_read_flags(self):
+        db = self._reply_db()
+        message = await ops.send_broker_chat_reply(
+            db,
+            storefront_id=5,
+            owner_user_id=10,
+            customer_id=7,
+            text="  پاسخ بنکدار  ",
+        )
+        self.assertEqual(message.sender_role, BrokerChatSenderRole.BROKER)
+        self.assertEqual(message.sender_user_id, 10)
+        self.assertEqual(message.text, "پاسخ بنکدار")
+        self.assertTrue(message.is_read_by_broker)
+        self.assertFalse(message.is_read_by_customer)
+        self.assertIn(message, db.added)
+        self.assertGreaterEqual(db.flush_count, 1)
+
+    async def test_send_reply_persists_receipt_only_message(self):
+        receipt = SimpleNamespace(
+            file_id="receipt-1",
+            file_path="uploads/storefront/receipts/5/7/receipt-1.jpg",
+            mime_type="image/jpeg",
+            size_bytes=1234,
+        )
+        db = self._reply_db()
+        message = await ops.send_broker_chat_reply(
+            db,
+            storefront_id=5,
+            owner_user_id=10,
+            customer_id=7,
+            text=None,
+            receipt_file=receipt,
+        )
+        self.assertIsNone(message.text)
+        self.assertEqual(message.receipt_file_id, "receipt-1")
+        self.assertEqual(message.receipt_mime_type, "image/jpeg")
+        self.assertEqual(message.receipt_size_bytes, 1234)
+        self.assertTrue(message.is_read_by_broker)
+        self.assertFalse(message.is_read_by_customer)
+
+    async def test_send_reply_validates_empty_and_unsafe_text(self):
+        with self.assertRaises(BrokerStorefrontError) as empty_ctx:
+            await ops.send_broker_chat_reply(
+                self._reply_db(),
+                storefront_id=5,
+                owner_user_id=10,
+                customer_id=7,
+                text="   ",
+            )
+        self.assertEqual(empty_ctx.exception.code, "empty_chat_message")
+        self.assertEqual(empty_ctx.exception.status_code, 400)
+
+        with self.assertRaises(BrokerStorefrontError) as unsafe_ctx:
+            await ops.send_broker_chat_reply(
+                self._reply_db(),
+                storefront_id=5,
+                owner_user_id=10,
+                customer_id=7,
+                text="<script>bad</script>",
+            )
+        self.assertEqual(unsafe_ctx.exception.code, "unsafe_chat_text")
+        self.assertEqual(unsafe_ctx.exception.status_code, 400)
+
+        with self.assertRaises(BrokerStorefrontError) as long_ctx:
+            await ops.send_broker_chat_reply(
+                self._reply_db(),
+                storefront_id=5,
+                owner_user_id=10,
+                customer_id=7,
+                text="x" * 1001,
+            )
+        self.assertEqual(long_ctx.exception.code, "chat_text_too_long")
+        self.assertEqual(long_ctx.exception.status_code, 400)
+
+
+
+    async def test_send_reply_missing_customer_is_404(self):
+        with self.assertRaises(BrokerStorefrontError) as ctx:
+            await ops.send_broker_chat_reply(
+                self._reply_db(customer=False),
+                storefront_id=5,
+                owner_user_id=10,
+                customer_id=999,
+                text="سلام",
+            )
+        self.assertEqual(ctx.exception.code, "broker_customer_not_found")
+        self.assertEqual(ctx.exception.status_code, 404)
+
+    async def test_send_reply_validates_related_order_id(self):
+        with self.assertRaises(BrokerStorefrontError) as invalid_ctx:
+            await ops.send_broker_chat_reply(
+                self._reply_db(),
+                storefront_id=5,
+                owner_user_id=10,
+                customer_id=7,
+                text="سلام",
+                related_order_id="33",  # type: ignore[arg-type]
+            )
+        self.assertEqual(invalid_ctx.exception.code, "invalid_related_order")
+        self.assertEqual(invalid_ctx.exception.status_code, 400)
+
+        with self.assertRaises(BrokerStorefrontError) as missing_ctx:
+            await ops.send_broker_chat_reply(
+                self._reply_db(order_id_value=None),
+                storefront_id=5,
+                owner_user_id=10,
+                customer_id=7,
+                text="سلام",
+                related_order_id=33,
+            )
+        self.assertEqual(missing_ctx.exception.code, "related_order_not_found")
+        self.assertEqual(missing_ctx.exception.status_code, 404)
+
+        db = self._reply_db(order_id_value=33)
+        message = await ops.send_broker_chat_reply(
+            db,
+            storefront_id=5,
+            owner_user_id=10,
+            customer_id=7,
+            text="سلام",
+            related_order_id=33,
+        )
+        self.assertEqual(message.related_order_id, 33)
+
+
+
 class BrokerStorefrontCrossTenantIsolationTests(unittest.IsolatedAsyncioTestCase):
     async def test_foreign_storefront_or_order_is_never_mutated(self):
         # Broker A (owner 10) tries to lock Broker B's storefront id -> 404.
@@ -1063,6 +1280,38 @@ class BrokerConsoleRouterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(args[0], 5)
         self.assertEqual(args[1], 10)
         self.assertEqual(args[2], "broker_storefront:order_updated")
+
+    async def test_post_chat_message_uses_real_send_broker_chat_reply(self):
+        db = FakeAsyncDB(
+            [
+                FakeExecuteResult(scalar_one_value=make_customer()),
+                FakeExecuteResult(scalar_one_value=make_storefront()),
+                FakeExecuteResult(scalar_one_value=make_customer()),
+            ]
+        )
+        with patch.object(
+            broker_console,
+            "get_storefront_by_owner",
+            AsyncMock(return_value=make_storefront()),
+        ), patch.object(
+            broker_console,
+            "publish_storefront_realtime_event",
+            MagicMock(),
+        ) as publish_mock:
+            payload = await broker_console.post_chat_message(
+                7,
+                text="پاسخ واقعی",
+                related_order_id=None,
+                receipt=None,
+                current_user=SimpleNamespace(id=10),
+                db=db,
+            )
+        self.assertEqual(payload["sender_role"], "broker")
+        self.assertTrue(payload["is_read_by_broker"])
+        self.assertFalse(payload["is_read_by_customer"])
+        self.assertEqual(payload["text"], "پاسخ واقعی")
+        self.assertEqual(db.commit_count, 1)
+        publish_mock.assert_called_once()
 
     async def test_chat_receipt_upload_is_cleaned_up_when_reply_fails(self):
         stored_receipt = SimpleNamespace(

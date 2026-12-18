@@ -8,6 +8,7 @@ silently producing a loss-making price.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 import math
@@ -628,6 +629,51 @@ def _effective_commission_rate(
     return default_rate if default_rate is not None else Decimal("0.00")
 
 
+def _lookup_commodity_commission_toman(raw_map: object, commodity_id: int) -> int | None:
+    if not isinstance(raw_map, Mapping):
+        return None
+    if isinstance(commodity_id, bool):
+        return None
+    try:
+        commodity_key_int = int(commodity_id)
+    except (TypeError, ValueError):
+        return None
+    for key in (str(commodity_key_int), commodity_key_int):
+        if key in raw_map:
+            value = raw_map[key]
+            if isinstance(value, bool) or value is None:
+                return None
+            try:
+                parsed = int(value)
+            except (TypeError, ValueError):
+                return None
+            if parsed < 0:
+                return None
+            return parsed
+    return None
+
+
+def _effective_commission_for_commodity(
+    storefront: BrokerStorefront,
+    customer: BrokerCustomer | None,
+    commodity_id: int,
+) -> tuple[int, Decimal]:
+    if customer is not None:
+        customer_toman = _lookup_commodity_commission_toman(
+            getattr(customer, "commodity_commissions_toman", None),
+            commodity_id,
+        )
+        if customer_toman is not None:
+            return customer_toman, Decimal("0.00")
+    storefront_toman = _lookup_commodity_commission_toman(
+        getattr(storefront, "default_commissions_toman", None),
+        commodity_id,
+    )
+    if storefront_toman is not None:
+        return storefront_toman, Decimal("0.00")
+    return 0, _effective_commission_rate(storefront, customer)
+
+
 def _effective_quantity_bounds(
     cfg: BrokerStorefrontCommodity,
     customer: BrokerCustomer | None,
@@ -661,7 +707,8 @@ def _compute_quoted_price(
     *,
     cfg: BrokerStorefrontCommodity,
     side: str,
-    commission_rate: Decimal,
+    commission_rate: Decimal = Decimal("0.00"),
+    commission_toman: int = 0,
     reference: dict | None,
 ) -> tuple[int, int] | None:
     """Return (base_reference_toman, quoted_toman) or None when unavailable."""
@@ -681,6 +728,7 @@ def _compute_quoted_price(
                 side=side,
                 spread_value=Decimal("0"),
                 commission_rate=commission_rate,
+                commission_toman=commission_toman,
             )
             return int(base_price), quoted
 
@@ -704,6 +752,7 @@ def _compute_quoted_price(
             spread_type=cfg.spread_type,
             spread_value=spread_value if spread_value is not None else Decimal("0"),
             commission_rate=commission_rate,
+            commission_toman=commission_toman,
         )
         return int(base_reference), quoted
     except (BrokerStorefrontError, ValueError, TypeError):
@@ -744,7 +793,6 @@ async def build_storefront_price_board(
     reference_matrix = await load_live_market_reference_matrix(
         db, commodity_pairs, now=current_time
     )
-    effective_commission = _effective_commission_rate(storefront, customer)
     trading_status = evaluate_storefront_trading_status(storefront, now=current_time)
     calendar = build_settlement_calendar(storefront, now=current_time)
     messages = resolve_customer_messages(storefront, customer=customer, now=current_time)
@@ -780,6 +828,9 @@ async def build_storefront_price_board(
         )
         matrix_entry = reference_matrix.get(commodity_id) or {}
         mode = str(getattr(cfg.pricing_mode, "value", cfg.pricing_mode)).lower()
+        comm_toman, comm_rate = _effective_commission_for_commodity(
+            storefront, customer, commodity_id
+        )
 
         effective_min, effective_max = _effective_quantity_bounds(cfg, customer)
         bounds_valid = not (
@@ -800,13 +851,15 @@ async def build_storefront_price_board(
             buy_quote = _compute_quoted_price(
                 cfg=cfg,
                 side=BrokerOrderSide.BUY.value,
-                commission_rate=effective_commission,
+                commission_rate=comm_rate,
+                commission_toman=comm_toman,
                 reference=reference,
             )
             sell_quote = _compute_quoted_price(
                 cfg=cfg,
                 side=BrokerOrderSide.SELL.value,
-                commission_rate=effective_commission,
+                commission_rate=comm_rate,
+                commission_toman=comm_toman,
                 reference=reference,
             )
             buy_price = buy_quote[1] if buy_quote else None
@@ -1264,17 +1317,21 @@ async def place_customer_order(
             normalized_settlement
         )
 
-    effective_commission = _effective_commission_rate(storefront, customer)
+    comm_toman, comm_rate = _effective_commission_for_commodity(
+        storefront, customer, normalized_commodity_id
+    )
     buy_quote = _compute_quoted_price(
         cfg=cfg,
         side=BrokerOrderSide.BUY.value,
-        commission_rate=effective_commission,
+        commission_rate=comm_rate,
+        commission_toman=comm_toman,
         reference=reference,
     )
     sell_quote = _compute_quoted_price(
         cfg=cfg,
         side=BrokerOrderSide.SELL.value,
-        commission_rate=effective_commission,
+        commission_rate=comm_rate,
+        commission_toman=comm_toman,
         reference=reference,
     )
     if (
@@ -1355,9 +1412,10 @@ async def place_customer_order(
         quantity=normalized_quantity,
         base_reference_price_toman=int(base_reference_price_toman),
         quoted_price_toman=int(quoted_price_toman),
-        commission_rate_snapshot=Decimal(effective_commission).quantize(
+        commission_rate_snapshot=Decimal(comm_rate).quantize(
             Decimal("0.01")
         ),
+        commission_amount_toman_snapshot=int(comm_toman),
         settlement_type=normalized_settlement,
         settlement_label_snapshot=str(settlement_label_snapshot)[:120],
         total_amount_toman=int(total_amount_toman),

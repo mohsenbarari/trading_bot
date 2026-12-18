@@ -146,6 +146,7 @@ function makeStorefront(overrides: Partial<BrokerStorefront> = {}): BrokerStoref
     order_approval_mode: 'manual_approval',
     order_timeout_seconds: 120,
     default_commission_rate: 0,
+    default_commissions_toman: {},
     trading_schedule_enabled: false,
     trading_days: 'sat,sun,mon,tue,wed,thu',
     trading_open_time: null,
@@ -200,6 +201,7 @@ function makeOrder(overrides: Partial<BrokerOrder> = {}): BrokerOrder {
     base_reference_price_toman: 5000000,
     quoted_price_toman: 5010000,
     commission_rate_snapshot: 0.5,
+    commission_amount_toman_snapshot: 0,
     settlement_type: 'cash',
     settlement_label_snapshot: null,
     total_amount_toman: 7515000,
@@ -223,6 +225,7 @@ function makeCustomer(overrides: Partial<BrokerCustomer> = {}): BrokerCustomer {
     mobile_number: '09120000000',
     normalized_mobile_number: '09120000000',
     commission_rate: null,
+    commodity_commissions_toman: {},
     min_trade_quantity: null,
     max_trade_quantity: null,
     max_daily_trades: null,
@@ -232,6 +235,47 @@ function makeCustomer(overrides: Partial<BrokerCustomer> = {}): BrokerCustomer {
     custom_market_header_message: null,
     custom_entry_notice_message: null,
     created_at: new Date().toISOString(),
+    ...overrides,
+  }
+}
+
+function makeCommodityRow(
+  overrides: Partial<{
+    id: number
+    storefront_id: number
+    commodity_id: number
+    commodity_name: string | null
+    display_name: string | null
+    display_order: number
+    is_enabled: boolean
+    pricing_mode: 'auto_market' | 'manual'
+    spread_type: 'fixed_toman' | 'percent'
+    buy_spread_value: number
+    sell_spread_value: number
+    manual_buy_price_toman: number | null
+    manual_sell_price_toman: number | null
+    min_quantity: number | null
+    max_quantity: number | null
+    default_commission_toman: number
+  }> = {},
+) {
+  return {
+    id: 100,
+    storefront_id: 1,
+    commodity_id: 1,
+    commodity_name: 'امام',
+    display_name: null,
+    display_order: 0,
+    is_enabled: true,
+    pricing_mode: 'auto_market' as const,
+    spread_type: 'fixed_toman' as const,
+    buy_spread_value: 0,
+    sell_spread_value: 0,
+    manual_buy_price_toman: null,
+    manual_sell_price_toman: null,
+    min_quantity: null,
+    max_quantity: null,
+    default_commission_toman: 0,
     ...overrides,
   }
 }
@@ -762,6 +806,9 @@ describe('BrokerStorefrontView.vue', () => {
     const wrapper = await mountView()
 
     await selectTab(wrapper, 'برند و تنظیمات')
+    expect(wrapper.get('[data-testid="branding-commission-empty-hint"]').text()).toContain(
+      'ابتدا از تب کالاها',
+    )
     await wrapper.get('[data-testid="brand-name"]').setValue('برند ویرایش‌نشده')
 
     const summary = wrapper.get('[data-testid="trading-open-summary"]')
@@ -1687,5 +1734,333 @@ describe('BrokerStorefrontView.vue', () => {
       }),
     )
   })
+  it('renders per-coin Toman commission inputs in branding, previews values and saves fresh map', async () => {
+    mocks.storefrontGet.mockResolvedValue(
+      makeStorefront({ default_commissions_toman: { '1': 100000, '2': 0 } }),
+    )
+    mocks.commoditiesGet.mockResolvedValue([
+      makeCommodityRow({ commodity_id: 1, commodity_name: 'امام', display_order: 0 }),
+      makeCommodityRow({
+        id: 101,
+        commodity_id: 2,
+        commodity_name: 'بهار',
+        display_order: 1,
+      }),
+    ])
+    mocks.storefrontUpdate.mockResolvedValue(
+      makeStorefront({ default_commissions_toman: { '1': 123456, '2': 250000 } }),
+    )
+
+    const wrapper = await mountView()
+    await selectTab(wrapper, 'برند و تنظیمات')
+
+    expect(wrapper.text()).toContain('کارمزد پیش‌فرض هر سکه (تومان)')
+    const coinOne = wrapper.get('[data-testid="commission-toman-1"]')
+    const coinTwo = wrapper.get('[data-testid="commission-toman-2"]')
+    expect((coinOne.element as HTMLInputElement).value).toBe('100000')
+    expect((coinTwo.element as HTMLInputElement).value).toBe('0')
+    expect(wrapper.get('[data-testid="commission-toman-preview-1"]').text()).toContain(
+      '۱۰۰٬۰۰۰ تومان',
+    )
+
+    await coinOne.setValue('۱۲۳٬۴۵۶')
+    await coinTwo.setValue('250,000')
+    expect(wrapper.get('[data-testid="commission-toman-preview-1"]').text()).toContain(
+      '۱۲۳٬۴۵۶ تومان',
+    )
+
+    await wrapper.get('[data-testid="branding-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(mocks.storefrontUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        default_commission_rate: 0,
+        default_commissions_toman: { '1': 123456, '2': 250000 },
+      }),
+    )
+  })
+
+  it('validates per-coin Toman commission bounds and clears blank entries', async () => {
+    mocks.storefrontGet.mockResolvedValue(
+      makeStorefront({ default_commissions_toman: { '1': 100000 } }),
+    )
+    mocks.commoditiesGet.mockResolvedValue([
+      makeCommodityRow({ commodity_id: 1, commodity_name: 'امام', display_order: 0 }),
+    ])
+    mocks.storefrontUpdate.mockResolvedValue(makeStorefront())
+
+    const wrapper = await mountView()
+    await selectTab(wrapper, 'برند و تنظیمات')
+
+    await wrapper.get('[data-testid="commission-toman-1"]').setValue('1.5')
+    await wrapper.get('[data-testid="branding-submit"]').trigger('click')
+    await flushPromises()
+    expect(mocks.storefrontUpdate).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-testid="branding-commission-error"]').text()).toContain(
+      'عدد صحیح',
+    )
+
+    await wrapper.get('[data-testid="commission-toman-1"]').setValue('500000001')
+    await wrapper.get('[data-testid="branding-submit"]').trigger('click')
+    await flushPromises()
+    expect(mocks.storefrontUpdate).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-testid="branding-commission-error"]').text()).toContain(
+      '۵۰۰٬۰۰۰٬۰۰۰',
+    )
+
+    await wrapper.get('[data-testid="commission-toman-1"]').setValue('')
+    await wrapper.get('[data-testid="branding-submit"]').trigger('click')
+    await flushPromises()
+    expect(mocks.storefrontUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        default_commission_rate: 0,
+        default_commissions_toman: {},
+      }),
+    )
+  })
+
+
+  it('displays and saves per-coin default_commission_toman in the commodities panel', async () => {
+    mocks.storefrontGet.mockResolvedValue(
+      makeStorefront({ default_commissions_toman: { '2': 75000 } }),
+    )
+    mocks.catalog.mockResolvedValue([{ id: 1, name: 'امام' }])
+    mocks.commoditiesGet.mockResolvedValue([
+      makeCommodityRow({
+        commodity_id: 1,
+        commodity_name: 'امام',
+        default_commission_toman: 120000,
+      }),
+      makeCommodityRow({
+        id: 101,
+        commodity_id: 2,
+        commodity_name: 'بهار',
+        display_order: 1,
+        default_commission_toman: undefined as unknown as number,
+      }),
+    ])
+    mocks.commodityUpsert.mockImplementation(
+      async (commodityId: number, payload: Record<string, unknown>) => ({
+        ...makeCommodityRow({ commodity_id: commodityId }),
+        id: commodityId === 1 ? 100 : 101,
+        commodity_name: commodityId === 1 ? 'امام' : 'بهار',
+        display_name: (payload.display_name as string | null) ?? null,
+        display_order: payload.display_order as number,
+        is_enabled: payload.is_enabled as boolean,
+        pricing_mode: payload.pricing_mode as 'auto_market' | 'manual',
+        spread_type: payload.spread_type as 'fixed_toman' | 'percent',
+        buy_spread_value: payload.buy_spread_value as number,
+        sell_spread_value: payload.sell_spread_value as number,
+        manual_buy_price_toman: (payload.manual_buy_price_toman as number | null) ?? null,
+        manual_sell_price_toman: (payload.manual_sell_price_toman as number | null) ?? null,
+        min_quantity: (payload.min_quantity as number | null) ?? null,
+        max_quantity: (payload.max_quantity as number | null) ?? null,
+        default_commission_toman: (payload.default_commission_toman as number) ?? 0,
+      }),
+    )
+
+    const wrapper = await mountView()
+    await selectTab(wrapper, 'کالاها')
+
+    const cards = wrapper.findAll('[data-testid="commodity-card"]')
+    expect(cards).toHaveLength(2)
+    expect(cards[0].get('.broker-commodities__meta').text()).toContain('کارمزد پیش‌فرض')
+    expect(cards[0].get('.broker-commodities__meta').text()).toContain('۱۲۰٬۰۰۰ تومان')
+    expect(cards[1].get('.broker-commodities__meta').text()).toContain('۷۵٬۰۰۰ تومان')
+
+    await cards[0].get('[data-testid="commodity-edit"]').trigger('click')
+    await flushPromises()
+    const commissionInput = wrapper.get('[data-testid="commodity-default-commission"]')
+    expect((commissionInput.element as HTMLInputElement).value).toBe('120000')
+
+    await commissionInput.setValue('1.5')
+    await wrapper.get('[data-testid="commodity-save"]').trigger('click')
+    await flushPromises()
+    expect(mocks.commodityUpsert).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-testid="commodity-form-error"]').text()).toContain('عدد صحیح')
+
+    await wrapper.get('[data-testid="commodity-default-commission"]').setValue('500000001')
+    await wrapper.get('[data-testid="commodity-save"]').trigger('click')
+    await flushPromises()
+    expect(mocks.commodityUpsert).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-testid="commodity-form-error"]').text()).toContain(
+      '۵۰۰٬۰۰۰٬۰۰۰',
+    )
+
+    await wrapper.get('[data-testid="commodity-default-commission"]').setValue('۱۲۳٬۴۵۶')
+    await wrapper.get('[data-testid="commodity-save"]').trigger('click')
+    await flushPromises()
+    expect(mocks.commodityUpsert).toHaveBeenCalledWith(
+      1,
+      expect.objectContaining({ default_commission_toman: 123456 }),
+    )
+    expect(wrapper.get('[data-testid="commodity-card"]').text()).toContain(
+      '۱۲۳٬۴۵۶ تومان',
+    )
+  })
+
+  it('renders Toman order commission snapshots with legacy percent fallback', async () => {
+    mocks.ordersGet.mockResolvedValue([
+      makeOrder({
+        id: 31,
+        order_public_id: 'ORD-31',
+        commission_rate_snapshot: 0,
+        commission_amount_toman_snapshot: 0,
+      }),
+      makeOrder({
+        id: 32,
+        order_public_id: 'ORD-32',
+        commission_rate_snapshot: 0,
+        commission_amount_toman_snapshot: 100000,
+      }),
+      makeOrder({
+        id: 33,
+        order_public_id: 'ORD-33',
+        commission_rate_snapshot: 0.5,
+        commission_amount_toman_snapshot: 0,
+      }),
+    ])
+    const wrapper = await mountView()
+    await selectTab(wrapper, 'سفارش')
+
+    const card31 = wrapper.get('[data-order-id="31"]')
+    const card32 = wrapper.get('[data-order-id="32"]')
+    const card33 = wrapper.get('[data-order-id="33"]')
+    expect(card31.get('[data-testid="order-commission"]').text()).toBe('۰ تومان')
+    expect(card32.get('[data-testid="order-commission"]').text()).toBe('۱۰۰٬۰۰۰ تومان')
+    expect(card33.get('[data-testid="order-commission"]').text()).toContain('٪')
+    expect(card33.get('[data-testid="order-commission"]').text()).not.toContain('تومان')
+  })
+
+
+  it('shows per-coin Toman customer commissions, legacy fallback and saves overrides', async () => {
+    mocks.storefrontGet.mockResolvedValue(
+      makeStorefront({ default_commissions_toman: { '1': 100000, '2': 50000 } }),
+    )
+    mocks.commoditiesGet.mockResolvedValue([
+      makeCommodityRow({ commodity_id: 1, commodity_name: 'امام', display_order: 0 }),
+      makeCommodityRow({
+        id: 101,
+        commodity_id: 2,
+        commodity_name: 'بهار',
+        display_order: 1,
+      }),
+    ])
+    const customer = makeCustomer({
+      id: 7,
+      full_name: 'امیر',
+      commodity_commissions_toman: { '1': 200000, '2': 0 },
+    })
+    const legacyCustomer = makeCustomer({
+      id: 8,
+      full_name: 'سارا',
+      normalized_mobile_number: '09121112233',
+      commission_rate: 1.5,
+      commodity_commissions_toman: {},
+    })
+    mocks.customersGet.mockResolvedValue([customer, legacyCustomer])
+    mocks.customerUpdate.mockResolvedValue({
+      ...customer,
+      commodity_commissions_toman: { '2': 0 },
+    })
+    mocks.customerCreate.mockResolvedValue(
+      makeCustomer({ id: 9, full_name: 'زهرا', normalized_mobile_number: '09127778899' }),
+    )
+
+    const wrapper = await mountView()
+    await selectTab(wrapper, 'مشتریان')
+
+    const cards = wrapper.findAll('[data-testid="customer-card"]')
+    expect(cards).toHaveLength(2)
+    const firstSummary = cards[0].get('[data-testid="customer-commission-summary"]').text()
+    expect(firstSummary).toContain('امام: ۲۰۰٬۰۰۰ تومان')
+    expect(firstSummary).toContain('بهار: ۰ تومان')
+    const legacySummary = cards[1].get('[data-testid="customer-commission-summary"]').text()
+    expect(legacySummary).toContain('٪')
+    expect(legacySummary).not.toContain('تومان')
+
+    await cards[0].get('[data-testid="customer-edit"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('خالی = پیش‌فرض سکه؛ برای کارمزد صفر عدد ۰ وارد کنید')
+    const coinOne = wrapper.get('[data-testid="customer-commission-1"]')
+    const coinTwo = wrapper.get('[data-testid="customer-commission-2"]')
+    expect((coinOne.element as HTMLInputElement).value).toBe('200000')
+    expect((coinTwo.element as HTMLInputElement).value).toBe('0')
+    expect(coinTwo.attributes('placeholder')).toContain('پیش‌فرض: ۵۰٬۰۰۰ تومان')
+
+    await coinOne.setValue('1.5')
+    await wrapper.get('[data-testid="customer-save"]').trigger('click')
+    await flushPromises()
+    expect(mocks.customerUpdate).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-testid="customer-form-error"]').text()).toContain('عدد صحیح')
+
+    await wrapper.get('[data-testid="customer-commission-1"]').setValue('')
+    await wrapper.get('[data-testid="customer-save"]').trigger('click')
+    await flushPromises()
+    expect(mocks.customerUpdate).toHaveBeenCalledWith(
+      7,
+      expect.objectContaining({
+        commission_rate: null,
+        commodity_commissions_toman: { '2': 0 },
+      }),
+    )
+
+    await wrapper.get('[data-testid="add-customer"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="customer-name"]').setValue('زهرا')
+    await wrapper.get('[data-testid="customer-mobile"]').setValue('09127778899')
+    await wrapper.get('[data-testid="customer-commission-1"]').setValue('100000')
+    await wrapper.get('[data-testid="customer-save"]').trigger('click')
+    await flushPromises()
+    expect(mocks.customerCreate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        full_name: 'زهرا',
+        commission_rate: null,
+        commodity_commissions_toman: { '1': 100000 },
+      }),
+    )
+  })
+
+
+  it('collects per-coin Toman commissions in the invite dialog and keeps explicit zero', async () => {
+    mocks.storefrontGet.mockResolvedValue(
+      makeStorefront({ default_commissions_toman: { '1': 100000, '2': 50000 } }),
+    )
+    mocks.commoditiesGet.mockResolvedValue([
+      makeCommodityRow({ commodity_id: 1, commodity_name: 'امام', display_order: 0 }),
+      makeCommodityRow({
+        id: 101,
+        commodity_id: 2,
+        commodity_name: 'بهار',
+        display_order: 1,
+      }),
+    ])
+    mocks.customerCreate.mockResolvedValue(
+      makeCustomer({ id: 7, full_name: 'نگار', normalized_mobile_number: '09124445566' }),
+    )
+    const wrapper = await mountView()
+
+    await wrapper.get('[data-testid="quick-invite-customer"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('کارمزد اختصاصی هر سکه (تومان)')
+    await wrapper.get('[data-testid="invite-customer-name"]').setValue('نگار')
+    await wrapper.get('[data-testid="invite-customer-mobile"]').setValue('09124445566')
+    const coinOne = wrapper.get('[data-testid="invite-customer-commission-1"]')
+    const coinTwo = wrapper.get('[data-testid="invite-customer-commission-2"]')
+    expect(coinTwo.attributes('placeholder')).toContain('پیش‌فرض: ۵۰٬۰۰۰ تومان')
+    await coinOne.setValue('۰')
+    await coinTwo.setValue('150,000')
+    await wrapper.get('[data-testid="invite-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(mocks.customerCreate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        commission_rate: null,
+        commodity_commissions_toman: { '1': 0, '2': 150000 },
+      }),
+    )
+  })
+
+
 })
 

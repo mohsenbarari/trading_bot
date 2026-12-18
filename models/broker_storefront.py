@@ -15,6 +15,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    JSON,
     Numeric,
     String,
     Text,
@@ -149,6 +150,7 @@ class BrokerStorefront(Base):
         default=Decimal("0.00"),
         server_default=sa_text("0.00"),
     )
+    default_commissions_toman = Column(JSON, nullable=True)
     trading_schedule_enabled = Column(
         Boolean,
         nullable=False,
@@ -360,6 +362,7 @@ class BrokerCustomer(Base):
     mobile_number = Column(String(32), nullable=False)
     normalized_mobile_number = Column(String(32), nullable=False, index=True)
     commission_rate = Column(Numeric(5, 2), nullable=True)
+    commodity_commissions_toman = Column(JSON, nullable=True)
     min_trade_quantity = Column(Numeric(12, 3), nullable=True)
     max_trade_quantity = Column(Numeric(12, 3), nullable=True)
     max_daily_trades = Column(Integer, nullable=True)
@@ -430,6 +433,10 @@ class BrokerOrder(Base):
             name="ck_broker_orders_commission_range",
         ),
         CheckConstraint(
+            "commission_amount_toman_snapshot >= 0",
+            name="ck_broker_orders_commission_amount_nonnegative",
+        ),
+        CheckConstraint(
             "version_id >= 1",
             name="ck_broker_orders_version_id_positive",
         ),
@@ -472,6 +479,12 @@ class BrokerOrder(Base):
         nullable=False,
         default=Decimal("0.00"),
         server_default=sa_text("0.00"),
+    )
+    commission_amount_toman_snapshot = Column(
+        BigInteger,
+        nullable=False,
+        default=0,
+        server_default=sa_text("0"),
     )
     settlement_type = Column(
         String(16),

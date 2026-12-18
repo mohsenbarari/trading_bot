@@ -19,22 +19,33 @@ import {
   updateBrokerStorefront,
   uploadStorefrontLogo,
   type BrokerStorefront,
+  type BrokerStorefrontCommodity,
   type StorefrontOrderApprovalMode,
   type StorefrontUpdatePayload,
 } from '../../services/brokerStorefrontApi'
 import { normalizeAsciiDigits } from '../../utils/digits'
 
-const props = defineProps<{
-  mode: 'create' | 'edit'
-  baseDomain: string
-  storefront?: BrokerStorefront | null
-}>()
+const props = withDefaults(
+  defineProps<{
+    mode: 'create' | 'edit'
+    baseDomain: string
+    storefront?: BrokerStorefront | null
+    commodities?: BrokerStorefrontCommodity[]
+    defaultCommissionsToman?: Record<string, number>
+  }>(),
+  {
+    storefront: null,
+    commodities: () => [],
+    defaultCommissionsToman: () => ({}),
+  },
+)
 
 const emit = defineEmits<{
   saved: [storefront: BrokerStorefront]
 }>()
 
 const MAX_LOGO_BYTES = 5 * 1024 * 1024
+const MAX_COMMISSION_TOMAN = 500_000_000
 const LOGO_TYPES = ['image/png', 'image/jpeg', 'image/webp']
 const COLOR_PATTERN = /^#[0-9a-fA-F]{6}$/
 
@@ -119,7 +130,7 @@ const orderApprovalMode = ref<StorefrontOrderApprovalMode>(
   props.storefront?.order_approval_mode ?? 'manual_approval',
 )
 const orderTimeoutSeconds = ref(String(props.storefront?.order_timeout_seconds ?? 60))
-const defaultCommissionRate = ref(String(props.storefront?.default_commission_rate ?? 0))
+const commissionTomanInputs = ref<Record<string, string>>({})
 const scheduleEnabled = ref(Boolean(props.storefront?.trading_schedule_enabled))
 const tradingDays = ref<string[]>(normalizeTradingDayTokens(props.storefront?.trading_days))
 const tradingOpenTime = ref(props.storefront?.trading_open_time ?? '')
@@ -183,13 +194,90 @@ const timeoutError = computed(() => {
   return null
 })
 
+const sortedCommodities = computed(() =>
+  [...(props.commodities ?? [])].sort(
+    (left, right) =>
+      left.display_order - right.display_order || left.id - right.id,
+  ),
+)
+
+function cleanupCommissionInput(rawValue: string): string {
+  return normalizeAsciiDigits(rawValue).replace(/[,،_٬\s]/g, '').trim()
+}
+
+function parseCommissionToman(rawValue: string): { value: number | null; error: string | null } {
+  const cleaned = cleanupCommissionInput(rawValue)
+  if (!cleaned) return { value: null, error: null }
+  if (!/^\d+$/.test(cleaned)) {
+    return { value: null, error: 'مبلغ کمیسیون باید عدد صحیح نامنفی به تومان باشد.' }
+  }
+  const parsed = Number(cleaned)
+  if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > MAX_COMMISSION_TOMAN) {
+    return { value: null, error: 'مبلغ کمیسیون باید بین ۰ تا ۵۰۰٬۰۰۰٬۰۰۰ تومان باشد.' }
+  }
+  return { value: parsed, error: null }
+}
+
 const commissionError = computed(() => {
-  const value = Number(defaultCommissionRate.value)
-  if (!Number.isFinite(value) || value < 0 || value > 25) {
-    return 'کارمزد پیش‌فرض باید بین ۰ تا ۲۵ درصد باشد.'
+  for (const coin of sortedCommodities.value) {
+    const raw = commissionTomanInputs.value[String(coin.commodity_id)] ?? ''
+    const parsed = parseCommissionToman(raw)
+    if (parsed.error) return parsed.error
   }
   return null
 })
+
+function commissionFieldError(commodityId: number): string | null {
+  const raw = commissionTomanInputs.value[String(commodityId)] ?? ''
+  return parseCommissionToman(raw).error
+}
+
+function setCommissionInput(commodityId: number, value: string) {
+  commissionTomanInputs.value = {
+    ...commissionTomanInputs.value,
+    [String(commodityId)]: value,
+  }
+}
+
+function commissionPreview(commodityId: number): string {
+  const raw = commissionTomanInputs.value[String(commodityId)] ?? ''
+  const parsed = parseCommissionToman(raw)
+  if (parsed.error || parsed.value === null) return ''
+  return `${parsed.value.toLocaleString('fa-IR')} تومان`
+}
+
+function syncCommissionInputsFromStorefront(storefront: BrokerStorefront | null | undefined) {
+  const map = storefront?.default_commissions_toman ?? props.defaultCommissionsToman ?? {}
+  const next: Record<string, string> = {}
+  for (const coin of sortedCommodities.value) {
+    const key = String(coin.commodity_id)
+    const value = map[key]
+    next[key] = value === undefined || value === null ? '' : String(value)
+  }
+  commissionTomanInputs.value = next
+}
+
+function ensureCommissionInputs() {
+  const map = props.storefront?.default_commissions_toman ?? props.defaultCommissionsToman ?? {}
+  const current = commissionTomanInputs.value
+  const next: Record<string, string> = { ...current }
+  for (const coin of sortedCommodities.value) {
+    const key = String(coin.commodity_id)
+    if (key in next) continue
+    const value = map[key]
+    next[key] = value === undefined || value === null ? '' : String(value)
+  }
+  commissionTomanInputs.value = next
+}
+
+watch(
+  () => sortedCommodities.value.map((coin) => coin.commodity_id).join(','),
+  () => {
+    ensureCommissionInputs()
+  },
+)
+
+syncCommissionInputsFromStorefront(props.storefront)
 
 const tradingDaysError = computed(() =>
   tradingDays.value.length === 0 ? 'حداقل یک روز مجاز معامله باید انتخاب شود.' : null,
@@ -281,7 +369,7 @@ function syncFromStorefront(storefront: BrokerStorefront | null | undefined) {
   isTradingOpen.value = storefront.is_trading_open
   orderApprovalMode.value = storefront.order_approval_mode
   orderTimeoutSeconds.value = String(storefront.order_timeout_seconds)
-  defaultCommissionRate.value = String(storefront.default_commission_rate)
+  syncCommissionInputsFromStorefront(storefront)
   scheduleEnabled.value = Boolean(storefront.trading_schedule_enabled)
   tradingDays.value = normalizeTradingDayTokens(storefront.trading_days)
   tradingOpenTime.value = storefront.trading_open_time ?? ''
@@ -305,6 +393,12 @@ watch(
     }
     if (prev.is_trading_open !== storefront.is_trading_open) {
       isTradingOpen.value = storefront.is_trading_open
+    }
+    if (
+      JSON.stringify(prev.default_commissions_toman ?? {}) !==
+      JSON.stringify(storefront.default_commissions_toman ?? {})
+    ) {
+      syncCommissionInputsFromStorefront(storefront)
     }
     if (storefront.subdomain_locked && subdomain.value !== storefront.subdomain) {
       subdomain.value = storefront.subdomain
@@ -478,7 +572,22 @@ function buildUpdatePayload(): StorefrontUpdatePayload {
   payload.is_trading_open = isTradingOpen.value
   payload.order_approval_mode = orderApprovalMode.value
   payload.order_timeout_seconds = Number(orderTimeoutSeconds.value) || 60
-  payload.default_commission_rate = Number(defaultCommissionRate.value) || 0
+  if (sortedCommodities.value.length > 0) {
+    const defaultCommissionsToman: Record<string, number> = {
+      ...(props.storefront?.default_commissions_toman ?? {}),
+    }
+    for (const coin of sortedCommodities.value) {
+      const key = String(coin.commodity_id)
+      const parsed = parseCommissionToman(commissionTomanInputs.value[key] ?? '')
+      if (parsed.value !== null) {
+        defaultCommissionsToman[key] = parsed.value
+      } else {
+        delete defaultCommissionsToman[key]
+      }
+    }
+    payload.default_commission_rate = 0
+    payload.default_commissions_toman = defaultCommissionsToman
+  }
   payload.trading_schedule_enabled = scheduleEnabled.value
   payload.trading_days = tradingDays.value.join(',')
   payload.trading_open_time = parseHhmm(tradingOpenTime.value)
@@ -785,22 +894,51 @@ onBeforeUnmount(() => {
           />
         </AppFormField>
 
-        <AppFormField
-          label="کارمزد پیش‌فرض (درصد)"
-          hint="بین ۰ تا ۲۵ درصد؛ برای مشتریانی که کارمزد اختصاصی ندارند."
-          :error="commissionError ?? undefined"
-        >
-          <AppInput
-            type="number"
-            min="0"
-            max="25"
-            step="0.05"
-            dir="ltr"
-            data-testid="commission-rate"
-            :model-value="defaultCommissionRate"
-            @update:model-value="defaultCommissionRate = String($event)"
-          />
-        </AppFormField>
+        <div class="branding-panel__commission" data-testid="branding-commission-section">
+          <h4>کارمزد پیش‌فرض هر سکه (تومان)</h4>
+          <p class="branding-panel__commission-hint">
+            مبلغ ثابت به تومان برای هر سکه؛ مشتریانی که کارمزد اختصاصی ندارند از این مقادیر استفاده می‌کنند.
+          </p>
+          <p
+            v-if="!sortedCommodities.length"
+            class="branding-panel__commission-empty"
+            data-testid="branding-commission-empty-hint"
+          >
+            ابتدا از تب کالاها، کالاها را همگام‌سازی کنید
+          </p>
+          <div v-else class="branding-panel__commission-grid">
+            <AppFormField
+              v-for="coin in sortedCommodities"
+              :key="coin.commodity_id"
+              :label="coin.display_name || coin.commodity_name || `کالا #${coin.commodity_id}`"
+              :error="commissionFieldError(coin.commodity_id) ?? undefined"
+            >
+              <AppInput
+                dir="ltr"
+                inputmode="numeric"
+                placeholder="۰"
+                :model-value="commissionTomanInputs[String(coin.commodity_id)] ?? ''"
+                :data-testid="`commission-toman-${coin.commodity_id}`"
+                @update:model-value="setCommissionInput(coin.commodity_id, String($event))"
+              />
+              <span
+                v-if="commissionPreview(coin.commodity_id)"
+                class="branding-panel__commission-preview"
+                :data-testid="`commission-toman-preview-${coin.commodity_id}`"
+              >
+                {{ commissionPreview(coin.commodity_id) }}
+              </span>
+            </AppFormField>
+          </div>
+          <p
+            v-if="commissionError"
+            class="branding-panel__error"
+            role="alert"
+            data-testid="branding-commission-error"
+          >
+            {{ commissionError }}
+          </p>
+        </div>
       </div>
     </AppSectionCard>
 
@@ -1052,6 +1190,38 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: 1rem;
+}
+
+.branding-panel__commission {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.branding-panel__commission h4 {
+  margin: 0;
+  color: var(--md-sys-color-on-surface);
+  font-size: var(--md-sys-typescale-title-small-size);
+}
+
+.branding-panel__commission-hint,
+.branding-panel__commission-empty {
+  margin: 0;
+  color: var(--md-sys-color-on-surface-variant);
+  font-size: var(--md-sys-typescale-body-small-size);
+}
+
+.branding-panel__commission-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 0.75rem;
+}
+
+.branding-panel__commission-preview {
+  display: block;
+  margin-block-start: 0.25rem;
+  color: var(--md-sys-color-primary);
+  font-size: var(--md-sys-typescale-body-small-size);
 }
 
 .branding-panel__days {

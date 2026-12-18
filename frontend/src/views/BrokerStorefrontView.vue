@@ -34,6 +34,7 @@ import {
   type BrokerEligibility,
   type BrokerOrder,
   type BrokerStorefront,
+  type BrokerStorefrontCommodity,
   type CustomerDeleteResult,
 } from '../services/brokerStorefrontApi'
 import { playNotificationSound, unlockAudioContext } from '../utils/audio'
@@ -57,6 +58,7 @@ const soundEnabled = ref(true)
 const audioPrimed = ref(false)
 const commoditiesTotal = ref(0)
 const commoditiesEnabled = ref(0)
+const storefrontCommodities = ref<BrokerStorefrontCommodity[]>([])
 const customersRefreshVersion = ref(0)
 const autoOpenCommodityCreate = ref(false)
 let landingTabResolved = false
@@ -159,6 +161,7 @@ async function refreshCommoditiesSummary() {
   if (!storefront.value) return
   try {
     const rows = await getStorefrontCommodities()
+    storefrontCommodities.value = rows
     commoditiesTotal.value = rows.length
     commoditiesEnabled.value = rows.filter((row) => row.is_enabled).length
   } catch {
@@ -195,6 +198,7 @@ async function loadStorefrontDashboard(signal: AbortSignal) {
     }
 
     if (commoditiesResult.status === 'fulfilled') {
+      storefrontCommodities.value = commoditiesResult.value
       commoditiesTotal.value = commoditiesResult.value.length
       commoditiesEnabled.value = commoditiesResult.value.filter((row) => row.is_enabled).length
     }
@@ -401,6 +405,12 @@ function handleShareInvite(customer: BrokerCustomer) {
 function handleCommoditiesChanged(counts: { total: number; enabled: number }) {
   commoditiesTotal.value = counts.total
   commoditiesEnabled.value = counts.enabled
+}
+
+function handleCommoditiesLoaded(rows: BrokerStorefrontCommodity[]) {
+  storefrontCommodities.value = rows
+  commoditiesTotal.value = rows.length
+  commoditiesEnabled.value = rows.filter((row) => row.is_enabled).length
 }
 
 function openCommodityCreateFromOrders() {
@@ -729,12 +739,17 @@ onBeforeUnmount(() => {
           <BrokerStorefrontCommoditiesPanel
             v-else-if="activeTab === 'commodities'"
             :auto-open-create="autoOpenCommodityCreate"
+            :default-commissions-toman="storefront.default_commissions_toman"
             @commodities-changed="handleCommoditiesChanged"
+            @commodities-loaded="handleCommoditiesLoaded"
+            @storefront-dirty="refreshStorefront"
             @auto-open-handled="handleAutoOpenHandled"
           />
           <BrokerStorefrontCustomersPanel
             v-else-if="activeTab === 'customers'"
             :refresh-version="customersRefreshVersion"
+            :commodities="storefrontCommodities"
+            :default-commissions-toman="storefront.default_commissions_toman"
             @customers-changed="handleCustomersChanged"
             @subdomain-lock-updated="handleSubdomainLockUpdated"
             @open-chat="handleOpenChat"
@@ -756,6 +771,7 @@ onBeforeUnmount(() => {
             mode="edit"
             :base-domain="baseDomain"
             :storefront="storefront"
+            :commodities="storefrontCommodities"
             @saved="handleStorefrontSaved"
           />
         </div>
@@ -767,6 +783,8 @@ onBeforeUnmount(() => {
         :storefront="storefront"
         :customer="inviteCustomer"
         :just-created="inviteJustCreated"
+        :commodities="storefrontCommodities"
+        :default-commissions-toman="storefront.default_commissions_toman"
         @created="handleInviteCreated"
       />
     </template>

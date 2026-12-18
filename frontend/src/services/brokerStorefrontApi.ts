@@ -95,6 +95,7 @@ export interface BrokerStorefront {
   order_approval_mode: StorefrontOrderApprovalMode
   order_timeout_seconds: number
   default_commission_rate: number
+  default_commissions_toman?: Record<string, number>
   trading_schedule_enabled: boolean
   trading_days: string
   trading_open_time: string | null
@@ -137,6 +138,7 @@ export interface StorefrontUpdatePayload {
   order_approval_mode?: StorefrontOrderApprovalMode
   order_timeout_seconds?: number
   default_commission_rate?: number
+  default_commissions_toman?: Record<string, number | null>
   trading_schedule_enabled?: boolean
   trading_days?: string
   trading_open_time?: string | null
@@ -186,6 +188,7 @@ export interface BrokerStorefrontCommodity {
   manual_sell_price_toman: number | null
   min_quantity: number | null
   max_quantity: number | null
+  default_commission_toman?: number
   live_rows?: BrokerCommodityLiveRow[]
 }
 
@@ -201,6 +204,7 @@ export interface CommodityUpsertPayload {
   manual_sell_price_toman?: number | null
   min_quantity?: number | null
   max_quantity?: number | null
+  default_commission_toman?: number | null
 }
 
 export interface BrokerCustomer {
@@ -210,6 +214,7 @@ export interface BrokerCustomer {
   mobile_number: string
   normalized_mobile_number: string
   commission_rate: number | null
+  commodity_commissions_toman?: Record<string, number>
   min_trade_quantity: number | null
   max_trade_quantity: number | null
   max_daily_trades: number | null
@@ -225,6 +230,7 @@ export interface CustomerCreatePayload {
   full_name: string
   mobile_number: string
   commission_rate?: number | null
+  commodity_commissions_toman?: Record<string, number | null>
   min_trade_quantity?: number | null
   max_trade_quantity?: number | null
   max_daily_trades?: number | null
@@ -236,6 +242,7 @@ export interface CustomerCreatePayload {
 export interface CustomerUpdatePayload {
   full_name?: string
   commission_rate?: number | null
+  commodity_commissions_toman?: Record<string, number | null>
   min_trade_quantity?: number | null
   max_trade_quantity?: number | null
   max_daily_trades?: number | null
@@ -270,6 +277,7 @@ export interface BrokerOrder {
   base_reference_price_toman: number
   quoted_price_toman: number
   commission_rate_snapshot: number
+  commission_amount_toman_snapshot?: number
   settlement_type?: 'cash' | 'tomorrow' | 'day_after'
   settlement_label_snapshot?: string | null
   total_amount_toman: number

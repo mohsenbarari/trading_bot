@@ -2356,8 +2356,9 @@ class ConsoleCommoditySyncTests(unittest.TestCase):
         self.assertEqual(len(result), 1)
         self.assertEqual(result[0]["commodity_id"], 9)
         self.assertEqual(result[0]["live_rows"], live_rows[9])
+        self.assertEqual(result[0]["default_commission_toman"], 0)
         serialized = json.dumps(result, ensure_ascii=False, default=str).lower()
-        self.assertNotIn("commission", serialized)
+        self.assertNotIn("commission_rate", serialized)
         self.assertNotIn("base_reference_price_toman", serialized)
 
 

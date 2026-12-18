@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 import re
@@ -42,6 +43,7 @@ SUBDOMAIN_LOCKED_WITH_CUSTOMERS_MESSAGE = (
 DEFAULT_BRAND_PRIMARY_COLOR = "#8C5A00"
 DEFAULT_STOREFRONT_ROUNDING_TOMAN = Decimal("1000")
 MAX_COMMISSION_RATE_PERCENT = Decimal("25.00")
+MAX_COMMISSION_TOMAN = 500_000_000
 
 ALLOWED_STOREFRONT_OWNER_ROLES = frozenset(
     {
@@ -434,6 +436,103 @@ def normalize_commission_rate(raw_value: object, *, allow_none: bool = True) -> 
     return dec.quantize(Decimal("0.01"))
 
 
+def normalize_commission_toman_value(
+    raw_value: object,
+    *,
+    field_label: str = "مبلغ کمیسیون",
+    allow_none: bool = True,
+) -> int | None:
+    if raw_value is None or (isinstance(raw_value, str) and not raw_value.strip()):
+        return None if allow_none else 0
+    if isinstance(raw_value, bool):
+        raise BrokerCustomerValidationError(
+            code="invalid_commission_toman",
+            detail=f"مقدار «{field_label}» نامعتبر است.",
+        )
+    candidate: object = raw_value
+    if isinstance(raw_value, str):
+        cleaned = normalize_persian_numerals(raw_value.strip())
+        cleaned = (
+            cleaned.replace(",", "")
+            .replace("،", "")
+            .replace("_", "")
+            .replace("٬", "")
+        )
+        candidate = re.sub(r"\s+", "", cleaned)
+    try:
+        dec = _coerce_finite_decimal(candidate, field_label=field_label)
+    except StorefrontPricingError as exc:
+        raise BrokerCustomerValidationError(
+            code="invalid_commission_toman",
+            detail=exc.detail,
+        ) from exc
+    if dec != dec.to_integral_value():
+        raise BrokerCustomerValidationError(
+            code="invalid_commission_toman",
+            detail=f"مقدار «{field_label}» باید عدد صحیح به تومان باشد.",
+        )
+    value = int(dec)
+    if value < 0 or value > MAX_COMMISSION_TOMAN:
+        raise BrokerCustomerValidationError(
+            code="commission_toman_out_of_range",
+            detail=f"مقدار «{field_label}» باید بین ۰ تا ۵۰۰٬۰۰۰٬۰۰۰ تومان باشد.",
+        )
+    return value
+
+
+def normalize_commodity_commissions_toman(raw_value: object) -> dict[str, int]:
+    if raw_value is None:
+        return {}
+    if not isinstance(raw_value, Mapping):
+        raise BrokerCustomerValidationError(
+            code="invalid_commodity_commissions",
+            detail="ساختار کمیسیون سکه‌ها نامعتبر است.",
+        )
+    normalized: dict[str, int] = {}
+    for raw_key, raw_amount in raw_value.items():
+        if isinstance(raw_key, bool):
+            raise BrokerCustomerValidationError(
+                code="invalid_commodity_commissions",
+                detail="شناسه کالا در کمیسیون سکه‌ها نامعتبر است.",
+            )
+        if isinstance(raw_key, str):
+            key_text = normalize_persian_numerals(raw_key.strip())
+            key_text = (
+                key_text.replace(",", "")
+                .replace("،", "")
+                .replace("_", "")
+                .replace("٬", "")
+            )
+            key_text = re.sub(r"\s+", "", key_text)
+            try:
+                commodity_id = int(key_text)
+            except (TypeError, ValueError) as exc:
+                raise BrokerCustomerValidationError(
+                    code="invalid_commodity_commissions",
+                    detail="شناسه کالا در کمیسیون سکه‌ها نامعتبر است.",
+                ) from exc
+        elif isinstance(raw_key, int):
+            commodity_id = raw_key
+        else:
+            raise BrokerCustomerValidationError(
+                code="invalid_commodity_commissions",
+                detail="شناسه کالا در کمیسیون سکه‌ها نامعتبر است.",
+            )
+        if commodity_id <= 0:
+            raise BrokerCustomerValidationError(
+                code="invalid_commodity_commissions",
+                detail="شناسه کالا در کمیسیون سکه‌ها نامعتبر است.",
+            )
+        amount = normalize_commission_toman_value(
+            raw_amount,
+            field_label="مبلغ کمیسیون",
+            allow_none=True,
+        )
+        if amount is not None:
+            normalized[str(int(commodity_id))] = int(amount)
+    return normalized
+
+
 def normalize_trade_quantity(
     raw_value: object,
     *,
@@ -494,6 +593,7 @@ def calculate_storefront_quote_price_toman(
     spread_type: StorefrontSpreadType | str = StorefrontSpreadType.FIXED_TOMAN,
     spread_value: Decimal | int | float | str = Decimal("0"),
     commission_rate: Decimal | int | float | str | None = Decimal("0"),
+    commission_toman: int | Decimal | str | None = 0,
     rounding_unit_toman: Decimal | int = DEFAULT_STOREFRONT_ROUNDING_TOMAN,
 ) -> int:
     """Compute customer-facing buy/sell price in canonical full Toman.
@@ -534,6 +634,16 @@ def calculate_storefront_quote_price_toman(
             detail="نرخ کمیسیون باید بین ۰ تا ۲۵ درصد باشد.",
         )
 
+    try:
+        normalized_commission_toman = normalize_commission_toman_value(
+            commission_toman,
+            field_label="مبلغ کمیسیون",
+            allow_none=True,
+        )
+    except BrokerCustomerValidationError as exc:
+        raise StorefrontPricingError(code=exc.code, detail=exc.detail) from exc
+    comm_toman_int = int(normalized_commission_toman or 0)
+
     unit_dec = _coerce_finite_decimal(rounding_unit_toman, field_label="واحد رندکردن")
     if unit_dec < Decimal("1") or unit_dec != unit_dec.to_integral_value():
         raise StorefrontPricingError(
@@ -546,7 +656,7 @@ def calculate_storefront_quote_price_toman(
         if normalized_spread_type == StorefrontSpreadType.FIXED_TOMAN.value
         else (base_dec * spread_dec / Decimal("100"))
     )
-    commission_delta = base_dec * rate_dec / Decimal("100")
+    commission_delta = Decimal(comm_toman_int) + (base_dec * rate_dec / Decimal("100"))
     total_delta = spread_delta + commission_delta
 
     if normalized_side == BrokerOrderSide.BUY.value:
@@ -771,6 +881,7 @@ async def update_broker_storefront(
     order_approval_mode: object = _UNSET,
     order_timeout_seconds: object = _UNSET,
     default_commission_rate: object = _UNSET,
+    default_commissions_toman: object = _UNSET,
     trading_schedule_enabled: object = _UNSET,
     trading_days: object = _UNSET,
     trading_open_time: object = _UNSET,
@@ -881,6 +992,10 @@ async def update_broker_storefront(
         storefront.default_commission_rate = (
             normalized_default_rate if normalized_default_rate is not None else Decimal("0.00")
         )
+    if default_commissions_toman is not _UNSET:
+        storefront.default_commissions_toman = normalize_commodity_commissions_toman(
+            default_commissions_toman
+        )
 
     if trading_schedule_enabled is not _UNSET:
         if not isinstance(trading_schedule_enabled, bool):
@@ -967,6 +1082,7 @@ async def create_broker_customer(
     full_name: object,
     mobile_number: object,
     commission_rate: object = None,
+    commodity_commissions_toman: object = None,
     min_trade_quantity: object = None,
     max_trade_quantity: object = None,
     max_daily_trades: object = None,
@@ -1000,6 +1116,9 @@ async def create_broker_customer(
 
     normalized_mobile = normalize_iran_mobile_number(mobile_number)
     normalized_rate = normalize_commission_rate(commission_rate, allow_none=True)
+    normalized_commodity_commissions = normalize_commodity_commissions_toman(
+        commodity_commissions_toman
+    )
     min_qty = normalize_trade_quantity(min_trade_quantity, field_name="حداقل مقدار معامله", allow_none=True)
     max_qty = normalize_trade_quantity(max_trade_quantity, field_name="حداکثر مقدار معامله", allow_none=True)
     validate_quantity_bounds(min_qty, max_qty)
@@ -1050,6 +1169,7 @@ async def create_broker_customer(
         mobile_number=normalized_mobile,
         normalized_mobile_number=normalized_mobile,
         commission_rate=normalized_rate,
+        commodity_commissions_toman=normalized_commodity_commissions,
         min_trade_quantity=min_qty,
         max_trade_quantity=max_qty,
         max_daily_trades=normalized_daily_trades,

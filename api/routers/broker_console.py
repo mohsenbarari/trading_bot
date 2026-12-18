@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime
 from decimal import Decimal
 import logging
@@ -114,6 +115,7 @@ class StorefrontResponse(BaseModel):
     order_approval_mode: str
     order_timeout_seconds: int
     default_commission_rate: float
+    default_commissions_toman: dict[str, int] = Field(default_factory=dict)
     trading_schedule_enabled: bool = False
     trading_days: str = "sat,sun,mon,tue,wed,thu"
     trading_open_time: str | None = None
@@ -156,6 +158,7 @@ class StorefrontUpdateRequest(BaseModel):
     order_approval_mode: str | None = None
     order_timeout_seconds: int | None = None
     default_commission_rate: Decimal | None = None
+    default_commissions_toman: dict[str, int | None] | None = None
     trading_schedule_enabled: bool | None = None
     trading_days: str | None = None
     trading_open_time: str | None = None
@@ -181,6 +184,7 @@ class CommodityUpsertRequest(BaseModel):
     manual_sell_price_toman: int | None = None
     min_quantity: Decimal | None = None
     max_quantity: Decimal | None = None
+    default_commission_toman: int | None = None
 
 
 class CommodityLiveRowResponse(BaseModel):
@@ -211,6 +215,7 @@ class CommodityResponse(BaseModel):
     manual_sell_price_toman: int | None = None
     min_quantity: float | None = None
     max_quantity: float | None = None
+    default_commission_toman: int = 0
     live_rows: list[CommodityLiveRowResponse] = Field(default_factory=list)
 
 
@@ -223,6 +228,7 @@ class CustomerCreateRequest(BaseModel):
     full_name: str
     mobile_number: str
     commission_rate: Decimal | None = None
+    commodity_commissions_toman: dict[str, int | None] | None = None
     min_trade_quantity: Decimal | None = None
     max_trade_quantity: Decimal | None = None
     max_daily_trades: int | None = None
@@ -234,6 +240,7 @@ class CustomerCreateRequest(BaseModel):
 class CustomerUpdateRequest(BaseModel):
     full_name: str | None = None
     commission_rate: Decimal | None = None
+    commodity_commissions_toman: dict[str, int | None] | None = None
     min_trade_quantity: Decimal | None = None
     max_trade_quantity: Decimal | None = None
     max_daily_trades: int | None = None
@@ -251,6 +258,7 @@ class CustomerResponse(BaseModel):
     mobile_number: str
     normalized_mobile_number: str
     commission_rate: float | None = None
+    commodity_commissions_toman: dict[str, int] = Field(default_factory=dict)
     min_trade_quantity: float | None = None
     max_trade_quantity: float | None = None
     max_daily_trades: int | None = None
@@ -283,6 +291,7 @@ class OrderResponse(BaseModel):
     base_reference_price_toman: int
     quoted_price_toman: int
     commission_rate_snapshot: float
+    commission_amount_toman_snapshot: int = 0
     settlement_type: str = "cash"
     settlement_label_snapshot: str | None = None
     total_amount_toman: int
@@ -420,6 +429,9 @@ async def _storefront_payload(db: AsyncSession, storefront) -> dict:
         "order_approval_mode": _enum_value(storefront.order_approval_mode),
         "order_timeout_seconds": int(storefront.order_timeout_seconds),
         "default_commission_rate": float(storefront.default_commission_rate or 0),
+        "default_commissions_toman": dict(
+            getattr(storefront, "default_commissions_toman", None) or {}
+        ),
         "trading_schedule_enabled": bool(
             getattr(storefront, "trading_schedule_enabled", False)
         ),
@@ -451,7 +463,32 @@ async def _storefront_payload(db: AsyncSession, storefront) -> dict:
     }
 
 
-def _serialize_commodity(row, live_rows: list[dict] | None = None) -> dict:
+def _default_commission_toman_for(storefront, commodity_id: int) -> int:
+    raw_map = getattr(storefront, "default_commissions_toman", None)
+    if not isinstance(raw_map, Mapping) or isinstance(commodity_id, bool):
+        return 0
+    try:
+        key_int = int(commodity_id)
+    except (TypeError, ValueError):
+        return 0
+    for key in (str(key_int), key_int):
+        if key in raw_map:
+            value = raw_map[key]
+            if isinstance(value, bool) or value is None:
+                return 0
+            try:
+                parsed = int(value)
+            except (TypeError, ValueError):
+                return 0
+            return parsed if parsed >= 0 else 0
+    return 0
+
+
+def _serialize_commodity(
+    row,
+    live_rows: list[dict] | None = None,
+    default_commission_toman: int = 0,
+) -> dict:
     commodity = row.__dict__.get("commodity") if hasattr(row, "__dict__") else getattr(row, "commodity", None)
     return {
         "id": int(row.id),
@@ -469,6 +506,7 @@ def _serialize_commodity(row, live_rows: list[dict] | None = None) -> dict:
         "manual_sell_price_toman": row.manual_sell_price_toman,
         "min_quantity": _decimal_to_float(row.min_quantity),
         "max_quantity": _decimal_to_float(row.max_quantity),
+        "default_commission_toman": int(default_commission_toman or 0),
         "live_rows": list(live_rows or []),
     }
 
@@ -481,6 +519,9 @@ def _serialize_customer(customer) -> dict:
         "mobile_number": customer.mobile_number,
         "normalized_mobile_number": customer.normalized_mobile_number,
         "commission_rate": _decimal_to_float(customer.commission_rate),
+        "commodity_commissions_toman": dict(
+            getattr(customer, "commodity_commissions_toman", None) or {}
+        ),
         "min_trade_quantity": _decimal_to_float(customer.min_trade_quantity),
         "max_trade_quantity": _decimal_to_float(customer.max_trade_quantity),
         "max_daily_trades": customer.max_daily_trades,
@@ -513,6 +554,9 @@ def _serialize_order(order) -> dict:
         "base_reference_price_toman": int(order.base_reference_price_toman),
         "quoted_price_toman": int(order.quoted_price_toman),
         "commission_rate_snapshot": float(order.commission_rate_snapshot or 0),
+        "commission_amount_toman_snapshot": int(
+            getattr(order, "commission_amount_toman_snapshot", 0) or 0
+        ),
         "settlement_type": str(getattr(order, "settlement_type", "cash") or "cash"),
         "settlement_label_snapshot": getattr(order, "settlement_label_snapshot", None),
         "total_amount_toman": int(order.total_amount_toman),
@@ -787,7 +831,11 @@ async def get_storefront_commodities(
     )
     return [
         _serialize_commodity(
-            row, live_rows_by_commodity.get(int(row.commodity_id))
+            row,
+            live_rows_by_commodity.get(int(row.commodity_id)),
+            default_commission_toman=_default_commission_toman_for(
+                storefront, int(row.commodity_id)
+            ),
         )
         for row in rows
     ]
@@ -818,7 +866,11 @@ async def sync_storefront_estimator_commodities(
     _publish_board_updated(int(storefront.id))
     return [
         _serialize_commodity(
-            row, live_rows_by_commodity.get(int(row.commodity_id))
+            row,
+            live_rows_by_commodity.get(int(row.commodity_id)),
+            default_commission_toman=_default_commission_toman_for(
+                storefront, int(row.commodity_id)
+            ),
         )
         for row in rows
     ]
@@ -832,13 +884,16 @@ async def put_storefront_commodity(
     db: AsyncSession = Depends(get_db),
 ):
     storefront = await _require_owned_storefront(db, current_user)
+    payload_data = payload.model_dump()
+    if "default_commission_toman" not in payload.model_dump(exclude_unset=True):
+        payload_data.pop("default_commission_toman", None)
     try:
         row = await upsert_storefront_commodity(
             db,
             storefront_id=int(storefront.id),
             owner_user_id=int(current_user.id),
             commodity_id=commodity_id,
-            **payload.model_dump(),
+            **payload_data,
         )
         await db.commit()
     except BrokerStorefrontError as exc:
@@ -849,7 +904,11 @@ async def put_storefront_commodity(
     )
     _publish_board_updated(int(storefront.id))
     return _serialize_commodity(
-        row, live_rows_by_commodity.get(int(row.commodity_id))
+        row,
+        live_rows_by_commodity.get(int(row.commodity_id)),
+        default_commission_toman=_default_commission_toman_for(
+            storefront, int(row.commodity_id)
+        ),
     )
 
 
