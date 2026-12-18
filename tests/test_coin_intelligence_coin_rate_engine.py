@@ -888,6 +888,151 @@ class CoinRateEngineTests(unittest.TestCase):
         self.assertEqual(len(ledger_rows), recorded)
         self.assertTrue(all(row[0] % 2 == 1 and row[1] == "MAIN_ONLINE" and row[3] == "DAY_AFTER_TOMORROW" for row in ledger_rows))
 
+    def test_melted_carry_survives_weekend_tomorrow_volume_without_limit_drowning(self) -> None:
+        from datetime import timedelta
+        from core.market_intelligence.coin_rate_engine import (
+            EXTENDED_SETTLEMENTS,
+            _causal_melted_carry_rel,
+        )
+
+        # Seed 8 paired TODAY + TOMORROW paper minute bars 48h earlier (~50 bps carry)
+        base_pair = datetime(2026, 8, 2, 10, 0, tzinfo=timezone.utc)
+        for idx in range(8):
+            ts = (base_pair + timedelta(minutes=idx)).isoformat().replace("+00:00", "Z")
+            self.add(
+                f"pair-today-{idx}",
+                instrument="MELTED_GOLD_PRIVATE",
+                price=100_000_000,
+                unit="TOMAN_PER_MESGHAL_750",
+                at=ts,
+                settlement="TODAY",
+                form="PAPER_NORMAL",
+                source_code="PRIVATE_GOLD_PAPER_MINUTE",
+            )
+            self.add(
+                f"pair-tom-{idx}",
+                instrument="MELTED_GOLD_PRIVATE",
+                price=100_500_000,
+                unit="TOMAN_PER_MESGHAL_750",
+                at=ts,
+                settlement="TOMORROW",
+                form="PAPER_NORMAL",
+                source_code="PRIVATE_GOLD_PAPER_MINUTE",
+            )
+
+        # Flood 1,350 TOMORROW-only paper minute rows afterward (exceeding old LIMIT 1200)
+        start_tom = datetime(2026, 8, 3, 11, 30, tzinfo=timezone.utc)
+        for idx in range(1350):
+            ts = (start_tom + timedelta(minutes=idx)).isoformat().replace("+00:00", "Z")
+            self.add(
+                f"flood-tom-{idx}",
+                instrument="MELTED_GOLD_PRIVATE",
+                price=108_000_000,
+                unit="TOMAN_PER_MESGHAL_750",
+                at=ts,
+                settlement="TOMORROW",
+                form="PAPER_NORMAL",
+                source_code="PRIVATE_GOLD_PAPER_MINUTE",
+            )
+        self.connection.commit()
+
+        as_of = start_tom + timedelta(minutes=1350)
+        carry = _causal_melted_carry_rel(self.connection, as_of=as_of)
+        self.assertIsNotNone(carry)
+        self.assertAlmostEqual(float(carry), 0.005, places=4)
+
+        rates = build_coin_rate_estimates(
+            self.connection,
+            as_of_utc=as_of,
+            settlements=EXTENDED_SETTLEMENTS,
+        )
+        by_key = {(r.commodity_code, r.settlement_term): r for r in rates}
+        self.assertLess(
+            by_key[("BAHAR", "CASH")].estimated_project_price,
+            by_key[("BAHAR", "TOMORROW")].estimated_project_price,
+        )
+        self.assertLess(
+            by_key[("BAHAR", "TOMORROW")].estimated_project_price,
+            by_key[("BAHAR", "DAY_AFTER_TOMORROW")].estimated_project_price,
+        )
+
+    def test_day_after_tomorrow_passive_buy_bid_brackets_with_recent_sell_and_avoids_false_inversion(self) -> None:
+        from datetime import timedelta
+        from core.market_intelligence.coin_rate_engine import EXTENDED_SETTLEMENTS
+
+        # Seed paired IMAM TOMORROW/DAY_AFTER_TOMORROW carry earlier in the day
+        for idx, offset in enumerate(("06:00:00Z", "06:30:00Z", "07:00:00Z")):
+            ts = f"2026-08-04T{offset}"
+            self.add(f"b-m-{idx}", instrument="MELTED_GOLD_PRIVATE", price=108_000_000, unit="TOMAN_PER_MESGHAL_750", at=ts, settlement="TOMORROW", form="PAPER_NORMAL")
+            self.add(f"b-ct-{idx}", instrument="COIN_IMAM", price=251_800, unit="PROJECT_THOUSAND_TOMAN", at=ts, settlement="TOMORROW", form="PHYSICAL", event_type="OFFER", side="SELL", source_code="GROUP_2")
+            self.add(f"b-cd-{idx}", instrument="COIN_IMAM", price=252_400, unit="PROJECT_THOUSAND_TOMAN", at=ts, settlement="DAY_AFTER_TOMORROW", form="PHYSICAL", event_type="OFFER", side="SELL", source_code="GROUP_2")
+
+        # Reproduce exact live pattern: fresh TOMORROW trade at 251,800, DAT SELL 20m prior at 253,000, passive DAT BUY 10m prior at 251,500
+        self.add("m-0938", instrument="MELTED_GOLD_PRIVATE", price=108_200_000, unit="TOMAN_PER_MESGHAL_750", at="2026-08-04T09:38:00Z", settlement="TOMORROW", form="PAPER_NORMAL")
+        self.add("m-1002", instrument="MELTED_GOLD_PRIVATE", price=108_100_000, unit="TOMAN_PER_MESGHAL_750", at="2026-08-04T10:02:00Z", settlement="TOMORROW", form="PAPER_NORMAL")
+        self.add("m-now", instrument="MELTED_GOLD_PRIVATE", price=108_100_000, unit="TOMAN_PER_MESGHAL_750", at="2026-08-04T10:09:30Z", settlement="TOMORROW", form="PAPER_NORMAL")
+        self.add("tom-trade", instrument="COIN_IMAM", price=251_800, unit="PROJECT_THOUSAND_TOMAN", at="2026-08-04T10:02:30Z", settlement="TOMORROW", form="PHYSICAL", event_type="TRADE", side="SELL", source_code="GROUP_2")
+        self.add("dat-sell", instrument="COIN_IMAM", price=253_000, unit="PROJECT_THOUSAND_TOMAN", at="2026-08-04T09:22:20Z", settlement="DAY_AFTER_TOMORROW", form="PHYSICAL", event_type="OFFER", side="SELL", source_code="GROUP_2")
+        self.add("dat-buy", instrument="COIN_IMAM", price=251_500, unit="PROJECT_THOUSAND_TOMAN", at="2026-08-04T09:38:15Z", settlement="DAY_AFTER_TOMORROW", form="PHYSICAL", event_type="OFFER", side="BUY", source_code="GROUP_2")
+        self.connection.commit()
+
+        rates = build_coin_rate_estimates(
+            self.connection,
+            as_of_utc="2026-08-04T10:10:00Z",
+            settlements=EXTENDED_SETTLEMENTS,
+        )
+        by_key = {(r.commodity_code, r.settlement_term): r for r in rates}
+        self.assertGreater(
+            by_key[("IMAM", "DAY_AFTER_TOMORROW")].estimated_project_price,
+            by_key[("IMAM", "TOMORROW")].estimated_project_price,
+        )
+
+    def test_day_after_tomorrow_preserves_genuine_confirmed_backwardation(self) -> None:
+        from core.market_intelligence.coin_rate_engine import EXTENDED_SETTLEMENTS
+
+        for idx, offset in enumerate(("06:00:00Z", "06:30:00Z", "07:00:00Z")):
+            ts = f"2026-08-04T{offset}"
+            self.add(f"g-m-{idx}", instrument="MELTED_GOLD_PRIVATE", price=108_000_000, unit="TOMAN_PER_MESGHAL_750", at=ts, settlement="TOMORROW", form="PAPER_NORMAL")
+            self.add(f"g-ct-{idx}", instrument="COIN_IMAM", price=252_000, unit="PROJECT_THOUSAND_TOMAN", at=ts, settlement="TOMORROW", form="PHYSICAL", event_type="TRADE", source_code="GROUP_2")
+            self.add(f"g-cd-{idx}", instrument="COIN_IMAM", price=252_500, unit="PROJECT_THOUSAND_TOMAN", at=ts, settlement="DAY_AFTER_TOMORROW", form="PHYSICAL", event_type="TRADE", source_code="GROUP_2")
+
+        self.add("g-m-pre", instrument="MELTED_GOLD_PRIVATE", price=108_000_000, unit="TOMAN_PER_MESGHAL_750", at="2026-08-04T10:07:30Z", settlement="TOMORROW", form="PAPER_NORMAL")
+        self.add("g-m-now", instrument="MELTED_GOLD_PRIVATE", price=108_000_000, unit="TOMAN_PER_MESGHAL_750", at="2026-08-04T10:09:30Z", settlement="TOMORROW", form="PAPER_NORMAL")
+        self.add("g-tom-trade", instrument="COIN_IMAM", price=252_000, unit="PROJECT_THOUSAND_TOMAN", at="2026-08-04T10:08:00Z", settlement="TOMORROW", form="PHYSICAL", event_type="TRADE", source_code="GROUP_2")
+        self.add("g-dat-real-trade", instrument="COIN_IMAM", price=250_500, unit="PROJECT_THOUSAND_TOMAN", at="2026-08-04T10:08:30Z", settlement="DAY_AFTER_TOMORROW", form="PHYSICAL", event_type="TRADE", source_code="GROUP_2")
+        self.connection.commit()
+
+        rates = build_coin_rate_estimates(
+            self.connection,
+            as_of_utc="2026-08-04T10:10:00Z",
+            settlements=EXTENDED_SETTLEMENTS,
+        )
+        by_key = {(r.commodity_code, r.settlement_term): r for r in rates}
+        self.assertLess(
+            by_key[("IMAM", "DAY_AFTER_TOMORROW")].estimated_project_price,
+            by_key[("IMAM", "TOMORROW")].estimated_project_price,
+        )
+
+    def test_sidecar_melted_input_uses_active_bridged_price_not_days_old_physical_row(self) -> None:
+        from core.market_intelligence.estimator_snapshot_runtime import publish_extended_estimator_rates_sidecar
+
+        # Old 48h DAY_AFTER_TOMORROW physical row that must NOT show as the active melted_input price
+        self.add("old-dat-phys", instrument="MELTED_GOLD_PRIVATE", price=109_300_000, unit="TOMAN_PER_MESGHAL_750", at="2026-08-02T10:00:00Z", settlement="DAY_AFTER_TOMORROW", form="PHYSICAL")
+        self.add("fresh-tom-paper", instrument="MELTED_GOLD_PRIVATE", price=108_100_000, unit="TOMAN_PER_MESGHAL_750", at="2026-08-04T10:09:30Z", settlement="TOMORROW", form="PAPER_NORMAL", source_code="PRIVATE_GOLD_PAPER_MINUTE", event_type="QUOTE")
+        self.add("fresh-coin", instrument="COIN_IMAM", price=251_800, unit="PROJECT_THOUSAND_TOMAN", at="2026-08-04T10:09:00Z", settlement="TOMORROW", form="PHYSICAL", event_type="TRADE", source_code="GROUP_2")
+        self.connection.commit()
+
+        payload = publish_extended_estimator_rates_sidecar(
+            market_store_path=Path(self.tempdir.name) / "market.sqlite3",
+            output_path=Path(self.tempdir.name) / "extended-estimator-rates.json",
+            as_of_utc=datetime(2026, 8, 4, 10, 10, tzinfo=timezone.utc),
+            snapshot_version=88,
+            feed_mode="PRIVATE_PRIMARY",
+        )
+        self.assertAlmostEqual(float(payload["melted_input"]["point_price"]), 108_100_000.0, delta=1000.0)
+        self.assertEqual(payload["melted_input"]["sample_count"], 0)
+        self.assertEqual(payload["melted_input"]["underlying_source"], "PRIVATE_PAPER_TOMORROW_DAY_AFTER_BRIDGE")
+
 
 if __name__ == "__main__":
     unittest.main()

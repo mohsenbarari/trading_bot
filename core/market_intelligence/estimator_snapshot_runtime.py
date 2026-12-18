@@ -795,7 +795,11 @@ def publish_extended_estimator_rates_sidecar(
 ) -> dict[str, Any]:
     """Publish the non-binding DAY_AFTER_TOMORROW companion rates sidecar."""
 
-    from .coin_rate_engine import COIN_RATE_ENGINE_VERSION, build_coin_rate_estimates
+    from .coin_rate_engine import (
+        COIN_RATE_ENGINE_VERSION,
+        _melted_point,
+        build_coin_rate_estimates,
+    )
     from .private_pipeline_foundation import atomic_json_write
 
     as_of = _utc(as_of_utc)
@@ -861,23 +865,7 @@ def publish_extended_estimator_rates_sidecar(
                     "market_regime": _estimator_market_regime(est.market_regime),
                 }
             )
-        melted_row = market.execute(
-            """
-            SELECT event_time_utc, available_at_utc, price_num, source_code, settlement_term, trade_form
-            FROM market_observations
-            WHERE instrument = 'MELTED_GOLD_PRIVATE'
-              AND settlement_term = 'DAY_AFTER_TOMORROW'
-              AND trade_form = 'PHYSICAL'
-              AND quality_state = 'ELIGIBLE'
-              AND is_conditional = 0
-              AND price_unit = 'TOMAN_PER_MESGHAL_750'
-              AND event_time_utc <= ?
-              AND available_at_utc <= ?
-            ORDER BY event_time_utc DESC, id DESC
-            LIMIT 1
-            """,
-            (as_of_iso, as_of_iso),
-        ).fetchone()
+        melted_pt = _melted_point(market, as_of=as_of, settlement="DAY_AFTER_TOMORROW")
         melted_count = int(
             market.execute(
                 """
@@ -906,9 +894,19 @@ def publish_extended_estimator_rates_sidecar(
 
     melted_point_price: float | None = None
     melted_event_utc: str | None = None
-    if melted_row is not None:
-        melted_point_price = float(melted_row["price_num"])
-        melted_event_utc = str(melted_row["event_time_utc"])
+    if melted_pt.value_project is not None:
+        melted_point_price = round(float(melted_pt.value_project) * 1000.0, 2)
+    if melted_pt.age_seconds is not None:
+        melted_event_utc = (
+            (as_of - timedelta(seconds=float(melted_pt.age_seconds)))
+            .replace(microsecond=0)
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+    if melted_pt.source_kind is not None:
+        representative_source = melted_pt.source_kind
+    if melted_pt.age_seconds is not None:
+        representative_age = float(melted_pt.age_seconds)
 
     payload: dict[str, Any] = {
         "schema_version": EXTENDED_ESTIMATOR_RATES_SCHEMA,

@@ -81,25 +81,25 @@ _RECENT_TRADE_HALF_LIFE_SECONDS = 120.0
 _ONE_SIDED_HALF_SPREAD_REL = 0.0007
 _ONE_SIDED_HALF_SPREAD_REL_BY_BOOK: dict[tuple[str, str], float] = {
     ("IMAM", "TOMORROW"): 0.0005,
-    ("IMAM", "DAY_AFTER_TOMORROW"): 0.0005,
+    ("IMAM", "DAY_AFTER_TOMORROW"): 0.0012,
     ("IMAM", "CASH"): 0.0007,
     ("BAHAR", "TOMORROW"): 0.0007,
-    ("BAHAR", "DAY_AFTER_TOMORROW"): 0.0007,
+    ("BAHAR", "DAY_AFTER_TOMORROW"): 0.0012,
     ("BAHAR", "CASH"): 0.0009,
     ("HALF_BAHAR", "TOMORROW"): 0.0007,
-    ("HALF_BAHAR", "DAY_AFTER_TOMORROW"): 0.0007,
+    ("HALF_BAHAR", "DAY_AFTER_TOMORROW"): 0.0012,
     ("HALF_BAHAR", "CASH"): 0.0009,
     ("QUARTER_BAHAR", "TOMORROW"): 0.0008,
-    ("QUARTER_BAHAR", "DAY_AFTER_TOMORROW"): 0.0008,
+    ("QUARTER_BAHAR", "DAY_AFTER_TOMORROW"): 0.0014,
     ("QUARTER_BAHAR", "CASH"): 0.0010,
     ("HALF_LOW_DATE", "TOMORROW"): 0.0007,
-    ("HALF_LOW_DATE", "DAY_AFTER_TOMORROW"): 0.0007,
+    ("HALF_LOW_DATE", "DAY_AFTER_TOMORROW"): 0.0012,
     ("HALF_LOW_DATE", "CASH"): 0.0009,
     ("QUARTER_LOW_DATE", "TOMORROW"): 0.0007,
-    ("QUARTER_LOW_DATE", "DAY_AFTER_TOMORROW"): 0.0007,
+    ("QUARTER_LOW_DATE", "DAY_AFTER_TOMORROW"): 0.0012,
     ("QUARTER_LOW_DATE", "CASH"): 0.0009,
     ("ONE_GRAM", "TOMORROW"): 0.0140,
-    ("ONE_GRAM", "DAY_AFTER_TOMORROW"): 0.0140,
+    ("ONE_GRAM", "DAY_AFTER_TOMORROW"): 0.0160,
     ("ONE_GRAM", "CASH"): 0.0160,
 }
 _CROSS_COIN_BETA: dict[str, float] = {
@@ -1071,6 +1071,35 @@ def _synthesize_anchor_book(
             return imb * ask_est + (1.0 - imb) * bid_est, primary
         return 0.5 * (bid_est + ask_est), primary
 
+    if settlement == "DAY_AFTER_TOMORROW" and ((buys and not sells) or (sells and not buys)):
+        # In thin DAY_AFTER_TOMORROW books, a single new BUY bid often arrives
+        # minutes after an active SELL offer. Bracket against opposite-side
+        # offers in the accepted cluster before treating the book as one-sided.
+        bracket_window = 3600.0
+        opp_side = "SELL" if buys else "BUY"
+        opp_offers = [
+            c
+            for c in accepted
+            if c.event_type != "TRADE"
+            and c.side == opp_side
+            and 0.0 <= (newest_time - c.anchor_time).total_seconds() <= bracket_window
+        ]
+        if opp_offers:
+            pair_buys = buys if buys else opp_offers
+            pair_sells = opp_offers if buys else sells
+            bid_est, _ = _weighted_implied(
+                pair_buys,
+                reference_time=newest_time,
+                half_life_seconds=900.0,
+            )
+            ask_est, _ = _weighted_implied(
+                pair_sells,
+                reference_time=newest_time,
+                half_life_seconds=900.0,
+            )
+            if bid_est <= ask_est and (ask_est - bid_est) / ask_est <= 0.025:
+                return 0.5 * (bid_est + ask_est), primary
+
     if buys and not sells and all(c.source_code in {"GROUP_1", "GROUP_2"} for c in buys):
         bid_est, _ = _weighted_implied(
             buys,
@@ -1168,15 +1197,20 @@ def _causal_melted_carry_rel(
 ) -> float | None:
     """Return causal median TOMORROW/TODAY spread for private normal-paper melted."""
 
-    earliest = as_of - timedelta(hours=72)
-    rows = connection.execute(
+    earliest = as_of - timedelta(hours=168)
+    as_of_iso = _iso(as_of)
+    known_iso = _iso(knowledge_as_of or as_of).replace("Z", ".000000Z")
+    earliest_iso = _iso(earliest)
+    # Query sparser TODAY bars first so high-volume TOMORROW traffic over weekends
+    # does not truncate recent TODAY/TOMORROW pairs out of a single LIMIT window.
+    today_rows = connection.execute(
         """
-        SELECT settlement_term, substr(event_time_utc, 1, 16) AS minute_key, price_num
+        SELECT substr(event_time_utc, 1, 16) AS minute_key, event_time_utc, price_num
         FROM market_observations
         WHERE instrument = 'MELTED_GOLD_PRIVATE'
           AND source_code = 'PRIVATE_GOLD_PAPER_MINUTE'
           AND trade_form = 'PAPER_NORMAL'
-          AND settlement_term IN ('TODAY', 'TOMORROW')
+          AND settlement_term = 'TODAY'
           AND quality_state = 'ELIGIBLE'
           AND is_conditional = 0
           AND price_unit = 'TOMAN_PER_MESGHAL_750'
@@ -1187,30 +1221,138 @@ def _causal_melted_carry_rel(
                     ELSE inserted_at_utc END) <= ?
           AND event_time_utc >= ?
         ORDER BY event_time_utc DESC
-        LIMIT 1200
+        LIMIT 400
         """,
-        (
-            _iso(as_of),
-            _iso(as_of),
-            _iso(knowledge_as_of or as_of).replace("Z", ".000000Z"),
-            _iso(earliest),
-        ),
+        (as_of_iso, as_of_iso, known_iso, earliest_iso),
     ).fetchall()
-    by_minute: dict[str, dict[str, float]] = {}
-    for row in rows:
+    today_by_minute: dict[str, float] = {}
+    parsed_times: list[datetime] = []
+    for row in today_rows:
         canonical = _canonical_mesghal_toman(float(row["price_num"]))
         if canonical is None:
             continue
-        bucket = by_minute.setdefault(str(row["minute_key"]), {})
-        bucket[str(row["settlement_term"])] = canonical
+        today_by_minute[str(row["minute_key"])] = canonical
+        parsed_times.append(_utc(str(row["event_time_utc"]), name="carry_today_ts"))
+    if len(today_by_minute) < 5 or not parsed_times:
+        return None
+    span_start = min(parsed_times) - timedelta(minutes=2)
+    span_end = min(as_of, max(parsed_times) + timedelta(minutes=2))
+    tomorrow_rows = connection.execute(
+        """
+        SELECT substr(event_time_utc, 1, 16) AS minute_key, price_num
+        FROM market_observations
+        WHERE instrument = 'MELTED_GOLD_PRIVATE'
+          AND source_code = 'PRIVATE_GOLD_PAPER_MINUTE'
+          AND trade_form = 'PAPER_NORMAL'
+          AND settlement_term = 'TOMORROW'
+          AND quality_state = 'ELIGIBLE'
+          AND is_conditional = 0
+          AND price_unit = 'TOMAN_PER_MESGHAL_750'
+          AND event_time_utc <= ?
+          AND available_at_utc <= ?
+          AND (CASE WHEN instr(inserted_at_utc, '.')=0
+                    THEN replace(inserted_at_utc, 'Z', '.000000Z')
+                    ELSE inserted_at_utc END) <= ?
+          AND event_time_utc >= ?
+        """,
+        (_iso(span_end), as_of_iso, known_iso, _iso(span_start)),
+    ).fetchall()
+    tomorrow_by_minute: dict[str, float] = {}
+    for row in tomorrow_rows:
+        canonical = _canonical_mesghal_toman(float(row["price_num"]))
+        if canonical is not None:
+            tomorrow_by_minute[str(row["minute_key"])] = canonical
     spreads = [
-        pair["TOMORROW"] / pair["TODAY"] - 1.0
-        for pair in by_minute.values()
-        if "TOMORROW" in pair and "TODAY" in pair and pair["TODAY"] > 0
+        tomorrow_by_minute[mk] / today_val - 1.0
+        for mk, today_val in today_by_minute.items()
+        if mk in tomorrow_by_minute and today_val > 0
     ]
     if len(spreads) < 5:
         return None
     return max(0.0, min(0.015, float(median(spreads))))
+
+
+def _paired_coin_tomorrow_spreads(
+    connection: sqlite3.Connection,
+    *,
+    instrument: str,
+    sparse_terms: tuple[str, ...],
+    as_of: datetime,
+    knowledge_as_of: datetime | None = None,
+    hours: int = 168,
+) -> list[float]:
+    """Pair sparser coin settlement rows against TOMORROW without LIMIT drowning."""
+
+    as_of_iso = _iso(as_of)
+    known_iso = _iso(knowledge_as_of or as_of).replace("Z", ".000000Z")
+    earliest_iso = _iso(as_of - timedelta(hours=hours))
+    placeholders = ",".join("?" for _ in sparse_terms)
+    sparse_rows = connection.execute(
+        f"""
+        SELECT event_time_utc, substr(event_time_utc, 1, 15) AS bucket_10m, price_num
+        FROM market_observations
+        WHERE instrument = ?
+          AND settlement_term IN ({placeholders})
+          AND trade_form = 'PHYSICAL'
+          AND event_type IN ('TRADE', 'OFFER')
+          AND quality_state = 'ELIGIBLE'
+          AND is_conditional = 0
+          AND price_unit = 'PROJECT_THOUSAND_TOMAN'
+          AND event_time_utc <= ?
+          AND available_at_utc <= ?
+          AND (CASE WHEN instr(inserted_at_utc, '.')=0
+                    THEN replace(inserted_at_utc, 'Z', '.000000Z')
+                    ELSE inserted_at_utc END) <= ?
+          AND event_time_utc >= ?
+        ORDER BY event_time_utc DESC
+        LIMIT 300
+        """,
+        (instrument, *sparse_terms, as_of_iso, as_of_iso, known_iso, earliest_iso),
+    ).fetchall()
+    grouped: dict[str, dict[str, list[float]]] = {}
+    sparse_times: list[datetime] = []
+    for row in sparse_rows:
+        px = float(row["price_num"])
+        if px <= 0:
+            continue
+        grouped.setdefault(str(row["bucket_10m"]), {"SPARSE": [], "TOMORROW": []})["SPARSE"].append(px)
+        sparse_times.append(_utc(str(row["event_time_utc"]), name="carry_coin_ts"))
+    if not sparse_times:
+        return []
+    span_start = min(sparse_times) - timedelta(minutes=10)
+    span_end = min(as_of, max(sparse_times) + timedelta(minutes=10))
+    tom_rows = connection.execute(
+        """
+        SELECT substr(event_time_utc, 1, 15) AS bucket_10m, price_num
+        FROM market_observations
+        WHERE instrument = ?
+          AND settlement_term = 'TOMORROW'
+          AND trade_form = 'PHYSICAL'
+          AND event_type IN ('TRADE', 'OFFER')
+          AND quality_state = 'ELIGIBLE'
+          AND is_conditional = 0
+          AND price_unit = 'PROJECT_THOUSAND_TOMAN'
+          AND event_time_utc <= ?
+          AND available_at_utc <= ?
+          AND (CASE WHEN instr(inserted_at_utc, '.')=0
+                    THEN replace(inserted_at_utc, 'Z', '.000000Z')
+                    ELSE inserted_at_utc END) <= ?
+          AND event_time_utc >= ?
+        """,
+        (instrument, _iso(span_end), as_of_iso, known_iso, _iso(span_start)),
+    ).fetchall()
+    for row in tom_rows:
+        px = float(row["price_num"])
+        bucket = grouped.get(str(row["bucket_10m"]))
+        if px > 0 and bucket is not None:
+            bucket["TOMORROW"].append(px)
+    return [
+        (float(median(pair["SPARSE"])) / float(median(pair["TOMORROW"])) - 1.0)
+        if "DAY_AFTER_TOMORROW" in sparse_terms
+        else (float(median(pair["TOMORROW"])) / float(median(pair["SPARSE"])) - 1.0)
+        for pair in grouped.values()
+        if pair["SPARSE"] and pair["TOMORROW"]
+    ]
 
 
 def _causal_coin_carry_rel(
@@ -1222,57 +1364,25 @@ def _causal_coin_carry_rel(
 ) -> float | None:
     """Return causal median TOMORROW/CASH coin carry spread with IMAM shrinkage."""
 
-    earliest = as_of - timedelta(hours=96)
-    as_of_iso = _iso(as_of)
-    known_iso = _iso(knowledge_as_of or as_of).replace("Z", ".000000Z")
-    earliest_iso = _iso(earliest)
-
-    def _paired_spreads(instrument: str) -> list[float]:
-        rows = connection.execute(
-            """
-            SELECT settlement_term, substr(event_time_utc, 1, 15) AS bucket_10m, price_num
-            FROM market_observations
-            WHERE instrument = ?
-              AND settlement_term IN ('CASH', 'TODAY', 'TOMORROW')
-              AND trade_form = 'PHYSICAL'
-              AND event_type IN ('TRADE', 'OFFER')
-              AND quality_state = 'ELIGIBLE'
-              AND is_conditional = 0
-              AND price_unit = 'PROJECT_THOUSAND_TOMAN'
-              AND event_time_utc <= ?
-              AND available_at_utc <= ?
-              AND (CASE WHEN instr(inserted_at_utc, '.')=0
-                        THEN replace(inserted_at_utc, 'Z', '.000000Z')
-                        ELSE inserted_at_utc END) <= ?
-              AND event_time_utc >= ?
-            ORDER BY event_time_utc DESC
-            LIMIT 600
-            """,
-            (instrument, as_of_iso, as_of_iso, known_iso, earliest_iso),
-        ).fetchall()
-        grouped: dict[str, dict[str, list[float]]] = {}
-        for row in rows:
-            px = float(row["price_num"])
-            if px <= 0:
-                continue
-            st = "CASH" if str(row["settlement_term"]) == "TODAY" else str(row["settlement_term"])
-            grouped.setdefault(str(row["bucket_10m"]), {"CASH": [], "TOMORROW": []})[st].append(px)
-        out: list[float] = []
-        for pair in grouped.values():
-            if pair["CASH"] and pair["TOMORROW"]:
-                cash_mid = float(median(pair["CASH"]))
-                tom_mid = float(median(pair["TOMORROW"]))
-                if cash_mid > 0:
-                    out.append(tom_mid / cash_mid - 1.0)
-        return out
-
-    imam_spreads = _paired_spreads("COIN_IMAM")
+    imam_spreads = _paired_coin_tomorrow_spreads(
+        connection,
+        instrument="COIN_IMAM",
+        sparse_terms=("CASH", "TODAY"),
+        as_of=as_of,
+        knowledge_as_of=knowledge_as_of,
+    )
     if len(imam_spreads) < 3:
         return None
     base_carry = max(0.0, min(0.025, float(median(imam_spreads))))
     if code == "IMAM":
         return base_carry
-    coin_spreads = _paired_spreads("COIN_" + code)
+    coin_spreads = _paired_coin_tomorrow_spreads(
+        connection,
+        instrument="COIN_" + code,
+        sparse_terms=("CASH", "TODAY"),
+        as_of=as_of,
+        knowledge_as_of=knowledge_as_of,
+    )
     if len(coin_spreads) < 3:
         return base_carry
     coin_carry = max(0.0, min(0.025, float(median(coin_spreads))))
@@ -1289,15 +1399,17 @@ def _causal_melted_day_after_carry_rel(
 ) -> float | None:
     """Return causal median DAY_AFTER_TOMORROW/TOMORROW melted carry spread."""
 
-    earliest = as_of - timedelta(hours=72)
-    rows = connection.execute(
+    earliest = as_of - timedelta(hours=168)
+    as_of_iso = _iso(as_of)
+    known_iso = _iso(knowledge_as_of or as_of).replace("Z", ".000000Z")
+    earliest_iso = _iso(earliest)
+    dat_rows = connection.execute(
         """
-        SELECT settlement_term, trade_form,
-               substr(event_time_utc, 1, 15) AS bucket_10m, price_num
+        SELECT event_time_utc, substr(event_time_utc, 1, 15) AS bucket_10m, price_num
         FROM market_observations
         WHERE instrument = 'MELTED_GOLD_PRIVATE'
-          AND settlement_term IN ('TOMORROW', 'DAY_AFTER_TOMORROW')
-          AND trade_form IN ('PHYSICAL', 'PAPER_NORMAL')
+          AND settlement_term = 'DAY_AFTER_TOMORROW'
+          AND trade_form = 'PHYSICAL'
           AND quality_state = 'ELIGIBLE'
           AND is_conditional = 0
           AND price_unit = 'TOMAN_PER_MESGHAL_750'
@@ -1308,26 +1420,47 @@ def _causal_melted_day_after_carry_rel(
                     ELSE inserted_at_utc END) <= ?
           AND event_time_utc >= ?
         ORDER BY event_time_utc DESC
-        LIMIT 1600
+        LIMIT 400
         """,
-        (
-            _iso(as_of),
-            _iso(as_of),
-            _iso(knowledge_as_of or as_of).replace("Z", ".000000Z"),
-            _iso(earliest),
-        ),
+        (as_of_iso, as_of_iso, known_iso, earliest_iso),
     ).fetchall()
     grouped: dict[str, dict[str, list[float]]] = {}
-    for row in rows:
+    dat_times: list[datetime] = []
+    for row in dat_rows:
         canonical = _canonical_mesghal_toman(float(row["price_num"]))
         if canonical is None:
             continue
-        term = str(row["settlement_term"])
-        form = str(row["trade_form"])
-        if term == "DAY_AFTER_TOMORROW" and form != "PHYSICAL":
-            continue
-        slot = f"{form}:{term}"
-        grouped.setdefault(str(row["bucket_10m"]), {}).setdefault(slot, []).append(canonical)
+        grouped.setdefault(str(row["bucket_10m"]), {}).setdefault(
+            "PHYSICAL:DAY_AFTER_TOMORROW", []
+        ).append(canonical)
+        dat_times.append(_utc(str(row["event_time_utc"]), name="carry_dat_ts"))
+    if dat_times:
+        span_start = min(dat_times) - timedelta(minutes=10)
+        span_end = min(as_of, max(dat_times) + timedelta(minutes=10))
+        tom_rows = connection.execute(
+            """
+            SELECT trade_form, substr(event_time_utc, 1, 15) AS bucket_10m, price_num
+            FROM market_observations
+            WHERE instrument = 'MELTED_GOLD_PRIVATE'
+              AND settlement_term = 'TOMORROW'
+              AND trade_form IN ('PHYSICAL', 'PAPER_NORMAL')
+              AND quality_state = 'ELIGIBLE'
+              AND is_conditional = 0
+              AND price_unit = 'TOMAN_PER_MESGHAL_750'
+              AND event_time_utc <= ?
+              AND available_at_utc <= ?
+              AND (CASE WHEN instr(inserted_at_utc, '.')=0
+                        THEN replace(inserted_at_utc, 'Z', '.000000Z')
+                        ELSE inserted_at_utc END) <= ?
+              AND event_time_utc >= ?
+            """,
+            (_iso(span_end), as_of_iso, known_iso, _iso(span_start)),
+        ).fetchall()
+        for row in tom_rows:
+            canonical = _canonical_mesghal_toman(float(row["price_num"]))
+            bucket = grouped.get(str(row["bucket_10m"]))
+            if canonical is not None and bucket is not None:
+                bucket.setdefault(f"{row['trade_form']}:TOMORROW", []).append(canonical)
     phys_spreads: list[float] = []
     paper_spreads: list[float] = []
     for bucket in grouped.values():
@@ -1350,7 +1483,7 @@ def _causal_melted_day_after_carry_rel(
     if len(paper_spreads) >= 3:
         return max(0.0, min(0.015, float(median(paper_spreads))))
     if fallback_carry is not None:
-        return max(0.0, min(0.015, float(fallback_carry)))
+        return max(0.0, min(0.015, 0.50 * float(fallback_carry)))
     return None
 
 
@@ -1365,53 +1498,13 @@ def _causal_coin_day_after_carry_rel(
 ) -> float | None:
     """Return causal median DAY_AFTER_TOMORROW/TOMORROW coin carry spread."""
 
-    earliest = as_of - timedelta(hours=96)
-    as_of_iso = _iso(as_of)
-    known_iso = _iso(knowledge_as_of or as_of).replace("Z", ".000000Z")
-    earliest_iso = _iso(earliest)
-
-    def _paired_spreads(instrument: str) -> list[float]:
-        rows = connection.execute(
-            """
-            SELECT settlement_term, substr(event_time_utc, 1, 15) AS bucket_10m, price_num
-            FROM market_observations
-            WHERE instrument = ?
-              AND settlement_term IN ('TOMORROW', 'DAY_AFTER_TOMORROW')
-              AND trade_form = 'PHYSICAL'
-              AND event_type IN ('TRADE', 'OFFER')
-              AND quality_state = 'ELIGIBLE'
-              AND is_conditional = 0
-              AND price_unit = 'PROJECT_THOUSAND_TOMAN'
-              AND event_time_utc <= ?
-              AND available_at_utc <= ?
-              AND (CASE WHEN instr(inserted_at_utc, '.')=0
-                        THEN replace(inserted_at_utc, 'Z', '.000000Z')
-                        ELSE inserted_at_utc END) <= ?
-              AND event_time_utc >= ?
-            ORDER BY event_time_utc DESC
-            LIMIT 600
-            """,
-            (instrument, as_of_iso, as_of_iso, known_iso, earliest_iso),
-        ).fetchall()
-        grouped: dict[str, dict[str, list[float]]] = {}
-        for row in rows:
-            px = float(row["price_num"])
-            if px <= 0:
-                continue
-            st = str(row["settlement_term"])
-            grouped.setdefault(
-                str(row["bucket_10m"]), {"TOMORROW": [], "DAY_AFTER_TOMORROW": []}
-            )[st].append(px)
-        out: list[float] = []
-        for pair in grouped.values():
-            if pair["TOMORROW"] and pair["DAY_AFTER_TOMORROW"]:
-                tom_mid = float(median(pair["TOMORROW"]))
-                dat_mid = float(median(pair["DAY_AFTER_TOMORROW"]))
-                if tom_mid > 0:
-                    out.append(dat_mid / tom_mid - 1.0)
-        return out
-
-    imam_spreads = _paired_spreads("COIN_IMAM")
+    imam_spreads = _paired_coin_tomorrow_spreads(
+        connection,
+        instrument="COIN_IMAM",
+        sparse_terms=("DAY_AFTER_TOMORROW",),
+        as_of=as_of,
+        knowledge_as_of=knowledge_as_of,
+    )
     if len(imam_spreads) >= 3:
         base_carry = max(0.0, min(0.025, float(median(imam_spreads))))
     elif melted_dat_carry is not None:
@@ -1422,7 +1515,13 @@ def _causal_coin_day_after_carry_rel(
         return None
     if code == "IMAM":
         return base_carry
-    coin_spreads = _paired_spreads("COIN_" + code)
+    coin_spreads = _paired_coin_tomorrow_spreads(
+        connection,
+        instrument="COIN_" + code,
+        sparse_terms=("DAY_AFTER_TOMORROW",),
+        as_of=as_of,
+        knowledge_as_of=knowledge_as_of,
+    )
     if len(coin_spreads) < 3:
         return base_carry
     coin_carry = max(0.0, min(0.025, float(median(coin_spreads))))
@@ -1826,7 +1925,11 @@ def build_coin_rate_estimates(
                                 method = xset_method
                             elif estimate is None and low_date:
                                 if tom_age is not None and tom_age <= _MAX_LOW_DATE_ANCHOR_AGE_SECONDS:
-                                    estimate = 0.50 * effective_low_intrinsic + 0.50 * xset_est
+                                    estimate = (
+                                        xset_est
+                                        if settlement == "DAY_AFTER_TOMORROW"
+                                        else 0.50 * effective_low_intrinsic + 0.50 * xset_est
+                                    )
                                     method = "LOW_DATE_CARRY_BRIDGED_INTRINSIC"
                                     structural_only = True
                                 else:
@@ -1836,15 +1939,53 @@ def build_coin_rate_estimates(
                             elif (
                                 estimate is not None
                                 and anchor_age is not None
-                                and anchor_age > _CROSS_SETTLEMENT_MIN_STALE_SECONDS
                             ):
-                                excess = anchor_age - _CROSS_SETTLEMENT_MIN_STALE_SECONDS
-                                w_x = min(0.65, (excess / (excess + 3600.0)) * 0.70)
-                                if tom_age is not None and tom_age > 3600.0:
-                                    w_x *= 0.4
-                                if code == "ONE_GRAM" and anchor_age > 3600.0:
-                                    w_x = max(w_x, 0.65)
-                                estimate = (1.0 - w_x) * estimate + w_x * xset_est
+                                w_cross: float | None = None
+                                if anchor_age > _CROSS_SETTLEMENT_MIN_STALE_SECONDS:
+                                    excess = anchor_age - _CROSS_SETTLEMENT_MIN_STALE_SECONDS
+                                    w_cross = min(0.65, (excess / (excess + 3600.0)) * 0.70)
+                                    if tom_age is not None and tom_age > 3600.0:
+                                        w_cross *= 0.4
+                                    if code == "ONE_GRAM" and anchor_age > 3600.0:
+                                        w_cross = max(w_cross, 0.65)
+                                if settlement == "DAY_AFTER_TOMORROW" and estimate < tom_est:
+                                    confirmed_backwardation = any(
+                                        c.anchor_age <= 1800.0
+                                        and (
+                                            (c.event_type == "TRADE" and c.implied_price < tom_est)
+                                            or (c.event_type != "TRADE" and c.side == "SELL" and c.implied_price < tom_est)
+                                        )
+                                        for c in candidates
+                                    )
+                                    if not confirmed_backwardation:
+                                        w_inv = (
+                                            0.85
+                                            if anchor_age > _CROSS_SETTLEMENT_MIN_STALE_SECONDS
+                                            else 0.70
+                                        )
+                                        if tom_age is not None and tom_age > 3600.0:
+                                            w_inv *= 0.6
+                                        w_cross = max(w_cross or 0.0, w_inv)
+                                elif (
+                                    settlement == "CASH"
+                                    and estimate > tom_est
+                                    and anchor_age > _CROSS_SETTLEMENT_MIN_STALE_SECONDS
+                                ):
+                                    confirmed_cash_premium = any(
+                                        c.anchor_age <= 1800.0
+                                        and (
+                                            (c.event_type == "TRADE" and c.implied_price > tom_est)
+                                            or (c.event_type != "TRADE" and c.side == "BUY" and c.implied_price > tom_est)
+                                        )
+                                        for c in candidates
+                                    )
+                                    if not confirmed_cash_premium:
+                                        w_inv = 0.85
+                                        if tom_age is not None and tom_age > 3600.0:
+                                            w_inv *= 0.5
+                                        w_cross = max(w_cross or 0.0, w_inv)
+                                if w_cross is not None:
+                                    estimate = (1.0 - w_cross) * estimate + w_cross * xset_est
 
                 if estimate is None and code == "IMAM" and settlement == "CASH":
                     ime = _ime_imam_point(connection, as_of=as_of)
