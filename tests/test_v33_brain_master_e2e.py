@@ -809,7 +809,7 @@ def test_live_cycle_writes_all_dbs_and_latest_json(trained_base, tmp_path):
             assert set(pod["horizons"].keys()) == {"30", "60", "120", "240"}
     assert snap["llm_usage"]["secrets_logged"] is False
     assert snap["llm_usage"]["total_calls_this_cycle"] == 0
-    assert snap["llm_usage"]["model_id"] == contracts.V33_LLM_MODEL_ID
+    assert snap["llm_usage"]["model_id"] == contracts.V33_MASTER_LLM_MODEL_ID
 
     # Every one of the 4 V3.3 SQLite DBs was initialized + written.
     for key in ("HERAT", "XAU", "ABSHODEH"):
@@ -1197,6 +1197,7 @@ def test_master_causality_deepseek_rejection_and_fail_open(
             calls["n"] += 1
             raise RuntimeError("upstream down")
 
+        monkeypatch.setattr(llm_router, "call_gemini_json", _boom)
         monkeypatch.setattr(llm_router, "call_openrouter_json", _boom)
         monkeypatch.setattr(
             llm_router, "load_openrouter_api_key", lambda *a, **k: "fake-key"
@@ -1207,7 +1208,7 @@ def test_master_causality_deepseek_rejection_and_fail_open(
     finally:
         ro.close()
 
-    assert calls["n"] >= 1
+    assert calls["n"] == 2
     assert fail_res["llm"]["used"] is False
     assert "llm_call_exception" in (fail_res["llm"]["error"] or "")
     assert fail_res["snapshot"]["llm_usage"]["combo_b_active"] is False

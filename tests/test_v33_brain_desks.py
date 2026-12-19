@@ -392,6 +392,9 @@ def test_llm_security_and_fail_open(world, monkeypatch):
         )
     assert "deepseek" not in contracts.V33_LLM_MODEL_ID.lower()
     assert contracts.V33_LLM_MODEL_ID == "openai/gpt-6-luna"
+    assert desk_common.validate_llm_model_id("models/gemini-4-helium") == "models/gemini-4-helium"
+    with pytest.raises(ValueError):
+        desk_common.validate_llm_model_id("unknown/some-model")
     # 2) Upstream exception must fail-open cleanly to deterministic B0.
     calls = {"n": 0}
 
@@ -616,5 +619,67 @@ def test_xau_ai_news_causality_and_direct_desk_head_override(world, monkeypatch)
     assert float(res_ai["predictions"]["60"]["pred_return_bps"]) != pytest.approx(
         float(res_past["predictions"]["60"]["pred_return_bps"])
     )
+
+
+def test_call_desk_head_llm_gemini_helium_routing_and_openrouter_backup(monkeypatch):
+    T = 1797200400  # non-weekend open epoch
+    b0 = {
+        str(h): {
+            "pred_bps": 10.0, "sigma_bps": 40.0,
+            "q10_bps": -41.0, "q50_bps": 10.0, "q90_bps": 61.0, "max_abs_bps": 80.0,
+        }
+        for h in HORIZONS
+    }
+    valid_reply = {
+        "adjustments": {str(h): {"adj_bps": 5.0, "veto_neutral": False} for h in HORIZONS},
+        "confidence_mult": 1.1,
+        "reason_fa": "تأیید ملایم صعودی.",
+    }
+    gemini_seen = []
+    openrouter_seen = []
+
+    def _gemini_ok(**kwargs):
+        gemini_seen.append(kwargs)
+        return valid_reply, {"prompt_tokens": 500, "candidates_tokens": 120, "thoughts_tokens": 0}, None
+
+    def _or_ok(**kwargs):
+        openrouter_seen.append(kwargs)
+        return valid_reply, {"prompt_tokens": 500, "candidates_tokens": 120, "billed_cost_usd": 0.0002}, None
+
+    # 1) Primary Gemini Helium call succeeds with thinking_level='low'
+    monkeypatch.setattr(llm_router, "call_gemini_json", _gemini_ok)
+    monkeypatch.setattr(llm_router, "call_openrouter_json", _or_ok)
+    monkeypatch.setattr(llm_router, "load_openrouter_api_key", lambda *a, **k: "or-fake")
+    out_ok = desk_common.call_desk_head_llm(
+        "MASTER", T, b0, {"desk": "MASTER"},
+        use_llm=True, api_key="gem-fake",
+        model_id=contracts.V33_MASTER_LLM_MODEL_ID,
+        utc_date="2099-01-01",
+    )
+    assert out_ok["used"] is True
+    assert out_ok["model_id"] == "models/gemini-4-helium"
+    assert out_ok["llm_calls"] == 1
+    assert len(gemini_seen) == 1
+    assert gemini_seen[0]["thinking_level"] == "low"
+    assert len(openrouter_seen) == 0
+
+    # 2) When Gemini errors, automatically falls back to OpenRouter openai/gpt-6-luna
+    gemini_seen.clear()
+    openrouter_seen.clear()
+    monkeypatch.setattr(
+        llm_router, "call_gemini_json",
+        lambda **kwargs: (None, {}, "http_503: unavailable"),
+    )
+    out_fb = desk_common.call_desk_head_llm(
+        "MASTER", T, b0, {"desk": "MASTER"},
+        use_llm=True, api_key="gem-fake",
+        model_id=contracts.V33_MASTER_LLM_MODEL_ID,
+        utc_date="2099-01-02",
+    )
+    assert out_fb["used"] is True
+    assert out_fb["model_id"] == "openai/gpt-6-luna"
+    assert out_fb["llm_calls"] == 2
+    assert len(openrouter_seen) == 1
+    assert openrouter_seen[0]["model_id"] == "openai/gpt-6-luna"
 
 

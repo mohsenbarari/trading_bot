@@ -935,12 +935,13 @@ def run_live_cycle(
             desk_llm[key] = {
                 "used": bool(llm.get("used")),
                 "tier": llm.get("tier"),
+                "model_id": llm.get("model_id") or contracts.V33_LLM_MODEL_ID,
                 "llm_calls": int(llm.get("llm_calls", 0) or 0),
                 "error": llm.get("error"),
                 "spend_usd_today": desk_common.safe_float(llm.get("spend_usd_today"), 0.0),
             }
         base_usage = dict(snapshot.get("llm_usage") or {})
-        base_usage["model_id"] = base_usage.get("model_id") or contracts.V33_LLM_MODEL_ID
+        base_usage["model_id"] = base_usage.get("model_id") or contracts.V33_MASTER_LLM_MODEL_ID
         base_usage["desk_usage"] = desk_llm
         base_usage["desk_calls_this_cycle"] = {
             key: int(info["llm_calls"]) for key, info in desk_llm.items()

@@ -39,7 +39,10 @@ DEFAULT_OPENROUTER_MODEL_ID = OPENROUTER_GPT_LUNA_MODEL_ID
 
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
 GEMINI_HYDROGEN_MODEL_ID = "models/gemini-4-hydrogen"
+GEMINI_HELIUM_MODEL_ID = "models/gemini-4-helium"
+GEMINI_HELIUM_ALIAS_MODEL_ID = "models/gemini-helium"
 GEMINI_NEON_MODEL_ID = "models/gemini-4-neon"
+DEFAULT_GEMINI_MODEL_ID = GEMINI_HELIUM_MODEL_ID
 
 # ~$49.5/month ceiling (~$4.5/month above the $45 free Gemini credit envelope
 # so afternoon V3.1 arbiter & shock escalations are not cut off early).
@@ -77,6 +80,21 @@ MODEL_PRICING_PER_1M_USD: dict[str, dict[str, Any]] = {
         "input": 1.50,
         "output": 7.50,
         "reasoning_included": False,
+    },
+    "models/gemini-4-helium": {
+        "input": 1.50,
+        "output": 7.50,
+        "reasoning_included": False,
+    },
+    "models/gemini-helium": {
+        "input": 1.50,
+        "output": 7.50,
+        "reasoning_included": False,
+    },
+    "google/gemini-helium": {
+        "input": 1.50,
+        "output": 7.50,
+        "reasoning_included": True,
     },
     "models/gemini-4-neon": {
         "input": 3.00,
@@ -470,7 +488,7 @@ def call_gemini_json(
     system_prompt: str,
     user_content: str,
     api_key: str,
-    model_id: str = GEMINI_HYDROGEN_MODEL_ID,
+    model_id: str = DEFAULT_GEMINI_MODEL_ID,
     response_schema: Mapping[str, Any] | None = None,
     temperature: float = 0.15,
     max_output_tokens: int = 2048,
@@ -483,7 +501,7 @@ def call_gemini_json(
     if not api_key:
         return None, tokens, "missing_api_key"
 
-    model_path = str(model_id or GEMINI_HYDROGEN_MODEL_ID).strip()
+    model_path = str(model_id or DEFAULT_GEMINI_MODEL_ID).strip()
     if not model_path.startswith("models/"):
         model_path = f"models/{model_path}"
     endpoint = f"{GEMINI_API_BASE}/{model_path}:generateContent?key={api_key}"

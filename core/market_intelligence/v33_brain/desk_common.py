@@ -2260,17 +2260,16 @@ def _record_llm_spend(runtime_conn: sqlite3.Connection | None, day: str,
 
 
 def validate_llm_model_id(model_id: str | None = None) -> str:
-    """Enforce the single allowed production model id (never deepseek)."""
+    """Enforce allowed V3.3 production LLM ids (never deepseek)."""
 
     resolved = str(model_id if model_id is not None else contracts.V33_LLM_MODEL_ID).strip()
     lowered = resolved.lower()
     for sub in contracts.V33_FORBIDDEN_LLM_SUBSTRINGS:
         if str(sub).lower() in lowered:
             raise ValueError(f"forbidden LLM model id rejected: {resolved!r}")
-    if resolved != contracts.V33_LLM_MODEL_ID:
-        raise ValueError(
-            f"LLM model id must be {contracts.V33_LLM_MODEL_ID!r}, got {resolved!r}"
-        )
+    if resolved not in contracts.V33_ALLOWED_LLM_MODEL_IDS:
+        allowed = ", ".join(sorted(contracts.V33_ALLOWED_LLM_MODEL_IDS))
+        raise ValueError(f"LLM model id must be one of ({allowed}), got {resolved!r}")
     return resolved
 
 
@@ -2323,7 +2322,8 @@ def _fallback_b0_predictions(b0_map: Mapping[str, Mapping[str, float]], *,
                              llm_calls: int = 0, reason: str = "",
                              spend_today: float = 0.0,
                              budget_exceeded: bool = False,
-                             weekend: bool = False) -> dict[str, Any]:
+                             weekend: bool = False,
+                             model_id: str | None = None) -> dict[str, Any]:
     preds: dict[str, dict[str, Any]] = {}
     for h, item in b0_map.items():
         preds[str(h)] = {
@@ -2338,7 +2338,7 @@ def _fallback_b0_predictions(b0_map: Mapping[str, Mapping[str, float]], *,
         }
     return {
         "used": bool(used), "tier": "DESK_HEAD_LIVE" if used else "B0_NUMERIC",
-        "model_id": contracts.V33_LLM_MODEL_ID, "llm_calls": int(llm_calls),
+        "model_id": str(model_id or contracts.V33_LLM_MODEL_ID), "llm_calls": int(llm_calls),
         "error": error, "reason_fa": str(reason or ""), "confidence_mult": 1.0,
         "clamp_activated": False, "predictions": preds,
         "spend_usd_today": float(spend_today),
@@ -2445,9 +2445,10 @@ def call_desk_head_llm(
     max_tokens: int = 1200, timeout_sec: int = 30, utc_date: str | None = None,
     system_prompt_extra: str = "",
 ) -> dict[str, Any]:
-    """One gated Desk Head LLM adjustment (openai/gpt-6-luna), fail-open to B0."""
+    """One gated Desk/Master LLM adjustment (fail-open to backup/B0)."""
 
     resolved_model = validate_llm_model_id(model_id)
+    is_gemini = resolved_model.startswith("models/gemini-")
     T = int(origin_epoch)
     b0_map = _normalize_b0_map(b0_predictions)
     is_xau = str(desk_key).strip().upper() == "XAU"
@@ -2459,27 +2460,32 @@ def call_desk_head_llm(
         if weekend:
             return _fallback_b0_predictions(
                 b0_map, used=False, error="xau_weekend_closed", llm_calls=0,
-                spend_today=spend, weekend=True,
+                spend_today=spend, weekend=True, model_id=resolved_model,
             )
         if not use_llm:
             return _fallback_b0_predictions(
                 b0_map, used=False, error=None, llm_calls=0, spend_today=spend,
+                model_id=resolved_model,
             )
         budget = max(0.0, safe_float(daily_budget_usd, DEFAULT_LLM_DAILY_BUDGET_USD))
         if spend >= budget:
             return _fallback_b0_predictions(
                 b0_map, used=False, error="daily_budget_exceeded", llm_calls=0,
-                spend_today=spend, budget_exceeded=True,
+                spend_today=spend, budget_exceeded=True, model_id=resolved_model,
             )
         key = str(api_key or "").strip()
         if not key:
             try:
-                key = str(llm_router.load_openrouter_api_key(env_path) or "").strip()
+                key = str(
+                    (llm_router.load_gemini_api_key(env_path) if is_gemini else llm_router.load_openrouter_api_key(env_path))
+                    or ""
+                ).strip()
             except Exception:
                 key = ""
-        if not key:
+        if not key and not is_gemini:
             return _fallback_b0_predictions(
                 b0_map, used=False, error="missing_api_key", llm_calls=0, spend_today=spend,
+                model_id=resolved_model,
             )
         system_prompt = (
             "You are the V3.3 Desk Head risk reviewer. Never invent prices. "
@@ -2499,60 +2505,102 @@ def call_desk_head_llm(
             },
         }
         user_content = json.dumps(user_obj, ensure_ascii=False, separators=(",", ":"))
-        caller = http_call if http_call is not None else llm_router.call_openrouter_json
-        try:
-            result = caller(
-                system_prompt=system_prompt, user_content=user_content, api_key=key,
-                model_id=resolved_model, temperature=0.1,
-                max_tokens=int(max_tokens), timeout_sec=int(timeout_sec),
-            )
-        except Exception as exc:
-            return _fallback_b0_predictions(
-                b0_map, used=False, error=f"llm_call_exception: {type(exc).__name__}",
-                llm_calls=1, spend_today=spend,
-            )
 
-
-        obj: Any = None
-        tokens: Mapping[str, Any] = {}
-        err: str | None = None
-        if isinstance(result, tuple) and len(result) >= 3:
-            obj, tokens, err = result[0], result[1], result[2]
-        elif isinstance(result, Mapping):
-            obj = result
-        else:
-            err = "invalid_llm_return"
-        if not isinstance(tokens, Mapping):
-            tokens = {}
-        cost = 0.0
-        billed = tokens.get("billed_cost_usd")
-        if isinstance(billed, (int, float)) and not isinstance(billed, bool) and math.isfinite(float(billed)):
-            cost = float(billed)
-        else:
+        def _invoke_once(target_model: str, target_key: str) -> tuple[dict[str, Any] | None, float, str | None]:
+            target_is_gemini = target_model.startswith("models/gemini-")
             try:
-                cost = float(llm_router.estimate_call_cost_usd(
-                    resolved_model,
-                    prompt_tokens=safe_int(tokens.get("prompt_tokens"), 0),
-                    candidates_tokens=safe_int(tokens.get("candidates_tokens"), 0),
-                    thoughts_tokens=safe_int(tokens.get("thoughts_tokens"), 0),
-                ))
+                if http_call is not None:
+                    result = http_call(
+                        system_prompt=system_prompt, user_content=user_content, api_key=target_key,
+                        model_id=target_model, temperature=0.1,
+                        max_tokens=int(max_tokens), timeout_sec=int(timeout_sec),
+                    )
+                elif target_is_gemini:
+                    result = llm_router.call_gemini_json(
+                        system_prompt=system_prompt, user_content=user_content, api_key=target_key,
+                        model_id=target_model, temperature=0.1,
+                        max_output_tokens=int(max_tokens), thinking_level="low",
+                        timeout_sec=int(timeout_sec),
+                    )
+                else:
+                    result = llm_router.call_openrouter_json(
+                        system_prompt=system_prompt, user_content=user_content, api_key=target_key,
+                        model_id=target_model, temperature=0.1,
+                        max_tokens=int(max_tokens), timeout_sec=int(timeout_sec),
+                    )
+            except Exception as exc:
+                return None, _record_llm_spend(conn, day, 0.0, T), f"llm_call_exception: {type(exc).__name__}"
+
+            obj: Any = None
+            tokens: Mapping[str, Any] = {}
+            err: str | None = None
+            if isinstance(result, tuple) and len(result) >= 3:
+                obj, tokens, err = result[0], result[1], result[2]
+            elif isinstance(result, Mapping):
+                obj = result
+            else:
+                err = "invalid_llm_return"
+            if not isinstance(tokens, Mapping):
+                tokens = {}
+            cost = 0.0
+            billed = tokens.get("billed_cost_usd")
+            if isinstance(billed, (int, float)) and not isinstance(billed, bool) and math.isfinite(float(billed)):
+                cost = float(billed)
+            else:
+                try:
+                    cost = float(llm_router.estimate_call_cost_usd(
+                        target_model,
+                        prompt_tokens=safe_int(tokens.get("prompt_tokens"), 0),
+                        candidates_tokens=safe_int(tokens.get("candidates_tokens"), 0),
+                        thoughts_tokens=safe_int(tokens.get("thoughts_tokens"), 0),
+                    ))
+                except Exception:
+                    cost = 0.0
+            spend_after_call = _record_llm_spend(conn, day, cost, T)
+            if err or not isinstance(obj, Mapping):
+                return None, spend_after_call, str(err or "invalid_llm_response")[:220]
+            parsed_obj = _apply_llm_response(obj, b0_map)
+            if parsed_obj is None:
+                return None, spend_after_call, "invalid_llm_response"
+            return parsed_obj, spend_after_call, None
+
+        total_calls = 0
+        spend_after = spend
+        parsed: dict[str, Any] | None = None
+        effective_model = resolved_model
+        primary_error: str | None = None
+
+        if key:
+            total_calls += 1
+            parsed, spend_after, primary_error = _invoke_once(resolved_model, key)
+        else:
+            primary_error = "missing_api_key"
+
+        # Automatic cross-provider fail-open backup for Gemini Master Brain calls
+        # when primary Gemini call failed (key missing, API error, or bad JSON).
+        if parsed is None and is_gemini and http_call is None:
+            try:
+                backup_key = str(llm_router.load_openrouter_api_key(env_path) or "").strip()
             except Exception:
-                cost = 0.0
-        spend_after = _record_llm_spend(conn, day, cost, T)
-        if err or not isinstance(obj, Mapping):
-            return _fallback_b0_predictions(
-                b0_map, used=False, error=str(err or "invalid_llm_response")[:220],
-                llm_calls=1, spend_today=spend_after,
-            )
-        parsed = _apply_llm_response(obj, b0_map)
+                backup_key = ""
+            if backup_key and spend_after < budget:
+                total_calls += 1
+                backup_model = contracts.V33_LLM_MODEL_ID
+                backup_parsed, spend_after, backup_err = _invoke_once(backup_model, backup_key)
+                if backup_parsed is not None:
+                    parsed = backup_parsed
+                    effective_model = backup_model
+                elif primary_error is None:
+                    primary_error = backup_err
+
         if parsed is None:
             return _fallback_b0_predictions(
-                b0_map, used=False, error="invalid_llm_response", llm_calls=1,
-                spend_today=spend_after,
+                b0_map, used=False, error=str(primary_error or "invalid_llm_response")[:220],
+                llm_calls=total_calls, spend_today=spend_after, model_id=resolved_model,
             )
         return {
-            "used": True, "tier": "DESK_HEAD_LIVE", "model_id": resolved_model,
-            "llm_calls": 1, "error": None, "reason_fa": parsed["reason_fa"],
+            "used": True, "tier": "DESK_HEAD_LIVE", "model_id": effective_model,
+            "llm_calls": total_calls, "error": None, "reason_fa": parsed["reason_fa"],
             "confidence_mult": float(parsed["confidence_mult"]),
             "clamp_activated": bool(parsed["clamp_activated"]),
             "predictions": parsed["predictions"],

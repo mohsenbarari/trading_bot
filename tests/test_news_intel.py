@@ -1693,7 +1693,7 @@ class HybridNewsEscalationTests(unittest.TestCase):
             self.assertEqual(hybrid["deepseek"]["prompt_tokens"], 1000)
             self.assertEqual(hybrid["deepseek"]["candidates_tokens"], 400)
             self.assertEqual(hybrid["deepseek"]["thoughts_tokens"], 100)
-            self.assertEqual(hybrid["gemini_hydrogen"]["calls"], 1)
+            self.assertEqual(hybrid["gemini_helium"]["calls"], 1)
             self.assertEqual(hybrid["gemini_neon"]["calls"], 0)
             self.assertEqual(hybrid["other"]["calls"], 1)
             self.assertEqual(hybrid["other"]["est_cost_usd"], 0.0)
@@ -1713,7 +1713,7 @@ class HybridNewsEscalationTests(unittest.TestCase):
                 hybrid["total_est_cost_usd"], round(expected_total, 6), places=6
             )
             self.assertGreater(hybrid["deepseek"]["est_cost_usd"], 0.0)
-            self.assertGreater(hybrid["gemini_hydrogen"]["est_cost_usd"], 0.0)
+            self.assertGreater(hybrid["gemini_helium"]["est_cost_usd"], 0.0)
             # The legacy Gemini-only budget block must stay intact.
             self.assertEqual(summary["budget"]["calls_today"], 1)
             self.assertEqual(summary["budget"]["prompt_tokens"], 2000)
@@ -1782,6 +1782,66 @@ class HybridNewsEscalationTests(unittest.TestCase):
             ni.HYBRID_AI_ROLE_BY_MODEL[llm_router.OPENROUTER_DEEPSEEK_LEGACY_MODEL_ID],
             "deepseek",
         )
+
+    def test_gemini_helium_pricing_role_mapping_and_budget_sum(self) -> None:
+        self.assertEqual(ni.GEMINI_MODEL_ID, "models/gemini-4-helium")
+        self.assertEqual(llm_router.DEFAULT_GEMINI_MODEL_ID, "models/gemini-4-helium")
+        self.assertAlmostEqual(
+            llm_router.estimate_call_cost_usd(
+                llm_router.GEMINI_HELIUM_MODEL_ID,
+                prompt_tokens=1_000_000,
+                candidates_tokens=1_000_000,
+            ),
+            9.0,
+            places=6,
+        )
+        self.assertAlmostEqual(
+            llm_router.estimate_call_cost_usd(
+                llm_router.GEMINI_HELIUM_ALIAS_MODEL_ID,
+                prompt_tokens=1_000_000,
+                candidates_tokens=1_000_000,
+            ),
+            9.0,
+            places=6,
+        )
+        self.assertEqual(
+            ni.HYBRID_AI_ROLE_BY_MODEL[llm_router.GEMINI_HELIUM_MODEL_ID],
+            "gemini_helium",
+        )
+        self.assertEqual(
+            ni.HYBRID_AI_ROLE_BY_MODEL[llm_router.GEMINI_HYDROGEN_MODEL_ID],
+            "gemini_hydrogen",
+        )
+        import time
+        from datetime import datetime, timezone
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "news.sqlite3"
+            store = ni.NewsIntelStore(db_path)
+            now_ts = int(time.time())
+            store.record_api_usage(
+                now_epoch=now_ts,
+                model_id=llm_router.GEMINI_HYDROGEN_MODEL_ID,
+                cluster_count=1,
+                prompt_tokens=100_000,
+                candidates_tokens=10_000,
+                thoughts_tokens=0,
+                latency_ms=100,
+                status="OK",
+            )
+            store.record_api_usage(
+                now_epoch=now_ts,
+                model_id=llm_router.GEMINI_HELIUM_MODEL_ID,
+                cluster_count=1,
+                prompt_tokens=100_000,
+                candidates_tokens=10_000,
+                thoughts_tokens=0,
+                latency_ms=80,
+                status="OK",
+            )
+            utc_date = datetime.fromtimestamp(now_ts, tz=timezone.utc).strftime("%Y-%m-%d")
+            spend = llm_router.get_gemini_daily_spend_usd(db_path, utc_date=utc_date)
+            self.assertAlmostEqual(spend["spend_usd"], 0.45, places=6)
 
 
 class NewsIntelPhase0AFiveStageTests(unittest.TestCase):
@@ -3031,6 +3091,9 @@ class NewsIntelPhase0AFiveStageTests(unittest.TestCase):
         self.assertIn("radar:IMMINENT_6H:JP:RATE", reason_r)
         self.assertEqual(generic_jp.raw_meta.get("radar_event_id"), "ev-jp-rate")
         self.assertGreaterEqual(score_r, 0.80)
+
+        import time
+        from datetime import datetime, timezone
 
         with tempfile.TemporaryDirectory() as tmpdir:
             store = NewsIntelStore(Path(tmpdir) / "news.sqlite3")

@@ -2975,7 +2975,9 @@ class MasterBrainEngine:
     ) -> dict[str, Any]:
         state = self._require_state(bundle_state)
         T_i = int(T)
-        resolved_model = desk_common.validate_llm_model_id(model_id)
+        resolved_model = desk_common.validate_llm_model_id(
+            model_id if model_id is not None else contracts.V33_MASTER_LLM_MODEL_ID
+        )
         if master_db_path is None:
             master_db_path = master_db
         norm_results: dict[str, Any] = {}
@@ -3175,6 +3177,7 @@ class MasterBrainEngine:
             llm_calls = 0
             llm_error: str | None = None
             llm_spend_today = 0.0
+            effective_model = resolved_model
             if use_llm:
                 b0_map = {}
                 for h in contracts.HORIZONS_MINUTES:
@@ -3221,6 +3224,7 @@ class MasterBrainEngine:
                 llm_calls = safe_int(llm_out.get("llm_calls"), 0)
                 llm_error = llm_out.get("error")
                 llm_spend_today = safe_float(llm_out.get("spend_usd_today"), 0.0)
+                effective_model = str(llm_out.get("model_id") or resolved_model)
 
 
                 if llm_out.get("used"):
@@ -3257,7 +3261,7 @@ class MasterBrainEngine:
                         )
                         payload_b = {
                             "model_family": MODEL_COMBO_B,
-                            "llm_model_id": resolved_model,
+                            "llm_model_id": effective_model,
                             "llm_used": True,
                             "reason_fa": str(llm_out.get("reason_fa") or ""),
                             "confidence_mult": safe_float(llm_out.get("confidence_mult"), 1.0),
@@ -3275,7 +3279,7 @@ class MasterBrainEngine:
                         combo_b_snapshot[str(h_i)] = {
                             "active": True,
                             "model_name": MODEL_COMBO_B,
-                            "model_id": resolved_model,
+                            "model_id": effective_model,
                             "pred_log_bps": float(pred),
                             "pred_price_toman": float(brow.get("pred_price_toman")),
                             "pred_delta_toman": float(brow.get("pred_delta_toman")),
@@ -3399,7 +3403,7 @@ class MasterBrainEngine:
                 "desks": _build_desks_snapshot(norm_results),
                 "scorecard": scorecard_snap,
                 "llm_usage": {
-                    "model_id": resolved_model,
+                    "model_id": effective_model,
                     "calls_this_cycle": int(llm_calls),
                     "spend_usd_today": round(float(llm_spend_today), 6),
                     "daily_budget_usd": float(daily_budget_usd),

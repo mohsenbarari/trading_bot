@@ -40,6 +40,9 @@ import xml.etree.ElementTree as ET
 from core.market_intelligence.llm_router import (
     DEFAULT_GEMINI_DAILY_BUDGET_USD,
     DEFAULT_OPENROUTER_MODEL_ID,
+    GEMINI_HELIUM_ALIAS_MODEL_ID,
+    GEMINI_HELIUM_MODEL_ID,
+    GEMINI_HYDROGEN_MODEL_ID,
     GEMINI_NEON_MODEL_ID,
     OPENROUTER_CLAUDE_HAIKU_MODEL_ID,
     OPENROUTER_DEEPSEEK_LEGACY_MODEL_ID,
@@ -164,7 +167,7 @@ THEME_PRIMARY_SYMBOL_THRESHOLDS_BPS: dict[str, dict[str, float]] = {
     "OTHER_THEME": {"XAUUSD": 25.0, "ABSHODEH_PAPER_TOMORROW": 30.0},
 }
 
-GEMINI_MODEL_ID = "models/gemini-4-hydrogen"
+GEMINI_MODEL_ID = GEMINI_HELIUM_MODEL_ID
 GEMINI_ENDPOINT = (
     f"https://generativelanguage.googleapis.com/v1beta/{GEMINI_MODEL_ID}:generateContent"
 )
@@ -4400,7 +4403,7 @@ def _call_gemini_batch(
     regime_memory: Mapping[str, Any] | None = None,
     timeout_sec: int = DEFAULT_GEMINI_TIMEOUT_SEC,
 ) -> tuple[list[dict[str, Any]], dict[str, int], str | None]:
-    """Call Gemini 4 Hydrogen once for up to `DEFAULT_BATCH_SIZE` news clusters."""
+    """Call Gemini 4 Helium once for up to `DEFAULT_BATCH_SIZE` news clusters."""
 
     if not api_key:
         return [], {}, "missing_api_key"
@@ -4494,7 +4497,7 @@ def analyze_pending_clusters_with_gemini(
     radar_events: Sequence[Mapping[str, Any]] = (),
     call_fn=_call_gemini_batch,
 ) -> dict[str, Any]:
-    """Analyze pending clusters with Gemini 4 Hydrogen within strict budget & batching."""
+    """Analyze pending clusters with Gemini 4 Helium within strict budget & batching."""
 
     summary: dict[str, Any] = {
         "calls": 0,
@@ -6523,13 +6526,16 @@ HYBRID_AI_ROLE_BY_MODEL: dict[str, str] = {
     OPENROUTER_CLAUDE_HAIKU_MODEL_ID: "claude_haiku",
     OPENROUTER_DEEPSEEK_MODEL_ID: "deepseek",
     OPENROUTER_DEEPSEEK_LEGACY_MODEL_ID: "deepseek",
-    GEMINI_MODEL_ID: "gemini_hydrogen",
+    GEMINI_HELIUM_MODEL_ID: "gemini_helium",
+    GEMINI_HELIUM_ALIAS_MODEL_ID: "gemini_helium",
+    GEMINI_HYDROGEN_MODEL_ID: "gemini_hydrogen",
     GEMINI_NEON_MODEL_ID: "gemini_neon",
 }
 HYBRID_AI_ROLES: tuple[str, ...] = (
     "gpt_luna",
     "claude_haiku",
     "deepseek",
+    "gemini_helium",
     "gemini_hydrogen",
     "gemini_neon",
     "other",
