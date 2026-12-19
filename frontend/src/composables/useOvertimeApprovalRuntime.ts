@@ -528,6 +528,7 @@ export function useOvertimeApprovalRuntime() {
       void refreshPending()
     }, INITIAL_FETCH_DELAY_MS)
     pollTimer = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return
       void refreshPending()
     }, POLL_INTERVAL_MS)
     document.addEventListener('visibilitychange', handleVisibilityChange)

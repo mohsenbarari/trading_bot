@@ -61,6 +61,9 @@ import { registerSW } from 'virtual:pwa-register'
 
 let didRegisterPwa = false
 const PWA_REGISTRATION_DELAY_MS = 250
+const SW_UPDATE_THROTTLE_MS = 60_000
+let swVisibilityListenerAttached = false
+let lastSwUpdateCheckAt = 0
 
 function registerPwaWhenStable() {
   if (didRegisterPwa) return
@@ -69,6 +72,17 @@ function registerPwaWhenStable() {
   try {
     registerSW({
       immediate: true,
+      onRegisteredSW(_swUrl, registration) {
+        if (!registration || swVisibilityListenerAttached) return
+        swVisibilityListenerAttached = true
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState !== 'visible') return
+          const now = Date.now()
+          if (now - lastSwUpdateCheckAt < SW_UPDATE_THROTTLE_MS) return
+          lastSwUpdateCheckAt = now
+          void registration.update().catch(() => undefined)
+        })
+      },
       onNeedRefresh() {
         // autoUpdate mode handles the reload automatically via controllerchange.
         // Do NOT call window.location.reload() here — it would trigger a double

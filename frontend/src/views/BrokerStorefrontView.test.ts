@@ -2061,6 +2061,155 @@ describe('BrokerStorefrontView.vue', () => {
     )
   })
 
+  it('polls console chat every 4 seconds, merges new messages without flicker, pauses when hidden, syncs on visibility and reconnect, and clears the timer on unmount', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    let visibility: DocumentVisibilityState = 'visible'
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => visibility,
+    })
+    try {
+      mocks.threads.mockResolvedValue([
+        makeThread({ customer_id: 1, customer_name: 'علی', unread_count: 1 }),
+        makeThread({
+          customer_id: 2,
+          customer_name: 'سارا',
+          mobile_number: '09121112233',
+          last_message_text: 'سلام سارا',
+          unread_count: 0,
+        }),
+      ])
+      mocks.messages.mockResolvedValue([
+        makeMessage({ id: 1, broker_customer_id: 1, text: 'سلام اولیه' }),
+      ])
 
+      const wrapper = await mountView()
+      await selectTab(wrapper, 'فیش و چت')
+      await wrapper.get('[data-testid="chat-thread"][data-customer-id="1"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.findAll('[data-testid="chat-message"]')).toHaveLength(1)
+
+      mocks.threads.mockResolvedValue([
+        makeThread({ customer_id: 1, customer_name: 'علی', unread_count: 0 }),
+        makeThread({
+          customer_id: 2,
+          customer_name: 'سارا',
+          mobile_number: '09121112233',
+          last_message_text: 'پیام تازه سارا',
+          unread_count: 2,
+        }),
+      ])
+      mocks.messages.mockResolvedValue([
+        makeMessage({ id: 1, broker_customer_id: 1, text: 'سلام اولیه' }),
+        makeMessage({ id: 2, broker_customer_id: 1, text: 'پیام تازه مشتری' }),
+      ])
+
+      vi.advanceTimersByTime(4000)
+      await flushPromises()
+
+      const renderedMessages = wrapper.findAll('[data-testid="chat-message"]')
+      expect(renderedMessages).toHaveLength(2)
+      expect(renderedMessages[0].text()).toContain('سلام اولیه')
+      expect(renderedMessages[1].text()).toContain('پیام تازه مشتری')
+      expect(wrapper.text()).not.toContain('در حال دریافت پیام‌ها')
+      const saraThread = wrapper.get('[data-testid="chat-thread"][data-customer-id="2"]')
+      expect(saraThread.get('[data-testid="chat-thread-unread"]').text()).toContain('۲')
+
+      visibility = 'hidden'
+      mocks.threads.mockClear()
+      mocks.messages.mockClear()
+      vi.advanceTimersByTime(4000)
+      await flushPromises()
+      expect(mocks.threads).not.toHaveBeenCalled()
+      expect(mocks.messages).not.toHaveBeenCalled()
+
+      visibility = 'visible'
+      document.dispatchEvent(new Event('visibilitychange'))
+      await flushPromises()
+      expect(mocks.threads).toHaveBeenCalledTimes(1)
+      expect(mocks.messages).toHaveBeenCalledTimes(1)
+
+      mocks.threads.mockClear()
+      mocks.messages.mockClear()
+      mocks.messages.mockResolvedValue([
+        makeMessage({ id: 1, broker_customer_id: 1, text: 'سلام اولیه' }),
+        makeMessage({ id: 2, broker_customer_id: 1, text: 'پیام تازه مشتری' }),
+        makeMessage({ id: 3, broker_customer_id: 1, text: 'پیام پس از اتصال' }),
+      ])
+      mocks.wsListeners['ws:reconnect']?.({})
+      await flushPromises()
+      expect(mocks.messages).toHaveBeenCalledTimes(1)
+      expect(wrapper.text()).toContain('پیام پس از اتصال')
+
+      expect(vi.getTimerCount()).toBeGreaterThan(0)
+      wrapper.unmount()
+      expect(vi.getTimerCount()).toBe(0)
+      mocks.threads.mockClear()
+      mocks.messages.mockClear()
+      vi.advanceTimersByTime(12000)
+      await flushPromises()
+      expect(mocks.threads).not.toHaveBeenCalled()
+      expect(mocks.messages).not.toHaveBeenCalled()
+    } finally {
+      delete (document as any).visibilityState
+      vi.useRealTimers()
+    }
+  })
+
+  it('renders invite commission inputs outside the collapsed advanced details', async () => {
+    mocks.storefrontGet.mockResolvedValue(
+      makeStorefront({ default_commissions_toman: { '1': 100000 } }),
+    )
+    mocks.commoditiesGet.mockResolvedValue([
+      makeCommodityRow({ commodity_id: 1, commodity_name: 'امام', display_order: 0 }),
+    ])
+    const wrapper = await mountView()
+
+    await wrapper.get('[data-testid="quick-invite-customer"]').trigger('click')
+    await flushPromises()
+
+    const commissionSection = wrapper.get('[data-testid="invite-commission-section"]')
+    expect(commissionSection.element.closest('details')).toBeNull()
+    const details = wrapper.get('details.broker-invite__advanced')
+    expect(details.element.contains(commissionSection.element)).toBe(false)
+    expect(details.find('[data-testid="invite-customer-commission-1"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="invite-customer-commission-1"]').exists()).toBe(true)
+
+    expect(details.find('[data-testid="invite-customer-min-quantity"]').exists()).toBe(true)
+    expect(details.find('[data-testid="invite-customer-notes"]').exists()).toBe(true)
+    expect(details.find('[data-testid="invite-custom-header"]').exists()).toBe(true)
+    expect(details.find('[data-testid="invite-custom-notice"]').exists()).toBe(true)
+  })
+
+  it('marks legacy percent customer commissions with قدیمی without Toman and loads the thumb logo once', async () => {
+    mocks.storefrontGet.mockResolvedValue(makeStorefront({ has_logo: true, version_id: 5 }))
+    mocks.customersGet.mockResolvedValue([
+      makeCustomer({
+        id: 8,
+        full_name: 'سارا',
+        normalized_mobile_number: '09121112233',
+        commission_rate: 1.5,
+        commodity_commissions_toman: {},
+      }),
+    ])
+
+    const wrapper = await mountView()
+
+    expect(mocks.media).toHaveBeenCalledTimes(1)
+    expect(mocks.media).toHaveBeenCalledWith(
+      '/api/broker-console/storefront/logo?v=5&variant=thumb',
+      expect.anything(),
+    )
+
+    await selectTab(wrapper, 'برند و تنظیمات')
+    expect(mocks.media).toHaveBeenCalledTimes(1)
+    expect(wrapper.get('[data-testid="logo-preview"]').attributes('src')).toBe('blob:media')
+
+    await selectTab(wrapper, 'مشتریان')
+    const legacySummary = wrapper.get('[data-testid="customer-commission-summary"]').text()
+    expect(legacySummary).toContain('٪')
+    expect(legacySummary).toContain('قدیمی')
+    expect(legacySummary).not.toContain('تومان')
+  })
 })
 

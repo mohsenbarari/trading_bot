@@ -413,7 +413,7 @@ async def publish_user_event(user_id: int, event: str, data: dict) -> None:
                 "data": data
             }
             
-            await redis_client.publish(channel_key, json.dumps(sse_payload))
+            await redis_client.publish(channel_key, json.dumps(sse_payload, ensure_ascii=False, default=str))
             
     except Exception as e:
         logger.warning(f"Redis Publish Error: {e}")

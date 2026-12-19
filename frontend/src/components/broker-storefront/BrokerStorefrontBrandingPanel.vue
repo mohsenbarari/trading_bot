@@ -32,11 +32,15 @@ const props = withDefaults(
     storefront?: BrokerStorefront | null
     commodities?: BrokerStorefrontCommodity[]
     defaultCommissionsToman?: Record<string, number>
+    logoUrl?: string | null
+    commoditiesLoading?: boolean
   }>(),
   {
     storefront: null,
     commodities: () => [],
     defaultCommissionsToman: () => ({}),
+    logoUrl: undefined,
+    commoditiesLoading: false,
   },
 )
 
@@ -167,7 +171,9 @@ const logoFileInputRef = ref<HTMLInputElement | null>(null)
 let logoController: AbortController | null = null
 
 const effectiveLogoPreviewUrl = computed(
-  () => pendingLogoPreviewUrl.value || logoPreviewUrl.value,
+  () =>
+    pendingLogoPreviewUrl.value ||
+    (props.logoUrl !== undefined ? props.logoUrl : logoPreviewUrl.value),
 )
 
 const isEdit = computed(() => props.mode === 'edit')
@@ -446,6 +452,10 @@ async function loadLogoPreview() {
   logoController?.abort()
   logoController = null
   revokeLogoPreview()
+  if (props.logoUrl !== undefined) {
+    revokeLogoPreview()
+    return
+  }
   const storefront = props.storefront
   if (!isEdit.value || !storefront?.has_logo) return
   const controller = new AbortController()
@@ -904,7 +914,11 @@ onBeforeUnmount(() => {
             class="branding-panel__commission-empty"
             data-testid="branding-commission-empty-hint"
           >
-            ابتدا از تب کالاها، کالاها را همگام‌سازی کنید
+            {{
+              props.commoditiesLoading
+                ? 'در حال دریافت فهرست سکه‌ها...'
+                : 'ابتدا از تب کالاها، کالاها را همگام‌سازی کنید'
+            }}
           </p>
           <div v-else class="branding-panel__commission-grid">
             <AppFormField

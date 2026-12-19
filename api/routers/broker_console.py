@@ -406,6 +406,12 @@ def _enum_value(value) -> str | None:
     return str(getattr(value, "value", value))
 
 
+def _iso_or_none(value):
+    if value is None:
+        return None
+    return value.isoformat() if hasattr(value, "isoformat") else value
+
+
 async def _storefront_payload(db: AsyncSession, storefront) -> dict:
     active_customer_count = await count_active_storefront_customers(db, storefront.id)
     subdomain_locked = active_customer_count > 0
@@ -563,11 +569,11 @@ def _serialize_order(order) -> dict:
         "status": _enum_value(order.status),
         "customer_note": order.customer_note,
         "rejection_reason": order.rejection_reason,
-        "expires_at": order.expires_at,
-        "decided_at": order.decided_at,
+        "expires_at": _iso_or_none(order.expires_at),
+        "decided_at": _iso_or_none(order.decided_at),
         "decided_by_user_id": order.decided_by_user_id,
         "version_id": int(order.version_id or 1),
-        "created_at": getattr(order, "created_at", None),
+        "created_at": _iso_or_none(getattr(order, "created_at", None)),
     }
 
 
@@ -585,7 +591,7 @@ def _serialize_chat_message(message) -> dict:
         "receipt_size_bytes": message.receipt_size_bytes,
         "is_read_by_broker": bool(message.is_read_by_broker),
         "is_read_by_customer": bool(message.is_read_by_customer),
-        "created_at": getattr(message, "created_at", None),
+        "created_at": _iso_or_none(getattr(message, "created_at", None)),
     }
 
 
@@ -789,11 +795,16 @@ async def delete_storefront_logo(
 
 @router.get("/storefront/logo")
 async def get_storefront_logo(
+    variant: str | None = Query(default=None),
     current_user: User = Depends(get_eligible_broker_user),
     db: AsyncSession = Depends(get_db),
 ):
     storefront = await _require_owned_storefront(db, current_user)
     logo_path = getattr(storefront, "logo_file_path", None)
+    if variant == "thumb":
+        thumb_path = getattr(storefront, "icon_192_file_path", None)
+        if thumb_path:
+            logo_path = thumb_path
     if not logo_path:
         raise HTTPException(
             status_code=404,

@@ -1120,3 +1120,200 @@ describe('PWA install prompt UX', () => {
   })
 })
 
+describe('Storefront live chat polling and performance optimizations', () => {
+  let wrapper: VueWrapper | null = null
+
+  beforeEach(() => {
+    ws.instances.length = 0
+    vi.clearAllMocks()
+    localStorage.clear()
+    __resetStorefrontPwaInstallForTests()
+    api.readInjectedBootstrap.mockReturnValue(null)
+    api.getPublicBootstrap.mockResolvedValue({
+      ...publicInfo,
+      logo_url: '/api/storefront/public/logo?v=10',
+      icon_192_url: '/api/storefront/public/icon-192.png?v=10',
+      icon_512_url: '/api/storefront/public/icon-512.png?v=10',
+    })
+    api.hasSession.mockReturnValue(true)
+    api.getAccessToken.mockReturnValue('access-token')
+    api.getMe.mockResolvedValue(customerFixture)
+    api.getPrices.mockResolvedValue(board)
+    api.getOrders.mockResolvedValue([])
+    api.getChatMessages.mockResolvedValue([
+      {
+        id: 1,
+        storefront_id: 3,
+        broker_customer_id: 9,
+        sender_role: 'customer',
+        related_order_id: null,
+        text: 'پیام اولیه مشتری',
+        receipt_file_id: null,
+        receipt_mime_type: null,
+        receipt_size_bytes: null,
+        is_read_by_broker: true,
+        is_read_by_customer: true,
+        created_at: '2026-12-14T10:00:00Z',
+      },
+    ])
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      value: 'visible',
+    })
+  })
+
+  afterEach(() => {
+    wrapper?.unmount()
+    wrapper = null
+    vi.useRealTimers()
+    delete (document as { visibilityState?: string }).visibilityState
+  })
+
+  it('polls chat every 4s only while visible on chat tab, merges without duplicates or errors, and pauses on hide/switch/unmount', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    wrapper = mount(App)
+    await flushPromises()
+    await confirmEntryNotice(wrapper)
+
+    expect(api.getChatMessages).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(8_000)
+    await flushPromises()
+    expect(api.getChatMessages).not.toHaveBeenCalled()
+
+    await wrapper.findAll('.sf-nav-item')[2].trigger('click')
+    await flushPromises()
+    expect(api.getChatMessages).toHaveBeenCalledTimes(1)
+    expect(wrapper.findAll('.sf-bubble')).toHaveLength(1)
+
+    api.getChatMessages.mockResolvedValueOnce([
+      {
+        id: 1,
+        storefront_id: 3,
+        broker_customer_id: 9,
+        sender_role: 'customer',
+        related_order_id: null,
+        text: 'پیام اولیه مشتری',
+        receipt_file_id: null,
+        receipt_mime_type: null,
+        receipt_size_bytes: null,
+        is_read_by_broker: true,
+        is_read_by_customer: true,
+        created_at: '2026-12-14T10:00:00Z',
+      },
+      {
+        id: 2,
+        storefront_id: 3,
+        broker_customer_id: 9,
+        sender_role: 'broker',
+        related_order_id: null,
+        text: 'پاسخ زنده مجموعه',
+        receipt_file_id: null,
+        receipt_mime_type: null,
+        receipt_size_bytes: null,
+        is_read_by_broker: true,
+        is_read_by_customer: true,
+        created_at: '2026-12-14T10:00:05Z',
+      },
+    ])
+
+    await vi.advanceTimersByTimeAsync(4_000)
+    await flushPromises()
+    expect(api.getChatMessages).toHaveBeenCalledTimes(2)
+    expect(wrapper.findAll('.sf-bubble')).toHaveLength(2)
+    expect(wrapper.text()).toContain('پاسخ زنده مجموعه')
+
+    // Transient polling error must not wipe messages or show an error banner
+    api.getChatMessages.mockRejectedValueOnce(new Error('network blip'))
+    await vi.advanceTimersByTimeAsync(4_000)
+    await flushPromises()
+    expect(api.getChatMessages).toHaveBeenCalledTimes(3)
+    expect(wrapper.findAll('.sf-bubble')).toHaveLength(2)
+    expect(wrapper.find('.sf-banner--error').exists()).toBe(false)
+
+    // Pauses while hidden
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      value: 'hidden',
+    })
+    document.dispatchEvent(new Event('visibilitychange'))
+    await vi.advanceTimersByTimeAsync(8_000)
+    await flushPromises()
+    expect(api.getChatMessages).toHaveBeenCalledTimes(3)
+
+    // Resumes immediately on visibilitychange -> visible
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      value: 'visible',
+    })
+    document.dispatchEvent(new Event('visibilitychange'))
+    await flushPromises()
+    expect(api.getChatMessages).toHaveBeenCalledTimes(4)
+
+    // Stops on tab switch
+    await wrapper.findAll('.sf-nav-item')[0].trigger('click')
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(8_000)
+    await flushPromises()
+    expect(api.getChatMessages).toHaveBeenCalledTimes(4)
+
+    // Stops cleanly on unmount
+    await wrapper.findAll('.sf-nav-item')[2].trigger('click')
+    await flushPromises()
+    const countBeforeUnmount = api.getChatMessages.mock.calls.length
+    wrapper.unmount()
+    wrapper = null
+    await vi.advanceTimersByTimeAsync(8_000)
+    await flushPromises()
+    expect(api.getChatMessages).toHaveBeenCalledTimes(countBeforeUnmount)
+  })
+
+  it('syncs chat messages on WebSocket reconnect while on chat tab', async () => {
+    wrapper = mount(App)
+    await flushPromises()
+    await confirmEntryNotice(wrapper)
+    await wrapper.findAll('.sf-nav-item')[2].trigger('click')
+    await flushPromises()
+    expect(api.getChatMessages).toHaveBeenCalledTimes(1)
+
+    const client = ws.instances[ws.instances.length - 1]
+    client.options.onStateChange?.('open')
+    await flushPromises()
+    expect(api.getChatMessages).toHaveBeenCalledTimes(1)
+
+    client.options.onStateChange?.('closed')
+    client.options.onStateChange?.('open')
+    await flushPromises()
+    expect(api.getChatMessages).toHaveBeenCalledTimes(2)
+  })
+
+  it('deduplicates concurrent overlapping loadPrices calls and prefers icon_192_url for BrandMark', async () => {
+    let resolvePrices!: (value: unknown) => void
+    api.getPrices.mockImplementationOnce(() => Promise.resolve(board))
+    wrapper = mount(App)
+    await flushPromises()
+    await confirmEntryNotice(wrapper)
+
+    expect(wrapper.get('.sf-topbar .sf-brand__logo img').attributes('src')).toBe(
+      '/api/storefront/public/icon-192.png?v=10',
+    )
+
+    api.getPrices.mockClear()
+    api.getPrices.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolvePrices = resolve
+        }),
+    )
+
+    const client = ws.instances[ws.instances.length - 1]
+    client.options.onEvent({ event: 'broker_storefront:board_updated', data: {} })
+    client.options.onEvent({ event: 'broker_storefront:board_updated', data: {} })
+    document.dispatchEvent(new Event('visibilitychange'))
+    await flushPromises()
+    expect(api.getPrices).toHaveBeenCalledTimes(1)
+
+    resolvePrices(board)
+    await flushPromises()
+  })
+})
+

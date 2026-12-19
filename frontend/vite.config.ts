@@ -114,8 +114,25 @@ export default defineConfig({
         clientsClaim: true,
         skipWaiting: true,
         importScripts: ['share-target-sw.js', 'upload-background-sw.js', 'push-notifications-sw.js'],
-        globPatterns: ['index.html', 'assets/index-*.{js,css}'],
+        navigateFallback: null,
+        globPatterns: ['assets/index-*.{js,css}'],
         runtimeCaching: [
+          {
+            urlPattern: ({ request, sameOrigin, url }) =>
+              sameOrigin &&
+              request.mode === 'navigate' &&
+              !/^\/api\//.test(url.pathname) &&
+              !/^\/share-receive/.test(url.pathname),
+            handler: 'NetworkFirst',
+            options: {
+              cacheName: 'navigation-shell-v1',
+              networkTimeoutSeconds: 4,
+              expiration: {
+                maxEntries: 16,
+                maxAgeSeconds: 7 * 24 * 60 * 60,
+              },
+            },
+          },
           {
             urlPattern: ({ request, sameOrigin, url }) =>
               sameOrigin &&
@@ -126,7 +143,7 @@ export default defineConfig({
                 request.destination === 'image'),
             handler: 'CacheFirst',
             options: {
-              cacheName: 'hashed-assets-runtime-v1',
+              cacheName: 'hashed-assets-runtime-v2',
               expiration: {
                 maxEntries: 200,
                 maxAgeSeconds: 30 * 24 * 60 * 60,

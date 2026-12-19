@@ -56,6 +56,7 @@ type StatusKind = 'apex' | 'not_found' | 'suspended' | 'error'
 
 const PAGE_SIZE = 50
 const FALLBACK_POLL_MS = 60_000
+const CHAT_POLL_INTERVAL_MS = 4_000
 
 const injectedBootstrap = readInjectedBootstrap()
 let usedInitialInjectedBootstrap = Boolean(injectedBootstrap)
@@ -97,6 +98,11 @@ const { refreshPromptEligibility } = useStorefrontPwaInstall()
 
 let wsClient: StorefrontWsClient | null = null
 let fallbackPollTimer: ReturnType<typeof setInterval> | null = null
+let pricesInFlight: Promise<void> | null = null
+let chatPollTimer: ReturnType<typeof setInterval> | null = null
+let chatPollController: AbortController | null = null
+let chatPollInFlight = false
+let hasConnectedWsOnce = false
 
 configureStorefrontApi({
   readTokens: readStoredSession,
@@ -169,8 +175,62 @@ function describeError(error: unknown): string {
   return 'ارتباط با سرور برقرار نشد؛ لطفاً دوباره تلاش کنید.'
 }
 
+function stopChatPolling(): void {
+  if (chatPollTimer !== null) {
+    clearInterval(chatPollTimer)
+    chatPollTimer = null
+  }
+  if (chatPollController) {
+    chatPollController.abort()
+    chatPollController = null
+  }
+  chatPollInFlight = false
+}
+
+async function pollChatSilently(): Promise<void> {
+  if (
+    !customer.value ||
+    bootstrapState.value !== 'ready' ||
+    activeTab.value !== 'chat' ||
+    document.visibilityState !== 'visible' ||
+    chatPollInFlight ||
+    loading.chat ||
+    loading.older
+  ) {
+    return
+  }
+  chatPollInFlight = true
+  const controller = new AbortController()
+  chatPollController = controller
+  try {
+    await loadChat({ reset: true, silent: true }, controller.signal)
+  } finally {
+    if (chatPollController === controller) chatPollController = null
+    chatPollInFlight = false
+  }
+}
+
+function syncChatPolling(): void {
+  const shouldPoll =
+    Boolean(customer.value) &&
+    bootstrapState.value === 'ready' &&
+    activeTab.value === 'chat' &&
+    document.visibilityState === 'visible'
+  if (!shouldPoll) {
+    stopChatPolling()
+    return
+  }
+  if (chatPollTimer === null) {
+    chatPollTimer = setInterval(() => {
+      void pollChatSilently()
+    }, CHAT_POLL_INTERVAL_MS)
+  }
+}
+
 function handleStorefrontUnavailable(): void {
   bootstrapState.value = 'suspended'
+  hasConnectedWsOnce = false
+  stopChatPolling()
   disconnectRealtime()
 }
 
@@ -185,6 +245,8 @@ function handleSessionExpired(reason?: string): void {
   orders.value = []
   messages.value = []
   prices.value = null
+  hasConnectedWsOnce = false
+  stopChatPolling()
   disconnectRealtime()
 }
 
@@ -194,19 +256,29 @@ function syncStorefrontTradingOpen(tradingOpen: boolean): void {
   }
 }
 
-async function loadPrices(signal?: AbortSignal): Promise<void> {
-  loading.prices = true
-  errors.prices = ''
-  try {
-    const board = await getPrices(signal)
-    if (signal?.aborted) return
-    prices.value = board
-    syncStorefrontTradingOpen(board.is_trading_open)
-  } catch (error) {
-    if (!signal?.aborted) errors.prices = describeError(error)
-  } finally {
-    if (!signal?.aborted) loading.prices = false
+function loadPrices(signal?: AbortSignal): Promise<void> {
+  if (signal === undefined && pricesInFlight !== null) {
+    return pricesInFlight
   }
+  const task = (async (): Promise<void> => {
+    loading.prices = true
+    errors.prices = ''
+    try {
+      const board = await getPrices(signal)
+      if (signal?.aborted) return
+      prices.value = board
+      syncStorefrontTradingOpen(board.is_trading_open)
+    } catch (error) {
+      if (!signal?.aborted) errors.prices = describeError(error)
+    } finally {
+      if (!signal?.aborted) loading.prices = false
+    }
+  })()
+  if (signal !== undefined) return task
+  pricesInFlight = task
+  return task.finally(() => {
+    if (pricesInFlight === task) pricesInFlight = null
+  })
 }
 
 async function loadOrders(reset = true, signal?: AbortSignal): Promise<void> {
@@ -238,33 +310,35 @@ function sortMessages(list: StorefrontChatMessage[]): StorefrontChatMessage[] {
 }
 
 async function loadChat(
-  options: { beforeId?: number | null; reset?: boolean } = {},
+  options: { beforeId?: number | null; reset?: boolean; silent?: boolean } = {},
   signal?: AbortSignal,
 ): Promise<void> {
   const reset = options.reset ?? true
-  if (reset) {
-    loading.chat = true
-  } else {
-    loading.older = true
+  const silent = Boolean(options.silent)
+  if (!silent) {
+    if (reset) {
+      loading.chat = true
+    } else {
+      loading.older = true
+    }
+    errors.chat = ''
   }
-  errors.chat = ''
   try {
     const page = await getChatMessages(
       { beforeId: options.beforeId ?? null, limit: PAGE_SIZE },
       signal,
     )
+    if (signal?.aborted) return
     if (reset) {
       const merged = new Map<number, StorefrontChatMessage>()
-      let maxFetchedId = 0
+      for (const existing of messages.value) {
+        if (typeof existing.id === 'number') {
+          merged.set(existing.id, existing)
+        }
+      }
       for (const message of page) {
         if (typeof message.id === 'number') {
           merged.set(message.id, message)
-          if (message.id > maxFetchedId) maxFetchedId = message.id
-        }
-      }
-      for (const existing of messages.value) {
-        if (typeof existing.id === 'number' && !merged.has(existing.id) && existing.id > maxFetchedId) {
-          merged.set(existing.id, existing)
         }
       }
       messages.value = sortMessages([...merged.values()])
@@ -276,12 +350,16 @@ async function loadChat(
         ...messages.value,
       ])
     }
-    messagesHasMore.value = page.length === PAGE_SIZE
+    if (!silent) {
+      messagesHasMore.value = page.length === PAGE_SIZE
+    }
   } catch (error) {
-    if (!signal?.aborted) errors.chat = describeError(error)
+    if (!silent && !signal?.aborted) errors.chat = describeError(error)
   } finally {
-    loading.chat = false
-    loading.older = false
+    if (!silent) {
+      loading.chat = false
+      loading.older = false
+    }
   }
 }
 
@@ -313,6 +391,7 @@ async function restoreSession(): Promise<void> {
     customer.value = await getMe()
     sessionChecked.value = true
     connectRealtime()
+    syncChatPolling()
     await companionRefresh
   } catch (error) {
     companionController.abort()
@@ -384,6 +463,7 @@ async function handleAuthenticated(auth: AuthTokenResponse): Promise<void> {
   sessionNotice.value = ''
   await refreshAll()
   connectRealtime()
+  syncChatPolling()
 }
 function disconnectRealtime(): void {
   if (wsClient) {
@@ -405,6 +485,16 @@ function connectRealtime(): void {
     onStorefrontUnavailable: handleStorefrontUnavailable,
     onStateChange: (state) => {
       wsState.value = state
+      if (state === 'open') {
+        if (hasConnectedWsOnce) {
+          void loadPrices()
+          void loadOrders(true)
+          if (activeTab.value === 'chat') {
+            void pollChatSilently()
+          }
+        }
+        hasConnectedWsOnce = true
+      }
     },
   })
   wsClient.connect()
@@ -586,6 +676,7 @@ function changeTab(tab: TabKey): void {
       void loadChat({ reset: true })
     }
   }
+  syncChatPolling()
   if (tab === 'prices' && prices.value === null) void loadPrices()
   if (tab === 'orders' && orders.value.length === 0 && !loading.orders) {
     void loadOrders(true)
@@ -620,6 +711,8 @@ async function confirmLogout(): Promise<void> {
   messages.value = []
   prices.value = null
   activeTab.value = 'prices'
+  hasConnectedWsOnce = false
+  stopChatPolling()
   disconnectRealtime()
 }
 
@@ -628,8 +721,15 @@ function handleVisibilityChange(): void {
     refreshPromptEligibility()
     if (customer.value && bootstrapState.value === 'ready') {
       void loadPrices()
+      if (activeTab.value === 'chat') {
+        void pollChatSilently()
+      }
+      if (wsState.value === 'closed') {
+        connectRealtime()
+      }
     }
   }
+  syncChatPolling()
 }
 
 onMounted(() => {
@@ -648,6 +748,7 @@ onBeforeUnmount(() => {
     clearInterval(fallbackPollTimer)
     fallbackPollTimer = null
   }
+  stopChatPolling()
   disconnectRealtime()
 })
 </script>
@@ -671,7 +772,10 @@ onBeforeUnmount(() => {
     <header class="sf-topbar">
       <div class="sf-shell sf-topbar__inner">
         <div class="sf-brand">
-          <BrandMark :brand-name="brandName" :logo-url="storefront?.logo_url ?? null" />
+          <BrandMark
+            :brand-name="brandName"
+            :logo-url="storefront?.icon_192_url || storefront?.logo_url || null"
+          />
           <div style="min-width: 0">
             <div class="sf-brand__name">{{ brandName }}</div>
             <div v-if="storefront" class="sf-brand__sub">{{ storefront.subdomain }}</div>

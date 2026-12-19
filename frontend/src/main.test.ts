@@ -379,6 +379,57 @@ describe('main.ts', () => {
     errorSpy.mockRestore()
   })
 
+  it('checks for a newer service worker when visible, throttled and skipping hidden tabs', async () => {
+    setReadyState('complete')
+    setTelegram(true)
+    let visibility: DocumentVisibilityState = 'hidden'
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => visibility,
+    })
+    const docAddSpy = vi.spyOn(document, 'addEventListener')
+    const nowSpy = vi.spyOn(Date, 'now')
+    const update = vi.fn(() => Promise.resolve())
+    const registration = { update }
+
+    try {
+      await importFreshMain()
+      getTimeoutByDelay(250)?.fn()
+      expect(mainMocks.registerSW).toHaveBeenCalledTimes(1)
+
+      const registerOptions = mainMocks.registerSW.mock.calls[0]?.[0]
+      registerOptions.onRegisteredSW('/sw.js', registration)
+
+      const visibilityCalls = docAddSpy.mock.calls.filter(([type]) => type === 'visibilitychange')
+      expect(visibilityCalls).toHaveLength(1)
+      const visibilityListener = visibilityCalls[0]?.[1] as EventListener
+
+      nowSpy.mockReturnValue(1_000_000)
+      visibility = 'hidden'
+      visibilityListener(new Event('visibilitychange'))
+      expect(update).not.toHaveBeenCalled()
+
+      visibility = 'visible'
+      visibilityListener(new Event('visibilitychange'))
+      expect(update).toHaveBeenCalledTimes(1)
+
+      nowSpy.mockReturnValue(1_059_999)
+      visibilityListener(new Event('visibilitychange'))
+      expect(update).toHaveBeenCalledTimes(1)
+
+      nowSpy.mockReturnValue(1_060_000)
+      visibilityListener(new Event('visibilitychange'))
+      expect(update).toHaveBeenCalledTimes(2)
+
+      registerOptions.onRegisteredSW('/sw.js', registration)
+      expect(docAddSpy.mock.calls.filter(([type]) => type === 'visibilitychange')).toHaveLength(1)
+    } finally {
+      delete (document as any).visibilityState
+      docAddSpy.mockRestore()
+      nowSpy.mockRestore()
+    }
+  })
+
   it('skips loading telegram-web-app.js in regular browsers and loads it inside Telegram WebApp contexts', async () => {
     setReadyState('complete')
     const originalUa = navigator.userAgent

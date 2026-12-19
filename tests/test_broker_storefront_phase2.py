@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import io
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -15,6 +16,7 @@ from PIL import Image
 
 import schemas
 from api.routers import broker_console
+from api.routers import storefront as storefront_router
 from api.routers.users import update_user
 from core.background_job_authority import (
     JOB_BROKER_ORDER_EXPIRY,
@@ -1811,6 +1813,195 @@ class PostAuditRegressionTests(unittest.IsolatedAsyncioTestCase):
                 publish_storefront_realtime_event(5, 10, "broker_storefront:test", {"ok": True})
         runtime_warnings = [w for w in caught if issubclass(w.category, RuntimeWarning)]
         self.assertEqual(runtime_warnings, [])
+
+    async def test_publish_user_event_serializes_datetime_payload_without_redis_publish_error(self):
+        from core import db as core_db
+        from core import production_test_isolation as isolation
+        from core import utils as core_utils
+
+        published = []
+
+        class _FakeRedisClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+            async def publish(self, channel, message):
+                published.append((channel, message))
+                return 1
+
+        class _SessionContext:
+            async def __aenter__(self):
+                return SimpleNamespace()
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        created_at = datetime(2026, 5, 1, 12, 30, tzinfo=timezone.utc)
+        with patch.object(
+            core_db, "AsyncSessionLocal", MagicMock(return_value=_SessionContext())
+        ), patch.object(
+            isolation,
+            "should_suppress_user_notification",
+            AsyncMock(return_value=False),
+        ), patch.object(
+            core_utils,
+            "redis",
+            SimpleNamespace(Redis=MagicMock(return_value=_FakeRedisClient())),
+        ), patch.object(
+            core_utils.logger, "warning"
+        ) as warning_mock:
+            await core_utils.publish_user_event(
+                10,
+                "broker_storefront:chat_message",
+                {"created_at": created_at, "amount": Decimal("1.5")},
+            )
+
+        self.assertEqual(len(published), 1)
+        channel, raw = published[0]
+        self.assertEqual(channel, "notifications:10")
+        payload = json.loads(raw)
+        self.assertEqual(payload["event"], "broker_storefront:chat_message")
+        serialized_created_at = payload["data"]["created_at"]
+        self.assertIsInstance(serialized_created_at, str)
+        self.assertEqual(datetime.fromisoformat(serialized_created_at), created_at)
+        self.assertEqual(payload["data"]["amount"], "1.5")
+        for call in warning_mock.call_args_list:
+            self.assertNotIn("Redis Publish Error", str(call))
+
+    async def test_post_chat_message_publishes_iso_created_at_and_customer_scoped_event(self):
+        import asyncio
+        from core import broker_order_expiry as expiry_mod
+
+        created_at = datetime(2026, 5, 1, 12, 0, tzinfo=timezone.utc)
+
+        class _StampedFakeDB(FakeAsyncDB):
+            async def flush(self):
+                await super().flush()
+                for obj in self.added:
+                    if getattr(obj, "created_at", None) is None:
+                        obj.created_at = created_at
+
+        db = _StampedFakeDB(
+            [
+                FakeExecuteResult(scalar_one_value=make_customer()),
+                FakeExecuteResult(scalar_one_value=make_storefront()),
+                FakeExecuteResult(scalar_one_value=make_customer()),
+            ]
+        )
+        user_channel_events = []
+        storefront_channel_payloads = []
+
+        class _FakeRedisClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+            async def publish(self, channel, message):
+                storefront_channel_payloads.append((channel, message))
+                return 1
+
+        async def _capture_user_event(user_id, event, payload):
+            user_channel_events.append((user_id, event, payload))
+
+        with patch.object(
+            broker_console,
+            "get_storefront_by_owner",
+            AsyncMock(return_value=make_storefront()),
+        ), patch.object(
+            expiry_mod,
+            "publish_user_event",
+            AsyncMock(side_effect=_capture_user_event),
+        ), patch.object(
+            expiry_mod,
+            "redis",
+            SimpleNamespace(Redis=MagicMock(return_value=_FakeRedisClient())),
+        ):
+            payload = await broker_console.post_chat_message(
+                7,
+                text="پاسخ",
+                related_order_id=None,
+                receipt=None,
+                current_user=SimpleNamespace(id=10),
+                db=db,
+            )
+            if expiry_mod._BACKGROUND_PUBLISH_TASKS:
+                await asyncio.gather(*list(expiry_mod._BACKGROUND_PUBLISH_TASKS))
+
+        self.assertEqual(payload["created_at"], created_at.isoformat())
+        self.assertEqual(len(user_channel_events), 1)
+        user_id, event_type, user_payload = user_channel_events[0]
+        self.assertEqual(user_id, 10)
+        self.assertEqual(event_type, "broker_storefront:chat_message")
+        self.assertEqual(user_payload["created_at"], created_at.isoformat())
+
+        self.assertEqual(len(storefront_channel_payloads), 1)
+        channel, raw = storefront_channel_payloads[0]
+        self.assertEqual(channel, "storefront:5:events")
+        storefront_event = json.loads(raw)
+        self.assertEqual(storefront_event["event"], "broker_storefront:chat_message")
+        self.assertEqual(storefront_event["data"]["created_at"], created_at.isoformat())
+        self.assertEqual(storefront_event["data"]["broker_customer_id"], 7)
+        visible = storefront_router.storefront_event_visible_to_customer
+        self.assertTrue(visible(storefront_event, 7))
+        self.assertFalse(visible(storefront_event, 8))
+
+    async def test_storefront_logo_variant_thumb_serves_icon_192_and_falls_back_to_logo(self):
+        logo_path = "uploads/storefront/logos/5/logo.png"
+        thumb_path = "uploads/storefront/logos/5/icon192.png"
+        with tempfile.TemporaryDirectory() as tmp:
+            resolved_path = Path(tmp) / "logo.png"
+            resolved_path.write_bytes(b"png-bytes")
+
+            with patch.object(
+                broker_console,
+                "get_storefront_by_owner",
+                AsyncMock(
+                    return_value=make_storefront(
+                        logo_file_path=logo_path,
+                        icon_192_file_path=thumb_path,
+                    )
+                ),
+            ), patch.object(
+                broker_console,
+                "resolve_contained_storefront_file",
+                MagicMock(return_value=resolved_path),
+            ) as resolve_mock:
+                response = await broker_console.get_storefront_logo(
+                    variant="thumb",
+                    current_user=SimpleNamespace(id=10),
+                    db=FakeAsyncDB(),
+                )
+            resolve_mock.assert_called_once_with(thumb_path, expected_subdir="logos")
+            self.assertEqual(response.media_type, "image/png")
+            self.assertEqual(response.headers["cache-control"], "private, no-store")
+
+            with patch.object(
+                broker_console,
+                "get_storefront_by_owner",
+                AsyncMock(
+                    return_value=make_storefront(
+                        logo_file_path=logo_path,
+                        icon_192_file_path=None,
+                    )
+                ),
+            ), patch.object(
+                broker_console,
+                "resolve_contained_storefront_file",
+                MagicMock(return_value=resolved_path),
+            ) as resolve_mock:
+                fallback = await broker_console.get_storefront_logo(
+                    variant="thumb",
+                    current_user=SimpleNamespace(id=10),
+                    db=FakeAsyncDB(),
+                )
+            resolve_mock.assert_called_once_with(logo_path, expected_subdir="logos")
+            self.assertEqual(fallback.media_type, "image/png")
+            self.assertEqual(fallback.headers["cache-control"], "private, no-store")
 
 
 if __name__ == "__main__":

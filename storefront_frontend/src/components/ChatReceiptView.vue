@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref, watch } from 'vue'
+import { nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { ImagePlus, Loader2, Send, X } from 'lucide-vue-next'
 import {
   formatDateTime,
@@ -36,6 +36,7 @@ const sending = ref(false)
 const errorMessage = ref('')
 const fileError = ref('')
 const lightboxUrl = ref<string | null>(null)
+const chatEndRef = ref<HTMLElement | null>(null)
 const receiptUrls = ref<Record<number, string>>({})
 const receiptFailures = ref<Record<number, boolean>>({})
 const controllers = new Map<number, AbortController>()
@@ -89,6 +90,19 @@ watch(
     }
   },
   { immediate: true, deep: true },
+)
+
+watch(
+  () => {
+    const last = props.messages[props.messages.length - 1]
+    return typeof last?.id === 'number' ? last.id : 0
+  },
+  (nextId, previousId) => {
+    if (nextId <= previousId) return
+    void nextTick(() => {
+      chatEndRef.value?.scrollIntoView?.({ behavior: 'smooth', block: 'end' })
+    })
+  },
 )
 
 function onFileChange(event: Event): void {
@@ -235,6 +249,7 @@ onBeforeUnmount(() => {
           </span>
         </div>
       </article>
+      <div ref="chatEndRef" aria-hidden="true"></div>
     </div>
 
     <form class="sf-card sf-composer" style="margin-top: 14px" @submit.prevent="send">

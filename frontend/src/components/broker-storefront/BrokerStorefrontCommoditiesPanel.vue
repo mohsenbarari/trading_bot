@@ -51,7 +51,7 @@ const emit = defineEmits<{
   'auto-open-handled': []
 }>()
 
-const commodities = ref<BrokerStorefrontCommodity[]>([])
+const commodities = ref<BrokerStorefrontCommodity[]>([...(props.commodities ?? [])])
 const catalog = ref<CommodityCatalogItem[]>([])
 const loading = ref(false)
 const error = ref<string | null>(null)

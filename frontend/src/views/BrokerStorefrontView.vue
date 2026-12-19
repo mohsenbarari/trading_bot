@@ -59,6 +59,7 @@ const audioPrimed = ref(false)
 const commoditiesTotal = ref(0)
 const commoditiesEnabled = ref(0)
 const storefrontCommodities = ref<BrokerStorefrontCommodity[]>([])
+const commoditiesLoading = ref(false)
 const customersRefreshVersion = ref(0)
 const autoOpenCommodityCreate = ref(false)
 let landingTabResolved = false
@@ -67,6 +68,7 @@ const chatUnreadCount = ref(0)
 const chatTargetCustomer = ref<{ id: number; full_name: string; mobile_number: string } | null>(null)
 const activeChatCustomerId = ref<number | null>(null)
 const latestIncomingChatMessage = ref<BrokerChatMessage | null>(null)
+const chatReconnectVersion = ref(0)
 
 const logoUrl = ref<string | null>(null)
 const tradingBusy = ref(false)
@@ -159,6 +161,7 @@ async function refreshChatUnread() {
 
 async function refreshCommoditiesSummary() {
   if (!storefront.value) return
+  commoditiesLoading.value = true
   try {
     const rows = await getStorefrontCommodities()
     storefrontCommodities.value = rows
@@ -166,6 +169,8 @@ async function refreshCommoditiesSummary() {
     commoditiesEnabled.value = rows.filter((row) => row.is_enabled).length
   } catch {
     // Commodity summary is advisory; the commodities panel owns its own errors.
+  } finally {
+    commoditiesLoading.value = false
   }
 }
 
@@ -182,6 +187,7 @@ async function refreshStorefront() {
 async function loadStorefrontDashboard(signal: AbortSignal) {
   ordersLoading.value = true
   ordersError.value = null
+  commoditiesLoading.value = true
   try {
     const [ordersResult, threadsResult, commoditiesResult] = await Promise.allSettled([
       getBrokerOrders({ limit: 50 }, signal),
@@ -215,7 +221,10 @@ async function loadStorefrontDashboard(signal: AbortSignal) {
       ordersError.value = errorText(ordersResult.reason, 'دریافت اطلاعات وب‌اپ ممکن نشد.')
     }
   } finally {
-    if (!signal.aborted) ordersLoading.value = false
+    if (!signal.aborted) {
+      ordersLoading.value = false
+      commoditiesLoading.value = false
+    }
   }
 }
 
@@ -286,7 +295,7 @@ async function loadLogo() {
   logoController = controller
   try {
     const url = await fetchAuthenticatedMediaBlobUrl(
-      `/api/broker-console/storefront/logo?v=${current.version_id}`,
+      `/api/broker-console/storefront/logo?v=${current.version_id}&variant=thumb`,
       controller.signal,
     )
     if (controller.signal.aborted) {
@@ -373,6 +382,13 @@ function handleOverviewNavigate(
 function handleNavSelect(tab: string) {
   if (tab !== 'commodities') autoOpenCommodityCreate.value = false
   activeTab.value = tab
+  if (
+    (tab === 'customers' || tab === 'branding') &&
+    storefrontCommodities.value.length === 0 &&
+    !commoditiesLoading.value
+  ) {
+    void refreshCommoditiesSummary()
+  }
 }
 
 function openInviteCreate() {
@@ -380,6 +396,9 @@ function openInviteCreate() {
   inviteCustomer.value = null
   inviteJustCreated.value = false
   inviteOpen.value = true
+  if (storefrontCommodities.value.length === 0 && !commoditiesLoading.value) {
+    void refreshCommoditiesSummary()
+  }
 }
 
 function openInviteShare(customer: BrokerCustomer, justCreated = false) {
@@ -513,6 +532,7 @@ function handleReconnect() {
   void refreshOrders()
   void refreshChatUnread()
   void refreshCommoditiesSummary()
+  chatReconnectVersion.value += 1
 }
 
 function handleOrderUpdatedFromPanel(order: BrokerOrder) {
@@ -739,6 +759,7 @@ onBeforeUnmount(() => {
           <BrokerStorefrontCommoditiesPanel
             v-else-if="activeTab === 'commodities'"
             :auto-open-create="autoOpenCommodityCreate"
+            :commodities="storefrontCommodities"
             :default-commissions-toman="storefront.default_commissions_toman"
             @commodities-changed="handleCommoditiesChanged"
             @commodities-loaded="handleCommoditiesLoaded"
@@ -749,6 +770,7 @@ onBeforeUnmount(() => {
             v-else-if="activeTab === 'customers'"
             :refresh-version="customersRefreshVersion"
             :commodities="storefrontCommodities"
+            :commodities-loading="commoditiesLoading"
             :default-commissions-toman="storefront.default_commissions_toman"
             @customers-changed="handleCustomersChanged"
             @subdomain-lock-updated="handleSubdomainLockUpdated"
@@ -762,6 +784,7 @@ onBeforeUnmount(() => {
             :initial-customer-name="chatTargetCustomer?.full_name ?? null"
             :initial-customer-mobile="chatTargetCustomer?.mobile_number ?? null"
             :incoming-message="latestIncomingChatMessage"
+            :reconnect-version="chatReconnectVersion"
             @unread-changed="handleChatUnreadChanged"
             @opened-customer-handled="handleOpenedCustomerHandled"
             @active-customer-change="handleActiveChatCustomerChange"
@@ -772,6 +795,8 @@ onBeforeUnmount(() => {
             :base-domain="baseDomain"
             :storefront="storefront"
             :commodities="storefrontCommodities"
+            :logo-url="logoUrl"
+            :commodities-loading="commoditiesLoading"
             @saved="handleStorefrontSaved"
           />
         </div>
@@ -784,6 +809,7 @@ onBeforeUnmount(() => {
         :customer="inviteCustomer"
         :just-created="inviteJustCreated"
         :commodities="storefrontCommodities"
+        :commodities-loading="commoditiesLoading"
         :default-commissions-toman="storefront.default_commissions_toman"
         @created="handleInviteCreated"
       />

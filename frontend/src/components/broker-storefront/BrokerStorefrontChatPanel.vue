@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Image as ImageIcon, Paperclip, Send, X } from 'lucide-vue-next'
 import {
   AppButton,
@@ -21,12 +21,18 @@ import {
   type BrokerChatThread,
 } from '../../services/brokerStorefrontApi'
 
-const props = defineProps<{
-  initialCustomerId?: number | null
-  initialCustomerName?: string | null
-  initialCustomerMobile?: string | null
-  incomingMessage?: BrokerChatMessage | null
-}>()
+const props = withDefaults(
+  defineProps<{
+    initialCustomerId?: number | null
+    initialCustomerName?: string | null
+    initialCustomerMobile?: string | null
+    incomingMessage?: BrokerChatMessage | null
+    reconnectVersion?: number
+  }>(),
+  {
+    reconnectVersion: 0,
+  },
+)
 
 const emit = defineEmits<{
   'unread-changed': [count: number]
@@ -36,6 +42,7 @@ const emit = defineEmits<{
 
 const MAX_RECEIPT_BYTES = 8 * 1024 * 1024
 const RECEIPT_TYPES = ['image/png', 'image/jpeg', 'image/webp']
+const CHAT_POLL_INTERVAL_MS = 4000
 
 const threads = ref<BrokerChatThread[]>([])
 const threadsLoading = ref(false)
@@ -49,6 +56,7 @@ const messagesError = ref<string | null>(null)
 
 const replyText = ref('')
 const replyFile = ref<File | null>(null)
+const chatEndRef = ref<HTMLElement | null>(null)
 const replyFileName = ref('')
 const replyError = ref<string | null>(null)
 const replyNotice = ref<string | null>(null)
@@ -61,6 +69,9 @@ const activeReceiptUrl = ref<string | null>(null)
 
 let threadsController: AbortController | null = null
 let messagesController: AbortController | null = null
+let pollTimer: ReturnType<typeof setInterval> | null = null
+let pollController: AbortController | null = null
+let pollInFlight = false
 const receiptControllers = new Set<AbortController>()
 let isUnmounted = false
 
@@ -99,6 +110,18 @@ const activeCustomerMobile = computed(() => {
 })
 
 const sortedMessages = computed(() => [...messages.value].sort((left, right) => left.id - right.id))
+
+const newestMessageId = computed(() => {
+  const list = sortedMessages.value
+  return list.length ? list[list.length - 1].id : 0
+})
+
+watch(newestMessageId, (nextId, previousId) => {
+  if (nextId <= previousId) return
+  void nextTick(() => {
+    chatEndRef.value?.scrollIntoView?.({ behavior: 'smooth', block: 'end' })
+  })
+})
 
 function emitUnread() {
   emit('unread-changed', totalUnread.value)
@@ -179,6 +202,7 @@ async function loadReceiptImages(list: BrokerChatMessage[]) {
 }
 
 async function openThread(customerId: number) {
+  pollController?.abort()
   messagesController?.abort()
   for (const controller of receiptControllers) {
     controller.abort()
@@ -216,6 +240,65 @@ async function openThread(customerId: number) {
   }
 }
 
+async function pollChatSilently() {
+  if (
+    isUnmounted ||
+    document.visibilityState !== 'visible' ||
+    pollInFlight ||
+    threadsLoading.value ||
+    messagesLoading.value
+  ) {
+    return
+  }
+  pollInFlight = true
+  pollController = new AbortController()
+  const controller = pollController
+  const signal = controller.signal
+  const activeId = activeCustomerId.value
+  try {
+    const nextThreads = await getBrokerChatThreads(signal)
+    if (signal.aborted || isUnmounted) return
+    const currentActiveId = activeCustomerId.value
+    threads.value = nextThreads.map((thread) =>
+      thread.customer_id === currentActiveId ? { ...thread, unread_count: 0 } : thread,
+    )
+    emitUnread()
+    if (activeId !== null && activeCustomerId.value === activeId) {
+      const result = await getBrokerChatMessages(activeId, {}, signal)
+      if (signal.aborted || isUnmounted) return
+      if (activeCustomerId.value !== activeId) return
+      const knownIds = new Set(messages.value.map((row) => row.id))
+      const newlyAdded = result.filter((row) => !knownIds.has(row.id))
+      if (newlyAdded.length > 0) {
+        messages.value = [...messages.value, ...newlyAdded].sort(
+          (left, right) => left.id - right.id,
+        )
+        if (newlyAdded.some((row) => row.receipt_file_id)) {
+          void loadReceiptImages(newlyAdded)
+        }
+      }
+    }
+  } catch {
+    // Transient polling failures must not disrupt the open conversation.
+  } finally {
+    if (pollController === controller) pollController = null
+    pollInFlight = false
+  }
+}
+
+function handleVisibilityChange() {
+  if (document.visibilityState === 'visible') {
+    void pollChatSilently()
+  }
+}
+
+watch(
+  () => props.reconnectVersion,
+  () => {
+    void pollChatSilently()
+  },
+)
+
 function handleInitialCustomer() {
   const customerId = props.initialCustomerId
   if (!customerId) return
@@ -237,12 +320,24 @@ watch(
 )
 
 onMounted(async () => {
+  document.addEventListener('visibilitychange', handleVisibilityChange)
+  pollTimer = setInterval(() => {
+    void pollChatSilently()
+  }, CHAT_POLL_INTERVAL_MS)
   await loadThreads()
   handleInitialCustomer()
 })
 
 onBeforeUnmount(() => {
   isUnmounted = true
+  if (pollTimer !== null) {
+    clearInterval(pollTimer)
+    pollTimer = null
+  }
+  document.removeEventListener('visibilitychange', handleVisibilityChange)
+  pollController?.abort()
+  pollController = null
+  pollInFlight = false
   threadsController?.abort()
   messagesController?.abort()
   for (const controller of receiptControllers) {
@@ -520,6 +615,7 @@ function closeReceiptPreview() {
             </div>
             <span class="broker-chat__message-time">{{ formatDateTime(message.created_at) }}</span>
           </li>
+          <li ref="chatEndRef" aria-hidden="true" class="broker-chat__end-anchor"></li>
         </ul>
 
 
@@ -717,6 +813,13 @@ function closeReceiptPreview() {
   padding: 0.6rem 0.75rem;
   border-radius: var(--md-sys-shape-corner-medium);
   background: var(--md-sys-color-surface-container-high);
+}
+
+.broker-chat__end-anchor {
+  list-style: none;
+  height: 1px;
+  padding: 0;
+  margin: 0;
 }
 
 .broker-chat__message--broker {

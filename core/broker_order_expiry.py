@@ -154,13 +154,14 @@ async def run_broker_order_expiry_cycle(*, now: datetime | None = None) -> int:
             await db.commit()
 
     for order in expired_orders:
+        decided_at_val = getattr(order, "decided_at", None)
         payload = {
             "order_id": getattr(order, "id", None),
             "order_public_id": getattr(order, "order_public_id", None),
             "storefront_id": getattr(order, "storefront_id", None),
             "broker_customer_id": getattr(order, "broker_customer_id", None),
             "status": "expired",
-            "decided_at": getattr(order, "decided_at", None),
+            "decided_at": decided_at_val.isoformat() if hasattr(decided_at_val, "isoformat") else decided_at_val,
         }
         storefront = getattr(order, "storefront", None)
         owner_user_id = getattr(storefront, "owner_user_id", None) if storefront is not None else None

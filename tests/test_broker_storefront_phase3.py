@@ -1879,6 +1879,48 @@ class PWAManifestAndShellTests(unittest.TestCase):
         self.assertIn("market_header_message", me_payload)
         self.assertIn("entry_notice", me_payload)
 
+    def test_versioned_public_media_is_immutable_and_unversioned_logo_is_short_cached(self):
+        storefront = make_storefront(
+            logo_file_path="uploads/storefront/logos/5/logo.png",
+            icon_192_file_path="uploads/storefront/logos/5/icon-192.png",
+            icon_512_file_path="uploads/storefront/logos/5/icon-512.png",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            resolved = Path(tmp) / "media.png"
+            resolved.write_bytes(b"png-bytes")
+            with patch.object(
+                storefront_router,
+                "resolve_contained_storefront_file",
+                return_value=resolved,
+            ):
+                logo_v10 = _run(
+                    storefront_router.public_logo(v="10", storefront=storefront)
+                )
+                logo_unversioned = _run(
+                    storefront_router.public_logo(v=None, storefront=storefront)
+                )
+                icon_192_v = _run(
+                    storefront_router.public_icon_192(v="10", storefront=storefront)
+                )
+                icon_512_v = _run(
+                    storefront_router.public_icon_512(v="10", storefront=storefront)
+                )
+
+        self.assertEqual(
+            logo_v10.headers["cache-control"],
+            "public, max-age=31536000, immutable",
+        )
+        self.assertEqual(
+            icon_192_v.headers["cache-control"],
+            "public, max-age=31536000, immutable",
+        )
+        self.assertEqual(
+            icon_512_v.headers["cache-control"],
+            "public, max-age=31536000, immutable",
+        )
+        self.assertEqual(logo_unversioned.headers["cache-control"], "public, max-age=300")
+        self.assertEqual(logo_v10.headers["x-content-type-options"], "nosniff")
+
 
 class StorefrontHostResponseTests(unittest.TestCase):
     def response(self, db, host, full_path="", dist=None):

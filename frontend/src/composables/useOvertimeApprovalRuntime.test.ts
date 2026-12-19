@@ -433,4 +433,43 @@ describe('useOvertimeApprovalRuntime', () => {
     expect(runtime.requesterTerminalNotice.value).toBe(M15_CANCELLED)
     wrapper.unmount()
   })
+
+  it('pauses interval polling while hidden and refreshes immediately when visible', async () => {
+    let requesterPolls = 0
+    overtimeRuntimeMocks.apiFetch.mockImplementation(async (url: string) => {
+      if (url.includes('pending-owner')) return jsonResponse({ current: null, items: [] })
+      if (url.includes('pending-requester')) {
+        requesterPolls += 1
+        return jsonResponse({ items: [] })
+      }
+      return jsonResponse({})
+    })
+
+    const { wrapper } = mountRuntime()
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushPromises()
+    expect(requesterPolls).toBe(1)
+
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      value: 'hidden',
+    })
+    await vi.advanceTimersByTimeAsync(4000)
+    await flushPromises()
+    expect(requesterPolls).toBe(1)
+
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      value: 'visible',
+    })
+    document.dispatchEvent(new Event('visibilitychange'))
+    await flushPromises()
+    expect(requesterPolls).toBe(2)
+
+    await vi.advanceTimersByTimeAsync(2000)
+    await flushPromises()
+    expect(requesterPolls).toBe(3)
+
+    wrapper.unmount()
+  })
 })

@@ -29,12 +29,14 @@ const props = withDefaults(
     customer?: BrokerCustomer | null
     justCreated?: boolean
     commodities?: BrokerStorefrontCommodity[]
+    commoditiesLoading?: boolean
     defaultCommissionsToman?: Record<string, number>
   }>(),
   {
     customer: null,
     justCreated: false,
     commodities: () => [],
+    commoditiesLoading: false,
     defaultCommissionsToman: () => ({}),
   },
 )
@@ -351,37 +353,42 @@ onBeforeUnmount(() => {
         />
       </AppFormField>
 
+      <div class="broker-invite__commission" data-testid="invite-commission-section">
+        <h4>کارمزد اختصاصی هر سکه (تومان)</h4>
+        <p class="broker-invite__commission-hint">
+          خالی = پیش‌فرض سکه؛ برای کارمزد صفر عدد ۰ وارد کنید
+        </p>
+        <p
+          v-if="!sortedCommodities.length"
+          class="broker-invite__commission-empty"
+        >
+          {{
+            props.commoditiesLoading
+              ? 'در حال دریافت فهرست سکه‌ها...'
+              : 'ابتدا از تب کالاها، کالاها را همگام‌سازی کنید'
+          }}
+        </p>
+        <div v-else class="broker-invite__row">
+          <AppFormField
+            v-for="coin in sortedCommodities"
+            :key="coin.commodity_id"
+            :label="coin.display_name || coin.commodity_name || `کالا #${coin.commodity_id}`"
+          >
+            <AppInput
+              dir="ltr"
+              inputmode="numeric"
+              :placeholder="`پیش‌فرض: ${defaultCommissionForCoin(coin).toLocaleString('fa-IR')} تومان`"
+              :model-value="commodityCommissions[String(coin.commodity_id)] ?? ''"
+              :data-testid="`invite-customer-commission-${coin.commodity_id}`"
+              @update:model-value="setCommodityCommission(coin.commodity_id, String($event))"
+            />
+          </AppFormField>
+        </div>
+      </div>
+
       <details class="broker-invite__advanced">
-        <summary>تنظیمات اختیاری کارمزد، سقف معامله و پیام‌ها</summary>
+        <summary>تنظیمات اختیاری سقف معامله و پیام‌ها</summary>
         <div class="broker-invite__advanced-body">
-          <div class="broker-invite__commission" data-testid="invite-commission-section">
-            <h4>کارمزد اختصاصی هر سکه (تومان)</h4>
-            <p class="broker-invite__commission-hint">
-              خالی = پیش‌فرض سکه؛ برای کارمزد صفر عدد ۰ وارد کنید
-            </p>
-            <p
-              v-if="!sortedCommodities.length"
-              class="broker-invite__commission-empty"
-            >
-              ابتدا از تب کالاها، کالاها را همگام‌سازی کنید
-            </p>
-            <div v-else class="broker-invite__row">
-              <AppFormField
-                v-for="coin in sortedCommodities"
-                :key="coin.commodity_id"
-                :label="coin.display_name || coin.commodity_name || `کالا #${coin.commodity_id}`"
-              >
-                <AppInput
-                  dir="ltr"
-                  inputmode="numeric"
-                  :placeholder="`پیش‌فرض: ${defaultCommissionForCoin(coin).toLocaleString('fa-IR')} تومان`"
-                  :model-value="commodityCommissions[String(coin.commodity_id)] ?? ''"
-                  :data-testid="`invite-customer-commission-${coin.commodity_id}`"
-                  @update:model-value="setCommodityCommission(coin.commodity_id, String($event))"
-                />
-              </AppFormField>
-            </div>
-          </div>
           <div class="broker-invite__row">
             <AppFormField label="حداقل مقدار معامله">
               <AppInput

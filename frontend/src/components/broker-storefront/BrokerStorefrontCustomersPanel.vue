@@ -32,11 +32,13 @@ const props = withDefaults(
   defineProps<{
     refreshVersion?: number
     commodities?: BrokerStorefrontCommodity[]
+    commoditiesLoading?: boolean
     defaultCommissionsToman?: Record<string, number>
   }>(),
   {
     refreshVersion: 0,
     commodities: () => [],
+    commoditiesLoading: false,
     defaultCommissionsToman: () => ({}),
   },
 )
@@ -508,7 +510,7 @@ async function confirmDelete() {
                 {{ customerCommissionsSummary(customer) }}
               </span>
               <span v-else-if="customer.commission_rate !== null">
-                {{ formatPercent(customer.commission_rate) }}
+                {{ formatPercent(customer.commission_rate) }} (قدیمی — برای تعیین کارمزد هر سکه ویرایش کنید)
               </span>
               <span v-else>پیش‌فرض مجموعه</span>
             </dd>
@@ -614,7 +616,11 @@ async function confirmDelete() {
             v-if="!sortedCommodities.length"
             class="broker-customers__commission-empty"
           >
-            ابتدا از تب کالاها، کالاها را همگام‌سازی کنید
+            {{
+              props.commoditiesLoading
+                ? 'در حال دریافت فهرست سکه‌ها...'
+                : 'ابتدا از تب کالاها، کالاها را همگام‌سازی کنید'
+            }}
           </p>
           <div v-else class="broker-customers__commission-grid">
             <AppFormField

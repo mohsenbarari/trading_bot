@@ -96,6 +96,10 @@ PUBLIC_MEDIA_HEADERS = {
     "X-Content-Type-Options": "nosniff",
     "Cache-Control": "public, max-age=300",
 }
+PUBLIC_IMMUTABLE_MEDIA_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": "public, max-age=31536000, immutable",
+}
 PRIVATE_RECEIPT_HEADERS = {
     "X-Content-Type-Options": "nosniff",
     "Cache-Control": "private, no-store",
@@ -383,7 +387,7 @@ async def public_bootstrap(
     return payload
 
 
-def _public_media_response(stored_path: str | None):
+def _public_media_response(stored_path: str | None, *, versioned: bool = False):
     if not stored_path:
         return JSONResponse({"detail": "Not Found"}, status_code=404)
     try:
@@ -395,27 +399,41 @@ def _public_media_response(stored_path: str | None):
     return FileResponse(
         resolved,
         media_type="image/png",
-        headers=PUBLIC_MEDIA_HEADERS,
+        headers=PUBLIC_IMMUTABLE_MEDIA_HEADERS if versioned else PUBLIC_MEDIA_HEADERS,
     )
 
 
 @router.get("/public/logo")
-async def public_logo(storefront: BrokerStorefront = Depends(get_active_storefront)):
-    return _public_media_response(getattr(storefront, "logo_file_path", None))
+async def public_logo(
+    v: str | None = Query(default=None),
+    storefront: BrokerStorefront = Depends(get_active_storefront),
+):
+    return _public_media_response(
+        getattr(storefront, "logo_file_path", None),
+        versioned=bool(v and v.strip()),
+    )
 
 
 @router.get("/public/icon-192.png")
 async def public_icon_192(
+    v: str | None = Query(default=None),
     storefront: BrokerStorefront = Depends(get_active_storefront),
 ):
-    return _public_media_response(getattr(storefront, "icon_192_file_path", None))
+    return _public_media_response(
+        getattr(storefront, "icon_192_file_path", None),
+        versioned=bool(v and v.strip()),
+    )
 
 
 @router.get("/public/icon-512.png")
 async def public_icon_512(
+    v: str | None = Query(default=None),
     storefront: BrokerStorefront = Depends(get_active_storefront),
 ):
-    return _public_media_response(getattr(storefront, "icon_512_file_path", None))
+    return _public_media_response(
+        getattr(storefront, "icon_512_file_path", None),
+        versioned=bool(v and v.strip()),
+    )
 
 
 @router.get("/manifest.webmanifest")
