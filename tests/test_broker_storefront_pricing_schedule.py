@@ -658,18 +658,33 @@ class PricingEngineTests(unittest.TestCase):
     def test_trade_only_and_estimator_fallback_regimes(self):
         trade_only = _quote(latest_trade=_signal(9_560_000))
         self.assertEqual(trade_only["regime"], "trade_only")
-        self.assertGreater(trade_only["buy_base_toman"], 9_560_000)
-        self.assertLess(trade_only["sell_base_toman"], 9_560_000)
+        self.assertEqual(trade_only["buy_base_toman"], 9_574_340)
+        self.assertEqual(trade_only["sell_base_toman"], 9_545_660)
         self.assertEqual(
             trade_only["buy_base_toman"] - trade_only["sell_base_toman"],
-            95_600,
+            28_680,
         )
 
-        estimator_only = _quote(estimator_point=_estimator())
+        estimator_only = _quote(
+            estimator_point=_estimator(lower=9_630_700, upper=9_669_300)
+        )
         self.assertEqual(estimator_only["regime"], "estimator_fallback")
         self.assertEqual(estimator_only["source"], "estimator")
-        self.assertEqual(estimator_only["buy_base_toman"], 9_909_900)
-        self.assertEqual(estimator_only["sell_base_toman"], 9_390_600)
+        self.assertEqual(estimator_only["buy_base_toman"], 9_669_300)
+        self.assertEqual(estimator_only["sell_base_toman"], 9_630_700)
+
+    def test_estimator_fallback_stays_tight_around_estimated_when_range_is_wide(self):
+        estimator_only = _quote(
+            commodity_code="HALF_BAHAR",
+            estimator_point=_estimator(lower=129_300_000, upper=132_900_000),
+        )
+        self.assertEqual(estimator_only["regime"], "estimator_fallback")
+        self.assertEqual(estimator_only["source"], "estimator")
+        self.assertEqual(estimator_only["buy_base_toman"], 131_414_640)
+        self.assertEqual(estimator_only["sell_base_toman"], 130_785_360)
+        width = estimator_only["buy_base_toman"] - estimator_only["sell_base_toman"]
+        self.assertEqual(width, 629_280)
+        self.assertLess(width, 3_600_000)
 
     def test_freshness_gate_rejects_stale_and_previous_day_inputs(self):
         for estimator_point in (
@@ -745,7 +760,10 @@ class ZeroCommissionExposureTests(unittest.TestCase):
             manual_buy_price_toman=10_000_000,
             manual_sell_price_toman=9_000_000,
         )
-        customer = make_customer(commission_rate=Decimal("2.00"))
+        customer = make_customer(
+            commodity_commissions_toman={"9": 200_000},
+            commission_rate=Decimal("2.00"),
+        )
         board = _run(
             ops.build_storefront_price_board(
                 FakeAsyncDB(
@@ -758,12 +776,12 @@ class ZeroCommissionExposureTests(unittest.TestCase):
         )
         item = board["items"][0]
         self.assertEqual(item["buy_price_toman"], 10_200_000)
-        self.assertEqual(item["sell_price_toman"], 8_820_000)
+        self.assertEqual(item["sell_price_toman"], 8_800_000)
         self.assertEqual(len(item["rows"]), 3)
         for row in item["rows"]:
             # Customer buys with +commission, sells with -commission.
             self.assertEqual(row["buy_price_toman"], 10_200_000)
-            self.assertEqual(row["sell_price_toman"], 8_820_000)
+            self.assertEqual(row["sell_price_toman"], 8_800_000)
         _assert_no_keys_recursive(self, board, self.FORBIDDEN_KEYS)
         self.assertNotIn(
             "commission", json.dumps(board, ensure_ascii=False, default=str)
@@ -1047,7 +1065,15 @@ class PerCoinTomanCommissionTests(unittest.TestCase):
                 make_customer(commission_rate=Decimal("2.00")),
                 11,
             ),
-            (0, Decimal("2.00")),
+            (0, Decimal("0.00")),
+        )
+        self.assertEqual(
+            ops._effective_commission_for_commodity(
+                make_storefront(default_commission_rate=Decimal("1.50")),
+                make_customer(commission_rate=Decimal("2.00")),
+                11,
+            ),
+            (0, Decimal("0.00")),
         )
 
         board_override = _run(
@@ -1152,8 +1178,8 @@ class PerCoinTomanCommissionTests(unittest.TestCase):
             )
         )
         self.assertEqual(legacy_order.commission_amount_toman_snapshot, 0)
-        self.assertEqual(legacy_order.commission_rate_snapshot, Decimal("2.00"))
-        self.assertEqual(legacy_order.quoted_price_toman, 10_200_000)
+        self.assertEqual(legacy_order.commission_rate_snapshot, Decimal("0.00"))
+        self.assertEqual(legacy_order.quoted_price_toman, 10_000_000)
 
 
 

@@ -265,7 +265,10 @@ class SettlementPriceNormalizeTests(unittest.TestCase):
 class SettlementOverridePricingTests(unittest.TestCase):
     def test_board_override_precedes_auto_with_customer_commission(self):
         storefront = make_storefront()
-        customer = make_customer(commission_rate=Decimal("2.00"))
+        customer = make_customer(
+            commodity_commissions_toman={"9": 200_000},
+            commission_rate=Decimal("2.00"),
+        )
         cfg = make_cfg(
             pricing_mode=StorefrontPricingMode.AUTO_MARKET,
             settlement_prices_toman={
@@ -287,16 +290,39 @@ class SettlementOverridePricingTests(unittest.TestCase):
                 )
             )
         rows = {row["settlement_type"]: row for row in board["items"][0]["rows"]}
-        # BUY: 10,000,000 + 2% = 10,200,000 ; SELL: 9,000,000 - 2% = 8,820,000
+        # BUY: 10,000,000 + 200,000 = 10,200,000 ; SELL: 9,000,000 - 200,000 = 8,800,000
         self.assertEqual(rows["tomorrow"]["buy_price_toman"], 10_200_000)
-        self.assertEqual(rows["tomorrow"]["sell_price_toman"], 8_820_000)
+        self.assertEqual(rows["tomorrow"]["sell_price_toman"], 8_800_000)
         self.assertEqual(rows["tomorrow"]["pricing_source"], "manual")
         self.assertEqual(rows["tomorrow"]["pricing_regime"], "manual")
         # Non-overridden cash row keeps the live reference + customer commission.
-        self.assertEqual(rows["cash"]["buy_price_toman"], 20_400_000)
-        self.assertEqual(rows["cash"]["sell_price_toman"], 18_620_000)
+        self.assertEqual(rows["cash"]["buy_price_toman"], 20_200_000)
+        self.assertEqual(rows["cash"]["sell_price_toman"], 18_800_000)
         self.assertEqual(rows["cash"]["pricing_source"], "market_offers")
         self.assertEqual(rows["cash"]["pricing_regime"], "direct_offers")
+
+        legacy_customer = make_customer(commission_rate=Decimal("2.00"))
+        legacy_db = FakeAsyncDB([FakeExecuteResult(values=[cfg])])
+        with patch.object(
+            ops,
+            "load_live_market_reference_matrix",
+            AsyncMock(return_value=_reference_matrix()),
+        ):
+            legacy_board = _run(
+                ops.build_storefront_price_board(
+                    legacy_db,
+                    storefront=storefront,
+                    customer=legacy_customer,
+                    now=NOW_UTC,
+                )
+            )
+        legacy_rows = {
+            row["settlement_type"]: row for row in legacy_board["items"][0]["rows"]
+        }
+        self.assertEqual(legacy_rows["tomorrow"]["buy_price_toman"], 10_000_000)
+        self.assertEqual(legacy_rows["tomorrow"]["sell_price_toman"], 9_000_000)
+        self.assertEqual(legacy_rows["cash"]["buy_price_toman"], 20_000_000)
+        self.assertEqual(legacy_rows["cash"]["sell_price_toman"], 19_000_000)
 
     def test_place_order_override_precedes_auto_and_applies_commission(self):
         storefront = make_storefront(default_commissions_toman={"9": 100_000})

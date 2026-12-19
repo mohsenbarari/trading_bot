@@ -682,7 +682,7 @@ def _effective_commission_for_commodity(
     )
     if storefront_toman is not None:
         return storefront_toman, Decimal("0.00")
-    return 0, _effective_commission_rate(storefront, customer)
+    return 0, Decimal("0.00")
 
 
 def _effective_quantity_bounds(

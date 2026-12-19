@@ -1082,12 +1082,22 @@ class PricingEngineTests(unittest.TestCase):
             manual_buy_price_toman=10_000_000,
             manual_sell_price_toman=9_000_000,
         )
-        customer = make_customer(commission_rate=Decimal("2.00"))
+        customer = make_customer(
+            commodity_commissions_toman={"9": 200_000},
+            commission_rate=Decimal("2.00"),
+        )
         board = self.board(cfg, customer=customer, offers=[])
         item = board["items"][0]
         self.assertEqual(item["buy_price_toman"], 10_200_000)
-        self.assertEqual(item["sell_price_toman"], 8_820_000)
+        self.assertEqual(item["sell_price_toman"], 8_800_000)
         self.assertEqual(item["pricing_source"], "manual")
+
+        legacy_customer = make_customer(commission_rate=Decimal("2.00"))
+        legacy_board = self.board(cfg, customer=legacy_customer, offers=[])
+        legacy_item = legacy_board["items"][0]
+        self.assertEqual(legacy_item["buy_price_toman"], 10_000_000)
+        self.assertEqual(legacy_item["sell_price_toman"], 9_000_000)
+        self.assertEqual(legacy_item["pricing_source"], "manual")
 
     def test_effective_quantity_bounds_merge_commodity_and_customer(self):
         cfg = make_cfg(min_quantity=Decimal("1.000"), max_quantity=Decimal("5.000"))
@@ -1364,7 +1374,10 @@ class OrderPlacementTests(unittest.TestCase):
         self.assertEqual(order.quoted_price_toman, 10_000_000)
 
     def test_order_uses_customer_commission_snapshot(self):
-        customer = make_customer(commission_rate=Decimal("2.00"))
+        customer = make_customer(
+            commodity_commissions_toman={"9": 200_000},
+            commission_rate=Decimal("2.00"),
+        )
         db = FakeAsyncDB(
             [
                 FakeExecuteResult(scalar_one_value=customer),
@@ -1373,8 +1386,22 @@ class OrderPlacementTests(unittest.TestCase):
         )
         order, _created = self.place(db, customer=customer)
         self.assertEqual(order.quoted_price_toman, 10_200_000)
-        self.assertEqual(order.commission_rate_snapshot, Decimal("2.00"))
+        self.assertEqual(order.commission_amount_toman_snapshot, 200_000)
+        self.assertEqual(order.commission_rate_snapshot, Decimal("0.00"))
         self.assertEqual(order.total_amount_toman, 10_200_000)
+
+        legacy_customer = make_customer(commission_rate=Decimal("2.00"))
+        legacy_db = FakeAsyncDB(
+            [
+                FakeExecuteResult(scalar_one_value=legacy_customer),
+                FakeExecuteResult(scalar_one_value=self.manual_cfg()),
+            ]
+        )
+        legacy_order, _created = self.place(legacy_db, customer=legacy_customer)
+        self.assertEqual(legacy_order.quoted_price_toman, 10_000_000)
+        self.assertEqual(legacy_order.commission_amount_toman_snapshot, 0)
+        self.assertEqual(legacy_order.commission_rate_snapshot, Decimal("0.00"))
+        self.assertEqual(legacy_order.total_amount_toman, 10_000_000)
 
     def test_order_locks_customer_row_for_update_and_rejects_inverted_quote(self):
         customer = make_customer()

@@ -49,15 +49,15 @@ STOREFRONT_QUOTES_CACHE_TTL_SECONDS = 60
 _STOREFRONT_EVENTS_CHANNEL_TEMPLATE = "storefront:{storefront_id}:events"
 
 _HALF_SPREAD_MARGIN_BY_COMMODITY: dict[str, Decimal] = {
-    "IMAM": Decimal("0.0020"),
-    "BAHAR": Decimal("0.0020"),
-    "HALF_BAHAR": Decimal("0.0030"),
-    "QUARTER_BAHAR": Decimal("0.0030"),
-    "HALF_LOW_DATE": Decimal("0.0030"),
-    "QUARTER_LOW_DATE": Decimal("0.0030"),
-    "ONE_GRAM": Decimal("0.0060"),
+    "IMAM": Decimal("0.0010"),
+    "BAHAR": Decimal("0.0010"),
+    "HALF_BAHAR": Decimal("0.0012"),
+    "QUARTER_BAHAR": Decimal("0.0012"),
+    "HALF_LOW_DATE": Decimal("0.0012"),
+    "QUARTER_LOW_DATE": Decimal("0.0012"),
+    "ONE_GRAM": Decimal("0.0025"),
 }
-_DEFAULT_HALF_SPREAD_MARGIN = Decimal("0.0030")
+_DEFAULT_HALF_SPREAD_MARGIN = Decimal("0.0012")
 _TRADE_CLAMP_REL = Decimal("0.03")
 
 
@@ -153,12 +153,26 @@ def _fresh_estimator_point(
     )
     if anchor_date != today_local:
         return None
+    estimated = _decimal(point.get("estimated_toman"))
+    if estimated is None or estimated <= 0:
+        estimated = None
     return {
         "lower": lower,
         "upper": upper,
+        "estimated": estimated,
         "anchor_age": anchor_age,
         "underlying_age": underlying_age,
     }
+
+
+def _estimator_center(estimator: Mapping[str, Any]) -> Decimal:
+    estimated = estimator["estimated"]
+    if (
+        estimated is not None
+        and estimator["lower"] <= estimated <= estimator["upper"]
+    ):
+        return estimated
+    return (estimator["lower"] + estimator["upper"]) / Decimal("2")
 
 
 def _round_quote(
@@ -265,10 +279,10 @@ def compute_market_maker_base_quote(
         # 2) Two-sided offers but no fresh trade: wider cautious spread.
         fair = mid
         if estimator is not None:
-            center = (estimator["lower"] + estimator["upper"]) / Decimal("2")
+            center = _estimator_center(estimator)
             if mid > 0 and abs(center - mid) / mid <= Decimal("0.02"):
                 fair = mid * Decimal("0.75") + center * Decimal("0.25")
-        extra = fair * m_base * Decimal("0.75")
+        extra = fair * m_base * Decimal("0.5")
         half = fair * m_base * Decimal("0.5")
         buy_dec = max(eff_ask, fair + half) + extra
         sell_dec = min(eff_bid, fair - half) - extra
@@ -285,12 +299,13 @@ def compute_market_maker_base_quote(
         if T is not None and B > 0 and abs(T - B) / B <= _TRADE_CLAMP_REL:
             anchor = B * Decimal("0.75") + T * Decimal("0.25")
             adaptable = True
-        buy_margin = m_base * (Decimal("2.0") if adaptable else Decimal("3.0"))
-        sell_margin = m_base * (Decimal("1.0") if adaptable else Decimal("1.5"))
-        rounded = _round_quote(anchor, buy_margin=buy_margin, sell_margin=sell_margin)
-        if rounded is None:
-            return _result(None, None, "unavailable", "unavailable")
-        return _result(rounded[0], rounded[1], "market_offers", "buy_offer_only")
+        buy_margin = m_base * (Decimal("1.25") if adaptable else Decimal("2.25"))
+        sell_margin = m_base * (Decimal("0.75") if adaptable else Decimal("1.25"))
+        buy_dec = max(anchor, B) * (Decimal("1") + buy_margin)
+        sell_dec = min(anchor, B) * (Decimal("1") - sell_margin)
+        buy_int = int(buy_dec.to_integral_value(rounding=ROUND_CEILING))
+        sell_int = int(sell_dec.to_integral_value(rounding=ROUND_FLOOR))
+        return _result(buy_int, sell_int, "market_offers", "buy_offer_only")
 
     # 4) Only a fresh market SELL offer (ask): mirror cautious quote.
     if S is not None:
@@ -299,30 +314,32 @@ def compute_market_maker_base_quote(
         if T is not None and S > 0 and abs(T - S) / S <= _TRADE_CLAMP_REL:
             anchor = S * Decimal("0.75") + T * Decimal("0.25")
             adaptable = True
-        buy_margin = m_base * (Decimal("1.0") if adaptable else Decimal("1.5"))
-        sell_margin = m_base * (Decimal("2.0") if adaptable else Decimal("3.0"))
-        rounded = _round_quote(anchor, buy_margin=buy_margin, sell_margin=sell_margin)
-        if rounded is None:
-            return _result(None, None, "unavailable", "unavailable")
-        return _result(rounded[0], rounded[1], "market_offers", "sell_offer_only")
+        buy_margin = m_base * (Decimal("0.75") if adaptable else Decimal("1.25"))
+        sell_margin = m_base * (Decimal("1.25") if adaptable else Decimal("2.25"))
+        buy_dec = max(anchor, S) * (Decimal("1") + buy_margin)
+        sell_dec = min(anchor, S) * (Decimal("1") - sell_margin)
+        buy_int = int(buy_dec.to_integral_value(rounding=ROUND_CEILING))
+        sell_int = int(sell_dec.to_integral_value(rounding=ROUND_FLOOR))
+        return _result(buy_int, sell_int, "market_offers", "sell_offer_only")
 
     # 5) Only a fresh trade: symmetric wide margin.
     if T is not None:
-        half_margin = m_base * Decimal("2.5")
+        half_margin = m_base * Decimal("1.5")
         rounded = _round_quote(T, buy_margin=half_margin, sell_margin=half_margin)
         if rounded is None:
             return _result(None, None, "unavailable", "unavailable")
         return _result(rounded[0], rounded[1], "market_offers", "trade_only")
 
-    # 6) Only a fresh estimator range: cautious band around bounds.
+    # 6) Only a fresh estimator range: cautious band around the center.
     if estimator is not None:
-        upper = estimator["upper"]
-        lower = estimator["lower"]
-        buy_dec = upper * (Decimal("1") + m_base * Decimal("0.5"))
-        sell_dec = lower * (Decimal("1") - m_base * Decimal("0.5"))
-        buy_int = int(buy_dec.to_integral_value(rounding=ROUND_CEILING))
-        sell_int = int(sell_dec.to_integral_value(rounding=ROUND_FLOOR))
-        return _result(buy_int, sell_int, "estimator", "estimator_fallback")
+        center = _estimator_center(estimator)
+        half_margin = m_base * Decimal("2.0")
+        rounded = _round_quote(
+            center, buy_margin=half_margin, sell_margin=half_margin
+        )
+        if rounded is None:
+            return _result(None, None, "unavailable", "unavailable")
+        return _result(rounded[0], rounded[1], "estimator", "estimator_fallback")
 
     return _result(None, None, "unavailable", "unavailable")
 
