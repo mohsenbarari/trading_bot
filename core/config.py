@@ -42,6 +42,7 @@ class Settings(BaseSettings):
     # ShieldTrade ⇄ trading_bot Unix-socket bridge (stdlib client + internal API).
     shieldtrade_bridge_token: str = ""
     shieldtrade_bridge_socket_path: str = "/app/runtime/shieldtrade-bridge/bridge.sock"
+    shieldtrade_bridge_allowed_client_cidrs: str = "127.0.0.1/32,::1/128,172.16.0.0/12"
     trade_contention_gate_ttl_seconds: float = 2.5
     trade_contention_gate_max_inflight: int = 3
     offer_expiry_command_receipts_enabled: bool = False

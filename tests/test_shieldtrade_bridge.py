@@ -479,6 +479,183 @@ class ShieldTradeBridgeEndpointTests(unittest.TestCase):
                 headers={**self.HEADERS, "X-Forwarded-For": "203.0.113.9"},
             )
             self.assertEqual(forwarded.status_code, 403)
+            self.assertEqual(forwarded.json()["detail"], "shieldtrade_bridge_proxy_forbidden")
+
+            x_real_ip = client.post(
+                "/api/internal/shieldtrade-bridge/offers",
+                json=self._payload(),
+                headers={**self.HEADERS, "X-Real-IP": "203.0.113.9"},
+            )
+            self.assertEqual(x_real_ip.status_code, 403)
+            self.assertEqual(x_real_ip.json()["detail"], "shieldtrade_bridge_proxy_forbidden")
+
+            rfc_forwarded = client.post(
+                "/api/internal/shieldtrade-bridge/offers",
+                json=self._payload(),
+                headers={**self.HEADERS, "Forwarded": "for=203.0.113.9"},
+            )
+            self.assertEqual(rfc_forwarded.status_code, 403)
+            self.assertEqual(rfc_forwarded.json()["detail"], "shieldtrade_bridge_proxy_forbidden")
+
+    def test_bridge_auth_client_ip_allowlist(self):
+        def _fake_request(host, headers=None):
+            return SimpleNamespace(
+                client=SimpleNamespace(host=host),
+                headers=headers or {"authorization": f"Bearer {self.TOKEN}"},
+            )
+
+        with patch.object(settings, "shieldtrade_bridge_token", self.TOKEN):
+            for allowed_ip in ("127.0.0.1", "::1", "testclient", "172.18.0.1"):
+                asyncio.run(
+                    shieldtrade_bridge.require_shieldtrade_bridge_auth(
+                        _fake_request(allowed_ip)
+                    )
+                )
+            for blocked_ip in ("203.0.113.5", "8.8.8.8", "10.0.0.5", "not-an-ip", ""):
+                with self.assertRaises(HTTPException) as caught:
+                    asyncio.run(
+                        shieldtrade_bridge.require_shieldtrade_bridge_auth(
+                            _fake_request(blocked_ip)
+                        )
+                    )
+                self.assertEqual(caught.exception.status_code, 403)
+                self.assertEqual(
+                    caught.exception.detail,
+                    "shieldtrade_bridge_loopback_required",
+                )
+
+    def test_create_bridge_offer_rejects_stale_source_message_ts(self):
+        db = FakeDB()
+        client = self._make_client(db)
+        stale_ts = int(datetime.now(timezone.utc).timestamp()) - 300
+        with patch.object(settings, "shieldtrade_bridge_token", self.TOKEN):
+            response = client.post(
+                "/api/internal/shieldtrade-bridge/offers",
+                json=self._payload(source_message_ts=stale_ts),
+                headers=self.HEADERS,
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json(),
+            {"accepted": False, "reason": "stale_offer"},
+        )
+
+    def test_create_bridge_offer_accepts_fresh_source_message_ts(self):
+        user = make_user()
+        commodity = SimpleNamespace(id=1, name="امام")
+        db = FakeDB(
+            execute_results=[
+                FakeResult(user),
+                FakeResult(commodity),
+                FakeResult(None),
+            ]
+        )
+        offer = SimpleNamespace(
+            id=102,
+            offer_public_id="ofr_bridge_102",
+            offer_type=OfferType.BUY,
+            settlement_type=SettlementType.CASH,
+            commodity_id=1,
+            commodity=commodity,
+            quantity=5,
+            remaining_quantity=5,
+            price=123450,
+            status=OfferStatus.ACTIVE,
+            created_at=CREATED,
+            notes="گروهی",
+            is_wholesale=True,
+            lot_sizes=None,
+            original_lot_sizes=None,
+            overtime_minutes_snapshot=3,
+            normal_lifetime_minutes_override=2,
+            overtime_trade_committed=False,
+        )
+        outcome = OfferCreationOutcome(offer=offer, created=True, active_offer_count=1)
+        fresh_ts = int(datetime.now(timezone.utc).timestamp()) - 5
+        client = self._make_client(db)
+        with patch.object(settings, "shieldtrade_bridge_token", self.TOKEN), patch(
+            "api.routers.shieldtrade_bridge.evaluate_current_market_schedule",
+            AsyncMock(return_value=SimpleNamespace(is_open=True, timezone="Asia/Tehran")),
+        ), patch(
+            "api.routers.shieldtrade_bridge.get_trading_settings_async",
+            AsyncMock(return_value=SimpleNamespace(max_active_offers=5, offer_expiry_minutes=10)),
+        ), patch(
+            "api.routers.shieldtrade_bridge.configured_telegram_delivery_producer_mode",
+            return_value=TelegramDeliveryRuntimeMode.LEGACY,
+        ), patch(
+            "api.routers.shieldtrade_bridge.create_authoritative_offer_with_outcome",
+            AsyncMock(return_value=outcome),
+        ), patch(
+            "core.offer_priority_sync.dispatch_offer_priority_sync_once",
+            AsyncMock(),
+        ), patch(
+            "core.web_push.schedule_market_offer_web_push",
+        ), patch(
+            "api.routers.realtime.publish_event",
+            AsyncMock(),
+        ):
+            response = client.post(
+                "/api/internal/shieldtrade-bridge/offers",
+                json=self._payload(source_message_ts=fresh_ts),
+                headers=self.HEADERS,
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["accepted"])
+        self.assertEqual(response.json()["offer_id"], 102)
+
+    def test_close_bridge_offer_normalizes_legacy_reasons(self):
+        cases = [
+            ("expired", "group_expired"),
+            ("traded", "group_traded"),
+            ("closed", "group_cancelled"),
+        ]
+        for raw_reason, expected_reason in cases:
+            offer = SimpleNamespace(
+                id=56,
+                offer_public_id="ofr_bridge_56",
+                status=OfferStatus.ACTIVE,
+                home_server="foreign",
+                quantity=5,
+                remaining_quantity=5,
+                lot_sizes=None,
+                overtime_minutes_snapshot=3,
+                overtime_trade_committed=False,
+                expired_at=None,
+                expire_reason=None,
+                expired_by_user_id=None,
+                expired_by_actor_user_id=None,
+                expire_source_surface=None,
+                expire_source_server=None,
+            )
+            db = FakeDB(execute_results=[FakeResult(offer)])
+            client = self._make_client(db)
+            with patch.object(settings, "shieldtrade_bridge_token", self.TOKEN), patch(
+                "core.services.offer_expiry_service.current_server",
+                return_value="foreign",
+            ), patch(
+                "core.services.offer_expiry_service._invalidate_overtime_after_offer_expiry",
+                AsyncMock(),
+            ), patch(
+                "api.routers.realtime.publish_event",
+                AsyncMock(),
+            ), patch(
+                "api.routers.trades._update_channel_buttons_async",
+                AsyncMock(return_value=True),
+            ):
+                response = client.post(
+                    "/api/internal/shieldtrade-bridge/offers/close",
+                    json={
+                        "external_source_key": f"stb-key-{raw_reason}",
+                        "reason": raw_reason,
+                    },
+                    headers=self.HEADERS,
+                )
+
+            self.assertEqual(response.status_code, 200, raw_reason)
+            self.assertEqual(response.json(), {"closed": True, "offer_id": 56})
+            self.assertEqual(offer.expire_reason, expected_reason)
 
     def test_create_bridge_offer_rejects_ineligible_user(self):
         db = FakeDB(execute_results=[FakeResult(None)])

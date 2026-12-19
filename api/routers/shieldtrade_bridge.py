@@ -7,11 +7,13 @@ overtime 3m by default) and close them when the group side ends the offer.
 from __future__ import annotations
 
 import hmac
+import ipaddress
 import logging
+import time
 from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -57,8 +59,17 @@ from models.user import User
 logger = logging.getLogger(__name__)
 
 BRIDGE_GROUP_SOURCE = "shieldtrade_group"
+BRIDGE_MAX_SOURCE_MESSAGE_AGE_SECONDS = 120
 BRIDGE_CLOSED_DETAIL = "این لفظ در گروه معامله یا بسته شده است."
 BRIDGE_CLOSED_DETAIL_FINAL = "این لفظ هم‌اکنون در گروه معامله یا بسته شده است."
+
+_CLOSE_REASON_ALIASES = {
+    "expired": "group_expired",
+    "traded": "group_traded",
+    "cancelled": "group_cancelled",
+    "closed": "group_cancelled",
+}
+_PROXY_HEADERS = {"x-forwarded-for", "x-real-ip", "forwarded"}
 
 COMMODITY_CODE_MAP = {
     "IMAM": "امام",
@@ -90,6 +101,7 @@ class ShieldTradeOfferCreateRequest(BaseModel):
     normal_lifetime_minutes: int = Field(default=2, ge=1, le=15)
     overtime_minutes: int = Field(default=3, ge=0, le=10)
     notes: Optional[str] = Field(default=None, max_length=200)
+    source_message_ts: Optional[int] = Field(default=None, gt=0)
 
 
 class ShieldTradeOfferCloseRequest(BaseModel):
@@ -100,6 +112,46 @@ class ShieldTradeOfferCloseRequest(BaseModel):
         "group_expired",
         "bridge_disabled",
     ]
+
+    @field_validator("reason", mode="before")
+    @classmethod
+    def _normalize_reason(cls, value):
+        if isinstance(value, str):
+            normalized = value.strip().lower()
+            return _CLOSE_REASON_ALIASES.get(normalized, normalized)
+        return value
+
+
+def _is_allowed_bridge_client_host(client_host: str | None) -> bool:
+    if client_host == "testclient":
+        return True
+    if not isinstance(client_host, str) or not client_host.strip():
+        return False
+    try:
+        addr = ipaddress.ip_address(client_host.strip())
+    except ValueError:
+        return False
+    if addr.is_loopback:
+        return True
+    raw_cidrs = str(
+        getattr(
+            settings,
+            "shieldtrade_bridge_allowed_client_cidrs",
+            "127.0.0.1/32,::1/128,172.16.0.0/12",
+        )
+        or ""
+    )
+    for entry in raw_cidrs.split(","):
+        cidr = entry.strip()
+        if not cidr:
+            continue
+        try:
+            network = ipaddress.ip_network(cidr, strict=False)
+        except ValueError:
+            continue
+        if addr in network:
+            return True
+    return False
 
 
 async def require_shieldtrade_bridge_auth(request: Request) -> None:
@@ -124,12 +176,12 @@ async def require_shieldtrade_bridge_auth(request: Request) -> None:
 
     client = getattr(request, "client", None)
     client_host = getattr(client, "host", None) if client is not None else None
-    if client_host not in {"127.0.0.1", "::1", "testclient"}:
+    if not _is_allowed_bridge_client_host(client_host):
         raise HTTPException(
             status_code=403,
             detail="shieldtrade_bridge_loopback_required",
         )
-    if any(str(name).lower() == "x-forwarded-for" for name in request.headers.keys()):
+    if any(str(name).lower() in _PROXY_HEADERS for name in request.headers.keys()):
         raise HTTPException(
             status_code=403,
             detail="shieldtrade_bridge_proxy_forbidden",
@@ -308,20 +360,61 @@ async def create_shieldtrade_offer(
     req: ShieldTradeOfferCreateRequest,
     db: AsyncSession = Depends(get_db),
 ):
+    if req.source_message_ts is not None:
+        age_seconds = time.time() - int(req.source_message_ts)
+        if age_seconds > BRIDGE_MAX_SOURCE_MESSAGE_AGE_SECONDS:
+            logger.info(
+                "ShieldTrade bridge offer rejected: stale_offer",
+                extra={
+                    "event": "shieldtrade_bridge.offer_rejected",
+                    "external_source_key": req.external_source_key,
+                    "reason": "stale_offer",
+                    "age_seconds": int(age_seconds),
+                },
+            )
+            return {"accepted": False, "reason": "stale_offer"}
+
     user, ineligible_reason = await _load_eligible_bridge_user(
         db,
         telegram_user_id=req.telegram_user_id,
         quantity=req.quantity,
     )
     if user is None:
-        return {"accepted": False, "reason": ineligible_reason or "user_not_eligible"}
+        reason = ineligible_reason or "user_not_eligible"
+        logger.info(
+            "ShieldTrade bridge offer rejected: %s",
+            reason,
+            extra={
+                "event": "shieldtrade_bridge.offer_rejected",
+                "external_source_key": req.external_source_key,
+                "reason": reason,
+            },
+        )
+        return {"accepted": False, "reason": reason}
 
     commodity = await _resolve_bridge_commodity(db, req.commodity_code)
     if commodity is None:
+        logger.info(
+            "ShieldTrade bridge offer rejected: commodity_not_mapped",
+            extra={
+                "event": "shieldtrade_bridge.offer_rejected",
+                "external_source_key": req.external_source_key,
+                "reason": "commodity_not_mapped",
+                "commodity_code": req.commodity_code,
+            },
+        )
         return {"accepted": False, "reason": "commodity_not_mapped"}
 
     market_evaluation = await evaluate_current_market_schedule(db)
     if not bool(getattr(market_evaluation, "is_open", False)):
+        logger.info(
+            "ShieldTrade bridge offer rejected: market_closed",
+            extra={
+                "event": "shieldtrade_bridge.offer_rejected",
+                "external_source_key": req.external_source_key,
+                "reason": "market_closed",
+            },
+        )
         return {"accepted": False, "reason": "market_closed"}
 
     idempotency_key = f"stb:{req.external_source_key}"
@@ -401,6 +494,15 @@ async def create_shieldtrade_offer(
             await db.commit()
     except OfferCreationValidationError as exc:
         await _safe_rollback_async(db)
+        logger.info(
+            "ShieldTrade bridge offer rejected: validation_rejected",
+            extra={
+                "event": "shieldtrade_bridge.offer_rejected",
+                "external_source_key": req.external_source_key,
+                "reason": "validation_rejected",
+                "detail": str(exc),
+            },
+        )
         return {
             "accepted": False,
             "reason": "validation_rejected",
@@ -408,10 +510,20 @@ async def create_shieldtrade_offer(
         }
     except OfferCreationAdmissionError as exc:
         await _safe_rollback_async(db)
+        detail = getattr(exc, "detail", None) or str(exc)
+        logger.info(
+            "ShieldTrade bridge offer rejected: validation_rejected",
+            extra={
+                "event": "shieldtrade_bridge.offer_rejected",
+                "external_source_key": req.external_source_key,
+                "reason": "validation_rejected",
+                "detail": detail,
+            },
+        )
         return {
             "accepted": False,
             "reason": "validation_rejected",
-            "detail": getattr(exc, "detail", None) or str(exc),
+            "detail": detail,
         }
     except IntegrityError:
         await _safe_rollback_async(db)
@@ -503,6 +615,20 @@ async def create_shieldtrade_offer(
                 "error_class": type(exc).__name__,
             },
         )
+
+    logger.info(
+        "ShieldTrade bridge offer accepted",
+        extra={
+            "event": "shieldtrade_bridge.offer_accepted",
+            "offer_id": getattr(new_offer, "id", None),
+            "external_source_key": req.external_source_key,
+            "commodity_code": req.commodity_code,
+            "side": req.side,
+            "price": req.price,
+            "quantity": req.quantity,
+            "settlement_type": req.settlement_type,
+        },
+    )
 
     return {
         "accepted": True,
