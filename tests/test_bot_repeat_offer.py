@@ -214,6 +214,32 @@ class BotRepeatOfferTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(sent)
         bot.send_message.assert_not_awaited()
 
+    async def test_bridged_group_offer_is_excluded_from_candidate_and_expiry_refresh(self):
+        bridged = make_offer(
+            status=OfferStatus.EXPIRED,
+            expire_reason="time_limit",
+            home_server="iran",
+            expire_source_surface="system",
+            external_source="shieldtrade_group",
+            user_id=9,
+        )
+        self.assertIsNone(bot_repeat_offer_candidate(bridged))
+
+        user = SimpleNamespace(id=9, telegram_id=99, role=UserRole.STANDARD)
+        bot = SimpleNamespace(send_message=AsyncMock())
+        with patch(
+            "bot.repeat_offer.AsyncSessionLocal",
+            return_value=FakeSessionContext(FakeLookupSession(bridged, user)),
+        ), patch(
+            "bot.repeat_offer.enqueue_offer_repeat_response_notification",
+            new=AsyncMock(),
+        ) as enqueue:
+            sent = await refresh_repeat_offer_menu_for_expired_offer(bot, bridged.id)
+
+        self.assertFalse(sent)
+        bot.send_message.assert_not_awaited()
+        enqueue.assert_not_awaited()
+
     async def test_expiry_event_queue_owner_persists_refresh_without_telegram(self):
         offer = make_offer(
             status=OfferStatus.EXPIRED,

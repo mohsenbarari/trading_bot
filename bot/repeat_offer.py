@@ -106,6 +106,8 @@ def _button_text(draft_text: str) -> str:
 
 
 def bot_repeat_offer_candidate(offer: Offer | object) -> BotRepeatOfferCandidate | None:
+    if getattr(offer, "external_source", None):
+        return None
     public_id = str(getattr(offer, "offer_public_id", "") or "").strip()
     commodity = getattr(offer, "commodity", None)
     commodity_name = str(getattr(commodity, "name", "") or "").strip()
@@ -198,6 +200,8 @@ async def refresh_repeat_offer_menu_for_expired_offer(
         async with AsyncSessionLocal() as session:
             offer = await session.get(Offer, int(offer_id))
             if offer is None or _enum_value(getattr(offer, "status", None)) != OfferStatus.EXPIRED.value:
+                return False
+            if getattr(offer, "external_source", None):
                 return False
             if str(getattr(offer, "expire_reason", "") or "") not in REPEATABLE_EXPIRE_REASONS:
                 return False

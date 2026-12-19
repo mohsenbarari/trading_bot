@@ -102,6 +102,7 @@ def repeatable_offer_conditions(
         terminal_at >= window.recent_cutoff,
         func.coalesce(Offer.remaining_quantity, Offer.quantity) > 0,
         or_(Offer.archived.is_(False), Offer.archived.is_(None)),
+        Offer.external_source.is_(None),
         Offer.republished_offer_id.is_(None),
         ~select(replacement.id).where(*replacement_conditions).exists(),
     )

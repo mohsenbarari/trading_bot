@@ -226,6 +226,7 @@ class OfferRepublishQueryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("home_server = 'foreign'", sql)
         self.assertIn("NOT (EXISTS", sql)
         self.assertIn("offers.republished_offer_id IS NULL", sql)
+        self.assertIn("offers.external_source IS NULL", sql)
         self.assertIn("offers.archived IS false OR offers.archived IS NULL", sql)
 
     async def test_republish_lock_rechecks_identity_under_row_lock(self):
