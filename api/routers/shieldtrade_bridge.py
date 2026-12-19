@@ -102,6 +102,8 @@ class ShieldTradeOfferCreateRequest(BaseModel):
     overtime_minutes: int = Field(default=3, ge=0, le=10)
     notes: Optional[str] = Field(default=None, max_length=200)
     source_message_ts: Optional[int] = Field(default=None, gt=0)
+    is_conditional: bool = False
+    condition_severity_score: int = Field(default=0, ge=0, le=100)
 
 
 class ShieldTradeOfferCloseRequest(BaseModel):
@@ -360,6 +362,17 @@ async def create_shieldtrade_offer(
     req: ShieldTradeOfferCreateRequest,
     db: AsyncSession = Depends(get_db),
 ):
+    if (req.is_conditional or req.condition_severity_score > 0) and not (req.notes or "").strip():
+        logger.info(
+            "ShieldTrade bridge offer rejected: condition_text_missing",
+            extra={
+                "event": "shieldtrade_bridge.offer_rejected",
+                "external_source_key": req.external_source_key,
+                "reason": "condition_text_missing",
+            },
+        )
+        return {"accepted": False, "reason": "condition_text_missing"}
+
     if req.source_message_ts is not None:
         age_seconds = time.time() - int(req.source_message_ts)
         if age_seconds > BRIDGE_MAX_SOURCE_MESSAGE_AGE_SECONDS:
@@ -447,7 +460,9 @@ async def create_shieldtrade_offer(
         quantity=int(req.quantity),
         price=int(req.price),
         is_wholesale=True,
-        notes=req.notes,
+        notes=((req.notes or "").strip() or None),
+        is_conditional=bool(req.is_conditional or req.condition_severity_score > 0),
+        condition_severity_score=int(req.condition_severity_score),
         idempotency_key=idempotency_key,
         normal_lifetime_minutes_override=int(req.normal_lifetime_minutes),
         overtime_minutes_snapshot_override=int(req.overtime_minutes),
@@ -594,6 +609,10 @@ async def create_shieldtrade_offer(
             "user_account_name": "",
             "is_own_offer": False,
             "notes": getattr(new_offer, "notes", None),
+            "is_conditional": bool(getattr(new_offer, "is_conditional", False)),
+            "condition_severity_score": int(
+                getattr(new_offer, "condition_severity_score", 0) or 0
+            ),
             "is_wholesale": bool(getattr(new_offer, "is_wholesale", True)),
             "lot_sizes": getattr(new_offer, "lot_sizes", None),
             "original_lot_sizes": getattr(new_offer, "original_lot_sizes", None),

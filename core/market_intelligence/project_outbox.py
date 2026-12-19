@@ -97,6 +97,10 @@ def _offer_payload(value: Offer) -> dict[str, object]:
         "quantity": int(value.quantity),
         "remaining_quantity": int(value.remaining_quantity or 0),
         "exclude_from_competitive_price": bool(value.exclude_from_competitive_price),
+        "is_conditional": bool(getattr(value, "is_conditional", False)),
+        "condition_severity_score": int(
+            getattr(value, "condition_severity_score", 0) or 0
+        ),
         "status": _enum(value.status).upper(),
     }
 

@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import json
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Sequence
 
 from sqlalchemy import func, select
@@ -78,6 +79,8 @@ class OfferCreationCommand:
     status: OfferStatus | str = OfferStatus.ACTIVE
     remaining_quantity: int | None = None
     exclude_from_competitive_price: bool = False
+    is_conditional: bool | None = None
+    condition_severity_score: int | None = None
     price_warning_type: str | None = None
     incoming_home_server: str | None = None
     offer_public_id: str | None = None
@@ -309,6 +312,32 @@ async def validate_offer_creation_command(db: AsyncSession, command: OfferCreati
             raise OfferCreationValidationError(err_comp)
 
 
+def _resolve_offer_condition_metadata(command: OfferCreationCommand) -> tuple[bool, int]:
+    if command.is_conditional is not None or command.condition_severity_score is not None:
+        severity = max(0, min(100, int(command.condition_severity_score or 0)))
+        is_conditional = bool(command.is_conditional or severity > 0)
+        return is_conditional, severity
+
+    normalized_notes = str(command.notes or "").strip()
+    if normalized_notes:
+        from core.market_intelligence.coin_offer_conditions import (
+            extract_offer_conditions,
+        )
+
+        axes = extract_offer_conditions(
+            normalized_notes,
+            event_time_utc=datetime.now(timezone.utc),
+            settlement_term=normalize_settlement_type(command.settlement_type).value.upper(),
+            trade_form="PHYSICAL",
+        )
+        severity = max(0, min(100, int(axes.condition_severity_score or 0)))
+        is_conditional = bool(
+            axes.has_condition or axes.is_pricing_conditional or severity > 0
+        )
+        return is_conditional, severity
+    return False, 0
+
+
 def build_authoritative_offer(command: OfferCreationCommand) -> Offer:
     source_surface = normalize_offer_source_surface(command.source_surface)
     home_server = offer_home_server_for_source(
@@ -331,6 +360,8 @@ def build_authoritative_offer(command: OfferCreationCommand) -> Offer:
         idempotency_fingerprint_version = OFFER_CREATION_FINGERPRINT_VERSION
         idempotency_fingerprint = offer_creation_fingerprint(command)
 
+    is_conditional, condition_severity_score = _resolve_offer_condition_metadata(command)
+
     return Offer(
         offer_public_id=offer_public_id,
         user_id=command.owner_user_id,
@@ -342,7 +373,11 @@ def build_authoritative_offer(command: OfferCreationCommand) -> Offer:
         quantity=command.quantity,
         remaining_quantity=command.remaining_quantity if command.remaining_quantity is not None else command.quantity,
         price=command.price,
-        exclude_from_competitive_price=bool(command.exclude_from_competitive_price),
+        exclude_from_competitive_price=bool(
+            command.exclude_from_competitive_price or condition_severity_score >= 45
+        ),
+        is_conditional=is_conditional,
+        condition_severity_score=condition_severity_score,
         price_warning_type=command.price_warning_type,
         is_wholesale=bool(command.is_wholesale),
         lot_sizes=lot_sizes,

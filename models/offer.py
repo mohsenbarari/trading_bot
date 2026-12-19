@@ -69,6 +69,8 @@ class Offer(Base):
     quantity = Column(Integer, nullable=False)  # تعداد اولیه
     price = Column(BigInteger, nullable=False)
     exclude_from_competitive_price = Column(Boolean, nullable=False, default=False, server_default='false', index=True)
+    is_conditional = Column(Boolean, nullable=False, default=False, server_default='false', index=True)
+    condition_severity_score = Column(Integer, nullable=False, default=0, server_default='0')
     price_warning_type = Column(String(64), nullable=True)
     expire_reason = Column(String(32), nullable=True)
     expired_at = Column(DateTime(timezone=True), nullable=True, index=True)

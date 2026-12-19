@@ -697,6 +697,8 @@ class OfferResponse(BaseModel):
     lot_sizes: Optional[List[int]]
     original_lot_sizes: Optional[List[int]]
     notes: Optional[str]
+    is_conditional: bool = False
+    condition_severity_score: int = 0
     status: str
     expire_reason: Optional[str] = None
     expired_at: Optional[str] = None
@@ -900,6 +902,8 @@ def offer_to_response(
         lot_sizes=offer.lot_sizes,
         original_lot_sizes=offer.original_lot_sizes,
         notes=offer.notes,
+        is_conditional=bool(getattr(offer, "is_conditional", False)),
+        condition_severity_score=int(getattr(offer, "condition_severity_score", 0) or 0),
         status=offer.status.value,
         expire_reason=getattr(offer, "expire_reason", None),
         expired_at=to_jalali_str(getattr(offer, "expired_at", None)) if getattr(offer, "expired_at", None) else None,
