@@ -152,13 +152,23 @@ export interface StorefrontUpdatePayload {
   entry_notice_message?: string | null
 }
 
+export type StorefrontPricingMode = 'auto_market' | 'manual'
+export type StorefrontSpreadType = 'fixed_toman' | 'percent'
+
+export type SettlementKey = 'cash' | 'tomorrow' | 'day_after'
+
+export interface SettlementPriceOverride {
+  buy_toman: number
+  sell_toman: number
+}
+
+export type SettlementPricesMap = Partial<Record<SettlementKey, SettlementPriceOverride | null>>
+
 export interface CommodityCatalogItem {
   id: number
   name: string
+  has_auto_pricing?: boolean
 }
-
-export type StorefrontPricingMode = 'auto_market' | 'manual'
-export type StorefrontSpreadType = 'fixed_toman' | 'percent'
 
 export interface BrokerCommodityLiveRow {
   settlement_type: string
@@ -170,6 +180,12 @@ export interface BrokerCommodityLiveRow {
   sell_available: boolean
   pricing_source: string
   pricing_regime: string
+  auto_buy_price_toman?: number | null
+  auto_sell_price_toman?: number | null
+  manual_buy_price_toman?: number | null
+  manual_sell_price_toman?: number | null
+  is_manual_override?: boolean
+  is_visible_to_customers?: boolean
 }
 
 export interface BrokerStorefrontCommodity {
@@ -189,6 +205,8 @@ export interface BrokerStorefrontCommodity {
   min_quantity: number | null
   max_quantity: number | null
   default_commission_toman?: number
+  has_auto_pricing?: boolean
+  settlement_prices_toman?: SettlementPricesMap
   live_rows?: BrokerCommodityLiveRow[]
 }
 
@@ -205,6 +223,7 @@ export interface CommodityUpsertPayload {
   min_quantity?: number | null
   max_quantity?: number | null
   default_commission_toman?: number | null
+  settlement_prices_toman?: SettlementPricesMap
 }
 
 export interface BrokerCustomer {

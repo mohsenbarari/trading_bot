@@ -32,6 +32,7 @@ from core.services.broker_storefront_ops import (
     ensure_default_storefront_commodities,
     ensure_storefront_customer_exists,
     get_storefront_receipt_message,
+    is_auto_priced_storefront_commodity,
     list_broker_chat_messages,
     list_broker_chat_threads,
     list_broker_customers,
@@ -185,6 +186,9 @@ class CommodityUpsertRequest(BaseModel):
     min_quantity: Decimal | None = None
     max_quantity: Decimal | None = None
     default_commission_toman: int | None = None
+    settlement_prices_toman: (
+        dict[str, dict[str, int | None] | None] | None
+    ) = None
 
 
 class CommodityLiveRowResponse(BaseModel):
@@ -197,6 +201,12 @@ class CommodityLiveRowResponse(BaseModel):
     sell_available: bool = False
     pricing_source: str = "unavailable"
     pricing_regime: str = "unavailable"
+    auto_buy_price_toman: int | None = None
+    auto_sell_price_toman: int | None = None
+    manual_buy_price_toman: int | None = None
+    manual_sell_price_toman: int | None = None
+    is_manual_override: bool = False
+    is_visible_to_customers: bool = True
 
 
 class CommodityResponse(BaseModel):
@@ -216,12 +226,15 @@ class CommodityResponse(BaseModel):
     min_quantity: float | None = None
     max_quantity: float | None = None
     default_commission_toman: int = 0
+    has_auto_pricing: bool = True
+    settlement_prices_toman: dict[str, dict[str, int]] = Field(default_factory=dict)
     live_rows: list[CommodityLiveRowResponse] = Field(default_factory=list)
 
 
 class CommodityCatalogItemResponse(BaseModel):
     id: int
     name: str
+    has_auto_pricing: bool = True
 
 
 class CustomerCreateRequest(BaseModel):
@@ -490,17 +503,46 @@ def _default_commission_toman_for(storefront, commodity_id: int) -> int:
     return 0
 
 
+def _serialize_settlement_prices_toman(raw_value) -> dict[str, dict[str, int]]:
+    if not isinstance(raw_value, Mapping):
+        return {}
+    serialized: dict[str, dict[str, int]] = {}
+    for key in ("cash", "tomorrow", "day_after"):
+        entry = raw_value.get(key)
+        if not isinstance(entry, Mapping):
+            continue
+        raw_buy = entry.get("buy_toman")
+        raw_sell = entry.get("sell_toman")
+        if (
+            raw_buy is None
+            or raw_sell is None
+            or isinstance(raw_buy, bool)
+            or isinstance(raw_sell, bool)
+        ):
+            continue
+        try:
+            buy_toman = int(raw_buy)
+            sell_toman = int(raw_sell)
+        except (TypeError, ValueError):
+            continue
+        if buy_toman <= 0 or sell_toman <= 0:
+            continue
+        serialized[key] = {"buy_toman": buy_toman, "sell_toman": sell_toman}
+    return serialized
+
+
 def _serialize_commodity(
     row,
     live_rows: list[dict] | None = None,
     default_commission_toman: int = 0,
 ) -> dict:
     commodity = row.__dict__.get("commodity") if hasattr(row, "__dict__") else getattr(row, "commodity", None)
+    commodity_name = getattr(commodity, "name", None)
     return {
         "id": int(row.id),
         "storefront_id": int(row.storefront_id),
         "commodity_id": int(row.commodity_id),
-        "commodity_name": getattr(commodity, "name", None),
+        "commodity_name": commodity_name,
         "display_name": row.display_name,
         "display_order": int(row.display_order or 0),
         "is_enabled": bool(row.is_enabled),
@@ -513,6 +555,10 @@ def _serialize_commodity(
         "min_quantity": _decimal_to_float(row.min_quantity),
         "max_quantity": _decimal_to_float(row.max_quantity),
         "default_commission_toman": int(default_commission_toman or 0),
+        "has_auto_pricing": is_auto_priced_storefront_commodity(commodity_name),
+        "settlement_prices_toman": _serialize_settlement_prices_toman(
+            getattr(row, "settlement_prices_toman", None)
+        ),
         "live_rows": list(live_rows or []),
     }
 
@@ -827,7 +873,16 @@ async def get_commodity_catalog(
     db: AsyncSession = Depends(get_db),
 ):
     commodities = await list_storefront_catalog_commodities(db)
-    return [{"id": int(commodity.id), "name": commodity.name} for commodity in commodities]
+    return [
+        {
+            "id": int(commodity.id),
+            "name": commodity.name,
+            "has_auto_pricing": is_auto_priced_storefront_commodity(
+                getattr(commodity, "name", None)
+            ),
+        }
+        for commodity in commodities
+    ]
 
 
 @router.get("/commodities", response_model=list[CommodityResponse])
@@ -896,8 +951,11 @@ async def put_storefront_commodity(
 ):
     storefront = await _require_owned_storefront(db, current_user)
     payload_data = payload.model_dump()
-    if "default_commission_toman" not in payload.model_dump(exclude_unset=True):
+    provided_fields = payload.model_fields_set
+    if "default_commission_toman" not in provided_fields:
         payload_data.pop("default_commission_toman", None)
+    if "settlement_prices_toman" not in provided_fields:
+        payload_data.pop("settlement_prices_toman", None)
     try:
         row = await upsert_storefront_commodity(
             db,

@@ -6,6 +6,7 @@ HTTP layer can map every failure to an exact Persian detail plus X-Error-Code.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from decimal import Decimal
 
@@ -51,6 +52,12 @@ _CUSTOMER_NOT_FOUND_DETAIL = "مشتری یافت نشد یا قبلاً حذف 
 _ORDER_NOT_FOUND_DETAIL = "سفارش یافت نشد."
 _MAX_PERCENT_SPREAD = Decimal("25")
 _PERCENT_SPREAD_ERROR = "اختلاف قیمت درصدی نمی‌تواند بیشتر از ۲۵ درصد باشد."
+_SETTLEMENT_PRICE_KEYS = ("cash", "tomorrow", "day_after")
+_SETTLEMENT_PRICE_LABELS = {
+    "cash": "نقد",
+    "tomorrow": "فردا",
+    "day_after": "پس‌فردا",
+}
 
 
 def _error(code: str, detail: str, status_code: int = 400) -> BrokerStorefrontError:
@@ -108,6 +115,65 @@ def _normalize_manual_price_toman(value: object, *, field_label: str) -> int | N
             f"قیمت دستی «{field_label}» باید عدد صحیح و بزرگ‌تر از صفر باشد.",
         )
     return int(dec)
+
+
+def _is_blank_price_input(value: object) -> bool:
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
+def normalize_settlement_prices_toman(raw_value: object) -> dict[str, dict[str, int]]:
+    """Normalize per-settlement manual base-price overrides for a commodity."""
+
+    if raw_value is None:
+        return {}
+    if not isinstance(raw_value, Mapping):
+        raise _error(
+            "invalid_settlement_prices",
+            "ساختار قیمت‌های تابلو نامعتبر است.",
+        )
+
+    normalized: dict[str, dict[str, int]] = {}
+    for key, value in raw_value.items():
+        if key not in _SETTLEMENT_PRICE_KEYS:
+            raise _error(
+                "invalid_settlement_prices",
+                "نوع تسویه قیمت تابلو نامعتبر است.",
+            )
+        if value is None:
+            continue
+        if not isinstance(value, Mapping):
+            raise _error(
+                "invalid_settlement_prices",
+                "ساختار قیمت تسویه نامعتبر است.",
+            )
+        raw_buy = value.get("buy_toman")
+        raw_sell = value.get("sell_toman")
+        if _is_blank_price_input(raw_buy) and _is_blank_price_input(raw_sell):
+            continue
+        label = _SETTLEMENT_PRICE_LABELS.get(str(key), str(key))
+        buy_toman = _normalize_manual_price_toman(
+            raw_buy,
+            field_label=f"قیمت خرید تسویه {label}",
+        )
+        sell_toman = _normalize_manual_price_toman(
+            raw_sell,
+            field_label=f"قیمت فروش تسویه {label}",
+        )
+        if buy_toman is None or sell_toman is None:
+            raise _error(
+                "manual_prices_required",
+                "برای ثبت قیمت دستی هر ردیف تسویه، هر دو قیمت خرید و فروش الزامی است.",
+            )
+        if buy_toman < sell_toman:
+            raise _error(
+                "manual_buy_below_sell",
+                "قیمت خرید مشتری از شما نمی‌تواند از قیمت فروش مشتری کمتر باشد.",
+            )
+        normalized[str(key)] = {
+            "buy_toman": int(buy_toman),
+            "sell_toman": int(sell_toman),
+        }
+    return normalized
 
 
 def _normalize_spread_decimal(
@@ -229,8 +295,33 @@ def _normalize_commodity_name(name: str | None) -> str:
     )
 
 
+def _estimator_commodity_names() -> set[str]:
+    return {
+        _normalize_commodity_name(CANONICAL_COMMODITY_NAMES[code])
+        for code in STOREFRONT_ESTIMATOR_COMMODITY_CODES
+        if code in CANONICAL_COMMODITY_NAMES
+    }
+
+
+def _excluded_commodity_names() -> set[str]:
+    return {
+        _normalize_commodity_name(CANONICAL_COMMODITY_NAMES[code])
+        for code in STOREFRONT_EXCLUDED_COMMODITY_CODES
+        if code in CANONICAL_COMMODITY_NAMES
+    }
+
+
+def is_auto_priced_storefront_commodity(name: str | None) -> bool:
+    """Return True when the normalized commodity name is estimator-priced."""
+
+    normalized = _normalize_commodity_name(name)
+    if not normalized:
+        return False
+    return normalized in _estimator_commodity_names()
+
+
 async def list_storefront_catalog_commodities(db: AsyncSession) -> list[Commodity]:
-    """Return the estimator catalogue commodities in canonical display order."""
+    """Return estimator commodities first, then other non-excluded commodities."""
 
     commodities = await list_platform_commodities(db)
     by_name: dict[str, Commodity] = {}
@@ -238,14 +329,38 @@ async def list_storefront_catalog_commodities(db: AsyncSession) -> list[Commodit
         normalized = _normalize_commodity_name(getattr(commodity, "name", None))
         if normalized and normalized not in by_name:
             by_name[normalized] = commodity
+
     ordered: list[Commodity] = []
+    included_ids: set[int] = set()
+    included_names: set[str] = set()
     for code in STOREFRONT_ESTIMATOR_COMMODITY_CODES:
         canonical_name = CANONICAL_COMMODITY_NAMES.get(code)
         if canonical_name is None:
             continue
-        commodity = by_name.get(_normalize_commodity_name(canonical_name))
-        if commodity is not None:
-            ordered.append(commodity)
+        normalized_name = _normalize_commodity_name(canonical_name)
+        commodity = by_name.get(normalized_name)
+        if commodity is None:
+            continue
+        commodity_id = int(commodity.id)
+        if commodity_id in included_ids or normalized_name in included_names:
+            continue
+        ordered.append(commodity)
+        included_ids.add(commodity_id)
+        included_names.add(normalized_name)
+
+    excluded_names = _excluded_commodity_names()
+    for commodity in sorted(commodities, key=lambda item: int(item.id)):
+        normalized = _normalize_commodity_name(getattr(commodity, "name", None))
+        if not normalized:
+            continue
+        if normalized in excluded_names or normalized in included_names:
+            continue
+        commodity_id = int(commodity.id)
+        if commodity_id in included_ids:
+            continue
+        ordered.append(commodity)
+        included_ids.add(commodity_id)
+        included_names.add(normalized)
     return ordered
 
 
@@ -327,6 +442,7 @@ async def upsert_storefront_commodity(
     min_quantity: object = None,
     max_quantity: object = None,
     default_commission_toman: object = _UNSET,
+    settlement_prices_toman: object = _UNSET,
 ) -> BrokerStorefrontCommodity:
     """Create or update one storefront commodity configuration atomically."""
 
@@ -389,16 +505,25 @@ async def upsert_storefront_commodity(
         field_label="قیمت دستی فروش",
     )
 
+    normalized_settlement_prices: dict[str, dict[str, int]] | None = None
+    if settlement_prices_toman is not _UNSET:
+        normalized_settlement_prices = normalize_settlement_prices_toman(
+            settlement_prices_toman
+        )
+
     if normalized_pricing_mode == StorefrontPricingMode.MANUAL.value and normalized_is_enabled:
-        if normalized_manual_buy is None or normalized_manual_sell is None:
-            raise _error(
-                "manual_prices_required",
-                "در حالت قیمت دستی، وارد کردن قیمت خرید و فروش الزامی است.",
-            )
-        if normalized_manual_buy < normalized_manual_sell:
+        has_manual_pair = (
+            normalized_manual_buy is not None and normalized_manual_sell is not None
+        )
+        if has_manual_pair and normalized_manual_buy < normalized_manual_sell:
             raise _error(
                 "manual_buy_below_sell",
                 "قیمت دستی خرید نمی‌تواند از قیمت دستی فروش کمتر باشد.",
+            )
+        if not has_manual_pair and not normalized_settlement_prices:
+            raise _error(
+                "manual_prices_required",
+                "در حالت قیمت دستی، وارد کردن قیمت خرید و فروش الزامی است.",
             )
 
     normalized_min_quantity = normalize_trade_quantity(
@@ -441,6 +566,7 @@ async def upsert_storefront_commodity(
         row = BrokerStorefrontCommodity(
             storefront_id=int(storefront_id),
             commodity_id=int(commodity_id),
+            settlement_prices_toman={},
         )
         db.add(row)
 
@@ -453,6 +579,8 @@ async def upsert_storefront_commodity(
     row.sell_spread_value = normalized_sell_spread
     row.manual_buy_price_toman = normalized_manual_buy
     row.manual_sell_price_toman = normalized_manual_sell
+    if normalized_settlement_prices is not None:
+        row.settlement_prices_toman = normalized_settlement_prices
     row.min_quantity = normalized_min_quantity
     row.max_quantity = normalized_max_quantity
     row.commodity = commodity

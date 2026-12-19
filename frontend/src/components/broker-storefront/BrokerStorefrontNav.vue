@@ -7,6 +7,7 @@ import {
   LayoutDashboard,
   MessageSquareText,
   Settings,
+  TrendingUp,
   Users,
 } from 'lucide-vue-next'
 import { vRipple } from '../../directives/ripple'
@@ -38,6 +39,7 @@ function handleDesktopChange(event: MediaQueryListEvent | MediaQueryList) {
 
 const allItems = computed<StorefrontNavItem[]>(() => [
   { key: 'overview', label: 'پیشخوان', icon: LayoutDashboard, badge: 0 },
+  { key: 'board', label: 'تابلو', icon: TrendingUp, badge: 0 },
   {
     key: 'orders',
     label: 'سفارش',
@@ -53,14 +55,16 @@ const allItems = computed<StorefrontNavItem[]>(() => [
     icon: MessageSquareText,
     badge: Math.max(0, props.chatUnreadCount),
   },
-  { key: 'branding', label: 'برند و تنظیمات', icon: Settings, badge: 0 },
+  {
+    key: 'branding',
+    label: isDesktop.value ? 'برند و تنظیمات' : 'تنظیمات',
+    ariaLabel: 'برند و تنظیمات',
+    icon: Settings,
+    badge: 0,
+  },
 ])
 
-const visibleItems = computed<StorefrontNavItem[]>(() =>
-  isDesktop.value
-    ? allItems.value
-    : allItems.value.filter((item) => item.key !== 'branding'),
-)
+const visibleItems = computed<StorefrontNavItem[]>(() => allItems.value)
 
 const hasVisibleActive = computed(() =>
   visibleItems.value.some((item) => item.key === props.modelValue),
@@ -179,27 +183,36 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .broker-nav {
-  display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 0.2rem;
+  display: flex;
+  gap: 0.25rem;
   min-inline-size: 0;
   inline-size: 100%;
   padding: 0.25rem;
+  overflow-x: auto;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+  scroll-snap-type: x proximity;
   border: 1px solid var(--md-sys-color-outline-variant);
   border-radius: var(--md-sys-shape-corner-large);
   background: var(--md-sys-color-surface-container-low);
 }
 
+.broker-nav::-webkit-scrollbar {
+  display: none;
+}
+
 .broker-nav__item {
   position: relative;
   display: flex;
-  min-inline-size: 0;
+  flex: 0 0 auto;
+  min-inline-size: 64px;
   min-block-size: 46px;
   flex-direction: column;
   align-items: center;
   justify-content: center;
   gap: 0.15rem;
-  padding: 0.3rem 0.15rem;
+  padding: 0.3rem 0.6rem;
+  scroll-snap-align: start;
   overflow: hidden;
   border: 0;
   border-radius: var(--md-sys-shape-corner-medium);
@@ -257,17 +270,21 @@ onBeforeUnmount(() => {
     flex-direction: column;
     gap: 0.25rem;
     padding: 0.5rem;
+    overflow-x: visible;
+    scroll-snap-type: none;
     border: 1px solid var(--md-sys-color-outline-variant);
     border-radius: var(--md-sys-shape-corner-large);
     background: var(--md-sys-color-surface-container-low);
   }
 
   .broker-nav__item {
+    min-inline-size: 0;
     min-block-size: 48px;
     flex-direction: row;
     justify-content: flex-start;
     gap: 0.65rem;
     padding: 0.55rem 0.75rem;
+    scroll-snap-align: none;
     text-align: start;
   }
 

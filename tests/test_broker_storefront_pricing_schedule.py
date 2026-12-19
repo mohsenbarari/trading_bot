@@ -1753,6 +1753,12 @@ class StorefrontCommodityCatalogTests(unittest.TestCase):
                     "sell_available",
                     "pricing_source",
                     "pricing_regime",
+                    "auto_buy_price_toman",
+                    "auto_sell_price_toman",
+                    "manual_buy_price_toman",
+                    "manual_sell_price_toman",
+                    "is_manual_override",
+                    "is_visible_to_customers",
                 },
             )
             self.assertNotIn("commission", json.dumps(row, ensure_ascii=False).lower())

@@ -301,6 +301,12 @@ class BrokerStorefrontCommodity(Base):
     )
     manual_buy_price_toman = Column(BigInteger, nullable=True)
     manual_sell_price_toman = Column(BigInteger, nullable=True)
+    settlement_prices_toman = Column(
+        JSON,
+        nullable=False,
+        default=dict,
+        server_default=sa_text("'{}'"),
+    )
     min_quantity = Column(Numeric(12, 3), nullable=True)
     max_quantity = Column(Numeric(12, 3), nullable=True)
 

@@ -132,6 +132,12 @@
   touch-action: none;
 }
 
+.ui-bottom-sheet__header > div,
+.ui-responsive-dialog__header > div {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
 .ui-bottom-sheet__header h2,
 .ui-responsive-dialog__header h2,
 .ui-confirm-dialog__header h2 {
@@ -183,6 +189,19 @@
 }
 
 /* ── 48px hit targets for close + action buttons ─────────────────────── */
+.ui-bottom-sheet__header > .ui-button,
+.ui-responsive-dialog__header > .ui-button {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  padding-inline: 0.85rem;
+}
+
+.ui-bottom-sheet__header > .ui-button .ui-button__label,
+.ui-responsive-dialog__header > .ui-button .ui-button__label {
+  white-space: nowrap;
+  overflow-wrap: normal;
+}
+
 .ui-bottom-sheet__header > .ui-button,
 .ui-responsive-dialog__header > .ui-button,
 .ui-bottom-sheet__actions .ui-button,

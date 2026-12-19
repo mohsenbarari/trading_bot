@@ -28,6 +28,9 @@ from core.market_intelligence.storefront_estimator_feed import (
     STOREFRONT_SIGNAL_MAX_AGE_SECONDS,
 )
 from core.market_intelligence.v33_brain.clock_calendar import TEHRAN_TZ
+from core.services.broker_storefront_ops import (
+    is_auto_priced_storefront_commodity,
+)
 from core.services.broker_storefront_pricing import (
     compute_market_maker_base_quote,
     get_cached_storefront_estimator_quotes,
@@ -472,7 +475,13 @@ async def load_live_market_reference_matrix(
         Offer.settlement_type,
     ).where(
         Offer.status == OfferStatus.ACTIVE,
-        Offer.settlement_type.in_([SettlementType.CASH, SettlementType.TOMORROW]),
+        Offer.settlement_type.in_(
+            [
+                SettlementType.CASH,
+                SettlementType.TOMORROW,
+                SettlementType.DAY_AFTER_TOMORROW,
+            ]
+        ),
         Offer.expired_at.is_(None),
         Offer.exclude_from_competitive_price.is_(False),
         Offer.commodity_id.in_(commodity_ids),
@@ -499,6 +508,8 @@ async def load_live_market_reference_matrix(
                 settlement_key = "tomorrow"
             elif normalized_settlement == SettlementType.CASH.value:
                 settlement_key = "cash"
+            elif normalized_settlement == SettlementType.DAY_AFTER_TOMORROW.value:
+                settlement_key = "day_after"
             else:
                 continue
         normalized_type = str(getattr(offer_type, "value", offer_type)).lower()
@@ -556,7 +567,7 @@ async def load_live_market_reference_matrix(
     offer_key_by_term = {
         "cash": "cash",
         "tomorrow": "tomorrow",
-        "day_after": None,
+        "day_after": "day_after",
     }
 
     for commodity_id, name in commodity_pairs:
@@ -703,6 +714,66 @@ def _effective_quantity_bounds(
     return effective_min, effective_max
 
 
+def _parse_positive_price_toman(value: object) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        normalized = int(value)
+    except (TypeError, ValueError):
+        return None
+    if normalized <= 0:
+        return None
+    return normalized
+
+
+def _settlement_override_pair(
+    cfg: BrokerStorefrontCommodity,
+    settlement_key: str,
+) -> tuple[int | None, int | None]:
+    raw_map = getattr(cfg, "settlement_prices_toman", None)
+    if not isinstance(raw_map, Mapping):
+        return None, None
+    entry = raw_map.get(settlement_key)
+    if not isinstance(entry, Mapping):
+        return None, None
+    buy_toman = _parse_positive_price_toman(entry.get("buy_toman"))
+    sell_toman = _parse_positive_price_toman(entry.get("sell_toman"))
+    if buy_toman is None or sell_toman is None:
+        return None, None
+    return buy_toman, sell_toman
+
+
+def _compute_auto_market_price(
+    *,
+    cfg: BrokerStorefrontCommodity,
+    side: str,
+    reference: dict | None,
+) -> int | None:
+    if reference is None:
+        return None
+    base_reference = reference.get(
+        "buy_base_toman" if side == BrokerOrderSide.BUY.value else "sell_base_toman"
+    )
+    if base_reference is None:
+        return None
+    spread_value = (
+        cfg.buy_spread_value
+        if side == BrokerOrderSide.BUY.value
+        else cfg.sell_spread_value
+    )
+    try:
+        return calculate_storefront_quote_price_toman(
+            base_price_toman=int(base_reference),
+            side=side,
+            spread_type=cfg.spread_type,
+            spread_value=spread_value if spread_value is not None else Decimal("0"),
+            commission_rate=Decimal("0.00"),
+            commission_toman=0,
+        )
+    except (BrokerStorefrontError, ValueError, TypeError):
+        return None
+
+
 def _compute_quoted_price(
     *,
     cfg: BrokerStorefrontCommodity,
@@ -710,11 +781,26 @@ def _compute_quoted_price(
     commission_rate: Decimal = Decimal("0.00"),
     commission_toman: int = 0,
     reference: dict | None,
+    settlement_key: str = "cash",
 ) -> tuple[int, int] | None:
     """Return (base_reference_toman, quoted_toman) or None when unavailable."""
 
     mode = str(getattr(cfg.pricing_mode, "value", cfg.pricing_mode)).lower()
     try:
+        override_buy, override_sell = _settlement_override_pair(cfg, settlement_key)
+        if override_buy is not None and override_sell is not None:
+            base_price = (
+                override_buy if side == BrokerOrderSide.BUY.value else override_sell
+            )
+            quoted = calculate_storefront_quote_price_toman(
+                base_price_toman=int(base_price),
+                side=side,
+                spread_value=Decimal("0"),
+                commission_rate=commission_rate,
+                commission_toman=commission_toman,
+            )
+            return int(base_price), quoted
+
         if mode == StorefrontPricingMode.MANUAL.value:
             base_price = (
                 cfg.manual_buy_price_toman
@@ -848,12 +934,15 @@ async def build_storefront_price_board(
             label,
         ) in settlement_rows_spec:
             reference = matrix_entry.get(settlement_key)
+            override_pair = _settlement_override_pair(cfg, settlement_key)
+            has_settlement_override = override_pair != (None, None)
             buy_quote = _compute_quoted_price(
                 cfg=cfg,
                 side=BrokerOrderSide.BUY.value,
                 commission_rate=comm_rate,
                 commission_toman=comm_toman,
                 reference=reference,
+                settlement_key=settlement_key,
             )
             sell_quote = _compute_quoted_price(
                 cfg=cfg,
@@ -861,12 +950,13 @@ async def build_storefront_price_board(
                 commission_rate=comm_rate,
                 commission_toman=comm_toman,
                 reference=reference,
+                settlement_key=settlement_key,
             )
             buy_price = buy_quote[1] if buy_quote else None
             sell_price = sell_quote[1] if sell_quote else None
 
             if buy_price is not None or sell_price is not None:
-                if mode == StorefrontPricingMode.MANUAL.value:
+                if has_settlement_override or mode == StorefrontPricingMode.MANUAL.value:
                     pricing_source = "manual"
                 else:
                     pricing_source = str(
@@ -956,25 +1046,30 @@ def _live_row_from_quote(
     title: str,
     label: str | None,
     reference: dict | None,
+    is_visible_to_customers: bool = True,
 ) -> dict:
     mode = str(getattr(cfg.pricing_mode, "value", cfg.pricing_mode)).lower()
+    override_pair = _settlement_override_pair(cfg, settlement_key)
+    has_settlement_override = override_pair != (None, None)
     buy_quote = _compute_quoted_price(
         cfg=cfg,
         side=BrokerOrderSide.BUY.value,
         commission_rate=Decimal("0.00"),
         reference=reference,
+        settlement_key=settlement_key,
     )
     sell_quote = _compute_quoted_price(
         cfg=cfg,
         side=BrokerOrderSide.SELL.value,
         commission_rate=Decimal("0.00"),
         reference=reference,
+        settlement_key=settlement_key,
     )
     buy_price = buy_quote[1] if buy_quote else None
     sell_price = sell_quote[1] if sell_quote else None
 
     if buy_price is not None or sell_price is not None:
-        if mode == StorefrontPricingMode.MANUAL.value:
+        if has_settlement_override or mode == StorefrontPricingMode.MANUAL.value:
             pricing_source = "manual"
         else:
             pricing_source = str((reference or {}).get("source", "unavailable"))
@@ -995,6 +1090,29 @@ def _live_row_from_quote(
     else:
         pricing_regime = str((reference or {}).get("regime") or "unavailable")
 
+    commodity = getattr(cfg, "commodity", None)
+    auto_priced = is_auto_priced_storefront_commodity(
+        getattr(commodity, "name", None)
+    )
+    auto_buy_price = (
+        _compute_auto_market_price(
+            cfg=cfg,
+            side=BrokerOrderSide.BUY.value,
+            reference=reference,
+        )
+        if auto_priced
+        else None
+    )
+    auto_sell_price = (
+        _compute_auto_market_price(
+            cfg=cfg,
+            side=BrokerOrderSide.SELL.value,
+            reference=reference,
+        )
+        if auto_priced
+        else None
+    )
+
     return {
         "settlement_type": settlement_key,
         "title": title,
@@ -1005,6 +1123,12 @@ def _live_row_from_quote(
         "sell_available": sell_price is not None,
         "pricing_source": pricing_source,
         "pricing_regime": pricing_regime,
+        "auto_buy_price_toman": auto_buy_price,
+        "auto_sell_price_toman": auto_sell_price,
+        "manual_buy_price_toman": override_pair[0] if has_settlement_override else None,
+        "manual_sell_price_toman": override_pair[1] if has_settlement_override else None,
+        "is_manual_override": has_settlement_override,
+        "is_visible_to_customers": bool(is_visible_to_customers),
     }
 
 
@@ -1034,30 +1158,28 @@ async def build_console_commodity_live_rows(
     )
     calendar = build_settlement_calendar(storefront, now=current_time)
 
-    settlement_rows_spec: list[tuple[str, str, str | None]] = []
-    if calendar.get("cash_visible"):
-        settlement_rows_spec.append(("cash", "نقد", "نقد"))
-    settlement_rows_spec.append(
+    settlement_rows_spec: list[tuple[str, str, str | None, bool]] = [
+        ("cash", "نقد", "نقد", bool(calendar.get("cash_visible"))),
         (
             "tomorrow",
             "فردا",
             calendar["effective_tomorrow"]["label"],
-        )
-    )
-    settlement_rows_spec.append(
+            True,
+        ),
         (
             "day_after",
             "پس‌فردا",
             calendar["effective_day_after"]["label"],
-        )
-    )
+            True,
+        ),
+    ]
 
     live_rows: dict[int, list[dict]] = {}
     for cfg in config_list:
         commodity_id = int(cfg.commodity_id)
         matrix_entry = reference_matrix.get(commodity_id) or {}
         rows: list[dict] = []
-        for settlement_key, title, label in settlement_rows_spec:
+        for settlement_key, title, label, is_visible in settlement_rows_spec:
             rows.append(
                 _live_row_from_quote(
                     cfg=cfg,
@@ -1065,6 +1187,7 @@ async def build_console_commodity_live_rows(
                     title=title,
                     label=label,
                     reference=matrix_entry.get(settlement_key),
+                    is_visible_to_customers=is_visible,
                 )
             )
         live_rows[commodity_id] = rows
@@ -1326,6 +1449,7 @@ async def place_customer_order(
         commission_rate=comm_rate,
         commission_toman=comm_toman,
         reference=reference,
+        settlement_key=normalized_settlement,
     )
     sell_quote = _compute_quoted_price(
         cfg=cfg,
@@ -1333,6 +1457,7 @@ async def place_customer_order(
         commission_rate=comm_rate,
         commission_toman=comm_toman,
         reference=reference,
+        settlement_key=normalized_settlement,
     )
     if (
         buy_quote is not None

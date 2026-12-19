@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { Copy, Settings, Store, UserPlus } from 'lucide-vue-next'
+import { Copy, Store, UserPlus } from 'lucide-vue-next'
 import {
   AppBackButton,
   AppButton,
@@ -12,6 +12,7 @@ import {
   AppTopBar,
 } from '../components/ui'
 import BrokerCustomerInviteDialog from '../components/broker-storefront/BrokerCustomerInviteDialog.vue'
+import BrokerStorefrontBoardPanel from '../components/broker-storefront/BrokerStorefrontBoardPanel.vue'
 import BrokerStorefrontBrandingPanel from '../components/broker-storefront/BrokerStorefrontBrandingPanel.vue'
 import BrokerStorefrontChatPanel from '../components/broker-storefront/BrokerStorefrontChatPanel.vue'
 import BrokerStorefrontCommoditiesPanel from '../components/broker-storefront/BrokerStorefrontCommoditiesPanel.vue'
@@ -383,7 +384,7 @@ function handleNavSelect(tab: string) {
   if (tab !== 'commodities') autoOpenCommodityCreate.value = false
   activeTab.value = tab
   if (
-    (tab === 'customers' || tab === 'branding') &&
+    (tab === 'overview' || tab === 'board' || tab === 'customers' || tab === 'branding') &&
     storefrontCommodities.value.length === 0 &&
     !commoditiesLoading.value
   ) {
@@ -703,16 +704,6 @@ onBeforeUnmount(() => {
             <template #icon><Copy :size="16" /></template>
             {{ copied ? 'کپی شد' : 'کپی لینک' }}
           </AppButton>
-          <AppButton
-            type="button"
-            :variant="activeTab === 'branding' ? 'tonal' : 'outlined'"
-            class="broker-storefront-summary__action"
-            data-testid="quick-open-settings"
-            @click="handleNavSelect('branding')"
-          >
-            <template #icon><Settings :size="16" /></template>
-            تنظیمات
-          </AppButton>
         </div>
       </section>
 
@@ -735,10 +726,21 @@ onBeforeUnmount(() => {
             :commodities-enabled="commoditiesEnabled"
             :chat-unread-count="chatUnreadCount"
             :trading-busy="tradingBusy"
+            :commodities="storefrontCommodities"
+            :commodities-loading="commoditiesLoading"
             @navigate="handleOverviewNavigate"
             @open-invite="openInviteCreate"
             @toggle-trading="setTradingOpen"
             @copy-link="copyStorefrontLink"
+            @saved="handleStorefrontSaved"
+          />
+          <BrokerStorefrontBoardPanel
+            v-else-if="activeTab === 'board'"
+            :commodities="storefrontCommodities"
+            :loading="commoditiesLoading"
+            @commodities-loaded="handleCommoditiesLoaded"
+            @commodities-changed="handleCommoditiesChanged"
+            @navigate-commodities="handleNavSelect('commodities')"
           />
           <BrokerStorefrontOrdersPanel
             v-else-if="activeTab === 'orders'"
@@ -794,9 +796,7 @@ onBeforeUnmount(() => {
             mode="edit"
             :base-domain="baseDomain"
             :storefront="storefront"
-            :commodities="storefrontCommodities"
             :logo-url="logoUrl"
-            :commodities-loading="commoditiesLoading"
             @saved="handleStorefrontSaved"
           />
         </div>
@@ -1004,7 +1004,7 @@ onBeforeUnmount(() => {
 
 .broker-storefront-summary__quick {
   display: grid;
-  grid-template-columns: minmax(0, 1.3fr) auto auto;
+  grid-template-columns: minmax(0, 1.3fr) auto;
   align-items: stretch;
   gap: 0.4rem;
   padding-top: 0;

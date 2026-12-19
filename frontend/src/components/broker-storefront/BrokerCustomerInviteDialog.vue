@@ -15,11 +15,14 @@ import {
   type BrokerStorefront,
   type BrokerStorefrontCommodity,
 } from '../../services/brokerStorefrontApi'
+import {
+  formatExactToman,
+  parseThousandTomanInput,
+  tomanToThousandInput,
+} from '../../utils/brokerCommissionUnit'
 import { normalizeAsciiDigits } from '../../utils/digits'
 
 type InviteStep = 'form' | 'share'
-
-const MAX_COMMISSION_TOMAN = 500_000_000
 
 const props = withDefaults(
   defineProps<{
@@ -53,6 +56,7 @@ const justCreatedState = ref(false)
 const fullName = ref('')
 const mobile = ref('')
 const commodityCommissions = ref<Record<string, string>>({})
+const overriddenCoins = ref<Set<string>>(new Set())
 const minQuantity = ref('')
 const maxQuantity = ref('')
 const dailyTrades = ref('')
@@ -104,46 +108,118 @@ const sortedCommodities = computed(() =>
   ),
 )
 
-function parseOptionalCommissionToman(
-  rawValue: string,
-): { value: number | null; error: string | null } {
-  const cleaned = normalizeAsciiDigits(rawValue).replace(/[,،_٬\s]/g, '').trim()
-  if (!cleaned) return { value: null, error: null }
-  if (!/^\d+$/.test(cleaned)) {
-    return { value: null, error: 'کارمزد اختصاصی باید عدد صحیح نامنفی به تومان باشد.' }
-  }
-  const parsed = Number(cleaned)
-  if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > MAX_COMMISSION_TOMAN) {
-    return { value: null, error: 'کارمزد اختصاصی باید بین ۰ تا ۵۰۰٬۰۰۰٬۰۰۰ تومان باشد.' }
-  }
-  return { value: parsed, error: null }
+function defaultCommissionForCoin(coin: BrokerStorefrontCommodity): number {
+  return props.defaultCommissionsToman?.[String(coin.commodity_id)] ?? 0
 }
 
-function setCommodityCommission(commodityId: number, value: string) {
+function setOverridden(key: string, overridden: boolean) {
+  const next = new Set(overriddenCoins.value)
+  if (overridden) next.add(key)
+  else next.delete(key)
+  overriddenCoins.value = next
+}
+
+function commissionFieldError(coin: BrokerStorefrontCommodity): string | null {
+  return parseThousandTomanInput(commodityCommissions.value[String(coin.commodity_id)] ?? '').error
+}
+
+function commissionPreview(coin: BrokerStorefrontCommodity): string {
+  const parsed = parseThousandTomanInput(
+    commodityCommissions.value[String(coin.commodity_id)] ?? '',
+  )
+  if (parsed.error) return parsed.error
+  return formatExactToman(parsed.toman ?? 0)
+}
+
+function commissionStatusLabel(coin: BrokerStorefrontCommodity): string {
+  return overriddenCoins.value.has(String(coin.commodity_id)) ? 'اختصاصی مشتری' : 'پیش‌فرض کالا'
+}
+
+function setCommodityCommission(coin: BrokerStorefrontCommodity, value: string) {
+  const key = String(coin.commodity_id)
   commodityCommissions.value = {
     ...commodityCommissions.value,
-    [String(commodityId)]: value,
+    [key]: value,
+  }
+  formError.value = null
+  const parsed = parseThousandTomanInput(value)
+  if (parsed.error) return
+  const defaultToman = defaultCommissionForCoin(coin)
+  if (
+    overriddenCoins.value.has(key) ||
+    (parsed.toman !== null && parsed.toman !== defaultToman)
+  ) {
+    setOverridden(key, true)
   }
 }
+
+function resetCommissionOverride(coin: BrokerStorefrontCommodity) {
+  const key = String(coin.commodity_id)
+  commodityCommissions.value = {
+    ...commodityCommissions.value,
+    [key]: tomanToThousandInput(defaultCommissionForCoin(coin)),
+  }
+  setOverridden(key, false)
+  formError.value = null
+}
+
+function initCommodityCommissions(customer: BrokerCustomer | null = null) {
+  const explicit = customer?.commodity_commissions_toman ?? {}
+  const next: Record<string, string> = {}
+  const overridden = new Set<string>()
+  for (const coin of sortedCommodities.value) {
+    const key = String(coin.commodity_id)
+    if (key in explicit) {
+      next[key] = tomanToThousandInput(explicit[key])
+      if (explicit[key] !== defaultCommissionForCoin(coin)) overridden.add(key)
+    } else {
+      next[key] = tomanToThousandInput(defaultCommissionForCoin(coin))
+    }
+  }
+  for (const [key, value] of Object.entries(explicit)) {
+    if (!(key in next)) next[key] = tomanToThousandInput(value)
+  }
+  commodityCommissions.value = next
+  overriddenCoins.value = overridden
+}
+
+function ensureCommodityCommissions() {
+  const next = { ...commodityCommissions.value }
+  for (const coin of sortedCommodities.value) {
+    const key = String(coin.commodity_id)
+    if (!(key in next)) next[key] = tomanToThousandInput(defaultCommissionForCoin(coin))
+  }
+  commodityCommissions.value = next
+}
+
+watch(
+  () =>
+    [
+      props.open,
+      step.value,
+      sortedCommodities.value.map((coin) => `${coin.commodity_id}:${coin.id}`).join(','),
+      JSON.stringify(props.defaultCommissionsToman ?? {}),
+    ] as const,
+  ([open, currentStep]) => {
+    if (!open || currentStep !== 'form') return
+    ensureCommodityCommissions()
+  },
+)
 
 function buildCommodityCommissionsPayload(): Record<string, number> {
   const result: Record<string, number> = {}
-  for (const [key, raw] of Object.entries(commodityCommissions.value)) {
-    const parsed = parseOptionalCommissionToman(raw)
-    if (parsed.value !== null) result[key] = parsed.value
+  for (const key of overriddenCoins.value) {
+    const parsed = parseThousandTomanInput(commodityCommissions.value[key] ?? '')
+    if (!parsed.error && parsed.toman !== null) result[key] = parsed.toman
   }
   return result
-}
-
-function defaultCommissionForCoin(coin: BrokerStorefrontCommodity): number {
-  return props.defaultCommissionsToman?.[String(coin.commodity_id)] ?? 0
 }
 
 const formErrorText = computed(() => {
   if (!fullName.value.trim()) return 'نام کامل مشتری الزامی است.'
   if (!normalizeMobile(mobile.value)) return 'شماره موبایل مشتری الزامی است.'
   for (const coin of sortedCommodities.value) {
-    const parsed = parseOptionalCommissionToman(
+    const parsed = parseThousandTomanInput(
       commodityCommissions.value[String(coin.commodity_id)] ?? '',
     )
     if (parsed.error) return parsed.error
@@ -199,6 +275,7 @@ function resetForm() {
   fullName.value = ''
   mobile.value = ''
   commodityCommissions.value = {}
+  overriddenCoins.value = new Set()
   minQuantity.value = ''
   maxQuantity.value = ''
   dailyTrades.value = ''
@@ -223,6 +300,7 @@ function resetForOpen() {
     activeCustomer.value = null
     justCreatedState.value = false
     step.value = 'form'
+    initCommodityCommissions(props.customer ?? null)
   }
 }
 
@@ -354,9 +432,9 @@ onBeforeUnmount(() => {
       </AppFormField>
 
       <div class="broker-invite__commission" data-testid="invite-commission-section">
-        <h4>کارمزد اختصاصی هر سکه (تومان)</h4>
+        <h4>کارمزد اختصاصی هر کالا (هزار تومان)</h4>
         <p class="broker-invite__commission-hint">
-          خالی = پیش‌فرض سکه؛ برای کارمزد صفر عدد ۰ وارد کنید
+          عدد را به هزار تومان وارد کنید (مثلاً ۳۰۰ یعنی ۳۰۰٬۰۰۰ تومان). ورودی‌ها با پیش‌فرض هر کالا پر شده‌اند؛ برای کارمزد اختصاصی، عدد را تغییر دهید.
         </p>
         <p
           v-if="!sortedCommodities.length"
@@ -364,25 +442,56 @@ onBeforeUnmount(() => {
         >
           {{
             props.commoditiesLoading
-              ? 'در حال دریافت فهرست سکه‌ها...'
+              ? 'در حال دریافت فهرست کالاها...'
               : 'ابتدا از تب کالاها، کالاها را همگام‌سازی کنید'
           }}
         </p>
-        <div v-else class="broker-invite__row">
-          <AppFormField
+        <div v-else class="broker-invite__commission-grid">
+          <div
             v-for="coin in sortedCommodities"
             :key="coin.commodity_id"
-            :label="coin.display_name || coin.commodity_name || `کالا #${coin.commodity_id}`"
+            class="broker-invite__commission-field"
           >
-            <AppInput
-              dir="ltr"
-              inputmode="numeric"
-              :placeholder="`پیش‌فرض: ${defaultCommissionForCoin(coin).toLocaleString('fa-IR')} تومان`"
-              :model-value="commodityCommissions[String(coin.commodity_id)] ?? ''"
-              :data-testid="`invite-customer-commission-${coin.commodity_id}`"
-              @update:model-value="setCommodityCommission(coin.commodity_id, String($event))"
-            />
-          </AppFormField>
+            <AppFormField
+              :label="coin.display_name || coin.commodity_name || `کالا #${coin.commodity_id}`"
+              :error="commissionFieldError(coin) ?? undefined"
+            >
+              <AppInput
+                dir="ltr"
+                inputmode="decimal"
+                placeholder="مثلاً 300"
+                :invalid="Boolean(commissionFieldError(coin))"
+                :model-value="commodityCommissions[String(coin.commodity_id)] ?? ''"
+                :data-testid="`invite-customer-commission-${coin.commodity_id}`"
+                @update:model-value="setCommodityCommission(coin, String($event))"
+              />
+            </AppFormField>
+            <p
+              class="broker-invite__commission-preview"
+              :class="{ 'is-invalid': Boolean(commissionFieldError(coin)) }"
+              :data-testid="`invite-customer-commission-preview-${coin.commodity_id}`"
+            >
+              {{ commissionPreview(coin) }}
+            </p>
+            <div class="broker-invite__commission-meta">
+              <AppStatusBadge
+                :tone="overriddenCoins.has(String(coin.commodity_id)) ? 'info' : 'neutral'"
+                :data-testid="`invite-customer-commission-status-${coin.commodity_id}`"
+              >
+                {{ commissionStatusLabel(coin) }}
+              </AppStatusBadge>
+              <AppButton
+                v-if="overriddenCoins.has(String(coin.commodity_id))"
+                type="button"
+                size="sm"
+                variant="ghost"
+                :data-testid="`invite-customer-commission-reset-${coin.commodity_id}`"
+                @click="resetCommissionOverride(coin)"
+              >
+                بازگشت به پیش‌فرض
+              </AppButton>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -587,6 +696,37 @@ onBeforeUnmount(() => {
   margin: 0;
   color: var(--md-sys-color-on-surface-variant);
   font-size: var(--md-sys-typescale-body-small-size);
+}
+
+.broker-invite__commission-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 0.75rem;
+}
+
+.broker-invite__commission-field {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.broker-invite__commission-preview {
+  margin: 0;
+  color: var(--md-sys-color-primary);
+  font-size: var(--md-sys-typescale-body-small-size);
+  line-height: 1.6;
+}
+
+.broker-invite__commission-preview.is-invalid {
+  color: var(--md-sys-color-error);
+}
+
+.broker-invite__commission-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
 }
 
 .broker-invite__success {

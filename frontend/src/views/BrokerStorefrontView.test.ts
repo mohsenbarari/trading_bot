@@ -333,16 +333,29 @@ async function selectTab(wrapper: ReturnType<typeof mount>, label: string) {
   if (!tab && label.includes('فیش')) {
     tab = nav.find('[data-testid="storefront-nav-chat"]')
   }
-  if (!tab && label.includes('برند')) {
-    const settingsBtn = wrapper.find('[data-testid="quick-open-settings"]')
-    if (settingsBtn.exists()) {
-      await settingsBtn.trigger('click')
-      await flushPromises()
-      return
-    }
+  if (!tab && (label.includes('برند') || label.includes('تنظیمات'))) {
+    tab = nav.find('[data-testid="storefront-nav-branding"]')
+  }
+  if (!tab && label.includes('تابلو')) {
+    tab = nav.find('[data-testid="storefront-nav-board"]')
   }
   expect(tab, `tab ${label}`).toBeTruthy()
   await tab!.trigger('click')
+  await flushPromises()
+}
+
+async function clickCustomerOverflowAction(
+  wrapper: ReturnType<typeof mount>,
+  actionLabel: string,
+  cardIndex = 0,
+) {
+  const card = wrapper.findAll('[data-testid="customer-card"]')[cardIndex]!
+  const overflow = card.get('[data-testid="customer-actions-overflow"]')
+  await overflow.get('button').trigger('click')
+  await flushPromises()
+  const item = overflow.findAll('[role="menuitem"]').find((node) => node.text().includes(actionLabel))
+  expect(item, `overflow action ${actionLabel}`).toBeTruthy()
+  await item!.trigger('click')
   await flushPromises()
 }
 
@@ -508,8 +521,7 @@ describe('BrokerStorefrontView.vue', () => {
 
     await selectTab(wrapper, 'مشتریان')
     expect(mocks.customersGet).toHaveBeenCalled()
-    await wrapper.get('[data-testid="customer-delete"]').trigger('click')
-    await flushPromises()
+    await clickCustomerOverflowAction(wrapper, 'حذف مشتری')
     const confirmButtons = wrapper
       .get('.ui-confirm-dialog')
       .findAll('button')
@@ -616,29 +628,29 @@ describe('BrokerStorefrontView.vue', () => {
   })
 
 
-  it('adds, edits and deletes commodities with manual-price validation', async () => {
+  it('adds and deletes commodities with manual raw price validation and no legacy edit/spread/commission controls', async () => {
     mocks.catalog.mockResolvedValue([
-      { id: 1, name: 'طلای ۱۸ عیار' },
-      { id: 2, name: 'نقره' },
+      { id: 1, name: 'طلای ۱۸ عیار', has_auto_pricing: false },
+      { id: 2, name: 'نقره', has_auto_pricing: true },
     ])
     mocks.commoditiesGet.mockResolvedValue([])
     mocks.commodityUpsert.mockImplementation(
       async (commodityId: number, payload: Record<string, unknown>) => ({
+        ...makeCommodityRow({ commodity_id: commodityId }),
         id: 100,
-        storefront_id: 1,
-        commodity_id: commodityId,
         commodity_name: commodityId === 1 ? 'طلای ۱۸ عیار' : 'نقره',
+        has_auto_pricing: commodityId !== 1,
         display_name: (payload.display_name as string | null) ?? null,
         display_order: payload.display_order as number,
         is_enabled: payload.is_enabled as boolean,
-        pricing_mode: payload.pricing_mode,
-        spread_type: payload.spread_type,
+        pricing_mode: payload.pricing_mode as 'auto_market' | 'manual',
+        spread_type: payload.spread_type as 'fixed_toman' | 'percent',
         buy_spread_value: payload.buy_spread_value as number,
         sell_spread_value: payload.sell_spread_value as number,
         manual_buy_price_toman: (payload.manual_buy_price_toman as number | null) ?? null,
         manual_sell_price_toman: (payload.manual_sell_price_toman as number | null) ?? null,
-        min_quantity: (payload.min_quantity as number | null) ?? null,
-        max_quantity: (payload.max_quantity as number | null) ?? null,
+        min_quantity: null,
+        max_quantity: null,
       }),
     )
     mocks.commodityDelete.mockResolvedValue({ deleted: true })
@@ -646,17 +658,27 @@ describe('BrokerStorefrontView.vue', () => {
     const wrapper = await mountView()
     await selectTab(wrapper, 'کالاها')
 
+    const panel = wrapper.get('[data-testid="commodities-panel"]')
+    expect(panel.findAll('button').some((button) => button.text().includes('ویرایش'))).toBe(false)
+    expect(panel.find('[data-testid="commodity-edit"]').exists()).toBe(false)
+    expect(panel.find('[data-testid="commodity-spread-type"]').exists()).toBe(false)
+    expect(panel.find('[data-testid="commodity-buy-spread"]').exists()).toBe(false)
+    expect(panel.find('[data-testid="commodity-default-commission"]').exists()).toBe(false)
+
     await wrapper.get('[data-testid="add-commodity"]').trigger('click')
     await flushPromises()
+    expect(wrapper.find('[data-testid="commodity-manual-buy"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="commodity-manual-sell"]').exists()).toBe(false)
+
     await wrapper.get('[data-testid="commodity-select"]').setValue('1')
-    await wrapper.get('[data-testid="commodity-pricing-mode"]').setValue('manual')
     await flushPromises()
+    expect(wrapper.find('[data-testid="commodity-manual-buy"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="commodity-manual-sell"]').exists()).toBe(true)
 
     await wrapper.get('[data-testid="commodity-manual-buy"]').setValue('1000')
     await wrapper.get('[data-testid="commodity-manual-sell"]').setValue('2000')
     await wrapper.get('[data-testid="commodity-save"]').trigger('click')
     await flushPromises()
-
     expect(mocks.commodityUpsert).not.toHaveBeenCalled()
     expect(wrapper.get('[data-testid="commodity-form-error"]').text()).toContain('قیمت خرید')
 
@@ -674,18 +696,6 @@ describe('BrokerStorefrontView.vue', () => {
     )
     expect(wrapper.get('[data-testid="commodity-card"]').text()).toContain('طلای ۱۸ عیار')
 
-    await wrapper.get('[data-testid="commodity-edit"]').trigger('click')
-    await flushPromises()
-    await wrapper.get('[data-testid="commodity-display-name"]').setValue('طلای آب‌شده')
-    await wrapper.get('[data-testid="commodity-save"]').trigger('click')
-    await flushPromises()
-
-    expect(mocks.commodityUpsert).toHaveBeenLastCalledWith(
-      1,
-      expect.objectContaining({ display_name: 'طلای آب‌شده' }),
-    )
-    expect(wrapper.get('[data-testid="commodity-card"]').text()).toContain('طلای آب‌شده')
-
     await wrapper.get('[data-testid="commodity-delete"]').trigger('click')
     await flushPromises()
     const confirmButton = wrapper
@@ -700,23 +710,12 @@ describe('BrokerStorefrontView.vue', () => {
     expect(wrapper.find('[data-testid="commodity-card"]').exists()).toBe(false)
   })
 
-  it('displays estimator live rows and syncs storefront commodities with the estimator model', async () => {
-    const baseRow = {
-      id: 100,
-      storefront_id: 1,
+  it('renders board settlement rows with raw prices and auto references, saves settlement prices and resets to auto', async () => {
+    const boardRow = makeCommodityRow({
       commodity_id: 1,
       commodity_name: 'امام',
-      display_name: null,
       display_order: 0,
-      is_enabled: true,
-      pricing_mode: 'auto_market' as const,
-      spread_type: 'fixed_toman' as const,
-      buy_spread_value: 0,
-      sell_spread_value: 0,
-      manual_buy_price_toman: null,
-      manual_sell_price_toman: null,
-      min_quantity: null,
-      max_quantity: null,
+      has_auto_pricing: true,
       live_rows: [
         {
           settlement_type: 'cash',
@@ -728,40 +727,98 @@ describe('BrokerStorefrontView.vue', () => {
           sell_available: true,
           pricing_source: 'market_offers',
           pricing_regime: 'full_signal',
+          auto_buy_price_toman: 10_000_000,
+          auto_sell_price_toman: 9_500_000,
         },
         {
           settlement_type: 'tomorrow',
           title: 'فردا',
           label: 'فردا — سه‌شنبه 1405/10/01',
+          buy_price_toman: 9_000_000,
+          sell_price_toman: 8_800_000,
+          buy_available: true,
+          sell_available: true,
+          pricing_source: 'market_offers',
+          pricing_regime: 'full_signal',
+          auto_buy_price_toman: 9_000_000,
+          auto_sell_price_toman: 8_800_000,
+        },
+        {
+          settlement_type: 'day_after',
+          title: 'پس‌فردا',
+          label: 'پس‌فردا — چهارشنبه 1405/10/02',
           buy_price_toman: null,
           sell_price_toman: null,
           buy_available: false,
           sell_available: false,
           pricing_source: 'unavailable',
           pricing_regime: 'unavailable',
+          auto_buy_price_toman: null,
+          auto_sell_price_toman: null,
         },
       ],
-    }
-    mocks.commoditiesGet.mockResolvedValue([baseRow])
-    mocks.commoditiesSync.mockResolvedValue([
-      { ...baseRow, id: 101, commodity_id: 2, commodity_name: 'بهار', display_order: 1 },
-    ])
+    })
+    mocks.commoditiesGet.mockResolvedValue([boardRow])
+    mocks.commodityUpsert.mockImplementation(
+      async (commodityId: number, payload: Record<string, unknown>) => ({
+        ...boardRow,
+        commodity_id: commodityId,
+        settlement_prices_toman: payload.settlement_prices_toman as Record<string, unknown>,
+      }),
+    )
 
     const wrapper = await mountView()
-    await selectTab(wrapper, 'کالاها')
-
-    const liveStrip = wrapper.get('[data-testid="commodity-live-rows"]')
-    expect(liveStrip.text()).toContain('نقد')
-    expect(liveStrip.text()).toContain('فردا')
-    expect(liveStrip.text()).toContain('خرید')
-    expect(liveStrip.text()).toContain('فروش')
-    expect(liveStrip.text()).toContain('ناموجود (لنگر بیش از ۲۰ دقیقه)')
-
-    await wrapper.get('[data-testid="sync-estimator-commodities"]').trigger('click')
+    await selectTab(wrapper, 'تابلو')
     await flushPromises()
 
-    expect(mocks.commoditiesSync).toHaveBeenCalledTimes(1)
-    expect(wrapper.get('[data-testid="commodity-card"]').text()).toContain('بهار')
+    expect(wrapper.find('[data-testid="board-panel"]').exists()).toBe(true)
+    const card = wrapper.get('[data-testid="board-card"]')
+    expect(card.text()).toContain('خام خرید مشتری')
+    expect(card.text()).toContain('خام فروش مشتری')
+
+    const cash = card.get('[data-testid="board-settlement-1-cash"]')
+    const tomorrow = card.get('[data-testid="board-settlement-1-tomorrow"]')
+    const dayAfter = card.get('[data-testid="board-settlement-1-day_after"]')
+    expect(cash.text()).toContain('نقد')
+    expect(tomorrow.text()).toContain('فردا')
+    expect(dayAfter.text()).toContain('پس‌فردا')
+    expect(cash.text()).toContain('خودکار: خرید')
+    expect(cash.text()).toContain('۱۰٬۰۰۰٬۰۰۰ تومان')
+    expect(tomorrow.text()).toContain('خودکار: خرید')
+    expect(dayAfter.text()).toContain('نرخ خودکار ناموجود')
+
+    await wrapper.get('[data-testid="board-buy-1-cash"]').setValue('10500000')
+    await wrapper.get('[data-testid="board-sell-1-cash"]').setValue('10000000')
+    expect(wrapper.get('[data-testid="board-buy-readout-1-cash"]').text()).toContain(
+      '۱۰٬۵۰۰٬۰۰۰ تومان',
+    )
+
+    await wrapper.get('[data-testid="board-save-1"]').trigger('click')
+    await flushPromises()
+
+    expect(mocks.commodityUpsert).toHaveBeenCalledWith(
+      1,
+      expect.objectContaining({
+        settlement_prices_toman: {
+          cash: { buy_toman: 10500000, sell_toman: 10000000 },
+          tomorrow: null,
+          day_after: null,
+        },
+      }),
+    )
+
+    await wrapper.get('[data-testid="board-reset-1-cash"]').trigger('click')
+    expect((wrapper.get('[data-testid="board-buy-1-cash"]').element as HTMLInputElement).value).toBe('')
+    expect(wrapper.find('[data-testid="board-reset-1-cash"]').exists()).toBe(false)
+
+    await wrapper.get('[data-testid="board-save-1"]').trigger('click')
+    await flushPromises()
+    expect(mocks.commodityUpsert).toHaveBeenLastCalledWith(
+      1,
+      expect.objectContaining({
+        settlement_prices_toman: { cash: null, tomorrow: null, day_after: null },
+      }),
+    )
   })
 
   it('opens chat threads, loads authenticated receipts, sends replies and revokes object URLs', async () => {
@@ -806,9 +863,6 @@ describe('BrokerStorefrontView.vue', () => {
     const wrapper = await mountView()
 
     await selectTab(wrapper, 'برند و تنظیمات')
-    expect(wrapper.get('[data-testid="branding-commission-empty-hint"]').text()).toContain(
-      'ابتدا از تب کالاها',
-    )
     await wrapper.get('[data-testid="brand-name"]').setValue('برند ویرایش‌نشده')
 
     const summary = wrapper.get('[data-testid="trading-open-summary"]')
@@ -827,26 +881,21 @@ describe('BrokerStorefrontView.vue', () => {
     expect(wrapper.text()).toContain('مهلت تأیید سفارش باید عدد صحیح بین ۱۵ تا ۶۰۰ ثانیه باشد.')
   })
 
-  it('validates commodity percent cap, integer manual prices, positive bounds, and disables add when catalog exhausted', async () => {
-    mocks.catalog.mockResolvedValue([{ id: 1, name: 'طلای ۱۸ عیار' }])
+  it('shows manual raw price inputs only for non-auto commodities and hides/unuses them for auto-priced ones', async () => {
+    mocks.catalog.mockResolvedValue([
+      { id: 1, name: 'طلای ۱۸ عیار', has_auto_pricing: false },
+      { id: 2, name: 'نقره', has_auto_pricing: true },
+    ])
     mocks.commoditiesGet.mockResolvedValue([])
-    mocks.commodityUpsert.mockResolvedValue({
-      id: 100,
-      storefront_id: 1,
-      commodity_id: 1,
-      commodity_name: 'طلای ۱۸ عیار',
-      display_name: null,
-      display_order: 0,
-      is_enabled: true,
-      pricing_mode: 'auto_market',
-      spread_type: 'percent',
-      buy_spread_value: 2,
-      sell_spread_value: 2,
-      manual_buy_price_toman: null,
-      manual_sell_price_toman: null,
-      min_quantity: 1,
-      max_quantity: null,
-    })
+    mocks.commodityUpsert.mockResolvedValue(
+      makeCommodityRow({
+        id: 100,
+        commodity_id: 2,
+        commodity_name: 'نقره',
+        pricing_mode: 'auto_market',
+        has_auto_pricing: true,
+      }),
+    )
 
     const wrapper = await mountView()
     await selectTab(wrapper, 'کالاها')
@@ -854,44 +903,32 @@ describe('BrokerStorefrontView.vue', () => {
     await wrapper.get('[data-testid="add-commodity"]').trigger('click')
     await flushPromises()
 
-    expect(wrapper.get('[data-testid="commodity-form"]').text()).toContain('اختلاف خرید مشتری از شما')
-    expect(wrapper.get('[data-testid="commodity-form"]').text()).toContain('اختلاف فروش مشتری به شما')
-
+    expect(wrapper.get('[data-testid="commodity-select"]').text()).toContain('قیمت دستی')
     await wrapper.get('[data-testid="commodity-select"]').setValue('1')
-    await wrapper.get('[data-testid="commodity-spread-type"]').setValue('percent')
-    await wrapper.get('[data-testid="commodity-buy-spread"]').setValue('30')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="commodity-manual-buy"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="commodity-manual-buy"]').setValue('123')
+    await wrapper.get('[data-testid="commodity-manual-sell"]').setValue('100')
+
+    await wrapper.get('[data-testid="commodity-select"]').setValue('2')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="commodity-manual-buy"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="commodity-manual-sell"]').exists()).toBe(false)
+
     await wrapper.get('[data-testid="commodity-save"]').trigger('click')
     await flushPromises()
 
-    expect(mocks.commodityUpsert).not.toHaveBeenCalled()
-    expect(wrapper.get('[data-testid="commodity-form-error"]').text()).toContain('۲۵ درصد')
-
-    await wrapper.get('[data-testid="commodity-buy-spread"]').setValue('2')
-    await wrapper.get('[data-testid="commodity-min-quantity"]').setValue('0')
-    await wrapper.get('[data-testid="commodity-save"]').trigger('click')
-    await flushPromises()
-
-    expect(mocks.commodityUpsert).not.toHaveBeenCalled()
-    expect(wrapper.get('[data-testid="commodity-form-error"]').text()).toContain('بزرگ‌تر از صفر')
-
-    await wrapper.get('[data-testid="commodity-min-quantity"]').setValue('1')
-    await wrapper.get('[data-testid="commodity-pricing-mode"]').setValue('manual')
-    await flushPromises()
-    await wrapper.get('[data-testid="commodity-manual-buy"]').setValue('500000.5')
-    await wrapper.get('[data-testid="commodity-manual-sell"]').setValue('490000')
-    await wrapper.get('[data-testid="commodity-save"]').trigger('click')
-    await flushPromises()
-
-    expect(mocks.commodityUpsert).not.toHaveBeenCalled()
-    expect(wrapper.get('[data-testid="commodity-form-error"]').text()).toContain('عدد صحیح مثبت')
-
-    await wrapper.get('[data-testid="commodity-pricing-mode"]').setValue('auto_market')
-    await flushPromises()
-    await wrapper.get('[data-testid="commodity-save"]').trigger('click')
-    await flushPromises()
-
-    expect(mocks.commodityUpsert).toHaveBeenCalledTimes(1)
-    expect(wrapper.get('[data-testid="add-commodity"]').attributes('disabled')).toBeDefined()
+    expect(mocks.commodityUpsert).toHaveBeenCalledWith(
+      2,
+      expect.objectContaining({
+        pricing_mode: 'auto_market',
+        manual_buy_price_toman: null,
+        manual_sell_price_toman: null,
+        spread_type: 'fixed_toman',
+        buy_spread_value: 0,
+        sell_spread_value: 0,
+      }),
+    )
   })
 
   it('opens chat for a customer without a thread, ignores broker WS unread events, and revokes late receipt URL on unmount', async () => {
@@ -1194,7 +1231,7 @@ describe('BrokerStorefrontView.vue', () => {
     expect(pendingWrapper.find('[data-testid="orders-panel"] .ui-tabs').exists()).toBe(false)
   })
 
-  it('moves focus and emits selection through the storefront nav mobile and desktop keyboard contracts', async () => {
+  it('renders all seven nav tabs on mobile and desktop and moves focus/selection through keyboard contracts', async () => {
     const mobileWrapper = mount(BrokerStorefrontNav, {
       attachTo: document.body,
       props: {
@@ -1205,19 +1242,22 @@ describe('BrokerStorefrontView.vue', () => {
     })
     await flushPromises()
 
-    const mobileOverview = mobileWrapper.get('[data-testid="storefront-nav-overview"]')
-    expect(mobileWrapper.find('[data-testid="storefront-nav-branding"]').exists()).toBe(false)
-    expect(mobileOverview.attributes('tabindex')).toBe('0')
-
-    await mobileOverview.trigger('keydown', { key: 'End' })
-    await flushPromises()
-    expect(mobileWrapper.emitted('update:modelValue')?.at(-1)).toEqual(['chat'])
-    expect(document.activeElement).toBe(
-      mobileWrapper.get('[data-testid="storefront-nav-chat"]').element,
+    expect(mobileWrapper.findAll('[role="tab"]')).toHaveLength(7)
+    expect(mobileWrapper.get('[data-testid="storefront-nav-board"]').text()).toContain('تابلو')
+    const mobileBranding = mobileWrapper.get('[data-testid="storefront-nav-branding"]')
+    expect(mobileBranding.text()).toContain('تنظیمات')
+    expect(mobileBranding.attributes('aria-selected')).toBe('true')
+    expect(mobileBranding.attributes('tabindex')).toBe('0')
+    expect(mobileWrapper.get('[data-testid="storefront-nav-chat"]').attributes('aria-label')).toBe(
+      'فیش و چت',
     )
-    expect(
-      mobileWrapper.get('[data-testid="storefront-nav-chat"]').attributes('aria-label'),
-    ).toBe('فیش و چت')
+
+    await mobileWrapper
+      .get('[data-testid="storefront-nav-overview"]')
+      .trigger('keydown', { key: 'End' })
+    await flushPromises()
+    expect(mobileWrapper.emitted('update:modelValue')?.at(-1)).toEqual(['branding'])
+    expect(document.activeElement).toBe(mobileBranding.element)
     mobileWrapper.unmount()
 
     const originalMatchMedia = window.matchMedia
@@ -1246,6 +1286,11 @@ describe('BrokerStorefrontView.vue', () => {
       })
       await flushPromises()
 
+      expect(wrapper.findAll('[role="tab"]')).toHaveLength(7)
+      expect(wrapper.get('[data-testid="storefront-nav-board"]').text()).toContain('تابلو')
+      const branding = wrapper.get('[data-testid="storefront-nav-branding"]')
+      expect(branding.text()).toContain('برند و تنظیمات')
+
       const overview = wrapper.get('[data-testid="storefront-nav-overview"]')
       expect(overview.attributes('role')).toBe('tab')
       expect(overview.attributes('aria-selected')).toBe('true')
@@ -1254,21 +1299,19 @@ describe('BrokerStorefrontView.vue', () => {
 
       await overview.trigger('keydown', { key: 'ArrowLeft' })
       await flushPromises()
-      expect(wrapper.emitted('update:modelValue')?.at(-1)).toEqual(['orders'])
+      expect(wrapper.emitted('update:modelValue')?.at(-1)).toEqual(['board'])
       expect(document.activeElement).toBe(
-        wrapper.get('[data-testid="storefront-nav-orders"]').element,
-      )
-
-      await wrapper.get('[data-testid="storefront-nav-orders"]').trigger('keydown', { key: 'End' })
-      await flushPromises()
-      expect(wrapper.emitted('update:modelValue')?.at(-1)).toEqual(['branding'])
-      expect(document.activeElement).toBe(
-        wrapper.get('[data-testid="storefront-nav-branding"]').element,
+        wrapper.get('[data-testid="storefront-nav-board"]').element,
       )
 
       await wrapper
-        .get('[data-testid="storefront-nav-branding"]')
-        .trigger('keydown', { key: 'Home' })
+        .get('[data-testid="storefront-nav-board"]')
+        .trigger('keydown', { key: 'End' })
+      await flushPromises()
+      expect(wrapper.emitted('update:modelValue')?.at(-1)).toEqual(['branding'])
+      expect(document.activeElement).toBe(branding.element)
+
+      await branding.trigger('keydown', { key: 'Home' })
       await flushPromises()
       expect(wrapper.emitted('update:modelValue')?.at(-1)).toEqual(['overview'])
       expect(document.activeElement).toBe(overview.element)
@@ -1279,7 +1322,11 @@ describe('BrokerStorefrontView.vue', () => {
 
       await overview.trigger('keydown', { key: 'ArrowDown' })
       await flushPromises()
-      expect(wrapper.emitted('update:modelValue')?.at(-1)).toEqual(['orders'])
+      expect(wrapper.emitted('update:modelValue')?.at(-1)).toEqual(['board'])
+
+      await overview.trigger('keydown', { key: 'ArrowUp' })
+      await flushPromises()
+      expect(wrapper.emitted('update:modelValue')?.at(-1)).toEqual(['branding'])
 
       wrapper.unmount()
     } finally {
@@ -1397,7 +1444,7 @@ describe('BrokerStorefrontView.vue', () => {
     expect(URL.createObjectURL).toHaveBeenCalledWith(file)
   })
 
-  it('renders the compact Plan-3 summary bar with pill trading switch and three quick actions', async () => {
+  it('renders the compact summary bar with pill trading switch and two quick actions without a settings shortcut', async () => {
     mocks.storefrontGet.mockResolvedValue(makeStorefront({ active_customer_count: 1 }))
     const wrapper = await mountView()
 
@@ -1405,6 +1452,7 @@ describe('BrokerStorefrontView.vue', () => {
     expect(wrapper.get('[data-testid="storefront-url"]').text()).toBe('gold-shop.talahub.net')
     expect(wrapper.get('[data-testid="storefront-customer-count"]').text()).toContain('۱')
     expect(wrapper.find('[data-testid="storefront-open"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="quick-open-settings"]').exists()).toBe(false)
 
     const pill = wrapper.get('[data-testid="trading-open-summary"] button')
     expect(pill.classes()).toContain('broker-trading-pill')
@@ -1413,10 +1461,10 @@ describe('BrokerStorefrontView.vue', () => {
     expect(pill.text()).toContain('معاملات باز')
 
     const quick = wrapper.get('[data-testid="storefront-quick-actions"]')
-    expect(quick.findAll('button')).toHaveLength(3)
+    expect(quick.findAll('button')).toHaveLength(2)
     expect(quick.text()).toContain('دعوت مشتری')
     expect(quick.text()).toContain('کپی لینک')
-    expect(quick.text()).toContain('تنظیمات')
+    expect(quick.text()).not.toContain('تنظیمات')
   })
 
   it('marks the trading pill closed when the active schedule blocks trading', async () => {
@@ -1485,12 +1533,24 @@ describe('BrokerStorefrontView.vue', () => {
       expect(wrapper.find(`[data-testid="${testId}"]`).exists()).toBe(true)
     }
 
-    const identity = wrapper.get('.broker-overview__identity')
-    expect(identity.text()).toContain('09:00 تا 17:00')
-    expect(identity.text()).toContain('تسویه فردا')
-    expect(identity.text()).toContain('فردا — چهارشنبه 1405/09/27')
-    expect(identity.text()).toContain('تسویه پس‌فردا')
-    expect(identity.text()).toContain('15:00')
+    const overview = wrapper.get('[data-testid="storefront-overview"]')
+    expect(overview.text()).not.toContain('وب‌اپ اختصاصی')
+    expect(wrapper.find('.broker-overview__identity').exists()).toBe(false)
+    const scheduleCard = wrapper.get('[data-testid="overview-schedule-card"]')
+    expect(scheduleCard.text()).toContain('تسویه')
+    expect(scheduleCard.text()).toContain('فردا — چهارشنبه 1405/09/27')
+    expect(scheduleCard.text()).toContain('پس‌فردا — پنج‌شنبه 1405/09/28')
+    expect(
+      (scheduleCard.get('[data-testid="trading-open-time"]').element as HTMLInputElement).value,
+    ).toBe('09:00')
+    expect(
+      (scheduleCard.get('[data-testid="trading-close-time"]').element as HTMLInputElement).value,
+    ).toBe('17:00')
+    expect(
+      (scheduleCard.get('[data-testid="cash-cutoff-time"]').element as HTMLInputElement).value,
+    ).toBe('15:00')
+    expect(wrapper.find('[data-testid="overview-commissions-card"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="overview-messages-card"]').exists()).toBe(true)
   })
 
   it('renders order settlement snapshot badges with fallback labels', async () => {
@@ -1528,7 +1588,7 @@ describe('BrokerStorefrontView.vue', () => {
     expect(badges.some((badge) => badge.text().trim() === 'نقد')).toBe(true)
   })
 
-  it('saves trading schedule, cash cutoff, settlement overrides and header/entry messages', async () => {
+  it('saves overview schedule/calendar from its own card with only schedule fields', async () => {
     mocks.storefrontUpdate.mockResolvedValue(
       makeStorefront({
         trading_schedule_enabled: true,
@@ -1540,13 +1600,11 @@ describe('BrokerStorefrontView.vue', () => {
         tomorrow_date_override: '1405/09/27',
         day_after_weekday_override: 'جمعه',
         day_after_date_override: '1405/09/28',
-        market_header_message: 'پیام جدید بازار',
-        entry_notice_message: 'لطفا اطلاعیه ورود را تایید کنید.',
       }),
     )
     const wrapper = await mountView()
-    await selectTab(wrapper, 'برند و تنظیمات')
 
+    expect(wrapper.find('[data-testid="storefront-overview"]').exists()).toBe(true)
     await wrapper.get('[data-testid="trading-schedule-enabled"] button').trigger('click')
     await wrapper.get('[data-testid="trading-open-time"]').setValue('09:00')
     await wrapper.get('[data-testid="trading-close-time"]').setValue('17:00')
@@ -1561,28 +1619,52 @@ describe('BrokerStorefrontView.vue', () => {
     await wrapper.get('[data-testid="tomorrow-date-override"]').setValue('1405/09/27')
     await wrapper.get('[data-testid="day-after-weekday-override"]').setValue('جمعه')
     await wrapper.get('[data-testid="day-after-date-override"]').setValue('1405/09/28')
-    await wrapper.get('[data-testid="market-header-message"]').setValue('پیام جدید بازار')
-    await wrapper
-      .get('[data-testid="entry-notice-message"]')
-      .setValue('لطفا اطلاعیه ورود را تایید کنید.')
-    await wrapper.get('[data-testid="branding-submit"]').trigger('click')
+    await wrapper.get('[data-testid="overview-schedule-save"]').trigger('click')
     await flushPromises()
 
-    expect(mocks.storefrontUpdate).toHaveBeenCalledWith(
-      expect.objectContaining({
-        trading_schedule_enabled: true,
-        trading_days: 'sat,sun,mon,tue,wed,thu,fri',
-        trading_open_time: '09:00',
-        trading_close_time: '17:00',
-        cash_cutoff_time: '15:00',
-        tomorrow_weekday_override: 'پنج‌شنبه',
-        tomorrow_date_override: '1405/09/27',
-        day_after_weekday_override: 'جمعه',
-        day_after_date_override: '1405/09/28',
+    expect(mocks.storefrontUpdate).toHaveBeenCalledTimes(1)
+    expect(mocks.storefrontUpdate).toHaveBeenCalledWith({
+      trading_schedule_enabled: true,
+      trading_days: 'sat,sun,mon,tue,wed,thu,fri',
+      trading_open_time: '09:00',
+      trading_close_time: '17:00',
+      cash_cutoff_time: '15:00',
+      tomorrow_weekday_override: 'پنج‌شنبه',
+      tomorrow_date_override: '1405/09/27',
+      day_after_weekday_override: 'جمعه',
+      day_after_date_override: '1405/09/28',
+    })
+    expect(wrapper.get('[data-testid="overview-schedule-notice"]').text()).toContain('ذخیره شد')
+  })
+
+  it('saves overview global messages from its own card with only message fields and preserves unsaved schedule edits', async () => {
+    mocks.storefrontUpdate.mockResolvedValue(
+      makeStorefront({
         market_header_message: 'پیام جدید بازار',
         entry_notice_message: 'لطفا اطلاعیه ورود را تایید کنید.',
       }),
     )
+    const wrapper = await mountView()
+
+    await wrapper.get('[data-testid="trading-open-time"]').setValue('08:30')
+    await wrapper.get('[data-testid="market-header-message"]').setValue('پیام جدید بازار')
+    await wrapper
+      .get('[data-testid="entry-notice-message"]')
+      .setValue('لطفا اطلاعیه ورود را تایید کنید.')
+    expect(wrapper.get('[data-testid="overview-messages-hint"]').text()).toContain('تب «مشتری»')
+
+    await wrapper.get('[data-testid="overview-messages-save"]').trigger('click')
+    await flushPromises()
+
+    expect(mocks.storefrontUpdate).toHaveBeenCalledTimes(1)
+    expect(mocks.storefrontUpdate).toHaveBeenCalledWith({
+      market_header_message: 'پیام جدید بازار',
+      entry_notice_message: 'لطفا اطلاعیه ورود را تایید کنید.',
+    })
+    expect(
+      (wrapper.get('[data-testid="trading-open-time"]').element as HTMLInputElement).value,
+    ).toBe('08:30')
+    expect(wrapper.get('[data-testid="overview-messages-notice"]').text()).toContain('ذخیره شد')
   })
 
   it('validates schedule hours, cash cutoff and Jalali dates, and resets overrides to system suggestion', async () => {
@@ -1600,13 +1682,12 @@ describe('BrokerStorefrontView.vue', () => {
       }),
     )
     const wrapper = await mountView()
-    await selectTab(wrapper, 'برند و تنظیمات')
 
     expect(wrapper.get('[data-testid="trading-hours-error"]').text()).toContain(
       'ساعت شروع معاملات باید قبل از ساعت پایان باشد.',
     )
     expect(wrapper.text()).toContain('ساعت باید در قالب HH:MM باشد')
-    await wrapper.get('[data-testid="branding-submit"]').trigger('click')
+    await wrapper.get('[data-testid="overview-schedule-save"]').trigger('click')
     await flushPromises()
     expect(mocks.storefrontUpdate).not.toHaveBeenCalled()
 
@@ -1636,7 +1717,7 @@ describe('BrokerStorefrontView.vue', () => {
         .value,
     ).toBe('')
 
-    await wrapper.get('[data-testid="branding-submit"]').trigger('click')
+    await wrapper.get('[data-testid="overview-schedule-save"]').trigger('click')
     await flushPromises()
     expect(mocks.storefrontUpdate).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -1734,9 +1815,9 @@ describe('BrokerStorefrontView.vue', () => {
       }),
     )
   })
-  it('renders per-coin Toman commission inputs in branding, previews values and saves fresh map', async () => {
+  it('renders overview default per-commodity commissions in thousand Toman with exact Toman previews and saves fresh map', async () => {
     mocks.storefrontGet.mockResolvedValue(
-      makeStorefront({ default_commissions_toman: { '1': 100000, '2': 0 } }),
+      makeStorefront({ default_commissions_toman: { '1': 100000, '2': 0, '9': 7000 } }),
     )
     mocks.commoditiesGet.mockResolvedValue([
       makeCommodityRow({ commodity_id: 1, commodity_name: 'امام', display_order: 0 }),
@@ -1748,155 +1829,114 @@ describe('BrokerStorefrontView.vue', () => {
       }),
     ])
     mocks.storefrontUpdate.mockResolvedValue(
-      makeStorefront({ default_commissions_toman: { '1': 123456, '2': 250000 } }),
+      makeStorefront({
+        default_commissions_toman: { '1': 300000, '2': 125500, '9': 7000 },
+      }),
     )
 
     const wrapper = await mountView()
-    await selectTab(wrapper, 'برند و تنظیمات')
 
-    expect(wrapper.text()).toContain('کارمزد پیش‌فرض هر سکه (تومان)')
-    const coinOne = wrapper.get('[data-testid="commission-toman-1"]')
-    const coinTwo = wrapper.get('[data-testid="commission-toman-2"]')
-    expect((coinOne.element as HTMLInputElement).value).toBe('100000')
+    const overview = wrapper.get('[data-testid="storefront-overview"]')
+    expect(overview.text()).not.toContain('وب‌اپ اختصاصی')
+    expect(wrapper.find('.broker-overview__identity').exists()).toBe(false)
+    const card = wrapper.get('[data-testid="overview-commissions-card"]')
+    expect(card.text()).toContain('کارمزد پیش‌فرض هر کالا (هزار تومان)')
+    expect(card.text()).toContain('۳۰۰ یعنی ۳۰۰٬۰۰۰ تومان')
+
+    const coinOne = wrapper.get('[data-testid="overview-commission-1"]')
+    const coinTwo = wrapper.get('[data-testid="overview-commission-2"]')
+    expect((coinOne.element as HTMLInputElement).value).toBe('100')
     expect((coinTwo.element as HTMLInputElement).value).toBe('0')
-    expect(wrapper.get('[data-testid="commission-toman-preview-1"]').text()).toContain(
+    expect(wrapper.get('[data-testid="overview-commission-preview-1"]').text()).toContain(
       '۱۰۰٬۰۰۰ تومان',
     )
-
-    await coinOne.setValue('۱۲۳٬۴۵۶')
-    await coinTwo.setValue('250,000')
-    expect(wrapper.get('[data-testid="commission-toman-preview-1"]').text()).toContain(
-      '۱۲۳٬۴۵۶ تومان',
+    expect(wrapper.get('[data-testid="overview-commission-preview-2"]').text()).toContain(
+      '۰ تومان',
     )
 
-    await wrapper.get('[data-testid="branding-submit"]').trigger('click')
+    await coinOne.setValue('300')
+    await coinTwo.setValue('۱۲۵٫۵')
+    expect(wrapper.get('[data-testid="overview-commission-preview-1"]').text()).toContain(
+      '۳۰۰٬۰۰۰ تومان',
+    )
+    expect(wrapper.get('[data-testid="overview-commission-preview-2"]').text()).toContain(
+      '۱۲۵٬۵۰۰ تومان',
+    )
+
+    await wrapper.get('[data-testid="overview-commissions-save"]').trigger('click')
     await flushPromises()
 
-    expect(mocks.storefrontUpdate).toHaveBeenCalledWith(
-      expect.objectContaining({
-        default_commission_rate: 0,
-        default_commissions_toman: { '1': 123456, '2': 250000 },
-      }),
-    )
+    expect(mocks.storefrontUpdate).toHaveBeenCalledTimes(1)
+    expect(mocks.storefrontUpdate).toHaveBeenCalledWith({
+      default_commission_rate: 0,
+      default_commissions_toman: { '1': 300000, '2': 125500, '9': 7000 },
+    })
+    expect(wrapper.get('[data-testid="overview-commissions-notice"]').text()).toContain('ذخیره شد')
   })
 
-  it('validates per-coin Toman commission bounds and clears blank entries', async () => {
+  it('validates overview default commissions in thousand Toman, preserves unshown keys and clears blank entries', async () => {
     mocks.storefrontGet.mockResolvedValue(
-      makeStorefront({ default_commissions_toman: { '1': 100000 } }),
+      makeStorefront({ default_commissions_toman: { '1': 100000, '9': 5000 } }),
     )
     mocks.commoditiesGet.mockResolvedValue([
       makeCommodityRow({ commodity_id: 1, commodity_name: 'امام', display_order: 0 }),
     ])
-    mocks.storefrontUpdate.mockResolvedValue(makeStorefront())
+    mocks.storefrontUpdate.mockResolvedValue(
+      makeStorefront({ default_commissions_toman: { '9': 5000 } }),
+    )
 
     const wrapper = await mountView()
-    await selectTab(wrapper, 'برند و تنظیمات')
+    const input = wrapper.get('[data-testid="overview-commission-1"]')
+    expect((input.element as HTMLInputElement).value).toBe('100')
 
-    await wrapper.get('[data-testid="commission-toman-1"]').setValue('1.5')
-    await wrapper.get('[data-testid="branding-submit"]').trigger('click')
+    await input.setValue('1.2345')
+    expect(wrapper.get('[data-testid="overview-commission-preview-1"]').text()).toContain('اعشار')
+    await wrapper.get('[data-testid="overview-commissions-save"]').trigger('click')
     await flushPromises()
     expect(mocks.storefrontUpdate).not.toHaveBeenCalled()
-    expect(wrapper.get('[data-testid="branding-commission-error"]').text()).toContain(
-      'عدد صحیح',
-    )
+    expect(wrapper.get('[data-testid="overview-commissions-error"]').text()).toContain('اعشار')
 
-    await wrapper.get('[data-testid="commission-toman-1"]').setValue('500000001')
-    await wrapper.get('[data-testid="branding-submit"]').trigger('click')
+    await wrapper.get('[data-testid="overview-commission-1"]').setValue('500001')
+    expect(wrapper.get('[data-testid="overview-commission-preview-1"]').text()).toContain('۵۰۰')
+    await wrapper.get('[data-testid="overview-commissions-save"]').trigger('click')
     await flushPromises()
     expect(mocks.storefrontUpdate).not.toHaveBeenCalled()
-    expect(wrapper.get('[data-testid="branding-commission-error"]').text()).toContain(
-      '۵۰۰٬۰۰۰٬۰۰۰',
-    )
+    expect(wrapper.get('[data-testid="overview-commissions-error"]').text()).toContain('۵۰۰')
 
-    await wrapper.get('[data-testid="commission-toman-1"]').setValue('')
-    await wrapper.get('[data-testid="branding-submit"]').trigger('click')
+    await wrapper.get('[data-testid="overview-commission-1"]').setValue('')
+    expect(wrapper.get('[data-testid="overview-commission-preview-1"]').text()).toContain('۰ تومان')
+    await wrapper.get('[data-testid="overview-commissions-save"]').trigger('click')
     await flushPromises()
-    expect(mocks.storefrontUpdate).toHaveBeenCalledWith(
-      expect.objectContaining({
-        default_commission_rate: 0,
-        default_commissions_toman: {},
-      }),
-    )
+    expect(mocks.storefrontUpdate).toHaveBeenCalledWith({
+      default_commission_rate: 0,
+      default_commissions_toman: { '9': 5000 },
+    })
   })
 
 
-  it('displays and saves per-coin default_commission_toman in the commodities panel', async () => {
-    mocks.storefrontGet.mockResolvedValue(
-      makeStorefront({ default_commissions_toman: { '2': 75000 } }),
-    )
-    mocks.catalog.mockResolvedValue([{ id: 1, name: 'امام' }])
-    mocks.commoditiesGet.mockResolvedValue([
-      makeCommodityRow({
-        commodity_id: 1,
-        commodity_name: 'امام',
-        default_commission_toman: 120000,
-      }),
-      makeCommodityRow({
-        id: 101,
-        commodity_id: 2,
-        commodity_name: 'بهار',
-        display_order: 1,
-        default_commission_toman: undefined as unknown as number,
-      }),
+  it('renders commodities cards without legacy edit/spread/commission controls and syncs estimator commodities', async () => {
+    const baseRow = makeCommodityRow({ commodity_id: 1, commodity_name: 'امام' })
+    mocks.commoditiesGet.mockResolvedValue([baseRow])
+    mocks.commoditiesSync.mockResolvedValue([
+      { ...baseRow, id: 101, commodity_id: 2, commodity_name: 'بهار', display_order: 1 },
     ])
-    mocks.commodityUpsert.mockImplementation(
-      async (commodityId: number, payload: Record<string, unknown>) => ({
-        ...makeCommodityRow({ commodity_id: commodityId }),
-        id: commodityId === 1 ? 100 : 101,
-        commodity_name: commodityId === 1 ? 'امام' : 'بهار',
-        display_name: (payload.display_name as string | null) ?? null,
-        display_order: payload.display_order as number,
-        is_enabled: payload.is_enabled as boolean,
-        pricing_mode: payload.pricing_mode as 'auto_market' | 'manual',
-        spread_type: payload.spread_type as 'fixed_toman' | 'percent',
-        buy_spread_value: payload.buy_spread_value as number,
-        sell_spread_value: payload.sell_spread_value as number,
-        manual_buy_price_toman: (payload.manual_buy_price_toman as number | null) ?? null,
-        manual_sell_price_toman: (payload.manual_sell_price_toman as number | null) ?? null,
-        min_quantity: (payload.min_quantity as number | null) ?? null,
-        max_quantity: (payload.max_quantity as number | null) ?? null,
-        default_commission_toman: (payload.default_commission_toman as number) ?? 0,
-      }),
-    )
 
     const wrapper = await mountView()
     await selectTab(wrapper, 'کالاها')
 
-    const cards = wrapper.findAll('[data-testid="commodity-card"]')
-    expect(cards).toHaveLength(2)
-    expect(cards[0].get('.broker-commodities__meta').text()).toContain('کارمزد پیش‌فرض')
-    expect(cards[0].get('.broker-commodities__meta').text()).toContain('۱۲۰٬۰۰۰ تومان')
-    expect(cards[1].get('.broker-commodities__meta').text()).toContain('۷۵٬۰۰۰ تومان')
+    const card = wrapper.get('[data-testid="commodity-card"]')
+    expect(card.text()).toContain('امام')
+    expect(card.text()).not.toContain('ویرایش')
+    expect(card.find('.broker-commodities__meta').exists()).toBe(false)
+    expect(card.find('[data-testid="commodity-edit"]').exists()).toBe(false)
+    expect(card.find('[data-testid="commodity-default-commission"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="commodity-live-rows"]').exists()).toBe(false)
 
-    await cards[0].get('[data-testid="commodity-edit"]').trigger('click')
+    await wrapper.get('[data-testid="sync-estimator-commodities"]').trigger('click')
     await flushPromises()
-    const commissionInput = wrapper.get('[data-testid="commodity-default-commission"]')
-    expect((commissionInput.element as HTMLInputElement).value).toBe('120000')
 
-    await commissionInput.setValue('1.5')
-    await wrapper.get('[data-testid="commodity-save"]').trigger('click')
-    await flushPromises()
-    expect(mocks.commodityUpsert).not.toHaveBeenCalled()
-    expect(wrapper.get('[data-testid="commodity-form-error"]').text()).toContain('عدد صحیح')
-
-    await wrapper.get('[data-testid="commodity-default-commission"]').setValue('500000001')
-    await wrapper.get('[data-testid="commodity-save"]').trigger('click')
-    await flushPromises()
-    expect(mocks.commodityUpsert).not.toHaveBeenCalled()
-    expect(wrapper.get('[data-testid="commodity-form-error"]').text()).toContain(
-      '۵۰۰٬۰۰۰٬۰۰۰',
-    )
-
-    await wrapper.get('[data-testid="commodity-default-commission"]').setValue('۱۲۳٬۴۵۶')
-    await wrapper.get('[data-testid="commodity-save"]').trigger('click')
-    await flushPromises()
-    expect(mocks.commodityUpsert).toHaveBeenCalledWith(
-      1,
-      expect.objectContaining({ default_commission_toman: 123456 }),
-    )
-    expect(wrapper.get('[data-testid="commodity-card"]').text()).toContain(
-      '۱۲۳٬۴۵۶ تومان',
-    )
+    expect(mocks.commoditiesSync).toHaveBeenCalledTimes(1)
+    expect(wrapper.get('[data-testid="commodity-card"]').text()).toContain('بهار')
   })
 
   it('renders Toman order commission snapshots with legacy percent fallback', async () => {
@@ -1933,7 +1973,94 @@ describe('BrokerStorefrontView.vue', () => {
   })
 
 
-  it('shows per-coin Toman customer commissions, legacy fallback and saves overrides', async () => {
+  it('branding/settings save payload never clobbers commissions, schedule, calendar or global messages', async () => {
+    mocks.storefrontGet.mockResolvedValue(
+      makeStorefront({
+        default_commissions_toman: { '1': 100000 },
+        trading_schedule_enabled: true,
+        trading_open_time: '09:00',
+        trading_close_time: '17:00',
+        cash_cutoff_time: '15:00',
+        tomorrow_weekday_override: 'پنج‌شنبه',
+        tomorrow_date_override: '1405/09/27',
+        day_after_weekday_override: 'جمعه',
+        day_after_date_override: '1405/09/28',
+        market_header_message: 'پیام بازار',
+        entry_notice_message: 'اطلاعیه ورود',
+      }),
+    )
+    mocks.storefrontUpdate.mockResolvedValue(makeStorefront({ brand_name: 'برند تازه' }))
+    const wrapper = await mountView()
+    await selectTab(wrapper, 'برند و تنظیمات')
+    await wrapper.get('[data-testid="brand-name"]').setValue('برند تازه')
+    await wrapper.get('[data-testid="branding-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(mocks.storefrontUpdate).toHaveBeenCalledTimes(1)
+    const payload = mocks.storefrontUpdate.mock.calls[0]![0] as Record<string, unknown>
+    expect(payload.brand_name).toBe('برند تازه')
+    expect(payload).toHaveProperty('is_trading_open')
+    expect(payload).toHaveProperty('order_approval_mode')
+    expect(payload).toHaveProperty('order_timeout_seconds')
+    for (const forbidden of [
+      'default_commission_rate',
+      'default_commissions_toman',
+      'trading_schedule_enabled',
+      'trading_days',
+      'trading_open_time',
+      'trading_close_time',
+      'cash_cutoff_time',
+      'tomorrow_weekday_override',
+      'tomorrow_date_override',
+      'day_after_weekday_override',
+      'day_after_date_override',
+      'market_header_message',
+      'entry_notice_message',
+    ]) {
+      expect(payload).not.toHaveProperty(forbidden)
+    }
+  })
+
+  it('uses AppActionOverflow for customer toggle and delete actions in a compact action bar', async () => {
+    const customer = makeCustomer({
+      id: 11,
+      full_name: 'حمید',
+      normalized_mobile_number: '09121110000',
+    })
+    mocks.customersGet.mockResolvedValue([customer])
+    mocks.customerUpdate.mockResolvedValue({ ...customer, is_active: false })
+    const wrapper = await mountView()
+    await selectTab(wrapper, 'مشتریان')
+
+    const card = wrapper.get('[data-testid="customer-card"]')
+    expect(card.get('[data-testid="customer-edit"]').classes()).toContain('ui-button--tonal')
+    expect(card.get('[data-testid="customer-chat"]').classes()).toContain('ui-button--secondary')
+    expect(card.get('[data-testid="customer-share-invite"]').exists()).toBe(true)
+    expect(card.find('[data-testid="customer-toggle"]').exists()).toBe(false)
+    expect(card.find('[data-testid="customer-delete"]').exists()).toBe(false)
+    const overflow = card.get('[data-testid="customer-actions-overflow"]')
+    expect(overflow.attributes('class')).toContain('ui-action-overflow')
+
+    await overflow.get('button').trigger('click')
+    await flushPromises()
+    let items = overflow.findAll('[role="menuitem"]')
+    expect(items.map((item) => item.text())).toEqual(['غیرفعال کردن', 'حذف مشتری'])
+    await items[0]!.trigger('click')
+    await flushPromises()
+    expect(mocks.customerUpdate).toHaveBeenCalledWith(11, { is_active: false })
+    expect(wrapper.get('[data-testid="customer-card"]').text()).toContain('غیرفعال')
+
+    const refreshedOverflow = wrapper.get('[data-testid="customer-actions-overflow"]')
+    await refreshedOverflow.get('button').trigger('click')
+    await flushPromises()
+    items = refreshedOverflow.findAll('[role="menuitem"]')
+    expect(items[0]!.text()).toContain('فعال کردن')
+    await items[1]!.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.ui-confirm-dialog').text()).toContain('حذف مشتری')
+  })
+
+  it('shows customer commission summaries without legacy percentages, pre-fills thousand-Toman defaults and saves only overridden keys', async () => {
     mocks.storefrontGet.mockResolvedValue(
       makeStorefront({ default_commissions_toman: { '1': 100000, '2': 50000 } }),
     )
@@ -1949,7 +2076,7 @@ describe('BrokerStorefrontView.vue', () => {
     const customer = makeCustomer({
       id: 7,
       full_name: 'امیر',
-      commodity_commissions_toman: { '1': 200000, '2': 0 },
+      commodity_commissions_toman: { '1': 200000 },
     })
     const legacyCustomer = makeCustomer({
       id: 8,
@@ -1961,7 +2088,7 @@ describe('BrokerStorefrontView.vue', () => {
     mocks.customersGet.mockResolvedValue([customer, legacyCustomer])
     mocks.customerUpdate.mockResolvedValue({
       ...customer,
-      commodity_commissions_toman: { '2': 0 },
+      commodity_commissions_toman: { '1': 200000, '2': 300000 },
     })
     mocks.customerCreate.mockResolvedValue(
       makeCustomer({ id: 9, full_name: 'زهرا', normalized_mobile_number: '09127778899' }),
@@ -1972,57 +2099,97 @@ describe('BrokerStorefrontView.vue', () => {
 
     const cards = wrapper.findAll('[data-testid="customer-card"]')
     expect(cards).toHaveLength(2)
-    const firstSummary = cards[0].get('[data-testid="customer-commission-summary"]').text()
-    expect(firstSummary).toContain('امام: ۲۰۰٬۰۰۰ تومان')
-    expect(firstSummary).toContain('بهار: ۰ تومان')
-    const legacySummary = cards[1].get('[data-testid="customer-commission-summary"]').text()
-    expect(legacySummary).toContain('٪')
-    expect(legacySummary).not.toContain('تومان')
+    expect(cards[0].get('[data-testid="customer-commission-summary"]').text()).toContain(
+      'امام: ۲۰۰٬۰۰۰ تومان',
+    )
+    const defaultSummary = cards[1].get('[data-testid="customer-commission-summary"]').text()
+    expect(defaultSummary).toContain('طبق کارمزد پیش‌فرض کالاها')
+    expect(defaultSummary).not.toContain('٪')
+    expect(defaultSummary).not.toContain('قدیمی')
+    expect(wrapper.text()).not.toContain('قدیمی — برای تعیین کارمزد هر سکه ویرایش کنید')
 
     await cards[0].get('[data-testid="customer-edit"]').trigger('click')
     await flushPromises()
-    expect(wrapper.text()).toContain('خالی = پیش‌فرض سکه؛ برای کارمزد صفر عدد ۰ وارد کنید')
+
+    expect(wrapper.text()).toContain('کارمزد اختصاصی هر کالا (هزار تومان)')
     const coinOne = wrapper.get('[data-testid="customer-commission-1"]')
     const coinTwo = wrapper.get('[data-testid="customer-commission-2"]')
-    expect((coinOne.element as HTMLInputElement).value).toBe('200000')
-    expect((coinTwo.element as HTMLInputElement).value).toBe('0')
-    expect(coinTwo.attributes('placeholder')).toContain('پیش‌فرض: ۵۰٬۰۰۰ تومان')
+    expect((coinOne.element as HTMLInputElement).value).toBe('200')
+    expect((coinTwo.element as HTMLInputElement).value).toBe('50')
+    expect(wrapper.get('[data-testid="customer-commission-preview-1"]').text()).toContain(
+      '۲۰۰٬۰۰۰ تومان',
+    )
+    expect(wrapper.get('[data-testid="customer-commission-preview-2"]').text()).toContain(
+      '۵۰٬۰۰۰ تومان',
+    )
+    expect(wrapper.get('[data-testid="customer-commission-status-1"]').text()).toContain(
+      'اختصاصی مشتری',
+    )
+    expect(wrapper.get('[data-testid="customer-commission-status-2"]').text()).toContain(
+      'پیش‌فرض کالا',
+    )
+    expect(wrapper.find('[data-testid="customer-commission-reset-1"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="customer-commission-reset-2"]').exists()).toBe(false)
 
-    await coinOne.setValue('1.5')
+    await coinTwo.setValue('300')
+    expect(wrapper.get('[data-testid="customer-commission-preview-2"]').text()).toContain(
+      '۳۰۰٬۰۰۰ تومان',
+    )
+    expect(wrapper.get('[data-testid="customer-commission-status-2"]').text()).toContain(
+      'اختصاصی مشتری',
+    )
+    expect(wrapper.find('[data-testid="customer-commission-reset-2"]').exists()).toBe(true)
+
+    await wrapper.get('[data-testid="customer-commission-reset-2"]').trigger('click')
+    expect((wrapper.get('[data-testid="customer-commission-2"]').element as HTMLInputElement).value).toBe('50')
+    expect(wrapper.get('[data-testid="customer-commission-status-2"]').text()).toContain(
+      'پیش‌فرض کالا',
+    )
+
+    await coinOne.setValue('1.2345')
     await wrapper.get('[data-testid="customer-save"]').trigger('click')
     await flushPromises()
     expect(mocks.customerUpdate).not.toHaveBeenCalled()
-    expect(wrapper.get('[data-testid="customer-form-error"]').text()).toContain('عدد صحیح')
+    expect(wrapper.get('[data-testid="customer-form-error"]').text()).toContain('اعشار')
 
-    await wrapper.get('[data-testid="customer-commission-1"]').setValue('')
+    await wrapper.get('[data-testid="customer-commission-1"]').setValue('200')
+    await wrapper.get('[data-testid="customer-commission-2"]').setValue('300')
     await wrapper.get('[data-testid="customer-save"]').trigger('click')
     await flushPromises()
+
     expect(mocks.customerUpdate).toHaveBeenCalledWith(
       7,
       expect.objectContaining({
         commission_rate: null,
-        commodity_commissions_toman: { '2': 0 },
+        commodity_commissions_toman: { '1': 200000, '2': 300000 },
       }),
     )
 
     await wrapper.get('[data-testid="add-customer"]').trigger('click')
     await flushPromises()
+    expect(wrapper.find('[data-testid="customer-commission-1"]').exists()).toBe(true)
+    expect((wrapper.get('[data-testid="customer-commission-1"]').element as HTMLInputElement).value).toBe('100')
+    expect((wrapper.get('[data-testid="customer-commission-2"]').element as HTMLInputElement).value).toBe('50')
+    expect(wrapper.get('[data-testid="customer-commission-status-1"]').text()).toContain(
+      'پیش‌فرض کالا',
+    )
+
     await wrapper.get('[data-testid="customer-name"]').setValue('زهرا')
     await wrapper.get('[data-testid="customer-mobile"]').setValue('09127778899')
-    await wrapper.get('[data-testid="customer-commission-1"]').setValue('100000')
+    await wrapper.get('[data-testid="customer-commission-1"]').setValue('250')
     await wrapper.get('[data-testid="customer-save"]').trigger('click')
     await flushPromises()
     expect(mocks.customerCreate).toHaveBeenCalledWith(
       expect.objectContaining({
         full_name: 'زهرا',
         commission_rate: null,
-        commodity_commissions_toman: { '1': 100000 },
+        commodity_commissions_toman: { '1': 250000 },
       }),
     )
   })
 
 
-  it('collects per-coin Toman commissions in the invite dialog and keeps explicit zero', async () => {
+  it('pre-fills thousand-Toman commission defaults in the invite dialog, supports override/reset and submits only overridden keys', async () => {
     mocks.storefrontGet.mockResolvedValue(
       makeStorefront({ default_commissions_toman: { '1': 100000, '2': 50000 } }),
     )
@@ -2042,14 +2209,41 @@ describe('BrokerStorefrontView.vue', () => {
 
     await wrapper.get('[data-testid="quick-invite-customer"]').trigger('click')
     await flushPromises()
-    expect(wrapper.text()).toContain('کارمزد اختصاصی هر سکه (تومان)')
+    expect(wrapper.text()).toContain('کارمزد اختصاصی هر کالا (هزار تومان)')
     await wrapper.get('[data-testid="invite-customer-name"]').setValue('نگار')
     await wrapper.get('[data-testid="invite-customer-mobile"]').setValue('09124445566')
+
     const coinOne = wrapper.get('[data-testid="invite-customer-commission-1"]')
     const coinTwo = wrapper.get('[data-testid="invite-customer-commission-2"]')
-    expect(coinTwo.attributes('placeholder')).toContain('پیش‌فرض: ۵۰٬۰۰۰ تومان')
+    expect((coinOne.element as HTMLInputElement).value).toBe('100')
+    expect((coinTwo.element as HTMLInputElement).value).toBe('50')
+    expect(wrapper.get('[data-testid="invite-customer-commission-preview-1"]').text()).toContain(
+      '۱۰۰٬۰۰۰ تومان',
+    )
+    expect(wrapper.get('[data-testid="invite-customer-commission-preview-2"]').text()).toContain(
+      '۵۰٬۰۰۰ تومان',
+    )
+    expect(wrapper.get('[data-testid="invite-customer-commission-status-1"]').text()).toContain(
+      'پیش‌فرض کالا',
+    )
+
+    await coinOne.setValue('0')
+    expect(wrapper.get('[data-testid="invite-customer-commission-preview-1"]').text()).toContain(
+      '۰ تومان',
+    )
+    expect(wrapper.get('[data-testid="invite-customer-commission-status-1"]').text()).toContain(
+      'اختصاصی مشتری',
+    )
+    expect(wrapper.find('[data-testid="invite-customer-commission-reset-1"]').exists()).toBe(true)
+
+    await wrapper.get('[data-testid="invite-customer-commission-reset-1"]').trigger('click')
+    expect((wrapper.get('[data-testid="invite-customer-commission-1"]').element as HTMLInputElement).value).toBe('100')
+    expect(wrapper.get('[data-testid="invite-customer-commission-status-1"]').text()).toContain(
+      'پیش‌فرض کالا',
+    )
+
     await coinOne.setValue('۰')
-    await coinTwo.setValue('150,000')
+    await coinTwo.setValue('150')
     await wrapper.get('[data-testid="invite-submit"]').trigger('click')
     await flushPromises()
 
@@ -2156,7 +2350,7 @@ describe('BrokerStorefrontView.vue', () => {
     }
   })
 
-  it('renders invite commission inputs outside the collapsed advanced details', async () => {
+  it('renders invite commission inputs outside the collapsed advanced details with prefilled thousand-Toman defaults', async () => {
     mocks.storefrontGet.mockResolvedValue(
       makeStorefront({ default_commissions_toman: { '1': 100000 } }),
     )
@@ -2173,7 +2367,15 @@ describe('BrokerStorefrontView.vue', () => {
     const details = wrapper.get('details.broker-invite__advanced')
     expect(details.element.contains(commissionSection.element)).toBe(false)
     expect(details.find('[data-testid="invite-customer-commission-1"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="invite-customer-commission-1"]').exists()).toBe(true)
+    const commissionInput = wrapper.get('[data-testid="invite-customer-commission-1"]')
+    expect(commissionInput.exists()).toBe(true)
+    expect((commissionInput.element as HTMLInputElement).value).toBe('100')
+    expect(
+      wrapper.get('[data-testid="invite-customer-commission-preview-1"]').text(),
+    ).toContain('۱۰۰٬۰۰۰ تومان')
+    expect(wrapper.get('[data-testid="invite-customer-commission-status-1"]').text()).toContain(
+      'پیش‌فرض کالا',
+    )
 
     expect(details.find('[data-testid="invite-customer-min-quantity"]').exists()).toBe(true)
     expect(details.find('[data-testid="invite-customer-notes"]').exists()).toBe(true)
@@ -2181,7 +2383,7 @@ describe('BrokerStorefrontView.vue', () => {
     expect(details.find('[data-testid="invite-custom-notice"]').exists()).toBe(true)
   })
 
-  it('marks legacy percent customer commissions with قدیمی without Toman and loads the thumb logo once', async () => {
+  it('never shows legacy percent customer commission text and loads the thumb logo once', async () => {
     mocks.storefrontGet.mockResolvedValue(makeStorefront({ has_logo: true, version_id: 5 }))
     mocks.customersGet.mockResolvedValue([
       makeCustomer({
@@ -2206,10 +2408,11 @@ describe('BrokerStorefrontView.vue', () => {
     expect(wrapper.get('[data-testid="logo-preview"]').attributes('src')).toBe('blob:media')
 
     await selectTab(wrapper, 'مشتریان')
-    const legacySummary = wrapper.get('[data-testid="customer-commission-summary"]').text()
-    expect(legacySummary).toContain('٪')
-    expect(legacySummary).toContain('قدیمی')
-    expect(legacySummary).not.toContain('تومان')
+    const defaultSummary = wrapper.get('[data-testid="customer-commission-summary"]').text()
+    expect(defaultSummary).toContain('طبق کارمزد پیش‌فرض کالاها')
+    expect(defaultSummary).not.toContain('٪')
+    expect(defaultSummary).not.toContain('قدیمی')
+    expect(defaultSummary).not.toContain('تومان')
   })
 })
 
