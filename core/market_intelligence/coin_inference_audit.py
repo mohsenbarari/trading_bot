@@ -94,7 +94,7 @@ def _record_values(command: CoinInferenceAuditCommand) -> dict[str, object]:
     if decision.status not in {"AUTO_SELECT", "CONFIRM", "ABSTAIN"}:
         raise ValueError("coin_inference_audit_status_invalid")
     candidate_scope = normalize_coin_inference_candidate_scope(command.candidate_scope)
-    if decision.settlement_term not in {"CASH", "TOMORROW"}:
+    if decision.settlement_term not in {"CASH", "TOMORROW", "DAY_AFTER_TOMORROW"}:
         raise ValueError("coin_inference_audit_settlement_invalid")
     receipt = decision.snapshot_receipt
     if receipt is not None and not _DECISION_KEY_PATTERN.fullmatch(str(receipt)):

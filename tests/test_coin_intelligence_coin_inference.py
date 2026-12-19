@@ -9,9 +9,9 @@ from core.market_intelligence.coin_inference import infer_coin_commodity
 from core.market_intelligence.coin_rate_engine import COIN_RATE_ENGINE_VERSION, COIN_SPECS
 
 
-def snapshot() -> dict:
+def snapshot(settlements: tuple[str, ...] = ("CASH", "TOMORROW")) -> dict:
     items = []
-    for settlement in ("CASH", "TOMORROW"):
+    for settlement in settlements:
         for code in COIN_SPECS:
             items.append(
                 {
@@ -228,6 +228,26 @@ class CoinInferenceTests(unittest.TestCase):
                 "NEAREST_CENTER_FALLBACK_REQUIRES_CONFIRMATION",
                 ["PACK_HALF"],
             ),
+        )
+
+    def test_day_after_tomorrow_snapshot_is_supported(self) -> None:
+        value = snapshot(("CASH", "TOMORROW", "DAY_AFTER_TOMORROW"))
+        set_rate(value, "IMAM", "DAY_AFTER_TOMORROW", 190_000, 189_000, 191_000)
+
+        result = infer_coin_commodity(
+            value,
+            price_project_thousand_toman=190_000,
+            settlement_term="DAY_AFTER_TOMORROW",
+            now_utc="2026-08-04T10:00:30Z",
+        )
+
+        self.assertEqual(
+            (
+                result.status,
+                result.settlement_term,
+                [item.commodity_code for item in result.candidates],
+            ),
+            ("AUTO_SELECT", "DAY_AFTER_TOMORROW", ["IMAM"]),
         )
 
 

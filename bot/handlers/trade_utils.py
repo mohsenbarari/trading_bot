@@ -62,6 +62,10 @@ def get_settlement_type_keyboard(*, return_to_review: bool = False) -> InlineKey
                 text="➡️ فردایی",
                 callback_data=TradeSettlementCallback(type=SettlementType.TOMORROW.value).pack(),
             ),
+            InlineKeyboardButton(
+                text="⚠️ پس‌فردایی",
+                callback_data=TradeSettlementCallback(type=SettlementType.DAY_AFTER_TOMORROW.value).pack(),
+            ),
         ],
         [_wizard_back_button(return_to_review=return_to_review, fallback_action="back_to_type")],
     ])
@@ -197,7 +201,7 @@ def get_wizard_edit_keyboard(*, is_wholesale: bool, is_pack: bool = False) -> In
     rows = [
         [
             InlineKeyboardButton(text="خرید / فروش", callback_data=TradeWizardEditCallback(field="trade_type").pack()),
-            InlineKeyboardButton(text="نقدی / فردایی", callback_data=TradeWizardEditCallback(field="settlement_type").pack()),
+            InlineKeyboardButton(text="نقدی / فردایی / پس‌فردایی", callback_data=TradeWizardEditCallback(field="settlement_type").pack()),
         ],
     ]
     if is_pack:

@@ -1,5 +1,6 @@
 import { computed, reactive, ref } from 'vue'
 import { routeRequestJson } from '../utils/routeRequest'
+import type { SettlementType } from '../utils/settlementType'
 
 export type RelationStatus = 'pending' | 'active' | 'expired' | 'revoked' | 'deleted' | string
 export type CustomerTier = 'tier1' | 'tier2'
@@ -53,7 +54,7 @@ export interface CustomerTradeSummary {
   id: number
   trade_number: number
   trade_type: string
-  settlement_type: 'cash' | 'tomorrow'
+  settlement_type: SettlementType
   commodity_name: string
   quantity: number
   price: number

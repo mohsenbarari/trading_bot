@@ -67,7 +67,11 @@ from core.offer_expiry_contracts import (
 )
 from core.offer_identity import build_offer_public_link, ensure_offer_public_id, is_offer_public_id_shape
 from core.offer_quantity import coalesce_offer_remaining_quantity
-from core.offer_settlement import settlement_type_value
+from core.offer_settlement import (
+    normalize_settlement_type,
+    settlement_type_to_market_term,
+    settlement_type_value,
+)
 from core.pack_commodities import (
     is_pack_commodity_name,
     validate_pack_offer_shape,
@@ -259,7 +263,11 @@ class CommodityInferenceSelectionInput(BaseModel):
 class OfferCreate(BaseModel):
     """ایجاد لفظ جدید"""
     offer_type: str = Field(..., pattern="^(buy|sell)$", description="نوع: buy یا sell")
-    settlement_type: str = Field(default="cash", pattern="^(cash|tomorrow)$", description="تسویه: cash یا tomorrow")
+    settlement_type: str = Field(
+        default="cash",
+        pattern="^(cash|tomorrow|day_after_tomorrow)$",
+        description="تسویه: cash، tomorrow یا day_after_tomorrow",
+    )
     commodity_id: int = Field(..., gt=0)
     quantity: int = Field(..., gt=0)
     price: int = Field(..., gt=0)
@@ -292,8 +300,8 @@ class CoinInferencePreviewRequest(BaseModel):
     price: int = Field(..., gt=0, description="قیمت در واحد پروژه (هزار تومان)")
     settlement_type: str = Field(
         default="cash",
-        pattern="^(cash|tomorrow)$",
-        description="نقدی یا فردایی",
+        pattern="^(cash|tomorrow|day_after_tomorrow)$",
+        description="نقدی، فردایی یا پس‌فردایی",
     )
 
 
@@ -425,7 +433,7 @@ async def _shadow_inference_for_implicit_commodity(
             "reason": "SNAPSHOT_PATH_UNCONFIGURED",
             "candidates": [],
         }
-    settlement = "CASH" if settlement_type == "cash" else "TOMORROW"
+    settlement = settlement_type_to_market_term(settlement_type)
     try:
         observation = await observe_coin_inference_shadow(
             db,
@@ -484,7 +492,7 @@ async def _selection_inference_for_missing_commodity(
             "reason": "SNAPSHOT_PATH_UNCONFIGURED",
             "candidates": [],
         }
-    settlement = "CASH" if settlement_type == "cash" else "TOMORROW"
+    settlement = settlement_type_to_market_term(settlement_type)
     candidate_scope = (
         COIN_INFERENCE_CANDIDATE_SCOPE_PACK_ONLY
         if pack_hint
@@ -550,7 +558,7 @@ async def _revalidate_webapp_commodity_inference(
             detail="کالای انتخاب‌شده با پیش‌نمایش تشخیص کالا یکسان نیست.",
         )
     snapshot_path = _coin_inference_selection_path_or_error()
-    settlement = "CASH" if offer_data.settlement_type == "cash" else "TOMORROW"
+    settlement = settlement_type_to_market_term(offer_data.settlement_type)
     try:
         return await revalidate_coin_inference_selection(
             db,
@@ -1267,9 +1275,7 @@ def _build_active_offer_page_query(
         )
     if settlement_type:
         query = query.where(
-            Offer.settlement_type == (
-                SettlementType.CASH if settlement_type == "cash" else SettlementType.TOMORROW
-            )
+            Offer.settlement_type == normalize_settlement_type(settlement_type)
         )
     if commodity_id:
         query = query.where(Offer.commodity_id == commodity_id)
@@ -1598,7 +1604,7 @@ async def preview_coin_commodity_inference(
     """Return a shadow inference decision without changing an Offer."""
 
     snapshot_path = _coin_inference_preview_path_or_error()
-    settlement = "CASH" if payload.settlement_type == "cash" else "TOMORROW"
+    settlement = settlement_type_to_market_term(payload.settlement_type)
     try:
         observation = await observe_coin_inference_shadow(
             db,
@@ -2356,7 +2362,7 @@ async def get_active_offers(
 @router.get("/page", response_model=ActiveOfferPageResponse)
 async def get_active_offer_page(
     offer_type: Optional[str] = Query(None, pattern="^(buy|sell)$"),
-    settlement_type: Optional[str] = Query(None, pattern="^(cash|tomorrow)$"),
+    settlement_type: Optional[str] = Query(None, pattern="^(cash|tomorrow|day_after_tomorrow)$"),
     commodity_id: Optional[int] = Query(None, gt=0),
     own_only: bool = Query(False),
     cursor: Optional[str] = Query(None, min_length=1, max_length=512),

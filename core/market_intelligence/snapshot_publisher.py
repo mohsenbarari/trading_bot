@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 
+from .coin_rate_engine import _SETTLEMENTS
 from .market_snapshot import (
     MarketSnapshotError,
     build_market_snapshot,
@@ -79,6 +81,7 @@ def publish_rate_ready_snapshot(
     force: bool = False,
     watermark_path: Path | str | None = None,
     publish_no_data_snapshot: bool = False,
+    settlements: Iterable[str] = _SETTLEMENTS,
 ) -> MarketSnapshotPublishResult:
     """Publish one atomic Snapshot, preserving strict no-data behavior by default.
 
@@ -115,6 +118,7 @@ def publish_rate_ready_snapshot(
         snapshot = build_market_snapshot(
             connection,
             as_of_utc=as_of_utc or _utc_now(),
+            settlements=settlements,
         )
     except (MarketStoreError, MarketStoreMigrationRequired) as exc:
         raise MarketSnapshotPublisherError("snapshot_publisher_store_unavailable") from exc

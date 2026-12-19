@@ -66,4 +66,9 @@ const ariaLabel = computed(() => `نوع تسویه: ${label.value}`)
   background: var(--md-ext-settlement-tomorrow-bg);
   border-color: color-mix(in srgb, var(--md-ext-color-info) 42%, transparent);
 }
+
+.ui-settlement-badge--day_after_tomorrow {
+  color: var(--md-ext-settlement-day-after-tomorrow-text);
+  background: var(--md-ext-settlement-day-after-tomorrow-bg);
+}
 </style>

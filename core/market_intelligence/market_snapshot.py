@@ -23,7 +23,9 @@ from typing import Any, Iterable, Mapping, Sequence
 from .coin_rate_engine import (
     COIN_RATE_ENGINE_VERSION,
     COIN_SPECS,
+    EXTENDED_SETTLEMENTS,
     SUPPORTED_COIN_RATE_ENGINE_VERSIONS,
+    _SETTLEMENTS,
     _TRADE_PREFERENCE_MAX_LAG_SECONDS as HIGH_CONFIDENCE_ANCHOR_MAX_AGE_SECONDS,
     build_coin_rate_estimates,
 )
@@ -386,10 +388,19 @@ def build_market_snapshot(
     connection: sqlite3.Connection,
     *,
     as_of_utc: datetime | str,
+    settlements: Iterable[str] = _SETTLEMENTS,
 ) -> dict[str, Any]:
     """Build a privacy-minimized, point-in-time market snapshot in memory."""
 
     as_of = _utc(as_of_utc)
+    requested_settlements = tuple(str(item).strip().upper() for item in settlements)
+    requested_settlement_set = frozenset(requested_settlements)
+    if (
+        len(requested_settlement_set) != len(requested_settlements)
+        or requested_settlement_set
+        not in {frozenset(_SETTLEMENTS), frozenset(EXTENDED_SETTLEMENTS)}
+    ):
+        raise MarketSnapshotError("snapshot_settlements_invalid")
     signals = dict(
         (
             _signal(
@@ -653,12 +664,19 @@ def build_market_snapshot(
             for source_code in _PRIMARY_INPUT_COMPONENTS
         )
     )
-    rate_items = [item.to_dict() for item in build_coin_rate_estimates(connection, as_of_utc=as_of)]
+    rate_items = [
+        item.to_dict()
+        for item in build_coin_rate_estimates(
+            connection,
+            as_of_utc=as_of,
+            settlements=requested_settlements,
+        )
+    ]
     market_regimes = {
         settlement: product_market_regime(
             detect_canonical_market_regime(connection, as_of, settlement)
         )
-        for settlement in ("CASH", "TOMORROW")
+        for settlement in requested_settlements
     }
     snapshot = {
         "schema_version": MARKET_SNAPSHOT_SCHEMA_VERSION,
@@ -737,7 +755,21 @@ def _validate_coin_rates(rates: Mapping[str, Any]) -> None:
     if str(rates.get("engine_version") or "") not in SUPPORTED_COIN_RATE_ENGINE_VERSIONS:
         raise MarketSnapshotError("snapshot_rate_engine_version_invalid")
     items = rates.get("items")
-    if not isinstance(items, list) or len(items) != len(COIN_SPECS) * 2:
+    expected_item_sets = (
+        frozenset(
+            (code, settlement)
+            for code in COIN_SPECS
+            for settlement in _SETTLEMENTS
+        ),
+        frozenset(
+            (code, settlement)
+            for code in COIN_SPECS
+            for settlement in EXTENDED_SETTLEMENTS
+        ),
+    )
+    if not isinstance(items, list) or len(items) not in {
+        len(expected) for expected in expected_item_sets
+    }:
         raise MarketSnapshotError("snapshot_rate_items_invalid")
     seen: set[tuple[str, str]] = set()
     estimated_count = 0
@@ -748,7 +780,11 @@ def _validate_coin_rates(rates: Mapping[str, Any]) -> None:
         code = str(item.get("commodity_code") or "")
         settlement = str(item.get("settlement_term") or "")
         status = str(item.get("status") or "")
-        if code not in COIN_SPECS or settlement not in {"CASH", "TOMORROW"} or status not in {"ESTIMATED", "NO_DATA"}:
+        if (
+            code not in COIN_SPECS
+            or settlement not in EXTENDED_SETTLEMENTS
+            or status not in {"ESTIMATED", "NO_DATA"}
+        ):
             raise MarketSnapshotError("snapshot_rate_item_invalid")
         if (code, settlement) in seen:
             raise MarketSnapshotError("snapshot_rate_item_duplicate")
@@ -806,6 +842,8 @@ def _validate_coin_rates(rates: Mapping[str, Any]) -> None:
             and float(anchor_age) <= HIGH_CONFIDENCE_ANCHOR_MAX_AGE_SECONDS
         ):
             raise MarketSnapshotError("snapshot_medium_confidence_anchor_invalid")
+    if frozenset(seen) not in expected_item_sets:
+        raise MarketSnapshotError("snapshot_rate_items_invalid")
     if int(rates.get("estimated_count") or 0) != estimated_count:
         raise MarketSnapshotError("snapshot_estimated_count_invalid")
     if int(rates.get("no_data_count") or 0) != no_data_count:

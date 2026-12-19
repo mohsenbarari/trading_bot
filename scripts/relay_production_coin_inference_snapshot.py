@@ -32,6 +32,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from core.market_intelligence.coin_rate_engine import EXTENDED_SETTLEMENTS
 from core.market_intelligence.market_contracts import normalize_utc
 from core.market_intelligence.market_snapshot import (
     AtomicMarketSnapshotProvider,
@@ -961,6 +962,7 @@ def _publish_and_relay(args: argparse.Namespace) -> int:
                 market_store_path=store,
                 snapshot_path=candidate,
                 watermark_path=watermark,
+                settlements=EXTENDED_SETTLEMENTS,
             )
             bound_no_data_digest: str | None = None
             if result.status not in {"PUBLISHED", "UNCHANGED"}:
@@ -977,6 +979,7 @@ def _publish_and_relay(args: argparse.Namespace) -> int:
                     snapshot_path=candidate,
                     watermark_path=watermark,
                     publish_no_data_snapshot=True,
+                    settlements=EXTENDED_SETTLEMENTS,
                 )
                 if result.status != "PUBLISHED_NO_DATA":
                     raise ProductionSnapshotRelayError("snapshot_not_rate_ready")

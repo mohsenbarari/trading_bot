@@ -132,7 +132,13 @@ export async function fetchPublicOfferSummary(
 export function formatPublicOfferBody(offer: PublicOfferSummary): string {
   const typeLabel = offer.offer_type === 'buy' ? 'خرید' : 'فروش'
   const settlement =
-    offer.settlement_type === 'tomorrow' || offer.settlement_type === 'فردا' ? 'فردا' : 'نقد'
+    offer.settlement_type === 'day_after_tomorrow'
+    || offer.settlement_type === 'پس‌فردا'
+    || offer.settlement_type === 'پس فردا'
+      ? 'پس‌فردا'
+      : offer.settlement_type === 'tomorrow' || offer.settlement_type === 'فردا'
+        ? 'فردا'
+        : 'نقد'
   const commodity = (offer.commodity_name || 'کالا').trim()
   const quantity = Number(offer.remaining_quantity ?? offer.quantity ?? 0)
   const price = Number(offer.price ?? 0)

@@ -34,6 +34,7 @@ class SettlementType(str, enum.Enum):
 
     CASH = "cash"
     TOMORROW = "tomorrow"
+    DAY_AFTER_TOMORROW = "day_after_tomorrow"
 
 class NotificationLevel(str, enum.Enum):
     # 👇 مقادیر باید با دیتابیس (مایگریشن) یکسان باشند (حروف بزرگ)

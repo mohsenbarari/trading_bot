@@ -67,7 +67,7 @@ async def revalidate_coin_inference_selection(
 
     settlement = str(settlement_term or "").strip().upper()
     surface = str(source_surface or "").strip().upper()
-    if settlement not in {"CASH", "TOMORROW"} or surface not in {"WEBAPP", "TELEGRAM_BOT"}:
+    if settlement not in {"CASH", "TOMORROW", "DAY_AFTER_TOMORROW"} or surface not in {"WEBAPP", "TELEGRAM_BOT"}:
         raise CoinInferenceSelectionRejected("SELECTION_CONTEXT_INVALID")
 
     receipt = await load_coin_inference_audit(db, decision_key=decision_key)

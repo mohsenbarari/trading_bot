@@ -1,20 +1,29 @@
-export type SettlementType = 'cash' | 'tomorrow'
+export type SettlementType = 'cash' | 'tomorrow' | 'day_after_tomorrow'
 
 export function normalizeSettlementType(value: unknown): SettlementType {
-  return value === 'tomorrow' ? 'tomorrow' : 'cash'
+  if (value === 'day_after_tomorrow') return 'day_after_tomorrow'
+  if (value === 'tomorrow') return 'tomorrow'
+  return 'cash'
 }
 
 export function offerSettlementLabel(value: unknown): string {
-  return normalizeSettlementType(value) === 'tomorrow' ? 'فردا 📆' : 'نقد حاضر ☀️'
+  const normalized = normalizeSettlementType(value)
+  if (normalized === 'day_after_tomorrow') return 'پس‌فردا ⚠️'
+  if (normalized === 'tomorrow') return 'فردا 📆'
+  return 'نقد حاضر ☀️'
 }
 
 export function tradeSettlementLabel(value: unknown): string {
-  return normalizeSettlementType(value) === 'tomorrow' ? 'فردایی' : 'نقد حاضر'
+  const normalized = normalizeSettlementType(value)
+  if (normalized === 'day_after_tomorrow') return 'پس‌فردایی'
+  if (normalized === 'tomorrow') return 'فردایی'
+  return 'نقد حاضر'
 }
 
 export function offerDraftPrefix(tradeType: 'buy' | 'sell', settlementType: unknown): string {
   const tradeLabel = tradeType === 'buy' ? 'خ' : 'ف'
-  return normalizeSettlementType(settlementType) === 'tomorrow'
-    ? `${tradeLabel} ف`
-    : tradeLabel
+  const normalized = normalizeSettlementType(settlementType)
+  if (normalized === 'day_after_tomorrow') return `${tradeLabel} پس`
+  if (normalized === 'tomorrow') return `${tradeLabel} ف`
+  return tradeLabel
 }

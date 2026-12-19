@@ -179,6 +179,18 @@ describe('ui primitives', () => {
     expect(tomorrowSettlement.classes()).toContain('ui-settlement-badge--tomorrow')
     expect(tomorrowSettlement.text()).toContain('فردایی')
 
+    const dayAfterTomorrowSettlement = mount(AppSettlementBadge, {
+      props: { settlementType: 'day_after_tomorrow' },
+    })
+    expect(dayAfterTomorrowSettlement.classes()).toContain('ui-settlement-badge--day_after_tomorrow')
+    expect(dayAfterTomorrowSettlement.text()).toContain('پس‌فردا ⚠️')
+
+    const dayAfterTomorrowTradeSettlement = mount(AppSettlementBadge, {
+      props: { settlementType: 'day_after_tomorrow', context: 'trade' },
+    })
+    expect(dayAfterTomorrowTradeSettlement.classes()).toContain('ui-settlement-badge--day_after_tomorrow')
+    expect(dayAfterTomorrowTradeSettlement.text()).toContain('پس‌فردایی')
+
     const quantityBadge = mount(AppOfferQuantityBadge, { slots: { default: '12 عدد' } })
     expect(quantityBadge.classes()).toContain('quantity-badge')
     expect(quantityBadge.attributes('data-test')).toBe('offer-quantity')

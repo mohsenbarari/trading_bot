@@ -309,6 +309,7 @@ const historySettlementTypeOptions: ProfileFilterOption[] = [
   { value: '', label: 'همه تسویه‌ها' },
   { value: 'cash', label: 'نقد حاضر' },
   { value: 'tomorrow', label: 'فردایی' },
+  { value: 'day_after_tomorrow', label: 'پس‌فردایی' },
 ]
 const historyPresetChipValue = computed(() => (historyActivePresetMonths.value ? String(historyActivePresetMonths.value) : ''))
 const historyFromDateLabel = computed(() => formatHistoryDateLabel(historyFromDate.value))

@@ -731,11 +731,12 @@ describe('MarketView.vue', () => {
     marketViewMocks.offersRef = ref([
       { ...offersFixture[0], id: 1, settlement_type: 'cash' },
       { ...offersFixture[0], id: 2, settlement_type: 'tomorrow' },
+      { ...offersFixture[0], id: 3, settlement_type: 'day_after_tomorrow' },
     ])
     const wrapper = await mountMarketView()
     await flushPromises()
 
-    expect(wrapper.find('.offers-count').text()).toBe('2')
+    expect(wrapper.find('.offers-count').text()).toBe('3')
     const filterStrip = wrapper.get('.market-filter-strip')
     expect(filterStrip.findAll('[role="tab"]').map((tab) => tab.text())).toEqual([
       'همه',
@@ -745,12 +746,13 @@ describe('MarketView.vue', () => {
       'همه تسویه‌ها',
       'نقد حاضر',
       'فردا',
+      'پس‌فردا',
       'همه کالاها',
       'سکه',
       'طلای آب‌شده',
     ])
     const settlementTabs = wrapper.findAll('.market-settlement-filter-chips [role="tab"]')
-    expect(settlementTabs.map((tab) => tab.text())).toEqual(['همه تسویه‌ها', 'نقد حاضر', 'فردا'])
+    expect(settlementTabs.map((tab) => tab.text())).toEqual(['همه تسویه‌ها', 'نقد حاضر', 'فردا', 'پس‌فردا'])
 
     await settlementTabs[1]!.trigger('click')
     await nextTick()
@@ -772,15 +774,69 @@ describe('MarketView.vue', () => {
       ownOnly: false,
     })
 
+    await settlementTabs[3]!.trigger('click')
+    await nextTick()
+    expect(wrapper.find('.offers-count').text()).toBe('1')
+    expect(marketViewMocks.setFiltersMock).toHaveBeenLastCalledWith({
+      offerType: undefined,
+      settlementType: 'day_after_tomorrow',
+      commodityId: undefined,
+      ownOnly: false,
+    })
+
     const commodityTabs = wrapper.findAll('.market-commodity-filter-chips [role="tab"]')
     await commodityTabs[1]!.trigger('click')
     await nextTick()
     expect(marketViewMocks.setFiltersMock).toHaveBeenLastCalledWith({
       offerType: undefined,
-      settlementType: 'tomorrow',
+      settlementType: 'day_after_tomorrow',
       commodityId: 1,
       ownOnly: false,
     })
+
+    wrapper.unmount()
+  })
+
+  it('renders day_after_tomorrow settlement badges and submits that settlement type', async () => {
+    const wrapper = await mountMarketView()
+    await flushPromises()
+    marketViewMocks.apiFetchMock.mockClear()
+    marketViewMocks.apiFetchJsonMock.mockResolvedValueOnce({
+      success: true,
+      data: {
+        trade_type: 'buy',
+        settlement_type: 'day_after_tomorrow',
+        commodity_id: 2,
+        commodity_name: 'طلای آب‌شده',
+        quantity: 50,
+        price: 222222,
+        is_wholesale: true,
+        lot_sizes: null,
+        notes: null,
+      },
+    })
+
+    await wrapper.find('.text-offer-input').setValue('خرید پس‌فردا طلای آب‌شده 50 عدد 222222')
+    await wrapper.find('.send-btn').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('.offer-preview-card').exists()).toBe(true)
+    expect(wrapper.get('.offer-preview-badges .ui-settlement-badge--day_after_tomorrow').text()).toContain('پس‌فردا ⚠️')
+
+    await wrapper.find('.offer-preview-confirm').trigger('click')
+    await flushPromises()
+
+    const postCall = marketViewMocks.apiFetchMock.mock.calls.find(
+      ([path, options]) => path === '/api/offers/' && options?.method === 'POST',
+    )
+    expect(postCall).toBeTruthy()
+    expect(JSON.parse(String(postCall![1].body))).toEqual(expect.objectContaining({
+      offer_type: 'buy',
+      settlement_type: 'day_after_tomorrow',
+      commodity_id: 2,
+      quantity: 50,
+      price: 222222,
+    }))
 
     wrapper.unmount()
   })

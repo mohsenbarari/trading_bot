@@ -56,8 +56,8 @@ ARABIC_DIGITS = '٠١٢٣٤٥٦٧٨٩'
 COMMODITY_BOUNDARY_CHARS = r'\u0600-\u06FF\u200C0-9'
 BAHAR_QUALIFIERS = {"ربع", "نیم"}
 INVALID_OFFER_CONTEXT_MESSAGE = (
-    "❌ نوع معامله و تسویه نامعتبر است. از «خ»، «ف»، «خ ف»، «ف ف» "
-    "یا معادل کامل آن‌ها به‌صورت یک بلوک استفاده کنید"
+    "❌ نوع معامله و تسویه نامعتبر است. از «خ»، «ف»، «خ ف»، «ف ف»، "
+    "«خ پس»، «ف پس»، «خ پف» یا «ف پف» به‌صورت یک بلوک استفاده کنید"
 )
 MULTIPLE_OFFER_CONTEXT_MESSAGE = "❌ نوع معامله و تسویه فقط یک بار در لفظ مجاز است"
 RESIDUAL_TRADE_MARKER_MESSAGE = (
@@ -67,6 +67,16 @@ RESIDUAL_SETTLEMENT_MARKER_MESSAGE = (
     "❌ نشانگر تسویه فقط داخل بلوک نوع معامله و تسویه مجاز است"
 )
 OFFER_CONTEXT_PATTERNS = (
+    # Full day-after-tomorrow forms come first so the longer block wins over
+    # the tomorrow/cash forms below.
+    (re.compile(r'(?<![\u0600-\u06FF\u200c])خرید[\s\u200c]*پس[\s\u200c]*(?:فردا|فردایی)(?![\u0600-\u06FF\u200c])'), "buy", SettlementType.DAY_AFTER_TOMORROW.value),
+    (re.compile(r'(?<![\u0600-\u06FF\u200c])فروش[\s\u200c]*پس[\s\u200c]*(?:فردا|فردایی)(?![\u0600-\u06FF\u200c])'), "sell", SettlementType.DAY_AFTER_TOMORROW.value),
+    # Compact day-after-tomorrow forms: خ پف / ف پف / خ پس / ف پس with normal
+    # space, zero-width non-joiner, or no separator.
+    (re.compile(r'(?<![\u0600-\u06FF\u200c])خ[\s\u200c]*پ[\s\u200c]*ف(?![\u0600-\u06FF\u200c])'), "buy", SettlementType.DAY_AFTER_TOMORROW.value),
+    (re.compile(r'(?<![\u0600-\u06FF\u200c])ف[\s\u200c]*پ[\s\u200c]*ف(?![\u0600-\u06FF\u200c])'), "sell", SettlementType.DAY_AFTER_TOMORROW.value),
+    (re.compile(r'(?<![\u0600-\u06FF\u200c])خ[\s\u200c]*پ[\s\u200c]*س(?![\u0600-\u06FF\u200c])'), "buy", SettlementType.DAY_AFTER_TOMORROW.value),
+    (re.compile(r'(?<![\u0600-\u06FF\u200c])ف[\s\u200c]*پ[\s\u200c]*س(?![\u0600-\u06FF\u200c])'), "sell", SettlementType.DAY_AFTER_TOMORROW.value),
     # Full current forms.  «نقد» and the old standalone «ن» marker are not
     # part of the grammar anymore: cash is implicit in خرید/فروش or خ/ف.
     (re.compile(r'(?<![\u0600-\u06FF\u200c])خرید[\s\u200c]*(?:فردا|فردایی)(?![\u0600-\u06FF\u200c])'), "buy", SettlementType.TOMORROW.value),
@@ -81,7 +91,7 @@ OFFER_CONTEXT_PATTERNS = (
     (re.compile(r'(?<![\u0600-\u06FF\u200c])ف(?![\u0600-\u06FF\u200c])'), "sell", SettlementType.CASH.value),
 )
 RESIDUAL_SETTLEMENT_PATTERN = re.compile(
-    r'(?<!\S)(?:نقد|فردا|فردایی|ن)(?=\s|$)'
+    r'(?<!\S)(?:نقد|پس[\s\u200c]*(?:فردا|فردایی)|پ[\s\u200c]*ف|پ[\s\u200c]*س|فردا|فردایی|ن)(?=\s|$)'
 )
 LOW_DATE_MARKER_PATTERN = re.compile(r'(?<![\u0600-\u06FF])پ(?![\u0600-\u06FF])')
 PACK_MARKER_PATTERN = re.compile(r'(?<![\u0600-\u06FF])پک(?![\u0600-\u06FF])')

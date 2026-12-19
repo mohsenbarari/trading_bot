@@ -97,7 +97,7 @@ class ShieldTradeOfferCreateRequest(BaseModel):
     commodity_code: str = Field(min_length=1, max_length=64)
     quantity: int = Field(gt=0)
     price: int = Field(gt=0)
-    settlement_type: Literal["cash", "tomorrow"]
+    settlement_type: Literal["cash", "tomorrow", "day_after_tomorrow"]
     normal_lifetime_minutes: int = Field(default=2, ge=1, le=15)
     overtime_minutes: int = Field(default=3, ge=0, le=10)
     notes: Optional[str] = Field(default=None, max_length=200)

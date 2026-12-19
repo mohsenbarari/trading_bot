@@ -22,6 +22,7 @@ from core.config import settings
 from core.enums import SettlementType, UserRole
 from core.db import AsyncSessionLocal
 from core.offer_source import OfferSourceSurface
+from core.offer_settlement import settlement_type_to_market_term, trade_settlement_label
 from core.pack_commodities import (
     PACK_OFFER_SHAPE_ERROR,
     PACK_QUANTITY,
@@ -234,11 +235,7 @@ async def _text_offer_shadow_inference_summary(result: object) -> str | None:
 
     settlement_value = getattr(result, "settlement_type", SettlementType.CASH.value)
     normalized_settlement = getattr(settlement_value, "value", settlement_value)
-    settlement_term = (
-        "TOMORROW"
-        if str(normalized_settlement).strip().lower() == SettlementType.TOMORROW.value
-        else "CASH"
-    )
+    settlement_term = settlement_type_to_market_term(normalized_settlement)
     try:
         async with AsyncSessionLocal() as session:
             observation = await observe_coin_inference_shadow(
@@ -296,11 +293,7 @@ async def _text_offer_selection_observation(result: object):
         return None
     settlement_value = getattr(result, "settlement_type", SettlementType.CASH.value)
     normalized_settlement = getattr(settlement_value, "value", settlement_value)
-    settlement_term = (
-        "TOMORROW"
-        if str(normalized_settlement).strip().lower() == SettlementType.TOMORROW.value
-        else "CASH"
-    )
+    settlement_term = settlement_type_to_market_term(normalized_settlement)
     candidate_scope = (
         COIN_INFERENCE_CANDIDATE_SCOPE_PACK_ONLY
         if bool(getattr(result, "pack_hint", False))
@@ -405,8 +398,7 @@ def _trade_type_label(value: object) -> str:
 
 
 def _settlement_type_label(value: object) -> str:
-    raw_value = str(getattr(value, "value", value) or SettlementType.CASH.value)
-    return "فردایی" if raw_value == SettlementType.TOMORROW.value else "نقد حاضر"
+    return trade_settlement_label(value)
 
 
 def _wizard_navigation_keyboard(*, back_action: str, return_to_review: bool) -> InlineKeyboardMarkup:
@@ -752,7 +744,7 @@ async def handle_settlement_type_selection(
         return
 
     settlement_type = callback_data.type
-    if settlement_type not in {SettlementType.CASH.value, SettlementType.TOMORROW.value}:
+    if settlement_type not in {SettlementType.CASH.value, SettlementType.TOMORROW.value, SettlementType.DAY_AFTER_TOMORROW.value}:
         await answer_callback_query_via_runtime(callback, "انتخاب نامعتبر است.", show_alert=True)
         return
 
@@ -1411,11 +1403,7 @@ async def _revalidate_bot_inferred_commodity(data: Mapping[str, object]) -> tupl
     if not snapshot_path:
         return "دادهٔ لحظه‌ای تشخیص کالا آماده نیست؛ نام کالا را در لفظ وارد کنید.", None
     settlement_value = data.get("settlement_type", SettlementType.CASH.value)
-    settlement_term = (
-        "TOMORROW"
-        if str(getattr(settlement_value, "value", settlement_value)).lower() == SettlementType.TOMORROW.value
-        else "CASH"
-    )
+    settlement_term = settlement_type_to_market_term(settlement_value)
     try:
         async with AsyncSessionLocal() as session:
             revalidation = await revalidate_coin_inference_selection(
@@ -2289,6 +2277,7 @@ def _get_offer_suggestion(original_text: str, error_message: str) -> str:
         hint += "📌 نوع معامله و تسویه باید یک بلوک کامل و فقط یک بار باشند؛ جای بلوک آزاد است\n"
         hint += "نقد حاضر: `خ` یا `ف`\n"
         hint += "فردایی: `خ ف` یا `ف ف` (چسبیده و نیم‌فاصله هم مجاز است)\n"
+        hint += "پس‌فردایی: `خ پس` / `ف پس` / `خ پف` / `ف پف` (چسبیده و نیم‌فاصله هم مجاز است)\n"
 
     elif "بخش" in error_message or "جمع" in error_message:
         hint += "📌 برای خُرده‌فروشی:\n"

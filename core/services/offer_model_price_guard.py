@@ -26,7 +26,7 @@ from core.market_intelligence.product_snapshot_reader import (
     ProductSnapshotUnavailable,
     configured_product_snapshot_authority_path,
 )
-from core.offer_settlement import normalize_settlement_type
+from core.offer_settlement import settlement_type_to_market_term
 
 
 logger = logging.getLogger(__name__)
@@ -213,11 +213,7 @@ def evaluate_offer_model_price_snapshot(
             snapshot_generated_at_utc=str(snapshot.get("generated_at_utc") or "") or None,
         )
 
-    settlement_term = (
-        "TOMORROW"
-        if normalize_settlement_type(settlement_type).value == "tomorrow"
-        else "CASH"
-    )
+    settlement_term = settlement_type_to_market_term(settlement_type)
     rate_item = _find_rate_item(
         snapshot,
         commodity_code=commodity_code,

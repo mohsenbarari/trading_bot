@@ -179,6 +179,20 @@ describe('DashboardDailySections.vue', () => {
     expect(wrapper.text()).not.toContain('۱۲۴')
   })
 
+  it('labels day_after_tomorrow trades as پس‌فردایی', async () => {
+    mocks.apiFetch.mockResolvedValueOnce(
+      responseOf(tradePage([
+        trade({ id: 84, trade_number: 126, settlement_type: 'day_after_tomorrow' }),
+      ])),
+    )
+
+    const wrapper = mount(DashboardDailySections, { props: { user: user() } })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('پس‌فردایی')
+    expect(wrapper.text()).not.toContain('نقد حاضر')
+  })
+
   it('shows an authorized completed trade immediately and reconciles today history without a page refresh', async () => {
     const realtimeTrade = trade({ id: 91, trade_number: 777, offer_notes: null })
     mocks.apiFetch

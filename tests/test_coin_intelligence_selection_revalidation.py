@@ -29,10 +29,13 @@ def candidate(commodity_id: int = 71) -> CatalogCoinCommodityCandidate:
     )
 
 
-def decision(*candidates: CatalogCoinCommodityCandidate) -> CatalogCoinCommodityInference:
+def decision(
+    *candidates: CatalogCoinCommodityCandidate,
+    settlement: str = "CASH",
+) -> CatalogCoinCommodityInference:
     return CatalogCoinCommodityInference(
         status="AUTO_SELECT" if len(candidates) == 1 else "CONFIRM",
-        settlement_term="CASH",
+        settlement_term=settlement,
         candidates=tuple(candidates),
         snapshot_generated_at_utc="2026-08-04T10:00:00Z",
         snapshot_receipt="b" * 64,
@@ -40,10 +43,15 @@ def decision(*candidates: CatalogCoinCommodityCandidate) -> CatalogCoinCommodity
     )
 
 
-def receipt(*, selected_commodity_id: int = 71, status: str = "AUTO_SELECT"):
+def receipt(
+    *,
+    selected_commodity_id: int = 71,
+    status: str = "AUTO_SELECT",
+    settlement: str = "CASH",
+):
     return SimpleNamespace(
         source_surface="WEBAPP",
-        settlement_term="CASH",
+        settlement_term=settlement,
         candidate_scope="ALL",
         submitted_project_price=186_800,
         decision_status=status,
@@ -163,6 +171,36 @@ class CoinInferenceSelectionRevalidationTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(result.candidate.commodity_name, "پک نیم")
         self.assertEqual(infer.call_args.kwargs["candidate_scope"], "PACK_ONLY")
+
+    async def test_day_after_tomorrow_receipt_is_revalidated(self) -> None:
+        current = decision(candidate(), settlement="DAY_AFTER_TOMORROW")
+        with (
+            patch(
+                "core.market_intelligence.coin_inference_selection.load_coin_inference_audit",
+                new=AsyncMock(
+                    return_value=receipt(settlement="DAY_AFTER_TOMORROW")
+                ),
+            ),
+            patch(
+                "core.market_intelligence.coin_inference_selection.infer_coin_commodity_from_published_snapshot",
+                return_value=object(),
+            ),
+            patch(
+                "core.market_intelligence.coin_inference_selection.resolve_coin_inference_against_catalog",
+                new=AsyncMock(return_value=current),
+            ),
+        ):
+            result = await revalidate_coin_inference_selection(
+                SimpleNamespace(),
+                snapshot_path="/safe/snapshot.json",
+                decision_key="a" * 64,
+                selected_commodity_id=71,
+                submitted_project_price=186_800,
+                settlement_term="DAY_AFTER_TOMORROW",
+                source_surface="WEBAPP",
+            )
+        self.assertEqual(result.candidate.commodity_id, 71)
+        self.assertEqual(result.decision.settlement_term, "DAY_AFTER_TOMORROW")
 
 
 if __name__ == "__main__":

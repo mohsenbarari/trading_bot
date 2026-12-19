@@ -143,7 +143,7 @@ def infer_coin_commodity(
     """Return AUTO_SELECT/CONFIRM/ABSTAIN; never a product database ID."""
 
     settlement = str(settlement_term or "").upper()
-    if settlement not in {"CASH", "TOMORROW"}:
+    if settlement not in {"CASH", "TOMORROW", "DAY_AFTER_TOMORROW"}:
         raise ValueError("coin_inference_settlement_unsupported")
     try:
         price = int(price_project_thousand_toman)

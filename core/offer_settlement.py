@@ -10,6 +10,8 @@ from core.enums import SettlementType
 def settlement_type_value(value: Any, *, default: SettlementType = SettlementType.CASH) -> str:
     raw_value = getattr(value, "value", value)
     normalized = str(raw_value or "").strip().lower()
+    if normalized == SettlementType.DAY_AFTER_TOMORROW.value:
+        return SettlementType.DAY_AFTER_TOMORROW.value
     if normalized == SettlementType.TOMORROW.value:
         return SettlementType.TOMORROW.value
     if normalized == SettlementType.CASH.value:
@@ -21,21 +23,39 @@ def normalize_settlement_type(value: Any) -> SettlementType:
     return SettlementType(settlement_type_value(value))
 
 
+def settlement_type_to_market_term(value: Any) -> str:
+    settlement = settlement_type_value(value)
+    if settlement == SettlementType.DAY_AFTER_TOMORROW.value:
+        return "DAY_AFTER_TOMORROW"
+    if settlement == SettlementType.TOMORROW.value:
+        return "TOMORROW"
+    return "CASH"
+
+
 def offer_settlement_label(value: Any) -> str:
-    if settlement_type_value(value) == SettlementType.TOMORROW.value:
+    settlement = settlement_type_value(value)
+    if settlement == SettlementType.DAY_AFTER_TOMORROW.value:
+        return "پس‌فردا ⚠️"
+    if settlement == SettlementType.TOMORROW.value:
         return "فردا 📆"
     return "نقد حاضر ☀️"
 
 
 def trade_settlement_label(value: Any) -> str:
-    if settlement_type_value(value) == SettlementType.TOMORROW.value:
+    settlement = settlement_type_value(value)
+    if settlement == SettlementType.DAY_AFTER_TOMORROW.value:
+        return "پس‌فردایی"
+    if settlement == SettlementType.TOMORROW.value:
         return "فردایی"
     return "نقد حاضر"
 
 
 def trade_settlement_emoji(value: Any) -> str:
     """Return the compact visual cue used on Telegram trade settlement rows."""
-    if settlement_type_value(value) == SettlementType.TOMORROW.value:
+    settlement = settlement_type_value(value)
+    if settlement == SettlementType.DAY_AFTER_TOMORROW.value:
+        return "⚠️"
+    if settlement == SettlementType.TOMORROW.value:
         return "📆"
     return "☀️"
 
@@ -47,7 +67,10 @@ def trade_settlement_message_line(value: Any) -> str:
 def offer_draft_prefix(offer_type: Any, settlement_type: Any) -> str:
     raw_offer_type = getattr(offer_type, "value", offer_type)
     trade_label = "خ" if str(raw_offer_type or "buy").strip().lower() == "buy" else "ف"
-    if settlement_type_value(settlement_type) == SettlementType.TOMORROW.value:
+    settlement = settlement_type_value(settlement_type)
+    if settlement == SettlementType.DAY_AFTER_TOMORROW.value:
+        return f"{trade_label} پس"
+    if settlement == SettlementType.TOMORROW.value:
         return f"{trade_label} ف"
     return trade_label
 

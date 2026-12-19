@@ -168,6 +168,20 @@ class CoinInferenceAuditTests(unittest.IsolatedAsyncioTestCase):
             )
 
 
+    async def test_audit_accepts_day_after_tomorrow_settlement_term(self) -> None:
+        decision = CatalogCoinCommodityInference(
+            status="AUTO_SELECT",
+            settlement_term="DAY_AFTER_TOMORROW",
+            candidates=auto().candidates,
+            snapshot_generated_at_utc="2026-08-04T10:00:00Z",
+            snapshot_receipt="b" * 64,
+            reason=None,
+        )
+        db = _DB()
+        result = await append_coin_inference_audit(db, command(decision))
+        self.assertEqual(result.settlement_term, "DAY_AFTER_TOMORROW")
+
+
 class CoinInferenceAuditStorageTests(unittest.TestCase):
     def test_postgresql_identifiers_fit_the_database_limit(self) -> None:
         """Keep model-level schema names valid for PostgreSQL migrations."""
@@ -242,6 +256,60 @@ class CoinInferenceAuditStorageTests(unittest.TestCase):
             session.rollback()
             session.close()
             engine.dispose()
+
+    def test_table_accepts_day_after_tomorrow_settlement_term(self) -> None:
+        engine = create_engine("sqlite:///:memory:")
+        CoinIntelligenceInferenceAudit.__table__.create(engine)
+        session = Session(engine)
+        try:
+            session.add(
+                CoinIntelligenceInferenceAudit(
+                    decision_key="9" * 64,
+                    source_surface="WEBAPP",
+                    decision_status="CONFIRM",
+                    settlement_term="DAY_AFTER_TOMORROW",
+                    candidate_scope="ALL",
+                    submitted_project_price=190_000,
+                    candidate_count=1,
+                    inference_version="coin-inference-v4",
+                    catalog_resolution_version="coin-catalog-resolution-v2",
+                    snapshot_receipt="d" * 64,
+                    snapshot_generated_at_utc=datetime(
+                        2026, 12, 19, 8, 0, tzinfo=timezone.utc
+                    ),
+                )
+            )
+            session.commit()
+            self.assertEqual(
+                session.query(CoinIntelligenceInferenceAudit).one().settlement_term,
+                "DAY_AFTER_TOMORROW",
+            )
+        finally:
+            session.rollback()
+            session.close()
+            engine.dispose()
+
+    def test_day_after_tomorrow_migration_widens_settlement_evidence_safely(self) -> None:
+        migration = (
+            Path(__file__).resolve().parents[1]
+            / "migrations/versions/f2a3b4c5d6e7_add_day_after_tomorrow_settlement_type.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn('revision: str = "f2a3b4c5d6e7"', migration)
+        self.assertIn(
+            'down_revision: Union[str, Sequence[str], None] = "e1f4a5b6c7d8"',
+            migration,
+        )
+        self.assertIn("autocommit_block()", migration)
+        self.assertIn(
+            "ALTER TYPE settlementtype ADD VALUE IF NOT EXISTS", migration
+        )
+        self.assertIn("'DAY_AFTER_TOMORROW'", migration)
+        self.assertIn("sa.String(length=32)", migration)
+        self.assertIn(
+            "settlement_term IN ('CASH', 'TOMORROW', 'DAY_AFTER_TOMORROW')",
+            migration,
+        )
+        self.assertNotIn("DELETE FROM", migration.upper())
 
     def test_pack_scope_migration_replaces_only_the_scope_constraint(self) -> None:
         migration = (

@@ -180,4 +180,39 @@ describe('profile presentation primitives', () => {
     expect(panel.get('.trade-badge').classes()).toContain('buy')
     expect(panel.find('.profile-link-btn').exists()).toBe(false)
   })
+
+  it('renders day_after_tomorrow trade settlement labels, chip variants, and filter chips', () => {
+    const panel = mount(ProfileTradeHistoryPanel, {
+      props: {
+        title: 'تاریخچه معاملات من',
+        emptyText: 'هنوز هیچ معامله‌ای انجام نداده‌اید.',
+        hasLoadedOnce: true,
+        profileUserId: 50,
+        perspectiveUserId: 50,
+        shouldHideCustomerTradeRelationshipDetails: true,
+        settlementType: 'day_after_tomorrow',
+        trades: [
+          {
+            id: 2,
+            trade_number: 10002,
+            created_at: '2026-05-20T09:00:00Z',
+            quantity: 5,
+            commodity_name: 'سکه',
+            price: 222000,
+            trade_type: 'BUY',
+            settlement_type: 'day_after_tomorrow',
+            counterparty_name: 'فروشنده بیرونی',
+            offer_user_id: 50,
+            offer_user_name: 'owner50',
+            responder_user_id: 90,
+            responder_user_name: 'partner90',
+          },
+        ],
+      },
+    })
+
+    expect(panel.get('.trade-settlement').text()).toBe('پس‌فردایی')
+    expect(panel.get('.trade-settlement').classes()).toContain('trade-settlement--day_after_tomorrow')
+    expect(panel.findAll('.history-filter-chip__label').map((chip) => chip.text())).toContain('تسویه: پس‌فردایی')
+  })
 })

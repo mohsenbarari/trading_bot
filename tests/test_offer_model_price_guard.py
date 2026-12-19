@@ -138,6 +138,64 @@ class OfferModelPriceSnapshotTests(unittest.TestCase):
         self.assertTrue(decision.allowed)
         self.assertEqual(decision.settlement_term, "TOMORROW")
 
+    def test_day_after_tomorrow_uses_only_its_own_rate_item(self):
+        snapshot = {
+            "generated_at_utc": NOW.isoformat().replace("+00:00", "Z"),
+            "rates": {
+                "items": [
+                    {
+                        "commodity_code": "IMAM",
+                        "settlement_term": "CASH",
+                        "status": "ESTIMATED",
+                        "estimated_project_price": 205_000,
+                        "lower_project_price": 200_000,
+                        "upper_project_price": 210_000,
+                        "confidence": "HIGH",
+                        "anchor_age_seconds": 60.0,
+                        "underlying_age_seconds": 30.0,
+                    },
+                    {
+                        "commodity_code": "IMAM",
+                        "settlement_term": "DAY_AFTER_TOMORROW",
+                        "status": "ESTIMATED",
+                        "estimated_project_price": 105_000,
+                        "lower_project_price": 100_000,
+                        "upper_project_price": 110_000,
+                        "confidence": "HIGH",
+                        "anchor_age_seconds": 60.0,
+                        "underlying_age_seconds": 30.0,
+                    },
+                ]
+            },
+        }
+        decision = evaluate_offer_model_price_snapshot(
+            snapshot,
+            commodity_name="امام",
+            settlement_type="day_after_tomorrow",
+            offer_type="sell",
+            proposed_price=999_999,
+            now_utc=NOW,
+            market_opened_at=None,
+        )
+        self.assertEqual(decision.status, "REJECTED")
+        self.assertEqual(decision.settlement_term, "DAY_AFTER_TOMORROW")
+        self.assertEqual(decision.lower_project_price, 100_000)
+        self.assertEqual(decision.upper_project_price, 110_000)
+
+        cash_only = snapshot_for("IMAM", settlement="CASH")
+        missing = evaluate_offer_model_price_snapshot(
+            cash_only,
+            commodity_name="امام",
+            settlement_type="day_after_tomorrow",
+            offer_type="sell",
+            proposed_price=999_999,
+            now_utc=NOW,
+            market_opened_at=None,
+        )
+        self.assertEqual(missing.status, "ABSTAINED")
+        self.assertEqual(missing.reason, "MODEL_RANGE_UNAVAILABLE")
+        self.assertEqual(missing.settlement_term, "DAY_AFTER_TOMORROW")
+
     def test_stale_future_missing_and_unsupported_evidence_fail_open(self):
         stale = self.decision(
             "IMAM",

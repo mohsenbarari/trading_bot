@@ -27,7 +27,12 @@ from starlette.background import BackgroundTask
 from core.db import get_db
 from core.config import settings
 from core.enums import NotificationLevel, NotificationCategory, SettlementType
-from core.offer_settlement import settlement_type_value, trade_settlement_label, trade_settlement_message_line
+from core.offer_settlement import (
+    normalize_settlement_type,
+    settlement_type_value,
+    trade_settlement_label,
+    trade_settlement_message_line,
+)
 from core.offer_quantity import coalesce_offer_remaining_quantity
 from core.utils import (
     check_user_limits, increment_user_counter, to_jalali_str,
@@ -871,9 +876,7 @@ def _apply_trade_history_filters(
         query = query.where(Trade.commodity_id == commodity_id)
     if settlement_type is not None:
         query = query.where(
-            Trade.settlement_type == (
-                SettlementType.CASH if settlement_type == "cash" else SettlementType.TOMORROW
-            )
+            Trade.settlement_type == normalize_settlement_type(settlement_type)
         )
 
     if perspective_trade_type is not None:
@@ -5573,7 +5576,7 @@ async def get_my_trades(
     to_date: Optional[date] = Query(None),
     commodity_id: Optional[int] = Query(None, ge=1),
     commodity_query: Optional[str] = Query(None),
-    settlement_type: Optional[str] = Query(None, pattern="^(cash|tomorrow)$"),
+    settlement_type: Optional[str] = Query(None, pattern="^(cash|tomorrow|day_after_tomorrow)$"),
     trade_type: Optional[str] = Query(None, pattern="^(buy|sell)$"),
     db: AsyncSession = Depends(get_db),
     context: EffectiveOwnerActor = Depends(get_effective_owner_actor_context),
@@ -5611,7 +5614,7 @@ async def get_my_trades_page(
     to_date: Optional[date] = Query(None),
     commodity_id: Optional[int] = Query(None, ge=1),
     commodity_query: Optional[str] = Query(None),
-    settlement_type: Optional[str] = Query(None, pattern="^(cash|tomorrow)$"),
+    settlement_type: Optional[str] = Query(None, pattern="^(cash|tomorrow|day_after_tomorrow)$"),
     trade_type: Optional[str] = Query(None, pattern="^(buy|sell)$"),
     db: AsyncSession = Depends(get_db),
     context: EffectiveOwnerActor = Depends(get_effective_owner_actor_context),
@@ -5676,7 +5679,7 @@ async def export_my_trades(
     to_date: Optional[date] = Query(None),
     commodity_id: Optional[int] = Query(None, ge=1),
     commodity_query: Optional[str] = Query(None),
-    settlement_type: Optional[str] = Query(None, pattern="^(cash|tomorrow)$"),
+    settlement_type: Optional[str] = Query(None, pattern="^(cash|tomorrow|day_after_tomorrow)$"),
     trade_type: Optional[str] = Query(None, pattern="^(buy|sell)$"),
     db: AsyncSession = Depends(get_db),
     context: EffectiveOwnerActor = Depends(get_effective_owner_actor_context),
@@ -5785,7 +5788,7 @@ async def get_trades_with_user(
     to_date: Optional[date] = Query(None),
     commodity_id: Optional[int] = Query(None, ge=1),
     commodity_query: Optional[str] = Query(None),
-    settlement_type: Optional[str] = Query(None, pattern="^(cash|tomorrow)$"),
+    settlement_type: Optional[str] = Query(None, pattern="^(cash|tomorrow|day_after_tomorrow)$"),
     trade_type: Optional[str] = Query(None, pattern="^(buy|sell)$"),
     db: AsyncSession = Depends(get_db),
     context: EffectiveOwnerActor = Depends(get_effective_owner_actor_context),
@@ -5832,7 +5835,7 @@ async def get_trades_with_user_page(
     to_date: Optional[date] = Query(None),
     commodity_id: Optional[int] = Query(None, ge=1),
     commodity_query: Optional[str] = Query(None),
-    settlement_type: Optional[str] = Query(None, pattern="^(cash|tomorrow)$"),
+    settlement_type: Optional[str] = Query(None, pattern="^(cash|tomorrow|day_after_tomorrow)$"),
     trade_type: Optional[str] = Query(None, pattern="^(buy|sell)$"),
     db: AsyncSession = Depends(get_db),
     context: EffectiveOwnerActor = Depends(get_effective_owner_actor_context),
@@ -5908,7 +5911,7 @@ async def export_trades_with_user(
     to_date: Optional[date] = Query(None),
     commodity_id: Optional[int] = Query(None, ge=1),
     commodity_query: Optional[str] = Query(None),
-    settlement_type: Optional[str] = Query(None, pattern="^(cash|tomorrow)$"),
+    settlement_type: Optional[str] = Query(None, pattern="^(cash|tomorrow|day_after_tomorrow)$"),
     trade_type: Optional[str] = Query(None, pattern="^(buy|sell)$"),
     db: AsyncSession = Depends(get_db),
     context: EffectiveOwnerActor = Depends(get_effective_owner_actor_context),

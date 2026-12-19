@@ -244,6 +244,7 @@ const settlementFilterOptions: Array<{ key: SettlementFilterType; label: string 
   { key: 'all', label: 'همه تسویه‌ها' },
   { key: 'cash', label: 'نقد حاضر' },
   { key: 'tomorrow', label: 'فردا' },
+  { key: 'day_after_tomorrow', label: 'پس‌فردا' },
 ]
 const isMarketOpen = computed(() => marketRuntime.value.is_open)
 const hasActiveMarketFilters = computed(() => (

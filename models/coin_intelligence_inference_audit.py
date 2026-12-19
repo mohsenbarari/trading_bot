@@ -20,7 +20,7 @@ class CoinIntelligenceInferenceAudit(Base):
             name="ck_coin_intelligence_inference_audit_decision_status",
         ),
         CheckConstraint(
-            "settlement_term IN ('CASH', 'TOMORROW')",
+            "settlement_term IN ('CASH', 'TOMORROW', 'DAY_AFTER_TOMORROW')",
             name="ck_coin_intelligence_inference_audit_settlement_term",
         ),
         CheckConstraint(
@@ -70,7 +70,7 @@ class CoinIntelligenceInferenceAudit(Base):
     source_surface = Column(String(16), nullable=False)
     decision_status = Column(String(16), nullable=False)
     reason_code = Column(String(96), nullable=True)
-    settlement_term = Column(String(16), nullable=False)
+    settlement_term = Column(String(32), nullable=False)
     candidate_scope = Column(String(16), nullable=False, default="ALL")
     submitted_project_price = Column(Integer, nullable=False)
     candidate_count = Column(Integer, nullable=False)

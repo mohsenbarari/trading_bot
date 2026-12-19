@@ -509,6 +509,24 @@ describe('PublicProfile.vue', () => {
         counterparty_profile_account_name: '',
         customer_context_visible: false,
       },
+      {
+        id: 12,
+        trade_number: 10012,
+        created_at: 'امروز',
+        commodity_name: 'نیم سکه',
+        quantity: 2,
+        price: 222000,
+        trade_type: 'BUY',
+        settlement_type: 'day_after_tomorrow',
+        offer_user_id: null,
+        offer_user_name: null,
+        responder_user_id: null,
+        responder_user_name: null,
+        counterparty_name: 'فروشنده بیرونی',
+        counterparty_profile_user_id: null,
+        counterparty_profile_account_name: null,
+        customer_context_visible: false,
+      },
     ]))
 
     const PublicProfile = (await import('./PublicProfile.vue')).default
@@ -534,11 +552,55 @@ describe('PublicProfile.vue', () => {
     await flushPromises()
 
     expect(wrapper.text()).toContain('خریدار بیرونی')
-    expect(wrapper.find('.mini-trade-card .trade-settlement').text()).toBe('فردایی')
+    expect(wrapper.findAll('.mini-trade-card .trade-settlement').map((node) => node.text())).toEqual([
+      'فردایی',
+      'پس‌فردایی',
+    ])
+    expect(wrapper.find('.mini-trade-card .trade-settlement--day_after_tomorrow').exists()).toBe(true)
     expect(wrapper.find('.mini-trade-card .trade-price').text()).toBe('۱۱۱٬۰۰۰ تومان')
     expect(wrapper.find('.mini-trade-card .trade-price').text()).not.toContain('ریال')
     expect(wrapper.find('.mini-trade-card .trade-number').text()).toBe('#10011')
     expect(wrapper.find('.mini-trade-card .trade-counterparty .profile-link-btn').exists()).toBe(false)
+  })
+
+  it('offers day_after_tomorrow in the history settlement filter and queries it', async () => {
+    const fetchMock = vi.mocked(fetch)
+    fetchMock.mockResolvedValueOnce(makeResponse(makePublicPeerProfile(50, 'owner50')))
+
+    const PublicProfile = (await import('./PublicProfile.vue')).default
+    const wrapper = mount(PublicProfile, {
+      props: {
+        user: { id: 50, account_name: 'owner50' },
+        viewerUserId: 50,
+        apiBaseUrl: '',
+        jwtToken: 'token',
+      },
+      global: {
+        stubs: {
+          Teleport: true,
+          LoadingSkeleton: true,
+        },
+      },
+    })
+
+    await flushPromises()
+    await openHistoryFilterSheet(wrapper)
+
+    const settlementSelect = wrapper.findAll('.ui-bottom-sheet .history-filter-field select')[2]!
+    expect(
+      settlementSelect.findAll('option').map((option) => [option.attributes('value'), option.text()]),
+    ).toContainEqual(['day_after_tomorrow', 'پس‌فردایی'])
+
+    await settlementSelect.setValue('day_after_tomorrow')
+    await applySheetFilters(wrapper)
+
+    const filteredCall = fetchMock.mock.calls.find(([url]) => (
+      typeof url === 'string'
+      && url.startsWith('/api/trades/my/page?')
+      && url.includes('settlement_type=day_after_tomorrow')
+    ))
+    expect(filteredCall).toBeTruthy()
+    expect(wrapper.findAll('.history-filter-chip__label').map((chip) => chip.text())).toContain('تسویه: پس‌فردایی')
   })
   it('renders a single address error and the raw contact row for the owner', async () => {
     const fetchMock = vi.mocked(fetch)

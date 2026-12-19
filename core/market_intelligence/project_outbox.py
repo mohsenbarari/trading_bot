@@ -15,6 +15,7 @@ from typing import Any
 from sqlalchemy import event, inspect as sa_inspect, select
 from sqlalchemy.orm import Session
 
+from core.offer_settlement import settlement_type_to_market_term
 from models.coin_intelligence_market_outbox import CoinIntelligenceMarketOutbox
 from models.offer import Offer, OfferStatus
 from models.trade import Trade, TradeStatus, TradeType
@@ -38,8 +39,7 @@ def _enum(value: Any) -> str:
 
 
 def _settlement(value: Any) -> str:
-    raw = _enum(value)
-    return "TOMORROW" if raw == "tomorrow" else "CASH"
+    return settlement_type_to_market_term(value)
 
 
 def _outbox_key(*parts: object) -> str:

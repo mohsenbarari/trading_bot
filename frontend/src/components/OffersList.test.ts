@@ -126,7 +126,7 @@ describe('OffersList.vue', () => {
     expect(wrapper.find('.price').text()).not.toContain('50,000')
   })
 
-  it('labels cash and tomorrow offers explicitly in market cards', async () => {
+  it('labels cash, tomorrow, and day_after_tomorrow offers explicitly in market cards', async () => {
     const wrapper = await mountOffersList({
       offers: [
         {
@@ -157,17 +157,33 @@ describe('OffersList.vue', () => {
           notes: null,
           created_at: 'امروز',
         },
+        {
+          id: 23,
+          offer_type: 'sell',
+          settlement_type: 'day_after_tomorrow',
+          commodity_name: 'نیم سکه',
+          quantity: 10,
+          remaining_quantity: 10,
+          price: 189000,
+          viewer_effective_price: 189000,
+          is_wholesale: true,
+          lot_sizes: null,
+          notes: null,
+          created_at: 'امروز',
+        },
       ],
     })
 
     expect(wrapper.findAll('.offer-settlement').map((label) => label.text())).toEqual([
       'تسویه:نقد حاضر ☀️',
       'تسویه:فردا 📆',
+      'تسویه:پس‌فردا ⚠️',
     ])
-    expect(wrapper.findAll('.offer-header .offer-settlement')).toHaveLength(2)
+    expect(wrapper.findAll('.offer-header .offer-settlement')).toHaveLength(3)
     expect(wrapper.findAll('.offer-main .offer-settlement')).toHaveLength(0)
     expect(wrapper.findAll('.ui-settlement-badge--cash')).toHaveLength(1)
     expect(wrapper.findAll('.ui-settlement-badge--tomorrow')).toHaveLength(1)
+    expect(wrapper.findAll('.ui-settlement-badge--day_after_tomorrow')).toHaveLength(1)
   })
 
   it('deduplicates retail lot buttons and falls back for invalid display price and unknown customer tier labels', async () => {

@@ -10,6 +10,11 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from core.market_intelligence.coin_rate_engine import (
+    COIN_SPECS,
+    EXTENDED_SETTLEMENTS,
+    _SETTLEMENTS,
+)
 from core.market_intelligence.market_contracts import MarketObservation, derive_event_key
 from core.market_intelligence.market_snapshot import (
     AtomicMarketSnapshotProvider,
@@ -415,6 +420,123 @@ class MarketSnapshotTests(unittest.TestCase):
         self.snapshot_path.chmod(0o666)
         with self.assertRaisesRegex(MarketSnapshotUnavailable, "snapshot_file_invalid"):
             AtomicMarketSnapshotProvider(self.snapshot_path).load()
+
+
+class MarketSnapshotSettlementTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.market_store = Path(self.tempdir.name) / "market.sqlite3"
+        self.connection = connect_market_store(self.market_store)
+        initialize_market_store(self.connection)
+        self.now = datetime(2026, 8, 4, 10, 0, tzinfo=timezone.utc)
+
+    def tearDown(self) -> None:
+        self.connection.close()
+        self.tempdir.cleanup()
+
+    def _build(self, **kwargs):
+        return build_market_snapshot(
+            self.connection,
+            as_of_utc=self.now,
+            **kwargs,
+        )
+
+    @staticmethod
+    def _pairs(snapshot: dict) -> set[tuple[str, str]]:
+        return {
+            (item["commodity_code"], item["settlement_term"])
+            for item in snapshot["rates"]["items"]
+        }
+
+    def test_default_snapshot_still_publishes_fourteen_items(self) -> None:
+        snapshot = self._build()
+
+        self.assertEqual(len(snapshot["rates"]["items"]), 14)
+        self.assertEqual(
+            self._pairs(snapshot),
+            {(code, settlement) for code in COIN_SPECS for settlement in _SETTLEMENTS},
+        )
+        self.assertEqual(set(snapshot["market_regimes"]), {"CASH", "TOMORROW"})
+        self.assertEqual(snapshot["market_regime"], snapshot["market_regimes"]["TOMORROW"])
+        validate_market_snapshot(snapshot)
+
+    def test_extended_snapshot_publishes_twenty_one_items_and_three_regimes(self) -> None:
+        snapshot = self._build(settlements=EXTENDED_SETTLEMENTS)
+
+        self.assertEqual(len(snapshot["rates"]["items"]), 21)
+        self.assertEqual(
+            self._pairs(snapshot),
+            {
+                (code, settlement)
+                for code in COIN_SPECS
+                for settlement in EXTENDED_SETTLEMENTS
+            },
+        )
+        self.assertEqual(
+            set(snapshot["market_regimes"]),
+            {"CASH", "TOMORROW", "DAY_AFTER_TOMORROW"},
+        )
+        self.assertEqual(snapshot["market_regime"], snapshot["market_regimes"]["TOMORROW"])
+        validate_market_snapshot(snapshot)
+
+    def test_invalid_requested_settlements_are_rejected(self) -> None:
+        for settlements in (
+            (),
+            ("CASH",),
+            ("CASH", "DAY_AFTER_TOMORROW"),
+            ("CASH", "CASH", "TOMORROW"),
+            ("CASH", "TOMORROW", "DAY_AFTER_TOMORROW", "TOMORROW"),
+            ("CASH", "TOMORROW", "SPOT"),
+        ):
+            with self.subTest(settlements=settlements):
+                with self.assertRaisesRegex(
+                    MarketSnapshotError, "snapshot_settlements_invalid"
+                ):
+                    self._build(settlements=settlements)
+
+    def test_fourteen_items_with_day_after_tomorrow_replacing_cash_are_rejected(self) -> None:
+        snapshot = self._build()
+        replaced = json.loads(json.dumps(snapshot))
+        target = next(
+            item
+            for item in replaced["rates"]["items"]
+            if item["settlement_term"] == "CASH"
+        )
+        target["settlement_term"] = "DAY_AFTER_TOMORROW"
+        with self.assertRaisesRegex(MarketSnapshotError, "snapshot_rate_items_invalid"):
+            validate_market_snapshot(replaced)
+
+        fully_replaced = json.loads(json.dumps(snapshot))
+        for item in fully_replaced["rates"]["items"]:
+            if item["settlement_term"] == "CASH":
+                item["settlement_term"] = "DAY_AFTER_TOMORROW"
+        with self.assertRaisesRegex(MarketSnapshotError, "snapshot_rate_items_invalid"):
+            validate_market_snapshot(fully_replaced)
+
+    def test_incomplete_extended_item_counts_are_rejected(self) -> None:
+        extended = self._build(settlements=EXTENDED_SETTLEMENTS)
+        for remove_count in (1, 6):
+            with self.subTest(remove_count=remove_count):
+                mutated = json.loads(json.dumps(extended))
+                mutated["rates"]["items"] = mutated["rates"]["items"][:-remove_count]
+                self.assertEqual(len(mutated["rates"]["items"]), 21 - remove_count)
+                with self.assertRaisesRegex(
+                    MarketSnapshotError, "snapshot_rate_items_invalid"
+                ):
+                    validate_market_snapshot(mutated)
+
+    def test_duplicate_or_unknown_rate_pairs_are_rejected(self) -> None:
+        snapshot = self._build()
+        duplicated = json.loads(json.dumps(snapshot))
+        duplicated["rates"]["items"][1]["commodity_code"] = duplicated["rates"]["items"][0]["commodity_code"]
+        duplicated["rates"]["items"][1]["settlement_term"] = duplicated["rates"]["items"][0]["settlement_term"]
+        with self.assertRaisesRegex(MarketSnapshotError, "snapshot_rate_item_duplicate"):
+            validate_market_snapshot(duplicated)
+
+        unknown = json.loads(json.dumps(snapshot))
+        unknown["rates"]["items"][0]["settlement_term"] = "SPOT"
+        with self.assertRaisesRegex(MarketSnapshotError, "snapshot_rate_item_invalid"):
+            validate_market_snapshot(unknown)
 
 
 if __name__ == "__main__":

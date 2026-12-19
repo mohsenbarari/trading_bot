@@ -689,9 +689,9 @@ describe('Stage 4 protected surface baseline', () => {
     expect(NATIVE_M3_MARKET_KIND).toBe('native-m3-market-v1')
     expect(NATIVE_M3_MARKET_EVIDENCE).toEqual({
       count: 20,
-      contentBytes: 198147,
+      contentBytes: 198949,
       pathSetSha256: '6035c31eab716d0061c81427da214fbe9765571ba0d370e218b11edab27678f2',
-      sha256: 'f670f373217e73d1be0f11b635eb43b57b7be922a2631b4815c157f37488560a',
+      sha256: '3658e7d6f3bdab5031a9542de12ecdcdf8911427d1c19c940275d3efca865dab',
     })
     expect(Object.isFrozen(NATIVE_M3_MARKET_EVIDENCE)).toBe(true)
     expect(assertNativeM3MarketDisposition(entries)).toEqual({

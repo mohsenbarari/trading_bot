@@ -295,6 +295,25 @@ describe('useOffers', () => {
     expect(offersApi.hasMore.value).toBe(false)
   })
 
+  it('accepts day_after_tomorrow settlement filters and drops unknown values', async () => {
+    useOffersMocks.apiFetch
+      .mockResolvedValueOnce(pageResponse([{ id: 1, offer_public_id: 'ofr-dat' }]))
+      .mockResolvedValueOnce(pageResponse([{ id: 2, offer_public_id: 'ofr-all' }]))
+
+    const { useOffers } = await importFreshUseOffers()
+    const offersApi = useOffers()
+
+    await offersApi.setFilters({ settlementType: 'day_after_tomorrow' })
+    expect(useOffersMocks.apiFetch.mock.calls[0]?.[0]).toBe(
+      '/api/offers/page?limit=50&settlement_type=day_after_tomorrow',
+    )
+    expect(offersApi.offers.value.map((offer: any) => offer.offer_public_id)).toEqual(['ofr-dat'])
+
+    await offersApi.setFilters({ settlementType: 'unknown' as any })
+    expect(useOffersMocks.apiFetch.mock.calls[1]?.[0]).toBe('/api/offers/page?limit=50')
+    expect(offersApi.offers.value.map((offer: any) => offer.offer_public_id)).toEqual(['ofr-all'])
+  })
+
   it('resets shared filters when a newly mounted market view requests the default dataset', async () => {
     useOffersMocks.apiFetch
       .mockResolvedValueOnce(pageResponse([{ id: 7, offer_public_id: 'buy-only' }]))

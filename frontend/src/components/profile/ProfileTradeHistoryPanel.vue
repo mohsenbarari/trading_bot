@@ -20,7 +20,7 @@ import type {
   ProfilePresetChipOption,
   ProfileTradeHistoryItem,
 } from './types'
-import { tradeSettlementLabel } from '../../utils/settlementType'
+import { normalizeSettlementType, tradeSettlementLabel } from '../../utils/settlementType'
 import { resolveTradeParticipantProfileTarget } from '../../utils/accountantChatIdentity'
 import { vRipple } from '../../directives/ripple'
 
@@ -139,7 +139,7 @@ const activeFilterChips = computed<ActiveFilterChip[]>(() => {
   if (settlementType.value) {
     chips.push({
       key: 'settlement-type',
-      label: `تسویه: ${settlementType.value === 'cash' ? 'نقد حاضر' : 'فردایی'}`,
+      label: `تسویه: ${tradeSettlementLabel(settlementType.value)}`,
       clear: () => { settlementType.value = '' },
     })
   }
@@ -216,7 +216,7 @@ function formatTradeQuantity(value: unknown) {
 }
 
 function settlementChipVariant(trade: ProfileTradeHistoryItem) {
-  return trade.settlement_type === 'tomorrow' ? 'tomorrow' : 'cash'
+  return normalizeSettlementType(trade.settlement_type)
 }
 
 function tradeSettlementText(trade: ProfileTradeHistoryItem) {
@@ -685,6 +685,11 @@ function tradeCustomerContextTier(trade: ProfileTradeHistoryItem) {
 .trade-settlement--tomorrow {
   background: var(--md-ext-settlement-tomorrow-bg);
   color: var(--md-ext-settlement-tomorrow-text);
+}
+
+.trade-settlement--day_after_tomorrow {
+  background: var(--md-ext-settlement-day-after-tomorrow-bg);
+  color: var(--md-ext-settlement-day-after-tomorrow-text);
 }
 
 .trade-price {

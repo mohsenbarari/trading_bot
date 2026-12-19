@@ -3,6 +3,7 @@ import { useWebSocket } from './useWebSocket.ts';
 import { apiFetch } from '../utils/auth';
 import { createHttpErrorFromResponse, getUserFacingErrorMessage } from '../utils/httpErrorPolicy';
 import { isActiveLifecycleVisible } from '../utils/offerLifecycle';
+import type { SettlementType } from '../utils/settlementType';
 
 const offers = ref<any[]>([]);
 const isLoading = ref(false);
@@ -23,7 +24,7 @@ const ACTIVE_OFFERS_PAGE_SIZE = 50;
 
 type ActiveOfferFilters = {
     offerType?: 'buy' | 'sell';
-    settlementType?: 'cash' | 'tomorrow';
+    settlementType?: SettlementType;
     commodityId?: number;
     ownOnly?: boolean;
 };
@@ -108,7 +109,9 @@ export function useOffers() {
             offerType: filters.offerType === 'buy' || filters.offerType === 'sell'
                 ? filters.offerType
                 : undefined,
-            settlementType: filters.settlementType === 'cash' || filters.settlementType === 'tomorrow'
+            settlementType: filters.settlementType === 'cash'
+                || filters.settlementType === 'tomorrow'
+                || filters.settlementType === 'day_after_tomorrow'
                 ? filters.settlementType
                 : undefined,
             commodityId: Number.isInteger(commodityId) && commodityId > 0 ? commodityId : undefined,

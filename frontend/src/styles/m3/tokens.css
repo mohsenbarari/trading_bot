@@ -73,6 +73,8 @@
   --md-ext-settlement-cash-text: #7a5200;
   --md-ext-settlement-tomorrow-bg: #e6f3fb;
   --md-ext-settlement-tomorrow-text: #0c5680;
+  --md-ext-settlement-day-after-tomorrow-bg: #fef3c7;
+  --md-ext-settlement-day-after-tomorrow-text: #92400e;
   --md-ext-market-open-bg: #e6f4ef;
   --md-ext-market-open-text: #0b5a49;
   --md-ext-market-open-border: rgba(15, 109, 90, 0.28);
@@ -179,6 +181,8 @@
   --md-ext-settlement-cash-text: #ffdf9e;
   --md-ext-settlement-tomorrow-bg: #0c3d59;
   --md-ext-settlement-tomorrow-text: #b8e1fa;
+  --md-ext-settlement-day-after-tomorrow-bg: #5a3807;
+  --md-ext-settlement-day-after-tomorrow-text: #fde68a;
   --md-ext-market-open-bg: #123a31;
   --md-ext-market-open-text: #9af3da;
   --md-ext-market-open-border: rgba(126, 215, 190, 0.36);
@@ -259,6 +263,8 @@
     --md-ext-settlement-cash-text: #ffdf9e;
     --md-ext-settlement-tomorrow-bg: #0c3d59;
     --md-ext-settlement-tomorrow-text: #b8e1fa;
+    --md-ext-settlement-day-after-tomorrow-bg: #5a3807;
+    --md-ext-settlement-day-after-tomorrow-text: #fde68a;
     --md-ext-market-open-bg: #123a31;
     --md-ext-market-open-text: #9af3da;
     --md-ext-market-open-border: rgba(126, 215, 190, 0.36);

@@ -10,6 +10,7 @@ from core.enums import SettlementType
 from models.coin_intelligence_market_outbox import CoinIntelligenceMarketOutbox
 from models.offer import Offer, OfferStatus, OfferType
 from models.trade import Trade, TradeStatus, TradeType
+from core.market_intelligence.project_outbox import _settlement
 
 
 class ProjectMarketOutboxTests(unittest.TestCase):
@@ -131,6 +132,14 @@ class ProjectMarketOutboxTests(unittest.TestCase):
         event = self._events()[0]
         self.assertFalse(event.model_eligible)
         self.assertTrue(event.payload["exclude_from_competitive_price"])
+
+    def test_settlement_maps_all_three_enum_values(self) -> None:
+        self.assertEqual(_settlement(SettlementType.CASH), "CASH")
+        self.assertEqual(_settlement(SettlementType.TOMORROW), "TOMORROW")
+        self.assertEqual(
+            _settlement(SettlementType.DAY_AFTER_TOMORROW), "DAY_AFTER_TOMORROW"
+        )
+        self.assertEqual(_settlement("day_after_tomorrow"), "DAY_AFTER_TOMORROW")
 
 
 if __name__ == "__main__":
