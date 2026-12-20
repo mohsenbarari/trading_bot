@@ -204,7 +204,7 @@ def load_live_data(
     lookback_sec: int | None = None,
     yahoo_cache_dir: Path | str | None = None,
     include_intermarket: bool = True,
-    market_store_limit: int = 250000,
+    market_store_limit: int = 500000,
 ) -> dict[str, Any]:
     """Load a strictly causal, bounded recent lookback from read-only feeds."""
 
@@ -264,7 +264,9 @@ def load_live_data(
                 if yahoo_cache_dir is not None
                 else contracts.DEFAULT_V33_CACHE_DIR
             )
-            loaded = live_feeds.load_cached_yahoo_intermarket(cache_dir, refresh=False)
+            loaded = live_feeds.load_cached_yahoo_intermarket(
+                cache_dir, refresh=False, max_age_sec=3600
+            )
             intermarket = loaded if loaded else None
         except Exception as exc:
             warnings.append(f"intermarket_load_failed: {type(exc).__name__}")
@@ -524,6 +526,43 @@ def _build_abshodeh_grid_row(
 # ---------------------------------------------------------------------------
 # Step A: strict maturity settlement across all 4 V3.3 DBs
 # ---------------------------------------------------------------------------
+def _min_unsettled_origin(paths: Mapping[str, Any], latest_closed: int) -> int | None:
+    mins: list[int] = []
+    specs = (
+        ("HERAT", "decision_grid", "settled_outcomes"),
+        ("XAU", "decision_grid", "settled_outcomes"),
+        ("ABSHODEH", "decision_grid", "settled_outcomes"),
+        ("MASTER", "master_decision_grid", "master_settled_outcomes"),
+    )
+    for key, grid_tbl, set_tbl in specs:
+        p = Path(paths[key])
+        if not p.exists():
+            continue
+        try:
+            conn = db_store.open_ro(p)
+            try:
+                row = conn.execute(
+                    f"SELECT MIN(g.origin_epoch) FROM {grid_tbl} g "
+                    "WHERE g.origin_epoch + 1800 <= ? "
+                    f"AND (SELECT COUNT(*) FROM {set_tbl} s "
+                    "WHERE s.origin_epoch = g.origin_epoch "
+                    "AND s.origin_epoch + s.horizon_min * 60 <= ?) < "
+                    "CASE "
+                    "WHEN g.origin_epoch + 14400 <= ? THEN 4 "
+                    "WHEN g.origin_epoch + 7200 <= ? THEN 3 "
+                    "WHEN g.origin_epoch + 3600 <= ? THEN 2 "
+                    "ELSE 1 END",
+                    (latest_closed, latest_closed, latest_closed, latest_closed, latest_closed),
+                ).fetchone()
+                if row is not None and row[0] is not None:
+                    mins.append(int(row[0]))
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            return 0
+    return min(mins) if mins else None
+
+
 def _settle_all(
     paths: Mapping[str, Any], ohlcv_db: Path | str, *, dry_run: bool = False
 ) -> dict[str, Any]:
@@ -546,21 +585,25 @@ def _settle_all(
     if max_bar is None or dry_run:
         return counts
 
+    min_unsettled = _min_unsettled_origin(paths, latest_closed)
+    if min_unsettled is None:
+        return counts
+    since_ep = max(0, int(min_unsettled) - 3600)
+
     bars = live_feeds.load_ohlcv_bars(
         ["HERAT_PAPER_TOMORROW", "XAUUSD", "ABSHODEH_PAPER_TOMORROW"],
-        0,
+        since_ep,
         ohlcv_db=ohlcv_path,
     )
 
-    def _ep_px(series: Mapping[str, Any]) -> tuple[np.ndarray, np.ndarray]:
-        return (
-            np.asarray(series.get("bar_epoch", []), dtype=np.int64),
-            np.asarray(series.get("close", []), dtype=np.float64),
-        )
+    def _close_ep_px(series: Mapping[str, Any]) -> tuple[np.ndarray, np.ndarray]:
+        ep = np.asarray(series.get("bar_epoch", []), dtype=np.int64)
+        px = np.asarray(series.get("close", []), dtype=np.float64)
+        return (ep + 60 if ep.size else ep), px
 
-    her_ep, her_px = _ep_px(bars.get("HERAT_PAPER_TOMORROW", {}))
-    xau_ep, xau_px = _ep_px(bars.get("XAUUSD", {}))
-    abs_ep, abs_px = _ep_px(bars.get("ABSHODEH_PAPER_TOMORROW", {}))
+    her_ep, her_px = _close_ep_px(bars.get("HERAT_PAPER_TOMORROW", {}))
+    xau_ep, xau_px = _close_ep_px(bars.get("XAUUSD", {}))
+    abs_ep, abs_px = _close_ep_px(bars.get("ABSHODEH_PAPER_TOMORROW", {}))
 
     conn = db_store.open_rw(Path(paths["HERAT"]))
     try:
@@ -587,8 +630,8 @@ def _settle_all(
             abs_ep,
             abs_px,
             secondary_close_prices={
-                "herat": {"bar_epoch": her_ep, "close": her_px},
-                "xau": {"bar_epoch": xau_ep, "close": xau_px},
+                "herat": {"close_epochs": her_ep, "close_prices": her_px},
+                "xau": {"close_epochs": xau_ep, "close_prices": xau_px},
             },
         )
     finally:
@@ -599,9 +642,9 @@ def _settle_all(
         counts["MASTER"] = db_store.settle_matured_master_outcomes(
             conn,
             latest_closed,
-            {"bar_epoch": abs_ep, "close": abs_px},
-            {"bar_epoch": her_ep, "close": her_px},
-            {"bar_epoch": xau_ep, "close": xau_px},
+            {"close_epochs": abs_ep, "close_prices": abs_px},
+            {"close_epochs": her_ep, "close_prices": her_px},
+            {"close_epochs": xau_ep, "close_prices": xau_px},
         )
     finally:
         conn.close()
@@ -654,6 +697,7 @@ def run_live_cycle(
     settle_only: bool = False,
     dry_run: bool = False,
     use_llm: bool = True,
+    skip_llm_off_hours: bool = False,
     origin_epoch: int | None = None,
     llm_api_key: str | None = None,
     llm_model_id: str | None = None,
@@ -761,8 +805,12 @@ def run_live_cycle(
     master_engine = MasterBrainEngine.from_state(states["MASTER"])
 
     effective_use_llm = bool(use_llm) and not bool(dry_run)
+    tehran_hour = int(desk_common.tehran_parts(T)["hour"])
+    off_hours_llm_gated = bool(skip_llm_off_hours and (tehran_hour < 9 or tehran_hour >= 22))
+    desk_local_use_llm = bool(effective_use_llm and not off_hours_llm_gated)
     xau_closed = bool(desk_common.is_xau_weekend_closed(T))
-    xau_use_llm = bool(effective_use_llm and not xau_closed)
+    xau_open = bool(desk_common.is_xau_market_open(T))
+    xau_use_llm = bool(effective_use_llm and xau_open)
 
     conns: dict[str, sqlite3.Connection | None] = {}
     try:
@@ -781,7 +829,7 @@ def run_live_cycle(
             states["HERAT"],
             desk_lives["HERAT"],
             conns["HERAT"],
-            use_llm=effective_use_llm,
+            use_llm=desk_local_use_llm,
             api_key=llm_api_key,
             model_id=llm_model_id,
             daily_budget_usd=daily_budget_usd,
@@ -801,7 +849,7 @@ def run_live_cycle(
             states["ABSHODEH"],
             desk_lives["ABSHODEH"],
             conns["ABSHODEH"],
-            use_llm=effective_use_llm,
+            use_llm=desk_local_use_llm,
             api_key=llm_api_key,
             model_id=llm_model_id,
             daily_budget_usd=daily_budget_usd,
@@ -873,7 +921,7 @@ def run_live_cycle(
             live_data,
             master_conn,
             master_db_path=paths["MASTER"],
-            use_llm=effective_use_llm,
+            use_llm=desk_local_use_llm,
             api_key=llm_api_key,
             model_id=llm_model_id,
             daily_budget_usd=daily_budget_usd,
@@ -908,6 +956,7 @@ def run_live_cycle(
         grid_row = master_res.get("grid_row") if isinstance(master_res.get("grid_row"), Mapping) else {}
         snapshot = dict(master_res.get("snapshot") or {})
         snapshot["schema_version"] = LATEST_JSON_SCHEMA
+        snapshot["engine_version"] = str(bundle.get("engine_version") or contracts.ENGINE_VERSION)
         snapshot["generated_at_utc"] = snapshot.get("generated_at_utc") or contracts.utc_now_iso()
         snapshot["origin_epoch"] = int(T)
         snapshot["origin_tehran"] = snapshot.get("origin_tehran") or grid_row.get("tehran_dt")

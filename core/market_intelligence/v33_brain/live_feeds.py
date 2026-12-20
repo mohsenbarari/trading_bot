@@ -426,6 +426,8 @@ def _build_offer_result(
         )
         out["price_toman"] = out["price"].copy()
         out["qty"] = np.asarray([r[_R_QTY] for r in records], dtype=np.float64)
+        out["settlement_term"] = _string_array([r[_R_ST] for r in records])
+        out["trade_form"] = _string_array([r[_R_TF] for r in records])
     elif source_code == USD_HERAT_SOURCE:
         out["price_toman"] = out["price"].copy()
         out["raw_price_toman"] = np.asarray(
@@ -452,7 +454,7 @@ def load_recent_offers(
     since_epoch: int,
     until_epoch: int | None = None,
     market_store_db: Path | str = DEFAULT_MARKET_STORE_DB,
-    limit: int | None = 250000,
+    limit: int | None = 500000,
 ) -> dict[str, Any]:
     """Load market-store observations for one source strictly read-only.
 
@@ -854,20 +856,64 @@ def _refresh_yahoo_cache(target: Path) -> dict[str, dict[str, np.ndarray]]:
     return store
 
 
+def _yahoo_store_is_stale(
+    path: Path, store: Mapping[str, Mapping[str, np.ndarray]], max_age_sec: int
+) -> bool:
+    import time
+    from datetime import datetime, timezone
+
+    now_ep = int(time.time())
+    age = max(0, int(max_age_sec))
+    try:
+        mtime = int(path.stat().st_mtime)
+    except OSError:
+        return True
+    latest = 0
+    for key in YAHOO_KEYS:
+        arr = store.get(key, {}).get("avail_epoch")
+        if arr is not None and len(arr) > 0:
+            latest = max(latest, int(np.max(arr)))
+    if latest <= 0:
+        return True
+    if now_ep - mtime > age:
+        return True
+    # Avoid 15-min weekend re-fetch loops when Yahoo stops emitting bars.
+    dt = datetime.fromtimestamp(now_ep, tz=timezone.utc)
+    wd = dt.weekday()
+    is_weekend = (wd == 5) or (wd == 4 and dt.hour >= 21) or (wd == 6 and dt.hour < 22)
+    if (
+        not is_weekend
+        and (now_ep - mtime > 1800)
+        and (now_ep - latest > max(age, 12 * 3600))
+    ):
+        return True
+    return False
+
+
 def load_cached_yahoo_intermarket(
     cache_dir: Path | str = DEFAULT_V33_CACHE_DIR,
     refresh: bool = False,
+    *,
+    max_age_sec: int | None = None,
 ) -> dict[str, dict[str, np.ndarray]]:
     """Fail-open loader for cached hourly Yahoo intermarket bars.
 
     Reads ``intermarket_yahoo_1h.npz`` from ``cache_dir``.  Missing/corrupt
-    caches try a read-only seed copy; ``refresh=True`` attempts a network
-    refresh and atomically writes the cache.  Any offline/network failure falls
-    back to existing/seed data or returns ``{}`` without raising.
+    caches try a read-only seed copy; ``refresh=True`` (or stale cache when
+    ``max_age_sec`` is set) attempts a network refresh and atomically writes
+    the cache.  Any offline/network failure falls back to existing/seed data
+    or returns ``{}`` without raising.
     """
 
     cache_path = Path(cache_dir) / YAHOO_CACHE_FILENAME
-    if refresh:
+    should_refresh = bool(refresh)
+    if not should_refresh and max_age_sec is not None:
+        existing = _load_yahoo_npz(cache_path)
+        if not existing or _yahoo_store_is_stale(cache_path, existing, int(max_age_sec)):
+            should_refresh = True
+        else:
+            return existing
+    if should_refresh:
         try:
             return _refresh_yahoo_cache(cache_path)
         except Exception:  # noqa: BLE001 - fail-open offline

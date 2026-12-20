@@ -362,6 +362,14 @@ def _scan_core(epoch_s, submarket_id, side, price_toman,
                 cc = [0] * PATTERN_COUNT
                 cur_pn = 0
 
+        # ---- price-proportional thresholds (bps anchored on current p) -
+        eq_tol = max(1000.0, p * 0.0001)          # ~1 bp
+        step_thr = max(5000.0, p * 0.0005)        # ~5 bps
+        same_px_tol = max(2000.0, p * 0.0002)     # ~2 bps
+        spread_min_thr = max(10000.0, p * 0.0012) # ~12 bps
+        dev_floor = max(8000.0, p * 0.0008)       # ~8 bps
+        ud_clip = max(200000.0, p * 0.02)         # ~200 bps
+
         # ---- Family A : microstructure (submarkets 0..4) ----------------
         if s <= 4:
             own_idx = s * 2 + bidx
@@ -374,14 +382,14 @@ def _scan_core(epoch_s, submarket_id, side, price_toman,
                 if sd == 1:  # incoming BUY
                     if p > opp_px:
                         emit(0, i, t)
-                    if -10000.0 <= p - opp_px <= 10000.0:
+                    if -eq_tol <= p - opp_px <= eq_tol:
                         emit(4, i, t)
                     if t - own_ep <= 300 and own_px < p <= opp_px:
                         emit(6, i, t)
                 else:  # incoming SELL
                     if opp_px > p:
                         emit(1, i, t)
-                    if -10000.0 <= opp_px - p <= 10000.0:
+                    if -eq_tol <= opp_px - p <= eq_tol:
                         emit(5, i, t)
                     if t - own_ep <= 300 and opp_px <= p < own_px:
                         emit(7, i, t)
@@ -398,23 +406,23 @@ def _scan_core(epoch_s, submarket_id, side, price_toman,
         if s == 4:  # SWIM any-side <=300
             if t - sub_ep[4] <= 300:
                 d = p - sub_px[4]
-                if d >= 50000.0:
+                if d >= step_thr:
                     pend_swim_up = t
-                elif d <= -50000.0:
+                elif d <= -step_thr:
                     pend_swim_dn = t
         elif s == 2 or s == 3:  # PHYSICAL any-side <=300
             if t - sub_ep[s] <= 300:
                 d = p - sub_px[s]
-                if d >= 50000.0:
+                if d >= step_thr:
                     pend_ph_up = t
-                elif d <= -50000.0:
+                elif d <= -step_thr:
                     pend_ph_dn = t
         if s == 1 or s == 3:  # TODAY any-side <=300
             if t - sub_ep[s] <= 300:
                 d = p - sub_px[s]
-                if d >= 50000.0:
+                if d >= step_thr:
                     pend_td_up = t
-                elif d <= -50000.0:
+                elif d <= -step_thr:
                     pend_td_dn = t
         if s == 5:  # REV same-side <=600
             if sd == 1:
@@ -425,9 +433,9 @@ def _scan_core(epoch_s, submarket_id, side, price_toman,
                 rpx = rev_s_px
             if t - rep <= 600:
                 d = p - rpx
-                if d >= 50000.0:
+                if d >= step_thr:
                     pend_rev_up = t
-                elif d <= -50000.0:
+                elif d <= -step_thr:
                     pend_rev_dn = t
 
         # ---- lead-lag trigger on PN_TOM arrival (s == 0) ---------------
@@ -574,7 +582,7 @@ def _scan_core(epoch_s, submarket_id, side, price_toman,
         if len(rp_t) == 4 and t - rp_t[0] <= 60:
             mx = max(rp_p)
             mn = min(rp_p)
-            if mx - mn <= 20000.0:
+            if mx - mn <= same_px_tol:
                 if sd == 1:
                     if t - lf[11] >= 30:
                         lf[11] = t
@@ -611,8 +619,8 @@ def _scan_core(epoch_s, submarket_id, side, price_toman,
                 if n_i >= 30:
                     dev = sp_dev[pi]
                     mean = sp_mean[pi]
-                    thr = 120000.0
-                    d2 = 1.75 * (dev if dev > 80000.0 else 80000.0)
+                    thr = spread_min_thr
+                    d2 = 1.75 * (dev if dev > dev_floor else dev_floor)
                     if d2 > thr:
                         thr = d2
                     diff = S - mean
@@ -633,10 +641,10 @@ def _scan_core(epoch_s, submarket_id, side, price_toman,
                 else:
                     old_mean = sp_mean[pi]
                     ud = S - old_mean
-                    if ud > 2000000.0:
-                        ud = 2000000.0
-                    elif ud < -2000000.0:
-                        ud = -2000000.0
+                    if ud > ud_clip:
+                        ud = ud_clip
+                    elif ud < -ud_clip:
+                        ud = -ud_clip
                     sp_mean[pi] = old_mean + 0.01 * ud
                     sp_dev[pi] = sp_dev[pi] + 0.01 * (abs(ud) - sp_dev[pi])
                     sp_n[pi] = n_i + 1

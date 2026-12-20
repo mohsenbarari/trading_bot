@@ -30,6 +30,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--settle-only", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--no-llm", action="store_true")
+    parser.add_argument("--allow-off-hours-llm", action="store_true")
     parser.add_argument("--origin-epoch", type=int, default=None)
     parser.add_argument("--json", action="store_true")
     return parser
@@ -51,6 +52,7 @@ def main(argv: list[str] | None = None) -> int:
         settle_only=bool(args.settle_only),
         dry_run=bool(args.dry_run),
         use_llm=not bool(args.no_llm),
+        skip_llm_off_hours=not bool(args.allow_off_hours_llm),
         origin_epoch=args.origin_epoch,
     )
     if args.json:

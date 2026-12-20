@@ -696,6 +696,7 @@ def _init_desk_schema(
     conn.execute(grid_sql)
     conn.execute(outcomes_sql)
     conn.execute(scrape_sql)
+    conn.execute(_V33_RUNTIME_META_SQL)
     for sql in extra_table_sqls:
         conn.execute(sql)
     for table in POD_SIGNAL_TABLES:

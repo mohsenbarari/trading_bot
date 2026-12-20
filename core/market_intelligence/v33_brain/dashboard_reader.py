@@ -31,6 +31,7 @@ from .contracts import (
     DEFAULT_OHLCV_DB,
     DEFAULT_V33_LATEST_JSON,
     DEFAULT_XAU_DESK_DB,
+    ENGINE_VERSION,
     TEHRAN_TZ,
 )
 
@@ -577,6 +578,27 @@ def _safe_horizon(entry: Mapping[str, Any] | None) -> dict[str, Any]:
             )
             if key in c4_c8
         }
+    combo_b = entry.get("combo_b")
+    if isinstance(combo_b, Mapping):
+        out["combo_b"] = {
+            key: combo_b.get(key)
+            for key in (
+                "active",
+                "model_name",
+                "pred_log_bps",
+                "pred_price_toman",
+                "pred_delta_toman",
+                "direction",
+                "confidence",
+                "q10_log_bps",
+                "q50_log_bps",
+                "q90_log_bps",
+                "reason_fa",
+                "fallback_to",
+                "status",
+            )
+            if key in combo_b
+        }
     return out
 
 
@@ -646,6 +668,13 @@ def _safe_desk(desk_key: str, desk: Mapping[str, Any] | None) -> dict[str, Any]:
                 )
                 for horizon_min in ("30", "60", "120", "240")
                 if _horizon_entry(verdicts, horizon_min + "m")
+            },
+            "combo_b": {
+                horizon_min: _safe_verdict(
+                    _horizon_entry(_mapping(head.get("combo_b")), horizon_min + "m")
+                )
+                for horizon_min in ("30", "60", "120", "240")
+                if _horizon_entry(_mapping(head.get("combo_b")), horizon_min + "m")
             },
         },
         "pods": safe_pods,
@@ -1239,13 +1268,15 @@ def render_v33_quad_charts_section(
         _render_quad_chart_card(key, canvas_id, kicker, title, subtitle)
         for key, canvas_id, kicker, title, subtitle in V33_QUAD_PANEL_SPECS
     )
+    ver_label = f"V{html.escape(str(ENGINE_VERSION))}"
     header = (
         '<header class="v33-quad-head">'
         "<div>"
-        '<span class="v33-quad-kicker">چارت یکپارچه ۴ لایه همگام V3.3 · هرات / اونس / حباب / کلی</span>'
-        '<h3 class="v33-quad-title">چارت تمام‌صفحه عملکرد و پیش‌بینی V3.3</h3>'
+        f'<span class="v33-quad-kicker">چارت یکپارچه ۴ لایه همگام {ver_label} · هرات / اونس / حباب / کلی</span>'
+        f'<h3 class="v33-quad-title">چارت تمام‌صفحه عملکرد و پیش‌بینی {ver_label}</h3>'
         "</div>"
         '<div class="v33-quad-head-actions">'
+        f'<span class="v33-quad-version-badge" id="v33-quad-version-badge">موتور فعال: {ver_label}</span>'
         '<span class="v33-quad-status" id="v33-quad-status">'
         "به‌روزرسانی خودکار ۶۰ ثانیه‌ای</span>"
         '<button type="button" class="v33-quad-btn v33-quad-fullscreen" '
@@ -1374,16 +1405,18 @@ def render_v33_bubble_shadow_panel(
         if xau_closed
         else ""
     )
+    ver = html.escape(str(resolved.get("engine_version") or ENGINE_VERSION))
     banner = (
         '<div class="bs-banner surface-panel">'
         "<div>"
-        '<span class="section-kicker">آزمایشگاه حباب · مغز مرکزی V3.3 '
+        f'<span class="section-kicker">آزمایشگاه حباب · مغز مرکزی V{ver} '
         "(۳ میز × ۴ پاد)</span>"
-        '<h2 id="bs-timeline-heading">تایم‌لاین زندهٔ مغز مرکزی V3.3 — '
+        f'<h2 id="bs-timeline-heading">تایم‌لاین زندهٔ مغز مرکزی V{ver} — '
         "تفکیک کامل ۳ میز و پادها</h2>"
         f"<p>{headline}</p>"
         "</div>"
         '<div class="bs-banner-meta">'
+        f'<span class="bs-badge bs-badge-version">نسخه موتور: V{ver}</span>'
         f'<span class="bs-badge bs-badge-iso">زمان تهران: {generated_tehran}</span>'
         f'<span class="bs-badge">سن: {age_text}</span>'
         f"{closed_badge}"
@@ -1653,6 +1686,7 @@ def _base_json_payload(snapshot: Mapping[str, Any]) -> dict[str, Any]:
         "status": "ACTIVE_V33",
         "schema_version": snapshot.get("schema_version")
         or "v33_master_latest/v1",
+        "engine_version": str(snapshot.get("engine_version") or ENGINE_VERSION),
         "generated_at_utc": snapshot.get("generated_at_utc"),
         "generated_at_tehran_fa": _tehran_timestamp(snapshot),
         "age_seconds": snapshot.get("age_seconds"),
@@ -1863,6 +1897,12 @@ V33_DASHBOARD_CSS = """
   border: 1px solid rgba(245, 158, 11, 0.35);
   background: rgba(15, 23, 42, 0.72); color: #f8fafc;
 }
+.bs-badge.bs-badge-version {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 4px 10px; border-radius: 999px; font-size: 11px; font-weight: 700;
+  border: 1px solid rgba(16, 185, 129, 0.55);
+  background: rgba(16, 185, 129, 0.16); color: #6ee7b7;
+}
 .mg-root .mg-badge-live { border-color: rgba(16, 185, 129, 0.45); color: #6ee7b7; }
 .mg-root .mg-spot-grid,
 .mg-root .mg-horizons-grid {
@@ -2006,6 +2046,12 @@ body.v33-quad-fs-open { overflow: hidden; }
   display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
 }
 .v33-quad-status { font-size: 11px; color: #94a3b8; }
+.v33-quad-version-badge {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 3px 10px; border-radius: 999px; font-size: 11px; font-weight: 700;
+  border: 1px solid rgba(16, 185, 129, 0.55);
+  background: rgba(16, 185, 129, 0.16); color: #6ee7b7;
+}
 .v33-quad-btn {
   font-family: inherit; font-size: 11px; padding: 4px 10px;
   border-radius: 999px; border: 1px solid rgba(148, 163, 184, 0.35);
@@ -3804,6 +3850,10 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
               charts: charts
             };
             state.charts = charts;
+            var vBadge = document.getElementById("v33-quad-version-badge");
+            if (vBadge && charts.engine_version) {
+              vBadge.textContent = "موتور فعال: V" + String(charts.engine_version);
+            }
             syncToolbar();
             updateLastUpdated();
             renderAll();

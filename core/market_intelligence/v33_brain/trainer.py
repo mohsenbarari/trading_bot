@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from . import contracts, db_store, desk_common
+from . import contracts, db_store, desk_common, live_feeds
 from .desk_abshodeh import AbshodehDeskEngine
 from .desk_herat import HeratDeskEngine
 from .desk_xau import XauDeskEngine
@@ -390,6 +390,10 @@ def train_and_save_bundle(
     xau_engine = XauDeskEngine()
     if verbose:
         print(f"[train_v33] fitting XAU origins={len(xau_origins or [])}", flush=True)
+    try:
+        live_feeds.load_cached_yahoo_intermarket(cache_dir, refresh=False, max_age_sec=3600)
+    except Exception:
+        pass
     xau_state = xau_engine.fit(
         desk_db=xau_path,
         ohlcv_db=ohlcv_path,
@@ -529,6 +533,7 @@ def train_and_save_bundle(
 
     bundle = {
         "schema_version": "v33_bundle_v1",
+        "engine_version": contracts.ENGINE_VERSION,
         "contracts_schema_version": contracts.SCHEMA_VERSION,
         "trained_at_utc": trained_at,
         "cutoff_epoch": int(cutoff),
@@ -578,6 +583,7 @@ def train_and_save_bundle(
     meta_payload = _safe_json_meta(
         {
             "schema_version": "v33_bundle_meta/v1",
+            "engine_version": contracts.ENGINE_VERSION,
             "contracts_schema_version": contracts.SCHEMA_VERSION,
             "trained_at_utc": trained_at,
             "cutoff_epoch": int(cutoff),

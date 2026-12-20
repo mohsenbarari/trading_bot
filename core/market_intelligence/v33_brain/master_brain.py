@@ -338,6 +338,9 @@ class CausalCovarianceEngine:
         self.regime_min_eig: dict[str, tuple[float, float]] = {}
         self.beta_herat_to_db: dict[str, float] = {}
         self.beta_xau_to_db: dict[str, float] = {}
+        self.regime_cov_h: dict[str, np.ndarray] = {}
+        self.beta_herat_to_db_h: dict[str, float] = {}
+        self.beta_xau_to_db_h: dict[str, float] = {}
         self.n_rows: dict[str, dict[str, int]] = {}
         self.audit: dict[str, Any] = {}
         for reg in WEEKEND_REGIMES:
@@ -345,15 +348,58 @@ class CausalCovarianceEngine:
             self._fallback_regime(reg, axes)
         self._build_audit()
 
+    @staticmethod
+    def _fit_cov_block(
+        reg: str, rh: list[float], rx: list[float], rb: list[float]
+    ) -> tuple[np.ndarray, np.ndarray, tuple[float, float], float, float] | None:
+        if len(rh) < MIN_COV_ROWS:
+            return None
+        if reg == "SAT_SUN_XAU_CLOSED":
+            arr = np.column_stack([np.asarray(rh), np.asarray(rb)])
+            raw = np.cov(arr.T, ddof=1)
+            if raw.ndim == 0:
+                raw = np.array([[float(raw), 0.0], [0.0, float(raw)]], dtype=np.float64)
+            raw = np.asarray(raw, dtype=np.float64) + np.diag(
+                [WEEKEND_GAP_BOOST, WEEKEND_GAP_BOOST]
+            )
+            diag = np.diag(np.diag(raw))
+            shrunk = (1.0 - SHRINKAGE_LAMBDA) * raw + SHRINKAGE_LAMBDA * diag
+            proj, min_before = _psd_project(shrunk)
+            w_gap = math.sqrt(max(float(proj[0, 0]), 0.0))
+            gap_floor = max(WEEKEND_GAP_STD_RATIO * w_gap, 1e-3)
+            if float(proj[1, 1]) < gap_floor ** 2:
+                proj = proj.copy()
+                proj[1, 1] = gap_floor ** 2
+                proj, _ = _psd_project(proj)
+            H = np.asarray(rh, dtype=np.float64)
+            B = np.asarray(rb, dtype=np.float64)
+            bh = CausalCovarianceEngine._ridge_scalar(H, B)
+            return raw, proj, (float(min_before), float(np.linalg.eigvalsh(proj).min())), bh, 0.0
+        arr = np.column_stack([np.asarray(rh), np.asarray(rx), np.asarray(rb)])
+        raw = np.asarray(np.cov(arr.T, ddof=1), dtype=np.float64)
+        diag = np.diag(np.diag(raw))
+        shrunk = (1.0 - SHRINKAGE_LAMBDA) * raw + SHRINKAGE_LAMBDA * diag
+        proj, min_before = _psd_project(shrunk)
+        X = np.column_stack([np.asarray(rh), np.asarray(rx)])
+        B = np.asarray(rb, dtype=np.float64)
+        bh, bx = CausalCovarianceEngine._ridge_two(X, B)
+        return raw, proj, (float(min_before), float(np.linalg.eigvalsh(proj).min())), bh, bx
+
     def fit(
         self,
         outcomes: Sequence[Mapping[str, Any]],
         grid_by_origin: Mapping[int, Mapping[str, Any]],
     ) -> "CausalCovarianceEngine":
+        self.regime_cov_h = {}
+        self.beta_herat_to_db_h = {}
+        self.beta_xau_to_db_h = {}
         for reg in WEEKEND_REGIMES:
             rh: list[float] = []
             rx: list[float] = []
             rb: list[float] = []
+            by_h: dict[int, tuple[list[float], list[float], list[float]]] = {
+                int(hh): ([], [], []) for hh in contracts.HORIZONS_MINUTES
+            }
             for o in outcomes:
                 if safe_int(o.get("is_bubble_valid"), 0) != 1:
                     continue
@@ -376,62 +422,39 @@ class CausalCovarianceEngine:
                 if reg != "SAT_SUN_XAU_CLOSED":
                     if ax is None or not math.isfinite(safe_float(ax, float("nan"))):
                         continue
-                rh.append(safe_float(ah))
-                rx.append(
-                    safe_float(ax) if (ax is not None and reg != "SAT_SUN_XAU_CLOSED") else 0.0
-                )
-                rb.append(safe_float(ab))
+                fh_v = safe_float(ah)
+                fx_v = safe_float(ax) if (ax is not None and reg != "SAT_SUN_XAU_CLOSED") else 0.0
+                fb_v = safe_float(ab)
+                rh.append(fh_v)
+                rx.append(fx_v)
+                rb.append(fb_v)
+                h_i = safe_int(o.get("horizon_min"), -1)
+                if h_i in by_h:
+                    by_h[h_i][0].append(fh_v)
+                    by_h[h_i][1].append(fx_v)
+                    by_h[h_i][2].append(fb_v)
 
-            if reg == "SAT_SUN_XAU_CLOSED":
-                if len(rh) >= MIN_COV_ROWS:
-                    arr = np.column_stack([np.asarray(rh), np.asarray(rb)])
-                    raw = np.cov(arr.T, ddof=1)
-                    if raw.ndim == 0:
-                        raw = np.array([[float(raw), 0.0], [0.0, float(raw)]], dtype=np.float64)
-                    raw = np.asarray(raw, dtype=np.float64) + np.diag(
-                        [WEEKEND_GAP_BOOST, WEEKEND_GAP_BOOST]
-                    )
-                    diag = np.diag(np.diag(raw))
-                    shrunk = (1.0 - SHRINKAGE_LAMBDA) * raw + SHRINKAGE_LAMBDA * diag
-                    proj, min_before = _psd_project(shrunk)
-                    w_gap = math.sqrt(max(float(proj[0, 0]), 0.0))
-                    gap_floor = max(WEEKEND_GAP_STD_RATIO * w_gap, 1e-3)
-                    if float(proj[1, 1]) < gap_floor ** 2:
-                        proj = proj.copy()
-                        proj[1, 1] = gap_floor ** 2
-                        proj, _ = _psd_project(proj)
-                    self.regime_cov_raw[reg] = raw
-                    self.regime_cov[reg] = proj
-                    self.regime_min_eig[reg] = (
-                        float(min_before), float(np.linalg.eigvalsh(proj).min()),
-                    )
-                    H = np.asarray(rh, dtype=np.float64)
-                    B = np.asarray(rb, dtype=np.float64)
-                    self.beta_herat_to_db[reg] = self._ridge_scalar(H, B)
-                    self.beta_xau_to_db[reg] = 0.0
-                    self.n_rows[reg] = {"n": len(rh), "active_axes": 2}
-                else:
-                    self._fallback_regime(reg, 2)
+            axes = 2 if reg == "SAT_SUN_XAU_CLOSED" else 3
+            fitted = self._fit_cov_block(reg, rh, rx, rb)
+            if fitted is not None:
+                raw, proj, eig_pair, bh, bx = fitted
+                self.regime_cov_raw[reg] = raw
+                self.regime_cov[reg] = proj
+                self.regime_min_eig[reg] = eig_pair
+                self.beta_herat_to_db[reg] = bh
+                self.beta_xau_to_db[reg] = bx
+                self.n_rows[reg] = {"n": len(rh), "active_axes": axes}
             else:
-                if len(rh) >= MIN_COV_ROWS:
-                    arr = np.column_stack([np.asarray(rh), np.asarray(rx), np.asarray(rb)])
-                    raw = np.asarray(np.cov(arr.T, ddof=1), dtype=np.float64)
-                    diag = np.diag(np.diag(raw))
-                    shrunk = (1.0 - SHRINKAGE_LAMBDA) * raw + SHRINKAGE_LAMBDA * diag
-                    proj, min_before = _psd_project(shrunk)
-                    self.regime_cov_raw[reg] = raw
-                    self.regime_cov[reg] = proj
-                    self.regime_min_eig[reg] = (
-                        float(min_before), float(np.linalg.eigvalsh(proj).min()),
-                    )
-                    X = np.column_stack([np.asarray(rh), np.asarray(rx)])
-                    B = np.asarray(rb, dtype=np.float64)
-                    bh, bx = self._ridge_two(X, B)
-                    self.beta_herat_to_db[reg] = bh
-                    self.beta_xau_to_db[reg] = bx
-                    self.n_rows[reg] = {"n": len(rh), "active_axes": 3}
-                else:
-                    self._fallback_regime(reg, 3)
+                self._fallback_regime(reg, axes)
+
+            for h_i, (rhh, rxh, rbh) in by_h.items():
+                hkey = f"{reg}|h{int(h_i)}"
+                hfitted = self._fit_cov_block(reg, rhh, rxh, rbh)
+                if hfitted is not None:
+                    _raw_h, proj_h, _eig_h, bh_h, bx_h = hfitted
+                    self.regime_cov_h[hkey] = proj_h
+                    self.beta_herat_to_db_h[hkey] = bh_h
+                    self.beta_xau_to_db_h[hkey] = bx_h
 
         self._build_audit()
         return self
@@ -498,6 +521,25 @@ class CausalCovarianceEngine:
             }
         self.audit = audit
 
+    @staticmethod
+    def _blend_cov_with_desk_sigmas(
+        cov: np.ndarray, desk_sigmas: Sequence[float]
+    ) -> np.ndarray:
+        dim = int(cov.shape[0])
+        diag = np.maximum(np.diag(cov), PSD_MIN_EIG)
+        s_emp = np.sqrt(diag)
+        inv_s = np.where(s_emp > 1e-9, 1.0 / s_emp, 0.0)
+        corr = cov * np.outer(inv_s, inv_s)
+        np.fill_diagonal(corr, 1.0)
+        s_blend = np.empty(dim, dtype=np.float64)
+        for j in range(dim):
+            sd = safe_float(desk_sigmas[j] if j < len(desk_sigmas) else 0.0, 0.0)
+            if sd > 0.0:
+                s_blend[j] = 0.5 * s_emp[j] + 0.5 * sd
+            else:
+                s_blend[j] = s_emp[j]
+        return np.diag(s_blend) @ corr @ np.diag(s_blend)
+
     def compose(
         self,
         h: int,
@@ -518,42 +560,73 @@ class CausalCovarianceEngine:
         use_bubble: float = 1.0,
     ) -> dict[str, Any]:
         xau_active = bool(safe_int(xau_closed, 0) == 0 and safe_int(fx, 0) == 1)
+        fa_on = bool(safe_int(fa, 0) == 1 and float(use_bubble) > 0.0)
         h_rem = (safe_float(ph) if safe_int(fh, 0) == 1 else 0.0) * float(use_herat)
         x_rem = (safe_float(px) if xau_active else 0.0) * float(use_xau)
         b_rem = (safe_float(pa) if safe_int(fa, 0) == 1 else 0.0) * float(use_bubble)
 
-        if str(regime) == "SAT_SUN_XAU_CLOSED" or safe_int(xau_closed, 0) == 1:
-            cov = self.regime_cov.get("SAT_SUN_XAU_CLOSED")
+        is_wknd = str(regime) == "SAT_SUN_XAU_CLOSED" or safe_int(xau_closed, 0) == 1
+        eff_reg = "SAT_SUN_XAU_CLOSED" if is_wknd else str(regime)
+        hkey = f"{eff_reg}|h{int(h)}" if int(h) > 0 else ""
+
+        if is_wknd:
+            cov = self.regime_cov_h.get(hkey) if hkey else None
+            if cov is None or cov.shape != (2, 2):
+                cov = self.regime_cov.get("SAT_SUN_XAU_CLOSED")
             if cov is None or cov.shape != (2, 2):
                 cov = np.array([[25.0, 0.0], [0.0, 16.0]], dtype=np.float64)
-            bh = (
-                float(self.beta_herat_to_db.get("SAT_SUN_XAU_CLOSED", 0.0))
-                if use_bubble > 0 else 0.0
+            sigma_eff = self._blend_cov_with_desk_sigmas(
+                cov, [sh if safe_int(fh, 0) == 1 else 0.0, sa if fa_on else 0.0]
             )
-            bh = max(min(bh, 0.5), -0.8)
-            w = np.array([1.0 - bh, 1.0], dtype=np.float64)
-            var = max(float(w @ cov @ w), PSD_MIN_EIG)
+            if fa_on:
+                w = np.array([1.0, 1.0], dtype=np.float64)
+                herat_c = h_rem
+                bubble_c = b_rem
+            else:
+                bh = float(self.beta_herat_to_db_h.get(
+                    hkey, self.beta_herat_to_db.get("SAT_SUN_XAU_CLOSED", 0.0)
+                )) if use_bubble > 0 else 0.0
+                bh = max(min(bh, 0.5), -0.8)
+                w = np.array([1.0 + bh, 0.0], dtype=np.float64)
+                herat_c = h_rem + bh * h_rem
+                bubble_c = 0.0
+            var = max(float(w @ sigma_eff @ w), PSD_MIN_EIG)
             sigma_cov = max(math.sqrt(var), SIGMA_FLOOR_BPS)
-            herat_c = h_rem + bh * h_rem
             xau_c = 0.0
-            bubble_c = b_rem
         else:
-            cov = self.regime_cov.get(str(regime))
+            cov = self.regime_cov_h.get(hkey) if hkey else None
+            if cov is None or cov.shape != (3, 3):
+                cov = self.regime_cov.get(eff_reg)
             if cov is None or cov.shape != (3, 3):
                 cov = np.diag([25.0, 25.0, 16.0]).astype(np.float64)
-            bh = float(self.beta_herat_to_db.get(regime, 0.0)) if use_bubble > 0 else 0.0
-            bx = (
-                float(self.beta_xau_to_db.get(regime, 0.0))
-                if (use_bubble > 0 and xau_active) else 0.0
+            sigma_eff = self._blend_cov_with_desk_sigmas(
+                cov,
+                [
+                    sh if safe_int(fh, 0) == 1 else 0.0,
+                    sx if xau_active else 0.0,
+                    sa if fa_on else 0.0,
+                ],
             )
-            bh = max(min(bh, 0.5), -0.8)
-            bx = max(min(bx, 0.5), -0.8)
-            w = np.array([1.0 - bh, (1.0 - bx) if xau_active else 0.0, 1.0], dtype=np.float64)
-            var = max(float(w @ cov @ w), PSD_MIN_EIG)
+            if fa_on:
+                w = np.array([1.0, 1.0 if xau_active else 0.0, 1.0], dtype=np.float64)
+                herat_c = h_rem
+                xau_c = x_rem
+                bubble_c = b_rem
+            else:
+                bh = float(self.beta_herat_to_db_h.get(
+                    hkey, self.beta_herat_to_db.get(eff_reg, 0.0)
+                )) if use_bubble > 0 else 0.0
+                bx = float(self.beta_xau_to_db_h.get(
+                    hkey, self.beta_xau_to_db.get(eff_reg, 0.0)
+                )) if (use_bubble > 0 and xau_active) else 0.0
+                bh = max(min(bh, 0.5), -0.8)
+                bx = max(min(bx, 0.5), -0.8)
+                w = np.array([1.0 + bh, (1.0 + bx) if xau_active else 0.0, 0.0], dtype=np.float64)
+                herat_c = h_rem + bh * h_rem
+                xau_c = x_rem + bx * x_rem
+                bubble_c = 0.0
+            var = max(float(w @ sigma_eff @ w), PSD_MIN_EIG)
             sigma_cov = max(math.sqrt(var), SIGMA_FLOOR_BPS)
-            herat_c = h_rem + bh * h_rem
-            xau_c = x_rem + bx * x_rem
-            bubble_c = b_rem
         reconcile_c = 0.0
         total = herat_c + xau_c + bubble_c + reconcile_c
         return {
@@ -575,6 +648,9 @@ class CausalCovarianceEngine:
             },
             "beta_herat_to_db": {k: float(v) for k, v in self.beta_herat_to_db.items()},
             "beta_xau_to_db": {k: float(v) for k, v in self.beta_xau_to_db.items()},
+            "regime_cov_h": {k: v.tolist() for k, v in self.regime_cov_h.items()},
+            "beta_herat_to_db_h": {k: float(v) for k, v in self.beta_herat_to_db_h.items()},
+            "beta_xau_to_db_h": {k: float(v) for k, v in self.beta_xau_to_db_h.items()},
             "n_rows": {k: dict(v) for k, v in self.n_rows.items()},
             "audit": _sanitize_json_obj(self.audit),
         }
@@ -601,6 +677,16 @@ class CausalCovarianceEngine:
         }
         obj.beta_xau_to_db = {
             str(k): float(v) for k, v in (state.get("beta_xau_to_db") or {}).items()
+        }
+        obj.regime_cov_h = {
+            str(k): np.asarray(v, dtype=np.float64)
+            for k, v in (state.get("regime_cov_h") or {}).items()
+        }
+        obj.beta_herat_to_db_h = {
+            str(k): float(v) for k, v in (state.get("beta_herat_to_db_h") or {}).items()
+        }
+        obj.beta_xau_to_db_h = {
+            str(k): float(v) for k, v in (state.get("beta_xau_to_db_h") or {}).items()
         }
         obj.n_rows = {
             str(k): {kk: int(vv) for kk, vv in dict(v).items()}
@@ -716,23 +802,42 @@ class MasterDeskScorecard:
     ) -> "MasterDeskScorecard":
         if conn is None:
             return cls()
-        cutoff_sql = "AND target_epoch IS NOT NULL AND target_epoch < ?" if T is not None else ""
-        params: list[Any] = [int(T)] if T is not None else []
-        cols = [
-            "origin_epoch", "horizon_min", "target_epoch",
-            "actual_herat_log_bps", "actual_xau_log_bps",
-            "actual_bubble_delta_bps", "is_bubble_valid", "is_price_valid",
-        ]
-        try:
-            rows = conn.execute(
-                "SELECT origin_epoch, horizon_min, target_epoch, actual_herat_log_bps, "
-                "actual_xau_log_bps, actual_bubble_delta_bps, is_bubble_valid, is_price_valid "
-                "FROM master_settled_outcomes WHERE is_bubble_valid = 1 "
-                + cutoff_sql + " ORDER BY target_epoch ASC",
-                params,
-            ).fetchall()
-        except sqlite3.Error:
-            return cls()
+        if T is not None:
+            cutoff_60d = int(T) - 60 * 86400
+            rows = []
+            try:
+                rows = conn.execute(
+                    "SELECT origin_epoch, horizon_min, target_epoch, actual_herat_log_bps, "
+                    "actual_xau_log_bps, actual_bubble_delta_bps, is_bubble_valid, is_price_valid "
+                    "FROM master_settled_outcomes WHERE is_bubble_valid = 1 "
+                    "AND target_epoch IS NOT NULL AND target_epoch >= ? AND target_epoch < ? "
+                    "ORDER BY target_epoch ASC",
+                    (cutoff_60d, int(T)),
+                ).fetchall()
+            except sqlite3.Error:
+                rows = []
+            if len(rows) < 20:
+                try:
+                    rows = conn.execute(
+                        "SELECT origin_epoch, horizon_min, target_epoch, actual_herat_log_bps, "
+                        "actual_xau_log_bps, actual_bubble_delta_bps, is_bubble_valid, is_price_valid "
+                        "FROM master_settled_outcomes WHERE is_bubble_valid = 1 "
+                        "AND target_epoch IS NOT NULL AND target_epoch < ? "
+                        "ORDER BY target_epoch ASC",
+                        (int(T),),
+                    ).fetchall()
+                except sqlite3.Error:
+                    return cls()
+        else:
+            try:
+                rows = conn.execute(
+                    "SELECT origin_epoch, horizon_min, target_epoch, actual_herat_log_bps, "
+                    "actual_xau_log_bps, actual_bubble_delta_bps, is_bubble_valid, is_price_valid "
+                    "FROM master_settled_outcomes WHERE is_bubble_valid = 1 "
+                    "ORDER BY target_epoch ASC"
+                ).fetchall()
+            except sqlite3.Error:
+                return cls()
         outcome_rows: list[dict[str, Any]] = []
         for r in rows:
             if isinstance(r, sqlite3.Row):
@@ -741,18 +846,20 @@ class MasterDeskScorecard:
                 outcome_rows.append(dict(zip(cols, r)))
         if relay_lookup is None:
             relay_lookup = {}
+            tier_prio: dict[tuple[int, int, str], int] = {}
             try:
                 if T is not None:
                     rrows = conn.execute(
-                        "SELECT master_origin_epoch, horizon_min, desk_key, pred_log_bps "
-                        "FROM desk_relay_signals WHERE tier = 'B0_NUMERIC' "
+                        "SELECT master_origin_epoch, horizon_min, desk_key, tier, pred_log_bps "
+                        "FROM desk_relay_signals WHERE tier IN ('B0_NUMERIC', 'DESK_HEAD_LIVE') "
                         "AND is_fresh = 1 AND master_origin_epoch <= ?",
                         (int(T),),
                     ).fetchall()
                 else:
                     rrows = conn.execute(
-                        "SELECT master_origin_epoch, horizon_min, desk_key, pred_log_bps "
-                        "FROM desk_relay_signals WHERE tier = 'B0_NUMERIC' AND is_fresh = 1"
+                        "SELECT master_origin_epoch, horizon_min, desk_key, tier, pred_log_bps "
+                        "FROM desk_relay_signals WHERE tier IN ('B0_NUMERIC', 'DESK_HEAD_LIVE') "
+                        "AND is_fresh = 1"
                     ).fetchall()
             except sqlite3.Error:
                 rrows = []
@@ -762,10 +869,15 @@ class MasterDeskScorecard:
                         o_ = int(rr["master_origin_epoch"])
                         h_ = int(rr["horizon_min"])
                         d_ = str(rr["desk_key"]).upper()
+                        t_ = str(rr["tier"] or "B0_NUMERIC")
                         p_ = float(rr["pred_log_bps"])
                     else:
-                        o_, h_, d_, p_ = int(rr[0]), int(rr[1]), str(rr[2]).upper(), float(rr[3])
-                    relay_lookup[(o_, h_, d_)] = p_
+                        o_, h_, d_, t_, p_ = int(rr[0]), int(rr[1]), str(rr[2]).upper(), str(rr[3] or "B0_NUMERIC"), float(rr[4])
+                    prio = 1 if t_ == "DESK_HEAD_LIVE" else 0
+                    key = (o_, h_, d_)
+                    if prio >= tier_prio.get(key, -1):
+                        tier_prio[key] = prio
+                        relay_lookup[key] = p_
                 except (TypeError, ValueError):
                     continue
         return cls.from_rows(outcome_rows, relay_lookup)
@@ -794,7 +906,7 @@ class MasterDeskScorecard:
             ts_p = arr.get("ts_p", np.zeros(0, dtype=np.int64))
             n_all = int(np.searchsorted(ts_all, T_i, side="left")) if ts_all.size else 0
             k_p = int(np.searchsorted(ts_p, T_i, side="left")) if ts_p.size else 0
-            mae = 0.0
+            mae = 25.0
             bias = 0.0
             dir_hit = 0.5
             cov_hit = 0.0
@@ -1388,8 +1500,10 @@ class _MarketHistory:
 # ---------------------------------------------------------------------------
 def _score_scale(sc_at: Mapping[str, Any], desk: str) -> float:
     rec = (sc_at or {}).get(desk) or {}
+    if safe_int(rec.get("n"), 0) < 20:
+        return 1.0
     w = safe_float(rec.get("weight"), 1.0 / 3.0)
-    return float(clip(3.0 * w, 0.25, 1.5))
+    return float(clip(3.0 * w, 0.50, 1.00))
 
 
 def _normalize_relay_info(row: Mapping[str, Any], xau_closed: int = 0) -> dict[str, Any]:
@@ -1459,6 +1573,7 @@ def _m2_from_relays(
     regime: str,
     xau_closed: int,
     bubble_level_bps: float,
+    h: int = 0,
 ) -> dict[str, Any]:
     info_h = relays_h.get("HERAT") or {}
     info_x = relays_h.get("XAU") or {}
@@ -1480,7 +1595,7 @@ def _m2_from_relays(
         else str(regime or "WEEKDAY_ALL_OPEN")
     )
     return cov_engine.compose(
-        0, eff_regime, int(xau_closed), ph, px, pa, fh, fx, fa, sh, sx, sa,
+        int(h), eff_regime, int(xau_closed), ph, px, pa, fh, fx, fa, sh, sx, sa,
         safe_float(bubble_level_bps, 0.0),
     )
 
@@ -1700,7 +1815,7 @@ def _read_pod_tables(
                     try:
                         rows = conn.execute(
                             f"SELECT origin_epoch, ttl_sec, expires_epoch, model_name, "
-                            f"pred_return_bps, sigma_bps, confidence FROM {table} "
+                            f"pred_return_bps, sigma_bps, confidence, regime_tag FROM {table} "
                             f"WHERE horizon_min = ? ORDER BY origin_epoch",
                             (int(h),),
                         ).fetchall()
@@ -1723,7 +1838,14 @@ def _read_pod_tables(
                     conf = np.asarray([safe_float(r[6]) for r in rows], dtype=np.float64)
                     if pk == "pod3":
                         news = np.asarray(
-                            [1 if str(r[3]) != POD3_NO_NEWS_MODEL else 0 for r in rows],
+                            [
+                                1 if (
+                                    str(r[3] or "") != POD3_NO_NEWS_MODEL
+                                    and "NO_NEWS" not in str(r[7] or "").upper()
+                                    and abs(safe_float(r[4], 0.0)) > 1e-6
+                                ) else 0
+                                for r in rows
+                            ],
                             dtype=np.int8,
                         )
                     else:
@@ -1831,7 +1953,14 @@ def _pods_from_live_results_at(
                 if origin > int(T):
                     fresh = False
                 model_name = str(selected.get("model_name") or "")
-                news = bool(pk == "pod3" and model_name != POD3_NO_NEWS_MODEL and fresh)
+                regime_tag = str(selected.get("regime_tag") or "")
+                news = bool(
+                    pk == "pod3"
+                    and fresh
+                    and model_name != POD3_NO_NEWS_MODEL
+                    and "NO_NEWS" not in regime_tag.upper()
+                    and abs(raw_pred) > 1e-6
+                )
                 if desk == "XAU" and int(xau_closed) == 1:
                     pred, sigma, conf, fresh, news = 0.0, 0.0, 0.0, False, False
                 pod_map[pk] = (pred, sigma, conf, fresh, news)
@@ -2338,7 +2467,7 @@ def compute_master_scorecard(
             params.append(int(as_of_epoch))
         try:
             jrows = conn.execute(
-                "SELECT o.target_epoch, o.horizon_min, o.actual_price_log_bps, "
+                "SELECT o.origin_epoch, o.target_epoch, o.horizon_min, o.actual_price_log_bps, "
                 "s.pred_return_log_bps FROM master_settled_outcomes o "
                 "JOIN master_brain_signals s ON s.origin_epoch = o.origin_epoch "
                 "AND s.horizon_min = o.horizon_min AND s.model_name = ? "
@@ -2351,14 +2480,11 @@ def compute_master_scorecard(
         joined = []
         for jr in jrows:
             try:
-                if isinstance(jr, sqlite3.Row):
-                    tgt, h_, actual, pred = (
-                        int(jr[0]), int(jr[1]), float(jr[2]), float(jr[3])
-                    )
-                else:
-                    tgt, h_, actual, pred = int(jr[0]), int(jr[1]), float(jr[2]), float(jr[3])
+                orig_e, tgt, h_, actual, pred = (
+                    int(jr[0]), int(jr[1]), int(jr[2]), float(jr[3]), float(jr[4])
+                )
                 if math.isfinite(actual) and math.isfinite(pred):
-                    joined.append((tgt, h_, actual, pred))
+                    joined.append((tgt, h_, actual, pred, orig_e))
             except (TypeError, ValueError):
                 continue
         settled_by_h: dict[int, int] = {}
@@ -2372,16 +2498,14 @@ def compute_master_scorecard(
         by_h: dict[str, dict[str, Any]] = {}
         for h in contracts.HORIZONS_MINUTES:
             rows_h = [x for x in joined if x[1] == int(h)]
+            nz_h = [x for x in rows_h if abs(x[3]) > 1e-9 and abs(x[2]) > 1e-9]
             if rows_h:
-                hits = [
-                    1.0 if (math.copysign(1.0, p) == math.copysign(1.0, a)) else 0.0
-                    for _t, _hh, a, p in rows_h
-                ]
-                maes = [abs(p - a) for _t, _hh, a, p in rows_h]
+                hits = [1.0 if ((p > 0) == (a > 0)) else 0.0 for _t, _hh, a, p, _o in nz_h]
+                maes = [abs(p - a) for _t, _hh, a, p, _o in rows_h]
                 by_h[str(int(h))] = {
                     "n_settled": int(settled_by_h.get(int(h), 0)),
-                    "n_dir_eval": len(rows_h),
-                    "dir_hit_rate": float(sum(hits) / len(hits)),
+                    "n_dir_eval": len(nz_h),
+                    "dir_hit_rate": float(sum(hits) / len(hits)) if hits else 0.0,
                     "mae_bps": float(sum(maes) / len(maes)),
                 }
             else:
@@ -2393,14 +2517,27 @@ def compute_master_scorecard(
         out["by_horizon"] = by_h
         recent = joined[-int(out["recent_window"]):] if joined else []
         if recent:
-            hits = [
-                1.0 if (math.copysign(1.0, p) == math.copysign(1.0, a)) else 0.0
-                for _t, _h, a, p in recent
-            ]
-            maes = [abs(p - a) for _t, _h, a, p in recent]
-            out["n_dir_eval"] = len(recent)
-            out["dir_hit_rate_recent"] = float(sum(hits) / len(hits))
+            nz_r = [x for x in recent if abs(x[3]) > 1e-9 and abs(x[2]) > 1e-9]
+            hits = [1.0 if ((p > 0) == (a > 0)) else 0.0 for _t, _h, a, p, _o in nz_r]
+            maes = [abs(p - a) for _t, _h, a, p, _o in recent]
+            out["n_dir_eval"] = len(nz_r)
+            out["dir_hit_rate_recent"] = float(sum(hits) / len(hits)) if hits else 0.0
             out["mae_bps_recent"] = float(sum(maes) / len(maes))
+        live_rows = [x for x in joined if x[4] >= 1797501600]
+        live_nz = [x for x in live_rows if abs(x[3]) > 1e-9 and abs(x[2]) > 1e-9]
+        out["live_recent"] = {
+            "since_epoch": 1797501600,
+            "n_eval": len(live_rows),
+            "n_dir_eval": len(live_nz),
+            "dir_hit_rate": (
+                float(sum(1.0 for _t, _h, a, p, _o in live_nz if (p > 0) == (a > 0)) / len(live_nz))
+                if live_nz else 0.0
+            ),
+            "mae_bps": (
+                float(sum(abs(p - a) for _t, _h, a, p, _o in live_rows) / len(live_rows))
+                if live_rows else 0.0
+            ),
+        }
     finally:
         if own and conn is not None:
             try:
@@ -2414,6 +2551,48 @@ def compute_master_scorecard(
 # ---------------------------------------------------------------------------
 # C8 selective abstention threshold selection
 # ---------------------------------------------------------------------------
+def _select_side_threshold(
+    side_conf: np.ndarray,
+    side_hit5: np.ndarray,
+    side_m5: np.ndarray,
+    *,
+    target_precision: float,
+) -> tuple[float, bool, float]:
+    ns = int(side_conf.size)
+    if ns == 0:
+        return 0.55, False, 0.0
+    min_n = max(5, int(0.03 * ns))
+    order = np.argsort(-side_conf, kind="stable")
+    ss = side_conf[order]
+    hh = side_hit5[order]
+    mm = side_m5[order]
+    cum_n5 = np.cumsum(mm.astype(np.int64))
+    cum_hit5 = np.cumsum(hh.astype(np.int64))
+    ends = np.nonzero(np.r_[ss[1:] != ss[:-1], True])[0]
+    best_thr: float | None = None
+    best_prec = 0.0
+    best_prec_thr: float | None = None
+    achieved = False
+    for end in ends:
+        cov = float(end + 1) / float(ns)
+        n5 = int(cum_n5[end])
+        if n5 < min_n or cov > 0.55:
+            continue
+        prec = float(cum_hit5[end]) / float(n5)
+        if cov >= 0.08 and prec > best_prec:
+            best_prec = prec
+            best_prec_thr = float(ss[end])
+        if prec >= float(target_precision):
+            best_thr = float(ss[end])
+            achieved = True
+    if best_thr is not None:
+        return float(clip(best_thr, 0.53, 0.90)), True, float(best_prec)
+    if best_prec >= 0.56 and best_prec_thr is not None:
+        return float(clip(best_prec_thr, 0.55, 0.90)), False, float(best_prec)
+    fb = max(float(np.quantile(side_conf, 0.85)), 0.56)
+    return float(clip(fb, 0.56, 0.90)), False, float(best_prec)
+
+
 def _select_c8_thresholds(
     p_cal: np.ndarray,
     y: np.ndarray,
@@ -2435,49 +2614,35 @@ def _select_c8_thresholds(
         "achieved": False,
         "confidence_thr": 0.54,
         "margin_thr": 0.08,
+        "thr_up": 0.55,
+        "thr_down": 0.55,
         "cal_hit_rate": 0.0,
         "cal_coverage": 0.0,
     }
     if n == 0:
         return info
-    conf = np.maximum(p, 1.0 - p)
-    margin = np.abs(2.0 * p - 1.0)
     pred_up = p >= 0.5
     dirs = np.where(pred_up, 1.0, -1.0)
     m5 = np.abs(a) >= 5.0
     hit5 = ((dirs * a) > 0.0) & m5
-    min_n = max(10, int(0.05 * n))
-    order = np.argsort(-conf, kind="stable")
-    ss, mm, hh = conf[order], margin[order], hit5[order]
-    m5s = m5[order]
-    cum_n5 = np.cumsum(m5s.astype(np.int64))
-    cum_hit5 = np.cumsum(hh.astype(np.int64))
-    ends = np.nonzero(np.r_[ss[1:] != ss[:-1], True])[0]
-    best_thr: float | None = None
-    best_prec = 0.0
-    for end in ends:
-        coverage = float(end + 1) / float(n)
-        n5 = int(cum_n5[end])
-        if n5 < min_n or coverage > 0.45:
-            continue
-        prec = float(cum_hit5[end]) / float(n5)
-        if prec > best_prec:
-            best_prec = prec
-        if prec >= float(target_precision):
-            best_thr = float(ss[end])
-            info["achieved"] = True
-    if best_thr is not None:
-        conf_thr = float(best_thr)
-        margin_thr = max(0.08 if n >= 40 else 0.0, 2.0 * conf_thr - 1.0)
-        info["cal_hit_rate"] = float(best_prec)
-    else:
-        conf_thr = float(np.quantile(conf, 0.70))
-        margin_thr = max(0.08 if n >= 40 else 0.0, 2.0 * conf_thr - 1.0)
-    lo_conf = 0.54 if n >= 40 else 0.50
-    lo_margin = 0.08 if n >= 40 else 0.0
-    info["confidence_thr"] = float(clip(conf_thr, lo_conf, 0.95))
-    info["margin_thr"] = float(clip(margin_thr, lo_margin, 0.90))
-    sel = (conf >= info["confidence_thr"]) & (margin >= info["margin_thr"])
+
+    up_mask = pred_up
+    dn_mask = ~pred_up
+    thr_up, ach_up, _prec_up = _select_side_threshold(
+        p[up_mask], hit5[up_mask], m5[up_mask], target_precision=target_precision
+    )
+    thr_dn, ach_dn, _prec_dn = _select_side_threshold(
+        (1.0 - p)[dn_mask], hit5[dn_mask], m5[dn_mask], target_precision=target_precision
+    )
+    info["thr_up"] = float(thr_up)
+    info["thr_down"] = float(thr_dn)
+    info["achieved"] = bool(ach_up or ach_dn)
+    conf_thr = 0.5 * (thr_up + thr_dn)
+    lo_conf = 0.53 if n >= 40 else 0.50
+    lo_margin = 0.06 if n >= 40 else 0.0
+    info["confidence_thr"] = float(clip(conf_thr, lo_conf, 0.90))
+    info["margin_thr"] = float(clip(2.0 * info["confidence_thr"] - 1.0, lo_margin, 0.80))
+    sel = np.where(pred_up, p >= thr_up, (1.0 - p) >= thr_dn)
     info["cal_coverage"] = float(np.mean(sel)) if n else 0.0
     if np.any(sel):
         m5_sel = m5[sel]
@@ -2643,7 +2808,7 @@ class MasterBrainEngine:
                 relay_rows = (
                     _sqlite_rows(
                         conn,
-                        "SELECT * FROM desk_relay_signals WHERE tier = 'B0_NUMERIC' "
+                        "SELECT * FROM desk_relay_signals WHERE tier IN ('B0_NUMERIC', 'DESK_HEAD_LIVE') "
                         "ORDER BY master_origin_epoch ASC, horizon_min ASC, desk_key ASC",
                     ) if conn is not None else []
                 )
@@ -2756,7 +2921,7 @@ class MasterBrainEngine:
                 target_ep = safe_float(outcome.get("target_epoch"), 0.0)
                 relays_h = relays_by_h.get(h_i) or {}
                 m2 = _m2_from_relays(
-                    cov_engine, sc_at, relays_h, regime, xc, bubble_level
+                    cov_engine, sc_at, relays_h, regime, xc, bubble_level, h=h_i
                 )
                 feat = _assemble_directional_features(
                     market_feats, relays_by_h, h_i, pods_by_h, sc_at, m2,
@@ -2817,6 +2982,7 @@ class MasterBrainEngine:
             "std": [float(x) for x in std],
             "models": {},
             "platt": {},
+            "platt_input": "logit",
             "temperature": {},
             "thresholds": {},
             "trained": {},
@@ -2880,8 +3046,9 @@ class MasterBrainEngine:
             p_raw = np.clip(
                 1.0 / (1.0 + np.exp(-np.clip(z_cal, -50.0, 50.0))), 1e-4, 1.0 - 1e-4
             )
-            platt = PlattCalibrator().fit(p_raw, y_arr[cal_idx], w_arr[cal_idx])
-            p_cal = np.clip(platt.predict(p_raw), 1e-4, 1.0 - 1e-4)
+            w_cal_bal = _balanced_weights(y_arr[cal_idx], w_arr[cal_idx])
+            platt = PlattCalibrator().fit(z_cal, y_arr[cal_idx], w_cal_bal)
+            p_cal = np.clip(platt.predict(z_cal), 1e-4, 1.0 - 1e-4)
             thresholds = _select_c8_thresholds(
                 p_cal, y_arr[cal_idx], actual_arr[cal_idx], target_precision=0.68
             )
@@ -3002,9 +3169,10 @@ class MasterBrainEngine:
                 try:
                     history_rows = _sqlite_rows(
                         read_conn,
-                        "SELECT * FROM master_decision_grid WHERE origin_epoch <= ? "
+                        "SELECT * FROM master_decision_grid "
+                        "WHERE origin_epoch >= ? AND origin_epoch <= ? "
                         "ORDER BY origin_epoch ASC",
-                        (T_i,),
+                        (T_i - 10 * 86400, T_i),
                     )
                 except sqlite3.Error:
                     history_rows = []
@@ -3053,7 +3221,7 @@ class MasterBrainEngine:
                 h_i = int(h)
                 relays_h = relays_by_h.get(h_i) or {}
                 m2_core = _m2_from_relays(
-                    cov_engine, sc_at, relays_h, regime, xau_closed, bubble_level
+                    cov_engine, sc_at, relays_h, regime, xau_closed, bubble_level, h=h_i
                 )
                 pred = safe_float(m2_core.get("pred_log_bps"), 0.0)
                 sigma_cov = max(
@@ -3112,12 +3280,14 @@ class MasterBrainEngine:
                             (directional.get("temperature") or {}).get(str(h_i)), 1.0
                         )
                         temp = temp if temp > 1e-6 else 1.0
-                        p_raw = float(_sigmoid(float(z[0]) / temp)) if z.size else 0.5
+                        z_scaled = float(z[0]) / temp if z.size else 0.0
+                        p_raw = float(_sigmoid(z_scaled))
                         platt = PlattCalibrator.from_state(
                             (directional.get("platt") or {}).get(str(h_i))
                         )
+                        platt_in = z_scaled if directional.get("platt_input") == "logit" else p_raw
                         p_cal = float(
-                            np.clip(platt.predict(np.asarray([p_raw]))[0], 1e-4, 1 - 1e-4)
+                            np.clip(platt.predict(np.asarray([platt_in]))[0], 1e-4, 1 - 1e-4)
                         )
                     else:
                         trained = False
@@ -3130,16 +3300,28 @@ class MasterBrainEngine:
                 thresholds = (directional.get("thresholds") or {}).get(str(h_i)) or {}
                 conf_thr = safe_float(thresholds.get("confidence_thr"), 0.55)
                 margin_thr = safe_float(thresholds.get("margin_thr"), 0.10)
+                side_is_up = p_cal >= 0.5
                 conf_dir = max(p_cal, 1.0 - p_cal)
                 margin = abs(2.0 * p_cal - 1.0)
-                if conf_dir < conf_thr - 1e-12:
+                if "thr_up" in thresholds or "thr_down" in thresholds:
+                    side_thr = safe_float(
+                        thresholds.get("thr_up") if side_is_up else thresholds.get("thr_down"),
+                        conf_thr,
+                    )
+                    if conf_dir < side_thr - 1e-12:
+                        direction = "ABSTAIN"
+                        abstain_reason = "LOW_CONFIDENCE"
+                    else:
+                        direction = "UP" if side_is_up else "DOWN"
+                        abstain_reason = None
+                elif conf_dir < conf_thr - 1e-12:
                     direction = "ABSTAIN"
                     abstain_reason = "LOW_CONFIDENCE"
                 elif margin < margin_thr - 1e-12:
                     direction = "ABSTAIN"
                     abstain_reason = "LOW_MARGIN"
                 else:
-                    direction = "UP" if p_cal >= 0.5 else "DOWN"
+                    direction = "UP" if side_is_up else "DOWN"
                     abstain_reason = None
                 p_flat = float(clip(p_range_m2, 0.0, 1.0))
                 p_up_final = (1.0 - p_flat) * p_cal
@@ -3191,6 +3373,46 @@ class MasterBrainEngine:
                         "sigma_bps": sig,
                         "max_abs_bps": float(2.0 * sig),
                     }
+                desk_dossier: dict[str, Any] = {}
+                desk_news_alerts: list[dict[str, Any]] = []
+                for dk in DESKS:
+                    dres = norm_results.get(dk) or {}
+                    dmeta = dres.get("meta") if isinstance(dres.get("meta"), Mapping) else {}
+                    dllm = dmeta.get("llm") if isinstance(dmeta.get("llm"), Mapping) else {}
+                    d_per_h: dict[str, Any] = {}
+                    for hh in contracts.HORIZONS_MINUTES:
+                        inf = (relays_by_h.get(int(hh)) or {}).get(dk) or {}
+                        d_per_h[str(int(hh))] = {
+                            "pred_bps": round(safe_float(inf.get("pred_log_bps"), 0.0), 3),
+                            "sigma_bps": round(safe_float(inf.get("sigma_bps"), 0.0), 3),
+                            "dir": str(inf.get("direction") or ""),
+                        }
+                    desk_dossier[dk] = {
+                        "tier": str(dllm.get("tier") or "B0_NUMERIC"),
+                        "reason_fa": str(dllm.get("reason_fa") or "")[:240],
+                        "news_active": safe_int(dmeta.get("news_active"), 0),
+                        "macro_active": safe_int(dmeta.get("macro_active"), 0),
+                        "horizons": d_per_h,
+                    }
+                    # Extract active AI news from desk pod3 payload if available
+                    dtables = dres.get("tables") if isinstance(dres.get("tables"), Mapping) else {}
+                    p3_rows = dtables.get("pod3_news_signals") or []
+                    if p3_rows and isinstance(p3_rows[0], Mapping):
+                        try:
+                            p3_pl = json.loads(str(p3_rows[0].get("payload_json") or "{}"))
+                            top_n = p3_pl.get("top_active_news") or []
+                            if isinstance(top_n, list) and top_n:
+                                desk_news_alerts.append({"desk": dk, "top": top_n[:3]})
+                        except Exception:
+                            pass
+                m2_contribs_dossier = {
+                    str(int(hh)): {
+                        "herat": round(m2_contribs_by_h.get(int(hh), (0, 0, 0, 0))[0], 3),
+                        "xau": round(m2_contribs_by_h.get(int(hh), (0, 0, 0, 0))[1], 3),
+                        "bubble": round(m2_contribs_by_h.get(int(hh), (0, 0, 0, 0))[2], 3),
+                    }
+                    for hh in contracts.HORIZONS_MINUTES
+                }
                 dossier = {
                     "desk": "MASTER",
                     "clock": {
@@ -3200,6 +3422,9 @@ class MasterBrainEngine:
                     },
                     "spot_abshodeh_toman": grid_row.get("spot_abshodeh_toman"),
                     "bubble_level_bps": bubble_level,
+                    "desks_summary": desk_dossier,
+                    "m2_leg_contribs_bps": m2_contribs_dossier,
+                    "active_news_alerts": desk_news_alerts,
                     "scorecard": {k: v for k, v in sc_at.items() if k != "_meta"},
                     "c4_c8": c4_by_h,
                 }
@@ -3506,7 +3731,7 @@ def _build_desks_snapshot(desk_results: Mapping[str, Any]) -> dict[str, Any]:
                     cb_row = raw
                 elif b0_row is None:
                     b0_row = raw
-            if cb_row is not None and desk == "XAU" and bool(llm.get("used")):
+            if cb_row is not None and bool(llm.get("used")):
                 verdict[str(h_i)] = _desk_row_compact(cb_row)
             elif b0_row is not None:
                 verdict[str(h_i)] = _desk_row_compact(b0_row)

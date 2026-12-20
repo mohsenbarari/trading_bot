@@ -32,6 +32,7 @@ from .contracts import (
     DEFAULT_OHLCV_DB,
     DEFAULT_V33_LATEST_JSON,
     DEFAULT_XAU_DESK_DB,
+    ENGINE_VERSION,
     HORIZONS_MINUTES,
     HORIZON_MINUTES,
     PARITY_FACTOR,
@@ -679,7 +680,7 @@ def _xau_market_open(epoch: int) -> bool:
     minute_of_day = moment.hour * 60 + moment.minute
     if weekday == 5:  # Saturday
         return False
-    if weekday == 4 and minute_of_day >= 22 * 60:  # Friday after close
+    if weekday == 4 and minute_of_day >= 21 * 60:  # Friday after close
         return False
     if weekday == 6 and minute_of_day < 22 * 60:  # Sunday before reopen
         return False
@@ -2283,6 +2284,7 @@ def build_v33_quad_charts_payload(
 
     payload = {
         "schema_version": SCHEMA_VERSION,
+        "engine_version": str((resolved_snapshot or {}).get("engine_version") or ENGINE_VERSION),
         "available": True,
         "anchor_epoch": int(anchor_epoch),
         "selected": {

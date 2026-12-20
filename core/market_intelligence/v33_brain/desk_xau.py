@@ -15,7 +15,8 @@ from .desk_common import (
     HorizonPrediction, MIN_SIGMA_BPS, PrunedVolNormLGBM,
     PyTorchSequenceRegressor, TabularRidgeModel, call_desk_head_llm, clip,
     compact_relay_summary, ema_series, filter_bars_causal,
-    filter_offers_causal, is_xau_market_open, is_xau_weekend_closed,
+    filter_offers_causal, is_xau_daily_maintenance, is_xau_market_open,
+    is_xau_weekend_closed,
     latest_bar_at, make_horizon_prediction, normalize_bars_collection,
     normalize_macro_events, normalize_news_items, normalize_offer_stream,
     normalize_offers_collection, resample_bars, rolling_max, rolling_mean,
@@ -32,6 +33,7 @@ POD4_MODEL = "XAU_POD4_SESSION_TIME"
 BRAIN_B0_MODEL = "XAU_DESK_BRAIN_B0"
 BRAIN_COMBO_B_MODEL = "XAU_DESK_COMBO_B"
 WEEKEND_CLOSED_MODEL = "XAU_WEEKEND_CLOSED"
+MAINT_BREAK_MODEL = "XAU_MAINT_BREAK"
 
 XAU_SERIES = "XAUUSD"
 PAXG_KEYS = ("BINANCE_PAXG_PUBLIC_API", "PAXG_USD_PROXY")
@@ -121,7 +123,7 @@ XAU_TECH_NAMES = (
     + ["dist_daily_pivot_bps", "dist_london_open_bps"]
     + ["wick_upper_ratio_5m", "wick_lower_ratio_5m", "wick_asymmetry_5m",
        "body_ratio_5m", "range_bps_5m", "tick_count_ratio_30m_6h"]
-    + [f"{p}_{nm}" for nm in ("30m", "2h", "6h", "24h", "72h") for p in ("rv", "parkinson")]
+    + [f"{p}_{nm}_bps" for nm in ("30m", "2h", "6h", "24h", "72h") for p in ("rv", "parkinson")]
     + ["rv_ratio_2h_24h", "rv_ratio_6h_72h", "variance_ratio_60m_5m",
        "variance_ratio_240m_60m", "vol_scale_bps", "sin_hour", "cos_hour"]
 )
@@ -373,26 +375,27 @@ def _paxg_hawkes(st: Mapping[str, np.ndarray] | None, T: int) -> dict[str, float
 
 
 def _intermarket_features(store: Mapping[str, Mapping[str, np.ndarray]] | None, T: int, xau_spot: float) -> dict[str, float]:
-    names = ("dxy_level", "dxy_z24h", "dxy_ret_6h", "us10y_level", "us10y_z24h",
+    names = ("dxy_ret_24h", "dxy_z24h", "dxy_ret_6h", "us10y_chg_24h", "us10y_z24h",
              "us10y_chg_6h", "vix_level", "spx_ret_6h", "silver_ret_6h",
-             "gold_silver_ratio", "comex_basis_bps")
+             "gs_ratio_z24h", "comex_basis_bps")
     out = {k: 0.0 for k in names}
     out["has_intermarket"] = 0.0
+    out["gold_silver_ratio"] = 0.0
     if not store:
         return out
-    vals: dict[str, tuple[float, float, float, float]] = {}
+    vals: dict[str, tuple[float, float, float, float, float]] = {}
 
-    def _get(key: str) -> tuple[float, float, float, float]:
+    def _get(key: str) -> tuple[float, float, float, float, float]:
         arrs = store.get(key)
         if not isinstance(arrs, Mapping):
-            return 0.0, 0.0, 0.0, 0.0
+            return 0.0, 0.0, 0.0, 0.0, 0.0
         avail = np.asarray(arrs.get("avail_epoch", arrs.get("open_epoch", [])), dtype=np.int64)
         close = np.asarray(arrs.get("close", []), dtype=np.float64)
         if len(avail) == 0 or len(avail) != len(close):
-            return 0.0, 0.0, 0.0, 0.0
+            return 0.0, 0.0, 0.0, 0.0, 0.0
         hi = int(np.searchsorted(avail, int(T), side="right"))
         if hi <= 0:
-            return 0.0, 0.0, 0.0, 0.0
+            return 0.0, 0.0, 0.0, 0.0, 0.0
         level = float(close[hi - 1])
         win = close[max(0, hi - 24):hi]
         win = win[np.isfinite(win) & (win > 0)]
@@ -400,25 +403,27 @@ def _intermarket_features(store: Mapping[str, Mapping[str, np.ndarray]] | None, 
         if len(win) >= 5:
             mu, sd = float(np.mean(win)), float(np.std(win))
             z24 = (level - mu) / sd if sd > 1e-9 else 0.0
-        # 6h ago (6 hourly bars)
         lag_idx = hi - 1 - 6
         prev = float(close[lag_idx]) if lag_idx >= 0 and close[lag_idx] > 0 else level
         ret6 = 10000.0 * math.log(level / prev) if level > 0 and prev > 0 else 0.0
-        return level, z24, ret6, float(hi)
+        lag24_idx = hi - 1 - 24
+        prev24 = float(close[lag24_idx]) if lag24_idx >= 0 and close[lag24_idx] > 0 else (float(win[0]) if len(win) else level)
+        ret24 = 10000.0 * math.log(level / prev24) if level > 0 and prev24 > 0 else 0.0
+        return level, z24, ret6, ret24, float(hi)
 
     has_any = False
     for key in ("DXY", "US10Y", "VIX", "SPX", "SILVER", "COMEX_GC"):
         v = _get(key)
         vals[key] = v
-        if v[3] > 0:
+        if v[4] > 0:
             has_any = True
     if not has_any:
         return out
     out["has_intermarket"] = 1.0
-    out["dxy_level"] = vals["DXY"][0]
+    out["dxy_ret_24h"] = clip(vals["DXY"][3], -2000.0, 2000.0) / 50.0
     out["dxy_z24h"] = clip(vals["DXY"][1], -8.0, 8.0)
     out["dxy_ret_6h"] = clip(vals["DXY"][2], -1000.0, 1000.0) / 50.0
-    out["us10y_level"] = vals["US10Y"][0]
+    out["us10y_chg_24h"] = clip(vals["US10Y"][3], -2000.0, 2000.0) / 20.0
     out["us10y_z24h"] = clip(vals["US10Y"][1], -8.0, 8.0)
     out["us10y_chg_6h"] = clip(vals["US10Y"][2], -1000.0, 1000.0) / 20.0
     out["vix_level"] = vals["VIX"][0]
@@ -427,6 +432,7 @@ def _intermarket_features(store: Mapping[str, Mapping[str, np.ndarray]] | None, 
     silver = vals["SILVER"][0]
     if silver > 0 and xau_spot > 0:
         out["gold_silver_ratio"] = xau_spot / silver
+        out["gs_ratio_z24h"] = clip(vals["COMEX_GC"][1] - vals["SILVER"][1], -8.0, 8.0) if vals["COMEX_GC"][4] > 0 else clip(-vals["SILVER"][1], -8.0, 8.0)
     comex = vals["COMEX_GC"][0]
     if comex > 0 and xau_spot > 0:
         out["comex_basis_bps"] = clip((comex / xau_spot - 1.0) * 1e4, -500.0, 500.0)
@@ -449,7 +455,19 @@ def _xau_pod2_features(
         vals.append(v if math.isfinite(v) else 0.0)
 
     p_last, p_ep = _stream_last(paxg, int(T))
-    add("paxg_usd", p_last if math.isfinite(p_last) else 0.0)
+    paxg_z_1h = 0.0
+    if paxg and math.isfinite(p_last) and p_last > 0 and len(paxg.get("epoch_s", [])) >= 3:
+        ep_z = np.asarray(paxg["epoch_s"], dtype=np.int64)
+        px_z = np.asarray(paxg.get("price_usd", paxg.get("price", [])), dtype=np.float64)
+        hi_z = int(np.searchsorted(ep_z, int(T), side="right"))
+        lo_z = int(np.searchsorted(ep_z[:hi_z], int(T) - 3600, side="left"))
+        seg_z = px_z[lo_z:hi_z]
+        seg_z = seg_z[np.isfinite(seg_z) & (seg_z > 0)]
+        if len(seg_z) >= 3:
+            mu_z, sd_z = float(np.mean(seg_z)), float(np.std(seg_z))
+            if sd_z > 1e-9:
+                paxg_z_1h = clip((p_last - mu_z) / sd_z, -6.0, 6.0)
+    add("paxg_z_1h", paxg_z_1h)
     add("paxg_age_sec", min(float(T - p_ep), 100000.0) if p_ep is not None else 100000.0)
     for lag, nm in ((60, "1m"), (300, "5m"), (900, "15m"), (3600, "60m"), (14400, "240m")):
         add(f"paxg_ret_{nm}_bps", _paxg_ret_bps(paxg, int(T), lag))
@@ -468,12 +486,13 @@ def _xau_pod2_features(
         seg = seg[np.isfinite(seg) & (seg > 0)]
         if len(seg) >= 3:
             r = np.diff(np.log(seg)) * 1e4
-            vol60 = float(np.std(r)) if len(r) else 34.8
+            rv_1h = float(np.sqrt(np.sum(r * r))) if len(r) else 34.8
+            vol60 = rv_1h if math.isfinite(rv_1h) and rv_1h > 0 else 34.8
             if len(r) >= 4:
                 rv = float(np.mean(r * r))
                 bv = float(np.sum(np.abs(r[1:]) * np.abs(r[:-1])) * math.pi / 2.0 / max(1, len(r) - 1))
                 jump = clip(1.0 - bv / max(rv, 1e-9), 0.0, 2.0)
-            vol_scale = clip(max(vol60 * math.sqrt(60.0), 12.0), 8.0, 120.0)
+            vol_scale = clip(max(vol60, 12.0), 8.0, 120.0)
         else:
             vol_scale = 34.8
         for W, nm in ((60, "60s"), (300, "300s"), (900, "900s")):
@@ -498,9 +517,9 @@ def _xau_pod2_features(
             add(f"hawkes_paxg_{k}_tau{int(tau)}", hk.get(f"hawkes_paxg_{k}_tau{int(tau)}", 0.0))
     add("weekend_paxg_gap_bps", clip(basis, -200.0, 200.0))
     im = _intermarket_features(intermarket, int(T), xau_spot)
-    for key in ("dxy_level", "dxy_z24h", "dxy_ret_6h", "us10y_level", "us10y_z24h",
+    for key in ("dxy_ret_24h", "dxy_z24h", "dxy_ret_6h", "us10y_chg_24h", "us10y_z24h",
                 "us10y_chg_6h", "vix_level", "spx_ret_6h", "silver_ret_6h",
-                "gold_silver_ratio", "comex_basis_bps", "has_intermarket"):
+                "gs_ratio_z24h", "comex_basis_bps", "has_intermarket"):
         add(key, im.get(key, 0.0))
     arr = np.asarray(vals, dtype=np.float64)
     arr = np.clip(np.where(np.isfinite(arr), arr, 0.0), -1e7, 1e7)
@@ -593,6 +612,8 @@ def _gate_xau_news_item(rec: Mapping[str, Any]) -> dict[str, Any]:
         and (domain == "GLOBAL" or ai_cat in ("FED_MACRO", "EQUITY_MARKETS", "METALS_EXCHANGE", "ENERGY_COMMODITIES", "GOLD_FLOW"))
     )
     yellow = any(k in low for k in _XAU_YELLOW) and not has_rel and not ai_global_keep
+    ai_only_candidate = False
+    ai_tier_boost: str | None = None
     if explicit_kept is not None:
         kept = bool(safe_int(explicit_kept, 0) == 1)
         tier = explicit_tier if explicit_tier in NEWS_TIERS else (NEWS_TIER_L2 if kept else "L0_DROP")
@@ -602,14 +623,21 @@ def _gate_xau_news_item(rec: Mapping[str, Any]) -> dict[str, Any]:
         drop_reason = None if kept else ("DROP_YELLOW" if yellow else "DROP_IRRELEVANT")
         if not kept:
             tier = "L0_DROP"
-        elif any(w in low for w in _XAU_L4_WORDS):
-            tier = NEWS_TIER_L4
-        elif any(w in low for w in _XAU_L3_WORDS) or (ai_ep > 0 and ai_rel == "HIGH"):
-            tier = NEWS_TIER_L3
-        elif any(w in low for w in _XAU_L2_WORDS) or (ai_ep > 0 and ai_rel == "MEDIUM"):
-            tier = NEWS_TIER_L2
         else:
-            tier = NEWS_TIER_L1
+            if not has_rel and ai_global_keep:
+                ai_only_candidate = True
+            if any(w in low for w in _XAU_L4_WORDS):
+                tier = NEWS_TIER_L4
+            elif any(w in low for w in _XAU_L3_WORDS):
+                tier = NEWS_TIER_L3
+            elif any(w in low for w in _XAU_L2_WORDS):
+                tier = NEWS_TIER_L2
+            else:
+                tier = NEWS_TIER_L1
+            if ai_ep > 0 and ai_rel == "HIGH":
+                ai_tier_boost = NEWS_TIER_L3
+            elif ai_ep > 0 and ai_rel == "MEDIUM":
+                ai_tier_boost = NEWS_TIER_L2
     if not kept:
         return {"kept": False, "drop_reason": drop_reason, "tier": "L0_DROP",
                 "effective_pub_epoch": effective, "expiry_epoch": effective,
@@ -620,8 +648,7 @@ def _gate_xau_news_item(rec: Mapping[str, Any]) -> dict[str, Any]:
     else:
         bull = any(w in low for w in _XAU_BULL_WORDS)
         bear = any(w in low for w in _XAU_BEAR_WORDS)
-        dsign = 1.0 if bull and not bear else (-1.0 if bear and not bull else
-                {NEWS_TIER_L4: 1.0, NEWS_TIER_L3: 0.5, NEWS_TIER_L2: -0.2, NEWS_TIER_L1: 0.1}.get(tier, 0.0))
+        dsign = 1.0 if (bull and not bear) else (-1.0 if (bear and not bull) else 0.0)
     denial = any(w in low for w in _XAU_DENIAL)
     if denial:
         dsign = 0.0
@@ -638,6 +665,8 @@ def _gate_xau_news_item(rec: Mapping[str, Any]) -> dict[str, Any]:
         "title": title[:160],
         "source_id": str(rec.get("source_id") or ""),
         "domain": domain,
+        "ai_only_candidate": bool(ai_only_candidate),
+        "ai_tier_boost": ai_tier_boost,
     }
     if ai_ep > 0:
         out_item.update({
@@ -814,13 +843,24 @@ def _xau_news_state_at(
         if age <= 1800:
             novelty = 1
         sign = safe_float(r.get("direction_sign"), 0.0)
+        tier = str(r["tier"])
+        eff_weight = safe_float(r.get("weight"), 0.0)
         ai_ep = safe_int(r.get("ai_analyzed_epoch"), 0)
+        if r.get("ai_only_candidate") and not (0 < ai_ep <= T_int):
+            continue
         if 0 < ai_ep <= T_int:
             ai_ev = str(r.get("ai_event_status") or "").upper()
             ai_rel = str(r.get("ai_relevance") or "").upper()
             if ai_ev in ("DENIED", "CANCELLED") or ai_rel == "NOISE":
                 mult = 0.0
             else:
+                boost_tier = r.get("ai_tier_boost")
+                if boost_tier == NEWS_TIER_L3 and tier in (NEWS_TIER_L1, NEWS_TIER_L2):
+                    tier = NEWS_TIER_L3
+                    eff_weight = max(eff_weight, NEWS_WEIGHT.get(NEWS_TIER_L3, eff_weight))
+                elif boost_tier == NEWS_TIER_L2 and tier == NEWS_TIER_L1:
+                    tier = NEWS_TIER_L2
+                    eff_weight = max(eff_weight, NEWS_WEIGHT.get(NEWS_TIER_L2, eff_weight))
                 ai_dir = str(r.get("ai_xau_direction") or "").upper()
                 ai_mag = float(clip(safe_float(r.get("ai_impact_magnitude"), 0.5), 0.0, 1.0))
                 ai_conf = float(clip(safe_float(r.get("ai_confidence"), 0.6), 0.0, 1.0))
@@ -832,8 +872,7 @@ def _xau_news_state_at(
                     p_up = safe_float(r.get("ai_prob_up"), 0.0)
                     p_dn = safe_float(r.get("ai_prob_down"), 0.0)
                     sign = float(clip((p_up - p_dn) * max(0.5, ai_conf), -1.0, 1.0))
-        b = safe_float(r.get("weight"), 0.0) * decay * boost * mult
-        tier = str(r["tier"])
+        b = eff_weight * decay * boost * mult
         tier_dir[tier] = tier_dir.get(tier, 0.0) + b * sign
         tier_abs[tier] = tier_abs.get(tier, 0.0) + b * abs(sign)
     tape = 0.0
@@ -1227,7 +1266,7 @@ def _xau_resolve_fit_offers(offers: Any, market_store_db: Path | str | None, sin
                 out = {}
                 for code in PAXG_KEYS + ("XAUUSD",):
                     try:
-                        raw = live_feeds.load_recent_offers(code, int(since or 0), until_epoch=until, market_store_db=p, limit=250000)
+                        raw = live_feeds.load_recent_offers(code, int(since or 0), until_epoch=until, market_store_db=p, limit=None)
                         if len(raw.get("epoch_s", [])) > 0:
                             out[code] = normalize_offer_stream(raw, source_code=code)
                     except Exception:
@@ -1270,8 +1309,24 @@ def _xau_resolve_fit_macro(macro: Any, macro_db: Path | str | None, since: int |
     return []
 
 
+def _xau_close_and_age_at(bars: Mapping[str, np.ndarray] | None, target_epoch: int) -> tuple[float, float, int]:
+    if not bars or len(bars.get("bar_epoch", [])) == 0:
+        return float("nan"), 1e9, -1
+    ep = np.asarray(bars["bar_epoch"], dtype=np.int64)
+    idx = int(np.searchsorted(ep, int(target_epoch) - 60, side="right")) - 1
+    if idx < 0:
+        return float("nan"), 1e9, -1
+    px = float(bars["close"][idx])
+    bar_ep = int(ep[idx])
+    age = float(max(0, int(target_epoch) - (bar_ep + 60)))
+    if not (math.isfinite(px) and px > 0):
+        return float("nan"), 1e9, -1
+    return px, age, bar_ep
+
+
 def _xau_resolve_outcomes(outcomes: Any, origins: Sequence[int], spots: Sequence[float],
-                          bars: Mapping[str, np.ndarray] | None) -> np.ndarray:
+                          bars: Mapping[str, np.ndarray] | None,
+                          desk_db: Path | str | None = None) -> np.ndarray:
     origins_arr = np.asarray(origins, dtype=np.int64)
     n = len(origins_arr)
     Y = np.full((n, len(contracts.HORIZONS_MINUTES)), np.nan, dtype=np.float64)
@@ -1284,15 +1339,44 @@ def _xau_resolve_outcomes(outcomes: Any, origins: Sequence[int], spots: Sequence
                     Y[:, hi] = vals
         if np.isfinite(Y).any():
             return Y
+    db_settled: dict[tuple[int, int], float] = {}
+    if desk_db is not None:
+        p = Path(desk_db)
+        if p.exists():
+            try:
+                conn = sqlite3.connect(f"file:{p.resolve()}?mode=ro", uri=True)
+                try:
+                    rows = conn.execute(
+                        "SELECT origin_epoch, horizon_min, actual_return_bps, is_valid "
+                        "FROM settled_outcomes WHERE is_valid = 1 AND actual_return_bps IS NOT NULL"
+                    ).fetchall()
+                    for o_ep, hm, val, valid in rows:
+                        if int(valid or 0) == 1 and val is not None and math.isfinite(float(val)):
+                            db_settled[(int(o_ep), int(hm))] = float(val)
+                finally:
+                    conn.close()
+            except sqlite3.Error:
+                db_settled = {}
     for i, T in enumerate(origins_arr):
-        sp = safe_float(spots[i] if i < len(spots) else 0.0, 0.0)
-        if sp <= 0:
-            sp = _xau_close_at(bars, int(T))
-        if sp <= 0:
-            continue
+        Ti = int(T)
+        sp_in = safe_float(spots[i] if i < len(spots) else 0.0, 0.0)
+        sp0, age0, ep0 = _xau_close_and_age_at(bars, Ti)
+        sp = sp_in if sp_in > 0 else sp0
+        t0_open = is_xau_market_open(Ti)
         for hi, h in enumerate(contracts.HORIZONS_MINUTES):
-            tgt = _xau_close_at(bars, int(T) + int(h) * 60)
-            if tgt > 0:
+            key = (Ti, int(h))
+            if key in db_settled:
+                r = db_settled[key]
+                if math.isfinite(r) and abs(r) <= 1500.0:
+                    Y[i, hi] = r
+                continue
+            T1 = Ti + int(h) * 60
+            if not (t0_open and is_xau_market_open(T1)):
+                continue
+            if not (math.isfinite(sp) and sp > 0 and age0 <= 300.0):
+                continue
+            tgt, age1, ep1 = _xau_close_and_age_at(bars, T1)
+            if math.isfinite(tgt) and tgt > 0 and age1 <= 300.0 and ep1 > ep0:
                 r = 10000.0 * math.log(tgt / sp)
                 if math.isfinite(r) and abs(r) <= 1500.0:
                     Y[i, hi] = r
@@ -1410,7 +1494,7 @@ def _fit_xau_state(
         if n >= 1:
             m_gru = PyTorchSequenceRegressor(
                 backend="gru_attn", seq_channels=SEQ_CHANNELS, tab_dim=int(X1.shape[1]),
-                n_targets=len(gru_hs), seq_len=SEQ_LEN, hidden=20, epochs=4,
+                n_targets=len(gru_hs), seq_len=SEQ_LEN, hidden=20, epochs=8,
                 batch_size=128, seed=43,
             )
             m_gru.fit(seq1, X1, Y[:, gru_hs])
@@ -1444,6 +1528,11 @@ def _fit_xau_state(
             pod2_names = list(nm2)
         pod2_diags.append(diag2)
     X2 = np.vstack(x2_rows) if x2_rows else np.zeros((0, len(pod2_names)), dtype=np.float64)
+    age_col = pod2_names.index("paxg_age_sec") if "paxg_age_sec" in pod2_names else -1
+    inter_cols = [idx for idx, nm in enumerate(pod2_names) if not nm.startswith("paxg_") and nm != "vol_scale_bps"]
+    has_paxg = (X2[:, age_col] < 7200.0) if (X2.ndim == 2 and X2.shape[0] == n and age_col >= 0) else np.zeros(n, dtype=bool)
+    has_inter = np.any(np.abs(X2[:, inter_cols]) > 1e-9, axis=1) if (X2.ndim == 2 and X2.shape[0] == n and inter_cols) else np.zeros(n, dtype=bool)
+    p2_active_mask = (has_paxg | has_inter) if (X2.ndim == 2 and X2.shape[0] == n) else np.ones(n, dtype=bool)
     p2_models: list[dict[str, Any]] = []
     p2_zq10: list[float] = []
     p2_zq90: list[float] = []
@@ -1456,9 +1545,18 @@ def _fit_xau_state(
         valid = np.isfinite(Y[:, hi])
         if int(valid.sum()) >= 2 and X2.shape[0] == n:
             mod2 = PrunedVolNormLGBM(top_k=24, n_estimators=60, seed=43)
-            mod2.fit(X2[valid], Y[valid, hi], vol=vh[valid])
+            mod2.fit(X2[valid], Y[valid, hi], vol=vh[valid], row_mask=p2_active_mask[valid])
             pred2 = mod2.predict_bps(X2, vh) if X2.shape[1] else np.zeros(n)
-            zres = (Y[valid, hi] - pred2[valid]) / np.maximum(vh[valid], 1e-6)
+            v_idx = np.where(valid)[0]
+            if len(v_idx) >= 60:
+                cut_p2 = int(len(v_idx) * 0.70)
+                tr_i, va_i = v_idx[:cut_p2], v_idx[cut_p2:]
+                m_oof2 = PrunedVolNormLGBM(top_k=24, n_estimators=60, seed=43)
+                m_oof2.fit(X2[tr_i], Y[tr_i, hi], vol=vh[tr_i], row_mask=p2_active_mask[tr_i])
+                p_va2 = m_oof2.predict_bps(X2[va_i], vh[va_i])
+                zres = (Y[va_i, hi] - p_va2) / np.maximum(vh[va_i], 1e-6)
+            else:
+                zres = (Y[valid, hi] - pred2[valid]) / np.maximum(vh[valid], 1e-6)
             if len(zres) >= 5:
                 z10, z90 = float(np.quantile(zres, 0.10)), float(np.quantile(zres, 0.90))
             else:
@@ -1483,6 +1581,12 @@ def _fit_xau_state(
         x3_rows.append(st3["feature_vector"])
         news_states.append(st3)
     X3 = np.vstack(x3_rows) if x3_rows else np.zeros((0, 12), dtype=np.float64)
+    p3_active_mask = np.asarray(
+        [(int(s.get("active_count", 0)) > 0 or int(s.get("macro_active_count", 0)) > 0) for s in news_states],
+        dtype=bool,
+    ) if len(news_states) == n else np.zeros(n, dtype=bool)
+    p3_nonneg = (0, 1, 2, 3, 8)
+    p3_zero = (4, 5, 6, 7, 9, 10, 11)
     p3_models: list[dict[str, Any]] = []
     p3_resid_q10: list[float] = []
     p3_resid_q90: list[float] = []
@@ -1491,13 +1595,22 @@ def _fit_xau_state(
     p3_sigma = np.full((n, k_h), MIN_SIGMA_BPS, dtype=np.float64)
     for hi, h in enumerate(horizons):
         valid = np.isfinite(Y[:, hi])
-        if int(valid.sum()) >= 2 and X3.shape[0] == n:
-            mod3 = TabularRidgeModel(alpha=60.0, fit_intercept=False, zero_row_preserve=True)
-            mod3.fit(X3[valid], Y[valid, hi])
+        fit_mask = valid & p3_active_mask
+        if int(fit_mask.sum()) < 8:
+            fit_mask = valid
+        if int(fit_mask.sum()) >= 2 and X3.shape[0] == n:
+            mod3 = TabularRidgeModel(
+                alpha=500.0, fit_intercept=False, clip_scale=2.5, zero_row_preserve=True,
+                nonneg_indices=p3_nonneg, zero_indices=p3_zero,
+            )
+            mod3.fit(X3[fit_mask], Y[fit_mask, hi])
             pred3 = mod3.predict(X3)
-            resid = Y[valid, hi] - pred3[valid]
+            resid = Y[fit_mask, hi] - pred3[fit_mask]
         else:
-            mod3 = TabularRidgeModel(alpha=60.0, fit_intercept=False, zero_row_preserve=True)
+            mod3 = TabularRidgeModel(
+                alpha=500.0, fit_intercept=False, clip_scale=2.5, zero_row_preserve=True,
+                nonneg_indices=p3_nonneg, zero_indices=p3_zero,
+            )
             mod3.fit(np.zeros((1, X3.shape[1] if X3.ndim == 2 else 12)), np.zeros(1))
             pred3 = np.zeros(n)
             resid = np.asarray([], dtype=np.float64)
@@ -1513,11 +1626,77 @@ def _fit_xau_state(
         p3_pred[:, hi] = pred3
         p3_sigma[:, hi] = float(base_sig)
 
-    # ---------------- Pod 4: session / clock-regime prior + interactions ----
+    # ---------------- Chronological expanding OOF for Pod 4 & Pod 5 (B0) ----
     clocks = [_xau_clock_features(int(T)) for T in origins]
     sessions = [c["session_phase"] for c in clocks]
     regimes = [c["clock_regime"] for c in clocks]
     weekdays = [int(c["utc_weekday"]) for c in clocks]
+    p2_sigma = np.maximum(
+        MIN_SIGMA_BPS,
+        (np.asarray(p2_zq90) - np.asarray(p2_zq10))[None, :] / 2.5631 * p2_vol,
+    ) if k_h else np.zeros((n, 0))
+
+    oof_p1 = p1_pred.copy()
+    oof_p1_sig = p1_sigma.copy()
+    oof_p2 = p2_pred.copy()
+    oof_p2_sig = p2_sigma.copy()
+    oof_p3 = p3_pred.copy()
+    oof_mask = np.zeros(n, dtype=bool)
+    if n >= 240:
+        oof_blocks = [(int(n * 0.35), int(n * 0.55)), (int(n * 0.55), int(n * 0.78)), (int(n * 0.78), n)]
+    elif n >= 160:
+        oof_blocks = [(int(n * 0.50), int(n * 0.75)), (int(n * 0.75), n)]
+    elif n >= 80:
+        oof_blocks = [(int(n * 0.60), n)]
+    else:
+        oof_blocks = []
+    for b_tr, b_va in oof_blocks:
+        if b_tr < 24 or b_va <= b_tr:
+            continue
+        oof_mask[b_tr:b_va] = True
+        try:
+            g_b = PyTorchSequenceRegressor(
+                backend="gru_attn", seq_channels=SEQ_CHANNELS, tab_dim=int(X1.shape[1]),
+                n_targets=len(gru_hs), seq_len=SEQ_LEN, hidden=20, epochs=4,
+                batch_size=128, seed=43,
+            )
+            g_b.fit(seq1[:b_tr], X1[:b_tr], Y[:b_tr, gru_hs])
+            pq_b = g_b.predict_quantiles(seq1[b_tr:b_va], X1[b_tr:b_va])
+            for j, hi in enumerate(gru_hs):
+                oof_p1[b_tr:b_va, hi] = np.clip(pq_b[:, j, 1], pq_b[:, j, 0], pq_b[:, j, 2])
+                oof_p1_sig[b_tr:b_va, hi] = np.maximum(MIN_SIGMA_BPS, (pq_b[:, j, 2] - pq_b[:, j, 0]) / 2.5631)
+        except Exception:
+            pass
+        for hi, h in enumerate(horizons):
+            floor_h, cap_h = {30: (8.0, 90.0), 60: (10.0, 110.0), 120: (15.0, 170.0), 240: (20.0, 200.0)}.get(int(h), (8.0, 120.0))
+            v_tr = np.isfinite(Y[:b_tr, hi])
+            if h in (30, 120) and int(v_tr.sum()) >= 5:
+                vh_tr = np.clip(vol_scale[:b_tr] * math.sqrt(float(h) / 60.0), floor_h, cap_h)
+                vh_va = np.clip(vol_scale[b_tr:b_va] * math.sqrt(float(h) / 60.0), floor_h, cap_h)
+                D_tr = _xau_momrev_design(X1[:b_tr], vh_tr)
+                D_va = _xau_momrev_design(X1[b_tr:b_va], vh_va)
+                zl, zh = np.percentile(Y[:b_tr, hi][v_tr] / vh_tr[v_tr], [1.0, 99.0])
+                zw = np.clip(Y[:b_tr, hi][v_tr] / vh_tr[v_tr], zl, zh)
+                cf = _huber_no_intercept_fit(D_tr[v_tr], zw)
+                oof_p1[b_tr:b_va, hi] = np.clip(D_va @ cf, -5.0, 5.0) * vh_va
+            if int(v_tr.sum()) >= 16 and X2.shape[0] == n:
+                vh2_all = np.clip(vol2_scale * math.sqrt(float(h) / 60.0), floor_h, cap_h)
+                m2_b = PrunedVolNormLGBM(top_k=24, n_estimators=60, seed=43)
+                m2_b.fit(X2[:b_tr][v_tr], Y[:b_tr, hi][v_tr], vol=vh2_all[:b_tr][v_tr], row_mask=p2_active_mask[:b_tr][v_tr])
+                oof_p2[b_tr:b_va, hi] = m2_b.predict_bps(X2[b_tr:b_va], vh2_all[b_tr:b_va])
+            fm3 = v_tr & p3_active_mask[:b_tr]
+            if int(fm3.sum()) < 8:
+                fm3 = v_tr
+            if int(fm3.sum()) >= 2 and X3.shape[0] == n:
+                m3_b = TabularRidgeModel(
+                    alpha=500.0, fit_intercept=False, clip_scale=2.5, zero_row_preserve=True,
+                    nonneg_indices=p3_nonneg, zero_indices=p3_zero,
+                )
+                m3_b.fit(X3[:b_tr][fm3], Y[:b_tr, hi][fm3])
+                oof_p3[b_tr:b_va, hi] = m3_b.predict(X3[b_tr:b_va])
+    meta_idx = np.where(oof_mask)[0] if int(oof_mask.sum()) >= 20 else np.arange(n)
+
+    # ---------------- Pod 4: session / clock-regime prior + interactions ----
     p4_prior_states: list[dict[str, Any]] = []
     p4_inter_states: list[dict[str, Any]] = []
     p4_resid_q10: list[float] = []
@@ -1543,15 +1722,20 @@ def _fit_xau_state(
         X4 = np.vstack([
             _xau_pod4_interaction_features(
                 pouts[i]["prior_bps"], pouts[i]["vol_mult"],
-                float(p1_pred[i, hi]), float(p2_pred[i, hi]),
+                float(oof_p1[i, hi]), float(oof_p2[i, hi]),
                 sessions[i], regimes[i],
             ) for i in range(n)
         ]) if n else np.zeros((0, 24), dtype=np.float64)
-        inter = B0HuberCombiner(alpha=100.0, epsilon=1.35)
-        if int(valid.sum()) >= 5 and n:
-            inter.fit(X4[valid], Y[valid, hi])
+        X4_fit_mask = np.zeros(n, dtype=bool)
+        X4_fit_mask[meta_idx] = True
+        X4_fit_mask &= valid
+        if int(X4_fit_mask.sum()) < 8:
+            X4_fit_mask = valid
+        inter = B0HuberCombiner(alpha=150.0, epsilon=1.35)
+        if int(X4_fit_mask.sum()) >= 5 and n:
+            inter.fit(X4[X4_fit_mask], Y[X4_fit_mask, hi])
             pred4 = inter.predict(X4)
-            resid = Y[valid, hi] - pred4[valid]
+            resid = Y[X4_fit_mask, hi] - pred4[X4_fit_mask]
         else:
             inter.fit(np.zeros((1, X4.shape[1] if X4.ndim == 2 else 1)), np.zeros(1))
             pred4 = np.asarray([pouts[i]["prior_bps"] for i in range(n)], dtype=np.float64)
@@ -1570,24 +1754,39 @@ def _fit_xau_state(
         p4_sigma[:, hi] = np.maximum(MIN_SIGMA_BPS, sig4 * p4_vol_mult[:, hi])
 
     # ---------------- Pod 5: B0 Huber combiner + conformal bands ------------
-    p2_sigma = np.maximum(
-        MIN_SIGMA_BPS,
-        (np.asarray(p2_zq90) - np.asarray(p2_zq10))[None, :] / 2.5631 * p2_vol,
-    ) if k_h else np.zeros((n, 0))
     p5_models: list[dict[str, Any]] = []
     p5_conformal: list[dict[str, Any]] = []
     for hi, h in enumerate(horizons):
+        valid = np.isfinite(Y[:, hi])
+        oof_valid_idx = np.intersect1d(meta_idx, np.where(valid)[0])
+        if len(oof_valid_idx) >= 10:
+            inv_m = np.zeros(4, dtype=np.float64)
+            hit_m = np.zeros(4, dtype=np.float64)
+            y_m = Y[oof_valid_idx, hi]
+            for pk, pmat in enumerate((oof_p1, oof_p2, oof_p3, p4_pred)):
+                pm = pmat[oof_valid_idx, hi]
+                inv_m[pk] = 1.0 / max(float(np.mean(np.abs(pm - y_m))), 1.0)
+                dm = np.abs(pm) >= 10.0
+                nd = int(dm.sum())
+                if nd >= 10:
+                    hr = float(np.mean(np.sign(pm[dm]) == np.sign(y_m[dm])))
+                    shr = (nd * hr + 20.0 * 0.5) / (nd + 20.0)
+                    hit_m[pk] = max(0.0, shr - 0.5)
+            w_oof = (inv_m / inv_m.sum()).tolist() if inv_m.sum() > 1e-9 else [0.25] * 4
+            hw_oof = (hit_m / hit_m.sum()).tolist() if hit_m.sum() > 1e-9 else [0.0] * 4
+        else:
+            w_oof, hw_oof = [0.25] * 4, [0.0] * 4
         rows: list[np.ndarray] = []
         for i in range(n):
             p2diag = pod2_diags[i] if i < len(pod2_diags) else {}
             nstate = news_states[i] if i < len(news_states) else {}
             macro = nstate.get("macro") or {}
             pods_i = {
-                "pod1": {"pred_bps": float(p1_pred[i, hi]), "sigma_bps": float(p1_sigma[i, hi]),
-                         "confidence": float(1.0 - math.exp(-abs(float(p1_pred[i, hi])) / max(MIN_SIGMA_BPS, float(p1_sigma[i, hi]))))},
-                "pod2": {"pred_bps": float(p2_pred[i, hi]), "sigma_bps": float(p2_sigma[i, hi]),
+                "pod1": {"pred_bps": float(oof_p1[i, hi]), "sigma_bps": float(oof_p1_sig[i, hi]),
+                         "confidence": float(1.0 - math.exp(-abs(float(oof_p1[i, hi])) / max(MIN_SIGMA_BPS, float(oof_p1_sig[i, hi]))))},
+                "pod2": {"pred_bps": float(oof_p2[i, hi]), "sigma_bps": float(oof_p2_sig[i, hi]),
                          "payload": p2diag},
-                "pod3": {"pred_bps": float(p3_pred[i, hi]), "sigma_bps": float(p3_baseline_sigma[hi]),
+                "pod3": {"pred_bps": float(oof_p3[i, hi]), "sigma_bps": float(p3_baseline_sigma[hi]),
                          "active_count": int(nstate.get("active_count", 0)),
                          "tier_dir": nstate.get("tier_dir", {}),
                          "macro_impulse_bps": safe_float(nstate.get("macro_impulse_bps", 0.0)),
@@ -1595,41 +1794,58 @@ def _fit_xau_state(
                 "pod4": {"pred_bps": float(p4_pred[i, hi]), "sigma_bps": float(p4_sigma[i, hi]),
                          "vol_mult": float(p4_vol_mult[i, hi]), "prior_bps": float(p4_prior_bps[i, hi])},
             }
-            rows.append(_xau_b0_features(pods_i, clocks[i], [0.25] * 4, [0.0] * 4))
+            rows.append(_xau_b0_features(pods_i, clocks[i], w_oof, hw_oof))
         X5 = np.vstack(rows) if rows else np.zeros((0, len(XAU_B0_FEATURE_NAMES)), dtype=np.float64)
-        valid = np.isfinite(Y[:, hi])
-        m5 = B0HuberCombiner(alpha=200.0, epsilon=1.35)
-        if int(valid.sum()) >= 5 and n:
-            m5.fit(X5[valid], Y[valid, hi])
-            pred_raw = m5.predict(X5)
-        else:
-            m5.fit(np.zeros((1, X5.shape[1] if X5.ndim == 2 else 1)), np.zeros(1))
-            pred_raw = np.zeros(n, dtype=np.float64)
         ev = np.maximum(MIN_SIGMA_BPS, p4_sigma[:, hi] if n else np.asarray([]))
         max_abs = CLAMP_VOL_MULT * ev
-        pred_clamped = np.clip(pred_raw, -max_abs, max_abs) if n else np.zeros(0)
-        resid = Y[:, hi] - pred_clamped
-        ok_r = np.isfinite(resid) & np.isfinite(ev)
-        if n:
-            q10, q50, q90, sig = vol_stratified_conformal(
-                resid[ok_r] if np.any(ok_r) else np.asarray([-30.0, 30.0]),
-                ev[ok_r] if np.any(ok_r) else np.asarray([15.0, 15.0]),
-                p4_vol_mult[ok_r, hi] if np.any(ok_r) else np.asarray([1.0, 1.0]),
-                pred_clamped, ev, p4_vol_mult[:, hi],
-            )
+        fit5_idx = oof_valid_idx if len(oof_valid_idx) >= 20 else np.where(valid)[0]
+        m5 = B0HuberCombiner(alpha=250.0, epsilon=1.35)
+        if len(fit5_idx) >= 5 and n:
+            m5.fit(X5[fit5_idx], Y[fit5_idx, hi])
+            if len(fit5_idx) >= 80:
+                c1 = int(len(fit5_idx) * 0.40)
+                c2 = int(len(fit5_idx) * 0.70)
+                m5_a = B0HuberCombiner(alpha=250.0, epsilon=1.35).fit(
+                    X5[fit5_idx[:c1]], Y[fit5_idx[:c1], hi]
+                )
+                m5_b = B0HuberCombiner(alpha=250.0, epsilon=1.35).fit(
+                    X5[fit5_idx[:c2]], Y[fit5_idx[:c2], hi]
+                )
+                idx_a = fit5_idx[c1:c2]
+                idx_b = fit5_idx[c2:]
+                p_a = np.clip(m5_a.predict(X5[idx_a]), -max_abs[idx_a], max_abs[idx_a])
+                p_b = np.clip(m5_b.predict(X5[idx_b]), -max_abs[idx_b], max_abs[idx_b])
+                cal_idx = np.concatenate([idx_a, idx_b])
+                p_cal = np.concatenate([p_a, p_b])
+                resid_cal = Y[cal_idx, hi] - p_cal
+                ev_cal = ev[cal_idx]
+                vm_cal = p4_vol_mult[cal_idx, hi]
+            elif len(fit5_idx) >= 40:
+                cut5 = int(len(fit5_idx) * 0.65)
+                m5_cal = B0HuberCombiner(alpha=250.0, epsilon=1.35).fit(
+                    X5[fit5_idx[:cut5]], Y[fit5_idx[:cut5], hi]
+                )
+                cal_idx = fit5_idx[cut5:]
+                p_cal = np.clip(m5_cal.predict(X5[cal_idx]), -max_abs[cal_idx], max_abs[cal_idx])
+                resid_cal = Y[cal_idx, hi] - p_cal
+                ev_cal = ev[cal_idx]
+                vm_cal = p4_vol_mult[cal_idx, hi]
+            else:
+                p_cal = np.clip(m5.predict(X5[fit5_idx]), -max_abs[fit5_idx], max_abs[fit5_idx])
+                resid_cal = Y[fit5_idx, hi] - p_cal
+                ev_cal = ev[fit5_idx]
+                vm_cal = p4_vol_mult[fit5_idx, hi]
         else:
-            q10 = q50 = q90 = sig = np.zeros(0)
-        q10 = np.clip(q10, -3.5 * ev, 3.5 * ev)
-        q90 = np.clip(q90, -3.5 * ev, 3.5 * ev)
-        q50 = np.clip(q50, q10, q90)
-        q10 = np.minimum(q10, q50)
-        q90 = np.maximum(q90, q50)
-        sig = np.maximum(MIN_SIGMA_BPS, (q90 - q10) / 2.5631)
+            m5.fit(np.zeros((1, X5.shape[1] if X5.ndim == 2 else 1)), np.zeros(1))
+            resid_cal = np.asarray([-30.0, 30.0], dtype=np.float64)
+            ev_cal = np.asarray([15.0, 15.0], dtype=np.float64)
+            vm_cal = np.asarray([1.0, 1.0], dtype=np.float64)
+        ok_r = np.isfinite(resid_cal) & np.isfinite(ev_cal)
         p5_models.append(m5.to_state())
         p5_conformal.append({
-            "resid": [float(v) for v in (resid[ok_r] if np.any(ok_r) else np.asarray([-30.0, 30.0]))],
-            "vol": [float(v) for v in (ev[ok_r] if np.any(ok_r) else np.asarray([15.0, 15.0]))],
-            "vm": [float(v) for v in (p4_vol_mult[ok_r, hi] if np.any(ok_r) else np.asarray([1.0, 1.0]))],
+            "resid": [float(v) for v in (resid_cal[ok_r] if np.any(ok_r) else np.asarray([-30.0, 30.0]))],
+            "vol": [float(v) for v in (ev_cal[ok_r] if np.any(ok_r) else np.asarray([15.0, 15.0]))],
+            "vm": [float(v) for v in (vm_cal[ok_r] if np.any(ok_r) else np.asarray([1.0, 1.0]))],
         })
 
     state = {
@@ -1663,7 +1879,9 @@ def _fit_xau_state(
         "last_spot": float(spots[-1]) if len(spots) else 0.0,
         "desk_db": desk_db,
         "meta": {
+            "engine_version": contracts.ENGINE_VERSION,
             "n_origins_train": int(n),
+            "n_oof_meta_rows": int(len(meta_idx)),
             "n_pod2_features": int(X2.shape[1]) if X2.ndim == 2 else 0,
             "n_pod1_features": int(X1.shape[1]) if X1.ndim == 2 else 0,
             "n_news_kept": int(len(kept_news)),
@@ -2033,15 +2251,21 @@ def _predict_xau(
     split = split_tag_for_epoch(T_int)
 
     # ---- Strict XAU market-clock invariant: ZERO work / ZERO LLM when closed
-    if not is_xau_market_open(T_int):
+    wknd_closed = is_xau_weekend_closed(T_int)
+    maint_closed = (not wknd_closed) and is_xau_daily_maintenance(T_int)
+    if wknd_closed or maint_closed:
         spot = _xau_weekend_spot(T_int, state, live_data)
-        weekend_vals = [{
+        closed_model = WEEKEND_CLOSED_MODEL if wknd_closed else MAINT_BREAK_MODEL
+        closed_tag = "WEEKEND_CLOSED" if wknd_closed else "MAINT_BREAK"
+        wknd_flag = 1 if wknd_closed else 0
+        closed_vals = [{
             "pred_bps": 0.0, "q10_bps": 0.0, "q50_bps": 0.0, "q90_bps": 0.0,
-            "sigma_bps": 0.0, "confidence": 0.0, "regime_tag": "WEEKEND_CLOSED",
-            "payload": {"model_family": WEEKEND_CLOSED_MODEL, "is_weekend_closed": 1},
+            "sigma_bps": 0.0, "confidence": 0.0, "regime_tag": closed_tag,
+            "payload": {"model_family": closed_model, "is_weekend_closed": wknd_flag,
+                        "is_daily_maintenance": 1 if maint_closed else 0},
         } for _ in horizons]
         preds, rows = _xau_make_rows(
-            weekend_vals, WEEKEND_CLOSED_MODEL, horizons, T_int, spot, is_weekend_closed=1,
+            closed_vals, closed_model, horizons, T_int, spot, is_weekend_closed=wknd_flag,
         )
         pod_tables = {
             "pod1_tech_signals": list(rows),
@@ -2053,23 +2277,24 @@ def _predict_xau(
         for h, hp in preds.items():
             relay[str(h)] = compact_relay_summary(
                 desk_key=DESK_KEY, origin_epoch=T_int, split_tag=split, horizon_min=h,
-                tier="WEEKEND_CLOSED", desk_model_name=WEEKEND_CLOSED_MODEL,
+                tier=closed_tag, desk_model_name=closed_model,
                 expires_epoch=hp.expires_epoch, ttl_sec=hp.ttl_sec,
                 pred_bps=0.0, sigma_bps=0.0, direction="FLAT", confidence=0.0,
                 q10_bps=0.0, q50_bps=0.0, q90_bps=0.0,
-                is_weekend_closed=1, news_active=0, macro_active=0,
+                is_weekend_closed=wknd_flag, news_active=0, macro_active=0,
             )
         result = DeskTickResult(
             desk_key=DESK_KEY, origin_epoch=T_int, split_tag=split, spot_price=spot,
-            is_weekend_closed=1, pod_signals=pod_tables,
+            is_weekend_closed=wknd_flag, pod_signals=pod_tables,
             desk_brain_signals=list(rows), predictions=preds,
             relay_summary=relay,
             meta={
-                "llm": {"used": False, "tier": "WEEKEND_CLOSED", "error": None,
+                "llm": {"used": False, "tier": closed_tag, "error": None,
                         "llm_calls": 0, "spend_usd_today": 0.0, "budget_exceeded": False},
-                "weekend_closed": True,
+                "weekend_closed": bool(wknd_closed),
+                "maintenance_break": bool(maint_closed),
                 "combo_b_rows": 0,
-                "clock": {"weekend_closed": True},
+                "clock": {"weekend_closed": bool(wknd_closed), "maintenance_break": bool(maint_closed)},
             },
         )
         return result.to_dict()
@@ -2141,7 +2366,8 @@ def _predict_xau(
             desk_key=DESK_KEY, origin_epoch=T_int, spot_price=spot, horizon_min=h,
             model_name=BRAIN_B0_MODEL, pred_bps=pred5, sigma_bps=sig5,
             q10_bps=q10, q50_bps=q50, q90_bps=q90, payload=payload,
-            regime_tag="B0_NUMERIC", confidence=1.0,
+            regime_tag="B0_NUMERIC",
+            confidence=confidence_from_q_xau(p10=q10, p90=q90, pred=pred5),
         )
         b0_predictions[h] = hp
         b0_rows.append(hp.to_row(DESK_KEY))
@@ -2162,9 +2388,13 @@ def _predict_xau(
         "pod_anchor": {
             str(h): {
                 "pod1": round(pod1_vals[hi]["pred_bps"], 3),
+                "pod1_sig": round(pod1_vals[hi]["sigma_bps"], 3),
                 "pod2": round(pod2_vals[hi]["pred_bps"], 3),
+                "pod2_sig": round(pod2_vals[hi]["sigma_bps"], 3),
                 "pod3": round(pod3_vals[hi]["pred_bps"], 3),
+                "pod3_sig": round(pod3_vals[hi]["sigma_bps"], 3),
                 "pod4": round(pod4_vals[hi]["pred_bps"], 3),
+                "pod4_sig": round(pod4_vals[hi]["sigma_bps"], 3),
             } for hi, h in enumerate(horizons)
         },
         "intermarket_snapshot": {
@@ -2209,22 +2439,27 @@ def _predict_xau(
             lp = llm_preds.get(str(h))
             if not isinstance(lp, Mapping):
                 continue
+            lp_q10 = safe_float(lp.get("q10_bps"), 0.0)
+            lp_q90 = safe_float(lp.get("q90_bps"), 0.0)
+            lp_pred = safe_float(lp.get("pred_bps"), 0.0)
             hp2 = make_horizon_prediction(
                 desk_key=DESK_KEY, origin_epoch=T_int, spot_price=spot, horizon_min=h,
-                model_name=BRAIN_COMBO_B_MODEL, pred_bps=safe_float(lp.get("pred_bps"), 0.0),
+                model_name=BRAIN_COMBO_B_MODEL, pred_bps=lp_pred,
                 sigma_bps=safe_float(lp.get("sigma_bps"), MIN_SIGMA_BPS),
-                q10_bps=safe_float(lp.get("q10_bps"), 0.0),
-                q50_bps=safe_float(lp.get("q50_bps"), 0.0),
-                q90_bps=safe_float(lp.get("q90_bps"), 0.0),
+                q10_bps=lp_q10,
+                q50_bps=safe_float(lp.get("q50_bps"), lp_pred),
+                q90_bps=lp_q90,
                 payload={
                     "model_family": BRAIN_COMBO_B_MODEL,
                     "llm_used": True, "llm_model": llm_out.get("model_id"),
                     "adj_bps": round(safe_float(lp.get("adj_bps")), 4),
+                    "veto_neutral": bool(lp.get("veto_neutral", False)),
                     "clamp_activated": bool(llm_out.get("clamp_activated")),
                     "confidence_mult": safe_float(llm_out.get("confidence_mult"), 1.0),
                     "reason_fa": llm_out.get("reason_fa") or "",
                 },
-                regime_tag="DESK_HEAD_LIVE", confidence=1.0,
+                regime_tag="DESK_HEAD_LIVE",
+                confidence=confidence_from_q_xau(p10=lp_q10, p90=lp_q90, pred=lp_pred),
             )
             combo_preds[h] = hp2
             desk_rows.append(hp2.to_row(DESK_KEY))
@@ -2352,7 +2587,7 @@ class XauDeskEngine:
             )
         ], dtype=np.float64)
         spots_arr = np.where(np.isfinite(spots_arr) & (spots_arr > 0), spots_arr, 0.0)
-        Y = _xau_resolve_outcomes(outcomes, origins_arr, spots_arr, bar_main)
+        Y = _xau_resolve_outcomes(outcomes, origins_arr, spots_arr, bar_main, desk_db=desk_db)
         state = _fit_xau_state(
             origins_arr, spots_arr, Y, bar_coll, offer_coll, news_items,
             macro_events, intermarket=inter,

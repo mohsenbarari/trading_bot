@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 SCHEMA_VERSION = "v33_brain_v1"
+ENGINE_VERSION = "3.3.1"
 
 V33_DATA_DIR = Path("/srv/trading-bot/market-data/v33-brain")
 DEFAULT_POD_OUTPUT_DIR = V33_DATA_DIR
