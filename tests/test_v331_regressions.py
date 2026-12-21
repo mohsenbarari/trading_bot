@@ -46,8 +46,8 @@ def _mk_bars(start_ep: int, n_min: int, base: float, step: float = 0.0002) -> di
     }
 
 
-def test_engine_version_is_331():
-    assert contracts.ENGINE_VERSION == "3.3.1"
+def test_engine_version_is_340():
+    assert contracts.ENGINE_VERSION == "3.4.0"
     assert contracts.SCHEMA_VERSION == "v33_brain_v1"
 
 
@@ -169,11 +169,22 @@ def test_apply_llm_response_veto_and_cm_direction():
 
 
 def test_xau_weekend_vs_daily_maintenance():
-    # Wed 2026-12-16 21:30 UTC -> daily maintenance, NOT weekend.
-    t_maint = int(datetime(2026, 12, 16, 21, 30, tzinfo=timezone.utc).timestamp())
-    assert desk_common.is_xau_weekend_closed(t_maint) is False
-    assert desk_common.is_xau_daily_maintenance(t_maint) is True
-    assert desk_common.is_xau_market_open(t_maint) is False
+    # Winter EST (UTC-5): Wed 2026-12-16 21:30 UTC = 16:30 ET (OPEN), 22:30 UTC = 17:30 ET (MAINT).
+    t_open_winter = int(datetime(2026, 12, 16, 21, 30, tzinfo=timezone.utc).timestamp())
+    assert desk_common.is_xau_weekend_closed(t_open_winter) is False
+    assert desk_common.is_xau_daily_maintenance(t_open_winter) is False
+    assert desk_common.is_xau_market_open(t_open_winter) is True
+
+    t_maint_winter = int(datetime(2026, 12, 16, 22, 30, tzinfo=timezone.utc).timestamp())
+    assert desk_common.is_xau_weekend_closed(t_maint_winter) is False
+    assert desk_common.is_xau_daily_maintenance(t_maint_winter) is True
+    assert desk_common.is_xau_market_open(t_maint_winter) is False
+
+    # Summer EDT (UTC-4): Wed 2026-07-15 21:30 UTC = 17:30 ET (MAINT).
+    t_maint_summer = int(datetime(2026, 7, 15, 21, 30, tzinfo=timezone.utc).timestamp())
+    assert desk_common.is_xau_weekend_closed(t_maint_summer) is False
+    assert desk_common.is_xau_daily_maintenance(t_maint_summer) is True
+    assert desk_common.is_xau_market_open(t_maint_summer) is False
 
     # Sat 2026-12-19 12:00 UTC -> true weekend closed.
     t_wknd = int(datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc).timestamp())

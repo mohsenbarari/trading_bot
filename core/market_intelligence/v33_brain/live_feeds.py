@@ -809,6 +809,9 @@ def _fetch_yahoo_symbol(sym: str) -> dict[str, np.ndarray]:
         ts[:n], op[:n], hi[:n], lo[:n], cl[:n], vo[:n]
     )
     vol = np.where(np.isfinite(vo), vo, 0.0)
+    import time
+
+    now_ep = int(time.time())
     mask = (
         np.isfinite(op)
         & np.isfinite(hi)
@@ -816,6 +819,7 @@ def _fetch_yahoo_symbol(sym: str) -> dict[str, np.ndarray]:
         & np.isfinite(cl)
         & (cl > 0.0)
         & (ts > 0)
+        & ((ts + 3600) <= now_ep)
     )
     ts = ts[mask].astype(np.int64)
     op, hi, lo, cl, vol = op[mask], hi[mask], lo[mask], cl[mask], vol[mask]
@@ -868,19 +872,25 @@ def _yahoo_store_is_stale(
         mtime = int(path.stat().st_mtime)
     except OSError:
         return True
-    latest = 0
+    latest_vals: list[int] = []
     for key in YAHOO_KEYS:
         arr = store.get(key, {}).get("avail_epoch")
-        if arr is not None and len(arr) > 0:
-            latest = max(latest, int(np.max(arr)))
+        if arr is None or len(arr) == 0:
+            return True
+        latest_vals.append(int(np.max(arr)))
+    if not latest_vals:
+        return True
+    latest = min(latest_vals)
     if latest <= 0:
         return True
     if now_ep - mtime > age:
         return True
     # Avoid 15-min weekend re-fetch loops when Yahoo stops emitting bars.
-    dt = datetime.fromtimestamp(now_ep, tz=timezone.utc)
-    wd = dt.weekday()
-    is_weekend = (wd == 5) or (wd == 4 and dt.hour >= 21) or (wd == 6 and dt.hour < 22)
+    from zoneinfo import ZoneInfo
+
+    et = datetime.fromtimestamp(now_ep, tz=ZoneInfo("America/New_York"))
+    wd = et.weekday()
+    is_weekend = (wd == 5) or (wd == 4 and et.hour >= 17) or (wd == 6 and et.hour < 18)
     if (
         not is_weekend
         and (now_ep - mtime > 1800)

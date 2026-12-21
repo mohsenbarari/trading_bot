@@ -1231,6 +1231,7 @@ def render_v33_quad_charts_section(
     default_horizon: str = "60m",
     default_hours: int = 48,
     default_bubble_unit: str = "toman",
+    engine_version: str | None = None,
 ) -> str:
     """Render the unified full-screen stacked HiDPI HTML5 canvas V3.3 chart studio.
 
@@ -1268,7 +1269,7 @@ def render_v33_quad_charts_section(
         _render_quad_chart_card(key, canvas_id, kicker, title, subtitle)
         for key, canvas_id, kicker, title, subtitle in V33_QUAD_PANEL_SPECS
     )
-    ver_label = f"V{html.escape(str(ENGINE_VERSION))}"
+    ver_label = f"V{html.escape(str(engine_version or ENGINE_VERSION))}"
     header = (
         '<header class="v33-quad-head">'
         "<div>"
@@ -1374,6 +1375,7 @@ def render_v33_bubble_shadow_panel(
     quad_section = render_v33_quad_charts_section(
         data_path=bubble_shadow_data_path,
         autostart=autostart,
+        engine_version=str(resolved.get("engine_version") or ENGINE_VERSION),
     )
     if not _snapshot_available(resolved):
         return (
@@ -1581,6 +1583,7 @@ def render_v33_pod_scenarios_page(
     quad_section = render_v33_quad_charts_section(
         data_path=data_url,
         autostart=True,
+        engine_version=str(resolved.get("engine_version") or ENGINE_VERSION),
     )
     if _snapshot_available(resolved):
         generated_tehran = _tehran_timestamp(resolved)

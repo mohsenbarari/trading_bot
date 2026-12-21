@@ -22,6 +22,7 @@ from zoneinfo import ZoneInfo
 # Never call ``TEHRAN_TZ.utcoffset(None)``: always pass a datetime or rely on a
 # ``datetime(..., tzinfo=TEHRAN_TZ)`` instance.
 TEHRAN_TZ = ZoneInfo("Asia/Tehran")
+NY_TZ = ZoneInfo("America/New_York")
 UTC_TZ = timezone.utc
 BAR_SECONDS = 300
 
@@ -364,7 +365,12 @@ class CalendarConfig:
             raise ValueError("calendar_version must be a non-empty string")
 
 
-DEFAULT_CALENDAR_CONFIG = CalendarConfig()
+DEFAULT_XAU_HOLIDAYS: frozenset[date] = frozenset(
+    date(year, month, day)
+    for year in range(2024, 2031)
+    for month, day in ((1, 1), (12, 25))
+)
+DEFAULT_CALENDAR_CONFIG = CalendarConfig(xau_holidays=DEFAULT_XAU_HOLIDAYS)
 
 
 @dataclass(frozen=True)
@@ -431,24 +437,26 @@ def _domestic_session(
 
 
 def _xau_session(epoch: int, config: CalendarConfig) -> VenueSession | None:
-    utc_dt = datetime.fromtimestamp(epoch, UTC_TZ)
-    if utc_dt.date() in config.xau_holidays:
+    """DST-aware weekly XAU session: Sun 18:00 ET -> Fri 17:00 ET."""
+
+    et_dt = datetime.fromtimestamp(epoch, NY_TZ)
+    if et_dt.date() in config.xau_holidays:
         return None
-    weekday = utc_dt.weekday()
-    wall = utc_dt.time()
+    weekday = et_dt.weekday()
+    wall = et_dt.time()
     if weekday == 5:  # Saturday
         return None
-    if weekday == 6:  # Sunday before 22:00 UTC
-        if wall < time(22, 0):
+    if weekday == 6:  # Sunday before 18:00 ET
+        if wall < time(18, 0):
             return None
-        start_date = utc_dt.date()
-    elif weekday == 4 and wall >= time(22, 0):  # Friday after close
+        start_date = et_dt.date()
+    elif weekday == 4 and wall >= time(17, 0):  # Friday after close
         return None
     else:
         days_since_sunday = (weekday + 1) % 7
-        start_date = utc_dt.date() - timedelta(days=days_since_sunday)
-    start = datetime.combine(start_date, time(22, 0), tzinfo=UTC_TZ)
-    end = datetime.combine(start_date + timedelta(days=5), time(22, 0), tzinfo=UTC_TZ)
+        start_date = et_dt.date() - timedelta(days=days_since_sunday)
+    start = datetime.combine(start_date, time(18, 0), tzinfo=NY_TZ)
+    end = datetime.combine(start_date + timedelta(days=5), time(17, 0), tzinfo=NY_TZ)
     session = VenueSession(
         venue=VENUE_GLOBAL_XAU,
         start_epoch=int(start.timestamp()),

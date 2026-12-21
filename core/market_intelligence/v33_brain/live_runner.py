@@ -13,6 +13,7 @@ import os
 import pickle
 import sqlite3
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -223,11 +224,13 @@ def load_live_data(
 
     offers: dict[str, Any] = {}
     if market_store_db is not None and Path(market_store_db).exists():
+        # Desks need at most 48h of offer streams; avoid loading 9 full days
+        offer_since = int(max(since, T - min(lookback, 48 * 3600)))
         for code in LIVE_OFFER_SOURCES:
             try:
                 stream = live_feeds.load_recent_offers(
                     code,
-                    since,
+                    offer_since,
                     until_epoch=T,
                     market_store_db=market_store_db,
                     limit=int(market_store_limit),
@@ -241,6 +244,11 @@ def load_live_data(
     if news_db is not None and Path(news_db).exists():
         try:
             news = live_feeds.load_recent_news(since, until_epoch=T, news_db=news_db)
+            if isinstance(news, dict):
+                try:
+                    news["normalized_items"] = desk_common.normalize_news_items(news)
+                except Exception:
+                    pass
         except Exception as exc:
             warnings.append(f"news_load_failed: {type(exc).__name__}")
 
@@ -567,8 +575,16 @@ def _settle_all(
     paths: Mapping[str, Any], ohlcv_db: Path | str, *, dry_run: bool = False
 ) -> dict[str, Any]:
     ohlcv_path = Path(ohlcv_db)
+    series_latest: dict[str, int] = {}
     conn = db_store.open_ro(ohlcv_path)
     try:
+        for sc in ("HERAT_PAPER_TOMORROW", "XAUUSD", "ABSHODEH_PAPER_TOMORROW"):
+            r = conn.execute(
+                "SELECT MAX(bar_epoch) FROM minute_bars WHERE series_code = ?",
+                (sc,),
+            ).fetchone()
+            if r is not None and r[0] is not None:
+                series_latest[sc] = int(r[0]) + 60
         row = conn.execute("SELECT MAX(bar_epoch) FROM minute_bars").fetchone()
     finally:
         conn.close()
@@ -588,7 +604,9 @@ def _settle_all(
     min_unsettled = _min_unsettled_origin(paths, latest_closed)
     if min_unsettled is None:
         return counts
-    since_ep = max(0, int(min_unsettled) - 3600)
+    # Cap lookback to 14d so stale weekend/gap origins never force full-DB reloads
+    floor_14d = max(0, int(latest_closed) - 14 * 86400)
+    since_ep = max(floor_14d, int(min_unsettled) - 3600)
 
     bars = live_feeds.load_ohlcv_bars(
         ["HERAT_PAPER_TOMORROW", "XAUUSD", "ABSHODEH_PAPER_TOMORROW"],
@@ -605,10 +623,17 @@ def _settle_all(
     xau_ep, xau_px = _close_ep_px(bars.get("XAUUSD", {}))
     abs_ep, abs_px = _close_ep_px(bars.get("ABSHODEH_PAPER_TOMORROW", {}))
 
+    her_latest = int(series_latest.get("HERAT_PAPER_TOMORROW", latest_closed))
+    xau_latest = int(series_latest.get("XAUUSD", latest_closed))
+    abs_latest = int(series_latest.get("ABSHODEH_PAPER_TOMORROW", latest_closed))
+    master_latest = min(
+        v for v in (her_latest, abs_latest) if v > 0
+    ) if (her_latest > 0 or abs_latest > 0) else latest_closed
+
     conn = db_store.open_rw(Path(paths["HERAT"]))
     try:
         counts["HERAT"] = db_store.settle_matured_desk_outcomes(
-            conn, "HERAT", latest_closed, her_ep, her_px
+            conn, "HERAT", her_latest, her_ep, her_px
         )
     finally:
         conn.close()
@@ -616,7 +641,7 @@ def _settle_all(
     conn = db_store.open_rw(Path(paths["XAU"]))
     try:
         counts["XAU"] = db_store.settle_matured_desk_outcomes(
-            conn, "XAU", latest_closed, xau_ep, xau_px
+            conn, "XAU", xau_latest, xau_ep, xau_px
         )
     finally:
         conn.close()
@@ -626,7 +651,7 @@ def _settle_all(
         counts["ABSHODEH"] = db_store.settle_matured_desk_outcomes(
             conn,
             "ABSHODEH",
-            latest_closed,
+            abs_latest,
             abs_ep,
             abs_px,
             secondary_close_prices={
@@ -641,7 +666,7 @@ def _settle_all(
     try:
         counts["MASTER"] = db_store.settle_matured_master_outcomes(
             conn,
-            latest_closed,
+            master_latest,
             {"close_epochs": abs_ep, "close_prices": abs_px},
             {"close_epochs": her_ep, "close_prices": her_px},
             {"close_epochs": xau_ep, "close_prices": xau_px},
@@ -805,15 +830,69 @@ def run_live_cycle(
     master_engine = MasterBrainEngine.from_state(states["MASTER"])
 
     effective_use_llm = bool(use_llm) and not bool(dry_run)
-    tehran_hour = int(desk_common.tehran_parts(T)["hour"])
-    off_hours_llm_gated = bool(skip_llm_off_hours and (tehran_hour < 9 or tehran_hour >= 22))
+    tp_now = desk_common.tehran_parts(T)
+    tehran_hour = int(tp_now["hour"])
+    is_iran_friday = int(tp_now["jalali_weekday"]) == 6
+    off_hours_llm_gated = bool(
+        skip_llm_off_hours and (tehran_hour < 9 or tehran_hour >= 22 or is_iran_friday)
+    )
     desk_local_use_llm = bool(effective_use_llm and not off_hours_llm_gated)
     xau_closed = bool(desk_common.is_xau_weekend_closed(T))
     xau_open = bool(desk_common.is_xau_market_open(T))
     xau_use_llm = bool(effective_use_llm and xau_open)
+    master_budget_db = Path(paths["MASTER"]) if not dry_run else None
+
+    # Validate the allowed LLM model id early (before any DB mutation or threads).
+    if llm_model_id is not None:
+        desk_common.validate_llm_model_id(llm_model_id)
+
+    def _run_desk_thread(key: str) -> dict[str, Any]:
+        p = Path(paths[key])
+        t_conn = db_store.open_ro(p) if p.exists() else None
+        try:
+            if key == "HERAT":
+                return herat_engine.predict_origin(
+                    T, states["HERAT"], desk_lives["HERAT"], t_conn,
+                    use_llm=desk_local_use_llm, api_key=llm_api_key,
+                    model_id=llm_model_id, daily_budget_usd=daily_budget_usd,
+                    budget_db_path=master_budget_db,
+                )
+            if key == "XAU":
+                return xau_engine.predict_origin(
+                    T, states["XAU"], desk_lives["XAU"], t_conn,
+                    use_llm=xau_use_llm, api_key=llm_api_key,
+                    model_id=llm_model_id, daily_budget_usd=daily_budget_usd,
+                    budget_db_path=master_budget_db,
+                )
+            return abs_engine.predict_origin(
+                T, states["ABSHODEH"], desk_lives["ABSHODEH"], t_conn,
+                use_llm=desk_local_use_llm, api_key=llm_api_key,
+                model_id=llm_model_id, daily_budget_usd=daily_budget_usd,
+                budget_db_path=master_budget_db,
+            )
+        finally:
+            if t_conn is not None:
+                try:
+                    t_conn.close()
+                except sqlite3.Error:
+                    pass
 
     conns: dict[str, sqlite3.Connection | None] = {}
     try:
+        # ---- Step D: Specialist Desk predictions in parallel (RO per-thread conns) ----
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f_her = pool.submit(_run_desk_thread, "HERAT")
+            f_xau = pool.submit(_run_desk_thread, "XAU")
+            f_abs = pool.submit(_run_desk_thread, "ABSHODEH")
+            herat_res = f_her.result()
+            xau_res = f_xau.result()
+            abs_res = f_abs.result()
+        desk_results = {
+            "HERAT": herat_res,
+            "XAU": xau_res,
+            "ABSHODEH": abs_res,
+        }
+
         for key in ("HERAT", "XAU", "ABSHODEH", "MASTER"):
             p = Path(paths[key])
             if not dry_run:
@@ -822,47 +901,6 @@ def run_live_cycle(
                 conns[key] = db_store.open_ro(p)
             else:
                 conns[key] = None
-
-        # ---- Step D: Specialist Desk predictions ----
-        herat_res = herat_engine.predict_origin(
-            T,
-            states["HERAT"],
-            desk_lives["HERAT"],
-            conns["HERAT"],
-            use_llm=desk_local_use_llm,
-            api_key=llm_api_key,
-            model_id=llm_model_id,
-            daily_budget_usd=daily_budget_usd,
-        )
-        xau_res = xau_engine.predict_origin(
-            T,
-            states["XAU"],
-            desk_lives["XAU"],
-            conns["XAU"],
-            use_llm=xau_use_llm,
-            api_key=llm_api_key,
-            model_id=llm_model_id,
-            daily_budget_usd=daily_budget_usd,
-        )
-        abs_res = abs_engine.predict_origin(
-            T,
-            states["ABSHODEH"],
-            desk_lives["ABSHODEH"],
-            conns["ABSHODEH"],
-            use_llm=desk_local_use_llm,
-            api_key=llm_api_key,
-            model_id=llm_model_id,
-            daily_budget_usd=daily_budget_usd,
-        )
-        desk_results = {
-            "HERAT": herat_res,
-            "XAU": xau_res,
-            "ABSHODEH": abs_res,
-        }
-
-        # Validate the allowed LLM model id early (before any DB mutation).
-        if llm_model_id is not None:
-            desk_common.validate_llm_model_id(llm_model_id)
 
         grid_rows = {
             "HERAT": _build_herat_grid_row(T, herat_res, live_data),
@@ -915,6 +953,15 @@ def run_live_cycle(
 
         # ---- Step E: Central Master Brain prediction + upserts ----
         master_conn = conns.get("MASTER")
+        scorecard = (
+            compute_master_scorecard(master_conn, as_of_epoch=T)
+            if master_conn is not None
+            else (
+                compute_master_scorecard(master_db=paths["MASTER"], as_of_epoch=T)
+                if Path(paths["MASTER"]).exists()
+                else compute_master_scorecard(None, as_of_epoch=T)
+            )
+        )
         master_res = master_engine.predict_origin(
             T,
             desk_results,
@@ -925,6 +972,8 @@ def run_live_cycle(
             api_key=llm_api_key,
             model_id=llm_model_id,
             daily_budget_usd=daily_budget_usd,
+            budget_db_path=master_budget_db,
+            scorecard_snapshot=scorecard,
         )
         if not dry_run and master_conn is not None:
             db_writes["MASTER"] = {
@@ -941,16 +990,6 @@ def run_live_cycle(
                     master_conn, master_res["directional_rows"]
                 ),
             }
-
-        scorecard = (
-            compute_master_scorecard(master_conn)
-            if master_conn is not None
-            else (
-                compute_master_scorecard(master_db=paths["MASTER"])
-                if Path(paths["MASTER"]).exists()
-                else compute_master_scorecard(None)
-            )
-        )
 
         # ---- Step F: rich v33_master_latest.json snapshot ----
         grid_row = master_res.get("grid_row") if isinstance(master_res.get("grid_row"), Mapping) else {}

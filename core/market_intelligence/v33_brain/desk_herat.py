@@ -27,9 +27,10 @@ from .desk_common import (
     call_desk_head_llm, clip, compact_relay_summary, ema_series,
     filter_bars_causal, filter_offers_causal, latest_bar_at,
     make_horizon_prediction, normalize_bars_collection, normalize_macro_events,
-    normalize_news_items, normalize_offer_stream, normalize_offers_collection, resample_bars,
+    normalize_news_items, normalize_offer_stream, normalize_offers_collection,
+    resample_bars, resolve_causal_ai_fields,
     rolling_max, rolling_mean, rolling_min, rolling_std, rsi_from_returns,
-    safe_div, safe_float, safe_int, sanitize_json, split_tag_for_epoch,
+    safe_div, safe_float, safe_int, sanitize_json, select_b0_alpha_oof, split_tag_for_epoch,
     stability_top_k, ttl_for_horizon, vol_stratified_conformal,
 )
 
@@ -86,11 +87,12 @@ def _default_for_bar_name(name: str) -> float:
     return 0.0
 
 
-def _tf_features(btf: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
+def _tf_features(btf: Mapping[str, np.ndarray], *, bar_sec: int = 300) -> dict[str, np.ndarray]:
     op = np.asarray(btf.get("open", []), dtype=np.float64)
     hg = np.asarray(btf.get("high", []), dtype=np.float64)
     lo = np.asarray(btf.get("low", []), dtype=np.float64)
     cl = np.asarray(btf.get("close", []), dtype=np.float64)
+    end_ep = np.asarray(btf.get("end_epoch", []), dtype=np.int64)
     n = len(cl)
     eps = 1e-12
     out: dict[str, np.ndarray] = {}
@@ -105,17 +107,25 @@ def _tf_features(btf: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
         out[f"ema{span}_slope3_bps"] = np.asarray(safe_div(slope, cl) * 1e4 / 3.0, dtype=np.float64)
     out["ema8_21_gap_bps"] = np.asarray(safe_div(emas[8] - emas[21], cl) * 1e4, dtype=np.float64)
     out["ema21_55_gap_bps"] = np.asarray(safe_div(emas[21] - emas[55], cl) * 1e4, dtype=np.float64)
+    is_jump = np.zeros(n, dtype=bool)
+    if len(end_ep) == n and n > 1 and bar_sec > 0:
+        is_jump[1:] = (end_ep[1:] - end_ep[:-1]) > (3 * int(bar_sec))
     lr = np.zeros(n, dtype=np.float64)
     if n > 1:
-        lr[1:] = np.log(np.maximum(cl[1:], eps) / np.maximum(cl[:-1], eps)) * 1e4
+        raw_lr = np.log(np.maximum(cl[1:], eps) / np.maximum(cl[:-1], eps)) * 1e4
+        lr[1:] = np.where(is_jump[1:], 0.0, raw_lr)
     out["rsi14"] = rsi_from_returns(lr, 14) if n else np.asarray([], dtype=np.float64)
     hh = rolling_max(hg, 14) if n else np.asarray([])
     ll = rolling_min(lo, 14) if n else np.asarray([])
-    rng = np.maximum(hh - ll, eps)
-    kk = (cl - ll) / rng * 100.0 if n else np.asarray([])
-    dd = np.zeros(n, dtype=np.float64)
-    for i in range(n):
-        dd[i] = kk[max(0, i - 2):i + 1].mean()
+    if n:
+        span_hl = hh - ll
+        kk = np.where(span_hl > eps, (cl - ll) / np.maximum(span_hl, eps) * 100.0, 50.0)
+        dd = np.zeros(n, dtype=np.float64)
+        for i in range(n):
+            dd[i] = kk[max(0, i - 2):i + 1].mean()
+    else:
+        kk = np.asarray([], dtype=np.float64)
+        dd = np.asarray([], dtype=np.float64)
     out["stoch_k14"] = kk
     out["stoch_d3"] = dd
     e12, e26 = ema_series(cl, 12), ema_series(cl, 26)
@@ -132,7 +142,10 @@ def _tf_features(btf: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
     if n:
         tr[0] = hg[0] - lo[0]
         for i in range(1, n):
-            tr[i] = max(hg[i] - lo[i], abs(hg[i] - cl[i - 1]), abs(lo[i] - cl[i - 1]))
+            if is_jump[i]:
+                tr[i] = hg[i] - lo[i]
+            else:
+                tr[i] = max(hg[i] - lo[i], abs(hg[i] - cl[i - 1]), abs(lo[i] - cl[i - 1]))
     atr = ema_series(tr, 14)
     out["atr14_bps"] = np.asarray(safe_div(atr, cl) * 1e4, dtype=np.float64)
     out["body_bps"] = np.asarray(safe_div(cl - op, cl) * 1e4, dtype=np.float64)
@@ -140,7 +153,8 @@ def _tf_features(btf: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
     lower = np.minimum(op, cl) - lo
     out["upper_wick_bps"] = np.asarray(safe_div(upper, cl) * 1e4, dtype=np.float64)
     out["lower_wick_bps"] = np.asarray(safe_div(lower, cl) * 1e4, dtype=np.float64)
-    for w_bars, wname in ((1, "1b"), (2, "2b"), (4, "4b"), (8, "8b"), (16, "16b")):
+    out["rv_1b_bps"] = np.abs(lr) if n else np.asarray([], dtype=np.float64)
+    for w_bars, wname in ((2, "2b"), (4, "4b"), (8, "8b"), (16, "16b")):
         out[f"rv_{wname}_bps"] = rolling_std(lr, w_bars) if n else np.asarray([], dtype=np.float64)
     for k_bars in (6, 24, 96):
         hi = rolling_max(hg, k_bars) if n else np.asarray([])
@@ -178,7 +192,7 @@ def _bar_features_for_origins(
         btf = resample_bars(bars_c, tf_sec)
         if tf_sec == 300:
             tf5 = btf
-        feats = _tf_features(btf)
+        feats = _tf_features(btf, bar_sec=tf_sec)
         end_ep = np.asarray(btf.get("end_epoch", []), dtype=np.int64)
         suffix = f"_{tf_name}"
         for col_name in _bar_tf_names(tf_name):
@@ -327,9 +341,78 @@ def _stream_rel_mean_bps(st: Mapping[str, np.ndarray] | None, T: int,
     return float(clip(10000.0 * math.log(px_now / mu), -1000.0, 1000.0))
 
 
+def _tab0_series(st: Mapping[str, np.ndarray] | None) -> dict[str, np.ndarray] | None:
+    """Extract USD_HERAT tab_id==0 stream using mid-like bucketed prices."""
+
+    if not st or len(st.get("epoch_s", [])) == 0:
+        return None
+    if "tab_id" not in st:
+        return dict(st)
+    tabs = np.asarray(st["tab_id"], dtype=np.int8)
+    mask = tabs == 0
+    if not np.any(mask):
+        return None
+    ep = np.asarray(st["epoch_s"], dtype=np.int64)[mask]
+    px = np.asarray(st.get("price_toman", st.get("price", [])), dtype=np.float64)[mask]
+    sd = np.asarray(st.get("side", np.zeros(len(ep))), dtype=np.int8)[mask]
+    if len(ep) == 0:
+        return None
+    # Collapse consecutive same-second quotes by averaging buy/sell mids when both exist.
+    b = ep // 60
+    boundaries = np.concatenate([[0], np.where(b[1:] != b[:-1])[0] + 1, [len(b)]])
+    out_ep: list[int] = []
+    out_px: list[float] = []
+    for a, e in zip(boundaries[:-1], boundaries[1:]):
+        seg_p = px[a:e]
+        seg_s = sd[a:e]
+        fin = np.isfinite(seg_p) & (seg_p > 0)
+        if not np.any(fin):
+            continue
+        bp = seg_p[fin & (seg_s == 1)]
+        sp = seg_p[fin & (seg_s == -1)]
+        if len(bp) and len(sp):
+            mid = 0.5 * (float(bp[-1]) + float(sp[-1]))
+        else:
+            mid = float(seg_p[fin][-1])
+        out_ep.append(int(ep[e - 1]))
+        out_px.append(mid)
+    if not out_ep:
+        return None
+    return {
+        "epoch_s": np.asarray(out_ep, dtype=np.int64),
+        "price_toman": np.asarray(out_px, dtype=np.float64),
+        "price": np.asarray(out_px, dtype=np.float64),
+    }
+
+
+def _bar_rv_bps(bars: Mapping[str, np.ndarray] | None, T: int, window_s: int) -> float | None:
+    if not bars or len(bars.get("bar_epoch", [])) < 4:
+        return None
+    ep = np.asarray(bars["bar_epoch"], dtype=np.int64)
+    cl = np.asarray(bars["close"], dtype=np.float64)
+    hi = int(np.searchsorted(ep, int(T) - 60, side="right"))
+    lo = int(np.searchsorted(ep[:hi], int(T) - int(window_s), side="left"))
+    if hi - lo < 4:
+        return None
+    ep_s = ep[lo:hi]
+    cl_s = cl[lo:hi]
+    ok = np.isfinite(cl_s) & (cl_s > 0)
+    ep_s, cl_s = ep_s[ok], cl_s[ok]
+    if len(cl_s) < 4:
+        return None
+    dt = np.diff(ep_s)
+    r = np.diff(np.log(cl_s)) * 1e4
+    r = r[dt <= 1800]
+    if len(r) < 3:
+        return None
+    rv_60m = float(np.std(r) * math.sqrt(max(1.0, 3600.0 / max(60.0, float(np.median(dt[dt <= 1800]))))))
+    return rv_60m if math.isfinite(rv_60m) and rv_60m > 0 else None
+
+
 def _herat_offer_features(
     usd: Mapping[str, np.ndarray] | None,
     usdt: Mapping[str, np.ndarray] | None, T: int,
+    *, bars_main: Mapping[str, np.ndarray] | None = None,
 ) -> tuple[np.ndarray, list[str], dict[str, Any]]:
     vals: list[float] = []
     names: list[str] = []
@@ -338,26 +421,39 @@ def _herat_offer_features(
         names.append(name)
         vals.append(_float_or_zero(value))
 
+    usd_tab0 = _tab0_series(usd)
     mids = {t: _mid_quote(usd, t, T) for t in (0, 1, 2)}
     for t, label in ((0, "tom"), (1, "today"), (2, "cash")):
-        add(f"mid_{label}_rel_4h_bps", _stream_rel_mean_bps(usd, T, mids[t]["mid"], 14400))
-        add(f"mid_{label}_age_sec", min(_float_or_zero(mids[t]["age"]), 100000.0))
+        raw_age = mids[t]["age"]
+        age_clean = float(raw_age) if math.isfinite(raw_age) and raw_age >= 0 else 100000.0
+        mid_ok = math.isfinite(mids[t]["mid"]) and mids[t]["mid"] > 0
+        add(f"mid_{label}_rel_4h_bps", _stream_rel_mean_bps(usd_tab0 if t == 0 else usd, T, mids[t]["mid"], 14400))
+        add(f"mid_{label}_age_sec", min(age_clean, 100000.0))
         add(f"mid_{label}_spread_bps", mids[t]["spread_bps"])
-        add(f"is_{label}_fresh", 1.0 if _float_or_zero(mids[t]["age"]) <= 300.0 and math.isfinite(mids[t]["mid"]) else 0.0)
+        add(f"is_{label}_fresh", 1.0 if (mid_ok and age_clean <= 300.0) else 0.0)
     mt, md, mc = mids[0]["mid"], mids[1]["mid"], mids[2]["mid"]
     add("spread_tom_today_bps", safe_div(mt - md, md) * 1e4 if math.isfinite(mt) and math.isfinite(md) and md > 0 else 0.0)
     add("spread_tom_cash_bps", safe_div(mt - mc, mc) * 1e4 if math.isfinite(mt) and math.isfinite(mc) and mc > 0 else 0.0)
     add("spread_today_cash_bps", safe_div(md - mc, mc) * 1e4 if math.isfinite(md) and math.isfinite(mc) and mc > 0 else 0.0)
-    add("is_3tab_active", 1.0 if all(_float_or_zero(mids[t]["age"]) <= 300.0 for t in (0, 1, 2)) else 0.0)
+    all_3_fresh = all(
+        math.isfinite(mids[t]["mid"]) and mids[t]["mid"] > 0
+        and math.isfinite(mids[t]["age"]) and 0.0 <= mids[t]["age"] <= 300.0
+        for t in (0, 1, 2)
+    )
+    add("is_3tab_active", 1.0 if all_3_fresh else 0.0)
     for t, label in ((0, "tom"), (1, "today"), (2, "cash")):
         for lag, ln in ((300, "5m"), (900, "15m"), (1800, "30m"), (3600, "60m"), (7200, "120m"), (14400, "240m")):
             pnow, pl = mids[t]["mid"], _mid_quote(usd, t, T - lag)["mid"]
             r = 10000.0 * math.log(pnow / pl) if (math.isfinite(pnow) and math.isfinite(pl) and pnow > 0 and pl > 0) else 0.0
             add(f"ret_{label}_{ln}_bps", r)
-    vol_tom_5m = _stream_vol_bps(usd, T, 300)
-    vol_tom_30m = _stream_vol_bps(usd, T, 1800)
-    vol_tom_60m = _stream_vol_bps(usd, T, 3600)
-    vol_tom_240m = _stream_vol_bps(usd, T, 14400)
+    vol_src = usd_tab0 if usd_tab0 is not None else usd
+    vol_tom_5m = _stream_vol_bps(vol_src, T, 300)
+    vol_tom_30m = _stream_vol_bps(vol_src, T, 1800)
+    vol_tom_60m = _stream_vol_bps(vol_src, T, 3600)
+    vol_tom_240m = _stream_vol_bps(vol_src, T, 14400)
+    bar_rv60 = _bar_rv_bps(bars_main, T, 3600)
+    if bar_rv60 is not None:
+        vol_tom_60m = 0.5 * vol_tom_60m + 0.5 * bar_rv60
     add("offer_vol_5m_bps", vol_tom_5m)
     add("offer_vol_30m_bps", vol_tom_30m)
     add("offer_vol_60m_bps", vol_tom_60m)
@@ -365,7 +461,7 @@ def _herat_offer_features(
     vol_scale = float(clip(max(vol_tom_30m, vol_tom_60m, 22.0), 10.0, 80.0))
     add("offer_vol_scale_bps", vol_scale)
 
-
+    last_offer_age = 100000.0
     if usd and len(usd.get("epoch_s", [])) > 0:
         ep = np.asarray(usd["epoch_s"], dtype=np.int64)
         side = np.asarray(usd["side"], dtype=np.int8)
@@ -376,19 +472,21 @@ def _herat_offer_features(
             lo = int(np.searchsorted(ep[:hi], int(T) - W, side="left"))
             sd = side[lo:hi]
             buy_n = int(np.sum(sd == 1)); sell_n = int(np.sum(sd == -1)); tot = buy_n + sell_n
-            add(f"flow_net_imb_{ln}", (buy_n - sell_n) / max(1, tot))
+            add(f"flow_net_imb_{ln}", (buy_n - sell_n) / max(1, tot) if tot else 0.0)
             add(f"flow_count_{ln}", float(tot))
             add(f"flow_volume_{ln}", float(np.nansum(qty[lo:hi])) if tot else 0.0)
-            add(f"flow_buy_share_{ln}", buy_n / max(1, tot))
+            add(f"flow_buy_share_{ln}", (buy_n / tot) if tot else 0.5)
         for tab in (0, 1, 2):
             lo = int(np.searchsorted(ep[:hi], int(T) - 900, side="left"))
             add(f"count_tab{tab}_15m", float(np.sum(sub[lo:hi] == tab)))
-        add("last_offer_age_sec", float(T - int(ep[hi - 1])) if hi > 0 else 100000.0)
+        last_offer_age = float(T - int(ep[hi - 1])) if hi > 0 else 100000.0
+        add("last_offer_age_sec", last_offer_age)
         lo_b = int(np.searchsorted(ep[:hi], int(T) - 60, side="left"))
         add("offer_burst_60s_log", math.log1p(max(0, hi - lo_b)))
+        # True cross-book inversion: lower-term (today) bid >= higher-term (tomorrow) ask.
         cross = 0.0
-        if math.isfinite(mids[0]["buy"]) and math.isfinite(mids[1]["sell"]):
-            cross = 1.0 if mids[0]["buy"] >= mids[1]["sell"] else 0.0
+        if math.isfinite(mids[1]["buy"]) and math.isfinite(mids[0]["sell"]):
+            cross = 1.0 if mids[1]["buy"] >= mids[0]["sell"] else 0.0
         add("cross_book_inversion_flag", cross)
     else:
         for W, ln in ((60, "60s"), (300, "5m"), (900, "15m"), (3600, "60m")):
@@ -407,8 +505,9 @@ def _herat_offer_features(
     for t, label in ((0, "tom"), (1, "today"), (2, "cash")):
         r = 10000.0 * math.log(usdt_px / mids[t]["mid"]) if (math.isfinite(usdt_px) and math.isfinite(mids[t]["mid"]) and usdt_px > 0 and mids[t]["mid"] > 0) else 0.0
         add(f"usdt_minus_{label}_bps", r)
-    add("divergence_60m_bps", _stream_ret_bps(usdt, T, 3600) - _stream_ret_bps(usd, T, 3600))
-    add("divergence_240m_bps", _stream_ret_bps(usdt, T, 14400) - _stream_ret_bps(usd, T, 14400))
+    usd_ret_src = usd_tab0 if usd_tab0 is not None else usd
+    add("divergence_60m_bps", _stream_ret_bps(usdt, T, 3600) - _stream_ret_bps(usd_ret_src, T, 3600))
+    add("divergence_240m_bps", _stream_ret_bps(usdt, T, 14400) - _stream_ret_bps(usd_ret_src, T, 14400))
     z1h = 0.0
     if usdt and len(usdt.get("epoch_s", [])) > 0:
         epu = np.asarray(usdt["epoch_s"], dtype=np.int64)
@@ -424,8 +523,12 @@ def _herat_offer_features(
     add("usdt_z_1h", z1h)
     arr = np.asarray(vals, dtype=np.float64)
     arr = np.clip(np.where(np.isfinite(arr), arr, 0.0), -1e7, 1e7)
-    diag = {"vol_scale_bps": vol_scale, "tom_mid": mt, "usdt_last": usdt_px,
-            "model_arch": "V2_2_VolNorm_PrunedLGBM"}
+    diag = {
+        "vol_scale_bps": vol_scale, "tom_mid": mt, "usdt_last": usdt_px,
+        "last_offer_age_sec": last_offer_age,
+        "stale_offers": bool(last_offer_age >= 7200.0),
+        "model_arch": "V2_2_VolNorm_PrunedLGBM",
+    }
     return arr, names, diag
 
 
@@ -498,11 +601,13 @@ def _gate_news_item(rec: Mapping[str, Any]) -> dict[str, Any]:
         drop_reason = None if kept else "EXPLICIT_DROP"
         tier = explicit_tier if explicit_tier in NEWS_TIERS else (NEWS_TIER_L2 if kept else "L0_DROP")
     else:
-        kept = bool(text) and has_relevance and not (is_yellow and not has_relevance) and not is_recap
+        has_critical_tier = any(k in text or k in lowered for k in _NEWS_L4) or any(k in text for k in _NEWS_L3)
+        yellow_drop = is_yellow and not has_critical_tier
+        kept = bool(text) and has_relevance and not yellow_drop and not is_recap
         drop_reason = None
         if not text:
             drop_reason = "DROP_EMPTY"
-        elif is_yellow and not has_relevance:
+        elif yellow_drop:
             drop_reason = "DROP_YELLOW_OR_IRRELEVANT"
         elif not has_relevance:
             drop_reason = "DROP_YELLOW_OR_IRRELEVANT"
@@ -582,6 +687,7 @@ def _gate_news_item(rec: Mapping[str, Any]) -> dict[str, Any]:
         "ai_iran_fx_direction": str(rec.get("ai_iran_fx_direction") or "").upper(),
         "ai_herat_effective_score": safe_float(rec.get("ai_herat_effective_score"), 0.0),
         "ai_impact_magnitude": safe_float(rec.get("ai_impact_magnitude"), 0.0),
+        "ai_volatility_risk": safe_float(rec.get("ai_volatility_risk"), 0.0),
         "ai_confidence": safe_float(rec.get("ai_confidence"), 0.0),
         "ai_prob_up": safe_float(rec.get("ai_prob_up"), 0.0),
         "ai_prob_down": safe_float(rec.get("ai_prob_down"), 0.0),
@@ -589,6 +695,7 @@ def _gate_news_item(rec: Mapping[str, Any]) -> dict[str, Any]:
         "ai_headline_fa": str(rec.get("ai_headline_fa") or "")[:180],
         "ai_why_important_fa": str(rec.get("ai_why_important_fa") or "")[:180],
         "ai_analysis_fa": str(rec.get("ai_analysis_fa") or "")[:240],
+        "_ai_history": rec.get("_ai_history"),
     }
 
 
@@ -622,36 +729,53 @@ def _herat_news_state_at(
     usdt_bars: Mapping[str, np.ndarray] | None = None,
 ) -> dict[str, Any]:
     T_int = int(T)
-    active = [
-        r for r in kept
-        if int(r["effective_pub_epoch"]) <= T_int <= int(r["expiry_epoch"])
-    ]
-    tier_dir = {t: 0.0 for t in NEWS_TIERS}
-    tier_abs = {t: 0.0 for t in NEWS_TIERS}
-    active_count = len(active)
+    # Resolve causal AI fields and filter ai_only_candidate BEFORE any counting.
+    active_raw: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    for r in kept:
+        if not (int(r["effective_pub_epoch"]) <= T_int <= int(r["expiry_epoch"])):
+            continue
+        ai_snap = resolve_causal_ai_fields(r, T_int)
+        ai_ep = safe_int(ai_snap.get("ai_analyzed_epoch"), 0)
+        if r.get("ai_only_candidate") and not (0 < ai_ep <= T_int):
+            continue
+        active_raw.append((dict(r), ai_snap))
+
     cluster_counts: dict[Any, int] = {}
-    for r in active:
+    best_by_cluster: dict[Any, tuple[dict[str, Any], dict[str, Any]]] = {}
+    for r, ai_snap in active_raw:
         cid = r.get("cluster_id")
         cluster_counts[cid] = cluster_counts.get(cid, 0) + 1
-    corrob_sum = 0.0
+        prev = best_by_cluster.get(cid)
+        if prev is None or int(r["effective_pub_epoch"]) >= int(prev[0]["effective_pub_epoch"]):
+            best_by_cluster[cid] = (r, ai_snap)
+    active = list(best_by_cluster.values())
+    active_count = len(active)
+    tier_dir = {t: 0.0 for t in NEWS_TIERS}
+    tier_abs = {t: 0.0 for t in NEWS_TIERS}
+    corrob_sum = float(sum(max(0, c - 1) for c in cluster_counts.values()))
     novelty = 0
     denial_count = 0
     tape_signed = 0.0
-    if usdt_bars is not None and len(usdt_bars.get("bar_epoch", [])) > 0:
+    if active_count > 0 and usdt_bars is not None and len(usdt_bars.get("bar_epoch", [])) > 0:
         ep = np.asarray(usdt_bars["bar_epoch"], dtype=np.int64)
         cl = np.asarray(usdt_bars["close"], dtype=np.float64)
         idx0 = int(np.searchsorted(ep, T_int - 60, side="right")) - 1
         idx1 = int(np.searchsorted(ep, T_int - 660, side="right")) - 1
-        if idx0 >= 0 and idx1 >= 0 and cl[idx0] > 0 and cl[idx1] > 0:
+        if (
+            idx0 >= 0 and idx1 >= 0
+            and (T_int - (int(ep[idx0]) + 60)) <= 600
+            and (int(ep[idx0]) - int(ep[idx1])) <= 1200
+            and cl[idx0] > 0 and cl[idx1] > 0
+        ):
             tape_signed = float(clip(10000.0 * math.log(cl[idx0] / cl[idx1]), -100.0, 100.0))
     ai_analyzed_news = 0
+    max_ai_vol_risk = 0.0
     scored_active: list[tuple[float, dict[str, Any]]] = []
-    for r in active:
+    for r, ai_snap in active:
         age = max(0.0, float(T_int - int(r["effective_pub_epoch"])))
         hl = max(1.0, NEWS_HALF_LIFE.get(str(r["tier"]), 3600.0))
-        decay = math.exp(-age / hl)
+        decay = math.exp(-math.log(2.0) * age / hl)
         corr = max(1, int(cluster_counts.get(r.get("cluster_id"), 1)))
-        corrob_sum += max(0, corr - 1)
         corr_boost = min(1.6, 1.0 + 0.15 * math.log1p(max(0, corr - 1)))
         mult = 0.0 if r.get("is_denial") else 1.0
         if r.get("is_denial"):
@@ -661,28 +785,33 @@ def _herat_news_state_at(
         sign = safe_float(r.get("direction_sign"), 0.0)
         tier = str(r["tier"])
         eff_weight = safe_float(r.get("weight"), 0.0)
-        ai_ep = safe_int(r.get("ai_analyzed_epoch"), 0)
-        if r.get("ai_only_candidate") and not (0 < ai_ep <= T_int):
-            continue
+        ai_ep = safe_int(ai_snap.get("ai_analyzed_epoch"), 0)
         ai_used = False
         if 0 < ai_ep <= T_int:
-            ai_rel = str(r.get("ai_relevance") or "").upper()
-            ai_ev = str(r.get("ai_event_status") or "").upper()
+            ai_rel = str(ai_snap.get("ai_relevance") or "").upper()
+            ai_ev = str(ai_snap.get("ai_event_status") or "").upper()
             if ai_rel in ("IRRELEVANT", "NOISE", "DROP") or ai_ev in ("DENIED", "CANCELLED", "RETRACTED", "FALSE"):
                 mult = 0.0
             else:
-                ai_dir_raw = str(r.get("ai_iran_fx_direction") or "").upper()
-                ai_conf = clip(safe_float(r.get("ai_confidence"), 0.6), 0.0, 1.0)
-                ai_mag = clip(safe_float(r.get("ai_impact_magnitude"), 0.5), 0.0, 1.0)
-                if ai_dir_raw in ("BULLISH", "UP", "BULL"):
+                if ai_ev == "CONFIRMED":
+                    mult = max(mult, 1.0)
+                ai_dir_raw = str(ai_snap.get("ai_iran_fx_direction") or "").upper()
+                ai_conf = clip(safe_float(ai_snap.get("ai_confidence"), 0.6), 0.0, 1.0)
+                ai_mag = clip(safe_float(ai_snap.get("ai_impact_magnitude"), 0.5), 0.0, 1.0)
+                ai_eff = safe_float(ai_snap.get("ai_herat_effective_score"), 0.0)
+                max_ai_vol_risk = max(max_ai_vol_risk, clip(safe_float(ai_snap.get("ai_volatility_risk"), 0.0), 0.0, 1.0))
+                if abs(ai_eff) > 1e-6:
+                    sign = float(clip(ai_eff, -1.0, 1.0))
+                    ai_used = True
+                elif ai_dir_raw in ("BULLISH", "UP", "BULL"):
                     sign = max(0.4, ai_mag * max(0.5, ai_conf))
                     ai_used = True
                 elif ai_dir_raw in ("BEARISH", "DOWN", "BEAR"):
                     sign = -max(0.4, ai_mag * max(0.5, ai_conf))
                     ai_used = True
                 elif ai_dir_raw in ("NEUTRAL", "FLAT", "RANGE", "UNCERTAIN"):
-                    p_up = safe_float(r.get("ai_prob_up"), 0.0)
-                    p_dn = safe_float(r.get("ai_prob_down"), 0.0)
+                    p_up = safe_float(ai_snap.get("ai_prob_up"), 0.0)
+                    p_dn = safe_float(ai_snap.get("ai_prob_down"), 0.0)
                     sign = float(clip((p_up - p_dn) * max(0.5, ai_conf), -1.0, 1.0))
                     ai_used = True
                 if ai_rel == "HIGH" and tier in (NEWS_TIER_L1, NEWS_TIER_L2):
@@ -702,16 +831,17 @@ def _herat_news_state_at(
                 "dir": round(float(sign), 3),
                 "weight": round(float(burner), 3),
                 "ai": ai_used,
-                "headline": (r.get("ai_headline_fa") or r.get("title") or r.get("title_norm") or "")[:140],
-                "why_fa": (r.get("ai_why_important_fa") or "")[:140],
+                "headline": (ai_snap.get("ai_headline_fa") or r.get("title") or r.get("title_norm") or "")[:140],
+                "why_fa": (ai_snap.get("ai_why_important_fa") or "")[:140],
             }))
     scored_active.sort(key=lambda x: -x[0])
     top_active_news = [item for _, item in scored_active[:5]]
+    sigma_mult = float(clip(1.0 + 0.5 * max_ai_vol_risk, 1.0, 2.0))
     feats = [
         tier_dir[NEWS_TIER_L1], tier_dir[NEWS_TIER_L2],
         tier_dir[NEWS_TIER_L3], tier_dir[NEWS_TIER_L4],
         math.log1p(max(0.0, corrob_sum)), float(novelty),
-        clip(tape_signed / 25.0, -5.0, 5.0),
+        clip(tape_signed / 25.0, -5.0, 5.0) if active_count > 0 else 0.0,
         math.log1p(max(0, active_count)),
     ]
     vec = np.asarray(feats, dtype=np.float64)
@@ -721,8 +851,9 @@ def _herat_news_state_at(
         "tier_dir": tier_dir, "tier_abs": tier_abs,
         "corroboration": corrob_sum, "novelty": novelty,
         "tape_bps_signed": tape_signed, "denial_count": denial_count,
-        "max_fx_injection_usd_m": max([safe_float(r.get("fx_injection_usd_m")) for r in active] or [0.0]),
+        "max_fx_injection_usd_m": max([safe_float(r.get("fx_injection_usd_m")) for r, _ in active] or [0.0]),
         "ai_analyzed_news": int(ai_analyzed_news),
+        "sigma_mult": sigma_mult,
         "top_active_news": top_active_news,
     }
 
@@ -794,7 +925,7 @@ class _HeratPriorEngine:
         self.prior_global = float(np.mean(y))
         self.baseline_sigma = max(MIN_SIGMA_BPS, float(np.std(y)))
         abs_y = np.abs(y - self.prior_global)
-        self.abs_baseline = float(np.median(abs_y))
+        self.abs_baseline = float(np.mean(abs_y))
         if not math.isfinite(self.abs_baseline) or self.abs_baseline <= 1e-9:
             self.abs_baseline = max(1.0, self.baseline_sigma)
         from collections import defaultdict
@@ -842,10 +973,11 @@ class _HeratPriorEngine:
 
 
     def predict_one(self, session: str, weekday: int, is_open30: bool) -> dict[str, float]:
-        vol = self.vol_cells_session.get(session, 1.0)
-        vol = self.vol_cells_session_wd.get(f"{session}|{int(weekday)}", vol)
-        vol = self.vol_cells_session_open.get(f"{session}|{int(bool(is_open30))}", vol)
-        vol = float(clip(vol, 0.35, 2.5))
+        base_s = max(0.05, self.vol_cells_session.get(session, 1.0))
+        vol_sw = self.vol_cells_session_wd.get(f"{session}|{int(weekday)}", base_s)
+        vol_so = self.vol_cells_session_open.get(f"{session}|{int(bool(is_open30))}", base_s)
+        open_ratio = clip(vol_so / base_s, 0.7, 1.6)
+        vol = float(clip(vol_sw * open_ratio, 0.35, 2.5))
         prior = self.prior_sess.get(session, self.prior_global)
         prior = self.prior_sess_wd.get(f"{session}|{int(weekday)}", prior)
         sigma = max(MIN_SIGMA_BPS, self.baseline_sigma * vol)
@@ -918,8 +1050,11 @@ B0_FEATURE_NAMES = [
 ]
 
 
-def _herat_b0_features(pods: Mapping[str, Mapping[str, Any]], clock: Mapping[str, Any],
-                       weights: Sequence[float], hit_weights: Sequence[float]) -> np.ndarray:
+def _herat_b0_features(
+    pods: Mapping[str, Mapping[str, Any]], clock: Mapping[str, Any],
+    weights: Sequence[float], hit_weights: Sequence[float],
+    *, multiplicative: bool = False,
+) -> np.ndarray:
     def g(pod: str, key: str, default: float = 0.0) -> float:
         return safe_float((pods.get(pod) or {}).get(key), default)
     p1p, p1s, p1c = g("pod1", "pred_bps"), max(MIN_SIGMA_BPS, g("pod1", "sigma_bps", 15)), g("pod1", "confidence")
@@ -941,6 +1076,13 @@ def _herat_b0_features(pods: Mapping[str, Mapping[str, Any]], clock: Mapping[str
         agreement = 1.0 if (p1p > 0) == (p2p > 0) else -1.0
     w = list(weights) + [0.25] * max(0, 4 - len(weights))
     hw = list(hit_weights) + [0.0] * max(0, 4 - len(hit_weights))
+    if multiplicative:
+        tail = [
+            p1p * w[0], p2p * w[1], p3p * w[2], p4p * w[3],
+            p1p * hw[0], p2p * hw[1], p3p * hw[2], p4p * hw[3],
+        ]
+    else:
+        tail = [w[0], w[1], w[2], w[3], hw[0], hw[1], hw[2], hw[3]]
     feat = [
         p1p, p1n, p1c, p2p, p2n,
         p3p, p3n, 1.0 if g("pod3", "active_count") > 0 else 0.0,
@@ -951,7 +1093,7 @@ def _herat_b0_features(pods: Mapping[str, Mapping[str, Any]], clock: Mapping[str
         conflict_abs, conflict_norm, agreement,
         p1p * s1, p1p * s2, p1p * s3, p2p * s1, p2p * s2, p2p * s3,
         p1n * vol, p2n * vol,
-        w[0], w[1], w[2], w[3], hw[0], hw[1], hw[2], hw[3],
+        *tail,
     ]
     arr = np.asarray(feat, dtype=np.float64)
     return np.clip(np.where(np.isfinite(arr), arr, 0.0), -1e7, 1e7)
@@ -1282,6 +1424,7 @@ def _fit_herat_state(
     m1 = PyTorchSequenceRegressor(
         backend="tcn", seq_channels=SEQ_CHANNELS, tab_dim=int(X1.shape[1]),
         n_targets=k_h, seq_len=SEQ_LEN, hidden=20, epochs=8, batch_size=128, seed=42,
+        purge_bars=16, dilations=((1, 2, 4, 8), (1, 3, 9)), zero_y_mean=True,
     )
     m1.fit(seq1, X1, Y)
     pq1 = m1.predict_quantiles(seq1, X1)  # (N, K, 3)
@@ -1297,7 +1440,7 @@ def _fit_herat_state(
     for i, T in enumerate(origins):
         usd_c = filter_offers_causal(usd_all, int(T))
         usdt_c = filter_offers_causal(usdt_all, int(T))
-        vec, nm, diag = _herat_offer_features(usd_c, usdt_c, int(T))
+        vec, nm, diag = _herat_offer_features(usd_c, usdt_c, int(T), bars_main=bars_main)
         X2_rows.append(vec)
         vol_scale[i] = safe_float(diag.get("vol_scale_bps"), 22.0)
         if not pod2_names:
@@ -1315,24 +1458,29 @@ def _fit_herat_state(
         vh = np.clip(vol_scale * math.sqrt(float(h) / 60.0), floor_h, cap_h)
         p2_vol[:, hi] = vh
         valid = np.isfinite(Y[:, hi])
+        purge_h = max(1, int(round(int(h) / 15.0)))
         if int(valid.sum()) >= 2 and X2.shape[0] == n:
-            mod = PrunedVolNormLGBM(top_k=24, n_estimators=60, seed=42).fit(
+            mod = PrunedVolNormLGBM(top_k=24, n_estimators=60, seed=42, horizon_min=int(h)).fit(
                 X2[valid], Y[valid, hi], vol=vh[valid], row_mask=p2_active_mask[valid]
             )
             pred = mod.predict_bps(X2, vh) if X2.shape[1] else np.zeros(n)
             act_v = np.where(valid & p2_active_mask)[0]
-            if len(act_v) >= 60:
+            if len(act_v) >= 60 + purge_h:
                 cut_a = int(len(act_v) * 0.65)
-                tr_i, va_i = act_v[:cut_a], act_v[cut_a:]
-                m_oof2 = PrunedVolNormLGBM(top_k=24, n_estimators=60, seed=42).fit(
-                    X2[tr_i], Y[tr_i, hi], vol=vh[tr_i]
-                )
-                p_va2 = m_oof2.predict_bps(X2[va_i], vh[va_i])
-                zres = (Y[va_i, hi] - p_va2) / np.maximum(vh[va_i], 1e-6)
-                z10_raw, z90_raw = float(np.quantile(zres, 0.10)), float(np.quantile(zres, 0.90))
-                w_s = min(1.0, float(len(va_i)) / 300.0)
-                zq10 = w_s * z10_raw + (1.0 - w_s) * (-1.2816)
-                zq90 = w_s * z90_raw + (1.0 - w_s) * 1.2816
+                tr_i = act_v[:cut_a]
+                va_i = act_v[cut_a + purge_h:]
+                if len(va_i) >= 15:
+                    m_oof2 = PrunedVolNormLGBM(top_k=24, n_estimators=60, seed=42, horizon_min=int(h)).fit(
+                        X2[tr_i], Y[tr_i, hi], vol=vh[tr_i]
+                    )
+                    p_va2 = m_oof2.predict_bps(X2[va_i], vh[va_i])
+                    zres = (Y[va_i, hi] - p_va2) / np.maximum(vh[va_i], 1e-6)
+                    z10_raw, z90_raw = float(np.quantile(zres, 0.10)), float(np.quantile(zres, 0.90))
+                    w_s = min(1.0, float(len(va_i)) / 300.0)
+                    zq10 = w_s * z10_raw + (1.0 - w_s) * (-1.2816)
+                    zq90 = w_s * z90_raw + (1.0 - w_s) * 1.2816
+                else:
+                    zq10, zq90 = -1.2816, 1.2816
             else:
                 zres = (Y[valid, hi] - pred[valid]) / np.maximum(vh[valid], 1e-6)
                 if len(zres) >= 5:
@@ -1342,13 +1490,13 @@ def _fit_herat_state(
                     zq10, zq90 = -1.2816 * sd, 1.2816 * sd
             p2_models.append(mod.to_state())
         else:
-            mod = PrunedVolNormLGBM(top_k=24, n_estimators=30, seed=42)
+            mod = PrunedVolNormLGBM(top_k=24, n_estimators=30, seed=42, horizon_min=int(h))
             mod.fit(np.zeros((1, max(1, X2.shape[1]))), np.zeros(1))
             pred = np.zeros(n)
             zq10, zq90 = -1.2816, 1.2816
             p2_models.append(mod.to_state())
         p2_zq10.append(float(zq10)); p2_zq90.append(float(zq90))
-        p2_pred[:, hi] = pred
+        p2_pred[:, hi] = np.where(p2_active_mask, pred, 0.0)
 
     # ---------------- Pod 3: news hygiene + calibrated Ridge ----------------
     kept_news = _prepare_herat_news(news_items)
@@ -1412,13 +1560,17 @@ def _fit_herat_state(
         (np.asarray(p2_zq90) - np.asarray(p2_zq10))[None, :] / 2.5631 * p2_vol,
     ) if k_h else np.zeros((n, 0))
 
-    oof_p1 = p1_pred.copy()
+    oof_p1 = np.zeros((n, k_h), dtype=np.float64)
     oof_p1_sig = p1_sigma.copy()
     oof_p2 = np.zeros((n, k_h), dtype=np.float64)
     oof_p2_filled = np.zeros((n, k_h), dtype=bool)
     oof_p2_sig = p2_sigma.copy()
-    oof_p3 = p3_pred.copy()
+    oof_p3 = np.zeros((n, k_h), dtype=np.float64)
+    oof_p4 = np.zeros((n, k_h), dtype=np.float64)
+    oof_p4_sig = np.full((n, k_h), MIN_SIGMA_BPS, dtype=np.float64)
+    oof_p4_vm = np.ones((n, k_h), dtype=np.float64)
     oof_mask = np.zeros(n, dtype=bool)
+    purge_oof = 16
     if n >= 240:
         oof_blocks = [(int(n * 0.35), int(n * 0.55)), (int(n * 0.55), int(n * 0.78)), (int(n * 0.78), n)]
     elif n >= 160:
@@ -1430,24 +1582,28 @@ def _fit_herat_state(
     for b_tr, b_va in oof_blocks:
         if b_tr < 24 or b_va <= b_tr:
             continue
+        tr_end = max(12, b_tr - purge_oof)
+        t_cut = int(origins[b_tr]) if b_tr < n else 0
         oof_mask[b_tr:b_va] = True
         try:
             m1_b = PyTorchSequenceRegressor(
                 backend="tcn", seq_channels=SEQ_CHANNELS, tab_dim=int(X1.shape[1]),
-                n_targets=k_h, seq_len=SEQ_LEN, hidden=20, epochs=4, batch_size=128, seed=42,
+                n_targets=k_h, seq_len=SEQ_LEN, hidden=20, epochs=8, batch_size=128, seed=42,
+                purge_bars=16, dilations=((1, 2, 4, 8), (1, 3, 9)), zero_y_mean=True,
             )
-            m1_b.fit(seq1[:b_tr], X1[:b_tr], Y[:b_tr])
+            m1_b.fit(seq1[:tr_end], X1[:tr_end], Y[:tr_end])
             pq_b = m1_b.predict_quantiles(seq1[b_tr:b_va], X1[b_tr:b_va])
             oof_p1[b_tr:b_va, :] = np.clip(pq_b[:, :, 1], pq_b[:, :, 0], pq_b[:, :, 2])
             oof_p1_sig[b_tr:b_va, :] = np.maximum(MIN_SIGMA_BPS, (pq_b[:, :, 2] - pq_b[:, :, 0]) / 2.5631)
         except Exception:
             pass
         for hi, h in enumerate(horizons):
+            tr_h_mask = (np.arange(b_tr) < tr_end) & ((origins[:b_tr] + int(h) * 60) < t_cut)
             floor_h, cap_h = VOL_BOUNDS[int(h)]
             vh_all = np.clip(vol_scale * math.sqrt(float(h) / 60.0), floor_h, cap_h)
-            v_tr = np.isfinite(Y[:b_tr, hi])
+            v_tr = np.isfinite(Y[:b_tr, hi]) & tr_h_mask
             if int((v_tr & p2_active_mask[:b_tr]).sum()) >= 40 and X2.shape[0] == n:
-                m2_b = PrunedVolNormLGBM(top_k=24, n_estimators=60, seed=42).fit(
+                m2_b = PrunedVolNormLGBM(top_k=24, n_estimators=60, seed=42, horizon_min=int(h)).fit(
                     X2[:b_tr][v_tr], Y[:b_tr, hi][v_tr], vol=vh_all[:b_tr][v_tr],
                     row_mask=p2_active_mask[:b_tr][v_tr],
                 )
@@ -1468,25 +1624,46 @@ def _fit_herat_state(
                 )
                 m3_b.fit(X3[:b_tr][fm3], Y[:b_tr, hi][fm3])
                 oof_p3[b_tr:b_va, hi] = m3_b.predict(X3[b_tr:b_va])
-    # Active-tail 2-block expanding OOF for Pod 2 when market_store only covers the tail.
+            # Pure causal expanding-OOF Pod 4 prior (zero in-sample leak).
+            pr_b_idx = np.where(v_tr)[0]
+            if len(pr_b_idx) >= 5:
+                pr_b = _HeratPriorEngine().fit(
+                    Y[pr_b_idx, hi],
+                    [sessions[j] for j in pr_b_idx],
+                    [weekdays[j] for j in pr_b_idx],
+                    [opens[j] for j in pr_b_idx],
+                )
+                for j in range(b_tr, b_va):
+                    po_j = pr_b.predict_one(sessions[j], weekdays[j], opens[j])
+                    oof_p4[j, hi] = po_j["prior_bps"]
+                    oof_p4_sig[j, hi] = max(MIN_SIGMA_BPS, po_j["sigma_bps"])
+                    oof_p4_vm[j, hi] = po_j["vol_mult"]
+    # Active-tail purged 2-block expanding OOF for Pod 2 when market_store only covers the tail.
     for hi, h in enumerate(horizons):
+        purge_h = max(1, int(round(int(h) / 15.0)))
         if int(oof_p2_filled[:, hi].sum()) < 40 and X2.shape[0] == n:
             floor_h, cap_h = VOL_BOUNDS[int(h)]
             vh_all = np.clip(vol_scale * math.sqrt(float(h) / 60.0), floor_h, cap_h)
             act_v = np.where(np.isfinite(Y[:, hi]) & p2_active_mask)[0]
             m_a = len(act_v)
-            if m_a >= 60:
+            if m_a >= 60 + purge_h:
                 for a_tr, a_va in ((int(m_a * 0.45), int(m_a * 0.72)), (int(m_a * 0.72), m_a)):
-                    if a_tr >= 20 and a_va > a_tr:
-                        tr_i, va_i = act_v[:a_tr], act_v[a_tr:a_va]
-                        m2_a = PrunedVolNormLGBM(top_k=24, n_estimators=60, seed=42).fit(
+                    if a_tr >= 20 and a_va > a_tr + purge_h:
+                        tr_i, va_i = act_v[:a_tr], act_v[a_tr + purge_h:a_va]
+                        if len(va_i) == 0:
+                            continue
+                        m2_a = PrunedVolNormLGBM(top_k=24, n_estimators=60, seed=42, horizon_min=int(h)).fit(
                             X2[tr_i], Y[tr_i, hi], vol=vh_all[tr_i]
                         )
                         oof_p2[va_i, hi] = m2_a.predict_bps(X2[va_i], vh_all[va_i])
                         oof_p2_filled[va_i, hi] = True
-    meta_idx = np.where(oof_mask)[0] if int(oof_mask.sum()) >= 20 else np.arange(n)
+    has_oof = int(oof_mask.sum()) >= 20
+    if not has_oof:
+        oof_p1 = p1_pred.copy()
+        oof_p3 = p3_pred.copy()
+    meta_idx = np.where(oof_mask)[0] if has_oof else np.arange(n)
 
-    # ---------------- Pod 4: clock prior + Pod1/Pod2 interactions ------------
+    # ---------------- Pod 4: pure causal clock prior (V3.4) ----------------
     p4_prior_states: list[dict[str, Any]] = []
     p4_inter_states: list[dict[str, Any]] = []
     p4_resid_q10: list[float] = []
@@ -1506,29 +1683,15 @@ def _fit_herat_state(
         )
         pouts = [prior.predict_one(sessions[i], weekdays[i], opens[i]) for i in range(n)]
         for i in range(n):
-            p4_vol_mult[i, hi] = pouts[i]["vol_mult"]
-            p4_prior_bps[i, hi] = pouts[i]["prior_bps"]
-        X4 = np.vstack([
-            _pod4_interaction_features(
-                pouts[i]["prior_bps"], pouts[i]["vol_mult"],
-                float(oof_p1[i, hi]), float(oof_p2[i, hi]),
-                sessions[i], clocks[i]["is_hour16_handoff"], opens[i],
-            ) for i in range(n)
-        ]) if n else np.zeros((0, 19), dtype=np.float64)
-        X4_fit_mask = np.zeros(n, dtype=bool)
-        X4_fit_mask[meta_idx] = True
-        X4_fit_mask &= valid
-        if int(X4_fit_mask.sum()) < 8:
-            X4_fit_mask = valid
-        inter = B0HuberCombiner(alpha=150.0, epsilon=1.35)
-        if int(X4_fit_mask.sum()) >= 5 and n:
-            inter.fit(X4[X4_fit_mask], Y[X4_fit_mask, hi])
-            pred4 = inter.predict(X4) if n else np.zeros(0)
-            resid = Y[X4_fit_mask, hi] - pred4[X4_fit_mask]
+            p4_vol_mult[i, hi] = oof_p4_vm[i, hi] if (has_oof and oof_mask[i]) else pouts[i]["vol_mult"]
+            p4_prior_bps[i, hi] = oof_p4[i, hi] if (has_oof and oof_mask[i]) else pouts[i]["prior_bps"]
+        if has_oof:
+            pred4 = oof_p4[:, hi].copy()
+            oof_v = np.intersect1d(meta_idx, np.where(valid)[0])
+            resid = Y[oof_v, hi] - pred4[oof_v] if len(oof_v) else np.asarray([], dtype=np.float64)
         else:
-            inter.fit(np.zeros((1, X4.shape[1] if X4.ndim == 2 else 1)), np.zeros(1))
             pred4 = np.asarray([pouts[i]["prior_bps"] for i in range(n)], dtype=np.float64)
-            resid = Y[valid, hi] - pred4[valid] if int(valid.sum()) else np.asarray([])
+            resid = Y[valid, hi] - pred4[valid] if int(valid.sum()) else np.asarray([], dtype=np.float64)
         if len(resid) >= 5:
             q10, q90 = float(np.quantile(resid, 0.10)), float(np.quantile(resid, 0.90))
             sig4 = max(MIN_SIGMA_BPS, float(np.std(resid)))
@@ -1536,35 +1699,63 @@ def _fit_herat_state(
             sig4 = max(MIN_SIGMA_BPS, prior.r_sigma)
             q10, q90 = prior.r_q10, prior.r_q90
         p4_prior_states.append(prior.to_state())
-        p4_inter_states.append(inter.to_state())
+        p4_inter_states.append({})
         p4_resid_q10.append(float(q10)); p4_resid_q90.append(float(q90))
         p4_sigma_train.append(float(sig4))
         p4_pred[:, hi] = np.clip(pred4, -3.0 * sig4, 3.0 * sig4)
         p4_sigma[:, hi] = np.maximum(MIN_SIGMA_BPS, sig4 * p4_vol_mult[:, hi])
 
-    # ---------------- Pod 5: B0 Huber combiner + conformal bands -------------
+    # ---------------- Pod 5: B0 Huber combiner + multiplicative scorecard ----
     p5_models: list[dict[str, Any]] = []
     p5_conformal: list[dict[str, Any]] = []
+    oof_b0_pred = np.zeros((n, k_h), dtype=np.float64)
+    oof_b0_q10 = np.zeros((n, k_h), dtype=np.float64)
+    oof_b0_q50 = np.zeros((n, k_h), dtype=np.float64)
+    oof_b0_q90 = np.zeros((n, k_h), dtype=np.float64)
+    oof_b0_sig = np.full((n, k_h), MIN_SIGMA_BPS, dtype=np.float64)
+    oof_b0_valid = np.zeros((n, k_h), dtype=np.int8)
+    p3_sm_arr = np.asarray([safe_float(s.get("sigma_mult"), 1.0) for s in news_states], dtype=np.float64) if len(news_states) == n else np.ones(n, dtype=np.float64)
     for hi, h in enumerate(horizons):
+        h_sec = int(h) * 60
         valid = np.isfinite(Y[:, hi])
         oof_valid_idx = np.intersect1d(meta_idx, np.where(valid)[0])
-        if len(oof_valid_idx) >= 10:
-            inv_m = np.zeros(4, dtype=np.float64)
-            hit_m = np.zeros(4, dtype=np.float64)
-            y_m = Y[oof_valid_idx, hi]
-            for pk, pmat in enumerate((oof_p1, oof_p2, oof_p3, p4_pred)):
-                pm = pmat[oof_valid_idx, hi]
-                inv_m[pk] = 1.0 / max(float(np.mean(np.abs(pm - y_m))), 1.0)
-                dm = np.abs(pm) >= 10.0
-                nd = int(dm.sum())
-                if nd >= 10:
-                    hr = float(np.mean(np.sign(pm[dm]) == np.sign(y_m[dm])))
-                    shr = (nd * hr + 20.0 * 0.5) / (nd + 20.0)
-                    hit_m[pk] = max(0.0, shr - 0.5)
-            w_oof = (inv_m / inv_m.sum()).tolist() if inv_m.sum() > 1e-9 else [0.25] * 4
-            hw_oof = (hit_m / hit_m.sum()).tolist() if hit_m.sum() > 1e-9 else [0.0] * 4
-        else:
-            w_oof, hw_oof = [0.25] * 4, [0.0] * 4
+        # Causal rolling 30d OOF pod scorecard weights at each row i.
+        p1_rv_med = float(np.median(p1_sigma[meta_idx, hi])) if len(meta_idx) and n else 15.0
+        p1_rv_med = max(p1_rv_med, MIN_SIGMA_BPS)
+        p1_rv_fac = np.clip(oof_p1_sig[:, hi] / p1_rv_med, 0.70, 1.80) if n else np.ones(0)
+        ev = np.maximum(MIN_SIGMA_BPS, p4_sigma[:, hi] * np.sqrt(p1_rv_fac) * p3_sm_arr) if n else np.asarray([], dtype=np.float64)
+        max_abs = CLAMP_VOL_MULT * ev
+        w_mat = np.full((n, 4), 0.25, dtype=np.float64)
+        hw_mat = np.zeros((n, 4), dtype=np.float64)
+        p_mats = (oof_p1[:, hi], oof_p2[:, hi], oof_p3[:, hi], p4_pred[:, hi])
+        if n > 0 and len(oof_valid_idx) >= 10:
+            tgt_epochs_all = origins + h_sec
+            settled_order = oof_valid_idx[np.argsort(tgt_epochs_all[oof_valid_idx])]
+            settled_tgts = tgt_epochs_all[settled_order]
+            win_30d = 30 * 86400
+            for i in range(n):
+                Ti = int(origins[i])
+                hi_s = int(np.searchsorted(settled_tgts, Ti, side="left"))
+                lo_s = int(np.searchsorted(settled_tgts[:hi_s], Ti - win_30d, side="left"))
+                if hi_s - lo_s < 10:
+                    continue
+                sel_s = settled_order[lo_s:hi_s]
+                y_s = Y[sel_s, hi]
+                inv_m = np.zeros(4, dtype=np.float64)
+                hit_m = np.zeros(4, dtype=np.float64)
+                for pk in range(4):
+                    pm = p_mats[pk][sel_s]
+                    inv_m[pk] = 1.0 / max(float(np.mean(np.abs(pm - y_s))), 1.0)
+                    dm = np.abs(pm) >= 10.0
+                    nd = int(dm.sum())
+                    if nd >= 10:
+                        hr = float(np.mean(np.sign(pm[dm]) == np.sign(y_s[dm])))
+                        shr = (nd * hr + 20.0 * 0.5) / (nd + 20.0)
+                        hit_m[pk] = max(0.0, shr - 0.5)
+                if inv_m.sum() > 1e-9:
+                    w_mat[i] = inv_m / inv_m.sum()
+                if hit_m.sum() > 1e-9:
+                    hw_mat[i] = hit_m / hit_m.sum()
         rows: list[np.ndarray] = []
         for i in range(n):
             pods_i = {
@@ -1577,59 +1768,66 @@ def _fit_herat_state(
                 "pod4": {"pred_bps": float(p4_pred[i, hi]), "sigma_bps": float(p4_sigma[i, hi]),
                          "vol_mult": float(p4_vol_mult[i, hi]), "prior_bps": float(p4_prior_bps[i, hi])},
             }
-            rows.append(_herat_b0_features(pods_i, clocks[i], w_oof, hw_oof))
+            rows.append(_herat_b0_features(pods_i, clocks[i], w_mat[i], hw_mat[i], multiplicative=True))
         X5 = np.vstack(rows) if rows else np.zeros((0, len(B0_FEATURE_NAMES)), dtype=np.float64)
-        ev = np.maximum(MIN_SIGMA_BPS, p4_sigma[:, hi] if n else np.asarray([]))
-        max_abs = CLAMP_VOL_MULT * ev
         fit5_idx = oof_valid_idx if len(oof_valid_idx) >= 20 else np.where(valid)[0]
-        m5 = B0HuberCombiner(alpha=250.0, epsilon=1.35)
+        purge_5 = max(1, int(round(int(h) / 15.0)))
+        best_alpha = 600.0
         if len(fit5_idx) >= 5 and n:
-            m5.fit(X5[fit5_idx], Y[fit5_idx, hi])
-            if len(fit5_idx) >= 80:
-                c1 = int(len(fit5_idx) * 0.40)
-                c2 = int(len(fit5_idx) * 0.70)
-                m5_a = B0HuberCombiner(alpha=250.0, epsilon=1.35).fit(
-                    X5[fit5_idx[:c1]], Y[fit5_idx[:c1], hi]
+            m5, cal_idx, p_cal, best_alpha, _oof_alpha_map = select_b0_alpha_oof(
+                X5, Y[:, hi], ev, max_abs, fit5_idx, purge_5,
+                exempt_rare_indices=(5, 6, 8, 9),
+            )
+            resid_cal = (Y[cal_idx, hi] - p_cal) / np.maximum(ev[cal_idx], MIN_SIGMA_BPS)
+            ev_cal = ev[cal_idx]
+            vm_cal = ev[cal_idx]
+            oof_b0_pred[cal_idx, hi] = p_cal
+            oof_b0_valid[cal_idx, hi] = 1
+            if len(cal_idx):
+                q10c, q50c, q90c, sigc = vol_stratified_conformal(
+                    resid_cal, ev_cal, vm_cal, oof_b0_pred[cal_idx, hi], ev_cal, vm_cal, normalized=True
                 )
-                m5_b = B0HuberCombiner(alpha=250.0, epsilon=1.35).fit(
-                    X5[fit5_idx[:c2]], Y[fit5_idx[:c2], hi]
-                )
-                idx_a = fit5_idx[c1:c2]
-                idx_b = fit5_idx[c2:]
-                p_a = np.clip(m5_a.predict(X5[idx_a]), -max_abs[idx_a], max_abs[idx_a])
-                p_b = np.clip(m5_b.predict(X5[idx_b]), -max_abs[idx_b], max_abs[idx_b])
-                cal_idx = np.concatenate([idx_a, idx_b])
-                p_cal = np.concatenate([p_a, p_b])
-                resid_cal = Y[cal_idx, hi] - p_cal
-                ev_cal = ev[cal_idx]
-                vm_cal = p4_vol_mult[cal_idx, hi]
-            elif len(fit5_idx) >= 40:
-                cut5 = int(len(fit5_idx) * 0.65)
-                m5_cal = B0HuberCombiner(alpha=250.0, epsilon=1.35).fit(
-                    X5[fit5_idx[:cut5]], Y[fit5_idx[:cut5], hi]
-                )
-                cal_idx = fit5_idx[cut5:]
-                p_cal = np.clip(m5_cal.predict(X5[cal_idx]), -max_abs[cal_idx], max_abs[cal_idx])
-                resid_cal = Y[cal_idx, hi] - p_cal
-                ev_cal = ev[cal_idx]
-                vm_cal = p4_vol_mult[cal_idx, hi]
-            else:
-                p_cal = np.clip(m5.predict(X5[fit5_idx]), -max_abs[fit5_idx], max_abs[fit5_idx])
-                resid_cal = Y[fit5_idx, hi] - p_cal
-                ev_cal = ev[fit5_idx]
-                vm_cal = p4_vol_mult[fit5_idx, hi]
+                oof_b0_q10[cal_idx, hi] = q10c
+                oof_b0_q50[cal_idx, hi] = q50c
+                oof_b0_q90[cal_idx, hi] = q90c
+                oof_b0_sig[cal_idx, hi] = sigc
         else:
+            m5 = B0HuberCombiner(alpha=600.0, epsilon=1.35, vol_norm_target=True, exempt_rare_indices=(5, 6, 8, 9), shrink_intercept=True)
             m5.fit(np.zeros((1, X5.shape[1] if X5.ndim == 2 else 1)), np.zeros(1))
-            resid_cal = np.asarray([-30.0, 30.0], dtype=np.float64)
+            resid_cal = np.asarray([-1.2816, 1.2816], dtype=np.float64)
             ev_cal = np.asarray([15.0, 15.0], dtype=np.float64)
-            vm_cal = np.asarray([1.0, 1.0], dtype=np.float64)
+            vm_cal = np.asarray([15.0, 15.0], dtype=np.float64)
         ok_r = np.isfinite(resid_cal) & np.isfinite(ev_cal)
         p5_models.append(m5.to_state())
         p5_conformal.append({
-            "resid": [float(v) for v in (resid_cal[ok_r] if np.any(ok_r) else np.asarray([-30.0, 30.0]))],
+            "mode": "norm_resid_v34",
+            "selected_alpha": float(best_alpha),
+            "resid": [float(v) for v in (resid_cal[ok_r] if np.any(ok_r) else np.asarray([-1.2816, 1.2816]))],
             "vol": [float(v) for v in (ev_cal[ok_r] if np.any(ok_r) else np.asarray([15.0, 15.0]))],
-            "vm": [float(v) for v in (vm_cal[ok_r] if np.any(ok_r) else np.asarray([1.0, 1.0]))],
+            "vm": [float(v) for v in (vm_cal[ok_r] if np.any(ok_r) else np.asarray([15.0, 15.0]))],
+            "p1_rv_med": float(p1_rv_med),
         })
+    oof_export = {
+        "desk_key": DESK_KEY,
+        "horizons": list(horizons),
+        "origins": origins[meta_idx].tolist() if len(meta_idx) else [],
+        "meta_idx": meta_idx.tolist() if len(meta_idx) else [],
+        "b0_pred": oof_b0_pred[meta_idx].tolist() if len(meta_idx) else [],
+        "b0_q10": oof_b0_q10[meta_idx].tolist() if len(meta_idx) else [],
+        "b0_q50": oof_b0_q50[meta_idx].tolist() if len(meta_idx) else [],
+        "b0_q90": oof_b0_q90[meta_idx].tolist() if len(meta_idx) else [],
+        "b0_sigma": oof_b0_sig[meta_idx].tolist() if len(meta_idx) else [],
+        "b0_valid": oof_b0_valid[meta_idx].tolist() if len(meta_idx) else [],
+        "news_active": [int(news_states[i].get("active_count", 0)) for i in meta_idx] if len(meta_idx) else [],
+        "pod1_pred": oof_p1[meta_idx].tolist() if len(meta_idx) else [],
+        "pod2_pred": oof_p2[meta_idx].tolist() if len(meta_idx) else [],
+        "pod3_pred": oof_p3[meta_idx].tolist() if len(meta_idx) else [],
+        "pod4_pred": p4_pred[meta_idx].tolist() if len(meta_idx) else [],
+        "pod1_sigma": oof_p1_sig[meta_idx].tolist() if len(meta_idx) else [],
+        "pod2_sigma": oof_p2_sig[meta_idx].tolist() if len(meta_idx) else [],
+        "pod3_sigma": [float(s) for s in p3_baseline_sigma],
+        "pod4_sigma": p4_sigma[meta_idx].tolist() if len(meta_idx) else [],
+    }
     state = {
         "schema_version": contracts.SCHEMA_VERSION,
         "desk_key": DESK_KEY,
@@ -1647,14 +1845,17 @@ def _fit_herat_state(
             "resid_q90": p3_resid_q90, "baseline_sigma": p3_baseline_sigma,
         },
         "pod4": {
+            "mode": "pure_prior_v34",
             "prior": p4_prior_states, "interaction": p4_inter_states,
             "resid_q10": p4_resid_q10, "resid_q90": p4_resid_q90,
             "sigma_train": p4_sigma_train,
         },
         "pod5": {
+            "scorecard_mode": "multiplicative_v34",
             "models": p5_models, "conformal": p5_conformal,
             "feature_names": list(B0_FEATURE_NAMES),
         },
+        "_oof_export": oof_export,
         "last_spot": float(spots[-1]) if len(spots) else 0.0,
         "desk_db": desk_db,
         "meta": {
@@ -1713,7 +1914,7 @@ def _herat_compute_features(T: int, state: Mapping[str, Any], live_data: Mapping
     usdt_all = norm["offers"].get("WALLEX_PUBLIC_API") or norm["offers"].get("USDT_IRT")
     usd_c = filter_offers_causal(usd_all, T_int)
     usdt_c = filter_offers_causal(usdt_all, T_int)
-    vec2, names2, diag2 = _herat_offer_features(usd_c, usdt_c, T_int)
+    vec2, names2, diag2 = _herat_offer_features(usd_c, usdt_c, T_int, bars_main=bars_main)
     kept_news = _prepare_herat_news(norm["news"], T_cut=T_int)
     usdt_bars = filter_bars_causal(bars_coll.get("USDT_IRT"), T_int)
     news_state = _herat_news_state_at(kept_news, T_int, usdt_bars=usdt_bars)
@@ -1774,10 +1975,27 @@ def _predict_herat(
     p2_state = state["pod2"]
     vec2 = np.asarray(f["pod2_vec"], dtype=np.float64).reshape(1, -1)
     vol_scale = safe_float(f["pod2_diag"].get("vol_scale_bps"), 22.0)
+    stale_offers = bool(f["pod2_diag"].get("stale_offers", False))
     pod2_vals: list[dict[str, Any]] = []
     for hi, h in enumerate(horizons):
         floor_h, cap_h = VOL_BOUNDS[int(h)]
         vh = float(clip(vol_scale * math.sqrt(float(h) / 60.0), floor_h, cap_h))
+        if stale_offers:
+            z = 0.0
+            rz10 = safe_float((p2_state.get("resid_z10") or [0.0] * k_h)[hi], -1.2816)
+            rz90 = safe_float((p2_state.get("resid_z90") or [0.0] * k_h)[hi], 1.2816)
+            q10, q90 = rz10 * vh, rz90 * vh
+            sig = max(MIN_SIGMA_BPS, (q90 - q10) / 2.5631)
+            pod2_vals.append({
+                "pred_bps": 0.0, "q10_bps": float(q10), "q50_bps": 0.0,
+                "q90_bps": float(q90), "sigma_bps": sig,
+                "confidence": 0.0, "regime_tag": "STALE_OFFERS",
+                "payload": {"pod": "pod2", "arch": "V2_2_VolNorm_PrunedLGBM",
+                            "stale_offers": True,
+                            "vol_scale_bps": round(vol_scale, 3), "vol_h_bps": round(vh, 3),
+                            "n_features": int(vec2.shape[1])},
+            })
+            continue
         try:
             mod2 = PrunedVolNormLGBM.from_state(p2_state["models"][hi])
             if vec2.shape[1] > 0 and mod2.median is not None and len(mod2.median) == vec2.shape[1]:
@@ -1805,6 +2023,7 @@ def _predict_herat(
     p3_state = state["pod3"]
     feat3 = np.asarray(f["pod3_vec"], dtype=np.float64).reshape(1, -1)
     news_state = f["news_state"]
+    p3_sigma_mult = safe_float(news_state.get("sigma_mult"), 1.0)
     pod3_vals: list[dict[str, Any]] = []
     for hi, h in enumerate(horizons):
         try:
@@ -1812,7 +2031,7 @@ def _predict_herat(
             pred3 = float(mod3.predict(feat3)[0]) if feat3.shape[1] > 0 else 0.0
         except Exception:
             pred3 = 0.0
-        has_news = bool(np.any(np.abs(feat3) > 1e-9))
+        has_news = int(news_state.get("active_count", 0)) > 0
         base_sig = max(MIN_SIGMA_BPS, safe_float((p3_state.get("baseline_sigma") or [15.0] * k_h)[hi], 15.0))
         if not has_news:
             pred3 = 0.0
@@ -1821,8 +2040,8 @@ def _predict_herat(
         else:
             rq10 = safe_float((p3_state.get("resid_q10") or [-30.0] * k_h)[hi], -30.0)
             rq90 = safe_float((p3_state.get("resid_q90") or [30.0] * k_h)[hi], 30.0)
-            q10 = min(pred3, pred3 + rq10)
-            q90 = max(pred3, pred3 + rq90)
+            q10 = min(pred3, pred3 + rq10 * p3_sigma_mult)
+            q90 = max(pred3, pred3 + rq90 * p3_sigma_mult)
         sig = max(MIN_SIGMA_BPS, (q90 - q10) / 2.5631) if has_news else base_sig
         pod3_vals.append({
             "pred_bps": float(pred3), "q10_bps": float(q10), "q50_bps": float(pred3),
@@ -1835,6 +2054,7 @@ def _predict_herat(
                         "active_count": int(news_state["active_count"]),
                         "tier_dir": dict(news_state["tier_dir"]),
                         "novelty": int(news_state["novelty"]),
+                        "sigma_mult": round(p3_sigma_mult, 3),
                         "tape_bps_signed": round(safe_float(news_state["tape_bps_signed"]), 3),
                         "ai_analyzed_news": int(news_state.get("ai_analyzed_news", 0)),
                         "top_active_news": list(news_state.get("top_active_news") or [])},
@@ -1843,6 +2063,7 @@ def _predict_herat(
 
     # Pod 4
     p4_state = state["pod4"]
+    p4_pure = str(p4_state.get("mode") or "") == "pure_prior_v34"
     pod4_vals: list[dict[str, Any]] = []
     for hi, h in enumerate(horizons):
         try:
@@ -1850,17 +2071,20 @@ def _predict_herat(
         except Exception:
             prior = _HeratPriorEngine()
         pout = prior.predict_one(sessions, weekday, is_open30)
-        p1_pred = pod1_vals[hi]["pred_bps"]
-        p2_pred = pod2_vals[hi]["pred_bps"]
-        x4 = _pod4_interaction_features(
-            pout["prior_bps"], pout["vol_mult"], p1_pred, p2_pred,
-            sessions, bool(clock["is_hour16_handoff"]), is_open30,
-        ).reshape(1, -1)
-        try:
-            inter = B0HuberCombiner.from_state(p4_state["interaction"][hi])
-            pred4 = float(inter.predict(x4)[0]) if inter.coef_ is not None else pout["prior_bps"]
-        except Exception:
-            pred4 = pout["prior_bps"]
+        if p4_pure:
+            pred4 = float(pout["prior_bps"])
+        else:
+            p1_pred = pod1_vals[hi]["pred_bps"]
+            p2_pred = pod2_vals[hi]["pred_bps"]
+            x4 = _pod4_interaction_features(
+                pout["prior_bps"], pout["vol_mult"], p1_pred, p2_pred,
+                sessions, bool(clock["is_hour16_handoff"]), is_open30,
+            ).reshape(1, -1)
+            try:
+                inter = B0HuberCombiner.from_state(p4_state["interaction"][hi])
+                pred4 = float(inter.predict(x4)[0]) if inter.coef_ is not None else pout["prior_bps"]
+            except Exception:
+                pred4 = pout["prior_bps"]
         vm = max(0.05, pout["vol_mult"])
         rq10 = safe_float((p4_state.get("resid_q10") or [-30.0] * k_h)[hi], -30.0)
         rq90 = safe_float((p4_state.get("resid_q90") or [30.0] * k_h)[hi], 30.0)
@@ -1874,7 +2098,7 @@ def _predict_herat(
             "prior_bps": float(pout["prior_bps"]),
             "confidence": confidence_from_q(p10=q10, p90=q90, pred=pred4),
             "regime_tag": f"{sessions}|WD{weekday}",
-            "payload": {"pod": "pod4", "arch": "POD4_SESSION_REGIME_V1",
+            "payload": {"pod": "pod4", "arch": "POD4_PURE_PRIOR_V34" if p4_pure else "POD4_SESSION_REGIME_V1",
                         "session_phase": sessions, "vol_mult": round(vm, 4),
                         "prior_bps": round(float(pout["prior_bps"]), 4),
                         "is_open_30m": bool(is_open30),
@@ -1883,6 +2107,7 @@ def _predict_herat(
 
     # Pod 5: B0 numeric desk brain
     p5_state = state["pod5"]
+    p5_mult = str(p5_state.get("scorecard_mode") or "") == "multiplicative_v34"
     try:
         sc = CausalPodScorecard(
             DESK_KEY,
@@ -1893,9 +2118,6 @@ def _predict_herat(
     except Exception:
         wv = {"mae_w": {h: np.full(4, 0.25) for h in horizons},
               "hit_w": {h: np.zeros(4) for h in horizons}}
-    poddict_base = {
-        "pod1": {"pred_bps": pod1_vals, "sigma_bps": pod1_vals, "confidence": pod1_vals},
-    }
     b0_predictions: dict[int, HorizonPrediction] = {}
     b0_rows: list[dict[str, Any]] = []
     b0_numeric: dict[str, dict[str, Any]] = {}
@@ -1905,22 +2127,29 @@ def _predict_herat(
                      "pod4": p4v}
         w = wv["mae_w"].get(int(h), np.full(4, 0.25))
         hw = wv["hit_w"].get(int(h), np.zeros(4))
-        x5 = _herat_b0_features(pods_dict, clock, w, hw).reshape(1, -1)
+        x5 = _herat_b0_features(pods_dict, clock, w, hw, multiplicative=p5_mult).reshape(1, -1)
+        conf_st = (p5_state.get("conformal") or [{}] * k_h)[hi] or {}
+        is_norm_conf = str(conf_st.get("mode") or "") == "norm_resid_v34"
+        if is_norm_conf:
+            p1_rv_med = max(MIN_SIGMA_BPS, safe_float(conf_st.get("p1_rv_med"), 15.0))
+            p1_rv_fac = clip(float(p1v["sigma_bps"]) / p1_rv_med, 0.70, 1.80)
+            ev = max(MIN_SIGMA_BPS, float(p4v["sigma_bps"]) * math.sqrt(p1_rv_fac) * p3_sigma_mult)
+        else:
+            ev = max(MIN_SIGMA_BPS, float(p4v["sigma_bps"]))
         try:
             m5 = B0HuberCombiner.from_state(p5_state["models"][hi])
-            pred5_raw = float(m5.predict(x5)[0]) if m5.coef_ is not None else 0.0
+            pred5_raw = float(m5.predict(x5, vol=ev)[0]) if m5.coef_ is not None else 0.0
         except Exception:
             pred5_raw = 0.0
-        ev = max(MIN_SIGMA_BPS, float(p4v["sigma_bps"]))
         max_abs = CLAMP_VOL_MULT * ev
         pred5 = clip(pred5_raw, -max_abs, max_abs)
-        conf_st = (p5_state.get("conformal") or [{}] * k_h)[hi] or {}
-        resid_tr = np.asarray(conf_st.get("resid", [-30.0, 30.0]), dtype=np.float64)
+        resid_tr = np.asarray(conf_st.get("resid", [-1.2816, 1.2816] if is_norm_conf else [-30.0, 30.0]), dtype=np.float64)
         vol_tr = np.asarray(conf_st.get("vol", [15.0, 15.0]), dtype=np.float64)
-        vm_tr = np.asarray(conf_st.get("vm", [1.0, 1.0]), dtype=np.float64)
+        vm_tr = np.asarray(conf_st.get("vm", [15.0, 15.0] if is_norm_conf else [1.0, 1.0]), dtype=np.float64)
         q10a, q50a, q90a, sig5 = vol_stratified_conformal(
             resid_tr, vol_tr, vm_tr, np.asarray([pred5]), np.asarray([ev]),
-            np.asarray([float(p4v["vol_mult"])]),
+            np.asarray([ev if is_norm_conf else float(p4v["vol_mult"])]),
+            normalized=is_norm_conf,
         )
         q10 = clip(float(q10a[0]), -3.5 * ev, 3.5 * ev)
         q90 = clip(float(q90a[0]), -3.5 * ev, 3.5 * ev)
@@ -1951,7 +2180,7 @@ def _predict_herat(
         b0_numeric[str(h)] = {
             "pred_bps": hp.pred_return_bps, "q10_bps": hp.q10_bps,
             "q50_bps": hp.q50_bps, "q90_bps": hp.q90_bps,
-            "sigma_bps": hp.sigma_bps, "max_abs_bps": max_abs,
+            "sigma_bps": hp.sigma_bps, "max_abs_bps": 2.0 * sig5,
         }
 
 
@@ -1980,7 +2209,15 @@ def _predict_herat(
             } for hi, h in enumerate(horizons)
         },
         "spread_tom_today_bps": _p2_get("spread_tom_today_bps"),
+        "spread_tom_cash_bps": _p2_get("spread_tom_cash_bps"),
         "usdt_minus_tom_bps": _p2_get("usdt_minus_tom_bps"),
+        "usdt_ret_60m_bps": _p2_get("usdt_ret_60m_bps"),
+        "ret_tom_60m_bps": _p2_get("ret_tom_60m_bps"),
+        "flow_net_imb_15m": _p2_get("flow_net_imb_15m"),
+        "p2_active": bool(not stale_offers),
+        "stale_offers": bool(stale_offers),
+        "p4_vol_mult": round(float(pod4_vals[0]["vol_mult"]), 4) if pod4_vals else 1.0,
+        "news_sigma_mult": round(float(p3_sigma_mult), 3),
         "news_active": int(news_state.get("active_count", 0)),
         "ai_analyzed_news": int(news_state.get("ai_analyzed_news", 0)),
         "top_active_news": list(news_state.get("top_active_news") or []),
@@ -1990,7 +2227,7 @@ def _predict_herat(
         "runtime_conn": desk_conn,
         "runtime_db_path": runtime_db_path,
     }
-    for opt_key in ("api_key", "env_path", "model_id", "daily_budget_usd", "http_call", "utc_date"):
+    for opt_key in ("api_key", "env_path", "model_id", "daily_budget_usd", "http_call", "utc_date", "budget_conn", "budget_db_path"):
         if opt_key in kwargs and kwargs[opt_key] is not None:
             llm_call_kwargs[opt_key] = kwargs[opt_key]
     llm_out = call_desk_head_llm(DESK_KEY, T_int, b0_numeric, dossier, **llm_call_kwargs)

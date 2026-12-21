@@ -250,6 +250,7 @@ class VolStratifiedConformal:
         self.q75: float = NORM_80_Z
         self.mults: list[float] = [1.0]
         self.n_cal: int = 0
+        self.mode: str = "empirical_tercile_v34"
 
     def fit(
         self,
@@ -265,6 +266,7 @@ class VolStratifiedConformal:
         res, vol = res[ok], vol[ok]
         self.alpha = float(alpha)
         self.n_cal = int(res.size)
+        self.mode = "empirical_tercile_v34"
         if res.size < 5:
             self.vol_q = []
             self.q40_q60 = NORM_80_Z
@@ -275,34 +277,53 @@ class VolStratifiedConformal:
         norm = res / np.maximum(vol, 1e-9)
         q_level = min(max(float(alpha), 0.05), 0.99)
         q80 = float(np.quantile(norm, q_level))
-        self.vol_q = [float(x) for x in np.quantile(vol, [0.33, 0.66])]
-        self.q40_q60 = float(clip(q80, 0.1, 5.0))
-        self.q25 = float(clip(q80 * 0.85, 0.05, 5.0))
-        self.q75 = float(clip(max(q80 * 1.1, self.q40_q60), 0.05, 6.0))
-        self.mults = [1.05, 1.0, 1.15]
+        q80_safe = float(clip(q80, 0.1, 5.0))
+        q_lo, q_hi = [float(x) for x in np.quantile(vol, [0.33, 0.66])]
+        self.vol_q = [q_lo, q_hi]
+        self.q40_q60 = q80_safe
+        self.q25 = float(clip(q80_safe * 0.85, 0.05, 5.0))
+        self.q75 = float(clip(max(q80_safe * 1.1, self.q40_q60), 0.05, 6.0))
+        # Empirical per-tercile conformal ratios (no hardcoded upward inflation)
+        masks = [vol < q_lo, (vol >= q_lo) & (vol <= q_hi), vol > q_hi]
+        emp_mults: list[float] = []
+        for m in masks:
+            if int(np.sum(m)) >= 12:
+                qm = float(np.quantile(norm[m], q_level))
+                emp_mults.append(float(clip(qm / max(q80_safe, 1e-6), 0.75, 1.50)))
+            else:
+                emp_mults.append(1.0)
+        self.mults = emp_mults
         return self
 
     def mult_for(self, vol: float) -> float:
         if len(self.vol_q) < 2 or not math.isfinite(safe_float(vol, float("nan"))):
             return 1.0
         v = safe_float(vol, 0.0)
-        if v < self.vol_q[0]:
-            m = 1.05
-        elif v > self.vol_q[1]:
-            m = 1.15
+        if len(self.mults) >= 3:
+            if v < self.vol_q[0]:
+                m = self.mults[0]
+            elif v > self.vol_q[1]:
+                m = self.mults[2]
+            else:
+                m = self.mults[1]
         else:
-            m = 1.0
+            m = self.mults[0] if self.mults else 1.0
         return float(min(max(m, CONFORMAL_MULT_CLIP[0]), CONFORMAL_MULT_CLIP[1]))
 
     def interval(self, pred: float, vol: float) -> tuple[float, float, float, float]:
         p = safe_float(pred, 0.0)
         v = max(safe_float(vol, SIGMA_FLOOR_BPS), 1e-6)
         mult = self.mult_for(v)
-        hw = max(self.q40_q60 * v * mult, SIGMA_FLOOR_BPS * 0.5)
+        # Gentle narrow floor at 0.75 * sigma_cov when empirical conformal is tighter
+        raw_hw = self.q40_q60 * v * mult
+        hw = max(raw_hw, 0.75 * v * NORM_80_Z, SIGMA_FLOOR_BPS * 0.5)
+        if self.mode != "empirical_tercile_v34":
+            hw = max(raw_hw, SIGMA_FLOOR_BPS * 0.5)
         return float(p - hw), float(p), float(p + hw), float(hw)
 
     def to_state(self) -> dict[str, Any]:
         return {
+            "mode": str(self.mode),
             "alpha": float(self.alpha),
             "vol_q": [float(x) for x in self.vol_q],
             "q40_q60": float(self.q40_q60),
@@ -317,6 +338,7 @@ class VolStratifiedConformal:
         obj = cls(float((state or {}).get("alpha", CONFORMAL_ALPHA)))
         if not isinstance(state, Mapping):
             return obj
+        obj.mode = str(state.get("mode") or "legacy_v33")
         obj.vol_q = [float(x) for x in state.get("vol_q", [])]
         obj.q40_q60 = safe_float(state.get("q40_q60"), NORM_80_Z)
         obj.q25 = safe_float(state.get("q25"), obj.q40_q60 * 0.85)
@@ -338,11 +360,14 @@ class CausalCovarianceEngine:
         self.regime_min_eig: dict[str, tuple[float, float]] = {}
         self.beta_herat_to_db: dict[str, float] = {}
         self.beta_xau_to_db: dict[str, float] = {}
+        self.beta_intercept: dict[str, float] = {}
         self.regime_cov_h: dict[str, np.ndarray] = {}
         self.beta_herat_to_db_h: dict[str, float] = {}
         self.beta_xau_to_db_h: dict[str, float] = {}
+        self.beta_intercept_h: dict[str, float] = {}
         self.n_rows: dict[str, dict[str, int]] = {}
         self.audit: dict[str, Any] = {}
+        self.mode: str = "residual_v34"
         for reg in WEEKEND_REGIMES:
             axes = 2 if reg == "SAT_SUN_XAU_CLOSED" else 3
             self._fallback_regime(reg, axes)
@@ -350,20 +375,36 @@ class CausalCovarianceEngine:
 
     @staticmethod
     def _fit_cov_block(
-        reg: str, rh: list[float], rx: list[float], rb: list[float]
-    ) -> tuple[np.ndarray, np.ndarray, tuple[float, float], float, float] | None:
+        reg: str, rh: list[float], rx: list[float], rb: list[float],
+        *,
+        res_h: list[float] | None = None,
+        res_x: list[float] | None = None,
+        res_b: list[float] | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, tuple[float, float], float, float, float] | None:
         if len(rh) < MIN_COV_ROWS:
             return None
+        H = np.asarray(rh, dtype=np.float64)
+        B = np.asarray(rb, dtype=np.float64)
+        use_res = (
+            res_h is not None and res_b is not None
+            and len(res_h) >= MIN_COV_ROWS and len(res_b) >= MIN_COV_ROWS
+            and (reg == "SAT_SUN_XAU_CLOSED" or (res_x is not None and len(res_x) >= MIN_COV_ROWS))
+        )
         if reg == "SAT_SUN_XAU_CLOSED":
-            arr = np.column_stack([np.asarray(rh), np.asarray(rb)])
+            arr = (
+                np.column_stack([np.asarray(res_h, dtype=np.float64), np.asarray(res_b, dtype=np.float64)])
+                if use_res else np.column_stack([H, B])
+            )
             raw = np.cov(arr.T, ddof=1)
             if raw.ndim == 0:
                 raw = np.array([[float(raw), 0.0], [0.0, float(raw)]], dtype=np.float64)
-            raw = np.asarray(raw, dtype=np.float64) + np.diag(
-                [WEEKEND_GAP_BOOST, WEEKEND_GAP_BOOST]
-            )
+            raw = np.asarray(raw, dtype=np.float64)
+            mean_var = float(max(np.mean(np.diag(raw)), PSD_MIN_EIG))
+            raw = raw + np.diag([WEEKEND_GAP_BOOST, WEEKEND_GAP_BOOST])
             diag = np.diag(np.diag(raw))
-            shrunk = (1.0 - SHRINKAGE_LAMBDA) * raw + SHRINKAGE_LAMBDA * diag
+            shrunk = (1.0 - SHRINKAGE_LAMBDA) * raw + SHRINKAGE_LAMBDA * diag + 0.05 * mean_var * np.eye(2)
+            # Weekend variance multiplier (1.05x) to account for illiquid gap risk
+            shrunk = shrunk * 1.05
             proj, min_before = _psd_project(shrunk)
             w_gap = math.sqrt(max(float(proj[0, 0]), 0.0))
             gap_floor = max(WEEKEND_GAP_STD_RATIO * w_gap, 1e-3)
@@ -371,39 +412,57 @@ class CausalCovarianceEngine:
                 proj = proj.copy()
                 proj[1, 1] = gap_floor ** 2
                 proj, _ = _psd_project(proj)
-            H = np.asarray(rh, dtype=np.float64)
-            B = np.asarray(rb, dtype=np.float64)
-            bh = CausalCovarianceEngine._ridge_scalar(H, B)
-            return raw, proj, (float(min_before), float(np.linalg.eigvalsh(proj).min())), bh, 0.0
-        arr = np.column_stack([np.asarray(rh), np.asarray(rx), np.asarray(rb)])
+            mu_h, mu_b = float(np.mean(H)), float(np.mean(B))
+            bh = CausalCovarianceEngine._ridge_scalar(H - mu_h, B - mu_b)
+            b0 = mu_b - bh * mu_h
+            return raw, proj, (float(min_before), float(np.linalg.eigvalsh(proj).min())), bh, 0.0, float(b0)
+        X_raw = np.asarray(rx, dtype=np.float64)
+        arr = (
+            np.column_stack([
+                np.asarray(res_h, dtype=np.float64),
+                np.asarray(res_x, dtype=np.float64),
+                np.asarray(res_b, dtype=np.float64),
+            ]) if use_res else np.column_stack([H, X_raw, B])
+        )
         raw = np.asarray(np.cov(arr.T, ddof=1), dtype=np.float64)
+        mean_var = float(max(np.mean(np.diag(raw)), PSD_MIN_EIG))
         diag = np.diag(np.diag(raw))
-        shrunk = (1.0 - SHRINKAGE_LAMBDA) * raw + SHRINKAGE_LAMBDA * diag
+        shrunk = (1.0 - SHRINKAGE_LAMBDA) * raw + SHRINKAGE_LAMBDA * diag + 0.05 * mean_var * np.eye(3)
         proj, min_before = _psd_project(shrunk)
-        X = np.column_stack([np.asarray(rh), np.asarray(rx)])
-        B = np.asarray(rb, dtype=np.float64)
-        bh, bx = CausalCovarianceEngine._ridge_two(X, B)
-        return raw, proj, (float(min_before), float(np.linalg.eigvalsh(proj).min())), bh, bx
+        mu_h, mu_x, mu_b = float(np.mean(H)), float(np.mean(X_raw)), float(np.mean(B))
+        Xc = np.column_stack([H - mu_h, X_raw - mu_x])
+        bh, bx = CausalCovarianceEngine._ridge_two(Xc, B - mu_b)
+        b0 = mu_b - bh * mu_h - bx * mu_x
+        return raw, proj, (float(min_before), float(np.linalg.eigvalsh(proj).min())), bh, bx, float(b0)
 
     def fit(
         self,
         outcomes: Sequence[Mapping[str, Any]],
         grid_by_origin: Mapping[int, Mapping[str, Any]],
+        relay_pred_lookup: Mapping[tuple[int, int, str], float] | None = None,
     ) -> "CausalCovarianceEngine":
+        self.mode = "residual_v34"
         self.regime_cov_h = {}
         self.beta_herat_to_db_h = {}
         self.beta_xau_to_db_h = {}
+        self.beta_intercept = {}
+        self.beta_intercept_h = {}
+        plook = relay_pred_lookup or {}
         for reg in WEEKEND_REGIMES:
             rh: list[float] = []
             rx: list[float] = []
             rb: list[float] = []
-            by_h: dict[int, tuple[list[float], list[float], list[float]]] = {
-                int(hh): ([], [], []) for hh in contracts.HORIZONS_MINUTES
+            res_h: list[float] = []
+            res_x: list[float] = []
+            res_b: list[float] = []
+            by_h: dict[int, tuple[list[float], list[float], list[float], list[float], list[float], list[float]]] = {
+                int(hh): ([], [], [], [], [], []) for hh in contracts.HORIZONS_MINUTES
             }
             for o in outcomes:
                 if safe_int(o.get("is_bubble_valid"), 0) != 1:
                     continue
-                g = grid_by_origin.get(safe_int(o.get("origin_epoch"), -1))
+                orig_i = safe_int(o.get("origin_epoch"), -1)
+                g = grid_by_origin.get(orig_i)
                 if g is None:
                     continue
                 g_reg = str(g.get("weekend_regime") or "")
@@ -429,32 +488,54 @@ class CausalCovarianceEngine:
                 rx.append(fx_v)
                 rb.append(fb_v)
                 h_i = safe_int(o.get("horizon_min"), -1)
+                ph_p = plook.get((orig_i, h_i, "HERAT"))
+                px_p = plook.get((orig_i, h_i, "XAU"))
+                pb_p = plook.get((orig_i, h_i, "ABSHODEH"))
+                has_res = (
+                    ph_p is not None and pb_p is not None
+                    and math.isfinite(float(ph_p)) and math.isfinite(float(pb_p))
+                    and (reg == "SAT_SUN_XAU_CLOSED" or (px_p is not None and math.isfinite(float(px_p))))
+                )
+                if has_res:
+                    res_h.append(fh_v - float(ph_p))
+                    res_x.append((fx_v - float(px_p)) if reg != "SAT_SUN_XAU_CLOSED" else 0.0)
+                    res_b.append(fb_v - float(pb_p))
                 if h_i in by_h:
                     by_h[h_i][0].append(fh_v)
                     by_h[h_i][1].append(fx_v)
                     by_h[h_i][2].append(fb_v)
+                    if has_res:
+                        by_h[h_i][3].append(fh_v - float(ph_p))
+                        by_h[h_i][4].append((fx_v - float(px_p)) if reg != "SAT_SUN_XAU_CLOSED" else 0.0)
+                        by_h[h_i][5].append(fb_v - float(pb_p))
 
             axes = 2 if reg == "SAT_SUN_XAU_CLOSED" else 3
-            fitted = self._fit_cov_block(reg, rh, rx, rb)
+            fitted = self._fit_cov_block(reg, rh, rx, rb, res_h=res_h, res_x=res_x, res_b=res_b)
             if fitted is not None:
-                raw, proj, eig_pair, bh, bx = fitted
+                raw, proj, eig_pair, bh, bx, b0 = fitted
                 self.regime_cov_raw[reg] = raw
                 self.regime_cov[reg] = proj
                 self.regime_min_eig[reg] = eig_pair
                 self.beta_herat_to_db[reg] = bh
                 self.beta_xau_to_db[reg] = bx
-                self.n_rows[reg] = {"n": len(rh), "active_axes": axes}
+                self.beta_intercept[reg] = b0
+                self.n_rows[reg] = {
+                    "n": len(rh),
+                    "n_res": len(res_h),
+                    "active_axes": axes,
+                }
             else:
                 self._fallback_regime(reg, axes)
 
-            for h_i, (rhh, rxh, rbh) in by_h.items():
+            for h_i, (rhh, rxh, rbh, reh, rex, reb) in by_h.items():
                 hkey = f"{reg}|h{int(h_i)}"
-                hfitted = self._fit_cov_block(reg, rhh, rxh, rbh)
+                hfitted = self._fit_cov_block(reg, rhh, rxh, rbh, res_h=reh, res_x=rex, res_b=reb)
                 if hfitted is not None:
-                    _raw_h, proj_h, _eig_h, bh_h, bx_h = hfitted
+                    _raw_h, proj_h, _eig_h, bh_h, bx_h, b0_h = hfitted
                     self.regime_cov_h[hkey] = proj_h
                     self.beta_herat_to_db_h[hkey] = bh_h
                     self.beta_xau_to_db_h[hkey] = bx_h
+                    self.beta_intercept_h[hkey] = b0_h
 
         self._build_audit()
         return self
@@ -489,10 +570,11 @@ class CausalCovarianceEngine:
             cov = np.diag([25.0, 25.0, 16.0]).astype(np.float64)
             self.beta_herat_to_db[reg] = -0.10
             self.beta_xau_to_db[reg] = -0.10
+        self.beta_intercept[reg] = 0.0
         self.regime_cov[reg] = cov
         self.regime_cov_raw[reg] = cov.copy()
         self.regime_min_eig[reg] = (PSD_MIN_EIG, PSD_MIN_EIG)
-        self.n_rows[reg] = {"n": 0, "active_axes": int(axes)}
+        self.n_rows[reg] = {"n": 0, "n_res": 0, "active_axes": int(axes)}
 
     def _build_audit(self) -> None:
         audit: dict[str, Any] = {}
@@ -518,6 +600,7 @@ class CausalCovarianceEngine:
                 "corr_projected": corr,
                 "beta_herat_to_db": float(self.beta_herat_to_db.get(reg, 0.0)),
                 "beta_xau_to_db": float(self.beta_xau_to_db.get(reg, 0.0)),
+                "beta_intercept": float(self.beta_intercept.get(reg, 0.0)),
             }
         self.audit = audit
 
@@ -578,6 +661,7 @@ class CausalCovarianceEngine:
             sigma_eff = self._blend_cov_with_desk_sigmas(
                 cov, [sh if safe_int(fh, 0) == 1 else 0.0, sa if fa_on else 0.0]
             )
+            extra_var = 0.0
             if fa_on:
                 w = np.array([1.0, 1.0], dtype=np.float64)
                 herat_c = h_rem
@@ -587,10 +671,17 @@ class CausalCovarianceEngine:
                     hkey, self.beta_herat_to_db.get("SAT_SUN_XAU_CLOSED", 0.0)
                 )) if use_bubble > 0 else 0.0
                 bh = max(min(bh, 0.5), -0.8)
+                b0 = float(self.beta_intercept_h.get(
+                    hkey, self.beta_intercept.get("SAT_SUN_XAU_CLOSED", 0.0)
+                )) if use_bubble > 0 else 0.0
                 w = np.array([1.0 + bh, 0.0], dtype=np.float64)
-                herat_c = h_rem + bh * h_rem
+                herat_c = h_rem + bh * h_rem + b0
                 bubble_c = 0.0
-            var = max(float(w @ sigma_eff @ w), PSD_MIN_EIG)
+                # Retain missing bubble desk variance instead of zeroing uncertainty
+                extra_var += float(max(sigma_eff[1, 1], 0.0))
+            if safe_int(fh, 0) == 0:
+                extra_var += float(max(sigma_eff[0, 0], 0.0))
+            var = max(float(w @ sigma_eff @ w) + extra_var, PSD_MIN_EIG)
             sigma_cov = max(math.sqrt(var), SIGMA_FLOOR_BPS)
             xau_c = 0.0
         else:
@@ -607,6 +698,7 @@ class CausalCovarianceEngine:
                     sa if fa_on else 0.0,
                 ],
             )
+            extra_var = 0.0
             if fa_on:
                 w = np.array([1.0, 1.0 if xau_active else 0.0, 1.0], dtype=np.float64)
                 herat_c = h_rem
@@ -619,13 +711,22 @@ class CausalCovarianceEngine:
                 bx = float(self.beta_xau_to_db_h.get(
                     hkey, self.beta_xau_to_db.get(eff_reg, 0.0)
                 )) if (use_bubble > 0 and xau_active) else 0.0
+                b0 = float(self.beta_intercept_h.get(
+                    hkey, self.beta_intercept.get(eff_reg, 0.0)
+                )) if use_bubble > 0 else 0.0
                 bh = max(min(bh, 0.5), -0.8)
                 bx = max(min(bx, 0.5), -0.8)
                 w = np.array([1.0 + bh, (1.0 + bx) if xau_active else 0.0, 0.0], dtype=np.float64)
-                herat_c = h_rem + bh * h_rem
+                herat_c = h_rem + bh * h_rem + b0
                 xau_c = x_rem + bx * x_rem
                 bubble_c = 0.0
-            var = max(float(w @ sigma_eff @ w), PSD_MIN_EIG)
+                # Retain missing bubble desk variance
+                extra_var += float(max(sigma_eff[2, 2], 0.0))
+            if safe_int(fh, 0) == 0:
+                extra_var += float(max(sigma_eff[0, 0], 0.0))
+            if not xau_active:
+                extra_var += float(max(sigma_eff[1, 1], 0.0))
+            var = max(float(w @ sigma_eff @ w) + extra_var, PSD_MIN_EIG)
             sigma_cov = max(math.sqrt(var), SIGMA_FLOOR_BPS)
         reconcile_c = 0.0
         total = herat_c + xau_c + bubble_c + reconcile_c
@@ -641,6 +742,7 @@ class CausalCovarianceEngine:
 
     def to_state(self) -> dict[str, Any]:
         return {
+            "mode": str(self.mode),
             "regime_cov": {k: v.tolist() for k, v in self.regime_cov.items()},
             "regime_cov_raw": {k: v.tolist() for k, v in self.regime_cov_raw.items()},
             "regime_min_eig": {
@@ -648,9 +750,11 @@ class CausalCovarianceEngine:
             },
             "beta_herat_to_db": {k: float(v) for k, v in self.beta_herat_to_db.items()},
             "beta_xau_to_db": {k: float(v) for k, v in self.beta_xau_to_db.items()},
+            "beta_intercept": {k: float(v) for k, v in self.beta_intercept.items()},
             "regime_cov_h": {k: v.tolist() for k, v in self.regime_cov_h.items()},
             "beta_herat_to_db_h": {k: float(v) for k, v in self.beta_herat_to_db_h.items()},
             "beta_xau_to_db_h": {k: float(v) for k, v in self.beta_xau_to_db_h.items()},
+            "beta_intercept_h": {k: float(v) for k, v in self.beta_intercept_h.items()},
             "n_rows": {k: dict(v) for k, v in self.n_rows.items()},
             "audit": _sanitize_json_obj(self.audit),
         }
@@ -660,6 +764,7 @@ class CausalCovarianceEngine:
         obj = cls()
         if not isinstance(state, Mapping):
             return obj
+        obj.mode = str(state.get("mode") or "legacy_v33")
         obj.regime_cov = {
             str(k): np.asarray(v, dtype=np.float64)
             for k, v in (state.get("regime_cov") or {}).items()
@@ -678,6 +783,9 @@ class CausalCovarianceEngine:
         obj.beta_xau_to_db = {
             str(k): float(v) for k, v in (state.get("beta_xau_to_db") or {}).items()
         }
+        obj.beta_intercept = {
+            str(k): float(v) for k, v in (state.get("beta_intercept") or {}).items()
+        }
         obj.regime_cov_h = {
             str(k): np.asarray(v, dtype=np.float64)
             for k, v in (state.get("regime_cov_h") or {}).items()
@@ -687,6 +795,9 @@ class CausalCovarianceEngine:
         }
         obj.beta_xau_to_db_h = {
             str(k): float(v) for k, v in (state.get("beta_xau_to_db_h") or {}).items()
+        }
+        obj.beta_intercept_h = {
+            str(k): float(v) for k, v in (state.get("beta_intercept_h") or {}).items()
         }
         obj.n_rows = {
             str(k): {kk: int(vv) for kk, vv in dict(v).items()}
@@ -724,6 +835,7 @@ class MasterDeskScorecard:
                 "ts_p": np.zeros(0, dtype=np.int64),
                 "cs_w": z,
                 "cs_abs_err": z,
+                "cs_abs_act": z,
                 "cs_err": z,
                 "cs_hit": z,
                 "cs_covhit": z,
@@ -733,8 +845,9 @@ class MasterDeskScorecard:
         pred_p = np.array([safe_float(r[4]) for r in pred_recs], dtype=np.float64)
         err = pred_p - act_p
         abs_err = np.abs(err)
+        abs_act = np.abs(act_p)
         hit = (np.sign(pred_p) == np.sign(act_p)).astype(np.float64)
-        covhit = (abs_err <= np.maximum(np.abs(act_p), 10.0)).astype(np.float64)
+        covhit = (abs_err <= np.maximum(abs_act, 10.0)).astype(np.float64)
         t_ref = float(ts_p[-1]) if ts_p.size else 0.0
         w_rel = np.exp((ts_p.astype(np.float64) - t_ref) / SCORECARD_TAU_SEC)
         return {
@@ -742,6 +855,7 @@ class MasterDeskScorecard:
             "ts_p": ts_p,
             "cs_w": np.cumsum(w_rel),
             "cs_abs_err": np.cumsum(w_rel * abs_err),
+            "cs_abs_act": np.cumsum(w_rel * abs_act),
             "cs_err": np.cumsum(w_rel * err),
             "cs_hit": np.cumsum(w_rel * hit),
             "cs_covhit": np.cumsum(w_rel * covhit),
@@ -786,6 +900,8 @@ class MasterDeskScorecard:
                 if act is None:
                     continue
                 pred = lookup.get((origin, h, desk))
+                if desk == "XAU" and _is_xau_closed(origin) == 1:
+                    continue
                 pred_v = safe_float(pred, float("nan")) if pred is not None else None
                 if pred_v is not None and not math.isfinite(pred_v):
                     pred_v = None
@@ -802,8 +918,12 @@ class MasterDeskScorecard:
     ) -> "MasterDeskScorecard":
         if conn is None:
             return cls()
+        cols = (
+            "origin_epoch", "horizon_min", "target_epoch", "actual_herat_log_bps",
+            "actual_xau_log_bps", "actual_bubble_delta_bps", "is_bubble_valid", "is_price_valid",
+        )
+        cutoff_60d = int(T) - 60 * 86400 if T is not None else None
         if T is not None:
-            cutoff_60d = int(T) - 60 * 86400
             rows = []
             try:
                 rows = conn.execute(
@@ -826,6 +946,7 @@ class MasterDeskScorecard:
                         "ORDER BY target_epoch ASC",
                         (int(T),),
                     ).fetchall()
+                    cutoff_60d = None
                 except sqlite3.Error:
                     return cls()
         else:
@@ -848,16 +969,23 @@ class MasterDeskScorecard:
             relay_lookup = {}
             tier_prio: dict[tuple[int, int, str], int] = {}
             try:
-                if T is not None:
+                if T is not None and cutoff_60d is not None:
                     rrows = conn.execute(
-                        "SELECT master_origin_epoch, horizon_min, desk_key, tier, pred_log_bps "
+                        "SELECT master_origin_epoch, horizon_min, desk_key, tier, pred_log_bps, is_weekend_closed "
+                        "FROM desk_relay_signals WHERE tier IN ('B0_NUMERIC', 'DESK_HEAD_LIVE') "
+                        "AND is_fresh = 1 AND master_origin_epoch >= ? AND master_origin_epoch <= ?",
+                        (int(cutoff_60d) - 86400, int(T)),
+                    ).fetchall()
+                elif T is not None:
+                    rrows = conn.execute(
+                        "SELECT master_origin_epoch, horizon_min, desk_key, tier, pred_log_bps, is_weekend_closed "
                         "FROM desk_relay_signals WHERE tier IN ('B0_NUMERIC', 'DESK_HEAD_LIVE') "
                         "AND is_fresh = 1 AND master_origin_epoch <= ?",
                         (int(T),),
                     ).fetchall()
                 else:
                     rrows = conn.execute(
-                        "SELECT master_origin_epoch, horizon_min, desk_key, tier, pred_log_bps "
+                        "SELECT master_origin_epoch, horizon_min, desk_key, tier, pred_log_bps, is_weekend_closed "
                         "FROM desk_relay_signals WHERE tier IN ('B0_NUMERIC', 'DESK_HEAD_LIVE') "
                         "AND is_fresh = 1"
                     ).fetchall()
@@ -871,9 +999,14 @@ class MasterDeskScorecard:
                         d_ = str(rr["desk_key"]).upper()
                         t_ = str(rr["tier"] or "B0_NUMERIC")
                         p_ = float(rr["pred_log_bps"])
+                        wc_ = safe_int(rr["is_weekend_closed"], 0)
                     else:
                         o_, h_, d_, t_, p_ = int(rr[0]), int(rr[1]), str(rr[2]).upper(), str(rr[3] or "B0_NUMERIC"), float(rr[4])
-                    prio = 1 if t_ == "DESK_HEAD_LIVE" else 0
+                        wc_ = safe_int(rr[5], 0) if len(rr) > 5 else 0
+                    if d_ == "XAU" and wc_ == 1:
+                        continue
+                    # Anchor strictly on B0_NUMERIC over DESK_HEAD_LIVE
+                    prio = 1 if t_ == "B0_NUMERIC" else 0
                     key = (o_, h_, d_)
                     if prio >= tier_prio.get(key, -1):
                         tier_prio[key] = prio
@@ -888,6 +1021,7 @@ class MasterDeskScorecard:
         for desk in DESKS:
             out[desk] = {
                 "n": 0,
+                "n_pred": 0,
                 "mae_bps": 0.0,
                 "dir_hit": 0.5,
                 "cov_hit": 0.0,
@@ -907,6 +1041,7 @@ class MasterDeskScorecard:
             n_all = int(np.searchsorted(ts_all, T_i, side="left")) if ts_all.size else 0
             k_p = int(np.searchsorted(ts_p, T_i, side="left")) if ts_p.size else 0
             mae = 25.0
+            mean_abs_act = 25.0
             bias = 0.0
             dir_hit = 0.5
             cov_hit = 0.0
@@ -915,12 +1050,16 @@ class MasterDeskScorecard:
                 wsum = float(arr["cs_w"][idx])
                 if math.isfinite(wsum) and wsum > 1e-12:
                     mae = float(arr["cs_abs_err"][idx] / wsum)
+                    mean_abs_act = float(arr["cs_abs_act"][idx] / wsum) if "cs_abs_act" in arr else 25.0
                     bias = float(arr["cs_err"][idx] / wsum)
                     dir_hit = float(arr["cs_hit"][idx] / wsum)
                     cov_hit = float(arr["cs_covhit"][idx] / wsum)
-            raw_w = 1.0 / (1.0 + mae / 25.0) * max(dir_hit, 0.01)
+            # Vol-normalized MAE ratio so lower-vol XAU doesn't dominate higher-vol desks
+            mae_ratio = mae / max(mean_abs_act, 10.0)
+            raw_w = 1.0 / (1.0 + mae_ratio) * max(dir_hit, 0.01)
             out[desk] = {
                 "n": n_all,
+                "n_pred": k_p,
                 "mae_bps": float(mae),
                 "dir_hit": float(dir_hit),
                 "cov_hit": float(cov_hit),
@@ -1315,7 +1454,11 @@ def _build_directional_layout() -> tuple[list[str], dict[str, int], list[int]]:
         add(f"h_{int(h)}")
     add("log_h")
     index = {name: i for i, name in enumerate(names)}
-    xau_idx = [i for i, name in enumerate(names) if "xau" in name.lower()]
+    _xau_exempt = {"xau_is_weekend_closed", "regime_SAT_SUN_XAU_CLOSED"}
+    xau_idx = [
+        i for i, name in enumerate(names)
+        if "xau" in name.lower() and name not in _xau_exempt
+    ]
     return names, index, xau_idx
 
 
@@ -1500,10 +1643,11 @@ class _MarketHistory:
 # ---------------------------------------------------------------------------
 def _score_scale(sc_at: Mapping[str, Any], desk: str) -> float:
     rec = (sc_at or {}).get(desk) or {}
-    if safe_int(rec.get("n"), 0) < 20:
+    n_check = safe_int(rec.get("n_pred"), safe_int(rec.get("n"), 0))
+    if n_check < 20:
         return 1.0
     w = safe_float(rec.get("weight"), 1.0 / 3.0)
-    return float(clip(3.0 * w, 0.50, 1.00))
+    return float(clip(3.0 * w, 0.80, 1.00))
 
 
 def _normalize_relay_info(row: Mapping[str, Any], xau_closed: int = 0) -> dict[str, Any]:
@@ -1555,7 +1699,8 @@ def _relays_map_from_rows(
         h = safe_int(row.get("horizon_min"), -1)
         if origin < 0 or h not in contracts.HORIZONS_MINUTES:
             continue
-        prio = 1 if tier == "DESK_HEAD_LIVE" else 0
+        # Anchor M2 & C4/C8 strictly on B0_NUMERIC over DESK_HEAD_LIVE
+        prio = 1 if tier == "B0_NUMERIC" else 0
         tkey = (origin, h, desk)
         if prio < tier_by_origin_h_desk.get(tkey, -1):
             continue
@@ -1622,6 +1767,8 @@ def _assemble_directional_features(
     sc_at: Mapping[str, Any],
     m2: Mapping[str, Any],
     grid_meta: Mapping[str, Any],
+    *,
+    zero_xau_indices: Sequence[int] | None = None,
 ) -> np.ndarray:
     xau_closed = safe_int(grid_meta.get("xau_is_weekend_closed"), 0)
     feats: dict[str, float] = {}
@@ -1780,8 +1927,9 @@ def _assemble_directional_features(
     )
     arr = np.where(np.isfinite(arr), arr, 0.0)
     arr = np.clip(arr, -1.0e7, 1.0e7)
-    if xau_closed == 1 and XAU_FEATURE_INDICES:
-        arr[XAU_FEATURE_INDICES] = 0.0
+    mask_idx = XAU_FEATURE_INDICES if zero_xau_indices is None else list(zero_xau_indices)
+    if xau_closed == 1 and mask_idx:
+        arr[mask_idx] = 0.0
     return arr
 
 
@@ -2190,6 +2338,117 @@ def _build_relay_rows_from_desk_results(
     T_i = int(T)
     split = desk_common.split_tag_for_epoch(T_i)
     rows: list[dict[str, Any]] = []
+
+    def _emit_tier_row(
+        res: Mapping[str, Any], desk: str, h_i: int, tier: str,
+        pred: Mapping[str, Any] | None, news_active: int, macro_active: int,
+        *, weekend: bool = False,
+    ) -> dict[str, Any]:
+        base = {
+            "master_origin_epoch": T_i,
+            "split_tag": split,
+            "horizon_min": h_i,
+            "desk_key": desk,
+            "tier": tier,
+            "news_active": news_active,
+            "macro_active": macro_active,
+        }
+        if weekend:
+            return _empty_relay_row(base, desk, h_i, weekend=True)
+        if pred is None:
+            return _empty_relay_row(base, desk, h_i)
+        desk_origin = safe_int(pred.get("origin_epoch"), T_i)
+        if desk_origin <= 0:
+            desk_origin = T_i
+        desk_expires = safe_int(pred.get("expires_epoch"), -1)
+        ttl = safe_int(pred.get("ttl_sec"), 0)
+        if desk_expires < 0:
+            if ttl <= 0:
+                ttl = int(contracts.TTL_BY_HORIZON_SEC.get(h_i, 900))
+            desk_expires = desk_origin + ttl
+        age = max(0, T_i - desk_origin)
+        is_fresh = 1 if (desk_origin <= T_i <= desk_expires and ttl > 0) else 0
+        if not is_fresh:
+            return _empty_relay_row(base, desk, h_i)
+        src_pred = safe_float(pred.get("pred_simple_bps"), 0.0)
+        src_q10 = safe_float(pred.get("q10_bps"), 0.0)
+        src_q50 = safe_float(pred.get("q50_bps"), src_pred)
+        src_q90 = safe_float(pred.get("q90_bps"), src_pred)
+        if desk == "ABSHODEH":
+            pred_log = src_pred
+            pred_simple = log_to_simple_bps(pred_log)
+            q10_log, q50_log, q90_log = src_q10, src_q50, src_q90
+        else:
+            pred_simple = src_pred
+            pred_log = simple_to_log_bps(src_pred)
+            q10_log = simple_to_log_bps(src_q10)
+            q50_log = simple_to_log_bps(src_q50)
+            q90_log = simple_to_log_bps(src_q90)
+        remaining = clip(1.0 - age / float(max(1, h_i * 60)), 0.0, 1.0)
+        mname = str(pred.get("model_name") or "B0_Pure_Numeric") or "B0_Pure_Numeric"
+        return {
+            **base,
+            "desk_model_name": mname,
+            "desk_origin_epoch": desk_origin,
+            "desk_expires_epoch": desk_expires,
+            "ttl_sec": int(ttl),
+            "age_sec": int(age),
+            "remaining_frac": float(remaining),
+            "is_fresh": 1,
+            "is_weekend_closed": safe_int(pred.get("is_weekend_closed"), 0),
+            "pred_simple_bps": float(pred_simple),
+            "pred_log_bps": float(pred_log),
+            "q10_log_bps": float(q10_log),
+            "q50_log_bps": float(q50_log),
+            "q90_log_bps": float(q90_log),
+            "sigma_bps": float(max(0.0, safe_float(pred.get("sigma_bps"), 0.0))),
+            "confidence": clip(safe_float(pred.get("confidence"), 0.0), 0.0, 1.0),
+            "direction": str(pred.get("direction") or ""),
+            "payload_json": desk_common.canonical_json_safe({
+                "status": "OK", "desk_key": desk, "horizon_min": h_i,
+                "model_name": mname, "tier": tier,
+            }),
+        }
+
+    def _extract_combo_b(desk_res: Mapping[str, Any], h_i: int) -> dict[str, Any] | None:
+        srcs = (
+            desk_res.get("desk_brain_signals"),
+            ((desk_res.get("tables") or {}).get("desk_brain_signals")
+             if isinstance(desk_res.get("tables"), Mapping) else None),
+        )
+        for src in srcs:
+            if not isinstance(src, Sequence) or isinstance(src, (str, bytes)):
+                continue
+            for r in src:
+                if isinstance(r, sqlite3.Row):
+                    r = {k: r[k] for k in r.keys()}
+                if not isinstance(r, Mapping):
+                    continue
+                if safe_int(r.get("horizon_min"), -1) != h_i:
+                    continue
+                mname = str(r.get("model_name") or "")
+                if "COMBO" not in mname.upper():
+                    continue
+                pred_simple = safe_float(_obj_field(r, "pred_return_bps", 0.0), 0.0)
+                origin = safe_int(_obj_field(r, "origin_epoch", T_i), T_i)
+                ttl = safe_int(_obj_field(r, "ttl_sec", contracts.TTL_BY_HORIZON_SEC.get(h_i, 900)), 900)
+                expires = safe_int(_obj_field(r, "expires_epoch", origin + ttl), origin + ttl)
+                return {
+                    "pred_simple_bps": pred_simple,
+                    "q10_bps": safe_float(_obj_field(r, "q10_bps", pred_simple), pred_simple),
+                    "q50_bps": safe_float(_obj_field(r, "q50_bps", pred_simple), pred_simple),
+                    "q90_bps": safe_float(_obj_field(r, "q90_bps", pred_simple), pred_simple),
+                    "sigma_bps": max(0.0, safe_float(_obj_field(r, "sigma_bps", 0.0), 0.0)),
+                    "confidence": clip(safe_float(_obj_field(r, "confidence", 0.0), 0.0), 0.0, 1.0),
+                    "direction": str(_obj_field(r, "direction", "") or ""),
+                    "model_name": mname,
+                    "origin_epoch": origin,
+                    "ttl_sec": max(0, ttl),
+                    "expires_epoch": expires,
+                    "is_weekend_closed": safe_int(_obj_field(r, "is_weekend_closed", 0), 0),
+                }
+        return None
+
     for desk in DESKS:
         res = desk_results.get(desk) or {}
         meta = res.get("meta") if isinstance(res.get("meta"), Mapping) else {}
@@ -2198,78 +2457,16 @@ def _build_relay_rows_from_desk_results(
         macro_active = safe_int(meta.get("macro_active"), 0)
         for h in contracts.HORIZONS_MINUTES:
             h_i = int(h)
-            base = {
-                "master_origin_epoch": T_i,
-                "split_tag": split,
-                "horizon_min": h_i,
-                "desk_key": desk,
-                "tier": "B0_NUMERIC",
-                "news_active": news_active,
-                "macro_active": macro_active,
-            }
             if desk == "XAU" and int(xau_closed) == 1:
-                rows.append(_empty_relay_row(base, desk, h_i, weekend=True))
+                rows.append(_emit_tier_row(res, desk, h_i, "B0_NUMERIC", None, news_active, macro_active, weekend=True))
                 continue
-            pred = _extract_desk_prediction(res, h_i)
-            if pred is None:
-                rows.append(_empty_relay_row(base, desk, h_i))
-                continue
-            pred_model_name = str(pred.get("model_name") or "B0_Pure_Numeric") or "B0_Pure_Numeric"
-            if bool(llm_meta.get("used")) and "COMBO" in pred_model_name.upper():
-                base["tier"] = "DESK_HEAD_LIVE"
-            desk_origin = safe_int(pred.get("origin_epoch"), T_i)
-            if desk_origin <= 0:
-                desk_origin = T_i
-            desk_expires = safe_int(pred.get("expires_epoch"), -1)
-            ttl = safe_int(pred.get("ttl_sec"), 0)
-            if desk_expires < 0:
-                if ttl <= 0:
-                    ttl = int(contracts.TTL_BY_HORIZON_SEC.get(h_i, 900))
-                desk_expires = desk_origin + ttl
-            age = max(0, T_i - desk_origin)
-            is_fresh = 1 if (desk_origin <= T_i <= desk_expires and ttl > 0) else 0
-            if not is_fresh:
-                rows.append(_empty_relay_row(base, desk, h_i))
-                continue
-            src_pred = safe_float(pred.get("pred_simple_bps"), 0.0)
-            src_q10 = safe_float(pred.get("q10_bps"), 0.0)
-            src_q50 = safe_float(pred.get("q50_bps"), src_pred)
-            src_q90 = safe_float(pred.get("q90_bps"), src_pred)
-            if desk == "ABSHODEH":
-                pred_log = src_pred
-                pred_simple = log_to_simple_bps(pred_log)
-                q10_log, q50_log, q90_log = src_q10, src_q50, src_q90
-            else:
-                pred_simple = src_pred
-                pred_log = simple_to_log_bps(src_pred)
-                q10_log = simple_to_log_bps(src_q10)
-                q50_log = simple_to_log_bps(src_q50)
-                q90_log = simple_to_log_bps(src_q90)
-            remaining = clip(1.0 - age / float(max(1, h_i * 60)), 0.0, 1.0)
-            rows.append({
-                **base,
-                "desk_model_name": str(pred.get("model_name") or "B0_Pure_Numeric")
-                or "B0_Pure_Numeric",
-                "desk_origin_epoch": desk_origin,
-                "desk_expires_epoch": desk_expires,
-                "ttl_sec": int(ttl),
-                "age_sec": int(age),
-                "remaining_frac": float(remaining),
-                "is_fresh": 1,
-                "is_weekend_closed": safe_int(pred.get("is_weekend_closed"), 0),
-                "pred_simple_bps": float(pred_simple),
-                "pred_log_bps": float(pred_log),
-                "q10_log_bps": float(q10_log),
-                "q50_log_bps": float(q50_log),
-                "q90_log_bps": float(q90_log),
-                "sigma_bps": float(max(0.0, safe_float(pred.get("sigma_bps"), 0.0))),
-                "confidence": clip(safe_float(pred.get("confidence"), 0.0), 0.0, 1.0),
-                "direction": str(pred.get("direction") or ""),
-                "payload_json": desk_common.canonical_json_safe({
-                    "status": "OK", "desk_key": desk, "horizon_min": h_i,
-                    "model_name": str(pred.get("model_name") or "B0_Pure_Numeric"),
-                }),
-            })
+            b0_pred = _extract_desk_prediction(res, h_i)
+            rows.append(_emit_tier_row(res, desk, h_i, "B0_NUMERIC", b0_pred, news_active, macro_active))
+            # Persist Desk Combo B separately as DESK_HEAD_LIVE advisory relay
+            if bool(llm_meta.get("used")):
+                cb_pred = _extract_combo_b(res, h_i)
+                if cb_pred is not None:
+                    rows.append(_emit_tier_row(res, desk, h_i, "DESK_HEAD_LIVE", cb_pred, news_active, macro_active))
     return rows
 
 
@@ -2561,7 +2758,7 @@ def _select_side_threshold(
     ns = int(side_conf.size)
     if ns == 0:
         return 0.55, False, 0.0
-    min_n = max(5, int(0.03 * ns))
+    min_n = max(8, int(0.03 * ns)) if ns >= 40 else max(5, int(0.03 * ns))
     order = np.argsort(-side_conf, kind="stable")
     ss = side_conf[order]
     hh = side_hit5[order]
@@ -2579,7 +2776,7 @@ def _select_side_threshold(
         if n5 < min_n or cov > 0.55:
             continue
         prec = float(cum_hit5[end]) / float(n5)
-        if cov >= 0.08 and prec > best_prec:
+        if cov >= 0.05 and prec > best_prec:
             best_prec = prec
             best_prec_thr = float(ss[end])
         if prec >= float(target_precision):
@@ -2636,7 +2833,13 @@ def _select_c8_thresholds(
     )
     info["thr_up"] = float(thr_up)
     info["thr_down"] = float(thr_dn)
+    info["achieved_up"] = bool(ach_up)
+    info["achieved_down"] = bool(ach_dn)
+    info["cal_prec_up"] = float(_prec_up)
+    info["cal_prec_down"] = float(_prec_dn)
     info["achieved"] = bool(ach_up or ach_dn)
+    info["gate_ok_up"] = bool(ach_up or _prec_up >= 0.56)
+    info["gate_ok_down"] = bool(ach_dn or _prec_dn >= 0.56)
     conf_thr = 0.5 * (thr_up + thr_dn)
     lo_conf = 0.53 if n >= 40 else 0.50
     lo_margin = 0.06 if n >= 40 else 0.0
@@ -2836,7 +3039,6 @@ class MasterBrainEngine:
             o for o in outcomes_train
             if safe_int(o.get("is_bubble_valid"), 0) == 1
         ]
-        cov_engine = CausalCovarianceEngine().fit(cov_outcomes, grid_by_origin)
 
         xc_by_origin = {
             int(T): safe_int(g.get("xau_is_weekend_closed"), _is_xau_closed(int(T)))
@@ -2850,6 +3052,9 @@ class MasterBrainEngine:
                     relay_pred_lookup[(int(origin), int(h), desk)] = safe_float(
                         info.get("pred_log_bps"), 0.0
                     )
+        cov_engine = CausalCovarianceEngine().fit(
+            cov_outcomes, grid_by_origin, relay_pred_lookup=relay_pred_lookup
+        )
         scorecard_train = MasterDeskScorecard.from_rows(outcomes_train, relay_pred_lookup)
 
         valid_map: dict[tuple[int, int], dict[str, Any]] = {}
@@ -2866,6 +3071,15 @@ class MasterBrainEngine:
             valid_map[(origin, h)] = o
 
         origins_candidates = sorted({int(k[0]) for k in valid_map.keys()})
+        fresh_relay_origins = {
+            int(o)
+            for (o, _h), per in relays_map.items()
+            if any(safe_int(inf.get("fresh"), 0) == 1 for inf in per.values())
+        }
+        if len(fresh_relay_origins) >= 80:
+            origins_candidates = [
+                o for o in origins_candidates if o in fresh_relay_origins
+            ]
         if smoke and max_origins is None:
             max_origins = 240
         if (max_origins is not None and int(max_origins) > 0
@@ -2918,6 +3132,8 @@ class MasterBrainEngine:
                 if outcome is None:
                     continue
                 actual = safe_float(outcome.get("actual_price_log_bps"), 0.0)
+                if actual == 0.0:
+                    continue
                 target_ep = safe_float(outcome.get("target_epoch"), 0.0)
                 relays_h = relays_by_h.get(h_i) or {}
                 m2 = _m2_from_relays(
@@ -2954,13 +3170,14 @@ class MasterBrainEngine:
 
         n_dir = len(X_rows)
         if n_dir > 0:
-            X = np.vstack(X_rows).astype(np.float64)
-            X = np.where(np.isfinite(X), X, 0.0)
-            mean = X.mean(axis=0)
-            std = X.std(axis=0)
+            X_raw = np.vstack(X_rows).astype(np.float64)
+            X_raw = np.where(np.isfinite(X_raw), X_raw, 0.0)
+            mean = X_raw.mean(axis=0)
+            std = X_raw.std(axis=0)
             std = np.where(np.isfinite(std) & (std > 1e-6), std, 1.0)
-            Xs = np.clip((X - mean) / std, -10.0, 10.0)
+            Xs = np.clip((X_raw - mean) / std, -10.0, 10.0)
         else:
+            X_raw = np.zeros((0, N_DIRECTIONAL_FEATURES), dtype=np.float64)
             Xs = np.zeros((0, N_DIRECTIONAL_FEATURES), dtype=np.float64)
             mean = np.zeros(N_DIRECTIONAL_FEATURES, dtype=np.float64)
             std = np.ones(N_DIRECTIONAL_FEATURES, dtype=np.float64)
@@ -2972,6 +3189,7 @@ class MasterBrainEngine:
         origin_arr = np.asarray(origin_rows, dtype=np.int64)
         horizon_arr = np.asarray(horizon_rows, dtype=np.int64)
         epoch_count = int(epochs) if epochs is not None else (6 if smoke else 12)
+        c8_targets = {30: 0.62, 60: 0.64, 120: 0.64, 240: 0.66}
 
         directional: dict[str, Any] = {
             "model_name": MODEL_C4_C8,
@@ -2980,22 +3198,27 @@ class MasterBrainEngine:
             "d_in": int(N_DIRECTIONAL_FEATURES),
             "mean": [float(x) for x in mean],
             "std": [float(x) for x in std],
+            "per_h_mean": {},
+            "per_h_std": {},
             "models": {},
             "platt": {},
             "platt_input": "logit",
             "temperature": {},
             "thresholds": {},
+            "enforce_achieved_gate": True,
             "trained": {},
             "metrics": {},
         }
 
         for h in horizons:
             h_i = int(h)
+            tgt_prec = float(c8_targets.get(h_i, 0.64))
             idx = np.nonzero(horizon_arr == h_i)[0]
             thresholds = {
                 "confidence_thr": 0.55, "margin_thr": 0.10,
-                "achieved": False, "n_cal": 0, "cal_hit_rate": 0.0,
-                "cal_coverage": 0.0, "target_precision": 0.55,
+                "achieved": False, "gate_ok_up": False, "gate_ok_down": False,
+                "n_cal": 0, "cal_hit_rate": 0.0,
+                "cal_coverage": 0.0, "target_precision": tgt_prec,
             }
             if idx.size < 8 or int(np.unique(y_arr[idx]).size) < 2:
                 directional["trained"][str(h_i)] = False
@@ -3007,10 +3230,35 @@ class MasterBrainEngine:
             order = np.argsort(origin_arr[idx], kind="stable")
             idx = idx[order]
             unique_orig = np.unique(origin_arr[idx])
-            fit_mask = np.ones(idx.size, dtype=bool)
-            cal_mask = np.ones(idx.size, dtype=bool)
+            # Purged 4-way split: 60% train / 14% early-stop val / 13% platt / 13% thresh
+            use_4way = False
             use_holdout = False
-            if unique_orig.size >= 10 and idx.size >= 40:
+            fit_mask = np.ones(idx.size, dtype=bool)
+            val_mask = np.ones(idx.size, dtype=bool)
+            platt_mask = np.ones(idx.size, dtype=bool)
+            thr_mask = np.ones(idx.size, dtype=bool)
+            if unique_orig.size >= 40 and idx.size >= 80:
+                val_start = int(unique_orig[int(0.60 * (unique_orig.size - 1))])
+                platt_start = int(unique_orig[int(0.74 * (unique_orig.size - 1))])
+                thr_start = int(unique_orig[int(0.87 * (unique_orig.size - 1))])
+                tm = (origin_arr[idx] < val_start) & (
+                    np.isfinite(target_arr[idx]) & (target_arr[idx] < float(val_start))
+                )
+                vm = (origin_arr[idx] >= val_start) & (origin_arr[idx] < platt_start) & (
+                    np.isfinite(target_arr[idx]) & (target_arr[idx] < float(platt_start))
+                )
+                pm = (origin_arr[idx] >= platt_start) & (origin_arr[idx] < thr_start) & (
+                    np.isfinite(target_arr[idx]) & (target_arr[idx] < float(thr_start))
+                )
+                thm = origin_arr[idx] >= thr_start
+                if (int(tm.sum()) >= 20 and int(vm.sum()) >= 8
+                        and int(pm.sum()) >= 8 and int(thm.sum()) >= 8
+                        and int(np.unique(y_arr[idx][tm]).size) >= 2
+                        and int(np.unique(y_arr[idx][pm]).size) >= 2):
+                    fit_mask, val_mask, platt_mask, thr_mask = tm, vm, pm, thm
+                    use_4way = True
+                    use_holdout = True
+            if not use_4way and unique_orig.size >= 10 and idx.size >= 40:
                 val_start = int(unique_orig[int(0.80 * (unique_orig.size - 1))])
                 tm = (origin_arr[idx] < val_start) & (
                     np.isfinite(target_arr[idx]) & (target_arr[idx] < float(val_start))
@@ -3019,22 +3267,30 @@ class MasterBrainEngine:
                 if (int(tm.sum()) >= 20 and int(vm.sum()) >= 10
                         and int(np.unique(y_arr[idx][tm]).size) >= 2):
                     fit_mask = tm
-                    cal_mask = vm
+                    val_mask = platt_mask = thr_mask = vm
                     use_holdout = True
-            X_fit = Xs[idx[fit_mask]]
+            # Per-horizon train-only standardization (zero val/cal leakage)
+            X_fit_raw = X_raw[idx[fit_mask]]
+            h_mean = X_fit_raw.mean(axis=0)
+            h_std = X_fit_raw.std(axis=0)
+            h_std = np.where(np.isfinite(h_std) & (h_std > 1e-6), h_std, 1.0)
+            Xh_s = np.clip((X_raw[idx] - h_mean) / h_std, -10.0, 10.0)
+            directional["per_h_mean"][str(h_i)] = [float(x) for x in h_mean]
+            directional["per_h_std"][str(h_i)] = [float(x) for x in h_std]
+
+            X_fit = Xh_s[fit_mask]
             y_fit = y_arr[idx[fit_mask]]
             w_fit = _balanced_weights(y_fit, w_arr[idx[fit_mask]])
             if use_holdout:
-                X_val = Xs[idx[cal_mask]]
-                y_val = y_arr[idx[cal_mask]]
-                w_val = _balanced_weights(y_val, w_arr[idx[cal_mask]])
+                X_val = Xh_s[val_mask]
+                y_val = y_arr[idx[val_mask]]
+                w_val = _balanced_weights(y_val, w_arr[idx[val_mask]])
             else:
                 X_val = y_val = w_val = None
             model, train_info = _train_c4_resmlp(
                 X_fit, y_fit, w_fit, X_val, y_val, w_val,
                 epochs=epoch_count, seed=42 + h_i, batch_size=512, patience=4,
             )
-            cal_idx = idx[cal_mask]
             if model is None:
                 directional["trained"][str(h_i)] = False
                 directional["thresholds"][str(h_i)] = thresholds
@@ -3042,21 +3298,23 @@ class MasterBrainEngine:
                     "n_total": int(idx.size), "train": train_info,
                 }
                 continue
-            z_cal = _predict_c4_logits(model, Xs[cal_idx])
-            p_raw = np.clip(
-                1.0 / (1.0 + np.exp(-np.clip(z_cal, -50.0, 50.0))), 1e-4, 1.0 - 1e-4
-            )
-            w_cal_bal = _balanced_weights(y_arr[cal_idx], w_arr[cal_idx])
-            platt = PlattCalibrator().fit(z_cal, y_arr[cal_idx], w_cal_bal)
-            p_cal = np.clip(platt.predict(z_cal), 1e-4, 1.0 - 1e-4)
+            # Pure class-balanced logit Platt fit on dedicated purged platt slice
+            z_platt = _predict_c4_logits(model, Xh_s[platt_mask])
+            y_pl = y_arr[idx[platt_mask]]
+            w_pl_bal = _balanced_weights(y_pl, np.ones(len(y_pl), dtype=np.float64))
+            platt = PlattCalibrator().fit(z_platt, y_pl, w_pl_bal)
+            # Threshold selection on dedicated purged threshold slice
+            z_thr = _predict_c4_logits(model, Xh_s[thr_mask])
+            p_cal = np.clip(platt.predict(z_thr), 1e-4, 1.0 - 1e-4)
+            thr_idx = idx[thr_mask]
             thresholds = _select_c8_thresholds(
-                p_cal, y_arr[cal_idx], actual_arr[cal_idx], target_precision=0.68
+                p_cal, y_arr[thr_idx], actual_arr[thr_idx], target_precision=tgt_prec
             )
             p_up_dir = p_cal >= 0.5
-            y_bin = y_arr[cal_idx] >= 0.5
+            y_bin = y_arr[thr_idx] >= 0.5
             acc = float(np.mean(p_up_dir == y_bin)) if p_cal.size else 0.0
-            m5 = np.abs(actual_arr[cal_idx]) >= 5.0
-            hit_raw = ((np.where(p_up_dir, 1.0, -1.0) * actual_arr[cal_idx]) > 0.0) & m5
+            m5 = np.abs(actual_arr[thr_idx]) >= 5.0
+            hit_raw = ((np.where(p_up_dir, 1.0, -1.0) * actual_arr[thr_idx]) > 0.0) & m5
             hr5 = float(np.mean(hit_raw[m5])) if np.any(m5) else 0.0
             directional["models"][str(h_i)] = _model_state_to_lists(model)
             directional["platt"][str(h_i)] = platt.to_state()
@@ -3066,7 +3324,10 @@ class MasterBrainEngine:
             directional["metrics"][str(h_i)] = {
                 "n_total": int(idx.size),
                 "n_fit": int(fit_mask.sum()),
-                "n_cal": int(cal_mask.sum()),
+                "n_val": int(val_mask.sum()),
+                "n_platt": int(platt_mask.sum()),
+                "n_cal": int(thr_mask.sum()),
+                "use_4way": bool(use_4way),
                 "use_holdout": bool(use_holdout),
                 "train": train_info,
                 "cal_accuracy": acc,
@@ -3074,8 +3335,9 @@ class MasterBrainEngine:
                 "thresholds": thresholds,
             }
             if verbose:
-                print(f"[master_brain.fit] h={h_i} trained n={idx.size} acc={acc:.3f} "
-                      f"thr={thresholds.get('confidence_thr')}", flush=True)
+                print(f"[master_brain.fit] h={h_i} trained n={idx.size} 4way={use_4way} "
+                      f"acc={acc:.3f} thr={thresholds.get('confidence_thr')} "
+                      f"ach={thresholds.get('achieved')}", flush=True)
 
 
 
@@ -3133,6 +3395,8 @@ class MasterBrainEngine:
         daily_budget_usd: float = DEFAULT_LLM_DAILY_BUDGET_USD,
         runtime_conn: sqlite3.Connection | None = None,
         runtime_db_path: Any | None = None,
+        budget_conn: sqlite3.Connection | None = None,
+        budget_db_path: Any | None = None,
         http_call: Any | None = None,
         utc_date: str | None = None,
         scorecard_snapshot: Mapping[str, Any] | None = None,
@@ -3231,7 +3495,10 @@ class MasterBrainEngine:
                 q10, q50, q90, hw = conf_obj.interval(pred, sigma_cov)
                 if not (q10 <= q50 <= q90):
                     q10, q50, q90 = sorted([q10, q50, q90])
-                sigma_bps = max(SIGMA_FLOOR_BPS, sigma_cov, hw / NORM_80_Z)
+                if conf_obj.mode == "empirical_tercile_v34":
+                    sigma_bps = max(SIGMA_FLOOR_BPS, 0.75 * sigma_cov, hw / NORM_80_Z)
+                else:
+                    sigma_bps = max(SIGMA_FLOOR_BPS, sigma_cov, hw / NORM_80_Z)
                 deadband = float(contracts.DEADBANDS_BPS.get(h_i, 15.0))
                 p_up_m2, p_range_m2, p_down_m2 = _directional_probs(pred, sigma_bps, deadband)
                 conf_m2 = _signal_confidence(pred, sigma_bps)
@@ -3261,11 +3528,21 @@ class MasterBrainEngine:
                 m2_by_h[h_i] = m2_row
 
 
+                saved_xau_idx = directional.get("xau_feature_indices")
                 feat = _assemble_directional_features(
                     market_feats, relays_by_h, h_i, pods_by_h, sc_at, m2_core,
                     {"xau_is_weekend_closed": xau_closed},
+                    zero_xau_indices=saved_xau_idx if isinstance(saved_xau_idx, Sequence) else None,
                 )
-                xs = np.clip((feat - mean) / std, -10.0, 10.0)
+                ph_m = (directional.get("per_h_mean") or {}).get(str(h_i))
+                ph_s = (directional.get("per_h_std") or {}).get(str(h_i))
+                if ph_m is not None and ph_s is not None and len(ph_m) == N_DIRECTIONAL_FEATURES:
+                    hm = np.asarray(ph_m, dtype=np.float64)
+                    hs = np.asarray(ph_s, dtype=np.float64)
+                    hs = np.where(np.isfinite(hs) & (hs > 1e-6), hs, 1.0)
+                    xs = np.clip((feat - hm) / hs, -10.0, 10.0)
+                else:
+                    xs = np.clip((feat - mean) / std, -10.0, 10.0)
                 trained = bool(directional.get("trained", {}).get(str(h_i), False))
                 p_raw = 0.5
                 p_cal = 0.5
@@ -3303,7 +3580,13 @@ class MasterBrainEngine:
                 side_is_up = p_cal >= 0.5
                 conf_dir = max(p_cal, 1.0 - p_cal)
                 margin = abs(2.0 * p_cal - 1.0)
-                if "thr_up" in thresholds or "thr_down" in thresholds:
+                enforce_gate = bool(directional.get("enforce_achieved_gate", False))
+                side_gate_key = "gate_ok_up" if side_is_up else "gate_ok_down"
+                side_gate_ok = bool(thresholds.get(side_gate_key, thresholds.get("achieved", True)))
+                if enforce_gate and not side_gate_ok:
+                    direction = "ABSTAIN"
+                    abstain_reason = "GATE_NOT_ACHIEVED"
+                elif "thr_up" in thresholds or "thr_down" in thresholds:
                     side_thr = safe_float(
                         thresholds.get("thr_up") if side_is_up else thresholds.get("thr_down"),
                         conf_thr,
@@ -3324,6 +3607,10 @@ class MasterBrainEngine:
                     direction = "UP" if side_is_up else "DOWN"
                     abstain_reason = None
                 p_flat = float(clip(p_range_m2, 0.0, 1.0))
+                if direction in ("UP", "DOWN") and conf_dir > 0.501:
+                    # Keep 3-way probabilities non-contradictory with emitted UP/DOWN direction
+                    max_flat = max(0.0, (conf_dir / (1.0 + conf_dir)) - 0.005)
+                    p_flat = min(p_flat, max_flat)
                 p_up_final = (1.0 - p_flat) * p_cal
                 p_down_final = (1.0 - p_flat) * (1.0 - p_cal)
                 tot_p = p_up_final + p_down_final + p_flat
@@ -3380,6 +3667,9 @@ class MasterBrainEngine:
                     dmeta = dres.get("meta") if isinstance(dres.get("meta"), Mapping) else {}
                     dllm = dmeta.get("llm") if isinstance(dmeta.get("llm"), Mapping) else {}
                     d_per_h: dict[str, Any] = {}
+                    d_combo_h: dict[str, Any] = {}
+                    dtables = dres.get("tables") if isinstance(dres.get("tables"), Mapping) else {}
+                    brain_rows = dres.get("desk_brain_signals") or dtables.get("desk_brain_signals") or []
                     for hh in contracts.HORIZONS_MINUTES:
                         inf = (relays_by_h.get(int(hh)) or {}).get(dk) or {}
                         d_per_h[str(int(hh))] = {
@@ -3387,15 +3677,24 @@ class MasterBrainEngine:
                             "sigma_bps": round(safe_float(inf.get("sigma_bps"), 0.0), 3),
                             "dir": str(inf.get("direction") or ""),
                         }
+                        if bool(dllm.get("used")) and isinstance(brain_rows, Sequence):
+                            for br in brain_rows:
+                                if isinstance(br, Mapping) and safe_int(br.get("horizon_min"), -1) == int(hh):
+                                    if "COMBO" in str(br.get("model_name") or "").upper():
+                                        d_combo_h[str(int(hh))] = {
+                                            "pred_bps": round(safe_float(br.get("pred_return_bps"), 0.0), 3),
+                                            "dir": str(br.get("direction") or ""),
+                                        }
+                                        break
                     desk_dossier[dk] = {
                         "tier": str(dllm.get("tier") or "B0_NUMERIC"),
                         "reason_fa": str(dllm.get("reason_fa") or "")[:240],
                         "news_active": safe_int(dmeta.get("news_active"), 0),
                         "macro_active": safe_int(dmeta.get("macro_active"), 0),
                         "horizons": d_per_h,
+                        "combo_b_advisory": d_combo_h,
                     }
                     # Extract active AI news from desk pod3 payload if available
-                    dtables = dres.get("tables") if isinstance(dres.get("tables"), Mapping) else {}
                     p3_rows = dtables.get("pod3_news_signals") or []
                     if p3_rows and isinstance(p3_rows[0], Mapping):
                         try:
@@ -3437,6 +3736,8 @@ class MasterBrainEngine:
                         runtime_db_path=(
                             runtime_db_path if runtime_db_path is not None else master_db_path
                         ),
+                        budget_conn=budget_conn,
+                        budget_db_path=budget_db_path,
                         http_call=http_call, max_tokens=LLM_MAX_TOKENS,
                         timeout_sec=LLM_TIMEOUT_SEC, utc_date=utc_date,
                     )

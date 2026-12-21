@@ -246,6 +246,132 @@ def _validate_desk_result(result: dict[str, Any], desk_key: str) -> dict[str, An
     return result
 
 
+def _oof_exports_to_master_inputs(
+    oof_exports: Mapping[str, Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, dict[int, dict[str, Any]]]]]:
+    """Convert fresh desk ``_oof_export`` payloads into Master relay_rows & pod_tables."""
+
+    import numpy as _np
+    from .master_brain import DESKS, POD_KEYS, simple_to_log_bps, _is_xau_closed
+
+    relay_rows: list[dict[str, Any]] = []
+    pod_tables: dict[str, dict[str, dict[int, dict[str, Any]]]] = {
+        desk: {pk: {} for pk in POD_KEYS} for desk in DESKS
+    }
+    for desk in DESKS:
+        exp = oof_exports.get(desk)
+        if not isinstance(exp, Mapping):
+            continue
+        origins_raw = exp.get("origins") or []
+        horizons = [int(h) for h in (exp.get("horizons") or contracts.HORIZONS_MINUTES)]
+        b0_pred = exp.get("b0_pred") or []
+        b0_q10 = exp.get("b0_q10") or []
+        b0_q50 = exp.get("b0_q50") or []
+        b0_q90 = exp.get("b0_q90") or []
+        b0_sig = exp.get("b0_sigma") or []
+        b0_valid = exp.get("b0_valid")
+        news_act = exp.get("news_active") or []
+        macro_act = exp.get("macro_active") or []
+        n_rows = len(origins_raw)
+        if n_rows == 0:
+            continue
+        is_simple = desk in ("HERAT", "XAU")
+        for i, orig in enumerate(origins_raw):
+            orig_i = int(orig)
+            split_tag = desk_common.split_tag_for_epoch(orig_i)
+            xc = _is_xau_closed(orig_i) if desk == "XAU" else 0
+            na = int(news_act[i]) if i < len(news_act) else 0
+            ma = int(macro_act[i]) if i < len(macro_act) else 0
+            for j, h_i in enumerate(horizons):
+                if desk == "XAU" and xc == 1:
+                    continue
+                if isinstance(b0_valid, Sequence) and i < len(b0_valid) and j < len(b0_valid[i]):
+                    if int(b0_valid[i][j]) == 0:
+                        continue
+                if i >= len(b0_pred) or j >= len(b0_pred[i]):
+                    continue
+                ps = float(b0_pred[i][j])
+                q10s = float(b0_q10[i][j]) if (i < len(b0_q10) and j < len(b0_q10[i])) else ps
+                q50s = float(b0_q50[i][j]) if (i < len(b0_q50) and j < len(b0_q50[i])) else ps
+                q90s = float(b0_q90[i][j]) if (i < len(b0_q90) and j < len(b0_q90[i])) else ps
+                sig = float(b0_sig[i][j]) if (i < len(b0_sig) and j < len(b0_sig[i])) else 15.0
+                if not (math.isfinite(ps) and math.isfinite(sig)):
+                    continue
+                pl = simple_to_log_bps(ps) if is_simple else ps
+                q10l = simple_to_log_bps(q10s) if is_simple else q10s
+                q50l = simple_to_log_bps(q50s) if is_simple else q50s
+                q90l = simple_to_log_bps(q90s) if is_simple else q90s
+                ttl = int(contracts.TTL_BY_HORIZON_SEC.get(h_i, 900))
+                relay_rows.append({
+                    "master_origin_epoch": orig_i,
+                    "split_tag": split_tag,
+                    "horizon_min": h_i,
+                    "desk_key": desk,
+                    "tier": "B0_NUMERIC",
+                    "desk_model_name": f"{desk}_B0_OOF_V34",
+                    "desk_origin_epoch": orig_i,
+                    "desk_expires_epoch": orig_i + ttl,
+                    "ttl_sec": ttl,
+                    "age_sec": 0,
+                    "remaining_frac": 1.0,
+                    "is_fresh": 1,
+                    "is_weekend_closed": xc,
+                    "pred_simple_bps": ps if is_simple else float(1e4 * math.expm1(pl / 1e4)),
+                    "pred_log_bps": pl,
+                    "q10_log_bps": q10l,
+                    "q50_log_bps": q50l,
+                    "q90_log_bps": q90l,
+                    "sigma_bps": max(0.0, sig),
+                    "confidence": float(min(max(1.0 - math.exp(-abs(pl) / max(sig, 6.0)), 0.0), 1.0)),
+                    "direction": "UP" if pl > 0 else ("DOWN" if pl < 0 else "FLAT"),
+                    "news_active": na,
+                    "macro_active": ma,
+                })
+        origins_arr = _np.asarray([int(o) for o in origins_raw], dtype=_np.int64)
+        for pk in POD_KEYS:
+            mat = exp.get(f"{pk}_pred")
+            if not isinstance(mat, Sequence) or len(mat) != n_rows:
+                continue
+            sig_raw = exp.get(f"{pk}_sigma")
+            for j, h_i in enumerate(horizons):
+                ttl_i = int(contracts.TTL_BY_HORIZON_SEC.get(h_i, 900))
+                vals = []
+                sigs = []
+                confs = []
+                news_flags = []
+                for i in range(n_rows):
+                    v = float(mat[i][j]) if j < len(mat[i]) else 0.0
+                    if not math.isfinite(v):
+                        v = 0.0
+                    pl_v = simple_to_log_bps(v) if is_simple else v
+                    vals.append(pl_v)
+                    sig_v = 15.0
+                    if pk == "pod3" and isinstance(sig_raw, Sequence) and j < len(sig_raw) and not isinstance(sig_raw[j], Sequence):
+                        cand = float(sig_raw[j])
+                        sig_v = cand if math.isfinite(cand) and cand > 0 else 15.0
+                    elif isinstance(sig_raw, Sequence) and i < len(sig_raw) and isinstance(sig_raw[i], Sequence) and j < len(sig_raw[i]):
+                        cand = float(sig_raw[i][j])
+                        sig_v = cand if math.isfinite(cand) and cand > 0 else 15.0
+                    elif i < len(b0_sig) and j < len(b0_sig[i]):
+                        cand = float(b0_sig[i][j])
+                        sig_v = cand if math.isfinite(cand) and cand > 0 else 15.0
+                    sig_v = max(6.0, sig_v)
+                    sigs.append(sig_v)
+                    confs.append(float(min(max(1.0 - math.exp(-abs(pl_v) / sig_v), 0.0), 1.0)))
+                    na_i = int(news_act[i]) if i < len(news_act) else 0
+                    news_flags.append(1 if (pk == "pod3" and na_i > 0 and abs(v) > 1e-6) else 0)
+                pod_tables[desk][pk][int(h_i)] = {
+                    "origins": origins_arr,
+                    "ttl": _np.full(n_rows, ttl_i, dtype=_np.int64),
+                    "expires": origins_arr + ttl_i,
+                    "pred_log_bps": _np.asarray(vals, dtype=_np.float64),
+                    "sigma_bps": _np.asarray(sigs, dtype=_np.float64),
+                    "confidence": _np.asarray(confs, dtype=_np.float64),
+                    "is_news": _np.asarray(news_flags, dtype=_np.int8),
+                }
+    return relay_rows, pod_tables
+
+
 def _validate_master_result(result: dict[str, Any]) -> dict[str, Any]:
     snapshot = result.get("snapshot")
     if not isinstance(snapshot, Mapping):
@@ -423,15 +549,34 @@ def train_and_save_bundle(
         max_train_origins=desk_max_origins,
     )
 
-    # ---- Fit Central Master Brain on purged historical Master DB ----
+    # Pop transient _oof_export from all 3 desk states BEFORE saving bundle
+    oof_exports: dict[str, Mapping[str, Any]] = {}
+    for key, st in (
+        ("HERAT", herat_state),
+        ("XAU", xau_state),
+        ("ABSHODEH", abs_state),
+    ):
+        exp = st.pop("_oof_export", None)
+        if isinstance(exp, Mapping):
+            oof_exports[key] = exp
+
+    oof_relay_rows, oof_pod_tables = _oof_exports_to_master_inputs(oof_exports)
+    use_oof_master = len(oof_relay_rows) >= 40
+
+    # ---- Fit Central Master Brain on fresh V3.4 OOF desk exports (or purged DB fallback) ----
     master_engine = MasterBrainEngine()
     if verbose:
-        print("[train_v33] fitting MASTER", flush=True)
+        print(
+            f"[train_v33] fitting MASTER (oof_relays={len(oof_relay_rows)} use_oof={use_oof_master})",
+            flush=True,
+        )
     master_state = master_engine.fit(
         master_db=master_path,
         herat_db=herat_path,
         xau_db=xau_path,
         abshodeh_db=abs_path,
+        relay_rows=oof_relay_rows if use_oof_master else None,
+        pod_tables=oof_pod_tables if use_oof_master else None,
         cutoff_epoch=cutoff,
         max_origins=master_max_origins,
         smoke=bool(smoke),
