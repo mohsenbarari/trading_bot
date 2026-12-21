@@ -25,7 +25,7 @@ from core.offer_overtime_bot_copy import (
     M31_OWNER_STATUS_CLOSED,
     M37_OWNER_REVALIDATION_FAILED_MESSAGE,
 )
-from core.server_routing import current_server
+from core.server_routing import SERVER_FOREIGN, current_server, is_co_located_finland_mode
 from core.services.telegram_interaction_outbox_service import (
     enqueue_private_interaction_edit_once,
     enqueue_private_interaction_once,
@@ -79,7 +79,14 @@ async def _persist_requester_status_receipt_locally(
     set_committed_value(ledger, "requester_status_outbox_id", receipt_id)
 
 
-def requester_status_text_for_result_status(result_status: Any) -> str:
+def requester_status_text_for_result_status(
+    result_status: Any,
+    *,
+    requested_quantity: int | None = None,
+    is_bridged_partial: bool = False,
+) -> str:
+    if is_bridged_partial and isinstance(requested_quantity, int) and requested_quantity > 0:
+        return f"⏳ درخواست {requested_quantity} عدد برای صاحب لفظ ارسال شد (مهلت: ۳۰ ثانیه)"
     status = str(getattr(result_status, "value", result_status) or "")
     if status == OfferRequestStatus.OVERTIME_QUEUED.value:
         return M10_REQUESTER_STATUS_QUEUED
@@ -120,12 +127,22 @@ async def send_requester_overtime_status(
     user: User,
     ledger: OfferRequest,
     chat_id: int | None = None,
+    is_bridged_partial: bool = False,
 ) -> None:
-    """Send M10/M11 with لغو درخواست and persist the queue receipt id when possible."""
+    """Send M10/M11 (or concise bridged partial-lot text) with لغو درخواست."""
     public_id = str(getattr(ledger, "request_public_id", "") or "").strip()
     if not public_id:
         return
-    text = requester_status_text_for_result_status(ledger.result_status)
+    effective_partial = bool(
+        is_bridged_partial
+        or getattr(ledger, "terminal_reason", None) == "bridged_partial_normal"
+        or getattr(ledger, "is_bridged_partial", False)
+    )
+    text = requester_status_text_for_result_status(
+        ledger.result_status,
+        requested_quantity=getattr(ledger, "requested_quantity", None),
+        is_bridged_partial=effective_partial,
+    )
     markup = cancel_inline_keyboard(public_id)
     target_chat = chat_id or getattr(user, "telegram_id", None)
     if not target_chat:
@@ -156,10 +173,11 @@ async def send_requester_overtime_status(
     sync_version = getattr(user, "sync_version", None) or 1
     if not isinstance(telegram_id, int) or telegram_id <= 0:
         return
+    queue_server = SERVER_FOREIGN if is_co_located_finland_mode() else current_server()
     try:
         result = await enqueue_private_interaction_once(
             session,
-            current_server=current_server(),
+            current_server=queue_server,
             recipient=TelegramNotificationRecipient(
                 user_id=int(user.id),
                 telegram_id=int(telegram_id),
@@ -280,10 +298,11 @@ async def edit_owner_overtime_approval_message(
         return
 
     sync_version = getattr(owner, "sync_version", None) or 1
+    queue_server = SERVER_FOREIGN if is_co_located_finland_mode() else current_server()
     try:
         await enqueue_private_interaction_edit_once(
             session,
-            current_server=current_server(),
+            current_server=queue_server,
             recipient=TelegramNotificationRecipient(
                 user_id=int(owner.id),
                 telegram_id=int(chat_id),

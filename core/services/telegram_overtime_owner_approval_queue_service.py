@@ -7,7 +7,13 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.offer_lifecycle import (
+    compute_lifecycle_deadlines,
+    effective_normal_lifetime_minutes,
+)
+from core.offer_settlement import offer_settlement_label
 from core.services.bot_access_policy import evaluate_bot_access
+from core.services.shieldtrade_bridge_client import is_bridged_offer
 from core.services.telegram_delivery_queue_service import (
     TELEGRAM_PRIMARY_BOT_IDENTITY,
     TelegramDeliveryEnqueueResult,
@@ -19,6 +25,7 @@ from core.services.telegram_offer_channel_service import (
 )
 from core.telegram_delivery_overtime_owner_approval_contract import (
     OVERTIME_OWNER_APPROVAL_TEMPLATE_VERSION,
+    build_bridged_owner_approval_payload,
     build_overtime_owner_approval_payload,
     offer_is_lot_based,
     overtime_owner_approval_delivery_deadline,
@@ -136,15 +143,59 @@ async def enqueue_overtime_owner_approval_delivery(
             offer,
             normal_lifetime_minutes=int(normal_lifetime_minutes),
         )
-        offer_text = _strip_channel_padding(build_offer_channel_message(offer))
-        include_quantity = offer_is_lot_based(offer)
-        payload = build_overtime_owner_approval_payload(
-            chat_id=telegram_id,
-            request_public_id=request_public_id,
-            offer_text=offer_text,
-            requested_quantity=getattr(ledger, "requested_quantity", None),
-            include_quantity_line=include_quantity,
-        )
+        if is_bridged_offer(offer):
+            normal_deadline, _final_deadline = compute_lifecycle_deadlines(
+                getattr(offer, "created_at", None),
+                normal_lifetime_minutes=effective_normal_lifetime_minutes(
+                    offer,
+                    int(normal_lifetime_minutes),
+                ),
+                overtime_minutes_snapshot=int(
+                    getattr(offer, "overtime_minutes_snapshot", 0) or 0
+                ),
+            )
+            received_at = getattr(ledger, "received_at", None)
+            if received_at is not None and getattr(received_at, "tzinfo", None) is not None:
+                from datetime import timezone as _tz
+                received_naive = received_at.astimezone(_tz.utc).replace(tzinfo=None)
+            else:
+                received_naive = received_at
+            req_qty = int(getattr(ledger, "requested_quantity", 0) or 0)
+            init_qty = int(getattr(offer, "quantity", 0) or 0)
+            rem_qty = getattr(offer, "remaining_quantity", None)
+            rem_qty = init_qty if rem_qty is None else int(rem_qty)
+            is_partial_normal = bool(
+                normal_deadline is not None
+                and received_naive is not None
+                and received_naive < normal_deadline
+                and req_qty < init_qty
+            )
+            raw_offer_type = getattr(offer, "offer_type", None)
+            offer_type_value = str(getattr(raw_offer_type, "value", raw_offer_type) or "")
+            commodity_obj = getattr(offer, "commodity", None)
+            commodity_name = getattr(commodity_obj, "name", None) or "کالا"
+            settlement_label = offer_settlement_label(getattr(offer, "settlement_type", None))
+            payload = build_bridged_owner_approval_payload(
+                chat_id=telegram_id,
+                request_public_id=request_public_id,
+                offer_type=offer_type_value,
+                commodity_name=commodity_name,
+                settlement_label=settlement_label,
+                price=int(getattr(offer, "price", 0) or 0),
+                requested_quantity=req_qty,
+                remaining_quantity=rem_qty,
+                is_partial_normal=is_partial_normal,
+            )
+        else:
+            offer_text = _strip_channel_padding(build_offer_channel_message(offer))
+            include_quantity = offer_is_lot_based(offer)
+            payload = build_overtime_owner_approval_payload(
+                chat_id=telegram_id,
+                request_public_id=request_public_id,
+                offer_text=offer_text,
+                requested_quantity=getattr(ledger, "requested_quantity", None),
+                include_quantity_line=include_quantity,
+            )
         source_natural_id = overtime_owner_approval_source_natural_id(request_public_id)
         destination_key = overtime_owner_approval_destination_key(owner_user_id)
         source_version = _positive_int(getattr(owner, "sync_version", None)) or 1

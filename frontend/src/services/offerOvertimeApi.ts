@@ -16,6 +16,7 @@ export interface OvertimeRequestPublicPayload {
   promoted?: boolean
   duplicate_replay?: boolean
   is_local_home?: boolean
+  approval_reason?: 'overtime' | 'partial_lot'
 }
 
 export interface PendingOwnerOvertimeResponse {

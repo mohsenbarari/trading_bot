@@ -579,7 +579,18 @@ async def _acknowledge_overtime_request(
     )
 
     result_status = str(body.get("result_status") or "")
-    ack = requester_status_text_for_result_status(result_status)
+    is_bridged_partial = str(body.get("approval_reason") or "") == "partial_lot"
+    raw_req_qty = body.get("requested_quantity")
+    req_qty = (
+        int(raw_req_qty)
+        if isinstance(raw_req_qty, int) and not isinstance(raw_req_qty, bool) and raw_req_qty > 0
+        else None
+    )
+    ack = requester_status_text_for_result_status(
+        result_status,
+        requested_quantity=req_qty,
+        is_bridged_partial=is_bridged_partial,
+    )
     await answer_callback_query_via_runtime(callback, ack, show_alert=False)
 
     public_id = str(body.get("request_public_id") or "").strip()
@@ -594,6 +605,7 @@ async def _acknowledge_overtime_request(
             user=user,
             ledger=ledger,
             chat_id=chat_id,
+            is_bridged_partial=is_bridged_partial,
         )
         commit = getattr(session, "commit", None)
         if callable(commit):
@@ -612,10 +624,12 @@ async def _acknowledge_overtime_request(
         ledger=SimpleNamespace(
             request_public_id=public_id,
             result_status=result_status or OfferRequestStatus.OVERTIME_QUEUED.value,
+            requested_quantity=req_qty,
             telegram_message_id=None,
             requester_status_outbox_id=None,
         ),
         chat_id=chat_id,
+        is_bridged_partial=is_bridged_partial,
     )
 
 

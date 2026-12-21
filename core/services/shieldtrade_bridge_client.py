@@ -24,6 +24,7 @@ class BridgeDecision:
     allowed: bool
     reason: str = ""
     reply_message_id: int | None = None
+    remaining_quantity: int | None = None
 
 
 class _BridgeClientError(RuntimeError):
@@ -202,26 +203,38 @@ def _decision_from_response(status_code: int, payload: dict[str, Any]) -> Bridge
         return BridgeDecision(allowed=False, reason=str(reason))
     allowed = payload.get("allowed") is True
     reason = payload.get("reason") or ("" if allowed else "bridge_denied")
+    raw_rem = payload.get("remaining_quantity")
+    remaining_quantity = (
+        int(raw_rem)
+        if isinstance(raw_rem, int) and not isinstance(raw_rem, bool) and raw_rem >= 0
+        else None
+    )
     return BridgeDecision(
         allowed=allowed,
         reason=str(reason),
         reply_message_id=_positive_int_or_none(payload.get("reply_message_id")),
+        remaining_quantity=remaining_quantity,
     )
 
 
 async def check_offer_available(
     external_source_key: str,
     *,
+    requested_quantity: int | None = None,
     socket_path: str | None = None,
     token: str | None = None,
 ) -> BridgeDecision:
     key = str(external_source_key or "").strip()
     if not key:
         return BridgeDecision(allowed=False, reason="external_source_key_missing")
+    body: dict[str, Any] = {"external_source_key": key}
+    req_qty = _positive_int_or_none(requested_quantity)
+    if req_qty is not None:
+        body["requested_quantity"] = req_qty
     try:
         status_code, payload = await _request_json(
             "/v1/check",
-            {"external_source_key": key},
+            body,
             socket_path=socket_path,
             token=token,
         )
@@ -235,20 +248,25 @@ async def reserve_and_mark_traded(
     *,
     trade_idempotency_key: str | None,
     buyer_user_id: int,
+    quantity: int | None = None,
     socket_path: str | None = None,
     token: str | None = None,
 ) -> BridgeDecision:
     key = str(external_source_key or "").strip()
     if not key:
         return BridgeDecision(allowed=False, reason="external_source_key_missing")
+    body: dict[str, Any] = {
+        "external_source_key": key,
+        "trade_idempotency_key": trade_idempotency_key,
+        "buyer_user_id": int(buyer_user_id),
+    }
+    req_qty = _positive_int_or_none(quantity)
+    if req_qty is not None:
+        body["quantity"] = req_qty
     try:
         status_code, payload = await _request_json(
             "/v1/reserve-and-mark",
-            {
-                "external_source_key": key,
-                "trade_idempotency_key": trade_idempotency_key,
-                "buyer_user_id": int(buyer_user_id),
-            },
+            body,
             socket_path=socket_path,
             token=token,
         )
@@ -261,19 +279,24 @@ async def release_on_commit_failure(
     external_source_key: str,
     *,
     reply_message_id: int | None,
+    quantity: int | None = None,
     socket_path: str | None = None,
     token: str | None = None,
 ) -> bool:
     key = str(external_source_key or "").strip()
     if not key:
         return False
+    body: dict[str, Any] = {
+        "external_source_key": key,
+        "reply_message_id": reply_message_id,
+    }
+    req_qty = _positive_int_or_none(quantity)
+    if req_qty is not None:
+        body["quantity"] = req_qty
     try:
         status_code, payload = await _request_json(
             "/v1/release-on-failure",
-            {
-                "external_source_key": key,
-                "reply_message_id": reply_message_id,
-            },
+            body,
             socket_path=socket_path,
             token=token,
         )

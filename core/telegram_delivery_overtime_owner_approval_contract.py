@@ -218,6 +218,104 @@ def overtime_owner_approval_delivery_deadline(
     return _aware_utc(final)
 
 
+def build_bridged_owner_approval_text(
+    *,
+    offer_type: str,
+    commodity_name: str,
+    settlement_label: str,
+    price: int,
+    requested_quantity: int,
+    remaining_quantity: int,
+    is_partial_normal: bool,
+) -> str:
+    """Ultra-short owner approval copy for bridged group offers."""
+    req_qty = _positive_int(requested_quantity)
+    rem_qty = _positive_int(remaining_quantity)
+    price_val = _positive_int(price)
+    if req_qty is None or rem_qty is None or price_val is None:
+        raise ValueError("bridged_owner_approval_numbers_invalid")
+    is_buy = str(offer_type or "").strip().lower() == "buy"
+    side_emoji = "🟢" if is_buy else "🔴"
+    side_fa = "خرید" if is_buy else "فروش"
+    commodity = str(commodity_name or "کالا").strip() or "کالا"
+    settlement = str(settlement_label or "").strip()
+    if is_partial_normal:
+        header = f"📦 درخواست معامله جزئی ({req_qty} از {rem_qty} عدد)"
+        reason_line = "به دلیل جزئی بودن، تأیید شما لازم است · ⏱ ۳۰ ثانیه"
+    else:
+        header = f"⏳ درخواست در وقت اضافه ({req_qty} از {rem_qty} عدد)"
+        reason_line = "زمان عادی تمام شده؛ تأیید شما لازم است · ⏱ ۳۰ ثانیه"
+    detail_line = f"{side_emoji} {side_fa} {commodity}"
+    if settlement:
+        detail_line += f" {settlement}"
+    detail_line += f" · {price_val:,}"
+    return "\n".join((header, detail_line, reason_line))
+
+
+def build_bridged_owner_approval_reply_markup(
+    *,
+    request_public_id: Any,
+    requested_quantity: int,
+) -> dict[str, Any]:
+    req_qty = _positive_int(requested_quantity)
+    if req_qty is None:
+        raise ValueError("bridged_owner_approval_quantity_invalid")
+    return {
+        "inline_keyboard": [
+            [
+                {
+                    "text": f"✅ تأیید {req_qty} عدد",
+                    "callback_data": build_overtime_owner_approval_callback_data(
+                        request_public_id=request_public_id,
+                        decision="approve",
+                    ),
+                },
+                {
+                    "text": "❌ رد",
+                    "callback_data": build_overtime_owner_approval_callback_data(
+                        request_public_id=request_public_id,
+                        decision="reject",
+                    ),
+                },
+            ]
+        ]
+    }
+
+
+def build_bridged_owner_approval_payload(
+    *,
+    chat_id: Any,
+    request_public_id: Any,
+    offer_type: str,
+    commodity_name: str,
+    settlement_label: str,
+    price: int,
+    requested_quantity: int,
+    remaining_quantity: int,
+    is_partial_normal: bool,
+) -> dict[str, Any]:
+    telegram_chat_id = _positive_int(chat_id)
+    if telegram_chat_id is None:
+        raise ValueError("overtime_owner_approval_chat_id_invalid")
+    return {
+        "chat_id": telegram_chat_id,
+        "text": build_bridged_owner_approval_text(
+            offer_type=offer_type,
+            commodity_name=commodity_name,
+            settlement_label=settlement_label,
+            price=price,
+            requested_quantity=requested_quantity,
+            remaining_quantity=remaining_quantity,
+            is_partial_normal=is_partial_normal,
+        ),
+        "reply_markup": build_bridged_owner_approval_reply_markup(
+            request_public_id=request_public_id,
+            requested_quantity=requested_quantity,
+        ),
+        "request_public_id": _normalized_public_id(request_public_id),
+    }
+
+
 def payload_request_public_id(payload: Mapping[str, Any] | Any) -> str | None:
     if not isinstance(payload, Mapping):
         return None

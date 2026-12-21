@@ -51,6 +51,15 @@ export const M36_OWNER_REJECT = 'رد درخواست'
 /** M37 */
 export const M37_REVALIDATION_FAILED = 'شرایط این لفظ تغییر کرده و معامله انجام نشد.'
 
+/** Ultra-short bridged partial-lot owner approval copy */
+export const PARTIAL_LOT_OWNER_TITLE = 'درخواست معامله جزئی'
+export const PARTIAL_LOT_OWNER_HELPER = 'به دلیل جزئی بودن، تأیید شما لازم است'
+export const PARTIAL_LOT_OWNER_REJECT = 'رد'
+
+export function formatPartialLotApproveLabel(count: number): string {
+  return `تأیید ${toPersianDigits(count)} عدد`
+}
+
 const PERSIAN_DIGITS = ['۰', '۱', '۲', '۳', '۴', '۵', '۶', '۷', '۸', '۹']
 
 export function toPersianDigits(value: string | number): string {

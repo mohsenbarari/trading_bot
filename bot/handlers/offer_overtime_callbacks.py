@@ -44,6 +44,8 @@ from core.services.offer_overtime_request_service import (
     load_overtime_request_by_public_id,
     reject_by_owner,
 )
+from core.services.shieldtrade_bridge_client import is_bridged_offer
+from models.offer import Offer
 from core.telegram_delivery_overtime_owner_approval_contract import (
     parse_overtime_owner_approval_callback_data,
 )
@@ -348,10 +350,24 @@ async def handle_overtime_owner_decision(
             await _answer(callback, M37_OWNER_REVALIDATION_FAILED_MESSAGE, alert=True)
             return
 
+        owner_done_text = M29_OWNER_STATUS_APPROVED
+        offer_after = (
+            await session.get(Offer, int(ledger.local_offer_id))
+            if getattr(ledger, "local_offer_id", None) is not None
+            else None
+        )
+        if offer_after is not None and is_bridged_offer(offer_after):
+            rem_after = int(getattr(offer_after, "remaining_quantity", 0) or 0)
+            qty_done = int(getattr(ledger, "requested_quantity", 0) or 0)
+            owner_done_text = (
+                f"✅ معامله {qty_done} عدد ثبت شد (مانده: {rem_after})"
+                if rem_after > 0
+                else f"✅ معامله {qty_done} عدد ثبت و لفظ تکمیل شد."
+            )
         await edit_callback_message_via_runtime(
             callback,
             user,
-            M29_OWNER_STATUS_APPROVED,
+            owner_done_text,
             source_key="ot-owner-ok",
             reply_markup=empty_inline_keyboard(),
             session=session,
@@ -370,7 +386,7 @@ async def handle_overtime_owner_decision(
             await background_tasks()
         except Exception as exc:
             logger.debug("overtime approve background tasks failed: %s", exc)
-        await _answer(callback, M29_OWNER_STATUS_APPROVED, alert=False)
+        await _answer(callback, owner_done_text, alert=False)
 
 
 async def _answer_owner_error(

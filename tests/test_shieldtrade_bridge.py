@@ -751,7 +751,9 @@ class ShieldTradeBridgeEndpointTests(unittest.TestCase):
         command = create_mock.await_args.args[1]
         self.assertEqual(command.normal_lifetime_minutes_override, 2)
         self.assertEqual(command.overtime_minutes_snapshot_override, 3)
-        self.assertTrue(command.is_wholesale)
+        self.assertFalse(command.is_wholesale)
+        self.assertEqual(command.lot_sizes, [2, 2, 1])
+        self.assertEqual(command.source_surface.value, "telegram_bot")
         self.assertEqual(command.external_source, "shieldtrade_group")
         self.assertEqual(command.external_source_key, "stb-group-msg-1")
         self.assertEqual(command.external_chat_id, -100123456)
@@ -879,7 +881,7 @@ class ShieldTradeTradeHooksTests(unittest.IsolatedAsyncioTestCase):
                     normal_lifetime_minutes=2,
                 )
 
-        check_mock.assert_awaited_once_with("stb-key-trade-1")
+        check_mock.assert_awaited_once_with("stb-key-trade-1", requested_quantity=4)
         self.assertEqual(caught.exception.status_code, 409)
         self.assertEqual(
             caught.exception.detail,
@@ -931,7 +933,7 @@ class ShieldTradeTradeHooksTests(unittest.IsolatedAsyncioTestCase):
             )
 
         self.assertEqual(result, {"ok": True})
-        check_mock.assert_awaited_once_with("stb-key-trade-1")
+        check_mock.assert_awaited_once_with("stb-key-trade-1", requested_quantity=4)
         create_mock.assert_awaited_once()
         db.commit.assert_awaited_once()
 
@@ -1077,6 +1079,7 @@ class ShieldTradeTradeHooksTests(unittest.IsolatedAsyncioTestCase):
                 "external_source_key": "stb-key-trade-1",
                 "trade_idempotency_key": None,
                 "buyer_user_id": locked_user.id,
+                "quantity": 4,
             },
         )
 
@@ -1200,6 +1203,7 @@ class ShieldTradeTradeHooksTests(unittest.IsolatedAsyncioTestCase):
             {
                 "external_source_key": "stb-key-trade-1",
                 "reply_message_id": 55,
+                "quantity": 4,
             },
         )
 

@@ -26,7 +26,21 @@ from core.offer_identity import build_offer_public_link
 from core.offer_lifecycle import project_offer_lifecycle
 from core.offer_settlement import settlement_type_value
 from core.offer_source import OfferSourceSurface
+from core.market_intelligence.coin_offer_conditions import (
+    has_whole_only_quantity_restriction,
+)
+from core.pack_commodities import is_pack_commodity_name
 from core.services.market_transition_service import evaluate_current_market_schedule
+from core.services.offer_overtime_request_service import (
+    invalidate_overtime_requests_for_offer,
+    list_nonterminal_overtime_requests,
+    invalidate_request,
+    promote_next_for_owner,
+)
+from core.services.trade_service import (
+    compute_floating_lot_sizes,
+    get_available_trade_amounts,
+)
 from core.services.offer_creation_service import (
     OfferCreationAdmissionError,
     OfferCreationCommand,
@@ -104,6 +118,14 @@ class ShieldTradeOfferCreateRequest(BaseModel):
     source_message_ts: Optional[int] = Field(default=None, gt=0)
     is_conditional: bool = False
     condition_severity_score: int = Field(default=0, ge=0, le=100)
+    is_whole_only: bool = False
+
+
+class ShieldTradeOfferReduceRequest(BaseModel):
+    external_source_key: str = Field(min_length=1, max_length=96)
+    delta_quantity: int = Field(gt=0)
+    new_remaining_quantity: int = Field(ge=0)
+    group_event_key: Optional[str] = Field(default=None, max_length=96)
 
 
 class ShieldTradeOfferCloseRequest(BaseModel):
@@ -449,8 +471,18 @@ async def create_shieldtrade_offer(
         configured_telegram_delivery_producer_mode()
         == TelegramDeliveryRuntimeMode.QUEUE_V1
     )
+    whole_only = (
+        bool(req.is_whole_only)
+        or has_whole_only_quantity_restriction(req.notes or "")
+        or is_pack_commodity_name(getattr(commodity, "name", None))
+    )
+    floating_lots = (
+        None
+        if whole_only
+        else compute_floating_lot_sizes(int(req.quantity), int(req.quantity))
+    )
     command = OfferCreationCommand(
-        source_surface=OfferSourceSurface.WEBAPP,
+        source_surface=OfferSourceSurface.TELEGRAM_BOT,
         owner_user_id=int(user.id),
         actor_user_id=int(user.id),
         offer_type=OfferType.BUY if req.side == "buy" else OfferType.SELL,
@@ -459,7 +491,9 @@ async def create_shieldtrade_offer(
         settlement_type=req.settlement_type,
         quantity=int(req.quantity),
         price=int(req.price),
-        is_wholesale=True,
+        is_wholesale=(floating_lots is None),
+        lot_sizes=floating_lots,
+        original_lot_sizes=floating_lots,
         notes=((req.notes or "").strip() or None),
         is_conditional=bool(req.is_conditional or req.condition_severity_score > 0),
         condition_severity_score=int(req.condition_severity_score),
@@ -734,4 +768,217 @@ async def close_shieldtrade_offer(
         )
 
     return {"closed": True, "offer_id": getattr(offer, "id", None)}
+
+
+@router.post("/offers/reduce")
+async def reduce_shieldtrade_offer(
+    req: ShieldTradeOfferReduceRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    from sqlalchemy.orm.attributes import flag_modified
+
+    result = await db.execute(
+        select(Offer)
+        .options(selectinload(Offer.commodity))
+        .where(Offer.external_source_key == req.external_source_key)
+        .with_for_update()
+    )
+    offer = result.scalar_one_or_none()
+    if offer is None:
+        return {"updated": False, "reason": "not_found"}
+    status_value = _enum_value(getattr(offer, "status", None))
+    if status_value != OfferStatus.ACTIVE.value:
+        return {"updated": False, "reason": "not_active", "status": status_value}
+
+    current_remaining = getattr(offer, "remaining_quantity", None)
+    if current_remaining is None:
+        current_remaining = int(getattr(offer, "quantity", 0) or 0)
+    else:
+        current_remaining = int(current_remaining)
+
+    target_remaining = int(req.new_remaining_quantity)
+    if target_remaining >= current_remaining:
+        return {
+            "updated": False,
+            "reason": "already_applied",
+            "remaining_quantity": current_remaining,
+        }
+
+    ts = await get_trading_settings_async()
+    normal_minutes = int(getattr(ts, "offer_expiry_minutes", 0) or 0)
+    owner_changed_text = "⚠️ موجودی یا وضعیت لفظ در گروه تغییر کرد؛ درخواست بسته شد."
+    requester_changed_text = "⚠️ موجودی یا وضعیت این لفظ در گروه تغییر کرد و درخواست انجام نشد."
+
+    if target_remaining <= 0:
+        try:
+            await expire_offer_authoritatively(
+                db,
+                offer,
+                OfferExpiryCommand(
+                    reason="group_traded",
+                    source_surface=OfferExpirySourceSurface.SYSTEM,
+                ),
+                commit=False,
+            )
+        except OfferAlreadyInactiveError:
+            await _safe_rollback_async(db)
+            return {"updated": False, "reason": "already_inactive"}
+        invalidated = await invalidate_overtime_requests_for_offer(
+            db,
+            offer,
+            reason="group_traded",
+            normal_lifetime_minutes=normal_minutes,
+            promote_next=False,
+        )
+        from bot.overtime_request_status import (
+            edit_owner_overtime_approval_message,
+            edit_requester_overtime_status,
+        )
+        for req_row in invalidated:
+            owner_id = getattr(req_row, "offer_owner_user_id", None)
+            if owner_id is not None:
+                owner = await db.get(User, int(owner_id))
+                if owner is not None:
+                    await edit_owner_overtime_approval_message(
+                        session=db, owner=owner, ledger=req_row, text=owner_changed_text
+                    )
+            requester_id = getattr(req_row, "requester_user_id", None)
+            if requester_id is not None:
+                requester = await db.get(User, int(requester_id))
+                if requester is not None:
+                    await edit_requester_overtime_status(
+                        session=db,
+                        user=requester,
+                        ledger=req_row,
+                        text=requester_changed_text,
+                        keep_cancel=False,
+                    )
+        await db.commit()
+        await _publish_offer_event_safely(
+            "offer:expired",
+            {
+                "id": getattr(offer, "id", None),
+                "offer_public_id": getattr(offer, "offer_public_id", None),
+                "status": _enum_value(getattr(offer, "status", None)),
+                "remaining_quantity": 0,
+                "lifecycle_phase": "expired",
+            },
+            reason="shieldtrade_bridge_reduce_complete",
+        )
+        try:
+            from api.routers.trades import _update_channel_buttons_async
+            await _update_channel_buttons_async(
+                getattr(offer, "id", None),
+                0,
+                getattr(offer, "status", None),
+                None,
+            )
+        except Exception as exc:
+            logger.debug("ShieldTrade bridge channel buttons update failed: %s", exc)
+        return {"updated": True, "offer_id": getattr(offer, "id", None), "remaining_quantity": 0, "closed": True}
+
+    offer.remaining_quantity = target_remaining
+    if not bool(getattr(offer, "is_wholesale", True)):
+        new_lots = compute_floating_lot_sizes(int(offer.quantity), target_remaining)
+        offer.lot_sizes = new_lots
+        if new_lots is None:
+            offer.is_wholesale = True
+        flag_modified(offer, "lot_sizes")
+
+    available_amounts = set(
+        get_available_trade_amounts(
+            offer.quantity,
+            offer.remaining_quantity,
+            bool(getattr(offer, "is_wholesale", True)),
+            getattr(offer, "lot_sizes", None),
+        )
+    )
+    pending_rows = await list_nonterminal_overtime_requests(
+        db,
+        local_offer_id=int(offer.id),
+        for_update=True,
+    )
+    invalidated_rows = []
+    affected_scopes: set[tuple[int, str]] = set()
+    for req_row in pending_rows:
+        req_qty = int(getattr(req_row, "requested_quantity", 0) or 0)
+        if req_qty > target_remaining or req_qty not in available_amounts:
+            await invalidate_request(db, req_row, reason="group_quantity_reduced", flush=False)
+            invalidated_rows.append(req_row)
+            owner_id = getattr(req_row, "offer_owner_user_id", None)
+            home = getattr(req_row, "request_home_server", None)
+            if owner_id is not None and home:
+                affected_scopes.add((int(owner_id), str(home)))
+    await db.flush()
+    for owner_id, home in sorted(affected_scopes):
+        await promote_next_for_owner(
+            db,
+            request_home_server=home,
+            offer_owner_user_id=owner_id,
+            normal_lifetime_minutes=normal_minutes,
+            flush=True,
+        )
+    if invalidated_rows:
+        from bot.overtime_request_status import (
+            edit_owner_overtime_approval_message,
+            edit_requester_overtime_status,
+        )
+        for req_row in invalidated_rows:
+            owner_id = getattr(req_row, "offer_owner_user_id", None)
+            if owner_id is not None:
+                owner = await db.get(User, int(owner_id))
+                if owner is not None:
+                    await edit_owner_overtime_approval_message(
+                        session=db, owner=owner, ledger=req_row, text=owner_changed_text
+                    )
+            requester_id = getattr(req_row, "requester_user_id", None)
+            if requester_id is not None:
+                requester = await db.get(User, int(requester_id))
+                if requester is not None:
+                    await edit_requester_overtime_status(
+                        session=db,
+                        user=requester,
+                        ledger=req_row,
+                        text=requester_changed_text,
+                        keep_cancel=False,
+                    )
+    await db.commit()
+
+    lifecycle_fields = _bridge_lifecycle_fields(offer, ts)
+    commodity_obj = getattr(offer, "commodity", None)
+    await _publish_offer_event_safely(
+        "offer:updated",
+        {
+            "id": getattr(offer, "id", None),
+            "offer_public_id": getattr(offer, "offer_public_id", None),
+            "status": _enum_value(getattr(offer, "status", None)),
+            "commodity_id": getattr(offer, "commodity_id", None),
+            "commodity_name": getattr(commodity_obj, "name", None) or "نامشخص",
+            "quantity": int(getattr(offer, "quantity", 0) or 0),
+            "remaining_quantity": int(offer.remaining_quantity),
+            "price": int(getattr(offer, "price", 0) or 0),
+            "is_wholesale": bool(getattr(offer, "is_wholesale", True)),
+            "lot_sizes": getattr(offer, "lot_sizes", None),
+            "original_lot_sizes": getattr(offer, "original_lot_sizes", None),
+            **lifecycle_fields,
+        },
+        reason="shieldtrade_bridge_reduce",
+    )
+    try:
+        from api.routers.trades import _update_channel_buttons_async
+        await _update_channel_buttons_async(
+            getattr(offer, "id", None),
+            int(offer.remaining_quantity),
+            getattr(offer, "status", None),
+            getattr(offer, "lot_sizes", None),
+        )
+    except Exception as exc:
+        logger.debug("ShieldTrade bridge channel buttons update failed: %s", exc)
+    return {
+        "updated": True,
+        "offer_id": getattr(offer, "id", None),
+        "remaining_quantity": int(offer.remaining_quantity),
+        "lot_sizes": getattr(offer, "lot_sizes", None),
+        "is_wholesale": bool(getattr(offer, "is_wholesale", True)),
+    }
 

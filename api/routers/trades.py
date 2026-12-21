@@ -58,6 +58,7 @@ from core.services.customer_relation_service import (
 )
 from core.services.trade_service import (
     build_lot_unavailable_suggestion_payload,
+    compute_floating_lot_sizes,
     get_available_trade_amounts,
     rebind_lot_unavailable_suggestion_payload,
     validate_offer_trade_amount,
@@ -125,7 +126,7 @@ from models.offer_request import (
 from models.trade import Trade, TradeType, TradeStatus
 from models.commodity import Commodity, CommodityAlias
 from api.deps import EffectiveOwnerActor, get_current_user, get_effective_owner_actor_context
-from core.server_routing import KNOWN_SERVERS, current_server, is_local_home, is_remote_home, normalize_server
+from core.server_routing import KNOWN_SERVERS, current_server, is_co_located_finland_mode, is_local_home, is_remote_home, local_authoritative_servers, normalize_server
 from core.offer_overtime_request_forwarding import forward_overtime_requester_cancel
 from core.telegram_trade_callbacks import build_channel_trade_callback_data
 from core.trade_forwarding import forward_trade_to_home_server, verify_internal_signature
@@ -507,6 +508,7 @@ def _validate_idempotent_trade_replay(
 
 
 def _apply_offer_trade_mutation(offer: Offer | object, trade_quantity: int) -> bool:
+    prev_remaining = int(offer.remaining_quantity)
     offer.remaining_quantity -= trade_quantity
     if offer.remaining_quantity < 0:
         raise TradeAtomicityError("موجودی این لفظ برای انجام معامله کافی نیست.")
@@ -519,6 +521,24 @@ def _apply_offer_trade_mutation(offer: Offer | object, trade_quantity: int) -> b
         offer.status = OfferStatus.COMPLETED
         return lot_sizes_modified
 
+    if is_bridged_offer(offer) and not getattr(offer, "is_wholesale", True):
+        available = get_available_trade_amounts(
+            getattr(offer, "quantity", prev_remaining),
+            prev_remaining,
+            False,
+            getattr(offer, "lot_sizes", None),
+        )
+        if trade_quantity not in available:
+            raise TradeAtomicityError("این لات دیگر موجود نیست.")
+        new_lot_sizes = compute_floating_lot_sizes(
+            int(getattr(offer, "quantity", offer.remaining_quantity)),
+            int(offer.remaining_quantity),
+        )
+        offer.lot_sizes = new_lot_sizes
+        if new_lot_sizes is None:
+            offer.is_wholesale = True
+        return True
+
     if offer.lot_sizes:
         new_lot_sizes = list(offer.lot_sizes)
         if not getattr(offer, "is_wholesale", False) and trade_quantity not in new_lot_sizes:
@@ -528,6 +548,48 @@ def _apply_offer_trade_mutation(offer: Offer | object, trade_quantity: int) -> b
             offer.lot_sizes = new_lot_sizes if new_lot_sizes else None
             lot_sizes_modified = True
     return lot_sizes_modified
+
+
+def _requires_bridged_partial_owner_approval(
+    offer: Offer | object | None,
+    requested_quantity: int | None,
+) -> bool:
+    if offer is None or not is_bridged_offer(offer):
+        return False
+    try:
+        req_qty = int(requested_quantity or 0)
+        init_qty = int(getattr(offer, "quantity", 0) or 0)
+    except (TypeError, ValueError):
+        return False
+    return req_qty > 0 and init_qty > 0 and req_qty < init_qty
+
+
+def _is_bridged_normal_partial_request(
+    offer: Offer | object | None,
+    ledger: OfferRequest | object | None,
+    *,
+    normal_lifetime_minutes: int,
+) -> bool:
+    if offer is None or ledger is None or not is_bridged_offer(offer):
+        return False
+    req_qty = int(getattr(ledger, "requested_quantity", 0) or 0)
+    if not _requires_bridged_partial_owner_approval(offer, req_qty):
+        return False
+    from core.offer_lifecycle import (
+        compute_lifecycle_deadlines,
+        effective_normal_lifetime_minutes,
+    )
+    normal_deadline, _final = compute_lifecycle_deadlines(
+        getattr(offer, "created_at", None),
+        normal_lifetime_minutes=effective_normal_lifetime_minutes(
+            offer,
+            int(normal_lifetime_minutes or 0),
+        ),
+        overtime_minutes_snapshot=int(getattr(offer, "overtime_minutes_snapshot", 0) or 0),
+    )
+    received = _normalize_naive_utc(getattr(ledger, "received_at", None))
+    normal_naive = _normalize_naive_utc(normal_deadline)
+    return bool(normal_naive is not None and received is not None and received < normal_naive)
 
 
 def _is_stale_trade_commit_error(exc: Exception) -> bool:
@@ -3000,7 +3062,36 @@ def _finalize_successful_trade_ledger(
             decided_by_user_id=int(decided_by or 0),
         )
         if offer is not None:
-            offer.overtime_trade_committed = True
+            is_bridged_normal_partial = False
+            if is_bridged_offer(offer):
+                from core.offer_lifecycle import (
+                    compute_lifecycle_deadlines,
+                    effective_normal_lifetime_minutes,
+                )
+                normal_override = int(getattr(offer, "normal_lifetime_minutes_override", 0) or 0)
+                normal_deadline, _final = compute_lifecycle_deadlines(
+                    getattr(offer, "created_at", None),
+                    normal_lifetime_minutes=effective_normal_lifetime_minutes(
+                        offer,
+                        normal_override,
+                    ),
+                    overtime_minutes_snapshot=int(
+                        getattr(offer, "overtime_minutes_snapshot", 0) or 0
+                    ),
+                )
+                received = _normalize_naive_utc(getattr(ledger, "received_at", None))
+                normal_naive = _normalize_naive_utc(normal_deadline)
+                req_qty = int(getattr(ledger, "requested_quantity", 0) or 0)
+                init_qty = int(getattr(offer, "quantity", 0) or 0)
+                if (
+                    normal_naive is not None
+                    and received is not None
+                    and received < normal_naive
+                    and 0 < req_qty < init_qty
+                ):
+                    is_bridged_normal_partial = True
+            if not is_bridged_normal_partial:
+                offer.overtime_trade_committed = True
         return
     _finalize_offer_request_ledger(
         ledger,
@@ -3171,6 +3262,8 @@ async def _classify_trade_request_intake(
     )
     from core.trading_settings import get_trading_settings_async
 
+    from core.trading_settings import get_trading_settings_async
+
     ts = await get_trading_settings_async()
     normal_minutes = int(getattr(ts, "offer_expiry_minutes", 0) or 0)
     effective_normal_minutes = effective_normal_lifetime_minutes(offer, normal_minutes)
@@ -3222,6 +3315,7 @@ def _overtime_request_public_payload(
     promoted: bool | None = None,
     viewer_role: str | None = None,
     now: datetime | None = None,
+    approval_reason: str | None = None,
 ) -> dict[str, object]:
     if isinstance(result, OvertimeRequestResult):
         ledger = result.ledger
@@ -3258,6 +3352,8 @@ def _overtime_request_public_payload(
     }
     if viewer_role:
         payload["viewer_role"] = viewer_role
+    if approval_reason:
+        payload["approval_reason"] = approval_reason
     return payload
 
 
@@ -3266,6 +3362,7 @@ def _overtime_request_http_response(
     *,
     duplicate_replay: bool = False,
     promoted: bool | None = None,
+    approval_reason: str | None = None,
 ) -> JSONResponse:
     return JSONResponse(
         status_code=status.HTTP_202_ACCEPTED,
@@ -3273,6 +3370,7 @@ def _overtime_request_http_response(
             result,
             duplicate_replay=duplicate_replay,
             promoted=promoted,
+            approval_reason=approval_reason,
         ),
     )
 
@@ -3435,6 +3533,7 @@ async def _create_overtime_request_for_trade(
     request_source_server: str | None,
     receipt_at: datetime,
     normal_lifetime_minutes: int,
+    allow_bridged_partial_normal: bool = False,
 ) -> JSONResponse:
     """Persist an overtime approval request instead of committing a trade."""
     from core.trading_settings import get_trading_settings_async
@@ -3450,7 +3549,8 @@ async def _create_overtime_request_for_trade(
 
     if _resolve_bridge_client_callable("is_bridged_offer")(offer):
         bridge_decision = await _resolve_bridge_client_callable("check_offer_available")(
-            offer.external_source_key
+            offer.external_source_key,
+            requested_quantity=int(trade_data.quantity),
         )
         if not bool(getattr(bridge_decision, "allowed", False)):
             await _commit_rejected_offer_request_ledger(
@@ -3492,6 +3592,7 @@ async def _create_overtime_request_for_trade(
                 receipt_at=receipt_at,
                 normal_lifetime_minutes=normal_minutes,
                 request_home_server=normalize_server(getattr(offer, "home_server", None), current_server()),
+                allow_bridged_partial_normal=allow_bridged_partial_normal,
                 **snapshot,
             ),
             now=datetime.utcnow(),
@@ -3501,6 +3602,16 @@ async def _create_overtime_request_for_trade(
         _raise_overtime_request_http_error(exc)
 
     await db.commit()
+    approval_reason = (
+        "partial_lot"
+        if allow_bridged_partial_normal
+        and _is_bridged_normal_partial_request(
+            offer,
+            result.ledger,
+            normal_lifetime_minutes=normal_minutes,
+        )
+        else "overtime"
+    )
     log_trading_event(
         logger,
         "trade_execute.overtime_request_created",
@@ -3510,7 +3621,7 @@ async def _create_overtime_request_for_trade(
         source_server=current_server(),
         has_idempotency_key=True,
     )
-    return _overtime_request_http_response(result)
+    return _overtime_request_http_response(result, approval_reason=approval_reason)
 
 
 def _is_time_limit_expired_offer(offer: Offer | object) -> bool:
@@ -3844,7 +3955,11 @@ async def _execute_trade_authoritatively(
         expired_for_trade = False
     else:
         intake_phase, receipt_at = await _classify_trade_request_intake(offer, edge_received_at)
-        if intake_phase == OfferRequestIntakePhase.APPROVAL:
+        requires_bridged_partial_approval = (
+            intake_phase == OfferRequestIntakePhase.AUTOMATIC
+            and _requires_bridged_partial_owner_approval(offer, trade_data.quantity)
+        )
+        if intake_phase == OfferRequestIntakePhase.APPROVAL or requires_bridged_partial_approval:
             if not (trade_data.idempotency_key or "").strip():
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
@@ -3873,6 +3988,7 @@ async def _execute_trade_authoritatively(
                 request_source_server=request_source_server,
                 receipt_at=receipt_at or (_normalize_naive_utc(edge_received_at) or datetime.utcnow()),
                 normal_lifetime_minutes=int(getattr(ts, "offer_expiry_minutes", 0) or 0),
+                allow_bridged_partial_normal=requires_bridged_partial_approval,
             )
 
         offer_request_ledger = await _create_offer_request_ledger_for_trade(
@@ -4244,6 +4360,7 @@ async def _execute_trade_authoritatively(
             offer.external_source_key,
             trade_idempotency_key=trade_data.idempotency_key,
             buyer_user_id=int(owner_user.id),
+            quantity=int(trade_quantity),
         )
         if not bool(getattr(bridge_decision, "allowed", False)):
             await _commit_rejected_offer_request_ledger(
@@ -4389,6 +4506,7 @@ async def _execute_trade_authoritatively(
                 await _resolve_bridge_client_callable("release_on_commit_failure")(
                     offer.external_source_key,
                     reply_message_id=getattr(bridge_decision, "reply_message_id", None),
+                    quantity=int(trade_quantity),
                 )
             except Exception as release_exc:
                 logger.warning(
@@ -4824,6 +4942,7 @@ async def _execute_trade_authoritatively(
             "id": offer.id,
             "remaining_quantity": offer.remaining_quantity,
             "lot_sizes": offer.lot_sizes,
+            "is_wholesale": bool(getattr(offer, "is_wholesale", True)),
             "status": offer.status.value
         }
         if getattr(offer, "offer_public_id", None):
@@ -5011,14 +5130,51 @@ async def get_pending_owner_overtime_requests(
     _ensure_accountant_market_access_allowed(context)
     owner_id = int(context.owner_user.id)
     home = current_server()
-    rows = await list_nonterminal_overtime_requests(
-        db,
-        offer_owner_user_id=owner_id,
-        request_home_server=home,
+    if is_co_located_finland_mode():
+        rows = await list_nonterminal_overtime_requests(
+            db,
+            offer_owner_user_id=owner_id,
+            request_home_servers=local_authoritative_servers(),
+        )
+    else:
+        rows = await list_nonterminal_overtime_requests(
+            db,
+            offer_owner_user_id=owner_id,
+            request_home_server=home,
+        )
+    offer_ids = sorted(
+        {
+            int(getattr(row, "local_offer_id"))
+            for row in rows
+            if getattr(row, "local_offer_id", None) is not None
+        }
     )
+    offer_map: dict[int, Offer] = {}
+    if offer_ids and callable(getattr(db, "execute", None)):
+        offer_rows = (
+            await db.execute(select(Offer).where(Offer.id.in_(offer_ids)))
+        ).scalars().all()
+        offer_map = {int(item.id): item for item in offer_rows}
+    from core.trading_settings import get_trading_settings_async
+
+    ts = await get_trading_settings_async()
+    normal_minutes = int(getattr(ts, "offer_expiry_minutes", 0) or 0)
     now = datetime.utcnow()
     items = [
-        _overtime_request_public_payload(row, viewer_role="owner", now=now)
+        _overtime_request_public_payload(
+            row,
+            viewer_role="owner",
+            now=now,
+            approval_reason=(
+                "partial_lot"
+                if _is_bridged_normal_partial_request(
+                    offer_map.get(int(getattr(row, "local_offer_id") or 0)),
+                    row,
+                    normal_lifetime_minutes=normal_minutes,
+                )
+                else "overtime"
+            ),
+        )
         for row in rows
     ]
     current_item = next(
@@ -5184,7 +5340,7 @@ async def approve_overtime_request(
     )
     surface = getattr(ledger, "request_source_surface", OfferRequestSourceSurface.WEBAPP)
     source_server = getattr(ledger, "request_source_server", current_server())
-    return await _execute_trade_authoritatively_with_transient_retry(
+    response = await _execute_trade_authoritatively_with_transient_retry(
         trade_data=trade_data,
         background_tasks=background_tasks,
         db=db,
@@ -5195,6 +5351,42 @@ async def approve_overtime_request(
         overtime_approval_ledger=ledger,
         overtime_decided_by_user_id=int(decider.id),
     )
+    if not isinstance(response, JSONResponse):
+        try:
+            from bot.overtime_request_status import (
+                edit_owner_overtime_approval_message,
+                edit_requester_overtime_status,
+                terminal_requester_status_text,
+            )
+            offer_after = await db.get(Offer, int(ledger.local_offer_id)) if ledger.local_offer_id else None
+            if offer_after is not None and is_bridged_offer(offer_after):
+                rem_after = int(getattr(offer_after, "remaining_quantity", 0) or 0)
+                qty_done = int(getattr(ledger, "requested_quantity", 0) or 0)
+                owner_done_text = (
+                    f"✅ معامله {qty_done} عدد ثبت شد (مانده: {rem_after})"
+                    if rem_after > 0
+                    else f"✅ معامله {qty_done} عدد ثبت و لفظ تکمیل شد."
+                )
+            else:
+                from core.offer_overtime_bot_copy import M29_OWNER_STATUS_APPROVED
+                owner_done_text = M29_OWNER_STATUS_APPROVED
+            await edit_owner_overtime_approval_message(
+                session=db,
+                owner=decider,
+                ledger=ledger,
+                text=owner_done_text,
+            )
+            await edit_requester_overtime_status(
+                session=db,
+                user=requester,
+                ledger=ledger,
+                text=terminal_requester_status_text(approved=True),
+                keep_cancel=False,
+            )
+            await db.commit()
+        except Exception as exc:
+            logger.debug("WebApp owner approve Telegram DM edit skipped: %s", exc)
+    return response
 
 
 @router.post("/overtime-requests/{request_public_id}/reject", status_code=status.HTTP_200_OK)
@@ -5231,6 +5423,31 @@ async def reject_overtime_request(
         )
     except OvertimeRequestError as exc:
         _raise_overtime_request_http_error(exc)
+    try:
+        from bot.overtime_request_status import (
+            edit_owner_overtime_approval_message,
+            edit_requester_overtime_status,
+            owner_terminal_text_for_reason,
+            terminal_requester_status_text,
+        )
+        await edit_owner_overtime_approval_message(
+            session=db,
+            owner=context.owner_user,
+            ledger=ledger,
+            text=owner_terminal_text_for_reason(rejected=True),
+        )
+        if getattr(ledger, "requester_user_id", None) is not None:
+            requester = await db.get(User, int(ledger.requester_user_id))
+            if requester is not None:
+                await edit_requester_overtime_status(
+                    session=db,
+                    user=requester,
+                    ledger=ledger,
+                    text=terminal_requester_status_text(),
+                    keep_cancel=False,
+                )
+    except Exception as exc:
+        logger.debug("WebApp owner reject Telegram DM edit skipped: %s", exc)
     await db.commit()
     return _overtime_request_public_payload(ledger, duplicate_replay=False)
 
@@ -5307,6 +5524,32 @@ async def cancel_overtime_request(
         )
     except OvertimeRequestError as exc:
         _raise_overtime_request_http_error(exc)
+    try:
+        from bot.overtime_request_status import (
+            edit_owner_overtime_approval_message,
+            edit_requester_overtime_status,
+            owner_terminal_text_for_reason,
+            terminal_requester_status_text,
+        )
+        owner_id = getattr(ledger, "offer_owner_user_id", None)
+        if owner_id is not None:
+            owner_user_obj = await db.get(User, int(owner_id))
+            if owner_user_obj is not None:
+                await edit_owner_overtime_approval_message(
+                    session=db,
+                    owner=owner_user_obj,
+                    ledger=ledger,
+                    text=owner_terminal_text_for_reason(),
+                )
+        await edit_requester_overtime_status(
+            session=db,
+            user=context.owner_user,
+            ledger=ledger,
+            text=terminal_requester_status_text(cancelled=True),
+            keep_cancel=False,
+        )
+    except Exception as exc:
+        logger.debug("WebApp requester cancel Telegram DM edit skipped: %s", exc)
     await db.commit()
     return _overtime_request_public_payload(ledger, duplicate_replay=False)
 

@@ -4,8 +4,15 @@ import { useWebSocket } from './useWebSocket'
 import {
   M15_CANCELLED,
   M21_REQUESTER_QUEUED,
+  M35_OWNER_TITLE,
+  M36_OWNER_APPROVE,
+  M36_OWNER_REJECT,
   M37_REVALIDATION_FAILED,
+  PARTIAL_LOT_OWNER_HELPER,
+  PARTIAL_LOT_OWNER_REJECT,
+  PARTIAL_LOT_OWNER_TITLE,
   formatOvertimeCountdown,
+  formatPartialLotApproveLabel,
   formatQuantityLine,
 } from '../constants/offerOvertimeCopy'
 import {
@@ -117,6 +124,24 @@ export function useOvertimeApprovalRuntime() {
 
   const ownerCountdownLabel = computed(() => formatOvertimeCountdown(ownerCountdown.value))
   const requesterCountdownLabel = computed(() => formatOvertimeCountdown(requesterCountdown.value))
+
+  const isPartialLotRequest = computed(() => ownerRequest.value?.approval_reason === 'partial_lot')
+  const ownerTitle = computed(() => (
+    isPartialLotRequest.value ? PARTIAL_LOT_OWNER_TITLE : M35_OWNER_TITLE
+  ))
+  const ownerSubtitle = computed(() => (
+    isPartialLotRequest.value ? PARTIAL_LOT_OWNER_HELPER : null
+  ))
+  const ownerApproveLabel = computed(() => {
+    const qty = ownerRequest.value?.requested_quantity
+    if (isPartialLotRequest.value && typeof qty === 'number' && qty > 0) {
+      return formatPartialLotApproveLabel(qty)
+    }
+    return M36_OWNER_APPROVE
+  })
+  const ownerRejectLabel = computed(() => (
+    isPartialLotRequest.value ? PARTIAL_LOT_OWNER_REJECT : M36_OWNER_REJECT
+  ))
 
   const ownerQuantityLine = computed(() => {
     const offer = ownerOffer.value
@@ -558,6 +583,10 @@ export function useOvertimeApprovalRuntime() {
     requesterCountdown,
     ownerCountdownLabel,
     requesterCountdownLabel,
+    ownerTitle,
+    ownerSubtitle,
+    ownerApproveLabel,
+    ownerRejectLabel,
     requesterMessage,
     requesterTerminalNotice,
     loading,

@@ -14,6 +14,7 @@ from core.trading_settings import get_trading_settings
 __all__ = [
     "suggest_lot_combination",
     "generate_default_lots",
+    "compute_floating_lot_sizes",
     "validate_lot_sizes",
     "get_available_trade_amounts",
     "validate_offer_trade_amount",
@@ -185,6 +186,78 @@ def generate_default_lots(quantity: Union[int, float, str]) -> Optional[List[int
         return sorted([lot1, lot2], reverse=True)
     else:
         return [quantity]
+
+
+def compute_floating_lot_sizes(
+    initial_quantity: Union[int, float, str],
+    remaining_quantity: Optional[Union[int, float, str]] = None,
+    *,
+    min_ratio: float = 0.20,
+) -> Optional[List[int]]:
+    """Compute floating proportional lots with a minimum floor relative to initial quantity.
+
+    Returns ``None`` when the offer should be exposed as wholesale (single button
+    for ``remaining_quantity``). Otherwise returns a descending list of 2 or 3
+    positive lot sizes whose sum equals ``remaining_quantity``.
+    """
+    try:
+        initial = _ensure_int(initial_quantity, "initial_quantity")
+        remaining = (
+            initial
+            if remaining_quantity is None
+            else _ensure_int(remaining_quantity, "remaining_quantity")
+        )
+    except TypeError:
+        return None
+
+    if initial <= 1 or remaining <= 1:
+        return None
+    if remaining > initial:
+        initial = remaining
+
+    if min_ratio == 0.20:
+        min_lot = max(1, initial // 5)
+    else:
+        min_lot = max(1, int(initial * float(min_ratio)))
+
+    if remaining < 2 * min_lot:
+        return None
+
+    if min_lot == 1 and remaining in (2, 3, 4, 5):
+        return {
+            2: [1, 1],
+            3: [2, 1],
+            4: [2, 1, 1],
+            5: [2, 2, 1],
+        }[remaining]
+
+    if remaining >= 3 * min_lot + 3:
+        c = max(min_lot, int(round(remaining * 0.20)))
+        b = max(c + 1, int(round(remaining * 0.30)))
+        a = remaining - b - c
+        while a <= b:
+            if b > c + 1:
+                b -= 1
+                a += 1
+            elif c > min_lot:
+                c -= 1
+                b -= 1
+                a += 2
+            else:
+                break
+        if a > b > c >= min_lot and a + b + c == remaining:
+            return [a, b, c]
+
+    if remaining >= 2 * min_lot + 1:
+        b = max(min_lot, int(round(remaining * 0.40)))
+        a = remaining - b
+        if a <= b:
+            b = (remaining - 1) // 2
+            a = remaining - b
+        if a > b >= min_lot and a + b == remaining:
+            return [a, b]
+
+    return [min_lot, min_lot] if 2 * min_lot == remaining else [remaining - min_lot, min_lot]
 
 
 # ===== VALIDATION =====

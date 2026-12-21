@@ -31,8 +31,10 @@ from core.server_routing import (
     SERVER_FOREIGN,
     SERVER_IRAN,
     current_server,
+    is_co_located_finland_mode,
     normalize_server,
 )
+from core.services.shieldtrade_bridge_client import is_bridged_offer
 from core.services.offer_request_ledger_service import (
     OfferRequestTerminalStateError,
     apply_offer_request_decision,
@@ -165,6 +167,7 @@ class OvertimeRequestCreateCommand:
     customer_management_name_snapshot: str | None = None
     customer_commission_rate_snapshot: Any = None
     customer_commission_context: dict[str, Any] | None = None
+    allow_bridged_partial_normal: bool = False
 
 
 @dataclass(frozen=True)
@@ -487,7 +490,13 @@ async def create_overtime_request(
         receipt_at=command.receipt_at,
         normal_lifetime_minutes=command.normal_lifetime_minutes,
     )
-    if intake != OfferRequestIntakePhase.APPROVAL:
+    is_bridged_partial_normal = bool(
+        command.allow_bridged_partial_normal
+        and intake == OfferRequestIntakePhase.AUTOMATIC
+        and is_bridged_offer(offer)
+        and int(command.requested_quantity) < int(getattr(offer, "quantity", 0) or 0)
+    )
+    if intake != OfferRequestIntakePhase.APPROVAL and not is_bridged_partial_normal:
         raise OvertimeRequestError(
             OvertimeRequestErrorCode.INTAKE_REJECTED,
             INTAKE_REJECTED_MESSAGE,
@@ -768,9 +777,12 @@ async def promote_next_for_owner(
             )
 
             try:
+                enqueue_server = (
+                    SERVER_FOREIGN if is_co_located_finland_mode() else current_server()
+                )
                 enqueue_outcome = await enqueue_overtime_owner_approval_delivery(
                     db,
-                    current_server=current_server(),
+                    current_server=enqueue_server,
                     ledger=candidate,
                     offer=offer,
                     normal_lifetime_minutes=normal_lifetime_minutes,
@@ -1174,6 +1186,7 @@ async def list_nonterminal_overtime_requests(
     offer_owner_user_id: int | None = None,
     requester_user_id: int | None = None,
     request_home_server: str | None = None,
+    request_home_servers: tuple[str, ...] | list[str] | None = None,
     request_source_server: str | None = None,
     for_update: bool = False,
 ) -> list[OfferRequest]:
@@ -1203,7 +1216,10 @@ async def list_nonterminal_overtime_requests(
         stmt = stmt.where(OfferRequest.offer_owner_user_id == int(offer_owner_user_id))
     if requester_user_id is not None:
         stmt = stmt.where(OfferRequest.requester_user_id == int(requester_user_id))
-    if request_home_server is not None:
+    if request_home_servers:
+        normalized_homes = [normalize_server(item, current_server()) for item in request_home_servers]
+        stmt = stmt.where(OfferRequest.request_home_server.in_(normalized_homes))
+    elif request_home_server is not None:
         stmt = stmt.where(
             OfferRequest.request_home_server
             == normalize_server(request_home_server, current_server())

@@ -5,9 +5,6 @@ import {
   M12_CANCEL_BUTTON,
   M15_CANCELLED,
   M21_REQUESTER_QUEUED,
-  M35_OWNER_TITLE,
-  M36_OWNER_APPROVE,
-  M36_OWNER_REJECT,
 } from '../constants/offerOvertimeCopy'
 import AppBottomSheet from './ui/AppBottomSheet.vue'
 import AppButton from './ui/AppButton.vue'
@@ -16,10 +13,14 @@ const {
   approve,
   cancel,
   loading,
+  ownerApproveLabel,
   ownerCountdownLabel,
   ownerError,
   ownerOfferText,
   ownerQuantityLine,
+  ownerRejectLabel,
+  ownerSubtitle,
+  ownerTitle,
   ownerVisible,
   reject,
   requesterCountdownLabel,
@@ -32,7 +33,7 @@ const {
 <template>
   <AppBottomSheet
     :open="ownerVisible"
-    :title="M35_OWNER_TITLE"
+    :title="ownerTitle"
     :show-close="false"
     :close-on-backdrop="false"
     :close-on-escape="false"
@@ -47,16 +48,17 @@ const {
     <div class="overtime-owner-icon" aria-hidden="true">
       <Hourglass class="w-7 h-7" />
     </div>
+    <p v-if="ownerSubtitle" class="overtime-subtitle">{{ ownerSubtitle }}</p>
     <pre v-if="ownerOfferText" class="overtime-offer-text">{{ ownerOfferText }}</pre>
     <p v-if="ownerQuantityLine" class="overtime-quantity">{{ ownerQuantityLine }}</p>
     <div class="overtime-countdown" aria-live="polite">{{ ownerCountdownLabel }}</div>
     <p v-if="ownerError" class="overtime-error" role="alert">{{ ownerError }}</p>
     <template #actions>
       <AppButton type="button" variant="danger" :disabled="loading" @click="reject">
-        {{ M36_OWNER_REJECT }}
+        {{ ownerRejectLabel }}
       </AppButton>
       <AppButton type="button" :disabled="loading" :loading="loading" @click="approve">
-        {{ M36_OWNER_APPROVE }}
+        {{ ownerApproveLabel }}
       </AppButton>
     </template>
   </AppBottomSheet>
@@ -129,6 +131,13 @@ const {
   border-radius: var(--md-sys-shape-corner-full);
   background: var(--md-sys-color-primary-container);
   color: var(--md-sys-color-on-primary-container);
+}
+
+.overtime-subtitle {
+  margin: 0 0 0.6rem;
+  text-align: center;
+  font-size: var(--ds-font-xs, 0.8rem);
+  color: var(--md-sys-color-on-surface-variant);
 }
 
 .overtime-offer-text {

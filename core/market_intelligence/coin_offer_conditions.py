@@ -178,11 +178,11 @@ _FAMILY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "QUANTITY_EXECUTION",
         re.compile(
-            r"یک\s*جا|یکجا|بکجا|(?<!\S)یه\s*جا(?=\s|\d|$)|"
-            r"(?<!\S)ی\s*جا(?=\s|\d|$)|"
-            r"(?<!\S)یجا(?=\s|\d|$)|تا\s*یجا(?=\s|\d|$)|"
-            r"همه\s*(?:با\s*هم)?|"
-            r"با\s*هم|باهم|کامل|بدون\s*تک|تک\s*نمی|"
+            r"(?<![آ-ی])(?:یک|ی|یه|بک)[\s\u200c]*ج(?:ا|اش)?(?=(?:شب(?:\s|$))|(?![آ-ی]))|"
+            r"تا\s*یجا(?=\s|\d|$)|"
+            r"همه\s*(?:با\s*هم)?|همش|کلش|فقط\s*کل|کل\s*فقط|"
+            r"با\s*هم|باهم|کامل|بدون\s*(?:تک|خرد|خورد)|"
+            r"(?:تک|تکی|خرد|خورد)\s*نمی|(?:تکی|خرد)\s*ندار|"
             r"حداقل\s*\d+|بخشی|پله(?:ای)?|پول\s*جا\s*ب?جا\s*نشه"
         ),
     ),
@@ -244,6 +244,25 @@ def normalize_offer_text(value: str) -> str:
     normalized = str(value or "").translate(_DIGITS).translate(_ARABIC_LETTERS)
     normalized = normalized.replace("\u200c", " ").replace("\u200f", " ")
     return _MODEL_SPACE_RE.sub(" ", normalized).strip()
+
+
+_WHOLE_ONLY_QUANTITY_RE = re.compile(
+    r"(?<![آ-ی])(?:یک|ی|یه|بک)[\s\u200c]*ج(?:ا|اش)?(?=(?:شب(?:\s|$))|(?![آ-ی]))|"
+    r"(?<![آ-ی])(?:باهم|با\s*هم|همه\s*با\s*هم|فقط\s*کل|کل\s*فقط|کلش|همش|کامل)(?![آ-ی])|"
+    r"بدون\s*(?:تک|خرد|خورد)|"
+    r"(?:تک|تکی|خرد|خورد)\s*نمی|"
+    r"(?:تکی|خرد)\s*ندار|"
+    r"(?<![آ-ی])حداقل\s*\d+"
+)
+
+
+def has_whole_only_quantity_restriction(text: str) -> bool:
+    """Return True when text requires all-or-none / whole-only execution."""
+
+    normalized = normalize_offer_text(text)
+    if not normalized:
+        return False
+    return bool(_WHOLE_ONLY_QUANTITY_RE.search(normalized))
 
 
 def is_takht_single_account(text: str) -> bool:
@@ -610,6 +629,7 @@ __all__ = [
     "OfferConditionAxes",
     "condition_exclusion_spans",
     "extract_offer_conditions",
+    "has_whole_only_quantity_restriction",
     "is_takht_single_account",
     "market_session_phase",
     "masked_condition_model_text",
