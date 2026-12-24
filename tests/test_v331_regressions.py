@@ -47,7 +47,7 @@ def _mk_bars(start_ep: int, n_min: int, base: float, step: float = 0.0002) -> di
 
 
 def test_engine_version_is_340():
-    assert contracts.ENGINE_VERSION == "3.4.0"
+    assert contracts.ENGINE_VERSION == "3.5.0"
     assert contracts.SCHEMA_VERSION == "v33_brain_v1"
 
 
@@ -165,7 +165,8 @@ def test_apply_llm_response_veto_and_cm_direction():
         b0,
     )
     assert low_cm["predictions"]["60"]["sigma_bps"] > b0["60"]["sigma_bps"]
-    assert high_cm["predictions"]["60"]["sigma_bps"] < b0["60"]["sigma_bps"]
+    assert high_cm["predictions"]["60"]["sigma_bps"] >= b0["60"]["sigma_bps"] - 1e-6
+    assert high_cm["predictions"]["60"]["sigma_bps"] < low_cm["predictions"]["60"]["sigma_bps"]
 
 
 def test_xau_weekend_vs_daily_maintenance():

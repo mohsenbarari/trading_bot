@@ -18,7 +18,7 @@ from .desk_common import (
     B0HuberCombiner, CausalPodScorecard, CLAMP_VOL_MULT, DeskTickResult,
     HorizonPrediction, MIN_SIGMA_BPS, PrunedVolNormLGBM,
     PyTorchSequenceRegressor, TabularRidgeModel, call_desk_head_llm, clip,
-    compact_relay_summary, ema_series, filter_bars_causal,
+    compact_relay_summary, compute_rolling_pod_scorecard_arrays, ema_series, filter_bars_causal,
     filter_offers_causal, is_xau_daily_maintenance, is_xau_market_open,
     is_xau_weekend_closed,
     latest_bar_at, make_horizon_prediction, normalize_bars_collection,
@@ -26,7 +26,7 @@ from .desk_common import (
     normalize_offers_collection, resample_bars, resolve_causal_ai_fields,
     rolling_max, rolling_mean,
     rolling_min, rolling_std, rsi_from_returns, safe_div, safe_float, safe_int,
-    sanitize_json, select_b0_alpha_oof, split_tag_for_epoch, ttl_for_horizon,
+    sanitize_json, select_b0_alpha_oof, slice_offers_window, split_tag_for_epoch, ttl_for_horizon,
     vol_stratified_conformal,
 )
 
@@ -154,9 +154,17 @@ def _xau_tech_features_for_origins(
     p_now = np.where(np.isfinite(p_now) & (p_now > 0), p_now, _price_at(bars_c, origins_arr))
     for lag, nm in ((5, "5m"), (15, "15m"), (30, "30m"), (60, "60m"),
                     (120, "120m"), (240, "240m"), (720, "720m")):
-        p1 = _price_at(bars_c, origins_arr - lag * 60)
+        lag_sec = lag * 60
+        p1 = _price_at(bars_c, origins_arr - lag_sec)
+        # Guard against weekend/holiday gaps distorting MomRev returns at reopen.
+        p1_ep = np.full(n, -1, dtype=np.int64)
+        if len(ep):
+            idx_l = np.searchsorted(ep, origins_arr - lag_sec - 60, side="right") - 1
+            ok_l = idx_l >= 0
+            p1_ep[ok_l] = ep[idx_l[ok_l]] + 60
         r = np.zeros(n, dtype=np.float64)
-        ok = np.isfinite(p_now) & np.isfinite(p1) & (p_now > 0) & (p1 > 0)
+        gap_ok = (p1_ep > 0) & ((origins_arr - p1_ep) <= (lag_sec + 5400))
+        ok = np.isfinite(p_now) & np.isfinite(p1) & (p_now > 0) & (p1 > 0) & gap_ok
         r[ok] = 10000.0 * np.log(p_now[ok] / p1[ok])
         cols[f"ret_{nm}_bps"] = np.clip(np.where(np.isfinite(r), r, 0.0), -1500.0, 1500.0)
     b5 = resample_bars(bars_c, 300) if len(ep) else resample_bars({"bar_epoch": []}, 300)
@@ -248,7 +256,10 @@ def _xau_tech_features_for_origins(
         i_6h = np.searchsorted(ep, origins_arr - 21660, side="right")
         tc30 = cum_tc[i_T] - cum_tc[i_30]
         tc6 = cum_tc[i_T] - cum_tc[i_6h]
-        cols["tick_count_ratio_30m_6h"] = np.clip(tc30 / np.maximum(tc6 * (1800.0 / 21600.0), 1.0), 0.0, 10.0)
+        n30 = np.maximum(i_T - i_30, 1).astype(np.float64)
+        n6 = np.maximum(i_T - i_6h, 1).astype(np.float64)
+        # Use active-bar averages so Sunday reopen doesn't pin ratio to 10.0.
+        cols["tick_count_ratio_30m_6h"] = np.clip((tc30 / n30) / np.maximum(tc6 / n6, 1e-3), 0.0, 10.0)
     else:
         cols["tick_count_ratio_30m_6h"] = np.zeros(n)
     pk_bar = 10000.0 * np.sqrt(np.maximum(np.log(np.maximum(h5, 1e-9) / np.maximum(l5, 1e-9)), 0.0) ** 2 / (4.0 * math.log(2.0))) if B5 else np.asarray([])
@@ -265,11 +276,12 @@ def _xau_tech_features_for_origins(
         ret60_b = np.zeros(B5, dtype=np.float64)
         ret240_b = np.zeros(B5, dtype=np.float64)
         if B5 > 12:
-            gap60 = (end5[12:] - end5[:-12]) <= (12 * 300 + 900)
+            gap60 = (end5[12:] - end5[:-12]) <= (12 * 300 + 4500)
             rr60 = 10000.0 * (lp5_full[12:] - lp5_full[:-12])
             ret60_b[12:] = np.where(gap60, rr60, 0.0)
         if B5 > 48:
-            gap240 = (end5[48:] - end5[:-48]) <= (48 * 300 + 1800)
+            # Allow daily 1h maintenance break without zeroing 4h/day of returns.
+            gap240 = (end5[48:] - end5[:-48]) <= (48 * 300 + 5400)
             rr240 = 10000.0 * (lp5_full[48:] - lp5_full[:-48])
             ret240_b[48:] = np.where(gap240, rr240, 0.0)
         var5 = rolling_std(lr5, 288) ** 2
@@ -415,7 +427,11 @@ def _intermarket_features(
         return out
     vals: dict[str, tuple[float, float, float, float, float, int]] = {}
     wknd = is_xau_weekend_closed(int(T))
-    max_stale_sec = 72 * 3600 if wknd else 48 * 3600
+    # RTH-only US series (SPX/US10Y/VIX) stay closed ~50h over weekends and >72h on
+    # 3-day US holidays; keep Friday's close alive until Monday RTH opens.
+    rth_keys = {"SPX", "US10Y", "VIX"}
+    max_stale_24h = 72 * 3600 if wknd else 48 * 3600
+    max_stale_rth = 96 * 3600
 
     def _get(key: str, *, yield_bps_diff: bool = False) -> tuple[float, float, float, float, float, int]:
         arrs = store.get(key)
@@ -429,7 +445,8 @@ def _intermarket_features(
         if hi <= 0:
             return 0.0, 0.0, 0.0, 0.0, 0.0, 0
         last_ep = int(avail[hi - 1])
-        if (int(T) - last_ep) > max_stale_sec:
+        stale_lim = max_stale_rth if key in rth_keys else max_stale_24h
+        if (int(T) - last_ep) > stale_lim:
             return 0.0, 0.0, 0.0, 0.0, 0.0, 0
         level = float(close[hi - 1])
         lo24 = int(np.searchsorted(avail[:hi], int(T) - 24 * 3600, side="left"))
@@ -542,11 +559,15 @@ def _xau_pod2_features(
             _, last_idx = np.unique(bk[::-1], return_index=True)
             keep_idx = np.sort(len(bk) - 1 - last_idx)
             seg_1m = px_w[keep_idx]
+            bk_ep = ep_w[keep_idx]
         else:
             seg_1m = px_w
+            bk_ep = ep_w
         if len(seg_1m) >= 3:
             r = np.diff(np.log(seg_1m)) * 1e4
-            rv_1h = float(np.sqrt(np.sum(r * r))) if len(r) else 34.8
+            # Scale sparse 1m buckets up to 60-minute realized volatility using actual elapsed span.
+            span_s = max(float(bk_ep[-1] - bk_ep[0]), 60.0)
+            rv_1h = float(np.sqrt(np.sum(r * r) * (3600.0 / span_s))) if len(r) else 34.8
             vol60 = rv_1h if math.isfinite(rv_1h) and rv_1h > 0 else 34.8
             if len(r) >= 4:
                 rv = float(np.mean(r * r))
@@ -644,10 +665,15 @@ def _compile_word_regex(words: Sequence[str]) -> re.Pattern[str]:
         if not s:
             continue
         esc = re.escape(s)
-        if s.isascii() and s[0].isalnum():
-            esc = r"\b" + esc
-        if s.isascii() and s[-1].isalnum():
-            esc = esc + r"\b"
+        if s.isascii():
+            if s[0].isalnum():
+                esc = r"\b" + esc
+            if s[-1].isalnum():
+                esc = esc + r"\b"
+            if s in ("sanction", "yield", "tariff", "rate", "attack"):
+                esc = esc[:-2] + r"s?\b"
+        else:
+            esc = rf"(?<![\u0600-\u06ff\u200c]){esc}(?![\u0600-\u06ff\u200c])"
         parts.append(esc)
     return re.compile("|".join(parts), re.IGNORECASE) if parts else re.compile(r"(?!)")
 
@@ -690,22 +716,33 @@ def _gate_xau_news_item(rec: Mapping[str, Any]) -> dict[str, Any]:
     explicit_kept = rec.get("is_kept")
     explicit_tier = str(rec.get("severity_tier") or rec.get("tier") or "")
     has_rel = bool(_RE_XAU_RELEVANT.search(low))
+    # Strictly exclude Iranian domestic news from Global XAU Pod 3.
+    # Defer ai_cat exclusion when _ai_history is present so causal state_at handles it without future leak.
+    has_hist = isinstance(rec.get("_ai_history"), Sequence) and len(rec.get("_ai_history") or ()) > 0
+    is_iran_domestic = (
+        domain == "IRAN"
+        or ((not has_hist) and ai_cat in ("IRAN_FX_POLICY", "IRAN_GOLD_BAZAAR"))
+    )
+    if is_iran_domestic:
+        has_rel = False
     ai_global_keep = (
-        ai_ep > 0
-        and ai_rel in ("HIGH", "MEDIUM")
-        and ai_cat not in ("IRAN_FX_POLICY", "IRAN_GOLD_BAZAAR")
-        and (domain == "GLOBAL" or ai_cat in ("FED_MACRO", "EQUITY_MARKETS", "METALS_EXCHANGE", "ENERGY_COMMODITIES", "GOLD_FLOW"))
+        not is_iran_domestic
+        and (
+            (ai_ep > 0 and ai_rel in ("HIGH", "MEDIUM")
+             and (domain == "GLOBAL" or ai_cat in ("FED_MACRO", "EQUITY_MARKETS", "METALS_EXCHANGE", "ENERGY_COMMODITIES", "GOLD_FLOW")))
+            or (domain == "GLOBAL" and isinstance(rec.get("_ai_history"), Sequence) and len(rec.get("_ai_history") or ()) > 0)
+        )
     )
     yellow = bool(_RE_XAU_YELLOW.search(low)) and not has_rel and not ai_global_keep
     ai_only_candidate = False
     ai_tier_boost: str | None = None
     if explicit_kept is not None:
-        kept = bool(safe_int(explicit_kept, 0) == 1)
+        kept = bool(safe_int(explicit_kept, 0) == 1) and not is_iran_domestic
         tier = explicit_tier if explicit_tier in NEWS_TIERS else (NEWS_TIER_L2 if kept else "L0_DROP")
-        drop_reason = None if kept else "EXPLICIT_DROP"
+        drop_reason = None if kept else ("DROP_IRAN_DOMESTIC" if is_iran_domestic else "EXPLICIT_DROP")
     else:
-        kept = bool(text) and (has_rel or ai_global_keep) and not yellow
-        drop_reason = None if kept else ("DROP_YELLOW" if yellow else "DROP_IRRELEVANT")
+        kept = bool(text) and (has_rel or ai_global_keep) and not yellow and not is_iran_domestic
+        drop_reason = None if kept else ("DROP_IRAN_DOMESTIC" if is_iran_domestic else ("DROP_YELLOW" if yellow else "DROP_IRRELEVANT"))
         if not kept:
             tier = "L0_DROP"
         else:
@@ -741,11 +778,14 @@ def _gate_xau_news_item(rec: Mapping[str, Any]) -> dict[str, Any]:
     ttl = int(rec.get("ttl_sec", NEWS_TTL.get(tier, 3600)))
     if ttl <= 0:
         ttl = NEWS_TTL.get(tier, 3600)
+    raw_cid = rec.get("cluster_id")
+    cid_is_missing = (raw_cid is None or str(raw_cid).strip() == "" or safe_int(raw_cid, -1) == 0)
+    cid_safe = f"raw_{safe_int(rec.get('raw_id'), pub)}" if cid_is_missing else raw_cid
     out_item = {
         "kept": True, "drop_reason": None, "tier": tier, "weight": weight,
         "ttl_sec": ttl, "direction_sign": float(dsign), "is_denial": bool(denial),
         "effective_pub_epoch": int(effective), "expiry_epoch": int(effective + ttl),
-        "cluster_id": rec.get("cluster_id", rec.get("raw_id", 0)),
+        "cluster_id": cid_safe,
         "raw_id": rec.get("raw_id", 0), "published_epoch": pub,
         "title": title[:160],
         "source_id": str(rec.get("source_id") or ""),
@@ -816,16 +856,23 @@ def _xau_macro_surprise_sign(ev: Mapping[str, Any]) -> float:
     # Higher Jobless Claims / Unemployment = weaker labor market = bullish XAU.
     if any(k in blob for k in ("JOBLESS CLAIMS", "UNEMPLOYMENT", "INITIAL CLAIMS", "CONTINUING CLAIMS")):
         return 1.0
+    is_non_us = country not in ("", "US", "USA", "UNITED STATES")
     # Non-US central bank hawkish surprise weakens USD relative to FX -> mild gold lift.
-    non_us_cb = country not in ("", "US", "USA", "UNITED STATES") and any(
+    if is_non_us and any(
         k in blob for k in ("BOJ", "ECB", "BOE", "SNB", "PBOC", "RBA", "BOC", "BANK OF JAPAN", "CENTRAL BANK", "INTEREST RATE", "RATE DECISION")
-    )
-    if non_us_cb:
+    ):
         return 0.5
+    # Non-US CPI/growth beats generally lift EUR/GBP/JPY and weaken DXY -> slight XAU lift.
+    if is_non_us and any(k in blob for k in ("CPI", "PCE", "GDP", "PMI", "RETAIL", "EMPLOYMENT", "INFLATION")):
+        return 0.25
     # Stronger US consumer sentiment / confidence = risk-on / firmer USD = bearish XAU.
     if any(k in blob for k in ("SENTIMENT", "CONFIDENCE", "MICHIGAN")):
         return -1.0
-    if any(k in cat or k in arch for k in ("USD", "FED", "INFLATION", "EMPLOYMENT", "RETAIL", "GDP", "PMI")):
+    if any(
+        k in blob
+        for k in ("USD", "FED", "FOMC", "INFLATION", "CPI", "PCE", "PPI", "ISM",
+                  "NFP", "PAYROLL", "EMPLOYMENT", "RETAIL", "GDP", "PMI")
+    ):
         return -1.0
     return -0.5
 
@@ -840,6 +887,11 @@ def _xau_macro_state_at(events: Sequence[Mapping[str, Any]], T: int) -> dict[str
     impulse = 0.0
     upcoming_by_key: dict[tuple[str, int], tuple[tuple[int, int, int], int, dict[str, Any]]] = {}
     for raw in events:
+        # Exclude Iranian domestic auctions/events from Global Spot Gold.
+        cat_u = str(raw.get("event_category") or "").upper()
+        country_u = str(raw.get("country") or "").upper()
+        if cat_u == "IR_DOMESTIC_AUCTION" or country_u in ("IR", "IRAN"):
+            continue
         ep = safe_int(raw.get("event_epoch", 0))
         if ep <= 0:
             continue
@@ -897,15 +949,16 @@ def _xau_macro_state_at(events: Sequence[Mapping[str, Any]], T: int) -> dict[str
         if ia_ep is None or z is None:
             continue
         ia_ep_i = safe_int(ia_ep, -1)
-        # >=180s availability lag; strictly never use future released data
-        if ia_ep_i < 0 or ia_ep_i + 180 > T_int:
+        # >=180s availability lag AND event_epoch <= T (prevents -68h pre-event leaks).
+        if ia_ep_i < 0 or ep > T_int or ia_ep_i + 180 > T_int:
             continue
         age = float(T_int - (ia_ep_i + 180))
         hl = max(1.0, _xau_macro_half_life(raw))
         decay = 0.5 ** (age / hl)
         if decay >= 0.02:
             active_after += 1
-            zf = safe_float(z, 0.0)
+            # Clip extreme surprise_z outliers (e.g., [-485, +500]) to [-4, +4].
+            zf = clip(safe_float(z, 0.0), -4.0, 4.0)
             z_sum += zf * decay * imp_w
             impulse += _xau_macro_surprise_sign(raw) * zf * decay * imp_w * 12.0
     upcoming_events = [
@@ -927,75 +980,105 @@ def _xau_news_state_at(
     xau_bars: Mapping[str, np.ndarray] | None = None,
 ) -> dict[str, Any]:
     T_int = int(T)
-    active_raw: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    _tier_rank = {NEWS_TIER_L1: 1, NEWS_TIER_L2: 2, NEWS_TIER_L3: 3, NEWS_TIER_L4: 4}
+    active_raw: list[tuple[dict[str, Any], dict[str, Any], str, float, float, bool]] = []
+    max_ai_vol_risk = 0.0
     for r in kept:
-        if not (int(r["effective_pub_epoch"]) <= T_int <= int(r["expiry_epoch"])):
+        eff_pub = int(r["effective_pub_epoch"])
+        max_expiry = max(int(r["expiry_epoch"]), eff_pub + NEWS_TTL.get(NEWS_TIER_L3, 10800))
+        if not (eff_pub <= T_int <= max_expiry):
             continue
         ai_snap = resolve_causal_ai_fields(r, T_int)
         ai_ep = safe_int(ai_snap.get("ai_analyzed_epoch"), 0)
-        if r.get("ai_only_candidate") and not (0 < ai_ep <= T_int):
-            continue
-        active_raw.append((dict(r), ai_snap))
-
-    cluster_counts: dict[Any, int] = {}
-    best_by_cluster: dict[Any, tuple[dict[str, Any], dict[str, Any]]] = {}
-    for r, ai_snap in active_raw:
-        cid = r.get("cluster_id")
-        cluster_counts[cid] = cluster_counts.get(cid, 0) + 1
-        prev = best_by_cluster.get(cid)
-        if prev is None or int(r["effective_pub_epoch"]) >= int(prev[0]["effective_pub_epoch"]):
-            best_by_cluster[cid] = (r, ai_snap)
-    active_pairs = list(best_by_cluster.values())
-    active = [r for r, _ in active_pairs]
-    tier_dir = {t: 0.0 for t in NEWS_TIERS}
-    tier_abs = {t: 0.0 for t in NEWS_TIERS}
-    corrob = float(sum(max(0, c - 1) for c in cluster_counts.values()))
-    novelty = 0
-    max_ai_vol_risk = 0.0
-    for r, ai_snap in active_pairs:
-        age = max(0.0, float(T_int - int(r["effective_pub_epoch"])))
-        hl = max(1.0, NEWS_HALF_LIFE.get(str(r["tier"]), 3600.0))
-        decay = math.exp(-math.log(2.0) * age / hl)
-        corr = max(1, int(cluster_counts.get(r.get("cluster_id"), 1)))
-        boost = min(1.6, 1.0 + 0.15 * math.log1p(max(0, corr - 1)))
-        mult = 0.0 if r.get("is_denial") else 1.0
-        if age <= 1800:
-            novelty = 1
-        sign = safe_float(r.get("direction_sign"), 0.0)
+        ai_rel = str(ai_snap.get("ai_relevance") or "").upper()
+        ai_cat = str(ai_snap.get("ai_category") or "").upper()
+        ai_ev = str(ai_snap.get("ai_event_status") or "").upper()
+        if r.get("ai_only_candidate"):
+            if not (0 < ai_ep <= T_int and ai_rel in ("HIGH", "MEDIUM") and ai_cat not in ("IRAN_FX_POLICY", "IRAN_GOLD_BAZAAR")):
+                continue
         tier = str(r["tier"])
         eff_weight = safe_float(r.get("weight"), 0.0)
-        ai_ep = safe_int(ai_snap.get("ai_analyzed_epoch"), 0)
+        sign = safe_float(r.get("direction_sign"), 0.0)
+        is_dropped = bool(r.get("is_denial"))
+        ai_used = False
+        cand_vol_risk = 0.0
         if 0 < ai_ep <= T_int:
-            ai_ev = str(ai_snap.get("ai_event_status") or "").upper()
-            ai_rel = str(ai_snap.get("ai_relevance") or "").upper()
-            if ai_ev in ("DENIED", "CANCELLED") or ai_rel == "NOISE":
-                mult = 0.0
+            if (ai_cat in ("IRAN_FX_POLICY", "IRAN_GOLD_BAZAAR")
+                    or ai_ev in ("DENIED", "CANCELLED", "RETRACTED", "FALSE")
+                    or ai_rel in ("NOISE", "IRRELEVANT", "DROP")):
+                is_dropped = True
             else:
                 if ai_ev == "CONFIRMED":
-                    mult = max(mult, 1.0)
-                boost_tier = r.get("ai_tier_boost")
-                if boost_tier == NEWS_TIER_L3 and tier in (NEWS_TIER_L1, NEWS_TIER_L2):
+                    is_dropped = False
+                if ai_rel == "HIGH" and tier in (NEWS_TIER_L1, NEWS_TIER_L2):
                     tier = NEWS_TIER_L3
                     eff_weight = max(eff_weight, NEWS_WEIGHT.get(NEWS_TIER_L3, eff_weight))
-                elif boost_tier == NEWS_TIER_L2 and tier == NEWS_TIER_L1:
+                elif ai_rel == "MEDIUM" and tier == NEWS_TIER_L1:
                     tier = NEWS_TIER_L2
                     eff_weight = max(eff_weight, NEWS_WEIGHT.get(NEWS_TIER_L2, eff_weight))
                 ai_dir = str(ai_snap.get("ai_xau_direction") or "").upper()
                 ai_mag = float(clip(safe_float(ai_snap.get("ai_impact_magnitude"), 0.5), 0.0, 1.0))
                 ai_conf = float(clip(safe_float(ai_snap.get("ai_confidence"), 0.6), 0.0, 1.0))
                 ai_eff = safe_float(ai_snap.get("ai_xau_effective_score"), 0.0)
-                max_ai_vol_risk = max(max_ai_vol_risk, clip(safe_float(ai_snap.get("ai_volatility_risk"), 0.0), 0.0, 1.0))
+                cand_vol_risk = clip(safe_float(ai_snap.get("ai_volatility_risk"), 0.0), 0.0, 1.0)
                 if abs(ai_eff) > 1e-6:
                     sign = float(clip(ai_eff, -1.0, 1.0))
+                    ai_used = True
                 elif ai_dir == "BULLISH":
                     sign = max(0.4, ai_mag * max(0.5, ai_conf))
+                    ai_used = True
                 elif ai_dir == "BEARISH":
                     sign = -max(0.4, ai_mag * max(0.5, ai_conf))
+                    ai_used = True
                 elif ai_dir in ("NEUTRAL", "UNCERTAIN"):
                     p_up = safe_float(ai_snap.get("ai_prob_up"), 0.0)
                     p_dn = safe_float(ai_snap.get("ai_prob_down"), 0.0)
                     sign = float(clip((p_up - p_dn) * max(0.5, ai_conf), -1.0, 1.0))
-        b = eff_weight * decay * boost * mult
+                    ai_used = True
+        eff_ttl = max(int(r.get("ttl_sec") or 0), int(NEWS_TTL.get(tier, 3600)))
+        if T_int > eff_pub + eff_ttl or is_dropped:
+            continue
+        if cand_vol_risk > max_ai_vol_risk:
+            max_ai_vol_risk = cand_vol_risk
+        active_raw.append((dict(r), ai_snap, tier, eff_weight, sign, ai_used))
+
+    cluster_counts: dict[Any, int] = {}
+    cluster_first_pub: dict[Any, int] = {}
+    best_by_cluster: dict[Any, tuple[dict[str, Any], dict[str, Any], str, float, float, bool]] = {}
+    for entry in active_raw:
+        r, _ai, tier, _w, sign, _used = entry
+        cid = r.get("cluster_id")
+        if cid is None:
+            cid = f"raw_{safe_int(r.get('raw_id'), int(r['effective_pub_epoch']))}"
+        cluster_counts[cid] = cluster_counts.get(cid, 0) + 1
+        ep_r = int(r["effective_pub_epoch"])
+        if cid not in cluster_first_pub or ep_r < cluster_first_pub[cid]:
+            cluster_first_pub[cid] = ep_r
+        prev = best_by_cluster.get(cid)
+        if prev is None:
+            best_by_cluster[cid] = entry
+        else:
+            k_new = (_tier_rank.get(tier, 0), 1 if abs(sign) > 1e-6 else 0, -ep_r)
+            k_old = (_tier_rank.get(prev[2], 0), 1 if abs(prev[4]) > 1e-6 else 0, -int(prev[0]["effective_pub_epoch"]))
+            if k_new > k_old:
+                best_by_cluster[cid] = entry
+    active_items = list(best_by_cluster.items())
+    active_pairs = [(v[0], v[1]) for _c, v in active_items]
+    active = [v[0] for _c, v in active_items]
+    tier_dir = {t: 0.0 for t in NEWS_TIERS}
+    tier_abs = {t: 0.0 for t in NEWS_TIERS}
+    corrob = float(sum(max(0, c - 1) for c in cluster_counts.values()))
+    novelty = 0
+    for cid, (r, _ai_snap, tier, eff_weight, sign, _ai_used) in active_items:
+        first_pub = cluster_first_pub.get(cid, int(r["effective_pub_epoch"]))
+        age = max(0.0, float(T_int - first_pub))
+        hl = max(1.0, NEWS_HALF_LIFE.get(tier, 3600.0))
+        decay = math.exp(-math.log(2.0) * age / hl)
+        corr = max(1, int(cluster_counts.get(cid, 1)))
+        boost = min(1.6, 1.0 + 0.15 * math.log1p(max(0, corr - 1)))
+        if age <= 1800:
+            novelty = 1
+        b = eff_weight * decay * boost
         tier_dir[tier] = tier_dir.get(tier, 0.0) + b * sign
         tier_abs[tier] = tier_abs.get(tier, 0.0) + b * abs(sign)
     tape = 0.0
@@ -1025,7 +1108,10 @@ def _xau_news_state_at(
     top_active: list[dict[str, Any]] = []
     seen_titles: set[str] = set()
     seen_clusters: set[int] = set()
-    for r, _ in sorted(active_pairs, key=lambda item: int(item[0].get("effective_pub_epoch", 0)), reverse=True):
+    for _cid_it, (r, _ai_s, res_tier, _ew_r, res_sign, _ai_u) in sorted(active_items, key=lambda item: int(item[1][0].get("effective_pub_epoch", 0)), reverse=True):
+        r = dict(r)
+        r["tier"] = res_tier
+        r["direction_sign"] = res_sign
         title_str = str(r.get("title") or "").strip()[:140]
         if not title_str:
             continue
@@ -1147,12 +1233,13 @@ def _xau_clock_regime(
         et_wd, et_hr = et.weekday(), et.hour
         if (et_wd == 6 and et_hr >= 18) or (et_wd == 0 and et_hr < 1):
             return CR_REOPEN
+        # Check FOMC/Fed windows BEFORE CR_MACRO/CR_FRI so speeches aren't masked.
+        if macro_events and _xau_has_fomc_window(T, macro_events):
+            return CR_FOMC
         if et_wd < 5 and 8 <= et_hr < 11:
             return CR_MACRO
         if et_wd == 4 and 13 <= et_hr < 17:
             return CR_FRI
-        if macro_events and _xau_has_fomc_window(T, macro_events):
-            return CR_FOMC
         return CR_STD
     if (wd == 6 and hr >= 22) or (wd == 0 and hr < 4):
         return CR_REOPEN
@@ -1242,15 +1329,16 @@ class _XauPriorEngine:
             arr = np.asarray(vals)
             base = self.vol_cells_session.get(key.split("|")[0], 1.0) * prior
             self.vol_cells_session_wd[key] = float((arr.sum() + self.vol_w * base) / (len(arr) + self.vol_w) / prior)
+        # Shrink directional priors toward 0.0 (not historical drift).
         for s, vals in y_s.items():
             arr = np.asarray(vals)
-            self.prior_sess[s] = float((arr.sum() + self.prior_w * self.prior_global) / (len(arr) + self.prior_w))
+            self.prior_sess[s] = float(arr.sum() / (len(arr) + self.prior_w))
         for key, vals in y_sc.items():
             arr = np.asarray(vals)
-            base = self.prior_sess.get(key.split("|")[0], self.prior_global)
+            base = self.prior_sess.get(key.split("|")[0], 0.0)
             self.prior_sess_clock[key] = float((arr.sum() + self.prior_w * base) / (len(arr) + self.prior_w))
         pred_tr = np.asarray([
-            self.prior_sess_clock.get(f"{s}|{r}", self.prior_sess.get(s, self.prior_global))
+            self.prior_sess_clock.get(f"{s}|{r}", self.prior_sess.get(s, 0.0))
             for s, r in zip(sess, reg)
         ])
         resid = y - pred_tr
@@ -1263,11 +1351,16 @@ class _XauPriorEngine:
 
     def predict_one(self, session: str, regime: str, weekday: int) -> dict[str, float]:
         base_s = max(0.05, self.vol_cells_session.get(session, 1.0))
-        vol_c = self.vol_cells_clock.get(f"{session}|{regime}", base_s)
-        vol_sw = self.vol_cells_session_wd.get(f"{session}|{int(weekday)}", base_s)
-        wd_ratio = clip(vol_sw / base_s, 0.7, 1.5)
-        vol = float(clip(vol_c * wd_ratio, 0.35, 2.5))
-        prior = self.prior_sess.get(session, self.prior_global)
+        # Avoid double-counting Fri/Sun reopen volatility already in session|regime.
+        if regime in (CR_FRI, CR_REOPEN, CR_FOMC):
+            vol_c = self.vol_cells_clock.get(f"{session}|{regime}", base_s)
+            vol = float(clip(vol_c, 0.35, 2.5))
+        else:
+            vol_c = self.vol_cells_clock.get(f"{session}|{regime}", base_s)
+            vol_sw = self.vol_cells_session_wd.get(f"{session}|{int(weekday)}", base_s)
+            wd_ratio = clip(vol_sw / base_s, 0.75, 1.40)
+            vol = float(clip(vol_c * wd_ratio, 0.35, 2.5))
+        prior = self.prior_sess.get(session, 0.0)
         prior = self.prior_sess_clock.get(f"{session}|{regime}", prior)
         return {"vol_mult": vol, "prior_bps": float(prior),
                 "sigma_bps": max(MIN_SIGMA_BPS, self.baseline_sigma * vol)}
@@ -1532,25 +1625,28 @@ def _xau_resolve_outcomes(outcomes: Any, origins: Sequence[int], spots: Sequence
                 db_settled = {}
     for i, T in enumerate(origins_arr):
         Ti = int(T)
+        t0_open = is_xau_market_open(Ti)
+        # Never train on closed/maintenance origins even if legacy DB settled them.
+        if not t0_open:
+            continue
         sp_in = safe_float(spots[i] if i < len(spots) else 0.0, 0.0)
         sp0, age0, ep0 = _xau_close_and_age_at(bars, Ti)
         sp = sp_in if sp_in > 0 else sp0
-        t0_open = is_xau_market_open(Ti)
         for hi, h in enumerate(contracts.HORIZONS_MINUTES):
             key = (Ti, int(h))
+            T1 = Ti + int(h) * 60
+            if not is_xau_market_open(T1):
+                continue
             if key in db_settled:
                 r = db_settled[key]
                 if math.isfinite(r) and abs(r) <= 1500.0:
                     Y[i, hi] = r
                 continue
-            T1 = Ti + int(h) * 60
-            if not (t0_open and is_xau_market_open(T1)):
-                continue
             if not (math.isfinite(sp) and sp > 0 and age0 <= 300.0):
                 continue
             tgt, age1, ep1 = _xau_close_and_age_at(bars, T1)
             if math.isfinite(tgt) and tgt > 0 and age1 <= 300.0 and ep1 > ep0:
-                r = 10000.0 * math.log(tgt / sp)
+                r = (tgt / sp - 1.0) * 10000.0
                 if math.isfinite(r) and abs(r) <= 1500.0:
                     Y[i, hi] = r
     return Y
@@ -1629,9 +1725,8 @@ def _fit_xau_state(
     p1_q10 = np.zeros((n, k_h), dtype=np.float64)
     p1_q90 = np.zeros((n, k_h), dtype=np.float64)
     for hi, h in enumerate(horizons):
-        if h not in (30, 120):
-            continue
-        floor_h, cap_h = {30: (8.0, 90.0), 120: (15.0, 170.0)}.get(h, (8.0, 120.0))
+        # Fit MomRev on ALL 4 horizons so h=60/240 have a real backup if GRU fails.
+        floor_h, cap_h = {30: (8.0, 90.0), 60: (10.0, 110.0), 120: (15.0, 170.0), 240: (20.0, 200.0)}.get(h, (8.0, 120.0))
         vh = np.clip(vol_scale * math.sqrt(float(h) / 60.0), floor_h, cap_h)
         valid = np.isfinite(Y[:, hi]) & (n > 0)
         D = _xau_momrev_design(X1, vh) if n else np.zeros((0, 6))
@@ -1677,8 +1772,9 @@ def _fit_xau_state(
         if n >= 1:
             m_gru = PyTorchSequenceRegressor(
                 backend="gru_attn", seq_channels=SEQ_CHANNELS, tab_dim=int(X1.shape[1]),
-                n_targets=len(gru_hs), seq_len=SEQ_LEN, hidden=20, epochs=8,
-                batch_size=128, seed=43, purge_bars=16, zero_y_mean=True,
+                n_targets=len(gru_hs), seq_len=SEQ_LEN, hidden=20, epochs=12,
+                batch_size=96, seed=43, purge_bars=16, zero_y_mean=True,
+                vol_normalized=True,
             )
             m_gru.fit(seq1, X1, Y_gru_norm)
             pq = m_gru.predict_quantiles(seq1, X1)
@@ -1702,7 +1798,7 @@ def _fit_xau_state(
     pod2_diags: list[dict[str, Any]] = []
     vol2_scale = np.full(n, 34.8, dtype=np.float64)
     for i, T in enumerate(origins):
-        px_stream = filter_offers_causal(paxg_all, int(T))
+        px_stream = slice_offers_window(paxg_all, int(T), 4 * 86400)
         sp_i = safe_float(spots[i] if i < len(spots) else 0.0, 0.0)
         vec2, nm2, diag2 = _xau_pod2_features(px_stream, sp_i, int(T), intermarket, xau_bars=bars_main)
         x2_rows.append(vec2)
@@ -1722,7 +1818,7 @@ def _fit_xau_state(
         idx for idx, nm in enumerate(pod2_names)
         if nm.startswith("paxg_") or nm.startswith("hawkes_paxg_") or nm == "weekend_paxg_gap_bps"
     ]
-    has_paxg = (X2[:, age_col] < 7200.0) if (X2.ndim == 2 and X2.shape[0] == n and age_col >= 0) else np.zeros(n, dtype=bool)
+    has_paxg = (X2[:, age_col] < 1800.0) if (X2.ndim == 2 and X2.shape[0] == n and age_col >= 0) else np.zeros(n, dtype=bool)
     has_inter = np.any(np.abs(X2[:, inter_cols]) > 1e-9, axis=1) if (X2.ndim == 2 and X2.shape[0] == n and inter_cols) else np.zeros(n, dtype=bool)
     p2_inter_models: list[dict[str, Any]] = []
     p2_paxg_models: list[dict[str, Any]] = []
@@ -1749,12 +1845,31 @@ def _fit_xau_state(
             m_im = PrunedVolNormLGBM(top_k=12, n_estimators=30, seed=43, horizon_min=int(h))
             m_im.fit(np.zeros((1, max(1, len(inter_cols)))), np.zeros(1))
             p2_inter_models.append(m_im.to_state())
-        # PAXG tick microstructure residual head strictly on paxg_age_sec < 7200.
+        # PAXG tick microstructure residual head on paxg_age_sec < 1800 using
+        # out-of-fold intermarket predictions so residuals aren't shrunk by overfitting.
         pred_px = np.zeros(n, dtype=np.float64)
         act_px = np.where(valid & has_paxg)[0]
         if len(act_px) >= 16 and paxg_cols and X2.shape[0] == n:
+            pred_im_for_px = np.zeros(n, dtype=np.float64)
+            im_v = np.where(valid & has_inter)[0]
+            if len(im_v) >= 60 + purge_h and inter_cols:
+                cut_im = int(len(im_v) * 0.60)
+                tr_im_1 = im_v[:cut_im]
+                va_im_1 = im_v[cut_im + purge_h:]
+                if len(va_im_1) >= 10:
+                    m_im_c1 = PrunedVolNormLGBM(top_k=12, n_estimators=60, seed=43, horizon_min=int(h))
+                    m_im_c1.fit(X2[tr_im_1][:, inter_cols], Y[tr_im_1, hi], vol=vh_xau[tr_im_1])
+                    pred_im_for_px[va_im_1] = m_im_c1.predict_bps(X2[va_im_1][:, inter_cols], vh_xau[va_im_1])
+                tr_im_2 = im_v[cut_im + purge_h:]
+                va_im_2 = im_v[:cut_im]
+                if len(tr_im_2) >= 16 and len(va_im_2) >= 10:
+                    m_im_c2 = PrunedVolNormLGBM(top_k=12, n_estimators=60, seed=43, horizon_min=int(h))
+                    m_im_c2.fit(X2[tr_im_2][:, inter_cols], Y[tr_im_2, hi], vol=vh_xau[tr_im_2])
+                    pred_im_for_px[va_im_2] = m_im_c2.predict_bps(X2[va_im_2][:, inter_cols], vh_xau[va_im_2])
+            else:
+                pred_im_for_px = pred_inter
             m_px = PrunedVolNormLGBM(top_k=16, n_estimators=60, seed=44, horizon_min=int(h))
-            m_px.fit(X2[act_px][:, paxg_cols], Y[act_px, hi] - pred_inter[act_px], vol=vh_paxg[act_px])
+            m_px.fit(X2[act_px][:, paxg_cols], Y[act_px, hi] - pred_im_for_px[act_px], vol=vh_paxg[act_px])
             pred_px = np.where(has_paxg, m_px.predict_bps(X2[:, paxg_cols], vh_paxg), 0.0)
             p2_paxg_models.append(m_px.to_state())
         else:
@@ -1884,19 +1999,23 @@ def _fit_xau_state(
         t_cut = int(origins[b_tr]) if b_tr < n else 0
         oof_mask[b_tr:b_va] = True
         try:
-            g_b = PyTorchSequenceRegressor(
-                backend="gru_attn", seq_channels=SEQ_CHANNELS, tab_dim=int(X1.shape[1]),
-                n_targets=len(gru_hs), seq_len=SEQ_LEN, hidden=20, epochs=8,
-                batch_size=128, seed=43, purge_bars=16, zero_y_mean=True,
-            )
-            g_b.fit(seq1[:tr_end], X1[:tr_end], Y_gru_norm[:tr_end])
-            pq_b = g_b.predict_quantiles(seq1[b_tr:b_va], X1[b_tr:b_va])
-            for j, hi in enumerate(gru_hs):
-                q10b = pq_b[:, j, 0] * vh_gru[b_tr:b_va, j]
-                q50b = pq_b[:, j, 1] * vh_gru[b_tr:b_va, j]
-                q90b = pq_b[:, j, 2] * vh_gru[b_tr:b_va, j]
-                oof_p1[b_tr:b_va, hi] = np.clip(q50b, q10b, q90b)
-                oof_p1_sig[b_tr:b_va, hi] = np.maximum(MIN_SIGMA_BPS, (q90b - q10b) / 2.5631)
+            g_tr_mask = (np.arange(b_tr) < tr_end) & ((origins[:b_tr] + 240 * 60) < t_cut)
+            g_tr_idx = np.where(g_tr_mask)[0]
+            if len(g_tr_idx) >= 24:
+                g_b = PyTorchSequenceRegressor(
+                    backend="gru_attn", seq_channels=SEQ_CHANNELS, tab_dim=int(X1.shape[1]),
+                    n_targets=len(gru_hs), seq_len=SEQ_LEN, hidden=20, epochs=8,
+                    batch_size=96, seed=43, purge_bars=16, zero_y_mean=True,
+                    vol_normalized=True,
+                )
+                g_b.fit(seq1[g_tr_idx], X1[g_tr_idx], Y_gru_norm[g_tr_idx])
+                pq_b = g_b.predict_quantiles(seq1[b_tr:b_va], X1[b_tr:b_va])
+                for j, hi in enumerate(gru_hs):
+                    q10b = pq_b[:, j, 0] * vh_gru[b_tr:b_va, j]
+                    q50b = pq_b[:, j, 1] * vh_gru[b_tr:b_va, j]
+                    q90b = pq_b[:, j, 2] * vh_gru[b_tr:b_va, j]
+                    oof_p1[b_tr:b_va, hi] = np.clip(q50b, q10b, q90b)
+                    oof_p1_sig[b_tr:b_va, hi] = np.maximum(MIN_SIGMA_BPS, (q90b - q10b) / 2.5631)
         except Exception:
             pass
         for hi, h in enumerate(horizons):
@@ -1915,9 +2034,16 @@ def _fit_xau_state(
                 cf = _huber_no_intercept_fit(D_tr[v_tr], zw)
                 z_va = np.clip(D_va @ cf, -5.0, 5.0)
                 zres_tr = zw - np.clip(D_tr[v_tr] @ cf, -5.0, 5.0)
-                rz_sig = max(0.3, float(np.std(zres_tr))) if len(zres_tr) >= 5 else 1.0
-                oof_p1[b_tr:b_va, hi] = z_va * vh_xau_va
-                oof_p1_sig[b_tr:b_va, hi] = np.maximum(MIN_SIGMA_BPS, rz_sig * vh_xau_va)
+                # Match production quantile sigma & +/-3.5*sigma clip.
+                if len(zres_tr) >= 5:
+                    rz10_b = float(np.quantile(zres_tr, 0.10))
+                    rz90_b = float(np.quantile(zres_tr, 0.90))
+                    rz_sig = max(0.3, (rz90_b - rz10_b) / 2.5631)
+                else:
+                    rz_sig = 1.0
+                sig_va_b = np.maximum(MIN_SIGMA_BPS, rz_sig * vh_xau_va)
+                oof_p1[b_tr:b_va, hi] = np.clip(z_va * vh_xau_va, -3.5 * sig_va_b, 3.5 * sig_va_b)
+                oof_p1_sig[b_tr:b_va, hi] = sig_va_b
             p_tr_im = np.zeros(b_tr, dtype=np.float64)
             p_va_im = np.zeros(b_va - b_tr, dtype=np.float64)
             if int((v_tr & has_inter[:b_tr]).sum()) >= 16 and inter_cols and X2.shape[0] == n:
@@ -1932,6 +2058,13 @@ def _fit_xau_state(
                 m_px_b.fit(X2[:b_tr][px_tr_m][:, paxg_cols], Y[:b_tr, hi][px_tr_m] - p_tr_im[px_tr_m], vol=vh_px_tr[px_tr_m])
                 p_va_px = np.where(has_paxg[b_tr:b_va], m_px_b.predict_bps(X2[b_tr:b_va][:, paxg_cols], vh_px_va), 0.0)
             oof_p2[b_tr:b_va, hi] = p_va_im + p_va_px
+            # Causal block sigma for Pod 2 (no future holdout leakage).
+            vh_use_tr = np.where(has_paxg[:b_tr], vh_px_tr, vh_xau_tr)
+            vh_use_va = np.where(has_paxg[b_tr:b_va], vh_px_va, vh_xau_va)
+            p2_tr_comb = p_tr_im
+            zres_p2 = (Y[:b_tr, hi][v_tr] - p2_tr_comb[v_tr]) / np.maximum(vh_use_tr[v_tr], 1e-6)
+            zsp_p2 = float(np.quantile(zres_p2, 0.90) - np.quantile(zres_p2, 0.10)) / 2.5631 if len(zres_p2) >= 10 else 1.0
+            oof_p2_sig[b_tr:b_va, hi] = np.maximum(MIN_SIGMA_BPS, zsp_p2 * vh_use_va)
             fm3 = v_tr & p3_active_mask[:b_tr]
             if int(fm3.sum()) < 8:
                 fm3 = v_tr
@@ -1944,7 +2077,7 @@ def _fit_xau_state(
                 oof_p3[b_tr:b_va, hi] = m3_b.predict(X3[b_tr:b_va])
             pr_b_idx = np.where(v_tr)[0]
             if len(pr_b_idx) >= 5:
-                pr_b = _XauPriorEngine().fit(
+                pr_b = _XauPriorEngine(prior_shrink_weight=120.0 * max(1.0, float(h) / 15.0)).fit(
                     Y[pr_b_idx, hi],
                     [sessions[j] for j in pr_b_idx],
                     [regimes[j] for j in pr_b_idx],
@@ -1975,7 +2108,7 @@ def _fit_xau_state(
     for hi, h in enumerate(horizons):
         valid = np.isfinite(Y[:, hi])
         idx_valid = np.where(valid)[0]
-        prior = _XauPriorEngine().fit(
+        prior = _XauPriorEngine(prior_shrink_weight=120.0 * max(1.0, float(h) / 15.0)).fit(
             Y[valid, hi] if len(idx_valid) else np.zeros(1),
             [sessions[i] for i in idx_valid] or [S1],
             [regimes[i] for i in idx_valid] or [CR_STD],
@@ -2003,9 +2136,13 @@ def _fit_xau_state(
         p4_resid_q10.append(float(q10)); p4_resid_q90.append(float(q90))
         p4_sigma_train.append(float(sig4))
         p4_pred[:, hi] = np.clip(pred4, -3.0 * sig4, 3.0 * sig4)
-        p4_sigma[:, hi] = np.maximum(MIN_SIGMA_BPS, sig4 * p4_vol_mult[:, hi])
+        sig4_vec = np.maximum(MIN_SIGMA_BPS, sig4 * p4_vol_mult[:, hi])
+        if has_oof:
+            p4_sigma[:, hi] = np.where(oof_mask, oof_p4_sig[:, hi], sig4_vec)
+        else:
+            p4_sigma[:, hi] = sig4_vec
 
-    # ---------------- Pod 5: B0 Huber combiner + multiplicative scorecard ---
+    # ---------------- Pod 5: B0 Huber combiner + unified causal scorecard ---
     p5_models: list[dict[str, Any]] = []
     p5_conformal: list[dict[str, Any]] = []
     oof_b0_pred = np.zeros((n, k_h), dtype=np.float64)
@@ -2015,57 +2152,43 @@ def _fit_xau_state(
     oof_b0_sig = np.full((n, k_h), MIN_SIGMA_BPS, dtype=np.float64)
     oof_b0_valid = np.zeros((n, k_h), dtype=np.int8)
     p3_sm_arr = np.asarray([safe_float(s.get("sigma_mult"), 1.0) for s in news_states], dtype=np.float64) if len(news_states) == n else np.ones(n, dtype=np.float64)
+    sc_w_all, sc_hw_all = compute_rolling_pod_scorecard_arrays(
+        origins,
+        horizons,
+        (oof_p1, oof_p2, oof_p3, p4_pred),
+        Y,
+        oof_mask if has_oof else np.ones(n, dtype=bool),
+        active_masks=(None, (has_paxg | has_inter), p3_active_mask, None),
+        half_life_sec=7.0 * 86400.0,
+        mae_window=120,
+        dir_window=200,
+        dir_min_pred_bps=10.0,
+    )
+    # Zero unsigned/duplicate B0 columns to eliminate linear drift bias.
+    xau_b0_zero = (2, 7, 10, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 39, 40)
+    xau_b0_exempt = (5, 6, 8, 9, 43, 47)
     for hi, h in enumerate(horizons):
-        h_sec = int(h) * 60
         valid = np.isfinite(Y[:, hi])
         oof_valid_idx = np.intersect1d(meta_idx, np.where(valid)[0])
-        p1_rv_med = float(np.median(p1_sigma[meta_idx, hi])) if len(meta_idx) and n else 15.0
+        p1_rv_med = float(np.median(oof_p1_sig[meta_idx, hi])) if len(meta_idx) and n else 15.0
         p1_rv_med = max(p1_rv_med, MIN_SIGMA_BPS)
         p1_rv_fac = np.clip(oof_p1_sig[:, hi] / p1_rv_med, 0.70, 1.80) if n else np.ones(0)
         ev = np.maximum(MIN_SIGMA_BPS, p4_sigma[:, hi] * np.sqrt(p1_rv_fac) * p3_sm_arr) if n else np.asarray([], dtype=np.float64)
         max_abs = CLAMP_VOL_MULT * ev
-        w_mat = np.full((n, 4), 0.25, dtype=np.float64)
-        hw_mat = np.zeros((n, 4), dtype=np.float64)
-        p_mats = (oof_p1[:, hi], oof_p2[:, hi], oof_p3[:, hi], p4_pred[:, hi])
-        if n > 0 and len(oof_valid_idx) >= 10:
-            tgt_epochs_all = origins + h_sec
-            settled_order = oof_valid_idx[np.argsort(tgt_epochs_all[oof_valid_idx])]
-            settled_tgts = tgt_epochs_all[settled_order]
-            win_30d = 30 * 86400
-            for i in range(n):
-                Ti = int(origins[i])
-                hi_s = int(np.searchsorted(settled_tgts, Ti, side="left"))
-                lo_s = int(np.searchsorted(settled_tgts[:hi_s], Ti - win_30d, side="left"))
-                if hi_s - lo_s < 10:
-                    continue
-                sel_s = settled_order[lo_s:hi_s]
-                y_s = Y[sel_s, hi]
-                inv_m = np.zeros(4, dtype=np.float64)
-                hit_m = np.zeros(4, dtype=np.float64)
-                for pk in range(4):
-                    pm = p_mats[pk][sel_s]
-                    inv_m[pk] = 1.0 / max(float(np.mean(np.abs(pm - y_s))), 1.0)
-                    dm = np.abs(pm) >= 10.0
-                    nd = int(dm.sum())
-                    if nd >= 10:
-                        hr = float(np.mean(np.sign(pm[dm]) == np.sign(y_s[dm])))
-                        shr = (nd * hr + 20.0 * 0.5) / (nd + 20.0)
-                        hit_m[pk] = max(0.0, shr - 0.5)
-                if inv_m.sum() > 1e-9:
-                    w_mat[i] = inv_m / inv_m.sum()
-                if hit_m.sum() > 1e-9:
-                    hw_mat[i] = hit_m / hit_m.sum()
+        w_mat = sc_w_all[:, hi, :]
+        hw_mat = sc_hw_all[:, hi, :]
         rows: list[np.ndarray] = []
         for i in range(n):
             p2diag = pod2_diags[i] if i < len(pod2_diags) else {}
             nstate = news_states[i] if i < len(news_states) else {}
             macro = nstate.get("macro") or {}
+            p3_sig_i = max(MIN_SIGMA_BPS, float(p3_baseline_sigma[hi]) * float(p3_sm_arr[i]))
             pods_i = {
                 "pod1": {"pred_bps": float(oof_p1[i, hi]), "sigma_bps": float(oof_p1_sig[i, hi]),
                          "confidence": float(1.0 - math.exp(-abs(float(oof_p1[i, hi])) / max(MIN_SIGMA_BPS, float(oof_p1_sig[i, hi]))))},
                 "pod2": {"pred_bps": float(oof_p2[i, hi]), "sigma_bps": float(oof_p2_sig[i, hi]),
                          "payload": p2diag},
-                "pod3": {"pred_bps": float(oof_p3[i, hi]), "sigma_bps": float(p3_baseline_sigma[hi]),
+                "pod3": {"pred_bps": float(oof_p3[i, hi]), "sigma_bps": p3_sig_i,
                          "active_count": int(nstate.get("active_count", 0)),
                          "tier_dir": nstate.get("tier_dir", {}),
                          "macro_impulse_bps": safe_float(nstate.get("macro_impulse_bps", 0.0)),
@@ -2081,7 +2204,10 @@ def _fit_xau_state(
         if len(fit5_idx) >= 5 and n:
             m5, cal_idx, p_cal, best_alpha, _oof_alpha_map = select_b0_alpha_oof(
                 X5, Y[:, hi], ev, max_abs, fit5_idx, purge_5,
-                exempt_rare_indices=(5, 6, 8, 9, 10),
+                exempt_rare_indices=xau_b0_exempt,
+                zero_indices=xau_b0_zero,
+                origins=origins,
+                horizon_min=int(h),
             )
             resid_cal = (Y[cal_idx, hi] - p_cal) / np.maximum(ev[cal_idx], MIN_SIGMA_BPS)
             ev_cal = ev[cal_idx]
@@ -2092,12 +2218,16 @@ def _fit_xau_state(
                 q10c, q50c, q90c, sigc = vol_stratified_conformal(
                     resid_cal, ev_cal, vm_cal, oof_b0_pred[cal_idx, hi], ev_cal, vm_cal, normalized=True
                 )
-                oof_b0_q10[cal_idx, hi] = q10c
-                oof_b0_q50[cal_idx, hi] = q50c
-                oof_b0_q90[cal_idx, hi] = q90c
-                oof_b0_sig[cal_idx, hi] = sigc
+                oof_b0_q10[cal_idx, hi] = np.clip(q10c, -3.5 * ev_cal, 3.5 * ev_cal)
+                oof_b0_q90[cal_idx, hi] = np.clip(q90c, -3.5 * ev_cal, 3.5 * ev_cal)
+                oof_b0_q50[cal_idx, hi] = np.clip(q50c, oof_b0_q10[cal_idx, hi], oof_b0_q90[cal_idx, hi])
+                oof_b0_sig[cal_idx, hi] = np.maximum(MIN_SIGMA_BPS, (oof_b0_q90[cal_idx, hi] - oof_b0_q10[cal_idx, hi]) / 2.5631)
         else:
-            m5 = B0HuberCombiner(alpha=600.0, epsilon=1.35, vol_norm_target=True, exempt_rare_indices=(5, 6, 8, 9, 10), shrink_intercept=True)
+            m5 = B0HuberCombiner(
+                alpha=600.0, epsilon=1.35, vol_norm_target=True,
+                exempt_rare_indices=xau_b0_exempt, zero_indices=xau_b0_zero,
+                shrink_intercept=True,
+            )
             m5.fit(np.zeros((1, X5.shape[1] if X5.ndim == 2 else 1)), np.zeros(1))
             resid_cal = np.asarray([-1.2816, 1.2816], dtype=np.float64)
             ev_cal = np.asarray([15.0, 15.0], dtype=np.float64)
@@ -2373,7 +2503,7 @@ def _xau_run_pods(T_int: int, f: Mapping[str, Any], state: Mapping[str, Any],
     vol_scale2 = safe_float(f["pod2_diag"].get("vol_scale_bps"), 34.8)
     is_split_v34 = str(p2_state.get("mode") or "") == "split_v34"
     age_idx = names2.index("paxg_age_sec") if "paxg_age_sec" in names2 else -1
-    has_paxg_live = bool(age_idx >= 0 and age_idx < vec2.shape[1] and vec2[0, age_idx] < 7200.0)
+    has_paxg_live = bool(age_idx >= 0 and age_idx < vec2.shape[1] and vec2[0, age_idx] < 1800.0)
     has_im_live = bool(f["pod2_diag"].get("has_intermarket", False))
     pod2_vals: list[dict[str, Any]] = []
     for hi, h in enumerate(horizons):
@@ -2423,7 +2553,7 @@ def _xau_run_pods(T_int: int, f: Mapping[str, Any], state: Mapping[str, Any],
             "pred_bps": float(pred2), "q10_bps": float(q10), "q50_bps": float(pred2),
             "q90_bps": float(q90), "sigma_bps": float(sig2),
             "confidence": confidence_from_q_xau(p10=q10, p90=q90, pred=pred2),
-            "regime_tag": f"VOL={vh:.1f}",
+            "regime_tag": f"VOL={vh:.1f}" if (has_paxg_live or has_im_live) else "STALE_OFFERS",
             "payload": {"pod": "pod2", "arch": "XAU_POD2_PAXG_INTERMARKET",
                         "split_v34": is_split_v34,
                         "paxg_active": has_paxg_live,
@@ -2646,6 +2776,7 @@ def _predict_xau(
             desk_key=DESK_KEY, origin_epoch=T_int, split_tag=split, spot_price=spot,
             is_weekend_closed=wknd_flag, pod_signals=pod_tables,
             desk_brain_signals=list(rows), predictions=preds,
+            b0_predictions=preds,
             relay_summary=relay,
             meta={
                 "llm": {"used": False, "tier": closed_tag, "error": None,
@@ -2672,7 +2803,7 @@ def _predict_xau(
     p3_sigma_mult = safe_float(news_state.get("sigma_mult"), 1.0)
     try:
         sc = CausalPodScorecard(
-            DESK_KEY, desk_db_path=state.get("desk_db") or runtime_db_path,
+            DESK_KEY, desk_db_path=runtime_db_path or state.get("desk_db"),
             desk_conn=desk_conn,
         )
         wv = sc.weight_vectors(T_int, conn=desk_conn)
@@ -2742,7 +2873,7 @@ def _predict_xau(
         b0_numeric[str(h)] = {
             "pred_bps": hp.pred_return_bps, "q10_bps": hp.q10_bps,
             "q50_bps": hp.q50_bps, "q90_bps": hp.q90_bps,
-            "sigma_bps": hp.sigma_bps, "max_abs_bps": 2.0 * sig5,
+            "sigma_bps": hp.sigma_bps, "max_abs_bps": max_abs,
         }
 
     # LLM desk head (gated; fail-open to deterministic B0)
@@ -2751,6 +2882,14 @@ def _predict_xau(
         if pod2_vals and isinstance(pod2_vals[0].get("payload"), Mapping)
         else {}
     )
+    p2_fn_d = list(f.get("pod2_names") or [])
+    v2_row_d = np.asarray(f.get("pod2_vec", []), dtype=np.float64).reshape(-1)
+    def _x2_d(fname: str) -> float:
+        if fname in p2_fn_d:
+            j = p2_fn_d.index(fname)
+            if j < len(v2_row_d):
+                return round(safe_float(v2_row_d[j], 0.0), 3)
+        return 0.0
     dossier = {
         "clock": {k: sanitize_json(v) for k, v in clock.items()},
         "pod_anchor": {
@@ -2770,11 +2909,15 @@ def _predict_xau(
             "dxy_z": safe_float(pay2_first.get("dxy_z"), 0.0),
             "us10y_z": safe_float(pay2_first.get("us10y_z"), 0.0),
             "vix_level": safe_float(pay2_first.get("vix_level"), 0.0),
+            "gold_silver_ratio": round(safe_float(f["pod2_diag"].get("gold_silver_ratio"), 0.0), 3),
+            "comex_basis_bps": round(safe_float(f["pod2_diag"].get("comex_basis_bps"), 0.0), 3),
+            "spx_ret_6h": _x2_d("spx_ret_6h"),
+            "silver_ret_6h": _x2_d("silver_ret_6h"),
         },
         "news_active": int(news_state.get("active_count", 0)),
         "macro_active": int(news_state.get("macro_active_count", 0)),
         "news_sigma_mult": round(float(p3_sigma_mult), 3),
-        "p4_vol_mult": round(float(pod4_vals[0]["vol_mult"]), 4) if pod4_vals else 1.0,
+        "p4_vol_mult": {str(h): round(float(pod4_vals[hi]["vol_mult"]), 4) for hi, h in enumerate(horizons)},
         "paxg_active": bool(pay2_first.get("paxg_active", False)),
         "intermarket_active": bool(pay2_first.get("intermarket_active", False)),
         "pre_event_shield_strength": round(
@@ -2866,6 +3009,7 @@ def _predict_xau(
         desk_key=DESK_KEY, origin_epoch=T_int, split_tag=split, spot_price=spot,
         is_weekend_closed=0, pod_signals=pod_tables,
         desk_brain_signals=desk_rows, predictions=active_preds,
+        b0_predictions=b0_predictions,
         relay_summary=relay,
         meta={
             "llm": {
@@ -2925,11 +3069,12 @@ class XauDeskEngine:
             except Exception:
                 inter = None
         db_origins, db_spots = _xau_resolve_origins_from_db(desk_db)
+        db_spot_map = {int(o): float(s) for o, s in zip(db_origins, db_spots)}
         bar_main = bar_coll.get(XAU_SERIES)
         if origins is not None and len(origins) > 0:
             origins_arr = np.sort(np.asarray(origins, dtype=np.int64))
             spots = [
-                db_spots[db_origins.index(int(t))] if int(t) in db_origins else _xau_close_at(bar_main, int(t))
+                db_spot_map[int(t)] if int(t) in db_spot_map else _xau_close_at(bar_main, int(t))
                 for t in origins_arr
             ]
         elif db_origins:

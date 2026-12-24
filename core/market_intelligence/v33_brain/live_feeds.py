@@ -269,8 +269,6 @@ def _usd_herat_tab(settlement_term: str, trade_form: str) -> int:
 
 def _map_side(source_code: str, side_text: str) -> int:
     text = side_text.strip().upper()
-    if source_code == PRIVATE_GOLD_SOURCE:
-        return 1 if text == "BUY" else -1
     if text in ("BUY", "BID"):
         return 1
     if text in ("SELL", "ASK"):
@@ -579,8 +577,14 @@ def load_recent_news(
         analyses: list[dict[str, Any]] = []
 
         if "news_raw_items" in tables:
+            raw_cols = {
+                str(r[1])
+                for r in conn.execute("PRAGMA table_info(news_raw_items)").fetchall()
+            }
             sql = "SELECT * FROM news_raw_items WHERE published_epoch >= ?"
             params: list[Any] = [since]
+            if "filter_status" in raw_cols:
+                sql += " AND (filter_status IS NULL OR UPPER(filter_status) = 'KEPT')"
             if until is not None:
                 sql += " AND published_epoch <= ? AND fetched_epoch <= ?"
                 params.extend([until, until])
@@ -883,14 +887,16 @@ def _yahoo_store_is_stale(
     latest = min(latest_vals)
     if latest <= 0:
         return True
-    if now_ep - mtime > age:
-        return True
     # Avoid 15-min weekend re-fetch loops when Yahoo stops emitting bars.
     from zoneinfo import ZoneInfo
 
     et = datetime.fromtimestamp(now_ep, tz=ZoneInfo("America/New_York"))
     wd = et.weekday()
     is_weekend = (wd == 5) or (wd == 4 and et.hour >= 17) or (wd == 6 and et.hour < 18)
+    if is_weekend and (now_ep - mtime <= 6 * 3600):
+        return False
+    if now_ep - mtime > age:
+        return True
     if (
         not is_weekend
         and (now_ep - mtime > 1800)

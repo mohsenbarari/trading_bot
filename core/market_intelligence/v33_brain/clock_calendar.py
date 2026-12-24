@@ -366,9 +366,21 @@ class CalendarConfig:
 
 
 DEFAULT_XAU_HOLIDAYS: frozenset[date] = frozenset(
-    date(year, month, day)
-    for year in range(2024, 2031)
-    for month, day in ((1, 1), (12, 25))
+    [
+        *(
+            date(year, month, day)
+            for year in range(2024, 2031)
+            for month, day in ((1, 1), (12, 25))
+        ),
+        # Good Friday full-day global XAU closures (2024-2030).
+        date(2024, 3, 29),
+        date(2025, 4, 18),
+        date(2026, 4, 3),
+        date(2027, 3, 26),
+        date(2028, 4, 14),
+        date(2029, 3, 30),
+        date(2030, 4, 19),
+    ]
 )
 DEFAULT_CALENDAR_CONFIG = CalendarConfig(xau_holidays=DEFAULT_XAU_HOLIDAYS)
 
@@ -455,8 +467,21 @@ def _xau_session(epoch: int, config: CalendarConfig) -> VenueSession | None:
     else:
         days_since_sunday = (weekday + 1) % 7
         start_date = et_dt.date() - timedelta(days=days_since_sunday)
-    start = datetime.combine(start_date, time(18, 0), tzinfo=NY_TZ)
-    end = datetime.combine(start_date + timedelta(days=5), time(17, 0), tzinfo=NY_TZ)
+    end_date = start_date + timedelta(days=5)
+    # If a weekday/Sunday holiday occurred between the prior Sunday and today,
+    # reopen begins at 00:00 ET on the day after the latest such holiday (matching
+    # the full-day holiday closure above) so reopen transitions and first-bar guards fire.
+    effective_start_date = start_date
+    start_wall = time(18, 0)
+    probe = et_dt.date() - timedelta(days=1)
+    while probe >= start_date:
+        if probe in config.xau_holidays:
+            effective_start_date = probe + timedelta(days=1)
+            start_wall = time(0, 0)
+            break
+        probe -= timedelta(days=1)
+    start = datetime.combine(effective_start_date, start_wall, tzinfo=NY_TZ)
+    end = datetime.combine(end_date, time(17, 0), tzinfo=NY_TZ)
     session = VenueSession(
         venue=VENUE_GLOBAL_XAU,
         start_epoch=int(start.timestamp()),
@@ -577,8 +602,8 @@ def classify_venue_window(
     config = config or DEFAULT_CALENDAR_CONFIG
     _require_int(origin_close_epoch, "origin_close_epoch", min_value=0)
     _require_int(horizon_minutes, "horizon_minutes")
-    if (30, 60, 240).count(horizon_minutes) == 0:
-        raise ValueError("horizon_minutes must be 30, 60 or 240")
+    if horizon_minutes not in (30, 60, 120, 240):
+        raise ValueError("horizon_minutes must be 30, 60, 120 or 240")
     target_close_epoch = origin_close_epoch + 60 * horizon_minutes
     origin = classify_venue_instant(venue, origin_close_epoch, config)
     target = classify_venue_instant(venue, target_close_epoch, config)

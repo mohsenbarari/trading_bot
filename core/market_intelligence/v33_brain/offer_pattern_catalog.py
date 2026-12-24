@@ -15,6 +15,7 @@ identical.
 from __future__ import annotations
 
 from collections import deque
+import math
 
 import numpy as np
 
@@ -234,28 +235,36 @@ def _scan_core(epoch_s, submarket_id, side, price_toman,
     sd_arr = np.asarray(side, dtype=np.int64)
     p_arr = np.asarray(price_toman, dtype=np.float64)
     n_in = len(ep_arr)
-    if n_in > 0 and available_epoch_s is not None:
-        av_arr = np.asarray(available_epoch_s, dtype=np.int64)
-        if len(av_arr) == n_in:
-            eff_ep = np.maximum(ep_arr, av_arr)
+    if n_in > 0:
+        if available_epoch_s is not None:
+            av_arr = np.asarray(available_epoch_s, dtype=np.int64)
+            if len(av_arr) == n_in:
+                eff_ep = np.maximum(ep_arr, av_arr)
+                lag_arr = eff_ep - ep_arr
+            else:
+                eff_ep = ep_arr
+                lag_arr = np.zeros(n_in, dtype=np.int64)
         else:
             eff_ep = ep_arr
+            lag_arr = np.zeros(n_in, dtype=np.int64)
         if seq is not None:
             sq_arr = np.asarray(seq, dtype=np.int64)
             order = np.lexsort((sq_arr, eff_ep)) if len(sq_arr) == n_in else np.argsort(eff_ep, kind="stable")
         else:
             order = np.argsort(eff_ep, kind="stable")
         t_list = eff_ep[order].tolist()
+        lag_list = lag_arr[order].tolist()
         s_list = s_arr[order].tolist()
         sd_list = sd_arr[order].tolist()
         p_list = p_arr[order].tolist()
         orig_idx_list = order.tolist()
     else:
-        t_list = ep_arr.tolist()
-        s_list = s_arr.tolist()
-        sd_list = sd_arr.tolist()
-        p_list = p_arr.tolist()
-        orig_idx_list = list(range(n_in))
+        t_list = []
+        lag_list = []
+        s_list = []
+        sd_list = []
+        p_list = []
+        orig_idx_list = []
     n = len(t_list)
 
     # ---- bins setup ------------------------------------------------------
@@ -305,7 +314,11 @@ def _scan_core(epoch_s, submarket_id, side, price_toman,
     prev_ep = [_NEG] * 14
     prev_px = [0.0] * 14
 
-    # latest any-side quote per submarket 0..5
+    # latest per-side quote per submarket 0..5 (mid when both fresh)
+    sub_b_ep = [_NEG] * 6
+    sub_b_px = [0.0] * 6
+    sub_s_ep = [_NEG] * 6
+    sub_s_px = [0.0] * 6
     sub_ep = [_NEG] * 6
     sub_px = [0.0] * 6
     # REV separate per-side
@@ -320,17 +333,18 @@ def _scan_core(epoch_s, submarket_id, side, price_toman,
     pend_td_up = pend_td_dn = _NEG
     pend_rev_up = pend_rev_dn = _NEG
 
-    # cooldowns
+    # cooldowns (global for inversions/lead-lag; per-submarket for bursts/streaks/chop)
     lf = [_NEG] * PATTERN_COUNT
+    lf_sub = [[_NEG] * PATTERN_COUNT for _ in range(7)]
 
     # rolling windows (isolated per submarket 0..6)
     w15_t = [deque() for _ in range(7)]
     w15_s = [deque() for _ in range(7)]
     w15_buy = [0] * 7
     w15_sell = [0] * 7
-    w60_t = deque()
-    w60_s = deque()
-    w60_flips = 0
+    w60_t = [deque() for _ in range(7)]
+    w60_s = [deque() for _ in range(7)]
+    w60_flips = [0] * 7
     # same-price consecutive run (per submarket 0..6)
     rp_side = [0] * 7
     rp_t = [deque() for _ in range(7)]
@@ -342,10 +356,10 @@ def _scan_core(epoch_s, submarket_id, side, price_toman,
     st_t = [deque() for _ in range(7)]
     st_p = [deque() for _ in range(7)]
 
-    # spread pair state (bps, time-decayed EWMA, daily Tehran midnight reset)
+    # spread pair state (bps, time-decayed EWMA, soft carryover across Tehran midnight)
     sp_n = [0] * 15
     sp_mean = [0.0] * 15
-    sp_dev = [0.0] * 15
+    sp_dev = [10.0] * 15
     sp_last_t = [_NEG] * 15
     sp_cool = [_NEG] * 15
     cur_tehran_day = -1
@@ -363,20 +377,19 @@ def _scan_core(epoch_s, submarket_id, side, price_toman,
 
     for i in range(n):
         t = t_list[i]
+        is_backfill = lag_list[i] > 120
         s = s_list[i]
         sd = sd_list[i]
         p = p_list[i]
         orig_i = orig_idx_list[i]
-        if s < 0 or s >= 7 or sd == 0 or not (p > 0.0):
+        if s < 0 or s >= 7 or sd == 0 or not (math.isfinite(p) and p > 0.0):
+            continue
+        if is_backfill:
             continue
         t_day = (t + 12600) // 86400
         if t_day != cur_tehran_day:
             cur_tehran_day = t_day
             for pi_r in range(15):
-                sp_n[pi_r] = 0
-                sp_mean[pi_r] = 0.0
-                sp_dev[pi_r] = 0.0
-                sp_last_t[pi_r] = _NEG
                 sp_cool[pi_r] = _NEG
         bidx = 1 if sd == 1 else 0
 
@@ -408,7 +421,7 @@ def _scan_core(epoch_s, submarket_id, side, price_toman,
         dev_floor = max(8000.0, p * 0.0008)       # ~8 bps
         ud_clip = max(200000.0, p * 0.02)         # ~200 bps
 
-        # ---- Family A : microstructure (submarkets 0..4) ----------------
+        # ---- Family A : microstructure (submarkets 0..4, mutually exclusive)
         if s <= 4:
             own_idx = s * 2 + bidx
             opp_idx = s * 2 + (1 - bidx)
@@ -418,50 +431,62 @@ def _scan_core(epoch_s, submarket_id, side, price_toman,
             opp_px = last_px[opp_idx]
             if t - opp_ep <= 300:
                 if sd == 1:  # incoming BUY
-                    if p > opp_px:
+                    if p > opp_px + eq_tol:
                         emit(0, orig_i, t)
-                    if -eq_tol <= p - opp_px <= eq_tol:
+                    elif -eq_tol <= p - opp_px <= eq_tol:
                         emit(4, orig_i, t)
-                    if t - own_ep <= 300 and own_px < p <= opp_px:
+                    elif t - own_ep <= 300 and own_px < p < opp_px:
                         emit(6, orig_i, t)
                 else:  # incoming SELL
-                    if opp_px > p:
+                    if opp_px > p + eq_tol:
                         emit(1, orig_i, t)
-                    if -eq_tol <= opp_px - p <= eq_tol:
+                    elif -eq_tol <= opp_px - p <= eq_tol:
                         emit(5, orig_i, t)
-                    if t - own_ep <= 300 and opp_px <= p < own_px:
+                    elif t - own_ep <= 300 and opp_px < p < own_px:
                         emit(7, orig_i, t)
 
-        # ---- unified back-to-back (2,3) --------------------------------
-        if (prev_valid and prev_s <= 4 and s <= 4
-                and t - prev_t <= 60 and is_tom[prev_s] == is_tom[s]):
+        # ---- unified back-to-back (2,3) within same submarket ----------
+        if (prev_valid and prev_s <= 4 and s <= 4 and prev_s == s
+                and t - prev_t <= 60):
             if prev_sd == -1 and sd == 1 and p > prev_p:
                 emit(2, orig_i, t)
             elif prev_sd == 1 and sd == -1 and p < prev_p:
                 emit(3, orig_i, t)
 
-        # ---- lead-lag step detection (uses PRIOR quote) ----------------
-        if s == 4:  # SWIM any-side <=300
-            if t - sub_ep[4] <= 300:
-                d = p - sub_px[4]
+        # ---- lead-lag step detection (same-side quote to avoid bid-ask bounce)
+        if s == 4:  # SWIM same-side <=300
+            ref_ep = sub_b_ep[4] if sd == 1 else sub_s_ep[4]
+            ref_px = sub_b_px[4] if sd == 1 else sub_s_px[4]
+            if t - ref_ep <= 300:
+                d = p - ref_px
                 if d >= step_thr:
                     pend_swim_up = t
+                    pend_swim_dn = _NEG
                 elif d <= -step_thr:
                     pend_swim_dn = t
-        elif s == 2 or s == 3:  # PHYSICAL any-side <=300
-            if t - sub_ep[s] <= 300:
-                d = p - sub_px[s]
+                    pend_swim_up = _NEG
+        elif s == 2 or s == 3:  # PHYSICAL same-side <=300
+            ref_ep = sub_b_ep[s] if sd == 1 else sub_s_ep[s]
+            ref_px = sub_b_px[s] if sd == 1 else sub_s_px[s]
+            if t - ref_ep <= 300:
+                d = p - ref_px
                 if d >= step_thr:
                     pend_ph_up = t
+                    pend_ph_dn = _NEG
                 elif d <= -step_thr:
                     pend_ph_dn = t
-        if s == 1 or s == 3:  # TODAY any-side <=300
-            if t - sub_ep[s] <= 300:
-                d = p - sub_px[s]
+                    pend_ph_up = _NEG
+        if s == 1 or s == 3:  # TODAY same-side <=300
+            ref_ep = sub_b_ep[s] if sd == 1 else sub_s_ep[s]
+            ref_px = sub_b_px[s] if sd == 1 else sub_s_px[s]
+            if t - ref_ep <= 300:
+                d = p - ref_px
                 if d >= step_thr:
                     pend_td_up = t
+                    pend_td_dn = _NEG
                 elif d <= -step_thr:
                     pend_td_dn = t
+                    pend_td_up = _NEG
         if s == 5:  # REV same-side <=600
             if sd == 1:
                 rep = rev_b_ep
@@ -473,8 +498,10 @@ def _scan_core(epoch_s, submarket_id, side, price_toman,
                 d = p - rpx
                 if d >= step_thr:
                     pend_rev_up = t
+                    pend_rev_dn = _NEG
                 elif d <= -step_thr:
                     pend_rev_dn = t
+                    pend_rev_up = _NEG
 
         # ---- lead-lag trigger on PN_TOM arrival (s == 0) ---------------
         if s == 0:
@@ -512,19 +539,36 @@ def _scan_core(epoch_s, submarket_id, side, price_toman,
         last_px[uidx] = p
 
         # ---- latest quotes per submarket / REV sides -------------------
-        if s <= 4:
-            sub_ep[s] = t
-            sub_px[s] = p
-        elif s == 5:
-            if sd == 1:
-                rev_b_ep = t
-                rev_b_px = p
-            else:
-                rev_s_ep = t
-                rev_s_px = p
-
-        # ---- Family B : streaks & dominance (13..16, isolated per submarket 0..5)
         if s <= 5:
+            if sd == 1:
+                sub_b_ep[s] = t
+                sub_b_px[s] = p
+            else:
+                sub_s_ep[s] = t
+                sub_s_px[s] = p
+            if s <= 4:
+                if t - sub_b_ep[s] <= 600 and t - sub_s_ep[s] <= 600 and sub_b_px[s] > 0.0 and sub_s_px[s] > 0.0:
+                    sub_px[s] = 0.5 * (sub_b_px[s] + sub_s_px[s])
+                    sub_ep[s] = t
+                else:
+                    sub_ep[s] = t
+                    sub_px[s] = p
+            else:
+                if sd == 1:
+                    rev_b_ep = t
+                    rev_b_px = p
+                else:
+                    rev_s_ep = t
+                    rev_s_px = p
+                if t - rev_b_ep <= 600 and t - rev_s_ep <= 600 and rev_b_px > 0.0 and rev_s_px > 0.0:
+                    sub_px[5] = 0.5 * (rev_b_px + rev_s_px)
+                    sub_ep[5] = t
+                else:
+                    sub_ep[5] = t
+                    sub_px[5] = p
+
+        # ---- Family B : streaks & dominance (13..16, per submarket 0..5, skip synthetic backfills)
+        if s <= 5 and not is_backfill:
             if sd == st_side[s] and t - st_last_t[s] <= 60:
                 st_len[s] += 1
             else:
@@ -544,11 +588,11 @@ def _scan_core(epoch_s, submarket_id, side, price_toman,
                     b3 = st_p[s][-2]
                     c3 = st_p[s][-1]
                     if b3 >= a3 and c3 >= b3 and c3 > a3:
-                        if t - lf[13] >= 15:
-                            lf[13] = t
+                        if t - lf_sub[s][13] >= 15:
+                            lf_sub[s][13] = t
                             emit(13, orig_i, t)
-                if st_len[s] >= 5 and t - lf[15] >= 15:
-                    lf[15] = t
+                if st_len[s] >= 5 and t - lf_sub[s][15] >= 15:
+                    lf_sub[s][15] = t
                     emit(15, orig_i, t)
             else:
                 if st_len[s] >= 3 and len(st_p[s]) >= 3:
@@ -556,84 +600,85 @@ def _scan_core(epoch_s, submarket_id, side, price_toman,
                     b3 = st_p[s][-2]
                     c3 = st_p[s][-1]
                     if b3 <= a3 and c3 <= b3 and c3 < a3:
-                        if t - lf[14] >= 15:
-                            lf[14] = t
+                        if t - lf_sub[s][14] >= 15:
+                            lf_sub[s][14] = t
                             emit(14, orig_i, t)
-                if st_len[s] >= 5 and t - lf[16] >= 15:
-                    lf[16] = t
+                if st_len[s] >= 5 and t - lf_sub[s][16] >= 15:
+                    lf_sub[s][16] = t
                     emit(16, orig_i, t)
 
-        # ---- Family B : side-flip chop burst (25) ---------------------
-        if w60_s and w60_s[-1] != sd:
-            w60_flips += 1
-        w60_t.append(t)
-        w60_s.append(sd)
-        while w60_t and t - w60_t[0] > 60:
-            w60_t.popleft()
-            old_s = w60_s.popleft()
-            if w60_s and w60_s[0] != old_s:
-                w60_flips -= 1
-        if len(w60_t) >= 7 and w60_flips >= 6 and t - lf[25] >= 60:
-            lf[25] = t
-            emit(25, orig_i, t)
+        # ---- Family B : side-flip chop burst (25, isolated per submarket)
+        if s <= 5 and not is_backfill:
+            if w60_s[s] and w60_s[s][-1] != sd:
+                w60_flips[s] += 1
+            w60_t[s].append(t)
+            w60_s[s].append(sd)
+            while w60_t[s] and t - w60_t[s][0] > 60:
+                w60_t[s].popleft()
+                old_s = w60_s[s].popleft()
+                if w60_s[s] and w60_s[s][0] != old_s:
+                    w60_flips[s] -= 1
+            if len(w60_t[s]) >= 7 and w60_flips[s] >= 6 and t - lf_sub[s][25] >= 60:
+                lf_sub[s][25] = t
+                emit(25, orig_i, t)
 
-        # ---- Family A : 15s rolling bursts (8,9,10, isolated per submarket)
-        w15_t[s].append(t)
-        w15_s[s].append(sd)
-        if sd == 1:
-            w15_buy[s] += 1
-        else:
-            w15_sell[s] += 1
-        while w15_t[s] and t - w15_t[s][0] > 15:
-            w15_t[s].popleft()
-            old_s = w15_s[s].popleft()
-            if old_s == 1:
-                w15_buy[s] -= 1
+        # ---- Family A : 15s rolling bursts (8,9,10, per submarket 0..5)
+        if s <= 5 and not is_backfill:
+            w15_t[s].append(t)
+            w15_s[s].append(sd)
+            if sd == 1:
+                w15_buy[s] += 1
             else:
-                w15_sell[s] -= 1
-        wlen = len(w15_t[s])
-        if wlen >= 5:
-            if w15_buy[s] * 4 >= wlen * 3 and t - lf[8] >= 15:
-                lf[8] = t
-                emit(8, orig_i, t)
-            if w15_sell[s] * 4 >= wlen * 3 and t - lf[9] >= 15:
-                lf[9] = t
-                emit(9, orig_i, t)
-            if (wlen >= 8 and w15_buy[s] * 10 >= wlen * 3
-                    and w15_sell[s] * 10 >= wlen * 3 and t - lf[10] >= 15):
-                lf[10] = t
-                emit(10, orig_i, t)
-
-        # ---- Family A : same-price consecutive bursts (11,12, per submarket)
-        if sd == rp_side[s]:
-            rp_t[s].append(t)
-            rp_p[s].append(p)
-            if len(rp_t[s]) > 4:
-                rp_t[s].popleft()
-                rp_p[s].popleft()
-        else:
-            rp_side[s] = sd
-            rp_t[s].clear()
-            rp_p[s].clear()
-            rp_t[s].append(t)
-            rp_p[s].append(p)
-        if len(rp_t[s]) == 4 and t - rp_t[s][0] <= 60:
-            mx = max(rp_p[s])
-            mn = min(rp_p[s])
-            if mx - mn <= same_px_tol:
-                if sd == 1:
-                    if t - lf[11] >= 30:
-                        lf[11] = t
-                        emit(11, orig_i, t)
+                w15_sell[s] += 1
+            while w15_t[s] and t - w15_t[s][0] > 15:
+                w15_t[s].popleft()
+                old_s = w15_s[s].popleft()
+                if old_s == 1:
+                    w15_buy[s] -= 1
                 else:
-                    if t - lf[12] >= 30:
-                        lf[12] = t
-                        emit(12, orig_i, t)
+                    w15_sell[s] -= 1
+            wlen = len(w15_t[s])
+            if wlen >= 5:
+                if w15_buy[s] * 4 >= wlen * 3 and t - lf_sub[s][8] >= 15:
+                    lf_sub[s][8] = t
+                    emit(8, orig_i, t)
+                if w15_sell[s] * 4 >= wlen * 3 and t - lf_sub[s][9] >= 15:
+                    lf_sub[s][9] = t
+                    emit(9, orig_i, t)
+                if (wlen >= 8 and w15_buy[s] * 10 >= wlen * 3
+                        and w15_sell[s] * 10 >= wlen * 3 and t - lf_sub[s][10] >= 15):
+                    lf_sub[s][10] = t
+                    emit(10, orig_i, t)
+
+            # ---- Family A : same-price consecutive bursts (11,12, per submarket)
+            if sd == rp_side[s]:
+                rp_t[s].append(t)
+                rp_p[s].append(p)
+                if len(rp_t[s]) > 4:
+                    rp_t[s].popleft()
+                    rp_p[s].popleft()
+            else:
+                rp_side[s] = sd
+                rp_t[s].clear()
+                rp_p[s].clear()
+                rp_t[s].append(t)
+                rp_p[s].append(p)
+            if len(rp_t[s]) == 4 and t - rp_t[s][0] <= 60:
+                mx = max(rp_p[s])
+                mn = min(rp_p[s])
+                if mx - mn <= same_px_tol:
+                    if sd == 1:
+                        if t - lf_sub[s][11] >= 30:
+                            lf_sub[s][11] = t
+                            emit(11, orig_i, t)
+                    else:
+                        if t - lf_sub[s][12] >= 30:
+                            lf_sub[s][12] = t
+                            emit(12, orig_i, t)
 
 
         # ---- Family C : 15 pairwise spreads in bps (26..55) -----------
         if s <= 5:
-            import math as _math
             for pi in pairs_by_sub[s]:
                 A = pair_a[pi]
                 B = pair_b[pi]
@@ -655,7 +700,7 @@ def _scan_core(epoch_s, submarket_id, side, price_toman,
                     pb = 0.5 * (rev_b_px + rev_s_px)
                 if not (pa > 0.0 and pb > 0.0):
                     continue
-                S = 10000.0 * _math.log(pa / pb)
+                S = 10000.0 * math.log(pa / pb)
                 n_i = sp_n[pi]
                 if n_i >= 30:
                     dev = sp_dev[pi]
@@ -673,12 +718,22 @@ def _scan_core(epoch_s, submarket_id, side, price_toman,
                         if t - sp_cool[pi] >= 60:
                             sp_cool[pi] = t
                             emit(27 + 2 * pi, orig_i, t)
-                if n_i < 30:
-                    new_n = n_i + 1
-                    old_mean = sp_mean[pi]
-                    sp_mean[pi] = old_mean + (S - old_mean) / new_n
-                    sp_dev[pi] = sp_dev[pi] + (abs(S - old_mean) - sp_dev[pi]) / new_n
-                    sp_n[pi] = new_n
+                if n_i == 0:
+                    sp_mean[pi] = S
+                    sp_dev[pi] = 10.0
+                    sp_n[pi] = 1
+                elif n_i < 30:
+                    if sp_last_t[pi] <= _NEG // 2 or t > sp_last_t[pi]:
+                        new_n = n_i + 1
+                        old_mean = sp_mean[pi]
+                        ud = S - old_mean
+                        if ud > 200.0:
+                            ud = 200.0
+                        elif ud < -200.0:
+                            ud = -200.0
+                        sp_mean[pi] = old_mean + ud / new_n
+                        sp_dev[pi] = sp_dev[pi] + (abs(ud) - sp_dev[pi]) / new_n
+                        sp_n[pi] = new_n
                 else:
                     old_mean = sp_mean[pi]
                     ud = S - old_mean
@@ -687,13 +742,10 @@ def _scan_core(epoch_s, submarket_id, side, price_toman,
                     elif ud < -200.0:
                         ud = -200.0
                     dt_sp = max(0.0, float(t - sp_last_t[pi])) if sp_last_t[pi] > _NEG // 2 else 60.0
-                    alpha_sp = 1.0 - _math.exp(-dt_sp / 1800.0)
-                    if alpha_sp < 0.005:
-                        alpha_sp = 0.005
-                    elif alpha_sp > 0.25:
-                        alpha_sp = 0.25
-                    sp_mean[pi] = old_mean + alpha_sp * ud
-                    sp_dev[pi] = sp_dev[pi] + alpha_sp * (abs(ud) - sp_dev[pi])
+                    if dt_sp > 0.0:
+                        alpha_sp = min(0.25, 1.0 - math.exp(-dt_sp / 1800.0))
+                        sp_mean[pi] = old_mean + alpha_sp * ud
+                        sp_dev[pi] = sp_dev[pi] + alpha_sp * (abs(ud) - sp_dev[pi])
                     sp_n[pi] = n_i + 1
                 sp_last_t[pi] = t
 

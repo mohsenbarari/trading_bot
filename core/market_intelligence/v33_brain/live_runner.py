@@ -14,6 +14,7 @@ import pickle
 import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -419,7 +420,9 @@ def _build_xau_grid_row(
 ) -> dict[str, Any]:
     T_i = int(T)
     up = desk_common.utc_parts(T_i)
-    clock = _desk_xau._xau_clock_features(T_i)
+    macro_obj = live_data.get("macro") if isinstance(live_data.get("macro"), Mapping) else None
+    macro_evs = macro_obj.get("events") if isinstance(macro_obj, Mapping) else None
+    clock = _desk_xau._xau_clock_features(T_i, macro_events=macro_evs)
     bars_coll = live_data.get("bars") if isinstance(live_data.get("bars"), Mapping) else {}
     ep, px, lag = _bar_tuple(bars_coll, "XAUUSD", T_i)
     spot = desk_common.safe_float(result.get("spot_price"), 0.0)
@@ -428,7 +431,8 @@ def _build_xau_grid_row(
     paxg = _latest_offer_price(live_data, "BINANCE_PAXG_PUBLIC_API", T_i, usd=True)
     paxg_basis = None
     if paxg is not None and spot > 0.0 and paxg > 0.0:
-        val = 10000.0 * math.log(spot / paxg)
+        # Match desk_xau.py sign convention: +1e4 * ln(PAXG / XAU).
+        val = 10000.0 * math.log(paxg / spot)
         paxg_basis = float(val) if math.isfinite(val) else None
     dxy = _latest_intermarket_level(live_data, "DXY", T_i)
     us10y = _latest_intermarket_level(live_data, "US10Y", T_i)
@@ -442,7 +446,8 @@ def _build_xau_grid_row(
         gs_ratio = float(val) if math.isfinite(val) else None
     comex_basis = None
     if comex is not None and spot > 0.0 and comex > 0.0:
-        val = 10000.0 * math.log(spot / comex)
+        # Match desk_xau.py sign convention: +1e4 * ln(COMEX / XAU).
+        val = 10000.0 * math.log(comex / spot)
         comex_basis = float(val) if math.isfinite(val) else None
     return {
         "origin_epoch": T_i,
@@ -534,24 +539,33 @@ def _build_abshodeh_grid_row(
 # ---------------------------------------------------------------------------
 # Step A: strict maturity settlement across all 4 V3.3 DBs
 # ---------------------------------------------------------------------------
-def _min_unsettled_origin(paths: Mapping[str, Any], latest_closed: int) -> int | None:
+def _min_unsettled_origin(
+    paths: Mapping[str, Any],
+    latest_closed: int,
+    latest_by_desk: Mapping[str, int] | None = None,
+) -> int | None:
     mins: list[int] = []
     specs = (
-        ("HERAT", "decision_grid", "settled_outcomes"),
-        ("XAU", "decision_grid", "settled_outcomes"),
-        ("ABSHODEH", "decision_grid", "settled_outcomes"),
-        ("MASTER", "master_decision_grid", "master_settled_outcomes"),
+        ("HERAT", "decision_grid", "settled_outcomes", "spot_price_toman"),
+        ("XAU", "decision_grid", "settled_outcomes", "spot_price_usd"),
+        ("ABSHODEH", "decision_grid", "settled_outcomes", "spot_price_toman"),
+        ("MASTER", "master_decision_grid", "master_settled_outcomes", "spot_abshodeh_toman"),
     )
-    for key, grid_tbl, set_tbl in specs:
+    for key, grid_tbl, set_tbl, spot_col in specs:
         p = Path(paths[key])
         if not p.exists():
+            continue
+        desk_latest = int(
+            (latest_by_desk or {}).get(key, latest_closed)
+        )
+        if desk_latest <= 0:
             continue
         try:
             conn = db_store.open_ro(p)
             try:
                 row = conn.execute(
                     f"SELECT MIN(g.origin_epoch) FROM {grid_tbl} g "
-                    "WHERE g.origin_epoch + 1800 <= ? "
+                    f"WHERE g.{spot_col} > 0 AND g.origin_epoch + 1800 <= ? "
                     f"AND (SELECT COUNT(*) FROM {set_tbl} s "
                     "WHERE s.origin_epoch = g.origin_epoch "
                     "AND s.origin_epoch + s.horizon_min * 60 <= ?) < "
@@ -560,7 +574,7 @@ def _min_unsettled_origin(paths: Mapping[str, Any], latest_closed: int) -> int |
                     "WHEN g.origin_epoch + 7200 <= ? THEN 3 "
                     "WHEN g.origin_epoch + 3600 <= ? THEN 2 "
                     "ELSE 1 END",
-                    (latest_closed, latest_closed, latest_closed, latest_closed, latest_closed),
+                    (desk_latest, desk_latest, desk_latest, desk_latest, desk_latest),
                 ).fetchone()
                 if row is not None and row[0] is not None:
                     mins.append(int(row[0]))
@@ -601,18 +615,52 @@ def _settle_all(
     if max_bar is None or dry_run:
         return counts
 
-    min_unsettled = _min_unsettled_origin(paths, latest_closed)
+    her_latest = int(series_latest.get("HERAT_PAPER_TOMORROW", latest_closed))
+    xau_latest = int(series_latest.get("XAUUSD", latest_closed))
+    abs_latest = int(series_latest.get("ABSHODEH_PAPER_TOMORROW", latest_closed))
+    pair_latest = min(
+        v for v in (her_latest, abs_latest) if v > 0
+    ) if (her_latest > 0 or abs_latest > 0) else latest_closed
+    # Prevent premature permanent TARGET_XAU_STALE during weekday feed lag.
+    if pair_latest > 0 and xau_latest > 0 and not desk_common.is_xau_weekend_closed(pair_latest):
+        cross_latest = min(pair_latest, xau_latest)
+    else:
+        cross_latest = pair_latest
+    abs_settle_latest = cross_latest
+    master_settle_latest = cross_latest
+
+    min_unsettled = _min_unsettled_origin(
+        paths,
+        latest_closed,
+        latest_by_desk={
+            "HERAT": her_latest,
+            "XAU": xau_latest,
+            "ABSHODEH": abs_settle_latest,
+            "MASTER": master_settle_latest,
+        },
+    )
     if min_unsettled is None:
         return counts
-    # Cap lookback to 14d so stale weekend/gap origins never force full-DB reloads
+    # Cap lookback to 14d so stale weekend/gap origins never force full-DB reloads;
+    # pass min_origin_epoch to db_store so older unsettled rows are NEVER corrupted
+    # as NO_BAR_IN_WINDOW. Load XAUUSD with extra 5d lookback so pre-closure close
+    # is always available across weekends and multi-day holidays.
     floor_14d = max(0, int(latest_closed) - 14 * 86400)
     since_ep = max(floor_14d, int(min_unsettled) - 3600)
+    min_orig_guard = max(0, since_ep + 3600)
+    xau_since_ep = max(0, since_ep - 5 * 86400)
 
     bars = live_feeds.load_ohlcv_bars(
-        ["HERAT_PAPER_TOMORROW", "XAUUSD", "ABSHODEH_PAPER_TOMORROW"],
+        ["HERAT_PAPER_TOMORROW", "ABSHODEH_PAPER_TOMORROW"],
         since_ep,
         ohlcv_db=ohlcv_path,
     )
+    xau_bars = live_feeds.load_ohlcv_bars(
+        ["XAUUSD"],
+        xau_since_ep,
+        ohlcv_db=ohlcv_path,
+    )
+    bars["XAUUSD"] = xau_bars.get("XAUUSD", {})
 
     def _close_ep_px(series: Mapping[str, Any]) -> tuple[np.ndarray, np.ndarray]:
         ep = np.asarray(series.get("bar_epoch", []), dtype=np.int64)
@@ -623,17 +671,11 @@ def _settle_all(
     xau_ep, xau_px = _close_ep_px(bars.get("XAUUSD", {}))
     abs_ep, abs_px = _close_ep_px(bars.get("ABSHODEH_PAPER_TOMORROW", {}))
 
-    her_latest = int(series_latest.get("HERAT_PAPER_TOMORROW", latest_closed))
-    xau_latest = int(series_latest.get("XAUUSD", latest_closed))
-    abs_latest = int(series_latest.get("ABSHODEH_PAPER_TOMORROW", latest_closed))
-    master_latest = min(
-        v for v in (her_latest, abs_latest) if v > 0
-    ) if (her_latest > 0 or abs_latest > 0) else latest_closed
-
     conn = db_store.open_rw(Path(paths["HERAT"]))
     try:
         counts["HERAT"] = db_store.settle_matured_desk_outcomes(
-            conn, "HERAT", her_latest, her_ep, her_px
+            conn, "HERAT", her_latest, her_ep, her_px,
+            min_origin_epoch=min_orig_guard,
         )
     finally:
         conn.close()
@@ -641,7 +683,8 @@ def _settle_all(
     conn = db_store.open_rw(Path(paths["XAU"]))
     try:
         counts["XAU"] = db_store.settle_matured_desk_outcomes(
-            conn, "XAU", xau_latest, xau_ep, xau_px
+            conn, "XAU", xau_latest, xau_ep, xau_px,
+            min_origin_epoch=min_orig_guard,
         )
     finally:
         conn.close()
@@ -651,13 +694,14 @@ def _settle_all(
         counts["ABSHODEH"] = db_store.settle_matured_desk_outcomes(
             conn,
             "ABSHODEH",
-            abs_latest,
+            abs_settle_latest,
             abs_ep,
             abs_px,
             secondary_close_prices={
                 "herat": {"close_epochs": her_ep, "close_prices": her_px},
                 "xau": {"close_epochs": xau_ep, "close_prices": xau_px},
             },
+            min_origin_epoch=min_orig_guard,
         )
     finally:
         conn.close()
@@ -666,10 +710,11 @@ def _settle_all(
     try:
         counts["MASTER"] = db_store.settle_matured_master_outcomes(
             conn,
-            master_latest,
+            master_settle_latest,
             {"close_epochs": abs_ep, "close_prices": abs_px},
             {"close_epochs": her_ep, "close_prices": her_px},
             {"close_epochs": xau_ep, "close_prices": xau_px},
+            min_origin_epoch=min_orig_guard,
         )
     finally:
         conn.close()
@@ -845,6 +890,12 @@ def run_live_cycle(
     # Validate the allowed LLM model id early (before any DB mutation or threads).
     if llm_model_id is not None:
         desk_common.validate_llm_model_id(llm_model_id)
+    # Never forward a single caller api_key across incompatible providers.
+    if llm_model_id is not None:
+        desk_api_key = master_api_key = llm_api_key
+    else:
+        desk_api_key = llm_api_key
+        master_api_key = None
 
     def _run_desk_thread(key: str) -> dict[str, Any]:
         p = Path(paths[key])
@@ -853,20 +904,20 @@ def run_live_cycle(
             if key == "HERAT":
                 return herat_engine.predict_origin(
                     T, states["HERAT"], desk_lives["HERAT"], t_conn,
-                    use_llm=desk_local_use_llm, api_key=llm_api_key,
+                    use_llm=desk_local_use_llm, api_key=desk_api_key,
                     model_id=llm_model_id, daily_budget_usd=daily_budget_usd,
                     budget_db_path=master_budget_db,
                 )
             if key == "XAU":
                 return xau_engine.predict_origin(
                     T, states["XAU"], desk_lives["XAU"], t_conn,
-                    use_llm=xau_use_llm, api_key=llm_api_key,
+                    use_llm=xau_use_llm, api_key=desk_api_key,
                     model_id=llm_model_id, daily_budget_usd=daily_budget_usd,
                     budget_db_path=master_budget_db,
                 )
             return abs_engine.predict_origin(
                 T, states["ABSHODEH"], desk_lives["ABSHODEH"], t_conn,
-                use_llm=desk_local_use_llm, api_key=llm_api_key,
+                use_llm=desk_local_use_llm, api_key=desk_api_key,
                 model_id=llm_model_id, daily_budget_usd=daily_budget_usd,
                 budget_db_path=master_budget_db,
             )
@@ -969,10 +1020,11 @@ def run_live_cycle(
             master_conn,
             master_db_path=paths["MASTER"],
             use_llm=desk_local_use_llm,
-            api_key=llm_api_key,
+            api_key=master_api_key,
             model_id=llm_model_id,
             daily_budget_usd=daily_budget_usd,
-            budget_db_path=master_budget_db,
+            budget_conn=master_conn if (not dry_run and master_conn is not None) else None,
+            budget_db_path=None if (not dry_run and master_conn is not None) else master_budget_db,
             scorecard_snapshot=scorecard,
         )
         if not dry_run and master_conn is not None:
@@ -1037,6 +1089,15 @@ def run_live_cycle(
         base_usage["total_calls_this_cycle"] = int(
             base_usage.get("calls_this_cycle", 0) or 0
         ) + sum(int(info["llm_calls"]) for info in desk_llm.values())
+        # Ensure off-hours cycles never falsely report 0.0 spend when desks (e.g. XAU) spent budget.
+        utc_day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        true_spend = desk_common._get_llm_spend(master_conn, utc_day, desk_key="GLOBAL")
+        max_desk_spend = max((info["spend_usd_today"] for info in desk_llm.values()), default=0.0)
+        base_usage["spend_usd_today"] = max(
+            desk_common.safe_float(base_usage.get("spend_usd_today"), 0.0),
+            float(true_spend),
+            float(max_desk_spend),
+        )
         base_usage["secrets_logged"] = False
         snapshot["llm_usage"] = base_usage
         snapshot["settlement_counts"] = dict(settlement_counts)

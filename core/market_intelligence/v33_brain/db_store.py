@@ -1219,23 +1219,17 @@ def _utc_weekday_hour(epoch_s: int) -> tuple[int, int]:
 
 
 def _is_xau_weekend_closed(epoch_s: int) -> bool:
-    wd, hr = _utc_weekday_hour(epoch_s)
-    if wd == 5:
-        return True
-    if wd == 4 and hr >= 21:
-        return True
-    if wd == 6 and hr < 22:
-        return True
-    return False
+    """DST-aware weekly XAU weekend/holiday closure (delegates to ``desk_common``)."""
+    from . import desk_common
+
+    return bool(desk_common.is_xau_weekend_closed(int(epoch_s)))
 
 
 def _is_xau_market_open(epoch_s: int) -> bool:
-    wd, hr = _utc_weekday_hour(epoch_s)
-    if (wd == 4 and hr >= 21) or wd == 5 or (wd == 6 and hr < 22):
-        return False
-    if hr == 21:
-        return False
-    return True
+    """DST-aware XAU open check incl. holidays & daily 17:00-17:59 ET maint break."""
+    from . import desk_common
+
+    return bool(desk_common.is_xau_market_open(int(epoch_s)))
 
 
 def _spans_xau_weekend_closure(t0: int, t1: int) -> bool:
@@ -1243,21 +1237,13 @@ def _spans_xau_weekend_closure(t0: int, t1: int) -> bool:
     b = int(t1)
     if b <= a:
         return False
-    wd_b, hr_b = _utc_weekday_hour(b)
-    if wd_b == 5 or (wd_b == 4 and hr_b >= 21) or (wd_b == 6 and hr_b < 22):
+    if _is_xau_weekend_closed(a) or _is_xau_weekend_closed(b):
         return True
-    p = a + 1
+    p = a + 1800
     while p < b:
-        wd, hr = _utc_weekday_hour(p)
-        if wd == 5 or (wd == 4 and hr >= 21) or (wd == 6 and hr < 22):
+        if _is_xau_weekend_closed(p):
             return True
-        p += 3600
-    wd_a, hr_a = _utc_weekday_hour(a)
-    if wd_a == 4 and hr_a < 21:
-        day_a = a // 86400
-        boundary = day_a * 86400 + 21 * 3600
-        if a < boundary <= b:
-            return True
+        p += 1800
     return False
 
 
@@ -1268,12 +1254,20 @@ def _existing_settled_keys(conn: sqlite3.Connection, table: str) -> set[tuple[in
     return {(int(r[0]), int(r[1])) for r in rows}
 
 def _settle_herat(
-    conn: sqlite3.Connection, latest_closed_bar_epoch: int, primary: _BarSeries
+    conn: sqlite3.Connection, latest_closed_bar_epoch: int, primary: _BarSeries,
+    *, min_origin_epoch: int | None = None,
 ) -> int:
-    rows = conn.execute(
-        "SELECT origin_epoch, tehran_date, spot_price_toman "
-        "FROM decision_grid ORDER BY origin_epoch ASC"
-    ).fetchall()
+    if min_origin_epoch is not None:
+        rows = conn.execute(
+            "SELECT origin_epoch, tehran_date, spot_price_toman "
+            "FROM decision_grid WHERE origin_epoch >= ? ORDER BY origin_epoch ASC",
+            (int(min_origin_epoch),),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT origin_epoch, tehran_date, spot_price_toman "
+            "FROM decision_grid ORDER BY origin_epoch ASC"
+        ).fetchall()
     existing = _existing_settled_keys(conn, "settled_outcomes")
     payload: list[tuple[Any, ...]] = []
     for r in rows:
@@ -1326,12 +1320,20 @@ def _settle_herat(
 
 
 def _settle_xau(
-    conn: sqlite3.Connection, latest_closed_bar_epoch: int, primary: _BarSeries
+    conn: sqlite3.Connection, latest_closed_bar_epoch: int, primary: _BarSeries,
+    *, min_origin_epoch: int | None = None,
 ) -> int:
-    rows = conn.execute(
-        "SELECT origin_epoch, spot_price_usd FROM decision_grid "
-        "ORDER BY origin_epoch ASC"
-    ).fetchall()
+    if min_origin_epoch is not None:
+        rows = conn.execute(
+            "SELECT origin_epoch, spot_price_usd FROM decision_grid "
+            "WHERE origin_epoch >= ? ORDER BY origin_epoch ASC",
+            (int(min_origin_epoch),),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT origin_epoch, spot_price_usd FROM decision_grid "
+            "ORDER BY origin_epoch ASC"
+        ).fetchall()
     existing = _existing_settled_keys(conn, "settled_outcomes")
     payload: list[tuple[Any, ...]] = []
     for r in rows:
@@ -1351,6 +1353,8 @@ def _settle_xau(
             delta_usd: float | None = None
             if _spans_xau_weekend_closure(origin_epoch, target_epoch):
                 reason = "WEEKEND_GAP"
+            elif not _is_xau_market_open(origin_epoch):
+                reason = "ORIGIN_CLOSED"
             elif not _is_xau_market_open(target_epoch):
                 reason = "TARGET_CLOSED"
             else:
@@ -1505,13 +1509,23 @@ def _settle_abshodeh(
     latest_closed_bar_epoch: int,
     primary: _BarSeries,
     secondary_close_prices: Any,
+    *,
+    min_origin_epoch: int | None = None,
 ) -> int:
     herat_series, xau_series = _parse_secondary_series(primary, secondary_close_prices)
-    rows = conn.execute(
-        "SELECT origin_epoch, tehran_date, spot_price_toman, herat_toman, xau_usd, "
-        "parity_toman, bubble_toman, bubble_level_bps, parity_valid "
-        "FROM decision_grid ORDER BY origin_epoch ASC"
-    ).fetchall()
+    if min_origin_epoch is not None:
+        rows = conn.execute(
+            "SELECT origin_epoch, tehran_date, spot_price_toman, herat_toman, xau_usd, "
+            "parity_toman, bubble_toman, bubble_level_bps, parity_valid "
+            "FROM decision_grid WHERE origin_epoch >= ? ORDER BY origin_epoch ASC",
+            (int(min_origin_epoch),),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT origin_epoch, tehran_date, spot_price_toman, herat_toman, xau_usd, "
+            "parity_toman, bubble_toman, bubble_level_bps, parity_valid "
+            "FROM decision_grid ORDER BY origin_epoch ASC"
+        ).fetchall()
     existing = _existing_settled_keys(conn, "settled_outcomes")
     payload: list[tuple[Any, ...]] = []
     for r in rows:
@@ -1648,13 +1662,24 @@ def _settle_master(
     abshodeh_series: _BarSeries,
     herat_series: _BarSeries,
     xau_series: _BarSeries,
+    *,
+    min_origin_epoch: int | None = None,
 ) -> int:
-    rows = conn.execute(
-        "SELECT origin_epoch, tehran_date, spot_abshodeh_toman, "
-        "spot_herat_toman, spot_xau_usd, parity_toman, bubble_toman, "
-        "bubble_level_bps, parity_valid FROM master_decision_grid "
-        "ORDER BY origin_epoch ASC"
-    ).fetchall()
+    if min_origin_epoch is not None:
+        rows = conn.execute(
+            "SELECT origin_epoch, tehran_date, spot_abshodeh_toman, "
+            "spot_herat_toman, spot_xau_usd, parity_toman, bubble_toman, "
+            "bubble_level_bps, parity_valid FROM master_decision_grid "
+            "WHERE origin_epoch >= ? ORDER BY origin_epoch ASC",
+            (int(min_origin_epoch),),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT origin_epoch, tehran_date, spot_abshodeh_toman, "
+            "spot_herat_toman, spot_xau_usd, parity_toman, bubble_toman, "
+            "bubble_level_bps, parity_valid FROM master_decision_grid "
+            "ORDER BY origin_epoch ASC"
+        ).fetchall()
     existing = _existing_settled_keys(conn, "master_settled_outcomes")
     payload: list[tuple[Any, ...]] = []
     for r in rows:
@@ -1780,6 +1805,7 @@ def settle_matured_desk_outcomes(
     close_prices: Iterable[Any],
     *,
     secondary_close_prices: Any = None,
+    min_origin_epoch: int | None = None,
 ) -> int:
     """Settle only matured ``(origin_epoch, horizon_min)`` desk outcomes.
 
@@ -1796,10 +1822,12 @@ def settle_matured_desk_outcomes(
     latest = int(latest_closed_bar_epoch)
     primary = _BarSeries(close_epochs, close_prices)
     if key == "HERAT":
-        return _settle_herat(conn, latest, primary)
+        return _settle_herat(conn, latest, primary, min_origin_epoch=min_origin_epoch)
     if key == "XAU":
-        return _settle_xau(conn, latest, primary)
-    return _settle_abshodeh(conn, latest, primary, secondary_close_prices)
+        return _settle_xau(conn, latest, primary, min_origin_epoch=min_origin_epoch)
+    return _settle_abshodeh(
+        conn, latest, primary, secondary_close_prices, min_origin_epoch=min_origin_epoch
+    )
 
 
 def settle_matured_master_outcomes(
@@ -1808,6 +1836,8 @@ def settle_matured_master_outcomes(
     abshodeh_bars: Any,
     herat_bars: Any,
     xau_bars: Any,
+    *,
+    min_origin_epoch: int | None = None,
 ) -> int:
     """Settle only matured master outcomes on ``master_settled_outcomes``."""
 
@@ -1817,6 +1847,7 @@ def settle_matured_master_outcomes(
         _coerce_bars(abshodeh_bars),
         _coerce_bars(herat_bars),
         _coerce_bars(xau_bars),
+        min_origin_epoch=min_origin_epoch,
     )
 
 

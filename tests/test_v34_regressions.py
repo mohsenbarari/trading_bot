@@ -45,7 +45,7 @@ def _mk_bars(start_ep: int, n_min: int, base: float) -> dict[str, np.ndarray]:
 
 
 def test_v34_engine_version_and_dst_xau_clock():
-    assert contracts.ENGINE_VERSION == "3.4.0"
+    assert contracts.ENGINE_VERSION == "3.5.0"
     # Winter EST: Sun 2026-12-20 22:30 UTC = 17:30 ET (closed), 23:05 UTC = 18:05 ET (open)
     t_sun_closed = int(datetime(2026, 12, 20, 22, 30, tzinfo=timezone.utc).timestamp())
     t_sun_open = int(datetime(2026, 12, 20, 23, 5, tzinfo=timezone.utc).timestamp())
@@ -402,6 +402,6 @@ def test_master_vol_conformal_empirical_terciles_and_dashboard_version():
     vc = master_brain.VolStratifiedConformal().fit(res, vol)
     assert vc.mode == "empirical_tercile_v34"
     assert len(vc.mults) == 3
-    assert all(0.75 <= m <= 1.50 for m in vc.mults)
+    assert all(0.55 <= m <= 1.50 for m in vc.mults)
     html_out = dashboard_reader.render_v33_quad_charts_section(engine_version="3.4.0", autostart=False)
     assert "V3.4.0" in html_out

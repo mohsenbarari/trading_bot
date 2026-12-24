@@ -494,6 +494,25 @@ def train_and_save_bundle(
     xau_origins = _query_purged_origins(xau_path, cutoff)
     abs_origins = _query_purged_origins(abs_path, cutoff)
 
+    # Align common timestamps across desks when subsampling so Master OOF relays match 1:1.
+    if desk_max_origins is not None and herat_origins and xau_origins and abs_origins:
+        common_origins = sorted(set(herat_origins) & set(xau_origins) & set(abs_origins))
+        if len(common_origins) >= max(40, int(desk_max_origins) // 2):
+            import numpy as _np
+            if len(common_origins) > int(desk_max_origins):
+                sel = _np.unique(_np.linspace(0, len(common_origins) - 1, int(desk_max_origins)).astype(_np.int64))
+                aligned = [common_origins[int(i)] for i in sel]
+            else:
+                aligned = common_origins
+            herat_origins = aligned
+            xau_origins = aligned
+            abs_origins = aligned
+        else:
+            warnings.append(
+                f"common_origin_alignment_skipped: common_origins={len(common_origins)} "
+                f"< {max(40, int(desk_max_origins) // 2)}"
+            )
+
     def _since(origins: list[int] | None) -> int | None:
         if not origins:
             return None
@@ -561,7 +580,15 @@ def train_and_save_bundle(
             oof_exports[key] = exp
 
     oof_relay_rows, oof_pod_tables = _oof_exports_to_master_inputs(oof_exports)
-    use_oof_master = len(oof_relay_rows) >= 40
+    oof_unique_origins = len({int(r["master_origin_epoch"]) for r in oof_relay_rows})
+    min_oof_origins = 10 if smoke else 40
+    use_oof_master = oof_unique_origins >= min_oof_origins
+    if not use_oof_master:
+        warnings.append(
+            f"master_oof_fallback_to_db: oof_unique_origins={oof_unique_origins} "
+            f"(rows={len(oof_relay_rows)}) < {min_oof_origins}; "
+            "falling back to purged master DB relay_rows/pod_tables"
+        )
 
     # ---- Fit Central Master Brain on fresh V3.4 OOF desk exports (or purged DB fallback) ----
     master_engine = MasterBrainEngine()

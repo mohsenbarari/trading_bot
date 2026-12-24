@@ -29,7 +29,7 @@ from .desk_common import (
     B0HuberCombiner, CausalPodScorecard, CLAMP_VOL_MULT, DeskTickResult,
     HorizonPrediction, MIN_SIGMA_BPS, PrunedVolNormLGBM,
     PyTorchSequenceRegressor, TabularRidgeModel, call_desk_head_llm, clip,
-    compact_relay_summary, ema_series, filter_bars_causal,
+    compact_relay_summary, compute_rolling_pod_scorecard_arrays, ema_series, filter_bars_causal,
     filter_offers_causal, is_xau_market_open, is_xau_weekend_closed,
     latest_bar_at, make_horizon_prediction, normalize_bars_collection,
     normalize_macro_events, normalize_news_items, normalize_offer_stream,
@@ -322,7 +322,7 @@ def _abshodeh_grid_arrays(bars_coll: Mapping[str, Mapping[str, np.ndarray]] | No
         mu_raw = np.zeros(G, dtype=np.float64)
         sd_raw = np.zeros(G, dtype=np.float64)
         if G > 0:
-            # Separate rolling stats for XAU-open vs SAT/SUN XAU-closed regimes.
+            # Separate rolling stats for XAU-open vs SAT/SUN XAU-closed regimes (cn >= 12 + carry forward).
             for reg_flag in (False, True):
                 rm = fresh_active & (wk_closed == reg_flag)
                 bf = np.where(rm, b_raw, 0.0)
@@ -337,9 +337,12 @@ def _abshodeh_grid_arrays(bars_coll: Mapping[str, Mapping[str, np.ndarray]] | No
                 m_val = np.where(cn > 0, sm / np.maximum(cn, 1), 0.0)
                 v_val = np.where(cn > 1, np.maximum(sm2 / np.maximum(cn, 1) - m_val * m_val, 0.0), 0.0)
                 sel_r = wk_closed == reg_flag
-                has_r = sel_r & (cn >= 2)
-                mu_raw = np.where(has_r, m_val, mu_raw)
-                sd_raw = np.where(has_r, np.sqrt(v_val), sd_raw)
+                has_r = sel_r & (cn >= 12)
+                m_reg = _ffill_finite(np.where(has_r, m_val, np.nan), float("nan"))
+                sd_reg = _ffill_finite(np.where(has_r, np.sqrt(v_val), np.nan), float("nan"))
+                ok_reg = sel_r & np.isfinite(m_reg) & np.isfinite(sd_reg)
+                mu_raw = np.where(ok_reg, m_reg, mu_raw)
+                sd_raw = np.where(ok_reg, sd_reg, sd_raw)
             fb_mu = rolling_mean(b, k)
             fb_sd = rolling_std(b, k)
             mu = np.where(sd_raw > 1e-6, mu_raw, fb_mu)
@@ -390,8 +393,8 @@ def _abshodeh_grid_arrays(bars_coll: Mapping[str, Mapping[str, np.ndarray]] | No
         sd_act = np.sqrt(var_r)
         fb = rolling_std(np.where(fin, vals, 0.0), k)
         return np.maximum(np.where(cn >= 3, sd_act, fb), floor_v)
-    brv60 = _active_rv(db_raw, 12, 2.0)
-    brv240 = _active_rv(db_raw, 48, 3.0)
+    brv60 = _active_rv(db_raw, 12, 2.0 / math.sqrt(12.0)) * math.sqrt(12.0)
+    brv240 = _active_rv(db_raw, 48, 3.0 / math.sqrt(12.0)) * math.sqrt(12.0)
     cols["bubble_rv_60m_bps"] = np.clip(brv60, 0.0, 500.0)
     cols["bubble_rv_240m_bps"] = np.clip(brv240, 0.0, 500.0)
     return {"grid_end": grid_end, "cols": cols, "closes": closes, "ages": ages,
@@ -439,14 +442,20 @@ def _abshodeh_tech_features_for_origins(
         oki = idx5 >= 0
         if len(c5) > 1:
             lr5 = np.zeros(len(c5), dtype=np.float64)
-            okg = np.diff(end5) <= 900
+            okg = (
+                (np.diff(end5) <= 900)
+                & (c5[1:] > 0) & (c5[:-1] > 0)
+                & np.isfinite(c5[1:]) & np.isfinite(c5[:-1])
+            )
             vals = 10000.0 * np.log(np.maximum(c5[1:], 1e-9) / np.maximum(c5[:-1], 1e-9))
             lr5[1:] = np.where(okg & np.isfinite(vals), vals, 0.0)
-            rv5 = rolling_std(lr5, 12)
+            rv5 = rolling_std(lr5, 12) * math.sqrt(12.0)
             price_rv[oki] = rv5[idx5[oki]]
-        rng5_raw = np.where(np.isfinite(c5) & (c5 > 0),
-                            np.maximum(h5 - l5, 0.0) / np.maximum(c5, 1e-9) * 1e4, 0.0)
-        rng5[oki] = rng5_raw[idx5[oki]]
+        if len(end5) > 0:
+            rng5_raw = np.where(np.isfinite(c5) & (c5 > 0),
+                                np.maximum(h5 - l5, 0.0) / np.maximum(c5, 1e-9) * 1e4, 0.0)
+            fresh5 = oki & ((grid_end - end5[np.maximum(idx5, 0)]) <= 900)
+            rng5 = np.where(fresh5, rng5_raw[np.maximum(idx5, 0)], 0.0)
     price_rv = np.maximum(price_rv, 1.0)
     cols["rv_60m"] = np.clip(price_rv, 0.0, 500.0)
     vol_scale = np.clip(np.sqrt(brv60 * brv60 + (0.5 * price_rv) ** 2), 2.0, 500.0)
@@ -632,6 +641,8 @@ def _abshodeh_offer_context(stream: Mapping[str, np.ndarray] | None) -> dict[str
         ev_pat_s = np.zeros(0, dtype=np.int64)
         ev_avail_s = np.zeros(0, dtype=np.int64)
     per_sub: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    per_sub_buy: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    per_sub_sell: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
     for s in range(6):
         m = sub == s
         if np.any(m):
@@ -640,6 +651,20 @@ def _abshodeh_offer_context(stream: Mapping[str, np.ndarray] | None) -> dict[str
         else:
             per_sub[s] = (np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.float64),
                           np.zeros(0, dtype=np.int64))
+        mb = m & (side == 1)
+        if np.any(mb):
+            ob = np.argsort(ep[mb], kind="stable")
+            per_sub_buy[s] = (ep[mb][ob], px[mb][ob], avail[mb][ob])
+        else:
+            per_sub_buy[s] = (np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.float64),
+                              np.zeros(0, dtype=np.int64))
+        ms = m & (side == -1)
+        if np.any(ms):
+            os_ = np.argsort(ep[ms], kind="stable")
+            per_sub_sell[s] = (ep[ms][os_], px[ms][os_], avail[ms][os_])
+        else:
+            per_sub_sell[s] = (np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.float64),
+                               np.zeros(0, dtype=np.int64))
     st_raw = stream.get("settlement_term")
     tf_raw = stream.get("trade_form")
     if st_raw is not None and tf_raw is not None and len(st_raw) == len(ep) and len(tf_raw) == len(ep):
@@ -661,6 +686,7 @@ def _abshodeh_offer_context(stream: Mapping[str, np.ndarray] | None) -> dict[str
     return {
         "ep": ep, "avail": avail, "sub": sub, "side": side, "px": px, "qty": qty,
         "ev_ep": ev_ep_s, "ev_pat": ev_pat_s, "ev_avail": ev_avail_s, "per_sub": per_sub,
+        "per_sub_buy": per_sub_buy, "per_sub_sell": per_sub_sell,
         "dat": dat_series,
     }
 
@@ -722,25 +748,51 @@ def _abshodeh_offer_features_at(
     wm3600 = vis[lo3600:hi3600]
     q3600 = qty_hi[lo3600:hi3600][wm3600]
     out.append(float(np.nansum(q3600)) if len(q3600) else 0.0)
-    # Price volatility strictly on submarket_id == 0 (PN_TOM) to avoid mixing boards.
+    # Price volatility strictly on 1m-bucketed PN_TOM (submarket_id == 0) mids to avoid bid-ask bounce.
+    ep3600_pn = ep_hi[lo3600:hi3600][wm3600]
     sub3600 = sub_hi[lo3600:hi3600][wm3600]
     px3600 = px_hi[lo3600:hi3600][wm3600]
-    px3600_pn = px3600[(sub3600 == 0) & np.isfinite(px3600) & (px3600 > 0)]
-    if len(px3600_pn) < 3:
-        px3600_pn = np.zeros(0, dtype=np.float64)
-    if len(px3600_pn) >= 3:
-        rr = np.diff(np.log(px3600_pn)) * 1e4
-        vol_px = float(np.std(rr)) if len(rr) else 0.0
+    side3600 = side_hi[lo3600:hi3600][wm3600]
+    m_pn = (sub3600 == 0) & np.isfinite(px3600) & (px3600 > 0)
+    if int(np.sum(m_pn)) >= 3:
+        ep_pn = ep3600_pn[m_pn]
+        px_pn = px3600[m_pn]
+        sd_pn = side3600[m_pn]
+        bkt_pn = ep_pn // 60
+        uniq_b = np.unique(bkt_pn)
+        mids_1m: list[float] = []
+        for bk in uniq_b:
+            mb = bkt_pn == bk
+            bp = px_pn[mb & (sd_pn == 1)]
+            sp_ = px_pn[mb & (sd_pn == -1)]
+            if len(bp) and len(sp_):
+                mids_1m.append(0.5 * (float(bp[-1]) + float(sp_[-1])))
+            elif len(bp):
+                mids_1m.append(float(bp[-1]))
+            elif len(sp_):
+                mids_1m.append(float(sp_[-1]))
+            else:
+                mids_1m.append(float(px_pn[mb][-1]))
+        if len(mids_1m) >= 3:
+            rr = np.diff(np.log(np.asarray(mids_1m, dtype=np.float64))) * 1e4
+            vol_px = float(np.std(rr)) if len(rr) else 0.0
+        else:
+            vol_px = 0.0
     else:
         vol_px = 0.0
     vol_px = float(clip(vol_px if math.isfinite(vol_px) else 0.0, 0.0, 500.0))
     out.append(vol_px)
-    vis_idx = np.where(vis)[0]
-    if len(vis_idx):
-        last_i = int(vis_idx[-1])
+    vis_pn_idx = np.where(vis & (sub_hi == 0))[0]
+    if len(vis_pn_idx):
+        last_i = int(vis_pn_idx[-1])
         age = float(clip(float(T_int - int(ep_hi[last_i])), 0.0, 100000.0))
     else:
-        age = 100000.0
+        vis_s5_idx = np.where(vis & (sub_hi <= 5))[0]
+        if len(vis_s5_idx):
+            last_i = int(vis_s5_idx[-1])
+            age = float(clip(float(T_int - int(ep_hi[last_i])), 0.0, 100000.0))
+        else:
+            age = 100000.0
     out.append(age)
     c60 = windows[60]
     n60 = int(len(side_hi[c60[0]:c60[1]][vis[c60[0]:c60[1]]]))
@@ -757,21 +809,41 @@ def _abshodeh_offer_features_at(
     side15 = side_hi[lo15:hi15][wm15]
     mids: dict[int, float] = {}
     stales: dict[int, float] = {}
+    per_sub_buy = ctx.get("per_sub_buy") or {}
+    per_sub_sell = ctx.get("per_sub_sell") or {}
+
+    def _latest_fresh_px(tup: tuple[np.ndarray, np.ndarray, np.ndarray] | None) -> tuple[float, int]:
+        if not tup or len(tup[0]) == 0:
+            return 0.0, -1
+        ep_t, px_t, av_t = tup
+        j = int(np.searchsorted(ep_t, T_int, side="right")) - 1
+        while j >= 0 and av_t[j] > T_int:
+            j -= 1
+        if j >= 0 and math.isfinite(px_t[j]) and px_t[j] > 0:
+            return float(px_t[j]), int(ep_t[j])
+        return 0.0, -1
+
     for s in range(6):
         m_s = sub15 == s
         sd_s = side15[m_s]
         buy = int(np.sum(sd_s == 1)); sell = int(np.sum(sd_s == -1))
         out.append(float((buy - sell) / max(1, buy + sell)) if (buy + sell) > 0 else 0.0)
-        ep_s, px_s, av_s = ctx["per_sub"][s]
-        px_latest = 0.0
-        stale = 1.0
-        if len(ep_s):
-            j = int(np.searchsorted(ep_s, T_int, side="right")) - 1
-            while j >= 0 and av_s[j] > T_int:
-                j -= 1
-            if j >= 0:
-                px_latest = float(px_s[j]) if math.isfinite(px_s[j]) and px_s[j] > 0 else 0.0
-                stale = 1.0 if (T_int - int(ep_s[j])) > STALE_SEC else 0.0
+        b_px, b_ep = _latest_fresh_px(per_sub_buy.get(s))
+        s_px, s_ep = _latest_fresh_px(per_sub_sell.get(s))
+        b_ok = b_ep >= 0 and (T_int - b_ep) <= STALE_SEC
+        s_ok = s_ep >= 0 and (T_int - s_ep) <= STALE_SEC
+        if b_ok and s_ok:
+            px_latest = 0.5 * (b_px + s_px)
+            stale = 0.0
+        elif b_ok:
+            px_latest = b_px
+            stale = 0.0
+        elif s_ok:
+            px_latest = s_px
+            stale = 0.0
+        else:
+            px_latest, any_ep = _latest_fresh_px(ctx["per_sub"][s])
+            stale = 0.0 if (any_ep >= 0 and (T_int - any_ep) <= STALE_SEC) else 1.0
         mids[s] = px_latest
         stales[s] = stale
         out.append(stale)
@@ -848,16 +920,16 @@ def _abshodeh_offer_features_at(
 _ABS_RELEVANT = (
     "gold", "xau", "xauusd", "coin", "bullion", "silver", "dollar", "dxy", "fed",
     "fomc", "inflation", "rate", "yield", "sanction", "war", "attack", "tariff",
-    "iran", "hormuz", "auction", "presale", "fx", "cbi", "budget", "طلا", "سکه",
-    "شمش", "آبشده", "آب‌شده", "ارز", "دلار", "تورم", "تحریم", "جنگ", "حمله",
+    "iran", "hormuz", "auction", "presale", "fx", "cbi", "budget", "طلا", "طلای", "سکه",
+    "شمش", "آبشده", "آب‌شده", "ارز", "دلار", "دلارهای", "تورم", "تحریم", "جنگ", "حمله", "حملات",
     "عرضه", "تزریق", "حراج", "پیش فروش", "پیش‌فروش", "بانک مرکزی", "بازار",
     "نرخ", "بورس", "مبادله", "واردات", "کاغذی", "نقدی", "فردایی",
 )
 _ABS_YELLOW = ("celebrity", "movie", "football", "sport", "weather", "film", "video",
                "بازیگر", "فیلم", "فوتبال", "ورزش", "هواشناسی")
 _ABS_RECAP = ("قیمت امروز", "قیمت لحظه", "نرخ امروز", "بازار امروز", "قیمت روز")
-_ABS_L4_WORDS = ("war", "attack", "invasion", "sanction", "terror", "strike", "crisis",
-                 "hormuz", "ofac", "market halt", "trading halt", "جنگ", "حمله",
+_ABS_L4_WORDS = ("war", "attack", "attacks", "invasion", "sanction", "sanctions", "terror", "strike", "crisis",
+                 "hormuz", "ofac", "market halt", "trading halt", "جنگ", "حمله", "حملات",
                  "تحریم", "تنگه هرمز", "توقف بازار", "تعطیلی بازار", "بسته شدن بازار",
                  "توقف معاملات", "اسنپ بک", "مکانیسم ماشه")
 _ABS_L3_WORDS = ("auction", "presale", "pre-sale", "gold import", "bullion import",
@@ -873,16 +945,16 @@ _ABS_L3_WORDS = ("auction", "presale", "pre-sale", "gold import", "bullion impor
 _ABS_L2_WORDS = ("gold", "xauusd", "xau", "bullion", "silver", "comex", "gold etf",
                  "ounce", "fed", "fomc", "powell", "rate cut", "rate hike",
                  "inflation", "cpi", "ppi", "pce", "nonfarm", "payrolls",
-                 "treasury", "dxy", "dollar index", "طلا", "انس طلا", "دلار آمریکا",
+                 "treasury", "dxy", "dollar index", "طلا", "طلای", "انس طلا", "دلار آمریکا",
                  "شاخص دلار")
 _ABS_L1_WORDS = ("تحلیل", "پیش بینی", "پیش‌بینی", "گفت وگو", "مذاکره", "اظهار",
                  "بیانیه", "سخنگو", "موضع", "دیدار", "نشست", "کنفرانس", "مصاحبه",
                  "توصیه", "تهدید", "هشدار", "outlook", "forecast", "analysis",
                  "commentary", "interview", "rhetoric", "diplomatic", "talks",
                  "statement", "spokesman", "warning", "threat")
-_ABS_BULL_WORDS = ("کاهش عرضه", "ممنوعیت", "سقف واردات", "محدودیت واردات", "افزایش مالیات",
-                   "تحریم", "جنگ", "حمله", "تنگه هرمز", "توقف بازار", "کاهش ذخایر",
-                   "sanction", "war", "attack", "restriction", "import cap", "import ban",
+_ABS_BULL_WORDS = ("کاهش عرضه", "توقف عرضه", "توقف واردات", "ممنوعیت", "سقف واردات", "محدودیت واردات", "افزایش مالیات",
+                   "تحریم", "جنگ", "حمله", "حملات", "تنگه هرمز", "توقف بازار", "کاهش ذخایر",
+                   "sanction", "sanctions", "war", "attack", "attacks", "restriction", "import cap", "import ban",
                    "tax hike", "lower supply", "squeeze", "safe haven", "gold up",
                    "gold rally", "گران", "افزایش قیمت", "رشد قیمت", "بحران")
 _ABS_BEAR_WORDS = ("عرضه", "تزریق", "حراج", "پیش فروش", "پیش‌فروش", "کاهش نرخ",
@@ -890,7 +962,7 @@ _ABS_BEAR_WORDS = ("عرضه", "تزریق", "حراج", "پیش فروش", "پ�
                    "fx supply", "fx injection", "auction", "presale", "pre-sale",
                    "supply increase", "gold falls", "gold drops", "gold down",
                    "ارزان", "کاهش قیمت", "افت قیمت", "ریزش")
-_ABS_DENIAL = ("تکذیب", "رد شد", "ردیه", "انکار", "جعل", "غیرواقعی",
+_ABS_DENIAL = ("تکذیب", "تکذیبیه", "رد شد", "ردیه", "انکار", "جعل", "غیرواقعی",
                "denies", "denied", "false", "rumor", "retraction")
 
 
@@ -900,8 +972,12 @@ def _abs_compile_regex(words: Sequence[str]) -> re.Pattern[str]:
         esc = re.escape(w)
         if w.isascii() and w[0].isalnum():
             esc = r"\b" + esc
+        elif not w.isascii() and w[0].isalnum():
+            esc = r"(?<![\u0600-\u06FF\w])" + esc
         if w.isascii() and w[-1].isalnum():
             esc = esc + r"\b"
+        elif not w.isascii() and w[-1].isalnum():
+            esc = esc + r"(?![\u0600-\u06FF\w])"
         parts.append(esc)
     return re.compile("|".join(parts), re.IGNORECASE) if parts else re.compile(r"(?!)")
 
@@ -1087,15 +1163,14 @@ def _abs_macro_surprise_sign(ev: Mapping[str, Any]) -> float:
     arch = str(ev.get("archetype") or "").upper()
     title = str(ev.get("title_en") or "").upper()
     blob = f"{cat} {arch} {title}"
+    is_bond_auction = any(k in blob for k in ("BOND", "TREASURY", "NOTE", "BILL"))
     # Domestic gold/coin auctions increase physical supply -> compress bubble (-1.0).
-    if any(k in blob for k in ("AUCTION", "COIN", "PRESALE", "PRE-SALE")):
+    if (not is_bond_auction) and any(k in blob for k in ("AUCTION", "COIN", "PRESALE", "PRE-SALE", "حراج", "سکه")):
         return -1.0
     if any(k in blob for k in ("GOLD", "IRAN", "CURRENCY")):
         return 1.0
-    if any(k in blob for k in ("SENTIMENT", "CONFIDENCE")):
-        return -1.0
-    if any(k in blob for k in ("USD", "FED", "INFLATION", "EMPLOYMENT", "RETAIL")):
-        return -1.0
+    if any(k in blob for k in ("USD", "FED", "INFLATION", "EMPLOYMENT", "RETAIL", "CPI", "PCE", "PPI", "NFP", "PAYROLL", "ISM", "GDP", "SENTIMENT", "CONFIDENCE")):
+        return 0.7
     return -0.5
 
 
@@ -1113,7 +1188,8 @@ def _abshodeh_macro_state_at(events: Sequence[Mapping[str, Any]], T: int) -> dic
             continue
         imp_w = _abs_macro_importance_weight(raw)
         title = f"{raw.get('title_en', '')} {raw.get('title', '')} {raw.get('event_category', '')}".lower()
-        is_auction = any(k in title for k in ("auction", "حراج", "coin", "gold", "طلا", "سکه"))
+        is_bond = any(k in title for k in ("bond", "treasury", "note", "bill"))
+        is_auction = (not is_bond) and any(k in title for k in ("auction", "حراج", "coin", "gold", "طلا", "سکه"))
         if ep - 2700 <= T_int < ep:
             pre_shield = 1
             pre_strength = max(pre_strength, imp_w)
@@ -1124,14 +1200,14 @@ def _abshodeh_macro_state_at(events: Sequence[Mapping[str, Any]], T: int) -> dic
         if ia_ep is None or z is None:
             continue
         ia_ep_i = safe_int(ia_ep, -1)
-        if ia_ep_i < 0 or ia_ep_i + 180 > T_int:
+        if ep > T_int or ia_ep_i < 0 or ia_ep_i + 180 > T_int:
             continue
         age = float(T_int - (ia_ep_i + 180))
         hl = max(1.0, _abs_macro_half_life(raw))
         decay = 0.5 ** (age / hl)
         if decay >= 0.02:
             active_after += 1
-            zf = safe_float(z, 0.0)
+            zf = clip(safe_float(z, 0.0), -4.0, 4.0)
             z_sum += zf * decay * imp_w
             impulse += _abs_macro_surprise_sign(raw) * zf * decay * imp_w * 6.0
             if is_auction:
@@ -1150,85 +1226,101 @@ def _abshodeh_news_state_at(
     kept: Sequence[Mapping[str, Any]], T: int,
     macro_events: Sequence[Mapping[str, Any]] = (),
     abshodeh_bars: Mapping[str, np.ndarray] | None = None,
+    bars_coll: Mapping[str, Mapping[str, np.ndarray]] | None = None,
 ) -> dict[str, Any]:
     T_int = int(T)
-    active_raw: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    _tier_rank = {TIER_L4: 4, TIER_L3: 3, TIER_L2: 2, TIER_L1: 1}
+    active_raw: list[tuple[dict[str, Any], dict[str, Any], float, str, float, bool, float, int]] = []
     for r in kept:
-        if not (int(r["effective_pub_epoch"]) <= T_int <= int(r["expiry_epoch"])):
+        eff_pub = int(r["effective_pub_epoch"])
+        if eff_pub > T_int:
             continue
         ai_snap = resolve_causal_ai_fields(r, T_int)
         ai_ep = safe_int(ai_snap.get("ai_analyzed_epoch"), 0)
-        if r.get("ai_only_candidate") and not (0 < ai_ep <= T_int):
-            continue
-        active_raw.append((dict(r), ai_snap))
-
-    cluster_counts: dict[Any, int] = {}
-    best_by_cluster: dict[Any, tuple[dict[str, Any], dict[str, Any]]] = {}
-    for r, ai_snap in active_raw:
-        cid = r.get("cluster_id")
-        cluster_counts[cid] = cluster_counts.get(cid, 0) + 1
-        prev = best_by_cluster.get(cid)
-        if prev is None or int(r["effective_pub_epoch"]) >= int(prev[0]["effective_pub_epoch"]):
-            best_by_cluster[cid] = (r, ai_snap)
-    active_pairs = list(best_by_cluster.values())
-    active = [r for r, _ in active_pairs]
-    tier_dir = {t: 0.0 for t in NEWS_TIERS}
-    tier_abs = {t: 0.0 for t in NEWS_TIERS}
-    corrob = float(sum(max(0, c - 1) for c in cluster_counts.values()))
-    novelty = 0
-    denial_count = 0
-    ai_analyzed_news = 0
-    max_ai_vol_risk = 0.0
-    scored_active: list[tuple[float, dict[str, Any]]] = []
-    for r, ai_snap in active_pairs:
-        age = max(0.0, float(T_int - int(r["effective_pub_epoch"])))
-        hl = max(1.0, NEWS_HALF_LIFE.get(str(r["tier"]), 3600.0))
-        decay = math.exp(-math.log(2.0) * age / hl)
-        corr = max(1, int(cluster_counts.get(r.get("cluster_id"), 1)))
-        boost = min(1.6, 1.0 + 0.15 * math.log1p(max(0, corr - 1)))
-        if r.get("is_denial"):
-            denial_count += 1
-        mult = 0.0 if r.get("is_denial") else 1.0
-        if age <= 1800:
-            novelty = 1
-        sign = safe_float(r.get("direction_sign"), 0.0)
+        if r.get("ai_only_candidate"):
+            ai_rel_c = str(ai_snap.get("ai_relevance") or "").upper()
+            ai_cat_c = str(ai_snap.get("ai_category") or "").upper()
+            if not (0 < ai_ep <= T_int and ai_rel_c in ("HIGH", "MEDIUM")
+                    and ai_cat_c in ("IRAN_GOLD_BAZAAR", "IRAN_FX_POLICY", "GEOPOLITICS", "GOLD_FLOW", "FED_MACRO")):
+                continue
         tier = str(r["tier"])
         eff_weight = safe_float(r.get("weight"), 0.0)
-        ai_ep = safe_int(ai_snap.get("ai_analyzed_epoch"), 0)
+        ttl_eff = int(r.get("ttl_sec", NEWS_TTL.get(tier, 3600)))
+        sign = safe_float(r.get("direction_sign"), 0.0)
+        mult = 0.0 if r.get("is_denial") else 1.0
         ai_used = False
         if 0 < ai_ep <= T_int:
             ai_rel = str(ai_snap.get("ai_relevance") or "").upper()
             ai_ev = str(ai_snap.get("ai_event_status") or "").upper()
             if ai_rel in ("IRRELEVANT", "NOISE", "DROP") or ai_ev in ("DENIED", "CANCELLED", "RETRACTED", "FALSE"):
-                mult = 0.0
-            else:
-                if ai_ev == "CONFIRMED":
-                    mult = max(mult, 1.0)
-                ai_dir_raw = str(ai_snap.get("ai_abshodeh_direction") or "").upper()
-                if not ai_dir_raw:
-                    ai_dir_raw = str(ai_snap.get("ai_iran_fx_direction") or "").upper()
-                ai_conf = clip(safe_float(ai_snap.get("ai_confidence"), 0.6), 0.0, 1.0)
-                ai_mag = clip(safe_float(ai_snap.get("ai_impact_magnitude"), 0.5), 0.0, 1.0)
-                max_ai_vol_risk = max(max_ai_vol_risk, clip(safe_float(ai_snap.get("ai_volatility_risk"), 0.0), 0.0, 1.0))
-                if ai_dir_raw in ("BULLISH", "UP", "BULL"):
-                    sign = max(0.4, ai_mag * max(0.5, ai_conf))
-                    ai_used = True
-                elif ai_dir_raw in ("BEARISH", "DOWN", "BEAR"):
-                    sign = -max(0.4, ai_mag * max(0.5, ai_conf))
-                    ai_used = True
-                elif ai_dir_raw in ("NEUTRAL", "FLAT", "RANGE", "UNCERTAIN"):
-                    p_up = safe_float(ai_snap.get("ai_prob_up"), 0.0)
-                    p_dn = safe_float(ai_snap.get("ai_prob_down"), 0.0)
-                    sign = float(clip((p_up - p_dn) * max(0.5, ai_conf), -1.0, 1.0))
-                    ai_used = True
-                if ai_rel == "HIGH" and tier in (TIER_L1, TIER_L2):
-                    tier = TIER_L3
-                    eff_weight = max(eff_weight, NEWS_WEIGHT.get(TIER_L3, eff_weight))
-                elif ai_rel == "MEDIUM" and tier == TIER_L1:
-                    tier = TIER_L2
-                    eff_weight = max(eff_weight, NEWS_WEIGHT.get(TIER_L2, eff_weight))
-            if ai_used:
-                ai_analyzed_news += 1
+                continue
+            if ai_ev == "CONFIRMED":
+                mult = max(mult, 1.0)
+            ai_dir_raw = str(ai_snap.get("ai_abshodeh_direction") or "").upper()
+            if not ai_dir_raw:
+                ai_dir_raw = str(ai_snap.get("ai_iran_fx_direction") or "").upper()
+            ai_conf = clip(safe_float(ai_snap.get("ai_confidence"), 0.6), 0.0, 1.0)
+            ai_mag = clip(safe_float(ai_snap.get("ai_impact_magnitude"), 0.5), 0.0, 1.0)
+            if ai_dir_raw in ("BULLISH", "UP", "BULL"):
+                sign = max(0.4, ai_mag * max(0.5, ai_conf))
+                ai_used = True
+            elif ai_dir_raw in ("BEARISH", "DOWN", "BEAR"):
+                sign = -max(0.4, ai_mag * max(0.5, ai_conf))
+                ai_used = True
+            elif ai_dir_raw in ("NEUTRAL", "FLAT", "RANGE", "UNCERTAIN"):
+                p_up = safe_float(ai_snap.get("ai_prob_up"), 0.0)
+                p_dn = safe_float(ai_snap.get("ai_prob_down"), 0.0)
+                sign = float(clip((p_up - p_dn) * max(0.5, ai_conf), -1.0, 1.0))
+                ai_used = True
+            if ai_rel == "HIGH" and tier in (TIER_L1, TIER_L2):
+                tier = TIER_L3
+                eff_weight = max(eff_weight, NEWS_WEIGHT.get(TIER_L3, eff_weight))
+                ttl_eff = max(ttl_eff, NEWS_TTL.get(TIER_L3, ttl_eff))
+            elif ai_rel == "MEDIUM" and tier == TIER_L1:
+                tier = TIER_L2
+                eff_weight = max(eff_weight, NEWS_WEIGHT.get(TIER_L2, eff_weight))
+                ttl_eff = max(ttl_eff, NEWS_TTL.get(TIER_L2, ttl_eff))
+        expiry_eff = eff_pub + max(ttl_eff, 0)
+        if T_int > expiry_eff:
+            continue
+        active_raw.append((dict(r), ai_snap, mult, tier, eff_weight, ai_used, sign, eff_pub))
+
+    cluster_counts: dict[Any, int] = {}
+    best_by_cluster: dict[Any, tuple[dict[str, Any], dict[str, Any], float, str, float, bool, float, int]] = {}
+    best_key_by_cluster: dict[Any, tuple[int, int, int]] = {}
+    for entry in active_raw:
+        r, _ai_snap, mult, tier, _ew, _aiu, sign, eff_pub = entry
+        if mult <= 0.0:
+            continue
+        cid = r.get("cluster_id")
+        cluster_counts[cid] = cluster_counts.get(cid, 0) + 1
+        ckey = (_tier_rank.get(tier, 0), 1 if abs(sign) > 1e-6 else 0, eff_pub)
+        prev_k = best_key_by_cluster.get(cid)
+        if prev_k is None or ckey >= prev_k:
+            best_key_by_cluster[cid] = ckey
+            best_by_cluster[cid] = entry
+    active_pairs = list(best_by_cluster.values())
+    tier_dir = {t: 0.0 for t in NEWS_TIERS}
+    tier_abs = {t: 0.0 for t in NEWS_TIERS}
+    corrob = float(sum(max(0, c - 1) for c in cluster_counts.values()))
+    novelty = 0
+    denial_count = sum(1 for r, *_rest in active_raw if r.get("is_denial"))
+    ai_analyzed_news = 0
+    max_ai_vol_risk = 0.0
+    scored_active: list[tuple[float, dict[str, Any]]] = []
+    for r, ai_snap, mult, tier, eff_weight, ai_used, sign, eff_pub in active_pairs:
+        age = max(0.0, float(T_int - eff_pub))
+        hl = max(1.0, NEWS_HALF_LIFE.get(str(tier), 3600.0))
+        decay = math.exp(-math.log(2.0) * age / hl)
+        corr = max(1, int(cluster_counts.get(r.get("cluster_id"), 1)))
+        boost = min(1.6, 1.0 + 0.15 * math.log1p(max(0, corr - 1)))
+        if age <= 1800:
+            novelty = 1
+        if ai_used:
+            ai_analyzed_news += 1
+        ai_ep = safe_int(ai_snap.get("ai_analyzed_epoch"), 0)
+        if 0 < ai_ep <= T_int:
+            max_ai_vol_risk = max(max_ai_vol_risk, clip(safe_float(ai_snap.get("ai_volatility_risk"), 0.0), 0.0, 1.0))
         base = eff_weight * decay * boost * mult
         tier_dir[tier] = tier_dir.get(tier, 0.0) + base * sign
         tier_abs[tier] = tier_abs.get(tier, 0.0) + base * abs(sign)
@@ -1244,8 +1336,14 @@ def _abshodeh_news_state_at(
             }))
     scored_active.sort(key=lambda x: -x[0])
     top_active_news = [item for _, item in scored_active[:5]]
+    n_active_kept = len(scored_active)
     tape = 0.0
-    if active and abshodeh_bars is not None and len(abshodeh_bars.get("bar_epoch", [])) > 0:
+    if n_active_kept > 0 and bars_coll is not None:
+        b_now, ep_now = _abs_bubble_bps_fresh(bars_coll, T_int)
+        b_prev, ep_prev = _abs_bubble_bps_fresh(bars_coll, T_int - 600)
+        if math.isfinite(b_now) and math.isfinite(b_prev) and ep_now > ep_prev:
+            tape = float(clip(b_now - b_prev, -100.0, 100.0))
+    elif n_active_kept > 0 and abshodeh_bars is not None and len(abshodeh_bars.get("bar_epoch", [])) > 0:
         ep = np.asarray(abshodeh_bars["bar_epoch"], dtype=np.int64)
         cl = np.asarray(abshodeh_bars["close"], dtype=np.float64)
         i0 = int(np.searchsorted(ep, T_int - 60, side="right")) - 1
@@ -1258,11 +1356,11 @@ def _abshodeh_news_state_at(
         ):
             tape = float(clip(10000.0 * math.log(cl[i0] / cl[i1]), -100.0, 100.0))
     macro = _abshodeh_macro_state_at(macro_events, T_int)
-    has_any = (len(active) > 0) or (int(macro.get("macro_active_count", 0)) > 0)
+    has_any = (n_active_kept > 0) or (int(macro.get("macro_active_count", 0)) > 0)
     sigma_mult = float(clip(1.0 + 0.35 * safe_float(macro.get("pre_event_shield_strength"), 0.0) + 0.5 * max_ai_vol_risk, 1.0, 2.2))
     feats = [
         tier_dir[TIER_L1], tier_dir[TIER_L2], tier_dir[TIER_L3], tier_dir[TIER_L4],
-        math.log1p(max(0.0, corrob)), float(novelty), math.log1p(len(active)),
+        math.log1p(max(0.0, corrob)), float(novelty), math.log1p(n_active_kept),
         float(macro["macro_active_count"]), float(macro["macro_impulse_bps"]),
         float(macro["macro_initial_surprise_z"]), float(macro["pre_event_shield"]),
         float(macro["pre_event_shield_strength"]),
@@ -1271,7 +1369,7 @@ def _abshodeh_news_state_at(
     vec = np.asarray(feats, dtype=np.float64)
     vec = np.clip(np.where(np.isfinite(vec), vec, 0.0), -1e7, 1e7)
     return {
-        "feature_vector": vec, "active_count": len(active), "tier_dir": tier_dir,
+        "feature_vector": vec, "active_count": n_active_kept, "tier_dir": tier_dir,
         "tier_abs": tier_abs, "corroboration": corrob, "novelty": novelty,
         "tape_bps_signed": tape, "denial_count": denial_count, "macro": macro,
         "macro_active_count": macro["macro_active_count"],
@@ -1390,25 +1488,29 @@ class _AbshodehPriorEngine:
             self.vol_cells_swd[key] = float((arr.sum() + self.vol_w * base) / (len(arr) + self.vol_w) / prior)
         for s, vals in y_s.items():
             arr = np.asarray(vals)
-            self.prior_sess[s] = float((arr.sum() + self.prior_w * self.prior_global) / (len(arr) + self.prior_w))
+            self.prior_sess[s] = float(arr.sum() / (len(arr) + self.prior_w))
         for key, vals in y_sw.items():
             arr = np.asarray(vals)
-            base = self.prior_sess.get(key.split("|")[0], self.prior_global)
+            base = self.prior_sess.get(key.split("|")[0], 0.0)
             self.prior_sess_wk[key] = float((arr.sum() + self.prior_w * base) / (len(arr) + self.prior_w))
         self.prior_sess_wk_wd: dict[str, float] = {}
         for key, vals in y_swd.items():
             arr = np.asarray(vals)
             parts = key.split("|")
-            base = self.prior_sess_wk.get(f"{parts[0]}|{parts[1]}", self.prior_sess.get(parts[0], self.prior_global))
+            base = self.prior_sess_wk.get(f"{parts[0]}|{parts[1]}", self.prior_sess.get(parts[0], 0.0))
             self.prior_sess_wk_wd[key] = float((arr.sum() + self.prior_w * base) / (len(arr) + self.prior_w))
         pred_tr = np.asarray([
-            self.prior_sess_wk_wd.get(f"{s}|{w}|{wd}", self.prior_sess_wk.get(f"{s}|{w}", self.prior_sess.get(s, self.prior_global)))
+            self.prior_sess_wk_wd.get(f"{s}|{w}|{wd}", self.prior_sess_wk.get(f"{s}|{w}", self.prior_sess.get(s, 0.0)))
             for s, w, wd in zip(sess, wks, wds)
         ])
-        resid = y - pred_tr
-        if len(resid) >= 5:
-            self.r_q10, self.r_q90 = float(np.quantile(resid, 0.10)), float(np.quantile(resid, 0.90))
-            self.r_sigma = max(MIN_SIGMA_BPS, float(np.std(resid)))
+        vm_tr = np.asarray([
+            clip(self.vol_cells_swd.get(f"{s}|{w}|{wd}", self.vol_cells_sw.get(f"{s}|{w}", self.vol_cells_session.get(s, 1.0))), 0.35, 2.5)
+            for s, w, wd in zip(sess, wks, wds)
+        ], dtype=np.float64)
+        resid_norm = (y - pred_tr) / np.maximum(vm_tr, 0.35)
+        if len(resid_norm) >= 5:
+            self.r_q10, self.r_q90 = float(np.quantile(resid_norm, 0.10)), float(np.quantile(resid_norm, 0.90))
+            self.r_sigma = max(MIN_SIGMA_BPS, float(np.std(resid_norm)))
         return self
 
     def predict_one(self, session: str, weekday: int, weekend: str) -> dict[str, float]:
@@ -1416,7 +1518,7 @@ class _AbshodehPriorEngine:
         vol = self.vol_cells_sw.get(f"{session}|{weekend}", vol)
         vol = self.vol_cells_swd.get(f"{session}|{weekend}|{int(weekday)}", vol)
         vol = float(clip(vol, 0.35, 2.5))
-        prior = self.prior_sess.get(session, self.prior_global)
+        prior = self.prior_sess.get(session, 0.0)
         prior = self.prior_sess_wk.get(f"{session}|{weekend}", prior)
         prior_swd = getattr(self, "prior_sess_wk_wd", {})
         prior = prior_swd.get(f"{session}|{weekend}|{int(weekday)}", prior)
@@ -1689,7 +1791,8 @@ def _abs_bubble_bps_fresh(bars_coll: Mapping[str, Mapping[str, np.ndarray]] | No
 
 def _abs_resolve_outcomes(outcomes: Any, origins: Sequence[int],
                           bars_coll: Mapping[str, Mapping[str, np.ndarray]] | None,
-                          desk_db: Path | str | None = None) -> np.ndarray:
+                          desk_db: Path | str | None = None,
+                          until_epoch: int | None = None) -> np.ndarray:
     origins_arr = np.asarray(origins, dtype=np.int64)
     n = len(origins_arr)
     horizons = list(contracts.HORIZONS_MINUTES)
@@ -1712,20 +1815,24 @@ def _abs_resolve_outcomes(outcomes: Any, origins: Sequence[int],
                 return arr.T
         except (TypeError, ValueError):
             pass
-    db_settled: dict[tuple[int, int], float] = {}
+    db_settled: dict[tuple[int, int], float | None] = {}
     if desk_db is not None:
         p = Path(desk_db)
         if p.exists():
             try:
                 conn = sqlite3.connect(f"file:{p.resolve()}?mode=ro", uri=True)
                 try:
+                    # Query ALL rows so is_bubble_valid=0 (OUTLIER_GLITCH) is respected and NOT recomputed.
                     rows = conn.execute(
                         "SELECT origin_epoch, horizon_min, actual_bubble_delta_bps, is_bubble_valid "
-                        "FROM settled_outcomes WHERE is_bubble_valid = 1 AND actual_bubble_delta_bps IS NOT NULL"
+                        "FROM settled_outcomes"
                     ).fetchall()
                     for o_ep, hm, val, valid in rows:
+                        key = (int(o_ep), int(hm))
                         if int(valid or 0) == 1 and val is not None and math.isfinite(float(val)):
-                            db_settled[(int(o_ep), int(hm))] = float(val)
+                            db_settled[key] = float(val)
+                        else:
+                            db_settled[key] = None
                 finally:
                     conn.close()
             except sqlite3.Error:
@@ -1735,15 +1842,17 @@ def _abs_resolve_outcomes(outcomes: Any, origins: Sequence[int],
         t_date = tehran_parts(Ti)["date"]
         b0, ep0 = _abs_bubble_bps_fresh(bars_coll, Ti)
         for hi, h in enumerate(horizons):
+            T1 = Ti + int(h) * 60
+            if until_epoch is not None and T1 > int(until_epoch):
+                continue
             key = (Ti, int(h))
             if key in db_settled:
-                delta = db_settled[key]
-                if math.isfinite(delta) and abs(delta) <= 5000.0:
-                    Y[i, hi] = delta
+                delta_opt = db_settled[key]
+                if delta_opt is not None and math.isfinite(delta_opt) and abs(delta_opt) <= 5000.0:
+                    Y[i, hi] = delta_opt
                 continue
             if not math.isfinite(b0):
                 continue
-            T1 = Ti + int(h) * 60
             if tehran_parts(T1)["date"] != t_date:
                 continue
             b1, ep1 = _abs_bubble_bps_fresh(bars_coll, T1)
@@ -1795,8 +1904,9 @@ def _fit_abshodeh_state(
         if n >= 1:
             m_gru = PyTorchSequenceRegressor(
                 backend="gru_attn", seq_channels=SEQ_CHANNELS, tab_dim=int(X1.shape[1]),
-                n_targets=len(gru_hs), seq_len=SEQ_LEN, hidden=20, epochs=8,
-                batch_size=128, seed=44, purge_bars=16, zero_y_mean=True,
+                n_targets=len(gru_hs), seq_len=SEQ_LEN, hidden=20, epochs=12,
+                batch_size=96, seed=44, purge_bars=16, zero_y_mean=True,
+                vol_normalized=True,
             )
             m_gru.fit(seq1, X1, Y_gru_norm)
             pq1 = m_gru.predict_quantiles(seq1, X1)
@@ -1830,9 +1940,8 @@ def _fit_abshodeh_state(
         ]
         return np.column_stack(cols_mr)
 
+    # Fit multifactor MR backup for ALL 4 horizons so GRU fallback always works.
     for hi, h in enumerate(horizons):
-        if hi in gru_hs and gru_state is not None:
-            continue
         floor_h, cap_h = ABSHODEH_VOL_BOUNDS[int(h)]
         vh = np.clip(vol_scale * math.sqrt(float(h) / 60.0), floor_h, cap_h)
         D_mr = _mr_design(X1, vh) if (X1.ndim == 2 and X1.shape[0] == n and X1.shape[1] > wknd_idx) else np.zeros((n, 6), dtype=np.float64)
@@ -1842,7 +1951,10 @@ def _fit_abshodeh_state(
             zraw = Y[valid, hi] / vh_v
             zlo, zhi = np.percentile(zraw, [1.0, 99.0])
             zw = np.clip(zraw, zlo, zhi)
-            m_mr = TabularRidgeModel(alpha=25.0, fit_intercept=False, clip_scale=4.0).fit(D_mr[valid], zw)
+            m_mr = TabularRidgeModel(
+                alpha=25.0, fit_intercept=False, clip_scale=4.0,
+                nonneg_indices=(0, 1), zero_indices=(2, 5),
+            ).fit(D_mr[valid], zw)
             zpred = np.clip(m_mr.predict(D_mr), -3.5, 3.5)
             zres = zw - zpred[valid]
             mr_state = m_mr.to_state()
@@ -1869,6 +1981,8 @@ def _fit_abshodeh_state(
             "vol_bounds": [float(floor_h), float(cap_h)],
             "eq_feature": "bubble_eq24_gap_bps",
         }
+        if hi in gru_hs and gru_state is not None:
+            continue
         pred = zpred * vh
         pred_c = np.clip(pred, -3.5 * sig_vec, 3.5 * sig_vec)
         p1_pred[:, hi] = pred_c
@@ -1943,10 +2057,27 @@ def _fit_abshodeh_state(
 
     # ---------------- Pod 3: Iran/gold news + macro calendar Ridge ----------
     kept_news = _prepare_abshodeh_news(news_items)
+    kept_ep = np.asarray([int(r["effective_pub_epoch"]) for r in kept_news], dtype=np.int64)
+    max_news_ttl = int(max(NEWS_TTL.values())) if NEWS_TTL else 14400
+    macro_sorted = sorted(macro_events, key=lambda e: safe_int(e.get("event_epoch", 0)))
+    macro_ep = np.asarray([safe_int(e.get("event_epoch", 0)) for e in macro_sorted], dtype=np.int64)
     x3_rows: list[np.ndarray] = []
     news_states: list[dict[str, Any]] = []
     for T in origins:
-        st3 = _abshodeh_news_state_at(kept_news, int(T), macro_events, abshodeh_bars=bars_main)
+        Ti = int(T)
+        if len(kept_ep):
+            n_lo = int(np.searchsorted(kept_ep, Ti - max_news_ttl, side="left"))
+            n_hi = int(np.searchsorted(kept_ep, Ti, side="right"))
+            kept_sub = kept_news[n_lo:n_hi]
+        else:
+            kept_sub = ()
+        if len(macro_ep):
+            m_lo = int(np.searchsorted(macro_ep, Ti - 10 * 86400, side="left"))
+            m_hi = int(np.searchsorted(macro_ep, Ti + 2700, side="right"))
+            macro_sub = macro_sorted[m_lo:m_hi]
+        else:
+            macro_sub = ()
+        st3 = _abshodeh_news_state_at(kept_sub, Ti, macro_sub, abshodeh_bars=bars_main, bars_coll=bar_coll)
         x3_rows.append(st3["feature_vector"])
         news_states.append(st3)
     X3 = np.vstack(x3_rows) if x3_rows else np.zeros((0, len(ABSHODEH_NEWS_FEATURE_NAMES)), dtype=np.float64)
@@ -1954,7 +2085,7 @@ def _fit_abshodeh_state(
         [(int(s.get("active_count", 0)) > 0 or int(s.get("macro_active_count", 0)) > 0) for s in news_states],
         dtype=bool,
     ) if len(news_states) == n else np.zeros(n, dtype=bool)
-    p3_nonneg = (0, 3)
+    p3_nonneg = (0, 1, 2, 3, 8)
     p3_zero = (4, 5, 6, 7, 9, 10, 11)
     p3_models: list[dict[str, Any]] = []
     p3_resid_q10: list[float] = []
@@ -1968,7 +2099,7 @@ def _fit_abshodeh_state(
             fit_mask = valid
         if int(fit_mask.sum()) >= 2 and X3.shape[0] == n:
             mod3 = TabularRidgeModel(
-                alpha=400.0, fit_intercept=False, clip_scale=2.5, zero_row_preserve=True,
+                alpha=100.0, fit_intercept=False, clip_scale=2.5, zero_row_preserve=True,
                 nonneg_indices=p3_nonneg, zero_indices=p3_zero,
             )
             mod3.fit(X3[fit_mask], Y[fit_mask, hi])
@@ -1976,7 +2107,7 @@ def _fit_abshodeh_state(
             resid = Y[fit_mask, hi] - pred3[fit_mask]
         else:
             mod3 = TabularRidgeModel(
-                alpha=400.0, fit_intercept=False, clip_scale=2.5, zero_row_preserve=True,
+                alpha=100.0, fit_intercept=False, clip_scale=2.5, zero_row_preserve=True,
                 nonneg_indices=p3_nonneg, zero_indices=p3_zero,
             )
             mod3.fit(np.zeros((1, X3.shape[1] if X3.ndim == 2 else len(ABSHODEH_NEWS_FEATURE_NAMES))), np.zeros(1))
@@ -2029,19 +2160,24 @@ def _fit_abshodeh_state(
         t_cut = int(origins[b_tr]) if b_tr < n else 0
         oof_mask[b_tr:b_va] = True
         try:
-            g_b = PyTorchSequenceRegressor(
-                backend="gru_attn", seq_channels=SEQ_CHANNELS, tab_dim=int(X1.shape[1]),
-                n_targets=len(gru_hs), seq_len=SEQ_LEN, hidden=20, epochs=8,
-                batch_size=128, seed=44, purge_bars=16, zero_y_mean=True,
-            )
-            g_b.fit(seq1[:tr_end], X1[:tr_end], Y_gru_norm[:tr_end])
-            pq_b = g_b.predict_quantiles(seq1[b_tr:b_va], X1[b_tr:b_va])
-            for j, hi in enumerate(gru_hs):
-                q10b = pq_b[:, j, 0] * vh_gru[b_tr:b_va, j]
-                q50b = pq_b[:, j, 1] * vh_gru[b_tr:b_va, j]
-                q90b = pq_b[:, j, 2] * vh_gru[b_tr:b_va, j]
-                oof_p1[b_tr:b_va, hi] = np.clip(q50b, q10b, q90b)
-                oof_p1_sig[b_tr:b_va, hi] = np.maximum(MIN_SIGMA_BPS, (q90b - q10b) / 2.5631)
+            max_gru_h = max(int(horizons[hi]) for hi in gru_hs) if gru_hs else 60
+            tr_g_mask = (np.arange(b_tr) < tr_end) & ((origins[:b_tr] + max_gru_h * 60) < t_cut)
+            g_idx = np.where(tr_g_mask)[0]
+            if len(g_idx) >= 24:
+                g_b = PyTorchSequenceRegressor(
+                    backend="gru_attn", seq_channels=SEQ_CHANNELS, tab_dim=int(X1.shape[1]),
+                    n_targets=len(gru_hs), seq_len=SEQ_LEN, hidden=20, epochs=8,
+                    batch_size=96, seed=44, purge_bars=16, zero_y_mean=True,
+                    vol_normalized=True,
+                )
+                g_b.fit(seq1[g_idx], X1[g_idx], Y_gru_norm[g_idx])
+                pq_b = g_b.predict_quantiles(seq1[b_tr:b_va], X1[b_tr:b_va])
+                for j, hi in enumerate(gru_hs):
+                    q10b = pq_b[:, j, 0] * vh_gru[b_tr:b_va, j]
+                    q50b = pq_b[:, j, 1] * vh_gru[b_tr:b_va, j]
+                    q90b = pq_b[:, j, 2] * vh_gru[b_tr:b_va, j]
+                    oof_p1[b_tr:b_va, hi] = np.clip(q50b, q10b, q90b)
+                    oof_p1_sig[b_tr:b_va, hi] = np.maximum(MIN_SIGMA_BPS, (q90b - q10b) / 2.5631)
         except Exception:
             pass
         for hi, h in enumerate(horizons):
@@ -2055,10 +2191,17 @@ def _fit_abshodeh_state(
                 y_tr_z = Y[:b_tr, hi][v_tr] / np.maximum(vh_all[:b_tr][v_tr], 1e-6)
                 zlo, zhi = np.percentile(y_tr_z, [1.0, 99.0])
                 zw = np.clip(y_tr_z, zlo, zhi)
-                mb = TabularRidgeModel(alpha=25.0, fit_intercept=False, clip_scale=4.0).fit(D_tr_mr[v_tr], zw)
+                mb = TabularRidgeModel(
+                    alpha=25.0, fit_intercept=False, clip_scale=4.0,
+                    nonneg_indices=(0, 1), zero_indices=(2, 5),
+                ).fit(D_tr_mr[v_tr], zw)
                 z_va = np.clip(mb.predict(D_va_mr), -3.5, 3.5)
                 zres_tr = zw - np.clip(mb.predict(D_tr_mr[v_tr]), -3.5, 3.5)
-                rz_s = max(0.3, float(np.std(zres_tr))) if len(zres_tr) >= 5 else 1.0
+                if len(zres_tr) >= 5:
+                    rz10_b, rz90_b = float(np.quantile(zres_tr, 0.10)), float(np.quantile(zres_tr, 0.90))
+                    rz_s = max(0.3, (rz90_b - rz10_b) / 2.5631)
+                else:
+                    rz_s = 1.0
                 oof_p1[b_tr:b_va, hi] = z_va * vh_all[b_tr:b_va]
                 oof_p1_sig[b_tr:b_va, hi] = np.maximum(MIN_SIGMA_BPS, rz_s * vh_all[b_tr:b_va])
             if int((v_tr & p2_active_mask[:b_tr]).sum()) >= 40 and X2.shape[0] == n:
@@ -2071,19 +2214,27 @@ def _fit_abshodeh_state(
                     slice_p2[va_act] = p_va
                     slice_f = oof_p2_filled[b_tr:b_va, hi]
                     slice_f[va_act] = True
+                tr_act_m = v_tr & p2_active_mask[:b_tr]
+                p_tr2 = m2_b.predict_bps(X2[:b_tr][tr_act_m], vh_all[:b_tr][tr_act_m])
+                zr_tr2 = (Y[:b_tr, hi][tr_act_m] - p_tr2) / np.maximum(vh_all[:b_tr][tr_act_m], 1e-6)
+                if len(zr_tr2) >= 10:
+                    s2_b = max(0.3, (float(np.quantile(zr_tr2, 0.90)) - float(np.quantile(zr_tr2, 0.10))) / 2.5631)
+                    oof_p2_sig[b_tr:b_va, hi] = np.maximum(MIN_SIGMA_BPS, s2_b * vh_all[b_tr:b_va])
             fm3 = v_tr & p3_active_mask[:b_tr]
             if int(fm3.sum()) < 8:
                 fm3 = v_tr
             if int(fm3.sum()) >= 2 and X3.shape[0] == n:
                 m3_b = TabularRidgeModel(
-                    alpha=400.0, fit_intercept=False, clip_scale=2.5, zero_row_preserve=True,
+                    alpha=100.0, fit_intercept=False, clip_scale=2.5, zero_row_preserve=True,
                     nonneg_indices=p3_nonneg, zero_indices=p3_zero,
                 )
                 m3_b.fit(X3[:b_tr][fm3], Y[:b_tr, hi][fm3])
                 oof_p3[b_tr:b_va, hi] = m3_b.predict(X3[b_tr:b_va])
             pr_b_idx = np.where(v_tr)[0]
             if len(pr_b_idx) >= 5:
-                pr_b = _AbshodehPriorEngine().fit(
+                pr_b = _AbshodehPriorEngine(
+                    prior_shrink_weight=120.0 * max(1.0, float(h) / 15.0)
+                ).fit(
                     Y[pr_b_idx, hi],
                     [sessions[j] for j in pr_b_idx],
                     [weekdays[j] for j in pr_b_idx],
@@ -2092,7 +2243,7 @@ def _fit_abshodeh_state(
                 for j in range(b_tr, b_va):
                     po_j = pr_b.predict_one(sessions[j], weekdays[j], weekends[j])
                     oof_p4[j, hi] = po_j["prior_bps"]
-                    oof_p4_sig[j, hi] = max(MIN_SIGMA_BPS, po_j["sigma_bps"])
+                    oof_p4_sig[j, hi] = max(MIN_SIGMA_BPS, pr_b.r_sigma * po_j["vol_mult"])
                     oof_p4_vm[j, hi] = po_j["vol_mult"]
     # Active-tail purged 2-block expanding OOF for Pod 2 when market_store only covers the tail.
     for hi, h in enumerate(horizons):
@@ -2115,10 +2266,11 @@ def _fit_abshodeh_state(
     has_oof = int(oof_mask.sum()) >= 20
     if not has_oof:
         oof_p1 = p1_pred.copy()
+        oof_p2 = p2_pred.copy()
         oof_p3 = p3_pred.copy()
     meta_idx = np.where(oof_mask)[0] if has_oof else np.arange(n)
 
-    # ---------------- Pod 4: pure causal Tehran/Jalali prior (V3.4) ---------
+    # ---------------- Pod 4: pure causal Tehran/Jalali prior (V3.5) ---------
     p4_prior_states: list[dict[str, Any]] = []
     p4_inter_states: list[dict[str, Any]] = []
     p4_resid_q10: list[float] = []
@@ -2131,7 +2283,9 @@ def _fit_abshodeh_state(
     for hi, h in enumerate(horizons):
         valid = np.isfinite(Y[:, hi])
         idx_valid = np.where(valid)[0]
-        prior = _AbshodehPriorEngine().fit(
+        prior = _AbshodehPriorEngine(
+            prior_shrink_weight=120.0 * max(1.0, float(h) / 15.0)
+        ).fit(
             Y[valid, hi] if len(idx_valid) else np.zeros(1),
             [sessions[i] for i in idx_valid] or [OFF],
             [weekdays[i] for i in idx_valid] or [0],
@@ -2144,13 +2298,19 @@ def _fit_abshodeh_state(
         if has_oof:
             pred4 = oof_p4[:, hi].copy()
             oof_v = np.intersect1d(meta_idx, idx_valid)
-            resid = Y[oof_v, hi] - pred4[oof_v] if len(oof_v) else np.asarray([], dtype=np.float64)
+            resid_norm = (
+                (Y[oof_v, hi] - pred4[oof_v]) / np.maximum(p4_vol_mult[oof_v, hi], 0.35)
+                if len(oof_v) else np.asarray([], dtype=np.float64)
+            )
         else:
             pred4 = np.asarray([pouts[i]["prior_bps"] for i in range(n)], dtype=np.float64)
-            resid = Y[valid, hi] - pred4[valid] if int(valid.sum()) else np.asarray([], dtype=np.float64)
-        if len(resid) >= 5:
-            q10, q90 = float(np.quantile(resid, 0.10)), float(np.quantile(resid, 0.90))
-            sig4 = max(MIN_SIGMA_BPS, float(np.std(resid)))
+            resid_norm = (
+                (Y[valid, hi] - pred4[valid]) / np.maximum(p4_vol_mult[valid, hi], 0.35)
+                if int(valid.sum()) else np.asarray([], dtype=np.float64)
+            )
+        if len(resid_norm) >= 5:
+            q10, q90 = float(np.quantile(resid_norm, 0.10)), float(np.quantile(resid_norm, 0.90))
+            sig4 = max(MIN_SIGMA_BPS, float(np.std(resid_norm)))
         else:
             sig4 = max(MIN_SIGMA_BPS, prior.r_sigma)
             q10, q90 = prior.r_q10, prior.r_q90
@@ -2159,9 +2319,13 @@ def _fit_abshodeh_state(
         p4_resid_q10.append(float(q10)); p4_resid_q90.append(float(q90))
         p4_sigma_train.append(float(sig4))
         p4_pred[:, hi] = np.clip(pred4, -3.0 * sig4, 3.0 * sig4)
-        p4_sigma[:, hi] = np.maximum(MIN_SIGMA_BPS, sig4 * p4_vol_mult[:, hi])
+        p4_sigma[:, hi] = np.where(
+            oof_mask & has_oof,
+            np.maximum(MIN_SIGMA_BPS, oof_p4_sig[:, hi]),
+            np.maximum(MIN_SIGMA_BPS, sig4 * p4_vol_mult[:, hi]),
+        )
 
-    # ---------------- Pod 5: B0 Huber combiner + multiplicative scorecard ---
+    # ---------------- Pod 5: B0 Huber combiner + unified causal scorecard ---
     p5_models: list[dict[str, Any]] = []
     p5_conformal: list[dict[str, Any]] = []
     oof_b0_pred = np.zeros((n, k_h), dtype=np.float64)
@@ -2171,54 +2335,39 @@ def _fit_abshodeh_state(
     oof_b0_sig = np.full((n, k_h), MIN_SIGMA_BPS, dtype=np.float64)
     oof_b0_valid = np.zeros((n, k_h), dtype=np.int8)
     p3_sm_arr = np.asarray([safe_float(s.get("sigma_mult"), 1.0) for s in news_states], dtype=np.float64) if len(news_states) == n else np.ones(n, dtype=np.float64)
+    sc_w_all, sc_hw_all = compute_rolling_pod_scorecard_arrays(
+        origins,
+        horizons,
+        (oof_p1, oof_p2, oof_p3, p4_pred),
+        Y,
+        oof_mask if has_oof else np.ones(n, dtype=bool),
+        active_masks=(None, oof_p2_filled if has_oof else p2_active_mask, p3_active_mask, None),
+        half_life_sec=7.0 * 86400.0,
+        mae_window=120,
+        dir_window=200,
+        dir_min_pred_bps=10.0,
+    )
+    abs_b0_zero = (2, 7, 11, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25)
+    abs_b0_exempt = (5, 6, 8, 9, 10, 38, 42)
     for hi, h in enumerate(horizons):
-        h_sec = int(h) * 60
         valid = np.isfinite(Y[:, hi])
         oof_valid_idx = np.intersect1d(meta_idx, np.where(valid)[0])
-        p1_rv_med = float(np.median(p1_sigma[meta_idx, hi])) if len(meta_idx) and n else 15.0
+        p1_rv_med = float(np.median(oof_p1_sig[meta_idx, hi])) if len(meta_idx) and n else 15.0
         p1_rv_med = max(p1_rv_med, MIN_SIGMA_BPS)
         p1_rv_fac = np.clip(oof_p1_sig[:, hi] / p1_rv_med, 0.70, 1.80) if n else np.ones(0)
         ev = np.maximum(MIN_SIGMA_BPS, p4_sigma[:, hi] * np.sqrt(p1_rv_fac) * p3_sm_arr) if n else np.asarray([], dtype=np.float64)
         max_abs = CLAMP_VOL_MULT * ev
-        w_mat = np.full((n, 4), 0.25, dtype=np.float64)
-        hw_mat = np.zeros((n, 4), dtype=np.float64)
-        p_mats = (oof_p1[:, hi], oof_p2[:, hi], oof_p3[:, hi], p4_pred[:, hi])
-        if n > 0 and len(oof_valid_idx) >= 10:
-            tgt_epochs_all = origins + h_sec
-            settled_order = oof_valid_idx[np.argsort(tgt_epochs_all[oof_valid_idx])]
-            settled_tgts = tgt_epochs_all[settled_order]
-            win_30d = 30 * 86400
-            for i in range(n):
-                Ti = int(origins[i])
-                hi_s = int(np.searchsorted(settled_tgts, Ti, side="left"))
-                lo_s = int(np.searchsorted(settled_tgts[:hi_s], Ti - win_30d, side="left"))
-                if hi_s - lo_s < 10:
-                    continue
-                sel_s = settled_order[lo_s:hi_s]
-                y_s = Y[sel_s, hi]
-                inv_m = np.zeros(4, dtype=np.float64)
-                hit_m = np.zeros(4, dtype=np.float64)
-                for pk in range(4):
-                    pm = p_mats[pk][sel_s]
-                    inv_m[pk] = 1.0 / max(float(np.mean(np.abs(pm - y_s))), 1.0)
-                    dm = np.abs(pm) >= 10.0
-                    nd = int(dm.sum())
-                    if nd >= 10:
-                        hr = float(np.mean(np.sign(pm[dm]) == np.sign(y_s[dm])))
-                        shr = (nd * hr + 20.0 * 0.5) / (nd + 20.0)
-                        hit_m[pk] = max(0.0, shr - 0.5)
-                if inv_m.sum() > 1e-9:
-                    w_mat[i] = inv_m / inv_m.sum()
-                if hit_m.sum() > 1e-9:
-                    hw_mat[i] = hit_m / hit_m.sum()
+        w_mat = sc_w_all[:, hi, :]
+        hw_mat = sc_hw_all[:, hi, :]
         rows: list[np.ndarray] = []
         for i in range(n):
             nstate = news_states[i] if i < len(news_states) else {}
+            p3_sig_i = max(MIN_SIGMA_BPS, float(p3_baseline_sigma[hi]) * float(p3_sm_arr[i]))
             pods_i = {
                 "pod1": {"pred_bps": float(oof_p1[i, hi]), "sigma_bps": float(oof_p1_sig[i, hi]),
                          "confidence": float(1.0 - math.exp(-abs(float(oof_p1[i, hi])) / max(MIN_SIGMA_BPS, float(oof_p1_sig[i, hi]))))},
                 "pod2": {"pred_bps": float(oof_p2[i, hi]), "sigma_bps": float(oof_p2_sig[i, hi])},
-                "pod3": {"pred_bps": float(oof_p3[i, hi]), "sigma_bps": float(p3_baseline_sigma[hi]),
+                "pod3": {"pred_bps": float(oof_p3[i, hi]), "sigma_bps": p3_sig_i,
                          "active_count": int(nstate.get("active_count", 0)),
                          "tier_dir": nstate.get("tier_dir", {}),
                          "macro_impulse_bps": safe_float(nstate.get("macro_impulse_bps", 0.0)),
@@ -2234,7 +2383,9 @@ def _fit_abshodeh_state(
         if len(fit5_idx) >= 5 and n:
             m5, cal_idx, p_cal, best_alpha, _oof_alpha_map = select_b0_alpha_oof(
                 X5, Y[:, hi], ev, max_abs, fit5_idx, purge_5,
-                exempt_rare_indices=(5, 6, 8, 9, 10),
+                exempt_rare_indices=abs_b0_exempt,
+                zero_indices=abs_b0_zero,
+                origins=origins, horizon_min=int(h),
             )
             resid_cal = (Y[cal_idx, hi] - p_cal) / np.maximum(ev[cal_idx], MIN_SIGMA_BPS)
             ev_cal = ev[cal_idx]
@@ -2245,12 +2396,21 @@ def _fit_abshodeh_state(
                 q10c, q50c, q90c, sigc = vol_stratified_conformal(
                     resid_cal, ev_cal, vm_cal, oof_b0_pred[cal_idx, hi], ev_cal, vm_cal, normalized=True
                 )
+                q10c = np.clip(q10c, -3.5 * ev_cal, 3.5 * ev_cal)
+                q90c = np.clip(q90c, -3.5 * ev_cal, 3.5 * ev_cal)
+                q50c = np.clip(q50c, q10c, q90c)
+                q10c = np.minimum(q10c, q50c)
+                q90c = np.maximum(q90c, q50c)
                 oof_b0_q10[cal_idx, hi] = q10c
                 oof_b0_q50[cal_idx, hi] = q50c
                 oof_b0_q90[cal_idx, hi] = q90c
-                oof_b0_sig[cal_idx, hi] = sigc
+                oof_b0_sig[cal_idx, hi] = np.maximum(MIN_SIGMA_BPS, (q90c - q10c) / 2.5631)
         else:
-            m5 = B0HuberCombiner(alpha=600.0, epsilon=1.35, vol_norm_target=True, exempt_rare_indices=(5, 6, 8, 9, 10), shrink_intercept=True)
+            m5 = B0HuberCombiner(
+                alpha=600.0, epsilon=1.35, vol_norm_target=True,
+                exempt_rare_indices=abs_b0_exempt, zero_indices=abs_b0_zero,
+                shrink_intercept=True,
+            )
             m5.fit(np.zeros((1, X5.shape[1] if X5.ndim == 2 else 1)), np.zeros(1))
             resid_cal = np.asarray([-1.2816, 1.2816], dtype=np.float64)
             ev_cal = np.asarray([15.0, 15.0], dtype=np.float64)
@@ -2407,7 +2567,7 @@ def _abshodeh_compute_features(T: int, state: Mapping[str, Any],
     vec2, names2, diag2 = _abshodeh_offer_features_at(ctx, T_int, bubble_ctx=bctx)
     kept_news = _prepare_abshodeh_news(norm["news"], T_cut=T_int)
     news_state = _abshodeh_news_state_at(
-        kept_news, T_int, norm["macro"], abshodeh_bars=bars_causal.get(PN_TOM),
+        kept_news, T_int, norm["macro"], abshodeh_bars=bars_causal.get(PN_TOM), bars_coll=bars_causal,
     )
     clock = _abshodeh_clock_features(T_int)
     bub_state = _abshodeh_bubble_at(bars_causal, T_int)
@@ -2749,7 +2909,7 @@ def _predict_abshodeh(
     p3_sigma_mult = safe_float(news_state.get("sigma_mult"), 1.0)
     try:
         sc = CausalPodScorecard(
-            DESK_KEY, desk_db_path=state.get("desk_db") or runtime_db_path,
+            DESK_KEY, desk_db_path=runtime_db_path or state.get("desk_db"),
             desk_conn=desk_conn,
         )
         wv = sc.weight_vectors(T_int, conn=desk_conn)
@@ -2820,9 +2980,25 @@ def _predict_abshodeh(
         b0_numeric[str(h)] = {
             "pred_bps": hp.pred_return_bps, "q10_bps": hp.q10_bps,
             "q50_bps": hp.q50_bps, "q90_bps": hp.q90_bps,
-            "sigma_bps": hp.sigma_bps, "max_abs_bps": 2.0 * sig5,
+            "sigma_bps": hp.sigma_bps, "max_abs_bps": max_abs,
         }
 
+    X1_row = np.asarray(f["X1"], dtype=np.float64)
+    p1_fn = f.get("pod1_feature_names") or ABSHODEH_TECH_FEATURE_NAMES
+    def _x1_val(fname: str) -> float:
+        if X1_row.ndim == 2 and X1_row.shape[0] > 0 and fname in p1_fn:
+            j = p1_fn.index(fname)
+            if j < X1_row.shape[1]:
+                return round(safe_float(X1_row[0, j], 0.0), 3)
+        return 0.0
+    v2_row = np.asarray(f.get("pod2_vec", []), dtype=np.float64).reshape(-1)
+    p2_fn = f.get("pod2_names") or ABSHODEH_OFFER_FEATURE_NAMES
+    def _x2_val(fname: str) -> float:
+        if fname in p2_fn:
+            j = p2_fn.index(fname)
+            if j < len(v2_row):
+                return round(safe_float(v2_row[j], 0.0), 3)
+        return 0.0
     dossier = {
         "clock": {k: sanitize_json(v) for k, v in clock.items()},
         "pod_anchor": {
@@ -2843,11 +3019,22 @@ def _predict_abshodeh(
         "macro_active": int(news_state.get("macro_active_count", 0)),
         "macro_impulse_bps": round(safe_float(news_state.get("macro_impulse_bps"), 0.0), 3),
         "pre_event_shield": int((news_state.get("macro") or {}).get("pre_event_shield", 0)),
+        "ir_auction_active": int((news_state.get("macro") or {}).get("ir_auction_active", 0)),
         "news_sigma_mult": round(float(p3_sigma_mult), 3),
-        "p4_vol_mult": round(float(pod4_vals[0]["vol_mult"]), 4) if pod4_vals else 1.0,
+        "p4_vol_mult": {str(h): round(float(pod4_vals[hi]["vol_mult"]), 4) for hi, h in enumerate(horizons)},
         "p2_active": bool(not bool(f["pod2_diag"].get("stale_offers", False))),
         "pod2_diag": sanitize_json(dict(f.get("pod2_diag") or {})),
         "bubble_level_bps": round(safe_float(f.get("bubble_bps"), 0.0), 3),
+        "bubble_eq24_gap_bps": _x1_val("bubble_eq24_gap_bps"),
+        "bubble_eq72_gap_bps": _x1_val("bubble_eq72_gap_bps"),
+        "bubble_z_24h": _x1_val("bubble_z_24h"),
+        "herat_ret_60m": _x1_val("herat_ret_60m_bps"),
+        "xau_ret_60m": _x1_val("xau_ret_60m_bps"),
+        "offer_flow_imb_300s": _x2_val("flow_imb_300s"),
+        "offer_flow_imb_900s": _x2_val("flow_imb_900s"),
+        "sub1_mid_vs_sub0_bps": _x2_val("sub1_mid_bps_vs_sub0"),
+        "sub2_mid_vs_sub0_bps": _x2_val("sub2_mid_bps_vs_sub0"),
+        "sub4_mid_vs_sub0_bps": _x2_val("sub4_mid_bps_vs_sub0"),
     }
     abshodeh_prompt_extra = (
         "CRITICAL: You are forecasting PURE Abshodeh BUBBLE DELTA in bps "
@@ -2930,6 +3117,7 @@ def _predict_abshodeh(
         desk_key=DESK_KEY, origin_epoch=T_int, split_tag=split, spot_price=spot,
         is_weekend_closed=0, pod_signals=pod_tables,
         desk_brain_signals=desk_rows, predictions=active_preds,
+        b0_predictions=b0_predictions,
         relay_summary=relay,
         meta={
             "llm": {
@@ -2981,11 +3169,12 @@ class AbshodehDeskEngine:
         news_items = _abs_resolve_fit_news(news, news_db, since_epoch, until_epoch)
         macro_events = _abs_resolve_fit_macro(macro, macro_db, since_epoch, until_epoch)
         db_origins, db_spots = _abs_resolve_origins_from_db(desk_db)
+        db_spot_map = {int(o): float(s) for o, s in zip(db_origins, db_spots)}
         bar_main = bar_coll.get(PN_TOM)
         if origins is not None and len(origins) > 0:
             origins_arr = np.sort(np.asarray(origins, dtype=np.int64))
             spots = [
-                db_spots[db_origins.index(int(t))] if int(t) in db_origins
+                db_spot_map[int(t)] if int(t) in db_spot_map
                 else _series_close_at(bar_main, int(t))
                 for t in origins_arr
             ]
@@ -3016,7 +3205,7 @@ class AbshodehDeskEngine:
             )
         ], dtype=np.float64)
         spots_arr = np.where(np.isfinite(spots_arr) & (spots_arr > 0), spots_arr, 0.0)
-        Y = _abs_resolve_outcomes(outcomes, origins_arr, bar_coll, desk_db=desk_db)
+        Y = _abs_resolve_outcomes(outcomes, origins_arr, bar_coll, desk_db=desk_db, until_epoch=until_epoch)
         state = _fit_abshodeh_state(
             origins_arr, spots_arr, Y, bar_coll, offer_coll, news_items,
             macro_events, desk_db=str(desk_db) if desk_db is not None else None,
