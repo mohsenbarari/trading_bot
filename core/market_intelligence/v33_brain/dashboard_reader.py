@@ -1323,6 +1323,23 @@ def render_v33_quad_charts_section(
         '<span class="v33-legend-clock">🕒 ساعت رسمی تهران (شمسی · UTC+۳:۳۰)</span>'
         "</div>"
     )
+    inspector = (
+        '<div class="v33-quad-inspector" id="v33-quad-inspector" aria-live="polite">'
+        '<span class="v33-insp-time" data-v33-insp="time">🕒 آخرین داده</span>'
+        '<span class="v33-insp-mode" data-v33-insp="mode">نمای زنده</span>'
+        '<div class="v33-insp-metrics">'
+        '<span class="v33-insp-chip"><i class="v33-insp-dot" style="background:#10b981"></i>'
+        '<span>هرات</span><strong data-v33-insp="herat">—</strong></span>'
+        '<span class="v33-insp-chip"><i class="v33-insp-dot" style="background:#f59e0b"></i>'
+        '<span>اونس</span><strong data-v33-insp="xau">—</strong></span>'
+        '<span class="v33-insp-chip"><i class="v33-insp-dot" style="background:#a78bfa"></i>'
+        '<span>حباب</span><strong data-v33-insp="bubble">—</strong></span>'
+        '<span class="v33-insp-chip"><i class="v33-insp-dot" style="background:#38bdf8"></i>'
+        '<span>آب‌شده</span><strong data-v33-insp="master">—</strong></span>'
+        '</div>'
+        '<span class="v33-insp-detail" data-v33-insp="detail">—</span>'
+        '</div>'
+    )
     footer = (
         '<div class="v33-quad-foot">'
         "نشانگر زندهٔ هر پنل: صعودی ↑ / نزولی ↓ / صبر ⏸ / تعطیل آخر هفته. "
@@ -1341,7 +1358,7 @@ def render_v33_quad_charts_section(
         f'data-v33-quad-bubble-unit="{bubble_unit}">'
         f"{header}{toolbar}{legend}"
         f'<div class="v33-quad-grid" id="v33-quad-charts-grid">{cards_html}</div>'
-        f"{footer}"
+        f"{inspector}{footer}"
         "</section>"
     )
 
@@ -1878,6 +1895,13 @@ def build_v33_pod_scenarios_json(
 
 
 V33_DASHBOARD_CSS = """
+.mg-root header,
+.bs-v33-desk header,
+.bs-v33-pod header {
+  margin: 0; padding: 0; background: transparent; border: 0;
+  box-shadow: none; border-radius: 0; backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
 .mg-root .mg-transition-grid {
   display: grid;
   gap: 10px;
@@ -2022,33 +2046,45 @@ V33_QUAD_CHARTS_CSS = """
   width: min(100vw - 16px, 2400px); margin: 8px auto 24px;
 }
 body.v33-quad-fs-open { overflow: hidden; }
+.v33-quad-charts header,
+.v33-quad-head,
+.v33-quad-card-head {
+  margin: 0; padding: 0; background: transparent; border: 0;
+  box-shadow: none; border-radius: 0; backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
 .v33-quad-charts {
-  display: flex; flex-direction: column; gap: 6px; direction: rtl; margin: 10px 0;
-  padding: 10px 12px; width: 100%; height: calc(100vh - 24px); min-height: 780px;
+  display: flex; flex-direction: column; gap: 8px; direction: rtl; margin: 10px 0;
+  padding: 12px 14px; width: 100%; height: auto; min-height: 0; overflow: visible;
   border-radius: 16px;
-  background: linear-gradient(180deg, #0c1426 0%, #070d1b 100%);
-  border: 1px solid rgba(56, 189, 248, 0.28);
-  box-shadow: 0 18px 48px rgba(2, 6, 23, 0.55); color: #f8fafc;
+  background: linear-gradient(180deg, #0d162a 0%, #060c18 100%);
+  border: 1px solid rgba(56, 189, 248, 0.30);
+  box-shadow: 0 20px 50px rgba(2, 6, 23, 0.60), inset 0 1px 0 rgba(148, 163, 184, 0.08);
+  color: #f8fafc;
+  font-variant-numeric: tabular-nums;
 }
 .v33-quad-charts:fullscreen,
 .v33-quad-charts:-webkit-full-screen,
 .v33-quad-charts.is-v33-fullscreen {
-  position: fixed; inset: 0; width: 100vw; height: 100vh;
+  position: fixed; inset: 0; width: 100vw; height: 100vh; height: 100dvh;
   max-width: none; min-height: 0; margin: 0; border-radius: 0;
-  z-index: 9999; padding: 8px 10px; background: #070d1b; border: 0;
+  overflow-y: auto; overscroll-behavior: contain;
+  z-index: 9999; padding: 8px 10px; background: #060c18; border: 0;
+  box-shadow: none;
 }
 .v33-quad-head {
   display: flex; flex-wrap: wrap; justify-content: space-between;
-  align-items: center; gap: 8px; flex: 0 0 auto;
+  align-items: center; gap: 8px 12px; flex: 0 0 auto;
+  padding: 0 0 8px; border-bottom: 1px solid rgba(148, 163, 184, 0.16);
 }
 .v33-quad-kicker {
-  display: block; font-size: 11px; font-weight: 700; color: #7dd3fc;
+  display: block; font-size: 11px; font-weight: 700; color: #7dd3fc; letter-spacing: 0.01em;
 }
-.v33-quad-title { margin: 1px 0 0; font-size: 14px; }
+.v33-quad-title { margin: 2px 0 0; font-size: 15px; font-weight: 800; color: #f8fafc; }
 .v33-quad-head-actions {
   display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
 }
-.v33-quad-status { font-size: 11px; color: #94a3b8; }
+.v33-quad-status { font-size: 11px; color: #cbd5e1; }
 .v33-quad-version-badge {
   display: inline-flex; align-items: center; gap: 4px;
   padding: 3px 10px; border-radius: 999px; font-size: 11px; font-weight: 700;
@@ -2056,15 +2092,16 @@ body.v33-quad-fs-open { overflow: hidden; }
   background: rgba(16, 185, 129, 0.16); color: #6ee7b7;
 }
 .v33-quad-btn {
-  font-family: inherit; font-size: 11px; padding: 4px 10px;
+  font-family: inherit; font-size: 11px; padding: 4px 11px;
   border-radius: 999px; border: 1px solid rgba(148, 163, 184, 0.35);
-  background: rgba(15, 23, 42, 0.8); color: #e2e8f0; cursor: pointer;
-  transition: border-color 0.15s ease, background 0.15s ease;
+  background: rgba(15, 23, 42, 0.85); color: #e2e8f0; cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
 }
-.v33-quad-btn:hover { border-color: rgba(56, 189, 248, 0.65); }
+.v33-quad-btn:hover { border-color: rgba(56, 189, 248, 0.72); color: #f8fafc; }
+.v33-quad-btn:focus-visible { outline: 2px solid #38bdf8; outline-offset: 2px; }
 .v33-quad-btn.is-active {
-  border-color: rgba(56, 189, 248, 0.82);
-  background: rgba(56, 189, 248, 0.20); color: #e0f2fe; font-weight: 700;
+  border-color: rgba(56, 189, 248, 0.88);
+  background: rgba(56, 189, 248, 0.22); color: #f0f9ff; font-weight: 700;
 }
 .v33-quad-fullscreen {
   border-color: rgba(56, 189, 248, 0.55);
@@ -2075,29 +2112,29 @@ body.v33-quad-fs-open { overflow: hidden; }
   background: rgba(244, 63, 94, 0.18); color: #fecdd3;
 }
 .v33-quad-refresh {
-  border-color: rgba(245, 158, 11, 0.5);
+  border-color: rgba(245, 158, 11, 0.52);
   background: rgba(245, 158, 11, 0.16); color: #fde68a;
 }
 .v33-quad-toolbar {
   display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center;
-  padding: 6px 10px; border-radius: 12px; flex: 0 0 auto;
-  background: rgba(11, 19, 41, 0.72);
-  border: 1px solid rgba(148, 163, 184, 0.18);
+  padding: 7px 12px; border-radius: 12px; flex: 0 0 auto;
+  background: rgba(11, 19, 41, 0.82);
+  border: 1px solid rgba(148, 163, 184, 0.20);
 }
 .v33-quad-group {
   display: flex; flex-wrap: wrap; gap: 5px; align-items: center;
 }
-.v33-quad-group-label { font-size: 11px; color: #94a3b8; }
+.v33-quad-group-label { font-size: 11px; color: #cbd5e1; font-weight: 600; }
 .v33-quad-toggle {
-  display: inline-flex; align-items: center; gap: 4px;
-  font-size: 11px; color: #cbd5e1; cursor: pointer;
+  display: inline-flex; align-items: center; gap: 5px;
+  font-size: 11px; color: #e2e8f0; cursor: pointer;
 }
 .v33-quad-legend {
   display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center;
-  padding: 4px 10px; border-radius: 10px; flex: 0 0 auto;
-  background: rgba(15, 23, 42, 0.55);
-  border: 1px solid rgba(148, 163, 184, 0.14);
-  font-size: 10.5px; color: #cbd5e1;
+  padding: 5px 12px; border-radius: 10px; flex: 0 0 auto;
+  background: rgba(15, 23, 42, 0.66);
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  font-size: 10.5px; color: #e2e8f0;
 }
 .v33-legend-item { display: inline-flex; align-items: center; gap: 6px; }
 .v33-legend-clock { margin-inline-start: auto; color: #7dd3fc; font-weight: 700; }
@@ -2109,27 +2146,44 @@ body.v33-quad-fs-open { overflow: hidden; }
 .v33-quad-grid,
 #v33-quad-charts-grid {
   display: flex; flex-direction: column; gap: 0; flex: 1 1 auto; min-height: 0;
-  border-radius: 14px; overflow: hidden; background: #070d1b;
+  border-radius: 14px; overflow: clip; background: #060c18;
   border: 1px solid rgba(56, 189, 248, 0.34);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
 }
 .v33-quad-charts.is-crosshair #v33-quad-charts-grid {
-  border-color: rgba(56, 189, 248, 0.65);
+  border-color: rgba(56, 189, 248, 0.68);
 }
 .v33-quad-card {
-  display: flex; flex-direction: column; flex: 1 1 0; min-height: 145px;
+  display: flex; flex-direction: column; flex: 0 0 auto; min-height: 0;
   padding: 0; gap: 0; border-radius: 0; border: 0;
-  border-bottom: 1px solid rgba(148, 163, 184, 0.20);
-  background: #070d1b; min-width: 0;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.22);
+  background: #060c18; min-width: 0;
+  contain: layout style;
 }
 .v33-quad-card[data-v33-quad-card="master_price"] {
-  flex: 1.32 1 0; min-height: 185px; border-bottom: 0;
+  border-bottom: 0;
+}
+.v33-quad-charts:fullscreen .v33-quad-card,
+.v33-quad-charts:-webkit-full-screen .v33-quad-card,
+.v33-quad-charts.is-v33-fullscreen .v33-quad-card {
+  flex: 1 1 0; min-height: 125px;
+}
+.v33-quad-charts:fullscreen .v33-quad-card[data-v33-quad-card="master_price"],
+.v33-quad-charts:-webkit-full-screen .v33-quad-card[data-v33-quad-card="master_price"],
+.v33-quad-charts.is-v33-fullscreen .v33-quad-card[data-v33-quad-card="master_price"] {
+  flex: 1.32 1 0; min-height: 165px;
 }
 .v33-quad-pane-bar {
   display: flex; flex-wrap: wrap; align-items: center;
-  justify-content: space-between; gap: 4px 12px; flex: 0 0 auto;
-  padding: 4px 10px; background: rgba(13, 21, 38, 0.92);
-  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+  justify-content: space-between; gap: 6px 12px; flex: 0 0 auto;
+  padding: 6px 12px;
+  background: linear-gradient(90deg, rgba(15, 23, 42, 0.96), rgba(11, 19, 38, 0.92));
+  border-bottom: 1px solid rgba(148, 163, 184, 0.16);
   border-inline-start: 3px solid #38bdf8;
+  transition: background 0.15s ease;
+}
+.v33-quad-card.is-hovered .v33-quad-pane-bar {
+  background: linear-gradient(90deg, rgba(22, 36, 66, 0.98), rgba(15, 26, 52, 0.96));
 }
 .v33-quad-card[data-v33-quad-card="herat_usd"] .v33-quad-pane-bar { border-inline-start-color: #10b981; }
 .v33-quad-card[data-v33-quad-card="xau_ounce"] .v33-quad-pane-bar { border-inline-start-color: #f59e0b; }
@@ -2137,68 +2191,138 @@ body.v33-quad-fs-open { overflow: hidden; }
 .v33-quad-card[data-v33-quad-card="master_price"] .v33-quad-pane-bar { border-inline-start-color: #38bdf8; }
 .v33-quad-card-head {
   display: flex; flex-wrap: wrap; justify-content: flex-start;
-  align-items: center; gap: 8px;
+  align-items: center; gap: 4px 10px; min-width: 0;
+}
+.v33-quad-card-head > div {
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; min-width: 0;
 }
 .v33-quad-card-kicker {
-  display: inline-block; font-size: 10px; color: #7dd3fc; margin-inline-end: 6px; font-weight: 700;
+  display: inline-block; font-size: 10.5px; color: #7dd3fc; font-weight: 700;
 }
 .v33-quad-card-title {
-  display: inline-block; margin: 0; font-size: 12px; color: #f8fafc; font-weight: 700;
+  display: inline-block; margin: 0; font-size: 12.5px; color: #f8fafc; font-weight: 800;
 }
 .v33-quad-card-sub {
-  display: inline-block; font-size: 10px; color: #94a3b8; margin-inline-start: 6px;
+  display: inline-block; font-size: 10.5px; color: #cbd5e1;
 }
 .v33-quad-badge {
   display: inline-flex; align-items: center; gap: 4px;
-  padding: 2px 8px; border-radius: 999px; font-size: 10px; font-weight: 800;
+  padding: 2px 9px; border-radius: 999px; font-size: 10.5px; font-weight: 800;
   border: 1px solid rgba(148, 163, 184, 0.35);
-  background: rgba(15, 23, 42, 0.75); color: #cbd5e1; white-space: nowrap;
+  background: rgba(15, 23, 42, 0.80); color: #e2e8f0; white-space: nowrap;
 }
 .v33-quad-badge.is-up {
-  color: #34d399; border-color: rgba(52, 211, 153, 0.5);
-  background: rgba(16, 185, 129, 0.14);
+  color: #34d399; border-color: rgba(52, 211, 153, 0.55);
+  background: rgba(16, 185, 129, 0.16);
 }
 .v33-quad-badge.is-down {
-  color: #fb7185; border-color: rgba(251, 113, 133, 0.5);
-  background: rgba(244, 63, 94, 0.14);
+  color: #fb7185; border-color: rgba(251, 113, 133, 0.55);
+  background: rgba(244, 63, 94, 0.16);
 }
 .v33-quad-badge.is-abstain {
-  color: #fcd34d; border-color: rgba(252, 211, 77, 0.5);
-  background: rgba(245, 158, 11, 0.14);
+  color: #fcd34d; border-color: rgba(252, 211, 77, 0.55);
+  background: rgba(245, 158, 11, 0.16);
 }
 .v33-quad-badge.is-closed {
-  color: #fca5a5; border-color: rgba(244, 63, 94, 0.45);
-  background: rgba(244, 63, 94, 0.14);
+  color: #fca5a5; border-color: rgba(244, 63, 94, 0.48);
+  background: rgba(244, 63, 94, 0.16);
 }
 .v33-quad-hud {
-  display: flex; flex-wrap: wrap; gap: 4px 12px;
-  font-size: 11px; color: #94a3b8;
+  display: flex; flex-wrap: wrap; gap: 4px 6px;
+  font-size: 11px; color: #cbd5e1; align-items: center;
+  font-variant-numeric: tabular-nums;
 }
-.v33-quad-hud-item { display: inline-flex; align-items: center; gap: 4px; }
+.v33-quad-hud-item {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 2px 7px; border-radius: 7px;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid rgba(148, 163, 184, 0.16);
+}
 .v33-quad-hud strong { color: #f8fafc; font-weight: 700; }
-.v33-quad-hud-h { font-size: 10px; color: #fbbf24; }
+.v33-quad-hud-h { font-size: 10px; color: #fbbf24; font-weight: 700; }
 .v33-quad-delta { font-size: 10px; font-weight: 700; padding: 0 4px; border-radius: 4px; }
-.v33-quad-delta.is-pos { color: #34d399; background: rgba(16, 185, 129, 0.12); }
-.v33-quad-delta.is-neg { color: #fb7185; background: rgba(244, 63, 94, 0.12); }
-.v33-quad-delta.is-flat { color: #94a3b8; }
+.v33-quad-delta.is-pos { color: #34d399; background: rgba(16, 185, 129, 0.14); }
+.v33-quad-delta.is-neg { color: #fb7185; background: rgba(244, 63, 94, 0.14); }
+.v33-quad-delta.is-flat { color: #cbd5e1; }
 .v33-quad-canvas-wrap {
-  position: relative; flex: 1 1 auto; min-height: 110px;
-  border-radius: 0; border: 0; overflow: hidden; background: #070d1b;
+  position: relative; flex: 1 1 auto; min-height: 110px; height: 175px;
+  border-radius: 0; border: 0; overflow: clip; background: #060c18;
+}
+.v33-quad-card[data-v33-quad-card="master_price"] .v33-quad-canvas-wrap {
+  height: 225px;
+}
+.v33-quad-charts:fullscreen .v33-quad-canvas-wrap,
+.v33-quad-charts:-webkit-full-screen .v33-quad-canvas-wrap,
+.v33-quad-charts.is-v33-fullscreen .v33-quad-canvas-wrap {
+  height: auto; min-height: 110px;
 }
 .v33-quad-canvas {
-  display: block; width: 100%; height: 100%; touch-action: pan-y;
+  display: block; width: 100%; height: 100%; touch-action: pan-y; cursor: crosshair;
 }
-.v33-quad-foot { font-size: 11px; color: #94a3b8; flex: 0 0 auto; }
+.v33-quad-inspector {
+  flex: 0 0 auto; display: flex; flex-wrap: wrap; align-items: center;
+  gap: 6px 12px; padding: 8px 12px; border-radius: 12px;
+  background: rgba(11, 19, 41, 0.92);
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  font-size: 11.5px; color: #e2e8f0;
+  font-variant-numeric: tabular-nums;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.v33-quad-inspector.is-active {
+  border-color: rgba(56, 189, 248, 0.65);
+  background: rgba(13, 25, 52, 0.96);
+}
+.v33-insp-time {
+  font-weight: 800; color: #f8fafc; white-space: nowrap;
+}
+.v33-insp-mode {
+  display: inline-flex; align-items: center; padding: 2px 8px;
+  border-radius: 999px; font-size: 10.5px; font-weight: 700;
+  background: rgba(16, 185, 129, 0.14); color: #6ee7b7;
+  border: 1px solid rgba(16, 185, 129, 0.40); white-space: nowrap;
+}
+.v33-insp-mode.is-hist {
+  background: rgba(56, 189, 248, 0.14); color: #7dd3fc;
+  border-color: rgba(56, 189, 248, 0.42);
+}
+.v33-insp-mode.is-fc {
+  background: rgba(245, 158, 11, 0.16); color: #fde68a;
+  border-color: rgba(245, 158, 11, 0.48);
+}
+.v33-insp-metrics {
+  display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center;
+}
+.v33-insp-chip {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 2px 8px; border-radius: 8px;
+  background: rgba(15, 23, 42, 0.80);
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  color: #cbd5e1; white-space: nowrap;
+}
+.v33-insp-chip strong { color: #f8fafc; font-weight: 700; }
+.v33-insp-dot {
+  display: inline-block; width: 7px; height: 7px; border-radius: 50%; flex: 0 0 auto;
+}
+.v33-insp-detail {
+  margin-inline-start: auto; color: #fde68a; font-size: 11px; font-weight: 600;
+}
+.v33-quad-foot { font-size: 11px; color: #cbd5e1; flex: 0 0 auto; line-height: 1.7; }
 @media (max-width: 900px) {
+  .v33-quad-charts header,
+  .v33-quad-head,
+  .v33-quad-card-head {
+    flex-direction: row; align-items: center;
+  }
   .v33-quad-charts:not(.is-v33-fullscreen) { height: auto; min-height: 0; }
   .v33-quad-charts:not(.is-v33-fullscreen) .v33-quad-card {
     flex: 0 0 auto; min-height: 0;
   }
   .v33-quad-charts:not(.is-v33-fullscreen) .v33-quad-canvas-wrap {
-    min-height: 195px; height: 195px;
+    min-height: 190px; height: 190px;
   }
   .v33-quad-card-sub { display: none; }
   .v33-legend-clock { margin-inline-start: 0; }
+  .v33-insp-detail { margin-inline-start: 0; width: 100%; }
 }
 .mg-v33-charts-cta {
   display: inline-flex; align-items: center; gap: 4px;
@@ -2328,7 +2452,7 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
     }
   };
   var COLORS = {
-    bg: "#070d1b",
+    bg: "#060c18",
     grid: "rgba(148, 163, 184, 0.11)",
     axis: "#94a3b8",
     axisDay: "#e2e8f0",
@@ -2352,7 +2476,7 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
     flat: "#fcd34d",
     crosshair: "rgba(226, 232, 240, 0.72)",
     crosshairText: "#e2e8f0",
-    pillInk: "#070d1b"
+    pillInk: "#060c18"
   };
   var state = {
     booted: false,
@@ -2606,11 +2730,11 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
     return { ctx: ctx, width: cssWidth, height: cssHeight };
   }
 
-  function geometry(width, height, isBottom) {
-    var plotL = 10;
-    var plotR = Math.max(plotL + 60, width - 92);
-    var plotT = 8;
-    var plotB = Math.max(plotT + 36, height - (isBottom ? 28 : 6));
+  function geometry(width, height, isBottom, isTop) {
+    var plotL = 12;
+    var plotR = Math.max(plotL + 60, width - 98);
+    var plotT = isTop ? 26 : 12;
+    var plotB = Math.max(plotT + 36, height - (isBottom ? 36 : 8));
     return {
       plotL: plotL, plotR: plotR, plotT: plotT, plotB: plotB,
       plotW: plotR - plotL, plotH: plotB - plotT, width: width
@@ -2891,16 +3015,21 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
     return dA <= dB ? candA : candB;
   }
 
-  function drawAxisPill(ctx, x, y, width, text, bgColor, textColor) {
-    var h = 16;
+  function drawAxisPill(ctx, x, y, width, text, bgColor, textColor, borderColor, pillHeight) {
+    var h = pillHeight || 17;
     var halfH = h / 2;
     ctx.save();
     ctx.fillStyle = bgColor;
     ctx.beginPath();
-    ctx.roundRect ? ctx.roundRect(x, y - halfH, width, h, 4) : ctx.rect(x, y - halfH, width, h);
+    ctx.roundRect ? ctx.roundRect(x, y - halfH, width, h, 5) : ctx.rect(x, y - halfH, width, h);
     ctx.fill();
+    if (borderColor) {
+      ctx.strokeStyle = borderColor;
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
     ctx.fillStyle = textColor;
-    ctx.font = "bold 10px Tahoma, sans-serif";
+    ctx.font = "bold 10px Vazirmatn, Tahoma, sans-serif";
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
     ctx.fillText(text, x + width / 2, y + 0.5);
@@ -2938,12 +3067,12 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
     ctx.clearRect(0, 0, width, height);
     ctx.fillStyle = COLORS.bg;
     ctx.fillRect(0, 0, width, height);
-    var geo = geometry(width, height, isBottom);
+    var geo = geometry(width, height, isBottom, isTop);
     var prep = getPreparedPanel(panel, state.showBand);
     var bounds = prep ? prep.bounds : null;
     if (!panel || !prep || !bounds || !range) {
       ctx.fillStyle = COLORS.muted;
-      ctx.font = "12px Tahoma, sans-serif";
+      ctx.font = "12px Vazirmatn, Tahoma, sans-serif";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
       ctx.fillText("دادهٔ کافی برای این پنل در دسترس نیست", width / 2, height / 2);
@@ -2988,10 +3117,10 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
       ctx.fillRect(lay.nowX, geo.plotT, Math.max(0, geo.plotR - lay.nowX), geo.plotH);
       if (isTop) {
         ctx.fillStyle = COLORS.nowText;
-        ctx.font = "bold 10px Tahoma, sans-serif";
+        ctx.font = "bold 10.5px Vazirmatn, Tahoma, sans-serif";
         ctx.textAlign = "center";
         ctx.textBaseline = "top";
-        ctx.fillText("منطقهٔ پیش‌بینی آینده", lay.nowX + lay.fcW / 2, geo.plotT + 3);
+        ctx.fillText("منطقهٔ پیش‌بینی آینده", lay.nowX + lay.fcW / 2, Math.max(5, geo.plotT - 19));
       }
     }
 
@@ -2999,7 +3128,7 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
     ctx.save();
     ctx.strokeStyle = COLORS.grid;
     ctx.lineWidth = 1;
-    ctx.font = "10px Tahoma, sans-serif";
+    ctx.font = "10px Vazirmatn, Tahoma, sans-serif";
     var yTicks = niceTicks(bounds.min, bounds.max, 4);
     for (i = 0; i < yTicks.length; i++) {
       var yv = yTicks[i];
@@ -3032,11 +3161,11 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
       if (isBottom) {
         var label = showDay ? fmtShamsiShort(xv) : fmtTehranClock(xv);
         ctx.fillStyle = showDay ? COLORS.axisDay : COLORS.axis;
-        ctx.font = showDay ? "bold 10px Tahoma, sans-serif" : "10px Tahoma, sans-serif";
+        ctx.font = showDay ? "bold 10.5px Vazirmatn, Tahoma, sans-serif" : "10px Vazirmatn, Tahoma, sans-serif";
         ctx.textAlign = "center";
         ctx.textBaseline = "top";
-        var labelX = Math.min(Math.max(xx, geo.plotL + 26), lay.nowX - 24);
-        ctx.fillText(label, labelX, geo.plotB + 6);
+        var labelX = Math.min(Math.max(xx, geo.plotL + 28), lay.nowX - 24);
+        ctx.fillText(label, labelX, geo.plotB + 10);
       }
     }
 
@@ -3053,13 +3182,13 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
       ctx.lineTo(fcx, geo.plotB);
       ctx.stroke();
       ctx.restore();
-      if (isBottom && Math.abs(fcx - lastFcLblX) >= 24) {
+      if (isBottom && Math.abs(fcx - lastFcLblX) >= 26) {
         lastFcLblX = fcx;
         ctx.fillStyle = COLORS.nowText;
-        ctx.font = "bold 9.5px Tahoma, sans-serif";
+        ctx.font = "bold 10px Vazirmatn, Tahoma, sans-serif";
         ctx.textAlign = Math.abs(fcx - geo.plotR) < 16 ? "right" : "center";
         ctx.textBaseline = "top";
-        ctx.fillText("+" + horizonShortFa(fcp.h_min), fcx, geo.plotB + 6);
+        ctx.fillText("+" + horizonShortFa(fcp.h_min), fcx, geo.plotB + 10);
       }
     }
 
@@ -3087,15 +3216,15 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
       ctx.stroke();
       ctx.restore();
       if (isTop) {
-        drawAxisPill(ctx, lay.nowX - 30, geo.plotT + 10, 60, "الان " + fmtTehranClock(nowEpoch), "#f59e0b", COLORS.pillInk);
+        drawAxisPill(ctx, lay.nowX - 36, 13, 72, "الان " + fmtTehranClock(nowEpoch), "#f59e0b", COLORS.pillInk, null, 18);
       }
       if (isBottom) {
         ctx.save();
         ctx.fillStyle = COLORS.nowText;
-        ctx.font = "bold 10px Tahoma, sans-serif";
+        ctx.font = "bold 10.5px Vazirmatn, Tahoma, sans-serif";
         ctx.textAlign = "center";
         ctx.textBaseline = "top";
-        ctx.fillText("الان", lay.nowX, geo.plotB + 6);
+        ctx.fillText("الان", lay.nowX, geo.plotB + 10);
         ctx.restore();
       }
     }
@@ -3113,12 +3242,13 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
       ctx.moveTo(geo.plotL, zeroY);
       ctx.lineTo(geo.plotR, zeroY);
       ctx.stroke();
+      var zeroLabel = "خط تعادل صفر حباب";
+      ctx.font = "bold 10px Vazirmatn, Tahoma, sans-serif";
+      var zW = Math.ceil(ctx.measureText(zeroLabel).width) + 14;
+      var zX = Math.max(geo.plotL + 4, geo.plotR - zW - 6);
+      var zY = Math.max(geo.plotT + 10, Math.min(geo.plotB - 10, zeroY - 12));
       ctx.restore();
-      ctx.fillStyle = COLORS.zeroText;
-      ctx.font = "10px Tahoma, sans-serif";
-      ctx.textAlign = "right";
-      ctx.textBaseline = "bottom";
-      ctx.fillText("خط تعادل صفر حباب", geo.plotR - 6, zeroY - 3);
+      drawAxisPill(ctx, zX, zY, zW, zeroLabel, "rgba(15, 23, 42, 0.88)", COLORS.zeroText, "rgba(226, 232, 240, 0.35)", 17);
     }
 
     /* q10..q90 uncertainty band (history + smooth forward fan from live spot). */
@@ -3380,7 +3510,7 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
       drawAxisPill(ctx, pillX, fcPillY, pillW, fmtCompact(panel, selectedFc.v, false), "#f59e0b", COLORS.pillInk);
     }
 
-    /* Synchronized crosshair + floating detail card on hovered pane. */
+    /* Synchronized crosshair (no overlapping floating box — details live in bottom inspector). */
     var hoverEpoch = numeric(state.hoverEpoch);
     if (hoverEpoch !== null && hoverEpoch >= range.min && hoverEpoch <= range.max) {
       var crossX = xOf(hoverEpoch, range, geo);
@@ -3398,69 +3528,56 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
         ? nearestByT(fcPoints, hoverEpoch)
         : nearestByT(actualPoints, hoverEpoch);
       if (snapTarget) {
+        var stX = xOf(snapTarget.t, range, geo);
+        var stY = yOf(snapTarget.v, bounds, geo);
+        var stColor = inFcZone ? COLORS.forecast : theme.line;
+        if (spec.key === state.hoverPanelKey) {
+          ctx.save();
+          ctx.setLineDash([3, 4]);
+          ctx.strokeStyle = "rgba(148, 163, 184, 0.45)";
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(geo.plotL, stY);
+          ctx.lineTo(geo.plotR, stY);
+          ctx.stroke();
+          ctx.restore();
+        }
         ctx.save();
-        ctx.fillStyle = inFcZone ? COLORS.forecast : theme.line;
+        ctx.fillStyle = stColor;
+        ctx.globalAlpha = 0.24;
+        ctx.beginPath();
+        ctx.arc(stX, stY, 8.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+
+        ctx.save();
+        ctx.fillStyle = stColor;
         ctx.strokeStyle = COLORS.bg;
         ctx.lineWidth = 1.6;
         ctx.beginPath();
-        ctx.arc(xOf(snapTarget.t, range, geo), yOf(snapTarget.v, bounds, geo), 3.8, 0, Math.PI * 2);
+        ctx.arc(stX, stY, 4.0, 0, Math.PI * 2);
         ctx.fill();
         ctx.stroke();
         ctx.restore();
+
+        if (spec.key === state.hoverPanelKey) {
+          var hPillY = Math.max(geo.plotT + 9, Math.min(geo.plotB - 9, stY));
+          drawAxisPill(
+            ctx, pillX, hPillY, pillW,
+            fmtCompact(panel, snapTarget.v, false),
+            inFcZone ? "#f59e0b" : "#0ea5e9",
+            COLORS.pillInk, "#f8fafc", 18
+          );
+        }
       }
-      if (isTop || isBottom) {
+      if (isBottom) {
         var hoverTimeText = fmtShamsiDateTime(hoverEpoch);
-        var lblW = 94;
-        var pillLeft = Math.max(geo.plotL, Math.min(geo.plotR - lblW, crossX - lblW / 2));
-        if (isBottom) {
-          drawAxisPill(ctx, pillLeft, geo.plotB + 12, lblW, hoverTimeText, "#1e293b", "#f8fafc");
-        } else {
-          drawAxisPill(ctx, pillLeft, geo.plotT + 10, lblW, hoverTimeText, "#1e293b", "#f8fafc");
-        }
-      }
-      if (spec.key === state.hoverPanelKey) {
-        var lines = [];
-        if (inFcZone && snapTarget) {
-          var liveVal = prep.latestActual;
-          var diff = liveVal !== null ? (snapTarget.v - liveVal) : null;
-          lines.push("افق +" + horizonShortFa(snapTarget.h_min) + " · " + fmtShamsiDateTime(snapTarget.t));
-          lines.push("هدف: " + fmtValue(panel, snapTarget.v, false) + (diff !== null ? " (" + fmtCompact(panel, diff, true) + ")" : ""));
-          lines.push("بازه ۸۰٪: " + fmtCompact(panel, snapTarget.q10, false) + " تا " + fmtCompact(panel, snapTarget.q90, false) + " · " + dirFaLabel(snapTarget.dir));
-        } else {
-          var nAct = nearestByT(actualPoints, hoverEpoch);
-          var nPred = nearestByT(prep.predPoints, hoverEpoch);
-          var aVal = nAct ? nAct.v : null;
-          var pVal = nPred ? nPred.pred : null;
-          lines.push(fmtShamsiFull(hoverEpoch));
-          lines.push("واقعی: " + fmtValue(panel, aVal, false));
-          lines.push("پیش‌بینی: " + fmtValue(panel, pVal, false) + (aVal !== null && pVal !== null ? " | خطا: " + fmtCompact(panel, aVal - pVal, true) : ""));
-        }
         ctx.save();
-        ctx.font = "10.5px Tahoma, sans-serif";
-        var maxTw = 0;
-        for (i = 0; i < lines.length; i++) {
-          var tw = ctx.measureText(lines[i]).width;
-          if (tw > maxTw) maxTw = tw;
-        }
-        var boxW = Math.min(geo.plotW - 16, Math.max(150, Math.round(maxTw + 18)));
-        var boxH = lines.length * 16 + 10;
-        var boxX = crossX > geo.plotL + geo.plotW * 0.55 ? geo.plotL + 8 : Math.max(geo.plotL + 8, geo.plotR - boxW - 8);
-        var boxY = geo.plotT + (isTop ? 22 : 6);
-        ctx.fillStyle = "rgba(15, 23, 42, 0.92)";
-        ctx.strokeStyle = "rgba(56, 189, 248, 0.45)";
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.roundRect ? ctx.roundRect(boxX, boxY, boxW, boxH, 8) : ctx.rect(boxX, boxY, boxW, boxH);
-        ctx.fill();
-        ctx.stroke();
-        ctx.textAlign = "right";
-        ctx.textBaseline = "top";
-        for (i = 0; i < lines.length; i++) {
-          ctx.fillStyle = i === 0 ? "#7dd3fc" : "#f8fafc";
-          ctx.font = i === 0 ? "bold 10.5px Tahoma, sans-serif" : "10.5px Tahoma, sans-serif";
-          ctx.fillText(lines[i], boxX + boxW - 9, boxY + 6 + i * 16);
-        }
+        ctx.font = "bold 10.5px Vazirmatn, Tahoma, sans-serif";
+        var lblW = Math.max(96, Math.ceil(ctx.measureText(hoverTimeText).width) + 20);
         ctx.restore();
+        var pillLeft = Math.max(geo.plotL + 2, Math.min(geo.plotR - lblW - 2, crossX - lblW / 2));
+        drawAxisPill(ctx, pillLeft, geo.plotB + 18, lblW, hoverTimeText, "#0f172a", "#f8fafc", "#38bdf8", 20);
       }
     }
   }
@@ -3525,10 +3642,32 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
     if (node) node.textContent = text;
   }
 
+  function setInsp(field, text, cls) {
+    var root = document.getElementById("v33-quad-inspector");
+    if (!root) return;
+    var node = root.querySelector('[data-v33-insp="' + field + '"]');
+    if (!node) return;
+    node.textContent = text;
+    if (cls !== undefined) node.className = cls;
+  }
+
   function updateHuds() {
     var charts = state.charts;
     var hoverEpoch = numeric(state.hoverEpoch);
+    var hovering = hoverEpoch !== null;
+    var nowEpAll = state.range && numeric(state.range.now);
+    var inFcAll = hovering && nowEpAll !== null && hoverEpoch > nowEpAll;
+    var inspVals = { herat_usd: "—", xau_ounce: "—", abshodeh_bubble: "—", master_price: "—" };
+    var inspDetail = "—";
+    var inspFcTime = null;
+    var inspFcHorizon = null;
+
+    var inspRoot = document.getElementById("v33-quad-inspector");
+    if (inspRoot) inspRoot.classList.toggle("is-active", hovering);
+
     PANELS.forEach(function (spec) {
+      var card = document.querySelector('[data-v33-quad-card="' + spec.key + '"]');
+      if (card) card.classList.toggle("is-hovered", hovering && spec.key === state.hoverPanelKey);
       var panel = charts && charts.panels && charts.panels[spec.key]
         ? charts.panels[spec.key]
         : null;
@@ -3585,31 +3724,51 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
       var bandText = selFc && selFc.q10 !== null && selFc.q90 !== null
         ? fmtCompact(panel, selFc.q10, false) + " تا " + fmtCompact(panel, selFc.q90, false)
         : "—";
-      var hovering = hoverEpoch !== null;
       var deltaValue = actualValue !== null && predValue !== null ? (predValue - actualValue) : null;
+      var inspShowVal = actualValue;
       if (hovering && prep) {
         var nowEp = state.range && numeric(state.range.now);
         if (nowEp !== null && hoverEpoch > nowEp && prep.fcPoints.length) {
           var hFc = nearestByT(prep.fcPoints, hoverEpoch);
           if (hFc) {
             predValue = hFc.v;
+            inspShowVal = hFc.v;
+            inspFcTime = hFc.t;
+            inspFcHorizon = hFc.h_min;
             horizonLabel = "+" + horizonShortFa(hFc.h_min);
             deltaValue = actualValue !== null ? (predValue - actualValue) : null;
             bandText = hFc.q10 !== null && hFc.q90 !== null
               ? fmtCompact(panel, hFc.q10, false) + " تا " + fmtCompact(panel, hFc.q90, false)
               : "—";
+            if (spec.key === "master_price") {
+              inspDetail = "هدف +" + horizonShortFa(hFc.h_min) + ": " + fmtValue(panel, hFc.v, false)
+                + (deltaValue !== null ? " (" + fmtCompact(panel, deltaValue, true) + ")" : "")
+                + " · بازه ۸۰٪: " + bandText + " · " + dirFaLabel(hFc.dir);
+            }
           }
         } else {
           var nearestActual = nearestByT(prep.actualPoints, hoverEpoch);
           var nearestPred = nearestByT(prep.predPoints, hoverEpoch);
-          if (nearestActual) actualValue = nearestActual.v;
+          if (nearestActual) {
+            actualValue = nearestActual.v;
+            inspShowVal = nearestActual.v;
+          }
           if (nearestPred) predValue = nearestPred.pred;
           if (actualValue !== null && predValue !== null) {
             errValue = actualValue - predValue;
             deltaValue = predValue - actualValue;
           }
+          if (spec.key === "master_price") {
+            inspDetail = "پیش‌بینی: " + fmtValue(panel, predValue, false)
+              + (errValue !== null ? " · خطا: " + fmtValue(panel, errValue, true) : "");
+          }
         }
+      } else if (spec.key === "master_price") {
+        inspDetail = "هدف " + horizonLabel + ": " + fmtValue(panel, predValue, false)
+          + (deltaValue !== null ? " (" + fmtCompact(panel, deltaValue, true) + ")" : "")
+          + (bandText !== "—" ? " · بازه ۸۰٪: " + bandText : "");
       }
+      inspVals[spec.key] = fmtValue(panel, inspShowVal, false);
       setHud(spec.key, "horizon", horizonLabel);
       setHud(spec.key, "actual", fmtValue(panel, actualValue, false));
       setHud(spec.key, "pred", fmtValue(panel, predValue, false));
@@ -3629,6 +3788,25 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
         : fmtValue(panel, errValue, hovering));
       setHud(spec.key, "hit", hitValue === null ? "—" : faPercent(hitValue));
     });
+
+    if (inFcAll && inspFcTime !== null) {
+      setInsp("time", "🕒 +" + horizonShortFa(inspFcHorizon) + " · " + fmtShamsiFull(inspFcTime));
+      setInsp("mode", "مسیر پیش‌بینی آینده", "v33-insp-mode is-fc");
+    } else if (hovering) {
+      setInsp("time", "🕒 " + fmtShamsiFull(hoverEpoch));
+      setInsp("mode", "بازبینی تاریخچه", "v33-insp-mode is-hist");
+    } else if (nowEpAll !== null) {
+      setInsp("time", "🕒 " + fmtShamsiFull(nowEpAll));
+      setInsp("mode", "نمای زنده", "v33-insp-mode");
+    } else {
+      setInsp("time", "🕒 آخرین داده");
+      setInsp("mode", "نمای زنده", "v33-insp-mode");
+    }
+    setInsp("herat", inspVals.herat_usd);
+    setInsp("xau", inspVals.xau_ounce);
+    setInsp("bubble", inspVals.abshodeh_bubble);
+    setInsp("master", inspVals.master_price);
+    setInsp("detail", inspDetail);
   }
 
 
@@ -4022,7 +4200,7 @@ V33_QUAD_CHARTS_JS = r"""/* Workstream E2: dependency-free 4-panel V3.3 canvas c
         if (!range || range.max <= range.min) return;
         var rect = canvas.getBoundingClientRect();
         if (!rect || rect.width < 10) return;
-        var geo = geometry(rect.width, rect.height, !!spec.isBottom);
+        var geo = geometry(rect.width, rect.height, !!spec.isBottom, !!spec.isTop);
         var x = clientX - rect.left;
         var nextEpoch = epochOfX(x, range, geo);
         if (nextEpoch === null) return;

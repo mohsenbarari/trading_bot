@@ -1253,6 +1253,31 @@ class QuadChartsUiRenderingTests(unittest.TestCase):
         self.assertIn('data-v33-hud="delta"', section)
         self.assertIn('data-v33-hud="band"', section)
 
+    def test_header_leak_reset_and_bottom_inspector_without_overlay_box(self) -> None:
+        # Unscoped page-level `header {}` rules in live_server.py must not style quad panes.
+        for css in (reader.V33_DASHBOARD_CSS, reader.V33_QUAD_CHARTS_CSS):
+            self.assertIn("backdrop-filter: none", css)
+            self.assertIn("box-shadow: none", css)
+        self.assertIn(".v33-quad-charts header", reader.V33_QUAD_CHARTS_CSS)
+        self.assertIn("overflow: clip", reader.V33_QUAD_CHARTS_CSS)
+        self.assertIn("100dvh", reader.V33_QUAD_CHARTS_CSS)
+        self.assertIn(".v33-quad-inspector", reader.V33_QUAD_CHARTS_CSS)
+        # Dedicated bottom inspector strip must render right outside the clipped grid.
+        section = reader.render_v33_quad_charts_section()
+        self.assertIn('id="v33-quad-inspector"', section)
+        for field in ("time", "mode", "herat", "xau", "bubble", "master", "detail"):
+            self.assertIn(f'data-v33-insp="{field}"', section)
+        grid_part, after_grid = section.split('id="v33-quad-charts-grid"', 1)[1].split("</div><div class=\"v33-quad-inspector\"", 1)
+        self.assertNotIn('id="v33-quad-inspector"', grid_part)
+        self.assertIn('data-v33-insp="master"', after_grid)
+        # Canvas hover must use the bottom inspector & dynamic timestamp pill, not an overlapping box.
+        js = reader.V33_QUAD_CHARTS_JS
+        self.assertNotIn("var boxW =", js)
+        self.assertNotIn("var boxH =", js)
+        self.assertIn("ctx.measureText(hoverTimeText)", js)
+        self.assertIn("v33-quad-inspector", js)
+        self.assertIn("is-hovered", js)
+
     def test_rendering_quad_charts_section_stays_stdlib_only(self) -> None:
         code = (
             "import sys;"
