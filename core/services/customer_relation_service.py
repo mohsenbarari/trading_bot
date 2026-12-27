@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, time as datetime_time, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
+import re
 import secrets
 import string
 from typing import Literal, Mapping
@@ -35,6 +36,7 @@ from core.registration_contracts import InvitationDerivedState
 from models.accountant_relation import AccountantRelation, AccountantRelationStatus
 from models.chat import Chat
 from models.chat_member import ChatMember
+from models.commodity import Commodity
 from models.customer_relation import CustomerRelation, CustomerRelationStatus, CustomerTier
 from models.invitation import Invitation, InvitationKind
 from models.offer import OfferType
@@ -50,6 +52,8 @@ CUSTOMER_INVITATION_PREFIX = "CUST-"
 # Deprecated compatibility constant. New invitations use core.trading_settings.
 CUSTOMER_PENDING_LIFETIME = None
 PRICE_ROUNDING_UNIT = Decimal("100")
+MAX_CUSTOMER_COMMISSION_THOUSAND_TOMAN = 500_000
+_INTEGER_ONLY_PATTERN = re.compile(r"^\d+$")
 OwnerCustomerRelationDeleteAction = Literal["cancel-pending", "delete-relation", "delete-account"]
 OWNER_CUSTOMER_RELATION_DELETE_CONFLICT_DETAIL = (
     "وضعیت رابطه تغییر کرده است؛ فهرست را تازه‌سازی کنید و اقدام را دوباره تأیید کنید."
@@ -607,6 +611,117 @@ def _normalize_customer_commission_rate(
     return normalized.quantize(Decimal("0.01"))
 
 
+def _normalize_customer_commodity_commissions(
+    value: object,
+    *,
+    customer_tier: CustomerTier,
+    valid_commodity_ids: set[int] | None = None,
+) -> dict[str, int] | None:
+    if customer_tier != CustomerTier.TIER_2:
+        return None
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise HTTPException(status_code=400, detail="کمیسیون کالاهای مشتری نامعتبر است")
+
+    normalized_pairs: dict[int, int] = {}
+    for raw_key, raw_amount in value.items():
+        if isinstance(raw_key, bool):
+            raise HTTPException(status_code=400, detail="کمیسیون کالاهای مشتری نامعتبر است")
+        key_text = normalize_persian_numerals(str(raw_key or "")).strip()
+        if not _INTEGER_ONLY_PATTERN.fullmatch(key_text):
+            raise HTTPException(status_code=400, detail="کمیسیون کالاهای مشتری نامعتبر است")
+        commodity_id = int(key_text)
+        if commodity_id <= 0:
+            raise HTTPException(status_code=400, detail="کمیسیون کالاهای مشتری نامعتبر است")
+        if valid_commodity_ids is not None and commodity_id not in valid_commodity_ids:
+            raise HTTPException(status_code=400, detail="کالای انتخاب‌شده برای کمیسیون معتبر نیست")
+
+        if raw_amount is None or (isinstance(raw_amount, str) and raw_amount.strip() == ""):
+            continue
+        if isinstance(raw_amount, bool):
+            raise HTTPException(
+                status_code=400,
+                detail="مبلغ کمیسیون هر کالا باید عدد صحیح نامنفی (به هزار تومان) بین ۰ تا ۵۰۰٬۰۰۰ باشد",
+            )
+        if isinstance(raw_amount, float):
+            if not raw_amount.is_integer():
+                raise HTTPException(
+                    status_code=400,
+                    detail="مبلغ کمیسیون هر کالا باید عدد صحیح نامنفی (به هزار تومان) بین ۰ تا ۵۰۰٬۰۰۰ باشد",
+                )
+            amount_text = str(int(raw_amount))
+        elif isinstance(raw_amount, int):
+            amount_text = str(raw_amount)
+        else:
+            amount_text = (
+                normalize_persian_numerals(str(raw_amount))
+                .strip()
+                .replace(" ", "")
+                .replace("\u066c", "")
+                .replace(",", "")
+                .replace("،", "")
+            )
+        if not _INTEGER_ONLY_PATTERN.fullmatch(amount_text):
+            raise HTTPException(
+                status_code=400,
+                detail="مبلغ کمیسیون هر کالا باید عدد صحیح نامنفی (به هزار تومان) بین ۰ تا ۵۰۰٬۰۰۰ باشد",
+            )
+        amount = int(amount_text)
+        if amount < 0 or amount > MAX_CUSTOMER_COMMISSION_THOUSAND_TOMAN:
+            raise HTTPException(
+                status_code=400,
+                detail="مبلغ کمیسیون هر کالا باید عدد صحیح نامنفی (به هزار تومان) بین ۰ تا ۵۰۰٬۰۰۰ باشد",
+            )
+        normalized_pairs[commodity_id] = amount
+
+    return {str(cid): normalized_pairs[cid] for cid in sorted(normalized_pairs)}
+
+
+async def _load_valid_commodity_ids(db: AsyncSession) -> set[int]:
+    result = await db.execute(select(Commodity.id))
+    return {int(cid) for cid in result.scalars().all() if cid is not None}
+
+
+def resolve_customer_commodity_commission(
+    relation: CustomerRelation | object | None,
+    commodity_id: int | None,
+    *,
+    require_active: bool = True,
+) -> tuple[int | None, Decimal | None]:
+    if relation is None:
+        return 0, None
+    relation_status = getattr(
+        getattr(relation, "status", None),
+        "value",
+        getattr(relation, "status", None),
+    )
+    relation_tier = getattr(
+        getattr(relation, "customer_tier", None),
+        "value",
+        getattr(relation, "customer_tier", None),
+    )
+    if require_active and relation_status != CustomerRelationStatus.ACTIVE.value:
+        return 0, None
+    if relation_tier != CustomerTier.TIER_2.value:
+        return 0, None
+
+    commodity_commissions = getattr(relation, "commodity_commissions", None)
+    if isinstance(commodity_commissions, Mapping) and len(commodity_commissions) > 0:
+        if commodity_id is not None:
+            key = str(int(commodity_id))
+            if key in commodity_commissions and commodity_commissions[key] is not None:
+                return int(commodity_commissions[key]), None
+        return 0, None
+
+    legacy_rate = getattr(relation, "commission_rate", None)
+    if legacy_rate is not None:
+        normalized_legacy = _normalize_decimal(legacy_rate, name="commission_rate")
+        if normalized_legacy > 0:
+            return None, normalized_legacy
+    return 0, None
+
+
 def _normalize_optional_customer_limit(value: object, *, name: str) -> int | None:
     if value is None or value == "":
         return None
@@ -647,6 +762,7 @@ async def create_or_reuse_owner_customer_relation(
     mobile_number: str,
     customer_tier: CustomerTier | str = CustomerTier.TIER_1,
     commission_rate: Decimal | float | int | str | None = None,
+    commodity_commissions: Mapping[str, object] | None = None,
     min_trade_quantity: int | None = None,
     max_trade_quantity: int | None = None,
     max_daily_trades: int | None = None,
@@ -660,10 +776,25 @@ async def create_or_reuse_owner_customer_relation(
     normalized_max_trade = _normalize_optional_customer_limit(max_trade_quantity, name="حداکثر مقدار معامله")
     normalized_max_daily_trades = _normalize_optional_customer_limit(max_daily_trades, name="حداکثر تعداد معاملات روزانه")
     normalized_max_daily_volume = _normalize_optional_customer_limit(max_daily_commodity_volume, name="حداکثر حجم روزانه")
-    normalized_commission_rate = _normalize_customer_commission_rate(
-        commission_rate,
+    normalized_commodity_commissions = _normalize_customer_commodity_commissions(
+        commodity_commissions,
         customer_tier=normalized_tier,
+        valid_commodity_ids=None,
     )
+    if normalized_commodity_commissions:
+        valid_commodity_ids = await _load_valid_commodity_ids(db)
+        normalized_commodity_commissions = _normalize_customer_commodity_commissions(
+            commodity_commissions,
+            customer_tier=normalized_tier,
+            valid_commodity_ids=valid_commodity_ids,
+        )
+    if normalized_commodity_commissions:
+        normalized_commission_rate = None
+    else:
+        normalized_commission_rate = _normalize_customer_commission_rate(
+            commission_rate,
+            customer_tier=normalized_tier,
+        )
 
     if not normalized_account_name:
         raise HTTPException(status_code=400, detail="نام کاربری نامعتبر است")
@@ -703,6 +834,7 @@ async def create_or_reuse_owner_customer_relation(
                 and relation.management_name == normalized_management_name
                 and relation.customer_tier == normalized_tier
                 and relation.commission_rate == normalized_commission_rate
+                and (getattr(relation, "commodity_commissions", None) or None) == (normalized_commodity_commissions or None)
                 and relation.min_trade_quantity == normalized_min_trade
                 and relation.max_trade_quantity == normalized_max_trade
                 and relation.max_daily_trades == normalized_max_daily_trades
@@ -740,6 +872,7 @@ async def create_or_reuse_owner_customer_relation(
             management_name=normalized_management_name,
             customer_tier=normalized_tier,
             commission_rate=normalized_commission_rate,
+            commodity_commissions=normalized_commodity_commissions,
             min_trade_quantity=normalized_min_trade,
             max_trade_quantity=normalized_max_trade,
             max_daily_trades=normalized_max_daily_trades,
@@ -778,6 +911,7 @@ async def create_owner_customer_relation(
     mobile_number: str,
     customer_tier: CustomerTier | str = CustomerTier.TIER_1,
     commission_rate: Decimal | float | int | str | None = None,
+    commodity_commissions: Mapping[str, object] | None = None,
     min_trade_quantity: int | None = None,
     max_trade_quantity: int | None = None,
     max_daily_trades: int | None = None,
@@ -791,6 +925,7 @@ async def create_owner_customer_relation(
         mobile_number=mobile_number,
         customer_tier=customer_tier,
         commission_rate=commission_rate,
+        commodity_commissions=commodity_commissions,
         min_trade_quantity=min_trade_quantity,
         max_trade_quantity=max_trade_quantity,
         max_daily_trades=max_daily_trades,
@@ -991,12 +1126,40 @@ async def update_owner_customer_relation(
         current_tier = _normalize_customer_tier_input(update_data.get("customer_tier"))
         relation.customer_tier = current_tier
 
+    if "commodity_commissions" in update_data or "customer_tier" in update_data:
+        if current_tier != CustomerTier.TIER_2:
+            relation.commodity_commissions = None
+            relation.commission_rate = None
+        elif "commodity_commissions" in update_data:
+            raw_commodity_commissions = update_data.get("commodity_commissions")
+            normalized_cc = _normalize_customer_commodity_commissions(
+                raw_commodity_commissions,
+                customer_tier=current_tier,
+                valid_commodity_ids=None,
+            )
+            if normalized_cc:
+                valid_commodity_ids = await _load_valid_commodity_ids(db)
+                normalized_cc = _normalize_customer_commodity_commissions(
+                    raw_commodity_commissions,
+                    customer_tier=current_tier,
+                    valid_commodity_ids=valid_commodity_ids,
+                )
+            relation.commodity_commissions = normalized_cc
+            explicit_commission_rate = update_data.get("commission_rate")
+            if explicit_commission_rate is None or str(explicit_commission_rate).strip() == "":
+                relation.commission_rate = None
+
     if "commission_rate" in update_data or "customer_tier" in update_data:
-        commission_input = update_data.get("commission_rate", getattr(relation, "commission_rate", None))
-        relation.commission_rate = _normalize_customer_commission_rate(
-            commission_input,
-            customer_tier=current_tier,
-        )
+        if not (
+            "commodity_commissions" in update_data
+            and current_tier == CustomerTier.TIER_2
+            and (update_data.get("commission_rate") is None or str(update_data.get("commission_rate")).strip() == "")
+        ):
+            commission_input = update_data.get("commission_rate", getattr(relation, "commission_rate", None))
+            relation.commission_rate = _normalize_customer_commission_rate(
+                commission_input,
+                customer_tier=current_tier,
+            )
 
     if "min_trade_quantity" in update_data:
         relation.min_trade_quantity = _normalize_optional_customer_limit(
@@ -1098,10 +1261,66 @@ def apply_customer_commission(
     return round_customer_price(adjusted_price, normalized_offer_type)
 
 
+def apply_customer_fixed_commission(
+    raw_price: Decimal | int | str,
+    commission_thousand_toman: int | None,
+    offer_type: OfferType | str,
+    *,
+    clamp_min_price: bool = False,
+) -> int:
+    normalized_price = int(_normalize_decimal(raw_price, name="raw_price"))
+    normalized_offer_type = _normalize_offer_type(offer_type)
+    if normalized_price <= 0:
+        raise ValueError("raw_price must be positive")
+    if commission_thousand_toman is None:
+        return normalized_price
+    if isinstance(commission_thousand_toman, bool) or not isinstance(commission_thousand_toman, int):
+        raise ValueError("commission_thousand_toman must be an integer")
+    if commission_thousand_toman < 0:
+        raise ValueError("commission_thousand_toman must be non-negative")
+    if commission_thousand_toman == 0:
+        return normalized_price
+    if normalized_offer_type == OfferType.SELL.value:
+        return normalized_price + commission_thousand_toman
+    adjusted = normalized_price - commission_thousand_toman
+    if adjusted <= 0:
+        if clamp_min_price:
+            return 1
+        raise ValueError("customer_commission_exceeds_raw_price")
+    return adjusted
+
+
+def apply_customer_commission_for_commodity(
+    raw_price: Decimal | int | str,
+    relation: CustomerRelation | object | None,
+    offer_type: OfferType | str,
+    commodity_id: int | None,
+    *,
+    clamp_min_price: bool = False,
+    require_active: bool = True,
+) -> int:
+    fixed_thousand_toman, legacy_percent_rate = resolve_customer_commodity_commission(
+        relation,
+        commodity_id,
+        require_active=require_active,
+    )
+    if fixed_thousand_toman is not None:
+        return apply_customer_fixed_commission(
+            raw_price,
+            fixed_thousand_toman,
+            offer_type,
+            clamp_min_price=clamp_min_price,
+        )
+    if legacy_percent_rate is not None:
+        return apply_customer_commission(raw_price, legacy_percent_rate, offer_type)
+    return int(_normalize_decimal(raw_price, name="raw_price"))
+
+
 def build_customer_offer_read_model(
     *,
     raw_price: Decimal | int | str,
     offer_type: OfferType | str,
+    commodity_id: int | None = None,
     viewer_user_id: int | None = None,
     offer_owner_relation: CustomerRelation | object | None = None,
     viewer_customer_relation: CustomerRelation | object | None = None,
@@ -1124,9 +1343,14 @@ def build_customer_offer_read_model(
 
     viewer_relation_status = getattr(getattr(viewer_customer_relation, "status", None), "value", getattr(viewer_customer_relation, "status", None))
     viewer_relation_tier = getattr(getattr(viewer_customer_relation, "customer_tier", None), "value", getattr(viewer_customer_relation, "customer_tier", None))
-    viewer_rate = getattr(viewer_customer_relation, "commission_rate", None)
     if viewer_relation_status == CustomerRelationStatus.ACTIVE.value and viewer_relation_tier == "tier2":
-        viewer_effective_price = apply_customer_commission(normalized_raw_price, viewer_rate, normalized_offer_type)
+        viewer_effective_price = apply_customer_commission_for_commodity(
+            normalized_raw_price,
+            viewer_customer_relation,
+            normalized_offer_type,
+            commodity_id,
+            clamp_min_price=True,
+        )
     else:
         viewer_effective_price = normalized_raw_price
 

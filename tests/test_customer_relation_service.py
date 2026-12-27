@@ -9,6 +9,8 @@ from core.services import customer_relation_service
 from core.services.canonical_invitation_creation_service import CanonicalInvitationCreationError
 from core.services.customer_relation_service import (
     apply_customer_commission,
+    apply_customer_commission_for_commodity,
+    apply_customer_fixed_commission,
     build_allowed_customer_chat_targets,
     build_customer_offer_read_model,
     CAPACITY_TRACKED_CUSTOMER_RELATION_STATUSES,
@@ -35,6 +37,7 @@ from core.services.customer_relation_service import (
     list_shared_group_accountant_ids_for_customer,
     list_owner_customer_relations,
     mark_customer_invitation_for_authoritative_replay,
+    resolve_customer_commodity_commission,
     round_customer_price,
     sweep_expired_pending_customer_relations,
     unlink_owner_customer_relation,
@@ -1689,6 +1692,164 @@ class CustomerRelationServiceTests(unittest.IsolatedAsyncioTestCase):
         db = FakeDB(execute_results=[FakeExecuteResult(scalar_one_value=None)])
 
         self.assertEqual(await build_allowed_customer_chat_targets(db, 9), [])
+
+    def test_apply_customer_fixed_commission_exact_integer_no_rounding(self):
+        self.assertEqual(apply_customer_fixed_commission(248000, 300, OfferType.SELL), 248300)
+        self.assertEqual(apply_customer_fixed_commission(248000, 300, OfferType.BUY), 247700)
+        self.assertEqual(apply_customer_fixed_commission(248000, 150, OfferType.SELL), 248150)
+        self.assertEqual(apply_customer_fixed_commission(248000, 150, OfferType.BUY), 247850)
+        self.assertEqual(apply_customer_fixed_commission(248000, 0, OfferType.SELL), 248000)
+        self.assertEqual(apply_customer_fixed_commission(248000, None, OfferType.BUY), 248000)
+        with self.assertRaises(ValueError):
+            apply_customer_fixed_commission(250, 300, OfferType.BUY, clamp_min_price=False)
+        self.assertEqual(
+            apply_customer_fixed_commission(250, 300, OfferType.BUY, clamp_min_price=True),
+            1,
+        )
+
+    def test_resolve_customer_commodity_commission_precedence_and_legacy_fallback(self):
+        toman_rel = SimpleNamespace(
+            status=CustomerRelationStatus.ACTIVE,
+            customer_tier=CustomerTier.TIER_2,
+            commission_rate="0.50",
+            commodity_commissions={"1": 300, "5": 0},
+        )
+        self.assertEqual(resolve_customer_commodity_commission(toman_rel, 1), (300, None))
+        self.assertEqual(resolve_customer_commodity_commission(toman_rel, 5), (0, None))
+        # Unset commodity in a non-empty Toman map must NOT fall back to legacy %.
+        self.assertEqual(resolve_customer_commodity_commission(toman_rel, 3), (0, None))
+
+        legacy_rel = SimpleNamespace(
+            status=CustomerRelationStatus.ACTIVE,
+            customer_tier=CustomerTier.TIER_2,
+            commission_rate="0.50",
+            commodity_commissions=None,
+        )
+        fixed, legacy_pct = resolve_customer_commodity_commission(legacy_rel, 1)
+        self.assertIsNone(fixed)
+        self.assertEqual(str(legacy_pct), "0.50")
+
+        no_status_rel = SimpleNamespace(
+            customer_tier=CustomerTier.TIER_2,
+            commission_rate="0.50",
+            commodity_commissions=None,
+        )
+        self.assertEqual(resolve_customer_commodity_commission(no_status_rel, 1), (0, None))
+        self.assertEqual(
+            str(resolve_customer_commodity_commission(no_status_rel, 1, require_active=False)[1]),
+            "0.50",
+        )
+
+    def test_build_customer_offer_read_model_uses_per_commodity_thousand_toman_commission(self):
+        viewer_relation = SimpleNamespace(
+            customer_tier="tier2",
+            commission_rate="0.50",
+            commodity_commissions={"1": 300, "5": 120},
+            status=CustomerRelationStatus.ACTIVE,
+        )
+        imam_sell = build_customer_offer_read_model(
+            raw_price=248000,
+            offer_type=OfferType.SELL,
+            commodity_id=1,
+            viewer_user_id=9,
+            viewer_customer_relation=viewer_relation,
+        )
+        self.assertEqual(imam_sell.viewer_effective_price, 248300)
+
+        imam_buy = build_customer_offer_read_model(
+            raw_price=248000,
+            offer_type=OfferType.BUY,
+            commodity_id=1,
+            viewer_user_id=9,
+            viewer_customer_relation=viewer_relation,
+        )
+        self.assertEqual(imam_buy.viewer_effective_price, 247700)
+
+        quarter_sell = build_customer_offer_read_model(
+            raw_price=70000,
+            offer_type=OfferType.SELL,
+            commodity_id=5,
+            viewer_user_id=9,
+            viewer_customer_relation=viewer_relation,
+        )
+        self.assertEqual(quarter_sell.viewer_effective_price, 70120)
+
+        bahar_unset = build_customer_offer_read_model(
+            raw_price=240000,
+            offer_type=OfferType.SELL,
+            commodity_id=3,
+            viewer_user_id=9,
+            viewer_customer_relation=viewer_relation,
+        )
+        self.assertEqual(bahar_unset.viewer_effective_price, 240000)
+
+    def test_normalize_customer_commodity_commissions_validates_strictly(self):
+        normalized = customer_relation_service._normalize_customer_commodity_commissions(
+            {"۵": "۱۲۰", "1": "۳۰۰", "3": ""},
+            customer_tier=CustomerTier.TIER_2,
+            valid_commodity_ids={1, 3, 5},
+        )
+        self.assertEqual(normalized, {"1": 300, "5": 120})
+        self.assertIsNone(
+            customer_relation_service._normalize_customer_commodity_commissions(
+                {"1": 300},
+                customer_tier=CustomerTier.TIER_1,
+            )
+        )
+        for bad in (
+            {"1": -5},
+            {"1": "12.5"},
+            {"1": 500_001},
+            {"99": 100},
+            {"1": True},
+            "not-a-map",
+        ):
+            with self.assertRaises(HTTPException):
+                customer_relation_service._normalize_customer_commodity_commissions(
+                    bad,
+                    customer_tier=CustomerTier.TIER_2,
+                    valid_commodity_ids={1, 3, 5},
+                )
+
+    async def test_update_owner_customer_relation_sets_commodity_commissions_and_clears_legacy_rate(self):
+        relation = SimpleNamespace(
+            id=11,
+            owner_user_id=7,
+            status=CustomerRelationStatus.ACTIVE,
+            deleted_at=None,
+            customer_tier=CustomerTier.TIER_2,
+            commission_rate="0.50",
+            commodity_commissions=None,
+            min_trade_quantity=None,
+            max_trade_quantity=None,
+            max_daily_trades=None,
+            max_daily_commodity_volume=None,
+        )
+        db = FakeDB(
+            execute_results=[
+                FakeExecuteResult(scalar_one_value=relation),
+                FakeExecuteResult(values=[1, 3, 5]),
+            ]
+        )
+        updated = await update_owner_customer_relation(
+            db,
+            owner_user_id=7,
+            relation_id=11,
+            update_data={"commodity_commissions": {"1": 300, "5": 100}},
+        )
+        self.assertEqual(updated.commodity_commissions, {"1": 300, "5": 100})
+        self.assertIsNone(updated.commission_rate)
+
+        # Downgrading to tier1 clears both commodity_commissions and commission_rate.
+        db2 = FakeDB(execute_results=[FakeExecuteResult(scalar_one_value=relation)])
+        downgraded = await update_owner_customer_relation(
+            db2,
+            owner_user_id=7,
+            relation_id=11,
+            update_data={"customer_tier": CustomerTier.TIER_1},
+        )
+        self.assertIsNone(downgraded.commodity_commissions)
+        self.assertIsNone(downgraded.commission_rate)
 
 
 if __name__ == "__main__":

@@ -176,6 +176,7 @@ def customer_relation_snapshot(relation: object | None) -> dict[str, Any]:
             "customer_commission_context": None,
         }
     tier = getattr(relation, "customer_tier", None)
+    raw_commodity_commissions = getattr(relation, "commodity_commissions", None)
     return {
         "customer_relation_id": getattr(relation, "id", None),
         "customer_owner_user_id": getattr(relation, "owner_user_id", None),
@@ -187,6 +188,11 @@ def customer_relation_snapshot(relation: object | None) -> dict[str, Any]:
             "max_trade_quantity": getattr(relation, "max_trade_quantity", None),
             "max_daily_trades": getattr(relation, "max_daily_trades", None),
             "max_daily_commodity_volume": getattr(relation, "max_daily_commodity_volume", None),
+            "commodity_commissions": (
+                dict(raw_commodity_commissions)
+                if isinstance(raw_commodity_commissions, Mapping)
+                else None
+            ),
         },
     }
 

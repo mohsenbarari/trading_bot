@@ -2,7 +2,7 @@
 
 import enum
 
-from sqlalchemy import BigInteger, CheckConstraint, Column, DateTime, Enum, ForeignKey, Index, Integer, Numeric, String, text
+from sqlalchemy import BigInteger, CheckConstraint, Column, DateTime, Enum, ForeignKey, Index, Integer, JSON, Numeric, String, text
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 
@@ -74,6 +74,7 @@ class CustomerRelation(Base):
         index=True,
     )
     commission_rate = Column(Numeric(5, 2), nullable=True)
+    commodity_commissions = Column(JSON, nullable=True)
     min_trade_quantity = Column(Integer, nullable=True)
     max_trade_quantity = Column(Integer, nullable=True)
     max_daily_trades = Column(Integer, nullable=True)

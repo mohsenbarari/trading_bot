@@ -1304,6 +1304,12 @@ def setup_customer_relation_events():
         commission_rate = target.commission_rate
         if commission_rate is not None:
             commission_rate = str(commission_rate)
+        raw_commodity_commissions = getattr(target, "commodity_commissions", None)
+        commodity_commissions = (
+            dict(raw_commodity_commissions)
+            if isinstance(raw_commodity_commissions, dict)
+            else None
+        )
         payload = {
             "id": target.id,
             "owner_user_id": target.owner_user_id,
@@ -1313,6 +1319,7 @@ def setup_customer_relation_events():
             "management_name": target.management_name,
             "customer_tier": customer_tier,
             "commission_rate": commission_rate,
+            "commodity_commissions": commodity_commissions,
             "min_trade_quantity": target.min_trade_quantity,
             "max_trade_quantity": target.max_trade_quantity,
             "max_daily_trades": target.max_daily_trades,

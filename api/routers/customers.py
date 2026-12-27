@@ -117,6 +117,11 @@ def serialize_customer_relation(
         "management_name": relation.management_name,
         "customer_tier": relation.customer_tier,
         "commission_rate": relation.commission_rate,
+        "commodity_commissions": (
+            dict(relation.commodity_commissions)
+            if isinstance(getattr(relation, "commodity_commissions", None), dict)
+            else None
+        ),
         "min_trade_quantity": relation.min_trade_quantity,
         "max_trade_quantity": relation.max_trade_quantity,
         "max_daily_trades": relation.max_daily_trades,
@@ -428,6 +433,7 @@ async def create_my_customer(
         mobile_number=payload.mobile_number,
         customer_tier=payload.customer_tier,
         commission_rate=payload.commission_rate,
+        commodity_commissions=payload.commodity_commissions,
         min_trade_quantity=payload.min_trade_quantity,
         max_trade_quantity=payload.max_trade_quantity,
         max_daily_trades=payload.max_daily_trades,

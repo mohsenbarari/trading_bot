@@ -8,9 +8,12 @@ import {
   fetchOwnerCustomerRelations,
   fetchOwnerCustomerTradeStats,
   fetchOwnerCustomerTrades,
+  fetchSystemCommodities,
+  formatCustomerCommissionToman,
   normalizeCommissionRate,
   normalizeLatinDigits,
   normalizeOptionalNumber,
+  parseCustomerCommissionThousandToman,
   terminateOwnerCustomerSession,
   updateOwnerCustomerRelation,
   useOwnerCustomers,
@@ -55,6 +58,7 @@ function makeCustomer(overrides: Partial<CustomerRelation> = {}): CustomerRelati
     management_name: 'مشتری اول',
     customer_tier: 'tier2',
     commission_rate: 0.5,
+    commodity_commissions: null,
     min_trade_quantity: null,
     max_trade_quantity: null,
     max_daily_trades: null,
@@ -83,25 +87,34 @@ describe('owner relation composables', () => {
     expect(normalizeOptionalNumber('۱٬۲۳۴٫۵')).toBe(1234.5)
     expect(normalizeOptionalNumber('١٬٢٣٤٫٥')).toBe(1234.5)
 
+    expect(formatCustomerCommissionToman(300)).toBe('۳۰۰٬۰۰۰ تومان')
+    expect(parseCustomerCommissionThousandToman('۳۰۰', 'امام')).toBe(300)
+    expect(parseCustomerCommissionThousandToman('', 'امام')).toBeNull()
+
     expect(buildCustomerPayload({
       customer_tier: 'tier2',
-      commission_rate: '0.75',
+      commodity_commissions: { '1': '۳۰۰', '5': '100', '3': '' },
       min_trade_quantity: '1',
       max_trade_quantity: '',
       max_daily_trades: '3',
       max_daily_commodity_volume: '100',
-    })).toEqual({
+    }, [{ id: 1, name: 'امام' }, { id: 3, name: 'بهار' }, { id: 5, name: 'ربع بهار' }])).toEqual({
       customer_tier: 'tier2',
-      commission_rate: 0.75,
+      commission_rate: null,
+      commodity_commissions: { '1': 300, '5': 100 },
       min_trade_quantity: 1,
       max_trade_quantity: null,
       max_daily_trades: 3,
       max_daily_commodity_volume: 100,
     })
 
-    const detailPayload = buildCustomerDetailUpdatePayload(makeCustomer(), {
+    const detailPayload = buildCustomerDetailUpdatePayload(makeCustomer({
+      commodity_commissions: { '1': 300 },
+      commission_rate: null,
+    }), {
       customer_tier: 'tier1',
       commission_rate: '',
+      commodity_commissions: { '1': '300' },
       min_trade_quantity: '2',
       max_trade_quantity: '',
       max_daily_trades: '',
@@ -109,7 +122,7 @@ describe('owner relation composables', () => {
     })
     expect(detailPayload).toEqual({
       customer_tier: 'tier1',
-      commission_rate: null,
+      commodity_commissions: null,
       min_trade_quantity: 2,
     })
 
@@ -127,14 +140,16 @@ describe('owner relation composables', () => {
 
   it('emits only changed customer detail values and sends null for an explicitly cleared limit', () => {
     const detailPayload = buildCustomerDetailUpdatePayload(makeCustomer({
-      commission_rate: 0.5,
+      commission_rate: null,
+      commodity_commissions: { '1': 300, '5': 100 },
       min_trade_quantity: 1,
       max_trade_quantity: 20,
       max_daily_trades: 3,
       max_daily_commodity_volume: 100,
     }), {
       customer_tier: 'tier2',
-      commission_rate: '۰,۵',
+      commission_rate: '',
+      commodity_commissions: { '1': '۳۰۰', '5': '100' },
       min_trade_quantity: '۱',
       max_trade_quantity: '',
       max_daily_trades: '٤',
@@ -145,21 +160,57 @@ describe('owner relation composables', () => {
       max_trade_quantity: null,
       max_daily_trades: 4,
     })
+
+    // Updating only a limit on a legacy % customer does not silently wipe their legacy rate.
+    const legacyLimitOnly = buildCustomerDetailUpdatePayload(makeCustomer({
+      commission_rate: 0.5,
+      commodity_commissions: null,
+      max_daily_trades: 3,
+    }), {
+      customer_tier: 'tier2',
+      commission_rate: '0.5',
+      commodity_commissions: {},
+      min_trade_quantity: '',
+      max_trade_quantity: '',
+      max_daily_trades: '7',
+      max_daily_commodity_volume: '',
+    })
+    expect(legacyLimitOnly).toEqual({ max_daily_trades: 7 })
+
+    // Entering a Toman commission migrates legacy % cleanly to Toman map.
+    const legacyMigrate = buildCustomerDetailUpdatePayload(makeCustomer({
+      commission_rate: 0.5,
+      commodity_commissions: null,
+    }), {
+      customer_tier: 'tier2',
+      commission_rate: '0.5',
+      commodity_commissions: { '1': '250' },
+      min_trade_quantity: '',
+      max_trade_quantity: '',
+      max_daily_trades: '',
+      max_daily_commodity_volume: '',
+    })
+    expect(legacyMigrate).toEqual({
+      commodity_commissions: { '1': 250 },
+      commission_rate: null,
+    })
   })
 
   it('rejects invalid non-empty customer detail numbers instead of silently omitting them', () => {
     expect(() => buildCustomerDetailUpdatePayload(makeCustomer(), {
       customer_tier: 'tier2',
-      commission_rate: 'عدد نامعتبر',
+      commission_rate: '',
+      commodity_commissions: { '1': '۱۲٫۵' },
       min_trade_quantity: '',
       max_trade_quantity: '',
       max_daily_trades: '',
       max_daily_commodity_volume: '',
-    })).toThrow('مقدار «درصد کمیسیون مشتری» باید یک عدد معتبر باشد.')
+    }, [{ id: 1, name: 'امام' }])).toThrow('کمیسیون «امام» باید عدد صحیح نامنفی (به هزار تومان) باشد.')
 
     expect(() => buildCustomerDetailUpdatePayload(makeCustomer(), {
       customer_tier: 'tier2',
-      commission_rate: '۰٫۵',
+      commission_rate: '',
+      commodity_commissions: { '1': '300' },
       min_trade_quantity: '',
       max_trade_quantity: '۱۲٫۵ نامعتبر',
       max_daily_trades: '',
@@ -170,21 +221,29 @@ describe('owner relation composables', () => {
   it('rejects invalid non-empty customer create numbers instead of clearing them', () => {
     expect(() => buildCustomerPayload({
       customer_tier: 'tier2',
-      commission_rate: 'درصد نامعتبر',
+      commodity_commissions: { '1': '-10' },
       min_trade_quantity: '',
       max_trade_quantity: '',
       max_daily_trades: '',
       max_daily_commodity_volume: '',
-    })).toThrow('مقدار «درصد کمیسیون مشتری» باید یک عدد معتبر باشد.')
+    }, [{ id: 1, name: 'امام' }])).toThrow('کمیسیون «امام» باید عدد صحیح نامنفی (به هزار تومان) باشد.')
 
     expect(() => buildCustomerPayload({
       customer_tier: 'tier1',
-      commission_rate: 'این فیلد در پایه نادیده است',
+      commodity_commissions: { '1': 'این فیلد در پایه نادیده است' },
       min_trade_quantity: '',
       max_trade_quantity: '۱۲٫۵ نامعتبر',
       max_daily_trades: '',
       max_daily_commodity_volume: '',
     })).toThrow('مقدار «حداکثر مقدار معامله» باید یک عدد معتبر باشد.')
+  })
+
+  it('loads system commodities for tier2 commission inputs', async () => {
+    apiFetchMock.mockResolvedValueOnce(makeResponse([{ id: 1, name: 'امام' }, { id: 3, name: 'بهار' }]))
+    expect(await fetchSystemCommodities({ retryNetwork: false })).toEqual([
+      { id: 1, name: 'امام' },
+      { id: 3, name: 'بهار' },
+    ])
   })
 
   it('routes customer API calls through the extracted data layer', async () => {

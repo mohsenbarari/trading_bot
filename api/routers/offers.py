@@ -852,6 +852,7 @@ def offer_to_response(
     offer_read_model = build_customer_offer_read_model(
         raw_price=offer.price,
         offer_type=offer.offer_type,
+        commodity_id=offer.commodity_id,
         viewer_user_id=viewer_user_id,
         offer_owner_relation=offer_owner_relation,
         viewer_customer_relation=viewer_customer_relation,

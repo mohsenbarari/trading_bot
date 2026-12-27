@@ -51,6 +51,7 @@ from core.services.trade_history_export_service import (
 from core.services.customer_relation_service import (
     CustomerTradeLimitViolation,
     apply_customer_commission,
+    apply_customer_commission_for_commodity,
     customer_management_name_for_user_id,
     customer_trade_limit_public_message,
     enforce_customer_trade_limits_for_trade,
@@ -4212,11 +4213,20 @@ async def _execute_trade_authoritatively(
 
     executed_trade_price = offer.price
     if is_tier2_customer_responder:
-        executed_trade_price = apply_customer_commission(
-            offer.price,
-            getattr(responder_customer_relation, "commission_rate", None),
-            offer.offer_type,
-        )
+        try:
+            executed_trade_price = apply_customer_commission_for_commodity(
+                offer.price,
+                responder_customer_relation,
+                offer.offer_type,
+                offer.commodity_id,
+                clamp_min_price=False,
+                require_active=False,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="امکان انجام این معامله وجود ندارد.",
+            ) from exc
 
     source_principal_user: object | None = offer.user if source_principal_user_id == offer.user_id else None
     responder_principal_user: object | None = owner_user if responder_principal_user_id == owner_user.id else None

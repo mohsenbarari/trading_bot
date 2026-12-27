@@ -68,6 +68,7 @@ function makeCustomerRelation(overrides: Partial<CustomerRelation> = {}): Custom
     management_name: 'مشتری دوم',
     customer_tier: 'tier1',
     commission_rate: null,
+    commodity_commissions: null,
     min_trade_quantity: null,
     max_trade_quantity: null,
     max_daily_trades: 2,
@@ -167,6 +168,7 @@ const customerWorkspaceMocks = vi.hoisted(() => ({
   fetchOwnerCustomerSessionsMock: vi.fn(),
   fetchOwnerCustomerTradeStatsMock: vi.fn(),
   fetchOwnerCustomerTradesMock: vi.fn(),
+  fetchSystemCommoditiesMock: vi.fn(),
   createOwnerCustomerRelationMock: vi.fn(),
   updateOwnerCustomerRelationMock: vi.fn(),
   deleteOwnerCustomerRelationMock: vi.fn(),
@@ -198,6 +200,7 @@ vi.mock('../composables/useOwnerCustomers', async (importOriginal) => {
     fetchOwnerCustomerSessions: customerWorkspaceMocks.fetchOwnerCustomerSessionsMock,
     fetchOwnerCustomerTradeStats: customerWorkspaceMocks.fetchOwnerCustomerTradeStatsMock,
     fetchOwnerCustomerTrades: customerWorkspaceMocks.fetchOwnerCustomerTradesMock,
+    fetchSystemCommodities: customerWorkspaceMocks.fetchSystemCommoditiesMock,
     createOwnerCustomerRelation: customerWorkspaceMocks.createOwnerCustomerRelationMock,
     updateOwnerCustomerRelation: customerWorkspaceMocks.updateOwnerCustomerRelationMock,
     deleteOwnerCustomerRelation: customerWorkspaceMocks.deleteOwnerCustomerRelationMock,
@@ -218,6 +221,12 @@ describe('CustomerWorkspaceView.vue', () => {
     customerWorkspaceMocks.fetchOwnerCustomerSessionsMock.mockReset()
     customerWorkspaceMocks.fetchOwnerCustomerTradeStatsMock.mockReset()
     customerWorkspaceMocks.fetchOwnerCustomerTradesMock.mockReset()
+    customerWorkspaceMocks.fetchSystemCommoditiesMock.mockReset()
+    customerWorkspaceMocks.fetchSystemCommoditiesMock.mockResolvedValue([
+      { id: 1, name: 'امام' },
+      { id: 3, name: 'بهار' },
+      { id: 5, name: 'ربع بهار' },
+    ])
     customerWorkspaceMocks.createOwnerCustomerRelationMock.mockReset()
     customerWorkspaceMocks.updateOwnerCustomerRelationMock.mockReset()
     customerWorkspaceMocks.deleteOwnerCustomerRelationMock.mockReset()
@@ -1915,5 +1924,33 @@ describe('CustomerWorkspaceView.vue', () => {
     expect(hasBodyDialog('.ui-confirm-dialog')).toBe(false)
     expect(hasBodyDialog('.ui-v2-workspace-account-deletion-dialog')).toBe(false)
     expect(customerWorkspaceMocks.deleteOwnerCustomerRelationMock).not.toHaveBeenCalled()
+  })
+
+  it('edits per-commodity thousand-Toman commissions for tier2 customers with exact Toman preview', async () => {
+    customerWorkspaceMocks.routeState.params = { relationId: '11' }
+    customerWorkspaceMocks.routeState.query = { tab: 'limits' }
+
+    const wrapper = mount(CustomerWorkspaceView)
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('کمیسیون هر کالا (به هزار تومان)')
+    expect(wrapper.text()).toContain('نرخ قدیمی درصدی فعال است')
+
+    const imamInput = wrapper.get('input[aria-label="کمیسیون امام به هزار تومان"]')
+    await imamInput.setValue('۳۰۰')
+    await flushPromises()
+    expect(wrapper.text()).toContain('۳۰۰٬۰۰۰ تومان')
+
+    await wrapper.get('.customer-edit-form-card .ui-button--primary').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.customer-financial-review').text()).toContain('امام: ۳۰۰٬۰۰۰ تومان')
+
+    await wrapper.get('.customer-financial-review__actions .ui-button--primary').trigger('click')
+    await flushPromises()
+
+    expect(customerWorkspaceMocks.updateOwnerCustomerRelationMock).toHaveBeenCalledWith(11, {
+      commodity_commissions: { '1': 300 },
+      commission_rate: null,
+    })
   })
 })

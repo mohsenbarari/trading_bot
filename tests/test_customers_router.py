@@ -1033,6 +1033,74 @@ class CustomersRouterTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(exc_info.exception.status_code, 400)
 
+    def test_serialize_customer_relation_includes_commodity_commissions(self):
+        from api.routers.customers import serialize_customer_relation
+
+        now = datetime.utcnow()
+        relation = SimpleNamespace(
+            id=55,
+            owner_user_id=7,
+            customer_user_id=18,
+            customer_user=SimpleNamespace(account_name="tier2_user"),
+            invitation_token="CUST-token",
+            management_name="مشتری تومانی",
+            customer_tier=CustomerTier.TIER_2,
+            commission_rate=None,
+            commodity_commissions={"1": 300, "5": 100},
+            min_trade_quantity=None,
+            max_trade_quantity=None,
+            max_daily_trades=None,
+            max_daily_commodity_volume=None,
+            status=CustomerRelationStatus.ACTIVE,
+            expires_at=None,
+            activated_at=now,
+            deleted_at=None,
+            created_at=now,
+        )
+        serialized = serialize_customer_relation(relation)
+        self.assertEqual(serialized["commodity_commissions"], {"1": 300, "5": 100})
+        self.assertIsNone(serialized["commission_rate"])
+
+    async def test_get_my_customer_trade_stats_exact_profit_for_fixed_thousand_toman_commission(self):
+        relation = SimpleNamespace(
+            id=11,
+            owner_user_id=7,
+            customer_user_id=18,
+            activated_at=None,
+            deleted_at=None,
+            created_at=None,
+            status=CustomerRelationStatus.ACTIVE,
+            customer_tier=CustomerTier.TIER_2,
+            commission_rate=None,
+            commodity_commissions={"1": 300},
+        )
+        customer_trade = SimpleNamespace(
+            trade_number=20001,
+            offer_id=77,
+            offer_user_id=99,
+            responder_user_id=18,
+            actor_user_id=18,
+            quantity=5,
+            commodity_id=1,
+            commodity=SimpleNamespace(name="امام"),
+            price=248_300,
+            offer=SimpleNamespace(price=248_000),
+        )
+        db = ExecuteDB(
+            FakeExecuteResult(relation),
+            FakeExecuteResult(values=[customer_trade]),
+            FakeExecuteResult(values=[]),
+        )
+        context = SimpleNamespace(
+            is_accountant_context=False,
+            owner_user=SimpleNamespace(id=7),
+            actor_user=SimpleNamespace(id=7),
+        )
+        with patch("api.routers.customers.is_user_customer", new=AsyncMock(return_value=False)):
+            result = await get_my_customer_trade_stats(11, days=7, context=context, db=db)
+
+        self.assertEqual(result["commission_profit_toman"], 1_500_000)
+
 
 if __name__ == "__main__":
     unittest.main()

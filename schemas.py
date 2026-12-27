@@ -346,6 +346,7 @@ class CustomerRelationCreate(BaseModel):
     mobile_number: str = Field(..., pattern=r"^09[0-9]{9}$")
     customer_tier: CustomerTier = CustomerTier.TIER_1
     commission_rate: float | None = Field(default=None, ge=0, le=100)
+    commodity_commissions: dict[str, int] | None = None
     min_trade_quantity: int | None = Field(default=None, ge=0)
     max_trade_quantity: int | None = Field(default=None, ge=0)
     max_daily_trades: int | None = Field(default=None, ge=0)
@@ -367,6 +368,7 @@ class CustomerRelationCreate(BaseModel):
 class CustomerRelationUpdate(BaseModel):
     customer_tier: CustomerTier | None = None
     commission_rate: float | None = Field(default=None, ge=0, le=100)
+    commodity_commissions: dict[str, int] | None = None
     min_trade_quantity: int | None = Field(default=None, ge=0)
     max_trade_quantity: int | None = Field(default=None, ge=0)
     max_daily_trades: int | None = Field(default=None, ge=0)
@@ -383,6 +385,7 @@ class CustomerRelationRead(BaseModel):
     management_name: str
     customer_tier: CustomerTier
     commission_rate: float | None = None
+    commodity_commissions: dict[str, int] | None = None
     min_trade_quantity: int | None = None
     max_trade_quantity: int | None = None
     max_daily_trades: int | None = None

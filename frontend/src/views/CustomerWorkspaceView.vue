@@ -27,7 +27,6 @@ import {
   AppInsetGroup,
   AppListItem,
   AppLoadingState,
-  AppNumberStepper,
   AppPage,
   AppResponsiveDialog,
   AppSearchField,
@@ -46,11 +45,15 @@ import {
   fetchOwnerCustomerSessions,
   fetchOwnerCustomerTradeStats,
   fetchOwnerCustomerTrades,
-  normalizeCommissionRate,
+  fetchSystemCommodities,
+  formatCustomerCommissionToman,
+  normalizeCommodityCommissionsMap,
   normalizeLatinDigits,
+  parseCustomerCommissionThousandToman,
   terminateOwnerCustomerSession,
   updateOwnerCustomerRelation,
   useOwnerCustomers,
+  type CustomerCommodityOption,
   type CustomerRelation,
   type CustomerSessionSummary,
   type CustomerTradeStats,
@@ -112,6 +115,9 @@ const relationListRef = ref<HTMLElement | null>(null)
 const detailTradesLoadedKey = ref<string | null>(null)
 const detailStatsLoadedKey = ref<string | null>(null)
 const detailSessionsLoadedKey = ref<string | null>(null)
+const systemCommodities = ref<CustomerCommodityOption[]>([])
+const commoditiesLoading = ref(false)
+const commoditiesError = ref('')
 
 let tradesRequestGeneration = 0
 let statsRequestGeneration = 0
@@ -260,21 +266,47 @@ const financialReviewRows = computed(() => {
 
   const definitions = [
     { key: 'customer_tier', label: 'سطح مشتری' },
-    { key: 'commission_rate', label: 'کمیسیون' },
+    { key: 'commodity_commissions', label: 'کمیسیون کالاها' },
+    { key: 'commission_rate', label: 'کمیسیون درصدی (قدیمی)' },
     { key: 'min_trade_quantity', label: 'حداقل هر معامله' },
     { key: 'max_trade_quantity', label: 'حداکثر هر معامله' },
     { key: 'max_daily_trades', label: 'تعداد روزانه' },
     { key: 'max_daily_commodity_volume', label: 'سقف روزانه' },
   ] as const
 
+  const hasCommodityCommissionChange = Object.prototype.hasOwnProperty.call(
+    payload,
+    'commodity_commissions',
+  )
   return definitions
-    .filter(({ key }) => Object.prototype.hasOwnProperty.call(payload, key))
-    .map(({ key, label }) => ({
-      key,
-      label,
-      before: formatFinancialValue(key, relation[key]),
-      after: formatFinancialValue(key, payload[key]),
-    }))
+    .filter(({ key }) => {
+      if (key === 'commission_rate' && hasCommodityCommissionChange) return false
+      return Object.prototype.hasOwnProperty.call(payload, key)
+    })
+    .map(({ key, label }) => {
+      if (key === 'commodity_commissions') {
+        const before =
+          relation.commodity_commissions == null &&
+          relation.commission_rate != null &&
+          Number(relation.commission_rate) > 0
+            ? `قدیمی: ${formatPercent(relation.commission_rate)}`
+            : formatCommodityCommissionsSummary(relation.commodity_commissions)
+        return {
+          key,
+          label,
+          before,
+          after: formatCommodityCommissionsSummary(
+            payload.commodity_commissions as Record<string, number> | null | undefined,
+          ),
+        }
+      }
+      return {
+        key,
+        label,
+        before: formatFinancialValue(key, relation[key]),
+        after: formatFinancialValue(key, payload[key]),
+      }
+    })
 })
 
 function requestedDetailTabFromRoute() {
@@ -369,33 +401,76 @@ const statsPeriodKey = computed({
   },
 })
 
-const createCommissionRate = computed({
-  get: () => normalizeCommissionRate(customerState.createForm.commission_rate),
-  set: (value: number) => {
-    customerState.createForm.commission_rate = normalizeCommissionRate(value).toFixed(2)
-  },
-})
+function commissionPreviewText(raw: string | undefined, label: string): string {
+  const trimmed = String(raw ?? '').trim()
+  if (!trimmed) return '۰ تومان'
+  try {
+    const parsed = parseCustomerCommissionThousandToman(trimmed, label)
+    return formatCustomerCommissionToman(parsed ?? 0)
+  } catch (err: any) {
+    return err?.message || 'مقدار نامعتبر است'
+  }
+}
 
-const detailCommissionRate = computed({
-  get: () => {
-    const seeded =
-      customerState.detailEditForm.commission_rate || activeRelation.value?.commission_rate || 0.5
-    return normalizeCommissionRate(seeded)
-  },
-  set: (value: number) => {
-    customerState.detailEditForm.commission_rate = normalizeCommissionRate(value).toFixed(2)
-  },
-})
+function isLegacyPercentTier2(relation: CustomerRelation | null | undefined): boolean {
+  return Boolean(
+    relation &&
+      relation.customer_tier === 'tier2' &&
+      relation.commodity_commissions == null &&
+      relation.commission_rate != null &&
+      Number(relation.commission_rate) > 0,
+  )
+}
 
-const createCommissionPreview = computed(() => {
-  const amount = (100_000_000 * createCommissionRate.value) / 100
-  return formatToman(amount)
-})
+function formatCommodityCommissionsSummary(
+  map: Record<string, number> | null | undefined,
+): string {
+  const normalized = normalizeCommodityCommissionsMap(map)
+  const keys = Object.keys(normalized).filter((key) => normalized[key] > 0)
+  if (!keys.length) return '۰ تومان'
+  const labelById = new Map(systemCommodities.value.map((item) => [String(item.id), item.name]))
+  return keys
+    .map((key) => {
+      const name = labelById.get(key) || `کالای ${Number(key).toLocaleString('fa-IR')}`
+      return `${name}: ${formatCustomerCommissionToman(normalized[key])}`
+    })
+    .join(' · ')
+}
 
-const detailCommissionPreview = computed(() => {
-  const amount = (100_000_000 * detailCommissionRate.value) / 100
-  return formatToman(amount)
-})
+function profileCommissionSummary(relation: CustomerRelation | null | undefined): string {
+  if (!relation || relation.customer_tier !== 'tier2') return 'ندارد'
+  if (isLegacyPercentTier2(relation)) {
+    return `نرخ قدیمی درصدی (${formatPercent(relation.commission_rate)}) — از تب محدودیت‌ها به تومان تبدیل کنید`
+  }
+  const normalized = normalizeCommodityCommissionsMap(relation.commodity_commissions)
+  const hasAny = Object.values(normalized).some((amount) => amount > 0)
+  if (!hasAny) return '۰ تومان (تنظیم نشده)'
+  return formatCommodityCommissionsSummary(normalized)
+}
+
+async function loadSystemCommodities() {
+  if (commoditiesLoading.value) return
+  commoditiesLoading.value = true
+  commoditiesError.value = ''
+  try {
+    systemCommodities.value = await fetchSystemCommodities()
+  } catch (err: any) {
+    commoditiesError.value = err?.message || 'دریافت فهرست کالاها ناموفق بود.'
+  } finally {
+    commoditiesLoading.value = false
+  }
+}
+
+function buildCommodityCommissionDraft(
+  source: Record<string, number> | null | undefined,
+): Record<string, string> {
+  const draft: Record<string, string> = {}
+  const normalized = normalizeCommodityCommissionsMap(source)
+  for (const [key, value] of Object.entries(normalized)) {
+    draft[key] = value > 0 ? String(value) : ''
+  }
+  return draft
+}
 
 const generatedCreateAccountName = computed(() => {
   const mobileDigits = normalizeLatinDigits(customerState.createForm.mobile_number).replace(
@@ -572,9 +647,11 @@ function closeCreatePanel() {
 
 function handleCreateTierChange() {
   if (customerState.createForm.customer_tier === 'tier2') {
-    customerState.createForm.commission_rate = customerState.createForm.commission_rate || '0.50'
+    if (!systemCommodities.value.length && !commoditiesLoading.value) {
+      void loadSystemCommodities()
+    }
   } else {
-    customerState.createForm.commission_rate = '0.50'
+    customerState.createForm.commodity_commissions = {}
   }
 }
 
@@ -583,7 +660,8 @@ function resetCreateForm() {
     management_name: '',
     mobile_number: '',
     customer_tier: 'tier1',
-    commission_rate: '0.50',
+    commission_rate: '',
+    commodity_commissions: {},
     min_trade_quantity: '',
     max_trade_quantity: '',
     max_daily_trades: '',
@@ -597,6 +675,7 @@ function snapshotCreateForm() {
     mobile_number: customerState.createForm.mobile_number,
     customer_tier: customerState.createForm.customer_tier,
     commission_rate: customerState.createForm.commission_rate,
+    commodity_commissions: { ...customerState.createForm.commodity_commissions },
     min_trade_quantity: customerState.createForm.min_trade_quantity,
     max_trade_quantity: customerState.createForm.max_trade_quantity,
     max_daily_trades: customerState.createForm.max_daily_trades,
@@ -638,6 +717,7 @@ function seedDetailEditForm(
     Object.assign(customerState.detailEditForm, {
       customer_tier: '',
       commission_rate: '',
+      commodity_commissions: {},
       min_trade_quantity: '',
       max_trade_quantity: '',
       max_daily_trades: '',
@@ -652,7 +732,8 @@ function seedDetailEditForm(
 
   Object.assign(customerState.detailEditForm, {
     customer_tier: relation.customer_tier,
-    commission_rate: relation.commission_rate == null ? '0.50' : String(relation.commission_rate),
+    commission_rate: relation.commission_rate == null ? '' : String(relation.commission_rate),
+    commodity_commissions: buildCommodityCommissionDraft(relation.commodity_commissions),
     min_trade_quantity:
       relation.min_trade_quantity == null ? '' : String(relation.min_trade_quantity),
     max_trade_quantity:
@@ -881,7 +962,7 @@ async function createRelation() {
         account_name: `customer_${normalizeLatinDigits(capturedDraft.mobile_number).replace(/\D/g, '')}`,
         management_name: capturedDraft.management_name,
         mobile_number: capturedDraft.mobile_number,
-        ...buildCustomerPayload(capturedDraft),
+        ...buildCustomerPayload(capturedDraft, systemCommodities.value),
       },
       { signal: controller.signal },
     )
@@ -921,7 +1002,11 @@ async function saveDetailLimits() {
   limitsNotice.value = ''
   let payload: ReturnType<typeof buildCustomerDetailUpdatePayload>
   try {
-    payload = buildCustomerDetailUpdatePayload(relation, customerState.detailEditForm)
+    payload = buildCustomerDetailUpdatePayload(
+      relation,
+      customerState.detailEditForm,
+      systemCommodities.value,
+    )
   } catch (err: any) {
     limitsError.value = err?.message || 'مقادیر تنظیمات مشتری معتبر نیستند.'
     return
@@ -1452,6 +1537,7 @@ onMounted(() => {
     window.addEventListener('resize', updateIsMobile)
   }
   void loadRelations()
+  void loadSystemCommodities()
 })
 
 onBeforeUnmount(() => {
@@ -1669,11 +1755,7 @@ onBeforeUnmount(() => {
             />
             <AppListItem
               title="نرخ کمیسیون"
-              :meta="
-                activeRelation.customer_tier === 'tier2'
-                  ? formatPercent(activeRelation.commission_rate)
-                  : 'ندارد'
-              "
+              :meta="profileCommissionSummary(activeRelation)"
             />
             <AppListItem title="فعال‌سازی" :meta="formatDate(activeRelation.activated_at)" />
             <AppListItem title="ایجاد رابطه" :meta="formatDate(activeRelation.created_at)" />
@@ -1713,21 +1795,64 @@ onBeforeUnmount(() => {
                   </template>
                 </AppFormField>
 
-                <AppFormField
+                <div
                   v-if="customerState.detailEditForm.customer_tier === 'tier2'"
-                  label="نرخ کمیسیون"
-                  :hint="`به ازای هر ۱۰۰ میلیون: ${detailCommissionPreview}`"
+                  class="customer-commission-section"
                 >
-                  <template #default>
-                    <AppNumberStepper
-                      v-model="detailCommissionRate"
-                      label="درصد کمیسیون مشتری"
-                      :min="0"
-                      :max="100"
-                      :step="0.01"
-                    />
-                  </template>
-                </AppFormField>
+                  <div class="customer-commission-section__header">
+                    <strong>کمیسیون هر کالا (به هزار تومان)</strong>
+                    <p class="customer-meta-label">
+                      مثلاً برای ۳۰۰٬۰۰۰ تومان عدد ۳۰۰ وارد کنید. خالی = ۰ تومان.
+                    </p>
+                  </div>
+                  <WorkspaceNotice
+                    v-if="isLegacyPercentTier2(activeRelation)"
+                    v2-scope
+                    tone="info"
+                    title="نرخ قدیمی درصدی فعال است"
+                    :message="`این مشتری فعلاً نرخ درصدی ${formatPercent(activeRelation?.commission_rate)} دارد؛ با وارد کردن مبلغ تومانی زیر و ذخیره، کمیسیون به حالت تومانی هر کالا منتقل می‌شود.`"
+                  />
+                  <AppLoadingState
+                    v-if="commoditiesLoading && !systemCommodities.length"
+                    label="در حال دریافت فهرست کالاها"
+                  />
+                  <WorkspaceNotice
+                    v-else-if="commoditiesError && !systemCommodities.length"
+                    v2-scope
+                    tone="danger"
+                    title="خطا در دریافت کالاها"
+                    :message="commoditiesError"
+                  >
+                    <AppButton size="sm" variant="secondary" @click="loadSystemCommodities">
+                      تلاش دوباره
+                    </AppButton>
+                  </WorkspaceNotice>
+                  <div v-else class="customer-commission-grid">
+                    <AppFormField
+                      v-for="commodity in systemCommodities"
+                      :key="commodity.id"
+                      :label="commodity.name"
+                      :hint="
+                        commissionPreviewText(
+                          customerState.detailEditForm.commodity_commissions[String(commodity.id)],
+                          commodity.name,
+                        )
+                      "
+                    >
+                      <template #default="{ id }">
+                        <AppInput
+                          :id="id"
+                          v-model="
+                            customerState.detailEditForm.commodity_commissions[String(commodity.id)]
+                          "
+                          inputmode="numeric"
+                          placeholder="مثلاً ۳۰۰"
+                          :aria-label="`کمیسیون ${commodity.name} به هزار تومان`"
+                        />
+                      </template>
+                    </AppFormField>
+                  </div>
+                </div>
 
                 <AppFormField label="حداقل مقدار معامله">
                   <template #default="{ id }">
@@ -2302,21 +2427,57 @@ onBeforeUnmount(() => {
             </template>
           </AppFormField>
 
-          <AppFormField
+          <div
             v-if="customerState.createForm.customer_tier === 'tier2'"
-            label="نرخ کمیسیون"
-            :hint="`به ازای هر ۱۰۰ میلیون: ${createCommissionPreview}`"
+            class="customer-commission-section"
           >
-            <template #default>
-              <AppNumberStepper
-                v-model="createCommissionRate"
-                label="درصد کمیسیون مشتری"
-                :min="0"
-                :max="100"
-                :step="0.01"
-              />
-            </template>
-          </AppFormField>
+            <div class="customer-commission-section__header">
+              <strong>کمیسیون هر کالا (به هزار تومان)</strong>
+              <p class="customer-meta-label">
+                مثلاً برای ۳۰۰٬۰۰۰ تومان عدد ۳۰۰ وارد کنید. خالی = ۰ تومان.
+              </p>
+            </div>
+            <AppLoadingState
+              v-if="commoditiesLoading && !systemCommodities.length"
+              label="در حال دریافت فهرست کالاها"
+            />
+            <WorkspaceNotice
+              v-else-if="commoditiesError && !systemCommodities.length"
+              v2-scope
+              tone="danger"
+              title="خطا در دریافت کالاها"
+              :message="commoditiesError"
+            >
+              <AppButton size="sm" variant="secondary" @click="loadSystemCommodities">
+                تلاش دوباره
+              </AppButton>
+            </WorkspaceNotice>
+            <div v-else class="customer-commission-grid">
+              <AppFormField
+                v-for="commodity in systemCommodities"
+                :key="commodity.id"
+                :label="commodity.name"
+                :hint="
+                  commissionPreviewText(
+                    customerState.createForm.commodity_commissions[String(commodity.id)],
+                    commodity.name,
+                  )
+                "
+              >
+                <template #default="{ id }">
+                  <AppInput
+                    :id="id"
+                    v-model="
+                      customerState.createForm.commodity_commissions[String(commodity.id)]
+                    "
+                    inputmode="numeric"
+                    placeholder="مثلاً ۳۰۰"
+                    :aria-label="`کمیسیون ${commodity.name} به هزار تومان`"
+                  />
+                </template>
+              </AppFormField>
+            </div>
+          </div>
 
           <div class="customer-edit-form-grid ui-v2-workspace-customer-form-grid">
             <AppFormField label="حداقل مقدار معامله">
@@ -2472,6 +2633,33 @@ onBeforeUnmount(() => {
   display: grid;
   gap: 0.75rem;
   grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+}
+
+.customer-commission-section {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: 0.65rem;
+  padding: 0.85rem;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-medium);
+  background: var(--md-sys-color-surface-container);
+}
+
+.customer-commission-section__header {
+  display: grid;
+  gap: 0.25rem;
+}
+
+.customer-commission-section__header strong {
+  font-size: var(--md-sys-typescale-title-small-size);
+  font-weight: 700;
+  color: var(--md-sys-color-on-surface);
+}
+
+.customer-commission-grid {
+  display: grid;
+  gap: 0.65rem;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
 }
 
 .customer-financial-review__heading,
