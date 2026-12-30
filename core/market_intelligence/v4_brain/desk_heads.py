@@ -130,7 +130,7 @@ def fit_nonneg_convex_weights(
     *,
     l2_to_uniform: float = 0.01,
     huber_delta: float = 1.5,
-    ic_gate: float = 0.01,
+    ic_gate: float = 0.02,
     return_active_mask: bool = False,
 ) -> Any:
     """Solve ``min_{w>=0, sum w = 1} Huber((y - P w)/scale) + lam * ||w - u||^2`` with in-fold IC gate."""
@@ -334,14 +334,14 @@ class V4DeskHeadCombiner:
                     pred_i = alpha * p1 + (1.0 - alpha) * Pf[:, 3]
                     res_n = (yf - pred_i) / scale
                     loss = float(np.mean(_huber_loss(res_n, delta=1.5)))
-                    reg = 0.03 * ((w_hr - 1.0) ** 2 + (w_x - 1.0) ** 2 + (w_bb - 1.0) ** 2) + 0.02 * ((alpha - 0.50) ** 2)
+                    reg = 0.015 * ((w_hr - 0.85) ** 2 + (w_x - 0.85) ** 2 + (w_bb - 0.85) ** 2) + 0.02 * ((alpha - 0.50) ** 2)
                     return loss + reg
 
                 opt = minimize(
                     obj_sb,
                     x0=np.array([0.85, 0.85, 0.85, 0.50], dtype=np.float64),
                     method="L-BFGS-B",
-                    bounds=[(0.25, 1.25), (0.25, 1.25), (0.25, 1.25), (0.15, 0.85)],
+                    bounds=[(0.0, 1.25), (0.0, 1.25), (0.0, 1.25), (0.15, 0.85)],
                 )
                 w_hr, w_x, w_bb, alpha = opt.x if (opt.success and np.all(np.isfinite(opt.x))) else (0.85, 0.85, 0.85, 0.50)
                 self._structural_alpha = float(alpha)

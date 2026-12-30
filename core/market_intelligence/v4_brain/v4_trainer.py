@@ -81,7 +81,7 @@ POD_SPECS: dict[str, list[tuple[str, str, str, int | None]]] = {
     ],
     "XAU": [
         ("XAU_POD1_TECH_MTF", "POD1", "lgbm_std", None),
-        ("XAU_POD2_INTERMARKET_24H", "POD2", "lgbm_shallow", 45),
+        ("XAU_POD2_INTERMARKET_24H", "POD2", "ridge_demeaned", None),
     ],
     "ABSHODEH": [
         ("BUBBLE_POD1_MEANREV", "POD1", "hgb_sklearn", None),
@@ -165,7 +165,7 @@ def _compute_strict_oof_pipeline_for_horizon(
     desk_datasets: dict[str, dict[str, Any]],
     horizon_min: int,
     *,
-    n_oof_folds: int = 4,
+    n_oof_folds: int = 6,
 ) -> dict[str, Any]:
     """Run strictly leak-free OOF generation for Desks 1-4 heads and Master Brain."""
     h_i = int(horizon_min)
@@ -182,17 +182,17 @@ def _compute_strict_oof_pipeline_for_horizon(
             if dispatch == "OFFER_6D":
                 pod_oof_map[pnm] = generate_causal_oof_offer_6d_pod(
                     ds["pat_counts"], ds["ctx_6d"], ds["targets"][h_i], ds["grid_epochs"],
-                    kind=kind, sample_weight=ds["warmup_weight"], n_folds=n_oof_folds,
+                    kind=kind, sample_weight=ds["warmup_weight"], n_folds=n_oof_folds, min_train_frac=0.25,
                 )
             elif dispatch == "POD1":
                 pod_oof_map[pnm] = generate_causal_oof_tabular_pod(
                     ds["X_pod1"], ds["targets"][h_i], ds["grid_epochs"],
-                    kind=kind, rolling_days=roll_days, sample_weight=ds["warmup_weight"], n_folds=n_oof_folds,
+                    kind=kind, rolling_days=roll_days, sample_weight=ds["warmup_weight"], n_folds=n_oof_folds, min_train_frac=0.25,
                 )
             else:
                 pod_oof_map[pnm] = generate_causal_oof_tabular_pod(
                     ds["X_pod2"], ds["targets"][h_i], ds["grid_epochs"],
-                    kind=kind, rolling_days=roll_days, sample_weight=ds["warmup_weight"], n_folds=n_oof_folds,
+                    kind=kind, rolling_days=roll_days, sample_weight=ds["warmup_weight"], n_folds=n_oof_folds, min_train_frac=0.25,
                 )
         ep_c, y_c, P_c, Pb_c, pn_c = _align_pod_dict(pod_oof_map)
         desk_pod_oof[dk] = (ep_c, y_c, P_c, Pb_c, pn_c)
@@ -202,6 +202,7 @@ def _compute_strict_oof_pipeline_for_horizon(
             method=LOCKED_HEAD_METHODS[dk][h_i],
             horizon_sec=h_sec,
             n_folds=n_oof_folds,
+            min_train_frac=0.25,
         )
         pod_mets: dict[str, dict[str, Any]] = {}
         for j_p, pnm in enumerate(pn_c):
@@ -240,7 +241,7 @@ def _compute_strict_oof_pipeline_for_horizon(
     )
     Pm, Pbm, ctx_m, dnames = build_topology_matrices(aligned, "TOPOLOGY_B_DIRECT_4DESK")
     m_method = LOCKED_MASTER_METHODS[h_i]
-    m_folds = purged_walk_forward_splits(ap_ep, n_folds=n_oof_folds, min_train_frac=0.35, embargo_sec=14_400)
+    m_folds = purged_walk_forward_splits(ap_ep, n_folds=n_oof_folds, min_train_frac=0.25, embargo_sec=14_400)
 
     ep_l, y_l, pr_l, ql_l, qh_l, pb_l, ag_l = [], [], [], [], [], [], []
     for f in m_folds:
@@ -327,7 +328,7 @@ def evaluate_v4_production_oos(
     xau_inst_db: Path | str = V4_XAU_INSTITUTIONAL_DB,
     data_dir: Path | str = V4_DATA_DIR,
     shared_events: tuple[np.ndarray, np.ndarray] | None = None,
-    n_oof_folds: int = 4,
+    n_oof_folds: int = 6,
     horizons: tuple[int, ...] = HORIZONS_MINUTES,
     skip_offer_scan_if_missing: bool = False,
 ) -> dict[int, dict[str, Any]]:
@@ -410,7 +411,7 @@ def train_v4_bundle(
     xau_inst_db: Path | str = V4_XAU_INSTITUTIONAL_DB,
     data_dir: Path | str = V4_DATA_DIR,
     shared_events: tuple[np.ndarray, np.ndarray] | None = None,
-    n_oof_folds: int = 4,
+    n_oof_folds: int = 6,
     horizons: tuple[int, ...] = HORIZONS_MINUTES,
     skip_offer_scan_if_missing: bool = False,
     enforce_promotion_gate: bool = True,
