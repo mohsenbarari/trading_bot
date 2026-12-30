@@ -2610,7 +2610,8 @@ def test_bug16_coherent_eval_reachability_ctx_and_52_component_gate(tmp_path: Pa
     assert LOCKED_HEAD_METHODS["XAU"][30] == "CONVEX_NONNEG"
     assert LOCKED_HEAD_METHODS["XAU"][240] == "CONVEX_NONNEG"
     assert POD_SPECS["XAU"][0][2] == "lgbm_std"
-    assert POD_SPECS["XAU"][1][2] == "lgbm_shallow"
+    assert POD_SPECS["XAU"][1][2] == "ridge_demeaned"
+    assert POD_SPECS["XAU"][1][3] is None
 
     # 4. Reviewer regressions: NaN/Inf in prob_up excluded (not counted as coherent FLAT/no-disagreement);
     #    flat_bps <= 0 rejected; ctx_dim mismatch caught into issues instead of uncaught crash.
@@ -3086,10 +3087,11 @@ def test_bug19_locks_gate_and_missing_coverage(tmp_path: Path) -> None:
     }), encoding="utf-8")
     m5 = d_l5 / "master_v4_brain.sqlite3"
     init_master_db(m5)
+    t_open_stall = tehran_day_epoch(date(2026, 12, 22), 12, 0)
     with open_db(m5) as con:
         for i in range(3):
             insert_master_signal(
-                con, origin_epoch=now_i - 20_000 + i * 900, horizon_min=60, model_id="m",
+                con, origin_epoch=t_open_stall + i * 900, horizon_min=60, model_id="m",
                 origin_price=100_000_000.0, pred_price=100_010_000.0,
                 pred_return_bps=1.0, pred_direction="UP", pred_prob=0.55, q10_bps=-10.0, q90_bps=12.0,
             )
@@ -3213,6 +3215,90 @@ def test_v410_lock4_distinct_origins_anti_pendulum(tmp_path: Path):
     for pod_id in ("BUBBLE_POD1_MEANREV", "BUBBLE_POD2_OFFER_6D"):
         for h in (30, 60, 120, 240):
             assert any(msg.startswith(f"ABSHODEH.pods.{pod_id}.h{h}: collapsed flat_share=") and "origins=20" in msg for msg in r_flat_20["issues"]), r_flat_20["issues"]
+
+
+def test_v411_structural_blend_shrinks_noisy_leg_preserves_bubble_parity():
+    from core.market_intelligence.v4_brain.desk_heads import V4DeskHeadCombiner
+
+    rng = np.random.default_rng(77)
+    n = 360
+
+    # Extreme A: XAU leg (col 1) is inverted noise while HERAT, BUBBLE, ABPRICE carry real parity signal
+    p_hr = rng.normal(0.0, 10.0, size=n)
+    p_x_bad = -0.8 * p_hr + rng.normal(0.0, 12.0, size=n)
+    p_bb = rng.normal(0.0, 10.0, size=n)
+    p_ap = 0.7 * (p_hr + p_bb) + rng.normal(0.0, 5.0, size=n)
+    y_a = 0.5 * (p_hr + p_bb) + 0.5 * p_ap + rng.normal(0.0, 2.5, size=n)
+    P_a = np.column_stack([p_hr, p_x_bad, p_bb, p_ap])
+    Pb_a = np.clip(0.5 + P_a / 40.0, 0.05, 0.95)
+    sb_a = V4DeskHeadCombiner(method="STRUCTURAL_BLEND").fit(P_a, Pb_a, y_a)
+    assert sb_a.weights is not None
+    w_hr_a = float(sb_a.weights[0] / sb_a._structural_alpha)
+    w_x_a = float(sb_a.weights[1] / sb_a._structural_alpha)
+    w_bb_a = float(sb_a.weights[2] / sb_a._structural_alpha)
+    assert w_x_a < 0.20, f"expected noisy XAU leg to shrink < 0.20, got {w_x_a:.4f}"
+    assert w_hr_a > 0.25 and w_bb_a > 0.25, f"expected informative legs preserved: hr={w_hr_a:.4f}, bb={w_bb_a:.4f}"
+
+    # Extreme B: Bubble (col 2) is negatively correlated with Herat+XAU (near-zero marginal corr with y),
+    # yet carries exact structural additive parity weight — MUST NOT be zeroed out!
+    p0 = rng.normal(0.0, 12.0, size=n)
+    p1 = rng.normal(0.0, 12.0, size=n)
+    p2 = -0.60 * (p0 + p1) + rng.normal(0.0, 6.0, size=n)
+    p3 = (p0 + p1 + p2) + rng.normal(0.0, 3.0, size=n)
+    y_b = 0.5 * (p0 + p1 + p2) + 0.5 * p3 + rng.normal(0.0, 2.0, size=n)
+    P_b = np.column_stack([p0, p1, p2, p3])
+    Pb_b = np.clip(0.5 + P_b / 40.0, 0.05, 0.95)
+    sb_b = V4DeskHeadCombiner(method="STRUCTURAL_BLEND").fit(P_b, Pb_b, y_b)
+    assert sb_b.weights is not None
+    assert float(np.sum(sb_b.weights)) > 1.2, f"expected additive sum(w) > 1.2, got {sb_b.weights}"
+    assert float(sb_b.weights[2]) > 0.15, f"expected negatively-correlated BUBBLE leg preserved > 0.15, got {sb_b.weights}"
+
+
+def test_v411_lock4_scopes_live_collapse_to_active_trained_epoch(tmp_path: Path):
+    import json
+    from datetime import datetime, timezone
+    from core.market_intelligence.v4_brain.anti_bug_locks import check_direction_balance_lock
+    from core.market_intelligence.v4_brain.contracts import ENGINE_VERSION
+    from core.market_intelligence.v4_brain.db_store import init_master_db, insert_master_signal, open_db
+
+    t_train = int(datetime(2026, 12, 30, 9, 0, tzinfo=timezone.utc).timestamp())
+
+    def _setup(sub: Path, old_flat: int, new_dirs: list[str]) -> dict:
+        (sub / "models").mkdir(parents=True, exist_ok=True)
+        (sub / "models" / "v4_bundle_meta.json").write_text(
+            json.dumps({
+                "engine_version": ENGINE_VERSION,
+                "trained_epoch": t_train,
+                "pre_promotion_gate": {"enforced": False, "passed": True},
+            }),
+            encoding="utf-8",
+        )
+        mdb = sub / "master_v4_brain.sqlite3"
+        init_master_db(mdb)
+        with open_db(mdb) as con:
+            for i in range(old_flat):
+                insert_master_signal(
+                    con, origin_epoch=t_train - (i + 1) * 900, horizon_min=60, model_id="old",
+                    origin_price=100_000_000.0, pred_price=100_000_000.0,
+                    pred_return_bps=0.0, pred_direction="FLAT", pred_prob=0.50, q10_bps=-10.0, q90_bps=10.0,
+                )
+            for i, d in enumerate(new_dirs):
+                ret = 10.0 if d == "UP" else (-10.0 if d == "DOWN" else 0.0)
+                pb = 0.65 if d == "UP" else (0.35 if d == "DOWN" else 0.50)
+                insert_master_signal(
+                    con, origin_epoch=t_train + i * 900, horizon_min=60, model_id="new",
+                    origin_price=100_000_000.0, pred_price=100_000_000.0 * (1.0 + ret / 10_000.0),
+                    pred_return_bps=ret, pred_direction=d, pred_prob=pb, q10_bps=-15.0, q90_bps=15.0,
+                )
+        return check_direction_balance_lock(sub)
+
+    # Extreme A: 25 collapsed FLAT rows BEFORE trained_epoch + 3 balanced rows AT/AFTER -> MUST PASS
+    r_ok = _setup(tmp_path / "scoped_ok", 25, ["UP", "DOWN", "FLAT"])
+    assert not any("MASTER" in msg for msg in r_ok["issues"]), r_ok["issues"]
+
+    # Extreme B: 20 collapsed FLAT rows AT/AFTER trained_epoch -> MUST FAIL
+    r_bad = _setup(tmp_path / "scoped_bad", 0, ["FLAT"] * 20)
+    assert any("MASTER" in msg and "flat_share" in msg for msg in r_bad["issues"]), r_bad["issues"]
 
 
 
