@@ -431,6 +431,23 @@ def check_direction_balance_lock(
     flat_stats: dict[str, float] = {}
     checked_ledgers = 0
 
+    def _reject_nonfinite_meta(tok: str) -> Any:
+        raise ValueError(f"non_finite_json_token:{tok}")
+
+    meta_path = root / "models" / "v4_bundle_meta.json"
+    active_trained_epoch: int | None = None
+    meta_loaded: dict[str, Any] | None = None
+    if meta_path.exists():
+        try:
+            parsed_m = json.loads(meta_path.read_text(encoding="utf-8"), parse_constant=_reject_nonfinite_meta)
+            if isinstance(parsed_m, dict):
+                meta_loaded = parsed_m
+                te_raw = parsed_m.get("trained_epoch")
+                if isinstance(te_raw, (int, float)) and not isinstance(te_raw, bool) and math.isfinite(float(te_raw)) and int(te_raw) > 0:
+                    active_trained_epoch = int(te_raw)
+        except Exception:
+            meta_loaded = None
+
     checks: list[tuple[str, Path, str, str]] = []
     for dk in ("HERAT", "XAU", "ABSHODEH", "ABSHODEH_PRICE"):
         dbp = root / DESK_DB_FILENAMES[dk]
@@ -457,11 +474,21 @@ def check_direction_balance_lock(
             if invalid_dirs > 0:
                 issues.append(f"{label}: {invalid_dirs} invalid pred_direction strings")
 
+            # Scope live collapse checks to the active trained bundle so superseded/historical
+            # cycles never permanently poison post-fix audits (schema & invalid_dirs still span ALL rows).
+            bal_rows = (
+                [r for r in rows if int(r[3]) >= active_trained_epoch]
+                if active_trained_epoch is not None
+                else rows
+            )
+            if not bal_rows:
+                continue
+
             # Aggregate check + per-horizon (and per-(pod_id, horizon_min)) check
             groups: dict[str, list[tuple[int, str]]] = {
-                "ALL": [(int(r[3]), str(r[2] or "").upper()) for r in rows]
+                "ALL": [(int(r[3]), str(r[2] or "").upper()) for r in bal_rows]
             }
-            for r in rows:
+            for r in bal_rows:
                 h_i = int(r[0])
                 p_id = str(r[1] or "")
                 d_s = str(r[2] or "").upper()
@@ -494,15 +521,11 @@ def check_direction_balance_lock(
         finally:
             con.close()
 
-    def _reject_nonfinite_meta(tok: str) -> Any:
-        raise ValueError(f"non_finite_json_token:{tok}")
-
-    meta_path = root / "models" / "v4_bundle_meta.json"
     if not meta_path.exists():
         issues.append("OOS_META: missing models/v4_bundle_meta.json")
     else:
         try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"), parse_constant=_reject_nonfinite_meta)
+            meta = meta_loaded if meta_loaded is not None else json.loads(meta_path.read_text(encoding="utf-8"), parse_constant=_reject_nonfinite_meta)
 
             def _audit_oos_entry(stat_lbl: str, hmet: Any) -> None:
                 if not isinstance(hmet, dict):
