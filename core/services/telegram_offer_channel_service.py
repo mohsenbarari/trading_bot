@@ -36,6 +36,7 @@ logger = logging.getLogger(__name__)
 INVISIBLE_CHANNEL_PADDING = "\u2800" * 35
 TELEGRAM_MESSAGE_NOT_MODIFIED = "message is not modified"
 TELEGRAM_OFFER_FULLY_TRADED_TAG = "🤝 ✅"
+TELEGRAM_OFFER_EXPIRED_TAG = "❌"
 # Telegram chooses paragraph alignment from Unicode direction. Partial-trade
 # tags used to contain the Persian word «تا», which made only that footer RTL
 # and pulled it away from the bottom-left terminal marker position. Keep the
@@ -246,21 +247,12 @@ def offer_channel_visual_noop_reason(
 ) -> str | None:
     """Return why the existing Telegram channel post must remain untouched.
 
-    Untraded expiry intentionally keeps the last useful channel presentation,
-    including its inline buttons.  Likewise, the final-tail boundary after
-    overtime is a business-state transition only: the already-rendered
-    hourglass and buttons stay in place.  Trade-driven edits are deliberately
-    excluded so partial and full trade presentation keeps its existing rules.
+    The final-tail boundary after overtime is a business-state transition only:
+    the already-rendered hourglass and buttons stay in place.  Expired and
+    trade-driven terminal edits are applied normally so users see the right
+    marker and inline buttons are removed.
     """
     status = _status_value(getattr(offer, "status", None))
-    if status == OfferStatus.EXPIRED.value:
-        completed_quantity = (
-            traded_quantity
-            if traded_quantity is not None
-            else infer_traded_quantity_from_offer(offer)
-        )
-        if not completed_quantity or completed_quantity <= 0:
-            return UNTRADED_EXPIRED_CHANNEL_POST_PRESERVED
     if (
         status == OfferStatus.ACTIVE.value
         and str(lifecycle_phase or "").strip().lower() == "final_tail"
@@ -293,7 +285,7 @@ def get_offer_channel_history_tag(offer: Any, traded_quantity: Optional[int] = N
             else tag
         )
         return tagged
-    return None
+    return TELEGRAM_OFFER_EXPIRED_TAG
 
 
 def _left_aligned_offer_channel_history_footer(history_tag: Any) -> str:

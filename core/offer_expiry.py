@@ -5,9 +5,8 @@ Background task for auto-expiring offers based on trading settings.
 This task runs periodically and expires any ACTIVE offers that have 
 exceeded their time limit (offer_expiry_minutes).
 
-It also reconciles the channel delivery state. Untraded expired posts are
-intentionally left visually unchanged; authoritative trade validation still
-rejects interactions with inactive offers.
+It also applies the terminal channel message state so users can no longer
+interact with expired offers and see the right history marker (`❌`).
 """
 import asyncio
 import logging
@@ -233,8 +232,7 @@ async def expire_stale_offers() -> int:
         
         logger.info(f"⏰ Auto-expired {count} offers: {offer_ids}")
         
-        # Reconcile Telegram delivery state. The renderer deliberately leaves
-        # untraded expired channel posts and their existing buttons untouched.
+        # Apply terminal channel state on foreign (`❌`) and remove interactive buttons.
         for offer in expiry_result.expired_offers:
             await apply_offer_channel_state(offer, reason="auto_expire_time_limit")
         

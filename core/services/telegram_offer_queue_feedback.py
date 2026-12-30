@@ -17,7 +17,6 @@ from core.services.telegram_offer_publication_service import (
 )
 from core.services.telegram_offer_channel_service import (
     OVERTIME_FINAL_CHANNEL_POST_PRESERVED,
-    UNTRADED_EXPIRED_CHANNEL_POST_PRESERVED,
 )
 from core.services.telegram_offer_queue_service import (
     TelegramOfferQueueError,
@@ -64,7 +63,6 @@ _HOLD_OUTCOMES = frozenset(
 _CHANNEL_VISUAL_NOOP_REASONS = frozenset(
     {
         OVERTIME_FINAL_CHANNEL_POST_PRESERVED,
-        UNTRADED_EXPIRED_CHANNEL_POST_PRESERVED,
     }
 )
 

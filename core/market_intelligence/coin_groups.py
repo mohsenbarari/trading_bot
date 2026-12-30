@@ -28,6 +28,7 @@ COIN_GROUP_PARSER_VERSION = "coin-group-rules-v11-owner-calibrated"
 _TEHRAN_TZ = ZoneInfo("Asia/Tehran")
 _DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 _ARABIC_LETTERS = str.maketrans({"ي": "ی", "ى": "ی", "ك": "ک"})
+_ARABIC_DIACRITICS_RE = re.compile(r"[\u064b-\u065f\u0670]")
 # Dot and slash are genuine thousands separators when they are attached to
 # exactly three trailing digits.  Whitespace-delimited `/ 5 تا` remains two
 # fields because it cannot match the grouped branch.
@@ -56,17 +57,22 @@ _NON_OFFER = re.compile(
     r"آماده\s*بکار|عضو\s+شدند"
 )
 _WEEKDAY_RE = re.compile(
-    r"(?<![آ-ی])(پنج\s*شنبه|پنجشنبه|چهار\s*شنبه|چهارشنبه|"
-    r"سه\s*شنبه|دو\s*شنبه|دوشنبه|یک\s*شنبه|یکشنبه|جمعه|شنبه)(?![آ-ی])"
+    r"(?<![آ-ی])(پنج\s*شنبه|پنجشنبه|5\s*شنبه|چهار\s*شنبه|چهارشنبه|4\s*شنبه|"
+    r"سه\s*شنبه|3\s*شنبه|دو\s*شنبه|دوشنبه|2\s*شنبه|یک\s*شنبه|یکشنبه|1\s*شنبه|جمعه|شنبه)(?![آ-ی])"
 )
 _WEEKDAY_TOKEN_TO_PY = {
     "دوشنبه": 0,
+    "2شنبه": 0,
     "سهشنبه": 1,
+    "3شنبه": 1,
     "چهارشنبه": 2,
+    "4شنبه": 2,
     "پنجشنبه": 3,
+    "5شنبه": 3,
     "جمعه": 4,
     "شنبه": 5,
     "یکشنبه": 6,
+    "1شنبه": 6,
 }
 # Owner calendar rules R02 & R15: Thu is semi-holiday, Fri is closed.
 _CALENDAR_SETTLEMENT_MAP: dict[tuple[int, int], str] = {
@@ -171,6 +177,7 @@ class ParsedCoinGroupOffer:
 
 def _text(value: str) -> str:
     normalized = str(value or "").translate(_DIGITS).translate(_ARABIC_LETTERS)
+    normalized = _ARABIC_DIACRITICS_RE.sub("", normalized)
     normalized = normalized.replace("\u200c", " ").replace("\u200f", " ")
     # Recover common missing-space forms before tokenization.
     normalized = re.sub(
@@ -191,7 +198,7 @@ def _commodity(text: str) -> str | None:
         return "ONE_GRAM"
     low_date = bool(
         re.search(
-            r"تاریخ\s*(?:پایین|پاین|پایبن)|(?<![آ-ی])ت\s*\.?\s*پ(?![آ-ی])|"
+            r"تاریخ\s*(?:پایین|پاین|پایبن)|تاریخ\s*پ(?![آ-ی])|سال\s*پایین|(?<![آ-ی])ت\s*\.?\s*پ(?![آ-ی])|"
             r"(?:(?<![آ-ی])|(?<=تا))(?<!خیلی\s)(?:پایین|پاین|پایبن)(?![آ-ی])|"
             r"(?<![آ-ی])پ(?![آ-ی])|"
             # Traders also describe old-date quarter/half coins by the
@@ -201,13 +208,13 @@ def _commodity(text: str) -> str | None:
             text,
         )
     )
-    if re.search(r"(?:ربع|ریع|(?<![آ-ی])رب)(?![آ-ی])", text):
+    if re.search(r"(?:(?:(?<![آ-ی])|(?<=تا))(?:ربع|ریع)|(?<![آ-ی])رب)(?![آ-ی])", text):
         return "QUARTER_LOW_DATE" if low_date else "QUARTER_BAHAR"
     if re.search(r"نیم(?![آ-ی])(?!\s*(?:ساعت|ساعته|روز|درصد))", text):
         return "HALF_LOW_DATE" if low_date else "HALF_BAHAR"
     if low_date:
         return "BAHAR"
-    if re.search(r"(?:بهار|آزادی)(?![آ-ی])", text):
+    if re.search(r"(?:بهار|آزادی|ازادی)(?![آ-ی])", text):
         return "BAHAR"
     if re.search(r"(?:امام(?:ی)?|تمام|سکه\s+جدید|سکه\s+بانکی)(?![آ-ی])", text):
         return "IMAM"
@@ -256,29 +263,80 @@ def _word_quantity(text: str) -> tuple[int | None, list[tuple[int, int]]]:
 def _explicit_quantity(
     text: str,
     excluded_spans: Iterable[tuple[int, int]] = (),
+    *,
+    price_context: Mapping[str, Sequence[int]] | None = None,
 ) -> tuple[int | None, list[tuple[int, int]]]:
     for match in _QUANTITY.finditer(text):
         if _spans_overlap(match.span(1), excluded_spans):
             continue
         quantity = int(match.group(1))
-        if 1 <= quantity <= 100:
-            return quantity, [match.span(1)]
-    glued_match = re.search(r"(?<!\d)(\d{1,3})(?=[خف](?:\s|\d|[.،,:؛]|$)|کشیک)", text)
+        if not 1 <= quantity <= 999:
+            continue
+        if quantity > 100:
+            unit_tail = match.group(0)[len(match.group(1)):].strip()
+            if unit_tail == "تا":
+                following = re.match(r"\s*(\d{3,6})(?!\d)", text[match.end():])
+                if following is not None:
+                    other = int(following.group(1))
+                    if other > 0 and abs(quantity - other) / max(quantity, other) <= 0.04:
+                        continue
+        return quantity, [match.span(1)]
+    glued_match = re.search(r"(?<!\d)(\d{1,3})\s?(?=[خف](?:\s|\d|[.،,:؛]|$)|کشیک)", text)
     if glued_match is not None and not _spans_overlap(glued_match.span(1), excluded_spans):
         # Do not treat standalone `<price>ف` (like `76ف`) as a quantity when no
         # other non-excluded number exists to serve as the offer price.
-        is_keshik_glued = text[glued_match.end(1) :].startswith("کشیک")
+        is_keshik_glued = text[glued_match.end(1) :].lstrip().startswith("کشیک")
         other_non_excluded = [
             m
             for m in _NUMBER.finditer(text)
             if not _spans_overlap(m.span(1), (*excluded_spans, glued_match.span(1)))
         ]
         quantity = int(glued_match.group(1))
-        if 1 <= quantity <= 100 and (is_keshik_glued or len(other_non_excluded) >= 1):
+        has_separated_space = glued_match.group(0) != glued_match.group(1)
+        has_full_other_price = any(
+            len(re.sub(r"\D", "", m.group(1))) >= 5 or bool(re.search(r"[٬،,./]", m.group(1)))
+            for m in other_non_excluded
+        )
+        # Guard against `<price>ف <qty>` inversion (e.g. `71ف 30`) when price_context
+        # shows the glued number matches an active price far better than the other small number.
+        glued_looks_like_price = False
+        if (
+            not has_separated_space
+            and not is_keshik_glued
+            and not has_full_other_price
+            and 30 <= quantity <= 100
+            and len(other_non_excluded) == 1
+            and price_context
+        ):
+            other_digits = re.sub(r"\D", "", other_non_excluded[0].group(1))
+            if other_digits.isdigit() and 1 <= int(other_digits) <= 100:
+                other_val = int(other_digits) * 1000
+                glued_val = quantity * 1000
+                centers = [
+                    float(median(tuple(int(item) for item in prices)))
+                    for prices in price_context.values()
+                    if prices
+                ]
+                if centers:
+                    glued_dist = min(abs(glued_val - c) / c for c in centers if c > 0)
+                    other_dist = min(abs(other_val - c) / c for c in centers if c > 0)
+                    if glued_dist <= _CONTEXTUAL_PRICE_MAXIMUM_RELATIVE_DISTANCE and other_dist > _CONTEXTUAL_PRICE_MAXIMUM_RELATIVE_DISTANCE:
+                        glued_looks_like_price = True
+        if (
+            1 <= quantity <= 100
+            and not glued_looks_like_price
+            and (
+                (has_separated_space and has_full_other_price)
+                or (not has_separated_space and (is_keshik_glued or len(other_non_excluded) >= 1))
+            )
+        ):
             return quantity, [glued_match.span(1)]
     word_value, word_spans = _word_quantity(text)
     if word_value is not None and not any(_spans_overlap(sp, excluded_spans) for sp in word_spans):
         return word_value, word_spans
+    bare_one_match = re.search(r"(?<![آ-ی])(یه|یک)\s+(?=(?:امام|بهار|نیم|ربع|گرمی))", text)
+    if bare_one_match is not None and not _spans_overlap(bare_one_match.span(1), excluded_spans):
+        return 1, [bare_one_match.span(1)]
     alias = _QUANTITY_ALIASES.search(text)
     if alias is None or _spans_overlap(alias.span(), excluded_spans):
         return None, []
@@ -686,6 +744,7 @@ def parse_coin_group_offers(
     source: CoinGroupMessageInput,
     *,
     price_context: Mapping[str, Sequence[int]] | None = None,
+    allow_single_account: bool = False,
 ) -> list[ParsedCoinGroupOffer]:
     """Parse only self-contained offer lines; unrelated text or Owner-ignored forms yield no fact."""
 
@@ -695,7 +754,7 @@ def parse_coin_group_offers(
     if (
         not whole
         or _NON_OFFER.search(whole)
-        or is_takht_single_account(whole)
+        or (not allow_single_account and is_takht_single_account(whole))
         or _IGNORE_BAHAM_OR_SWAP.search(whole)
         or _IGNORE_PAST_REPORT_OR_INQUIRY.search(whole)
     ):
@@ -708,7 +767,7 @@ def parse_coin_group_offers(
         results: list[ParsedCoinGroupOffer] = []
         for text in segments:
             if (
-                is_takht_single_account(text)
+                (not allow_single_account and is_takht_single_account(text))
                 or _IGNORE_BAHAM_OR_SWAP.search(text)
                 or _IGNORE_PAST_REPORT_OR_INQUIRY.search(text)
             ):
@@ -723,6 +782,7 @@ def parse_coin_group_offers(
             quantity, quantity_spans = _explicit_quantity(
                 text,
                 (*year_spans, *cond_spans),
+                price_context=price_context,
             )
             remaining_numbers = [
                 match

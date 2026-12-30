@@ -468,6 +468,69 @@ class CoinGroupObservationTests(unittest.TestCase):
             ["EXPLICIT_COMMODITY_TOKEN"],
         )
 
+    def test_estimator_default_rejects_single_account_and_ambiguous_choices(self) -> None:
+        # Estimator default allow_single_account=False MUST keep rejecting single-account/takht offers.
+        single_res = parse_coin_group_offers(
+            CoinGroupMessageInput(
+                group_number=2,
+                source_event_id="single-acct-1",
+                published_at_utc="2026-12-28T09:00:00Z",
+                available_at_utc="2026-12-28T09:00:05Z",
+                text="10 تا امام تک حساب 252100 خ",
+            )
+        )
+        self.assertEqual([o for o in single_res if o.quality_state == "ELIGIBLE"], [])
+
+        # Bridge/parser mode allow_single_account=True accepts the same offer with severity 85.
+        allowed_res = parse_coin_group_offers(
+            CoinGroupMessageInput(
+                group_number=2,
+                source_event_id="single-acct-2",
+                published_at_utc="2026-12-28T09:00:00Z",
+                available_at_utc="2026-12-28T09:00:05Z",
+                text="10 تا امام تک حساب شب حساب 252100 خ",
+            ),
+            allow_single_account=True,
+        )
+        eligible = [o for o in allowed_res if o.quality_state == "ELIGIBLE"]
+        self.assertEqual(len(eligible), 1)
+        self.assertEqual(eligible[0].price_project_thousand_toman, 252100)
+
+        # Ambiguous quantity choices remain rejected in coin_groups (weekday alternatives are blocked by parser_api).
+        res = parse_coin_group_offers(
+            CoinGroupMessageInput(
+                group_number=2,
+                source_event_id="ambig-qty-1",
+                published_at_utc="2026-12-28T09:00:00Z",
+                available_at_utc="2026-12-28T09:00:05Z",
+                text="5 یا 10 امام 252000 خ",
+            ),
+            allow_single_account=True,
+        )
+        self.assertEqual([o for o in res if o.quality_state == "ELIGIBLE"], [])
+
+    def test_condition_regex_recoveries_without_stray_leftovers(self) -> None:
+        from core.market_intelligence.coin_offer_conditions import extract_offer_conditions
+
+        cases = [
+            ("۱۰ تا تک حساب\nشب حساب ۲۵۲۱۰۰ خ", "10 تا 252100 خ", 85),
+            ("۲۰ تا ۲۴۸۸۰۰ خ تک حساب تا ۱۰ شب", "20 تا 248800 خ", 85),
+            ("۱۰تانقدی فیش نیم ساعته ۲۵۱خ", "10تانقدی 251خ", 85),
+            ("١٢ تا ربع ٧٠ تخت خ", "12 تا ربع 70 خ", 85),
+            ("۶ تا ۲۵۰ خ ، حساب.    ۵۰۰  تایم بانک", "6 تا 250 خ", 25),
+            ("۲۰تاپنجشنبه با چک ملت ۲۴۹خ", "20تاپنجشنبه 249خ", 85),
+        ]
+        for raw, expected_core, expected_sev in cases:
+            with self.subTest(raw=raw):
+                axes = extract_offer_conditions(
+                    raw,
+                    event_time_utc="2026-12-28T09:00:00Z",
+                    settlement_term="TOMORROW",
+                    trade_form="PHYSICAL",
+                )
+                self.assertEqual(axes.offer_core_text, expected_core)
+                self.assertEqual(axes.condition_severity_score, expected_sev)
+
 
 if __name__ == "__main__":
     unittest.main()

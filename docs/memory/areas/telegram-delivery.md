@@ -2,7 +2,8 @@
 
 - 2026-09-05 | Staging split has `primary` + `executor` but one Queue owner; redeploy quiesce/recovery/evidence covers both.
 - 2026-09-03 | Redeploy adopts the `AUTHORITY_TRANSFERRED` Market lock after quiescence and retains its inode.
-- 2026-09-03 | Expiry/final-tail preserve Telegram posts/buttons; overtime adds `⏳`. Stale clicks fail authoritative validation; trade edits remain unchanged.
+- 2026-12-30 | Re-enabled Telegram channel offer expiry tag (`❌`) and inline button removal for untraded expired offers (manual, timeout, cancel-all, market-closed, and bridge close/reprice/renew). Active `final_tail` overtime posts remain preserved (`OVERTIME_FINAL_CHANNEL_POST_PRESERVED` with `⏳`).
+- 2026-09-03 | Historical (superseded for untraded expiry by 2026-12-30): Expiry/final-tail preserved Telegram posts/buttons; overtime adds `⏳`. Stale clicks fail authoritative validation; trade edits remain unchanged.
 - 2026-09-02 | Telegram executes only in Finland. SMS exists on both sites but only human-selected Web Writer/generation executes: Finland tries Telegram then the same OTP by SMS after 40s; Iran uses SMS. Ambiguous results never trigger blind resend.
 - 2026-09-01 | Web Writer changes never restrict Finland Bot. Independent Telegram authority keeps all Bot capabilities active; explicit ownership prevents conflicts without silent queuing.
 - 2026-08-29 | Outbox waits stay durable/non-terminal with 1/5/15/60s backoff. Split teardown uses `docker rm -fv`, avoiding anonymous PG volumes.

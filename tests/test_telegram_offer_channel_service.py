@@ -404,7 +404,7 @@ class TelegramOfferChannelServiceTests(unittest.IsolatedAsyncioTestCase):
             )
         )
 
-    def test_terminal_overtime_trade_tag_is_atomic_and_pure_expiry_has_no_tag(self):
+    def test_terminal_overtime_trade_tag_is_atomic_and_expiry_replaces_marker(self):
         traded = make_offer(
             status=OfferStatus.COMPLETED,
             overtime_trade_committed=True,
@@ -429,7 +429,7 @@ class TelegramOfferChannelServiceTests(unittest.IsolatedAsyncioTestCase):
             traded_message,
         )
         self.assertNotIn(channel_service.TELEGRAM_OFFER_OVERTIME_MARKER, plain_message)
-        self.assertNotIn("❌", plain_message)
+        self.assertIn("❌", plain_message)
 
     def test_marker_coexists_with_partial_trade_history_tag(self):
         offer = make_offer(

@@ -150,11 +150,11 @@ SCENARIOS: tuple[Scenario, ...] = (
     ),
     Scenario(
         scenario_id="S11-05",
-        title="Owner expiry from Telegram bot records bot source while preserving the untraded channel post",
+        title="Owner expiry from Telegram bot records bot source and removes Telegram interactions",
         risk_area="expiry_authority",
         coverage_refs=(
             ref("bot_handler", "tests/test_bot_trade_manage_success.py", "test_handle_expire_offer_expires_offer_and_closes_owner_control_message"),
-            ref("telegram_channel_state", "tests/test_telegram_offer_channel_service.py", "test_apply_pure_expired_is_noop_and_preserves_existing_post"),
+            ref("telegram_channel_state", "tests/test_telegram_offer_channel_service.py", "test_apply_pure_expired_edits_text_and_removes_buttons"),
             ref("webapp_api_sync_receive", "tests/test_offers_router_expire.py", "test_internal_expire_records_forwarded_source_metadata"),
         ),
         staging_checks=(
@@ -191,33 +191,34 @@ SCENARIOS: tuple[Scenario, ...] = (
     ),
     Scenario(
         scenario_id="S11-08",
-        title="Telegram markers distinguish traded offers while untraded expiry preserves the post",
+        title="Telegram terminal markers distinguish fully traded, partially traded, and expired offers",
         risk_area="telegram_projection",
         coverage_refs=(
             ref("telegram_channel_state", "tests/test_telegram_offer_channel_service.py", "test_history_tag_contract"),
             ref("telegram_channel_state", "tests/test_telegram_offer_channel_service.py", "test_apply_terminal_completed_edits_text_and_removes_buttons_in_one_request"),
             ref("telegram_channel_state", "tests/test_telegram_offer_channel_service.py", "test_apply_partially_traded_expired_edits_text_and_removes_buttons"),
-            ref("telegram_channel_state", "tests/test_telegram_offer_channel_service.py", "test_apply_pure_expired_is_noop_and_preserves_existing_post"),
+            ref("telegram_channel_state", "tests/test_telegram_offer_channel_service.py", "test_apply_pure_expired_edits_text_and_removes_buttons"),
         ),
         staging_checks=(
             "Inspect one full trade post for the line containing the handshake/check markers.",
             "Inspect one partial trade post for the traded quantity between the handshake/check markers.",
-            "Inspect one untraded expired post and confirm no expired marker is added and its buttons remain visible.",
+            "Inspect one untraded expired post for the expired marker line (`❌`) and removed buttons.",
         ),
     ),
     Scenario(
         scenario_id="S11-09",
-        title="Telegram trade edits stay terminal while expiry and final-tail remain visual no-ops",
+        title="Telegram terminal edits remove inline buttons while final-tail stays a visual no-op",
         risk_area="telegram_projection",
         coverage_refs=(
             ref("telegram_channel_state", "tests/test_telegram_offer_channel_service.py", "test_apply_terminal_completed_edits_text_and_removes_buttons_in_one_request"),
-            ref("telegram_channel_state", "tests/test_telegram_offer_channel_service.py", "test_apply_pure_expired_is_noop_and_preserves_existing_post"),
+            ref("telegram_channel_state", "tests/test_telegram_offer_channel_service.py", "test_apply_pure_expired_edits_text_and_removes_buttons"),
             ref("telegram_channel_state", "tests/test_telegram_offer_channel_service.py", "test_message_not_modified_is_idempotent_success"),
             ref("bot_handler", "tests/test_bot_trade_execute_update_markup.py", "test_update_offer_channel_markup_handles_missing_completed_and_active_offers"),
         ),
         staging_checks=(
             "After partial and full trades, confirm the existing trade markers and button updates are unchanged.",
-            "After untraded expiry or overtime final-tail, confirm no Telegram edit occurs and retained buttons fail safely against authoritative state.",
+            "After untraded expiry, confirm the expired marker (`❌`) is added and inline buttons are removed.",
+            "After overtime final-tail, confirm no Telegram edit occurs and retained buttons fail safely against authoritative state.",
             "Replay the same lifecycle jobs and confirm they settle without duplicate provider edits or queue backlog.",
         ),
     ),

@@ -93,6 +93,9 @@ COMMODITY_CODE_MAP = {
     "HALF_LOW_DATE": "نیم تاریخ پایین",
     "QUARTER_LOW_DATE": "ربع تاریخ پایین",
     "ONE_GRAM": "یک گرمی",
+    "PACK_FULL": "پک تمام",
+    "PACK_HALF": "پک نیم",
+    "PACK_QUARTER": "پک ربع",
 }
 
 _EXCLUDED_ROLES = [UserRole.WATCH]

@@ -36,6 +36,7 @@ CONDITION_FAMILIES = (
 
 _DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 _ARABIC_LETTERS = str.maketrans({"ي": "ی", "ى": "ی", "ك": "ک"})
+_ARABIC_DIACRITICS_RE = re.compile(r"[\u064b-\u065f\u0670]")
 
 _HOUR_WORDS = {
     "یک": 1,
@@ -59,15 +60,15 @@ _CLOCK = (
 _DAYPART = r"(?P<daypart>صبح|ظهر|عصر|شب)?"
 _DEADLINE_RE = re.compile(
     rf"(?:(?:فیش|واریز|پرداخت|تسویه|مهلت)\s*(?:(?:تا\s*)?(?:ساعت|راس)?\s*)?|"
-    rf"راس\s*){_CLOCK}\s*{_DAYPART}"
+    rf"راس\s*){_CLOCK}\s*{_DAYPART}(?:\s*حتما)?"
 )
 _RELATIVE_DEADLINE_RE = re.compile(
     r"(?:فیش|واریز|پرداخت|تسویه|مهلت)\s*(?:تا\s*)?"
     r"(?:(?P<relative_hour>\d+)|"
-    r"(?P<relative_word>یه|یک|دو|سه|چهار|پنج|شش|هفت|هشت))\s*"
-    r"(?:ساعت|ساعته)"
+    r"(?P<relative_word>نیم|یه|یک|دو|سه|چهار|پنج|شش|هفت|هشت))\s*"
+    r"(?:ساعته|ساعت)"
 )
-_BANK_NAMES = r"ملت|ملی|سامان|تجارت|صادرات|پاسارگاد|پارسیان|رفاه|آینده|شهر|مرکزی"
+_BANK_NAMES = r"ملت|ملی|بلو|سامان|تجارت|صادرات|پاسارگاد|پارسیان|رفاه|آینده|شهر|مرکزی"
 _PHRASE_GAP = r"[\s.،,:؛]*"
 _SINGLE_ACCOUNT_PATTERN = r"تک\s*(?:حساب|خساب|ح(?!\S)|فیش|ملت)"
 _SINGLE_ACCOUNT_RE = re.compile(_SINGLE_ACCOUNT_PATTERN)
@@ -94,7 +95,7 @@ _BESHARTE_SETTLEMENT_RE = re.compile(
     r"(?:به\s*شرط|بشرط|شرط)\s*(?:تسویه|واریز|بانکی)"
 )
 _LOW_BANK_LIMIT_OR_MULTI_ACCOUNT_RE = re.compile(
-    r"(?:با\s*)?(?:حساب|خساب|(?<![آ-ی])ح)\s*500(?:\s*(?:میلیونی|تومنی|تمنی))?|"
+    rf"(?:با\s*)?(?:حساب|خساب|(?<![آ-ی])ح){_PHRASE_GAP}500(?:\s*(?:میلیونی|تومنی|تمنی))?|"
     r"500\s*میلیونی|پونصدی|"
     r"(?:با\s*)?(?:دو|سه|چند|چنتا|دوتا|2|3)\s*(?:تا\s*)?(?:حساب|خساب)"
 )
@@ -103,12 +104,16 @@ _EXCLUSION_NUMERIC_CLAUSE_RES: tuple[re.Pattern[str], ...] = (
     _RELATIVE_DEADLINE_RE,
     _REVERSE_CLOCK_DEADLINE_RE,
     re.compile(
-        r"(?:با\s*)?(?:حساب|خساب|(?<![آ-ی])ح)\s*\d{1,4}(?:\s*(?:میلیونی|تومنی|تمنی))?(?!\d|[٬،,./])|"
-        r"\d{1,4}\s*(?:میلیونی|تومنی|تمنی)|"
+        rf"(?:با\s*)?(?:حساب|خساب|(?<![آ-ی])ح){_PHRASE_GAP}(?:زیر\s*)?\d{{1,4}}\s*"
+        r"(?:میلیونی|میلیون|میلیاردی|میلیارد|تومنی|تمنی|م(?![آ-ی]))|"
+        rf"(?:با\s*)?(?:حساب|خساب|(?<![آ-ی])ح){_PHRASE_GAP}(?:500|1000|2000)(?!\d|[٬،,./])|"
+        r"(?:فیش|حساب|خساب)\s*زیر\s*\d{1,4}\s*"
+        r"(?:میلیونی|میلیون|میلیاردی|میلیارد|تومنی|تمنی|م(?![آ-ی]))|"
+        r"\d{1,4}\s*(?:میلیونی|میلیاردی|تومنی|تمنی)|"
         r"تا\s*(?:ساعت\s*)?\d{1,2}(?::\d{2})?(?!\d|[٬،,./])\s*(?:صبح|ظهر|عصر|شب|فیش|پول|واریز|حساب)|"
         r"تا\s+ساعت\s*\d{1,2}(?::\d{2})?(?!\d|[٬،,./])"
     ),
-    re.compile(r"(?:با\s+|حداکثر\s*)(?:\d+|2|3)\s*(?:تا\s*)?(?:حساب|خساب|فیش)"),
+    re.compile(r"(?:با\s+|نهایت\s*|حداکثر\s*)(?:\d+|2|3)\s*(?:تا\s*)?(?:حساب|خساب|فیش)"),
 )
 _BARE_DAYPART_DEADLINE_RE = re.compile(
     r"تا\s*(?P<hour>[01]?\d|2[0-3])(?::(?P<minute>[0-5]\d))?(?!\d|[٬،,./])\s*(?P<daypart>صبح|ظهر|عصر|شب)"
@@ -116,7 +121,7 @@ _BARE_DAYPART_DEADLINE_RE = re.compile(
 _NIGHT_ACCOUNT_PATTERN = (
     r"(?:شب\s*(?:ح(?:ساب)?|خساب)|"
     r"(?<!\S)(?:ش\s*ح(?:ساب)?|شح|ح\s*شب|ح\s*ش)(?!\S)|"
-    r"(?:حساب|خساب)\s*(?:شب|امشب|آخر\s*وقت))"
+    r"(?<!تک\s)(?:حساب|خساب)\s*(?:شب|امشب|آخر\s*وقت))"
 )
 _NIGHT_ACCOUNT_RE = re.compile(_NIGHT_ACCOUNT_PATTERN)
 
@@ -128,43 +133,51 @@ _FAMILY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "PAYMENT_ACCOUNT",
         re.compile(
-            rf"{_SINGLE_ACCOUNT_PATTERN}|"
-            r"(?:دو|سه|چند|چنتا)\s*(?:حساب|خساب)|"
-            r"(?:دو\s*تا|دوتا|سه\s*تا|چندتا|چنتا)\s*(?:حساب|خساب)|"
-            r"\d+\s*تا\s*(?:حساب|خساب)|"
-            r"(?:با\s*)?(?:دو|سه|چند)\s*تا\s*(?:حساب|خساب)|"
-            r"(?:با\s*)?(?:حساب|خساب)\s*\d+(?:\s*(?:تومنی|تمنی|میلیونی))?|"
-            r"(?<!\S)ح\s*\d+\s*(?:تومنی|تمنی|میلیونی)(?!\S)|"
+            rf"شب\s*و\s*تک\s*(?:حساب|خساب)|"
+            rf"(?<![آ-ی])(?:تخت|تحت|تکح)(?![آ-ی])|{_SINGLE_ACCOUNT_PATTERN}|"
+            r"(?:(?:با|نهایت|حداکثر)\s*)?(?:دو|سه|چهار|چند|چنتا)\s*(?:تا\s*)?(?:حساب|خساب)|"
+            r"(?:(?:با|نهایت|حداکثر)\s*)?(?:دوتا|سه\s*تا|چندتا|چنتا)\s*(?:حساب|خساب)|"
+            r"(?:(?:با|نهایت|حداکثر)\s*)?\d+\s*(?:تا\s*)?(?:حساب|خساب)|"
+            rf"(?:با\s*)?(?:حساب|خساب){_PHRASE_GAP}(?:زیر\s*)?\d+\s*(?:تومنی|تمنی|میلیونی|میلیون|میلیاردی|میلیارد|م(?![آ-ی]))|"
+            rf"(?:با\s*)?(?:حساب|خساب){_PHRASE_GAP}(?:500|1000|2000)(?!\d|[٬،,./])|"
+            rf"(?:با\s*)?(?:حساب|خساب){_PHRASE_GAP}(?:یک|دو|سه)\s*میلیاردی|"
+            r"(?:فیش|واریز|تسویه)\s*(?:زیر\s*)?\d+\s*(?:میلیونی|میلیون|میلیاردی|میلیارد|تومنی|تمنی|م(?![آ-ی]))|"
+            r"(?<!\S)ح\s*\d+\s*(?:تومنی|تمنی|میلیونی|میلیون|میلیاردی|میلیارد|م(?![آ-ی]))(?!\S)|"
             r"(?:با\s*)?(?:حساب|خساب)\s*(?:\d+\s*)?"
-            r"(?:زود|رود|سریع|فوری|درشت|آماده|پونصدی|میلیونی|تومنی|تمنی|شرکت)|"
+            r"(?:زود|رود|سریع|فوری|درشت|آماده|اماده|پونصدی|میلیونی|تومنی|تمنی|شرکت)|"
             r"(?:حساب|خساب)\s*(?:کم|الان|درشت|(?:می\s*)?(?:خوام|خام))|کم\s*(?:حساب|خساب)|"
-            rf"فیش{_PHRASE_GAP}(?:زود|فوری|درشت|خوب|راس|حتما|"
-            r"بالا|(?:یه|یک)\s*قلم|(?:می\s*)?(?:خوام|خام|دم))|"
+            r"تایم\s*بانک|توی\s*بانک(?:م)?|"
+            r"(?:فیش|واریز|تسویه)\s*تا\s*(?:فردا|امروز)\s*(?:ساعت\s*)?\d{1,2}(?:\s*(?:صبح|ظهر|عصر|شب))?|"
+            rf"فیش(?:م)?{_PHRASE_GAP}(?:زود|فوری|درشت|خوب(?:\s*می\s*زنم)?|حتما|"
+            r"راس|بالا|(?:یه|یک)\s*قلم|(?:می\s*)?(?:خوام|خام|دم))|"
             r"(?<!\S)فیش(?!\S)|"
-            r"(?<!\S)ح\s*(?:خیلی\s*)?(?:زود|فوری|درشت|آماده|ملتی|تومنی|تمنی)(?!\S)|"
-            r"(?<!\S)(?:ملت|ملتی|ملی\s*زود)(?!\S)|سرمایه\s*(?:به|ب)\s*سرمایه|"
-            rf"(?:با|از|به|فقط)\s*(?:بانک\s*)?(?:{_BANK_NAMES})|"
-            rf"(?:نقد|نقدی|حاضر)\s*(?:{_BANK_NAMES})|"
-            rf"(?:حساب|(?<!\S)ح)\s*(?:{_BANK_NAMES})(?!\S)|"
-            r"ملی\s*(?:به|و|یا)\s*(?:ملی|ملت)|"
-            r"ملت\s*(?:به|و|یا)\s*(?:ملت|ملی)|به\s*شرط\s*بانکی"
+            r"پول\s*(?:آنی|فوری|زود|سریع)|"
+            r"(?<!\S)ح\s*(?:خیلی\s*)?(?:زود|فوری|درشت|آماده|اماده|ملتی|تومنی|تمنی)(?!\S)|"
+            rf"(?:(?:با|از|به)\s*)?(?:{_BANK_NAMES}|ملتی)\s*(?:و|یا)\s*(?:{_BANK_NAMES}|ملتی|پایا|ساتنا)(?:\s*فقط)?|"
+            rf"(?:با|از|به|فقط)\s*(?:بانک\s*)?(?:{_BANK_NAMES}|ملتی)(?:\s*فقط)?|"
+            rf"(?:نقد|نقدی|حاضر)\s*(?:{_BANK_NAMES}|ملتی)(?:\s*فقط)?|"
+            rf"(?:حساب|(?<!\S)ح)\s*(?:{_BANK_NAMES}|ملتی)(?!\S)|"
+            r"سرمایه\s*(?:به|ب)\s*سرمایه|"
+            r"(?<![آ-ی])(?:ملت(?:ی)?|(?<!کد\s)ملی|بلو)(?:\s*فقط)?(?![آ-ی])|"
+            r"به\s*شرط\s*بانکی"
         ),
     ),
     (
         "SETTLEMENT_PROCESS",
         re.compile(
             rf"تسویه|{_NIGHT_ACCOUNT_PATTERN}|"
+            r"(?<![آ-ی])کشیک(?![آ-ی])|"
             r"پای\s*حساب|تراز"
         ),
     ),
     (
         "CREDIT_CHEQUE",
-        re.compile(r"چک|اعتبار|اعتباری|مدت\s*دار|سفته"),
+        re.compile(r"(?:با\s*)?چک|اعتبار|اعتباری|مدت\s*دار|سفته"),
     ),
     (
         "DELIVERY_HANDOFF",
         re.compile(
-            r"تحویل|ارسال|باربری|درب\s*(?:مغازه|محل)|حضوری|جنس\s*حاضر|"
+            r"تحویل|ارسال|باربری|درب\s*(?:مغازه|محل)|حضوری|جنس\s*(?:حاضر|حاظر)|"
             r"(?:امروز|فردا)\s*جنس\s*(?:می\s*)?(?:گیرم|میگیرم)|"
             r"جنس\s*(?:امروز|فردا)"
         ),
@@ -181,7 +194,7 @@ _FAMILY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"(?<![آ-ی])(?:یک|ی|یه|بک)[\s\u200c]*ج(?:ا|اش)?(?=(?:شب(?:\s|$))|(?![آ-ی]))|"
             r"تا\s*یجا(?=\s|\d|$)|"
             r"همه\s*(?:با\s*هم)?|همش|کلش|فقط\s*کل|کل\s*فقط|"
-            r"با\s*هم|باهم|کامل|بدون\s*(?:تک|خرد|خورد)|"
+            r"با\s*هم|باهم|کامل|بدون(?:ه)?\s*چونه|بدون\s*(?:تک|خرد|خورد)|"
             r"(?:تک|تکی|خرد|خورد)\s*نمی|(?:تکی|خرد)\s*ندار|"
             r"حداقل\s*\d+|بخشی|پله(?:ای)?|پول\s*جا\s*ب?جا\s*نشه"
         ),
@@ -201,7 +214,7 @@ _FAMILY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "OTHER_EXPLICIT",
-        re.compile(r"شرط|مشروط|توضیحات\s*[:：]"),
+        re.compile(r"(?:به\s*شرط|بشرط|شرط)(?:\s*(?:واریز|فیش|تسویه|بانکی))?|مشروط|توضیحات\s*[:：]"),
     ),
 )
 
@@ -242,6 +255,7 @@ class OfferConditionAxes:
 
 def normalize_offer_text(value: str) -> str:
     normalized = str(value or "").translate(_DIGITS).translate(_ARABIC_LETTERS)
+    normalized = _ARABIC_DIACRITICS_RE.sub("", normalized)
     normalized = normalized.replace("\u200c", " ").replace("\u200f", " ")
     return _MODEL_SPACE_RE.sub(" ", normalized).strip()
 
@@ -361,6 +375,10 @@ def score_offer_condition_severity(
     if _LOW_BANK_LIMIT_OR_MULTI_ACCOUNT_RE.search(normalized):
         tags.append("BANK_LIMIT_OR_MULTI_ACCOUNT")
         score = max(score, 25)
+
+    if is_takht_single_account(normalized):
+        tags.append("SINGLE_ACCOUNT")
+        score = max(score, 85)
 
     # Note: pure QUANTITY_EXECUTION (`یجا`, `یکجا`, `یه جا`) keeps severity 0 per R08.
     return score > 0, score, tuple(dict.fromkeys(tags))
@@ -504,8 +522,10 @@ def _deadline_features(
     event_time_utc: datetime | str,
 ) -> tuple[int | None, int | None, str, tuple[tuple[int, int], ...]]:
     matches = list(_DEADLINE_RE.finditer(text))
+    reverse_matches = list(_REVERSE_CLOCK_DEADLINE_RE.finditer(text))
+    bare_daypart_matches = list(_BARE_DAYPART_DEADLINE_RE.finditer(text))
     relative_matches = list(_RELATIVE_DEADLINE_RE.finditer(text))
-    if not matches and not relative_matches:
+    if not matches and not reverse_matches and not bare_daypart_matches and not relative_matches:
         return None, None, "NO_DEADLINE", ()
     local = _tehran_time(event_time_utc)
     event_minute = local.hour * 60 + local.minute
@@ -515,22 +535,27 @@ def _deadline_features(
         match = relative_matches[0]
         relative_text = match.group("relative_hour")
         relative_word = str(match.group("relative_word") or "")
-        hours = (
-            int(relative_text)
-            if relative_text is not None
-            else 1
-            if relative_word == "یه"
-            else _HOUR_WORDS.get(relative_word)
-        )
-        if hours is None or not 1 <= hours <= 8:
-            return None, None, "AMBIGUOUS", (match.span(),)
-        horizon = hours * 60
+        if relative_word == "نیم":
+            horizon = 30
+        else:
+            hours = (
+                int(relative_text)
+                if relative_text is not None
+                else 1
+                if relative_word == "یه"
+                else _HOUR_WORDS.get(relative_word)
+            )
+            if hours is None or not 1 <= hours <= 8:
+                return None, None, "AMBIGUOUS", (match.span(),)
+            horizon = hours * 60
         deadline = (event_minute + horizon) % (24 * 60)
         bucket = "LE_60_MIN" if horizon <= 60 else "BETWEEN_61_AND_180_MIN" if horizon <= 180 else "GT_180_MIN"
         return deadline, horizon, bucket, (match.span(),)
-    deadline = _canonical_deadline_minute(matches[0])
+    all_clock_matches = [*matches, *reverse_matches, *bare_daypart_matches]
+    first_clock = min(all_clock_matches, key=lambda m: m.start())
+    deadline = _canonical_deadline_minute(first_clock)
     if deadline is None:
-        return None, None, "AMBIGUOUS", tuple(match.span() for match in matches)
+        return None, None, "AMBIGUOUS", tuple(match.span() for match in all_clock_matches)
     horizon = deadline - event_minute
     if horizon < 0:
         bucket = "PAST_OR_AMBIGUOUS"
@@ -540,7 +565,7 @@ def _deadline_features(
         bucket = "BETWEEN_61_AND_180_MIN"
     else:
         bucket = "GT_180_MIN"
-    return deadline, horizon, bucket, tuple(match.span() for match in matches)
+    return deadline, horizon, bucket, tuple(match.span() for match in all_clock_matches)
 
 
 def extract_offer_conditions(

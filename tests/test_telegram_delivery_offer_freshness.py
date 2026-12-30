@@ -261,6 +261,7 @@ class TelegramDeliveryOfferFreshnessTests(unittest.IsolatedAsyncioTestCase):
             TelegramDeliveryAction.INVALID_ACTION_BUTTON_EDIT: OfferStatus.ACTIVE,
             TelegramDeliveryAction.RECONCILIATION_EDIT: OfferStatus.ACTIVE,
             TelegramDeliveryAction.TRADED_OFFER_EDIT: OfferStatus.COMPLETED,
+            TelegramDeliveryAction.EXPIRED_OFFER_EDIT: OfferStatus.EXPIRED,
             TelegramDeliveryAction.CANCELLED_OFFER_EDIT: OfferStatus.CANCELLED,
         }
 
@@ -277,7 +278,7 @@ class TelegramDeliveryOfferFreshnessTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(decision.outcome, TelegramFreshnessOutcome.SEND)
 
-    async def test_untraded_expiry_and_final_tail_are_delivery_noops(self):
+    async def test_untraded_expiry_sends_and_final_tail_is_delivery_noop(self):
         expired = await self.decide(
             make_job(TelegramDeliveryAction.EXPIRED_OFFER_EDIT),
             offer=make_offer(
@@ -301,11 +302,7 @@ class TelegramDeliveryOfferFreshnessTests(unittest.IsolatedAsyncioTestCase):
                 state=make_state(),
             )
 
-        self.assertEqual(expired.outcome, TelegramFreshnessOutcome.SENT_NOOP)
-        self.assertEqual(
-            expired.reason,
-            "untraded_expired_channel_post_preserved",
-        )
+        self.assertEqual(expired.outcome, TelegramFreshnessOutcome.SEND)
         self.assertEqual(final_tail.outcome, TelegramFreshnessOutcome.SENT_NOOP)
         self.assertEqual(
             final_tail.reason,
@@ -490,7 +487,7 @@ class TelegramDeliveryOfferFreshnessTests(unittest.IsolatedAsyncioTestCase):
         }
         malformed = await self.decide(bad_keyboard)
 
-        self.assertEqual(current.outcome, TelegramFreshnessOutcome.SENT_NOOP)
+        self.assertEqual(current.outcome, TelegramFreshnessOutcome.SEND)
         self.assertEqual(changed.outcome, TelegramFreshnessOutcome.RECLASSIFY)
         self.assertEqual(
             changed.replacement_action,

@@ -382,12 +382,12 @@ class TelegramOfferQueueFeedbackTests(unittest.IsolatedAsyncioTestCase):
         self.db.flush.assert_awaited_once()
 
     async def test_visual_noop_edit_advances_rendered_offer_version(self):
-        job = make_job(TelegramDeliveryAction.EXPIRED_OFFER_EDIT)
+        job = make_job(TelegramDeliveryAction.FINAL_TAIL_CHANNEL_EDIT)
         decision = TelegramFreshnessDecision(
             TelegramFreshnessOutcome.SENT_NOOP,
-            reason="untraded_expired_channel_post_preserved",
+            reason="overtime_final_channel_post_preserved",
         )
-        self.offer.status = OfferStatus.EXPIRED
+        self.offer.status = OfferStatus.ACTIVE
         self.state.telegram_message_id = 901
 
         with patch.object(
@@ -408,7 +408,7 @@ class TelegramOfferQueueFeedbackTests(unittest.IsolatedAsyncioTestCase):
         mark_edit.assert_called_once_with(
             self.state,
             self.offer,
-            action=TelegramDeliveryAction.EXPIRED_OFFER_EDIT,
+            action=TelegramDeliveryAction.FINAL_TAIL_CHANNEL_EDIT,
             now=mark_edit.call_args.kwargs["now"],
         )
         self.db.flush.assert_awaited_once()
