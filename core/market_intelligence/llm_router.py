@@ -504,7 +504,7 @@ def call_gemini_json(
     model_path = str(model_id or DEFAULT_GEMINI_MODEL_ID).strip()
     if not model_path.startswith("models/"):
         model_path = f"models/{model_path}"
-    endpoint = f"{GEMINI_API_BASE}/{model_path}:generateContent?key={api_key}"
+    endpoint = f"{GEMINI_API_BASE}/{model_path}:generateContent"
 
     generation_config: dict[str, Any] = {
         "temperature": float(temperature),
