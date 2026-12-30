@@ -137,16 +137,16 @@ from core.market_intelligence.herat_gold_chart_engine import (  # noqa: E402
     query_chart_data as query_herat_gold_chart_data,
     resolve_calibration_ledger_path,
 )
-from core.market_intelligence.v33_brain.dashboard_reader import (  # noqa: E402
-    V33_DASHBOARD_CSS,
-    V33_QUAD_CHARTS_CSS,
-    V33_QUAD_CHARTS_JS,
-    build_v33_bubble_shadow_json,
-    build_v33_pod_scenarios_json,
-    render_v33_bubble_shadow_panel,
-    render_v33_gold_intelligence_panel,
-    render_v33_pod_scenarios_page,
-    render_v33_workspace_pills,
+from core.market_intelligence.v4_brain.dashboard_adapter import (  # noqa: E402
+    V4_DASHBOARD_CSS as V33_DASHBOARD_CSS,
+    V4_QUAD_CHARTS_CSS as V33_QUAD_CHARTS_CSS,
+    V4_QUAD_CHARTS_JS as V33_QUAD_CHARTS_JS,
+    build_v4_bubble_shadow_json as build_v33_bubble_shadow_json,
+    build_v4_pod_scenarios_json as build_v33_pod_scenarios_json,
+    render_v4_bubble_shadow_panel as render_v33_bubble_shadow_panel,
+    render_v4_gold_intelligence_panel as render_v33_gold_intelligence_panel,
+    render_v4_pod_scenarios_page as render_v33_pod_scenarios_page,
+    render_v4_workspace_pills as render_v33_workspace_pills,
 )
 from core.market_intelligence.macro_event_intelligence import (  # noqa: E402
     GOLD_SIGNAL_LABELS_FA as MACRO_GOLD_SIGNAL_LABELS_FA,
@@ -4414,13 +4414,15 @@ def render_v33_pod_scenarios_status_page(*, home_url: str = "/bubble-shadow") ->
 
 
 def render_private_gold_intelligence_panel(intel: object) -> str:
-    """Render the live V3.3 Master Brain panel (legacy intel shows fallback)."""
+    """Render the live V4.1.0 Master Brain panel (legacy intel shows fallback)."""
 
     if isinstance(intel, Mapping):
         schema_version = str(intel.get("schema_version") or "")
         if (
             "master_horizons" in intel
+            or "horizons" in intel
             or "desks" in intel
+            or schema_version.startswith("v4_master_latest")
             or schema_version.startswith("v33_master_latest")
         ):
             return render_v33_gold_intelligence_panel(intel)
@@ -4431,7 +4433,7 @@ def render_private_gold_intelligence_panel(intel: object) -> str:
         ):
             return render_v33_gold_intelligence_panel(intel)
         if intel:
-            # Legacy V2 sidecar payload: keep the clean V3.3 transition panel.
+            # Legacy V2 sidecar payload: keep the clean V4.1.0 transition panel.
             return render_v33_gold_intelligence_panel({"available": False})
     return render_v33_gold_intelligence_panel()
 
