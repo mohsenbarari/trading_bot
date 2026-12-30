@@ -156,13 +156,13 @@ class TelegramOfferChannelServiceTests(unittest.IsolatedAsyncioTestCase):
             channel_service.get_offer_channel_history_tag(
                 make_offer(status=OfferStatus.EXPIRED, expire_reason="time_limit", quantity=30, remaining_quantity=30)
             ),
-            None,
+            "❌",
         )
         self.assertEqual(
             channel_service.get_offer_channel_history_tag(
                 make_offer(status=OfferStatus.EXPIRED, expire_reason="manual", quantity=30, remaining_quantity=30)
             ),
-            None,
+            "❌",
         )
 
     def test_channel_message_uses_same_text_for_active_and_terminal(self):
@@ -204,7 +204,7 @@ class TelegramOfferChannelServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("🤝 ✅", payload["text"])
         self.assertEqual(payload["reply_markup"], {"inline_keyboard": []})
 
-    async def test_apply_pure_expired_is_noop_and_preserves_existing_post(self):
+    async def test_apply_pure_expired_edits_text_and_removes_buttons(self):
         response = SimpleNamespace(status_code=200, text="")
         client = FakeHttpClientContext(response=response)
         offer = make_offer(
@@ -224,12 +224,13 @@ class TelegramOfferChannelServiceTests(unittest.IsolatedAsyncioTestCase):
             )
 
         self.assertTrue(result.ok)
-        self.assertEqual(result.response_class, "noop")
-        self.assertEqual(
-            result.reason,
-            "untraded_expired_channel_post_preserved",
-        )
-        self.assertEqual(client.post.await_count, 0)
+        self.assertEqual(result.response_class, "2xx")
+        self.assertEqual(client.post.await_count, 1)
+        call = client.post.await_args
+        self.assertTrue(call.args[0].endswith("/editMessageText"))
+        payload = call.kwargs["json"]
+        self.assertIn("❌", payload["text"])
+        self.assertEqual(payload["reply_markup"], {"inline_keyboard": []})
 
     async def test_apply_partially_traded_expired_edits_text_and_removes_buttons(self):
         response = SimpleNamespace(status_code=200, text="")
