@@ -129,6 +129,9 @@ def check_168h_real_news_replay(news_db: Path = DEFAULT_NEWS_V33_DB) -> dict[str
         failures.append("load_legacy_news_readonly returned 0 items")
 
     shock_hours = 0
+    macro_hours = 0
+    cbi_bar_hours = 0
+    cbi_coin_hours = 0
     total_hours = 0
     for h_off in range(168):
         ts = start_ep + (h_off + 1) * 3_600
@@ -157,10 +160,23 @@ def check_168h_real_news_replay(news_db: Path = DEFAULT_NEWS_V33_DB) -> dict[str
         total_hours += 1
         if res["l4_breaking_shock"]:
             shock_hours += 1
+        if (res.get("macro_state") or {}).get("in_release_window"):
+            macro_hours += 1
+        if res["cbi_gold_bar_auction_flag"]:
+            cbi_bar_hours += 1
+        if res["cbi_coin_auction_flag"]:
+            cbi_coin_hours += 1
 
     shock_rate = shock_hours / max(1, total_hours)
+    macro_rate = macro_hours / max(1, total_hours)
+    cbi_bar_rate = cbi_bar_hours / max(1, total_hours)
+    cbi_coin_rate = cbi_coin_hours / max(1, total_hours)
     if shock_rate >= 0.15:
         failures.append(f"l4_breaking_shock rate={shock_rate:.4f} >= 0.15 ({shock_hours}/{total_hours})")
+    if cbi_bar_rate >= 0.20:
+        failures.append(f"cbi_gold_bar_auction rate={cbi_bar_rate:.4f} >= 0.20 ({cbi_bar_hours}/{total_hours})")
+    if cbi_coin_rate >= 0.20:
+        failures.append(f"cbi_coin_auction rate={cbi_coin_rate:.4f} >= 0.20 ({cbi_coin_hours}/{total_hours})")
 
     # HIGH recall on ALL real analyzed HIGH items across the full DB (excluding DENIED/CANCELLED)
     high_items = all_high_items
@@ -227,6 +243,35 @@ def check_168h_real_news_replay(news_db: Path = DEFAULT_NEWS_V33_DB) -> dict[str
     if castro_res["l4_breaking_shock"]:
         failures.append("regression: non-Iran Raul Castro sanction triggered false L4 shock!")
 
+    # Paired regression: sidecar_iran_domestic RED_TIER1 must NOT fire active_macro_release;
+    # genuine US tradingview_calendar RED_TIER1 MUST fire active_macro_release.
+    ir_macro_res = evaluate_desk_news_snapshot(
+        as_of_epoch=now_t,
+        macro_events=[{
+            "event_id": "reg_ir_sidecar",
+            "source": "sidecar_iran_domestic",
+            "country": "IR",
+            "importance": "RED_TIER1",
+            "is_exact_time": 1,
+            "event_epoch": now_t - 600,
+        }],
+    )
+    if ir_macro_res["macro_state"]["in_release_window"]:
+        failures.append("regression: sidecar_iran_domestic RED_TIER1 triggered false active_macro_release!")
+    us_macro_res = evaluate_desk_news_snapshot(
+        as_of_epoch=now_t,
+        macro_events=[{
+            "event_id": "reg_us_cpi",
+            "source": "tradingview_calendar",
+            "country": "US",
+            "importance": "RED_TIER1",
+            "is_exact_time": 1,
+            "event_epoch": now_t,
+        }],
+    )
+    if not us_macro_res["macro_state"]["in_release_window"]:
+        failures.append("regression: genuine US tradingview_calendar RED_TIER1 failed to trigger active_macro_release!")
+
     if probes_run == 0:
         failures.append("FP probes_run == 0 (vacuous gate refused)")
     if neg_fps > 0:
@@ -241,8 +286,14 @@ def check_168h_real_news_replay(news_db: Path = DEFAULT_NEWS_V33_DB) -> dict[str
         "end_epoch": end_ep,
         "total_items_loaded": len(items),
         "shock_hours": shock_hours,
+        "macro_hours": macro_hours,
+        "cbi_bar_hours": cbi_bar_hours,
+        "cbi_coin_hours": cbi_coin_hours,
         "total_hours": total_hours,
         "shock_rate": round(shock_rate, 4),
+        "macro_rate": round(macro_rate, 4),
+        "cbi_bar_rate": round(cbi_bar_rate, 4),
+        "cbi_coin_rate": round(cbi_coin_rate, 4),
         "high_items": len(high_items),
         "high_kept": high_kept,
         "high_recall": round(high_recall, 4),

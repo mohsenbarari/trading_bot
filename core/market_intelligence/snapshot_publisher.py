@@ -82,6 +82,7 @@ def publish_rate_ready_snapshot(
     watermark_path: Path | str | None = None,
     publish_no_data_snapshot: bool = False,
     settlements: Iterable[str] = _SETTLEMENTS,
+    news_context_path: Path | str | None = None,
 ) -> MarketSnapshotPublishResult:
     """Publish one atomic Snapshot, preserving strict no-data behavior by default.
 
@@ -119,6 +120,7 @@ def publish_rate_ready_snapshot(
             connection,
             as_of_utc=as_of_utc or _utc_now(),
             settlements=settlements,
+            news_context_path=news_context_path,
         )
     except (MarketStoreError, MarketStoreMigrationRequired) as exc:
         raise MarketSnapshotPublisherError("snapshot_publisher_store_unavailable") from exc

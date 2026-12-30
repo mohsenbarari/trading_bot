@@ -20,6 +20,7 @@ from typing import Any, Mapping
 from core.market_intelligence.coin_rate_engine import (
     COIN_SPECS,
     build_coin_rate_estimates,
+    load_estimator_news_context,
 )
 from core.market_intelligence.v33_brain.clock_calendar import TEHRAN_TZ
 
@@ -155,10 +156,13 @@ def _empty_estimator_point() -> dict:
         "underlying_age_seconds": None,
         "confidence": "NONE",
         "method": "NO_DATA",
+        "news_ctx_applied": False,
+        "news_ctx_flags": [],
     }
 
 
 def _estimator_point(estimate: object) -> dict:
+    raw_flags = getattr(estimate, "news_ctx_flags", ()) or ()
     return {
         "status": str(getattr(estimate, "status", "NO_DATA")),
         "estimated_toman": _project_to_toman(
@@ -174,6 +178,8 @@ def _estimator_point(estimate: object) -> dict:
         "underlying_age_seconds": getattr(estimate, "underlying_age_seconds", None),
         "confidence": str(getattr(estimate, "confidence", "NONE")),
         "method": str(getattr(estimate, "method", "NO_DATA")),
+        "news_ctx_applied": bool(getattr(estimate, "news_ctx_applied", False)),
+        "news_ctx_flags": [str(f) for f in raw_flags],
     }
 
 
@@ -182,16 +188,23 @@ def build_storefront_estimator_feed(
     connection: sqlite3.Connection,
     *,
     as_of_utc: datetime,
+    news_context_path: Path | str | None = None,
 ) -> dict:
     """Build a public, privacy-minimized storefront quotes document."""
 
     as_of = _utc(as_of_utc)
     today_tehran = as_of.astimezone(TEHRAN_TZ).date().isoformat()
+    _v4_news_ctx = (
+        load_estimator_news_context(news_context_path, as_of=as_of)
+        if news_context_path is not None
+        else None
+    )
 
     estimates = build_coin_rate_estimates(
         connection,
         as_of_utc=as_of,
         settlements=STOREFRONT_SETTLEMENT_TERMS,
+        news_context=_v4_news_ctx,
     )
     estimate_by_key: dict[tuple[str, str], object] = {}
     for estimate in estimates:

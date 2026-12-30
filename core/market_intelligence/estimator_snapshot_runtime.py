@@ -365,11 +365,16 @@ def build_estimator_snapshot(
     snapshot_version: int,
     feed_mode: str,
     generated_at_utc: datetime | None = None,
+    news_context_path: Path | str | None = None,
 ) -> EstimatorSnapshotV2:
     if feed_mode not in {"PRIVATE_SHADOW", "PRIVATE_PRIMARY"}:
         raise EstimatorSnapshotRuntimeError("estimator_snapshot_feed_mode_invalid")
     generated_at = _precise_utc(generated_at_utc or as_of_utc)
-    market = build_market_snapshot(connection, as_of_utc=as_of_utc)
+    market = build_market_snapshot(
+        connection,
+        as_of_utc=as_of_utc,
+        news_context_path=news_context_path,
+    )
     traces = _input_traces(connection, market["signals"])
     input_snapshot_hash = content_hash(
         [item.model_dump(mode="json") for item in traces]
@@ -454,6 +459,7 @@ def publish_estimator_snapshot(
     output_path: Path | str,
     feed_mode: str,
     as_of_utc: datetime | None = None,
+    news_context_path: Path | str | None = None,
 ) -> SnapshotPublishResult:
     from .private_pipeline_foundation import atomic_json_write
 
@@ -502,6 +508,7 @@ def publish_estimator_snapshot(
                 snapshot_version=version,
                 feed_mode=feed_mode,
                 generated_at_utc=generated_at,
+                news_context_path=news_context_path,
             )
             if as_of_utc is None:
                 completed_at = _live_snapshot_completion_utc()
@@ -871,6 +878,8 @@ def publish_extended_estimator_rates_sidecar(
                     "underlying_age_seconds": est.underlying_age_seconds,
                     "anchor_age_seconds": est.anchor_age_seconds,
                     "market_regime": _estimator_market_regime(est.market_regime),
+                    "news_ctx_applied": bool(getattr(est, "news_ctx_applied", False)),
+                    "news_ctx_flags": [str(f) for f in (getattr(est, "news_ctx_flags", ()) or ())],
                 }
             )
         melted_pt = _melted_point(market, as_of=as_of, settlement="DAY_AFTER_TOMORROW")
@@ -961,6 +970,9 @@ def run_coin_estimator_service(
             "/var/lib/market-data/snapshots/latest-estimator-snapshot.json",
         )
     )
+    news_context_path = (
+        os.environ.get("MARKET_PIPELINE_NEWS_CONTEXT_PATH") or ""
+    ).strip() or None
     # Legacy V2 private-gold sidecar was retired in the V3.3 migration; the
     # health document keeps an explicit MIGRATED_TO_V33 status with the same
     # JSON schema so downstream readers never error.
@@ -981,6 +993,7 @@ def run_coin_estimator_service(
                 state_path=state_directory / "estimator-state.sqlite3",
                 output_path=output_path,
                 feed_mode=feed_mode,
+                news_context_path=news_context_path,
             )
             if co_located_sink and output_path.is_file():
                 now_pc = time.perf_counter()
@@ -1007,6 +1020,7 @@ def run_coin_estimator_service(
                     as_of_utc=sidecar_as_of,
                     snapshot_version=int(latest.snapshot_version),
                     feed_mode=feed_mode,
+                    news_context_path=news_context_path,
                 )
                 if co_located_sink and feed_mode == "PRIVATE_PRIMARY":
                     from .estimator_snapshot_receiver import (

@@ -85,7 +85,7 @@ _IRAN_BAZAAR_CLOSURE_RE = re.compile(
 _HERAT_CHANNEL_RE = re.compile(r"(?:هرات|افغانستان|بازار\s*هرات|حواله\s*هرات)", re.IGNORECASE)
 
 _CBI_GOLD_BAR_AUCTION_RE = re.compile(
-    r"(?:حراج\s*شمش|شمش\s*طلا.*مرکز\s*مبادله|مرکز\s*مبادله.*شمش|پیش\s*فروش\s*شمش)",
+    r"(?:حراج\s*(?:[\d۰-۹]+\s*(?:قطعه|تخته)?\s*)?شمش|شمش\s*طلا.*مرکز\s*مبادله|مرکز\s*مبادله.*شمش|پیش\s*فروش\s*شمش)",
     re.IGNORECASE,
 )
 
@@ -95,9 +95,27 @@ _CBI_COIN_AUCTION_RE = re.compile(
 )
 
 _CBI_FAQ_RECAP_RE = re.compile(
-    r"(?:چه\s*کسانی|چقدر\s*شد|چگونه\s*بخر|پایان\s*یافت)",
+    r"(?:چه\s*کسانی|چقدر\s*شد|چگونه\s*بخر|پایان\s*یافت|بسته\s*شد|برگزار\s*شد|معامله\s*شد|گروه\s*های\s*مجاز)",
     re.IGNORECASE,
 )
+
+_NON_TIMED_MACRO_SOURCES = frozenset({
+    "sidecar_iran_domestic",
+    "recurring_watch_ir_auction",
+    "macro_calendar_sidecar",
+})
+_NON_TIMED_MACRO_SOURCE_PREFIXES = ("sidecar_", "recurring_")
+
+
+def _is_timed_global_macro_event(ev: Mapping[str, Any]) -> bool:
+    """Exclude synthetic recurring reminders and domestic sidecar news articles."""
+    src = str(ev.get("source") or "").strip().lower()
+    if src in _NON_TIMED_MACRO_SOURCES or src.startswith(_NON_TIMED_MACRO_SOURCE_PREFIXES):
+        return False
+    country = str(ev.get("country") or "").strip().upper()
+    if country == "IR":
+        return False
+    return True
 
 _KESHIK_RE = re.compile(r"(?:شعب?\s*کشیک|کشیک\s*بانک|بانک\s*های\s*کشیک|کشیک\s*فعال)", re.IGNORECASE)
 _SETTLEMENT_SHIFT_RE = re.compile(
@@ -452,8 +470,9 @@ def pre_ai_hygiene_filter(item: Mapping[str, Any]) -> HygieneDecision:
         or bool(item.get("is_bazaar_policy"))
     )
     _not_cbi_noise = bool(_NON_BREAKING_SUMMARY_RE.search(title)) or bool(_CBI_FAQ_RECAP_RE.search(title))
-    cbi_bar = bool(_CBI_GOLD_BAR_AUCTION_RE.search(text)) and not _not_cbi_noise
-    cbi_coin = bool(_CBI_COIN_AUCTION_RE.search(text)) and not _not_cbi_noise
+    _is_sidecar_auction = source_id == "macro_calendar_sidecar"
+    cbi_bar = bool(_CBI_GOLD_BAR_AUCTION_RE.search(text)) and not _not_cbi_noise and not _is_sidecar_auction
+    cbi_coin = bool(_CBI_COIN_AUCTION_RE.search(text)) and not _not_cbi_noise and not _is_sidecar_auction
     floor = compute_anti_desensitization_floor(title, body, is_denial=is_denial)
 
     # Hard KEEP Rule 1: Priority Iranian bazaar/policy sources for closure/keshik/settlement
@@ -624,6 +643,8 @@ def macro_release_state_at(
     upcoming: list[dict[str, Any]] = []
 
     for ev in events:
+        if not _is_timed_global_macro_event(ev):
+            continue
         ev_ep = int(ev.get("event_epoch") or 0)
         if ev_ep <= 0:
             continue
@@ -648,6 +669,7 @@ def macro_release_state_at(
             active_post.append(
                 {
                     "event_id": str(ev.get("event_id") or ""),
+                    "source": str(ev.get("source") or ""),
                     "country": str(ev.get("country") or ""),
                     "title_en": str(ev.get("title_en") or ""),
                     "importance": importance,
@@ -660,6 +682,7 @@ def macro_release_state_at(
             upcoming.append(
                 {
                     "event_id": str(ev.get("event_id") or ""),
+                    "source": str(ev.get("source") or ""),
                     "country": str(ev.get("country") or ""),
                     "title_en": str(ev.get("title_en") or ""),
                     "importance": importance,
@@ -738,6 +761,7 @@ def write_estimator_context_snapshot(
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
     tmp.write_text(json.dumps(dict(snapshot), ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
+    os.chmod(tmp, 0o644)
     tmp.replace(target)
     return target
 
@@ -757,6 +781,121 @@ def shock_mask_for_horizon(
     return {"mask_active": False, "band_multiplier": 1.25, "policy": "WIDEN_LONG_HORIZON_BAND"}
 
 
+def compute_causal_market_confirm_status(
+    *,
+    ohlcv_db: Path | str,
+    as_of_epoch: int,
+    shock_active: bool,
+) -> str:
+    """Compute causal closed-bar tape confirmation for active Desk 5 shocks/releases.
+
+    Uses strictly closed 1m bars (``bar_close_epoch = bar_epoch + 60 <= as_of_epoch``).
+    Returns one of ``NONE``, ``TAPE_CONFIRMED``, ``TAPE_PRICED_IN_FLAT``, or ``TAPE_PENDING_CLOSED``.
+    """
+    if not shock_active:
+        return "NONE"
+    import urllib.parse
+
+    path = Path(ohlcv_db)
+    if not path.exists():
+        return "TAPE_PENDING_CLOSED"
+    ts = int(as_of_epoch)
+    max_bar_open = ts - 60
+    min_bar_open = ts - 48 * 3_600 - 60
+    series_specs = (
+        ("ABSHODEH_PAPER_TOMORROW", 35.0, 75.0),
+        ("HERAT_PAPER_TOMORROW", 35.0, 75.0),
+        ("XAUUSD", 25.0, 50.0),
+    )
+    has_fresh_tape = False
+    try:
+        q_p = urllib.parse.quote(str(path.resolve()), safe="/:")
+        con = sqlite3.connect(f"file:{q_p}?mode=ro", uri=True, timeout=10.0)
+        try:
+            for series_code, min_bps_floor, extreme_bps_floor in series_specs:
+                rows = con.execute(
+                    """
+                    SELECT bar_epoch, close
+                    FROM minute_bars
+                    WHERE series_code = ?
+                      AND close > 0
+                      AND bar_epoch >= ?
+                      AND bar_epoch <= ?
+                    ORDER BY bar_epoch ASC
+                    """,
+                    (series_code, min_bar_open, max_bar_open),
+                ).fetchall()
+                if not rows:
+                    continue
+                closes_ep: list[int] = []
+                prices: list[float] = []
+                for b_ep, px in rows:
+                    try:
+                        ep_i = int(b_ep) + 60
+                        px_f = float(px)
+                    except (TypeError, ValueError):
+                        continue
+                    if ep_i <= ts and math.isfinite(px_f) and px_f > 0.0:
+                        closes_ep.append(ep_i)
+                        prices.append(px_f)
+                if not closes_ep:
+                    continue
+                last_close_ep = closes_ep[-1]
+                if (ts - last_close_ep) > 1_800:
+                    continue
+                has_fresh_tape = True
+                last_px = prices[-1]
+
+                # Realized absolute return across 15m, 30m, 60m ending at last_close_ep
+                from bisect import bisect_right
+
+                max_abs_bps = 0.0
+                for w_sec in (900, 1_800, 3_600):
+                    target_ep = last_close_ep - w_sec
+                    idx = bisect_right(closes_ep, target_ep) - 1
+                    if idx >= 0 and (target_ep - closes_ep[idx]) <= 900:
+                        base_px = prices[idx]
+                        if base_px > 0.0:
+                            ret_bps = abs(math.log(last_px / base_px) * 10_000.0)
+                            if math.isfinite(ret_bps) and ret_bps > max_abs_bps:
+                                max_abs_bps = ret_bps
+
+                # Causal trailing 30m volatility strictly on closed bars <= as_of_epoch - 3600
+                # Skip overnight/closure gaps (> 45m) so closures do not inflate sigma_30m.
+                vol_cut = ts - 3_600
+                vol_rets: list[float] = []
+                step_target = closes_ep[0]
+                prev_px: float | None = None
+                prev_ep: int | None = None
+                for ep_i, px_f in zip(closes_ep, prices):
+                    if ep_i > vol_cut:
+                        break
+                    if ep_i >= step_target:
+                        if prev_px is not None and prev_px > 0.0 and prev_ep is not None and (ep_i - prev_ep) <= 2_700:
+                            r = math.log(px_f / prev_px) * 10_000.0
+                            if math.isfinite(r):
+                                vol_rets.append(r)
+                        prev_px = px_f
+                        prev_ep = ep_i
+                        step_target = ep_i + 1_800
+                if len(vol_rets) >= 10:
+                    mean_r = sum(vol_rets) / len(vol_rets)
+                    var_r = sum((r - mean_r) ** 2 for r in vol_rets) / len(vol_rets)
+                    sigma_30m = math.sqrt(var_r)
+                else:
+                    sigma_30m = min_bps_floor / 2.0
+
+                if max_abs_bps >= extreme_bps_floor or (
+                    max_abs_bps >= min_bps_floor and max_abs_bps >= 2.0 * sigma_30m
+                ):
+                    return "TAPE_CONFIRMED"
+        finally:
+            con.close()
+    except Exception:
+        return "TAPE_PENDING_CLOSED"
+    return "TAPE_PRICED_IN_FLAT" if has_fresh_tape else "TAPE_PENDING_CLOSED"
+
+
 def evaluate_desk_news_snapshot(
     *,
     as_of_epoch: int,
@@ -766,6 +905,7 @@ def evaluate_desk_news_snapshot(
     db_path: Path | str | None = None,
     snapshot_path: Path | str | None = None,
     breaking_window_sec: int = 3_600,
+    auction_window_sec: int = 6 * 3_600,
     policy_window_sec: int = 24 * 3_600,
 ) -> dict[str, Any]:
     """Run all 5 logical Desk 5 components with strict arrival-time causality & Guardrail 0."""
@@ -870,10 +1010,11 @@ def evaluate_desk_news_snapshot(
                     herat_shifted = True
                 else:
                     settlement_shifted = True
-        if dec.cbi_gold_bar_auction:
-            cbi_bar = True
-        if dec.cbi_coin_auction:
-            cbi_coin = True
+        if fresh_ep == 0 or age_sec <= auction_window_sec:
+            if dec.cbi_gold_bar_auction:
+                cbi_bar = True
+            if dec.cbi_coin_auction:
+                cbi_coin = True
 
         # Two-tier L4 shock decision (ends regex whack-a-mole!):
         # - Requires fresh_ep > 0 (untimestamped items never arm L4!)

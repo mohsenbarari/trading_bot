@@ -8,7 +8,7 @@ no USDT→Herat substitution or hidden Rial/Toman conversion is permitted.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, replace
 from datetime import datetime, time, timedelta, timezone
 import json
 import math
@@ -121,6 +121,11 @@ _COIN_BASE_TOLERANCE: dict[str, float] = {
 _LOW_SEVERITY_MAX_SCORE = 30
 _LOW_SEVERITY_WEIGHT_SCALE = 0.50
 _CROSS_SETTLEMENT_MIN_STALE_SECONDS = 900.0
+_SAME_DENOMINATION_NON_OVERLAP_PAIRS: tuple[tuple[str, str], ...] = (
+    ("IMAM", "BAHAR"),
+    ("HALF_BAHAR", "HALF_LOW_DATE"),
+    ("QUARTER_BAHAR", "QUARTER_LOW_DATE"),
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,9 +168,13 @@ class CoinRateEstimate:
     reason: str | None = None
     herat_source: str | None = None
     herat_basis_relative: float | None = None
+    news_ctx_applied: bool = False
+    news_ctx_flags: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        payload = asdict(self)
+        payload["news_ctx_flags"] = list(self.news_ctx_flags)
+        return payload
 
 
 def _utc(value: datetime | str, *, name: str) -> datetime:
@@ -1156,6 +1165,8 @@ def _tolerance(
     settlement_term: str | None = None,
     news_extra_tolerance: float = 0.0,
     news_cap_extra: float = 0.0,
+    news_stale_anchor_age_mult: float = 1.0,
+    cross_settlement_min_stale_seconds: float = _CROSS_SETTLEMENT_MIN_STALE_SECONDS,
 ) -> tuple[float, float]:
     coin_base = _COIN_BASE_TOLERANCE.get(commodity_code or "", 0.005)
     if anchor_age is not None:
@@ -1173,14 +1184,13 @@ def _tolerance(
         if point.source_kind and point.source_kind.endswith(_AFTER_CLOSE_HOLD_SUFFIX)
         else 0.0
     )
-    age_extra = min(
-        0.008,
-        max(0.0, (anchor_age or 0.0) - 300.0) / 43_200.0 * 0.003,
-    )
+    stale_mult = max(1.0, float(news_stale_anchor_age_mult))
+    raw_age_extra = max(0.0, (anchor_age or 0.0) - 300.0) / 43_200.0 * 0.003 * stale_mult
+    age_extra = min(0.008, raw_age_extra)
     cash_stale_extra = (
         0.0025
         if settlement_term in {"CASH", "DAY_AFTER_TOMORROW"}
-        and (anchor_age is None or anchor_age > _CROSS_SETTLEMENT_MIN_STALE_SECONDS)
+        and (anchor_age is None or anchor_age > cross_settlement_min_stale_seconds)
         else 0.0
     )
     directional = 0.003 if regime in {"UP", "DOWN"} else 0.005 if regime == "VOLATILE" else 0.0
@@ -1701,6 +1711,7 @@ def build_coin_rate_estimates(
         raise ValueError("coin_rate_settlement_invalid")
 
     # Optional fail-open news-context adjustments (zero impact when None)
+    news_ctx_applied = False
     news_l4_shock = False
     news_keshik = False
     news_settlement_shifted = False
@@ -1714,6 +1725,8 @@ def build_coin_rate_estimates(
     news_low_date_half_life_sec = 7 * 86_400
     news_extra_tol = 0.0
     news_cap_extra = 0.0
+    news_stale_anchor_age_mult = 1.0
+    news_cross_settlement_stale_sec = _CROSS_SETTLEMENT_MIN_STALE_SECONDS
     if isinstance(news_context, Mapping):
         try:
             as_of_ts_ctx = _utc(as_of_utc, name="news_ctx_direct_as_of").timestamp()
@@ -1753,6 +1766,7 @@ def build_coin_rate_estimates(
                 else:
                     sev = float(sev_raw)
             if ctx_ok:
+                news_ctx_applied = True
                 news_l4_shock = _strict_ctx_bool(news_context.get("l4_breaking_shock")) or sev >= 0.70
                 news_keshik = _strict_ctx_bool(news_context.get("keshik_banks_active"))
                 news_settlement_shifted = (
@@ -1762,6 +1776,7 @@ def build_coin_rate_estimates(
                 news_cbi_gold_bar_auction = _strict_ctx_bool(news_context.get("cbi_gold_bar_auction_flag"))
                 news_active_macro = _strict_ctx_bool(news_context.get("active_macro_release"))
         except Exception:
+            news_ctx_applied = False
             news_l4_shock = False
             news_keshik = False
             news_settlement_shifted = False
@@ -1769,28 +1784,52 @@ def build_coin_rate_estimates(
             news_cbi_gold_bar_auction = False
             news_active_macro = False
 
+    active_flags_list: list[str] = []
+    tol_terms: list[float] = []
     if news_l4_shock:
+        active_flags_list.append("L4_BREAKING_SHOCK")
         news_offer_max_dev = max(news_offer_max_dev, 0.045)
         news_ext_offer_max_dev = max(news_ext_offer_max_dev, 0.060)
         news_trade_max_dev = max(news_trade_max_dev, 0.075)
-        news_half_life_scale = 0.50
-        news_extra_tol += 0.0050
-        news_cap_extra = 0.0080
+        news_half_life_scale = min(news_half_life_scale, 0.50)
+        tol_terms.append(0.0035)
+        news_cap_extra = max(news_cap_extra, 0.0045)
     if news_active_macro:
+        active_flags_list.append("ACTIVE_MACRO_RELEASE")
         news_offer_max_dev = max(news_offer_max_dev, 0.035)
         news_half_life_scale = min(news_half_life_scale, 0.65)
-        news_extra_tol += 0.0025
-    if news_keshik:
-        news_extra_tol += 0.0015
+        tol_terms.append(0.0020)
+        news_cap_extra = max(news_cap_extra, 0.0020)
     if news_settlement_shifted:
-        news_extra_tol += 0.0030
-    if news_cbi_coin_auction:
-        news_low_date_half_life_sec = int(news_low_date_half_life_sec * 0.50)
-        news_half_life_scale = min(news_half_life_scale, 0.65)
-        news_extra_tol += 0.0020
-    if news_cbi_gold_bar_auction:
+        active_flags_list.append("SETTLEMENT_SHIFTED")
+        news_half_life_scale = min(news_half_life_scale, 0.60)
+        news_low_date_half_life_sec = min(news_low_date_half_life_sec, int(7 * 86_400 * 0.50))
+        news_stale_anchor_age_mult = max(news_stale_anchor_age_mult, 1.75)
+        news_cross_settlement_stale_sec = min(news_cross_settlement_stale_sec, 600.0)
+        tol_terms.append(0.0020)
+        news_cap_extra = max(news_cap_extra, 0.0020)
+    if news_keshik:
+        active_flags_list.append("KESHIK_BANKS_ACTIVE")
         news_half_life_scale = min(news_half_life_scale, 0.75)
-        news_extra_tol += 0.0015
+        news_low_date_half_life_sec = min(news_low_date_half_life_sec, int(7 * 86_400 * 0.70))
+        news_stale_anchor_age_mult = max(news_stale_anchor_age_mult, 1.25)
+        tol_terms.append(0.0010)
+        news_cap_extra = max(news_cap_extra, 0.0015)
+    if news_cbi_coin_auction:
+        active_flags_list.append("CBI_COIN_AUCTION")
+        news_low_date_half_life_sec = min(news_low_date_half_life_sec, int(7 * 86_400 * 0.50))
+        news_half_life_scale = min(news_half_life_scale, 0.65)
+        tol_terms.append(0.0015)
+        news_cap_extra = max(news_cap_extra, 0.0015)
+    if news_cbi_gold_bar_auction:
+        active_flags_list.append("CBI_GOLD_BAR_AUCTION")
+        news_half_life_scale = min(news_half_life_scale, 0.75)
+        tol_terms.append(0.0010)
+        news_cap_extra = max(news_cap_extra, 0.0010)
+    if tol_terms:
+        max_term = max(tol_terms)
+        news_extra_tol = min(0.0045, max_term + 0.35 * (sum(tol_terms) - max_term))
+    active_news_flags: tuple[str, ...] = tuple(active_flags_list)
 
     as_of = _utc(as_of_utc, name="coin_rate_as_of_utc")
     cache = _EngineQueryCache(connection, as_of)
@@ -1839,6 +1878,7 @@ def build_coin_rate_estimates(
                 else HeratPoint(None, None, 0.0, None, False)
             )
             settlement_results: dict[str, CoinRateEstimate] = {}
+            base_bounds: dict[str, tuple[int, int]] = {}
             imam_live_rel_premium: float | None = None
             raw_estimates: dict[str, tuple[float | None, float | None]] = {}
 
@@ -1859,6 +1899,8 @@ def build_coin_rate_estimates(
                         None,
                         regime,
                         "NO_FRESH_MELTED",
+                        news_ctx_applied=news_ctx_applied,
+                        news_ctx_flags=active_news_flags,
                     )
                     raw_estimates[code] = (None, None)
                     continue
@@ -2122,8 +2164,8 @@ def build_coin_rate_estimates(
                                 and anchor_age is not None
                             ):
                                 w_cross: float | None = None
-                                if anchor_age > _CROSS_SETTLEMENT_MIN_STALE_SECONDS:
-                                    excess = anchor_age - _CROSS_SETTLEMENT_MIN_STALE_SECONDS
+                                if anchor_age > news_cross_settlement_stale_sec:
+                                    excess = anchor_age - news_cross_settlement_stale_sec
                                     w_cross = min(0.65, (excess / (excess + 3600.0)) * 0.70)
                                     if tom_age is not None and tom_age > 3600.0:
                                         w_cross *= 0.4
@@ -2141,7 +2183,7 @@ def build_coin_rate_estimates(
                                     if not confirmed_backwardation:
                                         w_inv = (
                                             0.85
-                                            if anchor_age > _CROSS_SETTLEMENT_MIN_STALE_SECONDS
+                                            if anchor_age > news_cross_settlement_stale_sec
                                             else 0.70
                                         )
                                         if tom_age is not None and tom_age > 3600.0:
@@ -2150,7 +2192,7 @@ def build_coin_rate_estimates(
                                 elif (
                                     settlement == "CASH"
                                     and estimate > tom_est
-                                    and anchor_age > _CROSS_SETTLEMENT_MIN_STALE_SECONDS
+                                    and anchor_age > news_cross_settlement_stale_sec
                                 ):
                                     confirmed_cash_premium = any(
                                         c.anchor_age <= 1800.0
@@ -2192,6 +2234,8 @@ def build_coin_rate_estimates(
                         None,
                         regime,
                         "NO_SAFE_SAME_COMMODITY_ANCHOR",
+                        news_ctx_applied=news_ctx_applied,
+                        news_ctx_flags=active_news_flags,
                     )
                     raw_estimates[code] = (None, None)
                     continue
@@ -2208,10 +2252,31 @@ def build_coin_rate_estimates(
                     settlement_term=settlement,
                     news_extra_tolerance=news_extra_tol,
                     news_cap_extra=news_cap_extra,
+                    news_stale_anchor_age_mult=news_stale_anchor_age_mult,
+                    cross_settlement_min_stale_seconds=news_cross_settlement_stale_sec,
                 )
                 center = _round_project(estimate)
                 lower = min(center, _round_project(estimate * (1.0 - negative)))
                 upper = max(center, _round_project(estimate * (1.0 + positive)))
+                if news_ctx_applied:
+                    b_neg, b_pos = _tolerance(
+                        point=current,
+                        anchor_age=anchor_age,
+                        regime=regime,
+                        structural_only=structural_only,
+                        herat_basis_relative=herat_basis_relative,
+                        herat_fallback=herat_fallback,
+                        commodity_code=code,
+                        settlement_term=settlement,
+                        news_extra_tolerance=0.0,
+                        news_cap_extra=0.0,
+                        news_stale_anchor_age_mult=1.0,
+                        cross_settlement_min_stale_seconds=_CROSS_SETTLEMENT_MIN_STALE_SECONDS,
+                    )
+                    base_bounds[code] = (
+                        min(center, _round_project(estimate * (1.0 - b_neg))),
+                        max(center, _round_project(estimate * (1.0 + b_pos))),
+                    )
                 confidence = (
                     "HIGH"
                     if anchor_age is not None
@@ -2234,8 +2299,60 @@ def build_coin_rate_estimates(
                     regime,
                     herat_source=herat_source,
                     herat_basis_relative=herat_basis_relative,
+                    news_ctx_applied=news_ctx_applied,
+                    news_ctx_flags=active_news_flags,
                 )
                 raw_estimates[code] = (estimate, anchor_age)
+
+            # Pairwise same-denomination non-overlap clamp (ONLY when news_context widened bounds)
+            if news_ctx_applied and (
+                news_extra_tol > 0.0
+                or news_cap_extra > 0.0
+                or news_stale_anchor_age_mult > 1.0
+            ):
+                for hi_code, lo_code in _SAME_DENOMINATION_NON_OVERLAP_PAIRS:
+                    hi = settlement_results.get(hi_code)
+                    lo = settlement_results.get(lo_code)
+                    if (
+                        hi is None
+                        or lo is None
+                        or hi.status != "ESTIMATED"
+                        or lo.status != "ESTIMATED"
+                        or hi.estimated_project_price is None
+                        or lo.estimated_project_price is None
+                        or hi.lower_project_price is None
+                        or lo.upper_project_price is None
+                        or hi_code not in base_bounds
+                        or lo_code not in base_bounds
+                        or hi.estimated_project_price <= lo.estimated_project_price
+                    ):
+                        continue
+                    base_hi_lo, _ = base_bounds[hi_code]
+                    _, base_lo_hi = base_bounds[lo_code]
+                    base_gap = base_hi_lo - base_lo_hi
+                    if base_gap > 0:
+                        min_gap = min(200, base_gap)
+                        if hi.lower_project_price - lo.upper_project_price < min_gap:
+                            extra_room = max(0, base_gap - min_gap)
+                            want_hi = max(0, base_hi_lo - hi.lower_project_price)
+                            want_lo = max(0, lo.upper_project_price - base_lo_hi)
+                            if want_hi + want_lo > extra_room and (want_hi + want_lo) > 0:
+                                allow_hi = min(want_hi, int((extra_room * (want_hi / (want_hi + want_lo))) // 50) * 50)
+                                allow_lo = min(want_lo, int((extra_room - allow_hi) // 50) * 50)
+                                new_hi_lower = min(hi.estimated_project_price, base_hi_lo - allow_hi)
+                                new_lo_upper = max(lo.estimated_project_price, base_lo_hi + allow_lo)
+                                if new_hi_lower - new_lo_upper < min_gap:
+                                    new_hi_lower, new_lo_upper = base_hi_lo, base_lo_hi
+                                settlement_results[hi_code] = replace(hi, lower_project_price=new_hi_lower)
+                                settlement_results[lo_code] = replace(lo, upper_project_price=new_lo_upper)
+                    else:
+                        new_hi_lower = min(hi.estimated_project_price, max(hi.lower_project_price, base_hi_lo))
+                        new_lo_upper = max(lo.estimated_project_price, min(lo.upper_project_price, base_lo_hi))
+                        if new_hi_lower != hi.lower_project_price:
+                            settlement_results[hi_code] = replace(hi, lower_project_price=new_hi_lower)
+                        if new_lo_upper != lo.upper_project_price:
+                            settlement_results[lo_code] = replace(lo, upper_project_price=new_lo_upper)
+
             all_settlement_results[settlement] = settlement_results
             all_raw_estimates[settlement] = raw_estimates
 

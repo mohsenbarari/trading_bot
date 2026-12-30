@@ -3301,6 +3301,164 @@ def test_v411_lock4_scopes_live_collapse_to_active_trained_epoch(tmp_path: Path)
     assert any("MASTER" in msg and "flat_share" in msg for msg in r_bad["issues"]), r_bad["issues"]
 
 
+def test_desk5_non_timed_macro_auction_window_and_causal_confirm(tmp_path: Path) -> None:
+    """Paired anti-pendulum tests for Desk 5 / Estimator Bridge fixes:
+    1. sidecar_iran_domestic / recurring_watch_ir_auction / country='IR' NEVER fire active_macro_release;
+       genuine US tradingview_calendar RED_TIER1 is_exact_time=1 at delta=0 DOES fire.
+    2. macro_calendar_sidecar recurring CBI notices and recaps NEVER arm cbi_bar/cbi_coin;
+       live tg_tahliil_farzad / rss_cbi announcements arm within 6h and expire after 6h (keshik stays 24h).
+    3. compute_causal_market_confirm_status returns NONE when inactive, TAPE_CONFIRMED on closed-bar shock,
+       TAPE_PRICED_IN_FLAT on flat tape, TAPE_PENDING_CLOSED when stale, and is invariant to future/unclosed bars.
+    """
+    from core.market_intelligence.v4_brain.desk_news import (
+        compute_causal_market_confirm_status,
+        evaluate_desk_news_snapshot,
+        macro_release_state_at,
+        pre_ai_hygiene_filter,
+    )
+
+    T = 1_798_624_000
+
+    # 1. Macro release source/country separation
+    ms_fp = macro_release_state_at(
+        [
+            {
+                "event_id": "ir_sidecar",
+                "source": "sidecar_iran_domestic",
+                "country": "IR",
+                "importance": "RED_TIER1",
+                "is_exact_time": 1,
+                "event_epoch": T - 600,
+                "title_en": "پیش بینی قیمت دلار فردا",
+            },
+            {
+                "event_id": "ir_rec",
+                "source": "recurring_watch_ir_auction",
+                "country": "IR",
+                "importance": "RED_TIER1",
+                "is_exact_time": 1,
+                "event_epoch": T - 300,
+                "title_en": "Auction",
+            },
+        ],
+        as_of_epoch=T,
+    )
+    assert ms_fp["in_release_window"] is False
+    assert ms_fp["in_pre_event_window"] is False
+
+    ms_tp = macro_release_state_at(
+        [
+            {
+                "event_id": "us_cpi",
+                "source": "tradingview_calendar",
+                "country": "US",
+                "importance": "RED_TIER1",
+                "is_exact_time": 1,
+                "event_epoch": T,
+                "title_en": "CPI YoY",
+            }
+        ],
+        as_of_epoch=T,
+    )
+    assert ms_tp["in_release_window"] is True
+    assert ms_tp["active_post_events"][0]["source"] == "tradingview_calendar"
+
+    # 2. CBI auction sidecar/recap suppression + 6h window vs 24h keshik window
+    sidecar_dec = pre_ai_hygiene_filter({
+        "source_id": "macro_calendar_sidecar",
+        "title": "حراج شمش و سکه مرکز مبادله ارز و طلای ایران",
+    })
+    assert sidecar_dec.cbi_gold_bar_auction is False and sidecar_dec.cbi_coin_auction is False
+
+    recap_dec = pre_ai_hygiene_filter({
+        "source_id": "rss_irna_eco",
+        "title": "آخرین حراج پاییز طلا با معامله 54 کیلوگرم شمش استاندارد بسته شد",
+    })
+    elig_dec = pre_ai_hygiene_filter({
+        "source_id": "tg_entekhab_ir",
+        "title": "گروه های مجاز خرید شمش در حراج مرکز مبادله:",
+    })
+    assert recap_dec.cbi_gold_bar_auction is False
+    assert elig_dec.cbi_gold_bar_auction is False
+
+    live_bar_5h = evaluate_desk_news_snapshot(
+        as_of_epoch=T,
+        news_items=[
+            {
+                "source_id": "tg_tahliil_farzad",
+                "title": "حراج 167 شمش طلا فردا برگزار می شود",
+                "published_epoch": T - 5 * 3_600,
+                "fetched_epoch": T - 5 * 3_600,
+            }
+        ],
+    )
+    assert live_bar_5h["cbi_gold_bar_auction_flag"] is True
+
+    live_bar_7h = evaluate_desk_news_snapshot(
+        as_of_epoch=T,
+        news_items=[
+            {
+                "source_id": "tg_tahliil_farzad",
+                "title": "حراج 167 شمش طلا فردا برگزار می شود",
+                "published_epoch": T - 7 * 3_600,
+                "fetched_epoch": T - 7 * 3_600,
+            },
+            {
+                "source_id": "tg_tahliil_farzad",
+                "title": "شعب کشیک بانک ها فردا فعال است",
+                "published_epoch": T - 7 * 3_600,
+                "fetched_epoch": T - 7 * 3_600,
+            },
+        ],
+    )
+    assert live_bar_7h["cbi_gold_bar_auction_flag"] is False
+    assert live_bar_7h["keshik_banks_active"] is True
+
+    # 3. Causal closed-bar market_confirm_status
+    ohlcv_db = tmp_path / "confirm_ohlcv.sqlite3"
+    con = sqlite3.connect(ohlcv_db)
+    con.execute("CREATE TABLE minute_bars (series_code TEXT, bar_epoch INTEGER, close REAL)")
+    # Flat 48h history ending at close = T (open = T - 60)
+    for m in range(1, 200):
+        ep = T - m * 120
+        con.execute("INSERT INTO minute_bars VALUES ('ABSHODEH_PAPER_TOMORROW', ?, 100000000.0)", (ep,))
+    con.commit()
+    con.close()
+
+    assert compute_causal_market_confirm_status(ohlcv_db=ohlcv_db, as_of_epoch=T, shock_active=False) == "NONE"
+    assert compute_causal_market_confirm_status(ohlcv_db=ohlcv_db, as_of_epoch=T, shock_active=True) == "TAPE_PRICED_IN_FLAT"
+
+    # Mutate unclosed bar (open=T-30 -> close=T+30 > T) and future bar (open=T+60): MUST stay FLAT!
+    con = sqlite3.connect(ohlcv_db)
+    con.execute("INSERT INTO minute_bars VALUES ('ABSHODEH_PAPER_TOMORROW', ?, 105000000.0)", (T - 30,))
+    con.execute("INSERT INTO minute_bars VALUES ('ABSHODEH_PAPER_TOMORROW', ?, 106000000.0)", (T + 60,))
+    con.commit()
+    con.close()
+    assert compute_causal_market_confirm_status(ohlcv_db=ohlcv_db, as_of_epoch=T, shock_active=True) == "TAPE_PRICED_IN_FLAT"
+
+    # Add a CLOSED shock bar (open=T-60 -> close=T <= T): MUST return TAPE_CONFIRMED!
+    con = sqlite3.connect(ohlcv_db)
+    con.execute("INSERT INTO minute_bars VALUES ('ABSHODEH_PAPER_TOMORROW', ?, 101000000.0)", (T - 60,))
+    con.commit()
+    con.close()
+    assert compute_causal_market_confirm_status(ohlcv_db=ohlcv_db, as_of_epoch=T, shock_active=True) == "TAPE_CONFIRMED"
+
+    # Stale timestamp far in future: TAPE_PENDING_CLOSED
+    assert compute_causal_market_confirm_status(ohlcv_db=ohlcv_db, as_of_epoch=T + 7_200, shock_active=True) == "TAPE_PENDING_CLOSED"
+
+    # Real XAUUSD series confirms tape even when Tehran (ABSHODEH/HERAT) is stale/closed
+    xau_db = tmp_path / "confirm_xau.sqlite3"
+    con = sqlite3.connect(xau_db)
+    con.execute("CREATE TABLE minute_bars (series_code TEXT, bar_epoch INTEGER, close REAL)")
+    for m in range(2, 100):
+        con.execute("INSERT INTO minute_bars VALUES ('XAUUSD', ?, 3600.0)", (T - m * 120,))
+    con.execute("INSERT INTO minute_bars VALUES ('XAUUSD', ?, 3625.0)", (T - 60,))
+    con.commit()
+    con.close()
+    assert compute_causal_market_confirm_status(ohlcv_db=xau_db, as_of_epoch=T, shock_active=True) == "TAPE_CONFIRMED"
+
+
+
 
 
 

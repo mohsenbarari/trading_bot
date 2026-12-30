@@ -67,10 +67,12 @@ from .desk_abshodeh_price import build_abshodeh_price_dataset
 from .desk_bubble import build_bubble_dataset
 from .desk_herat import build_herat_dataset
 from .desk_news import (
+    compute_causal_market_confirm_status,
     evaluate_desk_news_snapshot,
     load_legacy_macro_events_readonly,
     load_legacy_news_readonly,
     shock_mask_for_horizon,
+    write_estimator_context_snapshot,
 )
 from .desk_xau import build_xau_dataset
 from .modeling import coherent_direction
@@ -382,7 +384,21 @@ def _run_v4_live_cycle_locked(
         news_items=news_items_wall,
         macro_events=macro_events_wall,
         db_path=None,
-        snapshot_path=root / "estimator_context_snapshot.json",
+        snapshot_path=None,
+    )
+    wall_shock_active = bool(
+        news_res["l4_breaking_shock"]
+        or (news_res.get("macro_state") or {}).get("in_release_window", False)
+    )
+    wall_mcs = compute_causal_market_confirm_status(
+        ohlcv_db=ohlcv_db,
+        as_of_epoch=ref_ep,
+        shock_active=wall_shock_active,
+    )
+    news_res["estimator_snapshot"]["market_confirm_status"] = wall_mcs
+    write_estimator_context_snapshot(
+        news_res["estimator_snapshot"],
+        output_path=root / "estimator_context_snapshot.json",
     )
 
     # Helper: rebuild v4_master_latest.json atomically from master_signals_ledger on skip paths
@@ -418,6 +434,7 @@ def _run_v4_live_cycle_locked(
                 existing_obj["generated_utc"] = datetime.now(timezone.utc).isoformat()
                 existing_obj["wall_l4_news_shock_active"] = bool(news_res["l4_breaking_shock"])
                 existing_obj["wall_active_macro_release"] = bool((news_res.get("macro_state") or {}).get("in_release_window", False))
+                existing_obj["market_confirm_status"] = wall_mcs
                 existing_obj["desk_errors"] = merged_errs
                 existing_obj["rebuilt_on_status"] = status_label
                 existing_obj["feed_sync"] = feed_sync
@@ -498,6 +515,7 @@ def _run_v4_live_cycle_locked(
                 "active_macro_release": any_macro,
                 "wall_l4_news_shock_active": bool(news_res["l4_breaking_shock"]),
                 "wall_active_macro_release": bool((news_res.get("macro_state") or {}).get("in_release_window", False)),
+                "market_confirm_status": wall_mcs,
                 "feed_sync": feed_sync,
                 "desk_errors": desk_errors,
                 "rebuilt_on_status": status_label,
@@ -721,10 +739,27 @@ def _run_v4_live_cycle_locked(
     # on LIVE runs (as_of_epoch is None), propagate breaking shocks AND denials arriving in (latest_master_ep, ref_ep].
     causal_news_items = [it for it in news_items_wall if max(int(it.get("published_epoch") or 0), int(it.get("fetched_epoch") or 0)) <= latest_master_ep]
     news_db_p = desk_db_path("NEWS_EVENTS", base_dir=root)
+    causal_news_preview = evaluate_desk_news_snapshot(
+        as_of_epoch=latest_master_ep,
+        news_items=causal_news_items,
+        macro_events=macro_events_wall,
+        db_path=None,
+        snapshot_path=None,
+    )
+    causal_shock_active = bool(
+        causal_news_preview["l4_breaking_shock"]
+        or (causal_news_preview.get("macro_state") or {}).get("in_release_window", False)
+    )
+    causal_mcs = compute_causal_market_confirm_status(
+        ohlcv_db=ohlcv_db,
+        as_of_epoch=latest_master_ep,
+        shock_active=causal_shock_active,
+    )
     causal_news_res = evaluate_desk_news_snapshot(
         as_of_epoch=latest_master_ep,
         news_items=causal_news_items,
         macro_events=macro_events_wall,
+        market_confirm_status=causal_mcs,
         db_path=news_db_p,
         snapshot_path=None,
     )
@@ -1269,6 +1304,7 @@ def _run_v4_live_cycle_locked(
         "herat_open": herat_open_now,
         "l4_news_shock_active": l4_shock,
         "active_macro_release": active_macro,
+        "market_confirm_status": wall_mcs,
         "feed_sync": feed_sync,
         "desk_errors": desk_errors,
         "horizons": horizon_outputs,

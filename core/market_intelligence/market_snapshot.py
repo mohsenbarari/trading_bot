@@ -704,6 +704,16 @@ def build_market_snapshot(
             "items": rate_items,
             "estimated_count": sum(item["status"] == "ESTIMATED" for item in rate_items),
             "no_data_count": sum(item["status"] == "NO_DATA" for item in rate_items),
+            "news_ctx": {
+                "applied": bool(_v4_news_ctx is not None),
+                "flags": list(rate_items[0].get("news_ctx_flags", [])) if rate_items else [],
+                "as_of_epoch": int(_v4_news_ctx["as_of_epoch"]) if _v4_news_ctx is not None else None,
+                "market_confirm_status": (
+                    str(_v4_news_ctx.get("market_confirm_status") or "NONE").upper()
+                    if _v4_news_ctx is not None
+                    else None
+                ),
+            },
         },
         "snapshot_status": "PARTIAL_COIN_RATE_STATE",
     }

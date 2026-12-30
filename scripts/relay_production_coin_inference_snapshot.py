@@ -875,6 +875,8 @@ def _relay_remote(
 def _publish_storefront_quotes_sidecar(
     market_store_path: Path,
     snapshot_path: Path,
+    *,
+    news_context_path: Path | str | None = None,
 ) -> str | None:
     """Best-effort storefront sidecar publish; never breaks coin-rates relay."""
 
@@ -895,7 +897,9 @@ def _publish_storefront_quotes_sidecar(
         try:
             connection.row_factory = sqlite3.Row
             payload = build_storefront_estimator_feed(
-                connection, as_of_utc=_utc_now()
+                connection,
+                as_of_utc=_utc_now(),
+                news_context_path=news_context_path,
             )
         finally:
             connection.close()
@@ -912,6 +916,8 @@ def _publish_and_relay(args: argparse.Namespace) -> int:
     store = _file_inside(source_root, args.market_store, field="market_store")
     runtime_root = _root(args.runtime_root, field="runtime")
     snapshot_path = _file_inside(runtime_root, args.snapshot, field="snapshot")
+    raw_news_ctx = str(getattr(args, "news_context_path", None) or "").strip()
+    news_context_path = Path(raw_news_ctx).expanduser().resolve() if raw_news_ctx else None
     if source_root == runtime_root or source_root in runtime_root.parents or runtime_root in source_root.parents:
         raise ProductionSnapshotRelayError("source_and_runtime_roots_not_separate")
     if not store.is_file():
@@ -963,6 +969,7 @@ def _publish_and_relay(args: argparse.Namespace) -> int:
                 snapshot_path=candidate,
                 watermark_path=watermark,
                 settlements=EXTENDED_SETTLEMENTS,
+                news_context_path=news_context_path,
             )
             bound_no_data_digest: str | None = None
             if result.status not in {"PUBLISHED", "UNCHANGED"}:
@@ -980,6 +987,7 @@ def _publish_and_relay(args: argparse.Namespace) -> int:
                     watermark_path=watermark,
                     publish_no_data_snapshot=True,
                     settlements=EXTENDED_SETTLEMENTS,
+                    news_context_path=news_context_path,
                 )
                 if result.status != "PUBLISHED_NO_DATA":
                     raise ProductionSnapshotRelayError("snapshot_not_rate_ready")
@@ -1093,7 +1101,11 @@ def _publish_and_relay(args: argparse.Namespace) -> int:
         finally:
             candidate.unlink(missing_ok=True)
             watermark.unlink(missing_ok=True)
-    _publish_storefront_quotes_sidecar(store, snapshot_path)
+    _publish_storefront_quotes_sidecar(
+        store,
+        snapshot_path,
+        news_context_path=news_context_path,
+    )
     rates = snapshot["rates"]
     safe_no_data = safe_no_data_snapshot_assessment(snapshot)
     _emit(
@@ -1177,6 +1189,7 @@ def build_parser() -> argparse.ArgumentParser:
     publish.add_argument("--market-store", required=True)
     publish.add_argument("--runtime-root", required=True)
     publish.add_argument("--snapshot", required=True)
+    publish.add_argument("--news-context-path", default=None)
     publish.add_argument("--remote-host")
     publish.add_argument("--remote-port", type=int, default=22)
     publish.add_argument("--remote-runtime-root")
