@@ -14,7 +14,7 @@ import json
 import math
 import sqlite3
 from statistics import median
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 from zoneinfo import ZoneInfo
 
 from .market_contracts import normalize_utc
@@ -868,6 +868,10 @@ class _EngineQueryCache:
 
 def _filter_consensus_outliers(
     candidates: list[_ImpliedAnchorCandidate],
+    *,
+    offer_max_deviation: float = _OFFER_OUTLIER_MAX_DEVIATION,
+    extended_offer_max_deviation: float = _EXTENDED_OFFER_OUTLIER_MAX_DEVIATION,
+    trade_max_deviation: float = _TRADE_OUTLIER_MAX_DEVIATION,
 ) -> list[_ImpliedAnchorCandidate]:
     if len(candidates) < 2:
         return candidates
@@ -882,7 +886,7 @@ def _filter_consensus_outliers(
         inliers_30m = sum(
             1
             for c in cluster_30m
-            if abs(c.implied_price - center) / center <= _OFFER_OUTLIER_MAX_DEVIATION
+            if abs(c.implied_price - center) / center <= offer_max_deviation
         )
         filtered = [
             c
@@ -893,12 +897,12 @@ def _filter_consensus_outliers(
                     c.event_type == "TRADE"
                     and (
                         inliers_30m < 3
-                        or abs(c.implied_price - center) / center <= _TRADE_OUTLIER_MAX_DEVIATION
+                        or abs(c.implied_price - center) / center <= trade_max_deviation
                     )
                 )
                 or (
                     c.event_type != "TRADE"
-                    and abs(c.implied_price - center) / center <= _OFFER_OUTLIER_MAX_DEVIATION
+                    and abs(c.implied_price - center) / center <= offer_max_deviation
                 )
             )
         ]
@@ -916,7 +920,7 @@ def _filter_consensus_outliers(
             c
             for c in candidates
             if c.event_type == "TRADE"
-            or abs(c.implied_price - center_2h) / center_2h <= _EXTENDED_OFFER_OUTLIER_MAX_DEVIATION
+            or abs(c.implied_price - center_2h) / center_2h <= extended_offer_max_deviation
         ]
         if filtered_2h:
             return filtered_2h
@@ -946,12 +950,22 @@ def _synthesize_anchor_book(
     *,
     code: str = "IMAM",
     settlement: str = "TOMORROW",
+    offer_max_deviation: float = _OFFER_OUTLIER_MAX_DEVIATION,
+    extended_offer_max_deviation: float = _EXTENDED_OFFER_OUTLIER_MAX_DEVIATION,
+    trade_max_deviation: float = _TRADE_OUTLIER_MAX_DEVIATION,
+    half_life_scale: float = 1.0,
 ) -> tuple[float, _ImpliedAnchorCandidate] | None:
     half_sp = _ONE_SIDED_HALF_SPREAD_REL_BY_BOOK.get(
         (code, settlement),
         _ONE_SIDED_HALF_SPREAD_REL,
     )
-    accepted = _filter_consensus_outliers(candidates)
+    eff_book_hl = max(30.0, _ACTIVE_BOOK_HALF_LIFE_SECONDS * float(half_life_scale))
+    accepted = _filter_consensus_outliers(
+        candidates,
+        offer_max_deviation=offer_max_deviation,
+        extended_offer_max_deviation=extended_offer_max_deviation,
+        trade_max_deviation=trade_max_deviation,
+    )
     if not accepted:
         return None
     if code == "ONE_GRAM" and len(accepted) >= 4:
@@ -1024,12 +1038,12 @@ def _synthesize_anchor_book(
             bid_v, wb = _weighted_implied(
                 post_buys,
                 reference_time=newest_time,
-                half_life_seconds=_ACTIVE_BOOK_HALF_LIFE_SECONDS,
+                half_life_seconds=eff_book_hl,
             )
             ask_v, ws = _weighted_implied(
                 post_sells,
                 reference_time=newest_time,
-                half_life_seconds=_ACTIVE_BOOK_HALF_LIFE_SECONDS,
+                half_life_seconds=eff_book_hl,
             )
             imb = max(0.30, min(0.70, wb / (wb + ws))) if (wb + ws) > 0 else 0.5
             micro = imb * ask_v + (1.0 - imb) * bid_v if bid_v <= ask_v else 0.5 * (bid_v + ask_v)
@@ -1038,7 +1052,7 @@ def _synthesize_anchor_book(
             bid_v, _ = _weighted_implied(
                 post_buys,
                 reference_time=newest_time,
-                half_life_seconds=_ACTIVE_BOOK_HALF_LIFE_SECONDS,
+                half_life_seconds=eff_book_hl,
             )
             if bid_v > trade_est:
                 return 0.45 * trade_est + 0.55 * (bid_v * (1.0 + 0.5 * half_sp)), primary
@@ -1046,7 +1060,7 @@ def _synthesize_anchor_book(
             ask_v, _ = _weighted_implied(
                 post_sells,
                 reference_time=newest_time,
-                half_life_seconds=_ACTIVE_BOOK_HALF_LIFE_SECONDS,
+                half_life_seconds=eff_book_hl,
             )
             if ask_v < trade_est:
                 return 0.45 * trade_est + 0.55 * (ask_v * (1.0 - 0.5 * half_sp)), primary
@@ -1059,12 +1073,12 @@ def _synthesize_anchor_book(
         bid_est, wb = _weighted_implied(
             buys,
             reference_time=newest_time,
-            half_life_seconds=_ACTIVE_BOOK_HALF_LIFE_SECONDS,
+            half_life_seconds=eff_book_hl,
         )
         ask_est, ws = _weighted_implied(
             sells,
             reference_time=newest_time,
-            half_life_seconds=_ACTIVE_BOOK_HALF_LIFE_SECONDS,
+            half_life_seconds=eff_book_hl,
         )
         if bid_est <= ask_est and (ask_est - bid_est) / ask_est <= 0.025:
             imb = max(0.30, min(0.70, wb / (wb + ws))) if (wb + ws) > 0 else 0.5
@@ -1104,21 +1118,21 @@ def _synthesize_anchor_book(
         bid_est, _ = _weighted_implied(
             buys,
             reference_time=newest_time,
-            half_life_seconds=_ACTIVE_BOOK_HALF_LIFE_SECONDS,
+            half_life_seconds=eff_book_hl,
         )
         est = bid_est * (1.0 + half_sp)
     elif sells and not buys and all(c.source_code in {"GROUP_1", "GROUP_2"} for c in sells):
         ask_est, _ = _weighted_implied(
             sells,
             reference_time=newest_time,
-            half_life_seconds=_ACTIVE_BOOK_HALF_LIFE_SECONDS,
+            half_life_seconds=eff_book_hl,
         )
         est = ask_est * (1.0 - half_sp)
     else:
         est, _ = _weighted_implied(
             recent_offers,
             reference_time=newest_time,
-            half_life_seconds=_ACTIVE_BOOK_HALF_LIFE_SECONDS,
+            half_life_seconds=eff_book_hl,
         )
     if code == "ONE_GRAM" and len(accepted) >= 3:
         med_adj = float(median([_side_adjusted(c) for c in accepted]))
@@ -1140,6 +1154,8 @@ def _tolerance(
     herat_fallback: bool = False,
     commodity_code: str | None = None,
     settlement_term: str | None = None,
+    news_extra_tolerance: float = 0.0,
+    news_cap_extra: float = 0.0,
 ) -> tuple[float, float]:
     coin_base = _COIN_BASE_TOLERANCE.get(commodity_code or "", 0.005)
     if anchor_age is not None:
@@ -1171,20 +1187,20 @@ def _tolerance(
     herat_extra = 0.0
     if herat_basis_relative is not None:
         herat_extra = min(0.003, abs(herat_basis_relative) * 0.25 + (0.001 if herat_fallback else 0.0))
-    normal_cap = 0.055 if commodity_code == "ONE_GRAM" else 0.022
-    volatile_cap = 0.060 if commodity_code == "ONE_GRAM" else 0.024
+    normal_cap = (0.055 if commodity_code == "ONE_GRAM" else 0.022) + news_cap_extra
+    volatile_cap = (0.060 if commodity_code == "ONE_GRAM" else 0.024) + news_cap_extra
     lower = min(
         normal_cap,
-        base + source_extra + age_extra + cash_stale_extra + herat_extra + after_close_extra + (directional if regime == "DOWN" else 0.0),
+        base + source_extra + age_extra + cash_stale_extra + herat_extra + after_close_extra + news_extra_tolerance + (directional if regime == "DOWN" else 0.0),
     )
     upper = min(
         normal_cap,
-        base + source_extra + age_extra + cash_stale_extra + herat_extra + after_close_extra + (directional if regime == "UP" else 0.0),
+        base + source_extra + age_extra + cash_stale_extra + herat_extra + after_close_extra + news_extra_tolerance + (directional if regime == "UP" else 0.0),
     )
     if regime == "VOLATILE":
         lower = upper = min(
             volatile_cap,
-            base + source_extra + age_extra + cash_stale_extra + herat_extra + after_close_extra + directional,
+            base + source_extra + age_extra + cash_stale_extra + herat_extra + after_close_extra + news_extra_tolerance + directional,
         )
     return lower, upper
 
@@ -1601,19 +1617,180 @@ def _is_native_day_after_source(source_kind: str | None) -> bool:
     return bool(base and "DAY_AFTER_TOMORROW" in base and "BRIDGE" not in base)
 
 
+def _strict_ctx_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value) and math.isfinite(float(value))
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes")
+    return False
+
+
+def load_estimator_news_context(
+    path: Path | str | None,
+    *,
+    as_of: datetime | str,
+    max_age_sec: int = 3_600,
+) -> dict[str, Any] | None:
+    """Strictly fail-open loader for optional V4.0.1 Desk 5 news context snapshot.
+
+    Rejects missing files, malformed JSON, ``NaN``/``Infinity``, future timestamps
+    (``age < 0``), missing/wrong ``schema_version``, and expired snapshots.
+    """
+    if path is None:
+        return None
+    try:
+        from pathlib import Path as _Path
+
+        target = _Path(path)
+        if not target.exists():
+            return None
+        payload = json.loads(
+            target.read_text(encoding="utf-8"),
+            parse_constant=lambda _tok: (_ for _ in ()).throw(ValueError("non_finite_json")),
+        )
+        if not isinstance(payload, dict):
+            return None
+        if str(payload.get("schema_version") or "") != "v4_estimator_news_ctx_1":
+            return None
+        as_of_dt = _utc(as_of, name="news_ctx_as_of")
+        as_of_ts = as_of_dt.timestamp()
+        ctx_ts = payload.get("as_of_epoch")
+        if isinstance(ctx_ts, bool) or not isinstance(ctx_ts, (int, float)) or not math.isfinite(float(ctx_ts)):
+            return None
+        age = as_of_ts - float(ctx_ts)
+        if age < 0.0 or age > float(max_age_sec):
+            return None
+        expires_ts = payload.get("expires_epoch")
+        if (
+            isinstance(expires_ts, bool)
+            or not isinstance(expires_ts, (int, float))
+            or not math.isfinite(float(expires_ts))
+            or float(expires_ts) <= float(ctx_ts)
+            or as_of_ts > float(expires_ts)
+        ):
+            return None
+        sev_raw = payload.get("shock_severity")
+        if sev_raw is not None:
+            if isinstance(sev_raw, bool) or not isinstance(sev_raw, (int, float)) or not math.isfinite(float(sev_raw)):
+                return None
+            if not (0.0 <= float(sev_raw) <= 1.0):
+                return None
+        return payload
+    except Exception:
+        return None
+
+
 def build_coin_rate_estimates(
     connection: sqlite3.Connection,
     *,
     as_of_utc: datetime | str,
     settlements: Iterable[str] = _SETTLEMENTS,
+    news_context: Mapping[str, Any] | None = None,
 ) -> list[CoinRateEstimate]:
-    """Build ranges from facts known at ``as_of``; no write or network side effect."""
+    """Build ranges from facts known at ``as_of``; no write or network side effect.
+
+    When ``news_context`` is ``None``, behavior is bit-for-bit identical to v10.
+    """
 
     requested_settlements = tuple(str(item).strip().upper() for item in settlements)
     if not requested_settlements or any(
         item not in EXTENDED_SETTLEMENTS for item in requested_settlements
     ):
         raise ValueError("coin_rate_settlement_invalid")
+
+    # Optional fail-open news-context adjustments (zero impact when None)
+    news_l4_shock = False
+    news_keshik = False
+    news_settlement_shifted = False
+    news_cbi_coin_auction = False
+    news_cbi_gold_bar_auction = False
+    news_active_macro = False
+    news_offer_max_dev = _OFFER_OUTLIER_MAX_DEVIATION
+    news_ext_offer_max_dev = _EXTENDED_OFFER_OUTLIER_MAX_DEVIATION
+    news_trade_max_dev = _TRADE_OUTLIER_MAX_DEVIATION
+    news_half_life_scale = 1.0
+    news_low_date_half_life_sec = 7 * 86_400
+    news_extra_tol = 0.0
+    news_cap_extra = 0.0
+    if isinstance(news_context, Mapping):
+        try:
+            as_of_ts_ctx = _utc(as_of_utc, name="news_ctx_direct_as_of").timestamp()
+            ctx_ok = str(news_context.get("schema_version") or "") == "v4_estimator_news_ctx_1"
+            ctx_ep = news_context.get("as_of_epoch")
+            exp_ep = news_context.get("expires_epoch")
+            if (
+                ctx_ep is None
+                or isinstance(ctx_ep, bool)
+                or not isinstance(ctx_ep, (int, float))
+                or not math.isfinite(float(ctx_ep))
+            ):
+                ctx_ok = False
+            else:
+                age_ctx = as_of_ts_ctx - float(ctx_ep)
+                if age_ctx < 0.0 or age_ctx > 3_600.0:
+                    ctx_ok = False
+            if (
+                exp_ep is None
+                or isinstance(exp_ep, bool)
+                or not isinstance(exp_ep, (int, float))
+                or not math.isfinite(float(exp_ep))
+            ):
+                ctx_ok = False
+            elif ctx_ok and (float(exp_ep) <= float(ctx_ep) or as_of_ts_ctx > float(exp_ep)):
+                ctx_ok = False
+            sev = 0.0
+            sev_raw = news_context.get("shock_severity")
+            if sev_raw is not None:
+                if (
+                    isinstance(sev_raw, bool)
+                    or not isinstance(sev_raw, (int, float))
+                    or not math.isfinite(float(sev_raw))
+                    or not (0.0 <= float(sev_raw) <= 1.0)
+                ):
+                    ctx_ok = False
+                else:
+                    sev = float(sev_raw)
+            if ctx_ok:
+                news_l4_shock = _strict_ctx_bool(news_context.get("l4_breaking_shock")) or sev >= 0.70
+                news_keshik = _strict_ctx_bool(news_context.get("keshik_banks_active"))
+                news_settlement_shifted = (
+                    str(news_context.get("tehran_settlement_regime") or "").upper() == "SETTLEMENT_SHIFTED"
+                )
+                news_cbi_coin_auction = _strict_ctx_bool(news_context.get("cbi_coin_auction_flag"))
+                news_cbi_gold_bar_auction = _strict_ctx_bool(news_context.get("cbi_gold_bar_auction_flag"))
+                news_active_macro = _strict_ctx_bool(news_context.get("active_macro_release"))
+        except Exception:
+            news_l4_shock = False
+            news_keshik = False
+            news_settlement_shifted = False
+            news_cbi_coin_auction = False
+            news_cbi_gold_bar_auction = False
+            news_active_macro = False
+
+    if news_l4_shock:
+        news_offer_max_dev = max(news_offer_max_dev, 0.045)
+        news_ext_offer_max_dev = max(news_ext_offer_max_dev, 0.060)
+        news_trade_max_dev = max(news_trade_max_dev, 0.075)
+        news_half_life_scale = 0.50
+        news_extra_tol += 0.0050
+        news_cap_extra = 0.0080
+    if news_active_macro:
+        news_offer_max_dev = max(news_offer_max_dev, 0.035)
+        news_half_life_scale = min(news_half_life_scale, 0.65)
+        news_extra_tol += 0.0025
+    if news_keshik:
+        news_extra_tol += 0.0015
+    if news_settlement_shifted:
+        news_extra_tol += 0.0030
+    if news_cbi_coin_auction:
+        news_low_date_half_life_sec = int(news_low_date_half_life_sec * 0.50)
+        news_half_life_scale = min(news_half_life_scale, 0.65)
+        news_extra_tol += 0.0020
+    if news_cbi_gold_bar_auction:
+        news_half_life_scale = min(news_half_life_scale, 0.75)
+        news_extra_tol += 0.0015
 
     as_of = _utc(as_of_utc, name="coin_rate_as_of_utc")
     cache = _EngineQueryCache(connection, as_of)
@@ -1792,7 +1969,7 @@ def build_coin_rate_estimates(
                     old_intrinsic = effective_anchor_melted * coefficient
                     raw_residual = anchor_price - old_intrinsic
                     if low_date:
-                        residual = raw_residual * (0.5 ** (candidate_anchor_age / (7 * 86_400)))
+                        residual = raw_residual * (0.5 ** (candidate_anchor_age / news_low_date_half_life_sec))
                         cand_method = "LOW_DATE_INTRINSIC_PLUS_DECAYED_SAME_SETTLEMENT_ANCHOR"
                     else:
                         scale_ratio = current.value_project / effective_anchor_melted
@@ -1856,6 +2033,10 @@ def build_coin_rate_estimates(
                     candidates,
                     code=code,
                     settlement=settlement,
+                    offer_max_deviation=news_offer_max_dev,
+                    extended_offer_max_deviation=news_ext_offer_max_dev,
+                    trade_max_deviation=news_trade_max_dev,
+                    half_life_scale=news_half_life_scale,
                 )
                 if synthesized is not None:
                     estimate, primary = synthesized
@@ -2025,6 +2206,8 @@ def build_coin_rate_estimates(
                     herat_fallback=herat_fallback,
                     commodity_code=code,
                     settlement_term=settlement,
+                    news_extra_tolerance=news_extra_tol,
+                    news_cap_extra=news_cap_extra,
                 )
                 center = _round_project(estimate)
                 lower = min(center, _round_project(estimate * (1.0 - negative)))

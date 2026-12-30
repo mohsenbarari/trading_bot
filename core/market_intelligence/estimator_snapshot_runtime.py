@@ -792,6 +792,7 @@ def publish_extended_estimator_rates_sidecar(
     as_of_utc: datetime,
     snapshot_version: int,
     feed_mode: str,
+    news_context_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Publish the non-binding DAY_AFTER_TOMORROW companion rates sidecar."""
 
@@ -799,11 +800,17 @@ def publish_extended_estimator_rates_sidecar(
         COIN_RATE_ENGINE_VERSION,
         _melted_point,
         build_coin_rate_estimates,
+        load_estimator_news_context,
     )
     from .private_pipeline_foundation import atomic_json_write
 
     as_of = _utc(as_of_utc)
     as_of_iso = as_of.isoformat().replace("+00:00", "Z")
+    _v4_news_ctx = (
+        load_estimator_news_context(news_context_path, as_of=as_of)
+        if news_context_path is not None
+        else None
+    )
     market = connect_market_store_read_only(market_store_path)
     try:
         verify_market_store_read_only(market)
@@ -812,6 +819,7 @@ def publish_extended_estimator_rates_sidecar(
             market,
             as_of_utc=as_of,
             settlements=("DAY_AFTER_TOMORROW",),
+            news_context=_v4_news_ctx,
         )
         regime = "UNKNOWN"
         rates_payload: list[dict[str, Any]] = []

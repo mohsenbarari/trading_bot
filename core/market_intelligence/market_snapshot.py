@@ -28,6 +28,7 @@ from .coin_rate_engine import (
     _SETTLEMENTS,
     _TRADE_PREFERENCE_MAX_LAG_SECONDS as HIGH_CONFIDENCE_ANCHOR_MAX_AGE_SECONDS,
     build_coin_rate_estimates,
+    load_estimator_news_context,
 )
 from .market_contracts import MARKET_STORE_CONTRACT_VERSION, normalize_utc
 from .market_regime import detect_canonical_market_regime, product_market_regime
@@ -389,6 +390,7 @@ def build_market_snapshot(
     *,
     as_of_utc: datetime | str,
     settlements: Iterable[str] = _SETTLEMENTS,
+    news_context_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Build a privacy-minimized, point-in-time market snapshot in memory."""
 
@@ -664,12 +666,18 @@ def build_market_snapshot(
             for source_code in _PRIMARY_INPUT_COMPONENTS
         )
     )
+    _v4_news_ctx = (
+        load_estimator_news_context(news_context_path, as_of=as_of)
+        if news_context_path is not None
+        else None
+    )
     rate_items = [
         item.to_dict()
         for item in build_coin_rate_estimates(
             connection,
             as_of_utc=as_of,
             settlements=requested_settlements,
+            news_context=_v4_news_ctx,
         )
     ]
     market_regimes = {
