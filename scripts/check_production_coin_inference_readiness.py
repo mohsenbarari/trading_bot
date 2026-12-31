@@ -89,6 +89,21 @@ PRIVATE_PRIMARY_SOURCE_INPUTS = {
 SAFE_NO_DATA_CONTEXT_KEY = "production_safe_no_data"
 SAFE_NO_DATA_CONTEXT_VERSION = "production-safe-no-data-v1"
 SAFE_NO_DATA_SOURCE_REASON = "PRIVATE_GOLD_QUIET_OUTSIDE_HARD_AUTHORITY_WINDOW"
+PRIMARY_MARKET_STORE_PUBLISHER_UID = 10001
+PRIMARY_ADAPTER_REQUIRED_STREAMS = (
+    "market.fact.coin.group.1",
+    "market.fact.coin.group.2",
+    "market.fact.private-gold",
+)
+
+
+def _is_primary_market_store_path(path: Path) -> bool:
+    lowered = tuple(part.lower() for part in path.parts)
+    return (
+        not any("staging" in part for part in lowered)
+        and "market-data" in lowered
+        and "market-store" in lowered
+    )
 
 
 class ProductionInferenceReadinessError(RuntimeError):
@@ -310,20 +325,32 @@ def _read_only_store(path: Path) -> sqlite3.Connection:
     if not path.is_absolute() or path.is_symlink() or not path.is_file():
         raise ProductionInferenceReadinessError("market_store_invalid")
     lowered = tuple(part.lower() for part in path.parts)
-    if any("staging" in part for part in lowered) or not any(
-        "production" in part for part in lowered
+    is_primary_store = _is_primary_market_store_path(path)
+    if any("staging" in part for part in lowered) or (
+        not any("production" in part for part in lowered)
+        and not is_primary_store
     ):
         raise ProductionInferenceReadinessError("market_store_scope_invalid")
     try:
         metadata = path.stat(follow_symlinks=False)
     except OSError as exc:
         raise ProductionInferenceReadinessError("market_store_unavailable") from exc
-    if (
-        not stat.S_ISREG(metadata.st_mode)
-        or metadata.st_nlink != 1
-        or metadata.st_uid not in {0, os.geteuid()}
-        or stat.S_IMODE(metadata.st_mode) != 0o600
-    ):
+    mode = stat.S_IMODE(metadata.st_mode)
+    if is_primary_store:
+        metadata_valid = (
+            stat.S_ISREG(metadata.st_mode)
+            and metadata.st_nlink == 1
+            and metadata.st_uid in {0, os.geteuid(), PRIMARY_MARKET_STORE_PUBLISHER_UID}
+            and (mode & 0o022) == 0
+        )
+    else:
+        metadata_valid = (
+            stat.S_ISREG(metadata.st_mode)
+            and metadata.st_nlink == 1
+            and metadata.st_uid in {0, os.geteuid()}
+            and mode == 0o600
+        )
+    if not metadata_valid:
         raise ProductionInferenceReadinessError("market_store_metadata_invalid")
     connection: sqlite3.Connection | None = None
     try:
@@ -405,6 +432,11 @@ def _source_probe(path: Path, *, now: datetime) -> dict[str, object]:
             trade_forms=("PAPER_NORMAL",),
             now=now,
         )
+        required_legacy_checkpoints = {
+            "COIN_GROUP_EVENT_CHANNEL",
+            "PRIVATE_GOLD_EVENT_OFFER",
+            "PRIVATE_GOLD_EVENT_TRADE",
+        }
         checkpoints = dict(
             connection.execute(
                 """
@@ -412,13 +444,40 @@ def _source_probe(path: Path, *, now: datetime) -> dict[str, object]:
                 FROM market_source_checkpoints
                 WHERE source_code IN (?, ?, ?)
                 """,
-                (
-                    "COIN_GROUP_EVENT_CHANNEL",
-                    "PRIVATE_GOLD_EVENT_OFFER",
-                    "PRIVATE_GOLD_EVENT_TRADE",
-                ),
+                tuple(sorted(required_legacy_checkpoints)),
             ).fetchall()
         )
+        legacy_ok = (
+            set(checkpoints) == required_legacy_checkpoints
+            and all(int(value or 0) > 0 for value in checkpoints.values())
+        )
+        if not legacy_ok:
+            has_adapter_checkpoints = (
+                connection.execute(
+                    """
+                    SELECT 1 FROM sqlite_master
+                    WHERE type = 'table' AND name = 'private_fact_adapter_checkpoints'
+                    """
+                ).fetchone()
+                is not None
+            )
+            if has_adapter_checkpoints:
+                adapter_checkpoints = dict(
+                    connection.execute(
+                        """
+                        SELECT stream_id, highest_delivery_sequence
+                        FROM private_fact_adapter_checkpoints
+                        WHERE stream_id IN (?, ?, ?)
+                        """,
+                        PRIMARY_ADAPTER_REQUIRED_STREAMS,
+                    ).fetchall()
+                )
+                if (
+                    set(adapter_checkpoints) == set(PRIMARY_ADAPTER_REQUIRED_STREAMS)
+                    and all(int(value or 0) > 0 for value in adapter_checkpoints.values())
+                ):
+                    checkpoints = adapter_checkpoints
+                    legacy_ok = True
     except sqlite3.Error as exc:
         raise ProductionInferenceReadinessError("market_store_contract_invalid") from exc
     finally:
@@ -427,13 +486,7 @@ def _source_probe(path: Path, *, now: datetime) -> dict[str, object]:
         group_1_age is None
         or group_2_age is None
         or private_age is None
-        or set(checkpoints)
-        != {
-            "COIN_GROUP_EVENT_CHANNEL",
-            "PRIVATE_GOLD_EVENT_OFFER",
-            "PRIVATE_GOLD_EVENT_TRADE",
-        }
-        or any(int(value or 0) <= 0 for value in checkpoints.values())
+        or not legacy_ok
     ):
         raise ProductionInferenceReadinessError("upstream_input_freshness_or_coverage_failed")
     group_inputs_within_hot_retention = (

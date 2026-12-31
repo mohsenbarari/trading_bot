@@ -941,6 +941,137 @@ class ProductionSnapshotRelayTests(unittest.TestCase):
         self.assertFalse((state / f"enabled.{timer_name}").exists())
         self.assertFalse((state / f"active.{timer_name}").exists())
 
+    def test_publish_from_primary_market_store_root_and_quiet_safe_no_data(self) -> None:
+        base = Path(self.temporary.name)
+        primary_root = base / "market-data" / "market-store"
+        primary_root.mkdir(parents=True)
+        primary_store = primary_root / "market-store.sqlite"
+        conn = connect_market_store(primary_store)
+        initialize_market_store(conn)
+        conn.execute(
+            """
+            CREATE TABLE private_fact_adapter_checkpoints (
+                stream_id TEXT PRIMARY KEY,
+                highest_delivery_sequence INTEGER NOT NULL,
+                updated_at_utc TEXT NOT NULL
+            )
+            """
+        )
+
+        def seed_primary(private_age_seconds: int) -> None:
+            for index, source in enumerate(("GROUP_1", "GROUP_2"), start=1):
+                upsert_observation(
+                    conn,
+                    MarketObservation(
+                        event_key=derive_event_key("primary-relay-test", source),
+                        source_code=source,
+                        source_family="GROUP",
+                        event_time_utc=self.now - timedelta(seconds=4 - index),
+                        available_at_utc=self.now - timedelta(seconds=4 - index),
+                        instrument="COIN_IMAM",
+                        market_label="COIN_MARKET",
+                        settlement_term="CASH",
+                        trade_form="PHYSICAL",
+                        event_type="OFFER",
+                        side="SELL",
+                        price=190_000 + index,
+                        price_unit="PROJECT_THOUSAND_TOMAN",
+                        currency="IRT",
+                        quantity=1,
+                        quantity_unit="PIECE",
+                        parse_confidence=1.0,
+                        parser_version="primary-relay-test-v1",
+                        quality_state="ELIGIBLE",
+                        quality_policy_version="primary-relay-test-v1",
+                    ),
+                )
+            upsert_observation(
+                conn,
+                MarketObservation(
+                    event_key=derive_event_key("primary-relay-test", "physical-gold"),
+                    source_code="PRIVATE_GOLD_CHANNEL",
+                    source_family="TELEGRAM_PRIVATE",
+                    event_time_utc=self.now - timedelta(seconds=private_age_seconds),
+                    available_at_utc=self.now - timedelta(seconds=private_age_seconds),
+                    instrument="MELTED_GOLD_PRIVATE",
+                    market_label="PRIVATE_GOLD_PHYSICAL",
+                    settlement_term="TODAY",
+                    trade_form="PHYSICAL",
+                    event_type="OFFER",
+                    side="SELL",
+                    price=80_300_000,
+                    price_unit="TOMAN_PER_MESGHAL_750",
+                    currency="TOMAN",
+                    parse_confidence=1.0,
+                    parser_version="primary-relay-test-v1",
+                    quality_state="ELIGIBLE",
+                    quality_policy_version="primary-relay-test-v1",
+                ),
+            )
+            conn.execute(
+                "UPDATE market_observations SET inserted_at_utc=?",
+                (
+                    (self.now - timedelta(seconds=1))
+                    .isoformat(timespec="microseconds")
+                    .replace("+00:00", "Z"),
+                ),
+            )
+            stamp = self.now.isoformat().replace("+00:00", "Z")
+            for seq, stream_id in enumerate(
+                (
+                    "market.fact.coin.group.1",
+                    "market.fact.coin.group.2",
+                    "market.fact.private-gold",
+                ),
+                start=1,
+            ):
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO private_fact_adapter_checkpoints (
+                        stream_id, highest_delivery_sequence, updated_at_utc
+                    ) VALUES (?, ?, ?)
+                    """,
+                    (stream_id, seq, stamp),
+                )
+            conn.commit()
+            primary_store.chmod(0o644)
+
+        try:
+            seed_primary(private_age_seconds=5)
+            before_bytes = primary_store.read_bytes()
+            args = [
+                "publish-relay",
+                "--environment",
+                "production",
+                "--production-confirmation",
+                PRODUCTION_CONFIRMATION,
+                "--source-root",
+                str(primary_root),
+                "--market-store",
+                str(primary_store),
+                "--runtime-root",
+                str(self.runtime_root),
+                "--snapshot",
+                str(self.snapshot_path),
+            ]
+            rc, payload = self._invoke(*args)
+            self.assertEqual((rc, payload["status"], payload["snapshot_mode"]), (0, "PUBLISHED", "RATE_READY"))
+            self.assertIs(payload["price_authority"], True)
+            self.assertTrue((self.runtime_root / "storefront-market-quotes.json").is_file())
+            self.assertEqual(primary_store.read_bytes(), before_bytes)
+
+            seed_primary(private_age_seconds=7_200)
+            rc2, payload2 = self._invoke(*args)
+            self.assertEqual((rc2, payload2["status"], payload2["snapshot_mode"]), (0, "PUBLISHED", "SAFE_NO_DATA"))
+            self.assertIs(payload2["price_authority"], False)
+        finally:
+            conn.close()
+
+        with self.assertRaisesRegex(ProductionSnapshotRelayError, "source_root_contains_staging"):
+            _root(str(base / "staging" / "market-data" / "market-store"), field="source", must_exist=False)
+        with self.assertRaisesRegex(ProductionSnapshotRelayError, "runtime_root_not_production"):
+            _root(str(primary_root), field="runtime")
+
 
 if __name__ == "__main__":
     unittest.main()

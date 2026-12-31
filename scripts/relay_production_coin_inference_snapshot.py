@@ -132,9 +132,17 @@ def _has_production_scope(path: Path) -> bool:
     return any("production" in part.lower() for part in path.parts)
 
 
+def _has_primary_market_store_scope(path: Path) -> bool:
+    lowered = tuple(part.lower() for part in path.parts)
+    return "market-data" in lowered and "market-store" in lowered
+
+
 def _root(value: str, *, field: str, must_exist: bool = True) -> Path:
     root = Path(value).expanduser().resolve()
-    if not root.is_absolute() or not _has_production_scope(root):
+    if not root.is_absolute() or (
+        not _has_production_scope(root)
+        and not (field == "source" and _has_primary_market_store_scope(root))
+    ):
         raise ProductionSnapshotRelayError(f"{field}_root_not_production")
     if any("staging" in part.lower() for part in root.parts):
         raise ProductionSnapshotRelayError(f"{field}_root_contains_staging")
@@ -881,21 +889,17 @@ def _publish_storefront_quotes_sidecar(
     """Best-effort storefront sidecar publish; never breaks coin-rates relay."""
 
     try:
-        import sqlite3
-
+        from core.market_intelligence.market_store import (
+            connect_market_store_read_only,
+        )
         from core.market_intelligence.storefront_estimator_feed import (
             STOREFRONT_QUOTES_FILENAME,
             build_storefront_estimator_feed,
             publish_storefront_estimator_feed_atomically,
         )
 
-        connection = sqlite3.connect(
-            f"file:{market_store_path}?mode=ro",
-            uri=True,
-            timeout=5,
-        )
+        connection = connect_market_store_read_only(market_store_path)
         try:
-            connection.row_factory = sqlite3.Row
             payload = build_storefront_estimator_feed(
                 connection,
                 as_of_utc=_utc_now(),

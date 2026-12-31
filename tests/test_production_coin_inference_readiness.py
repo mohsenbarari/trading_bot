@@ -887,6 +887,95 @@ def test_private_primary_consumer_rejects_thirteen_estimated_plus_one_no_data(
             readiness._private_primary_consumer_probe(args, now=NOW)
 
 
+def test_source_gate_supports_primary_market_store_adapter_checkpoints_and_rejects_writable() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        store_dir = root / "market-data" / "market-store"
+        store_dir.mkdir(parents=True)
+        path = store_dir / "market-store.sqlite"
+        connection = connect_market_store(path)
+        initialize_market_store(connection)
+        upsert_observation(connection, _observation("GROUP_1", at=NOW - timedelta(minutes=10)))
+        upsert_observation(connection, _observation("GROUP_2", at=NOW - timedelta(minutes=8)))
+        upsert_observation(
+            connection,
+            _observation(
+                "PRIVATE_GOLD_CHANNEL",
+                at=NOW - timedelta(seconds=121),
+                private=True,
+            ),
+        )
+        connection.execute(
+            """
+            CREATE TABLE private_fact_adapter_checkpoints (
+                stream_id TEXT PRIMARY KEY,
+                highest_delivery_sequence INTEGER NOT NULL,
+                updated_at_utc TEXT NOT NULL
+            )
+            """
+        )
+        stamp = NOW.isoformat().replace("+00:00", "Z")
+        for seq, stream_id in enumerate(readiness.PRIMARY_ADAPTER_REQUIRED_STREAMS, start=1):
+            connection.execute(
+                """
+                INSERT INTO private_fact_adapter_checkpoints (
+                    stream_id, highest_delivery_sequence, updated_at_utc
+                ) VALUES (?, ?, ?)
+                """,
+                (stream_id, seq, stamp),
+            )
+        connection.commit()
+        connection.close()
+        path.chmod(0o644)
+
+        report = readiness._source_probe(path, now=NOW)
+        assert report["collector_checkpoint_count"] == 3
+        assert report["safe_no_data_snapshot_allowed"] is True
+        assert readiness.safe_no_data_source_assessment(report) is True
+
+        connection = connect_market_store(path)
+        connection.execute(
+            "DELETE FROM private_fact_adapter_checkpoints WHERE stream_id = ?",
+            ("market.fact.private-gold",),
+        )
+        connection.commit()
+        connection.close()
+        with pytest.raises(
+            readiness.ProductionInferenceReadinessError,
+            match="upstream_input_freshness_or_coverage_failed",
+        ):
+            readiness._source_probe(path, now=NOW)
+
+        connection = connect_market_store(path)
+        connection.execute(
+            """
+            INSERT INTO private_fact_adapter_checkpoints (
+                stream_id, highest_delivery_sequence, updated_at_utc
+            ) VALUES (?, ?, ?)
+            """,
+            ("market.fact.private-gold", 9, stamp),
+        )
+        connection.commit()
+        connection.close()
+        path.chmod(0o664)
+        with pytest.raises(
+            readiness.ProductionInferenceReadinessError,
+            match="market_store_metadata_invalid",
+        ):
+            readiness._source_probe(path, now=NOW)
+
+        staging_dir = root / "staging" / "market-data" / "market-store"
+        staging_dir.mkdir(parents=True)
+        staging_path = staging_dir / "market-store.sqlite"
+        staging_path.write_bytes(path.read_bytes())
+        staging_path.chmod(0o644)
+        with pytest.raises(
+            readiness.ProductionInferenceReadinessError,
+            match="market_store_scope_invalid",
+        ):
+            readiness._source_probe(staging_path, now=NOW)
+
+
 def test_cli_is_redacted_and_requires_exact_production_confirmation(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
