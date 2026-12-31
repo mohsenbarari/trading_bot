@@ -691,6 +691,7 @@ def _prune_exported_shadow_observations(
             SELECT o.id
             FROM market_observations o
             WHERE o.source_code IN ({placeholders})
+              AND o.available_at_utc < ?
               AND o.event_time_utc < ?
               AND EXISTS (
                   SELECT 1
@@ -699,11 +700,10 @@ def _prune_exported_shadow_observations(
                     AND l.status = 'SUCCESS'
                     AND l.observation_inserted_at_utc = o.inserted_at_utc
               )
-            ORDER BY o.event_time_utc ASC
             LIMIT ?
         )
         """,
-        (*_SHADOW_PRUNABLE_EXTERNAL_SOURCES, cutoff, max(1, int(batch_size))),
+        (*_SHADOW_PRUNABLE_EXTERNAL_SOURCES, cutoff, cutoff, max(1, int(batch_size))),
     )
     return max(0, int(cursor.rowcount or 0))
 
