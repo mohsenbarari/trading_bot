@@ -28,7 +28,7 @@ import sqlite3
 import time
 from typing import Any
 
-from .clock_calendar import abshodeh_market_state, herat_market_state, is_desk_target_open, xau_market_state
+from .clock_calendar import abshodeh_market_state, herat_market_state, is_desk_target_open, to_tehran_dt, xau_market_state
 from .contracts import (
     DESK_DB_FILENAMES,
     DESK_KEYS,
@@ -424,9 +424,11 @@ def check_direction_balance_lock(
     min_nonflat_for_balance: int = 20,
     lo_share: float = 0.15,
     hi_share: float = 0.85,
+    min_live_days: int = 5,
 ) -> dict[str, Any]:
     root = Path(data_dir)
     issues: list[str] = []
+    warnings: list[str] = []
     up_stats: dict[str, float] = {}
     flat_stats: dict[str, float] = {}
     checked_ledgers = 0
@@ -501,23 +503,35 @@ def check_direction_balance_lock(
             for gkey, gitems in groups.items():
                 gn = len(gitems)
                 n_distinct_origins = len({ep for ep, _ in gitems})
+                n_distinct_days = len({to_tehran_dt(int(ep)).date() for ep, _ in gitems})
                 n_flat = sum(1 for _, d in gitems if d == "FLAT")
                 nonflat = [(ep, d) for ep, d in gitems if d in ("UP", "DOWN")]
                 n_nf_origins = len({ep for ep, _ in nonflat})
+                n_nf_days = len({to_tehran_dt(int(ep)).date() for ep, _ in nonflat})
                 flat_sh = n_flat / gn
                 stat_k = label if gkey == "ALL" else f"{label}.{gkey}"
                 flat_stats[stat_k] = round(flat_sh, 4)
                 if gn >= min_total_for_flat and n_distinct_origins >= min_total_for_flat and flat_sh > max_flat_share:
-                    issues.append(
-                        f"{stat_k}: collapsed flat_share={flat_sh:.3f} (>{max_flat_share:.2f}, n={gn}, origins={n_distinct_origins})"
+                    msg = (
+                        f"{stat_k}: collapsed flat_share={flat_sh:.3f} "
+                        f"(>{max_flat_share:.2f}, n={gn}, origins={n_distinct_origins}, days={n_distinct_days})"
                     )
+                    if label == "MASTER" and n_distinct_days >= min_live_days:
+                        issues.append(msg)
+                    else:
+                        warnings.append(msg)
                 if len(nonflat) >= min_nonflat_for_balance and n_nf_origins >= min_nonflat_for_balance:
                     up_sh = sum(1 for _, d in nonflat if d == "UP") / len(nonflat)
                     up_stats[stat_k] = round(up_sh, 4)
                     if not (lo_share <= up_sh <= hi_share):
-                        issues.append(
-                            f"{stat_k}: collapsed up_share={up_sh:.3f} (outside [{lo_share},{hi_share}], n_nf={len(nonflat)}, origins={n_nf_origins})"
+                        msg = (
+                            f"{stat_k}: collapsed up_share={up_sh:.3f} "
+                            f"(outside [{lo_share},{hi_share}], n_nf={len(nonflat)}, origins={n_nf_origins}, days={n_nf_days})"
                         )
+                        if label == "MASTER" and n_nf_days >= min_live_days:
+                            issues.append(msg)
+                        else:
+                            warnings.append(msg)
         finally:
             con.close()
 
@@ -596,15 +610,17 @@ def check_direction_balance_lock(
 
     if checked_ledgers == 0:
         issues.append("NO directional ledgers checked (empty audit refused)")
-    return {"passed": len(issues) == 0, "up_shares": up_stats, "flat_shares": flat_stats, "issues": issues}
+    return {"passed": len(issues) == 0, "up_shares": up_stats, "flat_shares": flat_stats, "issues": issues, "warnings": warnings}
 
 
 def check_snapshot_and_isolation_lock(
     data_dir: Path | str = V4_DATA_DIR,
     *,
     check_wall_clock: bool = True,
+    now_epoch: float | None = None,
 ) -> dict[str, Any]:
     root = Path(data_dir)
+    now_f = float(now_epoch) if now_epoch is not None else time.time()
     issues: list[str] = []
     if "v33-brain" in str(root.resolve()):
         issues.append(f"V4 data_dir MUST NOT target v33-brain: {root}")
@@ -628,7 +644,7 @@ def check_snapshot_and_isolation_lock(
                 issues.append(f"v4_master_latest.json: invalid spot_abshodeh_toman={obj.get('spot_abshodeh_toman')!r}")
             if m_oep is None or m_oep <= 0:
                 issues.append(f"v4_master_latest.json: invalid origin_epoch={obj.get('origin_epoch')!r}")
-            elif check_wall_clock and m_oep > time.time() + 60.0:
+            elif check_wall_clock and m_oep > now_f + 60.0:
                 issues.append(f"v4_master_latest.json: future origin_epoch={int(m_oep)}")
             if check_wall_clock:
                 gen_s = str(obj.get("generated_utc") or "").strip()
@@ -639,7 +655,7 @@ def check_snapshot_and_isolation_lock(
                         gen_dt = datetime.fromisoformat(gen_s.replace("Z", "+00:00"))
                         if gen_dt.tzinfo is None:
                             gen_dt = gen_dt.replace(tzinfo=timezone.utc)
-                        gen_age = time.time() - gen_dt.timestamp()
+                        gen_age = now_f - gen_dt.timestamp()
                         if gen_age < -60.0 or gen_age > 24 * 3_600.0:
                             issues.append(f"v4_master_latest.json: stale/future generated_utc age={gen_age:.0f}s")
                     except ValueError:
@@ -678,12 +694,15 @@ def check_snapshot_and_isolation_lock(
                         issues.append(
                             f"v4_master_latest.json: sign contradiction in h={h} (dir={pdir}, ret={pr}, prob={pb})"
                         )
-            if check_wall_clock and abshodeh_market_state(time.time()).is_open:
-                reb_st = str(obj.get("rebuilt_on_status") or "")
-                if reb_st == "STALE_BAR_SKIP":
-                    issues.append("v4_master_latest.json: rebuilt_on_status=STALE_BAR_SKIP during open market")
-                elif m_oep is not None and (time.time() - m_oep) > 7_200.0:
-                    issues.append(f"v4_master_latest.json: stale origin_epoch age={time.time() - m_oep:.0f}s during open market")
+            if check_wall_clock and abshodeh_market_state(now_f).is_open:
+                dt_teh_now = to_tehran_dt(now_f)
+                in_morning_sync_grace = (dt_teh_now.hour == 9 and dt_teh_now.minute < 10)
+                if not in_morning_sync_grace:
+                    reb_st = str(obj.get("rebuilt_on_status") or "")
+                    if reb_st == "STALE_BAR_SKIP":
+                        issues.append("v4_master_latest.json: rebuilt_on_status=STALE_BAR_SKIP during open market")
+                    elif m_oep is not None and (now_f - m_oep) > 7_200.0:
+                        issues.append(f"v4_master_latest.json: stale origin_epoch age={now_f - m_oep:.0f}s during open market")
         except Exception as exc:
             issues.append(f"v4_master_latest.json: unreadable/invalid JSON ({type(exc).__name__})")
 
@@ -706,7 +725,6 @@ def check_snapshot_and_isolation_lock(
                 if (exp_ep - as_ep) > 7_200.0:
                     issues.append(f"estimator_context_snapshot.json: TTL too large ({exp_ep - as_ep:.0f}s > 7200s)")
                 if check_wall_clock:
-                    now_f = time.time()
                     if as_ep > now_f + 60.0:
                         issues.append(f"estimator_context_snapshot.json: future as_of_epoch={int(as_ep)}")
                     if exp_ep < now_f:
@@ -724,7 +742,7 @@ def check_snapshot_and_isolation_lock(
 
     # Check for settlement stalls (ONLY on OPEN-market targets!), NO_TARGET_BAR & INVALID_PRICE floods
     if check_wall_clock:
-        now_cut = int(time.time()) - 7_200
+        now_cut = int(now_f) - 7_200
         stall_targets: list[tuple[str, str, Path, str]] = []
         for dk in ("HERAT", "XAU", "ABSHODEH", "ABSHODEH_PRICE"):
             p = root / DESK_DB_FILENAMES[dk]
@@ -788,11 +806,13 @@ def run_clean_room_audit(
         "5_snapshot_and_isolation": check_snapshot_and_isolation_lock(data_dir, check_wall_clock=check_wall_clock),
     }
     violation_count = sum(len(v["issues"]) for v in locks.values())
+    warning_count = sum(len(v.get("warnings") or []) for v in locks.values())
     all_passed = all(bool(v["passed"]) for v in locks.values())
     return {
         "engine_version": ENGINE_VERSION,
         "data_dir": str(data_dir),
         "all_passed": all_passed,
         "violation_count": violation_count,
+        "warning_count": warning_count,
         "locks": locks,
     }

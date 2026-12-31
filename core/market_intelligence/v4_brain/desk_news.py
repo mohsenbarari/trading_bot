@@ -1051,8 +1051,18 @@ def evaluate_desk_news_snapshot(
                 fl = dec.anti_desensitization_floor
 
             if fl > 0.0:
+                t_clean = title_s.strip()
+                if len(t_clean) <= 45 and t_clean.endswith(":"):
+                    body_lines = [
+                        re.sub(r"\s+", " ", ln).strip()
+                        for ln in str(item.get("body") or "").splitlines()
+                    ]
+                    body_snip = next((ln for ln in body_lines if ln), "")
+                    hl_disp = f"{t_clean} {body_snip}".strip()[:180] if body_snip else title_s[:180]
+                else:
+                    hl_disp = title_s[:180]
                 shock_candidates.append(
-                    (fl, fresh_ep, event_ep, title_s[:180], cid_item, _topic_tokens(title_s))
+                    (fl, fresh_ep, event_ep, hl_disp, cid_item, _topic_tokens(title_s))
                 )
 
     # Scoped denial retraction per candidate against cluster origin fresh_ep (c_fep)

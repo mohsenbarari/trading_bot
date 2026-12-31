@@ -250,6 +250,7 @@ def run_v4_live_cycle(
     macro_db: Path | str = DEFAULT_MACRO_V33_DB,
     enable_ai: bool = False,
     ai_policy: str = "CONFLICT_OR_SHOCK",
+    ai_advisory_only: bool = True,
     ai_call_fn: Callable[..., Any] | None = None,
     as_of_epoch: int | None = None,
     refresh_feeds: bool = True,
@@ -283,6 +284,7 @@ def run_v4_live_cycle(
             macro_db=macro_db,
             enable_ai=enable_ai,
             ai_policy=ai_policy,
+            ai_advisory_only=ai_advisory_only,
             ai_call_fn=ai_call_fn,
             as_of_epoch=as_of_epoch,
             refresh_feeds=refresh_feeds,
@@ -305,6 +307,7 @@ def _run_v4_live_cycle_locked(
     macro_db: Path | str,
     enable_ai: bool,
     ai_policy: str,
+    ai_advisory_only: bool,
     ai_call_fn: Callable[..., Any] | None,
     as_of_epoch: int | None,
     refresh_feeds: bool,
@@ -1117,8 +1120,10 @@ def _run_v4_live_cycle_locked(
                 mqh_f = max(mpr_f, mqh_f)
 
             # AI Analyst + Adversarial Critic layer (skipped when masked; safe try/except!)
+            # Default advisory-only mode preserves deterministic numeric forecast/bands/direction.
             ai_out: dict[str, Any] = {
                 "ai_used": False, "verdict": "SKIPPED_MASKED" if mask_is_active else "SKIPPED",
+                "advisory_only": bool(ai_advisory_only),
                 "band_multiplier": 1.0, "confidence_adj": 0.0, "trap_detected": False, "reasoning_fa": "",
             }
             if enable_ai and (not mask_is_active) and should_trigger_ai(
@@ -1152,14 +1157,16 @@ def _run_v4_live_cycle_locked(
                         usage_db_path=master_db,
                         call_fn=ai_call_fn,
                     )
+                    ai_out["advisory_only"] = bool(ai_advisory_only)
                 except Exception as exc:
                     desk_errors[f"AI_H{h}"] = f"{type(exc).__name__}: {exc}"
                     ai_out = {
                         "ai_used": False, "verdict": "AI_ERROR",
+                        "advisory_only": bool(ai_advisory_only),
                         "band_multiplier": 1.0, "confidence_adj": 0.0,
                         "trap_detected": False, "reasoning_fa": "",
                     }
-                if ai_out.get("ai_used"):
+                if ai_out.get("ai_used") and not ai_advisory_only:
                     bm_raw = ai_out.get("band_multiplier", 1.0)
                     bm = float(bm_raw) if (not _is_bool_like(bm_raw)) and isinstance(bm_raw, (int, float)) and math.isfinite(float(bm_raw)) else 1.0
                     bm = max(1.0, min(3.0, bm))
@@ -1184,18 +1191,27 @@ def _run_v4_live_cycle_locked(
                             mpr_f = mpr_f * 0.60
                             mql_f = min(mpr_f, mql_f)
                             mqh_f = max(mpr_f, mqh_f)
+                        forced_flat = False
                         if c_adj != 0.0 and mdir in ("UP", "DOWN"):
                             sign_d = 1.0 if mdir == "UP" else -1.0
                             dist = abs(mpb_f - 0.50)
                             new_dist = max(0.0, min(0.49, dist + c_adj))
-                            mpb_f = 0.50 + sign_d * new_dist
-                        mdir = coherent_direction(mpr_f, mpb_f, flat_bps=HORIZON_FLAT_BPS.get(int(h), 2.0))
-                        if mdir == "FLAT":
+                            if new_dist <= 1e-6:
+                                mpb_f = 0.50
+                                forced_flat = True
+                            else:
+                                mpb_f = 0.50 + sign_d * new_dist
+                        if forced_flat:
+                            mdir = "FLAT"
                             tier = "STANDARD"
                         else:
-                            tier = _tier_from_cutoffs(mpb_f, agreement, mspec.get("tier_cutoffs"))
-                            if verdict == "CAUTION_REDUCE" and tier in ("TIER_S", "TIER_A"):
-                                tier = "TIER_B"
+                            mdir = coherent_direction(mpr_f, mpb_f, flat_bps=HORIZON_FLAT_BPS.get(int(h), 2.0))
+                            if mdir == "FLAT":
+                                tier = "STANDARD"
+                            else:
+                                tier = _tier_from_cutoffs(mpb_f, agreement, mspec.get("tier_cutoffs"))
+                                if verdict == "CAUTION_REDUCE" and tier in ("TIER_S", "TIER_A"):
+                                    tier = "TIER_B"
 
             if mask_is_active:
                 mdir = "FLAT"

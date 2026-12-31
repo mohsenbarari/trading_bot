@@ -177,7 +177,7 @@ def should_trigger_ai(
     """Deterministic trigger policy deciding when to invoke the AI Analyst/Critic layer."""
     pol = str(policy).strip().upper()
     if pol == "CONFLICT_OR_SHOCK":
-        return bool(desk_conflict_bps >= 25.0 or l4_shock_active or conviction_tier in ("TIER_A", "TIER_S"))
+        return bool(desk_conflict_bps >= 25.0 or l4_shock_active)
     if pol == "HIGH_CONVICTION_GUARD":
         return conviction_tier in ("TIER_A", "TIER_S")
     if pol == "HOURLY_SCHEDULED":

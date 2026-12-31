@@ -364,6 +364,7 @@ def test_hardened_locks_catch_empty_dir_flat_collapse_and_nan_json(tmp_path: Pat
             )
     d_res = check_direction_balance_lock(tmp_path)
     assert d_res["passed"] is False
+    assert any("XAU.head" in w and "flat_share" in w and "days=1" in w for w in d_res["warnings"]), d_res
 
     # NaN JSON MUST fail Lock 5
     (tmp_path / "v4_master_latest.json").write_text('{"schema_version":"v4_master_latest_1","x":NaN}', encoding="utf-8")
@@ -976,7 +977,7 @@ def test_v403_lock345_blind_spots_caught(tmp_path: Path):
             )
     l4 = check_direction_balance_lock(tmp_path)
     assert l4["passed"] is False
-    assert any("BAD_POD" in msg for msg in l4["issues"])
+    assert any("BAD_POD" in msg for msg in l4["warnings"]), l4
 
 
 def test_v403_live_runner_enable_ai_respects_mask_active(tmp_path: Path):
@@ -3062,7 +3063,7 @@ def test_bug19_locks_gate_and_missing_coverage(tmp_path: Path) -> None:
                 pred_direction="UP", pred_prob=0.7, q10_bps=-5.0, q90_bps=40.0,
             )
     r_l4 = check_direction_balance_lock(d_l4)
-    assert any("up_share" in x for x in r_l4["issues"]), r_l4
+    assert any("up_share" in x for x in r_l4["warnings"]), r_l4
     assert any("v4_bundle_meta.json" in x for x in r_l4["issues"]), r_l4
 
     # 4. Lock 5 catches TTL > 7200, incoherent l4 flag, stale generated_utc, and stalled > 2
@@ -3197,24 +3198,48 @@ def test_v410_lock4_distinct_origins_anti_pendulum(tmp_path: Path):
                         )
         return check_direction_balance_lock(sub_dir)
 
-    # Extreme A: 4 correlated cycles (32 pooled rows) -> MUST NOT trigger false collapse
+    # Extreme A: 4 correlated cycles (32 pooled rows) -> MUST NOT trigger false collapse or warning
     r_down_4 = _populate(tmp_path / "down4", 4, "DOWN")
     assert not any("ABSHODEH.pods" in msg for msg in r_down_4["issues"]), r_down_4["issues"]
+    assert not any("ABSHODEH.pods" in msg for msg in r_down_4["warnings"]), r_down_4["warnings"]
     r_flat_4 = _populate(tmp_path / "flat4", 4, "FLAT")
     assert not any("ABSHODEH.pods" in msg for msg in r_flat_4["issues"]), r_flat_4["issues"]
+    assert not any("ABSHODEH.pods" in msg for msg in r_flat_4["warnings"]), r_flat_4["warnings"]
 
-    # Extreme B: 20 distinct cycles -> MUST catch both one-sided DOWN and FLAT collapses
+    # Extreme B: 20 distinct single-day sub-desk cycles -> warnings ONLY (never hard-fail live service)
     r_down_20 = _populate(tmp_path / "down20", 20, "DOWN")
-    assert any(msg.startswith("ABSHODEH.pods: collapsed up_share=") and "origins=20" in msg for msg in r_down_20["issues"]), r_down_20["issues"]
+    assert not any("ABSHODEH.pods" in msg for msg in r_down_20["issues"]), r_down_20["issues"]
+    assert any(msg.startswith("ABSHODEH.pods: collapsed up_share=") and "origins=20" in msg and "days=1" in msg for msg in r_down_20["warnings"]), r_down_20["warnings"]
     for pod_id in ("BUBBLE_POD1_MEANREV", "BUBBLE_POD2_OFFER_6D"):
         for h in (30, 60, 120, 240):
-            assert any(msg.startswith(f"ABSHODEH.pods.{pod_id}.h{h}: collapsed up_share=") and "origins=20" in msg for msg in r_down_20["issues"]), r_down_20["issues"]
+            assert any(msg.startswith(f"ABSHODEH.pods.{pod_id}.h{h}: collapsed up_share=") and "origins=20" in msg and "days=1" in msg for msg in r_down_20["warnings"]), r_down_20["warnings"]
 
     r_flat_20 = _populate(tmp_path / "flat20", 20, "FLAT")
-    assert any(msg.startswith("ABSHODEH.pods: collapsed flat_share=") and "origins=20" in msg for msg in r_flat_20["issues"]), r_flat_20["issues"]
+    assert not any("ABSHODEH.pods" in msg for msg in r_flat_20["issues"]), r_flat_20["issues"]
+    assert any(msg.startswith("ABSHODEH.pods: collapsed flat_share=") and "origins=20" in msg and "days=1" in msg for msg in r_flat_20["warnings"]), r_flat_20["warnings"]
     for pod_id in ("BUBBLE_POD1_MEANREV", "BUBBLE_POD2_OFFER_6D"):
         for h in (30, 60, 120, 240):
-            assert any(msg.startswith(f"ABSHODEH.pods.{pod_id}.h{h}: collapsed flat_share=") and "origins=20" in msg for msg in r_flat_20["issues"]), r_flat_20["issues"]
+            assert any(msg.startswith(f"ABSHODEH.pods.{pod_id}.h{h}: collapsed flat_share=") and "origins=20" in msg and "days=1" in msg for msg in r_flat_20["warnings"]), r_flat_20["warnings"]
+
+    # Extreme C: Collapsed DESK_OOS pod in v4_bundle_meta.json STILL hard-fails issues!
+    oos_dir = tmp_path / "oos_bad_pod"
+    (oos_dir / "models").mkdir(parents=True, exist_ok=True)
+    ok_m = {"n": 200, "flat_share": 0.30, "pred_up_share": 0.50}
+    bad_m = {"n": 200, "flat_share": 0.30, "pred_up_share": 0.05}
+    (oos_dir / "models" / "v4_bundle_meta.json").write_text(json.dumps({
+        "engine_version": ENGINE_VERSION,
+        "pre_promotion_gate": {"enforced": True, "passed": True},
+        "oos_metrics": {str(h): ok_m for h in (30, 60, 120, 240)},
+        "desk_oos_metrics": {
+            "HERAT": {str(h): {"head": ok_m, "pods": {"HERAT_POD1_TECH": ok_m, "HERAT_POD2_FLOW_3TAB": ok_m}} for h in (30, 60, 120, 240)},
+            "XAU": {str(h): {"head": ok_m, "pods": {"XAU_POD1_TECH_MTF": ok_m, "XAU_POD2_INTERMARKET_24H": ok_m}} for h in (30, 60, 120, 240)},
+            "ABSHODEH": {str(h): {"head": ok_m, "pods": {"BUBBLE_POD1_MEANREV": (bad_m if h == 30 else ok_m), "BUBBLE_POD2_OFFER_6D": ok_m}} for h in (30, 60, 120, 240)},
+            "ABSHODEH_PRICE": {str(h): {"head": ok_m, "pods": {"ABPRICE_POD1_TECH": ok_m, "ABPRICE_POD2_OFFER_6D": ok_m}} for h in (30, 60, 120, 240)},
+        },
+    }), encoding="utf-8")
+    r_oos_bad = check_direction_balance_lock(oos_dir)
+    assert r_oos_bad["passed"] is False
+    assert any("DESK_OOS.BUBBLE_POD1_MEANREV.h30" in msg for msg in r_oos_bad["issues"]), r_oos_bad["issues"]
 
 
 def test_v411_structural_blend_shrinks_noisy_leg_preserves_bubble_parity():
@@ -3263,7 +3288,7 @@ def test_v411_lock4_scopes_live_collapse_to_active_trained_epoch(tmp_path: Path)
 
     t_train = int(datetime(2026, 12, 30, 9, 0, tzinfo=timezone.utc).timestamp())
 
-    def _setup(sub: Path, old_flat: int, new_dirs: list[str]) -> dict:
+    def _setup(sub: Path, old_flat: int, new_dirs: list[str], *, step_sec: int = 900) -> dict:
         (sub / "models").mkdir(parents=True, exist_ok=True)
         (sub / "models" / "v4_bundle_meta.json").write_text(
             json.dumps({
@@ -3286,7 +3311,7 @@ def test_v411_lock4_scopes_live_collapse_to_active_trained_epoch(tmp_path: Path)
                 ret = 10.0 if d == "UP" else (-10.0 if d == "DOWN" else 0.0)
                 pb = 0.65 if d == "UP" else (0.35 if d == "DOWN" else 0.50)
                 insert_master_signal(
-                    con, origin_epoch=t_train + i * 900, horizon_min=60, model_id="new",
+                    con, origin_epoch=t_train + i * step_sec, horizon_min=60, model_id="new",
                     origin_price=100_000_000.0, pred_price=100_000_000.0 * (1.0 + ret / 10_000.0),
                     pred_return_bps=ret, pred_direction=d, pred_prob=pb, q10_bps=-15.0, q90_bps=15.0,
                 )
@@ -3295,10 +3320,22 @@ def test_v411_lock4_scopes_live_collapse_to_active_trained_epoch(tmp_path: Path)
     # Extreme A: 25 collapsed FLAT rows BEFORE trained_epoch + 3 balanced rows AT/AFTER -> MUST PASS
     r_ok = _setup(tmp_path / "scoped_ok", 25, ["UP", "DOWN", "FLAT"])
     assert not any("MASTER" in msg for msg in r_ok["issues"]), r_ok["issues"]
+    assert not any("MASTER" in msg for msg in r_ok["warnings"]), r_ok["warnings"]
 
-    # Extreme B: 20 collapsed FLAT rows AT/AFTER trained_epoch -> MUST FAIL
-    r_bad = _setup(tmp_path / "scoped_bad", 0, ["FLAT"] * 20)
-    assert any("MASTER" in msg and "flat_share" in msg for msg in r_bad["issues"]), r_bad["issues"]
+    # Extreme B: 20 collapsed FLAT rows on a SINGLE day (< 5 days) AT/AFTER trained_epoch -> warning ONLY
+    r_warn = _setup(tmp_path / "scoped_warn", 0, ["FLAT"] * 20, step_sec=900)
+    assert r_warn["passed"] is True, r_warn["issues"]
+    assert not any("MASTER" in msg for msg in r_warn["issues"]), r_warn["issues"]
+    assert any("MASTER" in msg and "flat_share" in msg and "days=1" in msg for msg in r_warn["warnings"]), r_warn["warnings"]
+
+    # Extreme C: 25 collapsed FLAT (and UP) rows spanning >= 5 distinct Tehran days -> MUST FAIL issues
+    r_bad_flat = _setup(tmp_path / "scoped_bad_flat", 0, ["FLAT"] * 25, step_sec=6 * 3_600)
+    assert r_bad_flat["passed"] is False
+    assert any("MASTER" in msg and "flat_share" in msg and "days=" in msg for msg in r_bad_flat["issues"]), r_bad_flat["issues"]
+
+    r_bad_up = _setup(tmp_path / "scoped_bad_up", 0, ["UP"] * 25, step_sec=6 * 3_600)
+    assert r_bad_up["passed"] is False
+    assert any("MASTER" in msg and "up_share" in msg and "days=" in msg for msg in r_bad_up["issues"]), r_bad_up["issues"]
 
 
 def test_desk5_non_timed_macro_auction_window_and_causal_confirm(tmp_path: Path) -> None:
@@ -3456,6 +3493,197 @@ def test_desk5_non_timed_macro_auction_window_and_causal_confirm(tmp_path: Path)
     con.commit()
     con.close()
     assert compute_causal_market_confirm_status(ohlcv_db=xau_db, as_of_epoch=T, shock_active=True) == "TAPE_CONFIRMED"
+
+
+def test_v41_stabilization_ai_advisory_default_and_opt_in_prob50_guard(tmp_path: Path) -> None:
+    from datetime import date
+    from core.market_intelligence.v4_brain.ai_agents import should_trigger_ai
+    from core.market_intelligence.v4_brain.clock_calendar import tehran_day_epoch
+    from core.market_intelligence.v4_brain.v4_live_runner import run_v4_live_cycle
+    from core.market_intelligence.v4_brain.v4_trainer import train_v4_bundle
+
+    # 1. CONFLICT_OR_SHOCK triggers strictly on conflict >= 25 or shock (NOT TIER_A/TIER_S alone)
+    assert should_trigger_ai("CONFLICT_OR_SHOCK", desk_conflict_bps=10.0, l4_shock_active=False, conviction_tier="TIER_S") is False
+    assert should_trigger_ai("CONFLICT_OR_SHOCK", desk_conflict_bps=10.0, l4_shock_active=False, conviction_tier="TIER_A") is False
+    assert should_trigger_ai("CONFLICT_OR_SHOCK", desk_conflict_bps=25.0, l4_shock_active=False, conviction_tier="STANDARD") is True
+    assert should_trigger_ai("CONFLICT_OR_SHOCK", desk_conflict_bps=0.0, l4_shock_active=True, conviction_tier="STANDARD") is True
+
+    # Build minimal deterministic dataset & trained bundle
+    rng = np.random.default_rng(808)
+    odb = tmp_path / "ohlcv_adv.sqlite3"
+    ocon = sqlite3.connect(str(odb))
+    ocon.execute(
+        "CREATE TABLE minute_bars (series_code TEXT, bar_epoch INTEGER, open REAL, high REAL, low REAL, close REAL, tick_count INTEGER, trade_count INTEGER, buy_count INTEGER, sell_count INTEGER, PRIMARY KEY (series_code, bar_epoch))"
+    )
+    t0 = tehran_day_epoch(date(2026, 12, 14), 0, 0, 0)
+    eps = np.array([t0 + i * 300 for i in range(9 * 288)], dtype=np.int64)
+    hr = 280_000.0 + np.cumsum(rng.normal(0, 80.0, size=len(eps)))
+    xau = 3_600.0 + np.cumsum(rng.normal(0, 1.0, size=len(eps)))
+    usdt = 285_000.0 + np.cumsum(rng.normal(0, 90.0, size=len(eps)))
+    ab = hr * xau * PARITY_FACTOR * (1.0 + rng.normal(0.005, 0.0015, size=len(eps)))
+    rows = []
+    for i, ep in enumerate(eps):
+        for sc, val in (
+            ("HERAT_PAPER_TOMORROW", hr[i]), ("HERAT_PAPER_TODAY", hr[i] * 0.999),
+            ("HERAT_CASH", hr[i] * 0.998), ("USDT_IRT", usdt[i]), ("XAUUSD", xau[i]),
+            ("ABSHODEH_PAPER_TOMORROW", ab[i]), ("ABSHODEH_PHYSICAL_TOMORROW", ab[i] * 0.999),
+            ("ABSHODEH_SWIM_TOMORROW", ab[i] * 1.002), ("ABSHODEH_REVERSE_TOMORROW", ab[i] * 0.998),
+        ):
+            v = float(val)
+            rows.append((sc, int(ep), v, v * 1.0005, v * 0.9995, v, 5, 0, 2, 3))
+    ocon.executemany("INSERT INTO minute_bars VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
+    ocon.commit()
+    ocon.close()
+
+    base_dir = tmp_path / "v4_base"
+    train_v4_bundle(
+        ohlcv_db=odb, data_dir=base_dir,
+        intermarket_db=tmp_path / "no_im.sqlite3", xau_inst_db=tmp_path / "no_td.sqlite3",
+        n_oof_folds=3, horizons=(30, 60, 120, 240), skip_offer_scan_if_missing=True,
+        enforce_promotion_gate=False,
+    )
+    T = tehran_day_epoch(date(2026, 12, 22), 12, 0)
+    ndb = tmp_path / "news_adv.sqlite3"
+    ncon = sqlite3.connect(str(ndb))
+    ncon.execute(
+        "CREATE TABLE news_raw_items (raw_id INTEGER PRIMARY KEY, source_id TEXT, domain TEXT, source_type TEXT, tier INTEGER, reliability REAL, language TEXT, title TEXT, body TEXT, published_epoch INTEGER, fetched_epoch INTEGER, relevance_score REAL, is_bazaar_policy INTEGER, filter_status TEXT, cluster_id INTEGER)"
+    )
+    ncon.execute("CREATE TABLE news_analyses (cluster_id INTEGER, relevance TEXT, category TEXT, telegram_worthy INTEGER, event_status TEXT, analyzed_epoch INTEGER, action_ladder TEXT, escalation_level TEXT, event_theme TEXT)")
+    ncon.execute(
+        "INSERT INTO news_raw_items VALUES (1, 'reuters', 'IRAN', 'RSS', 1, 0.95, 'fa', 'پایگاه هوایی مورد حمله قرار گرفت', '', ?, ?, 0.9, 0, 'KEPT', NULL)",
+        (T - 600, T - 360),
+    )
+    ncon.commit()
+    ncon.close()
+
+    import shutil
+    adv_dir = tmp_path / "v4_adv"
+    optin_dir = tmp_path / "v4_optin"
+    shutil.copytree(base_dir / "models", adv_dir / "models")
+    shutil.copytree(base_dir / "models", optin_dir / "models")
+
+    snap_base = run_v4_live_cycle(
+        data_dir=base_dir, ohlcv_db=odb,
+        intermarket_db=tmp_path / "no_im.sqlite3", xau_inst_db=tmp_path / "no_td.sqlite3",
+        news_db=ndb, macro_db=tmp_path / "no_macro.sqlite3",
+        enable_ai=False, refresh_feeds=False, as_of_epoch=T,
+    )
+
+    def _mock_downgrade(_mid: str, _sp: str, _uc: str):
+        return (
+            {"verdict": "DOWNGRADE_TO_FLAT", "confidence_adj": -0.15, "band_multiplier": 1.8, "trap_detected": True, "reasoning_fa": "تست"},
+            0.001, 20, None,
+        )
+
+    # 2. Default ai_advisory_only=True records verdict but leaves ALL numbers/bands/directions untouched
+    snap_adv = run_v4_live_cycle(
+        data_dir=adv_dir, ohlcv_db=odb,
+        intermarket_db=tmp_path / "no_im.sqlite3", xau_inst_db=tmp_path / "no_td.sqlite3",
+        news_db=ndb, macro_db=tmp_path / "no_macro.sqlite3",
+        enable_ai=True, ai_policy="CONFLICT_OR_SHOCK", ai_call_fn=_mock_downgrade,
+        refresh_feeds=False, as_of_epoch=T,
+    )
+    for hk in ("120", "240"):
+        hb = snap_base["horizons"][hk]
+        ha = snap_adv["horizons"][hk]
+        assert ha["ai"]["ai_used"] is True
+        assert ha["ai"]["advisory_only"] is True
+        assert ha["ai"]["verdict"] == "DOWNGRADE_TO_FLAT"
+        for field in ("pred_return_bps", "pred_direction", "prob_up", "q10_bps", "q90_bps", "conviction_tier"):
+            assert ha[field] == hb[field], f"advisory_only mutated {hk}.{field}: {ha[field]} vs {hb[field]}"
+
+    # 3. Opt-in ai_advisory_only=False with WIDEN_BAND + negative confidence_adj MUST NOT emit UP/DOWN at prob_up == 0.50
+    def _mock_widen_neg(_mid: str, _sp: str, _uc: str):
+        return (
+            {"verdict": "WIDEN_BAND", "confidence_adj": -0.15, "band_multiplier": 1.4, "trap_detected": False, "reasoning_fa": "کاهش اطمینان"},
+            0.001, 20, None,
+        )
+
+    snap_opt = run_v4_live_cycle(
+        data_dir=optin_dir, ohlcv_db=odb,
+        intermarket_db=tmp_path / "no_im.sqlite3", xau_inst_db=tmp_path / "no_td.sqlite3",
+        news_db=ndb, macro_db=tmp_path / "no_macro.sqlite3",
+        enable_ai=True, ai_policy="CONFLICT_OR_SHOCK", ai_advisory_only=False,
+        ai_call_fn=_mock_widen_neg, refresh_feeds=False, as_of_epoch=T,
+    )
+    for hk in ("120", "240"):
+        ho = snap_opt["horizons"][hk]
+        assert ho["ai"]["advisory_only"] is False
+        if abs(float(ho["prob_up"]) - 0.50) <= 1e-6:
+            assert ho["pred_direction"] == "FLAT", f"contradiction at {hk}: dir={ho['pred_direction']} prob_up={ho['prob_up']}"
+
+
+def test_v41_stabilization_lock5_morning_grace_and_short_header_headline(tmp_path: Path) -> None:
+    from datetime import date, datetime, timezone
+    from core.market_intelligence.v4_brain.anti_bug_locks import check_snapshot_and_isolation_lock
+    from core.market_intelligence.v4_brain.clock_calendar import tehran_day_epoch
+    from core.market_intelligence.v4_brain.desk_news import evaluate_desk_news_snapshot
+
+    t_0901 = tehran_day_epoch(date(2026, 12, 31), 9, 1, 0)
+    t_1200 = tehran_day_epoch(date(2026, 12, 31), 12, 0, 0)
+
+    def _write_snap_at(sub: Path, now_ep: int) -> dict:
+        sub.mkdir(parents=True, exist_ok=True)
+        (sub / "v4_master_latest.json").write_text(json.dumps({
+            "schema_version": "v4_master_latest_1",
+            "engine_version": ENGINE_VERSION,
+            "generated_utc": datetime.fromtimestamp(now_ep, tz=timezone.utc).isoformat(),
+            "origin_epoch": now_ep - 10 * 3_600,
+            "spot_abshodeh_toman": 110_000_000.0,
+            "rebuilt_on_status": "STALE_BAR_SKIP",
+            "desk_errors": {},
+            "horizons": {
+                str(h): {
+                    "pred_return_bps": 2.0,
+                    "pred_price_toman": 110_022_000.0,
+                    "prob_up": 0.55,
+                    "q10_bps": -10.0,
+                    "q90_bps": 15.0,
+                    "pred_direction": "UP",
+                }
+                for h in (30, 60, 120, 240)
+            },
+        }), encoding="utf-8")
+        (sub / "estimator_context_snapshot.json").write_text(json.dumps({
+            "schema_version": "v4_estimator_news_ctx_1",
+            "as_of_epoch": now_ep - 60,
+            "expires_epoch": now_ep + 3_540,
+            "shock_severity": 0.0,
+            "l4_breaking_shock": False,
+        }), encoding="utf-8")
+        return check_snapshot_and_isolation_lock(sub, check_wall_clock=True, now_epoch=now_ep)
+
+    r_grace = _write_snap_at(tmp_path / "grace_0901", t_0901)
+    assert r_grace["passed"] is True, r_grace["issues"]
+    assert not any("STALE_BAR_SKIP" in msg for msg in r_grace["issues"]), r_grace["issues"]
+
+    r_midday = _write_snap_at(tmp_path / "midday_1200", t_1200)
+    assert r_midday["passed"] is False
+    assert any("STALE_BAR_SKIP" in msg for msg in r_midday["issues"]), r_midday["issues"]
+
+    # Short Telegram colon-header appends first non-empty body line to shock_headline_fa
+    res_hdr = evaluate_desk_news_snapshot(
+        as_of_epoch=t_1200,
+        news_items=[{
+            "raw_id": 1,
+            "source_id": "tg_tahliil_farzad",
+            "language": "fa",
+            "title": "♦️ الجزیره:",
+            "body": "حمله موشکی به تاسیسات نفتی تایید شد\nجزئیات بیشتر",
+            "published_epoch": t_1200 - 300,
+            "fetched_epoch": t_1200 - 200,
+            "ai_analyzed_epoch": t_1200 - 150,
+            "ai_relevance": "HIGH",
+            "ai_escalation_level": "REGIME_SHIFT",
+            "ai_event_status": "OCCURRED",
+            "ai_event_theme": "DIRECT_MILITARY_ESCALATION",
+            "ai_action_ladder": "L4_KINETIC_CLOSURE",
+        }],
+        db_path=None,
+        snapshot_path=None,
+    )
+    hl = res_hdr["estimator_snapshot"]["shock_headline_fa"]
+    assert "الجزیره:" in hl and "حمله موشکی" in hl, f"unexpected headline: {hl!r}"
 
 
 

@@ -56,24 +56,11 @@ def build_abshodeh_price_dataset(
 ) -> dict[str, Any]:
     """Build strictly causal 15m dataset for Desk 4 (Independent Abshodeh Price)."""
     ep_ab, _, h_ab, l_ab, c_ab = load_series_1m(ohlcv_db, "ABSHODEH_PAPER_TOMORROW")
-    ep_hr, _, _, _, c_hr = load_series_1m(ohlcv_db, "HERAT_PAPER_TOMORROW")
-    ep_xau, _, _, _, c_xau = load_series_1m(ohlcv_db, "XAUUSD")
-    ep_sw, _, _, _, c_sw = load_series_1m(ohlcv_db, "ABSHODEH_SWIM_TOMORROW")
-    ep_rv, _, _, _, c_rv = load_series_1m(ohlcv_db, "ABSHODEH_REVERSE_TOMORROW")
-    ep_ph, _, _, _, c_ph = load_series_1m(ohlcv_db, "ABSHODEH_PHYSICAL_TOMORROW")
 
     if as_of_epoch is not None:
         aoe = int(as_of_epoch)
         m_ab = (ep_ab + 60) <= aoe
         ep_ab, h_ab, l_ab, c_ab = ep_ab[m_ab], h_ab[m_ab], l_ab[m_ab], c_ab[m_ab]
-        def _cap_p(e_a: np.ndarray, v_a: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-            m_a = (e_a + 60) <= aoe
-            return e_a[m_a], v_a[m_a]
-        ep_hr, c_hr = _cap_p(ep_hr, c_hr)
-        ep_xau, c_xau = _cap_p(ep_xau, c_xau)
-        ep_sw, c_sw = _cap_p(ep_sw, c_sw)
-        ep_rv, c_rv = _cap_p(ep_rv, c_rv)
-        ep_ph, c_ph = _cap_p(ep_ph, c_ph)
 
     if len(ep_ab) == 0:
         raise ValueError("ABSHODEH_PAPER_TOMORROW has no bars in v4_ohlcv_1m.sqlite3")
