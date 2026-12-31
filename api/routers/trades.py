@@ -107,6 +107,7 @@ from core.services.user_account_status_service import is_user_trade_blocked
 from core.services import shieldtrade_bridge_client as shieldtrade_bridge_client
 from core.services.shieldtrade_bridge_client import (
     check_offer_available,
+    has_auto_floating_lots,
     is_bridged_offer,
     release_on_commit_failure,
     reserve_and_mark_traded,
@@ -522,7 +523,7 @@ def _apply_offer_trade_mutation(offer: Offer | object, trade_quantity: int) -> b
         offer.status = OfferStatus.COMPLETED
         return lot_sizes_modified
 
-    if is_bridged_offer(offer) and not getattr(offer, "is_wholesale", True):
+    if has_auto_floating_lots(offer) and not getattr(offer, "is_wholesale", True):
         available = get_available_trade_amounts(
             getattr(offer, "quantity", prev_remaining),
             prev_remaining,
@@ -555,7 +556,7 @@ def _requires_bridged_partial_owner_approval(
     offer: Offer | object | None,
     requested_quantity: int | None,
 ) -> bool:
-    if offer is None or not is_bridged_offer(offer):
+    if offer is None or not has_auto_floating_lots(offer):
         return False
     try:
         req_qty = int(requested_quantity or 0)
@@ -571,7 +572,7 @@ def _is_bridged_normal_partial_request(
     *,
     normal_lifetime_minutes: int,
 ) -> bool:
-    if offer is None or ledger is None or not is_bridged_offer(offer):
+    if offer is None or ledger is None or not has_auto_floating_lots(offer):
         return False
     req_qty = int(getattr(ledger, "requested_quantity", 0) or 0)
     if not _requires_bridged_partial_owner_approval(offer, req_qty):
@@ -3064,7 +3065,7 @@ def _finalize_successful_trade_ledger(
         )
         if offer is not None:
             is_bridged_normal_partial = False
-            if is_bridged_offer(offer):
+            if has_auto_floating_lots(offer):
                 from core.offer_lifecycle import (
                     compute_lifecycle_deadlines,
                     effective_normal_lifetime_minutes,
@@ -5369,7 +5370,7 @@ async def approve_overtime_request(
                 terminal_requester_status_text,
             )
             offer_after = await db.get(Offer, int(ledger.local_offer_id)) if ledger.local_offer_id else None
-            if offer_after is not None and is_bridged_offer(offer_after):
+            if offer_after is not None and has_auto_floating_lots(offer_after):
                 rem_after = int(getattr(offer_after, "remaining_quantity", 0) or 0)
                 qty_done = int(getattr(ledger, "requested_quantity", 0) or 0)
                 owner_done_text = (

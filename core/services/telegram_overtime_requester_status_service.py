@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.offer_overtime_bot_copy import M11_REQUESTER_STATUS_PRESENTED
 from core.server_routing import SERVER_FOREIGN, current_server, is_co_located_finland_mode
-from core.services.shieldtrade_bridge_client import is_bridged_offer
+from core.services.shieldtrade_bridge_client import has_auto_floating_lots
 from core.services.telegram_interaction_outbox_service import (
     enqueue_private_interaction_edit_once,
 )
@@ -53,7 +53,7 @@ async def schedule_requester_status_presented_edit(
         try:
             offer = await db.get(Offer, int(local_offer_id))
             init_qty = int(getattr(offer, "quantity", 0) or 0) if offer is not None else 0
-            if offer is not None and is_bridged_offer(offer) and 0 < req_qty < init_qty:
+            if offer is not None and has_auto_floating_lots(offer) and 0 < req_qty < init_qty:
                 text = f"⏳ درخواست {req_qty} عدد برای صاحب لفظ ارسال شد (مهلت: ۳۰ ثانیه)"
         except Exception:
             pass

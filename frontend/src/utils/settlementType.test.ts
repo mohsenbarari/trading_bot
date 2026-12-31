@@ -27,7 +27,7 @@ describe('settlement type presentation', () => {
   })
 
   it('builds drafts with grammar accepted by the strict parser', () => {
-    expect(offerDraftPrefix('buy', 'cash')).toBe('خ')
+    expect(offerDraftPrefix('buy', 'cash')).toBe('خ نقد')
     expect(offerDraftPrefix('buy', 'day_after_tomorrow')).toBe('خ پس')
     expect(offerDraftPrefix('sell', 'tomorrow')).toBe('ف ف')
     expect(offerDraftPrefix('sell', 'day_after_tomorrow')).toBe('ف پس')
@@ -50,6 +50,6 @@ describe('settlement type presentation', () => {
       is_wholesale: true,
       lot_sizes: null,
       notes: null,
-    })).toBe('خ پس ربع بهار 40 عدد 178000')
+    })).toBe('خ پس ربع بهار 40 عدد 178000 یکجا')
   })
 })

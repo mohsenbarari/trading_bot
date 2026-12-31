@@ -13,7 +13,12 @@ export type OfferDraftPreviewLike = {
 
 export function buildOfferDraftText(offer: OfferDraftPreviewLike): string {
   const tradeLabel = offerDraftPrefix(offer.trade_type, offer.settlement_type)
-  const lotsPart = !offer.is_wholesale && offer.lot_sizes?.length ? ` ${offer.lot_sizes.join(' ')}` : ''
+  const isPack = Boolean(offer.commodity_name && offer.commodity_name.includes('پک'))
+  const lotsPart = !offer.is_wholesale && offer.lot_sizes?.length
+    ? ` ${offer.lot_sizes.join(' ')}`
+    : offer.is_wholesale && offer.quantity > 1 && !isPack
+      ? ' یکجا'
+      : ''
   const notes = offer.notes?.trim()
   const notesPart = notes ? `: ${notes}` : ''
 

@@ -34,6 +34,11 @@ class ParsedOffer:
     # A standalone «پک» is mandatory for pack offers.  The parser fixes the
     # indivisible shape, while the estimator resolves full/half/quarter by price.
     pack_hint: bool = False
+    # True when floating lots were computed automatically (no manual lots and
+    # no whole-only restriction); partial-lot trades require owner approval.
+    auto_floating_lots: bool = False
+    is_conditional: bool = False
+    condition_severity_score: int = 0
 
 
 @dataclass 
@@ -560,9 +565,30 @@ async def parse_offer_text(
     capture_commodity_resolution: bool = False,
 ) -> Tuple[Optional[ParsedOffer], Optional[ParseError]]:
     """
-    پارس کامل متن لفظ
+    پارس کامل متن لفظ (استاندارد و محاوره‌ای) از طریق سرویس واحد.
     Returns: (ParsedOffer, ParseError)
     """
+    del capture_commodity_resolution
+    from core.services.conversational_offer_parser import parse_unified_offer_text
+
+    outcome = await parse_unified_offer_text(
+        text,
+        find_commodity_fn=find_commodity,
+    )
+    if outcome.status == "COMPLETE" and outcome.offer is not None:
+        return outcome.offer, None
+    if outcome.status == "NOT_OFFER":
+        return None, None
+    if outcome.status == "INCOMPLETE":
+        return None, ParseError(outcome.prompt or "❌ متن لفظ ناقص است.")
+    return None, ParseError(outcome.error or "❌ متن لفظ قابل تشخیص نیست.")
+
+
+async def _legacy_parse_offer_text_disabled(
+    text: str,
+    *,
+    capture_commodity_resolution: bool = False,
+) -> Tuple[Optional[ParsedOffer], Optional[ParseError]]:
     # جدا کردن توضیحات
     notes = None
     offer_text = text

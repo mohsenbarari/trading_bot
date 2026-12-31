@@ -13,7 +13,7 @@ from core.offer_lifecycle import (
 )
 from core.offer_settlement import offer_settlement_label
 from core.services.bot_access_policy import evaluate_bot_access
-from core.services.shieldtrade_bridge_client import is_bridged_offer
+from core.services.shieldtrade_bridge_client import has_auto_floating_lots
 from core.services.telegram_delivery_queue_service import (
     TELEGRAM_PRIMARY_BOT_IDENTITY,
     TelegramDeliveryEnqueueResult,
@@ -143,7 +143,7 @@ async def enqueue_overtime_owner_approval_delivery(
             offer,
             normal_lifetime_minutes=int(normal_lifetime_minutes),
         )
-        if is_bridged_offer(offer):
+        if has_auto_floating_lots(offer):
             normal_deadline, _final_deadline = compute_lifecycle_deadlines(
                 getattr(offer, "created_at", None),
                 normal_lifetime_minutes=effective_normal_lifetime_minutes(

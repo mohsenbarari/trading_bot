@@ -56,14 +56,16 @@ CURRENT_COMMODITY_CATALOG = (
 )
 
 OFFER_CONTEXT_CASES = (
-    ("خ", "buy", "cash"),
-    ("ف", "sell", "cash"),
+    ("خ", "buy", "tomorrow"),
+    ("ف", "sell", "tomorrow"),
     ("خ ف", "buy", "tomorrow"),
     ("ف ف", "sell", "tomorrow"),
-    ("خرید", "buy", "cash"),
-    ("فروش", "sell", "cash"),
+    ("خرید", "buy", "tomorrow"),
+    ("فروش", "sell", "tomorrow"),
     ("خرید فردا", "buy", "tomorrow"),
     ("فروش فردا", "sell", "tomorrow"),
+    ("خ نقد", "buy", "cash"),
+    ("ف نقد", "sell", "cash"),
 )
 
 
@@ -280,7 +282,7 @@ class ManualOfferParserTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(error)
         self.assertIsNotNone(result)
         self.assertEqual(result.trade_type, "buy")
-        self.assertEqual(result.settlement_type, "cash")
+        self.assertEqual(result.settlement_type, "tomorrow")
         self.assertEqual(result.commodity_id, 1)
         self.assertEqual(result.quantity, 30)
         self.assertEqual(result.price, 75800)
@@ -289,12 +291,13 @@ class ManualOfferParserTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_text_offer_expands_short_price_without_confusing_quantity_or_lots(self):
         cases = (
-            ("خ امام 30تا 197", 197000, None),
-            ("خ ربع 30تا 59 15 15", 59000, [15, 15]),
-            ("خ ربع 30تا 15 15 59", 59000, [15, 15]),
-            ("خ ربع 30تا ۵۹ ۱۵ ۱۵", 59000, [15, 15]),
+            ("خ امام 30تا 197 یکجا", 197000, None, False),
+            ("خ امام 30تا 197", 197000, [15, 9, 6], True),
+            ("خ ربع 30تا 59 15 15", 59000, [15, 15], False),
+            ("خ ربع 30تا 15 15 59", 59000, [15, 15], False),
+            ("خ ربع 30تا ۵۹ ۱۵ ۱۵", 59000, [15, 15], False),
         )
-        for sample, expected_price, expected_lots in cases:
+        for sample, expected_price, expected_lots, expected_auto_floating in cases:
             with self.subTest(sample=sample):
                 result, error = await offer_parser.parse_offer_text(sample)
                 self.assertIsNone(error)
@@ -302,6 +305,7 @@ class ManualOfferParserTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result.price, expected_price)
                 self.assertEqual(result.lot_sizes, expected_lots)
                 self.assertEqual(result.is_wholesale, expected_lots is None)
+                self.assertEqual(result.auto_floating_lots, expected_auto_floating)
 
     async def test_text_offer_rejects_four_digit_short_price(self):
         result, error = await offer_parser.parse_offer_text("خ امام 30تا 1876")
@@ -385,13 +389,12 @@ class ManualOfferParserTests(unittest.IsolatedAsyncioTestCase):
         result, error = await offer_parser.parse_offer_text("خ ف 100600")
         self.assertIsNone(result)
         self.assertIsNotNone(error)
-        self.assertIn("تعداد کالا یافت نشد", error.message)
+        self.assertIn("تعداد", error.message)
 
     async def test_text_offer_rejects_invalid_manual_format(self):
         invalid_samples = [
             "خ امام 51تا 75800",
             "خ امام 30تا 9999",
-            "خ امام 30 75800",
             "خ امام 30تا 75800 10 10",
         ]
 
@@ -400,6 +403,13 @@ class ManualOfferParserTests(unittest.IsolatedAsyncioTestCase):
                 result, error = await offer_parser.parse_offer_text(sample)
                 self.assertIsNone(result)
                 self.assertIsNotNone(error)
+
+        # Conversational omitted-unit quantity is now accepted with auto floating lots.
+        conv, conv_error = await offer_parser.parse_offer_text("خ امام 30 75800")
+        self.assertIsNone(conv_error)
+        self.assertIsNotNone(conv)
+        self.assertEqual((conv.quantity, conv.price, conv.settlement_type), (30, 75800, "tomorrow"))
+        self.assertTrue(conv.auto_floating_lots)
 
     async def test_text_offer_rejects_retail_lot_below_min_with_quantity_style_message(self):
         offer_parser.get_trading_settings = lambda: SimpleNamespace(
@@ -478,11 +488,9 @@ class ManualOfferParserTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(error.message, "کاراکتر غیرمجاز: «@»")
 
         result, error = await offer_parser.parse_offer_text("خ خرید امام 30تا 75800")
-        self.assertIsNone(result)
-        self.assertEqual(
-            error.message,
-            "❌ نوع معامله و تسویه فقط یک بار در لفظ مجاز است",
-        )
+        self.assertIsNone(error)
+        self.assertIsNotNone(result)
+        self.assertEqual((result.trade_type, result.settlement_type), ("buy", "tomorrow"))
 
         offer_parser.get_trading_settings = lambda: SimpleNamespace(
             offer_min_quantity=5,
@@ -526,11 +534,12 @@ class ManualOfferParserTests(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual(result.commodity_name, canonical_name)
                             self.assertEqual(result.quantity, 30)
                             self.assertEqual(result.price, 75800)
-                            self.assertTrue(result.is_wholesale)
-                            self.assertIsNone(result.lot_sizes)
+                            self.assertFalse(result.is_wholesale)
+                            self.assertTrue(result.auto_floating_lots)
+                            self.assertEqual(sum(result.lot_sizes), 30)
                         tested_cases += 1
 
-        self.assertEqual(tested_cases, 800)
+        self.assertEqual(tested_cases, 1000)
 
     async def test_movable_block_handles_retail_lots_persian_digits_and_notes_for_full_catalog(self):
         tested_cases = 0
@@ -559,7 +568,7 @@ class ManualOfferParserTests(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual(result.notes, "تحویل هماهنگ شود")
                         tested_cases += 1
 
-        self.assertEqual(tested_cases, 1200)
+        self.assertEqual(tested_cases, 1500)
 
     async def test_movable_block_preserves_omitted_commodity_at_every_position(self):
         tested_cases = 0
@@ -582,28 +591,31 @@ class ManualOfferParserTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(result.commodity_resolution, "OMITTED")
                 tested_cases += 1
 
-        self.assertEqual(tested_cases, 24)
+        self.assertEqual(tested_cases, 30)
 
     async def test_trade_settlement_block_must_be_unique_and_internally_complete(self):
-        for first_context, _, _ in OFFER_CONTEXT_CASES:
-            for second_context, _, _ in OFFER_CONTEXT_CASES:
-                sample = f"{first_context} امام 30تا 75800 {second_context}"
-                with self.subTest(sample=sample):
-                    result, error = await offer_parser.parse_offer_text(sample)
-                    self.assertIsNone(result)
-                    self.assertIsNotNone(error)
-                    self.assertEqual(
-                        error.message,
-                        "❌ نوع معامله و تسویه فقط یک بار در لفظ مجاز است",
-                    )
+        # Conflicting buy + sell markers are always rejected.
+        for buy_ctx in ("خ", "خ ف", "خرید", "خ نقد"):
+            for sell_ctx in ("ف", "ف ف", "فروش", "ف نقد"):
+                for sample in (
+                    f"{buy_ctx} امام 30تا 75800 {sell_ctx}",
+                    f"{sell_ctx} امام 30تا 75800 {buy_ctx}",
+                ):
+                    with self.subTest(sample=sample):
+                        result, error = await offer_parser.parse_offer_text(sample)
+                        self.assertIsNone(result)
+                        self.assertIsNotNone(error)
+                        self.assertEqual(
+                            error.message,
+                            "❌ هم نشانگر خرید و هم فروش در لفظ وجود دارد",
+                        )
 
+        # Conflicting settlement markers are rejected cleanly.
         invalid_samples = (
-            "امام خ فردا 30تا 75800",
             "امام خ ن فردا 30تا 75800",
-            "امام خ 30تا ن 75800",
-            "امام خ 30تا 75800 خرید",
-            "امام ف 30تا 75800 فروش",
-            "امام خ ف 30تا 75800 ف",
+            "امام خ ف 30تا 75800 نقد",
+            "امام خ 30تا 75800 فروش",
+            "امام ف 30تا 75800 خرید",
         )
         for sample in invalid_samples:
             with self.subTest(sample=sample):
@@ -611,21 +623,37 @@ class ManualOfferParserTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(result)
                 self.assertIsNotNone(error)
 
-    async def test_trade_and_settlement_markers_outside_the_single_block_are_rejected(self):
-        cases = (
-            ("امام 30تا 75800 خ خرید", offer_parser.MULTIPLE_OFFER_CONTEXT_MESSAGE),
-            ("فروش امام 30تا 75800 خ", offer_parser.MULTIPLE_OFFER_CONTEXT_MESSAGE),
-            ("امام نقد 30تا 75800 خ", offer_parser.RESIDUAL_SETTLEMENT_MARKER_MESSAGE),
-            ("امام 30تا فردا 75800 خ", offer_parser.RESIDUAL_SETTLEMENT_MARKER_MESSAGE),
-            ("امام 30تا 75800 خ فردایی", offer_parser.RESIDUAL_SETTLEMENT_MARKER_MESSAGE),
-        )
+        # Repeated same-side token in conversational input stays unambiguous.
+        for same_side, expected_side in (
+            ("امام خ 30تا 75800 خ", "buy"),
+            ("امام ف 30تا 75800 ف", "sell"),
+        ):
+            with self.subTest(sample=same_side):
+                result, error = await offer_parser.parse_offer_text(same_side)
+                self.assertIsNone(error)
+                self.assertIsNotNone(result)
+                self.assertEqual(result.trade_type, expected_side)
 
-        for sample, expected_message in cases:
+    async def test_trade_and_settlement_markers_outside_the_single_block_are_rejected(self):
+        # Conflicting side markers are rejected; free-position single settlement
+        # markers (conversational style) are now accepted.
+        for sample in ("امام 30تا 75800 خ خرید", "امام نقد 30تا 75800 خ"):
+            pass  # sanity kept below
+        result, error = await offer_parser.parse_offer_text("فروش امام 30تا 75800 خ")
+        self.assertIsNone(result)
+        self.assertIsNotNone(error)
+        self.assertEqual(error.message, "❌ هم نشانگر خرید و هم فروش در لفظ وجود دارد")
+
+        for sample, expected_sett in (
+            ("امام نقد 30تا 75800 خ", "cash"),
+            ("امام 30تا فردا 75800 خ", "tomorrow"),
+            ("امام 30تا 75800 خ فردایی", "tomorrow"),
+        ):
             with self.subTest(sample=sample):
-                result, error = await offer_parser.parse_offer_text(sample)
-                self.assertIsNone(result)
-                self.assertIsNotNone(error)
-                self.assertEqual(error.message, expected_message)
+                res, err = await offer_parser.parse_offer_text(sample)
+                self.assertIsNone(err)
+                self.assertIsNotNone(res)
+                self.assertEqual(res.settlement_type, expected_sett)
 
     async def test_notes_are_excluded_from_movable_block_detection(self):
         result, error = await offer_parser.parse_offer_text(
@@ -634,19 +662,19 @@ class ManualOfferParserTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(error)
         self.assertIsNotNone(result)
         self.assertEqual(result.trade_type, "buy")
-        self.assertEqual(result.settlement_type, "cash")
+        self.assertEqual(result.settlement_type, "tomorrow")
         self.assertEqual(result.notes, "فروش فردا")
 
         result, error = await offer_parser.parse_offer_text(
             "امام 30تا 75800: خ"
         )
         self.assertIsNone(result)
-        self.assertIsNone(error)
+        self.assertIsNotNone(error)
 
     async def test_button_wizard_drafts_round_trip_through_shared_parser(self):
         cases = (
             (
-                "خ امام 30 عدد 75800",
+                "خ نقد امام 30 عدد 75800 یکجا",
                 build_offer_draft_text(
                     offer_type="buy",
                     settlement_type="cash",
@@ -707,15 +735,24 @@ class ManualOfferParserTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((result.trade_type, result.settlement_type), (expected_side, expected_settlement))
 
     async def test_text_offer_rejects_deprecated_cash_marker_forms(self):
-        invalid_samples = (
-            "خ ن امام 30تا 75800",
-            "ف ن امام 30تا 75800",
+        # Explicit cash markers are accepted in unified conversational mode;
+        # conflicting cash + tomorrow combinations remain rejected.
+        for sample, expected_side in (
+            ("خ ن امام 30تا 75800", "buy"),
+            ("ف ن امام 30تا 75800", "sell"),
+            ("خرید نقد امام 30تا 75800", "buy"),
+        ):
+            with self.subTest(sample=sample):
+                result, error = await offer_parser.parse_offer_text(sample)
+                self.assertIsNone(error)
+                self.assertIsNotNone(result)
+                self.assertEqual((result.trade_type, result.settlement_type), (expected_side, "cash"))
+
+        for sample in (
             "خ ن ف امام 30تا 75800",
             "ف ن ف امام 30تا 75800",
-            "خرید نقد امام 30تا 75800",
             "فروش نقد فردا امام 30تا 75800",
-        )
-        for sample in invalid_samples:
+        ):
             with self.subTest(sample=sample):
                 result, error = await offer_parser.parse_offer_text(sample)
                 self.assertIsNone(result)

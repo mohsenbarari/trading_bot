@@ -74,6 +74,7 @@ class OfferCreationCommand:
     is_wholesale: bool = True
     lot_sizes: Sequence[int] | None = None
     original_lot_sizes: Sequence[int] | None = None
+    auto_floating_lots: bool = False
     notes: str | None = None
     idempotency_key: str | None = None
     status: OfferStatus | str = OfferStatus.ACTIVE
@@ -380,6 +381,7 @@ def build_authoritative_offer(command: OfferCreationCommand) -> Offer:
         condition_severity_score=condition_severity_score,
         price_warning_type=command.price_warning_type,
         is_wholesale=bool(command.is_wholesale),
+        auto_floating_lots=bool(command.auto_floating_lots),
         lot_sizes=lot_sizes,
         original_lot_sizes=original_lot_sizes,
         notes=command.notes,

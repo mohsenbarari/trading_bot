@@ -272,8 +272,14 @@ class OfferCreate(BaseModel):
     quantity: int = Field(..., gt=0)
     price: int = Field(..., gt=0)
     is_wholesale: bool = Field(default=True, description="یکجا یا خُرد")
+    auto_floating_lots: bool = Field(
+        default=False,
+        description="لات‌بندی شناور خودکار (معامله جزئی نیازمند تایید آفر‌دهنده)",
+    )
     lot_sizes: Optional[List[int]] = Field(default=None, description="بخش‌ها برای فروش خُرد")
     notes: Optional[str] = Field(default=None, max_length=200)
+    is_conditional: Optional[bool] = Field(default=None)
+    condition_severity_score: Optional[int] = Field(default=None)
     republished_from_id: Optional[int] = Field(default=None, description="شناسه لفظ قدیمی برای تکرار")
     republished_from_public_id: Optional[str] = Field(
         default=None,
@@ -644,9 +650,20 @@ def _build_webapp_offer_creation_command(
         exclude_from_competitive_price=bool(price_warning),
         price_warning_type=price_warning["warning_type"] if price_warning else None,
         is_wholesale=offer_data.is_wholesale,
+        auto_floating_lots=bool(getattr(offer_data, "auto_floating_lots", False)),
         lot_sizes=offer_data.lot_sizes,
         original_lot_sizes=offer_data.lot_sizes,
         notes=offer_data.notes,
+        is_conditional=(
+            bool(offer_data.is_conditional)
+            if offer_data.is_conditional is not None
+            else None
+        ),
+        condition_severity_score=(
+            int(offer_data.condition_severity_score)
+            if offer_data.condition_severity_score is not None
+            else None
+        ),
         idempotency_key=idempotency_key,
         status=OfferStatus.ACTIVE,
         republished_from_offer_public_id=republish_source_public_id or None,
@@ -694,6 +711,7 @@ class OfferResponse(BaseModel):
     market_published_price: int
     viewer_effective_price: int
     is_wholesale: bool
+    auto_floating_lots: bool = False
     lot_sizes: Optional[List[int]]
     original_lot_sizes: Optional[List[int]]
     notes: Optional[str]
@@ -751,6 +769,7 @@ class PublicOfferResponse(BaseModel):
     remaining_quantity: int
     price: int
     is_wholesale: bool
+    auto_floating_lots: bool = False
     lot_sizes: Optional[List[int]]
     notes: Optional[str]
     created_at: str
@@ -799,7 +818,8 @@ class OfferDetailResponse(BaseModel):
 
 class ParseOfferRequest(BaseModel):
     """درخواست پارس متن لفظ"""
-    text: str = Field(..., min_length=3, max_length=500)
+    text: str = Field(..., min_length=1, max_length=500)
+    partial_draft: Optional[dict[str, Any]] = None
 
 
 class ParseOfferResponse(BaseModel):
@@ -807,6 +827,10 @@ class ParseOfferResponse(BaseModel):
     success: bool
     error: Optional[str] = None
     data: Optional[dict] = None
+    incomplete: bool = False
+    missing_field: Optional[str] = None
+    partial_draft: Optional[dict[str, Any]] = None
+    prompt: Optional[str] = None
 
 
 class InternalOfferExpireRequest(BaseModel):
@@ -900,6 +924,7 @@ def offer_to_response(
         market_published_price=offer_read_model.market_published_price,
         viewer_effective_price=offer_read_model.viewer_effective_price,
         is_wholesale=offer.is_wholesale,
+        auto_floating_lots=bool(getattr(offer, "auto_floating_lots", False)),
         lot_sizes=offer.lot_sizes,
         original_lot_sizes=offer.original_lot_sizes,
         notes=offer.notes,
@@ -1787,6 +1812,7 @@ async def create_offer(
         actor_customer_relation,
         quantity=offer_data.quantity,
         is_wholesale=offer_data.is_wholesale,
+        auto_floating_lots=bool(getattr(offer_data, "auto_floating_lots", False)),
         lot_sizes=offer_data.lot_sizes,
     )
     if customer_offer_failure_code is not None:
@@ -1820,6 +1846,7 @@ async def create_offer(
         commodity_name=commodity_name,
         quantity=offer_data.quantity,
         is_wholesale=offer_data.is_wholesale,
+        auto_floating_lots=bool(getattr(offer_data, "auto_floating_lots", False)),
         lot_sizes=offer_data.lot_sizes,
     )
     if not pack_shape_valid:
@@ -3201,28 +3228,64 @@ async def parse_offer_text(
     db: AsyncSession = Depends(get_db),
 ):
     """
-    پارس متن لفظ با parser مشترک بات و وب اپ.
+    پارس متن لفظ (استاندارد و محاوره‌ای) با سرویس واحد بات و وب‌اپ.
     """
     _ensure_accountant_market_access_allowed(context)
-    from bot.utils.offer_parser import parse_offer_text as parser
-    
-    if (
-        settings.coin_intelligence_inference_preview_enabled
-        or settings.coin_intelligence_inference_selection_enabled
-    ):
-        result, error = await parser(
-            request.text,
-            capture_commodity_resolution=True,
+    from bot.utils.offer_parser import find_commodity
+    from core.services.conversational_offer_parser import (
+        _format_partial_prompt,
+        parse_unified_offer_text,
+    )
+
+    outcome = await parse_unified_offer_text(
+        request.text,
+        partial_draft=request.partial_draft,
+        find_commodity_fn=find_commodity,
+    )
+
+    if outcome.status == "INCOMPLETE" and outcome.partial_draft is not None:
+        draft = dict(outcome.partial_draft)
+        if (
+            draft.get("price")
+            and draft.get("commodity_id") is None
+            and outcome.missing_field != "commodity"
+            and draft.get("commodity_resolution") in {"OMITTED", "LOW_DATE_HINT", "PACK_HINT"}
+            and settings.coin_intelligence_inference_selection_enabled
+        ):
+            selection = await _selection_inference_for_missing_commodity(
+                db,
+                price=int(draft["price"]),
+                settlement_type=str(draft.get("settlement_type") or "tomorrow"),
+                low_date_hint=bool(draft.get("low_date_hint", False)),
+                pack_hint=bool(draft.get("pack_hint", False)),
+            )
+            candidates = selection.get("candidates") or []
+            if len(candidates) >= 1 and selection.get("status") in {"AUTO_SELECT", "CONFIRM"}:
+                top = candidates[0]
+                draft["commodity_id"] = int(top["commodity_id"])
+                draft["commodity_name"] = str(top["commodity_name"])
+                draft["commodity_resolution"] = "INFERRED"
+                draft["commodity_inference"] = selection
+        prompt = _format_partial_prompt(draft, str(outcome.missing_field or "quantity"))
+        return ParseOfferResponse(
+            success=False,
+            incomplete=True,
+            missing_field=outcome.missing_field,
+            partial_draft=draft,
+            prompt=prompt,
+            error=prompt,
         )
-    else:
-        result, error = await parser(request.text)
-    
-    if error:
-        return ParseOfferResponse(success=False, error=error.message)
-    
-    if result is None:
-        return ParseOfferResponse(success=False, error="متن قابل تشخیص نیست.")
-    
+
+    if outcome.status == "ERROR":
+        return ParseOfferResponse(success=False, error=outcome.error or "متن قابل تشخیص نیست.")
+
+    if outcome.status == "NOT_OFFER" or outcome.offer is None:
+        return ParseOfferResponse(
+            success=False,
+            error=outcome.prompt or "متن قابل تشخیص نیست.",
+        )
+
+    result = outcome.offer
     parsed_data = {
         "trade_type": result.trade_type,
         "settlement_type": settlement_type_value(getattr(result, "settlement_type", None)),
@@ -3234,8 +3297,11 @@ async def parse_offer_text(
         "quantity": result.quantity,
         "price": result.price,
         "is_wholesale": result.is_wholesale,
+        "auto_floating_lots": bool(getattr(result, "auto_floating_lots", False)),
         "lot_sizes": result.lot_sizes,
         "notes": result.notes,
+        "is_conditional": bool(getattr(result, "is_conditional", False)),
+        "condition_severity_score": int(getattr(result, "condition_severity_score", 0) or 0),
     }
     missing_commodity = getattr(result, "commodity_resolution", None) in {
         "OMITTED",

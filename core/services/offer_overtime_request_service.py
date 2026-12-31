@@ -34,7 +34,7 @@ from core.server_routing import (
     is_co_located_finland_mode,
     normalize_server,
 )
-from core.services.shieldtrade_bridge_client import is_bridged_offer
+from core.services.shieldtrade_bridge_client import has_auto_floating_lots
 from core.services.offer_request_ledger_service import (
     OfferRequestTerminalStateError,
     apply_offer_request_decision,
@@ -493,7 +493,7 @@ async def create_overtime_request(
     is_bridged_partial_normal = bool(
         command.allow_bridged_partial_normal
         and intake == OfferRequestIntakePhase.AUTOMATIC
-        and is_bridged_offer(offer)
+        and has_auto_floating_lots(offer)
         and int(command.requested_quantity) < int(getattr(offer, "quantity", 0) or 0)
     )
     if intake != OfferRequestIntakePhase.APPROVAL and not is_bridged_partial_normal:

@@ -11,7 +11,7 @@ from sqlalchemy.orm import selectinload
 from sqlalchemy.orm.exc import StaleDataError
 from typing import Optional
 from types import SimpleNamespace
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 from models.user import User
@@ -1559,6 +1559,9 @@ async def _handle_trade_confirm_core(
     price = data.get("price")
     settlement_type = data.get("settlement_type", SettlementType.CASH.value)
     is_wholesale = data.get("is_wholesale", True)
+    auto_floating_lots = bool(data.get("auto_floating_lots", False))
+    is_conditional = data.get("is_conditional")
+    condition_severity_score = data.get("condition_severity_score")
     lot_sizes = data.get("lot_sizes")
     notes = data.get("notes")
     republish_source_public_id = str(
@@ -1697,9 +1700,16 @@ async def _handle_trade_confirm_core(
                     exclude_from_competitive_price=bool(price_warning),
                     price_warning_type=price_warning["warning_type"] if price_warning else None,
                     is_wholesale=is_wholesale,
+                    auto_floating_lots=auto_floating_lots,
                     lot_sizes=lot_sizes,
                     original_lot_sizes=lot_sizes,
                     notes=notes,
+                    is_conditional=(bool(is_conditional) if is_conditional is not None else None),
+                    condition_severity_score=(
+                        int(condition_severity_score)
+                        if condition_severity_score is not None
+                        else None
+                    ),
                     status=OfferStatus.ACTIVE,
                     idempotency_key=republish_idempotency_key or None,
                     republished_from_offer_public_id=republish_source_public_id or None,
@@ -2323,24 +2333,10 @@ def has_trade_indicator(text: str) -> bool:
 
 
 def looks_like_text_offer(text: str) -> bool:
-    """Admit offer-shaped text even when its side marker is misplaced/missing.
+    """Strict anti-noise pre-filter backed by the unified conversational parser."""
+    from core.services.conversational_offer_parser import classify_text_offer_ingress
 
-    The parser remains the sole grammar authority.  This broader ingress check
-    only prevents an authenticated user's offer-shaped message from falling
-    through the router without a validation response.
-    """
-    import re
-    from bot.utils.offer_parser import normalize_digits
-
-    if not text:
-        return False
-    normalized = normalize_digits(text)
-    if has_trade_indicator(normalized):
-        return True
-    offer_part = normalized.split(":", 1)[0]
-    has_quantity = re.search(r"\d+\s*(?:تا|عدد)", offer_part) is not None
-    has_price = re.search(r"(?<!\d)\d{5,6}(?!\d)", offer_part) is not None
-    return has_quantity and has_price
+    return classify_text_offer_ingress(text).is_candidate
 
 
 async def _handoff_stale_wizard_state_to_text_offer(
@@ -2592,6 +2588,9 @@ async def _show_text_offer_preview(
         quantity=result.quantity,
         price=result.price,
         is_wholesale=result.is_wholesale,
+        auto_floating_lots=bool(getattr(result, "auto_floating_lots", False)),
+        is_conditional=bool(getattr(result, "is_conditional", False)),
+        condition_severity_score=int(getattr(result, "condition_severity_score", 0) or 0),
         lot_sizes=result.lot_sizes,
         notes=result.notes,
         coin_inference_decision_key=(
@@ -2692,6 +2691,7 @@ async def _prepare_text_offer(
     *,
     edit_response: bool,
     wizard_source: bool,
+    partial_draft: dict[str, object] | None = None,
 ) -> bool:
     """Parse and prepare one offer through the single text-offer confirmation path."""
     denial_reason = await _bot_trade_access_denial_reason(user)
@@ -2735,30 +2735,82 @@ async def _prepare_text_offer(
             await state.clear()
         return False
 
-    from bot.utils.offer_parser import parse_offer_text
+    from bot.utils.offer_parser import find_commodity
+    from core.services.conversational_offer_parser import (
+        _format_partial_prompt,
+        parse_unified_offer_text,
+    )
 
-    if (
-        getattr(settings, "coin_intelligence_inference_preview_enabled", False)
-        or getattr(settings, "coin_intelligence_inference_selection_enabled", False)
-    ):
-        result, error = await parse_offer_text(
-            offer_text,
-            capture_commodity_resolution=True,
+    outcome = await parse_unified_offer_text(
+        offer_text,
+        partial_draft=partial_draft,
+        find_commodity_fn=find_commodity,
+    )
+    if outcome.status == "INCOMPLETE" and outcome.partial_draft is not None:
+        draft = dict(outcome.partial_draft)
+        if (
+            draft.get("price")
+            and draft.get("commodity_id") is None
+            and outcome.missing_field != "commodity"
+            and draft.get("commodity_resolution") in {"OMITTED", "LOW_DATE_HINT", "PACK_HINT"}
+        ):
+            stub = SimpleNamespace(
+                price=int(draft["price"]),
+                settlement_type=str(draft.get("settlement_type") or SettlementType.TOMORROW.value),
+                commodity_resolution=str(draft.get("commodity_resolution") or "OMITTED"),
+                low_date_hint=bool(draft.get("low_date_hint", False)),
+                pack_hint=bool(draft.get("pack_hint", False)),
+            )
+            obs = await _text_offer_selection_observation(stub)
+            if obs is not None and obs.decision.candidates and obs.decision.status in {"AUTO_SELECT", "CONFIRM"}:
+                top = obs.decision.candidates[0]
+                draft["commodity_id"] = int(top.commodity_id)
+                draft["commodity_name"] = str(top.commodity_name)
+                draft["commodity_resolution"] = "INFERRED"
+        prompt = _format_partial_prompt(draft, str(outcome.missing_field or "quantity"))
+        expires_at = (datetime.now(timezone.utc) + timedelta(seconds=120)).isoformat()
+        await state.update_data(
+            text_offer_partial_draft=draft,
+            text_offer_partial_expires_at=expires_at,
         )
-    else:
-        result, error = await parse_offer_text(offer_text)
-    if result is None and error is None:
+        await state.set_state(Trade.awaiting_text_missing_field)
         await _text_offer_response(
             message,
             user,
-            (
-                "متن ساخته‌شده قابل تشخیص نیست. گزینه‌ها را اصلاح کنید."
-                if wizard_source
-                else UNRECOGNIZED_TEXT_OFFER_MESSAGE
-            ),
+            prompt,
             edit=edit_response,
-            reply_markup=get_wizard_review_keyboard() if wizard_source else None,
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(
+                            text="❌ انصراف",
+                            callback_data=TextOfferActionCallback(action="cancel").pack(),
+                        )
+                    ]
+                ]
+            ),
         )
+        return False
+
+    result = outcome.offer if outcome.status == "COMPLETE" else None
+    error = SimpleNamespace(message=outcome.error) if outcome.status == "ERROR" else None
+    if result is None and error is None:
+        if wizard_source:
+            await _text_offer_response(
+                message,
+                user,
+                "متن ساخته‌شده قابل تشخیص نیست. گزینه‌ها را اصلاح کنید.",
+                edit=edit_response,
+                reply_markup=get_wizard_review_keyboard(),
+            )
+        elif partial_draft is not None:
+            await state.clear()
+            await _text_offer_response(
+                message,
+                user,
+                outcome.prompt or "❌ ثبت لفظ لغو شد.",
+                edit=edit_response,
+            )
         logger.info(
             "Offer-shaped Telegram message was rejected by the parser",
             extra={
@@ -2817,6 +2869,9 @@ async def _prepare_text_offer(
                         "quantity": result.quantity,
                         "price": result.price,
                         "is_wholesale": result.is_wholesale,
+                        "auto_floating_lots": bool(getattr(result, "auto_floating_lots", False)),
+                        "is_conditional": bool(getattr(result, "is_conditional", False)),
+                        "condition_severity_score": int(getattr(result, "condition_severity_score", 0) or 0),
                         "lot_sizes": result.lot_sizes,
                         "notes": result.notes,
                         "pack_hint": bool(getattr(result, "pack_hint", False)),
@@ -3031,6 +3086,73 @@ async def handle_repeat_offer_button(
         republished_from_offer_id=candidate.source_offer_id,
         republish_idempotency_key=f"bot-repeat:{uuid4().hex}",
     )
+
+
+@router.message(Trade.awaiting_text_missing_field, F.text)
+async def handle_text_offer_missing_field(
+    message: types.Message,
+    state: FSMContext,
+    user: Optional[User],
+    bot: Optional[Bot] = None,
+):
+    """Receive the missing field for a conversational draft (2-minute TTL)."""
+    if not user:
+        return
+    data = await state.get_data()
+    draft = data.get("text_offer_partial_draft")
+    expires_raw = data.get("text_offer_partial_expires_at")
+    expired = True
+    if isinstance(expires_raw, str):
+        try:
+            expires_dt = datetime.fromisoformat(expires_raw.replace("Z", "+00:00"))
+            if expires_dt.tzinfo is None:
+                expires_dt = expires_dt.replace(tzinfo=timezone.utc)
+            expired = datetime.now(timezone.utc) >= expires_dt
+        except ValueError:
+            expired = True
+    if expired or not isinstance(draft, dict):
+        await state.clear()
+        if looks_like_text_offer(message.text or ""):
+            await _prepare_text_offer(
+                message,
+                state,
+                user,
+                message.text or "",
+                edit_response=False,
+                wizard_source=False,
+            )
+        return
+
+    raw_text = (message.text or "").strip()
+    if raw_text in {"لغو", "انصراف", "کنسل"}:
+        await state.clear()
+        await _text_offer_response(message, user, "❌ ثبت لفظ لغو شد.", edit=False)
+        return
+
+    await _prepare_text_offer(
+        message,
+        state,
+        user,
+        raw_text,
+        edit_response=False,
+        wizard_source=False,
+        partial_draft=draft,
+    )
+
+
+@router.callback_query(
+    Trade.awaiting_text_missing_field,
+    TextOfferActionCallback.filter(F.action == "cancel"),
+)
+async def handle_text_offer_missing_field_cancel(
+    callback: types.CallbackQuery,
+    state: FSMContext,
+    user: Optional[User],
+):
+    await state.clear()
+    await answer_callback_query_via_runtime(callback)
+    if user:
+        await edit_callback_message_via_runtime(callback, user, "❌ لفظ لغو شد.")
 
 
 @router.message(StateFilter(None), F.text.func(looks_like_text_offer))

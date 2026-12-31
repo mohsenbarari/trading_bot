@@ -68,8 +68,8 @@ class TradeSettlementMessageTests(unittest.TestCase):
 
     def test_offer_draft_prefix_covers_all_settlements_and_sides(self):
         for offer_type, cash, tomorrow, day_after_tomorrow in (
-            ("buy", "خ", "خ ف", "خ پس"),
-            ("sell", "ف", "ف ف", "ف پس"),
+            ("buy", "خ نقد", "خ ف", "خ پس"),
+            ("sell", "ف نقد", "ف ف", "ف پس"),
         ):
             with self.subTest(offer_type=offer_type):
                 self.assertEqual(offer_draft_prefix(offer_type, "cash"), cash)

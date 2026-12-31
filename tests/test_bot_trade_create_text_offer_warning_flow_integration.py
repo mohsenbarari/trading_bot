@@ -217,7 +217,12 @@ class BotTradeCreateTextOfferWarningFlowIntegrationTests(unittest.IsolatedAsynci
             offer.channel_message_id = message_id
             return SimpleNamespace(message_id=message_id, error_code=None)
 
-        with patch("bot.utils.offer_parser.parse_offer_text", new=AsyncMock(return_value=(parsed_offer, None))), patch(
+        from core.services.conversational_offer_parser import UnifiedParseOutcome
+
+        with patch(
+            "core.services.conversational_offer_parser.parse_unified_offer_text",
+            new=AsyncMock(return_value=UnifiedParseOutcome(status="COMPLETE", offer=parsed_offer)),
+        ), patch(
             "core.trading_settings.get_trading_settings",
             return_value=SimpleNamespace(max_active_offers=3),
         ), patch(

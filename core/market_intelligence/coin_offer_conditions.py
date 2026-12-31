@@ -70,21 +70,24 @@ _RELATIVE_DEADLINE_RE = re.compile(
 )
 _BANK_NAMES = r"ملت|ملی|بلو|سامان|تجارت|صادرات|پاسارگاد|پارسیان|رفاه|آینده|شهر|مرکزی"
 _PHRASE_GAP = r"[\s.،,:؛]*"
-_SINGLE_ACCOUNT_PATTERN = r"تک\s*(?:حساب|خساب|ح(?!\S)|فیش|ملت)"
+_SINGLE_ACCOUNT_PATTERN = r"تک\s*(?:حساب|خساب|ح(?=\s|$|[.،,؛:])|فیش|ملت)"
 _SINGLE_ACCOUNT_RE = re.compile(_SINGLE_ACCOUNT_PATTERN)
 _TAKHT_SINGLE_ACCOUNT_RE = re.compile(
     rf"(?<![آ-ی])(?:تخت|تحت|تکح)(?![آ-ی])|{_SINGLE_ACCOUNT_PATTERN}"
 )
-_KESHIK_RE = re.compile(r"کشیک")
+_KESHIK_RE = re.compile(r"ک(?:ی)?شیک")
 _SAME_BANK_RE = re.compile(
     r"سرمایه\s*(?:به|ب)\s*سرمایه|"
     r"(?<![آ-ی])(?:ملت(?:ی)?|(?<!کد\s)ملی|تجارت(?:ی)?|سامان|صادرات|پاسارگاد|پارسیان|رفاه|آینده)(?![آ-ی])|"
     r"(?:با|فقط|حساب|(?<![آ-ی])ح)\s*(?:ملت(?:ی)?|ملی|تجارت(?:ی)?|سامان|صادرات|پاسارگاد|پارسیان|رفاه|آینده)"
 )
 _EARLY_DEADLINE_KEYWORD_RE = re.compile(
-    r"(?:فیش|پول|واریز|تسویه|حساب)\s*(?:خیلی\s*)?(?:زود|رود|فوری|سریع|الان|همین\s*الان|درشت)|"
+    r"(?:فیش|پول|واریز|تسویه|حساب|(?<![آ-ی])ح)\s*(?:خیلی\s*)?(?:زود|رود|فوری|سریع|الان|همین\s*الان|درش(?:ت)?)|"
     r"(?:تا\s*)?(?:نیم|یک|یه|دو|سه|چهار|\d+)\s*ساعته|"
-    r"(?<![آ-ی])(?:زود|فوری|همین\s*الان|لحظه(?:ای)?|آنی|ساتنا|پایا|تک\s*فیش)(?![آ-ی])|"
+    r"اول\s*وقت|تو\s*حساب|توحساب|الان\s*می\s*زنم|"
+    r"(?:تک|یک|یه)\s*فیش|"
+    r"فیش\s*تا\s*(?:ظهر|عصر|صبح|شب)|"
+    r"(?<![آ-ی])(?:زود|فوری|همین\s*الان|لحظه(?:ای)?|آنی|ساتنا|پایا)(?![آ-ی])|"
     r"حساب\s*(?:همین\s*)?الان"
 )
 _REVERSE_CLOCK_DEADLINE_RE = re.compile(
@@ -128,7 +131,7 @@ _NIGHT_ACCOUNT_RE = re.compile(_NIGHT_ACCOUNT_PATTERN)
 _FAMILY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "PAYMENT_RAIL",
-        re.compile(r"ساتنا|پایا|شبا|کارت\s*به\s*کارت|حواله|واریز"),
+        re.compile(r"ساتنا|پایا|شبا|کارت\s*به\s*کارت|کارتخوان|پوز|حواله|واریز"),
     ),
     (
         "PAYMENT_ACCOUNT",
@@ -152,7 +155,9 @@ _FAMILY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"راس|بالا|(?:یه|یک)\s*قلم|(?:می\s*)?(?:خوام|خام|دم))|"
             r"(?<!\S)فیش(?!\S)|"
             r"پول\s*(?:آنی|فوری|زود|سریع)|"
-            r"(?<!\S)ح\s*(?:خیلی\s*)?(?:زود|فوری|درشت|آماده|اماده|ملتی|تومنی|تمنی)(?!\S)|"
+            r"(?<!\S)ح\s*(?:خیلی\s*)?(?:زود|فوری|درش(?:ت)?|آماده|اماده|ملتی|تومنی|تمنی)(?!\S)|"
+            r"تو\s*حساب|توحساب|اول\s*وقت|(?:تک|یک|یه)\s*فیش|فیش\s*تا\s*(?:ظهر|عصر|صبح|شب)|"
+            r"الان\s*می\s*زنم|"
             rf"(?:(?:با|از|به)\s*)?(?:{_BANK_NAMES}|ملتی)\s*(?:و|یا)\s*(?:{_BANK_NAMES}|ملتی|پایا|ساتنا)(?:\s*فقط)?|"
             rf"(?:با|از|به|فقط)\s*(?:بانک\s*)?(?:{_BANK_NAMES}|ملتی)(?:\s*فقط)?|"
             rf"(?:نقد|نقدی|حاضر)\s*(?:{_BANK_NAMES}|ملتی)(?:\s*فقط)?|"
@@ -166,7 +171,8 @@ _FAMILY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "SETTLEMENT_PROCESS",
         re.compile(
             rf"تسویه|{_NIGHT_ACCOUNT_PATTERN}|"
-            r"(?<![آ-ی])کشیک(?![آ-ی])|"
+            r"(?<![آ-ی])ک(?:ی)?شیک(?![آ-ی])|"
+            r"آخر\s*وقت|اخر\s*وقت|"
             r"پای\s*حساب|تراز"
         ),
     ),
@@ -177,7 +183,7 @@ _FAMILY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "DELIVERY_HANDOFF",
         re.compile(
-            r"تحویل|ارسال|باربری|درب\s*(?:مغازه|محل)|حضوری|جنس\s*(?:حاضر|حاظر)|"
+            r"تحویل|ارسال|باربری|درب\s*(?:مغازه|محل)|حضوری|جنس\s*(?:حاضر|حاظر|آماده|اماده)|"
             r"(?:امروز|فردا)\s*جنس\s*(?:می\s*)?(?:گیرم|میگیرم)|"
             r"جنس\s*(?:امروز|فردا)"
         ),
@@ -202,7 +208,7 @@ _FAMILY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "ITEM_QUALITY_PACKAGING",
         re.compile(
-            r"وکیوم|کارتی|تمیز|تمبز|سالم|یک\s*دست|یکدست|پک(?!\S)"
+            r"غیر\s*وکیوم|وکیوم|غیر\s*بانکی|بانکی|قاطی|کارتی|تمیز|تمبز|سالم|یک\s*دست|یکدست|پک(?!\S)"
         ),
     ),
     (
@@ -374,6 +380,10 @@ def score_offer_condition_severity(
 
     if _LOW_BANK_LIMIT_OR_MULTI_ACCOUNT_RE.search(normalized):
         tags.append("BANK_LIMIT_OR_MULTI_ACCOUNT")
+        score = max(score, 25)
+
+    if re.search(r"آخر\s*وقت|اخر\s*وقت", normalized):
+        tags.append("END_OF_DAY_SETTLEMENT")
         score = max(score, 25)
 
     if is_takht_single_account(normalized):

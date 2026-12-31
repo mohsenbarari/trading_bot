@@ -72,7 +72,7 @@ def offer_draft_prefix(offer_type: Any, settlement_type: Any) -> str:
         return f"{trade_label} پس"
     if settlement == SettlementType.TOMORROW.value:
         return f"{trade_label} ف"
-    return trade_label
+    return f"{trade_label} نقد"
 
 
 def build_offer_draft_text(
@@ -95,8 +95,12 @@ def build_offer_draft_text(
         "عدد",
         str(int(price)),
     ]
+    from core.pack_commodities import is_pack_commodity_name
+
     if not is_wholesale and lot_sizes:
         parts.extend(str(int(item)) for item in lot_sizes)
+    elif is_wholesale and int(quantity) > 1 and not is_pack_commodity_name(normalized_commodity_name):
+        parts.append("یکجا")
 
     draft = " ".join(part for part in parts if part)
     normalized_notes = str(notes or "").strip()

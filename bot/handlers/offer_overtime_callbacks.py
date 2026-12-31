@@ -44,7 +44,7 @@ from core.services.offer_overtime_request_service import (
     load_overtime_request_by_public_id,
     reject_by_owner,
 )
-from core.services.shieldtrade_bridge_client import is_bridged_offer
+from core.services.shieldtrade_bridge_client import has_auto_floating_lots
 from models.offer import Offer
 from core.telegram_delivery_overtime_owner_approval_contract import (
     parse_overtime_owner_approval_callback_data,
@@ -356,7 +356,7 @@ async def handle_overtime_owner_decision(
             if getattr(ledger, "local_offer_id", None) is not None
             else None
         )
-        if offer_after is not None and is_bridged_offer(offer_after):
+        if offer_after is not None and has_auto_floating_lots(offer_after):
             rem_after = int(getattr(offer_after, "remaining_quantity", 0) or 0)
             qty_done = int(getattr(ledger, "requested_quantity", 0) or 0)
             owner_done_text = (

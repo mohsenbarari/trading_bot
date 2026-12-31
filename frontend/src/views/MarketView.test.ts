@@ -877,6 +877,7 @@ describe('MarketView.vue', () => {
       quantity: 50,
       price: 222222,
       is_wholesale: true,
+      auto_floating_lots: false,
       lot_sizes: null,
       notes: 'از متن بازار',
       republished_from_id: null,
@@ -1330,7 +1331,7 @@ describe('MarketView.vue', () => {
     await flushPromises()
 
     expect(wrapper.find('.offer-preview-card').exists()).toBe(false)
-    expect((wrapper.find('.text-offer-input').element as HTMLTextAreaElement).value).toBe('خ ف طلای آب‌شده 50 عدد 222222: از متن بازار')
+    expect((wrapper.find('.text-offer-input').element as HTMLTextAreaElement).value).toBe('خ ف طلای آب‌شده 50 عدد 222222 یکجا: از متن بازار')
 
     wrapper.unmount()
   })
@@ -1377,6 +1378,7 @@ describe('MarketView.vue', () => {
       quantity: 5,
       price: 222000,
       is_wholesale: false,
+      auto_floating_lots: false,
       lot_sizes: [3, 2],
       notes: null,
       republished_from_id: 92,
@@ -1628,6 +1630,7 @@ describe('MarketView.vue', () => {
       quantity: 5,
       price: 111000,
       is_wholesale: false,
+      auto_floating_lots: false,
       lot_sizes: [3, 2],
       notes: '   ',
       republished_from_id: 93,
@@ -1681,7 +1684,7 @@ describe('MarketView.vue', () => {
     await flushPromises()
 
     expect(wrapper.find('.offer-preview-card').exists()).toBe(false)
-    expect((wrapper.find('.text-offer-input').element as HTMLTextAreaElement).value).toBe('ف سکه 12 عدد 345678: از لیست اخیر')
+    expect((wrapper.find('.text-offer-input').element as HTMLTextAreaElement).value).toBe('ف نقد سکه 12 عدد 345678 یکجا: از لیست اخیر')
 
     wrapper.unmount()
   })

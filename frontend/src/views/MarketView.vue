@@ -39,8 +39,11 @@ interface ParsedOfferPreview {
   quantity: number
   price: number
   is_wholesale: boolean
+  auto_floating_lots?: boolean
   lot_sizes: number[] | null
   notes: string | null
+  is_conditional?: boolean
+  condition_severity_score?: number
   commodity_inference?: CoinInferencePreview
 }
 
@@ -198,6 +201,7 @@ const parseError = ref('')
 const isSubmitting = ref(false)
 const pendingOfferPreview = ref<ParsedOfferPreview | null>(null)
 const pendingCommodityInference = ref<ParsedOfferPreview | null>(null)
+const pendingPartialOfferDraft = ref<Record<string, unknown> | null>(null)
 const previewError = ref('')
 const previewWarning = ref<OfferPriceWarning | null>(null)
 const republishedFromOfferId = ref<number | null>(null)
@@ -579,8 +583,15 @@ function buildOfferCreatePayload(offer: ParsedOfferPreview) {
     quantity: offer.quantity,
     price: offer.price,
     is_wholesale: offer.is_wholesale,
+    auto_floating_lots: Boolean(offer.auto_floating_lots),
     lot_sizes: offer.lot_sizes,
     notes: offer.notes,
+    ...(offer.is_conditional
+      ? {
+          is_conditional: true,
+          condition_severity_score: Number(offer.condition_severity_score || 0),
+        }
+      : {}),
     ...(inference?.mode === 'SELECTABLE' && inference.decision_key && Number.isInteger(offer.commodity_id)
       ? {
           commodity_inference: {
@@ -773,6 +784,7 @@ function openRecentOfferPreview(offer: RecentOfferSummary) {
   republishedFromOfferId.value = offer.id
   republishedFromOfferPublicId.value = offer.offer_public_id
   pendingOfferIdempotencyKey.value = null
+  pendingPartialOfferDraft.value = null
   pendingOfferPreview.value = {
     trade_type: offer.offer_type,
     settlement_type: normalizeSettlementType(offer.settlement_type),
@@ -932,8 +944,19 @@ function parseAndSubmitTextOffer() {
     return
   }
   if (!offerText.value.trim()) return
-  if (offerText.value.trim() === 'نشد') {
+  const trimmedOfferText = offerText.value.trim()
+  if (trimmedOfferText === 'نشد') {
+    pendingPartialOfferDraft.value = null
     cancelAllOffers()
+    return
+  }
+  if (
+    pendingPartialOfferDraft.value
+    && (trimmedOfferText === 'لغو' || trimmedOfferText === 'انصراف')
+  ) {
+    pendingPartialOfferDraft.value = null
+    offerText.value = ''
+    parseError.value = ''
     return
   }
   republishedFromOfferId.value = null
@@ -944,9 +967,13 @@ function parseAndSubmitTextOffer() {
   previewError.value = ''
   previewWarning.value = null
   
+  const requestBody: Record<string, unknown> = { text: offerText.value }
+  if (pendingPartialOfferDraft.value) {
+    requestBody.partial_draft = pendingPartialOfferDraft.value
+  }
   apiFetchJson('/api/offers/parse', {
       method: 'POST',
-      body: JSON.stringify({ text: offerText.value }),
+      body: JSON.stringify(requestBody),
       retryNetwork: false,
     }, {
       surface: 'market',
@@ -956,7 +983,15 @@ function parseAndSubmitTextOffer() {
       fallbackMessage: 'خطا در پردازش متن',
     })
   .then(res => {
+      if (res.incomplete && res.partial_draft) {
+          pendingPartialOfferDraft.value = res.partial_draft as Record<string, unknown>
+          parseError.value = res.prompt || res.error || 'لطفاً بخش جاافتاده لفظ را وارد کنید.'
+          offerText.value = ''
+          focusOfferInput()
+          return null
+      }
       if (res.success && res.data) {
+          pendingPartialOfferDraft.value = null
           const parsed = res.data as ParsedOfferPreview
           const inference = parsed.commodity_inference
           if (
@@ -1005,6 +1040,7 @@ function parseAndSubmitTextOffer() {
 
 async function cancelAllOffers() {
   if (isSubmitting.value) return
+  pendingPartialOfferDraft.value = null
   isSubmitting.value = true
   parseError.value = ''
   try {

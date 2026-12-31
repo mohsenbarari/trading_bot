@@ -25,5 +25,5 @@ export function offerDraftPrefix(tradeType: 'buy' | 'sell', settlementType: unkn
   const normalized = normalizeSettlementType(settlementType)
   if (normalized === 'day_after_tomorrow') return `${tradeLabel} پس`
   if (normalized === 'tomorrow') return `${tradeLabel} ف`
-  return tradeLabel
+  return `${tradeLabel} نقد`
 }

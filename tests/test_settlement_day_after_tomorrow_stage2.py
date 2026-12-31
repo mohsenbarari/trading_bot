@@ -151,7 +151,7 @@ class DayAfterTomorrowOfferParserTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(result)
         self.assertEqual(
             (result.trade_type, result.settlement_type),
-            ("buy", SettlementType.CASH.value),
+            ("buy", SettlementType.TOMORROW.value),
         )
         self.assertTrue(result.low_date_hint)
         self.assertFalse(result.pack_hint)
@@ -205,6 +205,8 @@ class DayAfterTomorrowOfferParserTests(unittest.IsolatedAsyncioTestCase):
 
 
     async def test_residual_settlement_markers_are_rejected(self):
+        # Free-position day-after-tomorrow markers are now accepted in unified
+        # conversational mode while the pure legacy helper regex stays intact.
         samples = (
             f"خ 10 امام 255000 پس{ZWNJ}فردا",
             "خ 10 امام 255000 پس فردا",
@@ -212,21 +214,17 @@ class DayAfterTomorrowOfferParserTests(unittest.IsolatedAsyncioTestCase):
             f"خ 10 امام 255000 پس{ZWNJ}فردایی",
             "خ 10 امام 255000 پف",
             "خ 10 امام 255000 پس",
+            f"خ 10 امام 255000 پ{ZWNJ}ف",
         )
         for sample in samples:
             with self.subTest(sample=sample):
                 result, error = await offer_parser.parse_offer_text(sample)
-                self.assertIsNone(result)
-                self.assertIsNotNone(error)
-                self.assertEqual(error.message, RESIDUAL_SETTLEMENT_MARKER_MESSAGE)
-
-        # ZWNJ-separated «پ‌ف» is rejected by the pre-existing trade-marker
-        # residual guard, and the settlement residual pattern also sees it.
-        result, error = await offer_parser.parse_offer_text(
-            f"خ 10 امام 255000 پ{ZWNJ}ف"
-        )
-        self.assertIsNone(result)
-        self.assertIsNotNone(error)
+                self.assertIsNone(error)
+                self.assertIsNotNone(result)
+                self.assertEqual(
+                    (result.trade_type, result.settlement_type),
+                    ("buy", SettlementType.DAY_AFTER_TOMORROW.value),
+                )
 
         for residual in (
             "10 امام 255000 پس",
@@ -251,7 +249,7 @@ class DayAfterTomorrowOfferParserTests(unittest.IsolatedAsyncioTestCase):
             quantity=30,
             price=75800,
         )
-        self.assertEqual(buy_draft, "خ پس امام 30 عدد 75800")
+        self.assertEqual(buy_draft, "خ پس امام 30 عدد 75800 یکجا")
         result, error = await offer_parser.parse_offer_text(buy_draft)
         self.assertIsNone(error)
         self.assertIsNotNone(result)

@@ -84,6 +84,10 @@ class Offer(Base):
     
     # فروش یکجا یا خُرد
     is_wholesale = Column(Boolean, nullable=False, default=True)  # True = یکجا، False = خُرد
+
+    # True وقتی لات‌بندی به صورت خودکار و شناور (بدون لات دستی و بدون یکجا) ایجاد شده باشد.
+    # در این حالت معامله روی لات جزئی نیازمند تایید آفر‌دهنده است و پس از معامله، مانده مجدداً لات‌بندی می‌شود.
+    auto_floating_lots = Column(Boolean, nullable=False, default=False, server_default='false')
     
     # لیست بخش‌ها برای فروش خُرد (JSON array مثل [10, 15, 25])
     lot_sizes = Column(JSON, nullable=True)

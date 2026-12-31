@@ -38,6 +38,15 @@ def is_bridged_offer(offer: Any) -> bool:
     )
 
 
+def has_auto_floating_lots(offer: Any) -> bool:
+    """True for bridged group offers AND native offers with automatic floating lots.
+
+    Unlike ``is_bridged_offer()``, this MUST NOT trigger ShieldTrade HTTP calls;
+    it only governs floating re-lotting and partial-lot owner approval.
+    """
+    return bool(is_bridged_offer(offer) or getattr(offer, "auto_floating_lots", False))
+
+
 def _positive_int_or_none(value: Any) -> int | None:
     if isinstance(value, bool) or value is None:
         return None
