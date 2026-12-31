@@ -10,8 +10,10 @@ in its reports.
 
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from hashlib import blake2b, sha256
 import json
 import re
@@ -39,6 +41,8 @@ from .market_contracts import (
 from .market_store import initialize_market_store, upsert_observation
 from .private_gold import (
     PRIVATE_GOLD_MINUTE_SOURCE_CODE,
+    PRIVATE_GOLD_OFFER_WEIGHT,
+    PRIVATE_GOLD_TRADE_WEIGHT,
     PrivateGoldOfferInput,
     apply_causal_private_gold_sanity,
     private_gold_observations,
@@ -2336,6 +2340,63 @@ def _project_primary_row(
     )
 
 
+def _pending_closed_private_minutes(
+    market: sqlite3.Connection,
+    *,
+    as_of_utc: str,
+    lookback_seconds: int = 300,
+) -> set[str]:
+    """Return recently completed minute prefixes lacking an ELIGIBLE minute bar."""
+    as_of = datetime.fromisoformat(as_of_utc.replace("Z", "+00:00"))
+    earliest = (as_of - timedelta(seconds=max(60, int(lookback_seconds)))).replace(
+        microsecond=0
+    ).isoformat().replace("+00:00", "Z")
+    ensure_private_minute_index(market)
+    raw_rows = market.execute(
+        """
+        SELECT DISTINCT settlement_term, trade_form, substr(event_time_utc, 1, 16) AS minute_prefix
+        FROM market_observations INDEXED BY idx_market_private_minute_bucket
+        WHERE source_code='PRIVATE_GOLD_CHANNEL'
+          AND source_code IN ('PRIVATE_GOLD_CHANNEL','PRIVATE_GOLD_PAPER_MINUTE')
+          AND instrument='MELTED_GOLD_PRIVATE'
+          AND trade_form IN ('PAPER_NORMAL','PAPER_REVERSE','PAPER_SWIM')
+          AND event_type IN ('OFFER','TRADE') AND quality_state='ELIGIBLE'
+          AND is_conditional=0 AND event_time_utc>=? AND available_at_utc<=?
+        """,
+        (earliest, as_of_utc),
+    ).fetchall()
+    closed_books: dict[tuple[str, str, str], str] = {}
+    for row in raw_rows:
+        prefix = str(row["minute_prefix"])
+        minute_end = datetime.fromisoformat(prefix + ":59+00:00")
+        if minute_end > as_of:
+            continue
+        key = (str(row["settlement_term"]), str(row["trade_form"]), prefix)
+        closed_books[key] = prefix
+    if not closed_books:
+        return set()
+    prefixes = tuple(sorted(set(closed_books.values())))
+    placeholders = ",".join("?" for _ in prefixes)
+    existing_keys = {
+        (str(row["settlement_term"]), str(row["trade_form"]), str(row["minute_prefix"]))
+        for row in market.execute(
+            f"""
+            SELECT DISTINCT settlement_term, trade_form, substr(event_time_utc, 1, 16) AS minute_prefix
+            FROM market_observations INDEXED BY idx_market_private_minute_bucket
+            WHERE source_code=? AND quality_state='ELIGIBLE'
+              AND source_code IN ('PRIVATE_GOLD_CHANNEL','PRIVATE_GOLD_PAPER_MINUTE')
+              AND substr(event_time_utc, 1, 16) IN ({placeholders})
+            """,
+            (PRIVATE_GOLD_MINUTE_SOURCE_CODE, *prefixes),
+        ).fetchall()
+    }
+    return {
+        prefix
+        for key, prefix in closed_books.items()
+        if key not in existing_keys
+    }
+
+
 def _refresh_private_minutes(
     market: sqlite3.Connection,
     *,
@@ -2348,11 +2409,15 @@ def _refresh_private_minutes(
     # A source revision can only change its own event-time minute.  Bounding
     # the rebuild this way keeps a live 10-15 second cycle inexpensive even
     # when the three-day raw window contains hundreds of thousands of offers.
+    # Unchanged already-closed minute bars are skipped so their original
+    # available_at_utc (+1s after minute close) and fact_revision stay intact.
     placeholders = ",".join("?" for _ in affected_minutes)
     minute_values = tuple(sorted(affected_minutes))
+    as_of = datetime.fromisoformat(as_of_utc.replace("Z", "+00:00"))
     rows = market.execute(
         f"""
-        SELECT DISTINCT settlement_term,trade_form,substr(event_time_utc,1,16)||':00Z' AS minute_utc
+        SELECT price_num, event_type, settlement_term, trade_form,
+               substr(event_time_utc,1,16)||':00Z' AS minute_utc
         FROM market_observations INDEXED BY idx_market_private_minute_bucket
         WHERE source_code='PRIVATE_GOLD_CHANNEL'
           AND source_code IN ('PRIVATE_GOLD_CHANNEL','PRIVATE_GOLD_PAPER_MINUTE')
@@ -2365,35 +2430,99 @@ def _refresh_private_minutes(
         """,
         (as_of_utc, *minute_values),
     ).fetchall()
-    # Existing derived rows are current-state materializations.  Reject only
-    # affected minutes before recreating those still supported by active facts.
+    grouped: dict[tuple[str, str, str], list[sqlite3.Row]] = defaultdict(list)
+    for row in rows:
+        minute = str(row["minute_utc"])
+        if datetime.fromisoformat(minute.replace("Z", "+00:00")).replace(second=59) > as_of:
+            continue
+        key = (
+            str(row["settlement_term"]),
+            str(row["trade_form"]).removeprefix("PAPER_"),
+            minute,
+        )
+        grouped[key].append(row)
+
+    target_summaries: dict[tuple[str, str, str], tuple[float, int, int]] = {}
+    for key, matching in grouped.items():
+        weighted_total = Decimal("0")
+        weights = Decimal("0")
+        trade_count = 0
+        for row in matching:
+            weight = (
+                PRIVATE_GOLD_TRADE_WEIGHT
+                if row["event_type"] == "TRADE"
+                else PRIVATE_GOLD_OFFER_WEIGHT
+            )
+            weighted_total += Decimal(str(row["price_num"])) * weight
+            weights += weight
+            trade_count += int(row["event_type"] == "TRADE")
+        target_summaries[key] = (
+            float(weighted_total / weights),
+            len(matching),
+            trade_count,
+        )
+
+    existing_rows: dict[tuple[str, str, str], list[sqlite3.Row]] = defaultdict(list)
     for row in market.execute(
         f"""
-        SELECT event_key FROM market_observations INDEXED BY idx_market_private_minute_bucket
+        SELECT event_key, settlement_term, trade_form,
+               substr(event_time_utc,1,16)||':00Z' AS minute_utc,
+               price_num, attributes_json
+        FROM market_observations INDEXED BY idx_market_private_minute_bucket
         WHERE source_code=? AND quality_state='ELIGIBLE'
           AND source_code IN ('PRIVATE_GOLD_CHANNEL','PRIVATE_GOLD_PAPER_MINUTE')
           AND substr(event_time_utc,1,16) IN ({placeholders})
         """,
         (PRIVATE_GOLD_MINUTE_SOURCE_CODE, *minute_values),
     ).fetchall():
-        _retract_fact(market, bytes(row["event_key"]), as_of_utc)
-    as_of = datetime.fromisoformat(as_of_utc.replace("Z", "+00:00"))
-    requests: list[tuple[str, str, str]] = []
-    for row in rows:
-        minute = str(row["minute_utc"])
-        if datetime.fromisoformat(minute.replace("Z", "+00:00")).replace(second=59) > as_of:
-            continue
-        requests.append(
-            (
-                str(row["settlement_term"]),
-                str(row["trade_form"]).removeprefix("PAPER_"),
-                minute,
-            )
+        key = (
+            str(row["settlement_term"]),
+            str(row["trade_form"]).removeprefix("PAPER_"),
+            str(row["minute_utc"]),
         )
+        existing_rows[key].append(row)
+
+    keys_to_refresh: list[tuple[str, str, str]] = []
+    for key, ex_list in existing_rows.items():
+        target = target_summaries.get(key)
+        if target is None:
+            for ex in ex_list:
+                _retract_fact(market, bytes(ex["event_key"]), as_of_utc)
+            continue
+        target_price, target_input_count, target_trade_count = target
+        unchanged = False
+        if len(ex_list) == 1:
+            ex = ex_list[0]
+            try:
+                attrs = json.loads(str(ex["attributes_json"] or "{}"))
+            except (TypeError, ValueError):
+                attrs = {}
+            ex_input = attrs.get("input_count")
+            ex_trade = attrs.get("trade_count")
+            if (
+                type(ex_input) is int
+                and type(ex_trade) is int
+                and ex_input == target_input_count
+                and ex_trade == target_trade_count
+                and abs(float(ex["price_num"]) - target_price) <= 1e-6
+            ):
+                unchanged = True
+        if unchanged:
+            continue
+        for ex in ex_list:
+            _retract_fact(market, bytes(ex["event_key"]), as_of_utc)
+        keys_to_refresh.append(key)
+
+    for key in sorted(target_summaries):
+        if key not in existing_rows:
+            keys_to_refresh.append(key)
+
+    if not keys_to_refresh:
+        return 0
     return len(
         refresh_private_gold_paper_minutes(
             market,
-            minute_books=requests,
+            minute_books=sorted(keys_to_refresh),
             available_at_utc=as_of_utc,
         )
     )
@@ -2773,13 +2902,16 @@ def project_capture_changes(
             "DELETE FROM capture_dirty_market_messages WHERE source_id=? AND message_id=?",
             [(str(row["source_id"]), int(row["message_id"])) for row in dirty],
         )
+    primary_minutes.update(
+        _pending_closed_private_minutes(market, as_of_utc=as_of)
+    )
     refreshed = (
         _refresh_private_minutes(
             market,
             affected_minutes=primary_minutes,
             as_of_utc=as_of,
         )
-        if primary_changed
+        if primary_minutes
         else 0
     )
     dirty_groups = staging.execute(

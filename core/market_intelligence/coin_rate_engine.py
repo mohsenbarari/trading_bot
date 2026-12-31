@@ -495,12 +495,24 @@ def _melted_point(
             knowledge_as_of=knowledge_as_of,
             limit=5,
         )
+        paper_is_fallback = fallback and label not in {
+            "PRIVATE_PAPER_TOMORROW",
+            "PRIVATE_PAPER_TODAY",
+        }
         paper = _robust_project_point(
             minute_rows[:1], as_of=as_of, source_kind=label,
-            fallback=fallback, maximum_age=_PRIVATE_PAPER_MINUTE_MAX_AGE_SECONDS,
+            fallback=paper_is_fallback, maximum_age=_PRIVATE_PAPER_MINUTE_MAX_AGE_SECONDS,
         )
         if paper.value_project is None:
             continue
+        if paper.source_kind and paper.source_kind.endswith(_AFTER_CLOSE_HOLD_SUFFIX):
+            paper = MeltedPoint(
+                paper.value_project,
+                paper.age_seconds,
+                paper.spread_relative,
+                paper.source_kind,
+                True,
+            )
         if preferred_base is None or preferred_base == policies[0][3]:
             physical_policy = policies[0]
             physical_trades = _rows(

@@ -1033,6 +1033,159 @@ class CoinRateEngineTests(unittest.TestCase):
         self.assertEqual(payload["melted_input"]["sample_count"], 0)
         self.assertEqual(payload["melted_input"]["underlying_source"], "PRIVATE_PAPER_TOMORROW_DAY_AFTER_BRIDGE")
 
+    def test_private_paper_minute_is_authoritative_only_on_live_same_settlement(self) -> None:
+        # Live same-settlement closed private normal-paper minutes produce HIGH/MEDIUM
+        # with narrower tolerance than fallback, while bridges, holds, raw offers,
+        # and public paper stay strictly LOW_PAPER_FALLBACK.
+        self.add(
+            "pm-tom-prev",
+            instrument="MELTED_GOLD_PRIVATE",
+            price=109_950_000,
+            unit="TOMAN_PER_MESGHAL_750",
+            at="2026-08-04T10:07:59Z",
+            settlement="TOMORROW",
+            form="PAPER_NORMAL",
+            event_type="QUOTE",
+            source_code="PRIVATE_GOLD_PAPER_MINUTE",
+        )
+        self.add(
+            "pm-tom",
+            instrument="MELTED_GOLD_PRIVATE",
+            price=110_000_000,
+            unit="TOMAN_PER_MESGHAL_750",
+            at="2026-08-04T10:08:59Z",
+            settlement="TOMORROW",
+            form="PAPER_NORMAL",
+            event_type="QUOTE",
+            source_code="PRIVATE_GOLD_PAPER_MINUTE",
+        )
+        self.add(
+            "pm-tod-prev",
+            instrument="MELTED_GOLD_PRIVATE",
+            price=109_450_000,
+            unit="TOMAN_PER_MESGHAL_750",
+            at="2026-08-04T10:01:59Z",
+            settlement="TODAY",
+            form="PAPER_NORMAL",
+            event_type="QUOTE",
+            source_code="PRIVATE_GOLD_PAPER_MINUTE",
+        )
+        self.add(
+            "pm-tod",
+            instrument="MELTED_GOLD_PRIVATE",
+            price=109_500_000,
+            unit="TOMAN_PER_MESGHAL_750",
+            at="2026-08-04T10:08:59Z",
+            settlement="TODAY",
+            form="PAPER_NORMAL",
+            event_type="QUOTE",
+            source_code="PRIVATE_GOLD_PAPER_MINUTE",
+        )
+        self.add(
+            "imam-tom-fresh",
+            instrument="COIN_IMAM",
+            price=255_000,
+            unit="PROJECT_THOUSAND_TOMAN",
+            at="2026-08-04T10:08:30Z",
+            settlement="TOMORROW",
+            form="PHYSICAL",
+            event_type="TRADE",
+        )
+        self.add(
+            "imam-cash-old",
+            instrument="COIN_IMAM",
+            price=253_800,
+            unit="PROJECT_THOUSAND_TOMAN",
+            at="2026-08-04T10:02:00Z",
+            settlement="CASH",
+            form="PHYSICAL",
+            event_type="TRADE",
+        )
+        self.connection.commit()
+
+        tom = self.rate_at("IMAM", "TOMORROW", at="2026-08-04T10:09:10Z")
+        cash = self.rate_at("IMAM", "CASH", at="2026-08-04T10:09:10Z")
+        self.assertEqual((tom.underlying_source, tom.confidence), ("PRIVATE_PAPER_TOMORROW", "HIGH"))
+        self.assertEqual((cash.underlying_source, cash.confidence), ("PRIVATE_PAPER_TODAY", "MEDIUM"))
+        self.assertLess(tom.upper_project_price - tom.lower_project_price, 4_000)
+
+        # Negative 1: cross-settlement bridge (PRIVATE_PAPER_TOMORROW_DAY_AFTER_BRIDGE) remains LOW_PAPER_FALLBACK
+        self.add(
+            "imam-dat-fresh",
+            instrument="COIN_IMAM",
+            price=256_000,
+            unit="PROJECT_THOUSAND_TOMAN",
+            at="2026-08-04T10:08:30Z",
+            settlement="DAY_AFTER_TOMORROW",
+            form="PHYSICAL",
+            event_type="TRADE",
+        )
+        self.connection.commit()
+        dat = next(
+            item
+            for item in build_coin_rate_estimates(
+                self.connection,
+                as_of_utc="2026-08-04T10:09:10Z",
+                settlements=("CASH", "TOMORROW", "DAY_AFTER_TOMORROW"),
+            )
+            if item.commodity_code == "IMAM" and item.settlement_term == "DAY_AFTER_TOMORROW"
+        )
+        self.assertEqual(dat.underlying_source, "PRIVATE_PAPER_TOMORROW_DAY_AFTER_BRIDGE")
+        self.assertEqual(dat.confidence, "LOW_PAPER_FALLBACK")
+
+        # Negative 2: after-close held minute remains LOW_PAPER_FALLBACK
+        self.add(
+            "pm-close",
+            instrument="MELTED_GOLD_PRIVATE",
+            price=110_100_000,
+            unit="TOMAN_PER_MESGHAL_750",
+            at="2026-08-04T18:28:59Z",
+            settlement="TOMORROW",
+            form="PAPER_NORMAL",
+            event_type="QUOTE",
+            source_code="PRIVATE_GOLD_PAPER_MINUTE",
+        )
+        self.add(
+            "imam-close",
+            instrument="COIN_IMAM",
+            price=255_100,
+            unit="PROJECT_THOUSAND_TOMAN",
+            at="2026-08-04T18:28:30Z",
+            settlement="TOMORROW",
+            form="PHYSICAL",
+            event_type="TRADE",
+        )
+        self.connection.commit()
+        held = self.rate_at("IMAM", "TOMORROW", at="2026-08-04T19:10:00Z")
+        self.assertTrue(held.underlying_source.endswith("_AFTER_CLOSE_HOLD"))
+        self.assertEqual(held.confidence, "LOW_PAPER_FALLBACK")
+
+        # Negative 3: raw un-aggregated PRIVATE_GOLD_CHANNEL paper offer stays LOW_PAPER_FALLBACK
+        self.add(
+            "raw-paper",
+            instrument="MELTED_GOLD_PRIVATE",
+            price=110_200_000,
+            unit="TOMAN_PER_MESGHAL_750",
+            at="2026-08-05T10:09:30Z",
+            settlement="TOMORROW",
+            form="PAPER_NORMAL",
+            event_type="OFFER",
+            source_code="PRIVATE_GOLD_CHANNEL",
+        )
+        self.add(
+            "imam-next",
+            instrument="COIN_IMAM",
+            price=255_500,
+            unit="PROJECT_THOUSAND_TOMAN",
+            at="2026-08-05T10:09:00Z",
+            settlement="TOMORROW",
+            form="PHYSICAL",
+            event_type="TRADE",
+        )
+        self.connection.commit()
+        raw_rate = self.rate_at("IMAM", "TOMORROW", at="2026-08-05T10:10:00Z")
+        self.assertEqual(raw_rate.confidence, "LOW_PAPER_FALLBACK")
+
 
 if __name__ == "__main__":
     unittest.main()

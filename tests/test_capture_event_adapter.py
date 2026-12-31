@@ -1260,5 +1260,78 @@ class CaptureEventAdapterTests(unittest.TestCase):
         self.assertEqual(old_state, 0)
         self.assertEqual(recent_state["quality_state"], "ELIGIBLE")
 
+    def test_private_paper_minute_closes_promptly_and_is_idempotent(self) -> None:
+        # Stage one raw normal-paper tomorrow melted offer inside 10:08.
+        self._stage_market(
+            market_event(
+                101,
+                source="MELTED_PRIMARY_FLOW",
+                text="110,300,000 فروش 5 تا فردایی",
+                message_id=101,
+                published="2026-08-24T10:08:20Z",
+                available="2026-08-24T10:08:21Z",
+            )
+        )
+        # Before minute close (10:08:50), no minute bar exists.
+        self._project(at="2026-08-24T10:08:50Z")
+        before = self.market.execute(
+            """
+            SELECT event_time_utc, available_at_utc, price_num, quality_state
+            FROM market_observations
+            WHERE source_code='PRIVATE_GOLD_PAPER_MINUTE' AND quality_state='ELIGIBLE'
+            """
+        ).fetchall()
+        self.assertEqual(before, [])
+
+        # Immediately after minute close (10:09:01) with NO new messages, bar closes promptly!
+        r_close = self._project(at="2026-08-24T10:09:01Z")
+        self.assertEqual(r_close.private_paper_minutes_refreshed, 1)
+        row1 = self.market.execute(
+            """
+            SELECT event_time_utc, available_at_utc, price_num
+            FROM market_observations
+            WHERE source_code='PRIVATE_GOLD_PAPER_MINUTE' AND quality_state='ELIGIBLE'
+            """
+        ).fetchone()
+        self.assertIsNotNone(row1)
+        self.assertEqual(row1["event_time_utc"], "2026-08-24T10:08:59Z")
+        self.assertEqual(row1["available_at_utc"], "2026-08-24T10:09:01Z")
+        self.assertAlmostEqual(float(row1["price_num"]), 110_300_000.0, delta=0.01)
+
+        # Re-running later (10:11:00) with no changes MUST NOT rewrite or bump available_at_utc!
+        r_noop = self._project(at="2026-08-24T10:11:00Z")
+        self.assertEqual(r_noop.private_paper_minutes_refreshed, 0)
+        row2 = self.market.execute(
+            """
+            SELECT event_time_utc, available_at_utc, price_num
+            FROM market_observations
+            WHERE source_code='PRIVATE_GOLD_PAPER_MINUTE' AND quality_state='ELIGIBLE'
+            """
+        ).fetchone()
+        self.assertEqual(row2["available_at_utc"], "2026-08-24T10:09:01Z")
+
+        # Genuine new late-arriving offer inside 10:08 MUST update the minute bar!
+        self._stage_market(
+            market_event(
+                102,
+                source="MELTED_PRIMARY_FLOW",
+                text="110,500,000 فروش 5 تا فردایی",
+                message_id=102,
+                published="2026-08-24T10:08:30Z",
+                available="2026-08-24T10:11:21Z",
+            )
+        )
+        r_edit = self._project(at="2026-08-24T10:11:22Z")
+        self.assertEqual(r_edit.private_paper_minutes_refreshed, 1)
+        row3 = self.market.execute(
+            """
+            SELECT available_at_utc, price_num
+            FROM market_observations
+            WHERE source_code='PRIVATE_GOLD_PAPER_MINUTE' AND quality_state='ELIGIBLE'
+            """
+        ).fetchone()
+        self.assertAlmostEqual(float(row3["price_num"]), 110_400_000.0, delta=0.01)
+        self.assertEqual(row3["available_at_utc"], "2026-08-24T10:11:22Z")
+
 if __name__ == "__main__":
     unittest.main()
