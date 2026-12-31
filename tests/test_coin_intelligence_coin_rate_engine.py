@@ -1186,6 +1186,113 @@ class CoinRateEngineTests(unittest.TestCase):
         raw_rate = self.rate_at("IMAM", "TOMORROW", at="2026-08-05T10:10:00Z")
         self.assertEqual(raw_rate.confidence, "LOW_PAPER_FALLBACK")
 
+    def test_phase3_calibrated_tolerances_tighten_liquid_while_preserving_shallow_and_shock_widening(self) -> None:
+        from core.market_intelligence.coin_rate_engine import MeltedPoint, _tolerance
+
+        live_pt = MeltedPoint(
+            value_project=110_000.0,
+            age_seconds=10.0,
+            spread_relative=0.0,
+            source_kind="PRIVATE_PAPER_TOMORROW",
+            fallback=False,
+        )
+        hold_pt = MeltedPoint(
+            value_project=110_000.0,
+            age_seconds=10.0,
+            spread_relative=0.0,
+            source_kind="PRIVATE_PAPER_TOMORROW_AFTER_CLOSE_HOLD",
+            fallback=True,
+        )
+
+        # Liquid IMAM live NORMAL tolerance is calibrated (< 35 bps/side, < 70 bps total).
+        n_lo, n_hi = _tolerance(
+            point=live_pt,
+            anchor_age=60.0,
+            regime="NORMAL",
+            structural_only=False,
+            herat_basis_relative=0.002,
+            herat_fallback=False,
+            commodity_code="IMAM",
+            settlement_term="TOMORROW",
+        )
+        self.assertEqual(n_lo, n_hi)
+        self.assertLess(n_lo + n_hi, 0.0070)
+
+        # Asymmetric UP / DOWN widening and symmetric VOLATILE widening remain active.
+        u_lo, u_hi = _tolerance(
+            point=live_pt, anchor_age=60.0, regime="UP", structural_only=False,
+            herat_basis_relative=0.002, commodity_code="IMAM", settlement_term="TOMORROW",
+        )
+        d_lo, d_hi = _tolerance(
+            point=live_pt, anchor_age=60.0, regime="DOWN", structural_only=False,
+            herat_basis_relative=0.002, commodity_code="IMAM", settlement_term="TOMORROW",
+        )
+        v_lo, v_hi = _tolerance(
+            point=live_pt, anchor_age=60.0, regime="VOLATILE", structural_only=False,
+            herat_basis_relative=0.002, commodity_code="IMAM", settlement_term="TOMORROW",
+        )
+        self.assertGreater(u_hi, u_lo)
+        self.assertGreater(d_lo, d_hi)
+        self.assertEqual(v_lo, v_hi)
+        self.assertGreater(v_lo, n_lo)
+
+        # After-close hold and news shock widening remain intact.
+        h_lo, h_hi = _tolerance(
+            point=hold_pt, anchor_age=60.0, regime="NORMAL", structural_only=False,
+            commodity_code="IMAM", settlement_term="TOMORROW",
+        )
+        self.assertGreater(h_lo, n_lo)
+        nw_lo, nw_hi = _tolerance(
+            point=live_pt, anchor_age=60.0, regime="NORMAL", structural_only=False,
+            herat_basis_relative=0.002, commodity_code="IMAM", settlement_term="TOMORROW",
+            news_extra_tolerance=0.003,
+        )
+        self.assertAlmostEqual(nw_lo - n_lo, 0.003, places=6)
+        self.assertAlmostEqual(nw_hi - n_hi, 0.003, places=6)
+
+        # Herat basis extra stays capped at <= 15 bps/side even at max basis.
+        hb_lo, _ = _tolerance(
+            point=live_pt, anchor_age=60.0, regime="NORMAL", structural_only=False,
+            herat_basis_relative=0.015, herat_fallback=True, commodity_code="IMAM", settlement_term="TOMORROW",
+        )
+        hb_zero, _ = _tolerance(
+            point=live_pt, anchor_age=60.0, regime="NORMAL", structural_only=False,
+            herat_basis_relative=None, commodity_code="IMAM", settlement_term="TOMORROW",
+        )
+        self.assertLessEqual(hb_lo - hb_zero, 0.0015 + 1e-9)
+
+        # Shallow ONE_GRAM retains wide protection (>= 700 bps total, > 5x IMAM).
+        og_lo, og_hi = _tolerance(
+            point=live_pt, anchor_age=60.0, regime="NORMAL", structural_only=False,
+            commodity_code="ONE_GRAM", settlement_term="TOMORROW",
+        )
+        self.assertGreaterEqual(og_lo + og_hi, 0.0700)
+        self.assertGreater(og_lo + og_hi, 5.0 * (n_lo + n_hi))
+
+        # End-to-end live IMAM TOMORROW width stays calibrated (< 1_750 thousand Toman).
+        self.add(
+            "p3-pm-prev", instrument="MELTED_GOLD_PRIVATE", price=109_950_000,
+            unit="TOMAN_PER_MESGHAL_750", at="2026-08-06T10:07:59Z",
+            settlement="TOMORROW", form="PAPER_NORMAL", event_type="QUOTE",
+            source_code="PRIVATE_GOLD_PAPER_MINUTE",
+        )
+        self.add(
+            "p3-pm", instrument="MELTED_GOLD_PRIVATE", price=110_000_000,
+            unit="TOMAN_PER_MESGHAL_750", at="2026-08-06T10:08:59Z",
+            settlement="TOMORROW", form="PAPER_NORMAL", event_type="QUOTE",
+            source_code="PRIVATE_GOLD_PAPER_MINUTE",
+        )
+        self.add(
+            "p3-imam", instrument="COIN_IMAM", price=255_000,
+            unit="PROJECT_THOUSAND_TOMAN", at="2026-08-06T10:08:30Z",
+            settlement="TOMORROW", form="PHYSICAL", event_type="TRADE",
+        )
+        self.connection.commit()
+        imam = self.rate_at("IMAM", "TOMORROW", at="2026-08-06T10:09:10Z")
+        self.assertLess(imam.lower_project_price, imam.estimated_project_price)
+        self.assertLess(imam.estimated_project_price, imam.upper_project_price)
+        self.assertLess(imam.upper_project_price - imam.lower_project_price, 1_750)
+
 
 if __name__ == "__main__":
     unittest.main()

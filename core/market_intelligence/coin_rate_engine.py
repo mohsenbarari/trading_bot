@@ -110,12 +110,12 @@ _CROSS_COIN_BETA: dict[str, float] = {
 }
 _CROSS_COIN_MAX_REL_ADJUSTMENT = 0.015
 _COIN_BASE_TOLERANCE: dict[str, float] = {
-    "IMAM": 0.0038,
-    "BAHAR": 0.0055,
-    "HALF_BAHAR": 0.0060,
-    "QUARTER_BAHAR": 0.0075,
-    "HALF_LOW_DATE": 0.0075,
-    "QUARTER_LOW_DATE": 0.0090,
+    "IMAM": 0.0026,
+    "BAHAR": 0.0038,
+    "HALF_BAHAR": 0.0044,
+    "QUARTER_BAHAR": 0.0058,
+    "HALF_LOW_DATE": 0.0060,
+    "QUARTER_LOW_DATE": 0.0075,
     "ONE_GRAM": 0.0350,
 }
 _LOW_SEVERITY_MAX_SCORE = 30
@@ -1184,9 +1184,9 @@ def _tolerance(
     if anchor_age is not None:
         base = coin_base
     elif structural_only:
-        base = max(0.006, coin_base)
+        base = max(0.005, coin_base)
     else:
-        base = max(0.011, coin_base)
+        base = max(0.010, coin_base)
     source_extra = min(0.004, point.spread_relative + (0.002 if point.fallback else 0.0))
     # A held closing quote is deliberately less precise than a live quote.
     # Widen both sides while the hard product guard independently remains
@@ -1200,15 +1200,15 @@ def _tolerance(
     raw_age_extra = max(0.0, (anchor_age or 0.0) - 300.0) / 43_200.0 * 0.003 * stale_mult
     age_extra = min(0.008, raw_age_extra)
     cash_stale_extra = (
-        0.0025
+        0.0020
         if settlement_term in {"CASH", "DAY_AFTER_TOMORROW"}
         and (anchor_age is None or anchor_age > cross_settlement_min_stale_seconds)
         else 0.0
     )
-    directional = 0.003 if regime in {"UP", "DOWN"} else 0.005 if regime == "VOLATILE" else 0.0
+    directional = 0.0018 if regime in {"UP", "DOWN"} else 0.0028 if regime == "VOLATILE" else 0.0
     herat_extra = 0.0
     if herat_basis_relative is not None:
-        herat_extra = min(0.003, abs(herat_basis_relative) * 0.25 + (0.001 if herat_fallback else 0.0))
+        herat_extra = min(0.0015, abs(herat_basis_relative) * 0.12 + (0.0004 if herat_fallback else 0.0))
     normal_cap = (0.055 if commodity_code == "ONE_GRAM" else 0.022) + news_cap_extra
     volatile_cap = (0.060 if commodity_code == "ONE_GRAM" else 0.024) + news_cap_extra
     lower = min(
