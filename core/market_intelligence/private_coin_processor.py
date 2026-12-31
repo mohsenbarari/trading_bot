@@ -59,6 +59,7 @@ from .external_quote_capture import (
 from .market_input_materializer import (
     INPUT_LEDGER_VERSION,
     materialize_input_snapshot,
+    prune_unreferenced_input_snapshots,
 )
 from .market_fact_projection import export_market_store_facts
 from .market_contracts import normalize_utc
@@ -647,6 +648,66 @@ def _corpus_connection(path: Path) -> sqlite3.Connection:
     return connection
 
 
+_SHADOW_PRUNABLE_EXTERNAL_SOURCES = (
+    "XAUUSD",
+    "WALLEX_PUBLIC_API",
+    "BINANCE_PAXG_PUBLIC_API",
+    "MELTED_AGGREGATE",
+    "MELTED_FLOW",
+    "USD_HERAT",
+    "PRIVATE_GOLD_PAPER_MINUTE",
+)
+
+
+def _prune_exported_shadow_observations(
+    connection: sqlite3.Connection,
+    *,
+    as_of_utc: str,
+    retention_days: int = 14,
+    batch_size: int = 5_000,
+) -> int:
+    """Prune old external/aggregate ticks already archived successfully in Postgres.
+
+    Coin groups (``GROUP_1``, ``GROUP_2``) and ``PRIVATE_GOLD_CHANNEL`` are
+    deliberately excluded so full group history and offer-parent lineage stay
+    intact in the processor's shadow Market Store.
+    """
+
+    has_ledger = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='market_fact_export_ledger'"
+    ).fetchone()
+    if has_ledger is None:
+        return 0
+    normalized = normalize_utc(as_of_utc, field_name="shadow_prune_as_of_utc")
+    cutoff = (
+        datetime.fromisoformat(normalized.replace("Z", "+00:00"))
+        - timedelta(days=max(7, int(retention_days)))
+    ).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    placeholders = ",".join("?" for _ in _SHADOW_PRUNABLE_EXTERNAL_SOURCES)
+    cursor = connection.execute(
+        f"""
+        DELETE FROM market_observations
+        WHERE id IN (
+            SELECT o.id
+            FROM market_observations o
+            WHERE o.source_code IN ({placeholders})
+              AND o.event_time_utc < ?
+              AND EXISTS (
+                  SELECT 1
+                  FROM market_fact_export_ledger l
+                  WHERE l.event_key = o.event_key
+                    AND l.status = 'SUCCESS'
+                    AND l.observation_inserted_at_utc = o.inserted_at_utc
+              )
+            ORDER BY o.event_time_utc ASC
+            LIMIT ?
+        )
+        """,
+        (*_SHADOW_PRUNABLE_EXTERNAL_SOURCES, cutoff, max(1, int(batch_size))),
+    )
+    return max(0, int(cursor.rowcount or 0))
+
+
 def _purge_temporary_public_melted(
     market: sqlite3.Connection,
     *,
@@ -896,6 +957,26 @@ def process_coin_spool_cycle(
             if run_expensive_maintenance
             else 0
         )
+        pruned_input_snapshots = (
+            prune_unreferenced_input_snapshots(
+                market,
+                as_of_utc=now,
+                retention_days=3,
+                batch_size=5_000,
+            )
+            if run_expensive_maintenance
+            else 0
+        )
+        pruned_exported_observations = (
+            _prune_exported_shadow_observations(
+                market,
+                as_of_utc=now,
+                retention_days=14,
+                batch_size=5_000,
+            )
+            if run_expensive_maintenance
+            else 0
+        )
         input_snapshot = materialize_input_snapshot(market, as_of_utc=now)
         outcome_counts = {
             str(row["status"]): int(row["total"])
@@ -1013,6 +1094,8 @@ def process_coin_spool_cycle(
         "private_trade_messages_ambiguous": projection.private_trade_messages_ambiguous,
         "private_trade_outcomes": outcome_counts,
         "temporary_public_melted_facts_purged": temporary_public_melted_purged,
+        "pruned_input_snapshots": pruned_input_snapshots,
+        "pruned_exported_shadow_observations": pruned_exported_observations,
         "input_snapshot_hash": input_snapshot.hash_hex,
         "input_snapshot_inserted": input_snapshot.inserted,
         "input_component_count": len(input_snapshot.components),

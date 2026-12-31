@@ -10,15 +10,17 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import json
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import event, inspect as sa_inspect, select
 from sqlalchemy.orm import Session
 
 from core.offer_settlement import settlement_type_to_market_term
-from models.coin_intelligence_market_outbox import CoinIntelligenceMarketOutbox
-from models.offer import Offer, OfferStatus
-from models.trade import Trade, TradeStatus, TradeType
+
+if TYPE_CHECKING:
+    from models.coin_intelligence_market_outbox import CoinIntelligenceMarketOutbox
+    from models.offer import Offer, OfferStatus
+    from models.trade import Trade, TradeStatus, TradeType
 
 
 _REGISTERED = False
@@ -53,6 +55,8 @@ def _version(value: object) -> int:
 
 
 def _offer_event_kind(value: Offer, *, is_new: bool) -> str | None:
+    from models.offer import OfferStatus
+
     if is_new:
         return "OFFER_OPENED"
     state = sa_inspect(value)
@@ -71,6 +75,8 @@ def _offer_event_kind(value: Offer, *, is_new: bool) -> str | None:
 
 
 def _trade_became_completed(value: Trade, *, is_new: bool) -> bool:
+    from models.trade import TradeStatus
+
     if _enum(value.status) != TradeStatus.COMPLETED.value:
         return False
     if is_new:
@@ -106,6 +112,8 @@ def _offer_payload(value: Offer) -> dict[str, object]:
 
 
 def _trade_payload(value: Trade) -> dict[str, object]:
+    from models.trade import TradeType
+
     responder_side = _enum(value.trade_type)
     # TradeType is expressed from the responder's point of view.  Market side
     # is therefore its inverse and agrees with the originating offer's side.
@@ -144,6 +152,8 @@ def _append_outbox(
     occurred_at_utc: datetime,
     payload: dict[str, object],
 ) -> None:
+    from models.coin_intelligence_market_outbox import CoinIntelligenceMarketOutbox
+
     key = _outbox_key(
         "coin-intelligence-product-outbox-v1",
         subject_kind,
@@ -185,6 +195,9 @@ def _capture_after_flush(session: Session, _context: object) -> None:
 
     if session.info.get(_PENDING_KEY):
         return
+    from models.offer import Offer
+    from models.trade import Trade
+
     session.info[_PENDING_KEY] = True
     try:
         new = set(session.new)

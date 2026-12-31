@@ -2906,6 +2906,57 @@ class EstimatorTests(unittest.TestCase):
             self.assertIn("خرید · پس‌فردایی", rendered)
             self.assertIn("نیازمند بررسی", rendered)
 
+    def test_select_melted_average_rejects_100x_truncated_physical_and_accepts_valid(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            market_path = Path(tmp) / "market.sqlite3"
+            make_market_db(market_path)
+            conn = sqlite3.connect(market_path)
+            conn.row_factory = sqlite3.Row
+            conn.execute("DELETE FROM price_events")
+            conn.executemany(
+                """
+                INSERT INTO price_events(
+                    instrument, market_label, settlement_term, trade_form,
+                    event_type, side, quantity_num, price_num, event_time_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    # 100x truncated physical quote in direct window AND 4d bridge range
+                    ("MELTED_GOLD", "آبشده نقدی", "UNKNOWN", "PHYSICAL", "QUOTE", "UNKNOWN", None, 1_089_501, "2026-12-31T07:30:02Z"),
+                    ("MELTED_GOLD", "آبشده حواله", "UNKNOWN", "PAPER", "QUOTE", "UNKNOWN", None, 110_200_000, "2026-12-31T07:30:10Z"),
+                    ("MELTED_GOLD", "آبشده حواله", "UNKNOWN", "PAPER", "QUOTE", "UNKNOWN", None, 110_250_000, "2026-12-31T07:30:20Z"),
+                ],
+            )
+            conn.commit()
+            res_fallback = select_melted_average(
+                conn,
+                "CASH",
+                datetime(2026, 12, 31, 7, 30, 30, tzinfo=timezone.utc),
+            )
+            self.assertEqual(res_fallback["status"], "OBSERVED")
+            self.assertGreater(float(res_fallback["average_price"]), 100_000_000.0)
+            self.assertEqual(res_fallback["selected_market_label"], "آبشده حواله")
+
+            # Normal valid physical melted quote still wins directly.
+            conn.execute(
+                """
+                INSERT INTO price_events(
+                    instrument, market_label, settlement_term, trade_form,
+                    event_type, side, quantity_num, price_num, event_time_utc
+                ) VALUES ('MELTED_GOLD','آبشده نقدی','TODAY','PHYSICAL','QUOTE','UNKNOWN',NULL,109500000,'2026-12-31T07:30:25Z')
+                """
+            )
+            conn.commit()
+            res_valid = select_melted_average(
+                conn,
+                "CASH",
+                datetime(2026, 12, 31, 7, 30, 30, tzinfo=timezone.utc),
+            )
+            self.assertEqual(res_valid["status"], "OBSERVED")
+            self.assertEqual(res_valid["selected_market_label"], "آبشده نقدی")
+            self.assertAlmostEqual(float(res_valid["average_price"]), 109_500_000.0)
+            conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -35,6 +35,8 @@ CREATE TABLE IF NOT EXISTS input_snapshots (
   selection_method TEXT NOT NULL,
   payload_json TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS input_snapshots_created_at_idx
+  ON input_snapshots(created_at_utc);
 CREATE TABLE IF NOT EXISTS input_snapshot_components (
   input_snapshot_hash BLOB NOT NULL
     REFERENCES input_snapshots(input_snapshot_hash) ON DELETE CASCADE,
@@ -569,6 +571,61 @@ def record_inference_use(
     return bool(result.rowcount)
 
 
+def prune_unreferenced_input_snapshots(
+    connection: sqlite3.Connection,
+    *,
+    as_of_utc: datetime | str,
+    retention_days: int = 3,
+    batch_size: int = 5_000,
+) -> int:
+    """Delete old unreferenced input snapshots and their components safely.
+
+    Snapshots referenced by ``inference_input_uses`` are preserved regardless of
+    age.  Components are deleted explicitly so cleanup does not depend on
+    ``PRAGMA foreign_keys=ON``.
+    """
+
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS input_snapshots_created_at_idx "
+        "ON input_snapshots(created_at_utc)"
+    )
+    end = _utc(as_of_utc, field="input_snapshot_prune_as_of_utc")
+    cutoff = _stamp(end - timedelta(days=max(1, int(retention_days))))
+    limit = max(1, int(batch_size))
+    rows = connection.execute(
+        """
+        SELECT s.input_snapshot_hash
+        FROM input_snapshots s
+        WHERE s.created_at_utc < ?
+          AND NOT EXISTS (
+              SELECT 1 FROM inference_input_uses u
+              WHERE u.input_snapshot_hash = s.input_snapshot_hash
+          )
+        ORDER BY s.created_at_utc ASC
+        LIMIT ?
+        """,
+        (cutoff, limit),
+    ).fetchall()
+    if not rows:
+        return 0
+    hashes = [bytes(row[0]) for row in rows]
+    deleted = 0
+    chunk_size = 500
+    for start in range(0, len(hashes), chunk_size):
+        chunk = hashes[start : start + chunk_size]
+        placeholders = ",".join("?" for _ in chunk)
+        connection.execute(
+            f"DELETE FROM input_snapshot_components WHERE input_snapshot_hash IN ({placeholders})",
+            chunk,
+        )
+        cursor = connection.execute(
+            f"DELETE FROM input_snapshots WHERE input_snapshot_hash IN ({placeholders})",
+            chunk,
+        )
+        deleted += max(0, int(cursor.rowcount or 0))
+    return deleted
+
+
 __all__ = [
     "INPUT_LEDGER_VERSION",
     "InputComponent",
@@ -577,5 +634,6 @@ __all__ = [
     "build_input_components",
     "initialize_input_ledger",
     "materialize_input_snapshot",
+    "prune_unreferenced_input_snapshots",
     "record_inference_use",
 ]

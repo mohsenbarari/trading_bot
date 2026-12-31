@@ -76,6 +76,10 @@ _CLUSTER_EXTENDED_WINDOW_SECONDS = 2 * 60 * 60
 _OFFER_OUTLIER_MAX_DEVIATION = 0.025
 _EXTENDED_OFFER_OUTLIER_MAX_DEVIATION = 0.035
 _TRADE_OUTLIER_MAX_DEVIATION = 0.045
+_TIGHT_OFFER_CONSENSUS_WINDOW_SECONDS = 5 * 60
+_TIGHT_OFFER_CONSENSUS_MIN_INLIERS = 5
+_TIGHT_OFFER_CONSENSUS_INLIER_REL = 0.012
+_TIGHT_OFFER_CONSENSUS_TRADE_MAX_DEVIATION = 0.025
 _ACTIVE_BOOK_HALF_LIFE_SECONDS = 150.0
 _RECENT_TRADE_HALF_LIFE_SECONDS = 120.0
 _ONE_SIDED_HALF_SPREAD_REL = 0.0007
@@ -887,6 +891,38 @@ class _EngineQueryCache:
         return val
 
 
+def _is_trade_outlier_against_tight_5m_offers(
+    candidate: _ImpliedAnchorCandidate,
+    all_candidates: list[_ImpliedAnchorCandidate],
+) -> bool:
+    """Reject a lone trade diverging >2.5% from >=5 tight causal 5m offers."""
+    if candidate.event_type != "TRADE":
+        return False
+    offers_5m = [
+        o.implied_price
+        for o in all_candidates
+        if o.event_type != "TRADE"
+        and 0.0
+        <= (candidate.anchor_time - o.anchor_time).total_seconds()
+        <= _TIGHT_OFFER_CONSENSUS_WINDOW_SECONDS
+    ]
+    if len(offers_5m) < _TIGHT_OFFER_CONSENSUS_MIN_INLIERS:
+        return False
+    med_5m = float(median(offers_5m))
+    if med_5m <= 0:
+        return False
+    inliers = sum(
+        1
+        for p in offers_5m
+        if abs(p - med_5m) / med_5m <= _TIGHT_OFFER_CONSENSUS_INLIER_REL
+    )
+    return (
+        inliers >= _TIGHT_OFFER_CONSENSUS_MIN_INLIERS
+        and abs(candidate.implied_price - med_5m) / med_5m
+        > _TIGHT_OFFER_CONSENSUS_TRADE_MAX_DEVIATION
+    )
+
+
 def _filter_consensus_outliers(
     candidates: list[_ImpliedAnchorCandidate],
     *,
@@ -909,6 +945,7 @@ def _filter_consensus_outliers(
             for c in cluster_30m
             if abs(c.implied_price - center) / center <= offer_max_deviation
         )
+        enforce_tight_5m = trade_max_deviation <= _TRADE_OUTLIER_MAX_DEVIATION
         filtered = [
             c
             for c in candidates
@@ -919,6 +956,10 @@ def _filter_consensus_outliers(
                     and (
                         inliers_30m < 3
                         or abs(c.implied_price - center) / center <= trade_max_deviation
+                    )
+                    and not (
+                        enforce_tight_5m
+                        and _is_trade_outlier_against_tight_5m_offers(c, cluster_30m)
                     )
                 )
                 or (

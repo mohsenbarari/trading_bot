@@ -258,6 +258,44 @@ class ParserTests(unittest.TestCase):
         )
         self.assertEqual(events, [])
 
+    def test_abshdh_rejects_100x_truncated_melted_gold_in_multiline_post(self) -> None:
+        events = parse_message(
+            "abshdh",
+            """
+            🔹لیست تمامی نرخ‌ها تا این لحظه
+            🔻#آبشده‌نقدی حاضر: 1,089,501
+            🔺#آبشده‌امروزی: 108,750,000
+            🔻#آبشده‌حواله‌فردا: 110,200,000
+            """,
+        )
+
+        self.assertEqual(len(events), 2)
+        self.assertTrue(all(e.price >= Decimal("20000000") for e in events))
+        self.assertNotIn("آبشده نقدی", [e.market_label for e in events])
+        self.assertIn("آبشده امروزی", [e.market_label for e in events])
+
+    def test_abshdh_same_message_ratio_rejects_relative_outlier_melted(self) -> None:
+        events = parse_message(
+            "abshdh",
+            """
+            🔻#آبشده‌نقدی حاضر: 25,000,000
+            🔺#آبشده‌امروزی: 108,750,000
+            """,
+        )
+
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].market_label, "آبشده امروزی")
+        self.assertEqual(events[0].price, Decimal("108750000"))
+
+    def test_naghdp_rejects_dropped_digit_melted_and_keeps_valid(self) -> None:
+        self.assertEqual(
+            parse_message("NaghdP", "10,400,000☀️امروز🔴فروش\nگرم: 2,400,849"),
+            [],
+        )
+        valid = parse_message("NaghdP", "108,750,000☀️امروز🔴فروش\nگرم: 25,100,000")
+        self.assertEqual(len(valid), 1)
+        self.assertEqual(valid[0].price, Decimal("108750000"))
+
     def test_dollar_market_summary_is_ignored(self) -> None:
         text = "شروع معاملات 189,300\nسقف معاملات 189,400\nآخرین معامله 187,000"
         self.assertTrue(should_ignore_message("ToofanHarirodOfficial", text))

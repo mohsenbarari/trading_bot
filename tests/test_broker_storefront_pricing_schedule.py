@@ -1346,6 +1346,8 @@ class FeedBuilderTests(unittest.TestCase):
                 "underlying_age_seconds",
                 "confidence",
                 "method",
+                "news_ctx_applied",
+                "news_ctx_flags",
             },
         )
         forbidden = (

@@ -207,6 +207,9 @@ FLOW_TOLERANCE_EXPANSION_MAX = 0.75
 GROUP_ANCHOR_WINDOW_SECONDS = OFFER_LIVE_SECONDS
 HISTORICAL_GROUP_MAXIMUM_RELATIVE_DEVIATION = 0.05
 MARKET_FORM_POLICY_VERSION = "EXPLICIT_CASH_MARKET_FORMS_V3"
+MIN_VALID_MELTED_GOLD_TOMAN = 20_000_000.0
+PHYSICAL_PAPER_BRIDGE_RATIO_MIN = 0.85
+PHYSICAL_PAPER_BRIDGE_RATIO_MAX = 1.15
 ACCOUNT1_PHYSICAL_TODAY_LABEL = "آبشده کانال جدید نقد حاضر"
 ACCOUNT1_PHYSICAL_TOMORROW_LABEL = "آبشده کانال جدید فیزیکی فردا"
 ACCOUNT1_PAPER_NORMAL_LABEL = "آبشده کانال جدید کاغذی عادی"
@@ -525,6 +528,7 @@ def average_market_value(
     settlement_term: str | None = None,
     trade_form: str | None = None,
     event_type: str | None = None,
+    min_price: float | None = None,
 ) -> dict[str, Any]:
     start = end - timedelta(seconds=seconds)
     clauses = ["event_time_utc > ?", "event_time_utc <= ?"]
@@ -539,6 +543,9 @@ def average_market_value(
         if value is not None:
             clauses.append(f"{column} = ?")
             parameters.append(value)
+    if min_price is not None:
+        clauses.append("price_num >= ?")
+        parameters.append(float(min_price))
     row = connection.execute(
         f"""
         SELECT AVG(price_num) AS average_price,
@@ -627,6 +634,7 @@ def latest_individual_market_value(
     market_label: str,
     trade_form: str,
     seconds: int = WINDOW_SECONDS,
+    min_price: float | None = None,
 ) -> dict[str, Any]:
     """Return one direct physical quote, never an arithmetic average.
 
@@ -635,17 +643,22 @@ def latest_individual_market_value(
     within the active window; otherwise the most recent offer is used.
     """
     start = end - timedelta(seconds=seconds)
+    price_clause = "AND price_num >= ?" if min_price is not None else ""
+    params: list[Any] = [iso_utc(start), iso_utc(end), instrument, market_label, trade_form]
+    if min_price is not None:
+        params.append(float(min_price))
     row = connection.execute(
-        """
+        f"""
         SELECT price_num, event_time_utc, event_type
         FROM price_events
         WHERE event_time_utc > ? AND event_time_utc <= ?
           AND instrument = ? AND market_label = ? AND trade_form = ?
+          {price_clause}
         ORDER BY CASE event_type WHEN 'TRADE' THEN 0 ELSE 1 END,
                  event_time_utc DESC, id DESC
         LIMIT 1
         """,
-        (iso_utc(start), iso_utc(end), instrument, market_label, trade_form),
+        params,
     ).fetchone()
     if row is None:
         return {
@@ -711,10 +724,10 @@ def latest_melted_events_by_type(
         FROM price_events
         WHERE instrument = 'MELTED_GOLD'
           AND event_time_utc > ? AND event_time_utc <= ?
-          AND price_num IS NOT NULL AND price_num > 0
+          AND price_num IS NOT NULL AND price_num >= ?
         ORDER BY event_time_utc, id
         """,
-        (iso_utc(start), iso_utc(end)),
+        (iso_utc(start), iso_utc(end), MIN_VALID_MELTED_GOLD_TOMAN),
     ).fetchall()
     by_bucket: dict[tuple[str, str, str, str, str, int], sqlite3.Row] = {}
     for row in rows:
@@ -1510,6 +1523,7 @@ def select_melted_average(
                 instrument="MELTED_GOLD",
                 market_label=str(label),
                 trade_form=str(trade_form),
+                min_price=MIN_VALID_MELTED_GOLD_TOMAN,
             )
         else:
             value = average_market_value(
@@ -1519,6 +1533,7 @@ def select_melted_average(
                 instrument="MELTED_GOLD",
                 market_label=str(label),
                 trade_form=str(trade_form),
+                min_price=MIN_VALID_MELTED_GOLD_TOMAN,
             )
         if value["status"] == "OBSERVED":
             value["selection"] = str(selection)
@@ -1541,6 +1556,7 @@ def select_melted_average(
                 instrument="MELTED_GOLD",
                 market_label=label,
                 trade_form="PAPER",
+                min_price=MIN_VALID_MELTED_GOLD_TOMAN,
             )
             if candidate["status"] == "OBSERVED":
                 current_paper = (label, candidate)
@@ -1552,11 +1568,16 @@ def select_melted_average(
             WHERE instrument='MELTED_GOLD'
               AND trade_form='PHYSICAL'
               AND market_label IN ('آبشده نقدی', 'آبشده رسمی')
+              AND price_num >= ?
               AND event_time_utc <= ? AND event_time_utc >= ?
             ORDER BY event_time_utc DESC
             LIMIT 1
             """,
-            (iso_utc(end), iso_utc(end - timedelta(days=4))),
+            (
+                MIN_VALID_MELTED_GOLD_TOMAN,
+                iso_utc(end),
+                iso_utc(end - timedelta(days=4)),
+            ),
         ).fetchone()
         if current_paper is not None and base is not None:
             paper_label, paper_now = current_paper
@@ -1568,10 +1589,14 @@ def select_melted_average(
                 instrument="MELTED_GOLD",
                 market_label=paper_label,
                 trade_form="PAPER",
+                min_price=MIN_VALID_MELTED_GOLD_TOMAN,
             )
             if (
                 paper_then["status"] == "OBSERVED"
                 and float(paper_then["average_price"]) > 0
+                and PHYSICAL_PAPER_BRIDGE_RATIO_MIN
+                <= (float(base["price_num"]) / float(paper_then["average_price"]))
+                <= PHYSICAL_PAPER_BRIDGE_RATIO_MAX
             ):
                 bridged = float(base["price_num"]) * (
                     float(paper_now["average_price"])

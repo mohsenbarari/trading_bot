@@ -7,6 +7,9 @@ from .models import PriceEvent
 
 
 PARSER_VERSION = "rules-v6-independent-form-settlement"
+_MIN_MELTED_GOLD_TOMAN = Decimal("20000000")
+_MIN_GOLD_COIN_TOMAN = Decimal("10000000")
+_SAME_MESSAGE_MELTED_MIN_RATIO = Decimal("0.50")
 
 _DIGIT_TRANSLATION = str.maketrans(
     "۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩",
@@ -105,7 +108,7 @@ def parse_abshdh(text: str) -> list[PriceEvent]:
         if _largest_price(price_line) is None and index + 1 < len(lines):
             price_line = lines[index + 1]
         price = _largest_price(price_line)
-        if price is None:
+        if price is None or price < _MIN_MELTED_GOLD_TOMAN:
             continue
         events.append(
             PriceEvent(
@@ -133,6 +136,8 @@ def parse_abshdh(text: str) -> list[PriceEvent]:
             compact,
         )
         if melted_match:
+            if price < _MIN_MELTED_GOLD_TOMAN:
+                continue
             subtype = melted_match.group(1) or "نامشخص"
             # Melted-gold domain rule: only explicit cash/official quotes are
             # physical cash. Every other subtype is a paper market quote.
@@ -162,6 +167,8 @@ def parse_abshdh(text: str) -> list[PriceEvent]:
 
         coin_match = re.search(r"#\s*سکه\s*(نقدی|حواله)?", compact)
         if coin_match:
+            if price < _MIN_GOLD_COIN_TOMAN:
+                continue
             subtype = coin_match.group(1) or "نامشخص"
             event_type, side = _event_kind_and_side(compact)
             events.append(
@@ -199,6 +206,19 @@ def parse_abshdh(text: str) -> list[PriceEvent]:
             )
             continue
 
+    max_melted = max(
+        (event.price for event in events if event.instrument == "MELTED_GOLD"),
+        default=None,
+    )
+    if max_melted is not None and max_melted >= _MIN_MELTED_GOLD_TOMAN:
+        min_same_message_melted = max_melted * _SAME_MESSAGE_MELTED_MIN_RATIO
+        events = [
+            event
+            for event in events
+            if event.instrument != "MELTED_GOLD"
+            or event.price >= min_same_message_melted
+        ]
+
     return events
 
 
@@ -207,7 +227,7 @@ def parse_naghdp(text: str) -> list[PriceEvent]:
     normalized = normalize_text(text)
     first_line = normalized.splitlines()[0] if normalized else ""
     price = _largest_price(first_line)
-    if price is None:
+    if price is None or price < _MIN_MELTED_GOLD_TOMAN:
         return []
 
     if "امروز" in first_line:

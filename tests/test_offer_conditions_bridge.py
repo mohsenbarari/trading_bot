@@ -287,6 +287,14 @@ class OfferConditionsBridgeTests(unittest.TestCase):
                 )
             ),
         ), patch(
+            "core.services.trade_service.get_trading_settings",
+            return_value=SimpleNamespace(
+                lot_min_size=1,
+                lot_max_count=3,
+                offer_min_quantity=1,
+                offer_max_quantity=1000,
+            ),
+        ), patch(
             "api.routers.shieldtrade_bridge.configured_telegram_delivery_producer_mode",
             return_value=TelegramDeliveryRuntimeMode.LEGACY,
         ), patch(
