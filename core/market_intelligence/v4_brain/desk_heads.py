@@ -327,6 +327,11 @@ class V4DeskHeadCombiner:
         if self.method == "STRUCTURAL_BLEND":
             if k == 4:
                 scale = max(1.0, float(np.mean(np.abs(yf))))
+                # Causal train-fold IC gate on XAU (col 1): drop noisy/inverted XAU leg
+                # while keeping HERAT (0) and BUBBLE (2) ungated to preserve additive parity.
+                xau_active = _spearman_rank_corr(Pf[:, 1], yf) > 0.02
+                xau_prior = 0.85 if xau_active else 0.0
+                xau_bounds = (0.0, 1.25) if xau_active else (0.0, 0.0)
 
                 def obj_sb(theta: np.ndarray) -> float:
                     w_hr, w_x, w_bb, alpha = theta
@@ -334,21 +339,28 @@ class V4DeskHeadCombiner:
                     pred_i = alpha * p1 + (1.0 - alpha) * Pf[:, 3]
                     res_n = (yf - pred_i) / scale
                     loss = float(np.mean(_huber_loss(res_n, delta=1.5)))
-                    reg = 0.015 * ((w_hr - 0.85) ** 2 + (w_x - 0.85) ** 2 + (w_bb - 0.85) ** 2) + 0.02 * ((alpha - 0.50) ** 2)
+                    reg = (
+                        0.015 * ((w_hr - 0.85) ** 2 + (w_x - xau_prior) ** 2 + (w_bb - 0.85) ** 2)
+                        + 0.02 * ((alpha - 0.50) ** 2)
+                    )
                     return loss + reg
 
                 opt = minimize(
                     obj_sb,
-                    x0=np.array([0.85, 0.85, 0.85, 0.50], dtype=np.float64),
+                    x0=np.array([0.85, xau_prior, 0.85, 0.50], dtype=np.float64),
                     method="L-BFGS-B",
-                    bounds=[(0.0, 1.25), (0.0, 1.25), (0.0, 1.25), (0.15, 0.85)],
+                    bounds=[(0.0, 1.25), xau_bounds, (0.0, 1.25), (0.15, 0.85)],
                 )
-                w_hr, w_x, w_bb, alpha = opt.x if (opt.success and np.all(np.isfinite(opt.x))) else (0.85, 0.85, 0.85, 0.50)
+                w_hr, w_x, w_bb, alpha = (
+                    opt.x if (opt.success and np.all(np.isfinite(opt.x))) else (0.85, xau_prior, 0.85, 0.50)
+                )
+                if not xau_active:
+                    w_x = 0.0
                 self._structural_alpha = float(alpha)
                 self.weights = np.array(
                     [alpha * w_hr, alpha * w_x, alpha * w_bb, 1.0 - alpha], dtype=np.float64
                 )
-                self._active_mask = np.ones(4, dtype=bool)
+                self._active_mask = np.array([True, xau_active, True, True], dtype=bool)
             else:
                 self.weights, self._active_mask = fit_nonneg_convex_weights(
                     Pf, yf, l2_to_uniform=0.01, return_active_mask=True

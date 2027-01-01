@@ -3841,6 +3841,56 @@ def test_v41_stabilization_news_advisory_only_default_vs_opt_in_mask(tmp_path: P
         assert bw_opt > bw_base * 1.45, f"h={h_s}: expected ~1.6x widening, got {bw_opt:.2f} vs {bw_base:.2f}"
 
 
+def test_v41_alpha_phase1_structural_blend_xau_ic_gate_and_hybrid_master_methods() -> None:
+    """Paired anti-pendulum test for Alpha Lab Phase 1 (causal XAU IC gate + hybrid Master methods)."""
+    from core.market_intelligence.v4_brain.desk_heads import V4DeskHeadCombiner
+    from core.market_intelligence.v4_brain.v4_trainer import LOCKED_MASTER_METHODS
+
+    assert LOCKED_MASTER_METHODS == {
+        30: "STRUCTURAL_BLEND",
+        60: "STRUCTURAL_BLEND",
+        120: "CONVEX_NONNEG",
+        240: "CONVEX_NONNEG",
+    }
+
+    rng = np.random.default_rng(2027)
+    n = 360
+
+    # Extreme A: uninformative/inverted XAU leg (IC <= 0.02) -> XAU strictly gated to 0.0 (value & logit)
+    p_hr_a = rng.normal(0.0, 10.0, size=n)
+    p_x_bad = -0.8 * p_hr_a + rng.normal(0.0, 12.0, size=n)
+    p_bb_a = rng.normal(0.0, 10.0, size=n)
+    p_ap_a = 0.7 * (p_hr_a + p_bb_a) + rng.normal(0.0, 5.0, size=n)
+    y_a = 0.5 * (p_hr_a + p_bb_a) + 0.5 * p_ap_a + rng.normal(0.0, 2.5, size=n)
+    P_a = np.column_stack([p_hr_a, p_x_bad, p_bb_a, p_ap_a])
+    Pb_a = np.clip(0.5 + P_a / 40.0, 0.05, 0.95)
+    sb_a = V4DeskHeadCombiner(method="STRUCTURAL_BLEND").fit(P_a, Pb_a, y_a)
+    assert sb_a.weights is not None and sb_a._active_mask is not None and sb_a._logit_w is not None
+    assert float(sb_a.weights[1]) == 0.0
+    assert bool(sb_a._active_mask[1]) is False
+    assert float(sb_a._logit_w[1]) == 0.0
+    assert float(sb_a.weights[0]) > 0.10
+    assert float(sb_a.weights[2]) > 0.10
+    assert float(sb_a.weights[3]) > 0.10
+
+    # Extreme B: positively informative XAU leg (IC > 0.02) + negatively-correlated Bubble parity leg
+    p0 = rng.normal(0.0, 12.0, size=n)
+    p1 = rng.normal(0.0, 12.0, size=n)
+    p2 = -0.60 * (p0 + p1) + rng.normal(0.0, 6.0, size=n)
+    p3 = (p0 + p1 + p2) + rng.normal(0.0, 3.0, size=n)
+    y_b = 0.5 * (p0 + p1 + p2) + 0.5 * p3 + rng.normal(0.0, 2.0, size=n)
+    P_b = np.column_stack([p0, p1, p2, p3])
+    Pb_b = np.clip(0.5 + P_b / 40.0, 0.05, 0.95)
+    sb_b = V4DeskHeadCombiner(method="STRUCTURAL_BLEND").fit(P_b, Pb_b, y_b)
+    assert sb_b.weights is not None and sb_b._active_mask is not None and sb_b._logit_w is not None
+    assert float(sb_b.weights[1]) > 0.15
+    assert bool(sb_b._active_mask[1]) is True
+    assert float(sb_b._logit_w[1]) > 0.0
+    assert float(sb_b.weights[2]) > 0.15
+    assert float(np.sum(sb_b.weights)) > 1.2
+
+
+
 
 
 

@@ -66,12 +66,14 @@ LOCKED_HEAD_METHODS: dict[str, dict[int, str]] = {
     "ABSHODEH_PRICE": {30: "CONVEX_NONNEG", 60: "CONVEX_NONNEG", 120: "CONVEX_NONNEG", 240: "CONVEX_NONNEG"},
 }
 
-# Additive gold-parity Master combiner (never crushes r_H + r_X + Δlog_B under sum(w)=1!)
+# Hybrid Master combiner (Alpha Lab Phase 1, 2027-01-01):
+# - 30/60m: additive STRUCTURAL_BLEND (with causal XAU IC-gate > 0.02) preserves Bubble parity.
+# - 120/240m: IC-gated CONVEX_NONNEG drops decaying Bubble/negative XAU legs onto HERAT + ABPRICE.
 LOCKED_MASTER_METHODS: dict[int, str] = {
     30: "STRUCTURAL_BLEND",
     60: "STRUCTURAL_BLEND",
-    120: "STRUCTURAL_BLEND",
-    240: "STRUCTURAL_BLEND",
+    120: "CONVEX_NONNEG",
+    240: "CONVEX_NONNEG",
 }
 
 POD_SPECS: dict[str, list[tuple[str, str, str, int | None]]] = {
