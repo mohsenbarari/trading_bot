@@ -3322,6 +3322,300 @@ class NewsIntelPhase0AFiveStageTests(unittest.TestCase):
             self.assertIn("خبرگزاری Reuters", sent[0])
             self.assertNotIn("rss_gnews_", sent[0])
 
+    def test_curated_sources_auctions_and_4layer_corroboration_gate(self) -> None:
+        from core.market_intelligence import news_intel as ni
+        from core.market_intelligence.news_intel import (
+            NewsIntelStore,
+            RawNewsCandidate,
+            is_cluster_corroborated,
+            is_cluster_eligible_for_llm,
+            score_relevance_and_filter,
+        )
+        from core.market_intelligence.news_telegram_publisher import (
+            CORROBORATION_MAX_WAIT_SEC,
+            classify_telegram_delivery_mode,
+            publish_pending_telegram_alerts,
+        )
+
+        # 1) Curated NEWS_SOURCES: 6 Iranian agency RSS feeds removed; Telegram, CBI & global kept
+        src_ids = {s.source_id for s in ni.NEWS_SOURCES}
+        retired = {
+            "rss_donya",
+            "rss_ecoiran",
+            "rss_irna_eco",
+            "rss_irna_pol",
+            "rss_isna_eco",
+            "rss_isna_pol",
+        }
+        self.assertTrue(retired.isdisjoint(src_ids), msg=f"Retired still present: {retired & src_ids}")
+        required = {
+            "tg_tahliil_farzad",
+            "tg_entekhab_ir",
+            "tg_khabar_fouri",
+            "rss_cbi",
+            "rss_fed",
+            "rss_wsj_markets",
+            "rss_ft_markets",
+            "rss_gnews_equities",
+            "rss_gnews_metals",
+            "rss_gnews_energy",
+        }
+        self.assertTrue(required <= src_ids, msg=f"Missing required: {required - src_ids}")
+
+        now_ts = 1_800_000_000
+        # 2) Layer 1 paired test: yellow clickbait rejected vs gold/coin auction fast-tracked
+        yellow_item = RawNewsCandidate(
+            source_id="tg_khabar_fouri",
+            external_id="kf-yellow-1",
+            domain="IRAN",
+            source_type="telegram_news",
+            tier=2,
+            reliability=0.80,
+            language="fa",
+            url="https://t.me/Khabar_Fouri/100",
+            title="فوری / ببینید | حاشیه جدید درباره قیمت طلا و سکه",
+            body="برای دیدن جزئیات کلیک کنید.",
+            published_epoch=now_ts,
+        )
+        _, keep_yellow, is_bz_yellow, r_yellow = score_relevance_and_filter(yellow_item)
+        self.assertFalse(keep_yellow)
+        self.assertFalse(is_bz_yellow)
+        self.assertIn("yellow_fa:", r_yellow)
+
+        auction_item = RawNewsCandidate(
+            source_id="tg_khabar_fouri",
+            external_id="kf-auction-1",
+            domain="IRAN",
+            source_type="telegram_news",
+            tier=2,
+            reliability=0.80,
+            language="fa",
+            url="https://t.me/Khabar_Fouri/101",
+            title="اطلاعیه حراج شمش طلا و پیش‌فروش سکه مرکز مبادله",
+            body="جزئیات عرضه شمش طلا و فروش سکه در مرکز مبادله اعلام شد.",
+            published_epoch=now_ts + 5,
+        )
+        sc_auc, keep_auc, is_bz_auc, _ = score_relevance_and_filter(auction_item)
+        self.assertTrue(keep_auc)
+        self.assertTrue(is_bz_auc)
+        self.assertGreaterEqual(sc_auc, 0.72)
+
+        # 3) Layer 2 paired test: routine single-source Tier-2 gated pre-LLM; 2nd source unlocks
+        routine_tg1 = RawNewsCandidate(
+            source_id="tg_khabar_fouri",
+            external_id="kf-routine-1",
+            domain="IRAN",
+            source_type="telegram_news",
+            tier=2,
+            reliability=0.80,
+            language="fa",
+            url="https://t.me/Khabar_Fouri/102",
+            title="گفت‌وگوی وزیر اقتصاد درباره وضعیت نرخ ارز",
+            body="وزیر اقتصاد در حاشیه جلسه دولت درباره نرخ ارز توضیحاتی داد.",
+            published_epoch=now_ts + 10,
+        )
+        routine_tg2 = RawNewsCandidate(
+            source_id="tg_entekhab_ir",
+            external_id="ent-routine-1",
+            domain="IRAN",
+            source_type="telegram_news",
+            tier=2,
+            reliability=0.82,
+            language="fa",
+            url="https://t.me/entekhab_ir/202",
+            title="گفت‌وگوی وزیر اقتصاد درباره وضعیت نرخ ارز",
+            body="وزیر اقتصاد در حاشیه جلسه دولت درباره نرخ ارز توضیحاتی داد.",
+            published_epoch=now_ts + 25,
+        )
+        fed_item = RawNewsCandidate(
+            source_id="rss_fed",
+            external_id="fed-1",
+            domain="GLOBAL",
+            source_type="rss",
+            tier=1,
+            reliability=0.99,
+            language="en",
+            url="https://www.federalreserve.gov/newsevents/pressreleases/monetary1.htm",
+            title="Federal Reserve issues FOMC statement on interest rate policy",
+            body="The Federal Open Market Committee decided to maintain the target range.",
+            published_epoch=now_ts + 30,
+        )
+        cbi_item = RawNewsCandidate(
+            source_id="rss_cbi",
+            external_id="cbi-1",
+            domain="IRAN",
+            source_type="rss",
+            tier=1,
+            reliability=0.95,
+            language="fa",
+            url="https://www.cbi.ir/showitem/1.aspx",
+            title="اطلاعیه بانک مرکزی درباره حراج شمش طلا",
+            body="بانک مرکزی زمان‌بندی جدید عرضه شمش طلا را اعلام کرد.",
+            published_epoch=now_ts + 35,
+        )
+        rumor_tg = RawNewsCandidate(
+            source_id="tg_khabar_fouri",
+            external_id="kf-rumor-1",
+            domain="IRAN",
+            source_type="telegram_news",
+            tier=2,
+            reliability=0.80,
+            language="fa",
+            url="https://t.me/Khabar_Fouri/103",
+            title="شایعه حمله موشکی جدید و تنش در تنگه هرمز",
+            body="منابع غیررسمی از حمله موشکی در منطقه تنگه هرمز خبر دادند.",
+            published_epoch=now_ts + 40,
+        )
+
+        # Single-source rumor classification -> WAIT_CORROBORATION
+        self.assertFalse(
+            is_cluster_corroborated(
+                {"source_ids_json": '["tg_khabar_fouri"]', "mention_count": 1, "is_bazaar_policy": 0}
+            )
+        )
+        self.assertFalse(
+            is_cluster_eligible_for_llm(
+                {
+                    "source_ids_json": '["tg_khabar_fouri"]',
+                    "mention_count": 1,
+                    "is_bazaar_policy": 0,
+                    "max_relevance": 0.45,
+                }
+            )
+        )
+        self.assertEqual(
+            classify_telegram_delivery_mode(
+                {
+                    "relevance": "HIGH",
+                    "canonical_cluster_id": None,
+                    "novelty": "NEW_CATALYST",
+                    "category": "GEOPOLITICS",
+                    "event_status": "OCCURRED",
+                    "impact_magnitude": 0.85,
+                    "confidence": 0.85,
+                    "market_surprise_score": 0.85,
+                    "telegram_worthy": 1,
+                    "source_ids_json": '["tg_khabar_fouri"]',
+                    "mention_count": 1,
+                    "is_bazaar_policy": 0,
+                    "canonical_title": "شایعه حمله موشکی جدید",
+                }
+            ),
+            "WAIT_CORROBORATION",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            ndb = tdir / "news.sqlite3"
+            env_p = tdir / "tg.env"
+            env_p.write_text("NEWS_TG_BOT_TOKEN=1:tok\nNEWS_TG_CHANNEL_ID=-1009\n", encoding="utf-8")
+            st = NewsIntelStore(ndb)
+
+            # Routine single-source TG blocked pre-LLM; Fed & CBI fast-track
+            st.ingest_candidates([routine_tg1, fed_item, cbi_item], now_epoch=now_ts + 40)
+            gated_pending = st.fetch_pending_clusters(
+                now_epoch=now_ts + 40, limit=10, gate_uncorroborated_tier2=True
+            )
+            gated_srcs = {p["source_ids_json"] for p in gated_pending}
+            self.assertTrue(any("rss_fed" in s for s in gated_srcs))
+            self.assertTrue(any("rss_cbi" in s for s in gated_srcs))
+            self.assertFalse(any("tg_khabar_fouri" in s for s in gated_srcs))
+
+            # Second independent source merges -> routine TG now passes pre-LLM gate
+            st.ingest_candidates([routine_tg2], now_epoch=now_ts + 45)
+            gated_after = st.fetch_pending_clusters(
+                now_epoch=now_ts + 45, limit=10, gate_uncorroborated_tier2=True
+            )
+            self.assertTrue(
+                any(
+                    "tg_khabar_fouri" in p["source_ids_json"] and "tg_entekhab_ir" in p["source_ids_json"]
+                    for p in gated_after
+                )
+            )
+
+            # Save HIGH analyses for Fed, CBI, and single-source rumor
+            st.ingest_candidates([rumor_tg], now_epoch=now_ts + 50)
+            all_pending = st.fetch_pending_clusters(now_epoch=now_ts + 50, limit=10)
+            fed_cid = next(p["cluster_id"] for p in all_pending if "rss_fed" in p["source_ids_json"])
+            cbi_cid = next(p["cluster_id"] for p in all_pending if "rss_cbi" in p["source_ids_json"])
+            rum_cid = next(
+                p["cluster_id"]
+                for p in all_pending
+                if p["source_ids_json"] == '["tg_khabar_fouri"]'
+            )
+
+            def _hi(cid: int, key: str, cat: str, hl: str) -> dict:
+                return {
+                    "cluster_id": cid,
+                    "relevance": "HIGH",
+                    "story_key": key,
+                    "novelty": "NEW_CATALYST",
+                    "duplicate_of_cluster_id": 0,
+                    "category": cat,
+                    "horizon": "IMMEDIATE",
+                    "xau_direction": "BULLISH",
+                    "iran_fx_direction": "BULLISH",
+                    "abshodeh_direction": "BULLISH",
+                    "impact_magnitude": 0.85,
+                    "volatility_risk": 0.80,
+                    "confidence": 0.85,
+                    "prob_up": 0.65,
+                    "prob_down": 0.15,
+                    "prob_range": 0.20,
+                    "bazaar_status_note_fa": "عادی",
+                    "summary_fa": hl,
+                    "headline_fa": hl,
+                    "news_detail_fa": hl,
+                    "why_important_fa": hl,
+                    "gemini_analysis_fa": hl,
+                    "telegram_worthy": True,
+                    "event_theme": "FED_RATE_POLICY" if cat == "FED_MACRO" else "DIRECT_MILITARY_ESCALATION",
+                    "escalation_level": "REGIME_SHIFT",
+                    "market_surprise_score": 0.80,
+                }
+
+            st.save_analyses(
+                [
+                    _hi(fed_cid, "fed_stmt_test", "FED_MACRO", "بیانیه رسمی فدرال رزرو"),
+                    _hi(cbi_cid, "cbi_auc_test", "IRAN_GOLD_BAZAAR", "اطلاعیه حراج شمش طلا بانک مرکزی"),
+                    _hi(rum_cid, "tg_rumor_test", "GEOPOLITICS", "شایعه تک‌منبعی هرمز"),
+                ],
+                now_epoch=now_ts + 55,
+            )
+
+            sent_msgs: list[str] = []
+            pub1 = publish_pending_telegram_alerts(
+                ndb,
+                env_path=env_p,
+                now_epoch=now_ts + 60,
+                send_fn=lambda tok, ch, txt: (sent_msgs.append(txt) or True, str(len(sent_msgs))),
+            )
+            # Fed + CBI sent immediately; single-source rumor held unsent
+            self.assertEqual(pub1["sent_news"], 2)
+            self.assertEqual(pub1["waiting_corroboration_news"], 1)
+            with sqlite3.connect(ndb) as con:
+                rum_sent_ep = con.execute(
+                    "SELECT telegram_sent_epoch FROM news_clusters WHERE cluster_id = ?",
+                    (rum_cid,),
+                ).fetchone()[0]
+            self.assertIsNone(rum_sent_ep)
+
+            # After CORROBORATION_MAX_WAIT_SEC, uncorroborated rumor is permanently suppressed
+            pub2 = publish_pending_telegram_alerts(
+                ndb,
+                env_path=env_p,
+                now_epoch=now_ts + 40 + CORROBORATION_MAX_WAIT_SEC + 60,
+                send_fn=lambda tok, ch, txt: (sent_msgs.append(txt) or True, str(len(sent_msgs))),
+            )
+            self.assertEqual(pub2["sent_news"], 0)
+            self.assertEqual(pub2["suppressed_news"], 1)
+            with sqlite3.connect(ndb) as con:
+                msg_id = con.execute(
+                    "SELECT telegram_message_id FROM news_clusters WHERE cluster_id = ?",
+                    (rum_cid,),
+                ).fetchone()[0]
+            self.assertEqual(msg_id, "SUPPRESSED_UNCORROBORATED")
+
 
 if __name__ == "__main__":
     unittest.main()

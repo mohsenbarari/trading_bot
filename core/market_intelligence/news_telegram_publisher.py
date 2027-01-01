@@ -27,6 +27,7 @@ from core.market_intelligence.news_intel import (
     DEFAULT_OHLCV_DB,
     DEFAULT_ROLLUP_BAR_SEC,
     EVENT_THEMES,
+    OFFICIAL_FAST_TRACK_SOURCES,
     SOURCE_BY_ID,
     _extract_concept_tokens,
     _lookup_closed_rollup_bar,
@@ -35,6 +36,7 @@ from core.market_intelligence.news_intel import (
     _tokenize_for_dedup,
     compute_theme_sensitivity_table,
     infer_event_theme,
+    is_cluster_corroborated,
 )
 from core.market_intelligence.vip_telegram_publisher import (
     DISPATCH_BLOCKING_STATUSES,
@@ -52,6 +54,16 @@ XAU_EVENT_TELEGRAM_COOLDOWN_SEC = 5400
 
 MARKET_CONFIRM_MIN_WAIT_SEC = 15 * 60
 MARKET_CONFIRM_MAX_WAIT_SEC = 25 * 60
+CORROBORATION_MAX_WAIT_SEC = 2 * 3600
+
+_LEGACY_SOURCE_LABELS_FA: dict[str, str] = {
+    "rss_donya": "دنیای اقتصاد",
+    "rss_ecoiran": "اکوایران",
+    "rss_irna_eco": "ایرنا اقتصادی",
+    "rss_irna_pol": "ایرنا سیاسی",
+    "rss_isna_eco": "ایسنا اقتصادی",
+    "rss_isna_pol": "ایسنا سیاسی",
+}
 MARKET_CONFIRM_THRESH_BPS: dict[str, float] = {
     "XAUUSD": 25.0,
     "ABSHODEH_PAPER_TOMORROW": 40.0,
@@ -120,6 +132,8 @@ def _format_sources_fa(
             label = "رادار تقویم و خبر جهانی"
         elif sid_str in SOURCE_BY_ID:
             label = SOURCE_BY_ID[sid_str].title_fa
+        elif sid_str in _LEGACY_SOURCE_LABELS_FA:
+            label = _LEGACY_SOURCE_LABELS_FA[sid_str]
         else:
             label = sid_str
         if label not in labels:
@@ -134,7 +148,7 @@ def classify_telegram_delivery_mode(
     row: Mapping[str, Any],
     theme_stats: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> str:
-    """Return `'SEND_IMMEDIATE'`, `'WAIT_MARKET_CONFIRM'`, or `'SKIP_LOW_IMPACT'`."""
+    """Return `'SEND_IMMEDIATE'`, `'WAIT_CORROBORATION'`, `'WAIT_MARKET_CONFIRM'`, or `'SKIP_LOW_IMPACT'`."""
 
     rel_str = str(row.get("relevance") or "").upper()
     raw_tg = row.get("telegram_worthy")
@@ -200,19 +214,19 @@ def classify_telegram_delivery_mode(
         min_imp = 0.60 if is_global_pillar else 0.70
         min_conf = 0.62 if is_global_pillar else 0.70
         if not tg_flag_false and imp >= min_imp and conf >= min_conf:
-            return "SEND_IMMEDIATE"
+            return "SEND_IMMEDIATE" if is_cluster_corroborated(row) else "WAIT_CORROBORATION"
         return "SKIP_LOW_IMPACT"
 
     if is_habituated:
         if imp >= 0.65 and conf >= 0.70:
-            return "WAIT_MARKET_CONFIRM"
+            return "WAIT_MARKET_CONFIRM" if is_cluster_corroborated(row) else "WAIT_CORROBORATION"
         return "SKIP_LOW_IMPACT"
 
     if is_global_pillar:
         if not tg_flag_false and imp >= 0.60 and conf >= 0.62 and surp >= 0.45:
-            return "SEND_IMMEDIATE"
+            return "SEND_IMMEDIATE" if is_cluster_corroborated(row) else "WAIT_CORROBORATION"
     elif not tg_flag_false and imp >= 0.70 and conf >= 0.70 and surp >= 0.60:
-        return "SEND_IMMEDIATE"
+        return "SEND_IMMEDIATE" if is_cluster_corroborated(row) else "WAIT_CORROBORATION"
     return "SKIP_LOW_IMPACT"
 
 
@@ -633,6 +647,7 @@ def publish_pending_telegram_alerts(
             "sent_news": 0,
             "suppressed_news": 0,
             "waiting_confirm_news": 0,
+            "waiting_corroboration_news": 0,
             "confirmed_by_market_news": 0,
             "sent_xau": 0,
             "errors": [],
@@ -645,6 +660,7 @@ def publish_pending_telegram_alerts(
             "sent_news": 0,
             "suppressed_news": 0,
             "waiting_confirm_news": 0,
+            "waiting_corroboration_news": 0,
             "confirmed_by_market_news": 0,
             "sent_xau": 0,
             "errors": [],
@@ -655,6 +671,7 @@ def publish_pending_telegram_alerts(
     sent_news = 0
     suppressed_news = 0
     waiting_confirm_news = 0
+    waiting_corroboration_news = 0
     confirmed_by_market_news = 0
     sent_xau = 0
     errors: list[str] = []
@@ -749,6 +766,22 @@ def publish_pending_telegram_alerts(
                         """
                         UPDATE news_clusters
                         SET telegram_sent_epoch = ?, telegram_message_id = 'SUPPRESSED_LOW_IMPACT'
+                        WHERE cluster_id = ?
+                        """,
+                        (-now_ts, cid),
+                    )
+                    suppressed_news += 1
+                    continue
+
+                if mode == "WAIT_CORROBORATION":
+                    age_sec = max(0, now_ts - int(row["published_epoch"] or now_ts))
+                    if age_sec < CORROBORATION_MAX_WAIT_SEC:
+                        waiting_corroboration_news += 1
+                        continue
+                    conn.execute(
+                        """
+                        UPDATE news_clusters
+                        SET telegram_sent_epoch = ?, telegram_message_id = 'SUPPRESSED_UNCORROBORATED'
                         WHERE cluster_id = ?
                         """,
                         (-now_ts, cid),
@@ -1012,6 +1045,7 @@ def publish_pending_telegram_alerts(
         "sent_news": sent_news,
         "suppressed_news": suppressed_news,
         "waiting_confirm_news": waiting_confirm_news,
+        "waiting_corroboration_news": waiting_corroboration_news,
         "confirmed_by_market_news": confirmed_by_market_news,
         "sent_xau": sent_xau,
         "errors": errors,

@@ -250,8 +250,8 @@ NEWS_SOURCES: tuple[NewsSourceSpec, ...] = (
         source_id="tg_entekhab_ir",
         domain="IRAN",
         source_type="telegram_news",
-        tier=1,
-        reliability=0.88,
+        tier=2,
+        reliability=0.82,
         url="https://t.me/s/entekhab_ir",
         title_fa="کانال تلگرامی انتخاب",
         language="fa",
@@ -261,14 +261,14 @@ NEWS_SOURCES: tuple[NewsSourceSpec, ...] = (
         source_id="tg_khabar_fouri",
         domain="IRAN",
         source_type="telegram_news",
-        tier=1,
-        reliability=0.84,
+        tier=2,
+        reliability=0.80,
         url="https://t.me/s/Khabar_Fouri",
         title_fa="کانال تلگرامی خبرفوری",
         language="fa",
         min_relevance=0.28,
     ),
-    # Verified Iranian financial / official RSS feeds
+    # Official CBI RSS feed (retained solely for coin/gold-bar auction & FX policy notices)
     NewsSourceSpec(
         source_id="rss_cbi",
         domain="IRAN",
@@ -279,72 +279,6 @@ NEWS_SOURCES: tuple[NewsSourceSpec, ...] = (
         title_fa="بانک مرکزی ایران",
         language="fa",
         min_relevance=0.15,
-    ),
-    NewsSourceSpec(
-        source_id="rss_donya",
-        domain="IRAN",
-        source_type="rss",
-        tier=1,
-        reliability=0.90,
-        url="https://donya-e-eqtesad.com/feeds/",
-        title_fa="دنیای اقتصاد",
-        language="fa",
-        min_relevance=0.24,
-    ),
-    NewsSourceSpec(
-        source_id="rss_ecoiran",
-        domain="IRAN",
-        source_type="rss",
-        tier=1,
-        reliability=0.88,
-        url="https://ecoiran.com/feeds/",
-        title_fa="اکوایران",
-        language="fa",
-        min_relevance=0.24,
-    ),
-    NewsSourceSpec(
-        source_id="rss_irna_eco",
-        domain="IRAN",
-        source_type="rss",
-        tier=1,
-        reliability=0.88,
-        url="https://www.irna.ir/rss/tp/20",
-        title_fa="ایرنا اقتصادی",
-        language="fa",
-        min_relevance=0.26,
-    ),
-    NewsSourceSpec(
-        source_id="rss_irna_pol",
-        domain="IRAN",
-        source_type="rss",
-        tier=2,
-        reliability=0.86,
-        url="https://www.irna.ir/rss/tp/5",
-        title_fa="ایرنا سیاسی",
-        language="fa",
-        min_relevance=0.30,
-    ),
-    NewsSourceSpec(
-        source_id="rss_isna_eco",
-        domain="IRAN",
-        source_type="rss",
-        tier=2,
-        reliability=0.86,
-        url="https://www.isna.ir/rss/tp/34",
-        title_fa="ایسنا اقتصادی",
-        language="fa",
-        min_relevance=0.26,
-    ),
-    NewsSourceSpec(
-        source_id="rss_isna_pol",
-        domain="IRAN",
-        source_type="rss",
-        tier=2,
-        reliability=0.85,
-        url="https://www.isna.ir/rss/tp/14",
-        title_fa="ایسنا سیاسی",
-        language="fa",
-        min_relevance=0.30,
     ),
     # Verified Global Macro / Gold / Geopolitics RSS feeds
     NewsSourceSpec(
@@ -604,6 +538,52 @@ NEWS_SOURCES: tuple[NewsSourceSpec, ...] = (
 
 SOURCE_BY_ID: dict[str, NewsSourceSpec] = {s.source_id: s for s in NEWS_SOURCES}
 
+OFFICIAL_FAST_TRACK_SOURCES: frozenset[str] = frozenset(
+    {
+        "macro_calendar_sidecar",
+        "rss_cbi",
+        "rss_fed",
+        "rss_ecb",
+        "rss_boj",
+        "rss_boe",
+        "rss_snb",
+        "rss_boc",
+        "rss_eia_press",
+        "rss_eia_energy",
+        "rss_wsj_markets",
+        "rss_ft_markets",
+        "rss_mw_marketpulse",
+        "rss_investing_commodities",
+        "rss_forexlive",
+        "rss_bbc_business",
+    }
+)
+
+TIER1_GNEWS_PUBLISHERS: tuple[str, ...] = (
+    "reuters",
+    "bloomberg",
+    "wsj",
+    "wall street journal",
+    "financial times",
+    "associated press",
+    "ap news",
+    "cnbc",
+    "marketwatch",
+    "dow jones",
+    "comex",
+    "cme",
+    "lbma",
+    "lme",
+    "eia",
+    "iea",
+    "opec",
+    "federal reserve",
+    "world gold council",
+    "shanghai gold",
+    "s&p global",
+    "platts",
+)
+
 CALENDAR_SOURCE = NewsSourceSpec(
     source_id="macro_calendar_sidecar",
     domain="GLOBAL",
@@ -654,6 +634,41 @@ _NOISE_PATTERNS_EN = (
 _NOISE_PATTERNS_EN_RE: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
     (pat, re.compile(r"\b" + re.escape(pat) + r"\b"))
     for pat in _NOISE_PATTERNS_EN
+)
+
+_YELLOW_CLICKBAIT_PATTERNS_FA: tuple[str, ...] = (
+    "ببینید |",
+    "فوری / ببینید",
+    "ویدیو ببینید",
+    "فیلم ببینید",
+    "تصاویر جنجالی",
+    "جنجال جدید",
+    "حاشیه جدید",
+    "شایعه عجیب",
+    "خبر شوکه کننده",
+    "کد تخفیف",
+    "خرید اقساطی",
+    "قرعه کشی",
+    "فال حافظ",
+    "وام فوری",
+    "درآمد دلاری روزانه",
+    "سیگنال رایگان",
+    "عضویت در کانال وی آی پی",
+)
+
+_YELLOW_CLICKBAIT_PATTERNS_EN: tuple[str, ...] = (
+    "opinion:",
+    "op-ed:",
+    "editorial:",
+    "podcast:",
+    "watch live:",
+    "newsletter:",
+    "sponsored content",
+    "best stocks to buy",
+    "top 5 stocks",
+    "3 stocks to buy",
+    "motley fool",
+    "jim cramer",
 )
 
 _GNEWS_TRUSTED_PUBLISHERS: tuple[str, ...] = (
@@ -777,6 +792,13 @@ _HIGH_PRIORITY_IRAN_FA: dict[str, float] = {
     "فرزین": 0.42,
     "همتی": 0.42,
     "حراج سکه": 0.48,
+    "حراج شمش": 0.52,
+    "پیش فروش سکه": 0.50,
+    "فروش سکه": 0.48,
+    "عرضه شمش": 0.50,
+    "عرضه سکه": 0.48,
+    "فروش آبشده": 0.52,
+    "حراج طلا": 0.50,
     "مرکز مبادله": 0.45,
     "نرخ ارز": 0.40,
     "تتر": 0.35,
@@ -925,6 +947,13 @@ _BAZAAR_POLICY_TRIGGERS_FA = (
     "اتحادیه طلا",
     "توقف معاملات",
     "حراج سکه",
+    "حراج شمش",
+    "پیش فروش سکه",
+    "فروش سکه",
+    "عرضه شمش",
+    "عرضه سکه",
+    "فروش آبشده",
+    "حراج طلا",
     "مرکز مبادله",
     "بانک مرکزی",
     "ممنوع",
@@ -1837,6 +1866,44 @@ def is_cluster_factually_verified(
     }
     reliability = _clip(_safe_float(max_reliability, 0.0), 0.0, 1.0)
     return len(distinct_sources) >= 2 or reliability >= 0.85
+
+
+def is_cluster_corroborated(row: Mapping[str, Any]) -> bool:
+    """Layer 2 gate: True if corroborated by >=2 sources, bazaar/auction, or Tier-1 official."""
+
+    if bool(row.get("is_bazaar_policy")):
+        return True
+    has_src_key = ("source_ids_json" in row) or ("source_ids" in row)
+    if not has_src_key:
+        return True
+    raw_srcs = (
+        row.get("source_ids")
+        if ("source_ids" in row and row.get("source_ids") is not None)
+        else row.get("source_ids_json")
+    )
+    distinct_sources = {
+        s.lower() for s in _coerce_source_ids(raw_srcs) if str(s or "").strip()
+    }
+    if len(distinct_sources) >= 2 or int(_safe_float(row.get("mention_count"), 1.0)) >= 2:
+        return True
+    if any(s in OFFICIAL_FAST_TRACK_SOURCES for s in distinct_sources):
+        return True
+    if any(s.startswith("rss_gnews_") for s in distinct_sources):
+        pub_raw = str(row.get("gnews_publisher") or "").strip()
+        if not pub_raw:
+            _, pub_raw = _split_gnews_publisher(str(row.get("canonical_title") or ""))
+        pub_low = normalize_text(pub_raw).lower()
+        if pub_low and any(tp in pub_low for tp in TIER1_GNEWS_PUBLISHERS):
+            return True
+    return False
+
+
+def is_cluster_eligible_for_llm(cluster: Mapping[str, Any]) -> bool:
+    """Pre-LLM gate: pass corroborated/Tier-1/bazaar clusters or major breaking shocks (>=0.70)."""
+
+    if is_cluster_corroborated(cluster):
+        return True
+    return _safe_float(cluster.get("max_relevance"), 0.0) >= 0.70
 
 
 def compute_theme_sensitivity_multiplier(
@@ -2885,11 +2952,25 @@ def score_relevance_and_filter(
     if bazaar_policy and (
         "طلا" in text_norm
         or "سکه" in text_norm
+        or "شمش" in text_norm
         or "ارز" in text_norm
         or "دلار" in text_norm
         or "بازار" in text_norm
     ):
         score = max(score, 0.72)
+
+    if (
+        not bazaar_policy
+        and candidate.source_type != "calendar"
+        and candidate.source_id not in OFFICIAL_FAST_TRACK_SOURCES
+    ):
+        for pat in _YELLOW_CLICKBAIT_PATTERNS_FA:
+            if pat in text_norm:
+                return 0.05, False, False, f"yellow_fa:{pat}"
+        if candidate.language == "en":
+            for pat in _YELLOW_CLICKBAIT_PATTERNS_EN:
+                if pat in text_norm:
+                    return 0.05, False, False, f"yellow_en:{pat}"
 
     if (
         not bazaar_policy
@@ -3639,6 +3720,7 @@ class NewsIntelStore:
         limit: int = DEFAULT_BATCH_SIZE,
         now_epoch: int,
         max_age_sec: int = DEFAULT_PENDING_MAX_AGE_SEC,
+        gate_uncorroborated_tier2: bool = False,
     ) -> list[dict[str, Any]]:
         """Fetch top priority un-analyzed primary news clusters (6h freshness first)."""
 
@@ -3646,6 +3728,7 @@ class NewsIntelStore:
         bazaar_cutoff = int(now_epoch) - max(
             int(max_age_sec), BAZAAR_POLICY_PENDING_MAX_AGE_SEC
         )
+        fetch_lim = max(int(limit) * 4, 40) if gate_uncorroborated_tier2 else int(limit)
         with self._connect() as conn:
             rows = conn.execute(
                 """
@@ -3663,9 +3746,12 @@ class NewsIntelStore:
                          published_epoch DESC, mention_count DESC
                 LIMIT ?
                 """,
-                (normal_cutoff, bazaar_cutoff, int(limit)),
+                (normal_cutoff, bazaar_cutoff, fetch_lim),
             ).fetchall()
-        return [dict(r) for r in rows]
+        items = [dict(r) for r in rows]
+        if gate_uncorroborated_tier2:
+            items = [it for it in items if is_cluster_eligible_for_llm(it)]
+        return items[: int(limit)]
 
     def fetch_recent_canonical_stories(
         self,
@@ -4494,6 +4580,7 @@ def analyze_pending_clusters_with_gemini(
     min_batch_wait_sec: int = DEFAULT_BATCH_MAX_WAIT_SEC,
     expire_stale: bool = True,
     pending_max_age_sec: int = DEFAULT_PENDING_MAX_AGE_SEC,
+    gate_uncorroborated_tier2: bool = False,
     radar_events: Sequence[Mapping[str, Any]] = (),
     call_fn=_call_gemini_batch,
 ) -> dict[str, Any]:
@@ -4537,7 +4624,10 @@ def analyze_pending_clusters_with_gemini(
             break
 
         pending = store.fetch_pending_clusters(
-            limit=batch_size, now_epoch=now_epoch, max_age_sec=pending_max_age_sec
+            limit=batch_size,
+            now_epoch=now_epoch,
+            max_age_sec=pending_max_age_sec,
+            gate_uncorroborated_tier2=gate_uncorroborated_tier2,
         )
         if not pending:
             if summary["calls"] == 0:
@@ -4890,6 +4980,7 @@ def analyze_pending_clusters_hybrid(
     min_batch_wait_sec: int = DEFAULT_BATCH_MAX_WAIT_SEC,
     expire_stale: bool = True,
     pending_max_age_sec: int = DEFAULT_PENDING_MAX_AGE_SEC,
+    gate_uncorroborated_tier2: bool = False,
     tier1_model_id: str = OPENROUTER_TIER1_MODEL_ID,
     gemini_daily_budget_usd: float = DEFAULT_GEMINI_DAILY_BUDGET_USD,
     radar_events: Sequence[Mapping[str, Any]] = (),
@@ -4943,6 +5034,7 @@ def analyze_pending_clusters_hybrid(
             min_batch_wait_sec=min_batch_wait_sec,
             expire_stale=expire_stale,
             pending_max_age_sec=pending_max_age_sec,
+            gate_uncorroborated_tier2=gate_uncorroborated_tier2,
             call_fn=gemini_call_fn,
         )
         fallback["deepseek_calls"] = 0
@@ -4968,7 +5060,10 @@ def analyze_pending_clusters_hybrid(
 
     for _ in range(max(int(max_calls_per_cycle), 1)):
         pending = store.fetch_pending_clusters(
-            limit=batch_size, now_epoch=now_epoch, max_age_sec=pending_max_age_sec
+            limit=batch_size,
+            now_epoch=now_epoch,
+            max_age_sec=pending_max_age_sec,
+            gate_uncorroborated_tier2=gate_uncorroborated_tier2,
         )
         if not pending:
             if summary["calls"] == 0:
@@ -7085,6 +7180,7 @@ def run_news_intel_cycle(
                 gemini_api_key=gemini_api_key,
                 daily_call_cap=daily_call_cap,
                 max_calls_per_cycle=max_calls_per_cycle,
+                gate_uncorroborated_tier2=True,
                 radar_events=radar_events,
             )
         else:
@@ -7094,6 +7190,7 @@ def run_news_intel_cycle(
                 api_key=gemini_api_key,
                 daily_call_cap=daily_call_cap,
                 max_calls_per_cycle=max_calls_per_cycle,
+                gate_uncorroborated_tier2=True,
                 radar_events=radar_events,
             )
 
