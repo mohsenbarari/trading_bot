@@ -44,6 +44,11 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from core.market_intelligence.herat_gold_chart_engine import (  # noqa: E402
+    ABSHODEH_PAPER_TODAY,
+    ABSHODEH_PAPER_TOMORROW,
+    ABSHODEH_PHYSICAL_TODAY,
+    ABSHODEH_PHYSICAL_TOMORROW,
+    ABSHODEH_SWIM_TOMORROW,
     CHART_ENGINE_VERSION,
     HERAT_CASH,
     HERAT_PAPER_TODAY,
@@ -99,9 +104,20 @@ SELECT mf.occurred_at_utc, pgo.settlement, pgo.trade_form, pgo.side,
 FROM market_data.market_facts AS mf
 JOIN market_data.private_gold_offers AS pgo ON pgo.fact_id = mf.fact_id
 WHERE mf.quality_state = 'ELIGIBLE'
+  AND NOT ('CONDITIONAL_MARKET_FACT' = ANY(COALESCE(mf.quality_reason_codes, ARRAY[]::text[])))
   AND mf.occurred_at_utc > to_timestamp(%s::double precision)
 ORDER BY mf.occurred_at_utc ASC
 """
+
+#: Melted-gold chart series rebuilt strictly from non-conditional live offers
+#: after the scrubbed watermark.
+MELTED_GOLD_CHART_SERIES: tuple[str, ...] = (
+    ABSHODEH_PAPER_TOMORROW,
+    ABSHODEH_PHYSICAL_TOMORROW,
+    ABSHODEH_PHYSICAL_TODAY,
+    ABSHODEH_PAPER_TODAY,
+    ABSHODEH_SWIM_TOMORROW,
+)
 
 HERAT_COMPANIONS_QUERY = """
 SELECT source_code, occurred_at_utc, payload
@@ -665,6 +681,79 @@ def rebuild_herat_series_from_postgres(
     return maintain_rollups(writer, totals, rebuild_rollups=True)
 
 
+def rebuild_live_gold_from_postgres(
+    connection: Any,
+    writer: ChartStoreWriter,
+    *,
+    batch_size: int = 100_000,
+) -> dict[str, Any]:
+    """Delete and re-stream post-scrub melted-gold bars using non-conditional offers only.
+
+    Leaves ``WATERMARK_SCRUBBED_GOLD``, ``WATERMARK_HERAT_COMPANIONS``, all
+    pre-scrub bars (``bar_epoch <= (live_cutoff // 60) * 60``), and all
+    ``HERAT_*`` / ``XAUUSD`` / ``USDT_IRT`` series completely untouched.
+    """
+
+    scrub_watermark = read_watermark(writer.connection, WATERMARK_SCRUBBED_GOLD)
+    live_cutoff = int(scrub_watermark[0]) if scrub_watermark is not None else 0
+    minute_cutoff = (live_cutoff // 60) * 60 if live_cutoff > 0 else -1
+    placeholders = ", ".join("?" for _ in MELTED_GOLD_CHART_SERIES)
+
+    deleted: dict[str, int] = {}
+    if minute_cutoff >= 0:
+        cur_m = writer.connection.execute(
+            f"DELETE FROM minute_bars WHERE series_code IN ({placeholders}) AND bar_epoch > ?",
+            (*MELTED_GOLD_CHART_SERIES, minute_cutoff),
+        )
+        cur_r = writer.connection.execute(
+            f"DELETE FROM rollup_bars WHERE series_code IN ({placeholders}) AND bar_epoch >= ?",
+            (*MELTED_GOLD_CHART_SERIES, minute_cutoff),
+        )
+    else:
+        cur_m = writer.connection.execute(
+            f"DELETE FROM minute_bars WHERE series_code IN ({placeholders})",
+            MELTED_GOLD_CHART_SERIES,
+        )
+        cur_r = writer.connection.execute(
+            f"DELETE FROM rollup_bars WHERE series_code IN ({placeholders})",
+            MELTED_GOLD_CHART_SERIES,
+        )
+    deleted["minute_bars"] = int(cur_m.rowcount or 0)
+    deleted["rollup_bars"] = int(cur_r.rowcount or 0)
+    # Reset live-gold watermark so writer.write_ticks accepts the full rebuilt window
+    writer.connection.execute(
+        "DELETE FROM sync_watermarks WHERE source_name = ?",
+        (WATERMARK_LIVE_GOLD,),
+    )
+    writer.connection.commit()
+
+    cleared_despiker: list[str] = []
+    for code in MELTED_GOLD_CHART_SERIES:
+        if writer.despiker._windows.pop(code, None) is not None:  # noqa: SLF001
+            cleared_despiker.append(code)
+    seeded = seed_despiker_from_store(writer.connection, writer.despiker)
+
+    cursor = open_stream_cursor(connection, "herat_chart_rebuild_live_gold")
+    try:
+        cursor.execute(LIVE_GOLD_QUERY, (float(live_cutoff),))
+        totals = ingest_cursor(
+            writer,
+            cursor,
+            live_gold_ticks,
+            source_name=WATERMARK_LIVE_GOLD,
+            batch_size=batch_size,
+        )
+    finally:
+        cursor.close()
+
+    totals["mode"] = "postgres_rebuild_live_gold"
+    totals["deleted_rows"] = deleted
+    totals["despiker_cleared"] = cleared_despiker
+    totals["despiker_seeded"] = seeded
+    totals["live_cutoff_epoch"] = live_cutoff
+    return maintain_rollups(writer, totals, rebuild_rollups=True)
+
+
 def summarize(
     result: Mapping[str, Any], *, elapsed_seconds: float, output_db: Path | str
 ) -> dict[str, Any]:
@@ -744,6 +833,14 @@ def build_parser() -> argparse.ArgumentParser:
             "(quote-only candles plus the visual HERAT_TRADES tape)"
         ),
     )
+    parser.add_argument(
+        "--rebuild-live-gold",
+        action="store_true",
+        help=(
+            "delete and re-stream post-scrub melted-gold bars from Postgres "
+            "excluding CONDITIONAL_MARKET_FACT offers"
+        ),
+    )
     return parser
 
 
@@ -773,11 +870,40 @@ def run(
     now: datetime | None = None,
     rebuild_rollups: bool = False,
     rebuild_herat: bool = False,
+    rebuild_live_gold: bool = False,
 ) -> dict[str, Any]:
     """Run one full refresh and return the aggregated result."""
 
     writer = ChartStoreWriter(output_db)
     try:
+        if rebuild_live_gold:
+            try:
+                connection = connect_market_archive(
+                    application_name="herat-gold-charts-rebuild-live-gold"
+                )
+            except Exception as exc:  # noqa: BLE001 - report, never fake a fix
+                return {
+                    "status": "FAILED",
+                    "mode": "postgres_rebuild_live_gold",
+                    "fallback_reason": f"{type(exc).__name__}: {exc}",
+                }
+            try:
+                try:
+                    connection.set_session(readonly=True, autocommit=False)
+                except Exception:  # pragma: no cover - mocks have no sessions
+                    pass
+                result = rebuild_live_gold_from_postgres(connection, writer)
+            finally:
+                try:
+                    connection.rollback()
+                except Exception:  # pragma: no cover - closed session
+                    pass
+                try:
+                    connection.close()
+                except Exception:  # pragma: no cover - already closed
+                    pass
+            result["status"] = "OK"
+            return result
         if rebuild_herat:
             # A Herat-only rebuild always needs the archive: the hot market
             # store cannot prove that older TRADE facts were folded into the
@@ -864,6 +990,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         lookback_days=int(args.lookback_days),
         rebuild_rollups=bool(getattr(args, "rebuild_rollups", False)),
         rebuild_herat=bool(getattr(args, "rebuild_herat", False)),
+        rebuild_live_gold=bool(getattr(args, "rebuild_live_gold", False)),
     )
     summary = summarize(
         result,

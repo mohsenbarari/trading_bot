@@ -586,7 +586,7 @@ def check_direction_balance_lock(
                         "HERAT": ("HERAT_POD1_TECH", "HERAT_POD2_FLOW_3TAB"),
                         "XAU": ("XAU_POD1_TECH_MTF", "XAU_POD2_INTERMARKET_24H"),
                         "ABSHODEH": ("BUBBLE_POD1_MEANREV", "BUBBLE_POD2_OFFER_6D"),
-                        "ABSHODEH_PRICE": ("ABPRICE_POD1_TECH", "ABPRICE_POD2_OFFER_6D"),
+                        "ABSHODEH_PRICE": ("ABPRICE_POD1_TECH", "ABPRICE_POD2_OFFER_6D", "ABPRICE_POD3_MICRO"),
                     }
                     for dk_o, req_pods in canon_pods.items():
                         h_dict = desk_oos.get(dk_o)

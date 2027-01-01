@@ -30,7 +30,7 @@ from .db_store import (
     log_desk_audit,
     open_db,
 )
-from .desk_herat import _causal_forward_target, _causal_lookup_series, load_series_1m
+from .desk_herat import _causal_forward_target, _causal_lookup_series, load_series_1m, load_series_1m_flow
 from .modeling import (
     coherent_direction,
     compute_rsi,
@@ -45,6 +45,48 @@ from .offer_engine import (
     aggregate_events_to_grid,
     build_6d_context_keys,
 )
+
+
+def _causal_window_ofi(
+    src_ep: np.ndarray,
+    buy_cnt: np.ndarray,
+    sell_cnt: np.ndarray,
+    grid_ep: np.ndarray,
+    window_sec: int,
+) -> np.ndarray:
+    """Strictly causal order-flow imbalance ``(buy - sell) / (buy + sell)`` on closed 1m bars."""
+    n = len(grid_ep)
+    out = np.zeros(n, dtype=np.float64)
+    if len(src_ep) == 0 or n == 0:
+        return out
+    close_ep = np.asarray(src_ep, dtype=np.int64) + 60
+    cb = np.concatenate([[0.0], np.cumsum(np.asarray(buy_cnt, dtype=np.float64))])
+    cs = np.concatenate([[0.0], np.cumsum(np.asarray(sell_cnt, dtype=np.float64))])
+    hi = np.searchsorted(close_ep, grid_ep, side="right")
+    lo = np.searchsorted(close_ep, grid_ep - int(window_sec), side="right")
+    b = cb[hi] - cb[lo]
+    s = cs[hi] - cs[lo]
+    tot = b + s
+    ok = tot > 0.0
+    out[ok] = (b[ok] - s[ok]) / tot[ok]
+    return out
+
+
+def _causal_window_sum(
+    src_ep: np.ndarray,
+    vals: np.ndarray,
+    grid_ep: np.ndarray,
+    window_sec: int,
+) -> np.ndarray:
+    """Strictly causal rolling sum over ``(grid_ep - window_sec, grid_ep]`` on closed 1m bars."""
+    n = len(grid_ep)
+    if len(src_ep) == 0 or n == 0:
+        return np.zeros(n, dtype=np.float64)
+    close_ep = np.asarray(src_ep, dtype=np.int64) + 60
+    cv = np.concatenate([[0.0], np.cumsum(np.asarray(vals, dtype=np.float64))])
+    hi = np.searchsorted(close_ep, grid_ep, side="right")
+    lo = np.searchsorted(close_ep, grid_ep - int(window_sec), side="right")
+    return cv[hi] - cv[lo]
 
 
 def build_abshodeh_price_dataset(
@@ -158,6 +200,52 @@ def build_abshodeh_price_dataset(
         "jalali_wd_norm", "warmup_weight",
     ]
 
+    # POD3 (CLEAN6): Strictly domestic Abshodeh microstructure (physical/swim spreads, physical OFI, stationary tick share)
+    ep_ab_f, _, tk_ab, _, _ = load_series_1m_flow(ohlcv_db, "ABSHODEH_PAPER_TOMORROW")
+    ep_ph, c_ph, tk_ph, b_ph, s_ph = load_series_1m_flow(ohlcv_db, "ABSHODEH_PHYSICAL_TOMORROW")
+    ep_sw, c_sw, _, _, _ = load_series_1m_flow(ohlcv_db, "ABSHODEH_SWIM_TOMORROW")
+    if as_of_epoch is not None:
+        aoe = int(as_of_epoch)
+        m_abf = (ep_ab_f + 60) <= aoe
+        ep_ab_f, tk_ab = ep_ab_f[m_abf], tk_ab[m_abf]
+        m_ph = (ep_ph + 60) <= aoe
+        ep_ph, c_ph, tk_ph, b_ph, s_ph = ep_ph[m_ph], c_ph[m_ph], tk_ph[m_ph], b_ph[m_ph], s_ph[m_ph]
+        m_sw = (ep_sw + 60) <= aoe
+        ep_sw, c_sw = ep_sw[m_sw], c_sw[m_sw]
+
+    ph_now, _ = _causal_lookup_series(ep_ph, c_ph, grid_ep, max_age_sec=1_800)
+    sp_phys_bps = np.where(
+        np.isfinite(ph_now) & (ph_now > 0.0) & (spot > 0.0),
+        np.clip((ph_now / spot - 1.0) * 10_000.0, -500.0, 500.0),
+        0.0,
+    )
+    sp_phys_z48 = rolling_zscore(sp_phys_bps, window=48)
+    phys_ofi_15m = _causal_window_ofi(ep_ph, b_ph, s_ph, grid_ep, 900)
+    phys_ofi_60m = _causal_window_ofi(ep_ph, b_ph, s_ph, grid_ep, 3_600)
+    sw_now, _ = _causal_lookup_series(ep_sw, c_sw, grid_ep, max_age_sec=1_800)
+    sp_swim_bps = np.where(
+        np.isfinite(sw_now) & (sw_now > 0.0) & (spot > 0.0),
+        np.clip((sw_now / spot - 1.0) * 10_000.0, -500.0, 500.0),
+        0.0,
+    )
+    tk_ph_60 = _causal_window_sum(ep_ph, tk_ph, grid_ep, 3_600)
+    tk_ab_60 = _causal_window_sum(ep_ab_f, tk_ab, grid_ep, 3_600)
+    vs_log = np.where(tk_ab_60 > 0.0, np.log1p(tk_ph_60 / np.maximum(1.0, tk_ab_60)), 0.0)
+    phys_vol_share_z192 = rolling_zscore(vs_log, window=192)
+
+    X_pod2 = np.column_stack([
+        sp_phys_bps,
+        sp_phys_z48,
+        phys_ofi_15m,
+        phys_ofi_60m,
+        sp_swim_bps,
+        phys_vol_share_z192,
+    ])
+    pod2_names = [
+        "sp_phys_bps", "sp_phys_z48", "phys_ofi_15m",
+        "phys_ofi_60m", "sp_swim_bps", "phys_vol_share_z192",
+    ]
+
     if shared_offer_events is not None:
         ev_ep, ev_pid = shared_offer_events
         pat_counts = aggregate_events_to_grid(ev_ep, ev_pid, grid_ep, window_sec=900, n_patterns=PATTERN_COUNT)
@@ -189,6 +277,8 @@ def build_abshodeh_price_dataset(
         "vol_60m_bps": vol_ewma * 2.0,
         "X_pod1": X_pod1,
         "pod1_names": pod1_names,
+        "X_pod2": X_pod2,
+        "pod2_names": pod2_names,
         "pat_counts": pat_counts,
         "ctx_6d": ctx_6d,
         "targets": targets,

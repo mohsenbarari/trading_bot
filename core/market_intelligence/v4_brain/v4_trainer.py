@@ -92,6 +92,7 @@ POD_SPECS: dict[str, list[tuple[str, str, str, int | None]]] = {
     "ABSHODEH_PRICE": [
         ("ABPRICE_POD1_TECH", "POD1", "extra_trees", None),
         ("ABPRICE_POD2_OFFER_6D", "OFFER_6D", "hgb_sklearn", None),
+        ("ABPRICE_POD3_MICRO", "POD2", "ridge_demeaned", None),
     ],
 }
 

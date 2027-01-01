@@ -74,6 +74,37 @@ def load_series_1m(
     return ep, o, h, l, c
 
 
+def load_series_1m_flow(
+    ohlcv_db: Path | str,
+    series_code: str,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Load closed 1m ``(bar_epoch, close, tick_count, buy_count, sell_count)`` arrays."""
+    q_db = urllib.parse.quote(str(Path(ohlcv_db).resolve()), safe="/:")
+    with closing(sqlite3.connect(f"file:{q_db}?mode=ro", uri=True, timeout=30.0)) as con:
+        cols = {str(r[1]) for r in con.execute("PRAGMA table_info(minute_bars)").fetchall()}
+        tk_expr = "tick_count" if "tick_count" in cols else "0.0"
+        bc_expr = "buy_count" if "buy_count" in cols else "0.0"
+        sc_expr = "sell_count" if "sell_count" in cols else "0.0"
+        rows = con.execute(
+            f"""
+            SELECT bar_epoch, close, {tk_expr}, {bc_expr}, {sc_expr}
+            FROM minute_bars
+            WHERE series_code = ?
+            ORDER BY bar_epoch ASC
+            """,
+            (series_code,),
+        ).fetchall()
+    if not rows:
+        empty = np.empty(0, dtype=np.float64)
+        return np.empty(0, dtype=np.int64), empty, empty, empty, empty
+    ep = np.fromiter((int(r[0]) for r in rows), dtype=np.int64, count=len(rows))
+    c = np.fromiter((float(r[1]) for r in rows), dtype=np.float64, count=len(rows))
+    tk = np.fromiter((float(r[2] or 0.0) for r in rows), dtype=np.float64, count=len(rows))
+    bc = np.fromiter((float(r[3] or 0.0) for r in rows), dtype=np.float64, count=len(rows))
+    sc = np.fromiter((float(r[4] or 0.0) for r in rows), dtype=np.float64, count=len(rows))
+    return ep, c, tk, bc, sc
+
+
 def _causal_lookup_series(
     src_ep: np.ndarray,
     src_val: np.ndarray,

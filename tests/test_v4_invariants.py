@@ -3234,7 +3234,7 @@ def test_v410_lock4_distinct_origins_anti_pendulum(tmp_path: Path):
             "HERAT": {str(h): {"head": ok_m, "pods": {"HERAT_POD1_TECH": ok_m, "HERAT_POD2_FLOW_3TAB": ok_m}} for h in (30, 60, 120, 240)},
             "XAU": {str(h): {"head": ok_m, "pods": {"XAU_POD1_TECH_MTF": ok_m, "XAU_POD2_INTERMARKET_24H": ok_m}} for h in (30, 60, 120, 240)},
             "ABSHODEH": {str(h): {"head": ok_m, "pods": {"BUBBLE_POD1_MEANREV": (bad_m if h == 30 else ok_m), "BUBBLE_POD2_OFFER_6D": ok_m}} for h in (30, 60, 120, 240)},
-            "ABSHODEH_PRICE": {str(h): {"head": ok_m, "pods": {"ABPRICE_POD1_TECH": ok_m, "ABPRICE_POD2_OFFER_6D": ok_m}} for h in (30, 60, 120, 240)},
+            "ABSHODEH_PRICE": {str(h): {"head": ok_m, "pods": {"ABPRICE_POD1_TECH": ok_m, "ABPRICE_POD2_OFFER_6D": ok_m, "ABPRICE_POD3_MICRO": ok_m}} for h in (30, 60, 120, 240)},
         },
     }), encoding="utf-8")
     r_oos_bad = check_direction_balance_lock(oos_dir)
@@ -3888,6 +3888,88 @@ def test_v41_alpha_phase1_structural_blend_xau_ic_gate_and_hybrid_master_methods
     assert float(sb_b._logit_w[1]) > 0.0
     assert float(sb_b.weights[2]) > 0.15
     assert float(np.sum(sb_b.weights)) > 1.2
+
+
+def test_abprice_pod3_micro_clean6_causality_and_missing_fallback(tmp_path):
+    import inspect
+    from core.market_intelligence.v4_brain.data_feeds import (
+        V4_OHLCV_SCHEMA_SQL,
+        backfill_missing_abshodeh_series_and_caches,
+    )
+    from core.market_intelligence.v4_brain.desk_abshodeh_price import build_abshodeh_price_dataset
+
+    # 1. Verify backfill query excludes both CONDITIONAL_MARKET_FACT and scrubber-ineligible rows
+    src = inspect.getsource(backfill_missing_abshodeh_series_and_caches)
+    assert "CONDITIONAL_MARKET_FACT" in src
+    assert "is_ml_spot_eligible" in src
+
+    # 2. Build synthetic 1m DB with PAPER, PHYSICAL, and SWIM bars
+    t0 = 1_790_035_200  # Sat 00:00 UTC
+    base_ep = t0 + 9 * 3600  # open Tehran hours
+    odb = tmp_path / "ab_micro.sqlite3"
+    con = sqlite3.connect(str(odb))
+    con.executescript(V4_OHLCV_SCHEMA_SQL)
+    rows = []
+    rng = np.random.default_rng(123)
+    px = 108_000_000.0
+    for i in range(600):
+        ep = base_ep + i * 60
+        px += float(rng.normal(0.0, 20_000.0))
+        ph_px = px - 250_000.0 + i * 200.0
+        sw_px = px + 350_000.0
+        rows.append(("ABSHODEH_PAPER_TOMORROW", ep, px, px + 10_000.0, px - 10_000.0, px, 10, 0, 5, 5))
+        rows.append(("ABSHODEH_PHYSICAL_TOMORROW", ep, ph_px, ph_px + 5_000.0, ph_px - 5_000.0, ph_px, 4 + (i % 3), 0, 3, 1))
+        rows.append(("ABSHODEH_SWIM_TOMORROW", ep, sw_px, sw_px + 5_000.0, sw_px - 5_000.0, sw_px, 3, 0, 2, 1))
+    con.executemany("INSERT INTO minute_bars VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
+    con.commit()
+    con.close()
+
+    ds_full = build_abshodeh_price_dataset(ohlcv_db=odb)
+    assert ds_full["pod2_names"] == [
+        "sp_phys_bps", "sp_phys_z48", "phys_ofi_15m",
+        "phys_ofi_60m", "sp_swim_bps", "phys_vol_share_z192",
+    ]
+    assert ds_full["X_pod2"].shape == (len(ds_full["grid_epochs"]), 6)
+    assert np.all(np.isfinite(ds_full["X_pod2"]))
+    assert np.any(np.abs(ds_full["X_pod2"][:, 0]) > 1.0)
+    assert np.any(ds_full["X_pod2"][:, 2] > 0.1)
+    assert np.any(np.abs(ds_full["X_pod2"][:, 4]) > 1.0)
+
+    # Bit-for-bit TRUNCATE_FUTURE invariance
+    t_cut = int(ds_full["grid_epochs"][len(ds_full["grid_epochs"]) // 2])
+    ds_tr = build_abshodeh_price_dataset(ohlcv_db=odb, as_of_epoch=t_cut)
+    jf = int(np.flatnonzero(ds_full["grid_epochs"] == t_cut)[0])
+    jt = int(np.flatnonzero(ds_tr["grid_epochs"] == t_cut)[0])
+    assert np.allclose(ds_full["X_pod2"][jf], ds_tr["X_pod2"][jt], atol=0.0, rtol=0.0, equal_nan=True)
+
+    # Opposite extreme: mutate future PHYSICAL/SWIM bars violently -> pred features at t_cut unchanged
+    con = sqlite3.connect(str(odb))
+    con.execute(
+        "UPDATE minute_bars SET close = close * 1.5, buy_count = 0, sell_count = 999, tick_count = 9999 "
+        "WHERE series_code IN ('ABSHODEH_PHYSICAL_TOMORROW', 'ABSHODEH_SWIM_TOMORROW') AND bar_epoch + 60 > ?",
+        (t_cut,),
+    )
+    con.commit()
+    con.close()
+    ds_mut = build_abshodeh_price_dataset(ohlcv_db=odb)
+    jm = int(np.flatnonzero(ds_mut["grid_epochs"] == t_cut)[0])
+    assert np.allclose(ds_full["X_pod2"][jf], ds_mut["X_pod2"][jm], atol=0.0, rtol=0.0, equal_nan=True)
+
+    # Opposite extreme: missing PHYSICAL & SWIM series -> safe finite 0.0 fallback
+    odb_empty = tmp_path / "ab_only_paper.sqlite3"
+    con = sqlite3.connect(str(odb_empty))
+    con.executescript(V4_OHLCV_SCHEMA_SQL)
+    con.executemany(
+        "INSERT INTO minute_bars VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [r for r in rows if r[0] == "ABSHODEH_PAPER_TOMORROW"],
+    )
+    con.commit()
+    con.close()
+    ds_miss = build_abshodeh_price_dataset(ohlcv_db=odb_empty)
+    assert ds_miss["X_pod2"].shape[1] == 6
+    assert np.all(np.isfinite(ds_miss["X_pod2"]))
+    assert np.all(ds_miss["X_pod2"] == 0.0)
+
 
 
 

@@ -1450,6 +1450,11 @@ def read_market_store_ticks(
         ).strftime("%Y-%m-%dT%H:%M:%SZ")
     pending: list[tuple[str, float, float, str, tuple[str, str, str]]] = []
     try:
+        obs_cols = {
+            str(r[1])
+            for r in store.execute("PRAGMA table_info(market_observations)").fetchall()
+        }
+        has_cond_col = "is_conditional" in obs_cols
         for instrument in instruments:
             inst_since = _instrument_since_epoch(
                 instrument, per_series_since, since_epoch
@@ -1469,6 +1474,8 @@ def read_market_store_ticks(
                 "WHERE quality_state = 'ELIGIBLE' AND instrument = ? "
                 "AND event_time_utc >= ?"
             )
+            if has_cond_col:
+                sql += " AND COALESCE(is_conditional, 0) = 0"
             parameters: list[Any] = [
                 instrument,
                 datetime.fromtimestamp(

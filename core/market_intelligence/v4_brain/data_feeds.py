@@ -503,7 +503,10 @@ def backfill_missing_abshodeh_series_and_caches(
                        pgo.offered_price, pgo.offered_quantity
                 FROM market_data.market_facts AS mf
                 JOIN market_data.private_gold_offers AS pgo ON pgo.fact_id = mf.fact_id
+                LEFT JOIN market_data.private_gold_scrubbed_offers AS pgs ON pgs.fact_id = mf.fact_id
                 WHERE mf.quality_state = 'ELIGIBLE'
+                  AND NOT ('CONDITIONAL_MARKET_FACT' = ANY(COALESCE(mf.quality_reason_codes, ARRAY[]::text[])))
+                  AND COALESCE(pgs.is_ml_spot_eligible, TRUE)
                   AND mf.occurred_at_utc >= to_timestamp(%s::double precision)
                   AND mf.occurred_at_utc < to_timestamp(%s::double precision)
                 ORDER BY mf.occurred_at_utc ASC

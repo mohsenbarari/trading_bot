@@ -3947,6 +3947,120 @@ class Stage9cChartsStudioHistoryScriptTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
 
+class ConditionalOfferFilterTests(ChartEngineTestCase):
+    """Ensure conditional offers never enter live gold candles or hot fallback."""
+
+    START = datetime(2026, 12, 10, 18, 29, tzinfo=UTC)
+
+    def test_live_gold_query_excludes_conditional_market_fact(self) -> None:
+        sql = refresh.LIVE_GOLD_QUERY
+        self.assertIn("CONDITIONAL_MARKET_FACT", sql)
+        self.assertIn("NOT ('CONDITIONAL_MARKET_FACT'", sql)
+        self.assertNotIn("private_gold_scrubbed_offers", sql)
+
+    def test_read_market_store_ticks_skips_conditional_rows(self) -> None:
+        store_path = self.path("hot-cond.sqlite3")
+        con = sqlite3.connect(str(store_path))
+        con.execute(
+            """
+            CREATE TABLE market_observations (
+                id INTEGER PRIMARY KEY,
+                instrument TEXT,
+                event_time_utc TEXT,
+                price_num REAL,
+                settlement_term TEXT,
+                trade_form TEXT,
+                event_type TEXT,
+                side TEXT,
+                quality_state TEXT,
+                is_conditional INTEGER DEFAULT 0
+            )
+            """
+        )
+        t0 = "2026-12-15T10:00:10Z"
+        t1 = "2026-12-15T10:00:20Z"
+        con.executemany(
+            "INSERT INTO market_observations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (1, "MELTED_GOLD_PRIVATE", t0, 108_000_000.0, "TOMORROW", "PHYSICAL", "OFFER", "BUY", "ELIGIBLE", 0),
+                (2, "MELTED_GOLD_PRIVATE", t1, 107_100_000.0, "TOMORROW", "PHYSICAL", "OFFER", "SELL", "ELIGIBLE", 1),
+            ],
+        )
+        con.commit()
+        con.close()
+        ticks, diag = engine.read_market_store_ticks(
+            store_path,
+            since_epoch=datetime(2026, 12, 15, 9, 55, tzinfo=UTC).timestamp(),
+            until_epoch=datetime(2026, 12, 15, 10, 5, tzinfo=UTC).timestamp(),
+        )
+        self.assertEqual(diag["rows"], 1)
+        self.assertEqual(len(ticks), 1)
+        self.assertEqual(ticks[0][0], engine.ABSHODEH_PHYSICAL_TOMORROW)
+        self.assertEqual(ticks[0][2], 108_000_000.0)
+
+    def test_rebuild_live_gold_replaces_only_post_scrub_melted_bars(self) -> None:
+        db_path = self.path("rebuild-live-gold.sqlite3")
+        writer = engine.ChartStoreWriter(db_path)
+        t_pre = int(self.START.timestamp())
+        t_scrub_wm = t_pre + 60  # 18:30:00 UTC
+        t_post = t_scrub_wm + 120  # 18:32:00 UTC
+        try:
+            writer.write_ticks(
+                [
+                    (engine.ABSHODEH_PHYSICAL_TOMORROW, t_pre + 5, 107_500_000.0, False, "BUY"),
+                    (engine.ABSHODEH_PHYSICAL_TOMORROW, t_scrub_wm + 5, 107_600_000.0, False, "BUY"),
+                    # Contaminated post-scrub bar that must be wiped
+                    (engine.ABSHODEH_PHYSICAL_TOMORROW, t_post + 5, 101_000_000.0, False, "SELL"),
+                    # Companion series that must remain untouched
+                    (engine.HERAT_PAPER_TOMORROW, t_post + 5, 294_000.0, False, "BUY"),
+                    (engine.XAUUSD, t_post + 5, 3_755.0, False, "MID"),
+                ]
+            )
+            engine.write_watermark(writer.connection, refresh.WATERMARK_SCRUBBED_GOLD, t_scrub_wm)
+            # Simulate existing high live-gold watermark that MUST be reset on rebuild
+            engine.write_watermark(writer.connection, refresh.WATERMARK_LIVE_GOLD, t_post + 3600)
+            writer.connection.commit()
+
+            clean_dt = datetime.fromtimestamp(t_post + 15, tz=UTC)
+            conn = _FakeConnection(
+                {
+                    "live_gold": [
+                        (clean_dt, "TOMORROW", "PHYSICAL", "BUY", 107_900_000),
+                    ]
+                }
+            )
+            res = refresh.rebuild_live_gold_from_postgres(conn, writer)
+            self.assertEqual(res["mode"], "postgres_rebuild_live_gold")
+            self.assertEqual(conn.queries[0][0], "live_gold")
+
+            # Pre-scrub and boundary minute untouched
+            pre_rows = writer.connection.execute(
+                "SELECT bar_epoch, close FROM minute_bars WHERE series_code = ? AND bar_epoch <= ? ORDER BY bar_epoch",
+                (engine.ABSHODEH_PHYSICAL_TOMORROW, t_scrub_wm),
+            ).fetchall()
+            self.assertEqual(pre_rows, [(t_pre, 107_500_000.0), (t_scrub_wm, 107_600_000.0)])
+
+            # Post-scrub bar replaced with clean row
+            post_rows = writer.connection.execute(
+                "SELECT bar_epoch, close FROM minute_bars WHERE series_code = ? AND bar_epoch > ? ORDER BY bar_epoch",
+                (engine.ABSHODEH_PHYSICAL_TOMORROW, t_scrub_wm),
+            ).fetchall()
+            self.assertEqual(post_rows, [(t_post, 107_900_000.0)])
+
+            # Companion series untouched
+            hr_rows = writer.connection.execute(
+                "SELECT bar_epoch, close FROM minute_bars WHERE series_code = ?",
+                (engine.HERAT_PAPER_TOMORROW,),
+            ).fetchall()
+            self.assertEqual(hr_rows, [(t_post, 294_000.0)])
+            self.assertEqual(
+                engine.read_watermark(writer.connection, refresh.WATERMARK_SCRUBBED_GOLD)[0],
+                t_scrub_wm,
+            )
+        finally:
+            writer.close()
+
+
 if __name__ == "__main__":  # pragma: no cover - unittest entry point
     unittest.main()
 
