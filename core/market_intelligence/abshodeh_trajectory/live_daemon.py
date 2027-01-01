@@ -56,12 +56,12 @@ DEFAULT_SESSIONS_DB: Final[Path] = Path(
 
 _SECURITY_HEADERS: Final[tuple[tuple[str, str], ...]] = (
     ("X-Content-Type-Options", "nosniff"),
-    ("X-Frame-Options", "DENY"),
+    ("X-Frame-Options", "SAMEORIGIN"),
     ("Referrer-Policy", "no-referrer"),
     (
         "Content-Security-Policy",
         "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
-        "connect-src 'self'; base-uri 'none'; frame-ancestors 'none'",
+        "connect-src 'self'; base-uri 'none'; frame-ancestors 'self'",
     ),
 )
 

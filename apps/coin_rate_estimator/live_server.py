@@ -5272,6 +5272,34 @@ BUBBLE_SHADOW_WORKSPACE_TITLE_FA = "تایم‌لاین پیش‌بینی حبا
 BUBBLE_SHADOW_WORKSPACE_META_FA = (
     "مقایسه حباب پیش‌بینی‌شده و حباب واقعی در ۴۸ ساعت گذشته · فقط خواندنی"
 )
+TRAJECTORY_WORKSPACE_TITLE_FA = "مسیر زنده ۱۵ دقیقه‌ای آبشده"
+TRAJECTORY_WORKSPACE_META_FA = (
+    "موتور مستقل Hawkes + GRU · گام ۱۵ ثانیه‌ای (بدون هرات/اونس)"
+)
+DEFAULT_TRAJECTORY_LATEST_JSON = Path(
+    "/srv/trading-bot/market-data/abshodeh-trajectory/latest_trajectory.json"
+)
+
+
+def _render_workspace_trajectory_pills() -> str:
+    """Pure-stdlib defensive reader for the standalone 15s trajectory summary pills."""
+    try:
+        raw = DEFAULT_TRAJECTORY_LATEST_JSON.read_text(encoding="utf-8")
+        data = json.loads(raw)
+        if not isinstance(data, Mapping):
+            raise ValueError("invalid json")
+        mkt = str(data.get("market_status") or "").upper()
+        traj = data.get("trajectory") or {}
+        p50 = traj.get("p50_bps") or []
+        status_fa = "باز" if mkt == "OPEN" else ("بسته" if mkt == "CLOSED" else "تاخیر")
+        pills = [f"<span class='workspace-pill'>مستقل · {status_fa}</span>"]
+        if len(p50) >= 60:
+            v5 = float(p50[19])
+            v15 = float(p50[59])
+            pills.append(f"<span class='workspace-pill'>۵د: {v5:+.1f} | ۱۵د: {v15:+.1f} bps</span>")
+        return f"<span class='workspace-tab-pills'>{''.join(pills)}</span>"
+    except Exception:
+        return "<span class='workspace-tab-pills'><span class='workspace-pill'>مستقل · ۱۵ ثانیه‌ای</span></span>"
 
 
 def _render_workspace_bubble_shadow_pills(
@@ -8091,9 +8119,31 @@ WORKSPACE_TABS_CSS = """
 [hidden] { display: none !important; }
 .workspace-tabs {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 10px;
   margin: 0 0 16px;
+}
+.trajectory-embed-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.trajectory-embed-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 16px;
+  border-radius: 14px;
+}
+.trajectory-embed-frame {
+  width: 100%;
+  min-height: 82vh;
+  height: 1060px;
+  border: 1px solid var(--border-line);
+  border-radius: 14px;
+  background: #080d14;
 }
 .workspace-tab {
   display: grid;
@@ -8324,6 +8374,9 @@ INTEL_TERMINAL_CSS = """
 }
 @media (max-width: 1200px) {
   .intel-exec-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 1360px) {
+  .workspace-tabs { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 @media (max-width: 1120px) {
   .workspace-tabs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -8837,10 +8890,29 @@ function activateWorkspaceTab(name, href) {
   if (target === "bubble-shadow" && typeof window.__v33QuadChartsBoot === "function") {
     window.setTimeout(function () { window.__v33QuadChartsBoot(); }, 0);
   }
+  if (target === "trajectory") {
+    const tFrame = document.getElementById("abshodeh-trajectory-frame");
+    if (tFrame) {
+      const wantSrc = tFrame.getAttribute("data-src") || "/trajectory/";
+      const curSrc = tFrame.getAttribute("src") || "";
+      if (!curSrc || curSrc === "about:blank") {
+        tFrame.setAttribute("src", wantSrc);
+      }
+    }
+  }
 }
 
 document.addEventListener("click", function (event) {
   if (!(event.target instanceof Element)) return;
+  const reloadBtn = event.target.closest("[data-trajectory-reload]");
+  if (reloadBtn) {
+    event.preventDefault();
+    const tFrame = document.getElementById("abshodeh-trajectory-frame");
+    if (tFrame) {
+      tFrame.setAttribute("src", tFrame.getAttribute("data-src") || "/trajectory/");
+    }
+    return;
+  }
   const node = event.target.closest(
     "[data-workspace-tab], [data-intel-zone-btn], [data-news-filter], [data-cal-filter]"
   );
@@ -8869,6 +8941,9 @@ if (window.location.hash === "#charts") {
 }
 if (window.location.hash === "#bubble-shadow") {
   activateWorkspaceTab("bubble-shadow", "");
+}
+if (window.location.hash === "#trajectory") {
+  activateWorkspaceTab("trajectory", "");
 }
 applyIntelUiState();
 """
@@ -15653,6 +15728,7 @@ def render_page(
     charts_data_path: str = "/charts/data.json",
     bubble_shadow_path: str = "/bubble-shadow",
     bubble_shadow_data_path: str = "/bubble-shadow/data.json",
+    trajectory_path: str = "/abshodeh-trajectory",
 ) -> bytes:
     generated = fa_datetime(state.get("generated_at_utc"))
     window_start = fa_datetime(state.get("window_start_utc"))
@@ -15797,6 +15873,8 @@ def render_page(
             if page == "charts"
             else "bubble-shadow"
             if page == "bubble_shadow"
+            else "trajectory"
+            if page == "trajectory"
             else "gold-intelligence"
             if page == "gold_intelligence"
             else "home"
@@ -15805,10 +15883,12 @@ def render_page(
         gold_active = workspace_page == "gold-intelligence"
         charts_active = workspace_page == "charts"
         bubble_shadow_active = workspace_page == "bubble-shadow"
+        trajectory_active = workspace_page == "trajectory"
         coins_hidden = "" if coins_active else " hidden"
         gold_hidden = "" if gold_active else " hidden"
         charts_hidden = "" if charts_active else " hidden"
         bubble_shadow_hidden = "" if bubble_shadow_active else " hidden"
+        trajectory_hidden = "" if trajectory_active else " hidden"
         coins_tab_html = (
             f"<a class='workspace-tab{' is-active' if coins_active else ''}' role='tab'"
             f" aria-selected=\"{'true' if coins_active else 'false'}\""
@@ -15848,6 +15928,17 @@ def render_page(
             f"<span id='workspace-bubble-shadow-pills'>{_render_workspace_bubble_shadow_pills()}</span>"
             "</a>"
         )
+        trajectory_tab_html = (
+            f"<a class='workspace-tab{' is-active' if trajectory_active else ''}' role='tab'"
+            f" aria-selected=\"{'true' if trajectory_active else 'false'}\""
+            f" data-workspace-tab=\"trajectory\" href=\"{html.escape(trajectory_path)}\">"
+            "<span class='workspace-tab-kicker'>تب ۵ · مسیر زنده ۱۵ ثانیه‌ای (مستقل)</span>"
+            f"<strong>{html.escape(TRAJECTORY_WORKSPACE_TITLE_FA)}</strong>"
+            f"<small>{html.escape(TRAJECTORY_WORKSPACE_META_FA)}</small>"
+            f"<span id='workspace-trajectory-pills'>{_render_workspace_trajectory_pills()}</span>"
+            "</a>"
+        )
+        trajectory_iframe_src = "/trajectory/" if trajectory_active else "about:blank"
         charts_studio_html = render_herat_gold_charts_studio(
             charts_path=charts_path,
             charts_data_path=charts_data_path,
@@ -15871,6 +15962,7 @@ def render_page(
           {gold_tab_html}
           {charts_tab_html}
           {bubble_shadow_tab_html}
+          {trajectory_tab_html}
         </nav>
         <section id="workspace-panel-coins" class="workspace-panel" data-workspace-panel="coins"{coins_hidden}>
           <section class="market-pulse surface-panel" aria-labelledby="market-pulse-title">
@@ -15903,6 +15995,21 @@ def render_page(
         </section>
         <section id="workspace-panel-bubble-shadow" class="workspace-panel workspace-panel-wide" data-workspace-panel="bubble-shadow"{bubble_shadow_hidden}>
           <div id="bubble-shadow-content">{bubble_shadow_panel_html}</div>
+        </section>
+        <section id="workspace-panel-trajectory" class="workspace-panel workspace-panel-wide" data-workspace-panel="trajectory"{trajectory_hidden}>
+          <div class="trajectory-embed-shell">
+            <div class="trajectory-embed-bar surface-panel">
+              <div>
+                <span class="section-kicker">موتور مستقل ۱۵ ثانیه‌ای · بدون هرات و اونس</span>
+                <h2>پیش‌بینی زنده مسیر ۱۵ دقیقه‌ای آبشده</h2>
+              </div>
+              <div class="bs-banner-meta">
+                <button type="button" class="bs-btn bs-btn-refresh" data-trajectory-reload="1">بارگذاری مجدد</button>
+                <a class="bs-btn bs-btn-v2-link" href="/trajectory/" target="_blank" rel="noopener">باز کردن تمام‌صفحه ↗</a>
+              </div>
+            </div>
+            <iframe id="abshodeh-trajectory-frame" class="trajectory-embed-frame" title="پیش‌بینی زنده مسیر ۱۵ دقیقه‌ای آبشده" data-src="/trajectory/" src="{trajectory_iframe_src}"></iframe>
+          </div>
         </section>"""
         refresh_script = "window.setInterval(refreshEstimateView, 15000); window.setInterval(refreshActivityView, 15000);"
 
@@ -18228,6 +18335,7 @@ def handler_factory(
     charts_ta_sr_path = charts_path + "/ta-sr.json"
     bubble_shadow_path = ("" if normalized == "/" else normalized) + "/bubble-shadow"
     bubble_shadow_data_path = bubble_shadow_path + "/data.json"
+    trajectory_path = ("" if normalized == "/" else normalized) + "/abshodeh-trajectory"
     pod_scenarios_path = ("" if normalized == "/" else normalized) + "/pod-scenarios"
     pod_scenarios_data_path = pod_scenarios_path + "/data.json"
     offer_buckets_live_path = (
@@ -18270,7 +18378,7 @@ def handler_factory(
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header(
                 "Content-Security-Policy",
-                "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+                "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
             )
             for name, value in (extra_headers or {}).items():
                 self.send_header(str(name), str(value))
@@ -18418,6 +18526,7 @@ def handler_factory(
                     charts_data_path=charts_data_path,
                     bubble_shadow_path=bubble_shadow_path,
                     bubble_shadow_data_path=bubble_shadow_data_path,
+                    trajectory_path=trajectory_path,
                 )
                 self._headers(HTTPStatus.OK, "text/html; charset=utf-8", len(body))
                 self.wfile.write(body)
@@ -18445,6 +18554,7 @@ def handler_factory(
                     charts_data_path=charts_data_path,
                     bubble_shadow_path=bubble_shadow_path,
                     bubble_shadow_data_path=bubble_shadow_data_path,
+                    trajectory_path=trajectory_path,
                 )
                 self._headers(HTTPStatus.OK, "text/html; charset=utf-8", len(body))
                 self.wfile.write(body)
@@ -18472,6 +18582,7 @@ def handler_factory(
                     charts_data_path=charts_data_path,
                     bubble_shadow_path=bubble_shadow_path,
                     bubble_shadow_data_path=bubble_shadow_data_path,
+                    trajectory_path=trajectory_path,
                 )
                 self._headers(HTTPStatus.OK, "text/html; charset=utf-8", len(body))
                 self.wfile.write(body)
@@ -18499,6 +18610,35 @@ def handler_factory(
                     charts_data_path=charts_data_path,
                     bubble_shadow_path=bubble_shadow_path,
                     bubble_shadow_data_path=bubble_shadow_data_path,
+                    trajectory_path=trajectory_path,
+                )
+                self._headers(HTTPStatus.OK, "text/html; charset=utf-8", len(body))
+                self.wfile.write(body)
+                return
+            if path == trajectory_path:
+                body = render_page(
+                    state,
+                    manual_path=manual_path,
+                    analytics_path=analytics_path,
+                    logout_path=logout_path,
+                    user_session=user_session,
+                    estimate_path=estimate_path,
+                    activity_path=activity_path,
+                    write_enabled=write_token is not None,
+                    page="trajectory",
+                    market_db=market_db,
+                    conversation_db=conversation_db,
+                    group_live_control_path=group_live_control_path,
+                    group_live_control=group_live_control.get(),
+                    shadow_path=shadow_path,
+                    condition_review_path=condition_review_path,
+                    home_path=normalized,
+                    gold_intel_path=gold_intel_path,
+                    charts_path=charts_path,
+                    charts_data_path=charts_data_path,
+                    bubble_shadow_path=bubble_shadow_path,
+                    bubble_shadow_data_path=bubble_shadow_data_path,
+                    trajectory_path=trajectory_path,
                 )
                 self._headers(HTTPStatus.OK, "text/html; charset=utf-8", len(body))
                 self.wfile.write(body)
