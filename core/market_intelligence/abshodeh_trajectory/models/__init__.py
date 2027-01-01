@@ -4,6 +4,7 @@ from .blend import OOFPhysicsNeuralBlend
 from .causal_tcn import CausalTCNTrajectoryModel
 from .hawkes_propagator import HawkesOnlineState, HawkesPropagatorKalmanModel
 from .online_gru import OnlineGRUTrajectoryModel
+from .residual_hgb import ResidualHGBTrajectoryModel
 
 __all__ = [
     "CausalTCNTrajectoryModel",
@@ -11,4 +12,5 @@ __all__ = [
     "HawkesPropagatorKalmanModel",
     "OOFPhysicsNeuralBlend",
     "OnlineGRUTrajectoryModel",
+    "ResidualHGBTrajectoryModel",
 ]

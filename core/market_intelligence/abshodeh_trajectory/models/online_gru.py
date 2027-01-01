@@ -28,6 +28,7 @@ from ..basis import (
     PSI_BAND,
     WIDTH_BASIS_DIM,
 )
+from ..offer_stream import CALENDAR_FEATURE_NAMES, FEATURE_NAMES
 
 
 def _trajectory_loss(
@@ -38,23 +39,30 @@ def _trajectory_loss(
     c50: torch.Tensor,
     delta_vec: torch.Tensor,
     h_weights: torch.Tensor,
+    sample_weights: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Scale-adaptive multi-horizon Huber + Pinball quantile loss + mild smoothness."""
+    """Scale-adaptive, recency-weighted multi-horizon Huber + Pinball quantile loss."""
     err = y_true - p50
     abs_e = torch.abs(err)
     d = delta_vec.unsqueeze(0)
     huber = torch.where(abs_e <= d, 0.5 * err * err / d, abs_e - 0.5 * d)
-    loss_center = torch.mean(huber * h_weights.unsqueeze(0))
+    per_row_center = torch.mean(huber * h_weights.unsqueeze(0), dim=1)
 
-    # Pinball loss for P10, P50, P90
     e10 = y_true - p10
     e90 = y_true - p90
     pb10 = torch.maximum(0.10 * e10, -0.90 * e10)
     pb90 = torch.maximum(0.90 * e90, -0.10 * e90)
     pb50 = 0.50 * abs_e
-    loss_q = torch.mean((0.7 * pb10 + 0.3 * pb50 + 0.7 * pb90) * h_weights.unsqueeze(0))
+    per_row_q = torch.mean((0.7 * pb10 + 0.3 * pb50 + 0.7 * pb90) * h_weights.unsqueeze(0), dim=1)
 
-    # Tiny L2 regularization on basis coeffs to keep trajectories realistic & smooth
+    if sample_weights is not None:
+        w = sample_weights / torch.clamp(sample_weights.mean(), min=1e-6)
+        loss_center = torch.mean(per_row_center * w)
+        loss_q = torch.mean(per_row_q * w)
+    else:
+        loss_center = torch.mean(per_row_center)
+        loss_q = torch.mean(per_row_q)
+
     loss_reg = 1e-3 * torch.mean(c50 * c50)
     return loss_center + 0.55 * loss_q + loss_reg
 
@@ -146,6 +154,10 @@ class OnlineGRUTrajectoryModel:
         lr: float = 1.5e-3,
         seed: int = 42,
         num_threads: int = 8,
+        exclude_calendar: bool = False,
+        exclude_features: tuple[str, ...] = (),
+        half_life_days: float = 45.0,
+        horizon_normalize: bool = True,
     ) -> None:
         self.seq_len = int(seq_len)
         self.hidden_dim = int(hidden_dim)
@@ -158,6 +170,15 @@ class OnlineGRUTrajectoryModel:
         self.lr = float(lr)
         self.seed = int(seed)
         self.num_threads = int(num_threads)
+        self.exclude_calendar = bool(exclude_calendar)
+        self.exclude_features = tuple(exclude_features)
+        self.half_life_days = float(half_life_days)
+        self.horizon_normalize = bool(horizon_normalize)
+
+        excl = set(self.exclude_features)
+        if self.exclude_calendar:
+            excl.update(CALENDAR_FEATURE_NAMES)
+        self._keep_mask: np.ndarray = np.asarray([n not in excl for n in FEATURE_NAMES], dtype=bool)
 
         self._mean: np.ndarray | None = None
         self._std: np.ndarray | None = None
@@ -167,7 +188,10 @@ class OnlineGRUTrajectoryModel:
 
     def _standardize(self, X: np.ndarray) -> np.ndarray:
         assert self._mean is not None and self._std is not None
-        z = (np.asarray(X, dtype=np.float32) - self._mean) / self._std
+        x_arr = np.asarray(X, dtype=np.float32)
+        if x_arr.shape[-1] == len(self._keep_mask):
+            x_arr = x_arr[..., self._keep_mask]
+        z = (x_arr - self._mean) / self._std
         return np.clip(np.nan_to_num(z, nan=0.0, posinf=0.0, neginf=0.0), -6.0, 6.0).astype(np.float32)
 
     def fit(
@@ -188,8 +212,11 @@ class OnlineGRUTrajectoryModel:
         torch.set_num_threads(self.num_threads)
 
         tr_valid_all = np.flatnonzero(valid_train)
-        self._mean = np.mean(X_train[tr_valid_all], axis=0, dtype=np.float64).astype(np.float32)
-        self._std = np.maximum(1e-4, np.std(X_train[tr_valid_all], axis=0, dtype=np.float64)).astype(np.float32)
+        x_tr_kept = np.asarray(X_train[tr_valid_all], dtype=np.float32)
+        if x_tr_kept.shape[-1] == len(self._keep_mask):
+            x_tr_kept = x_tr_kept[:, self._keep_mask]
+        self._mean = np.mean(x_tr_kept, axis=0, dtype=np.float64).astype(np.float32)
+        self._std = np.maximum(1e-4, np.std(x_tr_kept, axis=0, dtype=np.float64)).astype(np.float32)
 
         Z_tr = self._standardize(X_train)
         Z_va = self._standardize(X_val)
@@ -207,10 +234,25 @@ class OnlineGRUTrajectoryModel:
         # Scale-adaptive Huber delta matched to bps magnitude at each 15s step
         y_abs_p80 = np.maximum(3.0, np.percentile(np.abs(Y_train[tr_valid_all]), 80, axis=0))
         delta_vec = torch.tensor(y_abs_p80, dtype=torch.float32)
-        # Weight early/mid/late trajectory points evenly with slight emphasis on 1m..10m
-        tau_norm = np.arange(1, HORIZON_STEPS + 1, dtype=np.float32) / float(HORIZON_STEPS)
-        h_weights = torch.tensor(0.85 + 0.30 * np.sin(np.pi * np.clip(tau_norm, 0.05, 0.95)), dtype=torch.float32)
-        h_weights = h_weights / h_weights.mean()
+        if self.horizon_normalize:
+            y_std_h = np.maximum(1.5, np.std(Y_train[tr_valid_all].astype(np.float64), axis=0))
+            inv_s = 1.0 / y_std_h
+            h_weights = torch.tensor(inv_s / np.mean(inv_s), dtype=torch.float32)
+        else:
+            tau_norm = np.arange(1, HORIZON_STEPS + 1, dtype=np.float32) / float(HORIZON_STEPS)
+            hw_np = 0.85 + 0.30 * np.sin(np.pi * np.clip(tau_norm, 0.05, 0.95))
+            h_weights = torch.tensor(hw_np / np.mean(hw_np), dtype=torch.float32)
+
+        # Exponential recency sample weights matching Hawkes half-life
+        if ts_train is not None and len(ts_train) == len(X_train) and self.half_life_days > 0:
+            t_all = ts_train.astype(np.float64)
+            t_max = float(np.max(t_all[tr_valid_all]))
+            hl_sec = max(14.0, self.half_life_days) * 86_400.0
+            sw_all_np = np.power(0.5, np.maximum(0.0, t_max - t_all) / hl_sec)
+            sw_all_np = sw_all_np / max(1e-8, float(np.mean(sw_all_np[tr_idx])))
+        else:
+            sw_all_np = np.ones(len(X_train), dtype=np.float64)
+        sw_tr_t = torch.tensor(sw_all_np, dtype=torch.float32)
 
         offsets = np.arange(-self.seq_len + 1, 1, dtype=np.int64)
         Z_tr_t = torch.from_numpy(Z_tr)
@@ -235,7 +277,8 @@ class OnlineGRUTrajectoryModel:
                 yb = Y_tr_t[torch.from_numpy(b_idx)]
                 opt.zero_grad(set_to_none=True)
                 p10, p50, p90, c50 = net(xb)
-                loss = _trajectory_loss(p10, p50, p90, yb, c50, delta_vec, h_weights)
+                wb = sw_tr_t[torch.from_numpy(b_idx)]
+                loss = _trajectory_loss(p10, p50, p90, yb, c50, delta_vec, h_weights, sample_weights=wb)
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
                 opt.step()
@@ -342,6 +385,11 @@ class OnlineGRUTrajectoryModel:
             "hidden_dim": int(self.hidden_dim),
             "num_layers": int(self.num_layers),
             "dropout": float(self.dropout),
+            "exclude_calendar": bool(self.exclude_calendar),
+            "exclude_features": list(self.exclude_features),
+            "half_life_days": float(self.half_life_days),
+            "horizon_normalize": bool(self.horizon_normalize),
+            "keep_mask": self._keep_mask.copy(),
             "mean": self._mean.astype(np.float32).copy(),
             "std": self._std.astype(np.float32).copy(),
             "conf_scale_lo": self._conf_scale_lo.astype(np.float32).copy(),
@@ -357,7 +405,13 @@ class OnlineGRUTrajectoryModel:
             num_layers=int(payload["num_layers"]),
             dropout=float(payload["dropout"]),
             num_threads=1,
+            exclude_calendar=bool(payload.get("exclude_calendar", False)),
+            exclude_features=tuple(payload.get("exclude_features", ())),
+            half_life_days=float(payload.get("half_life_days", 0.0)),
+            horizon_normalize=bool(payload.get("horizon_normalize", False)),
         )
+        if "keep_mask" in payload:
+            model._keep_mask = np.asarray(payload["keep_mask"], dtype=bool).copy()
         model._mean = np.asarray(payload["mean"], dtype=np.float32).copy()
         model._std = np.asarray(payload["std"], dtype=np.float32).copy()
         model._conf_scale_lo = np.asarray(payload["conf_scale_lo"], dtype=np.float32).copy()

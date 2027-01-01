@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""Train & atomically save the standalone 15-second Abshodeh trajectory bundle.
+"""Train & atomically save the standalone 15-second Abshodeh trajectory V2 bundle.
 
-Trains the Phase 1 champion 2-model blend on ALL 4.4+ months of Abshodeh offers
-(``abshodeh_offers_4m.sqlite3`` spliced with the latest live tail from
-``market-store.sqlite``):
+Trains the V2 champion 2-model blend on ALL 4.4+ months of clean non-conditional
+Abshodeh offers (``abshodeh_offers_clean_4m.sqlite3`` spliced with the latest live
+tail from ``market-store.sqlite``):
   1. ``HAWKES_PROPAGATOR_KALMAN`` (physics/state-space, ~0.06 ms/step)
-  2. ``ONLINE_GRU_TRAJECTORY`` (streaming recurrent neural net, ~0.44 ms/step)
+  2. ``ONLINE_GRU_TRAJECTORY`` (recency-weighted horizon-normalized GRU, ~0.44 ms/step)
   3. ``OOFPhysicsNeuralBlend`` (SLSQP convex blend + split-conformal 80% cone)
 
-Uses a purged validation tail (default 7 days, 2h embargo) for calibration and
-strict pre-promotion gates before writing ``bundle_latest.pt`` + ``bundle_meta.json``.
+Uses a purged validation tail (default 7 days, 2h embargo) for calibration, reports
+both ``d0`` and ``+15s`` delayed-entry (``d15``) metrics, and runs strict
+pre-promotion gates before writing ``bundle_latest.pt`` + ``bundle_meta.json``.
 """
 
 from __future__ import annotations
@@ -29,7 +30,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from core.market_intelligence.abshodeh_trajectory.basis import HORIZON_STEPS
+from core.market_intelligence.abshodeh_trajectory.basis import HORIZON_STEPS, STEP_SEC
 from core.market_intelligence.abshodeh_trajectory.bundle import (
     DEFAULT_BUNDLE_META_PATH,
     DEFAULT_BUNDLE_PATH,
@@ -162,7 +163,8 @@ def main() -> int:
     tr_mask = timestamps <= tr_end
     va_mask = timestamps >= val_start
     X_tr, Y_tr, s_tr, v_tr, ts_tr = X[tr_mask], Y[tr_mask], sess_ids[tr_mask], valid[tr_mask], timestamps[tr_mask]
-    X_va, Y_va, s_va, v_va = X[va_mask], Y[va_mask], sess_ids[va_mask], valid[va_mask]
+    X_va, Y_va, s_va, v_va, ts_va = X[va_mask], Y[va_mask], sess_ids[va_mask], valid[va_mask], timestamps[va_mask]
+    mid_va = ds["mid_px"][va_mask]
     n_tr_ok = int(np.sum(v_tr))
     n_va_ok = int(np.sum(v_va))
     print(
@@ -172,12 +174,9 @@ def main() -> int:
     if n_tr_ok < 10_000 or n_va_ok < 1_000:
         raise RuntimeError(f"Insufficient split rows: train={n_tr_ok}, val={n_va_ok}")
 
-    # 1. Fit Hawkes Propagator + Causal Online Kalman
+    # 1. Fit Hawkes Propagator + Causal Online Kalman (V2 defaults)
     t0 = time.time()
-    hawkes = HawkesPropagatorKalmanModel(
-        ridge_alphas=(2_000.0, 10_000.0, 30_000.0, 80_000.0, 200_000.0),
-        half_life_days=45.0,
-    )
+    hawkes = HawkesPropagatorKalmanModel()
     hk_fit = hawkes.fit(X_tr, Y_tr, s_tr, v_tr, X_va, Y_va, s_va, v_va, ts_train=ts_tr)
     hk_pred_va = hawkes.predict_trajectory_batch(X_va, s_va)
     hk_metrics = _eval_trajectory_metrics(
@@ -211,11 +210,25 @@ def main() -> int:
 
     # 3. Fit OOF Convex Blend + Split-Conformal Cone on purged validation tail
     blend = OOFPhysicsNeuralBlend(["HAWKES_PROPAGATOR_KALMAN", "ONLINE_GRU_TRAJECTORY"])
-    blend_weights = blend.fit_from_val_predictions([hk_pred_va, gru_pred_va], Y_va, v_va)
+    blend_weights = blend.fit_from_val_predictions(
+        [hk_pred_va, gru_pred_va], Y_va, v_va, horizon_normalize=False
+    )
     b10_va, b50_va, b90_va = blend.combine([hk_pred_va, gru_pred_va], calibrate=True)
     b10_ok, b50_ok, b90_ok, y_ok = b10_va[v_va], b50_va[v_va], b90_va[v_va], Y_va[v_va]
     val_metrics = _eval_trajectory_metrics(b10_ok, b50_ok, b90_ok, y_ok)
-    print(f"[train] Blend weights={blend_weights} | metrics={val_metrics}")
+
+    # Also compute +15s delayed-entry validation metrics (d15)
+    d1_mask = v_va.copy()
+    d1_mask[-1] = False
+    d1_mask[:-1] &= (s_va[:-1] == s_va[1:]) & ((ts_va[1:] - ts_va[:-1]) == STEP_SEC)
+    log_m = np.log(np.maximum(1.0, mid_va)) * 10_000.0
+    y_d1 = Y_va.copy()
+    idx1 = np.flatnonzero(d1_mask)
+    y_d1[idx1] -= (log_m[idx1 + 1] - log_m[idx1])[:, None]
+    val_metrics_d15 = _eval_trajectory_metrics(
+        b10_va[d1_mask], b50_va[d1_mask], b90_va[d1_mask], y_d1[d1_mask]
+    )
+    print(f"[train] Blend weights={blend_weights} | d0={val_metrics} | d15={val_metrics_d15}")
 
     # 4. Strict Pre-Promotion Gate
     _verify_pre_promotion_gate(b10_ok, b50_ok, b90_ok, val_metrics)
@@ -227,7 +240,7 @@ def main() -> int:
     trained_ep = int(time.time())
 
     meta: dict[str, Any] = {
-        "model_version": "abshodeh_traj_v1_hawkes_gru",
+        "model_version": "abshodeh_traj_v2_hawkes_gru",
         "exclude_conditional_physical": True,
         "exclude_all_conditional_and_non_spot": True,
         "clean_filter_version": "v2_no_conditional_and_pgs_spot_eligible",
@@ -243,6 +256,7 @@ def main() -> int:
         "horizon_steps": HORIZON_STEPS,
         "blend_weights": blend_weights,
         "val_metrics": val_metrics,
+        "val_metrics_d15": val_metrics_d15,
         "hawkes_metrics": hk_metrics,
         "hawkes_fit": hk_fit,
         "gru_metrics": gru_metrics,
@@ -255,7 +269,7 @@ def main() -> int:
         "train_elapsed_sec": round(time.time() - t_start, 1),
     }
 
-    bundle = TrajectoryBundle(hawkes=hawkes, gru=gru, blend=blend, meta=meta)
+    bundle = TrajectoryBundle(hawkes=hawkes, gru=gru, blend=blend, residual_hgb=None, meta=meta)
     save_trajectory_bundle(bundle, args.output_bundle, args.output_meta)
     print(f"[train] Saved bundle atomically to {args.output_bundle} ({args.output_bundle.stat().st_size / 1e6:.2f} MB)")
     print(json.dumps(meta, ensure_ascii=False, indent=2))

@@ -31,7 +31,7 @@ from ..basis import (
     fit_basis_projection,
     reconstruct_path,
 )
-from ..offer_stream import FEATURE_NAMES, PATTERN_NAMES_FA
+from ..offer_stream import CALENDAR_FEATURE_NAMES, FEATURE_NAMES, PATTERN_NAMES_FA
 
 _EXTRA_LABELS_FA: dict[str, str] = {
     "imb_30s": "عدم تعادل جریان سفارش (۳۰ ثانیه)",
@@ -82,6 +82,14 @@ _EXTRA_LABELS_FA: dict[str, str] = {
     "cos_day": "موقعیت ساعت روز (کسینوسی)",
     "sin_week": "موقعیت روز هفته (سینوسی)",
     "cos_week": "موقعیت روز هفته (کسینوسی)",
+    "ph_ofi_3m": "عدم تعادل جریان نقدی (۳ دقیقه)",
+    "ph_ofi_15m": "عدم تعادل جریان نقدی (۱۵ دقیقه)",
+    "swim_ofi_3m": "عدم تعادل جریان شنا (۳ دقیقه)",
+    "swim_ofi_15m": "عدم تعادل جریان شنا (۱۵ دقیقه)",
+    "sp_ph_tom_z30m": "انحراف اسپرد نقدی (Z-Score ۳۰د)",
+    "sp_swim_z30m": "انحراف اسپرد شنا (Z-Score ۳۰د)",
+    "sp_pn_tod_z30m": "انحراف اسپرد کاغذ امروز (Z-Score ۳۰د)",
+    "phys_share_3m": "سهم حجم نقدی از بازار (۳ دقیقه)",
 }
 
 
@@ -160,26 +168,43 @@ class HawkesPropagatorKalmanModel:
         ridge_alphas: tuple[float, ...] = (2_000.0, 10_000.0, 30_000.0, 80_000.0, 200_000.0),
         half_life_days: float = 45.0,
         kalman_decay_sec: float = 120.0,
+        exclude_calendar: bool = False,
+        exclude_features: tuple[str, ...] = (),
+        zero_intercept: bool = False,
+        horizon_normalize: bool = False,
     ) -> None:
-        self.ridge_alphas = ridge_alphas
+        self.ridge_alphas = tuple(float(a) for a in ridge_alphas)
         self.half_life_days = float(half_life_days)
         self.kalman_decay_sec = float(kalman_decay_sec)
+        self.exclude_calendar = bool(exclude_calendar)
+        self.exclude_features = tuple(exclude_features)
+        self.zero_intercept = bool(zero_intercept)
+        self.horizon_normalize = bool(horizon_normalize)
+
+        excl_set = set(self.exclude_features)
+        if self.exclude_calendar:
+            excl_set.update(CALENDAR_FEATURE_NAMES)
+        base_keep = [n not in excl_set for n in FEATURE_NAMES]
+        # Keep all 10 engineered Hawkes cascade interaction terms
+        self._keep_mask: np.ndarray = np.asarray(base_keep + [True] * 10, dtype=bool)
+        self._kept_base_names: list[str] = [n for n, k in zip(FEATURE_NAMES, base_keep) if k]
 
         self._mean: np.ndarray | None = None
         self._std: np.ndarray | None = None
-        self._W: np.ndarray | None = None           # (F_aug, 6)
+        self._W: np.ndarray | None = None           # (F_kept, 6)
         self._b: np.ndarray | None = None           # (6,)
         self._kalman_gain: float = 0.0
         self._kalman_alpha: float = 0.25
         self._kalman_curve: np.ndarray = np.exp(-TAU_GRID_SEC / self.kalman_decay_sec)
-        self._vol_w: np.ndarray | None = None       # (2, 60) approx -> fit scalar per psi
+        self._vol_w: np.ndarray | None = None
         self._cone_scale_lo: np.ndarray = np.ones(HORIZON_STEPS, dtype=np.float64) * 5.0
         self._cone_scale_hi: np.ndarray = np.ones(HORIZON_STEPS, dtype=np.float64) * 5.0
         self._vol_ref: float = 3.0
-        self.best_alpha: float = 1_500.0
+        self.best_alpha: float = 20_000.0
+        self.best_alphas_per_basis: tuple[float, ...] = ()
 
     def _transform(self, X: np.ndarray) -> np.ndarray:
-        xa = _augment_hawkes_features(X)
+        xa = _augment_hawkes_features(X)[:, self._keep_mask]
         assert self._mean is not None and self._std is not None
         z = (xa - self._mean) / self._std
         return np.clip(np.nan_to_num(z, nan=0.0, posinf=0.0, neginf=0.0), -6.0, 6.0)
@@ -233,8 +258,8 @@ class HawkesPropagatorKalmanModel:
         tr_idx = np.flatnonzero(valid_train)
         va_idx = np.flatnonzero(valid_val)
 
-        # Standardize strictly on training split
-        Xa_tr = _augment_hawkes_features(X_train[tr_idx])
+        # Standardize strictly on training split (excluding masked calendar/legacy features)
+        Xa_tr = _augment_hawkes_features(X_train[tr_idx])[:, self._keep_mask]
         self._mean = np.mean(Xa_tr, axis=0)
         self._std = np.maximum(1e-4, np.std(Xa_tr, axis=0))
 
@@ -253,43 +278,90 @@ class HawkesPropagatorKalmanModel:
 
         # Robust Huber-like downweighting of extreme shock outliers in training targets
         y_end_abs = np.abs(Y_train[tr_idx, -1].astype(np.float64))
-        y_scale = max(10.0, float(np.percentile(y_end_abs, 85)))
-        huber_w = np.where(y_end_abs <= y_scale, 1.0, y_scale / np.maximum(y_end_abs, 1e-6))
+        y_scale_hub = max(10.0, float(np.percentile(y_end_abs, 85)))
+        huber_w = np.where(y_end_abs <= y_scale_hub, 1.0, y_scale_hub / np.maximum(y_end_abs, 1e-6))
         sw = w * huber_w
+
+        # Horizon normalization weights (1 / std(Y_t)^2) prevent 15m variance dominating 1m..5m!
+        if self.horizon_normalize:
+            y_std_h = np.maximum(1.5, np.std(Y_train[tr_idx].astype(np.float64), axis=0))
+            inv_var = 1.0 / (y_std_h * y_std_h)
+            h_norm_w = inv_var / float(np.mean(inv_var))
+        else:
+            h_norm_w = np.ones(HORIZON_STEPS, dtype=np.float64)
+
+        def _val_loss(pred_y: np.ndarray, true_y: np.ndarray) -> float:
+            return float(np.mean(((pred_y - true_y) ** 2) * h_norm_w[None, :]))
 
         # Weighted Ridge normal equations
         sw_sum = float(np.sum(sw))
-        z_bar = np.sum(Z_tr * sw[:, None], axis=0) / sw_sum
-        c_bar = np.sum(C_tr * sw[:, None], axis=0) / sw_sum
-        Zc = Z_tr - z_bar
-        Cc = C_tr - c_bar
+        if self.zero_intercept:
+            # Zero static bull/bear intercept — pure conditional alpha!
+            z_bar = np.zeros(Z_tr.shape[1], dtype=np.float64)
+            c_bar = np.zeros(C_tr.shape[1], dtype=np.float64)
+            Zc = Z_tr
+            Cc = C_tr
+        else:
+            z_bar = np.sum(Z_tr * sw[:, None], axis=0) / sw_sum
+            c_bar = np.sum(C_tr * sw[:, None], axis=0) / sw_sum
+            Zc = Z_tr - z_bar
+            Cc = C_tr - c_bar
         Zw = Zc * sw[:, None]
         ZtZ = Zw.T @ Zc
         ZtC = Zw.T @ Cc
         eye_f = np.eye(Z_tr.shape[1], dtype=np.float64)
 
         Z_va = self._transform(X_val)
+        Z_va_ok = Z_va[va_idx]
         Y_va_ok = np.asarray(Y_val[va_idx], dtype=np.float64)
 
+        # Precompute Ridge solution per alpha (columns are decoupled!)
+        w_grid: dict[float, np.ndarray] = {}
+        b_grid: dict[float, np.ndarray] = {}
         best_mse = float("inf")
         best_alpha = self.ridge_alphas[0]
-        best_W = None
-        best_b = None
         for alpha in self.ridge_alphas:
-            W = np.linalg.solve(ZtZ + float(alpha) * eye_f, ZtC)
-            b = c_bar - z_bar @ W
-            pred_c = Z_va[va_idx] @ W + b
-            pred_y = reconstruct_path(pred_c)
-            mse = float(np.mean((pred_y - Y_va_ok) ** 2))
+            a_f = float(alpha)
+            W_a = np.linalg.solve(ZtZ + a_f * eye_f, ZtC)
+            b_a = np.zeros(CENTER_BASIS_DIM, dtype=np.float64) if self.zero_intercept else (c_bar - z_bar @ W_a)
+            w_grid[a_f] = W_a
+            b_grid[a_f] = b_a
+            pred_y = reconstruct_path(Z_va_ok @ W_a + b_a)
+            mse = _val_loss(pred_y, Y_va_ok)
             if mse < best_mse:
                 best_mse = mse
-                best_alpha = float(alpha)
-                best_W = W
-                best_b = b
+                best_alpha = a_f
+
+        best_W = w_grid[best_alpha].copy()
+        best_b = b_grid[best_alpha].copy()
+        alphas_per_k = [best_alpha] * CENTER_BASIS_DIM
+
+        # Per-basis-coefficient alpha refinement on horizon-normalized val MSE (V2)
+        if self.horizon_normalize and len(self.ridge_alphas) > 1:
+            for k in range(CENTER_BASIS_DIM):
+                cur_pred = reconstruct_path(Z_va_ok @ best_W + best_b)
+                base_k_col = Z_va_ok @ best_W[:, k] + best_b[k]
+                cur_without_k = cur_pred - np.outer(base_k_col, PHI_CENTER[:, k])
+                k_best_a = alphas_per_k[k]
+                k_best_mse = best_mse
+                for alpha in self.ridge_alphas:
+                    a_f = float(alpha)
+                    cand_col = Z_va_ok @ w_grid[a_f][:, k] + b_grid[a_f][k]
+                    cand_pred = cur_without_k + np.outer(cand_col, PHI_CENTER[:, k])
+                    mse = _val_loss(cand_pred, Y_va_ok)
+                    if mse < k_best_mse:
+                        k_best_mse = mse
+                        k_best_a = a_f
+                if k_best_a != alphas_per_k[k]:
+                    best_W[:, k] = w_grid[k_best_a][:, k]
+                    best_b[k] = b_grid[k_best_a][k]
+                    alphas_per_k[k] = k_best_a
+                    best_mse = k_best_mse
 
         self._W = best_W
         self._b = best_b
         self.best_alpha = best_alpha
+        self.best_alphas_per_basis = tuple(alphas_per_k)
 
         # Tune strictly causal Kalman gain/alpha on purged validation split
         raw_va = reconstruct_path(Z_va @ self._W + self._b)
@@ -301,7 +373,7 @@ class HawkesPropagatorKalmanModel:
                 if kg == 0.0:
                     continue
                 adj = self._apply_kalman_online(raw_va, X_val, sess_val, gain=kg, alpha=ka)
-                mse = float(np.mean((adj[va_idx] - Y_va_ok) ** 2))
+                mse = _val_loss(adj[va_idx], Y_va_ok)
                 if mse < best_k_mse:
                     best_k_mse = mse
                     best_gain = kg
@@ -323,6 +395,7 @@ class HawkesPropagatorKalmanModel:
         self._cone_scale_hi = np.maximum(0.5, PSI_BAND @ np.maximum(0.0, psi_pinv @ raw_hi))
         return {
             "best_alpha": self.best_alpha,
+            "best_alphas_per_basis": list(self.best_alphas_per_basis),
             "kalman_gain": self._kalman_gain,
             "kalman_alpha": self._kalman_alpha,
             "val_mse": best_k_mse,
@@ -390,8 +463,8 @@ class HawkesPropagatorKalmanModel:
         assert self._W is not None
         x_row = np.asarray(x_step, dtype=np.float64).reshape(1, -1)
         z = self._transform(x_row)[0]
-        n_base = len(FEATURE_NAMES)
-        w_paths = self._W[:n_base] @ PHI_CENTER.T  # (F, 60)
+        n_base = len(self._kept_base_names)
+        w_paths = self._W[:n_base] @ PHI_CENTER.T  # (F_kept_base, 60)
         mean_w = np.mean(w_paths[:, 19:], axis=1)
         contrib = np.nan_to_num(z[:n_base] * mean_w, nan=0.0, posinf=0.0, neginf=0.0)
         order = np.argsort(np.abs(contrib))[::-1][:top_k]
@@ -400,7 +473,7 @@ class HawkesPropagatorKalmanModel:
             val = float(contrib[int(idx)])
             if abs(val) < 1e-4:
                 continue
-            fname = FEATURE_NAMES[int(idx)]
+            fname = self._kept_base_names[int(idx)]
             drivers.append({
                 "feature": fname,
                 "label_fa": _feature_label_fa(fname),
@@ -416,7 +489,14 @@ class HawkesPropagatorKalmanModel:
             "ridge_alphas": tuple(float(a) for a in self.ridge_alphas),
             "half_life_days": float(self.half_life_days),
             "kalman_decay_sec": float(self.kalman_decay_sec),
+            "exclude_calendar": bool(self.exclude_calendar),
+            "exclude_features": list(self.exclude_features),
+            "zero_intercept": bool(self.zero_intercept),
+            "horizon_normalize": bool(self.horizon_normalize),
+            "keep_mask": self._keep_mask.copy(),
+            "kept_base_names": list(self._kept_base_names),
             "best_alpha": float(self.best_alpha),
+            "best_alphas_per_basis": list(self.best_alphas_per_basis),
             "mean": self._mean.astype(np.float64).copy(),
             "std": self._std.astype(np.float64).copy(),
             "W": self._W.astype(np.float64).copy(),
@@ -432,11 +512,20 @@ class HawkesPropagatorKalmanModel:
     @classmethod
     def from_state_dict(cls, payload: dict[str, Any]) -> HawkesPropagatorKalmanModel:
         model = cls(
-            ridge_alphas=tuple(float(a) for a in payload.get("ridge_alphas", (2_000.0,))),
+            ridge_alphas=tuple(float(a) for a in payload.get("ridge_alphas", (5_000.0,))),
             half_life_days=float(payload["half_life_days"]),
             kalman_decay_sec=float(payload["kalman_decay_sec"]),
+            exclude_calendar=bool(payload.get("exclude_calendar", False)),
+            exclude_features=tuple(payload.get("exclude_features", ())),
+            zero_intercept=bool(payload.get("zero_intercept", False)),
+            horizon_normalize=bool(payload.get("horizon_normalize", False)),
         )
+        if "keep_mask" in payload:
+            model._keep_mask = np.asarray(payload["keep_mask"], dtype=bool).copy()
+        if "kept_base_names" in payload:
+            model._kept_base_names = list(payload["kept_base_names"])
         model.best_alpha = float(payload["best_alpha"])
+        model.best_alphas_per_basis = tuple(float(a) for a in payload.get("best_alphas_per_basis", ()))
         model._mean = np.asarray(payload["mean"], dtype=np.float64).copy()
         model._std = np.asarray(payload["std"], dtype=np.float64).copy()
         model._W = np.asarray(payload["W"], dtype=np.float64).copy()
@@ -465,8 +554,8 @@ class HawkesPropagatorKalmanModel:
 
     def top_pattern_weights_summary(self, top_k: int = 10) -> list[tuple[str, float]]:
         assert self._W is not None
-        # Impact norm on the 5m..15m slice of the trajectory
-        w_paths = self._W[:len(FEATURE_NAMES)] @ PHI_CENTER.T  # (F, 60)
+        n_base = len(self._kept_base_names)
+        w_paths = self._W[:n_base] @ PHI_CENTER.T  # (F_kept_base, 60)
         mags = np.mean(w_paths[:, 19:], axis=1)
         order = np.argsort(np.abs(mags))[::-1][:top_k]
-        return [(FEATURE_NAMES[int(i)], round(float(mags[int(i)]), 4)) for i in order]
+        return [(self._kept_base_names[int(i)], round(float(mags[int(i)]), 4)) for i in order]

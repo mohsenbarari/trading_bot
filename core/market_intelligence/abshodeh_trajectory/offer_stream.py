@@ -49,7 +49,19 @@ DEFAULT_LIVE_MARKET_STORE_DB: Final[Path] = Path(
     "/srv/trading-bot/market-data/market-store/market-store.sqlite"
 )
 DEFAULT_DATASET_CACHE_PATH: Final[Path] = Path(
-    "/srv/trading-bot/market-data/abshodeh-trajectory/cache/dataset_15s_full.npz"
+    "/srv/trading-bot/market-data/abshodeh-trajectory/cache/dataset_15s_v2.npz"
+)
+CALENDAR_FEATURE_NAMES: Final[tuple[str, ...]] = (
+    "sin_day", "cos_day", "sin_week", "cos_week",
+)
+WEEKDAY_CALENDAR_FEATURE_NAMES: Final[tuple[str, ...]] = (
+    "sin_week", "cos_week",
+)
+V2_STRUCTURAL_FEATURE_NAMES: Final[tuple[str, ...]] = (
+    "ph_ofi_3m", "ph_ofi_15m",
+    "swim_ofi_3m", "swim_ofi_15m",
+    "sp_ph_tom_z30m", "sp_swim_z30m", "sp_pn_tod_z30m",
+    "phys_share_3m",
 )
 _POSTGRES_CONTAINER: Final[str] = "market-private-pipeline-primary-market-database-1"
 _DEFAULT_POSTGRES_PASSWORD_FILE: Final[str] = "/srv/trading-bot/secure/market-data/postgres-password"
@@ -174,13 +186,14 @@ def _build_feature_names() -> tuple[str, ...]:
         "bull_med_score", "bear_med_score", "net_med_score",
         "bull_slow_score", "bear_slow_score", "net_slow_score",
         "net_micro_30s", "net_seq_lead_180s", "chop_ratio_30s",
-        "sin_day", "cos_day", "sin_week", "cos_week",
+        *V2_STRUCTURAL_FEATURE_NAMES,
+        *CALENDAR_FEATURE_NAMES,
     ])
     return tuple(names)
 
 
 FEATURE_NAMES: Final[tuple[str, ...]] = _build_feature_names()
-FEATURE_DIM: Final[int] = len(FEATURE_NAMES)  # 108 + 9 + 39 = 156
+FEATURE_DIM: Final[int] = len(FEATURE_NAMES)  # 108 + 9 + 39 + 8 = 164
 
 
 class ContinuousOfferStreamState:
@@ -192,8 +205,10 @@ class ContinuousOfferStreamState:
     """
 
     __slots__ = (
+        "_legacy_v1_mode",
         "_pat_fast", "_pat_med", "_pat_slow", "_last_decay_ts",
         "_buy_flow", "_sell_flow", "_last_flow_ts",
+        "_ph_buy_flow", "_ph_sell_flow", "_swim_buy_flow", "_swim_sell_flow",
         "_sub_bid", "_sub_ask", "_sub_bid_ts", "_sub_ask_ts",
         "_sub_last_px", "_sub_last_ts", "_sub_recent", "_sub_rej", "_sub_last_rej_ts",
         "_sub_half_spread",
@@ -202,13 +217,15 @@ class ContinuousOfferStreamState:
         "_pn_buy_streak", "_pn_sell_streak", "_pn_last_buy_streak_px", "_pn_last_sell_streak_px",
         "_pn_win", "_pn_price_hist", "_pn_same_px_buy", "_pn_same_px_sell",
         "_sub_last_move_dir", "_sub_last_move_ts",
-        "_prev_spreads", "_prev_spread_ts",
+        "_prev_spreads", "_prev_spread_ts", "_sub_spread_hist",
+        "_sp_ewma_mean", "_sp_ewma_var",
         "_last_global_ts", "_reopen_until_ts",
         "_mid_hist", "_vol_ewma_3m", "_vol_ewma_15m", "_vol_ewma_60m",
         "_last_mid_px", "_last_mid_ts", "_last_pn_ts",
     )
 
-    def __init__(self) -> None:
+    def __init__(self, *, legacy_v1_mode: bool = False) -> None:
+        self._legacy_v1_mode: bool = bool(legacy_v1_mode)
         self._pat_fast = np.zeros(PATTERN_COUNT, dtype=np.float64)
         self._pat_med = np.zeros(PATTERN_COUNT, dtype=np.float64)
         self._pat_slow = np.zeros(PATTERN_COUNT, dtype=np.float64)
@@ -216,6 +233,10 @@ class ContinuousOfferStreamState:
 
         self._buy_flow = np.zeros(3, dtype=np.float64)   # 30s, 120s, 300s
         self._sell_flow = np.zeros(3, dtype=np.float64)
+        self._ph_buy_flow = np.zeros(2, dtype=np.float64)    # 180s, 900s
+        self._ph_sell_flow = np.zeros(2, dtype=np.float64)
+        self._swim_buy_flow = np.zeros(2, dtype=np.float64)  # 180s, 900s
+        self._swim_sell_flow = np.zeros(2, dtype=np.float64)
         self._last_flow_ts: float = -1.0
 
         self._sub_bid = np.zeros(SUBMARKET_COUNT, dtype=np.float64)
@@ -248,6 +269,13 @@ class ContinuousOfferStreamState:
         self._sub_last_move_ts = np.full(SUBMARKET_COUNT, -1.0, dtype=np.float64)
         self._prev_spreads: dict[int, float] = {}
         self._prev_spread_ts: dict[int, float] = {}
+        self._sub_spread_hist: dict[int, deque[tuple[float, float]]] = {
+            SWIM: deque(maxlen=120),
+            REV: deque(maxlen=120),
+            PH_TOM: deque(maxlen=120),
+        }
+        self._sp_ewma_mean: dict[int, float] = {}
+        self._sp_ewma_var: dict[int, float] = {}
 
         self._last_global_ts: float = -1.0
         self._reopen_until_ts: float = -1.0
@@ -267,6 +295,10 @@ class ContinuousOfferStreamState:
         self._pat_slow.fill(0.0)
         self._buy_flow.fill(0.0)
         self._sell_flow.fill(0.0)
+        self._ph_buy_flow.fill(0.0)
+        self._ph_sell_flow.fill(0.0)
+        self._swim_buy_flow.fill(0.0)
+        self._swim_sell_flow.fill(0.0)
         self._sub_bid.fill(0.0)
         self._sub_ask.fill(0.0)
         self._sub_bid_ts.fill(-1.0)
@@ -296,6 +328,10 @@ class ContinuousOfferStreamState:
         self._sub_last_move_ts.fill(-1.0)
         self._prev_spreads.clear()
         self._prev_spread_ts.clear()
+        for sq in self._sub_spread_hist.values():
+            sq.clear()
+        self._sp_ewma_mean.clear()
+        self._sp_ewma_var.clear()
         self._reopen_until_ts = -1.0
         self._mid_hist.clear()
         self._last_mid_px = math.nan
@@ -322,11 +358,25 @@ class ContinuousOfferStreamState:
                 if dtf > 3_600.0:
                     self._buy_flow.fill(0.0)
                     self._sell_flow.fill(0.0)
+                    self._ph_buy_flow.fill(0.0)
+                    self._ph_sell_flow.fill(0.0)
+                    self._swim_buy_flow.fill(0.0)
+                    self._swim_sell_flow.fill(0.0)
                 else:
                     for k, tau in enumerate(FLOW_TAUS_SEC):
                         d = math.exp(-dtf / tau)
                         self._buy_flow[k] *= d
                         self._sell_flow[k] *= d
+                    d_180 = math.exp(-dtf / 180.0)
+                    d_900 = math.exp(-dtf / 900.0)
+                    self._ph_buy_flow[0] *= d_180
+                    self._ph_sell_flow[0] *= d_180
+                    self._ph_buy_flow[1] *= d_900
+                    self._ph_sell_flow[1] *= d_900
+                    self._swim_buy_flow[0] *= d_180
+                    self._swim_sell_flow[0] *= d_180
+                    self._swim_buy_flow[1] *= d_900
+                    self._swim_sell_flow[1] *= d_900
         self._last_flow_ts = ts
 
     def _emit(self, pid: int, weight: float = 1.0) -> None:
@@ -358,36 +408,59 @@ class ContinuousOfferStreamState:
         return True
 
     def _clean_pn_mid(self, ts: float) -> tuple[float, float]:
-        """Return ``(mid_price, spread_bps)`` eliminating bid-ask bounce noise."""
+        """Return ``(mid_price, spread_bps)`` eliminating bid-ask bounce & stale-quote lag."""
         b = self._sub_bid[PN_TOM]
         a = self._sub_ask[PN_TOM]
         bt = self._sub_bid_ts[PN_TOM]
         at = self._sub_ask_ts[PN_TOM]
-        b_ok = b > 0.0 and bt >= 0.0 and (ts - bt) <= 180.0
-        a_ok = a > 0.0 and at >= 0.0 and (ts - at) <= 180.0
-        if b_ok and a_ok:
-            if b <= a and (a - b) / a <= 0.015:
-                # Fresh two-sided book midpoint (update rolling half-spread)
-                hs = 0.5 * (a - b)
-                self._sub_half_spread[PN_TOM] = 0.90 * self._sub_half_spread[PN_TOM] + 0.10 * hs
-                mid = 0.5 * (a + b)
-                sp_bps = (a - b) / mid * 10_000.0
-                return mid, sp_bps
-            # Crossed book: recency-weighted midpoint
-            if abs(bt - at) <= 30.0:
-                mid = 0.5 * (a + b)
-                return mid, 0.0
-            if bt > at:
-                return b + self._sub_half_spread[PN_TOM], 2.0 * self._sub_half_spread[PN_TOM] / b * 10_000.0
-            return a - self._sub_half_spread[PN_TOM], 2.0 * self._sub_half_spread[PN_TOM] / a * 10_000.0
-        if b_ok:
-            mid = b + self._sub_half_spread[PN_TOM]
-            return mid, 2.0 * self._sub_half_spread[PN_TOM] / mid * 10_000.0
-        if a_ok:
-            mid = max(1.0, a - self._sub_half_spread[PN_TOM])
-            return mid, 2.0 * self._sub_half_spread[PN_TOM] / mid * 10_000.0
+        age_b = (ts - bt) if bt >= 0.0 else 9_999.0
+        age_a = (ts - at) if at >= 0.0 else 9_999.0
+        b_ok = b > 0.0 and bt >= 0.0 and age_b <= 180.0
+        a_ok = a > 0.0 and at >= 0.0 and age_a <= 180.0
+
+        if self._legacy_v1_mode:
+            if b_ok and a_ok:
+                if b <= a and (a - b) / a <= 0.015:
+                    hs = 0.5 * (a - b)
+                    self._sub_half_spread[PN_TOM] = 0.90 * self._sub_half_spread[PN_TOM] + 0.10 * hs
+                    mid = 0.5 * (a + b)
+                    return mid, (a - b) / mid * 10_000.0
+                if abs(bt - at) <= 30.0:
+                    return 0.5 * (a + b), 0.0
+                if bt > at:
+                    return b + self._sub_half_spread[PN_TOM], 2.0 * self._sub_half_spread[PN_TOM] / b * 10_000.0
+                return a - self._sub_half_spread[PN_TOM], 2.0 * self._sub_half_spread[PN_TOM] / a * 10_000.0
+            if b_ok:
+                mid = b + self._sub_half_spread[PN_TOM]
+                return mid, 2.0 * self._sub_half_spread[PN_TOM] / mid * 10_000.0
+            if a_ok:
+                mid = max(1.0, a - self._sub_half_spread[PN_TOM])
+                return mid, 2.0 * self._sub_half_spread[PN_TOM] / mid * 10_000.0
+            if self._sub_last_px[PN_TOM] > 0.0:
+                return self._sub_last_px[PN_TOM], 2.0 * self._sub_half_spread[PN_TOM] / self._sub_last_px[PN_TOM] * 10_000.0
+            return math.nan, 0.0
+
+        # V2: continuous exponential quote-age weighting eliminates artificial 30-180s stale-quote lag
+        both_fresh = (
+            b_ok and a_ok and age_b <= 30.0 and age_a <= 30.0
+            and abs(bt - at) <= 30.0 and b <= a and (a - b) / a <= 0.015
+        )
+        if both_fresh:
+            hs = 0.5 * (a - b)
+            self._sub_half_spread[PN_TOM] = 0.90 * self._sub_half_spread[PN_TOM] + 0.10 * hs
+        hs_cur = self._sub_half_spread[PN_TOM]
+        wb = math.exp(-max(0.0, age_b) / 20.0) if b_ok else 0.0
+        wa = math.exp(-max(0.0, age_a) / 20.0) if a_ok else 0.0
+        w_sum = wb + wa
+        if w_sum > 0.0:
+            m_b = b + hs_cur if b_ok else 0.0
+            m_a = max(1.0, a - hs_cur) if a_ok else 0.0
+            mid = (wb * m_b + wa * m_a) / w_sum
+            if both_fresh:
+                return mid, (a - b) / mid * 10_000.0
+            return mid, 2.0 * hs_cur / mid * 10_000.0
         if self._sub_last_px[PN_TOM] > 0.0:
-            return self._sub_last_px[PN_TOM], 2.0 * self._sub_half_spread[PN_TOM] / self._sub_last_px[PN_TOM] * 10_000.0
+            return self._sub_last_px[PN_TOM], 2.0 * hs_cur / self._sub_last_px[PN_TOM] * 10_000.0
         return math.nan, 0.0
 
     def ingest_offer(
@@ -484,6 +557,19 @@ class ContinuousOfferStreamState:
                 if ph_px > 0.0 and ph_ts >= 0.0 and (ts - ph_ts) <= 300.0 and price < ph_px:
                     self._emit(35)      # INVERSION_PH_DAT_LT_PH_TOM
 
+        # Track PH_TOM and SWIM order-flow imbalance (continuous V2 accumulators)
+        if not self._legacy_v1_mode:
+            if sub == PH_TOM:
+                if side == SIDE_BUY:
+                    self._ph_buy_flow += 1.0
+                elif side == SIDE_SELL:
+                    self._ph_sell_flow += 1.0
+            elif sub == SWIM:
+                if side == SIDE_BUY:
+                    self._swim_buy_flow += 1.0
+                elif side == SIDE_SELL:
+                    self._swim_sell_flow += 1.0
+
         # Only PN_TOM drives core flow, micro, sequence & lead-lag triggers
         if sub != PN_TOM:
             # Also allow secondary submarket moves to arm lead state immediately
@@ -511,7 +597,8 @@ class ContinuousOfferStreamState:
         ask = self._sub_ask[PN_TOM]
         bid_ts = self._sub_bid_ts[PN_TOM]
         ask_ts = self._sub_ask_ts[PN_TOM]
-        has_both = (bid > 0.0 and ask > 0.0 and bid_ts >= 0.0 and ask_ts >= 0.0 and abs(bid_ts - ask_ts) <= 120.0)
+        max_book_skew = 120.0 if self._legacy_v1_mode else 30.0
+        has_both = (bid > 0.0 and ask > 0.0 and bid_ts >= 0.0 and ask_ts >= 0.0 and abs(bid_ts - ask_ts) <= max_book_skew)
         cur_spread = (ask - bid) if has_both else math.nan
 
         if side == SIDE_BUY:
@@ -625,14 +712,30 @@ class ContinuousOfferStreamState:
             m_ts = self._sub_last_move_ts[src_sub]
             if m_ts >= 0.0 and 0.0 <= (ts - m_ts) <= 120.0:
                 m_dir = self._sub_last_move_dir[src_sub]
-                # Compare against PN_TOM's recent 15s change
-                if phist and (ts - phist[0][0]) >= 5.0:
-                    p_ref = phist[0][1]
-                    pn_bps = (price - p_ref) / p_ref * 10_000.0
-                    if m_dir > 0 and pn_bps <= 3.0:
-                        self._emit(up_pid)
-                    elif m_dir < 0 and pn_bps >= -3.0:
-                        self._emit(dn_pid)
+                if self._legacy_v1_mode:
+                    if phist and (ts - phist[0][0]) >= 5.0:
+                        p_ref = phist[0][1]
+                        pn_bps = (price - p_ref) / p_ref * 10_000.0
+                        if m_dir > 0 and pn_bps <= 3.0:
+                            self._emit(up_pid)
+                        elif m_dir < 0 and pn_bps >= -3.0:
+                            self._emit(dn_pid)
+                else:
+                    # V2: compare against PN_TOM's TRUE recent 15-45s move (not 180s-old phist[0]!)
+                    p_ref = 0.0
+                    for t_h, p_h in reversed(phist):
+                        age_h = ts - t_h
+                        if 15.0 <= age_h <= 45.0:
+                            p_ref = p_h
+                            break
+                        if age_h > 45.0:
+                            break
+                    if p_ref > 0.0:
+                        pn_bps = (price - p_ref) / p_ref * 10_000.0
+                        if m_dir > 0 and pn_bps <= 3.0:
+                            self._emit(up_pid)
+                        elif m_dir < 0 and pn_bps >= -3.0:
+                            self._emit(dn_pid)
 
     def _lookup_mid_ret(self, ts: float, lookback_sec: float, cur_mid: float) -> float:
         if not (math.isfinite(cur_mid) and cur_mid > 0.0) or not self._mid_hist:
@@ -724,13 +827,29 @@ class ContinuousOfferStreamState:
                 return max(-400.0, min(400.0, (sx - mid_px) / mid_px * 10_000.0))
             return 0.0
 
+        sp_vals: dict[int, float] = {}
         for s_idx in (SWIM, REV, PH_TOM, PN_TOD, PH_TOD, PH_DAT):
-            feat[off] = _sub_sp(s_idx)
+            sv = _sub_sp(s_idx)
+            sp_vals[s_idx] = sv
+            feat[off] = sv
             off += 1
         for s_idx in (SWIM, REV, PH_TOM):
-            sp_now = _sub_sp(s_idx)
-            sp_old = self._prev_spreads.get(s_idx, sp_now)
-            feat[off] = max(-200.0, min(200.0, sp_now - sp_old))
+            sp_now = sp_vals[s_idx]
+            if self._legacy_v1_mode:
+                sp_old = self._prev_spreads.get(s_idx, sp_now)
+                feat[off] = max(-200.0, min(200.0, sp_now - sp_old))
+            else:
+                sh = self._sub_spread_hist[s_idx]
+                sp_old = sp_now
+                target_t = ts_readout - 120.0
+                for t_s, v_s in reversed(sh):
+                    if t_s <= target_t:
+                        if (target_t - t_s) <= 60.0:
+                            sp_old = v_s
+                        break
+                feat[off] = max(-200.0, min(200.0, sp_now - sp_old))
+                if not sh or (ts_readout - sh[-1][0]) >= 14.0:
+                    sh.append((ts_readout, sp_now))
             off += 1
 
         # 6. Family confluence summaries (12)
@@ -751,7 +870,38 @@ class ContinuousOfferStreamState:
         )
         off += 12
 
-        # 7. Tehran cyclical clock features (4)
+        # 7. V2 stationary structural features (8; zeros in legacy_v1_mode)
+        if not self._legacy_v1_mode:
+            ph_b3, ph_s3 = self._ph_buy_flow[0], self._ph_sell_flow[0]
+            ph_b15, ph_s15 = self._ph_buy_flow[1], self._ph_sell_flow[1]
+            sw_b3, sw_s3 = self._swim_buy_flow[0], self._swim_sell_flow[0]
+            sw_b15, sw_s15 = self._swim_buy_flow[1], self._swim_sell_flow[1]
+            feat[off] = (ph_b3 - ph_s3) / (ph_b3 + ph_s3 + 1.0)
+            feat[off + 1] = (ph_b15 - ph_s15) / (ph_b15 + ph_s15 + 1.0)
+            feat[off + 2] = (sw_b3 - sw_s3) / (sw_b3 + sw_s3 + 1.0)
+            feat[off + 3] = (sw_b15 - sw_s15) / (sw_b15 + sw_s15 + 1.0)
+            alpha_30m = 2.0 / 121.0  # 30m EWMA on 15s ticks
+            for k_off, s_idx in enumerate((PH_TOM, SWIM, PN_TOD)):
+                sv = sp_vals[s_idx]
+                st_sub = self._sub_last_ts[s_idx]
+                if st_sub >= 0.0 and (ts_readout - st_sub) <= 600.0:
+                    mu = self._sp_ewma_mean.get(s_idx, sv)
+                    var = self._sp_ewma_var.get(s_idx, 100.0)
+                    diff = sv - mu
+                    mu_new = mu + alpha_30m * diff
+                    var_new = (1.0 - alpha_30m) * (var + alpha_30m * diff * diff)
+                    self._sp_ewma_mean[s_idx] = mu_new
+                    self._sp_ewma_var[s_idx] = max(4.0, var_new)
+                    z_sp = diff / math.sqrt(max(4.0, var))
+                    feat[off + 4 + k_off] = max(-5.0, min(5.0, z_sp))
+                else:
+                    feat[off + 4 + k_off] = 0.0
+            pn_tot3 = self._buy_flow[1] + self._sell_flow[1]
+            ph_tot3 = ph_b3 + ph_s3
+            feat[off + 7] = ph_tot3 / (pn_tot3 + ph_tot3 + 1.0)
+        off += 8
+
+        # 8. Tehran cyclical clock features (4)
         clk = tehran_clock_info(ts_readout)
         feat[off] = clk.sin_day
         feat[off + 1] = clk.cos_day
@@ -1057,6 +1207,7 @@ def build_15s_dataset(
     live_store_db: Path | str | None = None,
     cache_path: Path | str | None = DEFAULT_DATASET_CACHE_PATH,
     force_rebuild: bool = False,
+    legacy_v1_mode: bool = False,
     since_epoch: int | None = None,
     until_epoch: int | None = None,
     log_progress: bool = True,
@@ -1112,7 +1263,7 @@ def build_15s_dataset(
             params,
         )
 
-        state = ContinuousOfferStreamState()
+        state = ContinuousOfferStreamState(legacy_v1_mode=legacy_v1_mode)
         ts_list: list[int] = []
         sess_list: list[int] = []
         mid_list: list[float] = []

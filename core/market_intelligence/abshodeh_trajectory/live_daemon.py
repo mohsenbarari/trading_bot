@@ -211,6 +211,7 @@ class AbshodehTrajectoryEngine:
         self.last_active: dict[str, Any] = {"top_patterns": [], "net_fast_score": 0.0, "net_med_score": 0.0, "chop_ratio_30s": 0.0}
         self.last_drivers: list[dict[str, Any]] = []
         self.last_trajectory: dict[str, Any] | None = None
+        self._recent_feats: deque[tuple[float, np.ndarray]] = deque(maxlen=120)
         self._last_prune_ep: int = 0
         self.latest_payload: dict[str, Any] = {}
 
@@ -232,11 +233,17 @@ class AbshodehTrajectoryEngine:
         if not force and st_ns == self._bundle_mtime_ns and self.predictor is not None:
             return False
         bundle = load_trajectory_bundle(self.bundle_path, self.meta_path)
-        self.predictor = OnlineTrajectoryPredictor(bundle)
+        new_pred = OnlineTrajectoryPredictor(bundle)
+        # Re-warm Kalman/GRU hidden states mid-session on hot reload!
+        if not force and self._recent_feats:
+            for r_ts, r_feat in self._recent_feats:
+                new_pred.step(r_feat, r_ts)
+        self.predictor = new_pred
         self._bundle_mtime_ns = st_ns
         print(
             f"[daemon] Loaded bundle v={bundle.meta.get('model_version')} "
             f"trained_epoch={bundle.meta.get('trained_epoch')} "
+            f"rewarmed={len(self._recent_feats) if not force else 0} "
             f"weights={bundle.meta.get('blend_weights')}",
             flush=True,
         )
@@ -278,8 +285,9 @@ class AbshodehTrajectoryEngine:
         """Replay recent hours chronologically to warm stream + GRU/Kalman states."""
         with self.lock:
             now_ep = int(now_epoch if now_epoch is not None else time.time())
-            last_closed = (now_ep // STEP_SEC) * STEP_SEC
+            last_closed = ((now_ep - 3) // STEP_SEC) * STEP_SEC
             self._load_or_reload_bundle(force=True)
+            self._recent_feats.clear()
             assert self.predictor is not None
 
             since_ep = now_ep - int(lookback_hours * 3_600)
@@ -320,6 +328,7 @@ class AbshodehTrajectoryEngine:
                     offers_in_tick = 0
                     return
                 pred = self.predictor.step(feat, float(t_ep))  # type: ignore[union-attr]
+                self._recent_feats.append((float(t_ep), feat.copy()))
                 if t_ep >= backfill_since:
                     self.store.upsert_tick(t_ep, mid_px, float(feat[_IDX_MID_SPREAD]), pn_age, offers_in_tick, active)
                 self.last_active = active
@@ -405,6 +414,7 @@ class AbshodehTrajectoryEngine:
                 feat, mid_px, pn_age, active = self.stream.snapshot_features(float(tick_ep))
                 if math.isfinite(mid_px) and mid_px > 0.0 and pn_age <= 300.0:
                     pred = self.predictor.step(feat, float(tick_ep))
+                    self._recent_feats.append((float(tick_ep), feat.copy()))
                     meta = self.predictor.bundle.meta
                     self.store.upsert_tick(tick_ep, mid_px, float(feat[_IDX_MID_SPREAD]), pn_age, ingested, active)
                     self.store.upsert_forecast(

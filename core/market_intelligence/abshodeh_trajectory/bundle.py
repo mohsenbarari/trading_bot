@@ -22,9 +22,11 @@ from .basis import HORIZON_STEPS
 from .models.blend import OOFPhysicsNeuralBlend
 from .models.hawkes_propagator import HawkesOnlineState, HawkesPropagatorKalmanModel
 from .models.online_gru import OnlineGRUTrajectoryModel
+from .models.residual_hgb import ResidualHGBTrajectoryModel
 from .offer_stream import FEATURE_NAMES
 
-BUNDLE_SCHEMA_VERSION: Final[str] = "abshodeh_trajectory_bundle_v1"
+BUNDLE_SCHEMA_VERSION: Final[str] = "abshodeh_trajectory_bundle_v2"
+_LEGACY_SCHEMA_VERSIONS: Final[frozenset[str]] = frozenset({"abshodeh_trajectory_bundle_v1"})
 DEFAULT_BUNDLE_DIR: Final[Path] = Path(
     "/srv/trading-bot/market-data/abshodeh-trajectory/models"
 )
@@ -40,6 +42,7 @@ class TrajectoryBundle:
     gru: OnlineGRUTrajectoryModel
     blend: OOFPhysicsNeuralBlend
     meta: dict[str, Any]
+    residual_hgb: ResidualHGBTrajectoryModel | None = None
 
 
 def _backup_if_exists(path: Path) -> None:
@@ -72,6 +75,7 @@ def save_trajectory_bundle(
         "hawkes": bundle.hawkes.export_state_dict(),
         "gru": bundle.gru.export_state_dict(),
         "blend": bundle.blend.export_state_dict(),
+        "residual_hgb": bundle.residual_hgb.export_state_dict() if bundle.residual_hgb is not None else None,
     }
 
     _backup_if_exists(b_path)
@@ -122,7 +126,9 @@ def load_trajectory_bundle(
     hawkes = HawkesPropagatorKalmanModel.from_state_dict(payload["hawkes"])
     gru = OnlineGRUTrajectoryModel.from_state_dict(payload["gru"])
     blend = OOFPhysicsNeuralBlend.from_state_dict(payload["blend"])
-    return TrajectoryBundle(hawkes=hawkes, gru=gru, blend=blend, meta=meta)
+    res_raw = payload.get("residual_hgb")
+    res_hgb = ResidualHGBTrajectoryModel.from_state_dict(res_raw) if res_raw is not None else None
+    return TrajectoryBundle(hawkes=hawkes, gru=gru, blend=blend, meta=meta, residual_hgb=res_hgb)
 
 
 class OnlineTrajectoryPredictor:
@@ -150,6 +156,11 @@ class OnlineTrajectoryPredictor:
         h10, h50, h90, self.hawkes_state = self.bundle.hawkes.step_online(
             x_arr, self.hawkes_state
         )
+        if self.bundle.residual_hgb is not None:
+            r50 = self.bundle.residual_hgb.step_online_residual(x_arr)
+            h10 = h10 + r50
+            h50 = h50 + r50
+            h90 = h90 + r50
         g10, g50, g90, self.gru_h = self.bundle.gru.step_online(
             x_arr, self.gru_h
         )

@@ -50,9 +50,14 @@ from core.market_intelligence.abshodeh_trajectory.live_daemon import (
 )
 from core.market_intelligence.abshodeh_trajectory.live_store import LiveTrajectoryStore
 from core.market_intelligence.abshodeh_trajectory.offer_stream import (
+    CALENDAR_FEATURE_NAMES,
+    PH_TOM,
     PN_TOM,
     SIDE_BUY,
     SIDE_SELL,
+    SWIM,
+    V2_STRUCTURAL_FEATURE_NAMES,
+    WEEKDAY_CALENDAR_FEATURE_NAMES,
     build_15s_dataset,
     fetch_live_market_store_offers,
 )
@@ -61,6 +66,7 @@ from core.market_intelligence.abshodeh_trajectory.models import (
     HawkesPropagatorKalmanModel,
     OOFPhysicsNeuralBlend,
     OnlineGRUTrajectoryModel,
+    ResidualHGBTrajectoryModel,
 )
 
 
@@ -74,8 +80,9 @@ def test_zero_imports_from_v4_brain() -> None:
     py_files = list(pkg_dir.rglob("*.py")) + [
         REPO_ROOT / "scripts" / "train_abshodeh_trajectory_bundle.py",
         REPO_ROOT / "scripts" / "run_abshodeh_trajectory_daemon.py",
+        REPO_ROOT / "scripts" / "benchmark_abshodeh_v1_vs_v2.py",
     ]
-    assert len(py_files) >= 10
+    assert len(py_files) >= 12
     for pf in py_files:
         tree = ast.parse(pf.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
@@ -147,7 +154,7 @@ def test_stream_future_offer_mutation_invariance() -> None:
     assert not np.array_equal(fa, fb_check)
 
 
-def _make_synth_data(n: int = 320, f_dim: int = 156, seed: int = 7) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+def _make_synth_data(n: int = 320, f_dim: int = len(FEATURE_NAMES), seed: int = 7) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     rng = np.random.default_rng(seed)
     X = rng.normal(0.0, 1.0, size=(n, f_dim)).astype(np.float32)
     sess = np.zeros(n, dtype=np.int32)
@@ -572,3 +579,175 @@ def test_conditional_physical_offers_excluded_from_live_reader_and_dataset(tmp_p
 
     ds = build_15s_dataset(archive_db=ar_db, cache_path=None, log_progress=False)
     assert ds["offer_count"] == 2
+
+
+def test_v2_mid_eliminates_stale_quote_lag() -> None:
+    t0 = _open_tehran_epoch()
+    st_v2 = ContinuousOfferStreamState(legacy_v1_mode=False)
+    st_v1 = ContinuousOfferStreamState(legacy_v1_mode=True)
+    # Simultaneous fresh book: BUY 100.0M, SELL 100.1M -> mid 100.05M, hs = 50k
+    for st in (st_v2, st_v1):
+        st.ingest_offer(float(t0), PN_TOM, SIDE_BUY, 100_000_000.0)
+        st.ingest_offer(float(t0), PN_TOM, SIDE_SELL, 100_100_000.0)
+    _, mid_v2_0, _, _ = st_v2.snapshot_features(float(t0))
+    _, mid_v1_0, _, _ = st_v1.snapshot_features(float(t0))
+    assert abs(mid_v2_0 - 100_050_000.0) < 1.0
+    assert abs(mid_v1_0 - 100_050_000.0) < 1.0
+
+    # 60s later, market jumps +50 bps and a fresh BUY arrives at 100.5M (SELL still stale at 100.1M!)
+    st_v2.ingest_offer(float(t0 + 60), PN_TOM, SIDE_BUY, 100_500_000.0)
+    _, mid_v2_60, _, _ = st_v2.snapshot_features(float(t0 + 60))
+    # V2 exponential quote-age weighting tracks fresh BUY + hs (~100.54M), NOT stale 100.1M!
+    assert abs(mid_v2_60 - 100_550_000.0) < 25_000.0
+
+
+def test_v2_dsp_120s_and_lead_window_fixed() -> None:
+    t0 = _open_tehran_epoch()
+    st = ContinuousOfferStreamState(legacy_v1_mode=False)
+    # Base PN_TOM = 100.0M, PH_TOM = 99.8M (-20 bps)
+    st.ingest_offer(float(t0), PN_TOM, SIDE_BUY, 99_950_000.0)
+    st.ingest_offer(float(t0), PN_TOM, SIDE_SELL, 100_050_000.0)
+    st.ingest_offer(float(t0), PH_TOM, SIDE_BUY, 99_800_000.0)
+    st.snapshot_features(float(t0))
+
+    # Populate ticks every 15s up to t0+135, jumping PH_TOM up +20 bps at t0+135
+    for k in range(1, 9):
+        st.ingest_offer(float(t0 + k * 15), PN_TOM, SIDE_BUY, 99_950_000.0)
+        st.ingest_offer(float(t0 + k * 15), PN_TOM, SIDE_SELL, 100_050_000.0)
+        st.snapshot_features(float(t0 + k * 15))
+    st.ingest_offer(float(t0 + 135), PH_TOM, SIDE_BUY, 100_000_000.0)
+    f_135, _, _, _ = st.snapshot_features(float(t0 + 135))
+    i_dsp = FEATURE_NAMES.index("dsp_ph_tom_120s")
+    assert abs(f_135[i_dsp] - 20.0) < 2.0, f"Expected ~+20 bps 120s spread delta, got {f_135[i_dsp]}"
+
+    # Test LEAD_SWIM_TO_PN_UP ignores 180s-old PN_TOM move and compares against recent 15-45s!
+    st_lead = ContinuousOfferStreamState(legacy_v1_mode=False)
+    st_lead.ingest_offer(float(t0), PN_TOM, SIDE_BUY, 100_000_000.0)
+    # 160s later, PN_TOM already rallied +20 bps between t0 and t0+130, and stayed flat t0+130..t0+160
+    st_lead.ingest_offer(float(t0 + 130), PN_TOM, SIDE_BUY, 100_200_000.0)
+    st_lead.ingest_offer(float(t0 + 150), SWIM, SIDE_BUY, 100_300_000.0)
+    st_lead.ingest_offer(float(t0 + 155), SWIM, SIDE_BUY, 100_400_000.0)  # +10 bps move in SWIM
+    st_lead.ingest_offer(float(t0 + 160), PN_TOM, SIDE_BUY, 100_200_000.0)  # 0 bps in last 30s (vs +20 bps since t0!)
+    f_lead, _, _, _ = st_lead.snapshot_features(float(t0 + 160))
+    assert f_lead[FEATURE_NAMES.index("pat_LEAD_SWIM_TO_PN_UP_30s")] > 0.0
+
+
+def test_v2_calendar_excluded_from_directional_predictions() -> None:
+    X, Y, sess, valid = _make_synth_data(n=300, seed=55)
+    tr, va = slice(0, 180), slice(180, 300)
+    hk = HawkesPropagatorKalmanModel(exclude_calendar=True, zero_intercept=True, horizon_normalize=True)
+    hk.fit(X[tr], Y[tr], sess[tr], valid[tr], X[va], Y[va], sess[va], valid[va])
+    hk_oof = hk.predict_trajectory_batch(X[tr], sess[tr])[1]
+    hk_va = hk.predict_trajectory_batch(X[va], sess[va])[1]
+
+    rh = ResidualHGBTrajectoryModel(min_samples_leaf=10, max_iter=15, train_stride=1)
+    rh.fit(X[tr], Y[tr], hk_oof, valid[tr], X[va], Y[va], hk_va, valid[va])
+    rh._resid_scale = 0.5  # force non-zero residual to test invariance
+
+    gr = OnlineGRUTrajectoryModel(seq_len=16, epochs=1, batch_size=32, train_stride=2, num_threads=2, exclude_calendar=True)
+    gr.fit(X[tr], Y[tr], sess[tr], valid[tr], X[va], Y[va], sess[va], valid[va])
+
+    X_eval = X[220:260].copy()
+    X_mut = X_eval.copy()
+    for cname in CALENDAR_FEATURE_NAMES:
+        X_mut[:, FEATURE_NAMES.index(cname)] = 999.0
+    s_eval = np.zeros(len(X_eval), dtype=np.int32)
+
+    assert np.max(np.abs(hk.predict_trajectory_batch(X_eval, s_eval)[1] - hk.predict_trajectory_batch(X_mut, s_eval)[1])) == 0.0
+    assert np.max(np.abs(rh.predict_residual_batch(X_eval) - rh.predict_residual_batch(X_mut))) == 0.0
+    assert np.max(np.abs(gr.predict_trajectory_batch(X_eval, s_eval)[1] - gr.predict_trajectory_batch(X_mut, s_eval)[1])) == 0.0
+
+
+def test_v2_custom_exclude_features_invariance() -> None:
+    X, Y, sess, valid = _make_synth_data(n=300, seed=59)
+    tr, va = slice(0, 180), slice(180, 300)
+    hk_ex = HawkesPropagatorKalmanModel(exclude_features=WEEKDAY_CALENDAR_FEATURE_NAMES)
+    hk_ex.fit(X[tr], Y[tr], sess[tr], valid[tr], X[va], Y[va], sess[va], valid[va])
+    gr_ex = OnlineGRUTrajectoryModel(
+        seq_len=16,
+        epochs=1,
+        batch_size=32,
+        train_stride=2,
+        num_threads=2,
+        exclude_features=WEEKDAY_CALENDAR_FEATURE_NAMES,
+    )
+    gr_ex.fit(X[tr], Y[tr], sess[tr], valid[tr], X[va], Y[va], sess[va], valid[va])
+
+    X_eval = X[220:260].copy()
+    X_mut_wd = X_eval.copy()
+    for cname in WEEKDAY_CALENDAR_FEATURE_NAMES:
+        X_mut_wd[:, FEATURE_NAMES.index(cname)] = 999.0
+    s_eval = np.zeros(len(X_eval), dtype=np.int32)
+
+    assert np.max(np.abs(hk_ex.predict_trajectory_batch(X_eval, s_eval)[1] - hk_ex.predict_trajectory_batch(X_mut_wd, s_eval)[1])) == 0.0
+    assert np.max(np.abs(gr_ex.predict_trajectory_batch(X_eval, s_eval)[1] - gr_ex.predict_trajectory_batch(X_mut_wd, s_eval)[1])) == 0.0
+    assert "sin_day" in hk_ex._kept_base_names and "cos_day" in hk_ex._kept_base_names
+    assert "sin_week" not in hk_ex._kept_base_names and "cos_week" not in hk_ex._kept_base_names
+
+    hk_def = HawkesPropagatorKalmanModel()
+    for cname in CALENDAR_FEATURE_NAMES + V2_STRUCTURAL_FEATURE_NAMES:
+        assert cname in hk_def._kept_base_names, f"Default V2 Hawkes must keep {cname}"
+
+
+def test_residual_hgb_causality_and_v2_bundle_roundtrip(tmp_path: Path) -> None:
+    X, Y, sess, valid = _make_synth_data(n=260, seed=67)
+    tr, va = slice(0, 160), slice(160, 260)
+    hk = HawkesPropagatorKalmanModel()
+    hk.fit(X[tr], Y[tr], sess[tr], valid[tr], X[va], Y[va], sess[va], valid[va])
+    gr = OnlineGRUTrajectoryModel(seq_len=16, epochs=1, batch_size=32, train_stride=2, num_threads=2)
+    gr.fit(X[tr], Y[tr], sess[tr], valid[tr], X[va], Y[va], sess[va], valid[va])
+
+    rh = ResidualHGBTrajectoryModel(min_samples_leaf=10, max_iter=15, train_stride=1)
+    rh.fit(X[tr], Y[tr], hk.predict_trajectory_batch(X[tr], sess[tr])[1], valid[tr], X[va], Y[va], hk.predict_trajectory_batch(X[va], sess[va])[1], valid[va])
+    rh._resid_scale = 0.5
+
+    # Batch vs online residual parity
+    rb = rh.predict_residual_batch(X[200:220])
+    for i in range(20):
+        ro = rh.step_online_residual(X[200 + i])
+        assert np.max(np.abs(ro - rb[i])) < 1e-5
+
+    # Future mutation invariance
+    X_m = X[200:220].copy()
+    X_m[11:] = 50.0
+    assert np.max(np.abs(rh.predict_residual_batch(X[200:220])[:11] - rh.predict_residual_batch(X_m)[:11])) == 0.0
+
+    # V2 bundle roundtrip with ResidualHGB attached
+    bl = OOFPhysicsNeuralBlend(["HAWKES_PROPAGATOR_KALMAN", "ONLINE_GRU_TRAJECTORY"])
+    bl.fit_from_val_predictions([hk.predict_trajectory_batch(X[va], sess[va]), gr.predict_trajectory_batch(X[va], sess[va])], Y[va], valid[va])
+    bundle = TrajectoryBundle(
+        hawkes=hk, gru=gr, blend=bl, residual_hgb=rh,
+        meta={"model_version": "test_v2", "trained_epoch": 1798800000, "p60_abs_5m_bps": 1.5, "p80_abs_5m_bps": 2.5},
+    )
+    bp, mp = tmp_path / "b.pt", tmp_path / "m.json"
+    save_trajectory_bundle(bundle, bp, mp)
+    loaded = load_trajectory_bundle(bp, mp)
+    assert loaded.residual_hgb is not None
+    p1, p2 = OnlineTrajectoryPredictor(bundle), OnlineTrajectoryPredictor(loaded)
+    t0 = _open_tehran_epoch()
+    for i in range(5):
+        o1 = p1.step(X[200 + i], float(t0 + i * 15))
+        o2 = p2.step(X[200 + i], float(t0 + i * 15))
+        assert np.max(np.abs(o1["p50"] - o2["p50"])) == 0.0
+
+
+def test_daemon_hot_reload_rewarms_predictor(tmp_path: Path) -> None:
+    X, Y, sess, valid = _make_synth_data(n=200, seed=71)
+    tr, va = slice(0, 120), slice(120, 200)
+    hk = HawkesPropagatorKalmanModel()
+    hk.fit(X[tr], Y[tr], sess[tr], valid[tr], X[va], Y[va], sess[va], valid[va])
+    hk._kalman_gain = -0.35
+    gr = OnlineGRUTrajectoryModel(seq_len=16, epochs=1, batch_size=32, train_stride=2, num_threads=2)
+    gr.fit(X[tr], Y[tr], sess[tr], valid[tr], X[va], Y[va], sess[va], valid[va])
+    bl = OOFPhysicsNeuralBlend(["HAWKES_PROPAGATOR_KALMAN", "ONLINE_GRU_TRAJECTORY"])
+    bl.fit_from_val_predictions([hk.predict_trajectory_batch(X[va], sess[va]), gr.predict_trajectory_batch(X[va], sess[va])], Y[va], valid[va])
+    bp, mp = tmp_path / "b.pt", tmp_path / "m.json"
+    save_trajectory_bundle(TrajectoryBundle(hk, gr, bl, {"model_version": "v2", "trained_epoch": 100}), bp, mp)
+
+    engine = AbshodehTrajectoryEngine(bundle_path=bp, meta_path=mp, live_store_db=tmp_path / "ms.sqlite", ledger_db=tmp_path / "l.sqlite", latest_json_path=tmp_path / "j.json")
+    t0 = _open_tehran_epoch()
+    for i in range(6):
+        engine._recent_feats.append((float(t0 + i * 15), X[150 + i].copy()))
+    assert engine._load_or_reload_bundle(force=False) is True
+    assert engine.predictor is not None and engine.predictor.gru_h is not None
+    assert engine.predictor.hawkes_state is not None and engine.predictor.hawkes_state.initialized is True

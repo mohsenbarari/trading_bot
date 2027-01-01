@@ -24,6 +24,9 @@ class OOFPhysicsNeuralBlend:
         val_preds: list[tuple[np.ndarray, np.ndarray, np.ndarray]],
         Y_val: np.ndarray,
         valid_val: np.ndarray,
+        *,
+        horizon_weights: np.ndarray | None = None,
+        horizon_normalize: bool = False,
     ) -> dict[str, float]:
         k = len(val_preds)
         if k == 0:
@@ -32,9 +35,18 @@ class OOFPhysicsNeuralBlend:
         y_ok = np.asarray(Y_val[idx], dtype=np.float64)
         p50_stack = np.stack([np.asarray(p[1][idx], dtype=np.float64) for p in val_preds], axis=0)  # (K, N, 60)
 
+        if horizon_weights is not None:
+            hw = np.asarray(horizon_weights, dtype=np.float64).reshape(-1)
+        elif horizon_normalize:
+            y_std_h = np.maximum(1.5, np.std(y_ok, axis=0))
+            inv_var = 1.0 / (y_std_h * y_std_h)
+            hw = inv_var / max(1e-8, float(np.mean(inv_var)))
+        else:
+            hw = np.ones(HORIZON_STEPS, dtype=np.float64)
+
         def loss_fn(w: np.ndarray) -> float:
             pred = np.tensordot(w, p50_stack, axes=(0, 0))
-            return float(np.mean((pred - y_ok) ** 2))
+            return float(np.mean(((pred - y_ok) ** 2) * hw[None, :]))
 
         w0 = np.full(k, 1.0 / k, dtype=np.float64)
         cons = [{"type": "eq", "fun": lambda w: float(np.sum(w) - 1.0)}]
