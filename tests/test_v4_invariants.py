@@ -652,7 +652,7 @@ def test_v402_live_runner_closed_skip_raw_cqr_and_mask_active(tmp_path: Path):
         data_dir=data_dir, ohlcv_db=odb,
         intermarket_db=tmp_path / "no_im.sqlite3", xau_inst_db=tmp_path / "no_td.sqlite3",
         news_db=ndb, macro_db=tmp_path / "no_macro.sqlite3",
-        enable_ai=False, refresh_feeds=False, as_of_epoch=T,
+        enable_ai=False, news_advisory_only=False, refresh_feeds=False, as_of_epoch=T,
     )
     assert snap_shock["desk_errors"] == {}
     assert snap_shock["l4_news_shock_active"] is True
@@ -1051,8 +1051,8 @@ def test_v403_live_runner_enable_ai_respects_mask_active(tmp_path: Path):
         data_dir=data_dir, ohlcv_db=odb,
         intermarket_db=tmp_path / "no_im.sqlite3", xau_inst_db=tmp_path / "no_td.sqlite3",
         news_db=ndb, macro_db=tmp_path / "no_macro.sqlite3",
-        enable_ai=True, ai_policy="CONFLICT_OR_SHOCK", ai_call_fn=_mock_ai,
-        refresh_feeds=False, as_of_epoch=T,
+        enable_ai=True, ai_policy="CONFLICT_OR_SHOCK", news_advisory_only=False,
+        ai_call_fn=_mock_ai, refresh_feeds=False, as_of_epoch=T,
     )
     assert snap["desk_errors"] == {}
     assert snap["l4_news_shock_active"] is True
@@ -3566,7 +3566,7 @@ def test_v41_stabilization_ai_advisory_default_and_opt_in_prob50_guard(tmp_path:
         data_dir=base_dir, ohlcv_db=odb,
         intermarket_db=tmp_path / "no_im.sqlite3", xau_inst_db=tmp_path / "no_td.sqlite3",
         news_db=ndb, macro_db=tmp_path / "no_macro.sqlite3",
-        enable_ai=False, refresh_feeds=False, as_of_epoch=T,
+        enable_ai=False, news_advisory_only=False, refresh_feeds=False, as_of_epoch=T,
     )
 
     def _mock_downgrade(_mid: str, _sp: str, _uc: str):
@@ -3580,8 +3580,8 @@ def test_v41_stabilization_ai_advisory_default_and_opt_in_prob50_guard(tmp_path:
         data_dir=adv_dir, ohlcv_db=odb,
         intermarket_db=tmp_path / "no_im.sqlite3", xau_inst_db=tmp_path / "no_td.sqlite3",
         news_db=ndb, macro_db=tmp_path / "no_macro.sqlite3",
-        enable_ai=True, ai_policy="CONFLICT_OR_SHOCK", ai_call_fn=_mock_downgrade,
-        refresh_feeds=False, as_of_epoch=T,
+        enable_ai=True, ai_policy="CONFLICT_OR_SHOCK", news_advisory_only=False,
+        ai_call_fn=_mock_downgrade, refresh_feeds=False, as_of_epoch=T,
     )
     for hk in ("120", "240"):
         hb = snap_base["horizons"][hk]
@@ -3603,7 +3603,7 @@ def test_v41_stabilization_ai_advisory_default_and_opt_in_prob50_guard(tmp_path:
         data_dir=optin_dir, ohlcv_db=odb,
         intermarket_db=tmp_path / "no_im.sqlite3", xau_inst_db=tmp_path / "no_td.sqlite3",
         news_db=ndb, macro_db=tmp_path / "no_macro.sqlite3",
-        enable_ai=True, ai_policy="CONFLICT_OR_SHOCK", ai_advisory_only=False,
+        enable_ai=True, ai_policy="CONFLICT_OR_SHOCK", ai_advisory_only=False, news_advisory_only=False,
         ai_call_fn=_mock_widen_neg, refresh_feeds=False, as_of_epoch=T,
     )
     for hk in ("120", "240"):
@@ -3684,6 +3684,162 @@ def test_v41_stabilization_lock5_morning_grace_and_short_header_headline(tmp_pat
     )
     hl = res_hdr["estimator_snapshot"]["shock_headline_fa"]
     assert "الجزیره:" in hl and "حمله موشکی" in hl, f"unexpected headline: {hl!r}"
+
+
+def test_v41_stabilization_news_advisory_only_default_vs_opt_in_mask(tmp_path: Path) -> None:
+    """Paired anti-pendulum test for Desk 5 news_advisory_only default vs opt-in masking.
+
+    1. Baseline (no news) vs default `news_advisory_only=True` under an active L4 shock:
+       - `l4_news_shock_active` and `estimator_context_snapshot.json` remain True (bridge intact).
+       - Every horizon's prediction, direction, prob_up, bands, tier, and `cqr_excluded` match baseline identically.
+       - `l4_shock` does NOT trigger paid AI calls when `desk_conflict_bps < 25.0`.
+    2. Opt-in `news_advisory_only=False` under the same L4 shock:
+       - `h=30/60` are forced `FLAT`/`STANDARD` with `ai.verdict == "SKIPPED_MASKED"`.
+       - `h=30/60` band widths expand strictly wider than baseline (~1.6x).
+    """
+    import shutil
+    from datetime import date
+    from core.market_intelligence.v4_brain.clock_calendar import tehran_day_epoch
+    from core.market_intelligence.v4_brain.v4_live_runner import run_v4_live_cycle
+    from core.market_intelligence.v4_brain.v4_trainer import train_v4_bundle
+
+    rng = np.random.default_rng(707)
+    odb = tmp_path / "ohlcv_news_adv.sqlite3"
+    ocon = sqlite3.connect(str(odb))
+    ocon.execute(
+        "CREATE TABLE minute_bars (series_code TEXT, bar_epoch INTEGER, open REAL, high REAL, low REAL, close REAL, tick_count INTEGER, trade_count INTEGER, buy_count INTEGER, sell_count INTEGER, PRIMARY KEY (series_code, bar_epoch))"
+    )
+    t0 = tehran_day_epoch(date(2026, 12, 14), 0, 0, 0)
+    eps = np.array([t0 + i * 300 for i in range(9 * 288)], dtype=np.int64)
+    hr = 280_000.0 + np.cumsum(rng.normal(0, 80.0, size=len(eps)))
+    xau = 3_600.0 + np.cumsum(rng.normal(0, 1.0, size=len(eps)))
+    usdt = 285_000.0 + np.cumsum(rng.normal(0, 90.0, size=len(eps)))
+    ab = hr * xau * PARITY_FACTOR * (1.0 + rng.normal(0.005, 0.0015, size=len(eps)))
+    rows = []
+    for i, ep in enumerate(eps):
+        for sc, val in (
+            ("HERAT_PAPER_TOMORROW", hr[i]), ("HERAT_PAPER_TODAY", hr[i] * 0.999),
+            ("HERAT_CASH", hr[i] * 0.998), ("USDT_IRT", usdt[i]), ("XAUUSD", xau[i]),
+            ("ABSHODEH_PAPER_TOMORROW", ab[i]), ("ABSHODEH_PHYSICAL_TOMORROW", ab[i] * 0.999),
+            ("ABSHODEH_SWIM_TOMORROW", ab[i] * 1.002), ("ABSHODEH_REVERSE_TOMORROW", ab[i] * 0.998),
+        ):
+            v = float(val)
+            rows.append((sc, int(ep), v, v * 1.0005, v * 0.9995, v, 5, 0, 2, 3))
+    ocon.executemany("INSERT INTO minute_bars VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
+    ocon.commit()
+    ocon.close()
+
+    base_dir = tmp_path / "v4_base"
+    train_v4_bundle(
+        ohlcv_db=odb, data_dir=base_dir,
+        intermarket_db=tmp_path / "no_im.sqlite3", xau_inst_db=tmp_path / "no_td.sqlite3",
+        n_oof_folds=3, horizons=(30, 60, 120, 240), skip_offer_scan_if_missing=True,
+        enforce_promotion_gate=False,
+    )
+    adv_dir = tmp_path / "v4_adv"
+    opt_dir = tmp_path / "v4_opt"
+    shutil.copytree(base_dir / "models", adv_dir / "models")
+    shutil.copytree(base_dir / "models", opt_dir / "models")
+
+    T = tehran_day_epoch(date(2026, 12, 22), 12, 0)
+    ndb = tmp_path / "news_adv.sqlite3"
+    ncon = sqlite3.connect(str(ndb))
+    ncon.execute(
+        "CREATE TABLE news_raw_items (raw_id INTEGER PRIMARY KEY, source_id TEXT, domain TEXT, source_type TEXT, tier INTEGER, reliability REAL, language TEXT, title TEXT, body TEXT, published_epoch INTEGER, fetched_epoch INTEGER, relevance_score REAL, is_bazaar_policy INTEGER, filter_status TEXT, cluster_id INTEGER)"
+    )
+    ncon.execute(
+        "CREATE TABLE news_analyses (cluster_id INTEGER, relevance TEXT, category TEXT, telegram_worthy INTEGER, event_status TEXT, analyzed_epoch INTEGER, action_ladder TEXT, escalation_level TEXT, event_theme TEXT)"
+    )
+    ncon.execute(
+        "INSERT INTO news_raw_items VALUES (1, 'reuters', 'IRAN', 'RSS', 1, 0.95, 'fa', 'پایگاه هوایی مورد حمله قرار گرفت', '', ?, ?, 0.9, 0, 'KEPT', NULL)",
+        (T - 600, T - 360),
+    )
+    ncon.commit()
+    ncon.close()
+
+    def _make_mock_ai(seen: list[int]):
+        def _mock_ai(model_id: str, system_prompt: str, user_content: str):
+            try:
+                pl = json.loads(user_content)
+                h_val = pl.get("horizon_min") or (pl.get("market_snapshot") or {}).get("horizon_min")
+                if h_val is not None:
+                    seen.append(int(h_val))
+            except Exception:
+                pass
+            return (
+                {"verdict": "CONFIRM", "confidence_adj": 0.0, "band_multiplier": 1.0, "trap_detected": False, "reasoning_fa": "ok"},
+                0.001, 50, None,
+            )
+        return _mock_ai
+
+    seen_adv: list[int] = []
+    seen_opt: list[int] = []
+
+    snap_base = run_v4_live_cycle(
+        data_dir=base_dir, ohlcv_db=odb,
+        intermarket_db=tmp_path / "no_im.sqlite3", xau_inst_db=tmp_path / "no_td.sqlite3",
+        news_db=tmp_path / "no_news.sqlite3", macro_db=tmp_path / "no_macro.sqlite3",
+        enable_ai=False, refresh_feeds=False, as_of_epoch=T,
+    )
+    snap_adv = run_v4_live_cycle(
+        data_dir=adv_dir, ohlcv_db=odb,
+        intermarket_db=tmp_path / "no_im.sqlite3", xau_inst_db=tmp_path / "no_td.sqlite3",
+        news_db=ndb, macro_db=tmp_path / "no_macro.sqlite3",
+        enable_ai=True, ai_policy="CONFLICT_OR_SHOCK", ai_call_fn=_make_mock_ai(seen_adv),
+        refresh_feeds=False, as_of_epoch=T,
+    )
+    snap_opt = run_v4_live_cycle(
+        data_dir=opt_dir, ohlcv_db=odb,
+        intermarket_db=tmp_path / "no_im.sqlite3", xau_inst_db=tmp_path / "no_td.sqlite3",
+        news_db=ndb, macro_db=tmp_path / "no_macro.sqlite3",
+        enable_ai=True, ai_policy="CONFLICT_OR_SHOCK", news_advisory_only=False,
+        ai_call_fn=_make_mock_ai(seen_opt), refresh_feeds=False, as_of_epoch=T,
+    )
+
+    assert snap_base["desk_errors"] == {}
+    assert snap_adv["desk_errors"] == {}
+    assert snap_opt["desk_errors"] == {}
+    assert snap_adv["l4_news_shock_active"] is True
+    est_ctx = json.loads((adv_dir / "estimator_context_snapshot.json").read_text(encoding="utf-8"))
+    assert est_ctx["l4_breaking_shock"] is True
+
+    def _cqr_flags(ddir: Path) -> dict[int, bool]:
+        with open_db(ddir / "master_v4_brain.sqlite3", read_only=True) as con:
+            return {
+                int(h_r): bool(json.loads(pj or "{}").get("cqr_excluded"))
+                for h_r, pj in con.execute("SELECT horizon_min, payload_json FROM master_signals_ledger")
+            }
+
+    cqr_base = _cqr_flags(base_dir)
+    cqr_adv = _cqr_flags(adv_dir)
+    assert cqr_adv == cqr_base
+
+    for h_s in ("30", "60", "120", "240"):
+        hb = snap_base["horizons"][h_s]
+        ha = snap_adv["horizons"][h_s]
+        assert ha["shock_mask"]["advisory_only"] is True
+        assert ha["pred_return_bps"] == hb["pred_return_bps"]
+        assert ha["pred_direction"] == hb["pred_direction"]
+        assert ha["prob_up"] == hb["prob_up"]
+        assert ha["q10_bps"] == hb["q10_bps"]
+        assert ha["q90_bps"] == hb["q90_bps"]
+        assert ha["conviction_tier"] == hb["conviction_tier"]
+        if float(ha["desk_conflict_bps"]) < 25.0:
+            assert int(h_s) not in seen_adv
+            assert ha["ai"]["verdict"] == "SKIPPED"
+
+    for h_s in ("30", "60"):
+        hb = snap_base["horizons"][h_s]
+        ho = snap_opt["horizons"][h_s]
+        assert ho["shock_mask"]["advisory_only"] is False
+        assert ho["pred_direction"] == "FLAT"
+        assert ho["conviction_tier"] == "STANDARD"
+        assert ho["ai"]["verdict"] == "SKIPPED_MASKED"
+        assert int(h_s) not in seen_opt
+        bw_base = float(hb["q90_bps"]) - float(hb["q10_bps"])
+        bw_opt = float(ho["q90_bps"]) - float(ho["q10_bps"])
+        assert bw_opt > bw_base * 1.45, f"h={h_s}: expected ~1.6x widening, got {bw_opt:.2f} vs {bw_base:.2f}"
+
 
 
 

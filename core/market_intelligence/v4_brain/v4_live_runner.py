@@ -251,6 +251,7 @@ def run_v4_live_cycle(
     enable_ai: bool = False,
     ai_policy: str = "CONFLICT_OR_SHOCK",
     ai_advisory_only: bool = True,
+    news_advisory_only: bool = True,
     ai_call_fn: Callable[..., Any] | None = None,
     as_of_epoch: int | None = None,
     refresh_feeds: bool = True,
@@ -285,6 +286,7 @@ def run_v4_live_cycle(
             enable_ai=enable_ai,
             ai_policy=ai_policy,
             ai_advisory_only=ai_advisory_only,
+            news_advisory_only=news_advisory_only,
             ai_call_fn=ai_call_fn,
             as_of_epoch=as_of_epoch,
             refresh_feeds=refresh_feeds,
@@ -308,6 +310,7 @@ def _run_v4_live_cycle_locked(
     enable_ai: bool,
     ai_policy: str,
     ai_advisory_only: bool,
+    news_advisory_only: bool,
     ai_call_fn: Callable[..., Any] | None,
     as_of_epoch: int | None,
     refresh_feeds: bool,
@@ -919,7 +922,8 @@ def _run_v4_live_cycle_locked(
                 _mql = float(m_existing[5]) if m_existing[5] is not None else _mpr
                 _mqh = float(m_existing[6]) if m_existing[6] is not None else _mpr
                 _sm = _pl.get("shock_mask") or {}
-                if (not bool(_sm.get("mask_active"))) and float(_sm.get("band_multiplier") or 1.0) <= 1.0:
+                _sm_adv = bool(_sm.get("advisory_only"))
+                if _sm_adv or ((not bool(_sm.get("mask_active"))) and float(_sm.get("band_multiplier") or 1.0) <= 1.0):
                     prev_preshock_lo_tail = max(prev_preshock_lo_tail, max(0.0, _mpr - _mql))
                     prev_preshock_hi_tail = max(prev_preshock_hi_tail, max(0.0, _mqh - _mpr))
                 horizon_outputs[str(h)] = {
@@ -1096,9 +1100,15 @@ def _run_v4_live_cycle_locked(
             )
 
             # Apply Desk 5 shock widening AND short-horizon mask policy!
-            s_mask = shock_mask_for_horizon(h, l4_breaking_shock=l4_shock, active_macro_release=active_macro)
+            # Default advisory-only mode preserves deterministic numeric forecast/bands/direction
+            # while keeping estimator_context_snapshot.json and ledger/dashboard metadata intact.
+            s_mask = {
+                **shock_mask_for_horizon(h, l4_breaking_shock=l4_shock, active_macro_release=active_macro),
+                "advisory_only": bool(news_advisory_only),
+            }
+            apply_news_mask = not bool(news_advisory_only)
             s_bm = float(s_mask["band_multiplier"])
-            if s_bm > 1.0:
+            if apply_news_mask and s_bm > 1.0:
                 mql_f = mpr_f - (mpr_f - mql_f) * s_bm
                 mqh_f = mpr_f + (mqh_f - mpr_f) * s_bm
 
@@ -1110,7 +1120,7 @@ def _run_v4_live_cycle_locked(
             mdir = coherent_direction(mpr_f, mpb_f, flat_bps=HORIZON_FLAT_BPS.get(int(h), 2.0))
             tier = "STANDARD" if mdir == "FLAT" else _tier_from_cutoffs(mpb_f, agreement, mspec.get("tier_cutoffs"))
 
-            mask_is_active = bool(s_mask.get("mask_active"))
+            mask_is_active = bool(apply_news_mask and s_mask.get("mask_active"))
             if mask_is_active:
                 mpr_f = mpr_f * 0.25
                 mpb_f = 0.50 + (mpb_f - 0.50) * 0.25
@@ -1127,8 +1137,11 @@ def _run_v4_live_cycle_locked(
                 "band_multiplier": 1.0, "confidence_adj": 0.0, "trap_detected": False, "reasoning_fa": "",
             }
             if enable_ai and (not mask_is_active) and should_trigger_ai(
-                ai_policy, desk_conflict_bps=conflict, l4_shock_active=(l4_shock or active_macro),
-                conviction_tier=tier, minute_of_hour=int(master_clk["tehran_minute"]),
+                ai_policy,
+                desk_conflict_bps=conflict,
+                l4_shock_active=(bool(l4_shock or active_macro) if apply_news_mask else False),
+                conviction_tier=tier,
+                minute_of_hour=int(master_clk["tehran_minute"]),
             ):
                 try:
                     ai_out = evaluate_ai_case(
