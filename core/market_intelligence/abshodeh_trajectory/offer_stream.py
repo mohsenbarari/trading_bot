@@ -18,8 +18,10 @@ from __future__ import annotations
 from collections import deque
 from datetime import datetime, timezone
 import math
+import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import time
 from typing import Any, Final
 import urllib.parse
@@ -40,12 +42,18 @@ SIDE_UNKNOWN, SIDE_BUY, SIDE_SELL = 0, 1, -1
 DEFAULT_OFFERS_ARCHIVE_DB: Final[Path] = Path(
     "/srv/trading-bot/market-data/v4-brain/archive_cache/abshodeh_offers_4m.sqlite3"
 )
+DEFAULT_CLEAN_OFFERS_ARCHIVE_DB: Final[Path] = Path(
+    "/srv/trading-bot/market-data/abshodeh-trajectory/cache/abshodeh_offers_clean_4m.sqlite3"
+)
 DEFAULT_LIVE_MARKET_STORE_DB: Final[Path] = Path(
     "/srv/trading-bot/market-data/market-store/market-store.sqlite"
 )
 DEFAULT_DATASET_CACHE_PATH: Final[Path] = Path(
     "/srv/trading-bot/market-data/abshodeh-trajectory/cache/dataset_15s_full.npz"
 )
+_POSTGRES_CONTAINER: Final[str] = "market-private-pipeline-primary-market-database-1"
+_DEFAULT_POSTGRES_PASSWORD_FILE: Final[str] = "/srv/trading-bot/secure/market-data/postgres-password"
+_CLEAN_FILTER_VERSION: Final[str] = "v2_no_conditional_and_pgs_spot_eligible"
 
 # All 36 Abshodeh offer-by-offer patterns across 3 families
 PATTERN_NAMES: Final[tuple[str, ...]] = (
@@ -801,6 +809,187 @@ def parse_iso_utc_epoch(iso_str: str) -> int:
     return int(dt.timestamp())
 
 
+def _resolve_postgres_host() -> str:
+    env_host = str(os.environ.get("MARKET_POSTGRES_HOST") or "").strip()
+    if env_host:
+        return env_host
+    probe = subprocess.run(
+        [
+            "docker",
+            "inspect",
+            "-f",
+            "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
+            _POSTGRES_CONTAINER,
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    host = probe.stdout.strip()
+    if not host:
+        raise RuntimeError(f"Could not resolve IP for Postgres container {_POSTGRES_CONTAINER}")
+    return host
+
+
+def sync_clean_abshodeh_archive_from_postgres(
+    archive_db: Path | str = DEFAULT_CLEAN_OFFERS_ARCHIVE_DB,
+    *,
+    password_file: str | None = None,
+    log_progress: bool = True,
+) -> dict[str, Any]:
+    """Incrementally sync clean Abshodeh offers from Postgres (read-only).
+
+    Exact canonical parity with repo-wide ``da7c5c69`` exclusion lock:
+    - Excludes ALL ``CONDITIONAL_MARKET_FACT`` rows (physical & non-physical).
+    - Excludes ALL ``private_gold_scrubbed_offers.is_ml_spot_eligible = FALSE`` rows.
+    """
+    import psycopg2  # Lazy import so unit tests/live daemon stay lightweight
+
+    t0 = time.time()
+    db_path = Path(archive_db)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    pw_path = Path(
+        password_file
+        or os.environ.get("MARKET_POSTGRES_PASSWORD_FILE")
+        or _DEFAULT_POSTGRES_PASSWORD_FILE
+    )
+    password = pw_path.read_text(encoding="utf-8").strip()
+    pg_host = _resolve_postgres_host()
+
+    scon = sqlite3.connect(str(db_path), timeout=60.0)
+    pg_con = None
+    pg_cur = None
+    try:
+        scon.execute("PRAGMA journal_mode=WAL;")
+        scon.execute("PRAGMA synchronous=NORMAL;")
+        scon.execute("PRAGMA busy_timeout=60000;")
+        scon.execute(
+            """
+            CREATE TABLE IF NOT EXISTS abshodeh_offers (
+                occurred_epoch INTEGER NOT NULL,
+                settlement TEXT NOT NULL,
+                trade_form TEXT NOT NULL,
+                side TEXT NOT NULL,
+                price_toman REAL NOT NULL,
+                is_conditional INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
+        scon.execute(
+            "CREATE INDEX IF NOT EXISTS idx_clean_ab_ep ON abshodeh_offers(occurred_epoch)"
+        )
+        scon.execute(
+            "CREATE TABLE IF NOT EXISTS cache_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+        )
+        flag_row = scon.execute(
+            "SELECT value FROM cache_meta WHERE key = 'clean_filter_version'"
+        ).fetchone()
+        if not flag_row or str(flag_row[0]) != _CLEAN_FILTER_VERSION:
+            if log_progress:
+                print(f"[sync] Rebuilding clean archive {db_path} ({_CLEAN_FILTER_VERSION}) ...")
+            scon.execute("DELETE FROM abshodeh_offers")
+            scon.execute("DELETE FROM cache_meta")
+            scon.commit()
+            since_ep = None
+        else:
+            mx_row = scon.execute("SELECT MAX(occurred_epoch) FROM abshodeh_offers").fetchone()
+            since_ep = int(mx_row[0]) if (mx_row and mx_row[0] is not None) else None
+
+        pg_con = psycopg2.connect(
+            host=pg_host,
+            port=int(os.environ.get("MARKET_POSTGRES_PORT") or "5432"),
+            dbname=str(os.environ.get("MARKET_POSTGRES_DB") or "market_archive"),
+            user=str(os.environ.get("MARKET_POSTGRES_USER") or "market_data"),
+            password=password,
+            options="-c default_transaction_read_only=on",
+            connect_timeout=15,
+        )
+        pg_cur = pg_con.cursor(name="abshodeh_traj_clean_sync")
+        pg_cur.itersize = 50_000
+        where_parts = [
+            "mf.quality_state = 'ELIGIBLE'",
+            "pgo.price_unit = 'TOMAN_PER_MESGHAL_750'",
+            "pgo.offered_price > 0",
+            "NOT ('CONDITIONAL_MARKET_FACT' = ANY(COALESCE(mf.quality_reason_codes, ARRAY[]::text[])))",
+            "COALESCE(pgs.is_ml_spot_eligible, TRUE)",
+        ]
+        params: list[Any] = []
+        if since_ep is not None:
+            where_parts.append("mf.occurred_at_utc > to_timestamp(%s::double precision)")
+            params.append(float(since_ep))
+        sql = (
+            "SELECT EXTRACT(EPOCH FROM mf.occurred_at_utc)::bigint, "
+            "pgo.settlement, pgo.trade_form, pgo.side, pgo.offered_price, 0 "
+            "FROM market_data.market_facts AS mf "
+            "JOIN market_data.private_gold_offers AS pgo ON pgo.fact_id = mf.fact_id "
+            "LEFT JOIN market_data.private_gold_scrubbed_offers AS pgs ON pgs.fact_id = mf.fact_id "
+            "WHERE " + " AND ".join(where_parts) + " "
+            "ORDER BY mf.occurred_at_utc ASC"
+        )
+        if log_progress:
+            mode_str = f"incremental > {since_ep}" if since_ep is not None else "full backfill"
+            print(f"[sync] Streaming clean offers from Postgres ({mode_str}) ...")
+        pg_cur.execute(sql, params)
+
+        batch: list[tuple[int, str, str, str, float, int]] = []
+        added = 0
+        for ep_v, st_v, tf_v, sd_v, px_v, cond_v in pg_cur:
+            if px_v is None:
+                continue
+            try:
+                px_f = float(px_v)
+            except (TypeError, ValueError):
+                continue
+            if not (math.isfinite(px_f) and _ABS_MIN_PRICE <= px_f <= _ABS_MAX_PRICE):
+                continue
+            st_s = str(st_v or "").strip().upper()
+            tf_s = str(tf_v or "").strip().upper()
+            cond_i = 1 if cond_v else 0
+            if tf_s == "PHYSICAL" and cond_i == 1:
+                continue
+            batch.append((int(ep_v), st_s, tf_s, str(sd_v or "").strip().upper(), px_f, cond_i))
+            if len(batch) >= 25_000:
+                scon.executemany(
+                    "INSERT INTO abshodeh_offers VALUES (?, ?, ?, ?, ?, ?)",
+                    batch,
+                )
+                added += len(batch)
+                batch.clear()
+                if log_progress and added % 500_000 == 0:
+                    print(f"[sync]   synced={added:,} rows ({time.time()-t0:.1f}s)")
+        if batch:
+            scon.executemany("INSERT INTO abshodeh_offers VALUES (?, ?, ?, ?, ?, ?)", batch)
+            added += len(batch)
+            batch.clear()
+
+        total_row = scon.execute("SELECT COUNT(*), MAX(occurred_epoch) FROM abshodeh_offers").fetchone()
+        total_rows = int(total_row[0] or 0)
+        max_ep = int(total_row[1] or 0)
+        scon.execute("INSERT OR REPLACE INTO cache_meta VALUES ('clean_filter_version', ?)", (_CLEAN_FILTER_VERSION,))
+        scon.execute("INSERT OR REPLACE INTO cache_meta VALUES ('exclude_conditional_physical', '1')")
+        scon.execute("INSERT OR REPLACE INTO cache_meta VALUES ('last_sync_epoch', ?)", (str(int(time.time())),))
+        scon.execute("INSERT OR REPLACE INTO cache_meta VALUES ('total_rows', ?)", (str(total_rows),))
+        scon.commit()
+        if log_progress:
+            print(
+                f"[sync] DONE in {time.time()-t0:.1f}s | added={added:,} total={total_rows:,} max_ep={max_ep}"
+            )
+        return {"added_rows": added, "total_rows": total_rows, "max_epoch": max_ep}
+    finally:
+        if pg_cur is not None:
+            try:
+                pg_cur.close()
+            except Exception:
+                pass
+        if pg_con is not None:
+            try:
+                pg_con.close()
+            except Exception:
+                pass
+        scon.close()
+
+
 def fetch_live_market_store_offers(
     db_path: Path | str = DEFAULT_LIVE_MARKET_STORE_DB,
     *,
@@ -810,8 +999,8 @@ def fetch_live_market_store_offers(
 ) -> list[tuple[int, int, int, int, float]]:
     """Read eligible Abshodeh offers read-only from ``market-store.sqlite``.
 
-    Includes BOTH ``is_conditional=0`` and ``is_conditional=1`` for exact 1-to-1
-    distribution parity with ``abshodeh_offers_4m.sqlite3``.
+    Strictly EXCLUDES ALL conditional offers (``COALESCE(is_conditional, 0) = 0``),
+    matching repo-wide ``da7c5c69`` canonical parity.
     Returns ``(row_id, event_epoch, submarket_idx, side_int, price_toman)``.
     """
     p = Path(db_path)
@@ -823,6 +1012,7 @@ def fetch_live_market_store_offers(
         "quality_state = 'ELIGIBLE'",
         "price_unit = 'TOMAN_PER_MESGHAL_750'",
         "price_num > 0",
+        "COALESCE(is_conditional, 0) = 0",
     ]
     params: list[Any] = []
     if min_id is not None:
@@ -896,7 +1086,10 @@ def build_15s_dataset(
     con = sqlite3.connect(f"file:{q_path}?mode=ro", uri=True, timeout=60.0)
     try:
         con.execute("BEGIN")
+        cols = {str(r[1]) for r in con.execute("PRAGMA table_info(abshodeh_offers)").fetchall()}
         clauses = ["price_toman > 0"]
+        if "is_conditional" in cols:
+            clauses.append("COALESCE(is_conditional, 0) = 0")
         params: list[Any] = []
         if since_epoch is not None:
             clauses.append("occurred_epoch >= ?")

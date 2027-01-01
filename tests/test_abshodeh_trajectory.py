@@ -53,6 +53,8 @@ from core.market_intelligence.abshodeh_trajectory.offer_stream import (
     PN_TOM,
     SIDE_BUY,
     SIDE_SELL,
+    build_15s_dataset,
+    fetch_live_market_store_offers,
 )
 from core.market_intelligence.abshodeh_trajectory.models import (
     CausalTCNTrajectoryModel,
@@ -458,6 +460,8 @@ def test_http_server_auth_and_api_endpoints(tmp_path: Path) -> None:
         )
         with urllib.request.urlopen(req_html, timeout=5) as r:
             assert r.status == 200
+            assert r.headers.get("X-Frame-Options") == "SAMEORIGIN"
+            assert "frame-ancestors 'self'" in (r.headers.get("Content-Security-Policy") or "")
             body = r.read().decode("utf-8")
             assert 'dir="rtl"' in body and "traj-canvas" in body
 
@@ -500,3 +504,71 @@ def test_http_server_auth_and_api_endpoints(tmp_path: Path) -> None:
         server.shutdown()
         server.server_close()
         t.join(timeout=3)
+
+
+def test_conditional_physical_offers_excluded_from_live_reader_and_dataset(tmp_path: Path) -> None:
+    t0 = _open_tehran_epoch()
+    ms_db = tmp_path / "market-store.sqlite"
+    con = sqlite3.connect(str(ms_db))
+    con.execute(
+        """
+        CREATE TABLE market_observations (
+            id INTEGER PRIMARY KEY,
+            event_time_utc TEXT NOT NULL,
+            instrument TEXT NOT NULL,
+            source_code TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            quality_state TEXT NOT NULL,
+            price_unit TEXT NOT NULL,
+            settlement_term TEXT NOT NULL,
+            trade_form TEXT NOT NULL,
+            side TEXT NOT NULL,
+            price_num REAL NOT NULL,
+            is_conditional INTEGER NOT NULL
+        )
+        """
+    )
+    rows = [
+        (1, "2026-12-22T10:00:01Z", "MELTED_GOLD_PRIVATE", "PRIVATE_GOLD_CHANNEL", "OFFER", "ELIGIBLE", "TOMAN_PER_MESGHAL_750", "TOMORROW", "PHYSICAL", "BUY", 109_000_000.0, 1),
+        (2, "2026-12-22T10:00:02Z", "MELTED_GOLD_PRIVATE", "PRIVATE_GOLD_CHANNEL", "OFFER", "ELIGIBLE", "TOMAN_PER_MESGHAL_750", "TOMORROW", "PHYSICAL", "BUY", 109_100_000.0, 0),
+        (3, "2026-12-22T10:00:03Z", "MELTED_GOLD_PRIVATE", "PRIVATE_GOLD_CHANNEL", "OFFER", "ELIGIBLE", "TOMAN_PER_MESGHAL_750", "TODAY", "PHYSICAL", "SELL", 109_200_000.0, 1),
+        (4, "2026-12-22T10:00:04Z", "MELTED_GOLD_PRIVATE", "PRIVATE_GOLD_CHANNEL", "OFFER", "ELIGIBLE", "TOMAN_PER_MESGHAL_750", "TOMORROW", "PAPER_NORMAL", "BUY", 109_300_000.0, 0),
+        (5, "2026-12-22T10:00:05Z", "MELTED_GOLD_PRIVATE", "PRIVATE_GOLD_CHANNEL", "OFFER", "ELIGIBLE", "TOMAN_PER_MESGHAL_750", "TOMORROW", "PAPER_SWIM", "SELL", 109_400_000.0, 1),
+    ]
+    con.executemany("INSERT INTO market_observations VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+    con.commit()
+    con.close()
+
+    live_rows = fetch_live_market_store_offers(ms_db)
+    got_ids = [r[0] for r in live_rows]
+    assert got_ids == [2, 4], f"ALL conditional rows must be excluded, got ids={got_ids}"
+
+    # Verify build_15s_dataset also drops conditional PHYSICAL rows when is_conditional exists
+    ar_db = tmp_path / "clean_archive.sqlite3"
+    acon = sqlite3.connect(str(ar_db))
+    acon.execute(
+        """
+        CREATE TABLE abshodeh_offers (
+            occurred_epoch INTEGER NOT NULL,
+            settlement TEXT NOT NULL,
+            trade_form TEXT NOT NULL,
+            side TEXT NOT NULL,
+            price_toman REAL NOT NULL,
+            is_conditional INTEGER NOT NULL DEFAULT 0
+        )
+        """
+    )
+    acon.executemany(
+        "INSERT INTO abshodeh_offers VALUES (?,?,?,?,?,?)",
+        [
+            (t0 + 1, "TOMORROW", "PHYSICAL", "BUY", 109_000_000.0, 1),
+            (t0 + 2, "TOMORROW", "PHYSICAL", "BUY", 109_100_000.0, 0),
+            (t0 + 3, "TOMORROW", "PAPER_NORMAL", "BUY", 109_300_000.0, 0),
+            (t0 + 4, "TOMORROW", "PAPER_SWIM", "SELL", 109_400_000.0, 1),
+        ],
+    )
+    acon.commit()
+    acon.close()
+
+    ds = build_15s_dataset(archive_db=ar_db, cache_path=None, log_progress=False)
+    assert ds["offer_count"] == 2

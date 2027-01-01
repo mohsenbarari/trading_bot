@@ -42,10 +42,11 @@ from core.market_intelligence.abshodeh_trajectory.models import (
     OnlineGRUTrajectoryModel,
 )
 from core.market_intelligence.abshodeh_trajectory.offer_stream import (
+    DEFAULT_CLEAN_OFFERS_ARCHIVE_DB,
     DEFAULT_DATASET_CACHE_PATH,
     DEFAULT_LIVE_MARKET_STORE_DB,
-    DEFAULT_OFFERS_ARCHIVE_DB,
     build_15s_dataset,
+    sync_clean_abshodeh_archive_from_postgres,
 )
 
 
@@ -119,7 +120,7 @@ def _verify_pre_promotion_gate(
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--archive-db", type=Path, default=DEFAULT_OFFERS_ARCHIVE_DB)
+    ap.add_argument("--archive-db", type=Path, default=DEFAULT_CLEAN_OFFERS_ARCHIVE_DB)
     ap.add_argument("--live-store-db", type=Path, default=DEFAULT_LIVE_MARKET_STORE_DB)
     ap.add_argument("--cache-path", type=Path, default=DEFAULT_DATASET_CACHE_PATH)
     ap.add_argument("--output-bundle", type=Path, default=DEFAULT_BUNDLE_PATH)
@@ -128,9 +129,13 @@ def main() -> int:
     ap.add_argument("--embargo-sec", type=int, default=7_200)
     ap.add_argument("--threads", type=int, default=12)
     ap.add_argument("--use-cache", action="store_true")
+    ap.add_argument("--skip-postgres-sync", action="store_true")
     args = ap.parse_args()
 
     t_start = time.time()
+    if not args.use_cache and not args.skip_postgres_sync:
+        print(f"[train] Syncing clean archive (excluding conditional PHYSICAL) -> {args.archive_db}")
+        sync_clean_abshodeh_archive_from_postgres(args.archive_db, log_progress=True)
     print(f"[train] Building 15s dataset (use_cache={args.use_cache}) ...")
     ds = build_15s_dataset(
         archive_db=args.archive_db,
@@ -223,6 +228,9 @@ def main() -> int:
 
     meta: dict[str, Any] = {
         "model_version": "abshodeh_traj_v1_hawkes_gru",
+        "exclude_conditional_physical": True,
+        "exclude_all_conditional_and_non_spot": True,
+        "clean_filter_version": "v2_no_conditional_and_pgs_spot_eligible",
         "trained_epoch": trained_ep,
         "data_start_epoch": min_ts,
         "data_end_epoch": max_ts,
